@@ -4854,11 +4854,47 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                 }
                             })
                             .and_then(EvalVal::as_str);
-                        let profile_sides = if op.kind == "profile_outside" {
-                            op.fields.get("sides").and_then(EvalVal::as_str).unwrap_or("all")
-                        } else {
-                            "all"
-                        };
+                        let (profile_sides_all, profile_sides_mask, profile_sides_label): (bool, [bool; 4], String) =
+                            if op.kind == "profile_outside" {
+                                match op.fields.get("sides") {
+                                    None => (true, [true; 4], "all".into()),
+                                    Some(v) if v.as_str().is_some() => match v.as_str().unwrap() {
+                                        "all" => (true, [true; 4], "all".into()),
+                                        "x_ends" => (false, [false, true, false, true], "x_ends".into()),
+                                        "left" => (false, [false, true, false, false], "left".into()),
+                                        "right" => (false, [false, false, false, true], "right".into()),
+                                        "y_ends" => (false, [true, false, true, false], "y_ends".into()),
+                                        "front" => (false, [true, false, false, false], "front".into()),
+                                        "rear" => (false, [false, false, true, false], "rear".into()),
+                                        other => (true, [true; 4], other.to_string()),
+                                    },
+                                    Some(EvalVal::List(items)) => {
+                                        let mut mask = [false; 4];
+                                        let mut names = Vec::new();
+                                        for it in items {
+                                            if let Some(s) = it.as_str() {
+                                                names.push(s);
+                                                match s {
+                                                    "all" => mask = [true; 4],
+                                                    "x_ends" => { mask[1] = true; mask[3] = true; }
+                                                    "y_ends" => { mask[0] = true; mask[2] = true; }
+                                                    "front" => mask[0] = true,
+                                                    "left" => mask[1] = true,
+                                                    "rear" => mask[2] = true,
+                                                    "right" => mask[3] = true,
+                                                    _ => {}
+                                                }
+                                            }
+                                        }
+                                        let is_all = mask.iter().all(|&b| b) || mask.iter().all(|&b| !b);
+                                        (is_all, mask, names.join(","))
+                                    }
+                                    Some(_) => (true, [true; 4], "all".into()),
+                                }
+                            } else {
+                                (true, [true; 4], "all".into())
+                            };
+                        let profile_sides = profile_sides_label.as_str();
                         let prof_rest_prev_dia: Option<f64> = if op.kind == "profile_inside"
                             && op.fields.get("_ms_stage_mode").and_then(EvalVal::as_str) != Some("split")
                         {
@@ -5016,7 +5052,10 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                             // Corner-only rest-machining already emitted targeted corner arcs!
                         } else {
                         let is_non_jaw_sides = op.kind == "profile_outside"
-                            && matches!(profile_sides, "x_ends" | "left" | "right");
+                            && !profile_sides_all
+                            && !profile_sides_mask[0]
+                            && !profile_sides_mask[2]
+                            && (profile_sides_mask[1] || profile_sides_mask[3]);
                         let mut slot_cad_boundary: Option<serde_json::Value> = None;
                         let (mut passes, line_flat_info): (Vec<(ContourPath2D, bool)>, Option<(f64, f64, f64)>) = match op.fields.get("path") {
                             Some(EvalVal::LinePath { start, end }) => {
@@ -5076,7 +5115,7 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                                 rings.push((r, true));
                                             }
                                         }
-                                    } else if op.kind == "profile_outside" && profile_sides != "all" {
+                                    } else if op.kind == "profile_outside" && !profile_sides_all {
                                         let poly = contour_polyline(c, 0.0, &op.transform, false, cut_dir);
                                         if !poly.is_empty() {
                                             let mut min_x = f64::INFINITY;
@@ -5109,60 +5148,288 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                                     }
                                                 })
                                                 .unwrap_or_else(|| (tdia * 0.65).max(1.0));
+                                            let trigger_over = if op.fields.contains_key("step_over") {
+                                                step_r * 1.10
+                                            } else {
+                                                tdia * 0.75
+                                            };
                                             let fin_off = if contour_is_pre_offset(c) { 0.0 } else { offset };
                                             let cam_fin_off = if contour_is_pre_offset(c) { 0.0 } else { tr + leave_w };
                                             let flip_dir = (cut_dir == "conventional") ^ op.transform.is_reflected();
-                                            let make_seg = |a: (f64, f64), b: (f64, f64)| -> ContourPath2D {
-                                                let (s, e) = if flip_dir { (b, a) } else { (a, b) };
-                                                ContourPath2D {
-                                                    start: s,
-                                                    segs: vec![PathSeg2D::Line { to: e }],
-                                                }
-                                            };
-                                            let selected_sides: &[&str] = match profile_sides {
-                                                "x_ends" => &["left", "right"],
-                                                "left" => &["left"],
-                                                "right" => &["right"],
-                                                "y_ends" => &["front", "rear"],
-                                                "front" => &["front"],
-                                                "rear" => &["rear"],
-                                                _ => &[],
-                                            };
-                                            for &side in selected_sides {
-                                                let over = match side {
-                                                    "left" => (min_x - leave_w) - stock_min_x,
-                                                    "right" => stock_max_x - (max_x + leave_w),
-                                                    "front" => (min_y - leave_w) - stock_min_y,
-                                                    "rear" => stock_max_y - (max_y + leave_w),
-                                                    _ => 0.0,
-                                                };
-                                                if !contour_is_pre_offset(c) && over > tdia * 0.75 {
-                                                    let mut offs = Vec::new();
-                                                    let mut off = cam_fin_off + step_r;
-                                                    while off < cam_fin_off + over && offs.len() < 20 {
-                                                        offs.push(off);
-                                                        off += step_r;
+
+                                            // Check for rounded-rectangle corner_rad (from op override or rect contour)
+                                            let rect_cr_opt = c.items.iter().find_map(|it| {
+                                                if it.kind == "rect" {
+                                                    let (cx, cy) = tuple_xy(it.fields.get("center")).unwrap_or((0.0, 0.0));
+                                                    let (w, h) = tuple_xy(it.fields.get("size")).unwrap_or((40.0, 40.0));
+                                                    let cr_raw = q_opt(op.fields.get("corner_rad"))
+                                                        .unwrap_or_else(|| q_or(it.fields.get("corner_rad"), 0.0));
+                                                    if cr_raw > 0.01 {
+                                                        Some((cx, cy, w, h, cr_raw))
+                                                    } else {
+                                                        None
                                                     }
-                                                    offs.reverse();
-                                                    for roff in offs {
-                                                        let path = match side {
-                                                            "left" => make_seg((min_x - roff, y_lo), (min_x - roff, y_hi)),
-                                                            "right" => make_seg((max_x + roff, y_hi), (max_x + roff, y_lo)),
-                                                            "rear" => make_seg((x_lo, max_y + roff), (x_hi, max_y + roff)),
-                                                            "front" => make_seg((x_hi, min_y - roff), (x_lo, min_y - roff)),
-                                                            _ => continue,
+                                                } else {
+                                                    None
+                                                }
+                                            });
+
+                                            if let Some((cx, cy, w, h, cr_raw)) = rect_cr_opt {
+                                                // Issue #40 Limitation #2: Rounded-rectangle partial-sides profiling!
+                                                // Partition selected sides (CW cycle: 0=front, 1=left, 2=rear, 3=right)
+                                                // into maximal contiguous CW runs so adjacent sides sweep seamlessly
+                                                // around shared corner arcs with ZERO double-cutting or 90° steps.
+                                                let hx0 = w * 0.5;
+                                                let hy0 = h * 0.5;
+                                                let cr0 = cr_raw.clamp(0.01, hx0.min(hy0) - 1e-3);
+                                                let mask = profile_sides_mask;
+                                                let mut runs: Vec<Vec<usize>> = Vec::new();
+                                                // Find a start index where prev is false and cur is true
+                                                for start_i in 0..4 {
+                                                    let prev_i = (start_i + 3) % 4;
+                                                    if mask[start_i] && !mask[prev_i] {
+                                                        let mut run = Vec::new();
+                                                        let mut cur = start_i;
+                                                        while mask[cur] && run.len() < 4 {
+                                                            run.push(cur);
+                                                            cur = (cur + 1) % 4;
+                                                        }
+                                                        runs.push(run);
+                                                    }
+                                                }
+                                                // Map world stock bounds into contour-local frame (exact for axis-aligned transforms)
+                                                let (w_cx, w_cy) = op.transform.apply_xy(cx, cy);
+                                                let loc_stock_x0 = cx - (w_cx - stock_min_x).max(hx0);
+                                                let loc_stock_x1 = cx + (stock_max_x - w_cx).max(hx0);
+                                                let loc_stock_y0 = cy - (w_cy - stock_min_y).max(hy0);
+                                                let loc_stock_y1 = cy + (stock_max_y - w_cy).max(hy0);
+                                                let loc_x_lo = (cx - hx0).min(loc_stock_x0) - tr - 3.0;
+                                                let loc_x_hi = (cx + hx0).max(loc_stock_x1) + tr + 3.0;
+                                                let loc_y_lo = (cy - hy0).min(loc_stock_y0) - tr - 3.0;
+                                                let loc_y_hi = (cy + hy0).max(loc_stock_y1) + tr + 3.0;
+
+                                                let build_rounded_run = |run: &[usize], off: f64, add_open_air_ext: bool| -> ContourPath2D {
+                                                    let hx = hx0 + off;
+                                                    let hy = hy0 + off;
+                                                    let c_sw = (cx - hx0 + cr0, cy - hy0 + cr0);
+                                                    let c_nw = (cx - hx0 + cr0, cy + hy0 - cr0);
+                                                    let c_ne = (cx + hx0 - cr0, cy + hy0 - cr0);
+                                                    let c_se = (cx + hx0 - cr0, cy - hy0 + cr0);
+
+                                                    let sw_bot = (c_sw.0, cy - hy);
+                                                    let sw_left = (cx - hx, c_sw.1);
+                                                    let nw_left = (cx - hx, c_nw.1);
+                                                    let nw_top = (c_nw.0, cy + hy);
+                                                    let ne_top = (c_ne.0, cy + hy);
+                                                    let ne_right = (cx + hx, c_ne.1);
+                                                    let se_right = (cx + hx, c_se.1);
+                                                    let se_bot = (c_se.0, cy - hy);
+
+                                                    let ext_x_lo = loc_x_lo.min(cx - hx - 2.0);
+                                                    let ext_x_hi = loc_x_hi.max(cx + hx + 2.0);
+                                                    let ext_y_lo = loc_y_lo.min(cy - hy - 2.0);
+                                                    let ext_y_hi = loc_y_hi.max(cy + hy + 2.0);
+
+                                                    // Entry point + first corner arc for side `s`:
+                                                    // 0=front (entry SE), 1=left (entry SW), 2=rear (entry NW), 3=right (entry NE)
+                                                    let entry_ext_pt = |s: usize| -> (f64, f64) {
+                                                        match s {
+                                                            0 => (ext_x_hi, c_se.1),
+                                                            1 => (c_sw.0, ext_y_lo),
+                                                            2 => (ext_x_lo, c_nw.1),
+                                                            _ => (c_ne.0, ext_y_hi),
+                                                        }
+                                                    };
+                                                    let entry_arc_start = |s: usize| -> (f64, f64) {
+                                                        match s {
+                                                            0 => se_right,
+                                                            1 => sw_bot,
+                                                            2 => nw_left,
+                                                            _ => ne_top,
+                                                        }
+                                                    };
+                                                    let entry_arc = |s: usize| -> PathSeg2D {
+                                                        match s {
+                                                            0 => PathSeg2D::Arc { to: se_bot, center: c_se, ccw: false },
+                                                            1 => PathSeg2D::Arc { to: sw_left, center: c_sw, ccw: false },
+                                                            2 => PathSeg2D::Arc { to: nw_top, center: c_nw, ccw: false },
+                                                            _ => PathSeg2D::Arc { to: ne_right, center: c_ne, ccw: false },
+                                                        }
+                                                    };
+                                                    let wall_end = |s: usize| -> (f64, f64) {
+                                                        match s {
+                                                            0 => sw_bot,
+                                                            1 => nw_left,
+                                                            2 => ne_top,
+                                                            _ => se_right,
+                                                        }
+                                                    };
+                                                    let exit_arc = |s: usize| -> PathSeg2D {
+                                                        match s {
+                                                            0 => PathSeg2D::Arc { to: sw_left, center: c_sw, ccw: false },
+                                                            1 => PathSeg2D::Arc { to: nw_top, center: c_nw, ccw: false },
+                                                            2 => PathSeg2D::Arc { to: ne_right, center: c_ne, ccw: false },
+                                                            _ => PathSeg2D::Arc { to: se_bot, center: c_se, ccw: false },
+                                                        }
+                                                    };
+                                                    let exit_ext_pt = |s: usize| -> (f64, f64) {
+                                                        match s {
+                                                            0 => (ext_x_lo, c_sw.1),
+                                                            1 => (c_nw.0, ext_y_hi),
+                                                            2 => (ext_x_hi, c_ne.1),
+                                                            _ => (c_se.0, ext_y_lo),
+                                                        }
+                                                    };
+
+                                                    let first = run[0];
+                                                    let last = *run.last().unwrap();
+                                                    let mut segs: Vec<PathSeg2D> = Vec::new();
+                                                    let start = if add_open_air_ext {
+                                                        let ep = entry_ext_pt(first);
+                                                        let sp = entry_arc_start(first);
+                                                        if (sp.0 - ep.0).hypot(sp.1 - ep.1) > 1e-4 {
+                                                            segs.push(PathSeg2D::Line { to: sp });
+                                                        }
+                                                        ep
+                                                    } else {
+                                                        entry_arc_start(first)
+                                                    };
+
+                                                    for &s in run {
+                                                        segs.push(entry_arc(s));
+                                                        let from_w = match entry_arc(s) {
+                                                            PathSeg2D::Arc { to, .. } => to,
+                                                            PathSeg2D::Line { to } => to,
                                                         };
-                                                        rings.push((path, false));
+                                                        let to_w = wall_end(s);
+                                                        if (to_w.0 - from_w.0).hypot(to_w.1 - from_w.1) > 1e-4 {
+                                                            segs.push(PathSeg2D::Line { to: to_w });
+                                                        }
                                                     }
-                                                }
-                                                let fin_path = match side {
-                                                    "left" => make_seg((min_x - fin_off, y_lo), (min_x - fin_off, y_hi)),
-                                                    "right" => make_seg((max_x + fin_off, y_hi), (max_x + fin_off, y_lo)),
-                                                    "rear" => make_seg((x_lo, max_y + fin_off), (x_hi, max_y + fin_off)),
-                                                    "front" => make_seg((x_hi, min_y - fin_off), (x_lo, min_y - fin_off)),
-                                                    _ => continue,
+                                                    segs.push(exit_arc(last));
+                                                    if add_open_air_ext {
+                                                        let from_e = match exit_arc(last) {
+                                                            PathSeg2D::Arc { to, .. } => to,
+                                                            PathSeg2D::Line { to } => to,
+                                                        };
+                                                        let xp = exit_ext_pt(last);
+                                                        if (xp.0 - from_e.0).hypot(xp.1 - from_e.1) > 1e-4 {
+                                                            segs.push(PathSeg2D::Line { to: xp });
+                                                        }
+                                                    }
+
+                                                    // Transform CW local path to world space and honor cut_dir / reflection
+                                                    let reflected = op.transform.is_reflected();
+                                                    let t_start = op.transform.apply_xy(start.0, start.1);
+                                                    let t_segs = segs
+                                                        .into_iter()
+                                                        .map(|seg| match seg {
+                                                            PathSeg2D::Line { to } => PathSeg2D::Line {
+                                                                to: op.transform.apply_xy(to.0, to.1),
+                                                            },
+                                                            PathSeg2D::Arc { to, center, ccw } => PathSeg2D::Arc {
+                                                                to: op.transform.apply_xy(to.0, to.1),
+                                                                center: op.transform.apply_xy(center.0, center.1),
+                                                                ccw: if reflected { !ccw } else { ccw },
+                                                            },
+                                                        })
+                                                        .collect();
+                                                    let world_path = ContourPath2D {
+                                                        start: t_start,
+                                                        segs: t_segs,
+                                                    };
+                                                    if flip_dir {
+                                                        world_path.reversed()
+                                                    } else {
+                                                        world_path
+                                                    }
                                                 };
-                                                rings.push((fin_path, true));
+
+                                                for run in &runs {
+                                                    let mut over = 0.0f64;
+                                                    for &s in run {
+                                                        let side_over = match s {
+                                                            0 => (min_y - leave_w) - stock_min_y,
+                                                            1 => (min_x - leave_w) - stock_min_x,
+                                                            2 => stock_max_y - (max_y + leave_w),
+                                                            _ => stock_max_x - (max_x + leave_w),
+                                                        };
+                                                        over = over.max(side_over);
+                                                    }
+                                                    // Also include corner protrusion so square raw stock corners peel smoothly
+                                                    let dx_c = ((stock_max_x - w_cx) - (hx0 - cr0))
+                                                        .max((w_cx - stock_min_x) - (hx0 - cr0))
+                                                        .max(0.0);
+                                                    let dy_c = ((stock_max_y - w_cy) - (hy0 - cr0))
+                                                        .max((w_cy - stock_min_y) - (hy0 - cr0))
+                                                        .max(0.0);
+                                                    let corner_over = (dx_c.hypot(dy_c) - (cr0 + leave_w)).max(0.0);
+                                                    over = over.max(corner_over);
+
+                                                    if !contour_is_pre_offset(c) && over > trigger_over {
+                                                        let mut offs = Vec::new();
+                                                        let mut off = cam_fin_off + step_r;
+                                                        while off < cam_fin_off + over && offs.len() < 200 {
+                                                            offs.push(off);
+                                                            off += step_r;
+                                                        }
+                                                        offs.reverse();
+                                                        for roff in offs {
+                                                            rings.push((build_rounded_run(run, roff, true), false));
+                                                        }
+                                                    }
+                                                    let fin_ext = prof_comp_mode != MillCompMode::Controller;
+                                                    rings.push((build_rounded_run(run, fin_off, fin_ext), true));
+                                                }
+                                            } else {
+                                                let make_seg = |a: (f64, f64), b: (f64, f64)| -> ContourPath2D {
+                                                    let (s, e) = if flip_dir { (b, a) } else { (a, b) };
+                                                    ContourPath2D {
+                                                        start: s,
+                                                        segs: vec![PathSeg2D::Line { to: e }],
+                                                    }
+                                                };
+                                                let mut selected_sides: Vec<&str> = Vec::new();
+                                                if profile_sides_mask[1] { selected_sides.push("left"); }
+                                                if profile_sides_mask[3] { selected_sides.push("right"); }
+                                                if profile_sides_mask[0] { selected_sides.push("front"); }
+                                                if profile_sides_mask[2] { selected_sides.push("rear"); }
+                                                for side in selected_sides {
+                                                    let over = match side {
+                                                        "left" => (min_x - leave_w) - stock_min_x,
+                                                        "right" => stock_max_x - (max_x + leave_w),
+                                                        "front" => (min_y - leave_w) - stock_min_y,
+                                                        "rear" => stock_max_y - (max_y + leave_w),
+                                                        _ => 0.0,
+                                                    };
+                                                    if !contour_is_pre_offset(c) && over > trigger_over {
+                                                        let mut offs = Vec::new();
+                                                        let mut off = cam_fin_off + step_r;
+                                                        while off < cam_fin_off + over && offs.len() < 200 {
+                                                            offs.push(off);
+                                                            off += step_r;
+                                                        }
+                                                        offs.reverse();
+                                                        for roff in offs {
+                                                            let path = match side {
+                                                                "left" => make_seg((min_x - roff, y_lo), (min_x - roff, y_hi)),
+                                                                "right" => make_seg((max_x + roff, y_hi), (max_x + roff, y_lo)),
+                                                                "rear" => make_seg((x_lo, max_y + roff), (x_hi, max_y + roff)),
+                                                                "front" => make_seg((x_hi, min_y - roff), (x_lo, min_y - roff)),
+                                                                _ => continue,
+                                                            };
+                                                            rings.push((path, false));
+                                                        }
+                                                    }
+                                                    let fin_path = match side {
+                                                        "left" => make_seg((min_x - fin_off, y_lo), (min_x - fin_off, y_hi)),
+                                                        "right" => make_seg((max_x + fin_off, y_hi), (max_x + fin_off, y_lo)),
+                                                        "rear" => make_seg((x_lo, max_y + fin_off), (x_hi, max_y + fin_off)),
+                                                        "front" => make_seg((x_hi, min_y - fin_off), (x_lo, min_y - fin_off)),
+                                                        _ => continue,
+                                                    };
+                                                    rings.push((fin_path, true));
+                                                }
                                             }
                                         }
                                     } else {
@@ -5297,10 +5564,32 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                 let face_plans = crate::workholding_stages::face_mill_plans_for_setup(
                                     prog, setup, &cfg,
                                 );
+                                let milled_owned = if op.kind == "edge_break" {
+                                    if let Some(cn) = contour_name {
+                                        let xsig = crate::workholding_stages::contour_transform_sig(&op.transform);
+                                        crate::workholding_stages::contour_milled_plans_for_setup(
+                                            prog, setup, &cfg, cn, xsig, &face_plans,
+                                        )
+                                    } else {
+                                        Vec::new()
+                                    }
+                                } else {
+                                    Vec::new()
+                                };
+                                let milled_refs: Vec<&crate::workholding_stages::ContourMilledStagePlan> =
+                                    milled_owned.iter().collect();
+                                let eb_off = if op.kind == "edge_break" {
+                                    let pre_off = contour_name
+                                        .and_then(|n| prog.contours.get(n))
+                                        .is_some_and(contour_is_pre_offset);
+                                    if pre_off { 0.0 } else { offset }
+                                } else {
+                                    0.0
+                                };
                                 let mut clipped = Vec::new();
                                 for (ring, is_fin) in passes.into_iter() {
                                     let prefer_whole = is_fin && (op.kind == "edge_break" || leave_w <= 1e-6);
-                                    let cplan = crate::workholding_stages::plan_contour_stages(
+                                    let cplan = crate::workholding_stages::plan_contour_stages_with_milled(
                                         &cfg,
                                         &ring,
                                         tool,
@@ -5309,6 +5598,8 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                         min_stage,
                                         prefer_whole,
                                         &face_plans,
+                                        eb_off,
+                                        &milled_refs,
                                     );
                                     if let Some(spaths) = cplan.stage_paths.get(s_idx) {
                                         for (sub_p, is_full_closed) in spaths {
@@ -5427,7 +5718,7 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                         "tool_rad": r2(tr),
                                     }));
                                 }
-                                if op.kind == "profile_outside" && profile_sides == "all" {
+                                if op.kind == "profile_outside" && profile_sides_all {
                                     let cname = contour_name?;
                                     if let Some(parent_name) = island_parent.get(cname) {
                                         let pc = prog.contours.get(parent_name)?;
@@ -5467,7 +5758,7 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                             };
 
                             let helix_mode = if matches!(op.kind.as_str(), "profile_outside" | "profile_inside")
-                                && profile_sides == "all"
+                                && profile_sides_all
                             {
                                 crate::profile_opt::resolve_profile_helix_mode(op, z_top, z_bot, step_down)
                             } else {
@@ -12736,7 +13027,7 @@ fn outer_stock_rough_passes(
         let mut offs = Vec::new();
         let mut off = final_off + max_ae;
         let max_off = tr + prev_lw - 1e-3;
-        while off < max_off && offs.len() < 24 {
+        while off < max_off && offs.len() < 200 {
             offs.push(off);
             off += max_ae;
         }
@@ -12779,7 +13070,7 @@ fn outer_stock_rough_passes(
             }
             let mut offs = Vec::new();
             let mut off = final_off + max_ae;
-            while off < final_off + max_over && offs.len() < 24 {
+            while off < final_off + max_over && offs.len() < 200 {
                 offs.push(off);
                 off += max_ae;
             }
@@ -12787,7 +13078,7 @@ fn outer_stock_rough_passes(
                 // Guarantee the outermost roughing approach starts at least `visual_margin_mm`
                 // outside the nominal raw stock perimeter (cutting edge outside nominal + margin).
                 let visual_outer_off = tr + wall_over_x.max(wall_over_y);
-                if offs.last().copied().unwrap_or(final_off) < visual_outer_off - 0.05 && offs.len() < 24 {
+                if offs.last().copied().unwrap_or(final_off) < visual_outer_off - 0.05 && offs.len() < 200 {
                     offs.push(visual_outer_off);
                 }
             }
@@ -12849,12 +13140,12 @@ fn outer_stock_rough_passes(
                     let max_over = (wall_over_x.max(wall_over_y) - leave_w).max(0.0);
                     let mut offs = Vec::new();
                     let mut off = final_off + max_ae;
-                    while off < final_off + max_over && offs.len() < 24 {
+                    while off < final_off + max_over && offs.len() < 200 {
                         offs.push(off);
                         off += max_ae;
                     }
                     let visual_outer_off = tr + wall_over_x.max(wall_over_y);
-                    if offs.last().copied().unwrap_or(final_off) < visual_outer_off - 0.05 && offs.len() < 24 {
+                    if offs.last().copied().unwrap_or(final_off) < visual_outer_off - 0.05 && offs.len() < 200 {
                         offs.push(visual_outer_off);
                     }
                     offs.reverse();

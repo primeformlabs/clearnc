@@ -3104,6 +3104,29 @@ impl SegParam {
         }
     }
 
+    fn eval_tangent(&self, local_s: f64) -> (f64, f64) {
+        let t = (local_s / self.length.max(1e-9)).clamp(0.0, 1.0);
+        match self.seg {
+            PathSeg2D::Line { to } => {
+                let dx = to.0 - self.from.0;
+                let dy = to.1 - self.from.1;
+                let len = dx.hypot(dy).max(1e-9);
+                (dx / len, dy / len)
+            }
+            PathSeg2D::Arc { to, center, ccw } => {
+                let a0 = (self.from.1 - center.1).atan2(self.from.0 - center.0);
+                let a1 = (to.1 - center.1).atan2(to.0 - center.0);
+                let sweep = arc_sweep(a0, a1, ccw);
+                let ang = a0 + sweep * t;
+                if ccw {
+                    (-ang.sin(), ang.cos())
+                } else {
+                    (ang.sin(), -ang.cos())
+                }
+            }
+        }
+    }
+
     fn sub_segment(&self, s0: f64, s1: f64) -> Option<((f64, f64), PathSeg2D)> {
         if s1 - s0 <= 1e-4 {
             return None;
@@ -3187,6 +3210,507 @@ fn eval_path_at(params: &[SegParam], total_len: f64, s: f64) -> (f64, f64) {
     }
     let last = params.last().unwrap();
     last.eval(last.length)
+}
+
+fn eval_path_pos_tangent_at(
+    params: &[SegParam],
+    total_len: f64,
+    s: f64,
+) -> ((f64, f64), (f64, f64)) {
+    if params.is_empty() {
+        return ((0.0, 0.0), (1.0, 0.0));
+    }
+    let sc = s.clamp(0.0, total_len);
+    for sp in params {
+        if sc <= sp.s_start + sp.length + 1e-7 {
+            let ls = sc - sp.s_start;
+            return (sp.eval(ls), sp.eval_tangent(ls));
+        }
+    }
+    let last = params.last().unwrap();
+    (last.eval(last.length), last.eval_tangent(last.length))
+}
+
+fn path_is_ccw(params: &[SegParam], total_len: f64) -> bool {
+    if params.is_empty() || total_len <= 1e-6 {
+        return true;
+    }
+    let n = 64usize;
+    let mut area2 = 0.0;
+    let mut prev = eval_path_at(params, total_len, 0.0);
+    for i in 1..=n {
+        let cur = eval_path_at(params, total_len, total_len * (i as f64) / (n as f64));
+        area2 += prev.0 * cur.1 - cur.0 * prev.1;
+        prev = cur;
+    }
+    area2 >= 0.0
+}
+
+fn dist_point_to_seg(px: f64, py: f64, from: (f64, f64), seg: &PathSeg2D) -> f64 {
+    match *seg {
+        PathSeg2D::Line { to } => {
+            let dx = to.0 - from.0;
+            let dy = to.1 - from.1;
+            let len2 = dx * dx + dy * dy;
+            if len2 <= 1e-12 {
+                return (px - from.0).hypot(py - from.1);
+            }
+            let t = (((px - from.0) * dx + (py - from.1) * dy) / len2).clamp(0.0, 1.0);
+            let qx = from.0 + dx * t;
+            let qy = from.1 + dy * t;
+            (px - qx).hypot(py - qy)
+        }
+        PathSeg2D::Arc { to, center, ccw } => {
+            let r = (from.0 - center.0).hypot(from.1 - center.1);
+            let a0 = (from.1 - center.1).atan2(from.0 - center.0);
+            let a1 = (to.1 - center.1).atan2(to.0 - center.0);
+            let sweep = arc_sweep(a0, a1, ccw);
+            let ap = (py - center.1).atan2(px - center.0);
+            let tau = std::f64::consts::TAU;
+            let mut rel = ap - a0;
+            let on_arc = if ccw {
+                while rel < -1e-9 {
+                    rel += tau;
+                }
+                while rel >= tau - 1e-9 {
+                    rel -= tau;
+                }
+                rel <= sweep + 1e-6
+            } else {
+                while rel > 1e-9 {
+                    rel -= tau;
+                }
+                while rel <= -tau + 1e-9 {
+                    rel += tau;
+                }
+                rel >= sweep - 1e-6
+            };
+            if on_arc {
+                ((px - center.0).hypot(py - center.1) - r).abs()
+            } else {
+                (px - from.0)
+                    .hypot(py - from.1)
+                    .min((px - to.0).hypot(py - to.1))
+            }
+        }
+    }
+}
+
+fn dist_point_to_contour_path(px: f64, py: f64, path: &ContourPath2D) -> f64 {
+    let mut cur = path.start;
+    let mut best = (px - cur.0).hypot(py - cur.1);
+    for seg in &path.segs {
+        let d = dist_point_to_seg(px, py, cur, seg);
+        if d < best {
+            best = d;
+        }
+        cur = match *seg {
+            PathSeg2D::Line { to } => to,
+            PathSeg2D::Arc { to, .. } => to,
+        };
+    }
+    best
+}
+
+/// Cumulative per-stage wall/slot coverage produced by a prior milling operation
+/// (`profile_outside`, `profile_inside`, `slot`, `pocket`, `rest_pocket`) on a contour.
+/// Used to intersect multi-stage `edge_break` spans with walls that have ACTUALLY been
+/// milled by Stage `0..=k`, preventing short chamfer tools from plunging into uncut stock.
+#[derive(Debug, Clone)]
+pub(crate) enum MilledCoverageKind {
+    /// Entire contour wall was milled intact in stage `s_idx`.
+    WholeAtStage(usize),
+    /// Contour wall/slot toolpaths milled in each stage `0..N` at signed `offset` from the nominal wall.
+    Paths {
+        offset: f64,
+        stage_paths: Vec<Vec<ContourPath2D>>,
+    },
+    /// Narrow-slot pocket decomposition along centerline `axis`.
+    NarrowSlot {
+        axis: NarrowSlotAxis,
+        stage_segs: Vec<Vec<NarrowSlotStageSeg>>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ContourMilledStagePlan {
+    pub(crate) contour_name: String,
+    pub(crate) transform_sig: [i64; 7],
+    pub(crate) kind: MilledCoverageKind,
+}
+
+fn edge_break_signed_offset(
+    op: &ExpandedOp,
+    tool: &HashMap<String, EvalVal>,
+    cont: &EvaluatedContour,
+) -> (bool, f64) {
+    let ins = op.fields.get("side").and_then(EvalVal::as_str) == Some("inside");
+    if contour_is_pre_offset(cont) {
+        return (ins, 0.0);
+    }
+    let tip_r = tool
+        .get("tip_dia")
+        .and_then(EvalVal::as_qty)
+        .map(|q| q.value * 0.5)
+        .unwrap_or_else(|| eval_mm(tool.get("tip_rad")).unwrap_or(0.2))
+        .max(0.0);
+    let tip_off = eval_mm(op.fields.get("tip_offset")).unwrap_or(0.5).max(0.0);
+    let angle_deg = tool
+        .get("angle")
+        .and_then(EvalVal::as_qty)
+        .map(|q| q.value)
+        .unwrap_or(90.0)
+        .clamp(10.0, 170.0);
+    let half_tan = (angle_deg * 0.5).to_radians().tan();
+    let center_off = tip_r + tip_off * half_tan;
+    (ins, if ins { -center_off } else { center_off })
+}
+
+fn point_milled_by_stage(
+    px: f64,
+    py: f64,
+    nx: f64,
+    ny: f64,
+    eb_offset: f64,
+    stage_idx: usize,
+    milled_plans: &[&ContourMilledStagePlan],
+) -> bool {
+    for mp in milled_plans {
+        let ok = match &mp.kind {
+            MilledCoverageKind::WholeAtStage(s) => stage_idx >= *s,
+            MilledCoverageKind::NarrowSlot { axis, stage_segs } => {
+                let s_proj = (px - axis.cx) * axis.ux + (py - axis.cy) * axis.uy;
+                let check_seg = |seg: &NarrowSlotStageSeg| -> bool {
+                    if s_proj < -axis.half_c - 0.1 {
+                        seg.has_neg_cap
+                    } else if s_proj > axis.half_c + 0.1 {
+                        seg.has_pos_cap
+                    } else {
+                        s_proj >= seg.s_start - 0.05 && s_proj <= seg.s_end + 0.05
+                    }
+                };
+                let any_all = stage_segs.iter().any(|segs| segs.iter().any(check_seg));
+                if !any_all {
+                    // Fallback: check nearest stage covering `s_proj`
+                    let mut best_all = f64::INFINITY;
+                    let mut best_cum = f64::INFINITY;
+                    for (si, segs) in stage_segs.iter().enumerate() {
+                        for seg in segs {
+                            let d = if s_proj < seg.s_start {
+                                seg.s_start - s_proj
+                            } else if s_proj > seg.s_end {
+                                s_proj - seg.s_end
+                            } else {
+                                0.0
+                            };
+                            if d < best_all {
+                                best_all = d;
+                            }
+                            if si <= stage_idx && d < best_cum {
+                                best_cum = d;
+                            }
+                        }
+                    }
+                    best_cum <= best_all + 0.05
+                } else {
+                    stage_segs
+                        .iter()
+                        .take(stage_idx + 1)
+                        .any(|segs| segs.iter().any(check_seg))
+                }
+            }
+            MilledCoverageKind::Paths { offset, stage_paths } => {
+                let delta = *offset - eb_offset;
+                let mx = px + nx * delta;
+                let my = py + ny * delta;
+                let mut best_all = f64::INFINITY;
+                let mut best_cum = f64::INFINITY;
+                for (si, paths) in stage_paths.iter().enumerate() {
+                    for p in paths {
+                        let d = dist_point_to_contour_path(mx, my, p);
+                        if d < best_all {
+                            best_all = d;
+                        }
+                        if si <= stage_idx && d < best_cum {
+                            best_cum = d;
+                        }
+                    }
+                }
+                // `best_cum <= best_all + 0.05` is 0.05mm exact along milled walls/fillets
+                // and naturally handles sharp inner corners where no stage reaches 0.0mm.
+                !best_all.is_finite() || best_cum <= best_all + 0.05
+            }
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+pub(crate) fn contour_transform_sig(t: &crate::expander::Transform2D) -> [i64; 7] {
+    let q = |v: f64| (v * 10000.0).round() as i64;
+    [q(t.a), q(t.b), q(t.tx), q(t.c), q(t.d), q(t.ty), q(t.dz)]
+}
+
+/// Computes cumulative per-stage milled wall coverage plans for all `profile_outside`,
+/// `profile_inside`, `slot`, `pocket`, and `rest_pocket` operations in `setup` that mill
+/// `(target_contour, target_xsig)`. Deterministic both before and after
+/// `distribute_multistage_program`, matching `face_mill_plans_for_setup`.
+pub(crate) fn contour_milled_plans_for_setup(
+    prog: &ExpandedProgram,
+    setup: &ExpandedSetup,
+    cfg: &StageConfig,
+    target_contour: &str,
+    target_xsig: [i64; 7],
+    face_plans: &[(f64, FaceMillStagePlan)],
+) -> Vec<ContourMilledStagePlan> {
+    let cut_dir = setup
+        .safety
+        .get("cut_direction")
+        .and_then(EvalVal::as_str)
+        .unwrap_or("climb");
+    let n_stages = cfg.stages.len();
+    let mut seen: BTreeSet<(String, String, i64, i64, i64, usize)> = BTreeSet::new();
+    let mut out = Vec::new();
+
+    for step in &setup.steps {
+        for op in &step.ops {
+            let tname = op.fields.get("tool").and_then(EvalVal::as_str).unwrap_or("");
+            let Some(tool) = prog.tools.get(tname) else {
+                continue;
+            };
+            let op_xsig = contour_transform_sig(&op.transform);
+            if op_xsig != target_xsig {
+                continue;
+            }
+            let op_z_top = op_top_z(op);
+            let op_z_bot = op_bottom_z(op, tool);
+            let min_s = op
+                .fields
+                .get("_ms_min_stage")
+                .and_then(EvalVal::as_qty)
+                .map(|q| q.value.round() as usize)
+                .unwrap_or(0);
+            let ms_mode = op.fields.get("_ms_stage_mode").and_then(EvalVal::as_str);
+            let ms_stage_idx = op
+                .fields
+                .get("_ms_stage_index")
+                .and_then(EvalVal::as_qty)
+                .map(|q| q.value.round() as usize);
+
+            match op.kind.as_str() {
+                "profile_outside" | "profile_inside" => {
+                    if op.kind == "profile_outside"
+                        && op.fields.get("sides").and_then(EvalVal::as_str).unwrap_or("all") != "all"
+                    {
+                        continue;
+                    }
+                    let Some(cname) = op.fields.get("contour").and_then(EvalVal::as_str) else {
+                        continue;
+                    };
+                    if cname != target_contour {
+                        continue;
+                    }
+                    let Some(cont) = prog.contours.get(cname) else {
+                        continue;
+                    };
+                    let leave_w = eval_mm(op.fields.get("leave_wall")).unwrap_or(0.0);
+                    let dedup_key = (
+                        op.kind.clone(),
+                        tname.to_string(),
+                        (op_z_top * 100.0).round() as i64,
+                        (op_z_bot * 100.0).round() as i64,
+                        (leave_w * 1000.0).round() as i64,
+                        min_s,
+                    );
+                    if !seen.insert(dedup_key) {
+                        continue;
+                    }
+                    if ms_mode == Some("full") {
+                        if let Some(si) = ms_stage_idx {
+                            out.push(ContourMilledStagePlan {
+                                contour_name: cname.to_string(),
+                                transform_sig: op_xsig,
+                                kind: MilledCoverageKind::WholeAtStage(si),
+                            });
+                            continue;
+                        }
+                    }
+                    let tdia = eval_mm(tool.get("dia")).unwrap_or(10.0);
+                    let tr = tdia * 0.5;
+                    let ins = op.kind == "profile_inside";
+                    let raw_off = if ins { -(tr + leave_w) } else { tr + leave_w };
+                    let eff_off = if contour_is_pre_offset(cont) { 0.0 } else { raw_off };
+                    let rings = contour_paths(cont, eff_off, &op.transform, ins, cut_dir);
+                    let prefer_whole = leave_w <= 1e-6;
+                    let mut stage_paths: Vec<Vec<ContourPath2D>> = vec![Vec::new(); n_stages];
+                    for ring in &rings {
+                        let cplan = plan_contour_stages(
+                            cfg,
+                            ring,
+                            tool,
+                            op_z_top,
+                            op_z_bot,
+                            min_s,
+                            prefer_whole,
+                            face_plans,
+                        );
+                        for (si, sp) in cplan.stage_paths.into_iter().enumerate() {
+                            for (p, _) in sp {
+                                stage_paths[si].push(p);
+                            }
+                        }
+                    }
+                    out.push(ContourMilledStagePlan {
+                        contour_name: cname.to_string(),
+                        transform_sig: op_xsig,
+                        kind: MilledCoverageKind::Paths {
+                            offset: eff_off,
+                            stage_paths,
+                        },
+                    });
+                }
+                "slot" => {
+                    let bname = op
+                        .fields
+                        .get("contour")
+                        .or_else(|| op.fields.get("boundary"))
+                        .and_then(EvalVal::as_str);
+                    if bname != Some(target_contour) {
+                        continue;
+                    }
+                    let Some(cont) = prog.contours.get(target_contour) else {
+                        continue;
+                    };
+                    let leave_w = eval_mm(op.fields.get("leave_wall")).unwrap_or(0.0);
+                    let dedup_key = (
+                        op.kind.clone(),
+                        tname.to_string(),
+                        (op_z_top * 100.0).round() as i64,
+                        (op_z_bot * 100.0).round() as i64,
+                        (leave_w * 1000.0).round() as i64,
+                        min_s,
+                    );
+                    if !seen.insert(dedup_key) {
+                        continue;
+                    }
+                    let tdia = eval_mm(tool.get("dia")).unwrap_or(10.0);
+                    let tr = tdia * 0.5;
+                    let slot_inset = if contour_is_pre_offset(cont) { 0.0 } else { tr + leave_w };
+                    let rings = extract_slot_op_paths(prog, op, tool, cut_dir);
+                    let mut stage_paths: Vec<Vec<ContourPath2D>> = vec![Vec::new(); n_stages];
+                    for ring in &rings {
+                        let cplan = plan_contour_stages(
+                            cfg,
+                            ring,
+                            tool,
+                            op_z_top,
+                            op_z_bot,
+                            min_s,
+                            true,
+                            face_plans,
+                        );
+                        for (si, sp) in cplan.stage_paths.into_iter().enumerate() {
+                            for (p, _) in sp {
+                                stage_paths[si].push(p);
+                            }
+                        }
+                    }
+                    out.push(ContourMilledStagePlan {
+                        contour_name: target_contour.to_string(),
+                        transform_sig: op_xsig,
+                        kind: MilledCoverageKind::Paths {
+                            offset: -slot_inset,
+                            stage_paths,
+                        },
+                    });
+                }
+                "pocket" | "rest_pocket" => {
+                    let bname = op
+                        .fields
+                        .get("boundary")
+                        .or_else(|| op.fields.get("contour"))
+                        .and_then(EvalVal::as_str);
+                    let matches_boundary = bname == Some(target_contour);
+                    let matches_island = op.fields.get("islands").is_some_and(|v| match v {
+                        EvalVal::Str(s) => s == target_contour,
+                        EvalVal::List(items) => items
+                            .iter()
+                            .any(|it| it.as_str() == Some(target_contour)),
+                        _ => false,
+                    });
+                    if !matches_boundary && !matches_island {
+                        continue;
+                    }
+                    let leave_w = eval_mm(op.fields.get("leave_wall")).unwrap_or(0.0);
+                    let dedup_key = (
+                        format!("{}:{}", op.kind, if matches_boundary { "b" } else { "i" }),
+                        tname.to_string(),
+                        (op_z_top * 100.0).round() as i64,
+                        (op_z_bot * 100.0).round() as i64,
+                        (leave_w * 1000.0).round() as i64,
+                        min_s,
+                    );
+                    if !seen.insert(dedup_key) {
+                        continue;
+                    }
+                    let pplan = plan_pocket_stages(prog, op, cfg, tool, cut_dir, min_s, face_plans);
+                    let tdia = eval_mm(tool.get("dia")).unwrap_or(10.0);
+                    let tr = tdia * 0.5;
+                    match pplan.kind {
+                        PocketSplitKind::Atomic(s_idx) => {
+                            out.push(ContourMilledStagePlan {
+                                contour_name: target_contour.to_string(),
+                                transform_sig: op_xsig,
+                                kind: MilledCoverageKind::WholeAtStage(s_idx),
+                            });
+                        }
+                        PocketSplitKind::NarrowSlot { axis, stage_segs } if matches_boundary => {
+                            out.push(ContourMilledStagePlan {
+                                contour_name: target_contour.to_string(),
+                                transform_sig: op_xsig,
+                                kind: MilledCoverageKind::NarrowSlot { axis, stage_segs },
+                            });
+                        }
+                        PocketSplitKind::General2D { stage_regions } => {
+                            let cont = prog.contours.get(target_contour);
+                            let pre_off = cont.is_some_and(contour_is_pre_offset);
+                            let off = if pre_off {
+                                0.0
+                            } else if matches_boundary {
+                                -(tr + leave_w)
+                            } else {
+                                tr + leave_w
+                            };
+                            let stage_paths: Vec<Vec<ContourPath2D>> = stage_regions
+                                .into_iter()
+                                .map(|reg| {
+                                    let src = if matches_boundary {
+                                        reg.wall_paths
+                                    } else {
+                                        reg.island_paths
+                                    };
+                                    src.into_iter().map(|(p, _)| p).collect()
+                                })
+                                .collect();
+                            out.push(ContourMilledStagePlan {
+                                contour_name: target_contour.to_string(),
+                                transform_sig: op_xsig,
+                                kind: MilledCoverageKind::Paths {
+                                    offset: off,
+                                    stage_paths,
+                                },
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out
 }
 
 fn extract_subpath(params: &[SegParam], s0: f64, s1: f64) -> Option<ContourPath2D> {
@@ -3281,6 +3805,50 @@ fn stage_finished_top_z(
     z_out
 }
 
+/// True if every point along `path` is completely clear of `stage`'s clamps (with tool/holder clearance),
+/// has already been faced by `stage.index` if `face_plans` apply, AND has already been milled by
+/// cumulative stages `0..=stage.index` of any `milled_plans` (used for `edge_break`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn contour_path_clear_in_stage_with_milled(
+    path: &ContourPath2D,
+    stage: &WorkholdingStage,
+    tool: &HashMap<String, EvalVal>,
+    op_z_top: f64,
+    op_z_bot: f64,
+    base_clearance: f64,
+    face_plans: &[(f64, FaceMillStagePlan)],
+    eb_offset: f64,
+    milled_plans: &[&ContourMilledStagePlan],
+) -> bool {
+    let (params, total_len, _) = parameterize_path(path);
+    if total_len <= 1e-4 {
+        return true;
+    }
+    let is_ccw = if !milled_plans.is_empty() {
+        path_is_ccw(&params, total_len)
+    } else {
+        true
+    };
+    let step = 1.0f64;
+    let n = ((total_len / step).ceil() as usize).max(8);
+    for i in 0..=n {
+        let s = total_len * (i as f64) / (n as f64);
+        let ((x, y), (tx, ty)) = eval_path_pos_tangent_at(&params, total_len, s);
+        if !point_clear_of_stage(x, y, stage, tool, op_z_bot, base_clearance)
+            || !point_face_ready(x, y, 0.5, stage.index, op_z_top, face_plans)
+        {
+            return false;
+        }
+        if !milled_plans.is_empty() {
+            let (nx, ny) = if is_ccw { (ty, -tx) } else { (-ty, tx) };
+            if !point_milled_by_stage(x, y, nx, ny, eb_offset, stage.index, milled_plans) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// True if every point along `path` is completely clear of `stage`'s clamps (with tool/holder clearance)
 /// AND has already been faced by `stage.index` if `face_plans` apply.
 pub(crate) fn contour_path_clear_in_stage(
@@ -3292,22 +3860,17 @@ pub(crate) fn contour_path_clear_in_stage(
     base_clearance: f64,
     face_plans: &[(f64, FaceMillStagePlan)],
 ) -> bool {
-    let (params, total_len, _) = parameterize_path(path);
-    if total_len <= 1e-4 {
-        return true;
-    }
-    let step = 1.0f64;
-    let n = ((total_len / step).ceil() as usize).max(8);
-    for i in 0..=n {
-        let s = total_len * (i as f64) / (n as f64);
-        let (x, y) = eval_path_at(&params, total_len, s);
-        if !point_clear_of_stage(x, y, stage, tool, op_z_bot, base_clearance)
-            || !point_face_ready(x, y, 0.5, stage.index, op_z_top, face_plans)
-        {
-            return false;
-        }
-    }
-    true
+    contour_path_clear_in_stage_with_milled(
+        path,
+        stage,
+        tool,
+        op_z_top,
+        op_z_bot,
+        base_clearance,
+        face_plans,
+        0.0,
+        &[],
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -3333,6 +3896,35 @@ pub(crate) fn plan_contour_stages(
     prefer_atomic_whole: bool,
     face_plans: &[(f64, FaceMillStagePlan)],
 ) -> ContourStagePlan {
+    plan_contour_stages_with_milled(
+        cfg,
+        path,
+        tool,
+        op_z_top,
+        op_z_bot,
+        min_stage,
+        prefer_atomic_whole,
+        face_plans,
+        0.0,
+        &[],
+    )
+}
+
+/// Splits a contour path across `cfg.stages` while also intersecting each stage `k` against
+/// cumulative Stage `0..=k` milled coverage (`milled_plans`) when non-empty (e.g. `edge_break`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_contour_stages_with_milled(
+    cfg: &StageConfig,
+    path: &ContourPath2D,
+    tool: &HashMap<String, EvalVal>,
+    op_z_top: f64,
+    op_z_bot: f64,
+    min_stage: usize,
+    prefer_atomic_whole: bool,
+    face_plans: &[(f64, FaceMillStagePlan)],
+    eb_offset: f64,
+    milled_plans: &[&ContourMilledStagePlan],
+) -> ContourStagePlan {
     let n_stages = cfg.stages.len();
     let mut stage_paths: Vec<Vec<(ContourPath2D, bool)>> = vec![Vec::new(); n_stages];
     let (params, total_len, is_closed) = parameterize_path(path);
@@ -3346,7 +3938,7 @@ pub(crate) fn plan_contour_stages(
     // Check if an atomic whole-contour assignment is possible (ideal for finish passes & holes!)
     if prefer_atomic_whole {
         for s_idx in min_stage..n_stages {
-            if contour_path_clear_in_stage(
+            if contour_path_clear_in_stage_with_milled(
                 path,
                 &cfg.stages[s_idx],
                 tool,
@@ -3354,6 +3946,8 @@ pub(crate) fn plan_contour_stages(
                 op_z_bot,
                 cfg.clamp_clearance_mm,
                 face_plans,
+                eb_offset,
+                milled_plans,
             ) {
                 stage_paths[s_idx].push((path.clone(), is_closed));
                 return ContourStagePlan {
@@ -3368,8 +3962,13 @@ pub(crate) fn plan_contour_stages(
     let n_bins = ((total_len / 0.5).ceil() as usize).clamp(32, 4000);
     let ds = total_len / (n_bins as f64);
     let mut covered = vec![false; n_bins];
+    let is_ccw = if !milled_plans.is_empty() {
+        path_is_ccw(&params, total_len)
+    } else {
+        true
+    };
 
-    // Precompute per-stage bin clearance (clamp clearance + top-face readiness)
+    // Precompute per-stage bin clearance (clamp clearance + top-face readiness + milled wall readiness)
     let mut stage_clear: Vec<Vec<bool>> = vec![vec![false; n_bins]; n_stages];
     for s_idx in min_stage..n_stages {
         let stage = &cfg.stages[s_idx];
@@ -3377,14 +3976,26 @@ pub(crate) fn plan_contour_stages(
             let s_a = (i as f64) * ds;
             let s_m = (i as f64 + 0.5) * ds;
             let s_b = ((i + 1) as f64) * ds;
-            let (xa, ya) = eval_path_at(&params, total_len, s_a);
-            let (xm, ym) = eval_path_at(&params, total_len, s_m);
-            let (xb, yb) = eval_path_at(&params, total_len, s_b);
+            let ((xa, ya), (txa, tya)) = eval_path_pos_tangent_at(&params, total_len, s_a);
+            let ((xm, ym), (txm, tym)) = eval_path_pos_tangent_at(&params, total_len, s_m);
+            let ((xb, yb), (txb, tyb)) = eval_path_pos_tangent_at(&params, total_len, s_b);
+            let milled_ok = if milled_plans.is_empty() {
+                true
+            } else {
+                let norm = |tx: f64, ty: f64| if is_ccw { (ty, -tx) } else { (-ty, tx) };
+                let (nxa, nya) = norm(txa, tya);
+                let (nxm, nym) = norm(txm, tym);
+                let (nxb, nyb) = norm(txb, tyb);
+                point_milled_by_stage(xa, ya, nxa, nya, eb_offset, s_idx, milled_plans)
+                    && point_milled_by_stage(xm, ym, nxm, nym, eb_offset, s_idx, milled_plans)
+                    && point_milled_by_stage(xb, yb, nxb, nyb, eb_offset, s_idx, milled_plans)
+            };
             stage_clear[s_idx][i] =
                 point_clear_of_stage(xa, ya, stage, tool, op_z_bot, cfg.clamp_clearance_mm)
                     && point_clear_of_stage(xm, ym, stage, tool, op_z_bot, cfg.clamp_clearance_mm)
                     && point_clear_of_stage(xb, yb, stage, tool, op_z_bot, cfg.clamp_clearance_mm)
-                    && point_face_ready(xm, ym, 0.5, s_idx, op_z_top, face_plans);
+                    && point_face_ready(xm, ym, 0.5, s_idx, op_z_top, face_plans)
+                    && milled_ok;
         }
     }
 
@@ -5338,6 +5949,7 @@ pub fn validate_multistage_setup(
         .filter_map(|o| eval_mm(o.fields.get("to_z")))
         .fold(0.0_f64, f64::min);
     let empty_recovery: HashMap<usize, crate::motion::StageRecoveryOverride> = HashMap::new();
+    let mut active_contour_milled: Vec<ContourMilledStagePlan> = Vec::new();
 
     for step in &setup.steps {
         let st_title = step.title.as_str();
@@ -5682,24 +6294,38 @@ pub fn validate_multistage_setup(
                     let Some(cont) = cname.and_then(|n| prog.contours.get(n)) else {
                         continue;
                     };
+                    let op_xsig = contour_transform_sig(&op.transform);
                     let tdia = eval_mm(tool.get("dia")).unwrap_or(10.0);
                     let tr = tdia * 0.5;
-                    let (inside, offset, leave_w) = if op.kind == "edge_break" {
-                        let tip_r = eval_mm(tool.get("tip_rad")).unwrap_or(0.2);
-                        let ins = op.fields.get("side").and_then(EvalVal::as_str) == Some("inside");
-                        (ins, if ins { -(tip_r + 0.5) } else { tip_r + 0.5 }, 0.0)
+                    let (inside, eff_off, leave_w) = if op.kind == "edge_break" {
+                        let (ins, off) = edge_break_signed_offset(op, tool, cont);
+                        (ins, off, 0.0)
                     } else {
                         let lw = eval_mm(op.fields.get("leave_wall")).unwrap_or(0.0);
                         let ins = op.kind == "profile_inside";
-                        (ins, if ins { -(tr + lw) } else { tr + lw }, lw)
+                        let raw_off = if ins { -(tr + lw) } else { tr + lw };
+                        let eoff = if contour_is_pre_offset(cont) { 0.0 } else { raw_off };
+                        (ins, eoff, lw)
                     };
-                    let eff_off = if contour_is_pre_offset(cont) { 0.0 } else { offset };
                     let rings = contour_paths(cont, eff_off, &op.transform, inside, cut_dir);
-                    let op_xsig = transform_sig_2d(&op.transform);
                     let mut active_stages: BTreeSet<usize> = BTreeSet::new();
+                    let matching_milled: Vec<&ContourMilledStagePlan> = if op.kind == "edge_break" {
+                        cname
+                            .map(|cn| {
+                                active_contour_milled
+                                    .iter()
+                                    .filter(|m| m.contour_name == cn && m.transform_sig == op_xsig)
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    let mut milled_stage_paths: Vec<Vec<ContourPath2D>> =
+                        vec![Vec::new(); cfg.stages.len()];
                     for ring in &rings {
                         let prefer_whole = op.kind == "edge_break" || leave_w <= 1e-6;
-                        let cplan = plan_contour_stages(
+                        let cplan = plan_contour_stages_with_milled(
                             cfg,
                             ring,
                             tool,
@@ -5708,6 +6334,8 @@ pub fn validate_multistage_setup(
                             0,
                             prefer_whole,
                             &active_face_plans,
+                            eff_off,
+                            &matching_milled,
                         );
                         if !cplan.uncovered_samples.is_empty() {
                             let (ux, uy) = cplan.uncovered_samples[0];
@@ -5754,6 +6382,28 @@ pub fn validate_multistage_setup(
                                     None,
                                 );
                             }
+                        }
+                        if op.kind != "edge_break" {
+                            for (si, sp) in cplan.stage_paths.into_iter().enumerate() {
+                                for (p, _) in sp {
+                                    milled_stage_paths[si].push(p);
+                                }
+                            }
+                        }
+                    }
+                    if op.kind != "edge_break"
+                        && (op.kind != "profile_outside"
+                            || op.fields.get("sides").and_then(EvalVal::as_str).unwrap_or("all") == "all")
+                    {
+                        if let Some(cn) = cname {
+                            active_contour_milled.push(ContourMilledStagePlan {
+                                contour_name: cn.to_string(),
+                                transform_sig: op_xsig,
+                                kind: MilledCoverageKind::Paths {
+                                    offset: eff_off,
+                                    stage_paths: milled_stage_paths,
+                                },
+                            });
                         }
                     }
                     if let Some(&last_s) = active_stages.iter().next_back() {
@@ -5807,8 +6457,18 @@ pub fn validate_multistage_setup(
                         .or_else(|| op.fields.get("boundary"))
                         .and_then(EvalVal::as_str);
                     let cname_disp = cname.unwrap_or("slot");
-                    let op_xsig = transform_sig_2d(&op.transform);
+                    let op_xsig = contour_transform_sig(&op.transform);
                     let mut active_stages: BTreeSet<usize> = BTreeSet::new();
+                    let tdia = eval_mm(tool.get("dia")).unwrap_or(10.0);
+                    let tr = tdia * 0.5;
+                    let leave_w = eval_mm(op.fields.get("leave_wall")).unwrap_or(0.0);
+                    let slot_off = if cname.and_then(|cn| prog.contours.get(cn)).is_some_and(contour_is_pre_offset) {
+                        0.0
+                    } else {
+                        -(tr + leave_w)
+                    };
+                    let mut milled_stage_paths: Vec<Vec<ContourPath2D>> =
+                        vec![Vec::new(); cfg.stages.len()];
                     for ring in &rings {
                         let cplan = plan_contour_stages(
                             cfg,
@@ -5843,6 +6503,11 @@ pub fn validate_multistage_setup(
                                 }
                             }
                         }
+                        for (si, sp) in cplan.stage_paths.into_iter().enumerate() {
+                            for (p, _) in sp {
+                                milled_stage_paths[si].push(p);
+                            }
+                        }
                     }
                     if let Some(&last_s) = active_stages.iter().next_back() {
                         if let Some(cn) = cname {
@@ -5851,7 +6516,6 @@ pub fn validate_multistage_setup(
                                 *entry = last_s;
                             }
                         }
-                        let tdia = eval_mm(tool.get("dia")).unwrap_or(10.0);
                         let half_w = eval_mm(op.fields.get("width"))
                             .unwrap_or(tdia)
                             .max(tdia)
@@ -5911,6 +6575,18 @@ pub fn validate_multistage_setup(
                             }
                         }
                     }
+                    if let Some(cn) = cname {
+                        if prog.contours.contains_key(cn) {
+                            active_contour_milled.push(ContourMilledStagePlan {
+                                contour_name: cn.to_string(),
+                                transform_sig: op_xsig,
+                                kind: MilledCoverageKind::Paths {
+                                    offset: slot_off,
+                                    stage_paths: milled_stage_paths,
+                                },
+                            });
+                        }
+                    }
                 }
                 "pocket" | "rest_pocket" => {
                     let bname = op
@@ -5918,7 +6594,7 @@ pub fn validate_multistage_setup(
                         .get("boundary")
                         .or_else(|| op.fields.get("contour"))
                         .and_then(EvalVal::as_str);
-                    let op_xsig = transform_sig_2d(&op.transform);
+                    let op_xsig = contour_transform_sig(&op.transform);
                     let pplan = plan_pocket_stages(
                         prog,
                         op,
@@ -6015,6 +6691,46 @@ pub fn validate_multistage_setup(
                                         }
                                     }
                                 }
+                            }
+                        }
+                    }
+                    if let Some(bn) = bname {
+                        let tdia = eval_mm(tool.get("dia")).unwrap_or(10.0);
+                        let tr = tdia * 0.5;
+                        let leave_w = eval_mm(op.fields.get("leave_wall")).unwrap_or(0.0);
+                        let off = if prog.contours.get(bn).is_some_and(contour_is_pre_offset) {
+                            0.0
+                        } else {
+                            -(tr + leave_w)
+                        };
+                        match pplan.kind {
+                            PocketSplitKind::Atomic(s_idx) => {
+                                active_contour_milled.push(ContourMilledStagePlan {
+                                    contour_name: bn.to_string(),
+                                    transform_sig: op_xsig,
+                                    kind: MilledCoverageKind::WholeAtStage(s_idx),
+                                });
+                            }
+                            PocketSplitKind::NarrowSlot { axis, stage_segs } => {
+                                active_contour_milled.push(ContourMilledStagePlan {
+                                    contour_name: bn.to_string(),
+                                    transform_sig: op_xsig,
+                                    kind: MilledCoverageKind::NarrowSlot { axis, stage_segs },
+                                });
+                            }
+                            PocketSplitKind::General2D { stage_regions } => {
+                                let stage_paths: Vec<Vec<ContourPath2D>> = stage_regions
+                                    .into_iter()
+                                    .map(|reg| reg.wall_paths.into_iter().map(|(p, _)| p).collect())
+                                    .collect();
+                                active_contour_milled.push(ContourMilledStagePlan {
+                                    contour_name: bn.to_string(),
+                                    transform_sig: op_xsig,
+                                    kind: MilledCoverageKind::Paths {
+                                        offset: off,
+                                        stage_paths,
+                                    },
+                                });
                             }
                         }
                     }
@@ -6198,9 +6914,10 @@ pub fn distribute_multistage_program_with_options(
             .unwrap_or("climb");
 
         // Pre-stage steps (e.g. `locate_datum` in Op 2 before any cutting)
-        let mut pre_stage_ops: Vec<(String, ExpandedOp)> = Vec::new();
-        // Per-stage ordered list of (step_title, op)
-        let mut stage_buckets: Vec<Vec<(String, ExpandedOp)>> = vec![Vec::new(); n_stages];
+        let mut pre_stage_ops: Vec<(String, Option<String>, ExpandedOp)> = Vec::new();
+        // Per-stage ordered list of (step_title, optional_split_tag, op)
+        let mut stage_buckets: Vec<Vec<(String, Option<String>, ExpandedOp)>> =
+            vec![Vec::new(); n_stages];
 
         // Track per-stage initial & finished Z surfaces for voxel sim, compiler, hole_opt, CAD & certifier
         let mut setup_stage_initial_z: Vec<f64> = vec![0.0; n_stages];
@@ -6226,14 +6943,12 @@ pub fn distribute_multistage_program_with_options(
         let mut prior_necks: Vec<PriorNeckFeature> = Vec::new();
         let mut tool_last_stage: HashMap<String, usize> = HashMap::new();
         let mut active_face_plans: Vec<(f64, FaceMillStagePlan)> = Vec::new();
+        let mut active_contour_milled: Vec<ContourMilledStagePlan> = Vec::new();
         let mut prev_op_stages: Vec<usize> = vec![0];
         let mut recovery_notes: Vec<String> = Vec::new();
 
         let hole_key = |x: f64, y: f64| -> (i64, i64) { ((x * 100.0).round() as i64, (y * 100.0).round() as i64) };
-        let transform_sig = |t: &crate::expander::Transform2D| -> [i64; 7] {
-            let q = |v: f64| (v * 10000.0).round() as i64;
-            [q(t.a), q(t.b), q(t.tx), q(t.c), q(t.d), q(t.ty), q(t.dz)]
-        };
+        let transform_sig = contour_transform_sig;
         let inject_stage_local_top_z = |sop: &mut ExpandedOp,
                                         s_idx: usize,
                                         face_plans: &[(f64, FaceMillStagePlan)]| {
@@ -6280,9 +6995,14 @@ pub fn distribute_multistage_program_with_options(
         let mut seen_any_cut = false;
 
         for step in &setup.steps {
+            let step_start_lens: Vec<usize> = stage_buckets.iter().map(Vec::len).collect();
+            let mut step_total_holes = 0usize;
+            let mut step_stage_holes: Vec<usize> = vec![0; n_stages];
+            let mut step_work_stages: BTreeSet<usize> = BTreeSet::new();
+
             for op in &step.ops {
                 if matches!(op.kind.as_str(), "locate_datum" | "datum_pickup" | "reclamp") && !seen_any_cut {
-                    pre_stage_ops.push((step.title.clone(), op.clone()));
+                    pre_stage_ops.push((step.title.clone(), None, op.clone()));
                     continue;
                 }
                 if op.kind == "clamp_swap" {
@@ -6302,7 +7022,7 @@ pub fn distribute_multistage_program_with_options(
                     let tname = op.fields.get("tool").and_then(EvalVal::as_str).unwrap_or("");
                     let used_stages: Vec<usize> = (0..n_stages)
                         .filter(|&s| {
-                            stage_buckets[s].iter().any(|(_, prev_op)| {
+                            stage_buckets[s].iter().any(|(_, _, prev_op)| {
                                 prev_op.kind != "check_tool"
                                     && prev_op.fields.get("tool").and_then(EvalVal::as_str) == Some(tname)
                             })
@@ -6338,7 +7058,7 @@ pub fn distribute_multistage_program_with_options(
                     };
                     for s in target_stages {
                         if stage_filter.allowed.get(s).copied().unwrap_or(true) {
-                            stage_buckets[s].push((step.title.clone(), op.clone()));
+                            stage_buckets[s].push((step.title.clone(), None, op.clone()));
                         }
                     }
                     continue;
@@ -6367,14 +7087,14 @@ pub fn distribute_multistage_program_with_options(
                     };
                     for s in target_stages {
                         if stage_filter.allowed.get(s).copied().unwrap_or(true) {
-                            stage_buckets[s].push((step.title.clone(), op.clone()));
+                            stage_buckets[s].push((step.title.clone(), None, op.clone()));
                         }
                     }
                     continue;
                 }
                 if op.kind == "dwell" {
                     if let Some(s) = (0..n_stages).find(|&i| stage_filter.allowed[i]) {
-                        stage_buckets[s].push((step.title.clone(), op.clone()));
+                        stage_buckets[s].push((step.title.clone(), None, op.clone()));
                     }
                     continue;
                 }
@@ -6419,10 +7139,11 @@ pub fn distribute_multistage_program_with_options(
                     if let Some(s) = chosen {
                         let mut sop = op.clone();
                         inject_stage_local_top_z(&mut sop, s, &active_face_plans);
-                        stage_buckets[s].push((step.title.clone(), sop));
+                        stage_buckets[s].push((step.title.clone(), None, sop));
                         if let Some(ctn) = info.cut_tool_name {
                             tool_last_stage.insert(ctn, s);
                         }
+                        step_work_stages.insert(s);
                         prev_op_stages = vec![s];
                     }
                     continue;
@@ -6432,7 +7153,7 @@ pub fn distribute_multistage_program_with_options(
                 let tool_name = op.fields.get("tool").and_then(EvalVal::as_str).unwrap_or("").to_string();
                 let Some(tool) = prog.tools.get(&tool_name) else {
                     if let Some(s) = (0..n_stages).find(|&i| stage_filter.allowed[i]) {
-                        stage_buckets[s].push((step.title.clone(), op.clone()));
+                        stage_buckets[s].push((step.title.clone(), None, op.clone()));
                     }
                     continue;
                 };
@@ -6551,7 +7272,7 @@ pub fn distribute_multistage_program_with_options(
                             sop.fields.insert("_ms_stage_mode".into(), EvalVal::Str("split".into()));
                             sop.fields
                                 .insert("_ms_emit_cad".into(), EvalVal::Bool(s_idx == last_active));
-                            stage_buckets[s_idx].push((step.title.clone(), sop));
+                            stage_buckets[s_idx].push((step.title.clone(), None, sop));
                             tool_last_stage.insert(tool_name.clone(), s_idx);
                         }
                         active_face_plans.push((min_stage_to_z, plan));
@@ -6583,7 +7304,7 @@ pub fn distribute_multistage_program_with_options(
                         if let Some(s) = chosen {
                             let mut sop = op.clone();
                             inject_stage_local_top_z(&mut sop, s, &active_face_plans);
-                            stage_buckets[s].push((step.title.clone(), sop));
+                            stage_buckets[s].push((step.title.clone(), None, sop));
                             tool_last_stage.insert(tool_name.clone(), s);
                         }
                     }
@@ -6626,13 +7347,14 @@ pub fn distribute_multistage_program_with_options(
                         if let Some(s) = chosen {
                             let mut sop = op.clone();
                             inject_stage_local_top_z(&mut sop, s, &active_face_plans);
-                            stage_buckets[s].push((step.title.clone(), sop));
+                            stage_buckets[s].push((step.title.clone(), None, sop));
                             tool_last_stage.insert(tool_name.clone(), s);
                         }
                     }
 
                     "spot_drill" | "drill" | "countersink" | "ream" | "bore" | "circle_mill" | "tap" | "thread_mill" => {
                         let pts = resolve_op_points(op, prog);
+                        step_total_holes += pts.len();
                         let (hole_r, orbit_r) = hole_op_footprint_and_orbit(op, tool, &prog.material);
                         let mut per_stage: Vec<Vec<(f64, f64)>> = vec![Vec::new(); n_stages];
                         for (px, py) in pts {
@@ -6664,6 +7386,7 @@ pub fn distribute_multistage_program_with_options(
                             if spts.is_empty() {
                                 continue;
                             }
+                            step_stage_holes[s_idx] += spts.len();
                             let mut sop = op.clone();
                             // Replace `at` with concrete already-transformed stage points and reset transform to identity
                             let ev_pts: Vec<EvalVal> = spts
@@ -6678,7 +7401,7 @@ pub fn distribute_multistage_program_with_options(
                             sop.fields.insert("at".into(), EvalVal::List(ev_pts));
                             sop.transform = Default::default();
                             inject_stage_local_top_z(&mut sop, s_idx, &active_face_plans);
-                            stage_buckets[s_idx].push((step.title.clone(), sop));
+                            stage_buckets[s_idx].push((step.title.clone(), None, sop));
                             tool_last_stage.insert(tool_name.clone(), s_idx);
                         }
                     }
@@ -6687,22 +7410,22 @@ pub fn distribute_multistage_program_with_options(
                         let cname = op.fields.get("contour").and_then(EvalVal::as_str);
                         let Some(cont) = cname.and_then(|n| prog.contours.get(n)) else {
                             if let Some(s) = (0..n_stages).find(|&i| stage_filter.allowed[i]) {
-                                stage_buckets[s].push((step.title.clone(), op.clone()));
+                                stage_buckets[s].push((step.title.clone(), None, op.clone()));
                             }
                             continue;
                         };
                         let tdia = eval_mm(tool.get("dia")).unwrap_or(10.0);
                         let tr = tdia * 0.5;
-                        let (inside, offset, leave_w) = if op.kind == "edge_break" {
-                            let tip_r = eval_mm(tool.get("tip_rad")).unwrap_or(0.2);
-                            let ins = op.fields.get("side").and_then(EvalVal::as_str) == Some("inside");
-                            (ins, if ins { -(tip_r + 0.5) } else { tip_r + 0.5 }, 0.0)
+                        let (inside, eff_off, leave_w) = if op.kind == "edge_break" {
+                            let (ins, off) = edge_break_signed_offset(op, tool, cont);
+                            (ins, off, 0.0)
                         } else {
                             let lw = eval_mm(op.fields.get("leave_wall")).unwrap_or(0.0);
                             let ins = op.kind == "profile_inside";
-                            (ins, if ins { -(tr + lw) } else { tr + lw }, lw)
+                            let raw_off = if ins { -(tr + lw) } else { tr + lw };
+                            let eoff = if contour_is_pre_offset(cont) { 0.0 } else { raw_off };
+                            (ins, eoff, lw)
                         };
-                        let eff_off = if contour_is_pre_offset(cont) { 0.0 } else { offset };
                         let rings = contour_paths(cont, eff_off, &op.transform, inside, cut_dir);
 
                         // Respect prior hole/contour dependencies (e.g. drill -> profile_inside -> edge_break)
@@ -6724,12 +7447,25 @@ pub fn distribute_multistage_program_with_options(
                             }
                         }
 
+                        let matching_milled: Vec<&ContourMilledStagePlan> = if op.kind == "edge_break" {
+                            cname
+                                .map(|cn| {
+                                    active_contour_milled
+                                        .iter()
+                                        .filter(|m| m.contour_name == cn && m.transform_sig == op_xsig)
+                                        .collect()
+                                })
+                                .unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
+
                         // If explicitly stage-filtered and single ring fits atomically in an allowed stage, run it there!
                         let filtered_atomic = if stage_filter.is_filtered && rings.len() == 1 {
                             (min_s..n_stages)
                                 .find(|&s| {
                                     stage_filter.allowed[s]
-                                        && contour_path_clear_in_stage(
+                                        && contour_path_clear_in_stage_with_milled(
                                             &rings[0],
                                             &cfg.stages[s],
                                             tool,
@@ -6737,13 +7473,15 @@ pub fn distribute_multistage_program_with_options(
                                             op_z_bot,
                                             cfg.clamp_clearance_mm,
                                             &active_face_plans,
+                                            eff_off,
+                                            &matching_milled,
                                         )
                                 })
                                 .or_else(|| {
                                     if min_s > 0 {
                                         (0..min_s).find(|&s| {
                                             stage_filter.allowed[s]
-                                                && contour_path_clear_in_stage(
+                                                && contour_path_clear_in_stage_with_milled(
                                                     &rings[0],
                                                     &cfg.stages[s],
                                                     tool,
@@ -6751,6 +7489,8 @@ pub fn distribute_multistage_program_with_options(
                                                     op_z_bot,
                                                     cfg.clamp_clearance_mm,
                                                     &active_face_plans,
+                                                    eff_off,
+                                                    &matching_milled,
                                                 )
                                         })
                                     } else {
@@ -6762,76 +7502,99 @@ pub fn distribute_multistage_program_with_options(
                         };
 
                         let prefer_whole = op.kind == "edge_break" || leave_w <= 1e-6;
-                        let plan_rings_for_min = |start_s: usize| -> (BTreeSet<usize>, Option<usize>, bool) {
-                            let mut stages_set: BTreeSet<usize> = BTreeSet::new();
-                            let mut atomic: Option<usize> = None;
-                            let mut any_uncov = false;
-                            if rings.len() == 1 {
-                                let cplan = plan_contour_stages(
-                                    &cfg,
-                                    &rings[0],
-                                    tool,
-                                    op_z_top,
-                                    op_z_bot,
-                                    start_s,
-                                    prefer_whole,
-                                    &active_face_plans,
-                                );
-                                any_uncov = !cplan.uncovered_samples.is_empty();
-                                let used: Vec<usize> = cplan
-                                    .stage_paths
-                                    .iter()
-                                    .enumerate()
-                                    .filter(|(_, p)| !p.is_empty())
-                                    .map(|(i, _)| i)
-                                    .collect();
-                                if used.len() == 1
-                                    && cplan.stage_paths[used[0]].len() == 1
-                                    && cplan.stage_paths[used[0]][0].1
-                                {
-                                    atomic = Some(used[0]);
-                                }
-                                for u in used {
-                                    stages_set.insert(u);
-                                }
-                            } else {
-                                for ring in &rings {
-                                    let cplan = plan_contour_stages(
+                        // Determine effective min_stage: try `min_s` first so unbroken finish/chamfer
+                        // passes run after prior split roughing whenever possible; if `min_s > 0`
+                        // leaves uncovered samples (e.g. a split `profile_inside` right after a split
+                        // `pocket`), fall back to stage 0 so each stage roughs then finishes its zone!
+                        let plan_rings_for_min =
+                            |start_s: usize| -> (BTreeSet<usize>, Option<usize>, bool, Vec<Vec<ContourPath2D>>) {
+                                let mut stages_set: BTreeSet<usize> = BTreeSet::new();
+                                let mut atomic: Option<usize> = None;
+                                let mut any_uncov = false;
+                                let mut per_stage_paths: Vec<Vec<ContourPath2D>> = vec![Vec::new(); n_stages];
+                                if rings.len() == 1 {
+                                    let cplan = plan_contour_stages_with_milled(
                                         &cfg,
-                                        ring,
+                                        &rings[0],
                                         tool,
                                         op_z_top,
                                         op_z_bot,
                                         start_s,
                                         prefer_whole,
                                         &active_face_plans,
+                                        eff_off,
+                                        &matching_milled,
                                     );
-                                    if !cplan.uncovered_samples.is_empty() {
-                                        any_uncov = true;
+                                    any_uncov = !cplan.uncovered_samples.is_empty();
+                                    let used: Vec<usize> = cplan
+                                        .stage_paths
+                                        .iter()
+                                        .enumerate()
+                                        .filter(|(_, p)| !p.is_empty())
+                                        .map(|(i, _)| i)
+                                        .collect();
+                                    if used.len() == 1
+                                        && cplan.stage_paths[used[0]].len() == 1
+                                        && cplan.stage_paths[used[0]][0].1
+                                    {
+                                        atomic = Some(used[0]);
                                     }
-                                    for (i, p) in cplan.stage_paths.iter().enumerate() {
-                                        if !p.is_empty() {
-                                            stages_set.insert(i);
+                                    for u in used {
+                                        stages_set.insert(u);
+                                    }
+                                    for (si, sp) in cplan.stage_paths.into_iter().enumerate() {
+                                        for (p, _) in sp {
+                                            per_stage_paths[si].push(p);
+                                        }
+                                    }
+                                } else {
+                                    for ring in &rings {
+                                        let cplan = plan_contour_stages_with_milled(
+                                            &cfg,
+                                            ring,
+                                            tool,
+                                            op_z_top,
+                                            op_z_bot,
+                                            start_s,
+                                            prefer_whole,
+                                            &active_face_plans,
+                                            eff_off,
+                                            &matching_milled,
+                                        );
+                                        if !cplan.uncovered_samples.is_empty() {
+                                            any_uncov = true;
+                                        }
+                                        for (i, sp) in cplan.stage_paths.into_iter().enumerate() {
+                                            if !sp.is_empty() {
+                                                stages_set.insert(i);
+                                            }
+                                            for (p, _) in sp {
+                                                per_stage_paths[i].push(p);
+                                            }
                                         }
                                     }
                                 }
-                            }
-                            (stages_set, atomic, any_uncov)
-                        };
+                                (stages_set, atomic, any_uncov, per_stage_paths)
+                            };
 
-                        let (eff_min_s, active_stages, is_atomic_stage) = if let Some(s_idx) = filtered_atomic {
-                            let mut set = BTreeSet::new();
-                            set.insert(s_idx);
-                            (min_s, set, Some(s_idx))
-                        } else {
-                            let (s_try, a_try, uncov_try) = plan_rings_for_min(min_s);
-                            if uncov_try && min_s > 0 {
-                                let (s0, a0, _) = plan_rings_for_min(0);
-                                (0, s0, a0)
+                        let (eff_min_s, active_stages, is_atomic_stage, milled_stage_paths) =
+                            if let Some(s_idx) = filtered_atomic {
+                                let mut set = BTreeSet::new();
+                                set.insert(s_idx);
+                                (min_s, set, Some(s_idx), vec![Vec::new(); n_stages])
                             } else {
-                                (min_s, s_try, a_try)
-                            }
-                        };
+                                let (s_try, a_try, uncov_try, mp_try) = plan_rings_for_min(min_s);
+                                if uncov_try && min_s > 0 {
+                                    let (s0, a0, _, mp0) = plan_rings_for_min(0);
+                                    (0, s0, a0, mp0)
+                                } else {
+                                    (min_s, s_try, a_try, mp_try)
+                                }
+                            };
+
+                        let record_milled = op.kind != "edge_break"
+                            && (op.kind != "profile_outside"
+                                || op.fields.get("sides").and_then(EvalVal::as_str).unwrap_or("all") == "all");
 
                         if let Some(s_idx) = is_atomic_stage {
                             if stage_filter.allowed[s_idx] {
@@ -6844,27 +7607,34 @@ pub fn distribute_multistage_program_with_options(
                                 sop.fields.insert("_ms_stage_mode".into(), EvalVal::Str("full".into()));
                                 sop.fields.insert("_ms_emit_cad".into(), EvalVal::Bool(true));
                                 inject_stage_local_top_z(&mut sop, s_idx, &active_face_plans);
-                                stage_buckets[s_idx].push((step.title.clone(), sop));
+                                stage_buckets[s_idx].push((step.title.clone(), None, sop));
                                 tool_last_stage.insert(tool_name.clone(), s_idx);
                                 if let Some(cn) = cname {
                                     let entry = contour_min_stage.entry((cn.to_string(), op_xsig)).or_insert(0);
                                     if s_idx > *entry {
                                         *entry = s_idx;
                                     }
-                                }
-                            }
-                            if op.kind == "profile_inside" {
-                                if let Some(poly) = transformed_contour_polygon(cont, &op.transform) {
-                                    if let Some((x0, x1, y0, y1)) = polygon_bounds(&poly) {
-                                        prior_necks.push(PriorNeckFeature {
-                                            x_min: x0,
-                                            x_max: x1,
-                                            y_min: y0,
-                                            y_max: y1,
-                                            z_top: op_z_top,
-                                            z_bot: op_z_bot,
-                                            last_stage: s_idx,
+                                    if record_milled {
+                                        active_contour_milled.push(ContourMilledStagePlan {
+                                            contour_name: cn.to_string(),
+                                            transform_sig: op_xsig,
+                                            kind: MilledCoverageKind::WholeAtStage(s_idx),
                                         });
+                                    }
+                                }
+                                if op.kind == "profile_inside" {
+                                    if let Some(poly) = transformed_contour_polygon(cont, &op.transform) {
+                                        if let Some((x0, x1, y0, y1)) = polygon_bounds(&poly) {
+                                            prior_necks.push(PriorNeckFeature {
+                                                x_min: x0,
+                                                x_max: x1,
+                                                y_min: y0,
+                                                y_max: y1,
+                                                z_top: op_z_top,
+                                                z_bot: op_z_bot,
+                                                last_stage: s_idx,
+                                            });
+                                        }
                                     }
                                 }
                             }
@@ -6888,7 +7658,7 @@ pub fn distribute_multistage_program_with_options(
                                 sop.fields
                                     .insert("_ms_emit_cad".into(), EvalVal::Bool(s_idx == last_active));
                                 inject_stage_local_top_z(&mut sop, s_idx, &active_face_plans);
-                                stage_buckets[s_idx].push((step.title.clone(), sop));
+                                stage_buckets[s_idx].push((step.title.clone(), None, sop));
                                 tool_last_stage.insert(tool_name.clone(), s_idx);
                             }
                             if let Some(cn) = cname {
@@ -6897,6 +7667,16 @@ pub fn distribute_multistage_program_with_options(
                                     if last_active > *entry {
                                         *entry = last_active;
                                     }
+                                }
+                                if record_milled {
+                                    active_contour_milled.push(ContourMilledStagePlan {
+                                        contour_name: cn.to_string(),
+                                        transform_sig: op_xsig,
+                                        kind: MilledCoverageKind::Paths {
+                                            offset: eff_off,
+                                            stage_paths: milled_stage_paths,
+                                        },
+                                    });
                                 }
                             }
                             if op.kind == "profile_inside" {
@@ -6935,7 +7715,7 @@ pub fn distribute_multistage_program_with_options(
                             {
                                 let mut sop = op.clone();
                                 inject_stage_local_top_z(&mut sop, chosen, &active_face_plans);
-                                stage_buckets[chosen].push((step.title.clone(), sop));
+                                stage_buckets[chosen].push((step.title.clone(), None, sop));
                                 tool_last_stage.insert(tool_name.clone(), chosen);
                             }
                             continue;
@@ -6975,78 +7755,91 @@ pub fn distribute_multistage_program_with_options(
                         } else {
                             None
                         };
-                        let plan_slot_for_min = |start_s: usize| -> (BTreeSet<usize>, Option<usize>, bool) {
-                            let mut set = BTreeSet::new();
-                            let mut atomic = None;
-                            let mut any_uncov = false;
-                            for (ri, ring) in rings.iter().enumerate() {
-                                let cplan = plan_contour_stages(
-                                    &cfg,
-                                    ring,
-                                    tool,
-                                    op_z_top,
-                                    op_z_bot,
-                                    start_s,
-                                    true,
-                                    &active_face_plans,
-                                );
-                                if !cplan.uncovered_samples.is_empty() {
-                                    any_uncov = true;
-                                }
-                                let used: Vec<usize> = cplan
-                                    .stage_paths
-                                    .iter()
-                                    .enumerate()
-                                    .filter(|(_, p)| !p.is_empty())
-                                    .map(|(i, _)| i)
-                                    .collect();
-                                if rings.len() == 1
-                                    && ri == 0
-                                    && used.len() == 1
-                                    && cplan.stage_paths[used[0]].len() == 1
-                                    && contour_path_clear_in_stage(
+                        let plan_slot_for_min =
+                            |start_s: usize| -> (BTreeSet<usize>, Option<usize>, bool, Vec<Vec<ContourPath2D>>) {
+                                let mut set = BTreeSet::new();
+                                let mut atomic = None;
+                                let mut any_uncov = false;
+                                let mut per_stage_paths: Vec<Vec<ContourPath2D>> = vec![Vec::new(); n_stages];
+                                for (ri, ring) in rings.iter().enumerate() {
+                                    let cplan = plan_contour_stages(
+                                        &cfg,
                                         ring,
-                                        &cfg.stages[used[0]],
                                         tool,
                                         op_z_top,
                                         op_z_bot,
-                                        cfg.clamp_clearance_mm,
+                                        start_s,
+                                        true,
                                         &active_face_plans,
-                                    )
-                                {
-                                    atomic = Some(used[0]);
+                                    );
+                                    if !cplan.uncovered_samples.is_empty() {
+                                        any_uncov = true;
+                                    }
+                                    let used: Vec<usize> = cplan
+                                        .stage_paths
+                                        .iter()
+                                        .enumerate()
+                                        .filter(|(_, p)| !p.is_empty())
+                                        .map(|(i, _)| i)
+                                        .collect();
+                                    if rings.len() == 1
+                                        && ri == 0
+                                        && used.len() == 1
+                                        && cplan.stage_paths[used[0]].len() == 1
+                                        && contour_path_clear_in_stage(
+                                            ring,
+                                            &cfg.stages[used[0]],
+                                            tool,
+                                            op_z_top,
+                                            op_z_bot,
+                                            cfg.clamp_clearance_mm,
+                                            &active_face_plans,
+                                        )
+                                    {
+                                        atomic = Some(used[0]);
+                                    }
+                                    for u in used {
+                                        set.insert(u);
+                                    }
+                                    for (si, sp) in cplan.stage_paths.into_iter().enumerate() {
+                                        for (p, _) in sp {
+                                            per_stage_paths[si].push(p);
+                                        }
+                                    }
                                 }
-                                for u in used {
-                                    set.insert(u);
-                                }
-                            }
-                            (set, atomic, any_uncov)
-                        };
-                        let (eff_min_s, active_stages, is_atomic) = if let Some(s_idx) = filtered_atomic {
-                            let mut set = BTreeSet::new();
-                            set.insert(s_idx);
-                            (min_s, set, Some(s_idx))
-                        } else {
-                            let (s_try, a_try, uncov_try) = plan_slot_for_min(min_s);
-                            if uncov_try && min_s > 0 {
-                                let (s0, a0, _) = plan_slot_for_min(0);
-                                (0, s0, a0)
+                                (set, atomic, any_uncov, per_stage_paths)
+                            };
+                        let (eff_min_s, active_stages, is_atomic, milled_stage_paths) =
+                            if let Some(s_idx) = filtered_atomic {
+                                let mut set = BTreeSet::new();
+                                set.insert(s_idx);
+                                (min_s, set, Some(s_idx), vec![Vec::new(); n_stages])
                             } else {
-                                (min_s, s_try, a_try)
-                            }
-                        };
+                                let (s_try, a_try, uncov_try, mp_try) = plan_slot_for_min(min_s);
+                                if uncov_try && min_s > 0 {
+                                    let (s0, a0, _, mp0) = plan_slot_for_min(0);
+                                    (0, s0, a0, mp0)
+                                } else {
+                                    (min_s, s_try, a_try, mp_try)
+                                }
+                            };
 
                         let slot_last_stage: Option<usize> = if let Some(s_idx) = is_atomic {
                             if stage_filter.allowed[s_idx] {
                                 let mut sop = op.clone();
                                 inject_stage_local_top_z(&mut sop, s_idx, &active_face_plans);
-                                stage_buckets[s_idx].push((step.title.clone(), sop));
+                                stage_buckets[s_idx].push((step.title.clone(), None, sop));
                                 tool_last_stage.insert(tool_name.clone(), s_idx);
                                 if let Some(bn) = bname {
                                     let entry = contour_min_stage.entry((bn.to_string(), op_xsig)).or_insert(0);
                                     if s_idx > *entry {
                                         *entry = s_idx;
                                     }
+                                    active_contour_milled.push(ContourMilledStagePlan {
+                                        contour_name: bn.to_string(),
+                                        transform_sig: op_xsig,
+                                        kind: MilledCoverageKind::WholeAtStage(s_idx),
+                                    });
                                 }
                                 Some(s_idx)
                             } else {
@@ -7062,7 +7855,7 @@ pub fn distribute_multistage_program_with_options(
                                     let chosen = eff_min_s.min(n_stages - 1);
                                     let mut sop = op.clone();
                                     inject_stage_local_top_z(&mut sop, chosen, &active_face_plans);
-                                    stage_buckets[chosen].push((step.title.clone(), sop));
+                                    stage_buckets[chosen].push((step.title.clone(), None, sop));
                                     tool_last_stage.insert(tool_name.clone(), chosen);
                                     Some(chosen)
                                 } else {
@@ -7084,7 +7877,7 @@ pub fn distribute_multistage_program_with_options(
                                     sop.fields
                                         .insert("_ms_emit_cad".into(), EvalVal::Bool(s_idx == last_active));
                                     inject_stage_local_top_z(&mut sop, s_idx, &active_face_plans);
-                                    stage_buckets[s_idx].push((step.title.clone(), sop));
+                                    stage_buckets[s_idx].push((step.title.clone(), None, sop));
                                     tool_last_stage.insert(tool_name.clone(), s_idx);
                                 }
                                 if let Some(bn) = bname {
@@ -7092,6 +7885,22 @@ pub fn distribute_multistage_program_with_options(
                                     if last_active > *entry {
                                         *entry = last_active;
                                     }
+                                    let tdia = eval_mm(tool.get("dia")).unwrap_or(10.0);
+                                    let tr = tdia * 0.5;
+                                    let leave_w = eval_mm(op.fields.get("leave_wall")).unwrap_or(0.0);
+                                    let slot_off = if prog.contours.get(bn).is_some_and(contour_is_pre_offset) {
+                                        0.0
+                                    } else {
+                                        -(tr + leave_w)
+                                    };
+                                    active_contour_milled.push(ContourMilledStagePlan {
+                                        contour_name: bn.to_string(),
+                                        transform_sig: op_xsig,
+                                        kind: MilledCoverageKind::Paths {
+                                            offset: slot_off,
+                                            stage_paths: milled_stage_paths,
+                                        },
+                                    });
                                 }
                                 Some(last_active)
                             }
@@ -7185,13 +7994,18 @@ pub fn distribute_multistage_program_with_options(
                         let pocket_last_stage: Option<usize> = if let Some(chosen) = filtered_atomic {
                             let mut sop = op.clone();
                             inject_stage_local_top_z(&mut sop, chosen, &active_face_plans);
-                            stage_buckets[chosen].push((step.title.clone(), sop));
+                            stage_buckets[chosen].push((step.title.clone(), None, sop));
                             tool_last_stage.insert(tool_name.clone(), chosen);
                             if let Some(bn) = bname {
                                 let entry = contour_min_stage.entry((bn.to_string(), op_xsig)).or_insert(0);
                                 if chosen > *entry {
                                     *entry = chosen;
                                 }
+                                active_contour_milled.push(ContourMilledStagePlan {
+                                    contour_name: bn.to_string(),
+                                    transform_sig: op_xsig,
+                                    kind: MilledCoverageKind::WholeAtStage(chosen),
+                                });
                             }
                             Some(chosen)
                         } else {
@@ -7218,25 +8032,34 @@ pub fn distribute_multistage_program_with_options(
                                 );
                             }
 
+                            let tdia = eval_mm(tool.get("dia")).unwrap_or(10.0);
+                            let tr = tdia * 0.5;
+                            let leave_w = eval_mm(op.fields.get("leave_wall")).unwrap_or(0.0);
+
                             match pplan.kind {
                                 PocketSplitKind::Atomic(chosen) => {
                                     if stage_filter.allowed[chosen] {
                                         let mut sop = op.clone();
                                         inject_stage_local_top_z(&mut sop, chosen, &active_face_plans);
-                                        stage_buckets[chosen].push((step.title.clone(), sop));
+                                        stage_buckets[chosen].push((step.title.clone(), None, sop));
                                         tool_last_stage.insert(tool_name.clone(), chosen);
                                         if let Some(bn) = bname {
                                             let entry = contour_min_stage.entry((bn.to_string(), op_xsig)).or_insert(0);
                                             if chosen > *entry {
                                                 *entry = chosen;
                                             }
+                                            active_contour_milled.push(ContourMilledStagePlan {
+                                                contour_name: bn.to_string(),
+                                                transform_sig: op_xsig,
+                                                kind: MilledCoverageKind::WholeAtStage(chosen),
+                                            });
                                         }
                                         Some(chosen)
                                     } else {
                                         None
                                     }
                                 }
-                                PocketSplitKind::NarrowSlot { ref stage_segs, .. } => {
+                                PocketSplitKind::NarrowSlot { axis, stage_segs } => {
                                     let active_vec: Vec<usize> = stage_segs
                                         .iter()
                                         .enumerate()
@@ -7248,7 +8071,7 @@ pub fn distribute_multistage_program_with_options(
                                             let chosen = eff_min_s.min(n_stages - 1);
                                             let mut sop = op.clone();
                                             inject_stage_local_top_z(&mut sop, chosen, &active_face_plans);
-                                            stage_buckets[chosen].push((step.title.clone(), sop));
+                                            stage_buckets[chosen].push((step.title.clone(), None, sop));
                                             tool_last_stage.insert(tool_name.clone(), chosen);
                                             Some(chosen)
                                         } else {
@@ -7272,7 +8095,7 @@ pub fn distribute_multistage_program_with_options(
                                                 EvalVal::Bool(s_idx == last_active),
                                             );
                                             inject_stage_local_top_z(&mut sop, s_idx, &active_face_plans);
-                                            stage_buckets[s_idx].push((step.title.clone(), sop));
+                                            stage_buckets[s_idx].push((step.title.clone(), None, sop));
                                             tool_last_stage.insert(tool_name.clone(), s_idx);
                                         }
                                         if let Some(bn) = bname {
@@ -7280,11 +8103,16 @@ pub fn distribute_multistage_program_with_options(
                                             if last_active > *entry {
                                                 *entry = last_active;
                                             }
+                                            active_contour_milled.push(ContourMilledStagePlan {
+                                                contour_name: bn.to_string(),
+                                                transform_sig: op_xsig,
+                                                kind: MilledCoverageKind::NarrowSlot { axis, stage_segs },
+                                            });
                                         }
                                         Some(last_active)
                                     }
                                 }
-                                PocketSplitKind::General2D { ref stage_regions } => {
+                                PocketSplitKind::General2D { stage_regions } => {
                                     let active_vec: Vec<usize> = stage_regions
                                         .iter()
                                         .enumerate()
@@ -7301,7 +8129,7 @@ pub fn distribute_multistage_program_with_options(
                                             let chosen = eff_min_s.min(n_stages - 1);
                                             let mut sop = op.clone();
                                             inject_stage_local_top_z(&mut sop, chosen, &active_face_plans);
-                                            stage_buckets[chosen].push((step.title.clone(), sop));
+                                            stage_buckets[chosen].push((step.title.clone(), None, sop));
                                             tool_last_stage.insert(tool_name.clone(), chosen);
                                             Some(chosen)
                                         } else {
@@ -7325,7 +8153,7 @@ pub fn distribute_multistage_program_with_options(
                                                 EvalVal::Bool(s_idx == last_active),
                                             );
                                             inject_stage_local_top_z(&mut sop, s_idx, &active_face_plans);
-                                            stage_buckets[s_idx].push((step.title.clone(), sop));
+                                            stage_buckets[s_idx].push((step.title.clone(), None, sop));
                                             tool_last_stage.insert(tool_name.clone(), s_idx);
                                         }
                                         if let Some(bn) = bname {
@@ -7333,6 +8161,23 @@ pub fn distribute_multistage_program_with_options(
                                             if last_active > *entry {
                                                 *entry = last_active;
                                             }
+                                            let off = if prog.contours.get(bn).is_some_and(contour_is_pre_offset) {
+                                                0.0
+                                            } else {
+                                                -(tr + leave_w)
+                                            };
+                                            let stage_paths: Vec<Vec<ContourPath2D>> = stage_regions
+                                                .into_iter()
+                                                .map(|reg| reg.wall_paths.into_iter().map(|(p, _)| p).collect())
+                                                .collect();
+                                            active_contour_milled.push(ContourMilledStagePlan {
+                                                contour_name: bn.to_string(),
+                                                transform_sig: op_xsig,
+                                                kind: MilledCoverageKind::Paths {
+                                                    offset: off,
+                                                    stage_paths,
+                                                },
+                                            });
                                         }
                                         Some(last_active)
                                     }
@@ -7408,7 +8253,7 @@ pub fn distribute_multistage_program_with_options(
                         if let Some(s) = chosen {
                             let mut sop = op.clone();
                             inject_stage_local_top_z(&mut sop, s, &active_face_plans);
-                            stage_buckets[s].push((step.title.clone(), sop));
+                            stage_buckets[s].push((step.title.clone(), None, sop));
                             tool_last_stage.insert(tool_name.clone(), s);
                             if let Some(ref cn) = spec.contour_name {
                                 let entry = contour_min_stage.entry((cn.clone(), op_xsig)).or_insert(0);
@@ -7421,7 +8266,7 @@ pub fn distribute_multistage_program_with_options(
 
                     _ => {
                         if let Some(s) = (0..n_stages).find(|&i| stage_filter.allowed[i]) {
-                            stage_buckets[s].push((step.title.clone(), op.clone()));
+                            stage_buckets[s].push((step.title.clone(), None, op.clone()));
                             tool_last_stage.insert(tool_name.clone(), s);
                         }
                     }
@@ -7430,7 +8275,49 @@ pub fn distribute_multistage_program_with_options(
                     .filter(|&s| stage_buckets[s].len() > prev_lens[s])
                     .collect();
                 if !changed.is_empty() {
+                    for &s in &changed {
+                        step_work_stages.insert(s);
+                    }
                     prev_op_stages = changed;
+                }
+            }
+
+            // Issue #40 Bug #5: Annotate steps that were actually split across multiple stages
+            // with accurate stage subset info (hole counts and/or partial/remainder) placed right
+            // in the stage prefix so 72-char G-code step comments never truncate or mislead!
+            if step_work_stages.len() > 1 {
+                let active_stages: Vec<usize> = step_work_stages.into_iter().collect();
+                for (pos, &s_idx) in active_stages.iter().enumerate() {
+                    let start_i = step_start_lens[s_idx];
+                    if start_i >= stage_buckets[s_idx].len() {
+                        continue;
+                    }
+                    let is_last = pos + 1 == active_stages.len();
+                    let part_word = if is_last { "remainder" } else { "partial" };
+                    let stage_has_milling = stage_buckets[s_idx][start_i..].iter().any(|(_, _, o)| {
+                        matches!(
+                            o.kind.as_str(),
+                            "face_mill"
+                                | "profile_outside"
+                                | "profile_inside"
+                                | "slot"
+                                | "pocket"
+                                | "rest_pocket"
+                                | "edge_break"
+                                | "engrave"
+                                | "t_slot"
+                        )
+                    });
+                    let tag = if step_total_holes > 0 && !stage_has_milling {
+                        format!("{}/{} holes", step_stage_holes[s_idx], step_total_holes)
+                    } else if step_total_holes > 0 && stage_has_milling {
+                        format!("{}/{} holes + {}", step_stage_holes[s_idx], step_total_holes, part_word)
+                    } else {
+                        part_word.to_string()
+                    };
+                    for item in &mut stage_buckets[s_idx][start_i..] {
+                        item.1 = Some(tag.clone());
+                    }
                 }
             }
         }
@@ -7547,12 +8434,13 @@ pub fn distribute_multistage_program_with_options(
         fn push_grouped_ops(
             new_steps: &mut Vec<ExpandedStep>,
             prefix: Option<&str>,
-            ops: Vec<(String, ExpandedOp)>,
+            ops: Vec<(String, Option<String>, ExpandedOp)>,
         ) {
-            for (title, mut op) in ops {
-                let full_title = match prefix {
-                    Some(p) => format!("[{p}] {title}"),
-                    None => title,
+            for (title, split_tag, mut op) in ops {
+                let full_title = match (prefix, split_tag) {
+                    (Some(p), Some(tag)) => format!("[{p} - {tag}] {title}"),
+                    (Some(p), None) => format!("[{p}] {title}"),
+                    (None, _) => title,
                 };
                 if let Some(last) = new_steps.last_mut() {
                     if last.title == full_title {

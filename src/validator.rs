@@ -209,7 +209,7 @@ pub(crate) fn allowed_op_keys(kind: &str) -> Option<&'static [&'static str]> {
             "stages", "skip_stages",
         ]),
         "profile_outside" => Some(&[
-            "tool", "contour", "path", "sides", "z_top", "z_bottom", "depth", "step_down", "step_over",
+            "tool", "contour", "path", "sides", "corner_rad", "z_top", "z_bottom", "depth", "step_down", "step_over",
             "leave_wall", "leave_floor", "lead_in", "lead_out", "finish_allowance",
             "entry", "helix_ramp",
             "comp_mode", "verify_size", "in_process_probe", "speed", "feed", "coolant", "datum_tag", "datum_tags",
@@ -9422,20 +9422,76 @@ fn validate_mill3(
 
                 // Track Op 1 outer_profile envelope for CNC-M13 carrier-tab overhang & full-depth wall checks
                 if op.kind == "profile_outside" {
-                    let sides = op.fields.get("sides").and_then(EvalVal::as_str).unwrap_or("all");
-                    if !matches!(sides, "all" | "x_ends" | "left" | "right" | "y_ends" | "front" | "rear") {
-                        report.add_error(
-                            "CNC-M15",
-                            "invalid_profile_sides",
-                            format!(
-                                "profile_outside has invalid sides '{sides}' (expected one of: all, x_ends, left, right, y_ends, front, rear)."
-                            ),
-                            Some(op.span),
-                            Some(s_title),
-                            Some(st_title),
-                            Some("Use `sides: x_ends` (or `left`/`right`) for full-depth non-jaw clearance in a vise."),
-                        );
-                    }
+                    let (sides_is_all, sides_mask) = match op.fields.get("sides") {
+                        None => (true, [true; 4]),
+                        Some(v) if v.as_str().is_some() => match v.as_str().unwrap() {
+                            "all" => (true, [true; 4]),
+                            "x_ends" => (false, [false, true, false, true]),
+                            "left" => (false, [false, true, false, false]),
+                            "right" => (false, [false, false, false, true]),
+                            "y_ends" => (false, [true, false, true, false]),
+                            "front" => (false, [true, false, false, false]),
+                            "rear" => (false, [false, false, true, false]),
+                            other => {
+                                report.add_error(
+                                    "CNC-M15",
+                                    "invalid_profile_sides",
+                                    format!(
+                                        "profile_outside has invalid sides '{other}' (expected one of: all, x_ends, left, right, y_ends, front, rear, or a list of sides)."
+                                    ),
+                                    Some(op.span),
+                                    Some(s_title),
+                                    Some(st_title),
+                                    Some("Use `sides: x_ends` (or `left`/`right`) for full-depth non-jaw clearance in a vise."),
+                                );
+                                (true, [true; 4])
+                            }
+                        },
+                        Some(EvalVal::List(items)) => {
+                            let mut mask = [false; 4];
+                            let mut ok = !items.is_empty();
+                            for it in items {
+                                match it.as_str() {
+                                    Some("all") => mask = [true; 4],
+                                    Some("x_ends") => { mask[1] = true; mask[3] = true; }
+                                    Some("y_ends") => { mask[0] = true; mask[2] = true; }
+                                    Some("front") => mask[0] = true,
+                                    Some("left") => mask[1] = true,
+                                    Some("rear") => mask[2] = true,
+                                    Some("right") => mask[3] = true,
+                                    _ => {
+                                        ok = false;
+                                    }
+                                }
+                            }
+                            if !ok {
+                                report.add_error(
+                                    "CNC-M15",
+                                    "invalid_profile_sides",
+                                    "profile_outside has invalid sides list (expected non-empty list of: front, rear, left, right, x_ends, y_ends, all).",
+                                    Some(op.span),
+                                    Some(s_title),
+                                    Some(st_title),
+                                    Some("Use `sides: x_ends` or `sides: [left, right]` / `[front, rear]`."),
+                                );
+                                (true, [true; 4])
+                            } else {
+                                (mask.iter().all(|&b| b), mask)
+                            }
+                        }
+                        Some(_) => {
+                            report.add_error(
+                                "CNC-M15",
+                                "invalid_profile_sides",
+                                "profile_outside has invalid sides value (expected string or list of side names).",
+                                Some(op.span),
+                                Some(s_title),
+                                Some(st_title),
+                                Some("Use `sides: x_ends` (or `left`/`right`/`front`/`rear`/`y_ends`)."),
+                            );
+                            (true, [true; 4])
+                        }
+                    };
                     let finished_top_z = if z_zero_str == "stock_top" {
                         -cur_removed_top_alw
                     } else {
@@ -9450,24 +9506,17 @@ fn validate_mill3(
                                 let is_larger = cur_outer_info.map_or(true, |(cw, ch, _)| w * h >= cw * ch - 1.0);
                                 if is_larger {
                                     let prev_d = cur_outer_info.map(|(_, _, d)| d).unwrap_or(0.0);
-                                    let next_d = if sides == "all" {
+                                    let next_d = if sides_is_all {
                                         prev_d.max(cum_wall_depth)
                                     } else {
                                         prev_d
                                     };
                                     cur_outer_info = Some((w, h, next_d));
-                                    match sides {
-                                        "all" | "x_ends" => {
-                                            cur_left_depth = cur_left_depth.max(cum_wall_depth);
-                                            cur_right_depth = cur_right_depth.max(cum_wall_depth);
-                                        }
-                                        "left" => {
-                                            cur_left_depth = cur_left_depth.max(cum_wall_depth);
-                                        }
-                                        "right" => {
-                                            cur_right_depth = cur_right_depth.max(cum_wall_depth);
-                                        }
-                                        _ => {}
+                                    if sides_mask[1] {
+                                        cur_left_depth = cur_left_depth.max(cum_wall_depth);
+                                    }
+                                    if sides_mask[3] {
+                                        cur_right_depth = cur_right_depth.max(cum_wall_depth);
                                     }
                                 }
                             }
@@ -9775,8 +9824,23 @@ fn validate_mill3(
                 }
 
                 if op.kind == "profile_outside" {
-                    let sides = op.fields.get("sides").and_then(EvalVal::as_str).unwrap_or("all");
-                    let is_non_jaw_sides = matches!(sides, "x_ends" | "left" | "right");
+                    let is_non_jaw_sides = match op.fields.get("sides") {
+                        Some(v) if v.as_str().is_some() => {
+                            matches!(v.as_str().unwrap(), "x_ends" | "left" | "right")
+                        }
+                        Some(EvalVal::List(items)) => {
+                            !items.is_empty()
+                                && items.iter().all(|it| {
+                                    matches!(it.as_str(), Some("x_ends" | "left" | "right"))
+                                })
+                        }
+                        _ => false,
+                    };
+                    let sides_label = op
+                        .fields
+                        .get("sides")
+                        .and_then(EvalVal::as_str)
+                        .unwrap_or("x_ends");
                     if !is_non_jaw_sides {
                         if let (Some(jtz), Some(zb)) = (jaw_top_z, z_bot) {
                             if zb <= jtz + 0.5 {
@@ -9797,7 +9861,7 @@ fn validate_mill3(
                                 "CNC-M04",
                                 "mill_non_jaw_side_parallels_clearance",
                                 format!(
-                                    "Non-jaw outer profile (sides: {sides}) cuts to Z={zb:.2}mm, below parallels top Z={ptz:.2}mm; confirm vise parallels do not extend under the ±X end overhang."
+                                    "Non-jaw outer profile (sides: {sides_label}) cuts to Z={zb:.2}mm, below parallels top Z={ptz:.2}mm; confirm vise parallels do not extend under the ±X end overhang."
                                 ),
                                 Some(op.span),
                                 Some(s_title),

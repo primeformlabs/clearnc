@@ -46,6 +46,8 @@ pub struct LexError {
 }
 
 pub fn tokenize(source: &str) -> Result<Vec<Token>, LexError> {
+    // Strip leading UTF-8 BOM(s) (\u{FEFF}) so BOM-prefixed files lex cleanly at Line 1, Col 1.
+    let source = source.trim_start_matches('\u{FEFF}');
     let chars: Vec<char> = source.chars().collect();
     let n = chars.len();
     let mut i = 0usize;
