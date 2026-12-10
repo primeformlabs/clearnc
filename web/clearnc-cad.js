@@ -649,42 +649,42 @@ function getEdgeColor(theme) {
   return theme === 'light' ? [0.12, 0.17, 0.24] : [0.10, 0.15, 0.22];
 }
 
+function withEffectivePocketCornerRad(boundary, toolRad) {
+  if (!boundary || boundary.shape !== 'rect') return boundary;
+  const tr = Math.max(0, Number(toolRad) || 0);
+  const rawCr = Math.max(0, Number(boundary.corner_rad) || 0);
+  const maxR = Math.max(0, Math.min(boundary.w || 0, boundary.h || 0) * 0.5 - 0.01);
+  const effR = Math.min(Math.max(rawCr, tr), maxR);
+  if (effR <= rawCr + 1e-6) return boundary;
+  return { ...boundary, corner_rad: effR };
+}
+
 /**
- * Evaluate active CAD events up to `fullCount` and generate a smooth, watertight B-Rep
- * triangle mesh + crisp dark CAD feature edges.
+ * Evaluate active CAD events up to `fullCount` into clean analytical 2D/3D B-Rep state.
+ * Shared by both the WebGL 3D solid builder (`buildCadMillMesh`) and the analytical 2D Canvas
+ * fallback renderer so holes, slots, pockets, end-mill corner fillets, and countersinks match
+ * identically whether WebGL is active or unavailable.
  */
-export function buildCadMillMesh(cad, M, fullCount, theme = 'dark') {
-  const ec = getEdgeColor(theme);
-  const mb = new MeshBuilder(ec);
+export function evaluateCadMillState(cad, M, fullCount) {
   const [xMin, yMin, zMin] = cad.stock_min || M.stock_min;
   const [xMax, yMax, zMax] = cad.stock_max || M.stock_max;
-
-  // Material palette (clean CAD machined aluminum/steel look)
-  const COL_RAW_TOP = [0.71, 0.75, 0.80];
-  const COL_FACED_TOP = [0.83, 0.87, 0.91];
-  const COL_POCKET_FLOOR = [0.68, 0.78, 0.86];
-  const COL_TAB_TOP = [0.62, 0.72, 0.81];
-  const COL_WALL = [0.60, 0.70, 0.79];
-  const COL_BOSS_WALL = [0.72, 0.80, 0.87];
-  const COL_CHAMFER = [0.88, 0.93, 0.97];
-  const COL_HOLE_WALL = [0.46, 0.56, 0.66];
-  const COL_TAP_WALL = [0.38, 0.49, 0.62];
-  const COL_SKIRT = [0.46, 0.52, 0.59];
-  const COL_BOTTOM = [0.34, 0.39, 0.46];
 
   const events = Array.isArray(cad.events) ? cad.events : [];
   const activeEvents = events.filter((ev) => (ev.at_segment ?? 0) <= fullCount);
 
-  // Special case: Horizontal cylindrical shaft stock along X (e.g. Drive_Shaft_Op2_Flats)
   if (cad.stock_form === 'cylinder_x') {
-    return buildCadCylinderXMesh(cad, activeEvents, xMin, xMax, theme);
+    return {
+      stockForm: 'cylinder_x',
+      xMin, yMin, zMin, xMax, yMax, zMax,
+      activeEvents,
+    };
   }
 
   // 1. Reduce active events into clean geometric state at `fullCount`
   let zTop = zMax;
   let wasFaced = false;
   let outerProfile = null; // { contour, zBottom, wallAlw }
-  const pocketsMap = new Map(); // sig -> { boundary, wallAlw, zFloor, islands: Map<sig, {contour, wallAlw}>, edgeBreak: 0 }
+  const pocketsMap = new Map(); // sig -> { boundary, wallAlw, zFloor, toolRad, islands: Map<sig, {contour, wallAlw}>, edgeBreak: 0 }
   let outerEdgeBreak = 0;
   const holesMap = new Map(); // "x,y" -> composite hole
 
@@ -707,6 +707,7 @@ export function buildCadMillMesh(cad, M, fullCount, theme = 'dark') {
       const sig = contourSignature(ev.boundary);
       const wallAlw = Math.max(0, ev.wall_alw || 0);
       const floorAlw = Math.max(0, ev.floor_alw || 0);
+      const toolRad = Math.max(0, Number(ev.tool_rad) || 0);
       const effFloor = (typeof ev.z_bottom === 'number' ? ev.z_bottom : zTop - 5) + floorAlw;
       let pkt = pocketsMap.get(sig);
       if (!pkt) {
@@ -714,6 +715,7 @@ export function buildCadMillMesh(cad, M, fullCount, theme = 'dark') {
           boundary: ev.boundary,
           wallAlw,
           zFloor: effFloor,
+          toolRad,
           islands: new Map(),
           edgeBreak: 0,
         };
@@ -721,6 +723,9 @@ export function buildCadMillMesh(cad, M, fullCount, theme = 'dark') {
       } else {
         pkt.zFloor = Math.min(pkt.zFloor, effFloor);
         pkt.wallAlw = Math.min(pkt.wallAlw, wallAlw);
+        if (toolRad > 0) {
+          pkt.toolRad = pkt.toolRad > 0 ? Math.min(pkt.toolRad, toolRad) : toolRad;
+        }
       }
       if (Array.isArray(ev.islands)) {
         for (const isl of ev.islands) {
@@ -739,7 +744,33 @@ export function buildCadMillMesh(cad, M, fullCount, theme = 'dark') {
       if (ev.side === 'inside') {
         const sig = contourSignature(ev.contour);
         const pkt = pocketsMap.get(sig);
-        if (pkt) pkt.edgeBreak = Math.max(pkt.edgeBreak, sz);
+        if (pkt) {
+          pkt.edgeBreak = Math.max(pkt.edgeBreak, sz);
+        } else if (ev.contour.shape === 'circle') {
+          // Orbital countersink on a drilled hole (e.g. Group A orbital CSK):
+          // match against holesMap so the 90-deg bevel ring visibly renders in CAD Solid!
+          const cxE = ev.contour.cx || 0;
+          const cyE = ev.contour.cy || 0;
+          const hKey = `${Math.round(cxE * 20) / 20},${Math.round(cyE * 20) / 20}`;
+          let h = holesMap.get(hKey);
+          if (!h) {
+            for (const cand of holesMap.values()) {
+              if (Math.hypot(cand.x - cxE, cand.y - cyE) <= 0.15) {
+                h = cand;
+                break;
+              }
+            }
+          }
+          if (h) {
+            const baseDia = Math.max(h.cylDia || 0, ev.contour.dia || 0);
+            const cskTopDia = baseDia + 2 * sz;
+            if (cskTopDia > h.spotDia) {
+              h.spotDia = cskTopDia;
+              h.spotDepth = Math.max(h.spotDepth, sz);
+              h.spotAngle = 90;
+            }
+          }
+        }
       } else {
         outerEdgeBreak = Math.max(outerEdgeBreak, sz);
       }
@@ -788,7 +819,6 @@ export function buildCadMillMesh(cad, M, fullCount, theme = 'dark') {
 
   // Clamp zTop cleanly
   zTop = clamp(zTop, zMin + 0.5, zMax);
-  const topColor = wasFaced ? COL_FACED_TOP : COL_RAW_TOP;
 
   // Stock rectangular loop (CCW)
   const stockRect = [
@@ -834,12 +864,13 @@ export function buildCadMillMesh(cad, M, fullCount, theme = 'dark') {
     ? tessellateContour2D(activeOuterContour, activeOuterWallAlw - effOuterCh, { arcSegs: 14, circleSegs: 56 })
     : outerLoop;
 
-  // Build pocket entries (supporting through-pockets and nested/concentric pockets!)
+  // Build pocket entries (supporting through-pockets, nested/concentric pockets, and physical end-mill corner radii!)
   const pocketEntries = [];
   for (const pkt of pocketsMap.values()) {
     const isThroughPkt = pkt.zFloor <= zMin + 0.05;
     const zFloor = isThroughPkt ? zMin : clamp(pkt.zFloor, zMin + 0.05, zTop - 0.05);
-    const pktLoop = tessellateContour2D(pkt.boundary, -pkt.wallAlw, { arcSegs: 14, circleSegs: 56 });
+    const effBoundary = withEffectivePocketCornerRad(pkt.boundary, pkt.toolRad);
+    const pktLoop = tessellateContour2D(effBoundary, -pkt.wallAlw, { arcSegs: 14, circleSegs: 56 });
     if (pktLoop.length < 3) continue;
     // Skip exterior waste-clearing pockets (e.g., corner roughing outside an L-shaped outer profile)
     // since their entire footprint lies outside the finished outer silhouette.
@@ -855,7 +886,7 @@ export function buildCadMillMesh(cad, M, fullCount, theme = 'dark') {
     const area = Math.abs(polygonSignedArea(pktLoop));
     const effInCh = pkt.edgeBreak > 0.02 ? Math.min(pkt.edgeBreak, (zTop - zFloor) * 0.45) : 0;
     const pktTopRimLoop = effInCh > 0
-      ? tessellateContour2D(pkt.boundary, -pkt.wallAlw + effInCh, { arcSegs: 14, circleSegs: 56 })
+      ? tessellateContour2D(effBoundary, -pkt.wallAlw + effInCh, { arcSegs: 14, circleSegs: 56 })
       : pktLoop;
 
     const islands = [];
@@ -913,6 +944,11 @@ export function buildCadMillMesh(cad, M, fullCount, theme = 'dark') {
 
   const topLevelPockets = pocketEntries.filter((pe) => pe.isTopLevel);
 
+  // Classify each composite hole onto its host horizontal surface
+  const topFaceHoles = [];
+  const bottomCutouts = [];
+  const holeMeshList = [];
+
   // Helper to locate the deepest horizontal surface covering (px, py)
   const findTopHostAt = (px, py) => {
     // Check smallest (innermost) pockets first
@@ -930,11 +966,6 @@ export function buildCadMillMesh(cad, M, fullCount, theme = 'dark') {
     }
     return { hostZ: zTop, targetHoleList: topFaceHoles, insideThrough: false };
   };
-
-  // Classify each composite hole onto its host horizontal surface
-  const topFaceHoles = [];
-  const bottomCutouts = [];
-  const holeMeshList = [];
 
   for (const pe of pocketEntries) {
     if (pe.isThrough) bottomCutouts.push(pe.loop);
@@ -1112,6 +1143,84 @@ export function buildCadMillMesh(cad, M, fullCount, theme = 'dark') {
     if (targetHoleList) targetHoleList.push(thLoop);
     inheritedThroughMeshList.push({ loop: thLoop, zBot: zBotStart, zTop: hostZ, capped: false });
   }
+
+  return {
+    stockForm: cad.stock_form || 'block',
+    xMin, yMin, zMin, xMax, yMax, zMax,
+    zTop,
+    wasFaced,
+    stockRect,
+    hasOuter,
+    hasCarrierTab,
+    hasUnfacedCapOverInherited,
+    inheritedSplitZ,
+    inheritedLowerLoop,
+    zOuterBot,
+    effOuterCh,
+    outerLoop,
+    outerTopRimLoop,
+    pocketEntries,
+    topLevelPockets,
+    topFaceHoles,
+    bottomCutouts,
+    holeMeshList,
+    inheritedBottomPockets,
+    inheritedThroughPockets,
+    inheritedThroughMeshList,
+  };
+}
+
+/**
+ * Evaluate active CAD events up to `fullCount` and generate a smooth, watertight B-Rep
+ * triangle mesh + crisp dark CAD feature edges.
+ */
+export function buildCadMillMesh(cad, M, fullCount, theme = 'dark') {
+  const ec = getEdgeColor(theme);
+  const mb = new MeshBuilder(ec);
+  const state = evaluateCadMillState(cad, M, fullCount);
+
+  // Special case: Horizontal cylindrical shaft stock along X (e.g. Drive_Shaft_Op2_Flats)
+  if (state.stockForm === 'cylinder_x') {
+    return buildCadCylinderXMesh(cad, state.activeEvents, state.xMin, state.xMax, theme);
+  }
+
+  const {
+    zMin,
+    zTop,
+    wasFaced,
+    stockRect,
+    hasOuter,
+    hasCarrierTab,
+    hasUnfacedCapOverInherited,
+    inheritedSplitZ,
+    inheritedLowerLoop,
+    zOuterBot,
+    effOuterCh,
+    outerLoop,
+    outerTopRimLoop,
+    pocketEntries,
+    topLevelPockets,
+    topFaceHoles,
+    bottomCutouts,
+    holeMeshList,
+    inheritedBottomPockets,
+    inheritedThroughPockets,
+    inheritedThroughMeshList,
+  } = state;
+
+  // Material palette (clean CAD machined aluminum/steel look)
+  const COL_RAW_TOP = [0.71, 0.75, 0.80];
+  const COL_FACED_TOP = [0.83, 0.87, 0.91];
+  const COL_POCKET_FLOOR = [0.68, 0.78, 0.86];
+  const COL_TAB_TOP = [0.62, 0.72, 0.81];
+  const COL_WALL = [0.60, 0.70, 0.79];
+  const COL_BOSS_WALL = [0.72, 0.80, 0.87];
+  const COL_CHAMFER = [0.88, 0.93, 0.97];
+  const COL_HOLE_WALL = [0.46, 0.56, 0.66];
+  const COL_TAP_WALL = [0.38, 0.49, 0.62];
+  const COL_SKIRT = [0.46, 0.52, 0.59];
+  const COL_BOTTOM = [0.34, 0.39, 0.46];
+  const topColor = wasFaced ? COL_FACED_TOP : COL_RAW_TOP;
 
   // 2. Emit Top Face (z = zTop) minus top-level pockets & top-face holes
   const topHoles = [...topLevelPockets.map((pe) => pe.topRimLoop), ...topFaceHoles];

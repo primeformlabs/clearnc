@@ -3589,6 +3589,7 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                                         "z_bottom": r2(z_next),
                                                         "wall_alw": r2(leave_w),
                                                         "floor_alw": r2(leave_f),
+                                                        "tool_rad": r2(tr),
                                                     }),
                                                 );
                                             }
@@ -4122,6 +4123,7 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                                         "z_bottom": r2(z_next),
                                                         "wall_alw": r2(leave_w),
                                                         "floor_alw": r2(leave_f),
+                                                        "tool_rad": r2(tr),
                                                     }),
                                                 );
                                             }
@@ -4344,6 +4346,7 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                                         "z_bottom": r2(z_next),
                                                         "wall_alw": r2(leave_w),
                                                         "floor_alw": r2(leave_f),
+                                                        "tool_rad": r2(tr),
                                                     }),
                                                 );
                                             }
@@ -4496,6 +4499,7 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                                     "z_bottom": r2(z_next),
                                                     "wall_alw": r2(leave_w),
                                                     "floor_alw": r2(leave_f),
+                                                    "tool_rad": r2(tr),
                                                 }),
                                             );
                                         }
@@ -4772,6 +4776,7 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                                     "z_bottom": r2(z_next),
                                                     "wall_alw": r2(leave_w),
                                                     "floor_alw": r2(leave_f),
+                                                    "tool_rad": r2(tr),
                                                 }),
                                             );
                                         }
@@ -5384,6 +5389,7 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                         "z_bottom": r2(z_level),
                                         "wall_alw": r2(leave_w),
                                         "floor_alw": 0.0,
+                                        "tool_rad": r2(tr),
                                     }));
                                 }
                                 if let Some((fx0, fx1, fy_plane)) = line_flat_info {
@@ -5418,6 +5424,7 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                         "z_bottom": r2(z_level),
                                         "wall_alw": r2(leave_w),
                                         "floor_alw": 0.0,
+                                        "tool_rad": r2(tr),
                                     }));
                                 }
                                 if op.kind == "profile_outside" && profile_sides == "all" {
@@ -5443,6 +5450,7 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                             "z_bottom": r2(z_level),
                                             "wall_alw": r2(leave_w),
                                             "floor_alw": 0.0,
+                                            "tool_rad": r2(tr),
                                         }));
                                     }
                                     let c = prog.contours.get(cname)?;
@@ -8064,6 +8072,7 @@ fn emit_level_rough_or_surface_finish(
                         "z_bottom": r2(target_bot),
                         "wall_alw": r2(leave_w),
                         "floor_alw": r2(leave_f),
+                        "tool_rad": r2(tr),
                     }),
                 );
             }
@@ -8234,6 +8243,7 @@ fn emit_level_rough_or_surface_finish(
                         "z_bottom": r2(z_next),
                         "wall_alw": r2(leave_w),
                         "floor_alw": r2(leave_f),
+                        "tool_rad": r2(tr),
                     }),
                 );
             }
@@ -14911,6 +14921,7 @@ fn try_compile_multistage_split_pocket(
                                 "z_bottom": r2(z_next),
                                 "wall_alw": r2(leave_w),
                                 "floor_alw": r2(leave_f),
+                                "tool_rad": r2(tr),
                             }),
                         );
                     }
@@ -15203,6 +15214,7 @@ fn try_compile_multistage_split_pocket(
                                 "z_bottom": r2(z_next),
                                 "wall_alw": r2(leave_w),
                                 "floor_alw": r2(leave_f),
+                                "tool_rad": r2(tr),
                             }),
                         );
                     }

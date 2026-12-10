@@ -58,6 +58,35 @@ impl SimResolution {
         }
     }
 
+    pub fn mill_max_axis_cells(self) -> usize {
+        match self {
+            Self::Standard => 320,
+            Self::High => 560,
+            Self::Ultra => 768,
+        }
+    }
+
+    /// Compute area-preserving isotropic 2D heightfield grid dimensions `(nx, ny)` for a stock
+    /// footprint `sx × sy` (mm). Square stock produces `(max_n, max_n)` identically (`128×128`,
+    /// `224×224`, `320×320`), while high-aspect-ratio long plates redistribute the same `max_n²`
+    /// cell budget along the longer axis (clamped at `mill_max_axis_cells`) so drills, slots,
+    /// and fillets remain crisp without inflating memory or VBO size.
+    pub fn mill_grid_dims(self, sx: f64, sy: f64) -> (usize, usize) {
+        let sx = sx.max(1.0);
+        let sy = sy.max(1.0);
+        let max_n = self.mill_max_cells() as f64;
+        let max_axis = self.mill_max_axis_cells();
+        let budget = max_n * max_n;
+        let target_cell = (sx * sy / budget)
+            .sqrt()
+            .max(sx / (max_axis as f64))
+            .max(sy / (max_axis as f64))
+            .max(1e-6);
+        let nx = ((sx / target_cell).round() as usize).clamp(8, max_axis);
+        let ny = ((sy / target_cell).round() as usize).clamp(8, max_axis);
+        (nx, ny)
+    }
+
     pub fn lathe_bin_mm(self) -> f64 {
         match self {
             Self::Standard => 0.25,
@@ -631,6 +660,8 @@ pub enum CadMillEvent {
         z_bottom: f64,
         wall_alw: f64,
         floor_alw: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_rad: Option<f64>,
     },
     OuterProfile {
         at_segment: usize,
@@ -3029,14 +3060,7 @@ fn simulate_mill_setup(
         infer_mill_stock_box(prog, exp_setup, sm, prev_geom, Some(setup_rot));
     let sx = (stock_max[0] - stock_min[0]).max(1.0);
     let sy = (stock_max[1] - stock_min[1]).max(1.0);
-    let max_n = res.mill_max_cells();
-    let (nx, ny) = if sx >= sy {
-        let ny = ((max_n as f64) * (sy / sx)).round().max(24.0) as usize;
-        (max_n, ny.min(max_n))
-    } else {
-        let nx = ((max_n as f64) * (sx / sy)).round().max(24.0) as usize;
-        (nx.min(max_n), max_n)
-    };
+    let (nx, ny) = res.mill_grid_dims(sx, sy);
     let dx = sx / (nx as f64);
     let dy = sy / (ny as f64);
     let cell_diag = (dx * dx + dy * dy).sqrt();
@@ -4686,7 +4710,7 @@ fn simulate_mill_setup(
         };
 
         if let Some(raw_ev) = mv.meta.get("cad_event") {
-            if let Some(ev) = decode_cad_event(raw_ev, seg_idx) {
+            if let Some(ev) = decode_cad_event(raw_ev, seg_idx, tool_r) {
                 cad_events.push(ev);
             }
         }
@@ -5474,9 +5498,15 @@ fn summarize_finished_mill_geom(
     }
 }
 
-fn decode_cad_event(raw: &serde_json::Value, at_segment: usize) -> Option<CadMillEvent> {
+fn decode_cad_event(raw: &serde_json::Value, at_segment: usize, tool_r: f64) -> Option<CadMillEvent> {
     let mut obj = raw.as_object()?.clone();
     obj.insert("at_segment".to_string(), serde_json::json!(at_segment));
+    if obj.get("kind").and_then(|v| v.as_str()) == Some("pocket")
+        && !obj.contains_key("tool_rad")
+        && tool_r > 0.0
+    {
+        obj.insert("tool_rad".to_string(), serde_json::json!(r2(tool_r)));
+    }
     serde_json::from_value::<CadMillEvent>(serde_json::Value::Object(obj)).ok()
 }
 
@@ -5798,6 +5828,7 @@ fn carve_shaped_disk(
         return;
     }
     let r2_lim = eff_r * eff_r;
+    let mut carved_any = false;
     for iy in iy_min..=(iy_max as usize) {
         let cy = stock_min[1] + (iy as f64 + 0.5) * dy;
         let ddy = cy - y;
@@ -5807,6 +5838,7 @@ fn carve_shaped_disk(
             let ddx = cx - x;
             let d2 = ddx * ddx + ddy * ddy;
             if d2 <= r2_lim {
+                carved_any = true;
                 let z_cut = shape.z_at_radius(tip_z, d2.sqrt().min(r)).max(z_floor);
                 let idx = row_off + ix;
                 if z_cut < heights[idx] {
@@ -5816,6 +5848,22 @@ fn carve_shaped_disk(
                         z_cut
                     };
                 }
+            }
+        }
+    }
+    // Guarantee small drills / spot drills (r < cell_diag/2) never vanish between cell centers
+    if !carved_any || r < 0.5 * (dx * dx + dy * dy).sqrt() {
+        let ix = ((x - stock_min[0]) / dx).floor() as isize;
+        let iy = ((y - stock_min[1]) / dy).floor() as isize;
+        if ix >= 0 && ix < nx as isize && iy >= 0 && iy < ny as isize {
+            let idx = (iy as usize) * nx + (ix as usize);
+            let z_cut = tip_z.max(z_floor);
+            if z_cut < heights[idx] {
+                heights[idx] = if z_cut <= bottom_z[idx] + 0.04 {
+                    z_floor
+                } else {
+                    z_cut
+                };
             }
         }
     }
@@ -8835,8 +8883,17 @@ mod tests {
         let sim = res.simulation.unwrap();
         let mill = sim.setups[0].mill.as_ref().unwrap();
         assert_eq!(mill.resolution, "high");
-        assert_eq!(mill.nx, 224);
-        assert!(mill.ny >= 140 && mill.ny <= 155);
+        // Area-preserving 2D cell budget (~224^2 = 50,176 cells) with isotropic cells
+        let total_cells = mill.nx * mill.ny;
+        assert!(
+            total_cells >= 48_000 && total_cells <= 52_500,
+            "Expected ~224^2 cell budget, got {}x{} = {}",
+            mill.nx,
+            mill.ny,
+            total_cells
+        );
+        assert!(mill.nx >= 250 && mill.nx <= 300, "nx={}", mill.nx);
+        assert!(mill.ny >= 170 && mill.ny <= 200, "ny={}", mill.ny);
         let z_grid = decode_heights_b64(&mill.final_z_b64, mill.height_scale);
         assert_eq!(z_grid.len(), mill.nx * mill.ny);
 

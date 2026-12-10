@@ -3114,6 +3114,7 @@ fn compile_open_pocket_levels(
                     "z_bottom": r2(z_next),
                     "wall_alw": r2(leave_w),
                     "floor_alw": r2(leave_f),
+                    "tool_rad": r2(tr),
                 }),
             );
         }
@@ -3387,6 +3388,7 @@ fn compile_narrow_slot_trochoidal_levels(
                     "z_bottom": r2(z_next),
                     "wall_alw": r2(leave_w),
                     "floor_alw": r2(leave_f),
+                    "tool_rad": r2(tr),
                 }),
             );
         }
@@ -3521,6 +3523,7 @@ fn compile_general_adaptive_levels(
                         "z_bottom": r2(z_next),
                         "wall_alw": r2(leave_w),
                         "floor_alw": r2(leave_f),
+                        "tool_rad": r2(tr),
                     }),
                 );
             }
@@ -3866,6 +3869,7 @@ fn compile_general_adaptive_levels(
                             "z_bottom": r2(z_next),
                             "wall_alw": r2(leave_w),
                             "floor_alw": r2(leave_f),
+                            "tool_rad": r2(tr),
                         }),
                     );
                 }
@@ -4206,6 +4210,7 @@ fn compile_general_adaptive_levels(
                     "z_bottom": r2(z_next),
                     "wall_alw": r2(leave_w),
                     "floor_alw": r2(leave_f),
+                    "tool_rad": r2(tr),
                 }),
             );
         }

@@ -797,8 +797,38 @@ pub(crate) fn prepare_gcode_simulation(
         // Strip analytic plan CAD models from G-code replay simulation so Studio renders the
         // actual G-code-carved heightfield / 3D volumetric voxel solid rather than an uncut CAD block,
         // and avoids duplicating heavy CAD triangle meshes over the wire.
+        // Also thin redundant intermediate mill heightfield snapshots to a compact keyframe budget
+        // (the visualizer already seeks from the nearest keyframe + final_z_b64) so high-density
+        // long-plate grids keep the serialized gcode_simulation payload compact (< 4 MB).
         if let Some(mill) = setup.mill.as_mut() {
             mill.cad = None;
+            // Drop any trailing snapshot that duplicates `final_z_b64` identically
+            while mill
+                .step_snapshots
+                .last()
+                .is_some_and(|sn| sn.heights_z_b64 == mill.final_z_b64)
+            {
+                mill.step_snapshots.pop();
+            }
+            let cells = (mill.nx * mill.ny).max(1);
+            let max_snaps = (200_000 / cells).clamp(2, 8);
+            if mill.step_snapshots.len() > max_snaps {
+                let n = mill.step_snapshots.len();
+                let mut kept = Vec::with_capacity(max_snaps);
+                for k in 0..max_snaps {
+                    let idx = ((k + 1) * n) / (max_snaps + 1);
+                    let idx = idx.min(n - 1);
+                    if kept
+                        .last()
+                        .is_none_or(|prev: &crate::simulate::MillStepSnapshot| {
+                            prev.after_segment != mill.step_snapshots[idx].after_segment
+                        })
+                    {
+                        kept.push(mill.step_snapshots[idx].clone());
+                    }
+                }
+                mill.step_snapshots = kept;
+            }
         }
         if let Some(mill5) = setup.mill5.as_mut() {
             mill5.cad = None;

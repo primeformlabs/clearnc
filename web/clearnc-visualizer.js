@@ -9,6 +9,8 @@
 
 import {
   buildCadMillMesh,
+  evaluateCadMillState,
+  tessellateContour2D,
   buildFixtureSolidAndEdgeMesh,
   buildLathe3DCutawayMesh,
   buildLathe3DTailstockMesh,
@@ -2487,6 +2489,8 @@ export class ClearNCVisualizer {
     this._glToolEdgeCount = 0;
     this._glToolKey = '';
     this._partialCarveBuf = null;
+    this._glContextListenersBound = false;
+    this._activeMillEngine = null;
 
     this._buildDom();
     this._measure = new MeasureController(this);
@@ -2762,12 +2766,43 @@ export class ClearNCVisualizer {
   }
 
   _initWebGL() {
+    if (this.glCanvas && !this._glContextListenersBound) {
+      this._glContextListenersBound = true;
+      this.glCanvas.addEventListener('webglcontextlost', (e) => {
+        e.preventDefault();
+        this.gl = null;
+        this._glProg = null;
+        this._glLineProg = null;
+        this._glMeshKey = '';
+        this._glFixtureKey = '';
+        this._glBaseKey = '';
+        this._glOverlayKey = '';
+        this._glToolKey = '';
+        this._activeMillEngine = null;
+        this._updateChrome();
+        this.render();
+      });
+      this.glCanvas.addEventListener('webglcontextrestored', () => {
+        this._initWebGL();
+        this._glMeshKey = '';
+        this._glFixtureKey = '';
+        this._glBaseKey = '';
+        this._glOverlayKey = '';
+        this._glToolKey = '';
+        this._activeMillEngine = null;
+        this._updateChrome();
+        this.render();
+      });
+    }
     try {
       const attrs = { antialias: true, alpha: true, depth: true, preserveDrawingBuffer: true };
       const gl =
         this.glCanvas.getContext('webgl', attrs) ||
         this.glCanvas.getContext('experimental-webgl', attrs);
-      if (!gl) return;
+      if (!gl || (typeof gl.isContextLost === 'function' && gl.isContextLost())) {
+        this.gl = null;
+        return;
+      }
 
       const compileShader = (type, src) => {
         const sh = gl.createShader(type);
@@ -5210,6 +5245,7 @@ export class ClearNCVisualizer {
     this._syncProfilesChrome();
     this._syncLegend();
 
+    const glReady = Boolean(this.gl && !(typeof this.gl.isContextLost === 'function' && this.gl.isContextLost()));
     const usingCad = !isLathe && !isMill5 && this.renderMode === 'cad' && Boolean(setup?.mill?.cad);
     const usingMill5Cad = isMill5 && this.mill5Mode === 'cad' && Boolean(setup?.mill5?.cad);
     const kinLabel = setup?.mill5?.kinematics === 'integrex_mill_turn_bc'
@@ -5220,21 +5256,40 @@ export class ClearNCVisualizer {
           ? 'Trunnion B/C'
           : 'Trunnion A/C';
     const viewLabel = this.mill5View === 'part' ? 'Part View' : 'Machine View';
-    const glTag = is3D && this.gl
-      ? (isMill5 ? `${kinLabel} · ${viewLabel} · ` : usingCad ? 'CAD Solid · ' : isLathe ? '3D Cutaway · ' : 'Voxel WebGL · ')
+    let millBadge = '';
+    if (!isLathe && !isMill5 && setup?.mill) {
+      const dims = `${setup.mill.nx}×${setup.mill.ny}`;
+      const eng =
+        this.renderMode === 'cad' && usingCad
+          ? (glReady
+              ? (this._activeMillEngine === 'live_carving' && this.playing ? 'live_carving' : 'cad_solid')
+              : (this._activeMillEngine === 'fallback_2d' && this.playing ? 'fallback_2d' : 'cad_2d'))
+          : (glReady ? 'voxel_webgl' : 'fallback_2d');
+      if (eng === 'cad_solid') {
+        millBadge = 'CAD Solid · Exact B-Rep · ';
+      } else if (eng === 'live_carving') {
+        millBadge = `Live Carving (${dims}) · `;
+      } else if (eng === 'voxel_webgl') {
+        millBadge = `Voxel WebGL · ${dims} · `;
+      } else if (eng === 'cad_2d') {
+        millBadge = '2D Canvas · Analytical · ';
+      } else {
+        millBadge = `2D Fallback (${dims}) · `;
+      }
+    }
+    const glTag = is3D && glReady
+      ? (isMill5 ? `${kinLabel} · ${viewLabel} · ` : isLathe ? '3D Cutaway · ' : '')
       : '';
     const gridTag =
-      usingMill5Cad
-        ? `CAD Solid (${setup.mill5.cad.final_mesh?.tri_count || 0} tris) · `
-        : isMill5 && setup?.mill5
-          ? `Volumetric ${setup.mill5.nx}×${setup.mill5.ny}×${setup.mill5.nz} · `
-          : usingCad
-            ? 'Exact B-Rep · '
-            : !isLathe && setup?.mill
-              ? `${setup.mill.nx}×${setup.mill.ny} · `
-              : isLathe && setup?.lathe?.bin_size_mm
-                ? `${setup.lathe.bin_size_mm}mm bins · `
-                : '';
+      !isLathe && !isMill5 && setup?.mill
+        ? millBadge
+        : usingMill5Cad && glReady
+          ? `CAD Solid (${setup.mill5.cad.final_mesh?.tri_count || 0} tris) · `
+          : isMill5 && setup?.mill5
+            ? `${glReady ? 'Volumetric' : '2D Fallback'} ${setup.mill5.nx}×${setup.mill5.ny}×${setup.mill5.nz} · `
+            : isLathe && setup?.lathe?.bin_size_mm
+              ? `${setup.lathe.bin_size_mm}mm bins · `
+              : '';
     if (this._mobileMode) {
       this.hudHintEl.textContent = this.showMeasure
         ? (is3D
@@ -6473,9 +6528,10 @@ export class ClearNCVisualizer {
     this._hitDiagBoxes = [];
     this._hitProfilePolys = [];
     const setup = this._activeSetup();
-    const isLathe3D = Boolean(setup && this.simulation?.flavor === 'lathe' && this.latheView === '3d' && setup.lathe && this.gl);
-    const isMill5WebGL = Boolean(setup && setup.mill5 && this.gl);
-    const isMillWebGL = Boolean(setup && this.simulation?.flavor !== 'lathe' && setup.mill && this.gl);
+    const glReady = Boolean(this.gl && !(typeof this.gl.isContextLost === 'function' && this.gl.isContextLost()));
+    const isLathe3D = Boolean(setup && this.simulation?.flavor === 'lathe' && this.latheView === '3d' && setup.lathe && glReady);
+    const isMill5WebGL = Boolean(setup && setup.mill5 && glReady);
+    const isMillWebGL = Boolean(setup && this.simulation?.flavor !== 'lathe' && setup.mill && glReady);
     const useWebGLNow = isMillWebGL || isMill5WebGL || isLathe3D;
 
     this.glCanvas.style.display = useWebGLNow ? 'block' : 'none';
@@ -7811,19 +7867,35 @@ export class ClearNCVisualizer {
     const tType = tInfo?.tool_type || 'flat_end_mill';
     const r = dia * 0.5;
     const r2 = r * r;
+    const effR = r + 0.08; // Match Rust simulate.rs carving radius margin
+    const effR2 = effR * effR;
+    const cellDiag = Math.hypot(dx, dy);
     const [sx0, sy0, sz0] = s.from;
     const endPt = tEnd >= 0.999 ? s.to : evalMillSegmentPoint(s, tEnd);
     const [sx1, sy1, sz1] = endPt;
 
+    const applyCarveAtCell = (idx, zAt) => {
+      if (zAt < heights[idx]) heights[idx] = zAt;
+      // Op 2 dual-surface carryover breakthrough: once top carving meets carried-over underside, drop cell to void!
+      if (bot && heights[idx] <= bot[idx] + 0.04) {
+        heights[idx] = zMin;
+      }
+      // Op 2 flipped carryover breakthrough: once Op 2 carving crosses Op 1 cavity ceiling, drop cell to void!
+      if (bt && bt[idx] > zMin + 0.01 && heights[idx] <= bt[idx] + 0.05) {
+        heights[idx] = zMin;
+      }
+    };
+
     const carveChord = (x0, y0, z0, x1, y1, z1) => {
       const cutZ = Math.min(z0, z1);
-      const ix0 = clamp(Math.floor((Math.min(x0, x1) - r - xMin) / dx), 0, nx - 1);
-      const ix1 = clamp(Math.ceil((Math.max(x0, x1) + r - xMin) / dx), 0, nx - 1);
-      const iy0 = clamp(Math.floor((Math.min(y0, y1) - r - yMin) / dy), 0, ny - 1);
-      const iy1 = clamp(Math.ceil((Math.max(y0, y1) + r - yMin) / dy), 0, ny - 1);
+      const ix0 = clamp(Math.floor((Math.min(x0, x1) - effR - xMin) / dx), 0, nx - 1);
+      const ix1 = clamp(Math.ceil((Math.max(x0, x1) + effR - xMin) / dx), 0, nx - 1);
+      const iy0 = clamp(Math.floor((Math.min(y0, y1) - effR - yMin) / dy), 0, ny - 1);
+      const iy1 = clamp(Math.ceil((Math.max(y0, y1) + effR - yMin) / dy), 0, ny - 1);
       const vx = x1 - x0;
       const vy = y1 - y0;
       const len2 = vx * vx + vy * vy;
+      let carvedAny = false;
 
       for (let iy = iy0; iy <= iy1; iy++) {
         const cy = yMin + (iy + 0.5) * dy;
@@ -7835,27 +7907,37 @@ export class ClearNCVisualizer {
           const px = x0 + t * vx;
           const py = y0 + t * vy;
           const d2 = (cx - px) * (cx - px) + (cy - py) * (cy - py);
-          if (d2 <= r2) {
+          if (d2 <= effR2) {
+            carvedAny = true;
+            const dEff = Math.min(Math.sqrt(d2), r);
             const baseZ = len2 > 1e-8 ? lerp(z0, z1, t) : cutZ;
             let zOff = 0;
             if (tType === 'chamfer_mill' || tType === 'spot_drill' || tType === 'countersink') {
-              zOff = Math.sqrt(d2); // 90 deg cone = 45 deg bevel
+              zOff = dEff; // 90 deg cone = 45 deg bevel
             } else if (tType === 'twist_drill') {
-              zOff = Math.sqrt(d2) * 0.6009; // 118 deg drill point
+              zOff = dEff * 0.6009; // 118 deg drill point
             } else if (tType === 'ball_end_mill') {
-              zOff = r - Math.sqrt(Math.max(0, r2 - d2));
+              zOff = r - Math.sqrt(Math.max(0, r2 - dEff * dEff));
             }
-            const zAt = baseZ + zOff;
-            const idx = rowOff + ix;
-            if (zAt < heights[idx]) heights[idx] = zAt;
-            // Op 2 dual-surface carryover breakthrough: once top carving meets carried-over underside, drop cell to void!
-            if (bot && heights[idx] <= bot[idx] + 0.04) {
-              heights[idx] = zMin;
-            }
-            // Op 2 flipped carryover breakthrough: once Op 2 carving crosses Op 1 cavity ceiling, drop cell to void!
-            if (bt && bt[idx] > zMin + 0.01 && heights[idx] <= bt[idx] + 0.05) {
-              heights[idx] = zMin;
-            }
+            applyCarveAtCell(rowOff + ix, baseZ + zOff);
+          }
+        }
+      }
+
+      // Guarantee small drills / spot drills (r < cell_diag/2) always carve their containing cell(s)
+      if (!carvedAny || r < cellDiag * 0.5) {
+        const chordLen = Math.sqrt(len2);
+        const stepMm = Math.max(0.1, Math.min(dx, dy) * 0.5);
+        const nSteps = Math.max(1, Math.ceil(chordLen / stepMm));
+        for (let k = 0; k <= nSteps; k++) {
+          const tk = nSteps > 0 ? k / nSteps : 0;
+          const px = x0 + tk * vx;
+          const py = y0 + tk * vy;
+          const pz = len2 > 1e-8 ? lerp(z0, z1, tk) : cutZ;
+          const ix = Math.floor((px - xMin) / dx);
+          const iy = Math.floor((py - yMin) / dy);
+          if (ix >= 0 && ix < nx && iy >= 0 && iy < ny) {
+            applyCarveAtCell(iy * nx + ix, pz);
           }
         }
       }
@@ -9216,15 +9298,17 @@ export class ClearNCVisualizer {
       Array.isArray(M.volumetric_mesh?.step_meshes) &&
       M.volumetric_mesh.step_meshes.some((sm) => (sm?.after_segment ?? -1) === fullCount)
     );
-    // In CAD Solid mode, automatically switch to live per-move height-map carving whenever
-    // playing or stopped MID-OPERATION so immediate 3D material removal is always visible,
-    // snapping right back to crisp exact B-Rep CAD Solid at start, end, and step boundaries!
+    // In CAD Solid mode, ALWAYS render crisp exact B-Rep CAD Solid whenever paused, scrubbing,
+    // stepping (Next Step / Prev Step), or at start/end. Only switch temporarily to live
+    // heightfield carving while actively playing mid-operation so chip removal animates smoothly,
+    // and reflect the exact active engine honestly in the HUD status badge!
+    const wantsLiveCarving = Boolean(this.playing && hasMillGrid && !atCadEventBoundary);
     const useVolumetric3D =
       useWebGL &&
       hasVolumetricMesh &&
       Number(setup.setup_index || 1) >= 2 &&
       this.renderMode === 'cad' &&
-      (!hasMillGrid || atVolStepBoundary) &&
+      (!this.playing || !hasMillGrid || atVolStepBoundary) &&
       !activeMillDiff &&
       !activeCompareHeatmap;
     const useCadSolid =
@@ -9232,12 +9316,47 @@ export class ClearNCVisualizer {
       !useVolumetric3D &&
       this.renderMode === 'cad' &&
       Boolean(M.cad) &&
-      (!hasMillGrid || atCadEventBoundary) &&
+      !wantsLiveCarving &&
       !activeMillDiff &&
       !activeCompareHeatmap;
+    const useAnalytical2D =
+      !useWebGL &&
+      this.renderMode === 'cad' &&
+      Boolean(M.cad) &&
+      !wantsLiveCarving &&
+      !activeMillDiff &&
+      !activeCompareHeatmap;
+
+    // Synchronize the HUD badge honestly with the actual rendering engine used on this frame
+    const actualMillEngine =
+      useVolumetric3D || useCadSolid
+        ? 'cad_solid'
+        : useWebGL
+          ? (this.renderMode === 'cad' && !activeMillDiff && !activeCompareHeatmap ? 'live_carving' : 'voxel_webgl')
+          : useAnalytical2D
+            ? 'cad_2d'
+            : 'fallback_2d';
+    if (this._activeMillEngine !== actualMillEngine) {
+      this._activeMillEngine = actualMillEngine;
+      if (this.hudHintEl && !this._mobileMode && !this.showMeasure) {
+        const dims = `${M.nx}×${M.ny}`;
+        const badge =
+          actualMillEngine === 'cad_solid'
+            ? 'CAD Solid · Exact B-Rep · '
+            : actualMillEngine === 'live_carving'
+              ? `Live Carving (${dims}) · `
+              : actualMillEngine === 'voxel_webgl'
+                ? `Voxel WebGL · ${dims} · `
+                : actualMillEngine === 'cad_2d'
+                  ? '2D Canvas · Analytical · '
+                  : `2D Fallback (${dims}) · `;
+        this.hudHintEl.textContent = `${badge}Drag orbit · Shift+Drag pan · Scroll zoom`;
+      }
+    }
+
     const fracBucket = (frac > 0.02 && fullCount < total) ? Math.min(10, Math.round(frac * 10)) : 0;
     const heights =
-      useVolumetric3D || useCadSolid
+      useVolumetric3D || useCadSolid || useAnalytical2D
         ? null
         : activeCompareHeatmap
           ? activeCompareHeatmap.gcodeHeights
@@ -9366,9 +9485,14 @@ export class ClearNCVisualizer {
         ov.triVbo, ov.triCount, ov.edgeVbo, ov.edgeCount, ov.alpha,
         millGlTool
       );
-    } else if (heights) {
-      // Graceful 2D Canvas fallback if WebGL is unavailable
-      this._renderMill2DFallback(ctx, project, heights, M, cosY, sinY, isDark);
+    } else if (useAnalytical2D || heights) {
+      // Graceful 2D Canvas fallback when WebGL is unavailable:
+      // draw crisp analytical 2D B-Rep in CAD Solid mode, or min-Z pooled heightfield in Voxel mode!
+      if (useAnalytical2D) {
+        this._renderMillCad2DFallback(ctx, project, M.cad, M, fullCount, isDark);
+      } else {
+        this._renderMill2DFallback(ctx, project, heights, M, cosY, sinY, isDark);
+      }
 
       if (this.showFixtures && M.jaw_top_z_mm != null && M.workholding_type === 'vise') {
         const jz = M.jaw_top_z_mm;
@@ -10916,35 +11040,275 @@ export class ClearNCVisualizer {
     }
   }
 
+  _renderMillCad2DFallback(ctx, project, cad, M, fullCount, isDark) {
+    const state = evaluateCadMillState(cad, M, fullCount);
+    const traceLoop = (loop, z) => {
+      if (!loop || loop.length < 3) return false;
+      ctx.beginPath();
+      for (let i = 0; i < loop.length; i++) {
+        const p = project(loop[i][0], loop[i][1], z);
+        if (i === 0) ctx.moveTo(p[0], p[1]);
+        else ctx.lineTo(p[0], p[1]);
+      }
+      ctx.closePath();
+      return true;
+    };
+
+    const edgeCol = isDark ? 'rgba(15, 23, 42, 0.88)' : 'rgba(30, 41, 59, 0.82)';
+    const topFill = state.wasFaced
+      ? (isDark ? '#cbd5e1' : '#dce4ee')
+      : (isDark ? '#94a3b8' : '#b8c4d2');
+    const tabFill = isDark ? '#7d92aa' : '#9ab0c7';
+    const wallFill = isDark ? '#64748b' : '#8598ad';
+    const pocketFill = isDark ? '#58718a' : '#7a95b0';
+    const throughFill = isDark ? '#0f172a' : '#e2e8f0';
+    const chamferFill = isDark ? '#e2e8f0' : '#f1f5f9';
+    const holeFill = isDark ? '#1e293b' : '#475569';
+    const tapFill = isDark ? '#1d3557' : '#334e68';
+
+    ctx.save();
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+
+    if (state.stockForm === 'cylinder_x') {
+      const r = (cad.stock_dia_mm || Math.max(state.yMax - state.yMin, state.zMax - state.zMin) || 30) * 0.5;
+      const bodyLoop = [
+        [state.xMin, -r],
+        [state.xMax, -r],
+        [state.xMax, r],
+        [state.xMin, r],
+      ];
+      if (traceLoop(bodyLoop, 0)) {
+        ctx.fillStyle = topFill;
+        ctx.strokeStyle = edgeCol;
+        ctx.lineWidth = 1.25;
+        ctx.fill();
+        ctx.stroke();
+      }
+      ctx.restore();
+      return;
+    }
+
+    const {
+      zMin,
+      zTop,
+      stockRect,
+      hasCarrierTab,
+      zOuterBot,
+      effOuterCh,
+      outerLoop,
+      outerTopRimLoop,
+      pocketEntries,
+      holeMeshList,
+      inheritedThroughPockets,
+      inheritedThroughMeshList,
+    } = state;
+
+    // 1. Carrier tab / lower stock outline
+    if (hasCarrierTab) {
+      if (traceLoop(stockRect, zMin)) {
+        ctx.fillStyle = wallFill;
+        ctx.fill();
+      }
+      if (traceLoop(stockRect, zOuterBot)) {
+        ctx.fillStyle = tabFill;
+        ctx.strokeStyle = edgeCol;
+        ctx.lineWidth = 1.1;
+        ctx.fill();
+        ctx.stroke();
+      }
+    }
+
+    // 2. Subtle side wall projection when tilted away from Top view
+    if (outerLoop.length >= 3 && Math.abs(Math.cos(this.pitch)) > 0.08) {
+      ctx.fillStyle = wallFill;
+      for (let i = 0; i < outerLoop.length; i++) {
+        const a = outerLoop[i];
+        const b = outerLoop[(i + 1) % outerLoop.length];
+        const p0 = project(a[0], a[1], zOuterBot);
+        const p1 = project(b[0], b[1], zOuterBot);
+        const p2 = project(b[0], b[1], zTop - effOuterCh);
+        const p3 = project(a[0], a[1], zTop - effOuterCh);
+        const area2 = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0]);
+        if (area2 < 0) {
+          ctx.beginPath();
+          ctx.moveTo(p0[0], p0[1]);
+          ctx.lineTo(p1[0], p1[1]);
+          ctx.lineTo(p2[0], p2[1]);
+          ctx.lineTo(p3[0], p3[1]);
+          ctx.closePath();
+          ctx.fill();
+        }
+      }
+    }
+
+    // 3. Outer body + chamfer bevel + top face
+    if (effOuterCh > 0 && traceLoop(outerLoop, zTop - effOuterCh)) {
+      ctx.fillStyle = chamferFill;
+      ctx.strokeStyle = edgeCol;
+      ctx.lineWidth = 1.15;
+      ctx.fill();
+      ctx.stroke();
+    }
+    if (traceLoop(outerTopRimLoop, zTop)) {
+      ctx.fillStyle = topFill;
+      ctx.strokeStyle = edgeCol;
+      ctx.lineWidth = 1.25;
+      ctx.fill();
+      ctx.stroke();
+    }
+
+    // 4. Pockets & rounded slots (outermost to innermost) with true end-mill corner radii & islands
+    for (const pe of pocketEntries) {
+      if (pe.effInCh > 0 && traceLoop(pe.topRimLoop, pe.hostZ)) {
+        ctx.fillStyle = chamferFill;
+        ctx.strokeStyle = edgeCol;
+        ctx.lineWidth = 0.95;
+        ctx.fill();
+        ctx.stroke();
+      }
+      const openZ = pe.effInCh > 0 ? pe.hostZ - pe.effInCh : pe.hostZ;
+      if (traceLoop(pe.loop, openZ)) {
+        ctx.fillStyle = pe.isThrough ? throughFill : pocketFill;
+        ctx.strokeStyle = edgeCol;
+        ctx.lineWidth = 1.1;
+        ctx.fill();
+        ctx.stroke();
+      }
+      if (!pe.isThrough && Math.abs(Math.cos(this.pitch)) > 0.08 && traceLoop(pe.loop, pe.zFloor)) {
+        ctx.strokeStyle = isDark ? 'rgba(15, 23, 42, 0.45)' : 'rgba(30, 41, 59, 0.40)';
+        ctx.lineWidth = 0.8;
+        ctx.stroke();
+      }
+      for (const isl of pe.islands) {
+        if (traceLoop(isl.loop, pe.hostZ)) {
+          ctx.fillStyle = topFill;
+          ctx.strokeStyle = edgeCol;
+          ctx.lineWidth = 1.1;
+          ctx.fill();
+          ctx.stroke();
+        }
+      }
+    }
+
+    // 5. Inherited through-pockets and through-holes (Op 2+)
+    for (const itp of inheritedThroughPockets) {
+      if (itp.capped) continue;
+      if (traceLoop(itp.loop, itp.zTop)) {
+        ctx.fillStyle = throughFill;
+        ctx.strokeStyle = edgeCol;
+        ctx.lineWidth = 1.1;
+        ctx.fill();
+        ctx.stroke();
+      }
+      for (const islLoop of itp.islands) {
+        if (traceLoop(islLoop, itp.zTop)) {
+          ctx.fillStyle = topFill;
+          ctx.strokeStyle = edgeCol;
+          ctx.lineWidth = 1.0;
+          ctx.fill();
+          ctx.stroke();
+        }
+      }
+    }
+    for (const ith of inheritedThroughMeshList) {
+      if (ith.capped) continue;
+      if (traceLoop(ith.loop, ith.zTop)) {
+        ctx.fillStyle = throughFill;
+        ctx.strokeStyle = edgeCol;
+        ctx.lineWidth = 1.05;
+        ctx.fill();
+        ctx.stroke();
+      }
+    }
+
+    // 6. Drilled / tapped / countersunk holes (true analytical circles + bevel rings)
+    for (const hm of holeMeshList) {
+      if (hm.rSpot > hm.rCyl + 0.05) {
+        if (traceLoop(hm.rimLoop, hm.hostZ)) {
+          ctx.fillStyle = chamferFill;
+          ctx.strokeStyle = edgeCol;
+          ctx.lineWidth = 0.95;
+          ctx.fill();
+          ctx.stroke();
+        }
+      }
+      if (hm.rCyl > 0.05) {
+        const tanHalf = Math.tan(((hm.spotAngle * 0.5) * Math.PI) / 180);
+        const bevelH = hm.rSpot > hm.rCyl + 0.05
+          ? (hm.rSpot - hm.rCyl) / Math.max(0.2, tanHalf)
+          : 0;
+        const cylTopZ = Math.max(zMin + 0.02, hm.hostZ - bevelH);
+        const cylLoop = tessellateContour2D(
+          { shape: 'circle', cx: hm.x, cy: hm.y, dia: hm.rCyl * 2 },
+          0,
+          { circleSegs: 36 }
+        );
+        if (traceLoop(cylLoop, cylTopZ)) {
+          ctx.fillStyle = hm.isThrough ? throughFill : (hm.isTapped ? tapFill : holeFill);
+          ctx.strokeStyle = edgeCol;
+          ctx.lineWidth = 1.05;
+          ctx.fill();
+          ctx.stroke();
+        }
+      } else if (hm.rSpot > 0.05 && traceLoop(hm.rimLoop, hm.hostZ)) {
+        ctx.fillStyle = holeFill;
+        ctx.strokeStyle = edgeCol;
+        ctx.lineWidth = 0.95;
+        ctx.fill();
+        ctx.stroke();
+      }
+    }
+
+    ctx.restore();
+  }
+
   _renderMill2DFallback(ctx, project, heights, M, cosY, sinY, isDark) {
     const [xMin, yMin, zMin] = M.stock_min;
     const [xMax, yMax, zMax] = M.stock_max;
     const nx = M.nx;
     const ny = M.ny;
-    const step = Math.max(1, Math.floor(Math.max(nx, ny) / 48));
+    // Full grid up to 30k cells; otherwise min-Z block-pooled with high 160-cell cap so
+    // small holes and slots are never dropped by point-sampling decimation.
+    const step = nx * ny <= 30000 ? 1 : Math.max(1, Math.ceil(Math.max(nx, ny) / 160));
     const dx = (xMax - xMin) / nx;
     const dy = (yMax - yMin) / ny;
     const zSpan = Math.max(1, zMax - zMin);
 
     const xInc = sinY >= 0 ? step : -step;
     const yInc = cosY >= 0 ? step : -step;
-    const ixStart = xInc > 0 ? 0 : nx - step;
-    const iyStart = yInc > 0 ? 0 : ny - step;
+    const ixStart = xInc > 0 ? 0 : Math.floor((nx - 1) / step) * step;
+    const iyStart = yInc > 0 ? 0 : Math.floor((ny - 1) / step) * step;
 
     const decoded2d = this._getDecodedMillGrids(M);
     const bot2d = decoded2d.bottom;
 
     ctx.save();
+    ctx.lineWidth = 0.85;
+    ctx.lineJoin = 'miter';
     for (let iy = iyStart; yInc > 0 ? iy < ny : iy >= 0; iy += yInc) {
+      const iyEnd = Math.min(ny, iy + step);
       const y0 = yMin + iy * dy;
-      const y1 = yMin + Math.min(ny, iy + step) * dy;
+      const y1 = yMin + iyEnd * dy;
       for (let ix = ixStart; xInc > 0 ? ix < nx : ix >= 0; ix += xInc) {
-        const idx = iy * nx + ix;
-        const z = heights[idx];
-        const zb = bot2d ? bot2d[idx] : zMin;
+        const ixEnd = Math.min(nx, ix + step);
+        // Min-Z block pooling across every cell in [ix..ixEnd, iy..iyEnd]
+        let z = Infinity;
+        let zb = zMin;
+        for (let sy = iy; sy < iyEnd; sy++) {
+          const rowOff = sy * nx;
+          for (let sx = ix; sx < ixEnd; sx++) {
+            const idx = rowOff + sx;
+            const cz = heights[idx];
+            if (cz < z) {
+              z = cz;
+              zb = bot2d ? bot2d[idx] : zMin;
+            }
+          }
+        }
         if (z <= zb + 0.04) continue;
         const x0 = xMin + ix * dx;
-        const x1 = xMin + Math.min(nx, ix + step) * dx;
+        const x1 = xMin + ixEnd * dx;
         const norm = clamp((z - zMin) / zSpan, 0, 1);
         const r = Math.round(lerp(60, 195, norm));
         const g = Math.round(lerp(110, 215, norm));
@@ -10953,7 +11317,9 @@ export class ClearNCVisualizer {
         const p10 = project(x1, y0, z);
         const p11 = project(x1, y1, z);
         const p01 = project(x0, y1, z);
-        ctx.fillStyle = `rgb(${r},${g},${b})`;
+        const col = `rgb(${r},${g},${b})`;
+        ctx.fillStyle = col;
+        ctx.strokeStyle = col;
         ctx.beginPath();
         ctx.moveTo(p00[0], p00[1]);
         ctx.lineTo(p10[0], p10[1]);
@@ -10961,6 +11327,8 @@ export class ClearNCVisualizer {
         ctx.lineTo(p01[0], p01[1]);
         ctx.closePath();
         ctx.fill();
+        // Matching stroke eliminates subpixel seams between adjacent heightfield quads
+        ctx.stroke();
       }
     }
     ctx.restore();

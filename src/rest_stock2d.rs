@@ -1481,6 +1481,7 @@ pub fn plan_and_emit_rest_pocket(
                                 "z_bottom": r2(z_next),
                                 "wall_alw": r2(params.leave_wall),
                                 "floor_alw": r2(params.leave_floor),
+                                "tool_rad": r2(params.tool_r),
                             }
                         });
                         break;
