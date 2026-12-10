@@ -213,12 +213,66 @@ setup "Op 1" (axis: +Z) {
     assert!(gv.ok && gv.sim_collisions_total == 0 && gv.part_gouges_total == 0);
 
     let moves = &res.motion_plan.as_ref().unwrap().setups[0].moves;
+    // 1. Open pilot wider than cutter (Ø8mm > Ø6mm) direct-drops at (15.0, 0.0) without redundant
+    //    helical air-turns, then links to the nearest inner-ring point (< 6mm) at derated opening feed.
+    let mut cur_z = 30.0f64;
+    let mut cur_xy = (0.0f64, 0.0f64);
+    let mut saw_direct_pilot_drop = false;
+    let mut saw_post_drop_link = false;
+    let mut last_was_direct_drop = false;
+    for mv in moves {
+        let next_z = mv.z.unwrap_or(cur_z);
+        if mv.op_kind == "pocket" {
+            if mv.kind.starts_with("arc") && (next_z - cur_z).abs() > 1e-6 {
+                panic!("Ø8mm open pilot for Ø6mm cutter should direct-drop without solid-stock helical turns");
+            }
+            if mv.kind == "linear"
+                && mv.x.is_none()
+                && mv.y.is_none()
+                && next_z < cur_z - 1e-3
+                && (cur_xy.0 - 15.0).abs() < 0.01
+                && cur_xy.1.abs() < 0.01
+            {
+                saw_direct_pilot_drop = true;
+                last_was_direct_drop = true;
+            } else if last_was_direct_drop && mv.kind == "linear" && (mv.x.is_some() || mv.y.is_some()) {
+                let nx = mv.x.unwrap_or(cur_xy.0);
+                let ny = mv.y.unwrap_or(cur_xy.1);
+                let link_len = (nx - cur_xy.0).hypot(ny - cur_xy.1);
+                assert!(
+                    link_len < 6.0,
+                    "post-pilot link to inner ring must go to nearest point (< 6mm), not plow across slot (got {link_len:.2}mm)"
+                );
+                let f = mv.feed.unwrap_or(1200.0);
+                assert!(
+                    f < 1100.0,
+                    "expected full-slot opening-ring feed derating below 1200 mm/min, got {f}"
+                );
+                saw_post_drop_link = true;
+                last_was_direct_drop = false;
+            }
+        }
+        cur_xy = (mv.x.unwrap_or(cur_xy.0), mv.y.unwrap_or(cur_xy.1));
+        cur_z = next_z;
+    }
+    assert!(saw_direct_pilot_drop, "expected direct open-pilot drop at (15.0, 0.0)");
+    assert!(saw_post_drop_link, "expected short nearest-point link after open-pilot drop");
+
+    // 2. Narrower pre-drilled pilot (Ø5mm < Ø6mm cutter, >= 0.5*D) must still snap helix to (15.0, 0.0)
+    //    and link to nearest point (< 6mm) at derated opening-ring feed.
+    let narrow_src = src.replace("dia: 8mm", "dia: 5mm");
+    let res2 = compile_program_full(&narrow_src, Some("mitsubishi_m80"), None, None, Some(false), Some("standard"));
+    assert!(res2.ok, "narrow pilot compile failed:\n{}", res2.validation.format_human());
+    let gv2 = res2.gcode_verification.as_ref().expect("gcode_verification");
+    assert!(gv2.ok && gv2.sim_collisions_total == 0 && gv2.part_gouges_total == 0);
+
+    let moves2 = &res2.motion_plan.as_ref().unwrap().setups[0].moves;
     let mut cur_z = 30.0f64;
     let mut cur_xy = (0.0f64, 0.0f64);
     let mut saw_pilot_helix = false;
     let mut saw_post_helix_link = false;
     let mut last_was_helix_floor = false;
-    for mv in moves {
+    for mv in moves2 {
         let next_z = mv.z.unwrap_or(cur_z);
         if mv.op_kind == "pocket" {
             if mv.kind.starts_with("arc") && (next_z - cur_z).abs() > 1e-6 {
@@ -230,15 +284,9 @@ setup "Op 1" (axis: +Z) {
                     (cx - 15.0).abs() < 0.01 && cy.abs() < 0.01,
                     "helix must snap to pre-drilled pilot at (15.0, 0.0), got ({cx:.3}, {cy:.3})"
                 );
-                let hr = mv.i.unwrap_or(0.0).hypot(mv.j.unwrap_or(0.0));
-                assert!(
-                    hr <= 1.0 + 1e-3,
-                    "helix radius ({hr:.3}) must fit inside Ø8mm pilot for Ø6mm cutter (<= 1.0mm)"
-                );
                 saw_pilot_helix = true;
                 last_was_helix_floor = false;
             } else if mv.kind.starts_with("arc") && saw_pilot_helix && !saw_post_helix_link {
-                // Flat helix cleanup circle
                 last_was_helix_floor = true;
             } else if last_was_helix_floor && mv.kind == "linear" {
                 let nx = mv.x.unwrap_or(cur_xy.0);
@@ -248,7 +296,6 @@ setup "Op 1" (axis: +Z) {
                     link_len < 6.0,
                     "post-helix link to inner ring must go to nearest point (< 6mm), not plow across slot (got {link_len:.2}mm)"
                 );
-                // Opening full-slot ring must also derate feed below nominal 1200 mm/min
                 let f = mv.feed.unwrap_or(1200.0);
                 assert!(
                     f < 1100.0,
@@ -261,7 +308,7 @@ setup "Op 1" (axis: +Z) {
         cur_xy = (mv.x.unwrap_or(cur_xy.0), mv.y.unwrap_or(cur_xy.1));
         cur_z = next_z;
     }
-    assert!(saw_pilot_helix, "expected helix snapped to pre-drilled pilot");
+    assert!(saw_pilot_helix, "expected helix snapped to pre-drilled Ø5mm pilot");
     assert!(saw_post_helix_link, "expected short nearest-point link after helix");
 }
 

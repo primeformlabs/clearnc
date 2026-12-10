@@ -39,18 +39,19 @@ fn all_nine_legacy_controllers_match_exact_golden_gcode_bytes() {
         ("sensor_bracket_mill3.cnc", "mitsubishi_m80", 0x487c868871602018, 934),
         ("sensor_bracket_mill3.cnc", "fanuc_mill", 0x7e1e1a0381b64f16, 938),
         ("sensor_bracket_mill3.cnc", "mazak_matrix_nexus2", 0x722b9eb0de7e44a3, 949),
-        // Updated after midpoint-of-longest-straight-edge entry (+1) + 5-axis direct plane-to-plane indexing (-6 on Fanuc/M80):
-        // 630->625 (fanuc_5axis), 631->626 (mitsubishi_m80_5axis), 474->475 (siemens_840d); audited: 0 collisions / 0 gouges / Lean 4 certified.
-        ("manifold_5sided_mill5.cnc", "fanuc_5axis", 0xd9567ba7676ddc91, 625),
-        ("manifold_5sided_mill5.cnc", "mitsubishi_m80_5axis", 0xbb39941ca0884690, 626),
-        ("manifold_5sided_mill5.cnc", "siemens_840d", 0x1561e897b5c5cf4b, 475),
+        // Updated after v0.21.0 pocket Z-level safe_link_z linking (Z2 vs Z30 between consecutive Z-levels)
+        // + nearest-point straight-radial concentric ring stepover on hex_seat (+4 lines: 625->629 fanuc_5axis,
+        // 626->630 mitsubishi_m80_5axis, 475->479 siemens_840d); audited: 0 collisions / 0 gouges / Lean 4 certified.
+        ("manifold_5sided_mill5.cnc", "fanuc_5axis", 0x9ff61e95637df600, 629),
+        ("manifold_5sided_mill5.cnc", "mitsubishi_m80_5axis", 0xa5b45293ff5afc21, 630),
+        ("manifold_5sided_mill5.cnc", "siemens_840d", 0x087d47ac03ddf550, 479),
         // Updated after G71-style profile-following rough cleanup pass on chamfered/filleted `od_shaft`
         // (+11 lines: 228->239; narrow 3.0mm/3.5mm grooves unchanged; audited: 0 collisions, 0 gouges, Lean 4 certified).
         ("drive_shaft_lathe.cnc", "syntec_22ta", 0x4a17571edcf18389, 239),
         ("drive_shaft_lathe.cnc", "fanuc_lathe", 0x17340e9aa7d4b7a9, 239),
-        // Updated after Live-Z vertical rapid-to-feed approach on multi-level C-axis pockets (same 351 lines;
-        // audited: 0 collisions, 0 gouges, Lean 4 millturn certified).
-        ("drive_hub_integrex_i200st.cnc", "mazak_integrex_i200st", 0x5ba7453db43080d3, 351),
+        // Updated after v0.21.0 pocket Z-level safe_link_z linking (Z2 vs Z25 between Z-levels on B90 wrench flats;
+        // same 351 lines; audited: 0 collisions, 0 gouges, Lean 4 millturn certified).
+        ("drive_hub_integrex_i200st.cnc", "mazak_integrex_i200st", 0xaa566890f18ecac1, 351),
     ];
 
     let ex_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples");
