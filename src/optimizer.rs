@@ -155,7 +155,7 @@ fn count_by_station_tool_changes(ops: &[FlatOp], single_tc: usize, n_stations: u
     for fop in ops {
         if matches!(
             fop.op.kind.as_str(),
-            "clamp_swap" | "tailstock" | "dwell" | "datum_pickup" | "reclamp" | "locate_datum"
+            "clamp_swap" | "tailstock" | "dwell" | "optional_stop" | "datum_pickup" | "reclamp" | "locate_datum"
                 | "bar_stop" | "check_tool" | "probe_adjust"
         ) {
             continue;
@@ -203,7 +203,7 @@ fn count_tool_changes(ops: &[FlatOp]) -> usize {
     for fop in ops {
         if matches!(
             fop.op.kind.as_str(),
-            "clamp_swap" | "tailstock" | "dwell" | "datum_pickup" | "reclamp" | "locate_datum"
+            "clamp_swap" | "tailstock" | "dwell" | "optional_stop" | "datum_pickup" | "reclamp" | "locate_datum"
                 | "bar_stop" | "check_tool" | "probe_adjust"
         ) {
             continue;
@@ -224,6 +224,7 @@ fn is_hard_barrier(op: &ExpandedOp) -> bool {
         "clamp_swap"
             | "tailstock"
             | "dwell"
+            | "optional_stop"
             | "datum_pickup"
             | "reclamp"
             | "locate_datum"

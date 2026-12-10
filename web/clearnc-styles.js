@@ -3803,6 +3803,20 @@ export const STUDIO_CSS = /* css */ `
   font-size: 12px;
   font-weight: 500;
 }
+.btn-ide.active {
+  background: var(--accent-strong);
+  border-color: var(--accent-strong);
+  color: var(--on-accent);
+}
+.btn-ide.active:hover {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+  color: var(--on-accent);
+}
+select.btn-ide option {
+  background: var(--bg-panel);
+  color: var(--text-primary);
+}
 .btn-review-trigger {
   border-color: color-mix(in srgb, var(--amber) 42%, var(--border-strong));
   color: var(--amber);

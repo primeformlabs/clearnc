@@ -127,6 +127,15 @@ pub struct Mill3PostOptions {
     /// Emit `(D..)` diameter offset annotation / G41-G42 compatibility when D != T.
     #[serde(default = "default_true")]
     pub emit_diameter_offset_comment: bool,
+    /// Emit `M01` optional stop at safe Z-home before each tool change (after the first tool).
+    #[serde(default)]
+    pub optional_stop_on_tool_change: bool,
+    /// Multi-stage export filter: compile ONLY the specified stage (name or 1-based index, e.g. `"Stage 1A"` or `"1"`).
+    #[serde(default)]
+    pub only_stage: Option<String>,
+    /// Multi-stage resume filter: skip earlier stages and resume from the specified stage (e.g. `"Stage 1B"` or `"2"`).
+    #[serde(default)]
+    pub resume_from_stage: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -143,6 +152,9 @@ impl Default for Mill3PostOptions {
             flip_arcs_on_neg_z: false,
             emit_soft_jaw_subprograms: false,
             emit_diameter_offset_comment: true,
+            optional_stop_on_tool_change: false,
+            only_stage: None,
+            resume_from_stage: None,
         }
     }
 }

@@ -1049,6 +1049,8 @@ setup "Op 1" (axis: +Z) {
     let mut side_flips = 0usize;
     let mut last_side: Option<i8> = None;
     let mut plunge_pts: Vec<(f64, f64)> = Vec::new();
+    let mut long_x_cuts: Vec<(i8, f64, f64)> = Vec::new();
+    let mut same_side_long_rapids = 0usize;
     let mut modal_g1 = false;
 
     for raw in stage1a.lines() {
@@ -1064,12 +1066,36 @@ setup "Op 1" (axis: +Z) {
         if ln.contains("Z35.") && !ln.contains("G43") {
             z35_count += 1;
         }
+        let prev_x = cur_x;
+        let prev_y = cur_y;
         for tok in ln.split_whitespace() {
             if let Some(xv) = tok.strip_prefix('X').and_then(|s| s.parse::<f64>().ok()) {
                 cur_x = xv;
             } else if let Some(yv) = tok.strip_prefix('Y').and_then(|s| s.parse::<f64>().ok()) {
                 cur_y = yv;
             }
+        }
+        // Merge consecutive collinear G01 cutting moves along X on the same Y wall
+        // (corner/end-of-pass deceleration splits the final ~5mm of a straight cut into a second G01 line).
+        if modal_g1 && (cur_x - prev_x).abs() > 0.1 && (cur_y - prev_y).abs() < 1e-3 && cur_y.abs() > 10.0 {
+            let side = if cur_y > 0.0 { 1 } else { -1 };
+            let dir = (cur_x - prev_x).signum();
+            if let Some(last) = long_x_cuts.last_mut() {
+                if last.0 == side
+                    && (last.2 - prev_x).abs() < 0.05
+                    && (last.2 - last.1).signum() == dir
+                {
+                    last.2 = cur_x;
+                } else {
+                    long_x_cuts.push((side, prev_x, cur_x));
+                }
+            } else {
+                long_x_cuts.push((side, prev_x, cur_x));
+            }
+        }
+        // Detect wasted full-length rapid air jumps across X on the same side
+        if !modal_g1 && (cur_x - prev_x).abs() >= 100.0 && prev_y.signum() == cur_y.signum() && prev_y.abs() > 10.0 {
+            same_side_long_rapids += 1;
         }
         // Detect Z plunges down to cutting depths (-8 or -16)
         if modal_g1 && (ln.contains("Z-8.") || ln.contains("Z-16.")) && !ln.contains('X') && !ln.contains('Y') {
@@ -1083,10 +1109,14 @@ setup "Op 1" (axis: +Z) {
             last_side = Some(side);
         }
     }
+    let long_x_cuts: Vec<(i8, f64, f64)> = long_x_cuts
+        .into_iter()
+        .filter(|&(_, x0, x1)| (x1 - x0).abs() >= 100.0)
+        .collect();
 
     assert!(
-        plunge_pts.len() >= 10,
-        "Expected multiple roughing plunges in Stage 1A, got {}",
+        plunge_pts.len() >= 4,
+        "Expected open-air Z-level plunges on both sides in Stage 1A, got {}",
         plunge_pts.len()
     );
     // Every open-air plunge must be strictly outside raw stock (±220 x ±72.5, tool R=6mm)
@@ -1095,6 +1125,29 @@ setup "Op 1" (axis: +Z) {
             px.abs() >= 228.0 || py.abs() >= 80.5,
             "Split profile_outside plunged over raw stock at ({px:.3}, {py:.3})"
         );
+    }
+    // Bidirectional zigzag: zero wasted full-length rapid X return jumps on the same side!
+    assert_eq!(
+        same_side_long_rapids, 0,
+        "Expected ZERO same-side long rapid X return jumps (should reverse from the end just reached!), got {same_side_long_rapids}"
+    );
+    // Consecutive long cutting passes on the same side must alternate direction (start where previous pass ended!)
+    assert!(long_x_cuts.len() >= 12, "Expected >= 12 long X roughing cuts, got {}", long_x_cuts.len());
+    for pair in long_x_cuts.windows(2) {
+        if pair[0].0 == pair[1].0 {
+            let dir0 = (pair[0].2 - pair[0].1).signum();
+            let dir1 = (pair[1].2 - pair[1].1).signum();
+            assert_eq!(
+                dir0, -dir1,
+                "Consecutive passes on side {} must reverse direction (start from previous end), got {:?} -> {:?}",
+                pair[0].0, pair[0], pair[1]
+            );
+            assert!(
+                (pair[0].2 - pair[1].1).abs() < 5.0,
+                "Next pass on side {} should start right at previous end X={:.2}, got X={:.2}",
+                pair[0].0, pair[0].2, pair[1].1
+            );
+        }
     }
     // Region-first: at most ONE side flip (+Y -> -Y) across all radial passes & Z-levels!
     assert_eq!(
@@ -1106,4 +1159,148 @@ setup "Op 1" (axis: +Z) {
         z35_count <= 3,
         "Expected <= 3 Z35 retracts in Stage 1A (1 cross-side jump + final retract), got {z35_count}"
     );
+}
+
+#[test]
+fn split_profile_outside_single_radial_multi_z_reverses_from_same_end_via_open_air_y() {
+    // Regression: when a split `profile_outside` has 1 radial pass and multiple Z-levels,
+    // after cutting -X -> +X at Z1 it must NOT jump back to -X; it must exit in Y outside
+    // raw material at +X, drop Z in open air, feed back in, and cut +X -> -X at Z2.
+    let src = r#"
+clearnc v1
+program "Split_Profile_SinglePass_MultiZ" {
+  flavor: mill_3axis
+  units: metric
+  material: "6061-T6" (95 HB)
+  author: engineer
+}
+stock { form: block, size: (220mm, 100mm, 20mm) }
+tools {
+  tool em_10 { pocket: 1, type: flat_end_mill, dia: 10mm, flutes: 3, flute_len: 22mm, reach: 30mm, shank_dia: 10mm, holder_dia: 36mm, center_cutting: true, material: carbide }
+}
+contour part_outer (coords: centered) {
+  rect center: (0mm, 0mm), size: (216mm, 96mm), corner_rad: 6mm
+}
+setup "Op 1" (axis: +Z) {
+  workholding {
+    type: strap_clamps
+    clamp_clearance: 3.0mm
+    blend_overlap: 4.0mm
+    stages: [
+      stage(name: "1A Ends", keep_out: [
+        clamp(name: "c_a", edge: "+y", at: 100mm, width: 25mm, bite: 30mm, overhang: 35mm, z_top: 18mm, mirror: [x, y])
+      ]),
+      stage(name: "1B Mid", keep_out: [
+        clamp(name: "c_b", edge: "+y", at: 20mm, width: 25mm, bite: 30mm, overhang: 35mm, z_top: 18mm, mirror: [x, y])
+      ])
+    ]
+  }
+  datum { work_offset: "G54", x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+  safety { retract_z: 35mm, clearance_z: 2.0mm, cut_direction: climb }
+  step "Profile outer multi-Z" {
+    profile_outside { tool: em_10, contour: part_outer, z_top: 0mm, z_bottom: -15.0mm, step_down: 5.0mm, speed: 4000 rpm, feed: 800 mm/min, coolant: flood }
+  }
+}
+"#;
+    let res = compile_program_full(
+        src,
+        Some("mitsubishi_m80"),
+        None,
+        Some(5100),
+        Some(true),
+        Some("standard"),
+    );
+    let errs: Vec<_> = res
+        .validation
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Error)
+        .collect();
+    assert!(errs.is_empty() && res.ok, "Compilation failed: {:#?}", errs);
+    let sim = res.simulation.as_ref().expect("simulation must exist");
+    assert!(
+        sim.collisions.is_empty(),
+        "Expected 0 collisions, got: {:#?}",
+        sim.collisions
+    );
+
+    let gcode = match res.gcode.as_ref().expect("compiled gcode") {
+        clearnc::CompiledGcode::Setups(map) => map.get("setup_1").expect("setup_1 G-code"),
+        clearnc::CompiledGcode::Single(s) => s,
+    };
+    let stage1a = gcode.split("M00").next().unwrap_or(gcode);
+    let mut cur_x: f64 = 0.0;
+    let mut cur_y: f64 = 0.0;
+    let mut modal_g1 = false;
+    let mut cuts: Vec<(i8, f64, f64)> = Vec::new();
+    let mut plunge_pts: Vec<(f64, f64)> = Vec::new();
+    let mut same_side_long_rapids = 0usize;
+
+    for raw in stage1a.lines() {
+        let ln = raw.trim();
+        if ln.starts_with('(') || ln.is_empty() {
+            continue;
+        }
+        if ln.contains("G00") {
+            modal_g1 = false;
+        } else if ln.contains("G01") || ln.contains("G02") || ln.contains("G03") {
+            modal_g1 = true;
+        }
+        let prev_x = cur_x;
+        let prev_y = cur_y;
+        for tok in ln.split_whitespace() {
+            if let Some(xv) = tok.strip_prefix('X').and_then(|s| s.parse::<f64>().ok()) {
+                cur_x = xv;
+            } else if let Some(yv) = tok.strip_prefix('Y').and_then(|s| s.parse::<f64>().ok()) {
+                cur_y = yv;
+            }
+        }
+        if modal_g1 && (cur_x - prev_x).abs() > 0.1 && (cur_y - prev_y).abs() < 1e-3 && cur_y.abs() > 10.0 {
+            let side = if cur_y > 0.0 { 1 } else { -1 };
+            let dir = (cur_x - prev_x).signum();
+            if let Some(last) = cuts.last_mut() {
+                if last.0 == side
+                    && (last.2 - prev_x).abs() < 0.05
+                    && (last.2 - last.1).signum() == dir
+                {
+                    last.2 = cur_x;
+                } else {
+                    cuts.push((side, prev_x, cur_x));
+                }
+            } else {
+                cuts.push((side, prev_x, cur_x));
+            }
+        }
+        if !modal_g1 && (cur_x - prev_x).abs() >= 50.0 && prev_y.signum() == cur_y.signum() && prev_y.abs() > 10.0 {
+            same_side_long_rapids += 1;
+        }
+        if modal_g1 && (ln.contains("Z-5.") || ln.contains("Z-10.") || ln.contains("Z-15.")) && !ln.contains('X') && !ln.contains('Y') {
+            plunge_pts.push((cur_x, cur_y));
+        }
+    }
+
+    let cuts: Vec<(i8, f64, f64)> = cuts.into_iter().filter(|&(_, x0, x1)| (x1 - x0).abs() >= 50.0).collect();
+    assert_eq!(same_side_long_rapids, 0, "Zero same-side long rapid jumps expected");
+    assert_eq!(cuts.len(), 6, "Expected 3 Z-levels x 2 sides = 6 cuts, got {cuts:?}");
+    // Every Z-level plunge must occur outside raw material Y (±50 + R5 + 2 = ±57)
+    assert_eq!(plunge_pts.len(), 6, "Expected 6 open-air Z drops, got {plunge_pts:?}");
+    for &(px, py) in &plunge_pts {
+        assert!(py.abs() >= 57.0, "Z drop must be in open air outside raw Y, got ({px:.3}, {py:.3})");
+    }
+    // Same-side consecutive Z-levels must start from the exact X end where the previous Z-level finished!
+    for pair in cuts.windows(2) {
+        if pair[0].0 == pair[1].0 {
+            assert_eq!(
+                (pair[0].2 - pair[0].1).signum(),
+                -(pair[1].2 - pair[1].1).signum(),
+                "Consecutive Z-levels on side {} must alternate direction: {:?} -> {:?}",
+                pair[0].0, pair[0], pair[1]
+            );
+            assert!(
+                (pair[0].2 - pair[1].1).abs() < 1.0,
+                "Next Z-level must start right at previous X end {:.2}, got {:.2}",
+                pair[0].2, pair[1].1
+            );
+        }
+    }
 }

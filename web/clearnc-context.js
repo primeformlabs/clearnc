@@ -285,6 +285,8 @@ const WORKHOLDING_FIELDS_MILL = [
   { name: 'keep_out', defaultVal: '[clamp(name: "left_strap", at: (-50mm, 0mm), size: (24mm, 18mm), height: 14mm)]', required: false, desc: 'List of strap clamps / fixture keep-out zones' },
   { name: 'toe_clamps', defaultVal: '[clamp(name: "left_toe", at: (-58mm, 0mm), size: (14mm, 24mm), height: 12mm)]', required: false, desc: 'Low-profile end toe clamps leaving sidewalls open' },
   { name: 'pins', defaultVal: '[pin(name: "pin_a", at: (-30mm, 0mm), dia: 8mm, height: 14mm)]', required: false, desc: 'Ground cylindrical dowel locating pins on subplate' },
+  { name: 'only_stage', defaultVal: '"Stage 1A"', required: false, desc: 'Compile ONLY this single workholding stage (name or 1-based index)' },
+  { name: 'resume_from_stage', defaultVal: '"Stage 1B"', required: false, desc: 'Skip earlier stages and resume directly from this workholding stage' },
   { name: 'subplate_size', defaultVal: '(180mm, 120mm, 16mm)', required: false, desc: 'Machined grid fixture subplate dimensions' },
 ];
 
@@ -316,6 +318,8 @@ const SAFETY_FIELDS_MILL = [
   { name: 'max_rpm', defaultVal: '12000 rpm', required: false, desc: 'Maximum allowed spindle RPM clamp' },
   { name: 'max_feed', defaultVal: '4000 mm/min', required: false, desc: 'Maximum allowed cutting feed rate' },
   { name: 'cut_direction', defaultVal: 'climb', required: false, desc: 'Default milling engagement direction (climb or conventional)', triggerValues: true },
+  { name: 'optional_stop', defaultVal: 'false', required: false, desc: 'Emit M01 optional stop at safe Z home before each tool change (mill_3axis)', triggerValues: true },
+  { name: 'max_drill_tip_z', defaultVal: '-22.0mm', required: false, desc: 'Hard minimum Z floor enforced on drill point tips (including cone height)' },
   { name: 'check_collisions', defaultVal: 'true', required: false, desc: 'Enable fixture/jaw collision checking', triggerValues: true },
 ];
 

@@ -882,7 +882,29 @@ fn build_mill3_envelope(
         let shift_x_um = mm_to_um(datum_frame.shift_x);
         let shift_y_um = mm_to_um(datum_frame.shift_y);
         if let Some(cfg) = crate::workholding_stages::extract_stage_config(&setup.workholding) {
-            for st in &cfg.stages {
+            let dsl_only = setup.workholding.get("only_stage").and_then(|v| {
+                v.as_str()
+                    .map(str::to_string)
+                    .or_else(|| v.as_qty().map(|q| format!("{}", q.value.round() as usize)))
+            });
+            let dsl_resume = setup.workholding.get("resume_from_stage").and_then(|v| {
+                v.as_str()
+                    .map(str::to_string)
+                    .or_else(|| v.as_qty().map(|q| format!("{}", q.value.round() as usize)))
+            });
+            let start_idx = setup
+                .workholding
+                .get("_ms_start_stage")
+                .and_then(EvalVal::as_qty)
+                .map(|q| q.value.round() as usize)
+                .or_else(|| {
+                    dsl_only
+                        .as_deref()
+                        .or(dsl_resume.as_deref())
+                        .and_then(|sel| crate::workholding_stages::resolve_stage_selector(&cfg, sel))
+                })
+                .unwrap_or(0);
+            for st in cfg.stages.iter().skip(start_idx) {
                 let boxes: Vec<KeepOutBoxUm> = st
                     .clamps
                     .iter()
@@ -5089,6 +5111,17 @@ pub fn certify_program(req: &CertifyRequest, exec_opts: &CertifyExecOptions) -> 
             cli_repro_cmd,
             note: fallback_note,
         };
+    };
+    let exp = if exp.flavor == "mill_3axis"
+        && (opts.mill3_post.only_stage.is_some() || opts.mill3_post.resume_from_stage.is_some())
+    {
+        crate::workholding_stages::distribute_multistage_program_with_filter(
+            &exp,
+            opts.mill3_post.only_stage.as_deref(),
+            opts.mill3_post.resume_from_stage.as_deref(),
+        )
+    } else {
+        exp
     };
 
     let machine_opt = resolve_machine(&ctrl_name);

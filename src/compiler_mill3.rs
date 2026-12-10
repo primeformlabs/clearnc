@@ -87,6 +87,11 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
             .get("cut_direction")
             .and_then(EvalVal::as_str)
             .unwrap_or("climb");
+        let safety_optional_stop = setup
+            .safety
+            .get("optional_stop")
+            .and_then(EvalVal::as_bool)
+            .unwrap_or(false);
         let resolved_ori = setup_orientations.get(setup_pos);
         let flip_mode = resolved_ori
             .map(|o| o.flip_mode)
@@ -164,8 +169,15 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
         let jaw_top_z: Option<f64> = q_opt(setup.workholding.get("jaw_top_z"));
         let mut active_clamps: Vec<crate::workholding_stages::StageClamp> = {
             if let Some(cfg) = crate::workholding_stages::extract_stage_config_for_setup(setup) {
+                let start_idx = setup
+                    .workholding
+                    .get("_ms_start_stage")
+                    .and_then(EvalVal::as_qty)
+                    .map(|q| q.value.round() as usize)
+                    .unwrap_or(0);
                 cfg.stages
-                    .first()
+                    .get(start_idx)
+                    .or_else(|| cfg.stages.first())
                     .map(|s| s.clamps.clone())
                     .unwrap_or_default()
             } else {
@@ -2683,6 +2695,39 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                     continue;
                 }
 
+                if op.kind == "optional_stop" {
+                    let reason = op
+                        .fields
+                        .get("reason")
+                        .or_else(|| op.fields.get("pause_reason"))
+                        .or_else(|| op.fields.get("note"))
+                        .and_then(EvalVal::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("OPTIONAL STOP");
+                    if !at_z_home {
+                        if last_coolant.is_some() {
+                            moves.push(Move { kind: "coolant".into(), coolant: Some("off".into()), ..base.clone() });
+                        }
+                        moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
+                        if last_spindle_rpm.is_some() {
+                            moves.push(Move { kind: "spindle".into(), spindle_dir: Some("stop".into()), ..base.clone() });
+                        }
+                    } else if last_spindle_rpm.is_some() {
+                        moves.push(Move { kind: "spindle".into(), spindle_dir: Some("stop".into()), ..base.clone() });
+                    }
+                    last_spindle_rpm = None;
+                    last_coolant = None;
+                    at_z_home = true;
+                    moves.push(Move {
+                        kind: "optional_stop".into(),
+                        tool_name: active_tool.clone(),
+                        meta: json!({ "reason": reason }),
+                        ..base.clone()
+                    });
+                    continue;
+                }
+
                 if op.kind == "check_tool" {
                     let chk_tool = op.fields.get("tool").and_then(EvalVal::as_str).unwrap_or("").to_string();
                     let mode = op.fields.get("mode").and_then(EvalVal::as_str).unwrap_or("breakage");
@@ -2856,6 +2901,25 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                         } else if last_spindle_rpm.is_some() {
                             moves.push(Move { kind: "spindle".into(), spindle_dir: Some("stop".into()), ..base.clone() });
                         }
+                        let prev_already_stopped = moves.last().is_some_and(|m| {
+                            matches!(
+                                m.kind.as_str(),
+                                "optional_stop" | "pause" | "clamp_swap" | "check_tool"
+                            )
+                        });
+                        if safety_optional_stop && !prev_already_stopped {
+                            moves.push(Move {
+                                kind: "optional_stop".into(),
+                                tool_name: active_tool.clone(),
+                                meta: json!({
+                                    "reason": format!(
+                                        "OPTIONAL STOP BEFORE {}",
+                                        tool_name.to_ascii_uppercase()
+                                    ),
+                                }),
+                                ..base.clone()
+                            });
+                        }
                     }
                     let tc_meta = if uses_phase3_ref {
                         build_mill_tool_ref_meta(setup, &tool_name, tool, cut_dir)
@@ -2916,14 +2980,16 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                             .get("_ms_stage_index")
                             .and_then(EvalVal::as_qty)
                             .map(|q| q.value.round() as usize);
+                        let fm_bounds =
+                            crate::workholding_stages::face_mill_boundary_bounds(prog, op, cut_dir);
                         let staged_segs_opt = ms_stage_idx.and_then(|s_idx| {
                             let eff_sx = sx + 2.0 * visual_margin_mm;
                             let eff_sy = sy + 2.0 * visual_margin_mm;
-                            let layout = crate::workholding_stages::compute_face_mill_pass_layout(
-                                op, tool, eff_sx, eff_sy, cut_dir,
+                            let layout = crate::workholding_stages::compute_face_mill_pass_layout_in_bounds(
+                                op, tool, eff_sx, eff_sy, cut_dir, fm_bounds,
                             );
                             crate::workholding_stages::extract_stage_config_for_setup(setup).and_then(|cfg| {
-                                let plan = crate::workholding_stages::plan_face_mill_stages(
+                                let plan = crate::workholding_stages::plan_face_mill_stages_in_bounds(
                                     &cfg,
                                     eff_sx,
                                     eff_sy,
@@ -2933,6 +2999,9 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                     layout.ae_each,
                                     layout.x_left,
                                     layout.x_right,
+                                    layout.is_one_way,
+                                    cut_dir,
+                                    fm_bounds,
                                 );
                                 plan.stage_passes.get(s_idx).cloned()
                             })
@@ -3037,6 +3106,7 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                 &prog.material,
                                 eff_sx,
                                 eff_sy,
+                                fm_bounds,
                                 retract_z,
                                 clearance_z,
                                 cut_dir,
@@ -5502,20 +5572,42 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                     moves.push(Move { kind: "rapid".into(), z: Some(end_z), ..base.clone() });
                                 }
                             } else if let Some(ref clusters) = split_profile_clusters {
-                                // Region-first split `profile_outside`: finish ALL Z-levels and radial passes on
-                                // one side (e.g. +Y back wall or -X left end) completely before making ONE single
-                                // `retract_z` jump to the next side. Open passes plunge in open air OUTSIDE raw
-                                // stock (`dia + 2mm` preferred, `R + 2.5mm` fallback) and feed in horizontally!
+                                // Region-first bidirectional split `profile_outside`:
+                                // 1. Finish ALL Z-levels and radial passes on one side completely before making
+                                //    ONE single `retract_z` jump to the next side.
+                                // 2. Reverse each subsequent pass on the same side to start right from the X/Y
+                                //    end we just finished at (no wasted end-to-end return jumps!).
+                                // 3. Step directly across adjacent same-Z radial passes when clear of clamps,
+                                //    and on Z-level changes exit outward past raw material, drop in open air
+                                //    right at that end, and feed back in to cut the return pass!
                                 let climb_here = cut_dir != "conventional";
                                 let entry_feed = (feed * 0.75).max(plunge_feed);
                                 let same_side_link_z = (z_top + clearance_z).max(clearance_z).min(retract_z);
                                 let stage_ref = split_stage_ctx
                                     .as_ref()
                                     .map(|(st, clr)| (st, tool, z_bot, *clr));
+                                let is_pt_open_air = |p: (f64, f64)| -> bool {
+                                    p.0.abs() >= sx * 0.5 + tr + 1.5 || p.1.abs() >= sy * 0.5 + tr + 1.5
+                                };
+                                let seg_is_open_air = |a: (f64, f64), b: (f64, f64)| -> bool {
+                                    (0..=8).all(|k| {
+                                        let t = (k as f64) / 8.0;
+                                        is_pt_open_air((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t))
+                                    })
+                                };
+                                let seg_clear_clamps = |a: (f64, f64), b: (f64, f64)| -> bool {
+                                    stage_ref.map_or(true, |(st, tl, zb, clr)| {
+                                        crate::workholding_stages::segment_clear_of_stage(
+                                            a.0, a.1, b.0, b.1, st, tl, zb, clr,
+                                        )
+                                    })
+                                };
 
                                 for (c_idx, cluster_passes) in clusters.iter().enumerate() {
                                     let is_last_cluster = c_idx + 1 == clusters.len();
                                     let mut cur_xy: Option<(f64, f64)> = None;
+                                    let mut cur_z_pos: Option<f64> = None;
+                                    let mut cur_in_open_air = false;
                                     let mut z_cur = z_top;
                                     let mut z_pass_idx = 0usize;
                                     while z_cur > z_bot + 1e-6 {
@@ -5550,19 +5642,40 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                                     &base,
                                                 );
                                                 cur_xy = None;
+                                                cur_z_pos = None;
+                                                cur_in_open_air = false;
                                             } else {
                                                 let is_closed = crate::profile_opt::is_closed_path(path);
-                                                let opt_path = if is_closed {
-                                                    crate::profile_opt::rotate_to_longest_straight_midpoint(path)
+                                                let (opt_path, reversed) = if is_closed {
+                                                    (
+                                                        crate::profile_opt::rotate_to_longest_straight_midpoint(path),
+                                                        false,
+                                                    )
+                                                } else if let Some(prev_xy) = cur_xy {
+                                                    let end_pt = path_end_pt_and_tangent(path)
+                                                        .map(|(p, _)| p)
+                                                        .unwrap_or(path.start);
+                                                    let d_start = (prev_xy.0 - path.start.0)
+                                                        .hypot(prev_xy.1 - path.start.1);
+                                                    let d_end = (prev_xy.0 - end_pt.0)
+                                                        .hypot(prev_xy.1 - end_pt.1);
+                                                    if d_end + 1e-3 < d_start {
+                                                        (path.reversed(), true)
+                                                    } else {
+                                                        (path.clone(), false)
+                                                    }
                                                 } else {
-                                                    path.clone()
+                                                    (path.clone(), false)
                                                 };
+                                                // Reversing an open contour flips travel tangent, so flip `climb`
+                                                // so outward open-air normal still points strictly OUTSIDE stock!
+                                                let eff_climb = climb_here ^ reversed;
                                                 let entry_air = if !is_closed {
                                                     path_start_tangent(&opt_path).and_then(|tan| {
                                                         open_air_point_for_split_profile(
                                                             opt_path.start,
                                                             tan,
-                                                            climb_here,
+                                                            eff_climb,
                                                             sx,
                                                             sy,
                                                             tdia,
@@ -5577,7 +5690,7 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                                         open_air_point_for_split_profile(
                                                             end_pt,
                                                             tan,
-                                                            climb_here,
+                                                            eff_climb,
                                                             sx,
                                                             sy,
                                                             tdia,
@@ -5589,42 +5702,153 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                                 };
 
                                                 let plunge_pt = entry_air.unwrap_or(opt_path.start);
-                                                let can_low_link = if z_pass_idx == 0 && p_idx == 0 {
-                                                    false
-                                                } else if let Some(prev_xy) = cur_xy {
-                                                    stage_ref.map_or(true, |(st, tl, zb, clr)| {
-                                                        crate::workholding_stages::segment_clear_of_stage(
-                                                            prev_xy.0,
-                                                            prev_xy.1,
-                                                            plunge_pt.0,
-                                                            plunge_pt.1,
-                                                            st,
-                                                            tl,
-                                                            zb,
-                                                            clr,
-                                                        )
-                                                    })
-                                                } else {
-                                                    false
-                                                };
-                                                let hop_z = if can_low_link { same_side_link_z } else { retract_z };
-                                                moves.push(Move { kind: "rapid".into(), z: Some(hop_z), ..base.clone() });
-                                                moves.push(Move { kind: "rapid".into(), x: Some(plunge_pt.0), y: Some(plunge_pt.1), ..base.clone() });
-                                                let approach_z = crate::cycle_opt::live_z_approach(z_cur, z_top, clearance_z, hop_z);
-                                                moves.push(Move { kind: "rapid".into(), z: Some(approach_z), ..base.clone() });
-                                                let z_drop_feed = if entry_air.is_some() { entry_feed } else { plunge_feed };
-                                                moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(z_drop_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
-                                                if entry_air.is_some() {
-                                                    moves.push(Move {
-                                                        kind: "linear".into(),
-                                                        x: Some(opt_path.start.0),
-                                                        y: Some(opt_path.start.1),
-                                                        z: Some(z_next),
-                                                        feed: Some(entry_feed),
-                                                        feed_mode: Some("mm_min".into()),
-                                                        ..base.clone()
-                                                    });
+                                                let plunge_in_air =
+                                                    entry_air.is_some() || is_pt_open_air(plunge_pt);
+                                                let mut linked_without_retract = false;
+
+                                                // Case 1: Same-Z direct radial stepover right at the current end
+                                                if !is_closed {
+                                                    if let (Some(prev_xy), Some(prev_z)) = (cur_xy, cur_z_pos) {
+                                                        if (prev_z - z_next).abs() < 1e-4 {
+                                                            let d_direct = (opt_path.start.0 - prev_xy.0)
+                                                                .hypot(opt_path.start.1 - prev_xy.1);
+                                                            if !cur_in_open_air
+                                                                && d_direct <= tdia * 0.85
+                                                                && seg_clear_clamps(prev_xy, opt_path.start)
+                                                            {
+                                                                if d_direct > 1e-4 {
+                                                                    moves.push(Move {
+                                                                        kind: "linear".into(),
+                                                                        x: Some(opt_path.start.0),
+                                                                        y: Some(opt_path.start.1),
+                                                                        z: Some(z_next),
+                                                                        feed: Some(entry_feed),
+                                                                        feed_mode: Some("mm_min".into()),
+                                                                        ..base.clone()
+                                                                    });
+                                                                }
+                                                                linked_without_retract = true;
+                                                            } else if cur_in_open_air
+                                                                && plunge_in_air
+                                                                && seg_is_open_air(prev_xy, plunge_pt)
+                                                                && seg_clear_clamps(prev_xy, plunge_pt)
+                                                                && seg_clear_clamps(plunge_pt, opt_path.start)
+                                                            {
+                                                                if (plunge_pt.0 - prev_xy.0)
+                                                                    .hypot(plunge_pt.1 - prev_xy.1)
+                                                                    > 1e-4
+                                                                {
+                                                                    moves.push(Move {
+                                                                        kind: "linear".into(),
+                                                                        x: Some(plunge_pt.0),
+                                                                        y: Some(plunge_pt.1),
+                                                                        z: Some(z_next),
+                                                                        feed: Some(entry_feed),
+                                                                        feed_mode: Some("mm_min".into()),
+                                                                        ..base.clone()
+                                                                    });
+                                                                }
+                                                                if (opt_path.start.0 - plunge_pt.0)
+                                                                    .hypot(opt_path.start.1 - plunge_pt.1)
+                                                                    > 1e-4
+                                                                {
+                                                                    moves.push(Move {
+                                                                        kind: "linear".into(),
+                                                                        x: Some(opt_path.start.0),
+                                                                        y: Some(opt_path.start.1),
+                                                                        z: Some(z_next),
+                                                                        feed: Some(entry_feed),
+                                                                        feed_mode: Some("mm_min".into()),
+                                                                        ..base.clone()
+                                                                    });
+                                                                }
+                                                                linked_without_retract = true;
+                                                            }
+                                                        }
+                                                    }
                                                 }
+
+                                                // Case 2: Open-air Z-stepdown right at the same end (exit outward past
+                                                // raw material if needed, drop vertically in open air to z_next, feed in!)
+                                                if !linked_without_retract && !is_closed && plunge_in_air {
+                                                    if let (Some(prev_xy), Some(prev_z)) = (cur_xy, cur_z_pos) {
+                                                        let d_to_air = (plunge_pt.0 - prev_xy.0)
+                                                            .hypot(plunge_pt.1 - prev_xy.1);
+                                                        let can_reach_air = (cur_in_open_air
+                                                            && seg_is_open_air(prev_xy, plunge_pt)
+                                                            && seg_clear_clamps(prev_xy, plunge_pt))
+                                                            || (!cur_in_open_air
+                                                                && d_to_air <= tdia * 3.5
+                                                                && seg_clear_clamps(prev_xy, plunge_pt));
+                                                        if can_reach_air && seg_clear_clamps(plunge_pt, opt_path.start) {
+                                                            if d_to_air > 1e-4 {
+                                                                moves.push(Move {
+                                                                    kind: "linear".into(),
+                                                                    x: Some(plunge_pt.0),
+                                                                    y: Some(plunge_pt.1),
+                                                                    z: Some(prev_z),
+                                                                    feed: Some(entry_feed),
+                                                                    feed_mode: Some("mm_min".into()),
+                                                                    ..base.clone()
+                                                                });
+                                                            }
+                                                            if (prev_z - z_next).abs() > 1e-4 {
+                                                                moves.push(Move {
+                                                                    kind: "linear".into(),
+                                                                    z: Some(z_next),
+                                                                    feed: Some(entry_feed),
+                                                                    feed_mode: Some("mm_min".into()),
+                                                                    ..base.clone()
+                                                                });
+                                                            }
+                                                            if (opt_path.start.0 - plunge_pt.0)
+                                                                .hypot(opt_path.start.1 - plunge_pt.1)
+                                                                > 1e-4
+                                                            {
+                                                                moves.push(Move {
+                                                                    kind: "linear".into(),
+                                                                    x: Some(opt_path.start.0),
+                                                                    y: Some(opt_path.start.1),
+                                                                    z: Some(z_next),
+                                                                    feed: Some(entry_feed),
+                                                                    feed_mode: Some("mm_min".into()),
+                                                                    ..base.clone()
+                                                                });
+                                                            }
+                                                            linked_without_retract = true;
+                                                        }
+                                                    }
+                                                }
+
+                                                // Case 3: Standard safe rapid hop (first pass of cluster or clamp-blocked link)
+                                                if !linked_without_retract {
+                                                    let can_low_link = if z_pass_idx == 0 && p_idx == 0 {
+                                                        false
+                                                    } else if let Some(prev_xy) = cur_xy {
+                                                        seg_clear_clamps(prev_xy, plunge_pt)
+                                                    } else {
+                                                        false
+                                                    };
+                                                    let hop_z = if can_low_link { same_side_link_z } else { retract_z };
+                                                    moves.push(Move { kind: "rapid".into(), z: Some(hop_z), ..base.clone() });
+                                                    moves.push(Move { kind: "rapid".into(), x: Some(plunge_pt.0), y: Some(plunge_pt.1), ..base.clone() });
+                                                    let approach_z = crate::cycle_opt::live_z_approach(z_cur, z_top, clearance_z, hop_z);
+                                                    moves.push(Move { kind: "rapid".into(), z: Some(approach_z), ..base.clone() });
+                                                    let z_drop_feed = if plunge_in_air { entry_feed } else { plunge_feed };
+                                                    moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(z_drop_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
+                                                    if entry_air.is_some() {
+                                                        moves.push(Move {
+                                                            kind: "linear".into(),
+                                                            x: Some(opt_path.start.0),
+                                                            y: Some(opt_path.start.1),
+                                                            z: Some(z_next),
+                                                            feed: Some(entry_feed),
+                                                            feed_mode: Some("mm_min".into()),
+                                                            ..base.clone()
+                                                        });
+                                                    }
+                                                }
+
                                                 emit_contour_path_moves_scaled(
                                                     &mut moves,
                                                     &opt_path,
@@ -5633,7 +5857,44 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                                     None,
                                                     &base,
                                                 );
-                                                if let Some(ex_pt) = exit_air {
+
+                                                let opt_end = path_end_pt_and_tangent(&opt_path)
+                                                    .map(|(p, _)| p)
+                                                    .unwrap_or(opt_path.start);
+                                                let next_can_direct_step = if !is_closed
+                                                    && p_idx + 1 < cluster_passes.len()
+                                                {
+                                                    let (next_p, next_fin) = &cluster_passes[p_idx + 1];
+                                                    let next_uses_crc = (prof_comp_mode != MillCompMode::Cam
+                                                        || lead_arc_r.is_some())
+                                                        && *next_fin;
+                                                    if next_uses_crc || crate::profile_opt::is_closed_path(next_p) {
+                                                        false
+                                                    } else {
+                                                        let next_end = path_end_pt_and_tangent(next_p)
+                                                            .map(|(p, _)| p)
+                                                            .unwrap_or(next_p.start);
+                                                        let d0 = (opt_end.0 - next_p.start.0)
+                                                            .hypot(opt_end.1 - next_p.start.1);
+                                                        let d1 = (opt_end.0 - next_end.0)
+                                                            .hypot(opt_end.1 - next_end.1);
+                                                        let near = if d1 + 1e-3 < d0 {
+                                                            next_end
+                                                        } else {
+                                                            next_p.start
+                                                        };
+                                                        d0.min(d1) <= tdia * 0.85
+                                                            && seg_clear_clamps(opt_end, near)
+                                                    }
+                                                } else {
+                                                    false
+                                                };
+
+                                                if next_can_direct_step {
+                                                    cur_xy = Some(opt_end);
+                                                    cur_z_pos = Some(z_next);
+                                                    cur_in_open_air = is_pt_open_air(opt_end);
+                                                } else if let Some(ex_pt) = exit_air {
                                                     moves.push(Move {
                                                         kind: "linear".into(),
                                                         x: Some(ex_pt.0),
@@ -5644,8 +5905,12 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                                         ..base.clone()
                                                     });
                                                     cur_xy = Some(ex_pt);
+                                                    cur_z_pos = Some(z_next);
+                                                    cur_in_open_air = true;
                                                 } else {
-                                                    cur_xy = path_end_pt_and_tangent(&opt_path).map(|(p, _)| p);
+                                                    cur_xy = Some(opt_end);
+                                                    cur_z_pos = Some(z_next);
+                                                    cur_in_open_air = is_pt_open_air(opt_end);
                                                 }
                                             }
                                         }
@@ -6075,6 +6340,82 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                     "sampled_surface" | "raw_toolpath" => {
                         let op_retract = q_or(op.fields.get("retract_z"), retract_z).max(retract_z);
                         emit_raw_toolpath_moves(&mut moves, &base, op, feed, op_retract);
+                        // Bug #6: Recognize full-top facing done via raw_toolpath/sampled_surface
+                        // so Op 2 stock carryover accurately tracks removed_top_alw & cleared volume.
+                        let tr = q_or(tool.get("dia"), 10.0) * 0.5;
+                        let mut cut_z_min = f64::INFINITY;
+                        let mut cut_z_max = f64::NEG_INFINITY;
+                        let mut x_lo = f64::INFINITY;
+                        let mut x_hi = f64::NEG_INFINITY;
+                        let mut y_lo = f64::INFINITY;
+                        let mut y_hi = f64::NEG_INFINITY;
+                        let mut cur_x: Option<f64> = None;
+                        let mut cur_y: Option<f64> = None;
+                        let mut cur_z: Option<f64> = None;
+                        for mv in &moves[op_moves_start..] {
+                            let nx = mv.x.or(cur_x);
+                            let ny = mv.y.or(cur_y);
+                            let nz = mv.z.or(cur_z);
+                            if matches!(mv.kind.as_str(), "linear" | "arc_cw" | "arc_ccw") {
+                                let moved_xy = match (cur_x, cur_y, nx, ny) {
+                                    (Some(px), Some(py), Some(qx), Some(qy)) => (qx - px).hypot(qy - py) > 0.5,
+                                    _ => false,
+                                };
+                                if moved_xy {
+                                    if let Some(z) = nz {
+                                        cut_z_min = cut_z_min.min(z);
+                                        cut_z_max = cut_z_max.max(z);
+                                    }
+                                    for x in [cur_x, nx].into_iter().flatten() {
+                                        x_lo = x_lo.min(x);
+                                        x_hi = x_hi.max(x);
+                                    }
+                                    for y in [cur_y, ny].into_iter().flatten() {
+                                        y_lo = y_lo.min(y);
+                                        y_hi = y_hi.max(y);
+                                    }
+                                }
+                            }
+                            cur_x = nx;
+                            cur_y = ny;
+                            cur_z = nz;
+                        }
+                        if cut_z_min.is_finite() {
+                            let covers_top = x_lo.is_finite()
+                                && x_lo - tr <= -sx * 0.5 + 1.0
+                                && x_hi + tr >= sx * 0.5 - 1.0
+                                && y_lo - tr <= -sy * 0.5 + 1.0
+                                && y_hi + tr >= sy * 0.5 - 1.0;
+                            let is_face_tool = tool.get("type").and_then(EvalVal::as_str) == Some("face_mill");
+                            let raw_z_top = q_opt(op.fields.get("z_top"))
+                                .or_else(|| {
+                                    if is_face_tool || covers_top {
+                                        op2_stock_clip.as_ref().and_then(|c| c.carried_top_z)
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .or_else(|| {
+                                    q_opt(prog.stock.get("allowance_top"))
+                                        .or_else(|| q_opt(prog.stock.get("allowance_face")))
+                                })
+                                .unwrap_or_else(|| cut_z_max.max(0.0));
+                            let raw_z_bot = q_opt(op.fields.get("z_bottom")).unwrap_or(cut_z_min);
+                            if (covers_top || is_face_tool) && raw_z_top > raw_z_bot + 1e-6 {
+                                setup_face_from_max =
+                                    Some(setup_face_from_max.map_or(raw_z_top, |p| p.max(raw_z_top)));
+                                setup_face_to_min =
+                                    Some(setup_face_to_min.map_or(raw_z_bot, |p| p.min(raw_z_bot)));
+                            }
+                            let z_hi = raw_z_top.max(cut_z_max).max(0.0);
+                            crate::op2_stock_clip::record_mill3_outer_profile_moves(
+                                tr * 2.0,
+                                z_hi,
+                                &moves[op_moves_start..],
+                                (0.0, 0.0, retract_z),
+                                &mut op2_extra_cleared,
+                            );
+                        }
                     }
                     "level_rough" | "surface_finish" => {
                         if op.fields.contains_key("moves") {
@@ -6354,6 +6695,13 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                 z0.to_ascii_uppercase()
             ));
         }
+        if let Some(note) = setup
+            .workholding
+            .get("_ms_stage_filter_note")
+            .and_then(EvalVal::as_str)
+        {
+            datum_comments.push(note.to_ascii_uppercase());
+        }
         let mut soft_jaw = extract_soft_jaw_spec(prog, setup, retract_z, clearance_z);
         for (k, (dx, dy)) in cur_setup_datums {
             published_datum_xy.insert(k, (cur_rot, dx, dy));
@@ -6362,10 +6710,44 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
             published_datum_bounds.insert(k, (cur_rot, x0, x1, y0, y1));
         }
 
-        let removed_top_alw = match (setup_face_from_max, setup_face_to_min) {
+        let mut removed_top_alw = match (setup_face_from_max, setup_face_to_min) {
             (Some(fz), Some(tz)) if fz > tz => fz - tz,
             _ => 0.0,
         };
+        let mut effective_local_stock_z = sz_local;
+        let mut effective_faced_to_z = setup_face_to_min;
+        let mut setup_cleared = rest_stock.records;
+        setup_cleared.extend(op2_extra_cleared);
+        // Carry forward prior facing & thickness removal across multi-setup chains (Bug #6)
+        if let Some(ref clip) = op2_stock_clip {
+            if let Some(prev) = prev_mill3_stock.get(&clip.from_setup) {
+                if crate::motion::is_same_axis(&prev.orientation, &setup.orientation) {
+                    if prev.local_stock_z > 0.5 {
+                        effective_local_stock_z = prev.local_stock_z;
+                    }
+                    let extra_removed = match (prev.faced_to_z, setup_face_to_min) {
+                        (Some(prev_tz), Some(cur_tz)) if cur_tz < prev_tz - 1e-6 => prev_tz - cur_tz,
+                        (None, _) => removed_top_alw,
+                        _ => 0.0,
+                    };
+                    removed_top_alw = prev.removed_top_alw + extra_removed;
+                    effective_faced_to_z = match (prev.faced_to_z, setup_face_to_min) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (Some(a), None) => Some(a),
+                        (None, b) => b,
+                    };
+                    setup_cleared.extend(clip.cleared_records.iter().cloned());
+                } else if crate::motion::is_opposite_axis(&prev.orientation, &setup.orientation) {
+                    let prev_z = if prev.local_stock_z > 0.5 {
+                        prev.local_stock_z
+                    } else {
+                        sz_local
+                    };
+                    effective_local_stock_z = (prev_z - prev.removed_top_alw).max(0.0);
+                    setup_cleared.extend(clip.cleared_records.iter().cloned());
+                }
+            }
+        }
         let setup_z_zero_mode = setup
             .datum
             .get("z_zero")
@@ -6374,24 +6756,22 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
             .unwrap_or("")
             .trim()
             .to_ascii_lowercase();
-        let mut setup_cleared = rest_stock.records;
-        setup_cleared.extend(op2_extra_cleared);
         prev_mill3_stock.insert(
             setup.index,
             crate::op2_stock_clip::Mill3SetupStockState {
                 setup_index: setup.index,
                 orientation: setup.orientation.clone(),
                 rot: cur_rot,
-                local_stock_z: sz_local,
+                local_stock_z: effective_local_stock_z,
                 z_zero_mode: setup_z_zero_mode,
                 removed_top_alw,
-                faced_to_z: setup_face_to_min,
+                faced_to_z: effective_faced_to_z,
                 cleared_records: setup_cleared,
             },
         );
         machined_faces.entry(declared_axis).or_insert(setup.index);
 
-        enforce_setup_rapid_plunge_safety(&mut moves, retract_z, initial_deepest_cut_z);
+        enforce_setup_rapid_plunge_safety(&mut moves, retract_z, clearance_z, initial_deepest_cut_z);
 
         // Apply native corner G54/G55 XY origin shift (no-op when stock_center).
         if datum_frame.is_shifted() {
@@ -11256,10 +11636,12 @@ pub(crate) fn emit_helix_entry(
 fn enforce_setup_rapid_plunge_safety(
     moves: &mut Vec<Move>,
     retract_z: f64,
+    clearance_z: f64,
     initial_deepest_cut_z: f64,
 ) {
     let mut deepest_cut_z = initial_deepest_cut_z;
     let mut cur_z = retract_z;
+    let safe_lat_z = clearance_z.min(retract_z);
     let mut needs_fix = false;
 
     // Fast path: scan first to avoid allocating when all rapids are already safe.
@@ -11286,6 +11668,13 @@ fn enforce_setup_rapid_plunge_safety(
                 }
             }
             "rapid" => {
+                let is_lateral = mv.x.is_some() || mv.y.is_some();
+                if is_lateral
+                    && (cur_z < safe_lat_z - 1e-6 || mv.z.is_some_and(|nz| nz < safe_lat_z - 1e-6))
+                {
+                    needs_fix = true;
+                    break;
+                }
                 if let Some(nz) = mv.z {
                     let min_safe_z = ((deepest_cut_z * 1000.0).ceil() / 1000.0) + 0.5;
                     if nz < cur_z - 1e-6 && nz < min_safe_z - 1e-6 {
@@ -11334,9 +11723,61 @@ fn enforce_setup_rapid_plunge_safety(
                 moves.push(mv.clone());
             }
             "rapid" => {
+                let is_lateral = mv.x.is_some() || mv.y.is_some();
+                // Bug #4: Never execute a lateral XY rapid below `clearance_z` (even when z_top < 0).
+                if is_lateral && cur_z < safe_lat_z - 1e-6 {
+                    let mut lift_mv = mv.clone();
+                    lift_mv.x = None;
+                    lift_mv.y = None;
+                    lift_mv.z = Some(safe_lat_z);
+                    moves.push(lift_mv);
+                    cur_z = safe_lat_z;
+                }
                 if let Some(nz) = mv.z {
                     let min_safe_z = ((deepest_cut_z * 1000.0).ceil() / 1000.0) + 0.5;
-                    if nz < cur_z - 1e-6 && nz < min_safe_z - 1e-6 {
+                    if is_lateral && nz < safe_lat_z - 1e-6 {
+                        let mut xy_mv = mv.clone();
+                        xy_mv.z = None;
+                        moves.push(xy_mv);
+                        if nz < min_safe_z - 1e-6 {
+                            let safe_feed = orig[idx + 1..]
+                                .iter()
+                                .take(6)
+                                .find_map(|m| {
+                                    if matches!(m.kind.as_str(), "linear" | "arc_cw" | "arc_ccw") {
+                                        m.feed
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(150.0)
+                                .clamp(50.0, 300.0);
+                            if min_safe_z < cur_z - 0.05 {
+                                let mut stop_mv = mv.clone();
+                                stop_mv.x = None;
+                                stop_mv.y = None;
+                                stop_mv.z = Some(min_safe_z);
+                                moves.push(stop_mv);
+                            }
+                            let mut feed_mv = mv.clone();
+                            feed_mv.kind = "linear".into();
+                            feed_mv.x = None;
+                            feed_mv.y = None;
+                            feed_mv.z = Some(nz);
+                            feed_mv.feed = Some(safe_feed);
+                            feed_mv.feed_mode = Some("mm_min".into());
+                            moves.push(feed_mv);
+                            cur_z = nz;
+                            deepest_cut_z = deepest_cut_z.min(nz);
+                        } else {
+                            let mut z_mv = mv.clone();
+                            z_mv.x = None;
+                            z_mv.y = None;
+                            z_mv.z = Some(nz);
+                            moves.push(z_mv);
+                            cur_z = nz;
+                        }
+                    } else if nz < cur_z - 1e-6 && nz < min_safe_z - 1e-6 {
                         let safe_feed = orig[idx + 1..]
                             .iter()
                             .take(6)
@@ -11412,7 +11853,7 @@ fn emit_orbital_countersink_op(
     let Some(first_g) = crate::validator::resolve_orbital_countersink_geom(op, tool, None, &prog.material) else {
         return;
     };
-    let z_approach_default = r3((first_g.z_top + clearance_z).min(retract_z));
+    let z_approach_default = r3((first_g.z_top + clearance_z).max(clearance_z).min(retract_z));
     let hop_plans = crate::hole_opt::plan_hole_hops(
         pts,
         false,
@@ -11451,7 +11892,7 @@ fn emit_orbital_countersink_op(
 
         let cx = r3(px);
         let cy = r3(py);
-        let z_approach = r3((g.z_top + clearance_z).min(retract_z));
+        let z_approach = r3((g.z_top + clearance_z).max(clearance_z).min(retract_z));
 
         moves.push(Move {
             kind: "rapid".into(),
@@ -13426,6 +13867,7 @@ pub(crate) fn contour_to_cad_json(cont: &EvaluatedContour, tr: &Transform2D) -> 
 fn compute_face_mill_cross_positions(
     cross_len: f64,
     tdia: f64,
+    tdia_eff: f64,
     max_ae: f64,
     is_one_way: bool,
     along_y: bool,
@@ -13433,7 +13875,11 @@ fn compute_face_mill_cross_positions(
     cap_pass1_to_max_ae: bool,
 ) -> Vec<f64> {
     let tr = tdia * 0.5;
-    let min_single_overhang = (tdia * 0.05).clamp(1.0, 3.0).min(tdia * 0.15);
+    let tr_eff = tdia_eff * 0.5;
+    let chamfer = (tr - tr_eff).max(0.0);
+    let min_single_overhang = (tdia_eff * 0.05).clamp(1.0, 3.0).min(tdia_eff * 0.15);
+    let min_overlap = (tdia_eff * 0.08).clamp(1.5, 5.0).min(tdia_eff * 0.25);
+    let max_pitch_no_gap = (tdia_eff - min_overlap).max(1.0);
     // For CW spindle (M03):
     // - Moving +X with uncut stock on -Y (stepping +Y -> -Y) is true climb.
     // - Moving +Y with uncut stock on +X (stepping -X -> +X) is true climb.
@@ -13442,18 +13888,19 @@ fn compute_face_mill_cross_positions(
 
     if is_one_way {
         let cover = cross_len + 0.5;
-        let n_passes = (cover / max_ae).ceil().max(1.0) as usize;
-        if n_passes == 1 && cross_len <= tdia - 2.0 * min_single_overhang + 1e-6 {
+        let eff_max_ae = (max_ae - chamfer).max(1.0).min(max_pitch_no_gap).max(1.0);
+        let n_passes = (cover / eff_max_ae).ceil().max(1.0) as usize;
+        if n_passes == 1 && cross_len <= tdia_eff - 2.0 * min_single_overhang + 1e-6 && cross_len <= max_ae + 1e-6 {
             return vec![0.0];
         }
         let ae_each = cover / (n_passes as f64);
         return if step_descending {
             (0..n_passes)
-                .map(|k| (cross_len * 0.5 + tr) - ((k + 1) as f64) * ae_each)
+                .map(|k| (cross_len * 0.5 + tr_eff) - ((k + 1) as f64) * ae_each)
                 .collect()
         } else {
             (0..n_passes)
-                .map(|k| (-cross_len * 0.5 - tr) + ((k + 1) as f64) * ae_each)
+                .map(|k| (-cross_len * 0.5 - tr_eff) + ((k + 1) as f64) * ae_each)
                 .collect()
         };
     }
@@ -13461,7 +13908,7 @@ fn compute_face_mill_cross_positions(
     // Smart single-pass facing when stock width fits cleanly within one cutter pass
     // (on heavy roughing cuts in tough alloys, require stock width <= max_ae so Pass 1 never
     // exceeds rated step-over / spindle torque).
-    if cross_len <= tdia - 2.0 * min_single_overhang + 1e-6
+    if cross_len <= tdia_eff - 2.0 * min_single_overhang + 1e-6
         && (!cap_pass1_to_max_ae || cross_len <= max_ae + 1e-6)
     {
         return vec![0.0];
@@ -13473,15 +13920,13 @@ fn compute_face_mill_cross_positions(
     let mut edge_overhang = (tdia * 0.08)
         .clamp(2.0, 5.0)
         .min(tdia * 0.15)
-        .max(min_single_overhang);
+        .max(min_single_overhang + chamfer);
     if cap_pass1_to_max_ae {
         let min_oh_for_ae = (tdia - max_ae).max(edge_overhang).min(tr * 0.95);
         edge_overhang = edge_overhang.max(min_oh_for_ae);
     }
     let c_outer = (cross_len * 0.5 + edge_overhang - tr).max(0.5);
     let span = 2.0 * c_outer;
-    let min_overlap = (tdia * 0.08).clamp(1.5, 5.0).min(tdia * 0.25);
-    let max_pitch_no_gap = (tdia - min_overlap).max(1.0);
     let pass1_ae = (tdia - edge_overhang).max(1.0);
     let two_pass_ae2 = (cross_len - pass1_ae).max(0.0);
 
@@ -13512,6 +13957,7 @@ fn compile_face_mill_op(
     material: &str,
     sx: f64,
     sy: f64,
+    boundary_bounds: Option<(f64, f64, f64, f64)>,
     retract_z: f64,
     clearance_z: f64,
     cut_dir: &str,
@@ -13521,6 +13967,7 @@ fn compile_face_mill_op(
     moves: &mut Vec<Move>,
 ) {
     let tdia = q_or(tool.get("dia"), 50.0);
+    let tdia_eff = crate::workholding_stages::face_mill_effective_flat_dia(tool);
     let tr = tdia * 0.5;
     let raw_from_z = q_or(op.fields.get("from_z"), 1.0);
     let to_z = q_or(op.fields.get("to_z"), 0.0);
@@ -13563,40 +14010,48 @@ fn compile_face_mill_op(
     let cap_pass1_to_max_ae = actual_max_ap > 1.25 + 1e-6
         && (mat_env.work_hardening || mat_env.specific_cutting_force_n_mm2 >= 1600.0);
 
-    // Orient passes along Y only when stock is taller in Y than X AND doing so strictly
-    // reduces pass count & reversals.
-    let passes_x = compute_face_mill_cross_positions(
-        sy,
-        tdia,
-        max_ae,
-        is_one_way,
-        false,
-        cut_dir,
-        cap_pass1_to_max_ae,
-    );
-    let (along_y, long_len, pass_cross) = if sy > sx + 1e-6 {
-        let passes_y = compute_face_mill_cross_positions(
-            sx,
+    let (along_y, long_lo, long_hi, pass_cross) = if let Some(bb) = boundary_bounds {
+        let layout = crate::workholding_stages::compute_face_mill_pass_layout_in_bounds(
+            op, tool, sx, sy, cut_dir, Some(bb),
+        );
+        (false, layout.x_left, layout.x_right, layout.pass_ys)
+    } else {
+        // Orient passes along Y only when stock is taller in Y than X AND doing so strictly
+        // reduces pass count & reversals.
+        let passes_x = compute_face_mill_cross_positions(
+            sy,
             tdia,
+            tdia_eff,
             max_ae,
             is_one_way,
-            true,
+            false,
             cut_dir,
             cap_pass1_to_max_ae,
         );
-        if passes_y.len() < passes_x.len() {
-            (true, sy, passes_y)
+        let (along_y, long_len, pass_cross) = if sy > sx + 1e-6 {
+            let passes_y = compute_face_mill_cross_positions(
+                sx,
+                tdia,
+                tdia_eff,
+                max_ae,
+                is_one_way,
+                true,
+                cut_dir,
+                cap_pass1_to_max_ae,
+            );
+            if passes_y.len() < passes_x.len() {
+                (true, sy, passes_y)
+            } else {
+                (false, sx, passes_x)
+            }
         } else {
             (false, sx, passes_x)
-        }
-    } else {
-        (false, sx, passes_x)
-    };
+        };
 
-    // Tight entry/exit overhang: cutter radius + 2.5mm air clearance outside stock edge.
-    let end_overhang = tr + 2.5;
-    let long_lo = -long_len * 0.5 - end_overhang;
-    let long_hi = long_len * 0.5 + end_overhang;
+        // Tight entry/exit overhang: cutter radius + 2.5mm air clearance outside stock edge.
+        let end_overhang = tr + 2.5;
+        (along_y, -long_len * 0.5 - end_overhang, long_len * 0.5 + end_overhang, pass_cross)
+    };
     let make_xy = |long_v: f64, cross_v: f64| -> (f64, f64) {
         if along_y {
             (cross_v, long_v)
@@ -14006,7 +14461,7 @@ fn try_compile_multistage_split_pocket(
                     }
                 };
 
-            let safe_slot_link_z = (z_top + clearance_z).min(retract_z);
+            let safe_slot_link_z = (z_top + clearance_z).max(clearance_z).min(retract_z);
             let mut z_cur = z_top;
             let mut first_slot_z = true;
             while z_cur > target_bot + 1e-6 {
@@ -15196,11 +15651,11 @@ setup "Op 2" (axis: -Z) {
                     let half_w = w * 0.5;
                     for &is_one_way in &[false, true] {
                         let ys = super::compute_face_mill_cross_positions(
-                            w, tdia, max_ae, is_one_way, false, "climb", false,
+                            w, tdia, tdia, max_ae, is_one_way, false, "climb", false,
                         );
                         // Also verify heavy-cut Pass-1 max_ae guardrail covers 100% with zero uncut strips.
                         let ys_heavy = super::compute_face_mill_cross_positions(
-                            w, tdia, max_ae, is_one_way, false, "climb", true,
+                            w, tdia, tdia, max_ae, is_one_way, false, "climb", true,
                         );
                         let top_h = ys_heavy.iter().map(|&y| y + tr).fold(f64::NEG_INFINITY, f64::max);
                         let bot_h = ys_heavy.iter().map(|&y| y - tr).fold(f64::INFINITY, f64::min);
