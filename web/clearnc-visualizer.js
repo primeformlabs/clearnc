@@ -23,6 +23,7 @@ import {
   drawLatheTool2D,
   drawLatheTool3D,
 } from './clearnc-tools-viz.js?v=0.21.0';
+import { MeasureController } from './clearnc-measure.js?v=0.21.0';
 
 function clamp(v, lo, hi) {
   return Math.max(lo, Math.min(hi, v));
@@ -1940,6 +1941,7 @@ export class ClearNCVisualizer {
     this.showFixtures = true;
     this.showStockGhost = true;
     this.showDatums = true;
+    this.showMeasure = false;
     this.showProfiles = true;
     this._focusedRefAxis = null;
     this._refChecklistOpen = false;
@@ -2018,6 +2020,8 @@ export class ClearNCVisualizer {
     this._glOverlayKey = '';
 
     this._buildDom();
+    this._measure = new MeasureController(this);
+    this._measure.mount(this.stageEl);
     this._initWebGL();
     this._bindEvents();
     this._startPulseLoop();
@@ -2068,6 +2072,7 @@ export class ClearNCVisualizer {
             <button type="button" class="viz-btn active" data-toggle="fixtures" title="Show or hide workholding fixtures, clamps, vise jaws, chuck &amp; tailstock">Fixtures</button>
             <button type="button" class="viz-btn active" data-toggle="stock" title="Toggle raw stock wireframe">Stock</button>
             <button type="button" class="viz-btn active" data-toggle="datums" data-el="datums-toggle-btn" title="Toggle 3D/2D work-offset &amp; setup referencing overlays">Datums</button>
+            <button type="button" class="viz-btn viz-measure-btn" data-toggle="measure" data-el="measure-toggle-btn" title="Interactive Measure Tool — hover for live coords, click 2 points to measure distance (Esc to clear)">Measure</button>
             <button type="button" class="viz-btn active" data-toggle="profiles" data-el="profiles-toggle-btn" style="display:none;" title="Toggle declared program profile and contour outlines">Profiles</button>
             <button type="button" class="viz-btn" data-toggle="targetcad" data-el="target-cad-btn" style="display:none;" title="Overlay the original imported STEP geometry over ClearNC's machined output (off by default)">STEP Overlay</button>
             <button type="button" class="viz-btn" data-toggle="stepdiff" data-el="step-diff-btn" style="display:none;" title="Highlight only mismatched STEP surfaces in red over ClearNC's machined solid">STEP Diff</button>
@@ -2449,6 +2454,7 @@ export class ClearNCVisualizer {
         if (next === '3d') {
           this.setCameraPreset('iso', { silent: true });
         }
+        this._measure?.handleContextChange({ preserveLatheSwitch: true });
         this._updateChrome();
         this.render();
       });
@@ -2512,6 +2518,9 @@ export class ClearNCVisualizer {
         } else if (key === 'datums') {
           this.showDatums = !this.showDatums;
           btn.classList.toggle('active', this.showDatums);
+        } else if (key === 'measure') {
+          this._measure.setActive(!this.showMeasure);
+          return;
         } else if (key === 'profiles') {
           this.showProfiles = !this.showProfiles;
           btn.classList.toggle('active', this.showProfiles);
@@ -2698,37 +2707,40 @@ export class ClearNCVisualizer {
       const rect = this.canvas.getBoundingClientRect();
       const mx = e.clientX - rect.left;
       const my = e.clientY - rect.top;
-      for (const hit of this._hitCrashBoxes) {
-        if (Math.hypot(mx - hit.x, my - hit.y) <= hit.r + 6) {
-          this.jumpToCollision(hit.collision);
-          this.onCollisionClick(hit.collision);
+      if (!this.showMeasure) {
+        for (const hit of this._hitCrashBoxes) {
+          if (Math.hypot(mx - hit.x, my - hit.y) <= hit.r + 6) {
+            this.jumpToCollision(hit.collision);
+            this.onCollisionClick(hit.collision);
+            return;
+          }
+        }
+        for (const hit of this._hitGougeBoxes) {
+          if (Math.hypot(mx - hit.x, my - hit.y) <= hit.r + 6) {
+            this.focusedGouge = hit.gouge;
+            this.onGougeClick(hit.gouge);
+            return;
+          }
+        }
+        for (const hit of this._hitDivergenceBoxes) {
+          if (Math.hypot(mx - hit.x, my - hit.y) <= hit.r + 6) {
+            this.jumpToDivergence(hit.divergence);
+            this.onDivergenceClick(hit.divergence);
+            return;
+          }
+        }
+        const diagHit = this._hitTestDiag(mx, my);
+        if (diagHit) {
+          this.focusDiagnostic(diagHit.diag);
+          this.onDiagnosticClick(diagHit.diag);
           return;
         }
-      }
-      for (const hit of this._hitGougeBoxes) {
-        if (Math.hypot(mx - hit.x, my - hit.y) <= hit.r + 6) {
-          this.focusedGouge = hit.gouge;
-          this.onGougeClick(hit.gouge);
-          return;
-        }
-      }
-      for (const hit of this._hitDivergenceBoxes) {
-        if (Math.hypot(mx - hit.x, my - hit.y) <= hit.r + 6) {
-          this.jumpToDivergence(hit.divergence);
-          this.onDivergenceClick(hit.divergence);
-          return;
-        }
-      }
-      const diagHit = this._hitTestDiag(mx, my);
-      if (diagHit) {
-        this.focusDiagnostic(diagHit.diag);
-        this.onDiagnosticClick(diagHit.diag);
-        return;
       }
       this._dragging = true;
       this._camAnim = null;
       this._dragStartX = e.clientX;
       this._dragStartY = e.clientY;
+      this._dragButton = e.button;
       this._dragMoved = false;
       this._hideDiagTooltip();
       const is2DLathe = this.simulation?.flavor === 'lathe' && this.latheView !== '3d';
@@ -2742,6 +2754,11 @@ export class ClearNCVisualizer {
       const rect = this.canvas.getBoundingClientRect();
       const mx = e.clientX - rect.left;
       const my = e.clientY - rect.top;
+      if (this.showMeasure) {
+        this._hideDiagTooltip();
+        this._measure.handleMouseMove(mx, my);
+        return;
+      }
       const diagHit = this._hitTestDiag(mx, my);
       if (diagHit) {
         const changed = this.hoveredDiagnostic !== diagHit.diag || this.hoveredProfileName !== null;
@@ -2790,6 +2807,7 @@ export class ClearNCVisualizer {
 
     this.canvas.addEventListener('mouseleave', () => {
       this.canvas.style.cursor = '';
+      this._measure?.handleMouseLeave();
       if (this.hoveredDiagnostic || this.hoveredProfileName) {
         this.hoveredProfileName = null;
         this._syncProfileChipHover();
@@ -2806,7 +2824,7 @@ export class ClearNCVisualizer {
       if (!this._dragging) return;
       const dx = e.clientX - this._dragLastX;
       const dy = e.clientY - this._dragLastY;
-      if (Math.hypot(e.clientX - this._dragStartX, e.clientY - this._dragStartY) > 4) {
+      if (Math.hypot(e.clientX - this._dragStartX, e.clientY - this._dragStartY) >= 4) {
         this._dragMoved = true;
       }
       this._dragLastX = e.clientX;
@@ -2828,7 +2846,15 @@ export class ClearNCVisualizer {
 
     window.addEventListener('mouseup', (e) => {
       const wasClick = this._dragging && !this._dragMoved;
+      const clickBtn = this._dragButton ?? e.button;
       this._dragging = false;
+      if (wasClick && this.showMeasure && e.target === this.canvas) {
+        const rect = this.canvas.getBoundingClientRect();
+        const mx = e.clientX - rect.left;
+        const my = e.clientY - rect.top;
+        this._measure.handleClick(mx, my, clickBtn);
+        return;
+      }
       if (wasClick && this.showProfiles && e.target === this.canvas) {
         const rect = this.canvas.getBoundingClientRect();
         const mx = e.clientX - rect.left;
@@ -2872,6 +2898,10 @@ export class ClearNCVisualizer {
       }
       this.render();
     }, { passive: false });
+  }
+
+  setMeasureActive(enabled) {
+    this._measure?.setActive(enabled);
   }
 
   setTheme(theme) {
@@ -3182,6 +3212,7 @@ export class ClearNCVisualizer {
     this._camAnim = null;
     if (!preservePosition) {
       this._focusedRefAxis = null;
+      this._measure?.handleContextChange();
     }
     this._hideDiagTooltip();
     this._syncDiagnosticToggle();
@@ -3457,6 +3488,7 @@ export class ClearNCVisualizer {
     this._pendingNextSetupIdx = -1;
     this._focusedRefAxis = null;
     this._camAnim = null;
+    this._measure?.handleContextChange();
     const total = this._activeSetup()?.segments?.length || 0;
     this.playPos = total;
     this._updateChrome();
@@ -4346,9 +4378,13 @@ export class ClearNCVisualizer {
               : isLathe && setup?.lathe?.bin_size_mm
                 ? `${setup.lathe.bin_size_mm}mm bins · `
                 : '';
-    this.hudHintEl.textContent = is3D
-      ? `${glTag}${gridTag}Drag orbit · Shift+Drag pan · Scroll zoom`
-      : `${gridTag}Drag pan · Scroll zoom`;
+    this.hudHintEl.textContent = this.showMeasure
+      ? (is3D
+          ? 'Measure ON · Click 2 points · Drag orbit · Right-click/Esc clear'
+          : 'Measure ON · Click 2 points (snaps OD/ID) · Drag pan · Right-click/Esc clear')
+      : (is3D
+          ? `${glTag}${gridTag}Drag orbit · Shift+Drag pan · Scroll zoom`
+          : `${gridTag}Drag pan · Scroll zoom`);
 
     if (sim && sim.setups && sim.setups.length > 0) {
       this.setupsEl.innerHTML = sim.setups
@@ -6807,6 +6843,14 @@ export class ClearNCVisualizer {
 
     // 7c. Level 1 & Level 2 Diagnostic Overlays (insert wedge, clash zones, pulsing pins)
     this._drawLathe2DDiagnosticOverlays(ctx, W, H, toX, toY, setup, isDark);
+
+    // 8. Interactive Measure Tool overlay
+    this._measure?.drawOverlay(ctx, {
+      kind: 'lathe2d',
+      W, H, isDark,
+      cam2d: { originX, originY, scale },
+      L, od, id,
+    });
   }
 
   /* ===== 3-AXIS MILLING: DECODING & PROGRESSIVE CARVE ===== */
@@ -7343,6 +7387,15 @@ export class ClearNCVisualizer {
     // Mini XYZ triad (showing spindle Z axis along horizontal X)
     const triadY = (this.showProfiles && setup?.profiles?.length > 0) ? H - 104 : H - 62;
     this._drawAxesTriad(ctx, 42, triadY, cosY, sinY, cosP, sinP);
+
+    // Interactive Measure Tool overlay
+    this._measure?.drawOverlay(ctx, {
+      kind: 'lathe3d',
+      W, H, isDark,
+      cam: { cx, cy, cz, cosY, sinY, cosP, sinP, centerX, centerY, scale },
+      project,
+      L, od, id,
+    });
   }
 
   /* ===== 5-AXIS VOLUMETRIC MILLING: BIT-PACKED 3D VOXEL DECODING & WEBGL RENDERER ===== */
@@ -7932,6 +7985,30 @@ export class ClearNCVisualizer {
     // 7. Mini XYZ Triad (horizontal Z left-to-right & vertical X up for INTEGREX!)
     const triadY = (this.showProfiles && setup?.profiles?.length > 0) ? H - 104 : H - 62;
     this._drawAxesTriad(ctx, 42, triadY, cosY, sinY, cosP, sinP, isIntegrex);
+
+    // 8. Interactive Measure Tool overlay (respects active Machine View vs Part View rotation!)
+    let m5CadMeshObj = null;
+    let m5CadBuilt = null;
+    if (this.showMeasure && useMill5Cad) {
+      m5CadMeshObj = this._selectMill5CadMesh(M5.cad, fullCount, total).mesh;
+      m5CadBuilt = m5CadMeshObj ? this._getDecodedMill5CadMesh(m5CadMeshObj, this.theme) : null;
+    }
+    this._measure?.drawOverlay(ctx, {
+      kind: 'mill5',
+      W, H, isDark,
+      cam: { cx, cy, cz, cosY, sinY, cosP, sinP, centerX, centerY, scale },
+      project,
+      projectPart,
+      partRot,
+      partPivot,
+      isMachineView,
+      isIntegrex,
+      M5,
+      curVoxels,
+      cadMeshObj: m5CadMeshObj,
+      cadTriData: m5CadBuilt?.triData || null,
+      cadTriVertCount: m5CadBuilt?.triCount || 0,
+    });
   }
 
   /**
@@ -8437,6 +8514,26 @@ export class ClearNCVisualizer {
     // 8. Mini XYZ Triad
     const triadY = (this.showProfiles && setup?.profiles?.length > 0) ? H - 104 : H - 62;
     this._drawAxesTriad(ctx, 42, triadY, cosY, sinY, cosP, sinP);
+
+    // 9. Interactive Measure Tool overlay
+    let volMeshObj = null;
+    let volBuilt = null;
+    if (this.showMeasure && useVolumetric3D) {
+      volMeshObj = this._selectMill5CadMesh(M.volumetric_mesh, fullCount, total).mesh;
+      volBuilt = volMeshObj ? this._getDecodedMill5CadMesh(volMeshObj, this.theme) : null;
+    }
+    this._measure?.drawOverlay(ctx, {
+      kind: 'mill3',
+      W, H, isDark,
+      cam: { cx, cy, cz, cosY, sinY, cosP, sinP, centerX, centerY, scale },
+      project,
+      M,
+      getHeights: () => heights || this._getMillHeightsAt(setup, fullCount),
+      getBottom: () => this._getDecodedMillGrids(M).bottom,
+      volMeshKeyObj: volMeshObj,
+      volTriData: volBuilt?.triData || null,
+      volTriVertCount: volBuilt?.triCount || 0,
+    });
   }
 
   _drawDatumPill(ctx, x, y, text, accentColor, isDark, opts = {}) {
