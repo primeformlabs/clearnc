@@ -200,6 +200,9 @@ fn main() -> ExitCode {
     let mut as_json = false;
     let mut optimize_override: Option<bool> = None;
     let mut resolution: Option<&str> = None;
+    let mut only_stage: Option<String> = None;
+    let mut resume_from_stage: Option<String> = None;
+    let mut optional_stop = false;
     let mut i = 2;
     while i < args.len() {
         if args[i] == "--controller" && i + 1 < args.len() {
@@ -214,6 +217,15 @@ fn main() -> ExitCode {
         } else if args[i] == "--resolution" && i + 1 < args.len() {
             resolution = Some(args[i + 1].as_str());
             i += 2;
+        } else if (args[i] == "--stage" || args[i] == "--only-stage") && i + 1 < args.len() {
+            only_stage = Some(args[i + 1].clone());
+            i += 2;
+        } else if args[i] == "--resume-from-stage" && i + 1 < args.len() {
+            resume_from_stage = Some(args[i + 1].clone());
+            i += 2;
+        } else if args[i] == "--optional-stop" || args[i] == "--m01" {
+            optional_stop = true;
+            i += 1;
         } else if args[i] == "--json" {
             as_json = true;
             i += 1;
@@ -296,7 +308,20 @@ fn main() -> ExitCode {
             }
         }
         "compile" => {
-            let res = compile_program_full(&source, controller, None, None, optimize_override, resolution);
+            let res = if only_stage.is_some() || resume_from_stage.is_some() || optional_stop {
+                let mut opts = clearnc::motion::CompileOptions {
+                    controller: controller.map(str::to_string),
+                    optimize_tool_changes: optimize_override,
+                    resolution: resolution.map(str::to_string),
+                    ..Default::default()
+                };
+                opts.mill3_post.only_stage = only_stage.clone();
+                opts.mill3_post.resume_from_stage = resume_from_stage.clone();
+                opts.mill3_post.optional_stop_on_tool_change = optional_stop;
+                clearnc::compile_program_with_config_and_pickup(&source, &opts, None, None)
+            } else {
+                compile_program_full(&source, controller, None, None, optimize_override, resolution)
+            };
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
                 return if res.ok { ExitCode::SUCCESS } else { ExitCode::FAILURE };

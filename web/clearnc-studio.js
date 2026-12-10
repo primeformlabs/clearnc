@@ -248,6 +248,8 @@ export class ClearNCStudioElement extends HTMLElement {
     this._apiBase = '';
     this._controller = '';
     this._optimizeToolChanges = true;
+    this._optionalStopOnToolChange = false;
+    this._stageExportFilter = 'all'; // 'all' | 'only:<name>' | 'resume:<name>'
     this._pickupMode = 'manual'; // 'manual' | 'guided_macro' | 'probe'
     this._resolution = 'high';
     this._userPickedResolution = false;
@@ -516,6 +518,76 @@ export class ClearNCStudioElement extends HTMLElement {
   set hasProbe(val) {
     this.pickupMode = val ? 'probe' : 'manual';
   }
+  get optionalStopOnToolChange() {
+    return this._optionalStopOnToolChange;
+  }
+  set optionalStopOnToolChange(val) {
+    const next = Boolean(val);
+    if (next === this._optionalStopOnToolChange) return;
+    this._optionalStopOnToolChange = next;
+    this._syncOptionalStopToggle();
+    this.compileNow();
+  }
+  _buildMill3PostOptions() {
+    const opts = {};
+    if (this._optionalStopOnToolChange) {
+      opts.optional_stop_on_tool_change = true;
+    }
+    if (this._stageExportFilter && this._stageExportFilter !== 'all') {
+      if (this._stageExportFilter.startsWith('only:')) {
+        opts.only_stage = this._stageExportFilter.slice(5);
+      } else if (this._stageExportFilter.startsWith('resume:')) {
+        opts.resume_from_stage = this._stageExportFilter.slice(7);
+      }
+    }
+    return Object.keys(opts).length > 0 ? opts : null;
+  }
+  _syncOptionalStopToggle() {
+    if (!this.optStopBtnEl) return;
+    const on = Boolean(this._optionalStopOnToolChange);
+    this.optStopBtnEl.classList.toggle('active', on);
+    this.optStopBtnEl.setAttribute('aria-pressed', on ? 'true' : 'false');
+    this.optStopBtnEl.title = on
+      ? 'M01 Optional Stop before each tool change: ON (click to disable)'
+      : 'Emit M01 optional stop at safe Z home before each tool change (mill_3axis)';
+  }
+  _syncStageExportSelector(source) {
+    if (!this.stageExportSelectEl) return;
+    const names = [];
+    if (typeof source === 'string' && /\bstages\s*:/.test(source)) {
+      const re = /\bstage\s*\([^)]*?\bname\s*:\s*"([^"]+)"/g;
+      let m;
+      while ((m = re.exec(source)) !== null) {
+        if (!names.includes(m[1])) names.push(m[1]);
+      }
+    }
+    if (names.length < 2) {
+      this.stageExportSelectEl.style.display = 'none';
+      if (this._stageExportFilter !== 'all') {
+        this._stageExportFilter = 'all';
+      }
+      return;
+    }
+    const prev = this._stageExportFilter;
+    const options = [{ val: 'all', label: `All Stages (${names.length})` }];
+    for (const nm of names) {
+      options.push({ val: `only:${nm}`, label: `Only: ${nm}` });
+    }
+    for (let i = 1; i < names.length; i++) {
+      options.push({ val: `resume:${names[i]}`, label: `Resume: ${names[i]}+` });
+    }
+    const key = options.map((o) => o.val).join('|');
+    if (this.stageExportSelectEl.dataset.optsKey !== key) {
+      this.stageExportSelectEl.innerHTML = options
+        .map((o) => `<option value="${o.val.replace(/"/g, '&quot;')}">${o.label.replace(/</g, '&lt;')}</option>`)
+        .join('');
+      this.stageExportSelectEl.dataset.optsKey = key;
+    }
+    const valid = options.some((o) => o.val === prev);
+    this._stageExportFilter = valid ? prev : 'all';
+    this.stageExportSelectEl.value = this._stageExportFilter;
+    this.stageExportSelectEl.style.display = '';
+  }
   get optimizeToolChanges() {
     return this._optimizeToolChanges;
   }
@@ -607,6 +679,8 @@ export class ClearNCStudioElement extends HTMLElement {
       let opt = null;
 
       const toolOffsets = this._getActiveToolOffsets(source);
+      this._syncStageExportSelector(source);
+      const mill3Post = this._buildMill3PostOptions();
 
       if (this._backend === 'wasm') {
         const fullRes = await ClearNCWasm.compileFull({
@@ -617,6 +691,7 @@ export class ClearNCStudioElement extends HTMLElement {
           resolution: this._resolution,
           pickup_mode: this._pickupMode,
           has_probe: this._pickupMode === 'probe',
+          ...(mill3Post ? { mill3_post: mill3Post } : {}),
         });
         if (fullRes?.superseded || seq !== this._reqSeq) return;
         valJson = fullRes?.validate || null;
@@ -642,6 +717,7 @@ export class ClearNCStudioElement extends HTMLElement {
               resolution: this._resolution,
               pickup_mode: this._pickupMode,
               has_probe: this._pickupMode === 'probe',
+              ...(mill3Post ? { mill3_post: mill3Post } : {}),
             }),
           }),
         ]);
@@ -778,6 +854,7 @@ export class ClearNCStudioElement extends HTMLElement {
           resolution: this._resolution,
           pickup_mode: this._pickupMode,
           has_probe: this._pickupMode === 'probe',
+          ...(mill3Post ? { mill3_post: mill3Post } : {}),
         });
       }
     } catch (err) {
@@ -902,6 +979,9 @@ export class ClearNCStudioElement extends HTMLElement {
               <button type="button" data-opt-btn="batched" class="active" title="Dependency-safe tool batching to minimize tool changes">Batch Tools</button>
               <button type="button" data-opt-btn="strict" title="Keep exact feature-by-feature step order">Strict Order</button>
             </div>
+
+            <button type="button" class="btn btn-ide" data-action="toggle-opt-stop" aria-pressed="false" title="Emit M01 optional stop at safe Z home before each tool change (mill_3axis)">M01</button>
+            <select class="btn btn-ide" data-el="stage-export" style="display:none;" aria-label="Multi-stage export filter" title="Export all stages, a single stage, or resume from a stage"></select>
 
             <div class="segmented" data-el="probe-toggle" role="group" aria-label="Multi-Setup Datum Pickup Mode">
               <button type="button" data-probe-btn="manual" class="active" title="Emit M00 manual operator datum pickup checklist">Manual</button>
@@ -1527,6 +1607,8 @@ export class ClearNCStudioElement extends HTMLElement {
     this.machinePreviewNoticeEl = q('[data-el="machine-preview-notice"]');
     this.machinePopoverListEl = q('[data-el="machine-popover-list"]');
     this.downloadGcodeBtnEl = q('[data-action="download-gcode"]');
+    this.optStopBtnEl = q('[data-action="toggle-opt-stop"]');
+    this.stageExportSelectEl = q('[data-el="stage-export"]');
     this.probeToggleEl = q('[data-el="probe-toggle"]');
     this.certBadgeEl = q('[data-el="cert-badge"]');
     this.certBadgeIconEl = q('.cert-badge-icon');
@@ -2031,6 +2113,18 @@ export class ClearNCStudioElement extends HTMLElement {
       btn.addEventListener('click', () => {
         this.optimizeToolChanges = btn.dataset.optBtn === 'batched';
       });
+    });
+
+    // Optional Stop (M01) before tool changes toggle (mill_3axis)
+    this.optStopBtnEl?.addEventListener('click', () => {
+      this.optionalStopOnToolChange = !this._optionalStopOnToolChange;
+    });
+    this._syncOptionalStopToggle();
+
+    // Multi-stage single-stage export / resume-from-stage selector
+    this.stageExportSelectEl?.addEventListener('change', () => {
+      this._stageExportFilter = this.stageExportSelectEl.value || 'all';
+      this.compileNow();
     });
 
     // Multi-Setup Datum Pickup toggle (Manual vs Guided Macro vs With Probe)
@@ -5276,6 +5370,7 @@ export class ClearNCStudioElement extends HTMLElement {
     const source = this.source;
     const controller = this._getEffectiveController();
     const toolOffsets = this._getActiveToolOffsets(source);
+    const mill3Post = this._buildMill3PostOptions();
     return this._runCertification(seq, {
       source,
       controller: controller || null,
@@ -5284,6 +5379,7 @@ export class ClearNCStudioElement extends HTMLElement {
       resolution: this._resolution,
       pickup_mode: this._pickupMode,
       has_probe: this._pickupMode === 'probe',
+      ...(mill3Post ? { mill3_post: mill3Post } : {}),
       gcode_override: gcodeOverride ?? null,
     });
   }

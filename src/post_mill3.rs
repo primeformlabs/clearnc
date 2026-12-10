@@ -1097,6 +1097,24 @@ pub fn post_mill3_with_options(
                         emit_safe_home(&mut lines, safe_home_style, true);
                         z_at_home = true;
                     }
+                    if has_active_tool
+                        && opts.optional_stop_on_tool_change
+                        && !setup
+                            .moves
+                            .get(mv_idx.saturating_sub(1))
+                            .is_some_and(|pm| {
+                                matches!(
+                                    pm.kind.as_str(),
+                                    "optional_stop" | "pause" | "clamp_swap" | "check_tool"
+                                )
+                            })
+                    {
+                        lines.push(fmt_ref_inline_comment(
+                            is_siemens,
+                            "M01",
+                            &format!("OPTIONAL STOP BEFORE {}", tn.to_ascii_uppercase()),
+                        ));
+                    }
                     pending_g43_h = None;
                     pending_flood_after_g43 = false;
                     if is_siemens {
@@ -1916,8 +1934,10 @@ pub fn post_mill3_with_options(
                         lines.push(prev_sm.off_cmd);
                     }
                     let reason = mv.meta["reason"].as_str().unwrap_or("OPERATOR TOOL CHECK");
-                    emit_safe_home(&mut lines, safe_home_style, is_siemens);
-                    z_at_home = true;
+                    if !z_at_home || is_siemens {
+                        emit_safe_home(&mut lines, safe_home_style, is_siemens);
+                        z_at_home = true;
+                    }
                     lines.push(fmt_ref_inline_comment(is_siemens, "M01", reason));
                     if is_siemens && has_active_tool {
                         lines.push("D1".into());

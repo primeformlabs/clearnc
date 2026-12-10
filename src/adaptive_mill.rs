@@ -2302,7 +2302,9 @@ fn emit_directional_peel_slices(
                         });
                         grid.clear_segment(prev, p_start, tr);
                     } else {
-                        // Prefer a slightly backed-off return point in already-cleared air
+                        // Prefer a slightly backed-off return point in already-cleared air.
+                        // Never emit a micro-lift return chord through uncut stock (which moves at
+                        // 3x reposition_feed only ~0.2mm above the current floor, still below stock top).
                         let back_pt = (p_start.0 - n_dir.0 * disengage, p_start.1 - n_dir.1 * disengage);
                         let ret_target = if region.is_valid(back_pt)
                             && !point_blocked_by_clamps(back_pt, z_next, tool, active_clamps)
@@ -2311,9 +2313,10 @@ fn emit_directional_peel_slices(
                         } else {
                             p_start
                         };
-                        if region.segment_valid(prev, ret_target)
+                        let direct_clear = region.segment_valid(prev, ret_target)
                             && !segment_blocked_by_clamps(prev, ret_target, z_next, tool, active_clamps)
-                        {
+                            && !grid.segment_cuts_material(prev, ret_target, tr);
+                        if direct_clear {
                             emit_micro_lift_return(moves, base, prev, ret_target, z_next, z_cap, cfg);
                             if (p_start.0 - ret_target.0).hypot(p_start.1 - ret_target.1) > 1e-4 {
                                 moves.push(Move {
@@ -2325,18 +2328,47 @@ fn emit_directional_peel_slices(
                                     feed_mode: Some("mm_min".into()),
                                     ..base.clone()
                                 });
+                                grid.clear_segment(ret_target, p_start, tr);
                             }
                         } else {
-                            emit_safe_retract_transfer(
-                                moves,
-                                base,
-                                p_start,
-                                z_cur,
-                                z_next,
-                                safe_link_z,
-                                clearance_z,
-                                plunge_feed,
-                            );
+                            // Try routing back along the already-cleared lane behind the previous slice
+                            // (projecting p_start onto prev's normal plane), then stepping in at cut feed.
+                            let s_delta = (prev.0 - p_start.0) * n_dir.0 + (prev.1 - p_start.1) * n_dir.1;
+                            let lane_pt = (p_start.0 + n_dir.0 * s_delta, p_start.1 + n_dir.1 * s_delta);
+                            let lane_clear = s_delta < -1e-3
+                                && region.is_valid(lane_pt)
+                                && !point_blocked_by_clamps(lane_pt, z_next, tool, active_clamps)
+                                && region.segment_valid(prev, lane_pt)
+                                && !segment_blocked_by_clamps(prev, lane_pt, z_next, tool, active_clamps)
+                                && !grid.segment_cuts_material(prev, lane_pt, tr)
+                                && region.segment_valid(lane_pt, p_start)
+                                && !segment_blocked_by_clamps(lane_pt, p_start, z_next, tool, active_clamps)
+                                && (!grid.segment_cuts_material(lane_pt, p_start, tr)
+                                    || (-s_delta) <= ds + disengage + 0.15);
+                            if lane_clear {
+                                emit_micro_lift_return(moves, base, prev, lane_pt, z_next, z_cap, cfg);
+                                moves.push(Move {
+                                    kind: "linear".into(),
+                                    x: Some(p_start.0),
+                                    y: Some(p_start.1),
+                                    z: Some(z_next),
+                                    feed: Some(cfg.linear_cut_feed),
+                                    feed_mode: Some("mm_min".into()),
+                                    ..base.clone()
+                                });
+                                grid.clear_segment(lane_pt, p_start, tr);
+                            } else {
+                                emit_safe_retract_transfer(
+                                    moves,
+                                    base,
+                                    p_start,
+                                    z_cur,
+                                    z_next,
+                                    safe_link_z,
+                                    clearance_z,
+                                    plunge_feed,
+                                );
+                            }
                         }
                     }
                 }
@@ -3024,6 +3056,7 @@ fn compile_open_pocket_levels(
                 if (wp.start.0 - prev.0).hypot(wp.start.1 - prev.1) > 1e-3 {
                     if eff_region.segment_valid(prev, wp.start)
                         && !segment_blocked_by_clamps(prev, wp.start, z_next, tool, active_clamps)
+                        && !grid.segment_cuts_material(prev, wp.start, tr)
                     {
                         emit_micro_lift_return(moves, base, prev, wp.start, z_next, z_cap, cfg);
                     } else {
@@ -3050,6 +3083,7 @@ fn compile_open_pocket_levels(
             if let Some(prev) = cur_pos {
                 if eff_region.segment_valid(prev, near.start)
                     && !segment_blocked_by_clamps(prev, near.start, z_next, tool, active_clamps)
+                    && !grid.segment_cuts_material(prev, near.start, tr)
                 {
                     emit_micro_lift_return(moves, base, prev, near.start, z_next, z_cap, cfg);
                 } else {
@@ -4091,7 +4125,10 @@ fn compile_general_adaptive_levels(
         for wp in &wall_paths {
             let near = cur_pos.map_or_else(|| wp.clone(), |p| wp.starting_nearest(p));
             if let Some(prev) = cur_pos {
-                if region.segment_valid(prev, near.start) {
+                if region.segment_valid(prev, near.start)
+                    && !segment_blocked_by_clamps(prev, near.start, z_next, tool, active_clamps)
+                    && !grid.segment_cuts_material(prev, near.start, tr)
+                {
                     emit_micro_lift_return(moves, base, prev, near.start, z_next, z_cap, cfg);
                 } else {
                     emit_safe_retract_transfer(
@@ -4125,7 +4162,10 @@ fn compile_general_adaptive_levels(
         for ip in &island_paths {
             let near = cur_pos.map_or_else(|| ip.clone(), |p| ip.starting_nearest(p));
             if let Some(prev) = cur_pos {
-                if region.segment_valid(prev, near.start) {
+                if region.segment_valid(prev, near.start)
+                    && !segment_blocked_by_clamps(prev, near.start, z_next, tool, active_clamps)
+                    && !grid.segment_cuts_material(prev, near.start, tr)
+                {
                     emit_micro_lift_return(moves, base, prev, near.start, z_next, z_cap, cfg);
                 } else {
                     emit_safe_retract_transfer(

@@ -26,7 +26,7 @@ const MILL3_OPS: &[&str] = &[
     "profile_outside", "profile_inside", "slot", "t_slot", "engrave",
     "spot_drill", "drill", "countersink", "ream", "bore", "circle_mill", "tap", "thread_mill",
     "edge_break", "surface_finish", "sampled_surface", "raw_toolpath",
-    "dwell", "clamp_swap", "datum_pickup", "reclamp", "locate_datum", "check_tool", "probe_adjust",
+    "dwell", "optional_stop", "clamp_swap", "datum_pickup", "reclamp", "locate_datum", "check_tool", "probe_adjust",
 ];
 
 const MILL5_OPS: &[&str] = &[
@@ -34,7 +34,7 @@ const MILL5_OPS: &[&str] = &[
     "profile_outside", "profile_inside", "slot", "t_slot", "engrave",
     "spot_drill", "drill", "countersink", "ream", "bore", "circle_mill", "tap", "thread_mill",
     "edge_break", "surface_finish", "sampled_surface", "raw_toolpath",
-    "dwell", "clamp_swap", "datum_pickup", "reclamp", "locate_datum", "check_tool",
+    "dwell", "optional_stop", "clamp_swap", "datum_pickup", "reclamp", "locate_datum", "check_tool",
     "sampled_5axis",
 ];
 
@@ -95,7 +95,7 @@ const TOOL_ALLOWED_KEYS: &[&str] = &[
     "reach", "max_reach",
     "shank_dia", "neck_dia", "holder_dia", "holder_len", "holder_stages", "gauge_len", "center_cutting",
     "max_depth", "max_dia", "min_bore", "max_step_over", "spec", "lead_threads", "pitch", "teeth",
-    "angle", "approach", "tip_rad", "nose_rad", "nose_comp", "tip_direction", "width",
+    "angle", "approach", "tip_rad", "nose_rad", "corner_radius", "lead_chamfer", "nose_comp", "tip_direction", "width",
     "hand", "insert", "mounting", "form", "pitch_range", "tip_offset",
     "max_feed", "max_doc", "max_fz", "vc_min", "vc_max", "wiper", "high_feed",
     "material", "coolant_type",
@@ -107,7 +107,7 @@ const WORKHOLDING_ALLOWED_KEYS: &[&str] = &[
     "type", "chuck", "main_chuck", "jaw_face_z", "sub_jaw_face_z", "jaw_top_z",
     "jaw_clear_z", "jaw_height", "vise_top_z", "parallels_top_z", "grip_z", "grip_len",
     "riser_height", "from_setup", "workpiece", "orient", "flip", "flipped", "pins", "keep_out",
-    "stages", "clamp_clearance", "blend_overlap", "allow_overlapping_stages",
+    "stages", "clamp_clearance", "blend_overlap", "allow_overlapping_stages", "only_stage", "resume_from_stage",
     "pocket_shape", "pocket_depth", "sub_spindle", "tailstock_active",
     "tailstock_center_z", "tailstock_pre_centered", "steady_rest", "chuck_dia", "trunnion_dia",
     "clamp_on_dia", "part_length", "size", "vise_stop_x", "soft_jaw_contour",
@@ -124,6 +124,7 @@ const DATUM_ALLOWED_KEYS: &[&str] = &[
 const SAFETY_ALLOWED_KEYS: &[&str] = &[
     "retract_z", "clearance_z", "cut_direction", "safe_index", "max_spindle",
     "clearance_rad", "clearance_sphere_rad", "jaw_margin", "tool_order",
+    "optional_stop", "max_drill_tip_z",
 ];
 
 pub(crate) fn allowed_op_keys(kind: &str) -> Option<&'static [&'static str]> {
@@ -164,7 +165,7 @@ pub(crate) fn allowed_op_keys(kind: &str) -> Option<&'static [&'static str]> {
             "order", "speed", "feed", "coolant", "datum_tag", "datum_tags",
         ]),
         "drill" => Some(&[
-            "tool", "at", "z_top", "z_bottom", "depth", "depth_ref", "peck", "peck_mode", "order", "speed", "feed", "coolant", "datum_tag", "datum_tags",
+            "tool", "at", "z_top", "z_bottom", "depth", "depth_ref", "max_drill_tip_z", "peck", "peck_mode", "order", "speed", "feed", "coolant", "datum_tag", "datum_tags",
         ]),
         "ream" => Some(&[
             "tool", "at", "z_top", "z_bottom", "depth", "order", "speed", "feed", "coolant", "datum_tag", "datum_tags",
@@ -186,7 +187,7 @@ pub(crate) fn allowed_op_keys(kind: &str) -> Option<&'static [&'static str]> {
             "datum_tag", "datum_tags",
         ]),
         "face_mill" => Some(&[
-            "tool", "from_z", "to_z", "step_down", "step_over", "pattern", "speed", "feed", "coolant",
+            "tool", "boundary", "contour", "from_z", "to_z", "stage_z", "step_down", "step_over", "pattern", "speed", "feed", "coolant",
         ]),
         "pocket" => Some(&[
             "tool", "boundary", "contour", "islands", "z_top", "z_bottom", "depth",
@@ -244,6 +245,7 @@ pub(crate) fn allowed_op_keys(kind: &str) -> Option<&'static [&'static str]> {
             "tool", "moves", "rtcp", "feed_mode", "speed", "feed", "coolant",
         ]),
         "clamp_swap" => Some(&["pause_reason", "release_clamps", "install_clamps", "stage_name"]),
+        "optional_stop" => Some(&["reason", "pause_reason", "note", "stage"]),
         "reclamp" => Some(&["action", "instruction", "release", "release_clamps", "seats"]),
         "datum_pickup" => Some(&[
             "feature_type", "flip_note", "from_datum", "manual_method", "manual_note",
@@ -253,7 +255,7 @@ pub(crate) fn allowed_op_keys(kind: &str) -> Option<&'static [&'static str]> {
             "c", "manual_method", "manual_note", "probe_tool", "rotation", "seed", "tol", "work_offset", "xy", "z",
         ]),
         "bar_stop" => Some(&["tool", "z", "dia", "pause_note", "feed"]),
-        "check_tool" => Some(&["tool", "mode", "tol", "manual_note"]),
+        "check_tool" => Some(&["tool", "mode", "tol", "manual_note", "stage"]),
         "probe_adjust" => Some(crate::inprocess_probe::PROBE_ADJUST_KEYS),
         _ => None,
     }
@@ -292,7 +294,8 @@ fn allowed_tool_types_for_op(op_kind: &str, op: &ExpandedOp) -> Option<&'static 
         "tap" => Some(&["rigid_tap", "tap"]),
         "thread_mill" => Some(&["thread_mill"]),
         "face_mill" => Some(&["face_mill", "flat_end_mill", "bull_nose_end_mill"]),
-        "pocket" | "rest_pocket" | "profile_outside" | "profile_inside" | "slot" | "level_rough" => {
+        "pocket" => Some(&["face_mill", "flat_end_mill", "ball_end_mill", "bull_nose_end_mill"]),
+        "rest_pocket" | "profile_outside" | "profile_inside" | "slot" | "level_rough" => {
             Some(&["flat_end_mill", "ball_end_mill", "bull_nose_end_mill"])
         }
         "surface_finish" | "sampled_surface" | "sampled_5axis" => {
@@ -3295,6 +3298,31 @@ fn validate_blocks_and_tools(
                 );
             }
         }
+        if let Some(os) = setup.safety.get("optional_stop") {
+            if os.as_bool().is_none() {
+                report.add_error(
+                    "CNC-U00",
+                    "invalid_optional_stop",
+                    "safety.optional_stop must be a boolean (`true` or `false`).".to_string(),
+                    Some(setup.span),
+                    Some(s_title),
+                    None,
+                    Some("Set `optional_stop: true` (or `false`) inside `safety { ... }`."),
+                );
+            }
+        }
+        if let Some(mdz) = setup.safety.get("max_drill_tip_z") {
+            check_qty_unit_and_sign(
+                mdz,
+                &[Dimension::Length],
+                SignRule::Any,
+                "safety.max_drill_tip_z",
+                Some(setup.span),
+                Some(s_title),
+                None,
+                report,
+            );
+        }
     }
 
     // Cross-setup work-offset overlap warning when any setup uses multi-vise `datum.work_offsets`
@@ -5167,7 +5195,7 @@ fn validate_milling_cutting_load(
     let is_helical_bore = is_helical_bore_op(op, tool);
     if matches!(
         op.kind.as_str(),
-        "tap" | "ream" | "dwell" | "clamp_swap" | "datum_pickup" | "reclamp" | "locate_datum" | "probe_adjust" | "raw_toolpath" | "sampled_5axis"
+        "tap" | "ream" | "dwell" | "optional_stop" | "clamp_swap" | "datum_pickup" | "reclamp" | "locate_datum" | "probe_adjust" | "raw_toolpath" | "sampled_5axis"
     ) || (op.kind == "bore" && !is_helical_bore)
     {
         return;
@@ -6481,7 +6509,7 @@ fn validate_lathe(
                     }
                     continue;
                 }
-                if op.kind == "dwell" {
+                if matches!(op.kind.as_str(), "dwell" | "optional_stop") {
                     validate_op_unknown_keys(op, s_title, st_title, report);
                     continue;
                 }
@@ -8825,7 +8853,7 @@ fn validate_mill3(
                     continue;
                 }
 
-                if op.kind == "dwell" {
+                if matches!(op.kind.as_str(), "dwell" | "optional_stop") {
                     validate_op_unknown_keys(op, s_title, st_title, report);
                     continue;
                 }
@@ -9827,7 +9855,8 @@ fn validate_mill3(
                         Some(v) => v.as_str().unwrap_or("plunge"),
                         None => "plunge",
                     };
-                    if !cc && entry_kind == "plunge" {
+                    let has_open_sides = op.kind == "pocket" && op.fields.contains_key("open_sides");
+                    if !cc && entry_kind == "plunge" && !has_open_sides {
                         report.add_error(
                             "CNC-M01",
                             "mill_non_center_plunge",
@@ -9835,7 +9864,7 @@ fn validate_mill3(
                             Some(op.span),
                             Some(s_title),
                             Some(st_title),
-                            Some("Specify entry: helix(...), ramp(...), or pre_drill."),
+                            Some("Specify entry: helix(...), ramp(...), pre_drill, or open_sides for horizontal open-air entry."),
                         );
                     }
                 }
@@ -10061,18 +10090,41 @@ fn validate_mill3(
                         } else {
                             hdep
                         };
-                        let tip_z = if explicit_dref == Some(LatheDepthRef::Tip) {
+                        let actual_tip_z = htop - eff_tip_depth;
+                        let cone_tip_z = if explicit_dref == Some(LatheDepthRef::Tip) {
                             htop - hdep
                         } else {
                             htop - hdep - cone_mm
                         };
+                        let worst_tip_z = actual_tip_z.min(cone_tip_z);
+                        // Limitation #5: Hard `max_drill_tip_z` guard (op-level overrides setup.safety)
+                        let max_tip_limit = q_val(op.fields.get("max_drill_tip_z"), &[Dimension::Length])
+                            .or_else(|| q_val(setup.safety.get("max_drill_tip_z"), &[Dimension::Length]));
+                        if let Some(limit_z) = max_tip_limit {
+                            if worst_tip_z < limit_z - 1e-6 {
+                                report.add_error(
+                                    "CNC-M04",
+                                    "drill_tip_exceeds_max_z",
+                                    format!(
+                                        "Drill tip reaches Z={worst_tip_z:.3}mm (programmed Z={:.3}mm with Ø{tdia:.2}mm {tip_angle:.0}° point cone={cone_mm:.3}mm), exceeding max_drill_tip_z limit Z={limit_z:.2}mm.",
+                                        htop - hdep
+                                    ),
+                                    Some(op.span),
+                                    Some(s_title),
+                                    Some(st_title),
+                                    Some("Reduce drill depth, use `depth_ref: tip`, or raise stock on taller parallels/risers before adjusting `max_drill_tip_z`."),
+                                );
+                            }
+                        }
+                        let mut warned_breakthrough = false;
                         if let Some(ptz) = parallels_top_z {
                             if htop - eff_tip_depth < ptz {
+                                warned_breakthrough = true;
                                 report.add_warning(
                                     "CNC-M04",
                                     "mill_through_hole_clearance",
                                     format!(
-                                        "Drill reaches Z={:.2}mm (point tip Z={tip_z:.2}mm with {tip_angle:.0}° cone={cone_mm:.2}mm, below parallels Z={ptz:.2}mm); confirm parallels clear hole exits.",
+                                        "Drill reaches Z={:.2}mm (point tip Z={cone_tip_z:.2}mm with {tip_angle:.0}° cone={cone_mm:.2}mm, below parallels Z={ptz:.2}mm); confirm parallels clear hole exits.",
                                         htop - eff_tip_depth
                                     ),
                                     Some(op.span),
@@ -10080,12 +10132,13 @@ fn validate_mill3(
                                     Some(st_title),
                                     Some("Verify vise parallels are positioned clear of all through-hole exit coordinates."),
                                 );
-                            } else if tip_z < ptz - 1e-6 {
+                            } else if cone_tip_z < ptz - 1e-6 {
+                                warned_breakthrough = true;
                                 report.add_warning(
                                     "CNC-M04",
                                     "mill_drill_cone_breakthrough",
                                     format!(
-                                        "Drill point cone breaks through parallels: programmed depth Z={:.2}mm stops above parallels Z={ptz:.2}mm, but Ø{tdia:.2}mm {tip_angle:.0}° drill tip cone ({cone_mm:.2}mm) punches through to Z={tip_z:.2}mm.",
+                                        "Drill point cone breaks through parallels: programmed depth Z={:.2}mm stops above parallels Z={ptz:.2}mm, but Ø{tdia:.2}mm {tip_angle:.0}° drill tip cone ({cone_mm:.2}mm) punches through to Z={cone_tip_z:.2}mm.",
                                         htop - hdep
                                     ),
                                     Some(op.span),
@@ -10093,6 +10146,34 @@ fn validate_mill3(
                                     Some(st_title),
                                     Some("Position parallels clear of the hole exit or reduce drill depth to account for the drill point cone."),
                                 );
+                            }
+                        }
+                        // Limitation #5: Stock-bottom breakthrough warning even when `parallels_top_z` is omitted
+                        if !warned_breakthrough {
+                            let stock_h_opt = part_thickness.or_else(|| {
+                                if let Some(EvalVal::Tuple(v)) = prog.stock.get("size") {
+                                    v.get(2).and_then(EvalVal::as_qty).map(|q| q.value)
+                                } else {
+                                    None
+                                }
+                            });
+                            if let Some(sh) = stock_h_opt.filter(|&h| h > 0.5) {
+                                let stock_bot_z = -sh;
+                                if worst_tip_z < stock_bot_z - 1e-6 {
+                                    let protrude = stock_bot_z - worst_tip_z;
+                                    report.add_warning(
+                                        "CNC-M04",
+                                        "drill_stock_bottom_breakthrough",
+                                        format!(
+                                            "Drill tip reaches Z={worst_tip_z:.3}mm (programmed Z={:.3}mm + Ø{tdia:.2}mm {tip_angle:.0}° cone={cone_mm:.3}mm), breaking through stock bottom Z={stock_bot_z:.2}mm by {protrude:.2}mm — verify parallels/table clearance.",
+                                            htop - hdep
+                                        ),
+                                        Some(op.span),
+                                        Some(s_title),
+                                        Some(st_title),
+                                        Some("Verify fixture/table clearance below the raw stock bottom or set `max_drill_tip_z` to enforce a hard Z floor."),
+                                    );
+                                }
                             }
                         }
                         let mut warned_spot_dia = false;
@@ -11351,7 +11432,7 @@ fn validate_mill5(
                     continue;
                 }
 
-                if matches!(op.kind.as_str(), "clamp_swap" | "dwell") {
+                if matches!(op.kind.as_str(), "clamp_swap" | "dwell" | "optional_stop") {
                     validate_op_unknown_keys(op, s_title, st_title, report);
                     continue;
                 }
