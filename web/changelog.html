@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.22.2" />
+  <link rel="stylesheet" href="./landing.css?v=0.23.0" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.22.2</span>
+        <span class="brand-tag">v0.23.0</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.22.2
+            Release Notes &middot; ClearNC v0.23.0
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -83,7 +83,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 48 of 48 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 49 of 49 releases</span>
         </div>
       </div>
     </section>
@@ -125,8 +125,38 @@
           </article>
           -->
 
-          <!-- ===== v0.22.2 (LATEST): True Hardware Z-Buffer 3D Tool Occlusion & Live Mid-Cut Progressive 3D Cutting ===== -->
-          <article id="v0.22.2" class="release-entry latest" data-categories="sim 5axis">
+          <!-- ===== v0.23.0 (LATEST): Multi-Vise Production, Open Pockets & Corner Rest, Side-Face Setups, Engraving & T-Slot Undercuts ===== -->
+          <article id="v0.23.0" class="release-entry latest" data-categories="sim gcode language">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.23.0" target="_blank" rel="noopener noreferrer">v0.23.0</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 10, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-gcode">G-Code &amp; Verification</span>
+                <span class="release-tag tag-sim">3D Simulation</span>
+                <span class="release-tag tag-language">Language &amp; Editor</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Multi-Vise Production, Open Pockets &amp; Corner Rest, Side-Face Setups, Engraving &amp; T-Slots</span>
+                  <h2>Multi-Vise G54&ndash;G59 / G54.1 Tool-Sharing, Open-Sided Pockets &amp; Corner Rest-Machining, 3-Axis Side-Face Setups (&plusmn;X/&plusmn;Y), and Single-Line Engraving &amp; T-Slot Undercut Tooling</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge added">Added</span><span><strong>Multi-Vise Production with Automatic Tool-Sharing:</strong> Declare <code>datum { work_offsets: ["G54", "G55", "G56", "G57"] }</code> (2&ndash;6 vises across <code>G54</code>&ndash;<code>G59</code>, extended <code>G54.1 P1</code>&ndash;<code>P300</code>, and Okuma <code>G15 H1</code>&ndash;<code>H..</code>) with <code>station_order: by_tool</code> (default) or <code>by_station</code>. Runs each tool across all stations before changing tools while honoring <code>M00</code> checkpoints, with live work-offset tracking in the CNC Modals HUD and full G-code equivalence verification.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Open-Sided Pockets &amp; Corner-Only Rest-Machining:</strong> Add <code>open_sides: auto</code> (or explicit <code>["+x", "-x", "+y", "-y"]</code>) on <code>pocket</code> to enter smoothly from open air past raw stock with zero edge slivers and full strap-clamp / vise-jaw avoidance. Add <code>prev_tool_dia</code> or <code>prev_tool</code> on <code>rest_pocket</code> and <code>profile_inside</code> to target only uncut corner crescents with smooth tangential arc lead-in/out while skipping already-cleared straight walls.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>3-Axis Side-Face Setups (&plusmn;X / &plusmn;Y) with 3D Volumetric Carryover:</strong> Machine side edges natively via <code>orientation: "+X"</code> / <code>"-X"</code> / <code>"+Y"</code> / <code>"-Y"</code> or <code>workholding { orient: "+x_up", kind: "angle_plate" | "vise" }</code> with automatic rotated stock dimensions, structured re-orientation header checklists, pre-cut <code>M00</code> pause, and accurate stood-up 3D volumetric carryover solids showing prior Op 1/Op 2 features on the sides.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Single-Line Vector Text Engraving &amp; T-Slot Undercut Tooling:</strong> Engrave serial numbers, part IDs, and revision marks directly on top faces or pocket floors using <code>engrave</code> + <code>engraver</code> (built-in zero-dependency CNC vector font). Machine undercuts and keyslots safely with <code>t_slot_cutter</code> / <code>keyseat_cutter</code> and <code>t_slot</code> (<code>entry: open_edge</code> or <code>pre_bore</code>), static neck/plunge safety enforcement, true 3D volumetric undercut carving, and realistic hardware Z-buffered 3D T-slot disc + slim-neck cutter rendering in Studio.</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html?example=sensor_bracket_mill3">Try in Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.22.2: True Hardware Z-Buffer 3D Tool Occlusion & Live Mid-Cut Progressive 3D Cutting ===== -->
+          <article id="v0.22.2" class="release-entry" data-categories="sim 5axis">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.22.2" target="_blank" rel="noopener noreferrer">v0.22.2</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 10, 2026</span>
@@ -138,7 +168,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; Hardware Depth-Buffered 3D Tool Occlusion &amp; Live Progressive Cutting</span>
+                  <span class="release-kicker">Hardware Depth-Buffered 3D Tool Occlusion &amp; Live Progressive Cutting</span>
                   <h2>Hardware Z-Buffer 3D Tool Occlusion (3-Axis, 5-Axis &amp; Lathe 3D) &amp; Immediate Mid-Cut Progressive 3D Cutting</h2>
                 </div>
               </div>
@@ -1962,7 +1992,7 @@
           <span class="brand">
             <span>ClearNC</span>
           </span>
-          <span>v0.22.2 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
+          <span>v0.23.0 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
         </div>
 
         <div class="footer-links">
@@ -1977,6 +2007,6 @@
     </div>
   </footer>
 
-  <script src="./landing.js?v=0.22.2"></script>
+  <script src="./landing.js?v=0.23.0"></script>
 </body>
 </html>
