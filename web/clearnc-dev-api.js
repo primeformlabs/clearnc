@@ -814,7 +814,7 @@ export function createClearNCDevApi(studio, { version = DEV_API_VERSION } = {}) 
         studio.visualizer &&
         (studio.online || studio.lastCompile || (studio.examples && studio.examples.length > 0))
       );
-      return buildApiDescriptor(version, studio.engineVersion || '0.21.0', ready);
+      return buildApiDescriptor(version, studio.engineVersion || '0.22.0', ready);
     },
 
     help() {

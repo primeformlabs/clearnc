@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.21.0" />
+  <link rel="stylesheet" href="./landing.css?v=0.22.0" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.21.0</span>
+        <span class="brand-tag">v0.22.0</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.21.0
+            Release Notes &middot; ClearNC v0.22.0
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -83,7 +83,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 46 of 46 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 47 of 47 releases</span>
         </div>
       </div>
     </section>
@@ -125,8 +125,40 @@
           </article>
           -->
 
-          <!-- ===== v0.21.0 (LATEST): Machine G-Code Viz, Multi-Stage Slot Splitting, 3D Tools/Clamps, Language & Cycle-Time ===== -->
-          <article id="v0.21.0" class="release-entry latest" data-categories="sim 5axis gcode language">
+          <!-- ===== v0.22.0 (LATEST): Corner G54/G55 + Rough Visual, Smooth Voxel Shading, CNC Modals/DTG, Compare Heatmap & Measure Tool ===== -->
+          <article id="v0.22.0" class="release-entry latest" data-categories="sim 5axis gcode language">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.22.0" target="_blank" rel="noopener noreferrer">v0.22.0</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 10, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-gcode">G-Code &amp; Verification</span>
+                <span class="release-tag tag-sim">3D Simulation</span>
+                <span class="release-tag tag-language">Language &amp; Editor</span>
+                <span class="release-tag tag-5axis">5-Axis &amp; Mill-Turn</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Corner Datums, Smooth Shaded Solids, Live CNC Modals/DTG, Compare Heatmap &amp; Interactive Measure</span>
+                  <h2>Native Corner G54/G55 &amp; Rough Visual Setup, Edge-Aware Smooth Voxel Shading, Live CNC Modal/DTG HUD, Compare Deviation Heatmap &amp; Interactive 3D/2D Measure Tool</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge added">Added</span><span><strong>Native Corner G54/G55 Datums &amp; Rough Visual Setup Mode:</strong> Set 3-axis work offsets directly to any stock or finished-wall corner (<code>front_left</code>, <code>rear_left</code>, <code>front_right</code>, <code>rear_right</code>, or explicit <code>x_zero</code>/<code>y_zero</code>) with end-to-end coordinate consistency across compiler, post-processor, 3D simulator, G-code verifier, and Safety Gate. New <code>pickup: rough_visual</code> mode adds configurable <code>visual_margin</code> (default <code>3.0mm</code>) to outer roughing, facing, clamp clearances, and operator <code>M00</code> pickup checklists.</span></li>
+                <li><span class="change-badge improved">Improved</span><span><strong>Edge-Aware Smooth Voxel Shading:</strong> 3-axis WebGL voxel solids now compute edge-aware vertex normals so chamfers, ramps, drill cones, and curved surfaces shade smoothly while 90&deg; vertical walls, bores, and steps stay razor-sharp.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Live Controller Modal &amp; Distance-to-Go (DTG) HUD:</strong> Expand the <code>CNC Modals</code> drawer in <strong>G-Code</strong> or <strong>Compare</strong> mode to inspect active controller modals (<code>G54/G55</code>, <code>G00/G01/G02/G03/G81/G83/G84/G76</code>, <code>G43 Hxx</code>, <code>G98/G99</code>, <code>T</code>, <code>S</code>, <code>F</code>), live Work coordinates, and continuously interpolated <code>DTG</code> readouts across all 4 machine classes.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Compare Cut-Surface Deviation Heatmap &amp; Tolerance Breakdown:</strong> Toggle <strong>Heatmap</strong> in 3-axis <strong>Compare</strong> mode to render cell-by-cell Plan-vs-G-Code surface deviation directly on the 3D solid (Emerald in-tolerance, Yellow&rarr;Red excess stock, Cyan&rarr;Blue overcut) with live <code>% In-Tol &middot; % Excess &middot; % Overcut</code> telemetry and synced bottom-left legend.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Interactive 3D &amp; 2D Measure Tool:</strong> Click <strong>Measure</strong> in the visualizer toolbar to hover live machined coordinates and click any two points across 3-Axis Mill, 2D/3D Lathe (with OD/ID/shoulder snapping), 5-Axis, and Mill-Turn &mdash; displaying 3D pins, callout line, midpoint pill, and compact <code>Dist</code> / <code>&Delta;X</code> / <code>&Delta;Y</code> / <code>&Delta;Z</code> / <code>&Oslash;</code> / <code>&Delta;&Oslash;</code> card while keeping orbit, pan, and zoom responsive.</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html?example=sensor_bracket_mill3">Try in Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.21.0: Machine G-Code Viz, Multi-Stage Slot Splitting, 3D Tools/Clamps, Language & Cycle-Time ===== -->
+          <article id="v0.21.0" class="release-entry" data-categories="sim 5axis gcode language">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.21.0" target="_blank" rel="noopener noreferrer">v0.21.0</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 09, 2026</span>
@@ -140,7 +172,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; Machine G-Code Visualization, Multi-Stage Slot Splitting &amp; Cycle-Time Optimization</span>
+                  <span class="release-kicker">Machine G-Code Visualization, Multi-Stage Slot Splitting &amp; Cycle-Time Optimization</span>
                   <h2>Machine G-Code Visualizer &amp; Compare, Auto-Split Multi-Stage Slots/Pockets, Realistic 3D Tools &amp; Clamps, Language Simplifications &amp; Cycle-Time Engine</h2>
                 </div>
               </div>
@@ -1873,7 +1905,7 @@
           <span class="brand">
             <span>ClearNC</span>
           </span>
-          <span>v0.21.0 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
+          <span>v0.22.0 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
         </div>
 
         <div class="footer-links">
@@ -1888,6 +1920,6 @@
     </div>
   </footer>
 
-  <script src="./landing.js?v=0.21.0"></script>
+  <script src="./landing.js?v=0.22.0"></script>
 </body>
 </html>
