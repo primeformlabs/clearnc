@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.23.1" />
+  <link rel="stylesheet" href="./landing.css?v=0.23.2" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.23.1</span>
+        <span class="brand-tag">v0.23.2</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.23.1
+            Release Notes &middot; ClearNC v0.23.2
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -83,7 +83,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 50 of 50 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 51 of 51 releases</span>
         </div>
       </div>
     </section>
@@ -125,8 +125,39 @@
           </article>
           -->
 
-          <!-- ===== v0.23.1 (LATEST): Multi-Stage Split profile_outside Region-First Clustering & Open-Air Entry ===== -->
-          <article id="v0.23.1" class="release-entry latest" data-categories="gcode sim">
+          <!-- ===== v0.23.2 (LATEST): Multi-Stage Shop-Floor Suite, Bidirectional Split Profiling, M01 Optional Stop & Drill Tip Safety ===== -->
+          <article id="v0.23.2" class="release-entry latest" data-categories="gcode sim language">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.23.2" target="_blank" rel="noopener noreferrer">v0.23.2</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 10, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-gcode">G-Code &amp; Verification</span>
+                <span class="release-tag tag-sim">3D Simulation</span>
+                <span class="release-tag tag-language">Language &amp; Editor</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Multi-Stage Shop-Floor Suite</span>
+                  <h2>Multi-Stage Shop-Floor Production Suite, Bidirectional Split <code>profile_outside</code>, Built-In <code>M01</code> Optional Stop &amp; Drill Tip Z-Floor Guard</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge added">Added</span><span><strong>Single-Stage Export &amp; Resume-from-Stage:</strong> Export an isolated stage (<code>only_stage</code> / <code>--stage</code>) or resume directly from a later stage after an interrupted run (<code>resume_from_stage</code> / <code>--resume-from-stage</code>) via DSL, CLI, WASM, or the new ClearNC Studio toolbar stage selector while preserving full multi-stage coverage and clamp handoff certification.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Built-In <code>M01</code> Optional Stop &amp; Per-Stage Facing Allowances:</strong> Emit safe Z-home <code>M01</code> optional stops before every tool change via <code>safety { optional_stop: true }</code>, CLI <code>--m01</code>, standalone <code>optional_stop</code> ops, or the new Studio <code>M01</code> toolbar toggle. Set per-stage Z allowances via <code>face_mill { stage_z: [...] }</code>, selective facing regions via <code>face_mill { boundary: ... }</code>, and allow <code>face_mill</code> cutters inside <code>pocket</code> ops.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Hard Drill Tip Z-Floor &amp; Stock-Bottom Breakthrough Guard:</strong> Enforce an exact hard minimum Z floor on drill point tips (including conical point height) with <code>max_drill_tip_z</code> in <code>safety</code> or per <code>drill</code> op, plus automatic stock-bottom breakthrough warnings even when <code>parallels_top_z</code> is omitted.</span></li>
+                <li><span class="change-badge improved">Improved</span><span><strong>Bidirectional Split <code>profile_outside</code> &amp; Issue #37 Multi-Stage Fixes:</strong> Open split <code>profile_outside</code> passes now reverse directly from the same end with open-air Z-stepdowns and direct same-Z radial steps. Also resolves adaptive open-edge micro-lift air-check safety, multi-stage <code>face_mill</code> <code>one_way</code> &amp; flat-chord seam overlap, negative <code>z_top</code> rapid clearance safety, multi-stage <code>check_tool</code> routing across Stage 1A/1B, and Op 2 <code>raw_toolpath</code> facing stock carryover.</span></li>
+                <li><span class="change-badge verified">Verified</span><span>Verified across all 79 Rust test suites, Lean 4 formal proofs, 55/55 machines, 19/19 Studio WASM examples, Measure Tool (6/6), Team Workspace (11/11), and Mobile/PWA (9/9) suites with zero errors, crashes, or gouges.</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html?example=mocha01_bedplate_multistage_mill3">Try Multi-Stage in Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.23.1: Multi-Stage Split profile_outside Region-First Clustering & Open-Air Entry ===== -->
+          <article id="v0.23.1" class="release-entry" data-categories="gcode sim">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.23.1" target="_blank" rel="noopener noreferrer">v0.23.1</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 10, 2026</span>
@@ -138,7 +169,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; Multi-Stage Outer Profiling</span>
+                  <span class="release-kicker">Multi-Stage Outer Profiling</span>
                   <h2>Region-First Split <code>profile_outside</code> Clustering &amp; Open-Air Stock-Outside Entry</h2>
                 </div>
               </div>
