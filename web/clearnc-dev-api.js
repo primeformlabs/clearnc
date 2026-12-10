@@ -142,8 +142,18 @@ function buildApiDescriptor(version, engineVersion, isReady) {
       },
       'viz.setToggles': {
         summary: 'Set visualizer visibility toggles and sync toolbar buttons + bottom-left legend.',
-        params: { toggles: '{ toolpaths?, rapids?, fixtures?, stock?, datums?, profiles?, diagnostics?, autoPause? }' },
+        params: { toggles: '{ toolpaths?, rapids?, fixtures?, stock?, datums?, measure?, profiles?, diagnostics?, autoPause? }' },
         returns: '{ ok, toggles, legendVisible, legendItems }',
+      },
+      'viz.measure': {
+        summary: 'Programmatically place or read an interactive 3D/2D measurement between two points.',
+        params: { opts: '{ from?: [x,y,z] | {x,y,z} | {z,dia} | {z,r}, to?: [x,y,z] | {x,y,z} | {z,dia} | {z,r} }' },
+        returns: '{ ok, active, kind, from, to, metrics }',
+      },
+      'viz.clearMeasure': {
+        summary: 'Clear active measurement pins in the visualizer.',
+        params: {},
+        returns: '{ ok, active, kind, from, to, metrics }',
       },
       'viz.setCamera': {
         summary: 'Set camera preset view or explicit orbit/pan/zoom/view angles.',
@@ -444,10 +454,12 @@ export function createClearNCDevApi(studio, { version = DEV_API_VERSION } = {}) 
           fixtures: Boolean(viz.showFixtures),
           stock: Boolean(viz.showStockGhost),
           datums: Boolean(viz.showDatums),
+          measure: Boolean(viz.showMeasure),
           profiles: Boolean(viz.showProfiles),
           diagnostics: Boolean(viz.showDiagnostics),
           autoPause: Boolean(viz.autoPause),
         },
+        measurement: viz._measure?.getState?.() || null,
         renderMode: effectiveRenderMode,
         camera: {
           yaw: viz.yaw,
@@ -607,6 +619,9 @@ export function createClearNCDevApi(studio, { version = DEV_API_VERSION } = {}) 
       applyBool('showFixtures', 'fixtures', toggles.fixtures);
       applyBool('showStockGhost', 'stock', toggles.stock);
       applyBool('showDatums', 'datums', toggles.datums);
+      if (typeof toggles.measure === 'boolean') {
+        viz.setMeasureActive?.(toggles.measure);
+      }
       applyBool('showProfiles', 'profiles', toggles.profiles);
       applyBool('showDiagnostics', 'diagnostics', toggles.diagnostics);
       applyBool('autoPause', 'autopause', toggles.autoPause);
@@ -708,6 +723,23 @@ export function createClearNCDevApi(studio, { version = DEV_API_VERSION } = {}) 
       viz._updateChrome?.();
       viz.render();
       return { ok: true, renderMode: vizApi.getState().renderMode, state: vizApi.getState() };
+    },
+
+    measure(opts = null) {
+      const viz = ensureVizSynced();
+      if (!viz || !viz._measure) return { ok: false, error: 'Visualizer measure tool not initialized' };
+      if (!opts || (opts.from === undefined && opts.to === undefined)) {
+        return { ok: true, ...viz._measure.getState() };
+      }
+      const res = viz._measure.setPoints(opts);
+      return { ok: true, ...res };
+    },
+
+    clearMeasure() {
+      const viz = ensureVizSynced();
+      if (!viz || !viz._measure) return { ok: false, error: 'Visualizer measure tool not initialized' };
+      viz._measure.clear();
+      return { ok: true, ...viz._measure.getState() };
     },
   };
 
