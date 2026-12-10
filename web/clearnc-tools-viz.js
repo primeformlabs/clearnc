@@ -10,6 +10,8 @@
  *  - drawMillingTool3D(ctx, project, tipPos, axis, tInfo, activeSeg, opts)
  *  - drawLatheTool2D(ctx, toX, toY, originY, scale, toolPos, tInfo, activeSeg, isDark)
  *  - drawLatheTool3D(ctx, project, scale, tipPos3D, tInfo, activeSeg, opts)
+ *  - buildMillingToolWebGLMesh(tipPos, axis, tInfo, activeSeg, opts)
+ *  - buildLatheToolWebGLMesh(tipPos3D, tInfo, activeSeg, opts)
  *  - isTurningToolType(toolType)
  *  - isCenterlineLatheTool(toolType)
  */
@@ -1910,4 +1912,722 @@ export function drawLatheTool3D(ctx, project, scale, tipPos3D, tInfo, activeSeg,
   ctx.stroke();
 
   ctx.restore();
+}
+
+/* ============================================================================
+ * HARDWARE DEPTH-BUFFERED WEBGL 3D TOOL MESH BUILDERS
+ * (Shared Z-buffer occlusion with 3D CAD/Voxel solids, vises, clamps & chuck)
+ * ============================================================================ */
+
+function _createGlToolBuilder() {
+  const tris = [];
+  const edges = [];
+
+  const pushTri = (
+    ax, ay, az, anx, any, anz,
+    bx, by, bz, bnx, bny, bnz,
+    cx, cy, cz, cnx, cny, cnz,
+    rgb
+  ) => {
+    const r = rgb[0], g = rgb[1], b = rgb[2];
+    tris.push(
+      ax, ay, az, anx, any, anz, r, g, b,
+      bx, by, bz, bnx, bny, bnz, r, g, b,
+      cx, cy, cz, cnx, cny, cnz, r, g, b
+    );
+  };
+
+  const pushEdge = (ax, ay, az, bx, by, bz, rgb) => {
+    const r = rgb[0], g = rgb[1], b = rgb[2];
+    edges.push(ax, ay, az, r, g, b, bx, by, bz, r, g, b);
+  };
+
+  const pushFrustum = (px, py, pz, F, h0, h1, r0, r1, rgb, opts = {}) => {
+    const dh = h1 - h0;
+    if (dh <= 1e-5 || (r0 <= 1e-5 && r1 <= 1e-5)) return;
+    const segs = opts.segs || 24;
+    const cap0 = opts.cap0 !== false && r0 > 1e-4;
+    const cap1 = opts.cap1 !== false && r1 > 1e-4;
+    const edge0 = opts.edge0 !== false && r0 > 1e-4;
+    const edge1 = opts.edge1 !== false && r1 > 1e-4;
+    const edgeRgb = opts.edgeRgb || [0.10, 0.14, 0.22];
+
+    const c0x = px + h0 * F.ax, c0y = py + h0 * F.ay, c0z = pz + h0 * F.az;
+    const c1x = px + h1 * F.ax, c1y = py + h1 * F.ay, c1z = pz + h1 * F.az;
+
+    // Outward slant normal components for frustum wall (or custom spherical endpoints)
+    const dr = r1 - r0;
+    const slLen = Math.hypot(dh, dr) || 1;
+    const nRad0 = opts.nRad0 != null ? opts.nRad0 : (dh / slLen);
+    const nAx0 = opts.nAx0 != null ? opts.nAx0 : (-dr / slLen);
+    const nRad1 = opts.nRad1 != null ? opts.nRad1 : (dh / slLen);
+    const nAx1 = opts.nAx1 != null ? opts.nAx1 : (-dr / slLen);
+
+    for (let i = 0; i < segs; i++) {
+      const a0 = (i / segs) * Math.PI * 2;
+      const a1 = ((i + 1) / segs) * Math.PI * 2;
+      const ct0 = Math.cos(a0), st0 = Math.sin(a0);
+      const ct1 = Math.cos(a1), st1 = Math.sin(a1);
+
+      const d0x = F.ux * ct0 + F.vx * st0;
+      const d0y = F.uy * ct0 + F.vy * st0;
+      const d0z = F.uz * ct0 + F.vz * st0;
+      const d1x = F.ux * ct1 + F.vx * st1;
+      const d1y = F.uy * ct1 + F.vy * st1;
+      const d1z = F.uz * ct1 + F.vz * st1;
+
+      const p00x = c0x + d0x * r0, p00y = c0y + d0y * r0, p00z = c0z + d0z * r0;
+      const p10x = c0x + d1x * r0, p10y = c0y + d1y * r0, p10z = c0z + d1z * r0;
+      const p01x = c1x + d0x * r1, p01y = c1y + d0y * r1, p01z = c1z + d0z * r1;
+      const p11x = c1x + d1x * r1, p11y = c1y + d1y * r1, p11z = c1z + d1z * r1;
+
+      const n00x = d0x * nRad0 + F.ax * nAx0;
+      const n00y = d0y * nRad0 + F.ay * nAx0;
+      const n00z = d0z * nRad0 + F.az * nAx0;
+      const n10x = d1x * nRad0 + F.ax * nAx0;
+      const n10y = d1y * nRad0 + F.ay * nAx0;
+      const n10z = d1z * nRad0 + F.az * nAx0;
+      const n01x = d0x * nRad1 + F.ax * nAx1;
+      const n01y = d0y * nRad1 + F.ay * nAx1;
+      const n01z = d0z * nRad1 + F.az * nAx1;
+      const n11x = d1x * nRad1 + F.ax * nAx1;
+      const n11y = d1y * nRad1 + F.ay * nAx1;
+      const n11z = d1z * nRad1 + F.az * nAx1;
+
+      // Side triangles (CCW outward in right-handed U, V, A)
+      if (r0 > 1e-5) {
+        pushTri(
+          p00x, p00y, p00z, n00x, n00y, n00z,
+          p10x, p10y, p10z, n10x, n10y, n10z,
+          p11x, p11y, p11z, n11x, n11y, n11z,
+          rgb
+        );
+      }
+      if (r1 > 1e-5) {
+        pushTri(
+          p00x, p00y, p00z, n00x, n00y, n00z,
+          p11x, p11y, p11z, n11x, n11y, n11z,
+          p01x, p01y, p01z, n01x, n01y, n01z,
+          rgb
+        );
+      }
+
+      // Bottom cap (-A outward normal)
+      if (cap0) {
+        pushTri(
+          c0x, c0y, c0z, -F.ax, -F.ay, -F.az,
+          p10x, p10y, p10z, -F.ax, -F.ay, -F.az,
+          p00x, p00y, p00z, -F.ax, -F.ay, -F.az,
+          rgb
+        );
+      }
+      // Top cap (+A outward normal)
+      if (cap1) {
+        pushTri(
+          c1x, c1y, c1z, F.ax, F.ay, F.az,
+          p01x, p01y, p01z, F.ax, F.ay, F.az,
+          p11x, p11y, p11z, F.ax, F.ay, F.az,
+          rgb
+        );
+      }
+
+      if (edge0) pushEdge(p00x, p00y, p00z, p10x, p10y, p10z, edgeRgb);
+      if (edge1) pushEdge(p01x, p01y, p01z, p11x, p11y, p11z, edgeRgb);
+    }
+  };
+
+  const pushSphere = (cx, cy, cz, F, r, rgb, rings = 8, segs = 18) => {
+    if (r <= 1e-4) return;
+    for (let b = 0; b < rings; b++) {
+      const phi0 = -Math.PI * 0.5 + (b / rings) * Math.PI;
+      const phi1 = -Math.PI * 0.5 + ((b + 1) / rings) * Math.PI;
+      const h0 = r * Math.sin(phi0);
+      const h1 = r * Math.sin(phi1);
+      const r0 = Math.max(0, r * Math.cos(phi0));
+      const r1 = Math.max(0, r * Math.cos(phi1));
+      pushFrustum(cx, cy, cz, F, h0, h1, r0, r1, rgb, {
+        segs,
+        cap0: false,
+        cap1: false,
+        edge0: false,
+        edge1: false,
+        nRad0: Math.cos(phi0),
+        nAx0: Math.sin(phi0),
+        nRad1: Math.cos(phi1),
+        nAx1: Math.sin(phi1),
+      });
+    }
+  };
+
+  const pushHelicalFlutes = (px, py, pz, F, h0, h1, r0, r1, fluteCount, turns, edgeRgb) => {
+    const dh = h1 - h0;
+    if (dh <= 1e-3 || fluteCount <= 0) return;
+    const steps = clamp(Math.round(Math.max(10, Math.abs(turns) * 18)), 8, 28);
+    const epsR = 1.015;
+    for (let f = 0; f < fluteCount; f++) {
+      const baseAng = (f / fluteCount) * Math.PI * 2 + 0.35;
+      let prevX = 0, prevY = 0, prevZ = 0;
+      for (let s = 0; s <= steps; s++) {
+        const t = s / steps;
+        const h = h0 + dh * t;
+        const r = (r0 + (r1 - r0) * t) * epsR;
+        const ang = baseAng + t * turns * Math.PI * 2;
+        const ct = Math.cos(ang), st = Math.sin(ang);
+        const wx = px + h * F.ax + (F.ux * ct + F.vx * st) * r;
+        const wy = py + h * F.ay + (F.uy * ct + F.vy * st) * r;
+        const wz = pz + h * F.az + (F.uz * ct + F.vz * st) * r;
+        if (s > 0) pushEdge(prevX, prevY, prevZ, wx, wy, wz, edgeRgb);
+        prevX = wx; prevY = wy; prevZ = wz;
+      }
+    }
+  };
+
+  const pushThreadRings = (px, py, pz, F, h0, h1, r0, r1, nRings, edgeRgb) => {
+    const segs = 18;
+    const epsR = 1.018;
+    for (let k = 0; k < nRings; k++) {
+      const t = nRings > 1 ? k / (nRings - 1) : 0.5;
+      const h = h0 + (h1 - h0) * t;
+      const r = (r0 + (r1 - r0) * t) * epsR;
+      const cx = px + h * F.ax, cy = py + h * F.ay, cz = pz + h * F.az;
+      for (let i = 0; i < segs; i++) {
+        const a0 = (i / segs) * Math.PI * 2;
+        const a1 = ((i + 1) / segs) * Math.PI * 2;
+        const p0x = cx + (F.ux * Math.cos(a0) + F.vx * Math.sin(a0)) * r;
+        const p0y = cy + (F.uy * Math.cos(a0) + F.vy * Math.sin(a0)) * r;
+        const p0z = cz + (F.uz * Math.cos(a0) + F.vz * Math.sin(a0)) * r;
+        const p1x = cx + (F.ux * Math.cos(a1) + F.vx * Math.sin(a1)) * r;
+        const p1y = cy + (F.uy * Math.cos(a1) + F.vy * Math.sin(a1)) * r;
+        const p1z = cz + (F.uz * Math.cos(a1) + F.vz * Math.sin(a1)) * r;
+        pushEdge(p0x, p0y, p0z, p1x, p1y, p1z, edgeRgb);
+      }
+    }
+  };
+
+  // Closed 3D extruded prism from convex 2D polygon in local (S, R) extruded [-halfT, +halfT] along T
+  const pushExtrudedPrism = (origin, S, R, T, poly2d, halfT, rgb, edgeRgb) => {
+    const n = poly2d.length;
+    if (n < 3 || halfT <= 1e-5) return;
+
+    // Normalize polygon winding so (S x R) dot T determines exact outward CCW
+    let area = 0;
+    for (let i = 0; i < n; i++) {
+      const j = (i + 1) % n;
+      area += poly2d[i][0] * poly2d[j][1] - poly2d[j][0] * poly2d[i][1];
+    }
+    const cxSR = S[1] * R[2] - S[2] * R[1];
+    const cySR = S[2] * R[0] - S[0] * R[2];
+    const czSR = S[0] * R[1] - S[1] * R[0];
+    const handed = cxSR * T[0] + cySR * T[1] + czSR * T[2];
+    const flip = (area < 0) !== (handed < 0);
+    const pts = flip ? poly2d.slice().reverse() : poly2d;
+
+    const front = new Array(n); // -halfT * T
+    const back = new Array(n);  // +halfT * T
+    for (let i = 0; i < n; i++) {
+      const s = pts[i][0], r = pts[i][1];
+      const bx = origin[0] + s * S[0] + r * R[0];
+      const by = origin[1] + s * S[1] + r * R[1];
+      const bz = origin[2] + s * S[2] + r * R[2];
+      front[i] = [bx - halfT * T[0], by - halfT * T[1], bz - halfT * T[2]];
+      back[i] = [bx + halfT * T[0], by + halfT * T[1], bz + halfT * T[2]];
+    }
+
+    // Helper ensuring triangle winding matches intended outward normal
+    const pushOrientedTri = (a, b, c, nx, ny, nz) => {
+      const ux = b[0] - a[0], uy = b[1] - a[1], uz = b[2] - a[2];
+      const vx = c[0] - a[0], vy = c[1] - a[1], vz = c[2] - a[2];
+      const crx = uy * vz - uz * vy;
+      const cry = uz * vx - ux * vz;
+      const crz = ux * vy - uy * vx;
+      if (crx * nx + cry * ny + crz * nz >= 0) {
+        pushTri(a[0], a[1], a[2], nx, ny, nz, b[0], b[1], b[2], nx, ny, nz, c[0], c[1], c[2], nx, ny, nz, rgb);
+      } else {
+        pushTri(a[0], a[1], a[2], nx, ny, nz, c[0], c[1], c[2], nx, ny, nz, b[0], b[1], b[2], nx, ny, nz, rgb);
+      }
+    };
+
+    // Front cap (-T) & Back cap (+T)
+    for (let i = 1; i < n - 1; i++) {
+      pushOrientedTri(front[0], front[i], front[i + 1], -T[0], -T[1], -T[2]);
+      pushOrientedTri(back[0], back[i], back[i + 1], T[0], T[1], T[2]);
+    }
+
+    // Compute centroid to guarantee outward side normals
+    let midX = 0, midY = 0, midZ = 0;
+    for (let i = 0; i < n; i++) {
+      midX += (front[i][0] + back[i][0]) * 0.5;
+      midY += (front[i][1] + back[i][1]) * 0.5;
+      midZ += (front[i][2] + back[i][2]) * 0.5;
+    }
+    midX /= n; midY /= n; midZ /= n;
+
+    // Side quads + crisp perimeter edges
+    for (let i = 0; i < n; i++) {
+      const j = (i + 1) % n;
+      const f0 = front[i], f1 = front[j], b1 = back[j], b0 = back[i];
+      const ex = f1[0] - f0[0], ey = f1[1] - f0[1], ez = f1[2] - f0[2];
+      let nx = ey * T[2] - ez * T[1];
+      let ny = ez * T[0] - ex * T[2];
+      let nz = ex * T[1] - ey * T[0];
+      const nl = Math.hypot(nx, ny, nz) || 1;
+      nx /= nl; ny /= nl; nz /= nl;
+      const fx = (f0[0] + f1[0] + b0[0] + b1[0]) * 0.25 - midX;
+      const fy = (f0[1] + f1[1] + b0[1] + b1[1]) * 0.25 - midY;
+      const fz = (f0[2] + f1[2] + b0[2] + b1[2]) * 0.25 - midZ;
+      if (nx * fx + ny * fy + nz * fz < 0) { nx = -nx; ny = -ny; nz = -nz; }
+
+      pushOrientedTri(f0, f1, b1, nx, ny, nz);
+      pushOrientedTri(f0, b1, b0, nx, ny, nz);
+
+      if (edgeRgb) {
+        pushEdge(f0[0], f0[1], f0[2], f1[0], f1[1], f1[2], edgeRgb);
+        pushEdge(b0[0], b0[1], b0[2], b1[0], b1[1], b1[2], edgeRgb);
+        pushEdge(f0[0], f0[1], f0[2], b0[0], b0[1], b0[2], edgeRgb);
+      }
+    }
+  };
+
+  return {
+    pushTri,
+    pushEdge,
+    pushFrustum,
+    pushSphere,
+    pushHelicalFlutes,
+    pushThreadRings,
+    pushExtrudedPrism,
+    finish() {
+      const triData = new Float32Array(tris);
+      const edgeData = new Float32Array(edges);
+      return {
+        triData,
+        triCount: Math.floor(triData.length / 9),
+        edgeData,
+        edgeCount: Math.floor(edgeData.length / 6),
+      };
+    },
+  };
+}
+
+/**
+ * Build a true 3D WebGL solid + crisp edge mesh for any milling / drilling / probing tool
+ * (3-Axis Mill, 5-Axis Mill, and INTEGREX Mill-Turn) so the hardware WebGL Z-buffer
+ * pixel-accurately occludes the tool behind 3D workpieces, pockets, vises, and fixtures.
+ */
+export function buildMillingToolWebGLMesh(tipPos, axis, tInfo, activeSeg, opts = {}) {
+  const [px, py, pz] = tipPos;
+  const isDark = opts.isDark !== false;
+  const showSpindleNose = Boolean(opts.showSpindleNose);
+  const isIntegrex = Boolean(opts.isIntegrex);
+  const isCollision = Boolean(activeSeg?.collision);
+  const rawType = tInfo?.tool_type || 'flat_end_mill';
+
+  if (isIntegrex && isTurningToolType(rawType)) {
+    const isSub = Boolean(activeSeg?.work_plane && /sub/i.test(activeSeg.work_plane));
+    return buildLatheToolWebGLMesh(tipPos, tInfo, activeSeg, {
+      isDark,
+      spindleDir: isSub ? [-1, 0, 0] : [1, 0, 0],
+      radialDir: [0, 0, 1],
+      tangentialDir: [0, 1, 0],
+      toolAxis: axis,
+      showSpindleNose,
+    });
+  }
+
+  const F = buildOrthonormalFrame(axis[0], axis[1], axis[2]);
+  const kind = normalizeMillKind(rawType, activeSeg?.kind);
+  const B = _createGlToolBuilder();
+
+  const EDGE_DARK = isDark ? [0.06, 0.09, 0.16] : [0.08, 0.12, 0.20];
+  const EDGE_GOLD = [0.46, 0.22, 0.05];
+  const EDGE_HOLDER = isDark ? [0.46, 0.54, 0.66] : [0.10, 0.14, 0.22];
+  const EDGE_SPINDLE = isIntegrex ? [0.96, 0.56, 0.24] : (isDark ? [0.22, 0.72, 0.94] : [0.10, 0.14, 0.22]);
+
+  const COL_GOLD = isCollision ? [0.95, 0.24, 0.24] : [0.96, 0.66, 0.14];
+  const COL_HSS = isCollision ? [0.95, 0.24, 0.24] : [0.80, 0.85, 0.91];
+  const COL_STEEL = [0.60, 0.67, 0.75];
+  const COL_COLLET = [0.33, 0.31, 0.84];
+  const COL_GUNMETAL = [0.20, 0.26, 0.35];
+  const COL_GROOVE = [0.11, 0.16, 0.24];
+  const COL_SPINDLE = [0.16, 0.22, 0.32];
+
+  if (kind === 'touch_probe') {
+    const tipDia = clamp(tInfo?.dia_mm || 6, 3, 10);
+    const ballR = Math.max(tipDia * 0.5, 1.5);
+    const stylusR = Math.max(ballR * 0.34, 0.6);
+    const bodyR = Math.max(ballR * 2.8, 12);
+    const stylusLen = clamp((tInfo?.reach_mm || 54) * 0.58, 22, 42);
+    const bodyLen = 28;
+    const shankLen = 18;
+
+    B.pushSphere(
+      px + ballR * 0.1 * F.ax,
+      py + ballR * 0.1 * F.ay,
+      pz + ballR * 0.1 * F.az,
+      F, ballR,
+      isCollision ? [0.96, 0.22, 0.22] : [0.90, 0.16, 0.34],
+      8, 18
+    );
+    B.pushFrustum(px, py, pz, F, ballR * 0.75, stylusLen, stylusR, stylusR * 1.15, [0.86, 0.90, 0.94], { segs: 16, edgeRgb: EDGE_DARK });
+    B.pushFrustum(px, py, pz, F, stylusLen, stylusLen + 4.5, stylusR * 2.2, bodyR * 0.52, COL_STEEL, { segs: 20, edgeRgb: EDGE_DARK });
+    B.pushFrustum(px, py, pz, F, stylusLen + 4.5, stylusLen + 9.5, bodyR * 0.94, bodyR, COL_GUNMETAL, { segs: 24, edgeRgb: EDGE_HOLDER });
+    B.pushFrustum(px, py, pz, F, stylusLen + 9.5, stylusLen + 14.0, bodyR * 1.03, bodyR * 1.03, [0.86, 0.42, 0.94], { segs: 24, edgeRgb: [0.54, 0.12, 0.58] });
+    B.pushFrustum(px, py, pz, F, stylusLen + 14.0, stylusLen + bodyLen, bodyR, bodyR * 0.96, COL_GUNMETAL, { segs: 24, edgeRgb: EDGE_HOLDER });
+    B.pushFrustum(px, py, pz, F, stylusLen + bodyLen, stylusLen + bodyLen + shankLen, bodyR * 0.72, bodyR * 0.82, COL_STEEL, { segs: 22, edgeRgb: EDGE_DARK });
+    return B.finish();
+  }
+
+  // True physical dimensions so cutters physically fit inside pockets & holes without wall clipping
+  const rawDia = Math.max(0.9, tInfo?.dia_mm || (kind === 'face_mill' ? 50 : 10));
+  const fluteR = rawDia * 0.5;
+  const rawShankDia = tInfo?.shank_dia_mm || (kind === 'face_mill' ? Math.min(rawDia * 0.55, 32) : rawDia);
+  const shankR = kind === 'center_drill'
+    ? Math.max((tInfo?.shank_dia_mm || Math.max(rawDia * 2.4, rawDia + 3.0)) * 0.5, fluteR * 1.85)
+    : kind === 'face_mill'
+      ? Math.max(rawShankDia * 0.5, fluteR * 0.44)
+      : Math.max(rawShankDia * 0.5, fluteR * 0.82);
+  const rawHolderDia = tInfo?.holder_dia_mm || Math.max(30, rawDia * (kind === 'face_mill' ? 0.92 : 2.4));
+  const holderR = Math.max(rawHolderDia * 0.5, shankR * 1.42);
+
+  const defaultFluteLen = kind === 'face_mill'
+    ? clamp(rawDia * 0.44, 14, 34)
+    : kind === 'spot_drill'
+      ? clamp(rawDia * 1.8, 10, 26)
+      : kind === 'chamfer_mill'
+        ? clamp(rawDia * 1.3, 8, 22)
+        : clamp(rawDia * 2.6, 12, 38);
+  const fluteLen = Math.max(
+    kind === 'face_mill' ? 12 : Math.max(fluteR * 1.35, 6),
+    tInfo?.flute_len_mm || defaultFluteLen
+  );
+  const reach = Math.max(fluteLen + 6, tInfo?.reach_mm || (fluteLen + 14));
+  const holderLen = clamp(tInfo?.holder_len_mm || 36, 22, 48);
+  const flutes = tInfo?.flutes || (kind === 'face_mill' ? 5 : kind === 'twist_drill' ? 2 : kind === 'ball_end_mill' ? 2 : 4);
+
+  let shankStart = fluteLen;
+  let holderTopH = reach + holderLen;
+
+  if (kind === 'face_mill') {
+    const headH = clamp(tInfo?.flute_len_mm || clamp(rawDia * 0.42, 14, 30), 12, Math.max(14, reach - 6));
+    const leadH = Math.min(3.0, headH * 0.16);
+    const leadR = fluteR * 0.92;
+    B.pushFrustum(px, py, pz, F, 0, leadH, leadR, fluteR, COL_GUNMETAL, { segs: 28, cap1: false, edgeRgb: EDGE_HOLDER });
+    B.pushFrustum(px, py, pz, F, leadH, headH, fluteR, fluteR, COL_GUNMETAL, { segs: 28, cap0: false, edge0: false, edgeRgb: EDGE_HOLDER });
+
+    // 3D gold carbide inserts seated around lower periphery
+    const nIns = clamp(flutes || 5, 3, 8);
+    const insH = Math.min(headH * 0.48, Math.max(5.0, fluteR * 0.32));
+    const insHalfW = clamp(fluteR * 0.14, 1.4, 3.8);
+    const insThick = clamp(fluteR * 0.08, 0.9, 2.2);
+    for (let k = 0; k < nIns; k++) {
+      const ang = (k / nIns) * Math.PI * 2 + 0.3;
+      const ct = Math.cos(ang), st = Math.sin(ang);
+      const radDir = [F.ux * ct + F.vx * st, F.uy * ct + F.vy * st, F.uz * ct + F.vz * st];
+      const tanDir = [-F.ux * st + F.vx * ct, -F.uy * st + F.vy * ct, -F.uz * st + F.vz * ct];
+      const axDir = [F.ax, F.ay, F.az];
+      const insOrigin = [
+        px + radDir[0] * (fluteR * 0.96),
+        py + radDir[1] * (fluteR * 0.96),
+        pz + radDir[2] * (fluteR * 0.96),
+      ];
+      B.pushExtrudedPrism(
+        insOrigin,
+        axDir,
+        radDir,
+        tanDir,
+        [[0.2, -insThick], [insH, -insThick], [insH, insThick * 0.7], [0.2, insThick * 0.7]],
+        insHalfW,
+        COL_GOLD,
+        EDGE_GOLD
+      );
+    }
+
+    const arborTop = Math.max(headH + 8, reach);
+    B.pushFrustum(px, py, pz, F, headH, arborTop, shankR, shankR * 1.06, COL_STEEL, { segs: 22, edgeRgb: EDGE_DARK });
+    const hBase = arborTop;
+    holderTopH = hBase + holderLen;
+    B.pushFrustum(px, py, pz, F, hBase, hBase + 6, Math.max(shankR * 1.12, holderR * 0.72), holderR, COL_COLLET, { segs: 24, edgeRgb: EDGE_DARK });
+    B.pushFrustum(px, py, pz, F, hBase + 6, holderTopH, holderR, holderR * 1.04, COL_GUNMETAL, { segs: 24, edgeRgb: EDGE_HOLDER });
+  } else if (kind === 'twist_drill') {
+    const ang = clamp(tInfo?.angle_deg || 118, 60, 165);
+    const coneH = clamp(fluteR / Math.tan((ang * 0.5) * Math.PI / 180), fluteR * 0.25, fluteLen * 0.45);
+    B.pushFrustum(px, py, pz, F, 0, coneH, 0, fluteR, COL_HSS, { segs: 22, cap0: false, cap1: false, edge0: false, edgeRgb: EDGE_DARK });
+    B.pushFrustum(px, py, pz, F, coneH, fluteLen, fluteR, fluteR, COL_HSS, { segs: 22, cap0: false, edge0: false, edgeRgb: EDGE_DARK });
+    const turns = clamp((fluteLen - coneH) / Math.max(fluteR * 4.4, 6), 0.7, 3.2);
+    B.pushHelicalFlutes(px, py, pz, F, coneH, fluteLen, fluteR, fluteR, 2, turns, EDGE_DARK);
+  } else if (kind === 'center_drill') {
+    const pilotR = fluteR;
+    const pilotConeH = clamp(pilotR / Math.tan(59 * Math.PI / 180), 0.6, pilotR * 0.8);
+    const pilotLen = Math.max(pilotConeH + pilotR * 1.15, rawDia * 1.0);
+    const ang = clamp(tInfo?.angle_deg || 60, 45, 120);
+    const flareH = clamp((shankR - pilotR) / Math.tan((ang * 0.5) * Math.PI / 180), pilotR * 0.8, 12);
+    const bodyTop = Math.max(pilotLen + flareH + 8, fluteLen);
+    B.pushFrustum(px, py, pz, F, 0, pilotConeH, 0, pilotR, COL_HSS, { segs: 18, cap0: false, cap1: false, edge0: false, edgeRgb: EDGE_DARK });
+    B.pushFrustum(px, py, pz, F, pilotConeH, pilotLen, pilotR, pilotR, COL_HSS, { segs: 18, cap0: false, edge0: false, edgeRgb: EDGE_DARK });
+    B.pushFrustum(px, py, pz, F, pilotLen, pilotLen + flareH, pilotR, shankR, COL_GOLD, { segs: 20, cap0: false, edgeRgb: EDGE_GOLD });
+    B.pushFrustum(px, py, pz, F, pilotLen + flareH, bodyTop, shankR, shankR, COL_STEEL, { segs: 20, cap0: false, edge0: false, edgeRgb: EDGE_DARK });
+    shankStart = bodyTop;
+  } else if (kind === 'spot_drill' || kind === 'chamfer_mill') {
+    const ang = clamp(tInfo?.angle_deg || 90, 30, 150);
+    const tipR = kind === 'chamfer_mill' ? clamp(tInfo?.corner_rad_mm || 0, 0, fluteR * 0.55) : 0;
+    const coneH = clamp((fluteR - tipR) / Math.tan((ang * 0.5) * Math.PI / 180), fluteR * 0.45, fluteLen * 0.85);
+    B.pushFrustum(px, py, pz, F, 0, coneH, tipR, fluteR, COL_GOLD, { segs: 22, cap0: tipR > 1e-4, cap1: fluteLen <= coneH + 0.5, edgeRgb: EDGE_GOLD });
+    B.pushHelicalFlutes(px, py, pz, F, 0, coneH, tipR, fluteR, kind === 'spot_drill' ? 2 : clamp(flutes || 4, 2, 4), 0.06, EDGE_GOLD);
+    if (fluteLen > coneH + 0.5) {
+      B.pushFrustum(px, py, pz, F, coneH, fluteLen, fluteR, fluteR, COL_GOLD, { segs: 22, cap0: false, edge0: false, edgeRgb: EDGE_GOLD });
+      B.pushHelicalFlutes(px, py, pz, F, coneH, fluteLen, fluteR, fluteR, kind === 'spot_drill' ? 2 : clamp(flutes || 4, 2, 4), 0.25, EDGE_GOLD);
+    }
+  } else if (kind === 'ball_end_mill') {
+    const ballH = Math.min(fluteR, fluteLen * 0.6);
+    const bands = 6;
+    for (let b = 0; b < bands; b++) {
+      const a0 = (b / bands) * (Math.PI * 0.5);
+      const a1 = ((b + 1) / bands) * (Math.PI * 0.5);
+      B.pushFrustum(
+        px, py, pz, F,
+        ballH * (1 - Math.cos(a0)),
+        ballH * (1 - Math.cos(a1)),
+        fluteR * Math.sin(a0),
+        fluteR * Math.sin(a1),
+        COL_GOLD,
+        {
+          segs: 22,
+          cap0: false,
+          cap1: false,
+          edge0: false,
+          edge1: b === bands - 1,
+          edgeRgb: EDGE_GOLD,
+          nRad0: Math.sin(a0), nAx0: -Math.cos(a0),
+          nRad1: Math.sin(a1), nAx1: -Math.cos(a1),
+        }
+      );
+    }
+    if (fluteLen > ballH + 0.5) {
+      B.pushFrustum(px, py, pz, F, ballH, fluteLen, fluteR, fluteR, COL_GOLD, { segs: 22, cap0: false, edge0: false, edgeRgb: EDGE_GOLD });
+      const turns = clamp((fluteLen - ballH) / Math.max(fluteR * 5.0, 8), 0.45, 2.2);
+      B.pushHelicalFlutes(px, py, pz, F, ballH, fluteLen, fluteR, fluteR, clamp(flutes || 2, 2, 4), turns, EDGE_GOLD);
+    }
+  } else if (kind === 'bull_nose_end_mill') {
+    const cr = clamp(tInfo?.corner_rad_mm || rawDia * 0.16, fluteR * 0.14, fluteR * 0.68);
+    const flatR = fluteR - cr;
+    const bands = 4;
+    for (let b = 0; b < bands; b++) {
+      const a0 = (b / bands) * (Math.PI * 0.5);
+      const a1 = ((b + 1) / bands) * (Math.PI * 0.5);
+      B.pushFrustum(
+        px, py, pz, F,
+        cr * (1 - Math.cos(a0)),
+        cr * (1 - Math.cos(a1)),
+        flatR + cr * Math.sin(a0),
+        flatR + cr * Math.sin(a1),
+        COL_GOLD,
+        {
+          segs: 22,
+          cap0: b === 0 && flatR > 1e-4,
+          cap1: false,
+          edge0: b === 0,
+          edge1: b === bands - 1,
+          edgeRgb: EDGE_GOLD,
+          nRad0: Math.sin(a0), nAx0: -Math.cos(a0),
+          nRad1: Math.sin(a1), nAx1: -Math.cos(a1),
+        }
+      );
+    }
+    if (fluteLen > cr + 0.5) {
+      B.pushFrustum(px, py, pz, F, cr, fluteLen, fluteR, fluteR, COL_GOLD, { segs: 22, cap0: false, edge0: false, edgeRgb: EDGE_GOLD });
+      const turns = clamp((fluteLen - cr) / Math.max(fluteR * 4.8, 8), 0.45, 2.2);
+      B.pushHelicalFlutes(px, py, pz, F, cr, fluteLen, fluteR, fluteR, clamp(flutes || 4, 2, 5), turns, EDGE_GOLD);
+    }
+  } else if (kind === 'tap') {
+    const leadH = clamp(fluteR * 1.1, 2.0, fluteLen * 0.3);
+    B.pushFrustum(px, py, pz, F, 0, leadH, fluteR * 0.68, fluteR, COL_HSS, { segs: 20, cap1: false, edgeRgb: EDGE_DARK });
+    B.pushFrustum(px, py, pz, F, leadH, fluteLen, fluteR, fluteR, COL_HSS, { segs: 20, cap0: false, edge0: false, edgeRgb: EDGE_DARK });
+    const nRings = clamp(Math.round((fluteLen - leadH) / Math.max(1.4, rawDia * 0.22)), 5, 13);
+    B.pushThreadRings(px, py, pz, F, 0.3, leadH, fluteR * 0.72, fluteR, 3, EDGE_DARK);
+    B.pushThreadRings(px, py, pz, F, leadH, fluteLen, fluteR, fluteR, nRings, EDGE_DARK);
+  } else if (kind === 'thread_mill') {
+    const headH = clamp(Math.min(fluteLen * 0.55, rawDia * 1.45), 4.5, 18);
+    const neckR = fluteR * 0.6;
+    B.pushFrustum(px, py, pz, F, 0, headH, fluteR, fluteR, COL_GOLD, { segs: 20, edgeRgb: EDGE_GOLD });
+    B.pushThreadRings(px, py, pz, F, 0.5, headH - 0.4, fluteR, fluteR, clamp(Math.round(headH / 1.8), 4, 9), EDGE_GOLD);
+    if (fluteLen > headH + 0.5) {
+      B.pushFrustum(px, py, pz, F, headH, fluteLen, neckR, neckR, COL_STEEL, { segs: 18, edgeRgb: EDGE_DARK });
+    }
+  } else if (kind === 'reamer') {
+    const leadH = Math.min(2.2, fluteR * 0.38);
+    B.pushFrustum(px, py, pz, F, 0, leadH, fluteR * 0.85, fluteR, COL_HSS, { segs: 22, cap1: false, edgeRgb: EDGE_DARK });
+    B.pushFrustum(px, py, pz, F, leadH, fluteLen, fluteR, fluteR, COL_HSS, { segs: 22, cap0: false, edge0: false, edgeRgb: EDGE_DARK });
+    B.pushHelicalFlutes(px, py, pz, F, leadH, fluteLen, fluteR, fluteR, 5, 0.02, EDGE_DARK);
+  } else if (kind === 'boring_bar') {
+    const barR = Math.max(fluteR * 0.62, 1.5);
+    const barLen = Math.max(fluteLen, 14);
+    B.pushFrustum(px, py, pz, F, 1.5, barLen, barR, barR * 1.08, COL_STEEL, { segs: 20, edgeRgb: EDGE_DARK });
+    // Protruding single-point carbide radial tip
+    B.pushExtrudedPrism(
+      [px, py, pz],
+      [F.ax, F.ay, F.az],
+      [F.ux, F.uy, F.uz],
+      [F.vx, F.vy, F.vz],
+      [[0, fluteR * 1.04], [4.5, barR * 0.8], [2.2, barR * 0.45]],
+      Math.max(0.8, barR * 0.28),
+      COL_GOLD,
+      EDGE_GOLD
+    );
+  } else {
+    // Default: flat_end_mill
+    B.pushFrustum(px, py, pz, F, 0, fluteLen, fluteR, fluteR, COL_GOLD, { segs: 24, edgeRgb: EDGE_GOLD });
+    const turns = clamp(fluteLen / Math.max(fluteR * 4.8, 8), 0.55, 2.4);
+    B.pushHelicalFlutes(px, py, pz, F, 0, fluteLen, fluteR, fluteR, clamp(flutes || 4, 2, 5), turns, EDGE_GOLD);
+  }
+
+  // Shared Shank + ER Collet Nut + Stepped BT/CAT/HSK Tool Holder
+  if (kind !== 'face_mill') {
+    const effReach = Math.max(shankStart + 2, reach);
+    if (effReach > shankStart + 0.5) {
+      B.pushFrustum(px, py, pz, F, shankStart, effReach, shankR, shankR, COL_STEEL, { segs: 22, edgeRgb: EDGE_DARK });
+    }
+    const colletH = clamp(holderLen * 0.24, 6.5, 11);
+    const colletEnd = effReach + colletH;
+    B.pushFrustum(px, py, pz, F, effReach, colletEnd, Math.max(shankR * 1.24, holderR * 0.52), holderR * 0.86, COL_COLLET, { segs: 22, edgeRgb: EDGE_DARK });
+    const vGroove0 = effReach + holderLen * 0.66;
+    const vGroove1 = effReach + holderLen * 0.78;
+    holderTopH = effReach + holderLen;
+    B.pushFrustum(px, py, pz, F, colletEnd, vGroove0, holderR, holderR * 1.02, COL_GUNMETAL, { segs: 24, edgeRgb: EDGE_HOLDER });
+    B.pushFrustum(px, py, pz, F, vGroove0, vGroove1, holderR * 0.88, holderR * 0.88, COL_GROOVE, { segs: 24, edgeRgb: EDGE_HOLDER });
+    B.pushFrustum(px, py, pz, F, vGroove1, holderTopH, holderR * 1.06, holderR * 1.06, COL_GUNMETAL, { segs: 24, edgeRgb: EDGE_HOLDER });
+  }
+
+  // Optional Machine Spindle Nose / INTEGREX B-Axis Swivel Head housing above holder
+  if (showSpindleNose) {
+    const spH = isIntegrex ? 24 : 18;
+    B.pushFrustum(px, py, pz, F, holderTopH, holderTopH + spH, holderR * 1.44, holderR * (isIntegrex ? 1.68 : 1.54), COL_SPINDLE, {
+      segs: 26,
+      edgeRgb: EDGE_SPINDLE,
+    });
+  }
+
+  return B.finish();
+}
+
+/**
+ * Build a true 3D WebGL solid + crisp edge mesh for a Lathe 3D Cutaway or INTEGREX turning tool
+ * so the hardware WebGL Z-buffer pixel-accurately occludes the tool behind the turned part, bore wall, or chuck.
+ */
+export function buildLatheToolWebGLMesh(tipPos3D, tInfo, activeSeg, opts = {}) {
+  const isDark = opts.isDark !== false;
+  const S = opts.spindleDir || [1, 0, 0];
+  const R = opts.radialDir || [0, 0, 1];
+  const T = opts.tangentialDir || [0, 1, 0];
+  const showSpindleNose = Boolean(opts.showSpindleNose);
+  const isCollision = Boolean(activeSeg?.collision);
+  const kind = normalizeLatheKind(tInfo?.tool_type);
+
+  if (
+    kind === 'twist_drill' ||
+    kind === 'center_drill' ||
+    kind === 'spot_drill' ||
+    kind === 'tap' ||
+    kind === 'reamer'
+  ) {
+    return buildMillingToolWebGLMesh(tipPos3D, S, tInfo, activeSeg, {
+      isDark,
+      showSpindleNose: false,
+      isIntegrex: false,
+    });
+  }
+
+  const B = _createGlToolBuilder();
+  const unitMm = 1.0;
+  const COL_HOLDER = [0.22, 0.28, 0.37];
+  const COL_STEEL = [0.62, 0.69, 0.78];
+  const COL_GOLD = isCollision ? [0.95, 0.24, 0.24] : [0.96, 0.68, 0.15];
+  const EDGE_HOLDER = isDark ? [0.48, 0.56, 0.68] : [0.10, 0.14, 0.22];
+  const EDGE_GOLD = [0.46, 0.22, 0.05];
+
+  const pushBHeadCollar = (hStart, rad) => {
+    if (!showSpindleNose) return;
+    const Fhead = buildOrthonormalFrame(R[0], R[1], R[2]);
+    B.pushFrustum(tipPos3D[0], tipPos3D[1], tipPos3D[2], Fhead, hStart, hStart + 20, rad * 1.25, rad * 1.48, [0.16, 0.22, 0.32], {
+      segs: 24,
+      edgeRgb: [0.96, 0.56, 0.24],
+    });
+  };
+
+  if (kind === 'id_bore' || kind === 'id_groove' || kind === 'id_thread') {
+    const barR = clamp(3.4 * unitMm, 2.4, 5.8);
+    const barLen = clamp(tInfo?.reach_mm || 44, 28, 64);
+    const dropR = barR + 1.8 * unitMm;
+    const barOrigin = [
+      tipPos3D[0] + 1.5 * unitMm * S[0] - dropR * R[0],
+      tipPos3D[1] + 1.5 * unitMm * S[1] - dropR * R[1],
+      tipPos3D[2] + 1.5 * unitMm * S[2] - dropR * R[2],
+    ];
+    const F = buildOrthonormalFrame(S[0], S[1], S[2]);
+    B.pushFrustum(barOrigin[0], barOrigin[1], barOrigin[2], F, 0, barLen, barR, barR, COL_STEEL, { segs: 20, edgeRgb: EDGE_HOLDER });
+    B.pushFrustum(barOrigin[0], barOrigin[1], barOrigin[2], F, barLen, barLen + 14, barR * 1.45, barR * 1.5, COL_HOLDER, { segs: 20, edgeRgb: EDGE_HOLDER });
+
+    const halfT = clamp(1.4 * unitMm, 1.1, 2.6);
+    if (kind === 'id_groove') {
+      const w = Math.max(tInfo?.width_mm || 3.0, 2.2);
+      const h = dropR + barR * 0.4;
+      B.pushExtrudedPrism(tipPos3D, S, R, T, [[0, 0], [w, 0], [w + 0.6, -h], [-0.2, -h]], halfT, COL_GOLD, EDGE_GOLD);
+    } else if (kind === 'id_thread') {
+      const ang = clamp(tInfo?.angle_deg || 60, 29, 75);
+      const h = dropR + barR * 0.35;
+      const hb = h * Math.tan((ang * 0.5) * Math.PI / 180);
+      B.pushExtrudedPrism(tipPos3D, S, R, T, [[0, 0], [hb, -h], [-hb, -h]], halfT, COL_GOLD, EDGE_GOLD);
+    } else {
+      const h = dropR + barR * 0.4;
+      B.pushExtrudedPrism(tipPos3D, S, R, T, [[0, 0], [6.5, -1.8], [5.0, -h], [0.4, -h * 0.72]], halfT, COL_GOLD, EDGE_GOLD);
+    }
+  } else if (kind === 'od_groove' || kind === 'part_off') {
+    const isPartOff = kind === 'part_off';
+    const w = Math.max(tInfo?.width_mm || 3.0, 2.2);
+    const tipH = clamp(Math.max(4.5, w * 1.5), 4.5, 9.5);
+    const bladeH = isPartOff ? 26 : 14;
+    const blkH = 18;
+    const bladeT = clamp(w * 0.42, 1.3, 3.2);
+    const blkT = clamp(Math.max(bladeT * 2.2, 4.5), 4.2, 8.5);
+
+    B.pushExtrudedPrism(tipPos3D, S, R, T, [
+      [-1.5, tipH + bladeH - 2], [w + 8, tipH + bladeH - 2], [w + 8, tipH + bladeH + blkH], [-1.5, tipH + bladeH + blkH],
+    ], blkT, COL_HOLDER, EDGE_HOLDER);
+    B.pushExtrudedPrism(tipPos3D, S, R, T, [
+      [0.2, tipH - 0.5], [w - 0.2, tipH - 0.5], [w - 0.2, tipH + bladeH], [0.2, tipH + bladeH],
+    ], bladeT, COL_HOLDER, EDGE_HOLDER);
+    B.pushExtrudedPrism(tipPos3D, S, R, T, [
+      [0, 0], [w, 0], [w - 0.2, tipH], [0.2, tipH],
+    ], bladeT * 1.08, COL_GOLD, EDGE_GOLD);
+    pushBHeadCollar(tipH + bladeH + blkH, Math.max(blkT * 1.35, 9));
+  } else if (kind === 'od_thread') {
+    const ang = clamp(tInfo?.angle_deg || 60, 29, 75);
+    const insH = 7.5;
+    const hb = insH * Math.tan((ang * 0.5) * Math.PI / 180);
+    const insT = 1.8;
+    const shT = 4.8;
+    const shH = 26;
+    B.pushExtrudedPrism(tipPos3D, S, R, T, [
+      [-hb - 0.6, insH - 1.2], [hb + 2.4, insH - 1.2], [hb + 2.4, insH + shH], [-hb - 0.6, insH + shH],
+    ], shT, COL_HOLDER, EDGE_HOLDER);
+    B.pushExtrudedPrism(tipPos3D, S, R, T, [[0, 0], [-hb, insH], [hb, insH]], insT, COL_GOLD, EDGE_GOLD);
+    pushBHeadCollar(insH + shH, Math.max(shT * 1.4, 9));
+  } else {
+    const noseMm = tInfo?.corner_rad_mm || 0.6;
+    const isFinish = noseMm <= 0.45 || /finish|vnmg|dnmg/i.test(tInfo?.name || '');
+    const insH = isFinish ? 8.2 : 7.4;
+    const lS = isFinish ? -1.8 : -3.4;
+    const rS = isFinish ? 4.4 : 5.8;
+    const insT = 2.0;
+    const shT = 5.0;
+    const shH = 26;
+    B.pushExtrudedPrism(tipPos3D, S, R, T, [
+      [lS - 1.2, insH * 0.65], [rS + 4.8, insH * 0.55], [rS + 4.8, insH + shH], [lS - 1.2, insH + shH],
+    ], shT, COL_HOLDER, EDGE_HOLDER);
+    B.pushExtrudedPrism(tipPos3D, S, R, T, [
+      [0, 0], [lS, insH * 0.66], [(lS + rS) * 0.45, insH * 1.22], [rS, insH * 0.52],
+    ], insT, COL_GOLD, EDGE_GOLD);
+    pushBHeadCollar(insH + shH, Math.max(shT * 1.4, 9));
+  }
+
+  return B.finish();
 }

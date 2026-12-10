@@ -13,17 +13,19 @@ import {
   buildLathe3DCutawayMesh,
   buildLathe3DTailstockMesh,
   evalLatheThreadGrooveFactor,
-} from './clearnc-cad.js?v=0.22.1';
+} from './clearnc-cad.js?v=0.22.2';
 import {
   decodeStepCadMesh,
   computeStepDeviationAnalysis,
-} from './clearnc-step-preview.js?v=0.22.1';
+} from './clearnc-step-preview.js?v=0.22.2';
 import {
   drawMillingTool3D,
   drawLatheTool2D,
   drawLatheTool3D,
-} from './clearnc-tools-viz.js?v=0.22.1';
-import { MeasureController } from './clearnc-measure.js?v=0.22.1';
+  buildMillingToolWebGLMesh,
+  buildLatheToolWebGLMesh,
+} from './clearnc-tools-viz.js?v=0.22.2';
+import { MeasureController } from './clearnc-measure.js?v=0.22.2';
 
 function clamp(v, lo, hi) {
   return Math.max(lo, Math.min(hi, v));
@@ -2289,6 +2291,7 @@ const VIZ_MOBILE_CSS = `
   -webkit-appearance: none;
   appearance: none;
   background: transparent;
+  touch-action: pan-x;
 }
 .viz-root[data-mobile="true"] .viz-scrubber::-webkit-slider-runnable-track {
   height: 6px;
@@ -2478,6 +2481,12 @@ export class ClearNCVisualizer {
     this._glOverlayVertexCount = 0;
     this._glOverlayEdgeCount = 0;
     this._glOverlayKey = '';
+    this._glToolVbo = null;
+    this._glToolEdgeVbo = null;
+    this._glToolVertexCount = 0;
+    this._glToolEdgeCount = 0;
+    this._glToolKey = '';
+    this._partialCarveBuf = null;
 
     this._buildDom();
     this._measure = new MeasureController(this);
@@ -2518,6 +2527,7 @@ export class ClearNCVisualizer {
           <div class="viz-topbar-group">
             <select class="viz-select" data-el="render-mode" aria-label="3-Axis Render Mode" title="CAD B-Rep Solid or Voxel Height-Map">
               <option value="cad" selected>CAD Solid</option>
+              <option value="voxel_standard">Voxel: Standard</option>
               <option value="voxel_high">Voxel: High</option>
               <option value="voxel_ultra">Voxel: Ultra</option>
             </select>
@@ -2808,6 +2818,8 @@ export class ClearNCVisualizer {
       this._glBaseEdgeVbo = gl.createBuffer();
       this._glOverlayVbo = gl.createBuffer();
       this._glOverlayEdgeVbo = gl.createBuffer();
+      this._glToolVbo = gl.createBuffer();
+      this._glToolEdgeVbo = gl.createBuffer();
       this._glLoc = {
         aPos: gl.getAttribLocation(prog, 'aPos'),
         aNorm: gl.getAttribLocation(prog, 'aNorm'),
@@ -2949,6 +2961,9 @@ export class ClearNCVisualizer {
       } else if (mode === 'voxel_high' && this.resolution !== 'high') {
         this.resolution = 'high';
         this.onResolutionChange('high');
+      } else if (mode === 'voxel_standard' && this.resolution !== 'standard' && this.resolution !== 'fast') {
+        this.resolution = 'standard';
+        this.onResolutionChange('standard');
       } else {
         this._updateChrome();
         this.render();
@@ -3750,6 +3765,7 @@ export class ClearNCVisualizer {
     this._glMeshKey = '';
     this._glFixtureKey = '';
     this._glBaseKey = '';
+    this._glToolKey = '';
     this._syncProfilesChrome();
     this.render();
   }
@@ -4063,6 +4079,7 @@ export class ClearNCVisualizer {
     this._glMeshKey = '';
     this._glFixtureKey = '';
     this._glBaseKey = '';
+    this._glToolKey = '';
     this.focusedCollision = null;
     if (!preservePosition) {
       this._confirmedCheckpoints.clear();
@@ -4242,6 +4259,7 @@ export class ClearNCVisualizer {
     this._glMeshKey = '';
     this._glFixtureKey = '';
     this._glBaseKey = '';
+    this._glToolKey = '';
     this._confirmedCheckpoints.clear();
     this._activeCheckpointSegIdx = -1;
     this._dismissedCheckpointSegIdx = -1;
@@ -5161,7 +5179,7 @@ export class ClearNCVisualizer {
     if (!isLathe && !isMill5 && setup?.mill) {
       const hasCad = Boolean(setup.mill.cad);
       const effMode = (this.renderMode === 'cad' && !hasCad)
-        ? (this.resolution === 'ultra' ? 'voxel_ultra' : 'voxel_high')
+        ? (this.resolution === 'ultra' ? 'voxel_ultra' : this.resolution === 'standard' || this.resolution === 'fast' ? 'voxel_standard' : 'voxel_high')
         : this.renderMode;
       this.renderModeEl.value = effMode;
     }
@@ -7776,28 +7794,9 @@ export class ClearNCVisualizer {
     return cached;
   }
 
-  _getMillHeightsAt(setup, segCount) {
-    const M = setup.mill;
-    const decoded = this._getDecodedMillGrids(M);
-    const segs = setup.segments || [];
-    if (segCount <= 0) return decoded.initial;
-    if (segCount >= segs.length) return decoded.final;
-
-    const cacheKey = `mill:${this.simSource}:${this.setupIdx}:${M.nx}x${M.ny}:${segCount}`;
-    if (this._carveCacheKey === cacheKey && this._carveCacheData) {
-      return this._carveCacheData;
-    }
-
-    let baseIdx = 0;
-    let heights = new Float32Array(decoded.initial);
-    for (const snap of decoded.snapshots) {
-      if (snap.after_segment <= segCount && snap.after_segment > baseIdx && snap.heights) {
-        baseIdx = snap.after_segment;
-        heights = new Float32Array(snap.heights);
-      }
-    }
-
-    // Progressively sweep cutting segments from baseIdx up to segCount with tool-tip profile
+  _carveMillSegmentIntoHeights(heights, M, decoded, setup, s, tEnd = 1) {
+    if (!s || s.kind === 'rapid' || s.kind === 'pause' || s.kind === 'tailstock_engage' || s.kind === 'tailstock_retract' || s.op_kind === 'thread' || s.kind === 'thread') return;
+    if (tEnd <= 1e-4) return;
     const [xMin, yMin, zMin] = M.stock_min;
     const [xMax, yMax] = M.stock_max;
     const bot = decoded.bottom;
@@ -7807,79 +7806,151 @@ export class ClearNCVisualizer {
     const dx = (xMax - xMin) / nx;
     const dy = (yMax - yMin) / ny;
 
-    for (let i = baseIdx; i < Math.min(segCount, segs.length); i++) {
-      const s = segs[i];
-      if (s.kind === 'rapid' || s.kind === 'pause' || s.kind === 'tailstock_engage' || s.kind === 'tailstock_retract' || s.op_kind === 'thread' || s.kind === 'thread') continue;
-      const tInfo = setup.tools?.[s.tool_name];
-      const dia = tInfo?.dia_mm || 8;
-      const tType = tInfo?.tool_type || 'flat_end_mill';
-      const r = dia * 0.5;
-      const r2 = r * r;
-      const [sx0, sy0, sz0] = s.from;
-      const [sx1, sy1, sz1] = s.to;
-      const carveChord = (x0, y0, z0, x1, y1, z1) => {
-        const cutZ = Math.min(z0, z1);
-        const ix0 = clamp(Math.floor((Math.min(x0, x1) - r - xMin) / dx), 0, nx - 1);
-        const ix1 = clamp(Math.ceil((Math.max(x0, x1) + r - xMin) / dx), 0, nx - 1);
-        const iy0 = clamp(Math.floor((Math.min(y0, y1) - r - yMin) / dy), 0, ny - 1);
-        const iy1 = clamp(Math.ceil((Math.max(y0, y1) + r - yMin) / dy), 0, ny - 1);
-        const vx = x1 - x0;
-        const vy = y1 - y0;
-        const len2 = vx * vx + vy * vy;
+    const tInfo = setup.tools?.[s.tool_name];
+    const dia = tInfo?.dia_mm || 8;
+    const tType = tInfo?.tool_type || 'flat_end_mill';
+    const r = dia * 0.5;
+    const r2 = r * r;
+    const [sx0, sy0, sz0] = s.from;
+    const endPt = tEnd >= 0.999 ? s.to : evalMillSegmentPoint(s, tEnd);
+    const [sx1, sy1, sz1] = endPt;
 
-        for (let iy = iy0; iy <= iy1; iy++) {
-          const cy = yMin + (iy + 0.5) * dy;
-          const rowOff = iy * nx;
-          for (let ix = ix0; ix <= ix1; ix++) {
-            const cx = xMin + (ix + 0.5) * dx;
-            let t = 0;
-            if (len2 > 1e-8) t = clamp(((cx - x0) * vx + (cy - y0) * vy) / len2, 0, 1);
-            const px = x0 + t * vx;
-            const py = y0 + t * vy;
-            const d2 = (cx - px) * (cx - px) + (cy - py) * (cy - py);
-            if (d2 <= r2) {
-              const baseZ = len2 > 1e-8 ? lerp(z0, z1, t) : cutZ;
-              let zOff = 0;
-              if (tType === 'chamfer_mill' || tType === 'spot_drill' || tType === 'countersink') {
-                zOff = Math.sqrt(d2); // 90 deg cone = 45 deg bevel
-              } else if (tType === 'twist_drill') {
-                zOff = Math.sqrt(d2) * 0.6009; // 118 deg drill point
-              } else if (tType === 'ball_end_mill') {
-                zOff = r - Math.sqrt(Math.max(0, r2 - d2));
-              }
-              const zAt = baseZ + zOff;
-              const idx = rowOff + ix;
-              if (zAt < heights[idx]) heights[idx] = zAt;
-              // Op 2 dual-surface carryover breakthrough: once top carving meets carried-over underside, drop cell to void!
-              if (bot && heights[idx] <= bot[idx] + 0.04) {
-                heights[idx] = zMin;
-              }
-              // Op 2 flipped carryover breakthrough: once Op 2 carving crosses Op 1 cavity ceiling, drop cell to void!
-              if (bt && bt[idx] > zMin + 0.01 && heights[idx] <= bt[idx] + 0.05) {
-                heights[idx] = zMin;
-              }
+    const carveChord = (x0, y0, z0, x1, y1, z1) => {
+      const cutZ = Math.min(z0, z1);
+      const ix0 = clamp(Math.floor((Math.min(x0, x1) - r - xMin) / dx), 0, nx - 1);
+      const ix1 = clamp(Math.ceil((Math.max(x0, x1) + r - xMin) / dx), 0, nx - 1);
+      const iy0 = clamp(Math.floor((Math.min(y0, y1) - r - yMin) / dy), 0, ny - 1);
+      const iy1 = clamp(Math.ceil((Math.max(y0, y1) + r - yMin) / dy), 0, ny - 1);
+      const vx = x1 - x0;
+      const vy = y1 - y0;
+      const len2 = vx * vx + vy * vy;
+
+      for (let iy = iy0; iy <= iy1; iy++) {
+        const cy = yMin + (iy + 0.5) * dy;
+        const rowOff = iy * nx;
+        for (let ix = ix0; ix <= ix1; ix++) {
+          const cx = xMin + (ix + 0.5) * dx;
+          let t = 0;
+          if (len2 > 1e-8) t = clamp(((cx - x0) * vx + (cy - y0) * vy) / len2, 0, 1);
+          const px = x0 + t * vx;
+          const py = y0 + t * vy;
+          const d2 = (cx - px) * (cx - px) + (cy - py) * (cy - py);
+          if (d2 <= r2) {
+            const baseZ = len2 > 1e-8 ? lerp(z0, z1, t) : cutZ;
+            let zOff = 0;
+            if (tType === 'chamfer_mill' || tType === 'spot_drill' || tType === 'countersink') {
+              zOff = Math.sqrt(d2); // 90 deg cone = 45 deg bevel
+            } else if (tType === 'twist_drill') {
+              zOff = Math.sqrt(d2) * 0.6009; // 118 deg drill point
+            } else if (tType === 'ball_end_mill') {
+              zOff = r - Math.sqrt(Math.max(0, r2 - d2));
+            }
+            const zAt = baseZ + zOff;
+            const idx = rowOff + ix;
+            if (zAt < heights[idx]) heights[idx] = zAt;
+            // Op 2 dual-surface carryover breakthrough: once top carving meets carried-over underside, drop cell to void!
+            if (bot && heights[idx] <= bot[idx] + 0.04) {
+              heights[idx] = zMin;
+            }
+            // Op 2 flipped carryover breakthrough: once Op 2 carving crosses Op 1 cavity ceiling, drop cell to void!
+            if (bt && bt[idx] > zMin + 0.01 && heights[idx] <= bt[idx] + 0.05) {
+              heights[idx] = zMin;
             }
           }
         }
-      };
+      }
+    };
 
-      const hasArc = Array.isArray(s.arc_center) && typeof s.arc_sweep_rad === 'number' && Math.abs(s.arc_sweep_rad) > 1e-6;
-      if (hasArc) {
-        const steps = Math.max(4, Math.min(24, Math.ceil(Math.abs(s.arc_sweep_rad) / (Math.PI / 16))));
-        let prev = [sx0, sy0, sz0];
-        for (let k = 1; k <= steps; k++) {
-          const cur = k === steps ? [sx1, sy1, sz1] : evalMillSegmentPoint(s, k / steps);
-          carveChord(prev[0], prev[1], prev[2], cur[0], cur[1], cur[2]);
-          prev = cur;
-        }
+    const hasArc = Array.isArray(s.arc_center) && typeof s.arc_sweep_rad === 'number' && Math.abs(s.arc_sweep_rad) > 1e-6;
+    if (hasArc) {
+      const steps = Math.max(4, Math.min(24, Math.ceil((Math.abs(s.arc_sweep_rad) * tEnd) / (Math.PI / 16))));
+      let prev = [sx0, sy0, sz0];
+      for (let k = 1; k <= steps; k++) {
+        const tk = (k / steps) * tEnd;
+        const cur = k === steps ? endPt : evalMillSegmentPoint(s, tk);
+        carveChord(prev[0], prev[1], prev[2], cur[0], cur[1], cur[2]);
+        prev = cur;
+      }
+    } else {
+      carveChord(sx0, sy0, sz0, sx1, sy1, sz1);
+    }
+  }
+
+  _getMillHeightsAt(setup, segCount, frac = 0) {
+    const M = setup.mill;
+    const decoded = this._getDecodedMillGrids(M);
+    const segs = setup.segments || [];
+    if (segCount >= segs.length) return decoded.final;
+
+    let baseHeights = null;
+    if (segCount <= 0) {
+      baseHeights = decoded.initial;
+    } else {
+      const cacheKey = `mill:${this.simSource}:${this.setupIdx}:${M.nx}x${M.ny}:${segCount}`;
+      if (this._carveCacheKey === cacheKey && this._carveCacheData) {
+        baseHeights = this._carveCacheData;
       } else {
-        carveChord(sx0, sy0, sz0, sx1, sy1, sz1);
+        let baseIdx = 0;
+        const heights = new Float32Array(decoded.initial);
+        for (const snap of decoded.snapshots) {
+          if (snap.after_segment <= segCount && snap.after_segment > baseIdx && snap.heights) {
+            baseIdx = snap.after_segment;
+            heights.set(snap.heights);
+          }
+        }
+        // Progressively sweep cutting segments from baseIdx up to segCount with tool-tip profile
+        for (let i = baseIdx; i < Math.min(segCount, segs.length); i++) {
+          this._carveMillSegmentIntoHeights(heights, M, decoded, setup, segs[i], 1);
+        }
+        this._carveCacheKey = cacheKey;
+        this._carveCacheData = heights;
+        baseHeights = heights;
       }
     }
 
-    this._carveCacheKey = cacheKey;
-    this._carveCacheData = heights;
-    return heights;
+    // Immediate sub-segment carving for the active cutting move so chip removal tracks the tool tip live!
+    if (frac > 0.02 && segCount >= 0 && segCount < segs.length) {
+      const curSeg = segs[segCount];
+      if (curSeg && curSeg.kind !== 'rapid' && curSeg.kind !== 'pause' && curSeg.kind !== 'tailstock_engage' && curSeg.kind !== 'tailstock_retract' && curSeg.op_kind !== 'thread' && curSeg.kind !== 'thread') {
+        if (!this._partialCarveBuf || this._partialCarveBuf.length !== baseHeights.length) {
+          this._partialCarveBuf = new Float32Array(baseHeights.length);
+        }
+        this._partialCarveBuf.set(baseHeights);
+        this._carveMillSegmentIntoHeights(this._partialCarveBuf, M, decoded, setup, curSeg, clamp(frac, 0, 1));
+        return this._partialCarveBuf;
+      }
+    }
+
+    return baseHeights;
+  }
+
+  _uploadGlToolMesh(toolKey, buildFn) {
+    const gl = this.gl;
+    if (!gl || !this._glToolVbo || !this._glToolEdgeVbo) {
+      return { triVbo: null, triCount: 0, edgeVbo: null, edgeCount: 0 };
+    }
+    if (!toolKey || !buildFn) {
+      this._glToolKey = '';
+      this._glToolVertexCount = 0;
+      this._glToolEdgeCount = 0;
+      return { triVbo: null, triCount: 0, edgeVbo: null, edgeCount: 0 };
+    }
+    if (this._glToolKey !== toolKey) {
+      const built = buildFn();
+      gl.bindBuffer(gl.ARRAY_BUFFER, this._glToolVbo);
+      gl.bufferData(gl.ARRAY_BUFFER, built ? built.triData : new Float32Array(0), gl.DYNAMIC_DRAW);
+      this._glToolVertexCount = built ? built.triCount : 0;
+      gl.bindBuffer(gl.ARRAY_BUFFER, this._glToolEdgeVbo);
+      gl.bufferData(gl.ARRAY_BUFFER, built ? built.edgeData : new Float32Array(0), gl.DYNAMIC_DRAW);
+      this._glToolEdgeCount = built ? built.edgeCount : 0;
+      this._glToolKey = toolKey;
+    }
+    return {
+      triVbo: this._glToolVertexCount > 0 ? this._glToolVbo : null,
+      triCount: this._glToolVertexCount,
+      edgeVbo: this._glToolEdgeCount > 0 ? this._glToolEdgeVbo : null,
+      edgeCount: this._glToolEdgeCount,
+    };
   }
 
   /* ===== SHARED WEBGL SOLID + CRISP CAD EDGES PASS ===== */
@@ -7890,13 +7961,18 @@ export class ClearNCVisualizer {
     fxTriVbo, fxTriCount, fxEdgeVbo, fxEdgeCount,
     baseTriVbo = null, baseTriCount = 0, baseEdgeVbo = null, baseEdgeCount = 0,
     overlayTriVbo = null, overlayTriCount = 0, overlayEdgeVbo = null, overlayEdgeCount = 0,
-    overlayAlpha = 0.24
+    overlayAlpha = 0.24,
+    tool = null
   ) {
     const gl = this.gl;
     if (!gl) return;
     const { cx, cy, cz, cosY, sinY, cosP, sinP, W, H, centerX, centerY, scale, span } = cam;
     const partRot = cam.partRot || IDENTITY_MAT3;
     const partPivot = cam.partPivot || [0, 0, 0];
+    const toolTriVbo = tool?.triVbo || null;
+    const toolTriCount = tool?.triCount || 0;
+    const toolEdgeVbo = tool?.edgeVbo || null;
+    const toolEdgeCount = tool?.edgeCount || 0;
 
     gl.enable(gl.DEPTH_TEST);
     gl.depthFunc(gl.LEQUAL);
@@ -7948,12 +8024,24 @@ export class ClearNCVisualizer {
       gl.drawArrays(gl.TRIANGLES, 0, baseTriCount);
     }
 
+    // Hardware Z-buffered 3D cutting tool / holder / probe (in machine/world coordinates: uPartRot = Identity)
+    if (toolTriVbo && toolTriCount > 0) {
+      gl.uniformMatrix3fv(this._glLoc.uPartRot, false, IDENTITY_MAT3);
+      gl.uniform3f(this._glLoc.uPartPivot, 0, 0, 0);
+      gl.bindBuffer(gl.ARRAY_BUFFER, toolTriVbo);
+      gl.vertexAttribPointer(this._glLoc.aPos, 3, gl.FLOAT, false, triStride, 0);
+      gl.vertexAttribPointer(this._glLoc.aNorm, 3, gl.FLOAT, false, triStride, 3 * 4);
+      gl.vertexAttribPointer(this._glLoc.aColor, 3, gl.FLOAT, false, triStride, 6 * 4);
+      gl.drawArrays(gl.TRIANGLES, 0, toolTriCount);
+    }
+
     gl.disable(gl.POLYGON_OFFSET_FILL);
 
-    // Crisp Dark CAD B-Rep Feature Edges in the SAME hardware depth buffer!
+    // Crisp Dark CAD B-Rep Feature Edges + Tool Flutes/Edges in the SAME hardware depth buffer!
     const hasRotatingEdges = (edgeVbo && edgeCount > 0) || (fxEdgeVbo && fxEdgeCount > 0);
     const hasBaseEdges = baseEdgeVbo && baseEdgeCount > 0;
-    if (this._glLineProg && this._glLineLoc && (hasRotatingEdges || hasBaseEdges)) {
+    const hasToolEdges = toolEdgeVbo && toolEdgeCount > 0;
+    if (this._glLineProg && this._glLineLoc && (hasRotatingEdges || hasBaseEdges || hasToolEdges)) {
       gl.disableVertexAttribArray(this._glLoc.aNorm);
       gl.useProgram(this._glLineProg);
       gl.uniform3f(this._glLineLoc.uCenter, cx, cy, cz);
@@ -7983,13 +8071,21 @@ export class ClearNCVisualizer {
         }
       }
 
-      if (hasBaseEdges) {
+      if (hasBaseEdges || hasToolEdges) {
         gl.uniformMatrix3fv(this._glLineLoc.uPartRot, false, IDENTITY_MAT3);
         gl.uniform3f(this._glLineLoc.uPartPivot, 0, 0, 0);
-        gl.bindBuffer(gl.ARRAY_BUFFER, baseEdgeVbo);
-        gl.vertexAttribPointer(this._glLineLoc.aPos, 3, gl.FLOAT, false, lineStride, 0);
-        gl.vertexAttribPointer(this._glLineLoc.aColor, 3, gl.FLOAT, false, lineStride, 3 * 4);
-        gl.drawArrays(gl.LINES, 0, baseEdgeCount);
+        if (hasBaseEdges) {
+          gl.bindBuffer(gl.ARRAY_BUFFER, baseEdgeVbo);
+          gl.vertexAttribPointer(this._glLineLoc.aPos, 3, gl.FLOAT, false, lineStride, 0);
+          gl.vertexAttribPointer(this._glLineLoc.aColor, 3, gl.FLOAT, false, lineStride, 3 * 4);
+          gl.drawArrays(gl.LINES, 0, baseEdgeCount);
+        }
+        if (hasToolEdges) {
+          gl.bindBuffer(gl.ARRAY_BUFFER, toolEdgeVbo);
+          gl.vertexAttribPointer(this._glLineLoc.aPos, 3, gl.FLOAT, false, lineStride, 0);
+          gl.vertexAttribPointer(this._glLineLoc.aColor, 3, gl.FLOAT, false, lineStride, 3 * 4);
+          gl.drawArrays(gl.LINES, 0, toolEdgeCount);
+        }
       }
     }
 
@@ -8151,6 +8247,19 @@ export class ClearNCVisualizer {
     }
 
     const showLatheTs = this.showFixtures && Boolean(ts);
+    const showLatheTool = Boolean(activeSeg && activeSeg.kind !== 'tailstock_engage' && activeSeg.kind !== 'tailstock_retract' && activeSeg.kind !== 'pause');
+    let latheGlTool = null;
+    if (showLatheTool && this.gl) {
+      const tInfo = setup.tools?.[activeSeg.tool_name];
+      const tip3D = [toolPos[2], 0, Math.abs(toolPos[0])];
+      const lToolKey = `l3d:${this.theme}:${activeSeg.tool_name || ''}:${activeSeg.kind || ''}:${activeSeg.collision ? 1 : 0}:${tip3D[0].toFixed(3)},${tip3D[2].toFixed(3)}`;
+      latheGlTool = this._uploadGlToolMesh(lToolKey, () => buildLatheToolWebGLMesh(tip3D, tInfo, activeSeg, {
+        isDark,
+        spindleDir: [1, 0, 0],
+        radialDir: [0, 0, 1],
+        tangentialDir: [0, 1, 0],
+      }));
+    }
     const ov = this._prepareTargetCadOverlay(true);
     this._drawGlScene(
       { cx, cy, cz, cosY, sinY, cosP, sinP, W, H, centerX, centerY, scale, span },
@@ -8159,7 +8268,8 @@ export class ClearNCVisualizer {
       showLatheTs ? this._glFixtureVbo : null, showLatheTs ? this._glFixtureVertexCount : 0,
       showLatheTs ? this._glFixtureEdgeVbo : null, showLatheTs ? this._glFixtureEdgeCount : 0,
       null, 0, null, 0,
-      ov.triVbo, ov.triCount, ov.edgeVbo, ov.edgeCount, ov.alpha
+      ov.triVbo, ov.triCount, ov.edgeVbo, ov.edgeCount, ov.alpha,
+      latheGlTool
     );
 
     // 3D Lathe Toolpath overlay in the cutaway plane (y = 0, z = +r -> upper cutaway edge!)
@@ -8227,8 +8337,8 @@ export class ClearNCVisualizer {
     }
     ctx.restore();
 
-    // Animated 3D Lathe Tool (Insert + Holder / Boring Bar / Grooving-Parting Blade / Coaxial Drill)
-    if (activeSeg && activeSeg.kind !== 'tailstock_engage' && activeSeg.kind !== 'tailstock_retract' && activeSeg.kind !== 'pause') {
+    // Animated 3D Lathe Tool (2D fallback only when WebGL is unavailable; WebGL renders depth-buffered 3D tool above!)
+    if (showLatheTool && !latheGlTool?.triVbo) {
       const tInfo = setup.tools?.[activeSeg.tool_name];
       const tip3D = [toolPos[2], 0, Math.abs(toolPos[0])];
       drawLatheTool3D(ctx, project, scale, tip3D, tInfo, activeSeg, {
@@ -8596,9 +8706,47 @@ export class ClearNCVisualizer {
       return project(mp[0], mp[1], mp[2]);
     };
 
-    const useMill5Cad = Boolean(M5.cad && this.mill5Mode === 'cad');
+    const hasM5Voxels = Boolean(M5.initial_voxels_b64 && M5.nx > 0 && M5.ny > 0 && M5.nz > 0);
+    const m5CadAtStepBoundary = fullCount <= 0 || fullCount >= total || (
+      Array.isArray(M5.cad?.step_meshes) &&
+      M5.cad.step_meshes.some((sm) => (sm?.after_segment ?? -1) === fullCount)
+    );
+    const m5VoxCount = (M5.nx || 0) * (M5.ny || 0) * (M5.nz || 0);
+    const useProgressiveM5MidCut =
+      this.mill5Mode === 'cad' &&
+      hasM5Voxels &&
+      !m5CadAtStepBoundary &&
+      (!this.playing || m5VoxCount <= 360000);
+    const useMill5Cad = Boolean(M5.cad && this.mill5Mode === 'cad' && !useProgressiveM5MidCut);
     const decoded = useMill5Cad ? null : this._getDecodedMill5Voxels(M5);
     const curVoxels = useMill5Cad ? null : this._getMill5VoxelsAt(setup, fullCount);
+
+    // Compute 5-axis / INTEGREX tool tip & orientation in machine frame upfront so WebGL renders it in the shared Z-buffer!
+    let tipMachine = null;
+    let axisMachine = null;
+    let m5ToolInfo = null;
+    let m5GlTool = null;
+    if (activeSeg && activeSeg.kind !== 'pause') {
+      m5ToolInfo = setup.tools?.[activeSeg.tool_name];
+      tipMachine = (isMachineView || isIntegrex)
+        ? transformPointMat3(partRot, partPivot, toolPos[0], toolPos[1], toolPos[2])
+        : toolPos;
+      axisMachine = toolAxis;
+      if (isIntegrex) {
+        const tv = transformVecMat3(partRot, toolAxis[0], toolAxis[1], toolAxis[2]);
+        const tl = Math.hypot(tv[0], tv[1], tv[2]) || 1;
+        axisMachine = [tv[0] / tl, tv[1] / tl, tv[2] / tl];
+      } else if (isMachineView) {
+        if (kin === 'head_table_bc') {
+          const tv = transformVecMat3(partRot, toolAxis[0], toolAxis[1], toolAxis[2]);
+          const tl = Math.hypot(tv[0], tv[1], tv[2]) || 1;
+          axisMachine = [tv[0] / tl, tv[1] / tl, tv[2] / tl];
+        } else {
+          // Physical trunnion machine: spindle axis is strictly vertical machine +Z!
+          axisMachine = [0, 0, 1];
+        }
+      }
+    }
 
     // 1. Hardware WebGL 5-Axis True 3D Boolean CAD Solid (+ Crisp Crease Edges) OR Volumetric Voxel Solid
     //    + Rotating Platter/Vise + Stationary Cradle/Bed
@@ -8675,6 +8823,15 @@ export class ClearNCVisualizer {
         this._glBaseKey = baseKey;
       }
 
+      if (tipMachine && axisMachine && activeSeg && activeSeg.kind !== 'pause') {
+        const m5TKey = `m5t:${this.theme}:${activeSeg.tool_name || ''}:${activeSeg.kind || ''}:${activeSeg.collision ? 1 : 0}:${isMachineView ? 1 : 0}:${isIntegrex ? 1 : 0}:${activeSeg.work_plane || ''}:${tipMachine[0].toFixed(3)},${tipMachine[1].toFixed(3)},${tipMachine[2].toFixed(3)}:${axisMachine[0].toFixed(4)},${axisMachine[1].toFixed(4)},${axisMachine[2].toFixed(4)}`;
+        m5GlTool = this._uploadGlToolMesh(m5TKey, () => buildMillingToolWebGLMesh(tipMachine, axisMachine, m5ToolInfo, activeSeg, {
+          isDark,
+          showSpindleNose: isMachineView,
+          isIntegrex,
+        }));
+      }
+
       const showM5Fx = this.showFixtures;
       const showM5Base = this.showFixtures && isMachineView;
       this._drawGlScene(
@@ -8684,7 +8841,9 @@ export class ClearNCVisualizer {
         showM5Fx ? this._glFixtureVbo : null, showM5Fx ? this._glFixtureVertexCount : 0,
         showM5Fx ? this._glFixtureEdgeVbo : null, showM5Fx ? this._glFixtureEdgeCount : 0,
         showM5Base ? this._glBaseVbo : null, showM5Base ? this._glBaseVertexCount : 0,
-        showM5Base ? this._glBaseEdgeVbo : null, showM5Base ? this._glBaseEdgeCount : 0
+        showM5Base ? this._glBaseEdgeVbo : null, showM5Base ? this._glBaseEdgeCount : 0,
+        null, 0, null, 0, 0.24,
+        m5GlTool
       );
     }
 
@@ -8818,32 +8977,24 @@ export class ClearNCVisualizer {
       }
     }
 
-    // 5. Oriented 3D 5-Axis / INTEGREX B-Axis Head + Stepped Collet / Tool Holder / Turning Insert
-    //    - INTEGREX Machine View: tip & axis transformed by M_disp * Rz(-C) so upper B-head tilts in B while chuck spins in C!
-    //    - Trunnion Machine View: tip transformed by R_table, spindle/holder strictly vertical (0, 0, +1)!
-    //    - Head-Table Machine View: tip & axis transformed by Rz(-C) so spindle head tilts in B!
-    //    - Part View: workpiece fixed upright (horizontal for INTEGREX), tool orbits along toolAxis.
-    if (activeSeg && activeSeg.kind !== 'pause') {
-      const tInfo = setup.tools?.[activeSeg.tool_name];
-      const tipMachine = (isMachineView || isIntegrex)
-        ? transformPointMat3(partRot, partPivot, toolPos[0], toolPos[1], toolPos[2])
-        : toolPos;
-      let axisMachine = toolAxis;
-      if (isIntegrex) {
-        const tv = transformVecMat3(partRot, toolAxis[0], toolAxis[1], toolAxis[2]);
-        const tl = Math.hypot(tv[0], tv[1], tv[2]) || 1;
-        axisMachine = [tv[0] / tl, tv[1] / tl, tv[2] / tl];
-      } else if (isMachineView) {
-        if (kin === 'head_table_bc') {
-          const tv = transformVecMat3(partRot, toolAxis[0], toolAxis[1], toolAxis[2]);
-          const tl = Math.hypot(tv[0], tv[1], tv[2]) || 1;
-          axisMachine = [tv[0] / tl, tv[1] / tl, tv[2] / tl];
-        } else {
-          // Physical trunnion machine: spindle axis is strictly vertical machine +Z!
-          axisMachine = [0, 0, 1];
-        }
+    // 5. Oriented 3D 5-Axis / INTEGREX B-Axis Head (rendered in WebGL Z-buffer above; 2D fallback + subtle tilt guide here)
+    if (tipMachine && axisMachine && activeSeg && activeSeg.kind !== 'pause') {
+      if (!m5GlTool?.triVbo) {
+        this._drawOrientedTool5Axis(ctx, project, tipMachine, axisMachine, m5ToolInfo, activeSeg, isDark, isMachineView, isIntegrex, scale);
+      } else if (Math.abs(axisMachine[2]) < 0.995) {
+        // Subtle dashed tilted tool-axis guide in 5-axis mode
+        const pTip = project(tipMachine[0], tipMachine[1], tipMachine[2]);
+        const pTop = project(tipMachine[0] + 85 * axisMachine[0], tipMachine[1] + 85 * axisMachine[1], tipMachine[2] + 85 * axisMachine[2]);
+        ctx.save();
+        ctx.strokeStyle = isDark ? 'rgba(56, 189, 248, 0.34)' : 'rgba(2, 132, 199, 0.32)';
+        ctx.lineWidth = 1.05;
+        ctx.setLineDash([4, 4]);
+        ctx.beginPath();
+        ctx.moveTo(pTip[0], pTip[1]);
+        ctx.lineTo(pTop[0], pTop[1]);
+        ctx.stroke();
+        ctx.restore();
       }
-      this._drawOrientedTool5Axis(ctx, project, tipMachine, axisMachine, tInfo, activeSeg, isDark, isMachineView, isIntegrex, scale);
     }
 
     // 6. Pulsing Red 3D Crash Markers (rotates with workpiece!)
@@ -9050,19 +9201,54 @@ export class ClearNCVisualizer {
       !activeCompareHeatmap && this.showStepDiff && this.setupIdx === 0 && this.stepDeviation?.available
         ? this.stepDeviation.millCellStatus
         : null;
+    const hasMillGrid = Boolean(M.initial_z_b64 && M.nx > 0 && M.ny > 0);
     const hasVolumetricMesh = Boolean(
       M.volumetric_mesh && M.volumetric_mesh.final_mesh?.tri_count > 0
     );
+    const atStartOrEnd = (fullCount <= 0 && frac <= 0.02) || fullCount >= total;
+    const atCadEventBoundary = atStartOrEnd || (
+      frac <= 0.02 &&
+      Array.isArray(M.cad?.events) &&
+      M.cad.events.some((e) => (e.at_segment ?? -1) === fullCount)
+    );
+    const atVolStepBoundary = atStartOrEnd || (
+      frac <= 0.02 &&
+      Array.isArray(M.volumetric_mesh?.step_meshes) &&
+      M.volumetric_mesh.step_meshes.some((sm) => (sm?.after_segment ?? -1) === fullCount)
+    );
+    // In CAD Solid mode, automatically switch to live per-move height-map carving whenever
+    // playing or stopped MID-OPERATION so immediate 3D material removal is always visible,
+    // snapping right back to crisp exact B-Rep CAD Solid at start, end, and step boundaries!
     const useVolumetric3D =
-      useWebGL && hasVolumetricMesh && Number(setup.setup_index || 1) >= 2 && !activeMillDiff && !activeCompareHeatmap;
+      useWebGL &&
+      hasVolumetricMesh &&
+      Number(setup.setup_index || 1) >= 2 &&
+      this.renderMode === 'cad' &&
+      (!hasMillGrid || atVolStepBoundary) &&
+      !activeMillDiff &&
+      !activeCompareHeatmap;
     const useCadSolid =
-      useWebGL && !useVolumetric3D && this.renderMode === 'cad' && Boolean(M.cad) && !activeMillDiff && !activeCompareHeatmap;
+      useWebGL &&
+      !useVolumetric3D &&
+      this.renderMode === 'cad' &&
+      Boolean(M.cad) &&
+      (!hasMillGrid || atCadEventBoundary) &&
+      !activeMillDiff &&
+      !activeCompareHeatmap;
+    const fracBucket = (frac > 0.02 && fullCount < total) ? Math.min(10, Math.round(frac * 10)) : 0;
     const heights =
       useVolumetric3D || useCadSolid
         ? null
         : activeCompareHeatmap
           ? activeCompareHeatmap.gcodeHeights
-          : this._getMillHeightsAt(setup, fullCount);
+          : this._getMillHeightsAt(setup, fullCount, fracBucket / 10);
+
+    const showMillTool = Boolean(
+      activeSeg &&
+      activeSeg.kind !== 'pause' &&
+      (this.showToolpaths || this.playing || activeSeg.collision || activeSeg.kind === 'probe' || fullCount < total)
+    );
+    let millGlTool = null;
 
     // 1. Hardware-Accelerated WebGL Solid Mesh + Crisp Dark CAD Edges
     if (useWebGL && this.gl && (useVolumetric3D || useCadSolid || heights)) {
@@ -9103,7 +9289,7 @@ export class ClearNCVisualizer {
             ? `diff:${this.stepDeviation.matchPct}:${this.stepDeviation.overcutPct}`
             : 'nodiff';
         const botTag = M.bottom_z_b64 ? M.bottom_z_b64.slice(0, 12) : 'flat';
-        const segTag = activeCompareHeatmap ? 'final' : String(fullCount);
+        const segTag = activeCompareHeatmap ? 'final' : `${fullCount}:${fracBucket}`;
         const meshKey = `vox:${this.simSource}:${this.setupIdx}:${M.nx}x${M.ny}:${segTag}:${diffTag}:${botTag}:${M.final_z_b64 ? M.final_z_b64.slice(0, 16) : ''}`;
         if (this._glMeshKey !== meshKey) {
           const built = buildSolidHeightMesh(
@@ -9159,6 +9345,16 @@ export class ClearNCVisualizer {
         this._glFixtureKey = fixtureKey;
       }
 
+      if (showMillTool) {
+        const tInfo = setup.tools?.[activeSeg.tool_name];
+        const m3TKey = `m3t:${this.theme}:${activeSeg.tool_name || ''}:${activeSeg.kind || ''}:${activeSeg.collision ? 1 : 0}:${toolPos[0].toFixed(3)},${toolPos[1].toFixed(3)},${toolPos[2].toFixed(3)}`;
+        millGlTool = this._uploadGlToolMesh(m3TKey, () => buildMillingToolWebGLMesh(toolPos, [0, 0, 1], tInfo, activeSeg, {
+          isDark,
+          showSpindleNose: false,
+          isIntegrex: false,
+        }));
+      }
+
       const ov = this._prepareTargetCadOverlay(false);
       this._drawGlScene(
         { cx, cy, cz, cosY, sinY, cosP, sinP, W, H, centerX, centerY, scale, span },
@@ -9167,7 +9363,8 @@ export class ClearNCVisualizer {
         this.showFixtures ? this._glFixtureVbo : null, this.showFixtures ? this._glFixtureVertexCount : 0,
         this.showFixtures ? this._glFixtureEdgeVbo : null, this.showFixtures ? this._glFixtureEdgeCount : 0,
         null, 0, null, 0,
-        ov.triVbo, ov.triCount, ov.edgeVbo, ov.edgeCount, ov.alpha
+        ov.triVbo, ov.triCount, ov.edgeVbo, ov.edgeCount, ov.alpha,
+        millGlTool
       );
     } else if (heights) {
       // Graceful 2D Canvas fallback if WebGL is unavailable
@@ -9356,8 +9553,9 @@ export class ClearNCVisualizer {
     }
     ctx.restore();
 
-    // 6. Animated Shape-Accurate 3D Cutting Tool OR 3D Ruby-Tip Touch Probe (hidden during M00/#3006 operator pause)
-    if (activeSeg && activeSeg.kind !== 'pause' && (this.showToolpaths || this.playing || activeSeg.collision || activeSeg.kind === 'probe' || fullCount < total)) {
+    // 6. Animated Shape-Accurate 3D Cutting Tool OR 3D Ruby-Tip Touch Probe
+    //    (WebGL renders the depth-buffered 3D tool above; keep 2D draw only as non-WebGL fallback!)
+    if (showMillTool && !millGlTool?.triVbo) {
       const tInfo = setup.tools?.[activeSeg.tool_name];
       drawMillingTool3D(ctx, project, toolPos, [0, 0, 1], tInfo, activeSeg, {
         scale,

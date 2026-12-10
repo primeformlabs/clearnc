@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.22.1" />
+  <link rel="stylesheet" href="./landing.css?v=0.22.2" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.22.1</span>
+        <span class="brand-tag">v0.22.2</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.22.1
+            Release Notes &middot; ClearNC v0.22.2
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -125,8 +125,36 @@
           </article>
           -->
 
-          <!-- ===== v0.22.1 (LATEST): Dedicated Mobile-First ClearNC Studio Shell, Multi-Touch 3D CAD Viewer & PWA ===== -->
-          <article id="v0.22.1" class="release-entry latest" data-categories="sim gcode language">
+          <!-- ===== v0.22.2 (LATEST): True Hardware Z-Buffer 3D Tool Occlusion & Live Mid-Cut Progressive 3D Cutting ===== -->
+          <article id="v0.22.2" class="release-entry latest" data-categories="sim 5axis">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.22.2" target="_blank" rel="noopener noreferrer">v0.22.2</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 10, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-sim">3D Tool Occlusion</span>
+                <span class="release-tag tag-5axis">Live Cutting</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Hardware Depth-Buffered 3D Tool Occlusion &amp; Live Progressive Cutting</span>
+                  <h2>Hardware Z-Buffer 3D Tool Occlusion (3-Axis, 5-Axis &amp; Lathe 3D) &amp; Immediate Mid-Cut Progressive 3D Cutting</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge fixed">Fixed</span><span><strong>True Hardware 3D Tool Occlusion (Desktop &amp; Mobile):</strong> Cutting tools, helical flutes, shanks, collets, holders, touch probes, and 3D turning inserts now render directly in the shared WebGL hardware depth buffer alongside the 3D workpiece, vise jaws, strap clamps, chuck, and 5-axis trunnion. Rotating the part cleanly hides any portion of the cutter submerged inside a pocket, hole, or behind solid stock and fixtures.</span></li>
+                <li><span class="change-badge fixed">Fixed</span><span><strong>Immediate Mid-Cut Progressive 3D Cutting (CAD Solid &amp; Voxels):</strong> Playing or pausing mid-operation now shows live move-by-move material removal right behind the cutting edge even in <strong>CAD Solid</strong> mode (snapping back to crisp exact B-Rep solids at start, end, and step boundaries), with sub-segment carving that tracks the cutter smoothly along each cut.</span></li>
+                <li><span class="change-badge fixed">Fixed</span><span><strong>Mobile Render-Mode &amp; Quality Switching Preserves Playback Position:</strong> Added instant <strong>Voxel: Standard</strong> mode for 3-axis milling and preserved the exact playback/scrub position and active setup whenever changing render mode or simulation quality on Mobile and Desktop.</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html?example=sensor_bracket_mill3">Try in Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.22.1: Dedicated Mobile-First ClearNC Studio Shell, Multi-Touch 3D CAD Viewer & PWA ===== -->
+          <article id="v0.22.1" class="release-entry" data-categories="sim gcode language">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.22.1" target="_blank" rel="noopener noreferrer">v0.22.1</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 10, 2026</span>
@@ -139,7 +167,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; Dedicated Mobile-First Studio &amp; Native Multi-Touch 3D CAD</span>
+                  <span class="release-kicker">Dedicated Mobile-First Studio &amp; Native Multi-Touch 3D CAD</span>
                   <h2>Dedicated 5-Tab Mobile Studio Shell, Native Multi-Touch 3D Gestures, Desktop/Mobile Switcher &amp; Installable PWA</h2>
                 </div>
               </div>
@@ -1934,7 +1962,7 @@
           <span class="brand">
             <span>ClearNC</span>
           </span>
-          <span>v0.22.1 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
+          <span>v0.22.2 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
         </div>
 
         <div class="footer-links">
@@ -1949,6 +1977,6 @@
     </div>
   </footer>
 
-  <script src="./landing.js?v=0.22.1"></script>
+  <script src="./landing.js?v=0.22.2"></script>
 </body>
 </html>

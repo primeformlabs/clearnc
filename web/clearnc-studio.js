@@ -4,50 +4,50 @@
  * live validation/compilation, G-code inspection, and bidirectional step traceability.
  */
 
-import { STUDIO_CSS } from './clearnc-styles.js?v=0.22.1';
+import { STUDIO_CSS } from './clearnc-styles.js?v=0.22.2';
 import {
   CONTROLLERS_BY_FLAVOR,
   FALLBACK_SCHEMA,
   FALLBACK_EXAMPLES,
   NEW_TEMPLATES,
   normalizeSchema,
-} from './clearnc-schema.js?v=0.22.1';
+} from './clearnc-schema.js?v=0.22.2';
 import {
   escapeHtml,
   highlightGcodeLine,
   extractProgramContext,
-} from './clearnc-highlighter.js?v=0.22.1';
-import { ClearNCEditor } from './clearnc-editor.js?v=0.22.1';
-import { ClearNCVisualizer } from './clearnc-visualizer.js?v=0.22.1';
-import * as ClearNCWasm from './clearnc-wasm.js?v=0.22.1';
+} from './clearnc-highlighter.js?v=0.22.2';
+import { ClearNCEditor } from './clearnc-editor.js?v=0.22.2';
+import { ClearNCVisualizer } from './clearnc-visualizer.js?v=0.22.2';
+import * as ClearNCWasm from './clearnc-wasm.js?v=0.22.2';
 import {
   ClearNCWorkspace,
   parseImportedCncFile,
   downloadTextFile,
-} from './clearnc-workspace.js?v=0.22.1';
-import { openReviewSubmitModal } from './clearnc-review-submit.js?v=0.22.1';
+} from './clearnc-workspace.js?v=0.22.2';
+import { openReviewSubmitModal } from './clearnc-review-submit.js?v=0.22.2';
 import {
   formatCertificationBadgeState,
   hasReportableVerificationFailure,
   openCertificationModal,
   submitVerificationFailureToGitHub,
-} from './clearnc-certify.js?v=0.22.1';
-import { buildToolOffsetsMap } from './clearnc-tooling.js?v=0.22.1';
-import { ClearNCStepProviderClient } from './clearnc-step-provider.js?v=0.22.1';
+} from './clearnc-certify.js?v=0.22.2';
+import { buildToolOffsetsMap } from './clearnc-tooling.js?v=0.22.2';
+import { ClearNCStepProviderClient } from './clearnc-step-provider.js?v=0.22.2';
 import {
   openToolsAndSetupModal,
   openStepImportModal,
-} from './clearnc-tooling-ui.js?v=0.22.1';
+} from './clearnc-tooling-ui.js?v=0.22.2';
 import {
   ClearNCHealthPanel,
   patchClearncSourceOps,
   updateHealthTabBadge,
-} from './clearnc-health.js?v=0.22.1';
-import { ClearNCDropzone } from './clearnc-dropzone.js?v=0.22.1';
+} from './clearnc-health.js?v=0.22.2';
+import { ClearNCDropzone } from './clearnc-dropzone.js?v=0.22.2';
 import {
   openVisualOrienterModal,
   patchSetupOrientationInSource,
-} from './clearnc-orienter.js?v=0.22.1';
+} from './clearnc-orienter.js?v=0.22.2';
 import {
   TeamWorkspaceClient,
   TeamConflictError,
@@ -57,8 +57,8 @@ import {
   formatTeamRelativeTime,
   formatByteSize,
   groupFilesByFolder,
-} from './clearnc-team.js?v=0.22.1';
-import { installClearNCDevApi } from './clearnc-dev-api.js?v=0.22.1';
+} from './clearnc-team.js?v=0.22.2';
+import { installClearNCDevApi } from './clearnc-dev-api.js?v=0.22.2';
 import {
   CNC_QUICK_SYMBOLS,
   MOBILE_SUBSHEET_TITLES,
@@ -68,7 +68,7 @@ import {
   normalizeMobileSubsheet,
   insertQuickSymbolAtSelection,
   resolveDefaultSimulationResolution,
-} from './clearnc-mobile.js?v=0.22.1';
+} from './clearnc-mobile.js?v=0.22.2';
 
 function formatCycleTime(seconds) {
   if (seconds === null || seconds === undefined || Number.isNaN(seconds)) return '—';
@@ -251,6 +251,7 @@ export class ClearNCStudioElement extends HTMLElement {
     this._pickupMode = 'manual'; // 'manual' | 'guided_macro' | 'probe'
     this._resolution = 'high';
     this._userPickedResolution = false;
+    this._preserveVizPosOnNextFlush = false;
     this._uiMode = 'desktop'; // 'desktop' | 'mobile'
     this._mobileTab = '3d'; // 'files' | '3d' | 'code' | 'gcode' | 'more'
     this._mobileSubsheet = null; // null | 'timeline' | 'health' | 'diagnostics'
@@ -860,7 +861,7 @@ export class ClearNCStudioElement extends HTMLElement {
             <div class="brand">
               <span>ClearNC</span>
               <span class="brand-sub">Studio</span>
-              <a class="version-pill" href="./changelog.html" title="ClearNC v0.22.1 Release Notes">v0.22.1</a>
+              <a class="version-pill" href="./changelog.html" title="ClearNC v0.22.2 Release Notes">v0.22.2</a>
               <a class="cloud-brand-credit" data-el="cloud-brand-credit" style="display:none;" target="_blank" rel="noopener noreferrer"></a>
             </div>
             <span class="flavor-badge" data-flavor="mill_3axis">3-AXIS MILL</span>
@@ -1368,7 +1369,7 @@ export class ClearNCStudioElement extends HTMLElement {
                   </button>
                   <div class="m-more-links">
                     <a class="m-more-link" href="./index.html">Docs &amp; Tutorial</a>
-                    <a class="m-more-link" href="./changelog.html">v0.22.1 Notes</a>
+                    <a class="m-more-link" href="./changelog.html">v0.22.2 Notes</a>
                     <a class="m-more-link" data-m-el="more-brand-link" style="display:none;" target="_blank" rel="noopener noreferrer"></a>
                   </div>
                 </div>
@@ -2336,6 +2337,7 @@ export class ClearNCStudioElement extends HTMLElement {
       onResolutionChange: (res) => {
         this._resolution = res;
         this._userPickedResolution = true;
+        this._preserveVizPosOnNextFlush = true;
         this._syncMobileResolutionToggle();
         this.compileNow();
       },
@@ -3412,7 +3414,10 @@ export class ClearNCStudioElement extends HTMLElement {
     if (tabName === 'visualize') {
       if (this.visualizer) {
         const gv = this.lastCompile?.gcode_verification || null;
+        const preservePosition = Boolean(this._preserveVizPosOnNextFlush);
+        this._preserveVizPosOnNextFlush = false;
         this.visualizer.setSimulation(this.lastSimulation, {
+          preservePosition,
           gouges: this._lastGouges,
           diagnostics: this._lastDiagnostics,
           gcodeSimulation: gv?.gcode_simulation || null,
@@ -5317,7 +5322,7 @@ export class ClearNCStudioElement extends HTMLElement {
       [];
     const version = this.schema?.engine_version
       ? `v${this.schema.engine_version}`
-      : 'v0.22.1';
+      : 'v0.22.2';
     const fallbackBase = (this._activeExampleId || this.programCtx.programName || 'program').replace(/[^A-Za-z0-9_-]/g, '_');
 
     return {
@@ -8872,6 +8877,7 @@ export class ClearNCStudioElement extends HTMLElement {
         if (['fast', 'standard', 'high'].includes(res)) {
           this._userPickedResolution = true;
           this._resolution = res;
+          this._preserveVizPosOnNextFlush = true;
           this.visualizer?.setResolution?.(res === 'fast' ? 'standard' : res);
           this._syncMobileResolutionToggle();
           this.compileNow();
