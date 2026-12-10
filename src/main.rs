@@ -29,6 +29,7 @@ fn run_certify(
     certifier_opt: Option<&str>,
     optimize_override: Option<bool>,
     resolution: Option<&str>,
+    mill3_post: Option<clearnc::motion::Mill3PostOptions>,
     as_json: bool,
 ) -> ExitCode {
     let req = CertifyRequest {
@@ -39,7 +40,7 @@ fn run_certify(
         program_number: None,
         optimize_tool_changes: optimize_override,
         resolution: resolution.map(str::to_string),
-        mill3_post: None,
+        mill3_post,
         lathe_post: None,
         has_probe: None,
         pickup_mode: None,
@@ -202,6 +203,7 @@ fn main() -> ExitCode {
     let mut resolution: Option<&str> = None;
     let mut only_stage: Option<String> = None;
     let mut resume_from_stage: Option<String> = None;
+    let mut stage_overrides: Vec<clearnc::motion::StageRecoveryOverride> = Vec::new();
     let mut optional_stop = false;
     let mut i = 2;
     while i < args.len() {
@@ -222,6 +224,64 @@ fn main() -> ExitCode {
             i += 2;
         } else if args[i] == "--resume-from-stage" && i + 1 < args.len() {
             resume_from_stage = Some(args[i + 1].clone());
+            i += 2;
+        } else if args[i] == "--skip-face-stage" && i + 1 < args.len() {
+            let st = args[i + 1].clone();
+            if let Some(ov) = stage_overrides.iter_mut().find(|o| o.stage == st) {
+                ov.skip_facing = true;
+            } else {
+                stage_overrides.push(clearnc::motion::StageRecoveryOverride {
+                    stage: st,
+                    skip_facing: true,
+                    ..Default::default()
+                });
+            }
+            i += 2;
+        } else if args[i] == "--skip-stage-ops" && i + 1 < args.len() {
+            let st = args[i + 1].clone();
+            if let Some(ov) = stage_overrides.iter_mut().find(|o| o.stage == st) {
+                ov.skip_all_ops = true;
+            } else {
+                stage_overrides.push(clearnc::motion::StageRecoveryOverride {
+                    stage: st,
+                    skip_all_ops: true,
+                    ..Default::default()
+                });
+            }
+            i += 2;
+        } else if args[i] == "--stage-already-at-z" && i + 1 < args.len() {
+            if let Some((st, val)) = args[i + 1].split_once('=') {
+                if let Ok(z_mm) = val.trim().trim_end_matches("mm").parse::<f64>() {
+                    let st_s = st.trim().to_string();
+                    if let Some(ov) = stage_overrides.iter_mut().find(|o| o.stage == st_s) {
+                        ov.already_at_z_mm = Some(z_mm);
+                        ov.skip_facing = true;
+                    } else {
+                        stage_overrides.push(clearnc::motion::StageRecoveryOverride {
+                            stage: st_s,
+                            skip_facing: true,
+                            already_at_z_mm: Some(z_mm),
+                            ..Default::default()
+                        });
+                    }
+                }
+            }
+            i += 2;
+        } else if args[i] == "--stage-from-z" && i + 1 < args.len() {
+            if let Some((st, val)) = args[i + 1].split_once('=') {
+                if let Ok(z_mm) = val.trim().trim_end_matches("mm").parse::<f64>() {
+                    let st_s = st.trim().to_string();
+                    if let Some(ov) = stage_overrides.iter_mut().find(|o| o.stage == st_s) {
+                        ov.from_z_mm = Some(z_mm);
+                    } else {
+                        stage_overrides.push(clearnc::motion::StageRecoveryOverride {
+                            stage: st_s,
+                            from_z_mm: Some(z_mm),
+                            ..Default::default()
+                        });
+                    }
+                }
+            }
             i += 2;
         } else if args[i] == "--optional-stop" || args[i] == "--m01" {
             optional_stop = true;
@@ -308,7 +368,11 @@ fn main() -> ExitCode {
             }
         }
         "compile" => {
-            let res = if only_stage.is_some() || resume_from_stage.is_some() || optional_stop {
+            let res = if only_stage.is_some()
+                || resume_from_stage.is_some()
+                || optional_stop
+                || !stage_overrides.is_empty()
+            {
                 let mut opts = clearnc::motion::CompileOptions {
                     controller: controller.map(str::to_string),
                     optimize_tool_changes: optimize_override,
@@ -318,6 +382,7 @@ fn main() -> ExitCode {
                 opts.mill3_post.only_stage = only_stage.clone();
                 opts.mill3_post.resume_from_stage = resume_from_stage.clone();
                 opts.mill3_post.optional_stop_on_tool_change = optional_stop;
+                opts.mill3_post.stage_overrides = stage_overrides.clone();
                 clearnc::compile_program_with_config_and_pickup(&source, &opts, None, None)
             } else {
                 compile_program_full(&source, controller, None, None, optimize_override, resolution)
@@ -344,7 +409,23 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        "certify" => run_certify(&source, controller, certifier, optimize_override, resolution, as_json),
+        "certify" => {
+            let m3_post = if only_stage.is_some()
+                || resume_from_stage.is_some()
+                || optional_stop
+                || !stage_overrides.is_empty()
+            {
+                let mut m3 = clearnc::motion::Mill3PostOptions::default();
+                m3.only_stage = only_stage.clone();
+                m3.resume_from_stage = resume_from_stage.clone();
+                m3.optional_stop_on_tool_change = optional_stop;
+                m3.stage_overrides = stage_overrides.clone();
+                Some(m3)
+            } else {
+                None
+            };
+            run_certify(&source, controller, certifier, optimize_override, resolution, m3_post, as_json)
+        }
         "inspect" => {
             let res = compile_program_full(&source, controller, None, None, optimize_override, resolution);
             if !res.ok {

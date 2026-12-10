@@ -101,6 +101,24 @@ fn default_soft_jaw_feed() -> f64 {
     1000.0
 }
 
+/// Optional per-stage recovery override for multi-stage 3-axis milling (`Issue #39`).
+/// Lets operators skip facing/ops for a stage, specify a pre-machined Z surface (`already_at_z_mm`),
+/// or override a stage's raw stock top Z (`from_z_mm`) without hand-editing G-code.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StageRecoveryOverride {
+    /// Stage selector (stage name or 1-based index, e.g. `"Stage 1A"`, `"1A"`, `"1"`).
+    pub stage: String,
+    /// Skip `face_mill` operations in this stage.
+    pub skip_facing: bool,
+    /// Skip ALL operations in this stage.
+    pub skip_all_ops: bool,
+    /// Pre-machined top Z height (mm) for this stage when facing is skipped (e.g. `-1.5`).
+    pub already_at_z_mm: Option<f64>,
+    /// Override initial raw stock top Z (mm) for this stage (e.g. `0.3` for thicker stock).
+    pub from_z_mm: Option<f64>,
+}
+
 /// Production post-processor options for 3-axis VMC (`mitsubishi_m80`, `fanuc_mill`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Mill3PostOptions {
@@ -136,6 +154,9 @@ pub struct Mill3PostOptions {
     /// Multi-stage resume filter: skip earlier stages and resume from the specified stage (e.g. `"Stage 1B"` or `"2"`).
     #[serde(default)]
     pub resume_from_stage: Option<String>,
+    /// Optional per-stage recovery overrides (skip facing/ops, pre-machined `already_at_z`, uneven `from_z`).
+    #[serde(default)]
+    pub stage_overrides: Vec<StageRecoveryOverride>,
 }
 
 fn default_true() -> bool {
@@ -155,6 +176,7 @@ impl Default for Mill3PostOptions {
             optional_stop_on_tool_change: false,
             only_stage: None,
             resume_from_stage: None,
+            stage_overrides: Vec::new(),
         }
     }
 }

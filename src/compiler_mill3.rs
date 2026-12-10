@@ -81,7 +81,14 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
 
     for (setup_pos, setup) in prog.setups.iter().enumerate() {
         let retract_z = q_or(setup.safety.get("retract_z"), 25.0);
-        let clearance_z = q_or(setup.safety.get("clearance_z"), 2.0);
+        let base_clearance_z = q_or(setup.safety.get("clearance_z"), 2.0);
+        let raised_stage_top_z = crate::workholding_stages::setup_stage_initial_surface(prog, setup)
+            .map_or(0.0, |s| s.max_initial_z.max(0.0));
+        let clearance_z = if raised_stage_top_z > 1e-4 {
+            (raised_stage_top_z + base_clearance_z).min(retract_z)
+        } else {
+            base_clearance_z
+        };
         let cut_dir = setup
             .safety
             .get("cut_direction")

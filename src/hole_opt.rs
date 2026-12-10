@@ -110,14 +110,29 @@ impl HoleClearanceContext {
         let mut obstacles = Vec::new();
         let mut active_clamps = HashSet::new();
 
-        // Determine initial stock top Z before any facing pass in this setup.
-        let mut initial_stock_top_z = 0.0_f64;
+        // Determine initial stock top Z before any facing pass in this setup (including raised multi-stage stock).
+        let mut initial_stock_top_z = q_len(setup.workholding.get("_ms_max_initial_stock_z"))
+            .unwrap_or(0.0)
+            .max(0.0);
         for st in &setup.steps {
             for op in &st.ops {
                 if op.kind == "face_mill" {
                     if let Some(fz) = q_len(op.fields.get("from_z")) {
                         if fz > initial_stock_top_z {
                             initial_stock_top_z = fz;
+                        }
+                    }
+                    if let Some(EvalVal::List(items)) = op.fields.get("stage_z") {
+                        for it in items {
+                            if let EvalVal::Call { kwargs, .. } = it {
+                                if !kwargs.get("skip").and_then(EvalVal::as_bool).unwrap_or(false) {
+                                    if let Some(fz) = q_len(kwargs.get("from_z")) {
+                                        if fz > initial_stock_top_z {
+                                            initial_stock_top_z = fz;
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }

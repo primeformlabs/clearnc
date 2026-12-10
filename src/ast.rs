@@ -188,6 +188,8 @@ pub struct MacroDecl {
 pub struct StepDecl {
     pub title: String,
     pub order: Option<String>,
+    pub stages: Option<Expr>,
+    pub skip_stages: Option<Expr>,
     pub body: Vec<Stmt>,
     pub span: SourceSpan,
 }

@@ -250,6 +250,9 @@ export class ClearNCStudioElement extends HTMLElement {
     this._optimizeToolChanges = true;
     this._optionalStopOnToolChange = false;
     this._stageExportFilter = 'all'; // 'all' | 'only:<name>' | 'resume:<name>'
+    this._stageRecoveryOverrides = new Map(); // stageName -> { skip_facing, skip_all_ops, already_at_z_mm, from_z_mm }
+    this._stageNames = [];
+    this._stageRecoveryOpen = false;
     this._pickupMode = 'manual'; // 'manual' | 'guided_macro' | 'probe'
     this._resolution = 'high';
     this._userPickedResolution = false;
@@ -540,6 +543,33 @@ export class ClearNCStudioElement extends HTMLElement {
         opts.resume_from_stage = this._stageExportFilter.slice(7);
       }
     }
+    if (this._stageRecoveryOverrides && this._stageRecoveryOverrides.size > 0) {
+      const overrides = [];
+      for (const [stage, ov] of this._stageRecoveryOverrides.entries()) {
+        if (!this._stageNames.includes(stage)) continue;
+        const hasAny =
+          Boolean(ov.skip_facing) ||
+          Boolean(ov.skip_all_ops) ||
+          (ov.already_at_z_mm !== null && ov.already_at_z_mm !== undefined && Number.isFinite(ov.already_at_z_mm)) ||
+          (ov.from_z_mm !== null && ov.from_z_mm !== undefined && Number.isFinite(ov.from_z_mm));
+        if (!hasAny) continue;
+        const entry = {
+          stage,
+          skip_facing: Boolean(ov.skip_facing),
+          skip_all_ops: Boolean(ov.skip_all_ops),
+        };
+        if (ov.already_at_z_mm !== null && ov.already_at_z_mm !== undefined && Number.isFinite(ov.already_at_z_mm)) {
+          entry.already_at_z_mm = ov.already_at_z_mm;
+        }
+        if (ov.from_z_mm !== null && ov.from_z_mm !== undefined && Number.isFinite(ov.from_z_mm)) {
+          entry.from_z_mm = ov.from_z_mm;
+        }
+        overrides.push(entry);
+      }
+      if (overrides.length > 0) {
+        opts.stage_overrides = overrides;
+      }
+    }
     return Object.keys(opts).length > 0 ? opts : null;
   }
   _syncOptionalStopToggle() {
@@ -561,10 +591,16 @@ export class ClearNCStudioElement extends HTMLElement {
         if (!names.includes(m[1])) names.push(m[1]);
       }
     }
+    this._stageNames = names;
     if (names.length < 2) {
       this.stageExportSelectEl.style.display = 'none';
+      if (this.stageRecoveryWrapEl) this.stageRecoveryWrapEl.style.display = 'none';
+      this._closeStageRecoveryPopover();
       if (this._stageExportFilter !== 'all') {
         this._stageExportFilter = 'all';
+      }
+      if (this._stageRecoveryOverrides.size > 0) {
+        this._stageRecoveryOverrides.clear();
       }
       return;
     }
@@ -587,6 +623,72 @@ export class ClearNCStudioElement extends HTMLElement {
     this._stageExportFilter = valid ? prev : 'all';
     this.stageExportSelectEl.value = this._stageExportFilter;
     this.stageExportSelectEl.style.display = '';
+    if (this.stageRecoveryWrapEl) this.stageRecoveryWrapEl.style.display = '';
+    this._syncStageRecoveryUi();
+  }
+  _syncStageRecoveryUi() {
+    if (!this.stageRecoveryBtnEl) return;
+    let activeCount = 0;
+    for (const nm of this._stageNames) {
+      const ov = this._stageRecoveryOverrides.get(nm);
+      if (
+        ov &&
+        (ov.skip_facing ||
+          ov.skip_all_ops ||
+          Number.isFinite(ov.already_at_z_mm) ||
+          Number.isFinite(ov.from_z_mm))
+      ) {
+        activeCount++;
+      }
+    }
+    this.stageRecoveryBtnEl.classList.toggle('active', activeCount > 0);
+    this.stageRecoveryBtnEl.setAttribute('aria-expanded', this._stageRecoveryOpen ? 'true' : 'false');
+    this.stageRecoveryBtnEl.textContent = activeCount > 0 ? `Recovery (${activeCount})` : 'Recovery';
+    if (this._stageRecoveryOpen) {
+      this._renderStageRecoveryPopover();
+    }
+  }
+  _closeStageRecoveryPopover() {
+    this._stageRecoveryOpen = false;
+    if (this.stageRecoveryPopoverEl) {
+      this.stageRecoveryPopoverEl.hidden = true;
+    }
+    if (this.stageRecoveryBtnEl) {
+      this.stageRecoveryBtnEl.setAttribute('aria-expanded', 'false');
+    }
+  }
+  _renderStageRecoveryPopover() {
+    if (!this.stageRecoveryListEl) return;
+    const rows = this._stageNames
+      .map((nm) => {
+        const ov = this._stageRecoveryOverrides.get(nm) || {};
+        const esc = nm.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
+        const atZVal = Number.isFinite(ov.already_at_z_mm) ? String(ov.already_at_z_mm) : '';
+        const topZVal = Number.isFinite(ov.from_z_mm) ? String(ov.from_z_mm) : '';
+        return `
+          <div class="stage-recovery-row" data-stage-name="${esc}">
+            <div class="stage-recovery-name">${esc}</div>
+            <label class="stage-recovery-chk" title="Skip face_mill passes in this stage">
+              <input type="checkbox" data-rec-field="skip_facing" ${ov.skip_facing ? 'checked' : ''} />
+              <span>Skip Face</span>
+            </label>
+            <label class="stage-recovery-chk" title="Skip ALL operations in this stage">
+              <input type="checkbox" data-rec-field="skip_all_ops" ${ov.skip_all_ops ? 'checked' : ''} />
+              <span>Skip All</span>
+            </label>
+            <label class="stage-recovery-num" title="Pre-machined top Z (mm) when facing is skipped, e.g. -1.5">
+              <span>At Z</span>
+              <input type="number" step="0.1" placeholder="auto" data-rec-field="already_at_z_mm" value="${atZVal}" />
+            </label>
+            <label class="stage-recovery-num" title="Override raw stock top Z (mm) for thicker stage stock, e.g. 0.3">
+              <span>Top Z</span>
+              <input type="number" step="0.1" placeholder="auto" data-rec-field="from_z_mm" value="${topZVal}" />
+            </label>
+          </div>
+        `;
+      })
+      .join('');
+    this.stageRecoveryListEl.innerHTML = rows;
   }
   get optimizeToolChanges() {
     return this._optimizeToolChanges;
@@ -982,6 +1084,16 @@ export class ClearNCStudioElement extends HTMLElement {
 
             <button type="button" class="btn btn-ide" data-action="toggle-opt-stop" aria-pressed="false" title="Emit M01 optional stop at safe Z home before each tool change (mill_3axis)">M01</button>
             <select class="btn btn-ide" data-el="stage-export" style="display:none;" aria-label="Multi-stage export filter" title="Export all stages, a single stage, or resume from a stage"></select>
+            <div class="stage-recovery-wrap" data-el="stage-recovery-wrap" style="display:none;">
+              <button type="button" class="btn btn-ide" data-action="toggle-stage-recovery" aria-expanded="false" title="Per-stage recovery overrides: skip facing/ops or set pre-machined Z (already_at_z) / uneven stock top">Recovery</button>
+              <div class="stage-recovery-popover" data-el="stage-recovery-popover" hidden>
+                <div class="stage-recovery-head">
+                  <span>Multi-Stage Recovery</span>
+                  <button type="button" class="btn btn-xs" data-action="reset-stage-recovery" title="Clear all per-stage recovery overrides">Reset</button>
+                </div>
+                <div class="stage-recovery-list" data-el="stage-recovery-list"></div>
+              </div>
+            </div>
 
             <div class="segmented" data-el="probe-toggle" role="group" aria-label="Multi-Setup Datum Pickup Mode">
               <button type="button" data-probe-btn="manual" class="active" title="Emit M00 manual operator datum pickup checklist">Manual</button>
@@ -1609,6 +1721,11 @@ export class ClearNCStudioElement extends HTMLElement {
     this.downloadGcodeBtnEl = q('[data-action="download-gcode"]');
     this.optStopBtnEl = q('[data-action="toggle-opt-stop"]');
     this.stageExportSelectEl = q('[data-el="stage-export"]');
+    this.stageRecoveryWrapEl = q('[data-el="stage-recovery-wrap"]');
+    this.stageRecoveryBtnEl = q('[data-action="toggle-stage-recovery"]');
+    this.stageRecoveryPopoverEl = q('[data-el="stage-recovery-popover"]');
+    this.stageRecoveryListEl = q('[data-el="stage-recovery-list"]');
+    this.stageRecoveryResetBtnEl = q('[data-action="reset-stage-recovery"]');
     this.probeToggleEl = q('[data-el="probe-toggle"]');
     this.certBadgeEl = q('[data-el="cert-badge"]');
     this.certBadgeIconEl = q('.cert-badge-icon');
@@ -2125,6 +2242,49 @@ export class ClearNCStudioElement extends HTMLElement {
     this.stageExportSelectEl?.addEventListener('change', () => {
       this._stageExportFilter = this.stageExportSelectEl.value || 'all';
       this.compileNow();
+    });
+
+    // Multi-stage per-stage recovery popover (skip facing / skip ops / already_at_z / from_z)
+    this.stageRecoveryBtnEl?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this._stageRecoveryOpen = !this._stageRecoveryOpen;
+      if (this.stageRecoveryPopoverEl) {
+        this.stageRecoveryPopoverEl.hidden = !this._stageRecoveryOpen;
+      }
+      this._syncStageRecoveryUi();
+    });
+    this.stageRecoveryResetBtnEl?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this._stageRecoveryOverrides.clear();
+      this._syncStageRecoveryUi();
+      this.compileNow();
+    });
+    this.stageRecoveryListEl?.addEventListener('change', (e) => {
+      const inp = e.target;
+      const row = inp?.closest?.('.stage-recovery-row');
+      if (!row || !inp?.dataset?.recField) return;
+      const stageName = row.dataset.stageName;
+      const field = inp.dataset.recField;
+      const cur = { ...(this._stageRecoveryOverrides.get(stageName) || {}) };
+      if (inp.type === 'checkbox') {
+        cur[field] = inp.checked;
+      } else {
+        const raw = inp.value.trim();
+        cur[field] = raw === '' ? null : Number(raw);
+        if (field === 'already_at_z_mm' && Number.isFinite(cur[field])) {
+          cur.skip_facing = true;
+          const sfChk = row.querySelector('input[data-rec-field="skip_facing"]');
+          if (sfChk) sfChk.checked = true;
+        }
+      }
+      this._stageRecoveryOverrides.set(stageName, cur);
+      this._syncStageRecoveryUi();
+      this.compileNow();
+    });
+    sr.addEventListener('click', (e) => {
+      if (this._stageRecoveryOpen && this.stageRecoveryWrapEl && !this.stageRecoveryWrapEl.contains(e.target)) {
+        this._closeStageRecoveryPopover();
+      }
     });
 
     // Multi-Setup Datum Pickup toggle (Manual vs Guided Macro vs With Probe)
@@ -4578,7 +4738,7 @@ export class ClearNCStudioElement extends HTMLElement {
       certCardsHtml +
       diags
         .map((d, idx) => {
-          const sev = d.severity === 'warning' ? 'warning' : 'error';
+          const sev = d.severity === 'warning' ? 'warning' : d.severity === 'info' ? 'info' : 'error';
           const line = d.span?.line || 0;
           const col = d.span?.column || 1;
           const loc = line > 0 ? `Line ${line}:${col}` : 'Program';

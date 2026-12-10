@@ -445,6 +445,35 @@ impl Mill3DialectKind {
 }
 
 #[derive(Debug, Clone)]
+struct CertStageSurface {
+    surface: crate::workholding_stages::StageInitialSurface,
+    stage_initial_z_um: Vec<i64>,
+    datum_shift_x_mm: f64,
+    datum_shift_y_mm: f64,
+}
+
+impl CertStageSurface {
+    fn unshift_mm(&self, x_um: i64, y_um: i64) -> (f64, f64) {
+        (
+            (x_um as f64) / 1000.0 - self.datum_shift_x_mm,
+            (y_um as f64) / 1000.0 - self.datum_shift_y_mm,
+        )
+    }
+
+    fn is_open_air(&self, x_um: i64, y_um: i64) -> bool {
+        let (ux, uy) = self.unshift_mm(x_um, y_um);
+        self.surface.is_open_air_xy(ux, uy)
+    }
+
+    fn nearest_stage_index(&self, x_um: i64, y_um: i64) -> usize {
+        let (ux, uy) = self.unshift_mm(x_um, y_um);
+        let cx = ux.clamp(-self.surface.stock_half_x, self.surface.stock_half_x);
+        let cy = uy.clamp(-self.surface.stock_half_y, self.surface.stock_half_y);
+        self.surface.stage_index_at(cx, cy).unwrap_or(0)
+    }
+}
+
+#[derive(Debug, Clone)]
 struct Mill3Envelope {
     dialect: Mill3DialectKind,
     bounds: AxisBoundsUm,
@@ -454,6 +483,7 @@ struct Mill3Envelope {
     vise_z_um: i64,
     keep_outs: Vec<KeepOutBoxUm>,
     stage_keep_outs: Vec<Vec<KeepOutBoxUm>>,
+    stage_surface: Option<CertStageSurface>,
     holder_rad_um: i64,
     flute_len_um: i64,
 }
@@ -864,6 +894,7 @@ fn build_mill3_envelope(
     let mut vise_z: f64 = -50.0;
     let mut keep_outs = Vec::new();
     let mut stage_keep_outs = Vec::new();
+    let mut stage_surface: Option<CertStageSurface> = None;
     if let Some(setup) = setup_opt {
         if let Some(rz) = eval_qty_mm(setup.safety.get("retract_z")) {
             retract_z = rz;
@@ -892,19 +923,30 @@ fn build_mill3_envelope(
                     .map(str::to_string)
                     .or_else(|| v.as_qty().map(|q| format!("{}", q.value.round() as usize)))
             });
-            let start_idx = setup
-                .workholding
-                .get("_ms_start_stage")
-                .and_then(EvalVal::as_qty)
-                .map(|q| q.value.round() as usize)
-                .or_else(|| {
-                    dsl_only
-                        .as_deref()
-                        .or(dsl_resume.as_deref())
-                        .and_then(|sel| crate::workholding_stages::resolve_stage_selector(&cfg, sel))
-                })
-                .unwrap_or(0);
-            for st in cfg.stages.iter().skip(start_idx) {
+            let emitted_indices: Vec<usize> = match setup.workholding.get("_ms_emitted_stages") {
+                Some(EvalVal::List(vs)) if !vs.is_empty() => vs
+                    .iter()
+                    .filter_map(|v| v.as_qty().map(|q| q.value.round() as usize))
+                    .filter(|&i| i < cfg.stages.len())
+                    .collect(),
+                _ => {
+                    let start_idx = setup
+                        .workholding
+                        .get("_ms_start_stage")
+                        .and_then(EvalVal::as_qty)
+                        .map(|q| q.value.round() as usize)
+                        .or_else(|| {
+                            dsl_only
+                                .as_deref()
+                                .or(dsl_resume.as_deref())
+                                .and_then(|sel| crate::workholding_stages::resolve_stage_selector(&cfg, sel))
+                        })
+                        .unwrap_or(0);
+                    (start_idx..cfg.stages.len()).collect()
+                }
+            };
+            for s_idx in emitted_indices {
+                let st = &cfg.stages[s_idx];
                 let boxes: Vec<KeepOutBoxUm> = st
                     .clamps
                     .iter()
@@ -922,6 +964,24 @@ fn build_mill3_envelope(
             }
             if let Some(first) = stage_keep_outs.first() {
                 keep_outs = first.clone();
+            }
+            if let Some(surf) = crate::workholding_stages::setup_stage_initial_surface(exp, setup) {
+                if surf.has_raised_initial_stock() {
+                    clearance_z = (surf.max_initial_z.max(0.0) + clearance_z).min(retract_z);
+                }
+                if surf.has_nonuniform_initial_z() {
+                    let stage_initial_z_um = surf
+                        .stage_initial_z
+                        .iter()
+                        .map(|&z| mm_to_um(z))
+                        .collect();
+                    stage_surface = Some(CertStageSurface {
+                        surface: surf,
+                        stage_initial_z_um,
+                        datum_shift_x_mm: datum_frame.shift_x,
+                        datum_shift_y_mm: datum_frame.shift_y,
+                    });
+                }
             }
         } else {
             keep_outs = extract_keep_outs(setup);
@@ -951,6 +1011,7 @@ fn build_mill3_envelope(
         vise_z_um: mm_to_um(vise_z),
         keep_outs,
         stage_keep_outs,
+        stage_surface,
         holder_rad_um: 0,
         flute_len_um: 0,
     }
@@ -2720,6 +2781,11 @@ fn check_mill3_wasm(env: &Mill3Envelope, gcode: &str) -> Result<usize, GateRejec
     let mut cur_y: i64 = 0;
     let mut cur_z: i64 = env.retract_z_um;
     let mut deepest_cut_z: i64 = 0;
+    let mut stage_deepest_cut_z: Vec<i64> = env
+        .stage_surface
+        .as_ref()
+        .map(|s| s.stage_initial_z_um.clone())
+        .unwrap_or_default();
     let mut ended = false;
     let mut stage_idx: usize = 0;
 
@@ -3316,15 +3382,67 @@ fn check_mill3_wasm(env: &Mill3Envelope, gcode: &str) -> Result<usize, GateRejec
                     ),
                 });
             }
-            if post_z < cur_z && post_z < deepest_cut_z + env.plunge_margin_z_um {
-                return Err(GateReject {
-                    line: b.line_no,
-                    code: "RAPID_PLUNGE_INTO_UNCUT_STOCK".into(),
-                    message: format!(
-                        "Rapid G00 plunges to Z={post_z}um below cleared depth + margin ({}um).",
-                        deepest_cut_z + env.plunge_margin_z_um
-                    ),
-                });
+            if post_z < cur_z {
+                if let Some(ref surf) = env.stage_surface {
+                    if !surf.is_open_air(post_x, post_y) {
+                        let s_owner = surf.nearest_stage_index(post_x, post_y);
+                        let local_cleared_z = stage_deepest_cut_z
+                            .get(s_owner)
+                            .copied()
+                            .unwrap_or(deepest_cut_z);
+                        if post_z < local_cleared_z + env.plunge_margin_z_um {
+                            return Err(GateReject {
+                                line: b.line_no,
+                                code: "RAPID_PLUNGE_INTO_UNCUT_STOCK".into(),
+                                message: format!(
+                                    "Rapid G00 plunges to Z={post_z}um below stage {} cleared surface + margin ({}um).",
+                                    s_owner + 1,
+                                    local_cleared_z + env.plunge_margin_z_um
+                                ),
+                            });
+                        }
+                    }
+                } else if post_z < deepest_cut_z + env.plunge_margin_z_um {
+                    return Err(GateReject {
+                        line: b.line_no,
+                        code: "RAPID_PLUNGE_INTO_UNCUT_STOCK".into(),
+                        message: format!(
+                            "Rapid G00 plunges to Z={post_z}um below cleared depth + margin ({}um).",
+                            deepest_cut_z + env.plunge_margin_z_um
+                        ),
+                    });
+                }
+            }
+        }
+
+        // Track per-stage cleared Z surface across cutting moves when stage_surface is active
+        if let Some(ref surf) = env.stage_surface {
+            if !is_end && !is_home && !b.has_m(6) {
+                let cut_z_opt = if is_canned_start {
+                    Some(tz)
+                } else if is_canned_cont {
+                    Some(canned_z)
+                } else if is_cut {
+                    Some(tz)
+                } else {
+                    None
+                };
+                if let Some(cz) = cut_z_opt {
+                    // Sample 5 points along the XY move so full-width passes spanning open air -> stock -> open air
+                    // update every stage region they sweep across.
+                    for k in 0..=4 {
+                        let sx_um = cur_x + ((tx - cur_x) * k) / 4;
+                        let sy_um = cur_y + ((ty - cur_y) * k) / 4;
+                        if !surf.is_open_air(sx_um, sy_um) {
+                            let s_owner = surf.nearest_stage_index(sx_um, sy_um);
+                            if let Some(entry) = stage_deepest_cut_z.get_mut(s_owner) {
+                                if cz < *entry {
+                                    *entry = cz;
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -5112,13 +5230,10 @@ pub fn certify_program(req: &CertifyRequest, exec_opts: &CertifyExecOptions) -> 
             note: fallback_note,
         };
     };
-    let exp = if exp.flavor == "mill_3axis"
-        && (opts.mill3_post.only_stage.is_some() || opts.mill3_post.resume_from_stage.is_some())
-    {
-        crate::workholding_stages::distribute_multistage_program_with_filter(
+    let exp = if exp.flavor == "mill_3axis" {
+        crate::workholding_stages::distribute_multistage_program_with_options(
             &exp,
-            opts.mill3_post.only_stage.as_deref(),
-            opts.mill3_post.resume_from_stage.as_deref(),
+            &opts.mill3_post,
         )
     } else {
         exp
@@ -5859,6 +5974,7 @@ mod tests {
                 z_max: 25_000,
             }],
             stage_keep_outs: Vec::new(),
+            stage_surface: None,
             holder_rad_um: 20_000,
             flute_len_um: 20_000,
         };

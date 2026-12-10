@@ -155,20 +155,24 @@ pub(crate) fn allowed_op_keys(kind: &str) -> Option<&'static [&'static str]> {
             "sub_work_offset", "c_phase_sync", "seat_mode",
         ]),
         "tailstock" => Some(&["action", "center_z", "mode", "pre_centered"]),
-        "dwell" => Some(&["seconds", "dwell"]),
+        "dwell" => Some(&["seconds", "dwell", "stages", "skip_stages"]),
         "center_drill" | "spot_drill" => Some(&[
             "tool", "at", "z_top", "z_bottom", "depth", "order", "speed", "feed", "coolant", "datum_tag", "datum_tags",
+            "stages", "skip_stages",
         ]),
         "countersink" => Some(&[
             "tool", "at", "z_top", "z_face", "z_bottom", "depth",
             "dia", "csk_dia", "hole_dia", "tip_offset", "passes", "max_step", "angle", "comp_mode",
             "order", "speed", "feed", "coolant", "datum_tag", "datum_tags",
+            "stages", "skip_stages",
         ]),
         "drill" => Some(&[
             "tool", "at", "z_top", "z_bottom", "depth", "depth_ref", "max_drill_tip_z", "peck", "peck_mode", "order", "speed", "feed", "coolant", "datum_tag", "datum_tags",
+            "stages", "skip_stages",
         ]),
         "ream" => Some(&[
             "tool", "at", "z_top", "z_bottom", "depth", "order", "speed", "feed", "coolant", "datum_tag", "datum_tags",
+            "stages", "skip_stages",
         ]),
         "bore" | "circle_mill" => Some(&[
             "tool", "at", "dia", "z_top", "z_bottom", "depth",
@@ -176,35 +180,40 @@ pub(crate) fn allowed_op_keys(kind: &str) -> Option<&'static [&'static str]> {
             "finish_pass", "finish_feed", "finish_step_down", "finish_speed",
             "lead_in", "lead_out", "comp_mode", "entry", "helix_ramp", "spring_pass",
             "order", "speed", "feed", "coolant", "datum_tag", "datum_tags",
+            "stages", "skip_stages",
         ]),
         "tap" => Some(&[
             "tool", "at", "z_top", "z_bottom", "depth", "through", "spec", "order", "speed", "feed", "coolant",
-            "datum_tag", "datum_tags",
+            "datum_tag", "datum_tags", "stages", "skip_stages",
         ]),
         "thread_mill" => Some(&[
             "tool", "at", "spec", "z_top", "z_bottom", "depth", "side", "hand", "direction",
             "passes", "spring_pass", "comp_mode", "order", "speed", "feed", "coolant",
-            "datum_tag", "datum_tags",
+            "datum_tag", "datum_tags", "stages", "skip_stages",
         ]),
         "face_mill" => Some(&[
             "tool", "boundary", "contour", "from_z", "to_z", "stage_z", "step_down", "step_over", "pattern", "speed", "feed", "coolant",
+            "stages", "skip_stages",
         ]),
         "pocket" => Some(&[
             "tool", "boundary", "contour", "islands", "z_top", "z_bottom", "depth",
             "step_down", "step_over", "strategy", "open_sides", "micro_lift", "max_engagement", "chip_thinning",
             "entry", "leave_wall", "leave_floor", "plunge_feed",
             "comp_mode", "verify_size", "in_process_probe", "speed", "feed", "coolant", "datum_tag", "datum_tags",
+            "stages", "skip_stages",
         ]),
         "rest_pocket" => Some(&[
             "tool", "from_tool", "prev_tool", "prev_tool_dia", "boundary", "contour", "islands", "z_top", "z_bottom", "depth",
             "step_down", "step_over", "entry", "leave_wall", "leave_floor",
             "speed", "feed", "coolant", "datum_tag", "datum_tags",
+            "stages", "skip_stages",
         ]),
         "profile_outside" => Some(&[
             "tool", "contour", "path", "sides", "z_top", "z_bottom", "depth", "step_down", "step_over",
             "leave_wall", "leave_floor", "lead_in", "lead_out", "finish_allowance",
             "entry", "helix_ramp",
             "comp_mode", "verify_size", "in_process_probe", "speed", "feed", "coolant", "datum_tag", "datum_tags",
+            "stages", "skip_stages",
         ]),
         "profile_inside" => Some(&[
             "tool", "contour", "path", "from_tool", "prev_tool", "prev_tool_dia",
@@ -212,40 +221,46 @@ pub(crate) fn allowed_op_keys(kind: &str) -> Option<&'static [&'static str]> {
             "leave_wall", "leave_floor", "lead_in", "lead_out", "finish_allowance",
             "entry", "helix_ramp",
             "comp_mode", "verify_size", "in_process_probe", "speed", "feed", "coolant", "datum_tag", "datum_tags",
+            "stages", "skip_stages",
         ]),
         "slot" => Some(&[
             "tool", "path", "contour", "boundary", "width", "leave_wall", "z_top", "z_bottom",
             "depth", "step_down", "entry", "speed", "feed", "coolant", "datum_tag", "datum_tags",
+            "stages", "skip_stages",
         ]),
         "t_slot" => Some(&[
             "tool", "from", "to", "center", "length", "angle", "z_top", "z_bottom", "depth",
             "slot_width", "neck_width", "entry", "entry_at", "entry_dia", "step_over",
             "speed", "feed", "plunge_feed", "coolant", "datum_tag", "datum_tags",
+            "stages", "skip_stages",
         ]),
         "engrave" => Some(&[
             "tool", "text", "at", "height", "depth", "z_face", "z_top", "angle", "align",
             "spacing", "speed", "feed", "plunge_feed", "coolant", "datum_tag", "datum_tags",
+            "stages", "skip_stages",
         ]),
         "level_rough" => Some(&[
             "tool", "boundary", "contour", "islands", "z_top", "z_bottom", "step_down",
             "step_over", "leave_stock", "leave_wall", "leave_floor", "entry", "moves",
-            "speed", "feed", "coolant",
+            "speed", "feed", "coolant", "stages", "skip_stages",
         ]),
         "surface_finish" => Some(&[
             "tool", "boundary", "contour", "z_top", "z_bottom", "step_over", "scallop",
-            "moves", "speed", "feed", "coolant",
+            "moves", "speed", "feed", "coolant", "stages", "skip_stages",
         ]),
         "edge_break" => Some(&[
             "tool", "contour", "path", "side", "size", "z_face", "z_top", "floor_z", "tip_offset", "speed", "feed", "coolant",
+            "stages", "skip_stages",
         ]),
         "sampled_surface" | "raw_toolpath" => Some(&[
             "tool", "boundary", "moves", "retract_z", "z_top", "z_bottom", "speed", "feed", "coolant",
+            "stages", "skip_stages",
         ]),
         "sampled_5axis" => Some(&[
             "tool", "moves", "rtcp", "feed_mode", "speed", "feed", "coolant",
         ]),
         "clamp_swap" => Some(&["pause_reason", "release_clamps", "install_clamps", "stage_name"]),
-        "optional_stop" => Some(&["reason", "pause_reason", "note", "stage"]),
+        "optional_stop" => Some(&["reason", "pause_reason", "note", "stage", "stages", "skip_stages"]),
         "reclamp" => Some(&["action", "instruction", "release", "release_clamps", "seats"]),
         "datum_pickup" => Some(&[
             "feature_type", "flip_note", "from_datum", "manual_method", "manual_note",
@@ -255,7 +270,7 @@ pub(crate) fn allowed_op_keys(kind: &str) -> Option<&'static [&'static str]> {
             "c", "manual_method", "manual_note", "probe_tool", "rotation", "seed", "tol", "work_offset", "xy", "z",
         ]),
         "bar_stop" => Some(&["tool", "z", "dia", "pause_note", "feed"]),
-        "check_tool" => Some(&["tool", "mode", "tol", "manual_note", "stage"]),
+        "check_tool" => Some(&["tool", "mode", "tol", "manual_note", "stage", "stages", "skip_stages"]),
         "probe_adjust" => Some(crate::inprocess_probe::PROBE_ADJUST_KEYS),
         _ => None,
     }
@@ -2017,6 +2032,9 @@ fn check_unknown_keys(
     let mut keys: Vec<&String> = fields.keys().collect();
     keys.sort();
     for k in keys {
+        if k.starts_with('_') {
+            continue;
+        }
         if !allowed.contains(&k.as_str()) {
             report.add_error(
                 "CNC-U00",

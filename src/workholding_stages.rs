@@ -1392,15 +1392,175 @@ pub fn resolve_stage_selector(cfg: &StageConfig, selector: &str) -> Option<usize
         .or_else(|| cfg.stages.iter().position(|st| norm(&st.name).contains(&needle)))
 }
 
-/// Optional per-stage Z override for `face_mill` (`stage_z: [stage(name: "Stage 1A", from_z: 0.3mm, to_z: 0mm), ...]`).
+/// Optional per-stage Z override for `face_mill`
+/// (`stage_z: [stage(name: "Stage 1A", skip: true, already_at_z: -1.5mm), stage(name: "Stage 1B", from_z: 0.3mm, to_z: -1.5mm)]`).
 #[derive(Debug, Clone, Copy)]
 pub struct FaceMillStageZOverride {
     pub from_z: Option<f64>,
     pub to_z: Option<f64>,
     pub step_down: Option<f64>,
+    pub skip: bool,
+    pub already_at_z: Option<f64>,
 }
 
-/// Parse optional `stage_z: [...]` per-stage Z allowances on a `face_mill` op.
+/// Resolved per-stage Z state for a `face_mill` operation across all declared workholding stages.
+#[derive(Debug, Clone, Copy)]
+pub struct StageZState {
+    /// Initial stock top Z in this stage's XY region before this setup runs.
+    pub initial_z: f64,
+    /// Finished top Z in this stage's XY region after this `face_mill` completes (or `already_at_z` if skipped).
+    pub finished_z: f64,
+    /// Optional per-stage `step_down` override.
+    pub step_down: Option<f64>,
+    /// True when facing is skipped in this stage (`skip: true`, `from_z == to_z`, `skip_stages`, or runtime recovery override).
+    pub skipped: bool,
+}
+
+/// Per-operation stage allow/deny filter (`stages: [...]` and/or `skip_stages: [...]`).
+#[derive(Debug, Clone)]
+pub struct OpStageFilter {
+    /// `allowed[s]` is true if stage `s` is permitted for this operation.
+    pub allowed: Vec<bool>,
+    /// True if the user explicitly specified `stages:` or `skip_stages:` on this step or operation.
+    pub is_filtered: bool,
+    /// Names of stages explicitly excluded by this filter.
+    pub excluded_stage_names: Vec<String>,
+}
+
+impl OpStageFilter {
+    pub fn allow_all(n_stages: usize) -> Self {
+        Self {
+            allowed: vec![true; n_stages],
+            is_filtered: false,
+            excluded_stage_names: Vec::new(),
+        }
+    }
+
+    pub fn any_excluded(&self) -> bool {
+        self.allowed.iter().any(|&a| !a)
+    }
+
+    pub fn apply_skip_all_override(&mut self, cfg: &StageConfig, stage_idx: usize) {
+        if stage_idx < self.allowed.len() && self.allowed[stage_idx] {
+            self.allowed[stage_idx] = false;
+            self.is_filtered = true;
+            if !self.excluded_stage_names.contains(&cfg.stages[stage_idx].name) {
+                self.excluded_stage_names.push(cfg.stages[stage_idx].name.clone());
+            }
+        }
+    }
+}
+
+fn parse_stage_selector_eval_list(
+    val: &EvalVal,
+    cfg: &StageConfig,
+    field_name: &str,
+) -> (Vec<usize>, Vec<String>) {
+    let mut indices = Vec::new();
+    let mut errors = Vec::new();
+    let items: Vec<&EvalVal> = match val {
+        EvalVal::List(list) => list.iter().collect(),
+        single => vec![single],
+    };
+    for it in items {
+        let stage_idx = if let Some(s) = it.as_str() {
+            resolve_stage_selector(cfg, s)
+        } else if let Some(q) = it.as_qty() {
+            let n = q.value.round() as isize;
+            if n >= 1 && (n as usize) <= cfg.stages.len() {
+                Some((n - 1) as usize)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        match stage_idx {
+            Some(idx) => {
+                if !indices.contains(&idx) {
+                    indices.push(idx);
+                }
+            }
+            None => {
+                errors.push(format!(
+                    "{field_name} references an unknown workholding stage (valid stages: {}).",
+                    cfg.stages
+                        .iter()
+                        .map(|s| format!("\"{}\"", s.name))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+        }
+    }
+    (indices, errors)
+}
+
+/// Parse optional `stages: [...]` (allow-list) and `skip_stages: [...]` (deny-list) on an op
+/// (including inherited step-level `_step_stages` / `_step_skip_stages`).
+pub fn parse_op_stage_filter(
+    op: &ExpandedOp,
+    cfg: &StageConfig,
+) -> (OpStageFilter, Vec<String>) {
+    let n = cfg.stages.len();
+    let mut allowed = vec![true; n];
+    let mut is_filtered = false;
+    let mut errors = Vec::new();
+
+    for key in ["stages", "_step_stages"] {
+        if let Some(val) = op.fields.get(key) {
+            is_filtered = true;
+            let (idxs, errs) = parse_stage_selector_eval_list(
+                val,
+                cfg,
+                if key == "_step_stages" { "step stages" } else { "stages" },
+            );
+            errors.extend(errs);
+            for (s, a) in allowed.iter_mut().enumerate() {
+                if !idxs.contains(&s) {
+                    *a = false;
+                }
+            }
+        }
+    }
+    for key in ["skip_stages", "_step_skip_stages"] {
+        if let Some(val) = op.fields.get(key) {
+            is_filtered = true;
+            let (idxs, errs) = parse_stage_selector_eval_list(
+                val,
+                cfg,
+                if key == "_step_skip_stages" {
+                    "step skip_stages"
+                } else {
+                    "skip_stages"
+                },
+            );
+            errors.extend(errs);
+            for idx in idxs {
+                if idx < allowed.len() {
+                    allowed[idx] = false;
+                }
+            }
+        }
+    }
+    let excluded_stage_names: Vec<String> = cfg
+        .stages
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !allowed[*i])
+        .map(|(_, st)| st.name.clone())
+        .collect();
+    (
+        OpStageFilter {
+            allowed,
+            is_filtered,
+            excluded_stage_names,
+        },
+        errors,
+    )
+}
+
+/// Parse optional `stage_z: [...]` per-stage Z allowances / skip / pre-machined Z on a `face_mill` op.
 pub fn parse_face_mill_stage_z(
     op: &ExpandedOp,
     cfg: &StageConfig,
@@ -1412,7 +1572,7 @@ pub fn parse_face_mill_stage_z(
     };
     for item in items {
         let EvalVal::Call { name, args, kwargs } = item else {
-            errors.push("stage_z entries must be stage(name: \"...\", from_z: ..., to_z: ...) calls.".into());
+            errors.push("stage_z entries must be stage(name: \"...\", from_z: ..., to_z: ..., skip: ..., already_at_z: ...) calls.".into());
             continue;
         };
         if name != "stage" && name != "stage_z" {
@@ -1442,13 +1602,17 @@ pub fn parse_face_mill_stage_z(
         let fz = eval_mm(kwargs.get("from_z"));
         let tz = eval_mm(kwargs.get("to_z"));
         let sd = eval_mm(kwargs.get("step_down"));
-        if let (Some(f), Some(t)) = (fz, tz) {
-            if f < t - 1e-6 {
-                errors.push(format!(
-                    "stage_z for '{}' has from_z ({f:.3}mm) below to_z ({t:.3}mm).",
-                    cfg.stages[s_idx].name
-                ));
-                continue;
+        let skip = kwargs.get("skip").and_then(EvalVal::as_bool).unwrap_or(false);
+        let already_at_z = eval_mm(kwargs.get("already_at_z"));
+        if !skip {
+            if let (Some(f), Some(t)) = (fz, tz) {
+                if f < t - 1e-6 {
+                    errors.push(format!(
+                        "stage_z for '{}' has from_z ({f:.3}mm) below to_z ({t:.3}mm).",
+                        cfg.stages[s_idx].name
+                    ));
+                    continue;
+                }
             }
         }
         out.insert(
@@ -1457,10 +1621,61 @@ pub fn parse_face_mill_stage_z(
                 from_z: fz,
                 to_z: tz,
                 step_down: sd,
+                skip,
+                already_at_z,
             },
         );
     }
     (out, errors)
+}
+
+/// Resolve concrete per-stage `StageZState` for a `face_mill` operation combining op defaults,
+/// DSL `stage_z`, op/step `stages`/`skip_stages` filter, and optional runtime recovery overrides.
+pub fn resolve_face_mill_stage_states(
+    op: &ExpandedOp,
+    cfg: &StageConfig,
+    stage_z_map: &HashMap<usize, FaceMillStageZOverride>,
+    filter: &OpStageFilter,
+    recovery_overrides: &HashMap<usize, crate::motion::StageRecoveryOverride>,
+) -> Vec<StageZState> {
+    let op_from_z = eval_mm(op.fields.get("from_z")).unwrap_or(1.0);
+    let op_to_z = eval_mm(op.fields.get("to_z")).unwrap_or(0.0);
+    (0..cfg.stages.len())
+        .map(|s_idx| {
+            let ov = stage_z_map.get(&s_idx);
+            let rec = recovery_overrides.get(&s_idx);
+            let eff_to_z = ov.and_then(|o| o.to_z).unwrap_or(op_to_z);
+            let eff_from_z = rec
+                .and_then(|r| r.from_z_mm)
+                .or_else(|| ov.and_then(|o| o.from_z))
+                .unwrap_or(op_from_z);
+            let eff_step_down = ov.and_then(|o| o.step_down);
+            let explicitly_skipped = !filter.allowed.get(s_idx).copied().unwrap_or(true)
+                || ov.is_some_and(|o| o.skip)
+                || rec.is_some_and(|r| r.skip_facing || r.skip_all_ops);
+            let zero_removal = (eff_from_z - eff_to_z).abs() <= 1e-6;
+            let skipped = explicitly_skipped || zero_removal;
+            if skipped {
+                let pre_z = rec
+                    .and_then(|r| r.already_at_z_mm)
+                    .or_else(|| ov.and_then(|o| o.already_at_z))
+                    .unwrap_or(eff_to_z);
+                StageZState {
+                    initial_z: pre_z,
+                    finished_z: pre_z,
+                    step_down: eff_step_down,
+                    skipped: true,
+                }
+            } else {
+                StageZState {
+                    initial_z: eff_from_z,
+                    finished_z: eff_to_z,
+                    step_down: eff_step_down,
+                    skipped: false,
+                }
+            }
+        })
+        .collect()
 }
 
 /// Extract world-space `(x_min, x_max, y_min, y_max)` bounds for a `face_mill` with optional
@@ -1730,9 +1945,75 @@ pub struct FaceMillStagePlan {
     /// Stage/row seams where active clamps clipped `blend_overlap_mm` below half the requested overlap:
     /// `(stage_idx, pass_y, achieved_overlap_mm)`.
     pub clipped_blend_overlaps: Vec<(usize, f64, f64)>,
+    /// Per-stage resolved initial/finished Z and skip flags (empty when constructed directly without op context).
+    pub stage_z_states: Vec<StageZState>,
 }
 
 impl FaceMillStagePlan {
+    /// Returns the stage index owning grid cell at `(x, y)`, or `None` if outside the stock rectangle.
+    pub fn cell_stage_at(&self, x: f64, y: f64) -> Option<usize> {
+        if self.grid_nx == 0 || self.grid_ny == 0 || self.cell_stage.is_empty() {
+            return None;
+        }
+        let half_x = self.stock_sx * 0.5;
+        let half_y = self.stock_sy * 0.5;
+        if x < -half_x - 1e-4 || x > half_x + 1e-4 || y < -half_y - 1e-4 || y > half_y + 1e-4 {
+            return None;
+        }
+        let dx = self.stock_sx / (self.grid_nx as f64);
+        let dy = self.stock_sy / (self.grid_ny as f64);
+        let ix = (((x + half_x) / dx).floor() as isize).clamp(0, (self.grid_nx as isize) - 1) as usize;
+        let iy = (((y + half_y) / dy).floor() as isize).clamp(0, (self.grid_ny as isize) - 1) as usize;
+        self.cell_stage[iy * self.grid_nx + ix]
+    }
+
+    /// Returns the local initial stock top Z at `(x, y)` when `stage_z_states` is populated.
+    pub fn initial_z_for_point(&self, x: f64, y: f64) -> Option<f64> {
+        let st = self.cell_stage_at(x, y)?;
+        self.stage_z_states.get(st).map(|s| s.initial_z)
+    }
+
+    /// Returns the local finished top Z within radius `r` of `(x, y)` when `stage_z_states` is populated.
+    pub fn finished_z_for_point(&self, x: f64, y: f64, r: f64) -> Option<f64> {
+        if self.grid_nx == 0 || self.grid_ny == 0 || self.cell_stage.is_empty() || self.stage_z_states.is_empty() {
+            return None;
+        }
+        let half_x = self.stock_sx * 0.5;
+        let half_y = self.stock_sy * 0.5;
+        let dx = self.stock_sx / (self.grid_nx as f64);
+        let dy = self.stock_sy / (self.grid_ny as f64);
+        let rad = r.max(0.5);
+        if x + rad < -half_x || x - rad > half_x || y + rad < -half_y || y - rad > half_y {
+            return None;
+        }
+        let ix_min = (((x - rad + half_x) / dx).floor() as isize)
+            .clamp(0, (self.grid_nx as isize) - 1) as usize;
+        let ix_max = (((x + rad + half_x) / dx).ceil() as isize)
+            .clamp(0, (self.grid_nx as isize) - 1) as usize;
+        let iy_min = (((y - rad + half_y) / dy).floor() as isize)
+            .clamp(0, (self.grid_ny as isize) - 1) as usize;
+        let iy_max = (((y + rad + half_y) / dy).ceil() as isize)
+            .clamp(0, (self.grid_ny as isize) - 1) as usize;
+        let rad2 = rad * rad;
+        let mut out_z: Option<f64> = None;
+        for iy in iy_min..=iy_max {
+            let gy = -half_y + (iy as f64 + 0.5) * dy;
+            let dy_c = gy - y;
+            for ix in ix_min..=ix_max {
+                let gx = -half_x + (ix as f64 + 0.5) * dx;
+                let dx_c = gx - x;
+                if dx_c * dx_c + dy_c * dy_c <= rad2 + (dx * dx + dy * dy) * 0.5 {
+                    if let Some(st) = self.cell_stage[iy * self.grid_nx + ix] {
+                        if let Some(state) = self.stage_z_states.get(st) {
+                            out_z = Some(out_z.map_or(state.finished_z, |z| z.max(state.finished_z)));
+                        }
+                    }
+                }
+            }
+        }
+        out_z
+    }
+
     /// Returns the earliest stage index by which the stock region within radius `r` of `(x, y)`
     /// has been completely faced. Returns `0` if `(x, y)` lies outside the stock rectangle.
     pub fn ready_stage_for_point(&self, x: f64, y: f64, r: f64) -> usize {
@@ -1813,10 +2094,310 @@ impl FaceMillStagePlan {
         }
         true
     }
+
+    /// Per-stage Z-aware readiness query: returns the earliest stage index by which the region
+    /// within radius `r` of `(x, y)` has been faced down to/past `op_z_top`, accounting for
+    /// skipped/pre-machined stages (`already_at_z`) and different per-stage `to_z` values.
+    pub fn ready_stage_for_point_at_z(&self, x: f64, y: f64, r: f64, op_z_top: f64) -> usize {
+        if self.stage_z_states.is_empty() {
+            return self.ready_stage_for_point(x, y, r);
+        }
+        if self.grid_nx == 0 || self.grid_ny == 0 || self.cell_stage.is_empty() {
+            return 0;
+        }
+        let half_x = self.stock_sx * 0.5;
+        let half_y = self.stock_sy * 0.5;
+        let dx = self.stock_sx / (self.grid_nx as f64);
+        let dy = self.stock_sy / (self.grid_ny as f64);
+        let rad = r.max(0.5);
+        if x + rad < -half_x || x - rad > half_x || y + rad < -half_y || y - rad > half_y {
+            return 0;
+        }
+        let ix_min = (((x - rad + half_x) / dx).floor() as isize)
+            .clamp(0, (self.grid_nx as isize) - 1) as usize;
+        let ix_max = (((x + rad + half_x) / dx).ceil() as isize)
+            .clamp(0, (self.grid_nx as isize) - 1) as usize;
+        let iy_min = (((y - rad + half_y) / dy).floor() as isize)
+            .clamp(0, (self.grid_ny as isize) - 1) as usize;
+        let iy_max = (((y + rad + half_y) / dy).ceil() as isize)
+            .clamp(0, (self.grid_ny as isize) - 1) as usize;
+        let rad2 = rad * rad;
+        let mut max_stage = 0usize;
+        for iy in iy_min..=iy_max {
+            let gy = -half_y + (iy as f64 + 0.5) * dy;
+            let dy_c = gy - y;
+            for ix in ix_min..=ix_max {
+                let gx = -half_x + (ix as f64 + 0.5) * dx;
+                let dx_c = gx - x;
+                if dx_c * dx_c + dy_c * dy_c <= rad2 + (dx * dx + dy * dy) * 0.5 {
+                    if let Some(st) = self.cell_stage[iy * self.grid_nx + ix] {
+                        if let Some(state) = self.stage_z_states.get(st) {
+                            if !state.skipped
+                                && state.finished_z < state.initial_z - 1e-6
+                                && (op_z_top <= state.finished_z + 0.05
+                                    || op_z_top < state.initial_z - 0.05)
+                                && st > max_stage
+                            {
+                                max_stage = st;
+                            }
+                        } else if st > max_stage {
+                            max_stage = st;
+                        }
+                    }
+                }
+            }
+        }
+        max_stage
+    }
+}
+
+/// Per-stage initial & finished Z surface map for a multi-stage setup, shared across
+/// compiler, hole clearance, voxel simulator, CAD solid preview, and formal certifier.
+#[derive(Debug, Clone)]
+pub struct StageInitialSurface {
+    pub cfg: StageConfig,
+    pub stage_initial_z: Vec<f64>,
+    pub stage_finished_z: Vec<f64>,
+    pub stage_skipped: Vec<bool>,
+    pub max_initial_z: f64,
+    pub min_initial_z: f64,
+    pub face_plan: Option<FaceMillStagePlan>,
+    pub face_tool_rad_mm: f64,
+    pub stock_half_x: f64,
+    pub stock_half_y: f64,
+}
+
+impl StageInitialSurface {
+    pub fn has_raised_initial_stock(&self) -> bool {
+        self.max_initial_z > 1e-4
+    }
+
+    pub fn has_pre_machined_stage(&self) -> bool {
+        self.stage_initial_z.iter().any(|&z| z < -1e-4)
+    }
+
+    pub fn has_nonuniform_initial_z(&self) -> bool {
+        self.has_raised_initial_stock() || self.has_pre_machined_stage()
+    }
+
+    /// Returns true if `(x, y)` (in unshifted workpiece-center coordinates) is strictly outside
+    /// the stock block by at least `face_tool_rad_mm` (guaranteed open air for face-mill plunge).
+    pub fn is_open_air_xy(&self, x: f64, y: f64) -> bool {
+        let m = self.face_tool_rad_mm.max(0.5);
+        x < -self.stock_half_x - m
+            || x > self.stock_half_x + m
+            || y < -self.stock_half_y - m
+            || y > self.stock_half_y + m
+    }
+
+    /// Returns the stage index owning `(x, y)` in unshifted workpiece-center coordinates.
+    pub fn stage_index_at(&self, x: f64, y: f64) -> Option<usize> {
+        if let Some(ref plan) = self.face_plan {
+            if let Some(s) = plan.cell_stage_at(x, y) {
+                return Some(s);
+            }
+        }
+        if x < -self.stock_half_x - 1e-4
+            || x > self.stock_half_x + 1e-4
+            || y < -self.stock_half_y - 1e-4
+            || y > self.stock_half_y + 1e-4
+        {
+            return None;
+        }
+        // Fallback: earliest stage whose clamps do not cover (x, y)
+        let margin = self.cfg.clamp_clearance_mm.max(1.0);
+        self.cfg
+            .stages
+            .iter()
+            .position(|st| !st.clamps.iter().any(|c| c.blocks_xy(x, y, margin)))
+            .or(Some(0))
+    }
+
+    /// Returns the initial stock top Z at `(x, y)` (unshifted workpiece-center coordinates).
+    pub fn initial_z_at(&self, x: f64, y: f64) -> f64 {
+        if let Some(s) = self.stage_index_at(x, y) {
+            self.stage_initial_z.get(s).copied().unwrap_or(0.0)
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Extract per-stage initial & finished Z surface for a multi-stage setup (works both before
+/// and after `distribute_multistage_program_with_options`, including when stages are skipped).
+pub fn setup_stage_initial_surface(
+    prog: &ExpandedProgram,
+    setup: &ExpandedSetup,
+) -> Option<StageInitialSurface> {
+    let cfg = extract_stage_config_for_setup(setup)?;
+    let n_stages = cfg.stages.len();
+    if n_stages == 0 {
+        return None;
+    }
+    let (sx, sy) = effective_setup_stock_xy(prog, setup);
+    let cut_dir = setup
+        .safety
+        .get("cut_direction")
+        .and_then(EvalVal::as_str)
+        .unwrap_or("climb");
+
+    // 1. Prefer authoritative metadata recorded during multi-stage distribution
+    let meta_init: Option<Vec<f64>> = match setup.workholding.get("_ms_stage_initial_z") {
+        Some(EvalVal::List(vs)) if vs.len() == n_stages => {
+            Some(vs.iter().map(|v| eval_mm(Some(v)).unwrap_or(0.0)).collect())
+        }
+        _ => None,
+    };
+    let meta_fin: Option<Vec<f64>> = match setup.workholding.get("_ms_stage_finished_z") {
+        Some(EvalVal::List(vs)) if vs.len() == n_stages => {
+            Some(vs.iter().map(|v| eval_mm(Some(v)).unwrap_or(0.0)).collect())
+        }
+        _ => None,
+    };
+    let meta_skip: Option<Vec<bool>> = match setup.workholding.get("_ms_stage_face_skipped") {
+        Some(EvalVal::List(vs)) if vs.len() == n_stages => {
+            Some(vs.iter().map(|v| v.as_bool().unwrap_or(false)).collect())
+        }
+        _ => None,
+    };
+
+    // 2. Locate first face_mill op (or stored face metadata when all face_mill stages were skipped)
+    let first_face_op = setup
+        .steps
+        .iter()
+        .flat_map(|st| st.ops.iter())
+        .find(|op| op.kind == "face_mill");
+
+    let mut stage_initial_z = meta_init.unwrap_or_else(|| vec![0.0; n_stages]);
+    let mut stage_finished_z = meta_fin.unwrap_or_else(|| vec![0.0; n_stages]);
+    let mut stage_skipped = meta_skip.unwrap_or_else(|| vec![false; n_stages]);
+    let has_meta = setup.workholding.contains_key("_ms_stage_initial_z");
+
+    if !has_meta {
+        if let Some(fop) = first_face_op {
+            let (sz_map, _) = parse_face_mill_stage_z(fop, &cfg);
+            let (flt, _) = parse_op_stage_filter(fop, &cfg);
+            let states = resolve_face_mill_stage_states(fop, &cfg, &sz_map, &flt, &HashMap::new());
+            for (i, st) in states.iter().enumerate() {
+                stage_initial_z[i] = st.initial_z;
+                stage_finished_z[i] = st.finished_z;
+                stage_skipped[i] = st.skipped;
+            }
+        }
+    }
+
+    let mut face_tool_rad_mm = 0.0_f64;
+    let face_plan = if let Some(fop) = first_face_op {
+        let tname = fop.fields.get("tool").and_then(EvalVal::as_str).unwrap_or("");
+        prog.tools.get(tname).map(|tool| {
+            face_tool_rad_mm = eval_mm(tool.get("dia")).unwrap_or(50.0) * 0.5;
+            let min_to_z = stage_finished_z
+                .iter()
+                .copied()
+                .fold(eval_mm(fop.fields.get("to_z")).unwrap_or(0.0), f64::min);
+            let bounds = face_mill_boundary_bounds(prog, fop, cut_dir);
+            let layout = compute_face_mill_pass_layout_in_bounds(fop, tool, sx, sy, cut_dir, bounds);
+            let mut plan = plan_face_mill_stages_in_bounds(
+                &cfg,
+                sx,
+                sy,
+                tool,
+                min_to_z,
+                &layout.pass_ys,
+                layout.ae_each,
+                layout.x_left,
+                layout.x_right,
+                layout.is_one_way,
+                cut_dir,
+                bounds,
+            );
+            plan.stage_z_states = (0..n_stages)
+                .map(|i| StageZState {
+                    initial_z: stage_initial_z[i],
+                    finished_z: stage_finished_z[i],
+                    step_down: None,
+                    skipped: stage_skipped[i],
+                })
+                .collect();
+            plan
+        })
+    } else if let Some(tname) = setup.workholding.get("_ms_face_tool").and_then(EvalVal::as_str) {
+        prog.tools.get(tname).map(|tool| {
+            face_tool_rad_mm = eval_mm(tool.get("dia")).unwrap_or(50.0) * 0.5;
+            let min_to_z = stage_finished_z.iter().copied().fold(0.0, f64::min);
+            let mut synth_fields = HashMap::new();
+            synth_fields.insert("tool".into(), EvalVal::Str(tname.to_string()));
+            if let Some(so) = setup.workholding.get("_ms_face_step_over") {
+                synth_fields.insert("step_over".into(), so.clone());
+            }
+            if let Some(pat) = setup.workholding.get("_ms_face_pattern") {
+                synth_fields.insert("pattern".into(), pat.clone());
+            }
+            if let Some(bnd) = setup.workholding.get("_ms_face_boundary") {
+                synth_fields.insert("boundary".into(), bnd.clone());
+            }
+            let synth_op = ExpandedOp {
+                kind: "face_mill".into(),
+                fields: synth_fields,
+                setup_title: setup.title.clone(),
+                step_title: String::new(),
+                step_index: 0,
+                op_index: 0,
+                transform: Default::default(),
+                work_plane: None,
+                macro_trace: Vec::new(),
+                span: setup.span,
+            };
+            let bounds = face_mill_boundary_bounds(prog, &synth_op, cut_dir);
+            let layout = compute_face_mill_pass_layout_in_bounds(&synth_op, tool, sx, sy, cut_dir, bounds);
+            let mut plan = plan_face_mill_stages_in_bounds(
+                &cfg,
+                sx,
+                sy,
+                tool,
+                min_to_z,
+                &layout.pass_ys,
+                layout.ae_each,
+                layout.x_left,
+                layout.x_right,
+                layout.is_one_way,
+                cut_dir,
+                bounds,
+            );
+            plan.stage_z_states = (0..n_stages)
+                .map(|i| StageZState {
+                    initial_z: stage_initial_z[i],
+                    finished_z: stage_finished_z[i],
+                    step_down: None,
+                    skipped: stage_skipped[i],
+                })
+                .collect();
+            plan
+        })
+    } else {
+        None
+    };
+
+    let max_initial_z = stage_initial_z.iter().copied().fold(0.0_f64, f64::max);
+    let min_initial_z = stage_initial_z.iter().copied().fold(0.0_f64, f64::min);
+
+    Some(StageInitialSurface {
+        cfg,
+        stage_initial_z,
+        stage_finished_z,
+        stage_skipped,
+        max_initial_z,
+        min_initial_z,
+        face_plan,
+        face_tool_rad_mm,
+        stock_half_x: sx * 0.5,
+        stock_half_y: sy * 0.5,
+    })
 }
 
 /// Computes the unique `(to_z, FaceMillStagePlan)` list for all `face_mill` operations in `setup`.
-/// Deterministic both before and after `distribute_multistage_program`.
+/// Deterministic both before and after `distribute_multistage_program`, preserving per-stage
+/// initial/finished Z states (`stage_z_states`).
 pub fn face_mill_plans_for_setup(
     prog: &ExpandedProgram,
     setup: &ExpandedSetup,
@@ -1828,6 +2409,29 @@ pub fn face_mill_plans_for_setup(
         .get("cut_direction")
         .and_then(EvalVal::as_str)
         .unwrap_or("climb");
+    let meta_states: Option<Vec<StageZState>> = match (
+        setup.workholding.get("_ms_stage_initial_z"),
+        setup.workholding.get("_ms_stage_finished_z"),
+        setup.workholding.get("_ms_stage_face_skipped"),
+    ) {
+        (Some(EvalVal::List(inits)), Some(EvalVal::List(fins)), Some(EvalVal::List(skips)))
+            if inits.len() == cfg.stages.len()
+                && fins.len() == cfg.stages.len()
+                && skips.len() == cfg.stages.len() =>
+        {
+            Some(
+                (0..cfg.stages.len())
+                    .map(|i| StageZState {
+                        initial_z: eval_mm(inits.get(i)).unwrap_or(0.0),
+                        finished_z: eval_mm(fins.get(i)).unwrap_or(0.0),
+                        step_down: None,
+                        skipped: skips.get(i).and_then(EvalVal::as_bool).unwrap_or(false),
+                    })
+                    .collect(),
+            )
+        }
+        _ => None,
+    };
     let mut seen: Vec<(String, i64, i64)> = Vec::new();
     let mut out = Vec::new();
     for step in &setup.steps {
@@ -1839,13 +2443,16 @@ pub fn face_mill_plans_for_setup(
             let Some(tool) = prog.tools.get(tname) else {
                 continue;
             };
-            let raw_to_z = eval_mm(op.fields.get("to_z")).unwrap_or(0.0);
-            let (stage_z_map, _) = parse_face_mill_stage_z(op, cfg);
-            let min_stage_to_z = stage_z_map
-                .values()
-                .filter_map(|ov| ov.to_z)
-                .fold(raw_to_z, f64::min);
-            let plan_to_z = eval_mm(op.fields.get("_ms_plan_to_z")).unwrap_or(min_stage_to_z);
+            let (sz_map, _) = parse_face_mill_stage_z(op, cfg);
+            let (flt, _) = parse_op_stage_filter(op, cfg);
+            let states = meta_states.clone().unwrap_or_else(|| {
+                resolve_face_mill_stage_states(op, cfg, &sz_map, &flt, &HashMap::new())
+            });
+            let min_state_to_z = states
+                .iter()
+                .map(|s| s.finished_z)
+                .fold(eval_mm(op.fields.get("to_z")).unwrap_or(0.0), f64::min);
+            let plan_to_z = eval_mm(op.fields.get("_ms_plan_to_z")).unwrap_or(min_state_to_z);
             let bounds = face_mill_boundary_bounds(prog, op, cut_dir);
             let layout = compute_face_mill_pass_layout_in_bounds(op, tool, sx, sy, cut_dir, bounds);
             let key = (
@@ -1857,7 +2464,7 @@ pub fn face_mill_plans_for_setup(
                 continue;
             }
             seen.push(key);
-            let plan = plan_face_mill_stages_in_bounds(
+            let mut plan = plan_face_mill_stages_in_bounds(
                 cfg,
                 sx,
                 sy,
@@ -1871,6 +2478,7 @@ pub fn face_mill_plans_for_setup(
                 cut_dir,
                 bounds,
             );
+            plan.stage_z_states = states;
             out.push((plan_to_z, plan));
         }
     }
@@ -2461,6 +3069,7 @@ pub fn plan_face_mill_stages_in_bounds(
         stock_sx: sx,
         stock_sy: sy,
         clipped_blend_overlaps,
+        stage_z_states: Vec::new(),
     }
 }
 
@@ -2612,7 +3221,11 @@ fn point_face_ready(
     face_plans: &[(f64, FaceMillStagePlan)],
 ) -> bool {
     for (face_to_z, plan) in face_plans {
-        if op_z_top <= *face_to_z + 0.05 && plan.ready_stage_for_point(x, y, r) > stage_idx {
+        if !plan.stage_z_states.is_empty() {
+            if plan.ready_stage_for_point_at_z(x, y, r, op_z_top) > stage_idx {
+                return false;
+            }
+        } else if op_z_top <= *face_to_z + 0.05 && plan.ready_stage_for_point(x, y, r) > stage_idx {
             return false;
         }
     }
@@ -2628,11 +3241,44 @@ fn required_face_stage(
 ) -> usize {
     let mut req = 0usize;
     for (face_to_z, plan) in face_plans {
-        if op_z_top <= *face_to_z + 0.05 {
+        if !plan.stage_z_states.is_empty() {
+            req = req.max(plan.ready_stage_for_point_at_z(x, y, r, op_z_top));
+        } else if op_z_top <= *face_to_z + 0.05 {
             req = req.max(plan.ready_stage_for_point(x, y, r));
         }
     }
     req
+}
+
+/// Returns the local finished top Z surface at `(x, y)` (within radius `r`) from active face plans,
+/// or `None` if no multi-stage face plan covers `(x, y)`.
+pub fn local_finished_top_z_at(
+    x: f64,
+    y: f64,
+    r: f64,
+    face_plans: &[(f64, FaceMillStagePlan)],
+) -> Option<f64> {
+    let mut z_out: Option<f64> = None;
+    for (_, plan) in face_plans {
+        if let Some(fz) = plan.finished_z_for_point(x, y, r) {
+            z_out = Some(z_out.map_or(fz, |prev| prev.min(fz)));
+        }
+    }
+    z_out
+}
+
+/// Returns the local finished top Z for a specific stage index `s_idx` across active face plans.
+fn stage_finished_top_z(
+    s_idx: usize,
+    face_plans: &[(f64, FaceMillStagePlan)],
+) -> Option<f64> {
+    let mut z_out: Option<f64> = None;
+    for (_, plan) in face_plans {
+        if let Some(state) = plan.stage_z_states.get(s_idx) {
+            z_out = Some(z_out.map_or(state.finished_z, |prev| prev.min(state.finished_z)));
+        }
+    }
+    z_out
 }
 
 /// True if every point along `path` is completely clear of `stage`'s clamps (with tool/holder clearance)
@@ -4691,10 +5337,39 @@ pub fn validate_multistage_setup(
         .filter(|o| o.kind == "face_mill")
         .filter_map(|o| eval_mm(o.fields.get("to_z")))
         .fold(0.0_f64, f64::min);
+    let empty_recovery: HashMap<usize, crate::motion::StageRecoveryOverride> = HashMap::new();
 
     for step in &setup.steps {
         let st_title = step.title.as_str();
         for op in &step.ops {
+            let (stage_filter, filter_errs) = parse_op_stage_filter(op, cfg);
+            for err_msg in filter_errs {
+                report.add_error(
+                    "CNC-M17",
+                    "invalid_op_stage_filter",
+                    format!("Operation '{}' {err_msg}", op.kind),
+                    Some(op.span),
+                    Some(s_title),
+                    Some(st_title),
+                    Some("Use valid stage names or 1-based stage indices in `stages: [...]` / `skip_stages: [...]`."),
+                );
+            }
+            if stage_filter.is_filtered && stage_filter.any_excluded() {
+                report.add_info(
+                    "CNC-M17I",
+                    "multistage_stage_excluded",
+                    format!(
+                        "Operation '{}' explicitly excludes stage(s): {} (treated as intentionally excluded/pre-machined for CNC-M17).",
+                        op.kind,
+                        stage_filter.excluded_stage_names.join(", ")
+                    ),
+                    Some(op.span),
+                    Some(s_title),
+                    Some(st_title),
+                    None,
+                );
+            }
+
             if matches!(
                 op.kind.as_str(),
                 "clamp_swap" | "reclamp" | "locate_datum" | "datum_pickup" | "dwell" | "optional_stop" | "check_tool"
@@ -4895,16 +5570,39 @@ pub fn validate_multistage_setup(
                             Some(op.span),
                             Some(s_title),
                             Some(st_title),
-                            Some("Use `stage_z: [stage(name: \"Stage 1A\", from_z: 0.3mm, to_z: 0mm), ...]` with valid stage names and `from_z >= to_z`."),
+                            Some("Use `stage_z: [stage(name: \"Stage 1A\", skip: true, already_at_z: -1.5mm), stage(name: \"Stage 1B\", from_z: 0.3mm, to_z: -1.5mm)]` with valid stage names and `from_z >= to_z`."),
                         );
                     }
-                    let min_stage_to_z = stage_z_map
-                        .values()
-                        .filter_map(|ov| ov.to_z)
+                    let stage_states = resolve_face_mill_stage_states(
+                        op,
+                        cfg,
+                        &stage_z_map,
+                        &stage_filter,
+                        &empty_recovery,
+                    );
+                    for (s_i, st_state) in stage_states.iter().enumerate() {
+                        if st_state.skipped {
+                            report.add_info(
+                                "CNC-M17I",
+                                "multistage_face_stage_skipped",
+                                format!(
+                                    "face_mill ({tool_name}) skips stage '{}' (pre-machined surface Z={:.2}mm; intentionally excluded from CNC-M17 coverage).",
+                                    cfg.stages[s_i].name, st_state.initial_z
+                                ),
+                                Some(op.span),
+                                Some(s_title),
+                                Some(st_title),
+                                None,
+                            );
+                        }
+                    }
+                    let min_stage_to_z = stage_states
+                        .iter()
+                        .map(|s| s.finished_z)
                         .fold(op_z_bot, f64::min);
                     let bounds = face_mill_boundary_bounds(prog, op, cut_dir);
                     let layout = compute_face_mill_pass_layout_in_bounds(op, tool, sx, sy, cut_dir, bounds);
-                    let plan = plan_face_mill_stages_in_bounds(
+                    let mut plan = plan_face_mill_stages_in_bounds(
                         cfg,
                         sx,
                         sy,
@@ -4918,21 +5616,24 @@ pub fn validate_multistage_setup(
                         cut_dir,
                         bounds,
                     );
+                    plan.stage_z_states = stage_states.clone();
                     if !plan.clipped_blend_overlaps.is_empty() {
                         let (st_i, py, ach) = plan.clipped_blend_overlaps[0];
-                        report.add_warning(
-                            "CNC-M20",
-                            "face_mill_blend_overlap_clipped",
-                            format!(
-                                "face_mill ({tool_name}) stage {} pass at Y={py:.1}mm had blend_overlap clipped by active clamps to {ach:.2}mm (requested {:.1}mm).",
-                                st_i + 1,
-                                cfg.blend_overlap_mm
-                            ),
-                            Some(op.span),
-                            Some(s_title),
-                            Some(st_title),
-                            Some("Increase clamp spacing between stages or reduce clamp_clearance to preserve full blend overlap across the seam."),
-                        );
+                        if !stage_states.get(st_i).is_some_and(|s| s.skipped) {
+                            report.add_warning(
+                                "CNC-M20",
+                                "face_mill_blend_overlap_clipped",
+                                format!(
+                                    "face_mill ({tool_name}) stage {} pass at Y={py:.1}mm had blend_overlap clipped by active clamps to {ach:.2}mm (requested {:.1}mm).",
+                                    st_i + 1,
+                                    cfg.blend_overlap_mm
+                                ),
+                                Some(op.span),
+                                Some(s_title),
+                                Some(st_title),
+                                Some("Increase clamp spacing between stages or reduce clamp_clearance to preserve full blend overlap across the seam."),
+                            );
+                        }
                     }
                     if !plan.uncovered_samples.is_empty() {
                         let (ux, uy) = plan.uncovered_samples[0];
@@ -4950,7 +5651,12 @@ pub fn validate_multistage_setup(
                             Some("Ensure consecutive stage clamps are separated by at least 2 × clamp_clearance so the face mill overlaps cleanly across stages."),
                         );
                     } else {
-                        let active_stages = plan.stage_passes.iter().filter(|p| !p.is_empty()).count();
+                        let active_stages = plan
+                            .stage_passes
+                            .iter()
+                            .enumerate()
+                            .filter(|(i, p)| !p.is_empty() && !stage_states.get(*i).is_some_and(|s| s.skipped))
+                            .count();
                         let from_z = eval_mm(op.fields.get("from_z")).unwrap_or(1.0);
                         let is_finish = op_z_bot.abs() <= 0.05 && (from_z - op_z_bot) <= 0.6;
                         if active_stages > 1 && is_finish && !warned_split_face {
@@ -5408,10 +6114,26 @@ pub fn distribute_multistage_program_with_filter(
     only_stage: Option<&str>,
     resume_from_stage: Option<&str>,
 ) -> ExpandedProgram {
+    let mut opts = crate::motion::Mill3PostOptions::default();
+    opts.only_stage = only_stage.map(str::to_string);
+    opts.resume_from_stage = resume_from_stage.map(str::to_string);
+    distribute_multistage_program_with_options(prog, &opts)
+}
+
+/// Distributes all multi-stage setups (`workholding.stages`) in `prog` honoring both DSL
+/// (`stage_z`, `stages:`, `skip_stages:`, `only_stage`, `resume_from_stage`) and runtime
+/// `Mill3PostOptions` (`only_stage`, `resume_from_stage`, `stage_overrides`).
+pub fn distribute_multistage_program_with_options(
+    prog: &ExpandedProgram,
+    mill3_post: &crate::motion::Mill3PostOptions,
+) -> ExpandedProgram {
     let mut out = prog.clone();
     if out.flavor != "mill_3axis" {
         return out;
     }
+
+    let only_stage = mill3_post.only_stage.as_deref();
+    let resume_from_stage = mill3_post.resume_from_stage.as_deref();
 
     for setup in &mut out.setups {
         let Some(cfg) = extract_stage_config_for_setup(setup) else {
@@ -5420,6 +6142,14 @@ pub fn distribute_multistage_program_with_filter(
         let n_stages = cfg.stages.len();
         if n_stages == 0 {
             continue;
+        }
+
+        // Resolve optional runtime per-stage recovery overrides
+        let mut recovery_map: HashMap<usize, crate::motion::StageRecoveryOverride> = HashMap::new();
+        for ov in &mill3_post.stage_overrides {
+            if let Some(idx) = resolve_stage_selector(&cfg, &ov.stage) {
+                recovery_map.insert(idx, ov.clone());
+            }
         }
 
         // Resolve optional stage filter (CLI/API options override DSL workholding fields)
@@ -5457,32 +6187,7 @@ pub fn distribute_multistage_program_with_filter(
         } else {
             (0..n_stages).collect()
         };
-        let start_stage = emitted_stages.first().copied().unwrap_or(0);
-
-        // Populate `workholding["keep_out"]` with the first emitted stage's active clamps so
-        // consumers (validator/simulator/visualizer/certifier) initialize with the active stage!
-        let init_evals: Vec<EvalVal> = cfg.stages[start_stage]
-            .clamps
-            .iter()
-            .map(|c| c.raw_eval.clone())
-            .collect();
-        setup
-            .workholding
-            .insert("keep_out".into(), EvalVal::List(init_evals));
-        setup.workholding.insert(
-            "_ms_start_stage".into(),
-            EvalVal::Qty(Quantity::new(start_stage as f64, Dimension::Count)),
-        );
-        if emitted_stages.len() < n_stages {
-            let label = if eff_only.is_some() {
-                format!("SINGLE-STAGE EXPORT: {}", cfg.stages[start_stage].name)
-            } else {
-                format!("RESUME FROM STAGE: {}", cfg.stages[start_stage].name)
-            };
-            setup
-                .workholding
-                .insert("_ms_stage_filter_note".into(), EvalVal::Str(label));
-        }
+        let base_start_stage = emitted_stages.first().copied().unwrap_or(0);
 
         let (sx, sy) = effective_setup_stock_xy(prog, setup);
         let retract_z = eval_mm(setup.safety.get("retract_z")).unwrap_or(25.0);
@@ -5497,6 +6202,24 @@ pub fn distribute_multistage_program_with_filter(
         // Per-stage ordered list of (step_title, op)
         let mut stage_buckets: Vec<Vec<(String, ExpandedOp)>> = vec![Vec::new(); n_stages];
 
+        // Track per-stage initial & finished Z surfaces for voxel sim, compiler, hole_opt, CAD & certifier
+        let mut setup_stage_initial_z: Vec<f64> = vec![0.0; n_stages];
+        let mut setup_stage_finished_z: Vec<f64> = vec![0.0; n_stages];
+        let mut setup_stage_face_skipped: Vec<bool> = vec![false; n_stages];
+        let mut seen_first_face_mill = false;
+        let mut first_face_meta: Option<(String, Option<EvalVal>, Option<EvalVal>, Option<EvalVal>)> = None;
+        for (s_idx, rec) in &recovery_map {
+            if let Some(az) = rec.already_at_z_mm {
+                if rec.skip_facing || rec.skip_all_ops {
+                    setup_stage_initial_z[*s_idx] = az;
+                    setup_stage_finished_z[*s_idx] = az;
+                    setup_stage_face_skipped[*s_idx] = true;
+                }
+            } else if let Some(fz) = rec.from_z_mm {
+                setup_stage_initial_z[*s_idx] = fz;
+            }
+        }
+
         // Precedence trackers so intra-hole, intra-contour, neck-slot, and face-readiness ordering is strictly preserved
         let mut hole_min_stage: HashMap<(i64, i64), usize> = HashMap::new();
         let mut contour_min_stage: HashMap<(String, [i64; 7]), usize> = HashMap::new();
@@ -5504,11 +6227,54 @@ pub fn distribute_multistage_program_with_filter(
         let mut tool_last_stage: HashMap<String, usize> = HashMap::new();
         let mut active_face_plans: Vec<(f64, FaceMillStagePlan)> = Vec::new();
         let mut prev_op_stages: Vec<usize> = vec![0];
+        let mut recovery_notes: Vec<String> = Vec::new();
 
         let hole_key = |x: f64, y: f64| -> (i64, i64) { ((x * 100.0).round() as i64, (y * 100.0).round() as i64) };
         let transform_sig = |t: &crate::expander::Transform2D| -> [i64; 7] {
             let q = |v: f64| (v * 10000.0).round() as i64;
             [q(t.a), q(t.b), q(t.tx), q(t.c), q(t.d), q(t.ty), q(t.dz)]
+        };
+        let inject_stage_local_top_z = |sop: &mut ExpandedOp,
+                                        s_idx: usize,
+                                        face_plans: &[(f64, FaceMillStagePlan)]| {
+            let Some(local_z) = stage_finished_top_z(s_idx, face_plans) else {
+                return;
+            };
+            sop.fields.insert(
+                "_ms_local_top_z".into(),
+                EvalVal::Qty(Quantity::new(local_z, Dimension::Length)),
+            );
+            let is_auto_z = sop
+                .fields
+                .get("_auto_z_top")
+                .and_then(EvalVal::as_bool)
+                .unwrap_or(false);
+            if (!sop.fields.contains_key("z_top") && !sop.fields.contains_key("z_face")) || is_auto_z {
+                let distinct_to_z = face_plans.iter().any(|(_, p)| {
+                    p.stage_z_states
+                        .first()
+                        .is_some_and(|first| {
+                            p.stage_z_states
+                                .iter()
+                                .any(|s| (s.finished_z - first.finished_z).abs() > 1e-4)
+                        })
+                });
+                if local_z < -1e-4 || (distinct_to_z && local_z.abs() > 1e-4) {
+                    let z_bot_ok = eval_mm(sop.fields.get("z_bottom"))
+                        .map_or(true, |zb| local_z > zb + 0.05);
+                    if z_bot_ok {
+                        let key = if sop.fields.contains_key("z_face") && !sop.fields.contains_key("z_top") {
+                            "z_face"
+                        } else {
+                            "z_top"
+                        };
+                        sop.fields.insert(
+                            key.into(),
+                            EvalVal::Qty(Quantity::new(local_z, Dimension::Length)),
+                        );
+                    }
+                }
+            }
         };
 
         let mut seen_any_cut = false;
@@ -5523,9 +6289,16 @@ pub fn distribute_multistage_program_with_filter(
                     // Explicit manual clamp_swap ignored inside auto-staged setup
                     continue;
                 }
+
+                // Resolve per-op / per-step stage filter + runtime skip_all_ops overrides
+                let (mut stage_filter, _) = parse_op_stage_filter(op, &cfg);
+                for (&s_idx, rec) in &recovery_map {
+                    if rec.skip_all_ops {
+                        stage_filter.apply_skip_all_override(&cfg, s_idx);
+                    }
+                }
+
                 if op.kind == "check_tool" {
-                    // Bug #5: Route `check_tool` across stages where the tool actually ran (`stage: all`
-                    // default) or honor explicit `stage: all | first | last | <stage_name|index>`.
                     let tname = op.fields.get("tool").and_then(EvalVal::as_str).unwrap_or("");
                     let used_stages: Vec<usize> = (0..n_stages)
                         .filter(|&s| {
@@ -5540,20 +6313,19 @@ pub fn distribute_multistage_program_with_filter(
                     {
                         let sl = s.trim().to_ascii_lowercase();
                         if sl == "all" {
-                            if used_stages.is_empty() { vec![0] } else { used_stages }
+                            used_stages
                         } else if sl == "first" {
-                            vec![used_stages.first().copied().unwrap_or(0)]
+                            used_stages.first().copied().into_iter().collect()
                         } else if sl == "last" {
-                            vec![used_stages
+                            used_stages
                                 .last()
                                 .copied()
                                 .or_else(|| tool_last_stage.get(tname).copied())
-                                .unwrap_or(0)
-                                .min(n_stages - 1)]
+                                .map(|idx| idx.min(n_stages - 1))
+                                .into_iter()
+                                .collect()
                         } else if let Some(idx) = resolve_stage_selector(&cfg, s) {
                             vec![idx]
-                        } else if used_stages.is_empty() {
-                            vec![0]
                         } else {
                             used_stages
                         }
@@ -5561,15 +6333,13 @@ pub fn distribute_multistage_program_with_filter(
                         let idx = (q.value.round() as usize).saturating_sub(1).min(n_stages - 1);
                         vec![idx]
                     } else {
-                        // Default: emit in every stage where this tool cut (so Stage 1A is never skipped!)
-                        if used_stages.is_empty() {
-                            vec![tool_last_stage.get(tname).copied().unwrap_or(0).min(n_stages - 1)]
-                        } else {
-                            used_stages
-                        }
+                        // Default: emit ONLY in stages where this tool actually cut!
+                        used_stages
                     };
                     for s in target_stages {
-                        stage_buckets[s].push((step.title.clone(), op.clone()));
+                        if stage_filter.allowed.get(s).copied().unwrap_or(true) {
+                            stage_buckets[s].push((step.title.clone(), op.clone()));
+                        }
                     }
                     continue;
                 }
@@ -5596,12 +6366,16 @@ pub fn distribute_multistage_program_with_filter(
                         prev_op_stages.clone()
                     };
                     for s in target_stages {
-                        stage_buckets[s].push((step.title.clone(), op.clone()));
+                        if stage_filter.allowed.get(s).copied().unwrap_or(true) {
+                            stage_buckets[s].push((step.title.clone(), op.clone()));
+                        }
                     }
                     continue;
                 }
                 if op.kind == "dwell" {
-                    stage_buckets[0].push((step.title.clone(), op.clone()));
+                    if let Some(s) = (0..n_stages).find(|&i| stage_filter.allowed[i]) {
+                        stage_buckets[s].push((step.title.clone(), op.clone()));
+                    }
                     continue;
                 }
                 if op.kind == "probe_adjust" {
@@ -5616,35 +6390,50 @@ pub fn distribute_multistage_program_with_filter(
                     let chosen = if !info.points.is_empty() {
                         (info.min_stage..n_stages)
                             .find(|&s| {
-                                info.check_tools.iter().all(|ct| {
-                                    info.points.iter().all(|&(px, py)| {
-                                        point_clear_of_stage(
-                                            px,
-                                            py,
-                                            &cfg.stages[s],
-                                            ct,
-                                            info.z_depth,
-                                            cfg.clamp_clearance_mm,
-                                        )
+                                stage_filter.allowed[s]
+                                    && info.check_tools.iter().all(|ct| {
+                                        info.points.iter().all(|&(px, py)| {
+                                            point_clear_of_stage(
+                                                px,
+                                                py,
+                                                &cfg.stages[s],
+                                                ct,
+                                                info.z_depth,
+                                                cfg.clamp_clearance_mm,
+                                            )
+                                        })
                                     })
-                                })
                             })
-                            .unwrap_or(info.min_stage.min(n_stages - 1))
+                            .or_else(|| {
+                                if stage_filter.is_filtered {
+                                    None
+                                } else {
+                                    Some(info.min_stage.min(n_stages - 1))
+                                }
+                            })
+                    } else if stage_filter.is_filtered {
+                        (info.min_stage..n_stages).find(|&s| stage_filter.allowed[s])
                     } else {
-                        info.min_stage.min(n_stages - 1)
+                        Some(info.min_stage.min(n_stages - 1))
                     };
-                    stage_buckets[chosen].push((step.title.clone(), op.clone()));
-                    if let Some(ctn) = info.cut_tool_name {
-                        tool_last_stage.insert(ctn, chosen);
+                    if let Some(s) = chosen {
+                        let mut sop = op.clone();
+                        inject_stage_local_top_z(&mut sop, s, &active_face_plans);
+                        stage_buckets[s].push((step.title.clone(), sop));
+                        if let Some(ctn) = info.cut_tool_name {
+                            tool_last_stage.insert(ctn, s);
+                        }
+                        prev_op_stages = vec![s];
                     }
-                    prev_op_stages = vec![chosen];
                     continue;
                 }
 
                 seen_any_cut = true;
                 let tool_name = op.fields.get("tool").and_then(EvalVal::as_str).unwrap_or("").to_string();
                 let Some(tool) = prog.tools.get(&tool_name) else {
-                    stage_buckets[0].push((step.title.clone(), op.clone()));
+                    if let Some(s) = (0..n_stages).find(|&i| stage_filter.allowed[i]) {
+                        stage_buckets[s].push((step.title.clone(), op.clone()));
+                    }
                     continue;
                 };
                 let op_z_top = op_top_z(op);
@@ -5654,13 +6443,20 @@ pub fn distribute_multistage_program_with_filter(
                 match op.kind.as_str() {
                     "face_mill" => {
                         let (stage_z_map, _) = parse_face_mill_stage_z(op, &cfg);
-                        let min_stage_to_z = stage_z_map
-                            .values()
-                            .filter_map(|ov| ov.to_z)
+                        let stage_states = resolve_face_mill_stage_states(
+                            op,
+                            &cfg,
+                            &stage_z_map,
+                            &stage_filter,
+                            &recovery_map,
+                        );
+                        let min_stage_to_z = stage_states
+                            .iter()
+                            .map(|s| s.finished_z)
                             .fold(op_z_bot, f64::min);
                         let bounds = face_mill_boundary_bounds(prog, op, cut_dir);
                         let layout = compute_face_mill_pass_layout_in_bounds(op, tool, sx, sy, cut_dir, bounds);
-                        let plan = plan_face_mill_stages_in_bounds(
+                        let mut plan = plan_face_mill_stages_in_bounds(
                             &cfg,
                             sx,
                             sy,
@@ -5674,36 +6470,75 @@ pub fn distribute_multistage_program_with_filter(
                             cut_dir,
                             bounds,
                         );
+                        plan.stage_z_states = stage_states.clone();
+
+                        // Record per-stage initial & finished surface Z for downstream sim/compiler/certifier
+                        if !seen_first_face_mill {
+                            seen_first_face_mill = true;
+                            first_face_meta = Some((
+                                tool_name.clone(),
+                                op.fields.get("step_over").cloned(),
+                                op.fields.get("pattern").cloned(),
+                                op.fields
+                                    .get("boundary")
+                                    .or_else(|| op.fields.get("contour"))
+                                    .cloned(),
+                            ));
+                            for (i, st_state) in stage_states.iter().enumerate() {
+                                setup_stage_initial_z[i] = st_state.initial_z;
+                                setup_stage_finished_z[i] = st_state.finished_z;
+                                setup_stage_face_skipped[i] = st_state.skipped;
+                            }
+                        } else {
+                            for (i, st_state) in stage_states.iter().enumerate() {
+                                setup_stage_finished_z[i] = setup_stage_finished_z[i].min(st_state.finished_z);
+                                if st_state.initial_z > setup_stage_initial_z[i] {
+                                    setup_stage_initial_z[i] = st_state.initial_z;
+                                }
+                            }
+                        }
+
+                        for (i, st_state) in stage_states.iter().enumerate() {
+                            if st_state.skipped {
+                                let note = format!(
+                                    "SKIP FACE {} (AT Z{:.2})",
+                                    cfg.stages[i].name, st_state.initial_z
+                                );
+                                if !recovery_notes.contains(&note) {
+                                    recovery_notes.push(note);
+                                }
+                            }
+                        }
+
+                        // Emit ONLY non-skipped stages with actual passes (no empty no-op buckets or tool changes!)
                         let active_indices: Vec<usize> = plan
                             .stage_passes
                             .iter()
                             .enumerate()
-                            .filter(|(_, p)| !p.is_empty())
+                            .filter(|(i, p)| {
+                                !p.is_empty()
+                                    && !stage_states.get(*i).is_some_and(|s| s.skipped)
+                            })
                             .map(|(i, _)| i)
                             .collect();
                         let last_active = active_indices.last().copied().unwrap_or(0);
 
                         for s_idx in active_indices {
+                            let st_state = stage_states[s_idx];
                             let mut sop = op.clone();
-                            if let Some(ov) = stage_z_map.get(&s_idx) {
-                                if let Some(fz) = ov.from_z {
-                                    sop.fields.insert(
-                                        "from_z".into(),
-                                        EvalVal::Qty(Quantity::new(fz, Dimension::Length)),
-                                    );
-                                }
-                                if let Some(tz) = ov.to_z {
-                                    sop.fields.insert(
-                                        "to_z".into(),
-                                        EvalVal::Qty(Quantity::new(tz, Dimension::Length)),
-                                    );
-                                }
-                                if let Some(sd) = ov.step_down {
-                                    sop.fields.insert(
-                                        "step_down".into(),
-                                        EvalVal::Qty(Quantity::new(sd, Dimension::Length)),
-                                    );
-                                }
+                            sop.fields.insert(
+                                "from_z".into(),
+                                EvalVal::Qty(Quantity::new(st_state.initial_z, Dimension::Length)),
+                            );
+                            sop.fields.insert(
+                                "to_z".into(),
+                                EvalVal::Qty(Quantity::new(st_state.finished_z, Dimension::Length)),
+                            );
+                            if let Some(sd) = st_state.step_down {
+                                sop.fields.insert(
+                                    "step_down".into(),
+                                    EvalVal::Qty(Quantity::new(sd, Dimension::Length)),
+                                );
                             }
                             sop.fields.insert(
                                 "_ms_plan_to_z".into(),
@@ -5733,13 +6568,24 @@ pub fn distribute_multistage_program_with_filter(
                             .unwrap_or(0);
                         let chosen = (req_face_s..n_stages)
                             .find(|&s| {
-                                pts.iter().all(|&(px, py)| {
-                                    point_clear_of_stage(px, py, &cfg.stages[s], tool, op_z_bot, cfg.clamp_clearance_mm)
-                                })
+                                stage_filter.allowed[s]
+                                    && pts.iter().all(|&(px, py)| {
+                                        point_clear_of_stage(px, py, &cfg.stages[s], tool, op_z_bot, cfg.clamp_clearance_mm)
+                                    })
                             })
-                            .unwrap_or(req_face_s.min(n_stages - 1));
-                        stage_buckets[chosen].push((step.title.clone(), op.clone()));
-                        tool_last_stage.insert(tool_name.clone(), chosen);
+                            .or_else(|| {
+                                if stage_filter.is_filtered {
+                                    None
+                                } else {
+                                    Some(req_face_s.min(n_stages - 1))
+                                }
+                            });
+                        if let Some(s) = chosen {
+                            let mut sop = op.clone();
+                            inject_stage_local_top_z(&mut sop, s, &active_face_plans);
+                            stage_buckets[s].push((step.title.clone(), sop));
+                            tool_last_stage.insert(tool_name.clone(), s);
+                        }
                     }
 
                     "t_slot" => {
@@ -5758,20 +6604,31 @@ pub fn distribute_multistage_program_with_filter(
                         let extra_lat = tslot_extra_lateral_clearance(op, prog, tool);
                         let chosen = (min_s..n_stages)
                             .find(|&s| {
-                                pts.iter().all(|&(px, py)| {
-                                    point_clear_of_stage(
-                                        px,
-                                        py,
-                                        &cfg.stages[s],
-                                        tool,
-                                        op_z_bot,
-                                        cfg.clamp_clearance_mm + extra_lat,
-                                    )
-                                })
+                                stage_filter.allowed[s]
+                                    && pts.iter().all(|&(px, py)| {
+                                        point_clear_of_stage(
+                                            px,
+                                            py,
+                                            &cfg.stages[s],
+                                            tool,
+                                            op_z_bot,
+                                            cfg.clamp_clearance_mm + extra_lat,
+                                        )
+                                    })
                             })
-                            .unwrap_or(min_s.min(n_stages - 1));
-                        stage_buckets[chosen].push((step.title.clone(), op.clone()));
-                        tool_last_stage.insert(tool_name.clone(), chosen);
+                            .or_else(|| {
+                                if stage_filter.is_filtered {
+                                    None
+                                } else {
+                                    Some(min_s.min(n_stages - 1))
+                                }
+                            });
+                        if let Some(s) = chosen {
+                            let mut sop = op.clone();
+                            inject_stage_local_top_z(&mut sop, s, &active_face_plans);
+                            stage_buckets[s].push((step.title.clone(), sop));
+                            tool_last_stage.insert(tool_name.clone(), s);
+                        }
                     }
 
                     "spot_drill" | "drill" | "countersink" | "ream" | "bore" | "circle_mill" | "tap" | "thread_mill" => {
@@ -5784,13 +6641,22 @@ pub fn distribute_multistage_program_with_filter(
                             let min_s = hole_min_stage.get(&hk).copied().unwrap_or(0).max(face_req);
                             let chosen = (min_s..n_stages)
                                 .find(|&s| {
-                                    point_clear_of_stage(px, py, &cfg.stages[s], tool, op_z_bot, cfg.clamp_clearance_mm + orbit_r)
+                                    stage_filter.allowed[s]
+                                        && point_clear_of_stage(px, py, &cfg.stages[s], tool, op_z_bot, cfg.clamp_clearance_mm + orbit_r)
                                 })
-                                .unwrap_or(min_s.min(n_stages - 1));
-                            per_stage[chosen].push((px, py));
-                            let entry = hole_min_stage.entry(hk).or_insert(0);
-                            if chosen > *entry {
-                                *entry = chosen;
+                                .or_else(|| {
+                                    if stage_filter.is_filtered {
+                                        None
+                                    } else {
+                                        Some(min_s.min(n_stages - 1))
+                                    }
+                                });
+                            if let Some(s) = chosen {
+                                per_stage[s].push((px, py));
+                                let entry = hole_min_stage.entry(hk).or_insert(0);
+                                if s > *entry {
+                                    *entry = s;
+                                }
                             }
                         }
 
@@ -5811,6 +6677,7 @@ pub fn distribute_multistage_program_with_filter(
                                 .collect();
                             sop.fields.insert("at".into(), EvalVal::List(ev_pts));
                             sop.transform = Default::default();
+                            inject_stage_local_top_z(&mut sop, s_idx, &active_face_plans);
                             stage_buckets[s_idx].push((step.title.clone(), sop));
                             tool_last_stage.insert(tool_name.clone(), s_idx);
                         }
@@ -5819,7 +6686,9 @@ pub fn distribute_multistage_program_with_filter(
                     "profile_outside" | "profile_inside" | "edge_break" => {
                         let cname = op.fields.get("contour").and_then(EvalVal::as_str);
                         let Some(cont) = cname.and_then(|n| prog.contours.get(n)) else {
-                            stage_buckets[0].push((step.title.clone(), op.clone()));
+                            if let Some(s) = (0..n_stages).find(|&i| stage_filter.allowed[i]) {
+                                stage_buckets[s].push((step.title.clone(), op.clone()));
+                            }
                             continue;
                         };
                         let tdia = eval_mm(tool.get("dia")).unwrap_or(10.0);
@@ -5855,11 +6724,44 @@ pub fn distribute_multistage_program_with_filter(
                             }
                         }
 
+                        // If explicitly stage-filtered and single ring fits atomically in an allowed stage, run it there!
+                        let filtered_atomic = if stage_filter.is_filtered && rings.len() == 1 {
+                            (min_s..n_stages)
+                                .find(|&s| {
+                                    stage_filter.allowed[s]
+                                        && contour_path_clear_in_stage(
+                                            &rings[0],
+                                            &cfg.stages[s],
+                                            tool,
+                                            op_z_top,
+                                            op_z_bot,
+                                            cfg.clamp_clearance_mm,
+                                            &active_face_plans,
+                                        )
+                                })
+                                .or_else(|| {
+                                    if min_s > 0 {
+                                        (0..min_s).find(|&s| {
+                                            stage_filter.allowed[s]
+                                                && contour_path_clear_in_stage(
+                                                    &rings[0],
+                                                    &cfg.stages[s],
+                                                    tool,
+                                                    op_z_top,
+                                                    op_z_bot,
+                                                    cfg.clamp_clearance_mm,
+                                                    &active_face_plans,
+                                                )
+                                        })
+                                    } else {
+                                        None
+                                    }
+                                })
+                        } else {
+                            None
+                        };
+
                         let prefer_whole = op.kind == "edge_break" || leave_w <= 1e-6;
-                        // Determine effective min_stage: try `min_s` first so unbroken finish/chamfer
-                        // passes run after prior split roughing whenever possible; if `min_s > 0`
-                        // leaves uncovered samples (e.g. a split `profile_inside` right after a split
-                        // `pocket`), fall back to stage 0 so each stage roughs then finishes its zone!
                         let plan_rings_for_min = |start_s: usize| -> (BTreeSet<usize>, Option<usize>, bool) {
                             let mut stages_set: BTreeSet<usize> = BTreeSet::new();
                             let mut atomic: Option<usize> = None;
@@ -5917,7 +6819,11 @@ pub fn distribute_multistage_program_with_filter(
                             (stages_set, atomic, any_uncov)
                         };
 
-                        let (eff_min_s, active_stages, is_atomic_stage) = {
+                        let (eff_min_s, active_stages, is_atomic_stage) = if let Some(s_idx) = filtered_atomic {
+                            let mut set = BTreeSet::new();
+                            set.insert(s_idx);
+                            (min_s, set, Some(s_idx))
+                        } else {
                             let (s_try, a_try, uncov_try) = plan_rings_for_min(min_s);
                             if uncov_try && min_s > 0 {
                                 let (s0, a0, _) = plan_rings_for_min(0);
@@ -5928,20 +6834,23 @@ pub fn distribute_multistage_program_with_filter(
                         };
 
                         if let Some(s_idx) = is_atomic_stage {
-                            // Runs completely intact as a single closed loop in `s_idx`!
-                            let mut sop = op.clone();
-                            sop.fields.insert(
-                                "_ms_stage_index".into(),
-                                EvalVal::Qty(Quantity::new(s_idx as f64, Dimension::Count)),
-                            );
-                            sop.fields.insert("_ms_stage_mode".into(), EvalVal::Str("full".into()));
-                            sop.fields.insert("_ms_emit_cad".into(), EvalVal::Bool(true));
-                            stage_buckets[s_idx].push((step.title.clone(), sop));
-                            tool_last_stage.insert(tool_name.clone(), s_idx);
-                            if let Some(cn) = cname {
-                                let entry = contour_min_stage.entry((cn.to_string(), op_xsig)).or_insert(0);
-                                if s_idx > *entry {
-                                    *entry = s_idx;
+                            if stage_filter.allowed[s_idx] {
+                                // Runs completely intact as a single closed loop in `s_idx`!
+                                let mut sop = op.clone();
+                                sop.fields.insert(
+                                    "_ms_stage_index".into(),
+                                    EvalVal::Qty(Quantity::new(s_idx as f64, Dimension::Count)),
+                                );
+                                sop.fields.insert("_ms_stage_mode".into(), EvalVal::Str("full".into()));
+                                sop.fields.insert("_ms_emit_cad".into(), EvalVal::Bool(true));
+                                inject_stage_local_top_z(&mut sop, s_idx, &active_face_plans);
+                                stage_buckets[s_idx].push((step.title.clone(), sop));
+                                tool_last_stage.insert(tool_name.clone(), s_idx);
+                                if let Some(cn) = cname {
+                                    let entry = contour_min_stage.entry((cn.to_string(), op_xsig)).or_insert(0);
+                                    if s_idx > *entry {
+                                        *entry = s_idx;
+                                    }
                                 }
                             }
                             if op.kind == "profile_inside" {
@@ -5960,7 +6869,10 @@ pub fn distribute_multistage_program_with_filter(
                                 }
                             }
                         } else {
-                            let active_vec: Vec<usize> = active_stages.into_iter().collect();
+                            let active_vec: Vec<usize> = active_stages
+                                .into_iter()
+                                .filter(|&s| stage_filter.allowed[s])
+                                .collect();
                             let last_active = active_vec.last().copied().unwrap_or(0);
                             for s_idx in active_vec {
                                 let mut sop = op.clone();
@@ -5975,6 +6887,7 @@ pub fn distribute_multistage_program_with_filter(
                                 sop.fields.insert("_ms_stage_mode".into(), EvalVal::Str("split".into()));
                                 sop.fields
                                     .insert("_ms_emit_cad".into(), EvalVal::Bool(s_idx == last_active));
+                                inject_stage_local_top_z(&mut sop, s_idx, &active_face_plans);
                                 stage_buckets[s_idx].push((step.title.clone(), sop));
                                 tool_last_stage.insert(tool_name.clone(), s_idx);
                             }
@@ -6016,10 +6929,52 @@ pub fn distribute_multistage_program_with_filter(
                             .unwrap_or(0);
                         let rings = extract_slot_op_paths(prog, op, tool, cut_dir);
                         if rings.is_empty() {
-                            stage_buckets[min_s.min(n_stages - 1)].push((step.title.clone(), op.clone()));
-                            tool_last_stage.insert(tool_name.clone(), min_s.min(n_stages - 1));
+                            if let Some(chosen) = (min_s..n_stages)
+                                .find(|&s| stage_filter.allowed[s])
+                                .or_else(|| if stage_filter.is_filtered { None } else { Some(min_s.min(n_stages - 1)) })
+                            {
+                                let mut sop = op.clone();
+                                inject_stage_local_top_z(&mut sop, chosen, &active_face_plans);
+                                stage_buckets[chosen].push((step.title.clone(), sop));
+                                tool_last_stage.insert(tool_name.clone(), chosen);
+                            }
                             continue;
                         }
+                        let filtered_atomic = if stage_filter.is_filtered && rings.len() == 1 {
+                            (min_s..n_stages)
+                                .find(|&s| {
+                                    stage_filter.allowed[s]
+                                        && contour_path_clear_in_stage(
+                                            &rings[0],
+                                            &cfg.stages[s],
+                                            tool,
+                                            op_z_top,
+                                            op_z_bot,
+                                            cfg.clamp_clearance_mm,
+                                            &active_face_plans,
+                                        )
+                                })
+                                .or_else(|| {
+                                    if min_s > 0 {
+                                        (0..min_s).find(|&s| {
+                                            stage_filter.allowed[s]
+                                                && contour_path_clear_in_stage(
+                                                    &rings[0],
+                                                    &cfg.stages[s],
+                                                    tool,
+                                                    op_z_top,
+                                                    op_z_bot,
+                                                    cfg.clamp_clearance_mm,
+                                                    &active_face_plans,
+                                                )
+                                        })
+                                    } else {
+                                        None
+                                    }
+                                })
+                        } else {
+                            None
+                        };
                         let plan_slot_for_min = |start_s: usize| -> (BTreeSet<usize>, Option<usize>, bool) {
                             let mut set = BTreeSet::new();
                             let mut atomic = None;
@@ -6067,7 +7022,11 @@ pub fn distribute_multistage_program_with_filter(
                             }
                             (set, atomic, any_uncov)
                         };
-                        let (eff_min_s, active_stages, is_atomic) = {
+                        let (eff_min_s, active_stages, is_atomic) = if let Some(s_idx) = filtered_atomic {
+                            let mut set = BTreeSet::new();
+                            set.insert(s_idx);
+                            (min_s, set, Some(s_idx))
+                        } else {
                             let (s_try, a_try, uncov_try) = plan_slot_for_min(min_s);
                             if uncov_try && min_s > 0 {
                                 let (s0, a0, _) = plan_slot_for_min(0);
@@ -6077,23 +7036,38 @@ pub fn distribute_multistage_program_with_filter(
                             }
                         };
 
-                        let slot_last_stage = if let Some(s_idx) = is_atomic {
-                            stage_buckets[s_idx].push((step.title.clone(), op.clone()));
-                            tool_last_stage.insert(tool_name.clone(), s_idx);
-                            if let Some(bn) = bname {
-                                let entry = contour_min_stage.entry((bn.to_string(), op_xsig)).or_insert(0);
-                                if s_idx > *entry {
-                                    *entry = s_idx;
+                        let slot_last_stage: Option<usize> = if let Some(s_idx) = is_atomic {
+                            if stage_filter.allowed[s_idx] {
+                                let mut sop = op.clone();
+                                inject_stage_local_top_z(&mut sop, s_idx, &active_face_plans);
+                                stage_buckets[s_idx].push((step.title.clone(), sop));
+                                tool_last_stage.insert(tool_name.clone(), s_idx);
+                                if let Some(bn) = bname {
+                                    let entry = contour_min_stage.entry((bn.to_string(), op_xsig)).or_insert(0);
+                                    if s_idx > *entry {
+                                        *entry = s_idx;
+                                    }
                                 }
+                                Some(s_idx)
+                            } else {
+                                None
                             }
-                            s_idx
                         } else {
-                            let active_vec: Vec<usize> = active_stages.into_iter().collect();
+                            let active_vec: Vec<usize> = active_stages
+                                .into_iter()
+                                .filter(|&s| stage_filter.allowed[s])
+                                .collect();
                             if active_vec.is_empty() {
-                                let chosen = eff_min_s.min(n_stages - 1);
-                                stage_buckets[chosen].push((step.title.clone(), op.clone()));
-                                tool_last_stage.insert(tool_name.clone(), chosen);
-                                chosen
+                                if !stage_filter.is_filtered {
+                                    let chosen = eff_min_s.min(n_stages - 1);
+                                    let mut sop = op.clone();
+                                    inject_stage_local_top_z(&mut sop, chosen, &active_face_plans);
+                                    stage_buckets[chosen].push((step.title.clone(), sop));
+                                    tool_last_stage.insert(tool_name.clone(), chosen);
+                                    Some(chosen)
+                                } else {
+                                    None
+                                }
                             } else {
                                 let last_active = *active_vec.last().unwrap();
                                 for s_idx in active_vec {
@@ -6109,6 +7083,7 @@ pub fn distribute_multistage_program_with_filter(
                                     sop.fields.insert("_ms_stage_mode".into(), EvalVal::Str("split".into()));
                                     sop.fields
                                         .insert("_ms_emit_cad".into(), EvalVal::Bool(s_idx == last_active));
+                                    inject_stage_local_top_z(&mut sop, s_idx, &active_face_plans);
                                     stage_buckets[s_idx].push((step.title.clone(), sop));
                                     tool_last_stage.insert(tool_name.clone(), s_idx);
                                 }
@@ -6118,33 +7093,35 @@ pub fn distribute_multistage_program_with_filter(
                                         *entry = last_active;
                                     }
                                 }
-                                last_active
+                                Some(last_active)
                             }
                         };
-                        let tdia_s = eval_mm(tool.get("dia")).unwrap_or(10.0);
-                        let half_w = eval_mm(op.fields.get("width")).unwrap_or(tdia_s).max(tdia_s) * 0.5;
-                        let mut sx0 = f64::INFINITY;
-                        let mut sx1 = f64::NEG_INFINITY;
-                        let mut sy0 = f64::INFINITY;
-                        let mut sy1 = f64::NEG_INFINITY;
-                        for ring in &rings {
-                            for (px, py) in contour_path_sample_points(ring) {
-                                sx0 = sx0.min(px - half_w);
-                                sx1 = sx1.max(px + half_w);
-                                sy0 = sy0.min(py - half_w);
-                                sy1 = sy1.max(py + half_w);
+                        if let Some(slot_last_s) = slot_last_stage {
+                            let tdia_s = eval_mm(tool.get("dia")).unwrap_or(10.0);
+                            let half_w = eval_mm(op.fields.get("width")).unwrap_or(tdia_s).max(tdia_s) * 0.5;
+                            let mut sx0 = f64::INFINITY;
+                            let mut sx1 = f64::NEG_INFINITY;
+                            let mut sy0 = f64::INFINITY;
+                            let mut sy1 = f64::NEG_INFINITY;
+                            for ring in &rings {
+                                for (px, py) in contour_path_sample_points(ring) {
+                                    sx0 = sx0.min(px - half_w);
+                                    sx1 = sx1.max(px + half_w);
+                                    sy0 = sy0.min(py - half_w);
+                                    sy1 = sy1.max(py + half_w);
+                                }
                             }
-                        }
-                        if sx0.is_finite() {
-                            prior_necks.push(PriorNeckFeature {
-                                x_min: sx0,
-                                x_max: sx1,
-                                y_min: sy0,
-                                y_max: sy1,
-                                z_top: op_z_top,
-                                z_bot: op_z_bot,
-                                last_stage: slot_last_stage,
-                            });
+                            if sx0.is_finite() {
+                                prior_necks.push(PriorNeckFeature {
+                                    x_min: sx0,
+                                    x_max: sx1,
+                                    y_min: sy0,
+                                    y_max: sy1,
+                                    z_top: op_z_top,
+                                    z_bot: op_z_bot,
+                                    last_stage: slot_last_s,
+                                });
+                            }
                         }
                     }
 
@@ -6172,140 +7149,210 @@ pub fn distribute_multistage_program_with_filter(
                             }
                         }
 
-                        let mut eff_min_s = min_s;
-                        let mut pplan = plan_pocket_stages(
-                            prog,
-                            op,
-                            &cfg,
-                            tool,
-                            cut_dir,
-                            eff_min_s,
-                            &active_face_plans,
-                        );
-                        if !pplan.uncovered_samples.is_empty() && eff_min_s > 0 {
-                            eff_min_s = 0;
-                            pplan = plan_pocket_stages(
+                        // If explicitly stage-filtered and pocket fits atomically in an allowed stage, assign it there!
+                        let filtered_atomic = if stage_filter.is_filtered {
+                            (min_s..n_stages)
+                                .find(|&s| {
+                                    stage_filter.allowed[s]
+                                        && pocket_clear_in_stage(
+                                            prog,
+                                            op,
+                                            &cfg.stages[s],
+                                            tool,
+                                            cfg.clamp_clearance_mm,
+                                        )
+                                })
+                                .or_else(|| {
+                                    if min_s > 0 {
+                                        (0..min_s).find(|&s| {
+                                            stage_filter.allowed[s]
+                                                && pocket_clear_in_stage(
+                                                    prog,
+                                                    op,
+                                                    &cfg.stages[s],
+                                                    tool,
+                                                    cfg.clamp_clearance_mm,
+                                                )
+                                        })
+                                    } else {
+                                        None
+                                    }
+                                })
+                        } else {
+                            None
+                        };
+
+                        let pocket_last_stage: Option<usize> = if let Some(chosen) = filtered_atomic {
+                            let mut sop = op.clone();
+                            inject_stage_local_top_z(&mut sop, chosen, &active_face_plans);
+                            stage_buckets[chosen].push((step.title.clone(), sop));
+                            tool_last_stage.insert(tool_name.clone(), chosen);
+                            if let Some(bn) = bname {
+                                let entry = contour_min_stage.entry((bn.to_string(), op_xsig)).or_insert(0);
+                                if chosen > *entry {
+                                    *entry = chosen;
+                                }
+                            }
+                            Some(chosen)
+                        } else {
+                            let mut eff_min_s = min_s;
+                            let mut pplan = plan_pocket_stages(
                                 prog,
                                 op,
                                 &cfg,
                                 tool,
                                 cut_dir,
-                                0,
+                                eff_min_s,
                                 &active_face_plans,
                             );
-                        }
+                            if !pplan.uncovered_samples.is_empty() && eff_min_s > 0 {
+                                eff_min_s = 0;
+                                pplan = plan_pocket_stages(
+                                    prog,
+                                    op,
+                                    &cfg,
+                                    tool,
+                                    cut_dir,
+                                    0,
+                                    &active_face_plans,
+                                );
+                            }
 
-                        let pocket_last_stage = match pplan.kind {
-                            PocketSplitKind::Atomic(chosen) => {
-                                stage_buckets[chosen].push((step.title.clone(), op.clone()));
-                                tool_last_stage.insert(tool_name.clone(), chosen);
-                                if let Some(bn) = bname {
-                                    let entry = contour_min_stage.entry((bn.to_string(), op_xsig)).or_insert(0);
-                                    if chosen > *entry {
-                                        *entry = chosen;
+                            match pplan.kind {
+                                PocketSplitKind::Atomic(chosen) => {
+                                    if stage_filter.allowed[chosen] {
+                                        let mut sop = op.clone();
+                                        inject_stage_local_top_z(&mut sop, chosen, &active_face_plans);
+                                        stage_buckets[chosen].push((step.title.clone(), sop));
+                                        tool_last_stage.insert(tool_name.clone(), chosen);
+                                        if let Some(bn) = bname {
+                                            let entry = contour_min_stage.entry((bn.to_string(), op_xsig)).or_insert(0);
+                                            if chosen > *entry {
+                                                *entry = chosen;
+                                            }
+                                        }
+                                        Some(chosen)
+                                    } else {
+                                        None
                                     }
                                 }
-                                chosen
-                            }
-                            PocketSplitKind::NarrowSlot { ref stage_segs, .. } => {
-                                let active_vec: Vec<usize> = stage_segs
-                                    .iter()
-                                    .enumerate()
-                                    .filter(|(_, segs)| !segs.is_empty())
-                                    .map(|(i, _)| i)
-                                    .collect();
-                                if active_vec.is_empty() {
-                                    let chosen = eff_min_s.min(n_stages - 1);
-                                    stage_buckets[chosen].push((step.title.clone(), op.clone()));
-                                    tool_last_stage.insert(tool_name.clone(), chosen);
-                                    chosen
-                                } else {
-                                    let last_active = *active_vec.last().unwrap();
-                                    for s_idx in active_vec {
-                                        let mut sop = op.clone();
-                                        sop.fields.insert(
-                                            "_ms_stage_index".into(),
-                                            EvalVal::Qty(Quantity::new(s_idx as f64, Dimension::Count)),
-                                        );
-                                        sop.fields.insert(
-                                            "_ms_min_stage".into(),
-                                            EvalVal::Qty(Quantity::new(eff_min_s as f64, Dimension::Count)),
-                                        );
-                                        sop.fields.insert("_ms_stage_mode".into(), EvalVal::Str("split".into()));
-                                        sop.fields.insert(
-                                            "_ms_emit_cad".into(),
-                                            EvalVal::Bool(s_idx == last_active),
-                                        );
-                                        stage_buckets[s_idx].push((step.title.clone(), sop));
-                                        tool_last_stage.insert(tool_name.clone(), s_idx);
-                                    }
-                                    if let Some(bn) = bname {
-                                        let entry = contour_min_stage.entry((bn.to_string(), op_xsig)).or_insert(0);
-                                        if last_active > *entry {
-                                            *entry = last_active;
+                                PocketSplitKind::NarrowSlot { ref stage_segs, .. } => {
+                                    let active_vec: Vec<usize> = stage_segs
+                                        .iter()
+                                        .enumerate()
+                                        .filter(|(i, segs)| !segs.is_empty() && stage_filter.allowed[*i])
+                                        .map(|(i, _)| i)
+                                        .collect();
+                                    if active_vec.is_empty() {
+                                        if !stage_filter.is_filtered {
+                                            let chosen = eff_min_s.min(n_stages - 1);
+                                            let mut sop = op.clone();
+                                            inject_stage_local_top_z(&mut sop, chosen, &active_face_plans);
+                                            stage_buckets[chosen].push((step.title.clone(), sop));
+                                            tool_last_stage.insert(tool_name.clone(), chosen);
+                                            Some(chosen)
+                                        } else {
+                                            None
                                         }
+                                    } else {
+                                        let last_active = *active_vec.last().unwrap();
+                                        for s_idx in active_vec {
+                                            let mut sop = op.clone();
+                                            sop.fields.insert(
+                                                "_ms_stage_index".into(),
+                                                EvalVal::Qty(Quantity::new(s_idx as f64, Dimension::Count)),
+                                            );
+                                            sop.fields.insert(
+                                                "_ms_min_stage".into(),
+                                                EvalVal::Qty(Quantity::new(eff_min_s as f64, Dimension::Count)),
+                                            );
+                                            sop.fields.insert("_ms_stage_mode".into(), EvalVal::Str("split".into()));
+                                            sop.fields.insert(
+                                                "_ms_emit_cad".into(),
+                                                EvalVal::Bool(s_idx == last_active),
+                                            );
+                                            inject_stage_local_top_z(&mut sop, s_idx, &active_face_plans);
+                                            stage_buckets[s_idx].push((step.title.clone(), sop));
+                                            tool_last_stage.insert(tool_name.clone(), s_idx);
+                                        }
+                                        if let Some(bn) = bname {
+                                            let entry = contour_min_stage.entry((bn.to_string(), op_xsig)).or_insert(0);
+                                            if last_active > *entry {
+                                                *entry = last_active;
+                                            }
+                                        }
+                                        Some(last_active)
                                     }
-                                    last_active
                                 }
-                            }
-                            PocketSplitKind::General2D { ref stage_regions } => {
-                                let active_vec: Vec<usize> = stage_regions
-                                    .iter()
-                                    .enumerate()
-                                    .filter(|(_, reg)| {
-                                        !reg.raster_segs.is_empty()
-                                            || !reg.wall_paths.is_empty()
-                                            || !reg.island_paths.is_empty()
-                                    })
-                                    .map(|(i, _)| i)
-                                    .collect();
-                                if active_vec.is_empty() {
-                                    let chosen = eff_min_s.min(n_stages - 1);
-                                    stage_buckets[chosen].push((step.title.clone(), op.clone()));
-                                    tool_last_stage.insert(tool_name.clone(), chosen);
-                                    chosen
-                                } else {
-                                    let last_active = *active_vec.last().unwrap();
-                                    for s_idx in active_vec {
-                                        let mut sop = op.clone();
-                                        sop.fields.insert(
-                                            "_ms_stage_index".into(),
-                                            EvalVal::Qty(Quantity::new(s_idx as f64, Dimension::Count)),
-                                        );
-                                        sop.fields.insert(
-                                            "_ms_min_stage".into(),
-                                            EvalVal::Qty(Quantity::new(eff_min_s as f64, Dimension::Count)),
-                                        );
-                                        sop.fields.insert("_ms_stage_mode".into(), EvalVal::Str("split".into()));
-                                        sop.fields.insert(
-                                            "_ms_emit_cad".into(),
-                                            EvalVal::Bool(s_idx == last_active),
-                                        );
-                                        stage_buckets[s_idx].push((step.title.clone(), sop));
-                                        tool_last_stage.insert(tool_name.clone(), s_idx);
-                                    }
-                                    if let Some(bn) = bname {
-                                        let entry = contour_min_stage.entry((bn.to_string(), op_xsig)).or_insert(0);
-                                        if last_active > *entry {
-                                            *entry = last_active;
+                                PocketSplitKind::General2D { ref stage_regions } => {
+                                    let active_vec: Vec<usize> = stage_regions
+                                        .iter()
+                                        .enumerate()
+                                        .filter(|(i, reg)| {
+                                            stage_filter.allowed[*i]
+                                                && (!reg.raster_segs.is_empty()
+                                                    || !reg.wall_paths.is_empty()
+                                                    || !reg.island_paths.is_empty())
+                                        })
+                                        .map(|(i, _)| i)
+                                        .collect();
+                                    if active_vec.is_empty() {
+                                        if !stage_filter.is_filtered {
+                                            let chosen = eff_min_s.min(n_stages - 1);
+                                            let mut sop = op.clone();
+                                            inject_stage_local_top_z(&mut sop, chosen, &active_face_plans);
+                                            stage_buckets[chosen].push((step.title.clone(), sop));
+                                            tool_last_stage.insert(tool_name.clone(), chosen);
+                                            Some(chosen)
+                                        } else {
+                                            None
                                         }
+                                    } else {
+                                        let last_active = *active_vec.last().unwrap();
+                                        for s_idx in active_vec {
+                                            let mut sop = op.clone();
+                                            sop.fields.insert(
+                                                "_ms_stage_index".into(),
+                                                EvalVal::Qty(Quantity::new(s_idx as f64, Dimension::Count)),
+                                            );
+                                            sop.fields.insert(
+                                                "_ms_min_stage".into(),
+                                                EvalVal::Qty(Quantity::new(eff_min_s as f64, Dimension::Count)),
+                                            );
+                                            sop.fields.insert("_ms_stage_mode".into(), EvalVal::Str("split".into()));
+                                            sop.fields.insert(
+                                                "_ms_emit_cad".into(),
+                                                EvalVal::Bool(s_idx == last_active),
+                                            );
+                                            inject_stage_local_top_z(&mut sop, s_idx, &active_face_plans);
+                                            stage_buckets[s_idx].push((step.title.clone(), sop));
+                                            tool_last_stage.insert(tool_name.clone(), s_idx);
+                                        }
+                                        if let Some(bn) = bname {
+                                            let entry = contour_min_stage.entry((bn.to_string(), op_xsig)).or_insert(0);
+                                            if last_active > *entry {
+                                                *entry = last_active;
+                                            }
+                                        }
+                                        Some(last_active)
                                     }
-                                    last_active
                                 }
                             }
                         };
-                        if let Some(cont) = bname.and_then(|n| prog.contours.get(n)) {
-                            if let Some(poly) = transformed_contour_polygon(cont, &op.transform) {
-                                if let Some((x0, x1, y0, y1)) = polygon_bounds(&poly) {
-                                    prior_necks.push(PriorNeckFeature {
-                                        x_min: x0,
-                                        x_max: x1,
-                                        y_min: y0,
-                                        y_max: y1,
-                                        z_top: op_z_top,
-                                        z_bot: op_z_bot,
-                                        last_stage: pocket_last_stage,
-                                    });
+                        if let Some(pocket_last_s) = pocket_last_stage {
+                            if let Some(cont) = bname.and_then(|n| prog.contours.get(n)) {
+                                if let Some(poly) = transformed_contour_polygon(cont, &op.transform) {
+                                    if let Some((x0, x1, y0, y1)) = polygon_bounds(&poly) {
+                                        prior_necks.push(PriorNeckFeature {
+                                            x_min: x0,
+                                            x_max: x1,
+                                            y_min: y0,
+                                            y_max: y1,
+                                            z_top: op_z_top,
+                                            z_bot: op_z_bot,
+                                            last_stage: pocket_last_s,
+                                        });
+                                    }
                                 }
                             }
                         }
@@ -6338,30 +7385,45 @@ pub fn distribute_multistage_program_with_filter(
                         let chosen = if !spec.segments.is_empty() || !spec.points.is_empty() {
                             (min_s..n_stages)
                                 .find(|&s| {
-                                    is_3d_op_clear_in_stage(
-                                        &spec,
-                                        &cfg.stages[s],
-                                        tool,
-                                        cfg.clamp_clearance_mm,
-                                    )
+                                    stage_filter.allowed[s]
+                                        && is_3d_op_clear_in_stage(
+                                            &spec,
+                                            &cfg.stages[s],
+                                            tool,
+                                            cfg.clamp_clearance_mm,
+                                        )
                                 })
-                                .unwrap_or(min_s.min(n_stages - 1))
+                                .or_else(|| {
+                                    if stage_filter.is_filtered {
+                                        None
+                                    } else {
+                                        Some(min_s.min(n_stages - 1))
+                                    }
+                                })
+                        } else if stage_filter.is_filtered {
+                            (min_s..n_stages).find(|&s| stage_filter.allowed[s])
                         } else {
-                            min_s.min(n_stages - 1)
+                            Some(min_s.min(n_stages - 1))
                         };
-                        stage_buckets[chosen].push((step.title.clone(), op.clone()));
-                        tool_last_stage.insert(tool_name.clone(), chosen);
-                        if let Some(ref cn) = spec.contour_name {
-                            let entry = contour_min_stage.entry((cn.clone(), op_xsig)).or_insert(0);
-                            if chosen > *entry {
-                                *entry = chosen;
+                        if let Some(s) = chosen {
+                            let mut sop = op.clone();
+                            inject_stage_local_top_z(&mut sop, s, &active_face_plans);
+                            stage_buckets[s].push((step.title.clone(), sop));
+                            tool_last_stage.insert(tool_name.clone(), s);
+                            if let Some(ref cn) = spec.contour_name {
+                                let entry = contour_min_stage.entry((cn.clone(), op_xsig)).or_insert(0);
+                                if s > *entry {
+                                    *entry = s;
+                                }
                             }
                         }
                     }
 
                     _ => {
-                        stage_buckets[0].push((step.title.clone(), op.clone()));
-                        tool_last_stage.insert(tool_name.clone(), 0);
+                        if let Some(s) = (0..n_stages).find(|&i| stage_filter.allowed[i]) {
+                            stage_buckets[s].push((step.title.clone(), op.clone()));
+                            tool_last_stage.insert(tool_name.clone(), s);
+                        }
                     }
                 }
                 let changed: Vec<usize> = (0..n_stages)
@@ -6373,7 +7435,114 @@ pub fn distribute_multistage_program_with_filter(
             }
         }
 
-        // Rebuild `setup.steps` cleanly: pre-stage steps -> Stage 0 -> auto clamp_swap -> Stage 1 -> ...
+        // Skip completely empty stages (no unnecessary M00 clamp swaps when all ops in a stage are skipped!)
+        let active_emitted_stages: Vec<usize> = emitted_stages
+            .iter()
+            .copied()
+            .filter(|&s| !stage_buckets[s].is_empty())
+            .collect();
+        let effective_emitted: Vec<usize> = if active_emitted_stages.is_empty() {
+            emitted_stages.clone()
+        } else {
+            active_emitted_stages
+        };
+        let start_stage = effective_emitted.first().copied().unwrap_or(base_start_stage);
+
+        // Stages strictly earlier than `start_stage` already ran (e.g. resume_from_stage / all Stage 1A ops skipped)
+        if start_stage > 0 && seen_first_face_mill {
+            for s in 0..start_stage {
+                setup_stage_initial_z[s] = setup_stage_finished_z[s];
+                setup_stage_face_skipped[s] = true;
+            }
+        }
+
+        // Populate `workholding["keep_out"]` and internal multi-stage metadata for compiler/sim/certifier
+        let init_evals: Vec<EvalVal> = cfg.stages[start_stage]
+            .clamps
+            .iter()
+            .map(|c| c.raw_eval.clone())
+            .collect();
+        setup
+            .workholding
+            .insert("keep_out".into(), EvalVal::List(init_evals));
+        setup.workholding.insert(
+            "_ms_start_stage".into(),
+            EvalVal::Qty(Quantity::new(start_stage as f64, Dimension::Count)),
+        );
+        setup.workholding.insert(
+            "_ms_emitted_stages".into(),
+            EvalVal::List(
+                effective_emitted
+                    .iter()
+                    .map(|&s| EvalVal::Qty(Quantity::new(s as f64, Dimension::Count)))
+                    .collect(),
+            ),
+        );
+        setup.workholding.insert(
+            "_ms_stage_initial_z".into(),
+            EvalVal::List(
+                setup_stage_initial_z
+                    .iter()
+                    .map(|&z| EvalVal::Qty(Quantity::new(z, Dimension::Length)))
+                    .collect(),
+            ),
+        );
+        setup.workholding.insert(
+            "_ms_stage_finished_z".into(),
+            EvalVal::List(
+                setup_stage_finished_z
+                    .iter()
+                    .map(|&z| EvalVal::Qty(Quantity::new(z, Dimension::Length)))
+                    .collect(),
+            ),
+        );
+        setup.workholding.insert(
+            "_ms_stage_face_skipped".into(),
+            EvalVal::List(
+                setup_stage_face_skipped
+                    .iter()
+                    .map(|&b| EvalVal::Bool(b))
+                    .collect(),
+            ),
+        );
+        let max_init_z = setup_stage_initial_z.iter().copied().fold(0.0_f64, f64::max);
+        setup.workholding.insert(
+            "_ms_max_initial_stock_z".into(),
+            EvalVal::Qty(Quantity::new(max_init_z, Dimension::Length)),
+        );
+        if let Some((tname, so, pat, bnd)) = first_face_meta {
+            setup
+                .workholding
+                .insert("_ms_face_tool".into(), EvalVal::Str(tname));
+            if let Some(v) = so {
+                setup.workholding.insert("_ms_face_step_over".into(), v);
+            }
+            if let Some(v) = pat {
+                setup.workholding.insert("_ms_face_pattern".into(), v);
+            }
+            if let Some(v) = bnd {
+                setup.workholding.insert("_ms_face_boundary".into(), v);
+            }
+        }
+
+        let mut header_notes = Vec::new();
+        if emitted_stages.len() < n_stages {
+            if eff_only.is_some() {
+                header_notes.push(format!("SINGLE-STAGE EXPORT: {}", cfg.stages[start_stage].name));
+            } else {
+                header_notes.push(format!("RESUME FROM STAGE: {}", cfg.stages[start_stage].name));
+            }
+        }
+        if !recovery_notes.is_empty() {
+            header_notes.push(format!("RECOVERY: {}", recovery_notes.join(", ")));
+        }
+        if !header_notes.is_empty() {
+            setup
+                .workholding
+                .insert("_ms_stage_filter_note".into(), EvalVal::Str(header_notes.join(" | ")));
+        }
+
+        // Rebuild `setup.steps` cleanly: pre-stage steps -> active Stage k -> auto clamp_swap -> ...
         let mut new_steps: Vec<ExpandedStep> = Vec::new();
         fn push_grouped_ops(
             new_steps: &mut Vec<ExpandedStep>,
@@ -6411,9 +7580,9 @@ pub fn distribute_multistage_program_with_filter(
 
         push_grouped_ops(&mut new_steps, None, pre_stage_ops);
 
-        for (emit_pos, &s_idx) in emitted_stages.iter().enumerate() {
+        for (emit_pos, &s_idx) in effective_emitted.iter().enumerate() {
             if emit_pos > 0 {
-                let prev_s_idx = emitted_stages[emit_pos - 1];
+                let prev_s_idx = effective_emitted[emit_pos - 1];
                 let prev = &cfg.stages[prev_s_idx];
                 let curr = &cfg.stages[s_idx];
                 let prev_names: Vec<String> = prev.clamps.iter().map(|c| c.name.clone()).collect();

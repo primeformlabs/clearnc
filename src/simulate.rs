@@ -3397,6 +3397,33 @@ fn simulate_mill_setup(
         }
     }
 
+    // Seed per-stage initial top Z surface for multi-stage setups with pre-machined (`already_at_z`)
+    // or thicker raw stock (`from_z > 0`) regions so voxel collision detection and visualization
+    // match the physical workpiece on the table.
+    let stage_initial_surface =
+        crate::workholding_stages::setup_stage_initial_surface(prog, exp_setup);
+    if prev_geom.is_none() {
+        if let Some(ref surf) = stage_initial_surface {
+            if surf.has_nonuniform_initial_z() {
+                for iy in 0..ny {
+                    let cy = stock_min[1] + (iy as f64 + 0.5) * dy;
+                    let row = iy * nx;
+                    for ix in 0..nx {
+                        let idx = row + ix;
+                        if heights[idx] <= stock_min[2] + 0.04 {
+                            continue;
+                        }
+                        let cx = stock_min[0] + (ix as f64 + 0.5) * dx;
+                        let local_z = surf
+                            .initial_z_at(cx - datum_shift[0], cy - datum_shift[1])
+                            .clamp(stock_min[2], stock_max[2]);
+                        heights[idx] = local_z;
+                    }
+                }
+            }
+        }
+    }
+
     // Track facing allowance removed on this setup's canonical face & build 3D volumetric frame
     let face_idx = canonical_face_index(crate::motion::mat3i_up_axis_label(setup_rot));
     let mut face_removed_this_setup = 0.0f64;
@@ -4965,6 +4992,23 @@ fn simulate_mill_setup(
         setup_rot,
     ));
 
+    if let Some(ref surf) = stage_initial_surface {
+        let all_face_skipped = !surf.stage_skipped.is_empty()
+            && surf.stage_skipped.iter().all(|&s| s);
+        let has_face_cad = cad_events
+            .iter()
+            .any(|ev| matches!(ev, CadMillEvent::Face { .. }));
+        if all_face_skipped && !has_face_cad && surf.min_initial_z < stock_max[2] - 1e-4 {
+            cad_events.insert(
+                0,
+                CadMillEvent::Face {
+                    at_segment: 0,
+                    z_new: r2(surf.min_initial_z),
+                },
+            );
+        }
+    }
+
     let cad_model = CadMillModel {
         stock_form: cad_stock_form,
         stock_dia_mm: cad_stock_dia,
@@ -5443,13 +5487,25 @@ fn infer_mill_stock_box(
     prev_geom: Option<&FinishedMillSetupGeom>,
     setup_rot: Option<crate::motion::Mat3i>,
 ) -> ([f64; 3], [f64; 3]) {
-    let mut face_top: Option<f64> = None;
+    let mut face_top: Option<f64> = q_val(exp_setup.workholding.get("_ms_max_initial_stock_z"), &[Dimension::Length])
+        .filter(|&z| z > 0.0);
     let mut op_z_top: Option<f64> = None;
     for st in &exp_setup.steps {
         for op in &st.ops {
             if op.kind == "face_mill" {
                 if let Some(fz) = q_val(op.fields.get("from_z"), &[Dimension::Length]) {
                     face_top = Some(face_top.map_or(fz, |p| p.max(fz)));
+                }
+                if let Some(EvalVal::List(items)) = op.fields.get("stage_z") {
+                    for it in items {
+                        if let EvalVal::Call { kwargs, .. } = it {
+                            if !kwargs.get("skip").and_then(EvalVal::as_bool).unwrap_or(false) {
+                                if let Some(fz) = q_val(kwargs.get("from_z"), &[Dimension::Length]) {
+                                    face_top = Some(face_top.map_or(fz, |p| p.max(fz)));
+                                }
+                            }
+                        }
+                    }
                 }
             }
             if let Some(zt) = q_val(op.fields.get("z_top"), &[Dimension::Length]) {

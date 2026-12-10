@@ -243,8 +243,18 @@ pub fn format_program(ast: &ProgramAst) -> String {
         }
         for st in &su.steps {
             out.push('\n');
+            let mut opts = Vec::new();
             if let Some(ref ord) = st.order {
-                out.push_str(&format!("  step {} (order: {ord}) {{\n", fmt_str(&st.title)));
+                opts.push(format!("order: {ord}"));
+            }
+            if let Some(ref stg) = st.stages {
+                opts.push(format!("stages: {}", fmt_expr(stg)));
+            }
+            if let Some(ref skp) = st.skip_stages {
+                opts.push(format!("skip_stages: {}", fmt_expr(skp)));
+            }
+            if !opts.is_empty() {
+                out.push_str(&format!("  step {} ({}) {{\n", fmt_str(&st.title), opts.join(", ")));
             } else {
                 out.push_str(&format!("  step {} {{\n", fmt_str(&st.title)));
             }

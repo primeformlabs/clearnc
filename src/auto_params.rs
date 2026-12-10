@@ -356,6 +356,7 @@ pub fn apply_milling_auto_params(
                             "z_face".into(),
                             EvalVal::Qty(Quantity::mm(round3(cur_top_z))),
                         );
+                        op.fields.insert("_auto_z_top".into(), EvalVal::Bool(true));
                         fields_log.push(AutoDerivedField {
                             field: "z_face".into(),
                             value: format!("{}mm", fmt_trim(cur_top_z)),
@@ -371,6 +372,7 @@ pub fn apply_milling_auto_params(
                         "z_top".into(),
                         EvalVal::Qty(Quantity::mm(round3(cur_top_z))),
                     );
+                    op.fields.insert("_auto_z_top".into(), EvalVal::Bool(true));
                     fields_log.push(AutoDerivedField {
                         field: "z_top".into(),
                         value: format!("{}mm", fmt_trim(cur_top_z)),

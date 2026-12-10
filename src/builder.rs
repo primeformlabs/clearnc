@@ -803,6 +803,8 @@ impl SetupBuilder {
         self.steps.push(StepDecl {
             title: title.into(),
             order: order.map(str::to_string),
+            stages: None,
+            skip_stages: None,
             body: sb.body,
             span: ZERO_SPAN,
         });

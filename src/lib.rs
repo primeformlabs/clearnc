@@ -662,10 +662,9 @@ fn compile_expanded(
         "mill_3axis" => {
             let ctrl = controller.unwrap_or("mitsubishi_m80");
             let machine = machines::resolve_machine(ctrl);
-            let staged = workholding_stages::distribute_multistage_program_with_filter(
+            let staged = workholding_stages::distribute_multistage_program_with_options(
                 &expanded,
-                options.mill3_post.only_stage.as_deref(),
-                options.mill3_post.resume_from_stage.as_deref(),
+                &options.mill3_post,
             );
             let (optimized, opt_summary) =
                 optimizer::optimize_program(&staged, options.optimize_tool_changes);

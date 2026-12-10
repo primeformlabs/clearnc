@@ -474,6 +474,14 @@ impl Expander {
                     &mut ops,
                     report,
                 );
+                let step_stages = st
+                    .stages
+                    .as_ref()
+                    .and_then(|e| self.eval_expr(e, &env).ok());
+                let step_skip_stages = st
+                    .skip_stages
+                    .as_ref()
+                    .and_then(|e| self.eval_expr(e, &env).ok());
                 steps.push(ExpandedStep {
                     index: st_idx + 1,
                     title: st.title.clone(),
@@ -484,6 +492,20 @@ impl Expander {
                             if op.kind == "clamp_swap" {
                                 if let Some(EvalVal::List(items)) = op.fields.get_mut("install_clamps") {
                                     *items = expand_clamp_list_mirrors(items);
+                                }
+                            }
+                            if let Some(ref ss) = step_stages {
+                                if !op.fields.contains_key("stages") {
+                                    op.fields.insert("stages".into(), ss.clone());
+                                } else {
+                                    op.fields.insert("_step_stages".into(), ss.clone());
+                                }
+                            }
+                            if let Some(ref sk) = step_skip_stages {
+                                if !op.fields.contains_key("skip_stages") {
+                                    op.fields.insert("skip_stages".into(), sk.clone());
+                                } else {
+                                    op.fields.insert("_step_skip_stages".into(), sk.clone());
                                 }
                             }
                             op

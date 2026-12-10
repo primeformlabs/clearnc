@@ -172,6 +172,15 @@ impl GcodeVerificationReport {
                     None,
                     iss.hint.as_deref(),
                 ),
+                Severity::Info => report.add_info(
+                    &iss.code,
+                    &iss.rule,
+                    format!("[{} L{}] {}", iss.program_key, iss.gcode_line, iss.message),
+                    span,
+                    setup_label.as_deref(),
+                    None,
+                    iss.hint.as_deref(),
+                ),
             }
         }
     }

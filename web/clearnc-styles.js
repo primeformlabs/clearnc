@@ -1805,6 +1805,9 @@ export const STUDIO_CSS = /* css */ `
 .diag-card.severity-warning {
   border-left: 3.5px solid var(--amber);
 }
+.diag-card.severity-info {
+  border-left: 3.5px solid var(--accent-strong);
+}
 .diag-top {
   display: flex;
   align-items: center;
@@ -1826,6 +1829,10 @@ export const STUDIO_CSS = /* css */ `
 .severity-warning .diag-code {
   background: var(--amber-bg);
   color: var(--amber);
+}
+.severity-info .diag-code {
+  background: color-mix(in srgb, var(--accent-strong) 16%, transparent);
+  color: var(--accent-strong);
 }
 .diag-loc {
   font-family: var(--font-mono);
@@ -3816,6 +3823,82 @@ export const STUDIO_CSS = /* css */ `
 select.btn-ide option {
   background: var(--bg-panel);
   color: var(--text-primary);
+}
+.stage-recovery-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+.stage-recovery-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 60;
+  min-width: 390px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.38);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.stage-recovery-popover[hidden] {
+  display: none;
+}
+.stage-recovery-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+  border-bottom: 1px solid var(--border-subtle);
+  padding-bottom: 6px;
+}
+.stage-recovery-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.stage-recovery-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+.stage-recovery-name {
+  min-width: 72px;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.stage-recovery-chk {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.stage-recovery-num {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+.stage-recovery-num input {
+  width: 56px;
+  padding: 2px 5px;
+  font-size: 11px;
+  font-family: var(--font-mono);
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
 }
 .btn-review-trigger {
   border-color: color-mix(in srgb, var(--amber) 42%, var(--border-strong));

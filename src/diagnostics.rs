@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 pub enum Severity {
     Error,
     Warning,
+    Info,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -108,6 +109,7 @@ impl Diagnostic {
         let sev = match self.severity {
             Severity::Error => "ERROR",
             Severity::Warning => "WARNING",
+            Severity::Info => "INFO",
         };
         let mut out = format!("[{sev} {}] ({loc}){ctx}: {}", self.code, self.message);
         if let Some(h) = &self.hint {
@@ -133,6 +135,10 @@ impl ValidationReport {
 
     pub fn warning_count(&self) -> usize {
         self.diagnostics.iter().filter(|d| d.severity == Severity::Warning).count()
+    }
+
+    pub fn info_count(&self) -> usize {
+        self.diagnostics.iter().filter(|d| d.severity == Severity::Info).count()
     }
 
     pub fn add_error(
@@ -188,6 +194,45 @@ impl ValidationReport {
         self.diagnostics.push(Diagnostic {
             code: code_s,
             severity: Severity::Warning,
+            rule: rule_s,
+            message: msg_s,
+            span,
+            setup: setup_s,
+            step: step_s,
+            hint: hint.map(str::to_owned),
+            location: None,
+        });
+    }
+
+    pub fn add_info(
+        &mut self,
+        code: impl Into<String>,
+        rule: impl Into<String>,
+        message: impl Into<String>,
+        span: Option<SourceSpan>,
+        setup: Option<&str>,
+        step: Option<&str>,
+        hint: Option<&str>,
+    ) {
+        let code_s = code.into();
+        let rule_s = rule.into();
+        let msg_s = message.into();
+        let setup_s = setup.map(str::to_owned);
+        let step_s = step.map(str::to_owned);
+        let span_line = span.map(|s| s.line);
+        if self.diagnostics.iter().any(|d| {
+            d.severity == Severity::Info
+                && d.code == code_s
+                && d.rule == rule_s
+                && d.message == msg_s
+                && d.span.map(|s| s.line) == span_line
+                && d.setup == setup_s
+        }) {
+            return;
+        }
+        self.diagnostics.push(Diagnostic {
+            code: code_s,
+            severity: Severity::Info,
             rule: rule_s,
             message: msg_s,
             span,

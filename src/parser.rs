@@ -646,16 +646,40 @@ impl Parser {
                 "step" => {
                     let st_title = self.expect(TokenKind::Str)?.value;
                     let mut st_order = None;
+                    let mut st_stages = None;
+                    let mut st_skip_stages = None;
                     if self.match_kind(TokenKind::LParen).is_some() {
-                        self.expect_ident("order")?;
-                        self.expect(TokenKind::Colon)?;
-                        st_order = Some(self.expect(TokenKind::Ident)?.value);
-                        self.expect(TokenKind::RParen)?;
+                        while self.match_kind(TokenKind::RParen).is_none() {
+                            let opt_tok = self.expect(TokenKind::Ident)?;
+                            self.expect(TokenKind::Colon)?;
+                            match opt_tok.value.as_str() {
+                                "order" => {
+                                    st_order = Some(self.expect(TokenKind::Ident)?.value);
+                                }
+                                "stages" => {
+                                    st_stages = Some(self.parse_expr()?);
+                                }
+                                "skip_stages" => {
+                                    st_skip_stages = Some(self.parse_expr()?);
+                                }
+                                other => {
+                                    return Err(ParseError {
+                                        message: format!(
+                                            "Unknown step option '{other}'; expected 'order', 'stages', or 'skip_stages'"
+                                        ),
+                                        span: opt_tok.span,
+                                    });
+                                }
+                            }
+                            self.match_kind(TokenKind::Comma);
+                        }
                     }
                     let body = self.parse_stmt_block()?;
                     steps.push(StepDecl {
                         title: st_title,
                         order: st_order,
+                        stages: st_stages,
+                        skip_stages: st_skip_stages,
                         body,
                         span: sec.span,
                     });
@@ -685,6 +709,8 @@ impl Parser {
                                     steps.push(StepDecl {
                                         title: title.clone(),
                                         order: None,
+                                        stages: None,
+                                        skip_stages: None,
                                         body: vec![Stmt::WorkPlane {
                                             name: title,
                                             fields: wp_fields.clone(),
@@ -697,16 +723,40 @@ impl Parser {
                                 let st_tok = self.advance();
                                 let st_title = self.expect(TokenKind::Str)?.value;
                                 let mut st_order = None;
+                                let mut st_stages = None;
+                                let mut st_skip_stages = None;
                                 if self.match_kind(TokenKind::LParen).is_some() {
-                                    self.expect_ident("order")?;
-                                    self.expect(TokenKind::Colon)?;
-                                    st_order = Some(self.expect(TokenKind::Ident)?.value);
-                                    self.expect(TokenKind::RParen)?;
+                                    while self.match_kind(TokenKind::RParen).is_none() {
+                                        let opt_tok = self.expect(TokenKind::Ident)?;
+                                        self.expect(TokenKind::Colon)?;
+                                        match opt_tok.value.as_str() {
+                                            "order" => {
+                                                st_order = Some(self.expect(TokenKind::Ident)?.value);
+                                            }
+                                            "stages" => {
+                                                st_stages = Some(self.parse_expr()?);
+                                            }
+                                            "skip_stages" => {
+                                                st_skip_stages = Some(self.parse_expr()?);
+                                            }
+                                            other => {
+                                                return Err(ParseError {
+                                                    message: format!(
+                                                        "Unknown step option '{other}'; expected 'order', 'stages', or 'skip_stages'"
+                                                    ),
+                                                    span: opt_tok.span,
+                                                });
+                                            }
+                                        }
+                                        self.match_kind(TokenKind::Comma);
+                                    }
                                 }
                                 let st_body = self.parse_stmt_block()?;
                                 steps.push(StepDecl {
                                     title: st_title,
                                     order: st_order,
+                                    stages: st_stages,
+                                    skip_stages: st_skip_stages,
                                     body: vec![Stmt::WorkPlane {
                                         name: wp_name.clone(),
                                         fields: wp_fields.clone(),
@@ -724,6 +774,8 @@ impl Parser {
                             steps.push(StepDecl {
                                 title: title.clone(),
                                 order: None,
+                                stages: None,
+                                skip_stages: None,
                                 body: vec![Stmt::WorkPlane {
                                     name: title,
                                     fields: wp_fields,
