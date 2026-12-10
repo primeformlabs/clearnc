@@ -4,50 +4,50 @@
  * live validation/compilation, G-code inspection, and bidirectional step traceability.
  */
 
-import { STUDIO_CSS } from './clearnc-styles.js?v=0.23.2';
+import { STUDIO_CSS } from './clearnc-styles.js?v=0.23.3';
 import {
   CONTROLLERS_BY_FLAVOR,
   FALLBACK_SCHEMA,
   FALLBACK_EXAMPLES,
   NEW_TEMPLATES,
   normalizeSchema,
-} from './clearnc-schema.js?v=0.23.2';
+} from './clearnc-schema.js?v=0.23.3';
 import {
   escapeHtml,
   highlightGcodeLine,
   extractProgramContext,
-} from './clearnc-highlighter.js?v=0.23.2';
-import { ClearNCEditor } from './clearnc-editor.js?v=0.23.2';
-import { ClearNCVisualizer } from './clearnc-visualizer.js?v=0.23.2';
-import * as ClearNCWasm from './clearnc-wasm.js?v=0.23.2';
+} from './clearnc-highlighter.js?v=0.23.3';
+import { ClearNCEditor } from './clearnc-editor.js?v=0.23.3';
+import { ClearNCVisualizer } from './clearnc-visualizer.js?v=0.23.3';
+import * as ClearNCWasm from './clearnc-wasm.js?v=0.23.3';
 import {
   ClearNCWorkspace,
   parseImportedCncFile,
   downloadTextFile,
-} from './clearnc-workspace.js?v=0.23.2';
-import { openReviewSubmitModal } from './clearnc-review-submit.js?v=0.23.2';
+} from './clearnc-workspace.js?v=0.23.3';
+import { openReviewSubmitModal } from './clearnc-review-submit.js?v=0.23.3';
 import {
   formatCertificationBadgeState,
   hasReportableVerificationFailure,
   openCertificationModal,
   submitVerificationFailureToGitHub,
-} from './clearnc-certify.js?v=0.23.2';
-import { buildToolOffsetsMap } from './clearnc-tooling.js?v=0.23.2';
-import { ClearNCStepProviderClient } from './clearnc-step-provider.js?v=0.23.2';
+} from './clearnc-certify.js?v=0.23.3';
+import { buildToolOffsetsMap } from './clearnc-tooling.js?v=0.23.3';
+import { ClearNCStepProviderClient } from './clearnc-step-provider.js?v=0.23.3';
 import {
   openToolsAndSetupModal,
   openStepImportModal,
-} from './clearnc-tooling-ui.js?v=0.23.2';
+} from './clearnc-tooling-ui.js?v=0.23.3';
 import {
   ClearNCHealthPanel,
   patchClearncSourceOps,
   updateHealthTabBadge,
-} from './clearnc-health.js?v=0.23.2';
-import { ClearNCDropzone } from './clearnc-dropzone.js?v=0.23.2';
+} from './clearnc-health.js?v=0.23.3';
+import { ClearNCDropzone } from './clearnc-dropzone.js?v=0.23.3';
 import {
   openVisualOrienterModal,
   patchSetupOrientationInSource,
-} from './clearnc-orienter.js?v=0.23.2';
+} from './clearnc-orienter.js?v=0.23.3';
 import {
   TeamWorkspaceClient,
   TeamConflictError,
@@ -57,8 +57,8 @@ import {
   formatTeamRelativeTime,
   formatByteSize,
   groupFilesByFolder,
-} from './clearnc-team.js?v=0.23.2';
-import { installClearNCDevApi } from './clearnc-dev-api.js?v=0.23.2';
+} from './clearnc-team.js?v=0.23.3';
+import { installClearNCDevApi } from './clearnc-dev-api.js?v=0.23.3';
 import {
   CNC_QUICK_SYMBOLS,
   MOBILE_SUBSHEET_TITLES,
@@ -68,7 +68,7 @@ import {
   normalizeMobileSubsheet,
   insertQuickSymbolAtSelection,
   resolveDefaultSimulationResolution,
-} from './clearnc-mobile.js?v=0.23.2';
+} from './clearnc-mobile.js?v=0.23.3';
 
 function formatCycleTime(seconds) {
   if (seconds === null || seconds === undefined || Number.isNaN(seconds)) return '—';
@@ -1040,7 +1040,7 @@ export class ClearNCStudioElement extends HTMLElement {
             <div class="brand">
               <span>ClearNC</span>
               <span class="brand-sub">Studio</span>
-              <a class="version-pill" href="./changelog.html" title="ClearNC v0.23.2 Release Notes">v0.23.2</a>
+              <a class="version-pill" href="./changelog.html" title="ClearNC v0.23.3 Release Notes">v0.23.3</a>
               <a class="cloud-brand-credit" data-el="cloud-brand-credit" style="display:none;" target="_blank" rel="noopener noreferrer"></a>
             </div>
             <span class="flavor-badge" data-flavor="mill_3axis">3-AXIS MILL</span>
@@ -1561,7 +1561,7 @@ export class ClearNCStudioElement extends HTMLElement {
                   </button>
                   <div class="m-more-links">
                     <a class="m-more-link" href="./index.html">Docs &amp; Tutorial</a>
-                    <a class="m-more-link" href="./changelog.html">v0.23.2 Notes</a>
+                    <a class="m-more-link" href="./changelog.html">v0.23.3 Notes</a>
                     <a class="m-more-link" data-m-el="more-brand-link" style="display:none;" target="_blank" rel="noopener noreferrer"></a>
                   </div>
                 </div>
@@ -5581,7 +5581,7 @@ export class ClearNCStudioElement extends HTMLElement {
       [];
     const version = this.schema?.engine_version
       ? `v${this.schema.engine_version}`
-      : 'v0.23.2';
+      : 'v0.23.3';
     const fallbackBase = (this._activeExampleId || this.programCtx.programName || 'program').replace(/[^A-Za-z0-9_-]/g, '_');
 
     return {

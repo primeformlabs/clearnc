@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.23.2" />
+  <link rel="stylesheet" href="./landing.css?v=0.23.3" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.23.2</span>
+        <span class="brand-tag">v0.23.3</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.23.2
+            Release Notes &middot; ClearNC v0.23.3
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -83,7 +83,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 51 of 51 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 52 of 52 releases</span>
         </div>
       </div>
     </section>
@@ -125,8 +125,39 @@
           </article>
           -->
 
-          <!-- ===== v0.23.2 (LATEST): Multi-Stage Shop-Floor Suite, Bidirectional Split Profiling, M01 Optional Stop & Drill Tip Safety ===== -->
-          <article id="v0.23.2" class="release-entry latest" data-categories="gcode sim language">
+          <!-- ===== v0.23.3 (LATEST): Mid-Job Recovery, Multi-Stage Safety Suite, Issue #40 Shop-Floor Fixes & 3D CAD Solid Visualization ===== -->
+          <article id="v0.23.3" class="release-entry latest" data-categories="gcode sim language">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.23.3" target="_blank" rel="noopener noreferrer">v0.23.3</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 10, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-gcode">G-Code &amp; Verification</span>
+                <span class="release-tag tag-sim">3D Simulation</span>
+                <span class="release-tag tag-language">Language &amp; Editor</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Mid-Job Recovery &amp; Multi-Stage Shop-Floor Suite</span>
+                  <h2>Mid-Job Multi-Stage Recovery &amp; Per-Stage Surfaces, Multi-Stage Safety &amp; <code>edge_break</code> Coverage, Partial-Side Corner Fillets &amp; Faithful 3D CAD Solid View</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge added">Added</span><span><strong>Mid-Job Multi-Stage Recovery &amp; Non-Uniform Stage Surfaces (#39):</strong> Skip already-machined stages or individual operations cleanly via per-op/step <code>stages: [...]</code> / <code>skip_stages: [...]</code>, <code>stage_z</code> <code>skip: true</code> / <code>already_at_z</code> (and <code>from_z == to_z</code>), CLI/WASM recovery flags, and the new ClearNC Studio <strong>Recovery</strong> popover. Automatically propagates per-stage initial and finished Z surfaces across voxel simulation, compiler clearance elevation, hole optimization, 3D CAD preview, and the formal certifier, omitting empty stages and unnecessary <code>M00</code> clamp swaps while emitting informational <code>CNC-M17I</code> notes for intentional exclusions.</span></li>
+                <li><span class="change-badge improved">Improved</span><span><strong>Multi-Stage Safety &amp; Shop-Floor Correctness Suite (#40 + Tier 1):</strong> Prevents Stage <code>k</code> <code>edge_break</code> chamfers from overrunning past cumulative Stage <code>0..=k</code> milled wall/slot extents into uncut stock; adds <code>CNC-M23</code> Stage <code>k+1</code> cavity-bearing validation; routes <code>t_slot</code>, <code>probe_adjust</code>, and 3D ops (<code>level_rough</code>, <code>surface_finish</code>, <code>sampled_surface</code>, <code>raw_toolpath</code>) with full <code>CNC-M17</code> checks; enforces holder-safe <code>G99</code> hole hops, Stage 1A faced-zone <code>G99</code>, and released-clamp tap clearance; fixes side-face/<code>rough_visual</code>/<code>stage_z</code> stock parity and multi-vise + multi-stage <code>M00</code> checklists &amp; <code>ByStation</code> simulator clamp replay.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Partial-Side Corner Radii, High-Pass HEM Roughing, Accurate Split Comments &amp; UTF-8 BOM Support (#40):</strong> Supports true <code>G02</code>/<code>G03</code> <code>corner_rad</code> fillet arcs and multi-side lists on <code>profile_outside { sides: ... }</code>; raises radial roughing pass caps from 20 to 200 for fine HEM stepovers; annotates split multi-stage G-code step comments with exact stage hole counts and partial/remainder tags; and strips leading UTF-8 BOMs cleanly before lexing.</span></li>
+                <li><span class="change-badge improved">Improved</span><span><strong>Faithful 3D CAD Solid &amp; High-Resolution Long-Plate Visualization:</strong> Honors <code>CAD Solid</code> mode faithfully while paused, scrubbing, or stepping with honest render-mode HUD badges, analytical 2D Canvas B-Rep rendering, min-Z pooled fallback, and WebGL context-loss recovery; upgrades long-plate voxel budgets to area-preserving aspect-aware grids with small-drill JS/Rust carving parity, real end-mill corner fillet radii on sharp-corner pockets, and orbital countersinks on drilled holes.</span></li>
+                <li><span class="change-badge verified">Verified</span><span>Verified across all 83 Rust test suites, Lean 4 formal proofs, 55/55 machines, 19/19 Studio WASM examples, Measure Tool (6/6), Team Workspace (11/11), and Mobile/PWA (9/9) suites with zero errors, crashes, or gouges.</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html?example=mocha01_bedplate_multistage_mill3">Try Multi-Stage in Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.23.2: Multi-Stage Shop-Floor Suite, Bidirectional Split Profiling, M01 Optional Stop & Drill Tip Safety ===== -->
+          <article id="v0.23.2" class="release-entry" data-categories="gcode sim language">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.23.2" target="_blank" rel="noopener noreferrer">v0.23.2</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 10, 2026</span>
@@ -139,7 +170,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; Multi-Stage Shop-Floor Suite</span>
+                  <span class="release-kicker">Multi-Stage Shop-Floor Suite</span>
                   <h2>Multi-Stage Shop-Floor Production Suite, Bidirectional Split <code>profile_outside</code>, Built-In <code>M01</code> Optional Stop &amp; Drill Tip Z-Floor Guard</h2>
                 </div>
               </div>
@@ -2051,7 +2082,7 @@
           <span class="brand">
             <span>ClearNC</span>
           </span>
-          <span>v0.23.0 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
+          <span>v0.23.3 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
         </div>
 
         <div class="footer-links">
@@ -2066,6 +2097,6 @@
     </div>
   </footer>
 
-  <script src="./landing.js?v=0.23.0"></script>
+  <script src="./landing.js?v=0.23.3"></script>
 </body>
 </html>

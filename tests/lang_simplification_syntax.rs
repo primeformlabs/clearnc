@@ -417,14 +417,14 @@ setup "Op 1" (axis: +Z) {
     let stage_1a_profile_count = distributed.setups[0]
         .steps
         .iter()
-        .filter(|st| st.title.starts_with("[1A]"))
+        .filter(|st| st.title.starts_with("[1A]") || st.title.starts_with("[1A - "))
         .flat_map(|st| st.ops.iter())
         .filter(|op| op.kind == "profile_inside")
         .count();
     let stage_1b_profile_count = distributed.setups[0]
         .steps
         .iter()
-        .filter(|st| st.title.starts_with("[1B]"))
+        .filter(|st| st.title.starts_with("[1B]") || st.title.starts_with("[1B - "))
         .flat_map(|st| st.ops.iter())
         .filter(|op| op.kind == "profile_inside")
         .count();
