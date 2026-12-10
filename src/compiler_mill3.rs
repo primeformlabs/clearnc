@@ -5191,6 +5191,8 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                             .get("_ms_emit_cad")
                             .and_then(EvalVal::as_bool)
                             .unwrap_or(true);
+                        let mut split_stage_ctx: Option<(crate::workholding_stages::WorkholdingStage, f64)> = None;
+                        let mut split_profile_clusters: Option<Vec<Vec<(ContourPath2D, bool)>>> = None;
                         if op.fields.get("_ms_stage_mode").and_then(EvalVal::as_str) == Some("split") {
                             if let (Some(s_idx), Some(cfg)) = (
                                 op.fields.get("_ms_stage_index").and_then(EvalVal::as_qty).map(|q| q.value.round() as usize),
@@ -5221,12 +5223,21 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                     if let Some(spaths) = cplan.stage_paths.get(s_idx) {
                                         for (sub_p, is_full_closed) in spaths {
                                             // Keep CRC/arc lead-in ONLY for full closed loops; open split
-                                            // segments plunge cleanly at the trimmed boundary clear of clamps.
+                                            // segments plunge cleanly in open air outside stock clear of clamps.
                                             clipped.push((sub_p.clone(), is_fin && *is_full_closed));
                                         }
                                     }
                                 }
-                                passes = clipped;
+                                if let Some(st) = cfg.stages.get(s_idx) {
+                                    split_stage_ctx = Some((st.clone(), cfg.clamp_clearance_mm));
+                                }
+                                if op.kind == "profile_outside" && !clipped.is_empty() {
+                                    let clusters = cluster_split_contour_passes(clipped, tdia);
+                                    passes = clusters.iter().flat_map(|c| c.iter().cloned()).collect();
+                                    split_profile_clusters = Some(clusters);
+                                } else {
+                                    passes = clipped;
+                                }
                             }
                         }
 
@@ -5489,6 +5500,167 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                     );
                                     let end_z = if is_last_pass { retract_z } else { safe_link_z };
                                     moves.push(Move { kind: "rapid".into(), z: Some(end_z), ..base.clone() });
+                                }
+                            } else if let Some(ref clusters) = split_profile_clusters {
+                                // Region-first split `profile_outside`: finish ALL Z-levels and radial passes on
+                                // one side (e.g. +Y back wall or -X left end) completely before making ONE single
+                                // `retract_z` jump to the next side. Open passes plunge in open air OUTSIDE raw
+                                // stock (`dia + 2mm` preferred, `R + 2.5mm` fallback) and feed in horizontally!
+                                let climb_here = cut_dir != "conventional";
+                                let entry_feed = (feed * 0.75).max(plunge_feed);
+                                let same_side_link_z = (z_top + clearance_z).max(clearance_z).min(retract_z);
+                                let stage_ref = split_stage_ctx
+                                    .as_ref()
+                                    .map(|(st, clr)| (st, tool, z_bot, *clr));
+
+                                for (c_idx, cluster_passes) in clusters.iter().enumerate() {
+                                    let is_last_cluster = c_idx + 1 == clusters.len();
+                                    let mut cur_xy: Option<(f64, f64)> = None;
+                                    let mut z_cur = z_top;
+                                    let mut z_pass_idx = 0usize;
+                                    while z_cur > z_bot + 1e-6 {
+                                        let z_next = (z_cur - step_down).max(z_bot);
+                                        for (p_idx, (path, is_finish_pass)) in cluster_passes.iter().enumerate() {
+                                            if (prof_comp_mode != MillCompMode::Cam || lead_arc_r.is_some())
+                                                && *is_finish_pass
+                                            {
+                                                let hop_z = if z_pass_idx == 0 && p_idx == 0 {
+                                                    retract_z
+                                                } else {
+                                                    safe_link_z
+                                                };
+                                                moves.push(Move { kind: "rapid".into(), z: Some(hop_z), ..base.clone() });
+                                                emit_crc_contour_pass(
+                                                    &mut moves,
+                                                    path,
+                                                    z_cur,
+                                                    z_next,
+                                                    safe_link_z,
+                                                    clearance_z,
+                                                    plunge_feed,
+                                                    feed,
+                                                    crc_code,
+                                                    prof_comp_mode,
+                                                    lead_d,
+                                                    lead_out_d,
+                                                    lead_arc_r,
+                                                    inside,
+                                                    tr,
+                                                    false,
+                                                    &base,
+                                                );
+                                                cur_xy = None;
+                                            } else {
+                                                let is_closed = crate::profile_opt::is_closed_path(path);
+                                                let opt_path = if is_closed {
+                                                    crate::profile_opt::rotate_to_longest_straight_midpoint(path)
+                                                } else {
+                                                    path.clone()
+                                                };
+                                                let entry_air = if !is_closed {
+                                                    path_start_tangent(&opt_path).and_then(|tan| {
+                                                        open_air_point_for_split_profile(
+                                                            opt_path.start,
+                                                            tan,
+                                                            climb_here,
+                                                            sx,
+                                                            sy,
+                                                            tdia,
+                                                            stage_ref,
+                                                        )
+                                                    })
+                                                } else {
+                                                    None
+                                                };
+                                                let exit_air = if !is_closed {
+                                                    path_end_pt_and_tangent(&opt_path).and_then(|(end_pt, tan)| {
+                                                        open_air_point_for_split_profile(
+                                                            end_pt,
+                                                            tan,
+                                                            climb_here,
+                                                            sx,
+                                                            sy,
+                                                            tdia,
+                                                            stage_ref,
+                                                        )
+                                                    })
+                                                } else {
+                                                    None
+                                                };
+
+                                                let plunge_pt = entry_air.unwrap_or(opt_path.start);
+                                                let can_low_link = if z_pass_idx == 0 && p_idx == 0 {
+                                                    false
+                                                } else if let Some(prev_xy) = cur_xy {
+                                                    stage_ref.map_or(true, |(st, tl, zb, clr)| {
+                                                        crate::workholding_stages::segment_clear_of_stage(
+                                                            prev_xy.0,
+                                                            prev_xy.1,
+                                                            plunge_pt.0,
+                                                            plunge_pt.1,
+                                                            st,
+                                                            tl,
+                                                            zb,
+                                                            clr,
+                                                        )
+                                                    })
+                                                } else {
+                                                    false
+                                                };
+                                                let hop_z = if can_low_link { same_side_link_z } else { retract_z };
+                                                moves.push(Move { kind: "rapid".into(), z: Some(hop_z), ..base.clone() });
+                                                moves.push(Move { kind: "rapid".into(), x: Some(plunge_pt.0), y: Some(plunge_pt.1), ..base.clone() });
+                                                let approach_z = crate::cycle_opt::live_z_approach(z_cur, z_top, clearance_z, hop_z);
+                                                moves.push(Move { kind: "rapid".into(), z: Some(approach_z), ..base.clone() });
+                                                let z_drop_feed = if entry_air.is_some() { entry_feed } else { plunge_feed };
+                                                moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(z_drop_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
+                                                if entry_air.is_some() {
+                                                    moves.push(Move {
+                                                        kind: "linear".into(),
+                                                        x: Some(opt_path.start.0),
+                                                        y: Some(opt_path.start.1),
+                                                        z: Some(z_next),
+                                                        feed: Some(entry_feed),
+                                                        feed_mode: Some("mm_min".into()),
+                                                        ..base.clone()
+                                                    });
+                                                }
+                                                emit_contour_path_moves_scaled(
+                                                    &mut moves,
+                                                    &opt_path,
+                                                    z_next,
+                                                    feed,
+                                                    None,
+                                                    &base,
+                                                );
+                                                if let Some(ex_pt) = exit_air {
+                                                    moves.push(Move {
+                                                        kind: "linear".into(),
+                                                        x: Some(ex_pt.0),
+                                                        y: Some(ex_pt.1),
+                                                        z: Some(z_next),
+                                                        feed: Some(feed),
+                                                        feed_mode: Some("mm_min".into()),
+                                                        ..base.clone()
+                                                    });
+                                                    cur_xy = Some(ex_pt);
+                                                } else {
+                                                    cur_xy = path_end_pt_and_tangent(&opt_path).map(|(p, _)| p);
+                                                }
+                                            }
+                                        }
+
+                                        if is_last_cluster {
+                                            if let Some(ev) = build_cad_event(z_next) {
+                                                attach_cad_to_last_cut(&mut moves, ev);
+                                            }
+                                        }
+
+                                        z_cur = z_next;
+                                        z_pass_idx += 1;
+                                    }
+                                    // Retract once to `retract_z` after completing this entire side/cluster
+                                    moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
                                 }
                             } else {
                                 let mut z_cur = z_top;
@@ -8834,6 +9006,166 @@ impl ContourPath2D {
             segs: new_segs,
         }
     }
+}
+
+/// Group clipped multi-stage contour sub-paths by spatial side/region (e.g. +Y back wall vs
+/// -Y front wall in Stage 1A, or -X left end vs +X right end in Stage 1B) while preserving
+/// exact radial outer-to-inner order inside each cluster so each side is completed cleanly
+/// before retracting once to move to the next side.
+fn cluster_split_contour_passes(
+    clipped: Vec<(ContourPath2D, bool)>,
+    tdia: f64,
+) -> Vec<Vec<(ContourPath2D, bool)>> {
+    let mut clusters: Vec<Vec<(ContourPath2D, bool)>> = Vec::new();
+    let mut cluster_anchors: Vec<((f64, f64), Option<(f64, f64)>)> = Vec::new();
+    let max_cluster_step = (tdia * 3.0).max(30.0);
+
+    let path_anchor = |p: &ContourPath2D| -> (f64, f64) {
+        let end = p
+            .segs
+            .last()
+            .map(|s| match *s {
+                PathSeg2D::Line { to } | PathSeg2D::Arc { to, .. } => to,
+            })
+            .unwrap_or(p.start);
+        ((p.start.0 + end.0) * 0.5, (p.start.1 + end.1) * 0.5)
+    };
+
+    for item in clipped {
+        let anchor = path_anchor(&item.0);
+        let dir = path_start_tangent(&item.0).map(|(dx, dy)| {
+            let len = dx.hypot(dy);
+            (dx / len, dy / len)
+        });
+        let mut best: Option<(usize, f64)> = None;
+        for (idx, (ca, cdir)) in cluster_anchors.iter().enumerate() {
+            // Never merge opposite-direction sides (e.g. +Y back vs -Y front on a narrow part).
+            if let (Some(d1), Some(d2)) = (dir, *cdir) {
+                if d1.0 * d2.0 + d1.1 * d2.1 < 0.0 {
+                    continue;
+                }
+            }
+            let d = (anchor.0 - ca.0).hypot(anchor.1 - ca.1);
+            if d <= max_cluster_step && best.is_none_or(|(_, bd)| d < bd) {
+                best = Some((idx, d));
+            }
+        }
+        if let Some((idx, _)) = best {
+            clusters[idx].push(item);
+            cluster_anchors[idx] = (anchor, dir);
+        } else {
+            clusters.push(vec![item]);
+            cluster_anchors.push((anchor, dir));
+        }
+    }
+    clusters
+}
+
+fn path_start_tangent(path: &ContourPath2D) -> Option<(f64, f64)> {
+    let seg = path.segs.first()?;
+    let (dx, dy) = match *seg {
+        PathSeg2D::Line { to } => (to.0 - path.start.0, to.1 - path.start.1),
+        PathSeg2D::Arc { center, ccw, .. } => {
+            let rx = path.start.0 - center.0;
+            let ry = path.start.1 - center.1;
+            if ccw { (-ry, rx) } else { (ry, -rx) }
+        }
+    };
+    if dx.hypot(dy) > 1e-6 { Some((dx, dy)) } else { None }
+}
+
+fn path_end_pt_and_tangent(path: &ContourPath2D) -> Option<((f64, f64), (f64, f64))> {
+    let mut prev = path.start;
+    let last_idx = path.segs.len().checked_sub(1)?;
+    for (idx, seg) in path.segs.iter().enumerate() {
+        let end = match *seg {
+            PathSeg2D::Line { to } | PathSeg2D::Arc { to, .. } => to,
+        };
+        if idx == last_idx {
+            let (dx, dy) = match *seg {
+                PathSeg2D::Line { to } => (to.0 - prev.0, to.1 - prev.1),
+                PathSeg2D::Arc { to, center, ccw } => {
+                    let rx = to.0 - center.0;
+                    let ry = to.1 - center.1;
+                    if ccw { (-ry, rx) } else { (ry, -rx) }
+                }
+            };
+            return if dx.hypot(dy) > 1e-6 {
+                Some((end, (dx, dy)))
+            } else {
+                None
+            };
+        }
+        prev = end;
+    }
+    None
+}
+
+/// For an open split `profile_outside` segment whose start or end lies over raw stock, compute a
+/// safe open-air plunge/exit point strictly outside the stock rectangle (`tool_dia + 2.0mm`
+/// preferred, falling back to `tr + 2.5mm` if tight against a clamp) along the outward normal,
+/// verified clear of active workholding stage clamps so the end mill never plunges axially into
+/// solid material.
+fn open_air_point_for_split_profile(
+    pt: (f64, f64),
+    tangent: (f64, f64),
+    climb: bool,
+    sx: f64,
+    sy: f64,
+    tdia: f64,
+    stage_ctx: Option<(&crate::workholding_stages::WorkholdingStage, &HashMap<String, EvalVal>, f64, f64)>,
+) -> Option<(f64, f64)> {
+    let tr = tdia * 0.5;
+    let half_x = sx * 0.5;
+    let half_y = sy * 0.5;
+    let min_air_edge = tr + 2.0;
+    if pt.0.abs() >= half_x + min_air_edge - 1e-4 || pt.1.abs() >= half_y + min_air_edge - 1e-4 {
+        return None;
+    }
+    let t_len = tangent.0.hypot(tangent.1);
+    if t_len < 1e-6 {
+        return None;
+    }
+    let (tx, ty) = (tangent.0 / t_len, tangent.1 / t_len);
+    // For profile_outside: CW (climb) keeps material on RIGHT -> outward air is LEFT (-ty, +tx).
+    let (nx, ny) = if climb { (-ty, tx) } else { (ty, -tx) };
+
+    // Try generous `dia + 2.0mm` outside stock first, then fall back to `tr + 2.5mm` if a clamp blocks.
+    for stock_air_margin in [tdia + 2.0, tr + 2.5] {
+        let cands = [
+            (pt.0, half_y + stock_air_margin),
+            (pt.0, -(half_y + stock_air_margin)),
+            (half_x + stock_air_margin, pt.1),
+            (-(half_x + stock_air_margin), pt.1),
+        ];
+        let mut best: Option<((f64, f64), f64)> = None;
+        for cand in cands {
+            let dx = cand.0 - pt.0;
+            let dy = cand.1 - pt.1;
+            let dist = dx.hypot(dy);
+            if dist < 1e-4 {
+                continue;
+            }
+            let dot = (dx * nx + dy * ny) / dist;
+            if dot < 0.25 {
+                continue;
+            }
+            if let Some((stage, tool, z_bot, clamp_clr)) = stage_ctx {
+                if !crate::workholding_stages::segment_clear_of_stage(
+                    cand.0, cand.1, pt.0, pt.1, stage, tool, z_bot, clamp_clr,
+                ) {
+                    continue;
+                }
+            }
+            if best.is_none_or(|(_, bd)| dist < bd) {
+                best = Some((cand, dist));
+            }
+        }
+        if let Some((p, _)) = best {
+            return Some(p);
+        }
+    }
+    None
 }
 
 fn emit_contour_path_moves(

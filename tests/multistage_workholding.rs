@@ -973,3 +973,137 @@ setup "Op 1" (axis: +Z) {{
         "through_hole clamp must be exempt from CNC-M21"
     );
 }
+
+#[test]
+fn split_profile_outside_finishes_one_side_first_and_plunges_in_open_air() {
+    // Regression for Issue #37: split `profile_outside` must (1) cluster passes by side/region
+    // and finish all radial passes + Z-levels on one side before making ONE retract_z jump to the
+    // opposite side, and (2) plunge open segments in open air outside raw stock (`dia + 2mm`).
+    let src = r#"
+clearnc v1
+program "Split_Profile_SideFirst_OpenAir" {
+  flavor: mill_3axis
+  units: metric
+  material: "SUS304" (170 HB)
+  author: engineer
+}
+stock { form: block, size: (440mm, 145mm, 25.5mm) }
+tools {
+  tool rough_12 { pocket: 2, type: flat_end_mill, dia: 12mm, flutes: 4, flute_len: 26mm, reach: 34mm, shank_dia: 12mm, holder_dia: 40mm, center_cutting: true, comp_mode: wear, material: coated_carbide }
+}
+contour outer_profile (coords: centered) {
+  rect center: (0mm, 0mm), size: (420mm, 120mm), corner_rad: 10mm
+}
+setup "Op 1" (axis: +Z) {
+  workholding {
+    type: strap_clamps
+    clamp_clearance: 3.0mm
+    blend_overlap: 4.0mm
+    stages: [
+      stage(name: "1A Ends", keep_out: [
+        clamp(name: "c_a", edge: "+y", at: 200mm, width: 80mm, bite: 55mm, overhang: 60mm, z_top: 23mm, mirror: [x, y])
+      ]),
+      stage(name: "1B Mid", keep_out: [
+        clamp(name: "c_b", edge: "+y", at: 70mm, width: 80mm, bite: 55mm, overhang: 60mm, z_top: 23mm, mirror: [x, y])
+      ])
+    ]
+  }
+  datum { work_offset: "G54", x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+  safety { retract_z: 35mm, clearance_z: 2.0mm, cut_direction: climb }
+  step "Rough outer profile" {
+    profile_outside { tool: rough_12, contour: outer_profile, z_top: 0mm, z_bottom: -16.0mm, step_down: 8.0mm, leave_wall: 0.25mm, step_over: 12%, speed: 2300 rpm, feed: 600 mm/min, coolant: flood }
+  }
+}
+"#;
+    let res = compile_program_full(
+        src,
+        Some("mitsubishi_m80"),
+        None,
+        Some(5099),
+        Some(true),
+        Some("standard"),
+    );
+    let errs: Vec<_> = res
+        .validation
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Error)
+        .collect();
+    assert!(errs.is_empty() && res.ok, "Compilation failed: {:#?}", errs);
+    let sim = res.simulation.as_ref().expect("simulation must exist");
+    assert!(
+        sim.collisions.is_empty(),
+        "Expected 0 collisions, got: {:#?}",
+        sim.collisions
+    );
+
+    // Inspect Stage 1A G-code (everything before M00 clamp swap)
+    let gcode = match res.gcode.as_ref().expect("compiled gcode") {
+        clearnc::CompiledGcode::Setups(map) => map.get("setup_1").expect("setup_1 G-code"),
+        clearnc::CompiledGcode::Single(s) => s,
+    };
+    let stage1a = gcode.split("M00").next().unwrap_or(gcode);
+    let mut cur_x: f64 = 0.0;
+    let mut cur_y: f64 = 0.0;
+    let mut z35_count = 0usize;
+    let mut side_flips = 0usize;
+    let mut last_side: Option<i8> = None;
+    let mut plunge_pts: Vec<(f64, f64)> = Vec::new();
+    let mut modal_g1 = false;
+
+    for raw in stage1a.lines() {
+        let ln = raw.trim();
+        if ln.starts_with('(') || ln.is_empty() {
+            continue;
+        }
+        if ln.contains("G00") {
+            modal_g1 = false;
+        } else if ln.contains("G01") || ln.contains("G02") || ln.contains("G03") {
+            modal_g1 = true;
+        }
+        if ln.contains("Z35.") && !ln.contains("G43") {
+            z35_count += 1;
+        }
+        for tok in ln.split_whitespace() {
+            if let Some(xv) = tok.strip_prefix('X').and_then(|s| s.parse::<f64>().ok()) {
+                cur_x = xv;
+            } else if let Some(yv) = tok.strip_prefix('Y').and_then(|s| s.parse::<f64>().ok()) {
+                cur_y = yv;
+            }
+        }
+        // Detect Z plunges down to cutting depths (-8 or -16)
+        if modal_g1 && (ln.contains("Z-8.") || ln.contains("Z-16.")) && !ln.contains('X') && !ln.contains('Y') {
+            plunge_pts.push((cur_x, cur_y));
+            let side = if cur_y > 0.0 { 1 } else { -1 };
+            if let Some(prev) = last_side {
+                if prev != side {
+                    side_flips += 1;
+                }
+            }
+            last_side = Some(side);
+        }
+    }
+
+    assert!(
+        plunge_pts.len() >= 10,
+        "Expected multiple roughing plunges in Stage 1A, got {}",
+        plunge_pts.len()
+    );
+    // Every open-air plunge must be strictly outside raw stock (±220 x ±72.5, tool R=6mm)
+    for &(px, py) in &plunge_pts {
+        assert!(
+            px.abs() >= 228.0 || py.abs() >= 80.5,
+            "Split profile_outside plunged over raw stock at ({px:.3}, {py:.3})"
+        );
+    }
+    // Region-first: at most ONE side flip (+Y -> -Y) across all radial passes & Z-levels!
+    assert_eq!(
+        side_flips, 1,
+        "Expected exactly 1 side transition (+Y -> -Y) in Stage 1A, got {side_flips} (plunge pts: {plunge_pts:?})"
+    );
+    // Only 1 mid-op Z35 jump (between +Y and -Y) + 1 final Z35 retract at step end = 2 total (not 20+)!
+    assert!(
+        z35_count <= 3,
+        "Expected <= 3 Z35 retracts in Stage 1A (1 cross-side jump + final retract), got {z35_count}"
+    );
+}

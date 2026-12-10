@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.23.0" />
+  <link rel="stylesheet" href="./landing.css?v=0.23.1" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.23.0</span>
+        <span class="brand-tag">v0.23.1</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.23.0
+            Release Notes &middot; ClearNC v0.23.1
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -83,7 +83,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 49 of 49 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 50 of 50 releases</span>
         </div>
       </div>
     </section>
@@ -125,8 +125,36 @@
           </article>
           -->
 
-          <!-- ===== v0.23.0 (LATEST): Multi-Vise Production, Open Pockets & Corner Rest, Side-Face Setups, Engraving & T-Slot Undercuts ===== -->
-          <article id="v0.23.0" class="release-entry latest" data-categories="sim gcode language">
+          <!-- ===== v0.23.1 (LATEST): Multi-Stage Split profile_outside Region-First Clustering & Open-Air Entry ===== -->
+          <article id="v0.23.1" class="release-entry latest" data-categories="gcode sim">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.23.1" target="_blank" rel="noopener noreferrer">v0.23.1</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 10, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-gcode">G-Code &amp; Verification</span>
+                <span class="release-tag tag-sim">3D Simulation</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Multi-Stage Outer Profiling</span>
+                  <h2>Region-First Split <code>profile_outside</code> Clustering &amp; Open-Air Stock-Outside Entry</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge improved">Improved</span><span><strong>Region-First Multi-Stage <code>profile_outside</code>:</strong> Clipped split outer-profile passes are now clustered by side/region so every radial pass and Z-level on one side completes cleanly (linking at <code>clearance_z</code> when clear of clamps) before making a single <code>retract_z</code> jump to the opposite side instead of bouncing end-to-end on every step.</span></li>
+                <li><span class="change-badge improved">Improved</span><span><strong>Open-Air Entry &amp; Exit Outside Raw Stock:</strong> Open split <code>profile_outside</code> segments whose endpoints lie over raw stock now plunge in open air <code>tool_dia + 2mm</code> outside the raw stock perimeter along the outward normal (with automatic clamp clearance verification and <code>R + 2.5mm</code> tight-clamp fallback), feed horizontally into the cut, and exit horizontally back into open air.</span></li>
+                <li><span class="change-badge verified">Verified</span><span>Verified across all multi-stage workholding, golden controller, physics safety, and 19/19 Studio WASM examples with zero collisions and zero lateral rapids below clearance.</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html">Open Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.23.0: Multi-Vise Production, Open Pockets & Corner Rest, Side-Face Setups, Engraving & T-Slot Undercuts ===== -->
+          <article id="v0.23.0" class="release-entry" data-categories="sim gcode language">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.23.0" target="_blank" rel="noopener noreferrer">v0.23.0</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 10, 2026</span>
