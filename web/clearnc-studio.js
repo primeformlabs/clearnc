@@ -4,50 +4,50 @@
  * live validation/compilation, G-code inspection, and bidirectional step traceability.
  */
 
-import { STUDIO_CSS } from './clearnc-styles.js?v=0.22.0';
+import { STUDIO_CSS } from './clearnc-styles.js?v=0.22.1';
 import {
   CONTROLLERS_BY_FLAVOR,
   FALLBACK_SCHEMA,
   FALLBACK_EXAMPLES,
   NEW_TEMPLATES,
   normalizeSchema,
-} from './clearnc-schema.js?v=0.22.0';
+} from './clearnc-schema.js?v=0.22.1';
 import {
   escapeHtml,
   highlightGcodeLine,
   extractProgramContext,
-} from './clearnc-highlighter.js?v=0.22.0';
-import { ClearNCEditor } from './clearnc-editor.js?v=0.22.0';
-import { ClearNCVisualizer } from './clearnc-visualizer.js?v=0.22.0';
-import * as ClearNCWasm from './clearnc-wasm.js?v=0.22.0';
+} from './clearnc-highlighter.js?v=0.22.1';
+import { ClearNCEditor } from './clearnc-editor.js?v=0.22.1';
+import { ClearNCVisualizer } from './clearnc-visualizer.js?v=0.22.1';
+import * as ClearNCWasm from './clearnc-wasm.js?v=0.22.1';
 import {
   ClearNCWorkspace,
   parseImportedCncFile,
   downloadTextFile,
-} from './clearnc-workspace.js?v=0.22.0';
-import { openReviewSubmitModal } from './clearnc-review-submit.js?v=0.22.0';
+} from './clearnc-workspace.js?v=0.22.1';
+import { openReviewSubmitModal } from './clearnc-review-submit.js?v=0.22.1';
 import {
   formatCertificationBadgeState,
   hasReportableVerificationFailure,
   openCertificationModal,
   submitVerificationFailureToGitHub,
-} from './clearnc-certify.js?v=0.22.0';
-import { buildToolOffsetsMap } from './clearnc-tooling.js?v=0.22.0';
-import { ClearNCStepProviderClient } from './clearnc-step-provider.js?v=0.22.0';
+} from './clearnc-certify.js?v=0.22.1';
+import { buildToolOffsetsMap } from './clearnc-tooling.js?v=0.22.1';
+import { ClearNCStepProviderClient } from './clearnc-step-provider.js?v=0.22.1';
 import {
   openToolsAndSetupModal,
   openStepImportModal,
-} from './clearnc-tooling-ui.js?v=0.22.0';
+} from './clearnc-tooling-ui.js?v=0.22.1';
 import {
   ClearNCHealthPanel,
   patchClearncSourceOps,
   updateHealthTabBadge,
-} from './clearnc-health.js?v=0.22.0';
-import { ClearNCDropzone } from './clearnc-dropzone.js?v=0.22.0';
+} from './clearnc-health.js?v=0.22.1';
+import { ClearNCDropzone } from './clearnc-dropzone.js?v=0.22.1';
 import {
   openVisualOrienterModal,
   patchSetupOrientationInSource,
-} from './clearnc-orienter.js?v=0.22.0';
+} from './clearnc-orienter.js?v=0.22.1';
 import {
   TeamWorkspaceClient,
   TeamConflictError,
@@ -57,8 +57,8 @@ import {
   formatTeamRelativeTime,
   formatByteSize,
   groupFilesByFolder,
-} from './clearnc-team.js?v=0.22.0';
-import { installClearNCDevApi } from './clearnc-dev-api.js?v=0.22.0';
+} from './clearnc-team.js?v=0.22.1';
+import { installClearNCDevApi } from './clearnc-dev-api.js?v=0.22.1';
 import {
   CNC_QUICK_SYMBOLS,
   MOBILE_SUBSHEET_TITLES,
@@ -68,7 +68,7 @@ import {
   normalizeMobileSubsheet,
   insertQuickSymbolAtSelection,
   resolveDefaultSimulationResolution,
-} from './clearnc-mobile.js?v=0.22.0';
+} from './clearnc-mobile.js?v=0.22.1';
 
 function formatCycleTime(seconds) {
   if (seconds === null || seconds === undefined || Number.isNaN(seconds)) return '—';
@@ -860,7 +860,7 @@ export class ClearNCStudioElement extends HTMLElement {
             <div class="brand">
               <span>ClearNC</span>
               <span class="brand-sub">Studio</span>
-              <a class="version-pill" href="./changelog.html" title="ClearNC v0.22.0 Release Notes">v0.22.0</a>
+              <a class="version-pill" href="./changelog.html" title="ClearNC v0.22.1 Release Notes">v0.22.1</a>
               <a class="cloud-brand-credit" data-el="cloud-brand-credit" style="display:none;" target="_blank" rel="noopener noreferrer"></a>
             </div>
             <span class="flavor-badge" data-flavor="mill_3axis">3-AXIS MILL</span>
@@ -1128,7 +1128,7 @@ export class ClearNCStudioElement extends HTMLElement {
               <div class="m-code-bar" data-el="m-code-bar" aria-label="Mobile Code Toolbar">
                 <div class="m-code-actions">
                   <button type="button" class="m-code-btn m-code-lock-btn" data-m-action="code-lock" data-m-el="code-lock-btn" aria-pressed="false" title="Toggle Scroll Lock vs Edit Mode">
-                    <span class="m-lock-icon" aria-hidden="true">&#128275;</span>
+                    <span class="m-lock-icon" aria-hidden="true"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M11.5 2.5l2 2L5.5 12.5 3 13l.5-2.5 8-8z"/></svg></span>
                     <span data-m-el="code-lock-label">Edit</span>
                   </button>
                   <button type="button" class="m-code-btn" data-m-action="code-undo" aria-label="Undo" title="Undo">&#8630;</button>
@@ -1368,7 +1368,7 @@ export class ClearNCStudioElement extends HTMLElement {
                   </button>
                   <div class="m-more-links">
                     <a class="m-more-link" href="./index.html">Docs &amp; Tutorial</a>
-                    <a class="m-more-link" href="./changelog.html">v0.22.0 Notes</a>
+                    <a class="m-more-link" href="./changelog.html">v0.22.1 Notes</a>
                     <a class="m-more-link" data-m-el="more-brand-link" style="display:none;" target="_blank" rel="noopener noreferrer"></a>
                   </div>
                 </div>
@@ -5317,7 +5317,7 @@ export class ClearNCStudioElement extends HTMLElement {
       [];
     const version = this.schema?.engine_version
       ? `v${this.schema.engine_version}`
-      : 'v0.22.0';
+      : 'v0.22.1';
     const fallbackBase = (this._activeExampleId || this.programCtx.programName || 'program').replace(/[^A-Za-z0-9_-]/g, '_');
 
     return {
@@ -5651,7 +5651,7 @@ export class ClearNCStudioElement extends HTMLElement {
     this._renderCloudGuestBanner();
     if (this.wsPrivacyPillEl) {
       this.wsPrivacyPillEl.classList.remove('is-team-sync', 'is-team-reconnecting');
-      this.wsPrivacyPillEl.innerHTML = '&#128274; Local Mode &middot; Sign in for Cloud Sync';
+      this.wsPrivacyPillEl.innerHTML = '<svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor" style="vertical-align:-2px;margin-right:4px" aria-hidden="true"><path d="M11 7V5a3 3 0 0 0-6 0v2H4a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1V8a1 1 0 0 0-1-1h-1zm-4.5-2a1.5 1.5 0 0 1 3 0v2h-3V5z"/></svg>Local Mode &middot; Sign in for Cloud Sync';
       this.wsPrivacyPillEl.title = 'Local browser storage active. Sign in to sync to ClearNC Cloud.';
     }
     this._syncMobileChrome();
@@ -8714,7 +8714,11 @@ export class ClearNCStudioElement extends HTMLElement {
       this.mCodeLockBtnEl.classList.toggle('is-locked', isScrollLock);
       this.mCodeLockBtnEl.setAttribute('aria-pressed', isScrollLock ? 'true' : 'false');
       const iconEl = this.mCodeLockBtnEl.querySelector('.m-lock-icon');
-      if (iconEl) iconEl.innerHTML = isScrollLock ? '&#128274;' : '&#128275;';
+      if (iconEl) {
+        iconEl.innerHTML = isScrollLock
+          ? '<svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor"><path d="M11 7V5a3 3 0 0 0-6 0v2H4a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1V8a1 1 0 0 0-1-1h-1zm-4.5-2a1.5 1.5 0 0 1 3 0v2h-3V5z"/></svg>'
+          : '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M11.5 2.5l2 2L5.5 12.5 3 13l.5-2.5 8-8z"/></svg>';
+      }
       if (this.mCodeLockLabelEl) {
         this.mCodeLockLabelEl.textContent = isScrollLock ? 'Scroll' : 'Edit';
       }
@@ -9194,7 +9198,7 @@ export class ClearNCStudioElement extends HTMLElement {
         `;
       } else {
         this.mMoreCloudSlotEl.innerHTML = `
-          <div class="m-cloud-local-note">&#128274; Local-Only Storage &middot; Saved in browser</div>
+          <div class="m-cloud-local-note">Local-Only Storage &middot; Saved in browser</div>
         `;
       }
     }

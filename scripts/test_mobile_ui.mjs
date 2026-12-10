@@ -219,21 +219,30 @@ await runTest('PWA manifest.webmanifest, clearnc-icon.svg, and studio.html are v
   const svg = fs.readFileSync(iconPath, 'utf8');
   assert.ok(svg.includes('<svg') && svg.includes('</svg>'), 'clearnc-icon.svg must be valid SVG');
 
+  const cargoToml = fs.readFileSync(path.join(webDir, '..', 'Cargo.toml'), 'utf8');
+  const pkgVer = (cargoToml.match(/^version\s*=\s*"([^"]+)"/m) || [])[1];
+  assert.ok(pkgVer, 'Cargo.toml must declare package version');
+
   const html = fs.readFileSync(studioHtmlPath, 'utf8');
   assert.ok(html.includes('viewport-fit=cover'), 'studio.html must set viewport-fit=cover');
   assert.ok(html.includes('apple-mobile-web-app-capable'), 'studio.html must include apple-mobile-web-app-capable');
   assert.ok(html.includes('manifest.webmanifest'), 'studio.html must link manifest.webmanifest');
   assert.ok(html.includes('100dvh'), 'studio.html must include 100dvh height fallback');
-  assert.ok(html.includes('./clearnc-studio.js?v=0.22.0'), 'studio.html must keep ?v=0.22.0 cache busting');
+  assert.ok(
+    html.includes(`./clearnc-studio.js?v=${pkgVer}`),
+    `studio.html must keep ?v=${pkgVer} cache busting`
+  );
 });
 
 await runTest('Desktop zero-regression contract & optional visualizer mobile hook', () => {
+  const cargoToml = fs.readFileSync(path.join(webDir, '..', 'Cargo.toml'), 'utf8');
+  const pkgVer = (cargoToml.match(/^version\s*=\s*"([^"]+)"/m) || [])[1];
   const studioJs = fs.readFileSync(path.join(webDir, 'clearnc-studio.js'), 'utf8');
   const stylesJs = fs.readFileSync(path.join(webDir, 'clearnc-styles.js'), 'utf8');
 
   assert.ok(
-    studioJs.includes("from './clearnc-mobile.js?v=0.22.0'"),
-    'clearnc-studio.js must import clearnc-mobile.js with ?v=0.22.0'
+    studioJs.includes(`from './clearnc-mobile.js?v=${pkgVer}'`),
+    `clearnc-studio.js must import clearnc-mobile.js with ?v=${pkgVer}`
   );
   assert.ok(
     studioJs.includes('setMobileMode?.('),

@@ -13,17 +13,17 @@ import {
   buildLathe3DCutawayMesh,
   buildLathe3DTailstockMesh,
   evalLatheThreadGrooveFactor,
-} from './clearnc-cad.js?v=0.22.0';
+} from './clearnc-cad.js?v=0.22.1';
 import {
   decodeStepCadMesh,
   computeStepDeviationAnalysis,
-} from './clearnc-step-preview.js?v=0.22.0';
+} from './clearnc-step-preview.js?v=0.22.1';
 import {
   drawMillingTool3D,
   drawLatheTool2D,
   drawLatheTool3D,
-} from './clearnc-tools-viz.js?v=0.22.0';
-import { MeasureController } from './clearnc-measure.js?v=0.22.0';
+} from './clearnc-tools-viz.js?v=0.22.1';
+import { MeasureController } from './clearnc-measure.js?v=0.22.1';
 
 function clamp(v, lo, hi) {
   return Math.max(lo, Math.min(hi, v));
@@ -1934,16 +1934,16 @@ const VIZ_MOBILE_CSS = `
   display: none;
 }
 .viz-root[data-mobile="true"] .viz-m-topbar .viz-btn {
-  height: 32px;
-  min-height: 32px;
-  padding: 0 9px;
-  font-size: 11.5px;
+  height: 30px;
+  min-height: 30px;
+  padding: 0 7px;
+  font-size: 11px;
   font-weight: 600;
   border-radius: 7px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 4px;
+  gap: 3px;
   flex-shrink: 0;
 }
 .viz-root[data-mobile="true"] .viz-m-layers-btn {

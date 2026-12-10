@@ -8514,7 +8514,7 @@ export const STUDIO_CSS = /* css */ `
 /* ============================================================================
  * DEDICATED 5-TAB MOBILE STUDIO SHELL & FULL-SCREEN MOBILE MODALS
  * Strictly dormant in Desktop Mode (data-ui="desktop") to keep Desktop 100%
- * pixel-identical to v0.22.0. Every mobile layout rule is scoped under
+ * pixel-identical to v0.22.1. Every mobile layout rule is scoped under
  * .studio-root[data-ui="mobile"].
  * ============================================================================ */
 
@@ -9896,5 +9896,10 @@ export const STUDIO_CSS = /* css */ `
   max-height: 92dvh !important;
   border-radius: 16px 16px 0 0 !important;
   padding-bottom: env(safe-area-inset-bottom);
+}
+
+/* Mobile G-Code: compact verification chrome so more NC lines are visible immediately */
+.studio-root[data-ui="mobile"] .gc-verify-banner.is-ok {
+  display: none !important;
 }
 `;
