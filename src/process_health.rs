@@ -435,6 +435,7 @@ impl MaterialFamily {
             let base = crate::thread_mill::thread_mill_vc_window(self.mechanics_name(), is_tsc);
             return match substrate {
                 "hss" => (base.0 * 0.28, base.1 * 0.34),
+                "hss_oxide" => (base.0 * 0.31, base.1 * 0.38),
                 "hss_co" => (base.0 * 0.35, base.1 * 0.42),
                 "superhard" => (base.0 * 1.4, base.1 * 1.8),
                 _ => base,
@@ -453,6 +454,14 @@ impl MaterialFamily {
             // Stainless Steel (realistic external-flood vs TSC carbide windows)
             (Self::Stainless, "face_mill") => if is_tsc { (85.0, 145.0) } else { (75.0, 115.0) },
             (Self::Stainless, "spot_drill" | "drill" | "cross_drill" | "axial_drill" | "countersink") => {
+                // Plain uncoated M2 HSS (`hss`) and steam-oxide HSS (`hss_oxide`) have dedicated
+                // shop-floor verified external-flood limits in austenitic stainless steel (Issue #43).
+                if substrate == "hss" {
+                    return if is_tsc { (6.5, 10.0) } else { (5.5, 9.0) };
+                }
+                if substrate == "hss_oxide" {
+                    return if is_tsc { (7.0, 11.0) } else { (5.5, 9.5) };
+                }
                 if is_tsc { (32.0, 60.0) } else { (25.0, 45.0) }
             }
             (Self::Stainless, "ream" | "bore") => (8.0, 20.0),
@@ -520,16 +529,48 @@ impl MaterialFamily {
         }
         match substrate {
             "hss" => (base.0 * 0.28, base.1 * 0.34),
+            "hss_oxide" => (base.0 * 0.31, base.1 * 0.38),
             "hss_co" => (base.0 * 0.35, base.1 * 0.42),
             "superhard" => (base.0 * 1.4, base.1 * 1.8),
             _ => base,
         }
     }
 
+    fn mill_hole_fpr_window(self, op_kind: &str, tdia_mm: f64, substrate: &str) -> (f64, f64) {
+        let d = tdia_mm.max(1.0);
+        if matches!(self, Self::Stainless)
+            && op_kind != "ream"
+            && matches!(substrate, "hss" | "hss_oxide")
+        {
+            // Plain uncoated / steam-oxide M2 HSS in austenitic Stainless Steel (Issue #43):
+            // Optimal 0.08–0.11 mm/rev for standard drills (>= Ø4mm); scales down smoothly for micro drills.
+            if d >= 4.0 {
+                return (0.08, 0.11);
+            }
+            return (
+                (0.020 * d).clamp(0.03, 0.08),
+                (0.028 * d).clamp(0.05, 0.11),
+            );
+        }
+        self.lathe_feed_window(if op_kind == "ream" { "ream" } else { "drill" }, d)
+    }
+
     fn mill_peck_window(self, tdia_mm: f64, substrate: &str, is_tsc: bool) -> (f64, f64) {
         let d = tdia_mm.max(1.0);
         if matches!(self, Self::Stainless | Self::Titanium) {
-            if matches!(substrate, "hss" | "hss_co") {
+            if matches!(substrate, "hss" | "hss_oxide") && !is_tsc {
+                // Plain / steam-oxide M2 HSS in external-flood Stainless/Titanium (Issue #43):
+                // Strict <= 0.25×D with diameter caps (<= 1.5mm for Ø<=7mm, <= 1.8mm for Ø8–10mm).
+                // Lower bound 0.12×D avoids false "Too Slow" warnings on safe Q1.2 @ Ø9.0 (0.133×D).
+                let p_min = (d * 0.12).max(0.5);
+                let mut p_max = (d * 0.25).max(0.8);
+                if d <= 7.0 {
+                    p_max = p_max.min(1.5);
+                } else if d <= 10.0 {
+                    p_max = p_max.min(1.8);
+                }
+                (p_min.min(p_max), p_max.max(p_min + 0.1))
+            } else if matches!(substrate, "hss" | "hss_oxide" | "hss_co") {
                 ((d * 0.20).max(0.5), (d * 0.60).max(1.5))
             } else if is_tsc {
                 ((d * 0.50).max(1.5), (d * 2.0).max(4.0))
@@ -1371,7 +1412,7 @@ fn evaluate_milling_op(
     let kind = op.kind.as_str();
     let speed_qty = op.fields.get("speed").and_then(EvalVal::as_qty)?;
     let substrate = tool.map(tool_substrate_class).unwrap_or("carbide");
-    let is_hss = matches!(substrate, "hss" | "hss_co");
+    let is_hss = matches!(substrate, "hss" | "hss_oxide" | "hss_co");
     let is_tsc = is_tsc_coolant(op, tool);
 
     let tdia = tool
@@ -1429,7 +1470,20 @@ fn evaluate_milling_op(
         _ => return None,
     };
 
-    let (vc_opt_min, vc_opt_max) = fam.mill_vc_window(physics_kind, substrate, is_tsc);
+    let is_plain_hss_stainless_drill = matches!(fam, MaterialFamily::Stainless)
+        && matches!(physics_kind, "drill" | "spot_drill" | "cross_drill" | "axial_drill" | "countersink")
+        && matches!(substrate, "hss" | "hss_oxide")
+        && !is_tsc;
+    let prior_pilot_dia = if physics_kind == "drill" && is_plain_hss_stainless_drill {
+        prior_pilot_drill_dia_mm(prog, setup, op, tdia)
+    } else {
+        None
+    };
+
+    let (vc_opt_min, mut vc_opt_max) = fam.mill_vc_window(physics_kind, substrate, is_tsc);
+    if is_plain_hss_stainless_drill && prior_pilot_dia.is_some() {
+        vc_opt_max = if substrate == "hss_oxide" { 8.0 } else { 7.5 };
+    }
     let (spd_opt_min, spd_opt_max) = if speed_prog_unit == "rpm" {
         let mut rmin = (1000.0 * vc_opt_min) / (PI * eff_dia);
         let mut rmax = (1000.0 * vc_opt_max) / (PI * eff_dia);
@@ -1445,18 +1499,67 @@ fn evaluate_milling_op(
         (vc_opt_min, vc_opt_max)
     };
 
-    let (speed_status, speed_note) = evaluate_band(
-        speed_prog_val,
-        spd_opt_min,
-        spd_opt_max,
-        "Spindle speed",
-        fam.display_name(),
-    );
+    let (speed_status, speed_note) = if is_plain_hss_stainless_drill {
+        let warn_vc = vc_opt_max;
+        let risk_vc = if prior_pilot_dia.is_some() {
+            if substrate == "hss_oxide" { 11.5 } else { 10.5 }
+        } else if substrate == "hss_oxide" {
+            13.0
+        } else {
+            12.0
+        };
+        if actual_vc > risk_vc + 1e-6 {
+            (
+                "risk".to_string(),
+                Some(format!(
+                    "Surface speed {actual_vc:.1} m/min exceeds {risk_vc:.1} m/min risk ceiling for {substrate} in {} — severe edge burning / chip welding risk",
+                    fam.display_name()
+                )),
+            )
+        } else if actual_vc > warn_vc + 1e-6 {
+            let note = if let Some(pdia) = prior_pilot_dia {
+                format!(
+                    "Surface speed {actual_vc:.1} m/min exceeds {warn_vc:.1} m/min when enlarging Ø{pdia:.1}mm pilot hole with {substrate} in {} — outer corners overheat rapidly (recommend 6.0–{warn_vc:.1} m/min)",
+                    fam.display_name()
+                )
+            } else {
+                format!(
+                    "Surface speed {actual_vc:.1} m/min exceeds {warn_vc:.1} m/min safe limit for {substrate} in {} — accelerated outer-corner wear / chip welding",
+                    fam.display_name()
+                )
+            };
+            ("high".to_string(), Some(note))
+        } else if actual_vc < vc_opt_min * 0.97 {
+            (
+                "low".to_string(),
+                Some(format!(
+                    "Surface speed {actual_vc:.1} m/min below optimal {vc_opt_min:.1}–{warn_vc:.1} m/min {substrate} window in {}",
+                    fam.display_name()
+                )),
+            )
+        } else {
+            ("optimal".to_string(), None)
+        }
+    } else {
+        evaluate_band(
+            speed_prog_val,
+            spd_opt_min,
+            spd_opt_max,
+            "Spindle speed",
+            fam.display_name(),
+        )
+    };
 
     let speed_secondary = if speed_prog_unit == "rpm" {
-        Some(format!(
-            "Vc {actual_vc:.0} m/min (opt {vc_opt_min:.0}–{vc_opt_max:.0} m/min)"
-        ))
+        if vc_opt_max < 20.0 {
+            Some(format!(
+                "Vc {actual_vc:.1} m/min (opt {vc_opt_min:.1}–{vc_opt_max:.1} m/min)"
+            ))
+        } else {
+            Some(format!(
+                "Vc {actual_vc:.0} m/min (opt {vc_opt_min:.0}–{vc_opt_max:.0} m/min)"
+            ))
+        }
     } else {
         Some(format!("≈ {:.0} rpm @ Ø{eff_dia:.1}mm", actual_rpm))
     };
@@ -1511,18 +1614,22 @@ fn evaluate_milling_op(
         )
     } else if let Some(fq) = feed_qty {
         if is_hole_op {
-            let (fpr_min, fpr_max) = fam.lathe_feed_window(
-                if kind == "ream" { "ream" } else { "drill" },
-                tdia,
-            );
+            let (fpr_min, fpr_max) = fam.mill_hole_fpr_window(kind, tdia, substrate);
+            let round_hole_feed = |v: f64| -> f64 {
+                if v < 60.0 {
+                    v.round().max(5.0)
+                } else {
+                    round_feed_min(v)
+                }
+            };
             let (fp_val, fp_unit, vf, fpr, opt_lo, opt_hi) = match fq.dimension {
                 Dimension::FeedPerMin => (
                     fq.value,
                     "mm/min".to_string(),
                     fq.value,
                     fq.value / actual_rpm.max(1.0),
-                    round_feed_min(fpr_min * actual_rpm),
-                    round_feed_min(fpr_max * actual_rpm),
+                    round_hole_feed(fpr_min * actual_rpm),
+                    round_hole_feed(fpr_max * actual_rpm),
                 ),
                 Dimension::FeedPerRev => (
                     fq.value,
@@ -1537,11 +1644,41 @@ fn evaluate_milling_op(
                     "mm/min".to_string(),
                     fq.value,
                     fq.value / actual_rpm.max(1.0),
-                    round_feed_min(fpr_min * actual_rpm),
-                    round_feed_min(fpr_max * actual_rpm),
+                    round_hole_feed(fpr_min * actual_rpm),
+                    round_hole_feed(fpr_max * actual_rpm),
                 ),
             };
-            let (f_st, f_nt) = evaluate_band(fp_val, opt_lo, opt_hi, "Drill feed", fam.display_name());
+            let (f_st, f_nt) = if is_plain_hss_stainless_drill && kind != "ream" && tdia >= 4.0 {
+                if fpr > 0.14 + 1e-6 {
+                    (
+                        "risk".to_string(),
+                        Some(format!(
+                            "Drill feed ({fpr:.3} mm/rev) exceeds 0.14 mm/rev risk limit for {substrate} in {} — severe outer-corner heat, chip welding, and torsional snap risk",
+                            fam.display_name()
+                        )),
+                    )
+                } else if fpr > 0.12 + 1e-6 {
+                    (
+                        "high".to_string(),
+                        Some(format!(
+                            "Drill feed ({fpr:.3} mm/rev) exceeds 0.12 mm/rev safe limit for {substrate} in {} — outer-corner heat / chip welding risk (target 0.08–0.11 mm/rev)",
+                            fam.display_name()
+                        )),
+                    )
+                } else if fpr < 0.075 - 1e-6 {
+                    (
+                        "low".to_string(),
+                        Some(format!(
+                            "Drill feed ({fpr:.3} mm/rev) below 0.075 mm/rev minimum for {substrate} in {} — rubbing, work-hardening, and stringy gummy ribbons",
+                            fam.display_name()
+                        )),
+                    )
+                } else {
+                    ("optimal".to_string(), None)
+                }
+            } else {
+                evaluate_band(fp_val, opt_lo, opt_hi, "Drill feed", fam.display_name())
+            };
             let spot_suffix = if kind == "spot_drill" {
                 let dep = q_val(op.fields.get("depth"), &[Dimension::Length]).unwrap_or(0.0);
                 let ang = tool
@@ -1810,7 +1947,44 @@ fn evaluate_milling_op(
                 ap_min = (ap_min * derate).max((tdia * 0.08).max(0.25));
                 ap_max = (ap_max * derate).max(ap_min + 0.15);
             }
-            let (d_st, d_nt) = evaluate_band(val, ap_min, ap_max, if dk == "peck" { "Peck depth" } else { "Stepdown" }, fam.display_name());
+            let (d_st, d_nt) = if dk == "peck"
+                && matches!(fam, MaterialFamily::Stainless | MaterialFamily::Titanium)
+                && matches!(substrate, "hss" | "hss_oxide")
+                && !is_tsc
+            {
+                let risk_q = tdia * 0.40;
+                if val > risk_q + 1e-6 {
+                    (
+                        "risk".to_string(),
+                        Some(format!(
+                            "Peck depth ({val:.2}mm = {:.2}×D) exceeds 0.40×D ({risk_q:.2}mm) for {substrate} in {} — severe flute-gullet packing & chip-welding risk (use <= {ap_max:.2}mm with G83 full retract)",
+                            val / tdia,
+                            fam.display_name()
+                        )),
+                    )
+                } else if val > ap_max + 1e-6 {
+                    (
+                        "high".to_string(),
+                        Some(format!(
+                            "Peck depth ({val:.2}mm = {:.2}×D) exceeds {ap_max:.2}mm limit for {substrate} in {} — flute-packing / chip-welding risk (recommend <= {ap_max:.2}mm with G83 full retract)",
+                            val / tdia,
+                            fam.display_name()
+                        )),
+                    )
+                } else if val < ap_min * 0.97 {
+                    (
+                        "low".to_string(),
+                        Some(format!(
+                            "Peck depth ({val:.2}mm) below optimal {ap_min:.2}–{ap_max:.2}mm window for {substrate} in {}",
+                            fam.display_name()
+                        )),
+                    )
+                } else {
+                    ("optimal".to_string(), None)
+                }
+            } else {
+                evaluate_band(val, ap_min, ap_max, if dk == "peck" { "Peck depth" } else { "Stepdown" }, fam.display_name())
+            };
             let (d_smin, d_smax) = gauge_scale(val, ap_min, ap_max, 0.0);
             doc_gauge = Some(ParamGauge {
                 label: if dk == "peck" { "Peck Depth".into() } else { "Axial Stepdown".into() },
@@ -1907,6 +2081,7 @@ fn evaluate_milling_op(
         is_pitch_locked,
         is_hole_op,
         fam,
+        substrate,
         kind,
         tool_type,
         tdia,
@@ -2113,6 +2288,7 @@ fn build_milling_presets(
     is_pitch_locked: bool,
     is_hole_op: bool,
     fam: MaterialFamily,
+    substrate: &str,
     kind: &str,
     tool_type: &str,
     tdia: f64,
@@ -2151,12 +2327,17 @@ fn build_milling_presets(
         let feed_val = if is_pitch_locked {
             feed_g.prog_value
         } else if is_hole_op {
-            let (fpr_min, fpr_max) = fam.lathe_feed_window(if kind == "ream" { "ream" } else { "drill" }, tdia);
+            let (fpr_min, fpr_max) = fam.mill_hole_fpr_window(kind, tdia, substrate);
             let fpr = lerp(fpr_min, fpr_max, frac);
             if feed_g.prog_unit == "mm/rev" {
                 round_fpr(fpr).clamp(fpr_min, fpr_max)
             } else {
-                round_feed_min(fpr * eff_rpm)
+                let raw_f = fpr * eff_rpm;
+                if raw_f < 60.0 {
+                    raw_f.round().max(5.0)
+                } else {
+                    round_feed_min(raw_f)
+                }
             }
         } else {
             let (fz_min, fz_max) = fam.mill_fz_window(kind, tool_type, tdia);
@@ -2461,11 +2642,35 @@ fn classify_is_milling_op(flavor: &str, op_kind: &str, tool: Option<&HashMap<Str
 pub(crate) fn tool_substrate_class(tool: &HashMap<String, EvalVal>) -> &'static str {
     if let Some(m) = tool.get("material").and_then(EvalVal::as_str) {
         let ml = m.to_ascii_lowercase();
-        if ml == "hss" || ml == "high_speed_steel" {
-            return "hss";
-        }
-        if ml.contains("hss_co") || ml.contains("hss-co") || ml.contains("cobalt") || ml.contains("m35") || ml.contains("m42") || ml.contains("hss") {
+        if ml.contains("hss_co")
+            || ml.contains("hss-co")
+            || ml.contains("hssco")
+            || ml.contains("cobalt")
+            || ml.contains("m35")
+            || ml.contains("m42")
+        {
             return "hss_co";
+        }
+        if ml.contains("hss_oxide")
+            || ml.contains("hss-oxide")
+            || ml.contains("steam_oxide")
+            || ml.contains("black_oxide")
+            || ml.contains("hss_black")
+            || ml.contains("coated_hss")
+            || ml.contains("hss_tin")
+            || ml.contains("hss_tiain")
+        {
+            return "hss_oxide";
+        }
+        if ml == "hss"
+            || ml == "high_speed_steel"
+            || ml == "m2"
+            || ml.contains("hss_m2")
+            || ml.contains("m2_hss")
+            || ml.contains("hss_bright")
+            || ml.contains("hss")
+        {
+            return "hss";
         }
         if ml.contains("cbn") || ml.contains("ceramic") || ml.contains("pcd") {
             return "superhard";
@@ -2528,10 +2733,12 @@ pub(crate) fn mill_hole_fpr_window_for(
     material: &str,
     op_kind: &str,
     tdia_mm: f64,
+    tool: Option<&HashMap<String, EvalVal>>,
 ) -> (f64, f64) {
     let mech = turning_geom::material_mechanics(material);
     let fam = MaterialFamily::from_mechanics_name(mech.name);
-    fam.lathe_feed_window(if op_kind == "ream" { "ream" } else { "drill" }, tdia_mm)
+    let sub = tool.map(tool_substrate_class).unwrap_or("carbide");
+    fam.mill_hole_fpr_window(op_kind, tdia_mm, sub)
 }
 
 pub(crate) fn mill_ap_window_for(
@@ -2853,9 +3060,62 @@ pub(crate) fn profile_outside_radial_engagement_mm(
     }
 }
 
+/// Detect if a prior `drill` operation in the same setup already drilled a smaller
+/// concentric pilot hole at any hole coordinate of `op` (used to flag outer-corner heat
+/// when enlarging piloted holes with plain HSS in stainless steel — Issue #43).
+pub(crate) fn prior_pilot_drill_dia_mm(
+    prog: &ExpandedProgram,
+    setup: &ExpandedSetup,
+    op: &ExpandedOp,
+    tdia: f64,
+) -> Option<f64> {
+    if op.kind != "drill" || tdia <= 1.0 {
+        return None;
+    }
+    let my_pts = crate::validator::resolve_op_points(op, prog);
+    if my_pts.is_empty() {
+        return None;
+    }
+    let mut best_pilot: Option<f64> = None;
+    'scan: for st in &setup.steps {
+        for cand in &st.ops {
+            if std::ptr::eq(cand, op) {
+                break 'scan;
+            }
+            if cand.kind != "drill" {
+                continue;
+            }
+            let pdepth = q_val(cand.fields.get("depth"), &[Dimension::Length]).unwrap_or(0.0);
+            if pdepth < tdia * 0.75 {
+                continue;
+            }
+            let pdia = cand
+                .fields
+                .get("tool")
+                .and_then(EvalVal::as_str)
+                .and_then(|tn| prog.tools.get(tn))
+                .and_then(|t| q_val(t.get("dia"), &[Dimension::Length, Dimension::Diameter]))
+                .unwrap_or(0.0);
+            if pdia < tdia * 0.30 || pdia >= tdia - 0.4 {
+                continue;
+            }
+            let cand_pts = crate::validator::resolve_op_points(cand, prog);
+            let overlaps = cand_pts.iter().any(|&(px, py)| {
+                my_pts
+                    .iter()
+                    .any(|&(mx, my)| (px - mx).hypot(py - my) <= 0.15)
+            });
+            if overlaps {
+                best_pilot = Some(best_pilot.map_or(pdia, |b| b.max(pdia)));
+            }
+        }
+    }
+    best_pilot
+}
+
 #[allow(dead_code)]
 fn tool_is_hss(tool: &HashMap<String, EvalVal>) -> bool {
-    matches!(tool_substrate_class(tool), "hss" | "hss_co")
+    matches!(tool_substrate_class(tool), "hss" | "hss_oxide" | "hss_co")
 }
 
 fn summarize_tool(name: &str, tool: Option<&HashMap<String, EvalVal>>) -> String {

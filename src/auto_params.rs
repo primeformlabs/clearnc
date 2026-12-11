@@ -417,7 +417,7 @@ pub fn apply_milling_auto_params(
 
                 let is_tsc = process_health::is_tsc_coolant(op, Some(tool_map));
                 let substrate = process_health::tool_substrate_class(tool_map);
-                let is_hss = matches!(substrate, "hss" | "hss_co");
+                let is_hss = matches!(substrate, "hss" | "hss_oxide" | "hss_co");
                 let tool_type = tool_map
                     .get("type")
                     .and_then(EvalVal::as_str)
@@ -708,7 +708,7 @@ pub fn apply_milling_auto_params(
                         };
                     } else {
                         let (fpr_min, fpr_max) =
-                            process_health::mill_hole_fpr_window_for(&material, &kind, tdia);
+                            process_health::mill_hole_fpr_window_for(&material, &kind, tdia, Some(tool_map));
                         let mut fpr = lerp(fpr_min, fpr_max, 0.50);
                         if env.work_hardening {
                             let rub_floor = (0.006 * tdia).max(0.02) * 1.20;
@@ -716,9 +716,16 @@ pub fn apply_milling_auto_params(
                         }
                         let phys_cap = (0.06 * tdia).max(0.15) * 0.80;
                         fpr = fpr.min(phys_cap);
-                        let vf_lo = round_feed_min(fpr_min * actual_rpm);
-                        let vf_hi = round_feed_min(fpr_max * actual_rpm).max(vf_lo);
-                        chosen_vf_mm_min = round_feed_min(fpr * actual_rpm).clamp(vf_lo, vf_hi);
+                        let round_hole_f = |v: f64| -> f64 {
+                            if v < 60.0 {
+                                v.round().max(5.0)
+                            } else {
+                                round_feed_min(v)
+                            }
+                        };
+                        let vf_lo = round_hole_f(fpr_min * actual_rpm);
+                        let vf_hi = round_hole_f(fpr_max * actual_rpm).max(vf_lo);
+                        chosen_vf_mm_min = round_hole_f(fpr * actual_rpm).clamp(vf_lo, vf_hi);
                         op.fields.insert(
                             "feed".into(),
                             EvalVal::Qty(Quantity::new(chosen_vf_mm_min, Dimension::FeedPerMin)),
@@ -776,7 +783,9 @@ pub fn apply_milling_auto_params(
                                 Some(tool_map),
                                 is_tsc,
                             );
-                            let target_peck = if env.work_hardening && is_hss {
+                            let target_peck = if env.work_hardening && matches!(substrate, "hss" | "hss_oxide") && !is_tsc {
+                                (tdia * 0.20).clamp(peck_min, peck_max)
+                            } else if env.work_hardening && is_hss {
                                 (tdia * 0.38).clamp(peck_min, peck_max)
                             } else {
                                 lerp(peck_min, peck_max, 0.45)
