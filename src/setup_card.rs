@@ -85,6 +85,8 @@ pub struct ClampLayoutCard {
     pub size_x_mm: f64,
     pub size_y_mm: f64,
     pub z_top_mm: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stud_z_top_mm: Option<f64>,
     pub edge: String,
     pub bite_mm: f64,
     pub overhang_mm: f64,
@@ -334,6 +336,7 @@ fn clamp_to_card(c: &StageClamp, bounds: &WorkpieceXyBounds) -> ClampLayoutCard 
         size_x_mm: r2((c.x_max - c.x_min).max(0.0)),
         size_y_mm: r2((c.y_max - c.y_min).max(0.0)),
         z_top_mm: r2(c.z_top),
+        stud_z_top_mm: c.stud_z_top.map(r2),
         edge: clamp_edge_label(c, bounds),
         bite_mm: r2(grip.bite_mm),
         overhang_mm: r2(grip.overhang_mm),
@@ -524,7 +527,7 @@ fn build_setup_card(
                     .collect();
                 let max_z = clamps
                     .iter()
-                    .map(|c| c.z_top_mm)
+                    .map(|c| c.z_top_mm.max(c.stud_z_top_mm.unwrap_or(c.z_top_mm)))
                     .fold(0.0_f64, f64::max);
                 WorkholdingStageCard {
                     stage_index: idx + 1,
@@ -545,7 +548,7 @@ fn build_setup_card(
                 .collect();
             let max_z = clamps
                 .iter()
-                .map(|c| c.z_top_mm)
+                .map(|c| c.z_top_mm.max(c.stud_z_top_mm.unwrap_or(c.z_top_mm)))
                 .fold(0.0_f64, f64::max);
             vec![WorkholdingStageCard {
                 stage_index: 1,
@@ -1168,25 +1171,55 @@ impl PreFlightSetupCard {
                         st.clamps.len(),
                         st.max_clamp_z_top_mm
                     );
-                    let _ = writeln!(
-                        out,
-                        "  | Clamp | Edge | Center (X, Y) mm | Size (X x Y) mm | Bite (mm) | Overhang (mm) | Z-Top (mm) |"
-                    );
-                    let _ = writeln!(out, "  |---|---|---|---:|---:|---:|---:|");
-                    for c in &st.clamps {
+                    let has_studs = st.clamps.iter().any(|c| c.stud_z_top_mm.is_some());
+                    if has_studs {
                         let _ = writeln!(
                             out,
-                            "  | `{}` | {} | ({:.1}, {:.1}) | {:.1} x {:.1} | {:.1} | {:.1} | {:.1} |",
-                            c.name,
-                            c.edge,
-                            c.center_x_mm,
-                            c.center_y_mm,
-                            c.size_x_mm,
-                            c.size_y_mm,
-                            c.bite_mm,
-                            c.overhang_mm,
-                            c.z_top_mm
+                            "  | Clamp | Edge | Center (X, Y) mm | Size (X x Y) mm | Bite (mm) | Overhang (mm) | Z-Top (mm) | Stud Z-Top (mm) |"
                         );
+                        let _ = writeln!(out, "  |---|---|---|---:|---:|---:|---:|---:|");
+                    } else {
+                        let _ = writeln!(
+                            out,
+                            "  | Clamp | Edge | Center (X, Y) mm | Size (X x Y) mm | Bite (mm) | Overhang (mm) | Z-Top (mm) |"
+                        );
+                        let _ = writeln!(out, "  |---|---|---|---:|---:|---:|---:|");
+                    }
+                    for c in &st.clamps {
+                        if has_studs {
+                            let stud_cell = c
+                                .stud_z_top_mm
+                                .map(|sz| format!("{sz:.1}"))
+                                .unwrap_or_else(|| "-".into());
+                            let _ = writeln!(
+                                out,
+                                "  | `{}` | {} | ({:.1}, {:.1}) | {:.1} x {:.1} | {:.1} | {:.1} | {:.1} | {} |",
+                                c.name,
+                                c.edge,
+                                c.center_x_mm,
+                                c.center_y_mm,
+                                c.size_x_mm,
+                                c.size_y_mm,
+                                c.bite_mm,
+                                c.overhang_mm,
+                                c.z_top_mm,
+                                stud_cell
+                            );
+                        } else {
+                            let _ = writeln!(
+                                out,
+                                "  | `{}` | {} | ({:.1}, {:.1}) | {:.1} x {:.1} | {:.1} | {:.1} | {:.1} |",
+                                c.name,
+                                c.edge,
+                                c.center_x_mm,
+                                c.center_y_mm,
+                                c.size_x_mm,
+                                c.size_y_mm,
+                                c.bite_mm,
+                                c.overhang_mm,
+                                c.z_top_mm
+                            );
+                        }
                     }
                 }
             }
@@ -1288,11 +1321,19 @@ impl PreFlightSetupCard {
                     st.stage_index, st.stage_name, st.max_clamp_z_top_mm
                 );
                 for c in &st.clamps {
-                    let _ = writeln!(
-                        out,
-                        "    - {} [{}] center=({:.1},{:.1}) size={:.1}x{:.1} bite={:.1}mm z_top={:.1}mm",
-                        c.name, c.edge, c.center_x_mm, c.center_y_mm, c.size_x_mm, c.size_y_mm, c.bite_mm, c.z_top_mm
-                    );
+                    if let Some(sz) = c.stud_z_top_mm {
+                        let _ = writeln!(
+                            out,
+                            "    - {} [{}] center=({:.1},{:.1}) size={:.1}x{:.1} bite={:.1}mm z_top={:.1}mm stud_z_top={:.1}mm",
+                            c.name, c.edge, c.center_x_mm, c.center_y_mm, c.size_x_mm, c.size_y_mm, c.bite_mm, c.z_top_mm, sz
+                        );
+                    } else {
+                        let _ = writeln!(
+                            out,
+                            "    - {} [{}] center=({:.1},{:.1}) size={:.1}x{:.1} bite={:.1}mm z_top={:.1}mm",
+                            c.name, c.edge, c.center_x_mm, c.center_y_mm, c.size_x_mm, c.size_y_mm, c.bite_mm, c.z_top_mm
+                        );
+                    }
                 }
             }
             for cp in &su.swap_checkpoints {

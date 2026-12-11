@@ -617,6 +617,8 @@ pub struct SimClampBox {
     pub workpiece_bounds: Option<[f64; 4]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mount: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_stud: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3625,6 +3627,7 @@ fn simulate_mill_setup(
                 overhang_mm: None,
                 workpiece_bounds: None,
                 mount: Some("under_support".into()),
+                is_stud: false,
             })
             .collect();
     if datum_frame.is_shifted() {
@@ -4001,11 +4004,14 @@ fn simulate_mill_setup(
                 match rel_opt {
                     Some(names) => {
                         for n in names {
-                            if active_clamps.remove(&n) {
-                                released_names.push(n.clone());
-                                for c in &mut clamps {
-                                    if c.name == n && c.released_at_segment.is_none() {
-                                        c.released_at_segment = Some(seg_idx);
+                            let stud_name = format!("{n}_stud");
+                            for target in [n, stud_name] {
+                                if active_clamps.remove(&target) {
+                                    released_names.push(target.clone());
+                                    for c in &mut clamps {
+                                        if c.name == target && c.released_at_segment.is_none() {
+                                            c.released_at_segment = Some(seg_idx);
+                                        }
                                     }
                                 }
                             }
@@ -4029,11 +4035,14 @@ fn simulate_mill_setup(
                 if let Some(arr) = mv.meta.get("release_clamps").and_then(|v| v.as_array()) {
                     for it in arr {
                         if let Some(n) = it.as_str() {
-                            if active_clamps.remove(n) {
-                                released_names.push(n.to_string());
-                                for c in &mut clamps {
-                                    if c.name == n && c.released_at_segment.is_none() {
-                                        c.released_at_segment = Some(seg_idx);
+                            let stud_name = format!("{n}_stud");
+                            for target in [n.to_string(), stud_name] {
+                                if active_clamps.remove(&target) {
+                                    released_names.push(target.clone());
+                                    for c in &mut clamps {
+                                        if c.name == target && c.released_at_segment.is_none() {
+                                            c.released_at_segment = Some(seg_idx);
+                                        }
                                     }
                                 }
                             }
@@ -7281,16 +7290,20 @@ fn extract_sim_clamps(
                 .get("mount")
                 .and_then(EvalVal::as_str)
                 .map(str::to_string);
+            let parsed_sc = crate::workholding_stages::parse_clamp_eval(it, ci);
             let grip = wp_bounds.and_then(|b| {
-                crate::workholding_stages::parse_clamp_eval(it, ci)
-                    .map(|sc| crate::workholding_stages::compute_clamp_grip(&sc, b))
+                parsed_sc
+                    .as_ref()
+                    .map(|sc| crate::workholding_stages::compute_clamp_grip(sc, b))
             });
+            let stud_box = parsed_sc.as_ref().and_then(|sc| sc.stud_keepout_box());
+            let mut pushed_primary = false;
             if let Some(poly_val) = kwargs.get("polygon").or_else(|| kwargs.get("points")) {
                 let verts = parse_eval_vertices(Some(poly_val), kwargs.get("bulges"));
                 let pts = tessellate_loop(&verts, DEFAULT_ARC_SEGS);
                 if let Some((x0, x1, y0, y1)) = polygon_bounds(&pts) {
                     out.push(SimClampBox {
-                        name: cname,
+                        name: cname.clone(),
                         x_min: r2(x0),
                         x_max: r2(x1),
                         y_min: r2(y0),
@@ -7302,43 +7315,68 @@ fn extract_sim_clamps(
                         bite_mm: grip.map(|g| r2(g.bite_mm)),
                         overhang_mm: grip.map(|g| r2(g.overhang_mm)),
                         workpiece_bounds: wb_arr,
-                        mount,
+                        mount: mount.clone(),
+                        is_stud: false,
                     });
-                    continue;
+                    pushed_primary = true;
                 }
             }
-            let center = match kwargs.get("center") {
-                Some(EvalVal::Tuple(t)) if t.len() == 2 => Some((
-                    t[0].as_qty().map(|q| q.value).unwrap_or(0.0),
-                    t[1].as_qty().map(|q| q.value).unwrap_or(0.0),
-                )),
-                _ => None,
-            };
-            let size = match kwargs.get("size") {
-                Some(EvalVal::Tuple(t)) if t.len() == 2 => Some((
-                    t[0].as_qty().map(|q| q.value).unwrap_or(20.0),
-                    t[1].as_qty().map(|q| q.value).unwrap_or(20.0),
-                )),
-                _ => None,
-            };
-            if let (Some((cx, cy)), Some((sx, sy))) = (center, size) {
-                let hx = sx.abs() / 2.0;
-                let hy = sy.abs() / 2.0;
-                out.push(SimClampBox {
-                    name: cname,
-                    x_min: r2(cx - hx),
-                    x_max: r2(cx + hx),
-                    y_min: r2(cy - hy),
-                    y_max: r2(cy + hy),
-                    z_top: r2(z_top),
-                    installed_at_segment: None,
-                    released_at_segment: None,
-                    polygon: None,
-                    bite_mm: grip.map(|g| r2(g.bite_mm)),
-                    overhang_mm: grip.map(|g| r2(g.overhang_mm)),
-                    workpiece_bounds: wb_arr,
-                    mount,
-                });
+            if !pushed_primary {
+                let center = match kwargs.get("center") {
+                    Some(EvalVal::Tuple(t)) if t.len() == 2 => Some((
+                        t[0].as_qty().map(|q| q.value).unwrap_or(0.0),
+                        t[1].as_qty().map(|q| q.value).unwrap_or(0.0),
+                    )),
+                    _ => None,
+                };
+                let size = match kwargs.get("size") {
+                    Some(EvalVal::Tuple(t)) if t.len() == 2 => Some((
+                        t[0].as_qty().map(|q| q.value).unwrap_or(20.0),
+                        t[1].as_qty().map(|q| q.value).unwrap_or(20.0),
+                    )),
+                    _ => None,
+                };
+                if let (Some((cx, cy)), Some((sx, sy))) = (center, size) {
+                    let hx = sx.abs() / 2.0;
+                    let hy = sy.abs() / 2.0;
+                    out.push(SimClampBox {
+                        name: cname.clone(),
+                        x_min: r2(cx - hx),
+                        x_max: r2(cx + hx),
+                        y_min: r2(cy - hy),
+                        y_max: r2(cy + hy),
+                        z_top: r2(z_top),
+                        installed_at_segment: None,
+                        released_at_segment: None,
+                        polygon: None,
+                        bite_mm: grip.map(|g| r2(g.bite_mm)),
+                        overhang_mm: grip.map(|g| r2(g.overhang_mm)),
+                        workpiece_bounds: wb_arr,
+                        mount: mount.clone(),
+                        is_stud: false,
+                    });
+                    pushed_primary = true;
+                }
+            }
+            if pushed_primary {
+                if let Some(([sx0, sx1], [sy0, sy1], sz_top)) = stud_box {
+                    out.push(SimClampBox {
+                        name: format!("{cname}_stud"),
+                        x_min: r2(sx0),
+                        x_max: r2(sx1),
+                        y_min: r2(sy0),
+                        y_max: r2(sy1),
+                        z_top: r2(sz_top),
+                        installed_at_segment: None,
+                        released_at_segment: None,
+                        polygon: None,
+                        bite_mm: None,
+                        overhang_mm: None,
+                        workpiece_bounds: wb_arr,
+                        mount,
+                        is_stud: true,
+                    });
+                }
             }
         }
     }
