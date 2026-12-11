@@ -488,7 +488,20 @@ where
         .clamp(0.5, 45.0);
     let max_drop_angle = (perim * eff_angle_deg.to_radians().tan()).max(0.05);
     let max_drop_per_lap = params.step_down.max(0.1).min(max_drop_angle);
-    let n_laps = (dz / max_drop_per_lap).ceil().clamp(1.0, 200.0) as usize;
+    // Issue #46 Item #1: Absorb small leftover Z slivers (<= 18% of step_down when >= 2 full laps
+    // exist, e.g. 25mm @ 8mm -> 3 x 8.333mm instead of 4 laps), provided the absorbed lap drop
+    // still respects `max_drop_angle`.
+    let n_floor = (dz / max_drop_per_lap).floor() as usize;
+    let rem = dz - (n_floor as f64) * max_drop_per_lap;
+    let n_laps = if n_floor >= 2
+        && rem > 1e-4
+        && rem <= max_drop_per_lap * 0.18
+        && (dz / (n_floor as f64)) <= max_drop_angle + 1e-6
+    {
+        n_floor.clamp(1, 200)
+    } else {
+        (dz / max_drop_per_lap).ceil().clamp(1.0, 200.0) as usize
+    };
     let dz_per_lap = dz / (n_laps as f64);
 
     let concave_arc = if params.inside_contour
