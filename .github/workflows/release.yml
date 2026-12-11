@@ -138,9 +138,106 @@ jobs:
         with:
           path: web
 
+  build-android-apk:
+    name: Build Offline Android APK
+    needs: build-wasm-bundle
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Resolve release tag
+        id: meta
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Download verified WebAssembly bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: dist-web-wasm
+          path: /tmp/clearnc-wasm-bundle
+
+      - name: Unpack fresh WASM engine and examples into web/
+        run: |
+          tar -xzf "/tmp/clearnc-wasm-bundle/clearnc-${{ steps.meta.outputs.tag }}-web-wasm.tar.gz" -C /tmp/clearnc-wasm-bundle
+          cp "/tmp/clearnc-wasm-bundle/clearnc-${{ steps.meta.outputs.tag }}-web-wasm/clearnc.wasm" web/clearnc.wasm
+          cp "/tmp/clearnc-wasm-bundle/clearnc-${{ steps.meta.outputs.tag }}-web-wasm/examples.json" web/examples.json
+
+      - name: Prepare Android signing keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          KEYSTORE_PATH="${RUNNER_TEMP}/clearnc-release.keystore"
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > "$KEYSTORE_PATH"
+            KS_PASS="${ANDROID_KEYSTORE_PASSWORD}"
+            KEY_ALIAS="${ANDROID_KEY_ALIAS:-clearnc}"
+            KEY_PASS="${ANDROID_KEY_PASSWORD:-$KS_PASS}"
+            echo "Using repository signing keystore (alias=${KEY_ALIAS})"
+          else
+            KS_PASS="clearnc-ephemeral-release"
+            KEY_ALIAS="clearnc"
+            KEY_PASS="$KS_PASS"
+            keytool -genkeypair -noprompt \
+              -keystore "$KEYSTORE_PATH" \
+              -alias "$KEY_ALIAS" \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=ClearNC Studio, OU=Release, O=ClearNC, L=ShopFloor, ST=NA, C=US" \
+              -storepass "$KS_PASS" -keypass "$KEY_PASS"
+            echo "Generated self-signed release keystore (configure ANDROID_KEYSTORE_BASE64 for stable upgrades)"
+          fi
+          echo "CLEARNC_KEYSTORE_PATH=${KEYSTORE_PATH}" >> "$GITHUB_ENV"
+          echo "CLEARNC_KEYSTORE_PASSWORD=${KS_PASS}" >> "$GITHUB_ENV"
+          echo "CLEARNC_KEY_ALIAS=${KEY_ALIAS}" >> "$GITHUB_ENV"
+          echo "CLEARNC_KEY_PASSWORD=${KEY_PASS}" >> "$GITHUB_ENV"
+
+      - name: Sync Studio web bundle and build signed Android APK
+        env:
+          CLEARNC_VERSION_NAME: ${{ steps.meta.outputs.version }}
+        run: |
+          export ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          export ANDROID_SDK_ROOT="$ANDROID_HOME"
+          cd mobile/capacitor
+          npm install --no-audit --no-fund
+          node scripts/sync-web.mjs
+          npx cap add android
+          npx cap sync android
+          node scripts/configure-android.mjs
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon
+
+      - name: Stage signed release APK
+        run: |
+          APK_SRC="mobile/capacitor/android/app/build/outputs/apk/release/app-release.apk"
+          test -f "$APK_SRC"
+          OUT_APK="clearnc-${{ steps.meta.outputs.tag }}-android.apk"
+          cp "$APK_SRC" "$OUT_APK"
+          ls -lh "$OUT_APK"
+
+      - name: Upload signed Android APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-android-apk
+          path: clearnc-${{ steps.meta.outputs.tag }}-android.apk
+
   publish-release:
     name: Attach Binaries & Checksums to GitHub Release
-    needs: [build-cli, build-wasm-bundle]
+    needs: [build-cli, build-wasm-bundle, build-android-apk]
     runs-on: ubuntu-latest
     steps:
       - name: Download all release artifacts
