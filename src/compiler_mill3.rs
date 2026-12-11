@@ -4905,7 +4905,27 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                                 if cur_local.is_some() {
                                                     moves.push(Move { kind: "rapid".into(), z: Some(safe_link_z), ..base.clone() });
                                                 }
-                                                if let EntryStrategy::Ramp { angle_deg } = entry_strategy {
+                                                let non_center_cutting = tool
+                                                    .get("center_cutting")
+                                                    .and_then(EvalVal::as_bool)
+                                                    == Some(false)
+                                                    || matches!(
+                                                        tool.get("type").and_then(EvalVal::as_str),
+                                                        Some("face_mill" | "shell_mill" | "fly_cutter" | "indexable_end_mill")
+                                                    );
+                                                let ramp_angle = match entry_strategy {
+                                                    EntryStrategy::Ramp { angle_deg } => Some(angle_deg),
+                                                    EntryStrategy::Helix { .. } if non_center_cutting => {
+                                                        let seg_len = (w1x - w0x).hypot(w1y - w0y);
+                                                        if seg_len >= 0.5 {
+                                                            Some(helix_ramp_deg.max(3.0))
+                                                        } else {
+                                                            None
+                                                        }
+                                                    }
+                                                    _ => None,
+                                                };
+                                                if let Some(angle_deg) = ramp_angle {
                                                     emit_zigzag_ramp(
                                                         &mut moves,
                                                         &base,
@@ -17240,7 +17260,29 @@ fn compile_face_mill_op(
     let has_trimmed_rim = trim_plan.is_some();
     let neg_long_trimmed = trim_plan.is_some_and(|tp| tp.neg_long_trimmed);
     let pos_long_trimmed = trim_plan.is_some_and(|tp| tp.pos_long_trimmed);
-    let entry_air_lc = trim_plan.and_then(|tp| tp.entry_air_lc);
+    let entry_air_lc = trim_plan.and_then(|tp| tp.entry_air_lc).or_else(|| {
+        // Selective `face_mill` with `boundary:` whose X pass ends sit over uncut stock:
+        // if the boundary reaches an open front/back stock edge in Y, drop to Z in 100% open air
+        // outside that stock edge (keeping X strictly inside the boundary) so non-center-cutting
+        // face mills never plunge vertically into solid material (`CNC-SIM04`).
+        let (_bx0, _bx1, by0, by1) = boundary_bounds?;
+        let first_cross = *pass_cross.first()?;
+        let start_long = if trim_plan.is_some_and(|tp| tp.start_at_hi) { long_hi } else { long_lo };
+        let (sx0, sy0) = make_xy(start_long, first_cross);
+        let over_stock = sx0.abs() < sx * 0.5 + tr - 0.5 && sy0.abs() < sy * 0.5 + tr - 0.5;
+        if !over_stock || along_y {
+            return None;
+        }
+        let open_pos_y = by1 >= sy * 0.5 - 0.5;
+        let open_neg_y = by0 <= -sy * 0.5 + 0.5;
+        if open_pos_y && (first_cross >= 0.0 || !open_neg_y) {
+            Some((start_long, sy * 0.5 + tr + 2.5))
+        } else if open_neg_y {
+            Some((start_long, -sy * 0.5 - tr - 2.5))
+        } else {
+            None
+        }
+    });
     let start_at_hi_init = trim_plan.is_some_and(|tp| tp.start_at_hi);
 
     moves.push(Move {

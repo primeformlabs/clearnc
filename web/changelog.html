@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.24.1" />
+  <link rel="stylesheet" href="./landing.css?v=0.24.2" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.24.1</span>
+        <span class="brand-tag">v0.24.2</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.24.1
+            Release Notes &middot; ClearNC v0.24.2
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -125,8 +125,40 @@
           </article>
           -->
 
-          <!-- ===== v0.24.1 (LATEST): Profile-Aware Facing, SUS304 HSS/HSS-Co Drill Safety, Multi-Stage Collision & CAM Polish ===== -->
-          <article id="v0.24.1" class="release-entry latest" data-categories="gcode sim language">
+          <!-- ===== v0.24.2 (LATEST): 60fps Incremental WebGL, Inline Physics & Closed-Loop NC Verify, Fixture/Spindle Fidelity, Proving/Setup Card & Hardened PR #51 ===== -->
+          <article id="v0.24.2" class="release-entry latest" data-categories="sim gcode language">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.24.2" target="_blank" rel="noopener noreferrer">v0.24.2</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 11, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-sim">3D Simulation</span>
+                <span class="release-tag tag-gcode">G-Code &amp; Verification</span>
+                <span class="release-tag tag-language">Language &amp; Editor</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; 60 fps Visualizer, Closed-Loop Verification &amp; Shop-Floor Proving</span>
+                  <h2>60 fps Incremental WebGL Visualizer, Inline Voxel Cutting Physics, Closed-Loop .nc Replay, First-Article Proving &amp; Pre-Flight Setup Cards</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge improved">Improved</span><span><strong>60 fps Incremental WebGL Visualizer (Issue #52 Pillar 1):</strong> Replaces full-grid mesh rebuilds with an <code>8&times;8</code> dirty-tile WebGL heightmap builder (<strong>26&times;&ndash;32&times; faster</strong>), adds incremental delta carving on scrubbing, moves heightmap/snapshot decoding off the main thread via zero-copy <code>Transferable</code> buffers in the compiler worker, and introduces a 2-tier instant preview + background high-res upgrade.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Inline Cutting Physics &amp; Closed-Loop <code>.nc</code> Verification (Issue #52 Pillar 2):</strong> Adds inline voxel physics diagnostics <code>CNC-SIM04</code> (illegal non-center-cutting plunge) and <code>CNC-SIM05</code> (sudden engagement/chip-load spike), single-pass Part-vs-Target dimensional gouge &amp; unmachined-ridge auditing, stepped <code>holder_stages</code> clearance checks against live stock walls, and closed-loop post-processed <code>.nc</code> replay verifying <code>G41/G42/G40</code> cutter compensation and <code>G98/G99</code> canned-cycle retracts.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Physical Fixture &amp; Spindle Fidelity (Issue #52 Pillar 4):</strong> Adds protruding threaded-stud &amp; flange-nut keep-out geometry (<code>stud_z_top</code>, <code>stud_offset</code>, <code>stud_dia</code>) wired across validator, <code>CNC-SIM02</code> 3D simulator, Lean 4 certifier, and Setup Cards; models machine-specific low-RPM spindle torque-vs-RPM envelopes; and adds cumulative tool-life cut-distance &amp; cut-time advisories for tough alloys.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Shop-Floor First-Article Proving &amp; Pre-Flight Setup Cards (Issue #52 Pillar 5):</strong> Adds <code>--prove</code> first-article proving mode, self-contained <code>N</code>-block safe-restart headers at tool and stage boundaries, and structured <code>PreFlightSetupCard</code> reports (JSON, Markdown, and plain text) across CLI and WASM.</span></li>
+                <li><span class="change-badge fixed">Fixed</span><span><strong>Hardened Split <code>profile_inside</code> &amp; Cross-Op Region Clustering (PR #51):</strong> Eliminates seam gaps on split interior profiles via bin-level wall coverage tracking and safe arc-radius trimming, brings full <code>comp_mode: controller</code> parity with non-zero clamp-safe <code>G41/G42/G40</code> lead-ins and pocket-depth guards, and respects <code>tool_order: strict</code> while clustering cross-op <code>profile_outside</code> passes around bounding-box midpoints.</span></li>
+                <li><span class="change-badge verified">Verified</span><span>Full verification pass across all Rust unit/integration/golden suites, Lean 4 formal proofs, <code>test_viz_perf.mjs</code>, 55/55 machines, 19/19 Studio WASM examples, Measure Tool, Mobile Studio 2.0/PWA version lock, and signed offline Android <code>clearnc-v0.24.2-android.apk</code>.</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html?example=mocha01_bedplate_multistage_mill3">Try MOCHA-01 in Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.24.1: Profile-Aware Facing, SUS304 HSS/HSS-Co Drill Safety, Multi-Stage Collision & CAM Polish ===== -->
+          <article id="v0.24.1" class="release-entry" data-categories="gcode sim language">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.24.1" target="_blank" rel="noopener noreferrer">v0.24.1</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 11, 2026</span>
@@ -139,7 +171,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; Shop-Floor CAM &amp; Stainless Safety Update</span>
+                  <span class="release-kicker">Shop-Floor CAM &amp; Stainless Safety Update</span>
                   <h2>Profile-Aware Face Milling, SUS304 HSS &amp; HSS-Co Drill Physics, Multi-Stage Safety &amp; CAM/CLI Upgrades</h2>
                 </div>
               </div>
@@ -2144,7 +2176,7 @@
           <span class="brand">
             <span>ClearNC</span>
           </span>
-          <span>v0.24.1 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
+          <span>v0.24.2 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
         </div>
 
         <div class="footer-links">
@@ -2159,6 +2191,6 @@
     </div>
   </footer>
 
-  <script src="./landing.js?v=0.24.1"></script>
+  <script src="./landing.js?v=0.24.2"></script>
 </body>
 </html>

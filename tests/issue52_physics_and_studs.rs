@@ -739,3 +739,140 @@ setup "Op 1" {
         ti_adv
     );
 }
+
+#[test]
+fn stud_keepout_box_wired_into_simulator_and_setup_card() {
+    let src = r#"
+clearnc v1
+
+program "Stud_Sim_And_SetupCard" {
+  flavor:   mill_3axis
+  units:    metric
+  material: "AL6061-T6"
+}
+
+stock { form: rectangular_block, size: (140mm, 80mm, 20mm) }
+
+tools {
+  tool em10 { type: flat_end_mill, dia: 10mm, flutes: 3, flute_len: 20mm, reach: 30mm, holder_dia: 40mm }
+}
+
+contour pkt {
+  rect center: (0mm, 0mm), size: (40mm, 30mm), corner_rad: 6mm
+}
+
+setup "Op 1" {
+  workholding {
+    type: strap_clamps
+    keep_out: [
+      clamp(name: "left_c",  center: (-75mm, 0mm), size: (34mm, 24mm), z_top: 15mm, stud_z_top: 48mm, stud_dia: 16mm),
+      clamp(name: "right_c", center: ( 75mm, 0mm), size: (34mm, 24mm), z_top: 15mm, stud_z_top: 48mm, stud_dia: 16mm)
+    ]
+  }
+  datum { origin: "Center top" }
+  safety { retract_z: 55mm, clearance_z: 3mm, max_spindle: 10000 rpm }
+
+  step "Center Pocket" {
+    pocket {
+      tool: em10
+      boundary: pkt
+      z_top: 0mm
+      z_bottom: -5mm
+      step_down: 2.5mm
+      step_over: 45%
+      entry: helix(dia: 8mm, pitch: 1mm)
+      speed: 8000 rpm
+      feed: 1200 mm/min
+      coolant: flood
+    }
+  }
+}
+"#;
+
+    let opts = CompileOptions::default();
+    let res = compile_program_with_config(src, &opts);
+    assert!(
+        res.ok,
+        "unexpected validation errors: {:#?}",
+        res.validation.diagnostics
+    );
+
+    // 1) Simulator emits companion `*_stud` SimClampBox entries with `is_stud == true` and `z_top == 48.0`
+    let sim = res.simulation.as_ref().expect("simulation present");
+    let mill = sim.setups[0].mill.as_ref().expect("mill sim present");
+    let studs: Vec<_> = mill.clamps.iter().filter(|c| c.is_stud).collect();
+    assert_eq!(studs.len(), 2, "expected 2 companion stud boxes, got: {:#?}", mill.clamps);
+    assert!(
+        studs.iter().any(|s| s.name == "left_c_stud" && (s.z_top - 48.0).abs() < 0.1),
+        "missing left_c_stud at z_top=48.0: {:#?}",
+        studs
+    );
+    assert!(
+        studs.iter().any(|s| s.name == "right_c_stud" && (s.z_top - 48.0).abs() < 0.1),
+        "missing right_c_stud at z_top=48.0: {:#?}",
+        studs
+    );
+
+    // 2) PreFlightSetupCard surfaces stud_z_top_mm in JSON, Markdown table, and plain text
+    let card = res.setup_card.as_ref().expect("setup_card present");
+    let st = &card.setups[0].stages[0];
+    assert_eq!(st.max_clamp_z_top_mm, 48.0);
+    assert!(st.clamps.iter().all(|c| c.stud_z_top_mm == Some(48.0)));
+    let md = card.render_markdown();
+    assert!(md.contains("Stud Z-Top (mm)"), "Markdown clamp table missing Stud Z-Top column:\n{md}");
+    assert!(md.contains("48.0"), "Markdown clamp table missing 48.0 stud height:\n{md}");
+    let txt = card.render_plain_text();
+    assert!(txt.contains("stud_z_top=48.0mm"), "Text setup card missing stud_z_top:\n{txt}");
+
+    // 3) A tool/holder moving through a protruding stud (above strap body z_top=15mm, below stud_z_top=48mm)
+    //    must trigger CNC-SIM02 in the simulator!
+    let hit_src = r#"
+clearnc v1
+
+program "Stud_Sim_Collision" {
+  flavor:   mill_3axis
+  units:    metric
+  material: "AL6061-T6"
+}
+
+stock { form: rectangular_block, size: (140mm, 80mm, 20mm) }
+
+tools {
+  tool em10 { type: flat_end_mill, dia: 10mm, flutes: 3, flute_len: 18mm, reach: 20mm, holder_dia: 50mm }
+}
+
+setup "Op 1" {
+  workholding {
+    type: strap_clamps
+    keep_out: [
+      clamp(name: "left_c",  center: (-75mm, 0mm), size: (34mm, 24mm), z_top: 15mm, stud_z_top: 50mm, stud_offset: 5mm, stud_dia: 16mm),
+      clamp(name: "right_c", center: ( 75mm, 0mm), size: (34mm, 24mm), z_top: 15mm, stud_z_top: 50mm, stud_offset: 5mm, stud_dia: 16mm)
+    ]
+  }
+  datum { origin: "Center top" }
+  safety { retract_z: 25mm, clearance_z: 3mm, max_spindle: 10000 rpm }
+
+  step "Near-Stud Drill" {
+    drill {
+      tool: em10
+      at: [(-52mm, 0mm), (52mm, 0mm)]
+      z_top: 0mm
+      z_bottom: -5mm
+      speed: 6000 rpm
+      feed: 600 mm/min
+      coolant: flood
+    }
+  }
+}
+"#;
+    let ast = clearnc::parser::parse(hit_src).expect("parse");
+    let mut rep = clearnc::diagnostics::ValidationReport::default();
+    let exp = clearnc::expander::expand_program(&ast, &mut rep);
+    let plan = clearnc::compiler_mill3::compile_mill3(&exp);
+    let sim_hit = clearnc::simulate::simulate_program(&exp, &plan);
+    assert!(
+        sim_hit.collisions.iter().any(|c| c.code == "CNC-SIM02" && c.message.contains("_stud")),
+        "expected CNC-SIM02 collision against *_stud box, got collisions: {:#?}",
+        sim_hit.collisions
+    );
+}
