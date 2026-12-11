@@ -336,6 +336,155 @@ pub fn min_recommended_clamp_bite_mm(material: &str) -> f64 {
     }
 }
 
+/// Permanent under-part support block (parallel or riser) beneath the workpiece in a setup
+/// (Issue #45 Bug #3). Checked by validator, simulator, and formal certifier whenever toolpaths
+/// (full-depth outer profiles, through-drills, pockets, etc.) break below `z_top`.
+#[derive(Debug, Clone)]
+pub struct UnderSupportBox {
+    pub name: String,
+    pub x_min: f64,
+    pub x_max: f64,
+    pub y_min: f64,
+    pub y_max: f64,
+    pub z_top: f64,
+    pub z_bottom: f64,
+}
+
+/// Parse optional `workholding.parallels` and `workholding.risers` support blocks for a setup.
+/// Supports `parallel(...)`, `riser(...)`, `support(...)`, and `block(...)` entries with:
+/// - `name: "..."`
+/// - `center: (x, y)` + `size: (w, h)` (or `x:`, `y:`, `width:`, `length:`/`depth:`)
+/// - optional `z_top:` (defaults to `parallels_top_z` or `-stock_z`)
+/// - optional `height:` (defaults to `25.0mm`)
+/// - optional `mirror: [x] | [y] | [x, y]`
+pub fn extract_under_supports(
+    prog: &ExpandedProgram,
+    setup: &ExpandedSetup,
+) -> Vec<UnderSupportBox> {
+    let default_z_top = eval_mm(setup.workholding.get("parallels_top_z")).unwrap_or_else(|| {
+        let stock_h = match prog.stock.get("size") {
+            Some(EvalVal::Tuple(v)) if v.len() >= 3 => eval_mm(v.get(2)).unwrap_or(20.0),
+            _ => 20.0,
+        };
+        -stock_h.abs()
+    });
+    let mut out = Vec::new();
+    let mut seq = 0usize;
+    for key in ["parallels", "risers"] {
+        let Some(EvalVal::List(items)) = setup.workholding.get(key) else {
+            continue;
+        };
+        for it in items {
+            let EvalVal::Call { name, kwargs, .. } = it else {
+                continue;
+            };
+            if !matches!(name.as_str(), "parallel" | "riser" | "support" | "block") {
+                continue;
+            }
+            seq += 1;
+            let base_name = kwargs
+                .get("name")
+                .and_then(EvalVal::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("{name}_{seq}"));
+            let center = match kwargs.get("center") {
+                Some(EvalVal::Tuple(t)) if t.len() >= 2 => {
+                    match (eval_mm(t.first()), eval_mm(t.get(1))) {
+                        (Some(cx), Some(cy)) => Some((cx, cy)),
+                        _ => None,
+                    }
+                }
+                _ => match (eval_mm(kwargs.get("x")), eval_mm(kwargs.get("y"))) {
+                    (Some(cx), Some(cy)) => Some((cx, cy)),
+                    _ => None,
+                },
+            };
+            let size = match kwargs.get("size") {
+                Some(EvalVal::Tuple(t)) if t.len() >= 2 => {
+                    match (eval_mm(t.first()), eval_mm(t.get(1))) {
+                        (Some(sx), Some(sy)) if sx > 0.0 && sy > 0.0 => Some((sx, sy)),
+                        _ => None,
+                    }
+                }
+                _ => match (
+                    eval_mm(kwargs.get("width")),
+                    eval_mm(kwargs.get("length")).or_else(|| eval_mm(kwargs.get("depth"))),
+                ) {
+                    (Some(sx), Some(sy)) if sx > 0.0 && sy > 0.0 => Some((sx, sy)),
+                    _ => None,
+                },
+            };
+            let (Some((cx, cy)), Some((sx, sy))) = (center, size) else {
+                continue;
+            };
+            let z_top = eval_mm(kwargs.get("z_top")).unwrap_or(default_z_top);
+            let height = eval_mm(kwargs.get("height")).unwrap_or(25.0).max(1.0);
+            let z_bottom = z_top - height;
+
+            let mut mirror_x = false;
+            let mut mirror_y = false;
+            match kwargs.get("mirror") {
+                Some(EvalVal::List(axes)) => {
+                    for a in axes {
+                        if let Some(s) = a.as_str() {
+                            match s.to_ascii_lowercase().as_str() {
+                                "x" => mirror_x = true,
+                                "y" => mirror_y = true,
+                                "xy" | "both" => {
+                                    mirror_x = true;
+                                    mirror_y = true;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                Some(v) => {
+                    if let Some(s) = v.as_str() {
+                        match s.to_ascii_lowercase().as_str() {
+                            "x" => mirror_x = true,
+                            "y" => mirror_y = true,
+                            "xy" | "both" => {
+                                mirror_x = true;
+                                mirror_y = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                None => {}
+            }
+
+            let xs: Vec<(f64, &str)> = if mirror_x && cx.abs() > 1e-4 {
+                vec![(cx, "_px"), (-cx, "_mx")]
+            } else {
+                vec![(cx, "")]
+            };
+            let ys: Vec<(f64, &str)> = if mirror_y && cy.abs() > 1e-4 {
+                vec![(cy, "_py"), (-cy, "_my")]
+            } else {
+                vec![(cy, "")]
+            };
+            let hx = sx * 0.5;
+            let hy = sy * 0.5;
+            for &(mx, sx_tag) in &xs {
+                for &(my, sy_tag) in &ys {
+                    out.push(UnderSupportBox {
+                        name: format!("{base_name}{sx_tag}{sy_tag}"),
+                        x_min: mx - hx,
+                        x_max: mx + hx,
+                        y_min: my - hy,
+                        y_max: my + hy,
+                        z_top,
+                        z_bottom,
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Compute raw stock XY bounds and effective active workpiece XY bounds for `setup`.
 ///
 /// For Op 1 (or when no prior full-depth outer perimeter cut exists), `effective == raw_stock`.
@@ -6117,6 +6266,7 @@ pub fn validate_multistage_setup(
                 "spot_drill" | "drill" | "countersink" | "ream" | "bore" | "circle_mill" | "tap" | "thread_mill" => {
                     let pts = resolve_op_points(op, prog);
                     let (hole_r, orbit_r) = hole_op_footprint_and_orbit(op, tool, &prog.material);
+                    let mut stage_assigned_pts: HashMap<usize, Vec<(f64, f64)>> = HashMap::new();
                     for (px, py) in pts {
                         let hk = hole_key_xy(px, py);
                         let req_face_s = required_face_stage(px, py, hole_r, op_z_top, &active_face_plans);
@@ -6132,6 +6282,7 @@ pub fn validate_multistage_setup(
                             )
                         });
                         if let Some(s_idx) = chosen {
+                            stage_assigned_pts.entry(s_idx).or_default().push((px, py));
                             let entry = hole_min_stage.entry(hk).or_insert(0);
                             if s_idx > *entry {
                                 *entry = s_idx;
@@ -6169,6 +6320,63 @@ pub fn validate_multistage_setup(
                                 Some(st_title),
                                 Some("Reposition one stage's clamps clear of this hole or add a 3rd workholding stage."),
                             );
+                        }
+                    }
+                    // Issue #45 Bug #2: Warn if a multi-hole traverse in any stage skims within
+                    // `< 1.0mm` over `clamp_clearance` beside an active stage clamp nose.
+                    if matches!(op.kind.as_str(), "spot_drill" | "drill" | "countersink" | "ream" | "bore" | "tap") {
+                        let clr_z = eval_mm(setup.safety.get("clearance_z")).unwrap_or(2.0);
+                        let r_plane_est = op_z_top + clr_z;
+                        let mut warned_tight = false;
+                        for (s_idx, spts) in &stage_assigned_pts {
+                            if warned_tight || spts.len() < 2 {
+                                continue;
+                            }
+                            let stg = &cfg.stages[*s_idx];
+                            let ordered_spts = crate::hole_opt::optimize_hole_order(
+                                spts,
+                                None,
+                                crate::hole_opt::is_hole_order_strict(prog, setup, step, op),
+                            );
+                            'hop_scan: for w in ordered_spts.windows(2) {
+                                let (p1, p2) = (w[0], w[1]);
+                                let seg_len = (p2.0 - p1.0).hypot(p2.1 - p1.1);
+                                let samples = ((seg_len / 2.0).ceil() as usize).clamp(4, 240);
+                                for c in &stg.clamps {
+                                    if c.z_top < r_plane_est - 0.5 {
+                                        continue;
+                                    }
+                                    let env_r = effective_radial_margin(tool, r_plane_est, c.z_top, 0.0)
+                                        .unwrap_or(hole_r)
+                                        .max(hole_r);
+                                    let mut min_d = f64::INFINITY;
+                                    for k in 0..=samples {
+                                        let t = (k as f64) / (samples as f64);
+                                        let x = p1.0 + (p2.0 - p1.0) * t;
+                                        let y = p1.1 + (p2.1 - p1.1) * t;
+                                        let dx = if x < c.x_min { c.x_min - x } else if x > c.x_max { x - c.x_max } else { 0.0 };
+                                        let dy = if y < c.y_min { c.y_min - y } else if y > c.y_max { y - c.y_max } else { 0.0 };
+                                        min_d = min_d.min(dx.hypot(dy));
+                                    }
+                                    let margin_over_cc = min_d - env_r - cfg.clamp_clearance_mm;
+                                    if margin_over_cc >= -1e-3 && margin_over_cc < 1.0 {
+                                        warned_tight = true;
+                                        report.add_warning(
+                                            "CNC-M14",
+                                            "mill_drill_tight_clamp_clearance",
+                                            format!(
+                                                "Hole traverse for '{}' ({tool_name}) in stage '{}' passes within {margin_over_cc:.2}mm above clamp_clearance ({:.1}mm) beside clamp '{}' — forcing G80 + full Z retract before crossing.",
+                                                op.kind, stg.name, cfg.clamp_clearance_mm, c.name
+                                            ),
+                                            Some(op.span),
+                                            Some(s_title),
+                                            Some(st_title),
+                                            Some("Verify physical strap-clamp nose position or increase clamp_clearance; ClearNC automatically inserts G80 + full retract_z for safety."),
+                                        );
+                                        break 'hop_scan;
+                                    }
+                                }
+                            }
                         }
                     }
                 }

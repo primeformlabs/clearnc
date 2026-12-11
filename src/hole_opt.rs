@@ -29,6 +29,11 @@ pub const HOLE_HOP_XY_MARGIN_MM: f64 = 2.0;
 /// or uncut stock surface before permitting a low-plane (`G99`) hop.
 pub const HOLE_HOP_Z_MARGIN_MM: f64 = 0.5;
 
+/// Extra radial XY safety buffer (mm) added on top of `clamp_clearance` for low-plane (`G99`)
+/// canned-cycle rapids passing alongside active workholding clamps (Issue #45 Bug #2: prevents
+/// skimming clamp noses with < 1 mm margin during long cross-plate rapid traverses).
+pub const HOLE_HOP_CLAMP_SKIM_BUFFER_MM: f64 = 1.5;
+
 /// A 2.5D obstacle (strap/toe/polygon clamp or raised boss/island) in setup XY coordinates.
 #[derive(Debug, Clone)]
 pub struct HoleObstacle {
@@ -54,6 +59,8 @@ pub struct HoleClearanceContext {
     pub stock_top_z: f64,
     /// Active `rough_visual` safety margin (mm) inflated onto clamp obstacles.
     pub visual_margin_mm: f64,
+    /// Declared `workholding.clamp_clearance` (mm), floored at `HOLE_HOP_XY_MARGIN_MM`.
+    pub clamp_clearance_mm: f64,
     /// True when the setup uses automatic multi-stage workholding (`workholding.stages`).
     pub is_multistage: bool,
     /// Completed split `face_mill` stage plans encountered before the target op:
@@ -303,6 +310,9 @@ impl HoleClearanceContext {
         }
 
         let visual_margin_mm = crate::datum_frame::rough_visual_margin_mm(setup).max(0.0);
+        let clamp_clearance_mm = q_len(setup.workholding.get("clamp_clearance"))
+            .unwrap_or(HOLE_HOP_XY_MARGIN_MM)
+            .max(HOLE_HOP_XY_MARGIN_MM);
         let is_multistage =
             crate::workholding_stages::extract_stage_config_for_setup(setup).is_some();
 
@@ -312,6 +322,7 @@ impl HoleClearanceContext {
             jaw_top_z,
             stock_top_z: initial_stock_top_z,
             visual_margin_mm,
+            clamp_clearance_mm,
             is_multistage,
             partial_face_mills: Vec::new(),
         }
@@ -596,12 +607,13 @@ impl HoleClearanceContext {
             if obs.z_top < r_plane - HOLE_HOP_Z_MARGIN_MM {
                 continue;
             }
-            let base_margin = HOLE_HOP_XY_MARGIN_MM
-                + if obs.is_clamp {
-                    self.visual_margin_mm
-                } else {
-                    0.0
-                };
+            let base_margin = if obs.is_clamp {
+                self.clamp_clearance_mm.max(HOLE_HOP_XY_MARGIN_MM)
+                    + self.visual_margin_mm
+                    + HOLE_HOP_CLAMP_SKIM_BUFFER_MM
+            } else {
+                HOLE_HOP_XY_MARGIN_MM
+            };
             let fallback_r = tool_radius.max(0.0) + base_margin;
             let r_eff = if let Some(t) = tool {
                 crate::workholding_stages::effective_radial_margin(
@@ -621,6 +633,71 @@ impl HoleClearanceContext {
         }
         true
     }
+
+    /// Compute the tightest net radial clearance (in mm above `clamp_clearance`) between
+    /// horizontal traverse `p1 -> p2` at height `r_plane` and any active clamp rising above
+    /// `r_plane`. Used by `validator.rs` to warn when a drill traverse passes within `< 1.0mm`
+    /// over `clamp_clearance` (Issue #45 Bug #2).
+    pub fn tightest_active_clamp_margin_mm(
+        &self,
+        p1: (f64, f64),
+        p2: (f64, f64),
+        r_plane: f64,
+        tool_radius: f64,
+        tool: Option<&HashMap<String, EvalVal>>,
+    ) -> Option<(String, f64)> {
+        let mut worst: Option<(String, f64)> = None;
+        for obs in &self.obstacles {
+            if !obs.is_clamp || !self.active_clamps.contains(&obs.name) {
+                continue;
+            }
+            if obs.z_top < r_plane - HOLE_HOP_Z_MARGIN_MM {
+                continue;
+            }
+            let env_r = tool
+                .and_then(|t| {
+                    crate::workholding_stages::effective_radial_margin(t, r_plane, obs.z_top, 0.0)
+                })
+                .unwrap_or(tool_radius.max(0.0))
+                .max(tool_radius.max(0.0));
+            let seg_dist = segment_distance_to_obstacle(p1, p2, obs);
+            let net_over_cc = seg_dist - env_r - self.clamp_clearance_mm - self.visual_margin_mm;
+            if worst.as_ref().is_none_or(|(_, w)| net_over_cc < *w) {
+                worst = Some((obs.name.clone(), net_over_cc));
+            }
+        }
+        worst
+    }
+}
+
+fn segment_distance_to_obstacle(p1: (f64, f64), p2: (f64, f64), obs: &HoleObstacle) -> f64 {
+    let seg_len = (p2.0 - p1.0).hypot(p2.1 - p1.1);
+    let steps = ((seg_len / 2.0).ceil() as usize).clamp(4, 240);
+    let mut min_d = f64::INFINITY;
+    for i in 0..=steps {
+        let t = (i as f64) / (steps as f64);
+        let x = p1.0 + (p2.0 - p1.0) * t;
+        let y = p1.1 + (p2.1 - p1.1) * t;
+        let dx = if x < obs.x_min {
+            obs.x_min - x
+        } else if x > obs.x_max {
+            x - obs.x_max
+        } else {
+            0.0
+        };
+        let dy = if y < obs.y_min {
+            obs.y_min - y
+        } else if y > obs.y_max {
+            y - obs.y_max
+        } else {
+            0.0
+        };
+        let d = dx.hypot(dy);
+        if d < min_d {
+            min_d = d;
+        }
+    }
+    min_d
 }
 
 /// Returns `true` if the user explicitly opted out of hole reordering at the program, setup,

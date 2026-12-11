@@ -156,11 +156,12 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
         let mut at_z_home = true;
         let mut last_spindle_rpm: Option<f64> = None;
         let mut last_coolant: Option<String> = None;
-        // Tracks `(leave_w_mm, z_bot_mm)` of completed `profile_outside` passes per
+        // Tracks `(leave_w_mm, z_top_mm, z_bot_mm)` of completed `profile_outside` passes per
         // `(contour_name, stage_index_opt)` so sequential radial roughing passes step strictly
-        // monotonically inward within each workholding stage and never jump back outside an
-        // already-cleared allowance, while Stage 1B still generates its own full radial roughing!
-        let mut outer_profile_cleared: HashMap<(String, Option<usize>), Vec<(f64, f64)>> =
+        // monotonically inward within each workholding stage and Z-interval. Global `None` is ONLY
+        // written when an unfiltered full-coverage op finishes all stages — single-stage / stage-filtered
+        // ops (`stages: ["1A"]` / `skip_stages`) never suppress another stage's roughing (Issue #45 Bug #1).
+        let mut outer_profile_cleared: HashMap<(String, Option<usize>), Vec<(f64, f64, f64)>> =
             HashMap::new();
         // Pre-drilled pilot holes in this setup: (x, y, dia, z_top, full_dia_z_bottom)
         let mut drilled_pilots: Vec<(f64, f64, f64, f64, f64)> = Vec::new();
@@ -5466,25 +5467,55 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                                         q.value.max(0.25)
                                                     }
                                                 });
+                                            let is_stage_filtered = op.fields.contains_key("stages")
+                                                || op.fields.contains_key("skip_stages")
+                                                || op.fields.contains_key("_step_stages")
+                                                || op.fields.contains_key("_step_skip_stages");
                                             let prev_cleared_lw = if !cname_str.is_empty() {
-                                                let min_for_key = |stage_k: Option<usize>| -> Option<f64> {
-                                                    outer_profile_cleared
-                                                        .get(&(cname_str.to_string(), stage_k))
-                                                        .and_then(|hist| {
-                                                            hist.iter()
-                                                                .filter(|&&(_, zb)| zb <= z_bot + 1e-6)
-                                                                .map(|&(lw, _)| lw)
-                                                                .reduce(f64::min)
-                                                        })
+                                                // A prior allowance `cand_lw` only covers this op's Z-span
+                                                // `[z_bot, z_top]` if the union of recorded `(zt, zb)` bands
+                                                // with `lw <= cand_lw` spans the ENTIRE `[z_bot, z_top]` interval!
+                                                let min_covering_lw = |hist: &[(f64, f64, f64)]| -> Option<f64> {
+                                                    let mut cands: Vec<f64> = hist.iter().map(|&(lw, _, _)| lw).collect();
+                                                    cands.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                                                    cands.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+                                                    for cand_lw in cands {
+                                                        let mut spans: Vec<(f64, f64)> = hist
+                                                            .iter()
+                                                            .filter(|&&(lw, _, _)| lw <= cand_lw + 1e-6)
+                                                            .map(|&(_, zt, zb)| (zb.min(zt), zt.max(zb)))
+                                                            .collect();
+                                                        spans.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+                                                        let target_lo = z_bot.min(z_top);
+                                                        let target_hi = z_top.max(z_bot);
+                                                        let mut covered_hi = target_lo;
+                                                        for (lo, hi) in spans {
+                                                            if hi < target_lo - 1e-4 {
+                                                                continue;
+                                                            }
+                                                            if lo > covered_hi + 1e-4 {
+                                                                break;
+                                                            }
+                                                            if hi > covered_hi {
+                                                                covered_hi = hi;
+                                                            }
+                                                            if covered_hi >= target_hi - 1e-4 {
+                                                                return Some(cand_lw);
+                                                            }
+                                                        }
+                                                    }
+                                                    None
                                                 };
-                                                let global_min = min_for_key(None);
-                                                let stage_min = ms_stage_idx.and_then(|si| min_for_key(Some(si)));
-                                                match (global_min, stage_min) {
-                                                    (Some(g), Some(s)) => Some(g.min(s)),
-                                                    (Some(g), None) => Some(g),
-                                                    (None, Some(s)) => Some(s),
-                                                    (None, None) => None,
+                                                let mut combined: Vec<(f64, f64, f64)> = Vec::new();
+                                                if let Some(h) = outer_profile_cleared.get(&(cname_str.to_string(), None)) {
+                                                    combined.extend_from_slice(h);
                                                 }
+                                                if let Some(si) = ms_stage_idx {
+                                                    if let Some(h) = outer_profile_cleared.get(&(cname_str.to_string(), Some(si))) {
+                                                        combined.extend_from_slice(h);
+                                                    }
+                                                }
+                                                min_covering_lw(&combined)
                                             } else {
                                                 None
                                             };
@@ -5506,31 +5537,26 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                                 rings.push((r, false));
                                             }
                                             if !cname_str.is_empty() {
-                                                if ms_stage_mode == Some("split") {
-                                                    if let Some(si) = ms_stage_idx {
-                                                        outer_profile_cleared
-                                                            .entry((cname_str.to_string(), Some(si)))
-                                                            .or_default()
-                                                            .push((leave_w, z_bot));
-                                                    }
-                                                    // Only mark globally cleared once the final stage of this split op runs!
-                                                    if ms_emit_cad_here {
+                                                let rec = (leave_w, z_top, z_bot);
+                                                if let Some(si) = ms_stage_idx {
+                                                    outer_profile_cleared
+                                                        .entry((cname_str.to_string(), Some(si)))
+                                                        .or_default()
+                                                        .push(rec);
+                                                    if ms_stage_mode == Some("split")
+                                                        && ms_emit_cad_here
+                                                        && !is_stage_filtered
+                                                    {
                                                         outer_profile_cleared
                                                             .entry((cname_str.to_string(), None))
                                                             .or_default()
-                                                            .push((leave_w, z_bot));
+                                                            .push(rec);
                                                     }
                                                 } else {
                                                     outer_profile_cleared
                                                         .entry((cname_str.to_string(), None))
                                                         .or_default()
-                                                        .push((leave_w, z_bot));
-                                                    if let Some(si) = ms_stage_idx {
-                                                        outer_profile_cleared
-                                                            .entry((cname_str.to_string(), Some(si)))
-                                                            .or_default()
-                                                            .push((leave_w, z_bot));
-                                                    }
+                                                        .push(rec);
                                                 }
                                             }
                                         }

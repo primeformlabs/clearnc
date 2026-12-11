@@ -994,6 +994,25 @@ fn build_mill3_envelope(
                 }
             }
         }
+        let under_support_boxes: Vec<KeepOutBoxUm> =
+            crate::workholding_stages::extract_under_supports(exp, setup)
+                .into_iter()
+                .map(|sup| KeepOutBoxUm {
+                    name: sup.name,
+                    x_min: mm_to_um(sup.x_min) + shift_x_um,
+                    x_max: mm_to_um(sup.x_max) + shift_x_um,
+                    y_min: mm_to_um(sup.y_min) + shift_y_um,
+                    y_max: mm_to_um(sup.y_max) + shift_y_um,
+                    z_min: mm_to_um(sup.z_bottom),
+                    z_max: mm_to_um(sup.z_top),
+                })
+                .collect();
+        if !under_support_boxes.is_empty() {
+            keep_outs.extend(under_support_boxes.iter().cloned());
+            for sboxes in &mut stage_keep_outs {
+                sboxes.extend(under_support_boxes.iter().cloned());
+            }
+        }
     }
     Mill3Envelope {
         dialect,
