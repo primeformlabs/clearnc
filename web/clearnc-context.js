@@ -249,7 +249,7 @@ function getToolFieldsForType(toolType, flavor) {
       { name: 'reach', defaultVal: '48mm', required: false, desc: 'Total stickout below holder' },
       { name: 'angle', defaultVal: toolType === 'spot_drill' ? '90deg' : '118deg', required: false, desc: 'Drill point angle (90deg / 118deg / 135deg / 140deg)' },
       ...(toolType === 'tap' ? [{ name: 'pitch', defaultVal: '1.25mm', required: true, desc: 'Thread pitch for rigid tapping' }] : []),
-      { name: 'material', defaultVal: 'carbide', required: false, desc: 'Tool substrate material (hss, hss_co, carbide, coated_carbide, indexable)', triggerValues: true },
+      { name: 'material', defaultVal: 'carbide', required: false, desc: 'Tool substrate material (hss, hss_oxide, hss_co, carbide, coated_carbide, indexable)', triggerValues: true },
       { name: 'coolant_type', defaultVal: 'external', required: false, desc: 'Coolant delivery capability (external, tsc, mql, air, dry)', triggerValues: true },
     ];
   }
@@ -268,7 +268,7 @@ function getToolFieldsForType(toolType, flavor) {
     { name: 'corner_rad', defaultVal: '0mm', required: false, desc: 'Corner radius (bull/ball end mill)' },
     { name: 'angle', defaultVal: '90deg', required: false, desc: 'Included angle (chamfer mill)' },
     { name: 'max_step_over', defaultVal: '75%', required: false, desc: 'Maximum radial engagement (% of cutter diameter)' },
-    { name: 'material', defaultVal: 'carbide', required: false, desc: 'Tool substrate material (hss, hss_co, carbide, coated_carbide, indexable)', triggerValues: true },
+    { name: 'material', defaultVal: 'carbide', required: false, desc: 'Tool substrate material (hss, hss_oxide, hss_co, carbide, coated_carbide, indexable)', triggerValues: true },
     { name: 'coolant_type', defaultVal: 'external', required: false, desc: 'Coolant delivery capability (external, tsc, mql, air, dry)', triggerValues: true },
   ];
 }
@@ -1463,7 +1463,7 @@ function getValueItemsForScope(scopeKind, key, ctx, schema, inQuotes, opName = n
       return ['inverted', 'upright'].map((v) => ({ kind: 'choice', name: v, badge: 'mounting', description: `Turret insert mounting: ${v}` }));
     }
     if (key === 'material') {
-      return ['carbide', 'hss', 'cobalt', 'ceramic'].map((v) => ({ kind: 'choice', name: v, badge: 'substrate', description: `Tool substrate: ${v}` }));
+      return ['carbide', 'coated_carbide', 'hss', 'hss_oxide', 'hss_co', 'cobalt', 'indexable', 'ceramic'].map((v) => ({ kind: 'choice', name: v, badge: 'substrate', description: `Tool substrate: ${v}` }));
     }
     return liveSymbolItems('param', ctx, inQuotes);
   }

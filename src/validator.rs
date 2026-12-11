@@ -2388,7 +2388,9 @@ fn validate_blocks_and_tools(
             let ml = mat_s.to_ascii_lowercase();
             if !matches!(
                 ml.as_str(),
-                "hss" | "high_speed_steel" | "hss_co" | "hss-co" | "cobalt" | "m35" | "m42"
+                "hss" | "high_speed_steel" | "hss_m2" | "m2" | "m2_hss" | "hss_bright"
+                    | "hss_oxide" | "hss-oxide" | "steam_oxide" | "black_oxide" | "hss_black" | "coated_hss" | "hss_tin" | "hss_tiain"
+                    | "hss_co" | "hss-co" | "hssco" | "cobalt" | "m35" | "m42"
                     | "carbide" | "solid_carbide" | "coated_carbide"
                     | "indexable" | "indexable_carbide" | "cbn" | "ceramic" | "pcd"
             ) {
@@ -2396,7 +2398,7 @@ fn validate_blocks_and_tools(
                     "CNC-U10",
                     "invalid_tool_material",
                     format!(
-                        "Tool '{tname}' has unknown material '{mat_s}' (expected one of: hss, hss_co, carbide, coated_carbide, indexable, indexable_carbide, cbn, ceramic, pcd)."
+                        "Tool '{tname}' has unknown material '{mat_s}' (expected one of: hss, hss_oxide, hss_co, carbide, coated_carbide, indexable, indexable_carbide, cbn, ceramic, pcd)."
                     ),
                     None,
                     None,
@@ -5388,10 +5390,64 @@ fn validate_milling_cutting_load(
         op.kind.as_str()
     };
     let (vc_opt_min, vc_opt_max) = crate::process_health::mill_vc_window_for(&prog.material, vc_op_kind, Some(tool), is_tsc);
+    let is_stainless = env.name.to_ascii_lowercase().contains("stainless");
+    let is_plain_hss_stainless_drill = is_stainless
+        && matches!(vc_op_kind, "drill" | "spot_drill" | "cross_drill" | "axial_drill" | "countersink")
+        && matches!(substrate, "hss" | "hss_oxide")
+        && !is_tsc;
+    let prior_pilot_dia = if op.kind == "drill" && is_plain_hss_stainless_drill {
+        crate::process_health::prior_pilot_drill_dia_mm(prog, setup, op, tdia)
+    } else {
+        None
+    };
     if tool_vc_max.is_none() {
         if let Some(vc) = vc_m_min {
-            if vc > vc_opt_max * 1.15 {
-                let burn_hint = if matches!(substrate, "hss" | "hss_co") {
+            if is_plain_hss_stainless_drill {
+                let warn_vc = if prior_pilot_dia.is_some() {
+                    if substrate == "hss_oxide" { 8.0 } else { 7.5 }
+                } else {
+                    vc_opt_max
+                };
+                let risk_vc = if prior_pilot_dia.is_some() {
+                    if substrate == "hss_oxide" { 11.5 } else { 10.5 }
+                } else if substrate == "hss_oxide" {
+                    13.0
+                } else {
+                    12.0
+                };
+                if vc > warn_vc + 1e-6 {
+                    let severity_tag = if vc > risk_vc + 1e-6 {
+                        "high risk of severe outer-corner burning & chip welding"
+                    } else {
+                        "outer-corner overheating & chip-welding risk"
+                    };
+                    let msg = if let Some(pdia) = prior_pilot_dia {
+                        format!(
+                            "Operation '{}' surface speed ({vc:.1} m/min with {substrate} '{tool_name}') exceeds {warn_vc:.1} m/min when enlarging Ø{pdia:.1}mm pilot hole in {} — {severity_tag}.",
+                            op.kind, env.name
+                        )
+                    } else {
+                        format!(
+                            "Operation '{}' surface speed ({vc:.1} m/min with {substrate} '{tool_name}') exceeds {warn_vc:.1} m/min limit for {} — {severity_tag}.",
+                            op.kind, env.name
+                        )
+                    };
+                    let burn_hint = format!(
+                        "Reduce RPM so Vc stays within {vc_opt_min:.1}–{warn_vc:.1} m/min for {substrate} in {} (or switch to `hss_co` / `carbide`).",
+                        env.name
+                    );
+                    report.add_warning(
+                        "CNC-M14",
+                        "mill_surface_speed_too_high",
+                        msg,
+                        Some(op.span),
+                        Some(s_title),
+                        Some(st_title),
+                        Some(&burn_hint),
+                    );
+                }
+            } else if vc > vc_opt_max * 1.15 {
+                let burn_hint = if matches!(substrate, "hss" | "hss_oxide" | "hss_co") {
                     format!(
                         "Reduce RPM so Vc stays within {vc_opt_min:.0}–{vc_opt_max:.0} m/min for {substrate} in {} (tool will burn rapidly at {vc:.1} m/min).",
                         env.name
@@ -5440,6 +5496,37 @@ fn validate_milling_cutting_load(
                         Some(st_title),
                         Some("Check for a feed/RPM typo; typical drilling feed is 1–3% of drill diameter per revolution."),
                     );
+                } else if is_plain_hss_stainless_drill && tdia >= 4.0 && fpr > 0.12 + 1e-6 {
+                    let severity = if fpr > 0.14 + 1e-6 {
+                        "severe risk of outer-corner heat, chip welding, and torsional snap"
+                    } else {
+                        "outer-corner heat, chip welding, and torsional snap risk"
+                    };
+                    report.add_warning(
+                        "CNC-M14",
+                        "mill_drill_feed_too_high",
+                        format!(
+                            "Operation '{}' feed-per-rev ({fpr:.3} mm/rev at {vf:.0} mm/min, {rpm:.0} rpm) exceeds 0.12 mm/rev limit for {substrate} Ø{tdia:.1}mm '{tool_name}' in {} — {severity}.",
+                            op.kind, env.name
+                        ),
+                        Some(op.span),
+                        Some(s_title),
+                        Some(st_title),
+                        Some("Reduce feed rate so feed-per-rev stays within 0.08–0.11 mm/rev for plain HSS in Stainless Steel."),
+                    );
+                } else if is_plain_hss_stainless_drill && tdia >= 4.0 && fpr < 0.075 - 1e-6 {
+                    report.add_warning(
+                        "CNC-M14",
+                        "mill_drill_rubbing_work_hardening",
+                        format!(
+                            "Operation '{}' feed-per-rev ({fpr:.3} mm/rev at {vf:.0} mm/min, {rpm:.0} rpm) is below 0.075 mm/rev minimum for {substrate} Ø{tdia:.1}mm '{tool_name}' in {} — rubbing, work-hardening, and stringy gummy ribbons.",
+                            op.kind, env.name
+                        ),
+                        Some(op.span),
+                        Some(s_title),
+                        Some(st_title),
+                        Some("Target 0.08–0.11 mm/rev (adjust feed or RPM proportionally) so the plain HSS drill shears clean chips."),
+                    );
                 } else if env.work_hardening && fpr < (0.006 * tdia).max(0.02) {
                     report.add_warning(
                         "CNC-M14",
@@ -5459,18 +5546,32 @@ fn validate_milling_cutting_load(
         if op.kind == "drill" && env.work_hardening && tdia > 0.5 {
             if let Some(peck_v) = q_val(op.fields.get("peck"), &[Dimension::Length]) {
                 let (_, peck_max) = crate::process_health::mill_peck_window_for(&prog.material, tdia, Some(tool), is_tsc);
-                if peck_v > peck_max * 1.15 {
+                let is_strict_hss_peck = matches!(substrate, "hss" | "hss_oxide") && !is_tsc;
+                let peck_limit = if is_strict_hss_peck { peck_max + 1e-6 } else { peck_max * 1.15 };
+                if peck_v > peck_limit {
+                    let risk_suffix = if is_strict_hss_peck && peck_v > tdia * 0.40 + 1e-6 {
+                        "severe flute-gullet packing & chip-welding risk (> 0.40×D)"
+                    } else {
+                        "high chip-packing and overheating risk"
+                    };
+                    let peck_hint = if is_strict_hss_peck {
+                        format!(
+                            "Reduce `peck` to <= {peck_max:.2}mm (0.15–0.25×D, capped at 1.5mm for Ø<=7mm and 1.8mm for Ø8–10mm) with G83 full retract for coolant wash."
+                        )
+                    } else {
+                        "Reduce `peck` to <= 0.5×D for HSS-Co or <= 1.0×D for external-flood carbide in stainless/titanium.".to_string()
+                    };
                     report.add_warning(
                         "CNC-M14",
                         "mill_drill_peck_too_deep",
                         format!(
-                            "Drill peck depth ({peck_v:.2}mm = {:.2}×D) is too deep for {} with {substrate} Ø{tdia:.1}mm '{tool_name}' (recommended <= {peck_max:.2}mm) — high chip-packing and overheating risk.",
+                            "Drill peck depth ({peck_v:.2}mm = {:.2}×D) is too deep for {} with {substrate} Ø{tdia:.1}mm '{tool_name}' (recommended <= {peck_max:.2}mm) — {risk_suffix}.",
                             peck_v / tdia, env.name
                         ),
                         Some(op.span),
                         Some(s_title),
                         Some(st_title),
-                        Some("Reduce `peck` to <= 0.5×D for HSS/Co or <= 1.0×D for external-flood carbide in stainless/titanium."),
+                        Some(&peck_hint),
                     );
                 }
             }
