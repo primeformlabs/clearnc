@@ -260,8 +260,19 @@ export class ClearNCStudioElement extends HTMLElement {
     this._uiMode = 'desktop'; // 'desktop' | 'mobile'
     this._mobileTab = '3d'; // 'files' | '3d' | 'code' | 'gcode' | 'more'
     this._mobileSubsheet = null; // null | 'timeline' | 'health' | 'diagnostics'
-    this._mobileSubsheetReturnTab = 'more';
-    this._mobileCodeLocked = false;
+    this._mobileSubsheetReturnTab = '3d';
+    this._mobileCodeLocked = true;
+    this._mobileCodeWrap = false;
+    this._mobileCodeMoreOpen = false;
+    this._mobileDrawerOpen = false;
+    this._mobileDrawerTeamOpen = false;
+    this._mobileJobSheetOpen = false;
+    this._mobileFilesSearch = '';
+    this._mobileFilesFilter = 'all';
+    this._mobileMyProgsCollapsed = false;
+    this._mobileGcodeTraceExplicit = false;
+    this._mobileFileActionSheet = null;
+    this._mobileExampleBarDismissed = false;
     this._showReturnToMobilePill = false;
     this._mobileResizeRaf = null;
     this._activeTab = 'timeline';
@@ -410,6 +421,50 @@ export class ClearNCStudioElement extends HTMLElement {
       }
     };
     window.addEventListener('beforeunload', this._onBeforeUnload);
+
+    this._onOpenJobSheetEvent = () => {
+      if (this._uiMode === 'mobile') {
+        this._openMobileJobSheet();
+      }
+    };
+    window.addEventListener('clearnc-open-job-sheet', this._onOpenJobSheetEvent);
+
+    this._onPwaStateChange = () => {
+      this._syncMobileInstallRow();
+    };
+    window.addEventListener('clearnc-pwa-change', this._onPwaStateChange);
+    window.addEventListener('beforeinstallprompt', this._onPwaStateChange);
+    window.addEventListener('appinstalled', this._onPwaStateChange);
+
+    this._onVisualViewportChange = () => {
+      this._syncMobileKeyboardAccessoryOffset();
+    };
+    if (window.visualViewport) {
+      window.visualViewport.addEventListener('resize', this._onVisualViewportChange);
+      window.visualViewport.addEventListener('scroll', this._onVisualViewportChange);
+    }
+
+    this._onGlobalKeyDownMobile = (e) => {
+      if (e.key !== 'Escape' || this._uiMode !== 'mobile') return;
+      if (this._mobileFileActionSheet) {
+        e.preventDefault();
+        this._closeMobileActionSheet();
+      } else if (this._mobileJobSheetOpen) {
+        e.preventDefault();
+        this._closeMobileJobSheet();
+      } else if (this._mobileDrawerOpen) {
+        e.preventDefault();
+        if (this._mobileDrawerTeamOpen) {
+          this._setMobileDrawerTeamOpen(false);
+        } else {
+          this._setMobileDrawerOpen(false);
+        }
+      } else if (this._mobileCodeMoreOpen) {
+        e.preventDefault();
+        this._setMobileCodeMoreOpen(false);
+      }
+    };
+    document.addEventListener('keydown', this._onGlobalKeyDownMobile);
   }
 
   disconnectedCallback() {
@@ -424,6 +479,21 @@ export class ClearNCStudioElement extends HTMLElement {
     if (this._onWindowResize) {
       window.removeEventListener('resize', this._onWindowResize);
       window.removeEventListener('orientationchange', this._onWindowResize);
+    }
+    if (this._onOpenJobSheetEvent) {
+      window.removeEventListener('clearnc-open-job-sheet', this._onOpenJobSheetEvent);
+    }
+    if (this._onPwaStateChange) {
+      window.removeEventListener('clearnc-pwa-change', this._onPwaStateChange);
+      window.removeEventListener('beforeinstallprompt', this._onPwaStateChange);
+      window.removeEventListener('appinstalled', this._onPwaStateChange);
+    }
+    if (this._onVisualViewportChange && window.visualViewport) {
+      window.visualViewport.removeEventListener('resize', this._onVisualViewportChange);
+      window.visualViewport.removeEventListener('scroll', this._onVisualViewportChange);
+    }
+    if (this._onGlobalKeyDownMobile) {
+      document.removeEventListener('keydown', this._onGlobalKeyDownMobile);
     }
     try {
       this._coarsePointerMql?.removeEventListener?.('change', this._onWindowResize);
@@ -573,13 +643,15 @@ export class ClearNCStudioElement extends HTMLElement {
     return Object.keys(opts).length > 0 ? opts : null;
   }
   _syncOptionalStopToggle() {
-    if (!this.optStopBtnEl) return;
-    const on = Boolean(this._optionalStopOnToolChange);
-    this.optStopBtnEl.classList.toggle('active', on);
-    this.optStopBtnEl.setAttribute('aria-pressed', on ? 'true' : 'false');
-    this.optStopBtnEl.title = on
-      ? 'M01 Optional Stop before each tool change: ON (click to disable)'
-      : 'Emit M01 optional stop at safe Z home before each tool change (mill_3axis)';
+    if (this.optStopBtnEl) {
+      const on = Boolean(this._optionalStopOnToolChange);
+      this.optStopBtnEl.classList.toggle('active', on);
+      this.optStopBtnEl.setAttribute('aria-pressed', on ? 'true' : 'false');
+      this.optStopBtnEl.title = on
+        ? 'M01 Optional Stop before each tool change: ON (click to disable)'
+        : 'Emit M01 optional stop at safe Z home before each tool change (mill_3axis)';
+    }
+    this._syncMobileJobSheet();
   }
   _syncStageExportSelector(source) {
     if (!this.stageExportSelectEl) return;
@@ -602,6 +674,7 @@ export class ClearNCStudioElement extends HTMLElement {
       if (this._stageRecoveryOverrides.size > 0) {
         this._stageRecoveryOverrides.clear();
       }
+      this._syncMobileJobSheet();
       return;
     }
     const prev = this._stageExportFilter;
@@ -625,28 +698,31 @@ export class ClearNCStudioElement extends HTMLElement {
     this.stageExportSelectEl.style.display = '';
     if (this.stageRecoveryWrapEl) this.stageRecoveryWrapEl.style.display = '';
     this._syncStageRecoveryUi();
+    this._syncMobileJobSheet();
   }
   _syncStageRecoveryUi() {
-    if (!this.stageRecoveryBtnEl) return;
-    let activeCount = 0;
-    for (const nm of this._stageNames) {
-      const ov = this._stageRecoveryOverrides.get(nm);
-      if (
-        ov &&
-        (ov.skip_facing ||
-          ov.skip_all_ops ||
-          Number.isFinite(ov.already_at_z_mm) ||
-          Number.isFinite(ov.from_z_mm))
-      ) {
-        activeCount++;
+    if (this.stageRecoveryBtnEl) {
+      let activeCount = 0;
+      for (const nm of this._stageNames) {
+        const ov = this._stageRecoveryOverrides.get(nm);
+        if (
+          ov &&
+          (ov.skip_facing ||
+            ov.skip_all_ops ||
+            Number.isFinite(ov.already_at_z_mm) ||
+            Number.isFinite(ov.from_z_mm))
+        ) {
+          activeCount++;
+        }
+      }
+      this.stageRecoveryBtnEl.classList.toggle('active', activeCount > 0);
+      this.stageRecoveryBtnEl.setAttribute('aria-expanded', this._stageRecoveryOpen ? 'true' : 'false');
+      this.stageRecoveryBtnEl.textContent = activeCount > 0 ? `Recovery (${activeCount})` : 'Recovery';
+      if (this._stageRecoveryOpen) {
+        this._renderStageRecoveryPopover();
       }
     }
-    this.stageRecoveryBtnEl.classList.toggle('active', activeCount > 0);
-    this.stageRecoveryBtnEl.setAttribute('aria-expanded', this._stageRecoveryOpen ? 'true' : 'false');
-    this.stageRecoveryBtnEl.textContent = activeCount > 0 ? `Recovery (${activeCount})` : 'Recovery';
-    if (this._stageRecoveryOpen) {
-      this._renderStageRecoveryPopover();
-    }
+    this._syncMobileJobSheet();
   }
   _closeStageRecoveryPopover() {
     this._stageRecoveryOpen = false;
@@ -1132,33 +1208,50 @@ export class ClearNCStudioElement extends HTMLElement {
         </header>
 
         <header class="m-topbar" data-el="m-topbar" aria-label="Mobile Studio Top Bar">
-          <div class="m-topbar-left">
-            <button type="button" class="m-file-pill" data-m-action="open-files" title="Browse files &amp; examples">
+          <button type="button" class="m-hamburger-btn" data-m-action="open-drawer" aria-label="Open Studio menu" title="Menu">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
+              <line x1="4" y1="7" x2="20" y2="7"/>
+              <line x1="4" y1="12" x2="20" y2="12"/>
+              <line x1="4" y1="17" x2="20" y2="17"/>
+            </svg>
+          </button>
+          <div class="m-topbar-center">
+            <button type="button" class="m-topbar-file" data-m-action="open-files" title="Browse files &amp; examples">
               <span class="ws-flavor-dot m-flavor-dot" data-m-el="flavor-dot" data-flavor="mill_3axis"></span>
               <span class="m-file-name" data-m-el="filename">program.cnc</span>
               <span class="m-dirty-dot" data-m-el="dirty-dot" aria-hidden="true"></span>
-              <span class="team-sync-dot m-sync-dot" data-m-el="sync-dot" data-state="disconnected" style="display:none;" title="Cloud live sync"></span>
-              <span class="m-file-caret" aria-hidden="true">&#9662;</span>
             </button>
-            <a class="m-brand-credit" data-m-el="brand-credit" style="display:none;" target="_blank" rel="noopener noreferrer"></a>
-          </div>
-          <div class="m-topbar-right">
-            <button type="button" class="m-safety-pill" data-m-el="safety-pill" data-m-action="open-diagnostics" title="Diagnostics &amp; Formal Safety Certification">
+            <button type="button" class="m-topbar-status" data-m-el="safety-pill" data-m-action="open-diagnostics" title="Diagnostics &amp; Formal Safety Certification">
               <span class="m-safety-dot" aria-hidden="true"></span>
               <span class="m-safety-text" data-m-el="safety-text">Ready</span>
             </button>
-            <button type="button" class="m-account-btn" data-m-el="account-btn" data-m-action="open-account" style="display:none;" title="Account &amp; Cloud Sync"></button>
-            <button type="button" class="m-compile-btn" data-m-el="compile-btn" data-m-action="compile" aria-label="Compile and Sync" title="Compile &amp; Sync">
-              <svg class="m-compile-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M13.5 8a5.5 5.5 0 1 1-1.35-3.62"/>
-                <polyline points="13.5 2.5 13.5 5.5 10.5 5.5"/>
-              </svg>
-            </button>
+          </div>
+          <div class="m-mode-switcher" data-el="m-mode-switcher" role="tablist" aria-label="Workspace View">
+            <button type="button" class="m-mode-btn active" role="tab" data-m-mode="3d" aria-selected="true">3D</button>
+            <button type="button" class="m-mode-btn" role="tab" data-m-mode="code" aria-selected="false">Code</button>
+            <button type="button" class="m-mode-btn" role="tab" data-m-mode="gcode" aria-selected="false">NC</button>
           </div>
         </header>
 
         <div class="workspace">
           <aside class="ws-sidebar" data-el="ws-sidebar" aria-label="Local Workspace Files">
+            <div class="m-files-controls" data-el="m-files-controls">
+              <div class="m-files-search-row">
+                <input type="search" class="m-files-search" data-m-el="files-search" placeholder="Search programs &amp; examples..." autocomplete="off" aria-label="Search programs and examples" />
+                <button type="button" class="m-files-new-btn" data-m-action="files-new" title="Create new program">+ New</button>
+              </div>
+              <div class="m-files-chips" data-m-el="files-chips" role="group" aria-label="Filter by machine type">
+                <button type="button" class="m-filter-chip active" data-m-files-filter="all">All</button>
+                <button type="button" class="m-filter-chip" data-m-files-filter="mill_3axis">3-Axis</button>
+                <button type="button" class="m-filter-chip" data-m-files-filter="lathe">Lathe</button>
+                <button type="button" class="m-filter-chip" data-m-files-filter="mill_5axis">5-Axis</button>
+                <button type="button" class="m-filter-chip" data-m-files-filter="edm">EDM</button>
+              </div>
+              <div class="m-files-import-row">
+                <button type="button" class="m-files-import-btn" data-action="ws-import-cnc">Import .cnc</button>
+                <button type="button" class="m-files-import-btn" data-action="ws-import-step">&#9651; Import STEP</button>
+              </div>
+            </div>
             <div class="ws-cloud-guest-banner" data-el="ws-cloud-guest-banner">
               <div class="ws-cloud-guest-head">
                 <span class="ws-cloud-guest-icon" aria-hidden="true">&#9729;</span>
@@ -1245,9 +1338,16 @@ export class ClearNCStudioElement extends HTMLElement {
               </div>
             </div>
 
-            <div class="ws-section ws-my-programs">
+            <div class="ws-section ws-my-programs" data-el="ws-my-programs-section">
               <div class="ws-section-head">
-                <span class="ws-section-title">My Programs <span class="ws-count" data-el="ws-my-count">0</span></span>
+                <span class="ws-section-title">
+                  <span class="ws-my-static-label">My Programs</span>
+                  <button type="button" class="m-ws-sec-toggle" data-m-action="toggle-my-progs" aria-expanded="true">
+                    <span class="ws-chevron" aria-hidden="true">&#9662;</span>
+                    <span>My Programs</span>
+                  </button>
+                  <span class="ws-count" data-el="ws-my-count">0</span>
+                </span>
                 <div class="ws-head-actions">
                   <div class="ws-new-wrap" data-el="ws-new-wrap">
                     <button type="button" class="ws-icon-btn is-accent" data-action="ws-new-toggle" aria-haspopup="menu" aria-expanded="false" title="Create new .cnc program in My Programs">+ New</button>
@@ -1310,6 +1410,7 @@ export class ClearNCStudioElement extends HTMLElement {
                 <div class="example-edit-actions" data-el="example-edit-actions" style="display:inline-flex;gap:6px;flex-wrap:wrap;">
                   <button type="button" class="btn btn-primary" style="height:22px;font-size:11px;padding:0 8px;" data-action="fork-current-example">Save Copy to My Programs</button>
                 </div>
+                <button type="button" class="m-example-bar-dismiss" data-m-action="dismiss-example-bar" aria-label="Dismiss notice" title="Dismiss">&times;</button>
               </div>
               <div class="step-summary-banner" data-el="step-summary-banner" role="status"></div>
               <div class="viewer-banner" data-el="viewer-banner">
@@ -1318,23 +1419,30 @@ export class ClearNCStudioElement extends HTMLElement {
                 </div>
                 <div class="viewer-meta" data-el="viewer-meta"></div>
               </div>
-              <div class="m-code-bar" data-el="m-code-bar" aria-label="Mobile Code Toolbar">
-                <div class="m-code-actions">
-                  <button type="button" class="m-code-btn m-code-lock-btn" data-m-action="code-lock" data-m-el="code-lock-btn" aria-pressed="false" title="Toggle Scroll Lock vs Edit Mode">
-                    <span class="m-lock-icon" aria-hidden="true"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M11.5 2.5l2 2L5.5 12.5 3 13l.5-2.5 8-8z"/></svg></span>
-                    <span data-m-el="code-lock-label">Edit</span>
-                  </button>
-                  <button type="button" class="m-code-btn" data-m-action="code-undo" aria-label="Undo" title="Undo">&#8630;</button>
-                  <button type="button" class="m-code-btn" data-m-action="code-redo" aria-label="Redo" title="Redo">&#8631;</button>
-                  <button type="button" class="m-code-btn" data-m-action="code-find" title="Find &amp; Replace">Find</button>
-                  <button type="button" class="m-code-btn is-accent" data-m-action="code-compile" title="Compile Now">Compile</button>
-                  <button type="button" class="m-code-btn" data-m-action="code-history" data-m-el="code-history-btn" style="display:none;" title="Version History">History</button>
-                </div>
-                <div class="m-symbol-strip" data-m-el="symbol-strip" role="toolbar" aria-label="CNC Quick Symbols">
-                  ${CNC_QUICK_SYMBOLS.map((sym) => `<button type="button" class="m-sym-btn" data-m-symbol="${escapeHtml(sym.insert)}" title="${escapeHtml(sym.title)}">${escapeHtml(sym.label)}</button>`).join('')}
-                </div>
-              </div>
               <div class="editor-mount" style="flex:1;display:flex;min-height:0;"></div>
+              <div class="m-code-more-menu" data-el="m-code-more-menu" role="menu" aria-label="Code Actions">
+                <button type="button" class="m-code-more-item" role="menuitem" data-m-action="code-format"><span>Format Code</span><span class="m-code-more-hint">Auto</span></button>
+                <button type="button" class="m-code-more-item" role="menuitem" data-m-action="code-wrap"><span>Wrap Lines</span><span class="m-code-more-hint" data-m-el="code-wrap-state">OFF</span></button>
+                <button type="button" class="m-code-more-item" role="menuitem" data-m-action="code-goto"><span>Go to Line</span><span class="m-code-more-hint">:Ln</span></button>
+                <button type="button" class="m-code-more-item" role="menuitem" data-m-action="code-save-dup"><span>Save / Duplicate</span></button>
+                <button type="button" class="m-code-more-item" role="menuitem" data-m-action="code-copy-all"><span>Copy All</span></button>
+                <button type="button" class="m-code-more-item" role="menuitem" data-m-action="code-history" data-m-el="code-history-btn" style="display:none;"><span>Version History</span></button>
+                <button type="button" class="m-code-more-item" role="menuitem" data-m-action="download-cnc"><span>Download .cnc</span></button>
+              </div>
+              <div class="m-code-fab-pill" data-el="m-code-fab-pill" role="toolbar" aria-label="Mobile Code Quick Actions">
+                <button type="button" class="m-cfp-btn is-primary" data-m-action="code-enter-edit" data-m-el="code-edit-btn" title="Enter Edit Mode">&#9998; Edit</button>
+                <button type="button" class="m-cfp-btn" data-m-action="code-find" aria-label="Find in Code" title="Find">&#128269;</button>
+                <button type="button" class="m-cfp-btn" data-m-action="code-more-toggle" aria-label="More Code Actions" aria-haspopup="menu" aria-expanded="false" title="More Actions">&ctdot;</button>
+              </div>
+              <div class="m-kb-accessory" data-el="m-kb-accessory" role="toolbar" aria-label="CNC Keyboard Accessory Bar">
+                <button type="button" class="m-kb-btn is-done" data-m-action="code-exit-edit" title="Finish editing &amp; return to Scroll Lock">&#10003; Done</button>
+                <button type="button" class="m-kb-btn" data-m-action="code-undo" aria-label="Undo" title="Undo">&#8630;</button>
+                <button type="button" class="m-kb-btn" data-m-action="code-redo" aria-label="Redo" title="Redo">&#8631;</button>
+                <button type="button" class="m-kb-btn" data-m-action="code-format" title="Format ClearNC code">Fmt</button>
+                <button type="button" class="m-kb-btn" data-m-action="code-insert-op" title="Insert machining operation">+Op</button>
+                <span class="m-kb-sep" aria-hidden="true"></span>
+                ${CNC_QUICK_SYMBOLS.map((sym) => `<button type="button" class="m-kb-btn m-sym-btn" data-m-symbol="${escapeHtml(sym.insert)}" title="${escapeHtml(sym.title)}">${escapeHtml(sym.label)}</button>`).join('')}
+              </div>
             </section>
 
             <div class="splitter" title="Drag to resize panes"></div>
@@ -1393,31 +1501,19 @@ export class ClearNCStudioElement extends HTMLElement {
                 </div>
 
                 <div class="tab-pane" data-pane="gcode">
-                  <div class="m-gcode-header" data-el="m-gcode-header">
-                    <button type="button" class="m-machine-card" data-m-action="open-machine-picker" title="Select target CNC machine &amp; controller">
-                      <div class="m-machine-card-main">
-                        <span class="m-machine-card-kicker">Target CNC Machine</span>
-                        <span class="m-machine-card-name" data-m-el="gcode-machine-name">Mitsubishi M80</span>
-                      </div>
-                      <div class="m-machine-card-right">
-                        <span class="cert-pill" data-m-el="gcode-machine-cert" data-tier="controller_verified">Ctrl-Verified</span>
-                        <span class="m-machine-caret" aria-hidden="true">&#9662;</span>
-                      </div>
+                  <div class="m-gcode-strip" data-el="m-gcode-strip" aria-label="Mobile G-Code Controls">
+                    <button type="button" class="m-gc-btn m-gc-machine" data-m-action="open-machine-picker" title="Select target CNC machine &amp; controller">
+                      <span class="m-gc-machine-name" data-m-el="gcode-machine-name">Mitsubishi M80</span>
+                      <span class="m-gc-caret" aria-hidden="true">&#9662;</span>
                     </button>
-                    <div class="m-gcode-actions">
-                      <button type="button" class="m-gcode-action-btn" data-m-action="copy-gcode">Copy G-Code</button>
-                      <button type="button" class="m-gcode-action-btn is-primary" data-m-action="download-gcode" data-m-el="gcode-download-btn">Download .nc</button>
-                    </div>
-                    <button type="button" class="m-cert-card" data-m-el="gcode-cert-card" data-m-action="open-cert-modal" data-cert-state="idle">
-                      <span class="m-cert-card-icon" data-m-el="gcode-cert-icon" aria-hidden="true">&#9670;</span>
-                      <span class="m-cert-card-body">
-                        <span class="m-cert-card-title" data-m-el="gcode-cert-title">Safety Gate &amp; Lean 4 Certification</span>
-                        <span class="m-cert-card-sub" data-m-el="gcode-cert-sub">Tap to inspect formal verification</span>
-                      </span>
-                      <span class="m-cert-card-arrow" aria-hidden="true">&#8250;</span>
+                    <button type="button" class="m-gc-btn m-gc-job" data-m-action="open-job-sheet" data-m-el="gcode-job-btn" title="Job, M01, Multi-Stage &amp; Recovery">
+                      <span>Job</span>
+                      <span class="m-gc-job-badge" data-m-el="gcode-job-badge"></span>
                     </button>
+                    <button type="button" class="m-gc-btn" data-m-action="copy-gcode">Copy</button>
+                    <button type="button" class="m-gc-btn is-primary" data-m-action="download-gcode" data-m-el="gcode-download-btn">&#8595; .nc</button>
                   </div>
-                  <div class="gcode-toolbar">
+                  <div class="gcode-toolbar" data-el="gcode-toolbar">
                     <div class="setup-switcher" data-el="setup-switcher"></div>
                     <div style="display:flex;gap:6px;">
                       <button type="button" class="btn" data-action="copy-gcode">Copy</button>
@@ -1430,6 +1526,10 @@ export class ClearNCStudioElement extends HTMLElement {
                     <button type="button" class="btn" style="height:22px;font-size:11px;" data-action="clear-trace">Clear</button>
                   </div>
                   <div class="gcode-viewer" data-el="gcode-viewer"></div>
+                  <button type="button" class="m-gcode-cert-fab" data-m-el="gcode-cert-card" data-m-action="open-cert-modal" data-cert-state="idle" title="Inspect Formal Safety Certification">
+                    <span class="m-gcode-cert-icon" data-m-el="gcode-cert-icon" aria-hidden="true">&#128737;</span>
+                    <span class="m-gcode-cert-title" data-m-el="gcode-cert-title">Safety Gate</span>
+                  </button>
                 </div>
 
                 <div class="tab-pane" data-pane="diagnostics">
@@ -1444,187 +1544,204 @@ export class ClearNCStudioElement extends HTMLElement {
             </aside>
           </div>
 
-          <section class="m-more-panel" data-el="m-more-panel" aria-label="Engineering Hub">
-            <div class="m-more-inner">
-              <div class="m-more-group">
-                <div class="m-more-group-title">Analysis &amp; Safety</div>
-                <div class="m-more-card">
-                  <button type="button" class="m-more-row" data-m-open-sheet="timeline">
-                    <span class="m-more-row-icon" aria-hidden="true">&#9776;</span>
-                    <span class="m-more-row-body">
-                      <span class="m-more-row-title">Steps Timeline &amp; Cycle Time</span>
-                      <span class="m-more-row-sub" data-m-el="more-timeline-meta">0 steps</span>
-                    </span>
-                    <span class="m-more-row-arrow" aria-hidden="true">&#8250;</span>
-                  </button>
-                  <button type="button" class="m-more-row" data-m-open-sheet="health">
-                    <span class="m-more-row-icon" aria-hidden="true">&#9889;</span>
-                    <span class="m-more-row-body">
-                      <span class="m-more-row-title">Spindle Load &amp; Process Health</span>
-                      <span class="m-more-row-sub" data-m-el="more-health-meta">Torque, chip load &amp; cutting power</span>
-                    </span>
-                    <span class="m-more-row-arrow" aria-hidden="true">&#8250;</span>
-                  </button>
-                  <button type="button" class="m-more-row" data-m-open-sheet="diagnostics">
-                    <span class="m-more-row-icon" aria-hidden="true">&#9670;</span>
-                    <span class="m-more-row-body">
-                      <span class="m-more-row-title">Diagnostics &amp; Safety Certification</span>
-                      <span class="m-more-row-sub" data-m-el="more-diag-meta">0 issues &middot; Ready</span>
-                    </span>
-                    <span class="m-more-row-arrow" aria-hidden="true">&#8250;</span>
-                  </button>
+        </div>
+
+        <!-- Mobile Slide-Out Sidebar Drawer + Nested Multi-Click Workspace & Team Layer -->
+        <div class="m-sidebar-backdrop" data-el="m-sidebar-backdrop" aria-hidden="true"></div>
+        <aside class="m-sidebar-drawer" data-el="m-sidebar-drawer" role="dialog" aria-modal="true" aria-label="ClearNC Studio Menu">
+          <div class="m-drawer-track" data-el="m-drawer-track">
+            <!-- Pane 1: Main Navigation -->
+            <div class="m-drawer-pane m-drawer-main" data-el="m-drawer-main">
+              <div class="m-drawer-head">
+                <div class="m-drawer-brand">
+                  <span class="m-drawer-title">ClearNC Studio</span>
+                  <span class="m-drawer-ver">v0.23.3</span>
+                </div>
+                <button type="button" class="m-drawer-close" data-m-action="close-drawer" aria-label="Close menu">&times;</button>
+              </div>
+              <div class="m-drawer-part-card">
+                <div class="m-drawer-part-title">
+                  <span class="ws-flavor-dot" data-m-el="drawer-flavor-dot" data-flavor="mill_3axis"></span>
+                  <span class="m-drawer-part-name" data-m-el="drawer-filename">program.cnc</span>
+                </div>
+                <button type="button" class="m-drawer-part-sub" data-m-action="open-machine-picker" data-m-el="drawer-part-meta" title="Change target CNC machine">Mitsubishi M80 &middot; 3-Axis Mill &#9662;</button>
+                <div class="m-drawer-part-actions">
+                  <button type="button" class="m-drawer-mini-btn" data-m-action="compile">&#8635; Compile</button>
+                  <button type="button" class="m-drawer-mini-btn" data-m-action="download-cnc">&#8595; .cnc</button>
                 </div>
               </div>
+              <div class="m-drawer-scroll">
+                <div class="m-drawer-sec">Workspaces</div>
+                <button type="button" class="m-drawer-item active" data-m-nav="3d">
+                  <span class="m-drawer-item-left"><span class="m-drawer-ic" aria-hidden="true">&#11041;</span><span>3D Preview</span></span>
+                  <span class="m-drawer-meta" data-m-el="drawer-3d-meta">OK</span>
+                </button>
+                <button type="button" class="m-drawer-item" data-m-nav="code">
+                  <span class="m-drawer-item-left"><span class="m-drawer-ic" aria-hidden="true">&lt;/&gt;</span><span>Part Code (.cnc)</span></span>
+                  <span class="m-drawer-meta" data-m-el="drawer-code-meta">&mdash;</span>
+                </button>
+                <button type="button" class="m-drawer-item" data-m-nav="gcode">
+                  <span class="m-drawer-item-left"><span class="m-drawer-ic" aria-hidden="true">&#9636;</span><span>Compiled G-Code</span></span>
+                  <span class="m-drawer-meta" data-m-el="drawer-gcode-meta">&mdash;</span>
+                </button>
+                <button type="button" class="m-drawer-item" data-m-nav="files">
+                  <span class="m-drawer-item-left"><span class="m-drawer-ic" aria-hidden="true">&#128193;</span><span>Files &amp; Examples</span></span>
+                  <span class="m-drawer-meta" data-m-el="drawer-files-meta">0</span>
+                </button>
 
-              <div class="m-more-group">
-                <div class="m-more-group-title">CNC Setup &amp; Post</div>
-                <div class="m-more-card">
-                  <button type="button" class="m-more-row" data-m-action="open-machine-picker">
-                    <span class="m-more-row-icon" aria-hidden="true">&#9881;</span>
-                    <span class="m-more-row-body">
-                      <span class="m-more-row-title">Target CNC Machine</span>
-                      <span class="m-more-row-sub" data-m-el="more-machine-meta">Mitsubishi M80</span>
-                    </span>
-                    <span class="m-more-row-arrow" aria-hidden="true">&#8250;</span>
-                  </button>
-                  <button type="button" class="m-more-row" data-m-action="open-tools-setup">
-                    <span class="m-more-row-icon" aria-hidden="true">&#128295;</span>
-                    <span class="m-more-row-body">
-                      <span class="m-more-row-title">Tools, Offsets &amp; Setup Presets</span>
-                      <span class="m-more-row-sub">Tool Crib (T/H/D), Material, Workholding &amp; STEP</span>
-                    </span>
-                    <span class="m-more-row-arrow" aria-hidden="true">&#8250;</span>
-                  </button>
-                  <div class="m-more-control">
-                    <div class="m-more-control-label">Tool-Change Order</div>
-                    <div class="m-seg" role="group" aria-label="Tool-Change Order">
-                      <button type="button" data-opt-btn="batched" class="active">Batch Tools</button>
-                      <button type="button" data-opt-btn="strict">Strict Order</button>
-                    </div>
-                  </div>
-                  <div class="m-more-control" data-m-el="more-probe-row">
-                    <div class="m-more-control-label">Datum Pickup Mode</div>
-                    <div class="m-seg" role="group" aria-label="Datum Pickup Mode">
-                      <button type="button" data-probe-btn="manual" class="active">Manual</button>
-                      <button type="button" data-probe-btn="guided_macro">Guided</button>
-                      <button type="button" data-probe-btn="probe">Probe</button>
-                    </div>
-                  </div>
-                  <div class="m-more-control">
-                    <div class="m-more-control-label">Simulation Quality</div>
-                    <div class="m-seg" role="group" aria-label="Simulation Quality">
-                      <button type="button" data-m-res="fast">Fast</button>
-                      <button type="button" data-m-res="standard" class="active">Standard</button>
-                      <button type="button" data-m-res="high">High</button>
-                    </div>
+                <div class="m-drawer-sec">Engineering &amp; Shop Floor</div>
+                <button type="button" class="m-drawer-item" data-m-open-sheet="timeline">
+                  <span class="m-drawer-item-left"><span class="m-drawer-ic" aria-hidden="true">&#9776;</span><span>Steps &amp; Cycle Time</span></span>
+                  <span class="m-drawer-meta" data-m-el="more-timeline-meta">0 steps</span>
+                </button>
+                <button type="button" class="m-drawer-item" data-m-open-sheet="health">
+                  <span class="m-drawer-item-left"><span class="m-drawer-ic" aria-hidden="true">&#9889;</span><span>Load &amp; Health</span></span>
+                  <span class="m-drawer-meta" data-m-el="more-health-meta">&mdash;</span>
+                </button>
+                <button type="button" class="m-drawer-item" data-m-open-sheet="diagnostics">
+                  <span class="m-drawer-item-left"><span class="m-drawer-ic" aria-hidden="true">&#9670;</span><span>Diagnostics &amp; Safety</span></span>
+                  <span class="m-drawer-meta" data-m-el="more-diag-meta">Ready</span>
+                </button>
+                <button type="button" class="m-drawer-item" data-m-action="open-tools-setup">
+                  <span class="m-drawer-item-left"><span class="m-drawer-ic" aria-hidden="true">&#128295;</span><span>Tools &amp; Setup</span></span>
+                  <span class="m-drawer-meta">T/H/D</span>
+                </button>
+                <button type="button" class="m-drawer-item" data-m-action="open-job-sheet">
+                  <span class="m-drawer-item-left"><span class="m-drawer-ic" aria-hidden="true">&#9881;</span><span>Job, M01 &amp; Recovery</span></span>
+                  <span class="m-drawer-meta" data-m-el="drawer-job-meta">Default</span>
+                </button>
+
+                <button type="button" class="m-drawer-install-cta" data-m-install-app hidden>
+                  <span class="m-drawer-install-copy">
+                    <strong>Install Full-Screen App</strong>
+                    <span>Zero browser URL bar &middot; Works offline</span>
+                  </span>
+                  <span class="m-drawer-install-plus" aria-hidden="true">+</span>
+                </button>
+              </div>
+              <button type="button" class="m-drawer-team-footer" data-m-action="open-drawer-team">
+                <span class="m-drawer-team-left">
+                  <span class="m-drawer-avatar" data-m-el="drawer-team-avatar">LC</span>
+                  <span class="m-drawer-team-copy">
+                    <strong>Workspace &amp; Team</strong>
+                    <span data-m-el="drawer-team-sub">Local-Only &middot; Preferences</span>
+                  </span>
+                </span>
+                <span class="m-drawer-chev" aria-hidden="true">&#8250;</span>
+              </button>
+            </div>
+
+            <!-- Pane 2: Nested Multi-Click Workspace & Team Layer -->
+            <div class="m-drawer-pane m-drawer-team" data-el="m-drawer-team">
+              <div class="m-drawer-head">
+                <button type="button" class="m-drawer-back-btn" data-m-action="close-drawer-team">&lsaquo; Back</button>
+                <span class="m-drawer-sub-title">Workspace &amp; Team</span>
+                <button type="button" class="m-drawer-close" data-m-action="close-drawer" aria-label="Close menu">&times;</button>
+              </div>
+              <div class="m-drawer-scroll">
+                <div class="m-drawer-sec">Account &amp; Organization</div>
+                <div class="m-drawer-cloud-slot" data-m-el="more-cloud-slot"></div>
+
+                <div class="m-drawer-sec">Review &amp; Local Backup</div>
+                <button type="button" class="m-drawer-item" data-m-action="open-review">
+                  <span class="m-drawer-item-left"><span class="m-drawer-ic" aria-hidden="true">&#128172;</span><span>Review &amp; Approvals (GitHub)</span></span>
+                  <span class="m-drawer-chev" aria-hidden="true">&#8250;</span>
+                </button>
+                <div class="m-drawer-backup-row">
+                  <button type="button" class="m-drawer-mini-btn" data-m-action="backup-json">&#8595; Backup .json</button>
+                  <button type="button" class="m-drawer-mini-btn" data-m-action="restore-json">&#8593; Restore .json</button>
+                </div>
+
+                <div class="m-drawer-sec">Preferences &amp; Links</div>
+                <div class="m-drawer-control">
+                  <span class="m-drawer-control-label">Theme</span>
+                  <div class="m-seg" role="group" aria-label="Theme">
+                    <button type="button" data-m-theme="dark" class="active">Dark</button>
+                    <button type="button" data-m-theme="light">Light</button>
                   </div>
                 </div>
-              </div>
-
-              <div class="m-more-group">
-                <div class="m-more-group-title">Cloud Workspace &amp; Files</div>
-                <div class="m-more-card">
-                  <div class="m-more-cloud-slot" data-m-el="more-cloud-slot"></div>
-                  <div class="m-more-file-actions">
-                    <button type="button" class="m-more-chip-btn" data-m-action="download-cnc">Download .cnc</button>
-                    <button type="button" class="m-more-chip-btn" data-m-action="import-cnc">Import .cnc</button>
-                    <button type="button" class="m-more-chip-btn" data-m-action="import-step">&#9651; Import STEP</button>
-                  </div>
-                </div>
-              </div>
-
-              <div class="m-more-group">
-                <div class="m-more-group-title">App &amp; Display</div>
-                <div class="m-more-card">
-                  <div class="m-more-control">
-                    <div class="m-more-control-label">Theme</div>
-                    <div class="m-seg" role="group" aria-label="Theme">
-                      <button type="button" data-m-theme="dark" class="active">Dark</button>
-                      <button type="button" data-m-theme="light">Light</button>
-                    </div>
-                  </div>
-                  <button type="button" class="m-more-row" data-m-action="switch-to-desktop">
-                    <span class="m-more-row-icon" aria-hidden="true">&#128421;</span>
-                    <span class="m-more-row-body">
-                      <span class="m-more-row-title">Switch to Desktop Layout</span>
-                      <span class="m-more-row-sub">Full multi-pane IDE layout (reversible anytime)</span>
-                    </span>
-                    <span class="m-more-row-arrow" aria-hidden="true">&#8250;</span>
-                  </button>
-                  <button type="button" class="m-more-row" data-m-action="open-review">
-                    <span class="m-more-row-icon" aria-hidden="true">&#128172;</span>
-                    <span class="m-more-row-body">
-                      <span class="m-more-row-title">Report Issue / Submit Review</span>
-                      <span class="m-more-row-sub">Diagnostic bundle &amp; GitHub feedback</span>
-                    </span>
-                    <span class="m-more-row-arrow" aria-hidden="true">&#8250;</span>
-                  </button>
-                  <div class="m-more-links">
-                    <a class="m-more-link" href="./index.html">Docs &amp; Tutorial</a>
-                    <a class="m-more-link" href="./changelog.html">v0.23.3 Notes</a>
-                    <a class="m-more-link" data-m-el="more-brand-link" style="display:none;" target="_blank" rel="noopener noreferrer"></a>
-                  </div>
+                <button type="button" class="m-drawer-item" data-m-action="switch-to-desktop">
+                  <span class="m-drawer-item-left"><span class="m-drawer-ic" aria-hidden="true">&#128421;</span><span>Switch to Desktop Layout</span></span>
+                  <span class="m-drawer-chev" aria-hidden="true">&#8250;</span>
+                </button>
+                <div class="m-drawer-links">
+                  <a class="m-more-link" href="./index.html" target="_blank" rel="noopener noreferrer">Docs &amp; Tutorial</a>
+                  <a class="m-more-link" href="./changelog.html" target="_blank" rel="noopener noreferrer">Release Notes</a>
+                  <a class="m-more-link" data-m-el="more-brand-link" style="display:none;" target="_blank" rel="noopener noreferrer"></a>
                 </div>
               </div>
             </div>
-          </section>
-        </div>
+          </div>
+        </aside>
 
-        <nav class="m-tabbar" data-el="m-tabbar" role="tablist" aria-label="Studio Mobile Navigation">
-          <button type="button" class="m-tab-btn" role="tab" data-m-tab="files" aria-selected="false">
-            <span class="m-tab-icon-wrap">
-              <svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M2.5 5.5A1.5 1.5 0 0 1 4 4h3.5l1.6 1.8H16A1.5 1.5 0 0 1 17.5 7.3v7.2A1.5 1.5 0 0 1 16 16H4a1.5 1.5 0 0 1-1.5-1.5V5.5z"/>
-              </svg>
-              <span class="m-tab-dot" data-m-badge="files"></span>
-            </span>
-            <span class="m-tab-label">Files</span>
-          </button>
-          <button type="button" class="m-tab-btn active" role="tab" data-m-tab="3d" aria-selected="true">
-            <span class="m-tab-icon-wrap">
-              <svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M10 2.5 16.8 6.4v7.2L10 17.5 3.2 13.6V6.4L10 2.5z"/>
-                <path d="M10 10 16.8 6.4M10 10 3.2 6.4M10 10v7.5"/>
-              </svg>
-              <span class="m-tab-dot" data-m-badge="3d"></span>
-            </span>
-            <span class="m-tab-label">3D</span>
-          </button>
-          <button type="button" class="m-tab-btn" role="tab" data-m-tab="code" aria-selected="false">
-            <span class="m-tab-icon-wrap">
-              <svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <polyline points="7 6 3 10 7 14"/>
-                <polyline points="13 6 17 10 13 14"/>
-                <line x1="11" y1="4.5" x2="9" y2="15.5"/>
-              </svg>
-              <span class="m-tab-badge" data-m-badge="code"></span>
-            </span>
-            <span class="m-tab-label">Code</span>
-          </button>
-          <button type="button" class="m-tab-btn" role="tab" data-m-tab="gcode" aria-selected="false">
-            <span class="m-tab-icon-wrap">
-              <svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <rect x="3" y="3" width="14" height="14" rx="2.5"/>
-                <line x1="6.5" y1="7.2" x2="13.5" y2="7.2"/>
-                <line x1="6.5" y1="10.2" x2="12" y2="10.2"/>
-                <line x1="6.5" y1="13.2" x2="10" y2="13.2"/>
-              </svg>
-              <span class="m-tab-dot" data-m-badge="gcode"></span>
-            </span>
-            <span class="m-tab-label">G-Code</span>
-          </button>
-          <button type="button" class="m-tab-btn" role="tab" data-m-tab="more" aria-selected="false">
-            <span class="m-tab-icon-wrap">
-              <svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <circle cx="5" cy="10" r="1.4" fill="currentColor"/>
-                <circle cx="10" cy="10" r="1.4" fill="currentColor"/>
-                <circle cx="15" cy="10" r="1.4" fill="currentColor"/>
-              </svg>
-              <span class="m-tab-dot" data-m-badge="more"></span>
-            </span>
-            <span class="m-tab-label">More</span>
-          </button>
-        </nav>
+        <!-- Sheet B: Job, Multi-Stage, M01 & Recovery Bottom Sheet -->
+        <div class="m-job-backdrop" data-el="m-job-backdrop" aria-hidden="true"></div>
+        <section class="m-job-sheet" data-el="m-job-sheet" role="dialog" aria-modal="true" aria-label="Job, Multi-Stage, M01 and Recovery">
+          <div class="m-sheet-handle" aria-hidden="true"></div>
+          <div class="m-job-head">
+            <h3>Job, M01 &amp; Recovery</h3>
+            <button type="button" class="m-sheet-close-btn" data-m-action="close-job-sheet" aria-label="Close Job Controls">&times;</button>
+          </div>
+          <div class="m-job-body">
+            <div class="m-job-switch-row" data-m-el="job-m01-row">
+              <div class="m-job-switch-copy">
+                <div class="m-job-switch-title">M01 Optional Stop</div>
+                <div class="m-job-switch-sub">Pause at safe Z home before each tool change</div>
+              </div>
+              <button type="button" class="m-switch-btn" role="switch" aria-checked="false" data-m-action="job-toggle-m01" data-m-el="job-m01-switch" aria-label="Toggle M01 Optional Stop"></button>
+            </div>
+
+            <div class="m-job-sec" data-m-el="job-stage-section" hidden>
+              <div class="m-job-sec-label">Multi-Stage Export Filter</div>
+              <select class="m-job-select" data-m-el="job-stage-select" aria-label="Multi-Stage Export Filter"></select>
+            </div>
+
+            <div class="m-job-sec" data-m-el="job-recovery-section" hidden>
+              <div class="m-job-sec-head">
+                <span class="m-job-sec-label">Per-Stage Recovery Overrides</span>
+                <button type="button" class="m-job-reset-btn" data-m-action="job-reset-recovery">Reset All</button>
+              </div>
+              <div class="m-job-recovery-list" data-m-el="job-recovery-list"></div>
+            </div>
+
+            <div class="m-job-sec">
+              <div class="m-job-sec-label">Tool Order</div>
+              <div class="m-seg" role="group" aria-label="Tool Order">
+                <button type="button" data-opt-btn="batched" class="active">Batch Tools</button>
+                <button type="button" data-opt-btn="strict">Strict Order</button>
+              </div>
+            </div>
+
+            <div class="m-job-sec" data-m-el="more-probe-row">
+              <div class="m-job-sec-label">Execution / Datum Pickup Mode</div>
+              <div class="m-seg" role="group" aria-label="Execution Mode">
+                <button type="button" data-probe-btn="manual" class="active">Manual</button>
+                <button type="button" data-probe-btn="guided_macro">Guided Macro</button>
+                <button type="button" data-probe-btn="probe">With Probe</button>
+              </div>
+            </div>
+
+            <div class="m-job-sec">
+              <div class="m-job-sec-label">Simulation Quality</div>
+              <div class="m-seg" role="group" aria-label="Simulation Quality">
+                <button type="button" data-m-res="standard" class="active">Standard</button>
+                <button type="button" data-m-res="high">High</button>
+                <button type="button" data-m-res="ultra">Ultra</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Mobile Context Action Sheet (File Actions & + New Program) -->
+        <div class="m-action-sheet-backdrop" data-el="m-action-sheet-backdrop" aria-hidden="true"></div>
+        <section class="m-action-sheet" data-el="m-action-sheet" role="dialog" aria-modal="true" aria-label="Actions">
+          <div class="m-sheet-handle" aria-hidden="true"></div>
+          <div class="m-action-sheet-head">
+            <span class="m-action-sheet-title" data-m-el="action-sheet-title">Actions</span>
+            <button type="button" class="m-sheet-close-btn" data-m-action="close-action-sheet" aria-label="Close">&times;</button>
+          </div>
+          <div class="m-action-sheet-list" data-m-el="action-sheet-list"></div>
+        </section>
 
         <div class="m-machine-backdrop" data-el="m-machine-backdrop" role="dialog" aria-modal="true" aria-label="Select CNC Machine">
           <div class="m-machine-sheet">
@@ -1743,6 +1860,7 @@ export class ClearNCStudioElement extends HTMLElement {
     this.timelineListEl = q('[data-el="timeline-list"]');
     this.healthMountEl = q('[data-el="health-mount"]');
     this.setupSwitcherEl = q('[data-el="setup-switcher"]');
+    this.gcodeToolbarEl = q('[data-el="gcode-toolbar"]');
     this.gcVerifyBannerEl = q('[data-el="gc-verify-banner"]');
     this.gcodeViewerEl = q('[data-el="gcode-viewer"]');
     const noteManualGcodeScroll = () => {
@@ -1758,42 +1876,81 @@ export class ClearNCStudioElement extends HTMLElement {
     this.paneRightEl = q('.pane-right');
     this.splitterEl = q('.splitter');
 
-    // Dedicated Mobile Shell DOM refs (strictly dormant in desktop mode)
+    // Dedicated Mobile Studio 2.0 Shell DOM refs (strictly dormant in desktop mode)
     this.mTopbarEl = q('[data-el="m-topbar"]');
     this.mFlavorDotEl = q('[data-m-el="flavor-dot"]');
     this.mFilenameEl = q('[data-m-el="filename"]');
     this.mDirtyDotEl = q('[data-m-el="dirty-dot"]');
-    this.mSyncDotEl = q('[data-m-el="sync-dot"]');
-    this.mBrandCreditEl = q('[data-m-el="brand-credit"]');
     this.mSafetyPillEl = q('[data-m-el="safety-pill"]');
     this.mSafetyTextEl = q('[data-m-el="safety-text"]');
-    this.mAccountBtnEl = q('[data-m-el="account-btn"]');
-    this.mCompileBtnEl = q('[data-m-el="compile-btn"]');
-    this.mCodeBarEl = q('[data-el="m-code-bar"]');
-    this.mCodeLockBtnEl = q('[data-m-el="code-lock-btn"]');
-    this.mCodeLockLabelEl = q('[data-m-el="code-lock-label"]');
+    this.mModeSwitcherEl = q('[data-el="m-mode-switcher"]');
+
+    // Mobile Files controls
+    this.mFilesControlsEl = q('[data-el="m-files-controls"]');
+    this.mFilesSearchEl = q('[data-m-el="files-search"]');
+    this.mFilesChipsEl = q('[data-m-el="files-chips"]');
+    this.wsMyProgramsSectionEl = q('[data-el="ws-my-programs-section"]');
+
+    // Mobile Code controls (Floating Pill + More Menu + Docked Keyboard Accessory)
+    this.mCodeFabPillEl = q('[data-el="m-code-fab-pill"]');
+    this.mCodeMoreMenuEl = q('[data-el="m-code-more-menu"]');
+    this.mCodeWrapStateEl = q('[data-m-el="code-wrap-state"]');
     this.mCodeHistoryBtnEl = q('[data-m-el="code-history-btn"]');
-    this.mSymbolStripEl = q('[data-m-el="symbol-strip"]');
+    this.mKbAccessoryEl = q('[data-el="m-kb-accessory"]');
+
+    // Mobile Subsheet header
     this.mSubsheetBarEl = q('[data-el="m-subsheet-bar"]');
     this.mSubsheetTitleEl = q('[data-m-el="subsheet-title"]');
     this.mSubsheetCertBtnEl = q('[data-m-el="subsheet-cert-btn"]');
-    this.mGcodeHeaderEl = q('[data-el="m-gcode-header"]');
+
+    // Mobile G-Code compact strip & floating cert pill
+    this.mGcodeStripEl = q('[data-el="m-gcode-strip"]');
     this.mGcodeMachineNameEl = q('[data-m-el="gcode-machine-name"]');
-    this.mGcodeMachineCertEl = q('[data-m-el="gcode-machine-cert"]');
+    this.mGcodeJobBtnEl = q('[data-m-el="gcode-job-btn"]');
+    this.mGcodeJobBadgeEl = q('[data-m-el="gcode-job-badge"]');
     this.mGcodeDownloadBtnEl = q('[data-m-el="gcode-download-btn"]');
     this.mGcodeCertCardEl = q('[data-m-el="gcode-cert-card"]');
     this.mGcodeCertIconEl = q('[data-m-el="gcode-cert-icon"]');
     this.mGcodeCertTitleEl = q('[data-m-el="gcode-cert-title"]');
-    this.mGcodeCertSubEl = q('[data-m-el="gcode-cert-sub"]');
-    this.mMorePanelEl = q('[data-el="m-more-panel"]');
+
+    // Mobile Slide-Out Sidebar Drawer & Nested Workspace/Team Layer
+    this.mSidebarBackdropEl = q('[data-el="m-sidebar-backdrop"]');
+    this.mSidebarDrawerEl = q('[data-el="m-sidebar-drawer"]');
+    this.mDrawerTrackEl = q('[data-el="m-drawer-track"]');
+    this.mDrawerFlavorDotEl = q('[data-m-el="drawer-flavor-dot"]');
+    this.mDrawerFilenameEl = q('[data-m-el="drawer-filename"]');
+    this.mDrawerPartMetaEl = q('[data-m-el="drawer-part-meta"]');
+    this.mDrawer3dMetaEl = q('[data-m-el="drawer-3d-meta"]');
+    this.mDrawerCodeMetaEl = q('[data-m-el="drawer-code-meta"]');
+    this.mDrawerGcodeMetaEl = q('[data-m-el="drawer-gcode-meta"]');
+    this.mDrawerFilesMetaEl = q('[data-m-el="drawer-files-meta"]');
+    this.mDrawerJobMetaEl = q('[data-m-el="drawer-job-meta"]');
+    this.mDrawerTeamAvatarEl = q('[data-m-el="drawer-team-avatar"]');
+    this.mDrawerTeamSubEl = q('[data-m-el="drawer-team-sub"]');
+    this.mInstallAppBtnEl = q('[data-m-install-app]');
     this.mMoreTimelineMetaEl = q('[data-m-el="more-timeline-meta"]');
     this.mMoreHealthMetaEl = q('[data-m-el="more-health-meta"]');
     this.mMoreDiagMetaEl = q('[data-m-el="more-diag-meta"]');
-    this.mMoreMachineMetaEl = q('[data-m-el="more-machine-meta"]');
     this.mMoreProbeRowEl = q('[data-m-el="more-probe-row"]');
     this.mMoreCloudSlotEl = q('[data-m-el="more-cloud-slot"]');
     this.mMoreBrandLinkEl = q('[data-m-el="more-brand-link"]');
-    this.mTabbarEl = q('[data-el="m-tabbar"]');
+
+    // Mobile Sheet B (Job, Multi-Stage, M01 & Recovery)
+    this.mJobBackdropEl = q('[data-el="m-job-backdrop"]');
+    this.mJobSheetEl = q('[data-el="m-job-sheet"]');
+    this.mJobM01RowEl = q('[data-m-el="job-m01-row"]');
+    this.mJobM01SwitchEl = q('[data-m-el="job-m01-switch"]');
+    this.mJobStageSectionEl = q('[data-m-el="job-stage-section"]');
+    this.mJobStageSelectEl = q('[data-m-el="job-stage-select"]');
+    this.mJobRecoverySectionEl = q('[data-m-el="job-recovery-section"]');
+    this.mJobRecoveryListEl = q('[data-m-el="job-recovery-list"]');
+
+    // Mobile Context Action Sheet (File ... & + New)
+    this.mActionSheetBackdropEl = q('[data-el="m-action-sheet-backdrop"]');
+    this.mActionSheetEl = q('[data-el="m-action-sheet"]');
+    this.mActionSheetTitleEl = q('[data-m-el="action-sheet-title"]');
+    this.mActionSheetListEl = q('[data-m-el="action-sheet-list"]');
+
     this.mMachineBackdropEl = q('[data-el="m-machine-backdrop"]');
     this.mMachineSlotEl = q('[data-el="m-machine-slot"]');
     this.mReturnPillEl = q('[data-el="m-return-pill"]');
@@ -4154,6 +4311,7 @@ export class ClearNCStudioElement extends HTMLElement {
 
   _clearTraceSelection() {
     this.selectedTrace = null;
+    this._mobileGcodeTraceExplicit = false;
     this.editor.setHighlightRange(null);
     this._renderOrMarkDirty('timeline');
     this._renderOrMarkDirty('gcode');
@@ -4372,8 +4530,10 @@ export class ClearNCStudioElement extends HTMLElement {
       }
       if (this.downloadGcodeBtnEl) this.downloadGcodeBtnEl.disabled = true;
       this.setupSwitcherEl.innerHTML = '';
+      if (this.gcodeToolbarEl) this.gcodeToolbarEl.classList.remove('has-multi-setup');
       this._renderGcodeVerificationBanner(null);
       this.traceBannerEl.classList.remove('visible');
+      this.traceBannerEl.classList.remove('is-mobile-explicit');
       this.gcodeViewerEl.innerHTML = this._lastCompileError
         ? `<div class="empty-state">Compiler error &mdash; no G-code generated. Previous output cleared for safety.<br><code>${escapeHtml(this._lastCompileError)}</code></div>`
         : this.online
@@ -4393,8 +4553,10 @@ export class ClearNCStudioElement extends HTMLElement {
 
     // Setup switcher buttons for multi-setup programs and/or companion one-time Tool Setup program
     const hasToolSetup = Boolean(this.lastCompile?.tool_setup_gcode);
+    let isMultiSetupBar = false;
     if (typeof gc === 'object') {
       const keys = Object.keys(gc);
+      isMultiSetupBar = keys.length > 1 || hasToolSetup;
       const setupBtns = keys
         .map((k) => {
           const active = k === this._selectedGcodeSetup ? 'active' : '';
@@ -4413,6 +4575,7 @@ export class ClearNCStudioElement extends HTMLElement {
         });
       });
     } else if (hasToolSetup) {
+      isMultiSetupBar = true;
       const mainLabel = escapeHtml(this.lastCompile?.controller || 'production');
       const mainActive = this._selectedGcodeSetup !== 'tool_setup' ? 'active' : '';
       const setupActive = this._selectedGcodeSetup === 'tool_setup' ? 'active' : '';
@@ -4427,6 +4590,9 @@ export class ClearNCStudioElement extends HTMLElement {
       });
     } else {
       this.setupSwitcherEl.innerHTML = `<span class="setup-pill">${escapeHtml(this.lastCompile?.controller || 'lathe')}</span>`;
+    }
+    if (this.gcodeToolbarEl) {
+      this.gcodeToolbarEl.classList.toggle('has-multi-setup', isMultiSetupBar);
     }
 
     this._renderGcodeVerificationBanner(gv);
@@ -4497,12 +4663,14 @@ export class ClearNCStudioElement extends HTMLElement {
 
     if (tr) {
       this.traceBannerEl.classList.add('visible');
+      this.traceBannerEl.classList.toggle('is-mobile-explicit', Boolean(this._mobileGcodeTraceExplicit));
       const spansTxt = tracedSpans
         .map((s) => `L${s.gcode_start_line}–L${s.gcode_end_line}`)
         .join(', ');
       this.traceBannerTextEl.textContent = `Traced: ${tr.setup_title || `Setup ${tr.setup_index}`} → "${tr.step_title || `Step ${tr.step_index}`}" (ClearNC L${tr.source_line} ⇄ NC ${spansTxt})`;
     } else {
       this.traceBannerEl.classList.remove('visible');
+      this.traceBannerEl.classList.remove('is-mobile-explicit');
     }
 
     this.gcodeViewerEl.innerHTML = lines
@@ -4534,6 +4702,7 @@ export class ClearNCStudioElement extends HTMLElement {
     this.gcodeViewerEl.querySelectorAll('.gcode-row').forEach((row) => {
       row.addEventListener('click', () => {
         const ln = Number(row.dataset.gcLine);
+        this._mobileGcodeTraceExplicit = true;
         this._traceFromGcodeLine(ln);
       });
     });
@@ -4894,13 +5063,19 @@ export class ClearNCStudioElement extends HTMLElement {
     const hasActiveFile = this._teamMode
       ? Boolean(this._activeTeamFile)
       : Boolean(this.workspace?.getActiveTabId?.());
-    const show = Boolean(this._activeExampleId && !hasActiveFile && this._exampleDirty);
+    const showRaw = Boolean(this._activeExampleId && !hasActiveFile && this._exampleDirty);
+    if (!showRaw) {
+      this._mobileExampleBarDismissed = false;
+    }
+    const show = showRaw && !(this._uiMode === 'mobile' && this._mobileExampleBarDismissed);
     this.exampleEditBarEl.style.display = show ? 'flex' : 'none';
     if (!show) return;
     if (this._teamMode) {
       if (this.exampleEditTextEl) {
         this.exampleEditTextEl.textContent =
-          'Editing built-in example — Save a copy to My Personal or Shared Team to keep your changes.';
+          this._uiMode === 'mobile'
+            ? 'Built-in example edited'
+            : 'Editing built-in example — Save a copy to My Personal or Shared Team to keep your changes.';
       }
       if (this.exampleEditActionsEl) {
         this.exampleEditActionsEl.innerHTML = `
@@ -4908,6 +5083,11 @@ export class ClearNCStudioElement extends HTMLElement {
           <button type="button" class="btn" style="height:22px;font-size:11px;padding:0 8px;" data-action="team-fork-example-shared">Save to Shared</button>
         `;
       }
+    } else if (this.exampleEditTextEl) {
+      this.exampleEditTextEl.textContent =
+        this._uiMode === 'mobile'
+          ? 'Built-in example'
+          : 'Editing built-in example — Save a copy to My Programs so your edits are kept locally.';
     }
   }
 
@@ -5115,18 +5295,53 @@ export class ClearNCStudioElement extends HTMLElement {
     });
   }
 
+  _matchesMobileFileFilter(item) {
+    if (this._uiMode !== 'mobile') return true;
+    const f = this._mobileFilesFilter || 'all';
+    if (f !== 'all') {
+      const fl = String(item?.flavor || 'mill_3axis').toLowerCase();
+      if (f === 'mill_3axis' && fl !== 'mill_3axis') return false;
+      if (f === 'mill_5axis' && fl !== 'mill_5axis') return false;
+      if (f === 'lathe' && fl !== 'lathe' && fl !== 'mill_turn') return false;
+      if (f === 'edm' && !fl.includes('edm')) return false;
+    }
+    const q = (this._mobileFilesSearch || '').trim().toLowerCase();
+    if (q) {
+      const hay = [
+        item?.name,
+        item?.filename,
+        item?.id,
+        item?.folder,
+        item?.flavor,
+        item?.description,
+      ]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  }
+
   _renderWorkspaceSidebar() {
     if (this._teamMode) {
       this._renderTeamSidebar();
       return;
     }
     if (!this.wsMyListEl || !this.wsExListEl) return;
-    const files = this.workspace?.isInitialized ? this.workspace.listFiles() : [];
+    const allFiles = this.workspace?.isInitialized ? this.workspace.listFiles() : [];
+    const files = allFiles.filter((f) => this._matchesMobileFileFilter(f));
+    const filteredExamples = this.examples.filter((ex) => this._matchesMobileFileFilter(ex));
     const activeFileId = this.workspace?.getActiveTabId?.() || null;
 
-    if (this.wsMyCountEl) this.wsMyCountEl.textContent = String(files.length);
-    if (this.filesCountBadgeEl) this.filesCountBadgeEl.textContent = String(files.length);
+    if (this.wsMyCountEl) this.wsMyCountEl.textContent = String(allFiles.length);
+    if (this.filesCountBadgeEl) this.filesCountBadgeEl.textContent = String(allFiles.length);
     if (this.wsExCountEl) this.wsExCountEl.textContent = String(this.examples.length);
+    if (this.wsMyProgramsSectionEl) {
+      this.wsMyProgramsSectionEl.classList.toggle('is-m-collapsed', Boolean(this._mobileMyProgsCollapsed));
+      const togBtn = this.wsMyProgramsSectionEl.querySelector('[data-m-action="toggle-my-progs"]');
+      if (togBtn) togBtn.setAttribute('aria-expanded', this._mobileMyProgsCollapsed ? 'false' : 'true');
+    }
 
     // Linked local folder status bar
     if (this.wsFolderBarEl) {
@@ -5147,8 +5362,15 @@ export class ClearNCStudioElement extends HTMLElement {
 
     // "My Programs" list
     if (files.length === 0) {
-      this.wsMyListEl.innerHTML =
-        '<div class="ws-empty">No saved programs yet.<br>Click <strong>+ New</strong>, drop a <code>.cnc</code> file here, or <strong>Fork</strong> an example below.</div>';
+      if (this._uiMode === 'mobile') {
+        this.wsMyListEl.innerHTML =
+          allFiles.length === 0
+            ? '<div class="ws-empty m-ws-empty-compact">No saved programs yet &middot; Tap <strong>+ New</strong> or fork an example</div>'
+            : '<div class="ws-empty m-ws-empty-compact">No saved programs match this filter</div>';
+      } else {
+        this.wsMyListEl.innerHTML =
+          '<div class="ws-empty">No saved programs yet.<br>Click <strong>+ New</strong>, drop a <code>.cnc</code> file here, or <strong>Fork</strong> an example below.</div>';
+      }
     } else {
       this.wsMyListEl.innerHTML = files
         .map((f) => {
@@ -5174,7 +5396,8 @@ export class ClearNCStudioElement extends HTMLElement {
                       <button type="button" class="ws-act-btn" data-ws-act="duplicate" data-file-id="${escapeHtml(f.id)}" title="Duplicate">&#10697;</button>
                       <button type="button" class="ws-act-btn" data-ws-act="download" data-file-id="${escapeHtml(f.id)}" title="Download .cnc">&#8595;</button>
                       <button type="button" class="ws-act-btn is-danger" data-ws-act="delete" data-file-id="${escapeHtml(f.id)}" title="Delete">&times;</button>
-                    </div>`
+                    </div>
+                    <button type="button" class="m-file-more-btn" data-m-file-more="local" data-file-id="${escapeHtml(f.id)}" data-file-name="${escapeHtml(f.name)}" aria-label="Actions for ${escapeHtml(f.name)}" title="Actions">&ctdot;</button>`
               }
             </div>
           `;
@@ -5183,22 +5406,28 @@ export class ClearNCStudioElement extends HTMLElement {
     }
 
     // "Built-in Examples" list
-    this.wsExListEl.innerHTML = this.examples
-      .map((ex) => {
-        const isActive = !activeFileId && this._activeExampleId === ex.id;
-        return `
-          <div class="ws-file-item${isActive ? ' active' : ''}" data-ws-example-id="${escapeHtml(ex.id)}" title="${escapeHtml(ex.name)}">
-            <span class="ws-flavor-tag" data-flavor="${escapeHtml(ex.flavor || 'mill_3axis')}">${flavorShortCode(ex.flavor)}</span>
-            <div class="ws-file-main">
-              <div class="ws-file-name">${escapeHtml(ex.name)}</div>
+    if (filteredExamples.length === 0) {
+      this.wsExListEl.innerHTML =
+        '<div class="ws-empty m-ws-empty-compact">No examples match this filter</div>';
+    } else {
+      this.wsExListEl.innerHTML = filteredExamples
+        .map((ex) => {
+          const isActive = !activeFileId && this._activeExampleId === ex.id;
+          return `
+            <div class="ws-file-item${isActive ? ' active' : ''}" data-ws-example-id="${escapeHtml(ex.id)}" title="${escapeHtml(ex.name)}">
+              <span class="ws-flavor-tag" data-flavor="${escapeHtml(ex.flavor || 'mill_3axis')}">${flavorShortCode(ex.flavor)}</span>
+              <div class="ws-file-main">
+                <div class="ws-file-name">${escapeHtml(ex.name)}</div>
+              </div>
+              <div class="ws-item-actions">
+                <button type="button" class="ws-fork-btn" data-fork-example="${escapeHtml(ex.id)}" title="Save editable copy to My Programs">Fork</button>
+              </div>
+              <button type="button" class="m-file-more-btn" data-m-file-more="example" data-example-id="${escapeHtml(ex.id)}" data-file-name="${escapeHtml(ex.name)}" aria-label="Actions for ${escapeHtml(ex.name)}" title="Actions">&ctdot;</button>
             </div>
-            <div class="ws-item-actions">
-              <button type="button" class="ws-fork-btn" data-fork-example="${escapeHtml(ex.id)}" title="Save editable copy to My Programs">Fork</button>
-            </div>
-          </div>
-        `;
-      })
-      .join('');
+          `;
+        })
+        .join('');
+    }
   }
 
   _renderEditorTabs() {
@@ -7149,8 +7378,8 @@ export class ClearNCStudioElement extends HTMLElement {
       return hay.includes(q);
     };
 
-    const personalFiltered = personalAll.filter(matchesQuery);
-    const sharedFiltered = sharedAll.filter(matchesQuery);
+    const personalFiltered = personalAll.filter((f) => matchesQuery(f) && this._matchesMobileFileFilter(f));
+    const sharedFiltered = sharedAll.filter((f) => matchesQuery(f) && this._matchesMobileFileFilter(f));
 
     if (this.wsTeamPersonalListEl) {
       this.wsTeamPersonalListEl.innerHTML = this._renderTeamFileListHtml('personal', personalFiltered, personalAll.length);
@@ -7162,23 +7391,28 @@ export class ClearNCStudioElement extends HTMLElement {
     // Built-in Examples list with Team Save buttons (Personal / Shared)
     if (this.wsExListEl) {
       const hasActiveTeam = Boolean(this._activeTeamFile);
-      this.wsExListEl.innerHTML = this.examples
-        .map((ex) => {
-          const isActive = !hasActiveTeam && this._activeExampleId === ex.id;
-          return `
-            <div class="ws-file-item${isActive ? ' active' : ''}" data-ws-example-id="${escapeHtml(ex.id)}" title="${escapeHtml(ex.name)}">
-              <span class="ws-flavor-tag" data-flavor="${escapeHtml(ex.flavor || 'mill_3axis')}">${flavorShortCode(ex.flavor)}</span>
-              <div class="ws-file-main">
-                <div class="ws-file-name">${escapeHtml(ex.name)}</div>
-              </div>
-              <div class="ws-item-actions ws-ex-team-btns">
-                <button type="button" class="ws-fork-btn" data-team-fork-example="${escapeHtml(ex.id)}" data-team-fork-scope="personal" title="Save copy to My Personal">Personal</button>
-                <button type="button" class="ws-fork-btn" data-team-fork-example="${escapeHtml(ex.id)}" data-team-fork-scope="shared" title="Save copy to Shared Team">Shared</button>
-              </div>
-            </div>
-          `;
-        })
-        .join('');
+      const filteredExamples = this.examples.filter((ex) => this._matchesMobileFileFilter(ex));
+      this.wsExListEl.innerHTML =
+        filteredExamples.length === 0
+          ? '<div class="ws-empty m-ws-empty-compact">No examples match this filter</div>'
+          : filteredExamples
+              .map((ex) => {
+                const isActive = !hasActiveTeam && this._activeExampleId === ex.id;
+                return `
+                  <div class="ws-file-item${isActive ? ' active' : ''}" data-ws-example-id="${escapeHtml(ex.id)}" title="${escapeHtml(ex.name)}">
+                    <span class="ws-flavor-tag" data-flavor="${escapeHtml(ex.flavor || 'mill_3axis')}">${flavorShortCode(ex.flavor)}</span>
+                    <div class="ws-file-main">
+                      <div class="ws-file-name">${escapeHtml(ex.name)}</div>
+                    </div>
+                    <div class="ws-item-actions ws-ex-team-btns">
+                      <button type="button" class="ws-fork-btn" data-team-fork-example="${escapeHtml(ex.id)}" data-team-fork-scope="personal" title="Save copy to My Personal">Personal</button>
+                      <button type="button" class="ws-fork-btn" data-team-fork-example="${escapeHtml(ex.id)}" data-team-fork-scope="shared" title="Save copy to Shared Team">Shared</button>
+                    </div>
+                    <button type="button" class="m-file-more-btn" data-m-file-more="example" data-example-id="${escapeHtml(ex.id)}" data-file-name="${escapeHtml(ex.name)}" aria-label="Actions for ${escapeHtml(ex.name)}" title="Actions">&ctdot;</button>
+                  </div>
+                `;
+              })
+              .join('');
     }
   }
 
@@ -7278,6 +7512,11 @@ export class ClearNCStudioElement extends HTMLElement {
               `
           }
         </div>
+        ${
+          isRenaming
+            ? ''
+            : `<button type="button" class="m-file-more-btn" data-m-file-more="team" data-scope="${escapeHtml(scope)}" data-file-id="${escapeHtml(f.id)}" data-file-name="${escapeHtml(f.name)}" aria-label="Actions for ${escapeHtml(f.name)}" title="Actions">&ctdot;</button>`
+        }
       </div>
     `;
   }
@@ -8805,7 +9044,7 @@ export class ClearNCStudioElement extends HTMLElement {
     }
   }
 
-  /* ===== DEDICATED 5-TAB MOBILE APP SHELL ===== */
+  /* ===== MOBILE STUDIO 2.0 SHELL, SLIDE-OUT DRAWER, NESTED TEAM LAYER & SHEET B ===== */
 
   get uiMode() {
     return this._uiMode;
@@ -8847,9 +9086,15 @@ export class ClearNCStudioElement extends HTMLElement {
         ClearNCWorkspace.supportsLocalFolder() && !isMobile ? '' : 'none';
     }
 
-    // Close machine picker & restore popover host on UI mode transitions
+    // Close machine picker & mobile overlays on UI mode transitions
     if (modeChanged && this.machinePickerEl?.classList.contains('is-open')) {
       this._setMachinePickerOpen(false);
+    }
+    if (modeChanged) {
+      this._setMobileDrawerOpen(false);
+      this._closeMobileJobSheet();
+      this._closeMobileActionSheet();
+      this._setMobileCodeMoreOpen(false);
     }
 
     if (this.visualizer) {
@@ -8858,16 +9103,21 @@ export class ClearNCStudioElement extends HTMLElement {
 
     if (isMobile) {
       if (modeChanged || isInitial) {
-        this._setMobileTab(this._mobileTab, { force: true });
+        this._mobileCodeLocked = true;
+        this._setMobileTab(this._mobileTab === 'more' ? '3d' : this._mobileTab, { force: true });
       }
     } else if (modeChanged) {
       // Returning to desktop: close any mobile subsheet, restore editor mode, and flush desktop layout
       this._mobileSubsheet = null;
       delete this.rootEl.dataset.mobileSubsheet;
+      delete this.rootEl.dataset.mobileCodeMode;
+      delete this.rootEl.dataset.mobileCodeWrap;
       if (this.editor) {
+        if (this.editor.textareaEl) this.editor.textareaEl.setAttribute('wrap', 'off');
         this.editor.setMode(this._mode);
       }
       this._applyLayout({ save: false });
+      this._renderWorkspaceSidebar();
       if (this._activeTab === 'visualize' && this.visualizer) {
         requestAnimationFrame(() => this.visualizer?.resize?.());
       }
@@ -8877,12 +9127,20 @@ export class ClearNCStudioElement extends HTMLElement {
       this._showToast(isMobile ? 'Switched to Mobile Studio' : 'Switched to Desktop Layout');
     }
 
+    this._syncExampleEditBar();
     this._syncMobileResolutionToggle();
+    this._syncMobileJobSheet();
+    this._syncMobileInstallRow();
     this._syncMobileChrome();
   }
 
   _setMobileTab(tab, { force = false } = {}) {
-    const next = normalizeMobileTab(tab, '3d');
+    const normalized = normalizeMobileTab(tab, '3d');
+    if (normalized === 'more') {
+      this._setMobileDrawerOpen(true);
+      return;
+    }
+    const next = normalized;
     const prevTab = this._mobileTab;
     const hadSubsheet = Boolean(this._mobileSubsheet);
 
@@ -8893,18 +9151,36 @@ export class ClearNCStudioElement extends HTMLElement {
       }
     }
 
+    // Leaving Code view closes edit keyboard & more popover cleanly
+    if (prevTab === 'code' && next !== 'code') {
+      this._setMobileCodeMoreOpen(false);
+      if (!this._mobileCodeLocked) {
+        this._mobileCodeLocked = true;
+        this.editor?.textareaEl?.blur?.();
+        this._applyMobileCodeLock();
+      }
+    }
+
     this._mobileTab = next;
     this._mobileSubsheet = null;
+    this._setMobileDrawerOpen(false);
 
     if (this.rootEl) {
       this.rootEl.dataset.mobileTab = next;
       delete this.rootEl.dataset.mobileSubsheet;
     }
 
-    this.mTabbarEl?.querySelectorAll('[data-m-tab]').forEach((btn) => {
-      const active = btn.dataset.mTab === next;
+    this.mModeSwitcherEl?.querySelectorAll('[data-m-mode]').forEach((btn) => {
+      const active = btn.dataset.mMode === next;
       btn.classList.toggle('active', active);
       btn.setAttribute('aria-selected', active ? 'true' : 'false');
+    });
+
+    this.mSidebarDrawerEl?.querySelectorAll('[data-m-nav]').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.mNav === next);
+    });
+    this.mSidebarDrawerEl?.querySelectorAll('[data-m-open-sheet]').forEach((btn) => {
+      btn.classList.remove('active');
     });
 
     if (this._uiMode === 'mobile') {
@@ -8933,8 +9209,11 @@ export class ClearNCStudioElement extends HTMLElement {
     if (this.visualizer?.playing) {
       this.visualizer.pause();
     }
+    this._setMobileDrawerOpen(false);
+    this._closeMobileJobSheet();
+    this._setMobileCodeMoreOpen(false);
     if (!this._mobileSubsheet) {
-      this._mobileSubsheetReturnTab = this._mobileTab || 'more';
+      this._mobileSubsheetReturnTab = this._mobileTab === 'more' ? '3d' : (this._mobileTab || '3d');
     }
     this._mobileSubsheet = valid;
     if (this.rootEl) {
@@ -8946,13 +9225,24 @@ export class ClearNCStudioElement extends HTMLElement {
     if (this.mSubsheetCertBtnEl) {
       this.mSubsheetCertBtnEl.style.display = valid === 'diagnostics' ? 'inline-flex' : 'none';
     }
+    this.mModeSwitcherEl?.querySelectorAll('[data-m-mode]').forEach((btn) => {
+      btn.classList.remove('active');
+      btn.setAttribute('aria-selected', 'false');
+    });
+    this.mSidebarDrawerEl?.querySelectorAll('[data-m-nav]').forEach((btn) => {
+      btn.classList.remove('active');
+    });
+    this.mSidebarDrawerEl?.querySelectorAll('[data-m-open-sheet]').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.mOpenSheet === valid);
+    });
     this._switchTab(valid);
     this._syncMobileChrome();
   }
 
   _closeMobileSubsheet() {
     if (!this._mobileSubsheet) return;
-    const returnTab = normalizeMobileTab(this._mobileSubsheetReturnTab, 'more');
+    const rawReturn = this._mobileSubsheetReturnTab;
+    const returnTab = rawReturn && rawReturn !== 'more' ? normalizeMobileTab(rawReturn, '3d') : '3d';
     this._mobileSubsheet = null;
     if (this.rootEl) {
       delete this.rootEl.dataset.mobileSubsheet;
@@ -8962,6 +9252,8 @@ export class ClearNCStudioElement extends HTMLElement {
 
   _onMobileFileOpened(fileName) {
     const label = fileName || 'program.cnc';
+    this._mobileGcodeTraceExplicit = false;
+    this._mobileExampleBarDismissed = false;
     this._setMobileTab('3d');
     this._showToast(`Opened ${label}`, {
       actionLabel: 'Code',
@@ -8969,24 +9261,260 @@ export class ClearNCStudioElement extends HTMLElement {
     });
   }
 
-  _applyMobileCodeLock() {
-    if (!this.editor) return;
-    const locked = this._mode === 'view' || (this._uiMode === 'mobile' && this._mobileCodeLocked);
-    this.editor.setMode(locked ? 'view' : 'edit');
-    if (this.mCodeLockBtnEl) {
-      const isScrollLock = this._mobileCodeLocked || this._mode === 'view';
-      this.mCodeLockBtnEl.classList.toggle('is-locked', isScrollLock);
-      this.mCodeLockBtnEl.setAttribute('aria-pressed', isScrollLock ? 'true' : 'false');
-      const iconEl = this.mCodeLockBtnEl.querySelector('.m-lock-icon');
-      if (iconEl) {
-        iconEl.innerHTML = isScrollLock
-          ? '<svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor"><path d="M11 7V5a3 3 0 0 0-6 0v2H4a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1V8a1 1 0 0 0-1-1h-1zm-4.5-2a1.5 1.5 0 0 1 3 0v2h-3V5z"/></svg>'
-          : '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M11.5 2.5l2 2L5.5 12.5 3 13l.5-2.5 8-8z"/></svg>';
+  /* ===== MOBILE SLIDE-OUT SIDEBAR DRAWER & NESTED TEAM LAYER ===== */
+
+  _setMobileDrawerOpen(open, { teamLayer = false } = {}) {
+    const next = Boolean(open) && this._uiMode === 'mobile';
+    this._mobileDrawerOpen = next;
+    if (!next) {
+      this._mobileDrawerTeamOpen = false;
+    } else if (teamLayer) {
+      this._mobileDrawerTeamOpen = true;
+    }
+    this.mSidebarBackdropEl?.classList.toggle('is-open', next);
+    this.mSidebarDrawerEl?.classList.toggle('is-open', next);
+    this.mDrawerTrackEl?.classList.toggle('is-team-open', this._mobileDrawerTeamOpen);
+    if (next) {
+      this._closeMobileJobSheet();
+      this._setMobileCodeMoreOpen(false);
+      try {
+        window.dispatchEvent(new CustomEvent('clearnc-close-viz-sheets'));
+      } catch (_e) { /* ignore */ }
+      this._syncMobileInstallRow();
+      this._syncMobileChrome();
+    }
+  }
+
+  _setMobileDrawerTeamOpen(open) {
+    this._mobileDrawerTeamOpen = Boolean(open);
+    this.mDrawerTrackEl?.classList.toggle('is-team-open', this._mobileDrawerTeamOpen);
+  }
+
+  _syncMobileInstallRow() {
+    if (!this.mInstallAppBtnEl) return;
+    const pwa = window.clearncPwa;
+    let show = false;
+    try {
+      if (pwa && typeof pwa.canShowInstall === 'function' && typeof pwa.isStandalone === 'function') {
+        show = !pwa.isStandalone() && Boolean(pwa.canShowInstall());
       }
-      if (this.mCodeLockLabelEl) {
-        this.mCodeLockLabelEl.textContent = isScrollLock ? 'Scroll' : 'Edit';
+    } catch (_e) {
+      show = false;
+    }
+    this.mInstallAppBtnEl.hidden = !show;
+  }
+
+  /* ===== SHEET B: JOB, MULTI-STAGE, M01 & RECOVERY ===== */
+
+  _openMobileJobSheet() {
+    if (this._uiMode !== 'mobile') return;
+    this._setMobileDrawerOpen(false);
+    this._closeMobileActionSheet();
+    this._setMobileCodeMoreOpen(false);
+    try {
+      window.dispatchEvent(new CustomEvent('clearnc-close-viz-sheets'));
+    } catch (_e) { /* ignore */ }
+    this._mobileJobSheetOpen = true;
+    this._syncMobileJobSheet();
+    this.mJobBackdropEl?.classList.add('is-open');
+    this.mJobSheetEl?.classList.add('is-open');
+  }
+
+  _closeMobileJobSheet() {
+    if (!this._mobileJobSheetOpen) return;
+    this._mobileJobSheetOpen = false;
+    this.mJobBackdropEl?.classList.remove('is-open');
+    this.mJobSheetEl?.classList.remove('is-open');
+  }
+
+  _getActiveRecoveryCount() {
+    let count = 0;
+    for (const nm of this._stageNames || []) {
+      const ov = this._stageRecoveryOverrides?.get?.(nm);
+      if (
+        ov &&
+        (ov.skip_facing ||
+          ov.skip_all_ops ||
+          Number.isFinite(ov.already_at_z_mm) ||
+          Number.isFinite(ov.from_z_mm))
+      ) {
+        count++;
       }
     }
+    return count;
+  }
+
+  _syncMobileJobSheet() {
+    const m01 = Boolean(this._optionalStopOnToolChange);
+    const hasStages = Array.isArray(this._stageNames) && this._stageNames.length >= 2;
+    const stageFilter = hasStages ? (this._stageExportFilter || 'all') : 'all';
+    const recCount = hasStages ? this._getActiveRecoveryCount() : 0;
+
+    // 1. M01 switch state
+    if (this.mJobM01SwitchEl) {
+      this.mJobM01SwitchEl.classList.toggle('is-on', m01);
+      this.mJobM01SwitchEl.setAttribute('aria-checked', m01 ? 'true' : 'false');
+    }
+
+    // 2. Multi-stage export filter select
+    if (this.mJobStageSectionEl && this.mJobStageSelectEl) {
+      this.mJobStageSectionEl.hidden = !hasStages;
+      if (hasStages) {
+        const options = [{ val: 'all', label: `All Stages (${this._stageNames.length})` }];
+        for (const nm of this._stageNames) {
+          options.push({ val: `only:${nm}`, label: `Only Stage ${nm}` });
+        }
+        for (let i = 1; i < this._stageNames.length; i++) {
+          options.push({ val: `resume:${this._stageNames[i]}`, label: `Resume From ${this._stageNames[i]}+` });
+        }
+        const key = options.map((o) => o.val).join('|');
+        if (this.mJobStageSelectEl.dataset.optsKey !== key) {
+          this.mJobStageSelectEl.innerHTML = options
+            .map((o) => `<option value="${escapeHtml(o.val)}">${escapeHtml(o.label)}</option>`)
+            .join('');
+          this.mJobStageSelectEl.dataset.optsKey = key;
+        }
+        this.mJobStageSelectEl.value = stageFilter;
+      }
+    }
+
+    // 3. Per-stage Recovery Override cards
+    if (this.mJobRecoverySectionEl && this.mJobRecoveryListEl) {
+      this.mJobRecoverySectionEl.hidden = !hasStages;
+      if (hasStages) {
+        this.mJobRecoveryListEl.innerHTML = this._stageNames
+          .map((nm) => {
+            const ov = this._stageRecoveryOverrides.get(nm) || {};
+            const esc = escapeHtml(nm);
+            const atZVal = Number.isFinite(ov.already_at_z_mm) ? String(ov.already_at_z_mm) : '';
+            const topZVal = Number.isFinite(ov.from_z_mm) ? String(ov.from_z_mm) : '';
+            return `
+              <div class="m-rec-card" data-m-stage-name="${esc}">
+                <div class="m-rec-top">
+                  <span class="m-rec-title">Stage ${esc}</span>
+                  <div class="m-rec-chips">
+                    <button type="button" class="m-rec-chip${ov.skip_facing ? ' active' : ''}" data-m-rec-toggle="skip_facing" aria-pressed="${ov.skip_facing ? 'true' : 'false'}">Skip Face</button>
+                    <button type="button" class="m-rec-chip${ov.skip_all_ops ? ' active' : ''}" data-m-rec-toggle="skip_all_ops" aria-pressed="${ov.skip_all_ops ? 'true' : 'false'}">Skip All</button>
+                  </div>
+                </div>
+                <div class="m-rec-inputs">
+                  <label class="m-rec-field">
+                    <span>At Z</span>
+                    <input type="number" step="0.1" inputmode="decimal" placeholder="auto" data-m-rec-num="already_at_z_mm" value="${escapeHtml(atZVal)}" />
+                  </label>
+                  <label class="m-rec-field">
+                    <span>Top Z</span>
+                    <input type="number" step="0.1" inputmode="decimal" placeholder="auto" data-m-rec-num="from_z_mm" value="${escapeHtml(topZVal)}" />
+                  </label>
+                </div>
+              </div>
+            `;
+          })
+          .join('');
+      }
+    }
+
+    // 4. Sync Job badges on G-Code strip & Sidebar Drawer
+    const tags = [];
+    if (m01) tags.push('M01');
+    if (stageFilter !== 'all') tags.push('Stg');
+    if (recCount > 0) tags.push(`R${recCount}`);
+    const badgeText = tags.join('·');
+
+    if (this.mGcodeJobBadgeEl) {
+      this.mGcodeJobBadgeEl.textContent = badgeText;
+      this.mGcodeJobBadgeEl.classList.toggle('visible', tags.length > 0);
+    }
+    if (this.mGcodeJobBtnEl) {
+      this.mGcodeJobBtnEl.classList.toggle('has-active', tags.length > 0);
+    }
+    if (this.mDrawerJobMetaEl) {
+      this.mDrawerJobMetaEl.textContent =
+        tags.length > 0 ? tags.join(' · ') : hasStages ? `All (${this._stageNames.length})` : 'Default';
+    }
+
+    // Notify 3D visualizer (mobile-3d-sheets-dev) so its Job thumb pill reflects active state
+    try {
+      const detail = {
+        badge: badgeText,
+        text: badgeText,
+        badgeText,
+        m01,
+        stageFilter,
+        recoveryCount: recCount,
+        hasActiveOverrides: tags.length > 0,
+      };
+      window.dispatchEvent(new CustomEvent('clearnc-job-badge-update', { detail }));
+      window.dispatchEvent(new CustomEvent('clearnc-job-state-change', { detail }));
+    } catch (_e) { /* ignore */ }
+  }
+
+  /* ===== MOBILE FULL-SCREEN CODE MODE & KEYBOARD ACCESSORY ===== */
+
+  _setMobileCodeMoreOpen(open) {
+    this._mobileCodeMoreOpen = Boolean(open);
+    this.mCodeMoreMenuEl?.classList.toggle('is-open', this._mobileCodeMoreOpen);
+    const btn = this.mCodeFabPillEl?.querySelector('[data-m-action="code-more-toggle"]');
+    if (btn) btn.setAttribute('aria-expanded', this._mobileCodeMoreOpen ? 'true' : 'false');
+  }
+
+  _setMobileCodeEditMode(editing) {
+    if (this._mode === 'view') {
+      this._showToast('Read-only viewer mode');
+      return;
+    }
+    const wantEdit = Boolean(editing);
+    this._mobileCodeLocked = !wantEdit;
+    this._setMobileCodeMoreOpen(false);
+    this._applyMobileCodeLock();
+    if (wantEdit) {
+      requestAnimationFrame(() => {
+        const ta = this.editor?.textareaEl;
+        if (ta) {
+          ta.focus();
+          this._syncMobileKeyboardAccessoryOffset();
+        }
+      });
+    } else {
+      this.editor?.textareaEl?.blur?.();
+      this._syncMobileKeyboardAccessoryOffset();
+      this.compileNow();
+    }
+  }
+
+  _syncMobileKeyboardAccessoryOffset() {
+    if (!this.mKbAccessoryEl) return;
+    if (this._uiMode !== 'mobile' || this._mobileCodeLocked || this._mobileTab !== 'code') {
+      this.mKbAccessoryEl.style.transform = '';
+      return;
+    }
+    const vv = window.visualViewport;
+    if (!vv) {
+      this.mKbAccessoryEl.style.transform = '';
+      return;
+    }
+    const keyboardHeight = Math.max(0, window.innerHeight - (vv.height + vv.offsetTop));
+    this.mKbAccessoryEl.style.transform = keyboardHeight > 20 ? `translateY(${-Math.round(keyboardHeight)}px)` : '';
+  }
+
+  _applyMobileCodeLock() {
+    if (!this.editor || !this.rootEl) return;
+    if (this._uiMode !== 'mobile') {
+      delete this.rootEl.dataset.mobileCodeMode;
+      delete this.rootEl.dataset.mobileCodeWrap;
+      return;
+    }
+    const locked = this._mode === 'view' || Boolean(this._mobileCodeLocked);
+    this.rootEl.dataset.mobileCodeMode = locked ? 'locked' : 'edit';
+    this.rootEl.dataset.mobileCodeWrap = this._mobileCodeWrap ? 'on' : 'off';
+    if (this.editor.textareaEl) {
+      this.editor.textareaEl.setAttribute('wrap', this._mobileCodeWrap ? 'soft' : 'off');
+    }
+    if (this.mCodeWrapStateEl) {
+      this.mCodeWrapStateEl.textContent = this._mobileCodeWrap ? 'ON' : 'OFF';
+    }
+    this.editor.setMode(locked ? 'view' : 'edit');
+    this._syncMobileKeyboardAccessoryOffset();
   }
 
   _insertMobileQuickSymbol(symbolText) {
@@ -9016,8 +9544,96 @@ export class ClearNCStudioElement extends HTMLElement {
     }
   }
 
+  /* ===== MOBILE CONTEXT ACTION SHEET (FILES ... & + NEW) ===== */
+
+  _openMobileActionSheet(title, items, context) {
+    if (!this.mActionSheetEl || !this.mActionSheetListEl) return;
+    this._mobileFileActionSheet = context || { kind: 'custom' };
+    if (this.mActionSheetTitleEl) this.mActionSheetTitleEl.textContent = title || 'Actions';
+    this.mActionSheetListEl.innerHTML = items
+      .map(
+        (it) => `
+          <button type="button" class="m-action-sheet-item${it.danger ? ' is-danger' : ''}" data-m-sheet-act="${escapeHtml(it.id)}">
+            ${it.flavor ? `<span class="ws-flavor-dot" data-flavor="${escapeHtml(it.flavor)}"></span>` : ''}
+            <span>${escapeHtml(it.label)}</span>
+          </button>
+        `
+      )
+      .join('');
+    this.mActionSheetBackdropEl?.classList.add('is-open');
+    this.mActionSheetEl.classList.add('is-open');
+  }
+
+  _closeMobileActionSheet() {
+    this._mobileFileActionSheet = null;
+    this.mActionSheetBackdropEl?.classList.remove('is-open');
+    this.mActionSheetEl?.classList.remove('is-open');
+  }
+
+  _openMobileNewProgramSheet() {
+    this._openMobileActionSheet(
+      'New ClearNC Program',
+      [
+        { id: 'new:mill_3axis', label: '3-Axis Mill (.cnc)', flavor: 'mill_3axis' },
+        { id: 'new:mill_5axis', label: '5-Axis Mill (.cnc)', flavor: 'mill_5axis' },
+        { id: 'new:lathe', label: 'CNC Lathe (.cnc)', flavor: 'lathe' },
+        { id: 'new:mill_turn', label: 'Mill-Turn (.cnc)', flavor: 'mill_turn' },
+      ],
+      { kind: 'new-program' }
+    );
+  }
+
+  _openMobileFileActions(btn) {
+    const kind = btn.dataset.mFileMore;
+    const name = btn.dataset.fileName || 'Program';
+    if (kind === 'local') {
+      const id = btn.dataset.fileId;
+      this._openMobileActionSheet(
+        name,
+        [
+          { id: 'local:code', label: 'Open in Part Code' },
+          { id: 'local:rename', label: 'Rename' },
+          { id: 'local:duplicate', label: 'Duplicate Copy' },
+          { id: 'local:download', label: 'Download .cnc' },
+          { id: 'local:delete', label: 'Delete Program', danger: true },
+        ],
+        { kind: 'local', id, name }
+      );
+    } else if (kind === 'team') {
+      const id = btn.dataset.fileId;
+      const scope = btn.dataset.scope || 'personal';
+      const moveLabel = scope === 'personal' ? 'Move to Shared Team' : 'Move to My Personal';
+      const copyLabel = scope === 'personal' ? 'Copy to Shared Team' : 'Copy to My Personal';
+      this._openMobileActionSheet(
+        name,
+        [
+          { id: 'team:code', label: 'Open in Part Code' },
+          { id: 'team:history', label: 'Version History' },
+          { id: 'team:move', label: moveLabel },
+          { id: 'team:copy', label: copyLabel },
+          { id: 'team:rename', label: 'Rename / Folder' },
+          { id: 'team:download', label: 'Download .cnc' },
+          { id: 'team:delete', label: 'Delete Program', danger: true },
+        ],
+        { kind: 'team', id, scope, name }
+      );
+    } else if (kind === 'example') {
+      const exampleId = btn.dataset.exampleId;
+      const items = [{ id: 'example:code', label: 'Open in Part Code' }];
+      if (this._teamMode) {
+        items.push({ id: 'example:fork-personal', label: 'Save Copy to My Personal' });
+        items.push({ id: 'example:fork-shared', label: 'Save Copy to Shared Team' });
+      } else {
+        items.push({ id: 'example:fork', label: 'Fork to My Programs' });
+      }
+      this._openMobileActionSheet(name, items, { kind: 'example', exampleId, name });
+    }
+  }
+
   _syncMobileResolutionToggle() {
-    const activeRes = this._resolution === 'ultra' ? 'high' : (this._resolution || 'standard');
+    const activeRes = ['standard', 'high', 'ultra'].includes(this._resolution)
+      ? this._resolution
+      : 'standard';
     this.shadowRoot.querySelectorAll('[data-m-res]').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.mRes === activeRes);
     });
@@ -9026,122 +9642,88 @@ export class ClearNCStudioElement extends HTMLElement {
   _bindMobileShellEvents() {
     const sr = this.shadowRoot;
 
-    // 5-tab bottom navigation
-    this.mTabbarEl?.addEventListener('click', (e) => {
-      const btn = e.target.closest('[data-m-tab]');
-      if (!btn) return;
-      this._setMobileTab(btn.dataset.mTab);
-    });
-
-    // Top bar actions
-    this.mTopbarEl?.addEventListener('click', async (e) => {
+    // 1. Slim Top Bar actions & [ 3D | Code | NC ] switcher
+    this.mTopbarEl?.addEventListener('click', (e) => {
+      const modeBtn = e.target.closest('[data-m-mode]');
+      if (modeBtn) {
+        this._setMobileTab(modeBtn.dataset.mMode);
+        return;
+      }
       const actEl = e.target.closest('[data-m-action]');
       if (!actEl) return;
       const act = actEl.dataset.mAction;
-      if (act === 'open-files') {
+      if (act === 'open-drawer') {
+        this._setMobileDrawerOpen(true);
+      } else if (act === 'open-files') {
         this._setMobileTab('files');
       } else if (act === 'open-diagnostics') {
         this._openMobileSubsheet('diagnostics');
-      } else if (act === 'open-account') {
-        if (this._teamMode && this._teamUser) {
-          this._setMobileTab('more');
-          this.mMoreCloudSlotEl?.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
-        } else if (this._cloudMultiTenant) {
-          this._showMultiTenantAuthModal({ tab: this._pendingInvite?.valid ? 'signup' : 'login' });
-        }
-      } else if (act === 'compile') {
-        if (this._teamMode && this._activeTeamFile && this._teamDirty && !this._teamConflict) {
-          await this._saveActiveTeamFile({ explicit: true });
-        }
-        this.compileNow();
       }
     });
 
-    // Mobile code toolbar & quick-symbol strip
-    this.mCodeBarEl?.addEventListener('mousedown', (e) => {
-      if (e.target.closest('.m-sym-btn')) {
-        e.preventDefault(); // preserve editor focus & soft keyboard
+    // 2. Left-edge swipe-to-open & swipe-left-to-close gestures for Sidebar Drawer
+    let edgeTouchStart = null;
+    this.rootEl?.addEventListener(
+      'touchstart',
+      (e) => {
+        if (this._uiMode !== 'mobile' || e.touches.length !== 1) return;
+        const t = e.touches[0];
+        if (!this._mobileDrawerOpen && t.clientX <= 22) {
+          edgeTouchStart = { x: t.clientX, y: t.clientY, mode: 'open' };
+        } else if (this._mobileDrawerOpen) {
+          edgeTouchStart = { x: t.clientX, y: t.clientY, mode: 'close' };
+        } else {
+          edgeTouchStart = null;
+        }
+      },
+      { passive: true }
+    );
+    this.rootEl?.addEventListener(
+      'touchend',
+      (e) => {
+        if (!edgeTouchStart || e.changedTouches.length === 0) return;
+        const t = e.changedTouches[0];
+        const dx = t.clientX - edgeTouchStart.x;
+        const dy = Math.abs(t.clientY - edgeTouchStart.y);
+        if (dy < 64) {
+          if (edgeTouchStart.mode === 'open' && dx > 52) {
+            this._setMobileDrawerOpen(true);
+          } else if (edgeTouchStart.mode === 'close' && dx < -52) {
+            this._setMobileDrawerOpen(false);
+          }
+        }
+        edgeTouchStart = null;
+      },
+      { passive: true }
+    );
+
+    // 3. Slide-Out Sidebar Drawer & Nested Workspace/Team Layer
+    this.mSidebarBackdropEl?.addEventListener('click', () => {
+      this._setMobileDrawerOpen(false);
+    });
+    this.mSidebarDrawerEl?.addEventListener('change', async (e) => {
+      const sel = e.target.closest('[data-m-team-select]');
+      if (sel && sel.value) {
+        await this._switchActiveTeam(sel.value);
+        this._syncMobileChrome();
       }
     });
-    this.mCodeBarEl?.addEventListener('click', async (e) => {
-      const symBtn = e.target.closest('[data-m-symbol]');
-      if (symBtn) {
-        this._insertMobileQuickSymbol(symBtn.dataset.mSymbol);
+    this.mSidebarDrawerEl?.addEventListener('click', async (e) => {
+      const installBtn = e.target.closest('[data-m-install-app]');
+      if (installBtn) {
+        this._setMobileDrawerOpen(false);
+        await window.clearncPwa?.promptInstall?.();
+        this._syncMobileInstallRow();
         return;
       }
-      const actBtn = e.target.closest('[data-m-action]');
-      if (!actBtn) return;
-      const act = actBtn.dataset.mAction;
-      if (act === 'code-lock') {
-        this._mobileCodeLocked = !this._mobileCodeLocked;
-        this._applyMobileCodeLock();
-        this._showToast(this._mobileCodeLocked ? 'Scroll lock enabled (read-only)' : 'Edit mode active');
-      } else if (act === 'code-undo') {
-        this.editor?.undo?.();
-      } else if (act === 'code-redo') {
-        this.editor?.redo?.();
-      } else if (act === 'code-find') {
-        this.editor?.openFind?.();
-      } else if (act === 'code-compile') {
-        this.compileNow();
-      } else if (act === 'code-history' && this._teamMode && this._activeTeamFile) {
-        await this._openVersionHistoryModal(this._activeTeamFile.scope, this._activeTeamFile.id);
+      const navBtn = e.target.closest('[data-m-nav]');
+      if (navBtn) {
+        this._setMobileTab(navBtn.dataset.mNav);
+        return;
       }
-    });
-
-    // Subsheet bar
-    this.mSubsheetBarEl?.addEventListener('click', (e) => {
-      const actBtn = e.target.closest('[data-m-action]');
-      if (!actBtn) return;
-      const act = actBtn.dataset.mAction;
-      if (act === 'close-subsheet') {
-        this._closeMobileSubsheet();
-      } else if (act === 'open-cert-modal') {
-        this._openCertificationModal();
-      }
-    });
-
-    // Mobile G-code header
-    this.mGcodeHeaderEl?.addEventListener('click', async (e) => {
-      const actBtn = e.target.closest('[data-m-action]');
-      if (!actBtn) return;
-      const act = actBtn.dataset.mAction;
-      if (act === 'open-machine-picker') {
-        e.stopPropagation();
-        this._setMachinePickerOpen(true);
-      } else if (act === 'copy-gcode') {
-        const nc = this._getActiveGcodeString();
-        if (!nc) {
-          this._showToast('No compiled G-code available yet', { kind: 'warn' });
-          return;
-        }
-        await this._copyTextToClipboard(nc, 'Copied G-code to clipboard');
-      } else if (act === 'download-gcode') {
-        this._handleDownloadGcode();
-      } else if (act === 'open-cert-modal') {
-        this._openCertificationModal();
-      }
-    });
-
-    // Mobile Engineering Hub (More tab)
-    this.mMorePanelEl?.addEventListener('click', async (e) => {
       const sheetBtn = e.target.closest('[data-m-open-sheet]');
       if (sheetBtn) {
         this._openMobileSubsheet(sheetBtn.dataset.mOpenSheet);
-        return;
-      }
-      const resBtn = e.target.closest('[data-m-res]');
-      if (resBtn) {
-        const res = resBtn.dataset.mRes;
-        if (['fast', 'standard', 'high'].includes(res)) {
-          this._userPickedResolution = true;
-          this._resolution = res;
-          this._preserveVizPosOnNextFlush = true;
-          this.visualizer?.setResolution?.(res === 'fast' ? 'standard' : res);
-          this._syncMobileResolutionToggle();
-          this.compileNow();
-          this._showToast(`Simulation quality: ${res.charAt(0).toUpperCase() + res.slice(1)}`);
-        }
         return;
       }
       const themeBtn = e.target.closest('[data-m-theme]');
@@ -9154,47 +9736,439 @@ export class ClearNCStudioElement extends HTMLElement {
       const actBtn = e.target.closest('[data-m-action]');
       if (!actBtn) return;
       const act = actBtn.dataset.mAction;
-      if (act === 'open-machine-picker') {
-        e.stopPropagation();
-        this._setMachinePickerOpen(true);
-      } else if (act === 'open-tools-setup') {
-        this._openToolsAndSetupModal('crib');
+      if (act === 'close-drawer') {
+        this._setMobileDrawerOpen(false);
+      } else if (act === 'open-drawer-team') {
+        this._setMobileDrawerTeamOpen(true);
+      } else if (act === 'close-drawer-team') {
+        this._setMobileDrawerTeamOpen(false);
+      } else if (act === 'compile') {
+        this._setMobileDrawerOpen(false);
+        if (this._teamMode && this._activeTeamFile && this._teamDirty && !this._teamConflict) {
+          await this._saveActiveTeamFile({ explicit: true });
+        }
+        this.compileNow();
       } else if (act === 'download-cnc') {
+        this._setMobileDrawerOpen(false);
         const activeFile = this._getActiveWorkspaceFile();
         const filename = activeFile
           ? activeFile.name
           : `${(this.programCtx.programName || this._activeExampleId || 'program').replace(/[^A-Za-z0-9_-]/g, '_')}.cnc`;
         downloadTextFile(filename, this.source);
-      } else if (act === 'import-cnc') {
-        this.importCncInputEl.value = '';
-        this.importCncInputEl.click();
-      } else if (act === 'import-step') {
-        this.importStepInputEl.value = '';
-        this.importStepInputEl.click();
-      } else if (act === 'switch-to-desktop') {
-        this.setUiModeOverride('desktop');
+      } else if (act === 'open-machine-picker') {
+        e.stopPropagation();
+        this._setMobileDrawerOpen(false);
+        this._setMachinePickerOpen(true);
+      } else if (act === 'open-tools-setup') {
+        this._setMobileDrawerOpen(false);
+        this._openToolsAndSetupModal('crib');
+      } else if (act === 'open-job-sheet') {
+        this._openMobileJobSheet();
       } else if (act === 'open-review') {
+        this._setMobileDrawerOpen(false);
         this._openReviewModal();
+      } else if (act === 'backup-json') {
+        this._setMobileDrawerOpen(false);
+        const json = this.workspace.exportWorkspaceJson();
+        const stamp = new Date().toISOString().slice(0, 10);
+        downloadTextFile(`clearnc-workspace-${stamp}.json`, json, 'application/json;charset=utf-8');
+        this._showToast(`Exported workspace backup (${this.workspace.listFiles().length} programs)`);
+      } else if (act === 'restore-json') {
+        this._setMobileDrawerOpen(false);
+        this.restoreJsonInputEl.value = '';
+        this.restoreJsonInputEl.click();
+      } else if (act === 'switch-to-desktop') {
+        this._setMobileDrawerOpen(false);
+        this.setUiModeOverride('desktop');
       } else if (act === 'm-cloud-auth') {
+        this._setMobileDrawerOpen(false);
         this._showMultiTenantAuthModal({ tab: this._pendingInvite?.valid ? 'signup' : 'login' });
+      } else if (act === 'm-cloud-create-team') {
+        this._setMobileDrawerOpen(false);
+        this._openCreateTeamModal();
       } else if (act === 'm-cloud-teams') {
+        this._setMobileDrawerOpen(false);
         if (this.teamClient?.activeTeamId) {
           await this._openTeamMembersModal();
         } else {
           this._openCreateTeamModal();
         }
       } else if (act === 'm-cloud-history') {
+        this._setMobileDrawerOpen(false);
         if (this._teamMode && this._activeTeamFile) {
           await this._openVersionHistoryModal(this._activeTeamFile.scope, this._activeTeamFile.id);
         } else {
           this._showToast('Open a cloud file to inspect Version History');
         }
       } else if (act === 'm-cloud-signout') {
+        this._setMobileDrawerOpen(false);
         await this._handleTeamSignOut();
       }
     });
 
-    // Machine Picker mobile sheet backdrop & close button
+    // 4. Mobile Full-Screen Code: Floating Pill, More Menu, Keyboard Accessory & Double-Tap Edit
+    this.exampleEditBarEl?.addEventListener('click', (e) => {
+      if (e.target.closest('[data-m-action="dismiss-example-bar"]')) {
+        e.stopPropagation();
+        this._mobileExampleBarDismissed = true;
+        this._syncExampleEditBar();
+      }
+    });
+
+    // Double-tap on code in Scroll Lock mode enters Edit mode
+    let lastCodeTapTs = 0;
+    this.editorMountEl?.addEventListener('touchend', (e) => {
+      if (this._uiMode !== 'mobile' || this._mobileTab !== 'code' || !this._mobileCodeLocked) return;
+      if (e.target.closest('.editor-statusbar, .editor-ide-bar')) return;
+      const now = Date.now();
+      if (now - lastCodeTapTs < 320) {
+        lastCodeTapTs = 0;
+        this._setMobileCodeEditMode(true);
+      } else {
+        lastCodeTapTs = now;
+      }
+    });
+
+    this.mCodeFabPillEl?.addEventListener('click', (e) => {
+      const actBtn = e.target.closest('[data-m-action]');
+      if (!actBtn) return;
+      e.stopPropagation();
+      const act = actBtn.dataset.mAction;
+      if (act === 'code-enter-edit') {
+        this._setMobileCodeEditMode(true);
+      } else if (act === 'code-find') {
+        this._setMobileCodeMoreOpen(false);
+        this.editor?.openFind?.();
+      } else if (act === 'code-more-toggle') {
+        this._setMobileCodeMoreOpen(!this._mobileCodeMoreOpen);
+      }
+    });
+
+    this.mCodeMoreMenuEl?.addEventListener('click', async (e) => {
+      const actBtn = e.target.closest('[data-m-action]');
+      if (!actBtn) return;
+      e.stopPropagation();
+      const act = actBtn.dataset.mAction;
+      this._setMobileCodeMoreOpen(false);
+      if (act === 'code-format') {
+        if (this.editor?.formatDocument?.()) {
+          this._showToast('Formatted ClearNC code');
+          this.compileNow();
+        } else {
+          this._showToast('Code is already formatted');
+        }
+      } else if (act === 'code-wrap') {
+        this._mobileCodeWrap = !this._mobileCodeWrap;
+        this._applyMobileCodeLock();
+        this._showToast(this._mobileCodeWrap ? 'Wrap Lines: ON' : 'Wrap Lines: OFF');
+      } else if (act === 'code-goto') {
+        this.editor?.openGoToLine?.();
+      } else if (act === 'code-save-dup') {
+        if (this._teamMode && this._activeTeamFile) {
+          await this._saveActiveTeamFile({ explicit: true });
+        } else if (this.workspace?.getActiveTabId?.()) {
+          const dup = await this.workspace.duplicateFile(this.workspace.getActiveTabId());
+          if (dup) {
+            await this._activateWorkspaceFile(dup.id);
+            this._showToast(`Saved duplicate ${dup.name}`);
+          }
+        } else if (this._activeExampleId) {
+          if (this._teamMode) await this._forkCurrentExampleToTeam('personal');
+          else await this._forkCurrentExample();
+        }
+      } else if (act === 'code-copy-all') {
+        await this._copyTextToClipboard(this.source || '', 'Copied ClearNC code');
+      } else if (act === 'code-history' && this._teamMode && this._activeTeamFile) {
+        await this._openVersionHistoryModal(this._activeTeamFile.scope, this._activeTeamFile.id);
+      } else if (act === 'download-cnc') {
+        const activeFile = this._getActiveWorkspaceFile();
+        const filename = activeFile
+          ? activeFile.name
+          : `${(this.programCtx.programName || this._activeExampleId || 'program').replace(/[^A-Za-z0-9_-]/g, '_')}.cnc`;
+        downloadTextFile(filename, this.source);
+      }
+    });
+
+    // Close code more menu when tapping elsewhere in pane-left
+    this.paneLeftEl?.addEventListener('click', (e) => {
+      if (
+        this._mobileCodeMoreOpen &&
+        !e.target.closest('[data-el="m-code-more-menu"]') &&
+        !e.target.closest('[data-el="m-code-fab-pill"]')
+      ) {
+        this._setMobileCodeMoreOpen(false);
+      }
+    });
+
+    // Keyboard Accessory Bar (preserve editor focus on button press!)
+    this.mKbAccessoryEl?.addEventListener('mousedown', (e) => {
+      if (e.target.closest('.m-kb-btn') && !e.target.closest('[data-m-action="code-exit-edit"]')) {
+        e.preventDefault();
+      }
+    });
+    this.mKbAccessoryEl?.addEventListener('click', (e) => {
+      const symBtn = e.target.closest('[data-m-symbol]');
+      if (symBtn) {
+        this._insertMobileQuickSymbol(symBtn.dataset.mSymbol);
+        return;
+      }
+      const actBtn = e.target.closest('[data-m-action]');
+      if (!actBtn) return;
+      const act = actBtn.dataset.mAction;
+      if (act === 'code-exit-edit') {
+        this._setMobileCodeEditMode(false);
+      } else if (act === 'code-undo') {
+        this.editor?.undo?.();
+      } else if (act === 'code-redo') {
+        this.editor?.redo?.();
+      } else if (act === 'code-format') {
+        if (this.editor?.formatDocument?.()) {
+          this._showToast('Formatted ClearNC code');
+        }
+      } else if (act === 'code-insert-op') {
+        if (this.editor?.textareaEl) {
+          this.editor.textareaEl.focus();
+          this.editor._openOperationAutocomplete?.(true);
+        }
+      }
+    });
+
+    // 5. Subsheet bar
+    this.mSubsheetBarEl?.addEventListener('click', (e) => {
+      const actBtn = e.target.closest('[data-m-action]');
+      if (!actBtn) return;
+      const act = actBtn.dataset.mAction;
+      if (act === 'close-subsheet') {
+        this._closeMobileSubsheet();
+      } else if (act === 'open-cert-modal') {
+        this._openCertificationModal();
+      }
+    });
+
+    // 6. Compact Mobile G-Code strip & floating Cert pill
+    this.mGcodeStripEl?.addEventListener('click', async (e) => {
+      const actBtn = e.target.closest('[data-m-action]');
+      if (!actBtn) return;
+      const act = actBtn.dataset.mAction;
+      if (act === 'open-machine-picker') {
+        e.stopPropagation();
+        this._setMachinePickerOpen(true);
+      } else if (act === 'open-job-sheet') {
+        this._openMobileJobSheet();
+      } else if (act === 'copy-gcode') {
+        const nc = this._getActiveGcodeString();
+        if (!nc) {
+          this._showToast('No compiled G-code available yet', { kind: 'warn' });
+          return;
+        }
+        await this._copyTextToClipboard(nc, 'Copied G-code to clipboard');
+      } else if (act === 'download-gcode') {
+        this._handleDownloadGcode();
+      }
+    });
+    this.mGcodeCertCardEl?.addEventListener('click', () => {
+      this._openCertificationModal();
+    });
+
+    // 7. Sheet B (Job, Multi-Stage, M01 & Recovery) events
+    this.mJobBackdropEl?.addEventListener('click', () => {
+      this._closeMobileJobSheet();
+    });
+    this.mJobStageSelectEl?.addEventListener('change', () => {
+      const val = this.mJobStageSelectEl.value || 'all';
+      this._stageExportFilter = val;
+      if (this.stageExportSelectEl) this.stageExportSelectEl.value = val;
+      this._syncMobileJobSheet();
+      this.compileNow();
+    });
+    this.mJobRecoveryListEl?.addEventListener('click', (e) => {
+      const chip = e.target.closest('[data-m-rec-toggle]');
+      if (!chip) return;
+      const card = chip.closest('[data-m-stage-name]');
+      const stageName = card?.dataset?.mStageName;
+      const field = chip.dataset.mRecToggle;
+      if (!stageName || !field) return;
+      const cur = { ...(this._stageRecoveryOverrides.get(stageName) || {}) };
+      cur[field] = !Boolean(cur[field]);
+      this._stageRecoveryOverrides.set(stageName, cur);
+      this._syncStageRecoveryUi();
+      this.compileNow();
+    });
+    this.mJobRecoveryListEl?.addEventListener('change', (e) => {
+      const inp = e.target.closest('[data-m-rec-num]');
+      if (!inp) return;
+      const card = inp.closest('[data-m-stage-name]');
+      const stageName = card?.dataset?.mStageName;
+      const field = inp.dataset.mRecNum;
+      if (!stageName || !field) return;
+      const cur = { ...(this._stageRecoveryOverrides.get(stageName) || {}) };
+      const raw = inp.value.trim();
+      cur[field] = raw === '' ? null : Number(raw);
+      if (field === 'already_at_z_mm' && Number.isFinite(cur[field])) {
+        cur.skip_facing = true;
+      }
+      this._stageRecoveryOverrides.set(stageName, cur);
+      this._syncStageRecoveryUi();
+      this.compileNow();
+    });
+    this.mJobSheetEl?.addEventListener('click', (e) => {
+      const resBtn = e.target.closest('[data-m-res]');
+      if (resBtn) {
+        const res = resBtn.dataset.mRes;
+        if (['standard', 'high', 'ultra'].includes(res)) {
+          this._userPickedResolution = true;
+          this._resolution = res;
+          this._preserveVizPosOnNextFlush = true;
+          this.visualizer?.setResolution?.(res);
+          this._syncMobileResolutionToggle();
+          this.compileNow();
+          this._showToast(`Simulation quality: ${res.charAt(0).toUpperCase() + res.slice(1)}`);
+        }
+        return;
+      }
+      const actBtn = e.target.closest('[data-m-action]');
+      if (!actBtn) return;
+      const act = actBtn.dataset.mAction;
+      if (act === 'close-job-sheet') {
+        this._closeMobileJobSheet();
+      } else if (act === 'job-toggle-m01') {
+        this.optionalStopOnToolChange = !this._optionalStopOnToolChange;
+      } else if (act === 'job-reset-recovery') {
+        this._stageRecoveryOverrides.clear();
+        this._syncStageRecoveryUi();
+        this.compileNow();
+        this._showToast('Cleared all recovery overrides');
+      }
+    });
+
+    // 8. Mobile Files Controls: Search, Machine Filter Chips, + New, Collapsible My Programs & File ... menu
+    this.mFilesSearchEl?.addEventListener('input', () => {
+      this._mobileFilesSearch = this.mFilesSearchEl.value || '';
+      this._renderWorkspaceSidebar();
+    });
+    this.mFilesChipsEl?.addEventListener('click', (e) => {
+      const chip = e.target.closest('[data-m-files-filter]');
+      if (!chip) return;
+      this._mobileFilesFilter = chip.dataset.mFilesFilter || 'all';
+      this.mFilesChipsEl.querySelectorAll('[data-m-files-filter]').forEach((b) => {
+        b.classList.toggle('active', b === chip);
+      });
+      this._renderWorkspaceSidebar();
+    });
+    this.wsSidebarEl?.addEventListener(
+      'click',
+      (e) => {
+        if (this._uiMode !== 'mobile') return;
+        const moreBtn = e.target.closest('[data-m-file-more]');
+        if (moreBtn) {
+          e.preventDefault();
+          e.stopPropagation();
+          this._openMobileFileActions(moreBtn);
+          return;
+        }
+        const actBtn = e.target.closest('[data-m-action]');
+        if (!actBtn) return;
+        const act = actBtn.dataset.mAction;
+        if (act === 'files-new') {
+          e.preventDefault();
+          e.stopPropagation();
+          this._openMobileNewProgramSheet();
+        } else if (act === 'toggle-my-progs') {
+          e.preventDefault();
+          e.stopPropagation();
+          this._mobileMyProgsCollapsed = !this._mobileMyProgsCollapsed;
+          this._renderWorkspaceSidebar();
+        }
+      },
+      true
+    );
+
+    // 9. Mobile Context Action Sheet handlers
+    this.mActionSheetBackdropEl?.addEventListener('click', () => {
+      this._closeMobileActionSheet();
+    });
+    this.mActionSheetEl?.addEventListener('click', async (e) => {
+      if (e.target.closest('[data-m-action="close-action-sheet"]')) {
+        this._closeMobileActionSheet();
+        return;
+      }
+      const itemBtn = e.target.closest('[data-m-sheet-act]');
+      if (!itemBtn) return;
+      const act = itemBtn.dataset.mSheetAct;
+      const ctx = this._mobileFileActionSheet;
+      this._closeMobileActionSheet();
+      if (!act || !ctx) return;
+
+      if (act.startsWith('new:')) {
+        const flavor = act.slice(4);
+        if (this._teamMode) {
+          await this._createTeamFile('personal', flavor, '');
+        } else {
+          await this._createNewProgram(flavor);
+        }
+        return;
+      }
+      if (ctx.kind === 'local' && ctx.id) {
+        if (act === 'local:code') {
+          await this._activateWorkspaceFile(ctx.id);
+          this._setMobileTab('code');
+        } else if (act === 'local:rename') {
+          this._renamingFileId = ctx.id;
+          this._renderWorkspaceSidebar();
+          const inp = this.wsMyListEl?.querySelector('.ws-rename-input');
+          if (inp) {
+            inp.focus();
+            const dot = inp.value.lastIndexOf('.');
+            inp.setSelectionRange(0, dot > 0 ? dot : inp.value.length);
+          }
+        } else if (act === 'local:duplicate') {
+          const dup = await this.workspace.duplicateFile(ctx.id);
+          if (dup) {
+            await this._activateWorkspaceFile(dup.id);
+            this._showToast(`Duplicated as ${dup.name}`);
+          }
+        } else if (act === 'local:download') {
+          const f = this.workspace.getFile(ctx.id);
+          if (f) downloadTextFile(f.name, f.source);
+        } else if (act === 'local:delete') {
+          const btn = this.wsMyListEl?.querySelector(`[data-ws-act="delete"][data-file-id="${CSS.escape(ctx.id)}"]`);
+          btn?.click?.();
+        }
+      } else if (ctx.kind === 'team' && ctx.id) {
+        if (act === 'team:code') {
+          await this._activateTeamFile(ctx.scope, ctx.id);
+          this._setMobileTab('code');
+        } else if (act === 'team:history') {
+          await this._openVersionHistoryModal(ctx.scope, ctx.id);
+        } else {
+          const subAct = act.slice(5); // move | copy | rename | download | delete
+          const btn = this.wsTeamSectionsEl?.querySelector(
+            `[data-team-act="${CSS.escape(subAct)}"][data-scope="${CSS.escape(ctx.scope)}"][data-file-id="${CSS.escape(ctx.id)}"]`
+          );
+          btn?.click?.();
+        }
+      } else if (ctx.kind === 'example' && ctx.exampleId) {
+        if (act === 'example:code') {
+          this.loadExample(ctx.exampleId);
+          this._setMobileTab('code');
+        } else if (act === 'example:fork') {
+          const btn = this.wsExListEl?.querySelector(`[data-fork-example="${CSS.escape(ctx.exampleId)}"]`);
+          btn?.click?.();
+        } else if (act === 'example:fork-personal') {
+          const btn = this.wsExListEl?.querySelector(
+            `[data-team-fork-example="${CSS.escape(ctx.exampleId)}"][data-team-fork-scope="personal"]`
+          );
+          btn?.click?.();
+        } else if (act === 'example:fork-shared') {
+          const btn = this.wsExListEl?.querySelector(
+            `[data-team-fork-example="${CSS.escape(ctx.exampleId)}"][data-team-fork-scope="shared"]`
+          );
+          btn?.click?.();
+        }
+      }
+    });
+
+    // 10. Machine Picker mobile sheet backdrop & close button
     this.mMachineBackdropEl?.addEventListener('click', (e) => {
       if (e.target === this.mMachineBackdropEl || e.target.closest('[data-m-action="close-machine-picker"]')) {
         this._setMachinePickerOpen(false);
@@ -9203,12 +10177,12 @@ export class ClearNCStudioElement extends HTMLElement {
       e.stopPropagation();
     });
 
-    // Floating Return to Mobile View pill (shown only in Desktop mode on narrow/touch screens)
+    // 11. Floating Return to Mobile View pill (shown only in Desktop mode on narrow/touch screens)
     this.mReturnPillEl?.addEventListener('click', () => {
       this.setUiModeOverride('mobile');
     });
 
-    // Keep mobile segmented controls synced when desktop buttons are clicked
+    // Keep mobile theme buttons synced initially
     sr.querySelectorAll('[data-m-theme]').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.mTheme === this._theme);
     });
@@ -9223,7 +10197,7 @@ export class ClearNCStudioElement extends HTMLElement {
       this.programCtx.flavor ||
       'mill_3axis';
 
-    // 1. Active filename, flavor dot, dirty indicator, cloud sync dot
+    // 1. Active filename, flavor dot, dirty indicator
     const activeFile = this._getActiveWorkspaceFile();
     let fileName = activeFile?.name || '';
     if (!fileName && this._activeExampleId) {
@@ -9236,38 +10210,36 @@ export class ClearNCStudioElement extends HTMLElement {
 
     if (this.mFilenameEl) this.mFilenameEl.textContent = fileName;
     if (this.mFlavorDotEl) this.mFlavorDotEl.dataset.flavor = flavor;
+    if (this.mDrawerFilenameEl) this.mDrawerFilenameEl.textContent = fileName;
+    if (this.mDrawerFlavorDotEl) this.mDrawerFlavorDotEl.dataset.flavor = flavor;
     const isDirty = this._teamMode ? this._teamDirty : this._exampleDirty;
     if (this.mDirtyDotEl) {
       this.mDirtyDotEl.classList.toggle('visible', Boolean(isDirty));
     }
-    if (this.mSyncDotEl) {
-      if (this._teamMode && this.teamClient) {
-        this.mSyncDotEl.style.display = 'inline-block';
-        this.mSyncDotEl.dataset.state = this.teamClient.wsState || 'disconnected';
-      } else {
-        this.mSyncDotEl.style.display = 'none';
-      }
+
+    // Active machine & short controller label
+    const activeMachine = this._getActiveMachineProfile();
+    const machineLabel = activeMachine?.name || activeMachine?.model || this._getEffectiveController() || 'Mitsubishi M80';
+    const shortMachine =
+      activeMachine?.shortName ||
+      activeMachine?.model ||
+      machineLabel.replace(/^(Mitsubishi|Fanuc|Haas|Siemens|Mazak|Okuma|Heidenhain)\s+/i, '').slice(0, 14) ||
+      'M80';
+    const ext = this._getActiveFileExtension();
+
+    // Active part summary card inside Drawer (Machine + Material/Flavor)
+    const matMatch = (this.source || '').match(/\bmaterial\s*:\s*"([^"]+)"/i);
+    const matLabel = matMatch?.[1] || flavorPillLabel(flavor);
+    if (this.mDrawerPartMetaEl) {
+      this.mDrawerPartMetaEl.textContent = `${machineLabel} · ${matLabel} ▾`;
     }
 
-    // Brand credit ("by Design2Order") in topbar & More hub
+    // Brand credit link inside Nested Workspace & Team layer
     const brandName = this._teamConfig?.brandName || '';
     const brandUrl = this._teamConfig?.brandUrl || '';
-    if (this.mBrandCreditEl) {
-      if (brandName) {
-        this.mBrandCreditEl.textContent = `by ${brandName}`;
-        if (brandUrl) {
-          this.mBrandCreditEl.href = brandUrl;
-        } else {
-          this.mBrandCreditEl.removeAttribute('href');
-        }
-        this.mBrandCreditEl.style.display = 'inline-flex';
-      } else {
-        this.mBrandCreditEl.style.display = 'none';
-      }
-    }
     if (this.mMoreBrandLinkEl) {
       if (brandName && brandUrl) {
-        this.mMoreBrandLinkEl.textContent = brandName;
+        this.mMoreBrandLinkEl.textContent = `by ${brandName}`;
         this.mMoreBrandLinkEl.href = brandUrl;
         this.mMoreBrandLinkEl.style.display = 'inline-flex';
       } else {
@@ -9275,7 +10247,7 @@ export class ClearNCStudioElement extends HTMLElement {
       }
     }
 
-    // 2. Safety pill & diagnostics counts
+    // 2. Safety/Controller subline in slim Top Bar & Diagnostics counts
     const diags = Array.isArray(this._lastDiagnostics) ? this._lastDiagnostics : [];
     const crashCount = this.lastSimulation?.collision_count || 0;
     const gv = this.lastCompile?.gcode_verification || null;
@@ -9285,143 +10257,163 @@ export class ClearNCStudioElement extends HTMLElement {
     const errCount = diags.filter((d) => d.severity === 'error').length + crashCount + gougeCount + certFailCount + (gv && !gv.ok ? Math.max(1, gv.error_count || 1) : 0);
     const warnCount = diags.filter((d) => d.severity === 'warning').length;
 
+    const certBadge = formatCertificationBadgeState(this.lastCertification, {
+      certifying: this._certifying,
+      gcodeVerification: gv,
+      hasGcode: Boolean(this.lastCompile?.gcode),
+      online: this.online,
+    });
+
     if (this.mSafetyPillEl && this.mSafetyTextEl) {
-      this.mSafetyPillEl.className = 'm-safety-pill';
+      this.mSafetyPillEl.className = 'm-topbar-status';
       if (this._compileState === 'compiling' || this._compileState === 'pending') {
         this.mSafetyPillEl.classList.add('is-busy');
-        this.mSafetyTextEl.textContent = 'Sync…';
+        this.mSafetyTextEl.textContent = `Sync… · ${shortMachine}`;
       } else if (errCount > 0) {
         this.mSafetyPillEl.classList.add('is-error');
-        this.mSafetyTextEl.textContent = `${errCount} Err`;
+        this.mSafetyTextEl.textContent = `${errCount} Error${errCount === 1 ? '' : 's'} · ${shortMachine}`;
       } else if (this._certifying) {
         this.mSafetyPillEl.classList.add('is-certifying');
-        this.mSafetyTextEl.textContent = 'Cert…';
+        this.mSafetyTextEl.textContent = `Certifying… · ${shortMachine}`;
       } else if (warnCount > 0) {
         this.mSafetyPillEl.classList.add('is-warn');
-        this.mSafetyTextEl.textContent = `${warnCount} Warn`;
+        this.mSafetyTextEl.textContent = `${warnCount} Warn · ${shortMachine}`;
+      } else if (certBadge.state === 'lean4' || certBadge.state === 'wasm_gate') {
+        this.mSafetyPillEl.classList.add('is-ok');
+        this.mSafetyTextEl.textContent = `✓ Certified · ${shortMachine}`;
       } else if (this.lastCompile?.gcode) {
         this.mSafetyPillEl.classList.add('is-ok');
-        this.mSafetyTextEl.textContent = '✓ Safe';
+        this.mSafetyTextEl.textContent = `✓ Safe · ${shortMachine}`;
       } else {
-        this.mSafetyTextEl.textContent = this.online ? 'Ready' : 'Offline';
+        this.mSafetyTextEl.textContent = `${this.online ? 'Ready' : 'Offline'} · ${shortMachine}`;
       }
     }
 
-    // 3. Account button in top bar
-    if (this.mAccountBtnEl) {
-      if (this._teamMode && this._teamUser) {
-        this.mAccountBtnEl.style.display = 'inline-flex';
-        this.mAccountBtnEl.className = 'm-account-btn is-signed-in';
-        this.mAccountBtnEl.dataset.syncState = this.teamClient?.wsState || 'disconnected';
-        this.mAccountBtnEl.textContent = getUserInitials(this._teamUser);
-        this.mAccountBtnEl.title = `${this._teamUser.name || this._teamUser.email} · Account & Teams`;
-      } else if (this._cloudMultiTenant) {
-        this.mAccountBtnEl.style.display = 'inline-flex';
-        this.mAccountBtnEl.className = 'm-account-btn is-guest';
-        this.mAccountBtnEl.innerHTML = '&#9729; Sign In';
-        this.mAccountBtnEl.title = 'Sign in or create account for ClearNC Cloud';
-      } else {
-        this.mAccountBtnEl.style.display = 'none';
-      }
-    }
-
-    // 4. Code bar history button & lock state
+    // 3. Code more menu history button & code lock state
     if (this.mCodeHistoryBtnEl) {
       this.mCodeHistoryBtnEl.style.display =
-        this._teamMode && this._activeTeamFile ? 'inline-flex' : 'none';
+        this._teamMode && this._activeTeamFile ? 'flex' : 'none';
     }
     this._applyMobileCodeLock();
 
-    // 5. Machine header in G-Code tab & More tab
-    const activeMachine = this._getActiveMachineProfile();
-    const machineLabel = activeMachine?.name || activeMachine?.model || this._getEffectiveController() || 'Mitsubishi M80';
-    const tier = activeMachine?.certification || 'spec_verified';
-    const tierShort =
-      tier === 'controller_verified'
-        ? 'Ctrl-Verified'
-        : tier === 'shop_floor_proven'
-          ? 'Shop-Proven'
-          : 'Spec-Verified';
-    const ext = this._getActiveFileExtension();
-
-    if (this.mGcodeMachineNameEl) this.mGcodeMachineNameEl.textContent = machineLabel;
-    if (this.mGcodeMachineCertEl) {
-      this.mGcodeMachineCertEl.dataset.tier = tier;
-      this.mGcodeMachineCertEl.textContent = tierShort;
-    }
+    // 4. Compact G-Code strip & floating Cert pill
+    if (this.mGcodeMachineNameEl) this.mGcodeMachineNameEl.textContent = shortMachine;
     if (this.mGcodeDownloadBtnEl) {
-      this.mGcodeDownloadBtnEl.textContent = `Download ${ext}`;
+      this.mGcodeDownloadBtnEl.textContent = `⬇ ${ext}`;
       this.mGcodeDownloadBtnEl.disabled = !this.lastCompile?.gcode;
     }
-    if (this.mMoreMachineMetaEl) {
-      this.mMoreMachineMetaEl.textContent = `${machineLabel} · ${tierShort}`;
-    }
 
-    // 6. Safety Gate / Lean 4 Certification card in G-Code tab
     if (this.mGcodeCertCardEl) {
-      const badge = formatCertificationBadgeState(this.lastCertification, {
-        certifying: this._certifying,
-        gcodeVerification: gv,
-        hasGcode: Boolean(this.lastCompile?.gcode),
-        online: this.online,
-      });
-      this.mGcodeCertCardEl.dataset.certState = badge.state;
+      this.mGcodeCertCardEl.dataset.certState = certBadge.state;
       if (this.mGcodeCertIconEl) {
-        if (badge.state === 'lean4' || badge.state === 'wasm_gate') {
+        if (certBadge.state === 'lean4' || certBadge.state === 'wasm_gate') {
           this.mGcodeCertIconEl.innerHTML = '&#10003;';
-        } else if (badge.state === 'failed') {
+        } else if (certBadge.state === 'failed') {
           this.mGcodeCertIconEl.innerHTML = '&#9888;';
         } else {
-          this.mGcodeCertIconEl.innerHTML = '&#9670;';
+          this.mGcodeCertIconEl.innerHTML = '&#128737;';
         }
       }
-      if (this.mGcodeCertTitleEl) this.mGcodeCertTitleEl.textContent = badge.label || 'Safety Certification';
-      if (this.mGcodeCertSubEl) {
-        this.mGcodeCertSubEl.textContent = badge.title || 'Tap to inspect Lean 4 & Safety Gate report';
+      if (this.mGcodeCertTitleEl) {
+        if (certBadge.state === 'lean4') this.mGcodeCertTitleEl.textContent = 'Certified';
+        else if (certBadge.state === 'wasm_gate') this.mGcodeCertTitleEl.textContent = 'Verified';
+        else if (certBadge.state === 'failed') this.mGcodeCertTitleEl.textContent = 'Gate Failed';
+        else if (certBadge.state === 'certifying') this.mGcodeCertTitleEl.textContent = 'Certifying…';
+        else this.mGcodeCertTitleEl.textContent = 'Safety Gate';
       }
     }
 
-    // 7. More hub live subtitles & visibility
+    // 5. Sidebar live badges & Sheet B probe visibility
     if (this.mMoreProbeRowEl) {
       this.mMoreProbeRowEl.style.display =
         flavor === 'lathe' || flavor === 'mill_5axis' || flavor === 'mill_turn' ? 'none' : '';
+    }
+    if (this.mDrawer3dMetaEl) {
+      this.mDrawer3dMetaEl.textContent =
+        crashCount > 0 ? `${crashCount} Crash` : gougeCount > 0 ? `${gougeCount} Gouge` : 'OK';
+    }
+    if (this.mDrawerCodeMetaEl) {
+      const codeErrs = diags.filter((d) => d.severity === 'error').length;
+      const lineCount = (this.source || '').split('\n').length;
+      this.mDrawerCodeMetaEl.textContent = codeErrs > 0 ? `${codeErrs} Err` : `${lineCount}L`;
+    }
+    if (this.mDrawerGcodeMetaEl) {
+      const gcBadge = this.shadowRoot.querySelector('[data-badge="gcode"]')?.textContent || '—';
+      this.mDrawerGcodeMetaEl.textContent = gcBadge;
+    }
+    if (this.mDrawerFilesMetaEl) {
+      const userCount = this._teamMode && this.teamClient
+        ? (this.teamClient.files.personal?.length || 0) + (this.teamClient.files.shared?.length || 0)
+        : (this.workspace?.isInitialized ? this.workspace.listFiles().length : 0);
+      this.mDrawerFilesMetaEl.textContent = String(userCount + this.examples.length);
     }
     if (this.mMoreTimelineMetaEl) {
       const stepCount = this.shadowRoot.querySelector('[data-badge="timeline"]')?.textContent || '0';
       const cyc = this.lastCompile?.estimated_cycle_seconds;
       this.mMoreTimelineMetaEl.textContent =
-        cyc != null ? `${stepCount} steps · Est. ${formatCycleTime(cyc)}` : `${stepCount} steps`;
+        cyc != null ? `${stepCount} · ${formatCycleTime(cyc)}` : `${stepCount} steps`;
     }
     if (this.mMoreHealthMetaEl) {
       const healthBadge = this.shadowRoot.querySelector('[data-badge="health"]')?.textContent || '—';
-      this.mMoreHealthMetaEl.textContent =
-        healthBadge && healthBadge !== '—' ? `Status: ${healthBadge}` : 'Torque, chip load & cutting power';
+      this.mMoreHealthMetaEl.textContent = healthBadge || '—';
     }
     if (this.mMoreDiagMetaEl) {
-      const certTxt = this.certBadgeTextEl?.textContent || 'Ready';
       this.mMoreDiagMetaEl.textContent =
         errCount > 0
-          ? `${errCount} error${errCount === 1 ? '' : 's'} · ${certTxt}`
+          ? `${errCount} Err`
           : warnCount > 0
-            ? `${warnCount} warning${warnCount === 1 ? '' : 's'} · ${certTxt}`
-            : `0 errors · ${certTxt}`;
+            ? `${warnCount} Warn`
+            : certBadge.state === 'lean4' || certBadge.state === 'wasm_gate'
+              ? '✓ Cert'
+              : 'OK';
     }
 
-    // Theme segmented buttons in More
+    // Theme & resolution toggles
     this.shadowRoot.querySelectorAll('[data-m-theme]').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.mTheme === this._theme);
     });
     this._syncMobileResolutionToggle();
+    this._syncMobileInstallRow();
 
-    // Cloud Workspace card in More hub
-    if (this.mMoreCloudSlotEl) {
-      if (this._teamMode && this._teamUser) {
-        const u = this._teamUser;
-        const activeTeam = this.teamClient?.getActiveTeam?.();
+    // 6. Pinned Footer Entry + Nested Workspace & Team Layer
+    if (this._teamMode && this._teamUser) {
+      const u = this._teamUser;
+      const activeTeam = this.teamClient?.getActiveTeam?.();
+      const teams = this.teamClient?.teams || [];
+      const wsState = this.teamClient?.wsState || 'disconnected';
+      const syncText = wsState === 'connected' ? '● Live Sync' : 'Cloud Sync';
+      if (this.mDrawerTeamAvatarEl) this.mDrawerTeamAvatarEl.textContent = getUserInitials(u);
+      if (this.mDrawerTeamSubEl) {
+        this.mDrawerTeamSubEl.textContent = `${activeTeam?.name || u.name || 'Cloud'} · ${syncText}`;
+      }
+      if (this.mMoreCloudSlotEl) {
         const teamLabel = activeTeam?.name
           ? `${activeTeam.name} (${activeTeam.memberCount ?? 1} member${(activeTeam.memberCount ?? 1) === 1 ? '' : 's'})`
           : (this._teamConfig?.orgName || 'Personal Cloud');
-        const wsState = this.teamClient?.wsState || 'disconnected';
+        const teamSwitcherHtml =
+          this._cloudMultiTenant
+            ? `
+              <div class="m-drawer-team-switch">
+                <label class="m-drawer-control-label" for="m-team-sel">Active Team / Organization</label>
+                ${
+                  teams.length > 0
+                    ? `<select id="m-team-sel" class="m-job-select" data-m-team-select>
+                        ${teams
+                          .map(
+                            (t) =>
+                              `<option value="${escapeHtml(t.id)}"${t.id === this.teamClient?.activeTeamId ? ' selected' : ''}>${escapeHtml(t.name)} (${t.memberCount ?? 1})</option>`
+                          )
+                          .join('')}
+                      </select>`
+                    : `<div class="m-cloud-local-note">No team joined yet</div>`
+                }
+                <div class="m-drawer-backup-row">
+                  <button type="button" class="m-drawer-mini-btn" data-m-action="m-cloud-create-team">+ Create Team</button>
+                  <button type="button" class="m-drawer-mini-btn" data-m-action="m-cloud-teams">Members &amp; Invites</button>
+                </div>
+              </div>
+            `
+            : '';
         this.mMoreCloudSlotEl.innerHTML = `
           <div class="m-cloud-user-card">
             <span class="m-cloud-avatar">${escapeHtml(getUserInitials(u))}</span>
@@ -9431,83 +10423,42 @@ export class ClearNCStudioElement extends HTMLElement {
             </div>
             <span class="team-sync-dot" data-state="${escapeHtml(wsState)}" title="Cloud sync status"></span>
           </div>
-          <div class="m-cloud-actions-list">
-            ${this._cloudMultiTenant ? `<button type="button" class="m-more-row" data-m-action="m-cloud-teams"><span class="m-more-row-icon" aria-hidden="true">&#128101;</span><span class="m-more-row-body"><span class="m-more-row-title">Manage Teams &amp; Invite Links</span><span class="m-more-row-sub">${escapeHtml(teamLabel)}</span></span><span class="m-more-row-arrow" aria-hidden="true">&#8250;</span></button>` : ''}
-            <button type="button" class="m-more-row" data-m-action="m-cloud-history" ${this._activeTeamFile ? '' : 'disabled'}>
-              <span class="m-more-row-icon" aria-hidden="true">&#128337;</span>
-              <span class="m-more-row-body">
-                <span class="m-more-row-title">Version History</span>
-                <span class="m-more-row-sub">${this._activeTeamFile ? escapeHtml(`${this._activeTeamFile.name} (v${this._activeTeamFile.version || 1})`) : 'Open a cloud file to view snapshots'}</span>
-              </span>
-              <span class="m-more-row-arrow" aria-hidden="true">&#8250;</span>
-            </button>
-            <button type="button" class="m-more-row is-danger-row" data-m-action="m-cloud-signout">
-              <span class="m-more-row-icon" aria-hidden="true">&#8618;</span>
-              <span class="m-more-row-body"><span class="m-more-row-title">Sign Out</span></span>
-            </button>
-          </div>
+          ${teamSwitcherHtml}
+          <button type="button" class="m-drawer-item" data-m-action="m-cloud-history" ${this._activeTeamFile ? '' : 'disabled'}>
+            <span class="m-drawer-item-left"><span class="m-drawer-ic" aria-hidden="true">&#128337;</span><span>Version History</span></span>
+            <span class="m-drawer-meta">${this._activeTeamFile ? escapeHtml(`v${this._activeTeamFile.version || 1}`) : 'Cloud file'}</span>
+          </button>
+          <button type="button" class="m-drawer-item is-danger-item" data-m-action="m-cloud-signout">
+            <span class="m-drawer-item-left"><span class="m-drawer-ic" aria-hidden="true">&#8618;</span><span>Sign Out</span></span>
+          </button>
         `;
-      } else if (this._cloudMultiTenant) {
+      }
+    } else if (this._cloudMultiTenant) {
+      if (this.mDrawerTeamAvatarEl) this.mDrawerTeamAvatarEl.textContent = '☁';
+      if (this.mDrawerTeamSubEl) {
+        this.mDrawerTeamSubEl.textContent = this._pendingInvite?.valid
+          ? `Invite ready: ${this._pendingInvite.teamName}`
+          : 'Sign In · Teams · Settings';
+      }
+      if (this.mMoreCloudSlotEl) {
         const inviteNote = this._pendingInvite?.valid
           ? `Invite ready: Join ${this._pendingInvite.teamName}`
           : 'Save programs to Cloud & collaborate with teams';
         this.mMoreCloudSlotEl.innerHTML = `
-          <button type="button" class="m-more-row" data-m-action="m-cloud-auth">
-            <span class="m-more-row-icon" aria-hidden="true">&#9729;</span>
-            <span class="m-more-row-body">
-              <span class="m-more-row-title">Sign In / Create Account</span>
-              <span class="m-more-row-sub">${escapeHtml(inviteNote)}</span>
-            </span>
-            <span class="m-more-row-arrow" aria-hidden="true">&#8250;</span>
+          <button type="button" class="m-drawer-signin-card" data-m-action="m-cloud-auth">
+            <strong>&#9729; Sign In / Create Account</strong>
+            <span>${escapeHtml(inviteNote)}</span>
           </button>
         `;
-      } else {
+      }
+    } else {
+      if (this.mDrawerTeamAvatarEl) this.mDrawerTeamAvatarEl.textContent = 'LC';
+      if (this.mDrawerTeamSubEl) this.mDrawerTeamSubEl.textContent = 'Local-Only · Settings';
+      if (this.mMoreCloudSlotEl) {
         this.mMoreCloudSlotEl.innerHTML = `
-          <div class="m-cloud-local-note">Local-Only Storage &middot; Saved in browser</div>
+          <div class="m-cloud-local-note">&#128274; Local-Only Storage &middot; Saved in browser</div>
         `;
       }
-    }
-
-    // 8. Bottom tab bar live badges & indicator dots
-    const filesBadge = this.mTabbarEl?.querySelector('[data-m-badge="files"]');
-    if (filesBadge) {
-      filesBadge.className = 'm-tab-dot';
-      if (this._teamMode && this.teamClient?.wsState === 'connected') {
-        filesBadge.classList.add('is-ok');
-      } else if (this._teamMode && (this.teamClient?.wsState === 'reconnecting' || this.teamClient?.wsState === 'connecting')) {
-        filesBadge.classList.add('is-warn');
-      }
-    }
-    const vizBadge = this.mTabbarEl?.querySelector('[data-m-badge="3d"]');
-    if (vizBadge) {
-      vizBadge.className = 'm-tab-dot';
-      if (crashCount > 0 || gougeCount > 0) vizBadge.classList.add('is-err');
-    }
-    const codeBadge = this.mTabbarEl?.querySelector('[data-m-badge="code"]');
-    if (codeBadge) {
-      const codeErrs = diags.filter((d) => d.severity === 'error').length;
-      if (codeErrs > 0) {
-        codeBadge.textContent = codeErrs > 9 ? '9+' : String(codeErrs);
-        codeBadge.className = 'm-tab-badge is-err';
-      } else {
-        codeBadge.textContent = '';
-        codeBadge.className = 'm-tab-badge';
-      }
-    }
-    const gcodeBadge = this.mTabbarEl?.querySelector('[data-m-badge="gcode"]');
-    if (gcodeBadge) {
-      gcodeBadge.className = 'm-tab-dot';
-      if (certFailed || (gv && !gv.ok)) {
-        gcodeBadge.classList.add('is-err');
-      } else if (gv?.ok) {
-        gcodeBadge.classList.add('is-ok');
-      }
-    }
-    const moreBadge = this.mTabbarEl?.querySelector('[data-m-badge="more"]');
-    if (moreBadge) {
-      moreBadge.className = 'm-tab-dot';
-      if (errCount > 0) moreBadge.classList.add('is-err');
-      else if (warnCount > 0) moreBadge.classList.add('is-warn');
     }
   }
 
