@@ -58,6 +58,405 @@ fn parse_cycle_arg_f64(args: &[String], idx: usize) -> Option<f64> {
 }
 
 #[derive(Debug, Clone)]
+struct CrcReplayBlock {
+    from: [f64; 3],
+    to: [f64; 3],
+    mode: i32, // 0=rapid, 1=linear, 2=arc_cw (NC), 3=arc_ccw (NC)
+    i: Option<f64>,
+    j: Option<f64>,
+    r: Option<f64>,
+    flip_arcs: bool,
+    template: Move,
+}
+
+#[derive(Debug, Clone)]
+struct CrcReplaySpan {
+    side: i8, // +1 = G41 (left), -1 = G42 (right)
+    offset_r: f64,
+    entry_pos: [f64; 3],
+    has_lead_out: bool,
+    blocks: Vec<CrcReplayBlock>,
+}
+
+/// Resolve arc center `(cx, cy)` and radius `r` in XY plane for an NC G02/G03 block.
+fn crc_arc_center_radius(
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    cw: bool,
+    i: Option<f64>,
+    j: Option<f64>,
+    r: Option<f64>,
+) -> Option<(f64, f64, f64)> {
+    if i.is_some() || j.is_some() {
+        let cx = x0 + i.unwrap_or(0.0);
+        let cy = y0 + j.unwrap_or(0.0);
+        let rad = (x0 - cx).hypot(y0 - cy);
+        if rad > 1e-5 {
+            Some((cx, cy, rad))
+        } else {
+            None
+        }
+    } else if let Some(r_raw) = r {
+        let dx = x1 - x0;
+        let dy = y1 - y0;
+        let chord = dx.hypot(dy);
+        if chord < 1e-5 {
+            return None;
+        }
+        let r_eff = r_raw.abs().max(chord * 0.5);
+        let h = (r_eff * r_eff - 0.25 * chord * chord).max(0.0).sqrt();
+        let left_c = (!cw && r_raw > 0.0) || (cw && r_raw < 0.0);
+        let sign = if left_c { 1.0 } else { -1.0 };
+        let cx = 0.5 * (x0 + x1) - sign * (dy / chord) * h;
+        let cy = 0.5 * (y0 + y1) + sign * (dx / chord) * h;
+        Some((cx, cy, r_eff))
+    } else {
+        None
+    }
+}
+
+/// Compute `(start_tangent, end_tangent, start_offset_pt, end_offset_pt, arc_center_opt)` for an XY CRC block.
+#[allow(clippy::type_complexity)]
+fn crc_block_offset_geom(
+    b: &CrcReplayBlock,
+    side: i8,
+    offset_r: f64,
+) -> Option<([f64; 2], [f64; 2], [f64; 2], [f64; 2], Option<(f64, f64, f64)>)> {
+    let s = side as f64;
+    if matches!(b.mode, 2 | 3) {
+        let cw = b.mode == 2;
+        let (cx, cy, rad) = crc_arc_center_radius(
+            b.from[0], b.from[1], b.to[0], b.to[1], cw, b.i, b.j, b.r,
+        )?;
+        let u0x = (b.from[0] - cx) / rad;
+        let u0y = (b.from[1] - cy) / rad;
+        let u1x = (b.to[0] - cx) / rad;
+        let u1y = (b.to[1] - cy) / rad;
+        // Tangent: CW -> (uy, -ux), CCW -> (-uy, ux)
+        let (t0, t1) = if cw {
+            ([u0y, -u0x], [u1y, -u1x])
+        } else {
+            ([-u0y, u0x], [-u1y, u1x])
+        };
+        // Normal n = (-s * ty, s * tx):
+        // CW + G41 (+1) -> (+ux, +uy) outward; CW + G42 (-1) -> (-ux, -uy) inward
+        // CCW + G41 (+1) -> (-ux, -uy) inward; CCW + G42 (-1) -> (+ux, +uy) outward
+        let r_delta = if cw { s * offset_r } else { -s * offset_r };
+        let r_comp = (rad + r_delta).max(0.0);
+        let s_off = [cx + u0x * r_comp, cy + u0y * r_comp];
+        let e_off = [cx + u1x * r_comp, cy + u1y * r_comp];
+        Some((t0, t1, s_off, e_off, Some((cx, cy, r_comp))))
+    } else {
+        let dx = b.to[0] - b.from[0];
+        let dy = b.to[1] - b.from[1];
+        let len = dx.hypot(dy);
+        if len < 1e-5 {
+            return None;
+        }
+        let tx = dx / len;
+        let ty = dy / len;
+        let nx = -s * ty;
+        let ny = s * tx;
+        let s_off = [b.from[0] + nx * offset_r, b.from[1] + ny * offset_r];
+        let e_off = [b.to[0] + nx * offset_r, b.to[1] + ny * offset_r];
+        Some(([tx, ty], [tx, ty], s_off, e_off, None))
+    }
+}
+
+/// Flush a buffered `G41`/`G42` .. `G40` cutter-radius compensation span into compensated cutter-center
+/// `Move`s for closed-loop material & collision simulation.
+fn flush_crc_span(span_opt: &mut Option<CrcReplaySpan>, sim_moves: &mut Vec<Move>) {
+    let Some(span) = span_opt.take() else {
+        return;
+    };
+    if span.blocks.is_empty() {
+        return;
+    }
+
+    let n = span.blocks.len();
+    let side = span.side;
+    let offset_r = span.offset_r;
+
+    // Identify lead-in (index 0), optional lead-out (index n-1 if has_lead_out && n >= 2), and contour range.
+    let lead_out_idx = if span.has_lead_out && n >= 2 {
+        Some(n - 1)
+    } else {
+        None
+    };
+    let contour_end = lead_out_idx.unwrap_or(n);
+
+    // Find all XY-moving blocks inside the contour portion `1..contour_end`
+    let mut contour_xy_indices: Vec<usize> = Vec::new();
+    for idx in 1..contour_end {
+        if crc_block_offset_geom(&span.blocks[idx], side, offset_r).is_some() {
+            contour_xy_indices.push(idx);
+        }
+    }
+
+    // Minimal case: no middle XY contour blocks (just 1 G41 block optionally followed by G40)
+    if contour_xy_indices.is_empty() {
+        let b0 = &span.blocks[0];
+        if let Some((_, _, _, e_off, arc_opt)) = crc_block_offset_geom(b0, side, offset_r) {
+            let mut m = b0.template.clone();
+            m.x = Some(r3(e_off[0]));
+            m.y = Some(r3(e_off[1]));
+            m.z = Some(r3(b0.to[2]));
+            if let Some((cx, cy, r_comp)) = arc_opt {
+                if r_comp > 0.05 {
+                    m.i = Some(r3(cx - span.entry_pos[0]));
+                    m.j = Some(r3(cy - span.entry_pos[1]));
+                    m.r = None;
+                } else {
+                    m.kind = "linear".into();
+                    m.i = None;
+                    m.j = None;
+                    m.r = None;
+                }
+            }
+            sim_moves.push(m);
+        } else {
+            sim_moves.push(b0.template.clone());
+        }
+        for idx in 1..contour_end {
+            sim_moves.push(span.blocks[idx].template.clone());
+        }
+        if let Some(lo_idx) = lead_out_idx {
+            sim_moves.push(span.blocks[lo_idx].template.clone());
+        }
+        return;
+    }
+
+    // Precompute offset geometry for every contour XY block
+    #[derive(Clone)]
+    struct OffsetSeg {
+        block_idx: usize,
+        t_start: [f64; 2],
+        t_end: [f64; 2],
+        s_off: [f64; 2],
+        e_off: [f64; 2],
+        arc: Option<(f64, f64, f64)>,
+        corner_arc_after: Option<([f64; 2], [f64; 2], [f64; 2])>, // (vertex_center, from_pt, to_pt)
+    }
+
+    let mut segs: Vec<OffsetSeg> = Vec::with_capacity(contour_xy_indices.len());
+    for &bidx in &contour_xy_indices {
+        if let Some((t0, t1, s_off, e_off, arc)) =
+            crc_block_offset_geom(&span.blocks[bidx], side, offset_r)
+        {
+            segs.push(OffsetSeg {
+                block_idx: bidx,
+                t_start: t0,
+                t_end: t1,
+                s_off,
+                e_off,
+                arc,
+                corner_arc_after: None,
+            });
+        }
+    }
+
+    // Resolve interior corners (inside miter intersection vs outside Type-B corner arc)
+    for k in 0..segs.len().saturating_sub(1) {
+        let a_e = segs[k].e_off;
+        let b_s = segs[k + 1].s_off;
+        let gap = (b_s[0] - a_e[0]).hypot(b_s[1] - a_e[1]);
+        if gap < 1e-3 {
+            continue;
+        }
+        let ta = segs[k].t_end;
+        let tb = segs[k + 1].t_start;
+        let cross = ta[0] * tb[1] - ta[1] * tb[0];
+        let turn = (side as f64) * cross;
+        let vertex = [
+            span.blocks[segs[k].block_idx].to[0],
+            span.blocks[segs[k].block_idx].to[1],
+        ];
+        if turn > 1e-4 && segs[k].arc.is_none() && segs[k + 1].arc.is_none() {
+            // Inside (concave) line-line corner: trim both segments to exact miter intersection
+            let det = ta[0] * tb[1] - ta[1] * tb[0];
+            if det.abs() > 1e-6 {
+                let rx = b_s[0] - a_e[0];
+                let ry = b_s[1] - a_e[1];
+                let u = (rx * tb[1] - ry * tb[0]) / det;
+                let mx = a_e[0] + u * ta[0];
+                let my = a_e[1] + u * ta[1];
+                if (mx - vertex[0]).hypot(my - vertex[1]) <= 4.0 * offset_r + 1.0 {
+                    segs[k].e_off = [mx, my];
+                    segs[k + 1].s_off = [mx, my];
+                }
+            }
+        } else if turn < -1e-4 {
+            // Outside (convex) corner: roll cutter around vertex in a radius-offset_r arc
+            segs[k].corner_arc_after = Some((vertex, a_e, b_s));
+        }
+    }
+
+    let mut seg_by_block: HashMap<usize, usize> = HashMap::new();
+    for (si, seg) in segs.iter().enumerate() {
+        seg_by_block.insert(seg.block_idx, si);
+    }
+
+    // 1. Emit lead-in (ramp-on) block 0 from entry_pos to segs[0].s_off
+    let mut comp_xy = segs[0].s_off;
+    {
+        let b0 = &span.blocks[0];
+        let mut m0 = b0.template.clone();
+        m0.kind = if b0.mode == 0 { "rapid".into() } else { "linear".into() };
+        m0.x = Some(r3(comp_xy[0]));
+        m0.y = Some(r3(comp_xy[1]));
+        m0.z = Some(r3(b0.to[2]));
+        m0.i = None;
+        m0.j = None;
+        m0.r = None;
+        sim_moves.push(m0);
+    }
+
+    // 2. Emit contour blocks (1..contour_end), preserving pure-Z moves at current compensated XY
+    for idx in 1..contour_end {
+        let b = &span.blocks[idx];
+        if let Some(&si) = seg_by_block.get(&idx) {
+            let seg = &segs[si];
+            // If previous block ended slightly away from seg.s_off (e.g. non-tangent inside arc joint), bridge cleanly
+            if (seg.s_off[0] - comp_xy[0]).hypot(seg.s_off[1] - comp_xy[1]) > 0.02 {
+                let mut bridge = b.template.clone();
+                bridge.kind = "linear".into();
+                bridge.x = Some(r3(seg.s_off[0]));
+                bridge.y = Some(r3(seg.s_off[1]));
+                bridge.z = Some(r3(b.from[2]));
+                bridge.i = None;
+                bridge.j = None;
+                bridge.r = None;
+                sim_moves.push(bridge);
+                comp_xy = seg.s_off;
+            }
+
+            let mut m = b.template.clone();
+            m.x = Some(r3(seg.e_off[0]));
+            m.y = Some(r3(seg.e_off[1]));
+            m.z = Some(r3(b.to[2]));
+            if let Some((cx, cy, r_comp)) = seg.arc {
+                if r_comp > 0.05 {
+                    m.i = Some(r3(cx - comp_xy[0]));
+                    m.j = Some(r3(cy - comp_xy[1]));
+                    m.r = None;
+                } else {
+                    m.kind = "linear".into();
+                    m.i = None;
+                    m.j = None;
+                    m.r = None;
+                }
+            }
+            sim_moves.push(m);
+            comp_xy = seg.e_off;
+
+            if let Some((vertex, _from_pt, to_pt)) = seg.corner_arc_after {
+                let mut carc = b.template.clone();
+                let cw_nc = side > 0;
+                carc.kind = if cw_nc ^ b.flip_arcs {
+                    "arc_cw".into()
+                } else {
+                    "arc_ccw".into()
+                };
+                carc.x = Some(r3(to_pt[0]));
+                carc.y = Some(r3(to_pt[1]));
+                carc.z = Some(r3(b.to[2]));
+                carc.i = Some(r3(vertex[0] - comp_xy[0]));
+                carc.j = Some(r3(vertex[1] - comp_xy[1]));
+                carc.r = None;
+                sim_moves.push(carc);
+                comp_xy = to_pt;
+            }
+        } else {
+            // Pure-Z move inside compensated contour: keep current compensated XY
+            let mut mz = b.template.clone();
+            mz.x = Some(r3(comp_xy[0]));
+            mz.y = Some(r3(comp_xy[1]));
+            mz.z = Some(r3(b.to[2]));
+            mz.i = None;
+            mz.j = None;
+            mz.r = None;
+            sim_moves.push(mz);
+        }
+    }
+
+    // 3. Emit lead-out (G40 ramp-off) block back to uncompensated target
+    if let Some(lo_idx) = lead_out_idx {
+        let blo = &span.blocks[lo_idx];
+        let mut mlo = blo.template.clone();
+        mlo.kind = if blo.mode == 0 { "rapid".into() } else { "linear".into() };
+        mlo.x = Some(r3(blo.to[0]));
+        mlo.y = Some(r3(blo.to[1]));
+        mlo.z = Some(r3(blo.to[2]));
+        mlo.i = None;
+        mlo.j = None;
+        mlo.r = None;
+        sim_moves.push(mlo);
+    }
+}
+
+/// Parse ClearNC `(REF T.. <tool>: ... | WEAR G41 D05: START D=0.000)` or
+/// `(REF T.. <tool>: ... | CTRL G41 D05: SET R=5.00)` header comments to learn
+/// exact controller D-register radius values (0.0 for wear mode, R for controller mode).
+fn parse_ref_crc_comment(
+    comment: &str,
+    d_reg_offsets: &mut HashMap<usize, f64>,
+    tool_crc_offsets: &mut HashMap<String, f64>,
+) {
+    let up = comment.trim().to_ascii_uppercase();
+    if !up.starts_with("REF ") {
+        return;
+    }
+    // Extract tool name before ':' if present: `REF T02 ROUGH_12: ...`
+    let tool_key = up
+        .split_once(':')
+        .and_then(|(left, _)| left.split_whitespace().last())
+        .map(str::to_string);
+
+    if let Some(pos) = up.find("WEAR G4") {
+        let tail = &up[pos..];
+        if tail.contains("START D=0") || tail.contains("START D WEAR=0") {
+            if let Some(tk) = &tool_key {
+                tool_crc_offsets.insert(tk.clone(), 0.0);
+            }
+            if let Some(d_pos) = tail.find(" D") {
+                let digits: String = tail[d_pos + 2..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect();
+                if let Ok(d_num) = digits.parse::<usize>() {
+                    d_reg_offsets.insert(d_num, 0.0);
+                }
+            }
+        }
+    } else if let Some(pos) = up.find("CTRL G4") {
+        let tail = &up[pos..];
+        if let Some(r_pos) = tail.find("SET R=") {
+            let num_s: String = tail[r_pos + 6..]
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == '-')
+                .collect();
+            if let Ok(r_val) = num_s.parse::<f64>() {
+                let r_abs = r_val.abs();
+                if let Some(tk) = &tool_key {
+                    tool_crc_offsets.insert(tk.clone(), r_abs);
+                }
+                if let Some(d_pos) = tail.find(" D") {
+                    let digits: String = tail[d_pos + 2..]
+                        .chars()
+                        .take_while(|c| c.is_ascii_digit())
+                        .collect();
+                    if let Ok(d_num) = digits.parse::<usize>() {
+                        d_reg_offsets.insert(d_num, r_abs);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 enum MillReplayEvent {
     ToolChange { line: usize, t: usize, h: Option<usize> },
     WorkOffset { line: usize, offset: String },
@@ -391,10 +790,19 @@ fn replay_and_verify_mill_setup(
     let mut motion_mode: Option<i32> = None;
     let mut m29_pending = false;
     let mut in_canned_cycle = false;
-    let mut active_iso_drill_cycle: Option<(i32, f64, f64, f64, f64)> = None; // (g_code, z_bot, r_plane, peck, return_z)
+    let mut canned_return_g99 = false; // Modal ISO G98 (false, initial Z) vs G99 (true, R-plane)
+    let mut active_iso_drill_cycle: Option<(i32, f64, f64, f64, f64)> = None; // (g_code, z_bot, r_plane, peck, initial_z)
     let mut active_siemens_mcall: Option<SiemensMcallCycle> = None;
     let mut okuma_g71_z: Option<f64> = None;
+    let mut okuma_m53_active = false;
     let mut z_at_home = false;
+
+    // G41/G42/G40 + D cutter-radius compensation replay state
+    let mut crc_side: i8 = 0; // 0 = G40, +1 = G41 (left), -1 = G42 (right)
+    let mut crc_d_reg: Option<usize> = None;
+    let mut crc_span: Option<CrcReplaySpan> = None;
+    let mut ref_d_offsets: HashMap<usize, f64> = HashMap::new();
+    let mut ref_tool_crc_offsets: HashMap<String, f64> = HashMap::new();
 
     let machine_profile = crate::machines::resolve_machine(controller);
     let dialect = machine_profile
@@ -456,6 +864,9 @@ fn replay_and_verify_mill_setup(
         if let Some((si, st)) = parse_step_comment(&pl.comments) {
             cur_step_index = si;
             cur_step_title = st;
+        }
+        for cmt in &pl.comments {
+            parse_ref_crc_comment(cmt, &mut ref_d_offsets, &mut ref_tool_crc_offsets);
         }
         if pl.is_siemens_header {
             saw_siemens_header = true;
@@ -739,6 +1150,8 @@ fn replay_and_verify_mill_setup(
 
         let is_prog_end = pl.has_m(30) || (is_okuma && pl.has_m(2));
         if is_prog_end {
+            flush_crc_span(&mut crc_span, &mut sim_moves);
+            crc_side = 0;
             saw_m30 = true;
             if in_canned_cycle {
                 issues.push(GcodeVerifyIssue {
@@ -1084,10 +1497,25 @@ fn replay_and_verify_mill_setup(
                     in_canned_cycle = false;
                     active_iso_drill_cycle = None;
                     okuma_g71_z = None;
+                    okuma_m53_active = false;
                     motion_mode = Some(80);
                 }
+                98 => canned_return_g99 = false,
+                99 => canned_return_g99 = true,
                 0 | 1 | 2 | 3 | 81 | 82 | 83 | 84 | 77 | 78 | 284 | 274 => motion_mode = Some(g),
                 _ => {}
+            }
+        }
+        // Flush any open G41/G42 span on bare G40 (no axis words), tool change, or canned cycle entry
+        if pl.has_g(40) && !pl.has_axis_word() {
+            flush_crc_span(&mut crc_span, &mut sim_moves);
+            crc_side = 0;
+        }
+        if pl.has_m(6) || pl.has_g(81) || pl.has_g(82) || pl.has_g(83) || pl.has_g(73) || pl.has_g(84) {
+            flush_crc_span(&mut crc_span, &mut sim_moves);
+            if pl.has_m(6) {
+                crc_side = 0;
+                crc_d_reg = None;
             }
         }
         if !is_okuma && pl.has_g_sub(54, 1) {
@@ -2201,19 +2629,42 @@ fn replay_and_verify_mill_setup(
                     source_line: None,
                 });
             }
-            let tx = pl.x.unwrap_or(cur_x);
-            let ty = pl.y.unwrap_or(cur_y);
-            let tz = pl.z.unwrap_or(cur_z);
+            let tx = if abs_g90 { pl.x.unwrap_or(cur_x) } else { cur_x + pl.x.unwrap_or(0.0) };
+            let ty = if abs_g90 { pl.y.unwrap_or(cur_y) } else { cur_y + pl.y.unwrap_or(0.0) };
+            let tz = if abs_g90 { pl.z.unwrap_or(cur_z) } else { cur_z + pl.z.unwrap_or(0.0) };
             let r_plane = pl.r.unwrap_or(cur_z);
-            let return_z = if pl.has_g(99) {
+            let initial_z = active_iso_drill_cycle
+                .map(|(_, _, _, _, iz)| iz)
+                .unwrap_or(cur_z);
+            if is_okuma {
+                okuma_m53_active = pl.has_m(53);
+            }
+            let return_z = if canned_return_g99 {
                 r_plane
-            } else if is_okuma && pl.has_m(53) {
-                okuma_g71_z.unwrap_or(cur_z)
+            } else if is_okuma && okuma_m53_active {
+                okuma_g71_z.unwrap_or(initial_z)
             } else {
-                cur_z
+                initial_z
             };
             z_at_home = false;
-            active_iso_drill_cycle = Some((cyc_g, tz, r_plane, peck_q.max(0.5), return_z));
+            active_iso_drill_cycle = Some((cyc_g, tz, r_plane, peck_q.max(0.5), initial_z));
+            // If X/Y moved on the canned cycle block, rapid horizontally at cur_z first before dropping to R-plane
+            if (tx - cur_x).hypot(ty - cur_y) > 1e-4 {
+                events.push(MillReplayEvent::Rapid { line: line_no, x: tx, y: ty, z: cur_z });
+                sim_moves.push(Move {
+                    kind: "rapid".into(),
+                    x: Some(tx),
+                    y: Some(ty),
+                    z: Some(cur_z),
+                    tool_name: active_tool_name.clone(),
+                    setup_title: expected_setup.map(|s| s.title.clone()).unwrap_or_default(),
+                    step_index: cur_step_index,
+                    step_title: cur_step_title.clone(),
+                    op_kind: "rapid".into(),
+                    source_line: line_no,
+                    ..Default::default()
+                });
+            }
             events.push(MillReplayEvent::Rapid { line: line_no, x: tx, y: ty, z: r_plane });
             sim_moves.push(Move {
                 kind: "rapid".into(),
@@ -2321,9 +2772,29 @@ fn replay_and_verify_mill_setup(
             continue;
         }
 
-        // Modal XY continuation inside active ISO G81/G82/G83 cycle
-        if let Some((cyc_g, tz, r_plane, peck, return_z)) = active_iso_drill_cycle {
-            if pl.g_codes.is_empty() && pl.m_codes.is_empty() && (pl.x.is_some() || pl.y.is_some()) {
+        // Modal XY continuation inside active ISO G81/G82/G83/G73 cycle (supports G98/G99 switching per hole)
+        if let Some((cyc_g, mut tz, mut r_plane, mut peck, initial_z)) = active_iso_drill_cycle {
+            let only_retract_g = pl.g_codes.iter().all(|g| matches!(g, 98 | 99));
+            if only_retract_g && pl.m_codes.is_empty() && (pl.x.is_some() || pl.y.is_some()) {
+                if let Some(new_z) = pl.z {
+                    tz = if abs_g90 { new_z } else { cur_z + new_z };
+                }
+                if let Some(new_r) = pl.r {
+                    r_plane = new_r;
+                }
+                if let Some(new_q) = pl.q {
+                    if new_q > 0.0 {
+                        peck = new_q.max(0.5);
+                    }
+                }
+                active_iso_drill_cycle = Some((cyc_g, tz, r_plane, peck, initial_z));
+                let return_z = if canned_return_g99 {
+                    r_plane
+                } else if is_okuma && okuma_m53_active {
+                    okuma_g71_z.unwrap_or(initial_z)
+                } else {
+                    initial_z
+                };
                 let tx = if abs_g90 { pl.x.unwrap_or(cur_x) } else { cur_x + pl.x.unwrap_or(0.0) };
                 let ty = if abs_g90 { pl.y.unwrap_or(cur_y) } else { cur_y + pl.y.unwrap_or(0.0) };
                 events.push(MillReplayEvent::Rapid { line: line_no, x: tx, y: ty, z: cur_z });
@@ -2551,8 +3022,25 @@ fn replay_and_verify_mill_setup(
             let ty = pl.y.unwrap_or(cur_y);
             let tz = pl.z.unwrap_or(cur_z);
             let r_plane = pl.r.unwrap_or(cur_z);
+            let initial_z = cur_z;
+            let return_z = if canned_return_g99 { r_plane } else { initial_z };
             z_at_home = false;
 
+            if (tx - cur_x).hypot(ty - cur_y) > 1e-4 {
+                sim_moves.push(Move {
+                    kind: "rapid".into(),
+                    x: Some(tx),
+                    y: Some(ty),
+                    z: Some(cur_z),
+                    tool_name: active_tool_name.clone(),
+                    setup_title: expected_setup.map(|s| s.title.clone()).unwrap_or_default(),
+                    step_index: cur_step_index,
+                    step_title: cur_step_title.clone(),
+                    op_kind: "rapid".into(),
+                    source_line: line_no,
+                    ..Default::default()
+                });
+            }
             events.push(MillReplayEvent::Tap {
                 line: line_no,
                 x: tx,
@@ -2572,12 +3060,31 @@ fn replay_and_verify_mill_setup(
                 step_title: cur_step_title.clone(),
                 op_kind: "tap".into(),
                 source_line: line_no,
-                meta: json!({ "r_plane_mm": r_plane }),
+                meta: json!({
+                    "r_plane_mm": r_plane,
+                    "retract_z_mm": initial_z,
+                    "return_plane": if canned_return_g99 { "G99" } else { "G98" }
+                }),
                 ..Default::default()
             });
+            if (return_z - r_plane).abs() > 1e-4 {
+                sim_moves.push(Move {
+                    kind: "rapid".into(),
+                    x: Some(tx),
+                    y: Some(ty),
+                    z: Some(return_z),
+                    tool_name: active_tool_name.clone(),
+                    setup_title: expected_setup.map(|s| s.title.clone()).unwrap_or_default(),
+                    step_index: cur_step_index,
+                    step_title: cur_step_title.clone(),
+                    op_kind: "rapid".into(),
+                    source_line: line_no,
+                    ..Default::default()
+                });
+            }
             cur_x = tx;
             cur_y = ty;
-            cur_z = r_plane;
+            cur_z = return_z;
             continue;
         }
 
@@ -2995,6 +3502,8 @@ fn replay_and_verify_mill_setup(
                 "thread_mill"
             } else if tool_type == "face_mill" {
                 "face_mill"
+            } else if tool_type == "chamfer_mill" {
+                "edge_break"
             } else {
                 "cut"
             };
@@ -3018,7 +3527,7 @@ fn replay_and_verify_mill_setup(
                     })
                 });
             if !is_probe_tool {
-                sim_moves.push(Move {
+                let raw_move = Move {
                     kind: sim_kind.into(),
                     x: Some(next_x),
                     y: Some(next_y),
@@ -3039,7 +3548,141 @@ fn replay_and_verify_mill_setup(
                         serde_json::Value::Null
                     },
                     ..Default::default()
-                });
+                };
+
+                // Track G41/G42/G40 + D cutter-radius compensation for closed-loop cutter-center simulation
+                let line_crc_cmd: Option<i8> = if pl.has_g(41) {
+                    Some(1)
+                } else if pl.has_g(42) {
+                    Some(-1)
+                } else if pl.has_g(40) {
+                    Some(0)
+                } else {
+                    None
+                };
+                if !is_siemens {
+                    if let Some(d_raw) = pl.d {
+                        crc_d_reg = Some(d_raw.round().max(0.0) as usize);
+                    }
+                }
+
+                let resolve_crc_radius = |d_reg: Option<usize>| -> f64 {
+                    // 1. Explicit REF header annotation (`WEAR ... START D=0.000` vs `CTRL ... SET R=...`)
+                    if let Some(d_num) = d_reg {
+                        if let Some(&r_ref) = ref_d_offsets.get(&d_num) {
+                            return r_ref;
+                        }
+                    }
+                    if let Some(tn) = active_tool_name.as_deref() {
+                        if let Some(&r_ref) = ref_tool_crc_offsets.get(&tn.to_ascii_uppercase()) {
+                            return r_ref;
+                        }
+                        // 2. Program tool/op declared comp_mode: wear => controller D register is 0.000 nominal
+                        let tool_is_wear = prog
+                            .tools
+                            .get(tn)
+                            .and_then(|tf| tf.get("comp_mode"))
+                            .and_then(EvalVal::as_str)
+                            .is_some_and(|m| m.eq_ignore_ascii_case("wear"));
+                        let step_op_is_wear = exp_setup
+                            .and_then(|es| es.steps.iter().find(|s| s.index == cur_step_index))
+                            .is_some_and(|st| {
+                                st.ops.iter().any(|op| {
+                                    op.fields
+                                        .get("comp_mode")
+                                        .and_then(EvalVal::as_str)
+                                        .is_some_and(|m| m.eq_ignore_ascii_case("wear"))
+                                })
+                            });
+                        let step_op_is_ctrl = exp_setup
+                            .and_then(|es| es.steps.iter().find(|s| s.index == cur_step_index))
+                            .is_some_and(|st| {
+                                st.ops.iter().any(|op| {
+                                    op.fields
+                                        .get("comp_mode")
+                                        .and_then(EvalVal::as_str)
+                                        .is_some_and(|m| m.eq_ignore_ascii_case("controller"))
+                                })
+                            });
+                        if (tool_is_wear || step_op_is_wear) && !step_op_is_ctrl {
+                            return 0.0;
+                        }
+                    }
+                    if d_reg == Some(0) {
+                        return 0.0;
+                    }
+                    // 3. Look up tool diameter by matching D register in slot_map, else active tool radius
+                    if let Some(d_num) = d_reg {
+                        let d_tool = slot_map
+                            .iter()
+                            .find(|(_, sl)| sl.d_offset() == d_num)
+                            .map(|(k, _)| k.as_str());
+                        if let Some(d_tn) = d_tool {
+                            if let Some(dia) = prog
+                                .tools
+                                .get(d_tn)
+                                .and_then(|tf| q_val(tf.get("dia"), &[Dimension::Length, Dimension::Diameter]))
+                            {
+                                return (dia * 0.5).max(0.0);
+                            }
+                        }
+                    }
+                    tool_r.max(0.0)
+                };
+
+                let crc_block = CrcReplayBlock {
+                    from: [cur_x, cur_y, cur_z],
+                    to: [next_x, next_y, next_z],
+                    mode,
+                    i: pl.i,
+                    j: pl.j,
+                    r: pl.r.or(pl.cr),
+                    flip_arcs,
+                    template: raw_move.clone(),
+                };
+
+                match line_crc_cmd {
+                    Some(new_side) if new_side != 0 => {
+                        if crc_side != 0 && crc_side != new_side {
+                            flush_crc_span(&mut crc_span, &mut sim_moves);
+                        }
+                        crc_side = new_side;
+                        let offset_r = resolve_crc_radius(crc_d_reg);
+                        if offset_r > 1e-4 {
+                            if let Some(ref mut sp) = crc_span {
+                                sp.blocks.push(crc_block);
+                            } else {
+                                crc_span = Some(CrcReplaySpan {
+                                    side: new_side,
+                                    offset_r,
+                                    entry_pos: [cur_x, cur_y, cur_z],
+                                    has_lead_out: false,
+                                    blocks: vec![crc_block],
+                                });
+                            }
+                        } else {
+                            flush_crc_span(&mut crc_span, &mut sim_moves);
+                            sim_moves.push(raw_move);
+                        }
+                    }
+                    Some(0) => {
+                        if let Some(ref mut sp) = crc_span {
+                            sp.has_lead_out = true;
+                            sp.blocks.push(crc_block);
+                            flush_crc_span(&mut crc_span, &mut sim_moves);
+                        } else {
+                            sim_moves.push(raw_move);
+                        }
+                        crc_side = 0;
+                    }
+                    _ => {
+                        if let Some(ref mut sp) = crc_span {
+                            sp.blocks.push(crc_block);
+                        } else {
+                            sim_moves.push(raw_move);
+                        }
+                    }
+                }
             }
 
             cur_x = next_x;
@@ -3047,6 +3690,8 @@ fn replay_and_verify_mill_setup(
             cur_z = next_z;
         }
     }
+
+    flush_crc_span(&mut crc_span, &mut sim_moves);
 
     if is_siemens {
         if !saw_siemens_header && !saw_o {
