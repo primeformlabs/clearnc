@@ -212,13 +212,17 @@ program "Issue43_Piloted_Enlargement" {{
 }}
 stock {{ form: block, size: (120mm, 80mm, 30mm) }}
 tools {{
-  tool drill_65 {{ pocket: 1, type: twist_drill, dia: 6.5mm, angle: 118deg, max_depth: 35mm, reach: 42mm, depth_ref: full_dia, material: hss_oxide, coolant_type: external }}
-  tool drill_90 {{ pocket: 2, type: twist_drill, dia: 9.0mm, angle: 118deg, max_depth: 35mm, reach: 45mm, depth_ref: full_dia, material: hss, coolant_type: external }}
+  tool spot_10 {{ pocket: 1, type: spot_drill, dia: 10mm, angle: 120deg, material: hss_co, reach: 30mm }}
+  tool drill_65 {{ pocket: 2, type: twist_drill, dia: 6.5mm, angle: 118deg, max_depth: 35mm, reach: 42mm, depth_ref: full_dia, material: hss_oxide, coolant_type: external }}
+  tool drill_90 {{ pocket: 3, type: twist_drill, dia: 9.0mm, angle: 118deg, max_depth: 35mm, reach: 45mm, depth_ref: full_dia, material: hss, coolant_type: external }}
 }}
 setup "Op 1" (axis: +Z) {{
   workholding {{ type: vise, grip_z: 10mm, jaw_top_z: -20mm }}
   datum {{ work_offset: "G54", x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }}
   safety {{ retract_z: 30mm, clearance_z: 2mm, cut_direction: climb }}
+  step "Spot" {{
+    spot_drill {{ tool: spot_10, at: [(0mm, 0mm)], z_top: 0mm, depth: 1.5mm, speed: 400 rpm, feed: 35 mm/min, coolant: flood }}
+  }}
   step "Pilot 6.5" {{
     drill {{ tool: drill_65, at: [(0mm, 0mm)], z_top: 0mm, depth: 20.5mm, peck: 1.5mm, speed: 430 rpm, feed: 45 mm/min, coolant: flood }}
   }}

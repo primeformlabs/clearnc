@@ -1206,7 +1206,7 @@ pub fn build_schema() -> ClearncSchema {
                 p("body_dia", "mm", false, Some("8mm"), "8mm", "Countersink body diameter for stepped center_drill tools (e.g. 8mm for an ISO 3.15x8 center drill)", &[]),
                 p("pilot_len", "mm", false, Some("3.15mm"), "3.15mm", "Pilot tip length before the countersink cone begins on center_drill tools", &[]),
                 p("angle", "deg", false, Some("118deg"), "118deg", "Included cone/point angle (defaults: 60deg center_drill, 90deg spot_drill/countersink/chamfer_mill, 118deg twist_drill — set 135deg for HSS-Co or 140deg for carbide drills)", &["60deg", "90deg", "118deg", "135deg", "140deg"]),
-                p("material", "enum", false, Some("carbide"), "hss_co", "Tool cutting substrate for speed/feed/peck validation (hss, hss_co, carbide, coated_carbide, indexable, cbn, ceramic, pcd)", &["hss", "hss_co", "carbide", "coated_carbide", "indexable", "cbn", "ceramic", "pcd"]),
+                p("material", "enum", false, Some("carbide"), "hss_co", "Tool cutting substrate for speed/feed/peck validation (hss, hss_oxide, hss_co, carbide, coated_carbide, indexable, cbn, ceramic, pcd)", &["hss", "hss_oxide", "hss_co", "carbide", "coated_carbide", "indexable", "cbn", "ceramic", "pcd"]),
                 p("coolant_type", "enum", false, Some("external"), "external", "Tool coolant delivery capability (external/flood vs tsc/through_spindle)", &["external", "flood", "tsc", "through_spindle", "mql", "air", "dry"]),
                 p("tip_dia", "mm", false, Some("6mm"), "6mm", "Ruby stylus tip diameter for touch_probe tools", &[]),
                 p("flutes", "count", false, Some("3"), "3", "Number of cutting flutes", &[]),

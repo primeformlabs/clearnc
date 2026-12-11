@@ -175,6 +175,10 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
         // automatically raises its `z_top` to `uncut_rim_top_z` and never plunges/rapids into
         // the unfaced outer rim.
         let mut trimmed_face_rim: Option<((f64, f64, f64, f64), f64)> = None;
+        // Cache one consistent profile-aware face_mill trim plan per logical multi-stage face_mill op
+        // (keyed by source span `(line, col)`) so Stage 1A and Stage 1B share identical Y-row grids.
+        let mut ms_face_trim_cache: HashMap<(usize, usize), Option<ProfileAwareFacePlan>> =
+            HashMap::new();
         let mut deepest_emitted_cut_z: f64 = initial_deepest_cut_z;
         let setup_has_clamps = setup.workholding.get("clamps").is_some()
             || setup.workholding.get("keep_out").is_some()
@@ -3006,28 +3010,39 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                         let eff_sy_fm = sy + 2.0 * visual_margin_mm;
                         let fm_step_down = q_or(op.fields.get("step_down"), 1.0).max(0.1);
                         let profile_trim_plan = if fm_bounds.is_none() && eff_fz > tz + 1e-6 {
-                            let ds_env = collect_downstream_profile_envelope(
-                                prog,
-                                setup,
-                                step_idx_in_setup,
-                                op_idx_in_step,
-                                tz,
-                            );
-                            ds_env.and_then(|env| {
-                                plan_profile_aware_face_mill(
-                                    op,
-                                    tool,
-                                    &prog.material,
-                                    eff_sx_fm,
-                                    eff_sy_fm,
-                                    cut_dir,
-                                    eff_fz,
+                            let compute_plan = || {
+                                let ds_env = collect_downstream_profile_envelope(
+                                    prog,
+                                    setup,
+                                    step_idx_in_setup,
+                                    op_idx_in_step,
                                     tz,
-                                    fm_step_down,
-                                    feed,
-                                    &env,
-                                )
-                            })
+                                );
+                                ds_env.and_then(|env| {
+                                    plan_profile_aware_face_mill(
+                                        op,
+                                        tool,
+                                        &prog.material,
+                                        eff_sx_fm,
+                                        eff_sy_fm,
+                                        cut_dir,
+                                        eff_fz,
+                                        tz,
+                                        fm_step_down,
+                                        feed,
+                                        &env,
+                                    )
+                                })
+                            };
+                            if ms_stage_idx.is_some() {
+                                let cache_key = (op.span.line, op.span.column);
+                                ms_face_trim_cache
+                                    .entry(cache_key)
+                                    .or_insert_with(compute_plan)
+                                    .clone()
+                            } else {
+                                compute_plan()
+                            }
                         } else {
                             None
                         };
@@ -3233,9 +3248,15 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                     z_cur = z_next;
                                 }
                             }
-                            // Issue #46 Item #5: Once the final stage of face_mill clears all raised stock
-                            // down to Z <= 0, restore dynamic R-plane/clearance back to base_clearance_z!
-                            if ms_emit_cad && tz <= 1e-4 {
+                            // Issue #46 Item #5 + Issue #41 safety guard: Once the final stage of a
+                            // full-stock face_mill clears all raised stock down to Z <= 0, restore dynamic
+                            // R-plane/clearance back to base_clearance_z (never drop clearance if selective
+                            // `fm_bounds` or `trimmed_face_rim` left raised unfaced stock outside!).
+                            if ms_emit_cad
+                                && tz <= 1e-4
+                                && fm_bounds.is_none()
+                                && trimmed_face_rim.is_none()
+                            {
                                 clearance_z = base_clearance_z;
                             }
                         } else {
@@ -6196,12 +6217,24 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                                         let c_in = (path.start.0 + n_s.0 * req_r, path.start.1 + n_s.1 * req_r);
                                                         let a_in = (c_in.0 - t_s.0 * req_r, c_in.1 - t_s.1 * req_r);
                                                         let l_in = (a_in.0 + n_s.0 * lin_d, a_in.1 + n_s.1 * lin_d);
+                                                        let arc_in_mid = (
+                                                            c_in.0 + (-t_s.0 - n_s.0) * req_r * std::f64::consts::FRAC_1_SQRT_2,
+                                                            c_in.1 + (-t_s.1 - n_s.1) * req_r * std::f64::consts::FRAC_1_SQRT_2,
+                                                        );
                                                         let c_out = (ep.0 + n_e.0 * req_r, ep.1 + n_e.1 * req_r);
                                                         let a_out = (c_out.0 + t_e.0 * req_r, c_out.1 + t_e.1 * req_r);
                                                         let l_out = (a_out.0 + n_e.0 * lin_d, a_out.1 + n_e.1 * lin_d);
+                                                        let arc_out_mid = (
+                                                            c_out.0 + (t_e.0 - n_e.0) * req_r * std::f64::consts::FRAC_1_SQRT_2,
+                                                            c_out.1 + (t_e.1 - n_e.1) * req_r * std::f64::consts::FRAC_1_SQRT_2,
+                                                        );
                                                         let ok = seg_clear_clamps(l_in, a_in)
+                                                            && seg_clear_clamps(a_in, arc_in_mid)
+                                                            && seg_clear_clamps(arc_in_mid, path.start)
                                                             && seg_clear_clamps(a_in, path.start)
                                                             && seg_clear_clamps(a_in, c_in)
+                                                            && seg_clear_clamps(ep, arc_out_mid)
+                                                            && seg_clear_clamps(arc_out_mid, a_out)
                                                             && seg_clear_clamps(ep, a_out)
                                                             && seg_clear_clamps(ep, c_out)
                                                             && seg_clear_clamps(a_out, l_out);
@@ -6224,7 +6257,11 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                                     None
                                                 };
                                             if let Some(eff_arc_r) = crc_plan {
-                                                let hop_z = if z_pass_idx == 0 && p_idx == 0 {
+                                                let is_closed_crc = crate::profile_opt::is_closed_path(path);
+                                                let hop_z = if (z_pass_idx == 0 && p_idx == 0)
+                                                    || !is_closed_crc
+                                                    || (split_stage_ctx.is_some() && p_idx > 0)
+                                                {
                                                     retract_z
                                                 } else {
                                                     safe_link_z
@@ -14688,8 +14725,12 @@ fn collect_downstream_profile_envelope(
     let mut y1 = f64::NEG_INFINITY;
     let mut has_outer_profile = false;
     let mut profile_ops: Vec<DownstreamProfileOpSpec> = Vec::new();
+    let mut seen_profile_ops: std::collections::HashSet<(usize, usize, String, i64, i64, i64)> =
+        std::collections::HashSet::new();
 
     // First pass: find closed downstream `profile_outside` ops cutting below `face_to_z`.
+    // Deduplicate split multi-stage clones by `(span.line, span.col, contour, lw, z_top, z_bot)`
+    // so Stage 1A does not double-count `dt_profile` relative to Stage 1B!
     for (s_idx, st) in setup.steps.iter().enumerate() {
         if s_idx < cur_step_idx {
             continue;
@@ -14738,6 +14779,18 @@ fn collect_downstream_profile_envelope(
                 perim += (b.0 - a.0).hypot(b.1 - a.1);
             }
             has_outer_profile = true;
+
+            let dedup_key = (
+                dop.span.line,
+                dop.span.column,
+                cname.to_string(),
+                (lw * 1000.0).round() as i64,
+                (p_zt * 1000.0).round() as i64,
+                (p_zb * 1000.0).round() as i64,
+            );
+            if !seen_profile_ops.insert(dedup_key) {
+                continue;
+            }
 
             let p_sd = q_or(dop.fields.get("step_down"), 5.0).max(0.1);
             let p_tool = dop
@@ -14820,6 +14873,7 @@ fn collect_downstream_profile_envelope(
 }
 
 /// Optimized profile-aware `face_mill` plan (Issue #41).
+#[derive(Clone)]
 struct ProfileAwareFacePlan {
     along_y: bool,
     long_lo: f64,

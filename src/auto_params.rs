@@ -1749,7 +1749,7 @@ pub fn apply_turning_auto_params(
                         (vc_min * 0.72).max(20.0)
                     } else if matches!(kind.as_str(), "part_off" | "part_transfer")
                         && env.work_hardening
-                        && !matches!(substrate, "hss" | "hss_co")
+                        && !matches!(substrate, "hss" | "hss_oxide" | "hss_co")
                     {
                         vc_min.max(50.0)
                     } else {

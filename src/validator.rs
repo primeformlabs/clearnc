@@ -5548,37 +5548,47 @@ fn validate_milling_cutting_load(
                         Some(st_title),
                         Some("Check for a feed/RPM typo; typical drilling feed is 1–3% of drill diameter per revolution."),
                     );
-                } else if is_plain_hss_stainless_drill && tdia >= 4.0 && fpr > 0.12 + 1e-6 {
-                    let severity = if fpr > 0.14 + 1e-6 {
-                        "severe risk of outer-corner heat, chip welding, and torsional snap"
-                    } else {
-                        "outer-corner heat, chip welding, and torsional snap risk"
-                    };
-                    report.add_warning(
-                        "CNC-M14",
-                        "mill_drill_feed_too_high",
-                        format!(
-                            "Operation '{}' feed-per-rev ({fpr:.3} mm/rev at {vf:.0} mm/min, {rpm:.0} rpm) exceeds 0.12 mm/rev limit for {substrate} Ø{tdia:.1}mm '{tool_name}' in {} — {severity}.",
-                            op.kind, env.name
-                        ),
-                        Some(op.span),
-                        Some(s_title),
-                        Some(st_title),
-                        Some("Reduce feed rate so feed-per-rev stays within 0.08–0.11 mm/rev for plain HSS in Stainless Steel."),
-                    );
-                } else if is_plain_hss_stainless_drill && tdia >= 4.0 && fpr < 0.075 - 1e-6 {
-                    report.add_warning(
-                        "CNC-M14",
-                        "mill_drill_rubbing_work_hardening",
-                        format!(
-                            "Operation '{}' feed-per-rev ({fpr:.3} mm/rev at {vf:.0} mm/min, {rpm:.0} rpm) is below 0.075 mm/rev minimum for {substrate} Ø{tdia:.1}mm '{tool_name}' in {} — rubbing, work-hardening, and stringy gummy ribbons.",
-                            op.kind, env.name
-                        ),
-                        Some(op.span),
-                        Some(s_title),
-                        Some(st_title),
-                        Some("Target 0.08–0.11 mm/rev (adjust feed or RPM proportionally) so the plain HSS drill shears clean chips."),
-                    );
+                } else if is_plain_hss_stainless_drill && op.kind == "drill" && tdia >= 2.0 {
+                    let (opt_min, opt_max, low_lim, warn_lim, risk_lim) =
+                        crate::process_health::plain_hss_stainless_drill_fpr_limits(tdia);
+                    if fpr > warn_lim + 1e-6 {
+                        let severity = if fpr > risk_lim + 1e-6 {
+                            "severe risk of outer-corner heat, chip welding, and torsional snap"
+                        } else {
+                            "outer-corner heat, chip welding, and torsional snap risk"
+                        };
+                        let hint = format!(
+                            "Reduce feed rate so feed-per-rev stays within {opt_min:.2}–{opt_max:.2} mm/rev for plain HSS Ø{tdia:.1}mm in Stainless Steel."
+                        );
+                        report.add_warning(
+                            "CNC-M14",
+                            "mill_drill_feed_too_high",
+                            format!(
+                                "Operation '{}' feed-per-rev ({fpr:.3} mm/rev at {vf:.0} mm/min, {rpm:.0} rpm) exceeds {warn_lim:.3} mm/rev limit for {substrate} Ø{tdia:.1}mm '{tool_name}' in {} — {severity}.",
+                                op.kind, env.name
+                            ),
+                            Some(op.span),
+                            Some(s_title),
+                            Some(st_title),
+                            Some(&hint),
+                        );
+                    } else if fpr < low_lim - 1e-6 {
+                        let hint = format!(
+                            "Target {opt_min:.2}–{opt_max:.2} mm/rev (adjust feed or RPM proportionally) so the plain HSS drill shears clean chips."
+                        );
+                        report.add_warning(
+                            "CNC-M14",
+                            "mill_drill_rubbing_work_hardening",
+                            format!(
+                                "Operation '{}' feed-per-rev ({fpr:.3} mm/rev at {vf:.0} mm/min, {rpm:.0} rpm) is below {low_lim:.3} mm/rev minimum for {substrate} Ø{tdia:.1}mm '{tool_name}' in {} — rubbing, work-hardening, and stringy gummy ribbons.",
+                                op.kind, env.name
+                            ),
+                            Some(op.span),
+                            Some(s_title),
+                            Some(st_title),
+                            Some(&hint),
+                        );
+                    }
                 } else if env.work_hardening && fpr < (0.006 * tdia).max(0.02) {
                     report.add_warning(
                         "CNC-M14",

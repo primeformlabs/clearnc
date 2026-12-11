@@ -362,11 +362,20 @@ pub fn extract_under_supports(
     setup: &ExpandedSetup,
 ) -> Vec<UnderSupportBox> {
     let default_z_top = eval_mm(setup.workholding.get("parallels_top_z")).unwrap_or_else(|| {
-        let stock_h = match prog.stock.get("size") {
-            Some(EvalVal::Tuple(v)) if v.len() >= 3 => eval_mm(v.get(2)).unwrap_or(20.0),
-            _ => 20.0,
-        };
-        -stock_h.abs()
+        let z_zero_is_bottom = setup
+            .datum
+            .get("z_zero")
+            .and_then(EvalVal::as_str)
+            .is_some_and(|z| matches!(z, "stock_bottom" | "bottom" | "vise_jaw"));
+        if z_zero_is_bottom {
+            0.0
+        } else {
+            let stock_h = match prog.stock.get("size") {
+                Some(EvalVal::Tuple(v)) if v.len() >= 3 => eval_mm(v.get(2)).unwrap_or(20.0),
+                _ => 20.0,
+            };
+            -stock_h.abs()
+        }
     });
     let mut out = Vec::new();
     let mut seq = 0usize;

@@ -548,18 +548,11 @@ impl MaterialFamily {
     fn mill_hole_fpr_window(self, op_kind: &str, tdia_mm: f64, substrate: &str) -> (f64, f64) {
         let d = tdia_mm.max(1.0);
         if matches!(self, Self::Stainless)
-            && op_kind != "ream"
+            && matches!(op_kind, "drill" | "cross_drill" | "axial_drill")
             && matches!(substrate, "hss" | "hss_oxide")
         {
-            // Plain uncoated / steam-oxide M2 HSS in austenitic Stainless Steel (Issue #43):
-            // Optimal 0.08–0.11 mm/rev for standard drills (>= Ø4mm); scales down smoothly for micro drills.
-            if d >= 4.0 {
-                return (0.08, 0.11);
-            }
-            return (
-                (0.020 * d).clamp(0.03, 0.08),
-                (0.028 * d).clamp(0.05, 0.11),
-            );
+            let (opt_min, opt_max, _, _, _) = plain_hss_stainless_drill_fpr_limits(d);
+            return (opt_min, opt_max);
         }
         self.lathe_feed_window(if op_kind == "ream" { "ream" } else { "drill" }, d)
     }
@@ -1686,29 +1679,31 @@ fn evaluate_milling_op(
             };
             let (f_st, f_nt) = if is_plain_hss_stainless_drill
                 && matches!(kind, "drill" | "cross_drill" | "axial_drill")
-                && tdia >= 4.0
+                && tdia >= 2.0
             {
-                if fpr > 0.14 + 1e-6 {
+                let (opt_min, opt_max, low_lim, warn_lim, risk_lim) =
+                    plain_hss_stainless_drill_fpr_limits(tdia);
+                if fpr > risk_lim + 1e-6 {
                     (
                         "risk".to_string(),
                         Some(format!(
-                            "Drill feed ({fpr:.3} mm/rev) exceeds 0.14 mm/rev risk limit for {substrate} in {} — severe outer-corner heat, chip welding, and torsional snap risk",
+                            "Drill feed ({fpr:.3} mm/rev) exceeds {risk_lim:.3} mm/rev risk limit for {substrate} Ø{tdia:.1}mm in {} — severe outer-corner heat, chip welding, and torsional snap risk",
                             fam.display_name()
                         )),
                     )
-                } else if fpr > 0.12 + 1e-6 {
+                } else if fpr > warn_lim + 1e-6 {
                     (
                         "high".to_string(),
                         Some(format!(
-                            "Drill feed ({fpr:.3} mm/rev) exceeds 0.12 mm/rev safe limit for {substrate} in {} — outer-corner heat / chip welding risk (target 0.08–0.11 mm/rev)",
+                            "Drill feed ({fpr:.3} mm/rev) exceeds {warn_lim:.3} mm/rev safe limit for {substrate} Ø{tdia:.1}mm in {} — outer-corner heat / chip welding risk (target {opt_min:.2}–{opt_max:.2} mm/rev)",
                             fam.display_name()
                         )),
                     )
-                } else if fpr < 0.075 - 1e-6 {
+                } else if fpr < low_lim - 1e-6 {
                     (
                         "low".to_string(),
                         Some(format!(
-                            "Drill feed ({fpr:.3} mm/rev) below 0.075 mm/rev minimum for {substrate} in {} — rubbing, work-hardening, and stringy gummy ribbons",
+                            "Drill feed ({fpr:.3} mm/rev) below {low_lim:.3} mm/rev minimum for {substrate} Ø{tdia:.1}mm in {} — rubbing, work-hardening, and stringy gummy ribbons",
                             fam.display_name()
                         )),
                     )
@@ -1999,7 +1994,7 @@ fn evaluate_milling_op(
                     .and_then(|t| q_val(t.get("flute_len"), &[Dimension::Length]))
                     .unwrap_or(tdia * 2.0);
                 let hem_cap = if is_zero_stock_bore_spring {
-                    (flute_len * 0.95).max(tdia * 1.5)
+                    (flute_len * 0.95).min(tdia * 2.5)
                 } else {
                     (flute_len * 0.92).min(tdia * 2.2)
                 };
@@ -2034,7 +2029,7 @@ fn evaluate_milling_op(
                 && matches!(substrate, "hss" | "hss_oxide")
                 && !is_tsc
             {
-                let risk_q = tdia * 0.40;
+                let risk_q = (tdia * 0.40).max(ap_max * 1.25);
                 if val > risk_q + 1e-6 {
                     (
                         "risk".to_string(),
@@ -2172,7 +2167,8 @@ fn evaluate_milling_op(
                 if actual_vc > vc_opt_max {
                     k_pack *= 1.0 + ((actual_vc / vc_opt_max.max(1.0)) - 1.0) * 1.4;
                 }
-                if is_hss && fpr < 0.095 {
+                let light_fpr_floor = (0.0145 * tdia).clamp(0.045, 0.095);
+                if is_hss && fpr < light_fpr_floor {
                     k_pack *= 1.35;
                 }
             } else if peck_ratio > 1.5 && ld_ratio >= 3.0 && !is_tsc {
@@ -2184,7 +2180,7 @@ fn evaluate_milling_op(
             let d_core = 0.50 * tdia;
             let wp_mm3 = (PI * d_core.powi(3)) / 16.0;
             let tau_y_mpa = match substrate {
-                "hss" => 720.0,
+                "hss" | "hss_oxide" => 720.0,
                 "hss_co" => 820.0,
                 _ => 950.0,
             };
@@ -2917,6 +2913,28 @@ pub(crate) fn mill_peck_window_for(
     let fam = MaterialFamily::from_mechanics_name(mech.name);
     let sub = tool.map(tool_substrate_class).unwrap_or("carbide");
     fam.mill_peck_window(tdia_mm, sub, is_tsc)
+}
+
+/// Plain uncoated (`hss`) / steam-oxide (`hss_oxide`) M2 HSS twist-drill feed-per-rev limits
+/// `(opt_min, opt_max, low_floor, high_warn, risk_ceil)` in austenitic Stainless Steel.
+/// Keeps the shop-floor verified fixed `0.08–0.11` band (`0.075 / 0.12 / 0.14` limits) for
+/// Ø6–10.5mm drills and scales smoothly below 6mm and above 10.5mm.
+pub(crate) fn plain_hss_stainless_drill_fpr_limits(tdia_mm: f64) -> (f64, f64, f64, f64, f64) {
+    let d = tdia_mm.max(1.0);
+    let scale = if d < 6.0 {
+        (d / 6.0).clamp(0.35, 1.0)
+    } else if d > 10.5 {
+        (d / 10.5).powf(0.65).clamp(1.0, 1.8)
+    } else {
+        1.0
+    };
+    (
+        (0.080 * scale * 1000.0).round() / 1000.0,
+        (0.110 * scale * 1000.0).round() / 1000.0,
+        (0.075 * scale * 1000.0).round() / 1000.0,
+        (0.120 * scale * 1000.0).round() / 1000.0,
+        (0.140 * scale * 1000.0).round() / 1000.0,
+    )
 }
 
 pub(crate) fn mill_hole_fpr_window_for(
