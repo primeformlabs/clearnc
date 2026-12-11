@@ -169,6 +169,11 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
         let mut op2_extra_cleared: Vec<crate::rest_stock2d::ClearedRecord> = Vec::new();
         let mut setup_face_from_max: Option<f64> = None;
         let mut setup_face_to_min: Option<f64> = None;
+        // Issue #41: When profile-aware `face_mill` trims unused outer scrap margins,
+        // track `(trimmed_bounds, uncut_rim_top_z)` so downstream `profile_outside` roughing
+        // automatically raises its `z_top` to `uncut_rim_top_z` and never plunges/rapids into
+        // the unfaced outer rim.
+        let mut trimmed_face_rim: Option<((f64, f64, f64, f64), f64)> = None;
         let mut deepest_emitted_cut_z: f64 = initial_deepest_cut_z;
         let setup_has_clamps = setup.workholding.get("clamps").is_some()
             || setup.workholding.get("keep_out").is_some()
@@ -491,7 +496,7 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
             }
         }
 
-        for step in &setup.steps {
+        for (step_idx_in_setup, step) in setup.steps.iter().enumerate() {
             let mut skip_hole_ops_until: usize = 0;
             for (op_idx_in_step, op) in step.ops.iter().enumerate() {
                 if op_idx_in_step < skip_hole_ops_until {
@@ -2996,13 +3001,81 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                             .map(|q| q.value.round() as usize);
                         let fm_bounds =
                             crate::workholding_stages::face_mill_boundary_bounds(prog, op, cut_dir);
+                        let eff_sx_fm = sx + 2.0 * visual_margin_mm;
+                        let eff_sy_fm = sy + 2.0 * visual_margin_mm;
+                        let fm_step_down = q_or(op.fields.get("step_down"), 1.0).max(0.1);
+                        let profile_trim_plan = if fm_bounds.is_none() && eff_fz > tz + 1e-6 {
+                            let ds_env = collect_downstream_profile_envelope(
+                                prog,
+                                setup,
+                                step_idx_in_setup,
+                                op_idx_in_step,
+                                tz,
+                            );
+                            ds_env.and_then(|env| {
+                                plan_profile_aware_face_mill(
+                                    op,
+                                    tool,
+                                    &prog.material,
+                                    eff_sx_fm,
+                                    eff_sy_fm,
+                                    cut_dir,
+                                    eff_fz,
+                                    tz,
+                                    fm_step_down,
+                                    feed,
+                                    &env,
+                                )
+                            })
+                        } else {
+                            None
+                        };
                         let plan_tz = q_opt(op.fields.get("_ms_plan_to_z")).unwrap_or(tz);
                         let staged_segs_opt = ms_stage_idx.and_then(|s_idx| {
-                            let eff_sx = sx + 2.0 * visual_margin_mm;
-                            let eff_sy = sy + 2.0 * visual_margin_mm;
-                            let layout = crate::workholding_stages::compute_face_mill_pass_layout_in_bounds(
-                                op, tool, eff_sx, eff_sy, cut_dir, fm_bounds,
-                            );
+                            let eff_sx = eff_sx_fm;
+                            let eff_sy = eff_sy_fm;
+                            let (ms_pass_ys, ms_ae_each, ms_x_left, ms_x_right, ms_is_one_way, ms_bounds) =
+                                if let Some(ref tp) = profile_trim_plan {
+                                    if !tp.along_y {
+                                        let is_ow = op
+                                            .fields
+                                            .get("pattern")
+                                            .and_then(EvalVal::as_str)
+                                            .is_some_and(|p| p.eq_ignore_ascii_case("one_way"));
+                                        (
+                                            tp.pass_cross.clone(),
+                                            tp.ae_each,
+                                            tp.long_lo,
+                                            tp.long_hi,
+                                            is_ow,
+                                            Some(tp.trimmed_bounds),
+                                        )
+                                    } else {
+                                        let layout = crate::workholding_stages::compute_face_mill_pass_layout_in_bounds(
+                                            op, tool, eff_sx, eff_sy, cut_dir, fm_bounds,
+                                        );
+                                        (
+                                            layout.pass_ys,
+                                            layout.ae_each,
+                                            layout.x_left,
+                                            layout.x_right,
+                                            layout.is_one_way,
+                                            fm_bounds,
+                                        )
+                                    }
+                                } else {
+                                    let layout = crate::workholding_stages::compute_face_mill_pass_layout_in_bounds(
+                                        op, tool, eff_sx, eff_sy, cut_dir, fm_bounds,
+                                    );
+                                    (
+                                        layout.pass_ys,
+                                        layout.ae_each,
+                                        layout.x_left,
+                                        layout.x_right,
+                                        layout.is_one_way,
+                                        fm_bounds,
+                                    )
+                                };
                             crate::workholding_stages::extract_stage_config_for_setup(setup).and_then(|cfg| {
                                 let plan = crate::workholding_stages::plan_face_mill_stages_in_bounds(
                                     &cfg,
@@ -3010,17 +3083,25 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                     eff_sy,
                                     tool,
                                     plan_tz,
-                                    &layout.pass_ys,
-                                    layout.ae_each,
-                                    layout.x_left,
-                                    layout.x_right,
-                                    layout.is_one_way,
+                                    &ms_pass_ys,
+                                    ms_ae_each,
+                                    ms_x_left,
+                                    ms_x_right,
+                                    ms_is_one_way,
                                     cut_dir,
-                                    fm_bounds,
+                                    ms_bounds,
                                 );
                                 plan.stage_passes.get(s_idx).cloned()
                             })
                         });
+                        if let Some(ref tp) = profile_trim_plan {
+                            if eff_fz > tz + 1e-6 {
+                                trimmed_face_rim = Some((
+                                    tp.trimmed_bounds,
+                                    trimmed_face_rim.map_or(eff_fz, |(_, prev_z)| prev_z.max(eff_fz)),
+                                ));
+                            }
+                        }
                         if let Some(ref segs) = staged_segs_opt {
                             let step_down = q_or(op.fields.get("step_down"), 1.0).max(0.1);
                             let ms_emit_cad = op
@@ -3122,6 +3203,7 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                 eff_sx,
                                 eff_sy,
                                 fm_bounds,
+                                profile_trim_plan.as_ref(),
                                 retract_z,
                                 clearance_z,
                                 cut_dir,
@@ -4816,10 +4898,44 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                             let ins = op.fields.get("side").and_then(EvalVal::as_str) == Some("inside");
                             (zf, zf - (sz + tip_off), (sz + tip_off).max(0.1), ins, if ins { -center_off } else { center_off }, 0.0)
                         } else {
-                            let zt = q_or(op.fields.get("z_top"), 0.0);
+                            let mut zt = q_or(op.fields.get("z_top"), 0.0);
                             let zb = q_opt(op.fields.get("z_bottom"))
                                 .or_else(|| q_opt(op.fields.get("depth")).map(|d| zt - d.abs()))
                                 .unwrap_or(-10.0);
+                            // Issue #41: When profile-aware face_mill left an uncut outer scrap rim at
+                            // `rim_z_top`, raise `profile_outside` roughing `z_top` to `rim_z_top` so the
+                            // endmill never rapids or plunges into the unfaced outer rim. Once outer roughing
+                            // has cleared the rim down to `zb`, subsequent finish passes stay at faced `zt`.
+                            if op.kind == "profile_outside" {
+                                if let Some((_rim_bounds, rim_z_top)) = trimmed_face_rim {
+                                    if zt < rim_z_top - 1e-4 {
+                                        let cn_here = op
+                                            .fields
+                                            .get("contour")
+                                            .and_then(EvalVal::as_str)
+                                            .unwrap_or("");
+                                        let si_here = op
+                                            .fields
+                                            .get("_ms_stage_index")
+                                            .and_then(EvalVal::as_qty)
+                                            .map(|q| q.value.round() as usize);
+                                        let already_cleared_rim = !cn_here.is_empty() && {
+                                            let has_key = |sk: Option<usize>| -> bool {
+                                                outer_profile_cleared
+                                                    .get(&(cn_here.to_string(), sk))
+                                                    .is_some_and(|hist| {
+                                                        hist.iter().any(|&(_, hzb)| hzb <= zb + 1e-6)
+                                                    })
+                                            };
+                                            has_key(None)
+                                                || si_here.is_some_and(|si| has_key(Some(si)))
+                                        };
+                                        if !already_cleared_rim {
+                                            zt = zt.max(rim_z_top);
+                                        }
+                                    }
+                                }
+                            }
                             let sd = q_or(op.fields.get("step_down"), 5.0).max(0.1);
                             let lw = q_or(op.fields.get("leave_wall"), 0.0);
                             let ins = op.kind == "profile_inside";
@@ -14282,6 +14398,559 @@ fn compute_face_mill_cross_positions(
     }
 }
 
+/// Mode for Issue #41 profile-aware `face_mill` scrap-margin trimming.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FaceTrimMode {
+    Auto,
+    ForceTrue,
+    ForceFalse,
+}
+
+fn parse_face_trim_mode(op: &ExpandedOp) -> FaceTrimMode {
+    match op.fields.get("trim_to_profile") {
+        None => FaceTrimMode::Auto,
+        Some(v) => {
+            if let Some(b) = v.as_bool() {
+                if b { FaceTrimMode::ForceTrue } else { FaceTrimMode::ForceFalse }
+            } else if let Some(s) = v.as_str() {
+                match s.to_ascii_lowercase().as_str() {
+                    "true" | "on" => FaceTrimMode::ForceTrue,
+                    "false" | "off" => FaceTrimMode::ForceFalse,
+                    _ => FaceTrimMode::Auto,
+                }
+            } else {
+                FaceTrimMode::Auto
+            }
+        }
+    }
+}
+
+struct DownstreamProfileOpSpec {
+    z_top: f64,
+    z_bot: f64,
+    step_down: f64,
+    feed: f64,
+    perim: f64,
+    radial_step: f64,
+}
+
+struct DownstreamProfileEnvelope {
+    bounds: (f64, f64, f64, f64),
+    profile_ops: Vec<DownstreamProfileOpSpec>,
+}
+
+/// Inspect downstream operations in the same setup after a `face_mill` op to extract the
+/// outer envelope of closed `profile_outside` contours (plus any downstream features) for
+/// Issue #41 profile-aware facing optimization.
+fn collect_downstream_profile_envelope(
+    prog: &ExpandedProgram,
+    setup: &crate::expander::ExpandedSetup,
+    cur_step_idx: usize,
+    cur_op_idx: usize,
+    face_to_z: f64,
+) -> Option<DownstreamProfileEnvelope> {
+    let mut x0 = f64::INFINITY;
+    let mut x1 = f64::NEG_INFINITY;
+    let mut y0 = f64::INFINITY;
+    let mut y1 = f64::NEG_INFINITY;
+    let mut has_outer_profile = false;
+    let mut profile_ops: Vec<DownstreamProfileOpSpec> = Vec::new();
+
+    // First pass: find closed downstream `profile_outside` ops cutting below `face_to_z`.
+    for (s_idx, st) in setup.steps.iter().enumerate() {
+        if s_idx < cur_step_idx {
+            continue;
+        }
+        for (o_idx, dop) in st.ops.iter().enumerate() {
+            if s_idx == cur_step_idx && o_idx <= cur_op_idx {
+                continue;
+            }
+            if dop.kind != "profile_outside" {
+                continue;
+            }
+            // Partial `sides:` trims do not remove all four outer scrap margins.
+            let is_all_sides = match dop.fields.get("sides") {
+                None => true,
+                Some(v) => v.as_str() == Some("all"),
+            };
+            if !is_all_sides {
+                continue;
+            }
+            let Some(cname) = dop.fields.get("contour").and_then(EvalVal::as_str) else {
+                continue;
+            };
+            let Some(cont) = prog.contours.get(cname) else {
+                continue;
+            };
+            let p_zt = q_or(dop.fields.get("z_top"), 0.0);
+            let p_zb = q_opt(dop.fields.get("z_bottom"))
+                .or_else(|| q_opt(dop.fields.get("depth")).map(|d| p_zt - d.abs()))
+                .unwrap_or(-10.0);
+            if p_zb >= face_to_z - 0.1 {
+                continue;
+            }
+            let lw = q_or(dop.fields.get("leave_wall"), 0.0).max(0.0);
+            let poly = contour_polyline(cont, lw, &dop.transform, false, "climb");
+            if poly.len() < 3 {
+                continue;
+            }
+            let mut perim = 0.0f64;
+            for i in 0..poly.len() {
+                let a = poly[i];
+                let b = poly[(i + 1) % poly.len()];
+                x0 = x0.min(a.0);
+                x1 = x1.max(a.0);
+                y0 = y0.min(a.1);
+                y1 = y1.max(a.1);
+                perim += (b.0 - a.0).hypot(b.1 - a.1);
+            }
+            has_outer_profile = true;
+
+            let p_sd = q_or(dop.fields.get("step_down"), 5.0).max(0.1);
+            let p_tool = dop
+                .fields
+                .get("tool")
+                .and_then(EvalVal::as_str)
+                .and_then(|tn| prog.tools.get(tn));
+            let p_tdia = p_tool.map_or(10.0, |t| q_or(t.get("dia"), 10.0)).max(1.0);
+            let p_feed = q_opt(dop.fields.get("feed")).unwrap_or(500.0).max(50.0);
+            let p_so = match dop.fields.get("step_over").and_then(EvalVal::as_qty) {
+                Some(q) if q.dimension == Dimension::Percent => (p_tdia * q.value / 100.0).max(0.5),
+                Some(q) => q.value.max(0.5),
+                None => (p_tdia * 0.25).max(1.0),
+            };
+            profile_ops.push(DownstreamProfileOpSpec {
+                z_top: p_zt,
+                z_bot: p_zb,
+                step_down: p_sd,
+                feed: p_feed,
+                perim: perim.max(10.0),
+                radial_step: p_so,
+            });
+        }
+    }
+
+    if !has_outer_profile || !x0.is_finite() || !x1.is_finite() || !y0.is_finite() || !y1.is_finite() {
+        return None;
+    }
+
+    // Second pass: expand envelope if any other downstream feature (hole, pocket, slot, etc.)
+    // lies outside the `profile_outside` contour so we never leave an unfaced boss over it.
+    for (s_idx, st) in setup.steps.iter().enumerate() {
+        if s_idx < cur_step_idx {
+            continue;
+        }
+        for (o_idx, dop) in st.ops.iter().enumerate() {
+            if s_idx == cur_step_idx && o_idx <= cur_op_idx {
+                continue;
+            }
+            if matches!(dop.kind.as_str(), "face_mill" | "profile_outside" | "clamp_swap" | "reclamp" | "pause" | "operator_stop" | "dwell") {
+                continue;
+            }
+            let p_tool = dop
+                .fields
+                .get("tool")
+                .and_then(EvalVal::as_str)
+                .and_then(|tn| prog.tools.get(tn));
+            let tr = p_tool.map_or(5.0, |t| q_or(t.get("dia"), 10.0) * 0.5).max(1.0);
+            if let Some(EvalVal::List(pts)) = dop.fields.get("at") {
+                for pv in pts {
+                    if let Some((px, py)) = tuple_xy(Some(pv)) {
+                        let (tx, ty) = dop.transform.apply_xy(px, py);
+                        x0 = x0.min(tx - tr);
+                        x1 = x1.max(tx + tr);
+                        y0 = y0.min(ty - tr);
+                        y1 = y1.max(ty + tr);
+                    }
+                }
+            }
+            for ck in ["contour", "boundary", "path"] {
+                if let Some(cn) = dop.fields.get(ck).and_then(EvalVal::as_str) {
+                    if let Some(c) = prog.contours.get(cn) {
+                        let poly = contour_polyline(c, 0.0, &dop.transform, false, "climb");
+                        for (px, py) in poly {
+                            x0 = x0.min(px);
+                            x1 = x1.max(px);
+                            y0 = y0.min(py);
+                            y1 = y1.max(py);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Some(DownstreamProfileEnvelope {
+        bounds: (x0, x1, y0, y1),
+        profile_ops,
+    })
+}
+
+/// Optimized profile-aware `face_mill` plan (Issue #41).
+struct ProfileAwareFacePlan {
+    along_y: bool,
+    long_lo: f64,
+    long_hi: f64,
+    pass_cross: Vec<f64>,
+    ae_each: f64,
+    trimmed_bounds: (f64, f64, f64, f64),
+    neg_long_trimmed: bool,
+    pos_long_trimmed: bool,
+    pass1_slotted_first: bool,
+    pass1_slotted_last: bool,
+    slot_feed: f64,
+    /// When BOTH feed ends are trimmed inside raw stock, this `(air_long, air_cross)` point
+    /// lies strictly in open air (`tr + 2.5mm` outside the nearest raw stock edge) so the
+    /// non-center-cutting face mill drops to `z_next` in open air and feeds linearly along a
+    /// single entry lane into the trimmed zone.
+    entry_air_lc: Option<(f64, f64)>,
+    start_at_hi: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_profile_aware_face_mill(
+    op: &ExpandedOp,
+    tool: &HashMap<String, EvalVal>,
+    material: &str,
+    sx: f64,
+    sy: f64,
+    cut_dir: &str,
+    from_z: f64,
+    to_z: f64,
+    step_down: f64,
+    feed: f64,
+    env: &DownstreamProfileEnvelope,
+) -> Option<ProfileAwareFacePlan> {
+    let mode = parse_face_trim_mode(op);
+    if mode == FaceTrimMode::ForceFalse {
+        return None;
+    }
+    let tdia = q_or(tool.get("dia"), 50.0);
+    let tdia_eff = crate::workholding_stages::face_mill_effective_flat_dia(tool);
+    let tr = tdia * 0.5;
+    let tr_eff = tdia_eff * 0.5;
+    let chamfer = (tr - tr_eff).max(0.0);
+    let default_so_pct = tool
+        .get("max_step_over")
+        .and_then(EvalVal::as_qty)
+        .map(|q| {
+            if q.dimension == Dimension::Percent {
+                q.value
+            } else if q.dimension == Dimension::Length && tdia > 0.5 {
+                (q.value / tdia) * 100.0
+            } else {
+                75.0
+            }
+        })
+        .map(|m| m.clamp(10.0, 90.0).min(75.0))
+        .unwrap_or(75.0);
+    let max_ae = match op.fields.get("step_over").and_then(EvalVal::as_qty) {
+        Some(q) if q.dimension == Dimension::Percent => tdia * (q.value.clamp(10.0, 95.0) / 100.0),
+        Some(q) if q.dimension == Dimension::Length => q.value.clamp(1.0, tdia * 0.95),
+        _ => tdia * (default_so_pct / 100.0),
+    }
+    .max(1.0);
+    let is_one_way = op
+        .fields
+        .get("pattern")
+        .and_then(EvalVal::as_str)
+        .is_some_and(|p| p.eq_ignore_ascii_case("one_way"));
+
+    let mat_env = crate::turning_geom::material_cutting_envelope(material);
+    let actual_max_ap = step_down.min((from_z - to_z).abs());
+    let cap_pass1_to_max_ae = actual_max_ap > 1.25 + 1e-6
+        && (mat_env.work_hardening || mat_env.specific_cutting_force_n_mm2 >= 1600.0);
+    let heavy_wh_slot = mat_env.work_hardening && actual_max_ap > 1.25 + 1e-6;
+
+    // Baseline full-stock layout
+    let passes_x = compute_face_mill_cross_positions(
+        sy,
+        tdia,
+        tdia_eff,
+        max_ae,
+        is_one_way,
+        false,
+        cut_dir,
+        cap_pass1_to_max_ae,
+    );
+    let (along_y, full_long_len, full_cross_len, full_passes) = if sy > sx + 1e-6 {
+        let passes_y = compute_face_mill_cross_positions(
+            sx,
+            tdia,
+            tdia_eff,
+            max_ae,
+            is_one_way,
+            true,
+            cut_dir,
+            cap_pass1_to_max_ae,
+        );
+        if passes_y.len() < passes_x.len() {
+            (true, sy, sx, passes_y)
+        } else {
+            (false, sx, sy, passes_x)
+        }
+    } else {
+        (false, sx, sy, passes_x)
+    };
+    let end_overhang = tr + 2.5;
+    let full_long_lo = -full_long_len * 0.5 - end_overhang;
+    let full_long_hi = full_long_len * 0.5 + end_overhang;
+
+    // Target faced envelope clamped to stock
+    let trim_margin = q_or(op.fields.get("trim_margin"), 2.0).max(0.5);
+    let (px0, px1, py0, py1) = env.bounds;
+    let tx0 = (px0 - trim_margin).max(-sx * 0.5);
+    let tx1 = (px1 + trim_margin).min(sx * 0.5);
+    let ty0 = (py0 - trim_margin).max(-sy * 0.5);
+    let ty1 = (py1 + trim_margin).min(sy * 0.5);
+    if tx1 <= tx0 + 1.0 || ty1 <= ty0 + 1.0 {
+        return None;
+    }
+
+    let (t_l0, t_l1, t_c0, t_c1) = if along_y {
+        (ty0, ty1, tx0, tx1)
+    } else {
+        (tx0, tx1, ty0, ty1)
+    };
+    let l_stock_min = -full_long_len * 0.5;
+    let l_stock_max = full_long_len * 0.5;
+    let c_stock_min = -full_cross_len * 0.5;
+    let c_stock_max = full_cross_len * 0.5;
+
+    // 1. Cross-axis (width) check: trim only when pass count strictly decreases.
+    let min_overlap = (tdia_eff * 0.08).clamp(1.5, 5.0).min(tdia_eff * 0.25);
+    let max_pitch_no_gap = (tdia_eff - min_overlap).max(1.0);
+    let max_pitch = max_ae.min(max_pitch_no_gap).max(1.0);
+    let flat_pad = 1.0f64;
+    let min_single_oh = (tdia_eff * 0.05).clamp(1.0, 3.0).min(tdia_eff * 0.15);
+    let default_oh = (tdia * 0.08)
+        .clamp(2.0, 5.0)
+        .min(tdia * 0.15)
+        .max(min_single_oh + chamfer);
+    let c_hi_full = c_stock_max + default_oh - tr;
+    let c_lo_full = c_stock_min - default_oh + tr;
+
+    let (pass_cross, cross_trimmed, ae_each) = if heavy_wh_slot && mode == FaceTrimMode::Auto {
+        let full_ae = if full_passes.len() >= 2 {
+            (full_passes[0] - full_passes[1]).abs()
+        } else {
+            full_cross_len
+        };
+        (full_passes.clone(), false, full_ae)
+    } else {
+        // Keep full-stock overhang on a cross side if scrap on that side is small (< 6mm).
+        let scrap_c_pos = (c_stock_max - t_c1).max(0.0);
+        let scrap_c_neg = (t_c0 - c_stock_min).max(0.0);
+        let c_hi_need = if scrap_c_pos >= 6.0 {
+            (t_c1 - tr_eff + flat_pad).min(c_hi_full)
+        } else {
+            c_hi_full
+        };
+        let c_lo_need = if scrap_c_neg >= 6.0 {
+            (t_c0 + tr_eff - flat_pad).max(c_lo_full)
+        } else {
+            c_lo_full
+        };
+        let (cand_cross, cand_ae) = if c_hi_need <= c_lo_need + 1e-3 {
+            (vec![0.5 * (t_c0 + t_c1)], (t_c1 - t_c0).max(1.0))
+        } else {
+            let span = c_hi_need - c_lo_need;
+            let n_int = (span / max_pitch).ceil().max(1.0) as usize;
+            let pitch = span / (n_int as f64);
+            let n_p = n_int + 1;
+            let start_pos = if along_y {
+                cut_dir == "conventional"
+            } else {
+                cut_dir != "conventional"
+            };
+            let ys: Vec<f64> = if start_pos {
+                (0..n_p).map(|k| c_hi_need - (k as f64) * pitch).collect()
+            } else {
+                (0..n_p).map(|k| c_lo_need + (k as f64) * pitch).collect()
+            };
+            (ys, pitch)
+        };
+        if cand_cross.len() < full_passes.len() {
+            (cand_cross, true, cand_ae)
+        } else {
+            let full_ae = if full_passes.len() >= 2 {
+                (full_passes[0] - full_passes[1]).abs()
+            } else {
+                full_cross_len
+            };
+            (full_passes.clone(), false, full_ae)
+        }
+    };
+
+    // 2. Feed-axis (length) check: trim each end only when longitudinal scrap is substantial.
+    let full_stroke = (full_long_hi - full_long_lo).max(1.0);
+    let scrap_l_neg = (t_l0 - l_stock_min).max(0.0);
+    let scrap_l_pos = (l_stock_max - t_l1).max(0.0);
+    // Stopping center at `t_l0 - 1.0` / `t_l1 + 1.0` ensures full flat diameter crosses the
+    // boundary with zero circular end scallops across the entire pass width.
+    let cand_l_lo = (t_l0 - 1.0).max(full_long_lo);
+    let cand_l_hi = (t_l1 + 1.0).min(full_long_hi);
+    let min_stroke_save = if mode == FaceTrimMode::ForceTrue {
+        12.0
+    } else {
+        (full_stroke * 0.08).max(20.0)
+    };
+    let min_scrap_end = if mode == FaceTrimMode::ForceTrue { 10.0 } else { 20.0 };
+    let mut neg_long_trimmed = scrap_l_neg >= min_scrap_end
+        && (cand_l_lo - full_long_lo) >= min_stroke_save
+        && cand_l_lo < t_l1 - 1.0;
+    let mut pos_long_trimmed = scrap_l_pos >= min_scrap_end
+        && (full_long_hi - cand_l_hi) >= min_stroke_save
+        && cand_l_hi > t_l0 + 1.0;
+
+    // In heavy-ap work-hardening alloys under Auto mode, keep the nearer longitudinal end open-air
+    // so no full-width slot entry lane is needed.
+    if heavy_wh_slot && mode == FaceTrimMode::Auto && neg_long_trimmed && pos_long_trimmed {
+        if scrap_l_neg <= scrap_l_pos {
+            neg_long_trimmed = false;
+        } else {
+            pos_long_trimmed = false;
+        }
+    }
+
+    if !cross_trimmed && !neg_long_trimmed && !pos_long_trimmed {
+        return None;
+    }
+
+    let long_lo = if neg_long_trimmed { cand_l_lo } else { full_long_lo };
+    let long_hi = if pos_long_trimmed { cand_l_hi } else { full_long_hi };
+    if long_hi <= long_lo + 1.0 {
+        return None;
+    }
+
+    // 3. Safe open-air starting point (NEVER vertical-plunge a face mill into solid stock).
+    let c_first = pass_cross[0];
+    let c_last = *pass_cross.last().unwrap_or(&c_first);
+    let (entry_air_lc, start_at_hi, entry_lane_len) = if !neg_long_trimmed {
+        (None, false, 0.0)
+    } else if !pos_long_trimmed {
+        (None, true, 0.0)
+    } else {
+        // Both feed ends trimmed inside stock: pick shortest open-air entry lane from the
+        // nearest raw stock perimeter (`tr + 2.5mm` outside raw stock) into `(start_l, c_first)`.
+        let air_l_neg = l_stock_min - tr - 2.5;
+        let air_l_pos = l_stock_max + tr + 2.5;
+        let air_c_pos = c_stock_max + tr + 2.5;
+        let air_c_neg = c_stock_min - tr - 2.5;
+        let candidates = [
+            ((air_l_neg, c_first), false, (long_lo - air_l_neg).abs()),
+            ((air_l_pos, c_first), true, (air_l_pos - long_hi).abs()),
+            ((long_lo, air_c_pos), false, (air_c_pos - c_first).abs()),
+            ((long_lo, air_c_neg), false, (c_first - air_c_neg).abs()),
+        ];
+        let best = candidates
+            .iter()
+            .min_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal))
+            .copied()
+            .unwrap();
+        (Some(best.0), best.1, best.2)
+    };
+
+    // 4. Pass 1 full-width (100% ae) slot detection & feed derating.
+    let pass1_slotted_first =
+        (c_first + tr < c_stock_max - 0.5) && (c_first - tr > c_stock_min + 0.5);
+    let pass1_slotted_last =
+        (c_last + tr < c_stock_max - 0.5) && (c_last - tr > c_stock_min + 0.5);
+    let slot_scale = if mat_env.work_hardening { 0.70 } else { 0.75 };
+    let slot_feed = ((feed * slot_scale) * 10.0).round() / 10.0;
+
+    // 5. Net setup cycle-time gate (`DeltaT_total < 0`):
+    //    Compare facing time saved vs any extra `profile_outside` Z-level cost from the uncut rim.
+    let n_z = (((from_z - to_z).max(0.01)) / step_down).ceil().max(1.0);
+    let feed_mm_s = (feed / 60.0).max(0.5);
+    let slot_feed_mm_s = (slot_feed / 60.0).max(0.5);
+    let full_n = full_passes.len() as f64;
+    let full_pitch = if full_passes.len() >= 2 {
+        (full_passes[0] - full_passes[1]).abs()
+    } else {
+        0.0
+    };
+    let full_dist_per_z = full_n * full_stroke + (full_n - 1.0).max(0.0) * full_pitch;
+    let full_time_s = n_z * (full_dist_per_z / feed_mm_s);
+
+    let trim_n = pass_cross.len() as f64;
+    let trim_stroke = (long_hi - long_lo).max(1.0);
+    let trim_pitch = if pass_cross.len() >= 2 {
+        (pass_cross[0] - pass_cross[1]).abs()
+    } else {
+        0.0
+    };
+    let pass1_time_s = if pass1_slotted_first {
+        trim_stroke / slot_feed_mm_s
+    } else {
+        trim_stroke / feed_mm_s
+    };
+    let rest_time_s = ((trim_n - 1.0).max(0.0) * (trim_stroke + trim_pitch)) / feed_mm_s;
+    let entry_retract_s = if entry_air_lc.is_some() || ((neg_long_trimmed ^ pos_long_trimmed) && pass_cross.len() % 2 == 1) {
+        1.5
+    } else {
+        0.0
+    };
+    let entry_time_s = entry_lane_len / slot_feed_mm_s + entry_retract_s;
+    let trim_time_s = n_z * (entry_time_s + pass1_time_s + rest_time_s);
+    let dt_face = trim_time_s - full_time_s;
+
+    let mut dt_profile = 0.0f64;
+    let max_scrap = (tx0 - (-sx * 0.5))
+        .max((sx * 0.5) - tx1)
+        .max(ty0 - (-sy * 0.5))
+        .max((sy * 0.5) - ty1)
+        .max(0.0);
+    for pop in &env.profile_ops {
+        if pop.z_top < from_z - 1e-3 && pop.z_bot < pop.z_top {
+            let n_base = ((pop.z_top - pop.z_bot) / pop.step_down).ceil().max(1.0);
+            let n_raised = ((from_z - pop.z_bot) / pop.step_down).ceil().max(1.0);
+            let extra_z = (n_raised - n_base).max(0.0);
+            if extra_z > 0.0 {
+                let est_rings = ((max_scrap / pop.radial_step).ceil()).clamp(1.0, 24.0);
+                let p_feed_s = (pop.feed / 60.0).max(0.5);
+                // Raising `profile_outside` z_top from `pop.z_top` to `from_z` adds `extra_z`
+                // full Z-levels across the outer roughing rings + wall pass.
+                dt_profile += extra_z * (pop.perim * (est_rings + 1.0)) / p_feed_s;
+            }
+        }
+    }
+
+    if mode == FaceTrimMode::Auto {
+        let face_save_frac = if full_time_s > 1e-6 {
+            (full_time_s - trim_time_s) / full_time_s
+        } else {
+            0.0
+        };
+        if dt_face >= 0.0 || face_save_frac < 0.10 || (dt_face + dt_profile) >= 0.0 {
+            return None;
+        }
+    }
+
+    let eff_bounds = (
+        if !along_y && neg_long_trimmed { tx0 } else if along_y && cross_trimmed { tx0 } else { -sx * 0.5 },
+        if !along_y && pos_long_trimmed { tx1 } else if along_y && cross_trimmed { tx1 } else { sx * 0.5 },
+        if along_y && neg_long_trimmed { ty0 } else if !along_y && cross_trimmed { ty0 } else { -sy * 0.5 },
+        if along_y && pos_long_trimmed { ty1 } else if !along_y && cross_trimmed { ty1 } else { sy * 0.5 },
+    );
+
+    Some(ProfileAwareFacePlan {
+        along_y,
+        long_lo,
+        long_hi,
+        pass_cross,
+        ae_each,
+        trimmed_bounds: eff_bounds,
+        neg_long_trimmed,
+        pos_long_trimmed,
+        pass1_slotted_first,
+        pass1_slotted_last,
+        slot_feed,
+        entry_air_lc,
+        start_at_hi,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compile_face_mill_op(
     op: &ExpandedOp,
@@ -14290,6 +14959,7 @@ fn compile_face_mill_op(
     sx: f64,
     sy: f64,
     boundary_bounds: Option<(f64, f64, f64, f64)>,
+    trim_plan: Option<&ProfileAwareFacePlan>,
     retract_z: f64,
     clearance_z: f64,
     cut_dir: &str,
@@ -14342,7 +15012,9 @@ fn compile_face_mill_op(
     let cap_pass1_to_max_ae = actual_max_ap > 1.25 + 1e-6
         && (mat_env.work_hardening || mat_env.specific_cutting_force_n_mm2 >= 1600.0);
 
-    let (along_y, long_lo, long_hi, pass_cross) = if let Some(bb) = boundary_bounds {
+    let (along_y, long_lo, long_hi, pass_cross) = if let Some(tp) = trim_plan {
+        (tp.along_y, tp.long_lo, tp.long_hi, tp.pass_cross.clone())
+    } else if let Some(bb) = boundary_bounds {
         let layout = crate::workholding_stages::compute_face_mill_pass_layout_in_bounds(
             op, tool, sx, sy, cut_dir, Some(bb),
         );
@@ -14404,6 +15076,15 @@ fn compile_face_mill_op(
     }
 
     let plunge_feed = (feed * 4.0).round() / 10.0;
+    let slot_feed = trim_plan.map_or(feed, |tp| tp.slot_feed);
+    let pass1_slotted_first = trim_plan.is_some_and(|tp| tp.pass1_slotted_first);
+    let pass1_slotted_last = trim_plan.is_some_and(|tp| tp.pass1_slotted_last);
+    let has_trimmed_rim = trim_plan.is_some();
+    let neg_long_trimmed = trim_plan.is_some_and(|tp| tp.neg_long_trimmed);
+    let pos_long_trimmed = trim_plan.is_some_and(|tp| tp.pos_long_trimmed);
+    let entry_air_lc = trim_plan.and_then(|tp| tp.entry_air_lc);
+    let start_at_hi_init = trim_plan.is_some_and(|tp| tp.start_at_hi);
+
     moves.push(Move {
         kind: "rapid".into(),
         z: Some(retract_z),
@@ -14413,8 +15094,17 @@ fn compile_face_mill_op(
     if is_one_way {
         let mut prev_z_top = from_z;
         for (lvl_idx, &z_next) in z_levels.iter().enumerate() {
-            let safe_hop_z = (prev_z_top + clearance_z).max(clearance_z).min(retract_z);
+            let safe_hop_z = if has_trimmed_rim {
+                (from_z + clearance_z).max(clearance_z).min(retract_z)
+            } else {
+                (prev_z_top + clearance_z).max(clearance_z).min(retract_z)
+            };
             let approach_z = (prev_z_top + clearance_z).max(clearance_z).min(retract_z);
+            let (s_long, e_long) = if start_at_hi_init {
+                (long_hi, long_lo)
+            } else {
+                (long_lo, long_hi)
+            };
             for (idx, &cross) in pass_cross.iter().enumerate() {
                 if lvl_idx > 0 || idx > 0 {
                     moves.push(Move {
@@ -14423,34 +15113,69 @@ fn compile_face_mill_op(
                         ..base.clone()
                     });
                 }
-                let (sx_pos, sy_pos) = make_xy(long_lo, cross);
-                let (ex_pos, ey_pos) = make_xy(long_hi, cross);
-                moves.push(Move {
-                    kind: "rapid".into(),
-                    x: Some(sx_pos),
-                    y: Some(sy_pos),
-                    ..base.clone()
-                });
-                if (lvl_idx == 0 && idx == 0) || approach_z < safe_hop_z - 1e-4 {
+                let (sx_pos, sy_pos) = make_xy(s_long, cross);
+                let (ex_pos, ey_pos) = make_xy(e_long, cross);
+                let pass_feed = if idx == 0 && pass1_slotted_first { slot_feed } else { feed };
+                if let Some((air_l, air_c)) = entry_air_lc {
+                    // Drop in 100% open air outside stock edge, feed linearly into pass start.
+                    let (ax, ay) = make_xy(air_l, air_c);
                     moves.push(Move {
                         kind: "rapid".into(),
-                        z: Some(approach_z),
+                        x: Some(ax),
+                        y: Some(ay),
+                        ..base.clone()
+                    });
+                    if (lvl_idx == 0 && idx == 0) || approach_z < safe_hop_z - 1e-4 {
+                        moves.push(Move {
+                            kind: "rapid".into(),
+                            z: Some(approach_z),
+                            ..base.clone()
+                        });
+                    }
+                    moves.push(Move {
+                        kind: "linear".into(),
+                        z: Some(z_next),
+                        feed: Some(plunge_feed),
+                        feed_mode: Some("mm_min".into()),
+                        ..base.clone()
+                    });
+                    moves.push(Move {
+                        kind: "linear".into(),
+                        x: Some(sx_pos),
+                        y: Some(sy_pos),
+                        z: Some(z_next),
+                        feed: Some(slot_feed),
+                        feed_mode: Some("mm_min".into()),
+                        ..base.clone()
+                    });
+                } else {
+                    moves.push(Move {
+                        kind: "rapid".into(),
+                        x: Some(sx_pos),
+                        y: Some(sy_pos),
+                        ..base.clone()
+                    });
+                    if (lvl_idx == 0 && idx == 0) || approach_z < safe_hop_z - 1e-4 {
+                        moves.push(Move {
+                            kind: "rapid".into(),
+                            z: Some(approach_z),
+                            ..base.clone()
+                        });
+                    }
+                    moves.push(Move {
+                        kind: "linear".into(),
+                        z: Some(z_next),
+                        feed: Some(plunge_feed),
+                        feed_mode: Some("mm_min".into()),
                         ..base.clone()
                     });
                 }
                 moves.push(Move {
                     kind: "linear".into(),
-                    z: Some(z_next),
-                    feed: Some(plunge_feed),
-                    feed_mode: Some("mm_min".into()),
-                    ..base.clone()
-                });
-                moves.push(Move {
-                    kind: "linear".into(),
                     x: Some(ex_pos),
                     y: Some(ey_pos),
                     z: Some(z_next),
-                    feed: Some(feed),
+                    feed: Some(pass_feed),
                     feed_mode: Some("mm_min".into()),
                     ..base.clone()
                 });
@@ -14465,16 +15190,137 @@ fn compile_face_mill_op(
             }
             prev_z_top = z_next;
         }
-    } else {
-        // Default bidirectional zigzag with multi-level Z chaining in open air outside stock edge.
-        let approach_z = (from_z + clearance_z).max(clearance_z).min(retract_z);
-        let mut at_hi = false;
-        let mut reverse_cross = false;
-        let n_passes = pass_cross.len();
+    } else if let Some((air_l, air_c)) = entry_air_lc {
+        // Case C (Issue #41): Both feed ends trimmed inside stock.
+        // On every Z-level, rapid to the nearest open-air perimeter point `(air_l, air_c)`,
+        // drop to `z_next` in 100% open air, feed linearly along ONE short entry lane at
+        // `slot_feed`, and zig-zag strictly inside the trimmed zone.
+        let safe_hop_z = (from_z + clearance_z).max(clearance_z).min(retract_z);
+        let (air_x, air_y) = make_xy(air_l, air_c);
+        let start_long = if start_at_hi_init { long_hi } else { long_lo };
+        let (entry_tx, entry_ty) = make_xy(start_long, pass_cross[0]);
+        let mut prev_z_top = from_z;
 
         for (lvl_idx, &z_next) in z_levels.iter().enumerate() {
+            if lvl_idx > 0 {
+                moves.push(Move {
+                    kind: "rapid".into(),
+                    z: Some(safe_hop_z),
+                    ..base.clone()
+                });
+            }
+            moves.push(Move {
+                kind: "rapid".into(),
+                x: Some(air_x),
+                y: Some(air_y),
+                ..base.clone()
+            });
+            let approach_z = (prev_z_top + clearance_z).max(clearance_z).min(safe_hop_z);
+            moves.push(Move {
+                kind: "rapid".into(),
+                z: Some(approach_z),
+                ..base.clone()
+            });
+            moves.push(Move {
+                kind: "linear".into(),
+                z: Some(z_next),
+                feed: Some(plunge_feed),
+                feed_mode: Some("mm_min".into()),
+                ..base.clone()
+            });
+            // Single linear entry lane from open air into the trimmed zone start corner
+            moves.push(Move {
+                kind: "linear".into(),
+                x: Some(entry_tx),
+                y: Some(entry_ty),
+                z: Some(z_next),
+                feed: Some(slot_feed),
+                feed_mode: Some("mm_min".into()),
+                ..base.clone()
+            });
+
+            let mut at_hi = start_at_hi_init;
+            for (idx, &cross) in pass_cross.iter().enumerate() {
+                if idx > 0 {
+                    let cur_long = if at_hi { long_hi } else { long_lo };
+                    let (step_x, step_y) = make_xy(cur_long, cross);
+                    moves.push(Move {
+                        kind: "linear".into(),
+                        x: Some(step_x),
+                        y: Some(step_y),
+                        z: Some(z_next),
+                        feed: Some(slot_feed),
+                        feed_mode: Some("mm_min".into()),
+                        ..base.clone()
+                    });
+                }
+                at_hi = !at_hi;
+                let target_long = if at_hi { long_hi } else { long_lo };
+                let (cut_x, cut_y) = make_xy(target_long, cross);
+                let pass_feed = if idx == 0 && pass1_slotted_first { slot_feed } else { feed };
+                moves.push(Move {
+                    kind: "linear".into(),
+                    x: Some(cut_x),
+                    y: Some(cut_y),
+                    z: Some(z_next),
+                    feed: Some(pass_feed),
+                    feed_mode: Some("mm_min".into()),
+                    ..base.clone()
+                });
+            }
+
+            if let Some(last_mv) = moves.last_mut() {
+                last_mv.meta = json!({
+                    "cad_event": {
+                        "kind": "face",
+                        "z_new": r2(z_next)
+                    }
+                });
+            }
+            prev_z_top = z_next;
+        }
+    } else {
+        // Default bidirectional zigzag with open-air Z-chaining (also handles Case A width-only
+        // trim and Case B single-end length trim with open-air entry at the untrimmed end).
+        let approach_z = (from_z + clearance_z).max(clearance_z).min(retract_z);
+        let safe_hop_z = (from_z + clearance_z).max(clearance_z).min(retract_z);
+        let mut at_hi = start_at_hi_init;
+        let mut reverse_cross = false;
+        let n_passes = pass_cross.len();
+        let one_end_trimmed = neg_long_trimmed ^ pos_long_trimmed;
+        let open_end_is_hi = neg_long_trimmed;
+
+        for (lvl_idx, &z_next) in z_levels.iter().enumerate() {
+            let first_cross = if reverse_cross {
+                pass_cross[n_passes - 1]
+            } else {
+                pass_cross[0]
+            };
             if lvl_idx == 0 {
-                let (sx_pos, sy_pos) = make_xy(long_lo, pass_cross[0]);
+                let start_long = if at_hi { long_hi } else { long_lo };
+                let (sx_pos, sy_pos) = make_xy(start_long, first_cross);
+                moves.push(Move {
+                    kind: "rapid".into(),
+                    x: Some(sx_pos),
+                    y: Some(sy_pos),
+                    ..base.clone()
+                });
+                moves.push(Move {
+                    kind: "rapid".into(),
+                    z: Some(approach_z),
+                    ..base.clone()
+                });
+            } else if one_end_trimmed && at_hi != open_end_is_hi {
+                // Ended on the trimmed interior end (odd pass count): retract above unfaced rim
+                // and rapid back to the untrimmed open-air end before dropping to `z_next`!
+                moves.push(Move {
+                    kind: "rapid".into(),
+                    z: Some(safe_hop_z),
+                    ..base.clone()
+                });
+                at_hi = open_end_is_hi;
+                let open_long = if at_hi { long_hi } else { long_lo };
+                let (sx_pos, sy_pos) = make_xy(open_long, first_cross);
                 moves.push(Move {
                     kind: "rapid".into(),
                     x: Some(sx_pos),
@@ -14487,8 +15333,7 @@ fn compile_face_mill_op(
                     ..base.clone()
                 });
             }
-            // Feed directly down to z_next in open air outside the stock edge (zero mid-level
-            // retract or full-width rapid return on subsequent Z levels).
+            // Feed directly down to z_next in 100% open air outside the stock edge
             moves.push(Move {
                 kind: "linear".into(),
                 z: Some(z_next),
@@ -14497,6 +15342,11 @@ fn compile_face_mill_op(
                 ..base.clone()
             });
 
+            let pass0_slotted = if reverse_cross {
+                pass1_slotted_last
+            } else {
+                pass1_slotted_first
+            };
             for idx in 0..n_passes {
                 let cross = if reverse_cross {
                     pass_cross[n_passes - 1 - idx]
@@ -14506,12 +15356,13 @@ fn compile_face_mill_op(
                 if idx > 0 {
                     let cur_long = if at_hi { long_hi } else { long_lo };
                     let (step_x, step_y) = make_xy(cur_long, cross);
+                    let step_at_trimmed = (at_hi && pos_long_trimmed) || (!at_hi && neg_long_trimmed);
                     moves.push(Move {
                         kind: "linear".into(),
                         x: Some(step_x),
                         y: Some(step_y),
                         z: Some(z_next),
-                        feed: Some(feed),
+                        feed: Some(if step_at_trimmed { slot_feed } else { feed }),
                         feed_mode: Some("mm_min".into()),
                         ..base.clone()
                     });
@@ -14519,12 +15370,13 @@ fn compile_face_mill_op(
                 at_hi = !at_hi;
                 let target_long = if at_hi { long_hi } else { long_lo };
                 let (cut_x, cut_y) = make_xy(target_long, cross);
+                let pass_feed = if idx == 0 && pass0_slotted { slot_feed } else { feed };
                 moves.push(Move {
                     kind: "linear".into(),
                     x: Some(cut_x),
                     y: Some(cut_y),
                     z: Some(z_next),
-                    feed: Some(feed),
+                    feed: Some(pass_feed),
                     feed_mode: Some("mm_min".into()),
                     ..base.clone()
                 });
