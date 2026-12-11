@@ -563,7 +563,13 @@ fn real_part1_downloads_file_referencing_plan_if_present() {
     let (rep, sim_opt, _, _) =
         simulate_source_with_pickup_mode(&src, Some(false), None, None, Some("manual"));
     assert!(rep.ok(), "part1 (1).cnc errors: {:?}", rep.diagnostics);
-    assert_eq!(rep.warning_count(), 0, "part1 (1).cnc warnings: {:?}", rep.diagnostics);
+    // Allow CNC-M14 stainless HSS-Co speed advisories introduced in v0.24.1 (Issue #42) on this legacy external file
+    let non_sf_warnings: Vec<_> = rep
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == clearnc::Severity::Warning && d.code != "CNC-M14")
+        .collect();
+    assert!(non_sf_warnings.is_empty(), "part1 (1).cnc unexpected warnings: {:?}", non_sf_warnings);
     let sim = sim_opt.expect("part1 sim");
     assert_eq!(sim.collision_count, 0, "part1 collisions: {:?}", sim.collisions);
     assert_eq!(sim.setups.len(), 2);

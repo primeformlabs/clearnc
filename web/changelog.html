@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.24.0" />
+  <link rel="stylesheet" href="./landing.css?v=0.24.1" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.24.0</span>
+        <span class="brand-tag">v0.24.1</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.24.0
+            Release Notes &middot; ClearNC v0.24.1
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -125,8 +125,40 @@
           </article>
           -->
 
-          <!-- ===== v0.24.0 (LATEST): Mobile Studio 2.0 Redesign, Zero-URL-Bar Offline Home-Screen App & Signed Android APK ===== -->
-          <article id="v0.24.0" class="release-entry latest" data-categories="sim language gcode">
+          <!-- ===== v0.24.1 (LATEST): Profile-Aware Facing, SUS304 HSS/HSS-Co Drill Safety, Multi-Stage Collision & CAM Polish ===== -->
+          <article id="v0.24.1" class="release-entry latest" data-categories="gcode sim language">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.24.1" target="_blank" rel="noopener noreferrer">v0.24.1</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 11, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-gcode">G-Code &amp; Verification</span>
+                <span class="release-tag tag-sim">3D Simulation</span>
+                <span class="release-tag tag-language">Language &amp; Editor</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Shop-Floor CAM &amp; Stainless Safety Update</span>
+                  <h2>Profile-Aware Face Milling, SUS304 HSS &amp; HSS-Co Drill Physics, Multi-Stage Safety &amp; CAM/CLI Upgrades</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge added">Added</span><span><strong>Profile-Aware Face Milling (<code>trim_to_profile</code>, <code>trim_margin</code> &mdash; PR #50 / #41):</strong> Automatically trims unused outer scrap passes outside downstream <code>profile_outside</code> contours when net cycle time drops, preserves safe open-air entry lanes for non-center-cutting face mills, derates 100%-engagement opening passes, and raises downstream outer-profile <code>z_top</code> over uncut outer rims with consistent Stage 1A/1B multi-stage pass grids.</span></li>
+                <li><span class="change-badge fixed">Fixed</span><span><strong>Multi-Stage Safety &amp; Under-Part Parallels Protection (PR #47 / #45):</strong> Fixes Stage 1B outer-profile roughing suppression via exact Z-interval union tracking, enforces automatic <code>G80</code> full-retract clearance beside tight stage clamps (with skim-margin warning), and adds first-class <code>parallels</code> / <code>risers</code> keep-out collision checks across static validation, voxel simulation, and Lean 4 safety certification.</span></li>
+                <li><span class="change-badge fixed">Fixed</span><span><strong>SUS304 HSS-Co Twist-Drill Torsion &amp; Deep-Hole Safety (PR #48 / #42):</strong> Adds realistic external-flood vs. TSC speed windows for HSS-Co drills, fluted-core torsional shear &amp; Euler thrust-buckling checks, deep-hole peck/light-feed/missing-spot diagnostics (with diameter-scaled feed floors and <code>drill { tool: spot }</code> recognition) so high-risk stainless drill recipes never show false-green Optimal.</span></li>
+                <li><span class="change-badge fixed">Fixed</span><span><strong>Plain M2 &amp; Steam-Oxide HSS Stainless Drilling Limits (PR #44 / #43):</strong> Introduces dedicated <code>hss</code> and <code>hss_oxide</code> substrate tiers with shop-floor verified speed (including piloted enlargement derating), diameter-scaled feed-per-rev windows, and strict external-flood peck caps across Process Health, Validator, Auto-Params, and Schema.</span></li>
+                <li><span class="change-badge improved">Improved</span><span><strong>CAM, Health &amp; CLI Polish (PR #49 / #46):</strong> Adds balanced Z-step sliver absorption (<code>equal_z_steps</code>), explicit <code>radial_stock</code> pass control, Stage 1B end-clustered facing, clamp-safe multi-Z <code>G41/G42</code> wear comp with arc-bulge checks, fast open-air reposition links, raised narrow-slot trochoidal arc feed floors, zero-stock bore spring-pass health, and <code>clearnc inspect --json</code>.</span></li>
+                <li><span class="change-badge verified">Verified</span><span>Full verification pass across all Rust unit/integration/golden/18-machine suites, Lean 4 formal proofs, 55/55 machines, 19/19 Studio WASM examples, Measure Tool, Mobile Studio 2.0/PWA lock, and signed offline Android <code>clearnc-v0.24.1-android.apk</code>.</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html?example=mocha01_bedplate_multistage_mill3">Try MOCHA-01 in Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.24.0: Mobile Studio 2.0 Redesign, Zero-URL-Bar Offline Home-Screen App & Signed Android APK ===== -->
+          <article id="v0.24.0" class="release-entry" data-categories="sim language gcode">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.24.0" target="_blank" rel="noopener noreferrer">v0.24.0</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 11, 2026</span>
@@ -139,7 +171,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; Mobile Studio 2.0 &amp; Offline Shop-Floor App</span>
+                  <span class="release-kicker">Mobile Studio 2.0 &amp; Offline Shop-Floor App</span>
                   <h2>Mobile Studio 2.0 Redesign, Zero-URL-Bar Offline Home-Screen App &amp; Automated Signed Android <code>.apk</code> Release</h2>
                 </div>
               </div>
@@ -2112,7 +2144,7 @@
           <span class="brand">
             <span>ClearNC</span>
           </span>
-          <span>v0.24.0 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
+          <span>v0.24.1 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
         </div>
 
         <div class="footer-links">
@@ -2127,6 +2159,6 @@
     </div>
   </footer>
 
-  <script src="./landing.js?v=0.24.0"></script>
+  <script src="./landing.js?v=0.24.1"></script>
 </body>
 </html>
