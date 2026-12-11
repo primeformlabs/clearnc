@@ -6,10 +6,12 @@
 //!   118° twist drill, 90° spot/countersink/chamfer mill, hemispherical ball end mill),
 //!   analytical capsule sweep carving, Base64 little-endian `i16` height encoding (0.01mm),
 //!   and vise jaw / strap-clamp keep-outs (honoring `clamp_swap`).
-//! - Collision codes surfaced into `ValidationReport`:
+//! - Collision & physics codes surfaced into `ValidationReport`:
 //!   - `CNC-SIM01`: Rapid (`G00`) collision into uncut stock
 //!   - `CNC-SIM02`: Workholding collision (chuck jaws, tailstock, vise jaws, or active strap clamps)
-//!   - `CNC-SIM03`: Non-cutting shank / holder / boring-bar clearance / excessive buried plunge collision
+//!   - `CNC-SIM03`: Non-cutting shank / stepped holder / boring-bar clearance / excessive buried plunge collision
+//!   - `CNC-SIM04`: Illegal vertical axial plunge into uncut solid stock by a non-center-cutting tool
+//!   - `CNC-SIM05`: Unplanned cutting engagement spike (`actual_ae * actual_ap > 1.6x` planned)
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -788,6 +790,38 @@ pub struct SimDatumMarker {
     pub g68_active: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DimensionalAuditFinding {
+    /// `"unmachined_ridge"` or `"floor_gouge"`.
+    pub kind: String,
+    /// Declared feature kind (`"face_mill"`, `"pocket"`, `"slot"`, `"drill"`, `"bore"`).
+    pub feature_kind: String,
+    pub step_index: usize,
+    pub step_title: String,
+    pub source_line: usize,
+    pub x: f64,
+    pub y: f64,
+    pub actual_z_mm: f64,
+    pub target_z_mm: f64,
+    pub deviation_mm: f64,
+    pub area_mm2: f64,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct MillDimensionalAudit {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unmachined_ridges: Vec<DimensionalAuditFinding>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub floor_gouges: Vec<DimensionalAuditFinding>,
+}
+
+impl MillDimensionalAudit {
+    pub fn is_empty(&self) -> bool {
+        self.unmachined_ridges.is_empty() && self.floor_gouges.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MillSimData {
     pub resolution: String,
@@ -833,6 +867,10 @@ pub struct MillSimData {
     pub from_setup: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volumetric_mesh: Option<crate::volumetric_mill3::MillVolumetricMesh>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<SimCollision>,
+    #[serde(default, skip_serializing_if = "MillDimensionalAudit::is_empty")]
+    pub dimensional_audit: MillDimensionalAudit,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -949,19 +987,46 @@ pub struct SimulationResult {
 }
 
 impl SimulationResult {
-    /// Push all simulation collisions as Error diagnostics into a ValidationReport.
+    /// Collect all non-fatal simulation physics warnings (e.g. `CNC-SIM05`) across all mill setups.
+    pub fn all_warnings(&self) -> Vec<&SimCollision> {
+        self.setups
+            .iter()
+            .filter_map(|s| s.mill.as_ref())
+            .flat_map(|m| m.warnings.iter())
+            .collect()
+    }
+
+    /// Collect all part-vs-target dimensional audit findings (`unmachined_ridges` + `floor_gouges`)
+    /// across all mill setups.
+    pub fn all_dimensional_findings(&self) -> Vec<&DimensionalAuditFinding> {
+        self.setups
+            .iter()
+            .filter_map(|s| s.mill.as_ref())
+            .flat_map(|m| {
+                m.dimensional_audit
+                    .unmachined_ridges
+                    .iter()
+                    .chain(m.dimensional_audit.floor_gouges.iter())
+            })
+            .collect()
+    }
+
+    /// Push all simulation collisions as Error diagnostics and physics warnings (`CNC-SIM05`)
+    /// as Warning diagnostics into a ValidationReport.
     pub fn append_diagnostics(&self, report: &mut ValidationReport) {
         for c in &self.collisions {
             let rule = match c.code.as_str() {
                 "CNC-SIM01" => "sim_rapid_into_stock",
                 "CNC-SIM02" => "sim_workholding_collision",
                 "CNC-SIM03" => "sim_shank_or_clearance_collision",
+                "CNC-SIM04" => "sim_illegal_axial_plunge",
                 _ => "sim_collision",
             };
             let hint = match c.code.as_str() {
                 "CNC-SIM01" => Some("Verify retract/clearance planes and stock top Z so G00 rapids stay in clear air."),
                 "CNC-SIM02" => Some("Increase jaw/clamp clearance or insert a clamp_swap step before entering this zone."),
-                "CNC-SIM03" => Some("Use a longer-flute/longer-reach tool, pre-drill pilot bore, or add roughing passes."),
+                "CNC-SIM03" => Some("Use a longer-flute/longer-reach tool, slimmer holder stage, pre-drill pilot bore, or add roughing passes."),
+                "CNC-SIM04" => Some("Use a center-cutting end mill, helical/ramped entry, pre-drilled pilot hole, or plunge in open air outside the stock."),
                 _ => None,
             };
             let span = if c.source_line > 0 {
@@ -976,6 +1041,30 @@ impl SimulationResult {
                 span,
                 Some(&c.setup_title),
                 Some(&c.step_title),
+                hint,
+            );
+        }
+        for w in self.all_warnings() {
+            let rule = match w.code.as_str() {
+                "CNC-SIM05" => "sim_unplanned_engagement_spike",
+                _ => "sim_warning",
+            };
+            let hint = match w.code.as_str() {
+                "CNC-SIM05" => Some("Check for skipped roughing passes, unfaced stock steps, missing pilot holes, or stage-seam ridges before this cut."),
+                _ => None,
+            };
+            let span = if w.source_line > 0 {
+                Some(SourceSpan::new(w.source_line, 1))
+            } else {
+                None
+            };
+            report.add_warning(
+                &w.code,
+                rule,
+                &w.message,
+                span,
+                Some(&w.setup_title),
+                Some(&w.step_title),
                 hint,
             );
         }
@@ -3484,6 +3573,11 @@ fn simulate_mill_setup(
     }
 
     let initial_z_b64 = encode_heights_b64(&heights);
+    let initial_void: Vec<bool> = heights
+        .iter()
+        .zip(bottom_z.iter())
+        .map(|(&h, &b)| h <= b + 0.04)
+        .collect();
     let has_sculpted_bottom = prev_geom.is_some()
         && bottom_z.iter().any(|&zb| zb > stock_min[2] + 0.005);
     let bottom_z_b64 = if has_sculpted_bottom {
@@ -3589,6 +3683,11 @@ fn simulate_mill_setup(
     let mut uses_vise_stop = false;
     let mut datum_markers: Vec<SimDatumMarker> = Vec::new();
     let mut seen_collisions: HashSet<(usize, usize, String)> = HashSet::new();
+    let mut sim_warnings: Vec<SimCollision> = Vec::new();
+    let mut seen_warnings: HashSet<(usize, usize, String)> = HashSet::new();
+    let (planned_eng_by_line, planned_eng_by_step_op) =
+        build_planned_engagement_maps(prog, exp_setup);
+    let mut z_level_cut_counts: HashMap<(usize, usize, i32), usize> = HashMap::new();
     let mut last_step: Option<(usize, String)> = None;
     let mut modals = SimModalTracker::new(&sm.work_offset);
 
@@ -4228,6 +4327,9 @@ fn simulate_mill_setup(
         let holder_stages = tool_fields
             .map(|tf| crate::validator::parse_tool_holder_stages(tf, tool_reach))
             .unwrap_or_default();
+        let stock_holder_stages = tool_fields
+            .map(|tf| extract_stock_holder_stages(tf, tool_reach))
+            .unwrap_or_default();
 
         // Build sample points along the exact move (circular arc for arc_cw/arc_ccw, linear otherwise)
         let mut clamp_samples: Vec<(f64, f64, f64)> = Vec::with_capacity(check_steps + 1);
@@ -4402,6 +4504,52 @@ fn simulate_mill_setup(
                             break;
                         }
                     }
+                    // Also verify stepped holder stages against live uncut stock walls on rapids
+                    let mut rapid_holder_hit = false;
+                    for st in &stock_holder_stages {
+                        let stage_r = (st.dia_mm * 0.5 - 0.15).max(0.0);
+                        if stage_r <= tool_r + 0.15 {
+                            continue;
+                        }
+                        let stage_bot_z = szp + st.z_from_tip_mm;
+                        if let Some(wall_top) = max_height_under_disk(
+                            &heights,
+                            &bottom_z,
+                            stock_min,
+                            dx,
+                            dy,
+                            nx,
+                            ny,
+                            sxp,
+                            syp,
+                            stage_r,
+                        ) {
+                            if wall_top > stage_bot_z + 0.35 {
+                                push_collision(
+                                    "CNC-SIM03",
+                                    "shank_or_clearance_collision",
+                                    format!(
+                                        "Stepped tool holder collision during rapid: '{}' holder stage Ø{:.1}mm (Z+{:.1}mm from tip, bottom Z={:.2}mm) collides with uncut stock wall (top Z={:.2}mm) at ({:.1}, {:.1})mm.",
+                                        cur_tool.as_deref().unwrap_or("tool"),
+                                        st.dia_mm,
+                                        st.z_from_tip_mm,
+                                        stage_bot_z,
+                                        wall_top,
+                                        sxp,
+                                        syp
+                                    ),
+                                    sxp,
+                                    syp,
+                                    szp,
+                                );
+                                rapid_holder_hit = true;
+                                break;
+                            }
+                        }
+                    }
+                    if rapid_holder_hit {
+                        break;
+                    }
                 }
             }
         } else if matches!(mv.kind.as_str(), "cycle_drill" | "cycle_peck" | "cycle_tap") {
@@ -4497,6 +4645,52 @@ fn simulate_mill_setup(
                         }
                     }
                 }
+                // Check every stepped holder stage `(dia, z_from_tip)` against the live uncut stock walls
+                let mut stepped_holder_hit = false;
+                for st in &stock_holder_stages {
+                    let stage_r = (st.dia_mm * 0.5 - 0.15).max(0.0);
+                    if stage_r <= tool_r + 0.15 {
+                        continue;
+                    }
+                    let stage_bot_z = cz + st.z_from_tip_mm;
+                    if let Some(wall_top) = max_height_under_disk(
+                        &heights,
+                        &bottom_z,
+                        stock_min,
+                        dx,
+                        dy,
+                        nx,
+                        ny,
+                        cx,
+                        cy,
+                        stage_r,
+                    ) {
+                        if wall_top > stage_bot_z + 0.25 {
+                            push_collision(
+                                "CNC-SIM03",
+                                "shank_or_clearance_collision",
+                                format!(
+                                    "Stepped tool holder collision: '{}' holder stage Ø{:.1}mm (Z+{:.1}mm from tip, bottom Z={:.2}mm) collides with uncut stock wall (top Z={:.2}mm) at ({:.1}, {:.1})mm.",
+                                    cur_tool.as_deref().unwrap_or("tool"),
+                                    st.dia_mm,
+                                    st.z_from_tip_mm,
+                                    stage_bot_z,
+                                    wall_top,
+                                    cx,
+                                    cy
+                                ),
+                                cx,
+                                cy,
+                                cz,
+                            );
+                            stepped_holder_hit = true;
+                            break;
+                        }
+                    }
+                }
+                if stepped_holder_hit {
+                    break;
+                }
             }
 
             // Analytical capsule/disk carving with true tool-tip profile
@@ -4544,8 +4738,11 @@ fn simulate_mill_setup(
             } else {
                 tip_shape
             };
+            let mut move_carve_stats = CarveStats::default();
+            let mut move_peak_ae = 0.0f64;
+            let mut move_peak_ap = 0.0f64;
             if matches!(mv.kind.as_str(), "cycle_drill" | "cycle_peck" | "cycle_tap") {
-                carve_shaped_disk(
+                move_carve_stats = carve_shaped_disk(
                     &mut heights,
                     &bottom_z,
                     stock_min,
@@ -4620,6 +4817,7 @@ fn simulate_mill_setup(
                 let mut px = cur_x;
                 let mut py = cur_y;
                 let mut pz = cur_z;
+                let mut arc_peak_ae_ap = 0.0f64;
                 for k in 1..=segs {
                     let frac = (k as f64) / (segs as f64);
                     let (nx_p, ny_p, nz_p) = if k == segs && !same_xy {
@@ -4628,7 +4826,7 @@ fn simulate_mill_setup(
                         let ang = a0 + sweep * frac;
                         (acx + hr * ang.cos(), acy + hr * ang.sin(), cur_z + (next_z - cur_z) * frac)
                     };
-                    carve_shaped_capsule(
+                    let sub_st = carve_shaped_capsule(
                         &mut heights,
                         &bottom_z,
                         stock_min,
@@ -4646,6 +4844,15 @@ fn simulate_mill_setup(
                         heightfield_tip_shape,
                         z_floor,
                     );
+                    let sub_ae = sub_st.actual_ae_mm(heightfield_r);
+                    let sub_ap = sub_st.max_ap_mm;
+                    let sub_prod = sub_ae * sub_ap;
+                    if sub_prod > arc_peak_ae_ap {
+                        arc_peak_ae_ap = sub_prod;
+                        move_peak_ae = sub_ae;
+                        move_peak_ap = sub_ap;
+                    }
+                    move_carve_stats.merge(&sub_st);
                     if let (Some(vb), Some(frame)) = (vol_block.as_deref_mut(), vol_frame) {
                         vb.carve_capsule(
                             &frame,
@@ -4682,7 +4889,7 @@ fn simulate_mill_setup(
                     );
                 }
             } else {
-                carve_shaped_capsule(
+                let st = carve_shaped_capsule(
                     &mut heights,
                     &bottom_z,
                     stock_min,
@@ -4700,6 +4907,9 @@ fn simulate_mill_setup(
                     heightfield_tip_shape,
                     z_floor,
                 );
+                move_peak_ae = st.actual_ae_mm(heightfield_r);
+                move_peak_ap = st.max_ap_mm;
+                move_carve_stats = st;
                 if let (Some(vb), Some(frame)) = (vol_block.as_deref_mut(), vol_frame) {
                     vb.carve_capsule(
                         &frame,
@@ -4747,6 +4957,200 @@ fn simulate_mill_setup(
                     next_y + tool_r,
                     z_floor,
                 );
+            }
+
+            // 3b. Inline Voxel Cutting Physics (CNC-SIM04: Illegal Axial Plunge)
+            if mv.kind == "linear"
+                && !matches!(
+                    mv.op_kind.as_str(),
+                    "drill"
+                        | "peck_drill"
+                        | "spot_drill"
+                        | "center_drill"
+                        | "tap"
+                        | "ream"
+                        | "bore"
+                        | "countersink"
+                        | "engrave"
+                )
+            {
+                let xy_d2 = (next_x - cur_x).powi(2) + (next_y - cur_y).powi(2);
+                let dz_mv = next_z - cur_z;
+                if xy_d2 < 0.05 * 0.05 && dz_mv < -0.15 {
+                    let explicit_cc = tool_fields
+                        .and_then(|tf| tf.get("center_cutting"))
+                        .and_then(EvalVal::as_bool);
+                    let is_drill_like = matches!(
+                        tool_type_str,
+                        "twist_drill"
+                            | "spot_drill"
+                            | "center_drill"
+                            | "rigid_tap"
+                            | "tap"
+                            | "reamer"
+                            | "boring_bar"
+                            | "countersink"
+                            | "engraver"
+                    );
+                    let is_non_cc = !is_drill_like
+                        && match explicit_cc {
+                            Some(false) => true,
+                            Some(true) => false,
+                            None => matches!(
+                                tool_type_str,
+                                "face_mill"
+                                    | "t_slot_cutter"
+                                    | "keyseat_cutter"
+                                    | "t_slot"
+                                    | "chamfer_mill"
+                            ),
+                        };
+                    if is_non_cc {
+                        let min_plunge_depth = if tool_type_str == "chamfer_mill" {
+                            0.50
+                        } else {
+                            0.15
+                        };
+                        let requires_core_solid = !matches!(
+                            tool_type_str,
+                            "face_mill" | "t_slot_cutter" | "keyseat_cutter" | "t_slot"
+                        );
+                        let min_vol = if tool_type_str == "chamfer_mill" {
+                            1.0
+                        } else {
+                            0.05
+                        };
+                        // Edge-break chamfer lead-in plunges in open air beside the edge, only grazing the bevel flank;
+                        // for chamfer_mill require solid material directly under the exact tool-center axis cell.
+                        let is_edge_break_chamfer =
+                            mv.op_kind == "edge_break" && tool_type_str == "chamfer_mill";
+                        let core_ok = if tool_type_str == "chamfer_mill" {
+                            move_carve_stats.center_cell_solid
+                        } else {
+                            !requires_core_solid || move_carve_stats.plunge_core_solid_cells > 0
+                        };
+                        if !is_edge_break_chamfer
+                            && core_ok
+                            && move_carve_stats.plunge_solid_cells > 0
+                            && move_carve_stats.removed_vol_mm3 > min_vol
+                            && move_carve_stats.max_plunge_overcut_mm > min_plunge_depth
+                        {
+                            push_collision(
+                                "CNC-SIM04",
+                                "illegal_axial_plunge",
+                                format!(
+                                    "Illegal vertical axial plunge into uncut solid stock: non-center-cutting {} '{}' plunged {:.2}mm into solid material (removed {:.1}mm³) at ({:.1}, {:.1}, {:.2})mm.",
+                                    if tool_type_str.is_empty() { "tool" } else { tool_type_str },
+                                    cur_tool.as_deref().unwrap_or("tool"),
+                                    move_carve_stats.max_plunge_overcut_mm,
+                                    move_carve_stats.removed_vol_mm3,
+                                    next_x,
+                                    next_y,
+                                    next_z
+                                ),
+                                next_x,
+                                next_y,
+                                next_z,
+                            );
+                        }
+                    }
+                }
+            }
+
+            // 3c. Inline Voxel Cutting Physics (CNC-SIM05: Unplanned Engagement Spike)
+            if matches!(mv.kind.as_str(), "linear" | "arc_cw" | "arc_ccw")
+                && move_carve_stats.cells_cut >= 3
+                && (next_z - cur_z).abs() <= 0.05
+                && !matches!(
+                    mv.op_kind.as_str(),
+                    "slot"
+                        | "t_slot"
+                        | "drill"
+                        | "peck_drill"
+                        | "spot_drill"
+                        | "center_drill"
+                        | "tap"
+                        | "ream"
+                        | "bore"
+                        | "countersink"
+                        | "edge_break"
+                        | "engrave"
+                        | "thread_mill"
+                )
+            {
+                let xy_len = (next_x - cur_x).hypot(next_y - cur_y);
+                let is_arc_mv = matches!(mv.kind.as_str(), "arc_cw" | "arc_ccw");
+                if is_arc_mv || xy_len > 0.5 {
+                    let z_key = (next_z * 10.0).round() as i32;
+                    let cut_cnt = z_level_cut_counts
+                        .entry((mv.step_index, mv.source_line, z_key))
+                        .or_insert(0);
+                    let prior_cuts_at_z = *cut_cnt;
+                    *cut_cnt += 1;
+
+                    let planned_opt = planned_eng_by_line
+                        .get(&(mv.step_index, mv.source_line))
+                        .or_else(|| {
+                            planned_eng_by_step_op.get(&(mv.step_index, mv.op_kind.clone()))
+                        })
+                        .copied();
+
+                    if let Some(planned) = planned_opt {
+                        let actual_ap = move_peak_ap.max(move_carve_stats.max_ap_mm);
+                        let actual_ae = move_peak_ae;
+                        let planned_area = (planned.ae_mm * planned.ap_mm).max(0.1);
+                        let actual_area = actual_ae * actual_ap;
+
+                        // Roughing ops (pocket/face_mill/adaptive/level_rough/rest_pocket) intentionally take
+                        // full-width opening slots or pass-1 entries at nominal axial depth (`ap <= 1.2 * planned_ap`).
+                        // Skip those nominal-depth opening slots while catching ANY unplanned axial/step/ridge
+                        // overload (`ap > 1.2 * planned_ap + 0.15`) or radial overload on non-slot finish passes.
+                        let is_nominal_opening_slot = planned.allows_opening_slot
+                            && actual_ap <= planned.ap_mm * 1.20 + 0.15;
+                        let _ = prior_cuts_at_z;
+
+                        let area_spike = !is_nominal_opening_slot
+                            && actual_ap > 0.35
+                            && actual_ae > 0.5
+                            && actual_area > 1.6 * planned_area;
+
+                        if area_spike {
+                            let warn_key = (mv.step_index, mv.source_line, "CNC-SIM05".to_string());
+                            if seen_warnings.insert(warn_key) {
+                                let ratio = actual_area / planned_area;
+                                sim_warnings.push(SimCollision {
+                                    code: "CNC-SIM05".into(),
+                                    kind: "unplanned_engagement_spike".into(),
+                                    message: format!(
+                                        "Unplanned cutting engagement spike ({:.2}× planned): '{}' saw actual ae={:.2}mm × ap={:.2}mm ({:.2}mm²) vs planned ae={:.2}mm × ap={:.2}mm ({:.2}mm²) at ({:.1}, {:.1}, {:.2})mm.",
+                                        ratio,
+                                        cur_tool.as_deref().unwrap_or("tool"),
+                                        actual_ae,
+                                        actual_ap,
+                                        actual_area,
+                                        planned.ae_mm,
+                                        planned.ap_mm,
+                                        planned_area,
+                                        next_x,
+                                        next_y,
+                                        next_z
+                                    ),
+                                    setup_index: sm.index,
+                                    setup_title: sm.title.clone(),
+                                    step_index: mv.step_index,
+                                    step_title: mv.step_title.clone(),
+                                    move_index: seg_idx,
+                                    source_line: mv.source_line,
+                                    tool_name: cur_tool.clone(),
+                                    x: r2(next_x),
+                                    y: r2(next_y),
+                                    z: r2(next_z),
+                                    dia: None,
+                                });
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -4874,6 +5278,30 @@ fn simulate_mill_setup(
     } else {
         ("block".to_string(), None)
     };
+
+    // Single-pass part-vs-target dimensional audit over the final simulated mill heightfield
+    let dimensional_audit = run_mill_dimensional_audit(
+        prog,
+        exp_setup,
+        sm,
+        &heights,
+        &bottom_z,
+        &initial_void,
+        stock_min,
+        stock_max,
+        dx,
+        dy,
+        nx,
+        ny,
+        datum_shift,
+        &clamps,
+        &segments,
+        stage_initial_surface.as_ref(),
+        inherited_outer.as_ref(),
+        &inherited_through_holes,
+        &inherited_through_pockets,
+        &inherited_bottom_pockets,
+    );
 
     // Summarize finished geometry of this setup for downstream setups
     let fin_geom = summarize_finished_mill_geom(
@@ -5135,6 +5563,8 @@ fn simulate_mill_setup(
                 .or_else(|| if from_setup_idx.is_some() { Some(flip_mode.to_string()) } else { None }),
             from_setup: from_setup_idx,
             volumetric_mesh,
+            warnings: sim_warnings,
+            dimensional_audit,
         }),
         mill5: None,
         referencing,
@@ -5382,6 +5812,1152 @@ fn point_in_cad_contour(x: f64, y: f64, c: &CadContour2D) -> bool {
             }
             inside
         }
+    }
+}
+
+fn cad_contour_signed_dist(x: f64, y: f64, c: &CadContour2D) -> f64 {
+    match c {
+        CadContour2D::Circle { cx, cy, dia } => (x - cx).hypot(y - cy) - dia * 0.5,
+        CadContour2D::Rect {
+            cx,
+            cy,
+            w,
+            h,
+            corner_rad,
+        } => {
+            let hx = (w * 0.5).max(0.0);
+            let hy = (h * 0.5).max(0.0);
+            let r = corner_rad.clamp(0.0, hx.min(hy));
+            let qx = (x - cx).abs() - (hx - r);
+            let qy = (y - cy).abs() - (hy - r);
+            qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
+        }
+        CadContour2D::Polygon { pts } => {
+            let n = pts.len();
+            if n < 3 {
+                return f64::INFINITY;
+            }
+            let mut min_d2 = f64::INFINITY;
+            let mut inside = false;
+            let mut j = n - 1;
+            for i in 0..n {
+                let xi = pts[i][0];
+                let yi = pts[i][1];
+                let xj = pts[j][0];
+                let yj = pts[j][1];
+                if ((yi > y) != (yj > y))
+                    && (x < (xj - xi) * (y - yi) / (yj - yi + 1e-18) + xi)
+                {
+                    inside = !inside;
+                }
+                let ex = xi - xj;
+                let ey = yi - yj;
+                let el2 = ex * ex + ey * ey;
+                let d2 = if el2 < 1e-18 {
+                    (x - xj).powi(2) + (y - yj).powi(2)
+                } else {
+                    let t = (((x - xj) * ex + (y - yj) * ey) / el2).clamp(0.0, 1.0);
+                    let px = xj + t * ex;
+                    let py = yj + t * ey;
+                    (x - px).powi(2) + (y - py).powi(2)
+                };
+                if d2 < min_d2 {
+                    min_d2 = d2;
+                }
+                j = i;
+            }
+            let d = min_d2.sqrt();
+            if inside { -d } else { d }
+        }
+    }
+}
+
+fn transform_and_shift_cad_contour(
+    c: &CadContour2D,
+    tr: &crate::expander::Transform2D,
+    datum_shift: [f64; 2],
+) -> CadContour2D {
+    let is_identity = (tr.a - 1.0).abs() < 1e-9
+        && tr.b.abs() < 1e-9
+        && tr.tx.abs() < 1e-9
+        && tr.c.abs() < 1e-9
+        && (tr.d - 1.0).abs() < 1e-9
+        && tr.ty.abs() < 1e-9;
+    if is_identity {
+        return shift_cad_contour(c, datum_shift[0], datum_shift[1]);
+    }
+    let axis_aligned = tr.b.abs() < 1e-9
+        && tr.c.abs() < 1e-9
+        && (tr.a.abs() - 1.0).abs() < 1e-9
+        && (tr.d.abs() - 1.0).abs() < 1e-9;
+    match c {
+        CadContour2D::Circle { cx, cy, dia } => {
+            let (nx, ny) = tr.apply_xy(*cx, *cy);
+            CadContour2D::Circle {
+                cx: nx + datum_shift[0],
+                cy: ny + datum_shift[1],
+                dia: *dia,
+            }
+        }
+        CadContour2D::Rect {
+            cx,
+            cy,
+            w,
+            h,
+            corner_rad,
+        } if axis_aligned => {
+            let (nx, ny) = tr.apply_xy(*cx, *cy);
+            CadContour2D::Rect {
+                cx: nx + datum_shift[0],
+                cy: ny + datum_shift[1],
+                w: *w,
+                h: *h,
+                corner_rad: *corner_rad,
+            }
+        }
+        CadContour2D::Rect {
+            cx,
+            cy,
+            w,
+            h,
+            corner_rad,
+        } => {
+            let hx = w * 0.5;
+            let hy = h * 0.5;
+            let r = corner_rad.clamp(0.0, hx.min(hy));
+            let mut pts = Vec::new();
+            if r <= 1e-4 {
+                for &(px, py) in &[
+                    (cx - hx, cy - hy),
+                    (cx + hx, cy - hy),
+                    (cx + hx, cy + hy),
+                    (cx - hx, cy + hy),
+                ] {
+                    let (nx, ny) = tr.apply_xy(px, py);
+                    pts.push([nx + datum_shift[0], ny + datum_shift[1]]);
+                }
+            } else {
+                let corners = [
+                    (cx + hx - r, cy - hy + r, -std::f64::consts::FRAC_PI_2, 0.0),
+                    (cx + hx - r, cy + hy - r, 0.0, std::f64::consts::FRAC_PI_2),
+                    (cx - hx + r, cy + hy - r, std::f64::consts::FRAC_PI_2, std::f64::consts::PI),
+                    (cx - hx + r, cy - hy + r, std::f64::consts::PI, 1.5 * std::f64::consts::PI),
+                ];
+                for &(ccx, ccy, a0, a1) in &corners {
+                    for s in 0..=4 {
+                        let a = a0 + (a1 - a0) * (s as f64) / 4.0;
+                        let (nx, ny) = tr.apply_xy(ccx + r * a.cos(), ccy + r * a.sin());
+                        pts.push([nx + datum_shift[0], ny + datum_shift[1]]);
+                    }
+                }
+            }
+            CadContour2D::Polygon { pts }
+        }
+        CadContour2D::Polygon { pts } => {
+            let mut out = Vec::with_capacity(pts.len());
+            for p in pts {
+                let (nx, ny) = tr.apply_xy(p[0], p[1]);
+                out.push([nx + datum_shift[0], ny + datum_shift[1]]);
+            }
+            CadContour2D::Polygon { pts: out }
+        }
+    }
+}
+
+fn contour_edge_distance_open(x: f64, y: f64, pts: &[[f64; 2]]) -> f64 {
+    if pts.is_empty() {
+        return f64::INFINITY;
+    }
+    if pts.len() == 1 {
+        return (x - pts[0][0]).hypot(y - pts[0][1]);
+    }
+    let mut min_d2 = f64::INFINITY;
+    for w in pts.windows(2) {
+        let (x0, y0) = (w[0][0], w[0][1]);
+        let (x1, y1) = (w[1][0], w[1][1]);
+        let ex = x1 - x0;
+        let ey = y1 - y0;
+        let el2 = ex * ex + ey * ey;
+        let d2 = if el2 < 1e-18 {
+            (x - x0).powi(2) + (y - y0).powi(2)
+        } else {
+            let t = (((x - x0) * ex + (y - y0) * ey) / el2).clamp(0.0, 1.0);
+            let px = x0 + t * ex;
+            let py = y0 + t * ey;
+            (x - px).powi(2) + (y - py).powi(2)
+        };
+        if d2 < min_d2 {
+            min_d2 = d2;
+        }
+    }
+    min_d2.sqrt()
+}
+
+struct AuditTargetMeta {
+    feature_kind: String,
+    step_index: usize,
+    step_title: String,
+    source_line: usize,
+}
+
+#[derive(Default)]
+struct AuditFeatureAcc {
+    area_mm2: f64,
+    worst_dev: f64,
+    worst_x: f64,
+    worst_y: f64,
+    worst_actual_z: f64,
+    worst_target_z: f64,
+}
+
+/// Single-pass O(N) part-vs-target dimensional audit over the final simulated mill heightfield.
+/// Checks declared `face_mill` top planes, `pocket`/`slot` floors, and `drill`/`bore` target depths:
+/// - `unmachined_ridges`: cells > 0.05 mm above target inside an expected machinable region.
+/// - `floor_gouges`: cells > 0.025 mm below target floor where no deeper declared feature overlaps.
+#[allow(clippy::too_many_arguments)]
+fn run_mill_dimensional_audit(
+    prog: &ExpandedProgram,
+    exp_setup: &ExpandedSetup,
+    sm: &SetupMotion,
+    heights: &[f64],
+    bottom_z: &[f64],
+    initial_void: &[bool],
+    stock_min: [f64; 3],
+    stock_max: [f64; 3],
+    dx: f64,
+    dy: f64,
+    nx: usize,
+    ny: usize,
+    datum_shift: [f64; 2],
+    clamps: &[SimClampBox],
+    segments: &[SimSegment],
+    stage_initial_surface: Option<&crate::workholding_stages::StageInitialSurface>,
+    inherited_outer: Option<&CadContour2D>,
+    inherited_through_holes: &[CadInheritedHole],
+    inherited_through_pockets: &[CadInheritedPocket],
+    inherited_bottom_pockets: &[CadInheritedPocket],
+) -> MillDimensionalAudit {
+    let n = nx * ny;
+    if n == 0 || heights.len() < n {
+        return MillDimensionalAudit::default();
+    }
+
+    let cell_diag = (dx * dx + dy * dy).sqrt();
+    let cell_area = dx * dy;
+    let clamp_clear = q_val(exp_setup.safety.get("clamp_clearance"), &[Dimension::Length])
+        .unwrap_or(5.0)
+        .max(2.0);
+
+    // Map each step_index -> segment index range so we know which clamps were active during each step
+    let mut step_seg_ranges: HashMap<usize, (usize, usize)> = HashMap::new();
+    for seg in segments {
+        step_seg_ranges
+            .entry(seg.step_index)
+            .and_modify(|(lo, hi)| {
+                *lo = (*lo).min(seg.index);
+                *hi = (*hi).max(seg.index);
+            })
+            .or_insert((seg.index, seg.index));
+    }
+
+    let clamps_active_during_step = |step_index: usize| -> Vec<&SimClampBox> {
+        let Some(&(s_lo, s_hi)) = step_seg_ranges.get(&step_index) else {
+            return clamps
+                .iter()
+                .filter(|c| c.installed_at_segment.unwrap_or(0) == 0 && c.released_at_segment.is_none())
+                .collect();
+        };
+        clamps
+            .iter()
+            .filter(|c| {
+                let inst = c.installed_at_segment.unwrap_or(0);
+                let rel = c.released_at_segment.unwrap_or(usize::MAX);
+                inst <= s_hi && rel > s_lo
+            })
+            .collect()
+    };
+
+    // Determine outer finished part envelope if a closed profile_outside exists in this setup
+    // (profile-aware face milling only guarantees facing inside the finished part envelope).
+    let mut setup_outer_env: Option<CadContour2D> = inherited_outer.cloned();
+    for st in &exp_setup.steps {
+        for op in &st.ops {
+            if op.kind == "profile_outside" {
+                let sides_all = op
+                    .fields
+                    .get("sides")
+                    .and_then(EvalVal::as_str)
+                    .is_none_or(|s| s == "all");
+                if sides_all {
+                    if let Some(cname) = op
+                        .fields
+                        .get("contour")
+                        .or_else(|| op.fields.get("boundary"))
+                        .and_then(EvalVal::as_str)
+                    {
+                        if let Some(cont) = prog.contours.get(cname) {
+                            if let Some(cad) = eval_contour_to_cad(cont) {
+                                setup_outer_env =
+                                    Some(transform_and_shift_cad_contour(&cad, &op.transform, datum_shift));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Collect active clamp snapshots across all executed face_mill steps so a cell blocked
+    // in Stage 1A but uncovered in Stage 1B is STILL audited for complete stage blending!
+    let mut face_mill_clamp_sets: Vec<(Vec<&SimClampBox>, f64)> = Vec::new();
+    for st in &exp_setup.steps {
+        for op in &st.ops {
+            if op.kind == "face_mill" {
+                let stage_idx = op
+                    .fields
+                    .get("_ms_stage_index")
+                    .and_then(EvalVal::as_qty)
+                    .map(|q| q.value.round() as usize);
+                let skipped = stage_idx.is_some_and(|si| {
+                    stage_initial_surface
+                        .and_then(|s| s.stage_skipped.get(si))
+                        .copied()
+                        .unwrap_or(false)
+                });
+                if !skipped && step_seg_ranges.contains_key(&st.index) {
+                    let tdia = op
+                        .fields
+                        .get("tool")
+                        .and_then(EvalVal::as_str)
+                        .and_then(|tn| prog.tools.get(tn))
+                        .and_then(|tf| q_val(tf.get("dia"), &[Dimension::Length, Dimension::Diameter]))
+                        .unwrap_or(50.0);
+                    face_mill_clamp_sets.push((clamps_active_during_step(st.index), tdia * 0.5));
+                }
+            }
+        }
+    }
+
+    let mut target_max_z = vec![f64::INFINITY; n];
+    let mut target_feat_idx = vec![u16::MAX; n];
+    let mut min_allowed_z = vec![f64::INFINITY; n];
+    let mut features: Vec<AuditTargetMeta> = Vec::new();
+
+    let mut register_feature = |kind: &str, step_index: usize, step_title: &str, source_line: usize| -> Option<u16> {
+        if features.len() >= (u16::MAX as usize) {
+            return None;
+        }
+        let idx = features.len() as u16;
+        features.push(AuditTargetMeta {
+            feature_kind: kind.to_string(),
+            step_index,
+            step_title: step_title.to_string(),
+            source_line,
+        });
+        Some(idx)
+    };
+
+    let bbox_to_grid = |x0: f64, x1: f64, y0: f64, y1: f64| -> Option<(usize, usize, usize, usize)> {
+        let ix0 = (((x0 - stock_min[0]) / dx).floor() as isize).max(0) as usize;
+        let ix1 = (((x1 - stock_min[0]) / dx).ceil() as isize).min((nx - 1) as isize);
+        let iy0 = (((y0 - stock_min[1]) / dy).floor() as isize).max(0) as usize;
+        let iy1 = (((y1 - stock_min[1]) / dy).ceil() as isize).min((ny - 1) as isize);
+        if ix1 < ix0 as isize || iy1 < iy0 as isize {
+            None
+        } else {
+            Some((ix0, ix1 as usize, iy0, iy1 as usize))
+        }
+    };
+
+    // Lower min_allowed_z for inherited Op 1 through-holes, through-pockets, and bottom pockets
+    for h in inherited_through_holes {
+        let r = h.dia * 0.5 + 1.5 * cell_diag;
+        if let Some((ix0, ix1, iy0, iy1)) = bbox_to_grid(h.x - r, h.x + r, h.y - r, h.y + r) {
+            let r2 = r * r;
+            for iy in iy0..=iy1 {
+                let cy = stock_min[1] + (iy as f64 + 0.5) * dy;
+                let row = iy * nx;
+                for ix in ix0..=ix1 {
+                    let cx = stock_min[0] + (ix as f64 + 0.5) * dx;
+                    if (cx - h.x).powi(2) + (cy - h.y).powi(2) <= r2 {
+                        min_allowed_z[row + ix] = stock_min[2];
+                    }
+                }
+            }
+        }
+    }
+    for p in inherited_through_pockets.iter().chain(inherited_bottom_pockets.iter()) {
+        let z_allow = if p.z_bottom <= stock_min[2] + 0.15 {
+            stock_min[2]
+        } else {
+            p.z_bottom
+        };
+        if let Some((bx0, bx1, by0, by1)) = cad_contour_bounds(&p.boundary) {
+            let m = 1.5 * cell_diag;
+            if let Some((ix0, ix1, iy0, iy1)) = bbox_to_grid(bx0 - m, bx1 + m, by0 - m, by1 + m) {
+                for iy in iy0..=iy1 {
+                    let cy = stock_min[1] + (iy as f64 + 0.5) * dy;
+                    let row = iy * nx;
+                    for ix in ix0..=ix1 {
+                        let cx = stock_min[0] + (ix as f64 + 0.5) * dx;
+                        if cad_contour_signed_dist(cx, cy, &p.boundary) <= m
+                            && !p.islands.iter().any(|isl| cad_contour_signed_dist(cx, cy, isl) < -m)
+                        {
+                            min_allowed_z[row + ix] = min_allowed_z[row + ix].min(z_allow);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Check if the MotionPlan has any cutting moves at all (skip auditing empty plans)
+    let has_any_cut = sm.moves.iter().any(|m| {
+        matches!(
+            m.kind.as_str(),
+            "linear" | "arc_cw" | "arc_ccw" | "cycle_drill" | "cycle_peck" | "cycle_tap"
+        )
+    });
+    if !has_any_cut {
+        return MillDimensionalAudit::default();
+    }
+
+    // Track whether this setup has explicit multi-stage workholding
+    let has_stage_skip = stage_initial_surface.is_some_and(|s| s.stage_skipped.iter().any(|&v| v));
+
+    // Populate target_max_z and min_allowed_z from every declared op in exp_setup
+    for st in &exp_setup.steps {
+        let step_clamps = clamps_active_during_step(st.index);
+        for op in &st.ops {
+            let tool_fields = op
+                .fields
+                .get("tool")
+                .and_then(EvalVal::as_str)
+                .and_then(|tn| prog.tools.get(tn));
+            let tool_dia = tool_fields
+                .and_then(|tf| {
+                    q_val(tf.get("dia"), &[Dimension::Length, Dimension::Diameter])
+                        .or_else(|| {
+                            tf.get("spec")
+                                .and_then(EvalVal::as_str)
+                                .and_then(crate::validator::parse_iso_metric)
+                                .map(|(d, _)| d)
+                        })
+                })
+                .unwrap_or(10.0)
+                .max(0.5);
+            let tool_r = tool_dia * 0.5;
+            let tool_type = tool_fields
+                .and_then(|tf| tf.get("type"))
+                .and_then(EvalVal::as_str)
+                .unwrap_or("");
+
+            match op.kind.as_str() {
+                "face_mill" => {
+                    let stage_idx = op
+                        .fields
+                        .get("_ms_stage_index")
+                        .and_then(EvalVal::as_qty)
+                        .map(|q| q.value.round() as usize);
+                    let skipped = stage_idx.is_some_and(|si| {
+                        stage_initial_surface
+                            .and_then(|s| s.stage_skipped.get(si))
+                            .copied()
+                            .unwrap_or(false)
+                    });
+                    if skipped {
+                        continue;
+                    }
+                    let from_z = q_val(op.fields.get("from_z"), &[Dimension::Length]).unwrap_or(stock_max[2]);
+                    let to_z = q_val(op.fields.get("to_z"), &[Dimension::Length]).unwrap_or(0.0);
+                    if from_z < to_z - 1e-4 {
+                        continue;
+                    }
+                    let Some(fidx) = register_feature("face_mill", st.index, &st.title, op.span.line) else {
+                        continue;
+                    };
+                    let fm_bounds = crate::workholding_stages::face_mill_boundary_bounds(prog, op, "climb")
+                        .map(|(x0, x1, y0, y1)| {
+                            (
+                                x0 + datum_shift[0],
+                                x1 + datum_shift[0],
+                                y0 + datum_shift[1],
+                                y1 + datum_shift[1],
+                            )
+                        });
+                    let (bx0, bx1, by0, by1) = fm_bounds.unwrap_or((
+                        stock_min[0],
+                        stock_max[0],
+                        stock_min[1],
+                        stock_max[1],
+                    ));
+                    let edge_m = 1.5 * cell_diag;
+                    if let Some((ix0, ix1, iy0, iy1)) = bbox_to_grid(bx0, bx1, by0, by1) {
+                        for iy in iy0..=iy1 {
+                            let cy = stock_min[1] + (iy as f64 + 0.5) * dy;
+                            let row = iy * nx;
+                            for ix in ix0..=ix1 {
+                                let cx = stock_min[0] + (ix as f64 + 0.5) * dx;
+                                let idx = row + ix;
+                                // Lower min_allowed_z across entire faced area
+                                min_allowed_z[idx] = min_allowed_z[idx].min(to_z);
+
+                                // Skip cells outside explicit boundary or stock edge quantization band
+                                if cx < bx0 + edge_m
+                                    || cx > bx1 - edge_m
+                                    || cy < by0 + edge_m
+                                    || cy > by1 - edge_m
+                                {
+                                    continue;
+                                }
+                                // Skip cells outside finished outer_profile envelope (profile-aware facing)
+                                if let Some(ref outer_c) = setup_outer_env {
+                                    if cad_contour_signed_dist(cx, cy, outer_c) > -edge_m {
+                                        continue;
+                                    }
+                                }
+                                // If any stage was skipped via recovery override, avoid flagging skipped zone
+                                if has_stage_skip {
+                                    if let Some(ref surf) = stage_initial_surface {
+                                        if surf.min_initial_z < stock_max[2] - 1e-4 {
+                                            continue;
+                                        }
+                                    }
+                                }
+                                // Check if at least one face_mill pass was clear of clamps at (cx, cy)
+                                let reachable_by_facing = if face_mill_clamp_sets.is_empty() {
+                                    true
+                                } else {
+                                    face_mill_clamp_sets.iter().any(|(cset, _fr)| {
+                                        !cset.iter().any(|c| {
+                                            disk_hits_box(cx, cy, clamp_clear + edge_m, c)
+                                        })
+                                    })
+                                };
+                                if !reachable_by_facing {
+                                    continue;
+                                }
+                                if to_z < target_max_z[idx] {
+                                    target_max_z[idx] = to_z;
+                                    target_feat_idx[idx] = fidx;
+                                }
+                            }
+                        }
+                    }
+                }
+                "pocket" | "rest_pocket" => {
+                    let Some(bname) = op
+                        .fields
+                        .get("boundary")
+                        .or_else(|| op.fields.get("contour"))
+                        .and_then(EvalVal::as_str)
+                    else {
+                        continue;
+                    };
+                    let Some(cont) = prog.contours.get(bname) else {
+                        continue;
+                    };
+                    let Some(cad_raw) = eval_contour_to_cad(cont) else {
+                        continue;
+                    };
+                    let boundary = transform_and_shift_cad_contour(&cad_raw, &op.transform, datum_shift);
+                    let mut islands: Vec<CadContour2D> = Vec::new();
+                    if let Some(EvalVal::List(items)) = op.fields.get("islands") {
+                        for it in items {
+                            if let Some(iname) = it.as_str() {
+                                if let Some(ic) = prog.contours.get(iname).and_then(eval_contour_to_cad) {
+                                    islands.push(transform_and_shift_cad_contour(&ic, &op.transform, datum_shift));
+                                }
+                            }
+                        }
+                    }
+                    let z_top = q_val(op.fields.get("z_top"), &[Dimension::Length]).unwrap_or(0.0);
+                    let Some(z_bot) = q_val(op.fields.get("z_bottom"), &[Dimension::Length])
+                        .or_else(|| q_val(op.fields.get("depth"), &[Dimension::Length]).map(|d| z_top - d.abs()))
+                    else {
+                        continue;
+                    };
+                    let leave_floor = q_val(op.fields.get("leave_floor"), &[Dimension::Length])
+                        .unwrap_or(0.0)
+                        .max(0.0);
+                    let leave_wall = q_val(op.fields.get("leave_wall"), &[Dimension::Length])
+                        .unwrap_or(0.0)
+                        .max(0.0);
+                    let target_z = z_bot + leave_floor;
+                    let is_through = target_z <= stock_min[2] + 0.15;
+                    let z_allow = if is_through { stock_min[2] } else { target_z };
+
+                    let fidx_opt = if op.kind == "pocket" {
+                        register_feature("pocket", st.index, &st.title, op.span.line)
+                    } else {
+                        None
+                    };
+
+                    // Corner margin: circular or well-filleted pockets reach right to leave_wall;
+                    // sharp corners cannot be reached closer than ~0.45*tool_r by a circular cutter.
+                    let corner_extra = match &boundary {
+                        CadContour2D::Circle { .. } => 0.0,
+                        CadContour2D::Rect { corner_rad, .. } if *corner_rad >= tool_r - 0.15 => 0.0,
+                        _ => 0.55 * tool_r,
+                    };
+                    let ridge_margin = leave_wall + corner_extra + 1.5 * cell_diag;
+                    let gouge_expand = tool_r + 1.5 * cell_diag;
+
+                    if let Some((bx0, bx1, by0, by1)) = cad_contour_bounds(&boundary) {
+                        if let Some((ix0, ix1, iy0, iy1)) = bbox_to_grid(
+                            bx0 - gouge_expand,
+                            bx1 + gouge_expand,
+                            by0 - gouge_expand,
+                            by1 + gouge_expand,
+                        ) {
+                            for iy in iy0..=iy1 {
+                                let cy = stock_min[1] + (iy as f64 + 0.5) * dy;
+                                let row = iy * nx;
+                                for ix in ix0..=ix1 {
+                                    let cx = stock_min[0] + (ix as f64 + 0.5) * dx;
+                                    let idx = row + ix;
+                                    let sd = cad_contour_signed_dist(cx, cy, &boundary);
+                                    if sd <= gouge_expand {
+                                        let deep_inside_island = islands
+                                            .iter()
+                                            .any(|isl| cad_contour_signed_dist(cx, cy, isl) < -gouge_expand);
+                                        if !deep_inside_island {
+                                            min_allowed_z[idx] = min_allowed_z[idx].min(z_allow);
+                                        }
+                                    }
+                                    if let Some(fidx) = fidx_opt {
+                                        if sd <= -ridge_margin
+                                            && !islands
+                                                .iter()
+                                                .any(|isl| cad_contour_signed_dist(cx, cy, isl) < ridge_margin)
+                                            && !step_clamps
+                                                .iter()
+                                                .any(|c| disk_hits_box(cx, cy, clamp_clear + cell_diag, c))
+                                        {
+                                            if target_z < target_max_z[idx] {
+                                                target_max_z[idx] = target_z;
+                                                target_feat_idx[idx] = fidx;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                "slot" => {
+                    let Some(sname) = op
+                        .fields
+                        .get("contour")
+                        .or_else(|| op.fields.get("path"))
+                        .or_else(|| op.fields.get("boundary"))
+                        .and_then(EvalVal::as_str)
+                    else {
+                        continue;
+                    };
+                    let Some(cont) = prog.contours.get(sname) else {
+                        continue;
+                    };
+                    let z_top = q_val(op.fields.get("z_top"), &[Dimension::Length]).unwrap_or(0.0);
+                    let Some(z_bot) = q_val(op.fields.get("z_bottom"), &[Dimension::Length])
+                        .or_else(|| q_val(op.fields.get("depth"), &[Dimension::Length]).map(|d| z_top - d.abs()))
+                    else {
+                        continue;
+                    };
+                    let leave_floor = q_val(op.fields.get("leave_floor"), &[Dimension::Length])
+                        .unwrap_or(0.0)
+                        .max(0.0);
+                    let target_z = z_bot + leave_floor;
+                    let is_through = target_z <= stock_min[2] + 0.15;
+                    let z_allow = if is_through { stock_min[2] } else { target_z };
+                    let fidx_opt = register_feature("slot", st.index, &st.title, op.span.line);
+
+                    if let Some(cad_raw) = eval_contour_to_cad(cont) {
+                        let cad = transform_and_shift_cad_contour(&cad_raw, &op.transform, datum_shift);
+                        if let Some((bx0, bx1, by0, by1)) = cad_contour_bounds(&cad) {
+                            let gouge_expand = tool_r + 1.5 * cell_diag;
+                            let ridge_r = (tool_r - 1.5 * cell_diag).max(0.0);
+                            if let Some((ix0, ix1, iy0, iy1)) = bbox_to_grid(
+                                bx0 - gouge_expand,
+                                bx1 + gouge_expand,
+                                by0 - gouge_expand,
+                                by1 + gouge_expand,
+                            ) {
+                                let is_open_path = cont.items.iter().any(|it| {
+                                    matches!(it.kind.as_str(), "line" | "segment" | "polyline" | "path")
+                                        && it.fields.get("closed").and_then(EvalVal::as_bool) != Some(true)
+                                });
+                                let open_pts: Option<Vec<[f64; 2]>> = match &cad {
+                                    CadContour2D::Polygon { pts } => Some(pts.clone()),
+                                    _ => None,
+                                };
+                                for iy in iy0..=iy1 {
+                                    let cy = stock_min[1] + (iy as f64 + 0.5) * dy;
+                                    let row = iy * nx;
+                                    for ix in ix0..=ix1 {
+                                        let cx = stock_min[0] + (ix as f64 + 0.5) * dx;
+                                        let idx = row + ix;
+                                        let dist_to_path = if let Some(ref pts) = open_pts {
+                                            if is_open_path {
+                                                contour_edge_distance_open(cx, cy, pts)
+                                            } else {
+                                                cad_contour_signed_dist(cx, cy, &cad).max(0.0)
+                                            }
+                                        } else {
+                                            cad_contour_signed_dist(cx, cy, &cad).max(0.0)
+                                        };
+                                        if dist_to_path <= gouge_expand {
+                                            min_allowed_z[idx] = min_allowed_z[idx].min(z_allow);
+                                        }
+                                        if let Some(fidx) = fidx_opt {
+                                            let inside_slot = if is_open_path {
+                                                dist_to_path <= ridge_r
+                                            } else {
+                                                cad_contour_signed_dist(cx, cy, &cad)
+                                                    <= -(0.55 * tool_r + 1.5 * cell_diag)
+                                            };
+                                            if inside_slot
+                                                && !step_clamps
+                                                    .iter()
+                                                    .any(|c| disk_hits_box(cx, cy, clamp_clear + cell_diag, c))
+                                            {
+                                                if target_z < target_max_z[idx] {
+                                                    target_max_z[idx] = target_z;
+                                                    target_feat_idx[idx] = fidx;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                "drill" | "peck_drill" | "bore" | "spot_drill" | "center_drill" | "tap" | "ream" | "countersink" => {
+                    let pts = crate::validator::resolve_op_points(op, prog);
+                    if pts.is_empty() {
+                        continue;
+                    }
+                    let z_top = q_val(op.fields.get("z_top"), &[Dimension::Length]).unwrap_or(0.0);
+                    let depth = q_val(op.fields.get("depth"), &[Dimension::Length]).unwrap_or(10.0);
+                    let tip_angle_deg = tool_fields
+                        .and_then(|tf| q_val(tf.get("angle"), &[Dimension::Angle]))
+                        .unwrap_or(match op.kind.as_str() {
+                            "spot_drill" | "countersink" => 90.0,
+                            "center_drill" => 60.0,
+                            "bore" | "tap" | "ream" => 180.0,
+                            _ => 118.0,
+                        });
+                    let explicit_dref = if op.kind == "drill" && tool_type == "twist_drill" {
+                        tool_fields.and_then(|tf| crate::validator::resolve_explicit_depth_ref(op, tf))
+                    } else {
+                        None
+                    };
+                    let tip_cone_h = if explicit_dref == Some(crate::validator::LatheDepthRef::FullDia) {
+                        let half_rad = (tip_angle_deg * 0.5).to_radians();
+                        (tool_dia * 0.5) / half_rad.tan().max(1e-4)
+                    } else {
+                        0.0
+                    };
+                    let z_bot = z_top - (depth + tip_cone_h);
+                    let is_through = z_bot <= stock_min[2] + 0.15;
+                    let z_allow = if is_through { stock_min[2] } else { z_bot };
+                    let hole_r = q_val(op.fields.get("dia"), &[Dimension::Length, Dimension::Diameter])
+                        .map(|d| d * 0.5)
+                        .unwrap_or(tool_r)
+                        .max(tool_r);
+                    let tip_shape = ToolTipShape::from_tool_fields(tool_fields, tool_r);
+
+                    let fidx_opt = if matches!(op.kind.as_str(), "drill" | "peck_drill" | "bore") {
+                        register_feature(&op.kind, st.index, &st.title, op.span.line)
+                    } else {
+                        None
+                    };
+
+                    let gouge_r = hole_r + 1.5 * cell_diag;
+                    let gouge_r2 = gouge_r * gouge_r;
+                    for (px_raw, py_raw) in pts {
+                        let hx = px_raw + datum_shift[0];
+                        let hy = py_raw + datum_shift[1];
+                        if let Some((ix0, ix1, iy0, iy1)) = bbox_to_grid(
+                            hx - gouge_r,
+                            hx + gouge_r,
+                            hy - gouge_r,
+                            hy + gouge_r,
+                        ) {
+                            for iy in iy0..=iy1 {
+                                let cy = stock_min[1] + (iy as f64 + 0.5) * dy;
+                                let row = iy * nx;
+                                for ix in ix0..=ix1 {
+                                    let cx = stock_min[0] + (ix as f64 + 0.5) * dx;
+                                    if (cx - hx).powi(2) + (cy - hy).powi(2) <= gouge_r2 {
+                                        min_allowed_z[row + ix] = min_allowed_z[row + ix].min(z_allow);
+                                    }
+                                }
+                            }
+                        }
+                        // Check center cell of each declared drill/bore hole for target depth attainment
+                        if let Some(fidx) = fidx_opt {
+                            if !step_clamps
+                                .iter()
+                                .any(|c| disk_hits_box(hx, hy, clamp_clear + cell_diag, c))
+                            {
+                                let ix = ((hx - stock_min[0]) / dx).floor() as isize;
+                                let iy = ((hy - stock_min[1]) / dy).floor() as isize;
+                                if ix >= 0 && ix < nx as isize && iy >= 0 && iy < ny as isize {
+                                    let idx = (iy as usize) * nx + (ix as usize);
+                                    let cx = stock_min[0] + (ix as f64 + 0.5) * dx;
+                                    let cy = stock_min[1] + (iy as f64 + 0.5) * dy;
+                                    let dist_c = (cx - hx).hypot(cy - hy);
+                                    let expected_cell_z = if tool_r < 0.5 * cell_diag {
+                                        z_bot.max(stock_min[2])
+                                    } else {
+                                        tip_shape
+                                            .z_at_radius(z_bot, dist_c.min(tool_r))
+                                            .max(stock_min[2])
+                                    };
+                                    if expected_cell_z < target_max_z[idx] {
+                                        target_max_z[idx] = expected_cell_z;
+                                        target_feat_idx[idx] = fidx;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                "profile_outside" => {
+                    let z_top = q_val(op.fields.get("z_top"), &[Dimension::Length]).unwrap_or(0.0);
+                    let z_bot = q_val(op.fields.get("z_bottom"), &[Dimension::Length])
+                        .or_else(|| q_val(op.fields.get("depth"), &[Dimension::Length]).map(|d| z_top - d.abs()))
+                        .unwrap_or(stock_min[2]);
+                    let z_allow = if z_bot <= stock_min[2] + 0.15 {
+                        stock_min[2]
+                    } else {
+                        z_bot
+                    };
+                    if let Some(cname) = op
+                        .fields
+                        .get("contour")
+                        .or_else(|| op.fields.get("boundary"))
+                        .and_then(EvalVal::as_str)
+                    {
+                        if let Some(cont) = prog.contours.get(cname).and_then(eval_contour_to_cad) {
+                            let cad = transform_and_shift_cad_contour(&cont, &op.transform, datum_shift);
+                            let m = 1.5 * cell_diag;
+                            for iy in 0..ny {
+                                let cy = stock_min[1] + (iy as f64 + 0.5) * dy;
+                                let row = iy * nx;
+                                for ix in 0..nx {
+                                    let cx = stock_min[0] + (ix as f64 + 0.5) * dx;
+                                    if cad_contour_signed_dist(cx, cy, &cad) >= -m {
+                                        min_allowed_z[row + ix] = min_allowed_z[row + ix].min(z_allow);
+                                    }
+                                }
+                            }
+                        }
+                    } else if let Some(path_val) = op.fields.get("path") {
+                        // Inline open path (`EvalVal::LinePath` or list/call):
+                        // relax min_allowed_z along the tool sweep band around the path (and outer trim strip).
+                        let mut pts: Vec<[f64; 2]> = Vec::new();
+                        match path_val {
+                            EvalVal::LinePath { start, end } => {
+                                let (sx, sy) = op.transform.apply_xy(start.0, start.1);
+                                let (ex, ey) = op.transform.apply_xy(end.0, end.1);
+                                pts.push([sx + datum_shift[0], sy + datum_shift[1]]);
+                                pts.push([ex + datum_shift[0], ey + datum_shift[1]]);
+                            }
+                            EvalVal::Call { kwargs, .. } => {
+                                for key in ["from", "to", "start", "end"] {
+                                    if let Some(EvalVal::Tuple(t)) = kwargs.get(key) {
+                                        if t.len() >= 2 {
+                                            if let (Some(px), Some(py)) = (
+                                                q_val(Some(&t[0]), &[Dimension::Length]),
+                                                q_val(Some(&t[1]), &[Dimension::Length]),
+                                            ) {
+                                                let (tx, ty) = op.transform.apply_xy(px, py);
+                                                pts.push([tx + datum_shift[0], ty + datum_shift[1]]);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            EvalVal::List(items) => {
+                                for it in items {
+                                    if let EvalVal::Tuple(t) = it {
+                                        if t.len() >= 2 {
+                                            if let (Some(px), Some(py)) = (
+                                                q_val(Some(&t[0]), &[Dimension::Length]),
+                                                q_val(Some(&t[1]), &[Dimension::Length]),
+                                            ) {
+                                                let (tx, ty) = op.transform.apply_xy(px, py);
+                                                pts.push([tx + datum_shift[0], ty + datum_shift[1]]);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                        if pts.len() >= 2 {
+                            let band = tool_dia + 2.0 * cell_diag;
+                            // For an inline outer wall trim (e.g. Y = ±35mm or X = ±58mm), also extend
+                            // to the outer stock edge on the side of the line facing away from the stock center.
+                            let stock_cx = 0.5 * (stock_min[0] + stock_max[0]);
+                            let stock_cy = 0.5 * (stock_min[1] + stock_max[1]);
+                            let mut bx0 = f64::INFINITY;
+                            let mut bx1 = f64::NEG_INFINITY;
+                            let mut by0 = f64::INFINITY;
+                            let mut by1 = f64::NEG_INFINITY;
+                            for p in &pts {
+                                bx0 = bx0.min(p[0]);
+                                bx1 = bx1.max(p[0]);
+                                by0 = by0.min(p[1]);
+                                by1 = by1.max(p[1]);
+                            }
+                            let is_horiz = pts.len() == 2 && (pts[0][1] - pts[1][1]).abs() < 1e-3;
+                            let is_vert = pts.len() == 2 && (pts[0][0] - pts[1][0]).abs() < 1e-3;
+                            let (gx0, gx1, gy0, gy1) = if is_horiz {
+                                let yline = pts[0][1];
+                                if yline >= stock_cy {
+                                    (stock_min[0], stock_max[0], yline - band, stock_max[1])
+                                } else {
+                                    (stock_min[0], stock_max[0], stock_min[1], yline + band)
+                                }
+                            } else if is_vert {
+                                let xline = pts[0][0];
+                                if xline >= stock_cx {
+                                    (xline - band, stock_max[0], stock_min[1], stock_max[1])
+                                } else {
+                                    (stock_min[0], xline + band, stock_min[1], stock_max[1])
+                                }
+                            } else {
+                                (bx0 - band, bx1 + band, by0 - band, by1 + band)
+                            };
+                            if let Some((ix0, ix1, iy0, iy1)) = bbox_to_grid(gx0, gx1, gy0, gy1) {
+                                for iy in iy0..=iy1 {
+                                    let cy = stock_min[1] + (iy as f64 + 0.5) * dy;
+                                    let row = iy * nx;
+                                    for ix in ix0..=ix1 {
+                                        let cx = stock_min[0] + (ix as f64 + 0.5) * dx;
+                                        let in_outer_trim = is_horiz || is_vert
+                                            || contour_edge_distance_open(cx, cy, &pts) <= band;
+                                        if in_outer_trim {
+                                            min_allowed_z[row + ix] = min_allowed_z[row + ix].min(z_allow);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                "profile_inside" | "edge_break" | "t_slot" | "engrave" | "thread_mill" | "adaptive" | "level_rough" | "flat" => {
+                    let z_top = q_val(op.fields.get("z_top"), &[Dimension::Length])
+                        .or_else(|| q_val(op.fields.get("z_face"), &[Dimension::Length]))
+                        .unwrap_or(0.0);
+                    let z_bot = if op.kind == "edge_break" {
+                        let sz = q_val(op.fields.get("size"), &[Dimension::Length]).unwrap_or(0.5);
+                        z_top - sz - tool_r - 1.0
+                    } else {
+                        q_val(op.fields.get("z_bottom"), &[Dimension::Length])
+                            .or_else(|| q_val(op.fields.get("depth"), &[Dimension::Length]).map(|d| z_top - d.abs()))
+                            .unwrap_or(stock_min[2])
+                    };
+                    let z_allow = if z_bot <= stock_min[2] + 0.15 {
+                        stock_min[2]
+                    } else {
+                        z_bot
+                    };
+                    if let Some(cname) = op
+                        .fields
+                        .get("contour")
+                        .or_else(|| op.fields.get("boundary"))
+                        .or_else(|| op.fields.get("path"))
+                        .and_then(EvalVal::as_str)
+                    {
+                        if let Some(cont) = prog.contours.get(cname).and_then(eval_contour_to_cad) {
+                            let cad = transform_and_shift_cad_contour(&cont, &op.transform, datum_shift);
+                            let expand = tool_dia + 2.0 * cell_diag;
+                            if let Some((bx0, bx1, by0, by1)) = cad_contour_bounds(&cad) {
+                                if let Some((ix0, ix1, iy0, iy1)) = bbox_to_grid(
+                                    bx0 - expand,
+                                    bx1 + expand,
+                                    by0 - expand,
+                                    by1 + expand,
+                                ) {
+                                    for iy in iy0..=iy1 {
+                                        let cy = stock_min[1] + (iy as f64 + 0.5) * dy;
+                                        let row = iy * nx;
+                                        for ix in ix0..=ix1 {
+                                            let cx = stock_min[0] + (ix as f64 + 0.5) * dx;
+                                            let sd = cad_contour_signed_dist(cx, cy, &cad);
+                                            let in_band = if op.kind == "edge_break" {
+                                                sd.abs() <= expand
+                                            } else {
+                                                sd <= expand
+                                            };
+                                            if in_band {
+                                                min_allowed_z[row + ix] = min_allowed_z[row + ix].min(z_allow);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        // Ops without a named contour (e.g. engrave text, thread_mill at points, flat):
+                        // relax min_allowed_z around their point locations or full stock
+                        let pts = crate::validator::resolve_op_points(op, prog);
+                        if !pts.is_empty() {
+                            let expand = tool_dia + 2.0 * cell_diag;
+                            let e2 = expand * expand;
+                            for (px_raw, py_raw) in pts {
+                                let hx = px_raw + datum_shift[0];
+                                let hy = py_raw + datum_shift[1];
+                                if let Some((ix0, ix1, iy0, iy1)) =
+                                    bbox_to_grid(hx - expand, hx + expand, hy - expand, hy + expand)
+                                {
+                                    for iy in iy0..=iy1 {
+                                        let cy = stock_min[1] + (iy as f64 + 0.5) * dy;
+                                        let row = iy * nx;
+                                        for ix in ix0..=ix1 {
+                                            let cx = stock_min[0] + (ix as f64 + 0.5) * dx;
+                                            if (cx - hx).powi(2) + (cy - hy).powi(2) <= e2 {
+                                                min_allowed_z[row + ix] = min_allowed_z[row + ix].min(z_allow);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            for v in &mut min_allowed_z {
+                                *v = v.min(z_allow);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if features.is_empty() {
+        return MillDimensionalAudit::default();
+    }
+
+    let mut ridge_accs: Vec<AuditFeatureAcc> = (0..features.len()).map(|_| AuditFeatureAcc::default()).collect();
+    let mut gouge_accs: Vec<AuditFeatureAcc> = (0..features.len()).map(|_| AuditFeatureAcc::default()).collect();
+
+    // Single fast O(N) pass over the final heightfield
+    for iy in 0..ny {
+        let cy = stock_min[1] + (iy as f64 + 0.5) * dy;
+        let row = iy * nx;
+        for ix in 0..nx {
+            let idx = row + ix;
+            let fidx = target_feat_idx[idx];
+            if fidx == u16::MAX || initial_void.get(idx).copied().unwrap_or(false) {
+                continue;
+            }
+            let h = heights[idx];
+            let bot = bottom_z[idx];
+            let tgt = target_max_z[idx];
+            let fi = fidx as usize;
+
+            // Unmachined ridge check (> 0.05 mm above target inside machinable region)
+            if h > bot + 0.04 && h > tgt + 0.05 {
+                let dev = h - tgt;
+                let acc = &mut ridge_accs[fi];
+                acc.area_mm2 += cell_area;
+                if dev > acc.worst_dev {
+                    acc.worst_dev = dev;
+                    acc.worst_x = stock_min[0] + (ix as f64 + 0.5) * dx;
+                    acc.worst_y = cy;
+                    acc.worst_actual_z = h;
+                    acc.worst_target_z = tgt;
+                }
+            }
+
+            // Floor gouge check (> 0.025 mm below deepest allowed feature floor)
+            let min_ok = min_allowed_z[idx];
+            if min_ok.is_finite()
+                && min_ok > stock_min[2] + 0.15
+                && min_ok > bot + 0.15
+                && h < min_ok - 0.025
+            {
+                let dev = min_ok - h;
+                let acc = &mut gouge_accs[fi];
+                acc.area_mm2 += cell_area;
+                if dev > acc.worst_dev {
+                    acc.worst_dev = dev;
+                    acc.worst_x = stock_min[0] + (ix as f64 + 0.5) * dx;
+                    acc.worst_y = cy;
+                    acc.worst_actual_z = h;
+                    acc.worst_target_z = min_ok;
+                }
+            }
+        }
+    }
+
+    let mut unmachined_ridges = Vec::new();
+    let mut floor_gouges = Vec::new();
+
+    for (fi, meta) in features.into_iter().enumerate() {
+        let ra = &ridge_accs[fi];
+        if ra.worst_dev > 0.05 {
+            unmachined_ridges.push(DimensionalAuditFinding {
+                kind: "unmachined_ridge".into(),
+                feature_kind: meta.feature_kind.clone(),
+                step_index: meta.step_index,
+                step_title: meta.step_title.clone(),
+                source_line: meta.source_line,
+                x: r2(ra.worst_x),
+                y: r2(ra.worst_y),
+                actual_z_mm: r3(ra.worst_actual_z),
+                target_z_mm: r3(ra.worst_target_z),
+                deviation_mm: r3(ra.worst_dev),
+                area_mm2: r2(ra.area_mm2),
+                message: format!(
+                    "Unmachined ridge on {} floor: final Z={:.3}mm is +{:.3}mm above target Z={:.3}mm at ({:.1}, {:.1})mm ({:.1}mm²).",
+                    meta.feature_kind,
+                    ra.worst_actual_z,
+                    ra.worst_dev,
+                    ra.worst_target_z,
+                    ra.worst_x,
+                    ra.worst_y,
+                    ra.area_mm2
+                ),
+            });
+        }
+        let ga = &gouge_accs[fi];
+        if ga.worst_dev > 0.025 {
+            floor_gouges.push(DimensionalAuditFinding {
+                kind: "floor_gouge".into(),
+                feature_kind: meta.feature_kind.clone(),
+                step_index: meta.step_index,
+                step_title: meta.step_title.clone(),
+                source_line: meta.source_line,
+                x: r2(ga.worst_x),
+                y: r2(ga.worst_y),
+                actual_z_mm: r3(ga.worst_actual_z),
+                target_z_mm: r3(ga.worst_target_z),
+                deviation_mm: r3(ga.worst_dev),
+                area_mm2: r2(ga.area_mm2),
+                message: format!(
+                    "Floor gouge on {}: final Z={:.3}mm is -{:.3}mm below target floor Z={:.3}mm at ({:.1}, {:.1})mm ({:.1}mm²).",
+                    meta.feature_kind,
+                    ga.worst_actual_z,
+                    ga.worst_dev,
+                    ga.worst_target_z,
+                    ga.worst_x,
+                    ga.worst_y,
+                    ga.area_mm2
+                ),
+            });
+        }
+    }
+
+    MillDimensionalAudit {
+        unmachined_ridges,
+        floor_gouges,
     }
 }
 
@@ -5851,6 +7427,197 @@ fn max_height_under_disk(
     best
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct CarveStats {
+    cells_cut: usize,
+    removed_vol_mm3: f64,
+    max_ap_mm: f64,
+    min_perp_mm: f64,
+    max_perp_mm: f64,
+    has_perp: bool,
+    plunge_solid_cells: usize,
+    plunge_core_solid_cells: usize,
+    center_cell_solid: bool,
+    max_plunge_overcut_mm: f64,
+}
+
+impl CarveStats {
+    #[inline]
+    fn actual_ae_mm(&self, tool_r: f64) -> f64 {
+        if self.has_perp {
+            (self.max_perp_mm - self.min_perp_mm).clamp(0.0, 2.0 * tool_r)
+        } else {
+            0.0
+        }
+    }
+
+    #[inline]
+    fn merge(&mut self, other: &Self) {
+        self.cells_cut += other.cells_cut;
+        self.removed_vol_mm3 += other.removed_vol_mm3;
+        self.max_ap_mm = self.max_ap_mm.max(other.max_ap_mm);
+        if other.has_perp {
+            if !self.has_perp {
+                self.min_perp_mm = other.min_perp_mm;
+                self.max_perp_mm = other.max_perp_mm;
+                self.has_perp = true;
+            } else {
+                self.min_perp_mm = self.min_perp_mm.min(other.min_perp_mm);
+                self.max_perp_mm = self.max_perp_mm.max(other.max_perp_mm);
+            }
+        }
+        self.plunge_solid_cells += other.plunge_solid_cells;
+        self.plunge_core_solid_cells += other.plunge_core_solid_cells;
+        self.center_cell_solid |= other.center_cell_solid;
+        self.max_plunge_overcut_mm = self.max_plunge_overcut_mm.max(other.max_plunge_overcut_mm);
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PlannedEngagement {
+    ae_mm: f64,
+    ap_mm: f64,
+    allows_opening_slot: bool,
+}
+
+/// Extract physical stepped holder tiers `(dia_mm, z_from_tip_mm)` for live uncut stock-wall checks.
+/// Explicit `holder_stages` use their exact declared heights; implicit `holder_dia` uses exact `reach`.
+fn extract_stock_holder_stages(
+    tool: &HashMap<String, EvalVal>,
+    reach: Option<f64>,
+) -> Vec<crate::turning_geom::SteppedHolderStage> {
+    let mut stages = Vec::new();
+    if let Some(EvalVal::List(items)) = tool.get("holder_stages") {
+        for item in items {
+            if let EvalVal::Tuple(t) = item {
+                if t.len() == 2 {
+                    if let (Some(d), Some(z)) = (
+                        q_val(Some(&t[0]), &[Dimension::Length, Dimension::Diameter]),
+                        q_val(Some(&t[1]), &[Dimension::Length]),
+                    ) {
+                        stages.push(crate::turning_geom::SteppedHolderStage {
+                            dia_mm: d,
+                            z_from_tip_mm: z,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    if let (Some(hd), Some(r)) = (
+        q_val(tool.get("holder_dia"), &[Dimension::Length, Dimension::Diameter]),
+        reach,
+    ) {
+        stages.push(crate::turning_geom::SteppedHolderStage {
+            dia_mm: hd,
+            z_from_tip_mm: r.max(0.0),
+        });
+    }
+    stages
+}
+
+fn build_planned_engagement_maps(
+    prog: &ExpandedProgram,
+    exp_setup: &ExpandedSetup,
+) -> (
+    HashMap<(usize, usize), PlannedEngagement>,
+    HashMap<(usize, String), PlannedEngagement>,
+) {
+    let mut by_line: HashMap<(usize, usize), PlannedEngagement> = HashMap::new();
+    let mut by_step_op: HashMap<(usize, String), PlannedEngagement> = HashMap::new();
+
+    for st in &exp_setup.steps {
+        for op in &st.ops {
+            if !matches!(
+                op.kind.as_str(),
+                "face_mill"
+                    | "pocket"
+                    | "rest_pocket"
+                    | "profile_outside"
+                    | "profile_inside"
+                    | "adaptive"
+                    | "level_rough"
+                    | "flat"
+            ) {
+                continue;
+            }
+            let tool_fields = op
+                .fields
+                .get("tool")
+                .and_then(EvalVal::as_str)
+                .and_then(|n| prog.tools.get(n));
+            let tdia = tool_fields
+                .and_then(|tf| q_val(tf.get("dia"), &[Dimension::Length, Dimension::Diameter]))
+                .unwrap_or(10.0)
+                .max(1.0);
+
+            let explicit_sd = q_val(op.fields.get("step_down"), &[Dimension::Length]);
+            let ap_mm = if let Some(sd) = explicit_sd {
+                sd.max(0.1)
+            } else if op.kind == "face_mill" {
+                let fz = q_val(op.fields.get("from_z"), &[Dimension::Length]).unwrap_or(1.0);
+                let tz = q_val(op.fields.get("to_z"), &[Dimension::Length]).unwrap_or(0.0);
+                (fz - tz).abs().clamp(0.1, 2.0)
+            } else {
+                let zt = q_val(op.fields.get("z_top"), &[Dimension::Length]).unwrap_or(0.0);
+                let zb = q_val(op.fields.get("z_bottom"), &[Dimension::Length])
+                    .or_else(|| q_val(op.fields.get("depth"), &[Dimension::Length]).map(|d| zt - d.abs()));
+                if let Some(zb) = zb {
+                    (zt - zb).abs().max(0.1)
+                } else {
+                    (tdia * 0.25).clamp(0.5, 4.0)
+                }
+            };
+
+            let explicit_so = op.fields.get("step_over").and_then(EvalVal::as_qty).map(|q| {
+                if q.dimension == Dimension::Percent {
+                    (tdia * q.value / 100.0).clamp(0.2, tdia)
+                } else if q.dimension == Dimension::Length {
+                    q.value.clamp(0.2, tdia)
+                } else if q.value > tdia && q.value <= 100.0 {
+                    (tdia * q.value / 100.0).clamp(0.2, tdia)
+                } else {
+                    q.value.clamp(0.2, tdia)
+                }
+            });
+
+            let ae_mm = if let Some(so) = explicit_so {
+                so
+            } else {
+                match op.kind.as_str() {
+                    "face_mill" => {
+                        let max_so_pct = tool_fields
+                            .and_then(|tf| tf.get("max_step_over").and_then(EvalVal::as_qty))
+                            .map(|q| q.value)
+                            .unwrap_or(75.0)
+                            .clamp(25.0, 95.0);
+                        tdia * (max_so_pct / 100.0)
+                    }
+                    "pocket" | "level_rough" => tdia * 0.55,
+                    "rest_pocket" | "adaptive" => tdia * 0.45,
+                    // Profile ops without explicit step_over may cut full width into raw stock
+                    _ => tdia,
+                }
+            };
+
+            let allows_opening_slot = matches!(
+                op.kind.as_str(),
+                "pocket" | "rest_pocket" | "level_rough" | "adaptive" | "face_mill"
+            );
+
+            let eng = PlannedEngagement {
+                ae_mm: ae_mm.max(0.25),
+                ap_mm: ap_mm.max(0.15),
+                allows_opening_slot,
+            };
+            by_line.insert((st.index, op.span.line), eng);
+            by_step_op.entry((st.index, op.kind.clone())).or_insert(eng);
+        }
+    }
+
+    (by_line, by_step_op)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn carve_shaped_disk(
     heights: &mut [f64],
@@ -5866,16 +7633,31 @@ fn carve_shaped_disk(
     shape: ToolTipShape,
     tip_z: f64,
     z_floor: f64,
-) {
+) -> CarveStats {
+    let mut stats = CarveStats::default();
     let eff_r = r + 0.08;
     let ix_min = (((x - eff_r - stock_min[0]) / dx).floor() as isize).max(0) as usize;
     let ix_max = (((x + eff_r - stock_min[0]) / dx).ceil() as isize).min((nx - 1) as isize);
     let iy_min = (((y - eff_r - stock_min[1]) / dy).floor() as isize).max(0) as usize;
     let iy_max = (((y + eff_r - stock_min[1]) / dy).ceil() as isize).min((ny - 1) as isize);
     if ix_max < ix_min as isize || iy_max < iy_min as isize {
-        return;
+        return stats;
     }
+    let cell_area = dx * dy;
+    let cell_diag = (dx * dx + dy * dy).sqrt();
+    let core_r2 = (0.35 * r).powi(2);
     let r2_lim = eff_r * eff_r;
+    // Check exact tool-axis center cell before carving so edge-grazing chamfers over open air don't trigger CNC-SIM04
+    let center_ix = ((x - stock_min[0]) / dx).floor() as isize;
+    let center_iy = ((y - stock_min[1]) / dy).floor() as isize;
+    if center_ix >= 0 && center_ix < nx as isize && center_iy >= 0 && center_iy < ny as isize {
+        let cidx = (center_iy as usize) * nx + (center_ix as usize);
+        let old_ch = heights[cidx];
+        let z_cut_c = tip_z.max(z_floor);
+        if old_ch > bottom_z[cidx] + 0.04 && old_ch > z_cut_c + 0.15 {
+            stats.center_cell_solid = true;
+        }
+    }
     let mut carved_any = false;
     for iy in iy_min..=(iy_max as usize) {
         let cy = stock_min[1] + (iy as f64 + 0.5) * dy;
@@ -5889,7 +7671,27 @@ fn carve_shaped_disk(
                 carved_any = true;
                 let z_cut = shape.z_at_radius(tip_z, d2.sqrt().min(r)).max(z_floor);
                 let idx = row_off + ix;
-                if z_cut < heights[idx] {
+                let old_h = heights[idx];
+                if z_cut < old_h {
+                    let eff_z_new = z_cut.max(bottom_z[idx]);
+                    let cell_ap = (old_h - eff_z_new).max(0.0);
+                    if cell_ap > 1e-4 {
+                        stats.cells_cut += 1;
+                        stats.removed_vol_mm3 += cell_ap * cell_area;
+                        if cell_ap > stats.max_ap_mm {
+                            stats.max_ap_mm = cell_ap;
+                        }
+                    }
+                    if old_h > tip_z + 0.10 && cell_ap > 0.10 {
+                        stats.plunge_solid_cells += 1;
+                        let overcut = old_h - tip_z;
+                        if overcut > stats.max_plunge_overcut_mm {
+                            stats.max_plunge_overcut_mm = overcut;
+                        }
+                        if d2 <= core_r2 {
+                            stats.plunge_core_solid_cells += 1;
+                        }
+                    }
                     heights[idx] = if z_cut <= bottom_z[idx] + 0.04 {
                         z_floor
                     } else {
@@ -5900,13 +7702,31 @@ fn carve_shaped_disk(
         }
     }
     // Guarantee small drills / spot drills (r < cell_diag/2) never vanish between cell centers
-    if !carved_any || r < 0.5 * (dx * dx + dy * dy).sqrt() {
+    if !carved_any || r < 0.5 * cell_diag {
         let ix = ((x - stock_min[0]) / dx).floor() as isize;
         let iy = ((y - stock_min[1]) / dy).floor() as isize;
         if ix >= 0 && ix < nx as isize && iy >= 0 && iy < ny as isize {
             let idx = (iy as usize) * nx + (ix as usize);
             let z_cut = tip_z.max(z_floor);
-            if z_cut < heights[idx] {
+            let old_h = heights[idx];
+            if z_cut < old_h {
+                let eff_z_new = z_cut.max(bottom_z[idx]);
+                let cell_ap = (old_h - eff_z_new).max(0.0);
+                if cell_ap > 1e-4 {
+                    stats.cells_cut += 1;
+                    stats.removed_vol_mm3 += cell_ap * cell_area;
+                    if cell_ap > stats.max_ap_mm {
+                        stats.max_ap_mm = cell_ap;
+                    }
+                }
+                if old_h > tip_z + 0.10 && cell_ap > 0.10 {
+                    stats.plunge_solid_cells += 1;
+                    stats.plunge_core_solid_cells += 1;
+                    let overcut = old_h - tip_z;
+                    if overcut > stats.max_plunge_overcut_mm {
+                        stats.max_plunge_overcut_mm = overcut;
+                    }
+                }
                 heights[idx] = if z_cut <= bottom_z[idx] + 0.04 {
                     z_floor
                 } else {
@@ -5915,10 +7735,12 @@ fn carve_shaped_disk(
             }
         }
     }
+    stats
 }
 
 /// Analytical 2D capsule sweep: visits every grid cell in the segment's bounding box ONCE,
-/// computing exact closest-point distance and interpolated Z along `(x0,y0,z0)->(x1,y1,z1)`.
+/// computing exact closest-point distance, interpolated Z along `(x0,y0,z0)->(x1,y1,z1)`,
+/// and O(1) inline cutting engagement statistics (`CarveStats`) with zero second pass.
 #[allow(clippy::too_many_arguments)]
 fn carve_shaped_capsule(
     heights: &mut [f64],
@@ -5937,15 +7759,29 @@ fn carve_shaped_capsule(
     r: f64,
     shape: ToolTipShape,
     z_floor: f64,
-) {
+) -> CarveStats {
     let vx = x1 - x0;
     let vy = y1 - y0;
     let seg_len2 = vx * vx + vy * vy;
     if seg_len2 < 1e-8 {
-        carve_shaped_disk(heights, bottom_z, stock_min, dx, dy, nx, ny, x1, y1, r, shape, z0.min(z1), z_floor);
-        return;
+        return carve_shaped_disk(
+            heights,
+            bottom_z,
+            stock_min,
+            dx,
+            dy,
+            nx,
+            ny,
+            x1,
+            y1,
+            r,
+            shape,
+            z0.min(z1),
+            z_floor,
+        );
     }
 
+    let mut stats = CarveStats::default();
     let eff_r = r + 0.08;
     let min_x = x0.min(x1) - eff_r;
     let max_x = x0.max(x1) + eff_r;
@@ -5957,11 +7793,15 @@ fn carve_shaped_capsule(
     let iy_min = (((min_y - stock_min[1]) / dy).floor() as isize).max(0) as usize;
     let iy_max = (((max_y - stock_min[1]) / dy).ceil() as isize).min((ny - 1) as isize);
     if ix_max < ix_min as isize || iy_max < iy_min as isize {
-        return;
+        return stats;
     }
 
     let r2_lim = eff_r * eff_r;
     let inv_len2 = 1.0 / seg_len2;
+    let inv_len = inv_len2.sqrt();
+    let nx_u = -vy * inv_len;
+    let ny_u = vx * inv_len;
+    let cell_area = dx * dy;
     let dz = z1 - z0;
 
     for iy in iy_min..=(iy_max as usize) {
@@ -5981,7 +7821,32 @@ fn carve_shaped_capsule(
                 let tip_z = z0 + t * dz;
                 let z_cut = shape.z_at_radius(tip_z, d2.sqrt().min(r)).max(z_floor);
                 let idx = row_off + ix;
-                if z_cut < heights[idx] {
+                let old_h = heights[idx];
+                if z_cut < old_h {
+                    let eff_z_new = z_cut.max(bottom_z[idx]);
+                    let cell_ap = (old_h - eff_z_new).max(0.0);
+                    if cell_ap > 1e-4 {
+                        stats.cells_cut += 1;
+                        stats.removed_vol_mm3 += cell_ap * cell_area;
+                        if cell_ap > stats.max_ap_mm {
+                            stats.max_ap_mm = cell_ap;
+                        }
+                        if cell_ap > 0.15 {
+                            let perp = ddx * nx_u + ddy * ny_u;
+                            if !stats.has_perp {
+                                stats.min_perp_mm = perp;
+                                stats.max_perp_mm = perp;
+                                stats.has_perp = true;
+                            } else {
+                                if perp < stats.min_perp_mm {
+                                    stats.min_perp_mm = perp;
+                                }
+                                if perp > stats.max_perp_mm {
+                                    stats.max_perp_mm = perp;
+                                }
+                            }
+                        }
+                    }
                     heights[idx] = if z_cut <= bottom_z[idx] + 0.04 {
                         z_floor
                     } else {
@@ -5991,6 +7856,7 @@ fn carve_shaped_capsule(
             }
         }
     }
+    stats
 }
 
 // ============================================================================
