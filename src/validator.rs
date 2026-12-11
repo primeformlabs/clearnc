@@ -192,7 +192,9 @@ pub(crate) fn allowed_op_keys(kind: &str) -> Option<&'static [&'static str]> {
             "datum_tag", "datum_tags", "stages", "skip_stages",
         ]),
         "face_mill" => Some(&[
-            "tool", "boundary", "contour", "from_z", "to_z", "stage_z", "step_down", "equal_z_steps", "step_over", "pattern", "speed", "feed", "coolant",
+            "tool", "boundary", "contour", "from_z", "to_z", "stage_z", "step_down", "equal_z_steps", "step_over", "pattern",
+            "trim_to_profile", "trim_margin",
+            "speed", "feed", "coolant",
             "stages", "skip_stages",
         ]),
         "pocket" => Some(&[
@@ -3607,6 +3609,43 @@ fn validate_common_op(
                     Some(s_title),
                     Some(st_title),
                     Some("Set `pattern: zigzag` (default bidirectional) or `pattern: one_way` (unidirectional climb)."),
+                );
+            }
+        }
+        if let Some(tv) = op.fields.get("trim_to_profile") {
+            let ok_trim = tv.as_bool().is_some()
+                || tv.as_str().is_some_and(|s| {
+                    matches!(
+                        s.to_ascii_lowercase().as_str(),
+                        "auto" | "true" | "false" | "on" | "off"
+                    )
+                });
+            if !ok_trim {
+                let bad = tv.as_str().unwrap_or("<invalid>");
+                report.add_error(
+                    "CNC-U12",
+                    "invalid_face_mill_trim_to_profile",
+                    format!(
+                        "Operation 'face_mill' has unknown trim_to_profile '{bad}'. Expected auto, true, or false."
+                    ),
+                    Some(op.span),
+                    Some(s_title),
+                    Some(st_title),
+                    Some("Set `trim_to_profile: auto` (default), `trim_to_profile: true`, or `trim_to_profile: false`."),
+                );
+            }
+        }
+        if let Some(mv) = op.fields.get("trim_margin") {
+            let ok_m = mv.as_qty().is_some_and(|q| q.value >= 0.0 && q.value.is_finite());
+            if !ok_m {
+                report.add_error(
+                    "CNC-U12",
+                    "invalid_face_mill_trim_margin",
+                    "Operation 'face_mill' field 'trim_margin' must be a non-negative length (e.g. 2mm).",
+                    Some(op.span),
+                    Some(s_title),
+                    Some(st_title),
+                    Some("Set `trim_margin: 2mm` (default 2mm radial margin around downstream profile_outside)."),
                 );
             }
         }
