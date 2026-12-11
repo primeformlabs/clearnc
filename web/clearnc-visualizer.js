@@ -1893,135 +1893,354 @@ const VIZ_MOBILE_CSS = `
 .viz-m-sheet-backdrop,
 .viz-m-sheet-hdr,
 .viz-m-extra-opts,
-.viz-m-speed-pill {
+.viz-m-speed-pill,
+.viz-m-step-pill,
+.viz-m-engine-chip,
+.viz-m-legend-bar,
+.viz-m-thumb-cluster,
+.viz-m-sheet {
   display: none;
 }
 
-/* ===== DEDICATED MOBILE 3D VIEWPORT LAYOUT (strictly scoped to [data-mobile="true"]) ===== */
+/* ===== DEDICATED MOBILE 3D VIEWPORT 2.0 (strictly scoped to [data-mobile="true"]) ===== */
 .viz-root[data-mobile="true"] {
   position: relative;
+  --viz-m-blue: #3b82f6;
+  --viz-m-blue-soft: rgba(59, 130, 246, 0.16);
+  --viz-m-cyan: #22d3ee;
+  --viz-m-pill-bg: color-mix(in srgb, var(--bg-surface, #121316) 90%, transparent);
+  --viz-m-sheet-bg: var(--bg-surface, #14161b);
+  --viz-m-card-bg: var(--bg-elevated, #191b20);
+}
+.viz-root[data-mobile="true"][data-viz-theme="light"] {
+  --viz-m-blue: #2563eb;
+  --viz-m-blue-soft: rgba(37, 99, 235, 0.12);
+  --viz-m-cyan: #0891b2;
+  --viz-m-pill-bg: color-mix(in srgb, var(--bg-surface, #ffffff) 94%, transparent);
+  --viz-m-sheet-bg: var(--bg-surface, #ffffff);
+  --viz-m-card-bg: var(--bg-elevated, #f3f4f6);
 }
 
-/* Slim floating single-row top overlay strip inside the 3D stage */
-.viz-root[data-mobile="true"] .viz-m-topbar {
-  display: flex;
-  align-items: center;
-  flex-wrap: nowrap;
-  gap: 5px;
+/* Hide legacy desktop/v1 chrome on mobile to guarantee >=84-88% unobstructed 3D canvas */
+.viz-root[data-mobile="true"] .viz-topbar,
+.viz-root[data-mobile="true"] .viz-m-topbar,
+.viz-root[data-mobile="true"] .viz-hud-tl-stack,
+.viz-root[data-mobile="true"] .viz-handoff-card,
+.viz-root[data-mobile="true"] .viz-step-match-wrap,
+.viz-root[data-mobile="true"] .viz-profile-legend,
+.viz-root[data-mobile="true"] .viz-hud-bl,
+.viz-root[data-mobile="true"] .viz-hud-br {
+  display: none !important;
+}
+
+.viz-root[data-mobile="true"] .viz-stage {
+  min-height: 0;
+  flex: 1 1 auto;
+}
+
+/* Tier-0 Top-Left Step Telemetry Pill (1-line, >=44px touch target, opens Sheet C) */
+.viz-root[data-mobile="true"] .viz-m-step-pill {
   position: absolute;
-  top: 8px;
-  left: 8px;
-  right: 8px;
-  z-index: 9;
-  padding: 4px 6px;
-  border-radius: 10px;
-  background: color-mix(in srgb, var(--bg-surface) 88%, transparent);
+  top: 10px;
+  left: 10px;
+  z-index: 12;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 36px;
+  max-width: calc(100% - 172px);
+  padding: 0 11px;
+  border-radius: 999px;
   border: 1px solid var(--border-strong);
+  background: var(--viz-m-pill-bg);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 700;
+  line-height: 1;
+  cursor: pointer;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.24);
   backdrop-filter: blur(8px);
   -webkit-backdrop-filter: blur(8px);
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.28);
-  overflow-x: auto;
-  scrollbar-width: none;
-  -webkit-overflow-scrolling: touch;
-  pointer-events: auto;
+  -webkit-tap-highlight-color: transparent;
+  transition: border-color 0.15s ease, background 0.15s ease;
 }
-.viz-root[data-mobile="true"] .viz-m-topbar::-webkit-scrollbar {
-  display: none;
-}
-.viz-root[data-mobile="true"] .viz-m-topbar-group {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  flex-shrink: 0;
-}
-.viz-root[data-mobile="true"] .viz-m-topbar-group:empty {
-  display: none;
-}
-.viz-root[data-mobile="true"] .viz-m-topbar .viz-btn {
-  height: 30px;
-  min-height: 30px;
-  padding: 0 7px;
-  font-size: 11px;
-  font-weight: 600;
-  border-radius: 7px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 3px;
-  flex-shrink: 0;
-}
-.viz-root[data-mobile="true"] .viz-m-layers-btn {
-  margin-left: auto;
-  position: relative;
-  border-color: color-mix(in srgb, var(--accent, #38bdf8) 45%, var(--border-strong));
-}
-.viz-root[data-mobile="true"] .viz-m-layers-btn.has-badge::after {
+.viz-root[data-mobile="true"] .viz-m-step-pill::before {
   content: '';
+  position: absolute;
+  inset: -4px 0;
+}
+.viz-root[data-mobile="true"] .viz-m-step-pill.active,
+.viz-root[data-mobile="true"] .viz-m-step-pill:active {
+  border-color: var(--viz-m-blue);
+}
+.viz-root[data-mobile="true"] .viz-m-step-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--viz-m-cyan);
+  flex-shrink: 0;
+}
+.viz-root[data-mobile="true"] .viz-m-step-dot.is-rapid { background: var(--amber, #f59e0b); }
+.viz-root[data-mobile="true"] .viz-m-step-dot.is-cycle { background: #38bdf8; }
+.viz-root[data-mobile="true"] .viz-m-step-dot.is-crash { background: var(--red, #ef4444); }
+.viz-root[data-mobile="true"] .viz-m-step-dot.is-idle { background: var(--text-muted); }
+.viz-root[data-mobile="true"] .viz-m-step-txt {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.viz-root[data-mobile="true"] .viz-m-step-caret {
+  font-size: 10px;
+  opacity: 0.72;
+  flex-shrink: 0;
+}
+
+/* Tier-0 Top-Right Compact Render Engine Badge */
+.viz-root[data-mobile="true"] .viz-m-engine-chip {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  z-index: 12;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  max-width: 148px;
+  padding: 0 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--viz-m-pill-bg);
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 10px;
+  font-weight: 600;
+  cursor: pointer;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.18);
+  -webkit-tap-highlight-color: transparent;
+}
+.viz-root[data-mobile="true"] .viz-m-engine-dot {
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background: var(--accent, #38bdf8);
+  background: var(--viz-m-cyan);
+  flex-shrink: 0;
+}
+.viz-root[data-mobile="true"] .viz-m-engine-chip.is-voxel .viz-m-engine-dot {
+  background: var(--amber, #f59e0b);
+}
+.viz-root[data-mobile="true"] .viz-m-engine-txt {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Conditional Red Crash / Gouge Pills (ONLY rendered when count > 0) */
+.viz-root[data-mobile="true"] .viz-crash-pill,
+.viz-root[data-mobile="true"] .viz-gouge-pill {
+  top: 44px;
+  right: 10px;
+  z-index: 13;
+  min-height: 30px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 700;
+  max-width: calc(100% - 20px);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  box-shadow: 0 4px 14px rgba(239, 68, 68, 0.32);
+}
+.viz-root[data-mobile="true"] .viz-gouge-pill.below-crash {
+  top: 78px;
+}
+
+/* Optional Pinned Translucent Legend Bar (shown ONLY when Pin Legend toggled ON in Sheet A) */
+.viz-root[data-mobile="true"] .viz-m-legend-bar.visible {
+  position: absolute;
+  bottom: 62px;
+  left: 10px;
+  right: 10px;
+  z-index: 11;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  padding: 6px 10px;
+  border-radius: 10px;
+  background: var(--viz-m-pill-bg);
+  border: 1px solid var(--border-strong);
+  color: var(--text-secondary);
+  font-size: 10px;
+  font-weight: 600;
+  pointer-events: none;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.22);
+}
+.viz-root[data-mobile="true"] .viz-m-swatch-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+.viz-root[data-mobile="true"] .viz-m-swatch {
+  width: 9px;
+  height: 9px;
+  border-radius: 2px;
   display: inline-block;
   flex-shrink: 0;
 }
 
-/* Backdrop behind slide-up Controls & Layers sheet */
-.viz-root[data-mobile="true"][data-mobile-drawer="open"] .viz-m-sheet-backdrop {
+/* Contextual Measure Card & M00 Checkpoint Panel (dock cleanly above thumb cluster) */
+.viz-root[data-mobile="true"] .viz-measure-card {
+  bottom: 62px;
+  left: 10px;
+  right: 10px;
+  width: auto;
+  max-width: none;
+  z-index: 14;
+  border-radius: 12px;
+}
+.viz-root[data-mobile="true"] .viz-cp-panel {
+  bottom: 62px;
+  left: 10px;
+  right: 10px;
+  width: auto;
+  z-index: 15;
+  border-radius: 12px;
+}
+
+/* Tier-0 Bottom-Right 3-Pill Thumb Cluster (>=44px tap targets) */
+.viz-root[data-mobile="true"] .viz-m-thumb-cluster {
+  position: absolute;
+  bottom: 10px;
+  right: 10px;
+  z-index: 13;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  pointer-events: auto;
+}
+.viz-root[data-mobile="true"] .viz-m-thumb-pill {
+  height: 44px;
+  min-height: 44px;
+  padding: 0 13px;
+  border-radius: 12px;
+  border: 1px solid var(--border-strong);
+  background: var(--viz-m-pill-bg);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  cursor: pointer;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.30);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  -webkit-tap-highlight-color: transparent;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+.viz-root[data-mobile="true"] .viz-m-thumb-pill.icon-only {
+  width: 44px;
+  min-width: 44px;
+  padding: 0;
+  font-size: 16px;
+}
+.viz-root[data-mobile="true"] .viz-m-thumb-pill.active-state {
+  background: var(--viz-m-blue);
+  border-color: var(--viz-m-blue);
+  color: #ffffff;
+}
+.viz-root[data-mobile="true"] .viz-m-pill-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--viz-m-blue);
+  display: none;
+  flex-shrink: 0;
+}
+.viz-root[data-mobile="true"] .viz-m-thumb-pill.has-badge .viz-m-pill-dot {
+  display: inline-block;
+}
+.viz-root[data-mobile="true"] .viz-m-thumb-pill.active-state .viz-m-pill-dot {
+  background: #ffffff;
+}
+.viz-root[data-mobile="true"] .viz-m-pill-badge {
+  display: none;
+  font-size: 9.5px;
+  font-weight: 800;
+  padding: 2px 5px;
+  border-radius: 5px;
+  background: var(--amber-bg, rgba(245, 158, 11, 0.18));
+  color: var(--amber, #f59e0b);
+  line-height: 1.1;
+  letter-spacing: 0.02em;
+}
+.viz-root[data-mobile="true"] .viz-m-pill-badge.visible {
+  display: inline-block;
+}
+
+/* ===== LIVE NON-BLURRED SHEET BACKDROP & BOTTOM SHEETS (A & C) ===== */
+.viz-root[data-mobile="true"] .viz-m-sheet-backdrop {
   display: block;
   position: absolute;
   inset: 0;
   z-index: 24;
-  background: rgba(0, 0, 0, 0.46);
-  backdrop-filter: blur(2px);
-  -webkit-backdrop-filter: blur(2px);
+  background: rgba(0, 0, 0, 0.08);
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.2s ease;
+}
+.viz-root[data-mobile="true"][data-mobile-sheet="sheetA"] .viz-m-sheet-backdrop,
+.viz-root[data-mobile="true"][data-mobile-sheet="sheetC"] .viz-m-sheet-backdrop {
+  opacity: 1;
+  pointer-events: auto;
 }
 
-/* Full .viz-topbar repurposed as a native slide-up "3D Controls & Layers" bottom sheet */
-.viz-root[data-mobile="true"] .viz-topbar {
+.viz-root[data-mobile="true"] .viz-m-sheet {
+  display: flex;
+  flex-direction: column;
   position: absolute;
   left: 0;
   right: 0;
   bottom: 0;
-  z-index: 25;
-  max-height: 62%;
-  overflow-y: auto;
-  -webkit-overflow-scrolling: touch;
-  flex-direction: column;
-  align-items: stretch;
-  justify-content: flex-start;
-  flex-wrap: nowrap;
-  gap: 10px;
-  padding: 0 12px 16px;
-  background: var(--bg-surface, var(--bg-app));
+  z-index: 26;
+  max-height: 54vh;
+  background: var(--viz-m-sheet-bg);
   border-top: 1px solid var(--border-strong);
-  border-bottom: none;
-  border-radius: 16px 16px 0 0;
-  box-shadow: 0 -10px 32px rgba(0, 0, 0, 0.48);
+  border-radius: 20px 20px 0 0;
+  box-shadow: 0 -12px 36px rgba(0, 0, 0, 0.42);
   transform: translateY(105%);
   opacity: 0;
   pointer-events: none;
-  transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.16s ease;
+  transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.16s ease;
+  padding-bottom: env(safe-area-inset-bottom, 0px);
 }
-.viz-root[data-mobile="true"][data-mobile-drawer="open"] .viz-topbar {
+.viz-root[data-mobile="true"][data-mobile-sheet="sheetA"] .viz-m-sheet-a,
+.viz-root[data-mobile="true"][data-mobile-sheet="sheetC"] .viz-m-sheet-c {
   transform: translateY(0);
   opacity: 1;
   pointer-events: auto;
 }
+
 .viz-root[data-mobile="true"] .viz-m-sheet-hdr {
   display: flex;
   flex-direction: column;
   align-items: stretch;
   gap: 6px;
-  position: sticky;
-  top: 0;
-  z-index: 3;
-  padding: 8px 0 8px;
-  margin: 0;
-  background: var(--bg-surface, var(--bg-app));
+  padding: 8px 14px 10px;
   border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+  touch-action: pan-y;
 }
 .viz-root[data-mobile="true"] .viz-m-sheet-handle {
-  width: 36px;
+  width: 38px;
   height: 4px;
   border-radius: 999px;
   background: var(--border-strong);
@@ -2034,242 +2253,517 @@ const VIZ_MOBILE_CSS = `
   gap: 8px;
 }
 .viz-root[data-mobile="true"] .viz-m-sheet-title {
-  font-size: 13.5px;
-  font-weight: 700;
+  font-size: 14px;
+  font-weight: 800;
   color: var(--text-primary);
-  letter-spacing: 0.01em;
+  letter-spacing: -0.01em;
 }
 .viz-root[data-mobile="true"] .viz-m-sheet-close {
-  min-width: 40px;
+  min-width: 44px;
   height: 36px;
   padding: 0 10px;
-  border-radius: 8px;
+  border-radius: 9px;
   border: 1px solid var(--border-strong);
-  background: transparent;
+  background: var(--viz-m-card-bg);
   color: var(--text-primary);
-  font-size: 15px;
+  font-size: 16px;
   font-weight: 700;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
   justify-content: center;
 }
-.viz-root[data-mobile="true"] .viz-topbar .viz-topbar-group {
+
+.viz-root[data-mobile="true"] .viz-m-sheet-body {
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  padding: 12px 14px 18px;
   display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  width: 100%;
+  flex-direction: column;
+  gap: 13px;
 }
-.viz-root[data-mobile="true"] .viz-topbar .viz-topbar-group:empty {
+.viz-root[data-mobile="true"] .viz-m-sec-label {
+  font-size: 10.5px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+  margin-bottom: 6px;
+}
+.viz-root[data-mobile="true"] .viz-m-sec[hidden] {
   display: none;
 }
-.viz-root[data-mobile="true"] .viz-topbar .viz-btn,
-.viz-root[data-mobile="true"] .viz-topbar .viz-select {
-  min-height: 40px;
-  height: 40px;
-  padding: 0 12px;
-  font-size: 12.5px;
-  border-radius: 8px;
-  display: inline-flex;
+
+/* Sheet A Controls */
+.viz-root[data-mobile="true"] .viz-m-cam-row {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  gap: 6px;
+}
+.viz-root[data-mobile="true"] .viz-m-cam-row.is-2d {
+  grid-template-columns: 1fr;
+}
+.viz-root[data-mobile="true"] .viz-m-seg-row {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 6px;
+}
+.viz-root[data-mobile="true"] .viz-m-seg-row.cols-3 {
+  grid-template-columns: repeat(3, 1fr);
+}
+.viz-root[data-mobile="true"] .viz-m-seg-btn {
+  min-height: 44px;
+  padding: 6px 8px;
+  border-radius: 10px;
+  border: 1px solid var(--border-strong);
+  background: var(--viz-m-card-bg);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
   align-items: center;
   justify-content: center;
+  gap: 1px;
+  text-align: center;
+  line-height: 1.15;
+  -webkit-tap-highlight-color: transparent;
 }
-.viz-root[data-mobile="true"] .viz-topbar .viz-select {
-  max-width: none;
-  flex: 1 1 160px;
-  display: block;
+.viz-root[data-mobile="true"] .viz-m-seg-btn small {
+  font-size: 9.5px;
+  font-weight: 600;
+  color: var(--text-muted);
 }
-.viz-root[data-mobile="true"] .viz-topbar .viz-seg {
+.viz-root[data-mobile="true"] .viz-m-seg-btn.active {
+  background: var(--viz-m-blue);
+  border-color: var(--viz-m-blue);
+  color: #ffffff;
+}
+.viz-root[data-mobile="true"] .viz-m-seg-btn.active small {
+  color: rgba(255, 255, 255, 0.84);
+}
+.viz-root[data-mobile="true"] .viz-m-seg-btn.compact {
+  min-height: 38px;
+  font-size: 11.5px;
+}
+.viz-root[data-mobile="true"] .viz-m-orient-btn {
+  margin-top: 7px;
   width: 100%;
-  padding: 3px;
-  gap: 3px;
-  border-radius: 9px;
-}
-.viz-root[data-mobile="true"] .viz-topbar .viz-seg .viz-btn {
-  flex: 1;
-  min-height: 34px;
-  height: 34px;
+  min-height: 44px;
+  border-radius: 10px;
+  border: 1px solid var(--border-strong);
+  background: var(--viz-m-card-bg);
+  color: var(--text-primary);
+  font-family: inherit;
   font-size: 12px;
-  padding: 0 8px;
+  font-weight: 700;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
 }
-.viz-root[data-mobile="true"] .viz-m-extra-opts {
+.viz-root[data-mobile="true"] .viz-m-setup-row {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
-  width: 100%;
-  padding-top: 6px;
-  border-top: 1px solid var(--border);
+  gap: 6px;
+  margin-bottom: 8px;
 }
-
-/* Unobstructed 3D stage & compact non-colliding HUDs for 360px-390px phone widths */
-.viz-root[data-mobile="true"] .viz-stage {
-  min-height: 0;
-}
-.viz-root[data-mobile="true"] .viz-hud-bl {
-  display: none !important;
-}
-.viz-root[data-mobile="true"] .viz-hud-br {
-  bottom: 6px;
-  right: 8px;
-  left: auto;
-  max-width: calc(100% - 16px);
-  padding: 2px 7px;
-  font-size: 9.5px;
-  opacity: 0.78;
-  border-radius: 6px;
-}
-@media (max-width: 430px), (max-height: 520px) {
-  .viz-root[data-mobile="true"] .viz-hud-br {
-    display: none;
-  }
-}
-.viz-root[data-mobile="true"] .viz-hud-tl-stack {
-  top: 52px;
-  left: 8px;
-  gap: 4px;
-  max-width: min(218px, 58%);
-}
-.viz-root[data-mobile="true"] .viz-hud-tl {
-  padding: 4px 7px;
-  border-radius: 7px;
-}
-.viz-root[data-mobile="true"] .viz-hud-step {
-  font-size: 11px;
-  line-height: 1.25;
-}
-.viz-root[data-mobile="true"] .viz-hud-sub {
-  font-size: 9.5px;
-  margin-top: 1px;
-  opacity: 0.85;
-}
-.viz-root[data-mobile="true"] .viz-hud-coords {
-  font-size: 10px;
-  margin-top: 2px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.viz-root[data-mobile="true"] .viz-hud-gcode {
-  font-size: 9.5px;
-  padding: 2px 5px;
-  margin-top: 3px;
-}
-.viz-root[data-mobile="true"] .viz-hud-rotary {
-  font-size: 9.5px;
-  gap: 4px;
-  margin-top: 2px;
-}
-.viz-root[data-mobile="true"] .viz-cnc-modals {
-  max-width: min(236px, calc(100vw - 20px));
-}
-.viz-root[data-mobile="true"] .viz-cnc-modals-hdr {
-  padding: 4px 8px;
-  font-size: 9.5px;
-}
-.viz-root[data-mobile="true"] .viz-compare-badge {
-  font-size: 9px;
-  padding: 3px 7px;
-}
-.viz-root[data-mobile="true"] .viz-crash-pill,
-.viz-root[data-mobile="true"] .viz-gouge-pill {
-  top: 52px;
-  right: 8px;
-  font-size: 10px;
-  padding: 4px 8px;
-  max-width: 39%;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.viz-root[data-mobile="true"] .viz-gouge-pill.below-crash {
-  top: 82px;
-}
-.viz-root[data-mobile="true"] .viz-handoff-card {
-  top: 52px;
-  right: 8px;
-  max-width: min(210px, 40%);
-  font-size: 10px;
-}
-.viz-root[data-mobile="true"] .viz-handoff-card.has-crash {
-  top: 82px;
-}
-.viz-root[data-mobile="true"] .viz-step-match-wrap {
-  top: 52px;
-  right: 8px;
-  z-index: 14;
-  max-width: 44%;
-}
-.viz-root[data-mobile="true"] .viz-step-match-pill {
-  font-size: 10px;
-  padding: 4px 8px;
-}
-.viz-root[data-mobile="true"] .viz-measure-card {
-  bottom: 8px;
-  left: 8px;
-  right: 8px;
-  width: auto;
-  max-width: none;
-  z-index: 11;
-}
-.viz-root[data-mobile="true"] .viz-cp-panel {
-  bottom: 8px;
-  left: 8px;
-  right: 8px;
-  width: auto;
-  z-index: 12;
-}
-.viz-root[data-mobile="true"] .viz-profile-legend {
-  bottom: 8px;
-  left: 8px;
-  right: 8px;
-  max-width: none;
-  flex-wrap: nowrap;
-  overflow-x: auto;
-  scrollbar-width: none;
-}
-.viz-root[data-mobile="true"] .viz-profile-legend::-webkit-scrollbar {
+.viz-root[data-mobile="true"] .viz-m-setup-row:empty {
   display: none;
+  margin-bottom: 0;
+}
+.viz-root[data-mobile="true"] .viz-m-setup-chip {
+  min-height: 44px;
+  padding: 0 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border-strong);
+  background: var(--viz-m-card-bg);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.viz-root[data-mobile="true"] .viz-m-setup-chip.active {
+  background: var(--viz-m-blue);
+  border-color: var(--viz-m-blue);
+  color: #ffffff;
+}
+.viz-root[data-mobile="true"] .viz-m-toggle-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 7px;
+}
+.viz-root[data-mobile="true"] .viz-m-layer-pill {
+  min-height: 44px;
+  padding: 0 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--viz-m-card-bg);
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 700;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  text-align: left;
+  -webkit-tap-highlight-color: transparent;
+}
+.viz-root[data-mobile="true"] .viz-m-layer-pill.on {
+  background: var(--viz-m-blue-soft);
+  border-color: var(--viz-m-blue);
+  color: var(--text-primary);
+}
+.viz-root[data-mobile="true"] .viz-m-dot-ind {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--text-muted);
+  flex-shrink: 0;
+}
+.viz-root[data-mobile="true"] .viz-m-layer-pill.on .viz-m-dot-ind {
+  background: var(--viz-m-blue);
+}
+.viz-root[data-mobile="true"] .viz-m-legend-box {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 11px;
+  padding: 10px 11px;
+  border-radius: 10px;
+  background: var(--viz-m-card-bg);
+  border: 1px solid var(--border);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.viz-root[data-mobile="true"] .viz-m-prof-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+.viz-root[data-mobile="true"] .viz-m-prof-list:empty {
+  display: none;
+  margin-top: 0;
+}
+.viz-root[data-mobile="true"] .viz-m-prof-chip {
+  min-height: 36px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--viz-m-card-bg);
+  color: var(--text-primary);
+  font-family: var(--font-mono, monospace);
+  font-size: 11px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+.viz-root[data-mobile="true"] .viz-m-prof-chip i {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  background: var(--prof-color, #22d3ee);
+  display: inline-block;
+}
+.viz-root[data-mobile="true"] .viz-m-prof-chip small {
+  color: var(--text-muted);
+  font-size: 9.5px;
 }
 
-/* Thumb-friendly mobile playback controls */
-.viz-root[data-mobile="true"] .viz-controls {
-  padding: 8px 10px;
+/* Sheet C Controls & Telemetry Cards */
+.viz-root[data-mobile="true"] .viz-mc-step-nav {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.viz-root[data-mobile="true"] .viz-mc-step-btn {
+  min-height: 44px;
+  min-width: 78px;
+  padding: 0 11px;
+  border-radius: 10px;
+  border: 1px solid var(--border-strong);
+  background: var(--viz-m-card-bg);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
   flex-shrink: 0;
+}
+.viz-root[data-mobile="true"] .viz-mc-step-meta {
+  flex: 1;
+  min-width: 0;
+  text-align: center;
+}
+.viz-root[data-mobile="true"] .viz-mc-step-title {
+  font-size: 12.5px;
+  font-weight: 800;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.viz-root[data-mobile="true"] .viz-mc-step-sub {
+  font-size: 10.5px;
+  color: var(--text-secondary);
+  margin-top: 2px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.viz-root[data-mobile="true"] .viz-mc-kind-badge {
+  font-family: var(--font-mono, monospace);
+  font-size: 9.5px;
+  font-weight: 800;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--viz-m-blue-soft);
+  color: var(--viz-m-cyan);
+}
+.viz-root[data-mobile="true"] .viz-mc-kind-badge.is-rapid {
+  background: var(--amber-bg, rgba(245, 158, 11, 0.15));
+  color: var(--amber, #f59e0b);
+}
+.viz-root[data-mobile="true"] .viz-mc-kind-badge.is-crash {
+  background: var(--red-bg, rgba(239, 68, 68, 0.16));
+  color: var(--red, #ef4444);
+}
+.viz-root[data-mobile="true"] .viz-mc-coords-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 7px;
+  font-family: var(--font-mono, monospace);
+  text-align: center;
+}
+.viz-root[data-mobile="true"] .viz-mc-coords-grid.cols-2 {
+  grid-template-columns: repeat(2, 1fr);
+}
+.viz-root[data-mobile="true"] .viz-mc-coord-card {
+  padding: 8px 6px;
+  border-radius: 10px;
+  background: var(--viz-m-card-bg);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.viz-root[data-mobile="true"] .viz-mc-coord-card span {
+  font-size: 9.5px;
+  font-weight: 700;
+  color: var(--text-muted);
+  letter-spacing: 0.04em;
+}
+.viz-root[data-mobile="true"] .viz-mc-coord-card strong {
+  font-size: 13.5px;
+  font-weight: 800;
+  color: var(--text-primary);
+}
+.viz-root[data-mobile="true"] .viz-mc-coord-card.is-z strong {
+  color: var(--viz-m-cyan);
+}
+.viz-root[data-mobile="true"] .viz-mc-rotary-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 10px;
+  border-radius: 10px;
+  background: var(--viz-m-card-bg);
+  border: 1px solid var(--border);
+  font-family: var(--font-mono, monospace);
+  font-size: 11px;
+  color: var(--text-primary);
+}
+.viz-root[data-mobile="true"] .viz-mc-nc-card {
+  width: 100%;
+  min-height: 48px;
+  padding: 9px 12px;
+  border-radius: 11px;
+  border: 1px solid var(--border-strong);
+  background: var(--viz-m-card-bg);
+  color: var(--text-primary);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  text-align: left;
+  cursor: pointer;
+}
+.viz-root[data-mobile="true"] .viz-mc-nc-card:disabled {
+  cursor: default;
+  opacity: 0.82;
+}
+.viz-root[data-mobile="true"] .viz-mc-nc-meta {
+  min-width: 0;
+  flex: 1;
+}
+.viz-root[data-mobile="true"] .viz-mc-nc-lbl {
+  font-size: 9.5px;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-muted);
+}
+.viz-root[data-mobile="true"] .viz-mc-nc-code {
+  font-family: var(--font-mono, monospace);
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--viz-m-blue);
+  margin-top: 2px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.viz-root[data-mobile="true"] .viz-mc-nc-jump {
+  font-size: 11.5px;
+  font-weight: 800;
+  color: var(--viz-m-blue);
+  flex-shrink: 0;
+}
+.viz-root[data-mobile="true"] .viz-mc-modals-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-family: var(--font-mono, monospace);
+  font-size: 10.5px;
+}
+.viz-root[data-mobile="true"] .viz-mc-chip {
+  padding: 3px 7px;
+  border-radius: 6px;
+  background: var(--viz-m-card-bg);
+  border: 1px solid var(--border);
+  color: var(--text-primary);
+  font-weight: 700;
+}
+.viz-root[data-mobile="true"] .viz-mc-chip.is-blue {
+  background: var(--viz-m-blue-soft);
+  border-color: color-mix(in srgb, var(--viz-m-blue) 45%, transparent);
+  color: var(--viz-m-blue);
+}
+.viz-root[data-mobile="true"] .viz-mc-chip.is-green {
+  background: var(--green-bg, rgba(34, 197, 94, 0.14));
+  color: var(--green, #22c55e);
+}
+.viz-root[data-mobile="true"] .viz-mc-chip.is-amber {
+  background: var(--amber-bg, rgba(245, 158, 11, 0.15));
+  color: var(--amber, #f59e0b);
+}
+.viz-root[data-mobile="true"] .viz-mc-dtg-row {
+  margin-top: 7px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--viz-m-card-bg);
+  border: 1px solid var(--border);
+  font-family: var(--font-mono, monospace);
+  font-size: 10.5px;
+  color: var(--text-secondary);
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.viz-root[data-mobile="true"] .viz-mc-info-card {
+  padding: 9px 11px;
+  border-radius: 10px;
+  background: var(--viz-m-card-bg);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+.viz-root[data-mobile="true"] .viz-mc-info-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-weight: 800;
+  color: var(--text-primary);
+}
+.viz-root[data-mobile="true"] .viz-mc-ref-axes {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.viz-root[data-mobile="true"] .viz-mc-ref-btn {
+  min-height: 38px;
+  padding: 6px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--viz-m-sheet-bg);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 11px;
+  text-align: left;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.viz-root[data-mobile="true"] .viz-mc-ref-btn.is-focused {
+  border-color: var(--viz-m-blue);
+  background: var(--viz-m-blue-soft);
+}
+.viz-root[data-mobile="true"] .viz-mc-mini-btn {
+  min-height: 32px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid var(--border-strong);
+  background: var(--viz-m-sheet-bg);
+  color: var(--text-primary);
+  font-size: 10.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.viz-root[data-mobile="true"] .viz-mc-mini-btn.active {
+  background: var(--viz-m-blue);
+  border-color: var(--viz-m-blue);
+  color: #ffffff;
+}
+
+/* Flush 54px Bottom Playback Dock (with safe-area-inset-bottom & touch-action:none scrubber) */
+.viz-root[data-mobile="true"] .viz-controls {
+  padding: 6px 10px calc(6px + env(safe-area-inset-bottom, 0px));
+  min-height: 54px;
+  flex-shrink: 0;
+  border-top: 1px solid var(--border);
+  background: var(--bg-surface, var(--bg-app));
+  z-index: 15;
 }
 .viz-root[data-mobile="true"] .viz-ctrl-row {
   gap: 8px;
+  min-height: 42px;
+  align-items: center;
 }
 .viz-root[data-mobile="true"] .viz-play-btn {
-  min-width: 42px;
-  width: 42px;
-  height: 42px;
+  min-width: 44px;
+  width: 44px;
+  height: 44px;
   padding: 0;
-  border-radius: 10px;
-  font-size: 16px;
+  border-radius: 11px;
+  font-size: 15px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  flex-shrink: 0;
 }
 .viz-root[data-mobile="true"] .viz-controls [data-action="prev-step"],
-.viz-root[data-mobile="true"] .viz-controls [data-action="next-step"] {
-  height: 36px;
-  min-width: 32px;
-  padding: 0 8px;
-  font-size: 14px;
-  border-radius: 8px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-}
-.viz-root[data-mobile="true"] .viz-step-lbl {
-  display: none;
-}
-@media (max-width: 430px) {
-  .viz-root[data-mobile="true"] .viz-controls [data-action="prev-step"],
-  .viz-root[data-mobile="true"] .viz-controls [data-action="next-step"] {
-    display: none;
-  }
-}
+.viz-root[data-mobile="true"] .viz-controls [data-action="next-step"],
+.viz-root[data-mobile="true"] .viz-step-lbl,
 .viz-root[data-mobile="true"] .viz-controls [data-el="speed"] {
   display: none;
 }
@@ -2277,26 +2771,28 @@ const VIZ_MOBILE_CSS = `
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  height: 36px;
-  min-width: 40px;
+  height: 38px;
+  min-width: 42px;
   padding: 0 8px;
-  border-radius: 8px;
+  border-radius: 9px;
   font-size: 11.5px;
   font-weight: 700;
+  flex-shrink: 0;
 }
 .viz-root[data-mobile="true"] .viz-scrubber-wrap {
-  height: 36px;
+  height: 42px;
   min-width: 80px;
+  flex: 1;
 }
 .viz-root[data-mobile="true"] .viz-scrubber {
-  height: 36px;
+  height: 42px;
   -webkit-appearance: none;
   appearance: none;
   background: transparent;
-  touch-action: pan-x;
+  touch-action: none;
 }
 .viz-root[data-mobile="true"] .viz-scrubber::-webkit-slider-runnable-track {
-  height: 6px;
+  height: 5px;
   border-radius: 999px;
   background: var(--border-strong);
 }
@@ -2306,13 +2802,13 @@ const VIZ_MOBILE_CSS = `
   width: 22px;
   height: 22px;
   border-radius: 50%;
-  background: var(--accent, #38bdf8);
-  border: 2px solid var(--bg-app);
+  background: var(--viz-m-blue);
+  border: 2px solid var(--bg-surface, #121316);
   box-shadow: 0 2px 6px rgba(0, 0, 0, 0.36);
-  margin-top: -8px;
+  margin-top: -8.5px;
 }
 .viz-root[data-mobile="true"] .viz-scrubber::-moz-range-track {
-  height: 6px;
+  height: 5px;
   border-radius: 999px;
   background: var(--border-strong);
 }
@@ -2320,13 +2816,14 @@ const VIZ_MOBILE_CSS = `
   width: 22px;
   height: 22px;
   border-radius: 50%;
-  background: var(--accent, #38bdf8);
-  border: 2px solid var(--bg-app);
+  background: var(--viz-m-blue);
+  border: 2px solid var(--bg-surface, #121316);
   box-shadow: 0 2px 6px rgba(0, 0, 0, 0.36);
 }
 .viz-root[data-mobile="true"] .viz-move-counter {
   font-size: 10.5px;
-  min-width: 42px;
+  min-width: 52px;
+  text-align: right;
   flex-shrink: 0;
 }
 `;
@@ -2428,6 +2925,13 @@ export class ClearNCVisualizer {
     // Pointer & multi-touch state
     this._mobileMode = Boolean(options.mobileMode);
     this._mobileDrawerOpen = false;
+    this._mobileActiveSheet = null; // null | 'sheetA' | 'sheetC'
+    this._mobileShowDatumLabels = false; // Default OFF on mobile: crisp compact G54 triad only
+    this._mobilePinLegend = false; // Optional translucent legend bar pinned on 3D canvas
+    this._mobileJobBadge = '';
+    this._activeCamPreset = 'iso';
+    this._setupStepStatsCache = new WeakMap();
+    this._lastHudState = null;
     this._dragging = false;
     this._dragMode = 'orbit';
     this._dragLastX = 0;
@@ -2503,7 +3007,7 @@ export class ClearNCVisualizer {
   _buildDom() {
     this.hostEl.innerHTML = `
       <style data-el="viz-mobile-styles">${VIZ_MOBILE_CSS}</style>
-      <div class="viz-root" data-mobile="${this._mobileMode ? 'true' : 'false'}" data-mobile-drawer="closed">
+      <div class="viz-root" data-mobile="${this._mobileMode ? 'true' : 'false'}" data-viz-theme="${this.theme}" data-mobile-drawer="closed" data-mobile-sheet="none">
         <div class="viz-m-sheet-backdrop" data-el="viz-m-backdrop"></div>
         <div class="viz-topbar">
           <div class="viz-m-sheet-hdr">
@@ -2588,6 +3092,17 @@ export class ClearNCVisualizer {
             </button>
           </div>
 
+          <button type="button" class="viz-m-step-pill" data-el="m-step-pill" aria-expanded="false" title="Inspect step telemetry, coordinates &amp; CNC modals">
+            <span class="viz-m-step-dot is-idle" data-el="m-step-dot"></span>
+            <span class="viz-m-step-txt" data-el="m-step-txt">No simulation</span>
+            <span class="viz-m-step-caret" aria-hidden="true">&#9662;</span>
+          </button>
+
+          <button type="button" class="viz-m-engine-chip" data-el="m-engine-chip" title="Active 3D render engine — tap for Display &amp; Layers">
+            <span class="viz-m-engine-dot" aria-hidden="true"></span>
+            <span class="viz-m-engine-txt" data-el="m-engine-txt">CAD Solid &middot; Exact B-Rep</span>
+          </button>
+
           <div class="viz-hud-tl-stack">
             <div class="viz-hud viz-hud-tl" data-el="hud-tl">
               <div class="viz-hud-step" data-el="hud-step">No simulation loaded</div>
@@ -2667,6 +3182,20 @@ export class ClearNCVisualizer {
           </div>
 
           <div class="viz-hud viz-hud-br" data-el="hud-hint">Drag to orbit &middot; Scroll to zoom</div>
+
+          <div class="viz-m-legend-bar" data-el="m-legend-bar" aria-label="Pinned color legend"></div>
+
+          <div class="viz-m-thumb-cluster" data-el="m-thumb-cluster" aria-label="3D quick actions">
+            <button type="button" class="viz-m-thumb-pill icon-only" data-m-act="measure-pill" aria-pressed="false" title="Toggle 2-Point Measure">&#x1F4CF;</button>
+            <button type="button" class="viz-m-thumb-pill" data-m-act="layers-pill" aria-expanded="false" title="Display, Layers, Camera &amp; Legends">
+              <span>Layers</span>
+              <span class="viz-m-pill-dot" aria-hidden="true"></span>
+            </button>
+            <button type="button" class="viz-m-thumb-pill" data-m-act="job-pill" title="Job, Multi-Stage, M01 &amp; Recovery">
+              <span>Job</span>
+              <span class="viz-m-pill-badge" data-el="m-job-badge"></span>
+            </button>
+          </div>
         </div>
 
         <div class="viz-controls">
@@ -2688,6 +3217,136 @@ export class ClearNCVisualizer {
             <span class="viz-move-counter" data-el="move-counter">0 / 0</span>
           </div>
         </div>
+
+        <!-- Mobile Sheet A: Live Non-Blurred Display, Layers, Camera & Legends -->
+        <section class="viz-m-sheet viz-m-sheet-a" data-el="m-sheet-a" aria-label="Display, Layers &amp; Camera">
+          <div class="viz-m-sheet-hdr" data-m-sheet-drag="sheetA">
+            <div class="viz-m-sheet-handle" aria-hidden="true"></div>
+            <div class="viz-m-sheet-title-row">
+              <span class="viz-m-sheet-title">Display, Layers &amp; Camera</span>
+              <button type="button" class="viz-m-sheet-close" data-m-act="close-sheet" aria-label="Close Display &amp; Layers">&times;</button>
+            </div>
+          </div>
+          <div class="viz-m-sheet-body">
+            <div class="viz-m-sec" data-m-sec="camera">
+              <div class="viz-m-sec-label">Camera Presets</div>
+              <div class="viz-m-cam-row" data-el="m-a-cams">
+                <button type="button" class="viz-m-seg-btn active" data-m-a-cam="iso">Iso</button>
+                <button type="button" class="viz-m-seg-btn" data-m-a-cam="top">Top</button>
+                <button type="button" class="viz-m-seg-btn" data-m-a-cam="front">Front</button>
+                <button type="button" class="viz-m-seg-btn" data-m-a-cam="side">Side</button>
+                <button type="button" class="viz-m-seg-btn" data-m-a-cam="fit">Fit</button>
+              </div>
+              <button type="button" class="viz-m-orient-btn" data-el="m-a-orient" style="display:none;">&#x21bb; Orient Part in Vise</button>
+            </div>
+
+            <div class="viz-m-sec" data-el="m-a-setup-sec" hidden>
+              <div class="viz-m-sec-label">Setup &amp; Compare</div>
+              <div class="viz-m-setup-row" data-el="m-a-setups"></div>
+              <div class="viz-m-seg-row cols-3" data-el="m-a-source" style="display:none;">
+                <button type="button" class="viz-m-seg-btn active" data-m-a-src="plan">Plan</button>
+                <button type="button" class="viz-m-seg-btn" data-m-a-src="gcode">G-Code</button>
+                <button type="button" class="viz-m-seg-btn" data-m-a-src="compare">Compare</button>
+              </div>
+              <button type="button" class="viz-m-layer-pill" data-el="m-a-heatmap" style="display:none;margin-top:7px;width:100%;">
+                <span>Compare Surface Heatmap</span>
+                <span class="viz-m-dot-ind" aria-hidden="true"></span>
+              </button>
+            </div>
+
+            <div class="viz-m-sec" data-el="m-a-engine-sec">
+              <div class="viz-m-sec-label">Render Engine</div>
+              <div class="viz-m-seg-row" data-el="m-a-mill-engine">
+                <button type="button" class="viz-m-seg-btn active" data-m-a-engine="cad"><span>CAD Solid</span><small>Exact B-Rep</small></button>
+                <button type="button" class="viz-m-seg-btn" data-m-a-engine="voxel"><span>Voxel</span><small>Live Carving</small></button>
+              </div>
+              <div class="viz-m-seg-row cols-3" data-el="m-a-voxel-res" style="display:none;margin-top:6px;">
+                <button type="button" class="viz-m-seg-btn compact" data-m-a-res="standard">Standard</button>
+                <button type="button" class="viz-m-seg-btn compact" data-m-a-res="high">High</button>
+                <button type="button" class="viz-m-seg-btn compact" data-m-a-res="ultra">Ultra</button>
+              </div>
+              <div class="viz-m-seg-row" data-el="m-a-mill5-view" style="display:none;margin-top:6px;">
+                <button type="button" class="viz-m-seg-btn compact active" data-m-a-m5view="machine">Machine View</button>
+                <button type="button" class="viz-m-seg-btn compact" data-m-a-m5view="part">Part View</button>
+              </div>
+              <div class="viz-m-seg-row" data-el="m-a-lathe-view" style="display:none;">
+                <button type="button" class="viz-m-seg-btn active" data-m-a-lview="2d"><span>2D Profile</span><small>Section</small></button>
+                <button type="button" class="viz-m-seg-btn" data-m-a-lview="3d"><span>3D Lathe</span><small>Cutaway</small></button>
+              </div>
+            </div>
+
+            <div class="viz-m-sec">
+              <div class="viz-m-sec-label">Visibility Layers (Live 3D)</div>
+              <div class="viz-m-toggle-grid" data-el="m-a-layers">
+                <button type="button" class="viz-m-layer-pill on" data-m-a-toggle="toolpaths"><span>Toolpaths</span><span class="viz-m-dot-ind" aria-hidden="true"></span></button>
+                <button type="button" class="viz-m-layer-pill on" data-m-a-toggle="rapids"><span>Rapids</span><span class="viz-m-dot-ind" aria-hidden="true"></span></button>
+                <button type="button" class="viz-m-layer-pill on" data-m-a-toggle="fixtures"><span>Fixtures</span><span class="viz-m-dot-ind" aria-hidden="true"></span></button>
+                <button type="button" class="viz-m-layer-pill on" data-m-a-toggle="stock"><span>Raw Stock</span><span class="viz-m-dot-ind" aria-hidden="true"></span></button>
+                <button type="button" class="viz-m-layer-pill" data-m-a-toggle="datums"><span>Datum Labels</span><span class="viz-m-dot-ind" aria-hidden="true"></span></button>
+                <button type="button" class="viz-m-layer-pill" data-m-a-toggle="pin-legend"><span>Pin Legend</span><span class="viz-m-dot-ind" aria-hidden="true"></span></button>
+                <button type="button" class="viz-m-layer-pill" data-m-a-toggle="autopause"><span>Auto-Pause</span><span class="viz-m-dot-ind" aria-hidden="true"></span></button>
+                <button type="button" class="viz-m-layer-pill on" data-m-a-toggle="profiles" style="display:none;"><span>Profiles</span><span class="viz-m-dot-ind" aria-hidden="true"></span></button>
+                <button type="button" class="viz-m-layer-pill" data-m-a-toggle="targetcad" style="display:none;"><span>STEP Overlay</span><span class="viz-m-dot-ind" aria-hidden="true"></span></button>
+                <button type="button" class="viz-m-layer-pill" data-m-a-toggle="stepdiff" style="display:none;"><span>STEP Diff</span><span class="viz-m-dot-ind" aria-hidden="true"></span></button>
+                <button type="button" class="viz-m-layer-pill on" data-m-a-toggle="diagnostics" style="display:none;"><span>Issues</span><span class="viz-m-dot-ind" aria-hidden="true"></span></button>
+              </div>
+            </div>
+
+            <div class="viz-m-sec">
+              <div class="viz-m-sec-label">Color &amp; Profile Legend</div>
+              <div class="viz-m-legend-box" data-el="m-a-legend"></div>
+              <div class="viz-m-prof-list" data-el="m-a-profiles"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Mobile Sheet C: Step Telemetry, Modals & Trace Inspector -->
+        <section class="viz-m-sheet viz-m-sheet-c" data-el="m-sheet-c" aria-label="Step Telemetry &amp; Modals">
+          <div class="viz-m-sheet-hdr" data-m-sheet-drag="sheetC">
+            <div class="viz-m-sheet-handle" aria-hidden="true"></div>
+            <div class="viz-m-sheet-title-row">
+              <span class="viz-m-sheet-title">Step Telemetry &amp; Modals</span>
+              <button type="button" class="viz-m-sheet-close" data-m-act="close-sheet" aria-label="Close Step Telemetry">&times;</button>
+            </div>
+          </div>
+          <div class="viz-m-sheet-body" data-el="m-c-body">
+            <div class="viz-mc-step-nav">
+              <button type="button" class="viz-mc-step-btn" data-m-c-act="prev-step">&laquo; Prev</button>
+              <div class="viz-mc-step-meta">
+                <div class="viz-mc-step-title" data-el="m-c-step-title">No simulation loaded</div>
+                <div class="viz-mc-step-sub" data-el="m-c-step-sub">Compile a ClearNC program to inspect steps</div>
+              </div>
+              <button type="button" class="viz-mc-step-btn" data-m-c-act="next-step">Next &raquo;</button>
+            </div>
+
+            <div class="viz-mc-coords-grid" data-el="m-c-coords"></div>
+            <div class="viz-mc-rotary-row" data-el="m-c-rotary" style="display:none;"></div>
+
+            <button type="button" class="viz-mc-nc-card" data-el="m-c-nc-card" style="display:none;">
+              <div class="viz-mc-nc-meta">
+                <div class="viz-mc-nc-lbl" data-el="m-c-nc-lbl">Executing NC Block</div>
+                <div class="viz-mc-nc-code" data-el="m-c-nc-code"></div>
+              </div>
+              <span class="viz-mc-nc-jump" data-el="m-c-nc-jump">Jump &rarr;</span>
+            </button>
+
+            <div class="viz-m-sec" data-el="m-c-modals-sec" hidden>
+              <div class="viz-m-sec-label">Active CNC Modals &amp; DTG</div>
+              <div class="viz-mc-modals-chips" data-el="m-c-modals-chips"></div>
+              <div class="viz-mc-dtg-row" data-el="m-c-dtg" style="display:none;"></div>
+            </div>
+
+            <div class="viz-m-sec" data-el="m-c-handoff-sec" hidden>
+              <div class="viz-m-sec-label">Setup Datum Handoff</div>
+              <div class="viz-mc-info-card" data-el="m-c-handoff"></div>
+            </div>
+
+            <div class="viz-m-sec" data-el="m-c-compare-sec" hidden>
+              <div class="viz-m-sec-label">Compare &amp; STEP Match</div>
+              <div class="viz-mc-info-card" data-el="m-c-compare"></div>
+            </div>
+          </div>
+        </section>
       </div>
     `;
 
@@ -2703,6 +3362,47 @@ export class ClearNCVisualizer {
     this.mExtraHeatmapBtnEl = q('[data-m-extra="heatmap"]');
     this.mExtraModalsBtnEl = q('[data-m-extra="cnc-modals"]');
     this.mSpeedPillEl = q('[data-el="m-speed-pill"]');
+    this.mStepPillEl = q('[data-el="m-step-pill"]');
+    this.mStepDotEl = q('[data-el="m-step-dot"]');
+    this.mStepTxtEl = q('[data-el="m-step-txt"]');
+    this.mEngineChipEl = q('[data-el="m-engine-chip"]');
+    this.mEngineTxtEl = q('[data-el="m-engine-txt"]');
+    this.mLegendBarEl = q('[data-el="m-legend-bar"]');
+    this.mMeasurePillEl = q('[data-m-act="measure-pill"]');
+    this.mLayersPillEl = q('[data-m-act="layers-pill"]');
+    this.mJobPillEl = q('[data-m-act="job-pill"]');
+    this.mJobBadgeEl = q('[data-el="m-job-badge"]');
+    this.mSheetAEl = q('[data-el="m-sheet-a"]');
+    this.mSheetCEl = q('[data-el="m-sheet-c"]');
+    this.mACamsEl = q('[data-el="m-a-cams"]');
+    this.mAOrientBtnEl = q('[data-el="m-a-orient"]');
+    this.mASetupSecEl = q('[data-el="m-a-setup-sec"]');
+    this.mASetupsEl = q('[data-el="m-a-setups"]');
+    this.mASourceEl = q('[data-el="m-a-source"]');
+    this.mAHeatmapBtnEl = q('[data-el="m-a-heatmap"]');
+    this.mAMillEngineEl = q('[data-el="m-a-mill-engine"]');
+    this.mAVoxelResEl = q('[data-el="m-a-voxel-res"]');
+    this.mAMill5ViewEl = q('[data-el="m-a-mill5-view"]');
+    this.mALatheViewEl = q('[data-el="m-a-lathe-view"]');
+    this.mALayersEl = q('[data-el="m-a-layers"]');
+    this.mALegendEl = q('[data-el="m-a-legend"]');
+    this.mAProfilesEl = q('[data-el="m-a-profiles"]');
+    this.mCStepTitleEl = q('[data-el="m-c-step-title"]');
+    this.mCStepSubEl = q('[data-el="m-c-step-sub"]');
+    this.mCCoordsEl = q('[data-el="m-c-coords"]');
+    this.mCRotaryEl = q('[data-el="m-c-rotary"]');
+    this.mCNcCardEl = q('[data-el="m-c-nc-card"]');
+    this.mCNcLblEl = q('[data-el="m-c-nc-lbl"]');
+    this.mCNcCodeEl = q('[data-el="m-c-nc-code"]');
+    this.mCNcJumpEl = q('[data-el="m-c-nc-jump"]');
+    this.mCModalsSecEl = q('[data-el="m-c-modals-sec"]');
+    this.mCModalsChipsEl = q('[data-el="m-c-modals-chips"]');
+    this.mCDtgEl = q('[data-el="m-c-dtg"]');
+    this.mCHandoffSecEl = q('[data-el="m-c-handoff-sec"]');
+    this.mCHandoffEl = q('[data-el="m-c-handoff"]');
+    this.mCCompareSecEl = q('[data-el="m-c-compare-sec"]');
+    this.mCCompareEl = q('[data-el="m-c-compare"]');
+    this._activeSheetCNcMeta = null;
     this.setupsEl = q('[data-el="viz-setups"]');
     this.simSourceEl = q('[data-el="sim-source"]');
     this.camerasEl = q('[data-el="viz-cameras"]');
@@ -2924,8 +3624,323 @@ export class ClearNCVisualizer {
     });
 
     this.mBackdropEl?.addEventListener('click', () => {
-      this._setMobileDrawerOpen(false);
+      this._setMobileSheet(null);
     });
+
+    this.hostEl.querySelectorAll('[data-m-act="close-sheet"]').forEach((btn) => {
+      btn.addEventListener('click', () => this._setMobileSheet(null));
+    });
+
+    this.mStepPillEl?.addEventListener('click', () => {
+      this._setMobileSheet(this._mobileActiveSheet === 'sheetC' ? null : 'sheetC');
+    });
+
+    this.mEngineChipEl?.addEventListener('click', () => {
+      this._setMobileSheet(this._mobileActiveSheet === 'sheetA' ? null : 'sheetA');
+    });
+
+    this.mMeasurePillEl?.addEventListener('click', () => {
+      const next = !this.showMeasure;
+      if (next && this._mobileActiveSheet) this._setMobileSheet(null);
+      this._measure?.setActive(next);
+    });
+
+    this.mLayersPillEl?.addEventListener('click', () => {
+      this._setMobileSheet(this._mobileActiveSheet === 'sheetA' ? null : 'sheetA');
+    });
+
+    this.mJobPillEl?.addEventListener('click', () => {
+      this._setMobileSheet(null);
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('clearnc-open-job-sheet'));
+      }
+    });
+
+    // Swipe-down gesture on Sheet A & Sheet C headers to dismiss cleanly
+    this.hostEl.querySelectorAll('[data-m-sheet-drag]').forEach((hdr) => {
+      let startY = 0;
+      let dragging = false;
+      hdr.addEventListener('touchstart', (e) => {
+        if (e.touches.length !== 1) return;
+        startY = e.touches[0].clientY;
+        dragging = true;
+      }, { passive: true });
+      hdr.addEventListener('touchmove', (e) => {
+        if (!dragging || e.touches.length !== 1) return;
+        const dy = e.touches[0].clientY - startY;
+        if (dy > 44) {
+          dragging = false;
+          this._setMobileSheet(null);
+        }
+      }, { passive: true });
+      hdr.addEventListener('touchend', () => { dragging = false; }, { passive: true });
+    });
+
+    // Sheet A interactive controls (all update 3D canvas LIVE!)
+    this.mACamsEl?.querySelectorAll('[data-m-a-cam]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.setCameraPreset(btn.dataset.mACam);
+        this._syncMobileSheetA();
+      });
+    });
+
+    this.mAOrientBtnEl?.addEventListener('click', () => {
+      const setup = this._activeSetup();
+      if (setup && this.onOrientPart) {
+        this._setMobileSheet(null);
+        this.onOrientPart(setup);
+      }
+    });
+
+    this.mASourceEl?.querySelectorAll('[data-m-a-src]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.setSimSource(btn.dataset.mASrc);
+      });
+    });
+
+    this.mAHeatmapBtnEl?.addEventListener('click', () => {
+      this.setCompareHeatmap(!this.showCompareHeatmap);
+    });
+
+    this.mAMillEngineEl?.querySelectorAll('[data-m-a-engine]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const eng = btn.dataset.mAEngine;
+        const setup = this._activeSetup();
+        const isMill5 = Boolean(setup?.mill5) || this.simulation?.flavor === 'mill_5axis' || this.simulation?.flavor === 'mill_turn';
+        const resKey = this.resolution === 'ultra' ? 'voxel_ultra' : this.resolution === 'standard' || this.resolution === 'fast' ? 'voxel_standard' : 'voxel_high';
+        if (isMill5) {
+          const nextMode = eng === 'cad' ? 'cad' : resKey;
+          this.mill5Mode = nextMode;
+          if (this.mill5ModeEl) this.mill5ModeEl.value = nextMode;
+        } else {
+          const nextMode = eng === 'cad' ? 'cad' : resKey;
+          this.renderMode = nextMode;
+          if (this.renderModeEl) this.renderModeEl.value = nextMode;
+        }
+        this._glMeshKey = '';
+        this._updateChrome();
+        this.render();
+      });
+    });
+
+    this.mAVoxelResEl?.querySelectorAll('[data-m-a-res]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const res = btn.dataset.mARes;
+        if (!res) return;
+        const setup = this._activeSetup();
+        const isMill5 = Boolean(setup?.mill5) || this.simulation?.flavor === 'mill_5axis' || this.simulation?.flavor === 'mill_turn';
+        const modeVal = `voxel_${res}`;
+        if (isMill5) {
+          this.mill5Mode = modeVal;
+          if (this.mill5ModeEl) this.mill5ModeEl.value = modeVal;
+        } else {
+          this.renderMode = modeVal;
+          if (this.renderModeEl) this.renderModeEl.value = modeVal;
+        }
+        this._glMeshKey = '';
+        if (this.resolution !== res) {
+          this.resolution = res;
+          this.onResolutionChange(res);
+        }
+        this._updateChrome();
+        this.render();
+      });
+    });
+
+    this.mAMill5ViewEl?.querySelectorAll('[data-m-a-m5view]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const next = btn.dataset.mAM5view === 'part' ? 'part' : 'machine';
+        if (next === this.mill5View) return;
+        this.mill5View = next;
+        this._glBaseKey = '';
+        this.mill5ViewEl?.querySelectorAll('[data-m5view]').forEach((b) => {
+          b.classList.toggle('active', b.dataset.m5view === this.mill5View);
+        });
+        this._updateChrome();
+        this.render();
+      });
+    });
+
+    this.mALatheViewEl?.querySelectorAll('[data-m-a-lview]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const next = btn.dataset.mALview === '3d' ? '3d' : '2d';
+        if (next === this.latheView) return;
+        this.latheView = next;
+        this._glMeshKey = '';
+        this.latheViewEl?.querySelectorAll('[data-lview]').forEach((b) => {
+          b.classList.toggle('active', b.dataset.lview === this.latheView);
+        });
+        if (next === '3d') {
+          this.setCameraPreset('iso', { silent: true });
+        }
+        this._measure?.handleContextChange({ preserveLatheSwitch: true });
+        this._updateChrome();
+        this.render();
+      });
+    });
+
+    this.mALayersEl?.querySelectorAll('[data-m-a-toggle]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const key = btn.dataset.mAToggle;
+        const desktopBtn = this.hostEl.querySelector(`[data-toggle="${key}"]`);
+        if (key === 'toolpaths') {
+          this.showToolpaths = !this.showToolpaths;
+          desktopBtn?.classList.toggle('active', this.showToolpaths);
+          this._syncLegend();
+        } else if (key === 'rapids') {
+          this.showRapids = !this.showRapids;
+          desktopBtn?.classList.toggle('active', this.showRapids);
+          this._syncLegend();
+        } else if (key === 'fixtures') {
+          this.showFixtures = !this.showFixtures;
+          desktopBtn?.classList.toggle('active', this.showFixtures);
+          this._syncLegend();
+        } else if (key === 'stock') {
+          this.showStockGhost = !this.showStockGhost;
+          desktopBtn?.classList.toggle('active', this.showStockGhost);
+        } else if (key === 'datums') {
+          this._mobileShowDatumLabels = !this._mobileShowDatumLabels;
+          if (!this._mobileShowDatumLabels) this._focusedRefAxis = null;
+        } else if (key === 'pin-legend') {
+          this._mobilePinLegend = !this._mobilePinLegend;
+          this._syncMobileLegendBar();
+        } else if (key === 'autopause') {
+          this.autoPause = !this.autoPause;
+          desktopBtn?.classList.toggle('active', this.autoPause);
+          this._syncCheckpointPanel();
+        } else if (key === 'profiles') {
+          this.showProfiles = !this.showProfiles;
+          desktopBtn?.classList.toggle('active', this.showProfiles);
+          if (!this.showProfiles) {
+            this.hoveredProfileName = null;
+            this._hideDiagTooltip();
+          }
+          this._syncProfilesChrome();
+        } else if (key === 'targetcad') {
+          this.showTargetCad = !this.showTargetCad;
+          if (this.showTargetCad) this.showStepDiff = false;
+          this._glOverlayKey = '';
+          this._syncStepOverlayChrome();
+        } else if (key === 'stepdiff') {
+          this.showStepDiff = !this.showStepDiff;
+          if (this.showStepDiff) this.showTargetCad = false;
+          this._glOverlayKey = '';
+          this._syncStepOverlayChrome();
+        } else if (key === 'diagnostics') {
+          this.showDiagnostics = !this.showDiagnostics;
+          desktopBtn?.classList.toggle('active', this.showDiagnostics);
+          if (!this.showDiagnostics) this._hideDiagTooltip();
+        }
+        this._syncMobileLayersBadge();
+        this._syncMobileSheetA();
+        this.render();
+      });
+    });
+
+    // Sheet C interactive controls
+    this.hostEl.querySelector('[data-m-c-act="prev-step"]')?.addEventListener('click', () => {
+      this.stepBy(-1);
+      this._syncMobileSheetC();
+    });
+    this.hostEl.querySelector('[data-m-c-act="next-step"]')?.addEventListener('click', () => {
+      this.stepBy(1);
+      this._syncMobileSheetC();
+    });
+
+    this.mCNcCardEl?.addEventListener('click', () => {
+      const meta = this._activeSheetCNcMeta;
+      if (meta && meta.gcode_line > 0) {
+        this._setMobileSheet(null);
+        this.onGcodeLineActive({
+          setup_index: meta.setup_index,
+          program_key: meta.program_key,
+          gcode_line: meta.gcode_line,
+          playing: false,
+          jump: true,
+        });
+      }
+    });
+
+    this.mCHandoffEl?.addEventListener('click', (e) => {
+      const resetBtn = e.target.closest('[data-mc-ref-reset]');
+      if (resetBtn) {
+        e.stopPropagation();
+        this._focusedRefAxis = null;
+        this._camAnim = null;
+        this._syncReferencingCardState();
+        this._syncMobileSheetC();
+        this.render();
+        return;
+      }
+      const axisBtn = e.target.closest('[data-mc-ref-axis]');
+      if (axisBtn) {
+        e.stopPropagation();
+        const ax = axisBtn.dataset.mcRefAxis;
+        if (!ax) return;
+        const nextFocus = this._focusedRefAxis === ax ? null : ax;
+        this._focusedRefAxis = nextFocus;
+        if (nextFocus) {
+          this._mobileShowDatumLabels = true;
+          this._animateCameraForRefAxis(nextFocus);
+        } else {
+          this._camAnim = null;
+        }
+        this._syncReferencingCardState();
+        this._syncMobileLayersBadge();
+        this._syncMobileSheetC();
+        this.render();
+      }
+    });
+
+    this.mCCompareEl?.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-mc-act]');
+      if (!btn) return;
+      e.stopPropagation();
+      const act = btn.dataset.mcAct;
+      if (act === 'heatmap') {
+        this.setCompareHeatmap(!this.showCompareHeatmap);
+        this._syncMobileSheetC();
+      } else if (act === 'next-div') {
+        const allDivs = this._getAllDivergences();
+        if (allDivs.length > 0) {
+          const curIdx = this.focusedDivergence ? allDivs.findIndex((d) => d === this.focusedDivergence) : -1;
+          const next = allDivs[(curIdx + 1) % allDivs.length];
+          this.jumpToDivergence(next);
+          this.onDivergenceClick(next);
+          this._syncMobileSheetC();
+        }
+      } else if (act === 'step-overlay') {
+        this.showTargetCad = !this.showTargetCad;
+        if (this.showTargetCad) this.showStepDiff = false;
+        this._glOverlayKey = '';
+        this._syncStepOverlayChrome();
+        this._syncMobileSheetC();
+        this.render();
+      } else if (act === 'step-diff') {
+        this.showStepDiff = !this.showStepDiff;
+        if (this.showStepDiff) this.showTargetCad = false;
+        this._glOverlayKey = '';
+        this._syncStepOverlayChrome();
+        this._syncMobileSheetC();
+        this.render();
+      }
+    });
+
+    // Listen for Studio -> Visualizer Job badge & sheet sync events
+    if (typeof window !== 'undefined') {
+      this._onJobBadgeUpdate = (e) => {
+        const d = e?.detail;
+        const txt = typeof d === 'string'
+          ? d
+          : String(d?.badge ?? d?.text ?? d?.label ?? '');
+        this._setMobileJobBadge(txt);
+      };
+      this._onCloseVizSheets = () => {
+        this._setMobileSheet(null);
+      };
+      window.addEventListener('clearnc-job-badge-update', this._onJobBadgeUpdate);
+      window.addEventListener('clearnc-close-viz-sheets', this._onCloseVizSheets);
+    }
 
     this.mExtraHeatmapBtnEl?.addEventListener('click', () => {
       this.setCompareHeatmap(!this.showCompareHeatmap);
@@ -3730,30 +4745,71 @@ export class ClearNCVisualizer {
     }
   }
 
+  _effectiveShowDatums() {
+    return this._mobileMode ? Boolean(this._mobileShowDatumLabels) : Boolean(this.showDatums);
+  }
+
+  _activeWorkOffsetLabel(setup) {
+    const s = setup || this._activeSetup();
+    return s?.referencing?.work_offset || s?.mill?.work_offset || s?.mill5?.work_offset || 'G54';
+  }
+
   setMobileMode(enabled) {
     this._mobileMode = Boolean(enabled);
     if (this.rootEl) {
       this.rootEl.setAttribute('data-mobile', this._mobileMode ? 'true' : 'false');
     }
     if (!this._mobileMode) {
-      this._setMobileDrawerOpen(false);
+      this._setMobileSheet(null);
     }
     this._syncPlayBtnLabel();
     this._syncSpeedPill();
     this._updateChrome();
+    if (this._lastHudState) {
+      const h = this._lastHudState;
+      this._syncMobileStepPill(h.setup, h.seg);
+    }
     this.resize();
     this.render();
   }
 
-  _setMobileDrawerOpen(open) {
-    this._mobileDrawerOpen = Boolean(open) && this._mobileMode;
+  _setMobileSheet(sheetName) {
+    const next = this._mobileMode && (sheetName === 'sheetA' || sheetName === 'sheetC') ? sheetName : null;
+    this._mobileActiveSheet = next;
+    this._mobileDrawerOpen = Boolean(next);
     if (this.rootEl) {
-      this.rootEl.setAttribute('data-mobile-drawer', this._mobileDrawerOpen ? 'open' : 'closed');
+      this.rootEl.setAttribute('data-mobile-sheet', next || 'none');
+      this.rootEl.setAttribute('data-mobile-drawer', next ? 'open' : 'closed');
+    }
+    if (this.mLayersPillEl) {
+      this.mLayersPillEl.setAttribute('aria-expanded', String(next === 'sheetA'));
+      this.mLayersPillEl.classList.toggle('active-state', next === 'sheetA');
+    }
+    if (this.mStepPillEl) {
+      this.mStepPillEl.setAttribute('aria-expanded', String(next === 'sheetC'));
+      this.mStepPillEl.classList.toggle('active', next === 'sheetC');
     }
     if (this.mLayersBtnEl) {
-      this.mLayersBtnEl.setAttribute('aria-expanded', String(this._mobileDrawerOpen));
-      this.mLayersBtnEl.classList.toggle('active', this._mobileDrawerOpen);
+      this.mLayersBtnEl.setAttribute('aria-expanded', String(next === 'sheetA'));
+      this.mLayersBtnEl.classList.toggle('active', next === 'sheetA');
     }
+    if (next === 'sheetA') {
+      this._syncMobileSheetA();
+    } else if (next === 'sheetC') {
+      this._syncMobileSheetC();
+    }
+  }
+
+  _setMobileDrawerOpen(open) {
+    this._setMobileSheet(open ? 'sheetA' : null);
+  }
+
+  _setMobileJobBadge(text) {
+    const clean = String(text || '').trim();
+    this._mobileJobBadge = clean;
+    if (!this.mJobBadgeEl) return;
+    this.mJobBadgeEl.textContent = clean;
+    this.mJobBadgeEl.classList.toggle('visible', clean.length > 0);
   }
 
   _syncPlayBtnLabel() {
@@ -3776,15 +4832,610 @@ export class ClearNCVisualizer {
   }
 
   _syncMobileLayersBadge() {
-    if (!this.mLayersBtnEl) return;
     const hasGcodeSim = Boolean(this.gcodeSimulation && this.gcodeSimulation.setups?.length > 0);
     const hasSpecialLayer =
       (hasGcodeSim && this.simSource !== 'plan') ||
       this.showCompareHeatmap ||
       this.showTargetCad ||
       this.showStepDiff ||
-      this.autoPause;
-    this.mLayersBtnEl.classList.toggle('has-badge', Boolean(hasSpecialLayer));
+      this.autoPause ||
+      this._mobileShowDatumLabels ||
+      this._mobilePinLegend ||
+      !this.showToolpaths ||
+      !this.showFixtures;
+    if (this.mLayersBtnEl) {
+      this.mLayersBtnEl.classList.toggle('has-badge', Boolean(hasSpecialLayer));
+    }
+    if (this.mLayersPillEl) {
+      this.mLayersPillEl.classList.toggle('has-badge', Boolean(hasSpecialLayer));
+    }
+  }
+
+  _syncMobileEngineChip() {
+    if (!this.mEngineChipEl || !this.mEngineTxtEl) return;
+    const sim = this.simulation;
+    const setup = this._activeSetup();
+    const isLathe = sim?.flavor === 'lathe';
+    const isMill5 = Boolean(setup?.mill5) || sim?.flavor === 'mill_5axis' || sim?.flavor === 'mill_turn';
+    const glReady = Boolean(this.gl && !(typeof this.gl.isContextLost === 'function' && this.gl.isContextLost()));
+    let label = 'CAD Solid · Exact B-Rep';
+    let isVoxel = false;
+    if (!setup) {
+      label = '3D Viewport';
+    } else if (isLathe) {
+      label = this.latheView === '3d' ? '3D Lathe · Cutaway' : '2D Profile · Section';
+    } else if (isMill5) {
+      const usingCad = this.mill5Mode === 'cad' && Boolean(setup?.mill5?.cad);
+      isVoxel = !usingCad;
+      label = usingCad
+        ? (glReady ? 'CAD Solid · 5-Axis' : '2D Canvas · 5-Axis')
+        : (glReady ? 'Volumetric · 5-Axis' : '2D Fallback');
+    } else if (setup?.mill) {
+      const usingCad = this.renderMode === 'cad' && Boolean(setup.mill.cad);
+      const eng = usingCad
+        ? (glReady
+            ? (this._activeMillEngine === 'live_carving' && this.playing ? 'live_carving' : 'cad_solid')
+            : (this._activeMillEngine === 'fallback_2d' && this.playing ? 'fallback_2d' : 'cad_2d'))
+        : (glReady ? 'voxel_webgl' : 'fallback_2d');
+      if (eng === 'cad_solid') {
+        label = 'CAD Solid · Exact B-Rep';
+      } else if (eng === 'live_carving') {
+        label = 'Voxel · Live Carving';
+        isVoxel = true;
+      } else if (eng === 'voxel_webgl') {
+        label = 'Voxel · Live Carving';
+        isVoxel = true;
+      } else if (eng === 'cad_2d') {
+        label = '2D Canvas · Analytical';
+      } else {
+        label = '2D Fallback';
+        isVoxel = true;
+      }
+    }
+    this.mEngineTxtEl.textContent = label;
+    this.mEngineChipEl.classList.toggle('is-voxel', isVoxel);
+  }
+
+  _buildMobileLegendHtml(compact = false) {
+    const sim = this.simulation;
+    const setup = this._activeSetup();
+    const isMill5 = Boolean(setup?.mill5) || sim?.flavor === 'mill_5axis' || sim?.flavor === 'mill_turn';
+    const hasGcodeSim = Boolean(this.gcodeSimulation && this.gcodeSimulation.setups?.length > 0);
+    const isCompare = this.simSource === 'compare' && hasGcodeSim;
+    const setupDivCount = isCompare ? this._getSetupDivergences(setup).length : 0;
+    const hasCompareHm = Boolean(isCompare && this.showCompareHeatmap && this._getCompareHeatmapData(setup));
+    const collCount = sim?.collisions?.length || 0;
+    const gougeCount = (this.gouges || []).length;
+    const hasMesh = Boolean(this.targetCadMesh && (this.targetCadMesh.positions_f32_b64 || this.targetCadMesh.pos_f32_b64));
+    const hasDev = Boolean(this.stepDeviation?.available);
+
+    const items = [];
+    const push = (bg, label) => {
+      items.push(`<span class="viz-m-swatch-item"><i class="viz-m-swatch" style="background:${bg}"></i>${label}</span>`);
+    };
+    if (isCompare) {
+      push('rgba(134, 239, 172, 0.75)', 'Plan');
+      push('#06b6d4', 'G-Code');
+      if (setupDivCount > 0) push('#f97316', `Divergence (${setupDivCount})`);
+      if (hasCompareHm) {
+        push('#22c55e', 'In-Tol');
+        push('linear-gradient(90deg,#facc15,#ef4444)', 'Excess');
+        push('linear-gradient(90deg,#22d3ee,#2563eb)', 'Overcut');
+      }
+    } else {
+      push('#22c55e', compact ? 'Cut' : 'Cut Pass');
+    }
+    if (!compact || this.showRapids) push('#f59e0b', 'Rapid');
+    if (!compact) {
+      push('#38bdf8', 'Cycle');
+      push(isMill5 ? '#a78bfa' : '#e879f9', isMill5 ? '5X RTCP' : 'Probe');
+    }
+    if (!compact || this.showFixtures) push('#fb923c', compact ? 'Clamp' : 'Clamp/Jaw');
+    push('#64748b', compact ? 'Solid' : 'Machined Solid');
+    if (!compact || collCount > 0) push('#ef4444', collCount > 0 ? `Crash (${collCount})` : 'Crash/Gouge');
+    if (gougeCount > 0) push('#ec4899', `Gouge (${gougeCount})`);
+    if (hasMesh && this.showTargetCad) push('#22d3ee', 'STEP Overlay');
+    if (hasDev && this.showStepDiff) {
+      push('#fa5738', 'Uncut');
+      push('#f52438', 'Overcut');
+    }
+    return items.join('');
+  }
+
+  _syncMobileLegendBar() {
+    if (!this.mLegendBarEl) return;
+    const show = Boolean(this._mobileMode && this._mobilePinLegend);
+    this.mLegendBarEl.classList.toggle('visible', show);
+    if (show) {
+      this.mLegendBarEl.innerHTML = this._buildMobileLegendHtml(true);
+    }
+  }
+
+  _syncMobileSheetA() {
+    if (!this.mSheetAEl) return;
+    const sim = this.simulation;
+    const setup = this._activeSetup();
+    const isLathe = sim?.flavor === 'lathe';
+    const isMill5 = Boolean(setup?.mill5) || sim?.flavor === 'mill_5axis' || sim?.flavor === 'mill_turn';
+    const is3D = !isLathe || this.latheView === '3d';
+    const hasGcodeSim = Boolean(this.gcodeSimulation && this.gcodeSimulation.setups?.length > 0);
+    const isCompare = this.simSource === 'compare' && hasGcodeSim;
+
+    // 1. Camera Presets & Orient Part
+    if (this.mACamsEl) {
+      this.mACamsEl.classList.toggle('is-2d', !is3D);
+      this.mACamsEl.querySelectorAll('[data-m-a-cam]').forEach((btn) => {
+        const cam = btn.dataset.mACam;
+        const hide = !is3D && cam !== 'fit';
+        btn.style.display = hide ? 'none' : '';
+        btn.classList.toggle('active', !hide && this._activeCamPreset === cam);
+      });
+    }
+    if (this.mAOrientBtnEl) {
+      const showOrient =
+        !isLathe &&
+        !isMill5 &&
+        Boolean(this.onOrientPart) &&
+        Boolean(setup?.mill) &&
+        (setup.setup_index >= 2 || Boolean(setup.mill?.from_setup));
+      this.mAOrientBtnEl.style.display = showOrient ? '' : 'none';
+    }
+
+    // 2. Setup & Compare
+    const hasMultiSetup = Boolean(sim?.setups && sim.setups.length > 1);
+    if (this.mASetupSecEl) {
+      this.mASetupSecEl.hidden = !hasMultiSetup && !hasGcodeSim;
+    }
+    if (this.mASetupsEl) {
+      if (hasMultiSetup) {
+        this.mASetupsEl.innerHTML = sim.setups
+          .map((s, idx) => `<button type="button" class="viz-m-setup-chip${idx === this.setupIdx ? ' active' : ''}" data-m-a-setup="${idx}">Op ${s.setup_index}</button>`)
+          .join('');
+        this.mASetupsEl.querySelectorAll('[data-m-a-setup]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            this.setupIdx = Number(btn.dataset.mASetup);
+            this._carveCacheKey = '';
+            this._glMeshKey = '';
+            this._glFixtureKey = '';
+            this._confirmedCheckpoints.clear();
+            this._activeCheckpointSegIdx = -1;
+            this._dismissedCheckpointSegIdx = -1;
+            this._pendingNextSetupIdx = -1;
+            this._focusedRefAxis = null;
+            this._camAnim = null;
+            this.playPos = this._activeSetup()?.segments?.length || 0;
+            this._updateChrome();
+            this._notifyCurrentStep();
+            this.render();
+          });
+        });
+      } else {
+        this.mASetupsEl.innerHTML = '';
+      }
+    }
+    if (this.mASourceEl) {
+      this.mASourceEl.style.display = hasGcodeSim ? '' : 'none';
+      this.mASourceEl.querySelectorAll('[data-m-a-src]').forEach((b) => {
+        b.classList.toggle('active', b.dataset.mASrc === this.simSource);
+      });
+    }
+    if (this.mAHeatmapBtnEl) {
+      const hm = isCompare ? this._getCompareHeatmapData(setup) : null;
+      this.mAHeatmapBtnEl.style.display = hm ? '' : 'none';
+      this.mAHeatmapBtnEl.classList.toggle('on', Boolean(this.showCompareHeatmap));
+    }
+
+    // 3. Render Engine (flavor-aware)
+    if (this.mAMillEngineEl && this.mALatheViewEl && this.mAVoxelResEl && this.mAMill5ViewEl) {
+      if (isLathe) {
+        this.mAMillEngineEl.style.display = 'none';
+        this.mAVoxelResEl.style.display = 'none';
+        this.mAMill5ViewEl.style.display = 'none';
+        this.mALatheViewEl.style.display = '';
+        this.mALatheViewEl.querySelectorAll('[data-m-a-lview]').forEach((b) => {
+          b.classList.toggle('active', b.dataset.mALview === this.latheView);
+        });
+      } else {
+        this.mALatheViewEl.style.display = 'none';
+        this.mAMillEngineEl.style.display = '';
+        const mode = isMill5 ? this.mill5Mode : this.renderMode;
+        const hasCad = isMill5 ? Boolean(setup?.mill5?.cad) : Boolean(setup?.mill?.cad);
+        const isCad = mode === 'cad' && (hasCad || !setup);
+        const voxelBtn = this.mAMillEngineEl.querySelector('[data-m-a-engine="voxel"]');
+        const cadBtn = this.mAMillEngineEl.querySelector('[data-m-a-engine="cad"]');
+        if (cadBtn) cadBtn.classList.toggle('active', isCad);
+        if (voxelBtn) {
+          voxelBtn.classList.toggle('active', !isCad);
+          voxelBtn.innerHTML = isMill5
+            ? '<span>Volumetric</span><small>3D Voxel</small>'
+            : '<span>Voxel</span><small>Live Carving</small>';
+        }
+        this.mAVoxelResEl.style.display = !isCad ? '' : 'none';
+        const activeRes = mode.startsWith('voxel_') ? mode.slice(6) : (this.resolution || 'high');
+        this.mAVoxelResEl.querySelectorAll('[data-m-a-res]').forEach((b) => {
+          b.classList.toggle('active', b.dataset.mARes === activeRes);
+        });
+        this.mAMill5ViewEl.style.display = isMill5 ? '' : 'none';
+        this.mAMill5ViewEl.querySelectorAll('[data-m-a-m5view]').forEach((b) => {
+          b.classList.toggle('active', b.dataset.mAM5view === this.mill5View);
+        });
+      }
+    }
+
+    // 4. Visibility Layers
+    if (this.mALayersEl) {
+      const profilesCount = Array.isArray(setup?.profiles) ? setup.profiles.length : 0;
+      const diagCount = (this.diagnostics || []).filter((d) => d && d.location).length;
+      const hasMesh = Boolean(this.targetCadMesh && (this.targetCadMesh.positions_f32_b64 || this.targetCadMesh.pos_f32_b64));
+      const hasDev = Boolean(this.stepDeviation?.available);
+
+      const states = {
+        toolpaths: { show: true, on: this.showToolpaths },
+        rapids: { show: true, on: this.showRapids },
+        fixtures: { show: true, on: this.showFixtures },
+        stock: { show: true, on: this.showStockGhost },
+        datums: { show: true, on: this._mobileShowDatumLabels },
+        'pin-legend': { show: true, on: this._mobilePinLegend },
+        autopause: { show: true, on: this.autoPause },
+        profiles: { show: profilesCount > 0, on: this.showProfiles, label: `Profiles (${profilesCount})` },
+        targetcad: { show: hasMesh, on: this.showTargetCad },
+        stepdiff: { show: hasDev, on: this.showStepDiff },
+        diagnostics: { show: diagCount > 0, on: this.showDiagnostics, label: `Issues (${diagCount})` },
+      };
+      for (const [key, cfg] of Object.entries(states)) {
+        const btn = this.mALayersEl.querySelector(`[data-m-a-toggle="${key}"]`);
+        if (!btn) continue;
+        btn.style.display = cfg.show ? '' : 'none';
+        btn.classList.toggle('on', Boolean(cfg.on));
+        btn.setAttribute('aria-pressed', String(Boolean(cfg.on)));
+        if (cfg.label) {
+          const span = btn.querySelector('span');
+          if (span) span.textContent = cfg.label;
+        }
+      }
+    }
+
+    // 5. Restored Color & Profile Legend
+    if (this.mALegendEl) {
+      this.mALegendEl.innerHTML = this._buildMobileLegendHtml(false);
+    }
+    if (this.mAProfilesEl) {
+      const profiles = Array.isArray(setup?.profiles) ? setup.profiles : [];
+      if (profiles.length > 0 && this.showProfiles) {
+        const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+        const isDark = this.theme !== 'light';
+        this.mAProfilesEl.innerHTML = profiles
+          .map((p, idx) => {
+            const col = this._profileColor(idx, isDark);
+            const tag = p.kind === 'contour' ? '2D' : String(p.kind || 'od').toUpperCase();
+            return `<button type="button" class="viz-m-prof-chip" data-m-a-prof="${esc(p.name)}" style="--prof-color:${col}"><i></i><span>${esc(p.name)}</span><small>${esc(tag)}</small></button>`;
+          })
+          .join('');
+        this.mAProfilesEl.querySelectorAll('[data-m-a-prof]').forEach((chip) => {
+          chip.addEventListener('click', () => {
+            const prof = profiles.find((p) => p.name === chip.dataset.mAProf);
+            if (prof) {
+              this._setMobileSheet(null);
+              this.onProfileClick(prof);
+            }
+          });
+        });
+      } else {
+        this.mAProfilesEl.innerHTML = '';
+      }
+    }
+  }
+
+  _getSetupStepStats(setup, seg) {
+    if (!setup || !Array.isArray(setup.segments) || setup.segments.length === 0) {
+      return { ordinal: 0, total: 0 };
+    }
+    let map = this._setupStepStatsCache.get(setup);
+    if (!map) {
+      const order = [];
+      const idxMap = new Map();
+      for (const s of setup.segments) {
+        const k = s?.step_index;
+        if (k != null && !idxMap.has(k)) {
+          order.push(k);
+          idxMap.set(k, order.length);
+        }
+      }
+      map = { idxMap, total: order.length };
+      this._setupStepStatsCache.set(setup, map);
+    }
+    const ordinal = seg && seg.step_index != null ? (map.idxMap.get(seg.step_index) || seg.step_index) : 0;
+    return { ordinal, total: map.total };
+  }
+
+  _syncMobileStepPill(setup, seg) {
+    if (!this.mStepTxtEl || !this.mStepDotEl) return;
+    if (!setup) {
+      this.mStepTxtEl.textContent = 'No simulation';
+      this.mStepDotEl.className = 'viz-m-step-dot is-idle';
+      return;
+    }
+    if (!seg) {
+      const opTag = (this.simulation?.setups?.length || 0) > 1 ? `Op${setup.setup_index} · ` : '';
+      this.mStepTxtEl.textContent = `${opTag}Raw Stock`;
+      this.mStepDotEl.className = 'viz-m-step-dot is-idle';
+      return;
+    }
+    const stats = this._getSetupStepStats(setup, seg);
+    const stepTag = stats.total > 0 ? `S${stats.ordinal}/${stats.total}` : `S${seg.step_index ?? 1}`;
+    const title = seg.step_title || seg.op_kind || 'Cut';
+    this.mStepTxtEl.textContent = `${stepTag} · ${title}`;
+    let dotCls = 'viz-m-step-dot';
+    if (seg.collision) dotCls += ' is-crash';
+    else if (seg.kind === 'rapid') dotCls += ' is-rapid';
+    else if (seg.kind === 'drill' || seg.kind === 'thread') dotCls += ' is-cycle';
+    this.mStepDotEl.className = dotCls;
+  }
+
+  _resolveSheetCNcLine(setup, seg) {
+    if (!setup || !seg) return null;
+    if (this._activeHudGcodeMeta?.gcode_line > 0) {
+      const ln = this._activeHudGcodeMeta.gcode_line;
+      const raw = this._lookupGcodeLine(setup, ln);
+      return {
+        ...this._activeHudGcodeMeta,
+        blockText: String(raw || '').trim(),
+      };
+    }
+    const activeIdx = this._activeSegmentIndex(setup);
+    const directLine = this._resolveActiveGcodeLine(setup, activeIdx);
+    if (directLine > 0) {
+      const programKey = this._resolveGcodeProgramKey(setup);
+      const raw = this._lookupGcodeLine(setup, directLine);
+      return {
+        setup_index: setup.setup_index,
+        program_key: programKey,
+        gcode_line: directLine,
+        blockText: String(raw || '').trim(),
+      };
+    }
+    // Fallback in Plan mode: look up first matching NC line for this step in gcodeSimulation if available
+    const gcSetup = this.gcodeSimulation?.setups?.find((s) => s.setup_index === setup.setup_index);
+    if (gcSetup && Array.isArray(gcSetup.segments)) {
+      const match = gcSetup.segments.find((s) => s.step_index === seg.step_index && Number(s.gcode_line) > 0);
+      if (match) {
+        const ln = Number(match.gcode_line);
+        const programKey = this._resolveGcodeProgramKey(gcSetup);
+        const raw = this._lookupGcodeLine(gcSetup, ln);
+        return {
+          setup_index: setup.setup_index,
+          program_key: programKey,
+          gcode_line: ln,
+          blockText: String(raw || '').trim(),
+        };
+      }
+    }
+    return null;
+  }
+
+  _syncMobileSheetC() {
+    if (!this.mSheetCEl) return;
+    const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const h = this._lastHudState || {};
+    const setup = h.setup || this._activeSetup();
+    const seg = h.seg || null;
+    const pos = h.pos || seg?.to || [0, 0, 0];
+    const extra5x = h.extra5x || null;
+    const latheTs = h.latheTs || null;
+
+    if (!setup || !seg) {
+      if (this.mCStepTitleEl) {
+        this.mCStepTitleEl.textContent = setup ? `${setup.title || `Op ${setup.setup_index}`} · Raw Stock` : 'No simulation loaded';
+      }
+      if (this.mCStepSubEl) {
+        this.mCStepSubEl.textContent = setup ? 'Press Play or tap Next to step through operations' : 'Compile a ClearNC program to inspect steps';
+      }
+      if (this.mCCoordsEl) this.mCCoordsEl.innerHTML = '';
+      if (this.mCRotaryEl) this.mCRotaryEl.style.display = 'none';
+      if (this.mCNcCardEl) this.mCNcCardEl.style.display = 'none';
+      this._activeSheetCNcMeta = null;
+      if (this.mCModalsSecEl) this.mCModalsSecEl.hidden = true;
+    } else {
+      const stats = this._getSetupStepStats(setup, seg);
+      const setupCount = this.simulation?.setups?.length || 0;
+      const opTag = setupCount > 1 ? `Op ${setup.setup_index} · ` : '';
+      const stepTag = stats.total > 0 ? `Step ${stats.ordinal} / ${stats.total}` : `Step ${seg.step_index ?? 1}`;
+      if (this.mCStepTitleEl) {
+        this.mCStepTitleEl.textContent = `${opTag}${stepTag} · ${seg.step_title || seg.op_kind}`;
+      }
+      const toolInfo = setup.tools?.[seg.tool_name];
+      const toolMeta = toolInfo
+        ? `${seg.tool_name}${toolInfo.dia_mm ? ` Ø${toolInfo.dia_mm}mm` : ''}`
+        : (seg.tool_name || seg.op_kind || '');
+      const kindLabel = seg.collision ? 'CRASH' : String(seg.kind || 'cut').toUpperCase();
+      const kindCls = seg.collision ? ' is-crash' : seg.kind === 'rapid' ? ' is-rapid' : '';
+      if (this.mCStepSubEl) {
+        this.mCStepSubEl.innerHTML =
+          `<span>${esc(toolMeta)} &middot; ${esc(String(seg.op_kind || '').toUpperCase())}</span>` +
+          `<span class="viz-mc-kind-badge${kindCls}">${esc(kindLabel)}</span>`;
+      }
+
+      // Live Axis Coordinates
+      const isLathe = this.simulation?.flavor === 'lathe';
+      const isMill5 = Boolean(setup.mill5) || this.simulation?.flavor === 'mill_5axis' || this.simulation?.flavor === 'mill_turn';
+      const isIntegrex = setup.mill5?.kinematics === 'integrex_mill_turn_bc';
+      const wpName = extra5x?.workPlane || seg.work_plane || (seg.op_kind === 'sampled_5axis' ? 'RTCP 5-Axis' : this._activeWorkOffsetLabel(setup));
+      const isTurn = isLathe || (isIntegrex && (String(wpName).toLowerCase().includes('turning') || [
+        'face', 'turn_rough', 'turn_finish', 'groove', 'thread',
+        'bore_rough', 'bore_finish', 'part_off', 'back_face', 'part_transfer',
+      ].includes(seg.op_kind)));
+
+      if (this.mCCoordsEl) {
+        if (isTurn) {
+          const dia = isLathe ? Math.abs(pos[0] * 2) : Math.hypot(pos[0], pos[1]) * 2;
+          this.mCCoordsEl.classList.add('cols-2');
+          this.mCCoordsEl.innerHTML =
+            `<div class="viz-mc-coord-card"><span>&Oslash; DIA (mm)</span><strong>${dia.toFixed(2)}</strong></div>` +
+            `<div class="viz-mc-coord-card is-z"><span>Z AXIS (mm)</span><strong>${Number(pos[2] || 0).toFixed(2)}</strong></div>`;
+        } else {
+          this.mCCoordsEl.classList.remove('cols-2');
+          this.mCCoordsEl.innerHTML =
+            `<div class="viz-mc-coord-card"><span>X AXIS</span><strong>${Number(pos[0] || 0).toFixed(2)}</strong></div>` +
+            `<div class="viz-mc-coord-card"><span>Y AXIS</span><strong>${Number(pos[1] || 0).toFixed(2)}</strong></div>` +
+            `<div class="viz-mc-coord-card is-z"><span>Z AXIS</span><strong>${Number(pos[2] || 0).toFixed(2)}</strong></div>`;
+        }
+      }
+
+      // Rotary / Tailstock row
+      if (this.mCRotaryEl) {
+        if (isMill5) {
+          const rot = extra5x?.rotary || seg.rotary_deg || [0, 0, 0];
+          const kin = setup.mill5?.kinematics || (this.simulation?.flavor === 'mill_turn' ? 'integrex_mill_turn_bc' : 'trunnion_ac');
+          const rotStr = kin === 'trunnion_ac'
+            ? `A ${Number(rot[0] || 0).toFixed(1)}° · C ${Number(rot[2] || 0).toFixed(1)}°`
+            : `B ${Number(rot[1] || 0).toFixed(1)}° · C ${Number(rot[2] || 0).toFixed(1)}°`;
+          const viewNice = this.mill5View === 'part' ? 'Part View' : 'Machine View';
+          this.mCRotaryEl.innerHTML = `<strong>${esc(rotStr)}</strong><span class="viz-mc-chip is-blue">${esc(wpName)}</span><span class="viz-mc-chip">${esc(viewNice)}</span>`;
+          this.mCRotaryEl.style.display = 'flex';
+        } else if (isLathe && latheTs) {
+          const tsTxt = `Tailstock: ${String(latheTs.state || 'retracted').toUpperCase()}${Number.isFinite(latheTs.centerZ) ? ` · Z${latheTs.centerZ.toFixed(1)}mm` : ''}`;
+          this.mCRotaryEl.innerHTML = `<span class="viz-mc-chip is-amber">${esc(tsTxt)}</span>`;
+          this.mCRotaryEl.style.display = 'flex';
+        } else {
+          this.mCRotaryEl.style.display = 'none';
+        }
+      }
+
+      // Executing NC Block card
+      const ncMeta = this._resolveSheetCNcLine(setup, seg);
+      this._activeSheetCNcMeta = ncMeta;
+      if (this.mCNcCardEl && this.mCNcLblEl && this.mCNcCodeEl && this.mCNcJumpEl) {
+        if (ncMeta && ncMeta.gcode_line > 0) {
+          this.mCNcCardEl.style.display = 'flex';
+          this.mCNcCardEl.disabled = false;
+          this.mCNcLblEl.textContent = `Executing NC Block · Line ${ncMeta.gcode_line}`;
+          this.mCNcCodeEl.textContent = ncMeta.blockText || `L${ncMeta.gcode_line}`;
+          this.mCNcJumpEl.style.display = '';
+        } else if (seg.source_line > 0) {
+          this.mCNcCardEl.style.display = 'flex';
+          this.mCNcCardEl.disabled = true;
+          this.mCNcLblEl.textContent = `ClearNC Source · Line ${seg.source_line}`;
+          this.mCNcCodeEl.textContent = 'Switch to G-Code or Compare in Layers for NC block trace';
+          this.mCNcJumpEl.style.display = 'none';
+        } else {
+          this.mCNcCardEl.style.display = 'none';
+        }
+      }
+
+      // Active CNC Modals & DTG
+      const r = this._computeControllerReadout(setup, seg, pos);
+      if (this.mCModalsSecEl && this.mCModalsChipsEl && this.mCDtgEl) {
+        if (r) {
+          this.mCModalsSecEl.hidden = false;
+          const chips = [];
+          if (r.workOffset) chips.push(`<span class="viz-mc-chip is-blue">${esc(r.workOffset)}</span>`);
+          if (!isLathe) chips.push('<span class="viz-mc-chip">G17</span>');
+          chips.push('<span class="viz-mc-chip">G90</span>');
+          if (r.activeGCode) {
+            const gCls = r.activeGCode === 'G00' ? ' is-amber' : ' is-blue';
+            chips.push(`<span class="viz-mc-chip${gCls}">${esc(r.activeGCode)}</span>`);
+          }
+          if (r.g43H) chips.push(`<span class="viz-mc-chip">${esc(r.g43H)}</span>`);
+          if (r.retractMode) chips.push(`<span class="viz-mc-chip">${esc(r.retractMode)}</span>`);
+          if (r.toolCode) chips.push(`<span class="viz-mc-chip">${esc(r.toolCode)}</span>`);
+          if (r.spindleRpm != null) chips.push(`<span class="viz-mc-chip is-green">M03 S${Math.round(r.spindleRpm)}</span>`);
+          if (r.feedMmMin != null) {
+            const fStr = r.feedUnit === 'mm/rev' ? r.feedMmMin.toFixed(2) : String(Math.round(r.feedMmMin));
+            chips.push(`<span class="viz-mc-chip is-green">F${esc(fStr)}</span>`);
+          }
+          this.mCModalsChipsEl.innerHTML = chips.join('');
+
+          const fmtD = (v) => {
+            const n = Math.abs(v) < 0.0005 ? 0 : v;
+            return `${n >= 0 ? '+' : ''}${n.toFixed(2)}`;
+          };
+          this.mCDtgEl.style.display = 'flex';
+          this.mCDtgEl.innerHTML = r.mode === 'lathe'
+            ? `<span>DTG (mm)</span><span>&Delta;&Oslash; ${fmtD(r.dtg.dia)} &middot; &Delta;Z ${fmtD(r.dtg.z)}</span>`
+            : `<span>DTG (mm)</span><span>&Delta;X ${fmtD(r.dtg.x)} &middot; &Delta;Y ${fmtD(r.dtg.y)} &middot; &Delta;Z ${fmtD(r.dtg.z)}</span>`;
+        } else {
+          this.mCModalsSecEl.hidden = true;
+        }
+      }
+    }
+
+    // Setup Datum Handoff / Referencing Card
+    if (this.mCHandoffSecEl && this.mCHandoffEl) {
+      const ref = setup?.referencing || null;
+      const handoff = setup?.mill?.handoff || null;
+      if (ref && Array.isArray(ref.axes) && ref.axes.length > 0) {
+        this.mCHandoffSecEl.hidden = false;
+        const wo = ref.work_offset || setup?.mill?.work_offset || 'G54';
+        const modeLbl = this._refPickupLabel(ref.pickup_mode || 'setup_datum');
+        const resetBtn = this._focusedRefAxis
+          ? `<button type="button" class="viz-mc-mini-btn" data-mc-ref-reset="1">Show All Axes</button>`
+          : '';
+        const rows = ref.axes.map((ax) => {
+          const axKey = String(ax.axis || '').toLowerCase();
+          const meta = this._refAxisMeta(axKey);
+          const focused = this._focusedRefAxis === axKey ? ' is-focused' : '';
+          return `<button type="button" class="viz-mc-ref-btn${focused}" data-mc-ref-axis="${esc(axKey)}">` +
+            `<span><strong style="color:${meta.color}">${esc(meta.short)}</strong> &middot; ${esc(ax.chip || ax.label || meta.short)}</span>` +
+            `<span style="color:var(--text-muted);font-size:10px;">${focused ? 'Focused' : 'Focus'}</span>` +
+            `</button>`;
+        }).join('');
+        this.mCHandoffEl.innerHTML =
+          `<div class="viz-mc-info-head"><span>${esc(wo)} &middot; ${esc(modeLbl)}</span>${resetBtn}</div>` +
+          `<div class="viz-mc-ref-axes">${rows}</div>`;
+      } else if (handoff) {
+        this.mCHandoffSecEl.hidden = false;
+        const wo = handoff.work_offset || 'G55';
+        const note = handoff.flip_note || handoff.manual_note || handoff.manual_method || 'Confirm work offset before cutting.';
+        this.mCHandoffEl.innerHTML =
+          `<div class="viz-mc-info-head"><span>${esc(wo)} &middot; ${esc(handoff.mode || 'Manual Pickup')}</span></div>` +
+          `<div>${esc(note)}</div>`;
+      } else {
+        this.mCHandoffSecEl.hidden = true;
+      }
+    }
+
+    // Compare Deviation & STEP Match Breakdown
+    if (this.mCCompareSecEl && this.mCCompareEl) {
+      const isCompare = this.simSource === 'compare' && Boolean(this.gcodeSimulation) && Boolean(setup);
+      const d = this.stepDeviation?.available ? this.stepDeviation : null;
+      if (!isCompare && !d) {
+        this.mCCompareSecEl.hidden = true;
+      } else {
+        this.mCCompareSecEl.hidden = false;
+        const parts = [];
+        if (isCompare) {
+          const sc = this._getSetupCompare(setup);
+          const gc = this.gcodeCompare;
+          const maxDev = Number(sc?.max_deviation_mm ?? gc?.max_deviation_mm ?? this.gcodeVerification?.max_deviation_mm ?? 0);
+          const divs = this._getSetupDivergences(setup);
+          const hm = this._getCompareHeatmapData(setup);
+          const status = divs.length > 0 ? `${divs.length} divergence${divs.length === 1 ? '' : 's'}` : 'MATCH';
+          parts.push(
+            `<div class="viz-mc-info-head">` +
+              `<span>Plan vs G-Code: ${maxDev.toFixed(2)} mm &middot; ${esc(status)}</span>` +
+              `<span style="display:flex;gap:5px;">` +
+                (hm ? `<button type="button" class="viz-mc-mini-btn${this.showCompareHeatmap ? ' active' : ''}" data-mc-act="heatmap">Heatmap</button>` : '') +
+                (divs.length > 0 ? `<button type="button" class="viz-mc-mini-btn" data-mc-act="next-div">Jump &rarr;</button>` : '') +
+              `</span>` +
+            `</div>` +
+            (hm ? `<div>${hm.inTolPct.toFixed(1)}% In-Tol &middot; ${hm.excessPct.toFixed(1)}% Excess &middot; ${hm.overcutPct.toFixed(1)}% Overcut</div>` : '')
+          );
+        }
+        if (d) {
+          parts.push(
+            `<div class="viz-mc-info-head">` +
+              `<span>STEP Match: ${d.matchPct.toFixed(1)}%</span>` +
+              `<span style="display:flex;gap:5px;">` +
+                `<button type="button" class="viz-mc-mini-btn${this.showTargetCad ? ' active' : ''}" data-mc-act="step-overlay">Overlay</button>` +
+                `<button type="button" class="viz-mc-mini-btn${this.showStepDiff ? ' active' : ''}" data-mc-act="step-diff">Diff</button>` +
+              `</span>` +
+            `</div>` +
+            `<div>Matched: <strong>${d.matchPct.toFixed(1)}%</strong> &middot; Uncut: <strong>${d.uncutPct.toFixed(1)}%</strong> &middot; Overcut: <strong>${d.overcutPct.toFixed(1)}%</strong></div>`
+          );
+        }
+        this.mCCompareEl.innerHTML = parts.join('');
+      }
+    }
   }
 
   resetView() {
@@ -3797,11 +5448,16 @@ export class ClearNCVisualizer {
 
   setTheme(theme) {
     this.theme = theme === 'light' ? 'light' : 'dark';
+    if (this.rootEl) {
+      this.rootEl.setAttribute('data-viz-theme', this.theme);
+    }
     this._glMeshKey = '';
     this._glFixtureKey = '';
     this._glBaseKey = '';
     this._glToolKey = '';
     this._syncProfilesChrome();
+    this._syncMobileLegendBar();
+    if (this._mobileActiveSheet === 'sheetA') this._syncMobileSheetA();
     this.render();
   }
 
@@ -3913,6 +5569,8 @@ export class ClearNCVisualizer {
       }
     }
     this.hudLegendEl.style.display = visibleCount > 0 ? 'flex' : 'none';
+    this._syncMobileLegendBar();
+    if (this._mobileActiveSheet === 'sheetA') this._syncMobileSheetA();
   }
 
   _renderStepMatchHud() {
@@ -4338,6 +5996,7 @@ export class ClearNCVisualizer {
 
   setCameraPreset(preset, { silent = false } = {}) {
     this._camAnim = null;
+    this._activeCamPreset = preset || 'iso';
     const is2DLathe = this.simulation?.flavor === 'lathe' && this.latheView !== '3d';
     const isIntegrex = this._activeSetup()?.mill5?.kinematics === 'integrex_mill_turn_bc';
     if (is2DLathe) {
@@ -4425,6 +6084,7 @@ export class ClearNCVisualizer {
     }
 
     this.showDatums = true;
+    if (this._mobileMode) this._mobileShowDatumLabels = true;
     this.datumsToggleBtnEl?.classList.add('active');
     this._focusedRefAxis = axObj ? axObj.axis : null;
 
@@ -5318,7 +6978,12 @@ export class ClearNCVisualizer {
     if (this.mMeasureBtnEl) {
       this.mMeasureBtnEl.classList.toggle('active', Boolean(this.showMeasure));
     }
+    if (this.mMeasurePillEl) {
+      this.mMeasurePillEl.classList.toggle('active-state', Boolean(this.showMeasure));
+      this.mMeasurePillEl.setAttribute('aria-pressed', String(Boolean(this.showMeasure)));
+    }
     this._syncMobileLayersBadge();
+    this._syncMobileEngineChip();
     if (this.mExtraModalsBtnEl) {
       const showModalsOpt = hasGcodeSim && (isGcodeOnly || isCompare);
       this.mExtraModalsBtnEl.style.display = showModalsOpt ? '' : 'none';
@@ -5450,6 +7115,9 @@ export class ClearNCVisualizer {
 
     this._renderCompareBadge(setup);
     this._syncCheckpointPanel();
+    this._syncMobileLegendBar();
+    if (this._mobileActiveSheet === 'sheetA') this._syncMobileSheetA();
+    if (this._mobileActiveSheet === 'sheetC') this._syncMobileSheetC();
   }
 
   setCncModalsOpen(open) {
@@ -6342,9 +8010,14 @@ export class ClearNCVisualizer {
   }
 
   _updateHud(setup, seg, pos, total, extra5x = null, latheTs = null) {
-    this.moveCounterEl.textContent = `${Math.floor(this.playPos)} / ${total}`;
+    this._lastHudState = { setup, seg, pos, total, extra5x, latheTs };
+    this.moveCounterEl.textContent = this._mobileMode
+      ? `${Math.floor(this.playPos)}/${total}`
+      : `${Math.floor(this.playPos)} / ${total}`;
     this.scrubberEl.value = String(Math.floor(this.playPos));
     this._syncReferencingCardState();
+    this._syncMobileStepPill(setup, seg);
+    this._syncMobileEngineChip();
 
     const hideTailstockHud = () => {
       if (this.hudTailstockEl) {
@@ -6364,6 +8037,7 @@ export class ClearNCVisualizer {
         this.hudRotaryEl.innerHTML = '';
       }
       hideTailstockHud();
+      if (this._mobileActiveSheet === 'sheetC') this._syncMobileSheetC();
       return;
     }
 
@@ -6385,6 +8059,7 @@ export class ClearNCVisualizer {
       } else {
         hideTailstockHud();
       }
+      if (this._mobileActiveSheet === 'sheetC') this._syncMobileSheetC();
       return;
     }
 
@@ -6465,6 +8140,9 @@ export class ClearNCVisualizer {
       this.hudCoordsEl.textContent = `X ${pos[0].toFixed(2)}   Y ${pos[1].toFixed(2)}   Z ${pos[2].toFixed(2)} mm`;
       if (this.hudRotaryEl) this.hudRotaryEl.style.display = 'none';
       hideTailstockHud();
+    }
+    if (this._mobileActiveSheet === 'sheetC') {
+      this._syncMobileSheetC();
     }
   }
 
@@ -7254,7 +8932,8 @@ export class ClearNCVisualizer {
     const toY = (r) => originY - r * scale;
 
     // 1. Centerline & Z0 datum
-    const hasLatheRef = Boolean(this.showDatums && setup?.referencing?.axes?.length);
+    const showDatumLabels = this._effectiveShowDatums();
+    const hasLatheRef = Boolean(showDatumLabels && setup?.referencing?.axes?.length);
     ctx.save();
     ctx.strokeStyle = isDark ? 'rgba(148, 163, 184, 0.35)' : 'rgba(71, 85, 105, 0.35)';
     ctx.setLineDash([8, 4, 2, 4]);
@@ -7265,7 +8944,7 @@ export class ClearNCVisualizer {
     ctx.stroke();
     ctx.setLineDash([]);
 
-    if (this.showDatums && !hasLatheRef) {
+    if (showDatumLabels && !hasLatheRef) {
       ctx.strokeStyle = isDark ? 'rgba(56, 189, 248, 0.38)' : 'rgba(2, 132, 199, 0.38)';
       ctx.beginPath();
       ctx.moveTo(toX(0), 50);
@@ -8356,7 +10035,7 @@ export class ClearNCVisualizer {
 
     // 3D Lathe Toolpath overlay in the cutaway plane (y = 0, z = +r -> upper cutaway edge!)
     const drawLimit = Math.min(total, Math.ceil(this.playPos));
-    const lathe3DRefFocusDim = Boolean(this._focusedRefAxis && this.showDatums && setup?.referencing?.axes?.length);
+    const lathe3DRefFocusDim = Boolean(this._focusedRefAxis && this._effectiveShowDatums() && setup?.referencing?.axes?.length);
     const isCompare = this.simSource === 'compare' && Boolean(this.gcodeSimulation);
     ctx.save();
     if (isCompare) {
@@ -8432,7 +10111,7 @@ export class ClearNCVisualizer {
     }
 
     // Pulsing red 3D crash markers
-    if (this.showDatums && setup?.referencing?.axes?.length) {
+    if (this._effectiveShowDatums() && setup?.referencing?.axes?.length) {
       this._drawLathe3DReferencingOverlays(ctx, project, setup, L, isDark);
     }
 
@@ -8475,8 +10154,11 @@ export class ClearNCVisualizer {
     this._drawLathe3DDiagnosticOverlays(ctx, W, H, project, setup, isDark);
 
     // Mini XYZ triad (showing spindle Z axis along horizontal X)
-    const triadY = (this.showProfiles && setup?.profiles?.length > 0) ? H - 104 : H - 62;
-    this._drawAxesTriad(ctx, 42, triadY, cosY, sinY, cosP, sinP);
+    const triadX = this._mobileMode ? 32 : 42;
+    const triadY = this._mobileMode
+      ? (this._mobilePinLegend ? H - 102 : H - 40)
+      : ((this.showProfiles && setup?.profiles?.length > 0) ? H - 104 : H - 62);
+    this._drawAxesTriad(ctx, triadX, triadY, cosY, sinY, cosP, sinP, false, this._mobileMode ? this._activeWorkOffsetLabel(setup) : '');
 
     // Interactive Measure Tool overlay
     this._measure?.drawOverlay(ctx, {
@@ -8968,7 +10650,7 @@ export class ClearNCVisualizer {
     // 3. 3D 5-Axis Toolpaths (rotates rigidly with workpiece in Machine View!; dual Plan + G-Code in Compare mode)
     const drawLimit = Math.min(total, Math.ceil(this.playPos));
     const isCompare = this.simSource === 'compare' && Boolean(this.gcodeSimulation);
-    const refFocusDim5 = Boolean(this._focusedRefAxis && this.showDatums && setup?.referencing?.axes?.length);
+    const refFocusDim5 = Boolean(this._focusedRefAxis && this._effectiveShowDatums() && setup?.referencing?.axes?.length);
     ctx.save();
     if (isCompare) {
       const planSetup = this._getPlanSetupForActive();
@@ -9052,7 +10734,7 @@ export class ClearNCVisualizer {
     ctx.restore();
 
     // 4. Workpiece G54 Origin & Active Tilted 3+2 Work Plane Overlay (rotates with workpiece!)
-    if (this.showDatums) {
+    if (this._effectiveShowDatums()) {
       const wpRect = this._drawMill5WorkPlaneOverlay(ctx, projectPart, M5, activeWpName, isDark);
       if (setup?.referencing?.axes?.length) {
         this._drawMillReferencingOverlays(ctx, projectPart, M5, setup.referencing, fullCount, isDark, wpRect ? [wpRect] : []);
@@ -9114,8 +10796,11 @@ export class ClearNCVisualizer {
     this._drawMill3DDiagnosticOverlays(ctx, W, H, projectPart, setup, isDark);
 
     // 7. Mini XYZ Triad (horizontal Z left-to-right & vertical X up for INTEGREX!)
-    const triadY = (this.showProfiles && setup?.profiles?.length > 0) ? H - 104 : H - 62;
-    this._drawAxesTriad(ctx, 42, triadY, cosY, sinY, cosP, sinP, isIntegrex);
+    const triadX5 = this._mobileMode ? 32 : 42;
+    const triadY = this._mobileMode
+      ? (this._mobilePinLegend ? H - 102 : H - 40)
+      : ((this.showProfiles && setup?.profiles?.length > 0) ? H - 104 : H - 62);
+    this._drawAxesTriad(ctx, triadX5, triadY, cosY, sinY, cosP, sinP, isIntegrex, this._mobileMode ? this._activeWorkOffsetLabel(setup) : '');
 
     // 8. Interactive Measure Tool overlay (respects active Machine View vs Part View rotation!)
     let m5CadMeshObj = null;
@@ -9569,7 +11254,7 @@ export class ClearNCVisualizer {
     // toolpaths once the active fixture has moved past the swap so current-stage paths
     // clearly stand out around the active clamps.
     const drawLimit = Math.min(total, Math.ceil(this.playPos));
-    const millRefFocusDim = Boolean(this._focusedRefAxis && this.showDatums && setup?.referencing?.axes?.length);
+    const millRefFocusDim = Boolean(this._focusedRefAxis && this._effectiveShowDatums() && setup?.referencing?.axes?.length);
     const isCompare = this.simSource === 'compare' && Boolean(this.gcodeSimulation);
     let activeStageStartSeg = 0;
     const stageScanLimit = Math.min(total, fxCount + 1);
@@ -9732,8 +11417,11 @@ export class ClearNCVisualizer {
     this._drawMill3DDiagnosticOverlays(ctx, W, H, project, setup, isDark);
 
     // 8. Mini XYZ Triad
-    const triadY = (this.showProfiles && setup?.profiles?.length > 0) ? H - 104 : H - 62;
-    this._drawAxesTriad(ctx, 42, triadY, cosY, sinY, cosP, sinP);
+    const triadX3 = this._mobileMode ? 32 : 42;
+    const triadY = this._mobileMode
+      ? (this._mobilePinLegend ? H - 102 : H - 40)
+      : ((this.showProfiles && setup?.profiles?.length > 0) ? H - 104 : H - 62);
+    this._drawAxesTriad(ctx, triadX3, triadY, cosY, sinY, cosP, sinP, false, this._mobileMode ? this._activeWorkOffsetLabel(setup) : '');
 
     // 9. Interactive Measure Tool overlay
     let volMeshObj = null;
@@ -9778,7 +11466,8 @@ export class ClearNCVisualizer {
   }
 
   _drawMillDatumOverlays(ctx, project, M, fxCount, isDark, setup = null, fullCount = fxCount) {
-    if (!this.showDatums) return;
+    const showVerbose = this._effectiveShowDatums();
+    if (!this._mobileMode && !showVerbose) return;
 
     const ref = setup?.referencing || null;
     const hasRefPlan = Boolean(ref && Array.isArray(ref.axes) && ref.axes.length > 0);
@@ -9792,7 +11481,7 @@ export class ClearNCVisualizer {
       const py = project(0, 7, 0);
       const pz = project(0, 0, 7);
       ctx.save();
-      if (this._focusedRefAxis && hasRefPlan) {
+      if (this._focusedRefAxis && hasRefPlan && showVerbose) {
         ctx.globalAlpha = 0.72;
       }
       ctx.lineWidth = 1.7;
@@ -9812,6 +11501,11 @@ export class ClearNCVisualizer {
       ctx.stroke();
       ctx.restore();
 
+      // Mobile default: keep crisp 3D origin crosshair only; hide verbose multi-datum callout pills until Datum Labels toggled ON in Sheet A
+      if (this._mobileMode && !showVerbose) {
+        return;
+      }
+
       // When structured 4-axis referencing overlays are active, hand the origin pill off to
       // _drawMillReferencingOverlays' unified 2D de-overlap pass (preferring down-right of (0,0,0))
       // so it never collides with X0/Y0 span labels OR nearby touch pins (e.g. tight center bores).
@@ -9829,6 +11523,9 @@ export class ClearNCVisualizer {
 
       this._drawDatumPill(ctx, p0[0], p0[1], `${wo} (0,0,0)`, isDark ? '#38bdf8' : '#0284c7', isDark);
     }
+
+    // Mobile default: stop before verbose referencing / datum callout markers when Datum Labels are OFF
+    if (this._mobileMode && !showVerbose) return;
 
     // 2. Structured 4-Axis Setup Referencing Overlays (when sim.referencing is present)
     if (hasRefPlan) {
@@ -11382,7 +13079,7 @@ export class ClearNCVisualizer {
     ctx.restore();
   }
 
-  _drawAxesTriad(ctx, ox, oy, cosY, sinY, cosP, sinP, isIntegrex = false) {
+  _drawAxesTriad(ctx, ox, oy, cosY, sinY, cosP, sinP, isIntegrex = false, workOffsetLabel = '') {
     const len = 22;
     const axes = isIntegrex
       ? [
@@ -11412,6 +13109,11 @@ export class ClearNCVisualizer {
       ctx.stroke();
       ctx.fillStyle = a.color;
       ctx.fillText(a.label, ex + 2, ey + 3);
+    }
+    if (workOffsetLabel) {
+      ctx.font = '700 9.5px monospace';
+      ctx.fillStyle = this.theme === 'light' ? '#475569' : '#94a3b8';
+      ctx.fillText(String(workOffsetLabel), ox - 10, oy + 20);
     }
     ctx.restore();
   }
@@ -11920,6 +13622,7 @@ export class ClearNCVisualizer {
         if (prof) this.onProfileClick(prof);
       });
     });
+    if (this._mobileActiveSheet === 'sheetA') this._syncMobileSheetA();
   }
 
   _syncProfileChipHover() {
