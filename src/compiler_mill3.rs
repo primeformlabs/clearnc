@@ -163,6 +163,22 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
         // ops (`stages: ["1A"]` / `skip_stages`) never suppress another stage's roughing (Issue #45 Bug #1).
         let mut outer_profile_cleared: HashMap<(String, Option<usize>), Vec<(f64, f64, f64)>> =
             HashMap::new();
+        // Issue #45 #4: Track stage-clipped `pocket`/`rest_pocket` XY cutting centerlines
+        // per `(contour_name, transform_sig, stage_idx)` so subsequent split `profile_inside`
+        // finish passes never overrun the preceding stage's roughed pocket boundary and always
+        // plunge in open air inside the roughed interior.
+        let mut stage_pocket_cleared_segs: HashMap<(String, [i64; 7], usize), Vec<StagePocketClearedZone>> =
+            HashMap::new();
+        // PR #51 H1: Track actually-finished arc-length coverage bins per split `profile_inside`
+        // ring `(contour_name, transform_sig, leave_w_um, z_top_um, z_bot_um, ring_idx)` after
+        // pocket-clearance clipping & arc lead-in/out trimming so Stage k+1 inherits any shortened
+        // seam wall and guarantees 100% continuous wall coverage with zero unmachined ridge.
+        let mut split_inside_wall_covered: HashMap<(String, [i64; 7], i64, i64, i64, usize), Vec<bool>> =
+            HashMap::new();
+        // Issue #46 #3: Track consecutive compatible split `profile_outside` ops (same tool,
+        // contour, stage, coolant, transform) so their clusters reorder into region-first order
+        // (finish Left/Rear rough + finish completely before making one jump to Right/Front).
+        let mut cross_op_profile_run: Option<CrossOpProfileRun> = None;
         // Pre-drilled pilot holes in this setup: (x, y, dia, z_top, full_dia_z_bottom)
         let mut drilled_pilots: Vec<(f64, f64, f64, f64, f64)> = Vec::new();
         // Per-setup exact 2D remaining-stock tracker for stock-aware rest machining
@@ -516,6 +532,42 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                     transform_label: op.transform.label.clone(),
                     ..Default::default()
                 };
+
+                // Issue #46 #3: Flush any pending cross-op split `profile_outside` run as soon as
+                // a non-matching op arrives (tool change, clamp_swap, pause, different contour/stage/coolant),
+                // and disable cross-op reordering whenever explicit strict ordering is requested
+                // (`tool_order: strict`, `step (order: strict)`, or `order: strict`).
+                let is_order_strict = crate::hole_opt::is_hole_order_strict(prog, setup, step, op);
+                let op_cross_profile_key: Option<(String, String, usize, Option<String>, [i64; 7])> =
+                    if !is_order_strict
+                        && op.kind == "profile_outside"
+                        && op.fields.get("_ms_stage_mode").and_then(EvalVal::as_str) == Some("split")
+                        && !crate::inprocess_probe::has_inline_probe(op)
+                    {
+                        if let (Some(tn), Some(cn), Some(si)) = (
+                            op.fields.get("tool").and_then(EvalVal::as_str),
+                            op.fields.get("contour").and_then(EvalVal::as_str),
+                            op.fields
+                                .get("_ms_stage_index")
+                                .and_then(EvalVal::as_qty)
+                                .map(|q| q.value.round() as usize),
+                        ) {
+                            let cool = op.fields.get("coolant").and_then(EvalVal::as_str).map(str::to_string);
+                            let xsig = crate::workholding_stages::contour_transform_sig(&op.transform);
+                            Some((tn.to_string(), cn.to_string(), si, cool, xsig))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                let continues_cross_op = cross_op_profile_run
+                    .as_ref()
+                    .is_some_and(|r| op_cross_profile_key.as_ref() == Some(&r.key));
+                if !continues_cross_op {
+                    flush_cross_op_profile_run(&mut cross_op_profile_run, &mut moves, &mut last_spindle_rpm);
+                }
+                let mut cur_op_split_profile_ranges: Vec<((f64, f64), usize, usize)> = Vec::new();
 
                 if op.kind == "clamp_swap" {
                     let reason = op
@@ -3374,6 +3426,7 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                     .filter_map(|ic| contour_to_cad_json(ic, &op.transform))
                                     .collect();
 
+                                let pocket_ms_start = moves.len();
                                 if try_compile_multistage_split_pocket(
                                     prog,
                                     setup,
@@ -3408,7 +3461,36 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                     &base,
                                     &mut moves,
                                 ) {
-                                    // Handled by multi-stage clamp-aware pocket/slot splitter.
+                                    // Issue #45 #4: Record stage-cleared pocket cutting centerlines so
+                                    // subsequent split `profile_inside` never overruns this stage's pocket.
+                                    if let (Some(cn), Some(si)) = (
+                                        op.fields
+                                            .get("boundary")
+                                            .or_else(|| op.fields.get("contour"))
+                                            .and_then(EvalVal::as_str),
+                                        op.fields
+                                            .get("_ms_stage_index")
+                                            .and_then(EvalVal::as_qty)
+                                            .map(|q| q.value.round() as usize),
+                                    ) {
+                                        if let Some((segs, lin_segs, min_cut_z)) =
+                                            extract_xy_cutting_segs(&moves[pocket_ms_start..], z_top)
+                                        {
+                                            if let Some(zone) = StagePocketClearedZone::from_segs(
+                                                tr,
+                                                leave_w,
+                                                min_cut_z,
+                                                segs,
+                                                lin_segs,
+                                            ) {
+                                                let xsig = crate::workholding_stages::contour_transform_sig(&op.transform);
+                                                stage_pocket_cleared_segs
+                                                    .entry((cn.to_string(), xsig, si))
+                                                    .or_default()
+                                                    .push(zone);
+                                            }
+                                        }
+                                    }
                                 } else if op.kind == "pocket"
                                     && crate::adaptive_mill::try_compile_adaptive_or_open_pocket(
                                         prog,
@@ -5773,13 +5855,40 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                             .get("_ms_emit_cad")
                             .and_then(EvalVal::as_bool)
                             .unwrap_or(true);
+                        // Issue #45 #4: Preserve full closed interior contour polygon BEFORE stage
+                        // splitting so open split `profile_inside` segments still know their real
+                        // 2D interior width/centerline for open-air interior plunge & arc lead-in.
+                        let full_inside_outline: Option<Vec<(f64, f64)>> = if inside {
+                            passes.first().map(|(r, _)| r.outline())
+                        } else {
+                            None
+                        };
+                        let mut stage_pocket_zones_here: Vec<StagePocketClearedZone> = Vec::new();
                         let mut split_stage_ctx: Option<(crate::workholding_stages::WorkholdingStage, f64)> = None;
+                        let mut split_blend_overlap_mm: f64 = 0.0;
+                        let mut split_inside_pass_metas: Vec<Option<SplitInsidePassMeta>> = Vec::new();
                         let mut split_profile_clusters: Option<Vec<Vec<(ContourPath2D, bool)>>> = None;
                         if op.fields.get("_ms_stage_mode").and_then(EvalVal::as_str) == Some("split") {
                             if let (Some(s_idx), Some(cfg)) = (
                                 op.fields.get("_ms_stage_index").and_then(EvalVal::as_qty).map(|q| q.value.round() as usize),
                                 crate::workholding_stages::extract_stage_config_for_setup(setup),
                             ) {
+                                split_blend_overlap_mm = cfg.blend_overlap_mm;
+                                let is_controller_mode = prof_comp_mode == MillCompMode::Controller;
+                                if inside && op.kind == "profile_inside" {
+                                    if let Some(cn) = contour_name {
+                                        let xsig = crate::workholding_stages::contour_transform_sig(&op.transform);
+                                        for st_prev in 0..=s_idx {
+                                            if let Some(zs) = stage_pocket_cleared_segs.get(&(cn.to_string(), xsig, st_prev)) {
+                                                // H3: Only pockets that actually cut down to at least `z_bot`
+                                                // may certify interior open-air plunge & wall backing!
+                                                stage_pocket_zones_here.extend(
+                                                    zs.iter().filter(|z| z.covers_z(z_bot)).cloned(),
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
                                 let min_stage = op
                                     .fields
                                     .get("_ms_min_stage")
@@ -5812,7 +5921,61 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                     0.0
                                 };
                                 let mut clipped = Vec::new();
-                                for (ring, is_fin) in passes.into_iter() {
+                                let req_lead_arc_r = if matches!(op.kind.as_str(), "profile_outside" | "profile_inside") {
+                                    parse_lead_arc_rad(op.fields.get("lead_in"))
+                                } else {
+                                    None
+                                };
+                                for (ring_idx, (ring, is_fin)) in passes.into_iter().enumerate() {
+                                    if inside && op.kind == "profile_inside" {
+                                        // H1 + H2 + H3: Plan split `profile_inside` bins directly against:
+                                        // (a) Stage `0..s_idx` ACTUAL finished wall coverage (post pocket-clip &
+                                        //     post arc-trimming!),
+                                        // (b) Stage `s_idx` clamp clearance (accounting for Controller nominal wall
+                                        //     offset `+ tr` along inward normal!) + top-face readiness, and
+                                        // (c) Cumulative Stage `0..=s_idx` depth-certified pocket wall backing.
+                                        // Any wall shortened in Stage 1A is automatically inherited by Stage 1B
+                                        // plus `blend_overlap_mm`, guaranteeing 100% continuous wall coverage!
+                                        let cn_key = contour_name.unwrap_or("").to_string();
+                                        let xsig = crate::workholding_stages::contour_transform_sig(&op.transform);
+                                        let cov_key = (
+                                            cn_key,
+                                            xsig,
+                                            (leave_w * 1000.0).round() as i64,
+                                            (z_top * 1000.0).round() as i64,
+                                            (z_bot * 1000.0).round() as i64,
+                                            ring_idx,
+                                        );
+                                        let planned = plan_split_profile_inside_for_stage(
+                                            &cfg,
+                                            s_idx,
+                                            min_stage,
+                                            &ring,
+                                            tool,
+                                            tr,
+                                            crc_code,
+                                            is_controller_mode,
+                                            z_top,
+                                            z_bot,
+                                            &face_plans,
+                                            &stage_pocket_zones_here,
+                                            split_inside_wall_covered.get(&cov_key).map(Vec::as_slice),
+                                            req_lead_arc_r,
+                                            &cov_key,
+                                        );
+                                        for (sub_p_clipped, is_full_closed, meta) in planned {
+                                            // H3: Guard `open_crc_ok` cleanly for split `profile_inside`
+                                            // (only finish passes `leave_w <= 0.05` or Controller mode use CRC/arc;
+                                            // interior plunge & full clamp-segment checks run inside
+                                            // `emit_crc_contour_pass_with_outline`).
+                                            let open_crc_ok = !is_full_closed
+                                                && is_fin
+                                                && (leave_w <= 0.05 || is_controller_mode);
+                                            clipped.push((sub_p_clipped, is_fin && (is_full_closed || open_crc_ok)));
+                                            split_inside_pass_metas.push(Some(meta));
+                                        }
+                                        continue;
+                                    }
                                     let prefer_whole = is_fin && (op.kind == "edge_break" || leave_w <= 1e-6);
                                     let cplan = crate::workholding_stages::plan_contour_stages_with_milled(
                                         &cfg,
@@ -5828,14 +5991,13 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                     );
                                     if let Some(spaths) = cplan.stage_paths.get(s_idx) {
                                         let wants_crc_or_arc = prof_comp_mode != MillCompMode::Cam
-                                            || parse_lead_arc_rad(op.fields.get("lead_in")).is_some();
+                                            || req_lead_arc_r.is_some();
                                         let stg_opt = cfg.stages.get(s_idx);
-                                        for (sub_p, is_full_closed) in spaths {
-                                            // Issue #46 Item #9: Honor G41/G42 wear comp & arc lead-in/out on split
-                                            // finish passes too (whenever open-segment lead-in/out clears stage clamps!).
+                                        for (sub_p_raw, is_full_closed) in spaths {
+                                            let sub_p = sub_p_raw;
                                             let open_crc_ok = if !*is_full_closed && is_fin && wants_crc_or_arc && leave_w <= 0.05 {
                                                 if let Some(stg) = stg_opt {
-                                                    let lead_chk = parse_lead_arc_rad(op.fields.get("lead_in"))
+                                                    let lead_chk = req_lead_arc_r
                                                         .unwrap_or(2.0)
                                                         .max(2.0);
                                                     let start_ok = path_start_tangent(sub_p).is_some_and(|t| {
@@ -5861,7 +6023,7 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                             } else {
                                                 false
                                             };
-                                            clipped.push((sub_p.clone(), is_fin && (*is_full_closed || open_crc_ok)));
+                                            clipped.push((sub_p_raw.clone(), is_fin && (*is_full_closed || open_crc_ok)));
                                         }
                                     }
                                 }
@@ -6190,6 +6352,7 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                 };
 
                                 for (c_idx, cluster_passes) in clusters.iter().enumerate() {
+                                    let cluster_move_start = moves.len();
                                     let is_last_cluster = c_idx + 1 == clusters.len();
                                     let mut cur_xy: Option<(f64, f64)> = None;
                                     let mut cur_z_pos: Option<f64> = None;
@@ -6581,10 +6744,40 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                     }
                                     // Retract once to `retract_z` after completing this entire side/cluster
                                     moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
+                                    let cluster_move_end = moves.len();
+                                    if cluster_move_end > cluster_move_start {
+                                        let centroid = cluster_passes_centroid(cluster_passes);
+                                        cur_op_split_profile_ranges.push((centroid, cluster_move_start, cluster_move_end));
+                                    }
                                 }
                             } else {
                                 let force_eq_z_prof = op.fields.get("equal_z_steps").and_then(EvalVal::as_bool).unwrap_or(false);
                                 let prof_z_levels = compute_balanced_z_levels(z_top, z_bot, step_down, force_eq_z_prof);
+                                let has_depth_certified_pocket = !stage_pocket_zones_here.is_empty();
+                                let use_inside_safe_lead = inside
+                                    && op.kind == "profile_inside"
+                                    && split_stage_ctx.is_some()
+                                    && has_depth_certified_pocket;
+                                let has_split_lead_guards = inside
+                                    && op.kind == "profile_inside"
+                                    && split_stage_ctx.is_some();
+                                let inside_lead_ok = |pt: (f64, f64)| -> bool {
+                                    let clamp_ok = split_stage_ctx.as_ref().map_or(true, |(st, clr)| {
+                                        crate::workholding_stages::point_clear_of_stage(
+                                            pt.0, pt.1, st, tool, z_bot, *clr,
+                                        )
+                                    });
+                                    let pocket_ok = !has_depth_certified_pocket
+                                        || stage_pocket_zones_here.iter().any(|z| z.covers_interior_pt(pt, tr));
+                                    clamp_ok && pocket_ok
+                                };
+                                let inside_lead_seg_ok = |a: (f64, f64), b: (f64, f64)| -> bool {
+                                    split_stage_ctx.as_ref().map_or(true, |(st, clr)| {
+                                        crate::workholding_stages::segment_clear_of_stage(
+                                            a.0, a.1, b.0, b.1, st, tool, z_bot, *clr,
+                                        )
+                                    })
+                                };
                                 let mut z_cur = z_top;
                                 for (z_pass_idx, &z_next) in prof_z_levels.iter().enumerate() {
                                     for (p_idx, (path, is_finish_pass)) in passes.iter().enumerate() {
@@ -6594,8 +6787,8 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                             safe_link_z
                                         };
                                         moves.push(Move { kind: "rapid".into(), z: Some(hop_z), ..base.clone() });
-                                        if (prof_comp_mode != MillCompMode::Cam || lead_arc_r.is_some()) && *is_finish_pass {
-                                            emit_crc_contour_pass(
+                                        let (trim_s_mm, trim_e_mm) = if (prof_comp_mode != MillCompMode::Cam || lead_arc_r.is_some() || use_inside_safe_lead) && *is_finish_pass {
+                                            emit_crc_contour_pass_with_outline(
                                                 &mut moves,
                                                 path,
                                                 z_cur,
@@ -6612,8 +6805,20 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                                 inside,
                                                 tr,
                                                 false,
+                                                full_inside_outline.as_deref(),
+                                                if has_split_lead_guards {
+                                                    Some(&inside_lead_ok)
+                                                } else {
+                                                    None
+                                                },
+                                                if has_split_lead_guards {
+                                                    Some(&inside_lead_seg_ok)
+                                                } else {
+                                                    None
+                                                },
+                                                split_blend_overlap_mm,
                                                 &base,
-                                            );
+                                            )
                                         } else {
                                             let opt_path = if matches!(
                                                 op.kind.as_str(),
@@ -6657,6 +6862,17 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                                 },
                                                 &base,
                                             );
+                                            (0.0, 0.0)
+                                        };
+                                        if z_pass_idx == 0 {
+                                            if let Some(Some(meta)) = split_inside_pass_metas.get(p_idx) {
+                                                mark_split_inside_coverage(
+                                                    &mut split_inside_wall_covered,
+                                                    meta,
+                                                    trim_s_mm,
+                                                    trim_e_mm,
+                                                );
+                                            }
                                         }
                                     }
 
@@ -7248,8 +7464,42 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                         }
                     }
                 }
+
+                // Issue #46 #3: Register this op's split `profile_outside` clusters into the
+                // active cross-op region-first buffer so consecutive same-tool/contour/stage ops
+                // finish each side completely before jumping to the opposite side.
+                if let Some(key) = op_cross_profile_key {
+                    if !cur_op_split_profile_ranges.is_empty() {
+                        let entry = CrossOpProfileOpEntry {
+                            op_rpm: resolved_rpm,
+                            spindle_base: base.clone(),
+                            clusters: cur_op_split_profile_ranges,
+                        };
+                        if let Some(ref mut run) = cross_op_profile_run {
+                            if run.key == key {
+                                run.ops.push(entry);
+                            } else {
+                                flush_cross_op_profile_run(&mut cross_op_profile_run, &mut moves, &mut last_spindle_rpm);
+                                cross_op_profile_run = Some(CrossOpProfileRun {
+                                    key,
+                                    initial_rpm: resolved_rpm,
+                                    ops: vec![entry],
+                                });
+                            }
+                        } else {
+                            cross_op_profile_run = Some(CrossOpProfileRun {
+                                key,
+                                initial_rpm: resolved_rpm,
+                                ops: vec![entry],
+                            });
+                        }
+                    } else {
+                        flush_cross_op_profile_run(&mut cross_op_profile_run, &mut moves, &mut last_spindle_rpm);
+                    }
+                }
             }
         }
+        flush_cross_op_profile_run(&mut cross_op_profile_run, &mut moves, &mut last_spindle_rpm);
 
         if !moves.is_empty() {
             let tail = Move {
@@ -10108,6 +10358,49 @@ fn cluster_split_contour_passes(
             cluster_anchors.push((anchor, dir));
         }
     }
+    if clusters.len() >= 3 {
+        // Group fine sub-clusters (e.g. corner peels + U-shaped radial passes on the same end)
+        // by macroscopic side (Left -X vs Right +X, or Rear +Y vs Front -Y) while preserving
+        // exact relative outer-to-inner order within each side so all corners + roughing on one
+        // end finish before jumping once to the opposite end!
+        let centroids: Vec<(f64, f64)> = clusters
+            .iter()
+            .map(|cl| cluster_passes_centroid(cl))
+            .collect();
+        let (mut min_x, mut max_x, mut min_y, mut max_y) = (
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        );
+        for &(cx, cy) in &centroids {
+            min_x = min_x.min(cx);
+            max_x = max_x.max(cx);
+            min_y = min_y.min(cy);
+            max_y = max_y.max(cy);
+        }
+        let span_x = max_x - min_x;
+        let span_y = max_y - min_y;
+        let mid_x = 0.5 * (min_x + max_x);
+        let mid_y = 0.5 * (min_y + max_y);
+        let split_by_x = span_x > 40.0 && span_x >= span_y * 1.2;
+        let split_by_y = !split_by_x && span_y > 40.0 && span_y >= span_x * 1.2;
+        if split_by_x || split_by_y {
+            let first_sign = if split_by_x { centroids[0].0 >= mid_x } else { centroids[0].1 >= mid_y };
+            let mut side_a: Vec<Vec<(ContourPath2D, bool)>> = Vec::new();
+            let mut side_b: Vec<Vec<(ContourPath2D, bool)>> = Vec::new();
+            for (cl, (cx, cy)) in clusters.into_iter().zip(centroids.into_iter()) {
+                let s = if split_by_x { cx >= mid_x } else { cy >= mid_y };
+                if s == first_sign {
+                    side_a.push(cl);
+                } else {
+                    side_b.push(cl);
+                }
+            }
+            side_a.extend(side_b);
+            return side_a;
+        }
+    }
     clusters
 }
 
@@ -10448,6 +10741,1096 @@ pub(crate) fn parse_lead_arc_rad(v: Option<&EvalVal>) -> Option<f64> {
     }
 }
 
+/// Issue #45 #4 & PR #51 H2/H3: Recorded XY cutting centerline zone & cut depth of a
+/// stage-split `pocket`/`rest_pocket`.
+#[derive(Debug, Clone)]
+struct StagePocketClearedZone {
+    tool_r: f64,
+    leave_w: f64,
+    z_bottom: f64,
+    bbox: (f64, f64, f64, f64),
+    linear_bbox: Option<(f64, f64, f64, f64)>,
+    segs: Vec<((f64, f64), (f64, f64))>,
+    linear_segs: Vec<((f64, f64), (f64, f64))>,
+}
+
+impl StagePocketClearedZone {
+    fn from_segs(
+        tool_r: f64,
+        leave_w: f64,
+        z_bottom: f64,
+        segs: Vec<((f64, f64), (f64, f64))>,
+        linear_segs: Vec<((f64, f64), (f64, f64))>,
+    ) -> Option<Self> {
+        if segs.is_empty() || !z_bottom.is_finite() {
+            return None;
+        }
+        let (mut x0, mut x1, mut y0, mut y1) = (
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        );
+        for &(a, b) in &segs {
+            x0 = x0.min(a.0).min(b.0);
+            x1 = x1.max(a.0).max(b.0);
+            y0 = y0.min(a.1).min(b.1);
+            y1 = y1.max(a.1).max(b.1);
+        }
+        let linear_bbox = if linear_segs.is_empty() {
+            None
+        } else {
+            let (mut lx0, mut lx1, mut ly0, mut ly1) = (
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+            );
+            for &(a, b) in &linear_segs {
+                lx0 = lx0.min(a.0).min(b.0);
+                lx1 = lx1.max(a.0).max(b.0);
+                ly0 = ly0.min(a.1).min(b.1);
+                ly1 = ly1.max(a.1).max(b.1);
+            }
+            Some((lx0, lx1, ly0, ly1))
+        };
+        Some(Self {
+            tool_r,
+            leave_w,
+            z_bottom,
+            bbox: (x0, x1, y0, y1),
+            linear_bbox,
+            segs,
+            linear_segs,
+        })
+    }
+
+    /// True if this roughed pocket stage actually cut at least as deep as `target_z`
+    /// (preventing a shallower pocket from falsely certifying a deeper `profile_inside` plunge).
+    fn covers_z(&self, target_z: f64) -> bool {
+        self.z_bottom <= target_z + 0.05
+    }
+
+    /// True if a `profile_inside` finish point `pt` (with inward wall normal `inward_n`
+    /// and tool radius `fin_tr`) lies within the wall-finish envelope backed by this roughed
+    /// pocket stage. When `is_controller` is true (`comp_mode: controller`), `pt` lies on the
+    /// nominal contour wall rather than tool center, so we shift inward by an additional `+ fin_tr`
+    /// to map to tool-center space before matching the pocket cutting envelope.
+    fn covers_wall_pt_with_normal(
+        &self,
+        pt: (f64, f64),
+        inward_n: (f64, f64),
+        fin_tr: f64,
+        is_arc: bool,
+        is_controller: bool,
+    ) -> bool {
+        let ctrl_shift = if is_controller { fin_tr } else { 0.0 };
+        let shift = (ctrl_shift + self.leave_w + (self.tool_r - fin_tr).max(0.0)).max(0.0);
+        let shifted = (pt.0 + inward_n.0 * shift, pt.1 + inward_n.1 * shift);
+        let tol = 0.03;
+        if shifted.0 < self.bbox.0 - tol
+            || shifted.0 > self.bbox.1 + tol
+            || shifted.1 < self.bbox.2 - tol
+            || shifted.1 > self.bbox.3 + tol
+        {
+            return false;
+        }
+        let check_segs = if !is_arc && !self.linear_segs.is_empty() {
+            &self.linear_segs
+        } else {
+            &self.segs
+        };
+        point_dist_to_segs(shifted, check_segs) <= tol
+    }
+
+    /// True if an interior open-air plunge / lead-in tool-center point `pt` lies strictly inside
+    /// the already-roughed interior of this pocket stage (never past the roughed seam).
+    fn covers_interior_pt(&self, pt: (f64, f64), fin_tr: f64) -> bool {
+        let extra_r = (self.tool_r - fin_tr).max(0.0);
+        let pad = extra_r + 0.05;
+        let check_bbox = self.linear_bbox.unwrap_or(self.bbox);
+        let in_lin_bbox = pt.0 >= check_bbox.0 - pad
+            && pt.0 <= check_bbox.1 + pad
+            && pt.1 >= check_bbox.2 - pad
+            && pt.1 <= check_bbox.3 + pad;
+        let in_full_bbox = pt.0 >= self.bbox.0 - pad
+            && pt.0 <= self.bbox.1 + pad
+            && pt.1 >= self.bbox.2 - pad
+            && pt.1 <= self.bbox.3 + pad;
+        if !in_full_bbox {
+            return false;
+        }
+        let d = point_dist_to_segs(pt, &self.segs);
+        // Strictly on/inside the swept pocket centerline (within `extra_r + 0.02mm`), OR
+        // between adjacent pocket stepover lanes strictly inside the linear pocket bounds!
+        d <= extra_r + 0.02
+            || (in_lin_bbox && (d <= self.leave_w + extra_r + 0.05 || d <= (self.tool_r * 0.48 + extra_r)))
+    }
+}
+
+fn extract_xy_cutting_segs(
+    moves: &[Move],
+    z_top: f64,
+) -> Option<(Vec<((f64, f64), (f64, f64))>, Vec<((f64, f64), (f64, f64))>, f64)> {
+    let mut segs = Vec::new();
+    let mut linear_segs = Vec::new();
+    let mut cur_x: Option<f64> = None;
+    let mut cur_y: Option<f64> = None;
+    let mut cur_z: Option<f64> = None;
+    let mut min_cut_z = f64::INFINITY;
+    for mv in moves {
+        let nx = mv.x.or(cur_x);
+        let ny = mv.y.or(cur_y);
+        let nz = mv.z.or(cur_z);
+        let at_cut_depth = nz.is_some_and(|z| z < z_top - 1e-4);
+        if at_cut_depth {
+            if let (Some(px), Some(py), Some(qx), Some(qy)) = (cur_x, cur_y, nx, ny) {
+                if (qx - px).hypot(qy - py) > 1e-4 {
+                    match mv.kind.as_str() {
+                        "linear" => {
+                            segs.push(((px, py), (qx, qy)));
+                            linear_segs.push(((px, py), (qx, qy)));
+                            if let Some(z) = nz {
+                                min_cut_z = min_cut_z.min(z);
+                            }
+                        }
+                        "arc_cw" | "arc_ccw" => {
+                            if let Some(z) = nz {
+                                min_cut_z = min_cut_z.min(z);
+                            }
+                            let cx = px + mv.i.unwrap_or(0.0);
+                            let cy = py + mv.j.unwrap_or(0.0);
+                            let r = (px - cx).hypot(py - cy);
+                            if r > 1e-4 {
+                                let a0 = (py - cy).atan2(px - cx);
+                                let a1 = (qy - cy).atan2(qx - cx);
+                                let ccw = mv.kind == "arc_ccw";
+                                let mut sweep = if ccw {
+                                    let mut s = a1 - a0;
+                                    if s <= 1e-6 { s += std::f64::consts::TAU; }
+                                    s
+                                } else {
+                                    let mut s = a0 - a1;
+                                    if s <= 1e-6 { s += std::f64::consts::TAU; }
+                                    -s
+                                };
+                                if (qx - px).hypot(qy - py) < 1e-3 {
+                                    sweep = if ccw { std::f64::consts::TAU } else { -std::f64::consts::TAU };
+                                }
+                                let n = 8usize;
+                                let mut prev = (px, py);
+                                for k in 1..=n {
+                                    let ang = a0 + sweep * (k as f64 / n as f64);
+                                    let next = if k == n { (qx, qy) } else { (cx + r * ang.cos(), cy + r * ang.sin()) };
+                                    segs.push((prev, next));
+                                    prev = next;
+                                }
+                            } else {
+                                segs.push(((px, py), (qx, qy)));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        cur_x = nx;
+        cur_y = ny;
+        cur_z = nz;
+    }
+    if segs.is_empty() || !min_cut_z.is_finite() {
+        None
+    } else {
+        Some((segs, linear_segs, min_cut_z))
+    }
+}
+
+fn point_dist_to_seg(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
+    let dx = b.0 - a.0;
+    let dy = b.1 - a.1;
+    let l2 = dx * dx + dy * dy;
+    if l2 <= 1e-12 {
+        return (p.0 - a.0).hypot(p.1 - a.1);
+    }
+    let t = (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / l2).clamp(0.0, 1.0);
+    let qx = a.0 + dx * t;
+    let qy = a.1 + dy * t;
+    (p.0 - qx).hypot(p.1 - qy)
+}
+
+fn point_dist_to_segs(p: (f64, f64), segs: &[((f64, f64), (f64, f64))]) -> f64 {
+    segs.iter()
+        .map(|&(a, b)| point_dist_to_seg(p, a, b))
+        .fold(f64::INFINITY, f64::min)
+}
+
+fn eval_seg_at_frac(from: (f64, f64), seg: &PathSeg2D, frac: f64) -> (f64, f64) {
+    let t = frac.clamp(0.0, 1.0);
+    match *seg {
+        PathSeg2D::Line { to } => (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t),
+        PathSeg2D::Arc { to, center, ccw } => {
+            let r = (from.0 - center.0).hypot(from.1 - center.1);
+            if r <= 1e-6 {
+                return to;
+            }
+            let a0 = (from.1 - center.1).atan2(from.0 - center.0);
+            let a1 = (to.1 - center.1).atan2(to.0 - center.0);
+            let sweep = if ccw {
+                let mut s = a1 - a0;
+                if s <= 1e-6 { s += std::f64::consts::TAU; }
+                s
+            } else {
+                let mut s = a0 - a1;
+                if s <= 1e-6 { s += std::f64::consts::TAU; }
+                -s
+            };
+            let ang = a0 + sweep * t;
+            (center.0 + r * ang.cos(), center.1 + r * ang.sin())
+        }
+    }
+}
+
+fn trim_open_path_from_start(path: &ContourPath2D, trim_len: f64) -> Option<ContourPath2D> {
+    if trim_len <= 1e-6 {
+        return Some(path.clone());
+    }
+    let mut rem = trim_len;
+    let mut cur = path.start;
+    for (idx, seg) in path.segs.iter().enumerate() {
+        let slen = seg.length(cur);
+        if slen > rem + 1e-4 {
+            let frac = (rem / slen).clamp(0.0, 1.0);
+            let new_start = eval_seg_at_frac(cur, seg, frac);
+            let mut new_segs = Vec::with_capacity(path.segs.len() - idx);
+            new_segs.push(seg.clone());
+            new_segs.extend(path.segs[idx + 1..].iter().cloned());
+            return Some(ContourPath2D {
+                start: new_start,
+                segs: new_segs,
+            });
+        }
+        rem -= slen;
+        cur = seg.end();
+    }
+    None
+}
+
+fn trim_open_path_from_end(path: &ContourPath2D, trim_len: f64) -> Option<ContourPath2D> {
+    if trim_len <= 1e-6 {
+        return Some(path.clone());
+    }
+    let rev = path.reversed();
+    let trimmed = trim_open_path_from_start(&rev, trim_len)?;
+    Some(trimmed.reversed())
+}
+
+fn eval_seg_pt_and_tan_at_frac(from: (f64, f64), seg: &PathSeg2D, frac: f64) -> ((f64, f64), (f64, f64)) {
+    let t = frac.clamp(0.0, 1.0);
+    match *seg {
+        PathSeg2D::Line { to } => {
+            let dx = to.0 - from.0;
+            let dy = to.1 - from.1;
+            let l = dx.hypot(dy).max(1e-9);
+            ((from.0 + dx * t, from.1 + dy * t), (dx / l, dy / l))
+        }
+        PathSeg2D::Arc { to, center, ccw } => {
+            let r = (from.0 - center.0).hypot(from.1 - center.1);
+            if r <= 1e-6 {
+                return (to, (1.0, 0.0));
+            }
+            let a0 = (from.1 - center.1).atan2(from.0 - center.0);
+            let a1 = (to.1 - center.1).atan2(to.0 - center.0);
+            let sweep = if ccw {
+                let mut s = a1 - a0;
+                if s <= 1e-6 { s += std::f64::consts::TAU; }
+                s
+            } else {
+                let mut s = a0 - a1;
+                if s <= 1e-6 { s += std::f64::consts::TAU; }
+                -s
+            };
+            let ang = a0 + sweep * t;
+            let pt = (center.0 + r * ang.cos(), center.1 + r * ang.sin());
+            let tan = if ccw { (-ang.sin(), ang.cos()) } else { (ang.sin(), -ang.cos()) };
+            (pt, tan)
+        }
+    }
+}
+
+/// PR #51 H1: Arc-length coverage metadata for a single emitted split `profile_inside` path.
+#[derive(Debug, Clone)]
+struct SplitInsidePassMeta {
+    cov_key: (String, [i64; 7], i64, i64, i64, usize),
+    total_len: f64,
+    n_bins: usize,
+    is_closed: bool,
+    s_start: f64,
+    s_span: f64,
+}
+
+fn mill3_point_face_ready(
+    x: f64,
+    y: f64,
+    r: f64,
+    stage_idx: usize,
+    op_z_top: f64,
+    face_plans: &[(f64, crate::workholding_stages::FaceMillStagePlan)],
+) -> bool {
+    for (face_to_z, plan) in face_plans {
+        if !plan.stage_z_states.is_empty() {
+            if plan.ready_stage_for_point_at_z(x, y, r, op_z_top) > stage_idx {
+                return false;
+            }
+        } else if op_z_top <= *face_to_z + 0.05 && plan.ready_stage_for_point(x, y, r) > stage_idx {
+            return false;
+        }
+    }
+    true
+}
+
+fn eval_path_pt_tan_arc_at_s(
+    path: &ContourPath2D,
+    total_len: f64,
+    is_closed: bool,
+    s_raw: f64,
+) -> ((f64, f64), (f64, f64), bool) {
+    let s = if is_closed && total_len > 1e-6 {
+        s_raw.rem_euclid(total_len)
+    } else {
+        s_raw.clamp(0.0, total_len)
+    };
+    let mut acc = 0.0;
+    let mut cur = path.start;
+    for seg in &path.segs {
+        let sl = seg.length(cur);
+        if acc + sl >= s - 1e-9 && sl > 1e-9 {
+            let (pt, tan) = eval_seg_pt_and_tan_at_frac(cur, seg, ((s - acc) / sl).clamp(0.0, 1.0));
+            return (pt, tan, matches!(*seg, PathSeg2D::Arc { .. }));
+        }
+        acc += sl;
+        cur = seg.end();
+    }
+    let last_tan = path_end_pt_and_tangent(path)
+        .map(|(_, t)| {
+            let l = t.0.hypot(t.1).max(1e-9);
+            (t.0 / l, t.1 / l)
+        })
+        .unwrap_or((1.0, 0.0));
+    let last_is_arc = path.segs.last().is_some_and(|s| matches!(*s, PathSeg2D::Arc { .. }));
+    (path.end(), last_tan, last_is_arc)
+}
+
+fn extract_ring_subpath(path: &ContourPath2D, s0: f64, s1: f64) -> Option<ContourPath2D> {
+    if s1 - s0 <= 0.1 || path.segs.is_empty() {
+        return None;
+    }
+    let mut acc = 0.0f64;
+    let mut cur = path.start;
+    let mut start_pt: Option<(f64, f64)> = None;
+    let mut out_segs: Vec<PathSeg2D> = Vec::new();
+    for seg in &path.segs {
+        let sl = seg.length(cur);
+        let seg_end = acc + sl;
+        if sl > 1e-6 && seg_end > s0 + 1e-5 && acc < s1 - 1e-5 {
+            let f0 = ((s0 - acc) / sl).clamp(0.0, 1.0);
+            let f1 = ((s1 - acc) / sl).clamp(0.0, 1.0);
+            if f1 - f0 > 1e-6 {
+                let p0 = eval_seg_at_frac(cur, seg, f0);
+                let p1 = eval_seg_at_frac(cur, seg, f1);
+                // Guard against emitting a tiny zero-chord arc slice (which G02/G03 treats as a full 360° circle)
+                if (f1 - f0) < 0.99 && (p1.0 - p0.0).hypot(p1.1 - p0.1) <= 1e-4 {
+                    acc = seg_end;
+                    cur = seg.end();
+                    continue;
+                }
+                if start_pt.is_none() {
+                    start_pt = Some(p0);
+                }
+                let sub_seg = match *seg {
+                    PathSeg2D::Line { .. } => PathSeg2D::Line { to: p1 },
+                    PathSeg2D::Arc { center, ccw, .. } => PathSeg2D::Arc { to: p1, center, ccw },
+                };
+                out_segs.push(sub_seg);
+            }
+        }
+        acc = seg_end;
+        cur = seg.end();
+    }
+    start_pt
+        .filter(|_| !out_segs.is_empty())
+        .map(|start| ContourPath2D { start, segs: out_segs })
+}
+
+/// PR #51 H1 + H2 + H3: Plan split `profile_inside` sub-paths for Stage `s_idx` using
+/// actual finished wall coverage from stages `0..s_idx`, stage clamp clearance (accounting
+/// for `MillCompMode::Controller` nominal-wall `+ tr` inward shift), top-face readiness,
+/// and cumulative depth-certified roughed pocket coverage. Any wall clipped by an earlier
+/// stage's pocket seam or trimmed by arc lead-in/out is automatically inherited by Stage `s_idx`
+/// plus `blend_overlap_mm`, guaranteeing 100% continuous wall coverage with zero seam ridge.
+#[allow(clippy::too_many_arguments)]
+fn plan_split_profile_inside_for_stage(
+    cfg: &crate::workholding_stages::StageConfig,
+    s_idx: usize,
+    min_stage: usize,
+    ring: &ContourPath2D,
+    tool: &HashMap<String, EvalVal>,
+    fin_tr: f64,
+    crc_code: &str,
+    is_controller: bool,
+    z_top: f64,
+    z_bot: f64,
+    face_plans: &[(f64, crate::workholding_stages::FaceMillStagePlan)],
+    pocket_zones: &[StagePocketClearedZone],
+    prev_covered_opt: Option<&[bool]>,
+    req_lead_arc_r: Option<f64>,
+    cov_key: &(String, [i64; 7], i64, i64, i64, usize),
+) -> Vec<(ContourPath2D, bool, SplitInsidePassMeta)> {
+    let total_len = crate::profile_opt::path_total_length(ring);
+    let n_stages = cfg.stages.len();
+    if total_len <= 1e-4 || s_idx < min_stage || s_idx >= n_stages {
+        return Vec::new();
+    }
+    let is_closed = crate::profile_opt::is_closed_path(ring);
+    let n_bins = ((total_len / 0.5).ceil() as usize).clamp(32, 4000);
+    let ds = total_len / (n_bins as f64);
+    let prev_covered: Vec<bool> = match prev_covered_opt {
+        Some(v) if v.len() == n_bins => v.to_vec(),
+        _ => vec![false; n_bins],
+    };
+    if prev_covered.iter().all(|&c| c) {
+        return Vec::new();
+    }
+    let inward_normal = |t: (f64, f64)| -> (f64, f64) {
+        if crc_code == "G42" { (t.1, -t.0) } else { (-t.1, t.0) }
+    };
+    let pt_to_tool_center = |pt: (f64, f64), tan: (f64, f64)| -> (f64, f64) {
+        if is_controller {
+            let n = inward_normal(tan);
+            (pt.0 + n.0 * fin_tr, pt.1 + n.1 * fin_tr)
+        } else {
+            pt
+        }
+    };
+    let in_wall = |pt: (f64, f64), tan: (f64, f64), is_arc: bool| -> bool {
+        let n = inward_normal(tan);
+        pocket_zones
+            .iter()
+            .any(|z| z.covers_wall_pt_with_normal(pt, n, fin_tr, is_arc, is_controller))
+    };
+
+    let bin_clamp_face_clear = |st_i: usize, bin_i: usize| -> bool {
+        let stage = &cfg.stages[st_i];
+        let s_a = (bin_i as f64) * ds;
+        let s_m = (bin_i as f64 + 0.5) * ds;
+        let s_b = ((bin_i + 1) as f64) * ds;
+        let (pa, ta, _) = eval_path_pt_tan_arc_at_s(ring, total_len, is_closed, s_a);
+        let (pm, tm, _) = eval_path_pt_tan_arc_at_s(ring, total_len, is_closed, s_m);
+        let (pb, tb, _) = eval_path_pt_tan_arc_at_s(ring, total_len, is_closed, s_b);
+        let tca = pt_to_tool_center(pa, ta);
+        let tcm = pt_to_tool_center(pm, tm);
+        let tcb = pt_to_tool_center(pb, tb);
+        crate::workholding_stages::point_clear_of_stage(tca.0, tca.1, stage, tool, z_bot, cfg.clamp_clearance_mm)
+            && crate::workholding_stages::point_clear_of_stage(tcm.0, tcm.1, stage, tool, z_bot, cfg.clamp_clearance_mm)
+            && crate::workholding_stages::point_clear_of_stage(tcb.0, tcb.1, stage, tool, z_bot, cfg.clamp_clearance_mm)
+            && mill3_point_face_ready(tcm.0, tcm.1, 0.5, st_i, z_top, face_plans)
+    };
+
+    let mut usable_bin = vec![false; n_bins];
+    for i in 0..n_bins {
+        if !bin_clamp_face_clear(s_idx, i) {
+            continue;
+        }
+        let pocket_ok = if pocket_zones.is_empty() {
+            true
+        } else {
+            let s_a = (i as f64) * ds;
+            let s_m = (i as f64 + 0.5) * ds;
+            let s_b = ((i + 1) as f64) * ds;
+            let (pa, ta, aa) = eval_path_pt_tan_arc_at_s(ring, total_len, is_closed, s_a);
+            let (pm, tm, am) = eval_path_pt_tan_arc_at_s(ring, total_len, is_closed, s_m);
+            let (pb, tb, ab) = eval_path_pt_tan_arc_at_s(ring, total_len, is_closed, s_b);
+            in_wall(pa, ta, aa) && in_wall(pm, tm, am) && in_wall(pb, tb, ab)
+        };
+        usable_bin[i] = pocket_ok;
+    }
+
+    // If the entire closed loop is usable in this stage and nothing was cut in prior stages, emit intact!
+    if is_closed && prev_covered.iter().all(|&c| !c) && usable_bin.iter().all(|&b| b) {
+        return vec![(
+            ring.clone(),
+            true,
+            SplitInsidePassMeta {
+                cov_key: cov_key.clone(),
+                total_len,
+                n_bins,
+                is_closed,
+                s_start: 0.0,
+                s_span: total_len,
+            },
+        )];
+    }
+
+    let mut cut_bin = vec![false; n_bins];
+    for i in 0..n_bins {
+        if !prev_covered[i] && usable_bin[i] {
+            cut_bin[i] = true;
+        }
+    }
+
+    // Suppress tiny isolated fragments (< 4mm) in earlier stages whenever a later stage covers them cleanly
+    let min_frag_bins = ((4.0 / ds).ceil() as usize).max(1);
+    if s_idx + 1 < n_stages {
+        let mut i = 0usize;
+        while i < n_bins {
+            if !cut_bin[i] {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < n_bins && cut_bin[i] {
+                i += 1;
+            }
+            let end = i;
+            let wraps = is_closed && ((start == 0 && cut_bin[n_bins - 1]) || (end == n_bins && cut_bin[0]));
+            if !wraps && (end - start) < min_frag_bins {
+                let all_covered_later = (start..end).all(|k| {
+                    ((s_idx + 1)..n_stages).any(|ns| bin_clamp_face_clear(ns, k))
+                });
+                if all_covered_later {
+                    for k in start..end {
+                        cut_bin[k] = false;
+                    }
+                }
+            }
+        }
+    }
+
+    if !cut_bin.iter().any(|&b| b) {
+        return Vec::new();
+    }
+
+    // Expand blend overlap along usable bins adjacent to newly cut runs whenever earlier stages
+    // already finished adjacent wall segments, guaranteeing continuous overlap past Stage 1A's
+    // ACTUAL finished boundary (post pocket-clip & post arc-trimming!).
+    let any_prev_covered = prev_covered.iter().any(|&c| c);
+    let extra_arc_ov = if req_lead_arc_r.is_some() {
+        (0.25 * fin_tr).clamp(0.5, 1.5)
+    } else {
+        0.0
+    };
+    let eff_overlap_mm = cfg.blend_overlap_mm.max(extra_arc_ov);
+    let ov_bins = ((eff_overlap_mm / ds).ceil() as usize).min(n_bins / 4);
+    if ov_bins > 0 && (s_idx > min_stage || any_prev_covered) {
+        let orig_cut = cut_bin.clone();
+        for i in 0..n_bins {
+            if !orig_cut[i] {
+                continue;
+            }
+            let prev_i = if i == 0 {
+                if is_closed { Some(n_bins - 1) } else { None }
+            } else {
+                Some(i - 1)
+            };
+            if prev_i.is_some_and(|p| !orig_cut[p]) {
+                for step in 1..=ov_bins {
+                    let idx = if i >= step {
+                        Some(i - step)
+                    } else if is_closed {
+                        Some(n_bins + i - step)
+                    } else {
+                        None
+                    };
+                    if let Some(k) = idx {
+                        if usable_bin[k] {
+                            cut_bin[k] = true;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+            let next_i = if i + 1 == n_bins {
+                if is_closed { Some(0) } else { None }
+            } else {
+                Some(i + 1)
+            };
+            if next_i.is_some_and(|nx| !orig_cut[nx]) {
+                for step in 1..=ov_bins {
+                    let idx = if i + step < n_bins {
+                        Some(i + step)
+                    } else if is_closed {
+                        Some((i + step) % n_bins)
+                    } else {
+                        None
+                    };
+                    if let Some(k) = idx {
+                        if usable_bin[k] {
+                            cut_bin[k] = true;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Convert contiguous `cut_bin` runs into exact `ContourPath2D` sub-paths
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut cur_start: Option<usize> = None;
+    for i in 0..n_bins {
+        if cut_bin[i] {
+            if cur_start.is_none() {
+                cur_start = Some(i);
+            }
+        } else if let Some(st) = cur_start.take() {
+            runs.push((st, i));
+        }
+    }
+    if let Some(st) = cur_start {
+        runs.push((st, n_bins));
+    }
+
+    let mut raw_entries: Vec<(ContourPath2D, bool, f64, f64)> = Vec::new();
+    if is_closed && runs.len() >= 2 && runs[0].0 == 0 && runs.last().unwrap().1 == n_bins {
+        let last_run = runs.pop().unwrap();
+        let first_run = runs.remove(0);
+        let s_tail = (last_run.0 as f64) * ds;
+        let s_head = (first_run.1 as f64) * ds;
+        let p_tail = extract_ring_subpath(ring, s_tail, total_len);
+        let p_head = extract_ring_subpath(ring, 0.0, s_head);
+        if let (Some(mut tail), Some(head)) = (p_tail, p_head) {
+            tail.segs.extend(head.segs);
+            raw_entries.push((tail, false, s_tail, (total_len - s_tail) + s_head));
+        } else if let Some(p) = extract_ring_subpath(ring, s_tail, total_len) {
+            raw_entries.push((p, false, s_tail, total_len - s_tail));
+        } else if let Some(p) = extract_ring_subpath(ring, 0.0, s_head) {
+            raw_entries.push((p, false, 0.0, s_head));
+        }
+    }
+    for (b0, b1) in runs {
+        let s0 = (b0 as f64) * ds;
+        let s1 = (b1 as f64) * ds;
+        if let Some(sub) = extract_ring_subpath(ring, s0, s1) {
+            let full_loop = is_closed && b0 == 0 && b1 == n_bins;
+            raw_entries.push((sub, full_loop, s0, s1 - s0));
+        }
+    }
+
+    let mut out = Vec::new();
+    for (sub_p_raw, is_full_closed, mut s_start, mut s_span) in raw_entries {
+        let sub_p_clipped = if !is_full_closed && !pocket_zones.is_empty() {
+            match clip_open_path_to_pocket_clearance_with_trims(&sub_p_raw, &in_wall) {
+                Some((cp, clip_lo, clip_hi)) => {
+                    s_start = if is_closed {
+                        (s_start + clip_lo).rem_euclid(total_len)
+                    } else {
+                        s_start + clip_lo
+                    };
+                    s_span = (s_span - clip_lo - clip_hi).max(0.0);
+                    cp
+                }
+                None => continue,
+            }
+        } else {
+            sub_p_raw
+        };
+        out.push((
+            sub_p_clipped,
+            is_full_closed,
+            SplitInsidePassMeta {
+                cov_key: cov_key.clone(),
+                total_len,
+                n_bins,
+                is_closed,
+                s_start,
+                s_span,
+            },
+        ));
+    }
+    out
+}
+
+fn mark_split_inside_coverage(
+    map: &mut HashMap<(String, [i64; 7], i64, i64, i64, usize), Vec<bool>>,
+    meta: &SplitInsidePassMeta,
+    trim_start_mm: f64,
+    trim_end_mm: f64,
+) {
+    if meta.n_bins == 0 || meta.total_len <= 1e-6 {
+        return;
+    }
+    let actual_span = (meta.s_span - trim_start_mm - trim_end_mm).max(0.0);
+    if actual_span <= 1e-4 {
+        return;
+    }
+    let actual_start = if meta.is_closed {
+        (meta.s_start + trim_start_mm).rem_euclid(meta.total_len)
+    } else {
+        meta.s_start + trim_start_mm
+    };
+    let cov = map
+        .entry(meta.cov_key.clone())
+        .or_insert_with(|| vec![false; meta.n_bins]);
+    if cov.len() != meta.n_bins {
+        *cov = vec![false; meta.n_bins];
+    }
+    if actual_span >= meta.total_len - 1e-3 {
+        cov.fill(true);
+        return;
+    }
+    let ds = meta.total_len / (meta.n_bins as f64);
+    for (i, slot) in cov.iter_mut().enumerate() {
+        let bin_lo = (i as f64) * ds;
+        let mut d_lo = if meta.is_closed {
+            (bin_lo - actual_start).rem_euclid(meta.total_len)
+        } else {
+            bin_lo - actual_start
+        };
+        if meta.is_closed && meta.total_len - d_lo <= 1e-4 {
+            d_lo = 0.0;
+        }
+        // Only mark a bin covered when the ENTIRE bin lies strictly inside the actually
+        // emitted wall span — partially trimmed edge bins remain uncovered for the next stage!
+        if d_lo >= -1e-4 && d_lo + ds <= actual_span + 1e-4 {
+            *slot = true;
+        }
+    }
+}
+
+/// Clip an open split `profile_inside` path so neither endpoint overruns the preceding
+/// stage-roughed `pocket` boundary, returning `(clipped_path, trim_start_mm, trim_end_mm)`.
+fn clip_open_path_to_pocket_clearance_with_trims(
+    path: &ContourPath2D,
+    in_pocket: &impl Fn((f64, f64), (f64, f64), bool) -> bool,
+) -> Option<(ContourPath2D, f64, f64)> {
+    let total_len = crate::profile_opt::path_total_length(path);
+    if total_len < 0.2 {
+        return None;
+    }
+    let eval_at_s = |s: f64| -> ((f64, f64), (f64, f64), bool) {
+        let mut acc = 0.0;
+        let mut cur = path.start;
+        for seg in &path.segs {
+            let sl = seg.length(cur);
+            if acc + sl >= s - 1e-9 && sl > 1e-9 {
+                let (pt, tan) = eval_seg_pt_and_tan_at_frac(cur, seg, ((s - acc) / sl).clamp(0.0, 1.0));
+                return (pt, tan, matches!(*seg, PathSeg2D::Arc { .. }));
+            }
+            acc += sl;
+            cur = seg.end();
+        }
+        let last_tan = path_end_pt_and_tangent(path).map(|(_, t)| t).unwrap_or((1.0, 0.0));
+        let last_is_arc = path.segs.last().is_some_and(|s| matches!(*s, PathSeg2D::Arc { .. }));
+        (path.end(), last_tan, last_is_arc)
+    };
+
+    // Trim start inward if start overruns the roughed pocket
+    let mut s_lo = 0.0f64;
+    let (p0, t0, a0) = eval_at_s(0.0);
+    if !in_pocket(p0, t0, a0) {
+        let step = 0.1f64;
+        let mut probe = step;
+        let mut found = None;
+        while probe < total_len - 0.1 {
+            let (pp, tt, aa) = eval_at_s(probe);
+            if in_pocket(pp, tt, aa) {
+                found = Some(probe);
+                break;
+            }
+            probe += step;
+        }
+        let hi_ok = found?;
+        let mut lo = (hi_ok - step).max(0.0);
+        let mut hi = hi_ok;
+        for _ in 0..8 {
+            let mid = 0.5 * (lo + hi);
+            let (pp, tt, aa) = eval_at_s(mid);
+            if in_pocket(pp, tt, aa) {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        s_lo = hi;
+    }
+
+    // Trim end inward if end overruns the roughed pocket
+    let mut s_hi = total_len;
+    let (pe, te, ae) = eval_at_s(total_len);
+    if !in_pocket(pe, te, ae) {
+        let step = 0.1f64;
+        let mut probe = total_len - step;
+        let mut found = None;
+        while probe > s_lo + 0.1 {
+            let (pp, tt, aa) = eval_at_s(probe);
+            if in_pocket(pp, tt, aa) {
+                found = Some(probe);
+                break;
+            }
+            probe -= step;
+        }
+        let lo_ok = found?;
+        let mut lo = lo_ok;
+        let mut hi = (lo_ok + step).min(total_len);
+        for _ in 0..8 {
+            let mid = 0.5 * (lo + hi);
+            let (pp, tt, aa) = eval_at_s(mid);
+            if in_pocket(pp, tt, aa) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        s_hi = lo;
+    }
+
+    if s_hi - s_lo < 0.25 {
+        return None;
+    }
+    let trim_end = (total_len - s_hi).max(0.0);
+    let after_start = trim_open_path_from_start(path, s_lo)?;
+    let clipped = trim_open_path_from_end(&after_start, trim_end)?;
+    Some((clipped, s_lo, trim_end))
+}
+
+/// Offset a nominal-wall path inward by `dist` along the CRC side normal (`G41` = left, `G42` = right)
+/// as a gouge-free tool-center fallback if Controller CRC activation cannot fit safely.
+fn offset_path_inward_for_cam_fallback(
+    path: &ContourPath2D,
+    dist: f64,
+    crc_code: &str,
+) -> ContourPath2D {
+    if dist <= 1e-6 || path.segs.is_empty() {
+        return path.clone();
+    }
+    let normal = |t: (f64, f64)| -> (f64, f64) {
+        if crc_code == "G42" { (t.1, -t.0) } else { (-t.1, t.0) }
+    };
+    let mut cur = path.start;
+    let mut out_start: Option<(f64, f64)> = None;
+    let mut out_segs: Vec<PathSeg2D> = Vec::with_capacity(path.segs.len());
+    for seg in &path.segs {
+        match *seg {
+            PathSeg2D::Line { to } => {
+                let dx = to.0 - cur.0;
+                let dy = to.1 - cur.1;
+                let len = dx.hypot(dy);
+                if len > 1e-6 {
+                    let n = normal((dx / len, dy / len));
+                    let p0 = (cur.0 + n.0 * dist, cur.1 + n.1 * dist);
+                    let p1 = (to.0 + n.0 * dist, to.1 + n.1 * dist);
+                    if out_start.is_none() {
+                        out_start = Some(p0);
+                    }
+                    out_segs.push(PathSeg2D::Line { to: p1 });
+                }
+                cur = to;
+            }
+            PathSeg2D::Arc { to, center, ccw } => {
+                let r = (cur.0 - center.0).hypot(cur.1 - center.1);
+                if r > 1e-6 {
+                    let a0 = (cur.1 - center.1).atan2(cur.0 - center.0);
+                    let a1 = (to.1 - center.1).atan2(to.0 - center.0);
+                    let t0 = if ccw { (-a0.sin(), a0.cos()) } else { (a0.sin(), -a0.cos()) };
+                    let n0 = normal(t0);
+                    let to_center = ((center.0 - cur.0) / r, (center.1 - cur.1) / r);
+                    let inward_to_center = to_center.0 * n0.0 + to_center.1 * n0.1 > 0.0;
+                    let new_r = if inward_to_center { (r - dist).max(0.01) } else { r + dist };
+                    let p0 = (center.0 + new_r * a0.cos(), center.1 + new_r * a0.sin());
+                    let p1 = (center.0 + new_r * a1.cos(), center.1 + new_r * a1.sin());
+                    if out_start.is_none() {
+                        out_start = Some(p0);
+                    }
+                    out_segs.push(PathSeg2D::Arc { to: p1, center, ccw });
+                }
+                cur = to;
+            }
+        }
+    }
+    out_start
+        .filter(|_| !out_segs.is_empty())
+        .map(|start| ContourPath2D { start, segs: out_segs })
+        .unwrap_or_else(|| path.clone())
+}
+
+fn cluster_passes_centroid(cluster_passes: &[(ContourPath2D, bool)]) -> (f64, f64) {
+    let mut sx = 0.0;
+    let mut sy = 0.0;
+    let mut n = 0usize;
+    for (p, _) in cluster_passes {
+        let ep = p.end();
+        sx += p.start.0 + ep.0;
+        sy += p.start.1 + ep.1;
+        n += 2;
+    }
+    if n == 0 { (0.0, 0.0) } else { (sx / n as f64, sy / n as f64) }
+}
+
+/// Issue #46 Item #3: Cross-op region-first clustering run for consecutive compatible
+/// split `profile_outside` ops (same tool, contour, stage, coolant, transform).
+struct CrossOpProfileOpEntry {
+    op_rpm: Option<f64>,
+    spindle_base: Move,
+    clusters: Vec<((f64, f64), usize, usize)>,
+}
+
+struct CrossOpProfileRun {
+    key: (String, String, usize, Option<String>, [i64; 7]),
+    initial_rpm: Option<f64>,
+    ops: Vec<CrossOpProfileOpEntry>,
+}
+
+fn flush_cross_op_profile_run(
+    run_opt: &mut Option<CrossOpProfileRun>,
+    moves: &mut Vec<Move>,
+    last_spindle_rpm: &mut Option<f64>,
+) {
+    let Some(run) = run_opt.take() else {
+        return;
+    };
+    if run.ops.len() < 2 {
+        return;
+    }
+    let Some(run_start) = run.ops.first().and_then(|o| o.clusters.first()).map(|c| c.1) else {
+        return;
+    };
+    let Some(run_end) = run.ops.last().and_then(|o| o.clusters.last()).map(|c| c.2) else {
+        return;
+    };
+    if run_end > moves.len() || run_start >= run_end {
+        return;
+    }
+
+    // Verify all gap moves between consecutive ops in the run are strictly `spindle` updates
+    // so reordering can never drop or scramble any other move.
+    let mut cursor = run_start;
+    for op_entry in &run.ops {
+        for &(_, cs, ce) in &op_entry.clusters {
+            if cs < cursor || ce < cs || ce > run_end {
+                return;
+            }
+            if !moves[cursor..cs].iter().all(|m| m.kind == "spindle") {
+                return;
+            }
+            cursor = ce;
+        }
+    }
+    if !moves[cursor..run_end].iter().all(|m| m.kind == "spindle") {
+        return;
+    }
+
+    // Group clusters across all ops in the run into macroscopic sides (Left -X vs Right +X
+    // for Stage 1B ends, or Rear +Y vs Front -Y for Stage 1A walls) so corners + rough + finish
+    // on one side complete together before making ONE jump to the opposite side!
+    let all_centroids: Vec<(f64, f64)> = run
+        .ops
+        .iter()
+        .flat_map(|o| o.clusters.iter().map(|c| c.0))
+        .collect();
+    let (mut min_x, mut max_x, mut min_y, mut max_y) = (
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    );
+    for &(cx, cy) in &all_centroids {
+        min_x = min_x.min(cx);
+        max_x = max_x.max(cx);
+        min_y = min_y.min(cy);
+        max_y = max_y.max(cy);
+    }
+    let span_x = max_x - min_x;
+    let span_y = max_y - min_y;
+    let mid_x = 0.5 * (min_x + max_x);
+    let mid_y = 0.5 * (min_y + max_y);
+    let split_by_x = span_x > 40.0 && span_x >= span_y * 1.2;
+    let split_by_y = !split_by_x && span_y > 40.0 && span_y >= span_x * 1.2;
+
+    let mut region_buckets: Vec<Vec<(Option<f64>, Move, Vec<Move>)>> = if split_by_x || split_by_y {
+        let first_c = all_centroids[0];
+        let first_sign = if split_by_x { first_c.0 >= mid_x } else { first_c.1 >= mid_y };
+        let mut buckets = vec![Vec::new(), Vec::new()];
+        for op_entry in &run.ops {
+            for &(cxy, cs, ce) in &op_entry.clusters {
+                let s = if split_by_x { cxy.0 >= mid_x } else { cxy.1 >= mid_y };
+                let b_idx = if s == first_sign { 0 } else { 1 };
+                buckets[b_idx].push((
+                    op_entry.op_rpm,
+                    op_entry.spindle_base.clone(),
+                    moves[cs..ce].to_vec(),
+                ));
+            }
+        }
+        buckets
+    } else {
+        let mut region_centroids: Vec<(f64, f64)> = run.ops[0].clusters.iter().map(|c| c.0).collect();
+        if region_centroids.len() < 2 {
+            for op_entry in &run.ops[1..] {
+                for &(cxy, _, _) in &op_entry.clusters {
+                    let near = region_centroids
+                        .iter()
+                        .any(|&(rx, ry)| (cxy.0 - rx).hypot(cxy.1 - ry) < 40.0);
+                    if !near {
+                        region_centroids.push(cxy);
+                    }
+                }
+            }
+        }
+        if region_centroids.len() < 2 {
+            return;
+        }
+        let mut buckets: Vec<Vec<(Option<f64>, Move, Vec<Move>)>> =
+            vec![Vec::new(); region_centroids.len()];
+        for op_entry in &run.ops {
+            for &(cxy, cs, ce) in &op_entry.clusters {
+                let best_r = region_centroids
+                    .iter()
+                    .enumerate()
+                    .min_by(|(_, a), (_, b)| {
+                        let da = (cxy.0 - a.0).hypot(cxy.1 - a.1);
+                        let db = (cxy.0 - b.0).hypot(cxy.1 - b.1);
+                        da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                    .map(|(i, _)| i)
+                    .unwrap_or(0);
+                buckets[best_r].push((
+                    op_entry.op_rpm,
+                    op_entry.spindle_base.clone(),
+                    moves[cs..ce].to_vec(),
+                ));
+            }
+        }
+        buckets
+    };
+    region_buckets.retain(|b| !b.is_empty());
+    if region_buckets.len() < 2 {
+        return;
+    }
+
+    let mut reordered: Vec<Move> = Vec::with_capacity(run_end - run_start + 8);
+    let mut cur_rpm = run.initial_rpm;
+    for bucket in region_buckets {
+        for (op_rpm, sp_base, chunk) in bucket {
+            if let Some(rpm) = op_rpm {
+                if cur_rpm.is_none_or(|prev| (prev - rpm).abs() > 0.5) {
+                    reordered.push(Move {
+                        kind: "spindle".into(),
+                        spindle_rpm: Some(rpm),
+                        spindle_dir: Some("cw".into()),
+                        ..sp_base
+                    });
+                    cur_rpm = Some(rpm);
+                }
+            }
+            reordered.extend(chunk);
+        }
+    }
+
+    moves.splice(run_start..run_end, reordered);
+    *last_spindle_rpm = cur_rpm;
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_crc_contour_pass(
     moves: &mut Vec<Move>,
@@ -10468,17 +11851,59 @@ pub(crate) fn emit_crc_contour_pass(
     lift_before_entry: bool,
     base: &Move,
 ) {
-    let path = split_path_at_mid_straight(raw_path);
-    let elems = path.elements();
-    let t_start = elems
-        .iter()
-        .find_map(|(f, s)| seg_unit_tangent_at_start(*f, s))
-        .unwrap_or((1.0, 0.0));
-    let t_end = elems
-        .iter()
-        .rev()
-        .find_map(|(f, s)| seg_unit_tangent_at_end(*f, s))
-        .unwrap_or(t_start);
+    let _ = emit_crc_contour_pass_with_outline(
+        moves,
+        raw_path,
+        z_cur,
+        z_next,
+        safe_link_z,
+        clearance_z,
+        plunge_feed,
+        feed,
+        crc_code,
+        comp_mode,
+        lead_in_mm,
+        lead_out_mm,
+        arc_rad_opt,
+        inside_contour,
+        tool_r,
+        lift_before_entry,
+        None,
+        None,
+        None,
+        0.0,
+        base,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_crc_contour_pass_with_outline(
+    moves: &mut Vec<Move>,
+    raw_path: &ContourPath2D,
+    z_cur: f64,
+    z_next: f64,
+    safe_link_z: f64,
+    clearance_z: f64,
+    plunge_feed: f64,
+    feed: f64,
+    crc_code: &str,
+    comp_mode: MillCompMode,
+    lead_in_mm: f64,
+    lead_out_mm: f64,
+    arc_rad_opt: Option<f64>,
+    inside_contour: bool,
+    tool_r: f64,
+    lift_before_entry: bool,
+    parent_inside_outline: Option<&[(f64, f64)]>,
+    lead_pt_ok: Option<&dyn Fn((f64, f64)) -> bool>,
+    lead_seg_ok: Option<&dyn Fn((f64, f64), (f64, f64)) -> bool>,
+    blend_overlap_mm: f64,
+    base: &Move,
+) -> (f64, f64) {
+    let mut path = split_path_at_mid_straight(raw_path);
+    let is_open_path = !crate::profile_opt::is_closed_path(&path);
+    let mut trimmed_start_mm = 0.0f64;
+    let mut trimmed_end_mm = 0.0f64;
     let normal = |t: (f64, f64)| -> (f64, f64) {
         if crc_code == "G42" {
             (t.1, -t.0)
@@ -10486,13 +11911,20 @@ pub(crate) fn emit_crc_contour_pass(
             (-t.1, t.0)
         }
     };
-    let n_in = normal(t_start);
-    let n_out = normal(t_end);
-    let end_pt = path.end();
 
     // Measure available interior span when cutting inside a contour so neither
     // arc lead-ins nor linear lead-in fallbacks can ever cross into the opposite wall.
-    let inside_outline: Option<Vec<(f64, f64)>> = inside_contour.then(|| path.outline());
+    // Issue #45 #4: For open split `profile_inside` segments, use the full closed parent
+    // contour outline so `inside_min_half` and `point_inside_polygon` reflect the real
+    // 2D slot/pocket cavity instead of collapsing on a degenerate 1D open segment!
+    let inside_outline: Option<Vec<(f64, f64)>> = if inside_contour {
+        match parent_inside_outline {
+            Some(pts) if pts.len() >= 3 => Some(pts.to_vec()),
+            _ => Some(path.outline()),
+        }
+    } else {
+        None
+    };
     let inside_min_half: Option<f64> = inside_outline.as_ref().and_then(|pts| {
         let (mut x0, mut x1, mut y0, mut y1) = (
             f64::INFINITY,
@@ -10508,29 +11940,35 @@ pub(crate) fn emit_crc_contour_pass(
         }
         (x1 > x0 && y1 > y0).then(|| 0.5 * (x1 - x0).min(y1 - y0))
     });
-    let point_stays_inside = |pt: (f64, f64)| -> bool {
+    let pt_ok_external = |pt: (f64, f64)| -> bool {
+        lead_pt_ok.map_or(true, |f| f(pt))
+    };
+    let seg_ok_external = |a: (f64, f64), b: (f64, f64)| -> bool {
+        lead_seg_ok.map_or(true, |f| f(a, b))
+    };
+    let pt_in_outline = |pt: (f64, f64), p_start: (f64, f64), p_end: (f64, f64)| -> bool {
         match inside_outline.as_deref() {
             Some(pts) if pts.len() >= 3 => {
                 point_inside_polygon(pt, pts)
-                    || (pt.0 - path.start.0).hypot(pt.1 - path.start.1) <= 1e-4
-                    || (pt.0 - end_pt.0).hypot(pt.1 - end_pt.1) <= 1e-4
+                    || (pt.0 - p_start.0).hypot(pt.1 - p_start.1) <= 1e-4
+                    || (pt.0 - p_end.0).hypot(pt.1 - p_end.1) <= 1e-4
             }
             _ => true,
         }
     };
 
-    // Check if tangential G02/G03 arc lead-in/lead-out fits cleanly
-    let eff_arc_spec: Option<(f64, f64)> = arc_rad_opt.and_then(|req_r| {
-        let min_req = if comp_mode == MillCompMode::Controller {
-            tool_r + 0.8
-        } else {
-            0.10
-        };
-        let mut arc_r = if let Some(mh) = inside_min_half {
-            req_r.min((mh * 0.85).max(0.0))
-        } else {
-            req_r
-        };
+    let min_crc_lin = match comp_mode {
+        MillCompMode::Controller => tool_r + 0.25,
+        MillCompMode::Wear => 0.10,
+        MillCompMode::Cam => 0.0,
+    };
+    let min_arc_req = if comp_mode == MillCompMode::Controller {
+        tool_r + 0.8
+    } else {
+        0.10
+    };
+
+    let compute_lin_d_for_arc = |arc_r: f64| -> Option<f64> {
         let mut lin_d = if comp_mode == MillCompMode::Controller {
             lead_in_mm.max(tool_r + 1.5)
         } else if inside_contour {
@@ -10539,41 +11977,356 @@ pub(crate) fn emit_crc_contour_pass(
             (arc_r * 0.35).clamp(0.5, 2.0)
         };
         if let Some(mh) = inside_min_half {
-            let max_inward = (mh * 1.75).max(0.0);
+            let max_inward = if comp_mode == MillCompMode::Controller {
+                (2.0 * mh - tool_r - 0.2).max(0.0)
+            } else {
+                (mh * 1.75).max(0.0)
+            };
             if comp_mode != MillCompMode::Cam && arc_r + lin_d > max_inward {
-                // Keep both arc_r and the G41/G42 linear activation move inside the opposite wall
-                lin_d = (max_inward - arc_r).max(0.05);
-                if arc_r + lin_d > max_inward {
-                    arc_r = (max_inward * 0.65).max(0.0);
-                    lin_d = (max_inward - arc_r).max(0.05);
+                lin_d = (max_inward - arc_r).max(min_crc_lin);
+                if arc_r + lin_d > max_inward + 1e-4 {
+                    return None;
                 }
             }
         }
-        if arc_r < min_req {
+        if comp_mode != MillCompMode::Cam && lin_d < min_crc_lin {
             return None;
         }
-        // Verify candidate entry/exit points lie inside the contour (halving once if near a tight corner)
-        for _ in 0..3 {
-            let c_in = (path.start.0 + n_in.0 * arc_r, path.start.1 + n_in.1 * arc_r);
-            let a_in = (c_in.0 - t_start.0 * arc_r, c_in.1 - t_start.1 * arc_r);
-            let c_out = (end_pt.0 + n_out.0 * arc_r, end_pt.1 + n_out.1 * arc_r);
-            let a_out = (c_out.0 + t_end.0 * arc_r, c_out.1 + t_end.1 * arc_r);
-            let l_in = (a_in.0 + n_in.0 * lin_d, a_in.1 + n_in.1 * lin_d);
-            let l_out = (a_out.0 + n_out.0 * lin_d, a_out.1 + n_out.1 * lin_d);
-            let in_ok = point_stays_inside(a_in)
-                && point_stays_inside(a_out)
-                && (comp_mode == MillCompMode::Cam
-                    || (point_stays_inside(l_in) && point_stays_inside(l_out)));
-            if in_ok {
-                return Some((arc_r, lin_d));
-            }
-            arc_r *= 0.65;
-            lin_d = (lin_d * 0.65).max(0.05);
-            if arc_r < min_req {
-                break;
+        Some(lin_d)
+    };
+
+    // H2 + H3: Verify BOTH arc entry/exit endpoints, arc outer midpoints (`arc_in_mid`, `arc_out_mid`),
+    // CRC linear approach/exit (`l_in`, `l_out`), AND every swept segment against active stage clamps
+    // (`segment_clear_of_stage`) and the roughed pocket cavity — using exact tool-center coordinates
+    // when `comp_mode == MillCompMode::Controller`.
+    let arc_entry_clear_for_path = |p: &ContourPath2D, arc_r: f64, lin_d: f64| -> bool {
+        if arc_r < min_arc_req || (comp_mode != MillCompMode::Cam && lin_d < min_crc_lin) {
+            return false;
+        }
+        let Some(t_raw) = path_start_tangent(p) else {
+            return false;
+        };
+        let t_len = t_raw.0.hypot(t_raw.1);
+        if t_len <= 1e-6 {
+            return false;
+        }
+        let t_s = (t_raw.0 / t_len, t_raw.1 / t_len);
+        let n_s = normal(t_s);
+        let ep = p.end();
+        let c_in = (p.start.0 + n_s.0 * arc_r, p.start.1 + n_s.1 * arc_r);
+        let a_in = (c_in.0 - t_s.0 * arc_r, c_in.1 - t_s.1 * arc_r);
+        let l_in = (a_in.0 + n_s.0 * lin_d, a_in.1 + n_s.1 * lin_d);
+        let arc_in_mid = (
+            c_in.0 + (-t_s.0 - n_s.0) * arc_r * std::f64::consts::FRAC_1_SQRT_2,
+            c_in.1 + (-t_s.1 - n_s.1) * arc_r * std::f64::consts::FRAC_1_SQRT_2,
+        );
+        let (a_in_tc, mid_in_tc, start_tc) = if comp_mode == MillCompMode::Controller {
+            let eff_r = (arc_r - tool_r).max(0.0);
+            (
+                (c_in.0 - t_s.0 * eff_r, c_in.1 - t_s.1 * eff_r),
+                (
+                    c_in.0 + (-t_s.0 - n_s.0) * eff_r * std::f64::consts::FRAC_1_SQRT_2,
+                    c_in.1 + (-t_s.1 - n_s.1) * eff_r * std::f64::consts::FRAC_1_SQRT_2,
+                ),
+                (p.start.0 + n_s.0 * tool_r, p.start.1 + n_s.1 * tool_r),
+            )
+        } else {
+            (a_in, arc_in_mid, p.start)
+        };
+        let poly_ok = pt_in_outline(a_in, p.start, ep)
+            && pt_in_outline(arc_in_mid, p.start, ep)
+            && pt_in_outline(a_in_tc, p.start, ep)
+            && pt_in_outline(mid_in_tc, p.start, ep)
+            && (comp_mode == MillCompMode::Cam || pt_in_outline(l_in, p.start, ep));
+        if !poly_ok {
+            return false;
+        }
+        let ext_pt_ok = pt_ok_external(a_in_tc)
+            && pt_ok_external(mid_in_tc)
+            && (comp_mode == MillCompMode::Cam || pt_ok_external(l_in));
+        if !ext_pt_ok {
+            return false;
+        }
+        seg_ok_external(a_in_tc, mid_in_tc)
+            && seg_ok_external(mid_in_tc, start_tc)
+            && seg_ok_external(a_in_tc, start_tc)
+            && (comp_mode == MillCompMode::Cam || seg_ok_external(l_in, a_in_tc))
+    };
+
+    let arc_exit_clear_for_path = |p: &ContourPath2D, arc_r: f64, lin_d: f64| -> bool {
+        if arc_r < min_arc_req || (comp_mode != MillCompMode::Cam && lin_d < min_crc_lin) {
+            return false;
+        }
+        let Some((ep, t_raw)) = path_end_pt_and_tangent(p) else {
+            return false;
+        };
+        let t_len = t_raw.0.hypot(t_raw.1);
+        if t_len <= 1e-6 {
+            return false;
+        }
+        let t_e = (t_raw.0 / t_len, t_raw.1 / t_len);
+        let n_e = normal(t_e);
+        let c_out = (ep.0 + n_e.0 * arc_r, ep.1 + n_e.1 * arc_r);
+        let a_out = (c_out.0 + t_e.0 * arc_r, c_out.1 + t_e.1 * arc_r);
+        let l_out = (a_out.0 + n_e.0 * lin_d, a_out.1 + n_e.1 * lin_d);
+        let arc_out_mid = (
+            c_out.0 + (t_e.0 - n_e.0) * arc_r * std::f64::consts::FRAC_1_SQRT_2,
+            c_out.1 + (t_e.1 - n_e.1) * arc_r * std::f64::consts::FRAC_1_SQRT_2,
+        );
+        let (a_out_tc, mid_out_tc, end_tc) = if comp_mode == MillCompMode::Controller {
+            let eff_r = (arc_r - tool_r).max(0.0);
+            (
+                (c_out.0 + t_e.0 * eff_r, c_out.1 + t_e.1 * eff_r),
+                (
+                    c_out.0 + (t_e.0 - n_e.0) * eff_r * std::f64::consts::FRAC_1_SQRT_2,
+                    c_out.1 + (t_e.1 - n_e.1) * eff_r * std::f64::consts::FRAC_1_SQRT_2,
+                ),
+                (ep.0 + n_e.0 * tool_r, ep.1 + n_e.1 * tool_r),
+            )
+        } else {
+            (a_out, arc_out_mid, ep)
+        };
+        let poly_ok = pt_in_outline(a_out, p.start, ep)
+            && pt_in_outline(arc_out_mid, p.start, ep)
+            && pt_in_outline(a_out_tc, p.start, ep)
+            && pt_in_outline(mid_out_tc, p.start, ep)
+            && (comp_mode == MillCompMode::Cam || pt_in_outline(l_out, p.start, ep));
+        if !poly_ok {
+            return false;
+        }
+        let ext_pt_ok = pt_ok_external(a_out_tc)
+            && pt_ok_external(mid_out_tc)
+            && (comp_mode == MillCompMode::Cam || pt_ok_external(l_out));
+        if !ext_pt_ok {
+            return false;
+        }
+        seg_ok_external(end_tc, mid_out_tc)
+            && seg_ok_external(mid_out_tc, a_out_tc)
+            && seg_ok_external(end_tc, a_out_tc)
+            && (comp_mode == MillCompMode::Cam || seg_ok_external(a_out_tc, l_out))
+    };
+
+    // PR #51 H1 + H3: On open split `profile_inside` segments with tangential `lead_in: arc(...)`,
+    // the 90-degree arc entry/exit extends backward by `R` along `-t_start` / `+t_end`.
+    // Prefer reducing `arc_r` down to a safe minimum (`1.0mm` or `0.25 * tool_r`) BEFORE trimming
+    // wall endpoints past `blend_overlap_mm`, and verify full arc midpoints + `l_in`/`l_out` +
+    // clamp segments during trimming. If even the safe minimum arc would require trimming past
+    // `blend_overlap_mm`, keep the wall UNTRIMMED and fall back cleanly to perpendicular linear entry!
+    let mut preselected_arc_spec: Option<(f64, f64)> = None;
+    if inside_contour && is_open_path {
+        if let Some(req_r) = arc_rad_opt {
+            let max_r = inside_min_half.map_or(req_r, |mh| req_r.min((mh * 0.90).max(0.0)));
+            let total_l = crate::profile_opt::path_total_length(&path);
+            if max_r >= min_arc_req && total_l > 0.6 {
+                let safe_min_r = if comp_mode == MillCompMode::Controller {
+                    min_arc_req
+                } else {
+                    (0.25 * tool_r).clamp(0.25, 1.0).min(max_r).max(min_arc_req)
+                };
+                let max_trim_hard = if blend_overlap_mm > 0.1 {
+                    blend_overlap_mm.min((total_l - 0.5) * 0.45)
+                } else {
+                    (total_l - 0.5) * 0.30
+                };
+                let soft_trim_pref = if blend_overlap_mm > 0.1 {
+                    (blend_overlap_mm * 0.5).max(safe_min_r + 0.10).min(max_trim_hard)
+                } else {
+                    max_trim_hard
+                };
+
+                // Build candidate radii from `max_r` down to `eff_min_r` (never shrinking below
+                // `safe_min_r` unless `blend_overlap_mm` itself is smaller than `safe_min_r`).
+                let eff_min_r = if comp_mode == MillCompMode::Controller {
+                    min_arc_req
+                } else if blend_overlap_mm > 0.1 && blend_overlap_mm < safe_min_r + 0.10 {
+                    (blend_overlap_mm - 0.10).max(min_arc_req).min(safe_min_r)
+                } else {
+                    safe_min_r
+                };
+                let mut cand_radii: Vec<f64> = Vec::new();
+                for cand in [
+                    max_r,
+                    max_r * 0.75,
+                    max_r * 0.55,
+                    (soft_trim_pref - 0.08).max(eff_min_r),
+                    safe_min_r,
+                    eff_min_r,
+                ] {
+                    if cand >= eff_min_r - 1e-6 && cand <= max_r + 1e-6 {
+                        let c = cand.clamp(eff_min_r, max_r);
+                        if !cand_radii.iter().any(|&prev| (prev - c).abs() < 0.03) {
+                            cand_radii.push(c);
+                        }
+                    }
+                }
+                cand_radii.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+
+                // 1) First try ZERO-trim fit with largest possible radius down to `safe_min_r`!
+                for &r in &cand_radii {
+                    if let Some(ld) = compute_lin_d_for_arc(r) {
+                        if arc_entry_clear_for_path(&path, r, ld) && arc_exit_clear_for_path(&path, r, ld) {
+                            preselected_arc_spec = Some((r, ld));
+                            break;
+                        }
+                    }
+                }
+
+                // 2) If zero-trim didn't fit, prefer reducing `arc_r` so trim stays within
+                //    `soft_trim_pref` (and NEVER exceeds `max_trim_hard <= blend_overlap_mm`)!
+                if preselected_arc_spec.is_none() && max_trim_hard > 0.15 {
+                    let find_min_start_trim = |p: &ContourPath2D, r: f64, ld: f64, limit: f64| -> Option<f64> {
+                        if arc_entry_clear_for_path(p, r, ld) {
+                            return Some(0.0);
+                        }
+                        let tries = [r * 0.35, r * 0.65, r + 0.08, r + 0.25];
+                        for &d in &tries {
+                            if d > limit {
+                                continue;
+                            }
+                            if let Some(tp) = trim_open_path_from_start(p, d) {
+                                if arc_entry_clear_for_path(&tp, r, ld) {
+                                    return Some(d);
+                                }
+                            }
+                        }
+                        if limit > r + 0.25 {
+                            if let Some(tp) = trim_open_path_from_start(p, limit) {
+                                if arc_entry_clear_for_path(&tp, r, ld) {
+                                    return Some(limit);
+                                }
+                            }
+                        }
+                        None
+                    };
+                    let find_min_end_trim = |p: &ContourPath2D, r: f64, ld: f64, limit: f64| -> Option<f64> {
+                        if arc_exit_clear_for_path(p, r, ld) {
+                            return Some(0.0);
+                        }
+                        let tries = [r * 0.35, r * 0.65, r + 0.08, r + 0.25];
+                        for &d in &tries {
+                            if d > limit {
+                                continue;
+                            }
+                            if let Some(tp) = trim_open_path_from_end(p, d) {
+                                if arc_exit_clear_for_path(&tp, r, ld) {
+                                    return Some(d);
+                                }
+                            }
+                        }
+                        if limit > r + 0.25 {
+                            if let Some(tp) = trim_open_path_from_end(p, limit) {
+                                if arc_exit_clear_for_path(&tp, r, ld) {
+                                    return Some(limit);
+                                }
+                            }
+                        }
+                        None
+                    };
+
+                    // First pass: look for a candidate whose trim fits within `soft_trim_pref`;
+                    // second pass: allow up to `max_trim_hard` (strictly `<= blend_overlap_mm`).
+                    'trim_search: for trim_cap in [soft_trim_pref, max_trim_hard] {
+                        for &r in &cand_radii {
+                            let Some(ld) = compute_lin_d_for_arc(r) else {
+                                continue;
+                            };
+                            let Some(ts) = find_min_start_trim(&path, r, ld, trim_cap) else {
+                                continue;
+                            };
+                            let Some(p_after_s) = trim_open_path_from_start(&path, ts) else {
+                                continue;
+                            };
+                            let rem_limit = trim_cap.min((total_l - ts - 0.5).max(0.0));
+                            let Some(te) = find_min_end_trim(&p_after_s, r, ld, rem_limit) else {
+                                continue;
+                            };
+                            let Some(p_final) = trim_open_path_from_end(&p_after_s, te) else {
+                                continue;
+                            };
+                            if arc_entry_clear_for_path(&p_final, r, ld)
+                                && arc_exit_clear_for_path(&p_final, r, ld)
+                            {
+                                path = p_final;
+                                trimmed_start_mm = ts;
+                                trimmed_end_mm = te;
+                                preselected_arc_spec = Some((r, ld));
+                                break 'trim_search;
+                            }
+                        }
+                    }
+                }
             }
         }
-        None
+    }
+
+    let elems = path.elements();
+    let t_start = elems
+        .iter()
+        .find_map(|(f, s)| seg_unit_tangent_at_start(*f, s))
+        .unwrap_or((1.0, 0.0));
+    let t_end = elems
+        .iter()
+        .rev()
+        .find_map(|(f, s)| seg_unit_tangent_at_end(*f, s))
+        .unwrap_or(t_start);
+    let n_in = normal(t_start);
+    let n_out = normal(t_end);
+    let end_pt = path.end();
+
+    let point_stays_inside = |pt: (f64, f64)| -> bool {
+        pt_in_outline(pt, path.start, end_pt) && pt_ok_external(pt)
+    };
+
+    // Check if tangential G02/G03 arc lead-in/lead-out fits cleanly (checking outer arc
+    // midpoints AND swept clamp segments so an arc bulge can never clip a clamp or wall!).
+    let eff_arc_spec: Option<(f64, f64)> = preselected_arc_spec.or_else(|| {
+        arc_rad_opt.and_then(|req_r| {
+            let mut arc_r = if let Some(mh) = inside_min_half {
+                req_r.min((mh * 0.90).max(0.0))
+            } else {
+                req_r
+            };
+            let mut lin_d = compute_lin_d_for_arc(arc_r).unwrap_or_else(|| {
+                if comp_mode == MillCompMode::Controller {
+                    lead_in_mm.max(tool_r + 1.5)
+                } else if inside_contour {
+                    (arc_r * 0.45).clamp(0.10, 1.0)
+                } else {
+                    (arc_r * 0.35).clamp(0.5, 2.0)
+                }
+            });
+            if let Some(mh) = inside_min_half {
+                let max_inward = if comp_mode == MillCompMode::Controller {
+                    (2.0 * mh - tool_r - 0.2).max(0.0)
+                } else {
+                    (mh * 1.75).max(0.0)
+                };
+                if comp_mode != MillCompMode::Cam && arc_r + lin_d > max_inward {
+                    lin_d = (max_inward - arc_r).max(min_crc_lin);
+                    if arc_r + lin_d > max_inward {
+                        arc_r = (max_inward - min_crc_lin).max(0.0);
+                        lin_d = (max_inward - arc_r).max(min_crc_lin);
+                    }
+                }
+            }
+            if arc_r < min_arc_req || (comp_mode != MillCompMode::Cam && lin_d < min_crc_lin) {
+                return None;
+            }
+            // Verify candidate entry/exit points, arc midpoints, and clamp segments
+            for _ in 0..3 {
+                if arc_entry_clear_for_path(&path, arc_r, lin_d)
+                    && arc_exit_clear_for_path(&path, arc_r, lin_d)
+                {
+                    return Some((arc_r, lin_d));
+                }
+                arc_r *= 0.65;
+                lin_d = (lin_d * 0.65).max(min_crc_lin);
+                if arc_r < min_arc_req {
+                    break;
+                }
+            }
+            None
+        })
     });
 
     if let Some((arc_r, lin_d)) = eff_arc_spec {
@@ -10694,40 +12447,157 @@ pub(crate) fn emit_crc_contour_pass(
                 ..base.clone()
             });
         }
-        return;
+        return (trimmed_start_mm, trimmed_end_mm);
     }
 
-    // Clamp linear lead-in/lead-out strictly inside narrow internal contours so
-    // the plunge/exit point never crosses into the opposite finished wall.
-    let mut eff_lead_in = if let Some(mh) = inside_min_half {
-        lead_in_mm.min((mh * 1.70).max(0.0))
+    // Clamp linear lead-in/lead-out strictly inside narrow internal contours AND clear of
+    // active stage clamps (`lead_seg_ok`), ensuring we NEVER emit a zero-length `G01 G41/G42`
+    // or `G01 G40` activation/cancel block (`PS034` / overcut alarm).
+    let start_tc = if comp_mode == MillCompMode::Controller {
+        (path.start.0 + n_in.0 * tool_r, path.start.1 + n_in.1 * tool_r)
     } else {
-        lead_in_mm
+        path.start
     };
-    let mut eff_lead_out = if let Some(mh) = inside_min_half {
-        lead_out_mm.min((mh * 1.70).max(0.0))
+    let end_tc = if comp_mode == MillCompMode::Controller {
+        (end_pt.0 + n_out.0 * tool_r, end_pt.1 + n_out.1 * tool_r)
     } else {
-        lead_out_mm
+        end_pt
     };
-    let (mut lead_start, mut lead_end) =
-        contour_path_lead_points(&path, crc_code, eff_lead_in, eff_lead_out);
-    if inside_contour {
-        for _ in 0..6 {
-            if point_stays_inside(lead_start) && point_stays_inside(lead_end) {
-                break;
+    let min_lin_valid = match comp_mode {
+        MillCompMode::Controller => tool_r + 0.25,
+        MillCompMode::Wear => 0.10,
+        MillCompMode::Cam => 0.05,
+    };
+
+    let build_lin_candidates = |req_d: f64| -> Vec<f64> {
+        let mut cands = Vec::new();
+        if let Some(mh) = inside_min_half {
+            let max_d = if comp_mode == MillCompMode::Controller {
+                (2.0 * mh - tool_r - 0.10).max(mh)
+            } else if comp_mode == MillCompMode::Cam {
+                (mh * 0.95).max(0.0)
+            } else {
+                (mh * 1.70).max(0.0)
+            };
+            let start_d = req_d.min(max_d);
+            cands.push(start_d);
+            if comp_mode == MillCompMode::Controller {
+                // Slot/pocket centerline `mh` is maximally clear of BOTH walls!
+                cands.push(mh);
+                cands.push(0.5 * (mh + tool_r + 0.25));
+                cands.push(tool_r + 0.50);
+                cands.push(tool_r + 0.25);
+            } else {
+                cands.push(mh * 0.95);
+                let mut d = start_d * 0.5;
+                for _ in 0..6 {
+                    if d < min_lin_valid {
+                        break;
+                    }
+                    cands.push(d);
+                    d *= 0.5;
+                }
+                cands.push(min_lin_valid);
             }
-            eff_lead_in *= 0.5;
-            eff_lead_out *= 0.5;
-            if eff_lead_in < 0.05 && eff_lead_out < 0.05 {
-                lead_start = path.start;
-                lead_end = end_pt;
-                break;
+        } else {
+            cands.push(req_d);
+            let mut d = req_d * 0.5;
+            for _ in 0..6 {
+                if d < min_lin_valid {
+                    break;
+                }
+                cands.push(d);
+                d *= 0.5;
             }
-            let pts = contour_path_lead_points(&path, crc_code, eff_lead_in, eff_lead_out);
-            lead_start = pts.0;
-            lead_end = pts.1;
+            cands.push(min_lin_valid);
         }
+        cands.retain(|&d| d >= min_lin_valid - 1e-6);
+        cands
+    };
+
+    let (mut lead_start, mut lead_end) =
+        contour_path_lead_points(&path, crc_code, lead_in_mm, lead_out_mm);
+    let mut lead_in_ok = false;
+    let mut lead_out_ok = false;
+    if inside_contour {
+        // Search perpendicular inward first, then slightly angled inward toward the interior of an open segment
+        let ang_in = {
+            let ax = n_in.0 * 0.85 + t_start.0 * 0.52;
+            let ay = n_in.1 * 0.85 + t_start.1 * 0.52;
+            let l = ax.hypot(ay).max(1e-9);
+            (ax / l, ay / l)
+        };
+        let ang_out = {
+            let ax = n_out.0 * 0.85 - t_end.0 * 0.52;
+            let ay = n_out.1 * 0.85 - t_end.1 * 0.52;
+            let l = ax.hypot(ay).max(1e-9);
+            (ax / l, ay / l)
+        };
+        let in_dirs: &[(f64, f64)] = if is_open_path { &[n_in, ang_in] } else { &[n_in] };
+        let out_dirs: &[(f64, f64)] = if is_open_path { &[n_out, ang_out] } else { &[n_out] };
+
+        let in_cands = build_lin_candidates(lead_in_mm);
+        'find_in: for &dir in in_dirs {
+            for &d in &in_cands {
+                let cand = (path.start.0 + dir.0 * d, path.start.1 + dir.1 * d);
+                if point_stays_inside(cand) && seg_ok_external(cand, start_tc) {
+                    lead_start = cand;
+                    lead_in_ok = true;
+                    break 'find_in;
+                }
+            }
+        }
+        if !lead_in_ok {
+            lead_start = path.start;
+        }
+
+        let out_cands = build_lin_candidates(lead_out_mm);
+        'find_out: for &dir in out_dirs {
+            for &d in &out_cands {
+                let cand = (end_pt.0 + dir.0 * d, end_pt.1 + dir.1 * d);
+                if point_stays_inside(cand) && seg_ok_external(end_tc, cand) {
+                    lead_end = cand;
+                    lead_out_ok = true;
+                    break 'find_out;
+                }
+            }
+        }
+        if !lead_out_ok {
+            lead_end = end_pt;
+        }
+    } else {
+        lead_in_ok = seg_ok_external(lead_start, start_tc)
+            && (lead_start.0 - path.start.0).hypot(lead_start.1 - path.start.1) >= min_lin_valid - 1e-4;
+        lead_out_ok = seg_ok_external(end_tc, lead_end)
+            && (lead_end.0 - end_pt.0).hypot(lead_end.1 - end_pt.1) >= min_lin_valid - 1e-4;
     }
+
+    // H3: NEVER emit a zero-length (or sub-radius in Controller mode) `G01 G41/G42` or `G01 G40`
+    // block! If linear CRC lead-in or lead-out cannot achieve >= `min_lin_valid` (>= 0.05mm),
+    // degrade cleanly to CAM-compensated linear entry (shifting nominal path inward by `tool_r`
+    // if originally in Controller mode so the toolpath stays 100% gouge-free!).
+    let lead_in_len = (lead_start.0 - path.start.0).hypot(lead_start.1 - path.start.1);
+    let lead_out_len = (lead_end.0 - end_pt.0).hypot(lead_end.1 - end_pt.1);
+    let crc_lin_safe = comp_mode != MillCompMode::Cam
+        && lead_in_ok
+        && lead_out_ok
+        && lead_in_len >= min_lin_valid - 1e-4
+        && lead_out_len >= min_lin_valid - 1e-4
+        && lead_in_len >= 0.05
+        && lead_out_len >= 0.05;
+    let eff_comp_mode = if comp_mode != MillCompMode::Cam && !crc_lin_safe {
+        if comp_mode == MillCompMode::Controller {
+            path = offset_path_inward_for_cam_fallback(&path, tool_r, crc_code);
+            let new_end = path.end();
+            lead_start = path.start;
+            lead_end = new_end;
+        }
+        MillCompMode::Cam
+    } else {
+        comp_mode
+    };
+    let final_end_pt = path.end();
+
     if lift_before_entry {
         moves.push(Move { kind: "rapid".into(), z: Some(safe_link_z), ..base.clone() });
     }
@@ -10750,7 +12620,7 @@ pub(crate) fn emit_crc_contour_pass(
         ..base.clone()
     });
     let has_lead_in_move = (lead_start.0 - path.start.0).hypot(lead_start.1 - path.start.1) > 1e-4;
-    if has_lead_in_move || comp_mode != MillCompMode::Cam {
+    if has_lead_in_move {
         // Linear lead-in (activating G41/G42 cutter radius compensation when not in CAM mode)
         moves.push(Move {
             kind: "linear".into(),
@@ -10759,10 +12629,10 @@ pub(crate) fn emit_crc_contour_pass(
             z: Some(z_next),
             feed: Some(feed),
             feed_mode: Some("mm_min".into()),
-            meta: if comp_mode != MillCompMode::Cam {
+            meta: if eff_comp_mode != MillCompMode::Cam {
                 json!({
                     "crc": crc_code,
-                    "comp_mode": comp_mode.as_str(),
+                    "comp_mode": eff_comp_mode.as_str(),
                     "crc_lead_in": true,
                 })
             } else {
@@ -10772,26 +12642,26 @@ pub(crate) fn emit_crc_contour_pass(
         });
     }
     // Contour cutting moves with active CRC metadata
-    let concave_arc = if inside_contour && comp_mode != MillCompMode::Controller && tool_r > 0.1 {
+    let concave_arc = if inside_contour && eff_comp_mode != MillCompMode::Controller && tool_r > 0.1 {
         Some((tool_r, crc_code != "G42"))
     } else {
         None
     };
     let cut_start = moves.len();
     emit_contour_path_moves_scaled(moves, &path, z_next, feed, concave_arc, base);
-    if comp_mode != MillCompMode::Cam {
+    if eff_comp_mode != MillCompMode::Cam {
         for mv in &mut moves[cut_start..] {
             let mut obj = match std::mem::take(&mut mv.meta) {
                 serde_json::Value::Object(m) => m,
                 _ => serde_json::Map::new(),
             };
-            obj.insert("comp_mode".into(), json!(comp_mode.as_str()));
+            obj.insert("comp_mode".into(), json!(eff_comp_mode.as_str()));
             obj.insert("crc_active".into(), json!(crc_code));
             mv.meta = serde_json::Value::Object(obj);
         }
     }
-    let has_lead_out_move = (lead_end.0 - end_pt.0).hypot(lead_end.1 - end_pt.1) > 1e-4;
-    if has_lead_out_move || comp_mode != MillCompMode::Cam {
+    let has_lead_out_move = (lead_end.0 - final_end_pt.0).hypot(lead_end.1 - final_end_pt.1) > 1e-4;
+    if has_lead_out_move {
         // Linear lead-out (cancelling G40 cutter radius compensation when not in CAM mode)
         moves.push(Move {
             kind: "linear".into(),
@@ -10800,10 +12670,10 @@ pub(crate) fn emit_crc_contour_pass(
             z: Some(z_next),
             feed: Some(feed),
             feed_mode: Some("mm_min".into()),
-            meta: if comp_mode != MillCompMode::Cam {
+            meta: if eff_comp_mode != MillCompMode::Cam {
                 json!({
                     "crc": "G40",
-                    "comp_mode": comp_mode.as_str(),
+                    "comp_mode": eff_comp_mode.as_str(),
                     "crc_lead_out": true,
                 })
             } else {
@@ -10812,6 +12682,7 @@ pub(crate) fn emit_crc_contour_pass(
             ..base.clone()
         });
     }
+    (trimmed_start_mm, trimmed_end_mm)
 }
 
 impl PathSeg2D {
