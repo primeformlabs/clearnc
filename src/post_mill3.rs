@@ -538,6 +538,228 @@ fn okuma_wcs_from_iso(wo: &str) -> String {
     crate::datum_frame::okuma_wcs_from_iso(wo)
 }
 
+fn fmt_prove_z_check_comment(is_siemens: bool, z_target_mm: f64) -> String {
+    let msg = format!(
+        "PROVE CHECK: Z-APPROACH TO Z{:+.3} - VERIFY DTG & RAPID OVERRIDE 25%",
+        z_target_mm
+    );
+    if is_siemens {
+        format!("; {msg}")
+    } else {
+        format!("({msg})")
+    }
+}
+
+fn fmt_prove_banner_line(is_siemens: bool) -> String {
+    const BANNER: &str =
+        "=== FIRST-ARTICLE PROVING MODE: M01 ACTIVE, CHECK DTG BEFORE Z APPROACH ===";
+    if is_siemens {
+        format!("; {BANNER}")
+    } else {
+        format!("({BANNER})")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_safe_restart_header(
+    lines: &mut Vec<String>,
+    n_block: &mut u32,
+    step_index: usize,
+    step_title: &str,
+    stage_boundary: bool,
+    tool_name: &str,
+    slot: ToolSlot,
+    tool_already_loaded: bool,
+    current_work_offset: &str,
+    g52_shift: Option<[f64; 3]>,
+    cancels_g52: bool,
+    include_g49_cancel: bool,
+    is_siemens: bool,
+    is_okuma: bool,
+    is_brother: bool,
+    safe_home_style: SafeHomeStyle,
+) {
+    let n = *n_block;
+    *n_block += 100;
+
+    let stage_tag = if stage_boundary {
+        "STAGE BOUNDARY - "
+    } else {
+        ""
+    };
+    let step_lbl_raw = if step_index > 0 {
+        format!("STEP {step_index} {}", comment(step_title))
+    } else if !step_title.trim().is_empty() {
+        comment(step_title)
+    } else {
+        "RESUME".to_string()
+    };
+    let step_lbl: String = if step_lbl_raw.len() > 48 {
+        step_lbl_raw[..48].trim_end().to_string()
+    } else {
+        step_lbl_raw
+    };
+    let tool_lbl = if is_siemens {
+        format!("T{} {}", slot.tool_number, comment(tool_name))
+    } else {
+        format!("T{:02} {}", slot.tool_number, comment(tool_name))
+    };
+    let loaded_lbl = if tool_already_loaded {
+        " - IN SPINDLE"
+    } else {
+        ""
+    };
+    lines.push(fmt_ref_comment_line(
+        is_siemens,
+        &format!("SAFE RESTART N{n} - {stage_tag}{step_lbl} - TOOL {tool_lbl}{loaded_lbl}"),
+    ));
+
+    if is_siemens {
+        lines.push(format!("N{n} G17 G40 G90 G71 G94 G64"));
+        lines.push(current_work_offset.to_string());
+        lines.push("M05".into());
+        emit_safe_home(lines, safe_home_style, true);
+    } else if is_okuma {
+        lines.push(format!("N{n} G17 G40 G80 G90 G94"));
+        lines.push(okuma_wcs_from_iso(current_work_offset));
+        lines.push("G53".into());
+        lines.push("M05".into());
+        emit_safe_home(lines, safe_home_style, true);
+    } else if is_brother {
+        if include_g49_cancel {
+            lines.push(format!("N{n} G00 G17 G21 G40 G49 G80 G90 G94"));
+        } else {
+            lines.push(format!("N{n} G00 G17 G21 G40 G80 G90 G94"));
+        }
+        if cancels_g52 && g52_shift.is_none() {
+            lines.push("G52 X0. Y0. Z0.".into());
+        }
+        lines.push(current_work_offset.to_string());
+        if let Some([sx, sy, sz]) = g52_shift {
+            lines.push(format!(
+                "G52 X{} Y{} Z{}",
+                fmt_num(sx),
+                fmt_num(sy),
+                fmt_num(sz)
+            ));
+        }
+        lines.push("M05".into());
+        emit_safe_home(lines, safe_home_style, true);
+    } else {
+        if include_g49_cancel {
+            lines.push(format!("N{n} G17 G21 G40 G49 G80 G90 G94"));
+        } else {
+            lines.push(format!("N{n} G17 G21 G40 G80 G90 G94"));
+        }
+        if cancels_g52 && g52_shift.is_none() {
+            lines.push("G52 X0. Y0. Z0.".into());
+        }
+        lines.push(current_work_offset.to_string());
+        if let Some([sx, sy, sz]) = g52_shift {
+            lines.push(format!(
+                "G52 X{} Y{} Z{}",
+                fmt_num(sx),
+                fmt_num(sy),
+                fmt_num(sz)
+            ));
+        }
+        lines.push("M05".into());
+        emit_safe_home(lines, safe_home_style, true);
+    }
+}
+
+fn step_starts_with_tool_change(moves: &[Move], start_idx: usize) -> bool {
+    let Some(first) = moves.get(start_idx) else {
+        return false;
+    };
+    for m in &moves[start_idx..] {
+        if m.step_index != first.step_index || m.step_title != first.step_title {
+            break;
+        }
+        if m.kind == "tool_change" {
+            return true;
+        }
+        if matches!(
+            m.kind.as_str(),
+            "linear"
+                | "arc_cw"
+                | "arc_ccw"
+                | "cycle_drill"
+                | "cycle_peck"
+                | "cycle_tap"
+                | "probe"
+                | "pause"
+                | "inprocess_probe"
+        ) {
+            return false;
+        }
+    }
+    false
+}
+
+fn step_has_cutting_moves(moves: &[Move], start_idx: usize) -> bool {
+    let Some(first) = moves.get(start_idx) else {
+        return false;
+    };
+    for m in &moves[start_idx..] {
+        if m.step_index != first.step_index || m.step_title != first.step_title {
+            break;
+        }
+        if matches!(
+            m.kind.as_str(),
+            "linear" | "arc_cw" | "arc_ccw" | "cycle_drill" | "cycle_peck" | "cycle_tap"
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+fn step_restart_lookahead(
+    moves: &[Move],
+    start_idx: usize,
+    modal: &Mill3ModalState,
+) -> (bool, bool, bool) {
+    let Some(first) = moves.get(start_idx) else {
+        return (false, false, false);
+    };
+    let mut has_emitted_z_rapid = false;
+    let mut has_spindle = false;
+    let mut has_coolant = false;
+    for m in &moves[start_idx..] {
+        if m.step_index != first.step_index || m.step_title != first.step_title {
+            break;
+        }
+        match m.kind.as_str() {
+            "tool_change" | "pause" | "probe" | "inprocess_probe" => break,
+            "linear" | "arc_cw" | "arc_ccw" | "cycle_drill" | "cycle_peck" | "cycle_tap" => break,
+            "spindle" => {
+                if m.spindle_dir.as_deref() != Some("stop") && m.spindle_rpm.is_some() {
+                    has_spindle = true;
+                }
+            }
+            "coolant" => {
+                if m.coolant.as_deref() != Some("off") {
+                    has_coolant = true;
+                }
+            }
+            "rapid" => {
+                if let Some(z) = m.z {
+                    let fz = fmt_num(z);
+                    let x_chg = m.x.map(fmt_num).is_some_and(|s| modal.x.as_deref() != Some(s.as_str()));
+                    let y_chg = m.y.map(fmt_num).is_some_and(|s| modal.y.as_deref() != Some(s.as_str()));
+                    let z_chg = modal.z.as_deref() != Some(fz.as_str());
+                    if x_chg || y_chg || z_chg {
+                        has_emitted_z_rapid = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (has_emitted_z_rapid, has_spindle, has_coolant)
+}
+
 /// Legacy signature (backwards-compatible with ClearNC v1): maps tool name -> pocket (`H` and `D` default to `T`).
 pub fn post_mill3(
     plan: &MotionPlan,
@@ -575,6 +797,8 @@ pub fn post_mill3_with_options(
     let tsc_off = machine.options.tsc_off_mcode.as_deref();
     let rigid_tap_style = machine.options.rigid_tap_style;
     let emit_siemens_native = is_siemens && machine.options.emit_siemens_native_cycles;
+    let emit_safe_restart = opts.safe_restart_blocks || opts.prove_mode;
+    let emit_optional_stop = opts.optional_stop_on_tool_change || opts.prove_mode;
     let safe_home_style = if is_siemens {
         SafeHomeStyle::SiemensSupaZ0
     } else if is_okuma {
@@ -624,6 +848,9 @@ pub fn post_mill3_with_options(
                 comment(&setup.title),
                 setup.orientation
             ));
+            if opts.prove_mode {
+                lines.push(fmt_prove_banner_line(true));
+            }
             for note in &datum_notes {
                 emit_datum_note_lines(&mut lines, true, note);
             }
@@ -664,6 +891,9 @@ pub fn post_mill3_with_options(
                 comment(&setup.title),
                 setup.orientation
             ));
+            if opts.prove_mode {
+                lines.push(fmt_prove_banner_line(false));
+            }
             for note in &datum_notes {
                 emit_datum_note_lines(&mut lines, false, note);
             }
@@ -708,6 +938,9 @@ pub fn post_mill3_with_options(
                 comment(&setup.title),
                 setup.orientation
             ));
+            if opts.prove_mode {
+                lines.push(fmt_prove_banner_line(false));
+            }
             for note in &datum_notes {
                 emit_datum_note_lines(&mut lines, false, note);
             }
@@ -739,6 +972,9 @@ pub fn post_mill3_with_options(
                 comment(&setup.title),
                 setup.orientation
             ));
+            if opts.prove_mode {
+                lines.push(fmt_prove_banner_line(false));
+            }
             for note in &datum_notes {
                 emit_datum_note_lines(&mut lines, false, note);
             }
@@ -798,6 +1034,13 @@ pub fn post_mill3_with_options(
         });
         let mut has_active_tool = false;
         let mut active_slot = ToolSlot::simple(1);
+        let mut active_tool_name = String::new();
+        let mut current_work_offset = work_offset.clone();
+        let mut next_restart_n: u32 = 100;
+        let mut pending_stage_boundary_restart = false;
+        let mut pending_g43_reapply_h: Option<usize> = None;
+        let mut need_prove_z_check = false;
+        let mut last_coolant_mode: Option<&'static str> = None;
         let mut tsc_active = false;
         let mut flood_active = false;
         let mut tsc_pre_emitted = false;
@@ -808,6 +1051,7 @@ pub fn post_mill3_with_options(
         let mut skip_next_xy_rapid = false;
 
         for (mv_idx, mv) in setup.moves.iter().enumerate() {
+            let mut entered_new_cutting_step = false;
             if mv.op_kind != "setup_end" && mv.kind != "work_offset_switch" {
                 let same = cur_step
                     .as_ref()
@@ -856,6 +1100,12 @@ pub fn post_mill3_with_options(
                         } else {
                             format!("(STEP {}: {})", mv.step_index, comment(&mv.step_title))
                         });
+                        if step_has_cutting_moves(&setup.moves, mv_idx) {
+                            entered_new_cutting_step = true;
+                            if opts.prove_mode {
+                                need_prove_z_check = true;
+                            }
+                        }
                     }
                     cur_step = Some((
                         mv.step_index,
@@ -875,6 +1125,128 @@ pub fn post_mill3_with_options(
             if skip_next_xy_rapid {
                 skip_next_xy_rapid = false;
                 continue;
+            }
+
+            // Self-contained N-block safe-restart header at same-tool major step boundaries
+            // and same-tool workholding stage boundaries (post-clamp_swap). When the step starts
+            // with a tool_change, the tool_change branch emits the unified N-block instead.
+            let trigger_same_tool_restart = emit_safe_restart
+                && has_active_tool
+                && active_mcall.is_none()
+                && active_iso_cycle.is_none()
+                && (entered_new_cutting_step
+                    || (pending_stage_boundary_restart
+                        && !matches!(
+                            mv.kind.as_str(),
+                            "pause"
+                                | "optional_stop"
+                                | "check_tool"
+                                | "work_offset_switch"
+                                | "g69_cancel"
+                                | "g68_restore"
+                                | "tool_change"
+                        )))
+                && !step_starts_with_tool_change(&setup.moves, mv_idx)
+                && step_has_cutting_moves(&setup.moves, mv_idx);
+
+            if trigger_same_tool_restart {
+                if let Some(prev_sm) = active_smoothing.take() {
+                    lines.push(prev_sm.off_cmd);
+                }
+                let was_flood = flood_active;
+                let was_tsc = tsc_active;
+                if tsc_active {
+                    if let Some(off_m) = tsc_off {
+                        if off_m != "M09" {
+                            lines.push(fmt_inline_comment(
+                                is_siemens,
+                                off_m,
+                                "THROUGH-SPINDLE COOLANT OFF",
+                            ));
+                        } else {
+                            lines.push("M09".into());
+                        }
+                    } else {
+                        lines.push("M09".into());
+                    }
+                    tsc_active = false;
+                }
+                if flood_active {
+                    lines.push("M09".into());
+                    flood_active = false;
+                }
+                let (has_z_rapid, has_spindle, has_coolant) =
+                    step_restart_lookahead(&setup.moves, mv_idx, &modal);
+                let include_g49 = has_z_rapid && !is_siemens && !is_okuma;
+                let stage_tag = pending_stage_boundary_restart;
+                pending_stage_boundary_restart = false;
+                let tn = if active_tool_name.is_empty() {
+                    mv.tool_name.as_deref().unwrap_or("TOOL")
+                } else {
+                    active_tool_name.as_str()
+                };
+                emit_safe_restart_header(
+                    &mut lines,
+                    &mut next_restart_n,
+                    mv.step_index,
+                    &mv.step_title,
+                    stage_tag,
+                    tn,
+                    active_slot,
+                    true,
+                    &current_work_offset,
+                    g52_shift,
+                    cancels_g52,
+                    include_g49,
+                    is_siemens,
+                    is_okuma,
+                    is_brother,
+                    safe_home_style,
+                );
+                z_at_home = true;
+                spindle_running = false;
+                spindle_needs_restart = false;
+
+                if is_siemens {
+                    lines.push("D1".into());
+                } else if is_okuma {
+                    lines.push(format!("G56 H{:02}", active_slot.h_offset()));
+                } else if include_g49 {
+                    pending_g43_reapply_h = Some(active_slot.h_offset());
+                }
+
+                if !has_spindle {
+                    if is_haas && tsc_on == Some("M88") && was_tsc && !has_coolant {
+                        lines.push("M88 (THROUGH-SPINDLE COOLANT ON)".into());
+                        tsc_active = true;
+                    }
+                    lines.push(format!("S{active_rpm} M03"));
+                    spindle_running = true;
+                }
+                if !has_coolant {
+                    if was_tsc && !tsc_active {
+                        if let Some(on_m) = tsc_on {
+                            lines.push(fmt_inline_comment(
+                                is_siemens,
+                                on_m,
+                                "THROUGH-SPINDLE COOLANT ON",
+                            ));
+                            tsc_active = true;
+                        }
+                    } else if was_flood || last_coolant_mode == Some("flood") {
+                        if pending_g43_reapply_h.is_some() {
+                            pending_flood_after_g43 = true;
+                        } else {
+                            lines.push("M08".into());
+                            flood_active = true;
+                        }
+                    }
+                }
+                modal.g_mode = None;
+                modal.f = None;
+                if opts.prove_mode {
+                    need_prove_z_check = true;
+                }
             }
 
             // Consume paired Siemens MCALL hole cycle triggered by its preceding XY rapid
@@ -982,6 +1354,10 @@ pub fn post_mill3_with_options(
                                 if let Some(prev_sm) = active_smoothing.take() {
                                     lines.push(prev_sm.off_cmd);
                                 }
+                                if opts.prove_mode && need_prove_z_check {
+                                    lines.push(fmt_prove_z_check_comment(is_siemens, r_plane));
+                                    need_prove_z_check = false;
+                                }
                                 if let Some(f) = req_feed {
                                     let fs = fmt_num(f);
                                     lines.push(format!("F{fs}"));
@@ -1031,6 +1407,7 @@ pub fn post_mill3_with_options(
                         .as_deref()
                         .or_else(|| mv.meta["work_offset"].as_str())
                         .unwrap_or(&work_offset);
+                    current_work_offset = target_wo.to_string();
                     let st_idx = mv.meta["station_index"].as_u64();
                     let st_cnt = mv.meta["station_count"].as_u64();
                     let station_note = match (st_idx, st_cnt) {
@@ -1098,15 +1475,22 @@ pub fn post_mill3_with_options(
                         z_at_home = true;
                     }
                     if has_active_tool
-                        && opts.optional_stop_on_tool_change
+                        && emit_optional_stop
                         && !setup
                             .moves
                             .get(mv_idx.saturating_sub(1))
                             .is_some_and(|pm| {
-                                matches!(
-                                    pm.kind.as_str(),
-                                    "optional_stop" | "pause" | "clamp_swap" | "check_tool"
-                                )
+                                if opts.prove_mode {
+                                    matches!(
+                                        pm.kind.as_str(),
+                                        "optional_stop" | "pause" | "clamp_swap"
+                                    )
+                                } else {
+                                    matches!(
+                                        pm.kind.as_str(),
+                                        "optional_stop" | "pause" | "clamp_swap" | "check_tool"
+                                    )
+                                }
                             })
                     {
                         lines.push(fmt_ref_inline_comment(
@@ -1115,8 +1499,37 @@ pub fn post_mill3_with_options(
                             &format!("OPTIONAL STOP BEFORE {}", tn.to_ascii_uppercase()),
                         ));
                     }
+                    if emit_safe_restart {
+                        let stage_tag = pending_stage_boundary_restart;
+                        pending_stage_boundary_restart = false;
+                        emit_safe_restart_header(
+                            &mut lines,
+                            &mut next_restart_n,
+                            mv.step_index,
+                            &mv.step_title,
+                            stage_tag,
+                            tn,
+                            slot,
+                            false,
+                            &current_work_offset,
+                            g52_shift,
+                            cancels_g52,
+                            true,
+                            is_siemens,
+                            is_okuma,
+                            is_brother,
+                            safe_home_style,
+                        );
+                        z_at_home = true;
+                        spindle_running = false;
+                    }
                     pending_g43_h = None;
+                    pending_g43_reapply_h = None;
                     pending_flood_after_g43 = false;
+                    active_tool_name = tn.to_string();
+                    if opts.prove_mode {
+                        need_prove_z_check = true;
+                    }
                     if is_siemens {
                         lines.push(format!("T{pk} M6 ; {}", comment(tn)));
                         lines.push("D1".into());
@@ -1224,6 +1637,7 @@ pub fn post_mill3_with_options(
                             }
                         }
                         "through_spindle" | "tsc" if tsc_on.is_some() => {
+                            last_coolant_mode = Some("tsc");
                             if tsc_pre_emitted {
                                 tsc_pre_emitted = false;
                             } else {
@@ -1240,7 +1654,8 @@ pub fn post_mill3_with_options(
                             }
                         }
                         _ => {
-                            if pending_g43_h.is_some() {
+                            last_coolant_mode = Some("flood");
+                            if pending_g43_h.is_some() || pending_g43_reapply_h.is_some() {
                                 pending_flood_after_g43 = true;
                             } else {
                                 lines.push("M08".into());
@@ -1617,6 +2032,14 @@ pub fn post_mill3_with_options(
                     // or indicator touch-off), so Z is no longer guaranteed at machine home.
                     z_at_home = false;
                     modal.reset();
+                    let is_clamp_swap_pause = mv.op_kind == "clamp_swap"
+                        || mv.meta["checkpoint"]["kind"].as_str() == Some("clamp_swap");
+                    if is_clamp_swap_pause && emit_safe_restart {
+                        pending_stage_boundary_restart = true;
+                    }
+                    if opts.prove_mode {
+                        need_prove_z_check = true;
+                    }
                 }
                 "probe" => {
                     if let Some(prev_sm) = active_smoothing.take() {
@@ -2065,6 +2488,49 @@ pub fn post_mill3_with_options(
                             continue;
                         }
                     }
+                    if let Some(h) = pending_g43_reapply_h {
+                        if let Some(z_val) = mv.z {
+                            let fx = mv.x.map(fmt_num);
+                            let fy = mv.y.map(fmt_num);
+                            let fz = fmt_num(z_val);
+                            let mut axis_words: Vec<String> = Vec::new();
+                            if let Some(ref s) = fx {
+                                if modal.x.as_deref() != Some(s.as_str()) {
+                                    axis_words.push(format!("X{s}"));
+                                }
+                            }
+                            if let Some(ref s) = fy {
+                                if modal.y.as_deref() != Some(s.as_str()) {
+                                    axis_words.push(format!("Y{s}"));
+                                }
+                            }
+                            let z_changed = modal.z.as_deref() != Some(fz.as_str());
+                            if z_changed || !axis_words.is_empty() {
+                                if opts.prove_mode && need_prove_z_check {
+                                    let prev_z = modal.z.as_deref().and_then(|s| s.parse::<f64>().ok());
+                                    if prev_z.is_some_and(|pz| z_val < pz - 1e-4) {
+                                        lines.push(fmt_prove_z_check_comment(is_siemens, z_val));
+                                        need_prove_z_check = false;
+                                    }
+                                }
+                                let mut w = vec!["G00".to_string(), "G43".to_string(), format!("H{h:02}")];
+                                w.extend(axis_words);
+                                w.push(format!("Z{fz}"));
+                                modal.g_mode = Some(0);
+                                if let Some(s) = fx { modal.x = Some(s); }
+                                if let Some(s) = fy { modal.y = Some(s); }
+                                modal.z = Some(fz);
+                                lines.push(w.join(" "));
+                                pending_g43_reapply_h = None;
+                                if pending_flood_after_g43 {
+                                    lines.push("M08".into());
+                                    flood_active = true;
+                                    pending_flood_after_g43 = false;
+                                }
+                                continue;
+                            }
+                        }
+                    }
                     let fx = mv.x.map(fmt_num);
                     let fy = mv.y.map(fmt_num);
                     let fz = mv.z.map(fmt_num);
@@ -2085,6 +2551,15 @@ pub fn post_mill3_with_options(
                         }
                     }
                     if !axis_words.is_empty() {
+                        if opts.prove_mode && need_prove_z_check {
+                            if let Some(z_val) = mv.z {
+                                let prev_z = modal.z.as_deref().and_then(|s| s.parse::<f64>().ok());
+                                if prev_z.is_some_and(|pz| z_val < pz - 1e-4) {
+                                    lines.push(fmt_prove_z_check_comment(is_siemens, z_val));
+                                    need_prove_z_check = false;
+                                }
+                            }
+                        }
                         let mut w: Vec<String> = Vec::new();
                         if modal.g_mode != Some(0) {
                             w.push("G00".to_string());
@@ -2143,6 +2618,12 @@ pub fn post_mill3_with_options(
                         }
                     }
                     if !axis_words.is_empty() || crc_cmd.is_some() {
+                        if opts.prove_mode && need_prove_z_check {
+                            if let Some(z_val) = mv.z {
+                                lines.push(fmt_prove_z_check_comment(is_siemens, z_val));
+                                need_prove_z_check = false;
+                            }
+                        }
                         let mut w: Vec<String> = Vec::new();
                         if crc_cmd.is_some() || modal.g_mode != Some(1) {
                             w.push("G01".to_string());
@@ -2252,6 +2733,11 @@ pub fn post_mill3_with_options(
                     if let Some(prev_sm) = active_smoothing.take() {
                         lines.push(prev_sm.off_cmd);
                     }
+                    if opts.prove_mode && need_prove_z_check {
+                        let r_plane = mv.meta["r_plane_mm"].as_f64().unwrap_or(2.0);
+                        lines.push(fmt_prove_z_check_comment(is_siemens, r_plane));
+                        need_prove_z_check = false;
+                    }
                     if emit_siemens_native {
                         if let Some((cycle_sig, req_feed, r_plane)) =
                             build_siemens_mcall(mv, active_rpm)
@@ -2325,6 +2811,11 @@ pub fn post_mill3_with_options(
                     }
                     if let Some(prev_sm) = active_smoothing.take() {
                         lines.push(prev_sm.off_cmd);
+                    }
+                    if opts.prove_mode && need_prove_z_check {
+                        let r_plane = mv.meta["r_plane_mm"].as_f64().unwrap_or(2.0);
+                        lines.push(fmt_prove_z_check_comment(is_siemens, r_plane));
+                        need_prove_z_check = false;
                     }
                     if emit_siemens_native {
                         if let Some((cycle_sig, req_feed, r_plane)) =
@@ -2410,6 +2901,11 @@ pub fn post_mill3_with_options(
                     }
                     if let Some(prev_sm) = active_smoothing.take() {
                         lines.push(prev_sm.off_cmd);
+                    }
+                    if opts.prove_mode && need_prove_z_check {
+                        let r_plane = mv.meta["r_plane_mm"].as_f64().unwrap_or(2.0);
+                        lines.push(fmt_prove_z_check_comment(is_siemens, r_plane));
+                        need_prove_z_check = false;
                     }
                     if emit_siemens_native || rigid_tap_style == RigidTapStyle::SiemensCycle84 {
                         if let Some((cycle_sig, _, r_plane)) = build_siemens_mcall(mv, active_rpm) {

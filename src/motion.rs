@@ -148,6 +148,16 @@ pub struct Mill3PostOptions {
     /// Emit `M01` optional stop at safe Z-home before each tool change (after the first tool).
     #[serde(default)]
     pub optional_stop_on_tool_change: bool,
+    /// Emit deterministic, self-contained `N`-numbered safe-restart blocks (`N100`, `N200`, ...)
+    /// with full dialect-appropriate modal reset, work offset, safe Z-home, and tool/spindle/coolant
+    /// restore at every tool change, workholding stage boundary (`clamp_swap`), and major step boundary.
+    #[serde(default)]
+    pub safe_restart_blocks: bool,
+    /// First-article proving mode (`--prove`): enables `optional_stop_on_tool_change`,
+    /// `safe_restart_blocks`, proving header banner, and Z-approach distance-to-go (`DTG`)
+    /// checkpoint comments before the first Z plunge of each tool/step.
+    #[serde(default)]
+    pub prove_mode: bool,
     /// Multi-stage export filter: compile ONLY the specified stage (name or 1-based index, e.g. `"Stage 1A"` or `"1"`).
     #[serde(default)]
     pub only_stage: Option<String>,
@@ -174,6 +184,8 @@ impl Default for Mill3PostOptions {
             emit_soft_jaw_subprograms: false,
             emit_diameter_offset_comment: true,
             optional_stop_on_tool_change: false,
+            safe_restart_blocks: false,
+            prove_mode: false,
             only_stage: None,
             resume_from_stage: None,
             stage_overrides: Vec::new(),

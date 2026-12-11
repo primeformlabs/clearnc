@@ -57,6 +57,10 @@ struct CompileReq {
     has_probe: Option<bool>,
     #[serde(default)]
     pickup_mode: Option<String>,
+    #[serde(default)]
+    prove_mode: Option<bool>,
+    #[serde(default)]
+    safe_restart_blocks: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -181,6 +185,13 @@ pub fn compile_json(input: &[u8]) -> Result<Vec<u8>, String> {
     let tmap = req
         .tool_offsets
         .or_else(|| req.tooling_map.as_ref().map(tooling_map_from_pockets));
+    let mut mill3_post = req.mill3_post.unwrap_or_default();
+    if let Some(p) = req.prove_mode {
+        mill3_post.prove_mode = p;
+    }
+    if let Some(sr) = req.safe_restart_blocks {
+        mill3_post.safe_restart_blocks = sr;
+    }
     let opts = CompileOptions {
         controller: req
             .controller
@@ -192,7 +203,7 @@ pub fn compile_json(input: &[u8]) -> Result<Vec<u8>, String> {
         program_number: req.program_number,
         optimize_tool_changes: req.optimize_tool_changes,
         resolution: req.resolution,
-        mill3_post: req.mill3_post.unwrap_or_default(),
+        mill3_post,
         lathe_post: req.lathe_post.unwrap_or_default(),
     };
     let res = compile_program_with_config_and_pickup(
@@ -380,6 +391,25 @@ mod tests {
         assert_eq!(c_val["optimization"]["tool_changes_before"], 32);
         assert_eq!(c_val["optimization"]["tool_changes_after"], 9);
         assert_eq!(c_val["simulation"]["collision_count"], 0);
+        assert!(c_val["setup_card"]["program_name"].as_str() == Some("Sensor_Bracket_VMC"));
+        assert!(!c_val["setup_card"]["tools"].as_array().unwrap().is_empty());
+
+        let prove_req = serde_json::to_vec(&serde_json::json!({
+            "source": src,
+            "controller": "mitsubishi_m80",
+            "optimize_tool_changes": true,
+            "prove_mode": true
+        }))
+        .unwrap();
+        let prove_val: serde_json::Value =
+            serde_json::from_slice(&compile_json(&prove_req).unwrap()).unwrap();
+        assert_eq!(prove_val["ok"], true);
+        assert_eq!(prove_val["setup_card"]["prove_mode"], true);
+        assert_eq!(prove_val["setup_card"]["safe_restart_blocks"], true);
+        let prove_nc1 = prove_val["gcode"]["setup_1"].as_str().unwrap();
+        assert!(prove_nc1.contains("FIRST-ARTICLE PROVING MODE"));
+        assert!(prove_nc1.contains("N100 G17 G21 G40 G49 G80 G90 G94"));
+        assert!(prove_nc1.contains("PROVE CHECK: Z-APPROACH TO Z"));
 
         let sim_val: serde_json::Value = serde_json::from_slice(&simulate_json(&v_req).unwrap()).unwrap();
         assert_eq!(sim_val["ok"], true);
