@@ -776,7 +776,9 @@ pub fn apply_milling_auto_params(
                                 Some(tool_map),
                                 is_tsc,
                             );
-                            let target_peck = if env.work_hardening && is_hss {
+                            let target_peck = if env.work_hardening && is_hss && !is_tsc && hole_depth >= tdia * 2.5 - 1e-6 {
+                                (tdia * 0.24).clamp(peck_min, peck_max.min((tdia * 0.28).max(peck_min)))
+                            } else if env.work_hardening && is_hss {
                                 (tdia * 0.38).clamp(peck_min, peck_max)
                             } else {
                                 lerp(peck_min, peck_max, 0.45)

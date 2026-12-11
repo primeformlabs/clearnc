@@ -94,6 +94,12 @@ pub struct ProcessHealthOp {
     pub deflection_um: f64,
     /// `"optimal"` (<= 25 µm) | `"caution"` (25–50 µm) | `"risk"` (> 50 µm)
     pub deflection_status: String,
+    /// Peak drill-shank torsional/buckling demand as % of fluted-core yield torque (`twist_drill` only — Issue #42).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drill_torsion_pct: Option<f64>,
+    /// `"optimal"` (<= 50%) | `"caution"` (50–75%) | `"risk"` (> 75%)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drill_torsion_status: Option<String>,
     pub mrr_cm3_min: f64,
     pub est_cycle_s: f64,
     /// `"optimal"` | `"caution"` | `"risk"`
@@ -450,9 +456,17 @@ impl MaterialFamily {
             (Self::Aluminum, "t_slot") => (50.0, 180.0),
             (Self::Aluminum, _) => (140.0, 480.0),
 
-            // Stainless Steel (realistic external-flood vs TSC carbide windows)
+            // Stainless Steel (realistic external-flood vs TSC windows)
             (Self::Stainless, "face_mill") => if is_tsc { (85.0, 145.0) } else { (75.0, 115.0) },
             (Self::Stainless, "spot_drill" | "drill" | "cross_drill" | "axial_drill" | "countersink") => {
+                // Realistic external-flood SUS304 HSS / HSS-Co windows (Issue #42):
+                // Plain uncoated HSS: 6–10 m/min (external); HSS-Co (M35/M42): 8–13 m/min (external), 10–15 m/min (TSC).
+                if substrate == "hss" {
+                    return if is_tsc { (7.0, 11.0) } else { (6.0, 10.0) };
+                }
+                if substrate == "hss_co" {
+                    return if is_tsc { (10.0, 15.0) } else { (8.0, 13.0) };
+                }
                 if is_tsc { (32.0, 60.0) } else { (25.0, 45.0) }
             }
             (Self::Stainless, "ream" | "bore") => (8.0, 20.0),
@@ -1227,6 +1241,8 @@ fn evaluate_lathe_op(
         cutting_force_n: cutting_force_n.round(),
         deflection_um: round1(deflection_um),
         deflection_status: deflection_status.to_string(),
+        drill_torsion_pct: None,
+        drill_torsion_status: None,
         mrr_cm3_min: round2(mrr_cm3_min),
         est_cycle_s: round1(est_cycle_s),
         overall_status,
@@ -1445,13 +1461,28 @@ fn evaluate_milling_op(
         (vc_opt_min, vc_opt_max)
     };
 
-    let (speed_status, speed_note) = evaluate_band(
+    let (mut speed_status, mut speed_note) = evaluate_band(
         speed_prog_val,
         spd_opt_min,
         spd_opt_max,
         "Spindle speed",
         fam.display_name(),
     );
+    // Issue #42: External-flood HSS/HSS-Co drilling in stainless steel burns edges rapidly above
+    // 1.35× optimal Vc (e.g. >17.5 m/min for HSS-Co, >13.5 m/min for plain HSS); evaluate directly
+    // on `actual_vc` so 10-RPM rounding never downgrades 18 m/min from Risk to Caution.
+    if matches!(fam, MaterialFamily::Stainless | MaterialFamily::Titanium)
+        && matches!(physics_kind, "drill" | "spot_drill" | "cross_drill" | "axial_drill" | "countersink")
+        && is_hss
+        && !is_tsc
+        && actual_vc > vc_opt_max * 1.35
+    {
+        speed_status = "risk".to_string();
+        speed_note = Some(format!(
+            "Surface speed {actual_vc:.1} m/min significantly exceeds {vc_opt_min:.0}–{vc_opt_max:.0} m/min external-flood {substrate} {} window — rapid edge dulling & BUE seizure risk",
+            fam.display_name()
+        ));
+    }
 
     let speed_secondary = if speed_prog_unit == "rpm" {
         Some(format!(
@@ -1541,7 +1572,24 @@ fn evaluate_milling_op(
                     round_feed_min(fpr_max * actual_rpm),
                 ),
             };
-            let (f_st, f_nt) = evaluate_band(fp_val, opt_lo, opt_hi, "Drill feed", fam.display_name());
+            let (mut f_st, mut f_nt) = evaluate_band(fp_val, opt_lo, opt_hi, "Drill feed", fam.display_name());
+            // Issue #42: Deep blind stainless holes (>= 2.5×D) with external-flood HSS/HSS-Co
+            // running light feed (< 0.095 mm/rev) produce gummy ribbons that pack spiral flutes.
+            let hole_depth_for_ld = q_val(op.fields.get("depth"), &[Dimension::Length]).unwrap_or(0.0);
+            let is_deep_blind_ss_hss = kind == "drill"
+                && matches!(fam, MaterialFamily::Stainless | MaterialFamily::Titanium)
+                && is_hss
+                && !is_tsc
+                && tdia >= 3.0
+                && hole_depth_for_ld >= tdia * 2.5 - 1e-6;
+            if is_deep_blind_ss_hss && fpr < 0.095 - 1e-6 && f_st == "optimal" {
+                f_st = "low".to_string();
+                f_nt = Some(format!(
+                    "Light feed ({fpr:.3} mm/rev) in {:.1}×D blind {} hole produces gummy ribbons & BUE flute packing — raise feed to >= 0.10 mm/rev",
+                    hole_depth_for_ld / tdia,
+                    fam.display_name()
+                ));
+            }
             let spot_suffix = if kind == "spot_drill" {
                 let dep = q_val(op.fields.get("depth"), &[Dimension::Length]).unwrap_or(0.0);
                 let ang = tool
@@ -1765,7 +1813,18 @@ fn evaluate_milling_op(
                 raw_val
             };
             let (mut ap_min, mut ap_max) = if dk == "peck" {
-                fam.mill_peck_window(tdia, substrate, is_tsc)
+                let (pmin, mut pmax) = fam.mill_peck_window(tdia, substrate, is_tsc);
+                // Issue #42: Deep blind stainless holes (>= 2.5×D) with external-flood HSS/HSS-Co
+                // pack flutes above 0.30×D; tighten ceiling so Q2.6 on Ø6.5 (0.40×D) is flagged.
+                let hole_depth_pk = q_val(op.fields.get("depth"), &[Dimension::Length]).unwrap_or(0.0);
+                if matches!(fam, MaterialFamily::Stainless | MaterialFamily::Titanium)
+                    && is_hss
+                    && !is_tsc
+                    && hole_depth_pk >= tdia * 2.5 - 1e-6
+                {
+                    pmax = pmax.min((tdia * 0.28).max(pmin + 0.1));
+                }
+                (pmin, pmax)
             } else {
                 fam.mill_ap_window(kind, tdia)
             };
@@ -1892,6 +1951,91 @@ fn evaluate_milling_op(
     };
     let deflection_status = deflection_band(deflection_um, kind);
 
+    // Issue #42: Twist-drill shank torsional breakage & Euler thrust-buckling safety check
+    // (separate from spindle-kW % so a Ø6.5mm drill snapping at 1% spindle load never shows Green Optimal).
+    let (drill_torsion_pct, drill_torsion_status, deep_drill_advisory): (Option<f64>, Option<String>, Option<String>) =
+        if matches!(kind, "drill" | "cross_drill" | "axial_drill")
+            && matches!(tool_type, "" | "twist_drill")
+            && tdia >= 1.0
+        {
+            let fpr = vf_mm_min / actual_rpm.max(1.0);
+            let hole_depth = q_val(op.fields.get("depth"), &[Dimension::Length]).unwrap_or(tdia * 2.0);
+            let ld_ratio = hole_depth / tdia.max(0.5);
+            let peck_ratio = q_val(op.fields.get("peck"), &[Dimension::Length])
+                .map(|q| q / tdia)
+                .unwrap_or(ld_ratio);
+
+            // Shaw/Sandvik twist-drill cutting torque: M_c = kc * f * D^2 / 8000 (N·m)
+            let t_cut_nm = (mech.specific_cutting_force_n_mm2 * fpr * tdia * tdia) / 8000.0;
+            let mut k_pack = 1.35f64;
+            if fam.work_hardening() && !is_tsc && ld_ratio >= 2.5 {
+                if peck_ratio > 0.30 {
+                    k_pack *= 1.0 + ((peck_ratio - 0.25) * 3.0).clamp(0.0, 1.8);
+                }
+                if actual_vc > vc_opt_max {
+                    k_pack *= 1.0 + ((actual_vc / vc_opt_max.max(1.0)) - 1.0) * 1.4;
+                }
+                if is_hss && fpr < 0.095 {
+                    k_pack *= 1.35;
+                }
+            } else if peck_ratio > 1.5 && ld_ratio >= 3.0 && !is_tsc {
+                k_pack *= 1.35;
+            }
+            let t_eff_nm = t_cut_nm * k_pack;
+
+            // Fluted 2-flute twist-drill effective torsional core diameter (~0.50*D)
+            let d_core = 0.50 * tdia;
+            let wp_mm3 = (PI * d_core.powi(3)) / 16.0;
+            let tau_y_mpa = match substrate {
+                "hss" => 720.0,
+                "hss_co" => 820.0,
+                _ => 950.0,
+            };
+            let t_yield_nm = ((tau_y_mpa * wp_mm3) / 1000.0).max(0.05);
+            let torsion_pct = (t_eff_nm / t_yield_nm) * 100.0;
+
+            // Slender-drill Euler thrust buckling check
+            let e_mpa = if is_hss { 210_000.0 } else { 580_000.0 };
+            let stickout_mm = tool
+                .and_then(|t| q_val(t.get("reach"), &[Dimension::Length]))
+                .unwrap_or((hole_depth + tdia * 2.0).max(tdia * 4.0));
+            let i_core = (PI * d_core.powi(4)) / 64.0;
+            let p_cr_n = ((2.0 * PI * PI * e_mpa * i_core) / (stickout_mm * stickout_mm).max(1.0)).max(10.0);
+            let f_thrust_n = 0.55 * mech.specific_cutting_force_n_mm2 * fpr * tdia * 0.5 * k_pack;
+            let buckling_pct = (f_thrust_n / p_cr_n) * 100.0;
+
+            let peak_pct = torsion_pct.max(buckling_pct);
+            let t_status = if peak_pct > 75.0 {
+                "risk"
+            } else if peak_pct > 50.0 {
+                "caution"
+            } else {
+                "optimal"
+            };
+
+            let tip_angle = tool
+                .and_then(|t| q_val(t.get("angle"), &[Dimension::Angle]))
+                .unwrap_or(118.0);
+            let missing_spot_note = if matches!(fam, MaterialFamily::Stainless | MaterialFamily::Titanium)
+                && kind == "drill"
+                && tdia >= 6.0
+                && ld_ratio >= 2.5
+                && tip_angle <= 125.0
+                && !has_prior_spot_or_pilot_drill(prog, setup, op, tdia)
+            {
+                Some(format!(
+                    "Deep {ld_ratio:.1}×D Ø{tdia:.1}mm {} hole ({tip_angle:.0}° point) lacks prior spot_drill/pilot — dead chisel-edge thrust & BUE wander risk",
+                    fam.display_name()
+                ))
+            } else {
+                None
+            };
+
+            (Some(round1(peak_pct)), Some(t_status.to_string()), missing_spot_note)
+        } else {
+            (None, None, None)
+        };
+
     let est_cycle_s = plan_cycle_s.unwrap_or_else(|| {
         let approx_dist = 180.0;
         ((approx_dist / vf_mm_min.max(20.0)) * 60.0 + 3.0).max(1.0)
@@ -1921,7 +2065,7 @@ fn evaluate_milling_op(
         deflection_um,
     );
 
-    let (overall_status, summary_note) = synthesize_op_summary(
+    let (mut overall_status, mut summary_note) = synthesize_op_summary(
         &speed_gauge,
         &feed_gauge,
         doc_gauge.as_ref(),
@@ -1929,6 +2073,27 @@ fn evaluate_milling_op(
         deflection_um,
         kind,
     );
+    if let (Some(tpct), Some(ref tst)) = (drill_torsion_pct, &drill_torsion_status) {
+        if tst == "risk" {
+            overall_status = "risk".to_string();
+            if summary_note == "All parameters inside optimal window" || speed_gauge.status != "risk" {
+                summary_note = format!(
+                    "Drill-shank torsional/flute-packing load ({tpct:.0}% of yield) exceeds 75% safe limit — high drill breakage risk"
+                );
+            }
+        } else if tst == "caution" && overall_status == "optimal" {
+            overall_status = "caution".to_string();
+            summary_note = format!(
+                "Elevated drill-shank torsional load ({tpct:.0}% of yield) — watch chip evacuation & flute packing"
+            );
+        }
+    }
+    if let Some(note) = deep_drill_advisory {
+        if overall_status == "optimal" {
+            overall_status = "caution".to_string();
+            summary_note = note;
+        }
+    }
 
     Some(ProcessHealthOp {
         setup_index: setup.index,
@@ -1949,6 +2114,8 @@ fn evaluate_milling_op(
         cutting_force_n: cutting_force_n.round(),
         deflection_um: round1(deflection_um),
         deflection_status: deflection_status.to_string(),
+        drill_torsion_pct,
+        drill_torsion_status,
         mrr_cm3_min: round2(mrr_cm3_min),
         est_cycle_s: round1(est_cycle_s),
         overall_status,
@@ -2461,11 +2628,23 @@ fn classify_is_milling_op(flavor: &str, op_kind: &str, tool: Option<&HashMap<Str
 pub(crate) fn tool_substrate_class(tool: &HashMap<String, EvalVal>) -> &'static str {
     if let Some(m) = tool.get("material").and_then(EvalVal::as_str) {
         let ml = m.to_ascii_lowercase();
-        if ml == "hss" || ml == "high_speed_steel" {
-            return "hss";
-        }
-        if ml.contains("hss_co") || ml.contains("hss-co") || ml.contains("cobalt") || ml.contains("m35") || ml.contains("m42") || ml.contains("hss") {
+        if ml.contains("hss_co")
+            || ml.contains("hss-co")
+            || ml.contains("hssco")
+            || ml.contains("cobalt")
+            || ml.contains("m35")
+            || ml.contains("m42")
+        {
             return "hss_co";
+        }
+        if ml == "hss"
+            || ml == "high_speed_steel"
+            || ml == "m2"
+            || ml.contains("hss_m2")
+            || ml.contains("hss_bright")
+            || ml.contains("hss")
+        {
+            return "hss";
         }
         if ml.contains("cbn") || ml.contains("ceramic") || ml.contains("pcd") {
             return "superhard";
@@ -2851,6 +3030,59 @@ pub(crate) fn profile_outside_radial_engagement_mm(
         let fin_ae = if leave_w > 0.05 { leave_w } else { (tdia * 0.08).clamp(0.25, 1.0) };
         (fin_ae, raw_max_over)
     }
+}
+
+/// Returns true when every hole coordinate of `op` was already preceded by a `spot_drill`
+/// or a smaller pilot `drill` earlier in `setup`.
+pub(crate) fn has_prior_spot_or_pilot_drill(
+    prog: &ExpandedProgram,
+    setup: &ExpandedSetup,
+    op: &ExpandedOp,
+    tdia: f64,
+) -> bool {
+    let my_pts = crate::validator::resolve_op_points(op, prog);
+    if my_pts.is_empty() {
+        return true;
+    }
+    let mut covered = vec![false; my_pts.len()];
+    'scan: for st in &setup.steps {
+        for cand in &st.ops {
+            if std::ptr::eq(cand, op) {
+                break 'scan;
+            }
+            let qualifies = match cand.kind.as_str() {
+                "spot_drill" | "center_drill" => true,
+                "drill" => {
+                    let pdia = cand
+                        .fields
+                        .get("tool")
+                        .and_then(EvalVal::as_str)
+                        .and_then(|tn| prog.tools.get(tn))
+                        .and_then(|t| q_val(t.get("dia"), &[Dimension::Length, Dimension::Diameter]))
+                        .unwrap_or(0.0);
+                    pdia > 0.5 && pdia < tdia - 0.3
+                }
+                _ => false,
+            };
+            if !qualifies {
+                continue;
+            }
+            let cpts = crate::validator::resolve_op_points(cand, prog);
+            for (i, &(mx, my)) in my_pts.iter().enumerate() {
+                if !covered[i]
+                    && cpts
+                        .iter()
+                        .any(|&(px, py)| (px - mx).hypot(py - my) <= 0.25)
+                {
+                    covered[i] = true;
+                }
+            }
+            if covered.iter().all(|&c| c) {
+                return true;
+            }
+        }
+    }
+    covered.iter().all(|&c| c)
 }
 
 #[allow(dead_code)]

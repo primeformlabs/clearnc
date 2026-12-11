@@ -5390,7 +5390,18 @@ fn validate_milling_cutting_load(
     let (vc_opt_min, vc_opt_max) = crate::process_health::mill_vc_window_for(&prog.material, vc_op_kind, Some(tool), is_tsc);
     if tool_vc_max.is_none() {
         if let Some(vc) = vc_m_min {
-            if vc > vc_opt_max * 1.15 {
+            let tip_ang = q_val(tool.get("angle"), &[Dimension::Angle]).unwrap_or(118.0);
+            let vc_warn_mult = if substrate == "hss_co"
+                && env.name.to_ascii_lowercase().contains("stainless")
+                && matches!(vc_op_kind, "drill" | "spot_drill")
+                && tip_ang >= 130.0
+            {
+                // 135° split-point HSS-Co tolerates slightly higher external-flood Vc (~15 m/min)
+                1.18
+            } else {
+                1.15
+            };
+            if vc > vc_opt_max * vc_warn_mult {
                 let burn_hint = if matches!(substrate, "hss" | "hss_co") {
                     format!(
                         "Reduce RPM so Vc stays within {vc_opt_min:.0}–{vc_opt_max:.0} m/min for {substrate} in {} (tool will burn rapidly at {vc:.1} m/min).",
@@ -5457,9 +5468,17 @@ fn validate_milling_cutting_load(
             }
         }
         if op.kind == "drill" && env.work_hardening && tdia > 0.5 {
+            let hole_depth = q_val(op.fields.get("depth"), &[Dimension::Length]).unwrap_or(0.0);
+            let is_deep_blind_hss = matches!(substrate, "hss" | "hss_co")
+                && !is_tsc
+                && hole_depth >= tdia * 2.5 - 1e-6;
             if let Some(peck_v) = q_val(op.fields.get("peck"), &[Dimension::Length]) {
-                let (_, peck_max) = crate::process_health::mill_peck_window_for(&prog.material, tdia, Some(tool), is_tsc);
-                if peck_v > peck_max * 1.15 {
+                let (_, mut peck_max) = crate::process_health::mill_peck_window_for(&prog.material, tdia, Some(tool), is_tsc);
+                if is_deep_blind_hss {
+                    peck_max = peck_max.min((tdia * 0.28).max(0.8));
+                }
+                let limit = if is_deep_blind_hss { peck_max + 1e-6 } else { peck_max * 1.15 };
+                if peck_v > limit {
                     report.add_warning(
                         "CNC-M14",
                         "mill_drill_peck_too_deep",
@@ -5470,7 +5489,46 @@ fn validate_milling_cutting_load(
                         Some(op.span),
                         Some(s_title),
                         Some(st_title),
-                        Some("Reduce `peck` to <= 0.5×D for HSS/Co or <= 1.0×D for external-flood carbide in stainless/titanium."),
+                        Some("Reduce `peck` to <= 0.25–0.30×D for deep blind HSS/Co or <= 1.0×D for external-flood carbide in stainless/titanium."),
+                    );
+                }
+            }
+            if is_deep_blind_hss {
+                if let (Some(vf), Some(rpm)) = (vf_mm_min, eff_rpm) {
+                    if rpm > 1.0 && tool_max_feed.is_none() {
+                        let fpr = vf / rpm;
+                        if fpr >= (0.006 * tdia).max(0.02) && fpr < 0.095 - 1e-6 {
+                            report.add_warning(
+                                "CNC-M14",
+                                "mill_drill_deep_stainless_light_feed",
+                                format!(
+                                    "Light feed-per-rev ({fpr:.3} mm/rev) in {:.1}×D blind {} hole with {substrate} Ø{tdia:.1}mm '{tool_name}' produces gummy ribbons that pack spiral flutes.",
+                                    hole_depth / tdia, env.name
+                                ),
+                                Some(op.span),
+                                Some(s_title),
+                                Some(st_title),
+                                Some("Raise feed-per-rev to >= 0.10 mm/rev (and keep Vc <= 13 m/min for HSS-Co) so chips break cleanly."),
+                            );
+                        }
+                    }
+                }
+                let tip_ang = q_val(tool.get("angle"), &[Dimension::Angle]).unwrap_or(118.0);
+                if tdia >= 6.0
+                    && tip_ang <= 125.0
+                    && !crate::process_health::has_prior_spot_or_pilot_drill(prog, setup, op, tdia)
+                {
+                    report.add_warning(
+                        "CNC-M14",
+                        "mill_stainless_drill_missing_spot",
+                        format!(
+                            "Deep {:.1}×D Ø{tdia:.1}mm {} hole with {tip_ang:.0}° '{tool_name}' lacks a prior spot_drill or pilot hole — chisel-edge wander, high thrust & BUE risk.",
+                            hole_depth / tdia, env.name
+                        ),
+                        Some(op.span),
+                        Some(s_title),
+                        Some(st_title),
+                        Some("Add a prior `spot_drill` / pilot drill or use a 135° split-point self-centering drill."),
                     );
                 }
             }
