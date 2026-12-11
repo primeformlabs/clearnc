@@ -44,6 +44,7 @@ pub mod rest_stock2d;
 pub mod schema;
 #[cfg(all(feature = "serve", not(target_arch = "wasm32")))]
 pub mod serve;
+pub mod setup_card;
 pub mod simulate;
 pub mod simulate_mill5;
 pub mod simulate_millturn;
@@ -105,6 +106,11 @@ pub use process_health::{
     ProcessHealthOp, ProcessHealthReport,
 };
 pub use schema::{build_schema, ClearncSchema, ControllerSchema, OperationSchema, ParamSchema, TransformSchema};
+pub use setup_card::{
+    generate_setup_card, ClampLayoutCard, InspectionCheckpoint, ParallelSupportCard,
+    PreFlightSetupCard, SetupCard, SetupDatumCard, StockSetupSummary, SwapCheckpointCard,
+    ToolCribEntry, WorkholdingStageCard,
+};
 pub use simulate::{
     simulate_program, simulate_program_with_lathe_context, simulate_program_with_resolution,
     SimCollision, SimResolution, SimSegment, SimulationResult, TailstockSimEvent,
@@ -144,6 +150,8 @@ pub struct CompileResult {
     pub process_health: Option<ProcessHealthReport>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub auto_derived_ops: Vec<AutoDerivedOp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_card: Option<PreFlightSetupCard>,
 }
 
 /// Validate a [`ProgramAst`] directly in memory without reparsing text.
@@ -431,6 +439,7 @@ pub fn compile_program_with_config_and_pickup(
             gcode_verification: None,
             process_health: None,
             auto_derived_ops: Vec::new(),
+            setup_card: None,
         };
     };
     compile_expanded(expanded, report, auto_ops, options, has_probe, pickup_mode)
@@ -558,6 +567,14 @@ fn compile_expanded(
                 Some(s)
             };
             if !report.ok() {
+                let card = Some(setup_card::generate_setup_card(
+                    &optimized,
+                    &plan,
+                    ctrl,
+                    options.tooling_map.as_ref(),
+                    est,
+                    &options.mill3_post,
+                ));
                 return CompileResult {
                     ok: false,
                     program_name: Some(optimized.name),
@@ -574,6 +591,7 @@ fn compile_expanded(
                     gcode_verification: None,
                     process_health: health,
                     auto_derived_ops,
+                    setup_card: card,
                 };
             }
             let post_res = if options.lathe_post.split_setups {
@@ -619,6 +637,14 @@ fn compile_expanded(
                         options.program_number.unwrap_or(5001),
                         mode,
                     );
+                    let card = Some(setup_card::generate_setup_card(
+                        &optimized,
+                        &plan,
+                        ctrl,
+                        options.tooling_map.as_ref(),
+                        est,
+                        &options.mill3_post,
+                    ));
                     CompileResult {
                         ok,
                         program_name: Some(optimized.name),
@@ -635,10 +661,19 @@ fn compile_expanded(
                         gcode_verification: Some(gc_verify),
                         process_health: health,
                         auto_derived_ops,
+                        setup_card: card,
                     }
                 }
                 Err(msg) => {
                     report.add_error("CNC-POST", "post_error", msg, None, None, None, None);
+                    let card = Some(setup_card::generate_setup_card(
+                        &optimized,
+                        &plan,
+                        ctrl,
+                        options.tooling_map.as_ref(),
+                        est,
+                        &options.mill3_post,
+                    ));
                     CompileResult {
                         ok: false,
                         program_name: Some(optimized.name),
@@ -655,6 +690,7 @@ fn compile_expanded(
                         gcode_verification: None,
                         process_health: health,
                         auto_derived_ops,
+                        setup_card: card,
                     }
                 }
             }
@@ -698,6 +734,14 @@ fn compile_expanded(
                 Some(s)
             };
             if !report.ok() {
+                let card = Some(setup_card::generate_setup_card(
+                    &optimized,
+                    &plan,
+                    ctrl,
+                    options.tooling_map.as_ref(),
+                    est,
+                    &options.mill3_post,
+                ));
                 return CompileResult {
                     ok: false,
                     program_name: Some(optimized.name),
@@ -714,6 +758,7 @@ fn compile_expanded(
                     gcode_verification: None,
                     process_health: health,
                     auto_derived_ops,
+                    setup_card: card,
                 };
             }
             match post_mill3::post_mill3_with_options(
@@ -747,6 +792,14 @@ fn compile_expanded(
                         options.program_number.unwrap_or(1001),
                         mode,
                     );
+                    let card = Some(setup_card::generate_setup_card(
+                        &optimized,
+                        &plan,
+                        ctrl,
+                        options.tooling_map.as_ref(),
+                        est,
+                        &options.mill3_post,
+                    ));
                     CompileResult {
                         ok,
                         program_name: Some(optimized.name),
@@ -763,10 +816,19 @@ fn compile_expanded(
                         gcode_verification: Some(gc_verify),
                         process_health: health,
                         auto_derived_ops,
+                        setup_card: card,
                     }
                 }
                 Err(msg) => {
                     report.add_error("CNC-POST", "post_error", msg, None, None, None, None);
+                    let card = Some(setup_card::generate_setup_card(
+                        &optimized,
+                        &plan,
+                        ctrl,
+                        options.tooling_map.as_ref(),
+                        est,
+                        &options.mill3_post,
+                    ));
                     CompileResult {
                         ok: false,
                         program_name: Some(optimized.name),
@@ -783,6 +845,7 @@ fn compile_expanded(
                         gcode_verification: None,
                         process_health: health,
                         auto_derived_ops,
+                        setup_card: card,
                     }
                 }
             }
@@ -818,6 +881,14 @@ fn compile_expanded(
                 Some(s)
             };
             if !report.ok() {
+                let card = Some(setup_card::generate_setup_card(
+                    &optimized,
+                    &plan,
+                    ctrl,
+                    options.tooling_map.as_ref(),
+                    est,
+                    &options.mill3_post,
+                ));
                 return CompileResult {
                     ok: false,
                     program_name: Some(optimized.name),
@@ -834,6 +905,7 @@ fn compile_expanded(
                     gcode_verification: None,
                     process_health: health,
                     auto_derived_ops,
+                    setup_card: card,
                 };
             }
             match post_mill5::post_mill5_with_tooling_map(
@@ -866,6 +938,14 @@ fn compile_expanded(
                         options.program_number.unwrap_or(5001),
                         mode,
                     );
+                    let card = Some(setup_card::generate_setup_card(
+                        &optimized,
+                        &plan,
+                        ctrl,
+                        options.tooling_map.as_ref(),
+                        est,
+                        &options.mill3_post,
+                    ));
                     CompileResult {
                         ok,
                         program_name: Some(optimized.name),
@@ -882,10 +962,19 @@ fn compile_expanded(
                         gcode_verification: Some(gc_verify),
                         process_health: health,
                         auto_derived_ops,
+                        setup_card: card,
                     }
                 }
                 Err(msg) => {
                     report.add_error("CNC-POST", "post_error", msg, None, None, None, None);
+                    let card = Some(setup_card::generate_setup_card(
+                        &optimized,
+                        &plan,
+                        ctrl,
+                        options.tooling_map.as_ref(),
+                        est,
+                        &options.mill3_post,
+                    ));
                     CompileResult {
                         ok: false,
                         program_name: Some(optimized.name),
@@ -902,6 +991,7 @@ fn compile_expanded(
                         gcode_verification: None,
                         process_health: health,
                         auto_derived_ops,
+                        setup_card: card,
                     }
                 }
             }
@@ -936,6 +1026,14 @@ fn compile_expanded(
                 Some(s)
             };
             if !report.ok() {
+                let card = Some(setup_card::generate_setup_card(
+                    &optimized,
+                    &plan,
+                    ctrl,
+                    options.tooling_map.as_ref(),
+                    est,
+                    &options.mill3_post,
+                ));
                 return CompileResult {
                     ok: false,
                     program_name: Some(optimized.name),
@@ -952,6 +1050,7 @@ fn compile_expanded(
                     gcode_verification: None,
                     process_health: health,
                     auto_derived_ops,
+                    setup_card: card,
                 };
             }
             match post_millturn::post_millturn(
@@ -984,6 +1083,14 @@ fn compile_expanded(
                         options.program_number.unwrap_or(6001),
                         mode,
                     );
+                    let card = Some(setup_card::generate_setup_card(
+                        &optimized,
+                        &plan,
+                        ctrl,
+                        options.tooling_map.as_ref(),
+                        est,
+                        &options.mill3_post,
+                    ));
                     CompileResult {
                         ok,
                         program_name: Some(optimized.name),
@@ -1000,10 +1107,19 @@ fn compile_expanded(
                         gcode_verification: Some(gc_verify),
                         process_health: health,
                         auto_derived_ops,
+                        setup_card: card,
                     }
                 }
                 Err(msg) => {
                     report.add_error("CNC-POST", "post_error", msg, None, None, None, None);
+                    let card = Some(setup_card::generate_setup_card(
+                        &optimized,
+                        &plan,
+                        ctrl,
+                        options.tooling_map.as_ref(),
+                        est,
+                        &options.mill3_post,
+                    ));
                     CompileResult {
                         ok: false,
                         program_name: Some(optimized.name),
@@ -1020,6 +1136,7 @@ fn compile_expanded(
                         gcode_verification: None,
                         process_health: health,
                         auto_derived_ops,
+                        setup_card: card,
                     }
                 }
             }
@@ -1044,6 +1161,7 @@ fn compile_expanded(
                 gcode_verification: None,
                 process_health: None,
                 auto_derived_ops,
+                setup_card: None,
             }
         }
     }

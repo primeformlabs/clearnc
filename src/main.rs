@@ -16,7 +16,8 @@ use clearnc::{compile_program_full, simulate_source_full, validate_source_for_co
 fn print_usage() {
     eprintln!(
         "Usage:\n\
-         \x20 clearnc <validate|compile|certify|inspect|trace|simulate> <file.cnc> [--controller NAME] [--certifier PATH] [--line N] [--strict] [--resolution standard|high|ultra] [--json]\n\
+         \x20 clearnc <validate|compile|certify|inspect|trace|simulate> <file.cnc> [--controller|--machine NAME] [--certifier PATH] [--line N] [--strict] [--prove] [--safe-restart] [--setup-card] [--resolution standard|high|ultra] [--json]\n\
+         \x20 clearnc setup-card <file.cnc> [--format md|json|text] [--machine|--controller NAME] [--prove] [--safe-restart]\n\
          \x20 clearnc schema\n\
          \x20 clearnc examples-json [--examples-dir examples]\n\
          \x20 clearnc serve [--port 4710] [--web-dir web] [--examples-dir examples] [--host 127.0.0.1]"
@@ -197,10 +198,17 @@ fn main() -> ExitCode {
     let mut resume_from_stage: Option<String> = None;
     let mut stage_overrides: Vec<clearnc::motion::StageRecoveryOverride> = Vec::new();
     let mut optional_stop = false;
+    let mut safe_restart_blocks = false;
+    let mut prove_mode = false;
+    let mut emit_setup_card = false;
+    let mut output_format: Option<&str> = None;
     let mut i = 1;
     while i < args.len() {
-        if args[i] == "--controller" && i + 1 < args.len() {
+        if (args[i] == "--controller" || args[i] == "--machine") && i + 1 < args.len() {
             controller = Some(args[i + 1].as_str());
+            i += 2;
+        } else if args[i] == "--format" && i + 1 < args.len() {
+            output_format = Some(args[i + 1].as_str());
             i += 2;
         } else if args[i] == "--certifier" && i + 1 < args.len() {
             certifier = Some(args[i + 1].as_str());
@@ -277,6 +285,15 @@ fn main() -> ExitCode {
             i += 2;
         } else if args[i] == "--optional-stop" || args[i] == "--m01" {
             optional_stop = true;
+            i += 1;
+        } else if args[i] == "--safe-restart" {
+            safe_restart_blocks = true;
+            i += 1;
+        } else if args[i] == "--prove" {
+            prove_mode = true;
+            i += 1;
+        } else if args[i] == "--setup-card" {
+            emit_setup_card = true;
             i += 1;
         } else if args[i] == "--json" {
             as_json = true;
@@ -378,6 +395,8 @@ fn main() -> ExitCode {
             let res = if only_stage.is_some()
                 || resume_from_stage.is_some()
                 || optional_stop
+                || safe_restart_blocks
+                || prove_mode
                 || !stage_overrides.is_empty()
             {
                 let mut opts = clearnc::motion::CompileOptions {
@@ -389,6 +408,8 @@ fn main() -> ExitCode {
                 opts.mill3_post.only_stage = only_stage.clone();
                 opts.mill3_post.resume_from_stage = resume_from_stage.clone();
                 opts.mill3_post.optional_stop_on_tool_change = optional_stop;
+                opts.mill3_post.safe_restart_blocks = safe_restart_blocks;
+                opts.mill3_post.prove_mode = prove_mode;
                 opts.mill3_post.stage_overrides = stage_overrides.clone();
                 clearnc::compile_program_with_config_and_pickup(&source, &opts, None, None)
             } else {
@@ -414,18 +435,67 @@ fn main() -> ExitCode {
             if let Some(setup_nc) = res.tool_setup_gcode {
                 println!("=== tool_setup ===\n{setup_nc}");
             }
+            if emit_setup_card {
+                if let Some(ref card) = res.setup_card {
+                    println!("=== setup_card ===\n{}", card.render_markdown());
+                }
+            }
             ExitCode::SUCCESS
+        }
+        "setup-card" => {
+            let mut opts = clearnc::motion::CompileOptions {
+                controller: controller.map(str::to_string),
+                optimize_tool_changes: optimize_override,
+                resolution: resolution.map(str::to_string),
+                ..Default::default()
+            };
+            opts.mill3_post.only_stage = only_stage.clone();
+            opts.mill3_post.resume_from_stage = resume_from_stage.clone();
+            opts.mill3_post.optional_stop_on_tool_change = optional_stop;
+            opts.mill3_post.safe_restart_blocks = safe_restart_blocks;
+            opts.mill3_post.prove_mode = prove_mode;
+            opts.mill3_post.stage_overrides = stage_overrides.clone();
+            let res = clearnc::compile_program_with_config_and_pickup(&source, &opts, None, None);
+            let Some(card) = res.setup_card else {
+                eprintln!("{}", res.validation.format_human());
+                return ExitCode::FAILURE;
+            };
+            let fmt = if as_json {
+                "json"
+            } else {
+                output_format.unwrap_or("md")
+            };
+            match fmt.to_ascii_lowercase().as_str() {
+                "json" => {
+                    println!("{}", serde_json::to_string_pretty(&card).unwrap_or_default());
+                }
+                "text" | "txt" | "plain" => {
+                    print!("{}", card.render_plain_text());
+                }
+                "md" | "markdown" => {
+                    print!("{}", card.render_markdown());
+                }
+                other => {
+                    eprintln!("Unknown --format '{other}' (expected md, json, or text)");
+                    return ExitCode::FAILURE;
+                }
+            }
+            if res.ok { ExitCode::SUCCESS } else { ExitCode::FAILURE }
         }
         "certify" => {
             let m3_post = if only_stage.is_some()
                 || resume_from_stage.is_some()
                 || optional_stop
+                || safe_restart_blocks
+                || prove_mode
                 || !stage_overrides.is_empty()
             {
                 let mut m3 = clearnc::motion::Mill3PostOptions::default();
                 m3.only_stage = only_stage.clone();
                 m3.resume_from_stage = resume_from_stage.clone();
                 m3.optional_stop_on_tool_change = optional_stop;
+                m3.safe_restart_blocks = safe_restart_blocks;
+                m3.prove_mode = prove_mode;
                 m3.stage_overrides = stage_overrides.clone();
                 Some(m3)
             } else {
@@ -434,7 +504,29 @@ fn main() -> ExitCode {
             run_certify(&source, controller, certifier, optimize_override, resolution, m3_post, as_json)
         }
         "inspect" => {
-            let res = compile_program_full(&source, controller, None, None, optimize_override, resolution);
+            let res = if only_stage.is_some()
+                || resume_from_stage.is_some()
+                || optional_stop
+                || safe_restart_blocks
+                || prove_mode
+                || !stage_overrides.is_empty()
+            {
+                let mut opts = clearnc::motion::CompileOptions {
+                    controller: controller.map(str::to_string),
+                    optimize_tool_changes: optimize_override,
+                    resolution: resolution.map(str::to_string),
+                    ..Default::default()
+                };
+                opts.mill3_post.only_stage = only_stage.clone();
+                opts.mill3_post.resume_from_stage = resume_from_stage.clone();
+                opts.mill3_post.optional_stop_on_tool_change = optional_stop;
+                opts.mill3_post.safe_restart_blocks = safe_restart_blocks;
+                opts.mill3_post.prove_mode = prove_mode;
+                opts.mill3_post.stage_overrides = stage_overrides.clone();
+                clearnc::compile_program_with_config_and_pickup(&source, &opts, None, None)
+            } else {
+                compile_program_full(&source, controller, None, None, optimize_override, resolution)
+            };
             if as_json {
                 let payload = serde_json::json!({
                     "ok": res.ok,
@@ -445,6 +537,7 @@ fn main() -> ExitCode {
                     "optimization": res.optimization,
                     "gcode_verification": res.gcode_verification,
                     "process_health": res.process_health,
+                    "setup_card": res.setup_card,
                     "source_map": res.source_map,
                     "validation": res.validation,
                 });
@@ -489,6 +582,11 @@ fn main() -> ExitCode {
                         "  [Setup {} / Step {}] {} (src line {} -> NC lines {}-{})",
                         e.setup_index, e.step_index, e.step_title, e.source_line, e.gcode_start_line, e.gcode_end_line
                     );
+                }
+            }
+            if emit_setup_card {
+                if let Some(ref card) = res.setup_card {
+                    println!("\n{}", card.render_markdown());
                 }
             }
             ExitCode::SUCCESS

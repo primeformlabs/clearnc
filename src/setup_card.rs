@@ -1,0 +1,1315 @@
+//! Structured Pre-Flight Setup Card (`PreFlightSetupCard`) for ClearNC shop-floor readiness.
+//!
+//! Generates a deterministic, machine- and setup-aware pre-flight operator packet from an
+//! [`ExpandedProgram`] + [`MotionPlan`], serializable to JSON and renderable to crisp Markdown
+//! or plain text:
+//! - Program metadata (name, flavor, material, machine/controller, cycle time, tool changes)
+//! - Raw stock dimensions & datum pickup instructions (G54/G55 corner/center, visual margin)
+//! - Per-setup & per-stage workholding, strap-clamp layout (positions/edges/bite/Z-top),
+//!   parallels/under-supports, and `M00` swap checkpoints
+//! - Tool crib & minimum required stickout table (T/H/D, type, dia, flute len, min stickout,
+//!   deepest Z-min reached, max RPM, max feed)
+//! - Mid-stage & first-article caliper inspection checkpoints (finished Z faces, outer profile
+//!   XY dims, tightest holes/slots, part thickness)
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt::Write as _;
+
+use serde::{Deserialize, Serialize};
+
+use crate::datum_frame::{
+    resolve_mill3_xy_datum, resolve_setup_work_offsets, DatumPickupMode, XZeroKind, YZeroKind,
+};
+use crate::expander::{EvalVal, EvaluatedContour, ExpandedProgram, ExpandedSetup};
+use crate::geom2d::{contour_to_polygon, polygon_bounds};
+use crate::machines::resolve_machine;
+use crate::motion::{Mill3PostOptions, MotionPlan, ToolSlot, ToolingMap};
+use crate::units::Dimension;
+use crate::workholding_stages::{
+    compute_clamp_grip, extract_stage_config_for_setup, extract_under_supports, parse_clamp_eval,
+    setup_workpiece_xy_bounds, StageClamp, WorkpieceXyBounds,
+};
+
+/// Minimum axial holder-to-workpiece clearance margin (mm) added to deepest cut depth when
+/// recommending minimum tool stickout from collet/holder nose.
+const STICKOUT_CLEARANCE_MM: f64 = 5.0;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StockSetupSummary {
+    pub form: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_x_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_y_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_z_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub od_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub length_mm: Option<f64>,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetupDatumCard {
+    pub work_offset: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub work_offsets: Vec<String>,
+    pub x_zero: String,
+    pub y_zero: String,
+    pub z_zero: String,
+    pub pickup_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visual_margin_mm: Option<f64>,
+    pub instructions: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ParallelSupportCard {
+    pub name: String,
+    pub x_min_mm: f64,
+    pub x_max_mm: f64,
+    pub y_min_mm: f64,
+    pub y_max_mm: f64,
+    pub z_top_mm: f64,
+    pub z_bottom_mm: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClampLayoutCard {
+    pub name: String,
+    pub center_x_mm: f64,
+    pub center_y_mm: f64,
+    pub size_x_mm: f64,
+    pub size_y_mm: f64,
+    pub z_top_mm: f64,
+    pub edge: String,
+    pub bite_mm: f64,
+    pub overhang_mm: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkholdingStageCard {
+    pub stage_index: usize,
+    pub stage_name: String,
+    pub clamps: Vec<ClampLayoutCard>,
+    pub max_clamp_z_top_mm: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SwapCheckpointCard {
+    pub step_title: String,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub install_clamps: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub release_clamps: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checklist: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetupCard {
+    pub setup_index: usize,
+    pub title: String,
+    pub orientation: String,
+    pub workholding_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_setup: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retract_z_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clearance_z_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parallels_top_z_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parallels: Vec<ParallelSupportCard>,
+    pub datum: SetupDatumCard,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stages: Vec<WorkholdingStageCard>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub swap_checkpoints: Vec<SwapCheckpointCard>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolCribEntry {
+    pub tool_number: usize,
+    pub h_offset: usize,
+    pub d_offset: usize,
+    pub name: String,
+    pub tool_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diameter_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flute_length_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declared_reach_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder_dia_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deepest_z_min_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_required_stickout_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rpm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_feed_mm_min: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub setups_used: Vec<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InspectionCheckpoint {
+    pub setup_index: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    pub category: String,
+    pub feature: String,
+    pub nominal_mm: String,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreFlightSetupCard {
+    pub program_name: String,
+    pub flavor: String,
+    pub material: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardness_hb: Option<f64>,
+    pub controller: String,
+    pub machine_label: String,
+    pub estimated_cycle_seconds: f64,
+    pub estimated_cycle_display: String,
+    pub total_tool_changes: usize,
+    pub setup_count: usize,
+    pub prove_mode: bool,
+    pub safe_restart_blocks: bool,
+    pub stock: StockSetupSummary,
+    pub setups: Vec<SetupCard>,
+    pub tools: Vec<ToolCribEntry>,
+    pub inspection_checkpoints: Vec<InspectionCheckpoint>,
+}
+
+fn r1(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
+}
+
+fn r2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+fn r3(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
+}
+
+fn eval_mm(v: Option<&EvalVal>) -> Option<f64> {
+    v.and_then(EvalVal::as_qty)
+        .filter(|q| matches!(q.dimension, Dimension::Length | Dimension::Diameter | Dimension::Count))
+        .map(|q| q.value)
+}
+
+fn format_duration_display(seconds: f64) -> String {
+    let total = seconds.max(0.0).round() as u64;
+    let hrs = total / 3600;
+    let mins = (total % 3600) / 60;
+    let secs = total % 60;
+    if hrs > 0 {
+        format!("{hrs}h {mins:02}m {secs:02}s")
+    } else if mins > 0 {
+        format!("{mins}m {secs:02}s")
+    } else {
+        format!("{secs}s")
+    }
+}
+
+fn build_stock_summary(prog: &ExpandedProgram) -> StockSetupSummary {
+    let form = prog
+        .stock
+        .get("form")
+        .and_then(EvalVal::as_str)
+        .unwrap_or("block")
+        .to_string();
+
+    let (mut sx, mut sy, mut sz) = (None, None, None);
+    if let Some(EvalVal::Tuple(t)) = prog.stock.get("size") {
+        if t.len() >= 3 {
+            sx = eval_mm(t.first()).map(r3);
+            sy = eval_mm(t.get(1)).map(r3);
+            sz = eval_mm(t.get(2)).map(r3);
+        }
+    }
+    let od = eval_mm(prog.stock.get("od").or_else(|| prog.stock.get("dia"))).map(r3);
+    let id = eval_mm(prog.stock.get("id").or_else(|| prog.stock.get("bore_dia"))).map(r3);
+    let len = eval_mm(prog.stock.get("length").or_else(|| prog.stock.get("len"))).map(r3);
+
+    let summary = match (sx, sy, sz, od, id, len) {
+        (Some(x), Some(y), Some(z), _, _, _) => {
+            format!("{form} {x:.1} x {y:.1} x {z:.1} mm")
+        }
+        (_, _, _, Some(d), Some(bi), Some(l)) if bi > 0.0 => {
+            format!("{form} OD {d:.1} mm x ID {bi:.1} mm x L {l:.1} mm")
+        }
+        (_, _, _, Some(d), _, Some(l)) => {
+            format!("{form} OD {d:.1} mm x L {l:.1} mm")
+        }
+        (_, _, _, Some(d), _, None) => {
+            format!("{form} OD {d:.1} mm")
+        }
+        _ => form.clone(),
+    };
+
+    StockSetupSummary {
+        form,
+        size_x_mm: sx,
+        size_y_mm: sy,
+        size_z_mm: sz,
+        od_mm: od,
+        id_mm: id,
+        length_mm: len,
+        summary,
+    }
+}
+
+fn describe_x_zero(x: XZeroKind) -> &'static str {
+    x.canonical_str()
+}
+
+fn describe_y_zero(y: YZeroKind) -> &'static str {
+    y.canonical_str()
+}
+
+fn clamp_edge_label(c: &StageClamp, bounds: &WorkpieceXyBounds) -> String {
+    let cx = 0.5 * (c.x_min + c.x_max);
+    let cy = 0.5 * (c.y_min + c.y_max);
+    let grip = compute_clamp_grip(c, bounds);
+    if grip.strictly_inside {
+        return "interior".into();
+    }
+    match grip.axis {
+        Some('x') => {
+            if cx >= 0.5 * (bounds.effective[0] + bounds.effective[1]) {
+                "+X".into()
+            } else {
+                "-X".into()
+            }
+        }
+        Some('y') => {
+            if cy >= 0.5 * (bounds.effective[2] + bounds.effective[3]) {
+                "+Y".into()
+            } else {
+                "-Y".into()
+            }
+        }
+        _ => {
+            let dx_pos = (bounds.effective[1] - cx).abs();
+            let dx_neg = (cx - bounds.effective[0]).abs();
+            let dy_pos = (bounds.effective[3] - cy).abs();
+            let dy_neg = (cy - bounds.effective[2]).abs();
+            let min_d = dx_pos.min(dx_neg).min(dy_pos).min(dy_neg);
+            if (min_d - dx_pos).abs() < 1e-6 {
+                "+X".into()
+            } else if (min_d - dx_neg).abs() < 1e-6 {
+                "-X".into()
+            } else if (min_d - dy_pos).abs() < 1e-6 {
+                "+Y".into()
+            } else {
+                "-Y".into()
+            }
+        }
+    }
+}
+
+fn clamp_to_card(c: &StageClamp, bounds: &WorkpieceXyBounds) -> ClampLayoutCard {
+    let grip = compute_clamp_grip(c, bounds);
+    ClampLayoutCard {
+        name: c.name.clone(),
+        center_x_mm: r2(0.5 * (c.x_min + c.x_max)),
+        center_y_mm: r2(0.5 * (c.y_min + c.y_max)),
+        size_x_mm: r2((c.x_max - c.x_min).max(0.0)),
+        size_y_mm: r2((c.y_max - c.y_min).max(0.0)),
+        z_top_mm: r2(c.z_top),
+        edge: clamp_edge_label(c, bounds),
+        bite_mm: r2(grip.bite_mm),
+        overhang_mm: r2(grip.overhang_mm),
+    }
+}
+
+fn extract_single_stage_clamps(setup: &ExpandedSetup) -> Vec<StageClamp> {
+    let mut out = Vec::new();
+    if let Some(EvalVal::List(items)) = setup.workholding.get("keep_out") {
+        for (i, item) in items.iter().enumerate() {
+            if let Some(c) = parse_clamp_eval(item, i) {
+                out.push(c);
+            }
+        }
+    }
+    out
+}
+
+fn build_setup_card(
+    prog: &ExpandedProgram,
+    setup: &ExpandedSetup,
+    plan: &MotionPlan,
+    mill3_post: &Mill3PostOptions,
+) -> SetupCard {
+    let setup_motion = plan.setups.iter().find(|s| s.index == setup.index);
+    let work_offset = mill3_post
+        .work_offsets
+        .get(&setup.index)
+        .cloned()
+        .or_else(|| setup_motion.map(|s| s.work_offset.clone()))
+        .or_else(|| {
+            setup
+                .datum
+                .get("work_offset")
+                .and_then(EvalVal::as_str)
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "G54".into());
+
+    let work_offsets = if prog.flavor == "mill_3axis" {
+        let wos = resolve_setup_work_offsets(setup);
+        if wos.len() >= 2 { wos } else { Vec::new() }
+    } else {
+        Vec::new()
+    };
+
+    let workholding_type = setup
+        .workholding
+        .get("type")
+        .and_then(EvalVal::as_str)
+        .unwrap_or("fixture")
+        .to_string();
+    let from_setup = setup
+        .workholding
+        .get("from_setup")
+        .and_then(EvalVal::as_qty)
+        .map(|q| q.value.round().max(1.0) as usize);
+    let flip = setup
+        .workholding
+        .get("flip")
+        .and_then(EvalVal::as_str)
+        .map(str::to_string);
+    let retract_z_mm = eval_mm(setup.safety.get("retract_z")).map(r3);
+    let clearance_z_mm = eval_mm(setup.safety.get("clearance_z")).map(r3);
+    let parallels_top_z_mm = eval_mm(setup.workholding.get("parallels_top_z")).map(r3);
+
+    // Build datum instructions
+    let mut instructions: Vec<String> = Vec::new();
+    let (x_zero, y_zero, z_zero, pickup_mode, visual_margin_mm) = if prog.flavor == "mill_3axis" {
+        let frame = resolve_mill3_xy_datum(prog, setup);
+        let xz = setup
+            .datum
+            .get("x_zero")
+            .and_then(EvalVal::as_str)
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| describe_x_zero(frame.x_zero).to_string());
+        let yz = setup
+            .datum
+            .get("y_zero")
+            .and_then(EvalVal::as_str)
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| describe_y_zero(frame.y_zero).to_string());
+        let zz = setup
+            .datum
+            .get("z_zero")
+            .and_then(EvalVal::as_str)
+            .unwrap_or("finished_top_face")
+            .to_string();
+        let (pm, vm) = if frame.pickup_mode == DatumPickupMode::RoughVisual {
+            ("rough_visual".to_string(), Some(r2(frame.visual_margin_mm)))
+        } else {
+            ("standard".to_string(), None)
+        };
+
+        if let Some(corner) = frame.corner_name {
+            instructions.push(format!(
+                "Set {work_offset} XY origin at corner '{corner}' (X={xz}, Y={yz})."
+            ));
+        } else {
+            instructions.push(format!(
+                "Set {work_offset} XY origin: X0 = {xz}, Y0 = {yz}."
+            ));
+        }
+        if let Some(margin) = vm {
+            instructions.push(format!(
+                "Rough visual pickup mode active: +/-{margin:.1} mm stock margin verified clear before cutting."
+            ));
+        }
+        if let Some(pz) = parallels_top_z_mm {
+            let part_t = eval_mm(setup.datum.get("part_thickness")).unwrap_or(pz.abs());
+            instructions.push(format!(
+                "Set {work_offset} Z0 = {zz} (parallels top at Z={pz:.3} mm -> Z0 = parallels + {:.3} mm).",
+                part_t
+            ));
+        } else {
+            instructions.push(format!("Set {work_offset} Z0 at {zz}."));
+        }
+        (xz, yz, zz, pm, vm)
+    } else {
+        let xz = setup
+            .datum
+            .get("x_zero")
+            .and_then(EvalVal::as_str)
+            .unwrap_or("spindle_center")
+            .to_string();
+        let yz = setup
+            .datum
+            .get("y_zero")
+            .and_then(EvalVal::as_str)
+            .unwrap_or("spindle_center")
+            .to_string();
+        let zz = setup
+            .datum
+            .get("z_zero")
+            .and_then(EvalVal::as_str)
+            .unwrap_or("finished_front_face")
+            .to_string();
+        instructions.push(format!("Set {work_offset} datum: X0={xz}, Y0={yz}, Z0={zz}."));
+        (xz, yz, zz, "standard".to_string(), None)
+    };
+
+    // Include explicit locate_datum manual notes from setup steps
+    for st in &setup.steps {
+        for op in &st.ops {
+            if op.kind == "locate_datum" {
+                if let Some(note) = op.fields.get("manual_note").and_then(EvalVal::as_str) {
+                    if !instructions.iter().any(|existing| existing == note) {
+                        instructions.push(note.to_string());
+                    }
+                }
+            }
+        }
+    }
+    if let Some(sm) = setup_motion {
+        for c in &sm.datum_comments {
+            if !instructions.iter().any(|existing| existing == c) {
+                instructions.push(c.clone());
+            }
+        }
+    }
+
+    // Extract parallels / under-supports
+    let parallels: Vec<ParallelSupportCard> = extract_under_supports(prog, setup)
+        .into_iter()
+        .map(|u| ParallelSupportCard {
+            name: u.name,
+            x_min_mm: r2(u.x_min),
+            x_max_mm: r2(u.x_max),
+            y_min_mm: r2(u.y_min),
+            y_max_mm: r2(u.y_max),
+            z_top_mm: r2(u.z_top),
+            z_bottom_mm: r2(u.z_bottom),
+        })
+        .collect();
+
+    // Extract per-stage or single-stage clamp layout
+    let bounds = setup_workpiece_xy_bounds(prog, setup);
+    let stages: Vec<WorkholdingStageCard> = if let Some(cfg) = extract_stage_config_for_setup(setup)
+    {
+        cfg.stages
+            .iter()
+            .enumerate()
+            .map(|(idx, st)| {
+                let clamps: Vec<ClampLayoutCard> = st
+                    .clamps
+                    .iter()
+                    .map(|c| clamp_to_card(c, &bounds))
+                    .collect();
+                let max_z = clamps
+                    .iter()
+                    .map(|c| c.z_top_mm)
+                    .fold(0.0_f64, f64::max);
+                WorkholdingStageCard {
+                    stage_index: idx + 1,
+                    stage_name: st.name.clone(),
+                    clamps,
+                    max_clamp_z_top_mm: r2(max_z),
+                }
+            })
+            .collect()
+    } else {
+        let single = extract_single_stage_clamps(setup);
+        if single.is_empty() {
+            Vec::new()
+        } else {
+            let clamps: Vec<ClampLayoutCard> = single
+                .iter()
+                .map(|c| clamp_to_card(c, &bounds))
+                .collect();
+            let max_z = clamps
+                .iter()
+                .map(|c| c.z_top_mm)
+                .fold(0.0_f64, f64::max);
+            vec![WorkholdingStageCard {
+                stage_index: 1,
+                stage_name: "Stage 1 (Single Setup)".into(),
+                clamps,
+                max_clamp_z_top_mm: r2(max_z),
+            }]
+        }
+    };
+
+    // Extract M00 swap / pause checkpoints from compiled MotionPlan
+    let mut swap_checkpoints: Vec<SwapCheckpointCard> = Vec::new();
+    if let Some(sm) = setup_motion {
+        for mv in &sm.moves {
+            if mv.kind != "pause" {
+                continue;
+            }
+            let is_swap = mv.op_kind == "clamp_swap"
+                || mv.op_kind == "reclamp"
+                || mv.meta["checkpoint"]["kind"]
+                    .as_str()
+                    .is_some_and(|k| matches!(k, "clamp_swap" | "reclamp" | "flip"));
+            if !is_swap {
+                continue;
+            }
+            let reason = mv.meta["reason"]
+                .as_str()
+                .unwrap_or("OPERATOR CLAMP SWAP")
+                .to_string();
+            let install_clamps: Vec<String> = mv.meta["install_clamps"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let release_clamps: Vec<String> = mv.meta["release_clamps"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let checklist: Vec<String> = mv.meta["checklist"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            swap_checkpoints.push(SwapCheckpointCard {
+                step_title: mv.step_title.clone(),
+                reason,
+                install_clamps,
+                release_clamps,
+                checklist,
+            });
+        }
+    }
+
+    SetupCard {
+        setup_index: setup.index,
+        title: setup.title.clone(),
+        orientation: setup.orientation.clone(),
+        workholding_type,
+        from_setup,
+        flip,
+        retract_z_mm,
+        clearance_z_mm,
+        parallels_top_z_mm,
+        parallels,
+        datum: SetupDatumCard {
+            work_offset,
+            work_offsets,
+            x_zero,
+            y_zero,
+            z_zero,
+            pickup_mode,
+            visual_margin_mm,
+            instructions,
+        },
+        stages,
+        swap_checkpoints,
+    }
+}
+
+#[derive(Default)]
+struct ToolRuntimeStats {
+    deepest_z: Option<f64>,
+    highest_cut_z: Option<f64>,
+    max_rpm: Option<f64>,
+    max_feed: Option<f64>,
+    setups: BTreeSet<usize>,
+}
+
+fn build_tool_crib(
+    prog: &ExpandedProgram,
+    plan: &MotionPlan,
+    slot_map: &HashMap<String, ToolSlot>,
+) -> Vec<ToolCribEntry> {
+    let mut stats: HashMap<String, ToolRuntimeStats> = HashMap::new();
+
+    for setup in &plan.setups {
+        let mut active_tool: Option<String> = None;
+        for mv in &setup.moves {
+            if mv.kind == "tool_change" {
+                active_tool = mv.tool_name.clone();
+                if let Some(ref tn) = active_tool {
+                    stats.entry(tn.clone()).or_default().setups.insert(setup.index);
+                }
+                continue;
+            }
+            let Some(tn) = mv.tool_name.as_deref().or(active_tool.as_deref()) else {
+                continue;
+            };
+            let st = stats.entry(tn.to_string()).or_default();
+            st.setups.insert(setup.index);
+
+            if let Some(rpm) = mv.spindle_rpm {
+                if rpm > 0.0 {
+                    st.max_rpm = Some(st.max_rpm.map_or(rpm, |cur| cur.max(rpm)));
+                }
+            }
+            let is_cut = matches!(
+                mv.kind.as_str(),
+                "linear"
+                    | "arc_cw"
+                    | "arc_ccw"
+                    | "cycle_drill"
+                    | "cycle_peck"
+                    | "cycle_tap"
+                    | "thread_pass"
+                    | "groove"
+            );
+            if is_cut {
+                if let Some(f) = mv.feed {
+                    if f > 0.0 {
+                        st.max_feed = Some(st.max_feed.map_or(f, |cur| cur.max(f)));
+                    }
+                }
+                if let Some(z) = mv.z {
+                    st.deepest_z = Some(st.deepest_z.map_or(z, |cur| cur.min(z)));
+                    st.highest_cut_z = Some(st.highest_cut_z.map_or(z, |cur| cur.max(z)));
+                }
+            }
+        }
+    }
+
+    // Collect every tool actually used in the plan (or declared if plan has none)
+    let mut tool_names: Vec<String> = Vec::new();
+    for tn in &plan.tools_used {
+        if !tool_names.contains(tn) {
+            tool_names.push(tn.clone());
+        }
+    }
+    if tool_names.is_empty() {
+        for tn in &prog.tools_declared {
+            if !tool_names.contains(tn) {
+                tool_names.push(tn.clone());
+            }
+        }
+    }
+
+    let mut entries: Vec<ToolCribEntry> = Vec::new();
+    for tn in tool_names {
+        let slot = slot_map.get(&tn).copied().unwrap_or_else(|| ToolSlot::simple(1));
+        let tf = prog.tools.get(&tn);
+        let tool_type = tf
+            .and_then(|m| m.get("type"))
+            .and_then(EvalVal::as_str)
+            .unwrap_or("tool")
+            .to_string();
+        let diameter_mm = tf.and_then(|m| eval_mm(m.get("dia"))).map(r3);
+        let flute_length_mm = tf
+            .and_then(|m| eval_mm(m.get("flute_len").or_else(|| m.get("max_depth"))))
+            .map(r2);
+        let declared_reach_mm = tf
+            .and_then(|m| eval_mm(m.get("reach").or_else(|| m.get("stickout"))))
+            .map(r2);
+        let holder_dia_mm = tf.and_then(|m| eval_mm(m.get("holder_dia"))).map(r2);
+        let material = tf
+            .and_then(|m| m.get("material"))
+            .and_then(EvalVal::as_str)
+            .map(str::to_string);
+
+        let rt = stats.get(&tn);
+        let deepest_z_min_mm = rt.and_then(|s| s.deepest_z).map(r3);
+        let min_required_stickout_mm = match deepest_z_min_mm {
+            Some(z_min) => {
+                let top_ref = rt
+                    .and_then(|s| s.highest_cut_z)
+                    .map(|z_hi| z_hi.max(0.0))
+                    .unwrap_or(0.0);
+                let cut_depth = (top_ref - z_min).max(z_min.abs());
+                let raw_req = cut_depth + STICKOUT_CLEARANCE_MM;
+                let with_flute = flute_length_mm.map_or(raw_req, |fl| raw_req.max(fl + 2.0));
+                Some(r1(with_flute))
+            }
+            None => flute_length_mm.map(|fl| r1(fl + 2.0)),
+        };
+
+        entries.push(ToolCribEntry {
+            tool_number: slot.tool_number,
+            h_offset: slot.h_offset(),
+            d_offset: slot.d_offset(),
+            name: tn,
+            tool_type,
+            diameter_mm,
+            flute_length_mm,
+            declared_reach_mm,
+            holder_dia_mm,
+            material,
+            deepest_z_min_mm,
+            min_required_stickout_mm,
+            max_rpm: rt.and_then(|s| s.max_rpm).map(|v| v.round()),
+            max_feed_mm_min: rt.and_then(|s| s.max_feed).map(r1),
+            setups_used: rt
+                .map(|s| s.setups.iter().copied().collect())
+                .unwrap_or_default(),
+        });
+    }
+
+    entries.sort_by_key(|e| (e.tool_number, e.name.clone()));
+    entries
+}
+
+fn contour_bbox_dims(cont: &EvaluatedContour) -> Option<(f64, f64, bool)> {
+    // Check if single circle item -> return diameter
+    if cont.items.len() == 1 && cont.items[0].kind == "circle" {
+        let dia = eval_mm(cont.items[0].fields.get("dia"))
+            .or_else(|| eval_mm(cont.items[0].fields.get("rad")).map(|r| r * 2.0))?;
+        return Some((dia, dia, true));
+    }
+    let poly = contour_to_polygon(cont)?;
+    let (x0, x1, y0, y1) = polygon_bounds(&poly)?;
+    Some(((x1 - x0).abs(), (y1 - y0).abs(), false))
+}
+
+fn build_inspection_checkpoints(prog: &ExpandedProgram) -> Vec<InspectionCheckpoint> {
+    let mut out: Vec<InspectionCheckpoint> = Vec::new();
+    let mut seen_keys: BTreeSet<String> = BTreeSet::new();
+
+    for setup in &prog.setups {
+        let stage_cfg = extract_stage_config_for_setup(setup);
+        let first_stage_name = stage_cfg
+            .as_ref()
+            .and_then(|c| c.stages.first())
+            .map(|s| s.name.clone());
+        let final_stage_name = stage_cfg
+            .as_ref()
+            .and_then(|c| c.stages.last())
+            .map(|s| s.name.clone());
+
+        // Track finished face Z heights per setup
+        let mut face_min_to_z: Option<f64> = None;
+        let mut face_max_from_z: Option<f64> = None;
+        let mut drilled_dias: BTreeMap<String, (f64, f64, usize)> = BTreeMap::new(); // key -> (dia, max_depth, count)
+
+        for step in &setup.steps {
+            for op in &step.ops {
+                match op.kind.as_str() {
+                    "face_mill" => {
+                        if let Some(tz) = eval_mm(op.fields.get("to_z")) {
+                            face_min_to_z = Some(face_min_to_z.map_or(tz, |c| c.min(tz)));
+                        }
+                        if let Some(fz) = eval_mm(op.fields.get("from_z")) {
+                            face_max_from_z = Some(face_max_from_z.map_or(fz, |c| c.max(fz)));
+                        }
+                    }
+                    "profile_outside" => {
+                        let leave = eval_mm(op.fields.get("leave_wall")).unwrap_or(0.0);
+                        if leave > 1e-4 {
+                            continue;
+                        }
+                        if let Some(cname) = op.fields.get("contour").and_then(EvalVal::as_str) {
+                            let key = format!("S{}:outer:{cname}", setup.index);
+                            if seen_keys.insert(key) {
+                                if let Some(cont) = prog.contours.get(cname) {
+                                    if let Some((dx, dy, is_circ)) = contour_bbox_dims(cont) {
+                                        let z_bot = eval_mm(op.fields.get("z_bottom"));
+                                        let nom = if is_circ {
+                                            format!("OD {:.2} mm", dx)
+                                        } else {
+                                            format!("{:.2} x {:.2} mm (X x Y)", dx, dy)
+                                        };
+                                        let depth_note = z_bot
+                                            .map(|zb| format!("to Z={zb:.2} mm; verify wear offset D before full batch"))
+                                            .unwrap_or_else(|| "verify wear offset D before full batch".into());
+                                        out.push(InspectionCheckpoint {
+                                            setup_index: setup.index,
+                                            stage: final_stage_name.clone().or_else(|| Some(format!("Setup {}", setup.index))),
+                                            category: "outer_profile".into(),
+                                            feature: cname.to_string(),
+                                            nominal_mm: nom,
+                                            note: depth_note,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    "profile_inside" | "pocket" => {
+                        let leave = eval_mm(op.fields.get("leave_wall")).unwrap_or(0.0);
+                        if leave > 1e-4 {
+                            continue;
+                        }
+                        let cname_opt = op
+                            .fields
+                            .get("contour")
+                            .or_else(|| op.fields.get("boundary"))
+                            .and_then(EvalVal::as_str);
+                        if let Some(cname) = cname_opt {
+                            let key = format!("S{}:inner:{cname}", setup.index);
+                            if seen_keys.insert(key) {
+                                if let Some(cont) = prog.contours.get(cname) {
+                                    if let Some((dx, dy, is_circ)) = contour_bbox_dims(cont) {
+                                        let z_bot = eval_mm(op.fields.get("z_bottom"));
+                                        let z_top = eval_mm(op.fields.get("z_top")).unwrap_or(0.0);
+                                        let depth = z_bot.map(|zb| (z_top - zb).abs());
+                                        let (cat, nom) = if is_circ {
+                                            let d_str = depth
+                                                .map(|dp| format!("DIA {:.2} mm x {:.2} mm deep", dx, dp))
+                                                .unwrap_or_else(|| format!("DIA {:.2} mm", dx));
+                                            ("hole_bore", d_str)
+                                        } else {
+                                            let w = dx.min(dy);
+                                            let l = dx.max(dy);
+                                            let d_str = depth
+                                                .map(|dp| format!("W {:.2} x L {:.2} x D {:.2} mm", w, l, dp))
+                                                .unwrap_or_else(|| format!("W {:.2} x L {:.2} mm", w, l));
+                                            ("slot_or_pocket", d_str)
+                                        };
+                                        out.push(InspectionCheckpoint {
+                                            setup_index: setup.index,
+                                            stage: final_stage_name.clone().or_else(|| Some(format!("Setup {}", setup.index))),
+                                            category: cat.into(),
+                                            feature: cname.to_string(),
+                                            nominal_mm: nom,
+                                            note: "Check bore/slot width with pin gauge or caliper on first article".into(),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    "drill" | "peck_drill" => {
+                        if let Some(tname) = op.fields.get("tool").and_then(EvalVal::as_str) {
+                            let is_spot = prog
+                                .tools
+                                .get(tname)
+                                .and_then(|m| m.get("type"))
+                                .and_then(EvalVal::as_str)
+                                == Some("spot_drill");
+                            if is_spot {
+                                continue;
+                            }
+                            let dia = prog
+                                .tools
+                                .get(tname)
+                                .and_then(|m| eval_mm(m.get("dia")))
+                                .unwrap_or(0.0);
+                            let depth = eval_mm(op.fields.get("depth")).unwrap_or(0.0);
+                            if dia > 0.0 {
+                                let count = match op.fields.get("at") {
+                                    Some(EvalVal::List(pts)) => pts.len().max(1),
+                                    Some(EvalVal::Ident(pname)) | Some(EvalVal::Str(pname)) => {
+                                        prog.points.get(pname).map(|p| p.len()).unwrap_or(1)
+                                    }
+                                    _ => 1,
+                                };
+                                let key = format!("{dia:.2}");
+                                let entry = drilled_dias.entry(key).or_insert((dia, depth, 0));
+                                entry.1 = entry.1.max(depth);
+                                entry.2 += count;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if let Some(tz) = face_min_to_z {
+            let from_str = face_max_from_z
+                .map(|fz| format!(" (stock +{fz:.2} -> {tz:+.3} mm)"))
+                .unwrap_or_default();
+            out.push(InspectionCheckpoint {
+                setup_index: setup.index,
+                stage: first_stage_name
+                    .clone()
+                    .or_else(|| Some(format!("Setup {}", setup.index))),
+                category: "face_height".into(),
+                feature: format!("Setup {} finished top face", setup.index),
+                nominal_mm: format!("Z = {tz:.3} mm{from_str}"),
+                note: if setup.index > 1 {
+                    if let Some(t) = eval_mm(setup.datum.get("part_thickness")) {
+                        format!("Verify overall part thickness = {t:.2} mm with micrometer across plate")
+                    } else {
+                        "Verify face cleanup, flatness, and step blend across clamp stages".into()
+                    }
+                } else {
+                    "Verify face cleanup and flatness before proceeding to profile/holes".into()
+                },
+            });
+        }
+
+        if let Some(t) = eval_mm(setup.datum.get("part_thickness")) {
+            let key = format!("S{}:thickness", setup.index);
+            if seen_keys.insert(key) {
+                out.push(InspectionCheckpoint {
+                    setup_index: setup.index,
+                    stage: final_stage_name.clone().or_else(|| Some(format!("Setup {}", setup.index))),
+                    category: "thickness".into(),
+                    feature: "Finished overall part thickness".into(),
+                    nominal_mm: format!("{t:.2} mm"),
+                    note: "Measure thickness at both ends and center after final facing pass".into(),
+                });
+            }
+        }
+
+        for (_k, (dia, max_d, count)) in drilled_dias {
+            out.push(InspectionCheckpoint {
+                setup_index: setup.index,
+                stage: final_stage_name.clone().or_else(|| Some(format!("Setup {}", setup.index))),
+                category: "drilled_holes".into(),
+                feature: format!("{count}x DIA {dia:.2} mm drilled holes"),
+                nominal_mm: format!("DIA {dia:.2} mm x max depth {max_d:.2} mm"),
+                note: "Verify drill diameter, depth, and through-breakout on first article".into(),
+            });
+        }
+    }
+
+    // Keep checkpoint list concise & prioritized (deduped, ordered by setup then category)
+    out
+}
+
+/// Generate a complete [`PreFlightSetupCard`] for any compiled ClearNC program.
+pub fn generate_setup_card(
+    prog: &ExpandedProgram,
+    plan: &MotionPlan,
+    controller: &str,
+    tooling_map: Option<&ToolingMap>,
+    estimated_cycle_seconds: f64,
+    mill3_post: &Mill3PostOptions,
+) -> PreFlightSetupCard {
+    let slot_map = plan.resolve_tool_slot_map(tooling_map);
+    let machine_label = resolve_machine(controller)
+        .map(|m| m.header_label())
+        .unwrap_or_else(|| controller.to_ascii_uppercase());
+
+    let total_tool_changes: usize = plan
+        .setups
+        .iter()
+        .map(|s| s.moves.iter().filter(|m| m.kind == "tool_change").count())
+        .sum();
+
+    let stock = build_stock_summary(prog);
+    let setups: Vec<SetupCard> = prog
+        .setups
+        .iter()
+        .map(|s| build_setup_card(prog, s, plan, mill3_post))
+        .collect();
+    let tools = build_tool_crib(prog, plan, &slot_map);
+    let inspection_checkpoints = build_inspection_checkpoints(prog);
+
+    PreFlightSetupCard {
+        program_name: prog.name.clone(),
+        flavor: prog.flavor.clone(),
+        material: prog.material.clone(),
+        hardness_hb: prog.hardness_hb,
+        controller: controller.to_string(),
+        machine_label,
+        estimated_cycle_seconds: r1(estimated_cycle_seconds),
+        estimated_cycle_display: format_duration_display(estimated_cycle_seconds),
+        total_tool_changes,
+        setup_count: setups.len(),
+        prove_mode: mill3_post.prove_mode,
+        safe_restart_blocks: mill3_post.safe_restart_blocks || mill3_post.prove_mode,
+        stock,
+        setups,
+        tools,
+        inspection_checkpoints,
+    }
+}
+
+impl PreFlightSetupCard {
+    /// Render this setup card as crisp, shop-floor-ready GitHub-Flavored Markdown.
+    pub fn render_markdown(&self) -> String {
+        let mut out = String::new();
+        let _ = writeln!(out, "# Pre-Flight Setup Card: {}", self.program_name);
+        let _ = writeln!(out);
+
+        let mat_str = match self.hardness_hb {
+            Some(hb) => format!("{} ({hb:.0} HB)", self.material),
+            None => self.material.clone(),
+        };
+        let _ = writeln!(out, "## Program Metadata");
+        let _ = writeln!(out, "| Field | Value |");
+        let _ = writeln!(out, "|---|---|");
+        let _ = writeln!(out, "| Program | `{}` |", self.program_name);
+        let _ = writeln!(out, "| Flavor | `{}` |", self.flavor);
+        let _ = writeln!(out, "| Material | {} |", mat_str);
+        let _ = writeln!(out, "| Controller / Machine | {} (`{}`) |", self.machine_label, self.controller);
+        let _ = writeln!(out, "| Raw Stock | {} |", self.stock.summary);
+        let _ = writeln!(out, "| Setups | {} |", self.setup_count);
+        let _ = writeln!(out, "| Total Tool Changes | {} |", self.total_tool_changes);
+        let _ = writeln!(
+            out,
+            "| Estimated Cycle Time | {} ({:.1} s) |",
+            self.estimated_cycle_display, self.estimated_cycle_seconds
+        );
+        if self.prove_mode || self.safe_restart_blocks {
+            let mode_str = if self.prove_mode {
+                "First-Article Proving (`--prove`, M01 + N-block Safe-Restart + DTG checks)"
+            } else {
+                "N-Block Safe-Restart (`--safe-restart`)"
+            };
+            let _ = writeln!(out, "| Post Mode | {mode_str} |");
+        }
+        let _ = writeln!(out);
+
+        // Tool Crib & Minimum Stickout Table
+        let _ = writeln!(out, "## Tool Crib & Minimum Stickout");
+        if self.tools.is_empty() {
+            let _ = writeln!(out, "_No tools declared._");
+        } else {
+            let _ = writeln!(
+                out,
+                "| T# | H/D | Tool Name | Type | Dia (mm) | Flute Len (mm) | Min Stickout (mm) | Deepest Z (mm) | Max RPM | Max Feed (mm/min) |"
+            );
+            let _ = writeln!(out, "|---|---|---|---|---:|---:|---:|---:|---:|---:|");
+            for t in &self.tools {
+                let dia = t.diameter_mm.map(|v| format!("{v:.2}")).unwrap_or_else(|| "-".into());
+                let fl = t.flute_length_mm.map(|v| format!("{v:.1}")).unwrap_or_else(|| "-".into());
+                let st = t.min_required_stickout_mm.map(|v| format!("{v:.1}")).unwrap_or_else(|| "-".into());
+                let dz = t.deepest_z_min_mm.map(|v| format!("{v:.3}")).unwrap_or_else(|| "-".into());
+                let rpm = t.max_rpm.map(|v| format!("{v:.0}")).unwrap_or_else(|| "-".into());
+                let feed = t.max_feed_mm_min.map(|v| format!("{v:.1}")).unwrap_or_else(|| "-".into());
+                let _ = writeln!(
+                    out,
+                    "| `T{:02}` | `H{:02}/D{:02}` | `{}` | {} | {} | {} | **{}** | {} | {} | {} |",
+                    t.tool_number,
+                    t.h_offset,
+                    t.d_offset,
+                    t.name,
+                    t.tool_type,
+                    dia,
+                    fl,
+                    st,
+                    dz,
+                    rpm,
+                    feed
+                );
+            }
+        }
+        let _ = writeln!(out);
+
+        // Per-Setup Workholding, Datum, Stages, Parallels, and M00 Swaps
+        let _ = writeln!(out, "## Setups, Datum Pickup & Workholding Layout");
+        for su in &self.setups {
+            let _ = writeln!(
+                out,
+                "### Setup {}: {} (`{}` / `{}`)",
+                su.setup_index, su.title, su.orientation, su.datum.work_offset
+            );
+            let mut meta_bits = vec![format!("Workholding: `{}`", su.workholding_type)];
+            if let Some(fs) = su.from_setup {
+                meta_bits.push(format!("From Setup {fs}"));
+            }
+            if let Some(ref fl) = su.flip {
+                meta_bits.push(format!("Flip: `{fl}`"));
+            }
+            if let Some(rz) = su.retract_z_mm {
+                meta_bits.push(format!("Retract Z: `{rz:.1} mm`"));
+            }
+            if let Some(cz) = su.clearance_z_mm {
+                meta_bits.push(format!("Clearance Z: `{cz:.1} mm`"));
+            }
+            if let Some(pz) = su.parallels_top_z_mm {
+                meta_bits.push(format!("Parallels Top Z: `{pz:.2} mm`"));
+            }
+            let _ = writeln!(out, "- {}", meta_bits.join(" | "));
+            if !su.datum.work_offsets.is_empty() {
+                let _ = writeln!(out, "- Multi-Vise Offsets: `{}`", su.datum.work_offsets.join(", "));
+            }
+            if let Some(vm) = su.datum.visual_margin_mm {
+                let _ = writeln!(
+                    out,
+                    "- Datum Pickup Mode: `rough_visual` (visual margin: `+/-{vm:.1} mm`)"
+                );
+            }
+            let _ = writeln!(out, "- **Datum Pickup Instructions:**");
+            for instr in &su.datum.instructions {
+                let _ = writeln!(out, "  - {instr}");
+            }
+
+            if !su.parallels.is_empty() {
+                let _ = writeln!(out, "- **Parallels / Under-Supports:**");
+                let _ = writeln!(out, "  | Name | X Span (mm) | Y Span (mm) | Z Top (mm) | Z Bottom (mm) |");
+                let _ = writeln!(out, "  |---|---|---|---|---|");
+                for p in &su.parallels {
+                    let _ = writeln!(
+                        out,
+                        "  | `{}` | {:.1}..{:.1} | {:.1}..{:.1} | {:.2} | {:.2} |",
+                        p.name, p.x_min_mm, p.x_max_mm, p.y_min_mm, p.y_max_mm, p.z_top_mm, p.z_bottom_mm
+                    );
+                }
+            }
+
+            if !su.stages.is_empty() {
+                for st in &su.stages {
+                    let _ = writeln!(
+                        out,
+                        "- **Stage {}: {}** ({} clamp(s), max clamp Z-top = `{:.1} mm`)",
+                        st.stage_index,
+                        st.stage_name,
+                        st.clamps.len(),
+                        st.max_clamp_z_top_mm
+                    );
+                    let _ = writeln!(
+                        out,
+                        "  | Clamp | Edge | Center (X, Y) mm | Size (X x Y) mm | Bite (mm) | Overhang (mm) | Z-Top (mm) |"
+                    );
+                    let _ = writeln!(out, "  |---|---|---|---:|---:|---:|---:|");
+                    for c in &st.clamps {
+                        let _ = writeln!(
+                            out,
+                            "  | `{}` | {} | ({:.1}, {:.1}) | {:.1} x {:.1} | {:.1} | {:.1} | {:.1} |",
+                            c.name,
+                            c.edge,
+                            c.center_x_mm,
+                            c.center_y_mm,
+                            c.size_x_mm,
+                            c.size_y_mm,
+                            c.bite_mm,
+                            c.overhang_mm,
+                            c.z_top_mm
+                        );
+                    }
+                }
+            }
+
+            if !su.swap_checkpoints.is_empty() {
+                let _ = writeln!(out, "- **M00 Stage Swap / Reclamp Checkpoints:**");
+                for cp in &su.swap_checkpoints {
+                    let _ = writeln!(out, "  - **M00 `{}`** — {}", cp.step_title, cp.reason);
+                    if !cp.install_clamps.is_empty() {
+                        let _ = writeln!(out, "    - Install FIRST: `{}`", cp.install_clamps.join("`, `"));
+                    }
+                    if !cp.release_clamps.is_empty() {
+                        let _ = writeln!(out, "    - Remove AFTER: `{}`", cp.release_clamps.join("`, `"));
+                    }
+                }
+            }
+            let _ = writeln!(out);
+        }
+
+        // Inspection Checkpoints
+        let _ = writeln!(out, "## Mid-Stage & First-Article Caliper Inspection Checkpoints");
+        if self.inspection_checkpoints.is_empty() {
+            let _ = writeln!(out, "_No dimensional inspection checkpoints extracted._");
+        } else {
+            let _ = writeln!(out, "| Setup | Stage | Category | Feature | Nominal | Verification Note |");
+            let _ = writeln!(out, "|---|---|---|---|---|---|");
+            for ic in &self.inspection_checkpoints {
+                let st_lbl = ic.stage.as_deref().unwrap_or("-");
+                let _ = writeln!(
+                    out,
+                    "| Setup {} | {} | `{}` | {} | **{}** | {} |",
+                    ic.setup_index, st_lbl, ic.category, ic.feature, ic.nominal_mm, ic.note
+                );
+            }
+        }
+
+        out
+    }
+
+    /// Render this setup card as clean plain text for terminal or shop-floor printout.
+    pub fn render_plain_text(&self) -> String {
+        let mut out = String::new();
+        let _ = writeln!(out, "======================================================================");
+        let _ = writeln!(out, "CLEARNC PRE-FLIGHT SETUP CARD: {}", self.program_name);
+        let _ = writeln!(out, "======================================================================");
+        let mat_str = match self.hardness_hb {
+            Some(hb) => format!("{} ({hb:.0} HB)", self.material),
+            None => self.material.clone(),
+        };
+        let _ = writeln!(out, "Flavor     : {}", self.flavor);
+        let _ = writeln!(out, "Material   : {mat_str}");
+        let _ = writeln!(out, "Controller : {} ({})", self.machine_label, self.controller);
+        let _ = writeln!(out, "Raw Stock  : {}", self.stock.summary);
+        let _ = writeln!(
+            out,
+            "Cycle Est. : {} ({:.1} s) | Setups: {} | Tool Changes: {}",
+            self.estimated_cycle_display,
+            self.estimated_cycle_seconds,
+            self.setup_count,
+            self.total_tool_changes
+        );
+        let _ = writeln!(out);
+
+        let _ = writeln!(out, "--- TOOL CRIB & MINIMUM STICKOUT ---");
+        for t in &self.tools {
+            let dia = t.diameter_mm.map(|v| format!("D{v:.2}")).unwrap_or_else(|| "-".into());
+            let st = t
+                .min_required_stickout_mm
+                .map(|v| format!("min_stickout={v:.1}mm"))
+                .unwrap_or_else(|| "min_stickout=-".into());
+            let dz = t
+                .deepest_z_min_mm
+                .map(|v| format!("Zmin={v:.3}mm"))
+                .unwrap_or_else(|| "Zmin=-".into());
+            let rpm = t.max_rpm.map(|v| format!("{v:.0}rpm")).unwrap_or_else(|| "-".into());
+            let feed = t.max_feed_mm_min.map(|v| format!("{v:.0}mm/min")).unwrap_or_else(|| "-".into());
+            let _ = writeln!(
+                out,
+                "  T{:02} (H{:02}/D{:02}) {:<12} {:<15} {:<8} {:<20} {:<14} {} {}",
+                t.tool_number, t.h_offset, t.d_offset, t.name, t.tool_type, dia, st, dz, rpm, feed
+            );
+        }
+        let _ = writeln!(out);
+
+        let _ = writeln!(out, "--- SETUPS & WORKHOLDING STAGES ---");
+        for su in &self.setups {
+            let _ = writeln!(
+                out,
+                "Setup {}: {} [{} | {} | {}]",
+                su.setup_index, su.title, su.orientation, su.datum.work_offset, su.workholding_type
+            );
+            for instr in &su.datum.instructions {
+                let _ = writeln!(out, "  Datum: {instr}");
+            }
+            for st in &su.stages {
+                let _ = writeln!(
+                    out,
+                    "  Stage {}: {} (max clamp Z-top {:.1}mm)",
+                    st.stage_index, st.stage_name, st.max_clamp_z_top_mm
+                );
+                for c in &st.clamps {
+                    let _ = writeln!(
+                        out,
+                        "    - {} [{}] center=({:.1},{:.1}) size={:.1}x{:.1} bite={:.1}mm z_top={:.1}mm",
+                        c.name, c.edge, c.center_x_mm, c.center_y_mm, c.size_x_mm, c.size_y_mm, c.bite_mm, c.z_top_mm
+                    );
+                }
+            }
+            for cp in &su.swap_checkpoints {
+                let _ = writeln!(out, "  M00 Swap: {} -> {}", cp.step_title, cp.reason);
+            }
+        }
+        let _ = writeln!(out);
+
+        let _ = writeln!(out, "--- CALIPER INSPECTION CHECKPOINTS ---");
+        for ic in &self.inspection_checkpoints {
+            let _ = writeln!(
+                out,
+                "  [Setup {} | {}] {}: {} ({})",
+                ic.setup_index, ic.category, ic.feature, ic.nominal_mm, ic.note
+            );
+        }
+
+        out
+    }
+}
