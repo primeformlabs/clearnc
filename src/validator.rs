@@ -105,7 +105,7 @@ const TOOL_ALLOWED_KEYS: &[&str] = &[
 
 const WORKHOLDING_ALLOWED_KEYS: &[&str] = &[
     "type", "chuck", "main_chuck", "jaw_face_z", "sub_jaw_face_z", "jaw_top_z",
-    "jaw_clear_z", "jaw_height", "vise_top_z", "parallels_top_z", "grip_z", "grip_len",
+    "jaw_clear_z", "jaw_height", "vise_top_z", "parallels_top_z", "parallels", "risers", "grip_z", "grip_len",
     "riser_height", "from_setup", "workpiece", "orient", "flip", "flipped", "pins", "keep_out",
     "stages", "clamp_clearance", "blend_overlap", "allow_overlapping_stages", "only_stage", "resume_from_stage",
     "pocket_shape", "pocket_depth", "sub_spindle", "tailstock_active",
@@ -8745,6 +8745,7 @@ fn validate_mill3(
         let jaw_top_z = q_val(setup.workholding.get("jaw_top_z"), &[Dimension::Length]);
         let grip_z = q_val(setup.workholding.get("grip_z"), &[Dimension::Length]);
         let parallels_top_z = q_val(setup.workholding.get("parallels_top_z"), &[Dimension::Length]);
+        let under_supports = crate::workholding_stages::extract_under_supports(prog, setup);
         let z_zero_str = setup
             .datum
             .get("z_zero")
@@ -9870,6 +9871,73 @@ fn validate_mill3(
                             );
                         }
                     }
+                    // Issue #45 Bug #3: Check outer perimeter breakthrough against modeled under-part parallels/risers
+                    if !under_supports.is_empty() {
+                        if let Some(zb) = z_bot {
+                            let tdia_p = q_val(tool.get("dia"), &[Dimension::Length, Dimension::Diameter]).unwrap_or(0.0);
+                            let tr_p = tdia_p * 0.5;
+                            let lw_p = q_val(op.fields.get("leave_wall"), &[Dimension::Length]).unwrap_or(0.0);
+                            let cname_p = op.fields.get("contour").and_then(EvalVal::as_str);
+                            if let Some(cont) = cname_p.and_then(|cn| prog.contours.get(cn)) {
+                                if let Some(poly) = contour_to_polygon(cont) {
+                                    let world_poly: Vec<(f64, f64)> = poly
+                                        .into_iter()
+                                        .map(|(x, y)| op.transform.apply_xy(x, y))
+                                        .collect();
+                                    // Compute signed area to orient outward normal cleanly
+                                    let mut area2 = 0.0;
+                                    for i in 0..world_poly.len() {
+                                        let a = world_poly[i];
+                                        let b = world_poly[(i + 1) % world_poly.len()];
+                                        area2 += a.0 * b.1 - b.0 * a.1;
+                                    }
+                                    let out_sign = if area2 >= 0.0 { 1.0 } else { -1.0 };
+                                    let out_off = tr_p + lw_p;
+                                    'sup_prof: for sup in &under_supports {
+                                        if zb >= sup.z_top - 0.05 {
+                                            continue;
+                                        }
+                                        for i in 0..world_poly.len() {
+                                            let a = world_poly[i];
+                                            let b = world_poly[(i + 1) % world_poly.len()];
+                                            let dx = b.0 - a.0;
+                                            let dy = b.1 - a.1;
+                                            let len = dx.hypot(dy);
+                                            if len < 1e-6 {
+                                                continue;
+                                            }
+                                            // For CCW polygon (area2 > 0), right-hand normal (dy, -dx)/len points outward
+                                            let nx = out_sign * (dy / len);
+                                            let ny = out_sign * (-dx / len);
+                                            let samples = ((len / 2.0).ceil() as usize).clamp(2, 160);
+                                            for k in 0..=samples {
+                                                let t = (k as f64) / (samples as f64);
+                                                let cx = a.0 + dx * t + nx * out_off;
+                                                let cy = a.1 + dy * t + ny * out_off;
+                                                let sdx = if cx < sup.x_min { sup.x_min - cx } else if cx > sup.x_max { cx - sup.x_max } else { 0.0 };
+                                                let sdy = if cy < sup.y_min { sup.y_min - cy } else if cy > sup.y_max { cy - sup.y_max } else { 0.0 };
+                                                if sdx.hypot(sdy) < (tr_p - 0.05).max(0.0) {
+                                                    report.add_error(
+                                                        "CNC-M06",
+                                                        "mill_parallel_riser_collision",
+                                                        format!(
+                                                            "Outer profile cuts to Z={zb:.2}mm, colliding {:.2}mm into under-part support '{}' (top Z={:.2}mm) near ({cx:.1}, {cy:.1})mm.",
+                                                            sup.z_top - zb, sup.name, sup.z_top
+                                                        ),
+                                                        Some(op.span),
+                                                        Some(s_title),
+                                                        Some(st_title),
+                                                        Some("Move parallels/risers inward clear of the outer profile tool sweep, or stop Z above the support top."),
+                                                    );
+                                                    break 'sup_prof;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
 
                 if op.kind == "face_mill" {
@@ -10199,6 +10267,35 @@ fn validate_mill3(
                             }
                         }
                         let mut warned_breakthrough = false;
+                        // Issue #45 Bug #3: Exact XY + Z collision check against modeled under-part parallels/risers
+                        if !under_supports.is_empty() {
+                            let dr_r = (tdia * 0.5 - 0.05).max(0.0);
+                            'sup_drill: for sup in &under_supports {
+                                if worst_tip_z >= sup.z_top - 0.05 {
+                                    continue;
+                                }
+                                for &(px, py) in &pts {
+                                    let sdx = if px < sup.x_min { sup.x_min - px } else if px > sup.x_max { px - sup.x_max } else { 0.0 };
+                                    let sdy = if py < sup.y_min { sup.y_min - py } else if py > sup.y_max { py - sup.y_max } else { 0.0 };
+                                    if sdx.hypot(sdy) <= dr_r {
+                                        warned_breakthrough = true;
+                                        report.add_error(
+                                            "CNC-M06",
+                                            "mill_parallel_riser_collision",
+                                            format!(
+                                                "Drill tip reaches Z={worst_tip_z:.2}mm at ({px:.1}, {py:.1})mm, colliding {:.2}mm into under-part support '{}' (top Z={:.2}mm).",
+                                                sup.z_top - worst_tip_z, sup.name, sup.z_top
+                                            ),
+                                            Some(op.span),
+                                            Some(s_title),
+                                            Some(st_title),
+                                            Some("Reposition parallels/risers clear of through-hole exit coordinates or reduce drill depth."),
+                                        );
+                                        break 'sup_drill;
+                                    }
+                                }
+                            }
+                        }
                         if let Some(ptz) = parallels_top_z {
                             if htop - eff_tip_depth < ptz {
                                 warned_breakthrough = true;

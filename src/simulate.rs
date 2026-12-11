@@ -3514,6 +3514,30 @@ fn simulate_mill_setup(
             shift_sim_clamp_box(c, datum_shift[0], datum_shift[1]);
         }
     }
+    let mut support_boxes: Vec<SimClampBox> =
+        crate::workholding_stages::extract_under_supports(prog, exp_setup)
+            .into_iter()
+            .map(|sup| SimClampBox {
+                name: sup.name,
+                x_min: r2(sup.x_min),
+                x_max: r2(sup.x_max),
+                y_min: r2(sup.y_min),
+                y_max: r2(sup.y_max),
+                z_top: r2(sup.z_top),
+                installed_at_segment: None,
+                released_at_segment: None,
+                polygon: None,
+                bite_mm: None,
+                overhang_mm: None,
+                workpiece_bounds: None,
+                mount: Some("under_support".into()),
+            })
+            .collect();
+    if datum_frame.is_shifted() {
+        for sb in &mut support_boxes {
+            shift_sim_clamp_box(sb, datum_shift[0], datum_shift[1]);
+        }
+    }
     let initial_clamps = clamps.clone();
     let mut active_clamps: HashSet<String> = clamps.iter().map(|c| c.name.clone()).collect();
 
@@ -4286,6 +4310,30 @@ fn simulate_mill_setup(
                                 szp,
                                 c.name,
                                 c.z_top
+                            ),
+                            sxp,
+                            syp,
+                            szp,
+                        );
+                        clamp_hit = true;
+                        break;
+                    }
+                }
+            }
+            if !clamp_hit {
+                for sb in &support_boxes {
+                    if szp < sb.z_top - 0.05 && disk_hits_box(sxp, syp, (tool_r - 0.05).max(0.0), sb) {
+                        push_collision(
+                            "CNC-SIM02",
+                            "workholding_collision",
+                            format!(
+                                "Tool '{}' at ({:.1}, {:.1}, {:.1})mm collides with under-part support '{}' (top Z={:.1}mm).",
+                                cur_tool.as_deref().unwrap_or("tool"),
+                                sxp,
+                                syp,
+                                szp,
+                                sb.name,
+                                sb.z_top
                             ),
                             sxp,
                             syp,
