@@ -785,6 +785,8 @@ pub fn apply_milling_auto_params(
                             );
                             let target_peck = if env.work_hardening && matches!(substrate, "hss" | "hss_oxide") && !is_tsc {
                                 (tdia * 0.20).clamp(peck_min, peck_max)
+                            } else if env.work_hardening && is_hss && !is_tsc && hole_depth >= tdia * 2.5 - 1e-6 {
+                                (tdia * 0.24).clamp(peck_min, peck_max.min((tdia * 0.28).max(peck_min)))
                             } else if env.work_hardening && is_hss {
                                 (tdia * 0.38).clamp(peck_min, peck_max)
                             } else {
