@@ -382,6 +382,12 @@ pub struct MachineOptions {
     /// Optional continuous/30-min rated spindle power (kW) for cutting-load & spindle-power verification.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spindle_power_kw: Option<f64>,
+    /// Optional spindle base speed (RPM) marking the knee between constant-torque and constant-power zones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_rpm: Option<f64>,
+    /// Optional peak/30-min rated spindle torque (N·m) in the constant-torque zone (`rpm <= base_rpm`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_torque_nm: Option<f64>,
 }
 
 impl Default for MachineOptions {
@@ -414,6 +420,8 @@ impl Default for MachineOptions {
             turret_position: TurretPosition::RearSlant,
             default_tool_mounting: ToolMounting::Inverted,
             spindle_power_kw: None,
+            base_rpm: None,
+            max_torque_nm: None,
         }
     }
 }
@@ -497,6 +505,67 @@ impl MachineProfile {
             "mill_turn" => 22.0,
             "mill_5axis" => 18.5,
             _ => 15.0,
+        }
+    }
+
+    /// Spindle base speed (RPM) separating the low-RPM constant-torque zone from the
+    /// high-RPM constant-power zone.
+    pub fn spindle_base_rpm(&self) -> f64 {
+        if let Some(rpm) = self.options.base_rpm {
+            if rpm.is_finite() && rpm > 50.0 {
+                return rpm;
+            }
+        }
+        if let Some(tq) = self.options.max_torque_nm {
+            if tq.is_finite() && tq > 1.0 {
+                return (9549.3 * self.rated_spindle_power_kw() / tq).clamp(150.0, 8000.0);
+            }
+        }
+        let taper_up = self.kinematics.taper.to_ascii_uppercase();
+        match self.flavor.as_str() {
+            "lathe" => 500.0,
+            "mill_turn" => 600.0,
+            _ => {
+                if taper_up.contains("BT30") || taper_up.contains("CAT30") || self.kinematics.max_spindle_rpm >= 20000 {
+                    3000.0
+                } else if taper_up.contains("50") {
+                    1200.0
+                } else if self.kinematics.max_spindle_rpm <= 8000 {
+                    1500.0
+                } else {
+                    1800.0
+                }
+            }
+        }
+    }
+
+    /// Rated peak/30-min spindle torque (N·m) in the constant-torque zone (`rpm <= base_rpm`).
+    pub fn rated_max_torque_nm(&self) -> f64 {
+        if let Some(tq) = self.options.max_torque_nm {
+            if tq.is_finite() && tq > 0.5 {
+                return tq;
+            }
+        }
+        9549.3 * self.rated_spindle_power_kw() / self.spindle_base_rpm().max(100.0)
+    }
+
+    /// Available spindle `(power_kw, torque_nm)` at a programmed `rpm` along the
+    /// constant-torque / constant-power spindle envelope:
+    /// - `rpm <= base_rpm`: `avail_torque_nm = max_torque_nm`, `avail_power_kw = avail_torque_nm * rpm / 9549.3`
+    /// - `rpm > base_rpm`:  `avail_power_kw = max_power_kw`, `avail_torque_nm = 9549.3 * max_power_kw / rpm`
+    pub fn available_spindle_envelope(&self, rpm: f64) -> (f64, f64) {
+        let max_kw = self.rated_spindle_power_kw();
+        let base_rpm = self.spindle_base_rpm();
+        let max_tq = self.rated_max_torque_nm();
+        let r = rpm.max(1.0);
+        if r <= base_rpm {
+            let avail_tq = max_tq;
+            let avail_kw = (avail_tq * r / 9549.3).min(max_kw);
+            (avail_kw, avail_tq)
+        } else {
+            let avail_kw = max_kw;
+            let avail_tq = 9549.3 * max_kw / r;
+            (avail_kw, avail_tq)
         }
     }
 }
@@ -637,6 +706,22 @@ pub fn validate_machine_profile(p: &MachineProfile) -> Result<(), Vec<String>> {
         if dw < 0.0 || dw > 30.0 {
             errs.push(format!(
                 "machine '{}' tailstock_dwell_sec ({dw}) must be within 0..30s",
+                p.id
+            ));
+        }
+    }
+    if let Some(brpm) = p.options.base_rpm {
+        if !brpm.is_finite() || brpm <= 0.0 {
+            errs.push(format!(
+                "machine '{}' base_rpm ({brpm}) must be strictly positive",
+                p.id
+            ));
+        }
+    }
+    if let Some(tq) = p.options.max_torque_nm {
+        if !tq.is_finite() || tq <= 0.0 {
+            errs.push(format!(
+                "machine '{}' max_torque_nm ({tq}) must be strictly positive",
                 p.id
             ));
         }

@@ -786,9 +786,9 @@ fn extract_keep_outs(setup: &ExpandedSetup) -> Vec<KeepOutBoxUm> {
     let Some(EvalVal::List(items)) = setup.workholding.get("keep_out") else {
         return out;
     };
-    for it in items {
+    for (idx, it) in items.iter().enumerate() {
         if let EvalVal::Call { name, kwargs, .. } = it {
-            if name != "clamp" {
+            if name != "clamp" && name != "polygon_clamp" {
                 continue;
             }
             let cname = kwargs
@@ -817,7 +817,7 @@ fn extract_keep_outs(setup: &ExpandedSetup) -> Vec<KeepOutBoxUm> {
             let z_top = eval_qty_mm(kwargs.get("z_top")).unwrap_or(16.0);
             if let (Some((cx, cy)), Some((sx, sy))) = (center, size) {
                 out.push(KeepOutBoxUm {
-                    name: cname,
+                    name: cname.clone(),
                     x_min: mm_to_um(cx - sx * 0.5),
                     x_max: mm_to_um(cx + sx * 0.5),
                     y_min: mm_to_um(cy - sy * 0.5),
@@ -825,6 +825,19 @@ fn extract_keep_outs(setup: &ExpandedSetup) -> Vec<KeepOutBoxUm> {
                     z_min: 0,
                     z_max: mm_to_um(z_top),
                 });
+            }
+            if let Some(sc) = crate::workholding_stages::parse_clamp_eval(it, idx) {
+                if let Some(([sx0, sx1], [sy0, sy1], sz_top)) = sc.stud_keepout_box() {
+                    out.push(KeepOutBoxUm {
+                        name: format!("{cname}_stud"),
+                        x_min: mm_to_um(sx0),
+                        x_max: mm_to_um(sx1),
+                        y_min: mm_to_um(sy0),
+                        y_max: mm_to_um(sy1),
+                        z_min: 0,
+                        z_max: mm_to_um(sz_top),
+                    });
+                }
             }
         }
     }
@@ -950,10 +963,9 @@ fn build_mill3_envelope(
             };
             for s_idx in emitted_indices {
                 let st = &cfg.stages[s_idx];
-                let boxes: Vec<KeepOutBoxUm> = st
-                    .clamps
-                    .iter()
-                    .map(|c| KeepOutBoxUm {
+                let mut boxes: Vec<KeepOutBoxUm> = Vec::with_capacity(st.clamps.len() * 2);
+                for c in &st.clamps {
+                    boxes.push(KeepOutBoxUm {
                         name: c.name.clone(),
                         x_min: mm_to_um(c.x_min) + shift_x_um,
                         x_max: mm_to_um(c.x_max) + shift_x_um,
@@ -961,8 +973,19 @@ fn build_mill3_envelope(
                         y_max: mm_to_um(c.y_max) + shift_y_um,
                         z_min: 0,
                         z_max: mm_to_um(c.z_top),
-                    })
-                    .collect();
+                    });
+                    if let Some(([sx0, sx1], [sy0, sy1], sz_top)) = c.stud_keepout_box() {
+                        boxes.push(KeepOutBoxUm {
+                            name: format!("{}_stud", c.name),
+                            x_min: mm_to_um(sx0) + shift_x_um,
+                            x_max: mm_to_um(sx1) + shift_x_um,
+                            y_min: mm_to_um(sy0) + shift_y_um,
+                            y_max: mm_to_um(sy1) + shift_y_um,
+                            z_min: 0,
+                            z_max: mm_to_um(sz_top),
+                        });
+                    }
+                }
                 stage_keep_outs.push(boxes);
             }
             if let Some(first) = stage_keep_outs.first() {

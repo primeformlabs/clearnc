@@ -88,6 +88,7 @@ const MACHINE_ALLOWED_KEYS: &[&str] = &[
     "has_sub_spindle", "chuck_dia", "trunnion_dia",
     "turret", "turret_position", "tool_mounting", "default_tool_mounting",
     "headstock", "headstock_side", "tailstock", "tailstock_mode", "spindle_power_kw",
+    "base_rpm", "max_torque_nm",
 ];
 
 const TOOL_ALLOWED_KEYS: &[&str] = &[
@@ -2125,6 +2126,8 @@ fn validate_blocks_and_tools(
         ("chuck_dia", &[Dimension::Length, Dimension::Diameter][..], SignRule::Positive),
         ("trunnion_dia", &[Dimension::Length, Dimension::Diameter][..], SignRule::Positive),
         ("spindle_power_kw", &[Dimension::Count][..], SignRule::Positive),
+        ("base_rpm", &[Dimension::SpindleSpeed, Dimension::Count][..], SignRule::Positive),
+        ("max_torque_nm", &[Dimension::Count][..], SignRule::Positive),
     ] {
         if let Some(v) = prog.machine.get(k) {
             check_qty_unit_and_sign(v, allowed, sign, &format!("machine.{k}"), None, None, None, report);
@@ -2990,6 +2993,7 @@ fn validate_blocks_and_tools(
                         if let Some(zt) = kwargs.get("z_top") {
                             check_qty_unit_and_sign(zt, &[Dimension::Length], SignRule::Any, &format!("clamp '{cname}'.z_top"), Some(setup.span), Some(s_title), None, report);
                         }
+                        validate_clamp_stud_kwargs(kwargs, &format!("Clamp '{cname}'"), Some(setup.span), Some(s_title), None, report);
                         if let Some(EvalVal::Tuple(c)) = kwargs.get("center") {
                             for (ci, cv) in c.iter().enumerate() {
                                 check_qty_unit_and_sign(cv, &[Dimension::Length], SignRule::Any, &format!("clamp '{cname}'.center[{ci}]"), Some(setup.span), Some(s_title), None, report);
@@ -3052,6 +3056,7 @@ fn validate_blocks_and_tools(
                                         if let Some(zt) = ckw.get("z_top") {
                                             check_qty_unit_and_sign(zt, &[Dimension::Length], SignRule::Any, &format!("stage '{st_name}' clamp '{cname}'.z_top"), Some(setup.span), Some(s_title), None, report);
                                         }
+                                        validate_clamp_stud_kwargs(ckw, &format!("Stage '{st_name}' clamp '{cname}'"), Some(setup.span), Some(s_title), None, report);
                                         if let Some(EvalVal::Tuple(c)) = ckw.get("center") {
                                             for (ci, cv) in c.iter().enumerate() {
                                                 check_qty_unit_and_sign(cv, &[Dimension::Length], SignRule::Any, &format!("stage '{st_name}' clamp '{cname}'.center[{ci}]"), Some(setup.span), Some(s_title), None, report);
@@ -8088,10 +8093,12 @@ enum ClampZone {
         y_min: f64,
         y_max: f64,
         z_top: f64,
+        stud: Option<([f64; 2], [f64; 2], f64)>,
     },
     Polygon {
         pts: Vec<(f64, f64)>,
         z_top: f64,
+        stud: Option<([f64; 2], [f64; 2], f64)>,
     },
 }
 
@@ -8100,6 +8107,24 @@ impl ClampZone {
         match self {
             Self::Box { z_top, .. } | Self::Polygon { z_top, .. } => *z_top,
         }
+    }
+
+    fn stud_box(&self) -> Option<([f64; 2], [f64; 2], f64)> {
+        match self {
+            Self::Box { stud, .. } | Self::Polygon { stud, .. } => *stud,
+        }
+    }
+
+    fn stud_z_top(&self) -> Option<f64> {
+        self.stud_box().map(|(_, _, sz)| sz)
+    }
+
+    fn stud_contains_xy_with_margin(&self, x: f64, y: f64, margin: f64) -> bool {
+        let Some(([sx0, sx1], [sy0, sy1], _)) = self.stud_box() else {
+            return false;
+        };
+        let m = margin.max(0.0);
+        x >= sx0 - m && x <= sx1 + m && y >= sy0 - m && y <= sy1 + m
     }
 
     fn contains_xy_with_margin(&self, x: f64, y: f64, margin: f64) -> bool {
@@ -8955,6 +8980,18 @@ fn validate_mill3(
                         None,
                         None,
                     );
+                } else if let Some(sz) = czone.stud_z_top() {
+                    if rz <= sz {
+                        report.add_error(
+                            "CNC-M07",
+                            "mill_retract_below_clamp_stud",
+                            format!("retract_z ({rz}mm) is at or below clamp '{cname}' protruding stud top (stud_z_top={sz}mm)."),
+                            Some(setup.span),
+                            Some(s_title),
+                            None,
+                            Some("Increase safety.retract_z strictly above clamp stud_z_top or shorten the protruding threaded stud."),
+                        );
+                    }
                 }
             }
         }
@@ -9080,6 +9117,18 @@ fn validate_mill3(
                         active_clamps.clear();
                     }
                     if let Some(EvalVal::List(new_items)) = op.fields.get("install_clamps") {
+                        for (idx, it) in new_items.iter().enumerate() {
+                            if let EvalVal::Call { name, kwargs, .. } = it {
+                                if name == "clamp" || name == "polygon_clamp" {
+                                    let cname = kwargs
+                                        .get("name")
+                                        .and_then(EvalVal::as_str)
+                                        .map(str::to_owned)
+                                        .unwrap_or_else(|| format!("clamp_{}", idx + 1));
+                                    validate_clamp_stud_kwargs(kwargs, &format!("Clamp '{cname}'"), Some(op.span), Some(s_title), Some(st_title), report);
+                                }
+                            }
+                        }
                         let mut tmp = HashMap::new();
                         tmp.insert("keep_out".into(), EvalVal::List(new_items.clone()));
                         for (k, v) in extract_clamps(&tmp) {
@@ -9610,6 +9659,18 @@ fn validate_mill3(
                                     Some(st_title),
                                     None,
                                 );
+                            } else if let Some(sz) = czone.stud_z_top() {
+                                if op_rz <= sz {
+                                    report.add_error(
+                                        "CNC-M07",
+                                        "mill_retract_below_clamp_stud",
+                                        format!("{} retract_z ({op_rz}mm) is at or below clamp '{cname}' protruding stud top (stud_z_top={sz}mm).", op.kind),
+                                        Some(op.span),
+                                        Some(s_title),
+                                        Some(st_title),
+                                        Some("Raise retract_z above the protruding clamp stud (`stud_z_top`)."),
+                                    );
+                                }
                             }
                         }
                     }
@@ -9619,9 +9680,14 @@ fn validate_mill3(
                         }
                         eff_z_bot = min_z;
                         total_immersion = (0.0 - min_z).max(cut_depth);
-                        for (mx, my, mz) in pts {
+                        let mut flagged_clamps: std::collections::HashSet<String> = std::collections::HashSet::new();
+                        for (mx, my, mz) in &pts {
                             for (cname, czone) in &active_clamps {
-                                if mz < czone.z_top() - 0.05 && czone.contains_xy_with_margin(mx, my, visual_margin_mm) {
+                                if flagged_clamps.contains(cname) {
+                                    continue;
+                                }
+                                if *mz < czone.z_top() - 0.05 && czone.contains_xy_with_margin(*mx, *my, visual_margin_mm) {
+                                    flagged_clamps.insert(cname.clone());
                                     report.add_error(
                                         "CNC-M06",
                                         "mill_clamp_collision",
@@ -9631,7 +9697,60 @@ fn validate_mill3(
                                         Some(st_title),
                                         Some("Insert a 'clamp_swap' step or clear clamp keep-out before this 3D toolpath."),
                                     );
-                                    break;
+                                } else if let Some(sz) = czone.stud_z_top() {
+                                    if *mz < sz - 0.05 && czone.stud_contains_xy_with_margin(*mx, *my, visual_margin_mm) {
+                                        flagged_clamps.insert(cname.clone());
+                                        report.add_error(
+                                            "CNC-M06",
+                                            "mill_clamp_collision",
+                                            format!("{} move at ({mx:.1}mm, {my:.1}mm, {mz:.1}mm) collides with protruding stud on active clamp '{cname}' (stud_z_top={sz:.1}mm).", op.kind),
+                                            Some(op.span),
+                                            Some(s_title),
+                                            Some(st_title),
+                                            Some("Retract above clamp stud_z_top before traversing over the clamp stud, or relocate the clamp."),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        // Also sample segments between consecutive moves so a low rapid/cut crossing
+                        // straight across a protruding clamp stud is caught mid-flight!
+                        for w in pts.windows(2) {
+                            let (ax, ay, az) = w[0];
+                            let (bx, by, bz) = w[1];
+                            let seg_len = (bx - ax).hypot(by - ay);
+                            if seg_len < 1e-3 {
+                                continue;
+                            }
+                            let samples = ((seg_len / 2.0).ceil() as usize).clamp(2, 200);
+                            for (cname, czone) in &active_clamps {
+                                if flagged_clamps.contains(cname) {
+                                    continue;
+                                }
+                                let Some(sz) = czone.stud_z_top() else {
+                                    continue;
+                                };
+                                if az.min(bz) >= sz - 0.05 {
+                                    continue;
+                                }
+                                for k in 1..samples {
+                                    let t = (k as f64) / (samples as f64);
+                                    let mx = ax + (bx - ax) * t;
+                                    let my = ay + (by - ay) * t;
+                                    let mz = az + (bz - az) * t;
+                                    if mz < sz - 0.05 && czone.stud_contains_xy_with_margin(mx, my, visual_margin_mm) {
+                                        flagged_clamps.insert(cname.clone());
+                                        report.add_error(
+                                            "CNC-M06",
+                                            "mill_clamp_collision",
+                                            format!("{} traverse passing ({mx:.1}mm, {my:.1}mm, {mz:.1}mm) collides with protruding stud on active clamp '{cname}' (stud_z_top={sz:.1}mm).", op.kind),
+                                            Some(op.span),
+                                            Some(s_title),
+                                            Some(st_title),
+                                            Some("Retract above clamp stud_z_top before traversing over the clamp stud, or relocate the clamp."),
+                                        );
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -10001,12 +10120,14 @@ fn validate_mill3(
                             let (cx, cy) = (0.5 * (x0 + x1), 0.5 * (y0 + y1));
                             for (cl_name, czone) in &active_clamps {
                                 let clamp_clearance_from_tip = czone.z_top() - eff_z_bot;
+                                let mut hit_clamp_holder = false;
                                 if clamp_clearance_from_tip > 0.0 && czone.contains_xy_with_margin(cx, cy, visual_margin_mm) {
                                     if let Some((stage, pen)) = turning_geom::check_stepped_holder_radial_clearance(
                                         &holder_stages,
                                         clamp_clearance_from_tip,
                                         c_rad,
                                     ) {
+                                        hit_clamp_holder = true;
                                         report.add_error(
                                             "CNC-M12",
                                             "mill_holder_clamp_collision",
@@ -10034,6 +10155,34 @@ fn validate_mill3(
                                             radius_mm: Some(stage.dia_mm * 0.5),
                                             z_span: Some([z_stage, czone.z_top().max(z_stage + 8.0)]),
                                         });
+                                    }
+                                }
+                                if !hit_clamp_holder {
+                                    if let Some(sz_top) = czone.stud_z_top() {
+                                        let stud_clearance_from_tip = sz_top - eff_z_bot;
+                                        if stud_clearance_from_tip > 0.0 {
+                                            if let Some((stage, pen)) = turning_geom::check_stepped_holder_radial_clearance(
+                                                &holder_stages,
+                                                stud_clearance_from_tip,
+                                                c_rad,
+                                            ) {
+                                                let holder_margin = (stage.dia_mm * 0.5 + visual_margin_mm).max(c_rad);
+                                                if czone.stud_contains_xy_with_margin(cx, cy, holder_margin) {
+                                                    report.add_error(
+                                                        "CNC-M12",
+                                                        "mill_holder_clamp_collision",
+                                                        format!(
+                                                            "Stepped tool holder collision: '{tool_name}' stage Ø{:.1}mm (at {:.1}mm from tip) collides {:.2}mm with protruding stud on active clamp '{cl_name}' (stud_z_top={sz_top:.1}mm).",
+                                                            stage.dia_mm, stage.z_from_tip_mm, pen
+                                                        ),
+                                                        Some(op.span),
+                                                        Some(s_title),
+                                                        Some(st_title),
+                                                        Some("Use a longer-reach holder, shorten the clamp stud, or relocate the clamp via `clamp_swap`."),
+                                                    );
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -10414,6 +10563,25 @@ fn validate_mill3(
                                     Some(st_title),
                                     Some("Insert a 'clamp_swap' step to move the clamp before cutting this zone."),
                                 );
+                            } else if let Some(sz_top) = czone.stud_z_top() {
+                                if let Some(stud_margin) = crate::workholding_stages::effective_radial_margin(
+                                    tool,
+                                    eff_z_bot,
+                                    sz_top,
+                                    visual_margin_mm,
+                                ) {
+                                    if czone.stud_contains_xy_with_margin(*px, *py, stud_margin) {
+                                        report.add_error(
+                                            "CNC-M06",
+                                            "mill_clamp_collision",
+                                            format!("Operation '{}' at ({px}mm, {py}mm) collides with protruding stud on active clamp '{cname}' (stud_z_top={sz_top:.1}mm).", op.kind),
+                                            Some(op.span),
+                                            Some(s_title),
+                                            Some(st_title),
+                                            Some("Insert a 'clamp_swap' step, shorten the clamp stud, or use a longer-reach toolholder."),
+                                        );
+                                    }
+                                }
                             }
                         }
                     }
@@ -10977,6 +11145,67 @@ fn inspect_raw_moves(op: &ExpandedOp) -> Option<(f64, f64, Vec<(f64, f64, f64)>)
     }
 }
 
+fn validate_clamp_stud_kwargs(
+    kwargs: &HashMap<String, EvalVal>,
+    clamp_label: &str,
+    span: Option<crate::diagnostics::SourceSpan>,
+    setup_title: Option<&str>,
+    step_title: Option<&str>,
+    report: &mut ValidationReport,
+) {
+    let z_top = q_val(kwargs.get("z_top"), &[Dimension::Length]).unwrap_or(16.0);
+    if let Some(szt) = kwargs.get("stud_z_top") {
+        if let Some(sz) = check_qty_unit_and_sign(
+            szt,
+            &[Dimension::Length],
+            SignRule::Any,
+            &format!("{clamp_label}.stud_z_top"),
+            span,
+            setup_title,
+            step_title,
+            report,
+        ) {
+            if sz < z_top - 1e-6 {
+                report.add_error(
+                    "CNC-M06",
+                    "invalid_clamp_geometry",
+                    format!(
+                        "{clamp_label} stud_z_top ({sz:.1}mm) must be >= clamp z_top ({z_top:.1}mm)."
+                    ),
+                    span,
+                    setup_title,
+                    step_title,
+                    Some("Set `stud_z_top` to the top Z height of the protruding threaded stud / flange nut (at or above `z_top`)."),
+                );
+            }
+        }
+    }
+    if let Some(so) = kwargs.get("stud_offset") {
+        check_qty_unit_and_sign(
+            so,
+            &[Dimension::Length],
+            SignRule::NonNeg,
+            &format!("{clamp_label}.stud_offset"),
+            span,
+            setup_title,
+            step_title,
+            report,
+        );
+    }
+    if let Some(sd) = kwargs.get("stud_dia") {
+        check_qty_unit_and_sign(
+            sd,
+            &[Dimension::Length, Dimension::Diameter],
+            SignRule::Positive,
+            &format!("{clamp_label}.stud_dia"),
+            span,
+            setup_title,
+            step_title,
+            report,
+        );
+    }
+}
+
 fn extract_clamps(wh: &HashMap<String, EvalVal>) -> HashMap<String, ClampZone> {
     let mut out = HashMap::new();
     if let Some(EvalVal::List(items)) = wh.get("keep_out") {
@@ -10989,11 +11218,13 @@ fn extract_clamps(wh: &HashMap<String, EvalVal>) -> HashMap<String, ClampZone> {
                         .map(str::to_owned)
                         .unwrap_or_else(|| format!("clamp_{}", idx + 1));
                     let zt = q_val(kwargs.get("z_top"), &[Dimension::Length]);
+                    let stud = crate::workholding_stages::parse_clamp_eval(it, idx)
+                        .and_then(|c| c.stud_keepout_box());
                     if let Some(poly_val) = kwargs.get("polygon").or_else(|| kwargs.get("points")) {
                         let verts = parse_eval_vertices(Some(poly_val), kwargs.get("bulges"));
                         let pts = tessellate_loop(&verts, DEFAULT_ARC_SEGS);
                         if let (true, Some(z_top)) = (pts.len() >= 3, zt) {
-                            out.insert(cname, ClampZone::Polygon { pts, z_top });
+                            out.insert(cname, ClampZone::Polygon { pts, z_top, stud });
                             continue;
                         }
                     }
@@ -11026,6 +11257,7 @@ fn extract_clamps(wh: &HashMap<String, EvalVal>) -> HashMap<String, ClampZone> {
                                 y_min: cy - hy,
                                 y_max: cy + hy,
                                 z_top,
+                                stud,
                             },
                         );
                     }

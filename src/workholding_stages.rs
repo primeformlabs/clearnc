@@ -35,6 +35,8 @@ pub const DEFAULT_CLAMP_CLEARANCE_MM: f64 = 2.5;
 pub const DEFAULT_BLEND_OVERLAP_MM: f64 = 4.0;
 /// Default outward overhang past the workpiece edge toward the T-slot for edge-relative clamps.
 pub const DEFAULT_CLAMP_OVERHANG_MM: f64 = 40.0;
+/// Default outer diameter of a protruding clamp threaded stud + flange nut/washer (M12/M16 hardware).
+pub const DEFAULT_STUD_DIA_MM: f64 = 22.0;
 /// Minimum recommended strap-clamp bite on ferrous/work-hardening alloys (steels, stainless, titanium, cast iron).
 pub const MIN_CLAMP_BITE_FERROUS_MM: f64 = 10.0;
 /// Minimum recommended strap-clamp bite on non-ferrous/polymer materials (aluminum, brass, copper, plastics).
@@ -129,11 +131,161 @@ pub struct StageClamp {
     pub y_min: f64,
     pub y_max: f64,
     pub z_top: f64,
+    /// Optional top Z height (above Z0) of protruding clamp stud / flange nut (`>= z_top`).
+    pub stud_z_top: Option<f64>,
+    /// Optional distance from the clamp's part-bite tip back toward the T-slot heel (mm).
+    /// Defaults to 60% of clamp depth away from the part-bite tip when `stud_z_top` is set.
+    pub stud_offset: Option<f64>,
+    /// Optional outer diameter of protruding stud + flange nut/washer (mm). Defaults to `22.0mm`.
+    pub stud_dia: Option<f64>,
     pub polygon: Option<Vec<(f64, f64)>>,
     pub raw_eval: EvalVal,
 }
 
 impl StageClamp {
+    /// Highest Z coordinate of this clamp including any protruding threaded stud / flange nut.
+    pub fn effective_z_top(&self) -> f64 {
+        self.stud_z_top
+            .filter(|v| v.is_finite())
+            .map_or(self.z_top, |sz| sz.max(self.z_top))
+    }
+
+    /// Exact XY bounding box and top Z height `([x_min, x_max], [y_min, y_max], stud_z_top)` of the
+    /// protruding clamp stud / flange nut, respecting `edge:` orientation and `mirror:` transforms.
+    /// Returns `None` when `stud_z_top` is omitted (100% backward compatible).
+    pub fn stud_keepout_box(&self) -> Option<([f64; 2], [f64; 2], f64)> {
+        let sz_top = self.stud_z_top.filter(|v| v.is_finite())?;
+        let r = self
+            .stud_dia
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(DEFAULT_STUD_DIA_MM)
+            * 0.5;
+        let cx = 0.5 * (self.x_min + self.x_max);
+        let cy = 0.5 * (self.y_min + self.y_max);
+        let dx = (self.x_max - self.x_min).max(0.0);
+        let dy = (self.y_max - self.y_min).max(0.0);
+
+        let explicit_edge = match &self.raw_eval {
+            EvalVal::Call { kwargs, .. } => kwargs
+                .get("edge")
+                .and_then(EvalVal::as_str)
+                .and_then(ClampEdge::parse),
+            _ => None,
+        };
+
+        let edge_opt = if let Some(edge) = explicit_edge {
+            Some(edge)
+        } else if is_through_hole_clamp(self) && self.stud_offset.is_none() {
+            None
+        } else if cx.abs() < 1e-4 && cy.abs() < 1e-4 {
+            None
+        } else if dy > dx + 1e-3 && cy.abs() > 1e-3 {
+            Some(if cy >= 0.0 {
+                ClampEdge::PosY
+            } else {
+                ClampEdge::NegY
+            })
+        } else if dx > dy + 1e-3 && cx.abs() > 1e-3 {
+            Some(if cx >= 0.0 {
+                ClampEdge::PosX
+            } else {
+                ClampEdge::NegX
+            })
+        } else if cy.abs() >= cx.abs() {
+            Some(if cy >= 0.0 {
+                ClampEdge::PosY
+            } else {
+                ClampEdge::NegY
+            })
+        } else {
+            Some(if cx >= 0.0 {
+                ClampEdge::PosX
+            } else {
+                ClampEdge::NegX
+            })
+        };
+
+        let (scx, scy) = match edge_opt {
+            Some(ClampEdge::PosY) => {
+                let off = self
+                    .stud_offset
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .unwrap_or(0.60 * dy);
+                (cx, self.y_min + off)
+            }
+            Some(ClampEdge::NegY) => {
+                let off = self
+                    .stud_offset
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .unwrap_or(0.60 * dy);
+                (cx, self.y_max - off)
+            }
+            Some(ClampEdge::PosX) => {
+                let off = self
+                    .stud_offset
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .unwrap_or(0.60 * dx);
+                (self.x_min + off, cy)
+            }
+            Some(ClampEdge::NegX) => {
+                let off = self
+                    .stud_offset
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .unwrap_or(0.60 * dx);
+                (self.x_max - off, cy)
+            }
+            None => (cx, cy),
+        };
+
+        Some(([scx - r, scx + r], [scy - r, scy + r], sz_top))
+    }
+
+    /// Returns true if a disk of radius `margin` centered at `(x, y)` intersects this clamp's protruding stud box.
+    pub fn stud_blocks_xy(&self, x: f64, y: f64, margin: f64) -> bool {
+        let Some(([sx0, sx1], [sy0, sy1], _)) = self.stud_keepout_box() else {
+            return false;
+        };
+        let m = margin.max(0.0);
+        if x < sx0 - m || x > sx1 + m || y < sy0 - m || y > sy1 + m {
+            return false;
+        }
+        let dx = if x < sx0 {
+            sx0 - x
+        } else if x > sx1 {
+            x - sx1
+        } else {
+            0.0
+        };
+        let dy = if y < sy0 {
+            sy0 - y
+        } else if y > sy1 {
+            y - sy1
+        } else {
+            0.0
+        };
+        dx * dx + dy * dy < m * m - 1e-6
+    }
+
+    /// Returns the forbidden X interval `[xmin, xmax]` at a given `y` for this clamp's protruding stud box.
+    pub fn stud_x_keepout_at_y(&self, y: f64, margin: f64) -> Option<(f64, f64)> {
+        let ([sx0, sx1], [sy0, sy1], _) = self.stud_keepout_box()?;
+        let m = margin.max(0.0);
+        if y < sy0 - m || y > sy1 + m {
+            return None;
+        }
+        let dy = if y < sy0 {
+            sy0 - y
+        } else if y > sy1 {
+            y - sy1
+        } else {
+            0.0
+        };
+        if dy >= m {
+            return None;
+        }
+        let dx_ext = (m * m - dy * dy).max(0.0).sqrt();
+        Some((sx0 - dx_ext, sx1 + dx_ext))
+    }
     /// Returns true if a disk of radius `margin` centered at `(x, y)` intersects this clamp.
     pub fn blocks_xy(&self, x: f64, y: f64, margin: f64) -> bool {
         let m = margin.max(0.0);
@@ -261,6 +413,9 @@ pub fn parse_clamp_eval(it: &EvalVal, fallback_idx: usize) -> Option<StageClamp>
         .map(str::to_owned)
         .unwrap_or_else(|| format!("clamp_{}", fallback_idx + 1));
     let z_top = eval_mm(kwargs.get("z_top")).unwrap_or(16.0);
+    let stud_z_top = eval_mm(kwargs.get("stud_z_top"));
+    let stud_offset = eval_mm(kwargs.get("stud_offset"));
+    let stud_dia = eval_mm(kwargs.get("stud_dia"));
 
     if let Some(poly_val) = kwargs.get("polygon").or_else(|| kwargs.get("points")) {
         let verts = parse_eval_vertices(Some(poly_val), kwargs.get("bulges"));
@@ -273,6 +428,9 @@ pub fn parse_clamp_eval(it: &EvalVal, fallback_idx: usize) -> Option<StageClamp>
                 y_min: y0,
                 y_max: y1,
                 z_top,
+                stud_z_top,
+                stud_offset,
+                stud_dia,
                 polygon: Some(pts),
                 raw_eval: it.clone(),
             });
@@ -307,6 +465,9 @@ pub fn parse_clamp_eval(it: &EvalVal, fallback_idx: usize) -> Option<StageClamp>
         y_min: center.1 - hy,
         y_max: center.1 + hy,
         z_top,
+        stud_z_top,
+        stud_offset,
+        stud_dia,
         polygon: None,
         raw_eval: it.clone(),
     })
@@ -1288,6 +1449,13 @@ pub fn point_clear_of_stage(
                 return false;
             }
         }
+        if let Some((_, _, sz_top)) = c.stud_keepout_box() {
+            if let Some(sm) = effective_radial_margin(tool, op_z_bot, sz_top, base_clearance) {
+                if c.stud_blocks_xy(x, y, sm) {
+                    return false;
+                }
+            }
+        }
     }
     true
 }
@@ -1317,9 +1485,12 @@ pub fn segment_clear_of_stage(
     true
 }
 
-/// Returns true if the entire `stage` is below `op_z_bot - 1.0` (so no clamp can interfere).
+/// Returns true if the entire `stage` is below `op_z_bot - 1.0` (so no clamp or protruding stud can interfere).
 pub fn stage_vertically_cleared(stage: &WorkholdingStage, op_z_bot: f64) -> bool {
-    stage.clamps.iter().all(|c| op_z_bot > c.z_top + 1.0)
+    stage
+        .clamps
+        .iter()
+        .all(|c| op_z_bot > c.effective_z_top() + 1.0)
 }
 
 /// Computes the effective setup-local stock XY dimensions `(eff_sx, eff_sy)` matching
@@ -2777,6 +2948,13 @@ pub fn plan_face_mill_stages_in_bounds(
                 if let Some(margin) = effective_radial_margin(tool, to_z, c.z_top, cfg.clamp_clearance_mm) {
                     if let Some(ko) = c.x_keepout_at_y(y, margin) {
                         clear_ivs = subtract_interval_1d(clear_ivs, ko, 0.25);
+                    }
+                }
+                if let Some((_, _, sz_top)) = c.stud_keepout_box() {
+                    if let Some(sm) = effective_radial_margin(tool, to_z, sz_top, cfg.clamp_clearance_mm) {
+                        if let Some(sko) = c.stud_x_keepout_at_y(y, sm) {
+                            clear_ivs = subtract_interval_1d(clear_ivs, sko, 0.25);
+                        }
                     }
                 }
             }
@@ -4390,43 +4568,78 @@ pub fn pocket_clear_in_stage(
     }
 
     for c in &stage.clamps {
-        let Some(margin) = effective_radial_margin(tool, op_z_bot, c.z_top, base_clearance) else {
-            continue;
-        };
-        let wall_margin = (margin - tr).max(base_clearance);
-        for &(px, py) in &pts {
-            if c.blocks_xy(px, py, wall_margin) {
-                return false;
-            }
-        }
-        // Also check edges of the pocket polygon (for long slots like 274mm!)
-        for i in 0..pts.len() {
-            let a = pts[i];
-            let b = pts[(i + 1) % pts.len()];
-            let seg_len = (b.0 - a.0).hypot(b.1 - a.1);
-            let steps = ((seg_len / 3.0).ceil() as usize).max(1);
-            for s in 1..steps {
-                let t = (s as f64) / (steps as f64);
-                let px = a.0 + (b.0 - a.0) * t;
-                let py = a.1 + (b.1 - a.1) * t;
+        if let Some(margin) = effective_radial_margin(tool, op_z_bot, c.z_top, base_clearance) {
+            let wall_margin = (margin - tr).max(base_clearance);
+            for &(px, py) in &pts {
                 if c.blocks_xy(px, py, wall_margin) {
                     return false;
                 }
             }
+            // Also check edges of the pocket polygon (for long slots like 274mm!)
+            for i in 0..pts.len() {
+                let a = pts[i];
+                let b = pts[(i + 1) % pts.len()];
+                let seg_len = (b.0 - a.0).hypot(b.1 - a.1);
+                let steps = ((seg_len / 3.0).ceil() as usize).max(1);
+                for s in 1..steps {
+                    let t = (s as f64) / (steps as f64);
+                    let px = a.0 + (b.0 - a.0) * t;
+                    let py = a.1 + (b.1 - a.1) * t;
+                    if c.blocks_xy(px, py, wall_margin) {
+                        return false;
+                    }
+                }
+            }
+            // Also check if the clamp center or any clamp corner lies inside the pocket!
+            let ccx = 0.5 * (c.x_min + c.x_max);
+            let ccy = 0.5 * (c.y_min + c.y_max);
+            let probe_pts = [
+                (ccx, ccy),
+                (c.x_min, c.y_min),
+                (c.x_max, c.y_min),
+                (c.x_max, c.y_max),
+                (c.x_min, c.y_max),
+            ];
+            for (qx, qy) in probe_pts {
+                if point_in_polygon(qx, qy, &pts) {
+                    return false;
+                }
+            }
         }
-        // Also check if the clamp center or any clamp corner lies inside the pocket!
-        let ccx = 0.5 * (c.x_min + c.x_max);
-        let ccy = 0.5 * (c.y_min + c.y_max);
-        let probe_pts = [
-            (ccx, ccy),
-            (c.x_min, c.y_min),
-            (c.x_max, c.y_min),
-            (c.x_max, c.y_max),
-            (c.x_min, c.y_max),
-        ];
-        for (qx, qy) in probe_pts {
-            if point_in_polygon(qx, qy, &pts) {
-                return false;
+        if let Some(([sx0, sx1], [sy0, sy1], sz_top)) = c.stud_keepout_box() {
+            if let Some(sm) = effective_radial_margin(tool, op_z_bot, sz_top, base_clearance) {
+                let stud_wall_margin = (sm - tr).max(base_clearance);
+                for &(px, py) in &pts {
+                    if c.stud_blocks_xy(px, py, stud_wall_margin) {
+                        return false;
+                    }
+                }
+                for i in 0..pts.len() {
+                    let a = pts[i];
+                    let b = pts[(i + 1) % pts.len()];
+                    let seg_len = (b.0 - a.0).hypot(b.1 - a.1);
+                    let steps = ((seg_len / 3.0).ceil() as usize).max(1);
+                    for s in 1..steps {
+                        let t = (s as f64) / (steps as f64);
+                        let px = a.0 + (b.0 - a.0) * t;
+                        let py = a.1 + (b.1 - a.1) * t;
+                        if c.stud_blocks_xy(px, py, stud_wall_margin) {
+                            return false;
+                        }
+                    }
+                }
+                let stud_probe_pts = [
+                    (0.5 * (sx0 + sx1), 0.5 * (sy0 + sy1)),
+                    (sx0, sy0),
+                    (sx1, sy0),
+                    (sx1, sy1),
+                    (sx0, sy1),
+                ];
+                for (qx, qy) in stud_probe_pts {
+                    if point_in_polygon(qx, qy, &pts) {
+                        return false;
+                    }
+                }
             }
         }
     }
@@ -5250,7 +5463,7 @@ pub(crate) fn plan_pocket_stages(
                     {
                         continue;
                     }
-                    // Distance to nearest active clamp's inflated keep-out
+                    // Distance to nearest active clamp's (and protruding stud's) inflated keep-out
                     let mut clamp_r = f64::INFINITY;
                     for c in &stage.clamps {
                         if let Some(m) =
@@ -5271,6 +5484,30 @@ pub(crate) fn plan_pocket_stages(
                                 0.0
                             };
                             clamp_r = clamp_r.min(dcx.hypot(dcy) - m);
+                        }
+                        if let Some(([sx0, sx1], [sy0, sy1], sz_top)) = c.stud_keepout_box() {
+                            if let Some(sm) = effective_radial_margin(
+                                tool,
+                                op_z_bot,
+                                sz_top,
+                                cfg.clamp_clearance_mm,
+                            ) {
+                                let sdx = if gx < sx0 {
+                                    sx0 - gx
+                                } else if gx > sx1 {
+                                    gx - sx1
+                                } else {
+                                    0.0
+                                };
+                                let sdy = if gy < sy0 {
+                                    sy0 - gy
+                                } else if gy > sy1 {
+                                    gy - sy1
+                                } else {
+                                    0.0
+                                };
+                                clamp_r = clamp_r.min(sdx.hypot(sdy) - sm);
+                            }
                         }
                     }
                     let avail_r = wall_r.min(clamp_r);
@@ -6036,7 +6273,7 @@ pub fn validate_multistage_setup(
             );
         }
         for c in &st.clamps {
-            max_clamp_z = max_clamp_z.max(c.z_top);
+            max_clamp_z = max_clamp_z.max(c.effective_z_top());
             if retract_z <= c.z_top + 1.0 {
                 report.add_error(
                     "CNC-M07",
@@ -6050,6 +6287,21 @@ pub fn validate_multistage_setup(
                     None,
                     Some("Increase safety.retract_z above the tallest clamp across all stages."),
                 );
+            } else if let Some(sz) = c.stud_z_top {
+                if retract_z <= sz + 1.0 {
+                    report.add_error(
+                        "CNC-M07",
+                        "mill_retract_below_clamp_stud",
+                        format!(
+                            "safety.retract_z ({retract_z:.1}mm) must clear stage '{}' clamp '{}' protruding stud top (stud_z_top={sz:.1}mm) by > 1.0mm.",
+                            st.name, c.name
+                        ),
+                        Some(setup.span),
+                        Some(s_title),
+                        None,
+                        Some("Increase safety.retract_z above the tallest clamp stud (`stud_z_top`) across all stages or shorten the clamp stud."),
+                    );
+                }
             }
             if wh_type == "strap_clamps" {
                 validate_strap_clamp_bite_and_overhang(
@@ -6352,22 +6604,36 @@ pub fn validate_multistage_setup(
                                 let seg_len = (p2.0 - p1.0).hypot(p2.1 - p1.1);
                                 let samples = ((seg_len / 2.0).ceil() as usize).clamp(4, 240);
                                 for c in &stg.clamps {
-                                    if c.z_top < r_plane_est - 0.5 {
-                                        continue;
-                                    }
-                                    let env_r = effective_radial_margin(tool, r_plane_est, c.z_top, 0.0)
-                                        .unwrap_or(hole_r)
-                                        .max(hole_r);
-                                    let mut min_d = f64::INFINITY;
-                                    for k in 0..=samples {
-                                        let t = (k as f64) / (samples as f64);
-                                        let x = p1.0 + (p2.0 - p1.0) * t;
-                                        let y = p1.1 + (p2.1 - p1.1) * t;
-                                        let dx = if x < c.x_min { c.x_min - x } else if x > c.x_max { x - c.x_max } else { 0.0 };
-                                        let dy = if y < c.y_min { c.y_min - y } else if y > c.y_max { y - c.y_max } else { 0.0 };
-                                        min_d = min_d.min(dx.hypot(dy));
-                                    }
-                                    let margin_over_cc = min_d - env_r - cfg.clamp_clearance_mm;
+                                    let check_box = |bx0: f64, bx1: f64, by0: f64, by1: f64, bz_top: f64| -> Option<f64> {
+                                        if bz_top < r_plane_est - 0.5 {
+                                            return None;
+                                        }
+                                        let env_r = effective_radial_margin(tool, r_plane_est, bz_top, 0.0)
+                                            .unwrap_or(hole_r)
+                                            .max(hole_r);
+                                        let mut min_d = f64::INFINITY;
+                                        for k in 0..=samples {
+                                            let t = (k as f64) / (samples as f64);
+                                            let x = p1.0 + (p2.0 - p1.0) * t;
+                                            let y = p1.1 + (p2.1 - p1.1) * t;
+                                            let dx = if x < bx0 { bx0 - x } else if x > bx1 { x - bx1 } else { 0.0 };
+                                            let dy = if y < by0 { by0 - y } else if y > by1 { y - by1 } else { 0.0 };
+                                            min_d = min_d.min(dx.hypot(dy));
+                                        }
+                                        Some(min_d - env_r - cfg.clamp_clearance_mm)
+                                    };
+                                    let body_margin = check_box(c.x_min, c.x_max, c.y_min, c.y_max, c.z_top);
+                                    let stud_margin = c
+                                        .stud_keepout_box()
+                                        .and_then(|([sx0, sx1], [sy0, sy1], sz_top)| {
+                                            check_box(sx0, sx1, sy0, sy1, sz_top)
+                                        });
+                                    let margin_over_cc = match (body_margin, stud_margin) {
+                                        (Some(a), Some(b)) => a.min(b),
+                                        (Some(a), None) => a,
+                                        (None, Some(b)) => b,
+                                        (None, None) => continue,
+                                    };
                                     if margin_over_cc >= -1e-3 && margin_over_cc < 1.0 {
                                         warned_tight = true;
                                         report.add_warning(
