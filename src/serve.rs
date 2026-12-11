@@ -477,6 +477,8 @@ fn content_type_for_path(path: &Path) -> &'static str {
         Some("css") => "text/css; charset=utf-8",
         Some("svg") => "image/svg+xml",
         Some("json") => "application/json; charset=utf-8",
+        Some("webmanifest") => "application/manifest+json",
+        Some("wasm") => "application/wasm",
         Some("png") => "image/png",
         Some("ico") => "image/x-icon",
         Some("txt" | "cnc") => "text/plain; charset=utf-8",
@@ -820,6 +822,16 @@ mod tests {
         let css = handle_http_request(&make_req("GET", "/style.css", &[]), &cfg);
         assert_eq!(css.status, 200);
         assert_eq!(css.content_type, "text/css; charset=utf-8");
+
+        fs::write(web_dir.join("manifest.webmanifest"), r#"{"name":"ClearNC Studio"}"#).unwrap();
+        let mf = handle_http_request(&make_req("GET", "/manifest.webmanifest", &[]), &cfg);
+        assert_eq!(mf.status, 200);
+        assert_eq!(mf.content_type, "application/manifest+json");
+
+        fs::write(web_dir.join("clearnc.wasm"), b"\0asm\x01\0\0\0").unwrap();
+        let wasm = handle_http_request(&make_req("GET", "/clearnc.wasm", &[]), &cfg);
+        assert_eq!(wasm.status, 200);
+        assert_eq!(wasm.content_type, "application/wasm");
 
         // Traversal attempts must be rejected
         for evil in ["/../Cargo.toml", "/%2e%2e/Cargo.toml", "/..\\Cargo.toml"] {

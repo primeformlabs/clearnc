@@ -1,0 +1,22 @@
+{
+  "name": "clearnc-studio-mobile",
+  "version": "0.24.0",
+  "private": true,
+  "description": "Offline Capacitor native Android/iOS wrapper for ClearNC Studio (pure-Rust WebAssembly CNC IDE & 3D simulator).",
+  "scripts": {
+    "sync-web": "node scripts/sync-web.mjs",
+    "configure-android": "node scripts/configure-android.mjs",
+    "prepare-android": "npm run sync-web && npx cap sync android && npm run configure-android",
+    "build-android": "npm run sync-web && npx cap sync android && npm run configure-android && cd android && ./gradlew assembleRelease"
+  },
+  "dependencies": {
+    "@capacitor/android": "^7.6.0",
+    "@capacitor/app": "^7.1.2",
+    "@capacitor/core": "^7.6.0",
+    "@capacitor/share": "^7.0.4",
+    "@capacitor/status-bar": "^7.0.6"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^7.6.0"
+  }
+}

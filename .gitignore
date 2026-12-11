@@ -2,3 +2,9 @@
 /proofs/.lake/
 .DS_Store
 Thumbs.db
+mobile/capacitor/node_modules/
+mobile/capacitor/www/
+mobile/capacitor/android/
+mobile/capacitor/ios/
+mobile/capacitor/*.keystore
+mobile/capacitor/*.jks
