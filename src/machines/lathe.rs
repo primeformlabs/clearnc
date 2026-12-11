@@ -65,6 +65,7 @@ pub fn machines() -> Vec<MachineProfile> {
                 turret_position: TurretPosition::RearSlant,
                 default_tool_mounting: ToolMounting::Inverted,
                 spindle_power_kw: Some(11.0),
+                ..MachineOptions::default()
             },
             hooks: CustomMachineHooks::default(),
         },
@@ -125,6 +126,7 @@ pub fn machines() -> Vec<MachineProfile> {
                 turret_position: TurretPosition::RearSlant,
                 default_tool_mounting: ToolMounting::Inverted,
                 spindle_power_kw: Some(15.0),
+                ..MachineOptions::default()
             },
             hooks: CustomMachineHooks::default(),
         },
@@ -185,6 +187,7 @@ pub fn machines() -> Vec<MachineProfile> {
                 turret_position: TurretPosition::RearSlant,
                 default_tool_mounting: ToolMounting::Inverted,
                 spindle_power_kw: Some(15.0),
+                ..MachineOptions::default()
             },
             hooks: CustomMachineHooks::default(),
         },

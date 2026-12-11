@@ -55,6 +55,9 @@ pub fn machines() -> Vec<MachineProfile> {
                 remap_rotary_to_limits: false,
                 safe_home_style: SafeHomeStyle::G91G28Z0,
                 use_concurrent_atc: false,
+                spindle_power_kw: Some(15.0),
+                base_rpm: Some(1800.0),
+                max_torque_nm: Some(79.6),
                 ..MachineOptions::default()
             },
             hooks: CustomMachineHooks::default(),
@@ -107,6 +110,9 @@ pub fn machines() -> Vec<MachineProfile> {
                 remap_rotary_to_limits: false,
                 safe_home_style: SafeHomeStyle::G91G28Z0,
                 use_concurrent_atc: false,
+                spindle_power_kw: Some(15.0),
+                base_rpm: Some(1500.0),
+                max_torque_nm: Some(95.5),
                 ..MachineOptions::default()
             },
             hooks: CustomMachineHooks::default(),
@@ -160,6 +166,9 @@ pub fn machines() -> Vec<MachineProfile> {
                 remap_rotary_to_limits: false,
                 safe_home_style: SafeHomeStyle::G91G28Z0,
                 use_concurrent_atc: false,
+                spindle_power_kw: Some(22.0),
+                base_rpm: Some(1200.0),
+                max_torque_nm: Some(175.0),
                 ..MachineOptions::default()
             },
             hooks: CustomMachineHooks::default(),
@@ -213,6 +222,9 @@ pub fn machines() -> Vec<MachineProfile> {
                 remap_rotary_to_limits: false,
                 safe_home_style: SafeHomeStyle::G91G28Z0,
                 use_concurrent_atc: false,
+                spindle_power_kw: Some(22.4),
+                base_rpm: Some(2000.0),
+                max_torque_nm: Some(122.0),
                 ..MachineOptions::default()
             },
             hooks: CustomMachineHooks::default(),
@@ -265,6 +277,9 @@ pub fn machines() -> Vec<MachineProfile> {
                 remap_rotary_to_limits: false,
                 safe_home_style: SafeHomeStyle::G91G28Z0,
                 use_concurrent_atc: false,
+                spindle_power_kw: Some(11.0),
+                base_rpm: Some(3000.0),
+                max_torque_nm: Some(35.0),
                 ..MachineOptions::default()
             },
             hooks: CustomMachineHooks::default(),
@@ -318,6 +333,9 @@ pub fn machines() -> Vec<MachineProfile> {
                 remap_rotary_to_limits: false,
                 safe_home_style: SafeHomeStyle::G91G28Z0,
                 use_concurrent_atc: false,
+                spindle_power_kw: Some(18.5),
+                base_rpm: Some(1800.0),
+                max_torque_nm: Some(117.8),
                 ..MachineOptions::default()
             },
             hooks: CustomMachineHooks::default(),
@@ -371,6 +389,9 @@ pub fn machines() -> Vec<MachineProfile> {
                 remap_rotary_to_limits: false,
                 safe_home_style: SafeHomeStyle::G91G28Z0,
                 use_concurrent_atc: false,
+                spindle_power_kw: Some(22.0),
+                base_rpm: Some(3000.0),
+                max_torque_nm: Some(70.0),
                 ..MachineOptions::default()
             },
             hooks: CustomMachineHooks::default(),
@@ -424,6 +445,9 @@ pub fn machines() -> Vec<MachineProfile> {
                 remap_rotary_to_limits: false,
                 safe_home_style: SafeHomeStyle::HaasG53Z0,
                 use_concurrent_atc: false,
+                spindle_power_kw: Some(22.4),
+                base_rpm: Some(2000.0),
+                max_torque_nm: Some(122.0),
                 ..MachineOptions::default()
             },
             hooks: CustomMachineHooks::default(),
@@ -947,6 +971,9 @@ pub fn machines() -> Vec<MachineProfile> {
                 remap_rotary_to_limits: false,
                 safe_home_style: SafeHomeStyle::G91G28Z0,
                 use_concurrent_atc: false,
+                spindle_power_kw: Some(7.5),
+                base_rpm: Some(2000.0),
+                max_torque_nm: Some(40.0),
                 ..MachineOptions::default()
             },
             hooks: CustomMachineHooks::default(),
@@ -1000,6 +1027,9 @@ pub fn machines() -> Vec<MachineProfile> {
                 remap_rotary_to_limits: false,
                 safe_home_style: SafeHomeStyle::OkumaG30P1,
                 use_concurrent_atc: false,
+                spindle_power_kw: Some(22.0),
+                base_rpm: Some(1500.0),
+                max_torque_nm: Some(199.0),
                 ..MachineOptions::default()
             },
             hooks: CustomMachineHooks::default(),
@@ -1053,6 +1083,9 @@ pub fn machines() -> Vec<MachineProfile> {
                 remap_rotary_to_limits: false,
                 safe_home_style: SafeHomeStyle::G91G28Z0,
                 use_concurrent_atc: false,
+                spindle_power_kw: Some(22.0),
+                base_rpm: Some(1500.0),
+                max_torque_nm: Some(140.0),
                 ..MachineOptions::default()
             },
             hooks: CustomMachineHooks::default(),

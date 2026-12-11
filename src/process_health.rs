@@ -90,6 +90,21 @@ pub struct ProcessHealthOp {
     pub spindle_load_pct: f64,
     pub power_kw: f64,
     pub machine_power_kw: f64,
+    /// Required spindle torque at actual programmed RPM (N·m).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub req_torque_nm: Option<f64>,
+    /// Available spindle torque at actual programmed RPM from constant-torque / constant-power curve (N·m).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avail_torque_nm: Option<f64>,
+    /// Available spindle power at actual programmed RPM (kW), linearly derated below base speed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avail_power_kw: Option<f64>,
+    /// Spindle torque utilization `%` (`req_torque_nm / avail_torque_nm * 100`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub torque_load_pct: Option<f64>,
+    /// `"optimal"` (<= 85%) | `"caution"` (85–100%) | `"risk"` (> 100%)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub torque_status: Option<String>,
     pub cutting_force_n: f64,
     pub deflection_um: f64,
     /// `"optimal"` (<= 25 µm) | `"caution"` (25–50 µm) | `"risk"` (> 50 µm)
@@ -119,6 +134,27 @@ pub struct ProcessHealthOp {
     pub auto_derived: Vec<crate::auto_params::AutoDerivedField>,
 }
 
+/// Proactive cumulative tool-life / cut-distance advisory for work-hardening & abrasive alloys.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolLifeAdvisory {
+    pub tool_name: String,
+    pub tool_summary: String,
+    pub substrate: String,
+    pub material_family: String,
+    /// Total accumulated engaged cutting path distance across the program (meters).
+    pub total_cut_dist_m: f64,
+    /// Total accumulated engaged in-cut machining time across the program (minutes).
+    pub total_cut_min: f64,
+    /// Recommended continuous cutting distance threshold before edge check / insert index (meters).
+    pub threshold_dist_m: f64,
+    /// Recommended continuous cutting time threshold before edge check / insert index (minutes).
+    pub threshold_min: f64,
+    /// `"info"` (1.0x–1.5x threshold) | `"warning"` (>= 1.5x threshold)
+    pub severity: String,
+    pub message: String,
+    pub recommendation: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProcessHealthReport {
     pub flavor: String,
@@ -126,6 +162,12 @@ pub struct ProcessHealthReport {
     pub material_family: String,
     pub machine_name: String,
     pub machine_power_kw: f64,
+    /// Machine spindle base speed (RPM) separating constant-torque and constant-power zones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_base_rpm: Option<f64>,
+    /// Machine peak rated spindle torque in the constant-torque zone (N·m).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_max_torque_nm: Option<f64>,
     /// `"optimal"` | `"caution"` | `"risk"`
     pub overall_status: String,
     pub optimal_count: usize,
@@ -135,6 +177,33 @@ pub struct ProcessHealthReport {
     pub peak_load_pct: f64,
     pub peak_deflection_um: f64,
     pub ops: Vec<ProcessHealthOp>,
+    /// Proactive cumulative tool-life / cut-distance advisories for work-hardening & abrasive alloys.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_life_advisories: Vec<ToolLifeAdvisory>,
+}
+
+/// Real constant-torque / constant-power spindle output envelope.
+#[derive(Debug, Clone, Copy)]
+struct SpindleCurve {
+    max_power_kw: f64,
+    base_rpm: f64,
+    max_torque_nm: f64,
+}
+
+impl SpindleCurve {
+    /// Returns `(avail_power_kw, avail_torque_nm)` at the programmed spindle `rpm`.
+    fn available_at_rpm(self, rpm: f64) -> (f64, f64) {
+        let r = rpm.max(1.0);
+        if r <= self.base_rpm {
+            let avail_tq = self.max_torque_nm;
+            let avail_kw = (avail_tq * r / 9549.3).min(self.max_power_kw);
+            (avail_kw, avail_tq)
+        } else {
+            let avail_kw = self.max_power_kw;
+            let avail_tq = 9549.3 * self.max_power_kw / r;
+            (avail_kw, avail_tq)
+        }
+    }
 }
 
 // ============================================================================
@@ -643,8 +712,33 @@ pub fn evaluate_process_health(
     let fam = MaterialFamily::from_mechanics_name(mech.name);
     let is_lathe_flavor = prog.flavor == "lathe";
     let default_kw = if is_lathe_flavor { 11.0 } else { 15.0 };
-    let machine_power_kw = q_val(prog.machine.get("spindle_power_kw"), &[Dimension::Count])
+    let dsl_power_kw = q_val(prog.machine.get("spindle_power_kw"), &[Dimension::Count]);
+    let machine_power_kw = dsl_power_kw
         .unwrap_or_else(|| machine.map(|m| m.rated_spindle_power_kw()).unwrap_or(default_kw));
+    let dsl_base_rpm = q_val(
+        prog.machine.get("base_rpm"),
+        &[Dimension::SpindleSpeed, Dimension::Count],
+    );
+    let machine_base_rpm = dsl_base_rpm.unwrap_or_else(|| {
+        machine
+            .map(|m| m.spindle_base_rpm())
+            .unwrap_or(if is_lathe_flavor { 500.0 } else { 1800.0 })
+    });
+    let dsl_max_torque_nm = q_val(prog.machine.get("max_torque_nm"), &[Dimension::Count]);
+    let machine_max_torque_nm = dsl_max_torque_nm.unwrap_or_else(|| {
+        if dsl_power_kw.is_some() || dsl_base_rpm.is_some() {
+            9549.3 * machine_power_kw / machine_base_rpm.max(100.0)
+        } else {
+            machine
+                .map(|m| m.rated_max_torque_nm())
+                .unwrap_or_else(|| 9549.3 * machine_power_kw / machine_base_rpm.max(100.0))
+        }
+    });
+    let spindle_curve = SpindleCurve {
+        max_power_kw: machine_power_kw.max(0.5),
+        base_rpm: machine_base_rpm.max(100.0),
+        max_torque_nm: machine_max_torque_nm.max(1.0),
+    };
     let machine_name = machine
         .map(|m| m.name.clone())
         .unwrap_or_else(|| match prog.flavor.as_str() {
@@ -747,7 +841,7 @@ pub fn evaluate_process_health(
                         tool,
                         fam,
                         &mech,
-                        machine_power_kw,
+                        spindle_curve,
                         setup_max_rpm,
                         plan_cycle_s,
                     )
@@ -763,7 +857,7 @@ pub fn evaluate_process_health(
                         tool,
                         fam,
                         &mech,
-                        machine_power_kw,
+                        spindle_curve,
                         setup_max_rpm,
                         plan_cycle_s,
                     )
@@ -814,12 +908,16 @@ pub fn evaluate_process_health(
         .map(|p| p.estimate_cycle_seconds(15000.0, 6.0))
         .unwrap_or_else(|| ops.iter().map(|o| o.est_cycle_s).sum());
 
+    let tool_life_advisories = compute_tool_life_advisories(prog, fam, plan, &ops);
+
     ProcessHealthReport {
         flavor: prog.flavor.clone(),
         material_input: prog.material.clone(),
         material_family: fam.display_name().to_string(),
         machine_name,
         machine_power_kw: round1(machine_power_kw),
+        machine_base_rpm: Some(machine_base_rpm.round()),
+        machine_max_torque_nm: Some(round1(machine_max_torque_nm)),
         overall_status,
         optimal_count,
         caution_count,
@@ -828,6 +926,7 @@ pub fn evaluate_process_health(
         peak_load_pct: round1(peak_load_pct),
         peak_deflection_um: round1(peak_deflection_um),
         ops,
+        tool_life_advisories,
     }
 }
 
@@ -894,10 +993,11 @@ fn evaluate_lathe_op(
     tool: Option<&HashMap<String, EvalVal>>,
     fam: MaterialFamily,
     mech: &turning_geom::MaterialMechanics,
-    machine_power_kw: f64,
+    spindle_curve: SpindleCurve,
     max_rpm: f64,
     plan_cycle_s: Option<f64>,
 ) -> Option<ProcessHealthOp> {
+    let machine_power_kw = spindle_curve.max_power_kw;
     let kind = op.kind.as_str();
     let speed_qty = op.fields.get("speed").and_then(EvalVal::as_qty)?;
     let is_hss = tool.is_some_and(tool_is_hss);
@@ -1199,7 +1299,12 @@ fn evaluate_lathe_op(
         power_vc,
         0.80,
     );
-    let spindle_load_pct = (power_kw / machine_power_kw.max(0.5)) * 100.0;
+    let power_load_pct = (power_kw / machine_power_kw.max(0.5)) * 100.0;
+    let (avail_power_kw, avail_torque_nm) = spindle_curve.available_at_rpm(actual_rpm);
+    let req_torque_nm = 9549.3 * power_kw / actual_rpm.max(1.0);
+    let torque_load_pct = (req_torque_nm / avail_torque_nm.max(0.5)) * 100.0;
+    let torque_status = torque_load_band(torque_load_pct);
+    let spindle_load_pct = power_load_pct.max(torque_load_pct);
     let cutting_force_n = mech.specific_cutting_force_n_mm2 * eff_doc_mm * fpr;
 
     let mrr_cm3_min = if matches!(kind, "drill" | "center_drill" | "ream" | "tap") {
@@ -1236,19 +1341,29 @@ fn evaluate_lathe_op(
         kind,
         tool_dia,
         mech.specific_cutting_force_n_mm2,
-        machine_power_kw,
+        spindle_curve,
         eff_doc_mm,
         fpr,
         deflection_um,
     );
 
-    let (overall_status, summary_note) = synthesize_op_summary(
+    let (mut overall_status, mut summary_note) = synthesize_op_summary(
         &speed_gauge,
         &feed_gauge,
         doc_gauge.as_ref(),
-        spindle_load_pct,
+        power_load_pct,
         deflection_um,
         kind,
+    );
+    apply_spindle_torque_envelope_status(
+        &mut overall_status,
+        &mut summary_note,
+        req_torque_nm,
+        avail_torque_nm,
+        torque_load_pct,
+        actual_rpm,
+        spindle_curve.base_rpm,
+        power_load_pct,
     );
 
     Some(ProcessHealthOp {
@@ -1267,6 +1382,11 @@ fn evaluate_lathe_op(
         spindle_load_pct: round1(spindle_load_pct),
         power_kw: round2(power_kw),
         machine_power_kw: round1(machine_power_kw),
+        req_torque_nm: Some(round1(req_torque_nm)),
+        avail_torque_nm: Some(round1(avail_torque_nm)),
+        avail_power_kw: Some(round2(avail_power_kw)),
+        torque_load_pct: Some(round1(torque_load_pct)),
+        torque_status: Some(torque_status.to_string()),
         cutting_force_n: cutting_force_n.round(),
         deflection_um: round1(deflection_um),
         deflection_status: deflection_status.to_string(),
@@ -1409,10 +1529,11 @@ fn evaluate_milling_op(
     tool: Option<&HashMap<String, EvalVal>>,
     fam: MaterialFamily,
     mech: &turning_geom::MaterialMechanics,
-    machine_power_kw: f64,
+    spindle_curve: SpindleCurve,
     max_rpm: f64,
     plan_cycle_s: Option<f64>,
 ) -> Option<ProcessHealthOp> {
+    let machine_power_kw = spindle_curve.max_power_kw;
     let kind = op.kind.as_str();
     let speed_qty = op.fields.get("speed").and_then(EvalVal::as_qty)?;
     let substrate = tool.map(tool_substrate_class).unwrap_or("carbide");
@@ -2106,7 +2227,12 @@ fn evaluate_milling_op(
         (p, mrr)
     };
 
-    let spindle_load_pct = (power_kw / machine_power_kw.max(0.5)) * 100.0;
+    let power_load_pct = (power_kw / machine_power_kw.max(0.5)) * 100.0;
+    let (avail_power_kw, avail_torque_nm) = spindle_curve.available_at_rpm(actual_rpm);
+    let req_torque_nm = 9549.3 * power_kw / actual_rpm.max(1.0);
+    let torque_load_pct = (req_torque_nm / avail_torque_nm.max(0.5)) * 100.0;
+    let torque_status = torque_load_band(torque_load_pct);
+    let spindle_load_pct = power_load_pct.max(torque_load_pct);
     let cutting_force_n = if actual_vc > 0.5 {
         (power_kw * 0.80 * 60_000.0) / actual_vc
     } else {
@@ -2253,7 +2379,7 @@ fn evaluate_milling_op(
         ae_mm,
         max_rpm,
         mech.specific_cutting_force_n_mm2,
-        machine_power_kw,
+        spindle_curve,
         ap_mm,
         cur_fz,
         deflection_um,
@@ -2263,9 +2389,19 @@ fn evaluate_milling_op(
         &speed_gauge,
         &feed_gauge,
         doc_gauge.as_ref(),
-        spindle_load_pct,
+        power_load_pct,
         deflection_um,
         kind,
+    );
+    apply_spindle_torque_envelope_status(
+        &mut overall_status,
+        &mut summary_note,
+        req_torque_nm,
+        avail_torque_nm,
+        torque_load_pct,
+        actual_rpm,
+        spindle_curve.base_rpm,
+        power_load_pct,
     );
     if let (Some(tpct), Some(ref tst)) = (drill_torsion_pct, &drill_torsion_status) {
         if tst == "risk" {
@@ -2305,6 +2441,11 @@ fn evaluate_milling_op(
         spindle_load_pct: round1(spindle_load_pct),
         power_kw: round2(power_kw),
         machine_power_kw: round1(machine_power_kw),
+        req_torque_nm: Some(round1(req_torque_nm)),
+        avail_torque_nm: Some(round1(avail_torque_nm)),
+        avail_power_kw: Some(round2(avail_power_kw)),
+        torque_load_pct: Some(round1(torque_load_pct)),
+        torque_status: Some(torque_status.to_string()),
         cutting_force_n: cutting_force_n.round(),
         deflection_um: round1(deflection_um),
         deflection_status: deflection_status.to_string(),
@@ -2347,7 +2488,7 @@ fn build_lathe_presets(
     kind: &str,
     tool_dia: f64,
     kc: f64,
-    machine_kw: f64,
+    spindle_curve: SpindleCurve,
     cur_eff_doc_mm: f64,
     cur_fpr: f64,
     cur_deflection_um: f64,
@@ -2387,7 +2528,8 @@ fn build_lathe_presets(
             if let Some(d) = doc_opt {
                 if doc_editable {
                     let p = turning_geom::estimate_turning_power_kw(kc, d, fpr, eff_vc, 0.80);
-                    let limit_kw = machine_kw * power_cap_frac;
+                    let (avail_kw, _) = spindle_curve.available_at_rpm(eff_rpm);
+                    let limit_kw = avail_kw * power_cap_frac;
                     if p > limit_kw && p > 0.01 {
                         let ratio = (limit_kw / p).clamp(0.45, 1.0);
                         let dg = doc_g.unwrap();
@@ -2483,7 +2625,7 @@ fn build_milling_presets(
     ae_mm: f64,
     max_rpm: f64,
     kc: f64,
-    machine_kw: f64,
+    spindle_curve: SpindleCurve,
     cur_ap_mm: f64,
     cur_fz: f64,
     cur_deflection_um: f64,
@@ -2535,7 +2677,8 @@ fn build_milling_presets(
                 if let Some(d) = doc_opt {
                     let vf = fz * eff_rpm * flutes;
                     let p = turning_geom::estimate_milling_power_kw(kc, d, ae_mm, vf, 0.80);
-                    let limit_kw = machine_kw * power_cap_frac;
+                    let (avail_kw, _) = spindle_curve.available_at_rpm(eff_rpm);
+                    let limit_kw = avail_kw * power_cap_frac;
                     if p > limit_kw && p > 0.01 {
                         let dg = doc_g.unwrap();
                         let new_d = round_doc((d * (limit_kw / p)).max(dg.opt_min)).clamp(dg.opt_min, dg.opt_max);
@@ -2681,6 +2824,431 @@ fn estimate_op_cycle_times(
     }
 
     (by_line, by_step)
+}
+
+// ============================================================================
+// Low-RPM Spindle Torque Status & Cumulative Tool-Life / Cut-Distance Engine
+// ============================================================================
+
+fn torque_load_band(torque_load_pct: f64) -> &'static str {
+    if torque_load_pct > 100.0 {
+        "risk"
+    } else if torque_load_pct > 85.0 {
+        "caution"
+    } else {
+        "optimal"
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_spindle_torque_envelope_status(
+    overall_status: &mut String,
+    summary_note: &mut String,
+    req_torque_nm: f64,
+    avail_torque_nm: f64,
+    torque_load_pct: f64,
+    actual_rpm: f64,
+    base_rpm: f64,
+    power_load_pct: f64,
+) {
+    if torque_load_pct > 100.0 {
+        *overall_status = "risk".to_string();
+        let note = if actual_rpm < base_rpm {
+            format!(
+                "Low-RPM spindle torque stall risk: requires {req_torque_nm:.1} N·m at {actual_rpm:.0} rpm (> {avail_torque_nm:.1} N·m available below {base_rpm:.0} rpm base speed — {torque_load_pct:.0}% torque load)"
+            )
+        } else {
+            format!(
+                "Spindle torque overload: requires {req_torque_nm:.1} N·m (> {avail_torque_nm:.1} N·m available at {actual_rpm:.0} rpm — {torque_load_pct:.0}% torque load)"
+            )
+        };
+        if summary_note == "All parameters inside optimal window" || power_load_pct <= 90.0 {
+            *summary_note = note;
+        }
+    } else if torque_load_pct > 85.0 {
+        if overall_status == "optimal" {
+            *overall_status = "caution".to_string();
+            *summary_note = if actual_rpm < base_rpm {
+                format!(
+                    "High low-RPM spindle torque demand ({req_torque_nm:.1} N·m = {torque_load_pct:.0}% of {avail_torque_nm:.1} N·m available at {actual_rpm:.0} rpm; base speed {base_rpm:.0} rpm) — risk of spindle bog/stall"
+                )
+            } else {
+                format!(
+                    "High spindle torque demand ({req_torque_nm:.1} N·m = {torque_load_pct:.0}% of {avail_torque_nm:.1} N·m available at {actual_rpm:.0} rpm)"
+                )
+            };
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AlloyWearTier {
+    AusteniticStainless,
+    SuperalloyOrTitanium,
+    HardenedSteel,
+}
+
+fn classify_alloy_wear_tier(material_input: &str, fam: MaterialFamily) -> Option<AlloyWearTier> {
+    let ml = material_input.to_ascii_lowercase();
+    if matches!(fam, MaterialFamily::Titanium)
+        || ml.contains("inconel")
+        || ml.contains("718")
+        || ml.contains("625")
+        || ml.contains("hastelloy")
+        || ml.contains("waspaloy")
+        || ml.contains("monel")
+        || ml.contains("nimonic")
+        || ml.contains("rene")
+    {
+        return Some(AlloyWearTier::SuperalloyOrTitanium);
+    }
+    if ml.contains("hardened")
+        || ml.contains("hrc")
+        || ml.contains("tool steel")
+        || ml.contains("52100")
+        || ml.contains("d2 ")
+        || ml == "d2"
+        || ml.contains("h13")
+        || ml.contains("m2 ")
+        || ml.contains("a2 ")
+    {
+        return Some(AlloyWearTier::HardenedSteel);
+    }
+    if matches!(fam, MaterialFamily::Stainless)
+        || ml.contains("sus304")
+        || ml.contains("304")
+        || ml.contains("316")
+        || ml.contains("17-4")
+        || ml.contains("17_4")
+        || ml.contains("stainless")
+    {
+        return Some(AlloyWearTier::AusteniticStainless);
+    }
+    None
+}
+
+/// Returns `(threshold_dist_m, threshold_min)` before recommended edge check / insert index.
+fn tool_life_thresholds(
+    tier: AlloyWearTier,
+    substrate: &str,
+    is_hole_tool: bool,
+) -> (f64, f64) {
+    match (tier, substrate, is_hole_tool) {
+        // Plain / steam-oxide M2 HSS
+        (AlloyWearTier::AusteniticStainless, "hss" | "hss_oxide", true) => (1.2, 12.0),
+        (AlloyWearTier::AusteniticStainless, "hss" | "hss_oxide", false) => (3.0, 12.0),
+        (AlloyWearTier::SuperalloyOrTitanium, "hss" | "hss_oxide", true) => (0.6, 8.0),
+        (AlloyWearTier::SuperalloyOrTitanium, "hss" | "hss_oxide", false) => (1.5, 8.0),
+        (AlloyWearTier::HardenedSteel, "hss" | "hss_oxide", true) => (0.8, 10.0),
+        (AlloyWearTier::HardenedSteel, "hss" | "hss_oxide", false) => (2.0, 10.0),
+
+        // Cobalt HSS-Co (M35 / M42)
+        (AlloyWearTier::AusteniticStainless, "hss_co", true) => (2.5, 18.0),
+        (AlloyWearTier::AusteniticStainless, "hss_co", false) => (5.0, 18.0),
+        (AlloyWearTier::SuperalloyOrTitanium, "hss_co", true) => (1.0, 10.0),
+        (AlloyWearTier::SuperalloyOrTitanium, "hss_co", false) => (2.5, 10.0),
+        (AlloyWearTier::HardenedSteel, "hss_co", true) => (1.5, 12.0),
+        (AlloyWearTier::HardenedSteel, "hss_co", false) => (3.5, 12.0),
+
+        // Superhard (CBN / Ceramic / PCD)
+        (_, "superhard", true) => (15.0, 35.0),
+        (_, "superhard", false) => (40.0, 45.0),
+
+        // Solid / coated / indexable carbide
+        (AlloyWearTier::AusteniticStainless, _, true) => (8.0, 25.0),
+        (AlloyWearTier::AusteniticStainless, _, false) => (25.0, 30.0),
+        (AlloyWearTier::SuperalloyOrTitanium, _, true) => (4.0, 15.0),
+        (AlloyWearTier::SuperalloyOrTitanium, _, false) => (12.0, 18.0),
+        (AlloyWearTier::HardenedSteel, _, true) => (5.0, 18.0),
+        (AlloyWearTier::HardenedSteel, _, false) => (15.0, 20.0),
+    }
+}
+
+fn estimate_motion_arc_len_mm(
+    mv: &crate::motion::Move,
+    cx: f64,
+    cy: f64,
+    cz: f64,
+    nx: f64,
+    ny: f64,
+    nz: f64,
+) -> f64 {
+    let dz = nz - cz;
+    if let (Some(i_off), Some(j_off)) = (mv.i, mv.j) {
+        let r = i_off.hypot(j_off);
+        if r > 1e-6 {
+            let center_x = cx + i_off;
+            let center_y = cy + j_off;
+            let a0 = (cy - center_y).atan2(cx - center_x);
+            let a1 = (ny - center_y).atan2(nx - center_x);
+            let mut sweep = if mv.kind == "arc_cw" { a0 - a1 } else { a1 - a0 };
+            while sweep < 0.0 {
+                sweep += 2.0 * PI;
+            }
+            if sweep < 1e-6 && (nx - cx).hypot(ny - cy) < 1e-3 {
+                sweep = 2.0 * PI;
+            }
+            return (r * sweep).hypot(dz);
+        }
+    }
+    if let Some(r_raw) = mv.r {
+        let r = r_raw.abs();
+        let chord = (nx - cx).hypot(ny - cy);
+        if r > 1e-6 && chord <= 2.0 * r + 1e-4 {
+            let half = (chord / (2.0 * r)).clamp(-1.0, 1.0);
+            let sweep = 2.0 * half.asin();
+            return (r * sweep).hypot(dz);
+        }
+    }
+    ((nx - cx).powi(2) + (ny - cy).powi(2) + dz * dz).sqrt()
+}
+
+#[derive(Default)]
+struct ToolCutAccum {
+    total_mm: f64,
+    total_s: f64,
+    cur_cont_mm: f64,
+    cur_cont_s: f64,
+    max_cont_mm: f64,
+    max_cont_s: f64,
+}
+
+impl ToolCutAccum {
+    fn add_cut(&mut self, mm: f64, secs: f64) {
+        if mm > 0.0 {
+            self.total_mm += mm;
+            self.cur_cont_mm += mm;
+            if self.cur_cont_mm > self.max_cont_mm {
+                self.max_cont_mm = self.cur_cont_mm;
+            }
+        }
+        if secs > 0.0 {
+            self.total_s += secs;
+            self.cur_cont_s += secs;
+            if self.cur_cont_s > self.max_cont_s {
+                self.max_cont_s = self.cur_cont_s;
+            }
+        }
+    }
+
+    fn reset_continuous(&mut self) {
+        self.cur_cont_mm = 0.0;
+        self.cur_cont_s = 0.0;
+    }
+}
+
+fn compute_tool_life_advisories(
+    prog: &ExpandedProgram,
+    fam: MaterialFamily,
+    plan: Option<&MotionPlan>,
+    ops: &[ProcessHealthOp],
+) -> Vec<ToolLifeAdvisory> {
+    let Some(tier) = classify_alloy_wear_tier(&prog.material, fam) else {
+        return Vec::new();
+    };
+
+    let mut accum: HashMap<String, ToolCutAccum> = HashMap::new();
+    let mut tool_order: Vec<String> = Vec::new();
+    let record_order = |t: &str, order: &mut Vec<String>| {
+        if !t.is_empty() && !order.iter().any(|x| x == t) {
+            order.push(t.to_string());
+        }
+    };
+
+    if let Some(p) = plan {
+        for setup in &p.setups {
+            let (mut cx, mut cy, mut cz) = (0.0, 0.0, 0.0);
+            let mut cur_feed = 300.0;
+            let mut cur_rpm = 1000.0;
+            let mut cur_tool = String::new();
+            for mv in &setup.moves {
+                if mv.kind == "tool_change" {
+                    if let Some(tn) = mv.tool_name.as_deref() {
+                        cur_tool = tn.to_string();
+                        record_order(&cur_tool, &mut tool_order);
+                    }
+                    continue;
+                }
+                if mv.kind == "check_tool" {
+                    let chk_t = mv.tool_name.as_deref().unwrap_or(cur_tool.as_str());
+                    if let Some(entry) = accum.get_mut(chk_t) {
+                        entry.reset_continuous();
+                    }
+                    continue;
+                }
+                if mv.kind == "spindle" {
+                    if let Some(rpm) = mv.spindle_rpm {
+                        cur_rpm = rpm.max(1.0);
+                    } else if mv.surface_speed_m_min.is_some() {
+                        cur_rpm = mv.max_rpm.unwrap_or(2500.0).min(1200.0).max(1.0);
+                    }
+                    continue;
+                }
+                if let Some(f) = mv.feed {
+                    cur_feed = if mv.feed_mode.as_deref() == Some("mm_rev") {
+                        (f * cur_rpm).max(1.0)
+                    } else {
+                        f.max(1.0)
+                    };
+                }
+                let active_tool = mv
+                    .tool_name
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(cur_tool.as_str());
+                let nx = mv.dia.map(|d| d / 2.0).or(mv.x).unwrap_or(cx);
+                let ny = mv.y.unwrap_or(cy);
+                let nz = mv.z.unwrap_or(cz);
+
+                let (cut_mm, cut_s, out_z) = match mv.kind.as_str() {
+                    "linear" => {
+                        let d = ((nx - cx).powi(2) + (ny - cy).powi(2) + (nz - cz).powi(2)).sqrt();
+                        (d, (d / cur_feed.max(1.0)) * 60.0, nz)
+                    }
+                    "arc_cw" | "arc_ccw" => {
+                        let d = estimate_motion_arc_len_mm(mv, cx, cy, cz, nx, ny, nz);
+                        (d, (d / cur_feed.max(1.0)) * 60.0, nz)
+                    }
+                    "cycle_drill" | "cycle_peck" => {
+                        let r_plane = mv.meta["r_plane_mm"].as_f64();
+                        let z_bot = mv.meta["z_bottom_mm"].as_f64().or(mv.z);
+                        let cut_depth = match (r_plane, z_bot) {
+                            (Some(rp), Some(zb)) => (rp - zb).abs(),
+                            _ => mv.meta["depth_mm"].as_f64().unwrap_or(10.0).abs(),
+                        };
+                        let return_z = if mv.meta["return_plane"].as_str() == Some("G99") {
+                            r_plane.unwrap_or(cz)
+                        } else {
+                            mv.meta["retract_z_mm"].as_f64().or(r_plane).unwrap_or(cz)
+                        };
+                        (cut_depth, (cut_depth / cur_feed.max(1.0)) * 60.0, return_z)
+                    }
+                    "cycle_tap" => {
+                        let r_plane = mv.meta["r_plane_mm"].as_f64();
+                        let z_bot = mv.meta["z_bottom_mm"].as_f64().or(mv.z);
+                        let cut_depth = match (r_plane, z_bot) {
+                            (Some(rp), Some(zb)) => (rp - zb).abs(),
+                            _ => mv.meta["depth_mm"].as_f64().unwrap_or(10.0).abs(),
+                        };
+                        let return_z = if mv.meta["return_plane"].as_str() == Some("G99") {
+                            r_plane.unwrap_or(cz)
+                        } else {
+                            mv.meta["retract_z_mm"].as_f64().or(r_plane).unwrap_or(cz)
+                        };
+                        (cut_depth, (2.0 * cut_depth / cur_feed.max(1.0)) * 60.0, return_z)
+                    }
+                    "cycle_thread" => {
+                        let passes = mv.meta["passes"].as_u64().unwrap_or(6) as f64;
+                        let len = mv.meta["length_mm"].as_f64().unwrap_or(20.0).abs();
+                        let pitch = mv.meta["pitch_mm"].as_f64().unwrap_or(1.5);
+                        let tfeed = (cur_rpm * pitch).max(1.0);
+                        let d = passes * len;
+                        (d, (d / tfeed) * 60.0, nz)
+                    }
+                    _ => (0.0, 0.0, nz),
+                };
+
+                if cut_mm > 0.0 && !active_tool.is_empty() {
+                    record_order(active_tool, &mut tool_order);
+                    accum
+                        .entry(active_tool.to_string())
+                        .or_default()
+                        .add_cut(cut_mm, cut_s);
+                }
+
+                cx = nx;
+                cy = ny;
+                cz = out_z;
+            }
+        }
+    } else {
+        for op in ops {
+            if op.tool_name.is_empty() {
+                continue;
+            }
+            record_order(&op.tool_name, &mut tool_order);
+            let vf = match op.feed.prog_unit.as_str() {
+                "mm/min" => op.feed.prog_value.max(10.0),
+                "mm/rev" => (op.feed.prog_value * op.speed.actual_rpm.unwrap_or(500.0)).max(10.0),
+                "mm/tooth" => {
+                    (op.feed.prog_value
+                        * op.speed.actual_rpm.unwrap_or(500.0)
+                        * op.flutes.unwrap_or(4.0))
+                    .max(10.0)
+                }
+                _ => 200.0,
+            };
+            let cut_s = op.est_cycle_s.max(0.0);
+            let cut_mm = vf * (cut_s / 60.0);
+            accum
+                .entry(op.tool_name.clone())
+                .or_default()
+                .add_cut(cut_mm, cut_s);
+        }
+    }
+
+    let mut advisories = Vec::new();
+    for tool_name in tool_order {
+        let Some(st) = accum.get(&tool_name) else {
+            continue;
+        };
+        let tool_fields = prog.tools.get(&tool_name);
+        let substrate = tool_fields.map(tool_substrate_class).unwrap_or("carbide");
+        let tool_type = tool_fields
+            .and_then(|t| t.get("type"))
+            .and_then(EvalVal::as_str)
+            .unwrap_or("");
+        let is_hole_tool = matches!(
+            tool_type,
+            "twist_drill" | "spot_drill" | "center_drill" | "indexable_drill" | "u_drill" | "reamer" | "rigid_tap" | "tap"
+        );
+        let (thresh_m, thresh_min) = tool_life_thresholds(tier, substrate, is_hole_tool);
+
+        let total_dist_m = st.total_mm / 1000.0;
+        let total_min = st.total_s / 60.0;
+        let cont_dist_m = st.max_cont_mm / 1000.0;
+        let cont_min = st.max_cont_s / 60.0;
+
+        let dist_ratio = cont_dist_m / thresh_m.max(0.1);
+        let time_ratio = cont_min / thresh_min.max(0.5);
+        let peak_ratio = dist_ratio.max(time_ratio);
+
+        if peak_ratio >= 1.0 {
+            let severity = if peak_ratio >= 1.5 {
+                "warning"
+            } else {
+                "info"
+            }
+            .to_string();
+            let tier_label = match tier {
+                AlloyWearTier::AusteniticStainless => fam.display_name(),
+                AlloyWearTier::SuperalloyOrTitanium => "Titanium / Superalloy",
+                AlloyWearTier::HardenedSteel => "Hardened / Tool Steel",
+            };
+            let message = format!(
+                "Tool '{}' ({substrate}) accumulates {:.1}m cut distance ({:.1} min in-cut) in {} without an intermediate check_tool — exceeds recommended continuous edge-life interval ({:.1}m / {:.0} min).",
+                tool_name, total_dist_m, total_min, tier_label, thresh_m, thresh_min
+            );
+            let recommendation = format!(
+                "Insert `optional_stop` (M01) or `check_tool {{ tool: {tool_name}, mode: breakage }}` mid-run to inspect cutting edges / index inserts before flank wear causes work-hardening or breakage."
+            );
+            advisories.push(ToolLifeAdvisory {
+                tool_name: tool_name.clone(),
+                tool_summary: summarize_tool(&tool_name, tool_fields),
+                substrate: substrate.to_string(),
+                material_family: tier_label.to_string(),
+                total_cut_dist_m: round2(total_dist_m),
+                total_cut_min: round2(total_min),
+                threshold_dist_m: round1(thresh_m),
+                threshold_min: round1(thresh_min),
+                severity,
+                message,
+                recommendation,
+            });
+        }
+    }
+
+    advisories
 }
 
 // ============================================================================
