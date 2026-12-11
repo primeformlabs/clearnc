@@ -10489,11 +10489,16 @@ pub(crate) fn emit_crc_contour_pass(
     let n_in = normal(t_start);
     let n_out = normal(t_end);
     let end_pt = path.end();
+    let is_closed_contour = crate::profile_opt::is_closed_path(&path);
 
     // Measure available interior span when cutting inside a contour so neither
     // arc lead-ins nor linear lead-in fallbacks can ever cross into the opposite wall.
-    let inside_outline: Option<Vec<(f64, f64)>> = inside_contour.then(|| path.outline());
-    let inside_min_half: Option<f64> = inside_outline.as_ref().and_then(|pts| {
+    // For an OPEN split internal contour (e.g. a multi-stage clipped slot), extend the
+    // open mouth outward along `-t_start` and `+t_end` before closing the polygon so an
+    // oblique clip chord (`start.x != end.x`) never falsely rejects valid centerline
+    // lead-in/lead-out points (Issue #53).
+    let raw_inside_outline: Option<Vec<(f64, f64)>> = inside_contour.then(|| path.outline());
+    let inside_min_half: Option<f64> = raw_inside_outline.as_ref().and_then(|pts| {
         let (mut x0, mut x1, mut y0, mut y1) = (
             f64::INFINITY,
             f64::NEG_INFINITY,
@@ -10508,6 +10513,21 @@ pub(crate) fn emit_crc_contour_pass(
         }
         (x1 > x0 && y1 > y0).then(|| 0.5 * (x1 - x0).min(y1 - y0))
     });
+    let inside_outline: Option<Vec<(f64, f64)>> = raw_inside_outline.map(|mut pts| {
+        if !is_closed_contour && pts.len() >= 2 {
+            let ext = lead_in_mm
+                .max(lead_out_mm)
+                .max(arc_rad_opt.unwrap_or(0.0))
+                .max(2.0)
+                + tool_r
+                + 4.0;
+            let open_end_ext = (end_pt.0 + t_end.0 * ext, end_pt.1 + t_end.1 * ext);
+            let open_start_ext = (path.start.0 - t_start.0 * ext, path.start.1 - t_start.1 * ext);
+            pts.push(open_end_ext);
+            pts.push(open_start_ext);
+        }
+        pts
+    });
     let point_stays_inside = |pt: (f64, f64)| -> bool {
         match inside_outline.as_deref() {
             Some(pts) if pts.len() >= 3 => {
@@ -10519,8 +10539,15 @@ pub(crate) fn emit_crc_contour_pass(
         }
     };
 
-    // Check if tangential G02/G03 arc lead-in/lead-out fits cleanly
-    let eff_arc_spec: Option<(f64, f64)> = arc_rad_opt.and_then(|req_r| {
+    // Check if tangential G02/G03 arc lead-in/lead-out fits cleanly.
+    // For open split internal contours (e.g. multi-stage clipped slots), skip tangential
+    // arc lead-in/out so the entry/exit never swings backward along `-t_start`/`+t_end`
+    // into an un-machined clamped neighbor stage; use centerline-clamped perpendicular
+    // linear lead-in/out strictly inside the open slot instead (Issue #53).
+    let eff_arc_spec: Option<(f64, f64)> = if inside_contour && !is_closed_contour {
+        None
+    } else {
+        arc_rad_opt.and_then(|req_r| {
         let min_req = if comp_mode == MillCompMode::Controller {
             tool_r + 0.8
         } else {
@@ -10574,7 +10601,8 @@ pub(crate) fn emit_crc_contour_pass(
             }
         }
         None
-    });
+        })
+    };
 
     if let Some((arc_r, lin_d)) = eff_arc_spec {
         let arc_kind = if crc_code == "G42" { "arc_cw" } else { "arc_ccw" };
@@ -10699,13 +10727,20 @@ pub(crate) fn emit_crc_contour_pass(
 
     // Clamp linear lead-in/lead-out strictly inside narrow internal contours so
     // the plunge/exit point never crosses into the opposite finished wall.
+    // For open split internal contours (slots), clamp at `1.0 * mh` (dead centerline)
+    // so plunge & retract stay equidistant in open air between both rough walls (Issue #53).
+    let inward_factor = if inside_contour && !is_closed_contour {
+        1.0
+    } else {
+        1.70
+    };
     let mut eff_lead_in = if let Some(mh) = inside_min_half {
-        lead_in_mm.min((mh * 1.70).max(0.0))
+        lead_in_mm.min((mh * inward_factor).max(0.0))
     } else {
         lead_in_mm
     };
     let mut eff_lead_out = if let Some(mh) = inside_min_half {
-        lead_out_mm.min((mh * 1.70).max(0.0))
+        lead_out_mm.min((mh * inward_factor).max(0.0))
     } else {
         lead_out_mm
     };
@@ -10750,7 +10785,11 @@ pub(crate) fn emit_crc_contour_pass(
         ..base.clone()
     });
     let has_lead_in_move = (lead_start.0 - path.start.0).hypot(lead_start.1 - path.start.1) > 1e-4;
-    if has_lead_in_move || comp_mode != MillCompMode::Cam {
+    let has_lead_out_move = (lead_end.0 - end_pt.0).hypot(lead_end.1 - end_pt.1) > 1e-4;
+    // Defensive guard (Issue #53): never emit G41/G42 or G40 on a zero-length XY move
+    // (causes Mitsubishi M80 / Fanuc cutter-comp startup/cancel alarms when D != 0).
+    let emit_crc = comp_mode != MillCompMode::Cam && has_lead_in_move && has_lead_out_move;
+    if has_lead_in_move {
         // Linear lead-in (activating G41/G42 cutter radius compensation when not in CAM mode)
         moves.push(Move {
             kind: "linear".into(),
@@ -10759,7 +10798,7 @@ pub(crate) fn emit_crc_contour_pass(
             z: Some(z_next),
             feed: Some(feed),
             feed_mode: Some("mm_min".into()),
-            meta: if comp_mode != MillCompMode::Cam {
+            meta: if emit_crc {
                 json!({
                     "crc": crc_code,
                     "comp_mode": comp_mode.as_str(),
@@ -10779,7 +10818,7 @@ pub(crate) fn emit_crc_contour_pass(
     };
     let cut_start = moves.len();
     emit_contour_path_moves_scaled(moves, &path, z_next, feed, concave_arc, base);
-    if comp_mode != MillCompMode::Cam {
+    if emit_crc {
         for mv in &mut moves[cut_start..] {
             let mut obj = match std::mem::take(&mut mv.meta) {
                 serde_json::Value::Object(m) => m,
@@ -10790,8 +10829,7 @@ pub(crate) fn emit_crc_contour_pass(
             mv.meta = serde_json::Value::Object(obj);
         }
     }
-    let has_lead_out_move = (lead_end.0 - end_pt.0).hypot(lead_end.1 - end_pt.1) > 1e-4;
-    if has_lead_out_move || comp_mode != MillCompMode::Cam {
+    if has_lead_out_move {
         // Linear lead-out (cancelling G40 cutter radius compensation when not in CAM mode)
         moves.push(Move {
             kind: "linear".into(),
@@ -10800,7 +10838,7 @@ pub(crate) fn emit_crc_contour_pass(
             z: Some(z_next),
             feed: Some(feed),
             feed_mode: Some("mm_min".into()),
-            meta: if comp_mode != MillCompMode::Cam {
+            meta: if emit_crc {
                 json!({
                     "crc": "G40",
                     "comp_mode": comp_mode.as_str(),
