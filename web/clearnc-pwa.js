@@ -24,6 +24,7 @@
   let waitingWorker = null;
   let reloadingForUpdate = false;
   let installedThisSession = false;
+  let promptInFlight = false;
 
   /** @type {WeakSet<Element>} */
   const wiredInstallButtons = new WeakSet();
@@ -344,9 +345,13 @@
     if (isStandalone()) {
       return { outcome: 'already-installed' };
     }
+    if (promptInFlight) {
+      return { outcome: 'in-flight' };
+    }
     if (deferredPrompt && typeof deferredPrompt.prompt === 'function') {
       const promptEvent = deferredPrompt;
       deferredPrompt = null;
+      promptInFlight = true;
       try {
         await promptEvent.prompt();
         const choice = await promptEvent.userChoice;
@@ -359,6 +364,8 @@
       } catch (_err) {
         refreshInstallButtons();
         return { outcome: 'error' };
+      } finally {
+        promptInFlight = false;
       }
     }
     if (isIosDevice()) {
@@ -391,6 +398,9 @@
       }
       if (!wiredInstallButtons.has(el)) {
         wiredInstallButtons.add(el);
+        if (el instanceof HTMLElement) {
+          el.dataset.pwaClickWired = '1';
+        }
         el.addEventListener('click', (ev) => {
           ev.preventDefault();
           promptInstall();
@@ -400,16 +410,14 @@
   }
 
   function dispatchPwaChange() {
+    const detail = {
+      standalone: isStandalone(),
+      canShowInstall: canShowInstall(),
+      hasUpdate: Boolean(waitingWorker),
+    };
     try {
-      window.dispatchEvent(
-        new CustomEvent('clearnc:pwa-change', {
-          detail: {
-            standalone: isStandalone(),
-            canShowInstall: canShowInstall(),
-            hasUpdate: Boolean(waitingWorker),
-          },
-        })
-      );
+      window.dispatchEvent(new CustomEvent('clearnc:pwa-change', { detail }));
+      window.dispatchEvent(new CustomEvent('clearnc-pwa-change', { detail }));
     } catch (_err) {
       /* ignore */
     }

@@ -5,6 +5,7 @@
  */
 
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -197,23 +198,49 @@ await runTest('resolveDefaultSimulationResolution defaults mobile to standard sa
   assert.equal(resolveDefaultSimulationResolution('mobile', 'fast'), 'fast');
 });
 
-await runTest('PWA manifest.webmanifest, clearnc-icon.svg, and studio.html are valid', () => {
+await runTest('PWA manifest.webmanifest, PNG/SVG icons, sw.js, clearnc-pwa.js, and studio.html are valid', () => {
   const manifestPath = path.join(webDir, 'manifest.webmanifest');
   const iconPath = path.join(webDir, 'clearnc-icon.svg');
   const studioHtmlPath = path.join(webDir, 'studio.html');
+  const swPath = path.join(webDir, 'sw.js');
+  const pwaJsPath = path.join(webDir, 'clearnc-pwa.js');
 
   assert.ok(fs.existsSync(manifestPath), 'web/manifest.webmanifest must exist');
   assert.ok(fs.existsSync(iconPath), 'web/clearnc-icon.svg must exist');
+  assert.ok(fs.existsSync(swPath), 'web/sw.js must exist');
+  assert.ok(fs.existsSync(pwaJsPath), 'web/clearnc-pwa.js must exist');
+
+  const requiredPngIcons = [
+    'icon-192.png',
+    'icon-512.png',
+    'icon-maskable-192.png',
+    'icon-maskable-512.png',
+    'apple-touch-icon-180.png',
+    'favicon-32.png',
+  ];
+  for (const iconFile of requiredPngIcons) {
+    const p = path.join(webDir, 'icons', iconFile);
+    assert.ok(fs.existsSync(p), `web/icons/${iconFile} must exist`);
+    assert.ok(fs.statSync(p).size > 256, `web/icons/${iconFile} must be a non-empty PNG`);
+  }
 
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
   assert.equal(manifest.name, 'ClearNC Studio');
   assert.equal(manifest.short_name, 'ClearNC');
   assert.equal(manifest.display, 'standalone');
-  assert.equal(manifest.start_url, './studio.html');
-  assert.ok(Array.isArray(manifest.icons) && manifest.icons.length > 0, 'manifest must define icons');
+  assert.equal(manifest.start_url, './studio.html?source=pwa');
+  assert.ok(Array.isArray(manifest.icons) && manifest.icons.length >= 5, 'manifest must define PNG + SVG icons');
   assert.ok(
     manifest.icons.some((ic) => ic.src === './clearnc-icon.svg' && ic.type === 'image/svg+xml'),
     'manifest must reference ./clearnc-icon.svg'
+  );
+  assert.ok(
+    manifest.icons.some((ic) => ic.src === './icons/icon-192.png' && ic.type === 'image/png'),
+    'manifest must reference ./icons/icon-192.png'
+  );
+  assert.ok(
+    manifest.icons.some((ic) => ic.src === './icons/icon-maskable-512.png' && ic.purpose === 'maskable'),
+    'manifest must reference maskable 512px PNG icon'
   );
 
   const svg = fs.readFileSync(iconPath, 'utf8');
@@ -223,22 +250,50 @@ await runTest('PWA manifest.webmanifest, clearnc-icon.svg, and studio.html are v
   const pkgVer = (cargoToml.match(/^version\s*=\s*"([^"]+)"/m) || [])[1];
   assert.ok(pkgVer, 'Cargo.toml must declare package version');
 
+  // Verify sw.js syntax & lockstep version with Cargo.toml
+  execFileSync(process.execPath, ['--check', swPath], { stdio: 'inherit' });
+  const swJs = fs.readFileSync(swPath, 'utf8');
+  const swVerMatch = swJs.match(/CLEARNC_CACHE_VERSION\s*=\s*['"]([^'"]+)['"]/);
+  assert.ok(swVerMatch, 'web/sw.js must declare CLEARNC_CACHE_VERSION');
+  assert.equal(
+    swVerMatch[1],
+    pkgVer,
+    `web/sw.js CLEARNC_CACHE_VERSION (${swVerMatch[1]}) must match Cargo.toml (${pkgVer})`
+  );
+  assert.ok(swJs.includes('clearnc-pwa.js'), 'web/sw.js must precache clearnc-pwa.js');
+
+  // Verify clearnc-pwa.js syntax
+  execFileSync(process.execPath, ['--check', pwaJsPath], { stdio: 'inherit' });
+
   const html = fs.readFileSync(studioHtmlPath, 'utf8');
   assert.ok(html.includes('viewport-fit=cover'), 'studio.html must set viewport-fit=cover');
   assert.ok(html.includes('apple-mobile-web-app-capable'), 'studio.html must include apple-mobile-web-app-capable');
   assert.ok(html.includes('manifest.webmanifest'), 'studio.html must link manifest.webmanifest');
   assert.ok(html.includes('100dvh'), 'studio.html must include 100dvh height fallback');
   assert.ok(
+    html.includes('./icons/apple-touch-icon-180.png'),
+    'studio.html must use PNG apple-touch-icon-180.png'
+  );
+  assert.ok(
+    html.includes('./icons/favicon-32.png'),
+    'studio.html must link PNG favicon-32.png'
+  );
+  assert.ok(
+    html.includes(`<script src="./clearnc-pwa.js?v=${pkgVer}"></script>`),
+    `studio.html must load clearnc-pwa.js?v=${pkgVer}`
+  );
+  assert.ok(
     html.includes(`./clearnc-studio.js?v=${pkgVer}`),
     `studio.html must keep ?v=${pkgVer} cache busting`
   );
 });
 
-await runTest('Desktop zero-regression contract & optional visualizer mobile hook', () => {
+await runTest('Mobile Studio 2.0 shell, nested Team layer, Sheet B, and 3D Sheet A/C markers', () => {
   const cargoToml = fs.readFileSync(path.join(webDir, '..', 'Cargo.toml'), 'utf8');
   const pkgVer = (cargoToml.match(/^version\s*=\s*"([^"]+)"/m) || [])[1];
   const studioJs = fs.readFileSync(path.join(webDir, 'clearnc-studio.js'), 'utf8');
   const stylesJs = fs.readFileSync(path.join(webDir, 'clearnc-styles.js'), 'utf8');
+  const vizJs = fs.readFileSync(path.join(webDir, 'clearnc-visualizer.js'), 'utf8');
 
   assert.ok(
     studioJs.includes(`from './clearnc-mobile.js?v=${pkgVer}'`),
@@ -247,6 +302,22 @@ await runTest('Desktop zero-regression contract & optional visualizer mobile hoo
   assert.ok(
     studioJs.includes('setMobileMode?.('),
     'clearnc-studio.js must invoke visualizer.setMobileMode safely via optional chaining'
+  );
+  assert.ok(
+    studioJs.includes('m-sidebar-drawer') && studioJs.includes('m-drawer-team'),
+    'clearnc-studio.js must include Main Slide-Out Sidebar and nested Workspace & Team layer'
+  );
+  assert.ok(
+    studioJs.includes('data-el="m-job-sheet"') && studioJs.includes('clearnc-open-job-sheet'),
+    'clearnc-studio.js must include Sheet B Job/M01/Recovery sheet and event wiring'
+  );
+  assert.ok(
+    vizJs.includes('data-el="m-sheet-a"') && vizJs.includes('data-el="m-sheet-c"'),
+    'clearnc-visualizer.js must include 3D Sheet A (Display/Layers) and Sheet C (Step Telemetry)'
+  );
+  assert.ok(
+    vizJs.includes('clearnc-open-job-sheet') && vizJs.includes('clearnc-job-badge-update'),
+    'clearnc-visualizer.js must bridge Job pill and M01/Stage badge with Studio'
   );
   assert.ok(
     stylesJs.includes('.studio-root[data-ui="mobile"]'),

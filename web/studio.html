@@ -7,12 +7,12 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="ClearNC" />
   <meta name="mobile-web-app-capable" content="yes" />
-  <meta name="theme-color" content="#0a0a0b" media="(prefers-color-scheme: dark)" />
-  <meta name="theme-color" content="#fbfbfa" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#0b1120" />
   <title>ClearNC Studio — Manufacturing Language Editor &amp; Viewer</title>
   <link rel="manifest" href="./manifest.webmanifest" />
   <link rel="icon" type="image/svg+xml" href="./clearnc-icon.svg" />
-  <link rel="apple-touch-icon" href="./clearnc-icon.svg" />
+  <link rel="icon" type="image/png" sizes="32x32" href="./icons/favicon-32.png" />
+  <link rel="apple-touch-icon" sizes="180x180" href="./icons/apple-touch-icon-180.png" />
   <script>
     // paint the page in the reader's theme before the studio loads, so it never flashes the other one
     (function () {
@@ -47,6 +47,7 @@
 </head>
 <body>
   <clearnc-studio id="studio" mode="edit"></clearnc-studio>
-  <script type="module" src="./clearnc-studio.js?v=0.23.3"></script>
+  <script src="./clearnc-pwa.js?v=0.24.0"></script>
+  <script type="module" src="./clearnc-studio.js?v=0.24.0"></script>
 </body>
 </html>

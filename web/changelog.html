@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.23.3" />
+  <link rel="stylesheet" href="./landing.css?v=0.24.0" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.23.3</span>
+        <span class="brand-tag">v0.24.0</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.23.3
+            Release Notes &middot; ClearNC v0.24.0
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -83,7 +83,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 52 of 52 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 53 of 53 releases</span>
         </div>
       </div>
     </section>
@@ -125,8 +125,38 @@
           </article>
           -->
 
-          <!-- ===== v0.23.3 (LATEST): Mid-Job Recovery, Multi-Stage Safety Suite, Issue #40 Shop-Floor Fixes & 3D CAD Solid Visualization ===== -->
-          <article id="v0.23.3" class="release-entry latest" data-categories="gcode sim language">
+          <!-- ===== v0.24.0 (LATEST): Mobile Studio 2.0 Redesign, Zero-URL-Bar Offline Home-Screen App & Signed Android APK ===== -->
+          <article id="v0.24.0" class="release-entry latest" data-categories="sim language gcode">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.24.0" target="_blank" rel="noopener noreferrer">v0.24.0</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 11, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-sim">3D Simulation</span>
+                <span class="release-tag tag-language">Language &amp; Editor</span>
+                <span class="release-tag tag-gcode">G-Code &amp; Verification</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Mobile Studio 2.0 &amp; Offline Shop-Floor App</span>
+                  <h2>Mobile Studio 2.0 Redesign, Zero-URL-Bar Offline Home-Screen App &amp; Automated Signed Android <code>.apk</code> Release</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge improved">Improved</span><span><strong>Mobile Studio 2.0 Redesign:</strong> Replaces cramped phone chrome with a slim 44px Top Bar (<code>3D | Code | NC</code>), a dedicated Main Slide-Out Sidebar with a quarantined nested <strong>Workspace &amp; Team</strong> layer, full-height Read-Safe Part Code (~91% viewport) with a docked Edit strip and keyboard symbol bar, 89%-height Compiled G-Code inspection, an unobstructed 3D viewport with compact G54 triad default, a live non-blurred <strong>Display, Layers &amp; Color Legend</strong> sheet (Sheet A), full mobile <strong>Job / M01 / Multi-Stage Export / Recovery</strong> controls (Sheet B), collapsible <strong>Step Telemetry &amp; Modals</strong> (Sheet C), and touch-first Files &amp; Tools views.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Instant Zero-URL-Bar Offline Home-Screen App (PWA):</strong> Ships crisp native Android, maskable, and iPhone PNG app icons, an offline-first Service Worker caching the full Rust WebAssembly compiler (<code>clearnc.wasm</code>), Studio modules, and bundled examples for 100% air-gapped shop-floor execution, live status-bar theme synchronization, <code>.cnc</code> file-handler launch support, and a 1-tap <strong>Install Full-Screen App</strong> flow (with guided iOS Safari instructions and non-blocking update-reload toast).</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Automated Offline Android <code>.apk</code> Installer:</strong> Adds a self-contained Capacitor 7 Android wrapper and automated GitHub Release build pipeline attaching a signed, universal air-gapped <code>clearnc-v0.24.0-android.apk</code> asset to every release &mdash; zero internet or external server required on shop-floor tablets and phones.</span></li>
+                <li><span class="change-badge verified">Verified</span><span>Verified end-to-end across Mobile (<code>390&times;844</code>) and Desktop (<code>1440&times;900</code>) Playwright suites, all Rust test suites, Lean 4 formal proofs, 55/55 machines, 19/19 Studio WASM examples, Measure Tool, Team Workspace, and expanded Mobile/PWA contract checks with zero errors, crashes, or desktop regressions.</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html">Open Mobile Studio 2.0 <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.23.3: Mid-Job Recovery, Multi-Stage Safety Suite, Issue #40 Shop-Floor Fixes & 3D CAD Solid Visualization ===== -->
+          <article id="v0.23.3" class="release-entry" data-categories="gcode sim language">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.23.3" target="_blank" rel="noopener noreferrer">v0.23.3</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 10, 2026</span>
@@ -139,7 +169,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; Mid-Job Recovery &amp; Multi-Stage Shop-Floor Suite</span>
+                  <span class="release-kicker">Mid-Job Recovery &amp; Multi-Stage Shop-Floor Suite</span>
                   <h2>Mid-Job Multi-Stage Recovery &amp; Per-Stage Surfaces, Multi-Stage Safety &amp; <code>edge_break</code> Coverage, Partial-Side Corner Fillets &amp; Faithful 3D CAD Solid View</h2>
                 </div>
               </div>
@@ -2082,7 +2112,7 @@
           <span class="brand">
             <span>ClearNC</span>
           </span>
-          <span>v0.23.3 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
+          <span>v0.24.0 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
         </div>
 
         <div class="footer-links">
@@ -2097,6 +2127,6 @@
     </div>
   </footer>
 
-  <script src="./landing.js?v=0.23.3"></script>
+  <script src="./landing.js?v=0.24.0"></script>
 </body>
 </html>
