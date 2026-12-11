@@ -84,7 +84,7 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
         let base_clearance_z = q_or(setup.safety.get("clearance_z"), 2.0);
         let raised_stage_top_z = crate::workholding_stages::setup_stage_initial_surface(prog, setup)
             .map_or(0.0, |s| s.max_initial_z.max(0.0));
-        let clearance_z = if raised_stage_top_z > 1e-4 {
+        let mut clearance_z = if raised_stage_top_z > 1e-4 {
             (raised_stage_top_z + base_clearance_z).min(retract_z)
         } else {
             base_clearance_z
@@ -3024,6 +3024,8 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                         });
                         if let Some(ref segs) = staged_segs_opt {
                             let step_down = q_or(op.fields.get("step_down"), 1.0).max(0.1);
+                            let force_eq_z = op.fields.get("equal_z_steps").and_then(EvalVal::as_bool).unwrap_or(false);
+                            let fm_z_levels = compute_balanced_z_levels(eff_fz, tz, step_down, force_eq_z);
                             let ms_emit_cad = op
                                 .fields
                                 .get("_ms_emit_cad")
@@ -3031,87 +3033,129 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                 .unwrap_or(true);
                             let plunge_feed = (feed * 4.0).round() / 10.0;
                             let entry_feed = (feed * 7.5).round() / 10.0;
-                            let mut z_cur = eff_fz;
-                            while z_cur > tz + 1e-6 {
-                                let z_next = (z_cur - step_down).max(tz);
-                                moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
-                                for (idx, seg) in segs.iter().enumerate() {
-                                    if seg.link_from_prev && idx > 0 {
-                                        moves.push(Move {
-                                            kind: "linear".into(),
-                                            x: Some(seg.x_start),
-                                            y: Some(seg.y),
-                                            z: Some(z_next),
-                                            feed: Some(entry_feed),
-                                            feed_mode: Some("mm_min".into()),
-                                            ..base.clone()
-                                        });
-                                    } else {
-                                        if idx > 0 {
-                                            moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
-                                        }
-                                        let (start_x, start_y) = seg.entry_xy.unwrap_or((seg.x_start, seg.y));
-                                        moves.push(Move { kind: "rapid".into(), x: Some(start_x), y: Some(start_y), ..base.clone() });
-                                        let (approach_z, drop_feed) = if seg.starts_in_air {
-                                            // Cutter is strictly over open air (or already-cleared cut):
-                                            // rapid down to z_next + 1.0mm and short-feed to depth at entry_feed.
-                                            ((z_next + 1.0).min(z_next + clearance_z).min(retract_z), entry_feed)
-                                        } else {
-                                            ((z_cur + clearance_z).min(retract_z), plunge_feed)
-                                        };
-                                        moves.push(Move { kind: "rapid".into(), z: Some(approach_z), ..base.clone() });
-                                        moves.push(Move {
-                                            kind: "linear".into(),
-                                            z: Some(z_next),
-                                            feed: Some(drop_feed),
-                                            feed_mode: Some("mm_min".into()),
-                                            ..base.clone()
-                                        });
-                                        if let Some((ex, _ey)) = seg.entry_xy {
+                            // Issue #46 Item #4: Cluster disjoint X-regions (e.g. Stage 1B Left end vs Right end)
+                            // so each region completes ALL Z-levels down to `tz` before making ONE retract jump
+                            // to the opposite end instead of bouncing across the plate on every Z-level!
+                            // Partition into contiguous linked chains first so a Right-end linked segment can
+                            // never be glued onto the Left-end cluster across a clamp!
+                            let fm_tdia = q_or(tool.get("dia"), 50.0).max(5.0);
+                            let mut seg_chains: Vec<Vec<&crate::workholding_stages::FaceMillPassSeg>> = Vec::new();
+                            for seg in segs {
+                                if seg.link_from_prev && !seg_chains.is_empty() {
+                                    seg_chains.last_mut().unwrap().push(seg);
+                                } else {
+                                    seg_chains.push(vec![seg]);
+                                }
+                            }
+                            let mut seg_clusters: Vec<Vec<&crate::workholding_stages::FaceMillPassSeg>> = Vec::new();
+                            for chain in seg_chains {
+                                let mid_x = chain
+                                    .iter()
+                                    .map(|s| 0.5 * (s.x_start + s.x_end))
+                                    .sum::<f64>()
+                                    / (chain.len() as f64);
+                                let placed = seg_clusters.iter_mut().find(|cl| {
+                                    let ref_mid = cl
+                                        .iter()
+                                        .map(|s| 0.5 * (s.x_start + s.x_end))
+                                        .sum::<f64>()
+                                        / (cl.len() as f64);
+                                    (mid_x - ref_mid).abs() <= fm_tdia * 2.2
+                                        && (mid_x * ref_mid >= -1e-3 || (mid_x - ref_mid).abs() <= fm_tdia)
+                                });
+                                if let Some(cl) = placed {
+                                    cl.extend(chain);
+                                } else {
+                                    seg_clusters.push(chain);
+                                }
+                            }
+                            let n_clusters = seg_clusters.len();
+                            for (cl_idx, cl_segs) in seg_clusters.iter().enumerate() {
+                                let is_last_cl = cl_idx + 1 == n_clusters;
+                                let mut z_cur = eff_fz;
+                                for &z_next in &fm_z_levels {
+                                    moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
+                                    for (idx, seg) in cl_segs.iter().enumerate() {
+                                        if seg.link_from_prev && idx > 0 {
                                             moves.push(Move {
                                                 kind: "linear".into(),
-                                                x: Some(ex),
+                                                x: Some(seg.x_start),
                                                 y: Some(seg.y),
                                                 z: Some(z_next),
                                                 feed: Some(entry_feed),
                                                 feed_mode: Some("mm_min".into()),
                                                 ..base.clone()
                                             });
-                                            if (ex - seg.x_start).abs() > 1e-3 {
+                                        } else {
+                                            if idx > 0 {
+                                                moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
+                                            }
+                                            let (start_x, start_y) = seg.entry_xy.unwrap_or((seg.x_start, seg.y));
+                                            moves.push(Move { kind: "rapid".into(), x: Some(start_x), y: Some(start_y), ..base.clone() });
+                                            let (approach_z, drop_feed) = if seg.starts_in_air {
+                                                ((z_next + 1.0).min(z_next + clearance_z).min(retract_z), entry_feed)
+                                            } else {
+                                                ((z_cur + clearance_z).min(retract_z), plunge_feed)
+                                            };
+                                            moves.push(Move { kind: "rapid".into(), z: Some(approach_z), ..base.clone() });
+                                            moves.push(Move {
+                                                kind: "linear".into(),
+                                                z: Some(z_next),
+                                                feed: Some(drop_feed),
+                                                feed_mode: Some("mm_min".into()),
+                                                ..base.clone()
+                                            });
+                                            if let Some((ex, _ey)) = seg.entry_xy {
                                                 moves.push(Move {
                                                     kind: "linear".into(),
-                                                    x: Some(seg.x_start),
+                                                    x: Some(ex),
                                                     y: Some(seg.y),
                                                     z: Some(z_next),
-                                                    feed: Some(feed),
+                                                    feed: Some(entry_feed),
                                                     feed_mode: Some("mm_min".into()),
                                                     ..base.clone()
                                                 });
+                                                if (ex - seg.x_start).abs() > 1e-3 {
+                                                    moves.push(Move {
+                                                        kind: "linear".into(),
+                                                        x: Some(seg.x_start),
+                                                        y: Some(seg.y),
+                                                        z: Some(z_next),
+                                                        feed: Some(feed),
+                                                        feed_mode: Some("mm_min".into()),
+                                                        ..base.clone()
+                                                    });
+                                                }
                                             }
                                         }
-                                    }
-                                    moves.push(Move {
-                                        kind: "linear".into(),
-                                        x: Some(seg.x_end),
-                                        y: Some(seg.y),
-                                        z: Some(z_next),
-                                        feed: Some(feed),
-                                        feed_mode: Some("mm_min".into()),
-                                        ..base.clone()
-                                    });
-                                }
-                                if ms_emit_cad {
-                                    if let Some(last_mv) = moves.last_mut() {
-                                        last_mv.meta = json!({
-                                            "cad_event": {
-                                                "kind": "face",
-                                                "z_new": r2(z_next)
-                                            }
+                                        moves.push(Move {
+                                            kind: "linear".into(),
+                                            x: Some(seg.x_end),
+                                            y: Some(seg.y),
+                                            z: Some(z_next),
+                                            feed: Some(feed),
+                                            feed_mode: Some("mm_min".into()),
+                                            ..base.clone()
                                         });
                                     }
+                                    if ms_emit_cad && is_last_cl {
+                                        if let Some(last_mv) = moves.last_mut() {
+                                            last_mv.meta = json!({
+                                                "cad_event": {
+                                                    "kind": "face",
+                                                    "z_new": r2(z_next)
+                                                }
+                                            });
+                                        }
+                                    }
+                                    moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
+                                    z_cur = z_next;
                                 }
-                                moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
-                                z_cur = z_next;
+                            }
+                            // Issue #46 Item #5: Once the final stage of face_mill clears all raised stock
+                            // down to Z <= 0, restore dynamic R-plane/clearance back to base_clearance_z!
+                            if ms_emit_cad && tz <= 1e-4 {
+                                clearance_z = base_clearance_z;
                             }
                         } else {
                             let eff_sx = sx + 2.0 * visual_margin_mm;
@@ -3916,7 +3960,10 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                                 )
                                             };
                                             let step_s = step_over_mm.min(tdia * 0.25).max(0.4);
-                                            let peel_scale = (ts.r_peel / (ts.r_peel + tr)).clamp(0.25, 1.0);
+                                            // Issue #46 Item #8: Low-ae trochoidal narrow-slot peeling (`step_s <= 16% D`)
+                                            // should not crawl at 25% feed (`F540 -> F135`); keep a 0.50 floor.
+                                            let peel_floor = if step_s <= tdia * 0.16 + 1e-6 { 0.50 } else { 0.35 };
+                                            let peel_scale = (ts.r_peel / (ts.r_peel + tr)).clamp(peel_floor, 1.0);
                                             let peel_arc_feed = if peel_scale < 0.92 {
                                                 ((feed * peel_scale) * 10.0).round() / 10.0
                                             } else {
@@ -3960,6 +4007,11 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                                     req_helix_r.min(ts.r_peel - 0.05)
                                                 };
                                                 if hr > 0.2 {
+                                                    let eff_ramp = if pilot_dia.is_some_and(|d| d >= tdia * 0.65) {
+                                                        helix_ramp_deg.max(8.0).min(12.0)
+                                                    } else {
+                                                        helix_ramp_deg
+                                                    };
                                                     emit_helix_entry(
                                                         &mut moves,
                                                         &base,
@@ -3968,7 +4020,7 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                                         entry_z_top,
                                                         z_next,
                                                         clearance_z,
-                                                        helix_ramp_deg,
+                                                        eff_ramp,
                                                         plunge_feed,
                                                     );
                                                     opened_r = hr;
@@ -3986,7 +4038,7 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                             // 2. Concentrically open entry circle up to full peel radius r_peel
                                             let mut cur_r = (opened_r + step_s).min(ts.r_peel);
                                             loop {
-                                                let r_scale = (cur_r / (cur_r + tr)).clamp(0.25, 1.0);
+                                                let r_scale = (cur_r / (cur_r + tr)).clamp(peel_floor, 1.0);
                                                 let r_feed = if r_scale < 0.92 {
                                                     ((feed * r_scale) * 10.0).round() / 10.0
                                                 } else {
@@ -5395,14 +5447,18 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                                 if profile_sides_mask[3] { selected_sides.push("right"); }
                                                 if profile_sides_mask[0] { selected_sides.push("front"); }
                                                 if profile_sides_mask[2] { selected_sides.push("rear"); }
+                                                let explicit_rad_stock = q_opt(op.fields.get("radial_stock")).filter(|&v| v >= 0.0);
                                                 for side in selected_sides {
-                                                    let over = match side {
+                                                    let raw_over = match side {
                                                         "left" => (min_x - leave_w) - stock_min_x,
                                                         "right" => stock_max_x - (max_x + leave_w),
                                                         "front" => (min_y - leave_w) - stock_min_y,
                                                         "rear" => stock_max_y - (max_y + leave_w),
                                                         _ => 0.0,
                                                     };
+                                                    // Issue #46 Item #2: Honor explicit `radial_stock` (and avoid bogus air pre-passes!)
+                                                    let over = explicit_rad_stock
+                                                        .map_or(raw_over, |rs| raw_over.min(rs));
                                                     if !contour_is_pre_offset(c) && over > trigger_over {
                                                         let mut offs = Vec::new();
                                                         let mut off = cam_fin_off + step_r;
@@ -5519,6 +5575,12 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                             } else {
                                                 None
                                             };
+                                            let explicit_radial_stock = q_opt(op.fields.get("radial_stock")).filter(|&v| v >= 0.0);
+                                            let eff_prev_cleared_lw = match (explicit_radial_stock, prev_cleared_lw) {
+                                                (Some(rs), Some(plw)) => Some(plw.min(leave_w + rs)),
+                                                (Some(rs), None) => Some(leave_w + rs),
+                                                (None, plw) => plw,
+                                            };
                                             let extra_paths = outer_stock_rough_passes(
                                                 c,
                                                 sx,
@@ -5526,7 +5588,7 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                                 visual_margin_mm,
                                                 tr,
                                                 leave_w,
-                                                prev_cleared_lw,
+                                                eff_prev_cleared_lw,
                                                 op_step_over_mm,
                                                 &op.transform,
                                                 cut_dir,
@@ -5628,10 +5690,41 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                         &milled_refs,
                                     );
                                     if let Some(spaths) = cplan.stage_paths.get(s_idx) {
+                                        let wants_crc_or_arc = prof_comp_mode != MillCompMode::Cam
+                                            || parse_lead_arc_rad(op.fields.get("lead_in")).is_some();
+                                        let stg_opt = cfg.stages.get(s_idx);
                                         for (sub_p, is_full_closed) in spaths {
-                                            // Keep CRC/arc lead-in ONLY for full closed loops; open split
-                                            // segments plunge cleanly in open air outside stock clear of clamps.
-                                            clipped.push((sub_p.clone(), is_fin && *is_full_closed));
+                                            // Issue #46 Item #9: Honor G41/G42 wear comp & arc lead-in/out on split
+                                            // finish passes too (whenever open-segment lead-in/out clears stage clamps!).
+                                            let open_crc_ok = if !*is_full_closed && is_fin && wants_crc_or_arc && leave_w <= 0.05 {
+                                                if let Some(stg) = stg_opt {
+                                                    let lead_chk = parse_lead_arc_rad(op.fields.get("lead_in"))
+                                                        .unwrap_or(2.0)
+                                                        .max(2.0);
+                                                    let start_ok = path_start_tangent(sub_p).is_some_and(|t| {
+                                                        let n = if crc_code == "G42" { (t.1, -t.0) } else { (-t.1, t.0) };
+                                                        let lead_pt = (sub_p.start.0 + n.0 * lead_chk, sub_p.start.1 + n.1 * lead_chk);
+                                                        crate::workholding_stages::segment_clear_of_stage(
+                                                            lead_pt.0, lead_pt.1, sub_p.start.0, sub_p.start.1,
+                                                            stg, tool, z_bot, cfg.clamp_clearance_mm,
+                                                        )
+                                                    });
+                                                    let end_ok = path_end_pt_and_tangent(sub_p).is_some_and(|(ep, t)| {
+                                                        let n = if crc_code == "G42" { (t.1, -t.0) } else { (-t.1, t.0) };
+                                                        let lead_pt = (ep.0 + n.0 * lead_chk, ep.1 + n.1 * lead_chk);
+                                                        crate::workholding_stages::segment_clear_of_stage(
+                                                            ep.0, ep.1, lead_pt.0, lead_pt.1,
+                                                            stg, tool, z_bot, cfg.clamp_clearance_mm,
+                                                        )
+                                                    });
+                                                    start_ok && end_ok
+                                                } else {
+                                                    false
+                                                }
+                                            } else {
+                                                false
+                                            };
+                                            clipped.push((sub_p.clone(), is_fin && (*is_full_closed || open_crc_ok)));
                                         }
                                     }
                                 }
@@ -5921,7 +6014,23 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                 //    and on Z-level changes exit outward past raw material, drop in open air
                                 //    right at that end, and feed back in to cut the return pass!
                                 let climb_here = cut_dir != "conventional";
+                                // Issue #46 Item #6: Honor explicit climb-only / one-way mode on split profile_outside
+                                let climb_only_split = op
+                                    .fields
+                                    .get("climb_only")
+                                    .and_then(EvalVal::as_bool)
+                                    .unwrap_or(false)
+                                    || op
+                                        .fields
+                                        .get("pattern")
+                                        .and_then(EvalVal::as_str)
+                                        .is_some_and(|p| p.eq_ignore_ascii_case("one_way"));
                                 let entry_feed = (feed * 0.75).max(plunge_feed);
+                                // Issue #46 Item #7: High-feed open-air reposition outside stock (safe for Lean 4
+                                // RAPID_LATERAL_BELOW_CLEARANCE while avoiding slow G01 F450 crawling in air!).
+                                let open_air_reposition_feed = (feed * 4.0).clamp(1800.0, 4000.0);
+                                let force_eq_z_prof = op.fields.get("equal_z_steps").and_then(EvalVal::as_bool).unwrap_or(false);
+                                let prof_z_levels = compute_balanced_z_levels(z_top, z_bot, step_down, force_eq_z_prof);
                                 let same_side_link_z = (z_top + clearance_z).max(clearance_z).min(retract_z);
                                 let stage_ref = split_stage_ctx
                                     .as_ref()
@@ -5949,13 +6058,56 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                     let mut cur_z_pos: Option<f64> = None;
                                     let mut cur_in_open_air = false;
                                     let mut z_cur = z_top;
-                                    let mut z_pass_idx = 0usize;
-                                    while z_cur > z_bot + 1e-6 {
-                                        let z_next = (z_cur - step_down).max(z_bot);
+                                    for (z_pass_idx, &z_next) in prof_z_levels.iter().enumerate() {
                                         for (p_idx, (path, is_finish_pass)) in cluster_passes.iter().enumerate() {
-                                            if (prof_comp_mode != MillCompMode::Cam || lead_arc_r.is_some())
-                                                && *is_finish_pass
-                                            {
+                                            // Issue #46 Item #9: Verify tangential arc lead-in/out against active stage clamps;
+                                            // if an arc lead swings into a neighboring clamp, degrade gracefully to clamp-safe
+                                            // perpendicular linear G41/G42 lead-in/out (or non-CRC split pass if even linear hits).
+                                            let crc_plan: Option<Option<f64>> =
+                                                if (prof_comp_mode != MillCompMode::Cam || lead_arc_r.is_some())
+                                                    && *is_finish_pass
+                                                {
+                                                    let arc_clear = lead_arc_r.and_then(|req_r| {
+                                                        let t_s = path_start_tangent(path)?;
+                                                        let (ep, t_e) = path_end_pt_and_tangent(path)?;
+                                                        let n_s = if crc_code == "G42" { (t_s.1, -t_s.0) } else { (-t_s.1, t_s.0) };
+                                                        let n_e = if crc_code == "G42" { (t_e.1, -t_e.0) } else { (-t_e.1, t_e.0) };
+                                                        let lin_d = if prof_comp_mode == MillCompMode::Controller {
+                                                            lead_d.max(tr + 1.5)
+                                                        } else {
+                                                            (req_r * 0.35).clamp(0.5, 2.0)
+                                                        };
+                                                        let c_in = (path.start.0 + n_s.0 * req_r, path.start.1 + n_s.1 * req_r);
+                                                        let a_in = (c_in.0 - t_s.0 * req_r, c_in.1 - t_s.1 * req_r);
+                                                        let l_in = (a_in.0 + n_s.0 * lin_d, a_in.1 + n_s.1 * lin_d);
+                                                        let c_out = (ep.0 + n_e.0 * req_r, ep.1 + n_e.1 * req_r);
+                                                        let a_out = (c_out.0 + t_e.0 * req_r, c_out.1 + t_e.1 * req_r);
+                                                        let l_out = (a_out.0 + n_e.0 * lin_d, a_out.1 + n_e.1 * lin_d);
+                                                        let ok = seg_clear_clamps(l_in, a_in)
+                                                            && seg_clear_clamps(a_in, path.start)
+                                                            && seg_clear_clamps(a_in, c_in)
+                                                            && seg_clear_clamps(ep, a_out)
+                                                            && seg_clear_clamps(ep, c_out)
+                                                            && seg_clear_clamps(a_out, l_out);
+                                                        ok.then_some(req_r)
+                                                    });
+                                                    if arc_clear.is_some() {
+                                                        Some(arc_clear)
+                                                    } else if prof_comp_mode != MillCompMode::Cam {
+                                                        let (ls, le) = contour_path_lead_points(path, crc_code, lead_d, lead_out_d);
+                                                        let ep = path.end();
+                                                        if seg_clear_clamps(ls, path.start) && seg_clear_clamps(ep, le) {
+                                                            Some(None)
+                                                        } else {
+                                                            None
+                                                        }
+                                                    } else {
+                                                        None
+                                                    }
+                                                } else {
+                                                    None
+                                                };
+                                            if let Some(eff_arc_r) = crc_plan {
                                                 let hop_z = if z_pass_idx == 0 && p_idx == 0 {
                                                     retract_z
                                                 } else {
@@ -5975,7 +6127,7 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                                     prof_comp_mode,
                                                     lead_d,
                                                     lead_out_d,
-                                                    lead_arc_r,
+                                                    eff_arc_r,
                                                     inside,
                                                     tr,
                                                     false,
@@ -5991,6 +6143,8 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                                         crate::profile_opt::rotate_to_longest_straight_midpoint(path),
                                                         false,
                                                     )
+                                                } else if climb_only_split {
+                                                    (path.clone(), false)
                                                 } else if let Some(prev_xy) = cur_xy {
                                                     let end_pt = path_end_pt_and_tangent(path)
                                                         .map(|(p, _)| p)
@@ -6078,15 +6232,24 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                                                     .hypot(plunge_pt.1 - prev_xy.1)
                                                                     > 1e-4
                                                                 {
-                                                                    moves.push(Move {
-                                                                        kind: "linear".into(),
-                                                                        x: Some(plunge_pt.0),
-                                                                        y: Some(plunge_pt.1),
-                                                                        z: Some(z_next),
-                                                                        feed: Some(entry_feed),
-                                                                        feed_mode: Some("mm_min".into()),
-                                                                        ..base.clone()
-                                                                    });
+                                                                    if z_next >= clearance_z - 1e-4 {
+                                                                        moves.push(Move {
+                                                                            kind: "rapid".into(),
+                                                                            x: Some(plunge_pt.0),
+                                                                            y: Some(plunge_pt.1),
+                                                                            ..base.clone()
+                                                                        });
+                                                                    } else {
+                                                                        moves.push(Move {
+                                                                            kind: "linear".into(),
+                                                                            x: Some(plunge_pt.0),
+                                                                            y: Some(plunge_pt.1),
+                                                                            z: Some(z_next),
+                                                                            feed: Some(open_air_reposition_feed),
+                                                                            feed_mode: Some("mm_min".into()),
+                                                                            ..base.clone()
+                                                                        });
+                                                                    }
                                                                 }
                                                                 if (opt_path.start.0 - plunge_pt.0)
                                                                     .hypot(opt_path.start.1 - plunge_pt.1)
@@ -6262,16 +6425,15 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                         }
 
                                         z_cur = z_next;
-                                        z_pass_idx += 1;
                                     }
                                     // Retract once to `retract_z` after completing this entire side/cluster
                                     moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
                                 }
                             } else {
+                                let force_eq_z_prof = op.fields.get("equal_z_steps").and_then(EvalVal::as_bool).unwrap_or(false);
+                                let prof_z_levels = compute_balanced_z_levels(z_top, z_bot, step_down, force_eq_z_prof);
                                 let mut z_cur = z_top;
-                                let mut z_pass_idx = 0usize;
-                                while z_cur > z_bot + 1e-6 {
-                                    let z_next = (z_cur - step_down).max(z_bot);
+                                for (z_pass_idx, &z_next) in prof_z_levels.iter().enumerate() {
                                     for (p_idx, (path, is_finish_pass)) in passes.iter().enumerate() {
                                         let hop_z = if z_pass_idx == 0 && p_idx == 0 {
                                             retract_z
@@ -6353,7 +6515,6 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                     let end_z = if z_next <= z_bot + 1e-6 { retract_z } else { safe_link_z };
                                     moves.push(Move { kind: "rapid".into(), z: Some(end_z), ..base.clone() });
                                     z_cur = z_next;
-                                    z_pass_idx += 1;
                                 }
                             }
                             if is_non_jaw_sides {
@@ -13000,6 +13161,52 @@ fn emit_helical_bore_op(
     }
 }
 
+/// Compute Z-step target depths from `z_top` down to `z_bot` (Issue #46 Item #1).
+/// Automatically absorbs tiny final slivers (`remainder <= 18%` of `step_down` when `n_full >= 2`,
+/// e.g. `25.0mm` with `step_down: 8.0mm` -> `3 × 8.333mm` instead of wasting a full pass on a 1mm sliver).
+fn compute_balanced_z_levels(z_top: f64, z_bot: f64, step_down: f64, force_equal: bool) -> Vec<f64> {
+    let total = z_top - z_bot;
+    if total <= 1e-6 {
+        return Vec::new();
+    }
+    let sd = step_down.max(0.05);
+    let n_floor = (total / sd).floor() as usize;
+    let rem = total - (n_floor as f64) * sd;
+    if n_floor >= 2 && rem > 1e-4 && rem <= sd * 0.18 {
+        let eq = total / (n_floor as f64);
+        return (1..=n_floor)
+            .map(|k| {
+                if k == n_floor {
+                    z_bot
+                } else {
+                    ((z_top - eq * (k as f64)) * 1000.0).round() / 1000.0
+                }
+            })
+            .collect();
+    }
+    if force_equal {
+        let n = (total / sd).ceil().max(1.0) as usize;
+        let eq = total / (n as f64);
+        return (1..=n)
+            .map(|k| {
+                if k == n {
+                    z_bot
+                } else {
+                    ((z_top - eq * (k as f64)) * 1000.0).round() / 1000.0
+                }
+            })
+            .collect();
+    }
+    let mut levels = Vec::new();
+    let mut z_cur = z_top;
+    while z_cur > z_bot + 1e-6 {
+        let z_next = (z_cur - sd).max(z_bot);
+        levels.push(z_next);
+        z_cur = z_next;
+    }
+    levels
+}
+
 #[allow(clippy::too_many_arguments)]
 fn outer_stock_rough_passes(
     cont: &EvaluatedContour,
@@ -14880,8 +15087,8 @@ fn try_compile_multistage_split_pocket(
                             } else {
                                 req_helix_r.min(axis.r_peel - 0.05)
                             };
-                            let eff_ramp_deg = if pilot_dia.is_some_and(|d| d >= tdia * 0.70) {
-                                helix_ramp_deg.max(5.0).min(10.0)
+                            let eff_ramp_deg = if pilot_dia.is_some_and(|d| d >= tdia * 0.65) {
+                                helix_ramp_deg.max(8.0).min(12.0)
                             } else {
                                 helix_ramp_deg
                             };

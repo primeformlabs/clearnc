@@ -479,6 +479,7 @@ struct Mill3Envelope {
     bounds: AxisBoundsUm,
     retract_z_um: i64,
     clearance_z_um: i64,
+    base_clearance_z_um: i64,
     plunge_margin_z_um: i64,
     vise_z_um: i64,
     keep_outs: Vec<KeepOutBoxUm>,
@@ -891,6 +892,7 @@ fn build_mill3_envelope(
     };
     let mut retract_z = 35.0;
     let mut clearance_z = 2.0;
+    let mut base_clearance_z = 2.0;
     let mut vise_z: f64 = -50.0;
     let mut keep_outs = Vec::new();
     let mut stage_keep_outs = Vec::new();
@@ -901,6 +903,7 @@ fn build_mill3_envelope(
         }
         if let Some(cz) = eval_qty_mm(setup.safety.get("clearance_z")) {
             clearance_z = cz;
+            base_clearance_z = cz;
         }
         let local_stock_z = crate::motion::setup_stock_dims(exp, setup, None).map(|(_, _, lz)| lz);
         let declared_vise_floor = eval_qty_mm(setup.workholding.get("parallels_top_z"))
@@ -1026,6 +1029,7 @@ fn build_mill3_envelope(
         },
         retract_z_um: mm_to_um(retract_z),
         clearance_z_um: mm_to_um(clearance_z),
+        base_clearance_z_um: mm_to_um(base_clearance_z),
         plunge_margin_z_um: 500,
         vise_z_um: mm_to_um(vise_z),
         keep_outs,
@@ -3391,13 +3395,19 @@ fn check_mill3_wasm(env: &Mill3Envelope, gcode: &str) -> Result<usize, GateRejec
                 });
             }
             let lateral_move = post_x != cur_x || post_y != cur_y;
-            if lateral_move && (cur_z < env.clearance_z_um || post_z < env.clearance_z_um) {
+            let active_clearance_z_um = if env.stage_surface.is_some() && !stage_deepest_cut_z.is_empty() {
+                let max_rem_z = stage_deepest_cut_z.iter().copied().max().unwrap_or(0).max(0);
+                (max_rem_z + env.base_clearance_z_um).min(env.retract_z_um)
+            } else {
+                env.clearance_z_um
+            };
+            if lateral_move && (cur_z < active_clearance_z_um || post_z < active_clearance_z_um) {
                 return Err(GateReject {
                     line: b.line_no,
                     code: "RAPID_LATERAL_BELOW_CLEARANCE".into(),
                     message: format!(
                         "Lateral rapid G00 XY traverse below clearance plane Z={}um (Z={cur_z}->{post_z}um).",
-                        env.clearance_z_um
+                        active_clearance_z_um
                     ),
                 });
             }
@@ -5981,6 +5991,7 @@ mod tests {
             },
             retract_z_um: 35_000,
             clearance_z_um: 2_000,
+            base_clearance_z_um: 2_000,
             plunge_margin_z_um: 500,
             vise_z_um: -50_000,
             keep_outs: vec![KeepOutBoxUm {

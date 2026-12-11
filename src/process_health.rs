@@ -1450,6 +1450,15 @@ fn evaluate_milling_op(
     let is_orbital_csk = kind == "countersink"
         && tool.is_some_and(|t| crate::validator::is_orbital_countersink_op(op, t));
     let is_helical_bore = tool.is_some_and(|t| crate::validator::is_helical_bore_op(op, t));
+    // Issue #46 Item #10: Detect zero-stock helical bore spring pass (`pilot_dia >= dia - 0.05`)
+    let is_zero_stock_bore_spring = is_helical_bore
+        && match (
+            q_val(op.fields.get("dia"), &[Dimension::Length, Dimension::Diameter]),
+            q_val(op.fields.get("pilot_dia"), &[Dimension::Length, Dimension::Diameter]),
+        ) {
+            (Some(bdia), Some(pdia)) => pdia >= bdia - 0.05,
+            _ => false,
+        };
     let physics_kind = if is_orbital_csk {
         "edge_break"
     } else if is_helical_bore {
@@ -1879,11 +1888,18 @@ fn evaluate_milling_op(
                 let (eff_ae, _) = profile_outside_radial_engagement_mm(prog, op, tdia, tool);
                 eff_ae
             }
-            "profile_inside" | "surface_finish" => prior_inside_ae.unwrap_or_else(|| {
-                q_val(op.fields.get("leave_wall"), &[Dimension::Length])
-                    .filter(|&w| w > 0.05)
-                    .unwrap_or((tdia * 0.08).clamp(0.25, 1.0))
-            }),
+            "profile_inside" | "surface_finish" => {
+                if is_zero_stock_bore_spring {
+                    0.05
+                } else {
+                    prior_inside_ae.unwrap_or_else(|| {
+                        q_val(op.fields.get("leave_wall"), &[Dimension::Length])
+                            .filter(|&w| w > 0.05)
+                            .unwrap_or((tdia * 0.08).clamp(0.25, 1.0))
+                    })
+                }
+            }
+            "bore" if is_zero_stock_bore_spring => 0.05,
             "chamfer" | "edge_break" => q_val(op.fields.get("size"), &[Dimension::Length]).unwrap_or(0.6),
             _ => tdia * 0.45,
         },
@@ -1973,15 +1989,20 @@ fn evaluate_milling_op(
             let explicit_adaptive = crate::adaptive_mill::parse_pocket_strategy(op.fields.get("strategy"))
                 .is_ok_and(|s| s.is_explicit_adaptive());
             let is_low_ae_hem = dk == "step_down"
-                && (troch_peel_ae.is_some_and(|ae| {
-                    ae <= tdia * if explicit_adaptive { 0.25 } else { 0.20 } + 1e-6
-                })
+                && (is_zero_stock_bore_spring
+                    || troch_peel_ae.is_some_and(|ae| {
+                        ae <= tdia * if explicit_adaptive { 0.25 } else { 0.20 } + 1e-6
+                    })
                     || prior_inside_ae.is_some_and(|ae| ae <= tdia * 0.15));
             if is_low_ae_hem {
                 let flute_len = tool
                     .and_then(|t| q_val(t.get("flute_len"), &[Dimension::Length]))
                     .unwrap_or(tdia * 2.0);
-                let hem_cap = (flute_len * 0.92).min(tdia * 2.2);
+                let hem_cap = if is_zero_stock_bore_spring {
+                    (flute_len * 0.95).max(tdia * 1.5)
+                } else {
+                    (flute_len * 0.92).min(tdia * 2.2)
+                };
                 ap_max = ap_max.max(hem_cap);
             } else if dk == "step_down"
                 && matches!(kind, "profile_outside" | "pocket" | "slot" | "keyway")

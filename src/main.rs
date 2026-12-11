@@ -186,15 +186,7 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let file = &args[1];
-    let source = match fs::read_to_string(file) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("Failed to read {file}: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-
+    let mut file_opt: Option<&str> = None;
     let mut controller: Option<&str> = None;
     let mut certifier: Option<&str> = None;
     let mut trace_line: Option<usize> = None;
@@ -205,7 +197,7 @@ fn main() -> ExitCode {
     let mut resume_from_stage: Option<String> = None;
     let mut stage_overrides: Vec<clearnc::motion::StageRecoveryOverride> = Vec::new();
     let mut optional_stop = false;
-    let mut i = 2;
+    let mut i = 1;
     while i < args.len() {
         if args[i] == "--controller" && i + 1 < args.len() {
             controller = Some(args[i + 1].as_str());
@@ -296,9 +288,24 @@ fn main() -> ExitCode {
             optimize_override = Some(true);
             i += 1;
         } else {
+            if file_opt.is_none() && !args[i].starts_with("--") {
+                file_opt = Some(args[i].as_str());
+            }
             i += 1;
         }
     }
+
+    let Some(file) = file_opt else {
+        print_usage();
+        return ExitCode::FAILURE;
+    };
+    let source = match fs::read_to_string(file) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("Failed to read {file}: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     match cmd {
         "validate" => {
@@ -428,6 +435,22 @@ fn main() -> ExitCode {
         }
         "inspect" => {
             let res = compile_program_full(&source, controller, None, None, optimize_override, resolution);
+            if as_json {
+                let payload = serde_json::json!({
+                    "ok": res.ok,
+                    "program_name": res.program_name,
+                    "flavor": res.flavor,
+                    "controller": res.controller,
+                    "estimated_cycle_seconds": res.estimated_cycle_seconds,
+                    "optimization": res.optimization,
+                    "gcode_verification": res.gcode_verification,
+                    "process_health": res.process_health,
+                    "source_map": res.source_map,
+                    "validation": res.validation,
+                });
+                println!("{}", serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into()));
+                return if res.ok { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+            }
             if !res.ok {
                 eprintln!("{}", res.validation.format_human());
                 return ExitCode::FAILURE;
