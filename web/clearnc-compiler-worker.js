@@ -21,6 +21,80 @@ const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder('utf-8');
 const assetQuery = new URL(import.meta.url).search;
 
+/**
+ * Decode a Base64 little-endian Int16 heightfield grid directly into a Float32Array
+ * inside the compiler worker so the main thread never pays atob()/DataView cost,
+ * and register the backing ArrayBuffer for zero-copy postMessage transfer.
+ */
+function decodeHeightGridInWorker(b64, scale, transferSet) {
+  if (typeof b64 !== 'string' || !b64) return null;
+  const bin = atob(b64);
+  const count = bin.length >> 1;
+  const out = new Float32Array(count);
+  const s = scale || 0.01;
+  for (let i = 0, j = 0; i < count; i++, j += 2) {
+    const val = ((bin.charCodeAt(j) | (bin.charCodeAt(j + 1) << 8)) << 16) >> 16;
+    out[i] = val * s;
+  }
+  if (transferSet && out.buffer) {
+    transferSet.add(out.buffer);
+  }
+  return out;
+}
+
+/**
+ * Decode all 3-axis mill Base64 heightfield grids (`initial`, `final`, `bottom`,
+ * `breakthrough`, and `step_snapshots`) in-place inside a simulation object, replacing
+ * Base64 strings with transferable Float32Array views.
+ */
+function decodeSimulationHeightfields(sim, transferSet) {
+  if (!sim || !Array.isArray(sim.setups)) return;
+  for (let i = 0; i < sim.setups.length; i++) {
+    const M = sim.setups[i]?.mill;
+    if (!M) continue;
+    const s = M.height_scale || 0.01;
+    if (typeof M.initial_z_b64 === 'string' && M.initial_z_b64) {
+      M.initial_z = decodeHeightGridInWorker(M.initial_z_b64, s, transferSet);
+      delete M.initial_z_b64;
+    }
+    if (typeof M.final_z_b64 === 'string' && M.final_z_b64) {
+      M.final_z = decodeHeightGridInWorker(M.final_z_b64, s, transferSet);
+      delete M.final_z_b64;
+    }
+    if (typeof M.bottom_z_b64 === 'string' && M.bottom_z_b64) {
+      M.bottom_z = decodeHeightGridInWorker(M.bottom_z_b64, s, transferSet);
+      delete M.bottom_z_b64;
+    }
+    if (typeof M.breakthrough_z_b64 === 'string' && M.breakthrough_z_b64) {
+      M.breakthrough_z = decodeHeightGridInWorker(M.breakthrough_z_b64, s, transferSet);
+      delete M.breakthrough_z_b64;
+    }
+    if (Array.isArray(M.step_snapshots)) {
+      for (let j = 0; j < M.step_snapshots.length; j++) {
+        const sn = M.step_snapshots[j];
+        if (sn && typeof sn.heights_z_b64 === 'string' && sn.heights_z_b64) {
+          sn.heights_z = decodeHeightGridInWorker(sn.heights_z_b64, s, transferSet);
+          delete sn.heights_z_b64;
+        }
+      }
+    }
+  }
+}
+
+function parseAndDecodeCompilePayload(bytes, transferSet) {
+  if (!bytes || bytes.byteLength === 0) return null;
+  const parsed = JSON.parse(textDecoder.decode(bytes));
+  if (parsed) {
+    if (parsed.simulation) {
+      decodeSimulationHeightfields(parsed.simulation, transferSet);
+    }
+    if (parsed.gcode_verification?.gcode_simulation) {
+      decodeSimulationHeightfields(parsed.gcode_verification.gcode_simulation, transferSet);
+    }
+  }
+  return parsed;
+}
+
 const REQUIRED_EXPORTS = [
   { name: 'memory', type: 'memory' },
   { name: 'clearnc_alloc', type: 'function' },
@@ -322,9 +396,12 @@ self.addEventListener('message', async (event) => {
       const t0 = performance.now();
       const ex = await ensureExports(msg.wasmUrl);
       const bytes = callJsonExport(ex, 'clearnc_compile', msg.payload);
+      const transferSet = new Set();
+      const data = parseAndDecodeCompilePayload(bytes, transferSet);
+      const transfers = Array.from(transferSet);
       self.postMessage(
-        { type: 'result', id, rawBuffer: bytes.buffer, elapsedMs: performance.now() - t0 },
-        [bytes.buffer]
+        { type: 'result', id, data, decodedInWorker: true, elapsedMs: performance.now() - t0 },
+        transfers
       );
       return;
     }
@@ -333,9 +410,12 @@ self.addEventListener('message', async (event) => {
       const t0 = performance.now();
       const ex = await ensureExports(msg.wasmUrl);
       const bytes = callJsonExport(ex, 'clearnc_simulate', msg.payload);
+      const transferSet = new Set();
+      const data = parseAndDecodeCompilePayload(bytes, transferSet);
+      const transfers = Array.from(transferSet);
       self.postMessage(
-        { type: 'result', id, rawBuffer: bytes.buffer, elapsedMs: performance.now() - t0 },
-        [bytes.buffer]
+        { type: 'result', id, data, decodedInWorker: true, elapsedMs: performance.now() - t0 },
+        transfers
       );
       return;
     }
@@ -365,32 +445,36 @@ self.addEventListener('message', async (event) => {
       const compEx = await ensureExports(msg.wasmUrl);
       const compBytes = callJsonExport(compEx, 'clearnc_compile', payload);
 
-      let simBytes = null;
-      if (source.trim() && !hasNonNullSimulation(compBytes)) {
+      const transferSet = new Set();
+      const validateData = valBytes.byteLength > 0 ? JSON.parse(textDecoder.decode(valBytes)) : null;
+      const compileData = parseAndDecodeCompilePayload(compBytes, transferSet);
+
+      let simulateData = null;
+      if (source.trim() && !compileData?.simulation) {
         try {
           const simEx = await ensureExports(msg.wasmUrl);
-          simBytes = callJsonExport(simEx, 'clearnc_simulate', {
+          const simBytes = callJsonExport(simEx, 'clearnc_simulate', {
             source,
             optimize_tool_changes: payload.optimize_tool_changes,
             resolution: payload.resolution,
             pickup_mode: payload.pickup_mode,
             has_probe: payload.has_probe,
           });
+          simulateData = parseAndDecodeCompilePayload(simBytes, transferSet);
         } catch (_simErr) {
-          simBytes = null;
+          simulateData = null;
         }
       }
 
-      const transfers = [valBytes.buffer, compBytes.buffer];
-      if (simBytes) transfers.push(simBytes.buffer);
-
+      const transfers = Array.from(transferSet);
       self.postMessage(
         {
           type: 'result',
           id,
-          validateBuffer: valBytes.buffer,
-          compileBuffer: compBytes.buffer,
-          simulateBuffer: simBytes ? simBytes.buffer : null,
+          decodedInWorker: true,
+          validateData,
+          compileData,
+          simulateData,
           elapsedMs: performance.now() - t0,
         },
         transfers

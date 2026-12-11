@@ -331,8 +331,11 @@ export class ClearNCStudioElement extends HTMLElement {
     this._lastGcodeAutoScrollTs = 0;
     this.programCtx = extractProgramContext('');
     this._debounceTimer = null;
+    this._upgradeTimer = null;
     this._typingDebounceMs = 500;
     this._reqSeq = 0;
+    this._compileSeq = 0;
+    this._preserveVizResOnNextFlush = false;
     this._compileState = 'idle'; // 'idle' | 'pending' | 'compiling'
     this._dirtyPanels = {
       visualize: false,
@@ -470,6 +473,8 @@ export class ClearNCStudioElement extends HTMLElement {
   disconnectedCallback() {
     clearTimeout(this._debounceTimer);
     this._debounceTimer = null;
+    clearTimeout(this._upgradeTimer);
+    this._upgradeTimer = null;
     clearTimeout(this._teamSaveTimer);
     this._teamSaveTimer = null;
     if (this._mobileResizeRaf) {
@@ -507,6 +512,7 @@ export class ClearNCStudioElement extends HTMLElement {
     }
     this._dropzone?.destroy?.();
     this._dropzone = null;
+    this.visualizer?.destroy?.();
     this.workspace?.flush?.();
   }
 
@@ -839,204 +845,306 @@ export class ClearNCStudioElement extends HTMLElement {
     this._syncExampleEditBar();
   }
 
-  async compileNow() {
+  async _executeCompileRequest(seq, source, controller, toolOffsets, mill3Post, resolution) {
+    let valJson = null;
+    let compJson = null;
+    let sim = null;
+    let opt = null;
+
+    if (this._backend === 'wasm') {
+      const fullRes = await ClearNCWasm.compileFull({
+        source,
+        controller: controller || null,
+        tool_offsets: toolOffsets,
+        optimize_tool_changes: this._optimizeToolChanges,
+        resolution,
+        pickup_mode: this._pickupMode,
+        has_probe: this._pickupMode === 'probe',
+        ...(mill3Post ? { mill3_post: mill3Post } : {}),
+      });
+      if (fullRes?.superseded || seq !== this._compileSeq) {
+        return { superseded: true };
+      }
+      valJson = fullRes?.validate || null;
+      compJson = fullRes?.compile || null;
+      const simJson = fullRes?.simulate || null;
+      sim = compJson?.simulation || simJson?.simulation || null;
+      opt = compJson?.optimization || simJson?.optimization || null;
+      return { superseded: false, valJson, compJson, sim, opt };
+    }
+
+    const [valRes, compRes] = await Promise.all([
+      fetch(`${this._apiBase}/api/validate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ source }),
+      }),
+      fetch(`${this._apiBase}/api/compile`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          source,
+          controller: controller || null,
+          tool_offsets: toolOffsets,
+          optimize_tool_changes: this._optimizeToolChanges,
+          resolution,
+          pickup_mode: this._pickupMode,
+          has_probe: this._pickupMode === 'probe',
+          ...(mill3Post ? { mill3_post: mill3Post } : {}),
+        }),
+      }),
+    ]);
+
+    if (seq !== this._compileSeq) return { superseded: true };
+
+    valJson = valRes.ok ? await valRes.json() : null;
+    compJson = compRes.ok ? await compRes.json() : null;
+
+    if (!valJson && !compJson) {
+      throw new Error('Server returned an invalid response');
+    }
+
+    sim = compJson?.simulation || null;
+    opt = compJson?.optimization || null;
+    if (!sim && source.trim()) {
+      try {
+        const simRes = await fetch(`${this._apiBase}/api/simulate`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            source,
+            optimize_tool_changes: this._optimizeToolChanges,
+            resolution,
+            pickup_mode: this._pickupMode,
+            has_probe: this._pickupMode === 'probe',
+          }),
+        });
+        if (seq !== this._compileSeq) return { superseded: true };
+        if (simRes.ok) {
+          const simJson = await simRes.json();
+          sim = simJson?.simulation || null;
+          if (!opt && simJson?.optimization) opt = simJson.optimization;
+        }
+      } catch (_e) { /* optional endpoint fallback */ }
+    }
+
+    return { superseded: false, valJson, compJson, sim, opt };
+  }
+
+  _applyCompileResult(
+    seq,
+    source,
+    valJson,
+    compJson,
+    sim,
+    opt,
+    {
+      isPreviewTier = false,
+      preservePosition = false,
+      controller = null,
+      toolOffsets = null,
+      mill3Post = null,
+      resolution = this._resolution,
+    } = {}
+  ) {
+    if (seq !== this._compileSeq) return;
+    this._setCompileState('idle');
+    this.online = true;
+    this._lastCompileError = null;
+    this._lastCompiledSource = source;
+    this.lastValidate = valJson;
+    this.lastCompile = compJson;
+    this.lastSimulation = sim;
+    this.lastOptimization = opt;
+    this.lastCertification = null;
+    this._certifying = false;
+
+    const diags =
+      compJson?.validation?.diagnostics ||
+      valJson?.validation?.diagnostics ||
+      [];
+    const errCount = diags.filter((d) => d.severity === 'error').length;
+    const warnCount = diags.filter((d) => d.severity === 'warning').length;
+    const crashCount = sim?.collision_count || 0;
+    const gcVerify = compJson?.gcode_verification || null;
+    const gouges = Array.isArray(gcVerify?.gouges) ? gcVerify.gouges : [];
+    const gougeCount = gcVerify?.part_gouges_total || gouges.length || 0;
+    const gcFailed = gcVerify && !gcVerify.ok;
+
+    this._lastDiagnostics = diags;
+    this._lastGouges = gouges;
+    this._pendingVisualizerJump = null;
+
+    this.editor.setDiagnostics(diags);
+
+    if (crashCount > 0 && gougeCount > 0) {
+      this._setStatus(`${crashCount} crash${crashCount === 1 ? '' : 'es'} · ${gougeCount} gouge${gougeCount === 1 ? '' : 's'}`, 'is-error');
+    } else if (crashCount > 0) {
+      this._setStatus(`${crashCount} crash${crashCount === 1 ? '' : 'es'} · ${errCount} error${errCount === 1 ? '' : 's'}`, 'is-error');
+    } else if (gougeCount > 0) {
+      this._setStatus(`${gougeCount} part gouge${gougeCount === 1 ? '' : 's'}`, 'is-error');
+    } else if (gcFailed) {
+      this._setStatus(`G-code verify failed · ${gcVerify.error_count || errCount} error${(gcVerify.error_count || errCount) === 1 ? '' : 's'}`, 'is-error');
+    } else if (errCount > 0) {
+      this._setStatus(`${errCount} error${errCount === 1 ? '' : 's'}`, 'is-error');
+    } else if (warnCount > 0) {
+      this._setStatus(`Valid · ${warnCount} warning${warnCount === 1 ? '' : 's'}`, 'is-warn');
+    } else {
+      const cyc = compJson?.estimated_cycle_seconds;
+      const prefix = gcVerify?.ok ? 'Verified' : 'Valid';
+      this._setStatus(
+        cyc !== null && cyc !== undefined
+          ? `${prefix} · Est. ${formatCycleTime(cyc)}`
+          : `${prefix} · 0 errors`,
+        'is-ok'
+      );
+    }
+
+    // Ensure selected G-code setup key is valid
+    const hasToolSetup = Boolean(compJson?.tool_setup_gcode);
+    if (compJson?.gcode && typeof compJson.gcode === 'object') {
+      const keys = Object.keys(compJson.gcode);
+      const validKeys = hasToolSetup ? [...keys, 'tool_setup'] : keys;
+      if (!this._selectedGcodeSetup || !validKeys.includes(this._selectedGcodeSetup)) {
+        this._selectedGcodeSetup = keys[0] || null;
+      }
+    } else if (hasToolSetup && this._selectedGcodeSetup === 'tool_setup') {
+      this._selectedGcodeSetup = 'tool_setup';
+    } else {
+      this._selectedGcodeSetup = null;
+    }
+
+    this._updateProgramHeader();
+    this._renderOptimizationBanner(opt);
+    this._updateAllTabBadges(sim, gougeCount, diags, compJson?.process_health || null);
+    this._updateCertificationBadge();
+
+    if (preservePosition) {
+      this._preserveVizPosOnNextFlush = true;
+    }
+    if (isPreviewTier) {
+      this._preserveVizResOnNextFlush = true;
+    }
+
+    // Lazy panel rendering: mark all 5 output panels dirty, then flush ONLY the
+    // currently visible active tab (skipping all right-hand renders in Code-only layout).
+    this._markAllPanelsDirty();
+    if (this._isRightPaneVisible()) {
+      this._flushActivePanel();
+    } else if (this.visualizer?.playing) {
+      this.visualizer.pause();
+    }
+
+    this.dispatchEvent(
+      new CustomEvent('clearnc-compile', {
+        detail: { validate: valJson, compile: compJson, previewTier: isPreviewTier },
+        bubbles: true,
+        composed: true,
+      })
+    );
+
+    // Run formal safety certification asynchronously whenever final G-code was generated
+    if (!isPreviewTier && compJson?.gcode) {
+      this._runCertification(seq, {
+        source,
+        controller: controller || null,
+        tool_offsets: toolOffsets,
+        optimize_tool_changes: this._optimizeToolChanges,
+        resolution,
+        pickup_mode: this._pickupMode,
+        has_probe: this._pickupMode === 'probe',
+        ...(mill3Post ? { mill3_post: mill3Post } : {}),
+      });
+    }
+  }
+
+  async _runResolutionUpgrade(seq, { source, controller, toolOffsets, mill3Post, targetResolution }) {
+    this._upgradeTimer = null;
+    if (seq !== this._compileSeq || this._resolution !== targetResolution) return;
+    try {
+      const res = await this._executeCompileRequest(
+        seq,
+        source,
+        controller,
+        toolOffsets,
+        mill3Post,
+        targetResolution
+      );
+      if (res.superseded || seq !== this._compileSeq || this._resolution !== targetResolution) return;
+      this._applyCompileResult(seq, source, res.valJson, res.compJson, res.sim, res.opt, {
+        isPreviewTier: false,
+        preservePosition: true,
+        controller,
+        toolOffsets,
+        mill3Post,
+        resolution: targetResolution,
+      });
+    } catch (_upgradeErr) {
+      // Keep the already-valid Tier 1 standard preview if background upgrade fails or is interrupted
+    }
+  }
+
+  async compileNow({ interactive = false } = {}) {
     if (this._debounceTimer) {
       clearTimeout(this._debounceTimer);
       this._debounceTimer = null;
     }
+    if (this._upgradeTimer) {
+      clearTimeout(this._upgradeTimer);
+      this._upgradeTimer = null;
+    }
     const seq = ++this._reqSeq;
+    this._compileSeq = seq;
     const source = this.source;
     const controller = this._getEffectiveController();
+    const targetResolution = this._resolution;
+    const useTwoTier = Boolean(
+      interactive &&
+      (targetResolution === 'high' || targetResolution === 'ultra') &&
+      source.trim()
+    );
+    const firstResolution = useTwoTier ? 'standard' : targetResolution;
 
     this._setCompileState('compiling');
 
     try {
-      let valJson = null;
-      let compJson = null;
-      let sim = null;
-      let opt = null;
-
       const toolOffsets = this._getActiveToolOffsets(source);
       this._syncStageExportSelector(source);
       const mill3Post = this._buildMill3PostOptions();
 
-      if (this._backend === 'wasm') {
-        const fullRes = await ClearNCWasm.compileFull({
-          source,
-          controller: controller || null,
-          tool_offsets: toolOffsets,
-          optimize_tool_changes: this._optimizeToolChanges,
-          resolution: this._resolution,
-          pickup_mode: this._pickupMode,
-          has_probe: this._pickupMode === 'probe',
-          ...(mill3Post ? { mill3_post: mill3Post } : {}),
-        });
-        if (fullRes?.superseded || seq !== this._reqSeq) return;
-        valJson = fullRes?.validate || null;
-        compJson = fullRes?.compile || null;
-        const simJson = fullRes?.simulate || null;
-        sim = compJson?.simulation || simJson?.simulation || null;
-        opt = compJson?.optimization || simJson?.optimization || null;
-      } else {
-        const [valRes, compRes] = await Promise.all([
-          fetch(`${this._apiBase}/api/validate`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ source }),
-          }),
-          fetch(`${this._apiBase}/api/compile`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              source,
-              controller: controller || null,
-              tool_offsets: toolOffsets,
-              optimize_tool_changes: this._optimizeToolChanges,
-              resolution: this._resolution,
-              pickup_mode: this._pickupMode,
-              has_probe: this._pickupMode === 'probe',
-              ...(mill3Post ? { mill3_post: mill3Post } : {}),
-            }),
-          }),
-        ]);
-
-        if (seq !== this._reqSeq) return; // stale response
-
-        valJson = valRes.ok ? await valRes.json() : null;
-        compJson = compRes.ok ? await compRes.json() : null;
-
-        if (!valJson && !compJson) {
-          throw new Error('Server returned an invalid response');
-        }
-
-        sim = compJson?.simulation || null;
-        opt = compJson?.optimization || null;
-        if (!sim && source.trim()) {
-          try {
-            const simRes = await fetch(`${this._apiBase}/api/simulate`, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                source,
-                optimize_tool_changes: this._optimizeToolChanges,
-                resolution: this._resolution,
-                pickup_mode: this._pickupMode,
-                has_probe: this._pickupMode === 'probe',
-              }),
-            });
-            if (simRes.ok) {
-              const simJson = await simRes.json();
-              sim = simJson?.simulation || null;
-              if (!opt && simJson?.optimization) opt = simJson.optimization;
-            }
-          } catch (_e) { /* optional endpoint fallback */ }
-        }
-      }
-
-      if (seq !== this._reqSeq) return;
-      this._setCompileState('idle');
-      this.online = true;
-      this._lastCompileError = null;
-      this._lastCompiledSource = source;
-      this.lastValidate = valJson;
-      this.lastCompile = compJson;
-      this.lastSimulation = sim;
-      this.lastOptimization = opt;
-      this.lastCertification = null;
-      this._certifying = false;
-
-      const diags =
-        compJson?.validation?.diagnostics ||
-        valJson?.validation?.diagnostics ||
-        [];
-      const errCount = diags.filter((d) => d.severity === 'error').length;
-      const warnCount = diags.filter((d) => d.severity === 'warning').length;
-      const crashCount = sim?.collision_count || 0;
-      const gcVerify = compJson?.gcode_verification || null;
-      const gouges = Array.isArray(gcVerify?.gouges) ? gcVerify.gouges : [];
-      const gougeCount = gcVerify?.part_gouges_total || gouges.length || 0;
-      const gcFailed = gcVerify && !gcVerify.ok;
-
-      this._lastDiagnostics = diags;
-      this._lastGouges = gouges;
-      this._pendingVisualizerJump = null;
-
-      this.editor.setDiagnostics(diags);
-
-      if (crashCount > 0 && gougeCount > 0) {
-        this._setStatus(`${crashCount} crash${crashCount === 1 ? '' : 'es'} · ${gougeCount} gouge${gougeCount === 1 ? '' : 's'}`, 'is-error');
-      } else if (crashCount > 0) {
-        this._setStatus(`${crashCount} crash${crashCount === 1 ? '' : 'es'} · ${errCount} error${errCount === 1 ? '' : 's'}`, 'is-error');
-      } else if (gougeCount > 0) {
-        this._setStatus(`${gougeCount} part gouge${gougeCount === 1 ? '' : 's'}`, 'is-error');
-      } else if (gcFailed) {
-        this._setStatus(`G-code verify failed · ${gcVerify.error_count || errCount} error${(gcVerify.error_count || errCount) === 1 ? '' : 's'}`, 'is-error');
-      } else if (errCount > 0) {
-        this._setStatus(`${errCount} error${errCount === 1 ? '' : 's'}`, 'is-error');
-      } else if (warnCount > 0) {
-        this._setStatus(`Valid · ${warnCount} warning${warnCount === 1 ? '' : 's'}`, 'is-warn');
-      } else {
-        const cyc = compJson?.estimated_cycle_seconds;
-        const prefix = gcVerify?.ok ? 'Verified' : 'Valid';
-        this._setStatus(
-          cyc !== null && cyc !== undefined
-            ? `${prefix} · Est. ${formatCycleTime(cyc)}`
-            : `${prefix} · 0 errors`,
-          'is-ok'
-        );
-      }
-
-      // Ensure selected G-code setup key is valid
-      const hasToolSetup = Boolean(compJson?.tool_setup_gcode);
-      if (compJson?.gcode && typeof compJson.gcode === 'object') {
-        const keys = Object.keys(compJson.gcode);
-        const validKeys = hasToolSetup ? [...keys, 'tool_setup'] : keys;
-        if (!this._selectedGcodeSetup || !validKeys.includes(this._selectedGcodeSetup)) {
-          this._selectedGcodeSetup = keys[0] || null;
-        }
-      } else if (hasToolSetup && this._selectedGcodeSetup === 'tool_setup') {
-        this._selectedGcodeSetup = 'tool_setup';
-      } else {
-        this._selectedGcodeSetup = null;
-      }
-
-      this._updateProgramHeader();
-      this._renderOptimizationBanner(opt);
-      this._updateAllTabBadges(sim, gougeCount, diags, compJson?.process_health || null);
-      this._updateCertificationBadge();
-
-      // Lazy panel rendering: mark all 5 output panels dirty, then flush ONLY the
-      // currently visible active tab (skipping all right-hand renders in Code-only layout).
-      this._markAllPanelsDirty();
-      if (this._isRightPaneVisible()) {
-        this._flushActivePanel();
-      } else if (this.visualizer?.playing) {
-        this.visualizer.pause();
-      }
-
-      this.dispatchEvent(
-        new CustomEvent('clearnc-compile', {
-          detail: { validate: valJson, compile: compJson },
-          bubbles: true,
-          composed: true,
-        })
+      const res = await this._executeCompileRequest(
+        seq,
+        source,
+        controller,
+        toolOffsets,
+        mill3Post,
+        firstResolution
       );
+      if (res.superseded || seq !== this._compileSeq) return;
 
-      // Run formal safety certification asynchronously whenever G-code was generated
-      if (compJson?.gcode) {
-        this._runCertification(seq, {
-          source,
-          controller: controller || null,
-          tool_offsets: toolOffsets,
-          optimize_tool_changes: this._optimizeToolChanges,
-          resolution: this._resolution,
-          pickup_mode: this._pickupMode,
-          has_probe: this._pickupMode === 'probe',
-          ...(mill3Post ? { mill3_post: mill3Post } : {}),
-        });
+      const shouldUpgrade = Boolean(useTwoTier && (res.sim || res.compJson?.gcode));
+      this._applyCompileResult(seq, source, res.valJson, res.compJson, res.sim, res.opt, {
+        isPreviewTier: shouldUpgrade,
+        preservePosition: false,
+        controller,
+        toolOffsets,
+        mill3Post,
+        resolution: firstResolution,
+      });
+
+      if (shouldUpgrade && seq === this._compileSeq) {
+        this._upgradeTimer = setTimeout(() => {
+          this._runResolutionUpgrade(seq, {
+            source,
+            controller,
+            toolOffsets,
+            mill3Post,
+            targetResolution,
+          });
+        }, 0);
       }
     } catch (err) {
-      if (seq !== this._reqSeq) return;
+      if (seq !== this._compileSeq) return;
       this._setCompileState('idle');
       // Safety: immediately clear all stale compiled NC, verification state, and 3D simulation so
       // an operator can never view a stale green "Verified" badge or download stale NC after a failure.
@@ -3770,10 +3878,12 @@ export class ClearNCStudioElement extends HTMLElement {
 
   _scheduleCompile() {
     clearTimeout(this._debounceTimer);
+    clearTimeout(this._upgradeTimer);
+    this._upgradeTimer = null;
     this._setCompileState('pending');
     this._debounceTimer = setTimeout(() => {
       this._debounceTimer = null;
-      this.compileNow();
+      this.compileNow({ interactive: true });
     }, this._typingDebounceMs);
   }
 
@@ -3830,8 +3940,11 @@ export class ClearNCStudioElement extends HTMLElement {
         const gv = this.lastCompile?.gcode_verification || null;
         const preservePosition = Boolean(this._preserveVizPosOnNextFlush);
         this._preserveVizPosOnNextFlush = false;
+        const preserveResolution = Boolean(this._preserveVizResOnNextFlush);
+        this._preserveVizResOnNextFlush = false;
         this.visualizer.setSimulation(this.lastSimulation, {
           preservePosition,
+          preserveResolution,
           gouges: this._lastGouges,
           diagnostics: this._lastDiagnostics,
           gcodeSimulation: gv?.gcode_simulation || null,

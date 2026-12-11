@@ -180,22 +180,35 @@ function strokeLatheSegment(ctx, mapPt, seg, tEnd) {
 
 /**
  * Decode Base64 little-endian Int16 height grid -> Float32Array in mm.
+ * Zero-copy passthrough when heights arrive already decoded as Float32Array
+ * (e.g., from the off-main-thread compiler worker).
  * Falls back cleanly to plain numeric arrays if provided.
  */
 export function decodeHeightGrid(b64, scale, fallbackArr) {
+  if (b64 instanceof Float32Array) return b64;
+  if (fallbackArr instanceof Float32Array) return fallbackArr;
   if (b64 && typeof b64 === 'string') {
-    const bin = atob(b64);
-    const len = bin.length;
-    const bytes = new Uint8Array(len);
-    for (let i = 0; i < len; i++) bytes[i] = bin.charCodeAt(i);
-    const count = len >> 1;
-    const view = new DataView(bytes.buffer, bytes.byteOffset, len);
-    const out = new Float32Array(count);
     const s = scale || 0.01;
-    for (let i = 0; i < count; i++) {
-      out[i] = view.getInt16(i * 2, true) * s;
+    if (typeof atob === 'function') {
+      const bin = atob(b64);
+      const count = bin.length >> 1;
+      const out = new Float32Array(count);
+      for (let i = 0, j = 0; i < count; i++, j += 2) {
+        const val = ((bin.charCodeAt(j) | (bin.charCodeAt(j + 1) << 8)) << 16) >> 16;
+        out[i] = val * s;
+      }
+      return out;
     }
-    return out;
+    if (typeof Buffer !== 'undefined') {
+      const bytes = Buffer.from(b64, 'base64');
+      const count = bytes.length >> 1;
+      const out = new Float32Array(count);
+      for (let i = 0, j = 0; i < count; i++, j += 2) {
+        const val = ((bytes[j] | (bytes[j + 1] << 8)) << 16) >> 16;
+        out[i] = val * s;
+      }
+      return out;
+    }
   }
   if (fallbackArr && fallbackArr.length) {
     return Float32Array.from(fallbackArr);
@@ -331,16 +344,62 @@ void main() {
 `;
 
 /**
- * Build an interleaved Float32Array [x,y,z, nx,ny,nz, r,g,b] solid triangle mesh
- * from a dual-surface height field (`heights` top + optional `bottomZ` underside)
- * with edge-aware smooth vertex normals on ramps/chamfers/curved surfaces while
- * preserving razor-sharp 90° vertical walls, plus optional STEP diff or Compare
- * Plan-vs-G-Code deviation heatmap coloring.
+ * Reusable scratch buffers for zero-GC dirty-tile WebGL heightfield mesh builds.
  */
-function buildSolidHeightMesh(heights, M, cellDiff = null, bottomZ = null, compareHeatmap = null) {
+export function createHeightTileScratch() {
+  return {
+    cellCount: 0,
+    cellNx: null,
+    cellNy: null,
+    cellNz: null,
+    botCellCount: 0,
+    botNx: null,
+    botNy: null,
+    botNz: null,
+    cn00: new Float32Array(3),
+    cn10: new Float32Array(3),
+    cn11: new Float32Array(3),
+    cn01: new Float32Array(3),
+    rgb: new Float32Array(3),
+    verts: new Float32Array(65536),
+  };
+}
+
+/**
+ * Build an interleaved Float32Array [x,y,z, nx,ny,nz, r,g,b] solid triangle mesh
+ * for a single spatial tile `[tileX0, tileX1) × [tileY0, tileY1)` of a dual-surface
+ * height field (`heights` top + optional `bottomZ` underside) with edge-aware smooth
+ * vertex normals on ramps/chamfers/curved surfaces while preserving razor-sharp 90°
+ * vertical walls, plus optional STEP diff or Compare Plan-vs-G-Code deviation heatmap.
+ *
+ * Uses reusable `scratch` typed arrays so steady-state frame updates perform ZERO
+ * per-frame multi-MB allocations. Returns a zero-copy `subarray` view over `scratch.verts`
+ * (upload to WebGL immediately before reusing `scratch` for the next tile).
+ */
+export function buildSolidHeightTileMesh(
+  heights,
+  M,
+  tileX0,
+  tileY0,
+  tileX1,
+  tileY1,
+  scratch = null,
+  cellDiff = null,
+  bottomZ = null,
+  compareHeatmap = null
+) {
   const nx = M.nx;
   const ny = M.ny;
   const cellCount = nx * ny;
+  const xStart = Math.max(0, Math.min(nx, tileX0 | 0));
+  const xEnd = Math.max(xStart, Math.min(nx, tileX1 | 0));
+  const yStart = Math.max(0, Math.min(ny, tileY0 | 0));
+  const yEnd = Math.max(yStart, Math.min(ny, tileY1 | 0));
+  if (xStart >= xEnd || yStart >= yEnd || cellCount <= 0) {
+    return { data: new Float32Array(0), vertexCount: 0 };
+  }
+
+  const sc = scratch || createHeightTileScratch();
   const [xMin, yMin, zMin] = M.stock_min;
   const [xMax, yMax, zMax] = M.stock_max;
   const dx = (xMax - xMin) / nx;
@@ -352,29 +411,26 @@ function buildSolidHeightMesh(heights, M, cellDiff = null, bottomZ = null, compa
   const smoothThresh = cellSize * 1.2; // Edge-aware corner normal smoothing threshold (razor-sharp vertical walls)
 
   const hasBottom = Boolean(bottomZ && bottomZ.length === cellCount);
-  const botAt = hasBottom ? (idx) => bottomZ[idx] : () => zMin;
-  const isSolid = hasBottom
-    ? (idx) => heights[idx] > bottomZ[idx] + 0.04
-    : (idx) => heights[idx] > zMin + 0.04;
+  const zMinSolid = zMin + 0.04;
 
-  // Pass 1: count quads so we allocate one exact Float32Array with zero GC churn
+  // Pass 1: count quads inside this tile so we know exact vertex buffer size
   // Void cells (heights[idx] <= bottomZ[idx] + 0.04: through-holes, through-slots, trimmed outer profiles)
   // are omitted so openings and cut-out silhouettes render cleanly as true open voids!
   let quadCount = 0;
-  for (let iy = 0; iy < ny; iy++) {
+  for (let iy = yStart; iy < yEnd; iy++) {
     const row = iy * nx;
     let inBottomRun = false;
-    for (let ix = 0; ix < nx; ix++) {
+    for (let ix = xStart; ix < xEnd; ix++) {
       const idx = row + ix;
-      if (!isSolid(idx)) {
+      const z = heights[idx];
+      const zb = hasBottom ? bottomZ[idx] : zMin;
+      if (!(z > zb + 0.04)) {
         if (!hasBottom && inBottomRun) {
           quadCount++;
           inBottomRun = false;
         }
         continue;
       }
-      const z = heights[idx];
-      const zb = botAt(idx);
       quadCount++; // top quad
       if (hasBottom) {
         quadCount++; // sculpted underside quad
@@ -383,53 +439,84 @@ function buildSolidHeightMesh(heights, M, cellDiff = null, bottomZ = null, compa
       }
 
       // -X exposed or through-wall
-      if (ix === 0 || !isSolid(idx - 1)) quadCount++;
+      if (ix === 0 || !(heights[idx - 1] > (hasBottom ? bottomZ[idx - 1] + 0.04 : zMinSolid))) quadCount++;
       // +X exposed/through-wall or interior top/bottom step-walls
-      if (ix + 1 === nx || !isSolid(idx + 1)) {
+      if (ix + 1 === nx || !(heights[idx + 1] > (hasBottom ? bottomZ[idx + 1] + 0.04 : zMinSolid))) {
         quadCount++;
       } else {
         const zN = heights[idx + 1];
-        const zbN = botAt(idx + 1);
-        if (z - Math.max(zb, zN) > wallThresh) quadCount++;
-        if (Math.min(z, zbN) - zb > wallThresh) quadCount++;
-        if (zN - Math.max(zbN, z) > wallThresh) quadCount++;
-        if (Math.min(zN, zb) - zbN > wallThresh) quadCount++;
+        const zbN = hasBottom ? bottomZ[idx + 1] : zMin;
+        if (z - (zb > zN ? zb : zN) > wallThresh) quadCount++;
+        if ((z < zbN ? z : zbN) - zb > wallThresh) quadCount++;
+        if (zN - (zbN > z ? zbN : z) > wallThresh) quadCount++;
+        if ((zN < zb ? zN : zb) - zbN > wallThresh) quadCount++;
       }
       // -Y exposed or through-wall
-      if (iy === 0 || !isSolid(idx - nx)) quadCount++;
+      if (iy === 0 || !(heights[idx - nx] > (hasBottom ? bottomZ[idx - nx] + 0.04 : zMinSolid))) quadCount++;
       // +Y exposed/through-wall or interior top/bottom step-walls
-      if (iy + 1 === ny || !isSolid(idx + nx)) {
+      if (iy + 1 === ny || !(heights[idx + nx] > (hasBottom ? bottomZ[idx + nx] + 0.04 : zMinSolid))) {
         quadCount++;
       } else {
         const zN = heights[idx + nx];
-        const zbN = botAt(idx + nx);
-        if (z - Math.max(zb, zN) > wallThresh) quadCount++;
-        if (Math.min(z, zbN) - zb > wallThresh) quadCount++;
-        if (zN - Math.max(zbN, z) > wallThresh) quadCount++;
-        if (Math.min(zN, zb) - zbN > wallThresh) quadCount++;
+        const zbN = hasBottom ? bottomZ[idx + nx] : zMin;
+        if (z - (zb > zN ? zb : zN) > wallThresh) quadCount++;
+        if ((z < zbN ? z : zbN) - zb > wallThresh) quadCount++;
+        if (zN - (zbN > z ? zbN : z) > wallThresh) quadCount++;
+        if ((zN < zb ? zN : zb) - zbN > wallThresh) quadCount++;
       }
     }
     if (!hasBottom && inBottomRun) quadCount++;
   }
 
-  // Pass 1b: precompute per-cell local surface normals for edge-aware smooth corner averaging
-  const cellNx = new Float32Array(cellCount);
-  const cellNy = new Float32Array(cellCount);
-  const cellNz = new Float32Array(cellCount);
-  const botNx = hasBottom ? new Float32Array(cellCount) : null;
-  const botNy = hasBottom ? new Float32Array(cellCount) : null;
-  const botNz = hasBottom ? new Float32Array(cellCount) : null;
+  if (quadCount === 0) {
+    return { data: sc.verts.subarray(0, 0), vertexCount: 0 };
+  }
 
-  for (let iy = 0; iy < ny; iy++) {
+  // Ensure reusable per-cell normal scratch buffers match grid size
+  if (!sc.cellNx || sc.cellCount < cellCount) {
+    sc.cellCount = cellCount;
+    sc.cellNx = new Float32Array(cellCount);
+    sc.cellNy = new Float32Array(cellCount);
+    sc.cellNz = new Float32Array(cellCount);
+  }
+  const cellNx = sc.cellNx;
+  const cellNy = sc.cellNy;
+  const cellNz = sc.cellNz;
+
+  let botNx = null;
+  let botNy = null;
+  let botNz = null;
+  if (hasBottom) {
+    if (!sc.botNx || sc.botCellCount < cellCount) {
+      sc.botCellCount = cellCount;
+      sc.botNx = new Float32Array(cellCount);
+      sc.botNy = new Float32Array(cellCount);
+      sc.botNz = new Float32Array(cellCount);
+    }
+    botNx = sc.botNx;
+    botNy = sc.botNy;
+    botNz = sc.botNz;
+  }
+
+  // Pass 1b: precompute per-cell local surface normals ONLY for this tile + 1-cell halo
+  // so edge-aware smooth corner averaging matches full-grid normals bit-for-bit across tile seams!
+  const normX0 = xStart > 0 ? xStart - 1 : 0;
+  const normX1 = xEnd < nx ? xEnd + 1 : nx;
+  const normY0 = yStart > 0 ? yStart - 1 : 0;
+  const normY1 = yEnd < ny ? yEnd + 1 : ny;
+
+  for (let iy = normY0; iy < normY1; iy++) {
     const row = iy * nx;
-    for (let ix = 0; ix < nx; ix++) {
+    for (let ix = normX0; ix < normX1; ix++) {
       const idx = row + ix;
-      if (!isSolid(idx)) continue;
       const z = heights[idx];
-      const solidL = ix > 0 && isSolid(idx - 1);
-      const solidR = ix + 1 < nx && isSolid(idx + 1);
-      const solidD = iy > 0 && isSolid(idx - nx);
-      const solidU = iy + 1 < ny && isSolid(idx + nx);
+      const zb = hasBottom ? bottomZ[idx] : zMin;
+      if (!(z > zb + 0.04)) continue;
+
+      const solidL = ix > 0 && (heights[idx - 1] > (hasBottom ? bottomZ[idx - 1] + 0.04 : zMinSolid));
+      const solidR = ix + 1 < nx && (heights[idx + 1] > (hasBottom ? bottomZ[idx + 1] + 0.04 : zMinSolid));
+      const solidD = iy > 0 && (heights[idx - nx] > (hasBottom ? bottomZ[idx - nx] + 0.04 : zMinSolid));
+      const solidU = iy + 1 < ny && (heights[idx + nx] > (hasBottom ? bottomZ[idx + nx] + 0.04 : zMinSolid));
 
       let gx = 0;
       const dL = solidL ? z - heights[idx - 1] : Infinity;
@@ -462,7 +549,6 @@ function buildSolidHeightMesh(heights, M, cellDiff = null, bottomZ = null, compa
       }
 
       if (hasBottom) {
-        const zb = bottomZ[idx];
         let bgx = 0;
         const bdL = solidL ? zb - bottomZ[idx - 1] : Infinity;
         const bdR = solidR ? bottomZ[idx + 1] - zb : Infinity;
@@ -496,8 +582,14 @@ function buildSolidHeightMesh(heights, M, cellDiff = null, bottomZ = null, compa
     }
   }
 
-  // 6 vertices per quad, 9 floats per vertex
-  const buf = new Float32Array(Math.max(1, quadCount) * 6 * 9);
+  // 6 vertices per quad, 9 floats per vertex — grow reusable vertex scratch buffer only when needed
+  const neededFloats = quadCount * 54;
+  if (!sc.verts || sc.verts.length < neededFloats) {
+    let nextCap = sc.verts ? sc.verts.length : 65536;
+    while (nextCap < neededFloats) nextCap *= 2;
+    sc.verts = new Float32Array(nextCap);
+  }
+  const buf = sc.verts;
   let ptr = 0;
 
   const pushTri = (ax, ay, az, bx, by, bz, cx, cy, cz, nmx, nmy, nmz, r, g, b) => {
@@ -553,11 +645,12 @@ function buildSolidHeightMesh(heights, M, cellDiff = null, bottomZ = null, compa
     buf[ptr++] = r;   buf[ptr++] = g;   buf[ptr++] = b;
   };
 
-  // Scratch vectors for zero-GC edge-aware corner normal averaging
-  const cn00 = new Float32Array(3);
-  const cn10 = new Float32Array(3);
-  const cn11 = new Float32Array(3);
-  const cn01 = new Float32Array(3);
+  // Scratch vectors for zero-GC edge-aware corner normal averaging & color computation
+  const cn00 = sc.cn00;
+  const cn10 = sc.cn10;
+  const cn11 = sc.cn11;
+  const cn01 = sc.cn01;
+  const rgb = sc.rgb;
 
   const smoothCornerNormal = (out, gcx, gcy, zRef, fbNx, fbNy, fbNz, gridZ, nxArr, nyArr, nzArr) => {
     let sx = 0;
@@ -571,7 +664,7 @@ function buildSolidHeightMesh(heights, M, cellDiff = null, bottomZ = null, compa
         const cx = gcx + ox;
         if (cx < 0 || cx >= nx) continue;
         const nIdx = rOff + cx;
-        if (!isSolid(nIdx)) continue;
+        if (!(heights[nIdx] > (hasBottom ? bottomZ[nIdx] + 0.04 : zMinSolid))) continue;
         if (Math.abs(gridZ[nIdx] - zRef) <= smoothThresh) {
           sx += nxArr[nIdx];
           sy += nyArr[nIdx];
@@ -592,100 +685,98 @@ function buildSolidHeightMesh(heights, M, cellDiff = null, bottomZ = null, compa
     }
   };
 
-  // Brushed CNC-machined aluminum/steel color palette
-  const topColor = (z, nZ) => {
-    const normZ = clamp((z - zMin) / zSpan, 0, 1);
-    if (nZ < 0.94 && nZ > 0.30) {
-      // 45° chamfer / 118° drill cone / sloped bevel: crisp bright specular silver-ice
-      return [0.80, 0.89, 0.96];
-    }
-    if (z >= zMax - 0.08) {
-      // Uncut raw stock top
-      return [0.70, 0.74, 0.79];
-    }
-    // Machined horizontal surfaces: cool brushed aluminum subtly tinted by cut depth
-    const r = lerp(0.46, 0.84, normZ);
-    const g = lerp(0.66, 0.88, normZ);
-    const b = lerp(0.80, 0.92, normZ);
-    return [r, g, b];
-  };
-
-  // Machined Op 1 underside palette (matches topColor depth language when viewed from below)
-  const bottomColor = (zb, bnZ) => {
-    const absNz = Math.abs(bnZ);
-    if (absNz < 0.94 && absNz > 0.30) {
-      return [0.80, 0.89, 0.96];
-    }
-    if (zb <= zMin + 0.08) {
-      // Op 1 finished outer datum face resting on parallels/jaws
-      return [0.78, 0.84, 0.90];
-    }
-    const depthNorm = clamp((zb - zMin) / zSpan, 0, 1);
-    return [
-      lerp(0.76, 0.46, depthNorm),
-      lerp(0.84, 0.65, depthNorm),
-      lerp(0.90, 0.80, depthNorm),
-    ];
-  };
-
-  const wallColor = (zMid) => {
-    const normZ = clamp((zMid - zMin) / zSpan, 0, 1);
-    return [
-      lerp(0.36, 0.56, normZ),
-      lerp(0.50, 0.67, normZ),
-      lerp(0.62, 0.76, normZ),
-    ];
-  };
-
   const hmDelta = compareHeatmap?.deltaZ && compareHeatmap.deltaZ.length === cellCount
     ? compareHeatmap.deltaZ
     : null;
   const hmTol = Number(compareHeatmap?.tol ?? 0.05);
   const hmScale = Math.max(hmTol * 9, 0.45);
-  const heatmapColor = (dz, isWall) => {
+
+  const fillHeatmapColor = (dz, isWall) => {
     const dim = isWall ? 0.80 : 1.0;
     if (Math.abs(dz) <= hmTol) {
-      // Emerald green: In tolerance (|Δz| <= tol)
-      return [0.13 * dim, 0.77 * dim, 0.45 * dim];
+      rgb[0] = 0.13 * dim;
+      rgb[1] = 0.77 * dim;
+      rgb[2] = 0.45 * dim;
+      return;
     }
     if (dz > hmTol) {
-      // Yellow -> Red: Excess uncut material left by G-code vs Plan (Δz > +tol)
       const t = clamp((dz - hmTol) / hmScale, 0, 1);
-      return [
-        lerp(0.98, 0.94, t) * dim,
-        lerp(0.84, 0.18, t) * dim,
-        lerp(0.14, 0.16, t) * dim,
-      ];
+      rgb[0] = lerp(0.98, 0.94, t) * dim;
+      rgb[1] = lerp(0.84, 0.18, t) * dim;
+      rgb[2] = lerp(0.14, 0.16, t) * dim;
+      return;
     }
-    // Cyan -> Blue: Overcut / gouge below Plan surface (Δz < -tol)
     const t = clamp((-dz - hmTol) / hmScale, 0, 1);
-    return [
-      lerp(0.10, 0.12, t) * dim,
-      lerp(0.84, 0.34, t) * dim,
-      lerp(0.94, 0.96, t) * dim,
-    ];
+    rgb[0] = lerp(0.10, 0.12, t) * dim;
+    rgb[1] = lerp(0.84, 0.34, t) * dim;
+    rgb[2] = lerp(0.94, 0.96, t) * dim;
+  };
+
+  // Brushed CNC-machined aluminum/steel color palette (zero-allocation writers into `rgb`)
+  const fillTopColor = (z, nZ, st, cellIdx) => {
+    if (hmDelta) {
+      fillHeatmapColor(hmDelta[cellIdx], false);
+      return;
+    }
+    if (st === 1) { rgb[0] = 0.98; rgb[1] = 0.34; rgb[2] = 0.22; return; }
+    if (st === 2) { rgb[0] = 0.96; rgb[1] = 0.14; rgb[2] = 0.22; return; }
+    if (nZ < 0.94 && nZ > 0.30) {
+      rgb[0] = 0.80; rgb[1] = 0.89; rgb[2] = 0.96;
+      return;
+    }
+    if (z >= zMax - 0.08) {
+      rgb[0] = 0.70; rgb[1] = 0.74; rgb[2] = 0.79;
+      return;
+    }
+    const normZ = clamp((z - zMin) / zSpan, 0, 1);
+    rgb[0] = lerp(0.46, 0.84, normZ);
+    rgb[1] = lerp(0.66, 0.88, normZ);
+    rgb[2] = lerp(0.80, 0.92, normZ);
+  };
+
+  const fillBottomColor = (zb, bnZ) => {
+    const absNz = Math.abs(bnZ);
+    if (absNz < 0.94 && absNz > 0.30) {
+      rgb[0] = 0.80; rgb[1] = 0.89; rgb[2] = 0.96;
+      return;
+    }
+    if (zb <= zMin + 0.08) {
+      rgb[0] = 0.78; rgb[1] = 0.84; rgb[2] = 0.90;
+      return;
+    }
+    const depthNorm = clamp((zb - zMin) / zSpan, 0, 1);
+    rgb[0] = lerp(0.76, 0.46, depthNorm);
+    rgb[1] = lerp(0.84, 0.65, depthNorm);
+    rgb[2] = lerp(0.90, 0.80, depthNorm);
   };
 
   const skirtR = 0.38, skirtG = 0.44, skirtB = 0.51;
-  const UNCUT_TOP = [0.98, 0.34, 0.22];
-  const UNCUT_WALL = [0.84, 0.26, 0.16];
-  const OVERCUT_TOP = [0.96, 0.14, 0.22];
-  const OVERCUT_WALL = [0.78, 0.10, 0.18];
-  const diffWallColor = (cellIdx, st, fallback) => {
-    if (hmDelta) return heatmapColor(hmDelta[cellIdx], true);
-    return st === 1 ? UNCUT_WALL : st === 2 ? OVERCUT_WALL : fallback;
+  const fillWallColor = (cellIdx, st, isSkirt, zMid) => {
+    if (hmDelta) {
+      fillHeatmapColor(hmDelta[cellIdx], true);
+      return;
+    }
+    if (st === 1) { rgb[0] = 0.84; rgb[1] = 0.26; rgb[2] = 0.16; return; }
+    if (st === 2) { rgb[0] = 0.78; rgb[1] = 0.10; rgb[2] = 0.18; return; }
+    if (isSkirt) { rgb[0] = skirtR; rgb[1] = skirtG; rgb[2] = skirtB; return; }
+    const normZ = clamp((zMid - zMin) / zSpan, 0, 1);
+    rgb[0] = lerp(0.36, 0.56, normZ);
+    rgb[1] = lerp(0.50, 0.67, normZ);
+    rgb[2] = lerp(0.62, 0.76, normZ);
   };
 
   // Pass 2: emit solid cell tops, sculpted/flat bottoms, exposed/through walls, and interior step walls
-  for (let iy = 0; iy < ny; iy++) {
+  for (let iy = yStart; iy < yEnd; iy++) {
     const row = iy * nx;
     const y0 = yMin + iy * dy;
     const y1 = y0 + dy;
     let botRunStart = -1;
 
-    for (let ix = 0; ix < nx; ix++) {
+    for (let ix = xStart; ix < xEnd; ix++) {
       const idx = row + ix;
-      if (!isSolid(idx)) {
+      const z = heights[idx];
+      const zb = hasBottom ? bottomZ[idx] : zMin;
+      if (!(z > zb + 0.04)) {
         if (!hasBottom && botRunStart >= 0) {
           const rx0 = xMin + botRunStart * dx;
           const rx1 = xMin + ix * dx;
@@ -696,15 +787,13 @@ function buildSolidHeightMesh(heights, M, cellDiff = null, bottomZ = null, compa
       }
       if (!hasBottom && botRunStart < 0) botRunStart = ix;
 
-      const z = heights[idx];
-      const zb = botAt(idx);
       const x0 = xMin + ix * dx;
       const x1 = x0 + dx;
 
-      const solidL = ix > 0 && isSolid(idx - 1);
-      const solidR = ix + 1 < nx && isSolid(idx + 1);
-      const solidD = iy > 0 && isSolid(idx - nx);
-      const solidU = iy + 1 < ny && isSolid(idx + nx);
+      const solidL = ix > 0 && (heights[idx - 1] > (hasBottom ? bottomZ[idx - 1] + 0.04 : zMinSolid));
+      const solidR = ix + 1 < nx && (heights[idx + 1] > (hasBottom ? bottomZ[idx + 1] + 0.04 : zMinSolid));
+      const solidD = iy > 0 && (heights[idx - nx] > (hasBottom ? bottomZ[idx - nx] + 0.04 : zMinSolid));
+      const solidU = iy + 1 < ny && (heights[idx + nx] > (hasBottom ? bottomZ[idx + nx] + 0.04 : zMinSolid));
 
       const nmx = cellNx[idx];
       const nmy = cellNy[idx];
@@ -717,20 +806,14 @@ function buildSolidHeightMesh(heights, M, cellDiff = null, bottomZ = null, compa
       smoothCornerNormal(cn01, ix,     iy + 1, z, nmx, nmy, nmz, heights, cellNx, cellNy, cellNz);
 
       const st = cellDiff ? cellDiff[idx] : 0;
-      const [tr, tg, tb] = hmDelta
-        ? heatmapColor(hmDelta[idx], false)
-        : st === 1
-          ? UNCUT_TOP
-          : st === 2
-            ? OVERCUT_TOP
-            : topColor(z, nmz);
+      fillTopColor(z, nmz, st, idx);
       // Cell top quad (+Z winding) with edge-aware smooth vertex normals
       pushSmoothQuad(
         x0, y0, z, cn00[0], cn00[1], cn00[2],
         x1, y0, z, cn10[0], cn10[1], cn10[2],
         x1, y1, z, cn11[0], cn11[1], cn11[2],
         x0, y1, z, cn01[0], cn01[1], cn01[2],
-        tr, tg, tb
+        rgb[0], rgb[1], rgb[2]
       );
 
       // Sculpted underside quad (-Z winding, carrying Op 1 machined pockets/bosses/holes/chamfers)
@@ -742,115 +825,121 @@ function buildSolidHeightMesh(heights, M, cellDiff = null, bottomZ = null, compa
         smoothCornerNormal(cn11, ix + 1, iy + 1, zb, bnmx, bnmy, bnmz, bottomZ, botNx, botNy, botNz);
         smoothCornerNormal(cn10, ix + 1, iy,     zb, bnmx, bnmy, bnmz, bottomZ, botNx, botNy, botNz);
         smoothCornerNormal(cn00, ix,     iy,     zb, bnmx, bnmy, bnmz, bottomZ, botNx, botNy, botNz);
-        const [br, bg, bb] = bottomColor(zb, bnmz);
+        fillBottomColor(zb, bnmz);
         pushSmoothQuad(
           x0, y1, zb, cn01[0], cn01[1], cn01[2],
           x1, y1, zb, cn11[0], cn11[1], cn11[2],
           x1, y0, zb, cn10[0], cn10[1], cn10[2],
           x0, y0, zb, cn00[0], cn00[1], cn00[2],
-          br, bg, bb
+          rgb[0], rgb[1], rgb[2]
         );
       }
 
       // West (-X) outer billet skirt OR through-cut wall
       if (!solidL) {
-        const [wr, wg, wb] = diffWallColor(
-          idx,
-          st,
-          ix === 0 ? [skirtR, skirtG, skirtB] : wallColor((zb + z) * 0.5)
-        );
-        pushQuad(x0, y1, zb, x0, y0, zb, x0, y0, z, x0, y1, z, -1, 0, 0, wr, wg, wb);
+        fillWallColor(idx, st, ix === 0, (zb + z) * 0.5);
+        pushQuad(x0, y1, zb, x0, y0, zb, x0, y0, z, x0, y1, z, -1, 0, 0, rgb[0], rgb[1], rgb[2]);
       }
 
       // East (+X) outer billet skirt, through-cut wall, OR interior top/bottom step walls
       if (!solidR) {
-        const [wr, wg, wb] = diffWallColor(
-          idx,
-          st,
-          ix + 1 === nx ? [skirtR, skirtG, skirtB] : wallColor((zb + z) * 0.5)
-        );
-        pushQuad(x1, y0, zb, x1, y1, zb, x1, y1, z, x1, y0, z, 1, 0, 0, wr, wg, wb);
+        fillWallColor(idx, st, ix + 1 === nx, (zb + z) * 0.5);
+        pushQuad(x1, y0, zb, x1, y1, zb, x1, y1, z, x1, y0, z, 1, 0, 0, rgb[0], rgb[1], rgb[2]);
       } else {
         const zN = heights[idx + 1];
-        const zbN = botAt(idx + 1);
+        const zbN = hasBottom ? bottomZ[idx + 1] : zMin;
         const stN = cellDiff ? cellDiff[idx + 1] : 0;
-        const hiALo = Math.max(zb, zN);
+        const hiALo = zb > zN ? zb : zN;
         if (z - hiALo > wallThresh) {
-          const [wr, wg, wb] = diffWallColor(idx, st, wallColor((hiALo + z) * 0.5));
-          pushQuad(x1, y0, hiALo, x1, y1, hiALo, x1, y1, z, x1, y0, z, 1, 0, 0, wr, wg, wb);
+          fillWallColor(idx, st, false, (hiALo + z) * 0.5);
+          pushQuad(x1, y0, hiALo, x1, y1, hiALo, x1, y1, z, x1, y0, z, 1, 0, 0, rgb[0], rgb[1], rgb[2]);
         }
-        const loAHi = Math.min(z, zbN);
+        const loAHi = z < zbN ? z : zbN;
         if (loAHi - zb > wallThresh) {
-          const [wr, wg, wb] = diffWallColor(idx, st, wallColor((zb + loAHi) * 0.5));
-          pushQuad(x1, y0, zb, x1, y1, zb, x1, y1, loAHi, x1, y0, loAHi, 1, 0, 0, wr, wg, wb);
+          fillWallColor(idx, st, false, (zb + loAHi) * 0.5);
+          pushQuad(x1, y0, zb, x1, y1, zb, x1, y1, loAHi, x1, y0, loAHi, 1, 0, 0, rgb[0], rgb[1], rgb[2]);
         }
-        const hiBLo = Math.max(zbN, z);
+        const hiBLo = zbN > z ? zbN : z;
         if (zN - hiBLo > wallThresh) {
-          const [wr, wg, wb] = diffWallColor(idx + 1, stN, wallColor((hiBLo + zN) * 0.5));
-          pushQuad(x1, y1, hiBLo, x1, y0, hiBLo, x1, y0, zN, x1, y1, zN, -1, 0, 0, wr, wg, wb);
+          fillWallColor(idx + 1, stN, false, (hiBLo + zN) * 0.5);
+          pushQuad(x1, y1, hiBLo, x1, y0, hiBLo, x1, y0, zN, x1, y1, zN, -1, 0, 0, rgb[0], rgb[1], rgb[2]);
         }
-        const loBHi = Math.min(zN, zb);
+        const loBHi = zN < zb ? zN : zb;
         if (loBHi - zbN > wallThresh) {
-          const [wr, wg, wb] = diffWallColor(idx + 1, stN, wallColor((zbN + loBHi) * 0.5));
-          pushQuad(x1, y1, zbN, x1, y0, zbN, x1, y0, loBHi, x1, y1, loBHi, -1, 0, 0, wr, wg, wb);
+          fillWallColor(idx + 1, stN, false, (zbN + loBHi) * 0.5);
+          pushQuad(x1, y1, zbN, x1, y0, zbN, x1, y0, loBHi, x1, y1, loBHi, -1, 0, 0, rgb[0], rgb[1], rgb[2]);
         }
       }
 
       // South (-Y) outer billet skirt OR through-cut wall
       if (!solidD) {
-        const [wr, wg, wb] = diffWallColor(
-          idx,
-          st,
-          iy === 0 ? [skirtR, skirtG, skirtB] : wallColor((zb + z) * 0.5)
-        );
-        pushQuad(x0, y0, zb, x1, y0, zb, x1, y0, z, x0, y0, z, 0, -1, 0, wr, wg, wb);
+        fillWallColor(idx, st, iy === 0, (zb + z) * 0.5);
+        pushQuad(x0, y0, zb, x1, y0, zb, x1, y0, z, x0, y0, z, 0, -1, 0, rgb[0], rgb[1], rgb[2]);
       }
 
       // North (+Y) outer billet skirt, through-cut wall, OR interior top/bottom step walls
       if (!solidU) {
-        const [wr, wg, wb] = diffWallColor(
-          idx,
-          st,
-          iy + 1 === ny ? [skirtR, skirtG, skirtB] : wallColor((zb + z) * 0.5)
-        );
-        pushQuad(x1, y1, zb, x0, y1, zb, x0, y1, z, x1, y1, z, 0, 1, 0, wr, wg, wb);
+        fillWallColor(idx, st, iy + 1 === ny, (zb + z) * 0.5);
+        pushQuad(x1, y1, zb, x0, y1, zb, x0, y1, z, x1, y1, z, 0, 1, 0, rgb[0], rgb[1], rgb[2]);
       } else {
         const zN = heights[idx + nx];
-        const zbN = botAt(idx + nx);
+        const zbN = hasBottom ? bottomZ[idx + nx] : zMin;
         const stN = cellDiff ? cellDiff[idx + nx] : 0;
-        const hiALo = Math.max(zb, zN);
+        const hiALo = zb > zN ? zb : zN;
         if (z - hiALo > wallThresh) {
-          const [wr, wg, wb] = diffWallColor(idx, st, wallColor((hiALo + z) * 0.5));
-          pushQuad(x1, y1, hiALo, x0, y1, hiALo, x0, y1, z, x1, y1, z, 0, 1, 0, wr, wg, wb);
+          fillWallColor(idx, st, false, (hiALo + z) * 0.5);
+          pushQuad(x1, y1, hiALo, x0, y1, hiALo, x0, y1, z, x1, y1, z, 0, 1, 0, rgb[0], rgb[1], rgb[2]);
         }
-        const loAHi = Math.min(z, zbN);
+        const loAHi = z < zbN ? z : zbN;
         if (loAHi - zb > wallThresh) {
-          const [wr, wg, wb] = diffWallColor(idx, st, wallColor((zb + loAHi) * 0.5));
-          pushQuad(x1, y1, zb, x0, y1, zb, x0, y1, loAHi, x1, y1, loAHi, 0, 1, 0, wr, wg, wb);
+          fillWallColor(idx, st, false, (zb + loAHi) * 0.5);
+          pushQuad(x1, y1, zb, x0, y1, zb, x0, y1, loAHi, x1, y1, loAHi, 0, 1, 0, rgb[0], rgb[1], rgb[2]);
         }
-        const hiBLo = Math.max(zbN, z);
+        const hiBLo = zbN > z ? zbN : z;
         if (zN - hiBLo > wallThresh) {
-          const [wr, wg, wb] = diffWallColor(idx + nx, stN, wallColor((hiBLo + zN) * 0.5));
-          pushQuad(x0, y1, hiBLo, x1, y1, hiBLo, x1, y1, zN, x0, y1, zN, 0, -1, 0, wr, wg, wb);
+          fillWallColor(idx + nx, stN, false, (hiBLo + zN) * 0.5);
+          pushQuad(x0, y1, hiBLo, x1, y1, hiBLo, x1, y1, zN, x0, y1, zN, 0, -1, 0, rgb[0], rgb[1], rgb[2]);
         }
-        const loBHi = Math.min(zN, zb);
+        const loBHi = zN < zb ? zN : zb;
         if (loBHi - zbN > wallThresh) {
-          const [wr, wg, wb] = diffWallColor(idx + nx, stN, wallColor((zbN + loBHi) * 0.5));
-          pushQuad(x0, y1, zbN, x1, y1, zbN, x1, y1, loBHi, x0, y1, loBHi, 0, -1, 0, wr, wg, wb);
+          fillWallColor(idx + nx, stN, false, (zbN + loBHi) * 0.5);
+          pushQuad(x0, y1, zbN, x1, y1, zbN, x1, y1, loBHi, x0, y1, loBHi, 0, -1, 0, rgb[0], rgb[1], rgb[2]);
         }
       }
     }
 
     if (!hasBottom && botRunStart >= 0) {
       const rx0 = xMin + botRunStart * dx;
-      const rx1 = xMax;
+      const rx1 = xMin + xEnd * dx;
       pushQuad(rx0, y1, zMin, rx1, y1, zMin, rx1, y0, zMin, rx0, y0, zMin, 0, 0, -1, 0.25, 0.30, 0.36);
     }
   }
 
   return {
-    data: ptr === buf.length ? buf : buf.subarray(0, ptr),
+    data: buf.subarray(0, ptr),
     vertexCount: ptr / 9,
+  };
+}
+
+/**
+ * Full-grid convenience wrapper over `buildSolidHeightTileMesh` returning an owned Float32Array.
+ */
+export function buildSolidHeightMesh(heights, M, cellDiff = null, bottomZ = null, compareHeatmap = null) {
+  const built = buildSolidHeightTileMesh(
+    heights,
+    M,
+    0,
+    0,
+    M.nx,
+    M.ny,
+    null,
+    cellDiff,
+    bottomZ,
+    compareHeatmap
+  );
+  return {
+    data: built.data.slice(),
+    vertexCount: built.vertexCount,
   };
 }
 
@@ -2958,8 +3047,44 @@ export class ClearNCVisualizer {
     this._decodedMillCache = new WeakMap();
     this._decodedMill5Cache = new WeakMap();
     this._decodedMill5CadCache = new WeakMap();
+    this._millObjIds = new WeakMap();
+    this._nextMillObjId = 1;
     this._carveCacheKey = '';
     this._carveCacheData = null;
+
+    // Incremental forward delta-carving state for 3-axis milling
+    this._carveWorkBuf = null;
+    this._carveSetupKey = '';
+    this._carveMillRef = null;
+    this._carveSegIdx = -1;
+    this._carveAtFinal = false;
+    this._lastCarveReqKey = '';
+    this._partialCarveBuf = null;
+    this._partialCarveDirty = null;
+    this._partialCarveSynced = false;
+    this._partialCarveSegIdx = -1;
+    this._partialCarveFrac = 0;
+    this._pendingTileDirty = { ix0: 0, iy0: 0, ix1: -1, iy1: -1, changed: false, full: true };
+
+    // 8×8 dirty-tile chunked WebGL heightfield state + adaptive frame pacing
+    this._glTileVbos = [];
+    this._glTileGrid = { tilesX: 0, tilesY: 0, nx: 0, ny: 0 };
+    this._glTileBaseKey = '';
+    this._glUseTiles = false;
+    this._tileScratch = null;
+    this._tileStats = {
+      totalRebuilds: 0,
+      incrementalRebuilds: 0,
+      totalDirtyTiles: 0,
+      incrementalDirtyTiles: 0,
+      lastFrameDirtyTiles: 0,
+      lastFrameRebuildMs: 0,
+      totalIncrementalMs: 0,
+    };
+    this._emaFrameMs = 16.67;
+    this._lastRenderPerfMs = 0;
+    this._carveFrameSkipCounter = 0;
+    this._lastRenderedHeights = null;
 
     // WebGL state
     this.gl = null;
@@ -2992,7 +3117,6 @@ export class ClearNCVisualizer {
     this._glToolVertexCount = 0;
     this._glToolEdgeCount = 0;
     this._glToolKey = '';
-    this._partialCarveBuf = null;
     this._glContextListenersBound = false;
     this._activeMillEngine = null;
 
@@ -3473,6 +3597,12 @@ export class ClearNCVisualizer {
         this.gl = null;
         this._glProg = null;
         this._glLineProg = null;
+        this._glTileVbos = [];
+        this._glTileGrid = { tilesX: 0, tilesY: 0, nx: 0, ny: 0 };
+        this._glTileBaseKey = '';
+        this._glUseTiles = false;
+        this._pendingTileDirty.full = true;
+        this._pendingTileDirty.changed = true;
         this._glMeshKey = '';
         this._glFixtureKey = '';
         this._glBaseKey = '';
@@ -3484,6 +3614,10 @@ export class ClearNCVisualizer {
       });
       this.glCanvas.addEventListener('webglcontextrestored', () => {
         this._initWebGL();
+        this._glTileBaseKey = '';
+        this._glUseTiles = false;
+        this._pendingTileDirty.full = true;
+        this._pendingTileDirty.changed = true;
         this._glMeshKey = '';
         this._glFixtureKey = '';
         this._glBaseKey = '';
@@ -3584,6 +3718,102 @@ export class ClearNCVisualizer {
     } catch (_e) {
       this.gl = null;
     }
+  }
+
+  _disposeGlTileVbos() {
+    const gl = this.gl;
+    if (gl && !(typeof gl.isContextLost === 'function' && gl.isContextLost())) {
+      for (let i = 0; i < this._glTileVbos.length; i++) {
+        if (this._glTileVbos[i]?.vbo) {
+          try {
+            gl.deleteBuffer(this._glTileVbos[i].vbo);
+          } catch (_e) { /* ignore */ }
+        }
+      }
+    }
+    this._glTileVbos = [];
+    this._glTileGrid = { tilesX: 0, tilesY: 0, nx: 0, ny: 0 };
+    this._glTileBaseKey = '';
+    this._glUseTiles = false;
+  }
+
+  _resetMillCarveState() {
+    this._carveCacheKey = '';
+    this._carveCacheData = null;
+    this._carveSetupKey = '';
+    this._carveMillRef = null;
+    this._carveSegIdx = -1;
+    this._carveAtFinal = false;
+    this._lastCarveReqKey = '';
+    this._partialCarveDirty = null;
+    this._partialCarveSynced = false;
+    this._partialCarveSegIdx = -1;
+    this._partialCarveFrac = 0;
+    this._lastRenderedHeights = null;
+    this._glTileBaseKey = '';
+    this._pendingTileDirty.ix0 = 0;
+    this._pendingTileDirty.iy0 = 0;
+    this._pendingTileDirty.ix1 = -1;
+    this._pendingTileDirty.iy1 = -1;
+    this._pendingTileDirty.changed = true;
+    this._pendingTileDirty.full = true;
+  }
+
+  _getMillObjId(M) {
+    if (!M || typeof M !== 'object') return 0;
+    let id = this._millObjIds.get(M);
+    if (!id) {
+      id = this._nextMillObjId++;
+      this._millObjIds.set(M, id);
+    }
+    return id;
+  }
+
+  destroy() {
+    if (this._rafId) {
+      cancelAnimationFrame(this._rafId);
+      this._rafId = null;
+    }
+    if (this._resizeObserver) {
+      try {
+        this._resizeObserver.disconnect();
+      } catch (_e) { /* ignore */ }
+      this._resizeObserver = null;
+    }
+    this._disposeGlTileVbos();
+    const gl = this.gl;
+    if (gl && !(typeof gl.isContextLost === 'function' && gl.isContextLost())) {
+      const bufs = [
+        this._glVbo,
+        this._glEdgeVbo,
+        this._glFixtureVbo,
+        this._glFixtureEdgeVbo,
+        this._glBaseVbo,
+        this._glBaseEdgeVbo,
+        this._glOverlayVbo,
+        this._glOverlayEdgeVbo,
+        this._glToolVbo,
+        this._glToolEdgeVbo,
+      ];
+      for (const b of bufs) {
+        if (b) {
+          try {
+            gl.deleteBuffer(b);
+          } catch (_e) { /* ignore */ }
+        }
+      }
+    }
+    this._glVbo = null;
+    this._glEdgeVbo = null;
+    this._glFixtureVbo = null;
+    this._glFixtureEdgeVbo = null;
+    this._glBaseVbo = null;
+    this._glBaseEdgeVbo = null;
+    this._glOverlayVbo = null;
+    this._glOverlayEdgeVbo = null;
+    this._glToolVbo = null;
+    this._glToolEdgeVbo = null;
+    this._resetMillCarveState();
   }
 
   _bindEvents() {
@@ -5712,6 +5942,7 @@ export class ClearNCVisualizer {
     sim,
     {
       preservePosition = false,
+      preserveResolution = false,
       gouges = null,
       diagnostics = null,
       gcodeSimulation = null,
@@ -5767,8 +5998,7 @@ export class ClearNCVisualizer {
     }
     this._hideDiagTooltip();
     this._syncDiagnosticToggle();
-    this._carveCacheKey = '';
-    this._carveCacheData = null;
+    this._resetMillCarveState();
     this._glMeshKey = '';
     this._glFixtureKey = '';
     this._glBaseKey = '';
@@ -5783,6 +6013,7 @@ export class ClearNCVisualizer {
 
     if (!this.simulation || !Array.isArray(this.simulation.setups) || this.simulation.setups.length === 0) {
       this.pause();
+      this._disposeGlTileVbos();
       this.setupIdx = 0;
       this.playPos = 0;
       this._updateChrome();
@@ -5801,7 +6032,7 @@ export class ClearNCVisualizer {
     const setup = this._activeSetup();
     const total = setup?.segments?.length || 0;
     const activeRes = setup?.mill5?.resolution || setup?.mill?.resolution || setup?.lathe?.resolution;
-    if (activeRes) this.setResolution(activeRes);
+    if (activeRes && !preserveResolution) this.setResolution(activeRes);
 
     const colls = this.simulation.collisions || [];
     if (colls.length > 0 && !preservePosition) {
@@ -5947,8 +6178,7 @@ export class ClearNCVisualizer {
     const nextTotal = this._activeSetup()?.segments?.length || 0;
     this.playPos = wasAtEnd ? nextTotal : clamp(progress * nextTotal, 0, nextTotal);
 
-    this._carveCacheKey = '';
-    this._carveCacheData = null;
+    this._resetMillCarveState();
     this._glMeshKey = '';
     this._glFixtureKey = '';
     this._glBaseKey = '';
@@ -6033,7 +6263,7 @@ export class ClearNCVisualizer {
     const idx = this.simulation.setups.findIndex((s) => s.setup_index === setupNumber);
     if (idx === -1) return;
     this.setupIdx = idx;
-    this._carveCacheKey = '';
+    this._resetMillCarveState();
     this._glMeshKey = '';
     this._glFixtureKey = '';
     this._confirmedCheckpoints.clear();
@@ -6692,7 +6922,8 @@ export class ClearNCVisualizer {
 
   _startPulseLoop() {
     const tick = (ts) => {
-      const dt = this._lastTs ? Math.min(0.1, (ts - this._lastTs) / 1000) : 0.016;
+      const rawFrameMs = this._lastTs ? Math.min(100, Math.max(0, ts - this._lastTs)) : 16.67;
+      const dt = this._lastTs ? Math.min(0.1, rawFrameMs / 1000) : 0.016;
       this._lastTs = ts;
       this._pulsePhase = (this._pulsePhase + dt * 4.5) % (Math.PI * 2);
 
@@ -6838,7 +7069,15 @@ export class ClearNCVisualizer {
         needsDraw = true;
       }
 
-      if (needsDraw) this.render();
+      if (needsDraw) {
+        const r0 = performance.now();
+        this.render();
+        const renderMs = performance.now() - r0;
+        this._lastRenderPerfMs = renderMs;
+        // Exponential moving average (EMA) frame time for adaptive high-speed carve pacing
+        const sampleMs = this.playing ? Math.max(rawFrameMs, renderMs) : renderMs;
+        this._emaFrameMs = this._emaFrameMs * 0.85 + sampleMs * 0.15;
+      }
       this._rafId = requestAnimationFrame(tick);
     };
     this._rafId = requestAnimationFrame(tick);
@@ -9529,7 +9768,48 @@ export class ClearNCVisualizer {
     return cached;
   }
 
-  _carveMillSegmentIntoHeights(heights, M, decoded, setup, s, tEnd = 1) {
+  _unionDirtyRect(dst, src) {
+    if (!dst || !src || (!src.changed && !src.full)) return;
+    if (src.full) {
+      dst.full = true;
+      dst.changed = true;
+      return;
+    }
+    if (!dst.changed) {
+      dst.ix0 = src.ix0;
+      dst.iy0 = src.iy0;
+      dst.ix1 = src.ix1;
+      dst.iy1 = src.iy1;
+      dst.changed = true;
+      return;
+    }
+    if (src.ix0 < dst.ix0) dst.ix0 = src.ix0;
+    if (src.iy0 < dst.iy0) dst.iy0 = src.iy0;
+    if (src.ix1 > dst.ix1) dst.ix1 = src.ix1;
+    if (src.iy1 > dst.iy1) dst.iy1 = src.iy1;
+  }
+
+  _copyHeightRectDiff(dst, src, nx, ix0, iy0, ix1, iy1, dirtyOut) {
+    for (let iy = iy0; iy <= iy1; iy++) {
+      const row = iy * nx;
+      for (let ix = ix0; ix <= ix1; ix++) {
+        const idx = row + ix;
+        const v = src[idx];
+        if (dst[idx] !== v) {
+          dst[idx] = v;
+          if (dirtyOut) {
+            if (ix < dirtyOut.ix0) dirtyOut.ix0 = ix;
+            if (ix > dirtyOut.ix1) dirtyOut.ix1 = ix;
+            if (iy < dirtyOut.iy0) dirtyOut.iy0 = iy;
+            if (iy > dirtyOut.iy1) dirtyOut.iy1 = iy;
+            dirtyOut.changed = true;
+          }
+        }
+      }
+    }
+  }
+
+  _carveMillSegmentIntoHeights(heights, M, decoded, setup, s, tEnd = 1, dirtyOut = null) {
     if (!s || s.kind === 'rapid' || s.kind === 'pause' || s.kind === 'tailstock_engage' || s.kind === 'tailstock_retract' || s.op_kind === 'thread' || s.kind === 'thread') return;
     if (tEnd <= 1e-4) return;
     const [xMin, yMin, zMin] = M.stock_min;
@@ -9553,8 +9833,9 @@ export class ClearNCVisualizer {
     const endPt = tEnd >= 0.999 ? s.to : evalMillSegmentPoint(s, tEnd);
     const [sx1, sy1, sz1] = endPt;
 
-    const applyCarveAtCell = (idx, zAt) => {
-      if (zAt < heights[idx]) heights[idx] = zAt;
+    const applyCarveAtCell = (idx, ix, iy, zAt) => {
+      const prev = heights[idx];
+      if (zAt < prev) heights[idx] = zAt;
       // Op 2 dual-surface carryover breakthrough: once top carving meets carried-over underside, drop cell to void!
       if (bot && heights[idx] <= bot[idx] + 0.04) {
         heights[idx] = zMin;
@@ -9562,6 +9843,13 @@ export class ClearNCVisualizer {
       // Op 2 flipped carryover breakthrough: once Op 2 carving crosses Op 1 cavity ceiling, drop cell to void!
       if (bt && bt[idx] > zMin + 0.01 && heights[idx] <= bt[idx] + 0.05) {
         heights[idx] = zMin;
+      }
+      if (dirtyOut && heights[idx] !== prev) {
+        if (ix < dirtyOut.ix0) dirtyOut.ix0 = ix;
+        if (ix > dirtyOut.ix1) dirtyOut.ix1 = ix;
+        if (iy < dirtyOut.iy0) dirtyOut.iy0 = iy;
+        if (iy > dirtyOut.iy1) dirtyOut.iy1 = iy;
+        dirtyOut.changed = true;
       }
     };
 
@@ -9598,7 +9886,7 @@ export class ClearNCVisualizer {
             } else if (tType === 'ball_end_mill') {
               zOff = r - Math.sqrt(Math.max(0, r2 - dEff * dEff));
             }
-            applyCarveAtCell(rowOff + ix, baseZ + zOff);
+            applyCarveAtCell(rowOff + ix, ix, iy, baseZ + zOff);
           }
         }
       }
@@ -9616,7 +9904,7 @@ export class ClearNCVisualizer {
           const ix = Math.floor((px - xMin) / dx);
           const iy = Math.floor((py - yMin) / dy);
           if (ix >= 0 && ix < nx && iy >= 0 && iy < ny) {
-            applyCarveAtCell(iy * nx + ix, pz);
+            applyCarveAtCell(iy * nx + ix, ix, iy, pz);
           }
         }
       }
@@ -9641,48 +9929,353 @@ export class ClearNCVisualizer {
     const M = setup.mill;
     const decoded = this._getDecodedMillGrids(M);
     const segs = setup.segments || [];
-    if (segCount >= segs.length) return decoded.final;
+    const nx = M.nx;
+    const ny = M.ny;
+    const cellCount = nx * ny;
+    const setupKey = `mill:${this.simSource}:${this.setupIdx}:${nx}x${ny}`;
+    const sameSetup = this._carveMillRef === M && this._carveSetupKey === setupKey;
 
-    let baseHeights = null;
-    if (segCount <= 0) {
-      baseHeights = decoded.initial;
-    } else {
-      const cacheKey = `mill:${this.simSource}:${this.setupIdx}:${M.nx}x${M.ny}:${segCount}`;
-      if (this._carveCacheKey === cacheKey && this._carveCacheData) {
-        baseHeights = this._carveCacheData;
-      } else {
-        let baseIdx = 0;
-        const heights = new Float32Array(decoded.initial);
-        for (const snap of decoded.snapshots) {
-          if (snap.after_segment <= segCount && snap.after_segment > baseIdx && snap.heights) {
-            baseIdx = snap.after_segment;
-            heights.set(snap.heights);
-          }
-        }
-        // Progressively sweep cutting segments from baseIdx up to segCount with tool-tip profile
-        for (let i = baseIdx; i < Math.min(segCount, segs.length); i++) {
-          this._carveMillSegmentIntoHeights(heights, M, decoded, setup, segs[i], 1);
-        }
-        this._carveCacheKey = cacheKey;
-        this._carveCacheData = heights;
-        baseHeights = heights;
+    if (segCount >= segs.length) {
+      if (!sameSetup || !this._carveAtFinal) {
+        this._carveMillRef = M;
+        this._carveSetupKey = setupKey;
+        this._carveSegIdx = segs.length;
+        this._carveAtFinal = true;
+        this._lastCarveReqKey = '';
+        this._partialCarveDirty = null;
+        this._partialCarveSynced = false;
+        this._pendingTileDirty.full = true;
+        this._pendingTileDirty.changed = true;
       }
+      return decoded.final;
     }
 
-    // Immediate sub-segment carving for the active cutting move so chip removal tracks the tool tip live!
-    if (frac > 0.02 && segCount >= 0 && segCount < segs.length) {
-      const curSeg = segs[segCount];
-      if (curSeg && curSeg.kind !== 'rapid' && curSeg.kind !== 'pause' && curSeg.kind !== 'tailstock_engage' && curSeg.kind !== 'tailstock_retract' && curSeg.op_kind !== 'thread' && curSeg.kind !== 'thread') {
-        if (!this._partialCarveBuf || this._partialCarveBuf.length !== baseHeights.length) {
-          this._partialCarveBuf = new Float32Array(baseHeights.length);
-        }
-        this._partialCarveBuf.set(baseHeights);
-        this._carveMillSegmentIntoHeights(this._partialCarveBuf, M, decoded, setup, curSeg, clamp(frac, 0, 1));
+    const clampedSeg = Math.max(0, Math.min(segCount, segs.length));
+    const curSeg = clampedSeg < segs.length ? segs[clampedSeg] : null;
+    const clampedFrac = frac > 0.02 ? clamp(frac, 0, 1) : 0;
+    const wantsPartial = Boolean(
+      clampedFrac > 0.02 &&
+      curSeg &&
+      curSeg.kind !== 'rapid' &&
+      curSeg.kind !== 'pause' &&
+      curSeg.kind !== 'tailstock_engage' &&
+      curSeg.kind !== 'tailstock_retract' &&
+      curSeg.op_kind !== 'thread' &&
+      curSeg.kind !== 'thread'
+    );
+    const reqKey = `${setupKey}:${clampedSeg}:${wantsPartial ? clampedFrac.toFixed(3) : '0'}`;
+
+    // O(1) cache hit when frame/camera re-renders the exact same segment & fractional bucket
+    if (sameSetup && !this._carveAtFinal && this._lastCarveReqKey === reqKey) {
+      if (wantsPartial && this._partialCarveBuf && this._partialCarveBuf.length === cellCount) {
         return this._partialCarveBuf;
       }
+      if (!wantsPartial && this._carveWorkBuf && this._carveWorkBuf.length === cellCount) {
+        return this._carveWorkBuf;
+      }
     }
 
-    return baseHeights;
+    if (!this._carveWorkBuf || this._carveWorkBuf.length !== cellCount) {
+      this._carveWorkBuf = new Float32Array(cellCount);
+      this._carveSegIdx = -1;
+      this._partialCarveSynced = false;
+      this._partialCarveDirty = null;
+    }
+
+    const baseDirty = { ix0: nx, iy0: ny, ix1: -1, iy1: -1, changed: false, full: false };
+
+    if (!sameSetup || this._carveAtFinal || this._carveSegIdx < 0 || clampedSeg < this._carveSegIdx) {
+      // Setup/data switch, leaving final state, or backward seek: reset from nearest snapshot <= clampedSeg
+      let baseIdx = 0;
+      let bestSnapHeights = null;
+      for (const snap of decoded.snapshots) {
+        if (snap.after_segment <= clampedSeg && snap.after_segment > baseIdx && snap.heights) {
+          baseIdx = snap.after_segment;
+          bestSnapHeights = snap.heights;
+        }
+      }
+      this._carveWorkBuf.set(bestSnapHeights || decoded.initial);
+      for (let i = baseIdx; i < clampedSeg; i++) {
+        this._carveMillSegmentIntoHeights(this._carveWorkBuf, M, decoded, setup, segs[i], 1);
+      }
+      this._carveMillRef = M;
+      this._carveSetupKey = setupKey;
+      this._carveSegIdx = clampedSeg;
+      this._carveAtFinal = false;
+      this._partialCarveSynced = false;
+      this._partialCarveDirty = null;
+      baseDirty.full = true;
+      baseDirty.changed = true;
+      baseDirty.ix0 = 0;
+      baseDirty.iy0 = 0;
+      baseDirty.ix1 = nx - 1;
+      baseDirty.iy1 = ny - 1;
+    } else if (clampedSeg > this._carveSegIdx) {
+      // Incremental forward delta carving: carve ONLY newly completed segments [_carveSegIdx .. clampedSeg)
+      // in-place and compute the exact dirty cell bounding box.
+      // (Only jump to an intermediate snapshot on large forward scrubs > 64 segments.)
+      let jumpedSnap = false;
+      if (clampedSeg - this._carveSegIdx > 64 && decoded.snapshots.length > 0) {
+        let bestIdx = this._carveSegIdx;
+        let bestSnapHeights = null;
+        for (const snap of decoded.snapshots) {
+          if (snap.after_segment <= clampedSeg && snap.after_segment > bestIdx && snap.heights) {
+            bestIdx = snap.after_segment;
+            bestSnapHeights = snap.heights;
+          }
+        }
+        if (bestSnapHeights) {
+          this._carveWorkBuf.set(bestSnapHeights);
+          for (let i = bestIdx; i < clampedSeg; i++) {
+            this._carveMillSegmentIntoHeights(this._carveWorkBuf, M, decoded, setup, segs[i], 1);
+          }
+          this._carveSegIdx = clampedSeg;
+          this._partialCarveSynced = false;
+          this._partialCarveDirty = null;
+          baseDirty.full = true;
+          baseDirty.changed = true;
+          baseDirty.ix0 = 0;
+          baseDirty.iy0 = 0;
+          baseDirty.ix1 = nx - 1;
+          baseDirty.iy1 = ny - 1;
+          jumpedSnap = true;
+        }
+      }
+      if (!jumpedSnap) {
+        for (let i = this._carveSegIdx; i < clampedSeg; i++) {
+          this._carveMillSegmentIntoHeights(this._carveWorkBuf, M, decoded, setup, segs[i], 1, baseDirty);
+        }
+        this._carveSegIdx = clampedSeg;
+      }
+    }
+
+    // Maintain _partialCarveBuf synced with _carveWorkBuf using ONLY sparse diff-tracked rect copies
+    // so tiles already displaying previously carved sub-segment cells are NOT falsely dirtied!
+    const canExtendSamePartial = Boolean(
+      wantsPartial &&
+      this._partialCarveSynced &&
+      !baseDirty.full &&
+      !baseDirty.changed &&
+      this._partialCarveSegIdx === clampedSeg &&
+      clampedFrac >= this._partialCarveFrac &&
+      this._partialCarveBuf &&
+      this._partialCarveBuf.length === cellCount
+    );
+
+    if (canExtendSamePartial) {
+      // Forward fractional advance on the SAME segment: carve directly onto _partialCarveBuf
+      // so ONLY the newly-cut tip cells mark dirty!
+      const pDirty = { ix0: nx, iy0: ny, ix1: -1, iy1: -1, changed: false, full: false };
+      this._carveMillSegmentIntoHeights(
+        this._partialCarveBuf,
+        M,
+        decoded,
+        setup,
+        curSeg,
+        clampedFrac,
+        pDirty
+      );
+      if (pDirty.changed) {
+        if (!this._partialCarveDirty) {
+          this._partialCarveDirty = {
+            ix0: pDirty.ix0,
+            iy0: pDirty.iy0,
+            ix1: pDirty.ix1,
+            iy1: pDirty.iy1,
+            changed: true,
+            full: false,
+          };
+        } else {
+          this._unionDirtyRect(this._partialCarveDirty, pDirty);
+        }
+        this._unionDirtyRect(this._pendingTileDirty, pDirty);
+      }
+      this._partialCarveFrac = clampedFrac;
+      this._lastCarveReqKey = reqKey;
+      return this._partialCarveBuf;
+    }
+
+    if (this._partialCarveSynced) {
+      if (!this._partialCarveBuf || this._partialCarveBuf.length !== cellCount || baseDirty.full) {
+        this._partialCarveSynced = false;
+        this._partialCarveDirty = null;
+        this._partialCarveSegIdx = -1;
+        this._partialCarveFrac = 0;
+        this._unionDirtyRect(this._pendingTileDirty, baseDirty);
+      } else {
+        const syncDirty = { ix0: nx, iy0: ny, ix1: -1, iy1: -1, changed: false, full: false };
+        if (baseDirty.changed) {
+          this._copyHeightRectDiff(
+            this._partialCarveBuf,
+            this._carveWorkBuf,
+            nx,
+            baseDirty.ix0,
+            baseDirty.iy0,
+            baseDirty.ix1,
+            baseDirty.iy1,
+            syncDirty
+          );
+        }
+        if (this._partialCarveDirty) {
+          const prevP = this._partialCarveDirty;
+          this._copyHeightRectDiff(
+            this._partialCarveBuf,
+            this._carveWorkBuf,
+            nx,
+            prevP.ix0,
+            prevP.iy0,
+            prevP.ix1,
+            prevP.iy1,
+            syncDirty
+          );
+          this._partialCarveDirty = null;
+        }
+        this._partialCarveSegIdx = -1;
+        this._partialCarveFrac = 0;
+        this._unionDirtyRect(this._pendingTileDirty, syncDirty);
+      }
+    } else {
+      this._unionDirtyRect(this._pendingTileDirty, baseDirty);
+    }
+
+    this._lastCarveReqKey = reqKey;
+
+    if (wantsPartial) {
+      if (!this._partialCarveBuf || this._partialCarveBuf.length !== cellCount) {
+        this._partialCarveBuf = new Float32Array(cellCount);
+        this._partialCarveSynced = false;
+      }
+      if (!this._partialCarveSynced) {
+        this._partialCarveBuf.set(this._carveWorkBuf);
+        this._partialCarveSynced = true;
+      }
+      const pDirty = { ix0: nx, iy0: ny, ix1: -1, iy1: -1, changed: false, full: false };
+      this._carveMillSegmentIntoHeights(
+        this._partialCarveBuf,
+        M,
+        decoded,
+        setup,
+        curSeg,
+        clampedFrac,
+        pDirty
+      );
+      if (pDirty.changed) {
+        this._partialCarveDirty = pDirty;
+        this._partialCarveSegIdx = clampedSeg;
+        this._partialCarveFrac = clampedFrac;
+        this._unionDirtyRect(this._pendingTileDirty, pDirty);
+      }
+      return this._partialCarveBuf;
+    }
+
+    return this._carveWorkBuf;
+  }
+
+  _ensureGlTilePool(gl, nx, ny) {
+    const tilesX = Math.min(8, Math.max(1, nx));
+    const tilesY = Math.min(8, Math.max(1, ny));
+    const needed = tilesX * tilesY;
+    const prev = this._glTileVbos;
+    if (prev.length !== needed) {
+      if (prev.length > needed) {
+        for (let i = needed; i < prev.length; i++) {
+          if (prev[i]?.vbo) gl.deleteBuffer(prev[i].vbo);
+        }
+        prev.length = needed;
+      } else {
+        for (let i = prev.length; i < needed; i++) {
+          prev.push({ vbo: gl.createBuffer(), vertexCount: 0, dirty: true });
+        }
+      }
+    }
+    this._glTileGrid.tilesX = tilesX;
+    this._glTileGrid.tilesY = tilesY;
+    this._glTileGrid.nx = nx;
+    this._glTileGrid.ny = ny;
+    return prev;
+  }
+
+  _updateGlHeightTiles(gl, heights, M, decodedMill, activeMillDiff, activeCompareHeatmap, tileBaseKey) {
+    const nx = M.nx;
+    const ny = M.ny;
+    const tiles = this._ensureGlTilePool(gl, nx, ny);
+    const { tilesX, tilesY } = this._glTileGrid;
+    const dirty = this._pendingTileDirty;
+    const baseChanged = this._glTileBaseKey !== tileBaseKey || !this._glUseTiles;
+    const rebuildAll = baseChanged || dirty.full;
+
+    if (!rebuildAll && !dirty.changed) {
+      this._tileStats.lastFrameDirtyTiles = 0;
+      this._tileStats.lastFrameRebuildMs = 0;
+      return;
+    }
+
+    if (!this._tileScratch) {
+      this._tileScratch = createHeightTileScratch();
+    }
+
+    const t0 = performance.now();
+    let dirtyTileCount = 0;
+
+    // Pad dirty cell bbox by 1 cell on all sides for shared boundary walls & smooth corner normals
+    const padX0 = rebuildAll ? 0 : Math.max(0, dirty.ix0 - 1);
+    const padY0 = rebuildAll ? 0 : Math.max(0, dirty.iy0 - 1);
+    const padX1 = rebuildAll ? nx - 1 : Math.min(nx - 1, dirty.ix1 + 1);
+    const padY1 = rebuildAll ? ny - 1 : Math.min(ny - 1, dirty.iy1 + 1);
+
+    for (let ty = 0; ty < tilesY; ty++) {
+      const cellY0 = Math.floor((ty * ny) / tilesY);
+      const cellY1 = Math.floor(((ty + 1) * ny) / tilesY);
+      if (!rebuildAll && (cellY1 <= padY0 || cellY0 > padY1)) continue;
+      const rowOff = ty * tilesX;
+      for (let tx = 0; tx < tilesX; tx++) {
+        const cellX0 = Math.floor((tx * nx) / tilesX);
+        const cellX1 = Math.floor(((tx + 1) * nx) / tilesX);
+        if (!rebuildAll && (cellX1 <= padX0 || cellX0 > padX1)) continue;
+        const tile = tiles[rowOff + tx];
+        const built = buildSolidHeightTileMesh(
+          heights,
+          M,
+          cellX0,
+          cellY0,
+          cellX1,
+          cellY1,
+          this._tileScratch,
+          activeMillDiff,
+          decodedMill.bottom,
+          activeCompareHeatmap
+        );
+        gl.bindBuffer(gl.ARRAY_BUFFER, tile.vbo);
+        gl.bufferData(gl.ARRAY_BUFFER, built.data, gl.DYNAMIC_DRAW);
+        tile.vertexCount = built.vertexCount;
+        tile.dirty = false;
+        dirtyTileCount++;
+      }
+    }
+
+    const elapsedMs = performance.now() - t0;
+    this._glTileBaseKey = tileBaseKey;
+    this._glUseTiles = true;
+    this._glEdgeCount = 0;
+    this._glMeshKey = `tiles:${tileBaseKey}`;
+
+    // Clear consumed dirty bounds
+    dirty.ix0 = nx;
+    dirty.iy0 = ny;
+    dirty.ix1 = -1;
+    dirty.iy1 = -1;
+    dirty.changed = false;
+    dirty.full = false;
+
+    this._tileStats.totalRebuilds++;
+    this._tileStats.totalDirtyTiles += dirtyTileCount;
+    this._tileStats.lastFrameDirtyTiles = dirtyTileCount;
+    this._tileStats.lastFrameRebuildMs = elapsedMs;
+    if (!rebuildAll) {
+      this._tileStats.incrementalRebuilds++;
+      this._tileStats.incrementalDirtyTiles += dirtyTileCount;
+      this._tileStats.totalIncrementalMs += elapsedMs;
+    }
   }
 
   _uploadGlToolMesh(toolKey, buildFn) {
@@ -9758,7 +10351,18 @@ export class ClearNCVisualizer {
     gl.enableVertexAttribArray(this._glLoc.aNorm);
     gl.enableVertexAttribArray(this._glLoc.aColor);
 
-    if (triVbo && triCount > 0) {
+    if (Array.isArray(triVbo)) {
+      for (let i = 0; i < triVbo.length; i++) {
+        const tile = triVbo[i];
+        if (tile && tile.vbo && tile.vertexCount > 0) {
+          gl.bindBuffer(gl.ARRAY_BUFFER, tile.vbo);
+          gl.vertexAttribPointer(this._glLoc.aPos, 3, gl.FLOAT, false, triStride, 0);
+          gl.vertexAttribPointer(this._glLoc.aNorm, 3, gl.FLOAT, false, triStride, 3 * 4);
+          gl.vertexAttribPointer(this._glLoc.aColor, 3, gl.FLOAT, false, triStride, 6 * 4);
+          gl.drawArrays(gl.TRIANGLES, 0, tile.vertexCount);
+        }
+      }
+    } else if (triVbo && triCount > 0) {
       gl.bindBuffer(gl.ARRAY_BUFFER, triVbo);
       gl.vertexAttribPointer(this._glLoc.aPos, 3, gl.FLOAT, false, triStride, 0);
       gl.vertexAttribPointer(this._glLoc.aNorm, 3, gl.FLOAT, false, triStride, 3 * 4);
@@ -10968,7 +11572,7 @@ export class ClearNCVisualizer {
       !activeCompareHeatmap && this.showStepDiff && this.setupIdx === 0 && this.stepDeviation?.available
         ? this.stepDeviation.millCellStatus
         : null;
-    const hasMillGrid = Boolean(M.initial_z_b64 && M.nx > 0 && M.ny > 0);
+    const hasMillGrid = Boolean((M.initial_z_b64 || M.initial_z) && M.nx > 0 && M.ny > 0);
     const hasVolumetricMesh = Boolean(
       M.volumetric_mesh && M.volumetric_mesh.final_mesh?.tri_count > 0
     );
@@ -11039,13 +11643,42 @@ export class ClearNCVisualizer {
       }
     }
 
-    const fracBucket = (frac > 0.02 && fullCount < total) ? Math.min(10, Math.round(frac * 10)) : 0;
+    // Adaptive mesh-carve bucket cadence during high-speed playback if EMA frame time > 20ms:
+    // keeps camera orbit/pan/zoom & 3D tool tip silky smooth at 60fps.
+    const highSpeedPlayback = Boolean(this.playing && fullCount < total && this.speed >= 16);
+    const frameBudgetExceeded = Boolean(this.playing && fullCount < total && this._emaFrameMs > 20);
+    let fracSteps = 10;
+    if (highSpeedPlayback) {
+      fracSteps = this._emaFrameMs > 20 ? 1 : 2;
+    } else if (frameBudgetExceeded) {
+      fracSteps = this._emaFrameMs > 28 ? 2 : 5;
+    }
+    const fracBucket =
+      frac > 0.02 && fullCount < total && fracSteps > 1
+        ? Math.min(fracSteps, Math.round(frac * fracSteps))
+        : 0;
+    const effectiveFrac = fracSteps > 1 ? fracBucket / fracSteps : 0;
+
+    let deferTileMeshUpdate = false;
+    if (highSpeedPlayback && this._emaFrameMs > 20 && this._glUseTiles && this._lastRenderedHeights) {
+      const skipEvery = this._emaFrameMs > 36 ? 3 : 2;
+      this._carveFrameSkipCounter = (this._carveFrameSkipCounter + 1) % skipEvery;
+      if (this._carveFrameSkipCounter !== 0) {
+        deferTileMeshUpdate = true;
+      }
+    } else {
+      this._carveFrameSkipCounter = 0;
+    }
+
     const heights =
       useVolumetric3D || useCadSolid || useAnalytical2D
         ? null
         : activeCompareHeatmap
           ? activeCompareHeatmap.gcodeHeights
-          : this._getMillHeightsAt(setup, fullCount, fracBucket / 10);
+          : deferTileMeshUpdate
+            ? this._lastRenderedHeights
+            : this._getMillHeightsAt(setup, fullCount, effectiveFrac);
+    if (heights) this._lastRenderedHeights = heights;
 
     const showMillTool = Boolean(
       activeSeg &&
@@ -11058,6 +11691,7 @@ export class ClearNCVisualizer {
     if (useWebGL && this.gl && (useVolumetric3D || useCadSolid || heights)) {
       const gl = this.gl;
       if (useVolumetric3D) {
+        this._glUseTiles = false;
         const picked = this._selectMill5CadMesh(M.volumetric_mesh, fullCount, total);
         const vMesh = picked.mesh;
         const meshKey = `vol3:${this.simSource}:${this.setupIdx}:${picked.tag}:${this.theme}:${vMesh?.tri_count || 0}:${vMesh?.edge_count || 0}:${vMesh?.pos_f32_b64 ? vMesh.pos_f32_b64.slice(0, 14) : ''}`;
@@ -11072,6 +11706,7 @@ export class ClearNCVisualizer {
           this._glMeshKey = meshKey;
         }
       } else if (useCadSolid) {
+        this._glUseTiles = false;
         const activeEvCount = (M.cad.events || []).filter((e) => (e.at_segment ?? 0) <= fullCount).length;
         const inhKey = `${M.cad.inherited_outer ? 1 : 0}:${M.cad.inherited_bottom_pockets?.length || 0}:${M.cad.inherited_through_holes?.length || 0}:${M.cad.inherited_through_pockets?.length || 0}`;
         const meshKey = `cad:${this.simSource}:${this.setupIdx}:${activeEvCount}:${M.cad.events?.length || 0}:${inhKey}:${this.theme}:${M.stock_min.join(',')}`;
@@ -11092,22 +11727,19 @@ export class ClearNCVisualizer {
           : activeMillDiff
             ? `diff:${this.stepDeviation.matchPct}:${this.stepDeviation.overcutPct}`
             : 'nodiff';
-        const botTag = M.bottom_z_b64 ? M.bottom_z_b64.slice(0, 12) : 'flat';
-        const segTag = activeCompareHeatmap ? 'final' : `${fullCount}:${fracBucket}`;
-        const meshKey = `vox:${this.simSource}:${this.setupIdx}:${M.nx}x${M.ny}:${segTag}:${diffTag}:${botTag}:${M.final_z_b64 ? M.final_z_b64.slice(0, 16) : ''}`;
-        if (this._glMeshKey !== meshKey) {
-          const built = buildSolidHeightMesh(
+        const botTag = decodedMill.bottom ? 'sculpted' : 'flat';
+        const millId = this._getMillObjId(M);
+        const tileBaseKey = `vox:${this.simSource}:${this.setupIdx}:${M.nx}x${M.ny}:${diffTag}:${botTag}:${millId}:${activeCompareHeatmap ? 'cmp' : 'live'}`;
+        if (!deferTileMeshUpdate || this._glTileBaseKey !== tileBaseKey || !this._glUseTiles) {
+          this._updateGlHeightTiles(
+            gl,
             heights,
             M,
+            decodedMill,
             activeMillDiff,
-            decodedMill.bottom,
-            activeCompareHeatmap
+            activeCompareHeatmap,
+            tileBaseKey
           );
-          gl.bindBuffer(gl.ARRAY_BUFFER, this._glVbo);
-          gl.bufferData(gl.ARRAY_BUFFER, built.data, gl.STATIC_DRAW);
-          this._glVertexCount = built.vertexCount;
-          this._glEdgeCount = 0;
-          this._glMeshKey = meshKey;
         }
       }
 
@@ -11162,7 +11794,8 @@ export class ClearNCVisualizer {
       const ov = this._prepareTargetCadOverlay(false);
       this._drawGlScene(
         { cx, cy, cz, cosY, sinY, cosP, sinP, W, H, centerX, centerY, scale, span },
-        this._glVbo, this._glVertexCount,
+        this._glUseTiles ? this._glTileVbos : this._glVbo,
+        this._glUseTiles ? 0 : this._glVertexCount,
         this._glEdgeVbo, this._glEdgeCount,
         this.showFixtures ? this._glFixtureVbo : null, this.showFixtures ? this._glFixtureVertexCount : 0,
         this.showFixtures ? this._glFixtureEdgeVbo : null, this.showFixtures ? this._glFixtureEdgeCount : 0,

@@ -353,11 +353,20 @@ async function executeRawCompileJob(type, payload) {
 function finalizeCompileResponse(job, rawMsg) {
   if (job.type === 'compile') {
     if (rawMsg.directData !== undefined) return rawMsg.directData;
+    if (rawMsg.decodedInWorker) return rawMsg.data;
     return decodeJsonBuffer(rawMsg.rawBuffer);
   }
 
   if (job.type === 'compileFull') {
     if (rawMsg.directFull !== undefined) return rawMsg.directFull;
+    if (rawMsg.decodedInWorker) {
+      return {
+        validate: rawMsg.validateData ?? null,
+        compile: rawMsg.compileData ?? null,
+        simulate: rawMsg.simulateData ?? null,
+        elapsedMs: rawMsg.elapsedMs ?? 0,
+      };
+    }
     return {
       validate: decodeJsonBuffer(rawMsg.validateBuffer),
       compile: decodeJsonBuffer(rawMsg.compileBuffer),
@@ -498,7 +507,7 @@ export async function validate(req) {
 export async function compile(req, { coalesce = true } = {}) {
   if (!coalesce) {
     const raw = await executeRawCompileJob('compile', req);
-    return raw.directData !== undefined ? raw.directData : decodeJsonBuffer(raw.rawBuffer);
+    return finalizeCompileResponse({ type: 'compile' }, raw);
   }
   return enqueueCoalescedCompile('compile', req);
 }
@@ -522,6 +531,7 @@ export async function simulate(req) {
   await initWasm();
   if (activeMode === 'worker' && compilerWorker) {
     const res = await sendWorkerRpc('simulate', req);
+    if (res.decodedInWorker) return res.data;
     return decodeJsonBuffer(res.rawBuffer);
   }
   return callDirectJsonExport('clearnc_simulate', req);
