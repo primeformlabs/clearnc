@@ -253,6 +253,9 @@ pub fn format_program(ast: &ProgramAst) -> String {
             if let Some(ref skp) = st.skip_stages {
                 opts.push(format!("skip_stages: {}", fmt_expr(skp)));
             }
+            if let Some(ref done) = st.already_done {
+                opts.push(format!("already_done: {}", fmt_expr(done)));
+            }
             if !opts.is_empty() {
                 out.push_str(&format!("  step {} ({}) {{\n", fmt_str(&st.title), opts.join(", ")));
             } else {

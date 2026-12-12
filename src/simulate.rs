@@ -3606,7 +3606,7 @@ fn simulate_mill_setup(
         }
     }
 
-    let initial_z_b64 = encode_heights_b64(&heights);
+    let mut initial_z_b64 = encode_heights_b64(&heights);
     let initial_void: Vec<bool> = heights
         .iter()
         .zip(bottom_z.iter())
@@ -3749,11 +3749,27 @@ fn simulate_mill_setup(
     let mut z_level_cut_counts: HashMap<(usize, usize, i32), usize> = HashMap::new();
     let mut last_step: Option<(usize, String)> = None;
     let mut modals = SimModalTracker::new(&sm.work_offset);
+    let mut saw_already_done_precarve = false;
+    let mut synced_initial_after_precarve = false;
 
     for mv in &sm.moves {
-        modals.observe(mv);
+        let mv_already_done = mv.meta["already_done"].as_bool() == Some(true);
+        if !mv_already_done {
+            if saw_already_done_precarve && !synced_initial_after_precarve && segments.is_empty() {
+                synced_initial_after_precarve = true;
+                initial_z_b64 = encode_heights_b64(&heights);
+                if let (Some(vb), Some(frame)) = (vol_block.as_deref(), vol_frame) {
+                    vol_initial_mesh = Some(vb.extract_greedy_mesh(&frame));
+                    vol_initial_grid = Some(vb.snapshot_query(frame));
+                }
+            }
+            modals.observe(mv);
+        }
         if mv.kind == "tool_change" {
             cur_tool = mv.tool_name.clone();
+            continue;
+        }
+        if mv_already_done && matches!(mv.kind.as_str(), "optional_stop" | "check_tool" | "inprocess_probe_start") {
             continue;
         }
         if mv.kind == "work_offset_switch" {
@@ -4106,6 +4122,9 @@ fn simulate_mill_setup(
                     }
                 }
             }
+            if mv_already_done {
+                continue;
+            }
             let (feed_mm_min, spindle_rpm, work_offset, active_g_code, retract_mode) =
                 modals.take_for_segment(mv, seg_idx, false);
             segments.push(SimSegment {
@@ -4357,6 +4376,9 @@ fn simulate_mill_setup(
 
         let mut seg_hit = false;
         let mut push_collision = |code: &str, kind: &str, msg: String, cx: f64, cy: f64, cz: f64| {
+            if mv_already_done {
+                return;
+            }
             seg_hit = true;
             let key = (mv.step_index, mv.source_line, code.to_string());
             if seen_collisions.insert(key) {
@@ -5179,7 +5201,7 @@ fn simulate_mill_setup(
                             && actual_ae > 0.5
                             && actual_area > 1.6 * planned_area;
 
-                        if area_spike {
+                        if area_spike && !mv_already_done {
                             let warn_key = (mv.step_index, mv.source_line, "CNC-SIM05".to_string());
                             if seen_warnings.insert(warn_key) {
                                 let ratio = actual_area / planned_area;
@@ -5227,49 +5249,54 @@ fn simulate_mill_setup(
         };
 
         if let Some(raw_ev) = mv.meta.get("cad_event") {
-            if let Some(ev) = decode_cad_event(raw_ev, seg_idx, tool_r) {
+            let ev_seg_idx = if mv_already_done { 0 } else { seg_idx };
+            if let Some(ev) = decode_cad_event(raw_ev, ev_seg_idx, tool_r) {
                 cad_events.push(ev);
             }
         }
 
-        let mill_arc = compute_mill3_arc_geom(mv, cur_x, cur_y, cur_z, next_x, next_y);
-        let (feed_mm_min, spindle_rpm, work_offset, active_g_code, retract_mode) =
-            modals.take_for_segment(mv, seg_idx, true);
-        segments.push(SimSegment {
-            index: seg_idx,
-            kind: seg_kind.to_string(),
-            setup_index: sm.index,
-            step_index: mv.step_index,
-            step_title: mv.step_title.clone(),
-            op_kind: mv.op_kind.clone(),
-            tool_name: cur_tool.clone(),
-            source_line: mv.source_line,
-            gcode_line: mv.gcode_line,
-            from: from_pt,
-            to: to_pt,
-            from_dia: None,
-            to_dia: None,
-            collision: seg_hit,
-            pause_reason: None,
-            released_clamps: Vec::new(),
-            checkpoint: None,
-            tool_axis: None,
-            from_tool_axis: None,
-            rotary_deg: None,
-            work_plane: None,
-            tailstock_state: None,
-            tailstock_z: None,
-            mode: None,
-            controller_code: None,
-            is_checkpoint: None,
-            arc_center: mill_arc.map(|(c, _)| c),
-            arc_sweep_rad: mill_arc.map(|(_, s)| s),
-            feed_mm_min,
-            spindle_rpm,
-            work_offset,
-            active_g_code,
-            retract_mode,
-        });
+        if mv_already_done {
+            saw_already_done_precarve = true;
+        } else {
+            let mill_arc = compute_mill3_arc_geom(mv, cur_x, cur_y, cur_z, next_x, next_y);
+            let (feed_mm_min, spindle_rpm, work_offset, active_g_code, retract_mode) =
+                modals.take_for_segment(mv, seg_idx, true);
+            segments.push(SimSegment {
+                index: seg_idx,
+                kind: seg_kind.to_string(),
+                setup_index: sm.index,
+                step_index: mv.step_index,
+                step_title: mv.step_title.clone(),
+                op_kind: mv.op_kind.clone(),
+                tool_name: cur_tool.clone(),
+                source_line: mv.source_line,
+                gcode_line: mv.gcode_line,
+                from: from_pt,
+                to: to_pt,
+                from_dia: None,
+                to_dia: None,
+                collision: seg_hit,
+                pause_reason: None,
+                released_clamps: Vec::new(),
+                checkpoint: None,
+                tool_axis: None,
+                from_tool_axis: None,
+                rotary_deg: None,
+                work_plane: None,
+                tailstock_state: None,
+                tailstock_z: None,
+                mode: None,
+                controller_code: None,
+                is_checkpoint: None,
+                arc_center: mill_arc.map(|(c, _)| c),
+                arc_sweep_rad: mill_arc.map(|(_, s)| s),
+                feed_mm_min,
+                spindle_rpm,
+                work_offset,
+                active_g_code,
+                retract_mode,
+            });
+        }
 
         cur_x = next_x;
         cur_y = next_y;
@@ -5289,6 +5316,13 @@ fn simulate_mill_setup(
     }
 
     let final_z_b64 = encode_heights_b64(&heights);
+    if saw_already_done_precarve && !synced_initial_after_precarve {
+        initial_z_b64 = final_z_b64.clone();
+        if let (Some(vb), Some(frame)) = (vol_block.as_deref(), vol_frame) {
+            vol_initial_mesh = Some(vb.extract_greedy_mesh(&frame));
+            vol_initial_grid = Some(vb.snapshot_query(frame));
+        }
+    }
     if let Some((prev_idx, prev_title)) = last_step {
         step_snapshots.push(MillStepSnapshot {
             step_index: prev_idx,

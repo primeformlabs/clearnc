@@ -1870,6 +1870,7 @@ fn lower_single_op_local(
                 index: step.index,
                 title: step.title.clone(),
                 order: Some("strict".into()),
+                already_done: step.already_done,
                 ops: vec![op.clone()],
                 span: step.span,
             }],

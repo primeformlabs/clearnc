@@ -8940,10 +8940,16 @@ pub fn distribute_multistage_program_with_options(
                 op.step_title = full_title.clone();
                 op.op_index = 1;
                 let span = op.span;
+                let op_done = op
+                    .fields
+                    .get("_already_done")
+                    .and_then(EvalVal::as_bool)
+                    .unwrap_or(false);
                 new_steps.push(ExpandedStep {
                     index: st_idx,
                     title: full_title,
                     order: None,
+                    already_done: op_done,
                     ops: vec![op],
                     span,
                 });
@@ -8990,6 +8996,7 @@ pub fn distribute_multistage_program_with_options(
                     index: st_idx,
                     title: swap_title,
                     order: Some("strict".into()),
+                    already_done: false,
                     ops: vec![swap_op],
                     span: setup.span,
                 });
