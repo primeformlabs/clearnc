@@ -4206,14 +4206,12 @@ mod tests {
     #[test]
     fn resolve_setup_stock_box_2d_always_uses_internal_stock_center_frame() {
         let cases = [
-            ("stock_center", "stock_center"),
-            ("stock_left", "stock_rear"),
-            ("stock_left", "stock_front"),
-            ("part_left", "part_front"),
-            ("part_right", "part_rear"),
-            ("part_left", "part_rear"),
+            ("stock_center", "stock_center", "stock_center", "stock_center"),
+            ("stock_left", "stock_rear", "part_left", "part_front"),
+            ("stock_left", "stock_front", "part_right", "part_rear"),
+            ("stock_right", "stock_rear", "part_left", "part_rear"),
         ];
-        for (xz, yz) in cases {
+        for (op1_x, op1_y, op2_x, op2_y) in cases {
             let src = format!(
                 r#"clearnc v1
 program "StockBoxFrameTest" {{
@@ -4228,15 +4226,23 @@ tools {{
 contour outer {{ rect center: (0mm, 0mm), size: (100mm, 64mm), corner_rad: 5mm }}
 setup "Op 1" (axis: +Z) {{
   workholding {{ type: vise, grip_z: 6mm, jaw_top_z: -24mm }}
-  datum {{ work_offset: "G54", x_zero: {xz}, y_zero: {yz}, z_zero: stock_top }}
+  datum {{ work_offset: "G54", x_zero: {op1_x}, y_zero: {op1_y}, z_zero: stock_top }}
   safety {{ retract_z: 30mm, clearance_z: 3mm }}
   step "Outer" {{
-    profile_outside {{ tool: em10, contour: outer, z_top: 0mm, z_bottom: -8mm, step_down: 4mm, speed: 6000 rpm, feed: 1000 mm/min }}
+    profile_outside {{ tool: em10, contour: outer, z_top: 0mm, z_bottom: -16mm, step_down: 4mm, speed: 6000 rpm, feed: 1000 mm/min }}
   }}
 }}
-setup "Op 2 Side +Y" (axis: +Y) {{
+setup "Op 2 Back -Z" (axis: -Z) {{
+  workholding {{ type: vise, from_setup: 1, flip: flip_front_to_back, jaw_top_z: -14mm, parallels_top_z: -24mm }}
+  datum {{ work_offset: "G55", part_thickness: 24mm, x_zero: {op2_x}, y_zero: {op2_y}, z_zero: finished_top_face }}
+  safety {{ retract_z: 30mm, clearance_z: 3mm }}
+  step "No-op" {{
+    dwell {{ seconds: 0.5 }}
+  }}
+}}
+setup "Op 3 Side +Y" (axis: +Y) {{
   workholding {{ type: vise, from_setup: 1, flip: stand_back_up, jaw_top_z: -45mm }}
-  datum {{ work_offset: "G55", x_zero: stock_left, y_zero: stock_rear, z_zero: stock_top }}
+  datum {{ work_offset: "G56", x_zero: stock_left, y_zero: stock_rear, z_zero: stock_top }}
   safety {{ retract_z: 30mm, clearance_z: 3mm }}
   step "No-op" {{
     dwell {{ seconds: 0.5 }}
@@ -4255,18 +4261,29 @@ setup "Op 2 Side +Y" (axis: +Y) {{
                     && (b1.x_max - 60.0).abs() < 1e-6
                     && (b1.y_min - (-40.0)).abs() < 1e-6
                     && (b1.y_max - 40.0).abs() < 1e-6,
-                "Op 1 ({xz}/{yz}) returned shifted stock box: {b1:?}"
+                "Op 1 ({op1_x}/{op1_y}) returned shifted stock box: {b1:?}"
             );
 
-            // Op 2 (+Y side flip): local stock extents are 120 x 30 -> always [-60, 60] x [-15, 15]
+            // Op 2 (-Z finished part walls): local stock extents are 120 x 80 -> always [-60, 60] x [-40, 40]
             let b2 = resolve_setup_stock_box_2d(&prog, &prog.setups[1], None)
                 .expect("Op 2 StockBox2D");
             assert!(
                 (b2.x_min - (-60.0)).abs() < 1e-6
                     && (b2.x_max - 60.0).abs() < 1e-6
-                    && (b2.y_min - (-15.0)).abs() < 1e-6
-                    && (b2.y_max - 15.0).abs() < 1e-6,
-                "Op 2 (+Y side flip) returned shifted stock box: {b2:?}"
+                    && (b2.y_min - (-40.0)).abs() < 1e-6
+                    && (b2.y_max - 40.0).abs() < 1e-6,
+                "Op 2 ({op2_x}/{op2_y}) returned shifted stock box: {b2:?}"
+            );
+
+            // Op 3 (+Y side flip): local stock extents are 120 x 30 -> always [-60, 60] x [-15, 15]
+            let b3 = resolve_setup_stock_box_2d(&prog, &prog.setups[2], None)
+                .expect("Op 3 StockBox2D");
+            assert!(
+                (b3.x_min - (-60.0)).abs() < 1e-6
+                    && (b3.x_max - 60.0).abs() < 1e-6
+                    && (b3.y_min - (-15.0)).abs() < 1e-6
+                    && (b3.y_max - 15.0).abs() < 1e-6,
+                "Op 3 (+Y side flip) returned shifted stock box: {b3:?}"
             );
         }
     }

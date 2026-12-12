@@ -240,9 +240,8 @@ setup "Op 1" (axis: +Z) {{
     let cases = [
         ("stock_left", "stock_rear", 60.0, -45.0),
         ("stock_left", "stock_front", 60.0, 45.0),
-        ("part_left", "part_front", 50.0, 35.0),
-        ("part_right", "part_rear", -50.0, -35.0),
-        ("part_left", "part_rear", 50.0, -35.0),
+        ("stock_right", "stock_rear", -60.0, -45.0),
+        ("stock_right", "stock_front", -60.0, 45.0),
     ];
 
     for (x_zero, y_zero, exp_dx, exp_dy) in cases {
@@ -261,6 +260,122 @@ setup "Op 1" (axis: +Z) {{
         let res = assert_clean_compile_sim_and_gcode(&label, &src);
         let plan = res.motion_plan.as_ref().unwrap();
         let actual_pockets = pocket_moves(&plan.setups[0].moves);
+        assert_exact_translated_pocket_parity(&label, &ref_pockets, &actual_pockets, df.shift_x, df.shift_y);
+    }
+}
+
+#[test]
+fn closed_adaptive_pocket_op2_part_wall_datums_match_stock_center_with_zero_crashes_or_spikes() {
+    // 2-setup part in SUS304:
+    //   Op 1 (+Z, G54, raw stock corner): profiles finished 100 x 70mm outer part walls.
+    //   Op 2 (-Z, G55, flip_front_to_back): cuts closed 76 x 46mm adaptive pocket referencing
+    //        Op 1's finished part walls (`part_left/part_front`, `part_right/part_rear`,
+    //        `part_left/part_rear`).
+    // Verifies exact move count & translated geometry parity against `stock_center` Op 2,
+    // with 0 CNC-SIM01 crashes, 0 CNC-SIM05 spikes, and clean G-code verification.
+    let make_src = |op2_x_zero: &str, op2_y_zero: &str| -> String {
+        format!(
+            r#"clearnc v1
+program "Issue55_Op2_PartWall_Adaptive_{op2_x_zero}_{op2_y_zero}" {{
+  flavor:   mill_3axis
+  units:    metric
+  material: "SUS304" (170 HB)
+  author:   engineer
+}}
+stock {{ form: block, size: (120mm, 90mm, 28mm) }}
+tools {{
+  tool em10 {{ pocket: 1, type: flat_end_mill, dia: 10mm, flutes: 4, flute_len: 25mm, reach: 35mm, center_cutting: true, max_feed: 1600 mm/min, material: coated_carbide }}
+}}
+contour outer_part {{ rect center: (0mm, 0mm), size: (100mm, 70mm), corner_rad: 5mm }}
+contour op2_pocket {{ rect center: (0mm, 0mm), size: (76mm, 46mm), corner_rad: 6mm }}
+
+setup "Op 1 - Profile Finished Walls" (axis: +Z) {{
+  workholding {{ type: vise, grip_z: 8mm, jaw_top_z: -20mm, parallels_top_z: -27mm }}
+  datum {{
+    work_offset: "G54"
+    x_zero: stock_left
+    y_zero: stock_rear
+    z_zero: stock_top
+  }}
+  safety {{ retract_z: 30mm, clearance_z: 3mm, cut_direction: climb }}
+
+  step "Outer Profile" {{
+    profile_outside {{
+      tool: em10
+      contour: outer_part
+      z_top: 0mm
+      z_bottom: -15mm
+      step_down: 5mm
+      speed: 2600 rpm
+      feed: 480 mm/min
+      coolant: flood
+    }}
+  }}
+}}
+
+setup "Op 2 - Adaptive Pocket on Finished Walls" (axis: -Z) {{
+  workholding {{ type: vise, from_setup: 1, flip: flip_front_to_back, jaw_top_z: -14mm, parallels_top_z: -24mm }}
+  datum {{
+    work_offset: "G55"
+    part_thickness: 24mm
+    x_zero: {op2_x_zero}
+    y_zero: {op2_y_zero}
+    z_zero: finished_top_face
+  }}
+  safety {{ retract_z: 30mm, clearance_z: 3mm, cut_direction: climb }}
+
+  step "Op2 Adaptive Pocket" {{
+    pocket {{
+      tool: em10
+      boundary: op2_pocket
+      z_top: 0mm
+      z_bottom: -8mm
+      step_down: 8mm
+      step_over: 15%
+      strategy: adaptive
+      micro_lift: 0.25mm
+      entry: helix(dia: 6mm, ramp: 2deg)
+      leave_wall: 0.2mm
+      speed: 2600 rpm
+      feed: 480 mm/min
+      coolant: flood
+    }}
+  }}
+}}
+"#
+        )
+    };
+
+    let ref_src = make_src("stock_center", "stock_center");
+    let ref_res = assert_clean_compile_sim_and_gcode("op2_part_wall_stock_center", &ref_src);
+    let ref_pockets = pocket_moves(&ref_res.motion_plan.as_ref().unwrap().setups[1].moves);
+    assert!(
+        ref_pockets.len() >= 20,
+        "Expected substantial Op 2 adaptive pocket toolpath, got only {} moves",
+        ref_pockets.len()
+    );
+
+    let cases = [
+        ("part_left", "part_front", 50.0, 35.0),
+        ("part_right", "part_rear", -50.0, -35.0),
+        ("part_left", "part_rear", 50.0, -35.0),
+    ];
+
+    for (x_zero, y_zero, exp_dx, exp_dy) in cases {
+        let label = format!("op2_part_wall_adaptive[{x_zero}/{y_zero}]");
+        let src = make_src(x_zero, y_zero);
+        let (_, expanded) = validate_source(&src);
+        let prog = expanded.expect("expanded program");
+        let df = resolve_mill3_xy_datum(&prog, &prog.setups[1]);
+        assert!(
+            (df.shift_x - exp_dx).abs() < 1e-6 && (df.shift_y - exp_dy).abs() < 1e-6,
+            "{label}: unexpected datum shift ({:.3}, {:.3}) vs expected ({exp_dx:.3}, {exp_dy:.3})",
+            df.shift_x,
+            df.shift_y
+        );
+
+        let res = assert_clean_compile_sim_and_gcode(&label, &src);
+        let actual_pockets = pocket_moves(&res.motion_plan.as_ref().unwrap().setups[1].moves);
         assert_exact_translated_pocket_parity(&label, &ref_pockets, &actual_pockets, df.shift_x, df.shift_y);
     }
 }
