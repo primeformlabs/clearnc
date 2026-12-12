@@ -3145,6 +3145,22 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                             None
                         };
                         let plan_tz = q_opt(op.fields.get("_ms_plan_to_z")).unwrap_or(tz);
+                        let use_carried_ms_xy = fm_bounds.is_none()
+                            && (rem_neg_x > 1e-4
+                                || rem_pos_x > 1e-4
+                                || rem_neg_y > 1e-4
+                                || rem_pos_y > 1e-4);
+                        let carried_ms_bounds = if use_carried_ms_xy {
+                            let x0 = (-0.5 * sx + rem_neg_x - visual_margin_mm)
+                                .min(0.5 * sx - rem_pos_x - 0.5);
+                            let x1 = (0.5 * sx - rem_pos_x + visual_margin_mm).max(x0 + 1.0);
+                            let y0 = (-0.5 * sy + rem_neg_y - visual_margin_mm)
+                                .min(0.5 * sy - rem_pos_y - 0.5);
+                            let y1 = (0.5 * sy - rem_pos_y + visual_margin_mm).max(y0 + 1.0);
+                            Some((x0, x1, y0, y1))
+                        } else {
+                            fm_bounds
+                        };
                         let staged_segs_opt = ms_stage_idx.and_then(|s_idx| {
                             let eff_sx = eff_sx_fm;
                             let eff_sy = eff_sy_fm;
@@ -3164,6 +3180,28 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                             is_ow,
                                             Some(tp.trimmed_bounds),
                                         )
+                                    } else if use_carried_ms_xy {
+                                        let layout = crate::workholding_stages::compute_face_mill_pass_layout_in_bounds(
+                                            op,
+                                            tool,
+                                            carried_sx + 2.0 * visual_margin_mm,
+                                            carried_sy + 2.0 * visual_margin_mm,
+                                            cut_dir,
+                                            None,
+                                        );
+                                        let shifted_ys: Vec<f64> = layout
+                                            .pass_ys
+                                            .into_iter()
+                                            .map(|y| y + carried_xy_offset.1)
+                                            .collect();
+                                        (
+                                            shifted_ys,
+                                            layout.ae_each,
+                                            layout.x_left + carried_xy_offset.0,
+                                            layout.x_right + carried_xy_offset.0,
+                                            layout.is_one_way,
+                                            carried_ms_bounds,
+                                        )
                                     } else {
                                         let layout = crate::workholding_stages::compute_face_mill_pass_layout_in_bounds(
                                             op, tool, eff_sx, eff_sy, cut_dir, fm_bounds,
@@ -3177,6 +3215,28 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                             fm_bounds,
                                         )
                                     }
+                                } else if use_carried_ms_xy {
+                                    let layout = crate::workholding_stages::compute_face_mill_pass_layout_in_bounds(
+                                        op,
+                                        tool,
+                                        carried_sx + 2.0 * visual_margin_mm,
+                                        carried_sy + 2.0 * visual_margin_mm,
+                                        cut_dir,
+                                        None,
+                                    );
+                                    let shifted_ys: Vec<f64> = layout
+                                        .pass_ys
+                                        .into_iter()
+                                        .map(|y| y + carried_xy_offset.1)
+                                        .collect();
+                                    (
+                                        shifted_ys,
+                                        layout.ae_each,
+                                        layout.x_left + carried_xy_offset.0,
+                                        layout.x_right + carried_xy_offset.0,
+                                        layout.is_one_way,
+                                        carried_ms_bounds,
+                                    )
                                 } else {
                                     let layout = crate::workholding_stages::compute_face_mill_pass_layout_in_bounds(
                                         op, tool, eff_sx, eff_sy, cut_dir, fm_bounds,
@@ -7788,7 +7848,8 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
             },
         );
         if trimmed_face_rim.is_none() {
-            let mut full_fz: Option<f64> = None;
+            let mut full_fz: Option<f64> = q_opt(setup.workholding.get("_ms_max_initial_stock_z"))
+                .filter(|&z| z > 0.0);
             let mut full_tz: Option<f64> = None;
             for st in &setup.steps {
                 for op in &st.ops {
@@ -7796,11 +7857,29 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                         && op.fields.get("boundary").is_none()
                         && op.fields.get("contour").is_none()
                     {
-                        if let Some(fz) = q_opt(op.fields.get("from_z")) {
-                            let tz = q_or(op.fields.get("to_z"), 0.0);
-                            if fz > tz + 1e-6 {
+                        let op_fz = q_opt(op.fields.get("from_z"));
+                        let op_tz = q_or(op.fields.get("to_z"), 0.0);
+                        if let Some(EvalVal::List(stage_items)) = op.fields.get("stage_z") {
+                            for it in stage_items {
+                                if let EvalVal::Call { kwargs, .. } = it {
+                                    if kwargs.get("skip").and_then(EvalVal::as_bool).unwrap_or(false) {
+                                        if let Some(az) = q_opt(kwargs.get("already_at_z")) {
+                                            full_tz = Some(full_tz.map_or(az, |p| p.min(az)));
+                                        }
+                                    } else {
+                                        let sfz = q_opt(kwargs.get("from_z")).or(op_fz).unwrap_or(0.0);
+                                        let stz = q_opt(kwargs.get("to_z")).unwrap_or(op_tz);
+                                        if sfz > stz + 1e-6 {
+                                            full_fz = Some(full_fz.map_or(sfz, |p| p.max(sfz)));
+                                            full_tz = Some(full_tz.map_or(stz, |p| p.min(stz)));
+                                        }
+                                    }
+                                }
+                            }
+                        } else if let Some(fz) = op_fz {
+                            if fz > op_tz + 1e-6 {
                                 full_fz = Some(full_fz.map_or(fz, |p| p.max(fz)));
-                                full_tz = Some(full_tz.map_or(tz, |p| p.min(tz)));
+                                full_tz = Some(full_tz.map_or(op_tz, |p| p.min(op_tz)));
                             }
                         }
                     }
