@@ -92,6 +92,33 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
         }
     };
     let setup_orientations = crate::motion::resolve_setup_orientations(&prog.setups);
+    // Unified 3D IPW (In-Process Workpiece) block maintained across multi-axis 3-axis setups
+    // (when any 90° side-rotated setup exists on block stock) so Op 2/3/4 pockets skip pure-air
+    // Z-levels and concentric roughing rings already carved away by earlier setups.
+    let has_side_setup_for_ipw = prog.setups.len() >= 2
+        && prog
+            .stock
+            .get("form")
+            .and_then(EvalVal::as_str)
+            .map_or(true, |f| f.eq_ignore_ascii_case("block"))
+        && setup_orientations.iter().any(|o| {
+            matches!(o.declared_axis, "+X" | "-X" | "+Y" | "-Y")
+                || matches!(
+                    o.flip_mode,
+                    "stand_left_up" | "stand_right_up" | "stand_front_up" | "stand_back_up"
+                )
+        });
+    let mut ipw_vol_block: Option<crate::volumetric_mill3::VolumetricBlock3D> =
+        if has_side_setup_for_ipw && stock_dims.0 > 1.0 && stock_dims.1 > 1.0 && stock_dims.2 > 1.0 {
+            Some(crate::volumetric_mill3::VolumetricBlock3D::new_with_max_axis(
+                stock_dims.0,
+                stock_dims.1,
+                stock_dims.2,
+                72,
+            ))
+        } else {
+            None
+        };
 
     for (setup_pos, setup) in prog.setups.iter().enumerate() {
         let retract_z = q_or(setup.safety.get("retract_z"), 25.0);
@@ -141,12 +168,45 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
         );
         let datum_frame = crate::datum_frame::resolve_mill3_xy_datum(prog, setup);
         let visual_margin_mm = datum_frame.visual_margin_mm;
-        let op2_stock_clip = crate::op2_stock_clip::clip_mill3_op2_stock(
+        // Build setup-local 3D IPW frame (internal stock-center XY, raw top Z) so we can
+        // snapshot prior setups' 3D carved void for air-cut trimming and carve this setup's cuts.
+        let ipw_up_idx = face_axis_idx(setup_fmap.up);
+        let setup_raw_z_top = {
+            let mut fz_hi: Option<f64> =
+                q_opt(setup.workholding.get("_ms_max_initial_stock_z")).filter(|&z| z > 0.0);
+            for st in &setup.steps {
+                for op in &st.ops {
+                    if op.kind == "face_mill" {
+                        if let Some(fz) = q_opt(op.fields.get("from_z")) {
+                            fz_hi = Some(fz_hi.map_or(fz, |p| p.max(fz)));
+                        }
+                    }
+                }
+            }
+            fz_hi.unwrap_or(0.0).max(0.0) + faced_by_face[ipw_up_idx]
+        };
+        let ipw_vol_frame = ipw_vol_block.as_ref().map(|vb| {
+            crate::volumetric_mill3::SetupFrame3D::new(vb.raw_dims, cur_rot, setup_raw_z_top)
+        });
+        let mut op2_stock_clip = crate::op2_stock_clip::clip_mill3_op2_stock(
             &prev_mill3_stock,
             setup,
             resolved_ori,
             sz_local,
         );
+        if setup.index >= 2 {
+            if let (Some(vb), Some(frame)) = (ipw_vol_block.as_ref(), ipw_vol_frame) {
+                let grid = vb.snapshot_query(frame);
+                if let Some(ref mut clip) = op2_stock_clip {
+                    clip.vol_grid = Some(grid);
+                } else {
+                    let from_idx = resolved_ori.and_then(|o| o.from_setup).unwrap_or(1);
+                    op2_stock_clip = Some(crate::op2_stock_clip::Mill3Op2StockClip::from_vol_grid(
+                        from_idx, grid,
+                    ));
+                }
+            }
+        }
 
         let multi_work_offsets = crate::datum_frame::resolve_setup_work_offsets(setup);
         let station_order = crate::datum_frame::resolve_station_order(setup);
@@ -7933,6 +7993,12 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
         machined_faces.entry(declared_axis).or_insert(setup.index);
 
         enforce_setup_rapid_plunge_safety(&mut moves, retract_z, clearance_z, initial_deepest_cut_z);
+
+        // Carve this setup's internal stock-center cuts into the unified 3D IPW block so
+        // downstream 90° side-rotated setups know every cavity, notch, and slot already removed.
+        if let (Some(vb), Some(frame)) = (ipw_vol_block.as_mut(), ipw_vol_frame) {
+            vb.carve_setup_moves(&frame, &moves, &prog.tools);
+        }
 
         // Apply native corner G54/G55 XY origin shift (no-op when stock_center).
         if datum_frame.is_shifted() {
