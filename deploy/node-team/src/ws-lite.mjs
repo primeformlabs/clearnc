@@ -10,7 +10,7 @@
 
 import { createHash } from "node:crypto";
 
-const WS_GUID = "258EAFA5-E914-47FA-95CA-C5AB0DC85B11";
+export const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_FRAME_BYTES = 2 * 1024 * 1024; // 2 MiB guard
 
 export function computeAcceptKey(secKey) {
@@ -60,12 +60,26 @@ export class LiteWebSocket {
     this._buf = Buffer.alloc(0);
     this._fragChunks = [];
     this._fragOpcode = 0;
+    const now = Date.now();
+    this.lastActivityAt = now;
+    this.lastPongAt = now;
+    this.awaitingPong = false;
 
     socket.setNoDelay(true);
+    socket.setTimeout(0);
+    socket.setKeepAlive(true, 30000);
     socket.on("data", (chunk) => this._onData(chunk));
     socket.on("close", () => this._handleClose());
     socket.on("error", () => this._handleClose());
     socket.on("end", () => this._handleClose());
+    socket.on("timeout", () => this._handleClose());
+  }
+
+  markAlive() {
+    const now = Date.now();
+    this.lastActivityAt = now;
+    this.lastPongAt = now;
+    this.awaitingPong = false;
   }
 
   send(text) {
@@ -73,6 +87,18 @@ export class LiteWebSocket {
     try {
       const payload = Buffer.from(String(text), "utf8");
       this.socket.write(encodeServerFrame(0x1, payload));
+      return true;
+    } catch {
+      this._handleClose();
+      return false;
+    }
+  }
+
+  sendPing(payload = Buffer.alloc(0)) {
+    if (this.closed || this.socket.destroyed) return false;
+    try {
+      this.awaitingPong = true;
+      this.socket.write(encodeServerFrame(0x9, payload));
       return true;
     } catch {
       this._handleClose();
@@ -106,6 +132,10 @@ export class LiteWebSocket {
     this.handlers.onClose?.(this);
   }
 
+  terminate() {
+    this._handleClose();
+  }
+
   _handleClose() {
     if (this.closed) return;
     this.closed = true;
@@ -119,6 +149,7 @@ export class LiteWebSocket {
 
   _onData(chunk) {
     if (this.closed) return;
+    this.lastActivityAt = Date.now();
     this._buf = this._buf.length === 0 ? chunk : Buffer.concat([this._buf, chunk]);
     if (this._buf.length > MAX_FRAME_BYTES * 2) {
       this.close(1009, "Message too large");
@@ -178,9 +209,12 @@ export class LiteWebSocket {
         return;
       } else if (opcode === 0x9) {
         // Ping -> Pong
+        this.markAlive();
         this.sendPong(payload);
       } else if (opcode === 0xA) {
-        // Pong -> ignore
+        // Pong -> mark socket alive
+        this.markAlive();
+        this.handlers.onPong?.(this, payload);
       } else if (opcode === 0x1 || opcode === 0x2) {
         if (fin) {
           if (opcode === 0x1) {

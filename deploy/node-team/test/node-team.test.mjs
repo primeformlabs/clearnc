@@ -4,9 +4,12 @@ import net from "node:net";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { randomBytes } from "node:crypto";
+import { randomBytes, createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { createTeamServer } from "../src/server.mjs";
+import { computeAcceptKey, WS_GUID } from "../src/ws-lite.mjs";
+
+const RFC6455_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
 function encodeClientTextFrame(text) {
   const payload = Buffer.from(text, "utf8");
@@ -64,6 +67,18 @@ function connectTestWs(port, cookie, query = "") {
         const headStr = buf.subarray(0, idx).toString("utf8");
         if (!headStr.startsWith("HTTP/1.1 101")) {
           reject(new Error(`WS handshake failed: ${headStr.split("\r\n")[0]}`));
+          socket.destroy();
+          return;
+        }
+        const expectedAccept = createHash("sha1")
+          .update(key + RFC6455_GUID)
+          .digest("base64");
+        const acceptLine = headStr
+          .split("\r\n")
+          .find((l) => l.toLowerCase().startsWith("sec-websocket-accept:"));
+        const actualAccept = acceptLine ? acceptLine.split(":").slice(1).join(":").trim() : "";
+        if (actualAccept !== expectedAccept) {
+          reject(new Error(`Invalid RFC 6455 Sec-WebSocket-Accept: got "${actualAccept}", expected "${expectedAccept}"`));
           socket.destroy();
           return;
         }
@@ -851,6 +866,8 @@ describe("ClearNC Multi-Tenant Quotas, Rate Limiting & v1->v2 SQLite Migration",
       try {
         const cols = app.db.prepare("PRAGMA table_info(team_files)").all();
         assert.ok(cols.some((c) => c.name === "team_id"));
+        assert.ok(cols.some((c) => c.name === "deleted_at"));
+        assert.ok(cols.some((c) => c.name === "locked_by"));
 
         const devRes = await fetch(`${baseUrl}/auth/dev-login`, {
           method: "POST",
@@ -870,6 +887,798 @@ describe("ClearNC Multi-Tenant Quotas, Rate Limiting & v1->v2 SQLite Migration",
       }
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("cleanly migrates legacy v2 team_members CHECK constraint to support admin and viewer roles", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "clearnc-v2-rbac-mig-"));
+    const dbPath = path.join(tmpDir, "v2.db");
+    try {
+      const legacy = new DatabaseSync(dbPath);
+      legacy.exec(`
+        CREATE TABLE team_members (
+          team_id TEXT NOT NULL,
+          user_id TEXT NOT NULL,
+          role TEXT NOT NULL CHECK (role IN ('owner', 'member')),
+          joined_at TEXT NOT NULL,
+          PRIMARY KEY (team_id, user_id)
+        );
+        INSERT INTO team_members (team_id, user_id, role, joined_at)
+        VALUES ('t1', 'u1', 'owner', '2026-01-01T00:00:00Z');
+      `);
+      legacy.close();
+
+      const app = createTeamServer({
+        dbPath,
+        disableRateLimit: true,
+        env: { SESSION_SECRET: "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789" },
+      });
+      try {
+        app.db
+          .prepare("INSERT INTO team_members (team_id, user_id, role, joined_at) VALUES ('t1', 'u2', 'admin', '2026-01-02T00:00:00Z')")
+          .run();
+        app.db
+          .prepare("INSERT INTO team_members (team_id, user_id, role, joined_at) VALUES ('t1', 'u3', 'viewer', '2026-01-03T00:00:00Z')")
+          .run();
+        const rows = app.db.prepare("SELECT user_id, role FROM team_members WHERE team_id = 't1' ORDER BY user_id").all();
+        assert.deepEqual(
+          rows.map((r) => [r.user_id, r.role]),
+          [
+            ["u1", "owner"],
+            ["u2", "admin"],
+            ["u3", "viewer"],
+          ]
+        );
+      } finally {
+        await app.close();
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+function connectNativeWs(port, cookie, query = "") {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/api/team/ws${query}`, {
+      headers: { Cookie: cookie },
+    });
+    const messages = [];
+    const waiters = [];
+    let opened = false;
+
+    ws.addEventListener("open", () => {
+      opened = true;
+      resolve({
+        ws,
+        sendJson: (obj) => ws.send(JSON.stringify(obj)),
+        nextJson: (timeoutMs = 2500) =>
+          new Promise((res, rej) => {
+            if (messages.length > 0) return res(messages.shift());
+            const t = setTimeout(() => rej(new Error("Timed out waiting for native WS message")), timeoutMs);
+            waiters.push((m) => {
+              clearTimeout(t);
+              res(m);
+            });
+          }),
+        nextOfType: (type, timeoutMs = 2500) =>
+          new Promise((res, rej) => {
+            const idx = messages.findIndex((m) => m.type === type);
+            if (idx !== -1) return res(messages.splice(idx, 1)[0]);
+            const deadline = Date.now() + timeoutMs;
+            const check = () => {
+              const rem = deadline - Date.now();
+              if (rem <= 0) return rej(new Error(`Timed out waiting for WS message type="${type}"`));
+              const t = setTimeout(() => rej(new Error(`Timed out waiting for WS message type="${type}"`)), rem);
+              waiters.push((m) => {
+                clearTimeout(t);
+                if (m.type === type) res(m);
+                else check();
+              });
+            };
+            check();
+          }),
+        close: () => {
+          try {
+            ws.close();
+          } catch {
+            // ignore
+          }
+        },
+      });
+    });
+
+    ws.addEventListener("message", (ev) => {
+      try {
+        const parsed = JSON.parse(String(ev.data));
+        if (waiters.length > 0) waiters.shift()(parsed);
+        else messages.push(parsed);
+      } catch {
+        // ignore
+      }
+    });
+
+    ws.addEventListener("error", (ev) => {
+      if (!opened) reject(new Error(`Native WebSocket failed to connect: ${ev?.message || "handshake error"}`));
+    });
+  });
+}
+
+describe("Issue #60 — RFC 6455 WS Live Sync, Folders, Trash, Edit Locks, RBAC, Collision-Safe Copy & Team Cribs", () => {
+  let app;
+  let baseUrl;
+  let port;
+  let owner, ownerCookie;
+  let admin, adminCookie;
+  let member, memberCookie;
+  let viewer, viewerCookie;
+  let outsider, outsiderCookie;
+  let team;
+
+  before(async () => {
+    app = createTeamServer({
+      dbPath: ":memory:",
+      disableRateLimit: true,
+      env: {
+        ORG_NAME: "ClearNC Collab Test",
+        PUBLIC_ORIGIN: "https://clearnc.test",
+        SESSION_SECRET: "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+      },
+    });
+    await new Promise((resolve) => app.server.listen(0, "127.0.0.1", resolve));
+    port = app.server.address().port;
+    baseUrl = `http://127.0.0.1:${port}`;
+
+    // Create users
+    const sOwner = await apiJson(baseUrl, "/auth/signup", {
+      method: "POST",
+      body: { name: "Owner Uma", email: "owner@collab.io", password: "Password123!" },
+    });
+    owner = sOwner.data.user;
+    ownerCookie = sOwner.cookie;
+
+    const tRes = await apiJson(baseUrl, "/api/team/teams", {
+      method: "POST",
+      cookie: ownerCookie,
+      body: { name: "Shop Floor Alpha" },
+    });
+    team = tRes.data.team;
+
+    const sOutsider = await apiJson(baseUrl, "/auth/signup", {
+      method: "POST",
+      body: { name: "Outsider Zoe", email: "outsider@other.io", password: "Password123!" },
+    });
+    outsider = sOutsider.data.user;
+    outsiderCookie = sOutsider.cookie;
+  });
+
+  after(async () => {
+    await app.close();
+  });
+
+  it("matches the RFC 6455 §1.3 Sec-WebSocket-Accept test vector and accepts native Node WebSocket clients", async () => {
+    assert.equal(WS_GUID, "258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+    assert.equal(computeAcceptKey("dGhlIHNhbXBsZSBub25jZQ=="), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+
+    // Connect a real WHATWG/Node native WebSocket client (validates strict RFC 6455 handshake)
+    const wsOwner = await connectNativeWs(port, ownerCookie, `?teamId=${team.id}`);
+    try {
+      const initial = await wsOwner.nextJson();
+      assert.equal(initial.type, "presence.state");
+      assert.equal(initial.teamId, team.id);
+
+      wsOwner.sendJson({ type: "ping" });
+      const pong = await wsOwner.nextJson();
+      assert.equal(pong.type, "pong");
+
+      // Create shared file & verify native WebSocket receives live file.created + file.updated with full metadata & content
+      const created = await apiJson(baseUrl, "/api/team/files", {
+        method: "POST",
+        cookie: ownerCookie,
+        body: { scope: "shared", teamId: team.id, name: "bracket.cnc", folder: "fixtures", source: "// v1\n" },
+      });
+      assert.equal(created.status, 201);
+      const evCreated = await wsOwner.nextOfType("file.created");
+      assert.equal(evCreated.file.name, "bracket.cnc");
+      assert.equal(evCreated.teamId, team.id);
+
+      const updated = await apiJson(baseUrl, `/api/team/files/shared/${created.data.file.id}`, {
+        method: "PUT",
+        cookie: ownerCookie,
+        body: { source: "// v2 live sync\n", expectedVersion: 1, note: "Tighten pocket tolerance" },
+      });
+      assert.equal(updated.status, 200);
+      const evUpdated = await wsOwner.nextOfType("file.updated");
+      assert.equal(evUpdated.id, created.data.file.id);
+      assert.equal(evUpdated.version, 2);
+      assert.equal(evUpdated.updatedByName, "Owner Uma");
+      assert.equal(evUpdated.note, "Tighten pocket tolerance");
+      assert.equal(evUpdated.source, "// v2 live sync\n");
+      assert.equal(evUpdated.content, "// v2 live sync\n");
+    } finally {
+      wsOwner.close();
+    }
+  });
+
+  it("evicts dead/unresponsive WebSocket sockets via server-side ping/pong heartbeat while keeping live clients open", async () => {
+    const hbApp = createTeamServer({
+      dbPath: ":memory:",
+      disableRateLimit: true,
+      wsHeartbeatIntervalMs: 100,
+      env: { SESSION_SECRET: "1111222233334444555566667777888811112222333344445555666677778888" },
+    });
+    await new Promise((resolve) => hbApp.server.listen(0, "127.0.0.1", resolve));
+    const hbPort = hbApp.server.address().port;
+    const hbBase = `http://127.0.0.1:${hbPort}`;
+    try {
+      const s = await apiJson(hbBase, "/auth/signup", {
+        method: "POST",
+        body: { name: "HB User", email: "hb@shop.io", password: "Password123!" },
+      });
+      const cookie = s.cookie;
+
+      // Live native WebSocket (responds to RFC 6455 pings automatically)
+      const liveWs = await connectNativeWs(hbPort, cookie);
+      await liveWs.nextJson(); // initial presence.state
+
+      // Zombie raw TCP WS client that never sends pong
+      const zombieWs = await connectTestWs(hbPort, cookie);
+      await zombieWs.nextJson(); // initial presence.state
+
+      assert.equal(hbApp.sockets.size, 2);
+
+      // Wait ~380ms (> 3 heartbeat intervals): zombie evicted, live stays connected!
+      await new Promise((r) => setTimeout(r, 380));
+      assert.equal(hbApp.sockets.size, 1);
+
+      liveWs.sendJson({ type: "ping" });
+      assert.equal((await liveWs.nextJson()).type, "pong");
+
+      liveWs.close();
+      zombieWs.close();
+    } finally {
+      await hbApp.close();
+    }
+  });
+
+  it("enforces full RBAC (owner, admin, member, viewer) on invites, role updates, and shared writes", async () => {
+    // Owner invites Admin, Member, Viewer
+    const invAdmin = await apiJson(baseUrl, `/api/team/teams/${team.id}/invites`, {
+      method: "POST",
+      cookie: ownerCookie,
+      body: { role: "admin" },
+    });
+    assert.equal(invAdmin.status, 201);
+    assert.equal(invAdmin.data.invite.role, "admin");
+
+    const invMember = await apiJson(baseUrl, `/api/team/teams/${team.id}/invites`, {
+      method: "POST",
+      cookie: ownerCookie,
+      body: { role: "member" },
+    });
+    assert.equal(invMember.status, 201);
+
+    const invViewer = await apiJson(baseUrl, `/api/team/teams/${team.id}/invites`, {
+      method: "POST",
+      cookie: ownerCookie,
+      body: { role: "viewer" },
+    });
+    assert.equal(invViewer.status, 201);
+    assert.equal(invViewer.data.invite.role, "viewer");
+
+    const sAdmin = await apiJson(baseUrl, "/auth/signup", {
+      method: "POST",
+      body: { name: "Admin Raj", email: "admin@collab.io", password: "Password123!", inviteToken: invAdmin.data.invite.token },
+    });
+    admin = sAdmin.data.user;
+    adminCookie = sAdmin.cookie;
+    assert.equal(sAdmin.data.joinedTeam.role, "admin");
+
+    const sMember = await apiJson(baseUrl, "/auth/signup", {
+      method: "POST",
+      body: { name: "Member Ben", email: "member@collab.io", password: "Password123!", inviteToken: invMember.data.invite.token },
+    });
+    member = sMember.data.user;
+    memberCookie = sMember.cookie;
+    assert.equal(sMember.data.joinedTeam.role, "member");
+
+    const sViewer = await apiJson(baseUrl, "/auth/signup", {
+      method: "POST",
+      body: { name: "Viewer Op", email: "viewer@collab.io", password: "Password123!", inviteToken: invViewer.data.invite.token },
+    });
+    viewer = sViewer.data.user;
+    viewerCookie = sViewer.cookie;
+    assert.equal(sViewer.data.joinedTeam.role, "viewer");
+
+    // Admin can create member/viewer/admin invites, but NOT owner invites
+    const adminInvViewer = await apiJson(baseUrl, `/api/team/teams/${team.id}/invites`, {
+      method: "POST",
+      cookie: adminCookie,
+      body: { role: "viewer" },
+    });
+    assert.equal(adminInvViewer.status, 201);
+    const adminInvOwner = await apiJson(baseUrl, `/api/team/teams/${team.id}/invites`, {
+      method: "POST",
+      cookie: adminCookie,
+      body: { role: "owner" },
+    });
+    assert.equal(adminInvOwner.status, 403);
+
+    // Member & Viewer cannot create invites
+    assert.equal(
+      (await apiJson(baseUrl, `/api/team/teams/${team.id}/invites`, { method: "POST", cookie: memberCookie, body: {} })).status,
+      403
+    );
+    assert.equal(
+      (await apiJson(baseUrl, `/api/team/teams/${team.id}/invites`, { method: "POST", cookie: viewerCookie, body: {} })).status,
+      403
+    );
+
+    // Role update via BOTH nested route and shorthand PATCH /api/team/members/:userId/role
+    const promoteToAdmin = await apiJson(baseUrl, `/api/team/members/${member.id}/role`, {
+      method: "PATCH",
+      cookie: adminCookie,
+      body: { teamId: team.id, role: "admin" },
+    });
+    assert.equal(promoteToAdmin.status, 200);
+    assert.equal(promoteToAdmin.data.member.role, "admin");
+
+    const demoteBack = await apiJson(baseUrl, `/api/team/teams/${team.id}/members/${member.id}/role`, {
+      method: "PATCH",
+      cookie: adminCookie,
+      body: { role: "member" },
+    });
+    assert.equal(demoteBack.status, 200);
+    assert.equal(demoteBack.data.member.role, "member");
+
+    // Admin cannot promote anyone to owner or demote owner
+    assert.equal(
+      (await apiJson(baseUrl, `/api/team/members/${member.id}/role`, {
+        method: "PATCH",
+        cookie: adminCookie,
+        body: { teamId: team.id, role: "owner" },
+      })).status,
+      403
+    );
+    assert.equal(
+      (await apiJson(baseUrl, `/api/team/members/${owner.id}/role`, {
+        method: "PATCH",
+        cookie: adminCookie,
+        body: { teamId: team.id, role: "admin" },
+      })).status,
+      403
+    );
+
+    // Last-owner guard blocks owner from demoting themselves
+    const demoteLastOwner = await apiJson(baseUrl, `/api/team/members/${owner.id}/role`, {
+      method: "PATCH",
+      cookie: ownerCookie,
+      body: { teamId: team.id, role: "admin" },
+    });
+    assert.equal(demoteLastOwner.status, 400);
+    assert.equal(demoteLastOwner.data.error, "cannot_demote_last_owner");
+
+    // Viewer can read shared files & copy shared -> personal, but CANNOT write/delete/folder/lock/crib in shared
+    const listAsViewer = await apiJson(baseUrl, `/api/team/files?teamId=${team.id}`, { cookie: viewerCookie });
+    assert.equal(listAsViewer.status, 200);
+    assert.ok(listAsViewer.data.shared.length >= 1);
+    const sharedFileId = listAsViewer.data.shared[0].id;
+
+    const viewerCopyPersonal = await apiJson(baseUrl, `/api/team/files/shared/${sharedFileId}/copy`, {
+      method: "POST",
+      cookie: viewerCookie,
+      body: { targetScope: "personal" },
+    });
+    assert.equal(viewerCopyPersonal.status, 201);
+
+    assert.equal(
+      (await apiJson(baseUrl, "/api/team/files", {
+        method: "POST",
+        cookie: viewerCookie,
+        body: { scope: "shared", teamId: team.id, name: "nope.cnc", source: "// no" },
+      })).status,
+      403
+    );
+    assert.equal(
+      (await apiJson(baseUrl, `/api/team/files/shared/${sharedFileId}`, {
+        method: "PUT",
+        cookie: viewerCookie,
+        body: { source: "// hacked" },
+      })).status,
+      403
+    );
+    assert.equal(
+      (await apiJson(baseUrl, `/api/team/files/shared/${sharedFileId}`, {
+        method: "DELETE",
+        cookie: viewerCookie,
+      })).status,
+      403
+    );
+    assert.equal(
+      (await apiJson(baseUrl, `/api/team/files/shared/${sharedFileId}/lock`, {
+        method: "POST",
+        cookie: viewerCookie,
+        body: {},
+      })).status,
+      403
+    );
+    assert.equal(
+      (await apiJson(baseUrl, "/api/team/folders", {
+        method: "POST",
+        cookie: viewerCookie,
+        body: { scope: "shared", teamId: team.id, path: "denied" },
+      })).status,
+      403
+    );
+  });
+
+  it("generates collision-safe names on copy when targetName is omitted", async () => {
+    const f = await apiJson(baseUrl, "/api/team/files", {
+      method: "POST",
+      cookie: memberCookie,
+      body: { scope: "personal", name: "part.cnc", folder: "copies", source: "// base" },
+    });
+    assert.equal(f.status, 201);
+
+    const c1 = await apiJson(baseUrl, `/api/team/files/personal/${f.data.file.id}/copy`, {
+      method: "POST",
+      cookie: memberCookie,
+      body: { targetScope: "personal", targetFolder: "copies" },
+    });
+    assert.equal(c1.status, 201);
+    assert.equal(c1.data.file.name, "part (copy).cnc");
+
+    const c2 = await apiJson(baseUrl, `/api/team/files/personal/${f.data.file.id}/copy`, {
+      method: "POST",
+      cookie: memberCookie,
+      body: { targetScope: "personal", targetFolder: "copies" },
+    });
+    assert.equal(c2.status, 201);
+    assert.equal(c2.data.file.name, "part (copy 2).cnc");
+
+    const c3 = await apiJson(baseUrl, `/api/team/files/personal/${c1.data.file.id}/copy`, {
+      method: "POST",
+      cookie: memberCookie,
+      body: { targetScope: "personal", targetFolder: "copies" },
+    });
+    assert.equal(c3.status, 201);
+    assert.equal(c3.data.file.name, "part (copy 3).cnc");
+  });
+
+  it("supports persistent folders (empty folders, nested rename, cross-scope move, delete modes) with live WS events", async () => {
+    const wsOwner = await connectNativeWs(port, ownerCookie, `?teamId=${team.id}`);
+    const wsMember = await connectNativeWs(port, memberCookie, `?teamId=${team.id}`);
+    try {
+      await wsOwner.nextJson();
+      await wsMember.nextJson();
+
+      // Create nested empty shared folder aero/blades/op1 -> creates all parent prefixes
+      const cf = await apiJson(baseUrl, "/api/team/folders", {
+        method: "POST",
+        cookie: ownerCookie,
+        body: { scope: "shared", teamId: team.id, path: "aero/blades/op1" },
+      });
+      assert.equal(cf.status, 201);
+      assert.equal(cf.data.folder.path, "aero/blades/op1");
+      assert.deepEqual(
+        cf.data.folders.map((x) => x.path),
+        ["aero", "aero/blades", "aero/blades/op1"]
+      );
+      const evFolderCreated = await wsMember.nextOfType("folder.created");
+      assert.equal(evFolderCreated.folder.path, "aero/blades/op1");
+
+      // GET /api/team/files lists empty folders + implicit folders
+      const list1 = await apiJson(baseUrl, `/api/team/files?teamId=${team.id}`, { cookie: memberCookie });
+      const sharedFolderPaths = list1.data.folders.filter((x) => x.scope === "shared").map((x) => x.path);
+      assert.ok(sharedFolderPaths.includes("aero"));
+      assert.ok(sharedFolderPaths.includes("aero/blades"));
+      assert.ok(sharedFolderPaths.includes("aero/blades/op1"));
+
+      // Put a file inside aero/blades/op1
+      const fOp1 = await apiJson(baseUrl, "/api/team/files", {
+        method: "POST",
+        cookie: memberCookie,
+        body: { scope: "shared", teamId: team.id, name: "blade_op1.cnc", folder: "aero/blades/op1", source: "// op1" },
+      });
+      assert.equal(fOp1.status, 201);
+      await wsOwner.nextOfType("file.created");
+
+      // Rename aero/blades -> aero/impellers (must move nested child folder + file atomically)
+      const ren = await apiJson(baseUrl, "/api/team/folders/rename", {
+        method: "POST",
+        cookie: ownerCookie,
+        body: { scope: "shared", teamId: team.id, oldPath: "aero/blades", newPath: "aero/impellers" },
+      });
+      assert.equal(ren.status, 200);
+      assert.equal(ren.data.movedFileCount, 1);
+      assert.equal(ren.data.files[0].folder, "aero/impellers/op1");
+
+      const evFolderUpdated = await wsMember.nextOfType("folder.updated");
+      assert.equal(evFolderUpdated.oldPath, "aero/blades");
+      assert.equal(evFolderUpdated.newPath, "aero/impellers");
+
+      // Cross-scope folder move: Shared aero/impellers -> Owner's Personal imported/impellers
+      const xMove = await apiJson(baseUrl, "/api/team/folders/rename", {
+        method: "POST",
+        cookie: ownerCookie,
+        body: {
+          scope: "shared",
+          teamId: team.id,
+          oldPath: "aero/impellers",
+          newPath: "imported/impellers",
+          targetScope: "personal",
+        },
+      });
+      assert.equal(xMove.status, 200);
+      assert.equal(xMove.data.scope, "personal");
+      assert.equal(xMove.data.files[0].scope, "personal");
+      assert.equal(xMove.data.files[0].folder, "imported/impellers/op1");
+
+      const evMemberDeleted = await wsMember.nextOfType("folder.deleted");
+      assert.equal(evMemberDeleted.path, "aero/impellers");
+      assert.equal(evMemberDeleted.mode, "move");
+
+      // Delete personal folder with mode='move_to_parent'
+      const delMoveUp = await apiJson(baseUrl, "/api/team/folders", {
+        method: "DELETE",
+        cookie: ownerCookie,
+        body: { scope: "personal", path: "imported/impellers", mode: "move_to_parent" },
+      });
+      assert.equal(delMoveUp.status, 200);
+      assert.equal(delMoveUp.data.parentPath, "imported");
+      assert.equal(delMoveUp.data.affectedFileIds.length, 1);
+
+      const ownerFilesAfter = await apiJson(baseUrl, `/api/team/files?teamId=${team.id}`, { cookie: ownerCookie });
+      const movedUpFile = ownerFilesAfter.data.personal.find((x) => x.id === fOp1.data.file.id);
+      assert.equal(movedUpFile.folder, "imported");
+
+      // Delete personal folder 'imported' with mode='trash' -> soft-deletes file to Trash
+      const delTrash = await apiJson(baseUrl, "/api/team/folders", {
+        method: "DELETE",
+        cookie: ownerCookie,
+        body: { scope: "personal", path: "imported", mode: "trash" },
+      });
+      assert.equal(delTrash.status, 200);
+      assert.equal(delTrash.data.mode, "trash");
+
+      const trashList = await apiJson(baseUrl, `/api/team/trash?teamId=${team.id}`, { cookie: ownerCookie });
+      assert.ok(trashList.data.personal.some((x) => x.id === fOp1.data.file.id));
+    } finally {
+      wsOwner.close();
+      wsMember.close();
+    }
+  });
+
+  it("supports Trash soft-delete preserving versions, restore, permanent purge, and clears presence on delete/move", async () => {
+    const wsOwner = await connectNativeWs(port, ownerCookie, `?teamId=${team.id}`);
+    const wsMember = await connectNativeWs(port, memberCookie, `?teamId=${team.id}`);
+    try {
+      await wsOwner.nextJson();
+      await wsMember.nextJson();
+
+      const cf = await apiJson(baseUrl, "/api/team/files", {
+        method: "POST",
+        cookie: ownerCookie,
+        body: { scope: "shared", teamId: team.id, name: "housing.cnc", folder: "castings", source: "// v1" },
+      });
+      const fid = cf.data.file.id;
+      await wsOwner.nextOfType("file.created");
+      await wsMember.nextOfType("file.created");
+
+      // Add v2 so we can verify version history survives soft-delete + restore!
+      await apiJson(baseUrl, `/api/team/files/shared/${fid}`, {
+        method: "PUT",
+        cookie: memberCookie,
+        body: { source: "// v2", expectedVersion: 1, note: "Second rev" },
+      });
+      await wsOwner.nextOfType("file.updated");
+      await wsMember.nextOfType("file.updated");
+
+      // Member opens and edits file -> presence.state shows editing: true, line: 12
+      wsMember.sendJson({ type: "presence.editing", scope: "shared", teamId: team.id, fileId: fid, editing: true, line: 12 });
+      const presEdit = await wsOwner.nextOfType("presence.state");
+      assert.equal(presEdit.viewers[fid][0].name, "Member Ben");
+      assert.equal(presEdit.viewers[fid][0].editing, true);
+      assert.equal(presEdit.viewers[fid][0].line, 12);
+      await wsMember.nextOfType("presence.state");
+
+      // Soft-delete shared file -> clears presence & moves to Trash
+      const softDel = await apiJson(baseUrl, `/api/team/files/shared/${fid}`, {
+        method: "DELETE",
+        cookie: ownerCookie,
+      });
+      assert.equal(softDel.status, 200);
+      assert.equal(softDel.data.trashed, true);
+      const evDel = await wsOwner.nextOfType("file.deleted");
+      assert.equal(evDel.id, fid);
+      assert.equal(evDel.trashed, true);
+      const presAfterDel = await wsOwner.nextOfType("presence.state");
+      assert.equal(presAfterDel.viewers[fid], undefined);
+
+      // File is gone from active list, present in Trash
+      assert.equal((await apiJson(baseUrl, `/api/team/files/shared/${fid}`, { cookie: ownerCookie })).status, 404);
+      const trash = await apiJson(baseUrl, `/api/team/trash?teamId=${team.id}`, { cookie: memberCookie });
+      const trashedItem = trash.data.shared.find((x) => x.id === fid);
+      assert.ok(trashedItem);
+      assert.equal(trashedItem.deletedByName, "Owner Uma");
+
+      // Restore from Trash -> broadcasts file.created, preserves all 2 versions!
+      const restored = await apiJson(baseUrl, `/api/team/trash/shared/${fid}/restore`, {
+        method: "POST",
+        cookie: memberCookie,
+      });
+      assert.equal(restored.status, 200);
+      assert.equal(restored.data.file.id, fid);
+      const evRestored = await wsOwner.nextOfType("file.created");
+      assert.equal(evRestored.file.id, fid);
+
+      const vers = await apiJson(baseUrl, `/api/team/files/shared/${fid}/versions`, { cookie: ownerCookie });
+      assert.deepEqual(
+        vers.data.versions.map((v) => v.version),
+        [2, 1]
+      );
+
+      // Open again and move OUT of shared -> personal: presence MUST clear!
+      wsMember.sendJson({ type: "presence.open", scope: "shared", teamId: team.id, fileId: fid, editing: true, line: 5 });
+      const presReopen = await wsOwner.nextOfType("presence.state");
+      assert.equal(presReopen.viewers[fid][0].editing, true);
+
+      const movedOut = await apiJson(baseUrl, `/api/team/files/shared/${fid}/move`, {
+        method: "POST",
+        cookie: ownerCookie,
+        body: { targetScope: "personal", targetFolder: "archived" },
+      });
+      assert.equal(movedOut.status, 200);
+      const presAfterMoveOut = await wsOwner.nextOfType("presence.state");
+      assert.equal(presAfterMoveOut.viewers[fid], undefined);
+
+      // Soft-delete personal file then permanently purge from Trash
+      await apiJson(baseUrl, `/api/team/files/personal/${fid}`, { method: "DELETE", cookie: ownerCookie });
+      const purge = await apiJson(baseUrl, `/api/team/trash/personal/${fid}`, { method: "DELETE", cookie: ownerCookie });
+      assert.equal(purge.status, 200);
+      assert.equal(purge.data.permanent, true);
+      const trashAfterPurge = await apiJson(baseUrl, `/api/team/trash?teamId=${team.id}`, { cookie: ownerCookie });
+      assert.ok(!trashAfterPurge.data.personal.some((x) => x.id === fid));
+    } finally {
+      wsOwner.close();
+      wsMember.close();
+    }
+  });
+
+  it("enforces Soft Edit Lock / Check-Out (423 Locked, lock holder write, admin/owner force-unlock) and broadcasts WS file.lock", async () => {
+    const wsOwner = await connectNativeWs(port, ownerCookie, `?teamId=${team.id}`);
+    const wsAdmin = await connectNativeWs(port, adminCookie, `?teamId=${team.id}`);
+    try {
+      await wsOwner.nextJson();
+      await wsAdmin.nextJson();
+
+      const cf = await apiJson(baseUrl, "/api/team/files", {
+        method: "POST",
+        cookie: ownerCookie,
+        body: { scope: "shared", teamId: team.id, name: "safety_part.cnc", source: "// locked test v1" },
+      });
+      const fid = cf.data.file.id;
+      await wsOwner.nextOfType("file.created");
+      await wsAdmin.nextOfType("file.created");
+
+      // Member locks file
+      const lockRes = await apiJson(baseUrl, `/api/team/files/shared/${fid}/lock`, {
+        method: "POST",
+        cookie: memberCookie,
+        body: {},
+      });
+      assert.equal(lockRes.status, 200);
+      assert.equal(lockRes.data.file.lockedBy, member.id);
+      assert.equal(lockRes.data.file.lockedByName, "Member Ben");
+
+      const evLock = await wsOwner.nextOfType("file.lock");
+      assert.equal(evLock.fileId, fid);
+      assert.equal(evLock.lockedBy, member.id);
+      assert.equal(evLock.lockedByName, "Member Ben");
+
+      // Member (lock holder) CAN edit normally
+      const holderPut = await apiJson(baseUrl, `/api/team/files/shared/${fid}`, {
+        method: "PUT",
+        cookie: memberCookie,
+        body: { source: "// member edit v2", expectedVersion: 1 },
+      });
+      assert.equal(holderPut.status, 200);
+
+      // Owner normal PUT without forceUnlock -> 423 Locked
+      const blockedPut = await apiJson(baseUrl, `/api/team/files/shared/${fid}`, {
+        method: "PUT",
+        cookie: ownerCookie,
+        body: { source: "// owner conflict", expectedVersion: 2 },
+      });
+      assert.equal(blockedPut.status, 423);
+      assert.equal(blockedPut.data.error, "file_locked");
+      assert.equal(blockedPut.data.lockedBy, member.id);
+
+      // Admin unlocks without force -> 403; WITH force: true -> 200 + WS file.lock null
+      const noForceUnlock = await apiJson(baseUrl, `/api/team/files/shared/${fid}/unlock`, {
+        method: "POST",
+        cookie: adminCookie,
+        body: {},
+      });
+      assert.equal(noForceUnlock.status, 403);
+
+      const forceUnlock = await apiJson(baseUrl, `/api/team/files/shared/${fid}/unlock`, {
+        method: "POST",
+        cookie: adminCookie,
+        body: { force: true },
+      });
+      assert.equal(forceUnlock.status, 200);
+      assert.equal(forceUnlock.data.file.lockedBy, null);
+      const evUnlock = await wsOwner.nextOfType("file.lock");
+      assert.equal(evUnlock.lockedBy, null);
+      assert.equal(evUnlock.lock, null);
+
+      // Lock again by Member, then Owner saves with forceUnlock: true -> succeeds & clears lock
+      await apiJson(baseUrl, `/api/team/files/shared/${fid}/lock`, { method: "POST", cookie: memberCookie, body: {} });
+      const overridePut = await apiJson(baseUrl, `/api/team/files/shared/${fid}`, {
+        method: "PUT",
+        cookie: ownerCookie,
+        body: { source: "// owner force unlock v3", expectedVersion: 2, forceUnlock: true },
+      });
+      assert.equal(overridePut.status, 200);
+      assert.equal(overridePut.data.file.lockedBy, null);
+    } finally {
+      wsOwner.close();
+      wsAdmin.close();
+    }
+  });
+
+  it("syncs Shared Team Tool Cribs via GET/PUT /api/team/cribs with RBAC, tenant isolation, and live WS crib.updated", async () => {
+    const wsOwner = await connectNativeWs(port, ownerCookie, `?teamId=${team.id}`);
+    const wsOutsider = await connectNativeWs(port, outsiderCookie);
+    try {
+      await wsOwner.nextJson();
+      await wsOutsider.nextJson();
+
+      // Initially empty
+      const crib0 = await apiJson(baseUrl, `/api/team/cribs?teamId=${team.id}`, { cookie: viewerCookie });
+      assert.equal(crib0.status, 200);
+      assert.equal(crib0.data.crib, null);
+
+      // Outsider blocked
+      assert.equal((await apiJson(baseUrl, `/api/team/cribs?teamId=${team.id}`, { cookie: outsiderCookie })).status, 403);
+
+      // Viewer cannot PUT
+      assert.equal(
+        (await apiJson(baseUrl, "/api/team/cribs", {
+          method: "PUT",
+          cookie: viewerCookie,
+          body: { teamId: team.id, crib: { tools: [] } },
+        })).status,
+        403
+      );
+
+      // Member updates crib -> persisted & broadcasts WS crib.updated
+      const sampleCrib = {
+        version: 1,
+        tools: [{ pocket: 1, name: "10mm 4FL Carbide Endmill", diameterMm: 10 }],
+      };
+      const putRes = await apiJson(baseUrl, "/api/team/cribs", {
+        method: "PUT",
+        cookie: memberCookie,
+        body: { teamId: team.id, crib: sampleCrib },
+      });
+      assert.equal(putRes.status, 200);
+      assert.deepEqual(putRes.data.crib, sampleCrib);
+      assert.equal(putRes.data.updatedByName, "Member Ben");
+
+      const evCrib = await wsOwner.nextOfType("crib.updated");
+      assert.equal(evCrib.teamId, team.id);
+      assert.deepEqual(evCrib.crib, sampleCrib);
+      assert.equal(evCrib.updatedByName, "Member Ben");
+
+      // Viewer reads updated crib
+      const crib1 = await apiJson(baseUrl, `/api/team/cribs?teamId=${team.id}`, { cookie: viewerCookie });
+      assert.equal(crib1.status, 200);
+      assert.deepEqual(crib1.data.crib, sampleCrib);
+    } finally {
+      wsOwner.close();
+      wsOutsider.close();
     }
   });
 });
