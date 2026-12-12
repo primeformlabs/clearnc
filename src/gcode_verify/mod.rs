@@ -15,6 +15,7 @@ pub mod lexer;
 pub mod mill3;
 pub mod mill5;
 pub mod millturn;
+pub mod tool_setup;
 
 use std::collections::HashMap;
 
@@ -34,6 +35,7 @@ pub use lexer::DialectSyntax;
 pub use mill3::{verify_mill_gcode, verify_mill_gcode_with_options};
 pub use mill5::verify_mill5_gcode;
 pub use millturn::verify_millturn_gcode;
+pub use tool_setup::{verify_tool_setup_gcode, verify_tool_setup_gcode_with_tooling};
 
 pub(crate) const POS_TOL_MM: f64 = 0.015;
 pub(crate) const ARC_RAD_TOL_MM: f64 = 0.05;
@@ -147,6 +149,30 @@ pub struct GcodeVerificationReport {
 }
 
 impl GcodeVerificationReport {
+    /// Merge an auxiliary program verification result (such as `tool_setup_gcode`)
+    /// into this report, updating aggregate counts and overall `ok` status.
+    pub fn merge_program_result(
+        &mut self,
+        summary: GcodeProgramSummary,
+        issues: Vec<GcodeVerifyIssue>,
+    ) {
+        self.total_replayed_moves += summary.replayed_moves;
+        self.programs.push(summary);
+        self.programs_checked = self.programs.len();
+        self.issues.extend(issues);
+        self.error_count = self
+            .issues
+            .iter()
+            .filter(|i| i.severity == Severity::Error)
+            .count();
+        self.warning_count = self
+            .issues
+            .iter()
+            .filter(|i| i.severity == Severity::Warning)
+            .count();
+        self.ok = self.error_count == 0 && self.programs.iter().all(|p| p.ok);
+    }
+
     /// Append all G-code verification errors/warnings into a `ValidationReport` so callers
     /// inspecting unified diagnostics see exact failing G-code line numbers.
     pub fn append_diagnostics(&self, report: &mut ValidationReport) {
