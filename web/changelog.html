@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.24.4" />
+  <link rel="stylesheet" href="./landing.css?v=0.24.5" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.24.4</span>
+        <span class="brand-tag">v0.24.5</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.24.4
+            Release Notes &middot; ClearNC v0.24.5
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -125,8 +125,38 @@
           </article>
           -->
 
-          <!-- ===== v0.24.4 (LATEST): Companion Tool Setup — Always-On Studio UX, Shop-Floor Auto-Skim Fixes, Full Lathe/Mill-Turn Parity & Independent Verification ===== -->
-          <article id="v0.24.4" class="release-entry latest" data-categories="gcode sim language">
+          <!-- ===== v0.24.5 (LATEST): Live WebSocket Cloud Sync, Hierarchical Folder Tree, Personal <-> Shared Drag-and-Drop, Trash, Visual Diff, Edit Locks & 4-Tier RBAC ===== -->
+          <article id="v0.24.5" class="release-entry latest" data-categories="language sim gcode">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.24.5" target="_blank" rel="noopener noreferrer">v0.24.5</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 12, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-language">Cloud &amp; Collaboration</span>
+                <span class="release-tag tag-sim">Workspace &amp; UX</span>
+                <span class="release-tag tag-gcode">Sync &amp; Safety</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Real-Time Team Cloud Collaboration &amp; Workspace Organization</span>
+                  <h2>Live WebSocket Cloud Sync, Hierarchical Folder Tree, Personal &harr; Shared Drag-and-Drop, Trash, Visual Diff, Edit Locks &amp; 4-Tier RBAC</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge fixed">Fixed</span><span><strong>Live WebSocket Cloud Sync &amp; Instant UI Updates (Issue #60 Phase 1):</strong> Fixes the RFC 6455 &sect;1.3 <code>WS_GUID</code> handshake bug in <code>deploy/node-team</code> that caused browsers to stay stuck in <em>ClearNC Cloud &middot; Reconnecting&hellip;</em>, adds server/client ping-pong keepalive &amp; dead-socket eviction, adds <code>visibilitychange</code>/<code>online</code> auto-resync and 12 s HTTP fallback polling, flushes unsaved edits before Copy, auto-expands &amp; highlights Copy/Move destinations, adds collision-safe Copy naming (<code>name (copy).cnc</code>), and fixes Mobile <code>+ New</code> in Cloud Mode.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>True Hierarchical Folder Tree, Personal &harr; Shared Drag-and-Drop &amp; Trash (Issue #60 Phase 2):</strong> Adds persistent <code>team_folders</code> (supporting empty folders, nested collapsible folder trees, folder create/rename/move/delete across Personal and Teams), fixes drag-to-root and cross-scope drops with 400 ms hover auto-expand and folder dragging, adds a desktop &amp; mobile <strong>Move / Copy to Folder &amp; Team</strong> modal, and adds soft-delete <strong>Trash</strong> preserving full version history with one-click Restore or permanent Delete.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Visual Line-by-Line Diff, Commit Notes, Live Editing Presence, Edit Locks &amp; 4-Tier RBAC (Issue #60 Phase 3 Core):</strong> Adds unified line-by-line Visual Diff in both Conflict Resolution and Version History (<em>Diff vs Current</em> / <em>Diff vs Previous</em>), optional Save Commit Notes, live <em>Editing&hellip;</em> presence with cursor line, Soft Edit Lock / Check-Out (<code>423 file_locked</code> + owner/admin Force Unlock), full 4-tier RBAC (<code>owner</code>, <code>admin</code>, <code>member</code>, read-only <code>viewer</code>) with live role management, and Shared Team Tool Cribs backend sync APIs.</span></li>
+                <li><span class="change-badge verified">Verified</span><span>Full verification pass across <code>node-team</code> cloud backend tests (17/17 including RFC 6455 test vector &amp; native <code>WebSocket</code> live sync), Team Workspace Client tests (17/17), Mobile Shell &amp; PWA (9/9), 30/30 JS files, Rust unit suite (180/180), and <code>v0.24.5</code> WASM (55/55 machines, 19/19 examples). <em>Note: redeploy/restart <code>clearnc-cloud-node</code> so the live WebSocket and new APIs take effect on production.</em></span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html">Open ClearNC Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.24.4: Companion Tool Setup — Always-On Studio UX, Shop-Floor Auto-Skim Fixes, Full Lathe/Mill-Turn Parity & Independent Verification ===== -->
+          <article id="v0.24.4" class="release-entry" data-categories="gcode sim language">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.24.4" target="_blank" rel="noopener noreferrer">v0.24.4</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 12, 2026</span>
@@ -139,7 +169,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; Companion One-Time Tool Setup Engine, Studio UX &amp; Safety Verifier</span>
+                  <span class="release-kicker">Companion One-Time Tool Setup Engine, Studio UX &amp; Safety Verifier</span>
                   <h2>Always-On Companion Tool Setup, Interactive Per-Tool Skip Chips, All-5-Dialect Auto-Skim, Mill-Turn Parity &amp; Independent Safety Verification</h2>
                 </div>
               </div>
@@ -2239,7 +2269,7 @@
           <span class="brand">
             <span>ClearNC</span>
           </span>
-          <span>v0.24.4 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
+          <span>v0.24.5 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
         </div>
 
         <div class="footer-links">
@@ -2254,6 +2284,6 @@
     </div>
   </footer>
 
-  <script src="./landing.js?v=0.24.4"></script>
+  <script src="./landing.js?v=0.24.5"></script>
 </body>
 </html>
