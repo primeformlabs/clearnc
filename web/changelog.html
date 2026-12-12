@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.24.2" />
+  <link rel="stylesheet" href="./landing.css?v=0.24.3" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.24.2</span>
+        <span class="brand-tag">v0.24.3</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.24.2
+            Release Notes &middot; ClearNC v0.24.3
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -125,8 +125,40 @@
           </article>
           -->
 
-          <!-- ===== v0.24.2 (LATEST): 60fps Incremental WebGL, Inline Physics & Closed-Loop NC Verify, Fixture/Spindle Fidelity, Proving/Setup Card & Hardened PR #51 ===== -->
-          <article id="v0.24.2" class="release-entry latest" data-categories="sim gcode language">
+          <!-- ===== v0.24.3 (LATEST): Corner-Datum Adaptive Safety, 90-deg Side-Flip Part Datums, Stepped-Cavity Reach/Holder & Face-Mill Step-Down/Nose-Radius ===== -->
+          <article id="v0.24.3" class="release-entry latest" data-categories="gcode sim language">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.24.3" target="_blank" rel="noopener noreferrer">v0.24.3</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 12, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-gcode">G-Code &amp; Verification</span>
+                <span class="release-tag tag-sim">3D Simulation</span>
+                <span class="release-tag tag-language">Language &amp; Editor</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Shop-Floor Corner-Datum, Multi-Setup &amp; Milling Physics Fixes</span>
+                  <h2>Corner-Datum Adaptive Safety, 90&deg; Side-Flip Part Datums, Stepped-Cavity Reach/Holder Clearance, Face-Mill Step-Down Ceiling &amp; Narrow-Slot G41/G40</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge fixed">Fixed</span><span><strong>Corner-Datum <code>adaptive_rough</code> Frame Alignment (Issue #55):</strong> Keeps the pre-shift stock bounding box in the internal stock-center frame prior to final G54/G55 datum translation, eliminating off-center adaptive clipping, open-pocket entry distortion, and false <code>CNC-SIM01</code>/<code>CNC-SIM05</code> spikes across all <code>stock_*</code> and Op 2 <code>part_*</code> corner datums.</span></li>
+                <li><span class="change-badge fixed">Fixed</span><span><strong>Stepped-Cavity Reach &amp; Holder Clearance (Issue #56):</strong> Tracks chronological prior cleared stock surfaces in <code>CNC-M05</code> (tool flute/reach depth) and <code>CNC-M12</code> (stepped holder clearance) with top-down continuity, open-side extrusion, stock-to-leave allowances, and island preservation — allowing valid stepped L-cavities while strictly rejecting genuine holder crashes and un-roughed recessed cuts.</span></li>
+                <li><span class="change-badge fixed">Fixed</span><span><strong>90&deg; Side-Flip <code>part_*</code> Datum Projection &amp; Guardrail (Issue #57):</strong> Projects machined 3D stock planes through full <code>Mat3i</code> setup rotations across all 6 orientations (<code>+Z</code>, <code>-Z</code>, <code>+Y</code>, <code>-Y</code>, <code>+X</code>, <code>-X</code> and composed flips), rejects selective local-pad <code>face_mill</code> ops as full datum faces, and emits a hard <code>CNC-M15</code> (<code>unresolved_part_datum_edge</code>) error instead of silently falling back on unmachined edges.</span></li>
+                <li><span class="change-badge fixed">Fixed</span><span><strong>Face-Mill <code>step_down</code> Ceiling &amp; Insert <code>corner_rad</code> Plowing Advisory (Issue #58):</strong> Enforces <code>ap &le; step_down</code> via <code>ceil(depth / step_down)</code> in both staged and unstaged <code>face_mill</code> while preserving exact multiples and golden G-code bytes, adds optional <code>corner_rad</code> and <code>lead_angle</code> face-mill tool fields, and upgrades <code>CNC-M14</code> (<code>face_mill_min_doc_plowing</code>) and Process Health advisories for work-hardening alloys.</span></li>
+                <li><span class="change-badge fixed">Fixed</span><span><strong>Narrow-Slot Centerline G41/G40 &amp; Cross-Op Split <code>face_mill</code> Clustering (Issue #53):</strong> Caps Wear-mode internal arc+linear lead-in/out inward reach at exact slot centerline with &ge;0.20 mm G41/G40 startup/cancel moves and extends cross-op region-first clustering to consecutive split <code>face_mill</code> rough+finish operations.</span></li>
+                <li><span class="change-badge verified">Verified</span><span>Full verification pass across all Rust unit/integration/golden suites (including 19 new regression tests for Issues #55&ndash;#58), 55/55 machines, 19/19 Studio WASM examples, and Mobile Studio/PWA version lock.</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html?example=mocha01_bedplate_multistage_mill3">Try in Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.24.2: 60fps Incremental WebGL, Inline Physics & Closed-Loop NC Verify, Fixture/Spindle Fidelity, Proving/Setup Card & Hardened PR #51 ===== -->
+          <article id="v0.24.2" class="release-entry" data-categories="sim gcode language">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.24.2" target="_blank" rel="noopener noreferrer">v0.24.2</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 11, 2026</span>
@@ -139,7 +171,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; 60 fps Visualizer, Closed-Loop Verification &amp; Shop-Floor Proving</span>
+                  <span class="release-kicker">60 fps Visualizer, Closed-Loop Verification &amp; Shop-Floor Proving</span>
                   <h2>60 fps Incremental WebGL Visualizer, Inline Voxel Cutting Physics, Closed-Loop .nc Replay, First-Article Proving &amp; Pre-Flight Setup Cards</h2>
                 </div>
               </div>
@@ -2176,7 +2208,7 @@
           <span class="brand">
             <span>ClearNC</span>
           </span>
-          <span>v0.24.2 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
+          <span>v0.24.3 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
         </div>
 
         <div class="footer-links">
@@ -2191,6 +2223,6 @@
     </div>
   </footer>
 
-  <script src="./landing.js?v=0.24.2"></script>
+  <script src="./landing.js?v=0.24.3"></script>
 </body>
 </html>
