@@ -20,6 +20,8 @@ const DEFAULT_PROBE_TIMEOUT_MS = 2500;
 const DEFAULT_PING_INTERVAL_MS = 25000;
 const DEFAULT_RECONNECT_BASE_MS = 1000;
 const DEFAULT_RECONNECT_MAX_MS = 15000;
+const DEFAULT_FALLBACK_POLL_MS = 12000;
+const DEFAULT_PONG_TIMEOUT_MULTIPLIER = 2;
 
 export class TeamConflictError extends Error {
   /**
@@ -32,6 +34,22 @@ export class TeamConflictError extends Error {
     this.code = 'conflict';
     this.status = 409;
     this.current = current;
+  }
+}
+
+export class TeamLockedError extends Error {
+  /**
+   * @param {object} [lockInfo]
+   * @param {string} [message]
+   */
+  constructor(lockInfo = {}, message = 'File is currently locked for editing by another teammate') {
+    super(message);
+    this.name = 'TeamLockedError';
+    this.code = 'file_locked';
+    this.status = 423;
+    this.lockedBy = lockInfo?.lockedBy ?? lockInfo?.locked_by ?? null;
+    this.lockedByName = lockInfo?.lockedByName ?? lockInfo?.locked_by_name ?? null;
+    this.lockedAt = lockInfo?.lockedAt ?? lockInfo?.locked_at ?? null;
   }
 }
 
@@ -198,6 +216,18 @@ export function normalizeFileRecord(raw) {
   if (!id) return null;
   const scope = normalizeScope(raw.scope);
   const versionNum = Number(raw.version);
+  const rawLockedBy = raw.lockedBy ?? raw.locked_by ?? null;
+  const lockedBy =
+    rawLockedBy && typeof rawLockedBy === 'object'
+      ? String(rawLockedBy.id || rawLockedBy.userId || '').trim() || null
+      : rawLockedBy
+        ? String(rawLockedBy).trim()
+        : null;
+  const lockedByName =
+    (rawLockedBy && typeof rawLockedBy === 'object' ? rawLockedBy.name : null) ??
+    raw.lockedByName ??
+    raw.locked_by_name ??
+    null;
   const record = {
     id,
     scope,
@@ -212,11 +242,59 @@ export function normalizeFileRecord(raw) {
     updatedBy: normalizeUser(raw.updatedBy ?? raw.updated_by),
     createdAt: raw.createdAt ?? raw.created_at ?? null,
     updatedAt: raw.updatedAt ?? raw.updated_at ?? null,
+    lockedBy,
+    lockedByName: lockedByName ? String(lockedByName).trim() : null,
+    lockedAt: raw.lockedAt ?? raw.locked_at ?? null,
+    deletedAt: raw.deletedAt ?? raw.deleted_at ?? null,
+    deletedBy: raw.deletedBy ?? raw.deleted_by ?? null,
+    deletedByName: raw.deletedByName ?? raw.deleted_by_name ?? null,
   };
-  if (typeof raw.source === 'string') {
-    record.source = raw.source;
+  if (raw.note !== undefined && raw.note !== null) {
+    record.note = String(raw.note);
+  }
+  const src =
+    typeof raw.source === 'string'
+      ? raw.source
+      : typeof raw.content === 'string'
+        ? raw.content
+        : undefined;
+  if (src !== undefined) {
+    record.source = src;
   }
   return record;
+}
+
+/**
+ * Normalize a persistent folder descriptor from `/api/team/files` or `/api/team/folders`.
+ * Accepts either a string path or an object `{ id?, scope?, teamId?, path, createdAt?, updatedAt? }`.
+ * @param {any} raw
+ * @param {'personal'|'shared'} [fallbackScope='personal']
+ */
+export function normalizeFolderRecord(raw, fallbackScope = 'personal') {
+  if (!raw) return null;
+  if (typeof raw === 'string') {
+    const path = normalizeFolderPath(raw);
+    if (!path) return null;
+    return {
+      id: null,
+      scope: normalizeScope(fallbackScope),
+      teamId: null,
+      path,
+      createdAt: null,
+      updatedAt: null,
+    };
+  }
+  if (typeof raw !== 'object') return null;
+  const path = normalizeFolderPath(raw.path ?? raw.folder ?? '');
+  if (!path) return null;
+  return {
+    id: raw.id ? String(raw.id) : null,
+    scope: normalizeScope(raw.scope ?? fallbackScope),
+    teamId: raw.teamId ?? raw.team_id ?? null,
+    path,
+    createdAt: raw.createdAt ?? raw.created_at ?? null,
+    updatedAt: raw.updatedAt ?? raw.updated_at ?? null,
+  };
 }
 
 /**
@@ -310,6 +388,322 @@ export function groupFilesByFolder(files = []) {
   return { root, folders };
 }
 
+/**
+ * Build a true recursive hierarchical folder tree merging both backend explicit folders
+ * (including empty folders) and implicit folder paths derived from files.
+ * @param {Array<object>} [files=[]]
+ * @param {Array<string|object>} [explicitFolders=[]]
+ * @returns {{ root: Array<object>, folders: Array<object>, allFolderPaths: Array<string> }}
+ */
+export function buildFolderTree(files = [], explicitFolders = []) {
+  const root = [];
+  const nodeByPath = new Map();
+
+  const ensureNode = (rawPath, { explicit = false, id = null } = {}) => {
+    const clean = normalizeFolderPath(rawPath);
+    if (!clean) return null;
+    const parts = clean.split('/');
+    let curPath = '';
+    let parentNode = null;
+    for (let i = 0; i < parts.length; i++) {
+      curPath = curPath ? `${curPath}/${parts[i]}` : parts[i];
+      let node = nodeByPath.get(curPath);
+      if (!node) {
+        node = {
+          name: parts[i],
+          path: curPath,
+          depth: i,
+          files: [],
+          children: [],
+          totalFileCount: 0,
+          explicit: false,
+          id: null,
+        };
+        nodeByPath.set(curPath, node);
+        if (parentNode) {
+          parentNode.children.push(node);
+        }
+      }
+      if (i === parts.length - 1) {
+        if (explicit) node.explicit = true;
+        if (id && !node.id) node.id = id;
+      }
+      parentNode = node;
+    }
+    return parentNode;
+  };
+
+  for (const entry of explicitFolders || []) {
+    if (!entry) continue;
+    if (typeof entry === 'string') {
+      ensureNode(entry, { explicit: true });
+    } else if (typeof entry === 'object' && entry.path) {
+      ensureNode(entry.path, { explicit: true, id: entry.id || null });
+    }
+  }
+
+  for (const f of files || []) {
+    if (!f) continue;
+    const folderPath = normalizeFolderPath(f.folder || '');
+    if (!folderPath) {
+      root.push(f);
+    } else {
+      const node = ensureNode(folderPath);
+      if (node) node.files.push(f);
+    }
+  }
+
+  const finalizeNode = (node) => {
+    node.children.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
+    let count = node.files.length;
+    for (const child of node.children) {
+      count += finalizeNode(child);
+    }
+    node.totalFileCount = count;
+    return count;
+  };
+
+  const topFolders = [];
+  for (const node of nodeByPath.values()) {
+    if (node.depth === 0) {
+      finalizeNode(node);
+      topFolders.push(node);
+    }
+  }
+  topFolders.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
+
+  const allFolderPaths = Array.from(nodeByPath.keys()).sort((a, b) =>
+    a.localeCompare(b, undefined, { sensitivity: 'base' })
+  );
+
+  return { root, folders: topFolders, allFolderPaths };
+}
+
+/**
+ * Pure Drag-and-Drop destination resolver for both files and folders.
+ * Fixes the drag-to-root bug: dropping onto section root (no folder target) ALWAYS targets `''`,
+ * never reusing `drag.folder`.
+ * @param {{ drag: object|null, targetScope: string, dropFolderPath?: string|null, hasActiveTeam?: boolean, isMultiTenant?: boolean }} params
+ */
+export function resolveTeamDropTarget({
+  drag,
+  targetScope,
+  dropFolderPath = null,
+  hasActiveTeam = true,
+  isMultiTenant = false,
+} = {}) {
+  if (!drag || !targetScope) return { valid: false, reason: 'missing' };
+  const dstScope = normalizeScope(targetScope);
+  const srcScope = normalizeScope(drag.scope);
+
+  if (dstScope === 'shared' && isMultiTenant && !hasActiveTeam) {
+    return { valid: false, reason: 'no_active_team' };
+  }
+
+  const kind = drag.kind === 'folder' ? 'folder' : 'file';
+  const dstFolder =
+    dropFolderPath !== null && dropFolderPath !== undefined
+      ? normalizeFolderPath(dropFolderPath)
+      : '';
+
+  if (kind === 'folder') {
+    const oldPath = normalizeFolderPath(drag.path || '');
+    if (!oldPath) return { valid: false, reason: 'missing_path' };
+    if (
+      dstScope === srcScope &&
+      (dstFolder === oldPath || dstFolder.startsWith(`${oldPath}/`))
+    ) {
+      return { valid: false, reason: 'descendant' };
+    }
+    const leaf = oldPath.split('/').pop();
+    const newPath = dstFolder ? `${dstFolder}/${leaf}` : leaf;
+    if (dstScope === srcScope && newPath === oldPath) {
+      return { valid: false, reason: 'same_location' };
+    }
+    return {
+      valid: true,
+      kind: 'folder',
+      sourceScope: srcScope,
+      targetScope: dstScope,
+      oldPath,
+      newPath,
+      targetParent: dstFolder,
+    };
+  }
+
+  const srcFolder = normalizeFolderPath(drag.folder || '');
+  if (dstScope === srcScope && dstFolder === srcFolder) {
+    return { valid: false, reason: 'same_location' };
+  }
+  return {
+    valid: true,
+    kind: 'file',
+    sourceScope: srcScope,
+    targetScope: dstScope,
+    targetFolder: dstFolder,
+  };
+}
+
+/**
+ * Zero-dependency line-by-line diff engine using LCS with fast prefix/suffix trimming.
+ * Suitable for CNC `.cnc` programs in Conflict Resolution and Version History modals.
+ * @param {string} oldText
+ * @param {string} newText
+ * @param {{ maxCells?: number }} [options]
+ */
+export function computeLineDiff(oldText = '', newText = '', { maxCells = 1200000 } = {}) {
+  const normOld = String(oldText ?? '').replace(/\r\n/g, '\n');
+  const normNew = String(newText ?? '').replace(/\r\n/g, '\n');
+  const a = normOld === '' ? [] : normOld.split('\n');
+  const b = normNew === '' ? [] : normNew.split('\n');
+
+  if (normOld === normNew) {
+    return {
+      same: true,
+      added: 0,
+      removed: 0,
+      unchanged: a.length,
+      lines: a.map((text, idx) => ({
+        type: 'equal',
+        oldLine: idx + 1,
+        newLine: idx + 1,
+        text,
+      })),
+    };
+  }
+
+  let start = 0;
+  const minLen = Math.min(a.length, b.length);
+  while (start < minLen && a[start] === b[start]) start++;
+
+  let endA = a.length - 1;
+  let endB = b.length - 1;
+  while (endA >= start && endB >= start && a[endA] === b[endB]) {
+    endA--;
+    endB--;
+  }
+
+  const lines = [];
+  for (let i = 0; i < start; i++) {
+    lines.push({ type: 'equal', oldLine: i + 1, newLine: i + 1, text: a[i] });
+  }
+
+  const midA = a.slice(start, endA + 1);
+  const midB = b.slice(start, endB + 1);
+  const m = midA.length;
+  const n = midB.length;
+
+  let added = 0;
+  let removed = 0;
+  let unchanged = start + (a.length - 1 - endA);
+
+  if (m === 0) {
+    for (let j = 0; j < n; j++) {
+      lines.push({ type: 'add', oldLine: null, newLine: start + j + 1, text: midB[j] });
+      added++;
+    }
+  } else if (n === 0) {
+    for (let i = 0; i < m; i++) {
+      lines.push({ type: 'remove', oldLine: start + i + 1, newLine: null, text: midA[i] });
+      removed++;
+    }
+  } else if (m * n <= maxCells) {
+    // Classic LCS DP table stored in flat Uint32Array for speed & low GC
+    const cols = n + 1;
+    const dp = new Uint32Array((m + 1) * cols);
+    for (let i = m - 1; i >= 0; i--) {
+      const rowOff = i * cols;
+      const nextRowOff = (i + 1) * cols;
+      for (let j = n - 1; j >= 0; j--) {
+        if (midA[i] === midB[j]) {
+          dp[rowOff + j] = dp[nextRowOff + j + 1] + 1;
+        } else {
+          const down = dp[nextRowOff + j];
+          const right = dp[rowOff + j + 1];
+          dp[rowOff + j] = down >= right ? down : right;
+        }
+      }
+    }
+
+    let i = 0;
+    let j = 0;
+    while (i < m && j < n) {
+      if (midA[i] === midB[j]) {
+        lines.push({
+          type: 'equal',
+          oldLine: start + i + 1,
+          newLine: start + j + 1,
+          text: midA[i],
+        });
+        unchanged++;
+        i++;
+        j++;
+      } else if (dp[(i + 1) * cols + j] >= dp[i * cols + j + 1]) {
+        lines.push({ type: 'remove', oldLine: start + i + 1, newLine: null, text: midA[i] });
+        removed++;
+        i++;
+      } else {
+        lines.push({ type: 'add', oldLine: null, newLine: start + j + 1, text: midB[j] });
+        added++;
+        j++;
+      }
+    }
+    while (i < m) {
+      lines.push({ type: 'remove', oldLine: start + i + 1, newLine: null, text: midA[i] });
+      removed++;
+      i++;
+    }
+    while (j < n) {
+      lines.push({ type: 'add', oldLine: null, newLine: start + j + 1, text: midB[j] });
+      added++;
+      j++;
+    }
+  } else {
+    // Graceful linear fallback for very large files
+    for (let i = 0; i < m; i++) {
+      lines.push({ type: 'remove', oldLine: start + i + 1, newLine: null, text: midA[i] });
+      removed++;
+    }
+    for (let j = 0; j < n; j++) {
+      lines.push({ type: 'add', oldLine: null, newLine: start + j + 1, text: midB[j] });
+      added++;
+    }
+  }
+
+  for (let i = endA + 1, j = endB + 1; i < a.length; i++, j++) {
+    lines.push({ type: 'equal', oldLine: i + 1, newLine: j + 1, text: a[i] });
+  }
+
+  return {
+    same: added === 0 && removed === 0,
+    added,
+    removed,
+    unchanged,
+    lines,
+  };
+}
+
+/**
+ * Decide how Studio should react to a live incoming `file.updated` event for an open file.
+ * @param {{ activeFile: object|null, incomingFile: object|null, isDirty: boolean, isSaving: boolean }} params
+ * @returns {'ignore'|'apply_live'|'conflict'}
+ */
+export function decideRemoteFileUpdateAction({
+  activeFile,
+  incomingFile,
+  isDirty = false,
+  isSaving = false,
+} = {}) {
+  if (!activeFile || !incomingFile) return 'ignore';
+  if (normalizeScope(activeFile.scope) !== normalizeScope(incomingFile.scope)) return 'ignore';
+  if (String(activeFile.id) !== String(incomingFile.id)) return 'ignore';
+  const curVer = Number(activeFile.version) || 0;
+  const nextVer = Number(incomingFile.version) || 0;
+  if (nextVer <= curVer) return 'ignore';
+  if (!isDirty && !isSaving) return 'apply_live';
+  return 'conflict';
+}
+
 function sortFilesDesc(list) {
   return list.slice().sort((a, b) => {
     const ta = Date.parse(a?.updatedAt || '') || Number(a?.updatedAt) || 0;
@@ -348,8 +742,13 @@ export class TeamWorkspaceClient {
     fetchImpl = null,
     WebSocketImpl = null,
     locationObj = null,
+    windowObj = null,
+    documentObj = null,
+    nowImpl = null,
     probeTimeoutMs = DEFAULT_PROBE_TIMEOUT_MS,
     pingIntervalMs = DEFAULT_PING_INTERVAL_MS,
+    pongTimeoutMultiplier = DEFAULT_PONG_TIMEOUT_MULTIPLIER,
+    fallbackPollIntervalMs = DEFAULT_FALLBACK_POLL_MS,
     reconnectBaseMs = DEFAULT_RECONNECT_BASE_MS,
     reconnectMaxMs = DEFAULT_RECONNECT_MAX_MS,
     setTimeoutImpl = null,
@@ -360,10 +759,15 @@ export class TeamWorkspaceClient {
     this._apiBase = String(apiBase || '').replace(/\/+$/, '');
     this._fetch = fetchImpl || (typeof fetch === 'function' ? fetch.bind(globalThis) : null);
     this._WebSocket = WebSocketImpl || (typeof WebSocket === 'function' ? WebSocket : null);
-    this._location = locationObj || (typeof window !== 'undefined' ? window.location : null);
+    this._window = windowObj || (typeof window !== 'undefined' ? window : null);
+    this._document = documentObj || (typeof document !== 'undefined' ? document : null);
+    this._location = locationObj || (this._window ? this._window.location : null);
+    this._now = nowImpl || (() => Date.now());
 
     this._probeTimeoutMs = probeTimeoutMs;
     this._pingIntervalMs = pingIntervalMs;
+    this._pongTimeoutMultiplier = pongTimeoutMultiplier;
+    this._fallbackPollIntervalMs = fallbackPollIntervalMs;
     this._reconnectBaseMs = reconnectBaseMs;
     this._reconnectMaxMs = reconnectMaxMs;
 
@@ -378,6 +782,8 @@ export class TeamWorkspaceClient {
     this.teams = [];
     this.activeTeamId = null;
     this.files = { personal: [], shared: [] };
+    this.folders = { personal: [], shared: [] };
+    this.crib = null;
     this.viewers = {};
     this.wsState = 'disconnected'; // 'disconnected' | 'connecting' | 'connected' | 'reconnecting'
 
@@ -387,7 +793,14 @@ export class TeamWorkspaceClient {
     this._reconnectAttempt = 0;
     this._reconnectTimer = null;
     this._pingTimer = null;
+    this._fallbackPollTimer = null;
+    this._refreshFilesPromise = null;
+    this._lifecycleBound = false;
+    this._onVisibilityChange = null;
+    this._onOnline = null;
     this._openPresenceFileId = null;
+    this._openPresenceEditing = false;
+    this._openPresenceLine = null;
     this._lastPongAt = 0;
     this._listeners = new Map();
   }
@@ -565,6 +978,14 @@ export class TeamWorkspaceClient {
       throw err;
     }
 
+    if (res.status === 423) {
+      const lockerName = data?.lockedByName || data?.locked_by_name || 'another teammate';
+      throw new TeamLockedError(
+        data || {},
+        data?.message || `File is locked for editing by ${lockerName}`
+      );
+    }
+
     if (!res.ok) {
       const err = new Error(data?.error || data?.message || `HTTP ${res.status}`);
       err.status = res.status;
@@ -685,8 +1106,12 @@ export class TeamWorkspaceClient {
     this.teams = [];
     this.activeTeamId = null;
     this.files = { personal: [], shared: [] };
+    this.folders = { personal: [], shared: [] };
+    this.crib = null;
     this.viewers = {};
     this._openPresenceFileId = null;
+    this._openPresenceEditing = false;
+    this._openPresenceLine = null;
     return { ok: true };
   }
 
@@ -861,6 +1286,83 @@ export class TeamWorkspaceClient {
   }
 
   /**
+   * Update a team member's RBAC role (`PATCH /api/team/teams/:teamId/members/:userId/role`).
+   * Valid roles: `'owner' | 'admin' | 'member' | 'viewer'`.
+   */
+  async updateMemberRole(teamId = this.activeTeamId, memberId, role) {
+    if (!teamId || !memberId || !role) {
+      throw new Error('Team ID, member ID, and role are required');
+    }
+    const cleanRole = String(role).trim().toLowerCase();
+    const { data } = await this._requestJson(
+      `/api/team/teams/${encodeURIComponent(teamId)}/members/${encodeURIComponent(memberId)}/role`,
+      { method: 'PATCH', body: { role: cleanRole, teamId } }
+    );
+    const member = normalizeTeamMember(data?.member ?? { id: memberId, role: cleanRole });
+    if (this.user?.id && memberId === this.user.id) {
+      this.teams = this.teams.map((t) =>
+        t.id === teamId ? { ...t, role: member?.role || cleanRole } : t
+      );
+      this._emit('teams-changed', { teams: this.teams, activeTeamId: this.activeTeamId });
+    }
+    return { ok: true, teamId, member };
+  }
+
+  _normalizeFoldersPayload(rawFolders) {
+    const personalMap = new Map();
+    const sharedMap = new Map();
+    const addRec = (entry, fallbackScope) => {
+      const rec = normalizeFolderRecord(entry, fallbackScope);
+      if (!rec) return;
+      const target = rec.scope === 'shared' ? sharedMap : personalMap;
+      if (!target.has(rec.path) || (rec.id && !target.get(rec.path).id)) {
+        target.set(rec.path, rec);
+      }
+    };
+    if (Array.isArray(rawFolders)) {
+      for (const item of rawFolders) addRec(item, 'personal');
+    } else if (rawFolders && typeof rawFolders === 'object') {
+      if (Array.isArray(rawFolders.personal)) {
+        for (const item of rawFolders.personal) addRec(item, 'personal');
+      }
+      if (Array.isArray(rawFolders.shared)) {
+        for (const item of rawFolders.shared) addRec(item, 'shared');
+      }
+    }
+    const sortFn = (a, b) => a.path.localeCompare(b.path, undefined, { sensitivity: 'base' });
+    return {
+      personal: Array.from(personalMap.values()).sort(sortFn),
+      shared: Array.from(sharedMap.values()).sort(sortFn),
+    };
+  }
+
+  _upsertFolderInCache(scope, folderRec) {
+    const sc = normalizeScope(scope);
+    const norm = normalizeFolderRecord(folderRec, sc);
+    if (!norm) return;
+    const parts = norm.path.split('/');
+    const list = this.folders[sc].slice();
+    let cur = '';
+    for (let i = 0; i < parts.length; i++) {
+      cur = cur ? `${cur}/${parts[i]}` : parts[i];
+      const existingIdx = list.findIndex((f) => f.path === cur);
+      if (existingIdx >= 0) {
+        if (i === parts.length - 1 && norm.id && !list[existingIdx].id) {
+          list[existingIdx] = { ...list[existingIdx], ...norm };
+        }
+      } else {
+        list.push(
+          i === parts.length - 1
+            ? norm
+            : { id: null, scope: sc, teamId: norm.teamId, path: cur, createdAt: null, updatedAt: null }
+        );
+      }
+    }
+    list.sort((a, b) => a.path.localeCompare(b.path, undefined, { sensitivity: 'base' }));
+    this.folders[sc] = list;
+  }
+
+  /**
    * Fetch Personal and Shared file metadata (`GET /api/team/files` or `?teamId=<id>`).
    */
   async listFiles(teamId = undefined) {
@@ -880,10 +1382,23 @@ export class TeamWorkspaceClient {
         .map((r) => normalizeFileRecord({ ...r, scope: 'shared' }))
         .filter(Boolean)
     );
+    const folders = this._normalizeFoldersPayload(data?.folders);
     const resolvedTeamId = data?.teamId ?? effectiveTeamId ?? null;
     this.files = { personal, shared };
-    this._emit('files-synced', { personal, shared, teamId: resolvedTeamId });
-    return { personal, shared, teamId: resolvedTeamId };
+    this.folders = folders;
+    this._emit('files-synced', { personal, shared, folders, teamId: resolvedTeamId });
+    return { personal, shared, folders, teamId: resolvedTeamId };
+  }
+
+  /**
+   * Deduplicated file/folder refresh used by visibilitychange, online, reconnect, and fallback polling.
+   */
+  async refreshFiles(teamId = undefined) {
+    if (this._refreshFilesPromise) return this._refreshFilesPromise;
+    this._refreshFilesPromise = this.listFiles(teamId).finally(() => {
+      this._refreshFilesPromise = null;
+    });
+    return this._refreshFilesPromise;
   }
 
   /**
@@ -949,6 +1464,7 @@ export class TeamWorkspaceClient {
       body.expectedVersion = Number(patch.expectedVersion);
     }
     if (patch.force === true) body.force = true;
+    if (patch.forceUnlock === true) body.forceUnlock = true;
 
     try {
       const { data } = await this._requestJson(
@@ -968,16 +1484,278 @@ export class TeamWorkspaceClient {
   }
 
   /**
-   * Delete a file (`DELETE /api/team/files/:scope/:id`).
+   * Delete (soft-delete to Trash by default, or hard-delete with `{ permanent: true }`) a file.
    */
-  async deleteFile(scope, id) {
+  async deleteFile(scope, id, { permanent = false } = {}) {
     const sc = normalizeScope(scope);
+    const qs = permanent ? '?permanent=1' : '';
     const { data } = await this._requestJson(
-      `/api/team/files/${encodeURIComponent(sc)}/${encodeURIComponent(id)}`,
+      `/api/team/files/${encodeURIComponent(sc)}/${encodeURIComponent(id)}${qs}`,
       { method: 'DELETE' }
     );
     this.files[sc] = this.files[sc].filter((f) => f.id !== id);
-    return { ok: true, id: data?.id || id, scope: data?.scope || sc };
+    return {
+      ok: true,
+      id: data?.id || id,
+      scope: data?.scope || sc,
+      trashed: data?.trashed !== undefined ? Boolean(data.trashed) : !permanent,
+      deletedAt: data?.deletedAt ?? null,
+    };
+  }
+
+  /* ===== PERSISTENT FOLDERS CRUD ===== */
+
+  /**
+   * Create a persistent folder (`POST /api/team/folders`), including ancestor prefixes.
+   */
+  async createFolder({ scope, teamId, path }) {
+    const sc = normalizeScope(scope);
+    const cleanPath = normalizeFolderPath(path);
+    if (!cleanPath) throw new Error('Folder path is required');
+    const effectiveTeamId =
+      teamId !== undefined
+        ? teamId
+        : sc === 'shared' && this.isMultiTenant
+          ? this.activeTeamId
+          : null;
+    const body = { scope: sc, path: cleanPath };
+    if (effectiveTeamId) body.teamId = effectiveTeamId;
+
+    const { data } = await this._requestJson('/api/team/folders', {
+      method: 'POST',
+      body,
+    });
+    const created = normalizeFolderRecord(data?.folder ?? { scope: sc, teamId: effectiveTeamId, path: cleanPath }, sc);
+    if (Array.isArray(data?.folders)) {
+      for (const f of data.folders) this._upsertFolderInCache(sc, f);
+    } else if (created) {
+      this._upsertFolderInCache(sc, created);
+    }
+    return created;
+  }
+
+  /**
+   * Atomically rename or move a folder and all contained subfolders/files (`POST /api/team/folders/rename`).
+   * Supports moving across Personal <-> Shared and across Teams.
+   */
+  async renameFolder({ scope, teamId, oldPath, newPath, targetScope, targetTeamId }) {
+    const sc = normalizeScope(scope);
+    const dstScope = normalizeScope(targetScope || sc);
+    const cleanOld = normalizeFolderPath(oldPath);
+    const cleanNew = normalizeFolderPath(newPath);
+    if (!cleanOld) throw new Error('Source folder path is required');
+    if (!cleanNew) throw new Error('Target folder path is required');
+
+    const effectiveTeamId =
+      teamId !== undefined
+        ? teamId
+        : sc === 'shared' && this.isMultiTenant
+          ? this.activeTeamId
+          : null;
+    const effectiveTargetTeamId =
+      targetTeamId !== undefined
+        ? targetTeamId
+        : dstScope === 'shared' && this.isMultiTenant
+          ? this.activeTeamId
+          : null;
+
+    const body = {
+      scope: sc,
+      oldPath: cleanOld,
+      newPath: cleanNew,
+      targetScope: dstScope,
+    };
+    if (effectiveTeamId) body.teamId = effectiveTeamId;
+    if (effectiveTargetTeamId) body.targetTeamId = effectiveTargetTeamId;
+
+    const { data } = await this._requestJson('/api/team/folders/rename', {
+      method: 'POST',
+      body,
+    });
+
+    await this.refreshFiles().catch(() => {});
+    return {
+      ok: true,
+      scope: sc,
+      targetScope: dstScope,
+      oldPath: cleanOld,
+      newPath: cleanNew,
+      movedFileCount: Number(data?.movedFileCount ?? 0),
+      files: Array.isArray(data?.files) ? data.files.map(normalizeFileRecord).filter(Boolean) : [],
+    };
+  }
+
+  /**
+   * Delete a folder (`DELETE /api/team/folders`), either moving files to parent or to Trash.
+   * @param {{ scope: string, teamId?: string|null, path: string, mode?: 'move_to_parent'|'trash' }} params
+   */
+  async deleteFolder({ scope, teamId, path, mode = 'move_to_parent' }) {
+    const sc = normalizeScope(scope);
+    const cleanPath = normalizeFolderPath(path);
+    if (!cleanPath) throw new Error('Folder path is required');
+    const effectiveTeamId =
+      teamId !== undefined
+        ? teamId
+        : sc === 'shared' && this.isMultiTenant
+          ? this.activeTeamId
+          : null;
+    const body = { scope: sc, path: cleanPath, mode };
+    if (effectiveTeamId) body.teamId = effectiveTeamId;
+
+    const { data } = await this._requestJson('/api/team/folders', {
+      method: 'DELETE',
+      body,
+    });
+    await this.refreshFiles().catch(() => {});
+    return {
+      ok: true,
+      scope: sc,
+      path: cleanPath,
+      parentPath: data?.parentPath ?? '',
+      mode: data?.mode || mode,
+      affectedFileIds: Array.isArray(data?.affectedFileIds) ? data.affectedFileIds : [],
+    };
+  }
+
+  /* ===== TRASH / SOFT-DELETE & RESTORE ===== */
+
+  /**
+   * List soft-deleted files in Trash (`GET /api/team/trash`).
+   */
+  async listTrash(teamId = undefined) {
+    const effectiveTeamId =
+      teamId !== undefined ? teamId : this.isMultiTenant ? this.activeTeamId : null;
+    const path = effectiveTeamId
+      ? `/api/team/trash?teamId=${encodeURIComponent(effectiveTeamId)}`
+      : '/api/team/trash';
+    const { data } = await this._requestJson(path, { method: 'GET' });
+    let personal = [];
+    let shared = [];
+    if (Array.isArray(data?.personal) || Array.isArray(data?.shared)) {
+      personal = (Array.isArray(data.personal) ? data.personal : [])
+        .map((r) => normalizeFileRecord({ ...r, scope: 'personal' }))
+        .filter(Boolean);
+      shared = (Array.isArray(data.shared) ? data.shared : [])
+        .map((r) => normalizeFileRecord({ ...r, scope: 'shared' }))
+        .filter(Boolean);
+    } else if (Array.isArray(data?.files)) {
+      for (const raw of data.files) {
+        const rec = normalizeFileRecord(raw);
+        if (!rec) continue;
+        if (rec.scope === 'shared') shared.push(rec);
+        else personal.push(rec);
+      }
+    }
+    const all = [...shared, ...personal].sort((a, b) => {
+      const ta = Date.parse(a.deletedAt || a.updatedAt || '') || 0;
+      const tb = Date.parse(b.deletedAt || b.updatedAt || '') || 0;
+      return tb - ta;
+    });
+    return { personal, shared, all, teamId: data?.teamId ?? effectiveTeamId ?? null };
+  }
+
+  /**
+   * Restore a soft-deleted file from Trash (`POST /api/team/trash/:scope/:id/restore`).
+   */
+  async restoreTrashedFile(scope, id) {
+    const sc = normalizeScope(scope);
+    const { data } = await this._requestJson(
+      `/api/team/trash/${encodeURIComponent(sc)}/${encodeURIComponent(id)}/restore`,
+      { method: 'POST', body: {} }
+    );
+    const file = normalizeFileRecord(data?.file ?? data);
+    if (!file) throw new Error('Restored file missing from response');
+    this.files[file.scope] = upsertFileInList(this.files[file.scope], file);
+    if (file.folder) {
+      this._upsertFolderInCache(file.scope, { scope: file.scope, teamId: file.teamId, path: file.folder });
+    }
+    return file;
+  }
+
+  /**
+   * Permanently purge a trashed file (`DELETE /api/team/trash/:scope/:id`).
+   */
+  async purgeTrashedFile(scope, id) {
+    const sc = normalizeScope(scope);
+    await this._requestJson(
+      `/api/team/trash/${encodeURIComponent(sc)}/${encodeURIComponent(id)}`,
+      { method: 'DELETE' }
+    );
+    return { ok: true, scope: sc, id, permanent: true };
+  }
+
+  /* ===== EDIT LOCK / CHECK-OUT ===== */
+
+  /**
+   * Lock a shared file for exclusive editing (`POST /api/team/files/shared/:id/lock`).
+   */
+  async lockFile(id, { force = false } = {}) {
+    if (!id) throw new Error('File ID is required');
+    const { data } = await this._requestJson(
+      `/api/team/files/shared/${encodeURIComponent(id)}/lock`,
+      { method: 'POST', body: force ? { force: true } : {} }
+    );
+    const file = data?.file ? normalizeFileRecord(data.file) : null;
+    const lock = data?.lock ?? (file ? { lockedBy: file.lockedBy, lockedByName: file.lockedByName, lockedAt: file.lockedAt } : null);
+    if (file) {
+      this.files.shared = upsertFileInList(this.files.shared, file);
+    } else if (lock) {
+      this._applyLockToCachedFile(id, lock);
+    }
+    return { file, lock };
+  }
+
+  /**
+   * Release edit lock on a shared file (`POST /api/team/files/shared/:id/unlock`).
+   */
+  async unlockFile(id, { force = false } = {}) {
+    if (!id) throw new Error('File ID is required');
+    const { data } = await this._requestJson(
+      `/api/team/files/shared/${encodeURIComponent(id)}/unlock`,
+      { method: 'POST', body: force ? { force: true } : {} }
+    );
+    const file = data?.file ? normalizeFileRecord(data.file) : null;
+    if (file) {
+      this.files.shared = upsertFileInList(this.files.shared, file);
+    } else {
+      this._applyLockToCachedFile(id, { lockedBy: null, lockedByName: null, lockedAt: null });
+    }
+    return { file, ok: true };
+  }
+
+  _applyLockToCachedFile(fileId, lockInfo) {
+    const lockedBy = lockInfo?.lockedBy ?? lockInfo?.locked_by ?? null;
+    const lockedByName = lockInfo?.lockedByName ?? lockInfo?.locked_by_name ?? null;
+    const lockedAt = lockInfo?.lockedAt ?? lockInfo?.locked_at ?? null;
+    this.files.shared = this.files.shared.map((f) =>
+      f.id === fileId
+        ? { ...f, lockedBy: lockedBy || null, lockedByName: lockedByName || null, lockedAt: lockedAt || null }
+        : f
+    );
+  }
+
+  /* ===== SHARED TEAM TOOL CRIBS ===== */
+
+  async getTeamCrib(teamId = this.activeTeamId) {
+    const effectiveTeamId = teamId || (this.isMultiTenant ? this.activeTeamId : null);
+    const path = effectiveTeamId
+      ? `/api/team/cribs?teamId=${encodeURIComponent(effectiveTeamId)}`
+      : '/api/team/cribs';
+    const { data } = await this._requestJson(path, { method: 'GET' });
+    this.crib = data || null;
+    return data;
+  }
+
+  async saveTeamCrib(teamId = this.activeTeamId, cribPayload = {}) {
+    const effectiveTeamId = teamId || (this.isMultiTenant ? this.activeTeamId : null);
+    const body = { crib: cribPayload };
+    if (effectiveTeamId) body.teamId = effectiveTeamId;
+    const { data } = await this._requestJson('/api/team/cribs', {
+      method: 'PUT',
+      body,
+    });
+    this.crib = data || null;
+    return data;
   }
 
   /**
@@ -1011,6 +1789,9 @@ export class TeamWorkspaceClient {
       file.teamId === this.activeTeamId
     ) {
       this.files[file.scope] = upsertFileInList(this.files[file.scope], file);
+      if (file.folder) {
+        this._upsertFolderInCache(file.scope, { scope: file.scope, teamId: file.teamId, path: file.folder });
+      }
     }
     return file;
   }
@@ -1045,6 +1826,9 @@ export class TeamWorkspaceClient {
       file.teamId === this.activeTeamId
     ) {
       this.files[file.scope] = upsertFileInList(this.files[file.scope], file);
+      if (file.folder) {
+        this._upsertFolderInCache(file.scope, { scope: file.scope, teamId: file.teamId, path: file.folder });
+      }
     }
     return file;
   }
@@ -1112,9 +1896,10 @@ export class TeamWorkspaceClient {
   }
 
   /**
-   * Return teammates currently viewing `fileId` (excluding the signed-in user).
+   * Return teammates currently viewing or editing `fileId` (excluding the signed-in user).
+   * Preserves live `editing` and `line` presence attributes.
    * @param {string} fileId
-   * @returns {Array<{ id: string, email: string, name: string }>}
+   * @returns {Array<{ id: string, email: string, name: string, editing: boolean, line: number|null }>}
    */
   getOtherViewers(fileId) {
     if (!fileId) return [];
@@ -1129,7 +1914,12 @@ export class TeamWorkspaceClient {
       const key = norm.id || norm.email || norm.name;
       if (seen.has(key)) continue;
       seen.add(key);
-      others.push(norm);
+      const lineNum = Number(u?.line);
+      others.push({
+        ...norm,
+        editing: Boolean(u?.editing),
+        line: Number.isFinite(lineNum) && lineNum > 0 ? lineNum : null,
+      });
     }
     return others;
   }
@@ -1142,12 +1932,87 @@ export class TeamWorkspaceClient {
     this._emit('ws-state', { state, attempt: this._reconnectAttempt });
   }
 
+  _bindLifecycleEvents() {
+    if (this._lifecycleBound) return;
+    this._lifecycleBound = true;
+
+    this._onVisibilityChange = () => {
+      if (this._manualClose || !this.isAuthenticated) return;
+      if (this._document && this._document.visibilityState === 'visible') {
+        this.refreshFiles().catch(() => {});
+        if (!this._ws || this._ws.readyState > 1) {
+          this._reconnectAttempt = 0;
+          if (this._reconnectTimer) {
+            this._clearTimeout(this._reconnectTimer);
+            this._reconnectTimer = null;
+          }
+          this.connectWs();
+        }
+      }
+    };
+
+    this._onOnline = () => {
+      if (this._manualClose || !this.isAuthenticated) return;
+      this.refreshFiles().catch(() => {});
+      if (!this._ws || this._ws.readyState > 1) {
+        this._reconnectAttempt = 0;
+        if (this._reconnectTimer) {
+          this._clearTimeout(this._reconnectTimer);
+          this._reconnectTimer = null;
+        }
+        this.connectWs();
+      }
+    };
+
+    try {
+      this._document?.addEventListener?.('visibilitychange', this._onVisibilityChange);
+    } catch (_e) { /* ignore */ }
+    try {
+      this._window?.addEventListener?.('online', this._onOnline);
+    } catch (_e) { /* ignore */ }
+  }
+
+  _unbindLifecycleEvents() {
+    if (!this._lifecycleBound) return;
+    this._lifecycleBound = false;
+    try {
+      if (this._onVisibilityChange) {
+        this._document?.removeEventListener?.('visibilitychange', this._onVisibilityChange);
+      }
+    } catch (_e) { /* ignore */ }
+    try {
+      if (this._onOnline) {
+        this._window?.removeEventListener?.('online', this._onOnline);
+      }
+    } catch (_e) { /* ignore */ }
+    this._onVisibilityChange = null;
+    this._onOnline = null;
+  }
+
+  _startFallbackPoll() {
+    if (this._manualClose || this._fallbackPollTimer || !this._fallbackPollIntervalMs) return;
+    this._fallbackPollTimer = this._setInterval(() => {
+      if (this._manualClose || this.wsState === 'connected' || !this.isAuthenticated) return;
+      if (this._document && this._document.visibilityState === 'hidden') return;
+      this.refreshFiles().catch(() => {});
+    }, this._fallbackPollIntervalMs);
+  }
+
+  _stopFallbackPoll() {
+    if (this._fallbackPollTimer) {
+      this._clearInterval(this._fallbackPollTimer);
+      this._fallbackPollTimer = null;
+    }
+  }
+
   /**
-   * Open the real-time WebSocket connection (`/api/team/ws`) with auto-reconnect.
+   * Open the real-time WebSocket connection (`/api/team/ws`) with auto-reconnect,
+   * pong watchdog, visibility/online resync, and fallback HTTP polling while disconnected.
    */
   connectWs() {
     if (!this._WebSocket) return;
     this._manualClose = false;
+    this._bindLifecycleEvents();
     if (this._reconnectTimer) {
       this._clearTimeout(this._reconnectTimer);
       this._reconnectTimer = null;
@@ -1173,6 +2038,8 @@ export class TeamWorkspaceClient {
       const isReconnect = this._wsEverConnected;
       this._wsEverConnected = true;
       this._reconnectAttempt = 0;
+      this._lastPongAt = this._now();
+      this._stopFallbackPoll();
       this._setWsState('connected');
       this._startPingLoop();
 
@@ -1193,16 +2060,28 @@ export class TeamWorkspaceClient {
           presenceMsg.teamId = this.activeTeamId;
         }
         this._sendRaw(presenceMsg);
+        if (this._openPresenceEditing) {
+          const editMsg = {
+            type: 'presence.editing',
+            scope: 'shared',
+            fileId: this._openPresenceFileId,
+            editing: true,
+          };
+          if (this._openPresenceLine != null) editMsg.line = this._openPresenceLine;
+          if (this.isMultiTenant && this.activeTeamId) editMsg.teamId = this.activeTeamId;
+          this._sendRaw(editMsg);
+        }
       }
 
       if (isReconnect) {
         // Re-fetch file list on reconnect so zero edits/deletes are ever missed
-        this.listFiles().catch(() => {});
+        this.refreshFiles().catch(() => {});
       }
     });
 
     ws.addEventListener('message', (ev) => {
       if (this._ws !== ws) return;
+      this._lastPongAt = this._now();
       this._handleWsMessage(ev?.data);
     });
 
@@ -1211,6 +2090,7 @@ export class TeamWorkspaceClient {
       this._stopPingLoop();
       this._ws = null;
       if (this._manualClose) {
+        this._stopFallbackPoll();
         this._setWsState('disconnected');
       } else {
         this._scheduleReconnect();
@@ -1230,6 +2110,8 @@ export class TeamWorkspaceClient {
   disconnectWs() {
     this._manualClose = true;
     this._stopPingLoop();
+    this._stopFallbackPoll();
+    this._unbindLifecycleEvents();
     if (this._reconnectTimer) {
       this._clearTimeout(this._reconnectTimer);
       this._reconnectTimer = null;
@@ -1262,6 +2144,8 @@ export class TeamWorkspaceClient {
    */
   sendPresenceOpen(fileId, teamId = undefined) {
     this._openPresenceFileId = fileId ? String(fileId) : null;
+    this._openPresenceEditing = false;
+    this._openPresenceLine = null;
     const tid = teamId !== undefined ? teamId : this.isMultiTenant ? this.activeTeamId : null;
     const payload = {
       type: 'presence.open',
@@ -1270,6 +2154,29 @@ export class TeamWorkspaceClient {
     };
     if (tid) payload.teamId = String(tid);
     this._sendRaw(payload);
+  }
+
+  /**
+   * Announce active typing/editing state and optional 1-based cursor line on a Shared file.
+   * @param {string|null} fileId
+   * @param {{ editing?: boolean, line?: number|null, teamId?: string|null }} [options]
+   */
+  sendPresenceEditing(fileId, { editing = true, line = null, teamId = undefined } = {}) {
+    if (!fileId) return false;
+    this._openPresenceFileId = String(fileId);
+    this._openPresenceEditing = Boolean(editing);
+    const lineNum = Number(line);
+    this._openPresenceLine = Number.isFinite(lineNum) && lineNum > 0 ? Math.floor(lineNum) : null;
+    const tid = teamId !== undefined ? teamId : this.isMultiTenant ? this.activeTeamId : null;
+    const payload = {
+      type: 'presence.editing',
+      scope: 'shared',
+      fileId: this._openPresenceFileId,
+      editing: this._openPresenceEditing,
+    };
+    if (this._openPresenceLine !== null) payload.line = this._openPresenceLine;
+    if (tid) payload.teamId = String(tid);
+    return this._sendRaw(payload);
   }
 
   _sendRaw(payload) {
@@ -1284,7 +2191,23 @@ export class TeamWorkspaceClient {
 
   _startPingLoop() {
     this._stopPingLoop();
+    const maxStaleMs = this._pingIntervalMs * this._pongTimeoutMultiplier;
     this._pingTimer = this._setInterval(() => {
+      if (this._lastPongAt > 0 && this._now() - this._lastPongAt > maxStaleMs) {
+        // Pong watchdog: zombie socket detected — force close and cleanly reconnect
+        this._stopPingLoop();
+        const staleWs = this._ws;
+        this._ws = null;
+        if (staleWs) {
+          try {
+            staleWs.close();
+          } catch (_e) { /* ignore */ }
+        }
+        if (!this._manualClose) {
+          this._scheduleReconnect();
+        }
+        return;
+      }
       this._sendRaw({ type: 'ping' });
     }, this._pingIntervalMs);
   }
@@ -1304,6 +2227,7 @@ export class TeamWorkspaceClient {
     );
     this._reconnectAttempt += 1;
     this._setWsState('reconnecting');
+    this._startFallbackPoll();
     this._reconnectTimer = this._setTimeout(() => {
       this._reconnectTimer = null;
       if (!this._manualClose) {
@@ -1324,7 +2248,7 @@ export class TeamWorkspaceClient {
 
     switch (msg.type) {
       case 'pong':
-        this._lastPongAt = Date.now();
+        this._lastPongAt = this._now();
         return;
 
       case 'file.created': {
@@ -1336,6 +2260,9 @@ export class TeamWorkspaceClient {
         const file = normalizeFileRecord({ ...(msg.file || {}), scope, ...(teamId ? { teamId } : {}) });
         if (!file) return;
         this.files[scope] = upsertFileInList(this.files[scope], file);
+        if (file.folder) {
+          this._upsertFolderInCache(scope, { scope, teamId, path: file.folder });
+        }
         this._emit('file.created', {
           scope,
           teamId,
@@ -1351,19 +2278,37 @@ export class TeamWorkspaceClient {
         if (this.isMultiTenant && scope === 'shared' && teamId && this.activeTeamId && teamId !== this.activeTeamId) {
           return;
         }
-        const file = normalizeFileRecord({ ...(msg.file || {}), scope, ...(teamId ? { teamId } : {}) });
+        const mergedRaw = {
+          ...(msg.file || {}),
+          ...(msg.id && !msg.file?.id ? { id: msg.id } : {}),
+          ...(msg.name && !msg.file?.name ? { name: msg.name } : {}),
+          ...(msg.folder !== undefined && msg.file?.folder === undefined ? { folder: msg.folder } : {}),
+          ...(msg.version !== undefined && msg.file?.version === undefined ? { version: msg.version } : {}),
+          ...(msg.updatedAt && !msg.file?.updatedAt ? { updatedAt: msg.updatedAt } : {}),
+          ...(msg.note !== undefined && msg.file?.note === undefined ? { note: msg.note } : {}),
+          scope,
+          ...(teamId ? { teamId } : {}),
+        };
+        const file = normalizeFileRecord(mergedRaw);
         if (!file) return;
-        const source = typeof msg.source === 'string'
-          ? msg.source
-          : typeof file.source === 'string'
-            ? file.source
-            : null;
+        const source =
+          typeof msg.source === 'string'
+            ? msg.source
+            : typeof msg.content === 'string'
+              ? msg.content
+              : typeof file.source === 'string'
+                ? file.source
+                : null;
         this.files[scope] = upsertFileInList(this.files[scope], file);
+        if (file.folder) {
+          this._upsertFolderInCache(scope, { scope, teamId, path: file.folder });
+        }
         this._emit('file.updated', {
           scope,
           teamId,
           file,
           source,
+          note: msg.note ?? file.note ?? '',
           by: normalizeUser(msg.by) || file.updatedBy,
         });
         return;
@@ -1382,6 +2327,152 @@ export class TeamWorkspaceClient {
           scope,
           teamId,
           id,
+          trashed: Boolean(msg.trashed),
+          by: normalizeUser(msg.by),
+        });
+        return;
+      }
+
+      case 'folder.created': {
+        const scope = normalizeScope(msg.scope ?? msg.folder?.scope);
+        const teamId = msg.teamId ?? msg.folder?.teamId ?? null;
+        if (this.isMultiTenant && scope === 'shared' && teamId && this.activeTeamId && teamId !== this.activeTeamId) {
+          return;
+        }
+        if (Array.isArray(msg.folders)) {
+          for (const f of msg.folders) this._upsertFolderInCache(scope, f);
+        }
+        const folder = normalizeFolderRecord(msg.folder ?? msg.path, scope);
+        if (folder) this._upsertFolderInCache(scope, folder);
+        this._emit('folder.created', {
+          scope,
+          teamId,
+          folder,
+          by: normalizeUser(msg.by),
+        });
+        return;
+      }
+
+      case 'folder.updated': {
+        const scope = normalizeScope(msg.scope);
+        const targetScope = normalizeScope(msg.targetScope ?? scope);
+        const teamId = msg.teamId ?? null;
+        const targetTeamId = msg.targetTeamId ?? teamId;
+        if (
+          this.isMultiTenant &&
+          targetScope === 'shared' &&
+          targetTeamId &&
+          this.activeTeamId &&
+          targetTeamId !== this.activeTeamId
+        ) {
+          return;
+        }
+        const oldPath = normalizeFolderPath(msg.oldPath || '');
+        const newPath = normalizeFolderPath(msg.newPath || '');
+        if (oldPath && newPath && scope === targetScope) {
+          const rewrite = (p) => {
+            if (p === oldPath) return newPath;
+            if (p.startsWith(`${oldPath}/`)) return `${newPath}${p.slice(oldPath.length)}`;
+            return p;
+          };
+          this.folders[scope] = this.folders[scope]
+            .map((f) => ({ ...f, path: rewrite(f.path) }))
+            .sort((a, b) => a.path.localeCompare(b.path, undefined, { sensitivity: 'base' }));
+          this._upsertFolderInCache(scope, { scope, teamId: targetTeamId, path: newPath });
+          this.files[scope] = this.files[scope].map((f) =>
+            f.folder === oldPath || f.folder.startsWith(`${oldPath}/`)
+              ? { ...f, folder: rewrite(f.folder) }
+              : f
+          );
+        } else if (newPath) {
+          this._upsertFolderInCache(targetScope, { scope: targetScope, teamId: targetTeamId, path: newPath });
+        }
+        if (Array.isArray(msg.files)) {
+          for (const rawFile of msg.files) {
+            const normFile = normalizeFileRecord({ ...rawFile, scope: targetScope });
+            if (normFile) {
+              this.files[targetScope] = upsertFileInList(this.files[targetScope], normFile);
+            }
+          }
+        }
+        this._emit('folder.updated', {
+          scope,
+          targetScope,
+          teamId,
+          targetTeamId,
+          oldPath,
+          newPath,
+          by: normalizeUser(msg.by),
+        });
+        return;
+      }
+
+      case 'folder.deleted': {
+        const scope = normalizeScope(msg.scope);
+        const teamId = msg.teamId ?? null;
+        if (this.isMultiTenant && scope === 'shared' && teamId && this.activeTeamId && teamId !== this.activeTeamId) {
+          return;
+        }
+        const delPath = normalizeFolderPath(msg.path || '');
+        const parentPath = normalizeFolderPath(msg.parentPath || '');
+        const mode = String(msg.mode || 'move_to_parent');
+        const affectedIds = new Set(Array.isArray(msg.affectedFileIds) ? msg.affectedFileIds : []);
+        if (delPath) {
+          this.folders[scope] = this.folders[scope].filter(
+            (f) => f.path !== delPath && !f.path.startsWith(`${delPath}/`)
+          );
+          if (mode === 'trash' || mode === 'move') {
+            this.files[scope] = this.files[scope].filter(
+              (f) =>
+                !affectedIds.has(f.id) &&
+                f.folder !== delPath &&
+                !f.folder.startsWith(`${delPath}/`)
+            );
+          } else {
+            // move_to_parent
+            this.files[scope] = this.files[scope].map((f) => {
+              if (f.folder === delPath) return { ...f, folder: parentPath };
+              if (f.folder.startsWith(`${delPath}/`)) {
+                const suffix = f.folder.slice(delPath.length + 1);
+                return { ...f, folder: parentPath ? `${parentPath}/${suffix}` : suffix };
+              }
+              return f;
+            });
+          }
+        }
+        this._emit('folder.deleted', {
+          scope,
+          teamId,
+          path: delPath,
+          parentPath,
+          mode,
+          affectedFileIds: Array.from(affectedIds),
+          by: normalizeUser(msg.by),
+        });
+        return;
+      }
+
+      case 'file.lock': {
+        const scope = normalizeScope(msg.scope ?? 'shared');
+        const teamId = msg.teamId ?? null;
+        if (this.isMultiTenant && scope === 'shared' && teamId && this.activeTeamId && teamId !== this.activeTeamId) {
+          return;
+        }
+        const fileId = String(msg.fileId || msg.id || '').trim();
+        if (!fileId) return;
+        const lockObj = msg.lock && typeof msg.lock === 'object' ? msg.lock : msg;
+        const lockedBy = lockObj.lockedBy ?? lockObj.locked_by ?? lockObj.userId ?? null;
+        const lockedByName = lockObj.lockedByName ?? lockObj.locked_by_name ?? lockObj.name ?? null;
+        const lockedAt = lockObj.lockedAt ?? lockObj.locked_at ?? null;
+        this._applyLockToCachedFile(fileId, { lockedBy, lockedByName, lockedAt });
+        this._emit('file.lock', {
+          scope,
+          teamId,
+          fileId,
+          id: fileId,
+          lockedBy: lockedBy || null,
+          lockedByName: lockedByName || null,
+          lockedAt: lockedAt || null,
           by: normalizeUser(msg.by),
         });
         return;
@@ -1396,11 +2487,46 @@ export class TeamWorkspaceClient {
         const nextViewers = {};
         for (const [fileId, arr] of Object.entries(rawViewers)) {
           if (!Array.isArray(arr)) continue;
-          const cleaned = arr.map(normalizeUser).filter(Boolean);
+          const cleaned = arr
+            .map((entry) => {
+              const user = normalizeUser(entry);
+              if (!user) return null;
+              const lineNum = Number(entry?.line);
+              return {
+                ...user,
+                editing: Boolean(entry?.editing),
+                line: Number.isFinite(lineNum) && lineNum > 0 ? Math.floor(lineNum) : null,
+              };
+            })
+            .filter(Boolean);
           if (cleaned.length > 0) nextViewers[fileId] = cleaned;
         }
         this.viewers = nextViewers;
         this._emit('presence.state', { teamId, viewers: this.viewers });
+        return;
+      }
+
+      case 'crib.updated': {
+        const teamId = msg.teamId ?? null;
+        if (this.isMultiTenant && teamId && this.activeTeamId && teamId !== this.activeTeamId) {
+          return;
+        }
+        this.crib = {
+          teamId,
+          crib: msg.crib ?? msg.payload ?? null,
+          updatedBy: msg.updatedBy ?? null,
+          updatedByName: msg.updatedByName ?? null,
+          updatedAt: msg.updatedAt ?? null,
+        };
+        this._emit('crib.updated', {
+          ...this.crib,
+          by: normalizeUser(msg.by),
+        });
+        return;
+      }
+
+      case 'files.refresh': {
+        this.refreshFiles().catch(() => {});
         return;
       }
 
