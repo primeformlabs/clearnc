@@ -429,15 +429,25 @@
 
   function applyUpdate() {
     userRequestedReload = true;
-    if (waitingWorker) {
+    if (
+      waitingWorker &&
+      waitingWorker.state === 'installed' &&
+      navigator.serviceWorker.controller !== waitingWorker
+    ) {
       try {
         waitingWorker.postMessage({ type: 'SKIP_WAITING' });
         return true;
       } catch (_err) {
-        return false;
+        // Fall through to direct reload if worker messaging fails
       }
     }
-    if (updateReadyWithoutWaiting) {
+    if (
+      updateReadyWithoutWaiting ||
+      (waitingWorker &&
+        (waitingWorker.state === 'activated' ||
+          waitingWorker.state === 'activating' ||
+          navigator.serviceWorker.controller === waitingWorker))
+    ) {
       if (!reloadingForUpdate) {
         reloadingForUpdate = true;
         window.location.reload();
@@ -448,9 +458,10 @@
   }
 
   function showUpdateToast(worker) {
-    if (worker) {
+    if (worker && worker.state === 'installed') {
       waitingWorker = worker;
     } else {
+      waitingWorker = null;
       updateReadyWithoutWaiting = true;
     }
     dispatchPwaChange();

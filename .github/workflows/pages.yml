@@ -86,7 +86,7 @@ jobs:
   deploy:
     name: Publish to GitHub Pages
     needs: [build-and-verify, verify-rust-tests]
-    if: ${{ always() && needs.build-and-verify.result == 'success' && (needs.verify-rust-tests.result == 'success' || needs.verify-rust-tests.result == 'skipped') }}
+    if: ${{ !cancelled() && needs.build-and-verify.result == 'success' && (needs.verify-rust-tests.result == 'success' || needs.verify-rust-tests.result == 'skipped') }}
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}

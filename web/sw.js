@@ -105,7 +105,7 @@ function buildFreshNetworkRequest(request) {
     return new Request(request.url, {
       cache: 'no-cache',
       credentials: 'same-origin',
-      redirect: 'follow',
+      redirect: 'manual',
     });
   }
   return new Request(request, { cache: 'no-cache' });
