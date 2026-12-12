@@ -16,7 +16,10 @@ use clearnc::expander::ExpandedProgram;
 use clearnc::gcode_verify::{verify_tool_setup_gcode, verify_tool_setup_gcode_with_tooling};
 use clearnc::machines::{self, MachineProfile};
 use clearnc::motion::{MotionPlan, ToolSlot, ToolingMap};
-use clearnc::{compile_program_full, compile_program_with_pickup_mode, validate_source};
+use clearnc::{
+    compile_program_full, compile_program_with_config, compile_program_with_pickup_mode,
+    validate_source, CompileOptions, ToolSetupOptions,
+};
 
 const LATHE_UNREF_SRC: &str = r#"
 program "Verify_Lathe_Setup" {
@@ -482,8 +485,9 @@ M02
 fn defect_03_catches_absolute_x_z_g01_moves_across_iso_siemens_and_okuma() {
     let (prog, plan, syntec, setup_nc) = build_lathe_context("syntec_22ta");
 
-    // ISO absolute X on G01
-    let bad_abs_x = setup_nc.replacen("G01 U-44.000 F0.12", "G01 X-2.000 F0.12", 1);
+    // ISO absolute X on G01 (replace the Pillar 2.1 face-skim inward cut `G01 U-45.600 F0.12`)
+    let bad_abs_x = setup_nc.replacen("G01 U-45.600 F0.12", "G01 X-2.000 F0.12", 1);
+    assert_ne!(bad_abs_x, setup_nc, "expected face-skim G01 U-45.600 F0.12 in setup_nc");
     let (sum_x, iss_x) = verify_tool_setup_gcode(&bad_abs_x, &prog, &plan, &syntec);
     assert!(!sum_x.ok);
     assert!(
@@ -960,4 +964,96 @@ fn merge_program_result_updates_gcode_verification_report_accurately() {
     assert_eq!(report.error_count, 1);
     assert!(report.programs.iter().any(|p| p.program_key == "tool_setup" && !p.ok));
     assert!(report.issues.iter().any(|i| i.program_key == "tool_setup" && i.rule == "tool_setup_forbidden_g96_css"));
+}
+
+#[test]
+fn end_to_end_compile_with_options_verifies_tool_setup_across_all_dialects() {
+    // Strip `referenced: false` from sources so tool_setup_gcode is triggered purely via
+    // `ToolSetupOptions { include_all_tools: true, .. }` (always-on Studio / --tool-setup path).
+    let lathe_src = LATHE_UNREF_SRC.replace("referenced: false", "");
+    let mill3_src = MILL3_UNREF_SRC.replace("referenced: false", "");
+    let millturn_src = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("examples")
+            .join("drive_hub_integrex_i200st.cnc"),
+    )
+    .expect("read millturn example");
+
+    let run_e2e = |label: &str, src: &str, ctrl: &str| {
+        let mut opts = CompileOptions::default();
+        opts.controller = Some(ctrl.to_string());
+        opts.resolution = Some("standard".to_string());
+        opts.tool_setup = ToolSetupOptions {
+            include_all_tools: true,
+            tool_referenced_overrides: HashMap::new(),
+        };
+        let res = compile_program_with_config(src, &opts);
+        assert!(
+            res.ok,
+            "[{label} / {ctrl}] compile_with_options failed:\n{}\ngv={:#?}",
+            res.validation.format_human(),
+            res.gcode_verification
+        );
+        let ts_nc = res
+            .tool_setup_gcode
+            .as_deref()
+            .unwrap_or_else(|| panic!("[{label} / {ctrl}] expected Some(tool_setup_gcode)"));
+        assert!(!ts_nc.trim().is_empty(), "[{label} / {ctrl}] empty tool_setup_gcode");
+
+        let gv = res
+            .gcode_verification
+            .as_ref()
+            .unwrap_or_else(|| panic!("[{label} / {ctrl}] expected gcode_verification"));
+        assert!(
+            gv.ok && gv.error_count == 0,
+            "[{label} / {ctrl}] gcode_verification not ok: {:#?}\nTS NC:\n{ts_nc}",
+            gv.issues
+        );
+        let ts_prog = gv
+            .programs
+            .iter()
+            .find(|p| p.program_key == "tool_setup")
+            .unwrap_or_else(|| {
+                panic!(
+                    "[{label} / {ctrl}] expected program_key == \"tool_setup\" in gv.programs: {:#?}",
+                    gv.programs
+                )
+            });
+        assert!(
+            ts_prog.ok && ts_prog.modal_errors == 0,
+            "[{label} / {ctrl}] tool_setup summary not ok: {ts_prog:#?}\nTS NC:\n{ts_nc}"
+        );
+        assert!(
+            !gv.issues.iter().any(|i| i.program_key == "tool_setup"),
+            "[{label} / {ctrl}] unexpected tool_setup issues: {:#?}\nTS NC:\n{ts_nc}",
+            gv.issues
+        );
+    };
+
+    // All 5 lathe controller families
+    for ctrl in [
+        "syntec_22ta",
+        "fanuc_lathe",
+        "haas_st20",
+        "siemens_828d_lathe",
+        "okuma_lb3000_ex2",
+    ] {
+        run_e2e("lathe", &lathe_src, ctrl);
+    }
+
+    // Mill-Turn (Mazak Integrex & Okuma Multus)
+    for ctrl in ["mazak_integrex_i200st", "okuma_multus_u3000"] {
+        run_e2e("mill_turn", &millturn_src, ctrl);
+    }
+
+    // 3-axis milling
+    for ctrl in [
+        "mitsubishi_m80",
+        "fanuc_mill",
+        "haas_vf2ss",
+        "siemens_828d_mill",
+        "okuma_genos_m560v",
+    ] {
+        run_e2e("mill_3axis", &mill3_src, ctrl);
+    }
 }

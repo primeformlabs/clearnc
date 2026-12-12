@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.24.3" />
+  <link rel="stylesheet" href="./landing.css?v=0.24.4" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.24.3</span>
+        <span class="brand-tag">v0.24.4</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.24.3
+            Release Notes &middot; ClearNC v0.24.4
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -125,8 +125,39 @@
           </article>
           -->
 
-          <!-- ===== v0.24.3 (LATEST): Corner-Datum Adaptive Safety, 90-deg Side-Flip Part Datums, Stepped-Cavity Reach/Holder & Face-Mill Step-Down/Nose-Radius ===== -->
-          <article id="v0.24.3" class="release-entry latest" data-categories="gcode sim language">
+          <!-- ===== v0.24.4 (LATEST): Companion Tool Setup — Always-On Studio UX, Shop-Floor Auto-Skim Fixes, Full Lathe/Mill-Turn Parity & Independent Verification ===== -->
+          <article id="v0.24.4" class="release-entry latest" data-categories="gcode sim language">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.24.4" target="_blank" rel="noopener noreferrer">v0.24.4</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 12, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-gcode">G-Code &amp; Verification</span>
+                <span class="release-tag tag-language">Language &amp; Editor</span>
+                <span class="release-tag tag-sim">Shop-Floor Safety</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Companion One-Time Tool Setup Engine, Studio UX &amp; Safety Verifier</span>
+                  <h2>Always-On Companion Tool Setup, Interactive Per-Tool Skip Chips, All-5-Dialect Auto-Skim, Mill-Turn Parity &amp; Independent Safety Verification</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge added">Added</span><span><strong>Always-On Tool Setup API, CLI &amp; Studio UX (Issue #59 Pillar 1):</strong> Adds <code>ToolSetupOptions</code> (<code>include_all_tools</code> &amp; <code>tool_referenced_overrides</code>) across Rust, WASM, HTTP API, and <code>clearnc compile --tool-setup</code> with 4-level precedence (per-job chip override &rarr; explicit <code>.cnc</code> <code>referenced</code> &rarr; <code>include_all_tools</code> &rarr; backward-compatible default). ClearNC Studio now always surfaces the <strong>Tool Setup (One-Time)</strong> tab with interactive per-tool skip chips, <code>Select All</code> / <code>Skip All</code>, persistent Tool Crib <em>Already Set</em> status, and machine-extension <code>_tool_setup</code> downloads.</span></li>
+                <li><span class="change-badge fixed">Fixed</span><span><strong>Shop-Floor Auto-Skim Machining &amp; Crash Fixes (Issue #59 Pillar 2):</strong> OD face skim now crosses past centerline by <code>2 &times; nose_rad</code> on solid bars (and stops safely past pre-bore on tubular stock) with exact X-cancellation into the OD skim and <code>stock_dia</code>-scaled RPM caps; ID boring bar splits spindle-off relief into sequential radial (<code>U-1.000</code>) then axial (<code>W+5.000</code>) moves with minimum pilot depth guidance; adds full lathe routing for <code>face_groove</code>, <code>u_drill</code>, and <code>indexable_drill</code> plus controller-specific offset-row, tailstock, and multi-setup safety reminders.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>All-5-Dialect Lathe Auto-Skim, Mill-Turn &amp; Probe Parity (Issue #59 Pillar 3):</strong> Extends auto-skim beyond Syntec to <strong>Fanuc ISO</strong>, <strong>Haas NGC</strong> (<code>G53 G00</code>), <strong>Siemens 840D/828D</strong> (<code>SUPA G00</code>, <code>X=IC()</code>/<code>Z=IC()</code>, <code>LIMS=</code>, zero parentheses), and <strong>Okuma OSP</strong> (<code>T00xx00</code>, per-move <code>G91</code>/<code>G90</code>); fixes <strong>Mazak INTEGREX</strong> (<code>G91 G28 X0. Z0.</code>, zero <code>G28 W0.</code>, <code>Txx M06</code>) and <strong>Okuma MULTUS</strong> Mill-Turn setup programs; and upgrades Probe / tool-setter modes across dialects.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Independent Companion Tool Setup Verifier &amp; Real Studio Banner (Issue #59 Pillar 4):</strong> Adds <code>verify_tool_setup_gcode_with_tooling</code> wired into all 4 compilation flavors, independently enforcing 10 hard safety invariants (zero <code>G96</code>, zero workpiece <code>G00</code>, zero absolute <code>G01</code>, <code>M05</code> before every <code>M00</code>/tool-change, <code>G98/G94</code> vs <code>G99/G95</code> feed-mode interlock, RPM &le; 1200, balanced <code>G91/G90</code>, Siemens syntax &amp; program end, <code>ToolSlot</code> parity, and zero Mazak <code>G28 W0.</code>) and driving the real verification banner in Studio.</span></li>
+                <li><span class="change-badge verified">Verified</span><span>Full verification pass across all Rust unit/integration/golden suites (including 13 referencing tests &amp; 15 verifier/end-to-end tests across all 5 lathe dialects, Mazak Integrex, Okuma Multus, and 3-axis milling), 55/55 machines, 19/19 Studio WASM examples, and Mobile Studio/PWA version lock.</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html?example=drive_shaft_lathe">Try Tool Setup in Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.24.3: Corner-Datum Adaptive Safety, 90-deg Side-Flip Part Datums, Stepped-Cavity Reach/Holder & Face-Mill Step-Down/Nose-Radius ===== -->
+          <article id="v0.24.3" class="release-entry" data-categories="gcode sim language">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.24.3" target="_blank" rel="noopener noreferrer">v0.24.3</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 12, 2026</span>
@@ -139,7 +170,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; Shop-Floor Corner-Datum, Multi-Setup &amp; Milling Physics Fixes</span>
+                  <span class="release-kicker">Shop-Floor Corner-Datum, Multi-Setup &amp; Milling Physics Fixes</span>
                   <h2>Corner-Datum Adaptive Safety, 90&deg; Side-Flip Part Datums, Stepped-Cavity Reach/Holder Clearance, Face-Mill Step-Down Ceiling &amp; Narrow-Slot G41/G40</h2>
                 </div>
               </div>
@@ -2208,7 +2239,7 @@
           <span class="brand">
             <span>ClearNC</span>
           </span>
-          <span>v0.24.3 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
+          <span>v0.24.4 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
         </div>
 
         <div class="footer-links">
@@ -2223,6 +2254,6 @@
     </div>
   </footer>
 
-  <script src="./landing.js?v=0.24.3"></script>
+  <script src="./landing.js?v=0.24.4"></script>
 </body>
 </html>

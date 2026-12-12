@@ -79,7 +79,8 @@ pub use expander::ExpandedProgram;
 pub use gcode_verify::{
     verify_compiled_gcode, verify_compiled_gcode_with_options, verify_lathe_gcode,
     verify_lathe_gcode_with_options, verify_mill5_gcode, verify_mill_gcode,
-    verify_mill_gcode_with_options, verify_millturn_gcode, DialectSyntax, GcodeCompareSummary,
+    verify_mill_gcode_with_options, verify_millturn_gcode, verify_tool_setup_gcode,
+    verify_tool_setup_gcode_with_tooling, DialectSyntax, GcodeCompareSummary,
     GcodeDivergence, GcodeProgramSummary, GcodeSetupCompare, GcodeVerificationReport,
     GcodeVerifyIssue, PartGougeFinding, COMPARE_TOL_MM,
 };
@@ -616,7 +617,7 @@ fn compile_expanded(
             };
             match post_res {
                 Ok((gcode, smap)) => {
-                    let gc_verify = gcode_verify::verify_compiled_gcode_with_options(
+                    let mut gc_verify = gcode_verify::verify_compiled_gcode_with_options(
                         &optimized,
                         &plan,
                         &gcode,
@@ -626,10 +627,6 @@ fn compile_expanded(
                         &options.lathe_post,
                         sim_res,
                     );
-                    if !gc_verify.ok {
-                        gc_verify.append_diagnostics(&mut report);
-                    }
-                    let ok = report.ok() && gc_verify.ok;
                     let tool_setup_gcode = post_tool_setup::generate_tool_setup_gcode(
                         &optimized,
                         &plan,
@@ -639,6 +636,25 @@ fn compile_expanded(
                         mode,
                         &options.tool_setup,
                     );
+                    if let Some(ref ts_gcode) = tool_setup_gcode {
+                        if let Some(resolved_m) = machine
+                            .clone()
+                            .or_else(|| machines::resolve_machine_for_flavor(ctrl, &optimized.flavor).ok())
+                        {
+                            let (ts_summary, ts_issues) = gcode_verify::verify_tool_setup_gcode_with_tooling(
+                                ts_gcode,
+                                &optimized,
+                                &plan,
+                                &resolved_m,
+                                options.tooling_map.as_ref(),
+                            );
+                            gc_verify.merge_program_result(ts_summary, ts_issues);
+                        }
+                    }
+                    if !gc_verify.ok {
+                        gc_verify.append_diagnostics(&mut report);
+                    }
+                    let ok = report.ok() && gc_verify.ok;
                     let card = Some(setup_card::generate_setup_card(
                         &optimized,
                         &plan,
@@ -772,7 +788,7 @@ fn compile_expanded(
             ) {
                 Ok((nc_map, smap)) => {
                     let gcode = CompiledGcode::Setups(nc_map);
-                    let gc_verify = gcode_verify::verify_compiled_gcode_with_options(
+                    let mut gc_verify = gcode_verify::verify_compiled_gcode_with_options(
                         &optimized,
                         &plan,
                         &gcode,
@@ -782,10 +798,6 @@ fn compile_expanded(
                         &options.lathe_post,
                         sim_res,
                     );
-                    if !gc_verify.ok {
-                        gc_verify.append_diagnostics(&mut report);
-                    }
-                    let ok = report.ok() && gc_verify.ok;
                     let tool_setup_gcode = post_tool_setup::generate_tool_setup_gcode(
                         &optimized,
                         &plan,
@@ -795,6 +807,25 @@ fn compile_expanded(
                         mode,
                         &options.tool_setup,
                     );
+                    if let Some(ref ts_gcode) = tool_setup_gcode {
+                        if let Some(resolved_m) = machine
+                            .clone()
+                            .or_else(|| machines::resolve_machine_for_flavor(ctrl, &optimized.flavor).ok())
+                        {
+                            let (ts_summary, ts_issues) = gcode_verify::verify_tool_setup_gcode_with_tooling(
+                                ts_gcode,
+                                &optimized,
+                                &plan,
+                                &resolved_m,
+                                options.tooling_map.as_ref(),
+                            );
+                            gc_verify.merge_program_result(ts_summary, ts_issues);
+                        }
+                    }
+                    if !gc_verify.ok {
+                        gc_verify.append_diagnostics(&mut report);
+                    }
+                    let ok = report.ok() && gc_verify.ok;
                     let card = Some(setup_card::generate_setup_card(
                         &optimized,
                         &plan,
@@ -919,7 +950,7 @@ fn compile_expanded(
             ) {
                 Ok((nc_map, smap)) => {
                     let gcode = CompiledGcode::Setups(nc_map);
-                    let gc_verify = gcode_verify::verify_compiled_gcode_with_options(
+                    let mut gc_verify = gcode_verify::verify_compiled_gcode_with_options(
                         &optimized,
                         &plan,
                         &gcode,
@@ -929,10 +960,6 @@ fn compile_expanded(
                         &options.lathe_post,
                         sim_res,
                     );
-                    if !gc_verify.ok {
-                        gc_verify.append_diagnostics(&mut report);
-                    }
-                    let ok = report.ok() && gc_verify.ok;
                     let tool_setup_gcode = post_tool_setup::generate_tool_setup_gcode(
                         &optimized,
                         &plan,
@@ -942,6 +969,25 @@ fn compile_expanded(
                         mode,
                         &options.tool_setup,
                     );
+                    if let Some(ref ts_gcode) = tool_setup_gcode {
+                        if let Some(resolved_m) = machine
+                            .clone()
+                            .or_else(|| machines::resolve_machine_for_flavor(ctrl, &optimized.flavor).ok())
+                        {
+                            let (ts_summary, ts_issues) = gcode_verify::verify_tool_setup_gcode_with_tooling(
+                                ts_gcode,
+                                &optimized,
+                                &plan,
+                                &resolved_m,
+                                options.tooling_map.as_ref(),
+                            );
+                            gc_verify.merge_program_result(ts_summary, ts_issues);
+                        }
+                    }
+                    if !gc_verify.ok {
+                        gc_verify.append_diagnostics(&mut report);
+                    }
+                    let ok = report.ok() && gc_verify.ok;
                     let card = Some(setup_card::generate_setup_card(
                         &optimized,
                         &plan,
@@ -1065,7 +1111,7 @@ fn compile_expanded(
             ) {
                 Ok((nc_map, smap)) => {
                     let gcode = CompiledGcode::Setups(nc_map);
-                    let gc_verify = gcode_verify::verify_compiled_gcode_with_options(
+                    let mut gc_verify = gcode_verify::verify_compiled_gcode_with_options(
                         &optimized,
                         &plan,
                         &gcode,
@@ -1075,10 +1121,6 @@ fn compile_expanded(
                         &options.lathe_post,
                         sim_res,
                     );
-                    if !gc_verify.ok {
-                        gc_verify.append_diagnostics(&mut report);
-                    }
-                    let ok = report.ok() && gc_verify.ok;
                     let tool_setup_gcode = post_tool_setup::generate_tool_setup_gcode(
                         &optimized,
                         &plan,
@@ -1088,6 +1130,25 @@ fn compile_expanded(
                         mode,
                         &options.tool_setup,
                     );
+                    if let Some(ref ts_gcode) = tool_setup_gcode {
+                        if let Some(resolved_m) = machine
+                            .clone()
+                            .or_else(|| machines::resolve_machine_for_flavor(ctrl, &optimized.flavor).ok())
+                        {
+                            let (ts_summary, ts_issues) = gcode_verify::verify_tool_setup_gcode_with_tooling(
+                                ts_gcode,
+                                &optimized,
+                                &plan,
+                                &resolved_m,
+                                options.tooling_map.as_ref(),
+                            );
+                            gc_verify.merge_program_result(ts_summary, ts_issues);
+                        }
+                    }
+                    if !gc_verify.ok {
+                        gc_verify.append_diagnostics(&mut report);
+                    }
+                    let ok = report.ok() && gc_verify.ok;
                     let card = Some(setup_card::generate_setup_card(
                         &optimized,
                         &plan,
