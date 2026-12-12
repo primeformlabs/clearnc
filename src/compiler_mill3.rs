@@ -533,28 +533,49 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                     ..Default::default()
                 };
 
-                // Issue #46 #3: Flush any pending cross-op split `profile_outside` run as soon as
-                // a non-matching op arrives (tool change, clamp_swap, pause, different contour/stage/coolant),
-                // and disable cross-op reordering whenever explicit strict ordering is requested
-                // (`tool_order: strict`, `step (order: strict)`, or `order: strict`).
+                // Issue #46 #3 + Issue #53 #2: Flush any pending cross-op split `profile_outside` or
+                // `face_mill` run as soon as a non-matching op arrives (tool change, clamp_swap, pause,
+                // different contour/boundary/stage/coolant), and disable cross-op reordering whenever
+                // explicit strict ordering is requested (`tool_order: strict`, `step (order: strict)`,
+                // or `order: strict`).
                 let is_order_strict = crate::hole_opt::is_hole_order_strict(prog, setup, step, op);
-                let op_cross_profile_key: Option<(String, String, usize, Option<String>, [i64; 7])> =
-                    if !is_order_strict
-                        && op.kind == "profile_outside"
-                        && op.fields.get("_ms_stage_mode").and_then(EvalVal::as_str) == Some("split")
-                        && !crate::inprocess_probe::has_inline_probe(op)
-                    {
-                        if let (Some(tn), Some(cn), Some(si)) = (
-                            op.fields.get("tool").and_then(EvalVal::as_str),
-                            op.fields.get("contour").and_then(EvalVal::as_str),
-                            op.fields
-                                .get("_ms_stage_index")
-                                .and_then(EvalVal::as_qty)
-                                .map(|q| q.value.round() as usize),
-                        ) {
-                            let cool = op.fields.get("coolant").and_then(EvalVal::as_str).map(str::to_string);
-                            let xsig = crate::workholding_stages::contour_transform_sig(&op.transform);
-                            Some((tn.to_string(), cn.to_string(), si, cool, xsig))
+                let op_cross_profile_key: Option<(String, String, String, usize, Option<String>, [i64; 7])> =
+                    if !is_order_strict && !crate::inprocess_probe::has_inline_probe(op) {
+                        let cool = op.fields.get("coolant").and_then(EvalVal::as_str).map(str::to_string);
+                        let xsig = crate::workholding_stages::contour_transform_sig(&op.transform);
+                        if op.kind == "profile_outside"
+                            && op.fields.get("_ms_stage_mode").and_then(EvalVal::as_str) == Some("split")
+                        {
+                            if let (Some(tn), Some(cn), Some(si)) = (
+                                op.fields.get("tool").and_then(EvalVal::as_str),
+                                op.fields.get("contour").and_then(EvalVal::as_str),
+                                op.fields
+                                    .get("_ms_stage_index")
+                                    .and_then(EvalVal::as_qty)
+                                    .map(|q| q.value.round() as usize),
+                            ) {
+                                Some((op.kind.clone(), tn.to_string(), cn.to_string(), si, cool, xsig))
+                            } else {
+                                None
+                            }
+                        } else if op.kind == "face_mill" {
+                            if let (Some(tn), Some(si)) = (
+                                op.fields.get("tool").and_then(EvalVal::as_str),
+                                op.fields
+                                    .get("_ms_stage_index")
+                                    .and_then(EvalVal::as_qty)
+                                    .map(|q| q.value.round() as usize),
+                            ) {
+                                let bnd = op
+                                    .fields
+                                    .get("boundary")
+                                    .and_then(EvalVal::as_str)
+                                    .unwrap_or("")
+                                    .to_string();
+                                Some((op.kind.clone(), tn.to_string(), bnd, si, cool, xsig))
+                            } else {
+                                None
+                            }
                         } else {
                             None
                         }
@@ -3196,29 +3217,47 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                 }
                             }
                             let mut seg_clusters: Vec<Vec<&crate::workholding_stages::FaceMillPassSeg>> = Vec::new();
+                            let mut cluster_xspans: Vec<(f64, f64)> = Vec::new();
+                            let gap_tol = fm_tdia * 1.5;
                             for chain in seg_chains {
-                                let mid_x = chain
+                                let c_min = chain
                                     .iter()
-                                    .map(|s| 0.5 * (s.x_start + s.x_end))
-                                    .sum::<f64>()
-                                    / (chain.len() as f64);
-                                let placed = seg_clusters.iter_mut().find(|cl| {
-                                    let ref_mid = cl
-                                        .iter()
-                                        .map(|s| 0.5 * (s.x_start + s.x_end))
-                                        .sum::<f64>()
-                                        / (cl.len() as f64);
-                                    (mid_x - ref_mid).abs() <= fm_tdia * 2.2
-                                        && (mid_x * ref_mid >= -1e-3 || (mid_x - ref_mid).abs() <= fm_tdia)
-                                });
-                                if let Some(cl) = placed {
-                                    cl.extend(chain);
-                                } else {
+                                    .map(|s| s.x_start.min(s.x_end))
+                                    .fold(f64::INFINITY, f64::min);
+                                let c_max = chain
+                                    .iter()
+                                    .map(|s| s.x_start.max(s.x_end))
+                                    .fold(f64::NEG_INFINITY, f64::max);
+                                // Find all existing clusters whose X-interval overlaps or sits within
+                                // `gap_tol` of `[c_min, c_max]` (merge them so a single contiguous
+                                // region like Stage 1A never splits across `x = 0`, while clamp-separated
+                                // Left/Right regions like Stage 1B stay cleanly disjoint!).
+                                let matching: Vec<usize> = cluster_xspans
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, &(x0, x1))| c_min <= x1 + gap_tol && c_max >= x0 - gap_tol)
+                                    .map(|(i, _)| i)
+                                    .collect();
+                                if matching.is_empty() {
                                     seg_clusters.push(chain);
+                                    cluster_xspans.push((c_min, c_max));
+                                } else {
+                                    let primary = matching[0];
+                                    cluster_xspans[primary].0 = cluster_xspans[primary].0.min(c_min);
+                                    cluster_xspans[primary].1 = cluster_xspans[primary].1.max(c_max);
+                                    for &other in matching[1..].iter().rev() {
+                                        let other_segs = seg_clusters.remove(other);
+                                        let (ox0, ox1) = cluster_xspans.remove(other);
+                                        seg_clusters[primary].extend(other_segs);
+                                        cluster_xspans[primary].0 = cluster_xspans[primary].0.min(ox0);
+                                        cluster_xspans[primary].1 = cluster_xspans[primary].1.max(ox1);
+                                    }
+                                    seg_clusters[primary].extend(chain);
                                 }
                             }
                             let n_clusters = seg_clusters.len();
                             for (cl_idx, cl_segs) in seg_clusters.iter().enumerate() {
+                                let cluster_move_start = moves.len();
                                 let is_last_cl = cl_idx + 1 == n_clusters;
                                 let mut z_cur = eff_fz;
                                 for &z_next in &fm_z_levels {
@@ -3298,6 +3337,21 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                     }
                                     moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
                                     z_cur = z_next;
+                                }
+                                let cluster_move_end = moves.len();
+                                if cluster_move_end > cluster_move_start && !cl_segs.is_empty() {
+                                    let cx = cl_segs
+                                        .iter()
+                                        .map(|s| 0.5 * (s.x_start + s.x_end))
+                                        .sum::<f64>()
+                                        / (cl_segs.len() as f64);
+                                    let cy = cl_segs.iter().map(|s| s.y).sum::<f64>()
+                                        / (cl_segs.len() as f64);
+                                    cur_op_split_profile_ranges.push((
+                                        (cx, cy),
+                                        cluster_move_start,
+                                        cluster_move_end,
+                                    ));
                                 }
                             }
                             // Issue #46 Item #5 + Issue #41 safety guard: Once the final stage of a
@@ -11696,7 +11750,7 @@ struct CrossOpProfileOpEntry {
 }
 
 struct CrossOpProfileRun {
-    key: (String, String, usize, Option<String>, [i64; 7]),
+    key: (String, String, String, usize, Option<String>, [i64; 7]),
     initial_rpm: Option<f64>,
     ops: Vec<CrossOpProfileOpEntry>,
 }
@@ -11767,15 +11821,16 @@ fn flush_cross_op_profile_run(
     let split_by_x = span_x > 40.0 && span_x >= span_y * 1.2;
     let split_by_y = !split_by_x && span_y > 40.0 && span_y >= span_x * 1.2;
 
-    let mut region_buckets: Vec<Vec<(Option<f64>, Move, Vec<Move>)>> = if split_by_x || split_by_y {
+    let mut region_buckets: Vec<Vec<(usize, Option<f64>, Move, Vec<Move>)>> = if split_by_x || split_by_y {
         let first_c = all_centroids[0];
         let first_sign = if split_by_x { first_c.0 >= mid_x } else { first_c.1 >= mid_y };
         let mut buckets = vec![Vec::new(), Vec::new()];
-        for op_entry in &run.ops {
+        for (op_idx, op_entry) in run.ops.iter().enumerate() {
             for &(cxy, cs, ce) in &op_entry.clusters {
                 let s = if split_by_x { cxy.0 >= mid_x } else { cxy.1 >= mid_y };
                 let b_idx = if s == first_sign { 0 } else { 1 };
                 buckets[b_idx].push((
+                    op_idx,
                     op_entry.op_rpm,
                     op_entry.spindle_base.clone(),
                     moves[cs..ce].to_vec(),
@@ -11800,9 +11855,9 @@ fn flush_cross_op_profile_run(
         if region_centroids.len() < 2 {
             return;
         }
-        let mut buckets: Vec<Vec<(Option<f64>, Move, Vec<Move>)>> =
+        let mut buckets: Vec<Vec<(usize, Option<f64>, Move, Vec<Move>)>> =
             vec![Vec::new(); region_centroids.len()];
-        for op_entry in &run.ops {
+        for (op_idx, op_entry) in run.ops.iter().enumerate() {
             for &(cxy, cs, ce) in &op_entry.clusters {
                 let best_r = region_centroids
                     .iter()
@@ -11815,6 +11870,7 @@ fn flush_cross_op_profile_run(
                     .map(|(i, _)| i)
                     .unwrap_or(0);
                 buckets[best_r].push((
+                    op_idx,
                     op_entry.op_rpm,
                     op_entry.spindle_base.clone(),
                     moves[cs..ce].to_vec(),
@@ -11828,10 +11884,57 @@ fn flush_cross_op_profile_run(
         return;
     }
 
+    // Preserve monotonic `cad_event` ordering when ops reorder across buckets:
+    // if an op's `cad_event` landed in an earlier bucket while that op also executes
+    // in a later bucket, move its final `cad_event` to its last cutting move in the final bucket.
+    let n_buckets = region_buckets.len();
+    for op_idx in 0..run.ops.len() {
+        let last_b_with_op = region_buckets
+            .iter()
+            .rposition(|b| b.iter().any(|(oi, _, _, _)| *oi == op_idx));
+        let Some(target_b) = last_b_with_op else { continue };
+        let mut carried_ev: Option<serde_json::Value> = None;
+        for b_idx in 0..target_b {
+            for (oi, _, _, chunk) in &mut region_buckets[b_idx] {
+                if *oi != op_idx {
+                    continue;
+                }
+                for mv in chunk.iter_mut() {
+                    if let Some(obj) = mv.meta.as_object_mut() {
+                        if let Some(ev) = obj.remove("cad_event") {
+                            carried_ev = Some(ev);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(ev) = carried_ev {
+            if let Some((_, _, _, chunk)) = region_buckets[target_b]
+                .iter_mut()
+                .rev()
+                .find(|(oi, _, _, _)| *oi == op_idx)
+            {
+                if let Some(cut_mv) = chunk
+                    .iter_mut()
+                    .rev()
+                    .find(|m| matches!(m.kind.as_str(), "linear" | "arc_cw" | "arc_ccw"))
+                {
+                    let mut obj = match std::mem::take(&mut cut_mv.meta) {
+                        serde_json::Value::Object(m) => m,
+                        _ => serde_json::Map::new(),
+                    };
+                    obj.entry("cad_event".to_string()).or_insert(ev);
+                    cut_mv.meta = serde_json::Value::Object(obj);
+                }
+            }
+        }
+    }
+    let _ = n_buckets;
+
     let mut reordered: Vec<Move> = Vec::with_capacity(run_end - run_start + 8);
     let mut cur_rpm = run.initial_rpm;
     for bucket in region_buckets {
-        for (op_rpm, sp_base, chunk) in bucket {
+        for (_op_idx, op_rpm, sp_base, chunk) in bucket {
             if let Some(rpm) = op_rpm {
                 if cur_rpm.is_none_or(|prev| (prev - rpm).abs() > 0.5) {
                     reordered.push(Move {
@@ -11979,7 +12082,15 @@ pub(crate) fn emit_crc_contour_pass_with_outline(
 
     let min_crc_lin = match comp_mode {
         MillCompMode::Controller => tool_r + 0.25,
-        MillCompMode::Wear => 0.10,
+        // Issue #53: Prefer >= 0.20mm XY G41/G40 startup/cancel in Wear mode whenever the
+        // internal half-width allows it so real shop-floor wear offsets never trigger M80 P153.
+        MillCompMode::Wear => {
+            if inside_contour && inside_min_half.is_some_and(|mh| mh >= 0.45) {
+                0.20
+            } else {
+                0.10
+            }
+        }
         MillCompMode::Cam => 0.0,
     };
     let min_arc_req = if comp_mode == MillCompMode::Controller {
@@ -11992,15 +12103,19 @@ pub(crate) fn emit_crc_contour_pass_with_outline(
         let mut lin_d = if comp_mode == MillCompMode::Controller {
             lead_in_mm.max(tool_r + 1.5)
         } else if inside_contour {
-            (arc_r * 0.45).clamp(0.10, 1.0)
+            (arc_r * 0.45).clamp(min_crc_lin.max(0.10), 1.0)
         } else {
             (arc_r * 0.35).clamp(0.5, 2.0)
         };
         if let Some(mh) = inside_min_half {
+            // Issue #53: In Wear mode on internal slots/pockets, cap total inward reach
+            // (`arc_r + lin_d`) at `mh` (slot centerline) so Z-plunge & G40 retract stay
+            // strictly in open air equidistant from both walls instead of crossing toward
+            // the opposite roughed wall.
             let max_inward = if comp_mode == MillCompMode::Controller {
                 (2.0 * mh - tool_r - 0.2).max(0.0)
             } else {
-                (mh * 1.75).max(0.0)
+                mh.max(0.0)
             };
             if comp_mode != MillCompMode::Cam && arc_r + lin_d > max_inward {
                 lin_d = (max_inward - arc_r).max(min_crc_lin);
@@ -12164,8 +12279,12 @@ pub(crate) fn emit_crc_contour_pass_with_outline(
                     safe_min_r
                 };
                 let mut cand_radii: Vec<f64> = Vec::new();
+                let centerline_fit_r = inside_min_half
+                    .filter(|_| comp_mode == MillCompMode::Wear)
+                    .map(|mh| (mh - min_crc_lin).clamp(eff_min_r, max_r));
                 for cand in [
                     max_r,
+                    centerline_fit_r.unwrap_or(max_r),
                     max_r * 0.75,
                     max_r * 0.55,
                     (soft_trim_pref - 0.08).max(eff_min_r),
@@ -12319,7 +12438,7 @@ pub(crate) fn emit_crc_contour_pass_with_outline(
                 let max_inward = if comp_mode == MillCompMode::Controller {
                     (2.0 * mh - tool_r - 0.2).max(0.0)
                 } else {
-                    (mh * 1.75).max(0.0)
+                    mh.max(0.0)
                 };
                 if comp_mode != MillCompMode::Cam && arc_r + lin_d > max_inward {
                     lin_d = (max_inward - arc_r).max(min_crc_lin);
@@ -12497,7 +12616,7 @@ pub(crate) fn emit_crc_contour_pass_with_outline(
             } else if comp_mode == MillCompMode::Cam {
                 (mh * 0.95).max(0.0)
             } else {
-                (mh * 1.70).max(0.0)
+                mh.max(0.0)
             };
             let start_d = req_d.min(max_d);
             cands.push(start_d);
