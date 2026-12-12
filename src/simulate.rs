@@ -1360,6 +1360,7 @@ struct FinishedMillSetupGeom {
     orientation: String,
     stock_min: [f64; 3],
     stock_max: [f64; 3],
+    raw_stock_center: [f64; 3],
     nx: usize,
     ny: usize,
     top_z: Vec<f64>,
@@ -3147,8 +3148,8 @@ fn simulate_mill_setup(
 
     let datum_frame = crate::datum_frame::resolve_mill3_xy_datum(prog, exp_setup);
     let datum_shift = [datum_frame.shift_x, datum_frame.shift_y];
-    let (stock_min, stock_max) =
-        infer_mill_stock_box(prog, exp_setup, sm, prev_geom, Some(setup_rot));
+    let (stock_min, stock_max, raw_stock_center) =
+        infer_mill_stock_box(prog, exp_setup, sm, prev_geom, Some(setup_rot), faced_by_face);
     let sx = (stock_max[0] - stock_min[0]).max(1.0);
     let sy = (stock_max[1] - stock_min[1]).max(1.0);
     let (nx, ny) = res.mill_grid_dims(sx, sy);
@@ -3419,16 +3420,8 @@ fn simulate_mill_setup(
             // 90-degree side rotation (+X/-X/+Y/-Y): project Op 1 dual-heightfield bars into Op 2 envelope
             heights.fill(f64::NEG_INFINITY);
             bottom_z.fill(f64::INFINITY);
-            let c1 = [
-                0.5 * (pg.stock_min[0] + pg.stock_max[0]),
-                0.5 * (pg.stock_min[1] + pg.stock_max[1]),
-                0.5 * (pg.stock_min[2] + pg.stock_max[2]),
-            ];
-            let c2 = [
-                0.5 * (stock_min[0] + stock_max[0]),
-                0.5 * (stock_min[1] + stock_max[1]),
-                0.5 * (stock_min[2] + stock_max[2]),
-            ];
+            let c1 = pg.raw_stock_center;
+            let c2 = raw_stock_center;
             let rot90 = |lx: f64, ly: f64, lz: f64| -> (f64, f64, f64) {
                 match exp_setup.orientation.as_str() {
                     "+X" => (-lz, ly, lx),
@@ -3539,18 +3532,32 @@ fn simulate_mill_setup(
         }
     }
 
-    // Track facing allowance removed on this setup's canonical face & build 3D volumetric frame
+    // Track total full-face allowance removed across ALL full-top `face_mill` ops in this setup
+    // (e.g. rough `from_z: 10.0, to_z: 0.80` + finish `from_z: 0.80, to_z: 0.0` = 10.0mm total,
+    // NOT max(9.20, 0.80) = 9.20mm!). Ignore selective `boundary:`/`contour:` partial cuts.
     let face_idx = canonical_face_index(crate::motion::mat3i_up_axis_label(setup_rot));
-    let mut face_removed_this_setup = 0.0f64;
+    let mut face_max_fz: Option<f64> = None;
+    let mut face_min_tz: Option<f64> = None;
     for st in &exp_setup.steps {
         for op in &st.ops {
-            if op.kind == "face_mill" {
-                let fz = q_val(op.fields.get("from_z"), &[Dimension::Length]).unwrap_or(0.0);
-                let tz = q_val(op.fields.get("to_z"), &[Dimension::Length]).unwrap_or(0.0);
-                face_removed_this_setup = face_removed_this_setup.max((fz - tz).max(0.0));
+            if op.kind == "face_mill"
+                && op.fields.get("boundary").is_none()
+                && op.fields.get("contour").is_none()
+            {
+                if let Some(fz) = q_val(op.fields.get("from_z"), &[Dimension::Length]) {
+                    let tz = q_val(op.fields.get("to_z"), &[Dimension::Length]).unwrap_or(0.0);
+                    if fz > tz + 1e-6 {
+                        face_max_fz = Some(face_max_fz.map_or(fz, |p| p.max(fz)));
+                        face_min_tz = Some(face_min_tz.map_or(tz, |p| p.min(tz)));
+                    }
+                }
             }
         }
     }
+    let face_removed_this_setup = match (face_max_fz, face_min_tz) {
+        (Some(hi), Some(lo)) => (hi - lo).max(0.0),
+        _ => 0.0,
+    };
     let vol_frame: Option<crate::volumetric_mill3::SetupFrame3D> = vol_block.as_deref().map(|vb| {
         let raw_top_z = stock_max[2] + faced_by_face[face_idx];
         crate::volumetric_mill3::SetupFrame3D::new_with_xy_center(
@@ -5319,6 +5326,7 @@ fn simulate_mill_setup(
         exp_setup.orientation.clone(),
         stock_min,
         stock_max,
+        raw_stock_center,
         nx,
         ny,
         heights,
@@ -7027,6 +7035,7 @@ fn summarize_finished_mill_geom(
     orientation: String,
     stock_min: [f64; 3],
     stock_max: [f64; 3],
+    raw_stock_center: [f64; 3],
     nx: usize,
     ny: usize,
     top_z: Vec<f64>,
@@ -7123,6 +7132,7 @@ fn summarize_finished_mill_geom(
         orientation,
         stock_min,
         stock_max,
+        raw_stock_center,
         nx,
         ny,
         top_z,
@@ -7149,7 +7159,8 @@ fn infer_mill_stock_box(
     sm: &SetupMotion,
     prev_geom: Option<&FinishedMillSetupGeom>,
     setup_rot: Option<crate::motion::Mat3i>,
-) -> ([f64; 3], [f64; 3]) {
+    faced_by_face: &[f64; 6],
+) -> ([f64; 3], [f64; 3], [f64; 3]) {
     let mut face_top: Option<f64> = q_val(exp_setup.workholding.get("_ms_max_initial_stock_z"), &[Dimension::Length])
         .filter(|&z| z > 0.0);
     let mut op_z_top: Option<f64> = None;
@@ -7179,18 +7190,33 @@ fn infer_mill_stock_box(
 
     if let Some((sx, sy, sz)) = crate::motion::setup_stock_dims(prog, exp_setup, setup_rot) {
         let z_top = face_top.or(op_z_top).unwrap_or(0.0).max(0.0);
+        let rot = setup_rot
+            .unwrap_or_else(|| crate::motion::default_rotation_for_axis(&exp_setup.orientation));
+        let fmap = crate::motion::SetupFaceMapping::from_rot(rot);
+        let rem_pos_x = faced_by_face[canonical_face_index(fmap.right)].max(0.0);
+        let rem_neg_x = faced_by_face[canonical_face_index(fmap.left)].max(0.0);
+        let rem_pos_y = faced_by_face[canonical_face_index(fmap.fixed_jaw)].max(0.0);
+        let rem_neg_y = faced_by_face[canonical_face_index(fmap.movable_jaw)].max(0.0);
+        let rem_neg_z = faced_by_face[canonical_face_index(fmap.down)].max(0.0);
         let z_min = if let Some(pt_h) = q_val(exp_setup.datum.get("part_thickness"), &[Dimension::Length]) {
             -pt_h
-        } else if let Some(pg) = prev_geom.filter(|_| matches!(exp_setup.orientation.as_str(), "+Z" | "-Z")) {
-            z_top - (sz - pg.removed_top_alw).max(1.0)
         } else {
-            z_top - sz
+            let prev_z_rem = prev_geom
+                .filter(|_| matches!(exp_setup.orientation.as_str(), "+Z" | "-Z"))
+                .map_or(0.0, |pg| pg.removed_top_alw);
+            z_top - (sz - rem_neg_z.max(prev_z_rem)).max(1.0)
         };
         let datum_frame = crate::datum_frame::resolve_mill3_xy_datum(prog, exp_setup);
-        return (
-            [-sx / 2.0 + datum_frame.shift_x, -sy / 2.0 + datum_frame.shift_y, z_min],
-            [sx / 2.0 + datum_frame.shift_x, sy / 2.0 + datum_frame.shift_y, z_top],
-        );
+        let raw_x_min = -sx / 2.0 + datum_frame.shift_x;
+        let raw_x_max = sx / 2.0 + datum_frame.shift_x;
+        let raw_y_min = -sy / 2.0 + datum_frame.shift_y;
+        let raw_y_max = sy / 2.0 + datum_frame.shift_y;
+        let x_min = (raw_x_min + rem_neg_x).min(raw_x_max - 1.0);
+        let x_max = (raw_x_max - rem_pos_x).max(x_min + 1.0);
+        let y_min = (raw_y_min + rem_neg_y).min(raw_y_max - 1.0);
+        let y_max = (raw_y_max - rem_pos_y).max(y_min + 1.0);
+        let raw_center = [datum_frame.shift_x, datum_frame.shift_y, z_top - sz * 0.5];
+        return ([x_min, y_min, z_min], [x_max, y_max, z_top], raw_center);
     }
     if let Some(poly) = extract_stock_polygon(prog) {
         if let Some((x0, x1, y0, y1)) = polygon_bounds(&poly) {
@@ -7201,10 +7227,14 @@ fn infer_mill_stock_box(
             .unwrap_or(25.0);
             let z_top = face_top.or(op_z_top).unwrap_or(0.0).max(0.0);
             let datum_frame = crate::datum_frame::resolve_mill3_xy_datum(prog, exp_setup);
-            return (
-                [x0 + datum_frame.shift_x, y0 + datum_frame.shift_y, z_top - sz],
-                [x1 + datum_frame.shift_x, y1 + datum_frame.shift_y, z_top],
-            );
+            let smin = [x0 + datum_frame.shift_x, y0 + datum_frame.shift_y, z_top - sz];
+            let smax = [x1 + datum_frame.shift_x, y1 + datum_frame.shift_y, z_top];
+            let raw_center = [
+                0.5 * (smin[0] + smax[0]),
+                0.5 * (smin[1] + smax[1]),
+                0.5 * (smin[2] + smax[2]),
+            ];
+            return (smin, smax, raw_center);
         }
     }
 
@@ -7231,21 +7261,29 @@ fn infer_mill_stock_box(
         }
     }
     if !min_x.is_finite() {
-        return ([-50.0, -50.0, -25.0], [50.0, 50.0, 0.0]);
+        return ([-50.0, -50.0, -25.0], [50.0, 50.0, 0.0], [0.0, 0.0, -12.5]);
     }
     if let Some(cd) = q_val(exp_setup.workholding.get("clamp_on_dia"), &[Dimension::Length, Dimension::Diameter]) {
         let r = cd / 2.0;
         let z_top = op_z_top.unwrap_or(r).max(max_z);
-        return (
-            [min_x - 20.0, -r, -r.max(-min_z)],
-            [max_x.max(0.0) + 10.0, r, z_top],
-        );
+        let smin = [min_x - 20.0, -r, -r.max(-min_z)];
+        let smax = [max_x.max(0.0) + 10.0, r, z_top];
+        let raw_center = [
+            0.5 * (smin[0] + smax[0]),
+            0.5 * (smin[1] + smax[1]),
+            0.5 * (smin[2] + smax[2]),
+        ];
+        return (smin, smax, raw_center);
     }
     let z_top = face_top.or(op_z_top).unwrap_or(max_z.max(0.0));
-    (
-        [min_x - 15.0, min_y - 15.0, (min_z - 5.0).min(z_top - 10.0)],
-        [max_x + 15.0, max_y + 15.0, z_top],
-    )
+    let smin = [min_x - 15.0, min_y - 15.0, (min_z - 5.0).min(z_top - 10.0)];
+    let smax = [max_x + 15.0, max_y + 15.0, z_top];
+    let raw_center = [
+        0.5 * (smin[0] + smax[0]),
+        0.5 * (smin[1] + smax[1]),
+        0.5 * (smin[2] + smax[2]),
+    ];
+    (smin, smax, raw_center)
 }
 
 fn extract_stock_polygon(prog: &ExpandedProgram) -> Option<Vec<(f64, f64)>> {

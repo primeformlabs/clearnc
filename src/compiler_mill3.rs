@@ -77,6 +77,20 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
     let mut published_datum_bounds: HashMap<String, (crate::motion::Mat3i, f64, f64, f64, f64)> = HashMap::new();
     let mut prev_mill3_stock: HashMap<usize, crate::op2_stock_clip::Mill3SetupStockState> = HashMap::new();
     let mut machined_faces: HashMap<&'static str, usize> = HashMap::new();
+    // Cumulative full-face material removed per canonical Op-1 face (+X,-X,+Y,-Y,+Z,-Z)
+    // so side-rotated setups (Op 2/3/4) know the exact remaining stock XY footprint and
+    // skip facing passes over air previously removed in earlier setups.
+    let mut faced_by_face = [0.0f64; 6];
+    let face_axis_idx = |axis: &str| -> usize {
+        match crate::motion::normalize_axis_label(axis) {
+            "+X" => 0,
+            "-X" => 1,
+            "+Y" => 2,
+            "-Y" => 3,
+            "+Z" => 4,
+            _ => 5,
+        }
+    };
     let setup_orientations = crate::motion::resolve_setup_orientations(&prog.setups);
 
     for (setup_pos, setup) in prog.setups.iter().enumerate() {
@@ -114,6 +128,17 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
         // Stock extents along this setup's own X/Y (face_mill passes, datum pickup positions, stock
         // roughing offsets): on a side setup they are not the Op 1 X/Y.
         let (sx, sy, sz_local) = crate::motion::setup_local_extents(cur_rot, stock_dims);
+        let setup_fmap = crate::motion::SetupFaceMapping::from_rot(cur_rot);
+        let rem_pos_x = faced_by_face[face_axis_idx(setup_fmap.right)].max(0.0);
+        let rem_neg_x = faced_by_face[face_axis_idx(setup_fmap.left)].max(0.0);
+        let rem_pos_y = faced_by_face[face_axis_idx(setup_fmap.fixed_jaw)].max(0.0);
+        let rem_neg_y = faced_by_face[face_axis_idx(setup_fmap.movable_jaw)].max(0.0);
+        let carried_sx = (sx - rem_neg_x - rem_pos_x).max(1.0);
+        let carried_sy = (sy - rem_neg_y - rem_pos_y).max(1.0);
+        let carried_xy_offset = (
+            0.5 * (rem_neg_x - rem_pos_x),
+            0.5 * (rem_neg_y - rem_pos_y),
+        );
         let datum_frame = crate::datum_frame::resolve_mill3_xy_datum(prog, setup);
         let visual_margin_mm = datum_frame.visual_margin_mm;
         let op2_stock_clip = crate::op2_stock_clip::clip_mill3_op2_stock(
@@ -3366,8 +3391,10 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                 clearance_z = base_clearance_z;
                             }
                         } else {
-                            let eff_sx = sx + 2.0 * visual_margin_mm;
-                            let eff_sy = sy + 2.0 * visual_margin_mm;
+                            let use_carried_xy = fm_bounds.is_none() && profile_trim_plan.is_none();
+                            let eff_sx = (if use_carried_xy { carried_sx } else { sx }) + 2.0 * visual_margin_mm;
+                            let eff_sy = (if use_carried_xy { carried_sy } else { sy }) + 2.0 * visual_margin_mm;
+                            let fm_moves_start = moves.len();
                             compile_face_mill_op(
                                 op,
                                 tool,
@@ -3384,6 +3411,18 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                 &base,
                                 &mut moves,
                             );
+                            if use_carried_xy
+                                && (carried_xy_offset.0.abs() > 1e-4 || carried_xy_offset.1.abs() > 1e-4)
+                            {
+                                for mv in &mut moves[fm_moves_start..] {
+                                    if let Some(ref mut x) = mv.x {
+                                        *x += carried_xy_offset.0;
+                                    }
+                                    if let Some(ref mut y) = mv.y {
+                                        *y += carried_xy_offset.1;
+                                    }
+                                }
+                            }
                         }
                     }
                     "pocket" | "rest_pocket" => {
@@ -7748,6 +7787,30 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                 cleared_records: setup_cleared,
             },
         );
+        if trimmed_face_rim.is_none() {
+            let mut full_fz: Option<f64> = None;
+            let mut full_tz: Option<f64> = None;
+            for st in &setup.steps {
+                for op in &st.ops {
+                    if op.kind == "face_mill"
+                        && op.fields.get("boundary").is_none()
+                        && op.fields.get("contour").is_none()
+                    {
+                        if let Some(fz) = q_opt(op.fields.get("from_z")) {
+                            let tz = q_or(op.fields.get("to_z"), 0.0);
+                            if fz > tz + 1e-6 {
+                                full_fz = Some(full_fz.map_or(fz, |p| p.max(fz)));
+                                full_tz = Some(full_tz.map_or(tz, |p| p.min(tz)));
+                            }
+                        }
+                    }
+                }
+            }
+            if let (Some(hi), Some(lo)) = (full_fz, full_tz) {
+                let up_idx = face_axis_idx(setup_fmap.up);
+                faced_by_face[up_idx] += (hi - lo).max(0.0);
+            }
+        }
         machined_faces.entry(declared_axis).or_insert(setup.index);
 
         enforce_setup_rapid_plunge_safety(&mut moves, retract_z, clearance_z, initial_deepest_cut_z);
