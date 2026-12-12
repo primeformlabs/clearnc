@@ -92,6 +92,9 @@ pub struct Mill3Op2StockClip {
     pub carried_top_z: Option<f64>,
     /// Op 1 cleared primitives transformed into Op 2's XY and Z coordinates.
     pub cleared_records: Vec<ClearedRecord>,
+    /// Optional 3D volumetric IPW snapshot from all prior setups (enables exact 6-sided
+    /// air-cut trimming on 90° side-rotated setups `+X/-X/+Y/-Y` as well as `+Z/-Z`).
+    pub vol_grid: Option<crate::volumetric_mill3::VolumetricGridQuery>,
 }
 
 /// Transform a `ClearedShape` by a canonical flip/rotation mode in XY.
@@ -337,6 +340,7 @@ pub fn clip_mill3_op2_stock(
             from_setup: from_setup_idx,
             carried_top_z,
             cleared_records,
+            vol_grid: None,
         })
     } else {
         // Same-side reclamp (+Z -> +Z or -Z -> -Z): only clip when Z datums agree.
@@ -361,6 +365,7 @@ pub fn clip_mill3_op2_stock(
             from_setup: from_setup_idx,
             carried_top_z,
             cleared_records,
+            vol_grid: None,
         })
     }
 }
@@ -413,8 +418,27 @@ impl Mill3Op2StockClip {
         false
     }
 
+    /// Create a 3D-volumetric-only clip wrapper for 90° side-rotated setups (Op 2/3/4)
+    /// when 2D heightmap carryover does not align with the prior setup's Z axis.
+    pub fn from_vol_grid(
+        from_setup: usize,
+        vol_grid: crate::volumetric_mill3::VolumetricGridQuery,
+    ) -> Self {
+        Self {
+            from_setup,
+            carried_top_z: None,
+            cleared_records: Vec::new(),
+            vol_grid: Some(vol_grid),
+        }
+    }
+
+    #[inline]
+    fn has_cleared_geom(&self) -> bool {
+        !self.cleared_records.is_empty() || self.vol_grid.is_some()
+    }
+
     /// Strictly conservative test: true ONLY when the entire cutter disk of radius
-    /// `tool_r + MILL_XY_SAFETY_MARGIN_MM` centered at `center` is 100% inside Op 1's
+    /// `tool_r + MILL_XY_SAFETY_MARGIN_MM` centered at `center` is 100% inside prior setups'
     /// cleared union across `[z_lo, z_hi]`.
     pub fn is_cutter_disk_cleared(
         &self,
@@ -425,6 +449,12 @@ impl Mill3Op2StockClip {
     ) -> bool {
         if self.is_z_slice_above_stock(z_lo.min(z_hi)) {
             return true;
+        }
+        if let Some(ref vg) = self.vol_grid {
+            if vg.is_cylinder_empty(center.0, center.1, tool_r + MILL_XY_SAFETY_MARGIN_MM, z_lo, z_hi)
+            {
+                return true;
+            }
         }
         if self.cleared_records.is_empty() {
             return false;
@@ -468,7 +498,7 @@ impl Mill3Op2StockClip {
         if self.is_z_slice_above_stock(z_lo.min(z_hi)) {
             return true;
         }
-        if self.cleared_records.is_empty() || pts.is_empty() {
+        if !self.has_cleared_geom() || pts.is_empty() {
             return false;
         }
         if !self.is_cutter_disk_cleared(pts[0], tool_r, z_lo, z_hi) {
@@ -500,7 +530,7 @@ impl Mill3Op2StockClip {
         if self.is_z_slice_above_stock(z_lo.min(z_hi)) {
             return true;
         }
-        if self.cleared_records.is_empty() || ring_polylines.is_empty() {
+        if !self.has_cleared_geom() || ring_polylines.is_empty() {
             return false;
         }
         ring_polylines
@@ -520,7 +550,7 @@ impl Mill3Op2StockClip {
         if self.is_z_slice_above_stock(z_lo.min(z_hi)) {
             return true;
         }
-        if self.cleared_records.is_empty() || (raster_segs.is_empty() && loop_polys.is_empty()) {
+        if !self.has_cleared_geom() || (raster_segs.is_empty() && loop_polys.is_empty()) {
             return false;
         }
         for &(a, b) in raster_segs {

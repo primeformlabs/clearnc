@@ -146,6 +146,97 @@ impl VolumetricGridQuery {
         let flat = idx[2] * (self.dims[0] * self.dims[1]) + idx[1] * self.dims[0] + idx[0];
         ((self.occ[flat >> 3] >> (flat & 7)) & 1) != 0
     }
+
+    /// Strictly conservative 3D IPW query: returns `true` ONLY when every voxel overlapping
+    /// the vertical cylinder centered at `(sx, sy)` with radius `r_pad` spanning `[z_lo, z_hi]`
+    /// (conservatively padded by voxel resolution radially and axially) is already void (air).
+    pub fn is_cylinder_empty(
+        &self,
+        sx: f64,
+        sy: f64,
+        r_pad: f64,
+        z_lo: f64,
+        z_hi: f64,
+    ) -> bool {
+        let ax_u = self.frame.canon_axis[0];
+        let ax_v = self.frame.canon_axis[1];
+        let ax_w = self.frame.canon_axis[2];
+        let dv_u = self.raw_dims[ax_u] / (self.dims[ax_u].max(1) as f64);
+        let dv_v = self.raw_dims[ax_v] / (self.dims[ax_v].max(1) as f64);
+        let dv_w = self.raw_dims[ax_w] / (self.dims[ax_w].max(1) as f64);
+
+        let r_eff = r_pad.max(0.1) + 0.75 * dv_u.max(dv_v);
+        let z_pad = 0.75 * dv_w + 0.25;
+        let z0 = z_lo.min(z_hi) - z_pad;
+        let z1 = z_lo.max(z_hi) + z_pad;
+
+        let local_range = |local_axis: usize, lo: f64, hi: f64| -> Option<(usize, usize)> {
+            let ca = self.frame.canon_axis[local_axis];
+            let sg = self.frame.canon_sign[local_axis] as f64;
+            let c_off = match local_axis {
+                0 => self.frame.sx_center,
+                1 => self.frame.sy_center,
+                _ => self.frame.sz_center,
+            };
+            let p_a = sg * (lo - c_off);
+            let p_b = sg * (hi - c_off);
+            let p_lo = p_a.min(p_b);
+            let p_hi = p_a.max(p_b);
+            let half = self.raw_dims[ca] * 0.5;
+            if p_hi < -half || p_lo > half {
+                return None;
+            }
+            let dv = self.raw_dims[ca] / (self.dims[ca].max(1) as f64);
+            let max_i = self.dims[ca].saturating_sub(1) as isize;
+            let i0 = ((p_lo + half) / dv).floor().clamp(0.0, max_i as f64) as usize;
+            let i1 = ((p_hi + half) / dv).floor().clamp(0.0, max_i as f64) as usize;
+            Some((i0.min(i1), i0.max(i1)))
+        };
+
+        let Some((iu0, iu1)) = local_range(0, sx - r_eff, sx + r_eff) else {
+            return true;
+        };
+        let Some((iv0, iv1)) = local_range(1, sy - r_eff, sy + r_eff) else {
+            return true;
+        };
+        let Some((iw0, iw1)) = local_range(2, z0, z1) else {
+            return true;
+        };
+
+        let half_u = self.raw_dims[ax_u] * 0.5;
+        let half_v = self.raw_dims[ax_v] * 0.5;
+        let sg_u = self.frame.canon_sign[0] as f64;
+        let sg_v = self.frame.canon_sign[1] as f64;
+        let r_check = r_eff + 0.5 * dv_u.hypot(dv_v);
+        let r_check2 = r_check * r_check;
+        let n0 = self.dims[0];
+        let n01 = n0 * self.dims[1];
+        let mut c = [0usize; 3];
+
+        for iu in iu0..=iu1 {
+            let pu = -half_u + (iu as f64 + 0.5) * dv_u;
+            let lx = sg_u * pu + self.frame.sx_center;
+            let dx = lx - sx;
+            c[ax_u] = iu;
+            for iv in iv0..=iv1 {
+                let pv = -half_v + (iv as f64 + 0.5) * dv_v;
+                let ly = sg_v * pv + self.frame.sy_center;
+                let dy = ly - sy;
+                if dx * dx + dy * dy > r_check2 {
+                    continue;
+                }
+                c[ax_v] = iv;
+                for iw in iw0..=iw1 {
+                    c[ax_w] = iw;
+                    let flat = c[2] * n01 + c[1] * n0 + c[0];
+                    if ((self.occ[flat >> 3] >> (flat & 7)) & 1) != 0 {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
 }
 
 /// Cumulative 6-sided 3D volumetric solid meshes attached to `MillSimData` for multi-axis 3-axis programs.
@@ -197,12 +288,17 @@ pub struct VolumetricBlock3D {
 
 impl VolumetricBlock3D {
     pub fn new(raw_w: f64, raw_y: f64, raw_h: f64, res: SimResolution) -> Self {
-        let raw_dims = [raw_w.max(1.0), raw_y.max(1.0), raw_h.max(1.0)];
         let max_axis: usize = match res {
             SimResolution::Standard => 96,
             SimResolution::High => 120,
             SimResolution::Ultra => 150,
         };
+        Self::new_with_max_axis(raw_w, raw_y, raw_h, max_axis)
+    }
+
+    pub fn new_with_max_axis(raw_w: f64, raw_y: f64, raw_h: f64, max_axis: usize) -> Self {
+        let raw_dims = [raw_w.max(1.0), raw_y.max(1.0), raw_h.max(1.0)];
+        let max_axis = max_axis.max(16);
         let longest = raw_dims[0].max(raw_dims[1]).max(raw_dims[2]);
         let target_step = longest / (max_axis as f64);
         let nx = ((raw_dims[0] / target_step).round() as usize).clamp(16, max_axis);
@@ -230,6 +326,118 @@ impl VolumetricBlock3D {
             cell_size,
             occ,
             void_tags,
+        }
+    }
+
+    /// Carve a completed setup's internal stock-center `Move` stream into this 3D IPW block
+    /// so downstream 90° side-rotated setups can skip pure-air roughing rings & Z-levels.
+    pub(crate) fn carve_setup_moves(
+        &mut self,
+        frame: &SetupFrame3D,
+        moves: &[crate::motion::Move],
+        tools: &std::collections::HashMap<String, std::collections::HashMap<String, crate::expander::EvalVal>>,
+    ) {
+        let mut cur_x = 0.0f64;
+        let mut cur_y = 0.0f64;
+        let mut cur_z = 50.0f64;
+        let mut tool_r = 5.0f64;
+        let mut tip_shape = ToolTipShape::Flat;
+        let mut cut_height = 60.0f64;
+
+        for mv in moves {
+            if mv.kind == "tool_change" {
+                if let Some(tn) = mv.tool_name.as_deref() {
+                    if let Some(tf) = tools.get(tn) {
+                        let dia = tf
+                            .get("dia")
+                            .and_then(crate::expander::EvalVal::as_qty)
+                            .map(|q| q.value)
+                            .unwrap_or(10.0);
+                        tool_r = (dia * 0.5).max(0.5);
+                        tip_shape = ToolTipShape::from_tool_fields(Some(tf), tool_r);
+                        cut_height = tf
+                            .get("reach")
+                            .or_else(|| tf.get("flute_len"))
+                            .or_else(|| tf.get("max_depth"))
+                            .and_then(crate::expander::EvalVal::as_qty)
+                            .map(|q| q.value.max(5.0))
+                            .unwrap_or(60.0);
+                    }
+                }
+                continue;
+            }
+            let nx = mv.x.unwrap_or(cur_x);
+            let ny = mv.y.unwrap_or(cur_y);
+            let nz = mv.z.unwrap_or(cur_z);
+            match mv.kind.as_str() {
+                "rapid" => {
+                    cur_x = nx;
+                    cur_y = ny;
+                    cur_z = nz;
+                }
+                "linear" => {
+                    let tag = if mv.op_kind == "edge_break" {
+                        TAG_CHAMFER
+                    } else {
+                        TAG_MACHINED
+                    };
+                    self.carve_capsule(
+                        frame, cur_x, cur_y, cur_z, nx, ny, nz, tool_r, tip_shape, cut_height, tag,
+                    );
+                    cur_x = nx;
+                    cur_y = ny;
+                    cur_z = nz;
+                }
+                "arc_cw" | "arc_ccw" => {
+                    let cw = mv.kind == "arc_cw";
+                    let tag = if mv.op_kind == "edge_break" {
+                        TAG_CHAMFER
+                    } else {
+                        TAG_MACHINED
+                    };
+                    if let Some((cx, cy, a0, sweep)) =
+                        arc_center_sweep(cur_x, cur_y, nx, ny, mv.i, mv.j, mv.r, cw)
+                    {
+                        let r_arc = (cur_x - cx).hypot(cur_y - cy);
+                        let n_chords =
+                            ((sweep.abs() * r_arc / 2.0).ceil().max((sweep.abs() / 0.25).ceil()) as usize)
+                                .clamp(2, 24);
+                        let mut px = cur_x;
+                        let mut py = cur_y;
+                        let mut pz = cur_z;
+                        for k in 1..=n_chords {
+                            let t = (k as f64) / (n_chords as f64);
+                            let ang = a0 + sweep * t;
+                            let qx = if k == n_chords { nx } else { cx + r_arc * ang.cos() };
+                            let qy = if k == n_chords { ny } else { cy + r_arc * ang.sin() };
+                            let qz = cur_z + (nz - cur_z) * t;
+                            self.carve_capsule(
+                                frame, px, py, pz, qx, qy, qz, tool_r, tip_shape, cut_height, tag,
+                            );
+                            px = qx;
+                            py = qy;
+                            pz = qz;
+                        }
+                    } else {
+                        self.carve_capsule(
+                            frame, cur_x, cur_y, cur_z, nx, ny, nz, tool_r, tip_shape, cut_height, tag,
+                        );
+                    }
+                    cur_x = nx;
+                    cur_y = ny;
+                    cur_z = nz;
+                }
+                "cycle_drill" | "cycle_peck" | "cycle_tap" => {
+                    let r_plane = mv.meta["r_plane_mm"].as_f64().unwrap_or(cur_z);
+                    self.carve_capsule(
+                        frame, nx, ny, r_plane, nx, ny, nz, tool_r, tip_shape, cut_height, TAG_HOLE,
+                    );
+                    cur_x = nx;
+                    cur_y = ny;
+                    cur_z = mv.meta["retract_z_mm"].as_f64().unwrap_or(r_plane);
+                }
+                _ => {}
+            }
         }
     }
 
@@ -871,4 +1079,51 @@ pub fn move_cut_tag(move_kind: &str, op_kind: &str, tool_type: &str) -> u8 {
     } else {
         TAG_MACHINED
     }
+}
+
+fn arc_center_sweep(
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    i_opt: Option<f64>,
+    j_opt: Option<f64>,
+    r_opt: Option<f64>,
+    cw: bool,
+) -> Option<(f64, f64, f64, f64)> {
+    let (cx, cy) = if i_opt.is_some() || j_opt.is_some() {
+        (x0 + i_opt.unwrap_or(0.0), y0 + j_opt.unwrap_or(0.0))
+    } else if let Some(r_raw) = r_opt {
+        let dx = x1 - x0;
+        let dy = y1 - y0;
+        let chord = dx.hypot(dy);
+        if chord < 1e-5 {
+            return None;
+        }
+        let r_abs = r_raw.abs().max(chord * 0.5);
+        let h = (r_abs * r_abs - 0.25 * chord * chord).max(0.0).sqrt();
+        let left_c = (!cw && r_raw > 0.0) || (cw && r_raw < 0.0);
+        let sign = if left_c { 1.0 } else { -1.0 };
+        (
+            0.5 * (x0 + x1) - sign * (dy / chord) * h,
+            0.5 * (y0 + y1) + sign * (dx / chord) * h,
+        )
+    } else {
+        return None;
+    };
+    let a0 = (y0 - cy).atan2(x0 - cx);
+    let a1 = (y1 - cy).atan2(x1 - cx);
+    let mut d = a1 - a0;
+    if (x1 - x0).hypot(y1 - y0) < 1e-4 {
+        d = if cw { -std::f64::consts::TAU } else { std::f64::consts::TAU };
+    } else if cw {
+        while d >= -1e-6 {
+            d -= std::f64::consts::TAU;
+        }
+    } else {
+        while d <= 1e-6 {
+            d += std::f64::consts::TAU;
+        }
+    }
+    Some((cx, cy, a0, d))
 }
