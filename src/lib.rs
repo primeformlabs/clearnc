@@ -95,7 +95,7 @@ pub use motion::{
     normalize_flip_mode_or_default, normalize_orient_mode, orient_to_axis, setup_local_extents,
     setup_stock_dims, tooling_map_from_pockets, transform_xy_for_flip, CompileOptions,
     LathePostOptions, Mill3PostOptions, MotionPlan, Move, SetupFaceMapping, SetupMotion,
-    SoftJawSpec, SourceMap, ThreadCycleMode, ToolSlot, ToolingMap, TraceEntry,
+    SoftJawSpec, SourceMap, ThreadCycleMode, ToolSetupOptions, ToolSlot, ToolingMap, TraceEntry,
     CANONICAL_FLIP_MODES, CANONICAL_ORIENT_MODES,
 };
 pub use optimizer::{optimize_program, OptimizationSummary};
@@ -467,6 +467,7 @@ pub fn compile_program_with_pickup_mode(
             ..Default::default()
         },
         lathe_post: LathePostOptions::default(),
+        tool_setup: ToolSetupOptions::default(),
     };
     compile_program_with_config_and_pickup(source, &opts, has_probe, pickup_mode)
 }
@@ -636,6 +637,7 @@ fn compile_expanded(
                         options.tooling_map.as_ref(),
                         options.program_number.unwrap_or(5001),
                         mode,
+                        &options.tool_setup,
                     );
                     let card = Some(setup_card::generate_setup_card(
                         &optimized,
@@ -791,6 +793,7 @@ fn compile_expanded(
                         options.tooling_map.as_ref(),
                         options.program_number.unwrap_or(1001),
                         mode,
+                        &options.tool_setup,
                     );
                     let card = Some(setup_card::generate_setup_card(
                         &optimized,
@@ -937,6 +940,7 @@ fn compile_expanded(
                         options.tooling_map.as_ref(),
                         options.program_number.unwrap_or(5001),
                         mode,
+                        &options.tool_setup,
                     );
                     let card = Some(setup_card::generate_setup_card(
                         &optimized,
@@ -1082,6 +1086,7 @@ fn compile_expanded(
                         options.tooling_map.as_ref(),
                         options.program_number.unwrap_or(6001),
                         mode,
+                        &options.tool_setup,
                     );
                     let card = Some(setup_card::generate_setup_card(
                         &optimized,

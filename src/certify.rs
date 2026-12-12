@@ -5108,6 +5108,7 @@ pub fn certify_program(req: &CertifyRequest, exec_opts: &CertifyExecOptions) -> 
         resolution: req.resolution.clone(),
         mill3_post: req.mill3_post.clone().unwrap_or_default(),
         lathe_post: req.lathe_post.clone().unwrap_or_default(),
+        tool_setup: Default::default(),
     };
 
     #[cfg(not(target_arch = "wasm32"))]

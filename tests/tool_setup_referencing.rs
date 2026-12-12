@@ -1,6 +1,10 @@
 //! Integration tests for companion One-Time Tool Setup G-code (`referenced: false`).
 
-use clearnc::{compile_program_full, compile_program_with_pickup_mode, validate_source};
+use std::collections::HashMap;
+use clearnc::{
+    compile_program_full, compile_program_with_config, compile_program_with_config_and_pickup,
+    compile_program_with_pickup_mode, validate_source, CompileOptions, ToolSetupOptions,
+};
 
 #[test]
 fn lathe_unreferenced_tools_emit_companion_one_time_setup_program_across_all_dialects() {
@@ -34,12 +38,64 @@ setup "Op 1" {
 }
 "#;
 
-    // Non-Syntec dialects retain the manual guided checklist contract
-    for (ctrl, hdr_sig, home_sig, end_sig, forbid_paren) in [
-        ("fanuc_lathe", "O6001", "G28 U0.", "M30", false),
-        ("haas_st20", "O06001", "G28 U0.", "M30", false),
-        ("siemens_828d_lathe", "; UNREF_LATHE_TEST_TOOL_SETUP.MPF", "SUPA G00 X300. Z300. D0", "M30", true),
-        ("okuma_lb3000_ex2", "OTOOL", "G00 X300. Z300.", "M02", false),
+    // All 5 lathe controller families now emit full semi-auto skim-cut setup cycles with
+    // dialect-native headers, safe home, offset cancellation, feed modes, and incremental motion.
+    for (ctrl, hdr_sig, home_sig, tool_sig, face_sig, retract_sig, od_sig, end_sig, forbid_paren) in [
+        (
+            "syntec_22ta",
+            "O6001",
+            "G28 U0.",
+            "T0100 (OD_R - OFFSET 00 CANCELLED FOR SAFE SETUP)",
+            "G01 U-45.600 F0.12 (CONTROLLED FACE SKIM PASS)",
+            "G01 U71.600 F0.50 (RETRACT X ONLY +15MM RADIAL - Z LOCKED AT SKIMMED FACE)",
+            "G01 W-12.000 F0.12 (CONTROLLED 10.0MM OD SKIM PASS)",
+            "M30",
+            false,
+        ),
+        (
+            "fanuc_lathe",
+            "O6001",
+            "G28 U0.",
+            "T0100 (OD_R - OFFSET 00 CANCELLED FOR SAFE SETUP)",
+            "G01 U-45.600 F0.12 (CONTROLLED FACE SKIM PASS)",
+            "G01 U71.600 F0.50 (RETRACT X ONLY +15MM RADIAL - Z LOCKED AT SKIMMED FACE)",
+            "G01 W-12.000 F0.12 (CONTROLLED 10.0MM OD SKIM PASS)",
+            "M30",
+            false,
+        ),
+        (
+            "haas_st20",
+            "O06001",
+            "G53 G00 X0.",
+            "T0100 (OD_R - OFFSET 00 CANCELLED FOR SAFE SETUP)",
+            "G01 U-45.600 F0.12 (CONTROLLED FACE SKIM PASS)",
+            "G01 U71.600 F0.50 (RETRACT X ONLY +15MM RADIAL - Z LOCKED AT SKIMMED FACE)",
+            "G01 W-12.000 F0.12 (CONTROLLED 10.0MM OD SKIM PASS)",
+            "M30",
+            false,
+        ),
+        (
+            "siemens_828d_lathe",
+            "%_N_UNREF_LATHE_TEST_TOOL_SETUP_MPF",
+            "SUPA G00 X220. Z300. D0",
+            "T1 D0 ; OD_R - OFFSET D0 CANCELLED FOR SAFE SETUP",
+            "G01 X=IC(-45.600) F0.12 ; CONTROLLED FACE SKIM PASS",
+            "G01 X=IC(71.600) F0.50 ; RETRACT X ONLY +15MM RADIAL - Z LOCKED AT SKIMMED FACE",
+            "G01 Z=IC(-12.000) F0.12 ; CONTROLLED 10.0MM OD SKIM PASS",
+            "M30",
+            true,
+        ),
+        (
+            "okuma_lb3000_ex2",
+            "OTOOL",
+            "G00 X260. Z300.",
+            "T000100 (OD_R - OFFSET 00 CANCELLED FOR SAFE SETUP)",
+            "G91\nG01 X-45.600 F0.12 (CONTROLLED FACE SKIM PASS)\nG90",
+            "G91\nG01 X71.600 F0.50 (RETRACT X ONLY +15MM RADIAL - Z LOCKED AT SKIMMED FACE)\nG90",
+            "G91\nG01 Z-12.000 F0.12 (CONTROLLED 10.0MM OD SKIM PASS)\nG90",
+            "M02",
+            false,
+        ),
     ] {
         let res = compile_program_full(src, Some(ctrl), None, Some(5001), Some(false), Some("standard"));
         assert!(res.ok, "ctrl={ctrl} failed:\n{}", res.validation.format_human());
@@ -53,18 +109,19 @@ setup "Op 1" {
 
         assert!(setup_nc.contains(hdr_sig), "ctrl={ctrl} missing header '{hdr_sig}':\n{setup_nc}");
         assert!(setup_nc.contains(home_sig), "ctrl={ctrl} missing safe home '{home_sig}':\n{setup_nc}");
+        assert!(setup_nc.contains(tool_sig), "ctrl={ctrl} missing offset-cancel tool call '{tool_sig}':\n{setup_nc}");
+        assert!(setup_nc.contains(face_sig), "ctrl={ctrl} missing face skim '{face_sig}':\n{setup_nc}");
+        assert!(setup_nc.contains(retract_sig), "ctrl={ctrl} missing X-only retract '{retract_sig}':\n{setup_nc}");
+        assert!(setup_nc.contains(od_sig), "ctrl={ctrl} missing OD skim '{od_sig}':\n{setup_nc}");
         assert!(setup_nc.contains(end_sig), "ctrl={ctrl} missing program end '{end_sig}':\n{setup_nc}");
+        assert!(setup_nc.contains("SEMI-AUTO SKIM-CUT SETUP CYCLE - NATIVE MEASURE"), "ctrl={ctrl} missing auto-skim header:\n{setup_nc}");
         assert!(setup_nc.contains("UNREFERENCED TOOLS TO TEACH: 3 OF 4 USED TOOLS"), "ctrl={ctrl} wrong unreferenced count:\n{setup_nc}");
+        assert!(setup_nc.contains("MANUAL ABSOLUTE = ON"), "ctrl={ctrl} missing MANUAL ABSOLUTE reminder:\n{setup_nc}");
+        assert!(setup_nc.contains("OFFSET SAFETY:"), "ctrl={ctrl} missing offset highlight safety reminder:\n{setup_nc}");
+        assert!(!setup_nc.contains("G96"), "ctrl={ctrl} setup skim must never use G96 CSS:\n{setup_nc}");
         // od_f was explicitly marked referenced: true, so it must NOT appear in the setup program
         assert!(!setup_nc.contains("OD_F"), "ctrl={ctrl} must skip referenced: true tool od_f:\n{setup_nc}");
-        // Tool-specific automatically inferred procedures
-        assert!(
-            setup_nc.contains("OD_R")
-                && setup_nc.contains("RETRACT X ONLY - DO NOT MOVE Z")
-                && setup_nc.contains("RETRACT Z ONLY - DO NOT MOVE X")
-                && setup_nc.contains("CAM G40 MODE -> SET R=0.00"),
-            "ctrl={ctrl} missing OD turn skim-cut + CAM G40 R=0 instructions:\n{setup_nc}"
-        );
+        assert!(setup_nc.contains("CAM G40 MODE -> SET R=0.00"), "ctrl={ctrl} missing CAM G40 R=0 note:\n{setup_nc}");
         assert!(
             setup_nc.contains("D10")
                 && setup_nc.contains("NO OD TOUCH NEEDED - TURRET BORE IS ON SPINDLE CENTERLINE")
@@ -72,40 +129,40 @@ setup "Op 1" {
             "ctrl={ctrl} missing centerline drill instruction:\n{setup_nc}"
         );
         assert!(
-            setup_nc.contains("CUTOFF") && setup_nc.contains("BACK EDGE OF 3.00MM BLADE"),
+            setup_nc.contains("CUTOFF")
+                && setup_nc.contains("PROTECT THIN BLADE")
+                && setup_nc.contains("BACK EDGE OF 3.00MM BLADE"),
             "ctrl={ctrl} missing back_edge blade instruction:\n{setup_nc}"
         );
-        assert_eq!(setup_nc.matches("M00").count(), 3, "ctrl={ctrl} expected 3 M00 stops (one per unreferenced tool):\n{setup_nc}");
+        // 3 M00 pauses for Tool 1 (position kiss, Z0 measure, X measure) + 1 for drill + 1 for cutoff = 5
+        assert_eq!(setup_nc.matches("M00").count(), 5, "ctrl={ctrl} expected 5 M00 stops:\n{setup_nc}");
+        if ctrl == "haas_st20" {
+            assert!(setup_nc.contains("G53 G00 Z0."), "Haas must use G53 G00 Z0.:\n{setup_nc}");
+            assert!(!setup_nc.contains("G28 U0."), "Haas must not use G28 U0.:\n{setup_nc}");
+        }
+        if ctrl == "siemens_828d_lathe" {
+            assert!(setup_nc.contains("LIMS=1000") && setup_nc.contains("G97 S1000 M3"), "Siemens must use LIMS= and M3:\n{setup_nc}");
+            assert!(setup_nc.contains("G94") && setup_nc.contains("G95"), "Siemens must use G94/G95:\n{setup_nc}");
+            assert!(!setup_nc.contains("G98") && !setup_nc.contains("G99"), "Siemens must not use G98/G99:\n{setup_nc}");
+        }
+        if ctrl == "okuma_lb3000_ex2" {
+            assert!(setup_nc.contains("G94") && setup_nc.contains("G95"), "Okuma must use G94/G95:\n{setup_nc}");
+            assert_eq!(setup_nc.matches("\nG91\n").count(), setup_nc.matches("\nG90\n").count(), "Okuma G91/G90 must be balanced:\n{setup_nc}");
+        }
         if forbid_paren {
-            assert!(!setup_nc.contains('(') && !setup_nc.contains(')'), "Siemens setup program must never contain parentheses:\n{setup_nc}");
+            // Siemens must never contain parenthetical comments (only IC(...) expression parens)
+            for line in setup_nc.lines() {
+                let stripped = line.split(';').next().unwrap_or("");
+                let without_ic = stripped.replace("=IC(", "=IC_OPEN_");
+                assert!(!without_ic.contains('('), "Siemens setup program must never contain parenthetical comments: {line}");
+                if let Some(comment) = line.split(';').nth(1) {
+                    assert!(!comment.contains('(') && !comment.contains(')'), "Siemens comment must not contain parens: {line}");
+                }
+            }
         }
     }
 
-    // Syntec 22TA emits Phase 1 Semi-Auto Skim-Cut Setup Cycle for OD turning + static touch-off for drill/part-off
-    {
-        let res = compile_program_full(src, Some("syntec_22ta"), None, Some(5001), Some(false), Some("standard"));
-        assert!(res.ok, "syntec_22ta failed:\n{}", res.validation.format_human());
-        assert!(res.gcode_verification.as_ref().expect("gcode verify").ok);
-        let setup_nc = res.tool_setup_gcode.as_deref().expect("syntec tool_setup_gcode");
-        assert!(setup_nc.contains("O6001"), "missing O6001:\n{setup_nc}");
-        assert!(setup_nc.contains("SEMI-AUTO SKIM-CUT SETUP CYCLE - NATIVE MEASURE"), "missing auto-skim header:\n{setup_nc}");
-        assert!(setup_nc.contains("UNREFERENCED TOOLS TO TEACH: 3 OF 4 USED TOOLS"), "wrong count:\n{setup_nc}");
-        assert!(!setup_nc.contains("OD_F"), "must skip referenced: true od_f:\n{setup_nc}");
-        assert!(!setup_nc.contains("G96"), "setup skim must never use G96 CSS:\n{setup_nc}");
-        assert!(setup_nc.contains("T0100 (OD_R - OFFSET 00 CANCELLED FOR SAFE SETUP)"), "must cancel stale offset:\n{setup_nc}");
-        assert!(setup_nc.contains("G50 S1000") && setup_nc.contains("G97 S1000 M03"), "expected 6061-T6 fixed S1000 M03:\n{setup_nc}");
-        assert!(setup_nc.contains("G01 U-44.000 F0.12 (CONTROLLED FACE SKIM PASS)"), "expected face skim:\n{setup_nc}");
-        assert!(setup_nc.contains("G01 U70.000 F0.50 (RETRACT X ONLY +15MM RADIAL - Z LOCKED AT SKIMMED FACE)"), "expected X-only retract:\n{setup_nc}");
-        assert!(setup_nc.contains("G01 W-12.000 F0.12 (CONTROLLED 10.0MM OD SKIM PASS)"), "expected OD skim:\n{setup_nc}");
-        assert!(setup_nc.contains("G01 W40.000 F0.50 (RETRACT Z ONLY +30MM CLEAR - X LOCKED AT SKIMMED OD)"), "expected Z-only retract:\n{setup_nc}");
-        assert!(setup_nc.contains("CAM G40 MODE -> SET R=0.00"), "missing CAM G40 R=0 note:\n{setup_nc}");
-        assert!(setup_nc.contains("PROTECT THIN BLADE") && setup_nc.contains("BACK EDGE OF 3.00MM BLADE"), "part_off must stay static:\n{setup_nc}");
-        assert!(setup_nc.contains("NO OD TOUCH NEEDED - TURRET BORE IS ON SPINDLE CENTERLINE"), "drill must stay static:\n{setup_nc}");
-        // 3 M00 pauses for Tool 1 (position kiss, Z0 measure, X measure) + 1 for drill + 1 for cutoff = 5
-        assert_eq!(setup_nc.matches("M00").count(), 5, "expected 5 M00 pauses:\n{setup_nc}");
-    }
-
-    // In Probe mode, the same unreferenced tools automatically emit controller tool-setter cycles
+    // In Probe mode, dialects distinguish lathe tool-setter arm macros from milling Renishaw macros
     let res_probe = compile_program_with_pickup_mode(
         src,
         Some("syntec_22ta"),
@@ -119,8 +176,44 @@ setup "Op 1" {
     assert!(res_probe.ok, "probe mode failed:\n{}", res_probe.validation.format_human());
     let setup_probe = res_probe.tool_setup_gcode.as_deref().expect("probe setup gcode");
     assert!(setup_probe.contains("AUTO TOOL-SETTER PRESET"), "expected auto tool-setter mode:\n{setup_probe}");
-    assert_eq!(setup_probe.matches("G65 P9858").count(), 3, "expected 3 tool-setter macro calls:\n{setup_probe}");
+    assert_eq!(setup_probe.matches("G65 P9011").count(), 3, "lathe probe mode must emit lathe arm macro G65 P9011:\n{setup_probe}");
+    assert!(!setup_probe.contains("G65 P9858"), "lathe probe mode must NOT emit milling macro G65 P9858:\n{setup_probe}");
     assert!(!setup_probe.contains("M00"), "auto tool-setter mode should not emit manual M00:\n{setup_probe}");
+
+    // Haas NGC lathe probe mode uses ATP arm M104/M105
+    let res_haas_probe = compile_program_with_pickup_mode(
+        src,
+        Some("haas_st20"),
+        None,
+        Some(5001),
+        Some(false),
+        Some("standard"),
+        Some(true),
+        Some("probe"),
+    );
+    assert!(res_haas_probe.ok);
+    let haas_probe = res_haas_probe.tool_setup_gcode.as_deref().expect("haas probe setup");
+    assert_eq!(haas_probe.matches("M104").count(), 3, "Haas lathe probe must extend ATP arm M104:\n{haas_probe}");
+    assert_eq!(haas_probe.matches("M105").count(), 3, "Haas lathe probe must retract ATP arm M105:\n{haas_probe}");
+    assert!(!haas_probe.contains("G65 P9858"), "Haas lathe probe must not emit milling G65 P9858:\n{haas_probe}");
+
+    // Siemens lathe probe mode uses tool-type-aware non-zero CYCLE982 parameters
+    let res_siemens_probe = compile_program_with_pickup_mode(
+        src,
+        Some("siemens_828d_lathe"),
+        None,
+        Some(5001),
+        Some(false),
+        Some("standard"),
+        Some(true),
+        Some("probe"),
+    );
+    assert!(res_siemens_probe.ok);
+    let siemens_probe = res_siemens_probe.tool_setup_gcode.as_deref().expect("siemens probe setup");
+    assert!(!siemens_probe.contains("CYCLE982(1,1,1,0,0,0,0,0,0,0)"), "Siemens must not emit all-zero CYCLE982:\n{siemens_probe}");
+    assert!(siemens_probe.contains("CYCLE982(1,1,1,0,1,10,2,0,0,0)"), "Siemens OD turning must emit MVAR=1:\n{siemens_probe}");
+    assert!(siemens_probe.contains("CYCLE982(2,1,1,0,1,10,2,0,0,0)"), "Siemens drill must emit MVAR=2:\n{siemens_probe}");
+    assert!(siemens_probe.contains("CYCLE982(101,1,1,0,1,10,2,0,0,0)"), "Siemens part_off must emit MVAR=101:\n{siemens_probe}");
 }
 
 #[test]
@@ -275,8 +368,8 @@ setup "Op 1" {
     assert!(prod_nc.contains("T0202 (ID_B)"), "production G-code must use T0202 for 2nd-declared ID_B:\n{prod_nc}");
     assert!(prod_nc.contains("T0101 (THR)"), "production G-code must use T0101 for 1st-declared THR:\n{prod_nc}");
 
-    // 2. 316L stainless uses conservative S600 F0.10 and 0.40mm radial DOC (0.80mm dia)
-    assert!(setup_nc.contains("G50 S600") && setup_nc.contains("G97 S600 M03"), "expected 316L S600 M03:\n{setup_nc}");
+    // 2. 316L stainless on Ø50mm scales RPM safely to keep dry Vc <= 65 m/min (410 RPM -> Vc=64.4), F0.10, 0.40mm radial DOC
+    assert!(setup_nc.contains("G50 S410") && setup_nc.contains("G97 S410 M03"), "expected 316L Ø50 safe S410 M03:\n{setup_nc}");
     assert!(setup_nc.contains("F0.10 (CONTROLLED FACE SKIM PASS)"), "expected 316L F0.10 face skim:\n{setup_nc}");
 
     // 3. Only ONE face skim in the entire setup program (Tool 2 OD_F must NOT re-face Z0!)
@@ -289,12 +382,20 @@ setup "Op 1" {
     assert!(od_f_block.contains("DO NOT RE-FACE"), "OD_F must preserve Tool 1 Z0:\n{od_f_block}");
     assert!(od_f_block.contains("CONTROLLED 10.0MM OD SKIM PASS"), "OD_F must run OD-only auto skim:\n{od_f_block}");
 
-    // 4. ID boring bar runs automated outward (+U) ID skim and retracts Z only (+W)
+    // 4. ID boring bar splits radial relief (-U) and axial retract (+W5) before spindle start,
+    //    then feeds outward (+U) in free air, bores W-15, and retracts Z only (+W40)
     let id_b_block = &setup_nc[p_id_b..p_thr];
-    assert!(id_b_block.contains("PILOT HOLE MUST ALREADY BE DRILLED"), "missing pilot hole precondition:\n{id_b_block}");
-    assert!(id_b_block.contains("G01 U-1.000 W2.000 F200."), "ID bore must relieve inward (-U) before spindle start:\n{id_b_block}");
+    assert!(
+        id_b_block.contains("PILOT HOLE MUST ALREADY BE DRILLED")
+            && id_b_block.contains("MIN DIA 14.0MM, MIN DEPTH 16.0MM"),
+        "missing pilot hole dia+depth precondition:\n{id_b_block}"
+    );
+    assert!(id_b_block.contains("FRONT BORE MOUTH EDGE"), "missing mouth-edge positioning prompt:\n{id_b_block}");
+    let p_rad_rel = id_b_block.find("G01 U-1.000 F200.").expect("missing split radial relief U-1.000");
+    let p_ax_ret = id_b_block.find("G01 W5.000 F200.").expect("missing split axial retract W5.000");
+    assert!(p_rad_rel < p_ax_ret, "radial relief U-1.000 must precede axial retract W5.000:\n{id_b_block}");
     assert!(id_b_block.contains("G01 U1.600 F0.25"), "ID bore must feed outward (+U) 0.30mm radial DOC:\n{id_b_block}");
-    assert!(id_b_block.contains("G01 W-12.000 F0.10 (CONTROLLED 10.0MM ID BORE SKIM PASS)"), "missing ID bore skim:\n{id_b_block}");
+    assert!(id_b_block.contains("G01 W-15.000 F0.10 (CONTROLLED 10.0MM ID BORE SKIM PASS)"), "missing ID bore skim W-15.000:\n{id_b_block}");
     assert!(id_b_block.contains("G01 W40.000 F0.50 (RETRACT Z ONLY +30MM CLEAR OF BORE - X LOCKED AT SKIMMED ID)"), "missing ID Z-only retract:\n{id_b_block}");
 
     // 5. Threading tool stays strictly static (never starts spindle or emits G01)
@@ -714,4 +815,451 @@ setup "Op 1" (axis: +Z) {
         "Expected CNC-T13 duplicate_tool_station, got:\n{}",
         bad_res.validation.format_human()
     );
+}
+
+
+#[test]
+fn od_face_skim_crosses_centerline_for_40_50_100_solid_and_tubular_stock_with_exact_x_cancellation() {
+    // Helper: parse incremental diameter delta (U, X=IC(..), or G91 X..) from every G01 line up to OD skim
+    fn extract_x_deltas_until_od_skim(nc: &str) -> Vec<f64> {
+        let mut out = Vec::new();
+        let mut in_g91 = false;
+        for line in nc.lines() {
+            if line.contains("OD SKIM PASS") {
+                break;
+            }
+            let code = if line.contains("=IC(") {
+                line.split(';').next().unwrap_or("").trim()
+            } else {
+                line.split('(').next().unwrap_or("").split(';').next().unwrap_or("").trim()
+            };
+            if code == "G91" {
+                in_g91 = true;
+                continue;
+            }
+            if code == "G90" {
+                in_g91 = false;
+                continue;
+            }
+            if !code.starts_with("G01") {
+                continue;
+            }
+            for tok in code.split_whitespace() {
+                if let Some(rest) = tok.strip_prefix("U") {
+                    if let Ok(v) = rest.parse::<f64>() {
+                        out.push(v);
+                    }
+                } else if let Some(rest) = tok.strip_prefix("X=IC(").and_then(|s| s.strip_suffix(')')) {
+                    if let Ok(v) = rest.parse::<f64>() {
+                        out.push(v);
+                    }
+                } else if in_g91 {
+                    if let Some(rest) = tok.strip_prefix('X') {
+                        if let Ok(v) = rest.parse::<f64>() {
+                            out.push(v);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    // 1. Solid bars: Ø40 (R0.8), Ø50 (R0.4), Ø100 (R0.8) across Syntec, Siemens, and Okuma
+    for (dia, nr, mat, max_vc) in [
+        (40.0, 0.8, "6061-T6", 150.0),
+        (50.0, 0.4, "1018 Steel", 90.0),
+        (100.0, 0.8, "316L Stainless", 65.0),
+    ] {
+        let src = format!(
+            r#"
+program "Face_Centerline_D{dia:.0}" {{
+  flavor: lathe
+  units: metric
+  material: "{mat}"
+}}
+stock {{ form: round_bar, dia: dia {dia:.1}mm, length: 90mm, stick_out: 65mm }}
+tools {{
+  referenced: false
+  tool od_r {{ type: od_turn, insert: "CNMG120408", nose_rad: {nr:.2}mm, hand: right }}
+}}
+setup "Op 1" {{
+  workholding {{ chuck: hard_3jaw, grip_len: 25mm, jaw_face_z: -65mm }}
+  datum {{ work_offset: "G54" }}
+  safety {{ safe_index: (dia 220mm, z 40mm), max_spindle: 3000 rpm, jaw_margin: 3mm }}
+  step "Face" {{ face {{ tool: od_r, from_z: 1.0mm, to_z: 0mm, doc: 1.0mm, speed: 120 m/min, feed: 0.15 mm/rev, coolant: flood }} }}
+}}
+"#
+        );
+        let expected_od_dia_doc = if mat.contains("316") { 0.8_f64 } else { 1.0_f64 };
+        let expected_past_center = (2.0_f64 * nr).clamp(1.0, 2.4);
+
+        for ctrl in ["syntec_22ta", "siemens_828d_lathe", "okuma_lb3000_ex2"] {
+            let res = compile_program_full(&src, Some(ctrl), None, Some(5100), Some(false), Some("standard"));
+            assert!(res.ok, "dia={dia} ctrl={ctrl} failed:\n{}", res.validation.format_human());
+            let nc = res.tool_setup_gcode.as_deref().expect("setup gcode");
+            let deltas = extract_x_deltas_until_od_skim(nc);
+            // Expect 5 X moves: +4.0 back-off, -(4+D+past), +(D+past+30), -26.0, -(4+od_dia_doc)
+            assert_eq!(deltas.len(), 5, "dia={dia} ctrl={ctrl} expected 5 X deltas, got {deltas:?}:\n{nc}");
+            let x_after_face = dia + deltas[0] + deltas[1];
+            assert!(
+                x_after_face < 0.0 && (x_after_face + expected_past_center).abs() < 1e-3,
+                "dia={dia} ctrl={ctrl} face skim must cross past X0 to -{expected_past_center:.2}, got X={x_after_face:.3}"
+            );
+            let net_x: f64 = deltas.iter().sum();
+            assert!(
+                (net_x + expected_od_dia_doc).abs() < 1e-3,
+                "dia={dia} ctrl={ctrl} X cancellation into OD skim failed: net_x={net_x:.4} vs -{expected_od_dia_doc:.4}"
+            );
+            // Verify RPM scales safely with stock diameter to respect dry Vc cap and <= 1200 RPM
+            let g97_rpm: f64 = nc
+                .lines()
+                .find_map(|l| {
+                    let code = l.split('(').next().unwrap_or("").split(';').next().unwrap_or("");
+                    if code.contains("G97") {
+                        code.split_whitespace()
+                            .find_map(|w| w.strip_prefix('S').and_then(|n| n.parse::<f64>().ok()))
+                    } else {
+                        None
+                    }
+                })
+                .expect("G97 S word");
+            let vc = std::f64::consts::PI * dia * g97_rpm / 1000.0;
+            assert!(
+                g97_rpm <= 1200.0 && vc <= max_vc + 0.5,
+                "dia={dia} mat={mat} ctrl={ctrl}: RPM={g97_rpm} gives Vc={vc:.1} > cap {max_vc}"
+            );
+        }
+    }
+
+    // 2. Tubular / pre-bored stock: OD 60mm, pre_bore 24mm -> stops at X = 22.0 (1mm past bore wall), X cancels cleanly!
+    let tube_src = r#"
+program "Face_Tube_D60_ID24" {
+  flavor: lathe
+  units: metric
+  material: "1018 Steel"
+}
+stock { form: round_bar, dia: dia 60mm, pre_bore: dia 24mm, length: 90mm, stick_out: 65mm }
+tools {
+  referenced: false
+  tool od_r { type: od_turn, insert: "CNMG120408", nose_rad: 0.8mm, hand: right }
+}
+setup "Op 1" {
+  workholding { chuck: hard_3jaw, grip_len: 25mm, jaw_face_z: -65mm }
+  datum { work_offset: "G54" }
+  safety { safe_index: (dia 160mm, z 40mm), max_spindle: 3000 rpm, jaw_margin: 3mm }
+  step "Face" { face { tool: od_r, from_z: 1.0mm, to_z: 0mm, doc: 1.0mm, speed: 150 m/min, feed: 0.15 mm/rev, coolant: flood } }
+}
+"#;
+    let tres = compile_program_full(tube_src, Some("fanuc_lathe"), None, Some(5105), Some(false), Some("standard"));
+    assert!(tres.ok, "tube failed:\n{}", tres.validation.format_human());
+    let tnc = tres.tool_setup_gcode.as_deref().expect("tube setup gcode");
+    assert!(tnc.contains("TUBE / PRE-BORED BAR OD 60.00MM / ID 24.00MM"), "missing tube stock header:\n{tnc}");
+    let tdeltas = extract_x_deltas_until_od_skim(tnc);
+    assert_eq!(tdeltas.len(), 5, "expected 5 X deltas on tube:\n{tnc}");
+    let x_after_tube_face = 60.0 + tdeltas[0] + tdeltas[1];
+    assert!(
+        (x_after_tube_face - 22.0).abs() < 1e-3,
+        "tubular face skim should stop at X=22.0 (ID-2mm), got X={x_after_tube_face:.3}"
+    );
+    let tube_net_x: f64 = tdeltas.iter().sum();
+    assert!(
+        (tube_net_x + 1.0).abs() < 1e-3,
+        "tubular X cancellation into OD skim failed: net_x={tube_net_x:.4}"
+    );
+}
+
+#[test]
+fn id_boring_auto_skim_splits_radial_and_axial_relief_across_dialects_and_distinguishes_tubular_stock() {
+    let tube_bore_src = r#"
+program "Tube_ID_Bore_Skim" {
+  flavor: lathe
+  units: metric
+  material: "6061-T6"
+}
+stock { form: round_bar, dia: dia 50mm, pre_bore: dia 20mm, length: 90mm, stick_out: 65mm }
+tools {
+  referenced: false
+  tool id_b { type: id_bore, insert: "CCMT09T304", nose_rad: 0.4mm, min_bore: 14mm, max_reach: 35mm, hand: right }
+}
+profile id_p (side: id) {
+  start dia 24mm, z 0mm
+  line dia 24mm, z -20mm
+}
+setup "Op 1" {
+  workholding { chuck: hard_3jaw, grip_len: 25mm, jaw_face_z: -65mm }
+  datum { work_offset: "G54" }
+  safety { safe_index: (dia 150mm, z 40mm), max_spindle: 3000 rpm, jaw_margin: 3mm }
+  step "Bore" { bore_rough { tool: id_b, profile: id_p, doc: 1.0mm, speed: 160 m/min, feed: 0.12 mm/rev, coolant: flood } }
+}
+"#;
+
+    for (ctrl, rad_sig, ax_sig, doc_sig, bore_sig) in [
+        (
+            "haas_st20",
+            "G01 U-1.000 F200.",
+            "G01 W5.000 F200.",
+            "G01 U1.600 F0.25",
+            "G01 W-15.000 F0.10",
+        ),
+        (
+            "siemens_828d_lathe",
+            "G01 X=IC(-1.000) F200.",
+            "G01 Z=IC(5.000) F200.",
+            "G01 X=IC(1.600) F0.25",
+            "G01 Z=IC(-15.000) F0.10",
+        ),
+        (
+            "okuma_lb3000_ex2",
+            "G91\nG01 X-1.000 F200.",
+            "G91\nG01 Z5.000 F200.",
+            "G91\nG01 X1.600 F0.25",
+            "G91\nG01 Z-15.000 F0.10",
+        ),
+    ] {
+        let res = compile_program_full(tube_bore_src, Some(ctrl), None, Some(5110), Some(false), Some("standard"));
+        assert!(res.ok, "ctrl={ctrl} failed:\n{}", res.validation.format_human());
+        let nc = res.tool_setup_gcode.as_deref().expect("id bore setup");
+        assert!(
+            nc.contains("TUBULAR / PRE-BORED STOCK") && nc.contains("MIN DEPTH 16.0MM"),
+            "ctrl={ctrl} must distinguish tubular stock & state min depth:\n{nc}"
+        );
+        let p_rad = nc.find(rad_sig).unwrap_or_else(|| panic!("ctrl={ctrl} missing radial relief '{rad_sig}':\n{nc}"));
+        let p_ax = nc.find(ax_sig).unwrap_or_else(|| panic!("ctrl={ctrl} missing axial retract '{ax_sig}':\n{nc}"));
+        let p_doc = nc.find(doc_sig).unwrap_or_else(|| panic!("ctrl={ctrl} missing outward DOC '{doc_sig}':\n{nc}"));
+        let p_bore = nc.find(bore_sig).unwrap_or_else(|| panic!("ctrl={ctrl} missing bore pass '{bore_sig}':\n{nc}"));
+        assert!(p_rad < p_ax && p_ax < p_doc && p_doc < p_bore, "ctrl={ctrl} wrong ID bore sequence:\n{nc}");
+    }
+}
+
+#[test]
+fn lathe_face_groove_u_drill_and_indexable_drill_stay_in_lathe_branch_and_sequence_properly() {
+    let src = r#"
+program "Lathe_Extra_Tool_Types" {
+  flavor: lathe
+  units: metric
+  material: "6061-T6"
+}
+stock { form: round_bar, dia: dia 60mm, length: 90mm, stick_out: 65mm }
+tools {
+  referenced: false
+  tool fg3    { type: face_groove,     width: 3.0mm, max_depth: 12mm, ref_edge: back_edge }
+  tool u20    { type: u_drill,         dia: 20mm, max_depth: 45mm }
+  tool idr16  { type: indexable_drill, dia: 16mm, max_depth: 40mm }
+  tool od_r   { type: od_turn,         insert: "CNMG120408", nose_rad: 0.8mm, hand: right }
+}
+setup "Op 1" {
+  workholding { chuck: hard_3jaw, grip_len: 25mm, jaw_face_z: -65mm }
+  datum { work_offset: "G54" }
+  safety { safe_index: (dia 160mm, z 40mm), max_spindle: 3000 rpm, jaw_margin: 3mm }
+  step "Face" { face { tool: od_r, from_z: 1.0mm, to_z: 0mm, doc: 1.0mm, speed: 200 m/min, feed: 0.2 mm/rev, coolant: flood } }
+  step "Drills" {
+    drill { tool: idr16, depth: 20mm, speed: 1200 rpm, feed: 0.10 mm/rev, coolant: flood }
+    drill { tool: u20, depth: 15mm, speed: 1200 rpm, feed: 0.10 mm/rev, coolant: flood }
+  }
+  step "Face Groove" {
+    groove { tool: fg3, side: face, to_dia: 40mm, z_start: 0mm, z_end: -4mm, speed: 120 m/min, feed: 0.08 mm/rev, coolant: flood }
+  }
+}
+"#;
+    let res = compile_program_full(src, Some("fanuc_lathe"), None, Some(5120), Some(false), Some("standard"));
+    assert!(res.ok, "extra lathe tool types failed:\n{}", res.validation.format_human());
+    let nc = res.tool_setup_gcode.as_deref().expect("setup gcode");
+
+    // Must NEVER fall through to 3-axis milling branch
+    assert!(!nc.contains("STOCK TOP"), "lathe tool fell through to milling STOCK TOP:\n{nc}");
+    assert!(!nc.contains("GAUGE BLOCK"), "lathe tool fell through to milling GAUGE BLOCK:\n{nc}");
+    assert!(!nc.contains("Z LENGTH H"), "lathe tool fell through to milling Z LENGTH H:\n{nc}");
+
+    // Smart sequencing: OD_R (prio 0) -> U20 & IDR16 (prio 2) -> FG3 (prio 4)
+    let p_od = nc.find("OD_R [TYPE: OD_TURN").expect("OD_R");
+    let p_u = nc.find("U20 [TYPE: U_DRILL").expect("U20");
+    let p_idr = nc.find("IDR16 [TYPE: INDEXABLE_DRILL").expect("IDR16");
+    let p_fg = nc.find("FG3 [TYPE: FACE_GROOVE").expect("FG3");
+    assert!(p_od < p_u && p_od < p_idr && p_u < p_fg && p_idr < p_fg, "wrong sequencing:\n{nc}");
+
+    // u_drill & indexable_drill: centerline X=0.000, front insert tip, NO twist-drill point-cone note
+    let drills_slice = &nc[p_u.min(p_idr)..p_fg];
+    assert!(drills_slice.contains("SET X=0.000"), "missing centerline X=0.000:\n{drills_slice}");
+    assert!(drills_slice.contains("TOUCH FRONT INSERT TIP"), "missing front insert tip note:\n{drills_slice}");
+    assert!(!drills_slice.contains("POINT CONE"), "u_drill/indexable_drill must not emit twist-drill point-cone note:\n{drills_slice}");
+
+    // face_groove: static spindle-off referencing width & ref_edge
+    let fg_slice = &nc[p_fg..];
+    assert!(fg_slice.contains("PROTECT FACE GROOVE BLADE"), "missing face_groove static safety:\n{fg_slice}");
+    assert!(fg_slice.contains("BACK EDGE OF 3.00MM FACE GROOVE BLADE"), "missing width/ref_edge:\n{fg_slice}");
+    assert!(!fg_slice.contains("G97") && !fg_slice.contains("G01"), "face_groove must stay static:\n{fg_slice}");
+}
+
+#[test]
+fn millturn_mazak_integrex_and_okuma_multus_emit_proper_homes_and_tool_calls() {
+    let hub_src = std::fs::read_to_string("examples/drive_hub_integrex_i200st.cnc").expect("read drive_hub example");
+    let mut opts = CompileOptions::default();
+    opts.tool_setup.include_all_tools = true;
+
+    // 1. Mazak Integrex i-200ST: G91 G28 X0. Z0. + G90 (NEVER G28 W0.), T{st:02} M06
+    opts.controller = Some("mazak_integrex_i200st".into());
+    let res_mazak = compile_program_with_config(&hub_src, &opts);
+    assert!(res_mazak.ok, "mazak failed:\n{}", res_mazak.validation.format_human());
+    let nc_mazak = res_mazak.tool_setup_gcode.as_deref().expect("mazak setup gcode");
+    assert!(nc_mazak.contains("G91 G28 X0. Z0.\nG90"), "Mazak Integrex must emit G91 G28 X0. Z0. + G90:\n{nc_mazak}");
+    assert!(!nc_mazak.contains("G28 W0."), "Mazak Integrex must NEVER emit G28 W0. (sub-spindle axis!):\n{nc_mazak}");
+    assert!(nc_mazak.contains("T01 M06 (OD_ROUGH)"), "Mazak Integrex must use Txx M06:\n{nc_mazak}");
+    assert!(nc_mazak.contains("T06 M06 (EM10)"), "Mazak Integrex live mill tool must use Txx M06:\n{nc_mazak}");
+
+    // 2. Okuma Multus U3000: turning tools use 6-digit T00{st:02}00, live milling tools use G53 + T{st:02} M06
+    opts.controller = Some("okuma_multus_u3000".into());
+    let res_okuma = compile_program_with_config(&hub_src, &opts);
+    assert!(res_okuma.ok, "okuma multus failed:\n{}", res_okuma.validation.format_human());
+    let nc_okuma = res_okuma.tool_setup_gcode.as_deref().expect("okuma multus setup gcode");
+    assert!(nc_okuma.contains("G30 P1"), "Okuma Multus must use G30 P1 safe home:\n{nc_okuma}");
+    assert!(nc_okuma.contains("T000100 (OD_ROUGH"), "Okuma Multus turning tool must use 6-digit T000100:\n{nc_okuma}");
+    assert!(nc_okuma.contains("G53 (CANCEL TOOL LENGTH OFFSET)\nT06 M06 (EM10)"), "Okuma Multus live mill tool must use G53 + T06 M06:\n{nc_okuma}");
+    assert!(nc_okuma.contains("M02"), "Okuma Multus must end with M02:\n{nc_okuma}");
+}
+
+#[test]
+fn tool_setup_options_precedence_wasm_api_tailstock_and_multisetup_notes() {
+    // Source with 3 tools: od_r (no referenced field), od_f (explicit referenced: true), d10 (explicit referenced: false)
+    let src = r#"
+program "Precedence_Check" {
+  flavor: lathe
+  units: metric
+  material: "6061-T6"
+}
+stock { form: round_bar, dia: dia 40mm, length: 90mm, stick_out: 65mm }
+tools {
+  tool od_r { type: od_turn, insert: "CNMG120408", nose_rad: 0.8mm, hand: right }
+  tool od_f { type: od_turn, insert: "DNMG150404", nose_rad: 0.4mm, hand: right, referenced: true }
+  tool d10  { type: twist_drill, dia: 10mm, angle: 118deg, max_depth: 40mm, referenced: false }
+}
+profile od_p (side: od) {
+  start dia 36mm, z 0mm
+  line dia 36mm, z -20mm
+}
+setup "Op 1" {
+  workholding { chuck: hard_3jaw, grip_len: 25mm, jaw_face_z: -65mm }
+  datum { work_offset: "G54" }
+  safety { safe_index: (dia 140mm, z 40mm), max_spindle: 3000 rpm, jaw_margin: 3mm }
+  step "Rough" {
+    face { tool: od_r, from_z: 1.0mm, to_z: 0mm, doc: 1.0mm, speed: 200 m/min, feed: 0.2 mm/rev, coolant: flood }
+    turn_rough { tool: od_r, profile: od_p, doc: 1.5mm, leave_dia: 0.4mm, leave_z: 0.1mm, speed: 200 m/min, feed: 0.2 mm/rev, coolant: flood }
+    turn_finish { tool: od_f, profile: od_p, speed: 240 m/min, feed: 0.1 mm/rev, coolant: flood }
+    drill { tool: d10, depth: 15mm, speed: 1500 rpm, feed: 0.15 mm/rev, coolant: flood }
+  }
+}
+"#;
+
+    // Case A: default (include_all_tools: false) -> ONLY d10 (explicit referenced: false)
+    let mut opts = CompileOptions {
+        controller: Some("syntec_22ta".into()),
+        ..Default::default()
+    };
+    let res_a = compile_program_with_config(src, &opts);
+    assert!(res_a.ok);
+    let nc_a = res_a.tool_setup_gcode.as_deref().expect("case A");
+    assert!(nc_a.contains("UNREFERENCED TOOLS TO TEACH: 1 OF 3 USED TOOLS"));
+    assert!(nc_a.contains("D10") && !nc_a.contains("OD_R") && !nc_a.contains("OD_F"));
+
+    // Case B: include_all_tools: true -> includes od_r (undeclared) + d10 (false), still skips od_f (explicit true)
+    opts.tool_setup.include_all_tools = true;
+    let res_b = compile_program_with_config(src, &opts);
+    assert!(res_b.ok);
+    let nc_b = res_b.tool_setup_gcode.as_deref().expect("case B");
+    assert!(nc_b.contains("UNREFERENCED TOOLS TO TEACH: 2 OF 3 USED TOOLS"));
+    assert!(nc_b.contains("OD_R") && nc_b.contains("D10") && !nc_b.contains("OD_F"));
+
+    // Case C: tool_referenced_overrides wins over BOTH source referenced and include_all_tools:
+    // skip d10 (true) and force-include od_f (false)
+    let mut ov = HashMap::new();
+    ov.insert("d10".to_string(), true);
+    ov.insert("od_f".to_string(), false);
+    opts.tool_setup = ToolSetupOptions {
+        include_all_tools: true,
+        tool_referenced_overrides: ov,
+    };
+    let res_c = compile_program_with_config(src, &opts);
+    assert!(res_c.ok);
+    let nc_c = res_c.tool_setup_gcode.as_deref().expect("case C");
+    assert!(nc_c.contains("UNREFERENCED TOOLS TO TEACH: 2 OF 3 USED TOOLS"));
+    assert!(nc_c.contains("OD_R") && nc_c.contains("OD_F") && !nc_c.contains("D10"));
+
+    // Case D: skipping all tools via overrides returns tool_setup_gcode = None
+    let mut skip_all = HashMap::new();
+    skip_all.insert("od_r".to_string(), true);
+    skip_all.insert("od_f".to_string(), true);
+    skip_all.insert("d10".to_string(), true);
+    opts.tool_setup = ToolSetupOptions {
+        include_all_tools: true,
+        tool_referenced_overrides: skip_all,
+    };
+    let res_d = compile_program_with_config(src, &opts);
+    assert!(res_d.ok);
+    assert!(res_d.tool_setup_gcode.is_none(), "skipping all tools must yield None");
+
+    // Case E: Existing unannotated lathe example with include_all_tools = true generates setup without editing .cnc!
+    let drive_shaft = std::fs::read_to_string("examples/drive_shaft_lathe.cnc").expect("read drive_shaft_lathe");
+    let res_default = compile_program_full(&drive_shaft, Some("fanuc_lathe"), None, Some(5001), Some(false), Some("standard"));
+    assert!(res_default.ok && res_default.tool_setup_gcode.is_none(), "backward compat: default must be None");
+    let mut ds_opts = CompileOptions {
+        controller: Some("fanuc_lathe".into()),
+        tool_setup: ToolSetupOptions {
+            include_all_tools: true,
+            tool_referenced_overrides: HashMap::new(),
+        },
+        ..Default::default()
+    };
+    let res_all = compile_program_with_config(&drive_shaft, &ds_opts);
+    assert!(res_all.ok);
+    let ds_nc = res_all.tool_setup_gcode.as_deref().expect("drive_shaft include_all_tools");
+    assert!(ds_nc.contains("SEMI-AUTO SKIM-CUT SETUP CYCLE - NATIVE MEASURE"));
+
+    // Case F: Tailstock safety reminder on tailstock_shaft_lathe.cnc
+    let tail_src = std::fs::read_to_string("examples/tailstock_shaft_lathe.cnc").expect("read tailstock example");
+    ds_opts.controller = Some("syntec_22ta".into());
+    let res_tail = compile_program_with_config(&tail_src, &ds_opts);
+    assert!(res_tail.ok);
+    let tail_nc = res_tail.tool_setup_gcode.as_deref().expect("tailstock setup");
+    assert!(
+        tail_nc.contains("TAILSTOCK SAFETY: CONFIRM TAILSTOCK QUILL IS FULLY RETRACTED"),
+        "expected tailstock safety note:\n{tail_nc}"
+    );
+
+    // Case G: Multi-setup work offset / datum note on 2-setup mill example
+    let multi_src = std::fs::read_to_string("examples/sensor_bracket_mill3.cnc").expect("read multi-setup example");
+    let m_opts = CompileOptions {
+        controller: Some("mitsubishi_m80".into()),
+        tool_setup: ToolSetupOptions {
+            include_all_tools: true,
+            tool_referenced_overrides: HashMap::new(),
+        },
+        ..Default::default()
+    };
+    let res_multi = compile_program_with_config_and_pickup(&multi_src, &m_opts, None, None);
+    assert!(res_multi.ok);
+    let multi_nc = res_multi.tool_setup_gcode.as_deref().expect("multi-setup tool setup");
+    assert!(
+        multi_nc.contains("MULTI-SETUP PROGRAM: 2 SETUPS") && multi_nc.contains("MULTI-SETUP DATUM NOTE:"),
+        "expected multi-setup work offset notes:\n{multi_nc}"
+    );
+
+    // Case H: Siemens milling Probe mode emits non-zero tool-type-aware CYCLE971
+    let res_m_probe = compile_program_with_config_and_pickup(
+        &multi_src,
+        &CompileOptions {
+            controller: Some("siemens_828d_mill".into()),
+            tool_setup: ToolSetupOptions {
+                include_all_tools: true,
+                tool_referenced_overrides: HashMap::new(),
+            },
+            ..Default::default()
+        },
+        Some(true),
+        Some("probe"),
+    );
+    assert!(res_m_probe.ok);
+    let m_probe_nc = res_m_probe.tool_setup_gcode.as_deref().expect("siemens mill probe");
+    assert!(!m_probe_nc.contains("CYCLE971(1,1,1,0,0,0,0,0)"), "must not emit all-zero CYCLE971:\n{m_probe_nc}");
+    assert!(m_probe_nc.contains("CYCLE971(2,1,1,1,10,2,1,0)"), "end/face mill must emit MVAR=2 length+radius:\n{m_probe_nc}");
+    assert!(m_probe_nc.contains("CYCLE971(1,1,1,1,10,2,1,0)"), "drill/chamfer must emit MVAR=1 length:\n{m_probe_nc}");
 }

@@ -301,6 +301,7 @@ fn ast_builder_pretty_printer_roundtrip_compile_and_simulate() {
             ..Default::default()
         },
         lathe_post: LathePostOptions::default(),
+        ..Default::default()
     };
 
     let res_ast = compile_ast(&ast, &opts);

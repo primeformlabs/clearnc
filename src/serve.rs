@@ -23,7 +23,8 @@ use crate::certify::{certify_program, CertifyExecOptions, CertifyRequest};
 use crate::diagnostics::ValidationReport;
 use crate::expander::EvalVal;
 use crate::motion::{
-    tooling_map_from_pockets, CompileOptions, LathePostOptions, Mill3PostOptions, ToolingMap,
+    tooling_map_from_pockets, CompileOptions, LathePostOptions, Mill3PostOptions, ToolSetupOptions,
+    ToolingMap,
 };
 use crate::optimizer::OptimizationSummary;
 use crate::schema::build_schema;
@@ -194,6 +195,8 @@ struct CompileRequest {
     has_probe: Option<bool>,
     #[serde(default)]
     pickup_mode: Option<String>,
+    #[serde(default)]
+    tool_setup: Option<ToolSetupOptions>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -365,6 +368,7 @@ pub fn handle_http_request(req: &HttpRequest, cfg: &ServerConfig) -> HttpRespons
                 resolution: body_req.resolution,
                 mill3_post: body_req.mill3_post.unwrap_or_default(),
                 lathe_post: body_req.lathe_post.unwrap_or_default(),
+                tool_setup: body_req.tool_setup.unwrap_or_default(),
             };
             let result = compile_program_with_config_and_pickup(
                 &body_req.source,
@@ -767,6 +771,22 @@ mod tests {
         assert_eq!(s_json["optimization"]["policy"], "strict");
         assert_eq!(s_json["optimization"]["tool_changes_saved"], 0);
         assert_eq!(s_json["optimization"]["tool_changes_after"], 32);
+
+        // POST /api/compile with tool_setup options -> emits companion tool_setup_gcode
+        let ts_body = serde_json::to_vec(&serde_json::json!({
+            "source": src,
+            "controller": "mitsubishi_m80",
+            "tool_setup": {
+                "include_all_tools": true,
+                "tool_referenced_overrides": {}
+            }
+        }))
+        .unwrap();
+        let ts_res = handle_http_request(&make_req("POST", "/api/compile", &ts_body), &cfg);
+        assert_eq!(ts_res.status, 200);
+        let ts_json: serde_json::Value = serde_json::from_slice(&ts_res.body).unwrap();
+        assert_eq!(ts_json["ok"], true);
+        assert!(ts_json["tool_setup_gcode"].as_str().is_some_and(|s| s.contains("ONE-TIME TOOL SETUP")));
 
         // POST /api/simulate
         let sim_res = handle_http_request(&make_req("POST", "/api/simulate", &v_body), &cfg);
