@@ -43,9 +43,12 @@ import {
 import { acceptNodeWebSocket } from "./ws-lite.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const INLINE_WS_SOURCE_MAX = 262144;
+const INLINE_WS_SOURCE_MAX = 512 * 1024;
 const VALID_SCOPES = new Set(["personal", "shared"]);
-const VALID_ROLES = new Set(["owner", "member"]);
+const VALID_ROLES = new Set(["owner", "admin", "member", "viewer"]);
+const WRITE_ROLES = new Set(["owner", "admin", "member"]);
+const ADMIN_ROLES = new Set(["owner", "admin"]);
+const DEFAULT_WS_HEARTBEAT_MS = 30000;
 const INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 
@@ -178,6 +181,48 @@ function parseUserJson(raw, fallback = { id: "", name: "Unknown", email: "" }) {
   return fallback;
 }
 
+export function getParentFolder(folderPath) {
+  const clean = sanitizeFolder(folderPath || "");
+  if (!clean) return "";
+  const idx = clean.lastIndexOf("/");
+  return idx === -1 ? "" : clean.slice(0, idx);
+}
+
+export function expandFolderPrefixes(folderPath) {
+  const clean = sanitizeFolder(folderPath || "");
+  if (!clean) return [];
+  const parts = clean.split("/");
+  const prefixes = [];
+  for (let i = 1; i <= parts.length; i++) {
+    prefixes.push(parts.slice(0, i).join("/"));
+  }
+  return prefixes;
+}
+
+function escapeSqlLike(str) {
+  return String(str).replace(/[\\%_]/g, "\\$&");
+}
+
+export function buildCollisionSafeCopyName(baseName, existingLowerNames) {
+  const sanitized = sanitizeFileName(baseName);
+  if (!existingLowerNames.has(sanitized.toLowerCase())) {
+    return sanitized;
+  }
+  const stemRaw = sanitized.slice(0, -4); // remove .cnc
+  const cleanStem = stemRaw.replace(/\s+\(copy(?:\s+\d+)?\)$/i, "").trim() || stemRaw;
+  const firstCandidate = `${cleanStem} (copy).cnc`;
+  if (!existingLowerNames.has(firstCandidate.toLowerCase())) {
+    return firstCandidate;
+  }
+  for (let n = 2; n < 10000; n++) {
+    const candidate = `${cleanStem} (copy ${n}).cnc`;
+    if (!existingLowerNames.has(candidate.toLowerCase())) {
+      return candidate;
+    }
+  }
+  return `${cleanStem} (${Date.now()}).cnc`;
+}
+
 function rowToFile(row, includeSource) {
   const createdBy = parseUserJson(row.created_by_json);
   const updatedBy = parseUserJson(row.updated_by_json, createdBy);
@@ -194,9 +239,30 @@ function rowToFile(row, includeSource) {
     updatedBy,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
+    lockedBy: row.locked_by || null,
+    lockedByName: row.locked_by_name || null,
+    lockedAt: row.locked_at || null,
   };
+  if (row.deleted_at) {
+    out.deletedAt = row.deleted_at;
+    out.deletedBy = row.deleted_by
+      ? { id: row.deleted_by, name: row.deleted_by_name || "Unknown" }
+      : null;
+    out.deletedByName = row.deleted_by_name || null;
+  }
   if (includeSource) out.source = row.source;
   return out;
+}
+
+function folderRowToDto(row) {
+  return {
+    id: row.id,
+    scope: row.scope,
+    teamId: row.scope === "shared" ? row.team_id || null : null,
+    path: row.path,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
 }
 
 function getRequestOrigin(req, env) {
@@ -372,7 +438,7 @@ function initializeDatabase(db) {
     CREATE TABLE IF NOT EXISTS team_members (
       team_id TEXT NOT NULL,
       user_id TEXT NOT NULL,
-      role TEXT NOT NULL CHECK (role IN ('owner', 'member')),
+      role TEXT NOT NULL CHECK (role IN ('owner', 'admin', 'member', 'viewer')),
       joined_at TEXT NOT NULL,
       PRIMARY KEY (team_id, user_id)
     );
@@ -406,6 +472,36 @@ function initializeDatabase(db) {
       created_by_json TEXT NOT NULL,
       updated_by_json TEXT NOT NULL,
       created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      deleted_at TEXT,
+      deleted_by TEXT,
+      deleted_by_name TEXT,
+      locked_by TEXT,
+      locked_by_name TEXT,
+      locked_at TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS team_folders (
+      id TEXT PRIMARY KEY,
+      scope TEXT NOT NULL CHECK (scope IN ('personal', 'shared')),
+      owner_id TEXT NOT NULL DEFAULT '',
+      team_id TEXT NOT NULL DEFAULT '',
+      path TEXT NOT NULL,
+      created_by TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE(scope, owner_id, team_id, path)
+    );
+    CREATE INDEX IF NOT EXISTS idx_team_folders_scope_owner
+      ON team_folders (scope, owner_id, path);
+    CREATE INDEX IF NOT EXISTS idx_team_folders_scope_team
+      ON team_folders (scope, team_id, path);
+
+    CREATE TABLE IF NOT EXISTS team_cribs (
+      team_id TEXT PRIMARY KEY,
+      payload_json TEXT NOT NULL,
+      updated_by TEXT NOT NULL,
+      updated_by_name TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
 
@@ -424,11 +520,44 @@ function initializeDatabase(db) {
       ON file_versions (file_id, version DESC);
   `);
 
-  // Clean v1 -> v2 schema migration: add `team_id` to pre-existing `team_files` tables
+  // Clean schema migrations for pre-existing SQLite databases
+  const memberTableSql =
+    db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'team_members'").get()?.sql || "";
+  if (memberTableSql && (!memberTableSql.includes("'admin'") || !memberTableSql.includes("'viewer'"))) {
+    withTransaction(db, () => {
+      db.exec(`
+        CREATE TABLE team_members_new (
+          team_id TEXT NOT NULL,
+          user_id TEXT NOT NULL,
+          role TEXT NOT NULL CHECK (role IN ('owner', 'admin', 'member', 'viewer')),
+          joined_at TEXT NOT NULL,
+          PRIMARY KEY (team_id, user_id)
+        );
+        INSERT INTO team_members_new (team_id, user_id, role, joined_at)
+          SELECT team_id, user_id, role, joined_at FROM team_members;
+        DROP TABLE team_members;
+        ALTER TABLE team_members_new RENAME TO team_members;
+        CREATE INDEX IF NOT EXISTS idx_team_members_user_id
+          ON team_members (user_id);
+      `);
+    });
+  }
+
   const cols = db.prepare("PRAGMA table_info(team_files)").all();
-  const hasTeamId = cols.some((c) => c.name === "team_id");
-  if (!hasTeamId) {
-    db.exec("ALTER TABLE team_files ADD COLUMN team_id TEXT;");
+  const colNames = new Set(cols.map((c) => c.name));
+  const optionalCols = [
+    ["team_id", "TEXT"],
+    ["deleted_at", "TEXT"],
+    ["deleted_by", "TEXT"],
+    ["deleted_by_name", "TEXT"],
+    ["locked_by", "TEXT"],
+    ["locked_by_name", "TEXT"],
+    ["locked_at", "TEXT"],
+  ];
+  for (const [colName, colType] of optionalCols) {
+    if (!colNames.has(colName)) {
+      db.exec(`ALTER TABLE team_files ADD COLUMN ${colName} ${colType};`);
+    }
   }
 
   db.exec(`
@@ -436,6 +565,8 @@ function initializeDatabase(db) {
       ON team_files (scope, owner_id, updated_at DESC);
     CREATE INDEX IF NOT EXISTS idx_team_files_scope_team_updated
       ON team_files (scope, team_id, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_team_files_deleted_at
+      ON team_files (deleted_at);
   `);
 }
 
@@ -630,20 +761,153 @@ export function createTeamServer(options = {}) {
     return { ok: true, team };
   }
 
-  function loadAccessibleFile(scope, id, userId) {
+  function hasTeamWriteAccess(membership) {
+    return Boolean(membership && WRITE_ROLES.has(membership.role));
+  }
+
+  function hasTeamAdminAccess(membership) {
+    return Boolean(membership && ADMIN_ROLES.has(membership.role));
+  }
+
+  function loadAccessibleFile(scope, id, userId, { includeDeleted = false, onlyDeleted = false } = {}) {
+    const delClause = onlyDeleted
+      ? "AND deleted_at IS NOT NULL"
+      : includeDeleted
+        ? ""
+        : "AND deleted_at IS NULL";
     if (scope === "personal") {
       const row = db
-        .prepare("SELECT * FROM team_files WHERE id = ? AND scope = 'personal' AND owner_id = ?")
+        .prepare(`SELECT * FROM team_files WHERE id = ? AND scope = 'personal' AND owner_id = ? ${delClause}`)
         .get(id, userId);
       if (!row) return { ok: false, status: 404, error: "not_found" };
-      return { ok: true, row };
+      return { ok: true, row, membership: null };
     }
-    const row = db.prepare("SELECT * FROM team_files WHERE id = ? AND scope = 'shared'").get(id);
+    const row = db
+      .prepare(`SELECT * FROM team_files WHERE id = ? AND scope = 'shared' ${delClause}`)
+      .get(id);
     if (!row) return { ok: false, status: 404, error: "not_found" };
-    if (!row.team_id || !isTeamMember(row.team_id, userId)) {
+    const membership = row.team_id ? isTeamMember(row.team_id, userId) : null;
+    if (!membership) {
       return { ok: false, status: 403, error: "forbidden" };
     }
-    return { ok: true, row };
+    return { ok: true, row, membership };
+  }
+
+  function ensureFolderHierarchy(scope, ownerId, teamId, folderPath, createdBy, nowIso) {
+    const prefixes = expandFolderPrefixes(folderPath);
+    if (prefixes.length === 0) return [];
+    const dbOwner = scope === "personal" ? String(ownerId || "") : "";
+    const dbTeam = scope === "shared" ? String(teamId || "") : "";
+    const insertStmt = db.prepare(
+      `
+      INSERT OR IGNORE INTO team_folders (id, scope, owner_id, team_id, path, created_by, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `
+    );
+    const selectStmt = db.prepare(
+      "SELECT * FROM team_folders WHERE scope = ? AND owner_id = ? AND team_id = ? AND path = ?"
+    );
+    const results = [];
+    for (const p of prefixes) {
+      insertStmt.run(randomUUID(), scope, dbOwner, dbTeam, p, createdBy, nowIso, nowIso);
+      const row = selectStmt.get(scope, dbOwner, dbTeam, p);
+      if (row) results.push(folderRowToDto(row));
+    }
+    return results;
+  }
+
+  function listMergedFolders(userId, teamId, personalFileRows, sharedFileRows) {
+    /** @type {Map<string, { id: string, scope: string, teamId: string | null, path: string, createdAt: string, updatedAt: string }>} */
+    const map = new Map();
+    const personalFolders = db
+      .prepare("SELECT * FROM team_folders WHERE scope = 'personal' AND owner_id = ? ORDER BY path ASC")
+      .all(userId);
+    for (const r of personalFolders) {
+      map.set(`personal::${r.path}`, folderRowToDto(r));
+    }
+    if (teamId) {
+      const sharedFolders = db
+        .prepare("SELECT * FROM team_folders WHERE scope = 'shared' AND team_id = ? ORDER BY path ASC")
+        .all(teamId);
+      for (const r of sharedFolders) {
+        map.set(`shared:${teamId}:${r.path}`, folderRowToDto(r));
+      }
+    }
+    // Merge implicit parent prefixes from existing files for 100% backward compatibility
+    for (const r of personalFileRows) {
+      if (!r.folder) continue;
+      for (const prefix of expandFolderPrefixes(r.folder)) {
+        const key = `personal::${prefix}`;
+        if (!map.has(key)) {
+          map.set(key, {
+            id: `implicit:personal:${prefix}`,
+            scope: "personal",
+            teamId: null,
+            path: prefix,
+            createdAt: r.created_at,
+            updatedAt: r.updated_at,
+          });
+        }
+      }
+    }
+    if (teamId) {
+      for (const r of sharedFileRows) {
+        if (!r.folder) continue;
+        for (const prefix of expandFolderPrefixes(r.folder)) {
+          const key = `shared:${teamId}:${prefix}`;
+          if (!map.has(key)) {
+            map.set(key, {
+              id: `implicit:shared:${teamId}:${prefix}`,
+              scope: "shared",
+              teamId,
+              path: prefix,
+              createdAt: r.created_at,
+              updatedAt: r.updated_at,
+            });
+          }
+        }
+      }
+    }
+    return Array.from(map.values()).sort((a, b) => {
+      if (a.scope !== b.scope) return a.scope === "personal" ? -1 : 1;
+      return a.path.localeCompare(b.path);
+    });
+  }
+
+  function getActiveFileNamesInFolder(scope, ownerId, teamId, folder) {
+    const rows =
+      scope === "personal"
+        ? db
+            .prepare(
+              "SELECT name FROM team_files WHERE scope = 'personal' AND owner_id = ? AND folder = ? AND deleted_at IS NULL"
+            )
+            .all(ownerId, folder)
+        : db
+            .prepare(
+              "SELECT name FROM team_files WHERE scope = 'shared' AND team_id = ? AND folder = ? AND deleted_at IS NULL"
+            )
+            .all(teamId, folder);
+    return new Set(rows.map((r) => String(r.name || "").toLowerCase()));
+  }
+
+  function checkEditLock(row, user, membership, forceUnlock) {
+    if (row.scope === "shared" && row.locked_by && row.locked_by !== user.id) {
+      if (forceUnlock === true && hasTeamAdminAccess(membership)) {
+        return { ok: true, clearedLock: true };
+      }
+      return {
+        ok: false,
+        status: 423,
+        body: {
+          error: "file_locked",
+          message: `File is locked for editing by ${row.locked_by_name || "another user"}.`,
+          lockedBy: row.locked_by,
+          lockedByName: row.locked_by_name || null,
+          lockedAt: row.locked_at || null,
+        },
+      };
+    }
+    return { ok: true, clearedLock: false };
   }
 
   function recordFileVersion(fileId, version, name, folder, source, note, userJson, createdAt) {
@@ -672,23 +936,57 @@ export function createTeamServer(options = {}) {
 
   /** @type {Set<import('./ws-lite.mjs').LiteWebSocket>} */
   const sockets = new Set();
+  const wsHeartbeatMs = parsePositiveInt(
+    options.wsHeartbeatIntervalMs ?? env.WS_HEARTBEAT_INTERVAL_MS,
+    DEFAULT_WS_HEARTBEAT_MS
+  );
+  const wsHeartbeatTimer = setInterval(() => {
+    const now = Date.now();
+    for (const ws of Array.from(sockets)) {
+      if (ws.closed || ws.socket.destroyed) {
+        sockets.delete(ws);
+        continue;
+      }
+      if (ws.awaitingPong && now - ws.lastActivityAt >= wsHeartbeatMs) {
+        ws.terminate();
+      } else {
+        ws.sendPing();
+      }
+    }
+  }, wsHeartbeatMs);
+  wsHeartbeatTimer.unref?.();
 
   function buildPresencePayload(teamId) {
     if (!teamId) {
       return JSON.stringify({ type: "presence.state", teamId: null, viewers: {} });
     }
-    /** @type {Record<string, Map<string, { id: string, name: string, email: string }>>} */
+    /** @type {Record<string, Map<string, { id: string, name: string, email: string, editing: boolean, line: number | null }>>} */
     const byFile = {};
     for (const ws of sockets) {
       if (ws.closed) continue;
       const att = ws.attachment;
       if (att && att.activeTeamId === teamId && att.openFileId && att.user && att.user.id) {
         if (!byFile[att.openFileId]) byFile[att.openFileId] = new Map();
-        byFile[att.openFileId].set(att.user.id, {
-          id: att.user.id,
-          name: att.user.name,
-          email: att.user.email,
-        });
+        const prev = byFile[att.openFileId].get(att.user.id);
+        const isEditing = Boolean(att.editing);
+        const line = typeof att.editingLine === "number" ? att.editingLine : null;
+        if (prev) {
+          byFile[att.openFileId].set(att.user.id, {
+            id: att.user.id,
+            name: att.user.name,
+            email: att.user.email,
+            editing: prev.editing || isEditing,
+            line: isEditing && line !== null ? line : prev.line ?? line,
+          });
+        } else {
+          byFile[att.openFileId].set(att.user.id, {
+            id: att.user.id,
+            name: att.user.name,
+            email: att.user.email,
+            editing: isEditing,
+            line,
+          });
+        }
       }
     }
     const viewers = {};
@@ -710,6 +1008,24 @@ export function createTeamServer(options = {}) {
     }
   }
 
+  function clearFilePresence(teamId, fileIds) {
+    if (!teamId) return;
+    const idSet = fileIds instanceof Set ? fileIds : new Set(Array.isArray(fileIds) ? fileIds : [fileIds]);
+    if (idSet.size === 0) return;
+    let changed = false;
+    for (const ws of sockets) {
+      if (ws.closed) continue;
+      const att = ws.attachment;
+      if (att && att.activeTeamId === teamId && att.openFileId && idSet.has(att.openFileId)) {
+        att.openFileId = null;
+        att.editing = false;
+        att.editingLine = null;
+        changed = true;
+      }
+    }
+    if (changed) broadcastPresence(teamId);
+  }
+
   function evictUserFromTeamSockets(teamId, userId) {
     let changed = false;
     for (const ws of sockets) {
@@ -718,6 +1034,8 @@ export function createTeamServer(options = {}) {
       if (att && att.user?.id === userId && att.activeTeamId === teamId) {
         att.activeTeamId = null;
         att.openFileId = null;
+        att.editing = false;
+        att.editingLine = null;
         changed = true;
         ws.send(JSON.stringify({ type: "presence.state", teamId: null, viewers: {} }));
       }
@@ -741,7 +1059,46 @@ export function createTeamServer(options = {}) {
     }
   }
 
-  function broadcastFileEvent(eventType, scope, ownerId, teamId, fileFull, byUser) {
+  function broadcastFileLock(teamId, fileId, lockedBy, lockedByName, lockedAt, byUser) {
+    if (!teamId || !fileId) return;
+    broadcastScoped("shared", null, teamId, {
+      type: "file.lock",
+      scope: "shared",
+      teamId,
+      id: fileId,
+      fileId,
+      lockedBy: lockedBy || null,
+      lockedByName: lockedByName || null,
+      lockedAt: lockedAt || null,
+      lock: lockedBy
+        ? {
+            userId: lockedBy,
+            lockedBy,
+            name: lockedByName || "",
+            lockedByName: lockedByName || "",
+            lockedAt: lockedAt || null,
+          }
+        : null,
+      by: byUser,
+    });
+  }
+
+  function releaseUserLocksInTeam(teamId, userId, byUser) {
+    const lockedRows = db
+      .prepare(
+        "SELECT id FROM team_files WHERE scope = 'shared' AND team_id = ? AND locked_by = ? AND deleted_at IS NULL"
+      )
+      .all(teamId, userId);
+    if (lockedRows.length === 0) return;
+    db.prepare(
+      "UPDATE team_files SET locked_by = NULL, locked_by_name = NULL, locked_at = NULL WHERE scope = 'shared' AND team_id = ? AND locked_by = ?"
+    ).run(teamId, userId);
+    for (const r of lockedRows) {
+      broadcastFileLock(teamId, r.id, null, null, null, byUser);
+    }
+  }
+
+  function broadcastFileEvent(eventType, scope, ownerId, teamId, fileFull, byUser, note = null) {
     const meta = { ...fileFull };
     const source = meta.source;
     delete meta.source;
@@ -749,6 +1106,14 @@ export function createTeamServer(options = {}) {
       type: eventType,
       scope,
       teamId: scope === "shared" ? teamId || null : null,
+      id: meta.id,
+      name: meta.name,
+      folder: meta.folder,
+      version: meta.version,
+      updatedAt: meta.updatedAt,
+      updatedBy: meta.updatedBy,
+      updatedByName: meta.updatedBy?.name || byUser?.name || "Unknown",
+      note: note || null,
       file: meta,
       by: byUser,
     };
@@ -758,6 +1123,7 @@ export function createTeamServer(options = {}) {
       Buffer.byteLength(source, "utf8") <= INLINE_WS_SOURCE_MAX
     ) {
       payload.source = source;
+      payload.content = source;
     }
     broadcastScoped(scope, ownerId, teamId, payload);
   }
@@ -1258,7 +1624,7 @@ export function createTeamServer(options = {}) {
               FROM team_members tm
               LEFT JOIN users u ON u.id = tm.user_id
               WHERE tm.team_id = ?
-              ORDER BY CASE tm.role WHEN 'owner' THEN 0 ELSE 1 END, tm.joined_at ASC
+              ORDER BY CASE tm.role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 WHEN 'member' THEN 2 ELSE 3 END, tm.joined_at ASC
             `
             )
             .all(teamId);
@@ -1292,6 +1658,91 @@ export function createTeamServer(options = {}) {
           return sendJson(res, 200, { team, members, invites });
         }
 
+        // PATCH /api/team/teams/:teamId/members/:userId/role  OR  PATCH /api/team/members/:userId/role
+        const updateRoleNestedMatch = pathname.match(/^\/api\/team\/teams\/([^/]+)\/members\/([^/]+)\/role$/);
+        const updateRoleShortMatch = pathname.match(/^\/api\/team\/members\/([^/]+)\/role$/);
+        if ((updateRoleNestedMatch || updateRoleShortMatch) && method === "PATCH") {
+          const body = await readJsonBody(req, 65536);
+          const teamId = updateRoleNestedMatch
+            ? safeDecodeURIComponent(updateRoleNestedMatch[1])
+            : String(body.teamId || url.searchParams.get("teamId") || "").trim();
+          const memberId = safeDecodeURIComponent(
+            updateRoleNestedMatch ? updateRoleNestedMatch[2] : updateRoleShortMatch[1]
+          );
+          if (!teamId) {
+            return sendJson(res, 400, { error: "team_id_required", message: "teamId is required." });
+          }
+          const caller = isTeamMember(teamId, user.id);
+          if (!caller) {
+            return sendJson(res, 403, { error: "forbidden" });
+          }
+          if (!hasTeamAdminAccess(caller)) {
+            return sendJson(res, 403, {
+              error: "admin_required",
+              message: "Only team owners and admins can change member roles.",
+            });
+          }
+          const target = isTeamMember(teamId, memberId);
+          if (!target) {
+            return sendJson(res, 404, { error: "member_not_found" });
+          }
+          const newRole = String(body.role || "").trim().toLowerCase();
+          if (!VALID_ROLES.has(newRole)) {
+            return sendJson(res, 400, {
+              error: "invalid_role",
+              message: "Role must be 'owner', 'admin', 'member', or 'viewer'.",
+            });
+          }
+          if ((target.role === "owner" || newRole === "owner") && caller.role !== "owner") {
+            return sendJson(res, 403, {
+              error: "owner_required",
+              message: "Only team owners can assign or modify owner roles.",
+            });
+          }
+          if (target.role === "owner" && newRole !== "owner") {
+            const ownerCount = Number(
+              db
+                .prepare("SELECT COUNT(*) AS cnt FROM team_members WHERE team_id = ? AND role = 'owner'")
+                .get(teamId)?.cnt || 0
+            );
+            if (ownerCount <= 1) {
+              return sendJson(res, 400, {
+                error: "cannot_demote_last_owner",
+                message: "Cannot demote the last owner of a team.",
+              });
+            }
+          }
+          db.prepare("UPDATE team_members SET role = ? WHERE team_id = ? AND user_id = ?").run(
+            newRole,
+            teamId,
+            memberId
+          );
+          if (newRole === "viewer") {
+            releaseUserLocksInTeam(teamId, memberId, user);
+          }
+          const updatedRow = db
+            .prepare(
+              `
+              SELECT tm.user_id AS id, u.name, u.email, tm.role, tm.joined_at AS joinedAt
+              FROM team_members tm
+              LEFT JOIN users u ON u.id = tm.user_id
+              WHERE tm.team_id = ? AND tm.user_id = ?
+            `
+            )
+            .get(teamId, memberId);
+          return sendJson(res, 200, {
+            ok: true,
+            teamId,
+            member: {
+              id: updatedRow.id,
+              name: updatedRow.name || updatedRow.id,
+              email: updatedRow.email || "",
+              role: updatedRow.role,
+              joinedAt: updatedRow.joinedAt,
+            },
+          });
+        }
+
         // DELETE /api/team/teams/:teamId/members/:memberId
         const removeMemberMatch = pathname.match(/^\/api\/team\/teams\/([^/]+)\/members\/([^/]+)$/);
         if (removeMemberMatch && method === "DELETE") {
@@ -1305,11 +1756,19 @@ export function createTeamServer(options = {}) {
           if (!target) {
             return sendJson(res, 404, { error: "member_not_found" });
           }
-          if (caller.role !== "owner" && memberId !== user.id) {
-            return sendJson(res, 403, {
-              error: "owner_required",
-              message: "Only team owners can remove other members.",
-            });
+          if (memberId !== user.id) {
+            if (!hasTeamAdminAccess(caller)) {
+              return sendJson(res, 403, {
+                error: "admin_required",
+                message: "Only team owners and admins can remove other members.",
+              });
+            }
+            if (target.role === "owner" && caller.role !== "owner") {
+              return sendJson(res, 403, {
+                error: "owner_required",
+                message: "Only team owners can remove another owner.",
+              });
+            }
           }
           if (target.role === "owner") {
             const ownerCount = Number(
@@ -1325,6 +1784,7 @@ export function createTeamServer(options = {}) {
             }
           }
           db.prepare("DELETE FROM team_members WHERE team_id = ? AND user_id = ?").run(teamId, memberId);
+          releaseUserLocksInTeam(teamId, memberId, user);
           evictUserFromTeamSockets(teamId, memberId);
           return sendJson(res, 200, { ok: true, teamId, memberId });
         }
@@ -1337,6 +1797,12 @@ export function createTeamServer(options = {}) {
           if (!caller) {
             return sendJson(res, 403, { error: "forbidden" });
           }
+          if (!hasTeamAdminAccess(caller)) {
+            return sendJson(res, 403, {
+              error: "admin_required",
+              message: "Only team owners and admins can create invites.",
+            });
+          }
           const body = await readJsonBody(req, 65536);
           let email = null;
           if (body.email !== undefined && body.email !== null && String(body.email).trim() !== "") {
@@ -1345,9 +1811,12 @@ export function createTeamServer(options = {}) {
               return sendJson(res, 400, { error: "invalid_email", message: "Please provide a valid email address." });
             }
           }
-          const requestedRole = body.role !== undefined ? String(body.role).trim() : "member";
+          const requestedRole = body.role !== undefined ? String(body.role).trim().toLowerCase() : "member";
           if (!VALID_ROLES.has(requestedRole)) {
-            return sendJson(res, 400, { error: "invalid_role", message: "Role must be 'member' or 'owner'." });
+            return sendJson(res, 400, {
+              error: "invalid_role",
+              message: "Role must be 'owner', 'admin', 'member', or 'viewer'.",
+            });
           }
           if (requestedRole === "owner" && caller.role !== "owner") {
             return sendJson(res, 403, {
@@ -1385,8 +1854,15 @@ export function createTeamServer(options = {}) {
         if (revokeInviteMatch && method === "DELETE") {
           const teamId = safeDecodeURIComponent(revokeInviteMatch[1]);
           const token = safeDecodeURIComponent(revokeInviteMatch[2]);
-          if (!isTeamMember(teamId, user.id)) {
+          const caller = isTeamMember(teamId, user.id);
+          if (!caller) {
             return sendJson(res, 403, { error: "forbidden" });
+          }
+          if (!hasTeamAdminAccess(caller)) {
+            return sendJson(res, 403, {
+              error: "admin_required",
+              message: "Only team owners and admins can revoke invites.",
+            });
           }
           const info = db.prepare("DELETE FROM team_invites WHERE token = ? AND team_id = ?").run(token, teamId);
           if (info.changes === 0) {
@@ -1406,6 +1882,701 @@ export function createTeamServer(options = {}) {
           return sendJson(res, 200, { team: accepted.team });
         }
 
+        // ---- Persistent Folders ----
+
+        if (pathname === "/api/team/folders" && method === "POST") {
+          const body = await readJsonBody(req, 65536);
+          const scope = String(body.scope || "personal");
+          if (!VALID_SCOPES.has(scope)) {
+            return sendJson(res, 400, { error: "invalid_scope" });
+          }
+          let teamId = null;
+          if (scope === "shared") {
+            teamId = typeof body.teamId === "string" ? body.teamId.trim() : "";
+            if (!teamId) {
+              return sendJson(res, 400, {
+                error: "team_id_required",
+                message: "teamId is required for shared folders.",
+              });
+            }
+            const membership = isTeamMember(teamId, user.id);
+            if (!membership) return sendJson(res, 403, { error: "forbidden" });
+            if (!hasTeamWriteAccess(membership)) {
+              return sendJson(res, 403, {
+                error: "viewer_read_only",
+                message: "Viewers have read-only access to team workspaces.",
+              });
+            }
+          }
+          let folderPath;
+          try {
+            folderPath = sanitizeFolder(body.path);
+          } catch (e) {
+            return sendJson(res, 400, { error: e.message });
+          }
+          if (!folderPath) {
+            return sendJson(res, 400, { error: "invalid_folder_path", message: "Folder path cannot be empty." });
+          }
+          const now = new Date().toISOString();
+          const ownerId = scope === "personal" ? user.id : null;
+          const ensured = withTransaction(db, () =>
+            ensureFolderHierarchy(scope, ownerId, teamId, folderPath, user.id, now)
+          );
+          const targetFolder = ensured[ensured.length - 1] || null;
+          broadcastScoped(scope, ownerId, teamId, {
+            type: "folder.created",
+            scope,
+            teamId: scope === "shared" ? teamId : null,
+            folder: targetFolder,
+            folders: ensured,
+            by: user,
+          });
+          return sendJson(res, 201, { folder: targetFolder, folders: ensured });
+        }
+
+        if (pathname === "/api/team/folders/rename" && method === "POST") {
+          const body = await readJsonBody(req, 65536);
+          const scope = String(body.scope || "personal");
+          const targetScope = String(body.targetScope || scope);
+          if (!VALID_SCOPES.has(scope) || !VALID_SCOPES.has(targetScope)) {
+            return sendJson(res, 400, { error: "invalid_scope" });
+          }
+          let teamId = null;
+          if (scope === "shared") {
+            teamId = typeof body.teamId === "string" ? body.teamId.trim() : "";
+            if (!teamId) {
+              return sendJson(res, 400, {
+                error: "team_id_required",
+                message: "teamId is required for shared folders.",
+              });
+            }
+            const srcMembership = isTeamMember(teamId, user.id);
+            if (!srcMembership) return sendJson(res, 403, { error: "forbidden" });
+            if (!hasTeamWriteAccess(srcMembership)) {
+              return sendJson(res, 403, {
+                error: "viewer_read_only",
+                message: "Viewers have read-only access to team workspaces.",
+              });
+            }
+          }
+          let targetTeamId = null;
+          if (targetScope === "shared") {
+            targetTeamId =
+              (typeof body.targetTeamId === "string" && body.targetTeamId.trim()) ||
+              (scope === "shared" ? teamId : null) ||
+              null;
+            if (!targetTeamId) {
+              return sendJson(res, 400, {
+                error: "team_id_required",
+                message: "targetTeamId is required when moving folder to shared scope.",
+              });
+            }
+            const dstMembership = isTeamMember(targetTeamId, user.id);
+            if (!dstMembership) return sendJson(res, 403, { error: "forbidden" });
+            if (!hasTeamWriteAccess(dstMembership)) {
+              return sendJson(res, 403, {
+                error: "viewer_read_only",
+                message: "Viewers have read-only access to team workspaces.",
+              });
+            }
+          }
+
+          let oldPath, newPath;
+          try {
+            oldPath = sanitizeFolder(body.oldPath);
+            newPath = sanitizeFolder(body.newPath);
+          } catch (e) {
+            return sendJson(res, 400, { error: e.message });
+          }
+          if (!oldPath || !newPath) {
+            return sendJson(res, 400, {
+              error: "invalid_folder_path",
+              message: "Both oldPath and newPath must be non-empty folder paths.",
+            });
+          }
+
+          const scopeOrTeamChanged = scope !== targetScope || (teamId || null) !== (targetTeamId || null);
+          if (!scopeOrTeamChanged && (newPath === oldPath || newPath.startsWith(`${oldPath}/`))) {
+            return sendJson(res, 400, {
+              error: "invalid_folder_move",
+              message: "Cannot rename or move a folder into itself.",
+            });
+          }
+
+          const srcDbOwner = scope === "personal" ? user.id : "";
+          const srcDbTeam = scope === "shared" ? teamId : "";
+          const dstDbOwner = targetScope === "personal" ? user.id : "";
+          const dstDbTeam = targetScope === "shared" ? targetTeamId : "";
+          const dstFileOwner = targetScope === "personal" ? user.id : null;
+          const likePattern = `${escapeSqlLike(oldPath)}/%`;
+
+          const affectedFiles =
+            scope === "personal"
+              ? db
+                  .prepare(
+                    `SELECT * FROM team_files
+                     WHERE scope = 'personal' AND owner_id = ? AND deleted_at IS NULL
+                       AND (folder = ? OR folder LIKE ? ESCAPE '\\')`
+                  )
+                  .all(user.id, oldPath, likePattern)
+              : db
+                  .prepare(
+                    `SELECT * FROM team_files
+                     WHERE scope = 'shared' AND team_id = ? AND deleted_at IS NULL
+                       AND (folder = ? OR folder LIKE ? ESCAPE '\\')`
+                  )
+                  .all(teamId, oldPath, likePattern);
+
+          const srcMembership = scope === "shared" ? isTeamMember(teamId, user.id) : null;
+          if (scope === "shared" && scopeOrTeamChanged) {
+            for (const fileRow of affectedFiles) {
+              const lockCheck = checkEditLock(fileRow, user, srcMembership, body.forceUnlock === true);
+              if (!lockCheck.ok) {
+                return sendJson(res, lockCheck.status, lockCheck.body);
+              }
+            }
+          }
+
+          // Check destination quotas when moving across scope or team
+          if (scopeOrTeamChanged && affectedFiles.length > 0) {
+            if (targetScope === "shared") {
+              const sharedCount = Number(
+                db
+                  .prepare(
+                    "SELECT COUNT(*) AS cnt FROM team_files WHERE scope = 'shared' AND team_id = ? AND deleted_at IS NULL"
+                  )
+                  .get(targetTeamId)?.cnt || 0
+              );
+              if (sharedCount + affectedFiles.length > quotas.maxSharedFilesPerTeam) {
+                return sendJson(res, 403, {
+                  error: "quota_exceeded",
+                  message: `Team shared file quota (${quotas.maxSharedFilesPerTeam}) would be exceeded.`,
+                });
+              }
+            } else {
+              const personalCount = Number(
+                db
+                  .prepare(
+                    "SELECT COUNT(*) AS cnt FROM team_files WHERE scope = 'personal' AND owner_id = ? AND deleted_at IS NULL"
+                  )
+                  .get(user.id)?.cnt || 0
+              );
+              if (personalCount + affectedFiles.length > quotas.maxPersonalFiles) {
+                return sendJson(res, 403, {
+                  error: "quota_exceeded",
+                  message: `Personal file quota (${quotas.maxPersonalFiles}) would be exceeded.`,
+                });
+              }
+            }
+          }
+
+          const now = new Date().toISOString();
+          const userJson = JSON.stringify(user);
+          const { updatedFolders, updatedFileIds } = withTransaction(db, () => {
+            const existingFolders = db
+              .prepare(
+                `SELECT * FROM team_folders
+                 WHERE scope = ? AND owner_id = ? AND team_id = ?
+                   AND (path = ? OR path LIKE ? ESCAPE '\\')
+                 ORDER BY path ASC`
+              )
+              .all(scope, srcDbOwner, srcDbTeam, oldPath, likePattern);
+
+            // Ensure newPath and all its parent prefixes exist in destination
+            const ensuredTarget = ensureFolderHierarchy(
+              targetScope,
+              dstFileOwner,
+              targetTeamId,
+              newPath,
+              user.id,
+              now
+            );
+
+            // Re-parent every child folder under oldPath
+            const folderDtos = new Map();
+            for (const f of ensuredTarget) folderDtos.set(f.path, f);
+
+            for (const fRow of existingFolders) {
+              const nextPath = fRow.path === oldPath ? newPath : newPath + fRow.path.slice(oldPath.length);
+              db.prepare("DELETE FROM team_folders WHERE id = ?").run(fRow.id);
+              const ensuredChild = ensureFolderHierarchy(
+                targetScope,
+                dstFileOwner,
+                targetTeamId,
+                nextPath,
+                user.id,
+                now
+              );
+              for (const dto of ensuredChild) folderDtos.set(dto.path, dto);
+            }
+
+            const movedIds = [];
+            const updateFileStmt = scopeOrTeamChanged
+              ? db.prepare(
+                  `UPDATE team_files
+                   SET scope = ?, owner_id = ?, team_id = ?, folder = ?, updated_by_json = ?, updated_at = ?,
+                       locked_by = NULL, locked_by_name = NULL, locked_at = NULL
+                   WHERE id = ?`
+                )
+              : db.prepare(
+                  `UPDATE team_files
+                   SET scope = ?, owner_id = ?, team_id = ?, folder = ?, updated_by_json = ?, updated_at = ?
+                   WHERE id = ?`
+                );
+
+            for (const fileRow of affectedFiles) {
+              const nextFolder =
+                fileRow.folder === oldPath ? newPath : newPath + fileRow.folder.slice(oldPath.length);
+              updateFileStmt.run(targetScope, dstFileOwner, targetTeamId, nextFolder, userJson, now, fileRow.id);
+              const ensuredFileFolder = ensureFolderHierarchy(
+                targetScope,
+                dstFileOwner,
+                targetTeamId,
+                nextFolder,
+                user.id,
+                now
+              );
+              for (const dto of ensuredFileFolder) folderDtos.set(dto.path, dto);
+              movedIds.push(fileRow.id);
+            }
+
+            return {
+              updatedFolders: Array.from(folderDtos.values()).sort((a, b) => a.path.localeCompare(b.path)),
+              updatedFileIds: movedIds,
+            };
+          });
+
+          const updatedFileMetas = updatedFileIds
+            .map((fid) => db.prepare("SELECT * FROM team_files WHERE id = ?").get(fid))
+            .filter(Boolean)
+            .map((r) => rowToFile(r, false));
+
+          const targetFolderDto = updatedFolders.find((f) => f.path === newPath) || null;
+
+          if (scopeOrTeamChanged) {
+            broadcastScoped(scope, scope === "personal" ? user.id : null, teamId, {
+              type: "folder.deleted",
+              scope,
+              teamId: scope === "shared" ? teamId : null,
+              path: oldPath,
+              mode: "move",
+              affectedFileIds: updatedFileIds,
+              movedTo: { scope: targetScope, teamId: targetTeamId, path: newPath },
+              by: user,
+            });
+            if (scope === "shared" && teamId) {
+              clearFilePresence(teamId, updatedFileIds);
+            }
+            broadcastScoped(targetScope, dstFileOwner, targetTeamId, {
+              type: "folder.updated",
+              scope: targetScope,
+              teamId: targetScope === "shared" ? targetTeamId : null,
+              sourceScope: scope,
+              sourceTeamId: scope === "shared" ? teamId : null,
+              targetScope,
+              targetTeamId: targetScope === "shared" ? targetTeamId : null,
+              oldPath,
+              newPath,
+              folder: targetFolderDto,
+              folders: updatedFolders,
+              movedFileCount: updatedFileMetas.length,
+              files: updatedFileMetas,
+              by: user,
+            });
+          } else {
+            broadcastScoped(scope, scope === "personal" ? user.id : null, teamId, {
+              type: "folder.updated",
+              scope,
+              teamId: scope === "shared" ? teamId : null,
+              targetScope,
+              targetTeamId: targetScope === "shared" ? targetTeamId : null,
+              oldPath,
+              newPath,
+              folder: targetFolderDto,
+              folders: updatedFolders,
+              movedFileCount: updatedFileMetas.length,
+              files: updatedFileMetas,
+              by: user,
+            });
+          }
+
+          return sendJson(res, 200, {
+            ok: true,
+            scope: targetScope,
+            teamId: targetScope === "shared" ? targetTeamId : null,
+            oldPath,
+            newPath,
+            folder: targetFolderDto,
+            folders: updatedFolders,
+            movedFileCount: updatedFileMetas.length,
+            files: updatedFileMetas,
+          });
+        }
+
+        if (pathname === "/api/team/folders" && method === "DELETE") {
+          const body = await readJsonBody(req, 65536);
+          const scope = String(body.scope || url.searchParams.get("scope") || "personal");
+          if (!VALID_SCOPES.has(scope)) {
+            return sendJson(res, 400, { error: "invalid_scope" });
+          }
+          let teamId = null;
+          if (scope === "shared") {
+            teamId = String(body.teamId || url.searchParams.get("teamId") || "").trim();
+            if (!teamId) {
+              return sendJson(res, 400, {
+                error: "team_id_required",
+                message: "teamId is required for shared folders.",
+              });
+            }
+            const membership = isTeamMember(teamId, user.id);
+            if (!membership) return sendJson(res, 403, { error: "forbidden" });
+            if (!hasTeamWriteAccess(membership)) {
+              return sendJson(res, 403, {
+                error: "viewer_read_only",
+                message: "Viewers have read-only access to team workspaces.",
+              });
+            }
+          }
+          let folderPath;
+          try {
+            folderPath = sanitizeFolder(body.path ?? url.searchParams.get("path") ?? "");
+          } catch (e) {
+            return sendJson(res, 400, { error: e.message });
+          }
+          if (!folderPath) {
+            return sendJson(res, 400, { error: "invalid_folder_path", message: "Folder path cannot be empty." });
+          }
+          const modeRaw = String(body.mode || url.searchParams.get("mode") || "move_to_parent").trim().toLowerCase();
+          if (modeRaw !== "move_to_parent" && modeRaw !== "trash") {
+            return sendJson(res, 400, {
+              error: "invalid_mode",
+              message: "mode must be 'move_to_parent' or 'trash'.",
+            });
+          }
+
+          const parentPath = getParentFolder(folderPath);
+          const dbOwner = scope === "personal" ? user.id : "";
+          const dbTeam = scope === "shared" ? teamId : "";
+          const ownerId = scope === "personal" ? user.id : null;
+          const likePattern = `${escapeSqlLike(folderPath)}/%`;
+          const now = new Date().toISOString();
+          const userJson = JSON.stringify(user);
+
+          const folderMembership = scope === "shared" ? isTeamMember(teamId, user.id) : null;
+          if (scope === "shared" && modeRaw === "trash") {
+            const lockedInFolder = db
+              .prepare(
+                `SELECT * FROM team_files
+                 WHERE scope = 'shared' AND team_id = ? AND deleted_at IS NULL
+                   AND locked_by IS NOT NULL AND locked_by != ?
+                   AND (folder = ? OR folder LIKE ? ESCAPE '\\')
+                 LIMIT 1`
+              )
+              .get(teamId, user.id, folderPath, likePattern);
+            if (lockedInFolder) {
+              const forceUnlock =
+                body.forceUnlock === true ||
+                url.searchParams.get("forceUnlock") === "1" ||
+                url.searchParams.get("forceUnlock") === "true";
+              const lockCheck = checkEditLock(lockedInFolder, user, folderMembership, forceUnlock);
+              if (!lockCheck.ok) {
+                return sendJson(res, lockCheck.status, lockCheck.body);
+              }
+            }
+          }
+
+          const affectedFileIds = withTransaction(db, () => {
+            db.prepare(
+              `DELETE FROM team_folders
+               WHERE scope = ? AND owner_id = ? AND team_id = ?
+                 AND (path = ? OR path LIKE ? ESCAPE '\\')`
+            ).run(scope, dbOwner, dbTeam, folderPath, likePattern);
+
+            const fileRows =
+              scope === "personal"
+                ? db
+                    .prepare(
+                      `SELECT id FROM team_files
+                       WHERE scope = 'personal' AND owner_id = ? AND deleted_at IS NULL
+                         AND (folder = ? OR folder LIKE ? ESCAPE '\\')`
+                    )
+                    .all(user.id, folderPath, likePattern)
+                : db
+                    .prepare(
+                      `SELECT id FROM team_files
+                       WHERE scope = 'shared' AND team_id = ? AND deleted_at IS NULL
+                         AND (folder = ? OR folder LIKE ? ESCAPE '\\')`
+                    )
+                    .all(teamId, folderPath, likePattern);
+
+            const ids = fileRows.map((r) => r.id);
+            if (ids.length > 0) {
+              if (modeRaw === "trash") {
+                const trashStmt = db.prepare(
+                  `UPDATE team_files
+                   SET deleted_at = ?, deleted_by = ?, deleted_by_name = ?,
+                       locked_by = NULL, locked_by_name = NULL, locked_at = NULL
+                   WHERE id = ?`
+                );
+                for (const fid of ids) {
+                  trashStmt.run(now, user.id, user.name, fid);
+                }
+              } else {
+                if (parentPath) {
+                  ensureFolderHierarchy(scope, ownerId, teamId, parentPath, user.id, now);
+                }
+                const moveStmt = db.prepare(
+                  "UPDATE team_files SET folder = ?, updated_by_json = ?, updated_at = ? WHERE id = ?"
+                );
+                for (const fid of ids) {
+                  moveStmt.run(parentPath, userJson, now, fid);
+                }
+              }
+            }
+            return ids;
+          });
+
+          broadcastScoped(scope, ownerId, teamId, {
+            type: "folder.deleted",
+            scope,
+            teamId: scope === "shared" ? teamId : null,
+            path: folderPath,
+            parentPath,
+            mode: modeRaw,
+            affectedFileIds,
+            by: user,
+          });
+          if (modeRaw === "trash" && scope === "shared" && teamId) {
+            clearFilePresence(teamId, affectedFileIds);
+          }
+
+          return sendJson(res, 200, {
+            ok: true,
+            scope,
+            teamId: scope === "shared" ? teamId : null,
+            path: folderPath,
+            parentPath,
+            mode: modeRaw,
+            affectedFileIds,
+          });
+        }
+
+        // ---- Trash / Soft-Delete ----
+
+        if (pathname === "/api/team/trash" && method === "GET") {
+          const rawTeamId = (url.searchParams.get("teamId") || "").trim();
+          const teamId = rawTeamId || null;
+          let sharedRows = [];
+          if (teamId) {
+            if (!isTeamMember(teamId, user.id)) {
+              return sendJson(res, 403, { error: "forbidden" });
+            }
+            sharedRows = db
+              .prepare(
+                "SELECT * FROM team_files WHERE scope = 'shared' AND team_id = ? AND deleted_at IS NOT NULL ORDER BY deleted_at DESC"
+              )
+              .all(teamId);
+          } else {
+            sharedRows = db
+              .prepare(
+                `SELECT tf.* FROM team_files tf
+                 JOIN team_members tm ON tm.team_id = tf.team_id AND tm.user_id = ?
+                 WHERE tf.scope = 'shared' AND tf.deleted_at IS NOT NULL
+                 ORDER BY tf.deleted_at DESC`
+              )
+              .all(user.id);
+          }
+          const personalRows = db
+            .prepare(
+              "SELECT * FROM team_files WHERE scope = 'personal' AND owner_id = ? AND deleted_at IS NOT NULL ORDER BY deleted_at DESC"
+            )
+            .all(user.id);
+          const personal = personalRows.map((r) => rowToFile(r, false));
+          const shared = sharedRows.map((r) => rowToFile(r, false));
+          const files = [...personal, ...shared].sort((a, b) =>
+            String(b.deletedAt || "").localeCompare(String(a.deletedAt || ""))
+          );
+          return sendJson(res, 200, { personal, shared, files, teamId });
+        }
+
+        const trashItemMatch = pathname.match(/^\/api\/team\/trash\/(personal|shared)\/([^/]+?)(?:\/(restore))?$/);
+        if (trashItemMatch) {
+          const scope = trashItemMatch[1];
+          const id = safeDecodeURIComponent(trashItemMatch[2]);
+          const action = trashItemMatch[3] || null;
+
+          if (action === "restore" && method === "POST") {
+            const access = loadAccessibleFile(scope, id, user.id, { onlyDeleted: true });
+            if (!access.ok) return sendJson(res, access.status, { error: access.error });
+            const row = access.row;
+            if (scope === "shared" && !hasTeamWriteAccess(access.membership)) {
+              return sendJson(res, 403, {
+                error: "viewer_read_only",
+                message: "Viewers have read-only access to team workspaces.",
+              });
+            }
+            if (scope === "shared") {
+              const sharedCount = Number(
+                db
+                  .prepare(
+                    "SELECT COUNT(*) AS cnt FROM team_files WHERE scope = 'shared' AND team_id = ? AND deleted_at IS NULL"
+                  )
+                  .get(row.team_id)?.cnt || 0
+              );
+              if (sharedCount >= quotas.maxSharedFilesPerTeam) {
+                return sendJson(res, 403, {
+                  error: "quota_exceeded",
+                  message: `Team shared file quota (${quotas.maxSharedFilesPerTeam}) reached.`,
+                });
+              }
+            } else {
+              const personalCount = Number(
+                db
+                  .prepare(
+                    "SELECT COUNT(*) AS cnt FROM team_files WHERE scope = 'personal' AND owner_id = ? AND deleted_at IS NULL"
+                  )
+                  .get(user.id)?.cnt || 0
+              );
+              if (personalCount >= quotas.maxPersonalFiles) {
+                return sendJson(res, 403, {
+                  error: "quota_exceeded",
+                  message: `Personal file quota (${quotas.maxPersonalFiles}) reached.`,
+                });
+              }
+            }
+
+            const now = new Date().toISOString();
+            const userJson = JSON.stringify(user);
+            withTransaction(db, () => {
+              db.prepare(
+                `UPDATE team_files
+                 SET deleted_at = NULL, deleted_by = NULL, deleted_by_name = NULL, updated_by_json = ?, updated_at = ?
+                 WHERE id = ?`
+              ).run(userJson, now, id);
+              if (row.folder) {
+                ensureFolderHierarchy(scope, row.owner_id, row.team_id, row.folder, user.id, now);
+              }
+            });
+
+            const restored = rowToFile(db.prepare("SELECT * FROM team_files WHERE id = ?").get(id), true);
+            broadcastFileEvent("file.created", scope, row.owner_id, row.team_id, restored, user, "Restored from Trash");
+            return sendJson(res, 200, { file: restored });
+          }
+
+          if (!action && method === "DELETE") {
+            const access = loadAccessibleFile(scope, id, user.id, { onlyDeleted: true });
+            if (!access.ok) return sendJson(res, access.status, { error: access.error });
+            const row = access.row;
+            if (scope === "shared" && !hasTeamWriteAccess(access.membership)) {
+              return sendJson(res, 403, {
+                error: "viewer_read_only",
+                message: "Viewers have read-only access to team workspaces.",
+              });
+            }
+            withTransaction(db, () => {
+              db.prepare("DELETE FROM file_versions WHERE file_id = ?").run(id);
+              db.prepare("DELETE FROM team_files WHERE id = ?").run(id);
+            });
+            return sendJson(res, 200, {
+              ok: true,
+              id,
+              scope,
+              teamId: row.team_id || null,
+              permanent: true,
+            });
+          }
+        }
+
+        // ---- Shared Team Tool Cribs ----
+
+        if (pathname === "/api/team/cribs" && method === "GET") {
+          const teamId = (url.searchParams.get("teamId") || "").trim();
+          if (!teamId) {
+            return sendJson(res, 400, { error: "team_id_required", message: "teamId is required." });
+          }
+          if (!isTeamMember(teamId, user.id)) {
+            return sendJson(res, 403, { error: "forbidden" });
+          }
+          const row = db.prepare("SELECT * FROM team_cribs WHERE team_id = ?").get(teamId);
+          let crib = null;
+          if (row) {
+            try {
+              crib = JSON.parse(row.payload_json);
+            } catch {
+              crib = null;
+            }
+          }
+          return sendJson(res, 200, {
+            teamId,
+            crib,
+            payload: crib,
+            updatedBy: row?.updated_by || null,
+            updatedByName: row?.updated_by_name || null,
+            updatedAt: row?.updated_at || null,
+          });
+        }
+
+        if (pathname === "/api/team/cribs" && method === "PUT") {
+          const body = await readJsonBody(req, maxJsonBodyBytes);
+          const teamId = String(body.teamId || url.searchParams.get("teamId") || "").trim();
+          if (!teamId) {
+            return sendJson(res, 400, { error: "team_id_required", message: "teamId is required." });
+          }
+          const membership = isTeamMember(teamId, user.id);
+          if (!membership) {
+            return sendJson(res, 403, { error: "forbidden" });
+          }
+          if (!hasTeamWriteAccess(membership)) {
+            return sendJson(res, 403, {
+              error: "viewer_read_only",
+              message: "Viewers have read-only access to team tool cribs.",
+            });
+          }
+          const cribPayload = body.crib !== undefined ? body.crib : body.payload;
+          if (cribPayload === undefined) {
+            return sendJson(res, 400, { error: "invalid_crib", message: "crib payload is required." });
+          }
+          const payloadJson = JSON.stringify(cribPayload);
+          if (Buffer.byteLength(payloadJson, "utf8") > quotas.maxFileBytes) {
+            return sendJson(res, 413, {
+              error: "crib_too_large",
+              message: `Tool crib exceeds maximum size of ${quotas.maxFileBytes} bytes.`,
+            });
+          }
+          const now = new Date().toISOString();
+          db.prepare(
+            `
+            INSERT INTO team_cribs (team_id, payload_json, updated_by, updated_by_name, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(team_id) DO UPDATE SET
+              payload_json = excluded.payload_json,
+              updated_by = excluded.updated_by,
+              updated_by_name = excluded.updated_by_name,
+              updated_at = excluded.updated_at
+          `
+          ).run(teamId, payloadJson, user.id, user.name, now);
+
+          broadcastScoped("shared", null, teamId, {
+            type: "crib.updated",
+            teamId,
+            crib: cribPayload,
+            payload: cribPayload,
+            updatedBy: user.id,
+            updatedByName: user.name,
+            updatedAt: now,
+            by: user,
+          });
+
+          return sendJson(res, 200, {
+            teamId,
+            crib: cribPayload,
+            payload: cribPayload,
+            updatedBy: user.id,
+            updatedByName: user.name,
+            updatedAt: now,
+          });
+        }
+
         // ---- Files & Version History ----
 
         if (pathname === "/api/team/files" && method === "GET") {
@@ -1417,15 +2588,21 @@ export function createTeamServer(options = {}) {
               return sendJson(res, 403, { error: "forbidden" });
             }
             sharedRows = db
-              .prepare("SELECT * FROM team_files WHERE scope = 'shared' AND team_id = ? ORDER BY updated_at DESC")
+              .prepare(
+                "SELECT * FROM team_files WHERE scope = 'shared' AND team_id = ? AND deleted_at IS NULL ORDER BY updated_at DESC"
+              )
               .all(teamId);
           }
           const personalRows = db
-            .prepare("SELECT * FROM team_files WHERE scope = 'personal' AND owner_id = ? ORDER BY updated_at DESC")
+            .prepare(
+              "SELECT * FROM team_files WHERE scope = 'personal' AND owner_id = ? AND deleted_at IS NULL ORDER BY updated_at DESC"
+            )
             .all(user.id);
+          const folders = listMergedFolders(user.id, teamId, personalRows, sharedRows);
           return sendJson(res, 200, {
             personal: personalRows.map((r) => rowToFile(r, false)),
             shared: sharedRows.map((r) => rowToFile(r, false)),
+            folders,
             teamId,
           });
         }
@@ -1445,12 +2622,21 @@ export function createTeamServer(options = {}) {
                 message: "teamId is required for shared files.",
               });
             }
-            if (!isTeamMember(teamId, user.id)) {
+            const membership = isTeamMember(teamId, user.id);
+            if (!membership) {
               return sendJson(res, 403, { error: "forbidden" });
+            }
+            if (!hasTeamWriteAccess(membership)) {
+              return sendJson(res, 403, {
+                error: "viewer_read_only",
+                message: "Viewers have read-only access to team workspaces.",
+              });
             }
             const sharedCount = Number(
               db
-                .prepare("SELECT COUNT(*) AS cnt FROM team_files WHERE scope = 'shared' AND team_id = ?")
+                .prepare(
+                  "SELECT COUNT(*) AS cnt FROM team_files WHERE scope = 'shared' AND team_id = ? AND deleted_at IS NULL"
+                )
                 .get(teamId)?.cnt || 0
             );
             if (sharedCount >= quotas.maxSharedFilesPerTeam) {
@@ -1462,7 +2648,9 @@ export function createTeamServer(options = {}) {
           } else {
             const personalCount = Number(
               db
-                .prepare("SELECT COUNT(*) AS cnt FROM team_files WHERE scope = 'personal' AND owner_id = ?")
+                .prepare(
+                  "SELECT COUNT(*) AS cnt FROM team_files WHERE scope = 'personal' AND owner_id = ? AND deleted_at IS NULL"
+                )
                 .get(user.id)?.cnt || 0
             );
             if (personalCount >= quotas.maxPersonalFiles) {
@@ -1516,11 +2704,14 @@ export function createTeamServer(options = {}) {
               now,
               now
             );
+            if (folder) {
+              ensureFolderHierarchy(scope, ownerId, teamId, folder, user.id, now);
+            }
             recordFileVersion(id, 1, name, folder, source, note, userJson, now);
           });
 
           const created = rowToFile(db.prepare("SELECT * FROM team_files WHERE id = ?").get(id), true);
-          broadcastFileEvent("file.created", scope, ownerId, teamId, created, user);
+          broadcastFileEvent("file.created", scope, ownerId, teamId, created, user, note);
           return sendJson(res, 201, { file: created });
         }
 
@@ -1598,6 +2789,17 @@ export function createTeamServer(options = {}) {
           }
 
           if (verStr && verAction === "restore" && method === "POST") {
+            if (scope === "shared" && !hasTeamWriteAccess(access.membership)) {
+              return sendJson(res, 403, {
+                error: "viewer_read_only",
+                message: "Viewers have read-only access to team workspaces.",
+              });
+            }
+            const body = await readJsonBody(req, 65536);
+            const lockCheck = checkEditLock(row, user, access.membership, body.forceUnlock === true);
+            if (!lockCheck.ok) {
+              return sendJson(res, lockCheck.status, lockCheck.body);
+            }
             const verNum = Number(verStr);
             if (!Number.isInteger(verNum) || verNum < 1) {
               return sendJson(res, 400, { error: "invalid_version" });
@@ -1622,25 +2824,42 @@ export function createTeamServer(options = {}) {
             const restoreNote = `Restored from v${verNum}`;
 
             withTransaction(db, () => {
-              db.prepare(
+              if (lockCheck.clearedLock) {
+                db.prepare(
+                  `
+                  UPDATE team_files
+                  SET name = ?, folder = ?, source = ?, version = ?, updated_by_json = ?, updated_at = ?,
+                      locked_by = NULL, locked_by_name = NULL, locked_at = NULL
+                  WHERE id = ?
                 `
-                UPDATE team_files
-                SET name = ?, folder = ?, source = ?, version = ?, updated_by_json = ?, updated_at = ?
-                WHERE id = ?
-              `
-              ).run(snap.name, snap.folder || "", snap.source, nextVersion, userJson, now, id);
+                ).run(snap.name, snap.folder || "", snap.source, nextVersion, userJson, now, id);
+              } else {
+                db.prepare(
+                  `
+                  UPDATE team_files
+                  SET name = ?, folder = ?, source = ?, version = ?, updated_by_json = ?, updated_at = ?
+                  WHERE id = ?
+                `
+                ).run(snap.name, snap.folder || "", snap.source, nextVersion, userJson, now, id);
+              }
+              if (snap.folder) {
+                ensureFolderHierarchy(scope, row.owner_id, row.team_id, snap.folder, user.id, now);
+              }
               recordFileVersion(id, nextVersion, snap.name, snap.folder || "", snap.source, restoreNote, userJson, now);
             });
 
             const restored = rowToFile(db.prepare("SELECT * FROM team_files WHERE id = ?").get(id), true);
-            broadcastFileEvent("file.updated", scope, row.owner_id, row.team_id, restored, user);
+            if (lockCheck.clearedLock) {
+              broadcastFileLock(row.team_id, id, null, null, null, user);
+            }
+            broadcastFileEvent("file.updated", scope, row.owner_id, row.team_id, restored, user, restoreNote);
             return sendJson(res, 200, { file: restored });
           }
         }
 
-        // File CRUD + Move / Copy:
-        // /api/team/files/:scope/:id(/move|/copy)?
-        const m = pathname.match(/^\/api\/team\/files\/(personal|shared)\/([^/]+?)(?:\/(move|copy))?$/);
+        // File CRUD + Move / Copy / Lock / Unlock:
+        // /api/team/files/:scope/:id(/move|/copy|/lock|/unlock)?
+        const m = pathname.match(/^\/api\/team\/files\/(personal|shared)\/([^/]+?)(?:\/(move|copy|lock|unlock))?$/);
         if (m) {
           const scope = m[1];
           const id = safeDecodeURIComponent(m[2]);
@@ -1656,7 +2875,17 @@ export function createTeamServer(options = {}) {
             const access = loadAccessibleFile(scope, id, user.id);
             if (!access.ok) return sendJson(res, access.status, { error: access.error });
             const row = access.row;
+            if (scope === "shared" && !hasTeamWriteAccess(access.membership)) {
+              return sendJson(res, 403, {
+                error: "viewer_read_only",
+                message: "Viewers have read-only access to team workspaces.",
+              });
+            }
             const body = await readJsonBody(req, maxJsonBodyBytes);
+            const lockCheck = checkEditLock(row, user, access.membership, body.forceUnlock === true);
+            if (!lockCheck.ok) {
+              return sendJson(res, lockCheck.status, lockCheck.body);
+            }
             const expectedVersion = body.expectedVersion != null ? Number(body.expectedVersion) : null;
             const force = body.force === true;
             if (expectedVersion !== null && !force && Number(row.version) !== expectedVersion) {
@@ -1685,18 +2914,35 @@ export function createTeamServer(options = {}) {
             const userJson = JSON.stringify(user);
 
             withTransaction(db, () => {
-              db.prepare(
+              if (lockCheck.clearedLock) {
+                db.prepare(
+                  `
+                  UPDATE team_files
+                  SET name = ?, folder = ?, source = ?, flavor = ?, material = ?, version = ?, updated_by_json = ?, updated_at = ?,
+                      locked_by = NULL, locked_by_name = NULL, locked_at = NULL
+                  WHERE id = ?
                 `
-                UPDATE team_files
-                SET name = ?, folder = ?, source = ?, flavor = ?, material = ?, version = ?, updated_by_json = ?, updated_at = ?
-                WHERE id = ?
-              `
-              ).run(name, folder, source, flavor, material, nextVersion, userJson, now, id);
+                ).run(name, folder, source, flavor, material, nextVersion, userJson, now, id);
+              } else {
+                db.prepare(
+                  `
+                  UPDATE team_files
+                  SET name = ?, folder = ?, source = ?, flavor = ?, material = ?, version = ?, updated_by_json = ?, updated_at = ?
+                  WHERE id = ?
+                `
+                ).run(name, folder, source, flavor, material, nextVersion, userJson, now, id);
+              }
+              if (folder) {
+                ensureFolderHierarchy(scope, row.owner_id, row.team_id, folder, user.id, now);
+              }
               recordFileVersion(id, nextVersion, name, folder, source, note, userJson, now);
             });
 
             const updated = rowToFile(db.prepare("SELECT * FROM team_files WHERE id = ?").get(id), true);
-            broadcastFileEvent("file.updated", scope, row.owner_id, row.team_id, updated, user);
+            if (lockCheck.clearedLock) {
+              broadcastFileLock(row.team_id, id, null, null, null, user);
+            }
+            broadcastFileEvent("file.updated", scope, row.owner_id, row.team_id, updated, user, note);
             return sendJson(res, 200, { file: updated });
           }
 
@@ -1704,25 +2950,157 @@ export function createTeamServer(options = {}) {
             const access = loadAccessibleFile(scope, id, user.id);
             if (!access.ok) return sendJson(res, access.status, { error: access.error });
             const row = access.row;
-            withTransaction(db, () => {
-              db.prepare("DELETE FROM file_versions WHERE file_id = ?").run(id);
-              db.prepare("DELETE FROM team_files WHERE id = ?").run(id);
-            });
+            if (scope === "shared" && !hasTeamWriteAccess(access.membership)) {
+              return sendJson(res, 403, {
+                error: "viewer_read_only",
+                message: "Viewers have read-only access to team workspaces.",
+              });
+            }
+            const forceUnlock =
+              url.searchParams.get("forceUnlock") === "1" || url.searchParams.get("forceUnlock") === "true";
+            const lockCheck = checkEditLock(row, user, access.membership, forceUnlock);
+            if (!lockCheck.ok) {
+              return sendJson(res, lockCheck.status, lockCheck.body);
+            }
+            const permanent =
+              url.searchParams.get("permanent") === "1" || url.searchParams.get("permanent") === "true";
+            const now = new Date().toISOString();
+            if (permanent) {
+              withTransaction(db, () => {
+                db.prepare("DELETE FROM file_versions WHERE file_id = ?").run(id);
+                db.prepare("DELETE FROM team_files WHERE id = ?").run(id);
+              });
+            } else {
+              db.prepare(
+                `UPDATE team_files
+                 SET deleted_at = ?, deleted_by = ?, deleted_by_name = ?,
+                     locked_by = NULL, locked_by_name = NULL, locked_at = NULL
+                 WHERE id = ?`
+              ).run(now, user.id, user.name, id);
+            }
             broadcastScoped(scope, row.owner_id, row.team_id, {
               type: "file.deleted",
               scope,
               teamId: scope === "shared" ? row.team_id || null : null,
               id,
+              trashed: !permanent,
               by: user,
             });
-            return sendJson(res, 200, { ok: true, id, scope, teamId: row.team_id || null });
+            if (scope === "shared" && row.team_id) {
+              clearFilePresence(row.team_id, id);
+            }
+            return sendJson(res, 200, {
+              ok: true,
+              id,
+              scope,
+              teamId: row.team_id || null,
+              trashed: !permanent,
+              deletedAt: permanent ? null : now,
+            });
+          }
+
+          if (action === "lock" && method === "POST") {
+            if (scope !== "shared") {
+              return sendJson(res, 400, {
+                error: "shared_scope_required",
+                message: "Edit locks are only supported on shared team files.",
+              });
+            }
+            const access = loadAccessibleFile(scope, id, user.id);
+            if (!access.ok) return sendJson(res, access.status, { error: access.error });
+            const row = access.row;
+            if (!hasTeamWriteAccess(access.membership)) {
+              return sendJson(res, 403, {
+                error: "viewer_read_only",
+                message: "Viewers cannot lock files for editing.",
+              });
+            }
+            const body = await readJsonBody(req, 65536);
+            if (row.locked_by && row.locked_by !== user.id) {
+              if (!(body.force === true && hasTeamAdminAccess(access.membership))) {
+                return sendJson(res, 423, {
+                  error: "file_locked",
+                  message: `File is already locked by ${row.locked_by_name || "another user"}.`,
+                  lockedBy: row.locked_by,
+                  lockedByName: row.locked_by_name || null,
+                  lockedAt: row.locked_at || null,
+                });
+              }
+            }
+            const now = new Date().toISOString();
+            db.prepare("UPDATE team_files SET locked_by = ?, locked_by_name = ?, locked_at = ? WHERE id = ?").run(
+              user.id,
+              user.name,
+              now,
+              id
+            );
+            const updated = rowToFile(db.prepare("SELECT * FROM team_files WHERE id = ?").get(id), false);
+            broadcastFileLock(row.team_id, id, user.id, user.name, now, user);
+            return sendJson(res, 200, {
+              ok: true,
+              file: updated,
+              lock: {
+                userId: user.id,
+                lockedBy: user.id,
+                name: user.name,
+                lockedByName: user.name,
+                lockedAt: now,
+              },
+            });
+          }
+
+          if (action === "unlock" && method === "POST") {
+            if (scope !== "shared") {
+              return sendJson(res, 400, {
+                error: "shared_scope_required",
+                message: "Edit locks are only supported on shared team files.",
+              });
+            }
+            const access = loadAccessibleFile(scope, id, user.id);
+            if (!access.ok) return sendJson(res, access.status, { error: access.error });
+            const row = access.row;
+            if (!hasTeamWriteAccess(access.membership)) {
+              return sendJson(res, 403, {
+                error: "viewer_read_only",
+                message: "Viewers cannot unlock files.",
+              });
+            }
+            const body = await readJsonBody(req, 65536);
+            if (row.locked_by && row.locked_by !== user.id) {
+              if (!(body.force === true && hasTeamAdminAccess(access.membership))) {
+                return sendJson(res, 403, {
+                  error: "lock_owner_required",
+                  message: "Only the lock holder or a team owner/admin can unlock this file.",
+                });
+              }
+            }
+            db.prepare("UPDATE team_files SET locked_by = NULL, locked_by_name = NULL, locked_at = NULL WHERE id = ?").run(
+              id
+            );
+            const updated = rowToFile(db.prepare("SELECT * FROM team_files WHERE id = ?").get(id), false);
+            broadcastFileLock(row.team_id, id, null, null, null, user);
+            return sendJson(res, 200, {
+              ok: true,
+              file: updated,
+              lock: null,
+            });
           }
 
           if (action === "move" && method === "POST") {
             const access = loadAccessibleFile(scope, id, user.id);
             if (!access.ok) return sendJson(res, access.status, { error: access.error });
             const row = access.row;
+            if (scope === "shared" && !hasTeamWriteAccess(access.membership)) {
+              return sendJson(res, 403, {
+                error: "viewer_read_only",
+                message: "Viewers have read-only access to team workspaces.",
+              });
+            }
             const body = await readJsonBody(req, 65536);
+            const lockCheck = checkEditLock(row, user, access.membership, body.forceUnlock === true);
+            if (!lockCheck.ok) {
+              return sendJson(res, lockCheck.status, lockCheck.body);
+            }
             const targetScope = String(body.targetScope || scope);
             if (!VALID_SCOPES.has(targetScope)) {
               return sendJson(res, 400, { error: "invalid_target_scope" });
@@ -1740,13 +3118,22 @@ export function createTeamServer(options = {}) {
                   message: "targetTeamId is required when moving to shared scope.",
                 });
               }
-              if (!isTeamMember(targetTeamId, user.id)) {
+              const targetMembership = isTeamMember(targetTeamId, user.id);
+              if (!targetMembership) {
                 return sendJson(res, 403, { error: "forbidden" });
+              }
+              if (!hasTeamWriteAccess(targetMembership)) {
+                return sendJson(res, 403, {
+                  error: "viewer_read_only",
+                  message: "Viewers have read-only access to team workspaces.",
+                });
               }
               if (scope !== "shared" || row.team_id !== targetTeamId) {
                 const sharedCount = Number(
                   db
-                    .prepare("SELECT COUNT(*) AS cnt FROM team_files WHERE scope = 'shared' AND team_id = ?")
+                    .prepare(
+                      "SELECT COUNT(*) AS cnt FROM team_files WHERE scope = 'shared' AND team_id = ? AND deleted_at IS NULL"
+                    )
                     .get(targetTeamId)?.cnt || 0
                 );
                 if (sharedCount >= quotas.maxSharedFilesPerTeam) {
@@ -1759,7 +3146,9 @@ export function createTeamServer(options = {}) {
             } else if (scope !== "personal") {
               const personalCount = Number(
                 db
-                  .prepare("SELECT COUNT(*) AS cnt FROM team_files WHERE scope = 'personal' AND owner_id = ?")
+                  .prepare(
+                    "SELECT COUNT(*) AS cnt FROM team_files WHERE scope = 'personal' AND owner_id = ? AND deleted_at IS NULL"
+                  )
                   .get(user.id)?.cnt || 0
               );
               if (personalCount >= quotas.maxPersonalFiles) {
@@ -1783,6 +3172,7 @@ export function createTeamServer(options = {}) {
             const nextVersion = Number(row.version) + 1;
             const now = new Date().toISOString();
             const userJson = JSON.stringify(user);
+            const scopeOrTeamChanged = scope !== targetScope || (row.team_id || null) !== targetTeamId;
             const moveNote =
               scope !== targetScope
                 ? `Moved from ${scope} to ${targetScope}`
@@ -1791,18 +3181,31 @@ export function createTeamServer(options = {}) {
                   : "Moved";
 
             withTransaction(db, () => {
-              db.prepare(
+              if (scopeOrTeamChanged || lockCheck.clearedLock) {
+                db.prepare(
+                  `
+                  UPDATE team_files
+                  SET scope = ?, owner_id = ?, team_id = ?, folder = ?, name = ?, version = ?, updated_by_json = ?, updated_at = ?,
+                      locked_by = NULL, locked_by_name = NULL, locked_at = NULL
+                  WHERE id = ?
                 `
-                UPDATE team_files
-                SET scope = ?, owner_id = ?, team_id = ?, folder = ?, name = ?, version = ?, updated_by_json = ?, updated_at = ?
-                WHERE id = ?
-              `
-              ).run(targetScope, newOwnerId, targetTeamId, targetFolder, targetName, nextVersion, userJson, now, id);
+                ).run(targetScope, newOwnerId, targetTeamId, targetFolder, targetName, nextVersion, userJson, now, id);
+              } else {
+                db.prepare(
+                  `
+                  UPDATE team_files
+                  SET scope = ?, owner_id = ?, team_id = ?, folder = ?, name = ?, version = ?, updated_by_json = ?, updated_at = ?
+                  WHERE id = ?
+                `
+                ).run(targetScope, newOwnerId, targetTeamId, targetFolder, targetName, nextVersion, userJson, now, id);
+              }
+              if (targetFolder) {
+                ensureFolderHierarchy(targetScope, newOwnerId, targetTeamId, targetFolder, user.id, now);
+              }
               recordFileVersion(id, nextVersion, targetName, targetFolder, row.source, moveNote, userJson, now);
             });
 
             const moved = rowToFile(db.prepare("SELECT * FROM team_files WHERE id = ?").get(id), true);
-            const scopeOrTeamChanged = scope !== targetScope || (row.team_id || null) !== targetTeamId;
             if (scopeOrTeamChanged) {
               broadcastScoped(scope, row.owner_id, row.team_id, {
                 type: "file.deleted",
@@ -1811,9 +3214,15 @@ export function createTeamServer(options = {}) {
                 id,
                 by: user,
               });
-              broadcastFileEvent("file.created", targetScope, newOwnerId, targetTeamId, moved, user);
+              if (scope === "shared" && row.team_id) {
+                clearFilePresence(row.team_id, id);
+              }
+              broadcastFileEvent("file.created", targetScope, newOwnerId, targetTeamId, moved, user, moveNote);
             } else {
-              broadcastFileEvent("file.updated", targetScope, newOwnerId, targetTeamId, moved, user);
+              if (lockCheck.clearedLock) {
+                broadcastFileLock(row.team_id, id, null, null, null, user);
+              }
+              broadcastFileEvent("file.updated", targetScope, newOwnerId, targetTeamId, moved, user, moveNote);
             }
             return sendJson(res, 200, { file: moved });
           }
@@ -1840,12 +3249,21 @@ export function createTeamServer(options = {}) {
                   message: "targetTeamId is required when copying to shared scope.",
                 });
               }
-              if (!isTeamMember(targetTeamId, user.id)) {
+              const targetMembership = isTeamMember(targetTeamId, user.id);
+              if (!targetMembership) {
                 return sendJson(res, 403, { error: "forbidden" });
+              }
+              if (!hasTeamWriteAccess(targetMembership)) {
+                return sendJson(res, 403, {
+                  error: "viewer_read_only",
+                  message: "Viewers have read-only access to team workspaces.",
+                });
               }
               const sharedCount = Number(
                 db
-                  .prepare("SELECT COUNT(*) AS cnt FROM team_files WHERE scope = 'shared' AND team_id = ?")
+                  .prepare(
+                    "SELECT COUNT(*) AS cnt FROM team_files WHERE scope = 'shared' AND team_id = ? AND deleted_at IS NULL"
+                  )
                   .get(targetTeamId)?.cnt || 0
               );
               if (sharedCount >= quotas.maxSharedFilesPerTeam) {
@@ -1857,7 +3275,9 @@ export function createTeamServer(options = {}) {
             } else {
               const personalCount = Number(
                 db
-                  .prepare("SELECT COUNT(*) AS cnt FROM team_files WHERE scope = 'personal' AND owner_id = ?")
+                  .prepare(
+                    "SELECT COUNT(*) AS cnt FROM team_files WHERE scope = 'personal' AND owner_id = ? AND deleted_at IS NULL"
+                  )
                   .get(user.id)?.cnt || 0
               );
               if (personalCount >= quotas.maxPersonalFiles) {
@@ -1870,15 +3290,21 @@ export function createTeamServer(options = {}) {
 
             let targetName = row.name;
             let targetFolder = row.folder || "";
+            const hasExplicitName = body.targetName !== undefined && String(body.targetName).trim() !== "";
             try {
-              if (body.targetName !== undefined) targetName = sanitizeFileName(body.targetName);
+              if (hasExplicitName) targetName = sanitizeFileName(body.targetName);
               if (body.targetFolder !== undefined) targetFolder = sanitizeFolder(body.targetFolder);
             } catch (e) {
               return sendJson(res, 400, { error: e.message });
             }
 
-            const newId = randomUUID();
             const newOwnerId = targetScope === "personal" ? user.id : null;
+            if (!hasExplicitName) {
+              const existingNames = getActiveFileNamesInFolder(targetScope, newOwnerId, targetTeamId, targetFolder);
+              targetName = buildCollisionSafeCopyName(targetName, existingNames);
+            }
+
+            const newId = randomUUID();
             const now = new Date().toISOString();
             const userJson = JSON.stringify(user);
             const copyNote = `Copied from ${row.name}`;
@@ -1904,11 +3330,14 @@ export function createTeamServer(options = {}) {
                 now,
                 now
               );
+              if (targetFolder) {
+                ensureFolderHierarchy(targetScope, newOwnerId, targetTeamId, targetFolder, user.id, now);
+              }
               recordFileVersion(newId, 1, targetName, targetFolder, row.source, copyNote, userJson, now);
             });
 
             const copied = rowToFile(db.prepare("SELECT * FROM team_files WHERE id = ?").get(newId), true);
-            broadcastFileEvent("file.created", targetScope, newOwnerId, targetTeamId, copied, user);
+            broadcastFileEvent("file.created", targetScope, newOwnerId, targetTeamId, copied, user, copyNote);
             return sendJson(res, 201, { file: copied });
           }
         }
@@ -1953,9 +3382,10 @@ export function createTeamServer(options = {}) {
         req,
         socket,
         head,
-        { user, activeTeamId: initialTeamId, openFileId: null },
+        { user, activeTeamId: initialTeamId, openFileId: null, editing: false, editingLine: null },
         {
           onMessage: (client, text) => {
+            client.markAlive();
             let msg;
             try {
               msg = JSON.parse(text);
@@ -1976,6 +3406,8 @@ export function createTeamServer(options = {}) {
               if (!nextTeamId) {
                 client.attachment.activeTeamId = null;
                 client.attachment.openFileId = null;
+                client.attachment.editing = false;
+                client.attachment.editingLine = null;
                 if (prevTeamId) broadcastPresence(prevTeamId);
                 client.send(buildPresencePayload(null));
                 return;
@@ -1989,6 +3421,8 @@ export function createTeamServer(options = {}) {
 
               if (prevTeamId && prevTeamId !== nextTeamId) {
                 client.attachment.openFileId = null;
+                client.attachment.editing = false;
+                client.attachment.editingLine = null;
                 client.attachment.activeTeamId = nextTeamId;
                 broadcastPresence(prevTeamId);
               } else {
@@ -1998,7 +3432,7 @@ export function createTeamServer(options = {}) {
               return;
             }
 
-            if (msg.type === "presence.open") {
+            if (msg.type === "presence.open" || msg.type === "presence.editing") {
               const activeTeamId = client.attachment.activeTeamId;
               if (!activeTeamId || !isTeamMember(activeTeamId, client.attachment.user.id)) {
                 return;
@@ -2007,9 +3441,19 @@ export function createTeamServer(options = {}) {
               if (msgTeamId !== activeTeamId) {
                 return;
               }
-              client.attachment.openFileId =
-                msg.scope === "shared" && typeof msg.fileId === "string" && msg.fileId.length > 0
+              const isShared = msg.scope === undefined || msg.scope === "shared";
+              const nextFileId =
+                isShared && typeof msg.fileId === "string" && msg.fileId.length > 0
                   ? msg.fileId
+                  : msg.type === "presence.editing" && msg.fileId === undefined
+                    ? client.attachment.openFileId
+                    : null;
+              client.attachment.openFileId = nextFileId;
+              client.attachment.editing = Boolean(nextFileId && msg.editing);
+              const lineNum = Number(msg.line);
+              client.attachment.editingLine =
+                nextFileId && msg.line != null && Number.isFinite(lineNum) && lineNum >= 1
+                  ? Math.floor(lineNum)
                   : null;
               broadcastPresence(activeTeamId);
             }
@@ -2039,6 +3483,7 @@ export function createTeamServer(options = {}) {
     quotas,
     close: () =>
       new Promise((resolve) => {
+        clearInterval(wsHeartbeatTimer);
         for (const ws of Array.from(sockets)) ws.close(1001, "Server shutting down");
         server.close(() => {
           try {
