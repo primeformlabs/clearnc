@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.24.5" />
+  <link rel="stylesheet" href="./landing.css?v=0.24.6" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.24.5</span>
+        <span class="brand-tag">v0.24.6</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.24.5
+            Release Notes &middot; ClearNC v0.24.6
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -125,8 +125,38 @@
           </article>
           -->
 
-          <!-- ===== v0.24.5 (LATEST): Live WebSocket Cloud Sync, Hierarchical Folder Tree, Personal <-> Shared Drag-and-Drop, Trash, Visual Diff, Edit Locks & 4-Tier RBAC ===== -->
-          <article id="v0.24.5" class="release-entry latest" data-categories="language sim gcode">
+          <!-- ===== v0.24.6 (LATEST): Side-Flip Datum Double-Subtraction Fix & 10x Faster Studio/Cloud Release Deploys ===== -->
+          <article id="v0.24.6" class="release-entry latest" data-categories="gcode sim language">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.24.6" target="_blank" rel="noopener noreferrer">v0.24.6</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 12, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-gcode">G-Code &amp; Datums</span>
+                <span class="release-tag tag-sim">Studio &amp; PWA</span>
+                <span class="release-tag tag-language">Release Speed</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Multi-Setup Datum Accuracy &amp; Instant Zero-Stale-Cache Deploys</span>
+                  <h2>Fix Side-Flip Datum Double-Subtraction &amp; 10&times; Faster Studio / Cloud Release Deploys</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge fixed">Fixed</span><span><strong>Side-Flip Datum Double-Subtraction After <code>profile_outside</code> + <code>face_mill</code> (Issue #61):</strong> Fixes <code>datum_frame</code> carryover tracking when a setup machines an outer contour with <code>profile_outside</code> and a subsequent flipped setup faces the same finished face with <code>face_mill</code>. Instead of subtracting the face-mill depth a second time from the already-trimmed contour bound, ClearNC now tracks raw stock face bounds independently and clamps symmetrically on both positive and negative face normals&mdash;preventing datum-shift gouges and preserving full carryover across consecutive face mills.</span></li>
+                <li><span class="change-badge improved">Improved</span><span><strong>10&times; Faster Parallel Studio &amp; Release Deploys:</strong> Decouples GitHub Pages Studio deployment in <code>release.yml</code> so live Studio publishes in ~1.5&ndash;2 min right after fresh WASM + verification pass (without waiting on desktop CLI binaries or Android APK), accelerates CI &amp; release test builds with optimized test profiles + isolated Rust/Android caches (~3.5&ndash;4.5 min full release vs 21&ndash;24 min), and adds optional post-deploy webhook notifications for private/cloud instances.</span></li>
+                <li><span class="change-badge improved">Improved</span><span><strong>Zero-Stale-Cache Service Worker &amp; Cloudflare Headers:</strong> Hardens <code>web/sw.js</code>, <code>web/clearnc-pwa.js</code>, <code>web/_headers</code>, and <code>deploy/node-team</code> with <code>private, no-cache, must-revalidate</code> on HTML and <code>sw.js</code>, <code>updateViaCache: 'none'</code>, immediate <code>skipWaiting()</code> activation, safe redirect handling on root navigations, and a non-blocking Reload toast so returning users receive new Studio builds on the very next reload instead of waiting up to 4 hours.</span></li>
+                <li><span class="change-badge verified">Verified</span><span>Full verification pass across Rust unit &amp; multi-setup datum regression suites (including 5 new Issue #61 regression tests, Issue #57, Issue #55, G54 corner datum, 6-sided carryover, and golden controller checks), 30/30 cloud backend tests (Node + Cloudflare), and <code>v0.24.6</code> WASM Studio verification (55/55 machines, 19/19 examples, 30/30 JS files, 17/17 Team Client, 9/9 Mobile/PWA).</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html">Open ClearNC Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.24.5: Live WebSocket Cloud Sync, Hierarchical Folder Tree, Personal <-> Shared Drag-and-Drop, Trash, Visual Diff, Edit Locks & 4-Tier RBAC ===== -->
+          <article id="v0.24.5" class="release-entry" data-categories="language sim gcode">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.24.5" target="_blank" rel="noopener noreferrer">v0.24.5</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 12, 2026</span>
@@ -139,7 +169,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; Real-Time Team Cloud Collaboration &amp; Workspace Organization</span>
+                  <span class="release-kicker">Real-Time Team Cloud Collaboration &amp; Workspace Organization</span>
                   <h2>Live WebSocket Cloud Sync, Hierarchical Folder Tree, Personal &harr; Shared Drag-and-Drop, Trash, Visual Diff, Edit Locks &amp; 4-Tier RBAC</h2>
                 </div>
               </div>
@@ -2269,7 +2299,7 @@
           <span class="brand">
             <span>ClearNC</span>
           </span>
-          <span>v0.24.5 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
+          <span>v0.24.6 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
         </div>
 
         <div class="footer-links">
@@ -2284,6 +2314,6 @@
     </div>
   </footer>
 
-  <script src="./landing.js?v=0.24.5"></script>
+  <script src="./landing.js?v=0.24.6"></script>
 </body>
 </html>
