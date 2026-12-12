@@ -190,6 +190,7 @@ pub struct StepDecl {
     pub order: Option<String>,
     pub stages: Option<Expr>,
     pub skip_stages: Option<Expr>,
+    pub already_done: Option<Expr>,
     pub body: Vec<Stmt>,
     pub span: SourceSpan,
 }

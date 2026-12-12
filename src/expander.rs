@@ -165,6 +165,7 @@ pub struct ExpandedStep {
     pub index: usize,
     pub title: String,
     pub order: Option<String>,
+    pub already_done: bool,
     pub ops: Vec<ExpandedOp>,
     pub span: SourceSpan,
 }
@@ -482,10 +483,17 @@ impl Expander {
                     .skip_stages
                     .as_ref()
                     .and_then(|e| self.eval_expr(e, &env).ok());
+                let step_already_done = st
+                    .already_done
+                    .as_ref()
+                    .and_then(|e| self.eval_expr(e, &env).ok())
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 steps.push(ExpandedStep {
                     index: st_idx + 1,
                     title: st.title.clone(),
                     order: st.order.clone(),
+                    already_done: step_already_done,
                     ops: ops
                         .into_iter()
                         .map(|mut op| {
@@ -507,6 +515,9 @@ impl Expander {
                                 } else {
                                     op.fields.insert("_step_skip_stages".into(), sk.clone());
                                 }
+                            }
+                            if step_already_done {
+                                op.fields.insert("_already_done".into(), EvalVal::Bool(true));
                             }
                             op
                         })

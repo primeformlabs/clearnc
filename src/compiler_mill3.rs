@@ -542,7 +542,36 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
             }
         }
 
+        let mut prev_step_already_done = false;
+        let mut any_active_step = false;
         for (step_idx_in_setup, step) in setup.steps.iter().enumerate() {
+            let step_already_done = step.already_done
+                || (!step.ops.is_empty()
+                    && step.ops.iter().all(|o| {
+                        o.fields
+                            .get("_already_done")
+                            .and_then(EvalVal::as_bool)
+                            .unwrap_or(false)
+                    }));
+            if !step_already_done {
+                any_active_step = true;
+            }
+            if step_already_done != prev_step_already_done {
+                flush_cross_op_profile_run(
+                    &mut cross_op_profile_run,
+                    &mut moves,
+                    &mut last_spindle_rpm,
+                );
+            }
+            if prev_step_already_done && !step_already_done {
+                // Force a fresh tool call, H-offset, spindle start, and coolant on the first
+                // active resumed step after any `already_done: true` skipped steps.
+                active_tool = None;
+                at_z_home = true;
+                last_spindle_rpm = None;
+                last_coolant = None;
+            }
+            let step_moves_start = moves.len();
             let mut skip_hole_ops_until: usize = 0;
             for (op_idx_in_step, op) in step.ops.iter().enumerate() {
                 if op_idx_in_step < skip_hole_ops_until {
@@ -7671,10 +7700,21 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                     }
                 }
             }
+            if step_already_done {
+                flush_cross_op_profile_run(&mut cross_op_profile_run, &mut moves, &mut last_spindle_rpm);
+                for mv in &mut moves[step_moves_start..] {
+                    if let Some(obj) = mv.meta.as_object_mut() {
+                        obj.insert("already_done".into(), json!(true));
+                    } else {
+                        mv.meta = json!({ "already_done": true });
+                    }
+                }
+            }
+            prev_step_already_done = step_already_done;
         }
         flush_cross_op_profile_run(&mut cross_op_profile_run, &mut moves, &mut last_spindle_rpm);
 
-        if !moves.is_empty() {
+        if !moves.is_empty() && any_active_step {
             let tail = Move {
                 setup_title: setup.title.clone(),
                 step_index: setup.steps.last().map(|s| s.index).unwrap_or(0),

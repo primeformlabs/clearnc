@@ -3885,6 +3885,20 @@ fn replay_and_verify_mill_setup(
         }
     }
 
+    if let Some(exp_sm) = expected_setup {
+        let precarve: Vec<Move> = exp_sm
+            .moves
+            .iter()
+            .filter(|m| m.meta["already_done"].as_bool() == Some(true))
+            .cloned()
+            .collect();
+        if !precarve.is_empty() {
+            let mut combined = precarve;
+            combined.append(&mut sim_moves);
+            sim_moves = combined;
+        }
+    }
+
     let replayed_sm = SetupMotion {
         index: setup_idx,
         title: expected_setup
@@ -4042,6 +4056,9 @@ fn expand_expected_mill_events(
     let mut cur_wo = setup.work_offset.clone();
 
     for (mv_idx, mv) in setup.moves.iter().enumerate() {
+        if mv.meta["already_done"].as_bool() == Some(true) {
+            continue;
+        }
         if skip_next_xy {
             skip_next_xy = false;
             continue;

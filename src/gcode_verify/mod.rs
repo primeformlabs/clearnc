@@ -475,7 +475,13 @@ pub(crate) fn is_cutting_seg_kind(kind: &str) -> bool {
 }
 
 pub(crate) fn count_plan_cutting_moves(setup: &crate::motion::SetupMotion) -> usize {
-    setup.moves.iter().filter(|m| is_cutting_move_kind(&m.kind)).count()
+    setup
+        .moves
+        .iter()
+        .filter(|m| {
+            m.meta["already_done"].as_bool() != Some(true) && is_cutting_move_kind(&m.kind)
+        })
+        .count()
 }
 
 #[derive(Debug, Clone, Default)]

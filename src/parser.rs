@@ -648,6 +648,7 @@ impl Parser {
                     let mut st_order = None;
                     let mut st_stages = None;
                     let mut st_skip_stages = None;
+                    let mut st_already_done = None;
                     if self.match_kind(TokenKind::LParen).is_some() {
                         while self.match_kind(TokenKind::RParen).is_none() {
                             let opt_tok = self.expect(TokenKind::Ident)?;
@@ -662,10 +663,13 @@ impl Parser {
                                 "skip_stages" => {
                                     st_skip_stages = Some(self.parse_expr()?);
                                 }
+                                "already_done" | "skip" => {
+                                    st_already_done = Some(self.parse_expr()?);
+                                }
                                 other => {
                                     return Err(ParseError {
                                         message: format!(
-                                            "Unknown step option '{other}'; expected 'order', 'stages', or 'skip_stages'"
+                                            "Unknown step option '{other}'; expected 'order', 'stages', 'skip_stages', 'already_done', or 'skip'"
                                         ),
                                         span: opt_tok.span,
                                     });
@@ -680,6 +684,7 @@ impl Parser {
                         order: st_order,
                         stages: st_stages,
                         skip_stages: st_skip_stages,
+                        already_done: st_already_done,
                         body,
                         span: sec.span,
                     });
@@ -711,6 +716,7 @@ impl Parser {
                                         order: None,
                                         stages: None,
                                         skip_stages: None,
+                                        already_done: None,
                                         body: vec![Stmt::WorkPlane {
                                             name: title,
                                             fields: wp_fields.clone(),
@@ -725,6 +731,7 @@ impl Parser {
                                 let mut st_order = None;
                                 let mut st_stages = None;
                                 let mut st_skip_stages = None;
+                                let mut st_already_done = None;
                                 if self.match_kind(TokenKind::LParen).is_some() {
                                     while self.match_kind(TokenKind::RParen).is_none() {
                                         let opt_tok = self.expect(TokenKind::Ident)?;
@@ -739,10 +746,13 @@ impl Parser {
                                             "skip_stages" => {
                                                 st_skip_stages = Some(self.parse_expr()?);
                                             }
+                                            "already_done" | "skip" => {
+                                                st_already_done = Some(self.parse_expr()?);
+                                            }
                                             other => {
                                                 return Err(ParseError {
                                                     message: format!(
-                                                        "Unknown step option '{other}'; expected 'order', 'stages', or 'skip_stages'"
+                                                        "Unknown step option '{other}'; expected 'order', 'stages', 'skip_stages', 'already_done', or 'skip'"
                                                     ),
                                                     span: opt_tok.span,
                                                 });
@@ -757,6 +767,7 @@ impl Parser {
                                     order: st_order,
                                     stages: st_stages,
                                     skip_stages: st_skip_stages,
+                                    already_done: st_already_done,
                                     body: vec![Stmt::WorkPlane {
                                         name: wp_name.clone(),
                                         fields: wp_fields.clone(),
@@ -776,6 +787,7 @@ impl Parser {
                                 order: None,
                                 stages: None,
                                 skip_stages: None,
+                                already_done: None,
                                 body: vec![Stmt::WorkPlane {
                                     name: title,
                                     fields: wp_fields,

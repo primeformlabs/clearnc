@@ -284,7 +284,7 @@ pub(crate) fn emit_mill_tool_referencing_summary(
     }
     let mut seen: Vec<String> = Vec::new();
     for mv in &setup.moves {
-        if mv.kind != "tool_change" {
+        if mv.kind != "tool_change" || mv.meta["already_done"].as_bool() == Some(true) {
             continue;
         }
         let Some(tn) = mv.tool_name.as_deref() else {
@@ -673,6 +673,9 @@ fn step_starts_with_tool_change(moves: &[Move], start_idx: usize) -> bool {
         return false;
     };
     for m in &moves[start_idx..] {
+        if m.meta["already_done"].as_bool() == Some(true) {
+            continue;
+        }
         if m.step_index != first.step_index || m.step_title != first.step_title {
             break;
         }
@@ -702,6 +705,9 @@ fn step_has_cutting_moves(moves: &[Move], start_idx: usize) -> bool {
         return false;
     };
     for m in &moves[start_idx..] {
+        if m.meta["already_done"].as_bool() == Some(true) {
+            continue;
+        }
         if m.step_index != first.step_index || m.step_title != first.step_title {
             break;
         }
@@ -1049,8 +1055,22 @@ pub fn post_mill3_with_options(
         let mut pending_g43_h: Option<usize> = None;
         let mut pending_flood_after_g43 = false;
         let mut skip_next_xy_rapid = false;
+        let mut emitted_skipped_steps: Vec<(usize, String)> = Vec::new();
 
         for (mv_idx, mv) in setup.moves.iter().enumerate() {
+            if mv.meta["already_done"].as_bool() == Some(true) {
+                let sk_key = (mv.step_index, mv.step_title.clone());
+                if !emitted_skipped_steps.contains(&sk_key) {
+                    emitted_skipped_steps.push(sk_key);
+                    let skip_msg = format!(
+                        "SKIPPED - ALREADY DONE: STEP {} - {}",
+                        mv.step_index,
+                        comment(&mv.step_title)
+                    );
+                    lines.push(fmt_ref_comment_line(is_siemens, &skip_msg));
+                }
+                continue;
+            }
             let mut entered_new_cutting_step = false;
             if mv.op_kind != "setup_end" && mv.kind != "work_offset_switch" {
                 let same = cur_step
@@ -1551,7 +1571,10 @@ pub fn post_mill3_with_options(
                     if prestage_next {
                         if let Some(next_pk) = setup.moves[mv_idx + 1..]
                             .iter()
-                            .find(|m| m.kind == "tool_change")
+                            .find(|m| {
+                                m.kind == "tool_change"
+                                    && m.meta["already_done"].as_bool() != Some(true)
+                            })
                             .and_then(|m| m.tool_name.as_deref())
                             .and_then(|n| slot_map.get(n).map(|s| s.tool_number))
                             .filter(|&npk| npk != pk)

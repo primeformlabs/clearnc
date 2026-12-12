@@ -805,6 +805,7 @@ impl SetupBuilder {
             order: order.map(str::to_string),
             stages: None,
             skip_stages: None,
+            already_done: None,
             body: sb.body,
             span: ZERO_SPAN,
         });

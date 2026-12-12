@@ -236,6 +236,11 @@ fn is_hard_barrier(op: &ExpandedOp) -> bool {
             | "part_off"
             | "sampled_5axis"
     ) || crate::inprocess_probe::has_inline_probe(op)
+        || op
+            .fields
+            .get("_already_done")
+            .and_then(EvalVal::as_bool)
+            .unwrap_or(false)
 }
 
 enum Chunk {
@@ -605,9 +610,17 @@ fn schedule_region(
 fn rebuild_steps(ops: &[FlatOp]) -> Vec<ExpandedStep> {
     let mut steps: Vec<ExpandedStep> = Vec::new();
     for fop in ops {
-        let same = steps
-            .last()
-            .is_some_and(|st| st.index == fop.op.step_index && st.title == fop.op.step_title);
+        let fop_done = fop
+            .op
+            .fields
+            .get("_already_done")
+            .and_then(EvalVal::as_bool)
+            .unwrap_or(false);
+        let same = steps.last().is_some_and(|st| {
+            st.index == fop.op.step_index
+                && st.title == fop.op.step_title
+                && st.already_done == fop_done
+        });
         if same {
             steps.last_mut().unwrap().ops.push(fop.op.clone());
         } else {
@@ -615,6 +628,7 @@ fn rebuild_steps(ops: &[FlatOp]) -> Vec<ExpandedStep> {
                 index: fop.op.step_index,
                 title: fop.op.step_title.clone(),
                 order: if fop.step_strict { Some("strict".into()) } else { None },
+                already_done: fop_done,
                 ops: vec![fop.op.clone()],
                 span: fop.op.span,
             });
@@ -1018,6 +1032,7 @@ mod tests {
                         index: 0,
                         title: "Step 0".to_string(),
                         order: None,
+                        already_done: false,
                         ops: vec![mk_op("drill", Some("d5"), 0, 0, Some(0.0))],
                         span: SourceSpan::default(),
                     },
@@ -1025,6 +1040,7 @@ mod tests {
                         index: 1,
                         title: "Step 1".to_string(),
                         order: None,
+                        already_done: false,
                         ops: vec![mk_op("dwell", None, 1, 1, None)],
                         span: SourceSpan::default(),
                     },
@@ -1032,6 +1048,7 @@ mod tests {
                         index: 2,
                         title: "Step 2".to_string(),
                         order: None,
+                        already_done: false,
                         ops: vec![mk_op("drill", Some("d5"), 2, 2, Some(20.0))],
                         span: SourceSpan::default(),
                     },
@@ -1112,6 +1129,7 @@ mod tests {
                         index: 0,
                         title: "Step 0".to_string(),
                         order: None,
+                        already_done: false,
                         ops: vec![mk_op("pocket", "em6", "pocket_a", None, 0, 0)],
                         span: SourceSpan::default(),
                     },
@@ -1119,6 +1137,7 @@ mod tests {
                         index: 1,
                         title: "Step 1".to_string(),
                         order: None,
+                        already_done: false,
                         ops: vec![mk_op("pocket", "em12", "outer_cav", None, 1, 1)],
                         span: SourceSpan::default(),
                     },
@@ -1126,6 +1145,7 @@ mod tests {
                         index: 2,
                         title: "Step 2".to_string(),
                         order: None,
+                        already_done: false,
                         ops: vec![mk_op("rest_pocket", "em6", "sub_corner", Some("em12"), 2, 2)],
                         span: SourceSpan::default(),
                     },
