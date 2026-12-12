@@ -8772,6 +8772,1190 @@ fn compute_op_depth_and_immersion(
     (cut_depth, eff_z_top, eff_z_bot, total_immersion)
 }
 
+// ============================================================================
+// Stepped-cavity cleared-stock surface model for CNC-M05 / CNC-M12 (Issue #56)
+// ============================================================================
+
+#[derive(Clone)]
+enum StockFootprint2D {
+    Rect { x_min: f64, x_max: f64, y_min: f64, y_max: f64 },
+    Circle { radius: f64 },
+    Polygon { poly: Vec<(f64, f64)>, bbox: (f64, f64, f64, f64) },
+    Unbounded,
+}
+
+impl StockFootprint2D {
+    fn from_stock(stock: &HashMap<String, EvalVal>, stock_dims: Option<(f64, f64, f64)>) -> Self {
+        if let Some((sx, sy, _)) = stock_dims {
+            if sx > 1e-4 && sy > 1e-4 {
+                return Self::Rect {
+                    x_min: -sx * 0.5,
+                    x_max: sx * 0.5,
+                    y_min: -sy * 0.5,
+                    y_max: sy * 0.5,
+                };
+            }
+        }
+        let form = stock.get("form").and_then(EvalVal::as_str).unwrap_or("");
+        match form {
+            "round_bar" | "cylinder" | "tube" => {
+                if let Some(d) = q_val(stock.get("dia"), &[Dimension::Length, Dimension::Diameter])
+                    .or_else(|| q_val(stock.get("od"), &[Dimension::Length, Dimension::Diameter]))
+                {
+                    if d > 1e-4 {
+                        return Self::Circle { radius: d * 0.5 };
+                    }
+                }
+            }
+            "polygon" => {
+                let raw_pts = stock.get("points").or_else(|| stock.get("vertices"));
+                let verts = parse_eval_vertices(raw_pts, stock.get("bulges"));
+                if verts.len() >= 3 {
+                    let mut pts = tessellate_loop(&verts, DEFAULT_ARC_SEGS);
+                    if polygon_signed_area(&pts) < 0.0 {
+                        pts.reverse();
+                    }
+                    if let Some(bbox) = polygon_bounds(&pts) {
+                        return Self::Polygon { poly: pts, bbox };
+                    }
+                }
+            }
+            _ => {}
+        }
+        Self::Unbounded
+    }
+
+    fn contains(&self, x: f64, y: f64) -> bool {
+        match self {
+            Self::Rect { x_min, x_max, y_min, y_max } => {
+                x >= x_min - 1e-6 && x <= x_max + 1e-6 && y >= y_min - 1e-6 && y <= y_max + 1e-6
+            }
+            Self::Circle { radius } => x * x + y * y <= (radius + 1e-6) * (radius + 1e-6),
+            Self::Polygon { poly, bbox } => {
+                x >= bbox.0 - 1e-6
+                    && x <= bbox.1 + 1e-6
+                    && y >= bbox.2 - 1e-6
+                    && y <= bbox.3 + 1e-6
+                    && (point_in_polygon(x, y, poly)
+                        || point_to_polygon_signed_dist(x, y, poly) <= 1e-5)
+            }
+            Self::Unbounded => true,
+        }
+    }
+
+    fn disk_intersects(&self, cx: f64, cy: f64, radius: f64) -> bool {
+        match self {
+            Self::Rect { x_min, x_max, y_min, y_max } => {
+                let qx = cx.clamp(*x_min, *x_max);
+                let qy = cy.clamp(*y_min, *y_max);
+                (cx - qx).hypot(cy - qy) <= radius + 1e-4
+            }
+            Self::Circle { radius: sr } => cx.hypot(cy) <= sr + radius + 1e-4,
+            Self::Polygon { poly, bbox } => {
+                if cx + radius < bbox.0 - 1e-4
+                    || cx - radius > bbox.1 + 1e-4
+                    || cy + radius < bbox.2 - 1e-4
+                    || cy - radius > bbox.3 + 1e-4
+                {
+                    return false;
+                }
+                point_to_polygon_signed_dist(cx, cy, poly) <= radius + 1e-4
+            }
+            Self::Unbounded => true,
+        }
+    }
+
+    fn stock_box_2d(&self) -> Option<crate::adaptive_mill::StockBox2D> {
+        match self {
+            Self::Rect { x_min, x_max, y_min, y_max } => Some(crate::adaptive_mill::StockBox2D {
+                x_min: *x_min,
+                x_max: *x_max,
+                y_min: *y_min,
+                y_max: *y_max,
+            }),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone)]
+enum ClearedShape2D {
+    Global,
+    Polygon {
+        poly: Vec<(f64, f64)>,
+        bbox: (f64, f64, f64, f64),
+        leave_wall: f64,
+        islands: Vec<(Vec<(f64, f64)>, (f64, f64, f64, f64))>,
+    },
+    Circle {
+        cx: f64,
+        cy: f64,
+        r: f64,
+    },
+    OutsidePolygon {
+        poly: Vec<(f64, f64)>,
+        bbox: (f64, f64, f64, f64),
+        leave_wall: f64,
+        radial_width: f64,
+        sides_mask: [bool; 4],
+    },
+    InsideBand {
+        poly: Vec<(f64, f64)>,
+        bbox: (f64, f64, f64, f64),
+        leave_wall: f64,
+        band_width: f64,
+    },
+}
+
+impl ClearedShape2D {
+    fn contains_xy(&self, x: f64, y: f64) -> bool {
+        match self {
+            Self::Global => true,
+            Self::Circle { cx, cy, r } => (x - cx).hypot(y - cy) <= r + 1e-4,
+            Self::Polygon { poly, bbox, leave_wall, islands } => {
+                if x < bbox.0 - 1e-4
+                    || x > bbox.1 + 1e-4
+                    || y < bbox.2 - 1e-4
+                    || y > bbox.3 + 1e-4
+                {
+                    return false;
+                }
+                if *leave_wall > 1e-5 {
+                    if point_to_polygon_signed_dist(x, y, poly) > -(*leave_wall) + 1e-4 {
+                        return false;
+                    }
+                } else if !point_in_polygon(x, y, poly)
+                    && point_to_polygon_signed_dist(x, y, poly) > 1e-4
+                {
+                    return false;
+                }
+                for (ipoly, ibbox) in islands {
+                    if x >= ibbox.0 - leave_wall - 1e-4
+                        && x <= ibbox.1 + leave_wall + 1e-4
+                        && y >= ibbox.2 - leave_wall - 1e-4
+                        && y <= ibbox.3 + leave_wall + 1e-4
+                        && point_to_polygon_signed_dist(x, y, ipoly) < *leave_wall - 1e-4
+                    {
+                        return false;
+                    }
+                }
+                true
+            }
+            Self::OutsidePolygon { poly, bbox, leave_wall, radial_width, sides_mask } => {
+                let sd = point_to_polygon_signed_dist(x, y, poly);
+                if sd < *leave_wall - 1e-4 || sd > *leave_wall + *radial_width + 1e-4 {
+                    return false;
+                }
+                if sides_mask.iter().all(|&b| b) {
+                    return true;
+                }
+                let on_front = y < bbox.2 - 1e-4;
+                let on_left = x < bbox.0 - 1e-4;
+                let on_rear = y > bbox.3 + 1e-4;
+                let on_right = x > bbox.1 + 1e-4;
+                (on_front && sides_mask[0])
+                    || (on_left && sides_mask[1])
+                    || (on_rear && sides_mask[2])
+                    || (on_right && sides_mask[3])
+            }
+            Self::InsideBand { poly, bbox, leave_wall, band_width } => {
+                if x < bbox.0 - 1e-4
+                    || x > bbox.1 + 1e-4
+                    || y < bbox.2 - 1e-4
+                    || y > bbox.3 + 1e-4
+                {
+                    return false;
+                }
+                let sd = point_to_polygon_signed_dist(x, y, poly);
+                sd <= -(*leave_wall) + 1e-4 && sd >= -(*leave_wall + *band_width) - 1e-4
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ClearedUpperRegion {
+    z_top: f64,
+    z_floor: f64,
+    shape: ClearedShape2D,
+}
+
+fn closest_point_on_segment(px: f64, py: f64, a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+    let vx = b.0 - a.0;
+    let vy = b.1 - a.1;
+    let len2 = vx * vx + vy * vy;
+    if len2 < 1e-12 {
+        return a;
+    }
+    let t = (((px - a.0) * vx + (py - a.1) * vy) / len2).clamp(0.0, 1.0);
+    (a.0 + t * vx, a.1 + t * vy)
+}
+
+fn contour_world_polygon_ccw(
+    cont: &EvaluatedContour,
+    tr: &crate::expander::Transform2D,
+) -> Option<Vec<(f64, f64)>> {
+    let raw = contour_to_polygon(cont)?;
+    let mut pts: Vec<(f64, f64)> = raw.into_iter().map(|(x, y)| tr.apply_xy(x, y)).collect();
+    if pts.len() > 2 {
+        if let (Some(&first), Some(&last)) = (pts.first(), pts.last()) {
+            if (first.0 - last.0).hypot(first.1 - last.1) < 1e-6 {
+                pts.pop();
+            }
+        }
+    }
+    if pts.len() < 3 {
+        return None;
+    }
+    if polygon_signed_area(&pts) < 0.0 {
+        pts.reverse();
+    }
+    Some(pts)
+}
+
+fn extrude_open_edges_polygon(
+    world_poly: &[(f64, f64)],
+    stock: crate::adaptive_mill::StockBox2D,
+    open: crate::adaptive_mill::OpenEdges,
+    ext: f64,
+) -> Vec<(f64, f64)> {
+    let n = world_poly.len();
+    if n < 3 || !open.any() {
+        return world_poly.to_vec();
+    }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum OpenFace {
+        None,
+        NegX,
+        PosX,
+        NegY,
+        PosY,
+    }
+    const OPEN_TOL: f64 = 0.55;
+    let (pbx0, pbx1, pby0, pby1) = polygon_bounds(world_poly)
+        .unwrap_or((stock.x_min, stock.x_max, stock.y_min, stock.y_max));
+    let ref_x_min = stock.x_min.max(pbx0);
+    let ref_x_max = stock.x_max.min(pbx1);
+    let ref_y_min = stock.y_min.max(pby0);
+    let ref_y_max = stock.y_max.min(pby1);
+
+    let mut edge_faces = Vec::with_capacity(n);
+    let mut any_open_edge = false;
+    for i in 0..n {
+        let a = world_poly[i];
+        let b = world_poly[(i + 1) % n];
+        let face = if open.neg_x && a.0 <= ref_x_min + OPEN_TOL && b.0 <= ref_x_min + OPEN_TOL {
+            OpenFace::NegX
+        } else if open.pos_x && a.0 >= ref_x_max - OPEN_TOL && b.0 >= ref_x_max - OPEN_TOL {
+            OpenFace::PosX
+        } else if open.neg_y && a.1 <= ref_y_min + OPEN_TOL && b.1 <= ref_y_min + OPEN_TOL {
+            OpenFace::NegY
+        } else if open.pos_y && a.1 >= ref_y_max - OPEN_TOL && b.1 >= ref_y_max - OPEN_TOL {
+            OpenFace::PosY
+        } else {
+            OpenFace::None
+        };
+        if face != OpenFace::None {
+            any_open_edge = true;
+        }
+        edge_faces.push(face);
+    }
+    if !any_open_edge {
+        return world_poly.to_vec();
+    }
+
+    let project_face = |p: (f64, f64), f: OpenFace| -> (f64, f64) {
+        match f {
+            OpenFace::NegX => (p.0.min(stock.x_min) - ext, p.1),
+            OpenFace::PosX => (p.0.max(stock.x_max) + ext, p.1),
+            OpenFace::NegY => (p.0, p.1.min(stock.y_min) - ext),
+            OpenFace::PosY => (p.0, p.1.max(stock.y_max) + ext),
+            OpenFace::None => p,
+        }
+    };
+
+    let mut ext_poly: Vec<(f64, f64)> = Vec::with_capacity(n + 8);
+    let mut push_dedup = |p: (f64, f64)| {
+        if ext_poly
+            .last()
+            .is_none_or(|&q| (p.0 - q.0).hypot(p.1 - q.1) > 1e-6)
+        {
+            ext_poly.push(p);
+        }
+    };
+
+    for i in 0..n {
+        let v = world_poly[i];
+        let prev_f = edge_faces[(i + n - 1) % n];
+        let next_f = edge_faces[i];
+        match (prev_f, next_f) {
+            (OpenFace::None, OpenFace::None) => push_dedup(v),
+            (OpenFace::None, f) => {
+                push_dedup(v);
+                push_dedup(project_face(v, f));
+            }
+            (f, OpenFace::None) => {
+                push_dedup(project_face(v, f));
+                push_dedup(v);
+            }
+            (f1, f2) if f1 == f2 => push_dedup(project_face(v, f1)),
+            (f1, f2) => {
+                let is_opposite = matches!(
+                    (f1, f2),
+                    (OpenFace::NegX, OpenFace::PosX)
+                        | (OpenFace::PosX, OpenFace::NegX)
+                        | (OpenFace::NegY, OpenFace::PosY)
+                        | (OpenFace::PosY, OpenFace::NegY)
+                );
+                if is_opposite {
+                    push_dedup(project_face(v, f1));
+                    push_dedup(project_face(v, f2));
+                } else {
+                    let p1 = project_face(v, f1);
+                    push_dedup(project_face(p1, f2));
+                }
+            }
+        }
+    }
+    if ext_poly.len() > 2 {
+        if let (Some(&first), Some(&last)) = (ext_poly.first(), ext_poly.last()) {
+            if (first.0 - last.0).hypot(first.1 - last.1) < 1e-6 {
+                ext_poly.pop();
+            }
+        }
+    }
+    if ext_poly.len() >= 3 {
+        if polygon_signed_area(&ext_poly) < 0.0 {
+            ext_poly.reverse();
+        }
+        ext_poly
+    } else {
+        world_poly.to_vec()
+    }
+}
+
+fn parse_profile_sides_mask(op: &ExpandedOp) -> (bool, [bool; 4]) {
+    match op.fields.get("sides") {
+        None => (true, [true; 4]),
+        Some(v) if v.as_str().is_some() => match v.as_str().unwrap() {
+            "all" => (true, [true; 4]),
+            "x_ends" => (false, [false, true, false, true]),
+            "left" => (false, [false, true, false, false]),
+            "right" => (false, [false, false, false, true]),
+            "y_ends" => (false, [true, false, true, false]),
+            "front" => (false, [true, false, false, false]),
+            "rear" => (false, [false, false, true, false]),
+            _ => (true, [true; 4]),
+        },
+        Some(EvalVal::List(items)) => {
+            let mut mask = [false; 4];
+            let mut ok = !items.is_empty();
+            for it in items {
+                match it.as_str() {
+                    Some("all") => mask = [true; 4],
+                    Some("x_ends") => {
+                        mask[1] = true;
+                        mask[3] = true;
+                    }
+                    Some("y_ends") => {
+                        mask[0] = true;
+                        mask[2] = true;
+                    }
+                    Some("front") => mask[0] = true,
+                    Some("left") => mask[1] = true,
+                    Some("rear") => mask[2] = true,
+                    Some("right") => mask[3] = true,
+                    _ => ok = false,
+                }
+            }
+            if ok {
+                (mask.iter().all(|&b| b), mask)
+            } else {
+                (true, [true; 4])
+            }
+        }
+        _ => (true, [true; 4]),
+    }
+}
+
+struct ClearedStockSurface {
+    footprint: StockFootprint2D,
+    regions: Vec<ClearedUpperRegion>,
+    min_cleared_z: f64,
+}
+
+impl ClearedStockSurface {
+    fn new(stock: &HashMap<String, EvalVal>, stock_dims: Option<(f64, f64, f64)>) -> Self {
+        Self {
+            footprint: StockFootprint2D::from_stock(stock, stock_dims),
+            regions: Vec::new(),
+            min_cleared_z: 0.0,
+        }
+    }
+
+    fn has_cleared_below_zero(&self) -> bool {
+        self.min_cleared_z < -1e-4 && !self.regions.is_empty()
+    }
+
+    fn push_region(&mut self, z_top: f64, z_floor: f64, shape: ClearedShape2D) {
+        if z_floor < -1e-4 && z_floor < z_top - 1e-6 {
+            self.min_cleared_z = self.min_cleared_z.min(z_floor);
+            self.regions.push(ClearedUpperRegion { z_top, z_floor, shape });
+        }
+    }
+
+    fn stock_z_at(&self, x: f64, y: f64) -> Option<f64> {
+        if !self.footprint.contains(x, y) {
+            return None;
+        }
+        let mut z = 0.0_f64;
+        for reg in &self.regions {
+            if reg.z_floor < z - 1e-6 && reg.z_top >= z - 0.05 && reg.shape.contains_xy(x, y) {
+                z = z.min(reg.z_floor);
+            }
+        }
+        Some(z)
+    }
+
+    /// Maximum remaining top-of-stock Z anywhere inside disk `D(cx, cy, radius)`.
+    /// Returns `None` if the entire disk lies outside the stock footprint (open air).
+    /// `clear_z_hint` enables an exact O(1) short-circuit when a single cleared region
+    /// strictly contains the entire disk and already sits at or below `clear_z_hint`.
+    fn max_stock_z_in_disk(
+        &self,
+        cx: f64,
+        cy: f64,
+        radius: f64,
+        clear_z_hint: f64,
+    ) -> Option<f64> {
+        if !self.footprint.disk_intersects(cx, cy, radius) {
+            return None;
+        }
+        if !self.has_cleared_below_zero() {
+            return Some(0.0);
+        }
+
+        // Fast exact proof: a single top-down region strictly contains the entire disk
+        // and already clears down to <= clear_z_hint.
+        for reg in &self.regions {
+            if reg.z_top >= -0.05 && reg.z_floor <= clear_z_hint + 1e-6 {
+                match &reg.shape {
+                    ClearedShape2D::Global => return Some(reg.z_floor),
+                    ClearedShape2D::Circle { cx: rcx, cy: rcy, r } => {
+                        if (cx - rcx).hypot(cy - rcy) + radius <= r - 1e-4 {
+                            return Some(reg.z_floor);
+                        }
+                    }
+                    ClearedShape2D::Polygon { poly, bbox, leave_wall, islands } => {
+                        if islands.is_empty()
+                            && cx - radius >= bbox.0
+                            && cx + radius <= bbox.1
+                            && cy - radius >= bbox.2
+                            && cy + radius <= bbox.3
+                            && point_to_polygon_signed_dist(cx, cy, poly)
+                                <= -(radius + leave_wall + 1e-4)
+                        {
+                            return Some(reg.z_floor);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut max_z: Option<f64> = None;
+        let probe = |max_z: &mut Option<f64>, px: f64, py: f64| {
+            if (px - cx).hypot(py - cy) <= radius + 1e-4 {
+                if let Some(z) = self.stock_z_at(px, py) {
+                    *max_z = Some(max_z.map_or(z, |m| m.max(z)));
+                }
+            }
+        };
+
+        probe(&mut max_z, cx, cy);
+        if max_z.is_some_and(|m| m >= -1e-6) {
+            return max_z;
+        }
+
+        // Exact boundary-critical probes for every cleared region & island polygon/circle
+        // so thin walls, sharp corners, or narrow islands inside the disk can never be missed.
+        let probe_poly = |max_z: &mut Option<f64>, poly: &[(f64, f64)], margin: f64| {
+            let n = poly.len();
+            if n < 3 {
+                return;
+            }
+            for i in 0..n {
+                let a = poly[i];
+                let b = poly[(i + 1) % n];
+                let q = closest_point_on_segment(cx, cy, a, b);
+                let d = (q.0 - cx).hypot(q.1 - cy);
+                if d <= radius + margin + 1e-3 {
+                    let ex = b.0 - a.0;
+                    let ey = b.1 - a.1;
+                    let elen = ex.hypot(ey);
+                    let (nx, ny) = if elen > 1e-9 {
+                        (ey / elen, -ex / elen)
+                    } else {
+                        (1.0, 0.0)
+                    };
+                    let (ux, uy) = if d > 1e-6 {
+                        ((q.0 - cx) / d, (q.1 - cy) / d)
+                    } else {
+                        (nx, ny)
+                    };
+                    if d <= radius + 1e-4 {
+                        probe(max_z, q.0, q.1);
+                        probe(max_z, q.0 + nx * 0.05, q.1 + ny * 0.05);
+                        probe(max_z, q.0 - nx * 0.05, q.1 - ny * 0.05);
+                        if d < radius - 0.05 {
+                            probe(max_z, q.0 + ux * 0.05, q.1 + uy * 0.05);
+                        }
+                    }
+                    if margin > 1e-4 {
+                        for &sign in &[-1.0_f64, 1.0_f64] {
+                            let sx = q.0 + sign * nx * (margin - 0.05).max(0.0);
+                            let sy = q.1 + sign * ny * (margin - 0.05).max(0.0);
+                            probe(max_z, sx, sy);
+                            let sx2 = q.0 + sign * nx * (margin + 0.05);
+                            let sy2 = q.1 + sign * ny * (margin + 0.05);
+                            probe(max_z, sx2, sy2);
+                        }
+                    }
+                }
+                let dv = (a.0 - cx).hypot(a.1 - cy);
+                if dv <= radius + 1e-3 {
+                    probe(max_z, a.0, a.1);
+                    probe(max_z, a.0 + 0.05, a.1);
+                    probe(max_z, a.0 - 0.05, a.1);
+                    probe(max_z, a.0, a.1 + 0.05);
+                    probe(max_z, a.0, a.1 - 0.05);
+                }
+            }
+        };
+
+        for reg in &self.regions {
+            match &reg.shape {
+                ClearedShape2D::Polygon { poly, leave_wall, islands, .. } => {
+                    probe_poly(&mut max_z, poly, *leave_wall);
+                    for (ipoly, ibbox) in islands {
+                        probe_poly(&mut max_z, ipoly, *leave_wall);
+                        let icx = 0.5 * (ibbox.0 + ibbox.1);
+                        let icy = 0.5 * (ibbox.2 + ibbox.3);
+                        probe(&mut max_z, icx, icy);
+                    }
+                }
+                ClearedShape2D::OutsidePolygon { poly, leave_wall, .. }
+                | ClearedShape2D::InsideBand { poly, leave_wall, .. } => {
+                    probe_poly(&mut max_z, poly, *leave_wall);
+                }
+                ClearedShape2D::Circle { cx: rcx, cy: rcy, r } => {
+                    let dx = cx - rcx;
+                    let dy = cy - rcy;
+                    let dist = dx.hypot(dy);
+                    let (ux, uy) = if dist > 1e-6 {
+                        (dx / dist, dy / dist)
+                    } else {
+                        (1.0, 0.0)
+                    };
+                    probe(&mut max_z, rcx + ux * (r + 0.05), rcy + uy * (r + 0.05));
+                    probe(&mut max_z, cx + ux * radius, cy + uy * radius);
+                }
+                ClearedShape2D::Global => {}
+            }
+            if max_z.is_some_and(|m| m >= -1e-6) {
+                return max_z;
+            }
+        }
+
+        // Concentric disk rings (outer rim first so wall clashes short-circuit immediately).
+        for &(frac, n_ang) in &[(0.999_f64, 48usize), (0.75, 32), (0.50, 24), (0.25, 16)] {
+            let rr = radius * frac;
+            for k in 0..n_ang {
+                let ang = std::f64::consts::TAU * (k as f64) / (n_ang as f64);
+                probe(&mut max_z, cx + rr * ang.cos(), cy + rr * ang.sin());
+                if max_z.is_some_and(|m| m >= -1e-6) {
+                    return max_z;
+                }
+            }
+        }
+
+        max_z
+    }
+
+    /// Radial penetration (mm) of a holder cylinder of radius `stage_r` centered at `(cx, cy)`
+    /// into stock standing above `z_stage`.
+    fn radial_penetration_above_z(
+        &self,
+        cx: f64,
+        cy: f64,
+        stage_r: f64,
+        z_stage: f64,
+    ) -> f64 {
+        if self.stock_z_at(cx, cy).is_some_and(|z| z > z_stage + 1e-4) {
+            return stage_r;
+        }
+        let mut lo = 0.0_f64;
+        let mut hi = stage_r;
+        for _ in 0..10 {
+            let mid = 0.5 * (lo + hi);
+            if self
+                .max_stock_z_in_disk(cx, cy, mid, z_stage)
+                .is_some_and(|z| z > z_stage + 1e-4)
+            {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        (stage_r - lo).max(0.01)
+    }
+
+    /// Record material removed by `op` AFTER `op` itself has been validated.
+    fn record_op(
+        &mut self,
+        op: &ExpandedOp,
+        prog: &ExpandedProgram,
+        tool: &HashMap<String, EvalVal>,
+        eff_z_top: f64,
+        eff_z_bot: f64,
+    ) {
+        if eff_z_bot >= -1e-4 || eff_z_bot >= eff_z_top - 1e-6 {
+            return;
+        }
+        let tool_dia = q_val(tool.get("dia"), &[Dimension::Length, Dimension::Diameter])
+            .unwrap_or(0.0)
+            .max(0.0);
+        let leave_wall = q_val(op.fields.get("leave_wall"), &[Dimension::Length])
+            .or_else(|| q_val(op.fields.get("leave_stock"), &[Dimension::Length]))
+            .unwrap_or(0.0)
+            .max(0.0);
+        let leave_floor = q_val(op.fields.get("leave_floor"), &[Dimension::Length])
+            .or_else(|| q_val(op.fields.get("leave_stock"), &[Dimension::Length]))
+            .unwrap_or(0.0)
+            .max(0.0);
+        let z_floor = eff_z_bot + leave_floor;
+        if z_floor >= -1e-4 || z_floor >= eff_z_top - 1e-6 {
+            return;
+        }
+        let stock_box_opt = self.footprint.stock_box_2d();
+
+        match op.kind.as_str() {
+            "face_mill" => {
+                let cname_opt = op
+                    .fields
+                    .get("boundary")
+                    .or_else(|| op.fields.get("contour"))
+                    .and_then(EvalVal::as_str);
+                if let Some(cont) = cname_opt.and_then(|cn| prog.contours.get(cn)) {
+                    if let Some(mut poly) = contour_world_polygon_ccw(cont, &op.transform) {
+                        if let Some(sb) = stock_box_opt {
+                            let open = crate::adaptive_mill::resolve_open_pocket_edges(
+                                op, cont, &op.transform, sb, tool_dia, 0.0,
+                            );
+                            if open.any() {
+                                poly = extrude_open_edges_polygon(&poly, sb, open, 10.0);
+                            }
+                        }
+                        if let Some(bbox) = polygon_bounds(&poly) {
+                            self.push_region(
+                                eff_z_top,
+                                z_floor,
+                                ClearedShape2D::Polygon {
+                                    poly,
+                                    bbox,
+                                    leave_wall: 0.0,
+                                    islands: Vec::new(),
+                                },
+                            );
+                        }
+                    }
+                } else {
+                    self.push_region(eff_z_top, z_floor, ClearedShape2D::Global);
+                }
+            }
+            "pocket" | "rest_pocket" | "level_rough" => {
+                let cname = op
+                    .fields
+                    .get("boundary")
+                    .or_else(|| op.fields.get("contour"))
+                    .and_then(EvalVal::as_str)
+                    .unwrap_or("");
+                let Some(cont) = prog.contours.get(cname) else {
+                    return;
+                };
+                let mut islands: Vec<(Vec<(f64, f64)>, (f64, f64, f64, f64))> = Vec::new();
+                if let Some(EvalVal::List(isls)) = op.fields.get("islands") {
+                    for iv in isls {
+                        if let Some(iname) = iv.as_str() {
+                            if let Some(icont) = prog.contours.get(iname) {
+                                if let Some(ipoly) = contour_world_polygon_ccw(icont, &op.transform)
+                                {
+                                    if let Some(ibbox) = polygon_bounds(&ipoly) {
+                                        islands.push((ipoly, ibbox));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if islands.is_empty()
+                    && cont.items.len() == 1
+                    && cont.items[0].kind == "circle"
+                {
+                    let it = &cont.items[0];
+                    let (cx, cy) = match it.fields.get("center") {
+                        Some(EvalVal::Tuple(t)) if t.len() == 2 => (
+                            t[0].as_qty().map(|q| q.value).unwrap_or(0.0),
+                            t[1].as_qty().map(|q| q.value).unwrap_or(0.0),
+                        ),
+                        _ => (0.0, 0.0),
+                    };
+                    if let Some(dia) = it.fields.get("dia").and_then(EvalVal::as_qty).map(|q| q.value)
+                    {
+                        let (wcx, wcy) = op.transform.apply_xy(cx, cy);
+                        let r = (dia * 0.5 - leave_wall).max(0.0);
+                        if r > 1e-4 {
+                            self.push_region(
+                                eff_z_top,
+                                z_floor,
+                                ClearedShape2D::Circle { cx: wcx, cy: wcy, r },
+                            );
+                        }
+                        return;
+                    }
+                }
+                if let Some(mut poly) = contour_world_polygon_ccw(cont, &op.transform) {
+                    if op.kind == "pocket" {
+                        if let Some(sb) = stock_box_opt {
+                            let open = crate::adaptive_mill::resolve_open_pocket_edges(
+                                op, cont, &op.transform, sb, tool_dia, leave_wall,
+                            );
+                            if open.any() {
+                                poly = extrude_open_edges_polygon(
+                                    &poly,
+                                    sb,
+                                    open,
+                                    (leave_wall + 10.0).max(12.0),
+                                );
+                            }
+                        }
+                    }
+                    if let Some(bbox) = polygon_bounds(&poly) {
+                        self.push_region(
+                            eff_z_top,
+                            z_floor,
+                            ClearedShape2D::Polygon {
+                                poly,
+                                bbox,
+                                leave_wall,
+                                islands,
+                            },
+                        );
+                    }
+                }
+            }
+            "profile_outside" => {
+                let cname = op
+                    .fields
+                    .get("contour")
+                    .or_else(|| op.fields.get("path"))
+                    .and_then(EvalVal::as_str)
+                    .unwrap_or("");
+                if let Some(cont) = prog.contours.get(cname) {
+                    if let Some(poly) = contour_world_polygon_ccw(cont, &op.transform) {
+                        if let Some(bbox) = polygon_bounds(&poly) {
+                            let radial_stock =
+                                q_val(op.fields.get("radial_stock"), &[Dimension::Length])
+                                    .unwrap_or(0.0)
+                                    .max(0.0);
+                            let radial_width = (radial_stock - leave_wall).max(tool_dia);
+                            let (_, sides_mask) = parse_profile_sides_mask(op);
+                            if radial_width > 1e-4 {
+                                self.push_region(
+                                    eff_z_top,
+                                    z_floor,
+                                    ClearedShape2D::OutsidePolygon {
+                                        poly,
+                                        bbox,
+                                        leave_wall,
+                                        radial_width,
+                                        sides_mask,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            "profile_inside" => {
+                let cname = op
+                    .fields
+                    .get("contour")
+                    .or_else(|| op.fields.get("path"))
+                    .and_then(EvalVal::as_str)
+                    .unwrap_or("");
+                if let Some(cont) = prog.contours.get(cname) {
+                    if let Some(poly) = contour_world_polygon_ccw(cont, &op.transform) {
+                        if let Some(bbox) = polygon_bounds(&poly) {
+                            let band_width = tool_dia.max(0.5);
+                            self.push_region(
+                                eff_z_top,
+                                z_floor,
+                                ClearedShape2D::InsideBand {
+                                    poly,
+                                    bbox,
+                                    leave_wall,
+                                    band_width,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+            "slot" => {
+                let cname_opt = op
+                    .fields
+                    .get("path")
+                    .or_else(|| op.fields.get("contour"))
+                    .or_else(|| op.fields.get("boundary"))
+                    .and_then(EvalVal::as_str);
+                if let Some(cont) = cname_opt.and_then(|cn| prog.contours.get(cn)) {
+                    if let Some(poly) = contour_world_polygon_ccw(cont, &op.transform) {
+                        if let Some(bbox) = polygon_bounds(&poly) {
+                            self.push_region(
+                                eff_z_top,
+                                z_floor,
+                                ClearedShape2D::Polygon {
+                                    poly,
+                                    bbox,
+                                    leave_wall,
+                                    islands: Vec::new(),
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+            "circle_mill" | "bore" => {
+                let dia = q_val(
+                    op.fields.get("dia").or_else(|| op.fields.get("hole_dia")),
+                    &[Dimension::Length, Dimension::Diameter],
+                )
+                .unwrap_or(tool_dia);
+                let r = (dia * 0.5 - leave_wall).max(0.0);
+                if r > 1e-4 {
+                    for (cx, cy) in resolve_op_points(op, prog) {
+                        self.push_region(
+                            eff_z_top,
+                            z_floor,
+                            ClearedShape2D::Circle { cx, cy, r },
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn reach_holder_radius_mm(
+    tool: &HashMap<String, EvalVal>,
+    tool_dia_opt: Option<f64>,
+    reach: f64,
+    holder_stages: &[turning_geom::SteppedHolderStage],
+) -> f64 {
+    let tool_r = tool_dia_opt.unwrap_or(0.0) * 0.5;
+    let shank_r = q_val(tool.get("shank_dia"), &[Dimension::Length, Dimension::Diameter])
+        .unwrap_or(0.0)
+        * 0.5;
+    let explicit_holder_r = q_val(tool.get("holder_dia"), &[Dimension::Length, Dimension::Diameter])
+        .map(|d| d * 0.5);
+    let max_stage_r = holder_stages
+        .iter()
+        .filter(|st| st.z_from_tip_mm <= reach + 1e-4)
+        .map(|st| st.dia_mm * 0.5)
+        .fold(0.0_f64, f64::max);
+
+    if let Some(hr) = explicit_holder_r {
+        hr.max(max_stage_r).max(shank_r).max(tool_r)
+    } else if max_stage_r > 0.0 {
+        max_stage_r.max(shank_r).max(tool_r)
+    } else {
+        // Conservative default collet/holder diameter when neither `holder_dia` nor `holder_stages`
+        // is declared (matches 5-axis / simulation default `(dia * 2.8).clamp(32, 56)`).
+        let td = tool_dia_opt.unwrap_or(12.0);
+        let default_r = (td * 2.8).clamp(32.0, 56.0) * 0.5;
+        default_r.max(shank_r).max(tool_r)
+    }
+}
+
+fn push_dedup_xy(pts: &mut Vec<(f64, f64)>, p: (f64, f64), min_dist: f64) {
+    if !pts
+        .iter()
+        .any(|&(qx, qy)| (p.0 - qx).hypot(p.1 - qy) < min_dist)
+    {
+        pts.push(p);
+    }
+}
+
+fn collect_op_tool_centerline_points(
+    op: &ExpandedOp,
+    prog: &ExpandedProgram,
+    tool_dia: f64,
+    stock_box_opt: Option<crate::adaptive_mill::StockBox2D>,
+) -> Option<Vec<(f64, f64)>> {
+    let tool_r = tool_dia * 0.5;
+    let leave_wall = q_val(op.fields.get("leave_wall"), &[Dimension::Length])
+        .or_else(|| q_val(op.fields.get("leave_stock"), &[Dimension::Length]))
+        .unwrap_or(0.0)
+        .max(0.0);
+
+    match op.kind.as_str() {
+        "pocket" | "rest_pocket" | "profile_inside" | "level_rough" | "surface_finish" | "slot" => {
+            let cname = match op.kind.as_str() {
+                "slot" => op
+                    .fields
+                    .get("path")
+                    .or_else(|| op.fields.get("contour"))
+                    .or_else(|| op.fields.get("boundary"))
+                    .and_then(EvalVal::as_str)
+                    .unwrap_or(""),
+                _ => op
+                    .fields
+                    .get("boundary")
+                    .or_else(|| op.fields.get("contour"))
+                    .and_then(EvalVal::as_str)
+                    .unwrap_or(""),
+            };
+            let cont = prog.contours.get(cname)?;
+            if cont.items.len() == 1 && cont.items[0].kind == "circle" {
+                let it = &cont.items[0];
+                let (cx, cy) = match it.fields.get("center") {
+                    Some(EvalVal::Tuple(t)) if t.len() == 2 => (
+                        t[0].as_qty().map(|q| q.value).unwrap_or(0.0),
+                        t[1].as_qty().map(|q| q.value).unwrap_or(0.0),
+                    ),
+                    _ => (0.0, 0.0),
+                };
+                let dia = it.fields.get("dia").and_then(EvalVal::as_qty)?.value;
+                let (wcx, wcy) = op.transform.apply_xy(cx, cy);
+                let orbit_r = (dia * 0.5 - tool_r - leave_wall).max(0.0);
+                let mut pts = vec![(wcx, wcy)];
+                if orbit_r > 1e-3 {
+                    for k in 0..16 {
+                        let a = std::f64::consts::TAU * (k as f64) / 16.0;
+                        pts.push((wcx + orbit_r * a.cos(), wcy + orbit_r * a.sin()));
+                    }
+                }
+                return Some(pts);
+            }
+
+            let world_poly = contour_world_polygon_ccw(cont, &op.transform)?;
+            let inset = (tool_r + leave_wall).max(0.0);
+            let open_edges = if op.kind == "pocket" {
+                stock_box_opt
+                    .map(|sb| {
+                        crate::adaptive_mill::resolve_open_pocket_edges(
+                            op, cont, &op.transform, sb, tool_dia, leave_wall,
+                        )
+                    })
+                    .unwrap_or_default()
+            } else {
+                crate::adaptive_mill::OpenEdges::default()
+            };
+            let check_poly = if let (true, Some(sb)) = (open_edges.any(), stock_box_opt) {
+                extrude_open_edges_polygon(&world_poly, sb, open_edges, (inset + 6.0).max(10.0))
+            } else {
+                world_poly.clone()
+            };
+
+            let mut pts: Vec<(f64, f64)> = Vec::new();
+            if !open_edges.any() && inset > 1e-4 {
+                let inset_poly = crate::geom2d::offset_polygon(&world_poly, -inset);
+                if inset_poly.len() >= 3 {
+                    let m = inset_poly.len();
+                    for i in 0..m {
+                        let a = inset_poly[i];
+                        let b = inset_poly[(i + 1) % m];
+                        for p in [a, (0.5 * (a.0 + b.0), 0.5 * (a.1 + b.1))] {
+                            if point_to_polygon_signed_dist(p.0, p.1, &check_poly) <= -(inset - 1e-3)
+                            {
+                                push_dedup_xy(&mut pts, p, 0.5);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let n = world_poly.len();
+            for i in 0..n {
+                let a = world_poly[i];
+                let b = world_poly[(i + 1) % n];
+                let dx = b.0 - a.0;
+                let dy = b.1 - a.1;
+                let len = dx.hypot(dy);
+                if len < 1e-6 {
+                    continue;
+                }
+                // CCW polygon inward normal is (-dy/len, dx/len)
+                let in_nx = -dy / len;
+                let in_ny = dx / len;
+                let samples = ((len / 6.0).ceil() as usize).clamp(2, 24);
+                for s in 0..=samples {
+                    let t = (s as f64) / (samples as f64);
+                    let ex = a.0 + dx * t;
+                    let ey = a.1 + dy * t;
+                    let p = (ex + in_nx * inset, ey + in_ny * inset);
+                    if point_to_polygon_signed_dist(p.0, p.1, &check_poly) <= -(inset - 1e-3) {
+                        push_dedup_xy(&mut pts, p, 0.5);
+                    }
+                }
+            }
+
+            if pts.is_empty() {
+                // Narrow slot or tight contour where inset >= half-span: sample medial/interior points
+                let min_span = polygon_min_span(&world_poly).unwrap_or(0.0);
+                let fallback_inset = (min_span * 0.45).min(inset);
+                for i in 0..n {
+                    let a = world_poly[i];
+                    let b = world_poly[(i + 1) % n];
+                    let dx = b.0 - a.0;
+                    let dy = b.1 - a.1;
+                    let len = dx.hypot(dy);
+                    if len < 1e-6 {
+                        continue;
+                    }
+                    let in_nx = -dy / len;
+                    let in_ny = dx / len;
+                    let mx = 0.5 * (a.0 + b.0) + in_nx * fallback_inset;
+                    let my = 0.5 * (a.1 + b.1) + in_ny * fallback_inset;
+                    if point_in_polygon(mx, my, &world_poly) {
+                        push_dedup_xy(&mut pts, (mx, my), 0.5);
+                    }
+                }
+                if let Some((x0, x1, y0, y1)) = polygon_bounds(&world_poly) {
+                    let c = (0.5 * (x0 + x1), 0.5 * (y0 + y1));
+                    if point_in_polygon(c.0, c.1, &world_poly) {
+                        push_dedup_xy(&mut pts, c, 0.5);
+                    }
+                }
+                if pts.is_empty() {
+                    pts = world_poly;
+                }
+            }
+            Some(pts)
+        }
+        "profile_outside" => {
+            let cname = op
+                .fields
+                .get("contour")
+                .or_else(|| op.fields.get("path"))
+                .and_then(EvalVal::as_str)
+                .unwrap_or("");
+            let cont = prog.contours.get(cname)?;
+            let world_poly = contour_world_polygon_ccw(cont, &op.transform)?;
+            let outset = (tool_r + leave_wall).max(0.0);
+            let radial_stock = q_val(op.fields.get("radial_stock"), &[Dimension::Length])
+                .unwrap_or(0.0)
+                .max(0.0);
+            let (sides_is_all, sides_mask) = parse_profile_sides_mask(op);
+
+            let mut pts: Vec<(f64, f64)> = Vec::new();
+            let n = world_poly.len();
+            for i in 0..n {
+                let a = world_poly[i];
+                let b = world_poly[(i + 1) % n];
+                let dx = b.0 - a.0;
+                let dy = b.1 - a.1;
+                let len = dx.hypot(dy);
+                if len < 1e-6 {
+                    continue;
+                }
+                // CCW polygon outward normal is (dy/len, -dx/len)
+                let out_nx = dy / len;
+                let out_ny = -dx / len;
+                if !sides_is_all {
+                    let active = (out_ny < -0.3 && sides_mask[0])
+                        || (out_nx < -0.3 && sides_mask[1])
+                        || (out_ny > 0.3 && sides_mask[2])
+                        || (out_nx > 0.3 && sides_mask[3]);
+                    if !active {
+                        continue;
+                    }
+                }
+                let samples = ((len / 6.0).ceil() as usize).clamp(2, 24);
+                for s in 0..=samples {
+                    let t = (s as f64) / (samples as f64);
+                    let ex = a.0 + dx * t;
+                    let ey = a.1 + dy * t;
+                    push_dedup_xy(&mut pts, (ex + out_nx * outset, ey + out_ny * outset), 0.5);
+                    if radial_stock > 0.1 {
+                        let outer_off = outset + radial_stock;
+                        push_dedup_xy(
+                            &mut pts,
+                            (ex + out_nx * outer_off, ey + out_ny * outer_off),
+                            0.5,
+                        );
+                    }
+                }
+            }
+            if pts.is_empty() {
+                None
+            } else {
+                Some(pts)
+            }
+        }
+        "spot_drill" | "center_drill" | "drill" | "countersink" | "ream" | "bore"
+        | "circle_mill" | "tap" | "thread_mill" => {
+            let hole_pts = resolve_op_points(op, prog);
+            if hole_pts.is_empty() {
+                return None;
+            }
+            let orbit_r = if matches!(op.kind.as_str(), "circle_mill" | "bore" | "thread_mill") {
+                q_val(
+                    op.fields.get("dia").or_else(|| op.fields.get("hole_dia")),
+                    &[Dimension::Length, Dimension::Diameter],
+                )
+                .map(|hd| (hd * 0.5 - tool_r - leave_wall).max(0.0))
+                .unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            if orbit_r > 1e-3 {
+                let mut pts = Vec::with_capacity(hole_pts.len() * 13);
+                for (hx, hy) in hole_pts {
+                    pts.push((hx, hy));
+                    for k in 0..12 {
+                        let a = std::f64::consts::TAU * (k as f64) / 12.0;
+                        pts.push((hx + orbit_r * a.cos(), hy + orbit_r * a.sin()));
+                    }
+                }
+                Some(pts)
+            } else {
+                Some(hole_pts)
+            }
+        }
+        "sampled_surface" | "raw_toolpath" => {
+            let (min_z, _, raw_pts) = inspect_raw_moves(op)?;
+            let mut pts: Vec<(f64, f64)> = Vec::new();
+            for (mx, my, mz) in raw_pts {
+                if mz <= min_z + 1.0 {
+                    push_dedup_xy(&mut pts, (mx, my), 1.0);
+                    if pts.len() >= 128 {
+                        break;
+                    }
+                }
+            }
+            if pts.is_empty() {
+                None
+            } else {
+                Some(pts)
+            }
+        }
+        _ => None,
+    }
+}
+
 fn validate_mill3(
     prog: &ExpandedProgram,
     machine: Option<&crate::machines::MachineProfile>,
@@ -9088,6 +10272,7 @@ fn validate_mill3(
         let mut cur_left_depth = 0.0f64;
         let mut cur_right_depth = 0.0f64;
         let mut cur_removed_top_alw = 0.0f64;
+        let mut cleared_stock = ClearedStockSurface::new(&prog.stock, stock_dims);
 
         for step in &setup.steps {
             let st_title = step.title.as_str();
@@ -9961,32 +11146,11 @@ fn validate_mill3(
                         );
                     }
                 }
-                // Check total immersion below Z=0 against tool reach (catches recessed pocket holder collisions).
+                // Check total immersion below effective uncut stock against tool reach (CNC-M05).
+                // For stepped cavities (`eff_z_top < 0` with prior upper material removal in this setup),
+                // evaluate actual remaining stock height under the tool holder cylinder at `z_bottom + reach`
+                // instead of blindly assuming solid stock at Z=0 directly above the cutter.
                 let reach = q_val(tool.get("reach"), &[Dimension::Length]);
-                if let Some(r) = reach {
-                    if total_immersion > r + 1e-6 {
-                        let msg = if total_immersion > cut_depth + 1e-4 {
-                            format!(
-                                "Operation '{}' total immersion depth ({total_immersion:.2}mm, cutting from Z={eff_z_top:.2}mm to Z={eff_z_bot:.2}mm) exceeds tool '{tool_name}' reach ({r:.2}mm) — tool holder will interfere with stock top.",
-                                op.kind
-                            )
-                        } else {
-                            format!(
-                                "Operation '{}' depth ({cut_depth:.2}mm) exceeds tool '{tool_name}' reach ({r:.2}mm).",
-                                op.kind
-                            )
-                        };
-                        report.add_error(
-                            "CNC-M05",
-                            "mill_tool_reach",
-                            msg,
-                            Some(op.span),
-                            Some(s_title),
-                            Some(st_title),
-                            Some("Use a longer-reach tool or reduce cut/immersion depth."),
-                        );
-                    }
-                }
                 let flute_len = q_val(tool.get("flute_len"), &[Dimension::Length]);
                 let tool_dia_opt = q_val(tool.get("dia"), &[Dimension::Length, Dimension::Diameter]);
                 let neck_dia_opt = q_val(tool.get("neck_dia"), &[Dimension::Length, Dimension::Diameter]);
@@ -9994,6 +11158,79 @@ fn validate_mill3(
                     (Some(nd), Some(td)) => nd < td - 1e-6,
                     _ => false,
                 };
+                let holder_stages = parse_tool_holder_stages(tool, reach);
+                let stepped_cavity_active = eff_z_top < -1e-4 && cleared_stock.has_cleared_below_zero();
+                let stepped_center_pts: Option<Vec<(f64, f64)>> = if stepped_cavity_active {
+                    collect_op_tool_centerline_points(
+                        op,
+                        prog,
+                        tool_dia_opt.unwrap_or(0.0),
+                        cleared_stock.footprint.stock_box_2d(),
+                    )
+                } else {
+                    None
+                };
+
+                if let Some(r) = reach {
+                    if total_immersion > r + 1e-6 {
+                        let (eff_immersion, upper_stock_z) = if cut_depth > r + 1e-6 {
+                            (total_immersion, 0.0)
+                        } else if let Some(ref cpts) = stepped_center_pts {
+                            let holder_r =
+                                reach_holder_radius_mm(tool, tool_dia_opt, r, &holder_stages);
+                            let z_holder = eff_z_bot + r;
+                            let mut max_h = eff_z_top;
+                            for &(cx, cy) in cpts {
+                                if let Some(h) =
+                                    cleared_stock.max_stock_z_in_disk(cx, cy, holder_r, z_holder)
+                                {
+                                    if h > max_h {
+                                        max_h = h;
+                                    }
+                                    if max_h >= -1e-6 {
+                                        break;
+                                    }
+                                }
+                            }
+                            ((max_h - eff_z_bot).max(cut_depth).min(total_immersion), max_h)
+                        } else {
+                            (total_immersion, 0.0)
+                        };
+
+                        if eff_immersion > r + 1e-6 {
+                            let msg = if cut_depth > r + 1e-6 {
+                                format!(
+                                    "Operation '{}' depth ({cut_depth:.2}mm) exceeds tool '{tool_name}' reach ({r:.2}mm).",
+                                    op.kind
+                                )
+                            } else if stepped_center_pts.is_some() {
+                                format!(
+                                    "Operation '{}' effective immersion depth ({eff_immersion:.2}mm below surrounding stock Z={upper_stock_z:.2}mm, cutting from Z={eff_z_top:.2}mm to Z={eff_z_bot:.2}mm) exceeds tool '{tool_name}' reach ({r:.2}mm) — tool holder will interfere with upper cavity wall.",
+                                    op.kind
+                                )
+                            } else if total_immersion > cut_depth + 1e-4 {
+                                format!(
+                                    "Operation '{}' total immersion depth ({total_immersion:.2}mm, cutting from Z={eff_z_top:.2}mm to Z={eff_z_bot:.2}mm) exceeds tool '{tool_name}' reach ({r:.2}mm) — tool holder will interfere with stock top.",
+                                    op.kind
+                                )
+                            } else {
+                                format!(
+                                    "Operation '{}' depth ({cut_depth:.2}mm) exceeds tool '{tool_name}' reach ({r:.2}mm).",
+                                    op.kind
+                                )
+                            };
+                            report.add_error(
+                                "CNC-M05",
+                                "mill_tool_reach",
+                                msg,
+                                Some(op.span),
+                                Some(s_title),
+                                Some(st_title),
+                                Some("Use a longer-reach tool or reduce cut/immersion depth."),
+                            );
+                        }
+                    }
+                }
                 if let Some(fl) = flute_len {
                     if matches!(
                         op.kind.as_str(),
@@ -10024,7 +11261,6 @@ fn validate_mill3(
                         );
                     }
                 }
-                let holder_stages = parse_tool_holder_stages(tool, reach);
                 if !holder_stages.is_empty() {
                     let feature_span_opt: Option<(&str, f64)> = match op.kind.as_str() {
                         "pocket" | "rest_pocket" | "profile_inside" => {
@@ -10061,39 +11297,97 @@ fn validate_mill3(
                     };
                     if let Some((feat_name, span)) = feature_span_opt {
                         // These ops run the cutter along the feature wall, so a holder stage below
-                        // the top must fit inside the cutter radius (plus any wall stock left), not
-                        // just inside half the feature width.
+                        // the wall top must fit inside the cutter radius (plus any wall stock left),
+                        // not just inside half the feature width.
                         let leave_wall = q_val(op.fields.get("leave_wall"), &[Dimension::Length]).unwrap_or(0.0).max(0.0);
                         let wall_clearance = tool_dia_opt
                             .map_or(span * 0.5, |td| (td * 0.5 + leave_wall).min(span * 0.5));
-                        if let Some((stage, pen)) = turning_geom::check_stepped_holder_radial_clearance(
-                            &holder_stages,
-                            total_immersion,
-                            wall_clearance,
-                        ) {
-                            report.add_error(
-                                "CNC-M12",
-                                "mill_holder_clearance",
+                        let feat_xy = prog
+                            .contours
+                            .get(feat_name)
+                            .and_then(|c| contour_xy_bbox(c, &op.transform))
+                            .map(|(x0, x1, y0, y1)| (0.5 * (x0 + x1), 0.5 * (y0 + y1)))
+                            .unwrap_or((0.0, 0.0));
+
+                        let holder_hit: Option<(turning_geom::SteppedHolderStage, f64, (f64, f64), Option<f64>)> =
+                            if let Some(ref cpts) = stepped_center_pts {
+                                // Stepped cavity: check (1) recessed feature's own wall (`cut_depth`)
+                                // AND (2) every holder stage against surrounding uncut upper stock walls.
+                                let mut worst: Option<(
+                                    turning_geom::SteppedHolderStage,
+                                    f64,
+                                    (f64, f64),
+                                    Option<f64>,
+                                )> = turning_geom::check_stepped_holder_radial_clearance(
+                                    &holder_stages,
+                                    cut_depth,
+                                    wall_clearance,
+                                )
+                                .map(|(st, pen)| (st, pen, feat_xy, None));
+
+                                for &st in &holder_stages {
+                                    let stage_r = st.dia_mm * 0.5;
+                                    if stage_r <= wall_clearance + 1e-3 {
+                                        continue;
+                                    }
+                                    let z_stage = eff_z_bot + st.z_from_tip_mm;
+                                    if z_stage >= -1e-4 {
+                                        continue;
+                                    }
+                                    for &(cx, cy) in cpts {
+                                        if let Some(wall_z) = cleared_stock
+                                            .max_stock_z_in_disk(cx, cy, stage_r, z_stage)
+                                        {
+                                            if wall_z > z_stage + 1e-4 {
+                                                let pen = cleared_stock
+                                                    .radial_penetration_above_z(
+                                                        cx, cy, stage_r, z_stage,
+                                                    );
+                                                if pen > 1e-3
+                                                    && worst.map_or(true, |(_, wp, _, _)| pen > wp)
+                                                {
+                                                    worst = Some((st, pen, (cx, cy), Some(wall_z)));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                worst
+                            } else {
+                                turning_geom::check_stepped_holder_radial_clearance(
+                                    &holder_stages,
+                                    total_immersion,
+                                    wall_clearance,
+                                )
+                                .map(|(st, pen)| (st, pen, feat_xy, None))
+                            };
+
+                        if let Some((stage, pen, hit_xy, upper_wall_z)) = holder_hit {
+                            let z_stage = eff_z_bot + stage.z_from_tip_mm;
+                            let msg = if let Some(wz) = upper_wall_z {
+                                format!(
+                                    "Stepped tool holder collision: '{tool_name}' stage Ø{:.1}mm (at {:.1}mm from tip, Z={z_stage:.2}mm) interferes {:.2}mm radially with surrounding upper cavity wall (top Z={wz:.2}mm) while cutting {} '{feat_name}' (Z={eff_z_top:.2}mm to Z={eff_z_bot:.2}mm).",
+                                    stage.dia_mm, stage.z_from_tip_mm, pen, op.kind
+                                )
+                            } else {
                                 format!(
                                     "Stepped tool holder collision: '{tool_name}' stage Ø{:.1}mm (at {:.1}mm from tip) immerses to {total_immersion:.2}mm inside {} '{feat_name}' (width {span:.1}mm) and reaches {:.2}mm into the wall the cutter runs along.",
                                     stage.dia_mm, stage.z_from_tip_mm, op.kind, pen
-                                ),
+                                )
+                            };
+                            report.add_error(
+                                "CNC-M12",
+                                "mill_holder_clearance",
+                                msg,
                                 Some(op.span),
                                 Some(s_title),
                                 Some(st_title),
                                 Some("Use a longer-reach tool, a slim-fit shrink/collet holder (`holder_stages` / `holder_dia < feature width`), or reduce pocket/slot depth."),
                             );
-                            let feat_xy = prog
-                                .contours
-                                .get(feat_name)
-                                .and_then(|c| contour_xy_bbox(c, &op.transform))
-                                .map(|(x0, x1, y0, y1)| (0.5 * (x0 + x1), 0.5 * (y0 + y1)))
-                                .unwrap_or((0.0, 0.0));
-                            let z_stage = eff_z_bot + stage.z_from_tip_mm;
                             report.attach_last_location(DiagnosticLocation {
                                 setup_index: None,
-                                x: feat_xy.0,
-                                y: feat_xy.1,
+                                x: hit_xy.0,
+                                y: hit_xy.1,
                                 z: z_stage,
                                 dia: Some(stage.dia_mm),
                                 overlay_kind: Some("holder_ring".into()),
@@ -10189,6 +11483,9 @@ fn validate_mill3(
                         }
                     }
                 }
+
+                // Update stepped-cavity cleared-stock surface AFTER validating this op's own reach & holder clearance.
+                cleared_stock.record_op(op, prog, tool, eff_z_top, eff_z_bot);
 
                 if op.kind == "profile_outside" {
                     let is_non_jaw_sides = match op.fields.get("sides") {
