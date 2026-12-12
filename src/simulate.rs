@@ -1049,10 +1049,12 @@ impl SimulationResult {
         for w in self.all_warnings() {
             let rule = match w.code.as_str() {
                 "CNC-SIM05" => "sim_unplanned_engagement_spike",
+                "CNC-SIM06" => "sim_insufficient_vise_grip",
                 _ => "sim_warning",
             };
             let hint = match w.code.as_str() {
                 "CNC-SIM05" => Some("Check for skipped roughing passes, unfaced stock steps, missing pilot holes, or stage-seam ridges before this cut."),
+                "CNC-SIM06" => Some("Raise jaw_top_z to grip higher on solid stock, use lower parallels, clamp with custom soft/step jaws, or reorder prior cuts so clamping walls stay full-height."),
                 _ => None,
             };
             let span = if w.source_line > 0 {
@@ -3695,6 +3697,30 @@ fn simulate_mill_setup(
     let mut seen_collisions: HashSet<(usize, usize, String)> = HashSet::new();
     let mut sim_warnings: Vec<SimCollision> = Vec::new();
     let mut seen_warnings: HashSet<(usize, usize, String)> = HashSet::new();
+    // Volumetric / dual-heightfield vise-jaw solid grip-contact audit (`CNC-SIM06`):
+    // Catch stepped/notched walls from prior setups leaving insufficient solid jaw bite.
+    if workholding_type.as_deref() == Some("vise")
+        && sm.soft_jaw.is_none()
+        && !exp_setup.workholding.contains_key("soft_jaw")
+        && (sm.index >= 2 || prev_geom.is_some())
+    {
+        if let Some(jtz) = jaw_top_z {
+            audit_vise_jaw_grip_contact(
+                exp_setup,
+                sm,
+                stock_min,
+                stock_max,
+                jtz,
+                parallels_top_z,
+                vol_initial_grid.as_ref(),
+                &heights,
+                &bottom_z,
+                nx,
+                ny,
+                &mut sim_warnings,
+            );
+        }
+    }
     let (planned_eng_by_line, planned_eng_by_step_op) =
         build_planned_engagement_maps(prog, exp_setup);
     let mut z_level_cut_counts: HashMap<(usize, usize, i32), usize> = HashMap::new();
@@ -7284,6 +7310,229 @@ fn infer_mill_stock_box(
         0.5 * (smin[2] + smax[2]),
     ];
     (smin, smax, raw_center)
+}
+
+/// Audit real solid workpiece contact against both front (`-Y`) and rear (`+Y`) vise jaws
+/// using the carried-over 3D volumetric solid (or 2.5D dual-heightfield fallback for 180° flips).
+/// Emits `CNC-SIM06` (`insufficient_vise_grip`) when prior setups cut away material inside the
+/// clamping zone, leaving dangerously shallow solid grip height or clamping into open air.
+#[allow(clippy::too_many_arguments)]
+fn audit_vise_jaw_grip_contact(
+    exp_setup: &ExpandedSetup,
+    sm: &SetupMotion,
+    stock_min: [f64; 3],
+    stock_max: [f64; 3],
+    jaw_top_z: f64,
+    parallels_top_z: Option<f64>,
+    vol_grid: Option<&crate::volumetric_mill3::VolumetricGridQuery>,
+    heights: &[f64],
+    bottom_z: &[f64],
+    nx: usize,
+    ny: usize,
+    sim_warnings: &mut Vec<SimCollision>,
+) {
+    let r2 = |v: f64| (v * 100.0).round() / 100.0;
+    let z_bot = parallels_top_z
+        .map(|p| p.max(stock_min[2]))
+        .unwrap_or(stock_min[2]);
+    let z_top = jaw_top_z.min(stock_max[2]);
+    let nominal_grip_h = (z_top - z_bot).max(0.0);
+    let part_h = (stock_max[2] - stock_min[2]).max(1.0);
+    let cx = 0.5 * (stock_min[0] + stock_max[0]);
+
+    if nominal_grip_h < 0.5 {
+        sim_warnings.push(SimCollision {
+            code: "CNC-SIM06".into(),
+            kind: "insufficient_vise_grip".into(),
+            message: format!(
+                "Vise jaw top (jaw_top_z={:.2}mm) does not extend above the workpiece bottom/parallels (Z={:.2}mm) — 0.0mm clamping grip.",
+                jaw_top_z, z_bot
+            ),
+            setup_index: sm.index,
+            setup_title: sm.title.clone(),
+            step_index: 0,
+            step_title: "Workholding Setup".into(),
+            move_index: 0,
+            source_line: exp_setup.span.line,
+            tool_name: None,
+            x: r2(cx),
+            y: r2(stock_min[1]),
+            z: r2(jaw_top_z),
+            dia: None,
+        });
+        return;
+    }
+
+    const NX_SAMPLES: usize = 24;
+    const NZ_SAMPLES: usize = 32;
+    let sx = (stock_max[0] - stock_min[0]).max(1.0);
+    let margin_x = (sx * 0.05).clamp(0.5, 4.0).min(sx * 0.25);
+    let x0 = stock_min[0] + margin_x;
+    let x1 = stock_max[0] - margin_x;
+    let z_lo = z_bot + (nominal_grip_h * 0.015).min(0.25);
+    let z_hi = z_top - (nominal_grip_h * 0.015).min(0.25);
+
+    let eval_jaw = |label: &str, jaw_y: f64, is_front: bool| -> Option<SimCollision> {
+        let mut engaged_rows = 0usize;
+        let mut bottom_air_rows = 0usize;
+        let mut seen_engaged_row = false;
+        let mut total_solid = 0usize;
+        let mut actual_jaw_y = jaw_y;
+
+        if let Some(grid) = vol_grid {
+            let sy = (stock_max[1] - stock_min[1]).max(1.0);
+            let cy_axis = grid.frame.canon_axis[1];
+            let dv_y = (grid.raw_dims[cy_axis] / (grid.dims[cy_axis].max(1) as f64)).max(0.5);
+            let start_inset = (1.15 * dv_y).clamp(1.0, 2.5).min(0.25 * sy);
+            let max_scan = (0.45 * sy).max(start_inset + dv_y);
+            let max_steps = ((max_scan - start_inset) / dv_y).ceil().clamp(0.0, 48.0) as usize;
+
+            // Advance the flat jaw inward until it contacts the outermost solid face inside [z_lo, z_hi].
+            // This handles stepped/contoured lower walls (e.g. carrier-tab "hat" setups where the jaw
+            // slides cleanly underneath an upper overhang) while still catching jaws blocked by an
+            // overhanging lip or upper wall above a deep bottom notch.
+            let mut found_plane = None;
+            for step in 0..=max_steps {
+                let inset = start_inset + (step as f64) * dv_y;
+                let y_probe = if is_front { jaw_y + inset } else { jaw_y - inset };
+                let mut e_rows = 0usize;
+                let mut b_air = 0usize;
+                let mut seen = false;
+                let mut t_solid = 0usize;
+                for iz in 0..NZ_SAMPLES {
+                    let tz = (iz as f64 + 0.5) / (NZ_SAMPLES as f64);
+                    let z = z_lo + (z_hi - z_lo) * tz;
+                    let mut row_solid = 0usize;
+                    for ix in 0..NX_SAMPLES {
+                        let tx = (ix as f64 + 0.5) / (NX_SAMPLES as f64);
+                        let x = x0 + (x1 - x0) * tx;
+                        if grid.is_solid_at(x, y_probe, z) {
+                            row_solid += 1;
+                        }
+                    }
+                    t_solid += row_solid;
+                    let row_frac = (row_solid as f64) / (NX_SAMPLES as f64);
+                    if row_frac >= 0.25 {
+                        e_rows += 1;
+                        seen = true;
+                    } else if !seen {
+                        b_air += 1;
+                    }
+                }
+                if t_solid > 0 {
+                    found_plane = Some((y_probe, e_rows, b_air, t_solid));
+                    break;
+                }
+            }
+            if let Some((y_c, e_rows, b_air, t_solid)) = found_plane {
+                actual_jaw_y = y_c;
+                engaged_rows = e_rows;
+                bottom_air_rows = b_air;
+                seen_engaged_row = true;
+                total_solid = t_solid;
+            }
+        } else if nx >= 3 && ny >= 3 && heights.len() == nx * ny && bottom_z.len() == nx * ny {
+            let ix_lo = (((x0 - stock_min[0]) / sx) * ((nx - 1) as f64)).round().clamp(0.0, (nx - 1) as f64) as usize;
+            let ix_hi = (((x1 - stock_min[0]) / sx) * ((nx - 1) as f64)).round().clamp(0.0, (nx - 1) as f64) as usize;
+            let span_ix = (ix_hi.saturating_sub(ix_lo)).max(1);
+            let sy = (stock_max[1] - stock_min[1]).max(1.0);
+            let half_ny = (ny / 2).max(1);
+
+            let mut found_row = None;
+            for step in 1..half_ny {
+                let iy = if is_front { step } else { ny - 1 - step };
+                let mut e_rows = 0usize;
+                let mut b_air = 0usize;
+                let mut seen = false;
+                let mut t_solid = 0usize;
+                for iz in 0..NZ_SAMPLES {
+                    let tz = (iz as f64 + 0.5) / (NZ_SAMPLES as f64);
+                    let z = z_lo + (z_hi - z_lo) * tz;
+                    let mut row_solid = 0usize;
+                    for s in 0..NX_SAMPLES {
+                        let ix = ix_lo + (s * span_ix) / (NX_SAMPLES - 1).max(1);
+                        let idx = iy * nx + ix.min(nx - 1);
+                        let top_h = heights[idx];
+                        let bot_h = bottom_z[idx];
+                        if top_h > bot_h + 0.05 && z >= bot_h - 0.05 && z <= top_h + 0.05 {
+                            row_solid += 1;
+                        }
+                    }
+                    t_solid += row_solid;
+                    let row_frac = (row_solid as f64) / (NX_SAMPLES as f64);
+                    if row_frac >= 0.25 {
+                        e_rows += 1;
+                        seen = true;
+                    } else if !seen {
+                        b_air += 1;
+                    }
+                }
+                if t_solid > 0 {
+                    let y_c = stock_min[1] + (iy as f64 / (ny - 1).max(1) as f64) * sy;
+                    found_row = Some((y_c, e_rows, b_air, t_solid));
+                    break;
+                }
+            }
+            if let Some((y_c, e_rows, b_air, t_solid)) = found_row {
+                actual_jaw_y = y_c;
+                engaged_rows = e_rows;
+                bottom_air_rows = b_air;
+                seen_engaged_row = true;
+                total_solid = t_solid;
+            }
+        } else {
+            return None;
+        }
+        let _ = seen_engaged_row;
+
+        let effective_grip_h = (engaged_rows as f64 / NZ_SAMPLES as f64) * nominal_grip_h;
+        let bottom_notch_h = (bottom_air_rows as f64 / NZ_SAMPLES as f64) * nominal_grip_h;
+        let contact_pct = 100.0 * (total_solid as f64) / ((NX_SAMPLES * NZ_SAMPLES) as f64);
+        let prior_removed_grip =
+            effective_grip_h < nominal_grip_h * 0.65 && (nominal_grip_h - effective_grip_h) >= 3.0;
+
+        let severe_air_jaw = effective_grip_h < 2.0 || contact_pct < 8.0;
+        let shallow_stepped_grip = prior_removed_grip
+            && (effective_grip_h < 10.0 || (part_h >= 50.0 && effective_grip_h / part_h < 0.12));
+
+        if !severe_air_jaw && !shallow_stepped_grip {
+            return None;
+        }
+
+        let notch_note = if bottom_notch_h >= 2.0 && effective_grip_h >= 0.5 {
+            format!(" ({:.1}mm bottom notch/step cut by prior setup)", bottom_notch_h)
+        } else if effective_grip_h < 0.5 && contact_pct >= 1.0 {
+            " (narrow/unsupported edge contact only — wide cavity or L-step behind jaw)".to_string()
+        } else {
+            String::new()
+        };
+        let msg = format!(
+            "{label} vise jaw only grips ~{effective_grip_h:.1}mm of solid stock below jaw_top_z={jaw_top_z:.1}mm{notch_note} — nominal jaw band is {nominal_grip_h:.1}mm on a {part_h:.1}mm tall workpiece ({contact_pct:.0}% solid jaw contact). Part may tip or pull out under cutting load."
+        );
+        Some(SimCollision {
+            code: "CNC-SIM06".into(),
+            kind: "insufficient_vise_grip".into(),
+            message: msg,
+            setup_index: sm.index,
+            setup_title: sm.title.clone(),
+            step_index: 0,
+            step_title: "Workholding Setup".into(),
+            move_index: 0,
+            source_line: exp_setup.span.line,
+            tool_name: None,
+            x: r2(cx),
+            y: r2(actual_jaw_y),
+            z: r2(jaw_top_z),
+            dia: None,
+        })
+    };
+
+    if let Some(w) = eval_jaw("Front (-Y)", stock_min[1], true) {
+        sim_warnings.push(w);
+    }
+    if let Some(w) = eval_jaw("Rear (+Y)", stock_max[1], false) {
+        sim_warnings.push(w);
+    }
 }
 
 fn extract_stock_polygon(prog: &ExpandedProgram) -> Option<Vec<(f64, f64)>> {
