@@ -2077,6 +2077,7 @@ pub fn face_mill_boundary_bounds(
 pub fn face_mill_effective_flat_dia(tool: &HashMap<String, EvalVal>) -> f64 {
     let tdia = eval_mm(tool.get("dia")).unwrap_or(50.0);
     let explicit_chamfer = eval_mm(tool.get("lead_chamfer"))
+        .or_else(|| eval_mm(tool.get("corner_rad")))
         .or_else(|| eval_mm(tool.get("corner_radius")))
         .or_else(|| eval_mm(tool.get("nose_rad")));
     let chamfer = if let Some(c) = explicit_chamfer {
