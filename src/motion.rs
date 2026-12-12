@@ -245,6 +245,19 @@ impl Default for LathePostOptions {
     }
 }
 
+/// Companion One-Time Tool Setup G-code generation options (`tool_setup_gcode`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ToolSetupOptions {
+    /// When true, include all used tools in the companion one-time Tool Setup G-code program
+    /// unless explicitly marked `referenced: true` in source or overridden in `tool_referenced_overrides`.
+    pub include_all_tools: bool,
+    /// Explicit per-tool referenced overrides from Studio UI / Tool Crib:
+    /// `true` = already touched off (skip in setup program), `false` = force inclusion.
+    #[serde(default)]
+    pub tool_referenced_overrides: HashMap<String, bool>,
+}
+
 /// Unified compile configuration for `compile_program_with_config` and `compile_ast`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CompileOptions {
@@ -262,6 +275,8 @@ pub struct CompileOptions {
     pub mill3_post: Mill3PostOptions,
     #[serde(default)]
     pub lathe_post: LathePostOptions,
+    #[serde(default)]
+    pub tool_setup: ToolSetupOptions,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

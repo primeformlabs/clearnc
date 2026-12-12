@@ -20,7 +20,8 @@ use crate::certify::{certify_program, CertifyExecOptions, CertifyRequest};
 use crate::diagnostics::ValidationReport;
 use crate::expander::EvalVal;
 use crate::motion::{
-    tooling_map_from_pockets, CompileOptions, LathePostOptions, Mill3PostOptions, ToolingMap,
+    tooling_map_from_pockets, CompileOptions, LathePostOptions, Mill3PostOptions, ToolSetupOptions,
+    ToolingMap,
 };
 use crate::optimizer::OptimizationSummary;
 use crate::schema::build_schema;
@@ -61,6 +62,8 @@ struct CompileReq {
     prove_mode: Option<bool>,
     #[serde(default)]
     safe_restart_blocks: Option<bool>,
+    #[serde(default)]
+    tool_setup: Option<ToolSetupOptions>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -205,6 +208,7 @@ pub fn compile_json(input: &[u8]) -> Result<Vec<u8>, String> {
         resolution: req.resolution,
         mill3_post,
         lathe_post: req.lathe_post.unwrap_or_default(),
+        tool_setup: req.tool_setup.unwrap_or_default(),
     };
     let res = compile_program_with_config_and_pickup(
         &req.source,
@@ -410,6 +414,21 @@ mod tests {
         assert!(prove_nc1.contains("FIRST-ARTICLE PROVING MODE"));
         assert!(prove_nc1.contains("N100 G17 G21 G40 G49 G80 G90 G94"));
         assert!(prove_nc1.contains("PROVE CHECK: Z-APPROACH TO Z"));
+
+        let ts_req = serde_json::to_vec(&serde_json::json!({
+            "source": src,
+            "controller": "mitsubishi_m80",
+            "tool_setup": {
+                "include_all_tools": true,
+                "tool_referenced_overrides": { "fm": true }
+            }
+        }))
+        .unwrap();
+        let ts_val: serde_json::Value =
+            serde_json::from_slice(&compile_json(&ts_req).unwrap()).unwrap();
+        assert_eq!(ts_val["ok"], true);
+        let ts_nc = ts_val["tool_setup_gcode"].as_str().expect("wasm tool_setup_gcode");
+        assert!(!ts_nc.contains("T1 M06 (FM)"), "wasm override must skip fm");
 
         let sim_val: serde_json::Value = serde_json::from_slice(&simulate_json(&v_req).unwrap()).unwrap();
         assert_eq!(sim_val["ok"], true);

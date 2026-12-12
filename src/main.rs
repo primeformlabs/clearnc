@@ -16,7 +16,7 @@ use clearnc::{compile_program_full, simulate_source_full, validate_source_for_co
 fn print_usage() {
     eprintln!(
         "Usage:\n\
-         \x20 clearnc <validate|compile|certify|inspect|trace|simulate> <file.cnc> [--controller|--machine NAME] [--certifier PATH] [--line N] [--strict] [--prove] [--safe-restart] [--setup-card] [--resolution standard|high|ultra] [--json]\n\
+         \x20 clearnc <validate|compile|certify|inspect|trace|simulate> <file.cnc> [--controller|--machine NAME] [--certifier PATH] [--line N] [--strict] [--prove] [--safe-restart] [--setup-card] [--tool-setup] [--resolution standard|high|ultra] [--json]\n\
          \x20 clearnc setup-card <file.cnc> [--format md|json|text] [--machine|--controller NAME] [--prove] [--safe-restart]\n\
          \x20 clearnc schema\n\
          \x20 clearnc examples-json [--examples-dir examples]\n\
@@ -201,6 +201,7 @@ fn main() -> ExitCode {
     let mut safe_restart_blocks = false;
     let mut prove_mode = false;
     let mut emit_setup_card = false;
+    let mut include_all_tool_setup = false;
     let mut output_format: Option<&str> = None;
     let mut i = 1;
     while i < args.len() {
@@ -294,6 +295,9 @@ fn main() -> ExitCode {
             i += 1;
         } else if args[i] == "--setup-card" {
             emit_setup_card = true;
+            i += 1;
+        } else if args[i] == "--tool-setup" {
+            include_all_tool_setup = true;
             i += 1;
         } else if args[i] == "--json" {
             as_json = true;
@@ -397,6 +401,7 @@ fn main() -> ExitCode {
                 || optional_stop
                 || safe_restart_blocks
                 || prove_mode
+                || include_all_tool_setup
                 || !stage_overrides.is_empty()
             {
                 let mut opts = clearnc::motion::CompileOptions {
@@ -411,6 +416,7 @@ fn main() -> ExitCode {
                 opts.mill3_post.safe_restart_blocks = safe_restart_blocks;
                 opts.mill3_post.prove_mode = prove_mode;
                 opts.mill3_post.stage_overrides = stage_overrides.clone();
+                opts.tool_setup.include_all_tools = include_all_tool_setup;
                 clearnc::compile_program_with_config_and_pickup(&source, &opts, None, None)
             } else {
                 compile_program_full(&source, controller, None, None, optimize_override, resolution)
@@ -509,6 +515,7 @@ fn main() -> ExitCode {
                 || optional_stop
                 || safe_restart_blocks
                 || prove_mode
+                || include_all_tool_setup
                 || !stage_overrides.is_empty()
             {
                 let mut opts = clearnc::motion::CompileOptions {
@@ -523,6 +530,7 @@ fn main() -> ExitCode {
                 opts.mill3_post.safe_restart_blocks = safe_restart_blocks;
                 opts.mill3_post.prove_mode = prove_mode;
                 opts.mill3_post.stage_overrides = stage_overrides.clone();
+                opts.tool_setup.include_all_tools = include_all_tool_setup;
                 clearnc::compile_program_with_config_and_pickup(&source, &opts, None, None)
             } else {
                 compile_program_full(&source, controller, None, None, optimize_override, resolution)
