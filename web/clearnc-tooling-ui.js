@@ -268,17 +268,19 @@ export function openToolsAndSetupModal(
                 <th>Display Name</th>
                 <th>${lathe ? 'Type' : 'Category'}</th>
                 <th>Geometry</th>
+                <th>Offset Status</th>
                 <th style="text-align:right;">Actions</th>
               </tr>
             </thead>
             <tbody>
               ${
                 filteredTools.length === 0
-                  ? `<tr><td colspan="6" class="tc-empty">No tools match the current filter. Click <strong>+ Add Tool</strong> to create one.</td></tr>`
+                  ? `<tr><td colspan="7" class="tc-empty">No tools match the current filter. Click <strong>+ Add Tool</strong> to create one.</td></tr>`
                   : filteredTools
                       .map(({ tool, idx }) => {
                         const catVal = lathe ? tool.type : tool.category;
                         const catLabel = categories.find((c) => c.id === catVal)?.label || catVal;
+                        const isRef = Boolean(tool.referenced);
                         return `
                           <tr class="${editingIndex === idx ? 'is-selected' : ''}" data-tc-row="${idx}">
                             <td><span class="tc-code-pill">${escapeHtml(fmtToolCode(tool, activeFlavor))}</span></td>
@@ -286,6 +288,11 @@ export function openToolsAndSetupModal(
                             <td>${escapeHtml(tool.name)}</td>
                             <td><span class="tc-cat-badge">${escapeHtml(catLabel)}</span></td>
                             <td class="tc-geom-cell">${escapeHtml(fmtToolGeometry(tool, activeFlavor))}</td>
+                            <td>
+                              <button type="button" class="tc-ref-badge ${isRef ? 'is-referenced' : 'is-unreferenced'}" data-tc-tool-act="toggle-ref" data-idx="${idx}" aria-pressed="${isRef ? 'true' : 'false'}" title="${isRef ? 'Already Set on machine (auto-skipped in Tool Setup). Click to mark Needs Touch-Off.' : 'Needs Touch-Off (included in Tool Setup). Click to mark Already Set.'}">
+                                ${isRef ? '&#10003; Already Set' : '&#9675; Needs Touch-Off'}
+                              </button>
+                            </td>
                             <td class="tc-row-actions">
                               <button type="button" class="ws-mini-btn" data-tc-tool-act="edit" data-idx="${idx}">Edit</button>
                               <button type="button" class="ws-mini-btn" data-tc-tool-act="dup" data-idx="${idx}">Dup</button>
@@ -475,6 +482,10 @@ export function openToolsAndSetupModal(
                 </label>
               `
           }
+          <label class="tc-check-label tc-ref-field" style="grid-column:1/-1;margin-top:4px;">
+            <input type="checkbox" name="referenced"${tool.referenced ? ' checked' : ''} />
+            <span><strong>Offset Status: Already Set</strong> &mdash; permanently loaded in ${lathe ? 'turret' : 'magazine'} (auto-skip in Tool Setup program)</span>
+          </label>
         </div>
 
         <div class="tc-editor-foot">
@@ -933,7 +944,21 @@ export function openToolsAndSetupModal(
         const crib = getActiveCrib();
         if (!crib || !crib.tools[idx]) return;
 
-        if (act === 'edit') {
+        if (act === 'toggle-ref') {
+          const target = crib.tools[idx];
+          target.referenced = !Boolean(target.referenced);
+          if (editingIndex === idx && draftTool) {
+            draftTool.referenced = target.referenced;
+          }
+          await workspace.saveToolCrib(crib);
+          notifyChange('tool_crib');
+          onToast?.(
+            target.referenced
+              ? `${target.assembly_id} marked Already Set (auto-skipped in Tool Setup)`
+              : `${target.assembly_id} marked Needs Touch-Off (included in Tool Setup)`
+          );
+          render();
+        } else if (act === 'edit') {
           editingIndex = idx;
           draftTool = { ...crib.tools[idx] };
           formErrors = [];
@@ -986,6 +1011,7 @@ export function openToolsAndSetupModal(
         raw[k] = v;
       }
       const lathe = isLatheFlavor(activeFlavor);
+      raw.referenced = Boolean(form.querySelector('input[name="referenced"]')?.checked);
       if (lathe) {
         raw.nose_comp = form.querySelector('input[name="nose_comp"]')?.checked ?? false;
       } else {

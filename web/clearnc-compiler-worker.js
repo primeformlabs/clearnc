@@ -251,6 +251,29 @@ function callNoArgExport(ex, fnName) {
   }
 }
 
+function normalizeCompilePayload(payload) {
+  if (!payload || typeof payload !== 'object') return payload || {};
+  if (!payload.tool_setup || typeof payload.tool_setup !== 'object') return payload;
+  const ts = payload.tool_setup;
+  const overrides = {};
+  if (ts.tool_referenced_overrides instanceof Map) {
+    for (const [k, v] of ts.tool_referenced_overrides.entries()) {
+      if (k && typeof v === 'boolean') overrides[k] = v;
+    }
+  } else if (ts.tool_referenced_overrides && typeof ts.tool_referenced_overrides === 'object') {
+    for (const [k, v] of Object.entries(ts.tool_referenced_overrides)) {
+      if (k && typeof v === 'boolean') overrides[k] = v;
+    }
+  }
+  return {
+    ...payload,
+    tool_setup: {
+      include_all_tools: Boolean(ts.include_all_tools),
+      tool_referenced_overrides: overrides,
+    },
+  };
+}
+
 function callJsonExport(ex, fnName, payload) {
   const encoded = textEncoder.encode(JSON.stringify(payload ?? {}));
   const len = encoded.length;
@@ -395,7 +418,7 @@ self.addEventListener('message', async (event) => {
     if (type === 'compile') {
       const t0 = performance.now();
       const ex = await ensureExports(msg.wasmUrl);
-      const bytes = callJsonExport(ex, 'clearnc_compile', msg.payload);
+      const bytes = callJsonExport(ex, 'clearnc_compile', normalizeCompilePayload(msg.payload));
       const transferSet = new Set();
       const data = parseAndDecodeCompilePayload(bytes, transferSet);
       const transfers = Array.from(transferSet);
@@ -437,7 +460,7 @@ self.addEventListener('message', async (event) => {
 
     if (type === 'compileFull') {
       const t0 = performance.now();
-      const payload = msg.payload || {};
+      const payload = normalizeCompilePayload(msg.payload || {});
       const source = String(payload.source ?? '');
 
       const ex = await ensureExports(msg.wasmUrl);

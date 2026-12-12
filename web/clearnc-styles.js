@@ -1612,6 +1612,106 @@ export const STUDIO_CSS = /* css */ `
   border-bottom-color: var(--red);
   color: var(--text-primary);
 }
+.gc-verify-banner.is-neutral {
+  background: var(--bg-elevated);
+  border-bottom-color: var(--border-strong);
+  color: var(--text-primary);
+}
+.ts-chips-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-top: 6px;
+  border-top: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
+}
+.ts-chips-list {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  flex: 1;
+  min-width: 0;
+}
+.ts-tool-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.35;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color 0.15s, background 0.15s, color 0.15s, opacity 0.15s;
+}
+.ts-tool-chip.is-included {
+  background: color-mix(in srgb, var(--green) 14%, var(--bg-app));
+  border: 1px solid color-mix(in srgb, var(--green) 55%, var(--border-strong));
+  color: var(--text-primary);
+}
+.ts-tool-chip.is-included:hover {
+  background: color-mix(in srgb, var(--green) 22%, var(--bg-app));
+  border-color: var(--green);
+}
+.ts-tool-chip.is-included .ts-chip-icon {
+  color: var(--green);
+  font-weight: 700;
+}
+.ts-tool-chip.is-skipped {
+  background: var(--bg-app);
+  border: 1px dashed var(--border-strong);
+  color: var(--text-muted);
+  opacity: 0.88;
+}
+.ts-tool-chip.is-skipped:hover {
+  border-color: var(--hover-border);
+  color: var(--text-secondary);
+  opacity: 1;
+}
+.ts-chip-code {
+  font-weight: 700;
+}
+.ts-chip-tag {
+  font-family: var(--font-sans, system-ui, sans-serif);
+  font-size: 10px;
+  opacity: 0.85;
+}
+.ts-chips-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.ts-quick-btn {
+  font-family: var(--font-sans, system-ui, sans-serif);
+  font-size: 11px;
+  font-weight: 500;
+  padding: 2px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-app);
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: border-color 0.15s, color 0.15s, background 0.15s;
+}
+.ts-quick-btn:hover:not(:disabled) {
+  border-color: var(--hover-border);
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+.ts-quick-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.ts-empty-state {
+  max-width: 480px;
+  margin: 24px auto;
+  text-align: center;
+  line-height: 1.5;
+}
 .gc-verify-head {
   display: flex;
   align-items: center;
@@ -5136,6 +5236,41 @@ select.btn-ide option {
   border: 1px solid var(--border-strong);
   color: var(--text-secondary);
   white-space: nowrap;
+}
+.tc-ref-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color 0.15s, background 0.15s, color 0.15s;
+}
+.tc-ref-badge.is-referenced {
+  background: var(--green-bg);
+  border: 1px solid color-mix(in srgb, var(--green) 55%, transparent);
+  color: var(--green);
+}
+.tc-ref-badge.is-referenced:hover {
+  border-color: var(--green);
+}
+.tc-ref-badge.is-unreferenced {
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  color: var(--text-secondary);
+}
+.tc-ref-badge.is-unreferenced:hover {
+  border-color: var(--hover-border);
+  color: var(--text-primary);
+}
+.tc-ref-field {
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
 }
 .tc-geom-cell {
   font-family: var(--font-mono);
@@ -10810,8 +10945,42 @@ select.btn-ide option {
   padding-bottom: env(safe-area-inset-bottom);
 }
 
-/* Mobile G-Code: compact verification chrome so more NC lines are visible immediately */
-.studio-root[data-ui="mobile"] .gc-verify-banner.is-ok {
+/* Mobile G-Code: compact verification chrome so more NC lines are visible immediately,
+   while keeping interactive Tool Setup skip chips accessible on mobile */
+.studio-root[data-ui="mobile"] .gc-verify-banner.is-ok:not(.is-tool-setup) {
   display: none !important;
+}
+.studio-root[data-ui="mobile"] .gc-verify-banner.visible.is-tool-setup {
+  display: flex !important;
+  padding: 8px 10px;
+  gap: 6px;
+}
+.studio-root[data-ui="mobile"] .ts-chips-bar {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+}
+.studio-root[data-ui="mobile"] .ts-chips-list {
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
+  padding-bottom: 2px;
+}
+.studio-root[data-ui="mobile"] .ts-chips-list::-webkit-scrollbar {
+  display: none;
+}
+.studio-root[data-ui="mobile"] .ts-tool-chip {
+  flex-shrink: 0;
+  min-height: 28px;
+  padding: 3px 10px;
+  font-size: 11.5px;
+}
+.studio-root[data-ui="mobile"] .ts-chips-actions {
+  justify-content: flex-end;
+}
+.studio-root[data-ui="mobile"] .ts-quick-btn {
+  min-height: 26px;
+  padding: 2px 9px;
+  font-size: 11px;
 }
 `;
