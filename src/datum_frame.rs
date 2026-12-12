@@ -914,14 +914,32 @@ impl CanonicalMachinedPlanes {
                 let initial_top_z = fm_max_from_z.unwrap_or(0.0).max(0.0);
                 let removed = (initial_top_z - tz).max(0.0);
                 let up_axis = ax[2];
+                // On the first full `face_mill` of a canonical face (`!max_face_milled` /
+                // `!min_face_milled`), `from_z` is relative to the raw stock face (`raw_max` /
+                // `raw_min`), NOT a partial `profile_outside` wall cut from a perpendicular
+                // setup — otherwise the allowance gets subtracted twice (GitHub Issue #61).
+                // Taking `.min(cur_max)` / `.max(cur_min)` preserves any tighter finished wall
+                // already established by a deeper `profile_outside`.
                 if sgn[2] > 0 {
-                    self.cur_max[up_axis] =
-                        (self.cur_max[up_axis] - removed).max(self.cur_min[up_axis]);
+                    let base = if self.max_face_milled[up_axis] {
+                        self.cur_max[up_axis]
+                    } else {
+                        self.raw_max[up_axis]
+                    };
+                    self.cur_max[up_axis] = (base - removed)
+                        .min(self.cur_max[up_axis])
+                        .max(self.cur_min[up_axis]);
                     self.max_machined[up_axis] = true;
                     self.max_face_milled[up_axis] = true;
                 } else {
-                    self.cur_min[up_axis] =
-                        (self.cur_min[up_axis] + removed).min(self.cur_max[up_axis]);
+                    let base = if self.min_face_milled[up_axis] {
+                        self.cur_min[up_axis]
+                    } else {
+                        self.raw_min[up_axis]
+                    };
+                    self.cur_min[up_axis] = (base + removed)
+                        .max(self.cur_min[up_axis])
+                        .min(self.cur_max[up_axis]);
                     self.min_machined[up_axis] = true;
                     self.min_face_milled[up_axis] = true;
                 }
