@@ -214,49 +214,24 @@ pub fn max_engagement_to_ae_mm(val: Option<&EvalVal>, tdia: f64) -> Option<f64> 
     }
 }
 
-/// Resolve setup-space 2D stock X/Y bounding box accounting for setup orientation and datum zeros.
+/// Resolve setup-space 2D stock X/Y bounding box in ClearNC's internal stock-center frame
+/// `[-sx/2, +sx/2] × [-sy/2, +sy/2]` (accounting for setup orientation via `setup_rot`).
+///
+/// All pre-shift `mill_3axis` toolpath generators (`adaptive_mill`, `compiler_mill3`),
+/// validators, and unshifted `gouge_verify` checks operate on contours in this internal
+/// stock-center frame; `Mill3DatumFrame::shift_move_in_place()` is the single source of truth
+/// for translating final moves into the active G54/G55/G56/G57 corner/edge work coordinate frame.
 pub fn resolve_setup_stock_box_2d(
     prog: &ExpandedProgram,
     setup: &ExpandedSetup,
     setup_rot: Option<Mat3i>,
 ) -> Option<StockBox2D> {
     if let Some((sx, sy, _)) = crate::motion::setup_stock_dims(prog, setup, setup_rot) {
-        let datum_frame = crate::datum_frame::resolve_mill3_xy_datum(prog, setup);
-        if datum_frame.is_shifted() {
-            return Some(StockBox2D {
-                x_min: -sx * 0.5 + datum_frame.shift_x,
-                x_max: sx * 0.5 + datum_frame.shift_x,
-                y_min: -sy * 0.5 + datum_frame.shift_y,
-                y_max: sy * 0.5 + datum_frame.shift_y,
-            });
-        }
-        let x_zero = setup
-            .datum
-            .get("x_zero")
-            .and_then(EvalVal::as_str)
-            .unwrap_or("stock_center")
-            .to_ascii_lowercase();
-        let y_zero = setup
-            .datum
-            .get("y_zero")
-            .and_then(EvalVal::as_str)
-            .unwrap_or("stock_center")
-            .to_ascii_lowercase();
-        let (x_min, x_max) = match x_zero.as_str() {
-            "left_edge" | "left" | "min_x" => (0.0, sx),
-            "right_edge" | "right" | "max_x" => (-sx, 0.0),
-            _ => (-sx * 0.5, sx * 0.5),
-        };
-        let (y_min, y_max) = match y_zero.as_str() {
-            "front_edge" | "front" | "min_y" => (0.0, sy),
-            "rear_jaw" | "fixed_jaw" | "back_edge" | "max_y" => (-sy, 0.0),
-            _ => (-sy * 0.5, sy * 0.5),
-        };
         return Some(StockBox2D {
-            x_min,
-            x_max,
-            y_min,
-            y_max,
+            x_min: -sx * 0.5,
+            x_max: sx * 0.5,
+            y_min: -sy * 0.5,
+            y_max: sy * 0.5,
         });
     }
     if let Some(EvalVal::List(_)) = prog
@@ -4221,5 +4196,78 @@ fn compile_general_adaptive_levels(
         });
         deepest_cut_z = deepest_cut_z.min(z_next);
         z_cur = z_next;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_setup_stock_box_2d_always_uses_internal_stock_center_frame() {
+        let cases = [
+            ("stock_center", "stock_center"),
+            ("stock_left", "stock_rear"),
+            ("stock_left", "stock_front"),
+            ("part_left", "part_front"),
+            ("part_right", "part_rear"),
+            ("part_left", "part_rear"),
+        ];
+        for (xz, yz) in cases {
+            let src = format!(
+                r#"clearnc v1
+program "StockBoxFrameTest" {{
+  flavor: mill_3axis
+  units: metric
+  material: "6061-T6"
+}}
+stock {{ form: block, size: (120mm, 80mm, 30mm) }}
+tools {{
+  tool em10 {{ pocket: 1, type: flat_end_mill, dia: 10mm, flutes: 3, flute_len: 22mm, reach: 30mm, center_cutting: true }}
+}}
+contour outer {{ rect center: (0mm, 0mm), size: (100mm, 64mm), corner_rad: 5mm }}
+setup "Op 1" (axis: +Z) {{
+  workholding {{ type: vise, grip_z: 6mm, jaw_top_z: -24mm }}
+  datum {{ work_offset: "G54", x_zero: {xz}, y_zero: {yz}, z_zero: stock_top }}
+  safety {{ retract_z: 30mm, clearance_z: 3mm }}
+  step "Outer" {{
+    profile_outside {{ tool: em10, contour: outer, z_top: 0mm, z_bottom: -8mm, step_down: 4mm, speed: 6000 rpm, feed: 1000 mm/min }}
+  }}
+}}
+setup "Op 2 Side +Y" (axis: +Y) {{
+  workholding {{ type: vise, from_setup: 1, flip: stand_back_up, jaw_top_z: -45mm }}
+  datum {{ work_offset: "G55", x_zero: stock_left, y_zero: stock_rear, z_zero: stock_top }}
+  safety {{ retract_z: 30mm, clearance_z: 3mm }}
+  step "No-op" {{
+    dwell {{ seconds: 0.5 }}
+  }}
+}}
+"#
+            );
+            let (_, expanded) = crate::validate_source(&src);
+            let prog = expanded.expect("expanded program");
+
+            // Op 1 (+Z): local stock extents are 120 x 80 -> always [-60, 60] x [-40, 40]
+            let b1 = resolve_setup_stock_box_2d(&prog, &prog.setups[0], None)
+                .expect("Op 1 StockBox2D");
+            assert!(
+                (b1.x_min - (-60.0)).abs() < 1e-6
+                    && (b1.x_max - 60.0).abs() < 1e-6
+                    && (b1.y_min - (-40.0)).abs() < 1e-6
+                    && (b1.y_max - 40.0).abs() < 1e-6,
+                "Op 1 ({xz}/{yz}) returned shifted stock box: {b1:?}"
+            );
+
+            // Op 2 (+Y side flip): local stock extents are 120 x 30 -> always [-60, 60] x [-15, 15]
+            let b2 = resolve_setup_stock_box_2d(&prog, &prog.setups[1], None)
+                .expect("Op 2 StockBox2D");
+            assert!(
+                (b2.x_min - (-60.0)).abs() < 1e-6
+                    && (b2.x_max - 60.0).abs() < 1e-6
+                    && (b2.y_min - (-15.0)).abs() < 1e-6
+                    && (b2.y_max - 15.0).abs() < 1e-6,
+                "Op 2 (+Y side flip) returned shifted stock box: {b2:?}"
+            );
+        }
     }
 }
