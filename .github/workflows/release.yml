@@ -17,18 +17,27 @@ permissions:
   id-token: write
 
 jobs:
+  # Run Rust full test verification, WASM Studio bundle + web verification, and CLI cross-builds
+  # IMMEDIATELY IN PARALLEL on tag push so ClearNC Studio deploys in ~1.5-2 min instead of
+  # waiting ~21-24 min behind serial debug-mode tests, CLI packaging, and Android APK builds.
   verify:
     name: Verify Release Tests
     runs-on: ubuntu-latest
+    env:
+      # Optimize test binaries (without heavy DWARF debuginfo) to cut voxel/physics test
+      # runtime from ~17-19 min (opt-level=0) down to ~2.5-3.5 min.
+      CARGO_PROFILE_TEST_OPT_LEVEL: "2"
+      CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test-opt2
       - run: cargo test --all-targets
 
   build-cli:
     name: Build CLI (${{ matrix.asset }})
-    needs: verify
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -51,7 +60,7 @@ jobs:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
-          key: release-${{ matrix.target }}
+          shared-key: release-${{ matrix.target }}
 
       - name: Install MinGW cross-linker for Windows target
         if: matrix.cross_windows
@@ -95,8 +104,7 @@ jobs:
           path: clearnc-${{ steps.meta.outputs.tag }}-${{ matrix.asset }}.${{ matrix.ext }}
 
   build-wasm-bundle:
-    name: Build WebAssembly Bundle
-    needs: verify
+    name: Build & Verify WebAssembly Studio Bundle
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -107,6 +115,8 @@ jobs:
         with:
           node-version: "22"
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: wasm32-release
 
       - name: Resolve release tag
         id: meta
@@ -114,11 +124,12 @@ jobs:
           TAG="${{ github.event.inputs.tag || github.ref_name }}"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
-      - name: Build & verify WASM bundle
+      - name: Build & verify WASM bundle, Studio JS, 55 machines & cloud backends
         run: |
           cargo build --target wasm32-unknown-unknown --release --lib
           cp target/wasm32-unknown-unknown/release/clearnc.wasm web/clearnc.wasm
           node scripts/ci_web_verify.mjs --bundle-examples
+          node --test deploy/node-team/test/node-team.test.mjs deploy/cloudflare-team/test/team-backend.test.mjs
           STAGE="clearnc-${{ steps.meta.outputs.tag }}-web-wasm"
           mkdir -p "$STAGE"
           cp web/clearnc.wasm web/examples.json "$STAGE/"
@@ -138,9 +149,55 @@ jobs:
         with:
           path: web
 
+  # Decoupled instant Studio deployment: publishes as soon as build-wasm-bundle passes
+  # (fresh WASM + JS syntax + all 55 machines + all 19 examples + PWA/Team/Cloud tests)
+  # without waiting for desktop CLI binaries, Android APK, or GitHub Release asset uploads.
+  deploy-studio:
+    name: Deploy ClearNC Studio to GitHub Pages
+    needs: [build-wasm-bundle]
+    concurrency:
+      group: "pages"
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
+
+      - name: Trigger optional cloud Studio deploy webhook
+        continue-on-error: true
+        env:
+          WEBHOOK_URL: ${{ secrets.CLEARNC_CLOUD_DEPLOY_WEBHOOK }}
+          WEBHOOK_TOKEN: ${{ secrets.CLEARNC_CLOUD_DEPLOY_TOKEN }}
+          RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+          PAGE_URL: ${{ steps.deployment.outputs.page_url }}
+        run: |
+          if [ -z "${WEBHOOK_URL:-}" ]; then
+            echo "CLEARNC_CLOUD_DEPLOY_WEBHOOK not configured; skipping optional cloud deploy ping."
+            exit 0
+          fi
+          AUTH_ARGS=()
+          if [ -n "${WEBHOOK_TOKEN:-}" ]; then
+            AUTH_ARGS=(-H "Authorization: Bearer ${WEBHOOK_TOKEN}")
+          fi
+          PAYLOAD=$(jq -cn \
+            --arg tag "${RELEASE_TAG}" \
+            --arg sha "${GITHUB_SHA}" \
+            --arg ref "${GITHUB_REF}" \
+            --arg page_url "${PAGE_URL}" \
+            '{tag: $tag, sha: $sha, ref: $ref, page_url: $page_url}')
+          curl -fsS --max-time 30 -X POST "$WEBHOOK_URL" \
+            -H "Content-Type: application/json" \
+            "${AUTH_ARGS[@]}" \
+            -d "$PAYLOAD"
+          echo "Cloud Studio deploy webhook notified for ${RELEASE_TAG}."
+
   build-android-apk:
     name: Build Offline Android APK
-    needs: build-wasm-bundle
+    needs: [build-wasm-bundle]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -153,6 +210,17 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
+
+      - name: Cache npm & Gradle dependencies for Android APK
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.npm
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: android-apk-${{ runner.os }}-${{ hashFiles('mobile/capacitor/package.json') }}
+          restore-keys: |
+            android-apk-${{ runner.os }}-
 
       - name: Resolve release tag
         id: meta
@@ -237,7 +305,7 @@ jobs:
 
   publish-release:
     name: Attach Binaries & Checksums to GitHub Release
-    needs: [build-cli, build-wasm-bundle, build-android-apk]
+    needs: [verify, build-cli, build-wasm-bundle, build-android-apk]
     runs-on: ubuntu-latest
     steps:
       - name: Download all release artifacts
@@ -261,18 +329,3 @@ jobs:
           else
             gh release create "$TAG" dist/* --title "ClearNC $TAG" --generate-notes --repo "${{ github.repository }}"
           fi
-
-  deploy-studio:
-    name: Deploy ClearNC Studio to GitHub Pages
-    needs: [publish-release]
-    concurrency:
-      group: "pages"
-      cancel-in-progress: false
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    runs-on: ubuntu-latest
-    steps:
-      - name: Deploy to GitHub Pages
-        id: deployment
-        uses: actions/deploy-pages@v4

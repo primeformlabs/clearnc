@@ -1,0 +1,11 @@
+/sw.js
+  Cache-Control: private, no-cache, must-revalidate
+
+/studio.html
+  Cache-Control: private, no-cache, must-revalidate
+
+/index.html
+  Cache-Control: private, no-cache, must-revalidate
+
+/manifest.webmanifest
+  Cache-Control: private, no-cache, must-revalidate

@@ -1130,7 +1130,7 @@ export function createTeamServer(options = {}) {
 
   // ---- Static Asset Server ----
 
-  function serveStatic(req, res, pathname) {
+  function serveStatic(req, res, pathname, url) {
     let relPath = pathname;
     if (relPath === "/" || relPath === "") {
       if (redirectRootToStudio) {
@@ -1164,13 +1164,27 @@ export function createTeamServer(options = {}) {
     }
     const ext = path.extname(target).toLowerCase();
     const mime = MIME_TYPES[ext] || "application/octet-stream";
-    const isHtml = ext === ".html";
+    const baseName = path.basename(target).toLowerCase();
+    const hasVersionQuery = Boolean(url && url.searchParams && url.searchParams.get("v"));
+    // Never allow Cloudflare/proxy/browser caches to pin HTML entrypoints, sw.js,
+    // manifest.webmanifest, or unversioned examples.json (Cloudflare's default 4h Browser
+    // Cache TTL would otherwise override `public, max-age=300` on sw.js to 14400s!).
+    const isNoCacheEntrypoint =
+      ext === ".html" ||
+      baseName === "sw.js" ||
+      baseName === "manifest.webmanifest" ||
+      (baseName === "examples.json" && !hasVersionQuery);
+    const cacheControl = isNoCacheEntrypoint
+      ? "private, no-cache, must-revalidate"
+      : hasVersionQuery
+        ? "public, max-age=31536000, immutable"
+        : "public, max-age=300";
     const data = fs.readFileSync(target);
     res.writeHead(200, {
       "Content-Type": mime,
       "Content-Length": data.length,
       "X-Robots-Tag": "noindex, nofollow",
-      "Cache-Control": isHtml ? "private, no-cache, must-revalidate" : "public, max-age=300",
+      "Cache-Control": cacheControl,
     });
     if (req.method === "HEAD") {
       res.end();
@@ -3347,7 +3361,7 @@ export function createTeamServer(options = {}) {
 
       // 4. Static ClearNC Studio assets
       if (method === "GET" || method === "HEAD") {
-        return serveStatic(req, res, pathname);
+        return serveStatic(req, res, pathname, url);
       }
 
       res.writeHead(405);

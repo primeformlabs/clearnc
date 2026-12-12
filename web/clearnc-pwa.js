@@ -22,6 +22,8 @@
   let deferredPrompt = null;
   /** @type {ServiceWorker | null} */
   let waitingWorker = null;
+  let updateReadyWithoutWaiting = false;
+  let userRequestedReload = false;
   let reloadingForUpdate = false;
   let installedThisSession = false;
   let promptInFlight = false;
@@ -413,7 +415,7 @@
     const detail = {
       standalone: isStandalone(),
       canShowInstall: canShowInstall(),
-      hasUpdate: Boolean(waitingWorker),
+      hasUpdate: Boolean(waitingWorker) || updateReadyWithoutWaiting,
     };
     try {
       window.dispatchEvent(new CustomEvent('clearnc:pwa-change', { detail }));
@@ -426,17 +428,42 @@
   /* ===== NON-BLOCKING "UPDATE READY · RELOAD" TOAST ===== */
 
   function applyUpdate() {
-    if (!waitingWorker) return false;
-    try {
-      waitingWorker.postMessage({ type: 'SKIP_WAITING' });
-      return true;
-    } catch (_err) {
-      return false;
+    userRequestedReload = true;
+    if (
+      waitingWorker &&
+      waitingWorker.state === 'installed' &&
+      navigator.serviceWorker.controller !== waitingWorker
+    ) {
+      try {
+        waitingWorker.postMessage({ type: 'SKIP_WAITING' });
+        return true;
+      } catch (_err) {
+        // Fall through to direct reload if worker messaging fails
+      }
     }
+    if (
+      updateReadyWithoutWaiting ||
+      (waitingWorker &&
+        (waitingWorker.state === 'activated' ||
+          waitingWorker.state === 'activating' ||
+          navigator.serviceWorker.controller === waitingWorker))
+    ) {
+      if (!reloadingForUpdate) {
+        reloadingForUpdate = true;
+        window.location.reload();
+      }
+      return true;
+    }
+    return false;
   }
 
   function showUpdateToast(worker) {
-    waitingWorker = worker;
+    if (worker && worker.state === 'installed') {
+      waitingWorker = worker;
+    } else {
+      waitingWorker = null;
+      updateReadyWithoutWaiting = true;
+    }
     dispatchPwaChange();
 
     const existing = document.getElementById('clearnc-pwa-update-toast');
@@ -520,15 +547,23 @@
     if (!('serviceWorker' in navigator)) return;
     if (window.location.protocol !== 'https:' && window.location.protocol !== 'http:') return;
 
+    const hadInitialController = Boolean(navigator.serviceWorker.controller);
+
     navigator.serviceWorker.addEventListener('controllerchange', () => {
-      if (reloadingForUpdate) return;
-      reloadingForUpdate = true;
-      window.location.reload();
+      if (!hadInitialController) return;
+      if (userRequestedReload) {
+        if (reloadingForUpdate) return;
+        reloadingForUpdate = true;
+        window.location.reload();
+      } else {
+        // New SW activated cleanly via skipWaiting(); notify active tab without discarding edits.
+        showUpdateToast(null);
+      }
     });
 
     const doRegister = () => {
       navigator.serviceWorker
-        .register('./sw.js', { scope: './' })
+        .register('./sw.js', { scope: './', updateViaCache: 'none' })
         .then((registration) => {
           if (registration.waiting && navigator.serviceWorker.controller) {
             showUpdateToast(registration.waiting);
@@ -543,6 +578,19 @@
               }
             });
           });
+
+          // Automatically re-check for fresh releases when the user returns to this tab or regains network.
+          let lastUpdateCheck = Date.now();
+          const checkForUpdate = () => {
+            const now = Date.now();
+            if (now - lastUpdateCheck < 60000) return;
+            lastUpdateCheck = now;
+            registration.update().catch(() => {});
+          };
+          document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'visible') checkForUpdate();
+          });
+          window.addEventListener('online', checkForUpdate);
         })
         .catch(() => {
           // Non-fatal on restricted origins or private browsing

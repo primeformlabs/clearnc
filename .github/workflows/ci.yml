@@ -12,8 +12,29 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  verify:
-    name: Test Engine, Golden Locks, 18 Machines & WASM Studio
+  test-engine:
+    name: Test Engine, Golden Locks, 55 Machines & Integration Suites
+    runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_TEST_OPT_LEVEL: "2"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test-opt2
+
+      - name: Run full Rust test suite (unit, golden locks, 55 machines, lathe & stepped-bore)
+        run: cargo test --all-targets
+
+  verify-wasm-studio:
+    name: Verify WASM Studio, 55 Machines & Cloud Backends
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -31,14 +52,15 @@ jobs:
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
-
-      - name: Run full Rust test suite (unit, golden locks, 18 machines, lathe & stepped-bore)
-        run: cargo test --all-targets
+        with:
+          shared-key: wasm32-release
 
       - name: Build release WebAssembly engine from source
         run: |
           cargo build --target wasm32-unknown-unknown --release --lib
           cp target/wasm32-unknown-unknown/release/clearnc.wasm web/clearnc.wasm
 
-      - name: Bundle examples and verify Studio JS + all WASM examples
-        run: node scripts/ci_web_verify.mjs --bundle-examples
+      - name: Bundle examples and verify Studio JS + all WASM examples + cloud backends
+        run: |
+          node scripts/ci_web_verify.mjs --bundle-examples
+          node --test deploy/node-team/test/node-team.test.mjs deploy/cloudflare-team/test/team-backend.test.mjs

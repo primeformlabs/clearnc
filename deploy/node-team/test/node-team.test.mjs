@@ -1681,4 +1681,26 @@ describe("Issue #60 — RFC 6455 WS Live Sync, Folders, Trash, Edit Locks, RBAC,
       wsOutsider.close();
     }
   });
+
+  it("serves studio.html, sw.js, manifest.webmanifest, and unversioned examples.json with no-cache, and ?v= assets as immutable", async () => {
+    const htmlRes = await fetch(`${baseUrl}/studio.html`);
+    assert.equal(htmlRes.status, 200);
+    assert.equal(htmlRes.headers.get("cache-control"), "private, no-cache, must-revalidate");
+
+    const swRes = await fetch(`${baseUrl}/sw.js`);
+    assert.equal(swRes.status, 200);
+    assert.equal(swRes.headers.get("cache-control"), "private, no-cache, must-revalidate");
+
+    const manifestRes = await fetch(`${baseUrl}/manifest.webmanifest`);
+    assert.equal(manifestRes.status, 200);
+    assert.equal(manifestRes.headers.get("cache-control"), "private, no-cache, must-revalidate");
+
+    const unversionedExamplesRes = await fetch(`${baseUrl}/examples.json`);
+    assert.equal(unversionedExamplesRes.status, 200);
+    assert.equal(unversionedExamplesRes.headers.get("cache-control"), "private, no-cache, must-revalidate");
+
+    const versionedJsRes = await fetch(`${baseUrl}/clearnc-pwa.js?v=0.24.5`);
+    assert.equal(versionedJsRes.status, 200);
+    assert.equal(versionedJsRes.headers.get("cache-control"), "public, max-age=31536000, immutable");
+  });
 });
