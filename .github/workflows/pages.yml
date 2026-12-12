@@ -4,6 +4,12 @@ name: Deploy ClearNC Studio to GitHub Pages (Manual)
 # so pushing to `main` only runs CI & Lean 4 proofs and never ships unversioned builds.
 on:
   workflow_dispatch:
+    inputs:
+      run_full_rust_tests:
+        description: "Also gate manual deploy on full cargo test --all-targets (adds ~2-3 min)"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -15,8 +21,30 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  verify-rust-tests:
+    name: Optional Full Rust Test Suite
+    if: ${{ inputs.run_full_rust_tests == true }}
+    runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_TEST_OPT_LEVEL: "2"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test-opt2
+
+      - name: Run full test & safety verification suite
+        run: cargo test --all-targets
+
   build-and-verify:
-    name: Build From Source & Verify Before Publish
+    name: Build WASM Studio & Verify Before Publish
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -34,17 +62,18 @@ jobs:
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
-
-      - name: Run full test & safety verification suite
-        run: cargo test --all-targets
+        with:
+          shared-key: wasm32-release
 
       - name: Compile fresh release WebAssembly engine
         run: |
           cargo build --target wasm32-unknown-unknown --release --lib
           cp target/wasm32-unknown-unknown/release/clearnc.wasm web/clearnc.wasm
 
-      - name: Refresh examples bundle & verify Studio JS + 100% of WASM examples
-        run: node scripts/ci_web_verify.mjs --bundle-examples
+      - name: Refresh examples bundle & verify Studio JS + 100% of WASM examples + cloud backends
+        run: |
+          node scripts/ci_web_verify.mjs --bundle-examples
+          node --test deploy/node-team/test/node-team.test.mjs deploy/cloudflare-team/test/team-backend.test.mjs
 
       - name: Setup Pages
         uses: actions/configure-pages@v5
@@ -56,7 +85,8 @@ jobs:
 
   deploy:
     name: Publish to GitHub Pages
-    needs: build-and-verify
+    needs: [build-and-verify, verify-rust-tests]
+    if: ${{ always() && needs.build-and-verify.result == 'success' && (needs.verify-rust-tests.result == 'success' || needs.verify-rust-tests.result == 'skipped') }}
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -65,3 +95,31 @@ jobs:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
+
+      - name: Trigger optional cloud Studio deploy webhook
+        continue-on-error: true
+        env:
+          WEBHOOK_URL: ${{ secrets.CLEARNC_CLOUD_DEPLOY_WEBHOOK }}
+          WEBHOOK_TOKEN: ${{ secrets.CLEARNC_CLOUD_DEPLOY_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          PAGE_URL: ${{ steps.deployment.outputs.page_url }}
+        run: |
+          if [ -z "${WEBHOOK_URL:-}" ]; then
+            echo "CLEARNC_CLOUD_DEPLOY_WEBHOOK not configured; skipping optional cloud deploy ping."
+            exit 0
+          fi
+          AUTH_ARGS=()
+          if [ -n "${WEBHOOK_TOKEN:-}" ]; then
+            AUTH_ARGS=(-H "Authorization: Bearer ${WEBHOOK_TOKEN}")
+          fi
+          PAYLOAD=$(jq -cn \
+            --arg tag "${RELEASE_TAG}" \
+            --arg sha "${GITHUB_SHA}" \
+            --arg ref "${GITHUB_REF}" \
+            --arg page_url "${PAGE_URL}" \
+            '{tag: $tag, sha: $sha, ref: $ref, page_url: $page_url}')
+          curl -fsS --max-time 30 -X POST "$WEBHOOK_URL" \
+            -H "Content-Type: application/json" \
+            "${AUTH_ARGS[@]}" \
+            -d "$PAYLOAD"
+          echo "Cloud Studio deploy webhook notified for ${RELEASE_TAG}."

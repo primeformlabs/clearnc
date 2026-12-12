@@ -97,7 +97,18 @@ function isBypassPath(pathname) {
 
 function isStudioNavigation(request, url) {
   if (request.mode === 'navigate') return true;
-  return url.pathname.endsWith('/studio.html');
+  return url.pathname.endsWith('.html');
+}
+
+function buildFreshNetworkRequest(request) {
+  if (request.mode === 'navigate') {
+    return new Request(request.url, {
+      cache: 'no-cache',
+      credentials: 'same-origin',
+      redirect: 'follow',
+    });
+  }
+  return new Request(request, { cache: 'no-cache' });
 }
 
 function isCacheFirstAsset(url) {
@@ -119,8 +130,11 @@ async function fetchWithTimeout(request, timeoutMs) {
 }
 
 async function precacheResilient(cache, urls) {
+  const requests = urls.map((url) =>
+    url.includes('?v=') ? url : new Request(url, { cache: 'reload' })
+  );
   try {
-    await cache.addAll(urls);
+    await cache.addAll(requests);
     return;
   } catch (_bulkErr) {
     // Fall back to individual fetches so a single optional or transiently missing file
@@ -153,13 +167,18 @@ async function precacheSanitizedExamples(cache) {
 }
 
 self.addEventListener('install', (event) => {
-  // Do NOT call self.skipWaiting() blindly while active edits may be open;
-  // clearnc-pwa.js triggers SKIP_WAITING when the user clicks "Update Ready · Reload".
+  // Activate immediately after precaching so returning users get the newly deployed release
+  // on their very next reload without an old SW lingering in `waiting` state.
+  // clearnc-pwa.js listens for activation/controllerchange and prompts open editing tabs
+  // via the non-blocking "Update Ready · Reload" toast instead of force-reloading active edits.
   event.waitUntil(
-    caches.open(CACHE_NAME).then(async (cache) => {
-      await precacheResilient(cache, PRECACHE_URLS);
-      await precacheSanitizedExamples(cache);
-    })
+    caches
+      .open(CACHE_NAME)
+      .then(async (cache) => {
+        await precacheResilient(cache, PRECACHE_URLS);
+        await precacheSanitizedExamples(cache);
+      })
+      .then(() => self.skipWaiting())
   );
 });
 
@@ -173,6 +192,10 @@ self.addEventListener('activate', (event) => {
           .map((key) => caches.delete(key))
       );
       await self.clients.claim();
+      const clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+      for (const client of clients) {
+        client.postMessage({ type: 'CLEARNC_SW_ACTIVATED', version: CLEARNC_CACHE_VERSION });
+      }
     })()
   );
 });
@@ -199,7 +222,7 @@ self.addEventListener('fetch', (event) => {
       (async () => {
         const cache = await caches.open(CACHE_NAME);
         try {
-          const networkResp = await fetchWithTimeout(request, 3000);
+          const networkResp = await fetchWithTimeout(buildFreshNetworkRequest(request), 3000);
           if (networkResp && networkResp.ok) {
             const sanitized = await stripServerHeader(networkResp);
             await cache.put(request, sanitized);
@@ -224,13 +247,13 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // 2. Navigation & studio.html: network-first with cache fallback (air-gapped cold launch).
+  // 2. Navigation & HTML entrypoints: network-first (bypassing browser max-age cache) with offline cache fallback.
   if (isStudioNavigation(request, url)) {
     event.respondWith(
       (async () => {
         const cache = await caches.open(CACHE_NAME);
         try {
-          const networkResp = await fetchWithTimeout(request, 3500);
+          const networkResp = await fetchWithTimeout(buildFreshNetworkRequest(request), 3500);
           if (networkResp && networkResp.ok && url.pathname.endsWith('/studio.html')) {
             await cache.put('./studio.html', networkResp.clone());
           }
