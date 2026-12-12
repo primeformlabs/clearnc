@@ -8571,6 +8571,36 @@ fn check_xy_datum(
     let frame = crate::datum_frame::resolve_mill3_xy_datum(prog, setup);
     let side_allowances = crate::datum_frame::setup_stock_side_allowances(prog, setup);
 
+    // Reject unresolved `part_left`/`part_right`/`part_front`/`part_rear` datum edges
+    // instead of silently falling back to raw stock bounds (Issue #57).
+    for unres in crate::datum_frame::unresolved_part_datum_edges(prog, setup) {
+        let raw_alt = match unres.edge {
+            "part_left" => "stock_left",
+            "part_right" => "stock_right",
+            "part_front" => "stock_front",
+            "part_rear" => "stock_rear",
+            _ => "stock_center",
+        };
+        let hint = format!(
+            "Machine the {} face in an earlier setup (full-face `face_mill` or `profile_outside`), \
+             or use `{}: {}` / `{}: stock_center` if touching off raw stock.",
+            unres.canonical_face, unres.field, raw_alt, unres.field
+        );
+        report.add_error(
+            "CNC-M15",
+            "unresolved_part_datum_edge",
+            format!(
+                "Datum {}: {} cannot be resolved because no prior setup machined the corresponding canonical {} face. \
+                 ClearNC will not silently fall back to raw stock bounds.",
+                unres.field, unres.edge, unres.canonical_face
+            ),
+            Some(setup.span),
+            Some(setup.title.as_str()),
+            None,
+            Some(hint.as_str()),
+        );
+    }
+
     // Rough Visual Setup Mode: verify stock allowance on all 4 sides exceeds `visual_margin + 2.0mm`.
     if frame.is_rough_visual() {
         let required = frame.visual_margin_mm + crate::datum_frame::ROUGH_VISUAL_EXTRA_ALLOWANCE_MM;
