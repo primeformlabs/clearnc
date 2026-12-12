@@ -184,6 +184,7 @@ export function sanitizeMillTool(raw = {}, fallbackIndex = 1) {
     tool_number: toolNum,
     length_offset_number: lengthOffset,
     diameter_offset_number: diaOffset,
+    referenced: Boolean(raw.referenced),
   };
   if (pitch !== null) out.pitch_mm = pitch;
   if (angleDeg !== null) out.angle_deg = angleDeg;
@@ -220,6 +221,7 @@ export function sanitizeLatheTool(raw = {}, fallbackIndex = 1) {
     mounting,
     tip_direction: tipDirection,
     nose_comp: noseComp,
+    referenced: Boolean(raw.referenced),
   };
 
   if (isInternal) {
@@ -615,6 +617,132 @@ export function extractDeclaredToolNames(source) {
     }
   }
   return names;
+}
+
+function stripClearNcComments(source) {
+  return String(source || '')
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/\/\/[^\n]*/g, '');
+}
+
+/**
+ * Extract explicit `referenced: true|false` declarations from ClearNC source text
+ * (supporting both block-level `tools { referenced: ... }` and per-tool `tool x { referenced: ... }`).
+ * Only tools with an explicit source-level `referenced` value appear in the returned Map.
+ *
+ * @param {string} [source='']
+ * @returns {Map<string, boolean>}
+ */
+export function extractDeclaredToolReferencedMap(source = '') {
+  const result = new Map();
+  const text = stripClearNcComments(source);
+  if (!text) return result;
+
+  // Detect optional block-level `tools { referenced: true|false ... }`
+  let blockReferenced = null;
+  const toolsBlockStart = /\btools\s*\{/g;
+  let bm;
+  while ((bm = toolsBlockStart.exec(text)) !== null) {
+    let depth = 1;
+    let i = bm.index + bm[0].length;
+    let topLevelBody = '';
+    while (i < text.length && depth > 0) {
+      const ch = text[i];
+      if (ch === '{') {
+        depth++;
+      } else if (ch === '}') {
+        depth--;
+      } else if (depth === 1) {
+        topLevelBody += ch;
+      }
+      i++;
+    }
+    const refMatch = topLevelBody.match(/\breferenced\s*:\s*(true|false)\b/);
+    if (refMatch) {
+      blockReferenced = refMatch[1] === 'true';
+    }
+  }
+
+  const re = /\btool\s+(?:"([^"]+)"|([A-Za-z_][A-Za-z0-9_]*))\s*\{([^}]*)\}/g;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    const name = (m[1] || m[2] || '').trim();
+    if (!name) continue;
+    const body = m[3] || '';
+    const refMatch = body.match(/\breferenced\s*:\s*(true|false)\b/);
+    if (refMatch) {
+      result.set(name, refMatch[1] === 'true');
+    } else if (blockReferenced !== null && !result.has(name)) {
+      result.set(name, blockReferenced);
+    }
+  }
+
+  return result;
+}
+
+/**
+ * Build the `tool_referenced_overrides` map (`Record<string, boolean>`) sent in
+ * `CompileReq.tool_setup.tool_referenced_overrides`.
+ *
+ * Layering order (highest priority wins):
+ * 1. Per-job Studio UI overrides (`jobOverrides`: `Map<string, boolean>` or plain object)
+ * 2. Active Tool Crib tools marked `referenced: true` ("Already Set"), matched by
+ *    exact `assembly_id` and normalized tool name against tools declared in `source`.
+ *
+ * Tools marked `referenced: false` in the Tool Crib are NOT emitted into the override map
+ * so explicit source-level `referenced: true` declarations remain respected unless
+ * overridden per job in Studio.
+ *
+ * @param {object|null} crib
+ * @param {string} [source='']
+ * @param {Map<string, boolean>|Record<string, boolean>|null} [jobOverrides=null]
+ * @returns {Record<string, boolean>}
+ */
+export function buildToolReferencedOverrides(crib, source = '', jobOverrides = null) {
+  const overrides = {};
+  const normKey = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+
+  if (crib && Array.isArray(crib.tools) && crib.tools.length > 0) {
+    const refExact = new Set();
+    const refNorm = new Set();
+
+    for (const raw of crib.tools) {
+      if (!raw || !raw.referenced) continue;
+      const id = String(raw.assembly_id || '').trim();
+      if (id) {
+        overrides[id] = true;
+        refExact.add(id);
+        const nk = normKey(id);
+        if (nk) refNorm.add(nk);
+      }
+      const nameNorm = normKey(raw.name);
+      if (nameNorm) refNorm.add(nameNorm);
+    }
+
+    if (source && (refExact.size > 0 || refNorm.size > 0)) {
+      for (const toolName of extractDeclaredToolNames(source)) {
+        if (refExact.has(toolName) || refNorm.has(normKey(toolName))) {
+          overrides[toolName] = true;
+        }
+      }
+    }
+  }
+
+  if (jobOverrides instanceof Map) {
+    for (const [toolName, val] of jobOverrides.entries()) {
+      if (toolName && typeof val === 'boolean') {
+        overrides[toolName] = val;
+      }
+    }
+  } else if (jobOverrides && typeof jobOverrides === 'object') {
+    for (const [toolName, val] of Object.entries(jobOverrides)) {
+      if (toolName && typeof val === 'boolean') {
+        overrides[toolName] = val;
+      }
+    }
+  }
+
+  return overrides;
 }
 
 /**

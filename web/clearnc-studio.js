@@ -32,7 +32,11 @@ import {
   openCertificationModal,
   submitVerificationFailureToGitHub,
 } from './clearnc-certify.js?v=0.24.3';
-import { buildToolOffsetsMap } from './clearnc-tooling.js?v=0.24.3';
+import {
+  buildToolOffsetsMap,
+  buildToolReferencedOverrides,
+  extractDeclaredToolReferencedMap,
+} from './clearnc-tooling.js?v=0.24.3';
 import { ClearNCStepProviderClient } from './clearnc-step-provider.js?v=0.24.3';
 import {
   openToolsAndSetupModal,
@@ -253,6 +257,7 @@ export class ClearNCStudioElement extends HTMLElement {
     this._stageRecoveryOverrides = new Map(); // stageName -> { skip_facing, skip_all_ops, already_at_z_mm, from_z_mm }
     this._stageNames = [];
     this._stageRecoveryOpen = false;
+    this._jobToolRefOverrides = new Map(); // toolName -> boolean (true = Already Set / Skip, false = Needs Touch-Off)
     this._pickupMode = 'manual'; // 'manual' | 'guided_macro' | 'probe'
     this._resolution = 'high';
     this._userPickedResolution = false;
@@ -802,8 +807,11 @@ export class ClearNCStudioElement extends HTMLElement {
     this.setAttribute('theme', val === 'light' ? 'light' : 'dark');
   }
 
-  setSource(text, { compile = true, keepHistory = false } = {}) {
+  setSource(text, { compile = true, keepHistory = false, preserveToolRefOverrides = false } = {}) {
     if (!this.editor) return;
+    if (!preserveToolRefOverrides && this._jobToolRefOverrides) {
+      this._jobToolRefOverrides.clear();
+    }
     this.editor.setValue(text, { silent: true, keepHistory });
     this.programCtx = extractProgramContext(text);
     this.selectedTrace = null;
@@ -845,17 +853,19 @@ export class ClearNCStudioElement extends HTMLElement {
     this._syncExampleEditBar();
   }
 
-  async _executeCompileRequest(seq, source, controller, toolOffsets, mill3Post, resolution) {
+  async _executeCompileRequest(seq, source, controller, toolOffsets, mill3Post, resolution, toolSetup = null) {
     let valJson = null;
     let compJson = null;
     let sim = null;
     let opt = null;
+    const effectiveToolSetup = toolSetup || this._buildToolSetupOptions(source);
 
     if (this._backend === 'wasm') {
       const fullRes = await ClearNCWasm.compileFull({
         source,
         controller: controller || null,
         tool_offsets: toolOffsets,
+        tool_setup: effectiveToolSetup,
         optimize_tool_changes: this._optimizeToolChanges,
         resolution,
         pickup_mode: this._pickupMode,
@@ -886,6 +896,7 @@ export class ClearNCStudioElement extends HTMLElement {
           source,
           controller: controller || null,
           tool_offsets: toolOffsets,
+          tool_setup: effectiveToolSetup,
           optimize_tool_changes: this._optimizeToolChanges,
           resolution,
           pickup_mode: this._pickupMode,
@@ -1000,15 +1011,16 @@ export class ClearNCStudioElement extends HTMLElement {
       );
     }
 
-    // Ensure selected G-code setup key is valid
-    const hasToolSetup = Boolean(compJson?.tool_setup_gcode);
+    // Ensure selected G-code setup key is valid (keep 'tool_setup' accessible whenever >= 1 tool is used)
+    const usedTools = this._getCompiledUsedTools(compJson);
+    const hasToolSetupTab = Boolean(compJson?.tool_setup_gcode) || usedTools.length > 0;
     if (compJson?.gcode && typeof compJson.gcode === 'object') {
       const keys = Object.keys(compJson.gcode);
-      const validKeys = hasToolSetup ? [...keys, 'tool_setup'] : keys;
+      const validKeys = hasToolSetupTab ? [...keys, 'tool_setup'] : keys;
       if (!this._selectedGcodeSetup || !validKeys.includes(this._selectedGcodeSetup)) {
         this._selectedGcodeSetup = keys[0] || null;
       }
-    } else if (hasToolSetup && this._selectedGcodeSetup === 'tool_setup') {
+    } else if (hasToolSetupTab && this._selectedGcodeSetup === 'tool_setup') {
       this._selectedGcodeSetup = 'tool_setup';
     } else {
       this._selectedGcodeSetup = null;
@@ -1058,7 +1070,7 @@ export class ClearNCStudioElement extends HTMLElement {
     }
   }
 
-  async _runResolutionUpgrade(seq, { source, controller, toolOffsets, mill3Post, targetResolution }) {
+  async _runResolutionUpgrade(seq, { source, controller, toolOffsets, mill3Post, toolSetup, targetResolution }) {
     this._upgradeTimer = null;
     if (seq !== this._compileSeq || this._resolution !== targetResolution) return;
     try {
@@ -1068,7 +1080,8 @@ export class ClearNCStudioElement extends HTMLElement {
         controller,
         toolOffsets,
         mill3Post,
-        targetResolution
+        targetResolution,
+        toolSetup
       );
       if (res.superseded || seq !== this._compileSeq || this._resolution !== targetResolution) return;
       this._applyCompileResult(seq, source, res.valJson, res.compJson, res.sim, res.opt, {
@@ -1109,6 +1122,7 @@ export class ClearNCStudioElement extends HTMLElement {
 
     try {
       const toolOffsets = this._getActiveToolOffsets(source);
+      const toolSetup = this._buildToolSetupOptions(source);
       this._syncStageExportSelector(source);
       const mill3Post = this._buildMill3PostOptions();
 
@@ -1118,7 +1132,8 @@ export class ClearNCStudioElement extends HTMLElement {
         controller,
         toolOffsets,
         mill3Post,
-        firstResolution
+        firstResolution,
+        toolSetup
       );
       if (res.superseded || seq !== this._compileSeq) return;
 
@@ -1139,6 +1154,7 @@ export class ClearNCStudioElement extends HTMLElement {
             controller,
             toolOffsets,
             mill3Post,
+            toolSetup,
             targetResolution,
           });
         }, 0);
@@ -3506,8 +3522,17 @@ export class ClearNCStudioElement extends HTMLElement {
   _syncDownloadGcodeButton() {
     if (!this.downloadGcodeBtnEl) return;
     const ext = this._getActiveFileExtension();
+    const isToolSetup = this._selectedGcodeSetup === 'tool_setup';
     this.downloadGcodeBtnEl.textContent = `Download ${ext}`;
-    this.downloadGcodeBtnEl.title = `Download compiled G-code (${ext})`;
+    this.downloadGcodeBtnEl.title = isToolSetup
+      ? `Download one-time Tool Setup G-code (*_tool_setup${ext})`
+      : `Download compiled G-code (${ext})`;
+    const hasActiveNc = Boolean(this._getActiveGcodeString());
+    this.downloadGcodeBtnEl.disabled = !hasActiveNc;
+    if (this.mGcodeDownloadBtnEl) {
+      this.mGcodeDownloadBtnEl.textContent = `⬇ ${ext}`;
+      this.mGcodeDownloadBtnEl.disabled = !hasActiveNc;
+    }
   }
 
   _formatWorkEnvelope(kin) {
@@ -4020,7 +4045,7 @@ export class ClearNCStudioElement extends HTMLElement {
     const gc = this.lastCompile?.gcode;
     const gv = this.lastCompile?.gcode_verification || null;
     if (this.downloadGcodeBtnEl) {
-      this.downloadGcodeBtnEl.disabled = !gc;
+      this.downloadGcodeBtnEl.disabled = !this._getActiveGcodeString();
     }
     if (!badgeEl) return;
     if (!gc) {
@@ -4393,6 +4418,7 @@ export class ClearNCStudioElement extends HTMLElement {
   }
 
   _traceFromGcodeLine(gcodeLine) {
+    if (this._selectedGcodeSetup === 'tool_setup') return;
     const entries = this.lastCompile?.source_map?.entries || [];
     const activeSetupIdx = this._getActiveGcodeSetupIndex();
     const hit = entries.find(
@@ -4447,8 +4473,8 @@ export class ClearNCStudioElement extends HTMLElement {
   }
 
   _getActiveGcodeString() {
-    if (this._selectedGcodeSetup === 'tool_setup' && this.lastCompile?.tool_setup_gcode) {
-      return this.lastCompile.tool_setup_gcode;
+    if (this._selectedGcodeSetup === 'tool_setup') {
+      return this.lastCompile?.tool_setup_gcode || '';
     }
     const gc = this.lastCompile?.gcode;
     if (!gc) return '';
@@ -4460,7 +4486,7 @@ export class ClearNCStudioElement extends HTMLElement {
   }
 
   _getActiveGcodeProgramKey() {
-    if (this._selectedGcodeSetup === 'tool_setup' && this.lastCompile?.tool_setup_gcode) {
+    if (this._selectedGcodeSetup === 'tool_setup') {
       return 'tool_setup';
     }
     const gc = this.lastCompile?.gcode;
@@ -4474,7 +4500,9 @@ export class ClearNCStudioElement extends HTMLElement {
 
   _jumpToGcodeIssue(programKey, gcodeLine) {
     const gc = this.lastCompile?.gcode;
-    if (gc && typeof gc === 'object' && programKey) {
+    if (String(programKey || '').toLowerCase() === 'tool_setup') {
+      this._selectedGcodeSetup = 'tool_setup';
+    } else if (gc && typeof gc === 'object' && programKey) {
       if (Object.prototype.hasOwnProperty.call(gc, programKey)) {
         this._selectedGcodeSetup = programKey;
       } else {
@@ -4498,16 +4526,215 @@ export class ClearNCStudioElement extends HTMLElement {
     }
   }
 
+  _getCompiledUsedTools(compJson = null) {
+    const comp = compJson || this.lastCompile;
+    if (!comp) return [];
+    const cardTools = Array.isArray(comp.setup_card?.tools) ? comp.setup_card.tools : [];
+    const cardByName = new Map();
+    for (const ct of cardTools) {
+      if (ct && ct.name) cardByName.set(ct.name, ct);
+    }
+
+    const mpUsed = Array.isArray(comp.motion_plan?.tools_used) ? comp.motion_plan.tools_used : null;
+    if (mpUsed) {
+      const seen = new Set();
+      const declared = Array.isArray(comp.motion_plan?.tools_declared) ? comp.motion_plan.tools_declared : [];
+      const declaredSlots = comp.motion_plan?.tool_declared_slots || {};
+      const out = [];
+      for (let i = 0; i < mpUsed.length; i++) {
+        const name = mpUsed[i];
+        if (!name || seen.has(name)) continue;
+        seen.add(name);
+        const ct = cardByName.get(name);
+        const slot = declaredSlots[name];
+        const declIdx = declared.indexOf(name);
+        const fallbackNum = declIdx >= 0 ? declIdx + 1 : out.length + 1;
+        const toolNumber = Number(ct?.tool_number ?? slot?.tool_number ?? fallbackNum);
+        const hOffset = Number(ct?.h_offset ?? slot?.length_offset_number ?? toolNumber);
+        out.push({
+          name,
+          toolNumber: Number.isFinite(toolNumber) && toolNumber > 0 ? toolNumber : fallbackNum,
+          hOffset: Number.isFinite(hOffset) && hOffset > 0 ? hOffset : fallbackNum,
+          toolType: ct?.tool_type || '',
+        });
+      }
+      return out;
+    }
+
+    return cardTools
+      .filter((ct) => ct && ct.name)
+      .map((ct, idx) => ({
+        name: ct.name,
+        toolNumber: Number(ct.tool_number) > 0 ? Number(ct.tool_number) : idx + 1,
+        hOffset: Number(ct.h_offset) > 0 ? Number(ct.h_offset) : (Number(ct.tool_number) || idx + 1),
+        toolType: ct.tool_type || '',
+      }));
+  }
+
+  _isToolMarkedReferenced(toolName, source = '') {
+    const src = source || this.source || '';
+    const overrides = this._buildToolReferencedOverrides(null, src);
+    if (Object.prototype.hasOwnProperty.call(overrides, toolName)) {
+      return Boolean(overrides[toolName]);
+    }
+    const sourceRefs = extractDeclaredToolReferencedMap(src);
+    if (sourceRefs.has(toolName)) {
+      return Boolean(sourceRefs.get(toolName));
+    }
+    return false;
+  }
+
   _renderGcodeVerificationBanner(gv) {
     if (!this.gcVerifyBannerEl) return;
-    if (this._selectedGcodeSetup === 'tool_setup' && this.lastCompile?.tool_setup_gcode) {
-      this.gcVerifyBannerEl.className = 'gc-verify-banner visible is-ok';
+    if (this._selectedGcodeSetup === 'tool_setup') {
+      const usedTools = this._getCompiledUsedTools();
+      const toolSetupGcode = this.lastCompile?.tool_setup_gcode || '';
+      const tsProgram = Array.isArray(gv?.programs)
+        ? gv.programs.find((p) => p.program_key === 'tool_setup') || null
+        : null;
+      const tsIssues = Array.isArray(gv?.issues)
+        ? gv.issues.filter((i) => i.program_key === 'tool_setup')
+        : [];
+      const tsErrorIssues = tsIssues.filter((i) => i.severity === 'error');
+      const src = this.source || '';
+
+      const toolStates = usedTools.map((t) => ({
+        ...t,
+        skipped: this._isToolMarkedReferenced(t.name, src),
+      }));
+      const includedCount = toolStates.filter((t) => !t.skipped).length;
+      const allIncluded = toolStates.length > 0 && includedCount === toolStates.length;
+      const allSkipped = toolStates.length > 0 && includedCount === 0;
+
+      const lineCount = toolSetupGcode ? toolSetupGcode.split('\n').length : 0;
+      const hasFailed = Boolean((tsProgram && !tsProgram.ok) || tsErrorIssues.length > 0);
+      const isVerified = Boolean(toolSetupGcode && tsProgram && tsProgram.ok === true && !hasFailed);
+
+      let bannerCls = 'gc-verify-banner visible is-tool-setup';
+      let headline = '';
+      let metaText = '';
+      let actionsHtml = '';
+      let issuesHtml = '';
+
+      if (!toolSetupGcode) {
+        bannerCls += ' is-neutral';
+        headline = `&#9881; One-Time Tool Setup &mdash; All ${usedTools.length} Tool${usedTools.length === 1 ? '' : 's'} Marked Already Set`;
+        metaText = '0 tools in setup program &middot; click any tool chip below to include';
+      } else if (hasFailed) {
+        const errCnt = tsErrorIssues.length || tsProgram?.modal_errors || 1;
+        bannerCls += ' is-error';
+        headline = `&#9888; Tool Setup Verification Failed (${errCnt} error${errCnt === 1 ? '' : 's'}) &mdash; Do Not Run on Machine`;
+        metaText = `${tsProgram?.total_lines || lineCount} lines checked`;
+        actionsHtml = `
+          <button type="button" class="btn-cert-report-inline" data-action="gc-report-github">Report Failed Verification to GitHub</button>
+          <button type="button" class="btn-review-inline" data-action="gc-submit-review">Customize Review</button>
+        `;
+        issuesHtml = tsIssues.length
+          ? `<div class="gc-verify-issues">${tsIssues
+              .map(
+                (iss) => `
+                  <div class="gc-verify-item" data-gc-iss-key="tool_setup" data-gc-iss-line="${iss.gcode_line || 1}">
+                    <span class="gc-verify-item-loc">tool_setup L${iss.gcode_line || 1} [${escapeHtml(iss.code || 'CNC-TS')}]</span>
+                    <span>${escapeHtml(iss.message || '')}</span>
+                  </div>
+                `
+              )
+              .join('')}</div>`
+          : '';
+      } else if (isVerified) {
+        bannerCls += ' is-ok';
+        headline = `&#10003; Tool Setup Verified (${includedCount} of ${usedTools.length} tool${usedTools.length === 1 ? '' : 's'})`;
+        metaText = `${tsProgram.total_lines || lineCount} lines &middot; safety invariants checked &middot; run once at job setup`;
+      } else {
+        bannerCls += ' is-neutral';
+        headline = `&#9881; One-Time Tool Setup (${includedCount} of ${usedTools.length} tool${usedTools.length === 1 ? '' : 's'}) &mdash; Verification Pending`;
+        metaText = `${lineCount} lines &middot; run once at job setup to teach offsets at safe home`;
+      }
+
+      const chipsHtml = toolStates.length > 0
+        ? `
+          <div class="ts-chips-bar" role="group" aria-label="Tools included in Tool Setup program">
+            <div class="ts-chips-list">
+              ${toolStates
+                .map((t) => {
+                  const code = `T${String(t.toolNumber).padStart(2, '0')}`;
+                  const chipTitle = t.skipped
+                    ? `${code} ${t.name}: Already Set (Skipped) — click to include in Tool Setup`
+                    : `${code} ${t.name}: Needs Touch-Off — click to mark Already Set (Skip)`;
+                  return `
+                    <button
+                      type="button"
+                      class="ts-tool-chip ${t.skipped ? 'is-skipped' : 'is-included'}"
+                      data-ts-tool="${escapeHtml(t.name)}"
+                      aria-pressed="${t.skipped ? 'false' : 'true'}"
+                      title="${escapeHtml(chipTitle)}"
+                    >
+                      <span class="ts-chip-icon" aria-hidden="true">${t.skipped ? '&#9675;' : '&#10003;'}</span>
+                      <span class="ts-chip-code">${escapeHtml(code)}</span>
+                      <span class="ts-chip-name">${escapeHtml(t.name)}</span>
+                      ${t.skipped ? '<span class="ts-chip-tag">(Skipped)</span>' : ''}
+                    </button>
+                  `;
+                })
+                .join('')}
+            </div>
+            <div class="ts-chips-actions">
+              <button type="button" class="ts-quick-btn" data-ts-action="select-all"${allIncluded ? ' disabled' : ''} title="Include all used tools in Tool Setup (Needs Touch-Off)">Select All</button>
+              <button type="button" class="ts-quick-btn" data-ts-action="skip-all"${allSkipped ? ' disabled' : ''} title="Mark all used tools Already Set (Skip)">Skip All</button>
+            </div>
+          </div>
+        `
+        : '';
+
+      this.gcVerifyBannerEl.className = bannerCls;
       this.gcVerifyBannerEl.innerHTML = `
         <div class="gc-verify-head">
-          <span>&#9881; One-Time Tool Setup Program (Unreferenced Tools)</span>
-          <span class="gc-verify-meta">Run once at job setup to teach offsets at safe home &middot; then load the main production program</span>
+          <span>${headline}</span>
+          <div class="gc-verify-actions">
+            <span class="gc-verify-meta">${metaText}</span>
+            ${actionsHtml}
+          </div>
         </div>
+        ${chipsHtml}
+        ${issuesHtml}
       `;
+
+      this.gcVerifyBannerEl.querySelectorAll('[data-ts-tool]').forEach((chip) => {
+        chip.addEventListener('click', () => {
+          const tname = chip.dataset.tsTool;
+          if (!tname) return;
+          const currentlySkipped = this._isToolMarkedReferenced(tname, this.source);
+          this._jobToolRefOverrides.set(tname, !currentlySkipped);
+          this.compileNow();
+        });
+      });
+      this.gcVerifyBannerEl.querySelector('[data-ts-action="select-all"]')?.addEventListener('click', () => {
+        for (const t of usedTools) {
+          this._jobToolRefOverrides.set(t.name, false);
+        }
+        this.compileNow();
+      });
+      this.gcVerifyBannerEl.querySelector('[data-ts-action="skip-all"]')?.addEventListener('click', () => {
+        for (const t of usedTools) {
+          this._jobToolRefOverrides.set(t.name, true);
+        }
+        this.compileNow();
+      });
+      this.gcVerifyBannerEl.querySelector('[data-action="gc-report-github"]')?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this._reportVerificationFailureToGitHub();
+      });
+      this.gcVerifyBannerEl.querySelector('[data-action="gc-submit-review"]')?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this._openReviewModal();
+      });
+      this.gcVerifyBannerEl.querySelectorAll('.gc-verify-item').forEach((el) => {
+        el.addEventListener('click', () => {
+          const key = el.dataset.gcIssKey || 'tool_setup';
+          const ln = Number(el.dataset.gcIssLine);
+          this._jumpToGcodeIssue(key, ln);
+        });
+      });
       return;
     }
 
@@ -4665,11 +4892,14 @@ export class ClearNCStudioElement extends HTMLElement {
     );
 
     // Setup switcher buttons for multi-setup programs and/or companion one-time Tool Setup program
-    const hasToolSetup = Boolean(this.lastCompile?.tool_setup_gcode);
+    const usedTools = this._getCompiledUsedTools();
+    const hasToolSetupTab = Boolean(this.lastCompile?.tool_setup_gcode) || usedTools.length > 0;
+    const tsErrCls = failedKeys.has('tool_setup') ? 'has-gc-error' : '';
+    const tsErrMark = failedKeys.has('tool_setup') ? ' !' : '';
     let isMultiSetupBar = false;
     if (typeof gc === 'object') {
       const keys = Object.keys(gc);
-      isMultiSetupBar = keys.length > 1 || hasToolSetup;
+      isMultiSetupBar = keys.length > 1 || hasToolSetupTab;
       const setupBtns = keys
         .map((k) => {
           const active = k === this._selectedGcodeSetup ? 'active' : '';
@@ -4677,8 +4907,8 @@ export class ClearNCStudioElement extends HTMLElement {
           return `<button type="button" class="setup-switch-btn ${active} ${errCls}" data-gc-setup="${escapeHtml(k)}">${escapeHtml(k)}${failedKeys.has(k) ? ' !' : ''}</button>`;
         })
         .join('');
-      const toolSetupBtn = hasToolSetup
-        ? `<button type="button" class="setup-switch-btn ${this._selectedGcodeSetup === 'tool_setup' ? 'active' : ''}" data-gc-setup="tool_setup" title="One-time Tool Touch-Off Setup Program — run once before production">Tool Setup (One-Time)</button>`
+      const toolSetupBtn = hasToolSetupTab
+        ? `<button type="button" class="setup-switch-btn ${this._selectedGcodeSetup === 'tool_setup' ? 'active' : ''} ${tsErrCls}" data-gc-setup="tool_setup" title="One-time Tool Touch-Off Setup Program — run once before production">Tool Setup (One-Time)${tsErrMark}</button>`
         : '';
       this.setupSwitcherEl.innerHTML = setupBtns + toolSetupBtn;
       this.setupSwitcherEl.querySelectorAll('[data-gc-setup]').forEach((btn) => {
@@ -4687,14 +4917,16 @@ export class ClearNCStudioElement extends HTMLElement {
           this._renderGcode();
         });
       });
-    } else if (hasToolSetup) {
+    } else if (hasToolSetupTab) {
       isMultiSetupBar = true;
       const mainLabel = escapeHtml(this.lastCompile?.controller || 'production');
       const mainActive = this._selectedGcodeSetup !== 'tool_setup' ? 'active' : '';
       const setupActive = this._selectedGcodeSetup === 'tool_setup' ? 'active' : '';
+      const mainHasErr = Array.from(failedKeys).some((k) => k !== 'tool_setup');
+      const mainErrCls = mainHasErr ? 'has-gc-error' : '';
       this.setupSwitcherEl.innerHTML =
-        `<button type="button" class="setup-switch-btn ${mainActive}" data-gc-setup="">Production (${mainLabel})</button>` +
-        `<button type="button" class="setup-switch-btn ${setupActive}" data-gc-setup="tool_setup" title="One-time Tool Touch-Off Setup Program — run once before production">Tool Setup (One-Time)</button>`;
+        `<button type="button" class="setup-switch-btn ${mainActive} ${mainErrCls}" data-gc-setup="">Production (${mainLabel})${mainHasErr ? ' !' : ''}</button>` +
+        `<button type="button" class="setup-switch-btn ${setupActive} ${tsErrCls}" data-gc-setup="tool_setup" title="One-time Tool Touch-Off Setup Program — run once before production">Tool Setup (One-Time)${tsErrMark}</button>`;
       this.setupSwitcherEl.querySelectorAll('[data-gc-setup]').forEach((btn) => {
         btn.addEventListener('click', () => {
           this._selectedGcodeSetup = btn.dataset.gcSetup || null;
@@ -4711,7 +4943,7 @@ export class ClearNCStudioElement extends HTMLElement {
     this._renderGcodeVerificationBanner(gv);
 
     const ncText = this._getActiveGcodeString();
-    const lines = ncText.split('\n');
+    const lines = ncText ? ncText.split('\n') : [];
     const certFailed = Boolean(this.lastCertification && this.lastCertification.status === 'failed');
     const certFailCount = certFailed ? (this.lastCertification?.failures?.length || 1) : 0;
     badgeEl.className = 'tab-badge';
@@ -4724,6 +4956,19 @@ export class ClearNCStudioElement extends HTMLElement {
       badgeEl.classList.add('is-clean');
     } else {
       badgeEl.textContent = `${lines.length}L`;
+    }
+
+    if (this.downloadGcodeBtnEl) this.downloadGcodeBtnEl.disabled = !ncText;
+    if (this.mGcodeDownloadBtnEl) this.mGcodeDownloadBtnEl.disabled = !ncText;
+
+    if (this._selectedGcodeSetup === 'tool_setup' && !ncText) {
+      this.traceBannerEl.classList.remove('visible');
+      this.traceBannerEl.classList.remove('is-mobile-explicit');
+      this.gcodeViewerEl.innerHTML =
+        '<div class="empty-state ts-empty-state">All tools marked Already Set &mdash; click any tool chip above to include it in the one-time Tool Setup program.</div>';
+      this._lastActiveGcodeRowEl = null;
+      this._renderedGcodeProgramKey = 'tool_setup';
+      return;
     }
 
     const activeProgKey = this._getActiveGcodeProgramKey();
@@ -4765,7 +5010,9 @@ export class ClearNCStudioElement extends HTMLElement {
     const activeSetupIdx = this._getActiveGcodeSetupIndex();
     const allEntries = this.lastCompile?.source_map?.entries || [];
     const tracedSpans =
-      this.selectedTrace && this.selectedTrace.setup_index === activeSetupIdx
+      this._selectedGcodeSetup !== 'tool_setup' &&
+      this.selectedTrace &&
+      this.selectedTrace.setup_index === activeSetupIdx
         ? allEntries.filter(
             (e) =>
               e.setup_index === activeSetupIdx &&
@@ -5613,11 +5860,29 @@ export class ClearNCStudioElement extends HTMLElement {
     }
   }
 
-  _getActiveToolOffsets(source = '') {
+  _getActiveToolCrib() {
     if (!this.workspace?.isInitialized) return null;
     const flavor = this.programCtx?.flavor || 'mill_3axis';
-    const crib = this.workspace.getActiveToolCrib(flavor);
+    return this.workspace.getActiveToolCrib(flavor);
+  }
+
+  _getActiveToolOffsets(source = '') {
+    const crib = this._getActiveToolCrib();
+    if (!crib) return null;
     return buildToolOffsetsMap(crib, source);
+  }
+
+  _buildToolReferencedOverrides(activeCrib = null, source = '') {
+    const crib = activeCrib !== null ? activeCrib : this._getActiveToolCrib();
+    const src = source || this.source || '';
+    return buildToolReferencedOverrides(crib, src, this._jobToolRefOverrides);
+  }
+
+  _buildToolSetupOptions(source = '') {
+    return {
+      include_all_tools: true,
+      tool_referenced_overrides: this._buildToolReferencedOverrides(null, source),
+    };
   }
 
   _syncStepProviderBadge() {
@@ -10416,7 +10681,7 @@ export class ClearNCStudioElement extends HTMLElement {
     if (this.mGcodeMachineNameEl) this.mGcodeMachineNameEl.textContent = shortMachine;
     if (this.mGcodeDownloadBtnEl) {
       this.mGcodeDownloadBtnEl.textContent = `⬇ ${ext}`;
-      this.mGcodeDownloadBtnEl.disabled = !this.lastCompile?.gcode;
+      this.mGcodeDownloadBtnEl.disabled = !this._getActiveGcodeString();
     }
 
     if (this.mGcodeCertCardEl) {

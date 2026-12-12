@@ -304,8 +304,32 @@ export function terminateWorker() {
 
 /* ===== COALESCED COMPILE EXECUTION ===== */
 
-async function executeRawCompileJob(type, payload) {
+function normalizeCompilePayload(payload) {
+  if (!payload || typeof payload !== 'object') return payload;
+  if (!payload.tool_setup || typeof payload.tool_setup !== 'object') return payload;
+  const ts = payload.tool_setup;
+  const overrides = {};
+  if (ts.tool_referenced_overrides instanceof Map) {
+    for (const [k, v] of ts.tool_referenced_overrides.entries()) {
+      if (k && typeof v === 'boolean') overrides[k] = v;
+    }
+  } else if (ts.tool_referenced_overrides && typeof ts.tool_referenced_overrides === 'object') {
+    for (const [k, v] of Object.entries(ts.tool_referenced_overrides)) {
+      if (k && typeof v === 'boolean') overrides[k] = v;
+    }
+  }
+  return {
+    ...payload,
+    tool_setup: {
+      include_all_tools: Boolean(ts.include_all_tools),
+      tool_referenced_overrides: overrides,
+    },
+  };
+}
+
+async function executeRawCompileJob(type, rawPayload) {
   await initWasm();
+  const payload = normalizeCompilePayload(rawPayload);
 
   if (activeMode === 'worker' && compilerWorker) {
     return await sendWorkerRpc(type, payload);
