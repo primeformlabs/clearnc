@@ -2099,6 +2099,20 @@ fn evaluate_milling_op(
             } else {
                 fam.mill_ap_window(kind, tdia)
             };
+            let fm_explicit_corner_rad = if dk == "step_down" && kind == "face_mill" && fam.work_hardening() {
+                tool.and_then(|t| {
+                    q_val(t.get("corner_rad"), &[Dimension::Length])
+                        .or_else(|| q_val(t.get("corner_radius"), &[Dimension::Length]))
+                        .or_else(|| q_val(t.get("nose_rad"), &[Dimension::Length]))
+                })
+                .filter(|&r| r > 1e-4)
+            } else {
+                None
+            };
+            if let Some(cr) = fm_explicit_corner_rad {
+                ap_min = ap_min.max(cr);
+                ap_max = ap_max.max(ap_min + 0.5);
+            }
             // Couple allowable ap_max with actual peak radial engagement ae (including
             // closed-pocket 100% full-slot opening passes, low-engagement HEM trochoidal
             // peeling, post-pocket light wall finishing) and L/D stickout!
@@ -2180,6 +2194,14 @@ fn evaluate_milling_op(
                 } else {
                     ("optimal".to_string(), None)
                 }
+            } else if let Some(cr) = fm_explicit_corner_rad.filter(|&cr| val < cr - 1e-6) {
+                (
+                    "low".to_string(),
+                    Some(format!(
+                        "Axial depth of cut ({val:.2}mm) is below insert nose radius R{cr:.2}mm in work-hardening {} — insert tip may plow/rub instead of shearing cleanly (recommend >= {cr:.2}mm)",
+                        fam.display_name()
+                    )),
+                )
             } else {
                 evaluate_band(val, ap_min, ap_max, if dk == "peck" { "Peck depth" } else { "Stepdown" }, fam.display_name())
             };

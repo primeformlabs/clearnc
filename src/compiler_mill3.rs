@@ -3194,7 +3194,7 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                         if let Some(ref segs) = staged_segs_opt {
                             let step_down = q_or(op.fields.get("step_down"), 1.0).max(0.1);
                             let force_eq_z = op.fields.get("equal_z_steps").and_then(EvalVal::as_bool).unwrap_or(false);
-                            let fm_z_levels = compute_balanced_z_levels(eff_fz, tz, step_down, force_eq_z);
+                            let fm_z_levels = compute_face_mill_z_levels(eff_fz, tz, step_down, force_eq_z);
                             let ms_emit_cad = op
                                 .fields
                                 .get("_ms_emit_cad")
@@ -15324,6 +15324,47 @@ fn emit_helical_bore_op(
     }
 }
 
+/// Compute Z-step target depths for `face_mill` from `z_top` down to `z_bot` (Issue #58).
+/// Strictly honors `step_down` as a maximum depth-of-cut ceiling (`ap <= step_down`):
+/// - When `force_equal` (`equal_z_steps: true`) OR when naive stepping would leave a tiny
+///   rubbing final sliver (`n_floor >= 1 && rem > 1e-4 && rem <= sd * 0.18`, e.g.
+///   `2.50mm / 0.35mm` leaving a `0.05mm` sliver), balances across
+///   `n = ceil((total - 1e-6) / sd)` equal passes (`eq = total / n <= sd`, e.g. `8 × 0.3125mm`)
+///   instead of absorbing upward into `n_floor` passes that silently exceed `step_down`.
+/// - Otherwise (e.g. `2.50mm / 1.50mm` -> `[1.0, 0.0]` or `5.0mm / 1.7mm` -> `[3.3, 1.6, 0.0]`),
+///   steps down by `sd` so intentional rough+finish depth splits stay intact.
+fn compute_face_mill_z_levels(z_top: f64, z_bot: f64, step_down: f64, force_equal: bool) -> Vec<f64> {
+    let total = z_top - z_bot;
+    if total <= 1e-6 {
+        return Vec::new();
+    }
+    let sd = step_down.max(0.05);
+    let n_floor = ((total + 1e-6) / sd).floor() as usize;
+    let rem = (total - (n_floor as f64) * sd).max(0.0);
+    let has_tiny_sliver = n_floor >= 1 && rem > 1e-4 && rem <= sd * 0.18;
+    if force_equal || has_tiny_sliver {
+        let n = ((total - 1e-6) / sd).ceil().max(1.0) as usize;
+        let eq = total / (n as f64);
+        return (1..=n)
+            .map(|k| {
+                if k == n {
+                    z_bot
+                } else {
+                    ((z_top - eq * (k as f64)) * 10000.0).round() / 10000.0
+                }
+            })
+            .collect();
+    }
+    let mut levels = Vec::new();
+    let mut z_cur = z_top;
+    while z_cur > z_bot + 1e-6 {
+        let z_next = (z_cur - sd).max(z_bot);
+        levels.push(z_next);
+        z_cur = z_next;
+    }
+    levels
+}
+
 /// Compute Z-step target depths from `z_top` down to `z_bot` (Issue #46 Item #1).
 /// Automatically absorbs tiny final slivers (`remainder <= 18%` of `step_down` when `n_full >= 2`,
 /// e.g. `25.0mm` with `step_down: 8.0mm` -> `3 × 8.333mm` instead of wasting a full pass on a 1mm sliver).
@@ -15333,13 +15374,12 @@ fn compute_balanced_z_levels(z_top: f64, z_bot: f64, step_down: f64, force_equal
         return Vec::new();
     }
     let sd = step_down.max(0.05);
-    let n_floor = (total / sd).floor() as usize;
-    let rem = total - (n_floor as f64) * sd;
-    if n_floor >= 2 && rem > 1e-4 && rem <= sd * 0.18 {
-        let eq = total / (n_floor as f64);
-        return (1..=n_floor)
+    if force_equal {
+        let n = ((total - 1e-6) / sd).ceil().max(1.0) as usize;
+        let eq = total / (n as f64);
+        return (1..=n)
             .map(|k| {
-                if k == n_floor {
+                if k == n {
                     z_bot
                 } else {
                     ((z_top - eq * (k as f64)) * 1000.0).round() / 1000.0
@@ -15347,12 +15387,13 @@ fn compute_balanced_z_levels(z_top: f64, z_bot: f64, step_down: f64, force_equal
             })
             .collect();
     }
-    if force_equal {
-        let n = (total / sd).ceil().max(1.0) as usize;
-        let eq = total / (n as f64);
-        return (1..=n)
+    let n_floor = (total / sd).floor() as usize;
+    let rem = total - (n_floor as f64) * sd;
+    if n_floor >= 2 && rem > 1e-4 && rem <= sd * 0.18 {
+        let eq = total / (n_floor as f64);
+        return (1..=n_floor)
             .map(|k| {
-                if k == n {
+                if k == n_floor {
                     z_bot
                 } else {
                     ((z_top - eq * (k as f64)) * 1000.0).round() / 1000.0
@@ -17361,13 +17402,12 @@ fn compile_face_mill_op(
         }
     };
 
-    let mut z_levels: Vec<f64> = Vec::new();
-    let mut z_cur = from_z;
-    while z_cur > to_z + 1e-6 {
-        let z_next = (z_cur - step_down).max(to_z);
-        z_levels.push(z_next);
-        z_cur = z_next;
-    }
+    let force_eq_z = op
+        .fields
+        .get("equal_z_steps")
+        .and_then(EvalVal::as_bool)
+        .unwrap_or(false);
+    let z_levels = compute_face_mill_z_levels(from_z, to_z, step_down, force_eq_z);
     if z_levels.is_empty() {
         return;
     }

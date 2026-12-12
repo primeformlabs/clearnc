@@ -96,7 +96,7 @@ const TOOL_ALLOWED_KEYS: &[&str] = &[
     "reach", "max_reach",
     "shank_dia", "neck_dia", "holder_dia", "holder_len", "holder_stages", "gauge_len", "center_cutting",
     "max_depth", "max_dia", "min_bore", "max_step_over", "spec", "lead_threads", "pitch", "teeth",
-    "angle", "approach", "tip_rad", "nose_rad", "corner_radius", "lead_chamfer", "nose_comp", "tip_direction", "width",
+    "angle", "approach", "lead_angle", "tip_rad", "nose_rad", "corner_rad", "corner_radius", "lead_chamfer", "nose_comp", "tip_direction", "width",
     "hand", "insert", "mounting", "form", "pitch_range", "tip_offset",
     "max_feed", "max_doc", "max_fz", "vc_min", "vc_max", "wiper", "high_feed",
     "material", "coolant_type",
@@ -2454,8 +2454,12 @@ fn validate_blocks_and_tools(
             ("width", &[Dimension::Length][..], SignRule::Positive),
             ("nose_rad", &[Dimension::Length][..], SignRule::NonNeg),
             ("tip_rad", &[Dimension::Length][..], SignRule::NonNeg),
+            ("corner_rad", &[Dimension::Length][..], SignRule::NonNeg),
+            ("corner_radius", &[Dimension::Length][..], SignRule::NonNeg),
+            ("lead_chamfer", &[Dimension::Length][..], SignRule::NonNeg),
             ("angle", &[Dimension::Angle][..], SignRule::Positive),
             ("approach", &[Dimension::Angle][..], SignRule::Positive),
+            ("lead_angle", &[Dimension::Angle][..], SignRule::Positive),
             ("max_step_over", &[Dimension::Percent][..], SignRule::Positive),
             ("max_doc", &[Dimension::Length][..], SignRule::Positive),
             ("max_fz", &[Dimension::FeedPerTooth, Dimension::Length][..], SignRule::Positive),
@@ -2504,6 +2508,23 @@ fn validate_blocks_and_tools(
                                 None,
                                 None,
                                 Some("Specify a valid ISO holder approach angle Kr between 15deg and 165deg (e.g. 95deg for PCLNR/CNMG, 93deg for MVJNR/VNMG, 45deg for chamfering)."),
+                            );
+                        }
+                    }
+                }
+                if k == "lead_angle" {
+                    if let Some(deg) = checked {
+                        if !(5.0..=165.0).contains(&deg) {
+                            report.add_error(
+                                "CNC-U03",
+                                "invalid_lead_angle",
+                                format!(
+                                    "Tool '{tname}' lead_angle ({deg:.1}deg) is outside the physically valid milling range 5deg..=165deg."
+                                ),
+                                None,
+                                None,
+                                None,
+                                Some("Specify a valid face-mill entering/lead angle between 5deg and 165deg (e.g. 90deg for APMT square-shoulder, 45deg for octagonal/octomill, or 10deg–20deg for high-feed cutters)."),
                             );
                         }
                     }
@@ -5775,7 +5796,69 @@ fn validate_milling_cutting_load(
 
     if op.kind == "face_mill" && env.work_hardening {
         if let Some(doc_mm) = eff_ap {
-            if doc_mm < 0.35 - 1e-6 {
+            let explicit_corner_rad = q_val(tool.get("corner_rad"), &[Dimension::Length])
+                .or_else(|| q_val(tool.get("corner_radius"), &[Dimension::Length]))
+                .or_else(|| q_val(tool.get("nose_rad"), &[Dimension::Length]))
+                .filter(|&r| r > 1e-4);
+            let lead_angle_deg = q_val(tool.get("lead_angle"), &[Dimension::Angle])
+                .or_else(|| q_val(tool.get("approach"), &[Dimension::Angle]));
+            let tool_mat = tool
+                .get("material")
+                .and_then(EvalVal::as_str)
+                .unwrap_or(if ttype == "face_mill" { "indexable_carbide" } else { "carbide" })
+                .to_ascii_lowercase();
+            let is_indexable_face_mill = ttype == "face_mill"
+                && (tool_mat.contains("indexable") || tool_mat.contains("carbide") || tool_mat.is_empty());
+
+            if let Some(cr) = explicit_corner_rad {
+                if doc_mm < cr - 1e-6 {
+                    let lead_ctx = lead_angle_deg
+                        .map(|a| format!(" ({a:.0}° lead angle)"))
+                        .unwrap_or_default();
+                    let edge_ctx = lead_angle_deg
+                        .map(|a| format!(" the {a:.0}° straight cutting edge"))
+                        .unwrap_or_else(|| " the straight cutting edge".to_string());
+                    report.add_warning(
+                        "CNC-M14",
+                        "face_mill_min_doc_plowing",
+                        format!(
+                            "Face mill depth of cut (ap={doc_mm:.2}mm) is below insert nose radius R{cr:.2}mm{lead_ctx} on '{tool_name}' in work-hardening {} — insert tip will rub/plow below its nose radius without engaging{edge_ctx}.",
+                            env.name
+                        ),
+                        Some(op.span),
+                        Some(s_title),
+                        Some(st_title),
+                        Some(&format!(
+                            "Increase facing `step_down` to >= {cr:.2}mm (>= 1× insert `corner_rad`) so{edge_ctx} shears cleanly, or switch to a smaller nose radius / sharp ground wiper insert."
+                        )),
+                    );
+                }
+            } else if is_indexable_face_mill {
+                // Default advisory for indexable carbide face mills (typical APMT/SEHT R0.8mm nose radius):
+                // - Roughing / general facing with >= 0.80mm stock span: warn when ap < 0.80mm.
+                // - Thin single-pass finish/skin cut (< 0.80mm total stock): warn when ap < 0.50mm.
+                let is_general_or_rough = cut_span_z.map_or(true, |span| span >= 0.80 - 1e-6);
+                let min_doc_mm = if is_general_or_rough { 0.80 } else { 0.50 };
+                if doc_mm < min_doc_mm - 1e-6 {
+                    let lead_ctx = lead_angle_deg
+                        .map(|a| format!(" ({a:.0}° lead angle)"))
+                        .unwrap_or_default();
+                    report.add_warning(
+                        "CNC-M14",
+                        "face_mill_min_doc_plowing",
+                        format!(
+                            "Face mill depth of cut (ap={doc_mm:.2}mm) is shallow for indexable carbide '{tool_name}'{lead_ctx} in work-hardening {} (recommended >= {min_doc_mm:.2}mm for typical R0.8mm insert nose radius) — inserts may plow/rub and work-harden the surface instead of shearing cleanly.",
+                            env.name
+                        ),
+                        Some(op.span),
+                        Some(s_title),
+                        Some(st_title),
+                        Some(&format!(
+                            "Increase facing `step_down` to >= {min_doc_mm:.2}mm (typical R0.8mm insert nose radius), or declare explicit `corner_rad` on '{tool_name}' if using a sharper R0.4mm / ground finishing wiper insert."
+                        )),
+                    );
+                }
+            } else if doc_mm < 0.35 - 1e-6 {
                 report.add_warning(
                     "CNC-M14",
                     "face_mill_min_doc_plowing",
