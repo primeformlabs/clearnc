@@ -3538,7 +3538,9 @@ fn simulate_mill_setup(
     // (e.g. rough `from_z: 10.0, to_z: 0.80` + finish `from_z: 0.80, to_z: 0.0` = 10.0mm total,
     // NOT max(9.20, 0.80) = 9.20mm!). Ignore selective `boundary:`/`contour:` partial cuts.
     let face_idx = canonical_face_index(crate::motion::mat3i_up_axis_label(setup_rot));
-    let mut face_max_fz: Option<f64> = None;
+    let mut face_max_fz: Option<f64> =
+        q_val(exp_setup.workholding.get("_ms_max_initial_stock_z"), &[Dimension::Length])
+            .filter(|&z| z > 0.0);
     let mut face_min_tz: Option<f64> = None;
     for st in &exp_setup.steps {
         for op in &st.ops {
@@ -3546,11 +3548,32 @@ fn simulate_mill_setup(
                 && op.fields.get("boundary").is_none()
                 && op.fields.get("contour").is_none()
             {
-                if let Some(fz) = q_val(op.fields.get("from_z"), &[Dimension::Length]) {
-                    let tz = q_val(op.fields.get("to_z"), &[Dimension::Length]).unwrap_or(0.0);
-                    if fz > tz + 1e-6 {
+                let op_fz = q_val(op.fields.get("from_z"), &[Dimension::Length]);
+                let op_tz = q_val(op.fields.get("to_z"), &[Dimension::Length]).unwrap_or(0.0);
+                if let Some(EvalVal::List(stage_items)) = op.fields.get("stage_z") {
+                    for it in stage_items {
+                        if let EvalVal::Call { kwargs, .. } = it {
+                            if kwargs.get("skip").and_then(EvalVal::as_bool).unwrap_or(false) {
+                                if let Some(az) = q_val(kwargs.get("already_at_z"), &[Dimension::Length]) {
+                                    face_min_tz = Some(face_min_tz.map_or(az, |p| p.min(az)));
+                                }
+                            } else {
+                                let sfz = q_val(kwargs.get("from_z"), &[Dimension::Length])
+                                    .or(op_fz)
+                                    .unwrap_or(0.0);
+                                let stz = q_val(kwargs.get("to_z"), &[Dimension::Length])
+                                    .unwrap_or(op_tz);
+                                if sfz > stz + 1e-6 {
+                                    face_max_fz = Some(face_max_fz.map_or(sfz, |p| p.max(sfz)));
+                                    face_min_tz = Some(face_min_tz.map_or(stz, |p| p.min(stz)));
+                                }
+                            }
+                        }
+                    }
+                } else if let Some(fz) = op_fz {
+                    if fz > op_tz + 1e-6 {
                         face_max_fz = Some(face_max_fz.map_or(fz, |p| p.max(fz)));
-                        face_min_tz = Some(face_min_tz.map_or(tz, |p| p.min(tz)));
+                        face_min_tz = Some(face_min_tz.map_or(op_tz, |p| p.min(op_tz)));
                     }
                 }
             }
@@ -7246,21 +7269,61 @@ fn infer_mill_stock_box(
     }
     if let Some(poly) = extract_stock_polygon(prog) {
         if let Some((x0, x1, y0, y1)) = polygon_bounds(&poly) {
-            let sz = q_val(
+            let sz_raw = q_val(
                 prog.stock.get("thickness").or_else(|| prog.stock.get("height")),
                 &[Dimension::Length],
             )
             .unwrap_or(25.0);
             let z_top = face_top.or(op_z_top).unwrap_or(0.0).max(0.0);
+            let rot = setup_rot
+                .unwrap_or_else(|| crate::motion::default_rotation_for_axis(&exp_setup.orientation));
+            let rot_inv = crate::motion::mat3i_transpose(rot);
+            let fmap = crate::motion::SetupFaceMapping::from_rot(rot);
+            let rem_pos_x = faced_by_face[canonical_face_index(fmap.right)].max(0.0);
+            let rem_neg_x = faced_by_face[canonical_face_index(fmap.left)].max(0.0);
+            let rem_pos_y = faced_by_face[canonical_face_index(fmap.fixed_jaw)].max(0.0);
+            let rem_neg_y = faced_by_face[canonical_face_index(fmap.movable_jaw)].max(0.0);
+            let rem_neg_z = faced_by_face[canonical_face_index(fmap.down)].max(0.0);
+
+            // Rotate the canonical 3D bounding box of the polygon billet into this setup's frame
+            // so 180° flips and 90° side rotations get exact rotated extents AND 6-face shrinkage.
+            let mut rmin = [f64::INFINITY; 3];
+            let mut rmax = [f64::NEG_INFINITY; 3];
+            for &cx in &[x0, x1] {
+                for &cy in &[y0, y1] {
+                    for &cz in &[-0.5 * sz_raw, 0.5 * sz_raw] {
+                        let p = crate::motion::mat3i_apply_f64(rot_inv, [cx, cy, cz]);
+                        for a in 0..3 {
+                            rmin[a] = rmin[a].min(p[a]);
+                            rmax[a] = rmax[a].max(p[a]);
+                        }
+                    }
+                }
+            }
+            let sz_local = (rmax[2] - rmin[2]).max(1.0);
+            let z_min = if let Some(pt_h) = q_val(exp_setup.datum.get("part_thickness"), &[Dimension::Length]) {
+                -pt_h
+            } else {
+                let prev_z_rem = prev_geom
+                    .filter(|_| matches!(exp_setup.orientation.as_str(), "+Z" | "-Z"))
+                    .map_or(0.0, |pg| pg.removed_top_alw);
+                z_top - (sz_local - rem_neg_z.max(prev_z_rem)).max(1.0)
+            };
             let datum_frame = crate::datum_frame::resolve_mill3_xy_datum(prog, exp_setup);
-            let smin = [x0 + datum_frame.shift_x, y0 + datum_frame.shift_y, z_top - sz];
-            let smax = [x1 + datum_frame.shift_x, y1 + datum_frame.shift_y, z_top];
+            let raw_x_min = rmin[0] + datum_frame.shift_x;
+            let raw_x_max = rmax[0] + datum_frame.shift_x;
+            let raw_y_min = rmin[1] + datum_frame.shift_y;
+            let raw_y_max = rmax[1] + datum_frame.shift_y;
+            let x_min = (raw_x_min + rem_neg_x).min(raw_x_max - 1.0);
+            let x_max = (raw_x_max - rem_pos_x).max(x_min + 1.0);
+            let y_min = (raw_y_min + rem_neg_y).min(raw_y_max - 1.0);
+            let y_max = (raw_y_max - rem_pos_y).max(y_min + 1.0);
             let raw_center = [
-                0.5 * (smin[0] + smax[0]),
-                0.5 * (smin[1] + smax[1]),
-                0.5 * (smin[2] + smax[2]),
+                0.5 * (raw_x_min + raw_x_max),
+                0.5 * (raw_y_min + raw_y_max),
+                z_top - 0.5 * sz_local,
             ];
-            return (smin, smax, raw_center);
+            return ([x_min, y_min, z_min], [x_max, y_max, z_top], raw_center);
         }
     }
 
