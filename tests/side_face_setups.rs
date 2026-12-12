@@ -251,13 +251,13 @@ fn four_face_prismatic_part_op1_op2_op3_op4_mitsubishi_and_fanuc_full_carryover_
         assert_eq!(op2.stock_min, [-50.0, -30.0, -28.0]);
         assert_eq!(op2.stock_max, [50.0, 30.0, 1.0]);
 
-        // Op 3 (+X): rotated stock dims (Lz=30, Ly=60, Lx=100)
-        assert_eq!(op3.stock_min, [-15.0, -30.0, -100.0]);
-        assert_eq!(op3.stock_max, [15.0, 30.0, 0.0]);
+        // Op 3 (+X): rotated stock dims (Lz=30 minus 1mm Op 1 +Z and 1mm Op 2 -Z -> 28mm, Ly=60, Lx=100)
+        assert_eq!(op3.stock_min, [-14.0, -30.0, -100.0]);
+        assert_eq!(op3.stock_max, [14.0, 30.0, 0.0]);
 
-        // Op 4 (-Y): rotated stock dims (Lx=100, Lz=30, Ly=60)
-        assert_eq!(op4.stock_min, [-50.0, -15.0, -60.0]);
-        assert_eq!(op4.stock_max, [50.0, 15.0, 0.0]);
+        // Op 4 (-Y): rotated stock dims (Lx=100, Lz=28 carried over from Op 1 & Op 2, Ly=60)
+        assert_eq!(op4.stock_min, [-50.0, -14.0, -60.0]);
+        assert_eq!(op4.stock_max, [50.0, 14.0, 0.0]);
 
         // 2. Verify full 3D volumetric carryover mesh on Op 3 & Op 4 (tri_count > 0)
         let v3 = op3.volumetric_mesh.as_ref().expect("Op 3 volumetric_mesh");
