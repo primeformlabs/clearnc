@@ -2432,8 +2432,10 @@ export function buildFixtureSolidAndEdgeMesh(M, fullCount, theme = 'dark') {
     const pzTop = M.parallels_top_z_mm - 0.05;
     const pzBot = pzTop - 12.0;
     const parCol = [0.42, 0.47, 0.54];
-    const pYMax = (reseated && inhBounds) ? inhBounds.yMax : closedYMax;
-    const pYMin = (reseated && inhBounds) ? inhBounds.yMin : closedYMin;
+    const parClosedYMax = typeof M.rear_parallel_y_mm === 'number' ? M.rear_parallel_y_mm : closedYMax;
+    const parClosedYMin = typeof M.front_parallel_y_mm === 'number' ? M.front_parallel_y_mm : closedYMin;
+    const pYMax = (reseated && inhBounds) ? inhBounds.yMax : parClosedYMax;
+    const pYMin = (reseated && inhBounds) ? inhBounds.yMin : parClosedYMin;
     const pXMin = (reseated && inhBounds) ? inhBounds.xMin + 2 : xMin + 2;
     const pXMax = (reseated && inhBounds) ? inhBounds.xMax - 2 : xMax - 2;
     const barW = Math.min(8.0, Math.max(4.0, (pYMax - pYMin) * 0.14));

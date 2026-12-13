@@ -152,8 +152,37 @@ fn shallow_jaw_over_op1_stepped_notch_emits_cnc_sim06_and_raising_jaw_clears_it(
         "CNC-SIM06 must propagate into ValidationReport diagnostics"
     );
 
-    // 2. Raising jaw_top_z to -68mm gives ~22mm solid grip above the -90mm step -> clears CNC-SIM06!
-    let deep_src = l_bracket_source(-68.0);
+    // 2. Raising jaw_top_z to -68mm gives ~22mm upper lip above a 22.2mm (50%) bottom air void ->
+    //    must still emit CNC-SIM06 deep-bottom-void overhanging-lip warning!
+    let mid_src = l_bracket_source(-68.0);
+    let mid = compile_program_full(
+        &mid_src,
+        Some("mitsubishi_m80"),
+        None,
+        None,
+        Some(false),
+        Some("standard"),
+    );
+    assert!(mid.ok);
+    let op2_mid = mid
+        .simulation
+        .as_ref()
+        .expect("simulation present")
+        .setups[1]
+        .mill
+        .as_ref()
+        .expect("Op 2 mill sim");
+    assert!(
+        op2_mid
+            .warnings
+            .iter()
+            .any(|w| w.code == "CNC-SIM06" && w.message.contains("bottom air void")),
+        "jaw_top_z=-68mm (~22mm lip above 22.2mm bottom void) must emit CNC-SIM06 overhanging-lip warning, got: {:?}",
+        op2_mid.warnings
+    );
+
+    // 3. Raising jaw_top_z to -45mm gives ~45mm solid grip (~67% of 67.2mm jaw height) -> clears CNC-SIM06!
+    let deep_src = l_bracket_source(-45.0);
     let deep = compile_program_full(
         &deep_src,
         Some("mitsubishi_m80"),
@@ -173,7 +202,7 @@ fn shallow_jaw_over_op1_stepped_notch_emits_cnc_sim06_and_raising_jaw_clears_it(
         .expect("Op 2 mill sim");
     assert!(
         !op2_deep.warnings.iter().any(|w| w.code == "CNC-SIM06"),
-        "raising jaw_top_z to -68mm (~22mm solid grip) should clear CNC-SIM06, got: {:?}",
+        "raising jaw_top_z to -45mm (~45mm solid grip, 67% jaw height) should clear CNC-SIM06, got: {:?}",
         op2_deep.warnings
     );
 }
