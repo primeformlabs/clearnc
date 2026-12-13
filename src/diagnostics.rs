@@ -44,9 +44,9 @@ pub struct DiagnosticAngleCue {
 
 /// Optional 2D/3D spatial anchor + overlay geometry for visualizing a diagnostic
 /// directly on the machined workpiece in ClearNC Studio (both 2D Section and 3D views).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DiagnosticLocation {
-    /// Setup index (0-based) if known; viewer falls back to matching `Diagnostic.setup` title.
+    /// Setup index (1-based) matching `SimulationResult.setups[].setup_index`; viewer falls back to matching `Diagnostic.setup` title.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setup_index: Option<usize>,
     /// Workpiece coordinate (mm):
@@ -57,7 +57,10 @@ pub struct DiagnosticLocation {
     pub z: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dia: Option<f64>,
-    /// Visual overlay style: `"pin"` | `"insert_wedge"` | `"holder_ring"` | `"tap_cone"` | `"zone_ring"`
+    /// Semantic location kind (e.g. `"vise_grip"` for `CNC-SIM06` jaw-contact warnings).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// Visual overlay style: `"pin"` | `"insert_wedge"` | `"holder_ring"` | `"tap_cone"` | `"zone_ring"` | `"vise_grip"`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overlay_kind: Option<String>,
     /// Concise pin callout label (e.g. `"CNC-L15 · Insert clash (4.5mm)"`).
@@ -75,9 +78,54 @@ pub struct DiagnosticLocation {
     /// Optional radius (mm) for milling `holder_ring` / `tap_cone` / `zone_ring` overlays.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub radius_mm: Option<f64>,
-    /// Optional axial/vertical span `[z_lo, z_hi]` (mm) for clash zones or cones.
+    /// Optional axial/vertical span `[z_lo, z_hi]` (mm) for clash zones, cones, or vise-jaw bands.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub z_span: Option<[f64; 2]>,
+    /// Nominal vise-jaw vertical height above parallels/stock bottom (mm) for `kind: "vise_grip"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jaw_height_mm: Option<f64>,
+    /// Solid engaged workpiece height touching the jaw face (mm) for `kind: "vise_grip"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub solid_grip_mm: Option<f64>,
+    /// Percentage of the jaw face contacting solid stock (`0..100`) for `kind: "vise_grip"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contact_pct: Option<f64>,
+}
+
+/// Classify a `Severity::Warning` diagnostic into a shop-floor risk tier:
+/// - `"high"`: physical safety, workholding grip/clamp, clearance, collision, overload, or chatter/deflection hazards
+/// - `"advisory"`: process optimization, allowance, tool-life, or parameter advisories
+pub fn classify_warning_risk_tier(code: &str, rule: &str) -> &'static str {
+    if matches!(
+        rule,
+        "mill_vise_shallow_grip_overhang"
+            | "mill_spindle_overload"
+            | "mill_coupled_load_excessive"
+            | "mill_chatter_deflection"
+            | "lathe_insufficient_chuck_grip"
+            | "lathe_chatter_deflection_risk"
+            | "lathe_tailstock_unretracted"
+            | "tap_tight_bottom_clearance"
+            | "mill_shank_rubbing_warning"
+            | "mill_non_jaw_side_parallels_clearance"
+            | "sim_insufficient_vise_grip"
+            | "sim_unplanned_engagement_spike"
+    ) {
+        return "high";
+    }
+    match code {
+        // Simulation safety / workholding / collision / engagement spike warnings
+        "CNC-SIM01" | "CNC-SIM02" | "CNC-SIM03" | "CNC-SIM04" | "CNC-SIM05" | "CNC-SIM06"
+        // Milling physical safety, clearance, holder/shank, workholding bite/overhang
+        | "CNC-M03" | "CNC-M04" | "CNC-M05" | "CNC-M07" | "CNC-M09" | "CNC-M11" | "CNC-M12"
+        | "CNC-M21" | "CNC-M22"
+        // Lathe physical safety, chuck grip, deflection, tailstock, clearance/collision
+        | "CNC-L11" | "CNC-L12" | "CNC-L13" | "CNC-L14" | "CNC-L15" | "CNC-L16" | "CNC-L22"
+        // 5-axis clearance/safety warnings
+        | "CNC-5X03" | "CNC-5X05" | "CNC-5X07" | "CNC-5X09" | "CNC-5X11" | "CNC-5X12" => "high",
+        // Process, optimization, tolerance, and parameter advisories (CNC-M14, CNC-M15, CNC-M19, CNC-M20, etc.)
+        _ => "advisory",
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -89,6 +137,18 @@ pub struct Diagnostic {
     pub span: Option<SourceSpan>,
     pub setup: Option<String>,
     pub step: Option<String>,
+    /// 1-based setup index matching `SetupMotion.index` / `ProcessHealthOp.setup_index` (`None` for global diagnostics).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_index: Option<usize>,
+    /// 1-based step index within its setup (`None` for program-level or setup-level diagnostics).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_index: Option<usize>,
+    /// Optional workholding stage name (e.g. `"1A"`, `"1B"`) when multi-stage clamping is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage_name: Option<String>,
+    /// Risk tier populated automatically for `Warning` diagnostics (`"high"` | `"advisory"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk_tier: Option<String>,
     pub hint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location: Option<DiagnosticLocation>,
@@ -159,6 +219,10 @@ impl ValidationReport {
             span,
             setup: setup.map(str::to_owned),
             step: step.map(str::to_owned),
+            setup_index: None,
+            step_index: None,
+            stage_name: None,
+            risk_tier: None,
             hint: hint.map(str::to_owned),
             location: None,
         });
@@ -191,6 +255,7 @@ impl ValidationReport {
         }) {
             return;
         }
+        let tier = classify_warning_risk_tier(&code_s, &rule_s).to_string();
         self.diagnostics.push(Diagnostic {
             code: code_s,
             severity: Severity::Warning,
@@ -199,6 +264,10 @@ impl ValidationReport {
             span,
             setup: setup_s,
             step: step_s,
+            setup_index: None,
+            step_index: None,
+            stage_name: None,
+            risk_tier: Some(tier),
             hint: hint.map(str::to_owned),
             location: None,
         });
@@ -238,6 +307,10 @@ impl ValidationReport {
             span,
             setup: setup_s,
             step: step_s,
+            setup_index: None,
+            step_index: None,
+            stage_name: None,
+            risk_tier: None,
             hint: hint.map(str::to_owned),
             location: None,
         });
@@ -247,6 +320,26 @@ impl ValidationReport {
     pub fn attach_last_location(&mut self, loc: DiagnosticLocation) {
         if let Some(last) = self.diagnostics.last_mut() {
             last.location = Some(loc);
+        }
+    }
+
+    /// Attach 1-based setup/step indices and optional stage name to the most recently added diagnostic.
+    pub fn attach_last_hierarchy(
+        &mut self,
+        setup_index: Option<usize>,
+        step_index: Option<usize>,
+        stage_name: Option<String>,
+    ) {
+        if let Some(last) = self.diagnostics.last_mut() {
+            if setup_index.is_some() {
+                last.setup_index = setup_index;
+            }
+            if step_index.is_some() {
+                last.step_index = step_index;
+            }
+            if stage_name.is_some() {
+                last.stage_name = stage_name;
+            }
         }
     }
 

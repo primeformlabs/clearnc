@@ -726,6 +726,100 @@ pub fn validate_program_for_machine(
     } else {
         validate_mill3(prog, m_ref, report);
     }
+
+    enrich_diagnostics_hierarchy(prog, report);
+}
+
+/// Populate 1-based `setup_index`, 1-based `step_index`, optional `stage_name`, and
+/// `location.setup_index` on every diagnostic so Studio can reliably group & order
+/// diagnostics by machining sequence (`Setup 1 -> Setup 2 -> ...`).
+fn enrich_diagnostics_hierarchy(prog: &ExpandedProgram, report: &mut ValidationReport) {
+    fn strip_stage_prefix(title: &str) -> (Option<String>, &str) {
+        if let Some(rest) = title.strip_prefix('[') {
+            if let Some(end) = rest.find(']') {
+                let tag = rest[..end].trim();
+                let stage = tag.split(" - ").next().unwrap_or(tag).trim();
+                let after = rest[end + 1..].trim();
+                if !stage.is_empty() {
+                    return (Some(stage.to_string()), after);
+                }
+            }
+        }
+        (None, title)
+    }
+
+    for d in &mut report.diagnostics {
+        // Resolve setup from explicit `d.setup` title (keep program-level diagnostics at `setup_index: None`).
+        let matched_setup = if let Some(si) = d.setup_index {
+            prog.setups.iter().find(|s| s.index == si)
+        } else if let Some(ref su_title) = d.setup {
+            prog.setups.iter().find(|s| s.title == *su_title)
+        } else {
+            None
+        };
+
+        if let Some(setup) = matched_setup {
+            if d.setup_index.is_none() {
+                d.setup_index = Some(setup.index);
+            }
+            let stage_cfg = crate::workholding_stages::extract_stage_config(&setup.workholding);
+            let known_stage_names: Vec<&str> = stage_cfg
+                .as_ref()
+                .map(|c| c.stages.iter().map(|s| s.name.as_str()).collect())
+                .unwrap_or_default();
+
+            if let Some(ref st_title) = d.step {
+                let (pref_stage, clean_st) = strip_stage_prefix(st_title);
+                if d.stage_name.is_none() {
+                    if let Some(ps) = pref_stage {
+                        if known_stage_names.iter().any(|&kn| kn == ps) {
+                            d.stage_name = Some(ps);
+                        }
+                    }
+                }
+                if d.step_index.is_none() {
+                    let matched_step = setup
+                        .steps
+                        .iter()
+                        .find(|st| st.title == *st_title)
+                        .or_else(|| {
+                            setup.steps.iter().find(|st| {
+                                let (_, st_clean) = strip_stage_prefix(&st.title);
+                                st.title == clean_st || st_clean == clean_st
+                            })
+                        })
+                        .or_else(|| {
+                            let line = d.span.map(|s| s.line).unwrap_or(0);
+                            if line > 0 {
+                                setup.steps.iter().find(|st| {
+                                    st.span.line == line || st.ops.iter().any(|op| op.span.line == line)
+                                })
+                            } else {
+                                None
+                            }
+                        });
+                    if let Some(st) = matched_step {
+                        d.step_index = Some(st.index);
+                    }
+                }
+            } else if d.stage_name.is_none() && !known_stage_names.is_empty() {
+                // Check if message references a declared stage like `Stage '1A'`
+                for &sn in &known_stage_names {
+                    let needle = format!("Stage '{sn}'");
+                    if d.message.contains(&needle) {
+                        d.stage_name = Some(sn.to_string());
+                        break;
+                    }
+                }
+            }
+        }
+
+        if let Some(ref mut loc) = d.location {
+            if loc.setup_index.is_none() {
+                loc.setup_index = d.setup_index;
+            }
+        }
+    }
 }
 
 /// Blade reference edge for parting and grooving tools.
@@ -4512,6 +4606,7 @@ fn validate_turning_profile_accessibility(
             angle_cue,
             radius_mm: None,
             z_span: None,
+            ..Default::default()
         });
     }
 }
@@ -4635,6 +4730,7 @@ fn validate_lathe_cut_deflection(
                 angle_cue: None,
                 radius_mm: Some((res.eff_od_mm * 50.0).round() / 100.0),
                 z_span: None,
+                ..Default::default()
             });
         }
         return;
@@ -4667,6 +4763,7 @@ fn validate_lathe_cut_deflection(
             angle_cue: None,
             radius_mm: Some((res.eff_od_mm * 50.0).round() / 100.0),
             z_span: None,
+            ..Default::default()
         });
     } else if res.ld_ratio > 3.5 + 1e-6 || res.deflection_mm > 0.05 + 1e-6 {
         report.add_warning(
@@ -4694,6 +4791,7 @@ fn validate_lathe_cut_deflection(
             angle_cue: None,
             radius_mm: Some((res.eff_od_mm * 50.0).round() / 100.0),
             z_span: None,
+            ..Default::default()
         });
     }
 }
@@ -5807,10 +5905,48 @@ fn validate_milling_cutting_load(
                 .and_then(EvalVal::as_str)
                 .unwrap_or(if ttype == "face_mill" { "indexable_carbide" } else { "carbide" })
                 .to_ascii_lowercase();
-            let is_indexable_face_mill = ttype == "face_mill"
-                && (tool_mat.contains("indexable") || tool_mat.contains("carbide") || tool_mat.is_empty());
+            let is_solid_endmill = matches!(
+                ttype,
+                "flat_end_mill" | "bull_nose_end_mill" | "end_mill" | "roughing_end_mill" | "ball_end_mill"
+            ) && !tool_mat.contains("indexable");
+            let is_indexable_face_mill = !is_solid_endmill
+                && (ttype == "face_mill" || tool_mat.contains("indexable"));
 
-            if let Some(cr) = explicit_corner_rad {
+            if is_solid_endmill {
+                // Solid carbide / HSS flat or bull-nose endmill facing: sharp ground bottom flutes
+                // shear cleanly down to ~0.10mm (or explicit `corner_rad` if declared on a bull-nose cutter).
+                if let Some(cr) = explicit_corner_rad {
+                    if doc_mm < cr - 1e-6 {
+                        report.add_warning(
+                            "CNC-M14",
+                            "face_mill_min_doc_plowing",
+                            format!(
+                                "Shallow facing skim ({doc_mm:.2}mm) with solid endmill '{tool_name}' is below its corner radius R{cr:.2}mm in work-hardening {} and may rub instead of shearing cleanly.",
+                                env.name
+                            ),
+                            Some(op.span),
+                            Some(s_title),
+                            Some(st_title),
+                            Some(&format!(
+                                "Increase facing `step_down` to >= {cr:.2}mm (>= 1× endmill `corner_rad`) or switch to a sharp-cornered flat endmill for light finishing skims."
+                            )),
+                        );
+                    }
+                } else if doc_mm < 0.10 - 1e-6 {
+                    report.add_warning(
+                        "CNC-M14",
+                        "face_mill_min_doc_plowing",
+                        format!(
+                            "Shallow facing skim ({doc_mm:.2}mm) with solid endmill '{tool_name}' in work-hardening {} may rub instead of shearing cleanly.",
+                            env.name
+                        ),
+                        Some(op.span),
+                        Some(s_title),
+                        Some(st_title),
+                        Some("Increase facing `step_down` to >= 0.10mm so the sharp solid-carbide bottom flutes shear cleanly instead of rubbing."),
+                    );
+                }
+            } else if let Some(cr) = explicit_corner_rad {
                 if doc_mm < cr - 1e-6 {
                     let lead_ctx = lead_angle_deg
                         .map(|a| format!(" ({a:.0}° lead angle)"))
@@ -7111,6 +7247,7 @@ fn validate_lathe(
                                 angle_cue: None,
                                 radius_mm: Some(6.0),
                                 z_span: None,
+                                ..Default::default()
                             });
                         }
                         if let Some(tz) = q_val(op.fields.get("to_z"), &[Dimension::Length]) {
@@ -7196,6 +7333,7 @@ fn validate_lathe(
                                                 angle_cue: None,
                                                 radius_mm: Some((max_bore * 50.0).round() / 100.0),
                                                 z_span: Some([z_lo, z_hi]),
+                                                ..Default::default()
                                             });
                                             break;
                                         }
@@ -7338,6 +7476,7 @@ fn validate_lathe(
                                         angle_cue: None,
                                         radius_mm: Some(r_jaw),
                                         z_span: Some([jfz, jfz + jaw_margin]),
+                                        ..Default::default()
                                     });
                                 }
                             }
@@ -7366,6 +7505,7 @@ fn validate_lathe(
                                     angle_cue: None,
                                     radius_mm: Some(6.0),
                                     z_span: None,
+                                    ..Default::default()
                                 });
                             }
                             let min_bore = q_val(tool.get("min_bore"), &[Dimension::Length, Dimension::Diameter]);
@@ -7676,6 +7816,7 @@ fn validate_lathe(
                                         angle_cue: None,
                                         radius_mm: Some(ddia * 0.5),
                                         z_span: Some([-ddepth, -ddepth + cone_h]),
+                                        ..Default::default()
                                     });
                                 }
                             }
@@ -11511,6 +11652,7 @@ fn validate_mill3(
                                 angle_cue: None,
                                 radius_mm: Some(stage.dia_mm * 0.5),
                                 z_span: Some([z_stage, z_stage + 10.0]),
+                                ..Default::default()
                             });
                         }
                     }
@@ -11562,6 +11704,7 @@ fn validate_mill3(
                                             angle_cue: None,
                                             radius_mm: Some(stage.dia_mm * 0.5),
                                             z_span: Some([z_stage, czone.z_top().max(z_stage + 8.0)]),
+                                            ..Default::default()
                                         });
                                     }
                                 }
@@ -12416,6 +12559,7 @@ fn validate_mill3(
                                         angle_cue: None,
                                         radius_mm: Some(pilot_dia * 0.5),
                                         z_span: Some([eff_z_top - req_hole, eff_z_top - pilot_depth]),
+                                        ..Default::default()
                                     });
                                 }
                                 let prev_diag_len = report.diagnostics.len();
@@ -12448,6 +12592,7 @@ fn validate_mill3(
                                         angle_cue: None,
                                         radius_mm: Some(pilot_dia * 0.5),
                                         z_span: Some([z_hole_bot, z_hole_bot + cone_h]),
+                                        ..Default::default()
                                     });
                                 }
                             }

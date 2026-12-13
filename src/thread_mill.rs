@@ -1498,6 +1498,7 @@ pub fn validate_thread_mill_op(
                     angle_cue: None,
                     radius_mm: Some(pilot_dia * 0.5),
                     z_span: Some([eff_z_top - cut_depth, eff_z_top - pilot_depth]),
+                    ..Default::default()
                 });
             }
         }

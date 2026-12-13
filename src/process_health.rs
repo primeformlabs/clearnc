@@ -76,12 +76,16 @@ pub struct EditableFields {
 pub struct ProcessHealthOp {
     pub setup_index: usize,
     pub setup_title: String,
+    /// Optional workholding stage name (e.g. `"1A"` / `"1B"`) when multi-stage clamping is active; `None` on single-stage setups.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage_name: Option<String>,
     pub step_index: usize,
     pub step_title: String,
     pub op_kind: String,
     pub tool_name: String,
     pub tool_summary: String,
     pub source_line: usize,
+    /// 1-based operation index within its step.
     pub op_index: usize,
     pub speed: ParamGauge,
     pub feed: ParamGauge,
@@ -119,6 +123,9 @@ pub struct ProcessHealthOp {
     pub est_cycle_s: f64,
     /// `"optimal"` | `"caution"` | `"risk"`
     pub overall_status: String,
+    /// Concise 1-line inline reason summarizing why this operation is `"caution"` or `"risk"` (`None` when `"optimal"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_reason: Option<String>,
     pub summary_note: String,
     pub presets: ParamPresets,
     pub editable_fields: EditableFields,
@@ -766,8 +773,13 @@ pub fn evaluate_process_health(
         let setup_max_rpm = q_val(setup.safety.get("max_spindle"), &[Dimension::SpindleSpeed])
             .unwrap_or(machine_max_rpm)
             .min(machine_max_rpm);
+        let stage_names: Vec<String> = crate::workholding_stages::extract_stage_config(&setup.workholding)
+            .filter(|cfg| cfg.stages.len() >= 2)
+            .map(|cfg| cfg.stages.into_iter().map(|s| s.name).collect())
+            .unwrap_or_default();
 
         for step in &setup.steps {
+            let mut step_op_idx: usize = 0;
             for op in &step.ops {
                 // Track live tailstock state across ops in lathe / mill-turn setups
                 if op.kind == "tailstock" {
@@ -863,7 +875,10 @@ pub fn evaluate_process_health(
                     )
                 };
 
-                if let Some(health_op) = evaluated {
+                if let Some(mut health_op) = evaluated {
+                    step_op_idx += 1;
+                    health_op.op_index = step_op_idx;
+                    health_op.stage_name = resolve_op_stage_name(&stage_names, &step.title, op);
                     let idx = ops.len();
                     seen_keys.insert(dedup_key, idx);
                     ops.push(health_op);
@@ -1366,9 +1381,28 @@ fn evaluate_lathe_op(
         power_load_pct,
     );
 
+    let status_reason = build_status_reason(
+        &overall_status,
+        &summary_note,
+        kind,
+        false,
+        fam.display_name(),
+        &speed_gauge,
+        &feed_gauge,
+        doc_gauge.as_ref(),
+        power_load_pct,
+        Some(torque_load_pct),
+        Some(torque_status),
+        deflection_um,
+        deflection_status,
+        None,
+        None,
+    );
+
     Some(ProcessHealthOp {
         setup_index: setup.index,
         setup_title: setup.title.clone(),
+        stage_name: None,
         step_index,
         step_title: step_title.to_string(),
         op_kind: kind.to_string(),
@@ -1395,6 +1429,7 @@ fn evaluate_lathe_op(
         mrr_cm3_min: round2(mrr_cm3_min),
         est_cycle_s: round1(est_cycle_s),
         overall_status,
+        status_reason,
         summary_note,
         presets,
         editable_fields: EditableFields {
@@ -2065,6 +2100,7 @@ fn evaluate_milling_op(
     };
 
     let mut doc_gauge: Option<ParamGauge> = None;
+    let mut is_solid_endmill_facing = false;
     let mut ap_mm = if let Some(p) = tm_phys {
         p.ap_mm
     } else {
@@ -2099,6 +2135,18 @@ fn evaluate_milling_op(
             } else {
                 fam.mill_ap_window(kind, tdia)
             };
+            let tool_mat = tool
+                .and_then(|t| t.get("material"))
+                .and_then(EvalVal::as_str)
+                .unwrap_or(if tool_type == "face_mill" { "indexable_carbide" } else { "carbide" })
+                .to_ascii_lowercase();
+            is_solid_endmill_facing = dk == "step_down"
+                && kind == "face_mill"
+                && matches!(
+                    tool_type,
+                    "flat_end_mill" | "bull_nose_end_mill" | "end_mill" | "roughing_end_mill" | "ball_end_mill"
+                )
+                && !tool_mat.contains("indexable");
             let fm_explicit_corner_rad = if dk == "step_down" && kind == "face_mill" && fam.work_hardening() {
                 tool.and_then(|t| {
                     q_val(t.get("corner_rad"), &[Dimension::Length])
@@ -2109,7 +2157,12 @@ fn evaluate_milling_op(
             } else {
                 None
             };
-            if let Some(cr) = fm_explicit_corner_rad {
+            if is_solid_endmill_facing {
+                // Solid carbide / HSS flat or bull-nose endmill facing: sharp ground bottom flutes
+                // shear cleanly down to 0.10mm (or explicit `corner_rad` if declared).
+                ap_min = fm_explicit_corner_rad.unwrap_or(0.10);
+                ap_max = ap_max.max(ap_min + 0.5);
+            } else if let Some(cr) = fm_explicit_corner_rad {
                 ap_min = ap_min.max(cr);
                 ap_max = ap_max.max(ap_min + 0.5);
             }
@@ -2194,6 +2247,19 @@ fn evaluate_milling_op(
                 } else {
                     ("optimal".to_string(), None)
                 }
+            } else if is_solid_endmill_facing && fam.work_hardening() && val < ap_min - 1e-6 {
+                let note = if let Some(cr) = fm_explicit_corner_rad {
+                    format!(
+                        "Shallow facing skim ({val:.2}mm) with solid endmill '{tool_name}' is below corner radius R{cr:.2}mm in work-hardening {} — may rub instead of shearing cleanly (recommend >= {cr:.2}mm)",
+                        fam.display_name()
+                    )
+                } else {
+                    format!(
+                        "Shallow facing skim ({val:.2}mm) with solid endmill '{tool_name}' in work-hardening {} may rub instead of shearing cleanly (recommend >= {ap_min:.2}mm)",
+                        fam.display_name()
+                    )
+                };
+                ("low".to_string(), Some(note))
             } else if let Some(cr) = fm_explicit_corner_rad.filter(|&cr| val < cr - 1e-6) {
                 (
                     "low".to_string(),
@@ -2447,9 +2513,28 @@ fn evaluate_milling_op(
         }
     }
 
+    let status_reason = build_status_reason(
+        &overall_status,
+        &summary_note,
+        kind,
+        is_solid_endmill_facing,
+        fam.display_name(),
+        &speed_gauge,
+        &feed_gauge,
+        doc_gauge.as_ref(),
+        power_load_pct,
+        Some(torque_load_pct),
+        Some(torque_status),
+        deflection_um,
+        deflection_status,
+        drill_torsion_pct,
+        drill_torsion_status.as_deref(),
+    );
+
     Some(ProcessHealthOp {
         setup_index: setup.index,
         setup_title: setup.title.clone(),
+        stage_name: None,
         step_index,
         step_title: step_title.to_string(),
         op_kind: kind.to_string(),
@@ -2476,6 +2561,7 @@ fn evaluate_milling_op(
         mrr_cm3_min: round2(mrr_cm3_min),
         est_cycle_s: round1(est_cycle_s),
         overall_status,
+        status_reason,
         summary_note,
         presets,
         editable_fields: EditableFields {
@@ -3386,6 +3472,153 @@ fn synthesize_op_summary(
 
     let note = top_issue.unwrap_or_else(|| "All parameters inside optimal window".to_string());
     (status, note)
+}
+
+/// Resolve the owning stage name (`"1A"`, `"1B"`, ...) for an operation inside a multi-stage setup.
+/// Always returns `None` on single-stage setups (`stage_names.len() < 2`).
+fn resolve_op_stage_name(
+    stage_names: &[String],
+    step_title: &str,
+    op: &ExpandedOp,
+) -> Option<String> {
+    if stage_names.len() < 2 {
+        return None;
+    }
+    if let Some(q) = op.fields.get("_ms_stage_index").and_then(EvalVal::as_qty) {
+        let idx = q.value.round() as usize;
+        if let Some(name) = stage_names.get(idx) {
+            return Some(name.clone());
+        }
+    }
+    if let Some(rest) = step_title.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            let tag = rest[..end].trim();
+            let candidate = tag.split(" - ").next().unwrap_or(tag).trim();
+            if let Some(matched) = stage_names.iter().find(|s| s.as_str() == candidate) {
+                return Some(matched.clone());
+            }
+        }
+    }
+    None
+}
+
+/// Build a concise 1-line inline `status_reason` for collapsed Load & Health cards whenever
+/// `overall_status` is `"caution"` or `"risk"` (`None` when `"optimal"`).
+#[allow(clippy::too_many_arguments)]
+fn build_status_reason(
+    overall_status: &str,
+    summary_note: &str,
+    op_kind: &str,
+    is_solid_endmill_facing: bool,
+    mat_name: &str,
+    speed: &ParamGauge,
+    feed: &ParamGauge,
+    doc: Option<&ParamGauge>,
+    power_load_pct: f64,
+    torque_load_pct: Option<f64>,
+    torque_status: Option<&str>,
+    deflection_um: f64,
+    deflection_status: &str,
+    drill_torsion_pct: Option<f64>,
+    drill_torsion_status: Option<&str>,
+) -> Option<String> {
+    if overall_status == "optimal" {
+        return None;
+    }
+    let want_risk = overall_status == "risk";
+
+    // Pass 1 (when overall_status == "risk"): pick the actual risk trigger first.
+    // Pass 2: pick the primary caution trigger.
+    let target_levels: &[bool] = if want_risk { &[true, false] } else { &[false] };
+    for &only_risk in target_levels {
+        if let (Some(tpct), Some(tst)) = (torque_load_pct, torque_status) {
+            if only_risk && tst == "risk" {
+                return Some(format!("Spindle torque {tpct:.0}% exceeds limit"));
+            }
+            if !only_risk && tst == "caution" {
+                return Some(format!("High spindle torque {tpct:.0}%"));
+            }
+        }
+        if only_risk && power_load_pct > 90.0 {
+            return Some(format!("Spindle load {power_load_pct:.0}% exceeds limit"));
+        }
+        if !only_risk && power_load_pct > 70.0 {
+            return Some(format!("High spindle load {power_load_pct:.0}%"));
+        }
+        if let (Some(dpct), Some(dst)) = (drill_torsion_pct, drill_torsion_status) {
+            if (only_risk && dst == "risk") || (!only_risk && dst == "caution") {
+                return Some(format!("Drill torsion {dpct:.0}% of yield"));
+            }
+        }
+        if only_risk && deflection_status == "risk" {
+            return Some(format!("High deflection {deflection_um:.0} µm"));
+        }
+        if !only_risk && deflection_status == "caution" {
+            return Some(format!("Moderate deflection {deflection_um:.0} µm"));
+        }
+        if let Some(dg) = doc {
+            let matches_level = if only_risk {
+                dg.status == "risk"
+            } else {
+                matches!(dg.status.as_str(), "low" | "high" | "risk")
+            };
+            if matches_level {
+                if dg.label == "Peck Depth" {
+                    return Some(if dg.status == "low" {
+                        format!("Shallow peck {:.2}mm in {mat_name}", dg.prog_value)
+                    } else {
+                        format!("Deep peck {:.2}mm in {mat_name}", dg.prog_value)
+                    });
+                }
+                if is_solid_endmill_facing && dg.status == "low" {
+                    return Some(format!("Shallow skim {:.2}mm in {mat_name}", dg.prog_value));
+                }
+                if op_kind == "face_mill" && dg.status == "low" {
+                    return Some(format!("Shallow facing DOC {:.2}mm in {mat_name}", dg.prog_value));
+                }
+                return Some(if dg.status == "low" {
+                    format!("Shallow DOC {:.2}mm in {mat_name}", dg.prog_value)
+                } else {
+                    format!("Heavy DOC {:.2}mm in {mat_name}", dg.prog_value)
+                });
+            }
+        }
+        let speed_match = if only_risk {
+            speed.status == "risk"
+        } else {
+            matches!(speed.status.as_str(), "low" | "high" | "risk")
+        };
+        if speed_match {
+            let dir = if speed.status == "low" { "Low" } else { "High" };
+            if let Some(vc) = speed.actual_vc_m_min {
+                return Some(format!("{dir} cutting speed {vc:.0} m/min"));
+            }
+            return Some(format!("{dir} speed {:.0} {}", speed.prog_value, speed.prog_unit));
+        }
+        let feed_match = if only_risk {
+            feed.status == "risk"
+        } else {
+            matches!(feed.status.as_str(), "low" | "high" | "risk")
+        };
+        if feed_match {
+            let dir = if feed.status == "low" { "Low" } else { "High" };
+            if let Some(fz) = feed.actual_fz_mm_tooth {
+                return Some(format!("{dir} chip load {fz:.3} mm/t"));
+            }
+            return Some(format!("{dir} feed {:.2} {}", feed.prog_value, feed.prog_unit));
+        }
+    }
+
+    let concise = summary_note
+        .split(" — ")
+        .next()
+        .unwrap_or(summary_note)
+        .trim();
+    if concise.is_empty() {
+        Some(if want_risk { "Parameter risk".into() } else { "Parameter caution".into() })
+    } else {
+        Some(concise.to_string())
+    }
 }
 
 fn classify_is_milling_op(flavor: &str, op_kind: &str, tool: Option<&HashMap<String, EvalVal>>) -> bool {
