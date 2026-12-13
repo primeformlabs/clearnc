@@ -988,14 +988,16 @@ function buildFixtureSolidMesh(M, fullCount) {
   // Vise jaws (matte dark-bronze / anodized industrial orange-steel)
   if (M.jaw_top_z_mm != null && M.workholding_type === 'vise') {
     const jz = M.jaw_top_z_mm;
+    const jawYMax = typeof M.rear_jaw_y_mm === 'number' ? M.rear_jaw_y_mm : yMax;
+    const jawYMin = typeof M.front_jaw_y_mm === 'number' ? M.front_jaw_y_mm : yMin;
     const pad = 10.0;
     const gap = 0.05; // eliminates Z-fighting against the stock perimeter skirt
     const vr = 0.76, vg = 0.42, vb = 0.16;
     if (jz > zMin - 5.9) {
       // Rear (+Y) vise jaw
-      appendSolidBox3D(verts, xMin - 4, xMax + 4, yMax + gap, yMax + gap + pad, zMin - 6, jz, vr, vg, vb);
+      appendSolidBox3D(verts, xMin - 4, xMax + 4, jawYMax + gap, jawYMax + gap + pad, zMin - 6, jz, vr, vg, vb);
       // Front (-Y) vise jaw
-      appendSolidBox3D(verts, xMin - 4, xMax + 4, yMin - gap - pad, yMin - gap, zMin - 6, jz, vr, vg, vb);
+      appendSolidBox3D(verts, xMin - 4, xMax + 4, jawYMin - gap - pad, jawYMin - gap, zMin - 6, jz, vr, vg, vb);
     }
   }
 
@@ -11760,6 +11762,8 @@ export class ClearNCVisualizer {
         this.theme,
         M.workholding_type || '',
         M.jaw_top_z_mm ?? '',
+        M.front_jaw_y_mm ?? '',
+        M.rear_jaw_y_mm ?? '',
         M.parallels_top_z_mm ?? '',
         M.vise_stop_x_mm ?? '',
         reseatedFlag,
@@ -11814,11 +11818,13 @@ export class ClearNCVisualizer {
 
       if (this.showFixtures && M.jaw_top_z_mm != null && M.workholding_type === 'vise') {
         const jz = M.jaw_top_z_mm;
+        const jawYMax = typeof M.rear_jaw_y_mm === 'number' ? M.rear_jaw_y_mm : yMax;
+        const jawYMin = typeof M.front_jaw_y_mm === 'number' ? M.front_jaw_y_mm : yMin;
         const pad = 10;
-        this._drawBox3D(ctx, project, xMin - 4, xMax + 4, yMax + 0.05, yMax + 0.05 + pad, zMin - 6, jz,
+        this._drawBox3D(ctx, project, xMin - 4, xMax + 4, jawYMax + 0.05, jawYMax + 0.05 + pad, zMin - 6, jz,
           isDark ? 'rgba(251, 146, 60, 0.22)' : 'rgba(234, 88, 12, 0.18)',
           'rgba(251, 146, 60, 0.65)');
-        this._drawBox3D(ctx, project, xMin - 4, xMax + 4, yMin - 0.05 - pad, yMin - 0.05, zMin - 6, jz,
+        this._drawBox3D(ctx, project, xMin - 4, xMax + 4, jawYMin - 0.05 - pad, jawYMin - 0.05, zMin - 6, jz,
           isDark ? 'rgba(251, 146, 60, 0.22)' : 'rgba(234, 88, 12, 0.18)',
           'rgba(251, 146, 60, 0.65)');
       }
