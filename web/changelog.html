@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.24.10" />
+  <link rel="stylesheet" href="./landing.css?v=0.24.11" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.24.10</span>
+        <span class="brand-tag">v0.24.11</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.24.10
+            Release Notes &middot; ClearNC v0.24.11
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -83,7 +83,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 57 of 57 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 58 of 58 releases</span>
         </div>
       </div>
     </section>
@@ -125,8 +125,39 @@
           </article>
           -->
 
-          <!-- ===== v0.24.10 (LATEST): Standardized 4-Level Collapsible Hierarchy, Clickable Health/Diagnostic Filters & Tool-Aware Warning Tiers ===== -->
-          <article id="v0.24.10" class="release-entry latest" data-categories="language gcode sim">
+          <!-- ===== v0.24.11 (LATEST): Interactive Auto-Compare Health Cards, Pocket HEM Physics, Live 3D Carryover Playback & Autocomplete Fixes ===== -->
+          <article id="v0.24.11" class="release-entry latest" data-categories="language gcode sim">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.24.11" target="_blank" rel="noopener noreferrer">v0.24.11</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 13, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-sim">Live 3D Playback</span>
+                <span class="release-tag tag-gcode">Pocket HEM Physics</span>
+                <span class="release-tag tag-language">Auto-Compare &amp; Editor</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Interactive Auto-Compare, Pocket HEM Physics, Live 3D Carryover &amp; Autocomplete</span>
+                  <h2>Interactive Auto-Compare Health Cards, Pocket HEM Cycle-Time Physics, Live 3D Carryover Playback &amp; Autocomplete Fixes</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge added">Added</span><span><strong>Resolved Operation Recipe, Program-Level Auto All &amp; Interactive Auto-Compare Health Cards:</strong> Adds operation-level <strong>Use Auto</strong> and program-level <strong>Auto All&hellip;</strong> with live cycle-time impact preview and <strong>Keep Finishing Overrides</strong>, plus operation-aware full parameter controls in Load &amp; Health cards with instant cached All-Auto benchmark comparison, live What-If preview before single-undo Apply/Reset, and automatic editor scroll &amp; highlight on card expand.</span></li>
+                <li><span class="change-badge improved">Improved</span><span><strong>Pocket Auto-Defaults &amp; HEM Cycle-Time Physics:</strong> Fixes context-coupled Auto previews, automatically engages High-Efficiency Milling (HEM) on deep/open work-hardening pockets, eliminates micro-sliver final Z-levels, speeds up cleared-air returns, and aligns fallback defaults so Auto cycle times scale monotonically with step-over and step-down.</span></li>
+                <li><span class="change-badge fixed">Fixed</span><span><strong>Live 3D Playback Carryover &amp; Immediate Pause/Stop Redraw:</strong> Keeps multi-setup volumetric carryover visible throughout live 3D toolpath playback and triggers immediate canvas redraw on Pause or Stop.</span></li>
+                <li><span class="change-badge fixed">Fixed</span><span><strong>Editor Autocomplete Prefix Replacement &amp; Outer-Profile Roughing Gate:</strong> Fixes <code>Ctrl+Space</code> and inline completion prefix replacement across all ClearNC block contexts, and tightens the polygon outer-stock roughing footprint gate for zero regression across full CI builds.</span></li>
+                <li><span class="change-badge verified">Verified</span><span>Full verification across the complete Rust workspace suite (<code>cargo test --all-targets</code>, 0 failures), 12/12 Live Volumetric Playback tests, 9/9 CAD Carryover tests, 26/26 Autocomplete tests, 9/9 Editor Folding tests, 16/16 Auto-Defaults UI tests, 16/16 Auto All &amp; Recipe tests, 7/7 Hierarchy &amp; Filters tests, 10/10 Measure Tool tests, 30/30 Team backend tests, and <code>v0.24.11</code> WASM Studio verification (55/55 machines, 19/19 examples, 32/32 JS files, 17/17 Team Client, 9/9 Mobile/PWA).</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html">Open ClearNC Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.24.10: Standardized 4-Level Collapsible Hierarchy, Clickable Health/Diagnostic Filters & Tool-Aware Warning Tiers ===== -->
+          <article id="v0.24.10" class="release-entry" data-categories="language gcode sim">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.24.10" target="_blank" rel="noopener noreferrer">v0.24.10</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 13, 2026</span>
@@ -139,7 +170,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; Issues #68 &amp; #69: Standardized 4-Level Hierarchy, Clickable Filters &amp; Risk Tiers</span>
+                  <span class="release-kicker">Issues #68 &amp; #69: Standardized 4-Level Hierarchy, Clickable Filters &amp; Risk Tiers</span>
                   <h2>Standardized 4-Level Collapsible Hierarchy, Clickable Health/Diagnostic Filters &amp; Tool-Aware Warning Tiers</h2>
                 </div>
               </div>
@@ -2421,7 +2452,7 @@
           <span class="brand">
             <span>ClearNC</span>
           </span>
-          <span>v0.24.10 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
+          <span>v0.24.11 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
         </div>
 
         <div class="footer-links">
@@ -2436,6 +2467,6 @@
     </div>
   </footer>
 
-  <script src="./landing.js?v=0.24.10"></script>
+  <script src="./landing.js?v=0.24.11"></script>
 </body>
 </html>
