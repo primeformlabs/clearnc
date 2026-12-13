@@ -1145,6 +1145,7 @@ mod tests {
                 5.0,
                 -20.0,
             )],
+            vol_grid: None,
         };
 
         // Clamps oversized from_z (6.0mm) cleanly to 3.0mm; preserves exact/smaller from_z

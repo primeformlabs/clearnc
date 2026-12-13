@@ -172,6 +172,7 @@ fn micro_id_thread_start_dia_stays_strictly_inside_minor_diameter() {
                 index: 0,
                 title: "Micro ID Thread".into(),
                 order: None,
+                already_done: false,
                 ops: vec![ExpandedOp {
                     kind: "thread".into(),
                     fields: thread_fields,
@@ -304,6 +305,7 @@ fn negative_leave_dia_clamped_to_zero_in_turn_rough_and_bore_rough() {
                     index: 0,
                     title: "OD Rough".into(),
                     order: None,
+                    already_done: false,
                     ops: vec![ExpandedOp {
                         kind: "turn_rough".into(),
                         fields: od_fields,
@@ -322,6 +324,7 @@ fn negative_leave_dia_clamped_to_zero_in_turn_rough_and_bore_rough() {
                     index: 1,
                     title: "ID Rough".into(),
                     order: None,
+                    already_done: false,
                     ops: vec![ExpandedOp {
                         kind: "bore_rough".into(),
                         fields: id_fields,

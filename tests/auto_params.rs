@@ -534,6 +534,7 @@ fn thread_mill_resolver_extensibility_derives_speed_feed_ztop_passes_spring_pass
                 index: 1,
                 title: "Face and thread mill".into(),
                 order: None,
+                already_done: false,
                 ops: vec![
                     ExpandedOp {
                         kind: "face_mill".into(),
