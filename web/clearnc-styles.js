@@ -568,7 +568,7 @@ export const STUDIO_CSS = /* css */ `
 }
 
 .editor-gutter {
-  width: 52px;
+  width: 60px;
   flex-shrink: 0;
   background: var(--bg-app);
   border-right: 1px solid var(--border);
@@ -583,12 +583,12 @@ export const STUDIO_CSS = /* css */ `
 
 .gutter-line {
   height: var(--editor-line-height);
-  padding: 0 8px 0 4px;
+  padding: 0 3px 0 4px;
   text-align: right;
   display: flex;
   align-items: center;
   justify-content: flex-end;
-  gap: 4px;
+  gap: 3px;
   position: relative;
 }
 .gutter-line.is-active {
@@ -609,6 +609,122 @@ export const STUDIO_CSS = /* css */ `
 }
 .gutter-dot.error { background: var(--red); }
 .gutter-dot.warning { background: var(--amber); }
+
+/* Code-block folding chevrons, inline fold pills & subtle footer control */
+.gutter-num {
+  min-width: 0;
+}
+.gutter-fold-slot {
+  width: 14px;
+  height: var(--editor-line-height);
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.gutter-fold-btn {
+  width: 14px;
+  height: 16px;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--text-muted);
+  font-family: inherit;
+  font-size: 11px;
+  line-height: 1;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0;
+  transition: opacity 0.12s ease, color 0.12s ease, background 0.12s ease;
+}
+.editor-gutter:hover .gutter-fold-btn,
+.gutter-fold-btn:focus-visible {
+  opacity: 0.68;
+}
+.gutter-fold-btn:hover {
+  opacity: 1 !important;
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+.gutter-fold-btn.is-folded {
+  opacity: 0.92;
+  color: var(--text-secondary);
+}
+.gutter-fold-btn.is-folded:hover {
+  color: var(--text-primary);
+}
+.studio-root[data-ui="mobile"] .gutter-fold-slot {
+  display: none;
+}
+
+.editor-fold-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
+  z-index: 3;
+}
+.editor-fold-pill {
+  position: absolute;
+  pointer-events: auto;
+  height: 17px;
+  margin-top: 2px;
+  padding: 0 6px;
+  border-radius: 3px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 15px;
+  letter-spacing: 0;
+  white-space: nowrap;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  user-select: none;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+.editor-fold-pill:hover {
+  background: var(--bg-hover);
+  border-color: var(--hover-border);
+  color: var(--text-primary);
+}
+.editor-fold-pill .fold-pill-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.editor-fold-pill .fold-pill-dot.error { background: var(--red); }
+.editor-fold-pill .fold-pill-dot.warning { background: var(--amber); }
+
+.fold-all-btn {
+  font-size: 11px;
+  padding: 2px 7px;
+  height: 22px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  font-family: var(--font-mono);
+  font-weight: 500;
+  transition: border-color 0.15s, background 0.15s, color 0.15s;
+}
+.fold-all-btn:hover {
+  border-color: var(--hover-border);
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+.fold-all-btn.has-folds {
+  color: var(--text-primary);
+}
 
 .editor-viewport {
   flex: 1;
