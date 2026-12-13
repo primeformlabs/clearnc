@@ -20,11 +20,14 @@ import {
   getRemovableCuttingKeysForOp,
   stripCuttingOverridesFromOp,
   stripCuttingOverridesInSource,
+  applyOperationParamEditsInSource,
+  getOperationTunerParamSpecs,
   normalizeRecipeOrigin,
   formatEffectiveParamValue,
   resolveOperationRecipe,
   renderResolvedRecipeHtml,
   computeAutoAllImpactSummary,
+  computeOpWhatIfComparison,
   buildAutoDefaultsEditorIndex,
 } from '../web/clearnc-health.js';
 import { ClearNCEditor } from '../web/clearnc-editor.js';
@@ -900,6 +903,270 @@ test('ClearNCEditor renders operation hover Resolved Recipe + Use Auto (N) and s
   // Redo reapplies Auto All cleanly
   assert.equal(ed.redo(), true);
   assert.equal(ed.value, autoAllKeepFinSrc);
+});
+
+/* ===== 6. UPGRADED INTERACTIVE HEALTH CARDS (#158): FULL PARAMS, BENCHMARK, WHAT-IF & AUTO-SCROLL ===== */
+
+test('applyOperationParamEditsInSource omits, updates, and inserts cutting params cleanly without touching defaults {} or geometry', () => {
+  const audit = buildMockMultiSetupAudit(MULTI_SETUP_SUS304);
+  const pocketLine = audit.ops[1].source_line;
+  const faceLine = audit.ops[0].source_line;
+  const defaultsLine = findLine(MULTI_SETUP_SUS304, 'defaults { speed: 1800 rpm');
+
+  // 1) Refuses to touch `defaults { ... }` line directly
+  const defAttempt = applyOperationParamEditsInSource(MULTI_SETUP_SUS304, defaultsLine, {
+    speed: '2400 rpm',
+  });
+  assert.equal(defAttempt.changed, false);
+  assert.equal(defAttempt.source, MULTI_SETUP_SUS304);
+
+  // 2) Multi-line pocket: omit step_down & entry, update step_over, INSERT strategy & speed (overriding step default!)
+  const rPocket = applyOperationParamEditsInSource(
+    MULTI_SETUP_SUS304,
+    pocketLine,
+    {
+      step_down: null,
+      entry: 'auto',
+      step_over: { value: 15, unit: '%' },
+      strategy: 'adaptive',
+      speed: { value: 2200, unit: 'rpm' },
+      // Non-cutting keys MUST be ignored
+      leave_wall: null,
+      tool: 'em_6',
+      comp_mode: null,
+    },
+    { opKind: 'pocket' }
+  );
+  assert.equal(rPocket.changed, true);
+  assert.deepEqual(rPocket.omittedKeys, ['step_down', 'entry']);
+  assert.deepEqual(rPocket.appliedKeys, ['step_over', 'strategy', 'speed']);
+  assert.ok(rPocket.source.includes('defaults { speed: 1800 rpm, coolant: flood }'), 'defaults {} MUST remain untouched');
+  assert.ok(rPocket.source.includes('leave_wall: 0.25mm'));
+  assert.ok(rPocket.source.includes('comp_mode: cam'));
+  assert.ok(rPocket.source.includes('step_over: 15%'));
+  assert.ok(rPocket.source.includes('strategy: adaptive'));
+  assert.ok(rPocket.source.includes('speed: 2200 rpm'));
+  assert.ok(!rPocket.source.includes('step_down: 2.0mm'));
+  assert.ok(!rPocket.source.includes('entry: helix('));
+  assert.ok(rPocket.source.includes('// manual axial'), 'inline comment preserved');
+
+  // 3) Single-line face_mill (with trailing comma + comment): omit feed, insert speed inline
+  const rFace = applyOperationParamEditsInSource(
+    MULTI_SETUP_SUS304,
+    faceLine,
+    { feed: null, step_over: '70%', speed: '1100 rpm' },
+    { opKind: 'face_mill' }
+  );
+  assert.equal(rFace.changed, true);
+  assert.ok(rFace.source.includes('step_over: 70%'));
+  assert.ok(rFace.source.includes('speed: 1100 rpm'));
+  assert.ok(!rFace.source.includes('feed: 320 mm/min'));
+  assert.ok(rFace.source.includes('// top face'));
+  assert.ok(rFace.source.includes('defaults { speed: 1800 rpm, coolant: flood }'));
+});
+
+await testAsync('applyOperationParamEditsInSource rewritten multi-line & single-line ops compile with 0 errors in live WASM', async () => {
+  const audit = buildMockMultiSetupAudit(MULTI_SETUP_SUS304);
+  const pocketLine = audit.ops[1].source_line;
+  const faceLine = audit.ops[0].source_line;
+  const drillLine = audit.ops[3].source_line;
+
+  const r1 = applyOperationParamEditsInSource(
+    MULTI_SETUP_SUS304,
+    pocketLine,
+    { strategy: 'hem', step_over: '15%', step_down: null, speed: '2200 rpm', entry: 'ramp' },
+    { opKind: 'pocket' }
+  );
+  const r2 = applyOperationParamEditsInSource(
+    r1.source,
+    faceLine,
+    { step_over: '70%', step_down: '1.2mm', speed: '1100 rpm', feed: null },
+    { opKind: 'face_mill' }
+  );
+  const r3 = applyOperationParamEditsInSource(
+    r2.source,
+    drillLine,
+    { peck: null, speed: '1750 rpm', feed: '130 mm/min' },
+    { opKind: 'drill' }
+  );
+
+  for (const [name, src] of [
+    ['pocket edited', r1.source],
+    ['pocket + face_mill edited', r2.source],
+    ['pocket + face_mill + drill edited', r3.source],
+  ]) {
+    const res = await compileWithWasm(src);
+    const errors = (res.validation?.diagnostics || []).filter((d) => d.severity === 'error');
+    assert.equal(res.ok, true, `${name} failed WASM compile: ${JSON.stringify(errors)}`);
+    assert.equal(errors.length, 0, `${name} had validation errors: ${JSON.stringify(errors)}`);
+  }
+});
+
+test('getOperationTunerParamSpecs returns full operation-aware parameter controls across pocket, face_mill, drill & turning', () => {
+  const audit = buildMockMultiSetupAudit(MULTI_SETUP_SUS304);
+  const mkGauge = (label, val, unit) => ({
+    label,
+    prog_value: val,
+    prog_unit: unit,
+    opt_min: val * 0.8,
+    opt_max: val * 1.2,
+    scale_min: val * 0.4,
+    scale_max: val * 2,
+    status: 'optimal',
+  });
+
+  const pocketSpecs = getOperationTunerParamSpecs(
+    {
+      op_kind: 'pocket',
+      source_line: audit.ops[1].source_line,
+      is_milling: true,
+      speed: mkGauge('Speed', 1800, 'rpm'),
+      feed: mkGauge('Feed', 430, 'mm/min'),
+      doc: mkGauge('Axial Stepdown', 2.0, 'mm'),
+      editable_fields: { speed_key: 'speed', feed_key: 'feed', doc_key: 'step_down' },
+    },
+    audit.ops[1],
+    MULTI_SETUP_SUS304
+  );
+  assert.deepEqual(
+    pocketSpecs.map((s) => s.key),
+    ['strategy', 'step_over', 'step_down', 'speed', 'feed', 'entry']
+  );
+  assert.equal(pocketSpecs.find((s) => s.key === 'speed').origin.label, 'Default');
+  assert.equal(pocketSpecs.find((s) => s.key === 'step_over').origin.label, 'Manual');
+  assert.equal(pocketSpecs.find((s) => s.key === 'strategy').origin.label, 'Auto');
+
+  const faceSpecs = getOperationTunerParamSpecs(
+    {
+      op_kind: 'face_mill',
+      source_line: audit.ops[0].source_line,
+      is_milling: true,
+      speed: mkGauge('Speed', 1800, 'rpm'),
+      feed: mkGauge('Feed', 320, 'mm/min'),
+      doc: mkGauge('Axial Stepdown', 1.0, 'mm'),
+      editable_fields: { speed_key: 'speed', feed_key: 'feed', doc_key: 'step_down' },
+    },
+    audit.ops[0],
+    MULTI_SETUP_SUS304
+  );
+  assert.deepEqual(faceSpecs.map((s) => s.key), ['step_over', 'step_down', 'speed', 'feed']);
+
+  const drillSpecs = getOperationTunerParamSpecs(
+    {
+      op_kind: 'drill',
+      source_line: audit.ops[3].source_line,
+      is_milling: true,
+      speed: mkGauge('Speed', 1900, 'rpm'),
+      feed: mkGauge('Feed', 140, 'mm/min'),
+      doc: null,
+      editable_fields: { speed_key: 'speed', feed_key: 'feed', doc_key: null },
+    },
+    audit.ops[3],
+    MULTI_SETUP_SUS304
+  );
+  assert.deepEqual(drillSpecs.map((s) => s.key), ['speed', 'feed', 'peck']);
+
+  const turnSpecs = getOperationTunerParamSpecs(
+    {
+      op_kind: 'turn_rough',
+      source_line: 10,
+      is_milling: false,
+      speed: mkGauge('Surface Speed', 180, 'm/min'),
+      feed: mkGauge('Feed', 0.25, 'mm/rev'),
+      doc: mkGauge('Depth of Cut', 2.0, 'mm'),
+      editable_fields: { speed_key: 'speed', feed_key: 'feed', doc_key: 'doc' },
+    },
+    null,
+    null
+  );
+  assert.deepEqual(turnSpecs.map((s) => s.key), ['doc', 'speed', 'feed']);
+});
+
+await testAsync('Expanded Health Card: removes Jump button, auto-scrolls on expand only, caches All-Auto benchmark & runs live What-If sandbox', async () => {
+  const beforeCompile = await compileWithWasm(MULTI_SETUP_SUS304);
+  assert.equal(beforeCompile.ok, true);
+  assert.ok(beforeCompile.process_health?.ops?.length > 0);
+
+  const stubMount = {
+    innerHTML: '',
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  };
+
+  const selectStepCalls = [];
+  const previewCalls = [];
+  const applyCalls = [];
+
+  const panel = new ClearNCHealthPanel(stubMount, {
+    getCurrentSource: () => MULTI_SETUP_SUS304,
+    onSelectStep: (setupIdx, stepIdx, line, opts) => {
+      selectStepCalls.push({ setupIdx, stepIdx, line, opts });
+    },
+    onPreviewOpEdit: async ({ sourceLine, opKind, editsMap, allAuto, op }) => {
+      previewCalls.push({ sourceLine, opKind, editsMap, allAuto });
+      const editResult = applyOperationParamEditsInSource(MULTI_SETUP_SUS304, sourceLine, editsMap, { opKind });
+      const afterCompile = editResult.changed ? await compileWithWasm(editResult.source) : beforeCompile;
+      const comparison = computeOpWhatIfComparison(beforeCompile, afterCompile, op);
+      return { candidateSource: editResult.source, editResult, afterCompile, comparison };
+    },
+    onApplySourceEdit: (payload) => {
+      applyCalls.push(payload);
+    },
+  });
+
+  panel.setReport(beforeCompile.process_health, beforeCompile.auto_defaults_audit);
+  const pocketIdx = beforeCompile.process_health.ops.findIndex((o) => o.op_kind === 'pocket');
+  assert.ok(pocketIdx >= 0, 'Expected pocket op in live process_health');
+  const pocketOp = beforeCompile.process_health.ops[pocketIdx];
+
+  // Expand card -> auto-scroll + highlight callback invoked, NO Jump to line button!
+  panel.toggleOpCard(pocketIdx);
+  assert.equal(selectStepCalls.length, 1);
+  assert.equal(selectStepCalls[0].line, pocketOp.source_line);
+  assert.equal(selectStepCalls[0].opts?.expand, true);
+  assert.equal(selectStepCalls[0].opts?.scrollToLine, true);
+  assert.ok(!stubMount.innerHTML.includes('data-action="jump-line"'), 'Jump to line button MUST be removed');
+  assert.ok(!stubMount.innerHTML.includes('Jump to L'), 'Jump to L button text MUST be removed');
+  assert.ok(stubMount.innerHTML.includes('All Auto'), 'All Auto button must render in tuner');
+  assert.ok(stubMount.innerHTML.includes('data-param-select="strategy"'), 'Pocket strategy selector must render');
+  assert.ok(stubMount.innerHTML.includes('data-param-num="step_over"'), 'Pocket step_over input must render');
+  assert.ok(stubMount.innerHTML.includes('data-param-select="entry"'), 'Pocket entry selector must render');
+
+  // Wait for instant All-Auto benchmark to finish & verify benchmark caching
+  await panel._ensureOpAutoBenchmark(pocketOp);
+  const benchCountAfterFirst = previewCalls.length;
+  assert.ok(benchCountAfterFirst >= 1, 'Expected All-Auto benchmark preview call');
+  panel.render();
+  assert.ok(stubMount.innerHTML.includes('vs. All Auto:'), 'Expected All-Auto benchmark line');
+
+  // Collapse card -> MUST NOT call onSelectStep / scroll!
+  panel.toggleOpCard(pocketIdx);
+  assert.equal(selectStepCalls.length, 1, 'Collapse MUST NOT trigger editor scroll');
+
+  // Re-expand same card -> benchmark hits cache (no extra preview call!)
+  panel.toggleOpCard(pocketIdx);
+  assert.equal(selectStepCalls.length, 2, 'Re-expand triggers scroll+highlight');
+  await panel._ensureOpAutoBenchmark(pocketOp);
+  assert.equal(previewCalls.length, benchCountAfterFirst, 'Benchmark must be cached per (sourceHash, opLine)');
+
+  // Live What-If Sandbox: toggle step_down to Auto -> runs live WASM preview & renders Before -> After strip
+  await panel.setSandboxParamAuto(pocketOp, 'step_down', true);
+  panel.render();
+  assert.ok(stubMount.innerHTML.includes('ph-whatif-strip'), 'Expected live What-If comparison strip');
+  assert.ok(stubMount.innerHTML.includes('Op Cycle Time'));
+  assert.ok(stubMount.innerHTML.includes('Strategy &amp; Levels'));
+  assert.equal(applyCalls.length, 0, 'What-If sandbox MUST NOT mutate editor before Apply');
+
+  // Apply commits candidate source in one undoable edit
+  panel._applyOpSandbox(pocketOp);
+  assert.equal(applyCalls.length, 1);
+  assert.ok(!applyCalls[0].candidateSource.includes('step_down: 2.0mm'));
+  assert.ok(applyCalls[0].candidateSource.includes('defaults { speed: 1800 rpm, coolant: flood }'));
+
+  // Reset discards sandbox cleanly
+  panel._resetSandbox(pocketOp);
+  const sbAfterReset = panel._getSandbox(pocketOp);
+  assert.equal(sbAfterReset.dirty, false);
 });
 
 console.log(`All ${passed} Auto All & Resolved Recipe tests passed!`);

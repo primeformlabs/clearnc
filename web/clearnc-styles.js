@@ -7261,6 +7261,211 @@ select.btn-ide option {
   }
 }
 
+/* ===== UPGRADED INTERACTIVE HEALTH CARD: FULL PARAMS, BENCHMARK & WHAT-IF SANDBOX ===== */
+
+.ph-all-auto-btn {
+  margin-left: 4px;
+}
+.ph-auto-bench-slot:empty {
+  display: none;
+}
+.ph-auto-bench {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 5px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--border));
+  background: color-mix(in srgb, var(--accent-bg) 55%, var(--bg-surface));
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+.ph-auto-bench.is-loading,
+.ph-auto-bench.is-match {
+  border-color: var(--border);
+  background: var(--bg-surface);
+  color: var(--text-muted);
+}
+.ph-auto-bench-lbl {
+  color: var(--text-muted);
+}
+.ph-auto-bench-time {
+  font-family: var(--font-mono);
+  color: var(--text-primary);
+}
+.ph-auto-bench-meta {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-secondary);
+}
+.ph-auto-bench-meta.is-better {
+  color: var(--green);
+}
+.ph-auto-bench-meta.is-slower {
+  color: var(--amber);
+}
+.ph-auto-bench-try {
+  margin-left: auto;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 10.5px;
+  font-weight: 500;
+  padding: 1px 7px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+.ph-auto-bench-try:hover {
+  background: var(--bg-hover, var(--bg-app));
+  border-color: var(--hover-border, var(--text-muted));
+}
+
+.ph-tuner-row.is-param-auto .ph-num-input,
+.ph-tuner-row.is-param-auto .ph-param-select {
+  color: var(--text-secondary);
+  border-style: dashed;
+}
+.ph-param-select,
+.ph-unit-select {
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  padding: 2px 6px;
+  height: 24px;
+  cursor: pointer;
+}
+.ph-unit-select {
+  padding: 2px 4px;
+  font-size: 10.5px;
+  color: var(--text-secondary);
+}
+.ph-param-auto-btn {
+  height: 22px;
+  padding: 0 7px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.12s, border-color 0.12s, color 0.12s;
+}
+.ph-param-auto-btn:hover {
+  color: var(--text-primary);
+  border-color: var(--hover-border, var(--text-muted));
+}
+.ph-param-auto-btn.is-active {
+  color: var(--green);
+  background: var(--green-bg);
+  border-color: color-mix(in srgb, var(--green) 40%, transparent);
+}
+
+.ph-whatif-loading,
+.ph-whatif-error {
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+.ph-whatif-error {
+  color: var(--red);
+  border-color: color-mix(in srgb, var(--red) 45%, var(--border));
+}
+.ph-whatif-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--border));
+  background: color-mix(in srgb, var(--bg-elevated) 75%, var(--bg-surface));
+}
+.ph-whatif-strip.is-improved {
+  border-color: color-mix(in srgb, var(--green) 38%, var(--border));
+}
+.ph-whatif-strip.is-worsened {
+  border-color: color-mix(in srgb, var(--amber) 58%, var(--border));
+  background: color-mix(in srgb, var(--amber-bg) 68%, var(--bg-surface));
+}
+.ph-whatif-top {
+  display: grid;
+  grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr) minmax(0, 1fr);
+  gap: 8px;
+  align-items: start;
+}
+.ph-whatif-time,
+.ph-whatif-strategy,
+.ph-whatif-status-box {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.ph-whatif-time-row,
+.ph-whatif-status-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.ph-whatif-ba {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+.ph-whatif-ba strong {
+  color: var(--text-primary);
+}
+.ph-whatif-prog {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-muted);
+}
+.ph-whatif-strat-val {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.ph-whatif-strat-val.is-rct {
+  color: var(--accent);
+}
+.ph-whatif-arrow {
+  color: var(--text-muted);
+  font-size: 10px;
+}
+.ph-whatif-warn-tag {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--amber);
+}
+.ph-whatif-kpis {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px solid color-mix(in srgb, var(--border) 68%, transparent);
+}
+@media (max-width: 720px) {
+  .ph-whatif-top {
+    grid-template-columns: 1fr;
+  }
+  .ph-whatif-kpis {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
 @media (max-width: 1080px) {
   .ph-charts-grid {
     grid-template-columns: 1fr;

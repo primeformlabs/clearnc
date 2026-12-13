@@ -49,7 +49,9 @@ import {
   cleanRedundantParamsInSource,
   stripCuttingOverridesFromOp,
   stripCuttingOverridesInSource,
+  applyOperationParamEditsInSource,
   computeAutoAllImpactSummary,
+  computeOpWhatIfComparison,
   updateHealthTabBadge,
 } from './clearnc-health.js?v=0.24.10';
 import {
@@ -3315,10 +3317,12 @@ export class ClearNCStudioElement extends HTMLElement {
           this.editor.setHighlightRange({ start: lineNum, end: lineNum });
         }
       },
-      onSelectStep: (setupIndex, stepIndex, sourceLine) => {
+      onSelectStep: (setupIndex, stepIndex, sourceLine, opts = {}) => {
         if (sourceLine > 0 && this.editor) {
-          const range = this._findClearNCStepRange(setupIndex, stepIndex, sourceLine);
-          this.editor.setHighlightRange(range);
+          this.editor.setHighlightRange({ start: sourceLine, end: sourceLine });
+          if (opts?.scrollToLine !== false) {
+            this.editor.scrollToLine(sourceLine, { focus: false, col: 1 });
+          }
         }
       },
       onOmitAutoDefault: (lineNum, key, opKind) => {
@@ -3426,6 +3430,49 @@ export class ClearNCStudioElement extends HTMLElement {
             },
           }
         );
+      },
+      getCurrentSource: () => this.editor?.getValue() || '',
+      onPreviewOpEdit: async ({ sourceLine, opKind, editsMap, op } = {}) => {
+        const current = this.editor?.getValue() || '';
+        const editResult = applyOperationParamEditsInSource(current, sourceLine, editsMap, {
+          opKind,
+        });
+        if (!editResult.changed) {
+          return {
+            candidateSource: current,
+            editResult,
+            afterCompile: this.lastCompile,
+            comparison: computeOpWhatIfComparison(this.lastCompile, this.lastCompile, op),
+          };
+        }
+        const afterCompile = await this._compileSourceForPreview(editResult.source);
+        return {
+          candidateSource: editResult.source,
+          editResult,
+          afterCompile,
+          comparison: computeOpWhatIfComparison(this.lastCompile, afterCompile, op),
+        };
+      },
+      onApplySourceEdit: ({ candidateSource, toastMsg } = {}) => {
+        if (this._mode === 'view') {
+          this._showToast('Switch to Edit mode to apply parameter changes');
+          return;
+        }
+        const current = this.editor?.getValue() || '';
+        if (!candidateSource || candidateSource === current) {
+          this._showToast('Parameters already match selected values');
+          return;
+        }
+        clearTimeout(this._debounceTimer);
+        this.editor.setValue(candidateSource, { silent: false, keepHistory: true });
+        this.compileNow();
+        this._showToast(toastMsg || 'Applied parameter updates (Ctrl+Z to undo)', {
+          durationMs: 5500,
+          actionLabel: 'Undo',
+          onAction: () => {
+            if (this.editor?.undo()) this.compileNow();
+          },
+        });
       },
     });
   }

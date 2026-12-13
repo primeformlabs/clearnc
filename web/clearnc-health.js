@@ -1405,6 +1405,577 @@ export function computeAutoAllImpactSummary(beforeCompile, afterCompile, stripRe
   };
 }
 
+/* ===== INTERACTIVE HEALTH CARD: SOURCE REWRITER, OP-AWARE PARAMS & WHAT-IF COMPARISON ===== */
+
+const POCKET_STRATEGY_OPTIONS = [
+  { value: 'auto', label: 'Auto' },
+  { value: 'hem', label: 'HEM' },
+  { value: 'adaptive', label: 'Adaptive' },
+  { value: 'trochoidal', label: 'Trochoidal' },
+  { value: 'concentric', label: 'Concentric' },
+];
+
+const MILL_ENTRY_OPTIONS = [
+  { value: 'auto', label: 'Auto' },
+  { value: 'helix', label: 'Helix' },
+  { value: 'ramp', label: 'Ramp' },
+  { value: 'plunge', label: 'Plunge' },
+];
+
+function formatEditValueFromSpec(key, val) {
+  if (val === null || val === undefined) return null;
+  if (typeof val === 'object') {
+    if (val.mode === 'auto' || val.omit === true) return null;
+    if (typeof val.raw === 'string' && val.raw.trim()) return val.raw.trim();
+    if (typeof val.value === 'string') {
+      const s = val.value.trim();
+      if (!s || s.toLowerCase() === 'auto') return null;
+      if (val.unit && /^[+-]?[0-9]+(?:\.[0-9]+)?$/.test(s)) {
+        return formatEditValueFromSpec(key, { value: Number(s), unit: val.unit });
+      }
+      return s;
+    }
+    if (typeof val.value === 'number' && Number.isFinite(val.value)) {
+      const unit = val.unit || (key === 'step_over' ? '%' : 'mm');
+      if (unit === '%') return `${Number(val.value.toFixed(1))}%`;
+      if (unit === 'mm') return `${fmtParamValue(val.value, 'mm')}mm`;
+      return `${fmtParamValue(val.value, unit)} ${unit}`;
+    }
+    return null;
+  }
+  if (typeof val === 'string') {
+    const s = val.trim();
+    if (!s || s.toLowerCase() === 'auto') return null;
+    return s;
+  }
+  if (typeof val === 'number' && Number.isFinite(val)) {
+    if (key === 'step_over') return `${Number(val.toFixed(1))}%`;
+    return `${fmtParamValue(val, 'mm')}mm`;
+  }
+  return null;
+}
+
+/**
+ * Pure, brace- and comment-safe single-operation source rewriter for the upgraded
+ * interactive Health Card sandbox.
+ *
+ * `editsMap` maps cutting-parameter keys (strictly validated against `AUTO_STRIPPABLE_CUTTING_KEYS`)
+ * to either:
+ * - `null` / `'auto'` / `{ mode: 'auto' }` -> omits the inline parameter so ClearNC Auto applies
+ * - formatted string (e.g. `'15%'`, `'7.4mm'`, `'adaptive'`, `'helix'`) or `{ value, unit }` ->
+ *   updates the existing inline parameter in-place OR inserts a new inline parameter inside the
+ *   operation's `{ ... }` block (NEVER modifying shared `defaults { ... }` blocks, geometry,
+ *   tool, datums, depth extents, allowances, or `comp_mode`).
+ */
+export function applyOperationParamEditsInSource(source, opLine, editsMap, { opKind = null } = {}) {
+  const empty = { source: source ?? '', changed: false, appliedKeys: [], omittedKeys: [] };
+  if (!source || !Number.isInteger(opLine) || opLine < 1 || !editsMap) return empty;
+
+  const entries =
+    editsMap instanceof Map ? Array.from(editsMap.entries()) : Object.entries(editsMap);
+  if (entries.length === 0) return empty;
+
+  // Validate block exists and is NOT a `defaults {}` or structural block
+  const initialBlock = findOpBlockForLine(source, opLine, { opKind, allowDefaults: false });
+  if (!initialBlock) return empty;
+
+  let out = source;
+  const appliedKeys = [];
+  const omittedKeys = [];
+
+  for (const [key, rawEdit] of entries) {
+    if (!key || !AUTO_STRIPPABLE_CUTTING_KEYS.has(key)) continue;
+
+    const formatted = formatEditValueFromSpec(key, rawEdit);
+    if (formatted === null) {
+      const rem = removeParamFromOpLine(out, opLine, key, { opKind, allowDefaults: false });
+      if (rem.changed) {
+        out = rem.source;
+        omittedKeys.push(key);
+      }
+      continue;
+    }
+
+    const block = findOpBlockForLine(out, opLine, { opKind, allowDefaults: false });
+    if (!block) break;
+    const params = scanTopLevelBlockParams(out, block.openIdx, block.closeIdx);
+    const existing = params.find((p) => p.key === key);
+
+    if (existing) {
+      const currentVal = out.slice(existing.valStart, existing.valEnd).trim();
+      if (currentVal !== formatted) {
+        out = out.slice(0, existing.valStart) + formatted + out.slice(existing.valEnd);
+        appliedKeys.push(key);
+      }
+      continue;
+    }
+
+    // Insert new inline parameter inside `{ ... }` cleanly (single-line or multi-line)
+    const blockInner = out.slice(block.openIdx + 1, block.closeIdx);
+    const isMultiLine = blockInner.includes('\n');
+
+    if (isMultiLine) {
+      const nl = blockInner.includes('\r\n') ? '\r\n' : '\n';
+      const closeLineStart = out.lastIndexOf('\n', block.closeIdx - 1) + 1;
+      const beforeCloseOnLine = out.slice(closeLineStart, block.closeIdx);
+
+      // Determine param indentation from existing params (fallback: op indent + 2 spaces)
+      const opLineStart = out.lastIndexOf('\n', block.openIdx) + 1;
+      const opIndent = (out.slice(opLineStart, block.openIdx).match(/^[ \t]*/) || [''])[0];
+      let paramIndent = `${opIndent}  `;
+      if (params.length > 0) {
+        const lastP = params[params.length - 1];
+        const pLineStart = out.lastIndexOf('\n', lastP.keyStart - 1) + 1;
+        const pPrefix = out.slice(pLineStart, lastP.keyStart);
+        if (/^[ \t]*$/.test(pPrefix)) {
+          paramIndent = pPrefix;
+        }
+      }
+
+      if (/^[ \t]*$/.test(beforeCloseOnLine)) {
+        const insertion = `${paramIndent}${key}: ${formatted}${nl}`;
+        out = out.slice(0, closeLineStart) + insertion + out.slice(closeLineStart);
+        appliedKeys.push(key);
+      } else if (params.length > 0) {
+        const lastP = params[params.length - 1];
+        out = out.slice(0, lastP.valEnd) + `, ${key}: ${formatted}` + out.slice(lastP.valEnd);
+        appliedKeys.push(key);
+      } else {
+        out = out.slice(0, block.closeIdx) + `${key}: ${formatted}` + out.slice(block.closeIdx);
+        appliedKeys.push(key);
+      }
+    } else if (params.length > 0) {
+      const lastP = params[params.length - 1];
+      let afterWs = lastP.valEnd;
+      while (afterWs < block.closeIdx && (out[afterWs] === ' ' || out[afterWs] === '\t')) {
+        afterWs++;
+      }
+      if (afterWs < block.closeIdx && out[afterWs] === ',') {
+        const insPos = afterWs + 1;
+        out = out.slice(0, insPos) + ` ${key}: ${formatted}` + out.slice(insPos);
+      } else {
+        out = out.slice(0, lastP.valEnd) + `, ${key}: ${formatted}` + out.slice(lastP.valEnd);
+      }
+      appliedKeys.push(key);
+    } else {
+      out = out.slice(0, block.openIdx + 1) + ` ${key}: ${formatted} ` + out.slice(block.closeIdx);
+      appliedKeys.push(key);
+    }
+  }
+
+  return {
+    source: out,
+    changed: out !== source,
+    appliedKeys,
+    omittedKeys,
+  };
+}
+
+function parseNumericAndUnit(valStr, fallbackUnit = 'mm') {
+  if (valStr === null || valStr === undefined) return { value: null, unit: fallbackUnit };
+  const s = String(valStr).trim();
+  const m = s.match(/^(-?[0-9]+(?:\.[0-9]+)?)\s*(%|mm\/min|mm\/tooth|mm\/rev|m\/min|rpm|mm)?/i);
+  if (!m) return { value: null, unit: fallbackUnit };
+  const num = Number(m[1]);
+  if (!Number.isFinite(num)) return { value: null, unit: fallbackUnit };
+  return { value: num, unit: m[2] ? m[2].toLowerCase() : fallbackUnit };
+}
+
+function normalizeEntryEnumValue(raw) {
+  const s = String(raw || '').trim().toLowerCase();
+  if (!s) return 'auto';
+  if (s.startsWith('helix')) return 'helix';
+  if (s.startsWith('ramp')) return 'ramp';
+  if (s.startsWith('plunge')) return 'plunge';
+  return 'auto';
+}
+
+function normalizeStrategyEnumValue(raw) {
+  const s = String(raw || '').trim().toLowerCase();
+  if (!s || s === 'auto') return 'auto';
+  if (s.includes('hem')) return 'hem';
+  if (s.includes('adaptive')) return 'adaptive';
+  if (s.includes('trochoidal')) return 'trochoidal';
+  if (s.includes('concentric') || s.includes('conventional')) return 'concentric';
+  return 'auto';
+}
+
+/**
+ * Return the operation-aware list of editable cutting-parameter descriptors for an expanded
+ * Load & Health operation card.
+ */
+export function getOperationTunerParamSpecs(healthOp, auditOp = null, source = null) {
+  if (!healthOp) return [];
+  const kind = String(healthOp.op_kind || auditOp?.op_kind || '').toLowerCase();
+  const isMilling = healthOp.is_milling !== false;
+
+  // Inspect actual inline params written on this operation's `{ ... }` block when source is available
+  const inlineParamRaw = new Map();
+  if (typeof source === 'string' && source.length > 0 && Number.isInteger(healthOp.source_line) && healthOp.source_line > 0) {
+    const block = findOpBlockForLine(source, healthOp.source_line, { opKind: kind || null, allowDefaults: false });
+    if (block) {
+      for (const p of scanTopLevelBlockParams(source, block.openIdx, block.closeIdx)) {
+        if (!inlineParamRaw.has(p.key)) {
+          inlineParamRaw.set(p.key, source.slice(p.valStart, p.valEnd).trim());
+        }
+      }
+    }
+  }
+
+  const diffByKey = new Map();
+  for (const d of auditOp?.explicit_diffs || []) {
+    if (d?.key && !diffByKey.has(d.key)) diffByKey.set(d.key, d);
+  }
+  const autoByKey = new Map();
+  for (const a of auditOp?.auto_applied || []) {
+    if (a?.key && !autoByKey.has(a.key)) autoByKey.set(a.key, a);
+  }
+  const recipeParamByKey = new Map();
+  for (const rp of auditOp?.resolved_recipe?.params || []) {
+    if (rp?.key && !recipeParamByKey.has(rp.key)) recipeParamByKey.set(rp.key, rp);
+  }
+
+  const detectOrigin = (key) => {
+    const inlinePresent = inlineParamRaw.has(key);
+    const diff = diffByKey.get(key);
+    const rp = recipeParamByKey.get(key);
+    if (inlinePresent) return { mode: 'manual', origin: { code: 'manual', label: 'Manual' }, inlinePresent: true };
+    if (diff) {
+      const isInline = diff.inline_removable !== false && (diff.inline_removable === true || diff.source_origin === 'op');
+      const norm = normalizeRecipeOrigin(isInline ? 'manual' : diff.source_origin);
+      return { mode: norm.code === 'manual' ? 'manual' : 'default', origin: norm, inlinePresent: isInline };
+    }
+    if (rp) {
+      const norm = normalizeRecipeOrigin(rp.origin);
+      const isInline = rp.inline_removable === true || (norm.code === 'manual' && !source);
+      return { mode: norm.code, origin: norm, inlinePresent: isInline };
+    }
+    if (autoByKey.has(key)) return { mode: 'auto', origin: { code: 'auto', label: 'Auto' }, inlinePresent: false };
+    return { mode: 'auto', origin: { code: 'auto', label: 'Auto' }, inlinePresent: false };
+  };
+
+  // Decide operation-aware parameter keys
+  const docKey = healthOp.editable_fields?.doc_key || (isMilling ? 'step_down' : 'doc');
+  let keys;
+  if (kind === 'pocket') {
+    keys = ['strategy', 'step_over', 'step_down', 'speed', 'feed', 'entry'];
+  } else if (kind === 'rest_pocket') {
+    keys = ['step_over', 'step_down', 'speed', 'feed'];
+  } else if (kind === 'level_rough') {
+    keys = ['step_over', 'step_down', 'speed', 'feed', 'entry'];
+  } else if (kind === 'face_mill') {
+    keys = ['step_over', 'step_down', 'speed', 'feed'];
+  } else if (kind === 'profile_outside' || kind === 'profile_inside' || kind === 'contour') {
+    keys =
+      kind === 'profile_outside' || inlineParamRaw.has('step_over') || recipeParamByKey.has('step_over')
+        ? ['step_over', 'step_down', 'speed', 'feed', 'entry']
+        : ['step_down', 'speed', 'feed', 'entry'];
+  } else if (kind === 'slot') {
+    keys = ['step_down', 'speed', 'feed', 'entry'];
+  } else if (kind === 'chamfer' || kind === 'edge_break' || kind === 'countersink') {
+    keys = healthOp.doc ? ['step_down', 'speed', 'feed'] : ['speed', 'feed'];
+  } else if (kind === 'drill' || kind === 'peck_drill') {
+    keys = ['speed', 'feed', 'peck'];
+  } else if (kind === 'spot_drill' || kind === 'bore' || kind === 'finish_bore' || kind === 'ream' || kind === 'tap' || kind === 'rigid_tap') {
+    keys = ['speed', 'feed'];
+  } else if (!isMilling) {
+    keys = [];
+    if (healthOp.doc || kind === 'turn_rough' || kind === 'face' || kind === 'back_face') {
+      keys.push(docKey);
+    }
+    keys.push('speed', 'feed');
+    if (kind === 'groove' || inlineParamRaw.has('peck')) keys.push('peck');
+  } else {
+    keys = healthOp.doc ? [docKey, 'speed', 'feed'] : ['speed', 'feed'];
+  }
+
+  const specs = [];
+  for (const key of keys) {
+    const { mode, origin, inlinePresent } = detectOrigin(key);
+    const rawInline = inlineParamRaw.get(key) ?? diffByKey.get(key)?.user_value ?? null;
+    const autoHint = diffByKey.get(key)?.auto_value ?? autoByKey.get(key)?.value ?? null;
+    const rp = recipeParamByKey.get(key) || null;
+
+    if (key === 'strategy') {
+      const currentEnum = inlinePresent ? normalizeStrategyEnumValue(rawInline) : 'auto';
+      specs.push({
+        key,
+        label: 'Strategy',
+        controlType: 'enum',
+        options: POCKET_STRATEGY_OPTIONS,
+        unit: '',
+        mode: currentEnum === 'auto' && !inlinePresent ? 'auto' : mode,
+        origin: currentEnum === 'auto' && !inlinePresent ? { code: 'auto', label: 'Auto' } : origin,
+        inlinePresent,
+        rawInlineValue: rawInline,
+        value: currentEnum,
+        resolvedHint: auditOp?.resolved_recipe?.strategy || autoHint || 'Auto',
+        gauge: null,
+        locked: false,
+      });
+      continue;
+    }
+
+    if (key === 'entry') {
+      const currentEnum = inlinePresent ? normalizeEntryEnumValue(rawInline) : 'auto';
+      specs.push({
+        key,
+        label: 'Entry',
+        controlType: 'enum',
+        options: MILL_ENTRY_OPTIONS,
+        unit: '',
+        mode: currentEnum === 'auto' && !inlinePresent ? 'auto' : mode,
+        origin: currentEnum === 'auto' && !inlinePresent ? { code: 'auto', label: 'Auto' } : origin,
+        inlinePresent,
+        rawInlineValue: rawInline,
+        value: currentEnum,
+        resolvedHint: rp?.value || autoHint || 'Auto',
+        gauge: null,
+        locked: false,
+      });
+      continue;
+    }
+
+    if (key === 'step_over') {
+      const parsed = parseNumericAndUnit(rawInline || rp?.value || autoHint, '%');
+      const unit = parsed.unit === 'mm' ? 'mm' : '%';
+      const defaultNum = unit === '%' ? (kind === 'face_mill' ? 65 : 25) : 2.0;
+      const val = parsed.value !== null && parsed.value > 0 ? parsed.value : defaultNum;
+      specs.push({
+        key,
+        label: 'Step-over',
+        controlType: 'number',
+        unit,
+        altUnits: ['%', 'mm'],
+        mode,
+        origin,
+        inlinePresent,
+        rawInlineValue: rawInline,
+        value: val,
+        resolvedHint: rp?.value || autoHint || `${val}${unit}`,
+        gauge: null,
+        locked: false,
+        step: unit === '%' ? 5 : 0.25,
+        min: unit === '%' ? 5 : 0.1,
+        max: unit === '%' ? 95 : 100,
+      });
+      continue;
+    }
+
+    if (key === 'peck') {
+      const parsed = parseNumericAndUnit(rawInline || rp?.value || autoHint, 'mm');
+      const val = parsed.value !== null && parsed.value > 0 ? parsed.value : 3.0;
+      specs.push({
+        key,
+        label: 'Peck',
+        controlType: 'number',
+        unit: 'mm',
+        mode,
+        origin,
+        inlinePresent,
+        rawInlineValue: rawInline,
+        value: val,
+        resolvedHint: rp?.value || autoHint || `${val}mm`,
+        gauge: null,
+        locked: false,
+        step: 0.5,
+        min: 0.2,
+        max: 50,
+      });
+      continue;
+    }
+
+    if (key === 'speed' && healthOp.speed) {
+      const g = healthOp.speed;
+      const unit = g.prog_unit || 'rpm';
+      specs.push({
+        key: healthOp.editable_fields?.speed_key || 'speed',
+        gaugeField: 'speed',
+        label: g.label || 'Speed',
+        controlType: 'number',
+        unit,
+        mode,
+        origin,
+        inlinePresent,
+        rawInlineValue: rawInline,
+        value: Number(g.prog_value) || 0,
+        resolvedHint: rp?.value || autoHint || `${fmtParamValue(g.prog_value, unit)} ${unit}`,
+        gauge: g,
+        locked: false,
+        step: stepSizeForUnit(unit, g.opt_max),
+        min: Math.min(g.scale_min, g.opt_min * 0.4, (Number(g.prog_value) || 1) * 0.85),
+        max: Math.max(g.scale_max, g.opt_max * 1.65, (Number(g.prog_value) || 1) * 1.15),
+      });
+      continue;
+    }
+
+    if (key === 'feed' && healthOp.feed) {
+      const g = healthOp.feed;
+      const unit = g.prog_unit || 'mm/min';
+      const locked = !healthOp.editable_fields?.feed_key && (kind === 'tap' || kind === 'rigid_tap' || kind === 'thread');
+      specs.push({
+        key: healthOp.editable_fields?.feed_key || 'feed',
+        gaugeField: 'feed',
+        label: g.label || 'Feed',
+        controlType: 'number',
+        unit,
+        mode,
+        origin,
+        inlinePresent,
+        rawInlineValue: rawInline,
+        value: Number(g.prog_value) || 0,
+        resolvedHint: rp?.effective_value ? formatEffectiveParamValue(rp.value, rp.effective_value) : (rp?.value || autoHint || `${fmtParamValue(g.prog_value, unit)} ${unit}`),
+        gauge: g,
+        locked,
+        step: stepSizeForUnit(unit, g.opt_max),
+        min: Math.min(g.scale_min, g.opt_min * 0.4, (Number(g.prog_value) || 1) * 0.85),
+        max: Math.max(g.scale_max, g.opt_max * 1.65, (Number(g.prog_value) || 1) * 1.15),
+      });
+      continue;
+    }
+
+    if (key === 'step_down' || key === 'doc' || key === 'depth_of_cut') {
+      const g = healthOp.doc || null;
+      const parsed = parseNumericAndUnit(rawInline || rp?.value || autoHint, g?.prog_unit || 'mm');
+      const unit = g?.prog_unit || parsed.unit || 'mm';
+      const val = g && Number.isFinite(Number(g.prog_value)) ? Number(g.prog_value) : (parsed.value || 2.0);
+      specs.push({
+        key,
+        gaugeField: g ? 'doc' : null,
+        label: g ? (g.label === 'Axial Stepdown' ? 'Step-down' : g.label) : (isMilling ? 'Step-down' : 'DOC'),
+        controlType: 'number',
+        unit,
+        mode,
+        origin,
+        inlinePresent,
+        rawInlineValue: rawInline,
+        value: val,
+        resolvedHint: rp?.value || autoHint || `${fmtParamValue(val, unit)}${unit}`,
+        gauge: g,
+        locked: false,
+        step: g ? stepSizeForUnit(unit, g.opt_max) : 0.25,
+        min: g ? Math.min(g.scale_min, g.opt_min * 0.4, val * 0.85) : 0.1,
+        max: g ? Math.max(g.scale_max, g.opt_max * 1.65, val * 1.15) : 50,
+      });
+    }
+  }
+
+  return specs;
+}
+
+function findMatchingOpInList(ops, targetOp) {
+  if (!Array.isArray(ops) || !targetOp) return null;
+  const exact = ops.find(
+    (o) =>
+      (o.setup_index || 1) === (targetOp.setup_index || 1) &&
+      (o.step_index || 1) === (targetOp.step_index || 1) &&
+      (o.op_index || 1) === (targetOp.op_index || 1) &&
+      (!o.op_kind || !targetOp.op_kind || o.op_kind === targetOp.op_kind)
+  );
+  if (exact) return exact;
+  if (Number.isInteger(targetOp.source_line) && targetOp.source_line > 0) {
+    const byLine = ops.find(
+      (o) => o.source_line === targetOp.source_line && (!o.op_kind || !targetOp.op_kind || o.op_kind === targetOp.op_kind)
+    );
+    if (byLine) return byLine;
+  }
+  return null;
+}
+
+/**
+ * Compute structured Before -> After What-If comparison for a single operation card
+ * (used by both the instant "vs. All Auto" benchmark and live parameter sandbox previews).
+ */
+export function computeOpWhatIfComparison(beforeCompile, afterCompile, targetOp) {
+  const beforeHealthOps = Array.isArray(beforeCompile?.process_health?.ops)
+    ? beforeCompile.process_health.ops
+    : [];
+  const afterHealthOps = Array.isArray(afterCompile?.process_health?.ops)
+    ? afterCompile.process_health.ops
+    : [];
+  const beforeAuditOps = getAuditOps(beforeCompile?.auto_defaults_audit);
+  const afterAuditOps = getAuditOps(afterCompile?.auto_defaults_audit);
+
+  const bHealth = findMatchingOpInList(beforeHealthOps, targetOp) || targetOp || null;
+  const aHealth = findMatchingOpInList(afterHealthOps, targetOp) || null;
+  const bAudit = findMatchingOpInList(beforeAuditOps, targetOp) || null;
+  const aAudit = findMatchingOpInList(afterAuditOps, targetOp) || null;
+
+  const beforeRecipe = resolveOperationRecipe(bHealth, bAudit);
+  const afterRecipe = resolveOperationRecipe(aHealth || bHealth, aAudit);
+
+  const opCycleBeforeS = typeof bHealth?.est_cycle_s === 'number' ? bHealth.est_cycle_s : null;
+  const opCycleAfterS = typeof aHealth?.est_cycle_s === 'number' ? aHealth.est_cycle_s : null;
+  let opCycleDeltaS = null;
+  let opCycleDeltaPct = null;
+  if (opCycleBeforeS !== null && opCycleAfterS !== null) {
+    opCycleDeltaS = opCycleAfterS - opCycleBeforeS;
+    opCycleDeltaPct = opCycleBeforeS > 1e-6 ? ((opCycleAfterS - opCycleBeforeS) / opCycleBeforeS) * 100 : 0;
+  }
+
+  const totalCycleBeforeS = extractCycleSecondsFromCompile(beforeCompile);
+  const totalCycleAfterS = extractCycleSecondsFromCompile(afterCompile);
+  let totalCycleDeltaS = null;
+  let totalCycleDeltaPct = null;
+  if (totalCycleBeforeS !== null && totalCycleAfterS !== null) {
+    totalCycleDeltaS = totalCycleAfterS - totalCycleBeforeS;
+    totalCycleDeltaPct =
+      totalCycleBeforeS > 1e-6 ? ((totalCycleAfterS - totalCycleBeforeS) / totalCycleBeforeS) * 100 : 0;
+  }
+
+  const statusBefore = normalizeHealthStatus(bHealth?.overall_status || 'optimal');
+  const statusAfter = normalizeHealthStatus(aHealth?.overall_status || statusBefore);
+  const beforeErrCount = countCompileErrors(beforeCompile);
+  const afterErrCount = countCompileErrors(afterCompile);
+  const newErrorCount = Math.max(0, afterErrCount - beforeErrCount);
+
+  const statusWorsened = statusRank(statusAfter) > statusRank(statusBefore) || newErrorCount > 0;
+  const statusImproved = !statusWorsened && statusRank(statusAfter) < statusRank(statusBefore);
+
+  const loadBeforePct = typeof bHealth?.spindle_load_pct === 'number' ? bHealth.spindle_load_pct : null;
+  const loadAfterPct = typeof aHealth?.spindle_load_pct === 'number' ? aHealth.spindle_load_pct : null;
+  const deflBeforeUm = typeof bHealth?.deflection_um === 'number' ? bHealth.deflection_um : null;
+  const deflAfterUm = typeof aHealth?.deflection_um === 'number' ? aHealth.deflection_um : null;
+  const mrrBefore = typeof bHealth?.mrr_cm3_min === 'number' ? bHealth.mrr_cm3_min : null;
+  const mrrAfter = typeof aHealth?.mrr_cm3_min === 'number' ? aHealth.mrr_cm3_min : null;
+
+  const sameCycle = opCycleDeltaPct === null || Math.abs(opCycleDeltaPct) < 0.5;
+  const sameStrategy = beforeRecipe.strategy === afterRecipe.strategy;
+  const sameZLevels = beforeRecipe.zLevels === afterRecipe.zLevels;
+  const sameLoad = loadBeforePct === null || loadAfterPct === null || Math.abs(loadAfterPct - loadBeforePct) < 0.5;
+  const sameDefl = deflBeforeUm === null || deflAfterUm === null || Math.abs(deflAfterUm - deflBeforeUm) < 0.3;
+  const matchesCurrent = sameCycle && sameStrategy && sameZLevels && sameLoad && sameDefl && statusBefore === statusAfter && newErrorCount === 0;
+
+  return {
+    opCycleBeforeS,
+    opCycleAfterS,
+    opCycleDeltaS,
+    opCycleDeltaPct,
+    totalCycleBeforeS,
+    totalCycleAfterS,
+    totalCycleDeltaS,
+    totalCycleDeltaPct,
+    strategyBefore: beforeRecipe.strategy,
+    strategyAfter: afterRecipe.strategy,
+    zLevelsBefore: beforeRecipe.zLevels,
+    zLevelsAfter: afterRecipe.zLevels,
+    rctActiveAfter: afterRecipe.rctActive,
+    loadBeforePct,
+    loadAfterPct,
+    deflBeforeUm,
+    deflAfterUm,
+    mrrBefore,
+    mrrAfter,
+    statusBefore,
+    statusAfter,
+    statusWorsened,
+    statusImproved,
+    newErrorCount,
+    matchesCurrent,
+    afterRecipe,
+  };
+}
+
 const GHOST_KEY_ORDER = [
   'step_down',
   'depth_of_cut',
@@ -1972,6 +2543,9 @@ export class ClearNCHealthPanel {
       onOpUseAuto,
       onPreviewAutoAll,
       onApplyAutoAll,
+      onPreviewOpEdit,
+      onApplySourceEdit,
+      getCurrentSource,
     } = {}
   ) {
     this.mountEl = mountEl;
@@ -1983,6 +2557,9 @@ export class ClearNCHealthPanel {
     this.onOpUseAuto = onOpUseAuto || (() => {});
     this.onPreviewAutoAll = onPreviewAutoAll || null;
     this.onApplyAutoAll = onApplyAutoAll || (() => {});
+    this.onPreviewOpEdit = onPreviewOpEdit || null;
+    this.onApplySourceEdit = onApplySourceEdit || null;
+    this.getCurrentSource = getCurrentSource || (() => '');
 
     this.report = null;
     this.autoDefaultsAudit = null;
@@ -1997,6 +2574,8 @@ export class ClearNCHealthPanel {
     this._autoAllReqSeq = 0;
     this.selectedOpIdx = -1;
     this.draftByOpKey = new Map(); // opKey -> { speed, feed, doc, dirty, activePreset }
+    this.sandboxByOpKey = new Map(); // opKey -> interactive what-if sandbox state
+    this._opAutoBenchmarkCache = new Map(); // `${sourceHash}:${line}:${kind}` -> benchmark state
     this.autoTuneProfile = 'balanced'; // 'safe' | 'balanced' | 'fast'
     this.activeStatusFilters = new Set(); // empty = All; values: 'optimal' | 'caution' | 'risk'
     this.collapsedGroups = new Set(); // collapsed setup/stage/step keys
@@ -2004,6 +2583,29 @@ export class ClearNCHealthPanel {
 
   _opKey(op) {
     return `${op.setup_index}:${op.step_index}:${op.op_kind}:${op.source_line}`;
+  }
+
+  _sourceFingerprint() {
+    const src = String(this.getCurrentSource?.() || '');
+    let h = 2166136261;
+    for (let i = 0; i < src.length; i++) {
+      h ^= src.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return `${src.length}:${h >>> 0}`;
+  }
+
+  _benchmarkCacheKey(op) {
+    return `${this._sourceFingerprint()}:${op?.source_line || 0}:${op?.op_kind || ''}`;
+  }
+
+  _clearSandboxTimers() {
+    for (const sb of this.sandboxByOpKey.values()) {
+      if (sb?.debounceTimer) {
+        clearTimeout(sb.debounceTimer);
+        sb.debounceTimer = null;
+      }
+    }
   }
 
   setReport(report, autoDefaultsAudit, setupMetaByIndex) {
@@ -2014,8 +2616,10 @@ export class ClearNCHealthPanel {
     if (arguments.length >= 3) {
       this.setupMetaByIndex = setupMetaByIndex || null;
     }
-    // Clear drafts and close stale Auto All preview on fresh compile
+    // Clear drafts/sandboxes and close stale Auto All preview on fresh compile
     this.draftByOpKey.clear();
+    this._clearSandboxTimers();
+    this.sandboxByOpKey.clear();
     this.autoAllOpen = false;
     this.autoAllLoading = false;
     this.autoAllError = null;
@@ -2027,6 +2631,9 @@ export class ClearNCHealthPanel {
       this.selectedOpIdx = 0;
     }
     this.render();
+    if (this.selectedOpIdx >= 0 && this.report?.ops?.[this.selectedOpIdx]) {
+      this._ensureOpAutoBenchmark(this.report.ops[this.selectedOpIdx]);
+    }
   }
 
   setAutoDefaultsAudit(audit) {
@@ -2210,6 +2817,338 @@ export class ClearNCHealthPanel {
     return this.draftByOpKey.get(k);
   }
 
+  _getSandbox(op) {
+    const k = this._opKey(op);
+    if (!this.sandboxByOpKey.has(k)) {
+      const auditOp = this._findAuditOpForHealthOp(op);
+      const source = this.getCurrentSource?.() || '';
+      const specs = getOperationTunerParamSpecs(op, auditOp, source);
+      const paramState = {};
+      for (const sp of specs) {
+        paramState[sp.key] = {
+          mode: sp.mode,
+          value: sp.value,
+          unit: sp.unit,
+          rawInlineValue: sp.rawInlineValue,
+        };
+      }
+      this.sandboxByOpKey.set(k, {
+        dirty: false,
+        activePreset: null,
+        allAutoActive: false,
+        specs,
+        params: paramState,
+        edits: {},
+        loading: false,
+        error: null,
+        candidateSource: null,
+        comparison: null,
+        reqSeq: 0,
+        debounceTimer: null,
+      });
+    }
+    return this.sandboxByOpKey.get(k);
+  }
+
+  _resetSandbox(op) {
+    const k = this._opKey(op);
+    const existing = this.sandboxByOpKey.get(k);
+    if (existing?.debounceTimer) clearTimeout(existing.debounceTimer);
+    this.sandboxByOpKey.delete(k);
+    this.draftByOpKey.delete(k);
+    this.render();
+  }
+
+  _buildEditsMapFromSandbox(sb) {
+    const out = {};
+    for (const [key, edit] of Object.entries(sb.edits || {})) {
+      out[key] = edit;
+    }
+    return out;
+  }
+
+  _syncDraftFromSandbox(op, sb) {
+    const draft = this._getDraft(op);
+    const spdKey = op.editable_fields?.speed_key || 'speed';
+    const feedKey = op.editable_fields?.feed_key || 'feed';
+    const docKey = op.editable_fields?.doc_key || (op.is_milling === false ? 'doc' : 'step_down');
+    if (sb.params[spdKey] && Number.isFinite(Number(sb.params[spdKey].value))) {
+      draft.speed = Number(sb.params[spdKey].value);
+    }
+    if (sb.params[feedKey] && Number.isFinite(Number(sb.params[feedKey].value))) {
+      draft.feed = Number(sb.params[feedKey].value);
+    }
+    if (op.doc && sb.params[docKey] && Number.isFinite(Number(sb.params[docKey].value))) {
+      draft.doc = Number(sb.params[docKey].value);
+    }
+    draft.dirty = sb.dirty;
+    draft.activePreset = sb.activePreset;
+    return draft;
+  }
+
+  async _ensureOpAutoBenchmark(op) {
+    if (!op || typeof this.onPreviewOpEdit !== 'function') return null;
+    const auditOp = this._findAuditOpForHealthOp(op);
+    const source = this.getCurrentSource?.() || '';
+    const removableKeys = auditOp ? getRemovableCuttingKeysForOp(auditOp, source) : [];
+    if (removableKeys.length === 0) return null;
+
+    const cacheKey = this._benchmarkCacheKey(op);
+    const cached = this._opAutoBenchmarkCache.get(cacheKey);
+    if (cached && !cached.error) {
+      return cached;
+    }
+
+    const editsMap = {};
+    for (const k of removableKeys) editsMap[k] = null;
+
+    const entry = { loading: true, comparison: null, candidateSource: null, error: null };
+    this._opAutoBenchmarkCache.set(cacheKey, entry);
+
+    const tunerEl = this.mountEl?.querySelector?.(`.ph-tuner[data-tuner-op-idx="${op._origIdx ?? this.selectedOpIdx}"]`);
+    if (tunerEl) this._updateAutoBenchmarkDom(tunerEl, op);
+
+    try {
+      const res = await this.onPreviewOpEdit({
+        sourceLine: op.source_line,
+        opKind: op.op_kind,
+        editsMap,
+        allAuto: true,
+        op,
+      });
+      entry.loading = false;
+      entry.comparison = res?.comparison || null;
+      entry.candidateSource = res?.candidateSource || null;
+      entry.error = null;
+    } catch (err) {
+      entry.loading = false;
+      entry.error = err?.message || 'Unable to compute All-Auto benchmark';
+    }
+
+    const activeTuner = this.mountEl?.querySelector?.('.ph-tuner');
+    if (activeTuner && this.report?.ops?.[this.selectedOpIdx] === op) {
+      this._updateAutoBenchmarkDom(activeTuner, op);
+    }
+    return entry;
+  }
+
+  _scheduleOpSandboxPreview(op, { immediate = false } = {}) {
+    const sb = this._getSandbox(op);
+    if (sb.debounceTimer) {
+      clearTimeout(sb.debounceTimer);
+      sb.debounceTimer = null;
+    }
+
+    if (typeof this.onPreviewOpEdit !== 'function') {
+      return Promise.resolve(null);
+    }
+
+    const editsMap = this._buildEditsMapFromSandbox(sb);
+    if (Object.keys(editsMap).length === 0) {
+      sb.loading = false;
+      sb.error = null;
+      sb.comparison = null;
+      sb.candidateSource = null;
+      const tunerEl = this.mountEl?.querySelector?.('.ph-tuner');
+      if (tunerEl) this._updateSandboxComparisonDom(tunerEl, op, sb);
+      return Promise.resolve(null);
+    }
+
+    const runPreview = async () => {
+      const seq = ++sb.reqSeq;
+      sb.loading = true;
+      sb.error = null;
+      const tunerBefore = this.mountEl?.querySelector?.('.ph-tuner');
+      if (tunerBefore && this.report?.ops?.[this.selectedOpIdx] === op) {
+        this._updateSandboxComparisonDom(tunerBefore, op, sb);
+      }
+
+      try {
+        const res = await this.onPreviewOpEdit({
+          sourceLine: op.source_line,
+          opKind: op.op_kind,
+          editsMap,
+          allAuto: sb.allAutoActive,
+          op,
+        });
+        if (seq !== sb.reqSeq) return null;
+        sb.loading = false;
+        sb.error = null;
+        sb.candidateSource = res?.candidateSource || null;
+        sb.comparison = res?.comparison || null;
+      } catch (err) {
+        if (seq !== sb.reqSeq) return null;
+        sb.loading = false;
+        sb.error = err?.message || 'Preview failed';
+        sb.comparison = null;
+      }
+
+      const tunerAfter = this.mountEl?.querySelector?.('.ph-tuner');
+      if (tunerAfter && this.report?.ops?.[this.selectedOpIdx] === op) {
+        this._updateSandboxComparisonDom(tunerAfter, op, sb);
+      }
+      return sb;
+    };
+
+    if (immediate) {
+      return runPreview();
+    }
+
+    return new Promise((resolve) => {
+      sb.debounceTimer = setTimeout(() => {
+        sb.debounceTimer = null;
+        runPreview().then(resolve);
+      }, 150);
+    });
+  }
+
+  setSandboxParamAuto(op, key, toAuto) {
+    const sb = this._getSandbox(op);
+    const sp = sb.specs.find((s) => s.key === key);
+    if (!sp || sp.locked) return Promise.resolve(null);
+
+    const cur = sb.params[key];
+    sb.dirty = true;
+    sb.activePreset = null;
+    sb.allAutoActive = false;
+
+    if (toAuto) {
+      cur.mode = 'auto';
+      if (sp.controlType === 'enum') cur.value = 'auto';
+      sb.edits[key] = null;
+    } else {
+      cur.mode = 'manual';
+      if (sp.controlType === 'enum') {
+        const nextVal = cur.value && cur.value !== 'auto' ? cur.value : (sp.options?.[1]?.value || 'adaptive');
+        cur.value = nextVal;
+        sb.edits[key] = nextVal;
+      } else {
+        sb.edits[key] = { value: Number(cur.value), unit: cur.unit || sp.unit };
+      }
+    }
+
+    this._syncDraftFromSandbox(op, sb);
+    this.render();
+    return this._scheduleOpSandboxPreview(op, { immediate: true });
+  }
+
+  setSandboxAllAuto(op) {
+    const sb = this._getSandbox(op);
+    sb.dirty = true;
+    sb.activePreset = null;
+    sb.allAutoActive = true;
+    for (const sp of sb.specs) {
+      if (sp.locked) continue;
+      if (!AUTO_STRIPPABLE_CUTTING_KEYS.has(sp.key)) continue;
+      sb.params[sp.key].mode = 'auto';
+      if (sp.controlType === 'enum') sb.params[sp.key].value = 'auto';
+      sb.edits[sp.key] = null;
+    }
+    this._syncDraftFromSandbox(op, sb);
+    this.render();
+    return this._scheduleOpSandboxPreview(op, { immediate: true });
+  }
+
+  setSandboxParamValue(op, key, rawVal, unitOverride = null, { immediate = false, rerender = false } = {}) {
+    const sb = this._getSandbox(op);
+    const sp = sb.specs.find((s) => s.key === key);
+    if (!sp || sp.locked) return Promise.resolve(null);
+
+    const cur = sb.params[key];
+    sb.dirty = true;
+    sb.activePreset = null;
+    sb.allAutoActive = false;
+
+    if (sp.controlType === 'enum') {
+      const val = String(rawVal || 'auto').trim().toLowerCase();
+      cur.value = val;
+      if (val === 'auto') {
+        cur.mode = 'auto';
+        sb.edits[key] = null;
+      } else {
+        cur.mode = 'manual';
+        sb.edits[key] = val;
+      }
+    } else {
+      const num = Number(rawVal);
+      if (!Number.isFinite(num) || num <= 0) return Promise.resolve(null);
+      const unit = unitOverride || cur.unit || sp.unit;
+      cur.value = num;
+      cur.unit = unit;
+      cur.mode = 'manual';
+      sb.edits[key] = { value: num, unit };
+    }
+
+    const draft = this._syncDraftFromSandbox(op, sb);
+    if (rerender) {
+      this.render();
+    } else {
+      const tunerEl = this.mountEl?.querySelector?.('.ph-tuner');
+      if (tunerEl) {
+        this._updateLiveTunerDom(tunerEl, op, draft);
+        const row = tunerEl.querySelector(`[data-param-row="${key}"]`);
+        if (row) {
+          const badge = row.querySelector('.ph-param-origin');
+          if (badge) {
+            badge.className = `ph-recipe-origin ph-param-origin is-${cur.mode === 'auto' ? 'auto' : 'manual'}`;
+            badge.textContent = cur.mode === 'auto' ? 'Auto' : 'Manual';
+          }
+          const autoBtn = row.querySelector('[data-action="tuner-toggle-param-auto"]');
+          if (autoBtn) {
+            const isAuto = cur.mode === 'auto';
+            autoBtn.classList.toggle('is-active', isAuto);
+            autoBtn.setAttribute('aria-pressed', isAuto ? 'true' : 'false');
+          }
+        }
+        const applyBtn = tunerEl.querySelector('[data-action="apply-op"]');
+        if (applyBtn) applyBtn.disabled = false;
+      }
+    }
+    return this._scheduleOpSandboxPreview(op, { immediate });
+  }
+
+  _applyOpSandbox(op) {
+    const sb = this._getSandbox(op);
+    const editsMap = this._buildEditsMapFromSandbox(sb);
+    const currentSource = this.getCurrentSource?.() || '';
+
+    if (typeof this.onApplySourceEdit === 'function' && currentSource && Object.keys(editsMap).length > 0) {
+      const candidateSource =
+        sb.candidateSource ||
+        applyOperationParamEditsInSource(currentSource, op.source_line, editsMap, {
+          opKind: op.op_kind,
+        }).source;
+      const stepLabel = formatStepCode(op.setup_index || 1, op.step_index || 1);
+      const toastMsg = sb.allAutoActive
+        ? `Switched ${op.op_kind.replace(/_/g, ' ')} (${stepLabel}) to Auto (Ctrl+Z to undo)`
+        : `Applied parameters to ${op.op_kind.replace(/_/g, ' ')} (${stepLabel}) (Ctrl+Z to undo)`;
+      this.onApplySourceEdit({ candidateSource, toastMsg, op });
+      return;
+    }
+
+    // Backward-compatible fallback for callers only wiring onApplyPatch
+    this._applySingleOp(op);
+  }
+
+  toggleOpCard(idx) {
+    if (!Number.isInteger(idx) || !this.report?.ops?.[idx]) return;
+    if (this.selectedOpIdx === idx) {
+      // Collapse: do NOT scroll editor
+      this.selectedOpIdx = -1;
+      this.render();
+      return;
+    }
+    this.selectedOpIdx = idx;
+    const op = this.report.ops[idx];
+    this.render();
+    // Auto-scroll and visually highlight the expanded operation's line in editor
+    this.onSelectStep(op.setup_index, op.step_index, op.source_line, {
+      expand: true,
+      scrollToLine: true,
+    });
+    this._ensureOpAutoBenchmark(op);
+  }
+
   _applySingleOp(op) {
     const draft = this._getDraft(op);
     const updates = [];
@@ -2278,62 +3217,283 @@ export class ClearNCHealthPanel {
     this.onApplyPatch(patches, `Auto-tuned ${scope} → ${label}`);
   }
 
-  _renderTuner(op, idx) {
-    const draft = this._getDraft(op);
-    const prev = computeLivePreview(op, draft);
+  _renderAutoBenchmarkHtml(op) {
+    const auditOp = this._findAuditOpForHealthOp(op);
+    const source = this.getCurrentSource?.() || '';
+    const removableKeys = auditOp ? getRemovableCuttingKeysForOp(auditOp, source) : [];
+    if (removableKeys.length === 0) return '';
 
-    const renderSliderRow = ({ field, label, gauge, value, optMin, optMax, status, locked, extraInfo }) => {
-      const sMin = Math.min(gauge.scale_min, optMin * 0.4, value * 0.85);
-      const sMax = Math.max(gauge.scale_max, optMax * 1.65, value * 1.15);
-      const step = stepSizeForUnit(gauge.prog_unit, optMax);
-      const grad = buildSliderGradient(sMin, sMax, optMin, optMax);
-      const optTxt = `${fmtParamValue(optMin, gauge.prog_unit)}–${fmtParamValue(optMax, gauge.prog_unit)} ${gauge.prog_unit}`;
+    const cacheKey = this._benchmarkCacheKey(op);
+    const entry = this._opAutoBenchmarkCache.get(cacheKey);
+    if (!entry) return '';
+
+    if (entry.loading) {
+      return `<div class="ph-auto-bench is-loading">vs. All Auto: evaluating…</div>`;
+    }
+    if (entry.error || !entry.comparison) return '';
+
+    const cmp = entry.comparison;
+    if (cmp.matchesCurrent) {
+      return `<div class="ph-auto-bench is-match">vs. All Auto: <strong>Matches Auto</strong></div>`;
+    }
+
+    const timeStr = cmp.opCycleAfterS !== null ? fmtTime(cmp.opCycleAfterS) : '—';
+    const pct = cmp.opCycleDeltaPct !== null ? Math.round(cmp.opCycleDeltaPct) : null;
+    const pctStr = pct !== null ? `${pct > 0 ? '+' : ''}${pct}%` : '';
+    const pctCls = pct !== null ? (pct < -1 ? 'is-better' : pct > 1 ? 'is-slower' : 'is-neutral') : 'is-neutral';
+    const statusLabel = cmp.statusAfter === 'optimal' ? 'Opt' : cmp.statusAfter === 'caution' ? 'Warn' : 'Risk';
+    const metaBits = [pctStr, cmp.strategyAfter, statusLabel].filter(Boolean).join(' · ');
+
+    return `
+      <div class="ph-auto-bench">
+        <span class="ph-auto-bench-lbl">vs. All Auto:</span>
+        <strong class="ph-auto-bench-time">${escapeHtml(timeStr)}</strong>
+        ${metaBits ? `<span class="ph-auto-bench-meta ${pctCls}">(${escapeHtml(metaBits)})</span>` : ''}
+        <button type="button" class="ph-auto-bench-try" data-action="tuner-all-auto" title="Preview All Auto in sandbox">Try All Auto</button>
+      </div>
+    `;
+  }
+
+  _renderSandboxComparisonHtml(op, sb, prev) {
+    if (sb.loading) {
+      return `<div class="ph-whatif-loading">Computing live What-If preview…</div>`;
+    }
+    if (sb.error) {
+      return `<div class="ph-whatif-error">${escapeHtml(sb.error)}</div>`;
+    }
+
+    const cmp = sb.comparison;
+    if (sb.dirty && cmp) {
+      const opPct = cmp.opCycleDeltaPct !== null ? Math.round(cmp.opCycleDeltaPct) : 0;
+      const opPctCls = opPct < -1 ? 'is-better' : opPct > 1 ? 'is-slower' : 'is-neutral';
+      const opPctStr = `${opPct > 0 ? '+' : ''}${opPct}%`;
+
+      const progPct = cmp.totalCycleDeltaPct !== null ? Math.round(cmp.totalCycleDeltaPct) : null;
+      const progDeltaStr =
+        cmp.totalCycleBeforeS !== null && cmp.totalCycleAfterS !== null && progPct !== null
+          ? `Program: ${fmtTime(cmp.totalCycleBeforeS)} → ${fmtTime(cmp.totalCycleAfterS)} (${progPct > 0 ? '+' : ''}${progPct}%)`
+          : '';
+
+      const stratLine = [
+        cmp.strategyAfter || '—',
+        Number.isInteger(cmp.zLevelsAfter) && cmp.zLevelsAfter > 0
+          ? `${cmp.zLevelsAfter} ${cmp.zLevelsAfter === 1 ? 'Z-level' : 'Z-levels'}`
+          : '',
+      ]
+        .filter(Boolean)
+        .join(' · ');
+
+      const stLabel = (s) => (s === 'optimal' ? 'Opt' : s === 'caution' ? 'Warn' : 'Risk');
+      const loadVal = cmp.loadAfterPct !== null ? `${cmp.loadAfterPct.toFixed(1)}%` : '—';
+      const loadCls =
+        cmp.loadAfterPct !== null
+          ? (cmp.loadAfterPct > 90 ? 'is-risk' : cmp.loadAfterPct > 70 ? 'is-caution' : 'is-optimal')
+          : '';
+      const deflVal = cmp.deflAfterUm !== null ? `${cmp.deflAfterUm.toFixed(1)} µm` : '—';
+      const deflCls = cmp.deflAfterUm !== null ? deflectionClassFor(op, cmp.deflAfterUm) : '';
+      const mrrVal = cmp.mrrAfter !== null ? `${cmp.mrrAfter.toFixed(1)} cm³/min` : '—';
 
       return `
-        <div class="ph-tuner-row" data-tuner-field="${field}">
-          <div class="ph-tuner-row-head">
-            <div class="ph-tuner-lbl-wrap">
-              <span class="ph-tuner-lbl">${escapeHtml(label)}</span>
-              <span class="ph-tuner-opt">opt ${escapeHtml(optTxt)}</span>
+        <div class="ph-whatif-strip${cmp.statusWorsened ? ' is-worsened' : cmp.statusImproved ? ' is-improved' : ''}">
+          <div class="ph-whatif-top">
+            <div class="ph-whatif-time">
+              <span class="ph-prev-lbl">Op Cycle Time</span>
+              <div class="ph-whatif-time-row">
+                <span class="ph-whatif-ba">${escapeHtml(fmtTime(cmp.opCycleBeforeS))} → <strong>${escapeHtml(fmtTime(cmp.opCycleAfterS))}</strong></span>
+                <span class="ad-aa-delta-pill ${opPctCls}">${escapeHtml(opPctStr)}</span>
+              </div>
+              ${progDeltaStr ? `<span class="ph-whatif-prog">${escapeHtml(progDeltaStr)}</span>` : ''}
             </div>
-            <div class="ph-tuner-input-wrap">
-              <span class="ph-pill is-${status}" data-live-status="${field}">${escapeHtml(gaugeStatusLabel(status))}</span>
-              ${
-                locked
-                  ? `<span class="ph-locked-val">${escapeHtml(fmtParamValue(value, gauge.prog_unit))} ${escapeHtml(gauge.prog_unit)} (pitch-locked)</span>`
-                  : `<input type="number" class="ph-num-input" data-num-field="${field}" value="${escapeHtml(fmtParamValue(value, gauge.prog_unit))}" min="${sMin.toFixed(3)}" max="${sMax.toFixed(3)}" step="${step}" />
-                     <span class="ph-unit-tag">${escapeHtml(gauge.prog_unit)}</span>`
-              }
+            <div class="ph-whatif-strategy">
+              <span class="ph-prev-lbl">Strategy &amp; Levels</span>
+              <span class="ph-whatif-strat-val${cmp.rctActiveAfter ? ' is-rct' : ''}">${escapeHtml(stratLine)}</span>
+            </div>
+            <div class="ph-whatif-status-box">
+              <span class="ph-prev-lbl">Status</span>
+              <div class="ph-whatif-status-row">
+                <span class="ph-pill is-${cmp.statusBefore}">${escapeHtml(stLabel(cmp.statusBefore))}</span>
+                <span class="ph-whatif-arrow">→</span>
+                <span class="ph-pill is-${cmp.statusAfter}">${escapeHtml(stLabel(cmp.statusAfter))}</span>
+                ${cmp.statusWorsened ? `<span class="ph-whatif-warn-tag">⚠ Worsened</span>` : ''}
+              </div>
             </div>
           </div>
-          ${
-            locked
-              ? ''
-              : `<div class="ph-slider-wrap">
-                   <input type="range" class="ph-range" data-range-field="${field}"
-                     min="${sMin.toFixed(4)}" max="${sMax.toFixed(4)}" step="${step}" value="${value}"
-                     style="background:${grad};" />
-                 </div>`
-          }
-          ${extraInfo ? `<div class="ph-tuner-sub" data-live-sub="${field}">${escapeHtml(extraInfo)}</div>` : ''}
+          <div class="ph-whatif-kpis">
+            <div class="ph-prev-kpi">
+              <span class="ph-prev-lbl">Spindle Load</span>
+              <span class="ph-prev-val ${loadCls}" data-prev="load">${escapeHtml(loadVal)}</span>
+            </div>
+            <div class="ph-prev-kpi">
+              <span class="ph-prev-lbl">Deflection</span>
+              <span class="ph-prev-val ${deflCls}" data-prev="defl">${escapeHtml(deflVal)}</span>
+            </div>
+            <div class="ph-prev-kpi">
+              <span class="ph-prev-lbl">MRR</span>
+              <span class="ph-prev-val" data-prev="mrr">${escapeHtml(mrrVal)}</span>
+            </div>
+            <div class="ph-prev-kpi">
+              <span class="ph-prev-lbl">Step Time</span>
+              <span class="ph-prev-val" data-prev="time">${escapeHtml(fmtTime(cmp.opCycleAfterS))}</span>
+            </div>
+          </div>
         </div>
       `;
-    };
+    }
+
+    const loadCls = prev.predLoadPct > 90 ? 'is-risk' : prev.predLoadPct > 70 ? 'is-caution' : 'is-optimal';
+    const deflCls = deflectionClassFor(op, prev.predDeflUm);
+
+    return `
+      <div class="ph-preview-strip" data-el="live-preview">
+        <div class="ph-prev-kpi">
+          <span class="ph-prev-lbl">Predicted Load</span>
+          <span class="ph-prev-val ${loadCls}" data-prev="load">${prev.predLoadPct.toFixed(1)}%</span>
+        </div>
+        <div class="ph-prev-kpi">
+          <span class="ph-prev-lbl">Deflection</span>
+          <span class="ph-prev-val ${deflCls}" data-prev="defl">${prev.predDeflUm.toFixed(1)} µm</span>
+        </div>
+        <div class="ph-prev-kpi">
+          <span class="ph-prev-lbl">MRR</span>
+          <span class="ph-prev-val" data-prev="mrr">${prev.predMrr.toFixed(1)} cm³/min</span>
+        </div>
+        <div class="ph-prev-kpi">
+          <span class="ph-prev-lbl">Step Time</span>
+          <span class="ph-prev-val" data-prev="time">${escapeHtml(fmtTime(prev.predCycleS))}</span>
+        </div>
+      </div>
+    `;
+  }
+
+  _updateAutoBenchmarkDom(tunerEl, op) {
+    const slot = tunerEl?.querySelector?.('[data-el="auto-benchmark"]');
+    if (!slot) return;
+    slot.innerHTML = this._renderAutoBenchmarkHtml(op);
+    slot.querySelector('[data-action="tuner-all-auto"]')?.addEventListener('click', () => {
+      this.setSandboxAllAuto(op);
+    });
+  }
+
+  _updateSandboxComparisonDom(tunerEl, op, sb) {
+    const slot = tunerEl?.querySelector?.('[data-el="whatif-comparison"]');
+    if (!slot) return;
+    const draft = this._syncDraftFromSandbox(op, sb);
+    const prev = computeLivePreview(op, draft);
+    slot.innerHTML = this._renderSandboxComparisonHtml(op, sb, prev);
+    const resetBtn = tunerEl.querySelector('[data-action="reset-draft"]');
+    if (resetBtn) resetBtn.disabled = !sb.dirty;
+    const applyBtn = tunerEl.querySelector('[data-action="apply-op"]');
+    if (applyBtn) applyBtn.disabled = !sb.dirty || sb.loading;
+  }
+
+  _renderTuner(op, idx) {
+    const sb = this._getSandbox(op);
+    const draft = this._syncDraftFromSandbox(op, sb);
+    const prev = computeLivePreview(op, draft);
 
     const spdExtra = prev.predVc !== null
       ? (op.speed.prog_unit === 'rpm'
           ? `Surface speed Vc ≈ ${prev.predVc.toFixed(1)} m/min`
           : `Spindle speed ≈ ${Math.round(prev.predRpm || 0)} rpm`)
       : (op.speed.secondary_text || '');
-
     const feedExtra = prev.predFz !== null
       ? `Chip load fz ≈ ${prev.predFz.toFixed(4)} mm/tooth`
       : (op.feed.secondary_text || '');
-
     const docExtra = op.doc?.secondary_text || '';
 
-    const loadCls = prev.predLoadPct > 90 ? 'is-risk' : prev.predLoadPct > 70 ? 'is-caution' : 'is-optimal';
-    const deflCls = deflectionClassFor(op, prev.predDeflUm);
+    const renderParamControlRow = (sp) => {
+      const st = sb.params[sp.key] || { mode: sp.mode, value: sp.value, unit: sp.unit };
+      const isAuto = st.mode === 'auto';
+      const originCode = isAuto ? 'auto' : st.mode === 'default' ? 'default' : 'manual';
+      const originLabel = isAuto ? 'Auto' : st.mode === 'default' ? 'Default' : 'Manual';
+
+      let optHtml = '';
+      let sliderHtml = '';
+      let statusPillHtml = '';
+      let extraInfo = '';
+
+      if (sp.gauge && sp.gaugeField) {
+        const g = sp.gauge;
+        const optMin = sp.gaugeField === 'feed' ? prev.dynFeedOptMin : g.opt_min;
+        const optMax = sp.gaugeField === 'feed' ? prev.dynFeedOptMax : g.opt_max;
+        const status =
+          sp.gaugeField === 'speed' ? prev.spdStatus : sp.gaugeField === 'feed' ? prev.feedStatus : prev.docStatus;
+        const sMin = Math.min(g.scale_min, optMin * 0.4, Number(st.value) * 0.85);
+        const sMax = Math.max(g.scale_max, optMax * 1.65, Number(st.value) * 1.15);
+        const step = stepSizeForUnit(g.prog_unit, optMax);
+        const grad = buildSliderGradient(sMin, sMax, optMin, optMax);
+        const optTxt = `${fmtParamValue(optMin, g.prog_unit)}–${fmtParamValue(optMax, g.prog_unit)} ${g.prog_unit}`;
+
+        optHtml = `<span class="ph-tuner-opt">opt ${escapeHtml(optTxt)}</span>`;
+        statusPillHtml = `<span class="ph-pill is-${status}" data-live-status="${sp.gaugeField}">${escapeHtml(gaugeStatusLabel(status))}</span>`;
+        if (!sp.locked) {
+          sliderHtml = `
+            <div class="ph-slider-wrap">
+              <input type="range" class="ph-range" data-range-field="${sp.gaugeField}" data-param-key="${escapeHtml(sp.key)}"
+                min="${sMin.toFixed(4)}" max="${sMax.toFixed(4)}" step="${step}" value="${Number(st.value) || g.prog_value}"
+                style="background:${grad};" />
+            </div>
+          `;
+        }
+        extraInfo = sp.gaugeField === 'speed' ? spdExtra : sp.gaugeField === 'feed' ? feedExtra : docExtra;
+      }
+
+      let controlHtml = '';
+      if (sp.locked) {
+        controlHtml = `<span class="ph-locked-val">${escapeHtml(fmtParamValue(st.value, sp.unit))} ${escapeHtml(sp.unit)} (pitch-locked)</span>`;
+      } else if (sp.controlType === 'enum') {
+        controlHtml = `
+          <select class="ph-param-select" data-param-select="${escapeHtml(sp.key)}" aria-label="${escapeHtml(sp.label)}">
+            ${(sp.options || [])
+              .map(
+                (o) =>
+                  `<option value="${escapeHtml(o.value)}"${String(st.value) === String(o.value) ? ' selected' : ''}>${escapeHtml(o.label)}</option>`
+              )
+              .join('')}
+          </select>
+        `;
+      } else {
+        const curUnit = st.unit || sp.unit;
+        const unitEl =
+          Array.isArray(sp.altUnits) && sp.altUnits.length > 1
+            ? `<select class="ph-unit-select" data-param-unit="${escapeHtml(sp.key)}" aria-label="${escapeHtml(sp.label)} unit">
+                 ${sp.altUnits.map((u) => `<option value="${escapeHtml(u)}"${curUnit === u ? ' selected' : ''}>${escapeHtml(u)}</option>`).join('')}
+               </select>`
+            : `<span class="ph-unit-tag">${escapeHtml(curUnit)}</span>`;
+        controlHtml = `
+          <input type="number" class="ph-num-input${isAuto ? ' is-auto-mode' : ''}" data-param-num="${escapeHtml(sp.key)}"${sp.gaugeField ? ` data-num-field="${sp.gaugeField}"` : ''}
+            value="${escapeHtml(fmtParamValue(st.value, curUnit))}" min="${sp.min ?? 0.01}" max="${sp.max ?? 99999}" step="${sp.step ?? 0.1}" />
+          ${unitEl}
+        `;
+      }
+
+      const autoToggleHtml =
+        !sp.locked && AUTO_STRIPPABLE_CUTTING_KEYS.has(sp.key)
+          ? `<button type="button" class="ph-param-auto-btn${isAuto ? ' is-active' : ''}" data-action="tuner-toggle-param-auto" data-param-key="${escapeHtml(sp.key)}" aria-pressed="${isAuto ? 'true' : 'false'}" title="${isAuto ? `Currently Auto (${escapeHtml(sp.resolvedHint || '')}) — click to set manual override` : `Switch ${escapeHtml(sp.label)} to Auto`}">Auto</button>`
+          : '';
+
+      return `
+        <div class="ph-tuner-row${isAuto ? ' is-param-auto' : ''}" data-param-row="${escapeHtml(sp.key)}"${sp.gaugeField ? ` data-tuner-field="${sp.gaugeField}"` : ''}>
+          <div class="ph-tuner-row-head">
+            <div class="ph-tuner-lbl-wrap">
+              <span class="ph-tuner-lbl">${escapeHtml(sp.label)}</span>
+              <span class="ph-recipe-origin ph-param-origin is-${originCode}">${escapeHtml(originLabel)}</span>
+              ${optHtml}
+            </div>
+            <div class="ph-tuner-input-wrap">
+              ${statusPillHtml}
+              ${controlHtml}
+              ${autoToggleHtml}
+            </div>
+          </div>
+          ${sliderHtml}
+          ${extraInfo ? `<div class="ph-tuner-sub" data-live-sub="${sp.gaugeField}">${escapeHtml(extraInfo)}</div>` : ''}
+        </div>
+      `;
+    };
+
+    const benchHtml = this._renderAutoBenchmarkHtml(op);
+    const comparisonHtml = this._renderSandboxComparisonHtml(op, sb, prev);
 
     return `
       <div class="ph-tuner" data-tuner-op-idx="${idx}">
@@ -2343,75 +3503,24 @@ export class ClearNCHealthPanel {
             ${['safe', 'balanced', 'fast']
               .map(
                 (p) =>
-                  `<button type="button" class="ph-preset-btn ${draft.activePreset === p ? 'active' : ''}" data-action="preset" data-preset="${p}">${p.charAt(0).toUpperCase() + p.slice(1)}</button>`
+                  `<button type="button" class="ph-preset-btn ${sb.activePreset === p ? 'active' : ''}" data-action="preset" data-preset="${p}">${p.charAt(0).toUpperCase() + p.slice(1)}</button>`
               )
               .join('')}
+            <button type="button" class="ph-preset-btn ph-all-auto-btn${sb.allAutoActive ? ' active' : ''}" data-action="tuner-all-auto" title="Switch all cutting parameters on this operation to Auto in sandbox">All Auto</button>
           </div>
           <div class="ph-tuner-actions">
-            <button type="button" class="btn ph-btn-sm" data-action="jump-line" data-line="${op.source_line}">Jump to L${op.source_line}</button>
-            <button type="button" class="btn ph-btn-sm" data-action="reset-draft" ${draft.dirty ? '' : 'disabled'}>Reset</button>
-            <button type="button" class="btn btn-primary ph-btn-sm" data-action="apply-op" ${draft.dirty ? '' : ''}>Apply to Program</button>
+            <button type="button" class="btn ph-btn-sm" data-action="reset-draft" ${sb.dirty ? '' : 'disabled'}>Reset</button>
+            <button type="button" class="btn btn-primary ph-btn-sm" data-action="apply-op" ${sb.dirty && !sb.loading ? '' : 'disabled'}>Apply</button>
           </div>
         </div>
 
-        <div class="ph-tuner-sliders">
-          ${renderSliderRow({
-            field: 'speed',
-            label: op.speed.label,
-            gauge: op.speed,
-            value: draft.speed,
-            optMin: op.speed.opt_min,
-            optMax: op.speed.opt_max,
-            status: prev.spdStatus,
-            locked: false,
-            extraInfo: spdExtra,
-          })}
-          ${renderSliderRow({
-            field: 'feed',
-            label: op.feed.label,
-            gauge: op.feed,
-            value: draft.feed,
-            optMin: prev.dynFeedOptMin,
-            optMax: prev.dynFeedOptMax,
-            status: prev.feedStatus,
-            locked: !op.editable_fields?.feed_key,
-            extraInfo: feedExtra,
-          })}
-          ${
-            op.doc
-              ? renderSliderRow({
-                  field: 'doc',
-                  label: op.doc.label,
-                  gauge: op.doc,
-                  value: draft.doc,
-                  optMin: op.doc.opt_min,
-                  optMax: op.doc.opt_max,
-                  status: prev.docStatus,
-                  locked: !op.editable_fields?.doc_key,
-                  extraInfo: docExtra,
-                })
-              : ''
-          }
+        <div class="ph-auto-bench-slot" data-el="auto-benchmark">${benchHtml}</div>
+
+        <div class="ph-tuner-sliders ph-tuner-params">
+          ${sb.specs.map(renderParamControlRow).join('')}
         </div>
 
-        <div class="ph-preview-strip" data-el="live-preview">
-          <div class="ph-prev-kpi">
-            <span class="ph-prev-lbl">Predicted Load</span>
-            <span class="ph-prev-val ${loadCls}" data-prev="load">${prev.predLoadPct.toFixed(1)}%</span>
-          </div>
-          <div class="ph-prev-kpi">
-            <span class="ph-prev-lbl">Deflection</span>
-            <span class="ph-prev-val ${deflCls}" data-prev="defl">${prev.predDeflUm.toFixed(1)} µm</span>
-          </div>
-          <div class="ph-prev-kpi">
-            <span class="ph-prev-lbl">MRR</span>
-            <span class="ph-prev-val" data-prev="mrr">${prev.predMrr.toFixed(1)} cm³/min</span>
-          </div>
-          <div class="ph-prev-kpi">
-            <span class="ph-prev-lbl">Step Time</span>
-            <span class="ph-prev-val" data-prev="time">${escapeHtml(fmtTime(prev.predCycleS))}</span>
-          </div>
-        </div>
+        <div class="ph-whatif-slot" data-el="whatif-comparison">${comparisonHtml}</div>
       </div>
     `;
   }
@@ -3120,11 +4229,17 @@ export class ClearNCHealthPanel {
       this._expandAncestorsForOpIdx(this._lastFullTree, idx);
     }
     this.render();
-    this.onSelectStep(op.setup_index, op.step_index, op.source_line);
-    requestAnimationFrame(() => {
-      const card = this.mountEl.querySelector(`.ph-op-card[data-op-idx="${idx}"]`);
-      card?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    this.onSelectStep(op.setup_index, op.step_index, op.source_line, {
+      expand: true,
+      scrollToLine: true,
     });
+    this._ensureOpAutoBenchmark(op);
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => {
+        const card = this.mountEl.querySelector(`.ph-op-card[data-op-idx="${idx}"]`);
+        card?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+      });
+    }
   }
 
   _updateLiveTunerDom(tunerEl, op, draft) {
@@ -3357,20 +4472,11 @@ export class ClearNCHealthPanel {
       });
     });
 
-    // Op card header / bullets click -> toggle expand
+    // Op card header / bullets click -> toggle expand (auto-scrolls & highlights on expand only)
     root.querySelectorAll('[data-action="toggle-op"]').forEach((el) => {
       el.addEventListener('click', () => {
         const idx = Number(el.dataset.opIdx);
-        if (!Number.isInteger(idx)) return;
-        if (this.selectedOpIdx === idx) {
-          this.selectedOpIdx = -1;
-          this.render();
-        } else {
-          this.selectedOpIdx = idx;
-          const op = this.report.ops[idx];
-          this.render();
-          if (op) this.onSelectStep(op.setup_index, op.step_index, op.source_line);
-        }
+        if (Number.isInteger(idx)) this.toggleOpCard(idx);
       });
     });
 
@@ -3379,71 +4485,113 @@ export class ClearNCHealthPanel {
     if (!tunerEl || this.selectedOpIdx < 0) return;
     const op = this.report.ops[this.selectedOpIdx];
     if (!op) return;
-    const draft = this._getDraft(op);
+    const sb = this._getSandbox(op);
 
-    // Preset buttons
+    // Preset buttons (Safe / Balanced / Fast)
     tunerEl.querySelectorAll('[data-action="preset"]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const pName = btn.dataset.preset;
         const preset = op.presets?.[pName];
         if (!preset) return;
-        draft.speed = preset.speed;
-        if (op.editable_fields?.feed_key) draft.feed = preset.feed;
-        if (op.doc && preset.doc !== null && preset.doc !== undefined) draft.doc = preset.doc;
-        draft.dirty = true;
-        draft.activePreset = pName;
+        const spdKey = op.editable_fields?.speed_key || 'speed';
+        const feedKey = op.editable_fields?.feed_key || 'feed';
+        const docKey = op.editable_fields?.doc_key || (op.is_milling === false ? 'doc' : 'step_down');
+        if (sb.params[spdKey] && preset.speed !== undefined) {
+          sb.params[spdKey].mode = 'manual';
+          sb.params[spdKey].value = preset.speed;
+          sb.edits[spdKey] = { value: preset.speed, unit: preset.speed_unit || op.speed.prog_unit };
+        }
+        if (op.editable_fields?.feed_key && sb.params[feedKey] && preset.feed !== undefined) {
+          sb.params[feedKey].mode = 'manual';
+          sb.params[feedKey].value = preset.feed;
+          sb.edits[feedKey] = { value: preset.feed, unit: preset.feed_unit || op.feed.prog_unit };
+        }
+        if (op.doc && sb.params[docKey] && preset.doc !== null && preset.doc !== undefined) {
+          sb.params[docKey].mode = 'manual';
+          sb.params[docKey].value = preset.doc;
+          sb.edits[docKey] = { value: preset.doc, unit: preset.doc_unit || op.doc.prog_unit || 'mm' };
+        }
+        sb.dirty = true;
+        sb.activePreset = pName;
+        sb.allAutoActive = false;
+        this._syncDraftFromSandbox(op, sb);
         this.render();
+        this._scheduleOpSandboxPreview(op, { immediate: true });
       });
     });
 
-    // Jump to Line
-    tunerEl.querySelector('[data-action="jump-line"]')?.addEventListener('click', () => {
-      this.onJumpToLine(op.source_line);
+    // All Auto sandbox toggle (top bar + benchmark link)
+    tunerEl.querySelectorAll('[data-action="tuner-all-auto"]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.setSandboxAllAuto(op);
+      });
     });
 
-    // Reset Draft
+    // Per-parameter Auto toggle
+    tunerEl.querySelectorAll('[data-action="tuner-toggle-param-auto"]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const key = btn.dataset.paramKey;
+        if (!key) return;
+        const isCurrentlyAuto = sb.params[key]?.mode === 'auto';
+        this.setSandboxParamAuto(op, key, !isCurrentlyAuto);
+      });
+    });
+
+    // Enum selects (strategy, entry)
+    tunerEl.querySelectorAll('[data-param-select]').forEach((sel) => {
+      sel.addEventListener('change', () => {
+        const key = sel.dataset.paramSelect;
+        if (!key) return;
+        this.setSandboxParamValue(op, key, sel.value, null, { immediate: true, rerender: true });
+      });
+    });
+
+    // Unit selectors (e.g. step_over % vs mm)
+    tunerEl.querySelectorAll('[data-param-unit]').forEach((sel) => {
+      sel.addEventListener('change', () => {
+        const key = sel.dataset.paramUnit;
+        if (!key) return;
+        const curVal = sb.params[key]?.value;
+        this.setSandboxParamValue(op, key, curVal, sel.value, { immediate: true, rerender: true });
+      });
+    });
+
+    // Reset sandbox
     tunerEl.querySelector('[data-action="reset-draft"]')?.addEventListener('click', () => {
-      draft.speed = op.speed.prog_value;
-      draft.feed = op.feed.prog_value;
-      draft.doc = op.doc ? op.doc.prog_value : null;
-      draft.dirty = false;
-      draft.activePreset = null;
-      this.render();
+      this._resetSandbox(op);
     });
 
-    // Apply to Program
+    // Apply sandbox edits in ONE undoable edit
     tunerEl.querySelector('[data-action="apply-op"]')?.addEventListener('click', () => {
-      this._applySingleOp(op);
+      this._applyOpSandbox(op);
     });
 
-    // Range sliders <-> Numeric inputs live binding
-    ['speed', 'feed', 'doc'].forEach((field) => {
-      const rangeEl = tunerEl.querySelector(`[data-range-field="${field}"]`);
-      const numEl = tunerEl.querySelector(`[data-num-field="${field}"]`);
-      if (!rangeEl || !numEl) return;
-      const unit = field === 'speed' ? op.speed.prog_unit : field === 'feed' ? op.feed.prog_unit : op.doc?.prog_unit || 'mm';
-
-      rangeEl.addEventListener('input', () => {
-        const v = Number(rangeEl.value);
-        if (!Number.isFinite(v)) return;
-        draft[field] = v;
-        draft.dirty = true;
-        draft.activePreset = null;
-        numEl.value = fmtParamValue(v, unit);
-        tunerEl.querySelectorAll('.ph-preset-btn.active').forEach((b) => b.classList.remove('active'));
-        this._updateLiveTunerDom(tunerEl, op, draft);
-      });
+    // Numeric inputs & range sliders -> live debounced (150ms) what-if WASM preview
+    tunerEl.querySelectorAll('[data-param-num]').forEach((numEl) => {
+      const key = numEl.dataset.paramNum;
+      const gaugeField = numEl.dataset.numField || null;
+      const rangeEl = gaugeField ? tunerEl.querySelector(`[data-range-field="${gaugeField}"]`) : null;
 
       numEl.addEventListener('input', () => {
         const v = Number(numEl.value);
         if (!Number.isFinite(v) || v <= 0) return;
-        draft[field] = v;
-        draft.dirty = true;
-        draft.activePreset = null;
-        rangeEl.value = String(Math.max(Number(rangeEl.min), Math.min(Number(rangeEl.max), v)));
+        if (rangeEl) {
+          rangeEl.value = String(Math.max(Number(rangeEl.min), Math.min(Number(rangeEl.max), v)));
+        }
         tunerEl.querySelectorAll('.ph-preset-btn.active').forEach((b) => b.classList.remove('active'));
-        this._updateLiveTunerDom(tunerEl, op, draft);
+        this.setSandboxParamValue(op, key, v, sb.params[key]?.unit, { immediate: false, rerender: false });
       });
+
+      if (rangeEl) {
+        rangeEl.addEventListener('input', () => {
+          const v = Number(rangeEl.value);
+          if (!Number.isFinite(v) || v <= 0) return;
+          const unit = sb.params[key]?.unit || 'mm';
+          numEl.value = fmtParamValue(v, unit);
+          tunerEl.querySelectorAll('.ph-preset-btn.active').forEach((b) => b.classList.remove('active'));
+          this.setSandboxParamValue(op, key, v, unit, { immediate: false, rerender: false });
+        });
+      }
     });
   }
 }
