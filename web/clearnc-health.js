@@ -10,6 +10,16 @@
  */
 
 import { escapeHtml } from './clearnc-highlighter.js?v=0.24.8';
+import {
+  groupByMachiningHierarchy,
+  filterHierarchyAndPruneEmpty,
+  normalizeHealthStatus,
+  toggleFilterSet,
+  getOperationStatusReason,
+  formatSetupBadge,
+  formatStepCode,
+  formatOpCode,
+} from './clearnc-hierarchy.js?v=0.24.8';
 
 /* ===== FORMATTING HELPERS ===== */
 
@@ -77,7 +87,8 @@ function overallStatusLabel(status) {
 
 function shortOpLabel(op, idx) {
   const kind = (op.op_kind || 'op').replace(/_/g, ' ');
-  return `S${op.step_index} · ${kind}`;
+  const code = op.opCode || `${op.setup_index || 1}.${op.step_index || 1}`;
+  return `${code} · ${kind}`;
 }
 
 /* ===== BRACE-AWARE CLEARNC SOURCE PATCHER ===== */
@@ -1099,10 +1110,11 @@ function renderMiniBulletGauge(title, gauge) {
   `;
 }
 
-function renderThresholdBarChart({ title, unit, ops, selectedIdx, getValue, getStatus, warnThresh, riskThresh, yCeilingMin, chartKey }) {
+function renderThresholdBarChart({ title, unit, ops, selectedIdx, activeStatusFilters, getValue, getStatus, warnThresh, riskThresh, yCeilingMin, chartKey }) {
   if (!ops.length) return '';
   const values = ops.map(getValue);
   const maxVal = Math.max(yCeilingMin, ...values.map((v) => v * 1.15));
+  const hasFilter = Boolean(activeStatusFilters && activeStatusFilters.size > 0);
 
   const W = 320;
   const H = 132;
@@ -1125,6 +1137,7 @@ function renderThresholdBarChart({ title, unit, ops, selectedIdx, getValue, getS
 
   const barsSvg = ops
     .map((op, i) => {
+      const origIdx = Number.isInteger(op._origIdx) ? op._origIdx : i;
       const v = values[i];
       const x = padL + i * slotW + (slotW - barW) / 2;
       const y = yPos(v);
@@ -1132,13 +1145,16 @@ function renderThresholdBarChart({ title, unit, ops, selectedIdx, getValue, getS
       const st = getStatus ? getStatus(op, v) : (v > riskThresh ? 'risk' : v > warnThresh ? 'caution' : 'optimal');
       const color =
         st === 'risk' ? 'var(--red)' : st === 'caution' ? 'var(--amber)' : 'var(--green)';
-      const isSel = i === selectedIdx;
-      const lbl = `S${op.step_index}`;
+      const isSel = origIdx === selectedIdx;
+      const matchesFilter = !hasFilter || activeStatusFilters.has(normalizeHealthStatus(op.overall_status));
+      const barOpacity = isSel ? '1' : matchesFilter ? '0.86' : '0.18';
+      const lbl = `${op.setup_index || 1}.${op.step_index || 1}`;
+      const stepLabel = formatStepCode(op.setup_index || 1, op.step_index || 1);
       return `
-        <g class="ph-chart-bar ${isSel ? 'is-selected' : ''}" data-chart-op-idx="${i}">
-          <title>${escapeHtml(`Step ${op.step_index}: ${op.step_title} (${op.op_kind}) — ${v.toFixed(1)} ${unit}`)}</title>
+        <g class="ph-chart-bar ${isSel ? 'is-selected' : ''} ${matchesFilter ? '' : 'is-dimmed'}" data-chart-op-idx="${origIdx}">
+          <title>${escapeHtml(`Setup ${op.setup_index || 1} · ${stepLabel}: ${op.step_title} (${op.op_kind}) — ${v.toFixed(1)} ${unit}`)}</title>
           <rect x="${(padL + i * slotW).toFixed(1)}" y="${padT}" width="${slotW.toFixed(1)}" height="${plotH + padB}" fill="transparent" />
-          <rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" rx="2" fill="${color}" opacity="${isSel ? '1' : '0.82'}" ${isSel ? 'stroke="var(--text-primary)" stroke-width="1.5"' : ''} />
+          <rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" rx="2" fill="${color}" opacity="${barOpacity}" ${isSel ? 'stroke="var(--text-primary)" stroke-width="1.5"' : ''} />
           ${i % labelEvery === 0 ? `<text x="${(x + barW / 2).toFixed(1)}" y="${(H - 8).toFixed(1)}" text-anchor="middle" class="ph-svg-axis">${escapeHtml(lbl)}</text>` : ''}
         </g>
       `;
@@ -1177,20 +1193,32 @@ function renderThresholdBarChart({ title, unit, ops, selectedIdx, getValue, getS
   `;
 }
 
-function renderCycleBreakdownChart(ops, totalCycleS, selectedIdx) {
-  if (!ops.length) return '';
+function renderCycleBreakdownChart(ops, totalCycleS, selectedIdx, filterSummary = '') {
+  if (!ops.length) {
+    return `
+      <div class="ph-chart-card ph-chart-cycle">
+        <div class="ph-chart-head">
+          <span class="ph-chart-title">Cycle Time Breakdown</span>
+          ${filterSummary ? `<span class="ph-filter-chip-inline">${escapeHtml(filterSummary)}</span>` : ''}
+        </div>
+        <div class="ph-cyc-empty">No operations match the active filter</div>
+      </div>
+    `;
+  }
   const maxS = Math.max(1, ...ops.map((o) => o.est_cycle_s || 0));
-  const sumS = Math.max(totalCycleS || 0, ops.reduce((a, b) => a + (b.est_cycle_s || 0), 0), 0.1);
+  const filteredSumS = ops.reduce((a, b) => a + (b.est_cycle_s || 0), 0);
+  const sumS = Math.max(totalCycleS || 0, filteredSumS, 0.1);
 
   const rows = ops
     .map((op, i) => {
+      const origIdx = Number.isInteger(op._origIdx) ? op._origIdx : i;
       const s = op.est_cycle_s || 0;
       const pctW = Math.max(3, Math.min(100, (s / maxS) * 100));
       const share = Math.round((s / sumS) * 100);
-      const isSel = i === selectedIdx;
+      const isSel = origIdx === selectedIdx;
       const barCls = `is-${op.overall_status}`;
       return `
-        <button type="button" class="ph-cyc-row ${isSel ? 'is-selected' : ''}" data-chart-op-idx="${i}" title="${escapeHtml(`${op.step_title} (${op.op_kind}) — ${fmtTime(s)} (${share}%)`)}">
+        <button type="button" class="ph-cyc-row ${isSel ? 'is-selected' : ''}" data-chart-op-idx="${origIdx}" title="${escapeHtml(`Setup ${op.setup_index || 1} · ${op.opCode || formatStepCode(op.setup_index || 1, op.step_index || 1)} · ${op._cleanStepTitle || op.step_title} (${op.op_kind}) — ${fmtTime(s)} (${share}%)`)}">
           <span class="ph-cyc-name">${escapeHtml(shortOpLabel(op, i))}</span>
           <span class="ph-cyc-track"><span class="ph-cyc-fill ${barCls}" style="width:${pctW.toFixed(1)}%;"></span></span>
           <span class="ph-cyc-val">${escapeHtml(fmtTime(s))}</span>
@@ -1203,7 +1231,10 @@ function renderCycleBreakdownChart(ops, totalCycleS, selectedIdx) {
     <div class="ph-chart-card ph-chart-cycle">
       <div class="ph-chart-head">
         <span class="ph-chart-title">Cycle Time Breakdown</span>
-        <span class="ph-chart-legend">Total ${escapeHtml(fmtTime(totalCycleS))}</span>
+        <span class="ph-chart-legend">
+          ${filterSummary ? `<span class="ph-filter-chip-inline">${escapeHtml(filterSummary)}</span>` : ''}
+          <span>${filterSummary ? `${escapeHtml(fmtTime(filteredSumS))} / ${escapeHtml(fmtTime(totalCycleS))}` : `Total ${escapeHtml(fmtTime(totalCycleS))}`}</span>
+        </span>
       </div>
       <div class="ph-cyc-list">${rows}</div>
     </div>
@@ -1223,20 +1254,26 @@ export class ClearNCHealthPanel {
 
     this.report = null;
     this.autoDefaultsAudit = null;
+    this.setupMetaByIndex = null;
     this.autoDefaultsExpanded = false;
     this.selectedOpIdx = -1;
     this.draftByOpKey = new Map(); // opKey -> { speed, feed, doc, dirty, activePreset }
     this.autoTuneProfile = 'balanced'; // 'safe' | 'balanced' | 'fast'
+    this.activeStatusFilters = new Set(); // empty = All; values: 'optimal' | 'caution' | 'risk'
+    this.collapsedGroups = new Set(); // collapsed setup/stage/step keys
   }
 
   _opKey(op) {
     return `${op.setup_index}:${op.step_index}:${op.op_kind}:${op.source_line}`;
   }
 
-  setReport(report, autoDefaultsAudit) {
+  setReport(report, autoDefaultsAudit, setupMetaByIndex) {
     this.report = report || null;
     if (arguments.length >= 2) {
       this.autoDefaultsAudit = autoDefaultsAudit || null;
+    }
+    if (arguments.length >= 3) {
+      this.setupMetaByIndex = setupMetaByIndex || null;
     }
     // Clear drafts whose ops disappeared or were freshly updated by compile
     this.draftByOpKey.clear();
@@ -1260,6 +1297,9 @@ export class ClearNCHealthPanel {
     );
     if (idx >= 0 && idx !== this.selectedOpIdx) {
       this.selectedOpIdx = idx;
+      if (this._lastFullTree) {
+        this._expandAncestorsForOpIdx(this._lastFullTree, idx);
+      }
       this.render();
     }
   }
@@ -1304,7 +1344,7 @@ export class ClearNCHealthPanel {
     }
     this.onApplyPatch(
       [{ source_line: op.source_line, op_kind: op.op_kind, updates }],
-      `Updated ${op.op_kind} (Step ${op.step_index})`
+      `Updated ${op.op_kind} (${formatStepCode(op.setup_index || 1, op.step_index || 1)})`
     );
   }
 
@@ -1623,6 +1663,200 @@ export class ClearNCHealthPanel {
     `;
   }
 
+  _renderHealthCountPills(stats) {
+    if (!stats) return '';
+    const bits = [];
+    if (stats.optimalCount > 0) {
+      bits.push(`<span class="ph-tree-stat is-optimal">${stats.optimalCount} Opt</span>`);
+    }
+    if (stats.cautionCount > 0) {
+      bits.push(`<span class="ph-tree-stat is-caution">${stats.cautionCount} Warn</span>`);
+    }
+    if (stats.riskCount > 0) {
+      bits.push(`<span class="ph-tree-stat is-risk">${stats.riskCount} Risk</span>`);
+    }
+    return bits.join('<span class="ph-dot-sep">·</span>');
+  }
+
+  _collectCollapsibleKeys(tree) {
+    const keys = [];
+    for (const su of tree?.setups || []) {
+      keys.push(su.key);
+      for (const sg of su.stages || []) {
+        if (su.hasStages) keys.push(sg.key);
+        for (const st of sg.steps || []) {
+          keys.push(st.key);
+        }
+      }
+    }
+    return keys;
+  }
+
+  _expandAncestorsForOpIdx(tree, origIdx) {
+    for (const su of tree?.setups || []) {
+      for (const sg of su.stages || []) {
+        for (const st of sg.steps || []) {
+          if (st.ops.some((o) => o._origIdx === origIdx)) {
+            this.collapsedGroups.delete(su.key);
+            if (su.hasStages) this.collapsedGroups.delete(sg.key);
+            this.collapsedGroups.delete(st.key);
+            return;
+          }
+        }
+      }
+    }
+  }
+
+  _renderOpCard(op) {
+    const idx = op._origIdx;
+    const isSel = idx === this.selectedOpIdx;
+    const normStatus = normalizeHealthStatus(op.overall_status);
+    const stCls = `is-${normStatus}`;
+    const loadChipCls = op.spindle_load_pct > 90 ? 'is-risk' : op.spindle_load_pct > 70 ? 'is-caution' : 'is-optimal';
+    const deflChipCls = op.deflection_status ? `is-${op.deflection_status}` : deflectionClassFor(op, op.deflection_um);
+    const reasonText = op._statusReason || getOperationStatusReason(op);
+    const opCode = op.opCode || formatOpCode(op.setup_index || 1, op.step_index || 1, op.opSeqInStep || op.op_index || 1);
+    const kindLabel = (op.op_kind || 'op').replace(/_/g, ' ');
+
+    return `
+      <div class="ph-op-card ${stCls} ${isSel ? 'is-expanded' : ''}" data-op-idx="${idx}">
+        <div class="ph-op-header" data-action="toggle-op" data-op-idx="${idx}">
+          <div class="ph-op-head-main">
+            <div class="ph-op-title-row">
+              <span class="ph-status-dot ${stCls}" title="${escapeHtml(overallStatusLabel(normStatus))}"></span>
+              <span class="ph-op-code">${escapeHtml(opCode)}</span>
+              <span class="ph-op-kind">${escapeHtml(kindLabel)}</span>
+              <span class="ph-op-tool">${escapeHtml(op.tool_summary || op.tool_name || '')}</span>
+              ${op.source_line ? `<span class="ph-op-line">L${op.source_line}</span>` : ''}
+            </div>
+            ${
+              normStatus !== 'optimal' && reasonText
+                ? `<div class="ph-op-reason ${stCls}" title="${escapeHtml(reasonText)}">${escapeHtml(reasonText)}</div>`
+                : ''
+            }
+          </div>
+          <div class="ph-op-metrics">
+            <span class="ph-chip ${loadChipCls}" title="Spindle Load">${op.spindle_load_pct.toFixed(0)}% load</span>
+            <span class="ph-chip ${deflChipCls}" title="Predicted Deflection">${op.deflection_um.toFixed(1)} µm</span>
+            <span class="ph-chip" title="Estimated Operation Time">${escapeHtml(fmtTime(op.est_cycle_s))}</span>
+            <span class="ph-chevron">${isSel ? '▾' : '▸'}</span>
+          </div>
+        </div>
+
+        <div class="ph-bullets-grid" data-action="toggle-op" data-op-idx="${idx}">
+          ${renderMiniBulletGauge('Speed', op.speed)}
+          ${renderMiniBulletGauge('Feed', op.feed)}
+          ${renderMiniBulletGauge(op.doc ? (op.doc.label === 'Axial Stepdown' ? 'Stepdown' : op.doc.label === 'Depth of Cut' ? 'DOC' : op.doc.label) : 'DOC', op.doc)}
+        </div>
+
+        ${isSel ? this._renderTuner(op, idx) : ''}
+      </div>
+    `;
+  }
+
+  _renderStepGroup(st) {
+    const isCollapsed = this.collapsedGroups.has(st.key);
+    const tools = st.stats.tools || [];
+    const shownTools = tools.slice(0, 2);
+    const extraTools = tools.length - shownTools.length;
+    const worstCls = st.stats.riskCount > 0 ? 'has-risk' : st.stats.cautionCount > 0 ? 'has-caution' : 'is-clean';
+
+    return `
+      <div class="ph-tree-step ${worstCls} ${isCollapsed ? 'is-collapsed' : ''}" data-tree-key="${escapeHtml(st.key)}">
+        <button type="button" class="ph-tree-step-hdr" data-action="toggle-tree-group" data-group-key="${escapeHtml(st.key)}" aria-expanded="${isCollapsed ? 'false' : 'true'}">
+          <span class="ph-tree-hdr-left">
+            <span class="ph-tree-chev">${isCollapsed ? '▸' : '▾'}</span>
+            <span class="ph-tree-step-code">${escapeHtml(st.stepCode)}</span>
+            <span class="ph-tree-step-title">${escapeHtml(st.title)}</span>
+            ${st.stageQualifier ? `<span class="ph-tree-qual">${escapeHtml(st.stageQualifier)}</span>` : ''}
+          </span>
+          <span class="ph-tree-hdr-right">
+            ${shownTools.map((t) => `<span class="ph-tree-tool">${escapeHtml(t)}</span>`).join('')}
+            ${extraTools > 0 ? `<span class="ph-tree-tool">+${extraTools}</span>` : ''}
+            <span class="ph-tree-time">${escapeHtml(fmtTime(st.stats.cycleS))}</span>
+            <span class="ph-tree-counts">${this._renderHealthCountPills(st.stats)}</span>
+          </span>
+        </button>
+        ${isCollapsed ? '' : `<div class="ph-tree-ops">${st.ops.map((op) => this._renderOpCard(op)).join('')}</div>`}
+      </div>
+    `;
+  }
+
+  _renderHierarchyTree(tree) {
+    if (!tree || !tree.setups || tree.setups.length === 0) {
+      const activeNames = Array.from(this.activeStatusFilters)
+        .map((s) => (s === 'optimal' ? 'Opt' : s === 'caution' ? 'Warn' : 'Risk'))
+        .join(' + ');
+      return `
+        <div class="ph-empty-filter">
+          <span>No <strong>${escapeHtml(activeNames || 'matching')}</strong> operations in this program.</span>
+          <button type="button" class="ph-filter-reset-btn" data-action="clear-health-filter">Show All Operations</button>
+        </div>
+      `;
+    }
+
+    return tree.setups
+      .map((su) => {
+        const isSetupCollapsed = this.collapsedGroups.has(su.key);
+        const badgeText = formatSetupBadge(su.setupIndex, {
+          workOffset: su.workOffset,
+          orientation: su.orientation,
+        });
+        const setupWorstCls =
+          su.stats.riskCount > 0 ? 'has-risk' : su.stats.cautionCount > 0 ? 'has-caution' : 'is-clean';
+        const toolCount = su.stats.tools?.length || 0;
+
+        let bodyHtml = '';
+        if (!isSetupCollapsed) {
+          if (su.hasStages) {
+            bodyHtml = su.stages
+              .map((sg) => {
+                const isStageCollapsed = this.collapsedGroups.has(sg.key);
+                return `
+                  <div class="ph-tree-stage ${isStageCollapsed ? 'is-collapsed' : ''}" data-tree-key="${escapeHtml(sg.key)}">
+                    <button type="button" class="ph-tree-stage-hdr" data-action="toggle-tree-group" data-group-key="${escapeHtml(sg.key)}" aria-expanded="${isStageCollapsed ? 'false' : 'true'}">
+                      <span class="ph-tree-hdr-left">
+                        <span class="ph-tree-chev">${isStageCollapsed ? '▸' : '▾'}</span>
+                        <span class="ph-tree-stage-pill">${escapeHtml(sg.label || 'Stage')}</span>
+                        <span class="ph-tree-stage-meta">${sg.stats.totalSteps} step${sg.stats.totalSteps === 1 ? '' : 's'}</span>
+                      </span>
+                      <span class="ph-tree-hdr-right">
+                        <span class="ph-tree-time">${escapeHtml(fmtTime(sg.stats.cycleS))}</span>
+                        <span class="ph-tree-counts">${this._renderHealthCountPills(sg.stats)}</span>
+                      </span>
+                    </button>
+                    ${isStageCollapsed ? '' : `<div class="ph-tree-steps">${sg.steps.map((st) => this._renderStepGroup(st)).join('')}</div>`}
+                  </div>
+                `;
+              })
+              .join('');
+          } else {
+            const singleSteps = su.stages.flatMap((sg) => sg.steps || []);
+            bodyHtml = `<div class="ph-tree-steps">${singleSteps.map((st) => this._renderStepGroup(st)).join('')}</div>`;
+          }
+        }
+
+        return `
+          <div class="ph-tree-setup ${setupWorstCls} ${isSetupCollapsed ? 'is-collapsed' : ''}" data-tree-key="${escapeHtml(su.key)}">
+            <button type="button" class="ph-tree-setup-hdr" data-action="toggle-tree-group" data-group-key="${escapeHtml(su.key)}" aria-expanded="${isSetupCollapsed ? 'false' : 'true'}">
+              <span class="ph-tree-hdr-left">
+                <span class="ph-tree-chev">${isSetupCollapsed ? '▸' : '▾'}</span>
+                <span class="ph-tree-setup-badge">${escapeHtml(badgeText)}</span>
+                ${su.cleanTitle ? `<span class="ph-tree-setup-title">${escapeHtml(su.cleanTitle)}</span>` : ''}
+              </span>
+              <span class="ph-tree-hdr-right">
+                ${toolCount > 0 ? `<span class="ph-tree-meta-chip">${toolCount} tool${toolCount === 1 ? '' : 's'}</span>` : ''}
+                <span class="ph-tree-time">${escapeHtml(fmtTime(su.stats.cycleS))}</span>
+                <span class="ph-tree-counts">${this._renderHealthCountPills(su.stats)}</span>
+              </span>
+            </button>
+            ${isSetupCollapsed ? '' : `<div class="ph-tree-setup-body">${bodyHtml}</div>`}
+          </div>
+        `;
+      })
+      .join('');
+  }
+
   render() {
     if (!this.mountEl) return;
     const r = this.report;
@@ -1646,48 +1880,38 @@ export class ClearNCHealthPanel {
     const outOfBandCount = r.caution_count + r.risk_count;
     const profileLabel = this.autoTuneProfile.charAt(0).toUpperCase() + this.autoTuneProfile.slice(1);
 
-    const opsHtml = r.ops
-      .map((op, idx) => {
-        const isSel = idx === this.selectedOpIdx;
-        const stCls = `is-${op.overall_status}`;
-        const loadChipCls = op.spindle_load_pct > 90 ? 'is-risk' : op.spindle_load_pct > 70 ? 'is-caution' : 'is-optimal';
-        const deflChipCls = op.deflection_status ? `is-${op.deflection_status}` : deflectionClassFor(op, op.deflection_um);
+    const fullTree = groupByMachiningHierarchy(r.ops, {
+      setupMetaByIndex: this.setupMetaByIndex,
+    });
+    const hasFilter = this.activeStatusFilters.size > 0;
+    const displayTree = hasFilter
+      ? filterHierarchyAndPruneEmpty(fullTree, (op) =>
+          this.activeStatusFilters.has(normalizeHealthStatus(op.overall_status))
+        )
+      : fullTree;
 
-        return `
-          <div class="ph-op-card ${stCls} ${isSel ? 'is-expanded' : ''}" data-op-idx="${idx}">
-            <div class="ph-op-header" data-action="toggle-op" data-op-idx="${idx}">
-              <div class="ph-op-title-row">
-                <span class="ph-status-dot ${stCls}" title="${escapeHtml(overallStatusLabel(op.overall_status))}"></span>
-                <span class="ph-op-step">S${op.step_index}</span>
-                <span class="ph-op-title">${escapeHtml(op.step_title)}</span>
-                <span class="ph-op-kind">${escapeHtml(op.op_kind)}</span>
-                <span class="ph-op-tool">${escapeHtml(op.tool_summary)}</span>
-              </div>
-              <div class="ph-op-metrics">
-                <span class="ph-chip ${loadChipCls}" title="Spindle Load">${op.spindle_load_pct.toFixed(0)}% load</span>
-                <span class="ph-chip ${deflChipCls}" title="Predicted Deflection">${op.deflection_um.toFixed(1)} µm</span>
-                <span class="ph-chip" title="Estimated Step Time">${escapeHtml(fmtTime(op.est_cycle_s))}</span>
-                <span class="ph-chevron">${isSel ? '▾' : '▸'}</span>
-              </div>
-            </div>
+    // Flatten ordered ops with canonical opCodes for charts & Cycle Time Breakdown
+    const orderedAllOps = fullTree.setups.flatMap((su) =>
+      su.stages.flatMap((sg) => sg.steps.flatMap((st) => st.ops))
+    );
+    const orderedFilteredOps = displayTree.setups.flatMap((su) =>
+      su.stages.flatMap((sg) => sg.steps.flatMap((st) => st.ops))
+    );
+    const filterSummary = hasFilter
+      ? Array.from(this.activeStatusFilters)
+          .map((s) => (s === 'optimal' ? 'Opt' : s === 'caution' ? 'Warn' : 'Risk'))
+          .join(' + ')
+      : '';
 
-            <div class="ph-bullets-grid" data-action="toggle-op" data-op-idx="${idx}">
-              ${renderMiniBulletGauge('Speed', op.speed)}
-              ${renderMiniBulletGauge('Feed', op.feed)}
-              ${renderMiniBulletGauge(op.doc ? (op.doc.label === 'Axial Stepdown' ? 'Stepdown' : op.doc.label === 'Depth of Cut' ? 'DOC' : op.doc.label) : 'DOC', op.doc)}
-            </div>
+    const allKeys = this._collectCollapsibleKeys(displayTree);
+    const anyCollapsed = allKeys.some((k) => this.collapsedGroups.has(k));
+    const treeHtml = this._renderHierarchyTree(displayTree);
 
-            ${
-              op.overall_status !== 'optimal'
-                ? `<div class="ph-op-note ${stCls}">${escapeHtml(op.summary_note)}</div>`
-                : ''
-            }
-
-            ${isSel ? this._renderTuner(op, idx) : ''}
-          </div>
-        `;
-      })
-      .join('');
+    const filterPill = (statusKey, count, label, cls) => {
+      const active = this.activeStatusFilters.has(statusKey);
+      const dimmed = hasFilter && !active;
+      return `<button type="button" class="ph-filter-pill ${cls}${active ? ' is-active' : ''}${dimmed ? ' is-dimmed' : ''}" data-action="toggle-health-filter" data-status="${statusKey}" aria-pressed="${active ? 'true' : 'false'}" title="Filter operations by ${label} (click again to clear)">${count} ${label}</button>`;
+    };
 
     this.mountEl.innerHTML = `
       <div class="ph-root">
@@ -1725,14 +1949,13 @@ export class ClearNCHealthPanel {
               <div class="ph-kpi-lbl">Est. Cycle Time</div>
               <div class="ph-kpi-val">${escapeHtml(fmtTime(r.total_cycle_s))}</div>
             </div>
-            <div class="ph-kpi">
-              <div class="ph-kpi-lbl">Process Health</div>
-              <div class="ph-kpi-counts">
-                <span class="is-optimal">${r.optimal_count} Opt</span>
-                <span class="ph-dot-sep">·</span>
-                <span class="is-caution">${r.caution_count} Warn</span>
-                <span class="ph-dot-sep">·</span>
-                <span class="is-risk">${r.risk_count} Risk</span>
+            <div class="ph-kpi ph-kpi-health">
+              <div class="ph-kpi-lbl">Process Health <span class="ph-kpi-subhint">· Click to filter</span></div>
+              <div class="ph-kpi-counts" role="group" aria-label="Filter operations by process health">
+                ${filterPill('optimal', r.optimal_count, 'Opt', 'is-optimal')}
+                ${filterPill('caution', r.caution_count, 'Warn', 'is-caution')}
+                ${filterPill('risk', r.risk_count, 'Risk', 'is-risk')}
+                ${hasFilter ? `<button type="button" class="ph-filter-reset-pill" data-action="clear-health-filter" title="Clear active health filter">All</button>` : ''}
               </div>
             </div>
           </div>
@@ -1742,8 +1965,9 @@ export class ClearNCHealthPanel {
           ${renderThresholdBarChart({
             title: 'Spindle Load (%)',
             unit: '%',
-            ops: r.ops,
+            ops: orderedAllOps,
             selectedIdx: this.selectedOpIdx,
+            activeStatusFilters: this.activeStatusFilters,
             getValue: (o) => o.spindle_load_pct || 0,
             warnThresh: 70,
             riskThresh: 90,
@@ -1753,8 +1977,9 @@ export class ClearNCHealthPanel {
           ${renderThresholdBarChart({
             title: 'Part / Tool Deflection (µm)',
             unit: 'µm',
-            ops: r.ops,
+            ops: orderedAllOps,
             selectedIdx: this.selectedOpIdx,
+            activeStatusFilters: this.activeStatusFilters,
             getValue: (o) => o.deflection_um || 0,
             getStatus: (o, v) => o.deflection_status || (deflectionClassFor(o, v).replace('is-', '')),
             warnThresh: 25,
@@ -1762,21 +1987,37 @@ export class ClearNCHealthPanel {
             yCeilingMin: 60,
             chartKey: 'deflection',
           })}
-          ${renderCycleBreakdownChart(r.ops, r.total_cycle_s, this.selectedOpIdx)}
+          ${renderCycleBreakdownChart(orderedFilteredOps, r.total_cycle_s, this.selectedOpIdx, filterSummary)}
         </div>
 
         ${this._renderAutoDefaultsCard(this.autoDefaultsAudit)}
 
         <div class="ph-ops-section">
           <div class="ph-section-head">
-            <span>Operating Windows &amp; Live Parameter Tuner</span>
-            <span class="ph-section-hint">Click any bar or step to tune Speed, Feed &amp; DOC into the green zone</span>
+            <div class="ph-section-head-left">
+              <span>Operating Windows &amp; Live Parameter Tuner</span>
+              ${
+                hasFilter
+                  ? `<span class="ph-filter-active-badge">Showing ${displayTree.stats.totalOps} of ${fullTree.stats.totalOps} (${escapeHtml(filterSummary)})</span>`
+                  : `<span class="ph-section-hint">${fullTree.stats.totalSetups} setup${fullTree.stats.totalSetups === 1 ? '' : 's'} · ${fullTree.stats.totalSteps} step${fullTree.stats.totalSteps === 1 ? '' : 's'} · ${fullTree.stats.totalOps} ops</span>`
+              }
+            </div>
+            <div class="ph-section-head-right">
+              ${hasFilter ? `<button type="button" class="ph-tree-ctrl-btn" data-action="clear-health-filter">Show All</button>` : ''}
+              ${
+                allKeys.length > 0
+                  ? `<button type="button" class="ph-tree-ctrl-btn" data-action="toggle-all-tree" data-mode="${anyCollapsed ? 'expand' : 'collapse'}">${anyCollapsed ? 'Expand All' : 'Collapse All'}</button>`
+                  : ''
+              }
+            </div>
           </div>
-          <div class="ph-ops-list">${opsHtml}</div>
+          <div class="ph-ops-tree">${treeHtml}</div>
         </div>
       </div>
     `;
 
+    this._lastDisplayTree = displayTree;
+    this._lastFullTree = fullTree;
     this._bindEvents();
   }
 
@@ -1784,6 +2025,13 @@ export class ClearNCHealthPanel {
     if (!this.report?.ops?.[idx]) return;
     this.selectedOpIdx = idx;
     const op = this.report.ops[idx];
+    // If active filter hides this op, clear filter so user can tune it
+    if (this.activeStatusFilters.size > 0 && !this.activeStatusFilters.has(normalizeHealthStatus(op.overall_status))) {
+      this.activeStatusFilters.clear();
+    }
+    if (this._lastFullTree) {
+      this._expandAncestorsForOpIdx(this._lastFullTree, idx);
+    }
     this.render();
     this.onSelectStep(op.setup_index, op.step_index, op.source_line);
     requestAnimationFrame(() => {
@@ -1862,6 +2110,59 @@ export class ClearNCHealthPanel {
         this.autoTuneProfile = btn.dataset.profile || 'balanced';
         this.render();
       });
+    });
+
+    // Clickable Process Health KPI filter pills (Opt / Warn / Risk)
+    root.querySelectorAll('[data-action="toggle-health-filter"]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const status = btn.dataset.status;
+        if (!status) return;
+        this.activeStatusFilters = toggleFilterSet(this.activeStatusFilters, status);
+        // When activating a filter, expand surviving parent groups so matching ops are immediately visible
+        if (this.activeStatusFilters.size > 0 && this._lastFullTree) {
+          const filtered = filterHierarchyAndPruneEmpty(this._lastFullTree, (op) =>
+            this.activeStatusFilters.has(normalizeHealthStatus(op.overall_status))
+          );
+          for (const k of this._collectCollapsibleKeys(filtered)) {
+            this.collapsedGroups.delete(k);
+          }
+        }
+        this.render();
+      });
+    });
+
+    // Reset health filter pills
+    root.querySelectorAll('[data-action="clear-health-filter"]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.activeStatusFilters.clear();
+        this.render();
+      });
+    });
+
+    // Collapsible hierarchy group headers (Setup / Stage / Step)
+    root.querySelectorAll('[data-action="toggle-tree-group"]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const key = btn.dataset.groupKey;
+        if (!key) return;
+        if (this.collapsedGroups.has(key)) {
+          this.collapsedGroups.delete(key);
+        } else {
+          this.collapsedGroups.add(key);
+        }
+        this.render();
+      });
+    });
+
+    // Expand All / Collapse All toggle
+    root.querySelector('[data-action="toggle-all-tree"]')?.addEventListener('click', (e) => {
+      const mode = e.currentTarget.dataset.mode;
+      const keys = this._collectCollapsibleKeys(this._lastDisplayTree);
+      if (mode === 'expand') {
+        for (const k of keys) this.collapsedGroups.delete(k);
+      } else {
+        for (const k of keys) this.collapsedGroups.add(k);
+      }
+      this.render();
     });
 
     // Auto-Tune All button

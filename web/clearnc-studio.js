@@ -49,6 +49,22 @@ import {
   cleanRedundantParamsInSource,
   updateHealthTabBadge,
 } from './clearnc-health.js?v=0.24.8';
+import {
+  stripRedundantSetupPrefix,
+  formatSetupHeaderTitle,
+  formatSetupBadge,
+  formatStageLabel,
+  formatStepCode,
+  formatOpCode,
+  extractStageInfo,
+  toggleFilterSet,
+  collectStepTools,
+  classifyDiagnosticTier,
+  isViseGripDiagnostic,
+  sortDiagnosticsBySetup,
+  normalizeVizHudStepText,
+  formatVizSetupButton,
+} from './clearnc-hierarchy.js?v=0.24.8';
 import { ClearNCDropzone } from './clearnc-dropzone.js?v=0.24.8';
 import {
   openVisualOrienterModal,
@@ -366,6 +382,12 @@ export class ClearNCStudioElement extends HTMLElement {
       diagnostics: false,
     };
     this._pendingVisualizerJump = null;
+    this._timelineCollapsedGroups = new Set();
+    this._timelineExpandedSteps = new Set();
+    this._diagActiveFilters = new Set();
+    this._diagCollapsedGroups = new Set();
+    this._vizChromeObserver = null;
+    this._syncingVizChrome = false;
 
     this._renderShell();
   }
@@ -501,6 +523,10 @@ export class ClearNCStudioElement extends HTMLElement {
     if (this._mobileResizeRaf) {
       cancelAnimationFrame(this._mobileResizeRaf);
       this._mobileResizeRaf = null;
+    }
+    if (this._vizChromeObserver) {
+      this._vizChromeObserver.disconnect();
+      this._vizChromeObserver = null;
     }
     if (this._onWindowResize) {
       window.removeEventListener('resize', this._onWindowResize);
@@ -3008,6 +3034,130 @@ export class ClearNCStudioElement extends HTMLElement {
         this._openVisualOrienter(setup);
       },
     });
+    this._installVisualizerHierarchySync();
+  }
+
+  _buildSetupMetaMap() {
+    const map = new Map();
+    const valSetups = this.lastValidate?.setups || [];
+    const ctxSetups = this.programCtx?.setups || [];
+    const mSetups = this.lastCompile?.motion_plan?.setups || [];
+    const simSetups = this.lastSimulation?.setups || [];
+    const primary = valSetups.length > 0 ? valSetups : ctxSetups;
+
+    primary.forEach((su, i) => {
+      const idx = su.index || i + 1;
+      const ms = mSetups.find((m) => m.index === idx);
+      const ss = simSetups.find((s) => s.setup_index === idx) || simSetups[i];
+      map.set(idx, {
+        index: idx,
+        title: su.title || ms?.title || ss?.title || '',
+        workOffset: ss?.referencing?.work_offset || ms?.work_offset || `G${53 + idx}`,
+        orientation: su.orientation || ms?.orientation || ss?.orientation || '',
+        line: su.line || 0,
+      });
+    });
+
+    for (const ss of simSetups) {
+      const idx = ss?.setup_index;
+      if (idx && !map.has(idx)) {
+        const ms = mSetups.find((m) => m.index === idx);
+        map.set(idx, {
+          index: idx,
+          title: ss.title || ms?.title || '',
+          workOffset: ss.referencing?.work_offset || ms?.work_offset || `G${53 + idx}`,
+          orientation: ss.orientation || ms?.orientation || '',
+          line: 0,
+        });
+      }
+    }
+    return map;
+  }
+
+  _installVisualizerHierarchySync() {
+    if (!this.vizMountEl || typeof MutationObserver === 'undefined') return;
+    if (this._vizChromeObserver) {
+      this._vizChromeObserver.disconnect();
+    }
+    this._vizChromeObserver = new MutationObserver(() => {
+      if (this._syncingVizChrome) return;
+      this._syncVisualizerHierarchyChrome();
+    });
+    this._vizChromeObserver.observe(this.vizMountEl, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+    });
+    this._syncVisualizerHierarchyChrome();
+  }
+
+  _syncVisualizerHierarchyChrome() {
+    if (!this.vizMountEl || this._syncingVizChrome) return;
+    this._syncingVizChrome = true;
+    try {
+      const simSetups = this.lastSimulation?.setups || [];
+      const metaMap = this._buildSetupMetaMap();
+
+      const updateSetupButtons = (selector, showWorkOffsetSub) => {
+        const btns = this.vizMountEl.querySelectorAll(selector);
+        btns.forEach((btn, i) => {
+          const rawIdx = Number(btn.dataset.vizSetup ?? btn.dataset.mASetup ?? i);
+          const ss = simSetups[rawIdx] || null;
+          const setupIndex = ss?.setup_index || rawIdx + 1;
+          const meta = metaMap.get(setupIndex);
+          const info = formatVizSetupButton(
+            {
+              setup_index: setupIndex,
+              title: ss?.title || meta?.title || '',
+              work_offset: ss?.referencing?.work_offset || meta?.workOffset || '',
+              orientation: ss?.orientation || meta?.orientation || '',
+            },
+            setupIndex
+          );
+          if (btn.title !== info.tooltip) btn.title = info.tooltip;
+          if (showWorkOffsetSub && info.subLabel) {
+            const desiredKey = `${info.label}|${info.subLabel}`;
+            if (btn.dataset.setupSynced !== desiredKey) {
+              btn.innerHTML = `${escapeHtml(info.label)} <span class="viz-setup-wo">${escapeHtml(info.subLabel)}</span>`;
+              btn.dataset.setupSynced = desiredKey;
+            }
+          } else if (btn.textContent !== info.label) {
+            btn.textContent = info.label;
+          }
+        });
+      };
+
+      updateSetupButtons('[data-el="viz-setups"] [data-viz-setup]', true);
+      updateSetupButtons('[data-el="viz-m-setups"] [data-viz-setup]', false);
+      updateSetupButtons('[data-el="m-a-setups"] [data-m-a-setup]', false);
+
+      const hudStep = this.vizMountEl.querySelector('[data-el="hud-step"]');
+      if (hudStep && hudStep.textContent) {
+        const nextTxt = normalizeVizHudStepText(hudStep.textContent);
+        if (nextTxt !== hudStep.textContent) hudStep.textContent = nextTxt;
+      }
+
+      const mStep = this.vizMountEl.querySelector('[data-el="m-c-step-title"]');
+      if (mStep && mStep.textContent) {
+        const nextTxt = normalizeVizHudStepText(mStep.textContent);
+        if (nextTxt !== mStep.textContent) mStep.textContent = nextTxt;
+      }
+
+      const cpBadge = this.vizMountEl.querySelector('[data-el="cp-badge"]');
+      if (cpBadge && /\bOP\s+\d+/i.test(cpBadge.textContent || '')) {
+        cpBadge.textContent = cpBadge.textContent.replace(/\bOP\s+(\d+)/g, 'SETUP $1');
+      }
+      const cpStatus = this.vizMountEl.querySelector('[data-el="cp-status"]');
+      if (cpStatus && /\bOp\s+\d+/.test(cpStatus.textContent || '')) {
+        cpStatus.textContent = cpStatus.textContent.replace(/\bOp\s+(\d+)/g, 'Setup $1');
+      }
+      const cpConfirm = this.vizMountEl.querySelector('[data-el="cp-confirm"]');
+      if (cpConfirm && /\bOp\s+\d+/.test(cpConfirm.textContent || '')) {
+        cpConfirm.textContent = cpConfirm.textContent.replace(/\bOp\s+(\d+)/g, 'Setup $1');
+      }
+    } finally {
+      this._syncingVizChrome = false;
+    }
   }
 
   _openVisualOrienter(setup) {
@@ -3021,7 +3171,7 @@ export class ClearNCStudioElement extends HTMLElement {
     const currentSource = this.editor?.getValue() || this.source || '';
     openVisualOrienterModal(this.shadowRoot, {
       setupIndex,
-      setupTitle: setup.title || `Op ${setupIndex}`,
+      setupTitle: setup.title || `Setup ${setupIndex}`,
       currentAxis: setup.orientation || '-Z',
       currentFlip: setup.mill?.flip || null,
       fromSetupIndex,
@@ -3038,13 +3188,13 @@ export class ClearNCStudioElement extends HTMLElement {
         const liveSrc = this.editor?.getValue() || '';
         const res = patchSetupOrientationInSource(liveSrc, targetIdx, { axis, flip });
         if (!res.changed) {
-          this._showToast(`Op ${targetIdx} already set to ${move.label} (${axis})`);
+          this._showToast(`Setup ${targetIdx} already set to ${move.label} (${axis})`);
           return;
         }
         clearTimeout(this._debounceTimer);
         this.editor.setValue(res.source, { silent: false, keepHistory: true });
         this.compileNow();
-        this._showToast(`Updated Op ${targetIdx} → ${move.label} (axis: ${axis}, flip: "${flip}")`);
+        this._showToast(`Updated Setup ${targetIdx} → ${move.label} (axis: ${axis}, flip: "${flip}")`);
       },
     });
   }
@@ -3190,7 +3340,11 @@ export class ClearNCStudioElement extends HTMLElement {
     this._dirtyPanels.health = false;
     this._updateHealthBadge(report);
     if (this.healthPanel) {
-      this.healthPanel.setReport(report, this.lastCompile?.auto_defaults_audit || null);
+      this.healthPanel.setReport(
+        report,
+        this.lastCompile?.auto_defaults_audit || null,
+        this._buildSetupMetaMap()
+      );
     }
   }
 
@@ -4070,8 +4224,11 @@ export class ClearNCStudioElement extends HTMLElement {
               expandCard: true,
               animateCamera: true,
             });
+          } else if (pending.type === 'diag' && pending.diag) {
+            this.visualizer.focusDiagnostic(pending.diag);
           }
         }
+        this._syncVisualizerHierarchyChrome();
       }
     } else if (tabName === 'timeline') {
       this._renderTimeline();
@@ -4247,7 +4404,7 @@ export class ClearNCStudioElement extends HTMLElement {
 
     if (setups.length === 0) {
       this.timelineListEl.innerHTML =
-        '<div class="empty-state">No setups parsed yet. Add a <code>setup "Op 1" { ... }</code> block to see the step timeline.</div>';
+        '<div class="empty-state">No setups parsed yet. Add a <code>setup "Setup 1" { ... }</code> block to see the step timeline.</div>';
       return;
     }
 
@@ -4263,124 +4420,520 @@ export class ClearNCStudioElement extends HTMLElement {
       return k ? `${k.toUpperCase()}0` : 'REF';
     };
 
-    this.timelineListEl.innerHTML = setups
-      .map((su, sIdx) => {
-        const setupIndex = su.index || sIdx + 1;
-        const mSetup = motionSetups.find((m) => m.index === setupIndex);
-        const simSetup = simSetups.find((s) => s.setup_index === setupIndex) || simSetups[sIdx] || null;
-        const refPlan = simSetup?.referencing && Array.isArray(simSetup.referencing.axes) && simSetup.referencing.axes.length > 0
+    // Build 4-level timeline model: Setup -> [Stage] -> Step -> Operations
+    const allGroupKeys = [];
+    const allStepKeys = [];
+    let totalOpsCount = 0;
+
+    const buildOpRowsForStep = (setupIndex, stepIndex, stOps, stepMoves, trace) => {
+      // Index gcode line ranges per source_line from motion moves belonging to this step
+      const gcRangeBySrcLine = new Map();
+      for (const mv of stepMoves || []) {
+        const ln = Number(mv?.source_line || 0);
+        const gcLn = Number(mv?.gcode_line || 0);
+        if (ln > 0 && gcLn > 0) {
+          const cur = gcRangeBySrcLine.get(ln);
+          if (!cur) gcRangeBySrcLine.set(ln, { start: gcLn, end: gcLn });
+          else {
+            if (gcLn < cur.start) cur.start = gcLn;
+            if (gcLn > cur.end) cur.end = gcLn;
+          }
+        }
+      }
+
+      if (Array.isArray(stOps) && stOps.length > 0) {
+        return stOps.map((op, opIdx) => {
+          const ln = Number(op.line || 0);
+          const gc = ln > 0 ? gcRangeBySrcLine.get(ln) : null;
+          return {
+            opSeq: opIdx + 1,
+            opCode: formatOpCode(setupIndex, stepIndex, opIdx + 1),
+            kind: op.kind || op.op_kind || 'op',
+            tool: op.tool || op.tool_name || '',
+            line: ln,
+            transformLabel: op.transform_label || '',
+            gcodeStart: gc?.start || null,
+            gcodeEnd: gc?.end || null,
+          };
+        });
+      }
+
+      // Fallback: derive distinct operations from motion moves when validate ops aren't available
+      const seen = new Map();
+      const derived = [];
+      for (const mv of stepMoves || []) {
+        if (!mv || mv.op_kind === 'setup_end' || mv.op_kind === 'tool_change') continue;
+        const ln = Number(mv.source_line || 0);
+        const kind = mv.op_kind || mv.kind || 'op';
+        const k = `${ln}:${kind}`;
+        if (!seen.has(k)) {
+          const item = {
+            opSeq: derived.length + 1,
+            opCode: formatOpCode(setupIndex, stepIndex, derived.length + 1),
+            kind,
+            tool: mv.tool_name || '',
+            line: ln,
+            transformLabel: mv.transform_label || '',
+            gcodeStart: Number(mv.gcode_line || 0) || null,
+            gcodeEnd: Number(mv.gcode_line || 0) || null,
+          };
+          seen.set(k, item);
+          derived.push(item);
+        } else {
+          const item = seen.get(k);
+          if (!item.tool && mv.tool_name) item.tool = mv.tool_name;
+          const gcLn = Number(mv.gcode_line || 0);
+          if (gcLn > 0) {
+            item.gcodeStart = item.gcodeStart ? Math.min(item.gcodeStart, gcLn) : gcLn;
+            item.gcodeEnd = item.gcodeEnd ? Math.max(item.gcodeEnd, gcLn) : gcLn;
+          }
+        }
+      }
+      if (derived.length === 0 && trace) {
+        derived.push({
+          opSeq: 1,
+          opCode: formatOpCode(setupIndex, stepIndex, 1),
+          kind: 'step',
+          tool: '',
+          line: Number(trace.source_line || 0),
+          transformLabel: '',
+          gcodeStart: trace.gcode_start_line || null,
+          gcodeEnd: trace.gcode_end_line || null,
+        });
+      }
+      return derived;
+    };
+
+    const setupModels = setups.map((su, sIdx) => {
+      const setupIndex = su.index || sIdx + 1;
+      const setupKey = `tl-setup:${setupIndex}`;
+      allGroupKeys.push(setupKey);
+
+      const mSetup = motionSetups.find((m) => m.index === setupIndex);
+      const simSetup = simSetups.find((s) => s.setup_index === setupIndex) || simSetups[sIdx] || null;
+      const refPlan =
+        simSetup?.referencing && Array.isArray(simSetup.referencing.axes) && simSetup.referencing.axes.length > 0
           ? simSetup.referencing
           : null;
-        const workOffset = refPlan?.work_offset || mSetup?.work_offset || `G${53 + setupIndex}`;
-        const orient = su.orientation || mSetup?.orientation || '';
-        const timing = mSetup ? estimateSetupCycleBreakdown(mSetup) : null;
+      const workOffset = refPlan?.work_offset || mSetup?.work_offset || `G${53 + setupIndex}`;
+      const orient = su.orientation || mSetup?.orientation || '';
+      const timing = mSetup ? estimateSetupCycleBreakdown(mSetup) : null;
+      const mMoves = mSetup?.moves || [];
 
-        const stepsHtml = (su.steps || [])
-          .map((st, stIdx) => {
-            const stepIndex = st.index || stIdx + 1;
-            // Find all matching source_map trace spans (a tool-batched step may span multiple blocks)
-            const matchingTraces = entries.filter(
-              (e) =>
-                e.setup_index === setupIndex &&
-                (e.step_index === stepIndex || e.step_title === st.title)
-            );
-            const trace = matchingTraces[0] || null;
-            const tools = Array.from(
-              new Set(
-                matchingTraces.length > 0
-                  ? matchingTraces.flatMap((t) => t.tools || [])
-                  : (st.ops || []).map((o) => o.tool).filter(Boolean)
-              )
-            );
-            const isSelected =
-              this.selectedTrace &&
-              this.selectedTrace.setup_index === setupIndex &&
-              this.selectedTrace.step_index === stepIndex;
+      const setupEntries = entries.filter((e) => e.setup_index === setupIndex);
+      const stageHits = setupEntries.filter((e) => extractStageInfo(e).stageName);
+      const hasMultiStage = stageHits.length > 0;
 
-            const ncBadge =
-              matchingTraces.length > 1
-                ? `<span class="trace-link nc-range">NC L${trace.gcode_start_line}–L${trace.gcode_end_line} (+${matchingTraces.length - 1} batched)</span>`
-                : trace
-                  ? `<span class="trace-link nc-range">NC L${trace.gcode_start_line}–L${trace.gcode_end_line}</span>`
-                  : '';
-            const srcLine = trace?.source_line || st.line || 0;
+      // Index validated source steps for op lookup (works for both single-stage and multi-stage)
+      const valSteps = su.steps || [];
+      const findValStepForCompiled = (entry, cleanTitle) => {
+        const ln = Number(entry?.source_line || 0);
+        if (ln > 0) {
+          const byOpLine = valSteps.find(
+            (vs) =>
+              vs.line === ln ||
+              (Array.isArray(vs.ops) && vs.ops.some((o) => o.line === ln))
+          );
+          if (byOpLine) return byOpLine;
+        }
+        return valSteps.find((vs) => vs.title === cleanTitle) || null;
+      };
 
-            const stepSec = timing
-              ? (timing.byStepIdx.get(stepIndex) ?? timing.byStepTitle.get(st.title) ?? null)
-              : null;
-            const sharePct =
-              stepSec != null && totalCycleS > 0
-                ? Math.min(100, Math.round((stepSec / totalCycleS) * 100))
-                : null;
-            const durationBadge =
-              stepSec != null
-                ? `<span class="step-duration" title="Estimated step time: ${formatCycleTime(stepSec)}${sharePct != null ? ` (${sharePct}% of total cycle)` : ''}">${formatCycleTime(stepSec)}</span>`
-                : '';
+      const renderStepModels = [];
+      if (hasMultiStage) {
+        // Multi-stage setup: preserve true compiled Stage 1A -> Clamp Swap -> Stage 1B sequence
+        setupEntries.forEach((entry, eIdx) => {
+          const stepIndex = entry.step_index || eIdx + 1;
+          const isClampSwap = /^clamp\s+swap:/i.test(entry.step_title || '');
+          const stageInfo = extractStageInfo(entry);
+          const stepMoves = mMoves.filter(
+            (mv) =>
+              mv.op_kind !== 'setup_end' &&
+              mv.step_index === stepIndex &&
+              (!entry.step_title || mv.step_title === entry.step_title)
+          );
+          const matchedVal = isClampSwap ? null : findValStepForCompiled(entry, stageInfo.cleanStepTitle);
+          const ops = isClampSwap
+            ? []
+            : buildOpRowsForStep(setupIndex, stepIndex, matchedVal?.ops || null, stepMoves, entry);
+          totalOpsCount += ops.length;
+          const tools = isClampSwap
+            ? []
+            : collectStepTools(stepMoves, matchedVal?.ops || null, entry.tools || []);
+          const stepSec = timing
+            ? (timing.byStepTitle.get(entry.step_title) ?? timing.byStepIdx.get(stepIndex) ?? null)
+            : null;
+          const stepKey = `tl-step:${setupIndex}:${stageInfo.stageName || (isClampSwap ? 'swap' : 'general')}:${stepIndex}:${eIdx}`;
+          if (!isClampSwap) allStepKeys.push(stepKey);
 
-            return `
-              <div class="step-card ${isSelected ? 'selected' : ''}"
-                   data-setup-idx="${setupIndex}"
-                   data-step-idx="${stepIndex}"
-                   data-source-line="${srcLine}">
-                <div class="step-card-top">
-                  <span class="step-num">S${setupIndex}.${stepIndex}</span>
-                  <span class="step-name">${escapeHtml(st.title)}</span>
-                  ${durationBadge}
-                </div>
-                <div class="step-card-meta">
-                  <div class="tool-pills">
-                    ${tools.map((t) => `<span class="tool-pill">${escapeHtml(t)}</span>`).join('')}
-                  </div>
-                  <div class="trace-badges">
-                    ${srcLine ? `<span class="trace-link">CNC L${srcLine}</span>` : ''}
-                    ${ncBadge}
-                  </div>
-                </div>
-              </div>
-            `;
-          })
-          .join('');
+          renderStepModels.push({
+            key: stepKey,
+            setupIndex,
+            stepIndex,
+            stageName: stageInfo.stageName,
+            stageQualifier: stageInfo.stageQualifier,
+            cleanTitle: stageInfo.cleanStepTitle || entry.step_title,
+            isClampSwap,
+            tools,
+            ops,
+            matchingTraces: [entry],
+            trace: entry,
+            srcLine: entry.source_line || matchedVal?.line || 0,
+            stepSec,
+          });
+        });
+      } else {
+        // Single-stage setup: completely omit Stage level
+        valSteps.forEach((st, stIdx) => {
+          const stepIndex = st.index || stIdx + 1;
+          const matchingTraces = setupEntries.filter(
+            (e) => e.step_index === stepIndex || e.step_title === st.title
+          );
+          const trace = matchingTraces[0] || null;
+          const stepMoves = mMoves.filter(
+            (mv) =>
+              mv.op_kind !== 'setup_end' &&
+              (mv.step_index === stepIndex || (mv.step_title && mv.step_title === st.title))
+          );
+          // Collect tools strictly from cutting/drilling/probing moves or declared ops — never prior-step retract leaks!
+          const tools = collectStepTools(
+            stepMoves,
+            st.ops || null,
+            matchingTraces.flatMap((t) => t.tools || [])
+          );
+          const ops = buildOpRowsForStep(setupIndex, stepIndex, st.ops || null, stepMoves, trace);
+          totalOpsCount += ops.length;
+          const stepSec = timing
+            ? (timing.byStepIdx.get(stepIndex) ?? timing.byStepTitle.get(st.title) ?? null)
+            : null;
+          const stepKey = `tl-step:${setupIndex}:${stepIndex}`;
+          allStepKeys.push(stepKey);
 
-        const setupTimePill =
-          timing && timing.setupTotalS > 0
-            ? `<span class="setup-pill setup-duration" title="Estimated setup cycle time">${formatCycleTime(timing.setupTotalS)}</span>`
+          renderStepModels.push({
+            key: stepKey,
+            setupIndex,
+            stepIndex,
+            stageName: null,
+            stageQualifier: '',
+            cleanTitle: st.title,
+            isClampSwap: false,
+            tools,
+            ops,
+            matchingTraces,
+            trace,
+            srcLine: trace?.source_line || st.line || 0,
+            stepSec,
+          });
+        });
+      }
+
+      // Group steps into stages ONLY when hasMultiStage === true
+      const stageGroups = [];
+      if (hasMultiStage) {
+        let curStage = null;
+        for (const sm of renderStepModels) {
+          if (sm.isClampSwap) {
+            stageGroups.push({ isClampSwap: true, step: sm });
+            curStage = null;
+            continue;
+          }
+          const stgName = sm.stageName || 'Pre-Stage Setup';
+          if (!curStage || curStage.stageName !== stgName) {
+            const stageKey = `tl-stage:${setupIndex}:${stgName}:${stageGroups.length}`;
+            allGroupKeys.push(stageKey);
+            curStage = {
+              isClampSwap: false,
+              key: stageKey,
+              stageName: stgName,
+              label: sm.stageName ? formatStageLabel(sm.stageName) : stgName,
+              steps: [],
+              cycleS: 0,
+              opCount: 0,
+            };
+            stageGroups.push(curStage);
+          }
+          curStage.steps.push(sm);
+          if (sm.stepSec != null) curStage.cycleS += sm.stepSec;
+          curStage.opCount += sm.ops.length;
+        }
+      }
+
+      return {
+        key: setupKey,
+        setupIndex,
+        title: su.title || '',
+        cleanTitle: stripRedundantSetupPrefix(su.title || '', setupIndex),
+        line: su.line || 1,
+        workOffset,
+        orient,
+        timing,
+        refPlan,
+        hasMultiStage,
+        steps: renderStepModels,
+        stageGroups,
+      };
+    });
+
+    const anyGroupCollapsed = allGroupKeys.some((k) => this._timelineCollapsedGroups.has(k));
+    const allStepsExpanded =
+      allStepKeys.length > 0 && allStepKeys.every((k) => this._timelineExpandedSteps.has(k));
+    const canExpandMore = anyGroupCollapsed || !allStepsExpanded;
+
+    const renderStepCardHtml = (sm) => {
+      const isSelected =
+        this.selectedTrace &&
+        this.selectedTrace.setup_index === sm.setupIndex &&
+        this.selectedTrace.step_index === sm.stepIndex;
+      const isStepExpanded = this._timelineExpandedSteps.has(sm.key);
+      const trace = sm.trace;
+      const ncBadge =
+        sm.matchingTraces.length > 1 && trace
+          ? `<span class="trace-link nc-range">NC L${trace.gcode_start_line}–L${trace.gcode_end_line} (+${sm.matchingTraces.length - 1} batched)</span>`
+          : trace
+            ? `<span class="trace-link nc-range">NC L${trace.gcode_start_line}–L${trace.gcode_end_line}</span>`
             : '';
+      const sharePct =
+        sm.stepSec != null && totalCycleS > 0
+          ? Math.min(100, Math.round((sm.stepSec / totalCycleS) * 100))
+          : null;
+      const durationBadge =
+        sm.stepSec != null
+          ? `<span class="step-duration" title="Estimated step time: ${formatCycleTime(sm.stepSec)}${sharePct != null ? ` (${sharePct}% of total cycle)` : ''}">${formatCycleTime(sm.stepSec)}</span>`
+          : '';
+      const opsCount = sm.ops.length;
 
-        const refChipsHtml = refPlan
+      const opsListHtml =
+        isStepExpanded && opsCount > 0
           ? `
-            <div class="setup-ref-bar" role="group" aria-label="Setup referencing summary">
-              <button type="button" class="setup-ref-wo" data-ref-setup="${setupIndex}" data-ref-axis="" title="Inspect ${escapeHtml(workOffset)} setup referencing in 3D">
-                ${escapeHtml(workOffset)}${refPlan.has_preliminary_cut ? ' · 2-Phase' : ''}
-              </button>
-              ${refPlan.axes
-                .map((ax) => {
-                  const axKey = String(ax.axis || '').toLowerCase();
-                  const shortAx = refAxisShort(axKey);
-                  const chipTxt = ax.chip || ax.label || shortAx;
-                  const tip = `${ax.label || shortAx}: ${ax.summary || chipTxt} — Click to focus in Visualizer`;
-                  return `<button type="button" class="setup-ref-chip axis-${escapeHtml(axKey)}" data-ref-setup="${setupIndex}" data-ref-axis="${escapeHtml(axKey)}" title="${escapeHtml(tip)}"><span class="setup-ref-chip-k">${escapeHtml(shortAx)}:</span> ${escapeHtml(chipTxt)}</button>`;
+            <div class="tl-ops-list">
+              ${sm.ops
+                .map((op) => {
+                  const kindClean = String(op.kind || 'op').replace(/_/g, ' ');
+                  const ncOpStr =
+                    op.gcodeStart && op.gcodeEnd
+                      ? (op.gcodeStart === op.gcodeEnd
+                          ? `NC L${op.gcodeStart}`
+                          : `NC L${op.gcodeStart}–L${op.gcodeEnd}`)
+                      : '';
+                  return `
+                    <button type="button" class="tl-op-row" data-action="tl-select-op" data-setup-idx="${sm.setupIndex}" data-step-idx="${sm.stepIndex}" data-source-line="${op.line || sm.srcLine}">
+                      <span class="tl-op-left">
+                        <span class="tl-op-code">${escapeHtml(op.opCode)}</span>
+                        <span class="tl-op-kind">${escapeHtml(kindClean)}</span>
+                        ${op.tool ? `<span class="tl-op-tool">${escapeHtml(op.tool)}</span>` : ''}
+                        ${op.transformLabel ? `<span class="tl-op-xform">${escapeHtml(op.transformLabel)}</span>` : ''}
+                      </span>
+                      <span class="tl-op-right">
+                        ${op.line ? `<span class="tl-op-loc">L${op.line}</span>` : ''}
+                        ${ncOpStr ? `<span class="tl-op-nc">${escapeHtml(ncOpStr)}</span>` : ''}
+                      </span>
+                    </button>
+                  `;
                 })
                 .join('')}
             </div>
           `
           : '';
 
+      return `
+        <div class="step-card ${isSelected ? 'selected' : ''} ${isStepExpanded ? 'is-ops-open' : ''}"
+             data-setup-idx="${sm.setupIndex}"
+             data-step-idx="${sm.stepIndex}"
+             data-source-line="${sm.srcLine}">
+          <div class="step-card-top">
+            ${
+              opsCount > 0
+                ? `<button type="button" class="tl-step-expand-btn" data-action="tl-toggle-step-ops" data-step-key="${escapeHtml(sm.key)}" aria-expanded="${isStepExpanded ? 'true' : 'false'}" title="${isStepExpanded ? 'Hide operations' : `Show ${opsCount} operation${opsCount === 1 ? '' : 's'}`}">${isStepExpanded ? '▾' : '▸'}</button>`
+                : `<span class="tl-step-expand-spacer"></span>`
+            }
+            <span class="step-num">${escapeHtml(formatStepCode(sm.setupIndex, sm.stepIndex))}</span>
+            <span class="step-name">${escapeHtml(sm.cleanTitle)}${sm.stageQualifier ? ` <span class="tl-stage-qual">${escapeHtml(sm.stageQualifier)}</span>` : ''}</span>
+            ${durationBadge}
+          </div>
+          <div class="step-card-meta">
+            <div class="tool-pills">
+              ${sm.tools.map((t) => `<span class="tool-pill">${escapeHtml(t)}</span>`).join('')}
+              ${
+                opsCount > 0
+                  ? `<button type="button" class="tl-ops-count-pill" data-action="tl-toggle-step-ops" data-step-key="${escapeHtml(sm.key)}">${opsCount} op${opsCount === 1 ? '' : 's'} ${isStepExpanded ? '▾' : '▸'}</button>`
+                  : ''
+              }
+            </div>
+            <div class="trace-badges">
+              ${sm.srcLine ? `<span class="trace-link">CNC L${sm.srcLine}</span>` : ''}
+              ${ncBadge}
+            </div>
+          </div>
+          ${opsListHtml}
+        </div>
+      `;
+    };
+
+    const toolbarHtml = `
+      <div class="tl-toolbar">
+        <span class="tl-toolbar-summary">${setupModels.length} setup${setupModels.length === 1 ? '' : 's'} · ${totalSteps} step${totalSteps === 1 ? '' : 's'}${totalOpsCount > 0 ? ` · ${totalOpsCount} op${totalOpsCount === 1 ? '' : 's'}` : ''}</span>
+        <button type="button" class="tl-ctrl-btn" data-action="tl-toggle-all" data-mode="${canExpandMore ? 'expand' : 'collapse'}">${canExpandMore ? 'Expand All' : 'Collapse All'}</button>
+      </div>
+    `;
+
+    const bodyHtml = setupModels
+      .map((su) => {
+        const isSetupCollapsed = this._timelineCollapsedGroups.has(su.key);
+        const setupTimePill =
+          su.timing && su.timing.setupTotalS > 0
+            ? `<span class="setup-pill setup-duration" title="Estimated setup cycle time">${formatCycleTime(su.timing.setupTotalS)}</span>`
+            : '';
+
+        const refChipsHtml =
+          !isSetupCollapsed && su.refPlan
+            ? `
+              <div class="setup-ref-bar" role="group" aria-label="Setup referencing summary">
+                <button type="button" class="setup-ref-wo" data-ref-setup="${su.setupIndex}" data-ref-axis="" title="Inspect ${escapeHtml(su.workOffset)} setup referencing in 3D">
+                  ${escapeHtml(su.workOffset)}${su.refPlan.has_preliminary_cut ? ' · 2-Phase' : ''}
+                </button>
+                ${su.refPlan.axes
+                  .map((ax) => {
+                    const axKey = String(ax.axis || '').toLowerCase();
+                    const shortAx = refAxisShort(axKey);
+                    const chipTxt = ax.chip || ax.label || shortAx;
+                    const tip = `${ax.label || shortAx}: ${ax.summary || chipTxt} — Click to focus in Visualizer`;
+                    return `<button type="button" class="setup-ref-chip axis-${escapeHtml(axKey)}" data-ref-setup="${su.setupIndex}" data-ref-axis="${escapeHtml(axKey)}" title="${escapeHtml(tip)}"><span class="setup-ref-chip-k">${escapeHtml(shortAx)}:</span> ${escapeHtml(chipTxt)}</button>`;
+                  })
+                  .join('')}
+              </div>
+            `
+            : '';
+
+        let innerHtml = '';
+        if (!isSetupCollapsed) {
+          if (su.hasMultiStage) {
+            innerHtml = su.stageGroups
+              .map((sg) => {
+                if (sg.isClampSwap) {
+                  return `
+                    <div class="tl-clamp-swap-row" data-setup-line="${sg.step.srcLine || su.line}">
+                      <span class="tl-clamp-swap-badge">Clamp Swap</span>
+                      <span class="tl-clamp-swap-text">${escapeHtml(sg.step.cleanTitle.replace(/^clamp\s+swap:\s*/i, ''))}</span>
+                    </div>
+                  `;
+                }
+                const isStageCollapsed = this._timelineCollapsedGroups.has(sg.key);
+                return `
+                  <div class="tl-stage-group ${isStageCollapsed ? 'is-collapsed' : ''}">
+                    <button type="button" class="tl-stage-header" data-action="tl-toggle-group" data-group-key="${escapeHtml(sg.key)}" aria-expanded="${isStageCollapsed ? 'false' : 'true'}">
+                      <span class="tl-stage-hdr-left">
+                        <span class="tl-chev">${isStageCollapsed ? '▸' : '▾'}</span>
+                        <span class="tl-stage-pill">${escapeHtml(sg.label)}</span>
+                        <span class="tl-stage-meta">${sg.steps.length} step${sg.steps.length === 1 ? '' : 's'}</span>
+                      </span>
+                      <span class="tl-stage-hdr-right">
+                        ${sg.cycleS > 0 ? `<span class="step-duration">${escapeHtml(formatCycleTime(sg.cycleS))}</span>` : ''}
+                      </span>
+                    </button>
+                    ${isStageCollapsed ? '' : `<div class="step-cards">${sg.steps.map(renderStepCardHtml).join('')}</div>`}
+                  </div>
+                `;
+              })
+              .join('');
+          } else {
+            innerHtml = `<div class="step-cards">${su.steps.map(renderStepCardHtml).join('')}</div>`;
+          }
+        }
+
+        const badgeStr = formatSetupBadge(su.setupIndex, {
+          workOffset: su.workOffset,
+          orientation: su.orient,
+        });
+        const nonSwapCount = su.steps.filter((s) => !s.isClampSwap).length;
+
         return `
-          <div class="setup-group">
-            <div class="setup-header" data-setup-line="${su.line || 1}">
-              <span class="setup-title">${escapeHtml(su.title)}</span>
+          <div class="setup-group ${isSetupCollapsed ? 'is-collapsed' : ''}">
+            <div class="setup-header" data-action="tl-toggle-group" data-group-key="${escapeHtml(su.key)}" data-setup-line="${su.line}">
+              <div class="setup-header-left">
+                <span class="tl-chev">${isSetupCollapsed ? '▸' : '▾'}</span>
+                <span class="setup-badge-canon">${escapeHtml(badgeStr)}</span>
+                ${su.cleanTitle ? `<span class="setup-title">${escapeHtml(su.cleanTitle)}</span>` : ''}
+              </div>
               <div class="setup-meta">
+                <span class="setup-pill">${nonSwapCount} step${nonSwapCount === 1 ? '' : 's'}</span>
                 ${setupTimePill}
-                ${orient ? `<span class="setup-pill">${escapeHtml(orient)}</span>` : ''}
-                <span class="setup-pill">${escapeHtml(workOffset)}</span>
+                <button type="button" class="setup-jump-btn" data-action="tl-jump-setup" data-setup-line="${su.line}" title="Jump to Setup ${su.setupIndex} in editor">L${su.line}</button>
               </div>
             </div>
             ${refChipsHtml}
-            <div class="step-cards">${stepsHtml}</div>
+            ${innerHtml}
           </div>
         `;
       })
       .join('');
+
+    this.timelineListEl.innerHTML = toolbarHtml + bodyHtml;
+
+    // Expand All / Collapse All
+    this.timelineListEl.querySelector('[data-action="tl-toggle-all"]')?.addEventListener('click', (e) => {
+      const mode = e.currentTarget.dataset.mode;
+      if (mode === 'expand') {
+        for (const k of allGroupKeys) this._timelineCollapsedGroups.delete(k);
+        for (const k of allStepKeys) this._timelineExpandedSteps.add(k);
+      } else {
+        for (const k of allGroupKeys) this._timelineCollapsedGroups.add(k);
+        this._timelineExpandedSteps.clear();
+      }
+      this._renderTimeline();
+    });
+
+    // Setup / Stage collapse toggles
+    this.timelineListEl.querySelectorAll('[data-action="tl-toggle-group"]').forEach((hdr) => {
+      hdr.addEventListener('click', (e) => {
+        if (e.target.closest('[data-action="tl-jump-setup"]')) return;
+        const key = hdr.dataset.groupKey;
+        if (!key) return;
+        if (this._timelineCollapsedGroups.has(key)) {
+          this._timelineCollapsedGroups.delete(key);
+        } else {
+          this._timelineCollapsedGroups.add(key);
+        }
+        this._renderTimeline();
+      });
+    });
+
+    // Setup jump-to-source button
+    this.timelineListEl.querySelectorAll('[data-action="tl-jump-setup"]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const ln = Number(btn.dataset.setupLine);
+        if (ln > 0) this.editor.scrollToLine(ln);
+      });
+    });
+
+    // Step operations expand/collapse button
+    this.timelineListEl.querySelectorAll('[data-action="tl-toggle-step-ops"]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const key = btn.dataset.stepKey;
+        if (!key) return;
+        if (this._timelineExpandedSteps.has(key)) {
+          this._timelineExpandedSteps.delete(key);
+        } else {
+          this._timelineExpandedSteps.add(key);
+        }
+        this._renderTimeline();
+      });
+    });
+
+    // Operation row click -> jump to exact op line & select step
+    this.timelineListEl.querySelectorAll('[data-action="tl-select-op"]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const setupIndex = Number(btn.dataset.setupIdx);
+        const stepIndex = Number(btn.dataset.stepIdx);
+        const sourceLine = Number(btn.dataset.sourceLine);
+        this._selectStep(setupIndex, stepIndex, sourceLine, { openGcode: false, scrollEditor: false });
+        if (sourceLine > 0) {
+          this.editor.scrollToLine(sourceLine, { focus: this._mode === 'edit', col: 1 });
+        }
+      });
+    });
 
     // Wire click events on setup referencing summary chips
     this.timelineListEl.querySelectorAll('[data-ref-setup]').forEach((btn) => {
@@ -4408,24 +4961,19 @@ export class ClearNCStudioElement extends HTMLElement {
     // Wire click events on step cards
     this.timelineListEl.querySelectorAll('.step-card').forEach((card) => {
       card.addEventListener('click', (e) => {
+        if (e.target.closest('[data-action="tl-toggle-step-ops"], [data-action="tl-select-op"]')) return;
         const setupIndex = Number(card.dataset.setupIdx);
         const stepIndex = Number(card.dataset.stepIdx);
         const sourceLine = Number(card.dataset.sourceLine);
         const clickedNcBadge = Boolean(e.target.closest('.nc-range'));
         this._selectStep(setupIndex, stepIndex, sourceLine, { openGcode: clickedNcBadge });
       });
-      card.addEventListener('dblclick', () => {
+      card.addEventListener('dblclick', (e) => {
+        if (e.target.closest('[data-action="tl-toggle-step-ops"], [data-action="tl-select-op"]')) return;
         const setupIndex = Number(card.dataset.setupIdx);
         const stepIndex = Number(card.dataset.stepIdx);
         const sourceLine = Number(card.dataset.sourceLine);
         this._selectStep(setupIndex, stepIndex, sourceLine, { openGcode: true });
-      });
-    });
-
-    this.timelineListEl.querySelectorAll('.setup-header').forEach((hdr) => {
-      hdr.addEventListener('click', () => {
-        const ln = Number(hdr.dataset.setupLine);
-        if (ln > 0) this.editor.scrollToLine(ln);
       });
     });
   }
@@ -4982,12 +5530,20 @@ export class ClearNCStudioElement extends HTMLElement {
     let isMultiSetupBar = false;
     if (typeof gc === 'object') {
       const keys = Object.keys(gc);
+      const setupMetaMap = this._buildSetupMetaMap();
       isMultiSetupBar = keys.length > 1 || hasToolSetupTab;
       const setupBtns = keys
         .map((k) => {
           const active = k === this._selectedGcodeSetup ? 'active' : '';
           const errCls = failedKeys.has(k) ? 'has-gc-error' : '';
-          return `<button type="button" class="setup-switch-btn ${active} ${errCls}" data-gc-setup="${escapeHtml(k)}">${escapeHtml(k)}${failedKeys.has(k) ? ' !' : ''}</button>`;
+          const sm = k.match(/^setup_(\d+)$/);
+          const suIdx = sm ? Number(sm[1]) : 0;
+          const meta = suIdx ? setupMetaMap.get(suIdx) : null;
+          const btnLbl = suIdx
+            ? `Setup ${suIdx}${meta?.workOffset ? ` · ${meta.workOffset}` : ''}`
+            : k;
+          const btnTitle = suIdx && meta ? formatSetupHeaderTitle(suIdx, meta.title) : k;
+          return `<button type="button" class="setup-switch-btn ${active} ${errCls}" data-gc-setup="${escapeHtml(k)}" title="${escapeHtml(btnTitle)}">${escapeHtml(btnLbl)}${failedKeys.has(k) ? ' !' : ''}</button>`;
         })
         .join('');
       const toolSetupBtn = hasToolSetupTab
@@ -5330,54 +5886,214 @@ export class ClearNCStudioElement extends HTMLElement {
         `
       : '';
 
-    const certCardsHtml = certFailures
-      .map(
-        (fail) => `
-          <div class="diag-card severity-error" data-cert-fail-setup="${escapeHtml(fail.setup || 'main')}" data-cert-fail-line="${Number(fail.line || 1)}">
-            <div class="diag-top">
-              <span class="diag-code">CERT ${escapeHtml(fail.code || 'SAFETY_VIOLATION')}</span>
-              <span class="diag-loc">${escapeHtml(fail.setup || 'main')} L${Number(fail.line || 1)} · View G-Code Line ↗</span>
-            </div>
-            <div class="diag-msg">${escapeHtml(fail.message || 'Safety invariant violated')}</div>
-            ${fail.gcode_line ? `<div class="diag-hint">G-code: <code>${escapeHtml(fail.gcode_line)}</code></div>` : ''}
+    const setupsMeta = Array.from(this._buildSetupMetaMap().values());
+    const hasFilter = this._diagActiveFilters.size > 0;
+    const grouped = sortDiagnosticsBySetup(diags, {
+      setupsMeta,
+      activeFilters: hasFilter ? this._diagActiveFilters : null,
+    });
+    const totalErrorCount = grouped.totalCounts.error + certFailures.length;
+    const totalHighCount = grouped.totalCounts.high;
+    const totalAdvCount = grouped.totalCounts.advisory;
+
+    const showCertCards = !hasFilter || this._diagActiveFilters.has('error');
+    const certCardsHtml =
+      showCertCards && certFailures.length > 0
+        ? certFailures
+            .map(
+              (fail) => `
+                <div class="diag-card severity-error" data-cert-fail-setup="${escapeHtml(fail.setup || 'main')}" data-cert-fail-line="${Number(fail.line || 1)}">
+                  <div class="diag-top">
+                    <span class="diag-code-wrap">
+                      <span class="diag-tier-pill is-error">CERT ERROR</span>
+                      <span class="diag-code">${escapeHtml(fail.code || 'SAFETY_VIOLATION')}</span>
+                    </span>
+                    <span class="diag-loc">${escapeHtml(fail.setup || 'main')} L${Number(fail.line || 1)} · View G-Code Line ↗</span>
+                  </div>
+                  <div class="diag-msg">${escapeHtml(fail.message || 'Safety invariant violated')}</div>
+                  ${fail.gcode_line ? `<div class="diag-hint">G-code: <code>${escapeHtml(fail.gcode_line)}</code></div>` : ''}
+                </div>
+              `
+            )
+            .join('')
+        : '';
+
+    const filterPill = (tierKey, count, label, cls) => {
+      const active = this._diagActiveFilters.has(tierKey);
+      const dimmed = hasFilter && !active;
+      return `<button type="button" class="diag-filter-pill ${cls}${active ? ' is-active' : ''}${dimmed ? ' is-dimmed' : ''}" data-action="toggle-diag-filter" data-tier="${tierKey}" aria-pressed="${active ? 'true' : 'false'}" title="Filter diagnostics by ${label}">${count} ${label}</button>`;
+    };
+
+    const groupKeys = grouped.groups.map((g) => g.key);
+    const anyCollapsed = groupKeys.some((k) => this._diagCollapsedGroups.has(k));
+
+    const filterBarHtml = `
+      <div class="diag-filter-bar" role="toolbar" aria-label="Diagnostics filter and grouping">
+        <div class="diag-filter-pills" role="group" aria-label="Filter diagnostics by severity and risk tier">
+          ${filterPill('error', totalErrorCount, totalErrorCount === 1 ? 'Error' : 'Errors', 'is-error')}
+          ${filterPill('high', totalHighCount, 'High-Risk', 'is-high')}
+          ${filterPill('advisory', totalAdvCount, totalAdvCount === 1 ? 'Advisory' : 'Advisories', 'is-advisory')}
+          ${hasFilter ? `<button type="button" class="diag-filter-reset-pill" data-action="clear-diag-filter" title="Show all diagnostics">All</button>` : ''}
+        </div>
+        ${
+          groupKeys.length > 1
+            ? `<button type="button" class="diag-ctrl-btn" data-action="diag-toggle-all" data-mode="${anyCollapsed ? 'expand' : 'collapse'}">${anyCollapsed ? 'Expand All' : 'Collapse All'}</button>`
+            : ''
+        }
+      </div>
+    `;
+
+    const renderGroupCounts = (c) => {
+      const bits = [];
+      if (c.error > 0) bits.push(`<span class="diag-grp-stat is-error">${c.error} Err</span>`);
+      if (c.high > 0) bits.push(`<span class="diag-grp-stat is-high">${c.high} High-Risk</span>`);
+      if (c.advisory > 0) bits.push(`<span class="diag-grp-stat is-advisory">${c.advisory} Adv</span>`);
+      return bits.join('<span class="ph-dot-sep">·</span>');
+    };
+
+    const groupsHtml =
+      grouped.groups.length === 0 && !certCardsHtml
+        ? `
+          <div class="diag-empty-filter">
+            <span>No diagnostics match the active filter.</span>
+            <button type="button" class="diag-filter-reset-pill" data-action="clear-diag-filter">Show All</button>
           </div>
         `
-      )
-      .join('');
+        : grouped.groups
+            .map((grp) => {
+              const isCollapsed = this._diagCollapsedGroups.has(grp.key);
+              const badgeStr =
+                grp.setupIndex > 0
+                  ? formatSetupBadge(grp.setupIndex, {
+                      workOffset: grp.workOffset,
+                      orientation: grp.orientation,
+                    })
+                  : 'Program / Global';
+              const grpRiskCls =
+                grp.counts.error > 0
+                  ? 'has-error'
+                  : grp.counts.high > 0
+                    ? 'has-high'
+                    : 'has-advisory';
 
-    this.diagListEl.innerHTML =
-      actionBarHtml +
-      certCardsHtml +
-      diags
-        .map((d, idx) => {
-          const sev = d.severity === 'warning' ? 'warning' : d.severity === 'info' ? 'info' : 'error';
-          const line = d.span?.line || 0;
-          const col = d.span?.column || 1;
-          const loc = line > 0 ? `Line ${line}:${col}` : 'Program';
-          const ctx = [d.setup, d.step].filter(Boolean).join(' → ');
-          const isSim = typeof d.code === 'string' && d.code.startsWith('CNC-SIM');
-          const isGc = typeof d.code === 'string' && d.code.startsWith('CNC-GC');
-          const hasLoc = Boolean(d.location);
-          const actionTag = isSim
-            ? ' · View Crash ↗'
-            : isGc
-              ? ' · View G-Code Line ↗'
-              : hasLoc
-                ? ' · View in 2D/3D ↗'
-                : '';
-          return `
-            <div class="diag-card severity-${sev}" data-diag-idx="${idx}" data-diag-code="${escapeHtml(d.code || '')}" data-diag-line="${line}" data-diag-col="${col}" data-diag-setup="${escapeHtml(d.setup || '')}">
-              <div class="diag-top">
-                <span class="diag-code">${escapeHtml(sev.toUpperCase())} ${escapeHtml(d.code || '')}</span>
-                <span class="diag-loc">${escapeHtml(loc)}${actionTag}</span>
-              </div>
-              <div class="diag-msg">${escapeHtml(d.message)}</div>
-              ${ctx ? `<div class="diag-ctx">${escapeHtml(ctx)}</div>` : ''}
-              ${d.hint ? `<div class="diag-hint">Hint: ${escapeHtml(d.hint)}</div>` : ''}
-            </div>
-          `;
-        })
-        .join('');
+              const cardsHtml = isCollapsed
+                ? ''
+                : grp.items
+                    .map((item) => {
+                      const d = item.diag;
+                      const sev = d.severity === 'warning' ? 'warning' : d.severity === 'info' ? 'info' : 'error';
+                      const tier = item.tier;
+                      const tierCls = tier === 'high' ? 'tier-high' : tier === 'advisory' ? 'tier-advisory' : 'tier-error';
+                      const tierLabel =
+                        tier === 'error'
+                          ? 'ERROR'
+                          : tier === 'high'
+                            ? 'HIGH-RISK SAFETY'
+                            : sev === 'info'
+                              ? 'INFO'
+                              : 'ADVISORY';
+                      const line = item.line;
+                      const col = d.span?.column || 1;
+                      const loc = line > 0 ? `Line ${line}:${col}` : 'Program';
+                      const actionTag = item.actionLabel
+                        ? `<span class="diag-action-cta ${item.isViseGrip ? 'is-grip' : tierCls}"> · ${escapeHtml(item.actionLabel)}</span>`
+                        : '';
+
+                      // Concise hierarchy context inside the setup group (stage + step)
+                      const ctxParts = [];
+                      if (item.stageName) ctxParts.push(formatStageLabel(item.stageName));
+                      if (item.stepIndex > 0 && item.setupIndex > 0) {
+                        const stCode = formatStepCode(item.setupIndex, item.stepIndex);
+                        ctxParts.push(item.cleanStepTitle ? `${stCode} · ${item.cleanStepTitle}` : stCode);
+                      } else if (item.cleanStepTitle) {
+                        ctxParts.push(item.cleanStepTitle);
+                      }
+                      const ctx = ctxParts.join(' · ');
+
+                      return `
+                        <div class="diag-card severity-${sev} ${tierCls}"
+                             data-diag-idx="${item.origIdx}"
+                             data-diag-code="${escapeHtml(d.code || '')}"
+                             data-diag-line="${line}"
+                             data-diag-col="${col}"
+                             data-diag-setup="${escapeHtml(d.setup || '')}"
+                             data-diag-setup-idx="${item.setupIndex}">
+                          <div class="diag-top">
+                            <span class="diag-code-wrap">
+                              <span class="diag-tier-pill is-${tier}">${escapeHtml(tierLabel)}</span>
+                              ${d.code ? `<span class="diag-code">${escapeHtml(d.code)}</span>` : ''}
+                            </span>
+                            <span class="diag-loc">${escapeHtml(loc)}${actionTag}</span>
+                          </div>
+                          <div class="diag-msg">${escapeHtml(d.message)}</div>
+                          ${ctx ? `<div class="diag-ctx">${escapeHtml(ctx)}</div>` : ''}
+                          ${d.hint ? `<div class="diag-hint">Hint: ${escapeHtml(d.hint)}</div>` : ''}
+                        </div>
+                      `;
+                    })
+                    .join('');
+
+              return `
+                <div class="diag-setup-group ${grpRiskCls} ${isCollapsed ? 'is-collapsed' : ''}" data-diag-group="${escapeHtml(grp.key)}">
+                  <button type="button" class="diag-setup-hdr" data-action="diag-toggle-group" data-group-key="${escapeHtml(grp.key)}" aria-expanded="${isCollapsed ? 'false' : 'true'}">
+                    <span class="diag-setup-hdr-left">
+                      <span class="tl-chev">${isCollapsed ? '▸' : '▾'}</span>
+                      <span class="diag-setup-badge">${escapeHtml(badgeStr)}</span>
+                      ${grp.cleanTitle ? `<span class="diag-setup-title">${escapeHtml(grp.cleanTitle)}</span>` : ''}
+                    </span>
+                    <span class="diag-setup-hdr-right">${renderGroupCounts(grp.counts)}</span>
+                  </button>
+                  ${isCollapsed ? '' : `<div class="diag-setup-cards">${cardsHtml}</div>`}
+                </div>
+              `;
+            })
+            .join('');
+
+    this.diagListEl.innerHTML = actionBarHtml + filterBarHtml + certCardsHtml + groupsHtml;
+
+    // Filter pills
+    this.diagListEl.querySelectorAll('[data-action="toggle-diag-filter"]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const tier = btn.dataset.tier;
+        if (!tier) return;
+        this._diagActiveFilters = toggleFilterSet(this._diagActiveFilters, tier);
+        // Ensure surviving setup groups expand when a filter is activated
+        if (this._diagActiveFilters.size > 0) {
+          this._diagCollapsedGroups.clear();
+        }
+        this._renderDiagnostics(diags);
+      });
+    });
+
+    this.diagListEl.querySelectorAll('[data-action="clear-diag-filter"]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this._diagActiveFilters.clear();
+        this._renderDiagnostics(diags);
+      });
+    });
+
+    this.diagListEl.querySelector('[data-action="diag-toggle-all"]')?.addEventListener('click', (e) => {
+      const mode = e.currentTarget.dataset.mode;
+      if (mode === 'expand') {
+        for (const k of groupKeys) this._diagCollapsedGroups.delete(k);
+      } else {
+        for (const k of groupKeys) this._diagCollapsedGroups.add(k);
+      }
+      this._renderDiagnostics(diags);
+    });
+
+    this.diagListEl.querySelectorAll('[data-action="diag-toggle-group"]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const key = btn.dataset.groupKey;
+        if (!key) return;
+        if (this._diagCollapsedGroups.has(key)) {
+          this._diagCollapsedGroups.delete(key);
+        } else {
+          this._diagCollapsedGroups.add(key);
+        }
+        this._renderDiagnostics(diags);
+      });
+    });
 
     this.diagListEl.querySelector('[data-action="diag-report-github"]')?.addEventListener('click', () => {
       this._reportVerificationFailureToGitHub();
@@ -5403,6 +6119,11 @@ export class ClearNCStudioElement extends HTMLElement {
         const ln = Number(card.dataset.diagLine);
         const col = Number(card.dataset.diagCol) || 1;
         const code = card.dataset.diagCode || '';
+        const setupIdx = Number(card.dataset.diagSetupIdx) || 0;
+        const diagIdx = Number(card.dataset.diagIdx);
+        const diagObj = Number.isInteger(diagIdx) ? diags[diagIdx] : null;
+        const isGrip = isViseGripDiagnostic(diagObj);
+
         if (ln > 0) {
           this.editor.scrollToLine(ln, { focus: this._mode === 'edit', col });
         }
@@ -5420,6 +6141,28 @@ export class ClearNCStudioElement extends HTMLElement {
             return;
           }
         }
+        // Workholding grip warning (CNC-SIM06 / kind === 'vise_grip') jumps cleanly to that Setup in Visualize!
+        if (isGrip && this.visualizer && this.lastSimulation) {
+          if (this._uiMode === 'mobile') this._setMobileTab('3d');
+          if (diagObj?.location) {
+            this._pendingVisualizerJump = { type: 'diag', diag: diagObj };
+            this._switchTab('visualize');
+            if (this._pendingVisualizerJump?.type === 'diag') {
+              this._pendingVisualizerJump = null;
+              this.visualizer.focusDiagnostic(diagObj);
+            }
+          } else if (setupIdx > 0) {
+            this._pendingVisualizerJump = { type: 'step', setupIndex: setupIdx, stepIndex: 1 };
+            this._switchTab('visualize');
+            if (this._pendingVisualizerJump?.type === 'step') {
+              this._pendingVisualizerJump = null;
+              this.visualizer.jumpToStep(setupIdx, 1);
+            }
+          } else {
+            this._switchTab('visualize');
+          }
+          return;
+        }
         // Clicking a CNC-SIM* collision diagnostic jumps the visualizer directly to that crash frame!
         if (code.startsWith('CNC-SIM') && this.visualizer && this.lastSimulation?.collisions?.length) {
           const match =
@@ -5434,12 +6177,14 @@ export class ClearNCStudioElement extends HTMLElement {
           }
         }
         // Clicking any diagnostic with spatial 2D/3D location focuses it in the visualizer!
-        const diagIdx = Number(card.dataset.diagIdx);
-        const diagObj = Number.isInteger(diagIdx) ? diags[diagIdx] : null;
         if (diagObj?.location && this.visualizer && this.lastSimulation) {
           if (this._uiMode === 'mobile') this._setMobileTab('3d');
+          this._pendingVisualizerJump = { type: 'diag', diag: diagObj };
           this._switchTab('visualize');
-          this.visualizer.focusDiagnostic(diagObj);
+          if (this._pendingVisualizerJump?.type === 'diag') {
+            this._pendingVisualizerJump = null;
+            this.visualizer.focusDiagnostic(diagObj);
+          }
           return;
         }
         if (this._uiMode === 'mobile' && ln > 0) {
