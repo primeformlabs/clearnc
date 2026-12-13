@@ -402,6 +402,257 @@ export function toggleClearNCComment(source, selStart, selEnd) {
   };
 }
 
+/**
+ * Pure, deterministic completion-acceptance calculator for non-op autocomplete items
+ * (snippet, block, field, call, choice, symbol, param).
+ * Handles prefix replacement, mid-word tails, duplicate-colon prevention, inline
+ * leading/trailing comma separation, quoted string closing, and post-accept cursor placement.
+ */
+export function computeAutocompleteEdit(source, item, { replaceStart = 0, replaceEnd = 0, scope = null } = {}) {
+  const text = String(source ?? '');
+  let rStart = Math.max(0, Math.min(Number(replaceStart) || 0, text.length));
+  let rEnd = Math.max(rStart, Math.min(Number(replaceEnd) || rStart, text.length));
+
+  const lineStart = text.lastIndexOf('\n', rStart - 1) + 1;
+  const lineEndRaw = text.indexOf('\n', rEnd);
+  const lineEnd = lineEndRaw === -1 ? text.length : lineEndRaw;
+  const beforeWord = text.slice(lineStart, rStart);
+  const indentMatch = beforeWord.match(/^(\s*)/);
+  const indent = indentMatch ? indentMatch[1] : '';
+
+  // 1. Multi-line / structural block snippet
+  if (item.kind === 'snippet' || item.kind === 'block') {
+    const raw = item.insertText ?? item.name;
+    let reindented = raw.includes('\n')
+      ? raw.split('\n').map((ln, idx) => (idx === 0 ? ln : indent + ln)).join('\n')
+      : raw;
+
+    // Leading-word dedup safety net for multi-word snippets (e.g. `apply bo|` -> `apply bolt_circle`)
+    const firstSp = reindented.indexOf(' ');
+    if (firstSp > 0) {
+      const leadWord = reindented.slice(0, firstSp);
+      const leadRe = new RegExp(`(?:^|[\\s;{}])${leadWord.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[ \\t]+$`);
+      if (leadRe.test(beforeWord)) {
+        const idxInBefore = beforeWord.lastIndexOf(leadWord);
+        if (idxInBefore >= 0) rStart = lineStart + idxInBefore;
+      }
+    }
+
+    // Duplicate-colon guard for single-line `key: val` snippets (e.g. `referenced: false`)
+    let colonHandled = false;
+    if (!reindented.includes('\n') && reindented.includes(':')) {
+      const afterText = text.slice(rEnd);
+      const colonAfterM = afterText.match(/^([ \t]*:[ \t]*)/);
+      if (colonAfterM) {
+        const afterColonRest = afterText.slice(colonAfterM[0].length);
+        if (/^[^\s,}\)\n]/.test(afterColonRest)) {
+          reindented = reindented.slice(0, reindented.indexOf(':')).trimEnd();
+          colonHandled = true;
+        } else if (/^[ \t]*:[ \t]*[}\)]/.test(afterText)) {
+          const onlyColon = afterText.match(/^([ \t]*:)/);
+          rEnd += onlyColon[0].length;
+        } else {
+          rEnd += colonAfterM[0].length;
+        }
+      }
+    }
+
+    const newValue = text.slice(0, rStart) + reindented + text.slice(rEnd);
+    let selStart = rStart + reindented.length;
+    let selEnd = selStart;
+    if (!colonHandled) {
+      const emptyBodyIdx = reindented.indexOf(`\n${indent}  \n`);
+      const fieldValM = reindented.match(/[A-Za-z_][A-Za-z0-9_]*:\s*([^,\n}]+)/);
+      const quoteM = reindented.match(/"([^"]+)"/);
+      if (emptyBodyIdx !== -1) {
+        selStart = rStart + emptyBodyIdx + 1 + indent.length + 2;
+        selEnd = selStart;
+      } else if (fieldValM) {
+        const valOff = reindented.indexOf(fieldValM[1], fieldValM.index);
+        selStart = rStart + valOff;
+        selEnd = selStart + fieldValM[1].trimEnd().length;
+      } else if (quoteM && !reindented.includes('\n')) {
+        selStart = rStart + quoteM.index + 1;
+        selEnd = selStart + quoteM[1].length;
+      }
+    }
+
+    return {
+      newValue,
+      selStart,
+      selEnd,
+      replaceStart: rStart,
+      replaceEnd: rEnd,
+      delta: reindented.length - (rEnd - rStart),
+      triggerValues: false,
+      openArgs: false,
+    };
+  }
+
+  // 2. Field key -> inserts `key: defaultVal` (or `key: ` and auto-opens value menu!)
+  if (item.kind === 'field') {
+    let ins = item.insertText ?? `${item.name}: ${item.defaultVal || ''}`;
+    let shouldTriggerValues = Boolean(item.triggerValues);
+    let renamingExistingKey = false;
+
+    // Duplicate-colon guard: prevent `strategy:: ` when `:` already follows
+    const afterText = text.slice(rEnd);
+    const colonAfterM = afterText.match(/^([ \t]*:[ \t]*)/);
+    if (colonAfterM) {
+      const afterColonRest = afterText.slice(colonAfterM[0].length);
+      if (/^[^\s,}\)\n]/.test(afterColonRest)) {
+        // Already has `: <value>` -> only rename the key itself, preserving `: <value>`
+        ins = item.name;
+        shouldTriggerValues = false;
+        renamingExistingKey = true;
+      } else if (/^[ \t]*:[ \t]*[}\)]/.test(afterText)) {
+        // Empty colon immediately before `}` or `)` -> preserve any space before closing brace
+        const onlyColon = afterText.match(/^([ \t]*:)/);
+        rEnd += onlyColon[0].length;
+      } else {
+        rEnd += colonAfterM[0].length;
+      }
+    }
+
+    // Inline missing-comma handling (`{ a: 1 str| }` -> `{ a: 1, strategy: | }`)
+    let leadingPrefix = '';
+    if (scope?.needsLeadingComma) {
+      while (rStart > lineStart && (text[rStart - 1] === ' ' || text[rStart - 1] === '\t')) {
+        rStart--;
+      }
+      leadingPrefix = ', ';
+    }
+
+    // Inline trailing-comma handling (`{ str| boundary: b }` -> `{ strategy: |, boundary: b }`)
+    let trailingSuffix = '';
+    if (!renamingExistingKey) {
+      const remAfterSameLine = text.slice(rEnd, lineEnd);
+      if (/^[ \t]+[A-Za-z_][A-Za-z0-9_]*[ \t]*:/.test(remAfterSameLine)) {
+        trailingSuffix = ',';
+      }
+    }
+
+    const fullIns = leadingPrefix + ins + trailingSuffix;
+    const bodyStart = rStart + leadingPrefix.length;
+    const bodyEnd = bodyStart + ins.length;
+    const newValue = text.slice(0, rStart) + fullIns + text.slice(rEnd);
+
+    let selStart = bodyEnd;
+    let selEnd = bodyEnd;
+    if (!shouldTriggerValues && !renamingExistingKey) {
+      const colonIdx = ins.indexOf(': ');
+      if (colonIdx !== -1 && ins.length > colonIdx + 2) {
+        selStart = bodyStart + colonIdx + 2;
+        selEnd = bodyEnd;
+      }
+    }
+
+    return {
+      newValue,
+      selStart,
+      selEnd,
+      replaceStart: rStart,
+      replaceEnd: rEnd,
+      delta: fullIns.length - (rEnd - rStart),
+      triggerValues: shouldTriggerValues,
+      openArgs: false,
+    };
+  }
+
+  // 3. Constructor / function call -> inserts `call(...)` and selects first value (or opens args!)
+  if (item.kind === 'call') {
+    let ins = item.insertText ?? `${item.name}()`;
+    // If replacing only the function name before existing `(...)`, don't duplicate arguments
+    const replacingCallNameOnly = text[rEnd] === '(' && ins.includes('(');
+    if (replacingCallNameOnly) {
+      ins = item.name;
+    }
+    if (
+      !scope?.inString &&
+      (scope?.mode === 'value' || scope?.mode === 'call_value') &&
+      rStart > 0 &&
+      text[rStart - 1] === ':'
+    ) {
+      ins = ' ' + ins;
+    }
+
+    const newValue = text.slice(0, rStart) + ins + text.slice(rEnd);
+    let selStart = rStart + ins.length;
+    let selEnd = selStart;
+    let openArgs = false;
+    if (!replacingCallNameOnly) {
+      if (ins.endsWith('()')) {
+        selStart = rStart + ins.length - 1;
+        selEnd = selStart;
+        openArgs = true;
+      } else {
+        const firstValM = ins.match(/:\s*([^,)\n]+)/);
+        if (firstValM) {
+          const valOffset = ins.indexOf(firstValM[1], firstValM.index);
+          selStart = rStart + valOffset;
+          selEnd = selStart + firstValM[1].length;
+        }
+      }
+    }
+
+    return {
+      newValue,
+      selStart,
+      selEnd,
+      replaceStart: rStart,
+      replaceEnd: rEnd,
+      delta: ins.length - (rEnd - rStart),
+      triggerValues: false,
+      openArgs,
+    };
+  }
+
+  // 4. Choice / Symbol / Param -> inserts value cleanly (strip/close quotes as needed)
+  let ins = item.insertText ?? item.name;
+  const inStr = Boolean(scope?.inString);
+  if (inStr) {
+    ins = ins.replace(/^"(.*)"$/, '$1');
+    if (!scope?.hasClosingQuoteAfter) {
+      ins = ins + '"';
+    }
+  } else {
+    if (
+      (scope?.mode === 'value' || scope?.mode === 'call_value') &&
+      rStart > 0 &&
+      text[rStart - 1] === ':'
+    ) {
+      ins = ' ' + ins;
+    } else if (
+      (scope?.mode === 'unit' || scope?.mode === 'hardness_unit') &&
+      rStart > 0 &&
+      /[0-9]/.test(text[rStart - 1])
+    ) {
+      const spacedUnits = new Set(['rpm', 'm/min', 'mm/min', 'mm/rev', 'mm/tooth', 'HB', 'HRC', 'HRB', 'HV', 'Shore D']);
+      if (spacedUnits.has(ins)) {
+        ins = ' ' + ins;
+      }
+    }
+  }
+
+  const delta = ins.length - (rEnd - rStart);
+  const newValue = text.slice(0, rStart) + ins + text.slice(rEnd);
+  let nextCaret = rStart + ins.length;
+  if (inStr && scope?.hasClosingQuoteAfter) {
+    nextCaret += 1; // step cleanly past existing closing quote
+  }
+
+  return {
+    newValue,
+    selStart: nextCaret,
+    selEnd: nextCaret,
+    replaceStart: rStart,
+    replaceEnd: rEnd,
+    delta,
+    triggerValues: false,
+    openArgs: false,
+  };
+}
+
 // Preferred tool type matching for smart pre-fill when expanding an operation
 const OP_TOOL_TYPE_PREFS = {
   face: ['od_turn'],
@@ -1479,15 +1730,40 @@ export class ClearNCEditor {
     });
     ta.addEventListener('keyup', (e) => {
       if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(e.key)) {
+        if (this.acVisible && ['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) {
+          this._hideAutocomplete();
+        }
         this._updateCursorMetrics();
         this._checkTabSessionBounds();
         this.render();
       }
     });
 
-    // Autocomplete item click
+    // Keep textarea focus when interacting with popup header/scrollbar
+    this.acPopupEl.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+    });
+
+    // Autocomplete item click (mousedown keeps textarea focus & selection; click fallback supports programmatic/a11y clicks)
+    this._acSuppressClick = false;
     this.acListEl.addEventListener('mousedown', (e) => {
       e.preventDefault(); // keep focus in textarea
+      e.stopPropagation();
+      const itemEl = e.target.closest('.ac-item');
+      if (!itemEl) return;
+      const idx = Number(itemEl.dataset.index);
+      if (idx >= 0 && idx < this.acItems.length) {
+        this._acSuppressClick = true;
+        Promise.resolve().then(() => { this._acSuppressClick = false; });
+        this._acceptAutocomplete(this.acItems[idx]);
+      }
+    });
+    this.acListEl.addEventListener('click', (e) => {
+      if (this._acSuppressClick) {
+        this._acSuppressClick = false;
+        return;
+      }
+      if (!this.acVisible) return;
       const itemEl = e.target.closest('.ac-item');
       if (!itemEl) return;
       const idx = Number(itemEl.dataset.index);
@@ -2033,8 +2309,8 @@ export class ClearNCEditor {
     const sel = this._getCanonicalSelection();
     this._pushUndoSnapshot(
       this.value,
-      sel.start || replaceStart,
-      sel.end || replaceEnd,
+      sel.start ?? replaceStart,
+      sel.end ?? replaceEnd,
       { force: true }
     );
     this._hideAutocomplete();
@@ -2306,16 +2582,22 @@ export class ClearNCEditor {
   /* ===== FULL STRUCTURAL CONTEXT HELP & AUTOCOMPLETE ===== */
 
   _openContextAutocomplete(forceAll = true) {
-    const caret = this._getCanonicalSelection().start;
-    this._updateAutocompleteAtCaret(caret, forceAll, { forceOpsOnly: false });
+    const sel = this._getCanonicalSelection();
+    this._updateAutocompleteAtCaret(sel.start, forceAll, {
+      forceOpsOnly: false,
+      selectionEnd: sel.end,
+    });
   }
 
   _openOperationAutocomplete(forceAll = true) {
-    const caret = this._getCanonicalSelection().start;
-    this._updateAutocompleteAtCaret(caret, forceAll, { forceOpsOnly: true });
+    const sel = this._getCanonicalSelection();
+    this._updateAutocompleteAtCaret(sel.start, forceAll, {
+      forceOpsOnly: true,
+      selectionEnd: sel.end,
+    });
   }
 
-  _updateAutocompleteAtCaret(caret, forceAll = false, { forceOpsOnly = false } = {}) {
+  _updateAutocompleteAtCaret(caret, forceAll = false, { forceOpsOnly = false, selectionEnd = caret } = {}) {
     const res = getCompletionsAtCaret(this.value, caret, this.schema, this.programCtx, {
       forceAll,
       forceOpsOnly,
@@ -2330,9 +2612,20 @@ export class ClearNCEditor {
       return;
     }
 
-    this.acScope = res.scope;
+    let replaceEnd = res.replaceEnd;
+    let scope = res.scope;
+    if (selectionEnd > caret && !this.value.slice(caret, selectionEnd).includes('\n')) {
+      if (selectionEnd > replaceEnd) {
+        replaceEnd = selectionEnd;
+        if (scope?.inString) {
+          scope = { ...scope, hasClosingQuoteAfter: this.value[replaceEnd] === '"' };
+        }
+      }
+    }
+
+    this.acScope = scope;
     this.acReplaceStart = res.replaceStart;
-    this.acReplaceEnd = res.replaceEnd;
+    this.acReplaceEnd = replaceEnd;
     this.acItems = res.items;
     this.acIndex = 0;
     this.acHeaderTitleEl.textContent = res.title || 'Context Help';
@@ -2419,168 +2712,46 @@ export class ClearNCEditor {
     const preAcSel = this._getCanonicalSelection();
     this._pushUndoSnapshot(
       this.value,
-      preAcSel.start || this.acReplaceStart,
-      preAcSel.end || this.acReplaceEnd,
+      preAcSel.start ?? this.acReplaceStart,
+      preAcSel.end ?? this.acReplaceEnd,
       { force: true }
     );
 
-    // 2. Multi-line / structural block snippet
-    if (item.kind === 'snippet' || item.kind === 'block') {
-      const raw = item.insertText ?? item.name;
-      const reindented = raw.includes('\n')
-        ? raw.split('\n').map((ln, idx) => (idx === 0 ? ln : indent + ln)).join('\n')
-        : raw;
-      const newVal =
-        this.value.slice(0, this.acReplaceStart) +
-        reindented +
-        this.value.slice(this.acReplaceEnd);
+    const edit = computeAutocompleteEdit(this.value, item, {
+      replaceStart: this.acReplaceStart,
+      replaceEnd: this.acReplaceEnd,
+      scope: this.acScope,
+    });
 
-      // Smart cursor placement: empty indented body line, first field value, or quoted placeholder name
-      let selStart = this.acReplaceStart + reindented.length;
-      let selEnd = selStart;
-      const emptyBodyIdx = reindented.indexOf(`\n${indent}  \n`);
-      const fieldValM = reindented.match(/[A-Za-z_][A-Za-z0-9_]*:\s*([^,\n}]+)/);
-      const quoteM = reindented.match(/"([^"]+)"/);
-      if (emptyBodyIdx !== -1) {
-        selStart = this.acReplaceStart + emptyBodyIdx + 1 + indent.length + 2;
-        selEnd = selStart;
-      } else if (fieldValM) {
-        const valOff = reindented.indexOf(fieldValM[1], fieldValM.index);
-        selStart = this.acReplaceStart + valOff;
-        selEnd = selStart + fieldValM[1].trimEnd().length;
-      } else if (quoteM && !reindented.includes('\n')) {
-        selStart = this.acReplaceStart + quoteM.index + 1;
-        selEnd = selStart + quoteM[1].length;
-      }
-
-      this.value = newVal;
-      this.lastValue = newVal;
-      this.folding.applyCanonicalEdit(newVal);
-      this.folding.revealOffsetRange(selStart, selEnd);
-      this.textareaEl.focus();
-      this._syncTextareaDisplay(selStart, selEnd, { preserveScroll: true });
-      this.programCtx = extractProgramContext(newVal);
-      this._hideAutocomplete();
-      this._updateCursorMetrics();
-      this.render();
-      this.onChange(this.value, this.programCtx);
-      return;
-    }
-
-    // 3. Field key -> inserts `key: defaultVal` (or `key: ` and auto-opens value menu!)
-    if (item.kind === 'field') {
-      const ins = item.insertText ?? `${item.name}: ${item.defaultVal || ''}`;
-      const newVal =
-        this.value.slice(0, this.acReplaceStart) +
-        ins +
-        this.value.slice(this.acReplaceEnd);
-
-      let selStart = this.acReplaceStart + ins.length;
-      let selEnd = selStart;
-      if (!item.triggerValues) {
-        const colonIdx = ins.indexOf(': ');
-        if (colonIdx !== -1 && ins.length > colonIdx + 2) {
-          selStart = this.acReplaceStart + colonIdx + 2;
-          selEnd = this.acReplaceStart + ins.length;
-        }
-      }
-
-      this.value = newVal;
-      this.lastValue = newVal;
-      this.folding.applyCanonicalEdit(newVal);
-      this.textareaEl.focus();
-      this._syncTextareaDisplay(selStart, selEnd, { preserveScroll: true });
-      this.programCtx = extractProgramContext(newVal);
-      this._hideAutocomplete();
-      this._updateCursorMetrics();
-      this.render();
-      this.onChange(this.value, this.programCtx);
-
-      if (item.triggerValues) {
-        this._openContextAutocomplete(true);
-      }
-      return;
-    }
-
-    // 4. Constructor / function call -> inserts `call(...)` and selects first value (or opens args!)
-    if (item.kind === 'call') {
-      const ins = item.insertText ?? `${item.name}()`;
-      const newVal =
-        this.value.slice(0, this.acReplaceStart) +
-        ins +
-        this.value.slice(this.acReplaceEnd);
-
-      let selStart = this.acReplaceStart + ins.length;
-      let selEnd = selStart;
-      let openArgs = false;
-      if (ins.endsWith('()')) {
-        selStart = this.acReplaceStart + ins.length - 1;
-        selEnd = selStart;
-        openArgs = true;
-      } else {
-        // Select first argument value so user can immediately edit or press Ctrl+Space
-        const firstValM = ins.match(/:\s*([^,)\n]+)/);
-        if (firstValM) {
-          const valOffset = ins.indexOf(firstValM[1], firstValM.index);
-          selStart = this.acReplaceStart + valOffset;
-          selEnd = selStart + firstValM[1].length;
-        }
-      }
-
-      this.value = newVal;
-      this.lastValue = newVal;
-      this.folding.applyCanonicalEdit(newVal);
-      this.textareaEl.focus();
-      this._syncTextareaDisplay(selStart, selEnd, { preserveScroll: true });
-      this.programCtx = extractProgramContext(newVal);
-      this._hideAutocomplete();
-      this._updateCursorMetrics();
-      this.render();
-      this.onChange(this.value, this.programCtx);
-
-      if (openArgs) {
-        this._openContextAutocomplete(true);
-      }
-      return;
-    }
-
-    // 5. Choice / Symbol / Param -> inserts value cleanly (strip outer quotes if already inside "...")
-    let ins = item.insertText ?? item.name;
-    const inStr = Boolean(this.acScope?.inString);
-    if (inStr) {
-      ins = ins.replace(/^"(.*)"$/, '$1');
-    }
-    const delta = ins.length - (this.acReplaceEnd - this.acReplaceStart);
-    const newVal =
-      this.value.slice(0, this.acReplaceStart) +
-      ins +
-      this.value.slice(this.acReplaceEnd);
-    let nextCaret = this.acReplaceStart + ins.length;
-    if (inStr && this.acScope?.hasClosingQuoteAfter) {
-      nextCaret += 1; // step cleanly past closing quote
-    }
-
-    // Preserve active tabSession offsets when picking a value from Ctrl+Space!
+    // Preserve active tabSession offsets when picking a value or call from Ctrl+Space!
     if (this.tabSession) {
       const curStop = this.tabSession.stops[this.tabSession.activeIdx];
-      if (curStop && this.acReplaceStart >= curStop.start && this.acReplaceEnd <= curStop.end + 1) {
-        curStop.end += delta;
+      if (
+        curStop &&
+        item.kind !== 'snippet' &&
+        item.kind !== 'block' &&
+        item.kind !== 'field' &&
+        edit.replaceStart >= curStop.start &&
+        edit.replaceEnd <= curStop.end + 1
+      ) {
+        curStop.end += edit.delta;
         for (let j = this.tabSession.activeIdx + 1; j < this.tabSession.stops.length; j++) {
-          this.tabSession.stops[j].start += delta;
-          this.tabSession.stops[j].end += delta;
+          this.tabSession.stops[j].start += edit.delta;
+          this.tabSession.stops[j].end += edit.delta;
         }
-        this.tabSession.blockEnd += delta;
+        this.tabSession.blockEnd += edit.delta;
       } else {
         this._exitTabSession(false);
       }
     }
 
-    this.value = newVal;
-    this.lastValue = newVal;
-    this.folding.applyCanonicalEdit(newVal);
+    this.value = edit.newValue;
+    this.lastValue = edit.newValue;
+    this.folding.applyCanonicalEdit(edit.newValue);
+    this.folding.revealOffsetRange(edit.selStart, edit.selEnd);
     this.textareaEl.focus();
-    this._syncTextareaDisplay(nextCaret, nextCaret, { preserveScroll: true });
-    this.programCtx = extractProgramContext(newVal);
+    this._syncTextareaDisplay(edit.selStart, edit.selEnd, { preserveScroll: true });
+    this.programCtx = extractProgramContext(edit.newValue);
     this._hideAutocomplete();
     this._updateCursorMetrics();
     if (this.tabSession) {
@@ -2588,7 +2759,14 @@ export class ClearNCEditor {
       this._positionHintBar();
     }
     this.render();
+    if (this.findVisible) {
+      this._updateFindMatches({ scroll: false, select: false });
+    }
     this.onChange(this.value, this.programCtx);
+
+    if (edit.triggerValues || edit.openArgs) {
+      this._openContextAutocomplete(true);
+    }
   }
 
   _unindentCurrentLine() {
