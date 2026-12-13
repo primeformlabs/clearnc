@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.24.6" />
+  <link rel="stylesheet" href="./landing.css?v=0.24.7" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.24.6</span>
+        <span class="brand-tag">v0.24.7</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.24.6
+            Release Notes &middot; ClearNC v0.24.7
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -83,7 +83,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 53 of 53 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 54 of 54 releases</span>
         </div>
       </div>
     </section>
@@ -125,8 +125,40 @@
           </article>
           -->
 
-          <!-- ===== v0.24.6 (LATEST): Side-Flip Datum Double-Subtraction Fix & 10x Faster Studio/Cloud Release Deploys ===== -->
-          <article id="v0.24.6" class="release-entry latest" data-categories="gcode sim language">
+          <!-- ===== v0.24.7 (LATEST): Unified 3D IPW Carryover, Closed Solid-Contact Vise Jaws, Corner-Datum Profile Alignment, CNC-SIM06 & Step Skip ===== -->
+          <article id="v0.24.7" class="release-entry latest" data-categories="gcode sim language">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.24.7" target="_blank" rel="noopener noreferrer">v0.24.7</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 13, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-sim">3D IPW &amp; Workholding</span>
+                <span class="release-tag tag-gcode">Safety &amp; Datums</span>
+                <span class="release-tag tag-language">Resume &amp; Workflow</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Multi-Setup Volumetric IPW, Solid-Contact Vise Jaws &amp; Corner-Datum Alignment</span>
+                  <h2>Unified 3D IPW Carryover, Closed Solid-Contact Vise Jaws, Corner-Datum Profile Alignment, CNC-SIM06 &amp; Step Skip</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge added">Added</span><span><strong>Unified 3D Volumetric IPW Air-Cut Trimming Across 90&deg; Side-Rotated Setups (PR #66):</strong> Propagates the exact 3D volumetric in-process workpiece across 90&deg; side flips and multi-setup rotations so subsequent face mills, pockets, and contours skip already-cleared air automatically.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Vise-Jaw Solid Grip-Contact Safety Audit &amp; Closed Solid-Contact Jaws (PR #63):</strong> Introduces <code>CNC-SIM06</code> to verify real machined-stock contact across flat vise jaws on both volumetric and 2.5D simulation paths, closes hard vise jaws and parallels onto actual carried-over solid contact planes in the 3D visualizer, and extends <code>CNC-SIM02</code> jaw-collision guards to pockets, rest pockets, slots, and inside profiles machined below jaw height.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>State-Preserving Step Skip &amp; Job Resume (<code>already_done</code> / <code>skip</code>, PR #65):</strong> Lets machinists mark already-completed steps to suppress redundant NC output while preserving full stock-removal, IPW, and datum carryover state for remaining operations in the program.</span></li>
+                <li><span class="change-badge fixed">Fixed</span><span><strong>6-Face Machined Stock Carryover Across Side Flips &amp; Polygon Billets (PRs #62, #64):</strong> Carries over all six machined face bounds accurately across 90&deg; side rotations, multi-stage <code>face_mill</code> sequences, and custom polygon billets without resetting stock dimensions.</span></li>
+                <li><span class="change-badge fixed">Fixed</span><span><strong>Corner-Datum 2D Profile, Gouge &amp; Diagnostic Overlay Alignment:</strong> Aligns 2D profile overlays, G-code gouge replay markers, validator collision coordinates, polygon stock masks, and referencing midpoints cleanly with corner-origin work datums in both simulation and Studio 3D/2D views.</span></li>
+                <li><span class="change-badge verified">Verified</span><span>Full verification across Rust unit tests, multi-setup IPW/carryover/vise-jaw/corner-datum/safety regression suites, 30/30 Node &amp; Cloudflare Team backend tests, and <code>v0.24.7</code> WASM Studio checks (55/55 machines, 19/19 examples, 30/30 JS files, 17/17 Team Client, 9/9 Mobile/PWA).</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html">Open ClearNC Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.24.6: Side-Flip Datum Double-Subtraction Fix & 10x Faster Studio/Cloud Release Deploys ===== -->
+          <article id="v0.24.6" class="release-entry" data-categories="gcode sim language">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.24.6" target="_blank" rel="noopener noreferrer">v0.24.6</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 12, 2026</span>
@@ -139,7 +171,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; Multi-Setup Datum Accuracy &amp; Instant Zero-Stale-Cache Deploys</span>
+                  <span class="release-kicker">Multi-Setup Datum Accuracy &amp; Instant Zero-Stale-Cache Deploys</span>
                   <h2>Fix Side-Flip Datum Double-Subtraction &amp; 10&times; Faster Studio / Cloud Release Deploys</h2>
                 </div>
               </div>
@@ -2299,7 +2331,7 @@
           <span class="brand">
             <span>ClearNC</span>
           </span>
-          <span>v0.24.6 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
+          <span>v0.24.7 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
         </div>
 
         <div class="footer-links">
@@ -2314,6 +2346,6 @@
     </div>
   </footer>
 
-  <script src="./landing.js?v=0.24.6"></script>
+  <script src="./landing.js?v=0.24.7"></script>
 </body>
 </html>
