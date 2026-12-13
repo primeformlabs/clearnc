@@ -24,6 +24,9 @@ path = "src/main.rs"
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+i_overlay = { version = "9.3", default-features = false }
+i_triangle = { version = "0.52", default-features = false }
+robust = "1.2"
 
 [profile.release]
 opt-level = "s"
