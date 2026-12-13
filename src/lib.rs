@@ -64,7 +64,11 @@ use std::collections::{BTreeMap, HashMap};
 use serde::{Deserialize, Serialize};
 
 pub use ast::ProgramAst;
-pub use auto_params::{AutoDerivedField, AutoDerivedOp};
+pub use auto_params::{
+    audit_program_defaults, audit_program_defaults_with_context, AutoAppliedParam,
+    AutoDefaultsAudit, AutoDerivedField, AutoDerivedOp, ExplicitParamDiff, OpDefaultsAudit,
+    StepDefaultsSuggestion,
+};
 pub use builder::{
     expr, transform, OpBuilder, ProfileBuilder, ProgramBuilder, RawMove, SetupBuilder, StepBuilder,
     ToolBuilder,
@@ -152,6 +156,8 @@ pub struct CompileResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub auto_derived_ops: Vec<AutoDerivedOp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_defaults_audit: Option<AutoDefaultsAudit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setup_card: Option<PreFlightSetupCard>,
 }
 
@@ -164,20 +170,32 @@ pub fn validate_ast_for_controller(
     ast: &ProgramAst,
     controller: Option<&str>,
 ) -> (ValidationReport, ExpandedProgram) {
-    let (report, expanded, _) = validate_ast_for_controller_with_auto(ast, controller);
+    let (report, expanded, _, _) = validate_ast_for_controller_with_auto(ast, controller);
     (report, expanded)
 }
 
 fn validate_ast_for_controller_with_auto(
     ast: &ProgramAst,
     controller: Option<&str>,
-) -> (ValidationReport, ExpandedProgram, Vec<AutoDerivedOp>) {
+) -> (
+    ValidationReport,
+    ExpandedProgram,
+    Vec<AutoDerivedOp>,
+    Option<AutoDefaultsAudit>,
+) {
     let mut report = ValidationReport::default();
     let mut expanded = expander::expand_program(ast, &mut report);
     let machine = controller.and_then(machines::resolve_machine);
+    let pre_auto = expanded.clone();
     let auto_ops = auto_params::apply_auto_params(&mut expanded, machine.as_ref());
+    let defaults_audit = auto_params::audit_program_defaults_with_context(
+        &pre_auto,
+        Some(ast),
+        machine.as_ref(),
+        Some(&auto_ops),
+    );
     validator::validate_program_for_machine(&expanded, machine.as_ref(), &mut report);
-    (report, expanded, auto_ops)
+    (report, expanded, auto_ops, Some(defaults_audit))
 }
 
 pub fn validate_source(source: &str) -> (ValidationReport, Option<ExpandedProgram>) {
@@ -188,27 +206,39 @@ pub fn validate_source_for_controller(
     source: &str,
     controller: Option<&str>,
 ) -> (ValidationReport, Option<ExpandedProgram>) {
-    let (report, expanded, _) = validate_source_for_controller_with_auto(source, controller);
+    let (report, expanded, _, _) = validate_source_for_controller_with_auto(source, controller);
     (report, expanded)
 }
 
 fn validate_source_for_controller_with_auto(
     source: &str,
     controller: Option<&str>,
-) -> (ValidationReport, Option<ExpandedProgram>, Vec<AutoDerivedOp>) {
+) -> (
+    ValidationReport,
+    Option<ExpandedProgram>,
+    Vec<AutoDerivedOp>,
+    Option<AutoDefaultsAudit>,
+) {
     let mut report = ValidationReport::default();
     let ast = match parse(source) {
         Ok(a) => a,
         Err(e) => {
             report.add_error("CNC-SYN", "syntax_error", e.message, Some(e.span), None, None, None);
-            return (report, None, Vec::new());
+            return (report, None, Vec::new(), None);
         }
     };
     let mut expanded = expander::expand_program(&ast, &mut report);
     let machine = controller.and_then(machines::resolve_machine);
+    let pre_auto = expanded.clone();
     let auto_ops = auto_params::apply_auto_params(&mut expanded, machine.as_ref());
+    let defaults_audit = auto_params::audit_program_defaults_with_context(
+        &pre_auto,
+        Some(&ast),
+        machine.as_ref(),
+        Some(&auto_ops),
+    );
     validator::validate_program_for_machine(&expanded, machine.as_ref(), &mut report);
-    (report, Some(expanded), auto_ops)
+    (report, Some(expanded), auto_ops, Some(defaults_audit))
 }
 
 pub fn simulate_ast(
@@ -404,9 +434,9 @@ pub fn compile_program_with_all_options(
 /// Compile a [`ProgramAst`] directly in memory with full v2 [`CompileOptions`]
 /// (decoupled T/H/D `ToolingMap`, `G52` shifts, `G76` threading, soft-jaw sub-programs, etc.).
 pub fn compile_ast(ast: &ProgramAst, options: &CompileOptions) -> CompileResult {
-    let (report, expanded, auto_ops) =
+    let (report, expanded, auto_ops, auto_defaults_audit) =
         validate_ast_for_controller_with_auto(ast, options.controller.as_deref());
-    compile_expanded(expanded, report, auto_ops, options, None, None)
+    compile_expanded(expanded, report, auto_ops, auto_defaults_audit, options, None, None)
 }
 
 /// Compile ClearNC source text with full v2 [`CompileOptions`].
@@ -421,7 +451,7 @@ pub fn compile_program_with_config_and_pickup(
     has_probe: Option<bool>,
     pickup_mode: Option<&str>,
 ) -> CompileResult {
-    let (report, expanded_opt, auto_ops) =
+    let (report, expanded_opt, auto_ops, auto_defaults_audit) =
         validate_source_for_controller_with_auto(source, options.controller.as_deref());
     let Some(expanded) = expanded_opt else {
         return CompileResult {
@@ -440,10 +470,11 @@ pub fn compile_program_with_config_and_pickup(
             gcode_verification: None,
             process_health: None,
             auto_derived_ops: Vec::new(),
+            auto_defaults_audit: None,
             setup_card: None,
         };
     };
-    compile_expanded(expanded, report, auto_ops, options, has_probe, pickup_mode)
+    compile_expanded(expanded, report, auto_ops, auto_defaults_audit, options, has_probe, pickup_mode)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -521,6 +552,7 @@ fn compile_expanded(
     expanded: ExpandedProgram,
     mut report: ValidationReport,
     auto_derived_ops: Vec<AutoDerivedOp>,
+    auto_defaults_audit: Option<AutoDefaultsAudit>,
     options: &CompileOptions,
     has_probe: Option<bool>,
     pickup_mode: Option<&str>,
@@ -593,6 +625,7 @@ fn compile_expanded(
                     gcode_verification: None,
                     process_health: health,
                     auto_derived_ops,
+                    auto_defaults_audit,
                     setup_card: card,
                 };
             }
@@ -679,6 +712,7 @@ fn compile_expanded(
                         gcode_verification: Some(gc_verify),
                         process_health: health,
                         auto_derived_ops,
+                        auto_defaults_audit,
                         setup_card: card,
                     }
                 }
@@ -708,6 +742,7 @@ fn compile_expanded(
                         gcode_verification: None,
                         process_health: health,
                         auto_derived_ops,
+                        auto_defaults_audit,
                         setup_card: card,
                     }
                 }
@@ -776,6 +811,7 @@ fn compile_expanded(
                     gcode_verification: None,
                     process_health: health,
                     auto_derived_ops,
+                    auto_defaults_audit,
                     setup_card: card,
                 };
             }
@@ -850,6 +886,7 @@ fn compile_expanded(
                         gcode_verification: Some(gc_verify),
                         process_health: health,
                         auto_derived_ops,
+                        auto_defaults_audit,
                         setup_card: card,
                     }
                 }
@@ -879,6 +916,7 @@ fn compile_expanded(
                         gcode_verification: None,
                         process_health: health,
                         auto_derived_ops,
+                        auto_defaults_audit,
                         setup_card: card,
                     }
                 }
@@ -939,6 +977,7 @@ fn compile_expanded(
                     gcode_verification: None,
                     process_health: health,
                     auto_derived_ops,
+                    auto_defaults_audit,
                     setup_card: card,
                 };
             }
@@ -1012,6 +1051,7 @@ fn compile_expanded(
                         gcode_verification: Some(gc_verify),
                         process_health: health,
                         auto_derived_ops,
+                        auto_defaults_audit,
                         setup_card: card,
                     }
                 }
@@ -1041,6 +1081,7 @@ fn compile_expanded(
                         gcode_verification: None,
                         process_health: health,
                         auto_derived_ops,
+                        auto_defaults_audit,
                         setup_card: card,
                     }
                 }
@@ -1100,6 +1141,7 @@ fn compile_expanded(
                     gcode_verification: None,
                     process_health: health,
                     auto_derived_ops,
+                    auto_defaults_audit,
                     setup_card: card,
                 };
             }
@@ -1173,6 +1215,7 @@ fn compile_expanded(
                         gcode_verification: Some(gc_verify),
                         process_health: health,
                         auto_derived_ops,
+                        auto_defaults_audit,
                         setup_card: card,
                     }
                 }
@@ -1202,6 +1245,7 @@ fn compile_expanded(
                         gcode_verification: None,
                         process_health: health,
                         auto_derived_ops,
+                        auto_defaults_audit,
                         setup_card: card,
                     }
                 }
@@ -1227,6 +1271,7 @@ fn compile_expanded(
                 gcode_verification: None,
                 process_health: None,
                 auto_derived_ops,
+                auto_defaults_audit,
                 setup_card: None,
             }
         }

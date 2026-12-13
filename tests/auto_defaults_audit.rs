@@ -1,0 +1,498 @@
+//! Integration & unit tests for Auto-Defaults Transparency & Diff (`AutoDefaultsAudit`).
+
+use clearnc::auto_params::{audit_program_defaults, AutoDefaultsAudit};
+use clearnc::expander;
+use clearnc::parser::parse;
+use clearnc::wasm::compile_json as wasm_compile_json;
+use clearnc::{compile_program_full, ValidationReport};
+use serde_json::json;
+
+/// Helper: compile a program and extract `AutoDefaultsAudit`.
+fn compile_and_audit(src: &str, controller: Option<&str>) -> (clearnc::CompileResult, AutoDefaultsAudit) {
+    let res = compile_program_full(src, controller, None, None, Some(false), Some("fast"));
+    assert!(
+        res.ok,
+        "Program failed compilation:\n{}",
+        res.validation.format_human()
+    );
+    let audit = res
+        .auto_defaults_audit
+        .clone()
+        .expect("CompileResult::auto_defaults_audit must be populated");
+    (res, audit)
+}
+
+#[test]
+fn sus304_four_slot_step_flags_same_conservative_aggressive_custom_and_step_suggestions() {
+    // First compile an intent-only reference of one slot so we know the exact physics auto values
+    // and can verify 100% consistency between auto_params and AutoDefaultsAudit!
+    let intent_ref_src = r#"clearnc v1
+program "SUS304_Slot_Ref" {
+  flavor:   mill_3axis
+  units:    metric
+  material: "SUS304" (170 HB)
+}
+stock { form: block, size: (160mm, 100mm, 20mm) }
+tools {
+  tool em_8 { pocket: 1, type: flat_end_mill, dia: 8mm, flutes: 3, flute_len: 20mm, reach: 24mm, center_cutting: true, max_step_over: 25%, material: coated_carbide }
+}
+contour slot_1 { rect center: (-45mm, 0mm), size: (24mm, 40mm), corner_rad: 6mm }
+setup "Op 1" (axis: +Z) {
+  workholding { type: vise, grip_z: 8mm, jaw_top_z: -12mm }
+  datum { work_offset: "G54", x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+  safety { retract_z: 30mm, clearance_z: 3mm, cut_direction: climb }
+  step "Slots" {
+    pocket         { tool: em_8, boundary: slot_1, z_bottom: -8mm, leave_wall: 0.25mm }
+    profile_inside { tool: em_8, contour: slot_1, z_bottom: -8mm }
+  }
+}
+"#;
+    let (ref_res, ref_audit) = compile_and_audit(intent_ref_src, Some("mitsubishi_m80"));
+    assert_eq!(ref_audit.total_ops, 2);
+    assert_eq!(ref_audit.redundant_count, 0);
+    assert!(ref_audit.auto_applied_count >= 8);
+
+    let ref_pocket = ref_res
+        .auto_derived_ops
+        .iter()
+        .find(|o| o.op_kind == "pocket")
+        .expect("ref pocket auto_derived");
+    let ref_profile = ref_res
+        .auto_derived_ops
+        .iter()
+        .find(|o| o.op_kind == "profile_inside")
+        .expect("ref profile_inside auto_derived");
+
+    let field_val = |op: &clearnc::AutoDerivedOp, name: &str| -> String {
+        op.fields
+            .iter()
+            .find(|f| f.field == name)
+            .unwrap_or_else(|| panic!("missing auto field '{name}' on {}: {:?}", op.op_kind, op.fields))
+            .value
+            .clone()
+    };
+
+    let auto_pocket_speed = field_val(ref_pocket, "speed");
+    let auto_pocket_feed = field_val(ref_pocket, "feed");
+    let auto_pocket_ap = field_val(ref_pocket, "step_down");
+    let auto_pocket_ae = field_val(ref_pocket, "step_over");
+    let auto_pocket_entry = field_val(ref_pocket, "entry");
+
+    let auto_prof_speed = field_val(ref_profile, "speed");
+    let auto_prof_feed = field_val(ref_profile, "feed");
+    let auto_prof_ap = field_val(ref_profile, "step_down");
+
+    // Compute a conservative step_down (-40%) and an aggressive speed (+20%) relative to exact auto values
+    let auto_ap_num: f64 = auto_pocket_ap
+        .trim_end_matches("mm")
+        .trim()
+        .parse()
+        .expect("numeric auto step_down");
+    let conservative_ap = ((auto_ap_num * 0.60) * 100.0).round() / 100.0;
+
+    let auto_speed_num: f64 = auto_pocket_speed
+        .trim_end_matches("rpm")
+        .trim()
+        .parse()
+        .expect("numeric auto speed");
+    let aggressive_speed = ((auto_speed_num * 1.20) / 10.0).round() * 10.0;
+
+    // Rajesh's 4-slot SUS304 step example repeating pocket + profile_inside 4x with mixed params:
+    // - pocket: speed (aggressive +20%), feed (same), step_down (conservative -40%),
+    //   step_over (same = 25%), entry (same = auto helix), leave_wall (custom = 0.25mm),
+    //   leave_floor (same = 0mm), comp_mode (custom = wear vs default cam), coolant (same = flood)
+    // - profile_inside: speed (same), feed (same), step_down (same = 8mm full-flute skim),
+    //   lead_in (custom = arc(rad: 0.45mm)), comp_mode (custom = wear), cut_direction (same = climb)
+    let four_slot_src = format!(
+        r#"clearnc v1
+program "SUS304_Four_Slots" {{
+  flavor:   mill_3axis
+  units:    metric
+  material: "SUS304" (170 HB)
+}}
+stock {{ form: block, size: (160mm, 100mm, 20mm) }}
+tools {{
+  tool em_8 {{ pocket: 1, type: flat_end_mill, dia: 8mm, flutes: 3, flute_len: 20mm, reach: 24mm, center_cutting: true, max_step_over: 25%, material: coated_carbide }}
+}}
+contour slot_1 {{ rect center: (-54mm, 0mm), size: (24mm, 40mm), corner_rad: 6mm }}
+contour slot_2 {{ rect center: (-18mm, 0mm), size: (24mm, 40mm), corner_rad: 6mm }}
+contour slot_3 {{ rect center: ( 18mm, 0mm), size: (24mm, 40mm), corner_rad: 6mm }}
+contour slot_4 {{ rect center: ( 54mm, 0mm), size: (24mm, 40mm), corner_rad: 6mm }}
+
+setup "Op 1 - 4 Slots" (axis: +Z) {{
+  workholding {{ type: vise, grip_z: 8mm, jaw_top_z: -12mm }}
+  datum {{ work_offset: "G54", x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }}
+  safety {{ retract_z: 30mm, clearance_z: 3mm, cut_direction: climb }}
+
+  step "Rough & finish 4 slots" {{
+    pocket         {{ tool: em_8, boundary: slot_1, z_bottom: -8mm, speed: {aggressive_speed:.0} rpm, feed: {auto_pocket_feed}, step_down: {conservative_ap}mm, step_over: {auto_pocket_ae}, entry: {auto_pocket_entry}, leave_wall: 0.25mm, leave_floor: 0mm, comp_mode: wear, coolant: flood }}
+    profile_inside {{ tool: em_8, contour: slot_1, z_bottom: -8mm, speed: {auto_prof_speed}, feed: {auto_prof_feed}, step_down: {auto_prof_ap}, lead_in: arc(rad: 0.45mm), comp_mode: wear, coolant: flood }}
+    pocket         {{ tool: em_8, boundary: slot_2, z_bottom: -8mm, speed: {aggressive_speed:.0} rpm, feed: {auto_pocket_feed}, step_down: {conservative_ap}mm, step_over: {auto_pocket_ae}, entry: {auto_pocket_entry}, leave_wall: 0.25mm, leave_floor: 0mm, comp_mode: wear, coolant: flood }}
+    profile_inside {{ tool: em_8, contour: slot_2, z_bottom: -8mm, speed: {auto_prof_speed}, feed: {auto_prof_feed}, step_down: {auto_prof_ap}, lead_in: arc(rad: 0.45mm), comp_mode: wear, coolant: flood }}
+    pocket         {{ tool: em_8, boundary: slot_3, z_bottom: -8mm, speed: {aggressive_speed:.0} rpm, feed: {auto_pocket_feed}, step_down: {conservative_ap}mm, step_over: {auto_pocket_ae}, entry: {auto_pocket_entry}, leave_wall: 0.25mm, leave_floor: 0mm, comp_mode: wear, coolant: flood }}
+    profile_inside {{ tool: em_8, contour: slot_3, z_bottom: -8mm, speed: {auto_prof_speed}, feed: {auto_prof_feed}, step_down: {auto_prof_ap}, lead_in: arc(rad: 0.45mm), comp_mode: wear, coolant: flood }}
+    pocket         {{ tool: em_8, boundary: slot_4, z_bottom: -8mm, speed: {aggressive_speed:.0} rpm, feed: {auto_pocket_feed}, step_down: {conservative_ap}mm, step_over: {auto_pocket_ae}, entry: {auto_pocket_entry}, leave_wall: 0.25mm, leave_floor: 0mm, comp_mode: wear, coolant: flood }}
+    profile_inside {{ tool: em_8, contour: slot_4, z_bottom: -8mm, speed: {auto_prof_speed}, feed: {auto_prof_feed}, step_down: {auto_prof_ap}, lead_in: arc(rad: 0.45mm), comp_mode: wear, coolant: flood }}
+  }}
+}}
+"#
+    );
+
+    let (_res, audit) = compile_and_audit(&four_slot_src, Some("mitsubishi_m80"));
+    assert_eq!(audit.total_ops, 8, "Expected 8 audited ops (4 pocket + 4 profile_inside)");
+    // Each of the 4 `profile_inside` ops omitted `z_top` and transparently auto-inherited it from the prior pocket.
+    assert_eq!(audit.auto_applied_count, 4, "Expected 4 auto-inherited z_top entries on profile_inside");
+
+    // Inspect first pocket op diffs in detail
+    let p1 = audit
+        .ops
+        .iter()
+        .find(|o| o.op_kind == "pocket")
+        .expect("pocket audit");
+    assert_eq!(p1.tool_name, "em_8");
+    assert!(p1.source_line > 0);
+    assert!(p1.auto_applied.is_empty());
+
+    fn diff_of<'a>(op: &'a clearnc::OpDefaultsAudit, key: &str) -> &'a clearnc::ExplicitParamDiff {
+        op.explicit_diffs
+            .iter()
+            .find(|d| d.key == key)
+            .unwrap_or_else(|| panic!("missing diff for '{key}' on {}: {:?}", op.op_kind, op.explicit_diffs))
+    }
+
+    // Aggressive speed (+20%)
+    let d_speed = diff_of(p1, "speed");
+    assert_eq!(d_speed.verdict, "aggressive");
+    assert_eq!(d_speed.auto_value, auto_pocket_speed);
+    assert_eq!(d_speed.source_origin, "op");
+    assert!(
+        d_speed.delta_pct.is_some_and(|p| (p - 20.0).abs() < 2.0),
+        "Expected ~+20% speed delta, got {:?}",
+        d_speed.delta_pct
+    );
+    assert!(d_speed.reason.contains("SUS304 170 HB"), "reason: {}", d_speed.reason);
+    assert!(d_speed.reason.contains("Ø8 3F carbide"), "reason: {}", d_speed.reason);
+
+    // Conservative step_down (-40%)
+    let d_ap = diff_of(p1, "step_down");
+    assert_eq!(d_ap.verdict, "conservative");
+    assert_eq!(d_ap.auto_value, auto_pocket_ap);
+    assert!(
+        d_ap.delta_pct.is_some_and(|p| p < -35.0 && p > -45.0),
+        "Expected ~-40% step_down delta, got {:?}",
+        d_ap.delta_pct
+    );
+    assert!(d_ap.reason.contains("25% ae"), "reason should include ae context: {}", d_ap.reason);
+
+    // Same (redundant) params on pocket: feed, step_over, entry, leave_floor, coolant
+    for redundant_key in ["feed", "step_over", "entry", "leave_floor", "coolant"] {
+        let d = diff_of(p1, redundant_key);
+        assert_eq!(
+            d.verdict, "same",
+            "Expected '{redundant_key}' on pocket to be 'same', got {d:?}"
+        );
+        assert_eq!(d.source_origin, "op");
+    }
+
+    // Custom overrides on pocket: leave_wall (0.25mm vs 0mm default), comp_mode (wear vs cam default)
+    let d_lw = diff_of(p1, "leave_wall");
+    assert_eq!(d_lw.verdict, "custom");
+    assert_eq!(d_lw.auto_value, "0mm");
+    let d_cm = diff_of(p1, "comp_mode");
+    assert_eq!(d_cm.verdict, "custom");
+    assert_eq!(d_cm.user_value, "wear");
+    assert_eq!(d_cm.auto_value, "cam");
+
+    // Inspect first profile_inside op diffs
+    let f1 = audit
+        .ops
+        .iter()
+        .find(|o| o.op_kind == "profile_inside")
+        .expect("profile_inside audit");
+    for redundant_key in ["speed", "feed", "step_down", "coolant"] {
+        let d = diff_of(f1, redundant_key);
+        assert_eq!(
+            d.verdict, "same",
+            "Expected '{redundant_key}' on profile_inside to be 'same', got {d:?}"
+        );
+    }
+    let d_lead = diff_of(f1, "lead_in");
+    assert_eq!(d_lead.verdict, "custom", "Custom lead_in arc(rad: 0.45mm) should differ from auto");
+    assert_eq!(d_lead.user_value, "arc(rad: 0.45mm)");
+    assert!(d_lead.auto_value.starts_with("arc(rad: "));
+
+    // Verify aggregate summary counts across all 8 ops:
+    // Per pocket (x4): 5 same, 1 conservative, 1 aggressive, 2 custom
+    // Per profile_inside (x4): 4 same, 0 conservative, 0 aggressive, 2 custom
+    assert_eq!(audit.redundant_count, 4 * 5 + 4 * 4);
+    assert_eq!(audit.conservative_count, 4);
+    assert_eq!(audit.aggressive_count, 4);
+    assert_eq!(audit.custom_count, 4 * 2 + 4 * 2);
+
+    // Verify step_suggestions catches BOTH the 4x repeated pocket ops and 4x repeated profile_inside ops!
+    assert_eq!(
+        audit.step_suggestions.len(),
+        2,
+        "Expected 2 step suggestions (pocket + profile_inside), got: {:?}",
+        audit.step_suggestions
+    );
+    let pocket_sugg = audit
+        .step_suggestions
+        .iter()
+        .find(|s| s.op_kind == "pocket")
+        .expect("pocket step_suggestion");
+    assert_eq!(pocket_sugg.repeat_count, 4);
+    assert_eq!(pocket_sugg.source_lines.len(), 4);
+    for k in ["step_down", "step_over", "entry", "leave_wall", "comp_mode"] {
+        assert!(
+            pocket_sugg.keys.iter().any(|x| x == k),
+            "Expected '{k}' in pocket step_suggestion keys: {:?}",
+            pocket_sugg.keys
+        );
+    }
+    assert!(
+        pocket_sugg.message.contains("4 pocket ops repeat"),
+        "Unexpected suggestion message: {}",
+        pocket_sugg.message
+    );
+    assert!(
+        pocket_sugg.message.contains("step defaults") && pocket_sugg.message.contains("Auto defaults"),
+        "Suggestion should mention step defaults and Auto defaults: {}",
+        pocket_sugg.message
+    );
+
+    let prof_sugg = audit
+        .step_suggestions
+        .iter()
+        .find(|s| s.op_kind == "profile_inside")
+        .expect("profile_inside step_suggestion");
+    assert_eq!(prof_sugg.repeat_count, 4);
+    assert_eq!(prof_sugg.source_lines.len(), 4);
+    assert!(prof_sugg.keys.iter().any(|x| x == "lead_in"));
+}
+
+#[test]
+fn intent_only_program_populates_auto_applied_has_zero_redundant_and_serializes_in_wasm() {
+    let src = r#"clearnc v1
+program "Intent_Only_Audit" {
+  flavor:   mill_3axis
+  units:    metric
+  material: "6061-T6" (95 HB)
+}
+stock { form: block, size: (120mm, 80mm, 20mm) }
+tools {
+  tool face_50 { pocket: 1, type: face_mill,     dia: 50mm, flutes: 5, reach: 40mm, max_step_over: 75% }
+  tool em_10   { pocket: 2, type: flat_end_mill, dia: 10mm, flutes: 3, flute_len: 25mm, reach: 30mm, center_cutting: true }
+  tool dr_6    { pocket: 3, type: twist_drill,   dia: 6mm,  max_depth: 25mm }
+}
+contour pocket_c { rect center: (0mm, 0mm), size: (50mm, 34mm), corner_rad: 6mm }
+
+setup "Op 1" (axis: +Z) {
+  workholding { type: vise, grip_z: 8mm, jaw_top_z: -12mm }
+  datum { work_offset: "G54", x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+  safety { retract_z: 30mm, clearance_z: 3mm, cut_direction: climb }
+
+  step "Face, pocket & drill" {
+    face_mill { tool: face_50, to_z: -0.5mm }
+    pocket    { tool: em_10, boundary: pocket_c, z_bottom: -8mm }
+    drill     { tool: dr_6, at: [(-35mm, 0mm), (35mm, 0mm)], depth: 12mm }
+  }
+}
+"#;
+
+    let (res, audit) = compile_and_audit(src, Some("mitsubishi_m80"));
+    assert_eq!(audit.total_ops, 3);
+    assert_eq!(audit.redundant_count, 0, "Intent-only program must have 0 redundant params");
+    assert_eq!(audit.conservative_count, 0);
+    assert_eq!(audit.aggressive_count, 0);
+    assert!(audit.step_suggestions.is_empty());
+    assert!(audit.auto_applied_count >= 10, "Expected rich auto_applied entries: {audit:#?}");
+
+    for op in &audit.ops {
+        assert!(
+            !op.auto_applied.is_empty(),
+            "Expected auto_applied entries on intent-only '{}'",
+            op.op_kind
+        );
+        assert!(
+            op.explicit_diffs.is_empty(),
+            "Expected no explicit_diffs on intent-only '{}', got {:?}",
+            op.op_kind,
+            op.explicit_diffs
+        );
+        assert!(
+            op.auto_applied.iter().any(|a| a.key == "speed")
+                && op.auto_applied.iter().any(|a| a.key == "feed"),
+            "Every intent-only op should report auto speed & feed: {:?}",
+            op.auto_applied
+        );
+    }
+
+    // Verify every auto_applied item matches CompileResult::auto_derived_ops 1:1
+    let pocket_audit = audit.ops.iter().find(|o| o.op_kind == "pocket").unwrap();
+    let pocket_derived = res.auto_derived_ops.iter().find(|o| o.op_kind == "pocket").unwrap();
+    assert_eq!(pocket_audit.auto_applied.len(), pocket_derived.fields.len());
+    for (ap, df) in pocket_audit.auto_applied.iter().zip(pocket_derived.fields.iter()) {
+        assert_eq!(ap.key, df.field);
+        assert_eq!(ap.value, df.value);
+        assert_eq!(ap.reason, df.reason);
+    }
+
+    // Verify WASM compile_json surfaces `auto_defaults_audit` with exact JSON schema!
+    let req = json!({
+        "source": src,
+        "controller": "mitsubishi_m80",
+        "pickup_mode": "manual"
+    });
+    let bytes = wasm_compile_json(req.to_string().as_bytes()).expect("wasm compile_json");
+    let v: serde_json::Value = serde_json::from_slice(&bytes).expect("valid JSON");
+    assert_eq!(v["ok"], json!(true));
+    let ja = &v["auto_defaults_audit"];
+    assert_eq!(ja["total_ops"], json!(3));
+    assert_eq!(ja["redundant_count"], json!(0));
+    assert_eq!(ja["ops"].as_array().map(|a| a.len()), Some(3));
+    assert_eq!(ja["step_suggestions"].as_array().map(|a| a.len()), Some(0));
+    let first_auto = &ja["ops"][1]["auto_applied"][0];
+    assert!(first_auto["key"].is_string());
+    assert!(first_auto["value"].is_string());
+    assert!(first_auto["reason"].is_string());
+}
+
+#[test]
+fn tracks_source_origin_for_op_step_default_and_setup_default_and_avoids_false_loop_suggestions() {
+    let src = r#"clearnc v1
+program "Origins_And_Loops" {
+  flavor:   mill_3axis
+  units:    metric
+  material: "6061-T6" (95 HB)
+}
+stock { form: block, size: (180mm, 100mm, 20mm) }
+tools {
+  tool em_8 { pocket: 1, type: flat_end_mill, dia: 8mm, flutes: 3, flute_len: 20mm, reach: 24mm, center_cutting: true, comp_mode: wear }
+}
+contour c1 { rect center: (-60mm, 0mm), size: (22mm, 30mm), corner_rad: 5mm }
+contour c2 { rect center: (-20mm, 0mm), size: (22mm, 30mm), corner_rad: 5mm }
+contour c3 { rect center: ( 20mm, 0mm), size: (22mm, 30mm), corner_rad: 5mm }
+contour c4 { rect center: ( 60mm, 0mm), size: (22mm, 30mm), corner_rad: 5mm }
+
+setup "Op 1" (axis: +Z) {
+  workholding { type: vise, grip_z: 8mm, jaw_top_z: -12mm }
+  datum { work_offset: "G54", x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+  safety { retract_z: 30mm, clearance_z: 3mm, cut_direction: climb }
+  defaults { comp_mode: wear, step_over: 45% }
+
+  step "Step defaults test" {
+    defaults { step_down: 1.5mm, coolant: flood }
+    pocket { tool: em_8, boundary: c1, z_bottom: -6mm, speed: 9500 rpm, feed: 1500 mm/min }
+  }
+
+  step "Multi-contour single line must not trigger boilerplate suggestion" {
+    pocket { tool: em_8, boundary: [c1, c2, c3, c4], z_bottom: -6mm, step_down: 1.5mm, step_over: 45%, speed: 9500 rpm, feed: 1500 mm/min }
+  }
+}
+"#;
+
+    let (_res, audit) = compile_and_audit(src, Some("mitsubishi_m80"));
+    assert_eq!(audit.total_ops, 5);
+
+    let step1_op = &audit.ops[0];
+    let origin_of = |key: &str| -> (&str, &str) {
+        let d = step1_op
+            .explicit_diffs
+            .iter()
+            .find(|d| d.key == key)
+            .unwrap_or_else(|| panic!("missing diff for '{key}': {:?}", step1_op.explicit_diffs));
+        (d.source_origin.as_str(), d.verdict.as_str())
+    };
+
+    assert_eq!(origin_of("speed").0, "op");
+    assert_eq!(origin_of("feed").0, "op");
+    assert_eq!(origin_of("step_down").0, "step_default");
+    assert_eq!(origin_of("coolant"), ("step_default", "same"));
+    assert_eq!(origin_of("step_over"), ("setup_default", "same"));
+    // Tool `em_8` declares `comp_mode: wear`, so setup_default `comp_mode: wear` matches tool default -> "same"!
+    assert_eq!(origin_of("comp_mode"), ("setup_default", "same"));
+
+    // Multi-contour single-line op expands to 4 ops on the SAME source line -> must NOT trigger boilerplate suggestion!
+    assert!(
+        audit.step_suggestions.is_empty(),
+        "Single-line multi-contour expansion should not trigger step_suggestions: {:?}",
+        audit.step_suggestions
+    );
+}
+
+#[test]
+fn lathe_direct_audit_program_defaults_is_deterministic_and_handles_turning_aliases() {
+    let src = r#"clearnc v1
+program "Lathe_Audit" {
+  flavor:   lathe
+  units:    metric
+  material: "4140" (220 HB)
+}
+stock { form: round, dia: 40mm, length: 80mm, stick_out: 60mm }
+tools {
+  tool od_rough { station: 1, type: od_turn, insert: "CNMG120408", nose_rad: 0.8mm }
+  tool od_fin   { station: 2, type: od_turn, insert: "VNMG160404", nose_rad: 0.4mm }
+}
+profile outer (side: od) {
+  start dia 30mm, z 0mm
+  line  dia 30mm, z -35mm
+  line  dia 38mm, z -35mm
+  line  dia 38mm, z -45mm
+}
+setup "Op 1" {
+  workholding { type: chuck_3jaw, jaw_face_z: -55mm }
+  datum { work_offset: "G54", z_zero: part_front_face }
+  safety { max_spindle: 2600 rpm }
+
+  step "Face & turn" {
+    face        { tool: od_rough, from_z: 1.0mm, to_z: 0mm }
+    turn_rough  { tool: od_rough, profile: outer, speed: 120 m/min, feed: 0.15 mm/rev, depth_of_cut: 1.0mm, leave_dia: 1.2mm, leave_z: 0.15mm, coolant: flood }
+    turn_finish { tool: od_fin, profile: outer }
+  }
+}
+"#;
+
+    let ast = parse(src).expect("parse lathe src");
+    let mut rep = ValidationReport::default();
+    let expanded = expander::expand_program(&ast, &mut rep);
+    assert!(rep.ok(), "expand failed: {}", rep.format_human());
+
+    let audit1 = audit_program_defaults(&expanded);
+    let audit2 = audit_program_defaults(&expanded);
+    assert_eq!(audit1, audit2, "audit_program_defaults must be 100% deterministic");
+    assert_eq!(audit1.total_ops, 3);
+
+    // `face` and `turn_finish` omitted cutting params -> auto_applied populated
+    let face_op = audit1.ops.iter().find(|o| o.op_kind == "face").unwrap();
+    assert!(face_op.auto_applied.iter().any(|a| a.key == "speed"));
+    assert!(face_op.auto_applied.iter().any(|a| a.key == "feed"));
+
+    // `turn_rough` had explicit `depth_of_cut` alias, `leave_dia` (1.2mm > auto 0.5mm -> conservative), `coolant: flood` (same)
+    let rough_op = audit1.ops.iter().find(|o| o.op_kind == "turn_rough").unwrap();
+    let doc_diff = rough_op
+        .explicit_diffs
+        .iter()
+        .find(|d| d.key == "depth_of_cut")
+        .expect("depth_of_cut alias diff");
+    assert_eq!(doc_diff.user_value, "1mm");
+    assert!(doc_diff.delta_pct.is_some());
+
+    let leave_dia_diff = rough_op
+        .explicit_diffs
+        .iter()
+        .find(|d| d.key == "leave_dia")
+        .expect("leave_dia diff");
+    assert_eq!(
+        leave_dia_diff.verdict, "conservative",
+        "Larger leave_dia (1.2mm) than auto should be conservative: {leave_dia_diff:?}"
+    );
+    assert!(leave_dia_diff.delta_pct.is_some_and(|p| p > 5.0));
+
+    let coolant_diff = rough_op
+        .explicit_diffs
+        .iter()
+        .find(|d| d.key == "coolant")
+        .expect("coolant diff");
+    assert_eq!(coolant_diff.verdict, "same");
+}
