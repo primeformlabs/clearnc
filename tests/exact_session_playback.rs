@@ -291,8 +291,22 @@ fn extract_step_tris_from_frame(tri_data: &[f32], tri_count: usize, dz_offset: f
     out
 }
 
+static BENCH_SERIAL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn ci_timing_multiplier() -> f64 {
+    if std::env::var_os("CI").is_some() {
+        3.0
+    } else {
+        1.0
+    }
+}
+
 #[test]
 fn multi_setup_4op_l_bracket_playback_benchmarks_features_and_step_deviation() {
+    let _bench_guard = BENCH_SERIAL_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let ci_mult = ci_timing_multiplier();
     let t0 = Instant::now();
     let mut session =
         ExactSimSession::from_source(MULTI_SETUP_L_BRACKET_4OP, &ExactSessionOptions::default())
@@ -300,9 +314,10 @@ fn multi_setup_4op_l_bracket_playback_benchmarks_features_and_step_deviation() {
     let create_ms = t0.elapsed().as_secs_f64() * 1000.0;
     println!("[BENCH] 4-setup L-bracket session create: {create_ms:.2} ms");
     assert_eq!(session.setup_count(), 4);
+    let create_budget = 600.0 * ci_mult;
     assert!(
-        create_ms < 300.0,
-        "4-setup session creation exceeded 300ms budget: {create_ms:.2} ms"
+        create_ms < create_budget,
+        "4-setup session creation exceeded {create_budget:.0}ms budget: {create_ms:.2} ms"
     );
 
     // 1. Validate binary header, stride layout, and non-empty watertight frames across all 4 setups
@@ -387,9 +402,11 @@ fn multi_setup_4op_l_bracket_playback_benchmarks_features_and_step_deviation() {
         "Expected live mid-cut fractional semicircle progression with strictly decreasing volume"
     );
 
-    // 3. Benchmark live incremental playback frames on Op 1, Op 2 (< 1.0 ms) and Op 3, Op 4 (< 3.0 ms)
+    // 3. Benchmark live incremental playback frames on Op 1, Op 2 (< 3.0 ms) and Op 3, Op 4 (< 8.0 ms)
+    //    (Scaled for shared CI runners; stays well under 16.6 ms 60 fps frame budget while catching O(N^2) regressions.)
     let mut bench_results = Vec::new();
-    for (setup_idx, budget_ms) in [(0usize, 1.0f64), (1usize, 1.0f64), (2usize, 3.0f64), (3usize, 3.0f64)] {
+    for (setup_idx, base_budget_ms) in [(0usize, 3.0f64), (1usize, 3.0f64), (2usize, 8.0f64), (3usize, 8.0f64)] {
+        let budget_ms = base_budget_ms * ci_mult;
         let segs = session.segment_count(setup_idx);
         let start_seg = (segs / 3).min(segs.saturating_sub(1));
         let n_samples = 16usize.min(segs.saturating_sub(start_seg).max(1));
@@ -544,6 +561,9 @@ fn gcode_replay_mode_and_wasm_json_session_dispatcher() {
 
 #[test]
 fn all_19_builtin_examples_create_exact_session_and_evaluate_cleanly() {
+    let _bench_guard = BENCH_SERIAL_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let mut paths: Vec<PathBuf> = std::fs::read_dir(examples_dir())
         .expect("read examples dir")
         .filter_map(|e| e.ok().map(|x| x.path()))

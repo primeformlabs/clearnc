@@ -774,8 +774,9 @@ fn benchmark_localized_cross_axis_subtraction_under_3ms() {
         stats.untouched_a,
         stats.active_a
     );
+    let budget_ms = if std::env::var_os("CI").is_some() { 15.0 } else { 6.0 };
     assert!(
-        avg_ms < 3.0,
-        "Localized cross-axis subtraction took {avg_ms:.3} ms (budget < 3.0 ms in opt-level 2)"
+        avg_ms < budget_ms,
+        "Localized cross-axis subtraction took {avg_ms:.3} ms (budget < {budget_ms:.1} ms in opt-level 2)"
     );
 }

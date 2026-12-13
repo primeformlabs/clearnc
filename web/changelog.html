@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.24.13" />
+  <link rel="stylesheet" href="./landing.css?v=0.25.0" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.24.13</span>
+        <span class="brand-tag">v0.25.0</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.24.13
+            Release Notes &middot; ClearNC v0.25.0
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -83,7 +83,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 60 of 60 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 61 of 61 releases</span>
         </div>
       </div>
     </section>
@@ -125,8 +125,38 @@
           </article>
           -->
 
-          <!-- ===== v0.24.13 (LATEST): Unified Workholding Integrity Gate, Process-Intent Allowance Protection & Resizable Files Sidebar ===== -->
-          <article id="v0.24.13" class="release-entry latest" data-categories="gcode sim language">
+          <!-- ===== v0.25.0 (LATEST): Unified Physically Exact 3D Engine (Issue #52) ===== -->
+          <article id="v0.25.0" class="release-entry latest" data-categories="5axis gcode sim language">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.25.0" target="_blank" rel="noopener noreferrer">v0.25.0</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 13, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-sim">Exact 3D Engine</span>
+                <span class="release-tag tag-gcode">Measure &amp; STEP</span>
+                <span class="release-tag tag-5axis">Multi-Setup 3D</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Issue #52: Unified Physically Exact 3D Engine</span>
+                  <h2>Unified Physically Exact 3D Engine, Exact Feature Measure Tool &amp; True Multi-Setup 3D STEP Deviation</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge added">Added</span><span><strong>Single Physically Exact 3D Engine (Replaces CAD Solid / Voxel Standard / High / Ultra):</strong> One unified exact 3D view powered by 1&thinsp;&mu;m integer swept-volume geometry and BVH-localized exact 3D booleans&mdash;rendering exact cutter semicircles mid-cut, crisp round corners matching cutter radius, live 118&deg;/140&deg; conical drill tips, crisp live 0.3&thinsp;mm 45&deg; chamfer &amp; <code>edge_break</code> bevels, and live move-by-move multi-setup 3D carryover (Op&thinsp;1 &rarr; Op&thinsp;2 &rarr; Op&thinsp;3 &rarr; Op&thinsp;4) at 60&thinsp;fps with 5&ndash;12&times; fewer triangles, 6&ndash;8&times; lower memory, and zero WASM host imports.</span></li>
+                <li><span class="change-badge improved">Improved</span><span><strong>Upgraded Exact Measure Tool:</strong> Adds triangle-BVH raycasting and exact feature snapping to bore/boss centerlines and diameters, 45&deg; chamfer planes and dihedral angles, crisp machined edges, and all fixtures.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>True Multi-Setup 3D STEP Deviation Compare:</strong> Computes 3D signed-distance heatmaps across every setup (Op&thinsp;1&ndash;Op&thinsp;4, vertical walls, 0.3&thinsp;mm chamfers, cross-holes) with exact gouge, excess, mean-error, and in-tolerance percentage metrics.</span></li>
+                <li><span class="change-badge verified">Verified</span><span>Full verification across the complete Rust workspace suite (<code>cargo test --all-targets</code>, 117 suites including <code>exact_zstack_kernel</code>, <code>exact_bool3d_fuzz</code>, and <code>exact_session_playback</code> across all 19 built-in examples, 0 failures), live zero-import <code>v0.25.0</code> WASM binary playback smoke test, 5/5 Exact Single View tests, 10/10 Measure Tool tests, 9/9 CAD Carryover tests, 12/12 Live Volumetric Playback tests, 6/6 Files Panel Resize tests, 19/19 Auto-Defaults UI tests, 17/17 Auto All &amp; Recipe tests, 7/7 Hierarchy &amp; Filters tests, 26/26 Autocomplete tests, 9/9 Editor Folding tests, 9/9 Mobile/PWA tests, 30/30 Team backend tests, and <code>v0.25.0</code> WASM Studio verification (55/55 machines, 19/19 examples, 32/32 JS files, 17/17 Team Client).</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html">Open ClearNC Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.24.13: Unified Workholding Integrity Gate, Process-Intent Allowance Protection & Resizable Files Sidebar ===== -->
+          <article id="v0.24.13" class="release-entry" data-categories="gcode sim language">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.24.13" target="_blank" rel="noopener noreferrer">v0.24.13</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 13, 2026</span>
@@ -139,7 +169,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; Workholding Integrity Gate, Process-Intent Allowances &amp; Resizable Files Sidebar</span>
+                  <span class="release-kicker">Workholding Integrity Gate, Process-Intent Allowances &amp; Resizable Files Sidebar</span>
                   <h2>Unified Workholding Integrity &amp; Mid-Cut Part-Split Safety Gate, Process-Intent Allowance Protection &amp; Resizable Files Sidebar</h2>
                 </div>
               </div>
@@ -2513,7 +2543,7 @@
           <span class="brand">
             <span>ClearNC</span>
           </span>
-          <span>v0.24.13 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
+          <span>v0.25.0 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
         </div>
 
         <div class="footer-links">
@@ -2528,6 +2558,6 @@
     </div>
   </footer>
 
-  <script src="./landing.js?v=0.24.13"></script>
+  <script src="./landing.js?v=0.25.0"></script>
 </body>
 </html>

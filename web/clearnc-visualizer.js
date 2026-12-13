@@ -15,21 +15,21 @@ import {
   buildLathe3DCutawayMesh,
   buildLathe3DTailstockMesh,
   evalLatheThreadGrooveFactor,
-} from './clearnc-cad.js?v=0.24.13';
+} from './clearnc-cad.js?v=0.25.0';
 import {
   decodeStepCadMesh,
   extractStepTrianglesFloat32,
   parseExactStepDeviationSummary,
   computeStepDeviationAnalysis,
-} from './clearnc-step-preview.js?v=0.24.13';
+} from './clearnc-step-preview.js?v=0.25.0';
 import {
   drawMillingTool3D,
   drawLatheTool2D,
   drawLatheTool3D,
   buildMillingToolWebGLMesh,
   buildLatheToolWebGLMesh,
-} from './clearnc-tools-viz.js?v=0.24.13';
-import { MeasureController } from './clearnc-measure.js?v=0.24.13';
+} from './clearnc-tools-viz.js?v=0.25.0';
+import { MeasureController } from './clearnc-measure.js?v=0.25.0';
 
 /* ===== FROZEN EXACT FRAME BINARY PROTOCOL (v0.25.0 — MAGIC "CNCE") ===== */
 
