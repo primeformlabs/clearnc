@@ -73,6 +73,397 @@ export function pointInPolygon2D(px, py, poly) {
   return inside;
 }
 
+function polygonBounds2D(pts) {
+  let xMin = Infinity, xMax = -Infinity, yMin = Infinity, yMax = -Infinity;
+  for (const p of pts) {
+    if (p[0] < xMin) xMin = p[0];
+    if (p[0] > xMax) xMax = p[0];
+    if (p[1] < yMin) yMin = p[1];
+    if (p[1] > yMax) yMax = p[1];
+  }
+  return { xMin, xMax, yMin, yMax };
+}
+
+function boxesOverlap2D(a, b, pad = 1e-4) {
+  return a.xMax >= b.xMin - pad && b.xMax >= a.xMin - pad && a.yMax >= b.yMin - pad && b.yMax >= a.yMin - pad;
+}
+
+function isConvexCCW(pts) {
+  const n = pts.length;
+  if (n < 3) return false;
+  for (let i = 0; i < n; i++) {
+    const a = pts[i];
+    const b = pts[(i + 1) % n];
+    const c = pts[(i + 2) % n];
+    if (cross2D(a[0], a[1], b[0], b[1], c[0], c[1]) < -1e-5) return false;
+  }
+  return true;
+}
+
+function pointToSegmentDistSq2D(px, py, ax, ay, bx, by) {
+  const dx = bx - ax;
+  const dy = by - ay;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq < 1e-14) {
+    const ex = px - ax, ey = py - ay;
+    return ex * ex + ey * ey;
+  }
+  const t = clamp(((px - ax) * dx + (py - ay) * dy) / lenSq, 0, 1);
+  const qx = ax + t * dx;
+  const qy = ay + t * dy;
+  const ex = px - qx, ey = py - qy;
+  return ex * ex + ey * ey;
+}
+
+function pointInPolygonOrOnEdge2D(px, py, poly, eps = 1e-4) {
+  const epsSq = eps * eps;
+  const n = poly.length;
+  for (let i = 0; i < n; i++) {
+    const a = poly[i];
+    const b = poly[(i + 1) % n];
+    if (pointToSegmentDistSq2D(px, py, a[0], a[1], b[0], b[1]) <= epsSq) return true;
+  }
+  return pointInPolygon2D(px, py, poly);
+}
+
+function pointStrictlyInPolygon2D(px, py, poly, margin = 1e-3) {
+  if (!pointInPolygon2D(px, py, poly)) return false;
+  const mSq = margin * margin;
+  const n = poly.length;
+  for (let i = 0; i < n; i++) {
+    const a = poly[i];
+    const b = poly[(i + 1) % n];
+    if (pointToSegmentDistSq2D(px, py, a[0], a[1], b[0], b[1]) <= mSq) return false;
+  }
+  return true;
+}
+
+function segmentsIntersect2D(a, b, c, d, eps = 1e-7) {
+  const o1 = cross2D(a[0], a[1], b[0], b[1], c[0], c[1]);
+  const o2 = cross2D(a[0], a[1], b[0], b[1], d[0], d[1]);
+  const o3 = cross2D(c[0], c[1], d[0], d[1], a[0], a[1]);
+  const o4 = cross2D(c[0], c[1], d[0], d[1], b[0], b[1]);
+  if (((o1 > eps && o2 < -eps) || (o1 < -eps && o2 > eps)) &&
+      ((o3 > eps && o4 < -eps) || (o3 < -eps && o4 > eps))) {
+    return true;
+  }
+  const onSeg = (p, q, r) =>
+    Math.min(p[0], q[0]) - eps <= r[0] && r[0] <= Math.max(p[0], q[0]) + eps &&
+    Math.min(p[1], q[1]) - eps <= r[1] && r[1] <= Math.max(p[1], q[1]) + eps;
+  if (Math.abs(o1) <= eps && onSeg(a, b, c)) return true;
+  if (Math.abs(o2) <= eps && onSeg(a, b, d)) return true;
+  if (Math.abs(o3) <= eps && onSeg(c, d, a)) return true;
+  if (Math.abs(o4) <= eps && onSeg(c, d, b)) return true;
+  return false;
+}
+
+function isStrictlyInside2D(inner, outer, margin = 1e-3) {
+  if (inner.length < 3 || outer.length < 3) return false;
+  const ib = polygonBounds2D(inner);
+  const ob = polygonBounds2D(outer);
+  if (ib.xMin <= ob.xMin + margin || ib.xMax >= ob.xMax - margin ||
+      ib.yMin <= ob.yMin + margin || ib.yMax >= ob.yMax - margin) {
+    return false;
+  }
+  for (const v of inner) {
+    if (!pointStrictlyInPolygon2D(v[0], v[1], outer, margin)) return false;
+  }
+  // If outer is convex, all vertices of inner lying strictly inside outer guarantees
+  // the entire inner polygon is strictly inside outer with zero edge intersections.
+  if (isConvexCCW(outer)) return true;
+  for (const v of outer) {
+    if (pointInPolygonOrOnEdge2D(v[0], v[1], inner, margin)) return false;
+  }
+  const ni = inner.length;
+  const no = outer.length;
+  for (let i = 0; i < ni; i++) {
+    const a = inner[i];
+    const b = inner[(i + 1) % ni];
+    const ax0 = Math.min(a[0], b[0]), ax1 = Math.max(a[0], b[0]);
+    const ay0 = Math.min(a[1], b[1]), ay1 = Math.max(a[1], b[1]);
+    for (let j = 0; j < no; j++) {
+      const c = outer[j];
+      const d = outer[(j + 1) % no];
+      if (Math.max(c[0], d[0]) < ax0 - 1e-5 || Math.min(c[0], d[0]) > ax1 + 1e-5 ||
+          Math.max(c[1], d[1]) < ay0 - 1e-5 || Math.min(c[1], d[1]) > ay1 + 1e-5) {
+        continue;
+      }
+      if (segmentsIntersect2D(a, b, c, d)) return false;
+    }
+  }
+  return true;
+}
+
+function clipPolygonByHalfPlane2D(poly, ax, ay, bx, by, keepLeft = true) {
+  const n = poly.length;
+  if (n < 3) return [];
+  const dx = bx - ax;
+  const dy = by - ay;
+  const len = Math.hypot(dx, dy);
+  if (len < 1e-9) return poly.slice();
+  const invLen = 1 / len;
+  const sign = keepLeft ? 1 : -1;
+  const signedDist = (p) => sign * ((dx * (p[1] - ay) - dy * (p[0] - ax)) * invLen);
+
+  const out = [];
+  let prev = poly[n - 1];
+  let prevD = signedDist(prev);
+  let prevIn = prevD >= -1e-7;
+
+  for (let i = 0; i < n; i++) {
+    const cur = poly[i];
+    const curD = signedDist(cur);
+    const curIn = curD >= -1e-7;
+
+    if (curIn) {
+      if (!prevIn) {
+        const denom = prevD - curD;
+        const t = Math.abs(denom) > 1e-12 ? clamp(prevD / denom, 0, 1) : 0.5;
+        out.push([prev[0] + t * (cur[0] - prev[0]), prev[1] + t * (cur[1] - prev[1])]);
+      }
+      out.push(cur);
+    } else if (prevIn) {
+      const denom = prevD - curD;
+      const t = Math.abs(denom) > 1e-12 ? clamp(prevD / denom, 0, 1) : 0.5;
+      out.push([prev[0] + t * (cur[0] - prev[0]), prev[1] + t * (cur[1] - prev[1])]);
+    }
+    prev = cur;
+    prevD = curD;
+    prevIn = curIn;
+  }
+
+  const clean = dedupeLoop(out, 1e-5);
+  if (clean.length < 3 || Math.abs(polygonSignedArea(clean)) < 1e-5) return [];
+  return clean;
+}
+
+function loopsApproxEqual2D(a, b, tol = 1e-2) {
+  if (a === b) return true;
+  if (!a || !b || a.length < 3 || b.length < 3) return false;
+  const areaA = Math.abs(polygonSignedArea(a));
+  const areaB = Math.abs(polygonSignedArea(b));
+  if (Math.abs(areaA - areaB) > Math.max(0.05, Math.max(areaA, areaB) * 1e-3)) return false;
+  const ba = polygonBounds2D(a);
+  const bb = polygonBounds2D(b);
+  if (Math.abs(ba.xMin - bb.xMin) > tol || Math.abs(ba.xMax - bb.xMax) > tol ||
+      Math.abs(ba.yMin - bb.yMin) > tol || Math.abs(ba.yMax - bb.yMax) > tol) {
+    return false;
+  }
+  for (const p of a) {
+    if (!pointInPolygonOrOnEdge2D(p[0], p[1], b, tol)) return false;
+  }
+  for (const p of b) {
+    if (!pointInPolygonOrOnEdge2D(p[0], p[1], a, tol)) return false;
+  }
+  return true;
+}
+
+function stitchTrianglesBoundaryCCW(convexPolys) {
+  const quantKey = (p) => `${Math.round(p[0] * 1000)},${Math.round(p[1] * 1000)}`;
+  const edgeMap = new Map();
+  const ptMap = new Map();
+  for (const poly of convexPolys) {
+    const ccw = ensureCCW(poly);
+    for (let i = 0; i < ccw.length; i++) {
+      const a = ccw[i];
+      const b = ccw[(i + 1) % ccw.length];
+      if (Math.hypot(b[0] - a[0], b[1] - a[1]) < 1e-4) continue;
+      const ka = quantKey(a);
+      const kb = quantKey(b);
+      if (ka === kb) continue;
+      ptMap.set(ka, a);
+      ptMap.set(kb, b);
+      const revKey = `${kb}|${ka}`;
+      const fwdKey = `${ka}|${kb}`;
+      if (edgeMap.has(revKey)) {
+        edgeMap.delete(revKey);
+      } else {
+        edgeMap.set(fwdKey, [ka, kb]);
+      }
+    }
+  }
+  if (edgeMap.size < 3) return [];
+  const adj = new Map();
+  for (const [ka, kb] of edgeMap.values()) {
+    if (!adj.has(ka)) adj.set(ka, []);
+    adj.get(ka).push(kb);
+  }
+  let bestLoop = [];
+  let bestArea = 0;
+  const visited = new Set();
+  for (const start of adj.keys()) {
+    if (visited.has(start)) continue;
+    const loop = [];
+    let cur = start;
+    let guard = edgeMap.size + 4;
+    while (guard-- > 0) {
+      visited.add(cur);
+      loop.push(ptMap.get(cur));
+      const nexts = adj.get(cur);
+      if (!nexts || nexts.length === 0) break;
+      const nxt = nexts.shift();
+      if (nxt === start) break;
+      cur = nxt;
+    }
+    if (loop.length >= 3) {
+      const area = Math.abs(polygonSignedArea(loop));
+      if (area > bestArea) {
+        bestArea = area;
+        bestLoop = ensureCCW(dedupeLoop(loop, 1e-4));
+      }
+    }
+  }
+  return bestLoop;
+}
+
+/**
+ * Exact 2D polygon intersection (`polyA ∩ polyB`) returning a clean CCW loop.
+ * Uses fast containment & Sutherland-Hodgman whenever either polygon is convex,
+ * and falls back to exact simplicial triangle-pair clipping for concave ∩ concave.
+ */
+export function intersectPolygons2D(polyA, polyB) {
+  const a = ensureCCW(dedupeLoop(polyA || [], 1e-4));
+  const b = ensureCCW(dedupeLoop(polyB || [], 1e-4));
+  if (a.length < 3 || b.length < 3) return [];
+  if (!boxesOverlap2D(polygonBounds2D(a), polygonBounds2D(b), 1e-4)) return [];
+
+  const aConvex = isConvexCCW(a);
+  const bConvex = isConvexCCW(b);
+
+  if (bConvex && a.every((p) => pointInPolygonOrOnEdge2D(p[0], p[1], b, 1e-3))) return a;
+  if (aConvex && b.every((p) => pointInPolygonOrOnEdge2D(p[0], p[1], a, 1e-3))) return b;
+
+  if (bConvex) {
+    let res = a;
+    for (let i = 0; i < b.length; i++) {
+      res = clipPolygonByHalfPlane2D(res, b[i][0], b[i][1], b[(i + 1) % b.length][0], b[(i + 1) % b.length][1], true);
+      if (res.length < 3) return [];
+    }
+    return ensureCCW(dedupeLoop(res, 1e-4));
+  }
+  if (aConvex) {
+    let res = b;
+    for (let i = 0; i < a.length; i++) {
+      res = clipPolygonByHalfPlane2D(res, a[i][0], a[i][1], a[(i + 1) % a.length][0], a[(i + 1) % a.length][1], true);
+      if (res.length < 3) return [];
+    }
+    return ensureCCW(dedupeLoop(res, 1e-4));
+  }
+
+  // Both non-convex: check exact containment before simplicial intersection
+  const noCross = () => {
+    for (let i = 0; i < a.length; i++) {
+      const a0 = a[i], a1 = a[(i + 1) % a.length];
+      for (let j = 0; j < b.length; j++) {
+        const b0 = b[j], b1 = b[(j + 1) % b.length];
+        const o1 = cross2D(a0[0], a0[1], a1[0], a1[1], b0[0], b0[1]);
+        const o2 = cross2D(a0[0], a0[1], a1[0], a1[1], b1[0], b1[1]);
+        const o3 = cross2D(b0[0], b0[1], b1[0], b1[1], a0[0], a0[1]);
+        const o4 = cross2D(b0[0], b0[1], b1[0], b1[1], a1[0], a1[1]);
+        if (((o1 > 1e-6 && o2 < -1e-6) || (o1 < -1e-6 && o2 > 1e-6)) &&
+            ((o3 > 1e-6 && o4 < -1e-6) || (o3 < -1e-6 && o4 > 1e-6))) {
+          return false;
+        }
+      }
+    }
+    return true;
+  };
+  if (noCross()) {
+    if (a.every((p) => pointInPolygonOrOnEdge2D(p[0], p[1], b, 1e-3)) &&
+        !b.some((p) => pointStrictlyInPolygon2D(p[0], p[1], a, 1e-3))) {
+      return a;
+    }
+    if (b.every((p) => pointInPolygonOrOnEdge2D(p[0], p[1], a, 1e-3)) &&
+        !a.some((p) => pointStrictlyInPolygon2D(p[0], p[1], b, 1e-3))) {
+      return b;
+    }
+  }
+
+  // General non-convex ∩ non-convex via triangle-pair clipping + boundary stitching
+  const trisA = triangulatePolygon2D(a);
+  const trisB = triangulatePolygon2D(b);
+  const pieces = [];
+  for (let i = 0; i < trisA.length; i += 3) {
+    const tA = [trisA[i], trisA[i + 1], trisA[i + 2]];
+    const bA = polygonBounds2D(tA);
+    for (let j = 0; j < trisB.length; j += 3) {
+      const tB = [trisB[j], trisB[j + 1], trisB[j + 2]];
+      if (!boxesOverlap2D(bA, polygonBounds2D(tB), 1e-5)) continue;
+      let poly = tA;
+      for (let e = 0; e < 3; e++) {
+        poly = clipPolygonByHalfPlane2D(poly, tB[e][0], tB[e][1], tB[(e + 1) % 3][0], tB[(e + 1) % 3][1], true);
+        if (poly.length < 3) break;
+      }
+      if (poly.length >= 3) pieces.push(poly);
+    }
+  }
+  if (pieces.length === 0) return [];
+  const stitched = stitchTrianglesBoundaryCCW(pieces);
+  if (stitched.length >= 3) return stitched;
+  return Math.abs(polygonSignedArea(a)) <= Math.abs(polygonSignedArea(b)) ? a : b;
+}
+
+/**
+ * Exact 2D polygon subtraction `basePoly \ (∪ cutPolys)` returning an array of
+ * disjoint convex CCW polygons suitable for direct fan-triangulation (handles
+ * shared/touching edges and partial overlaps cleanly without bridge degeneracy).
+ */
+function subtractPolygonsToConvex2D(basePoly, cutPolys) {
+  const base = ensureCCW(dedupeLoop(basePoly || [], 1e-4));
+  if (base.length < 3) return [];
+  let pieces;
+  if (isConvexCCW(base)) {
+    pieces = [base];
+  } else {
+    const tris = triangulatePolygon2D(base);
+    pieces = [];
+    for (let i = 0; i < tris.length; i += 3) {
+      const tri = ensureCCW([tris[i], tris[i + 1], tris[i + 2]]);
+      if (Math.abs(polygonSignedArea(tri)) > 1e-5) pieces.push(tri);
+    }
+  }
+  if (pieces.length === 0) return [];
+
+  for (const rawCut of cutPolys) {
+    const cut = ensureCCW(dedupeLoop(rawCut || [], 1e-4));
+    if (cut.length < 3) continue;
+    let cutters;
+    if (isConvexCCW(cut)) {
+      cutters = [cut];
+    } else {
+      const cTris = triangulatePolygon2D(cut);
+      cutters = [];
+      for (let i = 0; i < cTris.length; i += 3) {
+        const tri = ensureCCW([cTris[i], cTris[i + 1], cTris[i + 2]]);
+        if (Math.abs(polygonSignedArea(tri)) > 1e-5) cutters.push(tri);
+      }
+    }
+
+    for (const cPoly of cutters) {
+      const cBox = polygonBounds2D(cPoly);
+      const nextPieces = [];
+      for (const p of pieces) {
+        if (!boxesOverlap2D(polygonBounds2D(p), cBox, 1e-5)) {
+          nextPieces.push(p);
+          continue;
+        }
+        let rem = p;
+        for (let i = 0; i < cPoly.length; i++) {
+          if (!rem || rem.length < 3) break;
+          const a = cPoly[i];
+          const b = cPoly[(i + 1) % cPoly.length];
+          const outPart = clipPolygonByHalfPlane2D(rem, a[0], a[1], b[0], b[1], false);
+          if (outPart.length >= 3) nextPieces.push(outPart);
+          rem = clipPolygonByHalfPlane2D(rem, a[0], a[1], b[0], b[1], true);
+        }
+      }
+      pieces = nextPieces;
+      if (pieces.length === 0) return [];
+    }
+  }
+  return pieces;
+}
+
 /**
  * Tessellate a CadContour2D into a clean CCW 2D loop, optionally offset outward by `offsetMm`
  * (positive = larger / outward, negative = smaller / inset).
@@ -494,6 +885,73 @@ class MeshBuilder {
   }
 
   /**
+   * Fan-triangulate a convex CCW 2D polygon at elevation `z`.
+   */
+  addConvexFace(polyCCW, z, up, col) {
+    if (!polyCCW || polyCCW.length < 3) return;
+    const nz = up ? 1 : -1;
+    const a = polyCCW[0];
+    for (let i = 1; i + 1 < polyCCW.length; i++) {
+      const b = polyCCW[i];
+      const c = polyCCW[i + 1];
+      if (up) {
+        this.addFlatTri(a[0], a[1], z, b[0], b[1], z, c[0], c[1], z, 0, 0, nz, col);
+      } else {
+        this.addFlatTri(a[0], a[1], z, c[0], c[1], z, b[0], b[1], z, 0, 0, nz, col);
+      }
+    }
+  }
+
+  /**
+   * Emit a horizontal face for `outerCCW \ (∪ cutouts)` at elevation `z`.
+   * Uses fast hole-bridging when cutouts are strictly interior and pairwise disjoint,
+   * and falls back to exact convex half-plane subtraction when edges touch or overlap
+   * (e.g. partial-side outer trims, flush steps, or overlapping multi-tier outer profiles).
+   */
+  addHorizontalDifferenceFace(outerCCW, cutouts, z, up, col) {
+    const outer = ensureCCW(dedupeLoop(outerCCW || [], 1e-4));
+    if (outer.length < 3) return;
+    const oBox = polygonBounds2D(outer);
+    const activeCutouts = [];
+    for (const c of cutouts || []) {
+      const clean = ensureCCW(dedupeLoop(c || [], 1e-4));
+      if (clean.length < 3) continue;
+      if (!boxesOverlap2D(oBox, polygonBounds2D(clean), 1e-4)) continue;
+      activeCutouts.push(clean);
+    }
+    if (activeCutouts.length === 0) {
+      this.addHorizontalFace(outer, [], z, up, col);
+      return;
+    }
+
+    let allStrictAndDisjoint = true;
+    for (let i = 0; i < activeCutouts.length; i++) {
+      if (!isStrictlyInside2D(activeCutouts[i], outer, 1e-3)) {
+        allStrictAndDisjoint = false;
+        break;
+      }
+      const bi = polygonBounds2D(activeCutouts[i]);
+      for (let j = i + 1; j < activeCutouts.length; j++) {
+        if (boxesOverlap2D(bi, polygonBounds2D(activeCutouts[j]), 1e-3)) {
+          allStrictAndDisjoint = false;
+          break;
+        }
+      }
+      if (!allStrictAndDisjoint) break;
+    }
+
+    if (allStrictAndDisjoint) {
+      this.addHorizontalFace(outer, activeCutouts, z, up, col);
+      return;
+    }
+
+    const pieces = subtractPolygonsToConvex2D(outer, activeCutouts);
+    for (const p of pieces) {
+      this.addConvexFace(p, z, up, col);
+    }
+  }
+
+  /**
    * Extrude a CCW 2D loop vertically between `zBot` and `zTop`.
    * - `outward = true`: exterior wall (normal points outward from CCW loop, e.g. outer part / boss).
    * - `outward = false`: interior cavity wall (normal points inward, e.g. pocket / hole).
@@ -683,10 +1141,81 @@ export function evaluateCadMillState(cad, M, fullCount) {
   // 1. Reduce active events into clean geometric state at `fullCount`
   let zTop = zMax;
   let wasFaced = false;
-  let outerProfile = null; // { contour, zBottom, wallAlw }
+  const isSameSide = Boolean(cad.inherited_same_side);
+  const outerProfilesMap = new Map(); // sig -> { contour, zBottom, wallAlw, edgeBreak }
   const pocketsMap = new Map(); // sig -> { boundary, wallAlw, zFloor, toolRad, islands: Map<sig, {contour, wallAlw}>, edgeBreak: 0 }
-  let outerEdgeBreak = 0;
+  let unmatchedOuterEdgeBreak = 0;
   const holesMap = new Map(); // "x,y" -> composite hole
+
+  const seedTopDownInheritedPocket = (ip) => {
+    if (!ip || !ip.boundary) return;
+    const sig = contourSignature(ip.boundary);
+    const zFloor = typeof ip.z_bottom === 'number' ? ip.z_bottom : zMin;
+    let pkt = pocketsMap.get(sig);
+    if (!pkt) {
+      pkt = {
+        boundary: ip.boundary,
+        wallAlw: 0,
+        zFloor,
+        toolRad: 0,
+        islands: new Map(),
+        edgeBreak: 0,
+      };
+      pocketsMap.set(sig, pkt);
+    } else {
+      pkt.zFloor = Math.min(pkt.zFloor, zFloor);
+      pkt.wallAlw = 0;
+    }
+    if (Array.isArray(ip.islands)) {
+      for (const isl of ip.islands) {
+        const isig = contourSignature(isl);
+        if (!pkt.islands.has(isig)) {
+          pkt.islands.set(isig, { contour: isl, wallAlw: 0 });
+        }
+      }
+    }
+  };
+
+  // Seed same-side top-down inherited pockets (and optional explicit inherited_top_pockets)
+  if (Array.isArray(cad.inherited_top_pockets)) {
+    for (const tp of cad.inherited_top_pockets) seedTopDownInheritedPocket(tp);
+  }
+  if (isSameSide && Array.isArray(cad.inherited_bottom_pockets)) {
+    for (const bp of cad.inherited_bottom_pockets) seedTopDownInheritedPocket(bp);
+  }
+
+  // Seed same-side inherited blind holes (top-down from z_top by depth)
+  if (Array.isArray(cad.inherited_blind_holes)) {
+    for (const ih of cad.inherited_blind_holes) {
+      if (!ih || !(ih.dia > 0.2) || !(ih.depth > 0.05)) continue;
+      const hx = ih.x || 0;
+      const hy = ih.y || 0;
+      const key = `${Math.round(hx * 20) / 20},${Math.round(hy * 20) / 20}`;
+      const fixedBotZ = typeof ih.z_top === 'number' ? ih.z_top - ih.depth : null;
+      const existing = holesMap.get(key);
+      if (!existing) {
+        holesMap.set(key, {
+          x: hx,
+          y: hy,
+          zTop: typeof ih.z_top === 'number' ? ih.z_top : zTop,
+          spotDia: 0,
+          spotDepth: 0,
+          spotAngle: 90,
+          cylDia: ih.dia,
+          cylDepth: ih.depth,
+          tipAngle: ih.tip_angle_deg || 118,
+          isTapped: Boolean(ih.is_tapped),
+          fixedBotZ,
+        });
+      } else {
+        if (ih.dia > existing.cylDia) existing.cylDia = ih.dia;
+        if (ih.depth > existing.cylDepth) existing.cylDepth = ih.depth;
+        if (fixedBotZ != null) {
+          existing.fixedBotZ = existing.fixedBotZ != null ? Math.min(existing.fixedBotZ, fixedBotZ) : fixedBotZ;
+        }
+      }
+    }
+  }
 
   for (const ev of activeEvents) {
     if (ev.kind === 'face') {
@@ -695,13 +1224,15 @@ export function evaluateCadMillState(cad, M, fullCount) {
         wasFaced = true;
       }
     } else if (ev.kind === 'outer_profile' && ev.contour) {
+      const sig = contourSignature(ev.contour);
       const alw = Math.max(0, ev.wall_alw || 0);
       const zb = typeof ev.z_bottom === 'number' ? ev.z_bottom : zMin;
-      if (!outerProfile) {
-        outerProfile = { contour: ev.contour, zBottom: zb, wallAlw: alw };
+      const existing = outerProfilesMap.get(sig);
+      if (!existing) {
+        outerProfilesMap.set(sig, { contour: ev.contour, zBottom: zb, wallAlw: alw, edgeBreak: 0 });
       } else {
-        outerProfile.zBottom = Math.min(outerProfile.zBottom, zb);
-        outerProfile.wallAlw = Math.min(outerProfile.wallAlw, alw);
+        existing.zBottom = Math.min(existing.zBottom, zb);
+        existing.wallAlw = Math.min(existing.wallAlw, alw);
       }
     } else if (ev.kind === 'pocket' && ev.boundary) {
       const sig = contourSignature(ev.boundary);
@@ -772,7 +1303,13 @@ export function evaluateCadMillState(cad, M, fullCount) {
           }
         }
       } else {
-        outerEdgeBreak = Math.max(outerEdgeBreak, sz);
+        const sig = contourSignature(ev.contour);
+        const op = outerProfilesMap.get(sig);
+        if (op) {
+          op.edgeBreak = Math.max(op.edgeBreak, sz);
+        } else {
+          unmatchedOuterEdgeBreak = Math.max(unmatchedOuterEdgeBreak, sz);
+        }
       }
     } else if (ev.kind === 'hole') {
       const hx = ev.x || 0;
@@ -791,6 +1328,7 @@ export function evaluateCadMillState(cad, M, fullCount) {
           cylDepth: 0,
           tipAngle: 118,
           isTapped: false,
+          fixedBotZ: null,
         };
         holesMap.set(key, h);
       }
@@ -811,6 +1349,7 @@ export function evaluateCadMillState(cad, M, fullCount) {
         if (dep > h.cylDepth) {
           h.cylDepth = dep;
           h.tipAngle = ev.tip_angle_deg || (kind === 'drill' ? 118 : 180);
+          h.fixedBotZ = null;
         }
         if (kind === 'tap') h.isTapped = true;
       }
@@ -828,63 +1367,263 @@ export function evaluateCadMillState(cad, M, fullCount) {
     [xMin, yMax],
   ];
 
-  // Handle Op 2 inherited outer contour + un-faced top allowance split plane
-  const hasInheritedOuter = Boolean(cad.inherited_outer) && !outerProfile;
+  // Collect ALL outer silhouette constraints (current setup multi-tier outer_profiles + inherited_outers / inherited_outer)
   const inheritedSplitZ =
     typeof cad.inherited_z_split === 'number'
-      ? clamp(cad.inherited_z_split, zMin + 0.1, zMax)
-      : 0.0;
+      ? clamp(cad.inherited_z_split, zMin, zMax)
+      : (isSameSide ? zMin : 0.0);
+
+  const outerConstraints = [];
+  for (const op of outerProfilesMap.values()) {
+    const loop = tessellateContour2D(op.contour, op.wallAlw, { arcSegs: 14, circleSegs: 56 });
+    if (loop.length < 3) continue;
+    const zb = clamp(op.zBottom, zMin, zTop);
+    if (zTop - zb <= 0.05) continue;
+    outerConstraints.push({
+      loop: ensureCCW(loop),
+      contour: op.contour,
+      wallAlw: op.wallAlw,
+      zBot: zb,
+      zTop,
+      edgeBreak: op.edgeBreak,
+      source: 'current',
+    });
+  }
+
+  const rawInheritedOuters =
+    Array.isArray(cad.inherited_outers) && cad.inherited_outers.length > 0
+      ? cad.inherited_outers
+      : cad.inherited_outer
+        ? [{ contour: cad.inherited_outer }]
+        : [];
+
+  for (const item of rawInheritedOuters) {
+    if (!item) continue;
+    const contour = item.contour || (item.shape ? item : null);
+    if (!contour) continue;
+    const alw = Math.max(0, item.wall_alw || 0);
+    const loop = tessellateContour2D(contour, alw, { arcSegs: 14, circleSegs: 56 });
+    if (loop.length < 3) continue;
+    let zb, zt;
+    if (typeof item.z_bottom === 'number' && typeof item.z_top === 'number') {
+      zb = clamp(item.z_bottom, zMin, zTop);
+      zt = clamp(item.z_top, zMin, zTop);
+    } else if (typeof item.z_split === 'number') {
+      if (isSameSide) {
+        zb = clamp(item.z_split, zMin, zTop);
+        zt = zTop;
+      } else {
+        zb = zMin;
+        zt = clamp(item.z_split, zMin, zTop);
+      }
+    } else if (isSameSide) {
+      zb = typeof item.z_bottom === 'number'
+        ? clamp(item.z_bottom, zMin, zTop)
+        : (typeof cad.inherited_z_split === 'number' && cad.inherited_z_split < zTop - 0.05
+            ? clamp(cad.inherited_z_split, zMin, zTop)
+            : zMin);
+      zt = typeof item.z_top === 'number' ? clamp(item.z_top, zMin, zTop) : zTop;
+    } else {
+      zb = typeof item.z_bottom === 'number' ? clamp(item.z_bottom, zMin, zTop) : zMin;
+      zt = typeof item.z_top === 'number'
+        ? clamp(item.z_top, zMin, zTop)
+        : clamp(inheritedSplitZ, zMin, zTop);
+    }
+    if (zt - zb <= 0.05) continue;
+    outerConstraints.push({
+      loop: ensureCCW(loop),
+      contour,
+      wallAlw: alw,
+      zBot: zb,
+      zTop: zt,
+      edgeBreak: 0,
+      source: 'inherited',
+    });
+  }
+
+  // Partition [zMin, zTop] into stacked Z-bands by intersecting all active outer constraints per band
+  const rawZBreaks = [zMin, zTop];
+  for (const c of outerConstraints) {
+    rawZBreaks.push(c.zBot, c.zTop);
+  }
+  rawZBreaks.sort((a, b) => a - b);
+  const zBreaks = [];
+  for (const zv of rawZBreaks) {
+    if (zBreaks.length === 0 || zv - zBreaks[zBreaks.length - 1] > 0.05) {
+      zBreaks.push(zv);
+    }
+  }
+  if (zBreaks.length > 0) {
+    zBreaks[0] = zMin;
+    zBreaks[zBreaks.length - 1] = zTop;
+  }
+
+  const outerBands = [];
+  for (let i = 0; i < zBreaks.length - 1; i++) {
+    const z0 = zBreaks[i];
+    const z1 = zBreaks[i + 1];
+    if (z1 - z0 <= 0.05) continue;
+    const zMid = (z0 + z1) * 0.5;
+    let bandLoop = stockRect;
+    let isMachined = false;
+    let primaryContour = null;
+    let primaryWallAlw = 0;
+    let bandEdgeBreak = 0;
+
+    for (const c of outerConstraints) {
+      if (c.zBot > zMid || c.zTop < zMid) continue;
+      const clipped = intersectPolygons2D(bandLoop, c.loop);
+      if (clipped.length < 3 || Math.abs(polygonSignedArea(clipped)) < 1e-3) continue;
+      const replacedByC = clipped === c.loop || loopsApproxEqual2D(clipped, c.loop, 1e-2);
+      const unchanged = clipped === bandLoop || loopsApproxEqual2D(clipped, bandLoop, 1e-2);
+      if (replacedByC && unchanged) {
+        if (!primaryContour) {
+          primaryContour = c.contour;
+          primaryWallAlw = c.wallAlw;
+        }
+        bandEdgeBreak = Math.max(bandEdgeBreak, c.edgeBreak);
+      } else if (replacedByC) {
+        primaryContour = c.contour;
+        primaryWallAlw = c.wallAlw;
+        bandEdgeBreak = c.edgeBreak;
+      } else if (!unchanged) {
+        primaryContour = null;
+        primaryWallAlw = 0;
+        bandEdgeBreak = Math.max(bandEdgeBreak, c.edgeBreak);
+      }
+      bandLoop = clipped;
+      isMachined = true;
+    }
+
+    const prev = outerBands[outerBands.length - 1];
+    if (prev && prev.isMachined === isMachined && loopsApproxEqual2D(prev.loop, bandLoop, 1e-2)) {
+      prev.zTop = z1;
+      prev.edgeBreak = Math.max(prev.edgeBreak, bandEdgeBreak);
+      if (primaryContour) {
+        prev.primaryContour = primaryContour;
+        prev.primaryWallAlw = primaryWallAlw;
+      }
+    } else {
+      outerBands.push({
+        zBot: z0,
+        zTop: z1,
+        loop: bandLoop,
+        topRimLoop: bandLoop,
+        effCh: 0,
+        isMachined,
+        primaryContour,
+        primaryWallAlw,
+        edgeBreak: bandEdgeBreak,
+        shoulderHoles: [],
+        overhangHoles: [],
+      });
+    }
+  }
+
+  if (outerBands.length === 0) {
+    outerBands.push({
+      zBot: zMin,
+      zTop,
+      loop: stockRect,
+      topRimLoop: stockRect,
+      effCh: 0,
+      isMachined: false,
+      primaryContour: null,
+      primaryWallAlw: 0,
+      edgeBreak: 0,
+      shoulderHoles: [],
+      overhangHoles: [],
+    });
+  }
+
+  // Apply outer chamfer ribbon on topmost machined band (and any lower machined tier with matching edge_break)
+  const topBand = outerBands[outerBands.length - 1];
+  const bottomBand = outerBands[0];
+  for (let bIdx = 0; bIdx < outerBands.length; bIdx++) {
+    const b = outerBands[bIdx];
+    const isTopBand = bIdx === outerBands.length - 1;
+    const rawCh = b.edgeBreak > 0.02
+      ? b.edgeBreak
+      : (isTopBand && b.isMachined ? unmatchedOuterEdgeBreak : 0);
+    if (!b.isMachined || rawCh <= 0.02) continue;
+    const effCh = Math.min(rawCh, (b.zTop - b.zBot) * 0.45);
+    if (effCh <= 0.02) continue;
+    const rimLoop = b.primaryContour
+      ? tessellateContour2D(b.primaryContour, b.primaryWallAlw - effCh, { arcSegs: 14, circleSegs: 56 })
+      : tessellateContour2D({ shape: 'polygon', pts: b.loop }, -effCh);
+    if (rimLoop.length >= 3 && (isTopBand || isStrictlyInside2D(outerBands[bIdx + 1].loop, rimLoop, 1e-3))) {
+      b.effCh = effCh;
+      b.topRimLoop = ensureCCW(rimLoop);
+    }
+  }
+
+  // Backward-compatible summary properties consumed by _renderMillCad2DFallback & legacy callers
+  const hasOuter = outerBands.some((b) => b.isMachined);
+  const outerLoop = topBand.loop;
+  const outerTopRimLoop = topBand.topRimLoop;
+  const effOuterCh = topBand.effCh;
+  const zOuterBot = topBand.zBot;
+  const hasCarrierTab = outerBands.length > 1 && !bottomBand.isMachined;
   const hasUnfacedCapOverInherited =
-    hasInheritedOuter && zTop > inheritedSplitZ + 0.05;
+    !isSameSide && outerBands.length > 1 && !topBand.isMachined && bottomBand.isMachined;
+  const inheritedLowerLoop = hasUnfacedCapOverInherited ? bottomBand.loop : null;
 
-  // Determine active upper & lower outer contours
-  const hasOuter = Boolean(outerProfile) || (hasInheritedOuter && !hasUnfacedCapOverInherited);
-  const activeOuterContour = outerProfile ? outerProfile.contour : (hasInheritedOuter ? cad.inherited_outer : null);
-  const activeOuterWallAlw = outerProfile ? outerProfile.wallAlw : 0;
+  const findOuterBandTopAt = (px, py) => {
+    for (let k = outerBands.length - 1; k >= 0; k--) {
+      if (pointInPolygonOrOnEdge2D(px, py, outerBands[k].loop, 1e-3)) {
+        return { bandIdx: k, band: outerBands[k] };
+      }
+    }
+    return null;
+  };
 
-  const outerLoop = hasOuter && activeOuterContour
-    ? tessellateContour2D(activeOuterContour, activeOuterWallAlw, { arcSegs: 14, circleSegs: 56 })
-    : stockRect;
-  const inheritedLowerLoop = hasUnfacedCapOverInherited
-    ? tessellateContour2D(cad.inherited_outer, 0, { arcSegs: 14, circleSegs: 56 })
-    : null;
+  const findOuterBandBottomAt = (px, py) => {
+    for (let k = 0; k < outerBands.length; k++) {
+      if (pointInPolygonOrOnEdge2D(px, py, outerBands[k].loop, 1e-3)) {
+        return { bandIdx: k, band: outerBands[k] };
+      }
+    }
+    return null;
+  };
 
-  const zOuterBot = outerProfile
-    ? clamp(outerProfile.zBottom, zMin, zTop - 0.1)
-    : hasUnfacedCapOverInherited
-      ? inheritedSplitZ
-      : zMin;
-  const hasCarrierTab = Boolean(outerProfile) && zOuterBot > zMin + 0.05;
-
-  // Outer chamfer ribbon (45 deg bevel on outer silhouette)
-  const effOuterCh = hasOuter && activeOuterContour && outerEdgeBreak > 0.02
-    ? Math.min(outerEdgeBreak, (zTop - zOuterBot) * 0.45)
-    : 0;
-  const outerTopRimLoop = effOuterCh > 0
-    ? tessellateContour2D(activeOuterContour, activeOuterWallAlw - effOuterCh, { arcSegs: 14, circleSegs: 56 })
-    : outerLoop;
-
-  // Build pocket entries (supporting through-pockets, nested/concentric pockets, and physical end-mill corner radii!)
+  // Build pocket entries (supporting through-pockets, nested/concentric pockets, stepped shoulders, and physical end-mill corner radii!)
   const pocketEntries = [];
   for (const pkt of pocketsMap.values()) {
-    const isThroughPkt = pkt.zFloor <= zMin + 0.05;
-    const zFloor = isThroughPkt ? zMin : clamp(pkt.zFloor, zMin + 0.05, zTop - 0.05);
     const effBoundary = withEffectivePocketCornerRad(pkt.boundary, pkt.toolRad);
     const pktLoop = tessellateContour2D(effBoundary, -pkt.wallAlw, { arcSegs: 14, circleSegs: 56 });
     if (pktLoop.length < 3) continue;
-    // Skip exterior waste-clearing pockets (e.g., corner roughing outside an L-shaped outer profile)
-    // since their entire footprint lies outside the finished outer silhouette.
-    if (hasOuter && outerTopRimLoop.length >= 3) {
-      let sx0 = 0, sy0 = 0;
-      for (const pt of pktLoop) { sx0 += pt[0]; sy0 += pt[1]; }
-      const cPt = [sx0 / pktLoop.length, sy0 / pktLoop.length];
-      const probe = pointInPolygon2D(cPt[0], cPt[1], pktLoop) ? cPt : pktLoop[0];
-      const anyInside = pointInPolygon2D(probe[0], probe[1], outerTopRimLoop)
-        || pktLoop.some((pt) => pointInPolygon2D(pt[0], pt[1], outerTopRimLoop));
-      if (!anyInside) continue;
+
+    let sx0 = 0, sy0 = 0;
+    for (const pt of pktLoop) { sx0 += pt[0]; sy0 += pt[1]; }
+    const cPt = [sx0 / pktLoop.length, sy0 / pktLoop.length];
+    const probe = pointInPolygon2D(cPt[0], cPt[1], pktLoop) ? cPt : pktLoop[0];
+
+    // Find highest outer band covering this pocket (skips exterior waste-clearing pockets outside ALL bands)
+    let hostBandIdx = -1;
+    for (let k = outerBands.length - 1; k >= 0; k--) {
+      const bLoop = k === outerBands.length - 1 ? outerTopRimLoop : outerBands[k].loop;
+      if (
+        pointInPolygon2D(probe[0], probe[1], bLoop) ||
+        pktLoop.some((pt) => pointInPolygon2D(pt[0], pt[1], bLoop))
+      ) {
+        hostBandIdx = k;
+        break;
+      }
     }
+    if (hostBandIdx === -1) continue;
+
+    const hostBand = outerBands[hostBandIdx];
+    const hostZ = hostBand.zTop;
+    if (pkt.zFloor >= hostZ - 0.05) continue;
+
+    const botHit = findOuterBandBottomAt(probe[0], probe[1]);
+    const exitBandIdx = botHit ? botHit.bandIdx : 0;
+    const exitZ = botHit ? botHit.band.zBot : zMin;
+    const isThroughPkt = pkt.zFloor <= exitZ + 0.05;
+    const zFloor = isThroughPkt ? exitZ : clamp(pkt.zFloor, exitZ + 0.05, hostZ - 0.05);
+
     const area = Math.abs(polygonSignedArea(pktLoop));
-    const effInCh = pkt.edgeBreak > 0.02 ? Math.min(pkt.edgeBreak, (zTop - zFloor) * 0.45) : 0;
+    const effInCh = pkt.edgeBreak > 0.02 ? Math.min(pkt.edgeBreak, (hostZ - zFloor) * 0.45) : 0;
     const pktTopRimLoop = effInCh > 0
       ? tessellateContour2D(effBoundary, -pkt.wallAlw + effInCh, { arcSegs: 14, circleSegs: 56 })
       : pktLoop;
@@ -898,7 +1637,9 @@ export function evaluateCadMillState(cad, M, fullCount) {
       sig: contourSignature(pkt.boundary),
       zFloor,
       isThrough: isThroughPkt,
-      hostZ: zTop,
+      hostZ,
+      hostBandIdx,
+      exitBandIdx,
       area,
       loop: pktLoop,
       topRimLoop: pktTopRimLoop,
@@ -915,14 +1656,12 @@ export function evaluateCadMillState(cad, M, fullCount) {
   for (let i = 0; i < pocketEntries.length; i++) {
     const child = pocketEntries[i];
     if (!child.loop.length) continue;
-    // Compute centroid of child pocket
     let sx = 0, sy = 0;
     for (const pt of child.loop) { sx += pt[0]; sy += pt[1]; }
     const cxP = sx / child.loop.length;
     const cyP = sy / child.loop.length;
     const samplePt = pointInPolygon2D(cxP, cyP, child.loop) ? [cxP, cyP] : child.loop[0];
 
-    // Check smallest containing parent pocket (iterate backwards from i-1 down to 0)
     for (let j = i - 1; j >= 0; j--) {
       const parent = pocketEntries[j];
       if (!pointInPolygon2D(samplePt[0], samplePt[1], parent.loop)) continue;
@@ -942,7 +1681,15 @@ export function evaluateCadMillState(cad, M, fullCount) {
     }
   }
 
-  const topLevelPockets = pocketEntries.filter((pe) => pe.isTopLevel);
+  const topLevelPockets = [];
+  for (const pe of pocketEntries) {
+    if (!pe.isTopLevel) continue;
+    if (pe.hostBandIdx === outerBands.length - 1) {
+      topLevelPockets.push(pe);
+    } else {
+      outerBands[pe.hostBandIdx].shoulderHoles.push(pe.topRimLoop);
+    }
+  }
 
   // Classify each composite hole onto its host horizontal surface
   const topFaceHoles = [];
@@ -951,7 +1698,6 @@ export function evaluateCadMillState(cad, M, fullCount) {
 
   // Helper to locate the deepest horizontal surface covering (px, py)
   const findTopHostAt = (px, py) => {
-    // Check smallest (innermost) pockets first
     for (let i = pocketEntries.length - 1; i >= 0; i--) {
       const pe = pocketEntries[i];
       if (!pointInPolygon2D(px, py, pe.loop)) continue;
@@ -964,11 +1710,24 @@ export function evaluateCadMillState(cad, M, fullCount) {
       }
       return { hostZ: pe.zFloor, targetHoleList: pe.floorHoles, insideThrough: false };
     }
-    return { hostZ: zTop, targetHoleList: topFaceHoles, insideThrough: false };
+    const bandHit = findOuterBandTopAt(px, py);
+    if (!bandHit) {
+      return { hostZ: zTop, targetHoleList: null, insideThrough: true };
+    }
+    if (bandHit.bandIdx === outerBands.length - 1) {
+      return { hostZ: zTop, targetHoleList: topFaceHoles, insideThrough: false };
+    }
+    return { hostZ: bandHit.band.zTop, targetHoleList: bandHit.band.shoulderHoles, insideThrough: false };
   };
 
   for (const pe of pocketEntries) {
-    if (pe.isThrough) bottomCutouts.push(pe.loop);
+    if (pe.isThrough) {
+      if (pe.exitBandIdx === 0) {
+        bottomCutouts.push(pe.loop);
+      } else {
+        outerBands[pe.exitBandIdx].overhangHoles.push(pe.loop);
+      }
+    }
   }
 
   for (const h of holesMap.values()) {
@@ -980,6 +1739,16 @@ export function evaluateCadMillState(cad, M, fullCount) {
     const { hostZ, targetHoleList, insideThrough } = findTopHostAt(h.x, h.y);
     if (insideThrough || !targetHoleList) continue;
 
+    let cylDepth = h.cylDepth;
+    if (h.fixedBotZ != null) {
+      if (hostZ <= h.fixedBotZ + 0.05) continue; // Faced away
+      cylDepth = Math.max(0.1, hostZ - h.fixedBotZ);
+    }
+
+    const botHit = findOuterBandBottomAt(h.x, h.y);
+    const exitBandIdx = botHit ? botHit.bandIdx : 0;
+    const exitZ = botHit ? botHit.band.zBot : zMin;
+
     const rimLoop = tessellateContour2D(
       { shape: 'circle', cx: h.x, cy: h.y, dia: rRim * 2 },
       0,
@@ -987,28 +1756,33 @@ export function evaluateCadMillState(cad, M, fullCount) {
     );
     targetHoleList.push(rimLoop);
 
-    const effDepth = Math.max(h.cylDepth, h.spotDepth);
+    const effDepth = Math.max(cylDepth, h.spotDepth);
     const holeBotZ = hostZ - effDepth;
-    const isThrough = rCyl > 0.1 && holeBotZ <= zMin + 0.05;
+    const isThrough = rCyl > 0.1 && holeBotZ <= exitZ + 0.05;
     if (isThrough) {
       const botLoop = tessellateContour2D(
         { shape: 'circle', cx: h.x, cy: h.y, dia: rCyl * 2 },
         0,
         { circleSegs: 36 }
       );
-      bottomCutouts.push(botLoop);
+      if (exitBandIdx === 0) {
+        bottomCutouts.push(botLoop);
+      } else {
+        outerBands[exitBandIdx].overhangHoles.push(botLoop);
+      }
     }
 
     holeMeshList.push({
       x: h.x,
       y: h.y,
       hostZ,
+      zBot: exitZ,
       rRim,
       rCyl,
       rSpot,
       spotDepth: h.spotDepth,
       spotAngle: h.spotAngle,
-      cylDepth: h.cylDepth,
+      cylDepth,
       tipAngle: h.tipAngle,
       isTapped: h.isTapped,
       isThrough,
@@ -1016,27 +1790,39 @@ export function evaluateCadMillState(cad, M, fullCount) {
     });
   }
 
-  // Classify Op 1 inherited bottom pockets (flipped onto underside zMin!)
+  // Classify Op 1 inherited bottom pockets (flipped onto underside zMin when NOT same-side!)
   const inheritedBottomPockets = [];
-  const rawBottomPkts = Array.isArray(cad.inherited_bottom_pockets) ? cad.inherited_bottom_pockets : [];
+  const rawBottomPkts =
+    !isSameSide && Array.isArray(cad.inherited_bottom_pockets) ? cad.inherited_bottom_pockets : [];
   for (const bp of rawBottomPkts) {
     if (!bp || !bp.boundary) continue;
     const bpLoop = tessellateContour2D(bp.boundary, 0, { arcSegs: 14, circleSegs: 48 });
     if (bpLoop.length < 3) continue;
-    const zCeil = clamp(typeof bp.z_top === 'number' ? bp.z_top : zMin + 5, zMin + 0.1, zTop - 0.1);
+    let sx = 0, sy = 0;
+    for (const pt of bpLoop) { sx += pt[0]; sy += pt[1]; }
+    const cPt = [sx / bpLoop.length, sy / bpLoop.length];
+    const probe = pointInPolygon2D(cPt[0], cPt[1], bpLoop) ? cPt : bpLoop[0];
+    const botHit = findOuterBandBottomAt(probe[0], probe[1]);
+    const bpZBot = botHit ? botHit.band.zBot : zMin;
+    const zCeil = clamp(typeof bp.z_top === 'number' ? bp.z_top : bpZBot + 5, bpZBot + 0.1, zTop - 0.1);
     const bpIslands = (Array.isArray(bp.islands) ? bp.islands : [])
       .map((ic) => tessellateContour2D(ic, 0, { arcSegs: 14, circleSegs: 48 }))
       .filter((l) => l.length >= 3);
-    bottomCutouts.push(bpLoop);
+    if (!botHit || botHit.bandIdx === 0) {
+      bottomCutouts.push(bpLoop);
+    } else {
+      botHit.band.overhangHoles.push(bpLoop);
+    }
     inheritedBottomPockets.push({
       loop: bpLoop,
+      zBot: bpZBot,
       zCeil,
       islands: bpIslands,
       ceilHoles: [],
     });
   }
 
-  // Classify Op 1 inherited through-pockets (non-circular flipped through slots, rects, polygons!)
+  // Classify Op 1 inherited through-pockets (non-circular flipped/same-side through slots, rects, polygons!)
   const inheritedThroughPockets = [];
   const rawInheritedThroughPkts = Array.isArray(cad.inherited_through_pockets)
     ? cad.inherited_through_pockets
@@ -1062,28 +1848,33 @@ export function evaluateCadMillState(cad, M, fullCount) {
     const cyP = sy / tpLoop.length;
     const probe = pointInPolygon2D(cxP, cyP, tpLoop) ? [cxP, cyP] : tpLoop[0];
 
-    // Bottom opening: either through an inherited bottom pocket ceiling or directly through zMin
+    // Bottom opening: either through an inherited bottom pocket ceiling or lowest outer band at probe
     let zBotStart = zMin;
     const hitBotPkt = inheritedBottomPockets.find((bp) => pointInPolygon2D(probe[0], probe[1], bp.loop));
     if (hitBotPkt) {
       zBotStart = hitBotPkt.zCeil;
       hitBotPkt.ceilHoles.push(tpLoop);
     } else {
-      bottomCutouts.push(tpLoop);
+      const botHit = findOuterBandBottomAt(probe[0], probe[1]);
+      if (!botHit) continue;
+      zBotStart = botHit.band.zBot;
+      if (botHit.bandIdx === 0) {
+        bottomCutouts.push(tpLoop);
+      } else {
+        botHit.band.overhangHoles.push(tpLoop);
+      }
     }
 
     const tpIslands = (Array.isArray(tp.islands) ? tp.islands : [])
       .map((ic) => tessellateContour2D(ic, 0, { arcSegs: 14, circleSegs: 48 }))
       .filter((l) => l.length >= 3);
 
-    // If an un-faced Op 2 carrier tab cap still covers inherited_z_split, cap the through-slot cleanly
-    // at the split plane so the face mill breaks it open on screen; once faced (or no cap), punch all the way through!
-    if (hasUnfacedCapOverInherited && !tp.punch_cap) {
-      const zCeil = clamp(
-        typeof tp.z_top === 'number' ? tp.z_top : inheritedSplitZ,
-        zBotStart + 0.1,
-        zTop - 0.05
-      );
+    // On Z-flip with an un-faced carrier tab cap above tp.z_top (typically 0.0), cap the through-slot cleanly
+    // so the face mill breaks it open on screen; once faced (or same-side reclamp), punch all the way through!
+    const tpCapZ = typeof tp.z_top === 'number' ? tp.z_top : inheritedSplitZ;
+    const capCoversThrough = !isSameSide && !tp.punch_cap && !topBand.isMachined && zTop > tpCapZ + 0.05;
+    if (capCoversThrough) {
+      const zCeil = clamp(tpCapZ, zBotStart + 0.1, zTop - 0.05);
       inheritedThroughPockets.push({
         loop: tpLoop,
         zBot: zBotStart,
@@ -1105,7 +1896,7 @@ export function evaluateCadMillState(cad, M, fullCount) {
     }
   }
 
-  // Classify Op 1 inherited through-holes (punched through bottom, pocket floors, and faced top!)
+  // Classify Op 1 inherited through-holes (punched through bottom, pocket floors, step shoulders, and faced top!)
   const inheritedThroughMeshList = [];
   const rawInheritedHoles = Array.isArray(cad.inherited_through_holes) ? cad.inherited_through_holes : [];
   for (const th of rawInheritedHoles) {
@@ -1113,7 +1904,6 @@ export function evaluateCadMillState(cad, M, fullCount) {
     const tx = th.x || 0;
     const ty = th.y || 0;
     const r = th.dia * 0.5;
-    // Skip if already covered by an Op 2 hole of >= dia at same XY or inside an inherited through-pocket
     const dupHole = holeMeshList.some(
       (hm) => Math.hypot(hm.x - tx, hm.y - ty) < 0.2 && hm.rCyl >= r - 0.05
     );
@@ -1125,21 +1915,25 @@ export function evaluateCadMillState(cad, M, fullCount) {
 
     const thLoop = tessellateContour2D({ shape: 'circle', cx: tx, cy: ty, dia: th.dia }, 0, { circleSegs: 44 });
 
-    // Check if bottom opening falls inside an inherited bottom pocket ceiling or directly on bottom face
     let zBotStart = zMin;
     const hitBotPkt = inheritedBottomPockets.find((bp) => pointInPolygon2D(tx, ty, bp.loop));
     if (hitBotPkt) {
       zBotStart = hitBotPkt.zCeil;
       hitBotPkt.ceilHoles.push(thLoop);
     } else {
-      bottomCutouts.push(thLoop);
+      const botHit = findOuterBandBottomAt(tx, ty);
+      if (!botHit) continue;
+      zBotStart = botHit.band.zBot;
+      if (botHit.bandIdx === 0) {
+        bottomCutouts.push(thLoop);
+      } else {
+        botHit.band.overhangHoles.push(thLoop);
+      }
     }
 
     const { hostZ, targetHoleList, insideThrough } = findTopHostAt(tx, ty);
     if (insideThrough) continue;
 
-    // Punch Op 1 through-holes all the way through the current top surface (even pre-facing cap!)
-    // so datum bores are visibly open beneath the touch probe / dial indicator during Op 2 setup.
     if (targetHoleList) targetHoleList.push(thLoop);
     inheritedThroughMeshList.push({ loop: thLoop, zBot: zBotStart, zTop: hostZ, capped: false });
   }
@@ -1149,7 +1943,9 @@ export function evaluateCadMillState(cad, M, fullCount) {
     xMin, yMin, zMin, xMax, yMax, zMax,
     zTop,
     wasFaced,
+    isSameSide,
     stockRect,
+    outerBands,
     hasOuter,
     hasCarrierTab,
     hasUnfacedCapOverInherited,
@@ -1188,15 +1984,7 @@ export function buildCadMillMesh(cad, M, fullCount, theme = 'dark') {
     zMin,
     zTop,
     wasFaced,
-    stockRect,
-    hasOuter,
-    hasCarrierTab,
-    hasUnfacedCapOverInherited,
-    inheritedSplitZ,
-    inheritedLowerLoop,
-    zOuterBot,
-    effOuterCh,
-    outerLoop,
+    outerBands,
     outerTopRimLoop,
     pocketEntries,
     topLevelPockets,
@@ -1224,35 +2012,39 @@ export function buildCadMillMesh(cad, M, fullCount, theme = 'dark') {
 
   // 2. Emit Top Face (z = zTop) minus top-level pockets & top-face holes
   const topHoles = [...topLevelPockets.map((pe) => pe.topRimLoop), ...topFaceHoles];
-  mb.addHorizontalFace(outerTopRimLoop, topHoles, zTop, true, topColor);
+  mb.addHorizontalDifferenceFace(outerTopRimLoop, topHoles, zTop, true, topColor);
   mb.addEdgeLoop2D(outerTopRimLoop, zTop);
 
-  // 3. Outer Chamfer Ribbon + Outer Vertical Wall
-  if (effOuterCh > 0) {
-    mb.addChamferRibbon(outerLoop, zTop - effOuterCh, outerTopRimLoop, zTop, true, COL_CHAMFER);
-    mb.addEdgeLoop2D(outerLoop, zTop - effOuterCh);
+  // 3. Multi-Tier Outer Chamfer Ribbons, Exterior Vertical Walls & Step/Overhang Shoulders
+  for (let bIdx = 0; bIdx < outerBands.length; bIdx++) {
+    const b = outerBands[bIdx];
+    const wallTopZ = b.zTop - b.effCh;
+    if (b.effCh > 0) {
+      mb.addChamferRibbon(b.loop, wallTopZ, b.topRimLoop, b.zTop, true, COL_CHAMFER);
+      mb.addEdgeLoop2D(b.loop, wallTopZ);
+    }
+    mb.addExtrudedWall(b.loop, b.zBot, wallTopZ, true, b.isMachined ? COL_WALL : COL_SKIRT, !b.isMachined);
+    mb.addEdgeLoop2D(b.loop, b.zBot);
+    if (bIdx < outerBands.length - 1) {
+      mb.addEdgeLoop2D(b.effCh > 0 ? b.topRimLoop : b.loop, b.zTop);
+    }
   }
-  mb.addExtrudedWall(outerLoop, zOuterBot, zTop - effOuterCh, true, hasOuter ? COL_WALL : COL_SKIRT, !hasOuter);
-  mb.addEdgeLoop2D(outerLoop, zOuterBot);
 
-  // 4. Lower Body: Carrier Tab (Op 1) OR Pre-Machined Inherited Outer (Op 2 before facing) OR Clean Bottom Face
-  if (hasCarrierTab) {
-    mb.addHorizontalFace(stockRect, [outerLoop], zOuterBot, true, COL_TAB_TOP);
-    mb.addEdgeLoop2D(stockRect, zOuterBot);
-    mb.addExtrudedWall(stockRect, zMin, zOuterBot, true, COL_SKIRT, true);
-    mb.addHorizontalFace(stockRect, bottomCutouts, zMin, false, COL_BOTTOM);
-    mb.addEdgeLoop2D(stockRect, zMin);
-  } else if (hasUnfacedCapOverInherited && inheritedLowerLoop) {
-    // Downward overhang shoulder where square un-faced allowance meets Op 1's finished rounded outer wall
-    mb.addHorizontalFace(stockRect, [inheritedLowerLoop], inheritedSplitZ, false, COL_TAB_TOP);
-    mb.addEdgeLoop2D(inheritedLowerLoop, inheritedSplitZ);
-    mb.addExtrudedWall(inheritedLowerLoop, zMin, inheritedSplitZ, true, COL_WALL, false);
-    mb.addHorizontalFace(inheritedLowerLoop, bottomCutouts, zMin, false, COL_BOTTOM);
-    mb.addEdgeLoop2D(inheritedLowerLoop, zMin);
-  } else {
-    mb.addHorizontalFace(outerLoop, bottomCutouts, zMin, false, COL_BOTTOM);
-    mb.addEdgeLoop2D(outerLoop, zMin);
+  for (let bIdx = 0; bIdx < outerBands.length - 1; bIdx++) {
+    const lo = outerBands[bIdx];
+    const hi = outerBands[bIdx + 1];
+    const zStep = lo.zTop;
+    const loTopLoop = lo.effCh > 0 ? lo.topRimLoop : lo.loop;
+    // Upward-facing step / carrier-tab shoulder: (lo \ hi) minus holes/pockets on this shelf
+    mb.addHorizontalDifferenceFace(loTopLoop, [hi.loop, ...lo.shoulderHoles], zStep, true, COL_TAB_TOP);
+    // Downward-facing overhang shoulder (e.g. unfaced cap or wider upper band over narrower lower band): (hi \ lo)
+    mb.addHorizontalDifferenceFace(hi.loop, [loTopLoop, ...hi.overhangHoles], zStep, false, COL_TAB_TOP);
   }
+
+  // 4. Bottom Face at z = zMin (bottommost band minus bottom cutouts)
+  const bottomOuterLoop = outerBands[0].loop;
+  mb.addHorizontalDifferenceFace(bottomOuterLoop, bottomCutouts, zMin, false, COL_BOTTOM);
+  mb.addEdgeLoop2D(bottomOuterLoop, zMin);
 
   // 5. Top & Nested Pockets, Inner Chamfer Ribbons, Floors, and Islands
   for (const pe of pocketEntries) {
@@ -1285,18 +2077,19 @@ export function buildCadMillMesh(cad, M, fullCount, theme = 'dark') {
     }
   }
 
-  // 5b. Inherited Bottom Pockets (Op 1 flipped pockets visible on underside zMin of Op 2!)
+  // 5b. Inherited Bottom Pockets (Op 1 flipped pockets visible on underside of Op 2!)
   for (const bp of inheritedBottomPockets) {
-    mb.addEdgeLoop2D(bp.loop, zMin);
-    mb.addExtrudedWall(bp.loop, zMin, bp.zCeil, false, COL_WALL, false);
+    const bpZBot = typeof bp.zBot === 'number' ? bp.zBot : zMin;
+    mb.addEdgeLoop2D(bp.loop, bpZBot);
+    mb.addExtrudedWall(bp.loop, bpZBot, bp.zCeil, false, COL_WALL, false);
     mb.addEdgeLoop2D(bp.loop, bp.zCeil);
     const ceilCutouts = [...bp.islands, ...bp.ceilHoles];
     // Underside pocket ceiling faces DOWNWARD (-Z)
     mb.addHorizontalFace(bp.loop, ceilCutouts, bp.zCeil, false, COL_POCKET_FLOOR);
     for (const islLoop of bp.islands) {
-      mb.addExtrudedWall(islLoop, zMin, bp.zCeil, true, COL_BOSS_WALL, false);
-      mb.addHorizontalFace(islLoop, [], zMin, false, COL_BOTTOM);
-      mb.addEdgeLoop2D(islLoop, zMin);
+      mb.addExtrudedWall(islLoop, bpZBot, bp.zCeil, true, COL_BOSS_WALL, false);
+      mb.addHorizontalFace(islLoop, [], bpZBot, false, COL_BOTTOM);
+      mb.addEdgeLoop2D(islLoop, bpZBot);
       mb.addEdgeLoop2D(islLoop, bp.zCeil);
     }
   }
@@ -1369,21 +2162,22 @@ export function buildCadMillMesh(cad, M, fullCount, theme = 'dark') {
     if (hm.rCyl > 0.05) {
       const cylLoop = tessellateContour2D({ shape: 'circle', cx: hm.x, cy: hm.y, dia: hm.rCyl * 2 }, 0, { circleSegs: segs });
       const targetBot = hm.hostZ - hm.cylDepth;
+      const holeExitZ = typeof hm.zBot === 'number' ? hm.zBot : zMin;
 
       if (hm.isThrough) {
-        mb.addExtrudedWall(cylLoop, zMin, cylTopZ, false, wallCol, false);
-        mb.addEdgeLoop2D(cylLoop, zMin);
+        mb.addExtrudedWall(cylLoop, holeExitZ, cylTopZ, false, wallCol, false);
+        mb.addEdgeLoop2D(cylLoop, holeExitZ);
       } else {
         const hasConeTip = hm.tipAngle < 175;
         const tipH = hasConeTip
           ? hm.rCyl / Math.tan(((hm.tipAngle * 0.5) * Math.PI) / 180)
           : 0;
-        const wallBotZ = clamp(targetBot + tipH, zMin + 0.05, cylTopZ);
+        const wallBotZ = clamp(targetBot + tipH, holeExitZ + 0.05, cylTopZ);
         if (cylTopZ > wallBotZ + 0.02) {
           mb.addExtrudedWall(cylLoop, wallBotZ, cylTopZ, false, wallCol, false);
         }
         if (hasConeTip) {
-          const tipZ = clamp(targetBot, zMin + 0.02, wallBotZ);
+          const tipZ = clamp(targetBot, holeExitZ + 0.02, wallBotZ);
           addConicalHoleBottom(mb, hm.x, hm.y, hm.rCyl, wallBotZ, tipZ, segs, wallCol);
         } else {
           mb.addHorizontalFace(cylLoop, [], wallBotZ, true, wallCol);
@@ -1628,7 +2422,7 @@ export function buildFixtureSolidAndEdgeMesh(M, fullCount, theme = 'dark') {
   const gap = 0.05;
 
   const reseated = M.reseat_at_segment != null && fullCount >= M.reseat_at_segment;
-  const inhBounds = contourBounds2D(M.cad?.inherited_outer);
+  const inhBounds = contourBounds2D(M.cad?.inherited_outer || M.cad?.inherited_outers?.[0]?.contour);
 
   const closedYMax = typeof M.rear_jaw_y_mm === 'number' ? M.rear_jaw_y_mm : yMax;
   const closedYMin = typeof M.front_jaw_y_mm === 'number' ? M.front_jaw_y_mm : yMin;
