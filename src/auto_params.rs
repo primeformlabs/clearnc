@@ -21,11 +21,12 @@
 //!    `bore_finish`, `groove`, `thread`, `corner_break`, `part_off`, `part_transfer`, centerline
 //!    `center_drill`/`drill`/`ream`/`tap`).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::f64::consts::PI;
 
 use serde::{Deserialize, Serialize};
 
+use crate::ast::{MacroDecl, ProgramAst, Stmt};
 use crate::expander::{EvalVal, EvaluatedContour, EvaluatedProfile, ExpandedOp, ExpandedProgram};
 use crate::machines::MachineProfile;
 use crate::motion::MotionPlan;
@@ -60,6 +61,69 @@ pub struct AutoDerivedOp {
     /// directly onto the op's `spindle` / `part_transfer` motion-plan move.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_rpm_cap: Option<f64>,
+}
+
+/// Single omitted parameter that ClearNC computed automatically for an operation.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AutoAppliedParam {
+    pub key: String,
+    pub value: String,
+    pub reason: String,
+}
+
+/// Comparison of a single explicit user parameter against ClearNC's physics/standard default.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ExplicitParamDiff {
+    pub key: String,
+    pub user_value: String,
+    pub auto_value: String,
+    pub delta_pct: Option<f64>,
+    /// `"same"` | `"conservative"` | `"aggressive"` | `"custom"`
+    pub verdict: String,
+    /// `"op"` | `"step_default"` | `"setup_default"` | `"auto"`
+    pub source_origin: String,
+    pub reason: String,
+}
+
+/// Per-operation audit of auto-applied parameters and explicit overrides vs. ClearNC physics defaults.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct OpDefaultsAudit {
+    pub setup_index: usize,
+    pub setup_title: String,
+    pub step_index: usize,
+    pub step_title: String,
+    pub op_index: usize,
+    pub op_kind: String,
+    pub source_line: usize,
+    pub tool_name: String,
+    pub auto_applied: Vec<AutoAppliedParam>,
+    pub explicit_diffs: Vec<ExplicitParamDiff>,
+}
+
+/// Step-level boilerplate suggestion when >= 3 distinct ops in the same step repeat identical
+/// explicit cutting/strategy `key: value` pairs.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct StepDefaultsSuggestion {
+    pub setup_title: String,
+    pub step_title: String,
+    pub op_kind: String,
+    pub repeat_count: usize,
+    pub keys: Vec<String>,
+    pub source_lines: Vec<usize>,
+    pub message: String,
+}
+
+/// Program-wide Auto-Defaults transparency & diff audit returned in `CompileResult::auto_defaults_audit`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct AutoDefaultsAudit {
+    pub total_ops: usize,
+    pub redundant_count: usize,
+    pub conservative_count: usize,
+    pub aggressive_count: usize,
+    pub custom_count: usize,
+    pub auto_applied_count: usize,
+    pub ops: Vec<OpDefaultsAudit>,
+    pub step_suggestions: Vec<StepDefaultsSuggestion>,
 }
 
 /// Apply all applicable auto-defaults (turning + milling) for `prog`'s flavor in natural
@@ -3366,4 +3430,1420 @@ fn fmt_trim3(v: f64) -> String {
 fn fmt_trim(v: f64) -> String {
     let s = format!("{:.2}", round2(v));
     s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+fn round1(v: f64) -> f64 {
+    let r = (v * 10.0).round() / 10.0;
+    if r == 0.0 { 0.0 } else { r }
+}
+
+// ============================================================================
+// Auto-Defaults Transparency & Diff Audit
+// ============================================================================
+
+/// Cutting/strategy keys stripped from milling ops when computing the pure-Auto physics baseline.
+const MILLING_STRIP_KEYS: &[&str] = &[
+    "speed",
+    "feed",
+    "step_down",
+    "step_over",
+    "peck",
+    "entry",
+    "lead_in",
+    "coolant",
+    "passes",
+    "spring_pass",
+];
+
+/// Canonical deterministic order for audited milling explicit parameters.
+const MILLING_AUDIT_KEYS: &[&str] = &[
+    "speed",
+    "feed",
+    "step_down",
+    "step_over",
+    "peck",
+    "entry",
+    "lead_in",
+    "leave_wall",
+    "leave_floor",
+    "comp_mode",
+    "cut_direction",
+    "coolant",
+    "passes",
+    "spring_pass",
+];
+
+/// Cutting/strategy keys stripped from turning ops when computing the pure-Auto physics baseline.
+const TURNING_STRIP_KEYS: &[&str] = &[
+    "speed",
+    "feed",
+    "doc",
+    "depth_of_cut",
+    "leave_dia",
+    "leave_x",
+    "leave_z",
+    "peck",
+    "infeed",
+    "first_pass",
+    "min_pass",
+    "finish_allowance",
+    "spring_passes",
+    "run_in",
+    "slow_feed_below",
+    "sync_rpm",
+    "coolant",
+];
+
+/// Canonical deterministic order for audited turning explicit parameters.
+const TURNING_AUDIT_KEYS: &[&str] = &[
+    "speed",
+    "feed",
+    "doc",
+    "depth_of_cut",
+    "leave_dia",
+    "leave_x",
+    "leave_z",
+    "peck",
+    "infeed",
+    "first_pass",
+    "min_pass",
+    "finish_allowance",
+    "spring_passes",
+    "run_in",
+    "slow_feed_below",
+    "sync_rpm",
+    "coolant",
+];
+
+/// Audit every milling/drilling/turning operation in a pre-auto `ExpandedProgram`, comparing
+/// explicit cutting/strategy parameters against ClearNC's exact physics & standard defaults and
+/// reporting omitted parameters that ClearNC computed automatically.
+pub fn audit_program_defaults(prog: &ExpandedProgram) -> AutoDefaultsAudit {
+    audit_program_defaults_with_context(prog, None, None, None)
+}
+
+/// Full-context Auto-Defaults audit called during compilation.
+///
+/// - `prog_before_auto`: expanded program snapshot taken immediately BEFORE `apply_auto_params`.
+/// - `ast`: optional parsed `ProgramAst` used to attribute each explicit key to `"op"`,
+///   `"step_default"`, or `"setup_default"`.
+/// - `machine`: optional resolved `MachineProfile` matching the one passed to `apply_auto_params`.
+/// - `auto_derived_ops`: optional slice returned by `apply_auto_params` on the real program
+///   (if `None`, computed on an internal clone).
+pub fn audit_program_defaults_with_context(
+    prog_before_auto: &ExpandedProgram,
+    ast: Option<&ProgramAst>,
+    machine: Option<&MachineProfile>,
+    auto_derived_ops: Option<&[AutoDerivedOp]>,
+) -> AutoDefaultsAudit {
+    let mut audit = AutoDefaultsAudit::default();
+    if !matches!(
+        prog_before_auto.flavor.as_str(),
+        "mill_3axis" | "mill_5axis" | "lathe" | "mill_turn"
+    ) {
+        return audit;
+    }
+
+    // 1. Obtain actual auto-derived ops for `auto_applied` (exact values emitted by ClearNC).
+    let owned_actual_auto;
+    let actual_auto_slice: &[AutoDerivedOp] = match auto_derived_ops {
+        Some(slice) => slice,
+        None => {
+            let mut tmp = prog_before_auto.clone();
+            owned_actual_auto = apply_auto_params(&mut tmp, machine);
+            &owned_actual_auto
+        }
+    };
+    let mut actual_auto_by_key: HashMap<(usize, usize, usize), &AutoDerivedOp> = HashMap::new();
+    for aop in actual_auto_slice {
+        actual_auto_by_key.insert((aop.setup_index, aop.step_index, aop.op_index), aop);
+    }
+
+    // 2. Build a shadow baseline clone with cutting/strategy keys stripped and run the EXACT
+    //    same `apply_auto_params` physics engine so `auto_value` is 100% consistent with what
+    //    ClearNC emits when parameters are omitted.
+    let mut baseline_prog = prog_before_auto.clone();
+    strip_baseline_cutting_params(&mut baseline_prog);
+    let baseline_auto_ops = apply_auto_params(&mut baseline_prog, machine);
+    let mut baseline_auto_by_key: HashMap<(usize, usize, usize), &AutoDerivedOp> = HashMap::new();
+    for bop in &baseline_auto_ops {
+        baseline_auto_by_key.insert((bop.setup_index, bop.step_index, bop.op_index), bop);
+    }
+
+    // 3. Collect AST parameter origins (`"op"` | `"step_default"` | `"setup_default"`).
+    let ast_origins = ast.map(collect_ast_param_origins).unwrap_or_default();
+
+    let mech = turning_geom::material_mechanics(&prog_before_auto.material);
+    let mat_label = format_material_label(prog_before_auto, mech.name);
+    let machine_max_rpm = machine
+        .map(|m| m.kinematics.max_spindle_rpm as f64)
+        .filter(|&r| r > 100.0)
+        .unwrap_or_else(|| match prog_before_auto.flavor.as_str() {
+            "lathe" => 3500.0,
+            "mill_turn" => 6000.0,
+            _ => 12000.0,
+        });
+
+    let mut op_audits: Vec<OpDefaultsAudit> = Vec::new();
+    // Track per-(setup_index, step_index, op_kind) op-level explicit keys for boilerplate detection.
+    struct StepGroupEntry {
+        setup_title: String,
+        step_title: String,
+        op_kind: String,
+        // key -> list of (source_line, canonical_user_value, verdict)
+        key_occurrences: BTreeMap<String, Vec<(usize, String, String)>>,
+    }
+    let mut step_groups: BTreeMap<(usize, usize, String), StepGroupEntry> = BTreeMap::new();
+
+    for (s_idx, setup) in prog_before_auto.setups.iter().enumerate() {
+        let baseline_setup = baseline_prog.setups.get(s_idx);
+        let setup_max_rpm = q_val(setup.safety.get("max_spindle"), &[Dimension::SpindleSpeed])
+            .unwrap_or(machine_max_rpm)
+            .min(machine_max_rpm);
+        let setup_cut_dir = setup
+            .safety
+            .get("cut_direction")
+            .and_then(EvalVal::as_str)
+            .map(str::to_string);
+
+        // Track prior pockets in this setup so `rest_pocket` knows inherited leave_wall/leave_floor.
+        let mut prior_pocket_leaves: HashMap<(Option<String>, String), (Option<f64>, Option<f64>)> =
+            HashMap::new();
+        let mut turned_od_profiles: Vec<String> = Vec::new();
+        let stock_spec = turning_geom::resolve_turning_stock(&prog_before_auto.stock, 40.0);
+        let stock_dia = stock_spec.envelope_dia_mm.max(5.0);
+
+        for (st_idx, step) in setup.steps.iter().enumerate() {
+            let baseline_step = baseline_setup.and_then(|bs| bs.steps.get(st_idx));
+            for (op_pos, op) in step.ops.iter().enumerate() {
+                let tool_key = if op.kind == "part_transfer" {
+                    "part_off_tool"
+                } else {
+                    "tool"
+                };
+                let tool_name = op
+                    .fields
+                    .get(tool_key)
+                    .and_then(EvalVal::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let tool = prog_before_auto.tools.get(&tool_name);
+
+                let is_mill = is_auto_milling_op(&prog_before_auto.flavor, op, tool);
+                let is_turn = !is_mill && is_auto_turning_op(&prog_before_auto.flavor, op, tool);
+                if !is_mill && !is_turn {
+                    continue;
+                }
+
+                let baseline_op = baseline_step.and_then(|bst| bst.ops.get(op_pos));
+                let actual_aop = actual_auto_by_key
+                    .get(&(setup.index, step.index, op.op_index))
+                    .copied();
+                let baseline_bop = baseline_auto_by_key
+                    .get(&(setup.index, step.index, op.op_index))
+                    .copied();
+
+                let origin_map = ast_origins.get(&(
+                    setup.index,
+                    step.index,
+                    op.span.line,
+                    op.kind.clone(),
+                ));
+                let resolve_origin = |key: &str| -> String {
+                    origin_map
+                        .and_then(|m| m.get(key))
+                        .copied()
+                        .unwrap_or("op")
+                        .to_string()
+                };
+
+                // 3a. Omitted params auto-applied by ClearNC on the real program.
+                let auto_applied: Vec<AutoAppliedParam> = actual_aop
+                    .map(|aop| {
+                        aop.fields
+                            .iter()
+                            .map(|f| AutoAppliedParam {
+                                key: f.field.clone(),
+                                value: f.value.clone(),
+                                reason: f.reason.clone(),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
+                // 3b. Explicit cutting/strategy parameter diffs vs. physics/standard defaults.
+                let mut explicit_diffs: Vec<ExplicitParamDiff> = Vec::new();
+                let wp_key = op.work_plane.as_ref().map(|w| w.name.clone());
+                let contour_name = op
+                    .fields
+                    .get("boundary")
+                    .or_else(|| op.fields.get("contour"))
+                    .and_then(EvalVal::as_str)
+                    .map(str::to_string);
+
+                if is_mill {
+                    if let Some(tool_map) = tool {
+                        let tdia = resolve_tool_dia(tool_map, op);
+                        let eff_dia = if matches!(op.kind.as_str(), "chamfer" | "edge_break") {
+                            (tdia * 0.75).max(1.5)
+                        } else {
+                            tdia
+                        };
+                        let flutes = tool_map
+                            .get("flutes")
+                            .and_then(EvalVal::as_qty)
+                            .map(|q| q.value)
+                            .unwrap_or_else(|| turning_geom::default_milling_flutes(&op.kind))
+                            .max(1.0);
+                        let tool_tag = format_milling_tool_tag(tool_map, tdia, flutes, &op.kind);
+
+                        // Effective baseline step_over% for concise step_down reason context
+                        let baseline_ae_tag = baseline_op
+                            .and_then(|b| b.fields.get("step_over"))
+                            .and_then(EvalVal::as_qty)
+                            .map(|q| {
+                                if q.dimension == Dimension::Percent {
+                                    format!(" · {:.0}% ae", q.value)
+                                } else {
+                                    format!(" · {}mm ae", fmt_trim(q.value))
+                                }
+                            })
+                            .unwrap_or_default();
+
+                        // Effective RPM on user op for feed unit conversions (mm/rev or mm/tooth -> mm/min)
+                        let user_or_base_rpm = op
+                            .fields
+                            .get("speed")
+                            .or_else(|| baseline_op.and_then(|b| b.fields.get("speed")))
+                            .and_then(EvalVal::as_qty)
+                            .map(|q| match q.dimension {
+                                Dimension::SpindleSpeed => q.value.max(1.0),
+                                Dimension::SurfaceSpeed => {
+                                    ((1000.0 * q.value.max(0.1)) / (PI * eff_dia)).min(setup_max_rpm)
+                                }
+                                _ => 1000.0,
+                            })
+                            .unwrap_or(1000.0);
+
+                        let prior_leaves = contour_name
+                            .as_ref()
+                            .and_then(|cn| prior_pocket_leaves.get(&(wp_key.clone(), cn.clone())))
+                            .copied();
+
+                        for &key in MILLING_AUDIT_KEYS {
+                            let Some(user_val) = op.fields.get(key) else {
+                                continue;
+                            };
+                            let source_origin = resolve_origin(key);
+                            let base_val = baseline_op.and_then(|b| b.fields.get(key));
+                            let base_field = baseline_bop
+                                .and_then(|b| b.fields.iter().find(|f| f.field == key));
+
+                            let diff_opt = match key {
+                                "speed" => base_val.and_then(|bv| {
+                                    let auto_rpm = bv.as_qty().map(|q| q.value)?;
+                                    let user_rpm = match user_val.as_qty()? {
+                                        q if q.dimension == Dimension::SpindleSpeed => q.value,
+                                        q if q.dimension == Dimension::SurfaceSpeed => {
+                                            ((1000.0 * q.value) / (PI * eff_dia)).min(setup_max_rpm)
+                                        }
+                                        _ => return None,
+                                    };
+                                    let auto_vc = (PI * eff_dia * auto_rpm) / 1000.0;
+                                    let (delta_pct, verdict) =
+                                        numeric_diff_verdict(user_rpm, auto_rpm, false);
+                                    Some(ExplicitParamDiff {
+                                        key: key.into(),
+                                        user_value: format_eval_val(user_val),
+                                        auto_value: base_field
+                                            .map(|f| f.value.clone())
+                                            .unwrap_or_else(|| format_eval_val(bv)),
+                                        delta_pct,
+                                        verdict,
+                                        source_origin,
+                                        reason: format!(
+                                            "{mat_label} · {tool_tag} · balanced Vc={auto_vc:.0} m/min"
+                                        ),
+                                    })
+                                }),
+                                "feed" => base_val.and_then(|bv| {
+                                    let auto_vf = bv.as_qty().map(|q| q.value)?;
+                                    let user_vf = match user_val.as_qty()? {
+                                        q if q.dimension == Dimension::FeedPerMin => q.value,
+                                        q if q.dimension == Dimension::FeedPerRev => {
+                                            q.value * user_or_base_rpm
+                                        }
+                                        q if q.dimension == Dimension::FeedPerTooth => {
+                                            q.value * user_or_base_rpm * flutes
+                                        }
+                                        _ => return None,
+                                    };
+                                    let (delta_pct, verdict) =
+                                        numeric_diff_verdict(user_vf, auto_vf, false);
+                                    let base_rpm = baseline_op
+                                        .and_then(|b| b.fields.get("speed"))
+                                        .and_then(EvalVal::as_qty)
+                                        .map(|q| q.value)
+                                        .unwrap_or(user_or_base_rpm)
+                                        .max(1.0);
+                                    let is_hole = matches!(
+                                        op.kind.as_str(),
+                                        "drill" | "spot_drill" | "countersink" | "ream" | "bore" | "cross_drill" | "axial_drill"
+                                    );
+                                    let chip_note = if is_hole {
+                                        format!("{:.3} mm/rev", auto_vf / base_rpm)
+                                    } else {
+                                        format!("fz={:.3} mm/tooth", auto_vf / (base_rpm * flutes))
+                                    };
+                                    Some(ExplicitParamDiff {
+                                        key: key.into(),
+                                        user_value: format_eval_val(user_val),
+                                        auto_value: base_field
+                                            .map(|f| f.value.clone())
+                                            .unwrap_or_else(|| format_eval_val(bv)),
+                                        delta_pct,
+                                        verdict,
+                                        source_origin,
+                                        reason: format!("{mat_label} · {tool_tag} · {chip_note}"),
+                                    })
+                                }),
+                                "step_down" => base_val.and_then(|bv| {
+                                    let auto_ap = bv.as_qty()?.value;
+                                    let user_ap = user_val.as_qty()?.value;
+                                    let (delta_pct, verdict) =
+                                        numeric_diff_verdict(user_ap, auto_ap, false);
+                                    Some(ExplicitParamDiff {
+                                        key: key.into(),
+                                        user_value: format_eval_val(user_val),
+                                        auto_value: base_field
+                                            .map(|f| f.value.clone())
+                                            .unwrap_or_else(|| format_eval_val(bv)),
+                                        delta_pct,
+                                        verdict,
+                                        source_origin,
+                                        reason: format!(
+                                            "{mat_label} · {tool_tag}{baseline_ae_tag} · {:.2}xD",
+                                            auto_ap / tdia.max(0.5)
+                                        ),
+                                    })
+                                }),
+                                "step_over" => base_val.and_then(|bv| {
+                                    let auto_pct = match bv.as_qty()? {
+                                        q if q.dimension == Dimension::Percent => q.value,
+                                        q if q.dimension == Dimension::Length => {
+                                            (q.value / tdia.max(0.5)) * 100.0
+                                        }
+                                        _ => return None,
+                                    };
+                                    let user_pct = match user_val.as_qty()? {
+                                        q if q.dimension == Dimension::Percent => q.value,
+                                        q if q.dimension == Dimension::Length => {
+                                            (q.value / tdia.max(0.5)) * 100.0
+                                        }
+                                        _ => return None,
+                                    };
+                                    let (delta_pct, verdict) =
+                                        numeric_diff_verdict(user_pct, auto_pct, false);
+                                    Some(ExplicitParamDiff {
+                                        key: key.into(),
+                                        user_value: format_eval_val(user_val),
+                                        auto_value: base_field
+                                            .map(|f| f.value.clone())
+                                            .unwrap_or_else(|| format_eval_val(bv)),
+                                        delta_pct,
+                                        verdict,
+                                        source_origin,
+                                        reason: format!(
+                                            "{mat_label} · {tool_tag} · {auto_pct:.0}% D radial engagement"
+                                        ),
+                                    })
+                                }),
+                                "peck" => {
+                                    if let Some(bv) = base_val {
+                                        let auto_p = bv.as_qty().map(|q| q.value);
+                                        let user_p = user_val.as_qty().map(|q| q.value);
+                                        match (user_p, auto_p) {
+                                            (Some(u), Some(a)) => {
+                                                let (delta_pct, verdict) =
+                                                    numeric_diff_verdict(u, a, false);
+                                                Some(ExplicitParamDiff {
+                                                    key: key.into(),
+                                                    user_value: format_eval_val(user_val),
+                                                    auto_value: base_field
+                                                        .map(|f| f.value.clone())
+                                                        .unwrap_or_else(|| format_eval_val(bv)),
+                                                    delta_pct,
+                                                    verdict,
+                                                    source_origin,
+                                                    reason: format!(
+                                                        "{mat_label} · {tool_tag} · {:.2}xD chip-break peck",
+                                                        a / tdia.max(0.5)
+                                                    ),
+                                                })
+                                            }
+                                            _ => None,
+                                        }
+                                    } else if matches!(
+                                        op.kind.as_str(),
+                                        "drill" | "cross_drill" | "axial_drill"
+                                    ) {
+                                        Some(ExplicitParamDiff {
+                                            key: key.into(),
+                                            user_value: format_eval_val(user_val),
+                                            auto_value: "none".into(),
+                                            delta_pct: None,
+                                            verdict: "conservative".into(),
+                                            source_origin,
+                                            reason: format!(
+                                                "{mat_label} · {tool_tag} · shallow hole (<= 1.5xD, single-pass default)"
+                                            ),
+                                        })
+                                    } else {
+                                        None
+                                    }
+                                }
+                                "entry" => base_val.map(|bv| {
+                                    let is_same = compare_strategy_call(user_val, bv);
+                                    ExplicitParamDiff {
+                                        key: key.into(),
+                                        user_value: format_eval_val(user_val),
+                                        auto_value: base_field
+                                            .map(|f| f.value.clone())
+                                            .unwrap_or_else(|| format_eval_val(bv)),
+                                        delta_pct: None,
+                                        verdict: if is_same { "same" } else { "custom" }.into(),
+                                        source_origin,
+                                        reason: format!(
+                                            "{mat_label} · {tool_tag} · clearance-sized entry ramp"
+                                        ),
+                                    }
+                                }),
+                                "lead_in" => base_val.map(|bv| {
+                                    let is_same = compare_strategy_call(user_val, bv);
+                                    ExplicitParamDiff {
+                                        key: key.into(),
+                                        user_value: format_eval_val(user_val),
+                                        auto_value: base_field
+                                            .map(|f| f.value.clone())
+                                            .unwrap_or_else(|| format_eval_val(bv)),
+                                        delta_pct: None,
+                                        verdict: if is_same { "same" } else { "custom" }.into(),
+                                        source_origin,
+                                        reason: format!(
+                                            "{tool_tag} · tangent arc lead-in sized to contour clearance"
+                                        ),
+                                    }
+                                }),
+                                "leave_wall" | "leave_floor" => {
+                                    let user_mm = user_val.as_qty().map(|q| q.value);
+                                    let inherited = if op.kind == "rest_pocket" {
+                                        prior_leaves.and_then(|(lw, lf)| {
+                                            if key == "leave_wall" { lw } else { lf }
+                                        })
+                                    } else {
+                                        None
+                                    };
+                                    let auto_mm = inherited.unwrap_or(0.0);
+                                    user_mm.map(|u| {
+                                        let (delta_pct, verdict) = if auto_mm.abs() < 1e-9 {
+                                            if u.abs() < 1e-9 {
+                                                (Some(0.0), "same".to_string())
+                                            } else {
+                                                (None, "custom".to_string())
+                                            }
+                                        } else {
+                                            // Larger leave stock = more conservative
+                                            numeric_diff_verdict(u, auto_mm, true)
+                                        };
+                                        let reason = if inherited.is_some() {
+                                            format!(
+                                                "inherited {}mm from prior pocket on '{}'",
+                                                fmt_trim(auto_mm),
+                                                contour_name.as_deref().unwrap_or("")
+                                            )
+                                        } else if u.abs() < 1e-9 {
+                                            "ClearNC default stock allowance (0mm)".into()
+                                        } else {
+                                            format!(
+                                                "roughing {} allowance (default 0mm)",
+                                                if key == "leave_wall" { "wall" } else { "floor" }
+                                            )
+                                        };
+                                        ExplicitParamDiff {
+                                            key: key.into(),
+                                            user_value: format_eval_val(user_val),
+                                            auto_value: format!("{}mm", fmt_trim(auto_mm)),
+                                            delta_pct,
+                                            verdict,
+                                            source_origin,
+                                            reason,
+                                        }
+                                    })
+                                }
+                                "comp_mode" => {
+                                    let tool_cm = tool_map
+                                        .get("comp_mode")
+                                        .and_then(EvalVal::as_str)
+                                        .map(normalize_comp_mode);
+                                    let auto_cm = tool_cm.unwrap_or("cam");
+                                    let user_raw = user_val
+                                        .as_str()
+                                        .map(str::to_string)
+                                        .unwrap_or_else(|| format_eval_val(user_val));
+                                    let user_norm = normalize_comp_mode(&user_raw);
+                                    let is_same = user_norm == auto_cm;
+                                    let reason = if tool_cm.is_some() {
+                                        format!("tool '{tool_name}' default comp_mode ({auto_cm})")
+                                    } else {
+                                        "ClearNC default cutter comp (cam)".into()
+                                    };
+                                    Some(ExplicitParamDiff {
+                                        key: key.into(),
+                                        user_value: user_raw,
+                                        auto_value: auto_cm.into(),
+                                        delta_pct: None,
+                                        verdict: if is_same { "same" } else { "custom" }.into(),
+                                        source_origin,
+                                        reason,
+                                    })
+                                }
+                                "cut_direction" => {
+                                    let auto_cd = setup_cut_dir
+                                        .as_deref()
+                                        .unwrap_or("climb")
+                                        .to_ascii_lowercase();
+                                    let user_raw = user_val
+                                        .as_str()
+                                        .map(str::to_string)
+                                        .unwrap_or_else(|| format_eval_val(user_val));
+                                    let is_same = user_raw.eq_ignore_ascii_case(&auto_cd);
+                                    let reason = if setup_cut_dir.is_some() {
+                                        format!("setup safety default ({auto_cd})")
+                                    } else {
+                                        "ClearNC default milling direction (climb)".into()
+                                    };
+                                    Some(ExplicitParamDiff {
+                                        key: key.into(),
+                                        user_value: user_raw,
+                                        auto_value: auto_cd,
+                                        delta_pct: None,
+                                        verdict: if is_same { "same" } else { "custom" }.into(),
+                                        source_origin,
+                                        reason,
+                                    })
+                                }
+                                "coolant" => base_val.map(|bv| {
+                                    let auto_c = bv
+                                        .as_str()
+                                        .map(normalize_coolant)
+                                        .unwrap_or("flood");
+                                    let user_raw = user_val
+                                        .as_str()
+                                        .map(str::to_string)
+                                        .unwrap_or_else(|| format_eval_val(user_val));
+                                    let is_same = normalize_coolant(&user_raw) == auto_c;
+                                    ExplicitParamDiff {
+                                        key: key.into(),
+                                        user_value: user_raw,
+                                        auto_value: auto_c.into(),
+                                        delta_pct: None,
+                                        verdict: if is_same { "same" } else { "custom" }.into(),
+                                        source_origin,
+                                        reason: format!("default coolant for {mat_label}"),
+                                    }
+                                }),
+                                "passes" => base_val.and_then(|bv| {
+                                    let auto_n = bv.as_qty()?.value;
+                                    let user_n = user_val.as_qty()?.value;
+                                    // More thread-mill passes = lighter per pass = conservative
+                                    let (delta_pct, verdict) =
+                                        numeric_diff_verdict(user_n, auto_n, true);
+                                    Some(ExplicitParamDiff {
+                                        key: key.into(),
+                                        user_value: format_eval_val(user_val),
+                                        auto_value: base_field
+                                            .map(|f| f.value.clone())
+                                            .unwrap_or_else(|| format_eval_val(bv)),
+                                        delta_pct,
+                                        verdict,
+                                        source_origin,
+                                        reason: format!(
+                                            "{mat_label} · {tool_tag} · radial thread-mill pass count"
+                                        ),
+                                    })
+                                }),
+                                "spring_pass" => base_val.and_then(|bv| {
+                                    let auto_b = bv.as_bool()?;
+                                    let user_b = user_val.as_bool()?;
+                                    Some(ExplicitParamDiff {
+                                        key: key.into(),
+                                        user_value: user_b.to_string(),
+                                        auto_value: auto_b.to_string(),
+                                        delta_pct: None,
+                                        verdict: if user_b == auto_b { "same" } else { "custom" }
+                                            .into(),
+                                        source_origin,
+                                        reason: format!(
+                                            "{mat_label} · deflection relief spring pass"
+                                        ),
+                                    })
+                                }),
+                                _ => None,
+                            };
+
+                            if let Some(diff) = diff_opt {
+                                explicit_diffs.push(diff);
+                            }
+                        }
+                    }
+
+                    // Update prior pocket leave tracking for subsequent `rest_pocket` ops.
+                    if matches!(op.kind.as_str(), "pocket" | "rest_pocket") {
+                        if let Some(cn) = contour_name {
+                            prior_pocket_leaves.insert(
+                                (wp_key, cn),
+                                (
+                                    q_val(op.fields.get("leave_wall"), &[Dimension::Length]),
+                                    q_val(op.fields.get("leave_floor"), &[Dimension::Length]),
+                                ),
+                            );
+                        }
+                    }
+                } else if is_turn {
+                    if let Some(tool_map) = tool {
+                        let nose_rad = resolve_turning_nose_rad(tool_map, &op.kind);
+                        let tdia = resolve_tool_dia(tool_map, op);
+                        let ref_dia = turning_ref_dia(
+                            &op.kind,
+                            op,
+                            tool_map,
+                            &prog_before_auto.profiles,
+                            &turned_od_profiles,
+                            stock_dia,
+                            tdia,
+                        );
+                        let tool_tag = format_turning_tool_tag(tool_map, &op.kind, nose_rad, tdia);
+                        let user_or_base_rpm = op
+                            .fields
+                            .get("speed")
+                            .or_else(|| baseline_op.and_then(|b| b.fields.get("speed")))
+                            .and_then(EvalVal::as_qty)
+                            .map(|q| match q.dimension {
+                                Dimension::SpindleSpeed => q.value.max(1.0),
+                                Dimension::SurfaceSpeed => {
+                                    ((1000.0 * q.value.max(0.1)) / (PI * ref_dia.max(1.0)))
+                                        .min(setup_max_rpm)
+                                }
+                                _ => 1000.0,
+                            })
+                            .unwrap_or(1000.0);
+
+                        for &key in TURNING_AUDIT_KEYS {
+                            let Some(user_val) = op.fields.get(key) else {
+                                continue;
+                            };
+                            let source_origin = resolve_origin(key);
+                            let base_lookup_key = match key {
+                                "depth_of_cut" => "doc",
+                                "leave_x" => "leave_dia",
+                                other => other,
+                            };
+                            let base_val =
+                                baseline_op.and_then(|b| b.fields.get(base_lookup_key));
+                            let base_field = baseline_bop.and_then(|b| {
+                                b.fields.iter().find(|f| f.field == base_lookup_key)
+                            });
+
+                            let diff_opt = match key {
+                                "speed" => base_val.and_then(|bv| {
+                                    let bq = bv.as_qty()?;
+                                    let uq = user_val.as_qty()?;
+                                    let (u_num, a_num) = match (uq.dimension, bq.dimension) {
+                                        (a, b) if a == b => (uq.value, bq.value),
+                                        (Dimension::SpindleSpeed, Dimension::SurfaceSpeed) => (
+                                            (PI * ref_dia.max(1.0) * uq.value) / 1000.0,
+                                            bq.value,
+                                        ),
+                                        (Dimension::SurfaceSpeed, Dimension::SpindleSpeed) => (
+                                            ((1000.0 * uq.value) / (PI * ref_dia.max(1.0)))
+                                                .min(setup_max_rpm),
+                                            bq.value,
+                                        ),
+                                        _ => return None,
+                                    };
+                                    let (delta_pct, verdict) =
+                                        numeric_diff_verdict(u_num, a_num, false);
+                                    let base_reason = base_field
+                                        .map(|f| f.reason.as_str())
+                                        .unwrap_or("balanced cutting speed");
+                                    Some(ExplicitParamDiff {
+                                        key: key.into(),
+                                        user_value: format_eval_val(user_val),
+                                        auto_value: base_field
+                                            .map(|f| f.value.clone())
+                                            .unwrap_or_else(|| format_eval_val(bv)),
+                                        delta_pct,
+                                        verdict,
+                                        source_origin,
+                                        reason: format!("{mat_label} · {tool_tag} · {base_reason}"),
+                                    })
+                                }),
+                                "feed" => base_val.and_then(|bv| {
+                                    let bq = bv.as_qty()?;
+                                    let uq = user_val.as_qty()?;
+                                    let (u_num, a_num) = match (uq.dimension, bq.dimension) {
+                                        (a, b) if a == b => (uq.value, bq.value),
+                                        (Dimension::FeedPerMin, Dimension::FeedPerRev) => {
+                                            (uq.value / user_or_base_rpm.max(1.0), bq.value)
+                                        }
+                                        (Dimension::FeedPerRev, Dimension::FeedPerMin) => {
+                                            (uq.value * user_or_base_rpm.max(1.0), bq.value)
+                                        }
+                                        _ => return None,
+                                    };
+                                    let (delta_pct, verdict) =
+                                        numeric_diff_verdict(u_num, a_num, false);
+                                    let base_reason = base_field
+                                        .map(|f| f.reason.as_str())
+                                        .unwrap_or("balanced turning feed");
+                                    Some(ExplicitParamDiff {
+                                        key: key.into(),
+                                        user_value: format_eval_val(user_val),
+                                        auto_value: base_field
+                                            .map(|f| f.value.clone())
+                                            .unwrap_or_else(|| format_eval_val(bv)),
+                                        delta_pct,
+                                        verdict,
+                                        source_origin,
+                                        reason: format!("{mat_label} · {tool_tag} · {base_reason}"),
+                                    })
+                                }),
+                                "doc" | "depth_of_cut" | "peck" | "first_pass" | "min_pass"
+                                | "sync_rpm" => base_val.and_then(|bv| {
+                                    let auto_v = bv.as_qty()?.value;
+                                    let user_v = user_val.as_qty()?.value;
+                                    let (delta_pct, verdict) =
+                                        numeric_diff_verdict(user_v, auto_v, false);
+                                    let base_reason = base_field
+                                        .map(|f| f.reason.as_str())
+                                        .unwrap_or("physics-coupled turning parameter");
+                                    Some(ExplicitParamDiff {
+                                        key: key.into(),
+                                        user_value: format_eval_val(user_val),
+                                        auto_value: base_field
+                                            .map(|f| f.value.clone())
+                                            .unwrap_or_else(|| format_eval_val(bv)),
+                                        delta_pct,
+                                        verdict,
+                                        source_origin,
+                                        reason: format!("{mat_label} · {tool_tag} · {base_reason}"),
+                                    })
+                                }),
+                                "leave_dia" | "leave_x" | "leave_z" | "finish_allowance"
+                                | "spring_passes" | "run_in" | "slow_feed_below" => {
+                                    base_val.and_then(|bv| {
+                                        let auto_v = bv.as_qty()?.value;
+                                        let user_v = user_val.as_qty()?.value;
+                                        // Higher stock allowance / spring passes / run_in / slow_feed_below = conservative
+                                        let (delta_pct, verdict) =
+                                            numeric_diff_verdict(user_v, auto_v, true);
+                                        let base_reason = base_field
+                                            .map(|f| f.reason.as_str())
+                                            .unwrap_or("standard turning allowance/safety schedule");
+                                        Some(ExplicitParamDiff {
+                                            key: key.into(),
+                                            user_value: format_eval_val(user_val),
+                                            auto_value: base_field
+                                                .map(|f| f.value.clone())
+                                                .unwrap_or_else(|| format_eval_val(bv)),
+                                            delta_pct,
+                                            verdict,
+                                            source_origin,
+                                            reason: format!(
+                                                "{mat_label} · {tool_tag} · {base_reason}"
+                                            ),
+                                        })
+                                    })
+                                }
+                                "infeed" => base_val.map(|bv| {
+                                    let auto_s = bv.as_str().unwrap_or("flank_29deg");
+                                    let user_s = user_val
+                                        .as_str()
+                                        .map(str::to_string)
+                                        .unwrap_or_else(|| format_eval_val(user_val));
+                                    let is_same = user_s.eq_ignore_ascii_case(auto_s);
+                                    ExplicitParamDiff {
+                                        key: key.into(),
+                                        user_value: user_s,
+                                        auto_value: auto_s.into(),
+                                        delta_pct: None,
+                                        verdict: if is_same { "same" } else { "custom" }.into(),
+                                        source_origin,
+                                        reason: "modified flank infeed reduces radial tool pressure"
+                                            .into(),
+                                    }
+                                }),
+                                "coolant" => base_val.map(|bv| {
+                                    let auto_c = bv
+                                        .as_str()
+                                        .map(normalize_coolant)
+                                        .unwrap_or("flood");
+                                    let user_raw = user_val
+                                        .as_str()
+                                        .map(str::to_string)
+                                        .unwrap_or_else(|| format_eval_val(user_val));
+                                    let is_same = normalize_coolant(&user_raw) == auto_c;
+                                    ExplicitParamDiff {
+                                        key: key.into(),
+                                        user_value: user_raw,
+                                        auto_value: auto_c.into(),
+                                        delta_pct: None,
+                                        verdict: if is_same { "same" } else { "custom" }.into(),
+                                        source_origin,
+                                        reason: format!("default turning coolant for {mat_label}"),
+                                    }
+                                }),
+                                _ => None,
+                            };
+
+                            if let Some(diff) = diff_opt {
+                                explicit_diffs.push(diff);
+                            }
+                        }
+                    }
+
+                    if matches!(op.kind.as_str(), "turn_rough" | "turn_finish") {
+                        if let Some(pname) = op.fields.get("profile").and_then(EvalVal::as_str) {
+                            if !turned_od_profiles.iter().any(|p| p == pname) {
+                                turned_od_profiles.push(pname.to_string());
+                            }
+                        }
+                    }
+                }
+
+                // 3c. Tally summary counters
+                audit.total_ops += 1;
+                audit.auto_applied_count += auto_applied.len();
+                for d in &explicit_diffs {
+                    match d.verdict.as_str() {
+                        "same" if d.source_origin == "op" => audit.redundant_count += 1,
+                        "conservative" => audit.conservative_count += 1,
+                        "aggressive" => audit.aggressive_count += 1,
+                        "custom" => audit.custom_count += 1,
+                        _ => {}
+                    }
+                }
+
+                // 3d. Record op-level explicit cutting/strategy params for step-level boilerplate hints
+                let group = step_groups
+                    .entry((setup.index, step.index, op.kind.clone()))
+                    .or_insert_with(|| StepGroupEntry {
+                        setup_title: setup.title.clone(),
+                        step_title: step.title.clone(),
+                        op_kind: op.kind.clone(),
+                        key_occurrences: BTreeMap::new(),
+                    });
+                for d in &explicit_diffs {
+                    if d.source_origin == "op" {
+                        group
+                            .key_occurrences
+                            .entry(d.key.clone())
+                            .or_default()
+                            .push((op.span.line, d.user_value.clone(), d.verdict.clone()));
+                    }
+                }
+
+                op_audits.push(OpDefaultsAudit {
+                    setup_index: setup.index,
+                    setup_title: setup.title.clone(),
+                    step_index: step.index,
+                    step_title: step.title.clone(),
+                    op_index: op.op_index,
+                    op_kind: op.kind.clone(),
+                    source_line: op.span.line,
+                    tool_name,
+                    auto_applied,
+                    explicit_diffs,
+                });
+            }
+        }
+    }
+
+    // 4. Synthesize step-level boilerplate suggestions (>= 3 distinct source lines repeating identical key: value)
+    let mut step_suggestions: Vec<StepDefaultsSuggestion> = Vec::new();
+    for group in step_groups.into_values() {
+        let mut repeated_keys: Vec<String> = Vec::new();
+        let mut all_lines: BTreeSet<usize> = BTreeSet::new();
+        let mut max_repeat: usize = 0;
+        let mut any_same = false;
+        let mut all_same = true;
+
+        // Preserve canonical key ordering across milling + turning keys
+        let ordered_keys: Vec<String> = MILLING_AUDIT_KEYS
+            .iter()
+            .chain(TURNING_AUDIT_KEYS.iter())
+            .copied()
+            .fold(Vec::new(), |mut acc, k| {
+                if !acc.iter().any(|x| x == k) && group.key_occurrences.contains_key(k) {
+                    acc.push(k.to_string());
+                }
+                acc
+            });
+
+        for key in ordered_keys {
+            let Some(entries) = group.key_occurrences.get(&key) else {
+                continue;
+            };
+            // Count distinct source lines per identical value so loops / multi-contour lists don't false-trigger.
+            let mut val_lines: BTreeMap<&str, (BTreeSet<usize>, bool)> = BTreeMap::new();
+            for (line, val, verdict) in entries {
+                let rec = val_lines
+                    .entry(val.as_str())
+                    .or_insert_with(|| (BTreeSet::new(), true));
+                rec.0.insert(*line);
+                if verdict != "same" {
+                    rec.1 = false;
+                }
+            }
+            if let Some((_, (lines, is_all_same_val))) = val_lines
+                .into_iter()
+                .filter(|(_, (ls, _))| ls.len() >= 3)
+                .max_by_key(|(_, (ls, _))| ls.len())
+            {
+                max_repeat = max_repeat.max(lines.len());
+                all_lines.extend(lines);
+                if is_all_same_val {
+                    any_same = true;
+                } else {
+                    all_same = false;
+                }
+                repeated_keys.push(key);
+            }
+        }
+
+        if !repeated_keys.is_empty() && max_repeat >= 3 {
+            let keys_csv = repeated_keys.join(", ");
+            let tail = if all_same && any_same {
+                "all match ClearNC Auto defaults and can be omitted"
+            } else if any_same {
+                "can move to step defaults or omit matching Auto defaults"
+            } else {
+                "can move to a step defaults { ... } block"
+            };
+            let message = format!(
+                "{max_repeat} {} ops repeat {keys_csv} — {tail}",
+                group.op_kind
+            );
+            step_suggestions.push(StepDefaultsSuggestion {
+                setup_title: group.setup_title,
+                step_title: group.step_title,
+                op_kind: group.op_kind,
+                repeat_count: max_repeat,
+                keys: repeated_keys,
+                source_lines: all_lines.into_iter().collect(),
+                message,
+            });
+        }
+    }
+
+    audit.ops = op_audits;
+    audit.step_suggestions = step_suggestions;
+    audit
+}
+
+fn strip_baseline_cutting_params(prog: &mut ExpandedProgram) {
+    let flavor = prog.flavor.clone();
+    let tools = prog.tools.clone();
+    for setup in &mut prog.setups {
+        let mut prior_contours: HashMap<(Option<String>, String), bool> = HashMap::new();
+        for step in &mut setup.steps {
+            for op in &mut step.ops {
+                let tool_key = if op.kind == "part_transfer" {
+                    "part_off_tool"
+                } else {
+                    "tool"
+                };
+                let tool = op
+                    .fields
+                    .get(tool_key)
+                    .and_then(EvalVal::as_str)
+                    .and_then(|n| tools.get(n));
+                if is_auto_milling_op(&flavor, op, tool) {
+                    let wp_key = op.work_plane.as_ref().map(|w| w.name.clone());
+                    let cname = op
+                        .fields
+                        .get("boundary")
+                        .or_else(|| op.fields.get("contour"))
+                        .and_then(EvalVal::as_str)
+                        .map(str::to_string);
+                    for &k in MILLING_STRIP_KEYS {
+                        op.fields.remove(k);
+                    }
+                    if op.kind == "rest_pocket" {
+                        if cname
+                            .as_ref()
+                            .is_some_and(|cn| prior_contours.contains_key(&(wp_key.clone(), cn.clone())))
+                        {
+                            op.fields.remove("leave_wall");
+                            op.fields.remove("leave_floor");
+                        }
+                    }
+                    if matches!(op.kind.as_str(), "pocket" | "rest_pocket") {
+                        if let Some(cn) = cname {
+                            prior_contours.insert((wp_key, cn), true);
+                        }
+                    }
+                } else if is_auto_turning_op(&flavor, op, tool) {
+                    for &k in TURNING_STRIP_KEYS {
+                        op.fields.remove(k);
+                    }
+                }
+            }
+        }
+    }
+}
+
+type AstOriginKey = (usize, usize, usize, String);
+type AstOriginMap = HashMap<AstOriginKey, HashMap<String, &'static str>>;
+
+fn collect_ast_param_origins(ast: &ProgramAst) -> AstOriginMap {
+    let mut out: AstOriginMap = HashMap::new();
+    let mut macros: HashMap<&str, &MacroDecl> = HashMap::new();
+    for m in &ast.macros {
+        macros.insert(m.name.as_str(), m);
+    }
+
+    let mut global_origins: HashMap<String, &'static str> = HashMap::new();
+    for (k, _) in &ast.defaults {
+        global_origins.insert(k.clone(), "setup_default");
+    }
+
+    for (s_idx, sdecl) in ast.setups.iter().enumerate() {
+        let setup_index = s_idx + 1;
+        let mut setup_origins = global_origins.clone();
+        for (k, _) in &sdecl.defaults {
+            setup_origins.insert(k.clone(), "setup_default");
+        }
+        for (st_idx, st) in sdecl.steps.iter().enumerate() {
+            let step_index = st_idx + 1;
+            collect_stmt_origins(
+                &st.body,
+                &setup_origins,
+                &macros,
+                setup_index,
+                step_index,
+                0,
+                &mut out,
+            );
+        }
+    }
+    out
+}
+
+fn collect_stmt_origins(
+    stmts: &[Stmt],
+    inherited: &HashMap<String, &'static str>,
+    macros: &HashMap<&str, &MacroDecl>,
+    setup_index: usize,
+    step_index: usize,
+    macro_depth: usize,
+    out: &mut AstOriginMap,
+) {
+    let mut current = inherited.clone();
+    for stmt in stmts {
+        match stmt {
+            Stmt::Defaults { fields, .. } => {
+                for (k, _) in fields {
+                    current.insert(k.clone(), "step_default");
+                }
+            }
+            Stmt::Op { kind, fields, span } => {
+                let mut op_map = current.clone();
+                for (k, _) in fields {
+                    op_map.insert(k.clone(), "op");
+                }
+                out.insert((setup_index, step_index, span.line, kind.clone()), op_map);
+            }
+            Stmt::Repeat { body, .. }
+            | Stmt::For { body, .. }
+            | Stmt::ForIn { body, .. }
+            | Stmt::Apply { body, .. }
+            | Stmt::WorkPlane { body, .. } => {
+                collect_stmt_origins(
+                    body,
+                    &current,
+                    macros,
+                    setup_index,
+                    step_index,
+                    macro_depth,
+                    out,
+                );
+            }
+            Stmt::MacroCall { name, .. } if macro_depth < 16 => {
+                if let Some(mdecl) = macros.get(name.as_str()) {
+                    collect_stmt_origins(
+                        &mdecl.body,
+                        &current,
+                        macros,
+                        setup_index,
+                        step_index,
+                        macro_depth + 1,
+                        out,
+                    );
+                }
+            }
+            Stmt::Assert(_) | Stmt::MacroCall { .. } => {}
+        }
+    }
+}
+
+/// Compare numeric `user` vs `auto` value.
+/// When `higher_is_conservative == false` (speed, feed, step_down, step_over, doc, peck):
+///   - `|delta| <= 5.0%` -> `"same"`
+///   - `user < auto` -> `"conservative"`
+///   - `user > auto` -> `"aggressive"`
+/// When `higher_is_conservative == true` (passes, spring_passes, run_in, leave_dia/z, slow_feed_below):
+///   - `|delta| <= 5.0%` -> `"same"`
+///   - `user > auto` -> `"conservative"`
+///   - `user < auto` -> `"aggressive"`
+fn numeric_diff_verdict(
+    user_val: f64,
+    auto_val: f64,
+    higher_is_conservative: bool,
+) -> (Option<f64>, String) {
+    if auto_val.abs() < 1e-9 {
+        if user_val.abs() < 1e-9 {
+            return (Some(0.0), "same".into());
+        }
+        return (None, "custom".into());
+    }
+    let raw_pct = ((user_val - auto_val) / auto_val) * 100.0;
+    let delta_pct = round1(raw_pct);
+    let verdict = if raw_pct.abs() <= 5.0 + 1e-9 {
+        "same"
+    } else if higher_is_conservative {
+        if user_val > auto_val {
+            "conservative"
+        } else {
+            "aggressive"
+        }
+    } else if user_val < auto_val {
+        "conservative"
+    } else {
+        "aggressive"
+    };
+    (Some(delta_pct), verdict.into())
+}
+
+fn compare_strategy_call(user_val: &EvalVal, auto_val: &EvalVal) -> bool {
+    match (user_val, auto_val) {
+        (
+            EvalVal::Call {
+                name: un,
+                kwargs: uk,
+                ..
+            },
+            EvalVal::Call {
+                name: an,
+                kwargs: ak,
+                ..
+            },
+        ) => {
+            if !un.eq_ignore_ascii_case(an) {
+                return false;
+            }
+            if un.eq_ignore_ascii_case("helix") {
+                let u_dia = q_val(uk.get("dia"), &[Dimension::Length, Dimension::Diameter]);
+                let a_dia = q_val(ak.get("dia"), &[Dimension::Length, Dimension::Diameter]);
+                let u_ramp = q_val(
+                    uk.get("ramp").or_else(|| uk.get("angle")),
+                    &[Dimension::Angle],
+                );
+                let a_ramp = q_val(
+                    ak.get("ramp").or_else(|| ak.get("angle")),
+                    &[Dimension::Angle],
+                );
+                let dia_ok = match (u_dia, a_dia) {
+                    (Some(u), Some(a)) if a > 1e-6 => {
+                        ((u - a).abs() / a) <= 0.05 + 1e-9 || (u - a).abs() <= 0.05
+                    }
+                    (None, None) => true,
+                    _ => false,
+                };
+                let ramp_ok = match (u_ramp, a_ramp) {
+                    (Some(u), Some(a)) if a > 1e-6 => {
+                        ((u - a).abs() / a) <= 0.05 + 1e-9 || (u - a).abs() <= 0.1
+                    }
+                    (None, None) => true,
+                    _ => false,
+                };
+                dia_ok && ramp_ok
+            } else if un.eq_ignore_ascii_case("ramp") {
+                let u_ang = q_val(
+                    uk.get("angle").or_else(|| uk.get("ramp")),
+                    &[Dimension::Angle],
+                );
+                let a_ang = q_val(
+                    ak.get("angle").or_else(|| ak.get("ramp")),
+                    &[Dimension::Angle],
+                );
+                match (u_ang, a_ang) {
+                    (Some(u), Some(a)) if a > 1e-6 => {
+                        ((u - a).abs() / a) <= 0.05 + 1e-9 || (u - a).abs() <= 0.1
+                    }
+                    (None, None) => true,
+                    _ => false,
+                }
+            } else if un.eq_ignore_ascii_case("arc") {
+                let u_rad = q_val(
+                    uk.get("rad").or_else(|| uk.get("radius")),
+                    &[Dimension::Length, Dimension::Radius],
+                );
+                let a_rad = q_val(
+                    ak.get("rad").or_else(|| ak.get("radius")),
+                    &[Dimension::Length, Dimension::Radius],
+                );
+                match (u_rad, a_rad) {
+                    (Some(u), Some(a)) if a > 1e-6 => {
+                        ((u - a).abs() / a) <= 0.05 + 1e-9 || (u - a).abs() <= 0.02
+                    }
+                    (None, None) => true,
+                    _ => false,
+                }
+            } else {
+                format_eval_val(user_val) == format_eval_val(auto_val)
+            }
+        }
+        (EvalVal::Ident(u) | EvalVal::Str(u), EvalVal::Ident(a) | EvalVal::Str(a)) => {
+            u.eq_ignore_ascii_case(a)
+        }
+        _ => false,
+    }
+}
+
+fn normalize_comp_mode(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "wear" => "wear",
+        "controller" | "control" | "crc" => "controller",
+        _ => "cam",
+    }
+}
+
+fn normalize_coolant(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "tsc" | "through_spindle" | "thru_spindle" => "through_spindle",
+        "mist" => "mist",
+        "air" => "air",
+        "off" | "none" => "off",
+        _ => "flood",
+    }
+}
+
+fn format_material_label(prog: &ExpandedProgram, mech_name: &str) -> String {
+    let mat = prog.material.trim();
+    let base = if mat.is_empty() { mech_name } else { mat };
+    match prog.hardness_hb {
+        Some(hb) if hb > 1.0 => format!("{base} {hb:.0} HB"),
+        _ => base.to_string(),
+    }
+}
+
+fn short_substrate_label(tool: &HashMap<String, EvalVal>) -> &'static str {
+    match process_health::tool_substrate_class(tool) {
+        "hss" | "hss_oxide" => "HSS",
+        "hss_co" => "HSS-Co",
+        "ceramic" => "ceramic",
+        "cbn" => "CBN",
+        "pcd" => "PCD",
+        _ => "carbide",
+    }
+}
+
+fn format_milling_tool_tag(
+    tool: &HashMap<String, EvalVal>,
+    tdia: f64,
+    flutes: f64,
+    kind: &str,
+) -> String {
+    let sub = short_substrate_label(tool);
+    let is_hole = matches!(
+        kind,
+        "drill" | "spot_drill" | "countersink" | "ream" | "bore" | "tap" | "cross_drill" | "axial_drill"
+    );
+    if is_hole {
+        format!("Ø{} {sub}", fmt_trim(tdia))
+    } else {
+        format!("Ø{} {:.0}F {sub}", fmt_trim(tdia), flutes)
+    }
+}
+
+fn format_turning_tool_tag(
+    tool: &HashMap<String, EvalVal>,
+    kind: &str,
+    nose_rad: f64,
+    tdia: f64,
+) -> String {
+    let sub = short_substrate_label(tool);
+    if matches!(kind, "center_drill" | "drill" | "ream" | "tap") {
+        format!("Ø{} {sub}", fmt_trim(tdia))
+    } else {
+        format!("R{} {sub}", fmt_trim(nose_rad))
+    }
+}
+
+fn format_eval_val(v: &EvalVal) -> String {
+    match v {
+        EvalVal::Qty(q) => match q.dimension {
+            Dimension::Length => format!("{}mm", fmt_trim(q.value)),
+            Dimension::Diameter => format!("dia {}mm", fmt_trim(q.value)),
+            Dimension::Radius => format!("rad {}mm", fmt_trim(q.value)),
+            Dimension::Angle => format!("{}deg", fmt_trim(q.value)),
+            Dimension::Percent => format!("{}%", fmt_trim(q.value)),
+            Dimension::SpindleSpeed => format!("{:.0} rpm", q.value),
+            Dimension::SurfaceSpeed => format!("{} m/min", fmt_trim(q.value)),
+            Dimension::FeedPerMin => format!("{} mm/min", fmt_trim(q.value)),
+            Dimension::FeedPerRev => format!("{} mm/rev", fmt_trim3(q.value)),
+            Dimension::FeedPerTooth => format!("{} mm/tooth", fmt_trim3(q.value)),
+            Dimension::Count => fmt_trim(q.value),
+        },
+        EvalVal::Str(s) | EvalVal::Ident(s) => s.clone(),
+        EvalVal::Bool(b) => b.to_string(),
+        EvalVal::Call { name, args, kwargs } => {
+            let mut parts: Vec<String> = args.iter().map(format_eval_val).collect();
+            let mut kv: Vec<(&String, &EvalVal)> = kwargs.iter().collect();
+            // Deterministic kwarg order matching AutoDerivedField (`dia` before `ramp` for helix)
+            kv.sort_by(|a, b| {
+                let rank = |k: &str| match k {
+                    "dia" => 0,
+                    "rad" | "radius" => 1,
+                    "ramp" => 2,
+                    "angle" => 3,
+                    _ => 4,
+                };
+                rank(a.0.as_str())
+                    .cmp(&rank(b.0.as_str()))
+                    .then_with(|| a.0.cmp(b.0))
+            });
+            for (k, val) in kv {
+                parts.push(format!("{k}: {}", format_eval_val(val)));
+            }
+            format!("{name}({})", parts.join(", "))
+        }
+        EvalVal::List(items) => {
+            let inner: Vec<String> = items.iter().map(format_eval_val).collect();
+            format!("[{}]", inner.join(", "))
+        }
+        EvalVal::Tuple(items) => {
+            let inner: Vec<String> = items.iter().map(format_eval_val).collect();
+            format!("({})", inner.join(", "))
+        }
+        EvalVal::Range(a, b) => format!("{}..{}", format_eval_val(a), format_eval_val(b)),
+        EvalVal::LinePath { start, end } => format!(
+            "({},{})..({},{})",
+            fmt_trim(start.0),
+            fmt_trim(start.1),
+            fmt_trim(end.0),
+            fmt_trim(end.1)
+        ),
+    }
 }
