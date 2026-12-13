@@ -856,10 +856,11 @@ pub(crate) fn resolve_adaptive_config(
     };
     let max_feed_mm_min = resolve_max_feed_mm_min(prog, tool, resolved_rpm);
     let linear_cut_feed = (((nominal_feed * rct_factor).min(max_feed_mm_min)) * 10.0).round() / 10.0;
+    let max_feed_cap = max_feed_mm_min.min(6000.0);
     let reposition_feed = (((nominal_feed * 3.0)
         .max(linear_cut_feed * 1.5)
-        .min(max_feed_mm_min)
-        .min(6000.0))
+        .max(3000.0)
+        .min(max_feed_cap))
         * 10.0)
         .round()
         / 10.0;

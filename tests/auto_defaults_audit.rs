@@ -356,6 +356,18 @@ setup "Op 1" (axis: +Z) {
     assert!(first_auto["key"].is_string());
     assert!(first_auto["value"].is_string());
     assert!(first_auto["reason"].is_string());
+
+    // Verify #147 backend contract fields (`is_finishing` and `resolved_recipe`) serialize cleanly in WASM JSON:
+    // ops[0] = face_mill to_z: -0.5mm (0.5mm finish skim), ops[1] = pocket (roughing), ops[2] = drill (roughing)
+    assert_eq!(ja["ops"][0]["is_finishing"], json!(true));
+    assert_eq!(ja["ops"][1]["is_finishing"], json!(false));
+    assert_eq!(ja["ops"][2]["is_finishing"], json!(false));
+    assert_eq!(ja["ops"][0]["resolved_recipe"]["strategy"], json!("Face Finish"));
+    assert_eq!(ja["ops"][1]["resolved_recipe"]["strategy"], json!("Conventional Pocket"));
+    assert!(ja["ops"][1]["resolved_recipe"]["z_levels"].as_u64().is_some());
+    assert!(ja["ops"][1]["resolved_recipe"]["params"].as_array().is_some_and(|a| !a.is_empty()));
+    assert_eq!(ja["ops"][1]["resolved_recipe"]["params"][0]["origin"], json!("auto"));
+    assert_eq!(ja["ops"][1]["resolved_recipe"]["params"][0]["inline_removable"], json!(false));
 }
 
 #[test]
@@ -412,6 +424,18 @@ setup "Op 1" (axis: +Z) {
     assert_eq!(origin_of("step_over"), ("setup_default", "same"));
     // Tool `em_8` declares `comp_mode: wear`, so setup_default `comp_mode: wear` matches tool default -> "same"!
     assert_eq!(origin_of("comp_mode"), ("setup_default", "same"));
+
+    // Verify resolved_recipe origin tags & inline_removable guard protect shared `defaults { ... }` blocks!
+    let recipe0 = step1_op.resolved_recipe.as_ref().expect("step1_op resolved_recipe");
+    let p_speed = recipe0.params.iter().find(|p| p.key == "speed").unwrap();
+    assert_eq!(p_speed.origin, "manual");
+    assert!(p_speed.inline_removable, "Inline op speed must be inline_removable");
+    let p_sd = recipe0.params.iter().find(|p| p.key == "step_down").unwrap();
+    assert_eq!(p_sd.origin, "step_default");
+    assert!(!p_sd.inline_removable, "step_default step_down must NOT be inline_removable");
+    let p_so = recipe0.params.iter().find(|p| p.key == "step_over").unwrap();
+    assert_eq!(p_so.origin, "program_default");
+    assert!(!p_so.inline_removable, "setup_default step_over must NOT be inline_removable");
 
     // Multi-contour single-line op expands to 4 ops on the SAME source line -> must NOT trigger boilerplate suggestion!
     assert!(
@@ -495,4 +519,11 @@ setup "Op 1" {
         .find(|d| d.key == "coolant")
         .expect("coolant diff");
     assert_eq!(coolant_diff.verdict, "same");
+
+    // Verify turning `is_finishing` and `resolved_recipe` metadata
+    assert!(!rough_op.is_finishing, "turn_rough must have is_finishing == false");
+    assert_eq!(rough_op.resolved_recipe.as_ref().unwrap().strategy, "Turn Rough");
+    let fin_op = audit1.ops.iter().find(|o| o.op_kind == "turn_finish").unwrap();
+    assert!(fin_op.is_finishing, "turn_finish must have is_finishing == true");
+    assert_eq!(fin_op.resolved_recipe.as_ref().unwrap().strategy, "Turn Finish");
 }

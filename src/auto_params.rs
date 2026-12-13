@@ -85,6 +85,32 @@ pub struct ExplicitParamDiff {
     pub reason: String,
 }
 
+/// Single resolved cutting parameter in an operation's effective recipe.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ResolvedRecipeParam {
+    pub key: String,
+    pub label: String,
+    pub value: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_value: Option<String>,
+    /// `"auto"` | `"manual"` | `"step_default"` | `"program_default"`
+    pub origin: String,
+    /// `true` when written inline on the operation line (safe to strip without touching `defaults { ... }`).
+    pub inline_removable: bool,
+}
+
+/// Complete resolved cutting recipe for an audited operation (strategy, RCT, Z-levels, effective params).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ResolvedOpRecipe {
+    pub strategy: String,
+    pub rct_active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rct_factor: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub z_levels: Option<u32>,
+    pub params: Vec<ResolvedRecipeParam>,
+}
+
 /// Per-operation audit of auto-applied parameters and explicit overrides vs. ClearNC physics defaults.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct OpDefaultsAudit {
@@ -98,6 +124,10 @@ pub struct OpDefaultsAudit {
     pub tool_name: String,
     pub auto_applied: Vec<AutoAppliedParam>,
     pub explicit_diffs: Vec<ExplicitParamDiff>,
+    #[serde(default)]
+    pub is_finishing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_recipe: Option<ResolvedOpRecipe>,
 }
 
 /// Step-level boilerplate suggestion when >= 3 distinct ops in the same step repeat identical
@@ -499,6 +529,59 @@ pub fn apply_milling_auto_params(
                     tdia
                 };
 
+                // Pre-compute axial cut span and tool L/D stickout so radial step_over can
+                // auto-select HEM low-ae on deep / long-reach / open work-hardening pockets.
+                let cut_span_z = if kind == "face_mill" {
+                    match (
+                        q_val(op.fields.get("from_z"), &[Dimension::Length]),
+                        q_val(op.fields.get("to_z"), &[Dimension::Length]),
+                    ) {
+                        (Some(fz), Some(tz)) => Some((fz - tz).abs()).filter(|&d| d > 1e-4),
+                        _ => None,
+                    }
+                } else {
+                    match (
+                        q_val(op.fields.get("z_top"), &[Dimension::Length]),
+                        q_val(op.fields.get("z_bottom"), &[Dimension::Length]),
+                    ) {
+                        (Some(zt), Some(zb)) => Some((zt - zb).abs()).filter(|&d| d > 1e-4),
+                        _ => q_val(op.fields.get("depth"), &[Dimension::Length])
+                            .map(f64::abs)
+                            .filter(|&d| d > 1e-4),
+                    }
+                };
+
+                let stickout_ld = if kind == "face_mill" || is_hole_op || is_pitch_locked {
+                    1.0
+                } else {
+                    let reach_mm = q_val(tool_map.get("reach"), &[Dimension::Length])
+                        .unwrap_or(tdia * 2.5);
+                    (reach_mm / tdia.max(0.5)).max(1.0)
+                };
+
+                let is_open_pocket = kind == "pocket"
+                    && setup_snapshot.is_some_and(|st| {
+                        contour_name
+                            .as_deref()
+                            .and_then(|cn| contours.get(cn))
+                            .is_some_and(|cont| {
+                                let leave_w = q_val(op.fields.get("leave_wall"), &[Dimension::Length])
+                                    .unwrap_or(0.0);
+                                crate::adaptive_mill::resolve_setup_stock_box_2d(&prog_snapshot, st, None)
+                                    .is_some_and(|stock_box| {
+                                        crate::adaptive_mill::resolve_open_pocket_edges(
+                                            op,
+                                            cont,
+                                            &op.transform,
+                                            stock_box,
+                                            tdia,
+                                            leave_w,
+                                        )
+                                        .any()
+                                    })
+                            })
+                    });
+
                 // -----------------------------------------------------------------
                 // 3. Radial step_over (computed before step_down for HEM coupling)
                 // -----------------------------------------------------------------
@@ -512,6 +595,12 @@ pub fn apply_milling_auto_params(
                 let is_narrow_wh_troch_slot = kind == "pocket"
                     && env.work_hardening
                     && is_narrow_trochoidal_slot_eligible(op, &contours, tdia);
+                let is_wh_hem_pocket = kind == "pocket"
+                    && env.work_hardening
+                    && pocket_strategy == crate::adaptive_mill::PocketStrategy::Auto
+                    && (is_open_pocket
+                        || cut_span_z.is_some_and(|z| z >= tdia * 1.5 - 1e-6)
+                        || stickout_ld >= 3.5 - 1e-6);
 
                 if wants_auto_secondary
                     && !op.fields.contains_key("step_over")
@@ -550,6 +639,16 @@ pub fn apply_milling_auto_params(
                             }
                         }
                         "pocket" if is_narrow_wh_troch_slot => 10.0,
+                        "pocket" if is_wh_hem_pocket => {
+                            if let Some(cap_mm) = crate::adaptive_mill::max_engagement_to_ae_mm(
+                                op.fields.get("max_engagement"),
+                                tdia,
+                            ) {
+                                ((cap_mm / tdia) * 100.0).clamp(5.0, 15.0)
+                            } else {
+                                15.0
+                            }
+                        }
                         "pocket" => {
                             if env.work_hardening
                                 || mech.name.contains("Steel")
@@ -601,6 +700,11 @@ pub fn apply_milling_auto_params(
                     } else if is_narrow_wh_troch_slot {
                         format!(
                             "10% D HEM trochoidal peel for narrow work-hardening {} slot",
+                            mech.name
+                        )
+                    } else if is_wh_hem_pocket {
+                        format!(
+                            "{pct_r:.0}% D auto-HEM radial engagement for deep/open work-hardening {} pocket",
                             mech.name
                         )
                     } else {
@@ -702,6 +806,7 @@ pub fn apply_milling_auto_params(
                     Some(q) if q.dimension == Dimension::Length => q.value,
                     _ => match kind.as_str() {
                         "slot" | "keyway" => tdia,
+                        "pocket" => troch_peel_ae.unwrap_or(tdia * 0.50),
                         "face_mill" => tdia * 0.75,
                         "profile_outside" => {
                             estimate_profile_outside_ae(op, &contours, &stock, tdia, Some(tool_map), mech.name)
@@ -727,34 +832,6 @@ pub fn apply_milling_auto_params(
                 // -----------------------------------------------------------------
                 // 6. Coupled Feed Rate (`feed` in mm/min) & Axial Stepdown (`step_down` / `peck`)
                 // -----------------------------------------------------------------
-                let cut_span_z = if kind == "face_mill" {
-                    match (
-                        q_val(op.fields.get("from_z"), &[Dimension::Length]),
-                        q_val(op.fields.get("to_z"), &[Dimension::Length]),
-                    ) {
-                        (Some(fz), Some(tz)) => Some((fz - tz).abs()).filter(|&d| d > 1e-4),
-                        _ => None,
-                    }
-                } else {
-                    match (
-                        q_val(op.fields.get("z_top"), &[Dimension::Length]),
-                        q_val(op.fields.get("z_bottom"), &[Dimension::Length]),
-                    ) {
-                        (Some(zt), Some(zb)) => Some((zt - zb).abs()).filter(|&d| d > 1e-4),
-                        _ => q_val(op.fields.get("depth"), &[Dimension::Length])
-                            .map(f64::abs)
-                            .filter(|&d| d > 1e-4),
-                    }
-                };
-
-                let stickout_ld = if kind == "face_mill" || is_hole_op || is_pitch_locked {
-                    1.0
-                } else {
-                    let reach_mm = q_val(tool_map.get("reach"), &[Dimension::Length])
-                        .unwrap_or(tdia * 2.5);
-                    (reach_mm / tdia.max(0.5)).max(1.0)
-                };
-
                 // Pre-compute target feed (mm/min) & chip load (fz) so we can couple power/deflection
                 let feed_auto = !is_pitch_locked && !op.fields.contains_key("feed");
                 let mut fz_min = 0.0;
@@ -942,7 +1019,7 @@ pub fn apply_milling_auto_params(
                     }
                     if env.work_hardening
                         && matches!(kind.as_str(), "pocket" | "slot")
-                        && ae_mm > tdia * 0.22
+                        && ae_mm >= tdia * 0.85
                         && stickout_ld >= 3.5
                     {
                         ap_max = ap_max.min(tdia * 0.14);
@@ -1066,20 +1143,30 @@ pub fn apply_milling_auto_params(
                         }
                     }
 
-                    // Snap to clean equal Z passes if possible without violating caps
+                    // Snap to clean equal Z passes if possible without violating caps.
+                    // Round UP to 0.01mm so `n * ap_out >= span` and the Z-level loop
+                    // never spawns a phantom 10-80um final floor-sliver pass.
+                    let mut ap_out = round2(ap.max(0.1));
                     if let Some(span) = cut_span_z {
                         if span > ap + 1e-4 {
-                            let n = (span / ap).ceil().max(1.0);
-                            let eq = span / n;
-                            if eq >= ap_min && eq <= ap_max {
-                                ap = eq;
+                            let mut n = ((span / ap) - 1e-9).ceil().max(1.0);
+                            let mut eq_up = ceil2(span / n);
+                            if eq_up > ap_max + 1e-9 {
+                                n += 1.0;
+                                eq_up = ceil2(span / n);
                             }
-                        } else if span <= ap_max && span >= ap_min * 0.97 {
-                            ap = span;
+                            if eq_up >= ap_min && eq_up <= ap_max + 1e-9 {
+                                ap_out = eq_up.max(0.1);
+                            }
+                        } else if span <= ap_max + 1e-9 && span >= ap_min * 0.97 {
+                            let span_up = ceil2(span);
+                            ap_out = if span_up <= ap_max + 1e-9 {
+                                span_up.max(0.1)
+                            } else {
+                                round2(span.max(0.1))
+                            };
                         }
                     }
-
-                    let ap_out = round2(ap.max(0.1));
                     op.fields
                         .insert("step_down".into(), EvalVal::Qty(Quantity::mm(ap_out)));
                     let ap_reason = if prior_inside_ae.is_some_and(|ae| ae <= tdia * 0.15) {
@@ -3437,6 +3524,12 @@ fn round1(v: f64) -> f64 {
     if r == 0.0 { 0.0 } else { r }
 }
 
+/// Round UP to the nearest 0.01mm (with tiny epsilon guard against IEEE-754 noise on exact 0.01 multiples).
+fn ceil2(v: f64) -> f64 {
+    let r = ((v * 100.0) - 1e-9).ceil() / 100.0;
+    if r == 0.0 { 0.0 } else { r }
+}
+
 // ============================================================================
 // Auto-Defaults Transparency & Diff Audit
 // ============================================================================
@@ -3544,15 +3637,13 @@ pub fn audit_program_defaults_with_context(
         return audit;
     }
 
-    // 1. Obtain actual auto-derived ops for `auto_applied` (exact values emitted by ClearNC).
-    let owned_actual_auto;
+    // 1. Obtain resolved program (post-auto) and actual auto-derived ops for `auto_applied`
+    //    and `resolved_recipe` (exact values emitted by ClearNC).
+    let mut resolved_prog = prog_before_auto.clone();
+    let owned_actual_auto = apply_auto_params(&mut resolved_prog, machine);
     let actual_auto_slice: &[AutoDerivedOp] = match auto_derived_ops {
         Some(slice) => slice,
-        None => {
-            let mut tmp = prog_before_auto.clone();
-            owned_actual_auto = apply_auto_params(&mut tmp, machine);
-            &owned_actual_auto
-        }
+        None => &owned_actual_auto,
     };
     let mut actual_auto_by_key: HashMap<(usize, usize, usize), &AutoDerivedOp> = HashMap::new();
     for aop in actual_auto_slice {
@@ -3570,10 +3661,50 @@ pub fn audit_program_defaults_with_context(
         baseline_auto_by_key.insert((bop.setup_index, bop.step_index, bop.op_index), bop);
     }
 
+    // 2b. Build a context-coupled single-key omission baseline for milling `step_down`:
+    //     strip ONLY `step_down` while preserving each op's explicit `step_over`, `strategy`,
+    //     `max_engagement`, `speed`, `feed`, and `coolant`. That way deleting `step_down`
+    //     from an operation ALWAYS yields the exact value previewed by the Auto-Defaults UI
+    //     (e.g. HEM deep `ap` when `step_over: 15%` is explicit).
+    let has_explicit_milling_sd = prog_before_auto.setups.iter().any(|s| {
+        s.steps.iter().any(|st| {
+            st.ops.iter().any(|op| {
+                op.fields.contains_key("step_down") && {
+                    let tname = op
+                        .fields
+                        .get("tool")
+                        .and_then(EvalVal::as_str)
+                        .unwrap_or("");
+                    is_auto_milling_op(
+                        &prog_before_auto.flavor,
+                        op,
+                        prog_before_auto.tools.get(tname),
+                    )
+                }
+            })
+        })
+    });
+    let sd_coupled_result: Option<(ExpandedProgram, Vec<AutoDerivedOp>)> =
+        if has_explicit_milling_sd {
+            let mut p = prog_before_auto.clone();
+            strip_milling_step_down_only(&mut p);
+            let ops = apply_milling_auto_params(&mut p, machine);
+            Some((p, ops))
+        } else {
+            None
+        };
+    let mut sd_coupled_auto_by_key: HashMap<(usize, usize, usize), &AutoDerivedOp> = HashMap::new();
+    if let Some((_, ref ops)) = sd_coupled_result {
+        for sop in ops {
+            sd_coupled_auto_by_key.insert((sop.setup_index, sop.step_index, sop.op_index), sop);
+        }
+    }
+
     // 3. Collect AST parameter origins (`"op"` | `"step_default"` | `"setup_default"`).
     let ast_origins = ast.map(collect_ast_param_origins).unwrap_or_default();
 
     let mech = turning_geom::material_mechanics(&prog_before_auto.material);
+    let env = turning_geom::material_cutting_envelope(&prog_before_auto.material);
     let mat_label = format_material_label(prog_before_auto, mech.name);
     let machine_max_rpm = machine
         .map(|m| m.kinematics.max_spindle_rpm as f64)
@@ -3636,10 +3767,18 @@ pub fn audit_program_defaults_with_context(
                 }
 
                 let baseline_op = baseline_step.and_then(|bst| bst.ops.get(op_pos));
+                let sd_coupled_op = sd_coupled_result
+                    .as_ref()
+                    .and_then(|(p, _)| p.setups.get(s_idx))
+                    .and_then(|s| s.steps.get(st_idx))
+                    .and_then(|st| st.ops.get(op_pos));
                 let actual_aop = actual_auto_by_key
                     .get(&(setup.index, step.index, op.op_index))
                     .copied();
                 let baseline_bop = baseline_auto_by_key
+                    .get(&(setup.index, step.index, op.op_index))
+                    .copied();
+                let sd_coupled_bop = sd_coupled_auto_by_key
                     .get(&(setup.index, step.index, op.op_index))
                     .copied();
 
@@ -3697,9 +3836,11 @@ pub fn audit_program_defaults_with_context(
                             .max(1.0);
                         let tool_tag = format_milling_tool_tag(tool_map, tdia, flutes, &op.kind);
 
-                        // Effective baseline step_over% for concise step_down reason context
-                        let baseline_ae_tag = baseline_op
-                            .and_then(|b| b.fields.get("step_over"))
+                        // Effective step_over% for concise step_down reason context
+                        // (prefer the context-coupled op so explicit step_over/HEM is accurately reflected)
+                        let baseline_ae_tag = sd_coupled_op
+                            .and_then(|o| o.fields.get("step_over"))
+                            .or_else(|| baseline_op.and_then(|b| b.fields.get("step_over")))
                             .and_then(EvalVal::as_qty)
                             .map(|q| {
                                 if q.dimension == Dimension::Percent {
@@ -3807,26 +3948,34 @@ pub fn audit_program_defaults_with_context(
                                         reason: format!("{mat_label} · {tool_tag} · {chip_note}"),
                                     })
                                 }),
-                                "step_down" => base_val.and_then(|bv| {
-                                    let auto_ap = bv.as_qty()?.value;
-                                    let user_ap = user_val.as_qty()?.value;
-                                    let (delta_pct, verdict) =
-                                        numeric_diff_verdict(user_ap, auto_ap, false);
-                                    Some(ExplicitParamDiff {
-                                        key: key.into(),
-                                        user_value: format_eval_val(user_val),
-                                        auto_value: base_field
-                                            .map(|f| f.value.clone())
-                                            .unwrap_or_else(|| format_eval_val(bv)),
-                                        delta_pct,
-                                        verdict,
-                                        source_origin,
-                                        reason: format!(
-                                            "{mat_label} · {tool_tag}{baseline_ae_tag} · {:.2}xD",
-                                            auto_ap / tdia.max(0.5)
-                                        ),
+                                "step_down" => {
+                                    let coupled_val = sd_coupled_op
+                                        .and_then(|o| o.fields.get("step_down"))
+                                        .or(base_val);
+                                    let coupled_field = sd_coupled_bop
+                                        .and_then(|b| b.fields.iter().find(|f| f.field == "step_down"))
+                                        .or(base_field);
+                                    coupled_val.and_then(|bv| {
+                                        let auto_ap = bv.as_qty()?.value;
+                                        let user_ap = user_val.as_qty()?.value;
+                                        let (delta_pct, verdict) =
+                                            numeric_diff_verdict(user_ap, auto_ap, false);
+                                        Some(ExplicitParamDiff {
+                                            key: key.into(),
+                                            user_value: format_eval_val(user_val),
+                                            auto_value: coupled_field
+                                                .map(|f| f.value.clone())
+                                                .unwrap_or_else(|| format_eval_val(bv)),
+                                            delta_pct,
+                                            verdict,
+                                            source_origin,
+                                            reason: format!(
+                                                "{mat_label} · {tool_tag}{baseline_ae_tag} · {:.2}xD",
+                                                auto_ap / tdia.max(0.5)
+                                            ),
+                                        })
                                     })
-                                }),
+                                }
                                 "step_over" => base_val.and_then(|bv| {
                                     let auto_pct = match bv.as_qty()? {
                                         q if q.dimension == Dimension::Percent => q.value,
@@ -4353,6 +4502,25 @@ pub fn audit_program_defaults_with_context(
                     }
                 }
 
+                let resolved_setup = resolved_prog.setups.get(s_idx);
+                let resolved_op = resolved_setup
+                    .and_then(|rs| rs.steps.get(st_idx))
+                    .and_then(|rst| rst.ops.get(op_pos))
+                    .unwrap_or(op);
+                let is_finishing = classify_is_finishing(&op.kind, resolved_op, is_mill);
+                let resolved_recipe = Some(build_resolved_op_recipe(
+                    &resolved_prog,
+                    resolved_setup,
+                    op,
+                    resolved_op,
+                    tool,
+                    is_mill,
+                    is_finishing,
+                    env.work_hardening,
+                    setup_max_rpm,
+                    &resolve_origin,
+                ));
+
                 op_audits.push(OpDefaultsAudit {
                     setup_index: setup.index,
                     setup_title: setup.title.clone(),
@@ -4364,6 +4532,8 @@ pub fn audit_program_defaults_with_context(
                     tool_name,
                     auto_applied,
                     explicit_diffs,
+                    is_finishing,
+                    resolved_recipe,
                 });
             }
         }
@@ -4449,6 +4619,505 @@ pub fn audit_program_defaults_with_context(
     audit.ops = op_audits;
     audit.step_suggestions = step_suggestions;
     audit
+}
+
+fn classify_is_finishing(op_kind: &str, resolved_op: &ExpandedOp, is_mill: bool) -> bool {
+    let leave_wall =
+        q_val(resolved_op.fields.get("leave_wall"), &[Dimension::Length]).unwrap_or(0.0);
+    let leave_floor =
+        q_val(resolved_op.fields.get("leave_floor"), &[Dimension::Length]).unwrap_or(0.0);
+    let leave_dia = q_val(resolved_op.fields.get("leave_dia"), &[Dimension::Length])
+        .or_else(|| q_val(resolved_op.fields.get("leave_x"), &[Dimension::Length]))
+        .unwrap_or(0.0);
+    let leave_z = q_val(resolved_op.fields.get("leave_z"), &[Dimension::Length]).unwrap_or(0.0);
+
+    if is_mill {
+        match op_kind {
+            "profile_outside" | "profile_inside" | "contour" | "profile" => {
+                leave_wall <= 1e-3 && leave_floor <= 1e-3
+            }
+            "surface_finish" | "chamfer" | "edge_break" | "engrave" | "ream" | "tap"
+            | "thread_mill" => true,
+            "bore" => leave_wall <= 1e-3,
+            "face_mill" => {
+                let span = match (
+                    q_val(resolved_op.fields.get("from_z"), &[Dimension::Length]),
+                    q_val(resolved_op.fields.get("to_z"), &[Dimension::Length]),
+                ) {
+                    (Some(fz), Some(tz)) => Some((fz - tz).abs()),
+                    _ => None,
+                };
+                leave_floor <= 1e-3 && span.is_some_and(|s| s > 1e-4 && s <= 0.501)
+            }
+            _ => false,
+        }
+    } else {
+        match op_kind {
+            "turn_finish" | "bore_finish" | "thread" | "corner_break" | "ream" | "tap" => true,
+            "face" | "back_face" => {
+                let span = match (
+                    q_val(resolved_op.fields.get("from_z"), &[Dimension::Length]),
+                    q_val(resolved_op.fields.get("to_z"), &[Dimension::Length]),
+                ) {
+                    (Some(fz), Some(tz)) => Some((fz - tz).abs()),
+                    _ => None,
+                };
+                leave_z <= 1e-3
+                    && leave_dia <= 1e-3
+                    && span.is_some_and(|s| s > 1e-4 && s <= 0.501)
+            }
+            _ => false,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_resolved_op_recipe(
+    resolved_prog: &ExpandedProgram,
+    resolved_setup: Option<&crate::expander::ExpandedSetup>,
+    user_op: &ExpandedOp,
+    resolved_op: &ExpandedOp,
+    tool: Option<&HashMap<String, EvalVal>>,
+    is_mill: bool,
+    is_finishing: bool,
+    work_hardening: bool,
+    setup_max_rpm: f64,
+    resolve_origin: &dyn Fn(&str) -> String,
+) -> ResolvedOpRecipe {
+    let origin_for = |key: &str| -> (String, bool) {
+        if !user_op.fields.contains_key(key) {
+            return ("auto".to_string(), false);
+        }
+        match resolve_origin(key).as_str() {
+            "step_default" => ("step_default".to_string(), false),
+            "setup_default" => ("program_default".to_string(), false),
+            _ => ("manual".to_string(), true),
+        }
+    };
+
+    let mut params: Vec<ResolvedRecipeParam> = Vec::new();
+    let mut rct_active = false;
+    let mut rct_factor: Option<f64> = None;
+    let mut z_levels: Option<u32> = None;
+
+    if is_mill {
+        let kind = resolved_op.kind.as_str();
+        let tdia = tool.map(|t| resolve_tool_dia(t, resolved_op)).unwrap_or(10.0);
+        let eff_dia = if matches!(kind, "chamfer" | "edge_break") {
+            (tdia * 0.75).max(1.5)
+        } else {
+            tdia
+        };
+        let flutes = tool
+            .and_then(|t| t.get("flutes"))
+            .and_then(EvalVal::as_qty)
+            .map(|q| q.value)
+            .unwrap_or_else(|| turning_geom::default_milling_flutes(kind))
+            .max(1.0);
+
+        let actual_rpm = resolved_op
+            .fields
+            .get("speed")
+            .and_then(EvalVal::as_qty)
+            .map(|q| match q.dimension {
+                Dimension::SpindleSpeed => q.value.max(1.0),
+                Dimension::SurfaceSpeed => {
+                    ((1000.0 * q.value.max(0.1)) / (PI * eff_dia)).min(setup_max_rpm)
+                }
+                _ => 1000.0,
+            })
+            .unwrap_or(1000.0);
+
+        let nominal_feed = resolved_op
+            .fields
+            .get("feed")
+            .and_then(EvalVal::as_qty)
+            .map(|q| match q.dimension {
+                Dimension::FeedPerMin => q.value,
+                Dimension::FeedPerRev => q.value * actual_rpm,
+                Dimension::FeedPerTooth => q.value * actual_rpm * flutes,
+                _ => q.value,
+            })
+            .unwrap_or(0.0);
+
+        let adaptive_cfg = if kind == "pocket" {
+            tool.and_then(|tool_map| {
+                let bname = resolved_op.fields.get("boundary").and_then(EvalVal::as_str);
+                let is_open = resolved_setup.is_some_and(|st| {
+                    bname
+                        .and_then(|bn| resolved_prog.contours.get(bn))
+                        .is_some_and(|cont| {
+                            let leave_w =
+                                q_val(resolved_op.fields.get("leave_wall"), &[Dimension::Length])
+                                    .unwrap_or(0.0);
+                            crate::adaptive_mill::resolve_setup_stock_box_2d(
+                                resolved_prog,
+                                st,
+                                None,
+                            )
+                            .is_some_and(|stock_box| {
+                                crate::adaptive_mill::resolve_open_pocket_edges(
+                                    resolved_op,
+                                    cont,
+                                    &resolved_op.transform,
+                                    stock_box,
+                                    tdia,
+                                    leave_w,
+                                )
+                                .any()
+                            })
+                        })
+                });
+                let is_narrow_slot = work_hardening
+                    && is_narrow_trochoidal_slot_eligible(
+                        resolved_op,
+                        &resolved_prog.contours,
+                        tdia,
+                    );
+                let plunge_feed = (nominal_feed * 3.5).round() / 10.0;
+                crate::adaptive_mill::resolve_adaptive_config(
+                    resolved_prog,
+                    resolved_op,
+                    tool_map,
+                    tdia,
+                    nominal_feed.max(1.0),
+                    plunge_feed.max(1.0),
+                    Some(actual_rpm),
+                    work_hardening,
+                    is_open,
+                    is_narrow_slot,
+                )
+            })
+        } else {
+            None
+        };
+
+        if let Some(ref cfg) = adaptive_cfg {
+            if cfg.chip_thinning && cfg.rct_factor > 1.01 {
+                rct_active = true;
+                rct_factor = Some(round2(cfg.rct_factor));
+            }
+        }
+
+        let strategy = match kind {
+            "pocket" => {
+                if let Some(ref cfg) = adaptive_cfg {
+                    let is_hem = matches!(
+                        cfg.strategy,
+                        crate::adaptive_mill::PocketStrategy::Hem
+                            | crate::adaptive_mill::PocketStrategy::Trochoidal
+                    ) || cfg.effective_ae_mm <= tdia * 0.20 + 1e-6;
+                    if is_hem && rct_active {
+                        "HEM Adaptive + RCT".to_string()
+                    } else if is_hem {
+                        "HEM Adaptive".to_string()
+                    } else if rct_active {
+                        "Adaptive Pocket + RCT".to_string()
+                    } else {
+                        "Adaptive Pocket".to_string()
+                    }
+                } else {
+                    "Conventional Pocket".to_string()
+                }
+            }
+            "rest_pocket" => "Rest Pocket".to_string(),
+            "face_mill" => {
+                if is_finishing {
+                    "Face Finish".to_string()
+                } else {
+                    "Face Mill".to_string()
+                }
+            }
+            "profile_outside" | "profile_inside" | "contour" | "profile" => {
+                if is_finishing {
+                    "Profile Finish".to_string()
+                } else {
+                    "Profile Rough".to_string()
+                }
+            }
+            "surface_finish" => "Surface Finish".to_string(),
+            "level_rough" => "3D Level Rough".to_string(),
+            "slot" | "keyway" => "Slot Mill".to_string(),
+            "drill" | "cross_drill" | "axial_drill" => {
+                if resolved_op.fields.contains_key("peck") {
+                    "Peck Drill".to_string()
+                } else {
+                    "Drill".to_string()
+                }
+            }
+            "spot_drill" | "center_drill" => "Spot Drill".to_string(),
+            "countersink" => "Countersink".to_string(),
+            "ream" => "Ream".to_string(),
+            "bore" => "Bore".to_string(),
+            "tap" => "Tap".to_string(),
+            "thread_mill" => "Thread Mill".to_string(),
+            "chamfer" | "edge_break" => "Chamfer".to_string(),
+            "engrave" => "Engrave".to_string(),
+            other => other.replace('_', " "),
+        };
+
+        // Compute effective Z-level count when step_down applies
+        if let Some(sd) = q_val(resolved_op.fields.get("step_down"), &[Dimension::Length])
+            .filter(|&v| v > 1e-4)
+        {
+            let span = if kind == "face_mill" {
+                match (
+                    q_val(resolved_op.fields.get("from_z"), &[Dimension::Length]),
+                    q_val(resolved_op.fields.get("to_z"), &[Dimension::Length]),
+                ) {
+                    (Some(fz), Some(tz)) => Some((fz - tz).abs()),
+                    _ => None,
+                }
+            } else {
+                let lf = q_val(resolved_op.fields.get("leave_floor"), &[Dimension::Length])
+                    .unwrap_or(0.0);
+                let zt =
+                    q_val(resolved_op.fields.get("z_top"), &[Dimension::Length]).unwrap_or(0.0);
+                if let Some(zb) = q_val(resolved_op.fields.get("z_bottom"), &[Dimension::Length]) {
+                    Some((zt - (zb + lf)).abs())
+                } else {
+                    q_val(resolved_op.fields.get("depth"), &[Dimension::Length])
+                        .map(|d| (d.abs() - lf).max(0.0))
+                }
+            };
+            if let Some(s) = span.filter(|&v| v > 1e-4) {
+                z_levels = Some(((s / sd) - 1e-6).ceil().max(1.0) as u32);
+            }
+        }
+
+        // Ordered effective cutting parameters
+        if let Some(v) = resolved_op.fields.get("speed") {
+            let (origin, inline_removable) = origin_for("speed");
+            params.push(ResolvedRecipeParam {
+                key: "speed".into(),
+                label: "Speed".into(),
+                value: format_eval_val(v),
+                effective_value: None,
+                origin,
+                inline_removable,
+            });
+        }
+        if let Some(v) = resolved_op.fields.get("feed") {
+            let (origin, inline_removable) = origin_for("feed");
+            let effective_value = adaptive_cfg
+                .as_ref()
+                .filter(|c| c.chip_thinning && c.rct_factor > 1.01)
+                .map(|c| format!("{:.0} mm/min", c.linear_cut_feed));
+            params.push(ResolvedRecipeParam {
+                key: "feed".into(),
+                label: "Feed".into(),
+                value: format_eval_val(v),
+                effective_value,
+                origin,
+                inline_removable,
+            });
+        }
+        if let Some(v) = resolved_op.fields.get("step_over") {
+            let (origin, inline_removable) = origin_for("step_over");
+            let formatted = match v.as_qty() {
+                Some(q) if q.dimension == Dimension::Percent => {
+                    let ae_mm = tdia * (q.value / 100.0);
+                    format!("{:.0}% ({} mm)", q.value, fmt_trim(ae_mm))
+                }
+                Some(q) if q.dimension == Dimension::Length => {
+                    let pct = (q.value / tdia.max(0.5)) * 100.0;
+                    format!("{:.0}% ({} mm)", pct, fmt_trim(q.value))
+                }
+                _ => format_eval_val(v),
+            };
+            params.push(ResolvedRecipeParam {
+                key: "step_over".into(),
+                label: "Step-over".into(),
+                value: formatted,
+                effective_value: None,
+                origin,
+                inline_removable,
+            });
+        } else if kind == "pocket" {
+            let ae_mm = adaptive_cfg
+                .as_ref()
+                .map(|c| c.effective_ae_mm)
+                .unwrap_or(tdia * 0.50);
+            let pct = (ae_mm / tdia.max(0.5)) * 100.0;
+            params.push(ResolvedRecipeParam {
+                key: "step_over".into(),
+                label: "Step-over".into(),
+                value: format!("{:.0}% ({} mm)", pct.round(), fmt_trim(ae_mm)),
+                effective_value: None,
+                origin: "auto".into(),
+                inline_removable: false,
+            });
+        }
+        if let Some(v) = resolved_op.fields.get("step_down") {
+            let (origin, inline_removable) = origin_for("step_down");
+            let formatted = v
+                .as_qty()
+                .map(|q| format!("{:.2} mm", q.value))
+                .unwrap_or_else(|| format_eval_val(v));
+            params.push(ResolvedRecipeParam {
+                key: "step_down".into(),
+                label: "Step-down".into(),
+                value: formatted,
+                effective_value: None,
+                origin,
+                inline_removable,
+            });
+        }
+        if let Some(v) = resolved_op.fields.get("peck") {
+            let (origin, inline_removable) = origin_for("peck");
+            let formatted = v
+                .as_qty()
+                .map(|q| format!("{:.2} mm", q.value))
+                .unwrap_or_else(|| format_eval_val(v));
+            params.push(ResolvedRecipeParam {
+                key: "peck".into(),
+                label: "Peck".into(),
+                value: formatted,
+                effective_value: None,
+                origin,
+                inline_removable,
+            });
+        }
+        if let Some(v) = resolved_op.fields.get("entry") {
+            let (origin, inline_removable) = origin_for("entry");
+            params.push(ResolvedRecipeParam {
+                key: "entry".into(),
+                label: "Entry".into(),
+                value: format_eval_val(v),
+                effective_value: None,
+                origin,
+                inline_removable,
+            });
+        }
+
+        ResolvedOpRecipe {
+            strategy,
+            rct_active,
+            rct_factor,
+            z_levels,
+            params,
+        }
+    } else {
+        let strategy = match resolved_op.kind.as_str() {
+            "face" | "back_face" => {
+                if is_finishing {
+                    "Face Finish".to_string()
+                } else {
+                    "Face Rough".to_string()
+                }
+            }
+            "turn_rough" => "Turn Rough".to_string(),
+            "turn_finish" => "Turn Finish".to_string(),
+            "bore_rough" => "ID Rough".to_string(),
+            "bore_finish" => "ID Finish".to_string(),
+            "groove" => "Groove".to_string(),
+            "thread" => "Thread".to_string(),
+            "part_off" | "part_transfer" => "Part Off".to_string(),
+            "corner_break" => "Corner Break".to_string(),
+            "center_drill" => "Spot Drill".to_string(),
+            "drill" => {
+                if resolved_op.fields.contains_key("peck") {
+                    "Peck Drill".to_string()
+                } else {
+                    "Drill".to_string()
+                }
+            }
+            "ream" => "Ream".to_string(),
+            "tap" => "Tap".to_string(),
+            other => other.replace('_', " "),
+        };
+
+        if let Some(v) = resolved_op.fields.get("speed") {
+            let (origin, inline_removable) = origin_for("speed");
+            params.push(ResolvedRecipeParam {
+                key: "speed".into(),
+                label: "Speed".into(),
+                value: format_eval_val(v),
+                effective_value: None,
+                origin,
+                inline_removable,
+            });
+        }
+        if let Some(v) = resolved_op.fields.get("feed") {
+            let (origin, inline_removable) = origin_for("feed");
+            params.push(ResolvedRecipeParam {
+                key: "feed".into(),
+                label: "Feed".into(),
+                value: format_eval_val(v),
+                effective_value: None,
+                origin,
+                inline_removable,
+            });
+        }
+        let doc_key = if user_op.fields.contains_key("depth_of_cut") {
+            Some("depth_of_cut")
+        } else if resolved_op.fields.contains_key("doc") {
+            Some("doc")
+        } else if resolved_op.fields.contains_key("depth_of_cut") {
+            Some("depth_of_cut")
+        } else {
+            None
+        };
+        if let Some(dk) = doc_key {
+            if let Some(v) = resolved_op.fields.get(dk) {
+                let (origin, inline_removable) = origin_for(dk);
+                let formatted = v
+                    .as_qty()
+                    .map(|q| format!("{:.2} mm", q.value))
+                    .unwrap_or_else(|| format_eval_val(v));
+                params.push(ResolvedRecipeParam {
+                    key: dk.into(),
+                    label: "Depth of cut".into(),
+                    value: formatted,
+                    effective_value: None,
+                    origin,
+                    inline_removable,
+                });
+            }
+        }
+        if let Some(v) = resolved_op.fields.get("peck") {
+            let (origin, inline_removable) = origin_for("peck");
+            let formatted = v
+                .as_qty()
+                .map(|q| format!("{:.2} mm", q.value))
+                .unwrap_or_else(|| format_eval_val(v));
+            params.push(ResolvedRecipeParam {
+                key: "peck".into(),
+                label: "Peck".into(),
+                value: formatted,
+                effective_value: None,
+                origin,
+                inline_removable,
+            });
+        }
+
+        ResolvedOpRecipe {
+            strategy,
+            rct_active: false,
+            rct_factor: None,
+            z_levels: None,
+            params,
+        }
+    }
+}
+
+fn strip_milling_step_down_only(prog: &mut ExpandedProgram) {
+    let flavor = prog.flavor.clone();
+    let tools = prog.tools.clone();
+    for setup in &mut prog.setups {
+        for step in &mut setup.steps {
+            for op in &mut step.ops {
+                let tool = op
+                    .fields
+                    .get("tool")
+                    .and_then(EvalVal::as_str)
+                    .and_then(|n| tools.get(n));
+                if is_auto_milling_op(&flavor, op, tool) {
+                    op.fields.remove("step_down");
+                }
+            }
+        }
+    }
 }
 
 fn strip_baseline_cutting_params(prog: &mut ExpandedProgram) {
