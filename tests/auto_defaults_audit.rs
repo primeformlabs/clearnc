@@ -207,11 +207,14 @@ setup "Op 1 - 4 Slots" (axis: +Z) {{
         }
     }
 
-    // Custom overrides on pocket: leave_wall (0.25mm vs 0mm default), comp_mode (wear vs cam default)
-    let d_lw = diff_of(p1, "leave_wall");
-    assert_eq!(d_lw.verdict, "custom");
-    assert_eq!(d_lw.auto_value, "0mm");
-    assert!(!d_lw.cleanable);
+    // Intentional non-zero `leave_wall: 0.25mm` on `pocket` is process intent (roughing stock
+    // left for finishing) and must NOT emit an ExplicitParamDiff claiming Auto wants 0mm!
+    assert!(
+        p1.explicit_diffs.iter().all(|d| d.key != "leave_wall"),
+        "Expected non-zero leave_wall: 0.25mm on pocket to be excluded from explicit_diffs, got: {:?}",
+        p1.explicit_diffs
+    );
+    // Custom override on pocket: comp_mode (wear vs cam default)
     let d_cm = diff_of(p1, "comp_mode");
     assert_eq!(d_cm.verdict, "custom");
     assert_eq!(d_cm.user_value, "wear");
@@ -243,12 +246,12 @@ setup "Op 1 - 4 Slots" (axis: +Z) {{
 
     // Verify aggregate summary counts across all 8 ops:
     // `redundant_count` is driven 1:1 from `d.cleanable`:
-    // Per pocket (x4): 1 cleanable (leave_floor: 0mm), 1 conservative, 1 aggressive, 2 custom
+    // Per pocket (x4): 1 cleanable (leave_floor: 0mm), 1 conservative, 1 aggressive, 1 custom (comp_mode; non-zero leave_wall excluded as process intent)
     // Per profile_inside (x4): 4 cleanable (speed, feed, step_down, coolant), 0 conservative, 0 aggressive, 2 custom
     assert_eq!(audit.redundant_count, 4 * 1 + 4 * 4);
     assert_eq!(audit.conservative_count, 4);
     assert_eq!(audit.aggressive_count, 4);
-    assert_eq!(audit.custom_count, 4 * 2 + 4 * 2);
+    assert_eq!(audit.custom_count, 4 * 1 + 4 * 2);
 
     // Verify step_suggestions catches BOTH the 4x repeated pocket ops and 4x repeated profile_inside ops!
     assert_eq!(
@@ -264,7 +267,7 @@ setup "Op 1 - 4 Slots" (axis: +Z) {{
         .expect("pocket step_suggestion");
     assert_eq!(pocket_sugg.repeat_count, 4);
     assert_eq!(pocket_sugg.source_lines.len(), 4);
-    for k in ["step_down", "step_over", "entry", "leave_wall", "comp_mode"] {
+    for k in ["step_down", "step_over", "entry", "comp_mode"] {
         assert!(
             pocket_sugg.keys.iter().any(|x| x == k),
             "Expected '{k}' in pocket step_suggestion keys: {:?}",
@@ -547,4 +550,228 @@ setup "Op 1" {
     let fin_op = audit1.ops.iter().find(|o| o.op_kind == "turn_finish").unwrap();
     assert!(fin_op.is_finishing, "turn_finish must have is_finishing == true");
     assert_eq!(fin_op.resolved_recipe.as_ref().unwrap().strategy, "Turn Finish");
+}
+
+#[test]
+fn process_intent_allowances_excluded_from_auto_diffs_while_zero_and_rest_pocket_still_audit() {
+    let src = r#"clearnc v1
+program "Allowance_Intent_Audit" {
+  flavor:   mill_3axis
+  units:    metric
+  material: "6061-T6" (95 HB)
+}
+stock { form: block, size: (160mm, 100mm, 25mm) }
+tools {
+  tool em_12 { pocket: 1, type: flat_end_mill, dia: 12mm, flutes: 3, flute_len: 25mm, reach: 30mm, center_cutting: true }
+  tool em_6  { pocket: 2, type: flat_end_mill, dia: 6mm,  flutes: 3, flute_len: 18mm, reach: 24mm, center_cutting: true }
+}
+contour left_cavity  { rect center: (-35mm, 0mm), size: (50mm, 40mm), corner_rad: 5mm }
+contour right_cavity { rect center: ( 35mm, 0mm), size: (50mm, 40mm), corner_rad: 6mm }
+
+setup "Op 1" (axis: +Z) {
+  workholding { type: vise, grip_z: 8mm, jaw_top_z: -17mm }
+  datum { work_offset: "G54", x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+  safety { retract_z: 30mm, clearance_z: 3mm, cut_direction: climb }
+
+  step "Allowances" {
+    pocket      { tool: em_12, boundary: left_cavity,  z_bottom: -8mm, leave_wall: 0.25mm, leave_floor: 0.1mm }
+    rest_pocket { tool: em_6,  boundary: left_cavity,  z_bottom: -8mm, from_tool: em_12, leave_wall: 0.25mm, leave_floor: 0.2mm }
+    pocket      { tool: em_12, boundary: right_cavity, z_bottom: -8mm, leave_wall: 0mm, leave_floor: 0mm }
+  }
+}
+"#;
+    let (_res, audit) = compile_and_audit(src, Some("mitsubishi_m80"));
+    assert_eq!(audit.total_ops, 3);
+
+    // 1. `pocket { leave_wall: 0.25mm, leave_floor: 0.1mm }` must NOT emit diffs claiming Auto wants 0mm!
+    let p_left = &audit.ops[0];
+    assert_eq!(p_left.op_kind, "pocket");
+    assert!(
+        p_left
+            .explicit_diffs
+            .iter()
+            .all(|d| d.key != "leave_wall" && d.key != "leave_floor"),
+        "Intentional non-zero leave_wall/leave_floor must NOT emit Auto diffs: {:?}",
+        p_left.explicit_diffs
+    );
+
+    // 2. `rest_pocket` STILL audits against prior pocket's inherited allowance (0.25mm / 0.1mm)!
+    let p_rest = &audit.ops[1];
+    assert_eq!(p_rest.op_kind, "rest_pocket");
+    let rp_lw = p_rest
+        .explicit_diffs
+        .iter()
+        .find(|d| d.key == "leave_wall")
+        .expect("rest_pocket leave_wall must still audit against inherited prior pocket allowance");
+    assert_eq!(rp_lw.verdict, "same");
+    assert_eq!(rp_lw.auto_value, "0.25mm");
+    let rp_lf = p_rest
+        .explicit_diffs
+        .iter()
+        .find(|d| d.key == "leave_floor")
+        .expect("rest_pocket leave_floor must still audit against inherited prior pocket allowance");
+    assert_eq!(rp_lf.verdict, "conservative");
+    assert_eq!(rp_lf.auto_value, "0.1mm");
+
+    // 3. `pocket { leave_wall: 0mm, leave_floor: 0mm }` still audits as `same` & `cleanable`!
+    let p_right = &audit.ops[2];
+    assert_eq!(p_right.op_kind, "pocket");
+    let rz_lw = p_right
+        .explicit_diffs
+        .iter()
+        .find(|d| d.key == "leave_wall")
+        .expect("redundant leave_wall: 0mm must still audit as same");
+    assert_eq!(rz_lw.verdict, "same");
+    assert_eq!(rz_lw.auto_value, "0mm");
+    assert!(rz_lw.cleanable);
+    let rz_lf = p_right
+        .explicit_diffs
+        .iter()
+        .find(|d| d.key == "leave_floor")
+        .expect("redundant leave_floor: 0mm must still audit as same");
+    assert_eq!(rz_lf.verdict, "same");
+    assert_eq!(rz_lf.auto_value, "0mm");
+    assert!(rz_lf.cleanable);
+}
+
+#[test]
+fn validator_warns_when_finish_profile_inside_follows_zero_allowance_pocket_on_same_contour() {
+    // Case 1: pocket omits leave_wall (0mm) -> profile_inside on same contour & overlapping Z -> WARNING!
+    let warn_src = r#"clearnc v1
+program "Zero_Wall_Stock_Warn" {
+  flavor:   mill_3axis
+  units:    metric
+  material: "6061-T6" (95 HB)
+}
+stock { form: block, size: (140mm, 90mm, 20mm) }
+tools {
+  tool em_10 { pocket: 1, type: flat_end_mill, dia: 10mm, flutes: 3, flute_len: 25mm, reach: 30mm, center_cutting: true }
+}
+contour left_cavity { rect center: (0mm, 0mm), size: (50mm, 34mm), corner_rad: 6mm }
+
+setup "Op 1" (axis: +Z) {
+  workholding { type: vise, grip_z: 6mm, jaw_top_z: -14mm }
+  datum { work_offset: "G54", x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+  safety { retract_z: 30mm, clearance_z: 3mm, cut_direction: climb }
+
+  step "Pocket then Finish" {
+    pocket         { tool: em_10, boundary: left_cavity, z_bottom: -8mm }
+    profile_inside { tool: em_10, contour:  left_cavity, z_bottom: -8mm }
+  }
+}
+"#;
+    let (res_warn, _) = compile_and_audit(warn_src, Some("mitsubishi_m80"));
+    assert!(res_warn.ok, "Warning must be non-blocking");
+    let warnings: Vec<_> = res_warn
+        .validation
+        .diagnostics
+        .iter()
+        .filter(|d| d.rule == "finish_profile_zero_wall_stock")
+        .collect();
+    assert_eq!(
+        warnings.len(),
+        1,
+        "Expected 1 finish_profile_zero_wall_stock warning, got: {:?}",
+        res_warn.validation.diagnostics
+    );
+    assert_eq!(warnings[0].severity, clearnc::Severity::Warning);
+    assert!(
+        warnings[0].message.contains("left_cavity")
+            && warnings[0].message.contains("0 mm wall allowance"),
+        "Unexpected warning message: {}",
+        warnings[0].message
+    );
+
+    // Case 2: pocket leaves 0.25mm wall stock -> profile_inside on same contour -> 0 warnings!
+    let ok_src = warn_src.replace(
+        "pocket         { tool: em_10, boundary: left_cavity, z_bottom: -8mm }",
+        "pocket         { tool: em_10, boundary: left_cavity, z_bottom: -8mm, leave_wall: 0.25mm }",
+    );
+    let (res_ok, _) = compile_and_audit(&ok_src, Some("mitsubishi_m80"));
+    assert!(res_ok.ok);
+    assert!(
+        res_ok
+            .validation
+            .diagnostics
+            .iter()
+            .all(|d| d.rule != "finish_profile_zero_wall_stock"),
+        "Expected 0 finish_profile_zero_wall_stock warnings when pocket has leave_wall: 0.25mm, got: {:?}",
+        res_ok.validation.diagnostics
+    );
+
+    // Case 3: non-overlapping Z bands (pocket 0..-4mm, profile_inside -4..-8mm) -> 0 warnings!
+    let stepped_z_src = warn_src
+        .replace(
+            "pocket         { tool: em_10, boundary: left_cavity, z_bottom: -8mm }",
+            "pocket         { tool: em_10, boundary: left_cavity, z_top: 0mm, z_bottom: -4mm }",
+        )
+        .replace(
+            "profile_inside { tool: em_10, contour:  left_cavity, z_bottom: -8mm }",
+            "profile_inside { tool: em_10, contour:  left_cavity, z_top: -4mm, z_bottom: -8mm }",
+        );
+    let (res_step, _) = compile_and_audit(&stepped_z_src, Some("mitsubishi_m80"));
+    assert!(res_step.ok);
+    assert!(
+        res_step
+            .validation
+            .diagnostics
+            .iter()
+            .all(|d| d.rule != "finish_profile_zero_wall_stock"),
+        "Non-overlapping Z ranges must NOT trigger finish_profile_zero_wall_stock warning: {:?}",
+        res_step.validation.diagnostics
+    );
+
+    // Case 4: explicit `leave_wall: 0mm` on pocket -> profile_inside on same contour -> WARNING!
+    let explicit_zero_src = warn_src.replace(
+        "pocket         { tool: em_10, boundary: left_cavity, z_bottom: -8mm }",
+        "pocket         { tool: em_10, boundary: left_cavity, z_bottom: -8mm, leave_wall: 0mm }",
+    );
+    let (res_zero, _) = compile_and_audit(&explicit_zero_src, Some("mitsubishi_m80"));
+    assert!(res_zero.ok);
+    assert_eq!(
+        res_zero
+            .validation
+            .diagnostics
+            .iter()
+            .filter(|d| d.rule == "finish_profile_zero_wall_stock")
+            .count(),
+        1,
+        "Explicit pocket leave_wall: 0mm followed by profile_inside must warn"
+    );
+}
+
+#[test]
+fn all_19_builtin_examples_emit_zero_finish_profile_zero_wall_stock_warnings() {
+    let examples_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+    let mut entries: Vec<_> = std::fs::read_dir(&examples_dir)
+        .expect("read examples/")
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("cnc"))
+        .collect();
+    entries.sort();
+    assert_eq!(entries.len(), 19, "Expected 19 built-in examples");
+
+    for path in entries {
+        let src = std::fs::read_to_string(&path).expect("read example");
+        let res = compile_program_full(&src, None, None, None, Some(false), Some("fast"));
+        assert!(
+            res.ok,
+            "Example {} failed compilation:\n{}",
+            path.display(),
+            res.validation.format_human()
+        );
+        let spurious: Vec<_> = res
+            .validation
+            .diagnostics
+            .iter()
+            .filter(|d| d.rule == "finish_profile_zero_wall_stock")
+            .collect();
+        assert!(
+            spurious.is_empty(),
+            "Example {} emitted spurious finish_profile_zero_wall_stock warning(s): {:?}",
+            path.display(),
+            spurious
+        );
+    }
 }

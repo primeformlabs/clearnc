@@ -4242,7 +4242,18 @@ pub fn audit_program_defaults_with_context(
                                     };
                                     let auto_mm = inherited.unwrap_or(0.0);
                                     let has_leave_stock = op.fields.contains_key("leave_stock");
-                                    user_mm.map(|u| {
+                                    user_mm.and_then(|u| {
+                                        // Intentional non-zero wall/floor allowance (when not
+                                        // inheriting a prior pocket allowance on `rest_pocket`) is
+                                        // process intent (stock left for a finishing pass), NOT an
+                                        // override against Auto's 0mm default. Never emit an
+                                        // ExplicitParamDiff suggesting Auto wants 0mm.
+                                        if inherited.is_none()
+                                            && auto_mm.abs() < 1e-9
+                                            && u.abs() >= 1e-9
+                                        {
+                                            return None;
+                                        }
                                         let (delta_pct, verdict) = if auto_mm.abs() < 1e-9 {
                                             if u.abs() < 1e-9 {
                                                 (Some(0.0), "same".to_string())
@@ -4259,20 +4270,15 @@ pub fn audit_program_defaults_with_context(
                                                 fmt_trim(auto_mm),
                                                 contour_name.as_deref().unwrap_or("")
                                             )
-                                        } else if u.abs() < 1e-9 {
-                                            "ClearNC default stock allowance (0mm)".into()
                                         } else {
-                                            format!(
-                                                "roughing {} allowance (default 0mm)",
-                                                if key == "leave_wall" { "wall" } else { "floor" }
-                                            )
+                                            "ClearNC default stock allowance (0mm)".into()
                                         };
                                         let cleanable = ast_cleanable_ok
                                             && verdict == "same"
                                             && !has_leave_stock
                                             && strict_numeric_equiv(u, auto_mm)
                                             && (op.kind != "rest_pocket" || inherited.is_some());
-                                        ExplicitParamDiff {
+                                        Some(ExplicitParamDiff {
                                             key: key.into(),
                                             user_value: format_eval_val(user_val),
                                             auto_value: format!("{}mm", fmt_trim(auto_mm)),
@@ -4281,7 +4287,7 @@ pub fn audit_program_defaults_with_context(
                                             source_origin,
                                             reason,
                                             cleanable,
-                                        }
+                                        })
                                     })
                                 }
                                 "comp_mode" => {
