@@ -1630,13 +1630,16 @@ export function buildFixtureSolidAndEdgeMesh(M, fullCount, theme = 'dark') {
   const reseated = M.reseat_at_segment != null && fullCount >= M.reseat_at_segment;
   const inhBounds = contourBounds2D(M.cad?.inherited_outer);
 
+  const closedYMax = typeof M.rear_jaw_y_mm === 'number' ? M.rear_jaw_y_mm : yMax;
+  const closedYMin = typeof M.front_jaw_y_mm === 'number' ? M.front_jaw_y_mm : yMin;
+
   // 1. Steel Parallels underneath part (Plan 1 / Plan 2 vise setups)
   if (typeof M.parallels_top_z_mm === 'number') {
     const pzTop = M.parallels_top_z_mm - 0.05;
     const pzBot = pzTop - 12.0;
     const parCol = [0.42, 0.47, 0.54];
-    const pYMax = (reseated && inhBounds) ? inhBounds.yMax : yMax;
-    const pYMin = (reseated && inhBounds) ? inhBounds.yMin : yMin;
+    const pYMax = (reseated && inhBounds) ? inhBounds.yMax : closedYMax;
+    const pYMin = (reseated && inhBounds) ? inhBounds.yMin : closedYMin;
     const pXMin = (reseated && inhBounds) ? inhBounds.xMin + 2 : xMin + 2;
     const pXMax = (reseated && inhBounds) ? inhBounds.xMax - 2 : xMax - 2;
     const barW = Math.min(8.0, Math.max(4.0, (pYMax - pYMin) * 0.14));
@@ -1646,8 +1649,8 @@ export function buildFixtureSolidAndEdgeMesh(M, fullCount, theme = 'dark') {
 
   // 2. Plan 1 & Plan 2: Hard Vise Jaws (dynamically closing inward on reseat!) + Reusable Vise Work Stop
   if (M.workholding_type === 'vise' && (M.jaw_top_z_mm != null || reseated)) {
-    const jawYMax = (reseated && inhBounds) ? inhBounds.yMax : yMax;
-    const jawYMin = (reseated && inhBounds) ? inhBounds.yMin : yMin;
+    const jawYMax = (reseated && inhBounds) ? inhBounds.yMax : closedYMax;
+    const jawYMin = (reseated && inhBounds) ? inhBounds.yMin : closedYMin;
     const jawXMin = ((reseated && inhBounds) ? inhBounds.xMin : xMin) - 5;
     const jawXMax = ((reseated && inhBounds) ? inhBounds.xMax : xMax) + 5;
     const baseJz = M.jaw_top_z_mm != null ? M.jaw_top_z_mm : (zMin + 12);
