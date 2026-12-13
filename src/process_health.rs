@@ -2018,6 +2018,7 @@ fn evaluate_milling_op(
         Some(q) if q.dimension == Dimension::Length => q.value,
         _ => match kind {
             "slot" | "keyway" => tdia,
+            "pocket" => troch_peel_ae.unwrap_or(tdia * 0.50),
             "face_mill" => {
                 let cap_frac = tool
                     .and_then(|t| t.get("max_step_over"))
