@@ -27,6 +27,10 @@ import {
   formatAutoAppliedGhost,
   formatAutoDefaultDelta,
   removeParamFromOpLine,
+  resolveOperationRecipe,
+  renderResolvedRecipeHtml,
+  getRemovableCuttingKeysForOp,
+  stripCuttingOverridesFromOp,
 } from './clearnc-health.js?v=0.24.10';
 import {
   FoldManager,
@@ -693,6 +697,7 @@ export class ClearNCEditor {
     this.onLineClick = options.onLineClick || (() => {});
     this.onCompileNow = options.onCompileNow || null;
     this.onAutoDefaultOmitted = options.onAutoDefaultOmitted || null;
+    this.onOpUseAuto = options.onOpUseAuto || null;
     this._ctxTimer = null;
 
     this.mode = options.mode || 'edit';
@@ -746,6 +751,7 @@ export class ClearNCEditor {
     this.autoDefaultsAudit = null;
     this._autoDefaultsSource = null;
     this._autoDefaultsIndex = null;
+    this._healthOpByLine = new Map();
     this.showRedundantDefaults = false;
     this._tooltipHideTimer = null;
     this._isMouseInTooltip = false;
@@ -1363,13 +1369,21 @@ export class ClearNCEditor {
     this.render();
   }
 
-  setAutoDefaultsAudit(audit, compiledSource = null) {
+  setAutoDefaultsAudit(audit, compiledSource = null, healthReport = null) {
     this.autoDefaultsAudit = audit || null;
     this._autoDefaultsSource = audit ? String(compiledSource ?? this.value).replace(/\r\n/g, '\n') : null;
     this._autoDefaultsIndex =
       this.autoDefaultsAudit && this._autoDefaultsSource === this.value
         ? buildAutoDefaultsEditorIndex(this.value, this.autoDefaultsAudit)
         : null;
+    this._healthOpByLine = new Map();
+    if (healthReport && Array.isArray(healthReport.ops)) {
+      for (const hop of healthReport.ops) {
+        if (Number.isInteger(hop?.source_line) && hop.source_line > 0 && !this._healthOpByLine.has(hop.source_line)) {
+          this._healthOpByLine.set(hop.source_line, hop);
+        }
+      }
+    }
     this._syncAutoDefaultsToggleBtn();
     this.render();
   }
@@ -1550,12 +1564,23 @@ export class ClearNCEditor {
       }, 120);
     });
     this.defTooltipEl?.addEventListener('mousedown', (e) => {
-      if (e.target.closest?.('[data-ad-omit-key]')) {
+      if (e.target.closest?.('[data-ad-omit-key]') || e.target.closest?.('[data-ad-op-auto-line]')) {
         e.preventDefault();
         e.stopPropagation();
       }
     });
     this.defTooltipEl?.addEventListener('click', (e) => {
+      const opAutoBtn = e.target.closest?.('[data-ad-op-auto-line]');
+      if (opAutoBtn) {
+        e.preventDefault();
+        e.stopPropagation();
+        const lineNum = Number(opAutoBtn.dataset.adOpAutoLine);
+        const opKind = opAutoBtn.dataset.adOpAutoKind || null;
+        if (Number.isInteger(lineNum) && lineNum > 0) {
+          this._applyOpUseAuto(lineNum, opKind);
+        }
+        return;
+      }
       const btn = e.target.closest?.('[data-ad-omit-key]');
       if (!btn) return;
       e.preventDefault();
@@ -3077,6 +3102,61 @@ export class ClearNCEditor {
     return null;
   }
 
+  _findAutoDefaultOpAtLine(line) {
+    if (!this._autoDefaultsIndex || this.value !== this._autoDefaultsSource) return null;
+    return this._autoDefaultsIndex.allOpsByLine?.get(line) || null;
+  }
+
+  _applyOpUseAuto(lineNum, opKind = null) {
+    if (this.mode !== 'edit') return false;
+    const auditOp = this._findAutoDefaultOpAtLine(lineNum);
+    if (!auditOp) return false;
+    const res = stripCuttingOverridesFromOp(this.value, auditOp);
+    this._clearHoverTooltip();
+    if (!res.changed || res.source === this.value) return false;
+    const prevTop = this.textareaEl.scrollTop;
+    const prevLeft = this.textareaEl.scrollLeft;
+    this.setValue(res.source, { silent: false, keepHistory: true });
+    this.textareaEl.scrollTop = prevTop;
+    this.textareaEl.scrollLeft = prevLeft;
+    this._syncScroll();
+    this.textareaEl.focus({ preventScroll: true });
+    if (this.onOpUseAuto) {
+      this.onOpUseAuto(lineNum, opKind || auditOp.op_kind || null, res);
+    }
+    return true;
+  }
+
+  _renderOpRecipeHoverHtml(auditOp, hasAbove) {
+    if (!auditOp) return { html: '', interactive: false };
+    const healthOp = this._healthOpByLine?.get(auditOp.source_line) || null;
+    const recipe = resolveOperationRecipe(healthOp, auditOp);
+    if (!recipe || (!recipe.strategy && (!recipe.params || recipe.params.length === 0))) {
+      return { html: '', interactive: false };
+    }
+    const removableKeys =
+      this._autoDefaultsIndex?.removableKeysByLine?.get(auditOp.source_line) ||
+      getRemovableCuttingKeysForOp(auditOp, this.value);
+    const canUseAuto = this.mode === 'edit' && removableKeys.length > 0;
+    const actionBtnHtml = canUseAuto
+      ? `<button type="button" class="ad-op-use-auto-btn" data-ad-op-auto-line="${auditOp.source_line}" data-ad-op-auto-kind="${escapeHtml(auditOp.op_kind || '')}" title="Switch ${removableKeys.length} inline cutting ${removableKeys.length === 1 ? 'override' : 'overrides'} (${escapeHtml(removableKeys.join(', '))}) to ClearNC Auto">Use Auto (${removableKeys.length})</button>`
+      : '';
+    const opLabel = `${(auditOp.op_kind || 'operation').replace(/_/g, ' ')}`;
+    const html = `
+      <div class="ad-recipe-hover-card${hasAbove ? ' has-above' : ''}">
+        <div class="ad-recipe-hover-head">
+          <div class="ad-recipe-hover-title">
+            <span class="ad-recipe-hover-kind">Resolved Recipe</span>
+            <span class="ad-recipe-hover-op">${escapeHtml(opLabel)}${auditOp.tool_name ? ` · ${escapeHtml(auditOp.tool_name)}` : ''}</span>
+          </div>
+          ${actionBtnHtml}
+        </div>
+        ${renderResolvedRecipeHtml(recipe, { compact: true, className: 'is-in-tooltip' })}
+      </div>
+    `;
+    return { html, interactive: canUseAuto };
+  }
+
   _applyAutoDefaultOmit(lineNum, key, opKind) {
     if (this.mode !== 'edit') return;
     const { source: next, changed } = removeParamFromOpLine(this.value, lineNum, key, { opKind });
@@ -3187,9 +3267,10 @@ export class ClearNCEditor {
     const hoveredLoc = this._offsetToLineCol(offset);
     const lineDiags = this.diagnosticsByLine.get(hoveredLoc.line) || [];
     const adMatch = ctrlHeld ? null : this._findAutoDefaultDiffAt(hoveredLoc.line, hoveredLoc.col - 1);
+    const adOp = ctrlHeld || adMatch ? null : this._findAutoDefaultOpAtLine(hoveredLoc.line);
     const defs = this._getDefinitions();
     const info = resolveHoverInfo(this.value, offset, this.schema, defs, this.programCtx?.flavor);
-    if (!info && lineDiags.length === 0 && !adMatch) {
+    if (!info && lineDiags.length === 0 && !adMatch && !adOp) {
       this._clearHoverTooltip();
       return;
     }
@@ -3220,9 +3301,12 @@ export class ClearNCEditor {
     if (this.defTooltipEl) {
       const diagHtml = this._renderDiagnosticsHoverHtml(lineDiags);
       const adRendered = this._renderAutoDefaultHoverHtml(adMatch, Boolean(diagHtml));
-      // When hovering an explicit param diff, show the compact Auto-Defaults diff card directly
-      // (without stacking redundant generic schema boilerplate underneath).
-      const infoHtml = !adRendered.html && info
+      // When hovering an explicit param diff, show the compact Auto-Defaults diff card directly.
+      // When hovering an operation line (not on a navigable user symbol like tool/contour),
+      // show the live Resolved Recipe directly without stacking generic schema boilerplate.
+      const isNavigableSymbol = Boolean(info && info.navigable);
+      const showInfo = !adRendered.html && info && (!adOp || isNavigableSymbol);
+      const infoHtml = showInfo
         ? `
           <div class="def-peek-info${diagHtml ? ' has-diag-above' : ''}">
             <div class="def-peek-top">
@@ -3234,9 +3318,13 @@ export class ClearNCEditor {
           </div>
         `
         : '';
-      this.defTooltipEl.classList.toggle('is-interactive', Boolean(adRendered.interactive));
-      this.defTooltipEl.innerHTML = `${diagHtml}${adRendered.html}${infoHtml}`;
-      this._positionTooltipAt(topPx, leftPx, { gap: adRendered.interactive ? 2 : 6 });
+      const recipeRendered = adOp
+        ? this._renderOpRecipeHoverHtml(adOp, Boolean(diagHtml || infoHtml))
+        : { html: '', interactive: false };
+      const interactive = Boolean(adRendered.interactive || recipeRendered.interactive);
+      this.defTooltipEl.classList.toggle('is-interactive', interactive);
+      this.defTooltipEl.innerHTML = `${diagHtml}${adRendered.html}${infoHtml}${recipeRendered.html}`;
+      this._positionTooltipAt(topPx, leftPx, { gap: interactive ? 2 : 6 });
     }
   }
 

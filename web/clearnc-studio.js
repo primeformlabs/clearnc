@@ -47,6 +47,11 @@ import {
   patchClearncSourceOps,
   removeParamFromOpLine,
   cleanRedundantParamsInSource,
+  stripCuttingOverridesFromOp,
+  stripCuttingOverridesInSource,
+  applyOperationParamEditsInSource,
+  computeAutoAllImpactSummary,
+  computeOpWhatIfComparison,
   updateHealthTabBadge,
 } from './clearnc-health.js?v=0.24.10';
 import {
@@ -1035,7 +1040,11 @@ export class ClearNCStudioElement extends HTMLElement {
     this._pendingVisualizerJump = null;
 
     this.editor.setDiagnostics(diags);
-    this.editor.setAutoDefaultsAudit(compJson?.auto_defaults_audit || null, source);
+    this.editor.setAutoDefaultsAudit(
+      compJson?.auto_defaults_audit || null,
+      source,
+      compJson?.process_health || null
+    );
 
     if (crashCount > 0 && gougeCount > 0) {
       this._setStatus(`${crashCount} crash${crashCount === 1 ? '' : 'es'} · ${gougeCount} gouge${gougeCount === 1 ? '' : 's'}`, 'is-error');
@@ -2937,6 +2946,21 @@ export class ClearNCStudioElement extends HTMLElement {
         this.compileNow();
         this._showToast(`Omitted ${key} on L${lineNum} — using ClearNC Auto`);
       },
+      onOpUseAuto: (lineNum, opKind, res) => {
+        clearTimeout(this._debounceTimer);
+        this.compileNow();
+        const n = res?.removedCount || 0;
+        const label = opKind ? `${opKind.replace(/_/g, ' ')} (L${lineNum})` : `L${lineNum}`;
+        this._showToast(
+          `Switched ${n} ${n === 1 ? 'param' : 'params'} on ${label} to Auto (Ctrl+Z to undo)`,
+          {
+            actionLabel: 'Undo',
+            onAction: () => {
+              if (this.editor?.undo()) this.compileNow();
+            },
+          }
+        );
+      },
     });
   }
 
@@ -3293,10 +3317,12 @@ export class ClearNCStudioElement extends HTMLElement {
           this.editor.setHighlightRange({ start: lineNum, end: lineNum });
         }
       },
-      onSelectStep: (setupIndex, stepIndex, sourceLine) => {
+      onSelectStep: (setupIndex, stepIndex, sourceLine, opts = {}) => {
         if (sourceLine > 0 && this.editor) {
-          const range = this._findClearNCStepRange(setupIndex, stepIndex, sourceLine);
-          this.editor.setHighlightRange(range);
+          this.editor.setHighlightRange({ start: sourceLine, end: sourceLine });
+          if (opts?.scrollToLine !== false) {
+            this.editor.scrollToLine(sourceLine, { focus: false, col: 1 });
+          }
         }
       },
       onOmitAutoDefault: (lineNum, key, opKind) => {
@@ -3333,7 +3359,154 @@ export class ClearNCStudioElement extends HTMLElement {
           `Cleaned ${removedCount} redundant param${removedCount === 1 ? '' : 's'} across ${opCount} op${opCount === 1 ? '' : 's'} (zero G-code change)`
         );
       },
+      onOpUseAuto: (auditOp) => {
+        if (this._mode === 'view') {
+          this._showToast('Switch to Edit mode to switch operations to Auto');
+          return;
+        }
+        const current = this.editor?.getValue() || '';
+        const res = stripCuttingOverridesFromOp(current, auditOp);
+        if (!res.changed || res.source === current) {
+          this._showToast('No inline cutting overrides to switch on this operation');
+          return;
+        }
+        clearTimeout(this._debounceTimer);
+        this.editor.setValue(res.source, { silent: false, keepHistory: true });
+        this.compileNow();
+        const opLabel = `${(auditOp.op_kind || 'operation').replace(/_/g, ' ')} (L${auditOp.source_line})`;
+        this._showToast(
+          `Switched ${res.removedCount} ${res.removedCount === 1 ? 'param' : 'params'} on ${opLabel} to Auto (Ctrl+Z to undo)`,
+          {
+            actionLabel: 'Undo',
+            onAction: () => {
+              if (this.editor?.undo()) this.compileNow();
+            },
+          }
+        );
+      },
+      onPreviewAutoAll: async ({ keepFinishing = true, setupIndex = null } = {}) => {
+        const current = this.editor?.getValue() || '';
+        const audit = this.lastCompile?.auto_defaults_audit || null;
+        const stripResult = stripCuttingOverridesInSource(current, audit, {
+          keepFinishing,
+          setupIndex,
+        });
+        if (!stripResult.changed) {
+          return {
+            candidateSource: current,
+            stripResult,
+            impact: computeAutoAllImpactSummary(this.lastCompile, this.lastCompile, stripResult),
+          };
+        }
+        const afterCompile = await this._compileSourceForPreview(stripResult.source);
+        return {
+          candidateSource: stripResult.source,
+          stripResult,
+          impact: computeAutoAllImpactSummary(this.lastCompile, afterCompile, stripResult),
+        };
+      },
+      onApplyAutoAll: ({ candidateSource, stripResult } = {}) => {
+        if (this._mode === 'view') {
+          this._showToast('Switch to Edit mode to apply Auto All');
+          return;
+        }
+        const current = this.editor?.getValue() || '';
+        if (!candidateSource || candidateSource === current) {
+          this._showToast('No inline cutting overrides to switch');
+          return;
+        }
+        clearTimeout(this._debounceTimer);
+        this.editor.setValue(candidateSource, { silent: false, keepHistory: true });
+        this.compileNow();
+        const n = stripResult?.removedCount || 0;
+        const m = stripResult?.opCount || 0;
+        this._showToast(
+          `Switched ${n} ${n === 1 ? 'parameter' : 'parameters'} across ${m} ${m === 1 ? 'op' : 'ops'} to Auto (Ctrl+Z to undo)`,
+          {
+            durationMs: 6000,
+            actionLabel: 'Undo',
+            onAction: () => {
+              if (this.editor?.undo()) this.compileNow();
+            },
+          }
+        );
+      },
+      getCurrentSource: () => this.editor?.getValue() || '',
+      onPreviewOpEdit: async ({ sourceLine, opKind, editsMap, op } = {}) => {
+        const current = this.editor?.getValue() || '';
+        const editResult = applyOperationParamEditsInSource(current, sourceLine, editsMap, {
+          opKind,
+        });
+        if (!editResult.changed) {
+          return {
+            candidateSource: current,
+            editResult,
+            afterCompile: this.lastCompile,
+            comparison: computeOpWhatIfComparison(this.lastCompile, this.lastCompile, op),
+          };
+        }
+        const afterCompile = await this._compileSourceForPreview(editResult.source);
+        return {
+          candidateSource: editResult.source,
+          editResult,
+          afterCompile,
+          comparison: computeOpWhatIfComparison(this.lastCompile, afterCompile, op),
+        };
+      },
+      onApplySourceEdit: ({ candidateSource, toastMsg } = {}) => {
+        if (this._mode === 'view') {
+          this._showToast('Switch to Edit mode to apply parameter changes');
+          return;
+        }
+        const current = this.editor?.getValue() || '';
+        if (!candidateSource || candidateSource === current) {
+          this._showToast('Parameters already match selected values');
+          return;
+        }
+        clearTimeout(this._debounceTimer);
+        this.editor.setValue(candidateSource, { silent: false, keepHistory: true });
+        this.compileNow();
+        this._showToast(toastMsg || 'Applied parameter updates (Ctrl+Z to undo)', {
+          durationMs: 5500,
+          actionLabel: 'Undo',
+          onAction: () => {
+            if (this.editor?.undo()) this.compileNow();
+          },
+        });
+      },
     });
+  }
+
+  async _compileSourceForPreview(candidateSource) {
+    const controller = this._getEffectiveController();
+    const toolOffsets = this._getActiveToolOffsets(candidateSource);
+    const toolSetup = this._buildToolSetupOptions(candidateSource);
+    const mill3Post = this._buildMill3PostOptions();
+    const payload = {
+      source: candidateSource,
+      controller: controller || null,
+      tool_offsets: toolOffsets,
+      tool_setup: toolSetup,
+      optimize_tool_changes: this._optimizeToolChanges,
+      resolution: 'fast',
+      pickup_mode: this._pickupMode,
+      has_probe: this._pickupMode === 'probe',
+      ...(mill3Post ? { mill3_post: mill3Post } : {}),
+    };
+
+    if (this._backend === 'wasm') {
+      return await ClearNCWasm.compile(payload, { coalesce: false });
+    }
+
+    const resp = await fetch(`${this._apiBase}/api/compile`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (!resp.ok) {
+      throw new Error(`Preview compile failed (HTTP ${resp.status})`);
+    }
+    return await resp.json();
   }
 
   _renderHealth(report) {
