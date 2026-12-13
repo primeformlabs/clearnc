@@ -415,30 +415,64 @@ test('stripCuttingOverridesFromOp handles trailing comma + inline comment on fac
   assert.ok(drillRes.source.includes('drill { tool: dr_5, at: [(-42mm, 0mm)], z_top: 0mm, depth: 12mm }'));
 });
 
-test('stripCuttingOverridesFromOp strips strategy ONLY when audited as inline-removable', () => {
-  const src = '    pocket { tool: em_10, boundary: b1, z_top: 0mm, z_bottom: -5mm, strategy: conventional, feed: 400 mm/min }';
-  const opWithoutStrategyAudit = {
+test('getRemovableCuttingKeysForOp & stripCuttingOverridesFromOp detect explicit inline strategy: <non-auto> even when absent from explicit_diffs', () => {
+  const srcHemOnly = '    pocket { tool: em_10, boundary: b1, z_top: 0mm, z_bottom: -10mm, strategy: hem }';
+  const opAllAutoExceptStrategy = {
+    source_line: 1,
+    op_kind: 'pocket',
+    explicit_diffs: [],
+    auto_applied: [
+      { key: 'speed', value: '2200 rpm' },
+      { key: 'feed', value: '500 mm/min' },
+      { key: 'step_over', value: '15%' },
+      { key: 'step_down', value: '7.4mm' },
+    ],
+  };
+
+  // Explicit `strategy: hem` detected directly from inline source even with empty explicit_diffs!
+  assert.deepEqual(getRemovableCuttingKeysForOp(opAllAutoExceptStrategy, srcHemOnly), ['strategy']);
+  const rHem = stripCuttingOverridesFromOp(srcHemOnly, opAllAutoExceptStrategy);
+  assert.equal(rHem.changed, true);
+  assert.deepEqual(rHem.removedKeys, ['strategy']);
+  assert.equal(rHem.source, '    pocket { tool: em_10, boundary: b1, z_top: 0mm, z_bottom: -10mm }');
+
+  // `strategy: auto` inline is NOT treated as a manual non-auto override
+  const srcStrategyAuto = '    pocket { tool: em_10, boundary: b1, z_top: 0mm, z_bottom: -10mm, strategy: auto }';
+  assert.deepEqual(getRemovableCuttingKeysForOp(opAllAutoExceptStrategy, srcStrategyAuto), []);
+
+  // Explicit `inline_removable: false` still protects `strategy` from stripping
+  const opBlockedStrategy = {
+    source_line: 1,
+    op_kind: 'pocket',
+    explicit_diffs: [
+      { key: 'strategy', source_origin: 'step_default', inline_removable: false },
+    ],
+  };
+  assert.deepEqual(getRemovableCuttingKeysForOp(opBlockedStrategy, srcHemOnly), []);
+
+  // Without source, resolved_recipe marking strategy as manual is also detected
+  const opRecipeManualStrategy = {
+    source_line: 1,
+    op_kind: 'pocket',
+    explicit_diffs: [],
+    resolved_recipe: {
+      strategy: 'HEM Adaptive',
+      params: [{ key: 'strategy', label: 'Strategy', value: 'hem', origin: 'manual' }],
+    },
+  };
+  assert.deepEqual(getRemovableCuttingKeysForOp(opRecipeManualStrategy), ['strategy']);
+
+  // Combined with other audited cutting overrides
+  const srcBoth = '    pocket { tool: em_10, boundary: b1, z_top: 0mm, z_bottom: -5mm, strategy: conventional, feed: 400 mm/min }';
+  const opWithFeedAndStrategy = {
     source_line: 1,
     op_kind: 'pocket',
     explicit_diffs: [{ key: 'feed', source_origin: 'op', inline_removable: true }],
   };
-  const r1 = stripCuttingOverridesFromOp(src, opWithoutStrategyAudit);
-  assert.equal(r1.changed, true);
-  assert.ok(r1.source.includes('strategy: conventional'), 'unaudited strategy must stay untouched');
-  assert.ok(!r1.source.includes('feed: 400'));
-
-  const opWithStrategyAudit = {
-    source_line: 1,
-    op_kind: 'pocket',
-    explicit_diffs: [
-      { key: 'strategy', source_origin: 'op', inline_removable: true },
-      { key: 'feed', source_origin: 'op', inline_removable: true },
-    ],
-  };
-  const r2 = stripCuttingOverridesFromOp(src, opWithStrategyAudit);
-  assert.equal(r2.changed, true);
-  assert.ok(!r2.source.includes('strategy: conventional'));
-  assert.equal(r2.source, '    pocket { tool: em_10, boundary: b1, z_top: 0mm, z_bottom: -5mm }');
+  const rBoth = stripCuttingOverridesFromOp(srcBoth, opWithFeedAndStrategy);
+  assert.equal(rBoth.changed, true);
+  assert.deepEqual(rBoth.removedKeys, ['feed', 'strategy']);
+  assert.equal(rBoth.source, '    pocket { tool: em_10, boundary: b1, z_top: 0mm, z_bottom: -5mm }');
 });
 
 let autoAllKeepFinSrc = '';
@@ -1167,6 +1201,96 @@ await testAsync('Expanded Health Card: removes Jump button, auto-scrolls on expa
   panel._resetSandbox(pocketOp);
   const sbAfterReset = panel._getSandbox(pocketOp);
   assert.equal(sbAfterReset.dirty, false);
+});
+
+await testAsync('Explicit strategy: hem on an otherwise all-Auto pocket triggers vs. All Auto benchmark & Auto-Defaults Use Auto (1)', async () => {
+  const hemOnlyProgram = `clearnc v1
+
+program "SUS304_HemOnly_Pocket" {
+  flavor:   mill_3axis
+  units:    metric
+  material: "SUS304" (170 HB)
+}
+
+stock {
+  form: block
+  size: (120mm, 80mm, 22mm)
+}
+
+tools {
+  tool em_10 { type: flat_end_mill, dia: 10mm, flutes: 4, flute_len: 25mm, reach: 32mm, center_cutting: true }
+}
+
+contour pocket_main { rect center: (0mm, 0mm), size: (60mm, 34mm), corner_rad: 6mm }
+
+setup "Op 1 - Top" (axis: +Z) {
+  workholding { type: vise, grip_z: 5mm, jaw_top_z: -17mm }
+  datum { x_zero: stock_center, y_zero: stock_center, z_zero: finished_top_face }
+  safety { retract_z: 30mm, clearance_z: 2mm, cut_direction: climb }
+
+  step "Pocket" {
+    pocket { tool: em_10, boundary: pocket_main, z_top: 0mm, z_bottom: -10mm, leave_wall: 0.25mm, leave_floor: 0.1mm, strategy: hem }
+  }
+}
+`;
+
+  const pocketLine = findLine(hemOnlyProgram, 'strategy: hem');
+  const beforeCompile = await compileWithWasm(hemOnlyProgram);
+  assert.equal(beforeCompile.ok, true);
+
+  // Simulate an audit where `strategy` was NOT emitted in `explicit_diffs` (all other params on Auto!)
+  const auditWithoutStrategyDiff = {
+    ...(beforeCompile.auto_defaults_audit || {}),
+    redundant_count: 0,
+    conservative_count: 0,
+    aggressive_count: 0,
+    custom_count: 0,
+    step_suggestions: [],
+    ops: (beforeCompile.auto_defaults_audit?.ops || []).map((op) => ({
+      ...op,
+      explicit_diffs: (op.explicit_diffs || []).filter((d) => d.key !== 'strategy'),
+    })),
+  };
+
+  const pocketAuditOp = auditWithoutStrategyDiff.ops.find((o) => o.source_line === pocketLine);
+  assert.ok(pocketAuditOp, 'Expected pocket op in audit');
+  assert.deepEqual(getRemovableCuttingKeysForOp(pocketAuditOp, hemOnlyProgram), ['strategy']);
+
+  const stubMount = {
+    innerHTML: '',
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  };
+  const benchCalls = [];
+  const panel = new ClearNCHealthPanel(stubMount, {
+    getCurrentSource: () => hemOnlyProgram,
+    onPreviewOpEdit: async ({ sourceLine, opKind, editsMap, allAuto, op }) => {
+      benchCalls.push({ sourceLine, opKind, editsMap, allAuto });
+      const editResult = applyOperationParamEditsInSource(hemOnlyProgram, sourceLine, editsMap, { opKind });
+      const afterCompile = editResult.changed ? await compileWithWasm(editResult.source) : beforeCompile;
+      const comparison = computeOpWhatIfComparison(beforeCompile, afterCompile, op);
+      return { candidateSource: editResult.source, editResult, afterCompile, comparison };
+    },
+  });
+
+  panel.setReport(beforeCompile.process_health, auditWithoutStrategyDiff);
+  // Both Auto-Defaults header and op card recognize `strategy: hem` as a removable cutting override!
+  assert.ok(stubMount.innerHTML.includes('Auto All…'), 'Auto All… should appear for explicit strategy: hem');
+  assert.ok(stubMount.innerHTML.includes('Use Auto (1)'), 'Op card should show Use Auto (1) for explicit strategy: hem');
+  assert.ok(!stubMount.innerHTML.includes('ad-all-auto-pill'), 'Should NOT claim all-Auto while strategy: hem is explicit');
+
+  const pocketHealthIdx = beforeCompile.process_health.ops.findIndex((o) => o.source_line === pocketLine);
+  assert.ok(pocketHealthIdx >= 0);
+  const pocketHealthOp = beforeCompile.process_health.ops[pocketHealthIdx];
+
+  panel.toggleOpCard(pocketHealthIdx);
+  await panel._ensureOpAutoBenchmark(pocketHealthOp);
+  assert.equal(benchCalls.length, 1, 'Expected vs. All Auto benchmark to run for strategy: hem');
+  assert.deepEqual(benchCalls[0].editsMap, { strategy: null });
+  assert.equal(benchCalls[0].allAuto, true);
+
+  panel.render();
+  assert.ok(stubMount.innerHTML.includes('vs. All Auto:'), 'Expanded card must render vs. All Auto benchmark line');
 });
 
 console.log(`All ${passed} Auto All & Resolved Recipe tests passed!`);

@@ -650,40 +650,82 @@ export function removeParamFromOpLine(source, lineNum, key, options = {}) {
 }
 
 /**
- * Safely strip ONLY redundant `"same"` explicit `key: value` parameters written directly on
- * operations (`source_origin === "op"`) across an entire program in descending line order.
- * Never touches conservative/aggressive/custom overrides, `defaults { ... }`, comments, or strings.
+ * Determine whether an `ExplicitParamDiff` is provably safe for `Clean Redundant` to strip
+ * with zero G-code / cycle-time drift.
+ *
+ * - Never strips `comp_mode` (shop-floor G41/G42 cutter compensation setting).
+ * - Trusts the backend's closed-loop shadow-verified `diff.cleanable` boolean when present.
+ * - Falls back to strict `<= 0.5%` tolerance for legacy WASM payloads without `cleanable`.
+ */
+export function isDiffCleanable(diff) {
+  if (!diff || !diff.key || diff.key === 'comp_mode') return false;
+  if (typeof diff.cleanable === 'boolean') return diff.cleanable;
+  return (
+    diff.verdict === 'same' &&
+    diff.source_origin === 'op' &&
+    (diff.delta_pct == null || Math.abs(Number(diff.delta_pct)) <= 0.5)
+  );
+}
+
+/**
+ * Compute per-source-line cleanable keys using INTERSECTION across all `audit.ops`
+ * sharing the same `source_line` (loops, multi-contour/multi-boundary expansions, macros).
+ * Returns Map<source_line, { source_line, op_kind, keys: string[] }> with only non-empty entries.
+ */
+function getCleanableKeysByLine(audit) {
+  const ops = getAuditOps(audit);
+  const byLine = new Map();
+
+  for (const op of ops) {
+    if (!op || !Number.isInteger(op.source_line) || op.source_line < 1) continue;
+    const diffs = Array.isArray(op.explicit_diffs) ? op.explicit_diffs : [];
+    const cleanableKeys = [];
+    const cleanableSet = new Set();
+    for (const d of diffs) {
+      if (isDiffCleanable(d) && !cleanableSet.has(d.key)) {
+        cleanableSet.add(d.key);
+        cleanableKeys.push(d.key);
+      }
+    }
+
+    if (!byLine.has(op.source_line)) {
+      byLine.set(op.source_line, {
+        source_line: op.source_line,
+        op_kind: op.op_kind || null,
+        keys: cleanableKeys,
+      });
+    } else {
+      const existing = byLine.get(op.source_line);
+      // Shared source_line MUST take the INTERSECTION (never union!) across all ops on that line
+      existing.keys = existing.keys.filter((k) => cleanableSet.has(k));
+      if (!existing.op_kind && op.op_kind) {
+        existing.op_kind = op.op_kind;
+      }
+    }
+  }
+
+  for (const [line, entry] of byLine.entries()) {
+    if (entry.keys.length === 0) {
+      byLine.delete(line);
+    }
+  }
+  return byLine;
+}
+
+/**
+ * Safely strip ONLY verified cleanable redundant explicit `key: value` parameters written directly
+ * on operations (`isDiffCleanable(diff)` intersected across shared `source_line`s) in descending
+ * line order. Never touches `comp_mode`, conservative/aggressive/custom overrides, `defaults { ... }`,
+ * comments, or strings.
  */
 export function cleanRedundantParamsInSource(source, audit) {
-  if (!source || !audit || !Array.isArray(audit.ops) || audit.ops.length === 0) {
+  if (!source || !audit) {
     return { source: source ?? '', removedCount: 0, opCount: 0 };
   }
 
-  // Group removable keys by (source_line, op_kind)
-  const opsByLine = new Map();
-  for (const op of audit.ops) {
-    if (!op || !Number.isInteger(op.source_line) || op.source_line < 1) continue;
-    const diffs = Array.isArray(op.explicit_diffs) ? op.explicit_diffs : [];
-    const sameKeys = [];
-    for (const d of diffs) {
-      if (d && d.verdict === 'same' && d.source_origin === 'op' && d.key) {
-        if (!sameKeys.includes(d.key)) sameKeys.push(d.key);
-      }
-    }
-    if (sameKeys.length === 0) continue;
-    const entryKey = `${op.source_line}:${op.op_kind || ''}`;
-    if (!opsByLine.has(entryKey)) {
-      opsByLine.set(entryKey, {
-        source_line: op.source_line,
-        op_kind: op.op_kind || null,
-        keys: [...sameKeys],
-      });
-    } else {
-      const existing = opsByLine.get(entryKey);
-      for (const k of sameKeys) {
-        if (!existing.keys.includes(k)) existing.keys.push(k);
-      }
-    }
+  const opsByLine = getCleanableKeysByLine(audit);
+  if (opsByLine.size === 0) {
+    return { source, removedCount: 0, opCount: 0 };
   }
 
   // Sort bottom-up by source_line so multi-line deletions never shift earlier line numbers
@@ -839,6 +881,7 @@ export function getRemovableCuttingKeysForOp(auditOp, source = null) {
   }
 
   let presentInlineKeys = null;
+  let inlineParamRaw = null;
   if (typeof source === 'string' && source.length > 0) {
     const block = findOpBlockForLine(source, auditOp.source_line, {
       opKind: auditOp.op_kind || null,
@@ -846,19 +889,31 @@ export function getRemovableCuttingKeysForOp(auditOp, source = null) {
     });
     if (!block) return [];
     const params = scanTopLevelBlockParams(source, block.openIdx, block.closeIdx);
-    presentInlineKeys = new Set(params.map((p) => p.key));
+    presentInlineKeys = new Set();
+    inlineParamRaw = new Map();
+    for (const p of params) {
+      presentInlineKeys.add(p.key);
+      if (!inlineParamRaw.has(p.key)) {
+        inlineParamRaw.set(p.key, source.slice(p.valStart, p.valEnd).trim());
+      }
+    }
   }
 
   const keys = [];
+  const blockedKeys = new Set();
   const addKey = (k) => {
     if (!k || !AUTO_STRIPPABLE_CUTTING_KEYS.has(k)) return;
+    if (blockedKeys.has(k)) return;
     if (presentInlineKeys && !presentInlineKeys.has(k)) return;
     if (!keys.includes(k)) keys.push(k);
   };
 
   for (const d of auditOp.explicit_diffs || []) {
     if (!d || !d.key) continue;
-    if (d.inline_removable === false) continue;
+    if (d.inline_removable === false) {
+      blockedKeys.add(d.key);
+      continue;
+    }
     const isInline = d.inline_removable === true || d.source_origin === 'op';
     if (!isInline) continue;
     addKey(d.key);
@@ -869,12 +924,32 @@ export function getRemovableCuttingKeysForOp(auditOp, source = null) {
   if (Array.isArray(recipeParams)) {
     for (const p of recipeParams) {
       if (!p || !p.key) continue;
-      if (p.inline_removable === false) continue;
+      if (p.inline_removable === false) {
+        blockedKeys.add(p.key);
+        continue;
+      }
+      const isManualOrigin = p.origin === 'manual' || p.origin === 'op' || p.origin === 'explicit';
       const isInline =
         p.inline_removable === true ||
-        (p.origin === 'manual' && presentInlineKeys && presentInlineKeys.has(p.key));
+        (isManualOrigin && (!presentInlineKeys || presentInlineKeys.has(p.key)));
       if (!isInline) continue;
       addKey(p.key);
+    }
+  }
+
+  // Detect explicit inline `strategy: <non-auto>` overrides even when `strategy` wasn't
+  // recorded in `explicit_diffs` (e.g. pockets whose only manual override is `strategy: hem`).
+  if (!blockedKeys.has('strategy') && !keys.includes('strategy')) {
+    if (inlineParamRaw && inlineParamRaw.has('strategy')) {
+      const rawStrat = String(inlineParamRaw.get('strategy') || '').trim().toLowerCase();
+      if (rawStrat && rawStrat !== 'auto') {
+        addKey('strategy');
+      }
+    } else if (!presentInlineKeys) {
+      const stratOrigin = String(auditOp.resolved_recipe?.strategy_origin || '').trim().toLowerCase();
+      if (stratOrigin === 'manual' || stratOrigin === 'op' || stratOrigin === 'explicit') {
+        addKey('strategy');
+      }
     }
   }
 
@@ -2065,7 +2140,12 @@ export function formatAutoDefaultDelta(diff) {
   const pct = roundSignedPct(diff.delta_pct);
   const pctStr = pct === null ? '' : `${pct > 0 ? '+' : ''}${pct}%`;
 
-  if (v === 'same') return 'Matches Auto · safe to omit';
+  if (v === 'same') {
+    if (diff.cleanable === false || diff.key === 'comp_mode') {
+      return 'Matches Auto';
+    }
+    return 'Matches Auto · safe to omit';
+  }
   if (v === 'conservative') return pctStr ? `${pctStr} · Conservative` : 'Conservative';
   if (v === 'aggressive') return pctStr ? `${pctStr} · Aggressive` : 'Aggressive';
   return 'Custom override';
@@ -2101,6 +2181,9 @@ export function buildAutoDefaultsEditorIndex(source, audit) {
   if (!source || ops.length === 0) {
     return { opByLine, allOpsByLine, removableKeysByLine, diffSpansByLine, redundantCount };
   }
+
+  const cleanableByLine = getCleanableKeysByLine(audit);
+  const seenDiffSpanKey = new Set();
 
   // Precompute line start offsets once (O(N)) for fast offset -> (line, col) mapping
   const lineStarts = [0];
@@ -2144,17 +2227,25 @@ export function buildAutoDefaultsEditorIndex(source, audit) {
     const diffs = Array.isArray(op.explicit_diffs) ? op.explicit_diffs : [];
     if (diffs.length === 0) continue;
 
+    const lineCleanableKeys = cleanableByLine.get(op.source_line)?.keys || [];
+
     for (const diff of diffs) {
       if (!diff || !diff.key) continue;
       const span = paramByKey.get(diff.key);
       if (!span) continue;
 
       const startLoc = offsetToLineCol(span.keyStart);
+      const spanUid = `${startLoc.line}:${span.keyStart}:${span.valEnd}`;
+      if (seenDiffSpanKey.has(spanUid)) continue;
+      seenDiffSpanKey.add(spanUid);
+
       const endLoc = offsetToLineCol(span.valEnd);
       // Span lies on startLoc.line (single-line value) or start line of multi-line value
       const endCol = endLoc.line === startLoc.line
         ? endLoc.col
         : ((lineStarts[startLoc.line] ?? source.length) - lineStarts[startLoc.line - 1]);
+
+      const cleanable = lineCleanableKeys.includes(diff.key);
 
       if (!diffSpansByLine.has(startLoc.line)) {
         diffSpansByLine.set(startLoc.line, []);
@@ -2166,9 +2257,10 @@ export function buildAutoDefaultsEditorIndex(source, audit) {
         valEnd: span.valEnd,
         op,
         diff,
+        cleanable,
       });
 
-      if (diff.verdict === 'same' && diff.source_origin === 'op') {
+      if (cleanable) {
         redundantCount++;
       }
     }
@@ -2177,32 +2269,39 @@ export function buildAutoDefaultsEditorIndex(source, audit) {
   return { opByLine, allOpsByLine, removableKeysByLine, diffSpansByLine, redundantCount };
 }
 
-function countAllRemovableCuttingParams(audit) {
+function countAllRemovableCuttingParams(audit, source = null) {
   let n = 0;
   for (const op of getAuditOps(audit)) {
-    n += getRemovableCuttingKeysForOp(op).length;
+    n += getRemovableCuttingKeysForOp(op, source).length;
   }
   return n;
 }
 
-function shouldShowAutoDefaultsCard(audit) {
+export function shouldShowAutoDefaultsCard(audit, source = null) {
   if (!audit) return false;
+  const ops = getAuditOps(audit);
+  if (ops.length > 0) return true;
   const redundant = Number(audit.redundant_count) || 0;
   const conservative = Number(audit.conservative_count) || 0;
   const aggressive = Number(audit.aggressive_count) || 0;
+  const custom = Number(audit.custom_count) || 0;
   const suggestions = Array.isArray(audit.step_suggestions) ? audit.step_suggestions.length : 0;
-  const removableCutting = countAllRemovableCuttingParams(audit);
-  return redundant > 0 || conservative > 0 || aggressive > 0 || suggestions > 0 || removableCutting > 0;
+  const removableCutting = countAllRemovableCuttingParams(audit, source);
+  return (
+    redundant > 0 ||
+    conservative > 0 ||
+    aggressive > 0 ||
+    custom > 0 ||
+    suggestions > 0 ||
+    removableCutting > 0
+  );
 }
 
 function countRemovableSameOpParams(audit) {
-  const ops = getAuditOps(audit);
-  if (ops.length === 0) return 0;
+  const byLine = getCleanableKeysByLine(audit);
   let n = 0;
-  for (const op of ops) {
-    for (const d of op?.explicit_diffs || []) {
-      if (d?.verdict === 'same' && d?.source_origin === 'op') n++;
-    }
+  for (const entry of byLine.values()) {
+    n += entry.keys.length;
   }
   return n;
 }
@@ -3664,129 +3763,284 @@ export class ClearNCHealthPanel {
     `;
   }
 
+  _findHealthOpForAuditOp(auditOp) {
+    const healthOps = Array.isArray(this.report?.ops) ? this.report.ops : [];
+    if (!auditOp || healthOps.length === 0) return null;
+    if (Number.isInteger(auditOp.source_line) && auditOp.source_line > 0) {
+      const exact = healthOps.find(
+        (h) =>
+          h.source_line === auditOp.source_line &&
+          (!h.op_kind || !auditOp.op_kind || h.op_kind === auditOp.op_kind)
+      );
+      if (exact) return exact;
+    }
+    return (
+      healthOps.find(
+        (h) =>
+          (h.setup_index || 1) === (auditOp.setup_index || 1) &&
+          (h.step_index || 1) === (auditOp.step_index || 1) &&
+          (h.op_index || 1) === (auditOp.op_index || 1) &&
+          (!h.op_kind || !auditOp.op_kind || h.op_kind === auditOp.op_kind)
+      ) || null
+    );
+  }
+
+  _renderAllAutoSummaryTable(auditOps) {
+    if (!Array.isArray(auditOps) || auditOps.length === 0) return '';
+
+    const rowsHtml = auditOps
+      .map((op) => {
+        const healthOp = this._findHealthOpForAuditOp(op);
+        const recipe = resolveOperationRecipe(healthOp, op);
+        const paramVals = [];
+        const tooltipParts = [];
+        const seenKeys = new Set();
+
+        for (const p of recipe?.params || []) {
+          if (!p?.key || seenKeys.has(p.key)) continue;
+          seenKeys.add(p.key);
+          const formatted = formatEffectiveParamValue(p.value, p.effectiveValue);
+          if (!formatted) continue;
+          paramVals.push(formatted);
+          tooltipParts.push(`${p.label || p.key}: ${formatted}`);
+        }
+
+        for (const a of op?.auto_applied || []) {
+          if (!a?.key || a.key === 'strategy' || seenKeys.has(a.key)) continue;
+          const v = String(a.value || '').trim();
+          if (!v) continue;
+          seenKeys.add(a.key);
+          const lbl = RECIPE_PARAM_LABELS[a.key] || a.key;
+          paramVals.push(a.key === 'entry' || a.key === 'coolant' ? v : `${a.key === 'peck' ? 'peck ' : ''}${v}`);
+          tooltipParts.push(`${lbl}: ${v}`);
+        }
+
+        const hasLine = Number.isInteger(op.source_line) && op.source_line > 0;
+        const opLabel = `${hasLine ? `L${op.source_line} · ` : ''}${op.op_kind || 'op'}`;
+        const opCellHtml = hasLine
+          ? `<button type="button" class="ad-line-btn" data-action="ad-jump-line" data-line="${op.source_line}" title="Jump to line ${op.source_line}">${escapeHtml(opLabel)}</button>`
+          : `<span class="ad-op-label">${escapeHtml(opLabel)}</span>`;
+        const zLevelsHtml =
+          Number.isInteger(recipe?.zLevels) && recipe.zLevels > 0
+            ? `<span class="ph-recipe-zlevels">${recipe.zLevels} ${recipe.zLevels === 1 ? 'Z-level' : 'Z-levels'}</span>`
+            : '';
+        const paramsText = paramVals.length > 0 ? paramVals.join(' · ') : '—';
+        const rowTitle = tooltipParts.join(' · ');
+
+        return `
+          <tr${rowTitle ? ` title="${escapeHtml(rowTitle)}"` : ''}>
+            <td class="ad-cell-op">
+              ${opCellHtml}
+              ${op.tool_name ? `<span class="ad-op-group-tool">${escapeHtml(op.tool_name)}</span>` : ''}
+            </td>
+            <td class="ad-cell-strategy">
+              <div class="ad-strat-cell">
+                <span class="ph-recipe-strategy${recipe?.rctActive ? ' is-rct' : ''}">${escapeHtml(recipe?.strategy || 'Auto')}</span>
+                ${zLevelsHtml}
+              </div>
+            </td>
+            <td class="ad-cell-params">${escapeHtml(paramsText)}</td>
+          </tr>
+        `;
+      })
+      .join('');
+
+    return `
+      <div class="ad-table-wrap">
+        <table class="ad-table ad-auto-summary-table">
+          <thead>
+            <tr>
+              <th>Line / Op</th>
+              <th>Strategy</th>
+              <th>Auto-Applied Parameters</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${rowsHtml}
+          </tbody>
+        </table>
+      </div>
+    `;
+  }
+
   _renderAutoDefaultsCard(audit) {
-    if (!shouldShowAutoDefaultsCard(audit)) return '';
+    const currentSource = this.getCurrentSource?.() || '';
+    if (!shouldShowAutoDefaultsCard(audit, currentSource)) return '';
 
     const auditOps = getAuditOps(audit);
-    const redundantCount = Number(audit.redundant_count) || 0;
+    const cleanableByLine = getCleanableKeysByLine(audit);
     const removableCount = countRemovableSameOpParams(audit);
-    const removableCuttingCount = countAllRemovableCuttingParams(audit);
+    const redundantCount = auditOps.length > 0 ? removableCount : (Number(audit.redundant_count) || 0);
+    const removableCuttingCount = countAllRemovableCuttingParams(audit, currentSource);
     const tunedCount =
       (Number(audit.conservative_count) || 0) +
       (Number(audit.aggressive_count) || 0) +
       (Number(audit.custom_count) || 0);
     const suggestions = Array.isArray(audit.step_suggestions) ? audit.step_suggestions : [];
 
-    const summaryBits = [];
-    if (redundantCount > 0) {
-      summaryBits.push(`${redundantCount} match Auto`);
-    }
-    if (tunedCount > 0) {
-      summaryBits.push(`${tunedCount} tuned override${tunedCount === 1 ? '' : 's'}`);
-    }
-    if (summaryBits.length === 0 && suggestions.length > 0) {
-      summaryBits.push(`${suggestions.length} boilerplate hint${suggestions.length === 1 ? '' : 's'}`);
-    }
-    if (summaryBits.length === 0 && removableCuttingCount > 0) {
-      summaryBits.push(
-        `${removableCuttingCount} inline cutting override${removableCuttingCount === 1 ? '' : 's'}`
-      );
-    }
-
     const opGroups = [];
     for (const op of auditOps) {
       const diffs = (op?.explicit_diffs || []).filter((d) => d && d.key);
-      const removableKeys = getRemovableCuttingKeysForOp(op);
-      if (diffs.length === 0 && removableKeys.length === 0) continue;
-      opGroups.push({ op, diffs, removableKeys, finishing: isOpFinishing(op) });
+      const removableKeys = getRemovableCuttingKeysForOp(op, currentSource);
+      const syntheticDiffs = [];
+      if (removableKeys.includes('strategy') && !diffs.some((d) => d.key === 'strategy')) {
+        let userStrat = '';
+        if (currentSource && Number.isInteger(op.source_line) && op.source_line > 0) {
+          const blk = findOpBlockForLine(currentSource, op.source_line, {
+            opKind: op.op_kind || null,
+            allowDefaults: false,
+          });
+          if (blk) {
+            const sp = scanTopLevelBlockParams(currentSource, blk.openIdx, blk.closeIdx).find(
+              (p) => p.key === 'strategy'
+            );
+            if (sp) userStrat = currentSource.slice(sp.valStart, sp.valEnd).trim();
+          }
+        }
+        syntheticDiffs.push({
+          key: 'strategy',
+          user_value: userStrat || 'manual',
+          auto_value: op.resolved_recipe?.strategy || 'Auto',
+          delta_pct: null,
+          verdict: 'custom',
+          source_origin: 'op',
+          inline_removable: true,
+          cleanable: false,
+          reason: 'Explicit manual strategy override on operation',
+        });
+      }
+      const allDiffs = [...diffs, ...syntheticDiffs];
+      if (allDiffs.length === 0 && removableKeys.length === 0) continue;
+      opGroups.push({ op, diffs: allDiffs, removableKeys, finishing: isOpFinishing(op) });
     }
+
+    const isAllAuto = opGroups.length === 0 && suggestions.length === 0 && auditOps.length > 0;
+
+    const summaryBits = [];
+    if (!isAllAuto) {
+      if (redundantCount > 0) {
+        summaryBits.push(`${redundantCount} match Auto`);
+      }
+      if (tunedCount > 0) {
+        summaryBits.push(`${tunedCount} tuned override${tunedCount === 1 ? '' : 's'}`);
+      }
+      if (summaryBits.length === 0 && suggestions.length > 0) {
+        summaryBits.push(`${suggestions.length} boilerplate hint${suggestions.length === 1 ? '' : 's'}`);
+      }
+      if (summaryBits.length === 0 && removableCuttingCount > 0) {
+        summaryBits.push(
+          `${removableCuttingCount} inline cutting override${removableCuttingCount === 1 ? '' : 's'}`
+        );
+      }
+      if (summaryBits.length === 0 && opGroups.length > 0) {
+        const totalExplicit = opGroups.reduce((acc, g) => acc + g.diffs.length, 0);
+        summaryBits.push(`${totalExplicit} explicit setting${totalExplicit === 1 ? '' : 's'}`);
+      }
+    }
+
+    const allAutoLabel = `All ${auditOps.length} ${auditOps.length === 1 ? 'op' : 'ops'} using Auto ✓`;
 
     const bodyHtml = this.autoDefaultsExpanded
       ? `
         <div class="ad-panel-body">
           ${
-            opGroups.length > 0
-              ? `
-                <div class="ad-table-wrap">
-                  <table class="ad-table">
-                    <thead>
-                      <tr>
-                        <th>Line / Op</th>
-                        <th>Param</th>
-                        <th>Yours</th>
-                        <th>Auto</th>
-                        <th>Diff</th>
-                        <th>Action</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      ${opGroups
-                        .map(({ op, diffs, removableKeys, finishing }) => {
-                          const opGroupRow =
-                            removableKeys.length > 0
-                              ? `
-                                <tr class="ad-op-group-row" data-ad-op-line="${op.source_line}">
-                                  <td colspan="5" class="ad-op-group-cell">
-                                    <button type="button" class="ad-line-btn" data-action="ad-jump-line" data-line="${op.source_line}" title="Jump to line ${op.source_line}">
-                                      L${op.source_line} · ${escapeHtml(op.op_kind || 'op')}
-                                    </button>
-                                    ${op.tool_name ? `<span class="ad-op-group-tool">${escapeHtml(op.tool_name)}</span>` : ''}
-                                    ${finishing ? `<span class="ad-finish-tag">Finish</span>` : ''}
-                                  </td>
-                                  <td class="ad-cell-act">
-                                    <button type="button" class="ad-op-use-auto-btn" data-action="ad-op-use-auto" data-line="${op.source_line}" data-op-kind="${escapeHtml(op.op_kind || '')}" title="Switch ${removableKeys.length} inline cutting ${removableKeys.length === 1 ? 'override' : 'overrides'} (${escapeHtml(removableKeys.join(', '))}) on L${op.source_line} to Auto">Use Auto (${removableKeys.length})</button>
-                                  </td>
-                                </tr>
-                              `
-                              : '';
+            isAllAuto
+              ? this._renderAllAutoSummaryTable(auditOps)
+              : opGroups.length > 0
+                ? `
+                  <div class="ad-table-wrap">
+                    <table class="ad-table">
+                      <thead>
+                        <tr>
+                          <th>Line / Op</th>
+                          <th>Param</th>
+                          <th>Yours</th>
+                          <th>Auto</th>
+                          <th>Diff</th>
+                          <th>Action</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        ${opGroups
+                          .map(({ op, diffs, removableKeys, finishing }) => {
+                            const lineCleanableKeys = cleanableByLine.get(op.source_line)?.keys || [];
+                            const opGroupRow =
+                              removableKeys.length > 0
+                                ? `
+                                  <tr class="ad-op-group-row" data-ad-op-line="${op.source_line}">
+                                    <td colspan="5" class="ad-op-group-cell">
+                                      <button type="button" class="ad-line-btn" data-action="ad-jump-line" data-line="${op.source_line}" title="Jump to line ${op.source_line}">
+                                        L${op.source_line} · ${escapeHtml(op.op_kind || 'op')}
+                                      </button>
+                                      ${op.tool_name ? `<span class="ad-op-group-tool">${escapeHtml(op.tool_name)}</span>` : ''}
+                                      ${finishing ? `<span class="ad-finish-tag">Finish</span>` : ''}
+                                    </td>
+                                    <td class="ad-cell-act">
+                                      <button type="button" class="ad-op-use-auto-btn" data-action="ad-op-use-auto" data-line="${op.source_line}" data-op-kind="${escapeHtml(op.op_kind || '')}" title="Switch ${removableKeys.length} inline cutting ${removableKeys.length === 1 ? 'override' : 'overrides'} (${escapeHtml(removableKeys.join(', '))}) on L${op.source_line} to Auto">Use Auto (${removableKeys.length})</button>
+                                    </td>
+                                  </tr>
+                                `
+                                : '';
 
-                          const diffRows = diffs
-                            .map((diff) => {
-                              const canOmit =
-                                diff.inline_removable !== false &&
-                                (diff.inline_removable === true || diff.source_origin === 'op');
-                              const originNote =
-                                diff.source_origin === 'step_default'
-                                  ? 'step default'
-                                  : diff.source_origin === 'setup_default'
-                                    ? 'setup default'
-                                    : diff.source_origin === 'program_default'
-                                      ? 'program default'
-                                      : '';
-                              const vCls = `is-${diff.verdict || 'custom'}`;
-                              return `
-                                <tr title="${escapeHtml(diff.reason || '')}">
-                                  <td class="ad-cell-op">
-                                    <button type="button" class="ad-line-btn" data-action="ad-jump-line" data-line="${op.source_line}" title="Jump to line ${op.source_line}">
-                                      L${op.source_line} · ${escapeHtml(op.op_kind || 'op')}
-                                    </button>
-                                  </td>
-                                  <td class="ad-cell-key">${escapeHtml(diff.key)}</td>
-                                  <td class="ad-cell-val">${escapeHtml(diff.user_value || '—')}</td>
-                                  <td class="ad-cell-auto">${escapeHtml(diff.auto_value || '—')}</td>
-                                  <td class="ad-cell-diff">
-                                    <span class="ad-verdict-pill ${vCls}">${escapeHtml(formatAutoDefaultDeltaCompact(diff))}</span>
-                                  </td>
-                                  <td class="ad-cell-act">
-                                    ${
-                                      canOmit
-                                        ? `<button type="button" class="ad-use-auto-btn" data-action="ad-use-auto" data-line="${op.source_line}" data-key="${escapeHtml(diff.key)}" data-op-kind="${escapeHtml(op.op_kind || '')}" title="Omit ${escapeHtml(diff.key)} and use ClearNC Auto (${escapeHtml(diff.auto_value || '')})">Use Auto</button>`
-                                        : `<span class="ad-origin-tag">${escapeHtml(originNote || 'inherited')}</span>`
-                                    }
-                                  </td>
-                                </tr>
-                              `;
-                            })
-                            .join('');
+                            const diffRows = diffs
+                              .map((diff) => {
+                                const isInlineOp =
+                                  diff.inline_removable !== false &&
+                                  (diff.inline_removable === true || diff.source_origin === 'op');
+                                const isRowCleanable =
+                                  isDiffCleanable(diff) && lineCleanableKeys.includes(diff.key);
+                                const canOmit =
+                                  isInlineOp &&
+                                  diff.key !== 'comp_mode' &&
+                                  (diff.verdict === 'same'
+                                    ? isRowCleanable
+                                    : AUTO_STRIPPABLE_CUTTING_KEYS.has(diff.key));
+                                const originNote =
+                                  diff.source_origin === 'step_default'
+                                    ? 'step default'
+                                    : diff.source_origin === 'setup_default'
+                                      ? 'setup default'
+                                      : diff.source_origin === 'program_default'
+                                        ? 'program default'
+                                        : diff.key === 'comp_mode'
+                                          ? 'kept'
+                                          : isInlineOp
+                                            ? 'kept'
+                                            : 'inherited';
+                                const vCls = `is-${diff.verdict || 'custom'}`;
+                                return `
+                                  <tr title="${escapeHtml(diff.reason || '')}">
+                                    <td class="ad-cell-op">
+                                      <button type="button" class="ad-line-btn" data-action="ad-jump-line" data-line="${op.source_line}" title="Jump to line ${op.source_line}">
+                                        L${op.source_line} · ${escapeHtml(op.op_kind || 'op')}
+                                      </button>
+                                    </td>
+                                    <td class="ad-cell-key">${escapeHtml(diff.key)}</td>
+                                    <td class="ad-cell-val">${escapeHtml(diff.user_value || '—')}</td>
+                                    <td class="ad-cell-auto">${escapeHtml(diff.auto_value || '—')}</td>
+                                    <td class="ad-cell-diff">
+                                      <span class="ad-verdict-pill ${vCls}">${escapeHtml(formatAutoDefaultDeltaCompact(diff))}</span>
+                                    </td>
+                                    <td class="ad-cell-act">
+                                      ${
+                                        canOmit
+                                          ? `<button type="button" class="ad-use-auto-btn" data-action="ad-use-auto" data-line="${op.source_line}" data-key="${escapeHtml(diff.key)}" data-op-kind="${escapeHtml(op.op_kind || '')}" title="Omit ${escapeHtml(diff.key)} and use ClearNC Auto (${escapeHtml(diff.auto_value || '')})">Use Auto</button>`
+                                          : `<span class="ad-origin-tag">${escapeHtml(originNote)}</span>`
+                                      }
+                                    </td>
+                                  </tr>
+                                `;
+                              })
+                              .join('');
 
-                          return `${opGroupRow}${diffRows}`;
-                        })
-                        .join('')}
-                    </tbody>
-                  </table>
-                </div>
-              `
-              : ''
+                            return `${opGroupRow}${diffRows}`;
+                          })
+                          .join('')}
+                      </tbody>
+                    </table>
+                  </div>
+                `
+                : ''
           }
           ${
             suggestions.length > 0
@@ -3820,12 +4074,16 @@ export class ClearNCHealthPanel {
       : '';
 
     return `
-      <div class="ad-panel ${this.autoDefaultsExpanded ? 'is-expanded' : ''}${this.autoAllOpen ? ' has-auto-all-open' : ''}">
+      <div class="ad-panel ${this.autoDefaultsExpanded ? 'is-expanded' : ''}${this.autoAllOpen ? ' has-auto-all-open' : ''}${isAllAuto ? ' is-all-auto' : ''}">
         <div class="ad-panel-head" data-action="ad-toggle" role="button" tabindex="0" aria-expanded="${this.autoDefaultsExpanded ? 'true' : 'false'}">
           <div class="ad-panel-head-left">
             <span class="ad-chevron">${this.autoDefaultsExpanded ? '▾' : '▸'}</span>
             <span class="ad-panel-title">Auto-Defaults</span>
-            <span class="ad-panel-summary">${escapeHtml(summaryBits.join(' · '))}</span>
+            ${
+              isAllAuto
+                ? `<span class="ad-panel-summary ad-all-auto-pill">${escapeHtml(allAutoLabel)}</span>`
+                : `<span class="ad-panel-summary">${escapeHtml(summaryBits.join(' · '))}</span>`
+            }
           </div>
           <div class="ad-panel-head-actions">
             ${
@@ -3901,8 +4159,9 @@ export class ClearNCHealthPanel {
     const opCode = op.opCode || formatOpCode(op.setup_index || 1, op.step_index || 1, op.opSeqInStep || op.op_index || 1);
     const kindLabel = (op.op_kind || 'op').replace(/_/g, ' ');
     const auditOp = this._findAuditOpForHealthOp(op);
+    const currentSource = this.getCurrentSource?.() || '';
     const recipe = resolveOperationRecipe(op, auditOp);
-    const removableKeys = auditOp ? getRemovableCuttingKeysForOp(auditOp) : [];
+    const removableKeys = auditOp ? getRemovableCuttingKeysForOp(auditOp, currentSource) : [];
     const opUseAutoHtml =
       auditOp && removableKeys.length > 0
         ? `<button type="button" class="ad-op-use-auto-btn" data-action="ad-op-use-auto" data-line="${auditOp.source_line}" data-op-kind="${escapeHtml(auditOp.op_kind || op.op_kind || '')}" title="Switch ${removableKeys.length} inline cutting ${removableKeys.length === 1 ? 'override' : 'overrides'} (${escapeHtml(removableKeys.join(', '))}) to Auto">Use Auto (${removableKeys.length})</button>`
