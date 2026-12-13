@@ -2919,6 +2919,102 @@ const VIZ_MOBILE_CSS = `
 }
 `;
 
+export function selectMill3RenderEngine({
+  useWebGL = false,
+  renderMode = 'cad',
+  playing = false,
+  setupIndex = 1,
+  M = null,
+  fullCount = 0,
+  frac = 0,
+  total = 0,
+  activeMillDiff = null,
+  activeCompareHeatmap = null,
+} = {}) {
+  const hasMillGrid = Boolean(M && (M.initial_z_b64 || M.initial_z) && M.nx > 0 && M.ny > 0);
+  const vm = M?.volumetric_mesh;
+  const hasVolumetricMesh = Boolean(
+    vm && (
+      vm.final_mesh?.tri_count > 0 ||
+      vm.initial_mesh?.tri_count > 0 ||
+      (Array.isArray(vm.step_meshes) && vm.step_meshes.some((sm) => sm?.mesh?.tri_count > 0))
+    )
+  );
+  const isCarryoverSetup = Number(setupIndex || 1) >= 2 || Boolean(M?.from_setup);
+  const atStartOrEnd = (fullCount <= 0 && frac <= 0.02) || fullCount >= total;
+  const atCadEventBoundary = atStartOrEnd || (
+    frac <= 0.02 &&
+    Array.isArray(M?.cad?.events) &&
+    M.cad.events.some((e) => (e.at_segment ?? -1) === fullCount)
+  );
+  const atVolStepBoundary = atStartOrEnd || (
+    frac <= 0.02 &&
+    Array.isArray(vm?.step_meshes) &&
+    vm.step_meshes.some((sm) => (sm?.after_segment ?? -1) === fullCount)
+  );
+  // Multi-setup 3D volumetric carryover: whenever a carryover setup (Op 2+) has a true 3D
+  // volumetric mesh (`initial_mesh` / `step_meshes` / `final_mesh`), keep `useVolumetric3D = true`
+  // during BOTH live playback AND scrubbing/paused, and in BOTH CAD Solid and Voxel modes.
+  // Falling back to the 2.5D heightfield collapses each (x, y) column into [bottom_z, heights],
+  // filling in and hiding carried-over side-wall profiles, slots, pockets, cross-holes, and L-cavities.
+  const useVolumetric3D = Boolean(
+    useWebGL &&
+    hasVolumetricMesh &&
+    isCarryoverSetup &&
+    !activeMillDiff &&
+    !activeCompareHeatmap
+  );
+  // In CAD Solid mode (when not rendering 3D volumetric carryover), render crisp exact B-Rep
+  // whenever paused, scrubbing, stepping, or at start/end; switch temporarily to live 2.5D
+  // heightfield carving while actively playing mid-operation so chip removal animates smoothly.
+  const wantsLiveCarving = Boolean(
+    !useVolumetric3D &&
+    playing &&
+    hasMillGrid &&
+    !atCadEventBoundary
+  );
+  const useCadSolid = Boolean(
+    useWebGL &&
+    !useVolumetric3D &&
+    renderMode === 'cad' &&
+    Boolean(M?.cad) &&
+    !wantsLiveCarving &&
+    !activeMillDiff &&
+    !activeCompareHeatmap
+  );
+  const useAnalytical2D = Boolean(
+    !useWebGL &&
+    renderMode === 'cad' &&
+    Boolean(M?.cad) &&
+    !wantsLiveCarving &&
+    !activeMillDiff &&
+    !activeCompareHeatmap
+  );
+  const actualMillEngine = useVolumetric3D
+    ? 'volumetric_3d'
+    : useCadSolid
+      ? 'cad_solid'
+      : useWebGL
+        ? (renderMode === 'cad' && !activeMillDiff && !activeCompareHeatmap ? 'live_carving' : 'voxel_webgl')
+        : useAnalytical2D
+          ? 'cad_2d'
+          : 'fallback_2d';
+
+  return {
+    hasMillGrid,
+    hasVolumetricMesh,
+    isCarryoverSetup,
+    atStartOrEnd,
+    atCadEventBoundary,
+    atVolStepBoundary,
+    wantsLiveCarving,
+    useVolumetric3D,
+    useCadSolid,
+    useAnalytical2D,
+    actualMillEngine,
+  };
+}
+
 export class ClearNCVisualizer {
   constructor(hostEl, options = {}) {
     this.hostEl = hostEl;
@@ -4237,6 +4333,7 @@ export class ClearNCVisualizer {
       const mode = this.renderModeEl.value || 'cad';
       this.renderMode = mode;
       this._glMeshKey = '';
+      this._activeMillEngine = null;
       if (mode === 'voxel_ultra' && this.resolution !== 'ultra') {
         this.resolution = 'ultra';
         this.onResolutionChange('ultra');
@@ -4312,7 +4409,7 @@ export class ClearNCVisualizer {
     });
 
     this.scrubberEl.addEventListener('input', () => {
-      this.pause();
+      this.pause({ silent: true });
       this.playPos = Number(this.scrubberEl.value) || 0;
       if (this.playPos <= 0.01) {
         this._confirmedCheckpoints.clear();
@@ -4332,7 +4429,7 @@ export class ClearNCVisualizer {
       const setup = this._activeSetup();
       const total = setup?.segments?.length || 0;
       if (!Number.isFinite(targetSeg) || total === 0) return;
-      this.pause();
+      this.pause({ silent: true });
       // Land cleanly on the target segment so user sees the engage/retract frame & checkpoint callout
       this.playPos = clamp(targetSeg + 0.01, 0, total);
       this.scrubberEl.value = String(Math.floor(this.playPos));
@@ -4508,7 +4605,7 @@ export class ClearNCVisualizer {
         const ref = setup?.referencing;
         const total = setup?.segments?.length || 0;
         if (!ref) return;
-        this.pause();
+        this.pause({ silent: true });
         const which = phaseBtn.dataset.refPhase;
         const targetPos = which === 'before'
           ? 0
@@ -5103,13 +5200,25 @@ export class ClearNCVisualizer {
         ? (glReady ? 'CAD Solid · 5-Axis' : '2D Canvas · 5-Axis')
         : (glReady ? 'Volumetric · 5-Axis' : '2D Fallback');
     } else if (setup?.mill) {
+      const vm = setup.mill.volumetric_mesh;
+      const hasVol3D = Boolean(
+        glReady &&
+        vm &&
+        (vm.final_mesh?.tri_count > 0 || vm.initial_mesh?.tri_count > 0) &&
+        (Number(setup.setup_index || 1) >= 2 || Boolean(setup.mill.from_setup))
+      );
       const usingCad = this.renderMode === 'cad' && Boolean(setup.mill.cad);
-      const eng = usingCad
-        ? (glReady
-            ? (this._activeMillEngine === 'live_carving' && this.playing ? 'live_carving' : 'cad_solid')
-            : (this._activeMillEngine === 'fallback_2d' && this.playing ? 'fallback_2d' : 'cad_2d'))
-        : (glReady ? 'voxel_webgl' : 'fallback_2d');
-      if (eng === 'cad_solid') {
+      const eng = hasVol3D || this._activeMillEngine === 'volumetric_3d'
+        ? 'volumetric_3d'
+        : usingCad
+          ? (glReady
+              ? (this._activeMillEngine === 'live_carving' && this.playing ? 'live_carving' : 'cad_solid')
+              : (this._activeMillEngine === 'fallback_2d' && this.playing ? 'fallback_2d' : 'cad_2d'))
+          : (glReady ? 'voxel_webgl' : 'fallback_2d');
+      if (eng === 'volumetric_3d') {
+        label = this.renderMode === 'cad' ? 'CAD Solid · 3D Volumetric' : 'Voxel 3D · Volumetric';
+        isVoxel = this.renderMode !== 'cad';
+      } else if (eng === 'cad_solid') {
         label = 'CAD Solid · Exact B-Rep';
       } else if (eng === 'live_carving') {
         label = 'Voxel · Live Carving';
@@ -6014,7 +6123,7 @@ export class ClearNCVisualizer {
     }
 
     if (!this.simulation || !Array.isArray(this.simulation.setups) || this.simulation.setups.length === 0) {
-      this.pause();
+      this.pause({ silent: true });
       this._disposeGlTileVbos();
       this.setupIdx = 0;
       this.playPos = 0;
@@ -6038,10 +6147,10 @@ export class ClearNCVisualizer {
 
     const colls = this.simulation.collisions || [];
     if (colls.length > 0 && !preservePosition) {
-      this.pause();
+      this.pause({ silent: true });
       this.jumpToCollision(colls[0], { silent: true });
     } else if (!preservePosition) {
-      this.pause();
+      this.pause({ silent: true });
       this.playPos = total;
     } else {
       this.playPos = clamp(this.playPos, 0, total);
@@ -6211,7 +6320,7 @@ export class ClearNCVisualizer {
       this._glMeshKey = '';
       this._glFixtureKey = '';
     }
-    this.pause();
+    this.pause({ silent: true });
     this.focusedDivergence = div;
     const setup = this._activeSetup();
     const segs = setup?.segments || [];
@@ -6310,7 +6419,7 @@ export class ClearNCVisualizer {
       axObj.active_from_segment > 0 &&
       Math.floor(this.playPos) < axObj.active_from_segment
     ) {
-      this.pause();
+      this.pause({ silent: true });
       this.playPos = clamp(Number(ref.locate_at_segment), 0, total);
       this._glFixtureKey = '';
     }
@@ -6364,7 +6473,7 @@ export class ClearNCVisualizer {
     const setup = this._activeSetup();
     if (!setup) return;
 
-    this.pause();
+    this.pause({ silent: true });
     this._pendingNextSetupIdx = -1;
     this._dismissedCheckpointSegIdx = -1;
     const segs = setup.segments || [];
@@ -6387,7 +6496,7 @@ export class ClearNCVisualizer {
       this._glMeshKey = '';
       this._glFixtureKey = '';
     }
-    this.pause();
+    this.pause({ silent: true });
     this._pendingNextSetupIdx = -1;
     this._dismissedCheckpointSegIdx = -1;
     this.focusedCollision = collision;
@@ -6448,7 +6557,7 @@ export class ClearNCVisualizer {
       this._glFixtureKey = '';
       this.playPos = this._activeSetup()?.segments?.length || 0;
     }
-    this.pause();
+    this.pause({ silent: true });
     this._pendingNextSetupIdx = -1;
     this._dismissedCheckpointSegIdx = -1;
     this.showDiagnostics = true;
@@ -6839,15 +6948,22 @@ export class ClearNCVisualizer {
     this.cpPanelEl.style.display = 'flex';
   }
 
-  pause() {
+  pause({ silent = false } = {}) {
+    const wasPlaying = this.playing;
     this.playing = false;
     this._syncPlayBtnLabel();
+    // Flush an immediate redraw on pause/stop so the canvas never stays frozen on a
+    // mid-playback frame (e.g. waiting for a camera drag to reveal CAD / 3D carryover solid).
+    if (wasPlaying && !silent) {
+      this.render();
+      this._syncMobileEngineChip();
+    }
   }
 
   stepBy(delta) {
     const setup = this._activeSetup();
     if (!setup || !setup.segments?.length) return;
-    this.pause();
+    this.pause({ silent: true });
     const segs = setup.segments;
     const stepEndsSet = new Set([0, segs.length]);
     let curStep = segs[0].step_index;
@@ -6967,7 +7083,7 @@ export class ClearNCVisualizer {
           if (hitCheckpointIdx >= 0) {
             // Pause AT hitCheckpointIdx + 0.01 (floor === hitCheckpointIdx) so fixture changes stay BEFORE until confirmed!
             this.playPos = hitCheckpointIdx + 0.01;
-            this.pause();
+            this.pause({ silent: true });
             this._dismissedCheckpointSegIdx = -1;
             this._glFixtureKey = '';
             this._syncCheckpointPanel();
@@ -6977,7 +7093,7 @@ export class ClearNCVisualizer {
             if (hasNextSetup) {
               if (this.autoPause) {
                 this.playPos = total;
-                this.pause();
+                this.pause({ silent: true });
                 this._pendingNextSetupIdx = this.setupIdx + 1;
                 this._activeCheckpointSegIdx = -1;
                 this._dismissedCheckpointSegIdx = -1;
@@ -6997,7 +7113,7 @@ export class ClearNCVisualizer {
               }
             } else {
               this.playPos = total;
-              this.pause();
+              this.pause({ silent: true });
               this._pendingNextSetupIdx = -1;
               this._syncCheckpointPanel();
             }
@@ -7074,6 +7190,7 @@ export class ClearNCVisualizer {
       if (needsDraw) {
         const r0 = performance.now();
         this.render();
+        if (!this.playing) this._syncMobileEngineChip();
         const renderMs = performance.now() - r0;
         this._lastRenderPerfMs = renderMs;
         // Exponential moving average (EMA) frame time for adaptive high-speed carve pacing
@@ -7160,13 +7277,26 @@ export class ClearNCVisualizer {
     let millBadge = '';
     if (!isLathe && !isMill5 && setup?.mill) {
       const dims = `${setup.mill.nx}×${setup.mill.ny}`;
-      const eng =
-        this.renderMode === 'cad' && usingCad
+      const vm = setup.mill.volumetric_mesh;
+      const usingVol3D = Boolean(
+        glReady &&
+        vm &&
+        (vm.final_mesh?.tri_count > 0 || vm.initial_mesh?.tri_count > 0) &&
+        (Number(setup.setup_index || 1) >= 2 || Boolean(setup.mill.from_setup))
+      );
+      const volDims = vm?.nx && vm?.ny && vm?.nz ? `${vm.nx}×${vm.ny}×${vm.nz}` : dims;
+      const eng = usingVol3D
+        ? 'volumetric_3d'
+        : this.renderMode === 'cad' && usingCad
           ? (glReady
               ? (this._activeMillEngine === 'live_carving' && this.playing ? 'live_carving' : 'cad_solid')
               : (this._activeMillEngine === 'fallback_2d' && this.playing ? 'fallback_2d' : 'cad_2d'))
           : (glReady ? 'voxel_webgl' : 'fallback_2d');
-      if (eng === 'cad_solid') {
+      if (eng === 'volumetric_3d') {
+        millBadge = this.renderMode === 'cad'
+          ? `CAD Solid · 3D Volumetric (${volDims}) · `
+          : `Voxel 3D · Volumetric (${volDims}) · `;
+      } else if (eng === 'cad_solid') {
         millBadge = 'CAD Solid · Exact B-Rep · ';
       } else if (eng === 'live_carving') {
         millBadge = `Live Carving (${dims}) · `;
@@ -11581,73 +11711,43 @@ export class ClearNCVisualizer {
       !activeCompareHeatmap && this.showStepDiff && this.setupIdx === 0 && this.stepDeviation?.available
         ? this.stepDeviation.millCellStatus
         : null;
-    const hasMillGrid = Boolean((M.initial_z_b64 || M.initial_z) && M.nx > 0 && M.ny > 0);
-    const hasVolumetricMesh = Boolean(
-      M.volumetric_mesh && M.volumetric_mesh.final_mesh?.tri_count > 0
-    );
-    const atStartOrEnd = (fullCount <= 0 && frac <= 0.02) || fullCount >= total;
-    const atCadEventBoundary = atStartOrEnd || (
-      frac <= 0.02 &&
-      Array.isArray(M.cad?.events) &&
-      M.cad.events.some((e) => (e.at_segment ?? -1) === fullCount)
-    );
-    const atVolStepBoundary = atStartOrEnd || (
-      frac <= 0.02 &&
-      Array.isArray(M.volumetric_mesh?.step_meshes) &&
-      M.volumetric_mesh.step_meshes.some((sm) => (sm?.after_segment ?? -1) === fullCount)
-    );
-    // In CAD Solid mode, ALWAYS render crisp exact B-Rep CAD Solid whenever paused, scrubbing,
-    // stepping (Next Step / Prev Step), or at start/end. Only switch temporarily to live
-    // heightfield carving while actively playing mid-operation so chip removal animates smoothly,
-    // and reflect the exact active engine honestly in the HUD status badge!
-    const wantsLiveCarving = Boolean(this.playing && hasMillGrid && !atCadEventBoundary);
-    const useVolumetric3D =
-      useWebGL &&
-      hasVolumetricMesh &&
-      Number(setup.setup_index || 1) >= 2 &&
-      this.renderMode === 'cad' &&
-      (!this.playing || !hasMillGrid || atVolStepBoundary) &&
-      !activeMillDiff &&
-      !activeCompareHeatmap;
-    const useCadSolid =
-      useWebGL &&
-      !useVolumetric3D &&
-      this.renderMode === 'cad' &&
-      Boolean(M.cad) &&
-      !wantsLiveCarving &&
-      !activeMillDiff &&
-      !activeCompareHeatmap;
-    const useAnalytical2D =
-      !useWebGL &&
-      this.renderMode === 'cad' &&
-      Boolean(M.cad) &&
-      !wantsLiveCarving &&
-      !activeMillDiff &&
-      !activeCompareHeatmap;
+    const {
+      useVolumetric3D,
+      useCadSolid,
+      useAnalytical2D,
+      actualMillEngine,
+    } = selectMill3RenderEngine({
+      useWebGL,
+      renderMode: this.renderMode,
+      playing: this.playing,
+      setupIndex: setup.setup_index,
+      M,
+      fullCount,
+      frac,
+      total,
+      activeMillDiff,
+      activeCompareHeatmap,
+    });
 
     // Synchronize the HUD badge honestly with the actual rendering engine used on this frame
-    const actualMillEngine =
-      useVolumetric3D || useCadSolid
-        ? 'cad_solid'
-        : useWebGL
-          ? (this.renderMode === 'cad' && !activeMillDiff && !activeCompareHeatmap ? 'live_carving' : 'voxel_webgl')
-          : useAnalytical2D
-            ? 'cad_2d'
-            : 'fallback_2d';
     if (this._activeMillEngine !== actualMillEngine) {
       this._activeMillEngine = actualMillEngine;
       if (this.hudHintEl && !this._mobileMode && !this.showMeasure) {
         const dims = `${M.nx}×${M.ny}`;
+        const vm = M.volumetric_mesh;
+        const volDims = vm?.nx && vm?.ny && vm?.nz ? `${vm.nx}×${vm.ny}×${vm.nz}` : dims;
         const badge =
-          actualMillEngine === 'cad_solid'
-            ? 'CAD Solid · Exact B-Rep · '
-            : actualMillEngine === 'live_carving'
-              ? `Live Carving (${dims}) · `
-              : actualMillEngine === 'voxel_webgl'
-                ? `Voxel WebGL · ${dims} · `
-                : actualMillEngine === 'cad_2d'
-                  ? '2D Canvas · Analytical · '
-                  : `2D Fallback (${dims}) · `;
+          actualMillEngine === 'volumetric_3d'
+            ? (this.renderMode === 'cad' ? `CAD Solid · 3D Volumetric (${volDims}) · ` : `Voxel 3D · Volumetric (${volDims}) · `)
+            : actualMillEngine === 'cad_solid'
+              ? 'CAD Solid · Exact B-Rep · '
+              : actualMillEngine === 'live_carving'
+                ? `Live Carving (${dims}) · `
+                : actualMillEngine === 'voxel_webgl'
+                  ? `Voxel WebGL · ${dims} · `
+                  : actualMillEngine === 'cad_2d'
+                    ? '2D Canvas · Analytical · '
+                    : `2D Fallback (${dims}) · `;
         this.hudHintEl.textContent = `${badge}Drag orbit · Shift+Drag pan · Scroll zoom`;
       }
     }
@@ -11717,7 +11817,7 @@ export class ClearNCVisualizer {
       } else if (useCadSolid) {
         this._glUseTiles = false;
         const activeEvCount = (M.cad.events || []).filter((e) => (e.at_segment ?? 0) <= fullCount).length;
-        const inhKey = `${M.cad.inherited_outer ? 1 : 0}:${M.cad.inherited_bottom_pockets?.length || 0}:${M.cad.inherited_through_holes?.length || 0}:${M.cad.inherited_through_pockets?.length || 0}`;
+        const inhKey = `${M.cad.inherited_outer ? 1 : 0}:${M.cad.inherited_outers?.length || 0}:${M.cad.inherited_bottom_pockets?.length || 0}:${M.cad.inherited_through_holes?.length || 0}:${M.cad.inherited_through_pockets?.length || 0}:${M.cad.inherited_blind_holes?.length || 0}:${M.cad.inherited_same_side ? 1 : 0}:${M.cad.inherited_z_split ?? ''}`;
         const meshKey = `cad:${this.simSource}:${this.setupIdx}:${activeEvCount}:${M.cad.events?.length || 0}:${inhKey}:${this.theme}:${M.stock_min.join(',')}`;
         if (this._glMeshKey !== meshKey) {
           const built = buildCadMillMesh(M.cad, M, fullCount, this.theme);
