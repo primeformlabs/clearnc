@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.24.12" />
+  <link rel="stylesheet" href="./landing.css?v=0.24.13" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.24.12</span>
+        <span class="brand-tag">v0.24.13</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.24.12
+            Release Notes &middot; ClearNC v0.24.13
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -83,7 +83,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 59 of 59 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 60 of 60 releases</span>
         </div>
       </div>
     </section>
@@ -125,8 +125,38 @@
           </article>
           -->
 
-          <!-- ===== v0.24.12 (LATEST): Closed-Loop Zero-Drift Clean Redundant, Always-Visible Auto-Defaults Panel & Strategy Tracking ===== -->
-          <article id="v0.24.12" class="release-entry latest" data-categories="language gcode sim">
+          <!-- ===== v0.24.13 (LATEST): Unified Workholding Integrity Gate, Process-Intent Allowance Protection & Resizable Files Sidebar ===== -->
+          <article id="v0.24.13" class="release-entry latest" data-categories="gcode sim language">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.24.13" target="_blank" rel="noopener noreferrer">v0.24.13</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 13, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-sim">Workholding Safety</span>
+                <span class="release-tag tag-gcode">Allowance Intent</span>
+                <span class="release-tag tag-language">Studio IDE</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Workholding Integrity Gate, Process-Intent Allowances &amp; Resizable Files Sidebar</span>
+                  <h2>Unified Workholding Integrity &amp; Mid-Cut Part-Split Safety Gate, Process-Intent Allowance Protection &amp; Resizable Files Sidebar</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge added">Added</span><span><strong>Unified Workholding Integrity &amp; Mid-Cut Part-Split Safety Gate (<code>CNC-SIM06</code>&ndash;<code>CNC-SIM09</code>):</strong> Adds hard blocking validation errors for cuts that sever the clamping load path or split the workpiece between vise jaws (<code>CNC-SIM07</code>), zero solid jaw grip escalation, and floating/unsupported parallels (<code>CNC-SIM09</code>), plus chunky loose scrap slug warnings (<code>CNC-SIM08</code>), deep bottom void and off-center L-bracket racking advisories, and exact parallel seating directly under solid metal in 3D view &amp; Measure Tool.</span></li>
+                <li><span class="change-badge improved">Improved</span><span><strong>Process-Intent Wall &amp; Floor Allowance Protection + Finish Profile Advisory (<code>CNC-W01</code>):</strong> Protects intentional non-zero <code>leave_wall</code> / <code>leave_floor</code> roughing allowances from false <em>Auto: 0 mm / Use Auto</em> suggestions across both Rust audit and Studio UI, and emits a non-blocking <code>CNC-W01</code> advisory when a finish <code>profile_inside</code> follows a zero-allowance pocket on the same contour.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Horizontally Resizable Files Sidebar:</strong> Adds a smooth drag handle along the right edge of the Files panel with saved width persistence, double-click default reset, keyboard resize support, and clean editor/visualizer relayout.</span></li>
+                <li><span class="change-badge verified">Verified</span><span>Full verification across the complete Rust workspace suite (<code>cargo test --all-targets</code>, 114 suites, 0 failures), 6/6 Files Panel Resize tests, 19/19 Auto-Defaults UI tests, 17/17 Auto All &amp; Recipe tests, 7/7 Hierarchy &amp; Filters tests, 26/26 Autocomplete tests, 9/9 Editor Folding tests, 12/12 Live Volumetric Playback tests, 9/9 CAD Carryover tests, 10/10 Measure Tool tests, 30/30 Team backend tests, and <code>v0.24.13</code> WASM Studio verification (55/55 machines, 19/19 examples, 32/32 JS files, 17/17 Team Client, 9/9 Mobile/PWA).</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html">Open ClearNC Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.24.12: Closed-Loop Zero-Drift Clean Redundant, Always-Visible Auto-Defaults Panel & Strategy Tracking ===== -->
+          <article id="v0.24.12" class="release-entry" data-categories="language gcode sim">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.24.12" target="_blank" rel="noopener noreferrer">v0.24.12</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 13, 2026</span>
@@ -139,7 +169,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; Zero-Drift Clean Redundant, Always-Visible Auto-Defaults &amp; Strategy Tracking</span>
+                  <span class="release-kicker">Zero-Drift Clean Redundant, Always-Visible Auto-Defaults &amp; Strategy Tracking</span>
                   <h2>Closed-Loop Zero-Drift Clean Redundant, Always-Visible Auto-Defaults Panel &amp; Explicit Strategy Tracking</h2>
                 </div>
               </div>
@@ -2483,7 +2513,7 @@
           <span class="brand">
             <span>ClearNC</span>
           </span>
-          <span>v0.24.12 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
+          <span>v0.24.13 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
         </div>
 
         <div class="footer-links">
@@ -2498,6 +2528,6 @@
     </div>
   </footer>
 
-  <script src="./landing.js?v=0.24.12"></script>
+  <script src="./landing.js?v=0.24.13"></script>
 </body>
 </html>

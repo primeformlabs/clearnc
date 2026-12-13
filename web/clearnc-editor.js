@@ -11,17 +11,17 @@ import {
   escapeHtml,
   renderHighlightedClearNC,
   extractProgramContext,
-} from './clearnc-highlighter.js?v=0.24.12';
+} from './clearnc-highlighter.js?v=0.24.13';
 import {
   findOperationSchema,
-} from './clearnc-schema.js?v=0.24.12';
+} from './clearnc-schema.js?v=0.24.13';
 import {
   analyzeCursorScope,
   getCompletionsAtCaret,
   extractDefinitions,
   resolveDefinitionAtOffset,
   resolveHoverInfo,
-} from './clearnc-context.js?v=0.24.12';
+} from './clearnc-context.js?v=0.24.13';
 import {
   AUTO_STRIPPABLE_CUTTING_KEYS,
   buildAutoDefaultsEditorIndex,
@@ -33,12 +33,12 @@ import {
   renderResolvedRecipeHtml,
   getRemovableCuttingKeysForOp,
   stripCuttingOverridesFromOp,
-} from './clearnc-health.js?v=0.24.12';
+} from './clearnc-health.js?v=0.24.13';
 import {
   FoldManager,
   filterHighlightedHtmlLines,
   formatFoldPlaceholder,
-} from './clearnc-folding.js?v=0.24.12';
+} from './clearnc-folding.js?v=0.24.13';
 
 const LINE_HEIGHT = 21;
 const PAD_TOP = 12;
