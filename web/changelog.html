@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.24.9" />
+  <link rel="stylesheet" href="./landing.css?v=0.24.10" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.24.9</span>
+        <span class="brand-tag">v0.24.10</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.24.9
+            Release Notes &middot; ClearNC v0.24.10
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -83,7 +83,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 56 of 56 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 57 of 57 releases</span>
         </div>
       </div>
     </section>
@@ -125,8 +125,38 @@
           </article>
           -->
 
-          <!-- ===== v0.24.9 (LATEST): Unified Multi-Setup Profile Carryover & Interactive Measure Tool ===== -->
-          <article id="v0.24.9" class="release-entry latest" data-categories="gcode sim language">
+          <!-- ===== v0.24.10 (LATEST): Standardized 4-Level Collapsible Hierarchy, Clickable Health/Diagnostic Filters & Tool-Aware Warning Tiers ===== -->
+          <article id="v0.24.10" class="release-entry latest" data-categories="language gcode sim">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.24.10" target="_blank" rel="noopener noreferrer">v0.24.10</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 13, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-language">Hierarchy &amp; UX</span>
+                <span class="release-tag tag-gcode">Tool-Aware Warnings</span>
+                <span class="release-tag tag-sim">Studio IDE</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Issues #68 &amp; #69: Standardized 4-Level Hierarchy, Clickable Filters &amp; Risk Tiers</span>
+                  <h2>Standardized 4-Level Collapsible Hierarchy, Clickable Health/Diagnostic Filters &amp; Tool-Aware Warning Tiers</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge added">Added</span><span><strong>Standardized 4-Level Collapsible Hierarchy Across Studio (Issue #69):</strong> Unifies Steps Timeline, Load &amp; Health, Diagnostics, and Visualize HUD/setup switcher around a consistent collapsible <code>Setup &rarr; [Stage] &rarr; Step &rarr; Operation</code> hierarchy (automatically omitting Stage on single-stage setups and showing <code>Stage 1A</code> / <code>Stage 1B</code> on multi-stage clamping), with non-colliding <code>Step S.T</code> / <code>S.T.O</code> codes, quiet <strong>Expand All / Collapse All</strong>, and leak-free per-step tool badges.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Clickable Process Health &amp; Diagnostic Filter Pills + Inline Caution Reasons (Issue #68):</strong> Makes <code>Opt</code> / <code>Warn</code> / <code>Risk</code> KPI pills in Load &amp; Health and <code>Errors</code> / <code>High-Risk</code> / <code>Advisories</code> pills in Diagnostics interactive multi-select filters that hide empty Setups/Stages/Steps and sync chart highlighting, while displaying concise 1-line caution reasons right on collapsed operation headers.</span></li>
+                <li><span class="change-badge improved">Improved</span><span><strong>Tool-Aware Facing Warnings, High-Risk Safety Tiers &amp; Plain Machinist Grip Language (Issue #68):</strong> Eliminates false insert-plowing warnings on solid endmill facing skims (&ge;0.10&thinsp;mm or explicit corner radius) while preserving indexable face-mill plowing checks, classifies warnings into distinct <strong>High-Risk Safety</strong> vs <strong>Process Advisory</strong> tiers, and upgrades <code>CNC-SIM06</code> to plain machinist vise-grip wording with a dedicated <strong>Inspect Grip &nearr;</strong> jump to the exact setup.</span></li>
+                <li><span class="change-badge verified">Verified</span><span>Full verification across Rust unit &amp; regression suites (including new <code>issue68_warnings_and_hierarchy</code>, <code>issue58_facemill_stepdown_and_nose_rad</code>, <code>process_health</code>, <code>vise_jaw_grip_contact</code>, <code>validator_physics</code>, <code>auto_params</code>, <code>auto_defaults_audit</code>, and golden controller zero-drift checks), 7/7 Hierarchy &amp; Filter tests, 10/10 Measure Tool tests, 9/9 CAD Carryover tests, 16/16 Auto-Defaults UI tests, 9/9 Editor Folding tests, 30/30 Node &amp; Cloudflare Team backend tests, and <code>v0.24.10</code> WASM Studio verification (55/55 machines, 19/19 examples, 32/32 JS files, 17/17 Team Client, 9/9 Mobile/PWA).</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html">Open ClearNC Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.24.9: Unified Multi-Setup Profile Carryover & Interactive Measure Tool ===== -->
+          <article id="v0.24.9" class="release-entry" data-categories="gcode sim language">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.24.9" target="_blank" rel="noopener noreferrer">v0.24.9</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 13, 2026</span>
@@ -139,7 +169,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; Unified Multi-Setup Profile Carryover &amp; Interactive Measure Tool</span>
+                  <span class="release-kicker">Unified Multi-Setup Profile Carryover &amp; Interactive Measure Tool</span>
                   <h2>Unified Multi-Setup Profile Carryover &amp; Interactive Measure Tool (Fixtures + Line/Between-Lines Angles)</h2>
                 </div>
               </div>
@@ -2391,7 +2421,7 @@
           <span class="brand">
             <span>ClearNC</span>
           </span>
-          <span>v0.24.9 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
+          <span>v0.24.10 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
         </div>
 
         <div class="footer-links">
@@ -2406,6 +2436,6 @@
     </div>
   </footer>
 
-  <script src="./landing.js?v=0.24.9"></script>
+  <script src="./landing.js?v=0.24.10"></script>
 </body>
 </html>
