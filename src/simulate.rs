@@ -716,6 +716,22 @@ pub struct CadInheritedHole {
     pub dia: f64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CadInheritedOuter {
+    pub contour: CadContour2D,
+    pub z_bottom: f64,
+    pub z_top: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CadInheritedBlindHole {
+    pub x: f64,
+    pub y: f64,
+    pub dia: f64,
+    pub z_top: f64,
+    pub depth: f64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CadMillModel {
     pub stock_form: String,
@@ -726,12 +742,18 @@ pub struct CadMillModel {
     pub events: Vec<CadMillEvent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inherited_outer: Option<CadContour2D>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inherited_outers: Vec<CadInheritedOuter>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inherited_z_split: Option<f64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inherited_same_side: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inherited_bottom_pockets: Vec<CadInheritedPocket>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inherited_through_holes: Vec<CadInheritedHole>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inherited_blind_holes: Vec<CadInheritedBlindHole>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inherited_through_pockets: Vec<CadInheritedPocket>,
 }
@@ -1367,10 +1389,15 @@ impl FinishedLatheSetupState {
 struct FinishedMillSetupGeom {
     outer: Option<CadContour2D>,
     outer_z_bottom: Option<f64>,
-    pockets: Vec<(CadContour2D, Vec<CadContour2D>, f64, f64)>, // (boundary, islands, z_top, z_bottom)
-    holes: Vec<(f64, f64, f64, f64, f64)>,                     // (x, y, dia, depth, z_bottom)
+    /// All distinct outer_profile contours carried/cut in this setup: `(contour, z_top, z_bottom)`.
+    outers: Vec<(CadContour2D, f64, f64)>,
+    /// `(boundary, islands, z_top, z_bottom, on_bottom)`
+    pockets: Vec<(CadContour2D, Vec<CadContour2D>, f64, f64, bool)>,
+    /// `(x, y, dia, depth, z_bottom, is_through)`
+    holes: Vec<(f64, f64, f64, f64, f64, bool)>,
     removed_top_alw: f64,
     orientation: String,
+    rot: crate::motion::Mat3i,
     stock_min: [f64; 3],
     stock_max: [f64; 3],
     raw_stock_center: [f64; 3],
@@ -1415,9 +1442,9 @@ pub fn simulate_program_with_lathe_context(
         Vec::new()
     };
 
-    // Enable cumulative 6-sided 3D volumetric carryover whenever a multi-setup 3-axis milling
-    // program uses any side axis (+X/-X/+Y/-Y) or 90-degree side flip on block stock, OR when
-    // any undercut T-slot / keyseat operation is present (so 3D undercuts are rendered accurately).
+    // Enable cumulative 3D volumetric carryover for ALL multi-setup `mill_3axis` programs
+    // (including 6-sided, +Z/-Z, +Z/+Z, and polygon billets), as well as any single-setup
+    // program with undercut T-slot / keyseat operations.
     let has_tslot_undercut = prog.flavor == "mill_3axis"
         && (prog.setups.iter().any(|s| {
             s.steps.iter().any(|st| st.ops.iter().any(|op| op.kind == "t_slot"))
@@ -1427,21 +1454,37 @@ pub fn simulate_program_with_lathe_context(
                 Some("t_slot_cutter" | "keyseat_cutter")
             )
         }));
+    let has_side_setup = mill_orientations.iter().any(|o| {
+        matches!(o.declared_axis, "+X" | "-X" | "+Y" | "-Y")
+            || matches!(
+                o.flip_mode,
+                "stand_left_up" | "stand_right_up" | "stand_front_up" | "stand_back_up"
+            )
+    });
+    let has_same_side_reclamp = plan.setups.len() >= 2
+        && mill_orientations.windows(2).any(|w| {
+            crate::motion::is_same_axis(w[0].declared_axis, w[1].declared_axis)
+        });
+    let is_poly_stock = prog.stock.get("size").is_none() && extract_stock_polygon(prog).is_some();
+    // Keep pure 2-setup +Z <-> -Z block programs on crisp analytical 2.5D B-Rep (`volumetric_mesh = None`,
+    // preserving `pure_two_sided_sensor_bracket_keeps_volumetric_mesh_none_with_zero_regression`), while
+    // enabling cumulative 3D `VolumetricBlock3D` for all side-rotated, same-side reclamp, 3+ setup chain,
+    // polygon-billet, and T-slot undercut programs.
+    let is_pure_two_sided_z_flip = plan.setups.len() == 2
+        && !has_side_setup
+        && !has_tslot_undercut
+        && !has_same_side_reclamp
+        && !is_poly_stock;
     let mut vol_block: Option<crate::volumetric_mill3::VolumetricBlock3D> =
-        if prog.flavor == "mill_3axis" && (plan.setups.len() >= 2 || has_tslot_undercut) {
-            let has_side_setup = mill_orientations.iter().any(|o| {
-                matches!(o.declared_axis, "+X" | "-X" | "+Y" | "-Y")
-                    || matches!(
-                        o.flip_mode,
-                        "stand_left_up" | "stand_right_up" | "stand_front_up" | "stand_back_up"
-                    )
-            });
+        if prog.flavor == "mill_3axis"
+            && (has_tslot_undercut || (plan.setups.len() >= 2 && !is_pure_two_sided_z_flip))
+        {
             let is_cyl_x = prog
                 .stock
                 .get("orientation")
                 .and_then(EvalVal::as_str)
                 .is_some_and(|o| o == "spindle_axis_along_x");
-            if (has_side_setup || has_tslot_undercut) && !is_cyl_x {
+            if !is_cyl_x {
                 match prog.stock.get("size") {
                     Some(EvalVal::Tuple(t)) if t.len() == 3 => {
                         let rw = t[0].as_qty().map(|q| q.value).unwrap_or(100.0);
@@ -1449,7 +1492,14 @@ pub fn simulate_program_with_lathe_context(
                         let rh = t[2].as_qty().map(|q| q.value).unwrap_or(25.0);
                         Some(crate::volumetric_mill3::VolumetricBlock3D::new(rw, ry, rh, res))
                     }
-                    _ => None,
+                    _ => extract_stock_polygon(prog).and_then(|poly| {
+                        let rh = q_val(
+                            prog.stock.get("thickness").or_else(|| prog.stock.get("height")),
+                            &[Dimension::Length],
+                        )
+                        .unwrap_or(25.0);
+                        crate::volumetric_mill3::VolumetricBlock3D::new_polygon(&poly, rh, res)
+                    }),
                 }
             } else {
                 None
@@ -1502,6 +1552,7 @@ pub fn simulate_program_with_lathe_context(
                 &finished_mill,
                 &published_mill_datums,
                 resolved_ori,
+                has_side_setup,
                 vol_block.as_mut(),
                 &mut faced_by_face,
                 &mut all_collisions,
@@ -3121,6 +3172,7 @@ fn simulate_mill_setup(
     prev_finished: &HashMap<usize, FinishedMillSetupGeom>,
     published_datums: &HashMap<String, PublishedDatumGeom>,
     resolved_ori: Option<&crate::motion::ResolvedSetupOrientation>,
+    has_side_setup: bool,
     mut vol_block: Option<&mut crate::volumetric_mill3::VolumetricBlock3D>,
     faced_by_face: &mut [f64; 6],
     all_collisions: &mut Vec<SimCollision>,
@@ -3173,13 +3225,20 @@ fn simulate_mill_setup(
     let jaw_top_z = q_val(exp_setup.workholding.get("jaw_top_z"), &[Dimension::Length]);
     let parallels_top_z = q_val(exp_setup.workholding.get("parallels_top_z"), &[Dimension::Length]);
 
-    // Compute inherited Op 1 -> Op 2 flipped features once for BOTH CAD Solid and Voxel: High!
+    // Compute inherited Op 1 -> Op 2+ features once for BOTH CAD Solid and Voxel: High!
+    // Supports 180° Z-flips (`+Z <-> -Z`) AND same-side reclamps (`+Z -> +Z`, `-Z -> -Z`),
+    // preserving multiple outer_profile tiers, exact partial-depth `inherited_z_split`,
+    // blind/through pockets & holes, and multi-setup chains (`Op 1 -> Op 2 -> Op 3`).
     let (
         inherited_outer,
+        inherited_outers,
         inherited_z_split,
+        inherited_same_side,
         inherited_bottom_pockets,
         inherited_through_holes,
+        inherited_blind_holes,
         inherited_through_pockets,
+        inherited_top_cad_events,
         breakthrough_z,
         has_breakthrough,
         outer_breakthrough_z,
@@ -3191,18 +3250,68 @@ fn simulate_mill_setup(
             .outer
             .as_ref()
             .map(|c| flip_cad_contour_shifted(c, pg.datum_shift, flip_mode, datum_shift));
-        let inh_z_split = if inh_outer.is_some() { Some(0.0) } else { None };
+        let inh_outers: Vec<CadInheritedOuter> = pg
+            .outers
+            .iter()
+            .filter_map(|(c, oz_top, oz_bot)| {
+                let z_bot2 = r2((-part_h - *oz_top).clamp(-part_h, 0.0));
+                let z_top2 = r2((-part_h - *oz_bot).clamp(-part_h, 0.0));
+                if z_top2 <= z_bot2 + 0.01 && *oz_bot > -part_h + 0.1 {
+                    return None;
+                }
+                let final_z_top = if z_top2 <= z_bot2 + 0.01 { 0.0 } else { z_top2 };
+                Some(CadInheritedOuter {
+                    contour: flip_cad_contour_shifted(c, pg.datum_shift, flip_mode, datum_shift),
+                    z_bottom: z_bot2,
+                    z_top: final_z_top,
+                })
+            })
+            .collect();
+        let inh_z_split = inh_outer.as_ref().map(|_| {
+            if let Some(oz) = pg.outer_z_bottom {
+                r2((-part_h - oz).clamp(-part_h, 0.0))
+            } else {
+                0.0
+            }
+        });
         let mut bottom_pockets = Vec::new();
         let mut through_holes: Vec<CadInheritedHole> = Vec::new();
         let mut through_pockets: Vec<CadInheritedPocket> = Vec::new();
+        let mut flipped_to_top_events: Vec<CadMillEvent> = Vec::new();
 
         // Track voxel breakthrough cavities (flipped Op 1 regions cut through finished part bottom):
         // (flipped_contour, flipped_islands, op2_cavity_top_z)
         let mut voxel_through_cavities: Vec<(CadContour2D, Vec<CadContour2D>, f64)> = Vec::new();
         let mut voxel_through_holes: Vec<(f64, f64, f64, f64)> = Vec::new(); // (fx, fy, r, op2_cavity_top_z)
 
-        for (bnd, isls, z_top, z_bot) in &pg.pockets {
+        for (bnd, isls, z_top, z_bot, on_bottom) in &pg.pockets {
             let depth = (z_top - z_bot).max(0.0);
+            if *on_bottom {
+                // Pocket sat on prev setup's underside -> flipping 180° brings it onto THIS setup's TOP face!
+                if depth > 0.1 {
+                    let flipped_bnd =
+                        flip_cad_contour_shifted(bnd, pg.datum_shift, flip_mode, datum_shift);
+                    let flipped_isls: Vec<CadContour2D> = isls
+                        .iter()
+                        .map(|i| flip_cad_contour_shifted(i, pg.datum_shift, flip_mode, datum_shift))
+                        .collect();
+                    let top_z_new = r2((-part_h - *z_bot).clamp(-part_h, 0.0));
+                    let bot_z_new = r2((-part_h - *z_top).clamp(-part_h, 0.0));
+                    if top_z_new > bot_z_new + 0.05 {
+                        flipped_to_top_events.push(CadMillEvent::Pocket {
+                            at_segment: 0,
+                            boundary: flipped_bnd,
+                            islands: flipped_isls,
+                            z_top: top_z_new,
+                            z_bottom: bot_z_new,
+                            wall_alw: 0.0,
+                            floor_alw: 0.0,
+                            tool_rad: None,
+                        });
+                    }
+                }
+                continue;
+            }
             let is_through = depth >= part_h - 0.1 || *z_bot <= -part_h + 0.1;
             if is_through {
                 let z_cav = (-part_h - *z_bot).max(0.0);
@@ -3242,8 +3351,8 @@ fn simulate_mill_setup(
                 });
             }
         }
-        for &(hx, hy, dia, depth, z_bot) in &pg.holes {
-            if depth >= part_h - 0.1 || z_bot <= -part_h + 0.1 {
+        for &(hx, hy, dia, depth, z_bot, was_through) in &pg.holes {
+            if was_through || depth >= part_h - 0.1 || z_bot <= -part_h + 0.1 {
                 let (fx, fy) = flip_xy_shifted(hx, hy, pg.datum_shift, flip_mode, datum_shift);
                 let z_cav = (-part_h - z_bot).max(0.0);
                 voxel_through_holes.push((fx, fy, dia * 0.5, z_cav));
@@ -3260,11 +3369,19 @@ fn simulate_mill_setup(
             }
         }
 
-        // Build per-cell breakthrough height threshold for Op 2 Voxel: High carryover
+        // Build per-cell breakthrough height threshold for Op 2 Voxel: High carryover.
+        // Works for BOTH full-depth (oz <= -part_h) AND partial-depth (oz > -part_h) Op 1
+        // `profile_outside` cuts so detached lower corner scrap up to `oz_cav = -part_h - oz`
+        // is always cleaned while keeping any unprofiled upper shoulder above `oz_cav` intact!
         let outer_breakthrough = inh_outer.as_ref().and_then(|c| {
             let oz = pg.outer_z_bottom?;
-            if oz <= -part_h + 0.1 {
-                Some((c, (-part_h - oz).max(0.0)))
+            if oz < -0.05 {
+                let oz_cav = -part_h - oz;
+                if oz_cav > stock_min[2] + 0.05 {
+                    Some((c, oz_cav))
+                } else {
+                    None
+                }
             } else {
                 None
             }
@@ -3310,16 +3427,149 @@ fn simulate_mill_setup(
         }
         (
             inh_outer,
+            inh_outers,
             inh_z_split,
+            false,
             bottom_pockets,
             through_holes,
+            Vec::new(),
             through_pockets,
+            flipped_to_top_events,
             bt,
             any_bt,
             outer_bt_z,
         )
+    } else if let Some(pg) = prev_geom.filter(|_| is_same_side) {
+        // Same-side reclamp (+Z -> +Z or -Z -> -Z): carry all prior outer profiles, pockets,
+        // and holes directly without flipping orientation!
+        let part_h = q_val(exp_setup.datum.get("part_thickness"), &[Dimension::Length])
+            .or_else(|| parallels_top_z.filter(|&z| z < 0.0).map(f64::abs))
+            .unwrap_or_else(|| (stock_max[2] - stock_min[2]).abs().max(1.0));
+        let z_offset = stock_min[2] - pg.stock_min[2];
+        let inh_outer = pg
+            .outer
+            .as_ref()
+            .map(|c| flip_cad_contour_shifted(c, pg.datum_shift, flip_mode, datum_shift));
+        let inh_outers: Vec<CadInheritedOuter> = pg
+            .outers
+            .iter()
+            .map(|(c, oz_top, oz_bot)| CadInheritedOuter {
+                contour: flip_cad_contour_shifted(c, pg.datum_shift, flip_mode, datum_shift),
+                z_bottom: r2((oz_bot + z_offset).clamp(stock_min[2], stock_max[2])),
+                z_top: r2((oz_top + z_offset).clamp(stock_min[2], stock_max[2])),
+            })
+            .collect();
+        let inh_z_split = inh_outer.as_ref().map(|_| {
+            pg.outer_z_bottom
+                .map(|oz| r2((oz + z_offset).clamp(stock_min[2], stock_max[2])))
+                .unwrap_or_else(|| r2(stock_min[2]))
+        });
+        let mut blind_pockets: Vec<CadInheritedPocket> = Vec::new();
+        let mut through_pockets: Vec<CadInheritedPocket> = Vec::new();
+        let mut through_holes: Vec<CadInheritedHole> = Vec::new();
+        let mut blind_holes: Vec<CadInheritedBlindHole> = Vec::new();
+
+        for (bnd, isls, z_top, z_bot, on_bottom) in &pg.pockets {
+            let depth = (z_top - z_bot).max(0.0);
+            if depth <= 0.1 {
+                continue;
+            }
+            let xform_bnd = flip_cad_contour_shifted(bnd, pg.datum_shift, flip_mode, datum_shift);
+            let xform_isls: Vec<CadContour2D> = isls
+                .iter()
+                .map(|i| flip_cad_contour_shifted(i, pg.datum_shift, flip_mode, datum_shift))
+                .collect();
+            let zb2 = r2((z_bot + z_offset).clamp(stock_min[2], stock_max[2]));
+            let zt2 = r2((z_top + z_offset).clamp(stock_min[2], stock_max[2]));
+            let is_through = !on_bottom && (depth >= part_h - 0.1 || *z_bot <= pg.stock_min[2] + 0.1);
+            if is_through {
+                if let CadContour2D::Circle { cx, cy, dia } = bnd {
+                    if isls.is_empty() {
+                        let (fx, fy) = flip_xy_shifted(*cx, *cy, pg.datum_shift, flip_mode, datum_shift);
+                        through_holes.push(CadInheritedHole {
+                            x: r2(fx),
+                            y: r2(fy),
+                            dia: r2(*dia),
+                        });
+                        continue;
+                    }
+                }
+                through_pockets.push(CadInheritedPocket {
+                    boundary: xform_bnd,
+                    islands: xform_isls,
+                    z_bottom: zb2,
+                    z_top: zt2,
+                });
+            } else {
+                blind_pockets.push(CadInheritedPocket {
+                    boundary: xform_bnd,
+                    islands: xform_isls,
+                    z_bottom: zb2,
+                    z_top: zt2,
+                });
+            }
+        }
+        for &(hx, hy, dia, depth, z_bot, was_through) in &pg.holes {
+            if depth <= 0.05 {
+                continue;
+            }
+            let (fx, fy) = flip_xy_shifted(hx, hy, pg.datum_shift, flip_mode, datum_shift);
+            let is_through = was_through || depth >= part_h - 0.1 || z_bot <= pg.stock_min[2] + 0.1;
+            if is_through {
+                let dup = through_holes
+                    .iter()
+                    .any(|h| (h.x - fx).abs() < 0.2 && (h.y - fy).abs() < 0.2);
+                if !dup {
+                    through_holes.push(CadInheritedHole {
+                        x: r2(fx),
+                        y: r2(fy),
+                        dia: r2(dia),
+                    });
+                }
+            } else {
+                let dup = blind_holes
+                    .iter()
+                    .any(|h| (h.x - fx).abs() < 0.2 && (h.y - fy).abs() < 0.2);
+                if !dup {
+                    blind_holes.push(CadInheritedBlindHole {
+                        x: r2(fx),
+                        y: r2(fy),
+                        dia: r2(dia),
+                        z_top: r2((z_bot + depth + z_offset).clamp(stock_min[2], stock_max[2])),
+                        depth: r2(depth),
+                    });
+                }
+            }
+        }
+        (
+            inh_outer,
+            inh_outers,
+            inh_z_split,
+            true,
+            blind_pockets,
+            through_holes,
+            blind_holes,
+            through_pockets,
+            Vec::new(),
+            Vec::new(),
+            false,
+            None,
+        )
     } else {
-        (None, None, Vec::new(), Vec::new(), Vec::new(), Vec::new(), false, None)
+        (
+            None,
+            Vec::new(),
+            None,
+            false,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            false,
+            None,
+        )
     };
 
     let mut heights = vec![stock_max[2]; nx * ny];
@@ -3430,19 +3680,16 @@ fn simulate_mill_setup(
                 }
             }
         } else if is_side_rot {
-            // 90-degree side rotation (+X/-X/+Y/-Y): project Op 1 dual-heightfield bars into Op 2 envelope
+            // 90-degree side rotation (+X/-X/+Y/-Y): project prev dual-heightfield bars into
+            // current setup envelope using exact `Mat3i` relative rotation (`setup_rot^T * pg.rot`).
             heights.fill(f64::NEG_INFINITY);
             bottom_z.fill(f64::INFINITY);
             let c1 = pg.raw_stock_center;
             let c2 = raw_stock_center;
-            let rot90 = |lx: f64, ly: f64, lz: f64| -> (f64, f64, f64) {
-                match exp_setup.orientation.as_str() {
-                    "+X" => (-lz, ly, lx),
-                    "-X" => (lz, ly, -lx),
-                    "+Y" => (lx, -lz, ly),
-                    "-Y" => (lx, lz, -ly),
-                    _ => (lx, ly, lz),
-                }
+            let rel_rot = crate::motion::mat3i_mul(crate::motion::mat3i_transpose(setup_rot), pg.rot);
+            let rot_rel = |lx: f64, ly: f64, lz: f64| -> (f64, f64, f64) {
+                let v = crate::motion::mat3i_apply_f64(rel_rot, [lx, ly, lz]);
+                (v[0], v[1], v[2])
             };
             for py in 0..pg.ny {
                 let y1_lo = pg.stock_min[1] + (py as f64) * prev_dy - c1[1];
@@ -3459,8 +3706,8 @@ fn simulate_mill_setup(
                     let x1_hi = x1_lo + prev_dx;
                     let z1_lo = z_bot1 - c1[2];
                     let z1_hi = z_top1 - c1[2];
-                    let (a_x, a_y, a_z) = rot90(x1_lo, y1_lo, z1_lo);
-                    let (b_x, b_y, b_z) = rot90(x1_hi, y1_hi, z1_hi);
+                    let (a_x, a_y, a_z) = rot_rel(x1_lo, y1_lo, z1_lo);
+                    let (b_x, b_y, b_z) = rot_rel(x1_hi, y1_hi, z1_hi);
                     let x2_lo = a_x.min(b_x) + c2[0];
                     let x2_hi = a_x.max(b_x) + c2[0];
                     let y2_lo = a_y.min(b_y) + c2[1];
@@ -3595,24 +3842,27 @@ fn simulate_mill_setup(
         _ => 0.0,
     };
     let vol_frame: Option<crate::volumetric_mill3::SetupFrame3D> = vol_block.as_deref().map(|vb| {
-        let raw_top_z = stock_max[2] + faced_by_face[face_idx];
+        let raw_top_z = resolve_setup_volumetric_raw_top_z(prog, exp_setup, setup_rot, stock_max[2]);
         crate::volumetric_mill3::SetupFrame3D::new_with_xy_center(
             vb.raw_dims,
             setup_rot,
             raw_top_z,
-            datum_shift[0],
-            datum_shift[1],
+            raw_stock_center[0],
+            raw_stock_center[1],
         )
     });
     let mut vol_initial_mesh: Option<crate::cad_csg3d::Mill5CadMesh> = None;
     let mut vol_initial_grid: Option<crate::volumetric_mill3::VolumetricGridQuery> = None;
     let mut vol_step_meshes: Vec<crate::cad_csg3d::Mill5CadStepMesh> = Vec::new();
+    let mut vol_dirty = false;
+    let mut vol_outer_anchors: Vec<[f64; 3]> = Vec::new();
     if let (Some(vb), Some(frame)) = (vol_block.as_deref(), vol_frame) {
         vol_initial_mesh = Some(vb.extract_greedy_mesh(&frame));
         vol_initial_grid = Some(vb.snapshot_query(frame));
-        if sm.index >= 2 {
+        if sm.index >= 2 && (has_side_setup || is_side_rot) {
             // Project the exact cumulative 3D solid from ALL earlier setups onto this setup's
-            // 2.5D heightfield so rapid/flute collision detection sees real carried-over stock.
+            // 2.5D heightfield when 90° side rotations are present, while preserving full high-res
+            // 2.5D dual-heightfield accuracy for pure parallel-axis (+Z/-Z, +Z/+Z) programs.
             vb.project_to_heightfield(&frame, stock_min, stock_max, nx, ny, &mut heights, &mut bottom_z);
         }
     }
@@ -3722,7 +3972,7 @@ fn simulate_mill_setup(
 
     let mut segments: Vec<SimSegment> = Vec::new();
     let mut step_snapshots: Vec<MillStepSnapshot> = Vec::new();
-    let mut cad_events: Vec<CadMillEvent> = Vec::new();
+    let mut cad_events: Vec<CadMillEvent> = inherited_top_cad_events;
     let mut handoff_info: Option<SetupHandoffInfo> = None;
     let mut locate_mv_meta: Option<serde_json::Value> = None;
     let mut reseat_at_segment: Option<usize> = None;
@@ -3775,7 +4025,11 @@ fn simulate_mill_setup(
             if saw_already_done_precarve && !synced_initial_after_precarve && segments.is_empty() {
                 synced_initial_after_precarve = true;
                 initial_z_b64 = encode_heights_b64(&heights);
-                if let (Some(vb), Some(frame)) = (vol_block.as_deref(), vol_frame) {
+                if let (Some(vb), Some(frame)) = (vol_block.as_deref_mut(), vol_frame) {
+                    if vol_dirty {
+                        vb.prune_disconnected_scrap(&frame, &vol_outer_anchors);
+                        vol_dirty = false;
+                    }
                     vol_initial_mesh = Some(vb.extract_greedy_mesh(&frame));
                     vol_initial_grid = Some(vb.snapshot_query(frame));
                 }
@@ -3829,7 +4083,11 @@ fn simulate_mill_setup(
                         after_segment: after_seg,
                         heights_z_b64: encode_heights_b64(&heights),
                     });
-                    if let (Some(vb), Some(frame)) = (vol_block.as_deref(), vol_frame) {
+                    if let (Some(vb), Some(frame)) = (vol_block.as_deref_mut(), vol_frame) {
+                        if vol_dirty {
+                            vb.prune_disconnected_scrap(&frame, &vol_outer_anchors);
+                            vol_dirty = false;
+                        }
                         vol_step_meshes.push(crate::cad_csg3d::Mill5CadStepMesh {
                             step_index: prev_idx,
                             step_title: prev_title.clone(),
@@ -4942,6 +5200,7 @@ fn simulate_mill_setup(
                         r_plane.max(stock_max[2] + 1.0),
                         vol_cut_tag,
                     );
+                    vol_dirty = true;
                 }
             } else if matches!(mv.kind.as_str(), "arc_cw" | "arc_ccw") && (mv.i.is_some() || mv.j.is_some() || mv.r.is_some()) {
                 let cw = mv.kind == "arc_cw";
@@ -5040,6 +5299,7 @@ fn simulate_mill_setup(
                             vol_cut_height,
                             vol_cut_tag,
                         );
+                        vol_dirty = true;
                     }
                     px = nx_p;
                     py = ny_p;
@@ -5097,6 +5357,7 @@ fn simulate_mill_setup(
                         vol_cut_height,
                         vol_cut_tag,
                     );
+                    vol_dirty = true;
                 }
                 if has_breakthrough {
                     apply_breakthrough_bbox(
@@ -5337,6 +5598,39 @@ fn simulate_mill_setup(
         if let Some(raw_ev) = mv.meta.get("cad_event") {
             let ev_seg_idx = if mv_already_done { 0 } else { seg_idx };
             if let Some(ev) = decode_cad_event(raw_ev, ev_seg_idx, tool_r) {
+                if let CadMillEvent::OuterProfile {
+                    ref contour,
+                    z_top,
+                    z_bottom,
+                    wall_alw,
+                    ..
+                } = ev
+                {
+                    if let (Some(vb), Some(frame)) = (vol_block.as_deref_mut(), vol_frame) {
+                        let z_hi = if z_top >= stock_max[2] - 0.1 {
+                            stock_max[2] + 1.0
+                        } else {
+                            z_top
+                        };
+                        let cleared = vb.clip_outer_profile(
+                            &frame,
+                            contour,
+                            wall_alw,
+                            z_bottom,
+                            z_hi,
+                            crate::cad_csg3d::TAG_MACHINED,
+                        );
+                        if cleared > 0 {
+                            vol_dirty = true;
+                        }
+                        if let Some((ax, ay)) = cad_contour_interior_point(contour) {
+                            let z_mid = 0.5 * (z_bottom.max(stock_min[2]) + z_top.min(stock_max[2]));
+                            vol_outer_anchors.push([ax, ay, z_mid]);
+                            let z_low = (z_bottom.max(stock_min[2]) + 1.0).min(z_top.min(stock_max[2]));
+                            vol_outer_anchors.push([ax, ay, z_low]);
+                        }
+                    }
+                }
                 cad_events.push(ev);
             }
         }
@@ -5404,7 +5698,11 @@ fn simulate_mill_setup(
     let final_z_b64 = encode_heights_b64(&heights);
     if saw_already_done_precarve && !synced_initial_after_precarve {
         initial_z_b64 = final_z_b64.clone();
-        if let (Some(vb), Some(frame)) = (vol_block.as_deref(), vol_frame) {
+        if let (Some(vb), Some(frame)) = (vol_block.as_deref_mut(), vol_frame) {
+            if vol_dirty {
+                vb.prune_disconnected_scrap(&frame, &vol_outer_anchors);
+                vol_dirty = false;
+            }
             vol_initial_mesh = Some(vb.extract_greedy_mesh(&frame));
             vol_initial_grid = Some(vb.snapshot_query(frame));
         }
@@ -5420,8 +5718,11 @@ fn simulate_mill_setup(
 
     faced_by_face[face_idx] += face_removed_this_setup;
     let volumetric_mesh = if let (Some(vb), Some(frame), Some(init_mesh)) =
-        (vol_block.as_deref(), vol_frame, vol_initial_mesh)
+        (vol_block.as_deref_mut(), vol_frame, vol_initial_mesh)
     {
+        if vol_dirty {
+            vb.prune_disconnected_scrap(&frame, &vol_outer_anchors);
+        }
         let final_mesh = vb.extract_greedy_mesh(&frame);
         let final_grid = vb.snapshot_query(frame);
         Some(crate::volumetric_mill3::MillVolumetricMesh {
@@ -5488,11 +5789,19 @@ fn simulate_mill_setup(
         &inherited_bottom_pockets,
     );
 
-    // Summarize finished geometry of this setup for downstream setups
+    // Summarize finished geometry of this setup for downstream setups (merging inherited features
+    // cumulatively so 3+ setup chains Op 1 -> Op 2 -> Op 3 preserve Op 1 features!)
     let fin_geom = summarize_finished_mill_geom(
         stock_max[2],
         &cad_events,
+        &inherited_outers,
+        inherited_same_side,
+        &inherited_bottom_pockets,
+        &inherited_through_pockets,
+        &inherited_through_holes,
+        &inherited_blind_holes,
         exp_setup.orientation.clone(),
+        setup_rot,
         stock_min,
         stock_max,
         raw_stock_center,
@@ -5702,9 +6011,12 @@ fn simulate_mill_setup(
         stock_max: [r2(stock_max[0]), r2(stock_max[1]), r2(stock_max[2])],
         events: cad_events,
         inherited_outer,
+        inherited_outers,
         inherited_z_split,
+        inherited_same_side,
         inherited_bottom_pockets,
         inherited_through_holes,
+        inherited_blind_holes,
         inherited_through_pockets,
     };
 
@@ -7203,7 +7515,14 @@ fn apply_breakthrough_bbox(
 fn summarize_finished_mill_geom(
     initial_z_top: f64,
     events: &[CadMillEvent],
+    inherited_outers: &[CadInheritedOuter],
+    inherited_same_side: bool,
+    inherited_bottom_pockets: &[CadInheritedPocket],
+    inherited_through_pockets: &[CadInheritedPocket],
+    inherited_through_holes: &[CadInheritedHole],
+    inherited_blind_holes: &[CadInheritedBlindHole],
     orientation: String,
+    rot: crate::motion::Mat3i,
     stock_min: [f64; 3],
     stock_max: [f64; 3],
     raw_stock_center: [f64; 3],
@@ -7213,34 +7532,98 @@ fn summarize_finished_mill_geom(
     bottom_z: Vec<f64>,
     datum_shift: [f64; 2],
 ) -> FinishedMillSetupGeom {
-    let mut outer: Option<CadContour2D> = None;
-    let mut outer_area: f64 = -1.0;
-    let mut outer_z_bottom: Option<f64> = None;
     let mut final_top_z = initial_z_top;
-    // Preserve pocket insertion order while deduplicating by boundary JSON
-    let mut pocket_order: Vec<String> = Vec::new();
-    let mut pocket_map: HashMap<String, (CadContour2D, Vec<CadContour2D>, f64, f64)> = HashMap::new();
-    let mut hole_map: HashMap<(i64, i64), (f64, f64, f64, f64, f64)> = HashMap::new();
+    for ev in events {
+        if let CadMillEvent::Face { z_new, .. } = ev {
+            if *z_new < final_top_z {
+                final_top_z = *z_new;
+            }
+        }
+    }
+
+    // Preserve ALL distinct outer_profile contours in insertion order (merging inherited + current)
+    let mut outer_order: Vec<String> = Vec::new();
+    let mut outer_map: HashMap<String, (CadContour2D, f64, f64)> = HashMap::new();
+    let mut upsert_outer = |contour: &CadContour2D, z_top: f64, z_bottom: f64| {
+        let key = serde_json::to_string(contour).unwrap_or_default();
+        if let Some(entry) = outer_map.get_mut(&key) {
+            entry.1 = entry.1.max(z_top);
+            entry.2 = entry.2.min(z_bottom);
+        } else {
+            outer_order.push(key.clone());
+            outer_map.insert(key, (contour.clone(), z_top, z_bottom));
+        }
+    };
+    for io in inherited_outers {
+        upsert_outer(&io.contour, io.z_top, io.z_bottom);
+    }
+
+    // Preserve pocket insertion order while deduplicating by (boundary JSON, on_bottom)
+    let mut pocket_order: Vec<(String, bool)> = Vec::new();
+    let mut pocket_map: HashMap<(String, bool), (CadContour2D, Vec<CadContour2D>, f64, f64, bool)> =
+        HashMap::new();
+    let mut upsert_pocket =
+        |boundary: &CadContour2D, islands: &[CadContour2D], z_top: f64, z_bottom: f64, on_bottom: bool| {
+            let key = (serde_json::to_string(boundary).unwrap_or_default(), on_bottom);
+            if let Some(entry) = pocket_map.get_mut(&key) {
+                entry.2 = entry.2.max(z_top);
+                entry.3 = entry.3.min(z_bottom);
+                if !islands.is_empty() {
+                    entry.1 = islands.to_vec();
+                }
+            } else {
+                pocket_order.push(key.clone());
+                pocket_map.insert(
+                    key,
+                    (boundary.clone(), islands.to_vec(), z_top, z_bottom, on_bottom),
+                );
+            }
+        };
+    for tp in inherited_through_pockets {
+        upsert_pocket(&tp.boundary, &tp.islands, final_top_z, stock_min[2], false);
+    }
+    for bp in inherited_bottom_pockets {
+        let on_bottom = !inherited_same_side
+            || (bp.z_bottom <= stock_min[2] + 0.1 && bp.z_top < final_top_z - 0.5);
+        upsert_pocket(&bp.boundary, &bp.islands, bp.z_top, bp.z_bottom, on_bottom);
+    }
+
+    let mut hole_map: HashMap<(i64, i64), (f64, f64, f64, f64, f64, bool)> = HashMap::new();
+    let full_depth = (final_top_z - stock_min[2]).max(1.0);
+    for th in inherited_through_holes {
+        let key = ((th.x * 100.0).round() as i64, (th.y * 100.0).round() as i64);
+        hole_map
+            .entry(key)
+            .and_modify(|e| {
+                e.2 = e.2.max(th.dia);
+                e.3 = e.3.max(full_depth);
+                e.4 = e.4.min(stock_min[2]);
+                e.5 = true;
+            })
+            .or_insert((th.x, th.y, th.dia, full_depth, stock_min[2], true));
+    }
+    for bh in inherited_blind_holes {
+        let z_bot = bh.z_top - bh.depth;
+        let key = ((bh.x * 100.0).round() as i64, (bh.y * 100.0).round() as i64);
+        hole_map
+            .entry(key)
+            .and_modify(|e| {
+                e.2 = e.2.max(bh.dia);
+                e.3 = e.3.max(bh.depth);
+                e.4 = e.4.min(z_bot);
+            })
+            .or_insert((bh.x, bh.y, bh.dia, bh.depth, z_bot, false));
+    }
 
     for ev in events {
         match ev {
-            CadMillEvent::Face { z_new, .. } => {
-                if *z_new < final_top_z {
-                    final_top_z = *z_new;
-                }
-            }
             CadMillEvent::OuterProfile {
-                contour, z_bottom, ..
+                contour,
+                z_top,
+                z_bottom,
+                ..
             } => {
-                let area = cad_contour_area(contour);
-                let same_contour = outer.as_ref().is_some_and(|prev| prev == contour);
-                if same_contour {
-                    outer_z_bottom = Some(outer_z_bottom.map_or(*z_bottom, |p| p.min(*z_bottom)));
-                } else if area >= outer_area - 1e-3 {
-                    outer = Some(contour.clone());
-                    outer_area = area;
-                    outer_z_bottom = Some(*z_bottom);
-                }
+                upsert_outer(contour, *z_top, *z_bottom);
             }
             CadMillEvent::Pocket {
                 boundary,
@@ -7249,17 +7632,7 @@ fn summarize_finished_mill_geom(
                 z_bottom,
                 ..
             } => {
-                let key = serde_json::to_string(boundary).unwrap_or_default();
-                if let Some(entry) = pocket_map.get_mut(&key) {
-                    entry.2 = entry.2.max(*z_top);
-                    entry.3 = entry.3.min(*z_bottom);
-                    if !islands.is_empty() {
-                        entry.1 = islands.clone();
-                    }
-                } else {
-                    pocket_order.push(key.clone());
-                    pocket_map.insert(key, (boundary.clone(), islands.clone(), *z_top, *z_bottom));
-                }
+                upsert_pocket(boundary, islands, *z_top, *z_bottom, false);
             }
             CadMillEvent::Hole {
                 x,
@@ -7280,10 +7653,26 @@ fn summarize_finished_mill_geom(
                             e.3 = e.3.max(*depth);
                             e.4 = e.4.min(z_bot);
                         })
-                        .or_insert((*x, *y, *dia, *depth, z_bot));
+                        .or_insert((*x, *y, *dia, *depth, z_bot, false));
                 }
             }
             _ => {}
+        }
+    }
+
+    let outers: Vec<(CadContour2D, f64, f64)> = outer_order
+        .into_iter()
+        .filter_map(|k| outer_map.remove(&k))
+        .collect();
+    let mut outer: Option<CadContour2D> = None;
+    let mut outer_area: f64 = -1.0;
+    let mut outer_z_bottom: Option<f64> = None;
+    for (c, _, zb) in &outers {
+        let area = cad_contour_area(c);
+        if area >= outer_area - 1e-3 {
+            outer = Some(c.clone());
+            outer_area = area;
+            outer_z_bottom = Some(*zb);
         }
     }
 
@@ -7291,16 +7680,18 @@ fn summarize_finished_mill_geom(
         .into_iter()
         .filter_map(|k| pocket_map.remove(&k))
         .collect();
-    let mut holes: Vec<(f64, f64, f64, f64, f64)> = hole_map.into_values().collect();
+    let mut holes: Vec<(f64, f64, f64, f64, f64, bool)> = hole_map.into_values().collect();
     holes.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
 
     FinishedMillSetupGeom {
         outer,
         outer_z_bottom,
+        outers,
         pockets,
         holes,
         removed_top_alw: (initial_z_top - final_top_z).max(0.0),
         orientation,
+        rot,
         stock_min,
         stock_max,
         raw_stock_center,
@@ -7309,6 +7700,465 @@ fn summarize_finished_mill_geom(
         top_z,
         bottom_z,
         datum_shift,
+    }
+}
+
+/// Find a guaranteed interior 2D point for any `CadContour2D` (including concave L-bracket polygons)
+/// used to anchor the main part body during 3D connected-component scrap pruning.
+fn cad_contour_interior_point(c: &CadContour2D) -> Option<(f64, f64)> {
+    match c {
+        CadContour2D::Rect { cx, cy, .. } | CadContour2D::Circle { cx, cy, .. } => Some((*cx, *cy)),
+        CadContour2D::Polygon { pts } => {
+            if pts.len() < 3 {
+                return None;
+            }
+            let n = pts.len() as f64;
+            let cx = pts.iter().map(|p| p[0]).sum::<f64>() / n;
+            let cy = pts.iter().map(|p| p[1]).sum::<f64>() / n;
+            if point_in_cad_contour(cx, cy, c) {
+                return Some((cx, cy));
+            }
+            let y_min = pts.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
+            let y_max = pts.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max);
+            if !y_min.is_finite() || !y_max.is_finite() || y_max - y_min <= 1e-6 {
+                return Some((pts[0][0], pts[0][1]));
+            }
+            for &frac in &[0.5, 0.25, 0.75, 0.15, 0.85] {
+                let y = y_min + frac * (y_max - y_min);
+                let mut xs: Vec<f64> = Vec::new();
+                let m = pts.len();
+                for i in 0..m {
+                    let a = pts[i];
+                    let b = pts[(i + 1) % m];
+                    if (a[1] > y) != (b[1] > y) {
+                        let t = (y - a[1]) / (b[1] - a[1]);
+                        xs.push(a[0] + t * (b[0] - a[0]));
+                    }
+                }
+                xs.sort_by(|a, b| a.total_cmp(b));
+                for pair in xs.chunks_exact(2) {
+                    if pair[1] - pair[0] > 1e-4 {
+                        let xm = 0.5 * (pair[0] + pair[1]);
+                        if point_in_cad_contour(xm, y, c) {
+                            return Some((xm, y));
+                        }
+                    }
+                }
+            }
+            Some((pts[0][0], pts[0][1]))
+        }
+    }
+}
+
+/// Derive `SetupFrame3D`'s `raw_top_z` using unified canonical machined planes (matching
+/// `datum_frame.rs`'s `CanonicalMachinedPlanes` and `compiler_mill3.rs`'s `ipw_vol_frame`):
+/// accounts for both prior full-face `face_mill` AND prior perpendicular `profile_outside`
+/// trimming on the setup's up-face, while respecting `z_zero: stock_top` vs `finished_top_face`.
+fn resolve_setup_volumetric_raw_top_z(
+    prog: &ExpandedProgram,
+    exp_setup: &ExpandedSetup,
+    setup_rot: crate::motion::Mat3i,
+    stock_max_z: f64,
+) -> f64 {
+    let setup_z_top = stock_max_z.max(0.0);
+
+    let raw_bounds: Option<([f64; 3], [f64; 3])> = if let Some(EvalVal::Tuple(t)) = prog.stock.get("size") {
+        if t.len() >= 2 {
+            let sx = q_val(t.first(), &[Dimension::Length]).unwrap_or(100.0).abs().max(1.0);
+            let sy = q_val(t.get(1), &[Dimension::Length]).unwrap_or(100.0).abs().max(1.0);
+            let sz = if t.len() >= 3 {
+                q_val(t.get(2), &[Dimension::Length]).unwrap_or(20.0).abs().max(1.0)
+            } else {
+                20.0
+            };
+            Some(([-sx * 0.5, -sy * 0.5, -sz * 0.5], [sx * 0.5, sy * 0.5, sz * 0.5]))
+        } else {
+            None
+        }
+    } else if let Some(poly) = extract_stock_polygon(prog) {
+        polygon_bounds(&poly).map(|(x0, x1, y0, y1)| {
+            let sz = q_val(
+                prog.stock.get("thickness").or_else(|| prog.stock.get("height")),
+                &[Dimension::Length],
+            )
+            .unwrap_or(25.0)
+            .abs()
+            .max(1.0);
+            ([x0, y0, -sz * 0.5], [x1, y1, sz * 0.5])
+        })
+    } else {
+        None
+    };
+
+    let Some((raw_min, raw_max)) = raw_bounds else {
+        return setup_z_top;
+    };
+
+    let rot_axes = |rot: crate::motion::Mat3i| -> ([usize; 3], [i8; 3]) {
+        let mut ax = [0usize; 3];
+        let mut sgn = [1i8; 3];
+        for k in 0..3 {
+            for r in 0..3 {
+                if rot[r][k] != 0 {
+                    ax[k] = r;
+                    sgn[k] = rot[r][k];
+                    break;
+                }
+            }
+        }
+        (ax, sgn)
+    };
+
+    let resolved_oris = crate::motion::resolve_setup_orientations(&prog.setups);
+    let rot_for = |s: &ExpandedSetup| -> crate::motion::Mat3i {
+        resolved_oris
+            .iter()
+            .find(|o| o.setup_index == s.index)
+            .map(|o| o.rot)
+            .unwrap_or_else(|| crate::motion::default_rotation_for_axis(&s.orientation))
+    };
+
+    let mut cur_min = raw_min;
+    let mut cur_max = raw_max;
+    let mut min_machined = [false; 3];
+    let mut max_machined = [false; 3];
+    let mut min_face_milled = [false; 3];
+    let mut max_face_milled = [false; 3];
+
+    let mut prior_setups: Vec<&ExpandedSetup> = prog
+        .setups
+        .iter()
+        .filter(|s| s.index < exp_setup.index)
+        .collect();
+    prior_setups.sort_by_key(|s| s.index);
+
+    for prev in prior_setups {
+        let prev_rot = rot_for(prev);
+        let (ax, sgn) = rot_axes(prev_rot);
+        let proj_bounds = |mn: [f64; 3], mx: [f64; 3]| -> [f64; 4] {
+            let p = |k: usize| {
+                let a = ax[k];
+                if sgn[k] > 0 { (mn[a], mx[a]) } else { (-mx[a], -mn[a]) }
+            };
+            let (x0, x1) = p(0);
+            let (y0, y1) = p(1);
+            [x0, x1, y0, y1]
+        };
+        let raw_xy = proj_bounds(raw_min, raw_max);
+        let cur_xy = proj_bounds(cur_min, cur_max);
+
+        // 1. Collect island contour names in `prev`
+        let mut prev_islands: HashSet<String> = HashSet::new();
+        for st in &prev.steps {
+            for op in &st.ops {
+                if matches!(op.kind.as_str(), "pocket" | "rest_pocket") {
+                    if let Some(EvalVal::List(isls)) = op.fields.get("islands") {
+                        for it in isls {
+                            if let Some(s) = it.as_str() {
+                                prev_islands.insert(s.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Scan `profile_outside` ops in `prev`
+        let mut by_contour: HashMap<String, (f64, [Option<(f64, f64)>; 4])> = HashMap::new();
+        for st in &prev.steps {
+            for op in &st.ops {
+                if op.kind != "profile_outside" {
+                    continue;
+                }
+                let Some(cname) = op.fields.get("contour").and_then(EvalVal::as_str) else {
+                    continue;
+                };
+                if prev_islands.contains(cname) {
+                    continue;
+                }
+                let Some(cont) = prog.contours.get(cname) else {
+                    continue;
+                };
+                let Some(poly) = crate::geom2d::contour_to_polygon(cont) else {
+                    continue;
+                };
+                let pts: Vec<(f64, f64)> = poly
+                    .into_iter()
+                    .map(|(x, y)| op.transform.apply_xy(x, y))
+                    .collect();
+                let Some((x0, x1, y0, y1)) = polygon_bounds(&pts) else {
+                    continue;
+                };
+                let area = (x1 - x0).max(0.0) * (y1 - y0).max(0.0);
+                if area <= 1e-6 {
+                    continue;
+                }
+                let leave_w = q_val(op.fields.get("leave_wall"), &[Dimension::Length])
+                    .unwrap_or(0.0)
+                    .max(0.0);
+                let (cut_l, cut_r, cut_f, cut_b) = match op.fields.get("sides") {
+                    Some(EvalVal::List(items)) if !items.is_empty() => {
+                        let (mut l, mut r, mut f, mut b) = (false, false, false, false);
+                        for it in items {
+                            if let Some(s) = it.as_str() {
+                                match s.trim().to_ascii_lowercase().as_str() {
+                                    "all" => { l = true; r = true; f = true; b = true; }
+                                    "x_ends" => { l = true; r = true; }
+                                    "left" | "-x" => { l = true; }
+                                    "right" | "+x" => { r = true; }
+                                    "y_ends" => { f = true; b = true; }
+                                    "front" | "-y" => { f = true; }
+                                    "rear" | "back" | "+y" => { b = true; }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        if !(l || r || f || b) { (true, true, true, true) } else { (l, r, f, b) }
+                    }
+                    Some(v) => match v.as_str().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+                        Some("x_ends") => (true, true, false, false),
+                        Some("left" | "-x") => (true, false, false, false),
+                        Some("right" | "+x") => (false, true, false, false),
+                        Some("y_ends") => (false, false, true, true),
+                        Some("front" | "-y") => (false, false, true, false),
+                        Some("rear" | "back" | "+y") => (false, false, false, true),
+                        _ => (true, true, true, true),
+                    },
+                    None => (true, true, true, true),
+                };
+                let entry = by_contour.entry(cname.to_string()).or_insert((area, [None; 4]));
+                if area > entry.0 {
+                    entry.0 = area;
+                }
+                let side_updates = [
+                    (cut_l, 0usize, x0 - leave_w),
+                    (cut_r, 1usize, x1 + leave_w),
+                    (cut_f, 2usize, y0 - leave_w),
+                    (cut_b, 3usize, y1 + leave_w),
+                ];
+                for (enabled, idx, coord) in side_updates {
+                    if !enabled {
+                        continue;
+                    }
+                    let replace = match entry.1[idx] {
+                        None => true,
+                        Some((prev_lw, _)) => leave_w < prev_lw - 1e-9,
+                    };
+                    if replace {
+                        entry.1[idx] = Some((leave_w, coord));
+                    }
+                }
+            }
+        }
+        let best_profile_sides: Option<[Option<(f64, f64)>; 4]> = by_contour
+            .into_values()
+            .max_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, sides)| sides);
+
+        let mut eff_face_xy = cur_xy;
+        if let Some(sides) = best_profile_sides {
+            if let Some((_, lx)) = sides[0] { eff_face_xy[0] = eff_face_xy[0].max(lx); }
+            if let Some((_, rx)) = sides[1] { eff_face_xy[1] = eff_face_xy[1].min(rx); }
+            if let Some((_, fy)) = sides[2] { eff_face_xy[2] = eff_face_xy[2].max(fy); }
+            if let Some((_, ry)) = sides[3] { eff_face_xy[3] = eff_face_xy[3].min(ry); }
+        }
+
+        // 3. Scan full-face `face_mill` ops in `prev`
+        let mut fm_max_from_z: Option<f64> =
+            q_val(prev.workholding.get("_ms_max_initial_stock_z"), &[Dimension::Length])
+                .filter(|&z| z > 0.0);
+        let mut fm_min_to_z: Option<f64> = None;
+        let mut has_full_face_mill = false;
+        for st in &prev.steps {
+            for op in &st.ops {
+                if op.kind != "face_mill" {
+                    continue;
+                }
+                if op.fields.contains_key("boundary") || op.fields.contains_key("contour") {
+                    let Some((bx0, bx1, by0, by1)) =
+                        crate::workholding_stages::face_mill_boundary_bounds(prog, op, "climb")
+                    else {
+                        continue;
+                    };
+                    let covers_full = bx0 <= eff_face_xy[0] + 0.5
+                        && bx1 >= eff_face_xy[1] - 0.5
+                        && by0 <= eff_face_xy[2] + 0.5
+                        && by1 >= eff_face_xy[3] - 0.5;
+                    if !covers_full {
+                        continue;
+                    }
+                }
+                let op_fz = q_val(op.fields.get("from_z"), &[Dimension::Length]).unwrap_or(0.0);
+                let op_tz = q_val(op.fields.get("to_z"), &[Dimension::Length]).unwrap_or(0.0);
+                if let Some(EvalVal::List(stage_items)) = op.fields.get("stage_z") {
+                    for it in stage_items {
+                        if let EvalVal::Call { kwargs, .. } = it {
+                            if kwargs.get("skip").and_then(EvalVal::as_bool).unwrap_or(false) {
+                                if let Some(az) = q_val(kwargs.get("already_at_z"), &[Dimension::Length]) {
+                                    fm_min_to_z = Some(fm_min_to_z.map_or(az, |m| m.min(az)));
+                                    has_full_face_mill = true;
+                                }
+                            } else {
+                                let sfz = q_val(kwargs.get("from_z"), &[Dimension::Length]).unwrap_or(op_fz);
+                                let stz = q_val(kwargs.get("to_z"), &[Dimension::Length]).unwrap_or(op_tz);
+                                if sfz >= stz - 1e-6 {
+                                    fm_max_from_z = Some(fm_max_from_z.map_or(sfz, |m| m.max(sfz)));
+                                    fm_min_to_z = Some(fm_min_to_z.map_or(stz, |m| m.min(stz)));
+                                    has_full_face_mill = true;
+                                }
+                            }
+                        }
+                    }
+                } else if op_fz >= op_tz - 1e-6 {
+                    fm_max_from_z = Some(fm_max_from_z.map_or(op_fz, |m| m.max(op_fz)));
+                    fm_min_to_z = Some(fm_min_to_z.map_or(op_tz, |m| m.min(op_tz)));
+                    has_full_face_mill = true;
+                }
+            }
+        }
+        if has_full_face_mill {
+            if let Some(tz) = fm_min_to_z {
+                let initial_top_z = fm_max_from_z.unwrap_or(0.0).max(0.0);
+                let removed = (initial_top_z - tz).max(0.0);
+                let up_axis = ax[2];
+                if sgn[2] > 0 {
+                    let base = if max_face_milled[up_axis] { cur_max[up_axis] } else { raw_max[up_axis] };
+                    cur_max[up_axis] = (base - removed).min(cur_max[up_axis]).max(cur_min[up_axis]);
+                    max_machined[up_axis] = true;
+                    max_face_milled[up_axis] = true;
+                } else {
+                    let base = if min_face_milled[up_axis] { cur_min[up_axis] } else { raw_min[up_axis] };
+                    cur_min[up_axis] = (base + removed).max(cur_min[up_axis]).min(cur_max[up_axis]);
+                    min_machined[up_axis] = true;
+                    min_face_milled[up_axis] = true;
+                }
+            }
+        }
+
+        // 4. Project `prev`'s outer `profile_outside` walls into canonical planes
+        if let Some(sides) = best_profile_sides {
+            if let Some((_, lx)) = sides[0] {
+                if lx >= raw_xy[0] - 0.5 && lx < raw_xy[1] {
+                    let a = ax[0];
+                    if sgn[0] > 0 {
+                        cur_min[a] = cur_min[a].max(lx).min(cur_max[a]);
+                        min_machined[a] = true;
+                    } else {
+                        cur_max[a] = cur_max[a].min(-lx).max(cur_min[a]);
+                        max_machined[a] = true;
+                    }
+                }
+            }
+            if let Some((_, rx)) = sides[1] {
+                if rx <= raw_xy[1] + 0.5 && rx > raw_xy[0] {
+                    let a = ax[0];
+                    if sgn[0] > 0 {
+                        cur_max[a] = cur_max[a].min(rx).max(cur_min[a]);
+                        max_machined[a] = true;
+                    } else {
+                        cur_min[a] = cur_min[a].max(-rx).min(cur_max[a]);
+                        min_machined[a] = true;
+                    }
+                }
+            }
+            if let Some((_, fy)) = sides[2] {
+                if fy >= raw_xy[2] - 0.5 && fy < raw_xy[3] {
+                    let a = ax[1];
+                    if sgn[1] > 0 {
+                        cur_min[a] = cur_min[a].max(fy).min(cur_max[a]);
+                        min_machined[a] = true;
+                    } else {
+                        cur_max[a] = cur_max[a].min(-fy).max(cur_min[a]);
+                        max_machined[a] = true;
+                    }
+                }
+            }
+            if let Some((_, ry)) = sides[3] {
+                if ry <= raw_xy[3] + 0.5 && ry > raw_xy[2] {
+                    let a = ax[1];
+                    if sgn[1] > 0 {
+                        cur_max[a] = cur_max[a].min(ry).max(cur_min[a]);
+                        max_machined[a] = true;
+                    } else {
+                        cur_min[a] = cur_min[a].max(-ry).min(cur_max[a]);
+                        min_machined[a] = true;
+                    }
+                }
+            }
+        }
+    }
+
+    let (cur_ax, cur_sgn) = rot_axes(setup_rot);
+    let up_axis = cur_ax[2];
+    let (prior_up_removed, prior_up_machined, prior_up_face_milled) = if cur_sgn[2] > 0 {
+        (
+            (raw_max[up_axis] - cur_max[up_axis]).max(0.0),
+            max_machined[up_axis],
+            max_face_milled[up_axis],
+        )
+    } else {
+        (
+            (cur_min[up_axis] - raw_min[up_axis]).max(0.0),
+            min_machined[up_axis],
+            min_face_milled[up_axis],
+        )
+    };
+
+    let mut cur_face_top: Option<f64> =
+        q_val(exp_setup.workholding.get("_ms_max_initial_stock_z"), &[Dimension::Length])
+            .filter(|&z| z > 0.0);
+    let mut cur_op_z_top: Option<f64> = None;
+    for st in &exp_setup.steps {
+        for op in &st.ops {
+            if op.kind == "face_mill" {
+                if let Some(fz) = q_val(op.fields.get("from_z"), &[Dimension::Length]) {
+                    cur_face_top = Some(cur_face_top.map_or(fz, |p| p.max(fz)));
+                }
+                if let Some(EvalVal::List(items)) = op.fields.get("stage_z") {
+                    for it in items {
+                        if let EvalVal::Call { kwargs, .. } = it {
+                            if !kwargs.get("skip").and_then(EvalVal::as_bool).unwrap_or(false) {
+                                if let Some(fz) = q_val(kwargs.get("from_z"), &[Dimension::Length]) {
+                                    cur_face_top = Some(cur_face_top.map_or(fz, |p| p.max(fz)));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(zt) = q_val(op.fields.get("z_top"), &[Dimension::Length]) {
+                cur_op_z_top = Some(cur_op_z_top.map_or(zt, |p| p.max(zt)));
+            }
+        }
+    }
+
+    let z_zero_str = exp_setup
+        .datum
+        .get("z_zero")
+        .or_else(|| exp_setup.datum.get("z0"))
+        .and_then(EvalVal::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let is_stock_top_z0 = matches!(
+        z_zero_str.as_str(),
+        "stock_top" | "top_of_stock" | "raw_top" | "raw_stock_top"
+    );
+
+    if prior_up_face_milled {
+        if is_stock_top_z0
+            && cur_face_top
+                .or(cur_op_z_top)
+                .is_some_and(|zt| zt <= -prior_up_removed + 0.05)
+        {
+            0.0
+        } else {
+            setup_z_top + prior_up_removed
+        }
+    } else if prior_up_machined && !is_stock_top_z0 {
+        setup_z_top.max(prior_up_removed)
+    } else {
+        setup_z_top
     }
 }
 

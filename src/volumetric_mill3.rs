@@ -329,6 +329,53 @@ impl VolumetricBlock3D {
         }
     }
 
+    /// Initialize a 3D volumetric billet from a 2D polygon contour in canonical Op 1 XY
+    /// extruded along `[-raw_h/2, +raw_h/2]`. Voxels outside the polygon start empty with
+    /// `TAG_STOCK` so raw billet side walls render as unmachined stock.
+    pub fn new_polygon(poly: &[(f64, f64)], raw_h: f64, res: SimResolution) -> Option<Self> {
+        if poly.len() < 3 {
+            return None;
+        }
+        let mut x0 = f64::INFINITY;
+        let mut x1 = f64::NEG_INFINITY;
+        let mut y0 = f64::INFINITY;
+        let mut y1 = f64::NEG_INFINITY;
+        for &(px, py) in poly {
+            x0 = x0.min(px);
+            x1 = x1.max(px);
+            y0 = y0.min(py);
+            y1 = y1.max(py);
+        }
+        let raw_w = x1 - x0;
+        let raw_y = y1 - y0;
+        if !raw_w.is_finite() || !raw_y.is_finite() || raw_w <= 1e-6 || raw_y <= 1e-6 {
+            return None;
+        }
+        let mut vb = Self::new(raw_w, raw_y, raw_h, res);
+        let nx = vb.dims[0];
+        let ny = vb.dims[1];
+        let nz = vb.dims[2];
+        let dv_x = vb.cell_size[0];
+        let dv_y = vb.cell_size[1];
+        for iy in 0..ny {
+            let py = y0 + (iy as f64 + 0.5) * dv_y;
+            for ix in 0..nx {
+                let px = x0 + (ix as f64 + 0.5) * dv_x;
+                if !point_in_poly_tuples(px, py, poly) {
+                    for iz in 0..nz {
+                        vb.clear_voxel(ix, iy, iz, TAG_STOCK);
+                    }
+                }
+            }
+        }
+        Some(vb)
+    }
+
+    /// Count of remaining solid voxels in this volumetric block.
+    pub fn solid_voxel_count(&self) -> usize {
+        self.occ.iter().map(|b| b.count_ones() as usize).sum()
+    }
+
     /// Carve a completed setup's internal stock-center `Move` stream into this 3D IPW block
     /// so downstream 90° side-rotated setups can skip pure-air roughing rings & Z-levels.
     pub(crate) fn carve_setup_moves(
@@ -439,6 +486,7 @@ impl VolumetricBlock3D {
                 _ => {}
             }
         }
+        self.prune_disconnected_scrap(frame, &[]);
     }
 
     #[inline]
@@ -703,6 +751,250 @@ impl VolumetricBlock3D {
         }
     }
 
+    /// Remove exterior billet scrap outside an `outer_profile` contour (inflated by `wall_alw`)
+    /// across setup-local Z interval `[z_bottom, z_top]`. Returns the number of voxels cleared.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn clip_outer_profile(
+        &mut self,
+        frame: &SetupFrame3D,
+        contour: &crate::simulate::CadContour2D,
+        wall_alw: f64,
+        z_bottom: f64,
+        z_top: f64,
+        cut_tag: u8,
+    ) -> usize {
+        let z_lo = z_bottom.min(z_top);
+        let z_hi = z_bottom.max(z_top);
+        let Some((iw0, iw1)) = self.local_range_to_canon_indices(frame, 2, z_lo, z_hi) else {
+            return 0;
+        };
+        let ax_u = frame.canon_axis[0];
+        let ax_v = frame.canon_axis[1];
+        let ax_w = frame.canon_axis[2];
+        let nu = self.dims[ax_u];
+        let nv = self.dims[ax_v];
+
+        // Pre-filter Z slice indices whose voxel centers fall inside [z_lo, z_hi]
+        let mut z_slices: Vec<usize> = Vec::with_capacity(iw1 - iw0 + 1);
+        for iw in iw0..=iw1 {
+            let sz = self.canon_idx_to_local_center(frame, 2, iw);
+            if sz >= z_lo - 1e-6 && sz <= z_hi + 1e-6 {
+                z_slices.push(iw);
+            }
+        }
+        if z_slices.is_empty() {
+            return 0;
+        }
+
+        let alw = wall_alw.max(0.0);
+        let mut cleared = 0usize;
+        let mut c = [0usize; 3];
+        for iu in 0..nu {
+            let sx = self.canon_idx_to_local_center(frame, 0, iu);
+            c[ax_u] = iu;
+            for iv in 0..nv {
+                let sy = self.canon_idx_to_local_center(frame, 1, iv);
+                if point_in_cad_contour_inflated(sx, sy, contour, alw) {
+                    continue;
+                }
+                c[ax_v] = iv;
+                for &iw in &z_slices {
+                    c[ax_w] = iw;
+                    if self.get_occ(c[0], c[1], c[2]) {
+                        self.clear_voxel(c[0], c[1], c[2], cut_tag);
+                        cleared += 1;
+                    }
+                }
+            }
+        }
+        cleared
+    }
+
+    /// Prune disconnected floating scrap islands using 3D 6-connected-component flood-fill.
+    /// Keeps every component containing a solid anchor point (when any anchor lies in solid metal),
+    /// otherwise keeps the single largest connected component (the main part body).
+    /// Fast path: exits in a single pass when the entire solid is already 1 connected component.
+    pub(crate) fn prune_disconnected_scrap(
+        &mut self,
+        frame: &SetupFrame3D,
+        anchor_local_pts: &[[f64; 3]],
+    ) -> usize {
+        let nx = self.dims[0];
+        let ny = self.dims[1];
+        let nz = self.dims[2];
+        let nxy = nx * ny;
+        let total = nxy * nz;
+        if total == 0 {
+            return 0;
+        }
+        let total_solid = self.solid_voxel_count();
+        if total_solid <= 1 {
+            return 0;
+        }
+
+        let mut visited = vec![0u8; self.occ.len()];
+        let mut queue: Vec<u32> = Vec::with_capacity(total_solid.min(65536));
+
+        // Find the first solid voxel via fast byte scan
+        let first_solid = self.occ.iter().enumerate().find_map(|(bi, &b)| {
+            if b != 0 {
+                let idx = (bi << 3) + (b.trailing_zeros() as usize);
+                if idx < total {
+                    Some(idx as u32)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        });
+        let Some(start0) = first_solid else {
+            return 0;
+        };
+
+        let bfs = |start: u32,
+                   occ: &[u8],
+                   visited: &mut [u8],
+                   buf: &mut Vec<u32>| {
+            buf.clear();
+            let s = start as usize;
+            visited[s >> 3] |= 1u8 << (s & 7);
+            buf.push(start);
+            let mut head = 0usize;
+            while head < buf.len() {
+                let cur = buf[head] as usize;
+                head += 1;
+                let iz = cur / nxy;
+                let rem = cur - iz * nxy;
+                let iy = rem / nx;
+                let ix = rem - iy * nx;
+
+                let mut try_push = |nb: usize| {
+                    let bi = nb >> 3;
+                    let bm = 1u8 << (nb & 7);
+                    if (occ[bi] & bm) != 0 && (visited[bi] & bm) == 0 {
+                        visited[bi] |= bm;
+                        buf.push(nb as u32);
+                    }
+                };
+                if ix > 0 {
+                    try_push(cur - 1);
+                }
+                if ix + 1 < nx {
+                    try_push(cur + 1);
+                }
+                if iy > 0 {
+                    try_push(cur - nx);
+                }
+                if iy + 1 < ny {
+                    try_push(cur + nx);
+                }
+                if iz > 0 {
+                    try_push(cur - nxy);
+                }
+                if iz + 1 < nz {
+                    try_push(cur + nxy);
+                }
+            }
+        };
+
+        bfs(start0, &self.occ, &mut visited, &mut queue);
+        if queue.len() == total_solid {
+            // Fast path: already a single connected component — zero floating scrap!
+            return 0;
+        }
+
+        // Multiple components exist: collect all of them
+        let mut components: Vec<Vec<u32>> = Vec::with_capacity(4);
+        components.push(std::mem::take(&mut queue));
+        let mut found_solid = components[0].len();
+
+        for bi in 0..self.occ.len() {
+            if found_solid >= total_solid {
+                break;
+            }
+            let mut rem_bits = self.occ[bi] & !visited[bi];
+            while rem_bits != 0 {
+                let bit = rem_bits.trailing_zeros() as usize;
+                let idx = (bi << 3) + bit;
+                if idx >= total {
+                    break;
+                }
+                let mut comp = Vec::new();
+                bfs(idx as u32, &self.occ, &mut visited, &mut comp);
+                found_solid += comp.len();
+                components.push(comp);
+                rem_bits = self.occ[bi] & !visited[bi];
+            }
+        }
+
+        if components.len() <= 1 {
+            return 0;
+        }
+
+        // Map anchor points (e.g. outer_profile interior points) to solid voxel indices
+        let anchor_flats: Vec<u32> = anchor_local_pts
+            .iter()
+            .filter_map(|&pt| self.local_point_to_flat_idx(frame, pt))
+            .filter(|&flat| ((self.occ[flat >> 3] >> (flat & 7)) & 1) != 0)
+            .map(|f| f as u32)
+            .collect();
+
+        let mut keep = vec![false; components.len()];
+        let mut any_anchor_hit = false;
+        if !anchor_flats.is_empty() {
+            for (ci, comp) in components.iter().enumerate() {
+                if comp.iter().any(|f| anchor_flats.contains(f)) {
+                    keep[ci] = true;
+                    any_anchor_hit = true;
+                }
+            }
+        }
+        if !any_anchor_hit {
+            if let Some((best_i, _)) = components
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, c)| c.len())
+            {
+                keep[best_i] = true;
+            }
+        }
+
+        let mut pruned = 0usize;
+        for (ci, comp) in components.iter().enumerate() {
+            if keep[ci] {
+                continue;
+            }
+            for &flat_u32 in comp {
+                let flat = flat_u32 as usize;
+                let iz = flat / nxy;
+                let rem = flat - iz * nxy;
+                let iy = rem / nx;
+                let ix = rem - iy * nx;
+                self.clear_voxel(ix, iy, iz, TAG_MACHINED);
+                pruned += 1;
+            }
+        }
+        pruned
+    }
+
+    fn local_point_to_flat_idx(&self, frame: &SetupFrame3D, local: [f64; 3]) -> Option<usize> {
+        let p = frame.local_to_canon(local);
+        let mut idx = [0usize; 3];
+        for a in 0..3 {
+            let half = self.raw_dims[a] * 0.5;
+            if p[a] < -half || p[a] > half {
+                return None;
+            }
+            let i = ((p[a] + half) / self.cell_size[a]).floor() as isize;
+            if i < 0 || i >= self.dims[a] as isize {
+                return None;
+            }
+            idx[a] = i as usize;
+        }
+        Some(self.flat_idx(idx[0], idx[1], idx[2]))
+    }
+
     /// Project the current 3D occupancy grid onto a setup's 2.5D `(heights, bottom_z)` heightfield
     /// so existing 3-axis collision checks (`CNC-SIM01`, `CNC-SIM03`) see the exact cumulative material envelope.
     pub fn project_to_heightfield(
@@ -849,7 +1141,7 @@ impl VolumetricBlock3D {
                             nb[ax_d] = nb_d as usize;
                             if !self.get_occ(nb[0], nb[1], nb[2]) {
                                 let t = self.get_void_tag(nb[0], nb[1], nb[2]);
-                                mask[row + iu] = (if t == 0 { TAG_MACHINED } else { t }) + 1;
+                                mask[row + iu] = t + 1;
                                 any_exposed = true;
                             } else {
                                 mask[row + iu] = 0;
@@ -1060,6 +1352,125 @@ impl VolumetricBlock3D {
         }
 
         (edge_bytes, edge_count)
+    }
+}
+
+fn point_in_poly_tuples(x: f64, y: f64, pts: &[(f64, f64)]) -> bool {
+    if pts.len() < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let n = pts.len();
+    let mut j = n - 1;
+    for i in 0..n {
+        let (xi, yi) = pts[i];
+        let (xj, yj) = pts[j];
+        let denom = yj - yi;
+        if ((yi > y) != (yj > y)) && denom.abs() > 1e-12 {
+            let x_int = (xj - xi) * (y - yi) / denom + xi;
+            if x < x_int {
+                inside = !inside;
+            }
+        }
+        j = i;
+    }
+    inside
+}
+
+fn point_in_poly_arrays(x: f64, y: f64, pts: &[[f64; 2]]) -> bool {
+    if pts.len() < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let n = pts.len();
+    let mut j = n - 1;
+    for i in 0..n {
+        let (xi, yi) = (pts[i][0], pts[i][1]);
+        let (xj, yj) = (pts[j][0], pts[j][1]);
+        let denom = yj - yi;
+        if ((yi > y) != (yj > y)) && denom.abs() > 1e-12 {
+            let x_int = (xj - xi) * (y - yi) / denom + xi;
+            if x < x_int {
+                inside = !inside;
+            }
+        }
+        j = i;
+    }
+    inside
+}
+
+fn dist_sq_point_to_seg(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+    let dx = bx - ax;
+    let dy = by - ay;
+    let len2 = dx * dx + dy * dy;
+    let t = if len2 > 1e-12 {
+        (((px - ax) * dx + (py - ay) * dy) / len2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let qx = ax + t * dx;
+    let qy = ay + t * dy;
+    let ex = px - qx;
+    let ey = py - qy;
+    ex * ex + ey * ey
+}
+
+fn point_in_cad_contour_inflated(
+    x: f64,
+    y: f64,
+    contour: &crate::simulate::CadContour2D,
+    wall_alw: f64,
+) -> bool {
+    match contour {
+        crate::simulate::CadContour2D::Rect {
+            cx,
+            cy,
+            w,
+            h,
+            corner_rad,
+        } => {
+            let hw = (w * 0.5 + wall_alw).max(0.0);
+            let hh = (h * 0.5 + wall_alw).max(0.0);
+            let dx = (x - cx).abs();
+            let dy = (y - cy).abs();
+            if dx > hw + 1e-6 || dy > hh + 1e-6 {
+                return false;
+            }
+            let cr = if *corner_rad > 1e-6 {
+                (*corner_rad + wall_alw).min(hw).min(hh)
+            } else {
+                0.0
+            };
+            if cr > 1e-6 && dx > hw - cr && dy > hh - cr {
+                let cx_c = dx - (hw - cr);
+                let cy_c = dy - (hh - cr);
+                return cx_c * cx_c + cy_c * cy_c <= (cr + 1e-6) * (cr + 1e-6);
+            }
+            true
+        }
+        crate::simulate::CadContour2D::Circle { cx, cy, dia } => {
+            let r = (dia * 0.5 + wall_alw).max(0.0) + 1e-6;
+            let dx = x - cx;
+            let dy = y - cy;
+            dx * dx + dy * dy <= r * r
+        }
+        crate::simulate::CadContour2D::Polygon { pts } => {
+            if point_in_poly_arrays(x, y, pts) {
+                return true;
+            }
+            if wall_alw > 1e-6 && pts.len() >= 2 {
+                let r2 = (wall_alw + 1e-6) * (wall_alw + 1e-6);
+                let n = pts.len();
+                for i in 0..n {
+                    let a = pts[i];
+                    let b = pts[(i + 1) % n];
+                    if dist_sq_point_to_seg(x, y, a[0], a[1], b[0], b[1]) <= r2 {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
     }
 }
 
