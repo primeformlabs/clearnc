@@ -26,6 +26,160 @@ export const WORKSPACE_DB_NAME = 'clearnc_studio_v1';
 export const WORKSPACE_DB_VERSION = 2;
 export const WORKSPACE_BACKUP_SCHEMA = 'clearnc-workspace-v1';
 export const STEP_PROVIDER_STORAGE_KEY = 'clearnc-step-provider-config';
+export const FILES_PANEL_WIDTH_STORAGE_KEY = 'clearnc_files_panel_width';
+export const FILES_PANEL_MIN_WIDTH = 200;
+export const FILES_PANEL_MAX_WIDTH = 520;
+export const FILES_PANEL_MAX_VIEWPORT_RATIO = 0.45;
+export const FILES_PANEL_DESKTOP_MIN_VIEWPORT = 861;
+export const FILES_PANEL_DEFAULT_WIDTH = 248;
+export const FILES_PANEL_DEFAULT_TEAM_WIDTH = 284;
+
+/**
+ * Return the default Files sidebar width (px) for the active workspace mode.
+ * @param {boolean} [teamMode=false]
+ * @returns {number}
+ */
+export function getDefaultFilesPanelWidth(teamMode = false) {
+  return teamMode ? FILES_PANEL_DEFAULT_TEAM_WIDTH : FILES_PANEL_DEFAULT_WIDTH;
+}
+
+/**
+ * Compute the effective maximum Files sidebar width (px) for a given viewport width,
+ * capping both at `FILES_PANEL_MAX_WIDTH` (520px) and `<= 45%` of viewport width.
+ * @param {number} viewportWidth
+ * @param {{ minWidth?: number, maxWidth?: number, maxViewportRatio?: number }} [options]
+ * @returns {number}
+ */
+export function getFilesPanelMaxWidth(viewportWidth, options = {}) {
+  const minWidth = Number.isFinite(Number(options.minWidth))
+    ? Number(options.minWidth)
+    : FILES_PANEL_MIN_WIDTH;
+  const maxWidth = Number.isFinite(Number(options.maxWidth))
+    ? Number(options.maxWidth)
+    : FILES_PANEL_MAX_WIDTH;
+  const ratio = Number.isFinite(Number(options.maxViewportRatio))
+    ? Number(options.maxViewportRatio)
+    : FILES_PANEL_MAX_VIEWPORT_RATIO;
+
+  const vw = Number(viewportWidth);
+  if (Number.isFinite(vw) && vw > 0) {
+    const viewportCap = Math.floor(vw * ratio);
+    return Math.max(minWidth, Math.min(maxWidth, viewportCap));
+  }
+  return Math.max(minWidth, maxWidth);
+}
+
+/**
+ * Clamp a candidate Files sidebar width (px) into `[minWidth, effectiveMax]`.
+ * Returns `null` when `rawWidth` is empty or non-numeric.
+ * @param {number|string|null|undefined} rawWidth
+ * @param {number} [viewportWidth]
+ * @param {{ minWidth?: number, maxWidth?: number, maxViewportRatio?: number }} [options]
+ * @returns {number|null}
+ */
+export function clampFilesPanelWidth(rawWidth, viewportWidth, options = {}) {
+  if (rawWidth === null || rawWidth === undefined || rawWidth === '') return null;
+  const numeric = Number(rawWidth);
+  if (!Number.isFinite(numeric)) return null;
+  const minWidth = Number.isFinite(Number(options.minWidth))
+    ? Number(options.minWidth)
+    : FILES_PANEL_MIN_WIDTH;
+  const effectiveMax = getFilesPanelMaxWidth(viewportWidth, options);
+  return Math.round(Math.max(minWidth, Math.min(effectiveMax, numeric)));
+}
+
+/**
+ * Determine whether horizontal resizing of the Files sidebar is active (desktop only).
+ * Mobile UI mode and narrow overlay drawers (`<= 860px`) remain untouched.
+ * @param {{ viewportWidth: number, uiMode?: string, sidebarOpen?: boolean }} [params]
+ * @returns {boolean}
+ */
+export function isFilesPanelResizable({ viewportWidth, uiMode = 'desktop', sidebarOpen = true } = {}) {
+  const vw = Number(viewportWidth);
+  return (
+    Boolean(sidebarOpen) &&
+    uiMode !== 'mobile' &&
+    Number.isFinite(vw) &&
+    vw >= FILES_PANEL_DESKTOP_MIN_VIEWPORT
+  );
+}
+
+function getDefaultStorage() {
+  try {
+    return typeof localStorage !== 'undefined' ? localStorage : null;
+  } catch (_e) {
+    return null;
+  }
+}
+
+/**
+ * Read persisted Files sidebar width from storage (clamped to absolute bounds).
+ * Returns `null` when unset or invalid so CSS defaults apply.
+ * @param {Storage|null} [storage]
+ * @returns {number|null}
+ */
+export function readSavedFilesPanelWidth(storage = getDefaultStorage()) {
+  if (!storage || typeof storage.getItem !== 'function') return null;
+  try {
+    const raw = storage.getItem(FILES_PANEL_WIDTH_STORAGE_KEY);
+    if (raw === null || raw === undefined || String(raw).trim() === '') return null;
+    const num = Number(raw);
+    if (!Number.isFinite(num) || num <= 0) return null;
+    return clampFilesPanelWidth(num, null);
+  } catch (_e) {
+    return null;
+  }
+}
+
+/**
+ * Persist a custom Files sidebar width to storage, or clear it when `null`/`undefined`.
+ * @param {number|null|undefined} width
+ * @param {Storage|null} [storage]
+ * @returns {number|null}
+ */
+export function saveFilesPanelWidth(width, storage = getDefaultStorage()) {
+  if (width === null || width === undefined) {
+    clearSavedFilesPanelWidth(storage);
+    return null;
+  }
+  const clamped = clampFilesPanelWidth(width, null);
+  if (clamped === null) return null;
+  if (storage && typeof storage.setItem === 'function') {
+    try {
+      storage.setItem(FILES_PANEL_WIDTH_STORAGE_KEY, String(clamped));
+    } catch (_e) { /* storage disabled or quota exceeded */ }
+  }
+  return clamped;
+}
+
+/**
+ * Remove any persisted Files sidebar width so the default CSS width is restored.
+ * @param {Storage|null} [storage]
+ */
+export function clearSavedFilesPanelWidth(storage = getDefaultStorage()) {
+  if (!storage || typeof storage.removeItem !== 'function') return;
+  try {
+    storage.removeItem(FILES_PANEL_WIDTH_STORAGE_KEY);
+  } catch (_e) { /* storage disabled */ }
+}
+
+/**
+ * Resolve the effective desktop custom width (px) to apply to `.ws-sidebar`,
+ * or `null` when default / mobile responsive width should govern.
+ * @param {{ savedWidth: number|null|undefined, viewportWidth: number, uiMode?: string }} [params]
+ * @returns {number|null}
+ */
+export function resolveEffectiveFilesPanelWidth({
+  savedWidth = null,
+  viewportWidth,
+  uiMode = 'desktop',
+} = {}) {
+  if (!isFilesPanelResizable({ viewportWidth, uiMode, sidebarOpen: true })) {
+    return null;
+  }
+  if (savedWidth === null || savedWidth === undefined) return null;
+  return clampFilesPanelWidth(savedWidth, viewportWidth);
+}
 export const DESIGN2CNC_REPO_URL = 'https://github.com/primeformlabs/design2cnc';
 export const DESIGN2CNC_SITE_URL = 'https://design2order.in';
 export const DEFAULT_STEP_PROVIDER_MANIFEST_URL =

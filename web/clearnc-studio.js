@@ -24,6 +24,15 @@ import {
   ClearNCWorkspace,
   parseImportedCncFile,
   downloadTextFile,
+  FILES_PANEL_MIN_WIDTH,
+  getDefaultFilesPanelWidth,
+  getFilesPanelMaxWidth,
+  clampFilesPanelWidth,
+  isFilesPanelResizable,
+  readSavedFilesPanelWidth,
+  saveFilesPanelWidth,
+  clearSavedFilesPanelWidth,
+  resolveEffectiveFilesPanelWidth,
 } from './clearnc-workspace.js?v=0.24.11';
 import { openReviewSubmitModal } from './clearnc-review-submit.js?v=0.24.11';
 import {
@@ -315,6 +324,9 @@ export class ClearNCStudioElement extends HTMLElement {
     this._machineFocusIndex = -1;
 
     this._sidebarOpen = true;
+    this._filesPanelWidth = null;
+    this._filesPanelRelayoutRaf = null;
+    this._cleanupFilesPanelResizer = null;
     this._activeExampleId = null;
     this._exampleDirty = false;
     this._viewStates = new Map(); // tabKey -> { selectionStart, selectionEnd, scrollTop, scrollLeft }
@@ -429,11 +441,13 @@ export class ClearNCStudioElement extends HTMLElement {
     } else {
       this._sidebarOpen = window.innerWidth >= 1024 && this._mode !== 'view';
     }
+    this._filesPanelWidth = readSavedFilesPanelWidth();
     this._syncSidebarVisibility();
 
     this._applyModeAndTheme();
     this._applyLayout({ save: false });
     this._syncUiModeFromViewport({ isInitial: true });
+    this._applyFilesPanelWidth({ relayout: false });
     this._syncOptimizeToggle();
     this._syncProbeToggle();
     this._initEditor();
@@ -444,6 +458,7 @@ export class ClearNCStudioElement extends HTMLElement {
     }
     this._initHealthPanel();
     this._initSplitter();
+    this._initFilesPanelResizer();
     this._initDropzone();
     installClearNCDevApi(this);
     this._bootstrapFromServer();
@@ -453,6 +468,7 @@ export class ClearNCStudioElement extends HTMLElement {
       this._mobileResizeRaf = requestAnimationFrame(() => {
         this._mobileResizeRaf = null;
         this._syncUiModeFromViewport({ isInitial: false });
+        this._applyFilesPanelWidth({ relayout: false });
       });
     };
     window.addEventListener('resize', this._onWindowResize, { passive: true });
@@ -528,6 +544,14 @@ export class ClearNCStudioElement extends HTMLElement {
     if (this._mobileResizeRaf) {
       cancelAnimationFrame(this._mobileResizeRaf);
       this._mobileResizeRaf = null;
+    }
+    if (this._filesPanelRelayoutRaf) {
+      cancelAnimationFrame(this._filesPanelRelayoutRaf);
+      this._filesPanelRelayoutRaf = null;
+    }
+    if (this._cleanupFilesPanelResizer) {
+      this._cleanupFilesPanelResizer();
+      this._cleanupFilesPanelResizer = null;
     }
     if (this._vizChromeObserver) {
       this._vizChromeObserver.disconnect();
@@ -1588,6 +1612,8 @@ export class ClearNCStudioElement extends HTMLElement {
             </div>
           </aside>
 
+          <div class="ws-sidebar-resizer" data-el="ws-sidebar-resizer" role="separator" aria-orientation="vertical" aria-label="Resize Files sidebar" aria-valuemin="200" aria-valuemax="520" tabindex="0" title="Drag to resize Files panel (double-click to reset)"></div>
+
           <div class="workspace-panes" data-el="workspace-panes">
             <section class="pane-left">
               <div class="editor-tabs-bar" data-el="editor-tabs-bar" role="tablist" aria-label="Open ClearNC Programs"></div>
@@ -1961,6 +1987,7 @@ export class ClearNCStudioElement extends HTMLElement {
     this.toggleSidebarBtnEl = q('[data-action="toggle-sidebar"]');
     this.filesCountBadgeEl = q('[data-el="files-count-badge"]');
     this.wsSidebarEl = q('[data-el="ws-sidebar"]');
+    this.wsSidebarResizerEl = q('[data-el="ws-sidebar-resizer"]');
     this.wsMyCountEl = q('[data-el="ws-my-count"]');
     this.wsMyListEl = q('[data-el="ws-my-list"]');
     this.wsExSectionEl = q('[data-el="ws-examples-section"]');
@@ -3550,6 +3577,231 @@ export class ClearNCStudioElement extends HTMLElement {
       dragging = false;
       this.splitterEl.classList.remove('dragging');
     });
+  }
+
+  _scheduleFilesPanelRelayout() {
+    if (this._filesPanelRelayoutRaf) return;
+    this._filesPanelRelayoutRaf = requestAnimationFrame(() => {
+      this._filesPanelRelayoutRaf = null;
+      this.editor?._syncScroll?.();
+      this.visualizer?.resize?.();
+    });
+  }
+
+  _applyFilesPanelWidth({ relayout = false } = {}) {
+    if (!this.wsSidebarEl) return;
+    const viewportWidth = typeof window !== 'undefined' ? window.innerWidth : 1280;
+    const effective = resolveEffectiveFilesPanelWidth({
+      savedWidth: this._filesPanelWidth,
+      viewportWidth,
+      uiMode: this._uiMode,
+    });
+    const maxW = getFilesPanelMaxWidth(viewportWidth);
+    const defaultW = getDefaultFilesPanelWidth(this._teamMode);
+
+    if (effective !== null) {
+      this.wsSidebarEl.style.setProperty('--ws-sidebar-width', `${effective}px`);
+      this.wsSidebarEl.classList.add('has-custom-width');
+    } else {
+      this.wsSidebarEl.style.removeProperty('--ws-sidebar-width');
+      this.wsSidebarEl.classList.remove('has-custom-width');
+    }
+
+    if (this.wsSidebarResizerEl) {
+      this.wsSidebarResizerEl.setAttribute('aria-valuemin', String(FILES_PANEL_MIN_WIDTH));
+      this.wsSidebarResizerEl.setAttribute('aria-valuemax', String(maxW));
+      this.wsSidebarResizerEl.setAttribute('aria-valuenow', String(effective ?? defaultW));
+    }
+
+    if (relayout) {
+      this._scheduleFilesPanelRelayout();
+    }
+  }
+
+  _setFilesPanelWidth(rawWidth, { save = true, relayout = true } = {}) {
+    const viewportWidth = typeof window !== 'undefined' ? window.innerWidth : 1280;
+    const clamped = clampFilesPanelWidth(rawWidth, viewportWidth);
+    if (clamped === null) return null;
+    this._filesPanelWidth = clamped;
+    if (save) {
+      saveFilesPanelWidth(clamped);
+    }
+    this._applyFilesPanelWidth({ relayout });
+    return clamped;
+  }
+
+  _resetFilesPanelWidth() {
+    this._filesPanelWidth = null;
+    clearSavedFilesPanelWidth();
+    this._applyFilesPanelWidth({ relayout: true });
+  }
+
+  _initFilesPanelResizer() {
+    const handle = this.wsSidebarResizerEl;
+    const sidebar = this.wsSidebarEl;
+    if (!handle || !sidebar) return;
+
+    if (this._cleanupFilesPanelResizer) {
+      this._cleanupFilesPanelResizer();
+      this._cleanupFilesPanelResizer = null;
+    }
+
+    let dragging = false;
+    let dragMode = null; // 'pointer' | 'mouse'
+    let activePointerId = null;
+    let startX = 0;
+    let startWidth = 0;
+    let didMove = false;
+
+    const canResizeNow = () =>
+      isFilesPanelResizable({
+        viewportWidth: typeof window !== 'undefined' ? window.innerWidth : 1280,
+        uiMode: this._uiMode,
+        sidebarOpen: this._sidebarOpen,
+      });
+
+    const startDrag = (clientX, mode, pointerId) => {
+      if (!canResizeNow()) return false;
+      dragging = true;
+      dragMode = mode;
+      activePointerId = pointerId;
+      didMove = false;
+      startX = clientX;
+      const rectWidth = sidebar.getBoundingClientRect?.().width || 0;
+      startWidth =
+        rectWidth > 0
+          ? rectWidth
+          : (this._filesPanelWidth ?? getDefaultFilesPanelWidth(this._teamMode));
+      handle.classList.add('dragging');
+      this.rootEl?.classList.add('is-resizing-sidebar');
+      return true;
+    };
+
+    const updateDrag = (clientX) => {
+      if (!dragging) return;
+      if (!canResizeNow()) {
+        finishDrag({ commit: false });
+        return;
+      }
+      const delta = clientX - startX;
+      if (Math.abs(delta) >= 1) didMove = true;
+      const clamped = clampFilesPanelWidth(startWidth + delta, window.innerWidth);
+      if (clamped !== null) {
+        this._setFilesPanelWidth(clamped, { save: false, relayout: true });
+      }
+    };
+
+    const finishDrag = ({ commit = true } = {}) => {
+      if (!dragging) return;
+      if (dragMode === 'pointer' && activePointerId !== null) {
+        try {
+          handle.releasePointerCapture?.(activePointerId);
+        } catch (_e) { /* ignore */ }
+      }
+      const shouldCommit = commit && didMove && this._filesPanelWidth !== null;
+      dragging = false;
+      dragMode = null;
+      activePointerId = null;
+      didMove = false;
+      handle.classList.remove('dragging');
+      this.rootEl?.classList.remove('is-resizing-sidebar');
+      if (shouldCommit) {
+        saveFilesPanelWidth(this._filesPanelWidth);
+      }
+      this._scheduleFilesPanelRelayout();
+    };
+
+    const onPointerDown = (e) => {
+      if (e.button !== undefined && e.button !== 0) return;
+      if (dragging || !canResizeNow()) return;
+      e.preventDefault();
+      if (startDrag(e.clientX, 'pointer', e.pointerId ?? null)) {
+        try {
+          if (e.pointerId !== undefined) handle.setPointerCapture?.(e.pointerId);
+        } catch (_e) { /* ignore */ }
+      }
+    };
+
+    const onPointerMove = (e) => {
+      if (!dragging || dragMode !== 'pointer') return;
+      if (activePointerId !== null && e.pointerId !== undefined && e.pointerId !== activePointerId) return;
+      updateDrag(e.clientX);
+    };
+
+    const onPointerUp = (e) => {
+      if (!dragging || dragMode !== 'pointer') return;
+      if (activePointerId !== null && e.pointerId !== undefined && e.pointerId !== activePointerId) return;
+      finishDrag({ commit: true });
+    };
+
+    const onPointerCancel = (e) => {
+      if (!dragging || dragMode !== 'pointer') return;
+      if (activePointerId !== null && e.pointerId !== undefined && e.pointerId !== activePointerId) return;
+      finishDrag({ commit: false });
+    };
+
+    const onMouseDown = (e) => {
+      if (e.button !== undefined && e.button !== 0) return;
+      if (dragging || !canResizeNow()) return;
+      e.preventDefault();
+      startDrag(e.clientX, 'mouse', null);
+    };
+
+    const onMouseMove = (e) => {
+      if (!dragging || dragMode !== 'mouse') return;
+      updateDrag(e.clientX);
+    };
+
+    const onMouseUp = () => {
+      if (!dragging || dragMode !== 'mouse') return;
+      finishDrag({ commit: true });
+    };
+
+    const onDblClick = (e) => {
+      if (!canResizeNow()) return;
+      e.preventDefault();
+      finishDrag({ commit: false });
+      this._resetFilesPanelWidth();
+    };
+
+    const onKeyDown = (e) => {
+      if (!canResizeNow()) return;
+      if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+        e.preventDefault();
+        const step = e.shiftKey ? 32 : 16;
+        const base =
+          this._filesPanelWidth ??
+          (sidebar.getBoundingClientRect?.().width || getDefaultFilesPanelWidth(this._teamMode));
+        const delta = e.key === 'ArrowRight' ? step : -step;
+        this._setFilesPanelWidth(base + delta, { save: true, relayout: true });
+      } else if (e.key === 'Home' || e.key === '0') {
+        e.preventDefault();
+        this._resetFilesPanelWidth();
+      }
+    };
+
+    handle.addEventListener('pointerdown', onPointerDown);
+    handle.addEventListener('mousedown', onMouseDown);
+    handle.addEventListener('dblclick', onDblClick);
+    handle.addEventListener('keydown', onKeyDown);
+    window.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', onPointerUp);
+    window.addEventListener('pointercancel', onPointerCancel);
+    window.addEventListener('mousemove', onMouseMove);
+    window.addEventListener('mouseup', onMouseUp);
+
+    this._cleanupFilesPanelResizer = () => {
+      finishDrag({ commit: false });
+      handle.removeEventListener('pointerdown', onPointerDown);
+      handle.removeEventListener('mousedown', onMouseDown);
+      handle.removeEventListener('dblclick', onDblClick);
+      handle.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('pointercancel', onPointerCancel);
+      window.removeEventListener('mousemove', onMouseMove);
+      window.removeEventListener('mouseup', onMouseUp);
+    };
   }
 
   async _bootstrapFromServer() {
@@ -6405,11 +6657,11 @@ export class ClearNCStudioElement extends HTMLElement {
   _syncSidebarVisibility() {
     if (!this.wsSidebarEl || !this.toggleSidebarBtnEl) return;
     this.wsSidebarEl.classList.toggle('is-collapsed', !this._sidebarOpen);
+    this.wsSidebarResizerEl?.classList.toggle('is-hidden', !this._sidebarOpen);
     this.toggleSidebarBtnEl.classList.toggle('is-active', this._sidebarOpen);
     this.toggleSidebarBtnEl.setAttribute('aria-pressed', this._sidebarOpen ? 'true' : 'false');
-    if (this._activeTab === 'visualize' && this.visualizer) {
-      requestAnimationFrame(() => this.visualizer.resize());
-    }
+    this._applyFilesPanelWidth({ relayout: false });
+    this._scheduleFilesPanelRelayout();
   }
 
   _setNewMenuOpen(open) {
@@ -7527,6 +7779,7 @@ export class ClearNCStudioElement extends HTMLElement {
       this.wsPrivacyPillEl.title = 'Local browser storage active. Sign in to sync to ClearNC Cloud.';
     }
     this._syncMobileChrome();
+    this._applyFilesPanelWidth({ relayout: false });
   }
 
   _renderCloudGuestBanner() {
@@ -7563,6 +7816,7 @@ export class ClearNCStudioElement extends HTMLElement {
       'aria-label',
       `${config.orgName || 'Team'} Workspace Files`
     );
+    this._applyFilesPanelWidth({ relayout: false });
     if (this.wsExSectionEl) {
       this.wsExSectionEl.classList.toggle('is-team-collapsed', this._teamCollapsed.examples);
       const exToggle = this.shadowRoot.querySelector('[data-action="ws-ex-toggle"]');
@@ -11934,6 +12188,8 @@ export class ClearNCStudioElement extends HTMLElement {
     if (this.visualizer) {
       this.visualizer.setMobileMode?.(isMobile);
     }
+
+    this._applyFilesPanelWidth({ relayout: false });
 
     if (isMobile) {
       if (modeChanged || isInitial) {
