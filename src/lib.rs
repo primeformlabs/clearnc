@@ -17,6 +17,8 @@ pub mod cycle_opt;
 pub mod datum_frame;
 pub mod diagnostics;
 pub mod engrave_tslot;
+pub mod exact_geom2d;
+pub mod exact_zstack;
 pub mod expander;
 pub mod gcode_verify;
 pub mod geom2d;
