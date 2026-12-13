@@ -23,9 +23,11 @@ import {
   resolveHoverInfo,
 } from './clearnc-context.js?v=0.24.11';
 import {
+  AUTO_STRIPPABLE_CUTTING_KEYS,
   buildAutoDefaultsEditorIndex,
   formatAutoAppliedGhost,
   formatAutoDefaultDelta,
+  isDiffCleanable,
   removeParamFromOpLine,
   resolveOperationRecipe,
   renderResolvedRecipeHtml,
@@ -3179,7 +3181,18 @@ export class ClearNCEditor {
     const { op, diff } = adMatch;
     const verdictCls = `is-${diff.verdict || 'custom'}`;
     const deltaText = formatAutoDefaultDelta(diff);
-    const canOmit = this.mode === 'edit' && diff.source_origin === 'op';
+    const isInlineOp =
+      diff.inline_removable !== false &&
+      (diff.inline_removable === true || diff.source_origin === 'op');
+    const isSpanCleanable =
+      typeof adMatch.cleanable === 'boolean' ? adMatch.cleanable : isDiffCleanable(diff);
+    const canOmit =
+      this.mode === 'edit' &&
+      isInlineOp &&
+      diff.key !== 'comp_mode' &&
+      (diff.verdict === 'same'
+        ? isSpanCleanable
+        : AUTO_STRIPPABLE_CUTTING_KEYS.has(diff.key));
     const originLabel =
       diff.source_origin === 'step_default'
         ? 'Inherited from step defaults'
@@ -4140,7 +4153,7 @@ export class ClearNCEditor {
   _dimRedundantSpansInLine(lineEl, spans) {
     if (!lineEl || !Array.isArray(spans) || spans.length === 0) return;
     const ranges = spans
-      .filter((s) => s.diff?.verdict === 'same' && s.diff?.source_origin === 'op')
+      .filter((s) => (typeof s.cleanable === 'boolean' ? s.cleanable : isDiffCleanable(s.diff)))
       .map((s) => ({ start: s.startCol, end: s.endCol }))
       .sort((a, b) => a.start - b.start);
     if (ranges.length === 0) return;
@@ -4190,7 +4203,9 @@ export class ClearNCEditor {
     // 1. Optional subtle dimming on redundant `same` op params (ONLY when toggled ON)
     if (this.showRedundantDefaults && this._autoDefaultsIndex.diffSpansByLine.size > 0) {
       for (const [lineNum, spans] of this._autoDefaultsIndex.diffSpansByLine.entries()) {
-        const hasSame = spans.some((s) => s.diff?.verdict === 'same' && s.diff?.source_origin === 'op');
+        const hasSame = spans.some((s) =>
+          typeof s.cleanable === 'boolean' ? s.cleanable : isDiffCleanable(s.diff)
+        );
         if (!hasSame) continue;
         const lineEl = this.highlightEl.querySelector(`.cnc-line[data-line="${lineNum}"]`);
         if (lineEl) this._dimRedundantSpansInLine(lineEl, spans);

@@ -715,6 +715,8 @@ export const STUDIO_CSS = /* css */ `
   cursor: pointer;
   font-family: var(--font-mono);
   font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
   transition: border-color 0.15s, background 0.15s, color 0.15s;
 }
 .fold-all-btn:hover {
@@ -966,7 +968,10 @@ export const STUDIO_CSS = /* css */ `
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  flex-wrap: wrap;
+  row-gap: 4px;
+  column-gap: 10px;
+  flex-shrink: 0;
   padding: 6px 12px;
   background: var(--bg-app);
   border-top: 1px solid var(--border);
@@ -975,16 +980,38 @@ export const STUDIO_CSS = /* css */ `
   font-family: var(--font-mono);
   white-space: nowrap;
   overflow: hidden;
+  container-type: inline-size;
+  container-name: editor-statusbar;
 }
 .editor-statusbar-left, .editor-statusbar-right {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 10px;
   min-width: 0;
+  overflow: hidden;
+}
+.editor-statusbar-left {
+  flex: 1 1 auto;
+}
+.editor-statusbar-right {
+  flex: 0 1 auto;
+  margin-left: auto;
+}
+.sb-cursor,
+.sb-lines,
+.sb-tabmode {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+.sb-tabmode:empty {
+  display: none;
 }
 .sb-tip {
+  min-width: 0;
+  flex: 0 1 auto;
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .kbd {
   display: inline-block;
@@ -998,8 +1025,11 @@ export const STUDIO_CSS = /* css */ `
 }
 .sb-scope {
   color: var(--text-primary);
+  min-width: 0;
+  flex: 0 1 auto;
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
   max-width: 280px;
 }
 .ctx-help-btn {
@@ -1013,6 +1043,8 @@ export const STUDIO_CSS = /* css */ `
   cursor: pointer;
   font-family: var(--font-mono);
   font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
   transition: border-color 0.15s, background 0.15s;
 }
 .ctx-help-btn:hover {
@@ -1030,10 +1062,26 @@ export const STUDIO_CSS = /* css */ `
   cursor: pointer;
   font-family: var(--font-mono);
   font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .insert-op-btn:hover {
   border-color: var(--amber);
   background: var(--amber-bg);
+}
+@container editor-statusbar (max-width: 780px) {
+  .sb-tip {
+    display: none;
+  }
+}
+@container editor-statusbar (max-width: 520px) {
+  .editor-statusbar-left,
+  .editor-statusbar-right {
+    gap: 8px;
+  }
+  .sb-scope {
+    max-width: 140px;
+  }
 }
 
 /* ===== FLOATING AUTOCOMPLETE POPUP ===== */
@@ -6735,6 +6783,33 @@ select.btn-ide option {
   font-family: var(--font-mono);
   font-size: 11px;
   color: var(--text-secondary);
+}
+.ad-panel.is-all-auto {
+  border-color: color-mix(in srgb, var(--green) 26%, var(--border));
+}
+.ad-all-auto-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--green) 32%, transparent);
+  background: color-mix(in srgb, var(--green-bg) 72%, transparent);
+  color: color-mix(in srgb, var(--green) 86%, var(--text-primary));
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 500;
+}
+.ad-strat-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.ad-auto-summary-table .ad-cell-params {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-secondary);
+  white-space: normal;
+  line-height: 1.4;
 }
 .ad-panel-body {
   border-top: 1px solid var(--border);

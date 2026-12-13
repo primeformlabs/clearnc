@@ -22,7 +22,9 @@ import {
   findOpBlockForLine,
   scanTopLevelBlockParams,
   removeParamFromOpLine,
+  isDiffCleanable,
   cleanRedundantParamsInSource,
+  shouldShowAutoDefaultsCard,
   formatAutoAppliedGhost,
   formatAutoDefaultDelta,
   buildAutoDefaultsEditorIndex,
@@ -340,7 +342,7 @@ function buildFourSlotMockAudit(source) {
 
   return {
     total_ops: ops.length,
-    redundant_count: 16, // 4 pockets * 3 same + 4 profiles * 1 same
+    redundant_count: 12, // 4 pockets * 2 cleanable (step_over, entry; comp_mode never stripped) + 4 profiles * 1 cleanable (lead_in)
     conservative_count: 4,
     aggressive_count: 4,
     custom_count: 4,
@@ -362,19 +364,21 @@ function buildFourSlotMockAudit(source) {
 
 let cleanedFourSlotSource = '';
 
-test('cleanRedundantParamsInSource strips ONLY same/op params on Rajesh 4-slot SUS304 snippet', () => {
+test('cleanRedundantParamsInSource strips ONLY cleanable same/op params and NEVER strips comp_mode on Rajesh 4-slot SUS304 snippet', () => {
   const audit = buildFourSlotMockAudit(FOUR_SLOT_SUS304_CNC);
   const res = cleanRedundantParamsInSource(FOUR_SLOT_SUS304_CNC, audit);
 
   assert.equal(res.opCount, 8);
-  assert.equal(res.removedCount, 16);
+  assert.equal(res.removedCount, 12);
   cleanedFourSlotSource = res.source;
 
-  // All redundant op-level params stripped
+  // All cleanable op-level params stripped
   assert.ok(!res.source.includes('step_over: 25%'));
   assert.ok(!res.source.includes('entry: helix('));
-  assert.ok(!res.source.includes('comp_mode: cam'));
   assert.ok(!res.source.includes('lead_in: arc('));
+
+  // comp_mode MUST NEVER be stripped (even when verdict === 'same')!
+  assert.equal((res.source.match(/comp_mode: cam/g) || []).length, 4);
 
   // Conservative, aggressive, custom overrides & step defaults preserved untouched!
   assert.equal((res.source.match(/step_down: 2\.0mm/g) || []).length, 4);
@@ -464,11 +468,11 @@ test('formatAutoDefaultDelta renders calm, clear verdicts', () => {
   );
 });
 
-test('buildAutoDefaultsEditorIndex locates exact column spans for hover & redundant dimming', () => {
+test('buildAutoDefaultsEditorIndex locates exact column spans and matches cleanable redundantCount 1:1', () => {
   const audit = buildFourSlotMockAudit(FOUR_SLOT_SUS304_CNC);
   const idx = buildAutoDefaultsEditorIndex(FOUR_SLOT_SUS304_CNC, audit);
 
-  assert.equal(idx.redundantCount, 16);
+  assert.equal(idx.redundantCount, 12); // excludes 4x comp_mode: cam
   const firstPocketLine = audit.ops[0].source_line;
   const lineText = FOUR_SLOT_SUS304_CNC.split('\n')[firstPocketLine - 1];
   const spans = idx.diffSpansByLine.get(firstPocketLine);
@@ -476,10 +480,16 @@ test('buildAutoDefaultsEditorIndex locates exact column spans for hover & redund
 
   const entrySpan = spans.find((s) => s.diff.key === 'entry');
   assert.ok(entrySpan);
+  assert.equal(entrySpan.cleanable, true);
   assert.equal(lineText.slice(entrySpan.startCol, entrySpan.endCol), 'entry: helix(dia: 4mm, ramp: 2deg)');
+
+  const compSpan = spans.find((s) => s.diff.key === 'comp_mode');
+  assert.ok(compSpan);
+  assert.equal(compSpan.cleanable, false);
 
   const sdSpan = spans.find((s) => s.diff.key === 'step_down');
   assert.ok(sdSpan);
+  assert.equal(sdSpan.cleanable, false);
   assert.equal(lineText.slice(sdSpan.startCol, sdSpan.endCol), 'step_down: 2.0mm');
 
   // Active-line ghost index contains profile_inside ops (which have auto_applied)
@@ -489,7 +499,7 @@ test('buildAutoDefaultsEditorIndex locates exact column spans for hover & redund
   assert.equal(idx.opByLine.has(firstPocketLine), false);
 });
 
-test('ClearNCHealthPanel renders Auto-Defaults accordion only when actionable and expands cleanly', () => {
+test('ClearNCHealthPanel keeps Auto-Defaults panel visible when all ops are on Auto, handles custom_count > 0, and expands cleanly', () => {
   const stubMount = {
     innerHTML: '',
     querySelector: () => null,
@@ -527,34 +537,252 @@ test('ClearNCHealthPanel renders Auto-Defaults accordion only when actionable an
 
   const panel = new ClearNCHealthPanel(stubMount);
 
-  // Clean zero-diff audit -> card is NOT rendered (zero clutter)
-  panel.setReport(minimalReport, {
-    total_ops: 1,
+  // Empty audit (no ops and all counts 0) -> card is NOT rendered
+  assert.equal(shouldShowAutoDefaultsCard(null), false);
+  const emptyAudit = {
+    total_ops: 0,
     redundant_count: 0,
     conservative_count: 0,
     aggressive_count: 0,
     custom_count: 0,
-    auto_applied_count: 4,
+    auto_applied_count: 0,
     ops: [],
     step_suggestions: [],
-  });
+  };
+  assert.equal(shouldShowAutoDefaultsCard(emptyAudit), false);
+  panel.setReport(minimalReport, emptyAudit);
   assert.ok(!stubMount.innerHTML.includes('ad-panel'));
 
+  // Only custom_count > 0 -> shouldShowAutoDefaultsCard MUST be true!
+  assert.equal(
+    shouldShowAutoDefaultsCard({
+      ...emptyAudit,
+      custom_count: 3,
+    }),
+    true
+  );
+
+  // All-Auto program (0 diffs, 3 ops) -> panel STAYS VISIBLE with calm green pill & expandable read-only review table!
+  const allAutoAudit = {
+    total_ops: 3,
+    redundant_count: 0,
+    conservative_count: 0,
+    aggressive_count: 0,
+    custom_count: 0,
+    auto_applied_count: 12,
+    step_suggestions: [],
+    ops: [
+      {
+        setup_index: 1,
+        step_index: 1,
+        op_index: 1,
+        op_kind: 'pocket',
+        source_line: 27,
+        tool_name: 'em_10',
+        explicit_diffs: [],
+        auto_applied: [
+          { key: 'speed', value: '1840 rpm' },
+          { key: 'feed', value: '430 mm/min' },
+          { key: 'step_over', value: '10%' },
+          { key: 'step_down', value: '12.34mm' },
+        ],
+        resolved_recipe: {
+          strategy: 'HEM Adaptive + RCT',
+          rct_active: true,
+          rct_factor: 1.6,
+          z_levels: 3,
+          params: [
+            { key: 'speed', label: 'Speed', value: '1840 rpm', origin: 'auto' },
+            { key: 'feed', label: 'Feed', value: '430 mm/min', effective_value: '688 mm/min', origin: 'auto' },
+            { key: 'step_over', label: 'Step-over', value: '10%', origin: 'auto' },
+            { key: 'step_down', label: 'Step-down', value: '12.34mm', origin: 'auto' },
+          ],
+        },
+      },
+      {
+        setup_index: 1,
+        step_index: 1,
+        op_index: 2,
+        op_kind: 'profile_inside',
+        source_line: 32,
+        tool_name: 'em_6',
+        explicit_diffs: [],
+        auto_applied: [
+          { key: 'speed', value: '3800 rpm' },
+          { key: 'feed', value: '445 mm/min' },
+        ],
+        resolved_recipe: {
+          strategy: 'Profile Finish',
+          rct_active: false,
+          z_levels: 1,
+          params: [
+            { key: 'speed', label: 'Speed', value: '3800 rpm', origin: 'auto' },
+            { key: 'feed', label: 'Feed', value: '445 mm/min', origin: 'auto' },
+          ],
+        },
+      },
+      {
+        setup_index: 1,
+        step_index: 1,
+        op_index: 3,
+        op_kind: 'drill',
+        source_line: 36,
+        tool_name: 'dr_5',
+        explicit_diffs: [],
+        auto_applied: [
+          { key: 'speed', value: '1600 rpm' },
+          { key: 'feed', value: '120 mm/min' },
+          { key: 'peck', value: '2.5mm' },
+        ],
+      },
+    ],
+  };
+
+  assert.equal(shouldShowAutoDefaultsCard(allAutoAudit), true);
+  panel.autoDefaultsExpanded = false;
+  panel.setReport(minimalReport, allAutoAudit);
+  assert.ok(stubMount.innerHTML.includes('ad-panel'));
+  assert.ok(stubMount.innerHTML.includes('is-all-auto'));
+  assert.ok(stubMount.innerHTML.includes('ad-all-auto-pill'));
+  assert.ok(stubMount.innerHTML.includes('All 3 ops using Auto ✓'));
+  assert.ok(!stubMount.innerHTML.includes('Clean Redundant'));
+  assert.ok(!stubMount.innerHTML.includes('Auto All…'));
+  assert.ok(!stubMount.innerHTML.includes('ad-auto-summary-table')); // collapsed by default!
+
+  // Expanding All-Auto panel renders compact read-only review table of Auto-applied params & strategies
+  panel.autoDefaultsExpanded = true;
+  panel.render();
+  assert.ok(stubMount.innerHTML.includes('ad-auto-summary-table'));
+  assert.ok(stubMount.innerHTML.includes('HEM Adaptive + RCT'));
+  assert.ok(stubMount.innerHTML.includes('3 Z-levels'));
+  assert.ok(stubMount.innerHTML.includes('1840 rpm'));
+  assert.ok(stubMount.innerHTML.includes('430 → 688 mm/min'));
+  assert.ok(stubMount.innerHTML.includes('10%'));
+  assert.ok(stubMount.innerHTML.includes('12.34mm'));
+  assert.ok(stubMount.innerHTML.includes('L27 · pocket'));
+  assert.ok(stubMount.innerHTML.includes('L36 · drill'));
+
   // Actionable audit -> collapsed summary + Clean Redundant button
+  panel.autoDefaultsExpanded = false;
   const audit = buildFourSlotMockAudit(FOUR_SLOT_SUS304_CNC);
   panel.setReport(minimalReport, audit);
   assert.ok(stubMount.innerHTML.includes('ad-panel'));
-  assert.ok(stubMount.innerHTML.includes('16 match Auto · 12 tuned overrides'));
+  assert.ok(stubMount.innerHTML.includes('12 match Auto · 12 tuned overrides'));
   assert.ok(stubMount.innerHTML.includes('Clean Redundant'));
   assert.ok(!stubMount.innerHTML.includes('ad-table')); // collapsed by default!
 
-  // Expanded -> compact table + per-row Use Auto + step_suggestions note
+  // Expanded -> compact table + per-row Use Auto + kept tag on comp_mode + step_suggestions note
   panel.autoDefaultsExpanded = true;
   panel.render();
   assert.ok(stubMount.innerHTML.includes('ad-table'));
   assert.ok(stubMount.innerHTML.includes('Use Auto'));
   assert.ok(stubMount.innerHTML.includes('step default'));
+  assert.ok(stubMount.innerHTML.includes('>kept<'));
   assert.ok(stubMount.innerHTML.includes('4 pocket ops repeat'));
+});
+
+/* ===== 5. Zero-Drift Clean Redundant Guard (isDiffCleanable + Shared-Line INTERSECTION) ===== */
+
+test('isDiffCleanable strictly honors backend cleanable boolean, blocks comp_mode, and enforces <= 0.5% legacy fallback', () => {
+  // Null / invalid / comp_mode -> ALWAYS false (even if backend somehow sent cleanable: true)
+  assert.equal(isDiffCleanable(null), false);
+  assert.equal(isDiffCleanable({ key: 'comp_mode', verdict: 'same', source_origin: 'op', cleanable: true }), false);
+  assert.equal(isDiffCleanable({ key: 'comp_mode', verdict: 'same', source_origin: 'op', delta_pct: 0 }), false);
+
+  // Explicit backend cleanable boolean is authoritative
+  assert.equal(isDiffCleanable({ key: 'feed', verdict: 'same', source_origin: 'op', delta_pct: 0, cleanable: true }), true);
+  assert.equal(isDiffCleanable({ key: 'feed', verdict: 'same', source_origin: 'op', delta_pct: 0, cleanable: false }), false);
+  assert.equal(isDiffCleanable({ key: 'strategy', verdict: 'same', source_origin: 'op', cleanable: true }), true);
+  assert.equal(isDiffCleanable({ key: 'strategy', verdict: 'same', source_origin: 'op', cleanable: false }), false);
+
+  // Legacy fallback (cleanable absent): requires same + op + |delta_pct| <= 0.5% (or null)
+  assert.equal(isDiffCleanable({ key: 'feed', verdict: 'same', source_origin: 'op', delta_pct: 0 }), true);
+  assert.equal(isDiffCleanable({ key: 'feed', verdict: 'same', source_origin: 'op', delta_pct: 0.49 }), true);
+  assert.equal(isDiffCleanable({ key: 'feed', verdict: 'same', source_origin: 'op', delta_pct: -0.5 }), true);
+  assert.equal(isDiffCleanable({ key: 'feed', verdict: 'same', source_origin: 'op', delta_pct: 0.51 }), false);
+  assert.equal(isDiffCleanable({ key: 'feed', verdict: 'same', source_origin: 'op', delta_pct: 4.2 }), false);
+  assert.equal(isDiffCleanable({ key: 'entry', verdict: 'same', source_origin: 'op', delta_pct: null }), true);
+  assert.equal(isDiffCleanable({ key: 'feed', verdict: 'same', source_origin: 'step_default', delta_pct: 0 }), false);
+  assert.equal(isDiffCleanable({ key: 'feed', verdict: 'conservative', source_origin: 'op', delta_pct: -0.2 }), false);
+
+  // formatAutoDefaultDelta avoids claiming "safe to omit" when cleanable === false or comp_mode
+  assert.equal(formatAutoDefaultDelta({ key: 'feed', verdict: 'same', cleanable: false }), 'Matches Auto');
+  assert.equal(formatAutoDefaultDelta({ key: 'comp_mode', verdict: 'same', delta_pct: null }), 'Matches Auto');
+});
+
+test('cleanRedundantParamsInSource & buildAutoDefaultsEditorIndex compute INTERSECTION (never union) across shared source_line', () => {
+  const sharedSrc = [
+    '  step "Multi-Contour" {',
+    '    pocket { tool: em_8, boundary: [slot_1, slot_2], step_over: 25%, feed: 500 mm/min, speed: 3450 rpm, comp_mode: cam }',
+    '    pocket { tool: em_8, boundary: [slot_3, slot_4], step_over: 25%, feed: 500 mm/min }',
+    '  }',
+  ].join('\n');
+
+  // Line 2 has 2 expanded ops:
+  //   op A: step_over (cleanable), feed (cleanable), speed (cleanable), comp_mode (blocked)
+  //   op B: step_over (cleanable), feed (NOT cleanable!), speed (cleanable)
+  //   => INTERSECTION on Line 2 = ['step_over', 'speed'] (feed MUST stay!)
+  // Line 3 has 2 expanded ops:
+  //   op C: step_over (cleanable), feed (cleanable)
+  //   op D: 0 cleanable diffs (empty!)
+  //   => INTERSECTION on Line 3 = [] (NOTHING stripped from Line 3!)
+  const audit = {
+    total_ops: 4,
+    redundant_count: 2,
+    ops: [
+      {
+        source_line: 2,
+        op_kind: 'pocket',
+        explicit_diffs: [
+          { key: 'step_over', verdict: 'same', source_origin: 'op', cleanable: true },
+          { key: 'feed', verdict: 'same', source_origin: 'op', cleanable: true },
+          { key: 'speed', verdict: 'same', source_origin: 'op', cleanable: true },
+          { key: 'comp_mode', verdict: 'same', source_origin: 'op', cleanable: true },
+        ],
+      },
+      {
+        source_line: 2,
+        op_kind: 'pocket',
+        explicit_diffs: [
+          { key: 'step_over', verdict: 'same', source_origin: 'op', cleanable: true },
+          { key: 'feed', verdict: 'same', source_origin: 'op', cleanable: false },
+          { key: 'speed', verdict: 'same', source_origin: 'op', cleanable: true },
+        ],
+      },
+      {
+        source_line: 3,
+        op_kind: 'pocket',
+        explicit_diffs: [
+          { key: 'step_over', verdict: 'same', source_origin: 'op', cleanable: true },
+          { key: 'feed', verdict: 'same', source_origin: 'op', cleanable: true },
+        ],
+      },
+      {
+        source_line: 3,
+        op_kind: 'pocket',
+        explicit_diffs: [],
+      },
+    ],
+  };
+
+  const idx = buildAutoDefaultsEditorIndex(sharedSrc, audit);
+  assert.equal(idx.redundantCount, 2, 'Editor Defaults · N count must match shared-line intersection 1:1');
+
+  const res = cleanRedundantParamsInSource(sharedSrc, audit);
+  assert.equal(res.opCount, 1);
+  assert.equal(res.removedCount, 2);
+
+  const outLines = res.source.split('\n');
+  // Line 2: step_over & speed removed, feed & comp_mode preserved!
+  assert.equal(
+    outLines[1],
+    '    pocket { tool: em_8, boundary: [slot_1, slot_2], feed: 500 mm/min, comp_mode: cam }'
+  );
+  // Line 3: completely untouched because second op on Line 3 had 0 cleanable diffs!
+  assert.equal(
+    outLines[2],
+    '    pocket { tool: em_8, boundary: [slot_3, slot_4], step_over: 25%, feed: 500 mm/min }'
+  );
 });
 
 test('findOpBlockForLine & scanTopLevelBlockParams handle CRLF sources', () => {
