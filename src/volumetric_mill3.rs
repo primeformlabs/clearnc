@@ -274,6 +274,51 @@ impl MillVolumetricMesh {
     }
 }
 
+/// Vise jaw clamping contact envelope in setup-local coordinates for mid-cut load-path auditing.
+#[derive(Debug, Clone, Copy)]
+pub struct ViseJawClampSpec {
+    pub front_jaw_y: f64,
+    pub rear_jaw_y: f64,
+    pub z_bot: f64,
+    pub z_top: f64,
+    pub had_front_contact: bool,
+    pub had_rear_contact: bool,
+}
+
+/// Summary of one 6-connected solid component in setup-local coordinates.
+#[derive(Debug, Clone)]
+pub struct VolumetricComponentSummary {
+    pub voxel_count: usize,
+    pub volume_cm3: f64,
+    pub local_min: [f64; 3],
+    pub local_max: [f64; 3],
+    pub spans_mm: [f64; 3],
+    pub centroid_local: [f64; 3],
+    pub front_jaw_voxels: usize,
+    pub rear_jaw_voxels: usize,
+    pub touches_front_jaw: bool,
+    pub touches_rear_jaw: bool,
+    pub is_kept: bool,
+}
+
+/// Result of 3D connected-component workholding integrity & loose-scrap analysis.
+#[derive(Debug, Clone, Default)]
+pub struct WorkholdingSplitAudit {
+    pub component_count: usize,
+    /// True when clamping load path remains intact (single connected solid spans both clamped jaws).
+    pub load_path_intact: bool,
+    /// True when the front (-Y) jaw lost all meaningful solid contact across every solid body.
+    pub front_jaw_lost_contact: bool,
+    /// True when the rear (+Y) jaw lost all meaningful solid contact across every solid body.
+    pub rear_jaw_lost_contact: bool,
+    /// True when the front jaw pushes one solid component while the rear jaw pushes a different component.
+    pub jaws_on_different_components: bool,
+    /// Disconnected (non-kept) components of meaningful size still touching a vise jaw.
+    pub severed_jaw_clamped_blocks: Vec<VolumetricComponentSummary>,
+    /// Disconnected (non-kept) free-floating solid slugs (`>= 5.0 cm³` and `>= 12mm` span) not touching a jaw.
+    pub chunky_loose_slugs: Vec<VolumetricComponentSummary>,
+}
+
 /// Bit-packed 3D volumetric block in canonical centered Op 1 coordinates:
 /// `px ∈ [-raw_w/2, +raw_w/2]`, `py ∈ [-raw_y/2, +raw_y/2]`, `pz ∈ [-raw_h/2, +raw_h/2]`.
 #[derive(Debug, Clone)]
@@ -819,18 +864,79 @@ impl VolumetricBlock3D {
         frame: &SetupFrame3D,
         anchor_local_pts: &[[f64; 3]],
     ) -> usize {
+        self.audit_and_prune_disconnected_scrap(frame, anchor_local_pts, None, true)
+            .0
+    }
+
+    /// Analyze 3D 6-connected solid components for vise clamping load-path integrity (`CNC-SIM07`)
+    /// and chunky parted-off loose scrap slugs (`CNC-SIM08`), then optionally prune non-kept
+    /// disconnected scrap islands.
+    pub(crate) fn audit_and_prune_disconnected_scrap(
+        &mut self,
+        frame: &SetupFrame3D,
+        anchor_local_pts: &[[f64; 3]],
+        jaw_spec: Option<&ViseJawClampSpec>,
+        prune: bool,
+    ) -> (usize, WorkholdingSplitAudit) {
+        let mut audit = WorkholdingSplitAudit {
+            load_path_intact: true,
+            ..Default::default()
+        };
         let nx = self.dims[0];
         let ny = self.dims[1];
         let nz = self.dims[2];
         let nxy = nx * ny;
         let total = nxy * nz;
         if total == 0 {
-            return 0;
+            return (0, audit);
         }
         let total_solid = self.solid_voxel_count();
         if total_solid <= 1 {
-            return 0;
+            if let Some(spec) = jaw_spec {
+                audit.front_jaw_lost_contact = spec.had_front_contact;
+                audit.rear_jaw_lost_contact = spec.had_rear_contact;
+                audit.load_path_intact = !spec.had_front_contact && !spec.had_rear_contact;
+            }
+            return (0, audit);
         }
+
+        // Precompute canonical index slabs for front/rear vise jaw contact zones (sign-invariant).
+        let ax_x = frame.canon_axis[0];
+        let ax_y = frame.canon_axis[1];
+        let ax_z = frame.canon_axis[2];
+        let collect_axis_range = |local_axis: usize, lo: f64, hi: f64| -> Option<(usize, usize)> {
+            let ca = frame.canon_axis[local_axis];
+            let n = self.dims[ca];
+            let mut min_i = usize::MAX;
+            let mut max_i = 0usize;
+            for i in 0..n {
+                let c = self.canon_idx_to_local_center(frame, local_axis, i);
+                if c >= lo && c <= hi {
+                    min_i = min_i.min(i);
+                    max_i = max_i.max(i);
+                }
+            }
+            if min_i <= max_i {
+                Some((min_i, max_i))
+            } else {
+                None
+            }
+        };
+
+        let jaw_slabs = jaw_spec.map(|spec| {
+            let dv_y = self.cell_size[ax_y];
+            let dv_z = self.cell_size[ax_z];
+            let mid_y = 0.5 * (spec.front_jaw_y + spec.rear_jaw_y);
+            let f_hi = (spec.front_jaw_y + 1.85 * dv_y).min(mid_y - 0.1 * dv_y);
+            let r_lo = (spec.rear_jaw_y - 1.85 * dv_y).max(mid_y + 0.1 * dv_y);
+            let front_y_rng = collect_axis_range(1, spec.front_jaw_y - 0.35 * dv_y, f_hi);
+            let rear_y_rng = collect_axis_range(1, r_lo, spec.rear_jaw_y + 0.35 * dv_y);
+            let jaw_z_rng =
+                collect_axis_range(2, spec.z_bot - 0.35 * dv_z, spec.z_top + 0.35 * dv_z);
+            (*spec, front_y_rng, rear_y_rng, jaw_z_rng)
+        });
+
+        const MIN_JAW_CONTACT_VOXELS: usize = 3;
 
         let mut visited = vec![0u8; self.occ.len()];
         let mut queue: Vec<u32> = Vec::with_capacity(total_solid.min(65536));
@@ -849,13 +955,10 @@ impl VolumetricBlock3D {
             }
         });
         let Some(start0) = first_solid else {
-            return 0;
+            return (0, audit);
         };
 
-        let bfs = |start: u32,
-                   occ: &[u8],
-                   visited: &mut [u8],
-                   buf: &mut Vec<u32>| {
+        let bfs = |start: u32, occ: &[u8], visited: &mut [u8], buf: &mut Vec<u32>| {
             buf.clear();
             let s = start as usize;
             visited[s >> 3] |= 1u8 << (s & 7);
@@ -900,8 +1003,58 @@ impl VolumetricBlock3D {
 
         bfs(start0, &self.occ, &mut visited, &mut queue);
         if queue.len() == total_solid {
-            // Fast path: already a single connected component — zero floating scrap!
-            return 0;
+            // Fast path: already a single connected component — zero floating scrap.
+            // Still verify that the single solid component retains contact with clamped vise jaws!
+            audit.component_count = 1;
+            if let Some((spec, front_y_rng, rear_y_rng, jaw_z_rng)) = jaw_slabs {
+                let nu = self.dims[ax_x];
+                let mut front_voxels = 0usize;
+                let mut rear_voxels = 0usize;
+                if let Some((zw0, zw1)) = jaw_z_rng {
+                    let mut c = [0usize; 3];
+                    if let Some((fv0, fv1)) = front_y_rng {
+                        'front_scan: for iw in zw0..=zw1 {
+                            c[ax_z] = iw;
+                            for iv in fv0..=fv1 {
+                                c[ax_y] = iv;
+                                for iu in 0..nu {
+                                    c[ax_x] = iu;
+                                    if self.get_occ(c[0], c[1], c[2]) {
+                                        front_voxels += 1;
+                                        if front_voxels >= MIN_JAW_CONTACT_VOXELS {
+                                            break 'front_scan;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some((rv0, rv1)) = rear_y_rng {
+                        'rear_scan: for iw in zw0..=zw1 {
+                            c[ax_z] = iw;
+                            for iv in rv0..=rv1 {
+                                c[ax_y] = iv;
+                                for iu in 0..nu {
+                                    c[ax_x] = iu;
+                                    if self.get_occ(c[0], c[1], c[2]) {
+                                        rear_voxels += 1;
+                                        if rear_voxels >= MIN_JAW_CONTACT_VOXELS {
+                                            break 'rear_scan;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let touches_front = front_voxels >= MIN_JAW_CONTACT_VOXELS;
+                let touches_rear = rear_voxels >= MIN_JAW_CONTACT_VOXELS;
+                audit.front_jaw_lost_contact = spec.had_front_contact && !touches_front;
+                audit.rear_jaw_lost_contact = spec.had_rear_contact && !touches_rear;
+                audit.load_path_intact =
+                    !audit.front_jaw_lost_contact && !audit.rear_jaw_lost_contact;
+            }
+            return (0, audit);
         }
 
         // Multiple components exist: collect all of them
@@ -928,8 +1081,9 @@ impl VolumetricBlock3D {
             }
         }
 
+        audit.component_count = components.len();
         if components.len() <= 1 {
-            return 0;
+            return (0, audit);
         }
 
         // Map anchor points (e.g. outer_profile interior points) to solid voxel indices
@@ -960,22 +1114,149 @@ impl VolumetricBlock3D {
             }
         }
 
-        let mut pruned = 0usize;
+        // Measure every component's volume, setup-local bounding box, centroid, and jaw contact
+        let voxel_vol_cm3 = (self.cell_size[0] * self.cell_size[1] * self.cell_size[2]) / 1000.0;
+        let mut summaries: Vec<VolumetricComponentSummary> = Vec::with_capacity(components.len());
         for (ci, comp) in components.iter().enumerate() {
-            if keep[ci] {
-                continue;
-            }
+            let mut min_c = [usize::MAX; 3];
+            let mut max_c = [0usize; 3];
+            let mut sum_c = [0u64; 3];
+            let mut front_voxels = 0usize;
+            let mut rear_voxels = 0usize;
+
             for &flat_u32 in comp {
                 let flat = flat_u32 as usize;
                 let iz = flat / nxy;
                 let rem = flat - iz * nxy;
                 let iy = rem / nx;
                 let ix = rem - iy * nx;
-                self.clear_voxel(ix, iy, iz, TAG_MACHINED);
-                pruned += 1;
+                let c = [ix, iy, iz];
+                for a in 0..3 {
+                    if c[a] < min_c[a] {
+                        min_c[a] = c[a];
+                    }
+                    if c[a] > max_c[a] {
+                        max_c[a] = c[a];
+                    }
+                    sum_c[a] += c[a] as u64;
+                }
+                if let Some((_, front_y_rng, rear_y_rng, jaw_z_rng)) = jaw_slabs {
+                    if let Some((zw0, zw1)) = jaw_z_rng {
+                        let iw = c[ax_z];
+                        if iw >= zw0 && iw <= zw1 {
+                            let iv = c[ax_y];
+                            if let Some((fv0, fv1)) = front_y_rng {
+                                if iv >= fv0 && iv <= fv1 {
+                                    front_voxels += 1;
+                                }
+                            }
+                            if let Some((rv0, rv1)) = rear_y_rng {
+                                if iv >= rv0 && iv <= rv1 {
+                                    rear_voxels += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let voxel_count = comp.len();
+            let mut local_min = [0.0f64; 3];
+            let mut local_max = [0.0f64; 3];
+            let mut spans_mm = [0.0f64; 3];
+            let mut centroid_local = [0.0f64; 3];
+            if voxel_count > 0 {
+                for k in 0..3 {
+                    let ca = frame.canon_axis[k];
+                    let c0 = self.canon_idx_to_local_center(frame, k, min_c[ca]);
+                    let c1 = self.canon_idx_to_local_center(frame, k, max_c[ca]);
+                    let half_dv = 0.5 * self.cell_size[ca];
+                    local_min[k] = c0.min(c1) - half_dv;
+                    local_max[k] = c0.max(c1) + half_dv;
+                    spans_mm[k] = (local_max[k] - local_min[k]).max(0.0);
+
+                    let mean_idx = (sum_c[ca] as f64) / (voxel_count as f64);
+                    let p_c = -0.5 * self.raw_dims[ca] + (mean_idx + 0.5) * self.cell_size[ca];
+                    let s_off = match k {
+                        0 => frame.sx_center,
+                        1 => frame.sy_center,
+                        _ => frame.sz_center,
+                    };
+                    centroid_local[k] = (frame.canon_sign[k] as f64) * p_c + s_off;
+                }
+            }
+
+            summaries.push(VolumetricComponentSummary {
+                voxel_count,
+                volume_cm3: (voxel_count as f64) * voxel_vol_cm3,
+                local_min,
+                local_max,
+                spans_mm,
+                centroid_local,
+                front_jaw_voxels: front_voxels,
+                rear_jaw_voxels: rear_voxels,
+                touches_front_jaw: front_voxels >= MIN_JAW_CONTACT_VOXELS,
+                touches_rear_jaw: rear_voxels >= MIN_JAW_CONTACT_VOXELS,
+                is_kept: keep[ci],
+            });
+        }
+
+        if let Some((spec, _, _, _)) = jaw_slabs {
+            let any_comp_spans_both = summaries
+                .iter()
+                .any(|s| s.touches_front_jaw && s.touches_rear_jaw);
+            let any_front = summaries.iter().any(|s| s.touches_front_jaw);
+            let any_rear = summaries.iter().any(|s| s.touches_rear_jaw);
+            audit.front_jaw_lost_contact = spec.had_front_contact && !any_front;
+            audit.rear_jaw_lost_contact = spec.had_rear_contact && !any_rear;
+            audit.jaws_on_different_components = spec.had_front_contact
+                && spec.had_rear_contact
+                && any_front
+                && any_rear
+                && !any_comp_spans_both;
+            audit.load_path_intact = if spec.had_front_contact && spec.had_rear_contact {
+                any_comp_spans_both
+            } else {
+                !audit.front_jaw_lost_contact && !audit.rear_jaw_lost_contact
+            };
+        }
+
+        for s in &summaries {
+            if s.is_kept {
+                continue;
+            }
+            let max_span = s.spans_mm[0].max(s.spans_mm[1]).max(s.spans_mm[2]);
+            let is_jaw_clamped =
+                jaw_spec.is_some() && (s.touches_front_jaw || s.touches_rear_jaw);
+            if is_jaw_clamped && (s.volume_cm3 >= 1.5 || max_span >= 10.0) {
+                audit.severed_jaw_clamped_blocks.push(s.clone());
+            } else if !is_jaw_clamped
+                && s.voxel_count >= 16
+                && s.volume_cm3 >= 5.0
+                && max_span >= 12.0
+            {
+                audit.chunky_loose_slugs.push(s.clone());
             }
         }
-        pruned
+
+        let mut pruned = 0usize;
+        if prune {
+            for (ci, comp) in components.iter().enumerate() {
+                if keep[ci] {
+                    continue;
+                }
+                for &flat_u32 in comp {
+                    let flat = flat_u32 as usize;
+                    let iz = flat / nxy;
+                    let rem = flat - iz * nxy;
+                    let iy = rem / nx;
+                    let ix = rem - iy * nx;
+                    self.clear_voxel(ix, iy, iz, TAG_MACHINED);
+                    pruned += 1;
+                }
+            }
+        }
+        (pruned, audit)
     }
 
     fn local_point_to_flat_idx(&self, frame: &SetupFrame3D, local: [f64; 3]) -> Option<usize> {
