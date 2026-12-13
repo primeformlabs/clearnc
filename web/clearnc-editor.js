@@ -22,6 +22,11 @@ import {
   resolveDefinitionAtOffset,
   resolveHoverInfo,
 } from './clearnc-context.js?v=0.24.6';
+import {
+  FoldManager,
+  filterHighlightedHtmlLines,
+  formatFoldPlaceholder,
+} from './clearnc-folding.js?v=0.24.6';
 
 const LINE_HEIGHT = 21;
 const PAD_TOP = 12;
@@ -487,6 +492,11 @@ export class ClearNCEditor {
     this.findActiveIdx = -1;
     this.gotoVisible = false;
 
+    // Code-block folding state (core parser & line projection in clearnc-folding.js)
+    this.folding = new FoldManager('');
+    this._foldChordPending = false;
+    this._foldChordTimer = null;
+
     this._buildDom();
     this._measureCharWidth();
     this._bindEvents();
@@ -528,6 +538,7 @@ export class ClearNCEditor {
           <div class="editor-viewport">
             <div class="editor-highlight" aria-hidden="true"></div>
             <div class="editor-find-layer" aria-hidden="true"></div>
+            <div class="editor-fold-layer" aria-hidden="true"></div>
             <div class="def-hover-underline" aria-hidden="true"></div>
             <textarea
               class="editor-textarea"
@@ -578,6 +589,7 @@ export class ClearNCEditor {
           </div>
           <div class="editor-statusbar-right">
             <span class="sb-tip">Tip: Press <span class="kbd">Ctrl+Space</span> anywhere for context help</span>
+            <button type="button" class="fold-all-btn" title="Fold All Blocks (Ctrl+K Ctrl+0) / Unfold All (Ctrl+K Ctrl+J)" style="display:none"></button>
             <button type="button" class="ctx-help-btn" title="Open context-aware completions for current cursor scope (Ctrl+Space)">Context Help (Ctrl+Space)</button>
             <button type="button" class="insert-op-btn" title="Insert machining operation block">+ Insert Op</button>
           </div>
@@ -606,6 +618,7 @@ export class ClearNCEditor {
     this.viewportEl = this.hostEl.querySelector('.editor-viewport');
     this.highlightEl = this.hostEl.querySelector('.editor-highlight');
     this.findLayerEl = this.hostEl.querySelector('.editor-find-layer');
+    this.foldLayerEl = this.hostEl.querySelector('.editor-fold-layer');
     this.textareaEl = this.hostEl.querySelector('.editor-textarea');
     this.defUnderlineEl = this.hostEl.querySelector('.def-hover-underline');
     this.defTooltipEl = this.hostEl.querySelector('.def-peek-tooltip');
@@ -625,6 +638,7 @@ export class ClearNCEditor {
     this.sbScopeEl = this.hostEl.querySelector('.sb-scope');
     this.sbTabmodeEl = this.hostEl.querySelector('.sb-tabmode');
     this.sbTipEl = this.hostEl.querySelector('.sb-tip');
+    this.foldAllBtn = this.hostEl.querySelector('.fold-all-btn');
     this.ctxHelpBtn = this.hostEl.querySelector('.ctx-help-btn');
     this.insertOpBtn = this.hostEl.querySelector('.insert-op-btn');
   }
@@ -640,6 +654,7 @@ export class ClearNCEditor {
       probe.remove();
       if (w > 40) {
         this.charWidth = w / 20;
+        if (this.folding?.hasFolds()) this._renderFoldBadges();
       }
     };
     measure();
@@ -667,6 +682,7 @@ export class ClearNCEditor {
       if (this.ctxHelpBtn) this.ctxHelpBtn.style.display = '';
       this.insertOpBtn.style.display = '';
       this.sbTipEl.innerHTML = 'Tip: Press <span class="kbd">Ctrl+Space</span> anywhere for context help';
+      this._syncTextareaDisplay(null, null, { preserveScroll: true });
     }
     this.render();
     if (this.findVisible) this._renderFindHighlights();
@@ -680,7 +696,8 @@ export class ClearNCEditor {
   setValue(text, { silent = false, keepHistory = false } = {}) {
     const normalized = String(text ?? '').replace(/\r\n/g, '\n');
     if (keepHistory) {
-      this._pushUndoSnapshot(this.value, this.textareaEl.selectionStart || 0, this.textareaEl.selectionEnd || 0, {
+      const sel = this._getCanonicalSelection();
+      this._pushUndoSnapshot(this.value, sel.start, sel.end, {
         force: true,
       });
     } else {
@@ -689,7 +706,8 @@ export class ClearNCEditor {
     }
     this.value = normalized;
     this.lastValue = normalized;
-    this.textareaEl.value = normalized;
+    this.folding.setSource(normalized, { preserveFolds: keepHistory });
+    this.textareaEl.value = this.folding.projection.displayText;
     this._navBackStack = [];
     this._navForwardStack = [];
     this._clearHoverTooltip();
@@ -713,6 +731,252 @@ export class ClearNCEditor {
     if (!silent) {
       this.onChange(this.value, this.programCtx);
     }
+  }
+
+  /* ===== CODE-BLOCK FOLDING API & DISPLAY PROJECTION HELPERS ===== */
+
+  _getCanonicalSelection() {
+    const ta = this.textareaEl;
+    if (!ta) return { start: 0, end: 0 };
+    const d0 = ta.selectionStart || 0;
+    const d1 = ta.selectionEnd || d0;
+    const proj = this.folding.projection;
+    if (!proj.hasFolds) return { start: d0, end: d1 };
+    if (d0 === 0 && d1 === proj.displayText.length) {
+      return { start: 0, end: this.value.length };
+    }
+    const start = proj.displayOffsetToSourceOffset(d0);
+    const end = d1 === d0 ? start : proj.displayOffsetToSourceOffset(d1);
+    return { start, end: Math.max(start, end) };
+  }
+
+  _syncTextareaDisplay(canonSelStart = null, canonSelEnd = null, { preserveScroll = true } = {}) {
+    const ta = this.textareaEl;
+    if (!ta) return;
+    const proj = this.folding.projection;
+    const keepTop = preserveScroll ? ta.scrollTop : null;
+    const keepLeft = preserveScroll ? ta.scrollLeft : null;
+    if (ta.value !== proj.displayText) {
+      ta.value = proj.displayText;
+    }
+    if (canonSelStart != null) {
+      const d0 = proj.sourceOffsetToDisplayOffset(canonSelStart);
+      const d1 =
+        canonSelEnd != null && canonSelEnd !== canonSelStart
+          ? proj.sourceOffsetToDisplayOffset(canonSelEnd)
+          : d0;
+      ta.setSelectionRange(d0, Math.max(d0, d1));
+    }
+    if (keepTop !== null) ta.scrollTop = keepTop;
+    if (keepLeft !== null) ta.scrollLeft = keepLeft;
+  }
+
+  _lineToContentTop(lineNum) {
+    const proj = this.folding.projection;
+    const visIdx = proj.sourceLineToVisualIndex(lineNum);
+    if (visIdx >= 0) return PAD_TOP + visIdx * LINE_HEIGHT;
+    const owner = proj.hiddenBy.get(lineNum);
+    if (owner !== undefined) {
+      const ownerVis = proj.sourceLineToVisualIndex(owner);
+      if (ownerVis >= 0) return PAD_TOP + ownerVis * LINE_HEIGHT;
+    }
+    return PAD_TOP + Math.max(0, (lineNum || 1) - 1) * LINE_HEIGHT;
+  }
+
+  revealLine(lineNum) {
+    if (!this.folding.revealLine(lineNum)) return false;
+    if (this.mode === 'edit') {
+      const sel = this._getCanonicalSelection();
+      this._syncTextareaDisplay(sel.start, sel.end, { preserveScroll: true });
+    }
+    return true;
+  }
+
+  revealOffsetRange(srcStart, srcEnd = srcStart) {
+    if (!this.folding.revealOffsetRange(srcStart, srcEnd)) return false;
+    if (this.mode === 'edit') {
+      const sel = this._getCanonicalSelection();
+      this._syncTextareaDisplay(sel.start, sel.end, { preserveScroll: true });
+    }
+    return true;
+  }
+
+  _applyFoldMutation(mutatorFn) {
+    this._clearHoverTooltip();
+    this._hideAutocomplete();
+    const scroller = this.mode === 'view' ? this.highlightEl : this.textareaEl;
+    const keepTop = scroller ? scroller.scrollTop : 0;
+    const keepLeft = scroller ? scroller.scrollLeft : 0;
+    const prevSel = this.mode === 'edit' ? this._getCanonicalSelection() : null;
+
+    const result = mutatorFn();
+    const changed = typeof result === 'object' && result !== null ? Boolean(result.changed) : Boolean(result);
+    if (!changed) return false;
+
+    const targetLine = typeof result === 'object' && result !== null ? result.targetLine : null;
+
+    if (this.mode === 'edit' && this.textareaEl) {
+      let nextStart = prevSel ? prevSel.start : 0;
+      let nextEnd = prevSel ? prevSel.end : 0;
+      const curLoc = this.folding.projection.sourceOffsetToLineCol(nextStart);
+      if (this.folding.projection.isLineHidden(curLoc.line)) {
+        const snapLine =
+          targetLine && !this.folding.projection.isLineHidden(targetLine)
+            ? targetLine
+            : this.folding.projection.hiddenBy.get(curLoc.line) || 1;
+        nextStart = this.folding.projection.sourceLineColToOffset(snapLine, 1);
+        nextEnd = nextStart;
+      }
+      this._syncTextareaDisplay(nextStart, nextEnd, { preserveScroll: false });
+      this.textareaEl.scrollTop = keepTop;
+      this.textareaEl.scrollLeft = keepLeft;
+      this._updateCursorMetrics();
+      this._checkTabSessionBounds();
+    } else if (this.mode === 'view') {
+      if (this.folding.projection.isLineHidden(this.activeLine)) {
+        this.activeLine =
+          targetLine && !this.folding.projection.isLineHidden(targetLine)
+            ? targetLine
+            : this.folding.projection.hiddenBy.get(this.activeLine) || 1;
+      }
+      if (this.highlightEl) {
+        this.highlightEl.scrollTop = keepTop;
+        this.highlightEl.scrollLeft = keepLeft;
+      }
+      if (this.gutterEl) this.gutterEl.scrollTop = keepTop;
+    }
+
+    this.render();
+    if (this.findVisible) this._renderFindHighlights();
+    return true;
+  }
+
+  foldLine(startLine) {
+    return this._applyFoldMutation(() => ({ changed: this.folding.fold(startLine), targetLine: startLine }));
+  }
+
+  unfoldLine(startLine) {
+    return this._applyFoldMutation(() => ({ changed: this.folding.unfold(startLine), targetLine: startLine }));
+  }
+
+  toggleFoldAt(startLine) {
+    return this._applyFoldMutation(() => ({ changed: this.folding.toggle(startLine), targetLine: startLine }));
+  }
+
+  foldAtCursor() {
+    return this._applyFoldMutation(() => this.folding.foldAtLine(this.activeLine));
+  }
+
+  unfoldAtCursor() {
+    return this._applyFoldMutation(() => this.folding.unfoldAtLine(this.activeLine));
+  }
+
+  foldAll() {
+    return this._applyFoldMutation(() => this.folding.foldAll());
+  }
+
+  unfoldAll() {
+    return this._applyFoldMutation(() => this.folding.unfoldAll());
+  }
+
+  _clearFoldChord() {
+    this._foldChordPending = false;
+    if (this._foldChordTimer) {
+      clearTimeout(this._foldChordTimer);
+      this._foldChordTimer = null;
+    }
+  }
+
+  _handleFoldShortcut(e) {
+    const mod = (e.ctrlKey || e.metaKey) && !e.altKey;
+    const lowerKey = (e.key || '').toLowerCase();
+
+    if (this._foldChordPending) {
+      if (e.key === 'Control' || e.key === 'Meta' || e.key === 'Shift' || e.key === 'Alt') {
+        return false;
+      }
+      this._clearFoldChord();
+      if (!e.altKey && (e.key === '0' || e.code === 'Digit0')) {
+        e.preventDefault();
+        this.foldAll();
+        return true;
+      }
+      if (!e.altKey && (lowerKey === 'j' || e.code === 'KeyJ')) {
+        e.preventDefault();
+        this.unfoldAll();
+        return true;
+      }
+    }
+
+    if (mod && !e.shiftKey && (lowerKey === 'k' || e.code === 'KeyK')) {
+      e.preventDefault();
+      this._clearFoldChord();
+      this._foldChordPending = true;
+      this._foldChordTimer = setTimeout(() => this._clearFoldChord(), 1500);
+      return true;
+    }
+
+    if (mod && e.shiftKey && (e.code === 'BracketLeft' || e.key === '[' || e.key === '{')) {
+      e.preventDefault();
+      this.foldAtCursor();
+      return true;
+    }
+
+    if (mod && e.shiftKey && (e.code === 'BracketRight' || e.key === ']' || e.key === '}')) {
+      e.preventDefault();
+      this.unfoldAtCursor();
+      return true;
+    }
+
+    return false;
+  }
+
+  _renderFoldBadges() {
+    if (!this.foldLayerEl) return;
+    const proj = this.folding.projection;
+    if (!proj.hasFolds) {
+      this.foldLayerEl.innerHTML = '';
+      return;
+    }
+
+    const scroller = this.mode === 'view' ? this.highlightEl : this.textareaEl;
+    const st = scroller?.scrollTop || 0;
+    const sl = scroller?.scrollLeft || 0;
+    const vpH = this.viewportEl?.clientHeight || 600;
+    const cw = Math.max(4, this.charWidth);
+
+    const parts = [];
+    for (const fold of proj.activeFolds.values()) {
+      const top = PAD_TOP + fold.visualIndex * LINE_HEIGHT - st;
+      if (top + LINE_HEIGHT < 0 || top > vpH) continue;
+      const lineText = proj.displayLines[fold.visualIndex] || '';
+      const left = PAD_LEFT + lineText.length * cw + 8 - sl;
+
+      let hasErr = false;
+      let hasWarn = false;
+      if (this.diagnosticsByLine.size > 0) {
+        for (let ln = fold.startLine + 1; ln <= fold.endLine; ln++) {
+          const ds = this.diagnosticsByLine.get(ln);
+          if (!ds) continue;
+          if (ds.some((d) => d.severity === 'error')) {
+            hasErr = true;
+            break;
+          }
+          if (ds.some((d) => d.severity === 'warning')) hasWarn = true;
+        }
+      }
+      const diagDot = hasErr
+        ? '<span class="fold-pill-dot error" aria-hidden="true"></span>'
+        : hasWarn
+          ? '<span class="fold-pill-dot warning" aria-hidden="true"></span>'
+          : '';
+      const label = escapeHtml(formatFoldPlaceholder(fold));
+      const noun = fold.hiddenCount === 1 ? 'line' : 'lines';
+      parts.push(
+        `<button type="button" class="editor-fold-pill" data-fold-line="${fold.startLine}" style="top:${Math.round(top)}px;left:${Math.round(left)}px;" title="Click to unfold (${fold.hiddenCount} hidden ${noun})">${diagDot}${label}</button>`
+      );
+    }
+    this.foldLayerEl.innerHTML = parts.join('');
   }
 
   /* ===== UNIFIED UNDO / REDO HISTORY ===== */
@@ -750,10 +1014,11 @@ export class ClearNCEditor {
 
   undo() {
     if (this.mode === 'view' || this._undoStack.length === 0) return false;
+    const sel = this._getCanonicalSelection();
     this._redoStack.push({
       value: this.value,
-      selStart: this.textareaEl.selectionStart || 0,
-      selEnd: this.textareaEl.selectionEnd || 0,
+      selStart: sel.start,
+      selEnd: sel.end,
     });
     if (this._redoStack.length > this._maxHistory) {
       this._redoStack.shift();
@@ -765,10 +1030,11 @@ export class ClearNCEditor {
 
   redo() {
     if (this.mode === 'view' || this._redoStack.length === 0) return false;
+    const sel = this._getCanonicalSelection();
     this._undoStack.push({
       value: this.value,
-      selStart: this.textareaEl.selectionStart || 0,
-      selEnd: this.textareaEl.selectionEnd || 0,
+      selStart: sel.start,
+      selEnd: sel.end,
     });
     if (this._undoStack.length > this._maxHistory) {
       this._undoStack.shift();
@@ -787,7 +1053,7 @@ export class ClearNCEditor {
 
     this.value = snap.value;
     this.lastValue = snap.value;
-    this.textareaEl.value = snap.value;
+    this.folding.applyCanonicalEdit(snap.value);
     clearTimeout(this._ctxTimer);
     this._ctxTimer = null;
     this.programCtx = extractProgramContext(snap.value);
@@ -795,8 +1061,9 @@ export class ClearNCEditor {
     const maxLen = snap.value.length;
     const s0 = Math.max(0, Math.min(snap.selStart ?? maxLen, maxLen));
     const s1 = Math.max(s0, Math.min(snap.selEnd ?? s0, maxLen));
+    this.folding.revealOffsetRange(s0, s1);
     this.textareaEl.focus({ preventScroll: true });
-    this.textareaEl.setSelectionRange(s0, s1);
+    this._syncTextareaDisplay(s0, s1, { preserveScroll: true });
 
     this._updateCursorMetrics();
     this._ensureLineVisible(this.activeLine);
@@ -822,42 +1089,52 @@ export class ClearNCEditor {
 
   setHighlightRange(range) {
     this.highlightRange = range;
+    if (range?.start > 0) {
+      this.revealLine(range.start);
+    }
     this.render();
   }
 
   _isLineComfortablyVisible(lineNum) {
     if (!lineNum || lineNum < 1) return false;
+    if (this.folding.projection.isLineHidden(lineNum)) return false;
     const scroller = this.mode === 'view' ? this.highlightEl : this.textareaEl;
     const curTop = scroller.scrollTop;
     const vpH = this.viewportEl.clientHeight;
     if (vpH <= 60) return false;
-    const lineTop = PAD_TOP + (lineNum - 1) * LINE_HEIGHT;
+    const lineTop = this._lineToContentTop(lineNum);
     const lineBottom = lineTop + LINE_HEIGHT;
     return lineTop >= curTop + 24 && lineBottom <= curTop + vpH - 32;
   }
 
   scrollToLine(lineNum, { focus = false, col = 1 } = {}) {
     if (!lineNum || lineNum < 1) return;
+    const unfolded = this.revealLine(lineNum);
     const scroller = this.mode === 'view' ? this.highlightEl : this.textareaEl;
-    const alreadyVisible = this._isLineComfortablyVisible(lineNum);
+    const alreadyVisible = !unfolded && this._isLineComfortablyVisible(lineNum);
+    const lineContentTop = this._lineToContentTop(lineNum) - PAD_TOP;
     const targetTop = alreadyVisible
       ? scroller.scrollTop
-      : Math.max(0, (lineNum - 1) * LINE_HEIGHT - this.viewportEl.clientHeight * 0.3);
+      : Math.max(0, lineContentTop - this.viewportEl.clientHeight * 0.3);
 
     if (this.mode === 'view') {
+      if (unfolded) this.render();
       if (!alreadyVisible) {
         this.highlightEl.scrollTop = targetTop;
         this.gutterEl.scrollTop = targetTop;
+        this._renderFoldBadges();
       }
     } else {
       if (focus) {
         const offset = this._lineColToOffset(lineNum, col);
         this.textareaEl.focus({ preventScroll: true });
-        this.textareaEl.setSelectionRange(offset, offset);
+        this._syncTextareaDisplay(offset, offset, { preserveScroll: false });
         this._updateCursorMetrics();
         this.render();
+      } else if (unfolded) {
+        this.render();
       }
-      if (!alreadyVisible || focus) {
+      if (!alreadyVisible || focus || unfolded) {
         this.textareaEl.scrollTop = targetTop;
         this._syncScroll();
         requestAnimationFrame(() => {
@@ -875,6 +1152,7 @@ export class ClearNCEditor {
     this.highlightEl.addEventListener('scroll', () => {
       if (this.mode === 'view') {
         this.gutterEl.scrollTop = this.highlightEl.scrollTop;
+        this._renderFoldBadges();
         if (this.findVisible) this._renderFindHighlights();
       }
     });
@@ -953,6 +1231,33 @@ export class ClearNCEditor {
       this._clearHoverTooltip();
     });
 
+    // Gutter fold chevron click (Edit & View modes, without stealing focus)
+    this.gutterEl.addEventListener('mousedown', (e) => {
+      const btn = e.target.closest('.gutter-fold-btn[data-fold-line]');
+      if (!btn) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const ln = Number(btn.dataset.foldLine);
+      if (ln > 0) this.toggleFoldAt(ln);
+    });
+
+    // Inline fold summary pill click -> unfolds block
+    this.foldLayerEl?.addEventListener('mousedown', (e) => {
+      const pill = e.target.closest('.editor-fold-pill[data-fold-line]');
+      if (!pill) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const ln = Number(pill.dataset.foldLine);
+      if (ln > 0) this.unfoldLine(ln);
+    });
+
+    // Footer Fold / Unfold All button
+    this.foldAllBtn?.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      if (this.folding.hasFolds()) this.unfoldAll();
+      else this.foldAll();
+    });
+
     // Hovering a warning/error dot in the line-number gutter also displays the diagnostic explanation
     this.gutterEl.addEventListener('mousemove', (e) => {
       const lineEl = e.target.closest('.gutter-line[data-line]');
@@ -985,6 +1290,7 @@ export class ClearNCEditor {
             origin.tagName === 'SELECT' ||
             origin.isContentEditable);
         if (!isOtherInput) {
+          if (this._handleFoldShortcut(e)) return;
           const mod = (e.ctrlKey || e.metaKey) && !e.altKey;
           const lowerKey = (e.key || '').toLowerCase();
           if (e.altKey && !e.ctrlKey && !e.metaKey && e.key === 'ArrowLeft') {
@@ -1026,6 +1332,47 @@ export class ClearNCEditor {
 
     ta.addEventListener('input', () => this._handleInput());
     ta.addEventListener('keydown', (e) => this._handleKeyDown(e));
+    ta.addEventListener('copy', (e) => {
+      if (!this.folding.hasFolds() || !e.clipboardData) return;
+      const { start, end } = this._getCanonicalSelection();
+      if (end <= start) return;
+      const d0 = ta.selectionStart || 0;
+      const d1 = ta.selectionEnd || d0;
+      const displaySlice = this.folding.projection.displayText.slice(d0, d1);
+      const canonSlice = this.value.slice(start, end);
+      if (displaySlice !== canonSlice) {
+        e.preventDefault();
+        e.clipboardData.setData('text/plain', canonSlice);
+      }
+    });
+    ta.addEventListener('cut', (e) => {
+      if (this.mode === 'view' || !this.folding.hasFolds() || !e.clipboardData) return;
+      const { start, end } = this._getCanonicalSelection();
+      if (end <= start) return;
+      const d0 = ta.selectionStart || 0;
+      const d1 = ta.selectionEnd || d0;
+      const displaySlice = this.folding.projection.displayText.slice(d0, d1);
+      const canonSlice = this.value.slice(start, end);
+      if (displaySlice !== canonSlice) {
+        e.preventDefault();
+        e.clipboardData.setData('text/plain', canonSlice);
+        this._pushUndoSnapshot(this.value, start, end, { force: true });
+        this._exitTabSession(false);
+        this._hideAutocomplete();
+        const newVal = this.value.slice(0, start) + this.value.slice(end);
+        this.value = newVal;
+        this.lastValue = newVal;
+        this.folding.applyCanonicalEdit(newVal);
+        this._syncTextareaDisplay(start, start, { preserveScroll: true });
+        this.programCtx = extractProgramContext(newVal);
+        this._updateCursorMetrics();
+        this.render();
+        if (this.findVisible) {
+          this._updateFindMatches({ scroll: false, select: false });
+        }
+        this.onChange(this.value, this.programCtx);
+      }
+    });
     ta.addEventListener('click', () => {
       if (this._suppressNextClick) {
         this._suppressNextClick = false;
@@ -1218,12 +1565,15 @@ export class ClearNCEditor {
     this.highlightEl.scrollLeft = sl;
     this.gutterEl.scrollTop = st;
     if (scrollChanged) this._clearHoverTooltip();
+    this._renderFoldBadges();
     if (this.tabSession) this._positionHintBar();
     if (this.acVisible) this._positionAutocomplete();
     if (this.findVisible) this._renderFindHighlights();
   }
 
   _handleKeyDown(e) {
+    if (this._handleFoldShortcut(e)) return;
+
     const mod = (e.ctrlKey || e.metaKey) && !e.altKey;
     const lowerKey = (e.key || '').toLowerCase();
 
@@ -1309,9 +1659,41 @@ export class ClearNCEditor {
       return;
     }
 
-    // Record pre-keystroke selection for accurate typing undo snapshots
-    this._lastSelStart = this.textareaEl.selectionStart || 0;
-    this._lastSelEnd = this.textareaEl.selectionEnd || 0;
+    // Record pre-keystroke canonical selection for accurate typing undo snapshots
+    const preSel = this._getCanonicalSelection();
+    this._lastSelStart = preSel.start;
+    this._lastSelEnd = preSel.end;
+
+    // Protect folded blocks from accidental deletion at fold boundaries
+    if (
+      this.folding.hasFolds() &&
+      !e.ctrlKey &&
+      !e.metaKey &&
+      !e.altKey &&
+      this.textareaEl.selectionStart === this.textareaEl.selectionEnd
+    ) {
+      const dCaret = this.textareaEl.selectionStart || 0;
+      if (e.key === 'Delete') {
+        const foldLine = this.folding.getBoundaryFoldAtDisplayAnchor(dCaret);
+        if (foldLine > 0) {
+          e.preventDefault();
+          this.unfoldLine(foldLine);
+          return;
+        }
+      } else if (e.key === 'Backspace') {
+        const foldLine = this.folding.getBoundaryFoldBeforeDisplayLineStart(dCaret);
+        if (foldLine > 0) {
+          e.preventDefault();
+          this.unfoldLine(foldLine);
+          return;
+        }
+      } else if (e.key === 'Enter' && !this.acVisible) {
+        const foldLine = this.folding.getBoundaryFoldAtDisplayAnchor(dCaret);
+        if (foldLine > 0) {
+          this.unfoldLine(foldLine);
+        }
+      }
+    }
 
     // Ctrl+Space opens full structural context help anywhere
     if ((e.ctrlKey || e.metaKey) && e.code === 'Space') {
@@ -1379,8 +1761,7 @@ export class ClearNCEditor {
     // Always preventDefault() so Tab / Shift+Tab never accidentally moves focus out of the editor!
     if (e.key === 'Tab') {
       e.preventDefault();
-      const s0 = this.textareaEl.selectionStart || 0;
-      const s1 = this.textareaEl.selectionEnd || s0;
+      const { start: s0, end: s1 } = this._getCanonicalSelection();
       const lineStart = this.value.lastIndexOf('\n', s0 - 1) + 1;
       const beforeCaret = this.value.slice(lineStart, s0);
       const inLeadingWs = s0 === s1 && /^[ \t]*$/.test(beforeCaret);
@@ -1408,7 +1789,7 @@ export class ClearNCEditor {
 
     // Smart Enter: preserve indentation + extra 2 spaces after '{'
     if (e.key === 'Enter' && !e.ctrlKey && !e.metaKey) {
-      const pos = this.textareaEl.selectionStart;
+      const pos = this._getCanonicalSelection().start;
       const lineStart = this.value.lastIndexOf('\n', pos - 1) + 1;
       const lineBefore = this.value.slice(lineStart, pos);
       const indentMatch = lineBefore.match(/^(\s*)/);
@@ -1425,10 +1806,16 @@ export class ClearNCEditor {
 
   _handleInput() {
     this._clearHoverTooltip();
-    const newVal = this.textareaEl.value.replace(/\r\n/g, '\n');
+    const rawDisplay = this.textareaEl.value.replace(/\r\n/g, '\n');
     const prevVal = this.lastValue;
+    const editRes = this.folding.applyDisplayEdit(
+      rawDisplay,
+      this.textareaEl.selectionStart,
+      this.textareaEl.selectionEnd
+    );
+    const newVal = editRes.source;
     const delta = newVal.length - prevVal.length;
-    const caret = this.textareaEl.selectionStart;
+    const caret = editRes.srcSelStart;
 
     if (newVal !== prevVal) {
       const dir = delta > 0 ? 1 : delta < 0 ? -1 : 0;
@@ -1442,6 +1829,9 @@ export class ClearNCEditor {
 
     this.value = newVal;
     this.lastValue = newVal;
+    if (editRes.displayChanged) {
+      this._syncTextareaDisplay(editRes.srcSelStart, editRes.srcSelEnd, { preserveScroll: true });
+    }
     // Keep keystrokes snappy on large files (>20 KB) by debouncing full symbol extraction
     // while keeping small/typical files instantaneous (<0.2 ms).
     if (newVal.length > 20000) {
@@ -1547,10 +1937,11 @@ export class ClearNCEditor {
   }
 
   _expandOperation(opSchema, replaceStart, replaceEnd, indent) {
+    const sel = this._getCanonicalSelection();
     this._pushUndoSnapshot(
       this.value,
-      this.textareaEl.selectionStart || replaceStart,
-      this.textareaEl.selectionEnd || replaceEnd,
+      sel.start || replaceStart,
+      sel.end || replaceEnd,
       { force: true }
     );
     this._hideAutocomplete();
@@ -1582,7 +1973,8 @@ export class ClearNCEditor {
 
     this.value = newVal;
     this.lastValue = newVal;
-    this.textareaEl.value = newVal;
+    this.folding.applyCanonicalEdit(newVal);
+    this._syncTextareaDisplay(null, null, { preserveScroll: true });
     this.programCtx = extractProgramContext(newVal);
 
     if (relativeStops.length > 0) {
@@ -1602,7 +1994,7 @@ export class ClearNCEditor {
       this._selectActiveTabStop();
     } else {
       const endPos = replaceStart + expandedText.length;
-      this.textareaEl.setSelectionRange(endPos, endPos);
+      this._syncTextareaDisplay(endPos, endPos, { preserveScroll: true });
       this._updateCursorMetrics();
       this.render();
     }
@@ -1665,8 +2057,9 @@ export class ClearNCEditor {
     if (!this.tabSession) return;
     const stop = this.tabSession.stops[this.tabSession.activeIdx];
     if (!stop) return;
+    this.folding.revealOffsetRange(stop.start, stop.end);
     this.textareaEl.focus();
-    this.textareaEl.setSelectionRange(stop.start, stop.end);
+    this._syncTextareaDisplay(stop.start, stop.end, { preserveScroll: true });
     this._updateCursorMetrics();
     this._ensureLineVisible(this.activeLine);
     this._updateHintBarContent();
@@ -1702,7 +2095,8 @@ export class ClearNCEditor {
 
     this.value = updated;
     this.lastValue = updated;
-    this.textareaEl.value = updated;
+    this.folding.applyCanonicalEdit(updated);
+    this._syncTextareaDisplay(null, null, { preserveScroll: true });
     this.programCtx = extractProgramContext(updated);
 
     stop.end += delta;
@@ -1723,7 +2117,7 @@ export class ClearNCEditor {
 
   _checkTabSessionBounds() {
     if (!this.tabSession) return;
-    const pos = this.textareaEl.selectionStart;
+    const pos = this._getCanonicalSelection().start;
     // Allow clicking directly onto any stop inside the expanded block to jump to it!
     const clickedIdx = this.tabSession.stops.findIndex(
       (s) => pos >= s.start && pos <= s.end
@@ -1748,8 +2142,9 @@ export class ClearNCEditor {
     this.tabSession = null;
     this.hintBarEl.classList.remove('visible');
     if (moveAfterBlock) {
+      this.folding.revealOffsetRange(endPos, endPos);
       this.textareaEl.focus();
-      this.textareaEl.setSelectionRange(endPos, endPos);
+      this._syncTextareaDisplay(endPos, endPos, { preserveScroll: true });
       this._updateCursorMetrics();
     }
     this.render();
@@ -1818,12 +2213,12 @@ export class ClearNCEditor {
   /* ===== FULL STRUCTURAL CONTEXT HELP & AUTOCOMPLETE ===== */
 
   _openContextAutocomplete(forceAll = true) {
-    const caret = this.textareaEl.selectionStart;
+    const caret = this._getCanonicalSelection().start;
     this._updateAutocompleteAtCaret(caret, forceAll, { forceOpsOnly: false });
   }
 
   _openOperationAutocomplete(forceAll = true) {
-    const caret = this.textareaEl.selectionStart;
+    const caret = this._getCanonicalSelection().start;
     this._updateAutocompleteAtCaret(caret, forceAll, { forceOpsOnly: true });
   }
 
@@ -1897,7 +2292,7 @@ export class ClearNCEditor {
   }
 
   _positionAutocomplete() {
-    const caret = this.textareaEl.selectionStart;
+    const caret = this._getCanonicalSelection().start;
     const { line, col } = this._offsetToLineCol(caret);
     const coords = this._lineColToViewportXY(line, col);
     const vpW = this.viewportEl.clientWidth;
@@ -1928,10 +2323,11 @@ export class ClearNCEditor {
     }
 
     // Record atomic undo snapshot before any autocomplete / context-help insertion
+    const preAcSel = this._getCanonicalSelection();
     this._pushUndoSnapshot(
       this.value,
-      this.textareaEl.selectionStart || this.acReplaceStart,
-      this.textareaEl.selectionEnd || this.acReplaceEnd,
+      preAcSel.start || this.acReplaceStart,
+      preAcSel.end || this.acReplaceEnd,
       { force: true }
     );
 
@@ -1966,9 +2362,10 @@ export class ClearNCEditor {
 
       this.value = newVal;
       this.lastValue = newVal;
-      this.textareaEl.value = newVal;
+      this.folding.applyCanonicalEdit(newVal);
+      this.folding.revealOffsetRange(selStart, selEnd);
       this.textareaEl.focus();
-      this.textareaEl.setSelectionRange(selStart, selEnd);
+      this._syncTextareaDisplay(selStart, selEnd, { preserveScroll: true });
       this.programCtx = extractProgramContext(newVal);
       this._hideAutocomplete();
       this._updateCursorMetrics();
@@ -1997,9 +2394,9 @@ export class ClearNCEditor {
 
       this.value = newVal;
       this.lastValue = newVal;
-      this.textareaEl.value = newVal;
+      this.folding.applyCanonicalEdit(newVal);
       this.textareaEl.focus();
-      this.textareaEl.setSelectionRange(selStart, selEnd);
+      this._syncTextareaDisplay(selStart, selEnd, { preserveScroll: true });
       this.programCtx = extractProgramContext(newVal);
       this._hideAutocomplete();
       this._updateCursorMetrics();
@@ -2039,9 +2436,9 @@ export class ClearNCEditor {
 
       this.value = newVal;
       this.lastValue = newVal;
-      this.textareaEl.value = newVal;
+      this.folding.applyCanonicalEdit(newVal);
       this.textareaEl.focus();
-      this.textareaEl.setSelectionRange(selStart, selEnd);
+      this._syncTextareaDisplay(selStart, selEnd, { preserveScroll: true });
       this.programCtx = extractProgramContext(newVal);
       this._hideAutocomplete();
       this._updateCursorMetrics();
@@ -2087,9 +2484,9 @@ export class ClearNCEditor {
 
     this.value = newVal;
     this.lastValue = newVal;
-    this.textareaEl.value = newVal;
+    this.folding.applyCanonicalEdit(newVal);
     this.textareaEl.focus();
-    this.textareaEl.setSelectionRange(nextCaret, nextCaret);
+    this._syncTextareaDisplay(nextCaret, nextCaret, { preserveScroll: true });
     this.programCtx = extractProgramContext(newVal);
     this._hideAutocomplete();
     this._updateCursorMetrics();
@@ -2102,8 +2499,7 @@ export class ClearNCEditor {
   }
 
   _unindentCurrentLine() {
-    const start = this.textareaEl.selectionStart || 0;
-    const end = this.textareaEl.selectionEnd || start;
+    const { start, end } = this._getCanonicalSelection();
     const lineStart = this.value.lastIndexOf('\n', start - 1) + 1;
     const linePrefix = this.value.slice(lineStart, lineStart + 2);
     let removeCount = 0;
@@ -2117,8 +2513,8 @@ export class ClearNCEditor {
     const nextEnd = Math.max(nextStart, end - removeCount);
     this.value = newVal;
     this.lastValue = newVal;
-    this.textareaEl.value = newVal;
-    this.textareaEl.setSelectionRange(nextStart, nextEnd);
+    this.folding.applyCanonicalEdit(newVal);
+    this._syncTextareaDisplay(nextStart, nextEnd, { preserveScroll: true });
     this.programCtx = extractProgramContext(newVal);
     this._updateCursorMetrics();
     this.render();
@@ -2272,8 +2668,7 @@ export class ClearNCEditor {
   }
 
   _jumpFieldValueInScope(direction) {
-    const s0 = this.textareaEl.selectionStart || 0;
-    const s1 = this.textareaEl.selectionEnd || s0;
+    const { start: s0, end: s1 } = this._getCanonicalSelection();
     const info = this._extractFieldValueRangesInScope(this.value, s0);
     const { ranges, containerKind, closeOffset } = info;
     if (!ranges || ranges.length === 0) return false;
@@ -2314,10 +2709,11 @@ export class ClearNCEditor {
     }
 
     if (targetStart < 0) return false;
+    this.folding.revealOffsetRange(targetStart, targetEnd);
     const { line } = this._offsetToLineCol(targetStart);
     const keepTop = this._isLineComfortablyVisible(line) ? this.textareaEl.scrollTop : null;
     this.textareaEl.focus({ preventScroll: true });
-    this.textareaEl.setSelectionRange(targetStart, targetEnd);
+    this._syncTextareaDisplay(targetStart, targetEnd, { preserveScroll: false });
     this._updateCursorMetrics();
     if (keepTop !== null) {
       this.textareaEl.scrollTop = keepTop;
@@ -2330,15 +2726,15 @@ export class ClearNCEditor {
   }
 
   _insertRawText(str) {
-    const start = this.textareaEl.selectionStart;
-    const end = this.textareaEl.selectionEnd;
+    const { start, end } = this._getCanonicalSelection();
     this._pushUndoSnapshot(this.value, start, end, { force: true });
     const newVal = this.value.slice(0, start) + str + this.value.slice(end);
     const nextPos = start + str.length;
     this.value = newVal;
     this.lastValue = newVal;
-    this.textareaEl.value = newVal;
-    this.textareaEl.setSelectionRange(nextPos, nextPos);
+    this.folding.applyCanonicalEdit(newVal);
+    this.folding.revealOffsetRange(nextPos, nextPos);
+    this._syncTextareaDisplay(nextPos, nextPos, { preserveScroll: true });
     this.programCtx = extractProgramContext(newVal);
     this._updateCursorMetrics();
     this.render();
@@ -2365,14 +2761,16 @@ export class ClearNCEditor {
     const y = clientY - rect.top + scroller.scrollTop - PAD_TOP;
     if (x < 0 || y < 0) return -1;
 
-    const lineIdx = Math.floor(y / LINE_HEIGHT);
-    const lines = this.value.split('\n');
-    if (lineIdx < 0 || lineIdx >= lines.length) return -1;
+    const visIdx = Math.floor(y / LINE_HEIGHT);
+    const proj = this.folding.projection;
+    const srcLine = proj.visualIndexToSourceLine(visIdx);
+    if (srcLine < 1) return -1;
 
+    const lineText = proj.sourceLines[srcLine - 1] || '';
     const colIdx = Math.floor(x / Math.max(4, this.charWidth));
-    if (colIdx < 0 || colIdx > lines[lineIdx].length) return -1;
+    if (colIdx < 0 || colIdx > lineText.length) return -1;
 
-    return this._lineColToOffset(lineIdx + 1, colIdx + 1);
+    return proj.sourceLineColToOffset(srcLine, colIdx + 1);
   }
 
   _setDefPointer(on) {
@@ -2429,7 +2827,7 @@ export class ClearNCEditor {
   _showDiagnosticTooltipForLine(line, lineDiags, leftPx = 12) {
     if (!this.defTooltipEl || !lineDiags?.length) return;
     const scroller = this.mode === 'view' ? this.highlightEl : this.textareaEl;
-    const topPx = PAD_TOP + (line - 1) * LINE_HEIGHT - scroller.scrollTop;
+    const topPx = this._lineToContentTop(line) - scroller.scrollTop;
     this.defUnderlineEl?.classList.remove('visible');
     this.defTooltipEl.innerHTML = this._renderDiagnosticsHoverHtml(lineDiags);
     this._positionTooltipAt(topPx, leftPx);
@@ -2456,7 +2854,7 @@ export class ClearNCEditor {
 
     const anchorLoc = info ? this._offsetToLineCol(info.tokenStart) : hoveredLoc;
     const scroller = this.mode === 'view' ? this.highlightEl : this.textareaEl;
-    const topPx = PAD_TOP + (anchorLoc.line - 1) * LINE_HEIGHT - scroller.scrollTop;
+    const topPx = this._lineToContentTop(anchorLoc.line) - scroller.scrollTop;
     const leftPx = PAD_LEFT + (anchorLoc.col - 1) * this.charWidth - scroller.scrollLeft;
 
     if (isLink && info && this.defUnderlineEl) {
@@ -2508,7 +2906,7 @@ export class ClearNCEditor {
   }
 
   goToDefinitionAtCaret() {
-    const offset = this.textareaEl.selectionStart || 0;
+    const offset = this._getCanonicalSelection().start;
     const hit = resolveDefinitionAtOffset(this.value, offset, this._getDefinitions());
     if (hit && hit.def && !hit.isSelf) {
       this._jumpToDefinition(hit.def);
@@ -2519,11 +2917,12 @@ export class ClearNCEditor {
 
   _currentNavLocation() {
     const scroller = this.mode === 'view' ? this.highlightEl : this.textareaEl;
+    const sel = this._getCanonicalSelection();
     return {
       line: this.activeLine,
       col: this.activeCol,
-      start: this.textareaEl.selectionStart || 0,
-      end: this.textareaEl.selectionEnd || 0,
+      start: sel.start,
+      end: sel.end,
       scrollTop: scroller.scrollTop,
     };
   }
@@ -2566,13 +2965,15 @@ export class ClearNCEditor {
     this._hideAutocomplete();
     this._exitTabSession(false);
 
+    const unfolded = this.revealLine(loc.line);
     const scroller = this.mode === 'view' ? this.highlightEl : this.textareaEl;
-    const alreadyVisible = loc.scrollTop == null && this._isLineComfortablyVisible(loc.line);
+    const alreadyVisible = !unfolded && loc.scrollTop == null && this._isLineComfortablyVisible(loc.line);
+    const lineContentTop = this._lineToContentTop(loc.line) - PAD_TOP;
     const targetTop = alreadyVisible
       ? scroller.scrollTop
-      : loc.scrollTop != null
+      : loc.scrollTop != null && !unfolded
         ? loc.scrollTop
-        : Math.max(0, (loc.line - 1) * LINE_HEIGHT - this.viewportEl.clientHeight * 0.35);
+        : Math.max(0, lineContentTop - this.viewportEl.clientHeight * 0.35);
 
     if (flash) {
       this.jumpFlashLine = loc.line;
@@ -2597,7 +2998,7 @@ export class ClearNCEditor {
       const s0 = Math.max(0, Math.min(loc.start ?? this._lineColToOffset(loc.line, loc.col || 1), maxLen));
       const s1 = Math.max(s0, Math.min(loc.end ?? s0, maxLen));
       this.textareaEl.focus({ preventScroll: true });
-      this.textareaEl.setSelectionRange(s0, s1);
+      this._syncTextareaDisplay(s0, s1, { preserveScroll: false });
       this.textareaEl.scrollTop = targetTop;
       this._updateCursorMetrics();
       this.render();
@@ -2613,8 +3014,7 @@ export class ClearNCEditor {
 
   _getSingleLineSelection() {
     if (this.mode !== 'edit' || !this.textareaEl) return '';
-    const s0 = this.textareaEl.selectionStart || 0;
-    const s1 = this.textareaEl.selectionEnd || 0;
+    const { start: s0, end: s1 } = this._getCanonicalSelection();
     if (s1 <= s0) return '';
     const sel = this.value.slice(s0, s1);
     if (sel.includes('\n') || sel.length > 200) return '';
@@ -2708,7 +3108,7 @@ export class ClearNCEditor {
           preferFromOffset != null
             ? preferFromOffset
             : this.mode === 'edit'
-              ? (this.textareaEl.selectionStart || 0)
+              ? this._getCanonicalSelection().start
               : this._lineColToOffset(this.activeLine, 1);
         let best = this.findMatches.findIndex((m) => m.start >= anchor);
         if (best === -1) best = 0;
@@ -2750,6 +3150,7 @@ export class ClearNCEditor {
     if (idx < 0 || idx >= this.findMatches.length) return false;
     this.findActiveIdx = idx;
     const match = this.findMatches[idx];
+    const unfolded = this.revealOffsetRange(match.start, match.end);
     const { line, col } = this._offsetToLineCol(match.start);
     const matchLen = Math.max(1, match.end - match.start);
 
@@ -2761,8 +3162,9 @@ export class ClearNCEditor {
     let targetLeft = scroller.scrollLeft;
 
     if (scroll && vpH > 0) {
-      if (!this._isLineComfortablyVisible(line)) {
-        targetTop = Math.max(0, (line - 1) * LINE_HEIGHT - vpH * 0.35);
+      if (unfolded || !this._isLineComfortablyVisible(line)) {
+        const lineContentTop = this._lineToContentTop(line) - PAD_TOP;
+        targetTop = Math.max(0, lineContentTop - vpH * 0.35);
       }
       const matchLeft = PAD_LEFT + (col - 1) * this.charWidth;
       const matchRight = matchLeft + matchLen * this.charWidth;
@@ -2789,7 +3191,7 @@ export class ClearNCEditor {
         if (focusEditor) {
           this.textareaEl.focus({ preventScroll: true });
         }
-        this.textareaEl.setSelectionRange(match.start, match.end);
+        this._syncTextareaDisplay(match.start, match.end, { preserveScroll: false });
         this._updateCursorMetrics();
       }
       if (scroll) {
@@ -2824,28 +3226,15 @@ export class ClearNCEditor {
     const sl = scroller.scrollLeft || 0;
     const vpH = this.viewportEl?.clientHeight || 600;
     const cw = Math.max(4, this.charWidth);
-
-    // Build line start offsets once for fast O(log N) offset->(line, col)
-    const lineStarts = [0];
-    for (let i = 0; i < this.value.length; i++) {
-      if (this.value.charCodeAt(i) === 10) lineStarts.push(i + 1);
-    }
-    const offsetToLC = (off) => {
-      let lo = 0;
-      let hi = lineStarts.length - 1;
-      while (lo < hi) {
-        const mid = (lo + hi + 1) >> 1;
-        if (lineStarts[mid] <= off) lo = mid;
-        else hi = mid - 1;
-      }
-      return { line: lo + 1, col: off - lineStarts[lo] + 1 };
-    };
+    const proj = this.folding.projection;
 
     const parts = [];
     for (let i = 0; i < this.findMatches.length; i++) {
       const m = this.findMatches[i];
-      const { line, col } = offsetToLC(m.start);
-      const top = PAD_TOP + (line - 1) * LINE_HEIGHT - st;
+      const { line, col } = proj.sourceOffsetToLineCol(m.start);
+      const visIdx = proj.sourceLineToVisualIndex(line);
+      if (visIdx < 0) continue;
+      const top = PAD_TOP + visIdx * LINE_HEIGHT - st;
       if (top + LINE_HEIGHT < 0 || top > vpH) continue;
       const left = PAD_LEFT + (col - 1) * cw - sl;
       const width = Math.max(4, (m.end - m.start) * cw);
@@ -2889,10 +3278,11 @@ export class ClearNCEditor {
     const match = this.findMatches[idx];
     const replacement = this.replaceInputEl?.value ?? '';
 
+    const preSel = this._getCanonicalSelection();
     this._pushUndoSnapshot(
       this.value,
-      this.textareaEl.selectionStart || match.start,
-      this.textareaEl.selectionEnd || match.end,
+      preSel.start || match.start,
+      preSel.end || match.end,
       { force: true }
     );
     this._exitTabSession(false);
@@ -2904,9 +3294,10 @@ export class ClearNCEditor {
 
     this.value = newVal;
     this.lastValue = newVal;
-    this.textareaEl.value = newVal;
+    this.folding.applyCanonicalEdit(newVal);
+    this.folding.revealOffsetRange(nextCaret, nextCaret);
     this.programCtx = extractProgramContext(newVal);
-    this.textareaEl.setSelectionRange(nextCaret, nextCaret);
+    this._syncTextareaDisplay(nextCaret, nextCaret, { preserveScroll: true });
     this._updateCursorMetrics();
     this.render();
 
@@ -2928,8 +3319,7 @@ export class ClearNCEditor {
 
     const replacement = this.replaceInputEl?.value ?? '';
     const count = this.findMatches.length;
-    const prevSelStart = this.textareaEl.selectionStart || 0;
-    const prevSelEnd = this.textareaEl.selectionEnd || prevSelStart;
+    const { start: prevSelStart, end: prevSelEnd } = this._getCanonicalSelection();
 
     this._pushUndoSnapshot(this.value, prevSelStart, prevSelEnd, { force: true });
     this._exitTabSession(false);
@@ -2945,11 +3335,11 @@ export class ClearNCEditor {
 
     this.value = out;
     this.lastValue = out;
-    this.textareaEl.value = out;
+    this.folding.applyCanonicalEdit(out);
     this.programCtx = extractProgramContext(out);
 
     const clamped = Math.min(prevSelStart, out.length);
-    this.textareaEl.setSelectionRange(clamped, clamped);
+    this._syncTextareaDisplay(clamped, clamped, { preserveScroll: true });
     this._updateCursorMetrics();
     this.render();
     this._updateFindMatches({ scroll: false, select: false });
@@ -3049,8 +3439,7 @@ export class ClearNCEditor {
 
   toggleComment() {
     if (this.mode === 'view') return false;
-    const s0 = this.textareaEl.selectionStart || 0;
-    const s1 = this.textareaEl.selectionEnd || s0;
+    const { start: s0, end: s1 } = this._getCanonicalSelection();
     const res = toggleClearNCComment(this.value, s0, s1);
     if (!res.changed) return false;
 
@@ -3063,11 +3452,11 @@ export class ClearNCEditor {
 
     this.value = res.value;
     this.lastValue = res.value;
-    this.textareaEl.value = res.value;
+    this.folding.applyCanonicalEdit(res.value);
     this.programCtx = extractProgramContext(res.value);
 
     this.textareaEl.focus({ preventScroll: true });
-    this.textareaEl.setSelectionRange(res.selectionStart, res.selectionEnd);
+    this._syncTextareaDisplay(res.selectionStart, res.selectionEnd, { preserveScroll: false });
     this.textareaEl.scrollTop = keepTop;
     this.textareaEl.scrollLeft = keepLeft;
 
@@ -3087,8 +3476,7 @@ export class ClearNCEditor {
     const formatted = formatClearNCSource(this.value);
     if (formatted === this.value) return false;
 
-    const s0 = this.textareaEl.selectionStart || 0;
-    const s1 = this.textareaEl.selectionEnd || s0;
+    const { start: s0, end: s1 } = this._getCanonicalSelection();
     const keepTop = this.textareaEl.scrollTop;
     const keepLeft = this.textareaEl.scrollLeft;
 
@@ -3121,11 +3509,11 @@ export class ClearNCEditor {
 
     this.value = formatted;
     this.lastValue = formatted;
-    this.textareaEl.value = formatted;
+    this.folding.applyCanonicalEdit(formatted);
     this.programCtx = extractProgramContext(formatted);
 
     this.textareaEl.focus({ preventScroll: true });
-    this.textareaEl.setSelectionRange(nextS0, nextS1);
+    this._syncTextareaDisplay(nextS0, nextS1, { preserveScroll: false });
     this.textareaEl.scrollTop = keepTop;
     this.textareaEl.scrollLeft = keepLeft;
 
@@ -3142,16 +3530,21 @@ export class ClearNCEditor {
 
   getViewState() {
     const scroller = this.mode === 'view' ? this.highlightEl : this.textareaEl;
+    const sel = this._getCanonicalSelection();
     return {
-      selectionStart: this.textareaEl?.selectionStart || 0,
-      selectionEnd: this.textareaEl?.selectionEnd || 0,
+      selectionStart: sel.start,
+      selectionEnd: sel.end,
       scrollTop: scroller?.scrollTop || 0,
       scrollLeft: scroller?.scrollLeft || 0,
+      foldedLines: this.folding.getFoldedLines(),
     };
   }
 
   setViewState(state, { focus = false } = {}) {
     if (!state || typeof state !== 'object') return;
+    if (Array.isArray(state.foldedLines)) {
+      this.folding.setFoldedLines(state.foldedLines);
+    }
     const maxLen = this.value.length;
     const s0 = Math.max(0, Math.min(Number(state.selectionStart) || 0, maxLen));
     const s1 = Math.max(s0, Math.min(Number(state.selectionEnd) || s0, maxLen));
@@ -3171,6 +3564,7 @@ export class ClearNCEditor {
           this.highlightEl.scrollTop = scrollTop;
           this.highlightEl.scrollLeft = scrollLeft;
           this.gutterEl.scrollTop = scrollTop;
+          this._renderFoldBadges();
           if (this.findVisible) this._renderFindHighlights();
         });
       }
@@ -3180,7 +3574,7 @@ export class ClearNCEditor {
     if (focus) {
       this.textareaEl.focus({ preventScroll: true });
     }
-    this.textareaEl.setSelectionRange(s0, s1);
+    this._syncTextareaDisplay(s0, s1, { preserveScroll: false });
     this.textareaEl.scrollTop = scrollTop;
     this.textareaEl.scrollLeft = scrollLeft;
     this._updateCursorMetrics();
@@ -3271,13 +3665,14 @@ export class ClearNCEditor {
 
   _lineColToViewportXY(line, col) {
     return {
-      top: PAD_TOP + (line - 1) * LINE_HEIGHT - this.textareaEl.scrollTop,
+      top: this._lineToContentTop(line) - this.textareaEl.scrollTop,
       left: PAD_LEFT + (col - 1) * this.charWidth - this.textareaEl.scrollLeft,
     };
   }
 
   _ensureLineVisible(lineNum) {
-    const lineTop = PAD_TOP + (lineNum - 1) * LINE_HEIGHT;
+    this.revealLine(lineNum);
+    const lineTop = this._lineToContentTop(lineNum);
     const lineBottom = lineTop + LINE_HEIGHT;
     const st = this.textareaEl.scrollTop;
     const vpH = this.viewportEl.clientHeight;
@@ -3290,9 +3685,9 @@ export class ClearNCEditor {
   }
 
   _updateCursorMetrics() {
-    const pos = this.textareaEl.selectionStart || 0;
+    const { start: pos, end } = this._getCanonicalSelection();
     this._lastSelStart = pos;
-    this._lastSelEnd = this.textareaEl.selectionEnd || pos;
+    this._lastSelEnd = end;
     const { line, col } = this._offsetToLineCol(pos);
     this.activeLine = line;
     this.activeCol = col;
@@ -3301,10 +3696,11 @@ export class ClearNCEditor {
   }
 
   render() {
-    const linesCount = this.value.split('\n').length;
+    const proj = this.folding.projection;
+    const linesCount = proj.totalLines;
 
-    // 1. Highlighted backdrop HTML
-    this.highlightEl.innerHTML = renderHighlightedClearNC(this.value, {
+    // 1. Highlighted backdrop HTML (filtered to visible lines while preserving canonical data-line="N")
+    const fullHighlightHtml = renderHighlightedClearNC(this.value, {
       activeLine: this.mode === 'edit' ? this.activeLine : -1,
       highlightRange: this.highlightRange,
       diagnosticsByLine: this.diagnosticsByLine,
@@ -3312,16 +3708,20 @@ export class ClearNCEditor {
       activeTabIndex: this.tabSession ? this.tabSession.activeIdx : -1,
       jumpFlashLine: this.jumpFlashLine,
     });
+    this.highlightEl.innerHTML = filterHighlightedHtmlLines(fullHighlightHtml, proj);
 
-    // 2. Line numbers gutter
-    const gutterParts = [];
-    for (let ln = 1; ln <= linesCount; ln++) {
+    // 2. Line numbers & subtle fold-chevron gutter (true 1-based canonical line numbers)
+    const gutterParts = new Array(proj.visibleLines.length);
+    for (let i = 0; i < proj.visibleLines.length; i++) {
+      const ln = proj.visibleLines[i];
       const diags = this.diagnosticsByLine.get(ln);
       const hasErr = diags?.some((d) => d.severity === 'error');
       const hasWarn = !hasErr && diags?.some((d) => d.severity === 'warning');
       const isActive = this.mode === 'edit' && ln === this.activeLine;
       const isTraced =
         this.highlightRange && ln >= this.highlightRange.start && ln <= this.highlightRange.end;
+      const isFoldable = proj.rangeByStart.has(ln);
+      const isFolded = proj.activeFolds.has(ln);
 
       const cls = ['gutter-line'];
       if (isActive) cls.push('is-active');
@@ -3331,13 +3731,19 @@ export class ClearNCEditor {
         : hasWarn
           ? '<span class="gutter-dot warning" title="Warning"></span>'
           : '';
-      gutterParts.push(`<div class="${cls.join(' ')}">${dot}<span>${ln}</span></div>`);
+      const foldBtn = isFoldable
+        ? `<button type="button" class="gutter-fold-btn${isFolded ? ' is-folded' : ''}" data-fold-line="${ln}" title="${isFolded ? 'Unfold block (Ctrl+Shift+])' : 'Fold block (Ctrl+Shift+[)'}" aria-label="${isFolded ? `Unfold block at line ${ln}` : `Fold block at line ${ln}`}" aria-expanded="${!isFolded}">${isFolded ? '&#9656;' : '&#9662;'}</button>`
+        : '';
+      gutterParts[i] =
+        `<div class="${cls.join(' ')}" data-line="${ln}">${dot}<span class="gutter-num">${ln}</span><span class="gutter-fold-slot">${foldBtn}</span></div>`;
     }
     this.gutterEl.innerHTML = gutterParts.join('');
 
-    // Keep highlight backdrop & gutter locked to textarea scroll position after DOM updates
+    // Keep highlight backdrop, gutter & fold pills locked to scroll position after DOM updates
     if (this.mode === 'edit') {
       this._syncScroll();
+    } else {
+      this._renderFoldBadges();
     }
 
     // 3. Status bar
@@ -3345,6 +3751,22 @@ export class ClearNCEditor {
     this.sbLinesEl.textContent = `${linesCount} ${linesCount === 1 ? 'line' : 'lines'}`;
     if (this.sbScopeEl) {
       this.sbScopeEl.textContent = `Scope: ${this.currentScopeBreadcrumb || 'root'}`;
+    }
+    if (this.foldAllBtn) {
+      const foldableCount = proj.ranges.length;
+      const foldedCount = proj.activeFolds.size;
+      if (foldableCount === 0) {
+        this.foldAllBtn.style.display = 'none';
+      } else {
+        this.foldAllBtn.style.display = '';
+        this.foldAllBtn.classList.toggle('has-folds', foldedCount > 0);
+        this.foldAllBtn.textContent =
+          foldedCount > 0 ? `▸ Unfold (${foldedCount})` : '▾ Fold All';
+        this.foldAllBtn.title =
+          foldedCount > 0
+            ? 'Unfold all blocks (Ctrl+K Ctrl+J)'
+            : 'Fold all blocks (Ctrl+K Ctrl+0)';
+      }
     }
     if (this.tabSession) {
       this.sbTabmodeEl.textContent = `Tab-Fill: ${this.tabSession.opName} (${this.tabSession.activeIdx + 1}/${this.tabSession.stops.length})`;
