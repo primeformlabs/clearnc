@@ -22,6 +22,12 @@ import {
   resolveDefinitionAtOffset,
   resolveHoverInfo,
 } from './clearnc-context.js?v=0.24.7';
+import {
+  buildAutoDefaultsEditorIndex,
+  formatAutoAppliedGhost,
+  formatAutoDefaultDelta,
+  removeParamFromOpLine,
+} from './clearnc-health.js?v=0.24.7';
 
 const LINE_HEIGHT = 21;
 const PAD_TOP = 12;
@@ -430,6 +436,7 @@ export class ClearNCEditor {
     this.onChange = options.onChange || (() => {});
     this.onLineClick = options.onLineClick || (() => {});
     this.onCompileNow = options.onCompileNow || null;
+    this.onAutoDefaultOmitted = options.onAutoDefaultOmitted || null;
     this._ctxTimer = null;
 
     this.mode = options.mode || 'edit';
@@ -478,6 +485,14 @@ export class ClearNCEditor {
     this._lastSyncedScrollLeft = -1;
     this.jumpFlashLine = -1;
     this._jumpFlashTimer = null;
+
+    // Auto-Defaults transparency state (active-line ghost, hover diff, optional redundant dim)
+    this.autoDefaultsAudit = null;
+    this._autoDefaultsSource = null;
+    this._autoDefaultsIndex = null;
+    this.showRedundantDefaults = false;
+    this._tooltipHideTimer = null;
+    this._isMouseInTooltip = false;
 
     // Inline Find & Replace + Go-to-Line state
     this.findVisible = false;
@@ -574,6 +589,7 @@ export class ClearNCEditor {
             <span class="sb-cursor" title="Go to Line (Ctrl+G)">Ln 1, Col 1</span>
             <span class="sb-lines">1 line</span>
             <span class="sb-scope" title="Current ClearNC structural scope">Scope: root</span>
+            <button type="button" class="sb-defaults-toggle" aria-pressed="false" hidden title="Dim explicit parameters matching ClearNC Auto defaults">Defaults</button>
             <span class="sb-tabmode"></span>
           </div>
           <div class="editor-statusbar-right">
@@ -623,6 +639,7 @@ export class ClearNCEditor {
     this.sbCursorEl = this.hostEl.querySelector('.sb-cursor');
     this.sbLinesEl = this.hostEl.querySelector('.sb-lines');
     this.sbScopeEl = this.hostEl.querySelector('.sb-scope');
+    this.sbDefaultsToggleEl = this.hostEl.querySelector('.sb-defaults-toggle');
     this.sbTabmodeEl = this.hostEl.querySelector('.sb-tabmode');
     this.sbTipEl = this.hostEl.querySelector('.sb-tip');
     this.ctxHelpBtn = this.hostEl.querySelector('.ctx-help-btn');
@@ -825,6 +842,32 @@ export class ClearNCEditor {
     this.render();
   }
 
+  setAutoDefaultsAudit(audit, compiledSource = null) {
+    this.autoDefaultsAudit = audit || null;
+    this._autoDefaultsSource = audit ? String(compiledSource ?? this.value).replace(/\r\n/g, '\n') : null;
+    this._autoDefaultsIndex =
+      this.autoDefaultsAudit && this._autoDefaultsSource === this.value
+        ? buildAutoDefaultsEditorIndex(this.value, this.autoDefaultsAudit)
+        : null;
+    this._syncAutoDefaultsToggleBtn();
+    this.render();
+  }
+
+  _syncAutoDefaultsToggleBtn() {
+    if (!this.sbDefaultsToggleEl) return;
+    const count = this._autoDefaultsIndex?.redundantCount || 0;
+    if (count > 0) {
+      this.sbDefaultsToggleEl.hidden = false;
+      this.sbDefaultsToggleEl.textContent = `Defaults · ${count}`;
+      this.sbDefaultsToggleEl.setAttribute('aria-pressed', this.showRedundantDefaults ? 'true' : 'false');
+      this.sbDefaultsToggleEl.classList.toggle('is-active', this.showRedundantDefaults);
+    } else {
+      this.sbDefaultsToggleEl.hidden = true;
+      this.sbDefaultsToggleEl.setAttribute('aria-pressed', 'false');
+      this.sbDefaultsToggleEl.classList.remove('is-active');
+    }
+  }
+
   _isLineComfortablyVisible(lineNum) {
     if (!lineNum || lineNum < 1) return false;
     const scroller = this.mode === 'view' ? this.highlightEl : this.textareaEl;
@@ -924,6 +967,9 @@ export class ClearNCEditor {
 
     // Plain mouse hover (160ms dwell) + instant Ctrl-hover Go to Definition peek
     this.viewportEl.addEventListener('mousemove', (e) => {
+      if (e.target && e.target.closest?.('.def-peek-tooltip')) {
+        return; // keep interactive hover tooltip open while pointer is over it
+      }
       this._lastMouseXY = { clientX: e.clientX, clientY: e.clientY };
       if (this.acVisible) {
         this._clearHoverTooltip();
@@ -939,18 +985,65 @@ export class ClearNCEditor {
         if (this._hoverTimer) clearTimeout(this._hoverTimer);
         const cx = e.clientX;
         const cy = e.clientY;
+        const delay = this.defTooltipEl?.classList.contains('is-interactive') ? 210 : 160;
         this._hoverTimer = setTimeout(() => {
           this._hoverTimer = null;
-          if (this._lastMouseXY && !this.acVisible) {
+          if (this._lastMouseXY && !this.acVisible && !this._isMouseInTooltip) {
             this._showHoverAt(cx, cy, false);
           }
-        }, 160);
+        }, delay);
       }
     });
 
     this.viewportEl.addEventListener('mouseleave', () => {
       this._lastMouseXY = null;
       this._clearHoverTooltip();
+    });
+
+    // Interactive Auto-Defaults hover tooltip (allows clicking [Omit & Use Auto])
+    this.defTooltipEl?.addEventListener('mouseenter', () => {
+      this._isMouseInTooltip = true;
+      if (this._hoverTimer) {
+        clearTimeout(this._hoverTimer);
+        this._hoverTimer = null;
+      }
+      if (this._tooltipHideTimer) {
+        clearTimeout(this._tooltipHideTimer);
+        this._tooltipHideTimer = null;
+      }
+    });
+    this.defTooltipEl?.addEventListener('mouseleave', () => {
+      this._isMouseInTooltip = false;
+      if (this._tooltipHideTimer) clearTimeout(this._tooltipHideTimer);
+      this._tooltipHideTimer = setTimeout(() => {
+        this._tooltipHideTimer = null;
+        if (!this._isMouseInTooltip) this._clearHoverTooltip();
+      }, 120);
+    });
+    this.defTooltipEl?.addEventListener('mousedown', (e) => {
+      if (e.target.closest?.('[data-ad-omit-key]')) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    });
+    this.defTooltipEl?.addEventListener('click', (e) => {
+      const btn = e.target.closest?.('[data-ad-omit-key]');
+      if (!btn) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const lineNum = Number(btn.dataset.adOmitLine);
+      const key = btn.dataset.adOmitKey;
+      const opKind = btn.dataset.adOmitOp || null;
+      if (Number.isInteger(lineNum) && lineNum > 0 && key) {
+        this._applyAutoDefaultOmit(lineNum, key, opKind);
+      }
+    });
+
+    // Subtle status-bar Defaults toggle (OFF by default)
+    this.sbDefaultsToggleEl?.addEventListener('click', () => {
+      this.showRedundantDefaults = !this.showRedundantDefaults;
+      this._syncAutoDefaultsToggleBtn();
+      this.render();
     });
 
     // Hovering a warning/error dot in the line-number gutter also displays the diagnostic explanation
@@ -2385,10 +2478,83 @@ export class ClearNCEditor {
       clearTimeout(this._hoverTimer);
       this._hoverTimer = null;
     }
+    if (this._tooltipHideTimer) {
+      clearTimeout(this._tooltipHideTimer);
+      this._tooltipHideTimer = null;
+    }
+    this._isMouseInTooltip = false;
     this._activeHoverInfo = null;
     this._setDefPointer(false);
     this.defUnderlineEl?.classList.remove('visible');
-    this.defTooltipEl?.classList.remove('visible');
+    this.defTooltipEl?.classList.remove('visible', 'is-interactive');
+  }
+
+  _findAutoDefaultDiffAt(line, col0) {
+    if (!this._autoDefaultsIndex || this.value !== this._autoDefaultsSource) return null;
+    const spans = this._autoDefaultsIndex.diffSpansByLine.get(line);
+    if (!spans || spans.length === 0) return null;
+    for (const sp of spans) {
+      if (col0 >= sp.startCol && col0 <= sp.endCol) {
+        return sp;
+      }
+    }
+    return null;
+  }
+
+  _applyAutoDefaultOmit(lineNum, key, opKind) {
+    if (this.mode !== 'edit') return;
+    const { source: next, changed } = removeParamFromOpLine(this.value, lineNum, key, { opKind });
+    this._clearHoverTooltip();
+    if (!changed || next === this.value) return;
+    const prevTop = this.textareaEl.scrollTop;
+    const prevLeft = this.textareaEl.scrollLeft;
+    this.setValue(next, { silent: false, keepHistory: true });
+    this.textareaEl.scrollTop = prevTop;
+    this.textareaEl.scrollLeft = prevLeft;
+    this._syncScroll();
+    this.textareaEl.focus({ preventScroll: true });
+    if (this.onAutoDefaultOmitted) {
+      this.onAutoDefaultOmitted(lineNum, key, opKind);
+    }
+  }
+
+  _renderAutoDefaultHoverHtml(adMatch, hasAbove) {
+    if (!adMatch?.diff) return { html: '', interactive: false };
+    const { op, diff } = adMatch;
+    const verdictCls = `is-${diff.verdict || 'custom'}`;
+    const deltaText = formatAutoDefaultDelta(diff);
+    const canOmit = this.mode === 'edit' && diff.source_origin === 'op';
+    const originLabel =
+      diff.source_origin === 'step_default'
+        ? 'Inherited from step defaults'
+        : diff.source_origin === 'setup_default'
+          ? 'Inherited from setup defaults'
+          : '';
+
+    const html = `
+      <div class="ad-hover-card${hasAbove ? ' has-above' : ''}">
+        <div class="ad-hover-top">
+          <span class="ad-hover-key">${escapeHtml(diff.key)}</span>
+          <span class="ad-hover-verdict ${verdictCls}">${escapeHtml(deltaText)}</span>
+        </div>
+        <div class="ad-hover-compare">
+          <span class="ad-cmp-item"><span class="ad-cmp-lbl">Yours:</span> <strong>${escapeHtml(diff.user_value || '—')}</strong></span>
+          <span class="ad-cmp-vs">vs</span>
+          <span class="ad-cmp-item"><span class="ad-cmp-lbl">ClearNC Auto:</span> <strong>${escapeHtml(diff.auto_value || '—')}</strong></span>
+        </div>
+        ${diff.reason ? `<div class="ad-hover-reason">${escapeHtml(diff.reason)}</div>` : ''}
+        ${
+          canOmit
+            ? `<div class="ad-hover-actions">
+                 <button type="button" class="ad-omit-btn" data-ad-omit-line="${op.source_line}" data-ad-omit-key="${escapeHtml(diff.key)}" data-ad-omit-op="${escapeHtml(op.op_kind || '')}">Omit &amp; Use Auto</button>
+               </div>`
+            : originLabel
+              ? `<div class="ad-hover-origin">${escapeHtml(originLabel)}</div>`
+              : ''
+        }
+      </div>
+    `;
+    return { html, interactive: canOmit };
   }
 
   _renderDiagnosticsHoverHtml(lineDiags) {
@@ -2412,15 +2578,15 @@ export class ClearNCEditor {
       .join('');
   }
 
-  _positionTooltipAt(topPx, leftPx) {
+  _positionTooltipAt(topPx, leftPx, { gap = 6 } = {}) {
     if (!this.defTooltipEl) return;
     this.defTooltipEl.classList.add('visible');
     const vpW = this.viewportEl.clientWidth;
     const vpH = this.viewportEl.clientHeight;
     const tipW = Math.min(460, this.defTooltipEl.offsetWidth || 320);
     const tipH = this.defTooltipEl.offsetHeight || 64;
-    let tipTop = topPx - tipH - 6;
-    if (tipTop < 6) tipTop = Math.min(vpH - tipH - 6, topPx + LINE_HEIGHT + 6);
+    let tipTop = topPx - tipH - gap;
+    if (tipTop < 6) tipTop = Math.min(vpH - tipH - 6, topPx + LINE_HEIGHT + gap);
     const tipLeft = Math.max(8, Math.min(leftPx, vpW - tipW - 8));
     this.defTooltipEl.style.top = `${Math.round(Math.max(4, tipTop))}px`;
     this.defTooltipEl.style.left = `${Math.round(tipLeft)}px`;
@@ -2431,6 +2597,7 @@ export class ClearNCEditor {
     const scroller = this.mode === 'view' ? this.highlightEl : this.textareaEl;
     const topPx = PAD_TOP + (line - 1) * LINE_HEIGHT - scroller.scrollTop;
     this.defUnderlineEl?.classList.remove('visible');
+    this.defTooltipEl.classList.remove('is-interactive');
     this.defTooltipEl.innerHTML = this._renderDiagnosticsHoverHtml(lineDiags);
     this._positionTooltipAt(topPx, leftPx);
   }
@@ -2443,9 +2610,10 @@ export class ClearNCEditor {
     }
     const hoveredLoc = this._offsetToLineCol(offset);
     const lineDiags = this.diagnosticsByLine.get(hoveredLoc.line) || [];
+    const adMatch = ctrlHeld ? null : this._findAutoDefaultDiffAt(hoveredLoc.line, hoveredLoc.col - 1);
     const defs = this._getDefinitions();
     const info = resolveHoverInfo(this.value, offset, this.schema, defs, this.programCtx?.flavor);
-    if (!info && lineDiags.length === 0) {
+    if (!info && lineDiags.length === 0 && !adMatch) {
       this._clearHoverTooltip();
       return;
     }
@@ -2454,7 +2622,11 @@ export class ClearNCEditor {
     const isLink = Boolean(ctrlHeld && info?.navigable);
     this._setDefPointer(isLink);
 
-    const anchorLoc = info ? this._offsetToLineCol(info.tokenStart) : hoveredLoc;
+    const anchorLoc = adMatch
+      ? { line: hoveredLoc.line, col: adMatch.startCol + 1 }
+      : info
+        ? this._offsetToLineCol(info.tokenStart)
+        : hoveredLoc;
     const scroller = this.mode === 'view' ? this.highlightEl : this.textareaEl;
     const topPx = PAD_TOP + (anchorLoc.line - 1) * LINE_HEIGHT - scroller.scrollTop;
     const leftPx = PAD_LEFT + (anchorLoc.col - 1) * this.charWidth - scroller.scrollLeft;
@@ -2471,7 +2643,10 @@ export class ClearNCEditor {
 
     if (this.defTooltipEl) {
       const diagHtml = this._renderDiagnosticsHoverHtml(lineDiags);
-      const infoHtml = info
+      const adRendered = this._renderAutoDefaultHoverHtml(adMatch, Boolean(diagHtml));
+      // When hovering an explicit param diff, show the compact Auto-Defaults diff card directly
+      // (without stacking redundant generic schema boilerplate underneath).
+      const infoHtml = !adRendered.html && info
         ? `
           <div class="def-peek-info${diagHtml ? ' has-diag-above' : ''}">
             <div class="def-peek-top">
@@ -2483,8 +2658,9 @@ export class ClearNCEditor {
           </div>
         `
         : '';
-      this.defTooltipEl.innerHTML = `${diagHtml}${infoHtml}`;
-      this._positionTooltipAt(topPx, leftPx);
+      this.defTooltipEl.classList.toggle('is-interactive', Boolean(adRendered.interactive));
+      this.defTooltipEl.innerHTML = `${diagHtml}${adRendered.html}${infoHtml}`;
+      this._positionTooltipAt(topPx, leftPx, { gap: adRendered.interactive ? 2 : 6 });
     }
   }
 
@@ -3300,6 +3476,85 @@ export class ClearNCEditor {
     this.currentScopeBreadcrumb = sc.breadcrumb || 'root';
   }
 
+  _dimRedundantSpansInLine(lineEl, spans) {
+    if (!lineEl || !Array.isArray(spans) || spans.length === 0) return;
+    const ranges = spans
+      .filter((s) => s.diff?.verdict === 'same' && s.diff?.source_origin === 'op')
+      .map((s) => ({ start: s.startCol, end: s.endCol }))
+      .sort((a, b) => a.start - b.start);
+    if (ranges.length === 0) return;
+
+    const doc = lineEl.ownerDocument;
+    if (!doc || typeof doc.createTreeWalker !== 'function') return;
+
+    const walker = doc.createTreeWalker(lineEl, NodeFilter.SHOW_TEXT);
+    const textNodes = [];
+    let node;
+    let col = 0;
+    while ((node = walker.nextNode())) {
+      const len = node.nodeValue ? node.nodeValue.length : 0;
+      if (len > 0) {
+        textNodes.push({ node, start: col, end: col + len });
+        col += len;
+      }
+    }
+
+    for (const tn of textNodes) {
+      const overlaps = ranges.filter((r) => r.end > tn.start && r.start < tn.end);
+      if (overlaps.length === 0) continue;
+
+      const txt = tn.node.nodeValue;
+      const frag = doc.createDocumentFragment();
+      let cursor = 0;
+      for (const r of overlaps) {
+        const s = Math.max(0, r.start - tn.start);
+        const e = Math.min(txt.length, r.end - tn.start);
+        if (s > cursor) frag.appendChild(doc.createTextNode(txt.slice(cursor, s)));
+        if (e > s) {
+          const sp = doc.createElement('span');
+          sp.className = 'ad-redundant-tok';
+          sp.textContent = txt.slice(s, e);
+          frag.appendChild(sp);
+        }
+        cursor = Math.max(cursor, e);
+      }
+      if (cursor < txt.length) frag.appendChild(doc.createTextNode(txt.slice(cursor)));
+      tn.node.parentNode?.replaceChild(frag, tn.node);
+    }
+  }
+
+  _applyAutoDefaultsOverlay() {
+    if (!this._autoDefaultsIndex || this.value !== this._autoDefaultsSource) return;
+
+    // 1. Optional subtle dimming on redundant `same` op params (ONLY when toggled ON)
+    if (this.showRedundantDefaults && this._autoDefaultsIndex.diffSpansByLine.size > 0) {
+      for (const [lineNum, spans] of this._autoDefaultsIndex.diffSpansByLine.entries()) {
+        const hasSame = spans.some((s) => s.diff?.verdict === 'same' && s.diff?.source_origin === 'op');
+        if (!hasSame) continue;
+        const lineEl = this.highlightEl.querySelector(`.cnc-line[data-line="${lineNum}"]`);
+        if (lineEl) this._dimRedundantSpansInLine(lineEl, spans);
+      }
+    }
+
+    // 2. Quiet inline ghost preview on the ACTIVE cursor line ONLY
+    if (this.mode === 'edit' && this.activeLine > 0) {
+      const activeOp = this._autoDefaultsIndex.opByLine.get(this.activeLine);
+      if (activeOp && Array.isArray(activeOp.auto_applied) && activeOp.auto_applied.length > 0) {
+        const ghost = formatAutoAppliedGhost(activeOp.auto_applied);
+        if (ghost) {
+          const activeEl = this.highlightEl.querySelector(`.cnc-line[data-line="${this.activeLine}"]`);
+          if (activeEl) {
+            const sp = activeEl.ownerDocument.createElement('span');
+            sp.className = 'ad-ghost-hint';
+            sp.setAttribute('aria-hidden', 'true');
+            sp.textContent = `  ${ghost}`;
+            activeEl.appendChild(sp);
+          }
+        }
+      }
+    }
+  }
+
   render() {
     const linesCount = this.value.split('\n').length;
 
@@ -3312,6 +3567,7 @@ export class ClearNCEditor {
       activeTabIndex: this.tabSession ? this.tabSession.activeIdx : -1,
       jumpFlashLine: this.jumpFlashLine,
     });
+    this._applyAutoDefaultsOverlay();
 
     // 2. Line numbers gutter
     const gutterParts = [];
