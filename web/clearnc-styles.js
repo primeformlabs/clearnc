@@ -13340,4 +13340,64 @@ select.btn-ide option {
 .diag-action-cta.tier-error {
   color: var(--red);
 }
+
+/* ===== HORIZONTALLY RESIZABLE FILES SIDEBAR (DESKTOP ONLY) ===== */
+.ws-sidebar-resizer {
+  display: none;
+}
+
+@media (min-width: 861px) {
+  .studio-root:not([data-ui="mobile"]) .ws-sidebar {
+    border-right: none;
+  }
+  .studio-root:not([data-ui="mobile"]) .ws-sidebar.has-custom-width,
+  .studio-root[data-team-mode="true"]:not([data-ui="mobile"]) .ws-sidebar.has-custom-width {
+    width: var(--ws-sidebar-width);
+  }
+  .studio-root:not([data-ui="mobile"]) .ws-sidebar-resizer {
+    display: block;
+    width: 5px;
+    flex-shrink: 0;
+    cursor: col-resize;
+    touch-action: none;
+    user-select: none;
+    outline: none;
+    position: relative;
+    z-index: 12;
+    background: linear-gradient(var(--border), var(--border)) center / 1px 100% no-repeat;
+    transition: background-color 0.12s ease;
+  }
+  .studio-root:not([data-ui="mobile"]) .ws-sidebar-resizer:hover,
+  .studio-root:not([data-ui="mobile"]) .ws-sidebar-resizer:focus-visible,
+  .studio-root:not([data-ui="mobile"]) .ws-sidebar-resizer.dragging {
+    background: linear-gradient(var(--accent), var(--accent)) center / 2px 100% no-repeat;
+  }
+  .studio-root:not([data-ui="mobile"]) .ws-sidebar.is-collapsed + .ws-sidebar-resizer,
+  .studio-root:not([data-ui="mobile"]) .ws-sidebar-resizer.is-hidden {
+    display: none;
+  }
+  .studio-root.is-resizing-sidebar {
+    cursor: col-resize !important;
+    user-select: none !important;
+  }
+  .studio-root.is-resizing-sidebar .workspace-panes,
+  .studio-root.is-resizing-sidebar .ws-sidebar {
+    pointer-events: none;
+    user-select: none;
+  }
+  .studio-root:not([data-ui="mobile"]) .pane-left {
+    min-width: 220px;
+  }
+  .studio-root:not([data-ui="mobile"]) .pane-right {
+    min-width: 240px;
+  }
+  .studio-root:not([data-ui="mobile"])[data-layout="code"] .pane-left,
+  .studio-root:not([data-ui="mobile"])[data-layout="visual"] .pane-right {
+    min-width: 0;
+  }
+}
+
+.studio-root[data-ui="mobile"] .ws-sidebar-resizer {
+  display: none !important;
+}
 `;
