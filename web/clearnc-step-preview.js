@@ -244,6 +244,172 @@ export function decodeStepCadMesh(
   };
 }
 
+/**
+ * Extract flat triangle positions `[x0,y0,z0, x1,y1,z1, x2,y2,z2, ...]` (`Float32Array`)
+ * from an imported STEP `cad_mesh` payload for Rust/WASM 3D exact signed-distance comparison
+ * (`clearnc_exact_step_deviation` across Op 1, Op 2, Op 3, Op 4, 5-axis & lathe).
+ */
+export function extractStepTrianglesFloat32(cadMesh, { axisMap = 'identity' } = {}) {
+  if (!cadMesh || typeof cadMesh !== 'object') {
+    return new Float32Array(0);
+  }
+  const mapPt =
+    axisMap === 'lathe_z_to_x'
+      ? (x, y, z) => [z, x, y]
+      : (x, y, z) => [x, y, z];
+
+  if (cadMesh.triangles instanceof Float32Array && cadMesh.triangles.length >= 9) {
+    const triCount = Math.floor(cadMesh.triangles.length / 9);
+    if (axisMap === 'identity') {
+      return cadMesh.triangles.subarray(0, triCount * 9);
+    }
+    const out = new Float32Array(triCount * 9);
+    for (let v = 0; v < triCount * 3; v++) {
+      const o = v * 3;
+      const [px, py, pz] = mapPt(cadMesh.triangles[o], cadMesh.triangles[o + 1], cadMesh.triangles[o + 2]);
+      out[o] = px;
+      out[o + 1] = py;
+      out[o + 2] = pz;
+    }
+    return out;
+  }
+
+  if (cadMesh.positions_f32_b64 && cadMesh.indices_u32_b64) {
+    const pos = decodeFloat32LE(cadMesh.positions_f32_b64);
+    const idx = decodeUint32LE(cadMesh.indices_u32_b64);
+    const triCount = Math.floor(idx.length / 3);
+    const out = new Float32Array(triCount * 9);
+    let w = 0;
+    for (let t = 0; t < triCount; t++) {
+      const i0 = idx[t * 3] * 3;
+      const i1 = idx[t * 3 + 1] * 3;
+      const i2 = idx[t * 3 + 2] * 3;
+      if (i0 + 2 >= pos.length || i1 + 2 >= pos.length || i2 + 2 >= pos.length) continue;
+      const p0 = mapPt(pos[i0], pos[i0 + 1], pos[i0 + 2]);
+      const p1 = mapPt(pos[i1], pos[i1 + 1], pos[i1 + 2]);
+      const p2 = mapPt(pos[i2], pos[i2 + 1], pos[i2 + 2]);
+      out[w++] = p0[0]; out[w++] = p0[1]; out[w++] = p0[2];
+      out[w++] = p1[0]; out[w++] = p1[1]; out[w++] = p1[2];
+      out[w++] = p2[0]; out[w++] = p2[1]; out[w++] = p2[2];
+    }
+    return w === out.length ? out : out.subarray(0, w);
+  }
+
+  if (cadMesh.pos_f32_b64) {
+    const pos = decodeFloat32LE(cadMesh.pos_f32_b64);
+    const triCount = Math.floor(pos.length / 9);
+    const out = new Float32Array(triCount * 9);
+    for (let v = 0; v < triCount * 3; v++) {
+      const o = v * 3;
+      const [px, py, pz] = mapPt(pos[o], pos[o + 1], pos[o + 2]);
+      out[o] = px;
+      out[o + 1] = py;
+      out[o + 2] = pz;
+    }
+    return out;
+  }
+
+  return new Float32Array(0);
+}
+
+/**
+ * Parse 3D STEP signed-distance deviation summary from an evaluated `ExactFrameBinary`
+ * returned by `computeExactStepDeviation`. Supports both top-level feature JSON stats
+ * (`{ max_gouge_mm, max_excess_mm, mean_abs_mm, within_tol_pct }`) and nested
+ * `{ step_deviation: { ... } }` envelopes.
+ */
+export function parseExactStepDeviationSummary(
+  parsedFrame,
+  { toleranceMm = 0.15, setupIdx = 0, flavor = 'mill_3axis' } = {}
+) {
+  if (!parsedFrame || typeof parsedFrame !== 'object') return null;
+  const hasFlag = Boolean((parsedFrame.flags >>> 0) & 4);
+  const feat = parsedFrame.features && typeof parsedFrame.features === 'object' ? parsedFrame.features : null;
+  const raw =
+    (feat?.step_deviation && typeof feat.step_deviation === 'object' ? feat.step_deviation : null) ||
+    (feat?.deviation && typeof feat.deviation === 'object' ? feat.deviation : null) ||
+    (feat &&
+    (feat.within_tol_pct != null ||
+      feat.max_gouge_mm != null ||
+      feat.max_excess_mm != null ||
+      feat.mean_abs_mm != null)
+      ? feat
+      : null);
+
+  if (!hasFlag && !raw) return null;
+
+  const withinTolPct = Math.max(
+    0,
+    Math.min(100, Number(raw?.within_tol_pct ?? raw?.match_pct ?? (hasFlag ? 100 : 0)) || 0)
+  );
+  const maxGougeMm = Math.max(0, Number(raw?.max_gouge_mm ?? raw?.max_overcut_mm ?? 0) || 0);
+  const maxExcessMm = Math.max(0, Number(raw?.max_excess_mm ?? raw?.max_uncut_mm ?? 0) || 0);
+  const meanAbsMm = Math.max(0, Number(raw?.mean_abs_mm ?? 0) || 0);
+  const tolMm = Math.max(0.001, Number(raw?.tol_mm ?? raw?.tolerance_mm ?? toleranceMm) || 0.15);
+
+  const remPct = Math.max(0, 100 - withinTolPct);
+  let overcutPct = Number(raw?.gouge_pct ?? raw?.overcut_pct);
+  let uncutPct = Number(raw?.excess_pct ?? raw?.uncut_pct);
+  if (!Number.isFinite(overcutPct) || !Number.isFinite(uncutPct)) {
+    const gWeight = maxGougeMm > tolMm ? maxGougeMm : 0;
+    const eWeight = maxExcessMm > tolMm ? maxExcessMm : 0;
+    const tot = gWeight + eWeight;
+    if (tot > 1e-9 && remPct > 0) {
+      overcutPct = (remPct * gWeight) / tot;
+      uncutPct = (remPct * eWeight) / tot;
+    } else if (maxGougeMm > tolMm && remPct > 0) {
+      overcutPct = remPct;
+      uncutPct = 0;
+    } else {
+      overcutPct = 0;
+      uncutPct = remPct;
+    }
+  }
+
+  const findings = [];
+  if (maxGougeMm > tolMm) {
+    findings.push(`Max 3D gouge: ${maxGougeMm.toFixed(3)} mm (exceeds ±${tolMm.toFixed(2)} mm tolerance)`);
+  }
+  if (maxExcessMm > tolMm) {
+    findings.push(`Max uncut excess stock: ${maxExcessMm.toFixed(3)} mm`);
+  }
+  if (findings.length === 0) {
+    findings.push(`All evaluated 3D surfaces within ±${tolMm.toFixed(2)} mm (mean |dev| ${meanAbsMm.toFixed(3)} mm)`);
+  }
+
+  return {
+    available: true,
+    is3DExact: true,
+    setupIdx,
+    flavor,
+    toleranceMm: tolMm,
+    withinTolPct,
+    matchPct: withinTolPct,
+    maxGougeMm,
+    maxExcessMm,
+    meanAbsMm,
+    maxOvercutMm: maxGougeMm,
+    maxUncutMm: maxExcessMm,
+    overcutPct: Math.max(0, Math.min(100, overcutPct || 0)),
+    uncutPct: Math.max(0, Math.min(100, uncutPct || 0)),
+    op2UnreachablePct: 0,
+    matchedAreaMm2: 0,
+    uncutAreaMm2: 0,
+    overcutAreaMm2: 0,
+    op2AreaMm2: 0,
+    reachableAreaMm2: 0,
+    worstOvercutPos: null,
+    worstUncutPos: null,
+    findings,
+    latheDiff: null,
+    millCellStatus: null,
+    heatmapTriData: parsedFrame.triData || new Float32Array(0),
+    heatmapTriVertexCount: (parsedFrame.triCount || 0) * 3,
+    heatmapEdgeData: parsedFrame.edgeData || new Float32Array(0),
+    heatmapEdgeVertexCount: (parsedFrame.edgeCount || 0) * 2,
+  };
+}
+
 function decodeInt16HeightGrid(b64, scale, fallbackArr) {
   if (b64 && typeof b64 === 'string') {
     const bytes = decodeBase64ToBytes(b64);
