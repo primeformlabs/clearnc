@@ -10253,6 +10253,7 @@ fn validate_mill3(
             );
         }
 
+        let datum_frame = crate::datum_frame::resolve_mill3_xy_datum(prog, setup);
         let visual_margin_mm = crate::datum_frame::rough_visual_margin_mm(setup);
         let multistage_cfg = crate::workholding_stages::extract_stage_config_for_setup(setup);
         if let Some(ref cfg) = multistage_cfg {
@@ -11499,8 +11500,8 @@ fn validate_mill3(
                             );
                             report.attach_last_location(DiagnosticLocation {
                                 setup_index: None,
-                                x: hit_xy.0,
-                                y: hit_xy.1,
+                                x: hit_xy.0 + datum_frame.shift_x,
+                                y: hit_xy.1 + datum_frame.shift_y,
                                 z: z_stage,
                                 dia: Some(stage.dia_mm),
                                 overlay_kind: Some("holder_ring".into()),
@@ -11550,8 +11551,8 @@ fn validate_mill3(
                                         let z_stage = eff_z_bot + stage.z_from_tip_mm;
                                         report.attach_last_location(DiagnosticLocation {
                                             setup_index: None,
-                                            x: cx,
-                                            y: cy,
+                                            x: cx + datum_frame.shift_x,
+                                            y: cy + datum_frame.shift_y,
                                             z: z_stage,
                                             dia: Some(stage.dia_mm),
                                             overlay_kind: Some("holder_ring".into()),
@@ -12404,8 +12405,8 @@ fn validate_mill3(
                                     let z_tap_bot = eff_z_top - tap_depth;
                                     report.attach_last_location(DiagnosticLocation {
                                         setup_index: None,
-                                        x: px,
-                                        y: py,
+                                        x: px + datum_frame.shift_x,
+                                        y: py + datum_frame.shift_y,
                                         z: z_tap_bot,
                                         dia: Some(pilot_dia),
                                         overlay_kind: Some("tap_cone".into()),
@@ -12436,8 +12437,8 @@ fn validate_mill3(
                                     let z_hole_bot = eff_z_top - pilot_depth;
                                     report.attach_last_location(DiagnosticLocation {
                                         setup_index: None,
-                                        x: px,
-                                        y: py,
+                                        x: px + datum_frame.shift_x,
+                                        y: py + datum_frame.shift_y,
                                         z: z_hole_bot + cone_h * 0.5,
                                         dia: Some(pilot_dia),
                                         overlay_kind: Some("tap_cone".into()),

@@ -2401,6 +2401,8 @@ fn replay_mill3_gcode_gouges(
                             }
                             let k = (step_index, op_kind_str.clone(), rule);
                             if worst_map.get(&k).is_none_or(|c| depth > c.depth_mm) {
+                                let gx = sx + datum_shift_x;
+                                let gy = sy + datum_shift_y;
                                 worst_map.insert(
                                     k,
                                     WorstGouge {
@@ -2413,8 +2415,8 @@ fn replay_mill3_gcode_gouges(
                                         gcode_line,
                                         program_key: program_key.into(),
                                         position_xyz: [
-                                            (sx * 1000.0).round() / 1000.0,
-                                            (sy * 1000.0).round() / 1000.0,
+                                            (gx * 1000.0).round() / 1000.0,
+                                            (gy * 1000.0).round() / 1000.0,
                                             (sz * 1000.0).round() / 1000.0,
                                         ],
                                     },
