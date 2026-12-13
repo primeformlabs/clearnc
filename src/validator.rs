@@ -727,7 +727,124 @@ pub fn validate_program_for_machine(
         validate_mill3(prog, m_ref, report);
     }
 
+    validate_finish_profile_zero_wall_stock(prog, report);
+
     enrich_diagnostics_hierarchy(prog, report);
+}
+
+/// Advisory safety net: warn when a finishing `profile_inside` (`leave_wall == 0mm`) follows a
+/// `pocket` in the same setup on the exact same contour/boundary (same workplane, transform, and
+/// overlapping Z range) where the prior `pocket` had `leave_wall == 0mm` and no other operation
+/// left wall stock on that contour.
+fn validate_finish_profile_zero_wall_stock(prog: &ExpandedProgram, report: &mut ValidationReport) {
+    struct ContourWallCut {
+        z_lo: f64,
+        z_hi: f64,
+        leave_wall: f64,
+        is_pocket: bool,
+    }
+
+    for setup in &prog.setups {
+        let mut prior_cuts: HashMap<(Option<String>, (i64, i64, i64, i64, i64, i64), String), Vec<ContourWallCut>> =
+            HashMap::new();
+
+        for step in &setup.steps {
+            for op in &step.ops {
+                let is_pocket = op.kind == "pocket";
+                let is_profile_inside = op.kind == "profile_inside";
+                let is_stock_tracking_op = matches!(
+                    op.kind.as_str(),
+                    "pocket" | "rest_pocket" | "level_rough" | "profile_inside"
+                );
+                if !is_stock_tracking_op {
+                    continue;
+                }
+
+                let Some(contour_name) = op
+                    .fields
+                    .get("boundary")
+                    .or_else(|| op.fields.get("contour"))
+                    .and_then(EvalVal::as_str)
+                else {
+                    continue;
+                };
+
+                let (_, z_top, z_bot, _) = compute_op_depth_and_immersion(op, 0.0);
+                let z_lo = z_top.min(z_bot);
+                let z_hi = z_top.max(z_bot);
+                if z_hi - z_lo <= 1e-4 {
+                    continue;
+                }
+
+                let leave_wall = q_val(op.fields.get("leave_wall"), &[Dimension::Length])
+                    .unwrap_or(0.0)
+                    .max(0.0);
+                let leave_stock = q_val(op.fields.get("leave_stock"), &[Dimension::Length])
+                    .unwrap_or(0.0)
+                    .max(0.0);
+                let eff_leave_wall = if op.fields.contains_key("leave_wall") {
+                    leave_wall
+                } else {
+                    leave_stock
+                };
+
+                let t = &op.transform;
+                let transform_key = (
+                    (t.a * 1e4).round() as i64,
+                    (t.b * 1e4).round() as i64,
+                    (t.tx * 1e3).round() as i64,
+                    (t.c * 1e4).round() as i64,
+                    (t.d * 1e4).round() as i64,
+                    (t.ty * 1e3).round() as i64,
+                );
+                let wp_key = op.work_plane.as_ref().map(|w| w.name.clone());
+                let key = (wp_key, transform_key, contour_name.to_string());
+
+                let is_rest_profile = op.fields.contains_key("from_tool")
+                    || op.fields.contains_key("prev_tool")
+                    || op.fields.contains_key("prev_tool_dia");
+
+                if is_profile_inside && !step.already_done && !is_rest_profile && eff_leave_wall <= 1e-5 {
+                    if let Some(records) = prior_cuts.get(&key) {
+                        let mut has_zero_stock_pocket = false;
+                        let mut any_prior_left_stock = false;
+                        for rec in records {
+                            // Require strict axial overlap (not merely touching at a Z boundary plane)
+                            if rec.z_lo < z_hi - 1e-4 && z_lo < rec.z_hi - 1e-4 {
+                                if rec.leave_wall > 1e-5 {
+                                    any_prior_left_stock = true;
+                                } else if rec.is_pocket {
+                                    has_zero_stock_pocket = true;
+                                }
+                            }
+                        }
+                        if has_zero_stock_pocket && !any_prior_left_stock {
+                            report.add_warning(
+                                "CNC-W01",
+                                "finish_profile_zero_wall_stock",
+                                format!(
+                                    "Inside profile on '{contour_name}' has 0 mm wall allowance left — prior pocket already cut to finished wall size (add leave_wall to the pocket if you intend a finishing cut)."
+                                ),
+                                Some(op.span),
+                                Some(&setup.title),
+                                Some(&step.title),
+                                Some("Add e.g. `leave_wall: 0.2mm` to the prior `pocket` operation if you intend `profile_inside` to take a finishing wall pass."),
+                            );
+                        }
+                    }
+                }
+
+                if is_pocket || eff_leave_wall > 1e-5 {
+                    prior_cuts.entry(key).or_default().push(ContourWallCut {
+                        z_lo,
+                        z_hi,
+                        leave_wall: eff_leave_wall,
+                        is_pocket,
+                    });
+                }
+            }
+        }
+    }
 }
 
 /// Populate 1-based `setup_index`, 1-based `step_index`, optional `stage_name`, and

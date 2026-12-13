@@ -19,9 +19,12 @@ import { fileURLToPath } from 'node:url';
 
 import {
   ClearNCHealthPanel,
+  AUTO_STRIPPABLE_CUTTING_KEYS,
   findOpBlockForLine,
   scanTopLevelBlockParams,
   removeParamFromOpLine,
+  isNonZeroAllowanceDiff,
+  canOmitExplicitDiff,
   isDiffCleanable,
   cleanRedundantParamsInSource,
   shouldShowAutoDefaultsCard,
@@ -795,6 +798,111 @@ test('findOpBlockForLine & scanTopLevelBlockParams handle CRLF sources', () => {
   const r = removeParamFromOpLine(crlf, 2, 'step_over');
   assert.equal(r.changed, true);
   assert.equal(r.source, '  step "A" {\r\n    pocket { boundary: b1, feed: 400 mm/min }\r\n  }\r\n');
+});
+
+test('UI defense-in-depth never offers Use Auto / Omit on non-zero leave_wall or leave_floor diffs', () => {
+  // Confirm AUTO_STRIPPABLE_CUTTING_KEYS strictly excludes leave_wall & leave_floor
+  assert.equal(AUTO_STRIPPABLE_CUTTING_KEYS.has('leave_wall'), false);
+  assert.equal(AUTO_STRIPPABLE_CUTTING_KEYS.has('leave_floor'), false);
+
+  const customWall = {
+    key: 'leave_wall',
+    user_value: '0.25mm',
+    auto_value: '0mm',
+    delta_pct: null,
+    verdict: 'custom',
+    source_origin: 'op',
+    cleanable: true, // even a corrupt/legacy cleanable=true must be blocked!
+  };
+  const customFloor = {
+    key: 'leave_floor',
+    user_value: '0.1mm',
+    auto_value: '0mm',
+    delta_pct: null,
+    verdict: 'conservative',
+    source_origin: 'op',
+    cleanable: false,
+  };
+  const zeroWallSame = {
+    key: 'leave_wall',
+    user_value: '0mm',
+    auto_value: '0mm',
+    delta_pct: 0,
+    verdict: 'same',
+    source_origin: 'op',
+    cleanable: true,
+  };
+
+  assert.equal(isNonZeroAllowanceDiff(customWall), true);
+  assert.equal(isNonZeroAllowanceDiff(customFloor), true);
+  assert.equal(isNonZeroAllowanceDiff(zeroWallSame), false);
+
+  assert.equal(isDiffCleanable(customWall), false);
+  assert.equal(isDiffCleanable(customFloor), false);
+  assert.equal(isDiffCleanable(zeroWallSame), true);
+
+  assert.equal(canOmitExplicitDiff(customWall, true), false);
+  assert.equal(canOmitExplicitDiff(customFloor, true), false);
+  assert.equal(canOmitExplicitDiff(zeroWallSame, true), true);
+
+  // _renderAutoDefaultsCard must NEVER render a [Use Auto] button for non-zero leave_wall/leave_floor!
+  const stubMount = {
+    innerHTML: '',
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  };
+  const minimalReport = {
+    material_family: 'Aluminum',
+    material_input: '6061-T6',
+    machine_name: 'Haas VF-2',
+    machine_power_kw: 15,
+    peak_load_pct: 20,
+    peak_deflection_um: 4,
+    total_cycle_s: 15,
+    optimal_count: 1,
+    caution_count: 0,
+    risk_count: 0,
+    ops: [],
+  };
+  const legacyAllowanceAudit = {
+    total_ops: 1,
+    redundant_count: 0,
+    conservative_count: 0,
+    aggressive_count: 0,
+    custom_count: 2,
+    auto_applied_count: 0,
+    step_suggestions: [],
+    ops: [
+      {
+        setup_index: 1,
+        step_index: 1,
+        op_index: 1,
+        op_kind: 'pocket',
+        source_line: 1,
+        tool_name: 'em_10',
+        auto_applied: [],
+        explicit_diffs: [customWall, customFloor],
+      },
+    ],
+  };
+
+  const panel = new ClearNCHealthPanel(stubMount);
+  panel.autoDefaultsExpanded = true;
+  panel.setReport(minimalReport, legacyAllowanceAudit);
+  assert.ok(!stubMount.innerHTML.includes('ad-use-auto-btn'), 'Non-zero leave_wall/leave_floor must never render Use Auto button');
+  assert.ok(!stubMount.innerHTML.includes('data-key="leave_wall"'));
+  assert.ok(!stubMount.innerHTML.includes('data-key="leave_floor"'));
+
+  // Editor index spans also mark canOmit: false & cleanable: false on non-zero leave_wall/leave_floor
+  const lineSrc = 'pocket { tool: em_10, boundary: c1, leave_wall: 0.25mm, leave_floor: 0.1mm }';
+  const idx = buildAutoDefaultsEditorIndex(lineSrc, legacyAllowanceAudit);
+  assert.equal(idx.redundantCount, 0);
+  const spans = idx.diffSpansByLine.get(1) || [];
+  assert.equal(spans.length, 2);
+  for (const sp of spans) {
+    assert.equal(sp.cleanable, false);
+    assert.equal(sp.canOmit, false);
+  }
 });
 
 console.log(`All ${passed} Auto-Defaults UI tests passed!`);

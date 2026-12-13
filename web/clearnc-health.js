@@ -649,16 +649,50 @@ export function removeParamFromOpLine(source, lineNum, key, options = {}) {
   return { source: next, changed: next !== source };
 }
 
+const PROCESS_INTENT_ALLOWANCE_KEYS = new Set(['leave_wall', 'leave_floor']);
+
+/**
+ * Returns true when a diff entry represents an intentional non-zero wall/floor
+ * stock allowance (`leave_wall` / `leave_floor` with `verdict !== 'same'`).
+ * Such entries encode machining process intent (stock left for finishing)
+ * and must NEVER be auto-cleaned or offered a `[Use Auto]` / `[Omit & Use Auto]` button.
+ */
+export function isNonZeroAllowanceDiff(diff) {
+  if (!diff || !PROCESS_INTENT_ALLOWANCE_KEYS.has(diff.key)) return false;
+  return diff.verdict !== 'same';
+}
+
+/**
+ * Determine whether an explicit param diff row or editor hover card may offer an
+ * `[Omit & Use Auto]` / `[Use Auto]` button.
+ * Defense-in-depth: never permits omitting `comp_mode` or non-zero
+ * `leave_wall` / `leave_floor` process-intent allowances (`verdict !== 'same'`).
+ */
+export function canOmitExplicitDiff(diff, isCleanable = isDiffCleanable(diff)) {
+  if (!diff || !diff.key) return false;
+  if (diff.key === 'comp_mode') return false;
+  if (isNonZeroAllowanceDiff(diff)) return false;
+  const isInlineOp =
+    diff.inline_removable !== false &&
+    (diff.inline_removable === true || diff.source_origin === 'op');
+  if (!isInlineOp) return false;
+  return diff.verdict === 'same'
+    ? Boolean(isCleanable)
+    : AUTO_STRIPPABLE_CUTTING_KEYS.has(diff.key);
+}
+
 /**
  * Determine whether an `ExplicitParamDiff` is provably safe for `Clean Redundant` to strip
  * with zero G-code / cycle-time drift.
  *
  * - Never strips `comp_mode` (shop-floor G41/G42 cutter compensation setting).
+ * - Never strips non-zero `leave_wall` / `leave_floor` process-intent allowances (`verdict !== 'same'`).
  * - Trusts the backend's closed-loop shadow-verified `diff.cleanable` boolean when present.
  * - Falls back to strict `<= 0.5%` tolerance for legacy WASM payloads without `cleanable`.
  */
 export function isDiffCleanable(diff) {
   if (!diff || !diff.key || diff.key === 'comp_mode') return false;
+  if (isNonZeroAllowanceDiff(diff)) return false;
   if (typeof diff.cleanable === 'boolean') return diff.cleanable;
   return (
     diff.verdict === 'same' &&
@@ -2246,6 +2280,7 @@ export function buildAutoDefaultsEditorIndex(source, audit) {
         : ((lineStarts[startLoc.line] ?? source.length) - lineStarts[startLoc.line - 1]);
 
       const cleanable = lineCleanableKeys.includes(diff.key);
+      const canOmit = canOmitExplicitDiff(diff, cleanable);
 
       if (!diffSpansByLine.has(startLoc.line)) {
         diffSpansByLine.set(startLoc.line, []);
@@ -2258,6 +2293,7 @@ export function buildAutoDefaultsEditorIndex(source, audit) {
         op,
         diff,
         cleanable,
+        canOmit,
       });
 
       if (cleanable) {
@@ -3989,12 +4025,7 @@ export class ClearNCHealthPanel {
                                   (diff.inline_removable === true || diff.source_origin === 'op');
                                 const isRowCleanable =
                                   isDiffCleanable(diff) && lineCleanableKeys.includes(diff.key);
-                                const canOmit =
-                                  isInlineOp &&
-                                  diff.key !== 'comp_mode' &&
-                                  (diff.verdict === 'same'
-                                    ? isRowCleanable
-                                    : AUTO_STRIPPABLE_CUTTING_KEYS.has(diff.key));
+                                const canOmit = canOmitExplicitDiff(diff, isRowCleanable);
                                 const originNote =
                                   diff.source_origin === 'step_default'
                                     ? 'step default'
