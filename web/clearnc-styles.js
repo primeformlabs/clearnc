@@ -2769,13 +2769,15 @@ export const STUDIO_CSS = /* css */ `
 .viz-hud-br {
   bottom: 10px;
   right: 10px;
-  max-width: calc(42% - 14px);
+  max-width: calc(56% - 14px);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  font-size: 10px;
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.01em;
   color: var(--text-muted);
-  padding: 4px 8px;
+  padding: 4px 9px;
 }
 
 .viz-crash-pill {
@@ -5772,6 +5774,11 @@ select.btn-ide option {
   font-family: var(--font-mono);
   font-size: 11px;
   font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  max-width: min(460px, 86vw);
+  overflow: hidden;
+  text-overflow: ellipsis;
   cursor: pointer;
   box-shadow: 0 4px 14px rgba(0, 0, 0, 0.25);
   backdrop-filter: blur(4px);

@@ -389,6 +389,10 @@ export class ClearNCStudioElement extends HTMLElement {
     this._typingDebounceMs = 500;
     this._reqSeq = 0;
     this._compileSeq = 0;
+    this._exactSessionSeq = 0;
+    this._exactSessionId = 0;
+    this._exactSessionMode = 'plan';
+    this._lastExactSessionReq = null;
     this._preserveVizResOnNextFlush = false;
     this._compileState = 'idle'; // 'idle' | 'pending' | 'compiling'
     this._dirtyPanels = {
@@ -588,6 +592,7 @@ export class ClearNCStudioElement extends HTMLElement {
     this._teamEditingIdleTimer = null;
     this._closeCloudModal();
     this._cleanupTeamSubscriptions();
+    this._teardownExactSession();
     this.teamClient?.disconnectWs?.();
     if (this._onBeforeUnload) {
       window.removeEventListener('beforeunload', this._onBeforeUnload);
@@ -1137,6 +1142,24 @@ export class ClearNCStudioElement extends HTMLElement {
       })
     );
 
+    // Start/refresh stateful WASM exact 3D session asynchronously without blocking initial compile UI paint
+    if (!isPreviewTier && sim && source && source.trim()) {
+      const exactReq = {
+        source,
+        controller: controller || null,
+        tool_offsets: toolOffsets,
+        optimize_tool_changes: this._optimizeToolChanges,
+        pickup_mode: this._pickupMode,
+        has_probe: this._pickupMode === 'probe',
+        ...(mill3Post ? { mill3_post: mill3Post } : {}),
+      };
+      this._lastExactSessionReq = { seq, req: exactReq };
+      const exactMode = this.visualizer?.simSource === 'gcode' ? 'gcode' : 'plan';
+      this._startExactSession(seq, exactReq, exactMode);
+    } else if (!isPreviewTier && !sim) {
+      this._teardownExactSession();
+    }
+
     // Run formal safety certification asynchronously whenever final G-code was generated
     if (!isPreviewTier && compJson?.gcode) {
       this._runCertification(seq, {
@@ -1150,6 +1173,51 @@ export class ClearNCStudioElement extends HTMLElement {
         ...(mill3Post ? { mill3_post: mill3Post } : {}),
       });
     }
+  }
+
+  _teardownExactSession() {
+    this._exactSessionSeq += 1;
+    const prevId = this._exactSessionId;
+    this._exactSessionId = 0;
+    if (this.visualizer && typeof this.visualizer.clearExactSession === 'function') {
+      this.visualizer.clearExactSession({ free: true });
+    } else if (prevId > 0 && typeof ClearNCWasm.freeExactSession === 'function') {
+      try {
+        ClearNCWasm.freeExactSession(prevId);
+      } catch (_e) { /* ignore */ }
+    }
+  }
+
+  async _startExactSession(compileSeq, reqBase, mode = 'plan') {
+    if (typeof ClearNCWasm.createExactSession !== 'function') return;
+    const sessionSeq = ++this._exactSessionSeq;
+    const effectiveMode = mode === 'gcode' ? 'gcode' : 'plan';
+    try {
+      const res = await ClearNCWasm.createExactSession({
+        ...(reqBase || {}),
+        mode: effectiveMode,
+      });
+      const sessionId = Number(res?.sessionId ?? res?.session_id ?? 0) || 0;
+      if (sessionId <= 0) return;
+      if (sessionSeq !== this._exactSessionSeq || compileSeq !== this._compileSeq) {
+        try {
+          ClearNCWasm.freeExactSession?.(sessionId);
+        } catch (_e) { /* ignore */ }
+        return;
+      }
+      this._exactSessionId = sessionId;
+      this._exactSessionMode = effectiveMode;
+      this.visualizer?.setExactSession?.(ClearNCWasm, sessionId);
+    } catch (_err) {
+      // Graceful fallback: visualizer continues rendering cleanly if exact session is unavailable
+    }
+  }
+
+  _onVisualizerSimSourceChange(nextSource) {
+    const desiredMode = nextSource === 'gcode' ? 'gcode' : 'plan';
+    if (!this._lastExactSessionReq) return;
+    if (this._exactSessionId > 0 && this._exactSessionMode === desiredMode) return;
+    this._startExactSession(this._lastExactSessionReq.seq, this._lastExactSessionReq.req, desiredMode);
   }
 
   async _runResolutionUpgrade(seq, { source, controller, toolOffsets, mill3Post, toolSetup, targetResolution }) {
@@ -1931,15 +1999,6 @@ export class ClearNCStudioElement extends HTMLElement {
                 <button type="button" data-probe-btn="manual" class="active">Manual</button>
                 <button type="button" data-probe-btn="guided_macro">Guided Macro</button>
                 <button type="button" data-probe-btn="probe">With Probe</button>
-              </div>
-            </div>
-
-            <div class="m-job-sec">
-              <div class="m-job-sec-label">Simulation Quality</div>
-              <div class="m-seg" role="group" aria-label="Simulation Quality">
-                <button type="button" data-m-res="standard" class="active">Standard</button>
-                <button type="button" data-m-res="high">High</button>
-                <button type="button" data-m-res="ultra">Ultra</button>
               </div>
             </div>
           </div>
@@ -2995,12 +3054,8 @@ export class ClearNCStudioElement extends HTMLElement {
     this.visualizer = new ClearNCVisualizer(this.vizMountEl, {
       theme: this._theme,
       resolution: this._resolution,
-      onResolutionChange: (res) => {
-        this._resolution = res;
-        this._userPickedResolution = true;
-        this._preserveVizPosOnNextFlush = true;
-        this._syncMobileResolutionToggle();
-        this.compileNow();
+      onSimSourceChange: (nextSource) => {
+        this._onVisualizerSimSourceChange(nextSource);
       },
       onStepDeviationChange: (dev) => {
         if (this._lastStepSummary) {
@@ -13106,20 +13161,6 @@ export class ClearNCStudioElement extends HTMLElement {
       this.compileNow();
     });
     this.mJobSheetEl?.addEventListener('click', (e) => {
-      const resBtn = e.target.closest('[data-m-res]');
-      if (resBtn) {
-        const res = resBtn.dataset.mRes;
-        if (['standard', 'high', 'ultra'].includes(res)) {
-          this._userPickedResolution = true;
-          this._resolution = res;
-          this._preserveVizPosOnNextFlush = true;
-          this.visualizer?.setResolution?.(res);
-          this._syncMobileResolutionToggle();
-          this.compileNow();
-          this._showToast(`Simulation quality: ${res.charAt(0).toUpperCase() + res.slice(1)}`);
-        }
-        return;
-      }
       const actBtn = e.target.closest('[data-m-action]');
       if (!actBtn) return;
       const act = actBtn.dataset.mAction;

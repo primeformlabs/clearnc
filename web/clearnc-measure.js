@@ -468,6 +468,749 @@ export function raycastTriangleMesh(ray, triData, triVertCount, stride = 9, cach
   };
 }
 
+/* ===== EXACT TRIANGLE-BVH RAYCASTER & ANALYTICAL FEATURE SNAPPING (v0.25.0) ===== */
+
+const _exactBvhCache = new WeakMap();
+const EXACT_BVH_LEAF_SIZE = 8;
+
+function _intersectRayNodeAABB(ox, oy, oz, invDx, invDy, invDz, bounds, bOff, bestT) {
+  let tMin = -Infinity;
+  let tMax = bestT;
+
+  if (invDx === Infinity) {
+    if (ox < bounds[bOff] - 1e-5 || ox > bounds[bOff + 3] + 1e-5) return Infinity;
+  } else {
+    let a = (bounds[bOff] - ox) * invDx;
+    let b = (bounds[bOff + 3] - ox) * invDx;
+    if (a > b) { const s = a; a = b; b = s; }
+    if (a > tMin) tMin = a;
+    if (b < tMax) tMax = b;
+    if (tMin > tMax) return Infinity;
+  }
+
+  if (invDy === Infinity) {
+    if (oy < bounds[bOff + 1] - 1e-5 || oy > bounds[bOff + 4] + 1e-5) return Infinity;
+  } else {
+    let a = (bounds[bOff + 1] - oy) * invDy;
+    let b = (bounds[bOff + 4] - oy) * invDy;
+    if (a > b) { const s = a; a = b; b = s; }
+    if (a > tMin) tMin = a;
+    if (b < tMax) tMax = b;
+    if (tMin > tMax) return Infinity;
+  }
+
+  if (invDz === Infinity) {
+    if (oz < bounds[bOff + 2] - 1e-5 || oz > bounds[bOff + 5] + 1e-5) return Infinity;
+  } else {
+    let a = (bounds[bOff + 2] - oz) * invDz;
+    let b = (bounds[bOff + 5] - oz) * invDz;
+    if (a > b) { const s = a; a = b; b = s; }
+    if (a > tMin) tMin = a;
+    if (b < tMax) tMax = b;
+    if (tMin > tMax) return Infinity;
+  }
+
+  return tMin;
+}
+
+/**
+ * Build a flat binary AABB BVH directly over an interleaved `ExactFrameBinary`
+ * triangle buffer (stride 9: x,y,z, nx,ny,nz, r,g,b).
+ */
+export function buildExactTriangleBvh(triData, triVertCount, stride = 9) {
+  const numTris = triData && triVertCount >= 3 ? Math.floor(Math.min(triVertCount, Math.floor(triData.length / stride)) / 3) : 0;
+  if (numTris <= 0) {
+    return {
+      triData,
+      triVertCount: 0,
+      numTris: 0,
+      nodeCount: 0,
+      bounds: new Float32Array(0),
+      leftFirst: new Int32Array(0),
+      triCount: new Int32Array(0),
+      triIndices: new Int32Array(0),
+    };
+  }
+
+  const triIndices = new Int32Array(numTris);
+  const triBounds = new Float32Array(numTris * 6);
+  const centroids = new Float32Array(numTris * 3);
+
+  for (let t = 0; t < numTris; t++) {
+    triIndices[t] = t;
+    const o0 = t * 3 * stride;
+    const o1 = o0 + stride;
+    const o2 = o1 + stride;
+    const x0 = triData[o0], y0 = triData[o0 + 1], z0 = triData[o0 + 2];
+    const x1 = triData[o1], y1 = triData[o1 + 1], z1 = triData[o1 + 2];
+    const x2 = triData[o2], y2 = triData[o2 + 1], z2 = triData[o2 + 2];
+    const bo = t * 6;
+    triBounds[bo] = Math.min(x0, x1, x2);
+    triBounds[bo + 1] = Math.min(y0, y1, y2);
+    triBounds[bo + 2] = Math.min(z0, z1, z2);
+    triBounds[bo + 3] = Math.max(x0, x1, x2);
+    triBounds[bo + 4] = Math.max(y0, y1, y2);
+    triBounds[bo + 5] = Math.max(z0, z1, z2);
+    const co = t * 3;
+    centroids[co] = (x0 + x1 + x2) / 3;
+    centroids[co + 1] = (y0 + y1 + y2) / 3;
+    centroids[co + 2] = (z0 + z1 + z2) / 3;
+  }
+
+  const maxNodes = Math.max(1, numTris * 2);
+  const bounds = new Float32Array(maxNodes * 6);
+  const leftFirst = new Int32Array(maxNodes);
+  const triCount = new Int32Array(maxNodes);
+  let nodeCount = 1;
+
+  const updateNodeBounds = (nodeIdx, first, count) => {
+    let minX = Infinity, minY = Infinity, minZ = Infinity;
+    let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+    for (let i = 0; i < count; i++) {
+      const bo = triIndices[first + i] * 6;
+      if (triBounds[bo] < minX) minX = triBounds[bo];
+      if (triBounds[bo + 1] < minY) minY = triBounds[bo + 1];
+      if (triBounds[bo + 2] < minZ) minZ = triBounds[bo + 2];
+      if (triBounds[bo + 3] > maxX) maxX = triBounds[bo + 3];
+      if (triBounds[bo + 4] > maxY) maxY = triBounds[bo + 4];
+      if (triBounds[bo + 5] > maxZ) maxZ = triBounds[bo + 5];
+    }
+    const no = nodeIdx * 6;
+    bounds[no] = minX;
+    bounds[no + 1] = minY;
+    bounds[no + 2] = minZ;
+    bounds[no + 3] = maxX;
+    bounds[no + 4] = maxY;
+    bounds[no + 5] = maxZ;
+  };
+
+  leftFirst[0] = 0;
+  triCount[0] = numTris;
+  updateNodeBounds(0, 0, numTris);
+
+  // Iterative stack-based top-down midpoint BVH construction
+  const buildStack = [0];
+  while (buildStack.length > 0) {
+    const nodeIdx = buildStack.pop();
+    const first = leftFirst[nodeIdx];
+    const count = triCount[nodeIdx];
+    if (count <= EXACT_BVH_LEAF_SIZE || nodeCount + 2 > maxNodes) continue;
+
+    let cMinX = Infinity, cMinY = Infinity, cMinZ = Infinity;
+    let cMaxX = -Infinity, cMaxY = -Infinity, cMaxZ = -Infinity;
+    for (let i = 0; i < count; i++) {
+      const co = triIndices[first + i] * 3;
+      const cx = centroids[co], cy = centroids[co + 1], cz = centroids[co + 2];
+      if (cx < cMinX) cMinX = cx;
+      if (cy < cMinY) cMinY = cy;
+      if (cz < cMinZ) cMinZ = cz;
+      if (cx > cMaxX) cMaxX = cx;
+      if (cy > cMaxY) cMaxY = cy;
+      if (cz > cMaxZ) cMaxZ = cz;
+    }
+
+    const ex = cMaxX - cMinX;
+    const ey = cMaxY - cMinY;
+    const ez = cMaxZ - cMinZ;
+    let axis = 0;
+    let extent = ex;
+    if (ey > extent) { axis = 1; extent = ey; }
+    if (ez > extent) { axis = 2; extent = ez; }
+    if (extent < 1e-7) continue;
+
+    const splitPos = (axis === 0 ? (cMinX + cMaxX) : axis === 1 ? (cMinY + cMaxY) : (cMinZ + cMaxZ)) * 0.5;
+    let i = first;
+    let j = first + count - 1;
+    while (i <= j) {
+      if (centroids[triIndices[i] * 3 + axis] < splitPos) {
+        i++;
+      } else {
+        const tmp = triIndices[i];
+        triIndices[i] = triIndices[j];
+        triIndices[j] = tmp;
+        j--;
+      }
+    }
+
+    let leftCount = i - first;
+    if (leftCount === 0 || leftCount === count) {
+      leftCount = count >> 1;
+    }
+    const rightCount = count - leftCount;
+
+    const leftIdx = nodeCount++;
+    const rightIdx = nodeCount++;
+    leftFirst[leftIdx] = first;
+    triCount[leftIdx] = leftCount;
+    leftFirst[rightIdx] = first + leftCount;
+    triCount[rightIdx] = rightCount;
+    updateNodeBounds(leftIdx, first, leftCount);
+    updateNodeBounds(rightIdx, first + leftCount, rightCount);
+
+    leftFirst[nodeIdx] = leftIdx;
+    triCount[nodeIdx] = 0; // internal node (right child is leftIdx + 1)
+
+    buildStack.push(rightIdx, leftIdx);
+  }
+
+  return {
+    triData,
+    triVertCount,
+    numTris,
+    nodeCount,
+    bounds: bounds.subarray(0, nodeCount * 6),
+    leftFirst: leftFirst.subarray(0, nodeCount),
+    triCount: triCount.subarray(0, nodeCount),
+    triIndices,
+  };
+}
+
+function getExactTriangleBvh(triData, triVertCount, stride = 9, cacheKeyObj = null) {
+  const key = cacheKeyObj && typeof cacheKeyObj === 'object' ? cacheKeyObj : triData;
+  if (key && typeof key === 'object') {
+    const cached = _exactBvhCache.get(key);
+    if (cached && cached.triData === triData && cached.triVertCount === triVertCount) {
+      return cached;
+    }
+  }
+  const bvh = buildExactTriangleBvh(triData, triVertCount, stride);
+  if (key && typeof key === 'object') {
+    _exactBvhCache.set(key, bvh);
+  }
+  return bvh;
+}
+
+/**
+ * Exact triangle-BVH raycaster operating directly on `ExactFrameBinary`'s `triData`
+ * (`Float32Array`, stride 9: x,y,z, nx,ny,nz, r,g,b).
+ * Returns closest hit `{ kind, x, y, z, world, normal, t, triIndex }` or null.
+ */
+export function raycastExactTriangleBvh(
+  ray,
+  triData,
+  triVertCount,
+  stride = 9,
+  cacheKeyObj = null,
+  kind = 'mill3'
+) {
+  if (!ray || !triData || triVertCount < 3) return null;
+  const bvh = getExactTriangleBvh(triData, triVertCount, stride, cacheKeyObj);
+  if (!bvh || bvh.nodeCount <= 0) return null;
+
+  const ox = ray.origin[0], oy = ray.origin[1], oz = ray.origin[2];
+  const dx = ray.dir[0], dy = ray.dir[1], dz = ray.dir[2];
+  const invDx = Math.abs(dx) > 1e-12 ? 1 / dx : Infinity;
+  const invDy = Math.abs(dy) > 1e-12 ? 1 / dy : Infinity;
+  const invDz = Math.abs(dz) > 1e-12 ? 1 / dz : Infinity;
+
+  const { bounds, leftFirst, triCount, triIndices } = bvh;
+  if (_intersectRayNodeAABB(ox, oy, oz, invDx, invDy, invDz, bounds, 0, Infinity) === Infinity) {
+    return null;
+  }
+
+  let bestT = Infinity;
+  let bestTri = -1;
+  let bestNx = 0, bestNy = 0, bestNz = 1;
+
+  const stack = new Int32Array(64);
+  let sp = 0;
+  stack[sp++] = 0;
+
+  while (sp > 0) {
+    const nodeIdx = stack[--sp];
+    const count = triCount[nodeIdx];
+    const lf = leftFirst[nodeIdx];
+    if (count > 0) {
+      for (let i = 0; i < count; i++) {
+        const tIdx = triIndices[lf + i];
+        const o0 = tIdx * 3 * stride;
+        const o1 = o0 + stride;
+        const o2 = o1 + stride;
+
+        const v0x = triData[o0], v0y = triData[o0 + 1], v0z = triData[o0 + 2];
+        const e1x = triData[o1] - v0x, e1y = triData[o1 + 1] - v0y, e1z = triData[o1 + 2] - v0z;
+        const e2x = triData[o2] - v0x, e2y = triData[o2 + 1] - v0y, e2z = triData[o2 + 2] - v0z;
+
+        const px = dy * e2z - dz * e2y;
+        const py = dz * e2x - dx * e2z;
+        const pz = dx * e2y - dy * e2x;
+        const det = e1x * px + e1y * py + e1z * pz;
+        if (Math.abs(det) < 1e-9) continue;
+
+        const invDet = 1 / det;
+        const tx = ox - v0x, ty = oy - v0y, tz = oz - v0z;
+        const u = (tx * px + ty * py + tz * pz) * invDet;
+        if (u < -1e-5 || u > 1 + 1e-5) continue;
+
+        const qx = ty * e1z - tz * e1y;
+        const qy = tz * e1x - tx * e1z;
+        const qz = tx * e1y - ty * e1x;
+        const v = (dx * qx + dy * qy + dz * qz) * invDet;
+        if (v < -1e-5 || u + v > 1 + 1e-5) continue;
+
+        const hitT = (e2x * qx + e2y * qy + e2z * qz) * invDet;
+        if (hitT < bestT) {
+          bestT = hitT;
+          bestTri = tIdx;
+          if (stride >= 6) {
+            const nx = triData[o0 + 3], ny = triData[o0 + 4], nz = triData[o0 + 5];
+            const nl = Math.hypot(nx, ny, nz);
+            if (nl > 1e-6) {
+              bestNx = nx / nl;
+              bestNy = ny / nl;
+              bestNz = nz / nl;
+              continue;
+            }
+          }
+          const cx = e1y * e2z - e1z * e2y;
+          const cy = e1z * e2x - e1x * e2z;
+          const cz = e1x * e2y - e1y * e2x;
+          const cl = Math.hypot(cx, cy, cz) || 1;
+          bestNx = cx / cl;
+          bestNy = cy / cl;
+          bestNz = cz / cl;
+        }
+      }
+    } else {
+      const leftIdx = lf;
+      const rightIdx = lf + 1;
+      const tL = _intersectRayNodeAABB(ox, oy, oz, invDx, invDy, invDz, bounds, leftIdx * 6, bestT);
+      const tR = _intersectRayNodeAABB(ox, oy, oz, invDx, invDy, invDz, bounds, rightIdx * 6, bestT);
+      if (tL <= tR) {
+        if (tR < bestT && sp < stack.length) stack[sp++] = rightIdx;
+        if (tL < bestT && sp < stack.length) stack[sp++] = leftIdx;
+      } else {
+        if (tL < bestT && sp < stack.length) stack[sp++] = leftIdx;
+        if (tR < bestT && sp < stack.length) stack[sp++] = rightIdx;
+      }
+    }
+  }
+
+  if (!Number.isFinite(bestT) || bestTri < 0) return null;
+  const hx = ox + dx * bestT;
+  const hy = oy + dy * bestT;
+  const hz = oz + dz * bestT;
+  return {
+    kind,
+    x: hx,
+    y: hy,
+    z: hz,
+    world: [hx, hy, hz],
+    normal: [bestNx, bestNy, bestNz],
+    t: bestT,
+    triIndex: bestTri,
+    source: 'part',
+    targetLabel: 'Part Surface',
+  };
+}
+
+/**
+ * Normalize `ExactFeatureIndex` JSON emitted by WASM (supports both Rust serde names
+ * `planar_faces`/`crease_edges` and compact aliases `planes`/`edges`).
+ */
+export function normalizeExactFeatureIndex(raw) {
+  if (!raw || typeof raw !== 'object') {
+    return { planes: [], cylinders: [], chamfers: [], edges: [] };
+  }
+  const rawPlanes = Array.isArray(raw.planar_faces)
+    ? raw.planar_faces
+    : Array.isArray(raw.planes)
+      ? raw.planes
+      : [];
+  const rawCyls = Array.isArray(raw.cylinders) ? raw.cylinders : [];
+  const rawChamfers = Array.isArray(raw.chamfers) ? raw.chamfers : [];
+  const rawEdges = Array.isArray(raw.crease_edges)
+    ? raw.crease_edges
+    : Array.isArray(raw.edges)
+      ? raw.edges
+      : [];
+
+  const vec3 = (v, fallback = [0, 0, 0]) =>
+    Array.isArray(v) && v.length >= 3
+      ? [Number(v[0]) || 0, Number(v[1]) || 0, Number(v[2]) || 0]
+      : fallback;
+
+  const normVec3 = (v, fallback = [0, 0, 1]) => {
+    const a = vec3(v, fallback);
+    const l = Math.hypot(a[0], a[1], a[2]);
+    return l > 1e-9 ? [a[0] / l, a[1] / l, a[2] / l] : fallback;
+  };
+
+  const planes = rawPlanes.map((p) => ({
+    normal: normVec3(p?.normal, [0, 0, 1]),
+    origin: vec3(p?.origin_mm ?? p?.origin ?? p?.point, [0, 0, 0]),
+    areaMm2: Number(p?.area_mm2 ?? p?.area ?? 0) || 0,
+    tag: Number(p?.tag ?? 0) || 0,
+  }));
+
+  const cylinders = rawCyls
+    .map((c) => {
+      const radius = Number(c?.radius_mm ?? c?.radius ?? (c?.diameter_mm != null ? c.diameter_mm * 0.5 : 0)) || 0;
+      const axialMin = Number(c?.axial_min_mm ?? c?.axial_min ?? 0) || 0;
+      const axialMax = Number(c?.axial_max_mm ?? c?.axial_max ?? axialMin) || 0;
+      return {
+        axis: normVec3(c?.axis, [0, 0, 1]),
+        center: vec3(c?.center_mm ?? c?.center, [0, 0, 0]),
+        radiusMm: radius,
+        diameterMm: radius * 2,
+        axialMinMm: Math.min(axialMin, axialMax),
+        axialMaxMm: Math.max(axialMin, axialMax),
+        isBore: c?.is_bore !== undefined ? Boolean(c.is_bore) : true,
+        tag: Number(c?.tag ?? 3) || 3,
+      };
+    })
+    .filter((c) => c.radiusMm > 1e-4);
+
+  const chamfers = rawChamfers.map((ch) => {
+    const normal = normVec3(ch?.normal, [0, 0.70710678, 0.70710678]);
+    let bevelDeg = Number(ch?.bevel_angle_deg ?? ch?.angle_deg);
+    if (!Number.isFinite(bevelDeg) || bevelDeg <= 0) {
+      // Angle of bevel relative to vertical Z axis
+      bevelDeg = (Math.acos(clamp(Math.abs(normal[2]), 0, 1)) * 180) / Math.PI;
+    }
+    return {
+      normal,
+      origin: vec3(ch?.origin_mm ?? ch?.origin ?? ch?.point, [0, 0, 0]),
+      bevelAngleDeg: bevelDeg,
+      areaMm2: Number(ch?.area_mm2 ?? ch?.area ?? 0) || 0,
+    };
+  });
+
+  const edges = rawEdges
+    .map((e) => ({
+      a: vec3(e?.a_mm ?? e?.a, null),
+      b: vec3(e?.b_mm ?? e?.b, null),
+      dihedralDeg: Number(e?.dihedral_deg ?? 90) || 90,
+    }))
+    .filter((e) => e.a && e.b);
+
+  return { planes, cylinders, chamfers, edges };
+}
+
+function _buildSteepestSlopeEdge(point, normal, refAxis = [0, 0, 1], halfLen = 4.0) {
+  const nx = normal[0], ny = normal[1], nz = normal[2];
+  const dot = refAxis[0] * nx + refAxis[1] * ny + refAxis[2] * nz;
+  let tx = refAxis[0] - dot * nx;
+  let ty = refAxis[1] - dot * ny;
+  let tz = refAxis[2] - dot * nz;
+  let tl = Math.hypot(tx, ty, tz);
+  if (tl < 1e-4) {
+    // Normal is parallel to refAxis -> pick perpendicular horizontal tangent
+    const alt = Math.abs(nx) < 0.8 ? [1, 0, 0] : [0, 1, 0];
+    const ad = alt[0] * nx + alt[1] * ny + alt[2] * nz;
+    tx = alt[0] - ad * nx;
+    ty = alt[1] - ad * ny;
+    tz = alt[2] - ad * nz;
+    tl = Math.hypot(tx, ty, tz) || 1;
+  }
+  tx /= tl; ty /= tl; tz /= tl;
+  return {
+    a: [point[0] - tx * halfLen, point[1] - ty * halfLen, point[2] - tz * halfLen],
+    b: [point[0] + tx * halfLen, point[1] + ty * halfLen, point[2] + tz * halfLen],
+  };
+}
+
+function _formatExactHit(pt, { kind, depth, label, source, snapped, snapEdge = null, extra = null }) {
+  const [x, y, z] = pt;
+  if (kind === 'lathe3d') {
+    const r = Math.hypot(y, z);
+    return {
+      kind: 'lathe3d',
+      z: x,
+      r,
+      dia: r * 2,
+      rSigned: z >= 0 ? r : -r,
+      world: [x, y, z],
+      t: depth,
+      source,
+      targetLabel: label,
+      snapped,
+      snapEdge,
+      ...(extra || {}),
+    };
+  }
+  return {
+    kind,
+    x,
+    y,
+    z,
+    world: [x, y, z],
+    t: depth,
+    source,
+    targetLabel: label,
+    snapped,
+    snapEdge,
+    ...(extra || {}),
+  };
+}
+
+/**
+ * Snap a cursor/ray to analytical `ExactFeatureIndex` features:
+ * - Bore/boss cylinder centerlines & exact diameters (`Ø9.100 mm`)
+ * - Exact 45° chamfer bevel planes (with steepest-slope `snapEdge` & `planeNormal` for Angle mode)
+ * - Exact planar faces (projected onto analytical plane)
+ * - Exact crisp crease edges & endpoints
+ */
+export function snapToExactFeatures({
+  mx,
+  my,
+  projectFn,
+  exactFeatures,
+  surfaceHit = null,
+  snapPx = 10,
+  kind = 'mill3',
+  preferEdges = false,
+}) {
+  if (typeof projectFn !== 'function' || !exactFeatures) return null;
+  const idx = normalizeExactFeatureIndex(exactFeatures);
+  const surfT = surfaceHit && Number.isFinite(surfaceHit.t) ? surfaceHit.t : Infinity;
+  const occTol = 2.0;
+
+  // 1. Cylinder Bore / Boss Centerline & Diameter Snap (highest priority when near centerline or hitting bore wall)
+  let bestCyl = null;
+  let bestCylDist = Math.max(snapPx, 11);
+  for (let i = 0; i < idx.cylinders.length; i++) {
+    const cyl = idx.cylinders[i];
+    const [cx, cy, cz] = cyl.center;
+    const [ax, ay, az] = cyl.axis;
+    const pMin = [cx + ax * cyl.axialMinMm, cy + ay * cyl.axialMinMm, cz + az * cyl.axialMinMm];
+    const pMax = [cx + ax * cyl.axialMaxMm, cy + ay * cyl.axialMaxMm, cz + az * cyl.axialMaxMm];
+    const pMid = [
+      (pMin[0] + pMax[0]) * 0.5,
+      (pMin[1] + pMax[1]) * 0.5,
+      (pMin[2] + pMax[2]) * 0.5,
+    ];
+    const diaStr = `Ø${cyl.diameterMm.toFixed(3)} mm`;
+    const label = `${cyl.isBore ? 'Bore' : 'Boss'} ${diaStr}`;
+    const snapped = cyl.isBore ? 'bore_center' : 'boss_center';
+    const axisEdge = Math.hypot(pMax[0] - pMin[0], pMax[1] - pMin[1], pMax[2] - pMin[2]) > 0.2
+      ? { a: pMin, b: pMax, label: `${label} Axis`, source: 'part' }
+      : {
+          a: [cx - ax * 5, cy - ay * 5, cz - az * 5],
+          b: [cx + ax * 5, cy + ay * 5, cz + az * 5],
+          label: `${label} Axis`,
+          source: 'part',
+        };
+
+    // Check top/bottom/mid centerline points in screen space
+    for (const cPt of [pMax, pMin, pMid]) {
+      const sp = projectFn(cPt[0], cPt[1], cPt[2]);
+      if (!sp) continue;
+      const d = Math.hypot(mx - sp[0], my - sp[1]);
+      if (d <= bestCylDist && sp[2] <= surfT + Math.max(occTol, cyl.radiusMm * 2.2)) {
+        bestCylDist = d;
+        bestCyl = { pt: cPt, depth: sp[2], label, snapped, cyl, axisEdge };
+      }
+    }
+
+    // Also check if surfaceHit directly struck this cylinder's barrel wall -> offer centerline snap with diameter readout
+    if (surfaceHit && surfaceHit.source === 'part' && surfaceHit.world) {
+      const [hx, hy, hz] = surfaceHit.world;
+      const rx = hx - cx, ry = hy - cy, rz = hz - cz;
+      const s = rx * ax + ry * ay + rz * az;
+      if (s >= cyl.axialMinMm - 0.15 && s <= cyl.axialMaxMm + 0.15) {
+        const px = cx + ax * s, py = cy + ay * s, pz = cz + az * s;
+        const radialDist = Math.hypot(hx - px, hy - py, hz - pz);
+        const radTol = Math.max(0.12, cyl.radiusMm * 0.04);
+        if (Math.abs(radialDist - cyl.radiusMm) <= radTol) {
+          const spAxis = projectFn(px, py, pz);
+          if (spAxis) {
+            const dAxis = Math.hypot(mx - spAxis[0], my - spAxis[1]);
+            // Snap to bore/boss axis when cursor is within 1.35x snapPx of axis or on a small bore
+            if (dAxis <= Math.max(bestCylDist, snapPx * 1.35) || cyl.radiusMm <= 6.0) {
+              const effectiveD = Math.min(dAxis, snapPx * 0.65);
+              if (effectiveD < bestCylDist) {
+                bestCylDist = effectiveD;
+                bestCyl = { pt: [px, py, pz], depth: surfaceHit.t, label, snapped, cyl, axisEdge };
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (bestCyl) {
+    return _formatExactHit(bestCyl.pt, {
+      kind,
+      depth: bestCyl.depth,
+      label: bestCyl.label,
+      source: 'part',
+      snapped: bestCyl.snapped,
+      snapEdge: bestCyl.axisEdge,
+      extra: {
+        diameterMm: bestCyl.cyl.diameterMm,
+        radiusMm: bestCyl.cyl.radiusMm,
+        feature: {
+          kind: 'cylinder',
+          isBore: bestCyl.cyl.isBore,
+          diameterMm: bestCyl.cyl.diameterMm,
+          radiusMm: bestCyl.cyl.radiusMm,
+          axis: bestCyl.cyl.axis,
+          center: bestCyl.cyl.center,
+        },
+      },
+    });
+  }
+
+  // 2. Exact Chamfer Bevel Plane Snap (crucial for 0.3mm 45° chamfers & Angle mode!)
+  if (surfaceHit && surfaceHit.source === 'part' && surfaceHit.world && idx.chamfers.length > 0) {
+    const [hx, hy, hz] = surfaceHit.world;
+    const sn = surfaceHit.normal;
+    let matchedChamfer = null;
+    let bestChamferErr = 0.18;
+    for (let i = 0; i < idx.chamfers.length; i++) {
+      const ch = idx.chamfers[i];
+      const [nx, ny, nz] = ch.normal;
+      const [ox, oy, oz] = ch.origin;
+      const planeDist = Math.abs((hx - ox) * nx + (hy - oy) * ny + (hz - oz) * nz);
+      if (planeDist > bestChamferErr) continue;
+      if (sn) {
+        const ndot = Math.abs(sn[0] * nx + sn[1] * ny + sn[2] * nz);
+        if (ndot < 0.90) continue;
+      }
+      bestChamferErr = planeDist;
+      matchedChamfer = ch;
+    }
+    if (matchedChamfer) {
+      const [nx, ny, nz] = matchedChamfer.normal;
+      const [ox, oy, oz] = matchedChamfer.origin;
+      const signedDist = (hx - ox) * nx + (hy - oy) * ny + (hz - oz) * nz;
+      const projPt = [hx - signedDist * nx, hy - signedDist * ny, hz - signedDist * nz];
+      const slopeSeg = _buildSteepestSlopeEdge(projPt, matchedChamfer.normal, [0, 0, 1], 4.0);
+      const label = `Chamfer ${matchedChamfer.bevelAngleDeg.toFixed(1)}°`;
+      return _formatExactHit(projPt, {
+        kind,
+        depth: surfaceHit.t,
+        label,
+        source: 'part',
+        snapped: 'chamfer',
+        snapEdge: { a: slopeSeg.a, b: slopeSeg.b, label, source: 'part', planeNormal: matchedChamfer.normal },
+        extra: {
+          bevelAngleDeg: matchedChamfer.bevelAngleDeg,
+          planeNormal: matchedChamfer.normal,
+          feature: {
+            kind: 'chamfer',
+            bevelAngleDeg: matchedChamfer.bevelAngleDeg,
+            normal: matchedChamfer.normal,
+            origin: matchedChamfer.origin,
+          },
+        },
+      });
+    }
+  }
+
+  // 3. Exact Crisp Crease Edges & Corner Endpoints
+  if (idx.edges.length > 0) {
+    let bestCorner = null;
+    let bestCornerDist = Math.min(snapPx, preferEdges ? 7.5 : 9.5);
+    let bestEdge = null;
+    let bestEdgeDist = snapPx;
+
+    for (let i = 0; i < idx.edges.length; i++) {
+      const e = idx.edges[i];
+      const segLen = Math.hypot(e.b[0] - e.a[0], e.b[1] - e.a[1], e.b[2] - e.a[2]);
+      if (segLen < 0.05) continue;
+      const spA = projectFn(e.a[0], e.a[1], e.a[2]);
+      const spB = projectFn(e.b[0], e.b[1], e.b[2]);
+      if (!spA || !spB) continue;
+
+      const res = closestPointOnSeg2D(mx, my, spA[0], spA[1], spB[0], spB[1]);
+      if (res.dist <= bestEdgeDist) {
+        const depth = spA[2] + (spB[2] - spA[2]) * res.t;
+        if (depth <= surfT + occTol) {
+          bestEdgeDist = res.dist;
+          const pt = [
+            e.a[0] + (e.b[0] - e.a[0]) * res.t,
+            e.a[1] + (e.b[1] - e.a[1]) * res.t,
+            e.a[2] + (e.b[2] - e.a[2]) * res.t,
+          ];
+          bestEdge = {
+            pt,
+            depth,
+            label: 'Exact Edge',
+            snapped: 'edge',
+            snapEdge: segLen >= 0.3 ? { a: e.a, b: e.b, label: 'Exact Edge', source: 'part' } : null,
+          };
+        }
+      }
+
+      if (segLen >= 1.5) {
+        for (const endPt of [e.a, e.b]) {
+          const sp = endPt === e.a ? spA : spB;
+          const d = Math.hypot(mx - sp[0], my - sp[1]);
+          if (d <= bestCornerDist && sp[2] <= surfT + occTol) {
+            bestCornerDist = d;
+            bestCorner = { pt: endPt, depth: sp[2], label: 'Exact Corner', snapped: 'corner', snapEdge: null };
+          }
+        }
+      }
+    }
+
+    const chosen = (preferEdges && bestEdge && bestEdge.snapEdge && (!bestCorner || bestCornerDist > 5.5))
+      ? bestEdge
+      : (bestCorner || bestEdge);
+    if (chosen) {
+      return _formatExactHit(chosen.pt, {
+        kind,
+        depth: chosen.depth,
+        label: chosen.label,
+        source: 'part',
+        snapped: chosen.snapped,
+        snapEdge: chosen.snapEdge,
+      });
+    }
+  }
+
+  // 4. Exact Planar Face Projection (gives exact analytical Z/X/Y + planeNormal for Angle mode!)
+  if (surfaceHit && surfaceHit.source === 'part' && surfaceHit.world && idx.planes.length > 0) {
+    const [hx, hy, hz] = surfaceHit.world;
+    const sn = surfaceHit.normal;
+    let matchedPlane = null;
+    let bestPlaneErr = 0.10;
+    for (let i = 0; i < idx.planes.length; i++) {
+      const pl = idx.planes[i];
+      const [nx, ny, nz] = pl.normal;
+      const [ox, oy, oz] = pl.origin;
+      const planeDist = Math.abs((hx - ox) * nx + (hy - oy) * ny + (hz - oz) * nz);
+      if (planeDist > bestPlaneErr) continue;
+      if (sn) {
+        const ndot = Math.abs(sn[0] * nx + sn[1] * ny + sn[2] * nz);
+        if (ndot < 0.94) continue;
+      }
+      bestPlaneErr = planeDist;
+      matchedPlane = pl;
+    }
+    if (matchedPlane) {
+      const [nx, ny, nz] = matchedPlane.normal;
+      const [ox, oy, oz] = matchedPlane.origin;
+      const signedDist = (hx - ox) * nx + (hy - oy) * ny + (hz - oz) * nz;
+      const projPt = [hx - signedDist * nx, hy - signedDist * ny, hz - signedDist * nz];
+      const slopeSeg = _buildSteepestSlopeEdge(projPt, matchedPlane.normal, [0, 0, 1], 4.0);
+      const label = Math.abs(nz) > 0.98 ? 'Planar Face (XY)' : 'Planar Wall';
+      return _formatExactHit(projPt, {
+        kind,
+        depth: surfaceHit.t,
+        label,
+        source: 'part',
+        snapped: 'plane',
+        snapEdge: { a: slopeSeg.a, b: slopeSeg.b, label, source: 'part', planeNormal: matchedPlane.normal },
+        extra: {
+          planeNormal: matchedPlane.normal,
+          feature: {
+            kind: 'plane',
+            normal: matchedPlane.normal,
+            origin: matchedPlane.origin,
+            tag: matchedPlane.tag,
+          },
+        },
+      });
+    }
+  }
+
+  return null;
+}
+
 /**
  * Exact 3D Amanatides-Woo DDA voxel raycaster for 5-Axis / Mill-Turn volumetric voxel mode.
  */
@@ -3059,10 +3802,31 @@ export class MeasureController {
 
     if (s.kind === 'lathe3d') {
       const ray = screenToRay3D(s.cam, mx, my);
-      let partHit = raycastLathe3DCutaway(ray, s.L, s.od, s.id);
-      if (partHit) {
-        partHit.source = 'part';
-        partHit.targetLabel = partHit.surface === 'cutaway' ? 'Part Section' : 'Part Surface';
+      let partHit = null;
+      if (s.exactTriData && s.exactTriVertCount >= 3) {
+        const bvhHit = raycastExactTriangleBvh(ray, s.exactTriData, s.exactTriVertCount, 9, s.exactFrameKeyObj, 'lathe3d');
+        if (bvhHit) {
+          const r = Math.hypot(bvhHit.y, bvhHit.z);
+          partHit = {
+            kind: 'lathe3d',
+            z: bvhHit.x,
+            r,
+            dia: r * 2,
+            rSigned: bvhHit.z >= 0 ? r : -r,
+            world: bvhHit.world,
+            normal: bvhHit.normal,
+            t: bvhHit.t,
+            source: 'part',
+            targetLabel: 'Part Surface',
+          };
+        }
+      }
+      if (!partHit) {
+        partHit = raycastLathe3DCutaway(ray, s.L, s.od, s.id);
+        if (partHit) {
+          partHit.source = 'part';
+          partHit.targetLabel = partHit.surface === 'cutaway' ? 'Part Section' : 'Part Surface';
+        }
       }
 
       const fxData = showFx ? this._getSceneFixtures(s) : null;
@@ -3088,26 +3852,45 @@ export class MeasureController {
 
       const surfHit = (fxHit && (!partHit || fxHit.t < partHit.t - 1e-3)) ? fxHit : partHit;
       const projFn = typeof s.project === 'function' ? s.project : (x, y, z) => project3D(s.cam, x, y, z);
+      const exactSnap = s.exactFeatures && (!surfHit || surfHit.source !== 'fixture')
+        ? snapToExactFeatures({
+            mx,
+            my,
+            projectFn: projFn,
+            exactFeatures: s.exactFeatures,
+            surfaceHit: surfHit,
+            snapPx: 10,
+            kind: 'lathe3d',
+            preferEdges,
+          })
+        : null;
       const snapHit = fxData
         ? snapTo3DFeatures({
             mx,
             my,
             projectFn: projFn,
             fixtureFeatures: fxData.features,
+            partEdgeData: s.exactEdgeData || null,
+            partEdgeCount: s.exactEdgeCount || 0,
             surfaceHit: surfHit,
             snapPx: 9,
             kind: 'lathe3d',
             preferEdges,
           })
         : null;
-      const finalHit = snapHit || surfHit;
+      const finalHit =
+        (snapHit && snapHit.source === 'fixture' && (!exactSnap || snapHit.t <= exactSnap.t + 0.5))
+          ? snapHit
+          : (exactSnap || snapHit || surfHit);
       return finalHit ? { ...finalHit, mx, my } : null;
     }
 
     if (s.kind === 'mill3') {
       const ray = screenToRay3D(s.cam, mx, my);
       let partHit = null;
-      if (s.volTriData && s.volTriVertCount > 0) {
+      if (s.exactTriData && s.exactTriVertCount >= 3) {
+        partHit = raycastExactTriangleBvh(ray, s.exactTriData, s.exactTriVertCount, 9, s.exactFrameKeyObj, 'mill3');
+      } else if (s.volTriData && s.volTriVertCount > 0) {
         partHit = raycastTriangleMesh(ray, s.volTriData, s.volTriVertCount, 9, s.volMeshKeyObj);
       } else if (s.cadTriData && s.cadTriVertCount > 0) {
         partHit = raycastTriangleMesh(ray, s.cadTriData, s.cadTriVertCount, 9, s.cadMeshKeyObj);
@@ -3118,7 +3901,7 @@ export class MeasureController {
         partHit = raycastMillHeightfield(ray, s.M, heights, bottom);
       }
       if (partHit) {
-        partHit = { ...partHit, kind: 'mill3', source: 'part', targetLabel: 'Part Surface' };
+        partHit = { ...partHit, kind: 'mill3', source: 'part', targetLabel: partHit.targetLabel || 'Part Surface' };
       }
 
       const fxData = showFx ? this._getSceneFixtures(s) : null;
@@ -3131,13 +3914,25 @@ export class MeasureController {
         : partHit;
 
       const projFn = typeof s.project === 'function' ? s.project : (x, y, z) => project3D(s.cam, x, y, z);
+      const exactSnap = s.exactFeatures && (!surfHit || surfHit.source !== 'fixture')
+        ? snapToExactFeatures({
+            mx,
+            my,
+            projectFn: projFn,
+            exactFeatures: s.exactFeatures,
+            surfaceHit: surfHit,
+            snapPx: 10,
+            kind: 'mill3',
+            preferEdges,
+          })
+        : null;
       const snapHit = snapTo3DFeatures({
         mx,
         my,
         projectFn: projFn,
         fixtureFeatures: fxData ? fxData.features : null,
-        partEdgeData: s.partEdgeData || null,
-        partEdgeCount: s.partEdgeCount || 0,
+        partEdgeData: s.exactEdgeData || s.partEdgeData || null,
+        partEdgeCount: s.exactEdgeCount || s.partEdgeCount || 0,
         stockMin: s.M?.stock_min || null,
         stockMax: s.M?.stock_max || null,
         surfaceHit: surfHit,
@@ -3146,7 +3941,10 @@ export class MeasureController {
         preferEdges,
       });
 
-      const finalHit = snapHit || surfHit;
+      const finalHit =
+        (snapHit && snapHit.source === 'fixture' && (!exactSnap || snapHit.t <= exactSnap.t + 0.5))
+          ? snapHit
+          : (exactSnap || snapHit || surfHit);
       return finalHit ? { ...finalHit, mx, my } : null;
     }
 
@@ -3158,7 +3956,9 @@ export class MeasureController {
         : worldRay;
 
       let partHit = null;
-      if (s.cadTriData && s.cadTriVertCount > 0) {
+      if (s.exactTriData && s.exactTriVertCount >= 3) {
+        partHit = raycastExactTriangleBvh(partRay, s.exactTriData, s.exactTriVertCount, 9, s.exactFrameKeyObj, 'mill5');
+      } else if (s.cadTriData && s.cadTriVertCount > 0) {
         partHit = raycastTriangleMesh(partRay, s.cadTriData, s.cadTriVertCount, 9, s.cadMeshObj);
       } else if (s.curVoxels) {
         partHit = raycastVoxelGrid(partRay, s.M5, s.curVoxels);
@@ -3167,7 +3967,7 @@ export class MeasureController {
         partHit = raycastStockFallback(partRay, s.M5);
       }
       if (partHit) {
-        partHit = { ...partHit, kind: 'mill5', source: 'part', targetLabel: 'Part Surface' };
+        partHit = { ...partHit, kind: 'mill5', source: 'part', targetLabel: partHit.targetLabel || 'Part Surface' };
       }
 
       const fxData = showFx ? this._getSceneFixtures(s) : null;
@@ -3196,13 +3996,25 @@ export class MeasureController {
       const projPartFn = typeof s.projectPart === 'function'
         ? s.projectPart
         : (x, y, z) => project3D(s.cam, x, y, z);
+      const exactSnap = s.exactFeatures && (!surfHit || surfHit.source !== 'fixture')
+        ? snapToExactFeatures({
+            mx,
+            my,
+            projectFn: projPartFn,
+            exactFeatures: s.exactFeatures,
+            surfaceHit: surfHit,
+            snapPx: 10,
+            kind: 'mill5',
+            preferEdges,
+          })
+        : null;
       const snapHit = snapTo3DFeatures({
         mx,
         my,
         projectFn: projPartFn,
         fixtureFeatures: fxData ? fxData.features : null,
-        partEdgeData: s.cadEdgeData || null,
-        partEdgeCount: s.cadEdgeCount || 0,
+        partEdgeData: s.exactEdgeData || s.cadEdgeData || null,
+        partEdgeCount: s.exactEdgeCount || s.cadEdgeCount || 0,
         stockMin: s.M5?.stock_min || null,
         stockMax: s.M5?.stock_max || null,
         surfaceHit: surfHit,
@@ -3211,7 +4023,10 @@ export class MeasureController {
         preferEdges,
       });
 
-      const finalHit = snapHit || surfHit;
+      const finalHit =
+        (snapHit && snapHit.source === 'fixture' && (!exactSnap || snapHit.t <= exactSnap.t + 0.5))
+          ? snapHit
+          : (exactSnap || snapHit || surfHit);
       return finalHit ? { ...finalHit, isIntegrex: Boolean(s.isIntegrex), mx, my } : null;
     }
 
@@ -3254,7 +4069,18 @@ export class MeasureController {
     if (this.mode === 'angle') {
       const isEdgePick = Boolean(
         hit.snapEdge &&
-        (hit.snapped === 'edge' || hit.snapped === 'fixture_edge' || hit.snapped === 'od' || hit.snapped === 'id' || hit.snapped === 'face' || hit.snapped === 'shoulder')
+        (
+          hit.snapped === 'edge' ||
+          hit.snapped === 'fixture_edge' ||
+          hit.snapped === 'od' ||
+          hit.snapped === 'id' ||
+          hit.snapped === 'face' ||
+          hit.snapped === 'shoulder' ||
+          hit.snapped === 'chamfer' ||
+          hit.snapped === 'plane' ||
+          hit.snapped === 'bore_center' ||
+          hit.snapped === 'boss_center'
+        )
       );
       const completed = this.anglePts.length >= 3 || this.angleLines.length >= 2;
       if (completed || (this.anglePts.length === 0 && this.angleLines.length === 0)) {
@@ -3262,8 +4088,44 @@ export class MeasureController {
         this.anglePts = [hit];
         this.angleLines = isEdgePick ? [hit.snapEdge] : [];
       } else if (this.angleLines.length === 1 && this.anglePts.length === 1 && isEdgePick && !sameEdgeSeg(this.angleLines[0], hit.snapEdge)) {
-        // 2-line angle completed on 2nd distinct straight edge!
-        this.angleLines = [this.angleLines[0], hit.snapEdge];
+        // 2-line (or 2-plane dihedral, e.g., top face vs 45° chamfer bevel) angle completed!
+        const l0 = this.angleLines[0];
+        const l1 = hit.snapEdge;
+        if (l0.planeNormal && l1.planeNormal) {
+          // Construct two exact perpendicular-to-ridge tangent segments in the plane of both normals
+          // so `computeTwoLineAngle` reports the exact dihedral angle between the two faces (e.g. 45.00°)!
+          const n0 = l0.planeNormal;
+          const n1 = l1.planeNormal;
+          const mid = hit.world || this.anglePts[0]?.world || [0, 0, 0];
+          const ridge = [
+            n0[1] * n1[2] - n0[2] * n1[1],
+            n0[2] * n1[0] - n0[0] * n1[2],
+            n0[0] * n1[1] - n0[1] * n1[0],
+          ];
+          const rLen = Math.hypot(ridge[0], ridge[1], ridge[2]);
+          if (rLen > 1e-5) {
+            const rx = ridge[0] / rLen, ry = ridge[1] / rLen, rz = ridge[2] / rLen;
+            const d0 = [
+              n0[1] * rz - n0[2] * ry,
+              n0[2] * rx - n0[0] * rz,
+              n0[0] * ry - n0[1] * rx,
+            ];
+            const d1 = [
+              n1[1] * rz - n1[2] * ry,
+              n1[2] * rx - n1[0] * rz,
+              n1[0] * ry - n1[1] * rx,
+            ];
+            const half = 5.0;
+            this.angleLines = [
+              { a: [mid[0] - d0[0] * half, mid[1] - d0[1] * half, mid[2] - d0[2] * half], b: [mid[0] + d0[0] * half, mid[1] + d0[1] * half, mid[2] + d0[2] * half], label: l0.label, source: l0.source },
+              { a: [mid[0] - d1[0] * half, mid[1] - d1[1] * half, mid[2] - d1[2] * half], b: [mid[0] + d1[0] * half, mid[1] + d1[1] * half, mid[2] + d1[2] * half], label: l1.label, source: l1.source },
+            ];
+          } else {
+            this.angleLines = [l0, l1];
+          }
+        } else {
+          this.angleLines = [l0, l1];
+        }
         this.anglePts = [];
       } else if (this.anglePts.length === 1) {
         // Vertex point (2/3)

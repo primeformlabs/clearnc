@@ -18,6 +18,8 @@ import {
 } from './clearnc-cad.js?v=0.24.13';
 import {
   decodeStepCadMesh,
+  extractStepTrianglesFloat32,
+  parseExactStepDeviationSummary,
   computeStepDeviationAnalysis,
 } from './clearnc-step-preview.js?v=0.24.13';
 import {
@@ -28,6 +30,114 @@ import {
   buildLatheToolWebGLMesh,
 } from './clearnc-tools-viz.js?v=0.24.13';
 import { MeasureController } from './clearnc-measure.js?v=0.24.13';
+
+/* ===== FROZEN EXACT FRAME BINARY PROTOCOL (v0.25.0 — MAGIC "CNCE") ===== */
+
+export const EXACT_FRAME_MAGIC = 0x434e4345; // "CNCE" little-endian u32
+export const EXACT_FRAME_VERSION = 1;
+export const EXACT_FRAME_HEADER_BYTES = 32;
+export const EXACT_FRAME_FLAG_WATERTIGHT = 1;
+export const EXACT_FRAME_FLAG_LATHE = 2;
+export const EXACT_FRAME_FLAG_STEP_DEVIATION = 4;
+
+const _exactTextDecoder = typeof TextDecoder !== 'undefined' ? new TextDecoder('utf-8') : null;
+
+/**
+ * Zero-copy little-endian parser for `ExactFrameBinary` buffers returned by
+ * `ClearNCWasm.evalExactFrame` / `computeExactStepDeviation`.
+ *
+ * Layout (32-byte header + contiguous payload):
+ *   [0] u32 magic = 0x434E4345 ("CNCE")
+ *   [1] u32 version = 1
+ *   [2] u32 tri_count      -> triData  = tri_count * 27 f32s (stride 9: x,y,z,nx,ny,nz,r,g,b)
+ *   [3] u32 edge_count     -> edgeData = edge_count * 12 f32s (stride 6: x,y,z,r,g,b)
+ *   [4] u32 feature_json_len (UTF-8 bytes after edgeData)
+ *   [5] u32 flags          (bit0=watertight, bit1=lathe, bit2=step_deviation)
+ *   [6] f32 volume_cm3
+ *   [7] u32 seg_idx
+ */
+export function parseExactFrameBinary(arrayBuffer) {
+  if (!arrayBuffer) return null;
+  let buf = arrayBuffer;
+  let byteOffset = 0;
+  let byteLength = 0;
+  if (arrayBuffer instanceof ArrayBuffer) {
+    buf = arrayBuffer;
+    byteOffset = 0;
+    byteLength = arrayBuffer.byteLength;
+  } else if (ArrayBuffer.isView(arrayBuffer)) {
+    buf = arrayBuffer.buffer;
+    byteOffset = arrayBuffer.byteOffset;
+    byteLength = arrayBuffer.byteLength;
+  } else {
+    return null;
+  }
+  if (byteLength < EXACT_FRAME_HEADER_BYTES) return null;
+
+  const dv = new DataView(buf, byteOffset, byteLength);
+  const magic = dv.getUint32(0, true);
+  if (magic !== EXACT_FRAME_MAGIC) return null;
+
+  const version = dv.getUint32(4, true);
+  const triCount = dv.getUint32(8, true);
+  const edgeCount = dv.getUint32(12, true);
+  const featureJsonLen = dv.getUint32(16, true);
+  const flags = dv.getUint32(20, true);
+  const volumeCm3 = dv.getFloat32(24, true);
+  const segIdx = dv.getUint32(28, true);
+
+  const triBytes = triCount * 27 * 4;
+  const edgeBytes = edgeCount * 12 * 4;
+  const triOffset = EXACT_FRAME_HEADER_BYTES;
+  const edgeOffset = triOffset + triBytes;
+  const featOffset = edgeOffset + edgeBytes;
+  if (featOffset + featureJsonLen > byteLength) {
+    return null;
+  }
+
+  let triData;
+  let edgeData;
+  if (((byteOffset + triOffset) & 3) === 0) {
+    triData = new Float32Array(buf, byteOffset + triOffset, triCount * 27);
+    edgeData = new Float32Array(buf, byteOffset + edgeOffset, edgeCount * 12);
+  } else {
+    // Unaligned view fallback (copy to aligned buffer)
+    const triCopy = new Uint8Array(buf, byteOffset + triOffset, triBytes).slice();
+    const edgeCopy = new Uint8Array(buf, byteOffset + edgeOffset, edgeBytes).slice();
+    triData = new Float32Array(triCopy.buffer);
+    edgeData = new Float32Array(edgeCopy.buffer);
+  }
+
+  let features = null;
+  if (featureJsonLen > 0) {
+    try {
+      const jsonBytes = new Uint8Array(buf, byteOffset + featOffset, featureJsonLen);
+      const jsonStr = _exactTextDecoder
+        ? _exactTextDecoder.decode(jsonBytes)
+        : Buffer.from(jsonBytes.buffer, jsonBytes.byteOffset, jsonBytes.byteLength).toString('utf8');
+      features = JSON.parse(jsonStr);
+    } catch (_err) {
+      features = null;
+    }
+  }
+
+  return {
+    magic,
+    version,
+    triCount,
+    edgeCount,
+    featureJsonLen,
+    flags,
+    isWatertight: Boolean(flags & EXACT_FRAME_FLAG_WATERTIGHT),
+    isLathe: Boolean(flags & EXACT_FRAME_FLAG_LATHE),
+    hasStepDeviation: Boolean(flags & EXACT_FRAME_FLAG_STEP_DEVIATION),
+    volumeCm3: Number.isFinite(volumeCm3) ? volumeCm3 : 0,
+    segIdx,
+    triData,
+    edgeData,
+    features,
+  };
+}
 
 function clamp(v, lo, hi) {
   return Math.max(lo, Math.min(hi, v));
@@ -3028,6 +3138,26 @@ export class ClearNCVisualizer {
     this.onOrientPart = options.onOrientPart || null;
     this.onGcodeLineActive = options.onGcodeLineActive || (() => {});
     this.onDivergenceClick = options.onDivergenceClick || (() => {});
+    this.onSimSourceChange = options.onSimSourceChange || (() => {});
+
+    // Unified Physically Exact WASM Session & Single-Flight Frame Streaming State (v0.25.0)
+    this._exactClient = null;
+    this._exactSessionId = 0;
+    this._exactGen = 0;
+    this._exactFrame = null;
+    this._exactFrameSetupIdx = -1;
+    this._exactFrameKey = '';
+    this._exactAppliedKey = '';
+    this._exactInflight = false;
+    this._exactInflightKey = '';
+    this._exactPendingReq = null;
+    this._exactStepDevFrame = null;
+    this._exactStepDevSetupIdx = -1;
+    this._exactStepDevKey = '';
+    this._exactStepDevAppliedKey = '';
+    this._exactStepDevInflight = false;
+    this._exactStepDevPendingReq = null;
+    this._stepTrisCache = new WeakMap();
 
     this.simulation = null;
     this.planSimulation = null;
@@ -3255,19 +3385,7 @@ export class ClearNCVisualizer {
             <button type="button" class="viz-btn" data-cam="fit" title="Reset camera">Reset</button>
           </div>
           <div class="viz-topbar-group">
-            <select class="viz-select" data-el="render-mode" aria-label="3-Axis Render Mode" title="CAD B-Rep Solid or Voxel Height-Map">
-              <option value="cad" selected>CAD Solid</option>
-              <option value="voxel_standard">Voxel: Standard</option>
-              <option value="voxel_high">Voxel: High</option>
-              <option value="voxel_ultra">Voxel: Ultra</option>
-            </select>
             <button type="button" class="viz-btn viz-orient-btn" data-el="orient-part-btn" style="display:none;" title="Visually orient workpiece in vise and update setup axis &amp; flip">&#x21bb; Orient Part</button>
-            <select class="viz-select" data-el="mill5-mode" aria-label="5-Axis Render Mode" title="5-Axis 3D Boolean CAD Solid or Volumetric Voxel Cross-Check" style="display:none;">
-              <option value="cad" selected>CAD Solid</option>
-              <option value="voxel_standard">Volumetric: Standard</option>
-              <option value="voxel_high">Volumetric: High</option>
-              <option value="voxel_ultra">Volumetric: Ultra</option>
-            </select>
             <div class="viz-seg" data-el="mill5-view" role="group" aria-label="5-Axis Kinematics View Mode" style="display:none;">
               <button type="button" class="viz-btn active" data-m5view="machine" title="Machine Kinematics View: turntable tilts/spins under vertical spindle (Trunnion) or spins in C while head tilts in B (Head-Table)">Machine View</button>
               <button type="button" class="viz-btn" data-m5view="part" title="Part-Fixed View: keep workpiece upright while cutter orbits around part">Part View</button>
@@ -3320,9 +3438,9 @@ export class ClearNCVisualizer {
             <span class="viz-m-step-caret" aria-hidden="true">&#9662;</span>
           </button>
 
-          <button type="button" class="viz-m-engine-chip" data-el="m-engine-chip" title="Active 3D render engine — tap for Display &amp; Layers">
+          <button type="button" class="viz-m-engine-chip" data-el="m-engine-chip" title="Exact 3D physical simulation readout — tap for Display &amp; Layers">
             <span class="viz-m-engine-dot" aria-hidden="true"></span>
-            <span class="viz-m-engine-txt" data-el="m-engine-txt">CAD Solid &middot; Exact B-Rep</span>
+            <span class="viz-m-engine-txt" data-el="m-engine-txt">Exact 3D &middot; 1 &micro;m</span>
           </button>
 
           <div class="viz-hud-tl-stack">
@@ -3399,11 +3517,12 @@ export class ClearNCVisualizer {
             <span class="viz-leg" data-leg="crash" style="display:none;"><i style="background:#ef4444"></i>Crash</span>
             <span class="viz-leg" data-leg="gouge" style="display:none;"><i style="background:#ec4899"></i>Gouge</span>
             <span class="viz-leg" data-leg="targetcad" style="display:none;"><i style="background:#22d3ee"></i>STEP Overlay</span>
-            <span class="viz-leg" data-leg="stepdiff-uncut" style="display:none;"><i style="background:#fa5738"></i>Uncut Stock</span>
-            <span class="viz-leg" data-leg="stepdiff-over" style="display:none;"><i style="background:#f52438"></i>Overcut</span>
+            <span class="viz-leg" data-leg="stepdiff-ok" style="display:none;"><i style="background:#29cc7a"></i>In-Tol</span>
+            <span class="viz-leg" data-leg="stepdiff-uncut" style="display:none;"><i style="background:#38bdf8"></i>Excess Stock</span>
+            <span class="viz-leg" data-leg="stepdiff-over" style="display:none;"><i style="background:#f52438"></i>Gouge</span>
           </div>
 
-          <div class="viz-hud viz-hud-br" data-el="hud-hint">Drag to orbit &middot; Scroll to zoom</div>
+          <div class="viz-hud viz-hud-br" data-el="hud-hint">Exact 3D &middot; 1 &micro;m &middot; Drag orbit &middot; Shift+Drag pan &middot; Scroll zoom</div>
 
           <div class="viz-m-legend-bar" data-el="m-legend-bar" aria-label="Pinned color legend"></div>
 
@@ -3476,18 +3595,9 @@ export class ClearNCVisualizer {
               </button>
             </div>
 
-            <div class="viz-m-sec" data-el="m-a-engine-sec">
-              <div class="viz-m-sec-label">Render Engine</div>
-              <div class="viz-m-seg-row" data-el="m-a-mill-engine">
-                <button type="button" class="viz-m-seg-btn active" data-m-a-engine="cad"><span>CAD Solid</span><small>Exact B-Rep</small></button>
-                <button type="button" class="viz-m-seg-btn" data-m-a-engine="voxel"><span>Voxel</span><small>Live Carving</small></button>
-              </div>
-              <div class="viz-m-seg-row cols-3" data-el="m-a-voxel-res" style="display:none;margin-top:6px;">
-                <button type="button" class="viz-m-seg-btn compact" data-m-a-res="standard">Standard</button>
-                <button type="button" class="viz-m-seg-btn compact" data-m-a-res="high">High</button>
-                <button type="button" class="viz-m-seg-btn compact" data-m-a-res="ultra">Ultra</button>
-              </div>
-              <div class="viz-m-seg-row" data-el="m-a-mill5-view" style="display:none;margin-top:6px;">
+            <div class="viz-m-sec" data-el="m-a-engine-sec" hidden>
+              <div class="viz-m-sec-label">Viewport Mode</div>
+              <div class="viz-m-seg-row" data-el="m-a-mill5-view" style="display:none;">
                 <button type="button" class="viz-m-seg-btn compact active" data-m-a-m5view="machine">Machine View</button>
                 <button type="button" class="viz-m-seg-btn compact" data-m-a-m5view="part">Part View</button>
               </div>
@@ -3602,8 +3712,7 @@ export class ClearNCVisualizer {
     this.mASetupsEl = q('[data-el="m-a-setups"]');
     this.mASourceEl = q('[data-el="m-a-source"]');
     this.mAHeatmapBtnEl = q('[data-el="m-a-heatmap"]');
-    this.mAMillEngineEl = q('[data-el="m-a-mill-engine"]');
-    this.mAVoxelResEl = q('[data-el="m-a-voxel-res"]');
+    this.mAEngineSecEl = q('[data-el="m-a-engine-sec"]');
     this.mAMill5ViewEl = q('[data-el="m-a-mill5-view"]');
     this.mALatheViewEl = q('[data-el="m-a-lathe-view"]');
     this.mALayersEl = q('[data-el="m-a-layers"]');
@@ -3628,9 +3737,7 @@ export class ClearNCVisualizer {
     this.setupsEl = q('[data-el="viz-setups"]');
     this.simSourceEl = q('[data-el="sim-source"]');
     this.camerasEl = q('[data-el="viz-cameras"]');
-    this.renderModeEl = q('[data-el="render-mode"]');
     this.orientPartBtnEl = q('[data-el="orient-part-btn"]');
-    this.mill5ModeEl = q('[data-el="mill5-mode"]');
     this.mill5ViewEl = q('[data-el="mill5-view"]');
     this.latheViewEl = q('[data-el="lathe-view"]');
     this.stageEl = q('.viz-stage');
@@ -3868,6 +3975,7 @@ export class ClearNCVisualizer {
   }
 
   destroy() {
+    this.clearExactSession({ free: true });
     if (this._rafId) {
       cancelAnimationFrame(this._rafId);
       this._rafId = null;
@@ -4030,51 +4138,6 @@ export class ClearNCVisualizer {
       this.setCompareHeatmap(!this.showCompareHeatmap);
     });
 
-    this.mAMillEngineEl?.querySelectorAll('[data-m-a-engine]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const eng = btn.dataset.mAEngine;
-        const setup = this._activeSetup();
-        const isMill5 = Boolean(setup?.mill5) || this.simulation?.flavor === 'mill_5axis' || this.simulation?.flavor === 'mill_turn';
-        const resKey = this.resolution === 'ultra' ? 'voxel_ultra' : this.resolution === 'standard' || this.resolution === 'fast' ? 'voxel_standard' : 'voxel_high';
-        if (isMill5) {
-          const nextMode = eng === 'cad' ? 'cad' : resKey;
-          this.mill5Mode = nextMode;
-          if (this.mill5ModeEl) this.mill5ModeEl.value = nextMode;
-        } else {
-          const nextMode = eng === 'cad' ? 'cad' : resKey;
-          this.renderMode = nextMode;
-          if (this.renderModeEl) this.renderModeEl.value = nextMode;
-        }
-        this._glMeshKey = '';
-        this._updateChrome();
-        this.render();
-      });
-    });
-
-    this.mAVoxelResEl?.querySelectorAll('[data-m-a-res]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const res = btn.dataset.mARes;
-        if (!res) return;
-        const setup = this._activeSetup();
-        const isMill5 = Boolean(setup?.mill5) || this.simulation?.flavor === 'mill_5axis' || this.simulation?.flavor === 'mill_turn';
-        const modeVal = `voxel_${res}`;
-        if (isMill5) {
-          this.mill5Mode = modeVal;
-          if (this.mill5ModeEl) this.mill5ModeEl.value = modeVal;
-        } else {
-          this.renderMode = modeVal;
-          if (this.renderModeEl) this.renderModeEl.value = modeVal;
-        }
-        this._glMeshKey = '';
-        if (this.resolution !== res) {
-          this.resolution = res;
-          this.onResolutionChange(res);
-        }
-        this._updateChrome();
-        this.render();
-      });
-    });
-
     this.mAMill5ViewEl?.querySelectorAll('[data-m-a-m5view]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const next = btn.dataset.mAM5view === 'part' ? 'part' : 'machine';
@@ -4153,6 +4216,8 @@ export class ClearNCVisualizer {
           this.showStepDiff = !this.showStepDiff;
           if (this.showStepDiff) this.showTargetCad = false;
           this._glOverlayKey = '';
+          this._glMeshKey = '';
+          if (this.showStepDiff) this._requestExactStepDeviation({ force: true });
           this._syncStepOverlayChrome();
         } else if (key === 'diagnostics') {
           this.showDiagnostics = !this.showDiagnostics;
@@ -4248,6 +4313,8 @@ export class ClearNCVisualizer {
         this.showStepDiff = !this.showStepDiff;
         if (this.showStepDiff) this.showTargetCad = false;
         this._glOverlayKey = '';
+        this._glMeshKey = '';
+        if (this.showStepDiff) this._requestExactStepDeviation({ force: true });
         this._syncStepOverlayChrome();
         this._syncMobileSheetC();
         this.render();
@@ -4329,50 +4396,11 @@ export class ClearNCVisualizer {
       this.setCncModalsOpen(!this.showCncModals);
     });
 
-    this.renderModeEl.addEventListener('change', () => {
-      const mode = this.renderModeEl.value || 'cad';
-      this.renderMode = mode;
-      this._glMeshKey = '';
-      this._activeMillEngine = null;
-      if (mode === 'voxel_ultra' && this.resolution !== 'ultra') {
-        this.resolution = 'ultra';
-        this.onResolutionChange('ultra');
-      } else if (mode === 'voxel_high' && this.resolution !== 'high') {
-        this.resolution = 'high';
-        this.onResolutionChange('high');
-      } else if (mode === 'voxel_standard' && this.resolution !== 'standard' && this.resolution !== 'fast') {
-        this.resolution = 'standard';
-        this.onResolutionChange('standard');
-      } else {
-        this._updateChrome();
-        this.render();
-      }
-    });
-
     this.orientPartBtnEl?.addEventListener('click', () => {
       const setup = this._activeSetup();
       if (setup && this.onOrientPart) {
         if (this._mobileMode) this._setMobileDrawerOpen(false);
         this.onOrientPart(setup);
-      }
-    });
-
-    this.mill5ModeEl.addEventListener('change', () => {
-      const mode = this.mill5ModeEl.value || 'cad';
-      this.mill5Mode = mode;
-      this._glMeshKey = '';
-      if (mode === 'voxel_standard' && this.resolution !== 'standard') {
-        this.resolution = 'standard';
-        this.onResolutionChange('standard');
-      } else if (mode === 'voxel_high' && this.resolution !== 'high') {
-        this.resolution = 'high';
-        this.onResolutionChange('high');
-      } else if (mode === 'voxel_ultra' && this.resolution !== 'ultra') {
-        this.resolution = 'ultra';
-        this.onResolutionChange('ultra');
-      } else {
-        this._updateChrome();
-        this.render();
       }
     });
 
@@ -4489,6 +4517,8 @@ export class ClearNCVisualizer {
           this.showStepDiff = !this.showStepDiff;
           if (this.showStepDiff) this.showTargetCad = false;
           this._glOverlayKey = '';
+          this._glMeshKey = '';
+          if (this.showStepDiff) this._requestExactStepDeviation({ force: true });
           this._syncStepOverlayChrome();
         } else if (key === 'diagnostics') {
           this.showDiagnostics = !this.showDiagnostics;
@@ -4524,6 +4554,8 @@ export class ClearNCVisualizer {
         this.showStepDiff = !this.showStepDiff;
         if (this.showStepDiff) this.showTargetCad = false;
         this._glOverlayKey = '';
+        this._glMeshKey = '';
+        if (this.showStepDiff) this._requestExactStepDeviation({ force: true });
         this._syncStepOverlayChrome();
         this.render();
       } else if (act === 'close-card') {
@@ -5186,55 +5218,22 @@ export class ClearNCVisualizer {
     const setup = this._activeSetup();
     const isLathe = sim?.flavor === 'lathe';
     const isMill5 = Boolean(setup?.mill5) || sim?.flavor === 'mill_5axis' || sim?.flavor === 'mill_turn';
-    const glReady = Boolean(this.gl && !(typeof this.gl.isContextLost === 'function' && this.gl.isContextLost()));
-    let label = 'CAD Solid · Exact B-Rep';
-    let isVoxel = false;
+    const active = this._getActiveExactRenderFrame(this.setupIdx, { requireLathe: isLathe && this.latheView === '3d' });
+    const activeFrame = active?.frame || null;
+    const volStr = activeFrame && Number.isFinite(activeFrame.volumeCm3) && activeFrame.volumeCm3 > 0
+      ? `${activeFrame.volumeCm3.toFixed(1)} cm³`
+      : '1 µm';
+
+    let label = `Exact 3D · ${volStr}`;
     if (!setup) {
-      label = '3D Viewport';
+      label = 'Exact 3D · 1 µm';
     } else if (isLathe) {
-      label = this.latheView === '3d' ? '3D Lathe · Cutaway' : '2D Profile · Section';
+      label = this.latheView === '3d' ? `Exact 3D · ${volStr}` : 'Exact 2D · Section';
     } else if (isMill5) {
-      const usingCad = this.mill5Mode === 'cad' && Boolean(setup?.mill5?.cad);
-      isVoxel = !usingCad;
-      label = usingCad
-        ? (glReady ? 'CAD Solid · 5-Axis' : '2D Canvas · 5-Axis')
-        : (glReady ? 'Volumetric · 5-Axis' : '2D Fallback');
-    } else if (setup?.mill) {
-      const vm = setup.mill.volumetric_mesh;
-      const hasVol3D = Boolean(
-        glReady &&
-        vm &&
-        (vm.final_mesh?.tri_count > 0 || vm.initial_mesh?.tri_count > 0) &&
-        (Number(setup.setup_index || 1) >= 2 || Boolean(setup.mill.from_setup))
-      );
-      const usingCad = this.renderMode === 'cad' && Boolean(setup.mill.cad);
-      const eng = hasVol3D || this._activeMillEngine === 'volumetric_3d'
-        ? 'volumetric_3d'
-        : usingCad
-          ? (glReady
-              ? (this._activeMillEngine === 'live_carving' && this.playing ? 'live_carving' : 'cad_solid')
-              : (this._activeMillEngine === 'fallback_2d' && this.playing ? 'fallback_2d' : 'cad_2d'))
-          : (glReady ? 'voxel_webgl' : 'fallback_2d');
-      if (eng === 'volumetric_3d') {
-        label = this.renderMode === 'cad' ? 'CAD Solid · 3D Volumetric' : 'Voxel 3D · Volumetric';
-        isVoxel = this.renderMode !== 'cad';
-      } else if (eng === 'cad_solid') {
-        label = 'CAD Solid · Exact B-Rep';
-      } else if (eng === 'live_carving') {
-        label = 'Voxel · Live Carving';
-        isVoxel = true;
-      } else if (eng === 'voxel_webgl') {
-        label = 'Voxel · Live Carving';
-        isVoxel = true;
-      } else if (eng === 'cad_2d') {
-        label = '2D Canvas · Analytical';
-      } else {
-        label = '2D Fallback';
-        isVoxel = true;
-      }
+      label = `Exact 3D · ${volStr}`;
     }
     this.mEngineTxtEl.textContent = label;
-    this.mEngineChipEl.classList.toggle('is-voxel', isVoxel);
+    this.mEngineChipEl.classList.remove('is-voxel');
   }
 
   _buildMobileLegendHtml(compact = false) {
@@ -5366,40 +5365,26 @@ export class ClearNCVisualizer {
       this.mAHeatmapBtnEl.classList.toggle('on', Boolean(this.showCompareHeatmap));
     }
 
-    // 3. Render Engine (flavor-aware)
-    if (this.mAMillEngineEl && this.mALatheViewEl && this.mAVoxelResEl && this.mAMill5ViewEl) {
+    // 3. Viewport Mode (Lathe 2D/3D or 5-Axis Machine/Part View; hidden on standard 3-axis mill)
+    if (this.mAEngineSecEl) {
+      this.mAEngineSecEl.hidden = !isLathe && !isMill5;
+    }
+    if (this.mALatheViewEl && this.mAMill5ViewEl) {
       if (isLathe) {
-        this.mAMillEngineEl.style.display = 'none';
-        this.mAVoxelResEl.style.display = 'none';
         this.mAMill5ViewEl.style.display = 'none';
         this.mALatheViewEl.style.display = '';
         this.mALatheViewEl.querySelectorAll('[data-m-a-lview]').forEach((b) => {
           b.classList.toggle('active', b.dataset.mALview === this.latheView);
         });
-      } else {
+      } else if (isMill5) {
         this.mALatheViewEl.style.display = 'none';
-        this.mAMillEngineEl.style.display = '';
-        const mode = isMill5 ? this.mill5Mode : this.renderMode;
-        const hasCad = isMill5 ? Boolean(setup?.mill5?.cad) : Boolean(setup?.mill?.cad);
-        const isCad = mode === 'cad' && (hasCad || !setup);
-        const voxelBtn = this.mAMillEngineEl.querySelector('[data-m-a-engine="voxel"]');
-        const cadBtn = this.mAMillEngineEl.querySelector('[data-m-a-engine="cad"]');
-        if (cadBtn) cadBtn.classList.toggle('active', isCad);
-        if (voxelBtn) {
-          voxelBtn.classList.toggle('active', !isCad);
-          voxelBtn.innerHTML = isMill5
-            ? '<span>Volumetric</span><small>3D Voxel</small>'
-            : '<span>Voxel</span><small>Live Carving</small>';
-        }
-        this.mAVoxelResEl.style.display = !isCad ? '' : 'none';
-        const activeRes = mode.startsWith('voxel_') ? mode.slice(6) : (this.resolution || 'high');
-        this.mAVoxelResEl.querySelectorAll('[data-m-a-res]').forEach((b) => {
-          b.classList.toggle('active', b.dataset.mARes === activeRes);
-        });
-        this.mAMill5ViewEl.style.display = isMill5 ? '' : 'none';
+        this.mAMill5ViewEl.style.display = '';
         this.mAMill5ViewEl.querySelectorAll('[data-m-a-m5view]').forEach((b) => {
           b.classList.toggle('active', b.dataset.mAM5view === this.mill5View);
         });
+      } else {
+        this.mALatheViewEl.style.display = 'none';
+        this.mAMill5ViewEl.style.display = 'none';
       }
     }
 
@@ -5785,6 +5770,427 @@ export class ClearNCVisualizer {
 
   setMeasureActive(enabled) {
     this._measure?.setActive(enabled);
+    if (enabled && this._exactSessionId > 0 && (!this._exactFrame || !this._exactFrame.features)) {
+      this._requestExactFrame({ force: true, includeFeatures: true });
+    }
+  }
+
+  /* ===== UNIFIED EXACT PHYSICAL WASM FRAME STREAMING (v0.25.0) ===== */
+
+  /**
+   * Bind a stateful WASM exact geometry session for zero-copy 60fps binary frame streaming.
+   * Cleanly tears down any previously bound session and immediately fetches the active frame.
+   */
+  setExactSession(wasmClient, sessionId) {
+    const prevClient = this._exactClient;
+    const prevSessionId = this._exactSessionId;
+    const nextId = Number(sessionId) || 0;
+
+    if (prevClient && prevSessionId > 0 && (prevClient !== wasmClient || prevSessionId !== nextId)) {
+      try {
+        prevClient.freeExactSession?.(prevSessionId);
+      } catch (_e) { /* ignore */ }
+    }
+
+    this._exactGen += 1;
+    this._exactClient = wasmClient && nextId > 0 ? wasmClient : null;
+    this._exactSessionId = this._exactClient ? nextId : 0;
+    this._exactFrame = null;
+    this._exactFrameSetupIdx = -1;
+    this._exactFrameKey = '';
+    this._exactAppliedKey = '';
+    this._exactInflight = false;
+    this._exactInflightKey = '';
+    this._exactPendingReq = null;
+    this._exactStepDevFrame = null;
+    this._exactStepDevSetupIdx = -1;
+    this._exactStepDevKey = '';
+    this._exactStepDevAppliedKey = '';
+    this._exactStepDevInflight = false;
+    this._exactStepDevPendingReq = null;
+    this._glMeshKey = '';
+
+    if (this._exactClient && this._exactSessionId > 0) {
+      this._syncStepOverlayChrome();
+      this._requestExactFrame({ force: true });
+      if (this.showStepDiff && this.targetCadMesh) {
+        this._requestExactStepDeviation({ force: true });
+      }
+    } else {
+      this._syncStepOverlayChrome();
+      this._syncExactReadoutBadge();
+    }
+  }
+
+  /**
+   * Release the active WASM exact session, invalidate cached frames, and free GPU solid VBO contents.
+   */
+  clearExactSession({ free = true } = {}) {
+    const client = this._exactClient;
+    const sessionId = this._exactSessionId;
+    this._exactGen += 1;
+    this._exactClient = null;
+    this._exactSessionId = 0;
+    this._exactFrame = null;
+    this._exactFrameSetupIdx = -1;
+    this._exactFrameKey = '';
+    this._exactAppliedKey = '';
+    this._exactInflight = false;
+    this._exactInflightKey = '';
+    this._exactPendingReq = null;
+    this._exactStepDevFrame = null;
+    this._exactStepDevSetupIdx = -1;
+    this._exactStepDevKey = '';
+    this._exactStepDevAppliedKey = '';
+    this._exactStepDevInflight = false;
+    this._exactStepDevPendingReq = null;
+    this._glMeshKey = '';
+
+    const gl = this.gl;
+    if (gl && !(typeof gl.isContextLost === 'function' && gl.isContextLost())) {
+      try {
+        if (this._glVbo) {
+          gl.bindBuffer(gl.ARRAY_BUFFER, this._glVbo);
+          gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(0), gl.STATIC_DRAW);
+        }
+        if (this._glEdgeVbo) {
+          gl.bindBuffer(gl.ARRAY_BUFFER, this._glEdgeVbo);
+          gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(0), gl.STATIC_DRAW);
+        }
+      } catch (_e) { /* ignore */ }
+    }
+    this._glVertexCount = 0;
+    this._glEdgeCount = 0;
+
+    if (free && client && sessionId > 0) {
+      try {
+        client.freeExactSession?.(sessionId);
+      } catch (_e) { /* ignore */ }
+    }
+    this._syncExactReadoutBadge();
+  }
+
+  _parseExactBuffer(buf) {
+    if (!buf) return null;
+    if (typeof this._exactClient?.parseExactFrameBinary === 'function') {
+      try {
+        const parsed = this._exactClient.parseExactFrameBinary(buf);
+        if (parsed && parsed.magic === EXACT_FRAME_MAGIC) return parsed;
+      } catch (_e) { /* fall through to inline parser */ }
+    }
+    return parseExactFrameBinary(buf);
+  }
+
+  _buildExactFrameRequest({ includeFeatures = null } = {}) {
+    if (!this._exactClient || this._exactSessionId <= 0) return null;
+    const setup = this._activeSetup();
+    if (!setup) return null;
+    const segs = setup.segments || [];
+    const total = segs.length;
+    const fullCount = Math.floor(this.playPos);
+    const segIdx = clamp(fullCount, 0, total);
+    let frac = fullCount < total ? clamp(this.playPos - fullCount, 0, 1) : 0;
+    if (this.playing && this.speed >= 8) {
+      frac = 0;
+    } else if (this.playing && frac > 0) {
+      frac = Math.round(frac * 10) / 10;
+    } else if (frac > 0) {
+      frac = Math.round(frac * 20) / 20;
+    }
+    const wantFeatures = includeFeatures != null
+      ? (includeFeatures ? 1 : 0)
+      : (!this.playing || this.showMeasure ? 1 : 0);
+    const setupIdx = this.setupIdx;
+    const key = `${this._exactSessionId}:${setupIdx}:${segIdx}:${frac.toFixed(2)}:${wantFeatures}`;
+    return {
+      gen: this._exactGen,
+      sessionId: this._exactSessionId,
+      setupIdx,
+      segIdx,
+      frac,
+      includeFeatures: wantFeatures,
+      key,
+    };
+  }
+
+  /**
+   * Single-flight latest-frame coalescing evaluator for `evalExactFrame`.
+   * Guarantees rapid scrubbing or high playback speeds never queue stale frames.
+   */
+  _requestExactFrame({ force = false, includeFeatures = null } = {}) {
+    const req = this._buildExactFrameRequest({ includeFeatures });
+    if (!req) return;
+    if (!force && (req.key === this._exactAppliedKey || req.key === this._exactInflightKey)) {
+      return;
+    }
+    if (this._exactInflight) {
+      this._exactPendingReq = req;
+      return;
+    }
+    this._dispatchExactFrame(req);
+  }
+
+  _dispatchExactFrame(req) {
+    const client = this._exactClient;
+    if (!client || typeof client.evalExactFrame !== 'function' || req.gen !== this._exactGen) {
+      this._exactInflight = false;
+      this._exactInflightKey = '';
+      this._exactPendingReq = null;
+      return;
+    }
+    this._exactInflight = true;
+    this._exactInflightKey = req.key;
+    let p;
+    try {
+      p = client.evalExactFrame(req.sessionId, req.setupIdx, req.segIdx, req.frac, req.includeFeatures);
+    } catch (_err) {
+      this._exactInflight = false;
+      this._exactInflightKey = '';
+      return;
+    }
+    Promise.resolve(p).then(
+      (rawBuf) => {
+        if (req.gen === this._exactGen && rawBuf) {
+          const parsed = this._parseExactBuffer(rawBuf);
+          if (parsed) {
+            this._exactFrame = parsed;
+            this._exactFrameSetupIdx = req.setupIdx;
+            this._exactFrameKey = req.key;
+            this._exactAppliedKey = req.key;
+            this._glMeshKey = '';
+            this._syncExactReadoutBadge();
+            this._syncMobileEngineChip();
+            this.render();
+          }
+        }
+
+        const pending = this._exactPendingReq;
+        this._exactPendingReq = null;
+        this._exactInflight = false;
+        this._exactInflightKey = '';
+
+        if (pending && pending.gen === this._exactGen && pending.key !== this._exactAppliedKey) {
+          this._dispatchExactFrame(pending);
+        }
+      },
+      () => {
+        const pending = this._exactPendingReq;
+        this._exactPendingReq = null;
+        this._exactInflight = false;
+        this._exactInflightKey = '';
+        if (pending && pending.gen === this._exactGen && pending.key !== this._exactAppliedKey) {
+          this._dispatchExactFrame(pending);
+        }
+      }
+    );
+  }
+
+  _getStepTrianglesForCurrentSetup() {
+    const mesh = this.targetCadMesh;
+    if (!mesh) return new Float32Array(0);
+    const isLathe = this.simulation?.flavor === 'lathe';
+    const axisMap =
+      isLathe && mesh.coordinate_convention === 'lathe_op1_spindle_z'
+        ? 'lathe_z_to_x'
+        : 'identity';
+    let byMap = this._stepTrisCache.get(mesh);
+    if (!byMap) {
+      byMap = new Map();
+      this._stepTrisCache.set(mesh, byMap);
+    }
+    if (byMap.has(axisMap)) return byMap.get(axisMap);
+    const tris = extractStepTrianglesFloat32(mesh, { axisMap });
+    byMap.set(axisMap, tris);
+    return tris;
+  }
+
+  /**
+   * True 3D STEP signed-distance deviation evaluation across ALL setups (Op 1..Op 4, 5-axis, lathe)
+   * via `wasmClient.computeExactStepDeviation`, with single-flight coalescing.
+   */
+  _requestExactStepDeviation({ force = false, tolMm = 0.15 } = {}) {
+    if (!this.showStepDiff || !this.targetCadMesh) return;
+    const client = this._exactClient;
+    if (!client || this._exactSessionId <= 0 || typeof client.computeExactStepDeviation !== 'function') return;
+    const setup = this._activeSetup();
+    if (!setup) return;
+    const stepTris = this._getStepTrianglesForCurrentSetup();
+    if (!stepTris || stepTris.length < 9) return;
+
+    const total = setup.segments?.length || 0;
+    const segIdx = clamp(Math.floor(this.playPos), 0, total);
+    const setupIdx = this.setupIdx;
+    const key = `dev:${this._exactSessionId}:${setupIdx}:${segIdx}:${stepTris.length}:${tolMm}`;
+    if (!force && key === this._exactStepDevAppliedKey) return;
+
+    const req = {
+      gen: this._exactGen,
+      sessionId: this._exactSessionId,
+      setupIdx,
+      segIdx,
+      stepTris,
+      tolMm,
+      key,
+    };
+    if (this._exactStepDevInflight) {
+      this._exactStepDevPendingReq = req;
+      return;
+    }
+    this._dispatchExactStepDeviation(req);
+  }
+
+  _dispatchExactStepDeviation(req) {
+    const client = this._exactClient;
+    if (!client || typeof client.computeExactStepDeviation !== 'function' || req.gen !== this._exactGen) {
+      this._exactStepDevInflight = false;
+      this._exactStepDevPendingReq = null;
+      return;
+    }
+    this._exactStepDevInflight = true;
+    let p;
+    try {
+      p = client.computeExactStepDeviation(req.sessionId, req.setupIdx, req.segIdx, req.stepTris, req.tolMm);
+    } catch (_err) {
+      this._exactStepDevInflight = false;
+      return;
+    }
+    Promise.resolve(p).then(
+      (rawBuf) => {
+        if (req.gen === this._exactGen && rawBuf) {
+          const parsed = this._parseExactBuffer(rawBuf);
+          if (parsed && parsed.triCount > 0) {
+            this._exactStepDevFrame = parsed;
+            this._exactStepDevSetupIdx = req.setupIdx;
+            this._exactStepDevKey = req.key;
+            this._exactStepDevAppliedKey = req.key;
+            const summary = parseExactStepDeviationSummary(parsed, {
+              toleranceMm: req.tolMm,
+              setupIdx: req.setupIdx,
+              flavor: this.simulation?.flavor || 'mill_3axis',
+            });
+            if (summary) {
+              this.stepDeviation = summary;
+              this._syncStepOverlayChrome();
+              try {
+                this.onStepDeviationChange(this.stepDeviation);
+              } catch (_e) { /* ignore */ }
+            }
+            this._glMeshKey = '';
+            this.render();
+          }
+        }
+
+        const pending = this._exactStepDevPendingReq;
+        this._exactStepDevPendingReq = null;
+        this._exactStepDevInflight = false;
+
+        if (pending && pending.gen === this._exactGen && pending.key !== this._exactStepDevAppliedKey) {
+          this._dispatchExactStepDeviation(pending);
+        }
+      },
+      () => {
+        const pending = this._exactStepDevPendingReq;
+        this._exactStepDevPendingReq = null;
+        this._exactStepDevInflight = false;
+        if (pending && pending.gen === this._exactGen && pending.key !== this._exactStepDevAppliedKey) {
+          this._dispatchExactStepDeviation(pending);
+        }
+      }
+    );
+  }
+
+  _syncExactFrameIfNeeded() {
+    if (!this._exactClient || this._exactSessionId <= 0) return;
+    this._requestExactFrame();
+    if (this.showStepDiff && this.targetCadMesh) {
+      this._requestExactStepDeviation();
+    }
+  }
+
+  _hasActiveExactStepDevFrameFor(setupIdx) {
+    return Boolean(
+      this.showStepDiff &&
+      this._exactStepDevFrame &&
+      this._exactStepDevFrame.triCount > 0 &&
+      this._exactStepDevSetupIdx === setupIdx
+    );
+  }
+
+  _hasActiveExactFrameFor(setupIdx, { requireLathe = false } = {}) {
+    if (!this._exactFrame || this._exactFrame.triCount <= 0 || this._exactFrameSetupIdx !== setupIdx) {
+      return false;
+    }
+    if (requireLathe && !(this._exactFrame.flags & EXACT_FRAME_FLAG_LATHE)) {
+      return false;
+    }
+    return true;
+  }
+
+  _getActiveExactRenderFrame(setupIdx, { requireLathe = false } = {}) {
+    if (this._hasActiveExactStepDevFrameFor(setupIdx)) {
+      if (!requireLathe || (this._exactStepDevFrame.flags & EXACT_FRAME_FLAG_LATHE)) {
+        return { frame: this._exactStepDevFrame, key: this._exactStepDevKey, isDeviation: true };
+      }
+    }
+    if (this._hasActiveExactFrameFor(setupIdx, { requireLathe })) {
+      return { frame: this._exactFrame, key: this._exactFrameKey, isDeviation: false };
+    }
+    return null;
+  }
+
+  _formatExactReadout({ is3D = true, isMill5 = false, kinLabel = '', viewLabel = '' } = {}) {
+    const isLathe = this.simulation?.flavor === 'lathe';
+    const active = this._getActiveExactRenderFrame(this.setupIdx, { requireLathe: isLathe && this.latheView === '3d' });
+    const vol = active?.frame?.volumeCm3;
+    const base = is3D
+      ? (Number.isFinite(vol) && vol > 0 ? `Exact 3D · ${vol.toFixed(2)} cm³` : 'Exact 3D · 1 µm')
+      : 'Exact 2D · 1 µm';
+    if (is3D && isMill5 && kinLabel) {
+      return `${base} · ${kinLabel} · ${viewLabel}`;
+    }
+    return base;
+  }
+
+  _syncExactReadoutBadge() {
+    if (!this.hudHintEl || this._mobileMode || this.showMeasure) return;
+    const sim = this.simulation;
+    const setup = this._activeSetup();
+    const isLathe = sim?.flavor === 'lathe';
+    const isMill5 = Boolean(setup?.mill5) || sim?.flavor === 'mill_5axis' || sim?.flavor === 'mill_turn';
+    const is3D = !isLathe || this.latheView === '3d';
+    const kinLabel = setup?.mill5?.kinematics === 'integrex_mill_turn_bc'
+      ? 'INTEGREX i-200ST'
+      : setup?.mill5?.kinematics === 'head_table_bc'
+        ? 'Head-Table B/C'
+        : setup?.mill5?.kinematics === 'trunnion_bc'
+          ? 'Trunnion B/C'
+          : 'Trunnion A/C';
+    const viewLabel = this.mill5View === 'part' ? 'Part View' : 'Machine View';
+    const prefix = this._formatExactReadout({ is3D, isMill5, kinLabel, viewLabel });
+    this.hudHintEl.textContent = is3D
+      ? `${prefix} · Drag orbit · Shift+Drag pan · Scroll zoom`
+      : `${prefix} · Drag pan · Scroll zoom`;
+  }
+
+  stop() {
+    this.pause({ silent: true });
+    this.playPos = 0;
+    this._confirmedCheckpoints.clear();
+    this._activeCheckpointSegIdx = -1;
+    this._dismissedCheckpointSegIdx = -1;
+    this._pendingNextSetupIdx = -1;
+    this._glMeshKey = '';
+    this._glFixtureKey = '';
+    if (this.scrubberEl) this.scrubberEl.value = '0';
+    this._syncCheckpointPanel?.();
+    this._requestExactFrame({ force: true, includeFeatures: true });
+    this._notifyCurrentStep?.();
+    this._syncMobileEngineChip();
+    this.render();
+  }
+
+  reset() {
+    this.stop();
   }
 
   setTheme(theme) {
@@ -5816,18 +6222,32 @@ export class ClearNCVisualizer {
       this.showStepDiff = false;
       this._stepDiffCardOpen = false;
     }
+    this._exactStepDevFrame = null;
+    this._exactStepDevSetupIdx = -1;
+    this._exactStepDevKey = '';
+    this._exactStepDevAppliedKey = '';
     this._glOverlayKey = '';
     this._glOverlayVertexCount = 0;
     this._glOverlayEdgeCount = 0;
     this._recomputeStepDeviation();
     this._syncStepOverlayChrome();
+    if (this.showStepDiff && this.targetCadMesh && this._exactClient && this._exactSessionId > 0) {
+      this._requestExactStepDeviation({ force: true });
+    }
     this.render();
   }
 
   _recomputeStepDeviation() {
-    const hasMesh = Boolean(this.targetCadMesh && (this.targetCadMesh.positions_f32_b64 || this.targetCadMesh.pos_f32_b64));
+    const hasMesh = Boolean(this.targetCadMesh && (this.targetCadMesh.positions_f32_b64 || this.targetCadMesh.pos_f32_b64 || this.targetCadMesh.triangles));
     if (!hasMesh || !this.simulation) {
       this.stepDeviation = null;
+    } else if (this._exactClient && this._exactSessionId > 0 && this.showStepDiff) {
+      this._requestExactStepDeviation({ force: true });
+      if (!this.stepDeviation?.is3DExact) {
+        this.stepDeviation = computeStepDeviationAnalysis(this.targetCadMesh, this.simulation, {
+          setupIdx: 0,
+        });
+      }
     } else {
       this.stepDeviation = computeStepDeviationAnalysis(this.targetCadMesh, this.simulation, {
         setupIdx: 0,
@@ -5841,8 +6261,9 @@ export class ClearNCVisualizer {
   }
 
   _syncStepOverlayChrome() {
-    const hasMesh = Boolean(this.targetCadMesh && (this.targetCadMesh.positions_f32_b64 || this.targetCadMesh.pos_f32_b64));
-    const hasDev = Boolean(this.stepDeviation?.available);
+    const hasMesh = Boolean(this.targetCadMesh && (this.targetCadMesh.positions_f32_b64 || this.targetCadMesh.pos_f32_b64 || this.targetCadMesh.triangles));
+    const hasExact3DDev = Boolean(hasMesh && this._exactClient && this._exactSessionId > 0);
+    const hasDev = Boolean(this.stepDeviation?.available || hasExact3DDev);
     const cadBtn = this.hostEl?.querySelector('[data-el="target-cad-btn"]');
     const diffBtn = this.hostEl?.querySelector('[data-el="step-diff-btn"]');
     const legCad = this.hostEl?.querySelector('[data-leg="targetcad"]');
@@ -5859,6 +6280,7 @@ export class ClearNCVisualizer {
       diffBtn.classList.toggle('active', this.showStepDiff);
     }
     if (legCad) legCad.style.display = hasMesh && this.showTargetCad ? 'inline-flex' : 'none';
+    if (legOk) legOk.style.display = hasDev && this.showStepDiff ? 'inline-flex' : 'none';
     if (legUncut) legUncut.style.display = hasDev && this.showStepDiff ? 'inline-flex' : 'none';
     if (legOver) legOver.style.display = hasDev && this.showStepDiff ? 'inline-flex' : 'none';
     this._syncLegend();
@@ -5878,8 +6300,8 @@ export class ClearNCVisualizer {
     const hasCompareHm = Boolean(compareHm);
     const hasCollisions = (sim?.collisions?.length || 0) > 0;
     const hasGouges = (this.gouges || []).length > 0;
-    const hasMesh = Boolean(this.targetCadMesh && (this.targetCadMesh.positions_f32_b64 || this.targetCadMesh.pos_f32_b64));
-    const hasDev = Boolean(this.stepDeviation?.available);
+    const hasMesh = Boolean(this.targetCadMesh && (this.targetCadMesh.positions_f32_b64 || this.targetCadMesh.pos_f32_b64 || this.targetCadMesh.triangles));
+    const hasDev = Boolean(this.stepDeviation?.available || (hasMesh && this._exactClient && this._exactSessionId > 0));
 
     const rules = {
       cut: this.showToolpaths && !isCompare,
@@ -5897,6 +6319,7 @@ export class ClearNCVisualizer {
       crash: hasCollisions,
       gouge: hasGouges,
       targetcad: hasMesh && this.showTargetCad,
+      'stepdiff-ok': hasDev && this.showStepDiff,
       'stepdiff-uncut': hasDev && this.showStepDiff,
       'stepdiff-over': hasDev && this.showStepDiff,
     };
@@ -5926,10 +6349,18 @@ export class ClearNCVisualizer {
     }
 
     wrap.style.display = '';
-    const tone = d.overcutPct > 0 ? 'is-err' : d.matchPct >= 98 ? 'is-ok' : 'is-warn';
+    const isExact3D = Boolean(d.is3DExact);
+    const setupNum = (d.setupIdx != null ? d.setupIdx : this.setupIdx) + 1;
+    const tone = (d.maxGougeMm > d.toleranceMm || d.overcutPct > 0) ? 'is-err' : d.matchPct >= 98 ? 'is-ok' : 'is-warn';
     pill.className = `viz-step-match-pill ${tone}`;
-    const overTag = d.overcutPct > 0 ? ` · ${d.maxOvercutMm.toFixed(2)}mm overcut` : '';
-    pill.textContent = `STEP Match: ${d.matchPct.toFixed(1)}%${overTag} ${this._stepDiffCardOpen ? '▴' : '▾'}`;
+    if (isExact3D) {
+      const gougeStr = (d.maxGougeMm || 0).toFixed(2);
+      const excessStr = (d.maxExcessMm || 0).toFixed(2);
+      pill.textContent = `3D STEP (Op ${setupNum}): ${d.matchPct.toFixed(1)}% in tol · Gouge ${gougeStr}mm · Excess ${excessStr}mm ${this._stepDiffCardOpen ? '▴' : '▾'}`;
+    } else {
+      const overTag = d.overcutPct > 0 ? ` · ${d.maxOvercutMm.toFixed(2)}mm overcut` : '';
+      pill.textContent = `STEP Match: ${d.matchPct.toFixed(1)}%${overTag} ${this._stepDiffCardOpen ? '▴' : '▾'}`;
+    }
 
     if (!this._stepDiffCardOpen) {
       card.style.display = 'none';
@@ -5954,7 +6385,30 @@ export class ClearNCVisualizer {
     const overSub = overDetails.length > 0 ? ` (${overDetails.join(' · ')})` : '';
 
     card.style.display = '';
-    card.innerHTML = `
+    card.innerHTML = isExact3D ? `
+      <div class="viz-sm-head">
+        <strong>3D STEP Deviation (Op ${setupNum})</strong>
+        <button type="button" class="viz-sm-close" data-step-hud-act="close-card" aria-label="Close">&times;</button>
+      </div>
+      <div class="viz-sm-bar" aria-label="3D surface deviation distribution">
+        <span class="viz-sm-seg is-match" style="width:${d.matchPct}%;"></span>
+        <span class="viz-sm-seg is-uncut" style="width:${d.uncutPct}%;"></span>
+        <span class="viz-sm-seg is-over" style="width:${d.overcutPct}%;"></span>
+      </div>
+      <div class="viz-sm-stats">
+        <div><i style="background:#29cc7a"></i>Within ±${d.toleranceMm.toFixed(2)}mm: <strong>${d.matchPct.toFixed(1)}%</strong></div>
+        <div><i style="background:#38bdf8"></i>Max excess stock: <strong>${(d.maxExcessMm || 0).toFixed(3)} mm</strong></div>
+        <div><i style="background:#f52438"></i>Max gouge: <strong>${(d.maxGougeMm || 0).toFixed(3)} mm</strong></div>
+        <div class="viz-sm-muted">Mean |deviation|: ${(d.meanAbsMm || 0).toFixed(3)} mm</div>
+      </div>
+      <ul class="viz-sm-findings">
+        ${(d.findings || []).map((f) => `<li>${esc(f)}</li>`).join('')}
+      </ul>
+      <div class="viz-sm-actions">
+        <button type="button" class="viz-btn${this.showTargetCad ? ' active' : ''}" data-step-hud-act="toggle-overlay">${this.showTargetCad ? 'Hide STEP Overlay' : 'Show STEP Overlay'}</button>
+        <button type="button" class="viz-btn${this.showStepDiff ? ' active' : ''}" data-step-hud-act="toggle-diff">${this.showStepDiff ? 'Hide STEP Diff' : 'Show STEP Diff'}</button>
+      </div>
+    ` : `
       <div class="viz-sm-head">
         <strong>STEP vs. Machined (Op 1)</strong>
         <button type="button" class="viz-sm-close" data-step-hud-act="close-card" aria-label="Close">&times;</button>
@@ -5983,6 +6437,10 @@ export class ClearNCVisualizer {
   _prepareTargetCadOverlay(isLathe3D = false) {
     const gl = this.gl;
     if (!gl || !this._glOverlayVbo || (!this.showTargetCad && !this.showStepDiff) || !this.targetCadMesh) {
+      return { triVbo: null, triCount: 0, edgeVbo: null, edgeCount: 0, alpha: 0.24 };
+    }
+    // When 3D exact STEP deviation heatmap is rendered directly on the solid mesh, skip duplicate overlay unless Target CAD wireframe is explicitly ON
+    if (this.showStepDiff && !this.showTargetCad && this._hasActiveExactStepDevFrameFor(this.setupIdx)) {
       return { triVbo: null, triCount: 0, edgeVbo: null, edgeCount: 0, alpha: 0.24 };
     }
     // Op 1 datum-aligned overlay applies cleanly on Op 1 (setupIdx === 0)
@@ -6304,6 +6762,9 @@ export class ClearNCVisualizer {
 
     this._updateChrome();
     this._notifyCurrentStep();
+    try {
+      this.onSimSourceChange(effective);
+    } catch (_e) { /* ignore */ }
     this.render();
   }
 
@@ -6953,8 +7414,9 @@ export class ClearNCVisualizer {
     this.playing = false;
     this._syncPlayBtnLabel();
     // Flush an immediate redraw on pause/stop so the canvas never stays frozen on a
-    // mid-playback frame (e.g. waiting for a camera drag to reveal CAD / 3D carryover solid).
+    // mid-playback frame, and request ExactFeatureIndex for paused Measure precision.
     if (wasPlaying && !silent) {
+      this._requestExactFrame?.({ includeFeatures: true });
       this.render();
       this._syncMobileEngineChip();
     }
@@ -7228,14 +7690,6 @@ export class ClearNCVisualizer {
     this.camerasEl.querySelector('[data-cam="front"]').style.display = is3D ? '' : 'none';
     const sideBtn = this.camerasEl.querySelector('[data-cam="side"]');
     if (sideBtn) sideBtn.style.display = is3D ? '' : 'none';
-    this.renderModeEl.style.display = (!isLathe && !isMill5) ? '' : 'none';
-    if (!isLathe && !isMill5 && setup?.mill) {
-      const hasCad = Boolean(setup.mill.cad);
-      const effMode = (this.renderMode === 'cad' && !hasCad)
-        ? (this.resolution === 'ultra' ? 'voxel_ultra' : this.resolution === 'standard' || this.resolution === 'fast' ? 'voxel_standard' : 'voxel_high')
-        : this.renderMode;
-      this.renderModeEl.value = effMode;
-    }
     if (this.orientPartBtnEl) {
       const showOrient =
         !isLathe &&
@@ -7244,14 +7698,6 @@ export class ClearNCVisualizer {
         Boolean(setup?.mill) &&
         (setup.setup_index >= 2 || Boolean(setup.mill?.from_setup));
       this.orientPartBtnEl.style.display = showOrient ? 'inline-flex' : 'none';
-    }
-    if (this.mill5ModeEl) {
-      this.mill5ModeEl.style.display = isMill5 ? '' : 'none';
-      if (isMill5) {
-        const hasCad = Boolean(setup?.mill5?.cad);
-        const effMode = (this.mill5Mode === 'cad' && !hasCad) ? `voxel_${this.resolution || 'high'}` : this.mill5Mode;
-        this.mill5ModeEl.value = effMode;
-      }
     }
     if (this.mill5ViewEl) {
       this.mill5ViewEl.style.display = isMill5 ? 'inline-flex' : 'none';
@@ -7263,64 +7709,6 @@ export class ClearNCVisualizer {
     this._syncProfilesChrome();
     this._syncLegend();
 
-    const glReady = Boolean(this.gl && !(typeof this.gl.isContextLost === 'function' && this.gl.isContextLost()));
-    const usingCad = !isLathe && !isMill5 && this.renderMode === 'cad' && Boolean(setup?.mill?.cad);
-    const usingMill5Cad = isMill5 && this.mill5Mode === 'cad' && Boolean(setup?.mill5?.cad);
-    const kinLabel = setup?.mill5?.kinematics === 'integrex_mill_turn_bc'
-      ? 'INTEGREX i-200ST'
-      : setup?.mill5?.kinematics === 'head_table_bc'
-        ? 'Head-Table B/C'
-        : setup?.mill5?.kinematics === 'trunnion_bc'
-          ? 'Trunnion B/C'
-          : 'Trunnion A/C';
-    const viewLabel = this.mill5View === 'part' ? 'Part View' : 'Machine View';
-    let millBadge = '';
-    if (!isLathe && !isMill5 && setup?.mill) {
-      const dims = `${setup.mill.nx}×${setup.mill.ny}`;
-      const vm = setup.mill.volumetric_mesh;
-      const usingVol3D = Boolean(
-        glReady &&
-        vm &&
-        (vm.final_mesh?.tri_count > 0 || vm.initial_mesh?.tri_count > 0) &&
-        (Number(setup.setup_index || 1) >= 2 || Boolean(setup.mill.from_setup))
-      );
-      const volDims = vm?.nx && vm?.ny && vm?.nz ? `${vm.nx}×${vm.ny}×${vm.nz}` : dims;
-      const eng = usingVol3D
-        ? 'volumetric_3d'
-        : this.renderMode === 'cad' && usingCad
-          ? (glReady
-              ? (this._activeMillEngine === 'live_carving' && this.playing ? 'live_carving' : 'cad_solid')
-              : (this._activeMillEngine === 'fallback_2d' && this.playing ? 'fallback_2d' : 'cad_2d'))
-          : (glReady ? 'voxel_webgl' : 'fallback_2d');
-      if (eng === 'volumetric_3d') {
-        millBadge = this.renderMode === 'cad'
-          ? `CAD Solid · 3D Volumetric (${volDims}) · `
-          : `Voxel 3D · Volumetric (${volDims}) · `;
-      } else if (eng === 'cad_solid') {
-        millBadge = 'CAD Solid · Exact B-Rep · ';
-      } else if (eng === 'live_carving') {
-        millBadge = `Live Carving (${dims}) · `;
-      } else if (eng === 'voxel_webgl') {
-        millBadge = `Voxel WebGL · ${dims} · `;
-      } else if (eng === 'cad_2d') {
-        millBadge = '2D Canvas · Analytical · ';
-      } else {
-        millBadge = `2D Fallback (${dims}) · `;
-      }
-    }
-    const glTag = is3D && glReady
-      ? (isMill5 ? `${kinLabel} · ${viewLabel} · ` : isLathe ? '3D Cutaway · ' : '')
-      : '';
-    const gridTag =
-      !isLathe && !isMill5 && setup?.mill
-        ? millBadge
-        : usingMill5Cad && glReady
-          ? `CAD Solid (${setup.mill5.cad.final_mesh?.tri_count || 0} tris) · `
-          : isMill5 && setup?.mill5
-            ? `${glReady ? 'Volumetric' : '2D Fallback'} ${setup.mill5.nx}×${setup.mill5.ny}×${setup.mill5.nz} · `
-            : isLathe && setup?.lathe?.bin_size_mm
-              ? `${setup.lathe.bin_size_mm}mm bins · `
-              : '';
     if (this._mobileMode) {
       this.hudHintEl.textContent = this.showMeasure
         ? (is3D
@@ -7329,14 +7717,12 @@ export class ClearNCVisualizer {
         : (is3D
             ? '1-finger orbit · Pinch zoom · 2-finger pan'
             : '1-finger pan · Pinch zoom');
+    } else if (this.showMeasure) {
+      this.hudHintEl.textContent = is3D
+        ? 'Measure ON · Click 2 points · Drag orbit · Right-click/Esc clear'
+        : 'Measure ON · Click 2 points (snaps OD/ID) · Drag pan · Right-click/Esc clear';
     } else {
-      this.hudHintEl.textContent = this.showMeasure
-        ? (is3D
-            ? 'Measure ON · Click 2 points · Drag orbit · Right-click/Esc clear'
-            : 'Measure ON · Click 2 points (snaps OD/ID) · Drag pan · Right-click/Esc clear')
-        : (is3D
-            ? `${glTag}${gridTag}Drag orbit · Shift+Drag pan · Scroll zoom`
-            : `${gridTag}Drag pan · Scroll zoom`);
+      this._syncExactReadoutBadge();
     }
 
     // Sync mobile quick overlay bar (camera pills, measure toggle, layers badge, multi-setup pills)
@@ -8597,6 +8983,8 @@ export class ClearNCVisualizer {
       this._updateHud(null, null, [0, 0, 0], 0);
       return;
     }
+
+    this._syncExactFrameIfNeeded();
 
     if (this.simulation.flavor === 'lathe' && setup.lathe) {
       if (isLathe3D) {
@@ -10695,23 +11083,39 @@ export class ClearNCVisualizer {
       return [centerX + x1 * scale, centerY - y2 * scale, depth];
     };
 
-    const activeStepDiff =
-      this.showStepDiff && this.setupIdx === 0 && this.stepDeviation?.available
-        ? this.stepDeviation.latheDiff
-        : null;
-    const activeThreads = this._getActiveLatheThreads(setup, fullCount, this.playPos);
-    const thSig = activeThreads.map((t) => `${t.after_segment}:${t.depthFraction}`).join(',');
-    const meshKey = `lathe3d:${this.simSource}:${this.setupIdx}:${fullCount}:${this.theme}:${this.showFixtures ? 1 : 0}:${L.z_bins?.length || 0}:${L.stock_form || ''}:${L.stock_across_flats_mm || 0}:${activeStepDiff ? 1 : 0}:${this.stepDeviation?.matchPct ?? -1}:${this.stepDeviation?.overcutPct ?? -1}:${thSig}`;
-    if (this._glMeshKey !== meshKey) {
-      const built = buildLathe3DCutawayMesh(L, od, id, this.theme, activeStepDiff, activeThreads, this.showFixtures);
-      const gl = this.gl;
-      gl.bindBuffer(gl.ARRAY_BUFFER, this._glVbo);
-      gl.bufferData(gl.ARRAY_BUFFER, built.triData, gl.STATIC_DRAW);
-      this._glVertexCount = built.triCount;
-      gl.bindBuffer(gl.ARRAY_BUFFER, this._glEdgeVbo);
-      gl.bufferData(gl.ARRAY_BUFFER, built.edgeData, gl.STATIC_DRAW);
-      this._glEdgeCount = built.edgeCount;
-      this._glMeshKey = meshKey;
+    const exactLathe = this._getActiveExactRenderFrame(this.setupIdx, { requireLathe: true });
+    if (exactLathe && exactLathe.frame.triCount > 0) {
+      const f = exactLathe.frame;
+      const meshKey = `exact_lathe3d:${exactLathe.key}:${this.theme}:${this.showFixtures ? 1 : 0}`;
+      if (this._glMeshKey !== meshKey) {
+        const gl = this.gl;
+        gl.bindBuffer(gl.ARRAY_BUFFER, this._glVbo);
+        gl.bufferData(gl.ARRAY_BUFFER, f.triData, gl.STATIC_DRAW);
+        this._glVertexCount = f.triCount * 3;
+        gl.bindBuffer(gl.ARRAY_BUFFER, this._glEdgeVbo);
+        gl.bufferData(gl.ARRAY_BUFFER, f.edgeData, gl.STATIC_DRAW);
+        this._glEdgeCount = f.edgeCount * 2;
+        this._glMeshKey = meshKey;
+      }
+    } else {
+      const activeStepDiff =
+        this.showStepDiff && this.setupIdx === 0 && this.stepDeviation?.available
+          ? this.stepDeviation.latheDiff
+          : null;
+      const activeThreads = this._getActiveLatheThreads(setup, fullCount, this.playPos);
+      const thSig = activeThreads.map((t) => `${t.after_segment}:${t.depthFraction}`).join(',');
+      const meshKey = `lathe3d:${this.simSource}:${this.setupIdx}:${fullCount}:${this.theme}:${this.showFixtures ? 1 : 0}:${L.z_bins?.length || 0}:${L.stock_form || ''}:${L.stock_across_flats_mm || 0}:${activeStepDiff ? 1 : 0}:${this.stepDeviation?.matchPct ?? -1}:${this.stepDeviation?.overcutPct ?? -1}:${thSig}`;
+      if (this._glMeshKey !== meshKey) {
+        const built = buildLathe3DCutawayMesh(L, od, id, this.theme, activeStepDiff, activeThreads, this.showFixtures);
+        const gl = this.gl;
+        gl.bindBuffer(gl.ARRAY_BUFFER, this._glVbo);
+        gl.bufferData(gl.ARRAY_BUFFER, built.triData, gl.STATIC_DRAW);
+        this._glVertexCount = built.triCount;
+        gl.bindBuffer(gl.ARRAY_BUFFER, this._glEdgeVbo);
+        gl.bufferData(gl.ARRAY_BUFFER, built.edgeData, gl.STATIC_DRAW);
+        this._glEdgeCount = built.edgeCount;
+        this._glMeshKey = meshKey;
+      }
     }
 
     // Animated 3D Tailstock Live Center + Bearing Collar + Cylindrical Quill + Cast Body
@@ -10899,6 +11303,7 @@ export class ClearNCVisualizer {
     this._drawAxesTriad(ctx, triadX, triadY, cosY, sinY, cosP, sinP, false, this._mobileMode ? this._activeWorkOffsetLabel(setup) : '');
 
     // Interactive Measure Tool overlay
+    const exactLatheMeasure = exactLathe?.frame || null;
     this._measure?.drawOverlay(ctx, {
       kind: 'lathe3d',
       W, H, isDark,
@@ -10907,6 +11312,12 @@ export class ClearNCVisualizer {
       L, od, id,
       showFixtures: this.showFixtures,
       ts,
+      exactTriData: exactLatheMeasure?.triData || null,
+      exactTriVertCount: exactLatheMeasure ? exactLatheMeasure.triCount * 3 : 0,
+      exactEdgeData: exactLatheMeasure?.edgeData || null,
+      exactEdgeCount: exactLatheMeasure ? exactLatheMeasure.edgeCount * 2 : 0,
+      exactFeatures: exactLatheMeasure?.features || this._exactFrame?.features || null,
+      exactFrameKeyObj: exactLatheMeasure || null,
     });
   }
 
@@ -11252,11 +11663,25 @@ export class ClearNCVisualizer {
       }
     }
 
-    // 1. Hardware WebGL 5-Axis True 3D Boolean CAD Solid (+ Crisp Crease Edges) OR Volumetric Voxel Solid
+    // 1. Hardware WebGL Exact Solid (+ Crisp Crease Edges) or Legacy Fallback
     //    + Rotating Platter/Vise + Stationary Cradle/Bed
-    if (useWebGL && this.gl && (useMill5Cad || curVoxels)) {
+    const exactM5 = this._getActiveExactRenderFrame(this.setupIdx);
+    const useExactM5 = Boolean(exactM5 && exactM5.frame.triCount > 0);
+    if (useWebGL && this.gl && (useExactM5 || useMill5Cad || curVoxels)) {
       const gl = this.gl;
-      if (useMill5Cad) {
+      if (useExactM5) {
+        const f = exactM5.frame;
+        const meshKey = `exact_m5:${exactM5.key}:${this.theme}`;
+        if (this._glMeshKey !== meshKey) {
+          gl.bindBuffer(gl.ARRAY_BUFFER, this._glVbo);
+          gl.bufferData(gl.ARRAY_BUFFER, f.triData, gl.STATIC_DRAW);
+          this._glVertexCount = f.triCount * 3;
+          gl.bindBuffer(gl.ARRAY_BUFFER, this._glEdgeVbo);
+          gl.bufferData(gl.ARRAY_BUFFER, f.edgeData, gl.STATIC_DRAW);
+          this._glEdgeCount = f.edgeCount * 2;
+          this._glMeshKey = meshKey;
+        }
+      } else if (useMill5Cad) {
         const picked = this._selectMill5CadMesh(M5.cad, fullCount, total);
         const cadMesh = picked.mesh;
         const meshKey = `m5cad:${this.simSource}:${this.setupIdx}:${picked.tag}:${this.theme}:${cadMesh?.tri_count || 0}:${cadMesh?.edge_count || 0}:${cadMesh?.pos_f32_b64 ? cadMesh.pos_f32_b64.slice(0, 14) : ''}`;
@@ -11338,10 +11763,11 @@ export class ClearNCVisualizer {
 
       const showM5Fx = this.showFixtures;
       const showM5Base = this.showFixtures && isMachineView;
+      const showM5Edges = useExactM5 || useMill5Cad;
       this._drawGlScene(
         { cx, cy, cz, cosY, sinY, cosP, sinP, W, H, centerX, centerY, scale, span, partRot, partPivot },
         this._glVbo, this._glVertexCount,
-        useMill5Cad ? this._glEdgeVbo : null, useMill5Cad ? this._glEdgeCount : 0,
+        showM5Edges ? this._glEdgeVbo : null, showM5Edges ? this._glEdgeCount : 0,
         showM5Fx ? this._glFixtureVbo : null, showM5Fx ? this._glFixtureVertexCount : 0,
         showM5Fx ? this._glFixtureEdgeVbo : null, showM5Fx ? this._glFixtureEdgeCount : 0,
         showM5Base ? this._glBaseVbo : null, showM5Base ? this._glBaseVertexCount : 0,
@@ -11549,6 +11975,7 @@ export class ClearNCVisualizer {
       m5CadMeshObj = this._selectMill5CadMesh(M5.cad, fullCount, total).mesh;
       m5CadBuilt = m5CadMeshObj ? this._getDecodedMill5CadMesh(m5CadMeshObj, this.theme) : null;
     }
+    const exactM5Measure = useExactM5 ? exactM5.frame : null;
     this._measure?.drawOverlay(ctx, {
       kind: 'mill5',
       W, H, isDark,
@@ -11566,6 +11993,12 @@ export class ClearNCVisualizer {
       cadTriVertCount: m5CadBuilt?.triCount || 0,
       cadEdgeData: m5CadBuilt?.edgeData || null,
       cadEdgeCount: m5CadBuilt?.edgeCount || 0,
+      exactTriData: exactM5Measure?.triData || null,
+      exactTriVertCount: exactM5Measure ? exactM5Measure.triCount * 3 : 0,
+      exactEdgeData: exactM5Measure?.edgeData || null,
+      exactEdgeCount: exactM5Measure ? exactM5Measure.edgeCount * 2 : 0,
+      exactFeatures: exactM5Measure?.features || this._exactFrame?.features || null,
+      exactFrameKeyObj: exactM5Measure || null,
       showFixtures: this.showFixtures,
     });
   }
@@ -11729,27 +12162,13 @@ export class ClearNCVisualizer {
       activeCompareHeatmap,
     });
 
-    // Synchronize the HUD badge honestly with the actual rendering engine used on this frame
-    if (this._activeMillEngine !== actualMillEngine) {
-      this._activeMillEngine = actualMillEngine;
-      if (this.hudHintEl && !this._mobileMode && !this.showMeasure) {
-        const dims = `${M.nx}×${M.ny}`;
-        const vm = M.volumetric_mesh;
-        const volDims = vm?.nx && vm?.ny && vm?.nz ? `${vm.nx}×${vm.ny}×${vm.nz}` : dims;
-        const badge =
-          actualMillEngine === 'volumetric_3d'
-            ? (this.renderMode === 'cad' ? `CAD Solid · 3D Volumetric (${volDims}) · ` : `Voxel 3D · Volumetric (${volDims}) · `)
-            : actualMillEngine === 'cad_solid'
-              ? 'CAD Solid · Exact B-Rep · '
-              : actualMillEngine === 'live_carving'
-                ? `Live Carving (${dims}) · `
-                : actualMillEngine === 'voxel_webgl'
-                  ? `Voxel WebGL · ${dims} · `
-                  : actualMillEngine === 'cad_2d'
-                    ? '2D Canvas · Analytical · '
-                    : `2D Fallback (${dims}) · `;
-        this.hudHintEl.textContent = `${badge}Drag orbit · Shift+Drag pan · Scroll zoom`;
-      }
+    // Synchronize the calm physical readout badge
+    const exactM3 = !activeCompareHeatmap ? this._getActiveExactRenderFrame(this.setupIdx) : null;
+    const useExactM3 = Boolean(useWebGL && this.gl && exactM3 && exactM3.frame.triCount > 0);
+    const effectiveEngine = useExactM3 ? 'exact_3d' : actualMillEngine;
+    if (this._activeMillEngine !== effectiveEngine) {
+      this._activeMillEngine = effectiveEngine;
+      this._syncExactReadoutBadge();
     }
 
     // Adaptive mesh-carve bucket cadence during high-speed playback if EMA frame time > 20ms:
@@ -11780,7 +12199,7 @@ export class ClearNCVisualizer {
     }
 
     const heights =
-      useVolumetric3D || useCadSolid || useAnalytical2D
+      useExactM3 || useVolumetric3D || useCadSolid || useAnalytical2D
         ? null
         : activeCompareHeatmap
           ? activeCompareHeatmap.gcodeHeights
@@ -11796,10 +12215,23 @@ export class ClearNCVisualizer {
     );
     let millGlTool = null;
 
-    // 1. Hardware-Accelerated WebGL Solid Mesh + Crisp Dark CAD Edges
-    if (useWebGL && this.gl && (useVolumetric3D || useCadSolid || heights)) {
+    // 1. Hardware-Accelerated WebGL Exact Solid Mesh + Crisp Dark CAD Edges (with graceful legacy fallback)
+    if (useWebGL && this.gl && (useExactM3 || useVolumetric3D || useCadSolid || heights)) {
       const gl = this.gl;
-      if (useVolumetric3D) {
+      if (useExactM3) {
+        this._glUseTiles = false;
+        const f = exactM3.frame;
+        const meshKey = `exact_m3:${exactM3.key}:${this.theme}`;
+        if (this._glMeshKey !== meshKey) {
+          gl.bindBuffer(gl.ARRAY_BUFFER, this._glVbo);
+          gl.bufferData(gl.ARRAY_BUFFER, f.triData, gl.STATIC_DRAW);
+          this._glVertexCount = f.triCount * 3;
+          gl.bindBuffer(gl.ARRAY_BUFFER, this._glEdgeVbo);
+          gl.bufferData(gl.ARRAY_BUFFER, f.edgeData, gl.STATIC_DRAW);
+          this._glEdgeCount = f.edgeCount * 2;
+          this._glMeshKey = meshKey;
+        }
+      } else if (useVolumetric3D) {
         this._glUseTiles = false;
         const picked = this._selectMill5CadMesh(M.volumetric_mesh, fullCount, total);
         const vMesh = picked.mesh;
@@ -12186,6 +12618,7 @@ export class ClearNCVisualizer {
     const m3CadCache = (useCadSolid && !useVolumetric3D && this._measureMill3Cad?.key === this._glMeshKey)
       ? this._measureMill3Cad
       : null;
+    const exactM3Measure = useExactM3 ? exactM3.frame : null;
     this._measure?.drawOverlay(ctx, {
       kind: 'mill3',
       W, H, isDark,
@@ -12202,8 +12635,14 @@ export class ClearNCVisualizer {
       cadMeshKeyObj: m3CadCache,
       cadTriData: m3CadCache?.triData || null,
       cadTriVertCount: m3CadCache?.triCount || 0,
-      partEdgeData: volBuilt?.edgeData || m3CadCache?.edgeData || null,
-      partEdgeCount: volBuilt?.edgeCount || m3CadCache?.edgeCount || 0,
+      partEdgeData: exactM3Measure?.edgeData || volBuilt?.edgeData || m3CadCache?.edgeData || null,
+      partEdgeCount: exactM3Measure ? exactM3Measure.edgeCount * 2 : (volBuilt?.edgeCount || m3CadCache?.edgeCount || 0),
+      exactTriData: exactM3Measure?.triData || null,
+      exactTriVertCount: exactM3Measure ? exactM3Measure.triCount * 3 : 0,
+      exactEdgeData: exactM3Measure?.edgeData || null,
+      exactEdgeCount: exactM3Measure ? exactM3Measure.edgeCount * 2 : 0,
+      exactFeatures: exactM3Measure?.features || this._exactFrame?.features || null,
+      exactFrameKeyObj: exactM3Measure || null,
     });
   }
 
