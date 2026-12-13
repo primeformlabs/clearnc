@@ -308,6 +308,141 @@ function callJsonExport(ex, fnName, payload) {
   }
 }
 
+function copyExactBinaryBytes(ex, ptr) {
+  const len = typeof ex.clearnc_exact_last_len === 'function' ? (ex.clearnc_exact_last_len() >>> 0) : 0;
+  const p = ptr >>> 0;
+  const out = new Uint8Array(len);
+  if (p && len > 0) {
+    out.set(new Uint8Array(ex.memory.buffer, p, len));
+  }
+  return out;
+}
+
+function callExactSessionCreate(ex, payload) {
+  if (typeof ex.clearnc_exact_session_create !== 'function') {
+    return { unsupported: true, sessionId: 0, setupCount: 0 };
+  }
+  const encoded = textEncoder.encode(JSON.stringify(normalizeCompilePayload(payload ?? {})));
+  const len = encoded.length;
+  let ptr = 0;
+  let trapped = false;
+  try {
+    ptr = len > 0 ? (ex.clearnc_alloc(len) >>> 0) : 0;
+    if (len > 0) {
+      new Uint8Array(ex.memory.buffer, ptr, len).set(encoded);
+    }
+    const sessionId = ex.clearnc_exact_session_create(ptr, len) >>> 0;
+    const metaBytes = copyResultBytes(ex);
+    if (!sessionId) {
+      throw new Error(extractErrorFromBytes(metaBytes, 'clearnc_exact_session_create failed'));
+    }
+    let setupCount = 0;
+    if (typeof ex.clearnc_exact_session_setup_count === 'function') {
+      setupCount = ex.clearnc_exact_session_setup_count(sessionId) >>> 0;
+    } else if (metaBytes.byteLength > 0) {
+      try {
+        const parsed = JSON.parse(textDecoder.decode(metaBytes));
+        setupCount = Number(parsed?.setup_count) || 0;
+      } catch (_e) {
+        setupCount = 0;
+      }
+    }
+    return { unsupported: false, sessionId, setupCount };
+  } catch (err) {
+    if (err instanceof WebAssembly.RuntimeError || err?.name === 'RuntimeError') {
+      trapped = true;
+      cachedInstance = null;
+    }
+    throw err;
+  } finally {
+    if (ptr && len > 0 && !trapped) {
+      try {
+        ex.clearnc_free(ptr, len);
+      } catch (_freeErr) {
+        cachedInstance = null;
+      }
+    }
+  }
+}
+
+function callExactEvalFrame(ex, payload) {
+  if (typeof ex.clearnc_exact_eval_frame !== 'function') {
+    return null;
+  }
+  const sessionId = (payload?.sessionId >>> 0) || 0;
+  const setupIdx = (payload?.setupIdx >>> 0) || 0;
+  const segIdx = (payload?.segIdx >>> 0) || 0;
+  const frac = Number.isFinite(Number(payload?.frac)) ? Number(payload.frac) : 0;
+  const includeFeatures = payload?.includeFeatures ? 1 : 0;
+  try {
+    const ptr = ex.clearnc_exact_eval_frame(sessionId, setupIdx, segIdx, frac, includeFeatures) >>> 0;
+    return copyExactBinaryBytes(ex, ptr);
+  } catch (err) {
+    if (err instanceof WebAssembly.RuntimeError || err?.name === 'RuntimeError') {
+      cachedInstance = null;
+    }
+    throw err;
+  }
+}
+
+function callExactStepDeviation(ex, payload) {
+  if (typeof ex.clearnc_exact_step_deviation !== 'function') {
+    return null;
+  }
+  const sessionId = (payload?.sessionId >>> 0) || 0;
+  const setupIdx = (payload?.setupIdx >>> 0) || 0;
+  const segIdx = (payload?.segIdx >>> 0) || 0;
+  const tolMm = Number.isFinite(Number(payload?.tolMm)) ? Number(payload.tolMm) : 0.05;
+  const rawTris = payload?.stepTris;
+  let f32View;
+  if (rawTris instanceof Float32Array) {
+    f32View = rawTris;
+  } else if (rawTris instanceof ArrayBuffer) {
+    f32View = new Float32Array(rawTris);
+  } else if (ArrayBuffer.isView(rawTris)) {
+    f32View = new Float32Array(rawTris.buffer, rawTris.byteOffset, Math.floor(rawTris.byteLength / 4));
+  } else if (Array.isArray(rawTris)) {
+    f32View = new Float32Array(rawTris);
+  } else {
+    f32View = new Float32Array(0);
+  }
+
+  const floatCount = f32View.length;
+  const byteLen = floatCount * 4;
+  let ptr = 0;
+  let trapped = false;
+  try {
+    ptr = byteLen > 0 ? (ex.clearnc_alloc(byteLen) >>> 0) : 0;
+    if (byteLen > 0) {
+      const srcBytes = new Uint8Array(f32View.buffer, f32View.byteOffset, byteLen);
+      new Uint8Array(ex.memory.buffer, ptr, byteLen).set(srcBytes);
+    }
+    const resPtr = ex.clearnc_exact_step_deviation(
+      sessionId,
+      setupIdx,
+      segIdx,
+      ptr,
+      floatCount,
+      tolMm
+    ) >>> 0;
+    return copyExactBinaryBytes(ex, resPtr);
+  } catch (err) {
+    if (err instanceof WebAssembly.RuntimeError || err?.name === 'RuntimeError') {
+      trapped = true;
+      cachedInstance = null;
+    }
+    throw err;
+  } finally {
+    if (ptr && byteLen > 0 && !trapped) {
+      try {
+        ex.clearnc_free(ptr, byteLen);
+      } catch (_freeErr) {
+        cachedInstance = null;
+      }
+    }
+  }
+}
+
 function formatClearNCSourceSimple(source, indentSize = 2) {
   const normalized = String(source ?? '').replace(/\r\n/g, '\n');
   const lines = normalized.split('\n');
@@ -502,6 +637,61 @@ self.addEventListener('message', async (event) => {
         },
         transfers
       );
+      return;
+    }
+
+    if (type === 'exact_session_create') {
+      const t0 = performance.now();
+      const ex = await ensureExports(msg.wasmUrl);
+      const res = callExactSessionCreate(ex, msg.payload);
+      self.postMessage({
+        type: 'result',
+        id,
+        unsupported: res.unsupported,
+        sessionId: res.sessionId,
+        setupCount: res.setupCount,
+        elapsedMs: performance.now() - t0,
+      });
+      return;
+    }
+
+    if (type === 'exact_eval_frame') {
+      const t0 = performance.now();
+      const ex = await ensureExports(msg.wasmUrl);
+      const bytes = callExactEvalFrame(ex, msg.payload);
+      if (!bytes) {
+        self.postMessage({ type: 'result', id, unsupported: true, buffer: null, elapsedMs: performance.now() - t0 });
+        return;
+      }
+      self.postMessage(
+        { type: 'result', id, buffer: bytes.buffer, elapsedMs: performance.now() - t0 },
+        [bytes.buffer]
+      );
+      return;
+    }
+
+    if (type === 'exact_step_deviation') {
+      const t0 = performance.now();
+      const ex = await ensureExports(msg.wasmUrl);
+      const bytes = callExactStepDeviation(ex, msg.payload);
+      if (!bytes) {
+        self.postMessage({ type: 'result', id, unsupported: true, buffer: null, elapsedMs: performance.now() - t0 });
+        return;
+      }
+      self.postMessage(
+        { type: 'result', id, buffer: bytes.buffer, elapsedMs: performance.now() - t0 },
+        [bytes.buffer]
+      );
+      return;
+    }
+
+    if (type === 'exact_session_free') {
+      const ex = await ensureExports(msg.wasmUrl);
+      const sessionId = (msg.payload?.sessionId >>> 0) || 0;
+      if (sessionId > 0 && typeof ex.clearnc_exact_session_free === 'function') {
+        ex.clearnc_exact_session_free(sessionId);
+      }
+      self.postMessage({ type: 'result', id, ok: true });
       return;
     }
 

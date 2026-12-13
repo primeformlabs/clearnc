@@ -19,6 +19,7 @@ pub mod diagnostics;
 pub mod engrave_tslot;
 pub mod exact_bool3d;
 pub mod exact_geom2d;
+pub mod exact_session;
 pub mod exact_zstack;
 pub mod expander;
 pub mod gcode_verify;

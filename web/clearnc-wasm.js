@@ -77,7 +77,7 @@ function teardownWorker(reason) {
   }
 }
 
-function sendWorkerRpc(type, payload = undefined, extra = undefined) {
+function sendWorkerRpc(type, payload = undefined, extra = undefined, transfer = undefined) {
   return new Promise((resolve, reject) => {
     if (!compilerWorker) {
       reject(new Error('Compiler worker is not initialized'));
@@ -86,13 +86,18 @@ function sendWorkerRpc(type, payload = undefined, extra = undefined) {
     const id = nextRpcId++;
     inflightRpcs.set(id, { resolve, reject });
     try {
-      compilerWorker.postMessage({
+      const msg = {
         id,
         type,
         payload,
         wasmUrl: wasmUrlObj.href,
         ...(extra || {}),
-      });
+      };
+      if (Array.isArray(transfer) && transfer.length > 0) {
+        compilerWorker.postMessage(msg, transfer);
+      } else {
+        compilerWorker.postMessage(msg);
+      }
     } catch (err) {
       inflightRpcs.delete(id);
       reject(err);
@@ -589,3 +594,382 @@ export async function formatProgram(source, opts = {}) {
   const { formatClearNCSource } = await import(`./clearnc-editor.js${assetQuery}`);
   return formatClearNCSource(source, opts);
 }
+
+/* ===== EXACT 3D BINARY SESSION & SINGLE-FLIGHT FRAME COALESCER (v0.25.0) ===== */
+
+export const EXACT_FRAME_MAGIC = 0x434e4345; // "CNCE"
+export const EXACT_FRAME_VERSION = 1;
+export const EXACT_FRAME_HEADER_BYTES = 32;
+
+/** @type {{ params: any, resolve: Function, reject: Function } | null} */
+let activeExactEval = null;
+/** @type {{ params: any, resolve: Function, reject: Function } | null} */
+let pendingExactEval = null;
+
+function copyDirectExactBinary(ex, ptr) {
+  const len = typeof ex.clearnc_exact_last_len === 'function' ? (ex.clearnc_exact_last_len() >>> 0) : 0;
+  const p = ptr >>> 0;
+  const out = new Uint8Array(len);
+  if (p && len > 0) {
+    out.set(new Uint8Array(ex.memory.buffer, p, len));
+  }
+  return out.buffer;
+}
+
+async function executeRawExactEval(params) {
+  await initWasm();
+  if (activeMode === 'worker' && compilerWorker) {
+    const res = await sendWorkerRpc('exact_eval_frame', params);
+    if (res?.unsupported || !res?.buffer) return null;
+    return res.buffer;
+  }
+  const ex = await initDirectWasm();
+  if (typeof ex.clearnc_exact_eval_frame !== 'function') {
+    return null;
+  }
+  try {
+    const ptr = ex.clearnc_exact_eval_frame(
+      params.sessionId >>> 0,
+      params.setupIdx >>> 0,
+      params.segIdx >>> 0,
+      Number.isFinite(Number(params.frac)) ? Number(params.frac) : 0,
+      params.includeFeatures ? 1 : 0
+    ) >>> 0;
+    return copyDirectExactBinary(ex, ptr);
+  } catch (err) {
+    if (err instanceof WebAssembly.RuntimeError || err?.name === 'RuntimeError') {
+      directInstance = null;
+    }
+    throw err;
+  }
+}
+
+function startExactEvalJob(job) {
+  activeExactEval = job;
+  executeRawExactEval(job.params).then(
+    (buffer) => {
+      const finished = activeExactEval;
+      const next = pendingExactEval;
+      activeExactEval = null;
+      pendingExactEval = null;
+      if (next) {
+        startExactEvalJob(next);
+      }
+      finished.resolve(buffer);
+    },
+    (err) => {
+      const finished = activeExactEval;
+      const next = pendingExactEval;
+      activeExactEval = null;
+      pendingExactEval = null;
+      if (next) {
+        startExactEvalJob(next);
+      }
+      finished.reject(err);
+    }
+  );
+}
+
+/**
+ * Create a stateful exact 3D playback session in WASM (Plan or G-Code Replay mode).
+ * Returns `{ sessionId, setupCount }`.
+ */
+export async function createExactSession(req) {
+  await initWasm();
+  const payload = normalizeCompilePayload(req ?? {});
+  if (activeMode === 'worker' && compilerWorker) {
+    const res = await sendWorkerRpc('exact_session_create', payload);
+    if (res?.unsupported) {
+      return { sessionId: 0, setupCount: 0, unsupported: true };
+    }
+    return {
+      sessionId: res.sessionId >>> 0,
+      setupCount: res.setupCount >>> 0,
+    };
+  }
+
+  const ex = await initDirectWasm();
+  if (typeof ex.clearnc_exact_session_create !== 'function') {
+    return { sessionId: 0, setupCount: 0, unsupported: true };
+  }
+  const encoded = textEncoder.encode(JSON.stringify(payload));
+  const len = encoded.length;
+  let ptr = 0;
+  let trapped = false;
+  try {
+    ptr = len > 0 ? (ex.clearnc_alloc(len) >>> 0) : 0;
+    if (len > 0) {
+      new Uint8Array(ex.memory.buffer, ptr, len).set(encoded);
+    }
+    const sessionId = ex.clearnc_exact_session_create(ptr, len) >>> 0;
+    if (!sessionId) {
+      const errObj = readDirectResultJson(ex);
+      throw new Error(errObj?.error || 'clearnc_exact_session_create failed');
+    }
+    let setupCount = 0;
+    if (typeof ex.clearnc_exact_session_setup_count === 'function') {
+      setupCount = ex.clearnc_exact_session_setup_count(sessionId) >>> 0;
+    } else {
+      const meta = readDirectResultJson(ex);
+      setupCount = Number(meta?.setup_count) || 0;
+    }
+    return { sessionId, setupCount };
+  } catch (err) {
+    if (err instanceof WebAssembly.RuntimeError || err?.name === 'RuntimeError') {
+      trapped = true;
+      directInstance = null;
+    }
+    throw err;
+  } finally {
+    if (ptr && len > 0 && !trapped) {
+      try {
+        ex.clearnc_free(ptr, len);
+      } catch (_freeErr) {
+        directInstance = null;
+      }
+    }
+  }
+}
+
+/**
+ * Evaluate exact 3D frame binary buffer at `(setupIdx, segIdx, frac)` with single-flight
+ * latest-frame coalescing so rapid scrubbing / 16x playback drops superseded pending frames
+ * and never builds a worker backlog.
+ * Returns `Promise<ArrayBuffer | null>` (`null` when superseded before dispatch or unsupported).
+ */
+export function evalExactFrame(sessionId, setupIdx, segIdx, frac = 0, includeFeatures = 0) {
+  const params = {
+    sessionId: sessionId >>> 0,
+    setupIdx: setupIdx >>> 0,
+    segIdx: segIdx >>> 0,
+    frac: Number.isFinite(Number(frac)) ? Number(frac) : 0,
+    includeFeatures: includeFeatures ? 1 : 0,
+  };
+  return new Promise((resolve, reject) => {
+    const job = { params, resolve, reject };
+    if (!activeExactEval) {
+      startExactEvalJob(job);
+      return;
+    }
+    if (pendingExactEval) {
+      pendingExactEval.resolve(null);
+    }
+    pendingExactEval = job;
+  });
+}
+
+/**
+ * Compute true 3D STEP signed-distance deviation heatmap in WASM across any setup.
+ * Returns `Promise<ArrayBuffer | null>` containing an `ExactFrameBinary` with `flags & 4`.
+ */
+export async function computeExactStepDeviation(
+  sessionId,
+  setupIdx,
+  segIdx,
+  stepTrisFloat32,
+  tolMm = 0.05
+) {
+  await initWasm();
+  let f32;
+  if (stepTrisFloat32 instanceof Float32Array) {
+    // Copy into an owned Float32Array before transferring so caller's buffer stays intact
+    f32 = new Float32Array(stepTrisFloat32);
+  } else if (stepTrisFloat32 instanceof ArrayBuffer) {
+    f32 = new Float32Array(stepTrisFloat32.slice(0));
+  } else if (ArrayBuffer.isView(stepTrisFloat32)) {
+    f32 = new Float32Array(
+      stepTrisFloat32.buffer.slice(
+        stepTrisFloat32.byteOffset,
+        stepTrisFloat32.byteOffset + stepTrisFloat32.byteLength
+      )
+    );
+  } else if (Array.isArray(stepTrisFloat32)) {
+    f32 = new Float32Array(stepTrisFloat32);
+  } else {
+    f32 = new Float32Array(0);
+  }
+
+  if (activeMode === 'worker' && compilerWorker) {
+    const res = await sendWorkerRpc(
+      'exact_step_deviation',
+      {
+        sessionId: sessionId >>> 0,
+        setupIdx: setupIdx >>> 0,
+        segIdx: segIdx >>> 0,
+        stepTris: f32,
+        tolMm: Number.isFinite(Number(tolMm)) ? Number(tolMm) : 0.05,
+      },
+      undefined,
+      f32.byteLength > 0 ? [f32.buffer] : undefined
+    );
+    if (res?.unsupported || !res?.buffer) return null;
+    return res.buffer;
+  }
+
+  const ex = await initDirectWasm();
+  if (typeof ex.clearnc_exact_step_deviation !== 'function') {
+    return null;
+  }
+  const floatCount = f32.length;
+  const byteLen = floatCount * 4;
+  let ptr = 0;
+  let trapped = false;
+  try {
+    ptr = byteLen > 0 ? (ex.clearnc_alloc(byteLen) >>> 0) : 0;
+    if (byteLen > 0) {
+      new Uint8Array(ex.memory.buffer, ptr, byteLen).set(
+        new Uint8Array(f32.buffer, f32.byteOffset, byteLen)
+      );
+    }
+    const resPtr = ex.clearnc_exact_step_deviation(
+      sessionId >>> 0,
+      setupIdx >>> 0,
+      segIdx >>> 0,
+      ptr,
+      floatCount,
+      Number.isFinite(Number(tolMm)) ? Number(tolMm) : 0.05
+    ) >>> 0;
+    return copyDirectExactBinary(ex, resPtr);
+  } catch (err) {
+    if (err instanceof WebAssembly.RuntimeError || err?.name === 'RuntimeError') {
+      trapped = true;
+      directInstance = null;
+    }
+    throw err;
+  } finally {
+    if (ptr && byteLen > 0 && !trapped) {
+      try {
+        ex.clearnc_free(ptr, byteLen);
+      } catch (_freeErr) {
+        directInstance = null;
+      }
+    }
+  }
+}
+
+/**
+ * Free an exact 3D playback session in WASM linear memory.
+ */
+export async function freeExactSession(sessionId) {
+  const sid = sessionId >>> 0;
+  if (!sid) return;
+  if (pendingExactEval && pendingExactEval.params.sessionId === sid) {
+    pendingExactEval.resolve(null);
+    pendingExactEval = null;
+  }
+  if (activeMode === 'none') return;
+  if (activeMode === 'worker' && compilerWorker) {
+    await sendWorkerRpc('exact_session_free', { sessionId: sid });
+    return;
+  }
+  if (directInstance?.exports && typeof directInstance.exports.clearnc_exact_session_free === 'function') {
+    directInstance.exports.clearnc_exact_session_free(sid);
+  }
+}
+
+/**
+ * Pure zero-copy parser for the frozen `ExactFrameBinary` v1 little-endian binary protocol.
+ * Returns `{ magic, version, triCount, edgeCount, flags, volumeCm3, segIdx, triData, edgeData, features }`.
+ */
+export function parseExactFrameBinary(arrayBuffer) {
+  if (!arrayBuffer) return null;
+  let buf;
+  let baseOffset = 0;
+  let byteLength = 0;
+  if (arrayBuffer instanceof ArrayBuffer) {
+    buf = arrayBuffer;
+    byteLength = arrayBuffer.byteLength;
+  } else if (ArrayBuffer.isView(arrayBuffer)) {
+    buf = arrayBuffer.buffer;
+    baseOffset = arrayBuffer.byteOffset;
+    byteLength = arrayBuffer.byteLength;
+  } else {
+    throw new Error('parseExactFrameBinary expects an ArrayBuffer or TypedArray');
+  }
+
+  if (byteLength < EXACT_FRAME_HEADER_BYTES) {
+    throw new Error(`ExactFrameBinary buffer too short (${byteLength} bytes)`);
+  }
+
+  const dv = new DataView(buf, baseOffset, byteLength);
+  const magic = dv.getUint32(0, true);
+  if (magic !== EXACT_FRAME_MAGIC) {
+    throw new Error(`Invalid ExactFrameBinary magic: 0x${magic.toString(16)}`);
+  }
+  const version = dv.getUint32(4, true);
+  if (version !== EXACT_FRAME_VERSION) {
+    throw new Error(`Unsupported ExactFrameBinary version: ${version}`);
+  }
+  const triCount = dv.getUint32(8, true);
+  const edgeCount = dv.getUint32(12, true);
+  const featureJsonLen = dv.getUint32(16, true);
+  const flags = dv.getUint32(20, true);
+  const volumeCm3 = dv.getFloat32(24, true);
+  const segIdx = dv.getUint32(28, true);
+
+  const triByteOffset = baseOffset + EXACT_FRAME_HEADER_BYTES;
+  const triByteLen = triCount * 108;
+  const edgeByteOffset = triByteOffset + triByteLen;
+  const edgeByteLen = edgeCount * 48;
+  const featByteOffset = edgeByteOffset + edgeByteLen;
+  const expectedTotal = EXACT_FRAME_HEADER_BYTES + triByteLen + edgeByteLen + featureJsonLen;
+
+  if (byteLength < expectedTotal) {
+    throw new Error(`ExactFrameBinary truncated: got ${byteLength}, expected ${expectedTotal}`);
+  }
+
+  // Zero-copy Float32Array views when 4-byte aligned (always true for ArrayBuffer from WASM/worker)
+  const triData = (triByteOffset & 3) === 0
+    ? new Float32Array(buf, triByteOffset, triCount * 27)
+    : new Float32Array(buf.slice(triByteOffset, triByteOffset + triByteLen));
+  const edgeData = (edgeByteOffset & 3) === 0
+    ? new Float32Array(buf, edgeByteOffset, edgeCount * 12)
+    : new Float32Array(buf.slice(edgeByteOffset, edgeByteOffset + edgeByteLen));
+
+  let features = null;
+  if (featureJsonLen > 0) {
+    const featBytes = new Uint8Array(buf, featByteOffset, featureJsonLen);
+    features = JSON.parse(textDecoder.decode(featBytes));
+  }
+
+  return {
+    magic,
+    version,
+    triCount,
+    edgeCount,
+    flags,
+    volumeCm3,
+    segIdx,
+    triData,
+    edgeData,
+    features,
+  };
+}
+
+/**
+ * Unified ClearNC WASM client namespace object for callers importing `{ ClearNCWasmClient }`.
+ */
+export const ClearNCWasmClient = {
+  initWasm,
+  initClearncWasm,
+  isUsingWorker,
+  hasClearncHttpServer,
+  terminateWorker,
+  getSchema,
+  listMachines,
+  getVersion,
+  getExamples,
+  listExamples,
+  validate,
+  compile,
+  compileProgram,
+  compileFull,
+  simulate,
+  certify,
+  formatProgram,
+  createExactSession,
+  evalExactFrame,
+  computeExactStepDeviation,
+  freeExactSession,
+  parseExactFrameBinary,
+};

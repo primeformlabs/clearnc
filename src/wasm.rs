@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::certify::{certify_program, CertifyExecOptions, CertifyRequest};
 use crate::diagnostics::ValidationReport;
+use crate::exact_session::{ExactSessionOptions, ExactSimSession};
 use crate::expander::EvalVal;
 use crate::motion::{
     tooling_map_from_pockets, CompileOptions, LathePostOptions, Mill3PostOptions, ToolSetupOptions,
@@ -254,14 +255,42 @@ pub fn certify_json(input: &[u8]) -> Result<Vec<u8>, String> {
     serde_json::to_vec(&report).map_err(|e| format!("Certify serialization failed: {e}"))
 }
 
+#[derive(Debug, Clone, Deserialize)]
+struct ExactSessionReq {
+    source: String,
+    #[serde(flatten)]
+    options: ExactSessionOptions,
+}
+
+pub fn create_exact_session_from_json(input: &[u8]) -> Result<ExactSimSession, String> {
+    let req: ExactSessionReq =
+        serde_json::from_slice(input).map_err(|e| format!("Invalid exact session JSON: {e}"))?;
+    ExactSimSession::from_source(&req.source, &req.options)
+}
+
 #[cfg(target_arch = "wasm32")]
 mod abi {
     use super::*;
     use std::alloc::{alloc, dealloc, Layout};
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
 
     thread_local! {
         static RESULT_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+        static EXACT_LAST_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+        static EXACT_SESSIONS: RefCell<HashMap<u32, ExactSimSession>> = RefCell::new(HashMap::new());
+        static NEXT_SESSION_ID: Cell<u32> = const { Cell::new(1) };
+    }
+
+    fn set_exact_buf(bytes: Vec<u8>) -> *const u8 {
+        EXACT_LAST_BUF.with(|cell| {
+            let mut buf = cell.borrow_mut();
+            *buf = bytes;
+            if buf.is_empty() {
+                std::ptr::null()
+            } else {
+                buf.as_ptr()
+            }
+        })
     }
 
     fn set_result(bytes: Vec<u8>) {
@@ -358,6 +387,125 @@ mod abi {
             unsafe { std::slice::from_raw_parts(ptr, len) }
         };
         finish(certify_json(slice))
+    }
+
+    // ------------------------------------------------------------------------
+    // ClearNC v0.25.0 Binary Stateful Exact Playback Session C-ABI
+    // ------------------------------------------------------------------------
+
+    #[no_mangle]
+    pub extern "C" fn clearnc_exact_session_create(req_ptr: *const u8, req_len: usize) -> u32 {
+        let slice = if req_ptr.is_null() || req_len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(req_ptr, req_len) }
+        };
+        match create_exact_session_from_json(slice) {
+            Ok(session) => {
+                let setup_count = session.setup_count();
+                let id = NEXT_SESSION_ID.with(|cell| {
+                    let cur = cell.get().max(1);
+                    let next = cur.checked_add(1).unwrap_or(1);
+                    cell.set(next);
+                    cur
+                });
+                EXACT_SESSIONS.with(|map| {
+                    map.borrow_mut().insert(id, session);
+                });
+                let meta = serde_json::to_vec(&serde_json::json!({
+                    "session_id": id,
+                    "setup_count": setup_count
+                }))
+                .unwrap_or_default();
+                set_result(meta);
+                id
+            }
+            Err(msg) => {
+                let err_json = serde_json::to_vec(&serde_json::json!({ "error": msg }))
+                    .unwrap_or_else(|_| b"{\"error\":\"exact session create failed\"}".to_vec());
+                set_result(err_json);
+                0
+            }
+        }
+    }
+
+    #[no_mangle]
+    pub extern "C" fn clearnc_exact_session_setup_count(session_id: u32) -> u32 {
+        EXACT_SESSIONS.with(|map| {
+            map.borrow()
+                .get(&session_id)
+                .map_or(0, |s| s.setup_count() as u32)
+        })
+    }
+
+    #[no_mangle]
+    pub extern "C" fn clearnc_exact_eval_frame(
+        session_id: u32,
+        setup_idx: u32,
+        seg_idx: u32,
+        frac: f32,
+        include_features: u32,
+    ) -> *const u8 {
+        let bytes = EXACT_SESSIONS.with(|map| {
+            let mut guard = map.borrow_mut();
+            match guard.get_mut(&session_id) {
+                Some(session) => session.eval_frame(
+                    setup_idx as usize,
+                    seg_idx as usize,
+                    frac,
+                    include_features != 0,
+                ),
+                None => Vec::new(),
+            }
+        });
+        set_exact_buf(bytes)
+    }
+
+    #[no_mangle]
+    pub extern "C" fn clearnc_exact_step_deviation(
+        session_id: u32,
+        setup_idx: u32,
+        seg_idx: u32,
+        step_tris_ptr: *const f32,
+        step_tris_floats: usize,
+        tol_mm: f32,
+    ) -> *const u8 {
+        let step_tris_vec: Vec<f32> = if step_tris_ptr.is_null() || step_tris_floats == 0 {
+            Vec::new()
+        } else {
+            let byte_len = step_tris_floats.saturating_mul(4);
+            let raw_bytes = unsafe { std::slice::from_raw_parts(step_tris_ptr as *const u8, byte_len) };
+            let mut out = Vec::with_capacity(step_tris_floats);
+            for chunk in raw_bytes.chunks_exact(4) {
+                out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+            }
+            out
+        };
+        let bytes = EXACT_SESSIONS.with(|map| {
+            let mut guard = map.borrow_mut();
+            match guard.get_mut(&session_id) {
+                Some(session) => session.compute_step_deviation_3d(
+                    setup_idx as usize,
+                    seg_idx as usize,
+                    &step_tris_vec,
+                    tol_mm,
+                ),
+                None => Vec::new(),
+            }
+        });
+        set_exact_buf(bytes)
+    }
+
+    #[no_mangle]
+    pub extern "C" fn clearnc_exact_last_len() -> usize {
+        EXACT_LAST_BUF.with(|cell| cell.borrow().len())
+    }
+
+    #[no_mangle]
+    pub extern "C" fn clearnc_exact_session_free(session_id: u32) {
+        EXACT_SESSIONS.with(|map| {
+            map.borrow_mut().remove(&session_id);
+        });
     }
 }
 
