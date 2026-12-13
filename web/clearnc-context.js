@@ -14,7 +14,7 @@ import {
 const STRUCT_BLOCKS = new Set([
   'program', 'machine', 'params', 'stock', 'tools', 'tool',
   'contour', 'profile', 'macro', 'setup',
-  'workholding', 'datum', 'safety', 'step', 'work_plane',
+  'workholding', 'datum', 'safety', 'defaults', 'step', 'work_plane',
   'apply', 'for', 'repeat',
 ]);
 
@@ -332,6 +332,38 @@ const SAFETY_FIELDS_LATHE = [
   { name: 'retract_x', defaultVal: 'dia 120mm', required: false, desc: 'Safe turret index X diameter' },
   { name: 'retract_z', defaultVal: '80mm', required: false, desc: 'Safe turret index Z position' },
   { name: 'check_collisions', defaultVal: 'true', required: false, desc: 'Enable chuck jaw collision checking', triggerValues: true },
+];
+
+const DEFAULTS_FIELDS_MILL = [
+  { name: 'coolant', defaultVal: 'flood', required: false, desc: 'Default coolant delivery mode (flood, through_spindle, mist, air, off)', triggerValues: true },
+  { name: 'tool', defaultVal: 'rough_12', required: false, desc: 'Default cutting tool inherited by operations that omit tool', triggerValues: true },
+  { name: 'speed', defaultVal: '8000 rpm', required: false, desc: 'Default spindle speed (RPM or m/min)' },
+  { name: 'feed', defaultVal: '1800 mm/min', required: false, desc: 'Default cutting feed rate (mm/min or mm/tooth)' },
+  { name: 'plunge_feed', defaultVal: '400 mm/min', required: false, desc: 'Default axial plunge/ramp feed rate' },
+  { name: 'step_down', defaultVal: '3.0mm', required: false, desc: 'Default axial step-down per Z pass' },
+  { name: 'step_over', defaultVal: '45%', required: false, desc: 'Default radial step-over (% of tool diameter or mm)' },
+  { name: 'strategy', defaultVal: 'auto', required: false, desc: 'Default pocket clearing strategy (auto, concentric, trochoidal, adaptive, hem)', triggerValues: true },
+  { name: 'comp_mode', defaultVal: 'cam', required: false, desc: 'Default cutter radius compensation mode (cam, wear, controller)', triggerValues: true },
+  { name: 'entry', defaultVal: 'helix(dia: 10mm, ramp: 3deg)', required: false, desc: 'Default Z entry strategy (helix, ramp, plunge)', triggerValues: true },
+  { name: 'lead_in', defaultVal: 'arc(rad: 4mm)', required: false, desc: 'Default tangential lead-in move', triggerValues: true },
+  { name: 'lead_out', defaultVal: 'arc(rad: 4mm)', required: false, desc: 'Default tangential lead-out move', triggerValues: true },
+  { name: 'leave_wall', defaultVal: '0.25mm', required: false, desc: 'Default radial wall finishing stock allowance' },
+  { name: 'leave_floor', defaultVal: '0.15mm', required: false, desc: 'Default axial floor finishing stock allowance' },
+  { name: 'chip_thinning', defaultVal: 'true', required: false, desc: 'Default radial chip-thinning (RCT) feed compensation', triggerValues: true },
+  { name: 'micro_lift', defaultVal: '0.2mm', required: false, desc: 'Default open-air adaptive/trochoidal return chord Z micro-lift' },
+  { name: 'peck', defaultVal: '3.0mm', required: false, desc: 'Default peck drilling depth increment' },
+];
+
+const DEFAULTS_FIELDS_LATHE = [
+  { name: 'coolant', defaultVal: 'flood', required: false, desc: 'Default coolant delivery mode (flood, through_spindle, mist, air, off)', triggerValues: true },
+  { name: 'tool', defaultVal: 'od_rough', required: false, desc: 'Default turning tool inherited by operations that omit tool', triggerValues: true },
+  { name: 'speed', defaultVal: '180 m/min', required: false, desc: 'Default cutting surface speed (m/min) or RPM' },
+  { name: 'feed', defaultVal: '0.22 mm/rev', required: false, desc: 'Default feed rate per spindle revolution' },
+  { name: 'doc', defaultVal: '2.0mm', required: false, desc: 'Default radial/axial depth of cut per roughing pass' },
+  { name: 'leave_dia', defaultVal: '0.5mm', required: false, desc: 'Default diametral stock left for finishing' },
+  { name: 'leave_z', defaultVal: '0.15mm', required: false, desc: 'Default axial shoulder stock left for finishing' },
+  { name: 'comp_mode', defaultVal: 'cam', required: false, desc: 'Default nose radius compensation mode (cam, controller)', triggerValues: true },
+  { name: 'peck', defaultVal: '3.0mm', required: false, desc: 'Default radial/axial chip-breaking peck depth' },
 ];
 
 /* ===== UNIVERSAL CONSTRUCTOR / CALL PARAMETER SCHEMAS ===== */
@@ -674,6 +706,382 @@ function hydrateTemplate(tpl, ctx) {
 
 /* ===== STRUCTURAL SCANNER ===== */
 
+const KNOWN_UNITS = ['mm', 'deg', 'rpm', 'm/min', 'mm/min', 'mm/rev', 'mm/tooth', '%', 'rad', 'dia'];
+
+function isKnownUnitPrefix(str) {
+  if (!str) return false;
+  const q = str.toLowerCase();
+  return KNOWN_UNITS.some((u) => u.startsWith(q));
+}
+
+function maskInlineBlockComments(text) {
+  let out = '';
+  let i = 0;
+  let inStr = false;
+  while (i < text.length) {
+    const ch = text[i];
+    const next = text[i + 1];
+    if (inStr) {
+      out += ch;
+      if (ch === '\\' && i + 1 < text.length) {
+        out += next;
+        i += 2;
+        continue;
+      }
+      if (ch === '"') inStr = false;
+      i++;
+      continue;
+    }
+    if (ch === '"') {
+      inStr = true;
+      out += ch;
+      i++;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      out += '  ';
+      i += 2;
+      while (i < text.length) {
+        if (text[i] === '*' && text[i + 1] === '/') {
+          out += '  ';
+          i += 2;
+          break;
+        }
+        out += text[i] === '\n' ? '\n' : ' ';
+        i++;
+      }
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
+/**
+ * Split `text` at the last top-level `,` or `;` (ignoring separators inside strings,
+ * block comments, or nested `()`, `[]`, `{}`).
+ */
+function splitLastTopLevelSegment(text) {
+  let lastSep = -1;
+  let depth = 0;
+  let inStr = false;
+  let inBlockComment = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    const next = text[i + 1];
+    if (inBlockComment) {
+      if (ch === '*' && next === '/') { inBlockComment = false; i++; }
+      continue;
+    }
+    if (inStr) {
+      if (ch === '\\') { i++; continue; }
+      if (ch === '"') inStr = false;
+      continue;
+    }
+    if (ch === '/' && next === '*') { inBlockComment = true; i++; continue; }
+    if (ch === '"') { inStr = true; continue; }
+    if (ch === '(' || ch === '[' || ch === '{') depth++;
+    else if (ch === ')' || ch === ']' || ch === '}') depth = Math.max(0, depth - 1);
+    else if ((ch === ',' || ch === ';') && depth === 0) lastSep = i;
+  }
+  return {
+    fragment: text.slice(lastSep + 1),
+    fragmentOffset: lastSep + 1,
+    hasPriorSeparator: lastSep !== -1,
+  };
+}
+
+function computeTokenTailEnd(source, safeCaret, charRe) {
+  let end = safeCaret;
+  while (end < source.length && charRe.test(source[end])) end++;
+  return end;
+}
+
+/**
+ * Determine `replaceEnd` and whether a real closing `"` exists on the same line
+ * when the cursor is inside a string literal. Uses quote parity on the remainder
+ * of the line so an unclosed `"G5|, note: "abc"` never eats across `, note: "`.
+ */
+function analyzeStringReplaceEnd(source, safeCaret, prefixLen) {
+  const lineEndRaw = source.indexOf('\n', safeCaret);
+  const lineEnd = lineEndRaw === -1 ? source.length : lineEndRaw;
+  let quoteCount = 0;
+  let firstQuoteIdx = -1;
+  for (let k = safeCaret; k < lineEnd; k++) {
+    const c = source[k];
+    if (c === '\\') { k++; continue; }
+    if (c === '"') {
+      if (firstQuoteIdx === -1) firstQuoteIdx = k;
+      quoteCount++;
+    }
+  }
+  if (quoteCount % 2 === 1 && firstQuoteIdx !== -1) {
+    return { replaceEnd: firstQuoteIdx, hasClosingQuoteAfter: true };
+  }
+  const replaceEnd = prefixLen > 0
+    ? computeTokenTailEnd(source, safeCaret, /[A-Za-z0-9_.\-]/)
+    : safeCaret;
+  return { replaceEnd, hasClosingQuoteAfter: false };
+}
+
+/**
+ * Match a complete ClearNC value followed by horizontal whitespace and an optional
+ * new partial identifier (e.g. `b str`, `0mm str`, `8000 rpm str`, `"G54" x_`,
+ * `helix(dia: 10mm) str`, `[boss] str`) indicating a missing comma before a new key.
+ */
+function matchCompleteValuePlusTrailingKey(rawVal) {
+  const n = rawVal.length;
+  if (n === 0) return null;
+  let i = 0;
+
+  // Helper to skip balanced delimiter pair starting at rawVal[i]
+  const skipBalanced = (openCh, closeCh) => {
+    let d = 0;
+    let q = false;
+    while (i < n) {
+      const c = rawVal[i];
+      if (q) {
+        if (c === '\\') { i += 2; continue; }
+        if (c === '"') q = false;
+        i++;
+        continue;
+      }
+      if (c === '"') { q = true; i++; continue; }
+      if (c === openCh) d++;
+      else if (c === closeCh) {
+        d--;
+        i++;
+        if (d === 0) return true;
+        continue;
+      }
+      i++;
+    }
+    return false;
+  };
+
+  if (rawVal[i] === '"') {
+    i++;
+    let closed = false;
+    while (i < n) {
+      if (rawVal[i] === '\\') { i += 2; continue; }
+      if (rawVal[i] === '"') { i++; closed = true; break; }
+      i++;
+    }
+    if (!closed) return null;
+  } else if (rawVal[i] === '(') {
+    if (!skipBalanced('(', ')')) return null;
+  } else if (rawVal[i] === '[') {
+    if (!skipBalanced('[', ']')) return null;
+  } else if (rawVal[i] === '{') {
+    if (!skipBalanced('{', '}')) return null;
+  } else {
+    const numM = rawVal.match(/^(?:(?:dia|rad)[ \t]+)?[-+]?\d+(?:\.\d+)?(?:[ \t]*(?:mm\/tooth|mm\/rev|mm\/min|m\/min|mm|deg|rpm|%))?/);
+    if (numM) {
+      i = numM[0].length;
+    } else {
+      const idM = rawVal.match(/^[A-Za-z_][A-Za-z0-9_]*/);
+      if (!idM) return null;
+      // `dia ` or `rad ` expects a number next, not a new key
+      if (idM[0] === 'dia' || idM[0] === 'rad') return null;
+      i = idM[0].length;
+      let j = i;
+      while (j < n && (rawVal[j] === ' ' || rawVal[j] === '\t')) j++;
+      if (rawVal[j] === '(') {
+        i = j;
+        if (!skipBalanced('(', ')')) return null;
+      }
+    }
+  }
+
+  // Require at least one horizontal space after the complete value
+  const wsStart = i;
+  while (i < n && (rawVal[i] === ' ' || rawVal[i] === '\t')) i++;
+  if (i === wsStart) return null;
+
+  const rest = rawVal.slice(i);
+  if (rest === '') return { trailingIdent: '' };
+  if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(rest)) return { trailingIdent: rest };
+  return null;
+}
+
+/**
+ * Parse a single top-level field/argument fragment (after `{`, `(`, `\n`, `,`, or `;`)
+ * into `{ mode, activeKey, prefix, replaceStart, replaceEnd, needsLeadingComma }`.
+ */
+function parseFieldFragment(rawFrag, safeCaret, source, { isCall = false } = {}) {
+  const cleanFrag = maskInlineBlockComments(rawFrag);
+  const keyMode = isCall ? 'call_key' : 'key';
+  const valMode = isCall ? 'call_value' : 'value';
+
+  // 1. Pure key prefix or empty slot (e.g. ``, `  `, `str`, `st|r`)
+  const keyOnlyM = cleanFrag.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)$/);
+  if (keyOnlyM) {
+    const prefix = keyOnlyM[1];
+    return {
+      mode: keyMode,
+      activeKey: null,
+      prefix,
+      replaceStart: safeCaret - prefix.length,
+      replaceEnd: computeTokenTailEnd(source, safeCaret, /[A-Za-z0-9_]/),
+      needsLeadingComma: false,
+    };
+  }
+  if (/^\s*$/.test(cleanFrag)) {
+    return {
+      mode: keyMode,
+      activeKey: null,
+      prefix: '',
+      replaceStart: safeCaret,
+      replaceEnd: safeCaret,
+      needsLeadingComma: false,
+    };
+  }
+
+  // 2. `key: ...` pair
+  const headKvM = cleanFrag.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([\s\S]*)$/);
+  if (!headKvM) {
+    return {
+      mode: 'other',
+      activeKey: null,
+      prefix: '',
+      replaceStart: safeCaret,
+      replaceEnd: safeCaret,
+      needsLeadingComma: false,
+    };
+  }
+
+  const kName = headKvM[1];
+  const rawVal = headKvM[2];
+
+  // 2a. Empty value after `:` (e.g. `strategy: |` or `strategy:|`)
+  if (rawVal === '') {
+    return {
+      mode: valMode,
+      activeKey: kName,
+      prefix: '',
+      replaceStart: safeCaret,
+      replaceEnd: safeCaret,
+      needsLeadingComma: false,
+    };
+  }
+
+  // 2b. Numeric + optional unit (distinguishing `speed: 8000 rp|` vs missing-comma `a: 1 str|`)
+  const numUnitM = rawVal.match(/^(?:dia\s+|rad\s+)?[-+]?\d+(?:\.\d+)?([ \t]*)([A-Za-z/%]*)$/);
+  if (numUnitM) {
+    const wsBetween = numUnitM[1];
+    const unitPrefix = numUnitM[2];
+    if (wsBetween.length > 0 && unitPrefix.length > 0 && !isKnownUnitPrefix(unitPrefix)) {
+      return {
+        mode: keyMode,
+        activeKey: null,
+        prefix: unitPrefix,
+        replaceStart: safeCaret - unitPrefix.length,
+        replaceEnd: computeTokenTailEnd(source, safeCaret, /[A-Za-z0-9_]/),
+        needsLeadingComma: true,
+      };
+    }
+    return {
+      mode: 'unit',
+      activeKey: kName,
+      prefix: unitPrefix,
+      replaceStart: safeCaret - unitPrefix.length,
+      replaceEnd: unitPrefix.length > 0 ? computeTokenTailEnd(source, safeCaret, /[A-Za-z/%]/) : safeCaret,
+      needsLeadingComma: false,
+    };
+  }
+
+  // 2c. Value token (axis +/-Z, unary-signed param `-slo|`, or identifier `ad|`, `base_|`, `G5|`)
+  if (kName === 'axis') {
+    const axM = rawVal.match(/^([+-]?[A-Za-z0-9_]*)$/);
+    if (axM) {
+      const prefix = axM[1];
+      return {
+        mode: valMode,
+        activeKey: kName,
+        prefix,
+        replaceStart: safeCaret - prefix.length,
+        replaceEnd: prefix.length > 0 ? computeTokenTailEnd(source, safeCaret, /[A-Za-z0-9_]/) : safeCaret,
+        needsLeadingComma: false,
+      };
+    }
+  } else {
+    const signedIdM = rawVal.match(/^([+-])([A-Za-z_][A-Za-z0-9_]*)$/);
+    if (signedIdM) {
+      const prefix = signedIdM[2];
+      return {
+        mode: valMode,
+        activeKey: kName,
+        prefix,
+        replaceStart: safeCaret - prefix.length,
+        replaceEnd: computeTokenTailEnd(source, safeCaret, /[A-Za-z0-9_]/),
+        needsLeadingComma: false,
+      };
+    }
+    if (/^[+-]$/.test(rawVal)) {
+      return {
+        mode: valMode,
+        activeKey: kName,
+        prefix: '',
+        replaceStart: safeCaret,
+        replaceEnd: safeCaret,
+        needsLeadingComma: false,
+      };
+    }
+    const idValM = rawVal.match(/^([A-Za-z_][A-Za-z0-9_]*)$/);
+    if (idValM) {
+      const prefix = idValM[1];
+      return {
+        mode: valMode,
+        activeKey: kName,
+        prefix,
+        replaceStart: safeCaret - prefix.length,
+        replaceEnd: computeTokenTailEnd(source, safeCaret, /[A-Za-z0-9_]/),
+        needsLeadingComma: false,
+      };
+    }
+  }
+
+  // 2d. Arithmetic expression RHS (`z_bottom: -part_h - slo|`)
+  const arithM = rawVal.match(/[+\-*/]\s*([A-Za-z_][A-Za-z0-9_]*)$/);
+  if (arithM) {
+    const prefix = arithM[1];
+    return {
+      mode: valMode,
+      activeKey: kName,
+      prefix,
+      replaceStart: safeCaret - prefix.length,
+      replaceEnd: computeTokenTailEnd(source, safeCaret, /[A-Za-z0-9_]/),
+      needsLeadingComma: false,
+    };
+  }
+
+  // 2e. Complete value followed by whitespace + new partial key (inline missing comma: `boundary: b str|`)
+  if (kName !== 'path') {
+    const missingComma = matchCompleteValuePlusTrailingKey(rawVal);
+    if (missingComma) {
+      const prefix = missingComma.trailingIdent;
+      return {
+        mode: keyMode,
+        activeKey: null,
+        prefix,
+        replaceStart: safeCaret - prefix.length,
+        replaceEnd: prefix.length > 0 ? computeTokenTailEnd(source, safeCaret, /[A-Za-z0-9_]/) : safeCaret,
+        needsLeadingComma: true,
+      };
+    }
+  }
+
+  return {
+    mode: 'other',
+    activeKey: kName,
+    prefix: '',
+    replaceStart: safeCaret,
+    replaceEnd: safeCaret,
+    needsLeadingComma: false,
+  };
+}
+
 /**
  * Scan forward inside an open `{ ... }` or `( ... )` frame from `openOffset + 1`
  * to its matching closing delimiter to collect all top-level keys (and `type:` value).
@@ -781,6 +1189,12 @@ export function analyzeCursorScope(source, caret, schema = null, flavor = null) 
     }
     if (inStr) {
       if (ch === '\\') { i += 2; continue; }
+      if (ch === '\n') {
+        inStr = false;
+        strStart = -1;
+        i++;
+        continue;
+      }
       if (ch === '"') {
         const strText = source.slice(strStart + 1, i);
         const top = frames[frames.length - 1];
@@ -819,8 +1233,8 @@ export function analyzeCursorScope(source, caret, schema = null, flavor = null) 
       if (STRUCT_BLOCKS.has(firstWord)) {
         kind = firstWord === 'repeat' ? 'for' : firstWord;
       } else if (firstWord) {
-        const opSchema = schema ? findOperationSchema(schema, firstWord, flavor) : null;
-        if (opSchema || (parent.kind === 'step' || parent.kind === 'macro' || parent.kind === 'apply' || parent.kind === 'for')) {
+        const opSchema = findOperationSchema(schema, firstWord, flavor);
+        if (opSchema || ['step', 'work_plane', 'macro', 'apply', 'for'].includes(parent.kind)) {
           kind = 'op';
           opName = firstWord;
           name = firstWord;
@@ -969,18 +1383,21 @@ export function analyzeCursorScope(source, caret, schema = null, flavor = null) 
   const lineStart = source.lastIndexOf('\n', safeCaret - 1) + 1;
   const segStart = Math.max(lineStart, activeFrame.openOffset + 1);
   const segText = source.slice(segStart, safeCaret);
-  const hasClosingQuoteAfter = inStr && source[safeCaret] === '"';
+  let hasClosingQuoteAfter = false;
 
   let mode = 'stmt';
   let activeKey = null;
   let prefix = '';
   let replaceStart = safeCaret;
   let replaceEnd = safeCaret;
+  let needsLeadingComma = false;
 
   if (inStr) {
     prefix = source.slice(strStart + 1, safeCaret);
     replaceStart = strStart + 1;
-    replaceEnd = safeCaret;
+    const strEndInfo = analyzeStringReplaceEnd(source, safeCaret, prefix.length);
+    replaceEnd = strEndInfo.replaceEnd;
+    hasClosingQuoteAfter = strEndInfo.hasClosingQuoteAfter;
     const beforeStr = source.slice(Math.max(0, strStart - 80), strStart);
     const kvM = beforeStr.match(/([A-Za-z_][A-Za-z0-9_]*)\s*:\s*$/);
     if (activeFrame.kind === 'list') {
@@ -1012,6 +1429,8 @@ export function analyzeCursorScope(source, caret, schema = null, flavor = null) 
         replaceStart = safeCaret - numUnitM[1].length;
         if (prefix.length === 0 && aheadUnitM) {
           replaceEnd = safeCaret + aheadUnitM[0].length;
+        } else if (prefix.length > 0) {
+          replaceEnd = computeTokenTailEnd(source, safeCaret, /[A-Za-z]/);
         }
       } else if (numTightM) {
         mode = 'hardness_unit';
@@ -1020,6 +1439,8 @@ export function analyzeCursorScope(source, caret, schema = null, flavor = null) 
         replaceStart = safeCaret - prefix.length;
         if (prefix.length === 0 && aheadUnitM) {
           replaceEnd = safeCaret + aheadUnitM[0].length;
+        } else if (prefix.length > 0) {
+          replaceEnd = computeTokenTailEnd(source, safeCaret, /[A-Za-z]/);
         }
       } else {
         mode = 'hardness_any';
@@ -1032,69 +1453,48 @@ export function analyzeCursorScope(source, caret, schema = null, flavor = null) 
           replaceEnd = safeCaret + aheadUnitM[0].length;
         } else if (prefix.length === 0 && aheadFullM && aheadFullM[0].length > 0) {
           replaceEnd = safeCaret + aheadFullM[0].length;
+        } else if (prefix.length > 0) {
+          replaceEnd = computeTokenTailEnd(source, safeCaret, /[A-Za-z0-9_]/);
         }
       }
     } else {
       // safe_index, size, center, at, from/to/start, assert, or generic expression parens
-      const afterComma = insideBefore.slice(insideBefore.lastIndexOf(',') + 1);
+      const afterComma = splitLastTopLevelSegment(insideBefore).fragment;
       const numUnitM = afterComma.match(/(?:^|[\s(,+-])\d+(?:\.\d+)?\s*([A-Za-z/%]*)$/);
       if (numUnitM) {
         mode = 'tuple_unit';
         activeKey = activeFrame.ownerKey;
         prefix = numUnitM[1];
         replaceStart = safeCaret - prefix.length;
+        if (prefix.length > 0) replaceEnd = computeTokenTailEnd(source, safeCaret, /[A-Za-z/%]/);
       } else {
         const wm = afterComma.match(/([A-Za-z_][A-Za-z0-9_]*)$/);
         mode = 'tuple_expr';
         activeKey = activeFrame.ownerKey;
         prefix = wm ? wm[1] : '';
         replaceStart = safeCaret - prefix.length;
+        if (prefix.length > 0) replaceEnd = computeTokenTailEnd(source, safeCaret, /[A-Za-z0-9_]/);
       }
     }
   } else if (activeFrame.kind === 'list') {
-    const afterComma = segText.slice(segText.lastIndexOf(',') + 1);
+    const afterComma = splitLastTopLevelSegment(segText).fragment;
     const wm = afterComma.match(/([A-Za-z_][A-Za-z0-9_]*)$/);
     prefix = wm ? wm[1] : '';
     replaceStart = safeCaret - prefix.length;
+    replaceEnd = prefix.length > 0 ? computeTokenTailEnd(source, safeCaret, /[A-Za-z0-9_]/) : safeCaret;
     mode = 'list_item';
     activeKey = activeFrame.listKey;
   } else if (activeFrame.kind === 'call' || activeFrame.kind === 'setup_header' || activeFrame.kind === 'profile_header') {
     // Find text after last top-level ',' inside this paren frame
     const rawInside = source.slice(activeFrame.openOffset + 1, safeCaret);
-    let lastComma = -1;
-    let d = 0;
-    let q = false;
-    for (let k = 0; k < rawInside.length; k++) {
-      const c = rawInside[k];
-      if (q) { if (c === '\\') { k++; continue; } if (c === '"') q = false; continue; }
-      if (c === '"') { q = true; continue; }
-      if (c === '(' || c === '[' || c === '{') d++;
-      else if (c === ')' || c === ']' || c === '}') d = Math.max(0, d - 1);
-      else if (c === ',' && d === 0) lastComma = k;
-    }
-    const argFrag = rawInside.slice(lastComma + 1);
-    const numUnitM = argFrag.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*:\s*[-+]?\d+(?:\.\d+)?\s*([A-Za-z/%]*)$/);
-    const kvM = argFrag.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([A-Za-z0-9_+-]*)$/);
-    if (numUnitM) {
-      mode = 'unit';
-      activeKey = numUnitM[1];
-      prefix = numUnitM[2];
-      replaceStart = safeCaret - prefix.length;
-    } else if (kvM) {
-      mode = 'call_value';
-      activeKey = kvM[1];
-      prefix = kvM[2];
-      replaceStart = safeCaret - prefix.length;
-    } else {
-      const wm = argFrag.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)$/);
-      if (wm || /^\s*$/.test(argFrag)) {
-        mode = 'call_key';
-        prefix = wm ? wm[1] : '';
-        replaceStart = safeCaret - prefix.length;
-      } else {
-        mode = 'other';
-      }
-    }
+    const argFrag = splitLastTopLevelSegment(rawInside).fragment;
+    const parsed = parseFieldFragment(argFrag, safeCaret, source, { isCall: true });
+    mode = parsed.mode;
+    activeKey = parsed.activeKey;
+    prefix = parsed.prefix;
+    replaceStart = parsed.replaceStart;
+    replaceEnd = parsed.replaceEnd;
+    needsLeadingComma = parsed.needsLeadingComma;
   } else if (activeFrame.kind === 'params') {
     const eqIdx = segText.indexOf('=');
     if (eqIdx !== -1) {
@@ -1103,71 +1503,85 @@ export function analyzeCursorScope(source, caret, schema = null, flavor = null) 
       mode = 'param_rhs';
       prefix = wm ? wm[1] : '';
       replaceStart = safeCaret - prefix.length;
+      if (prefix.length > 0) replaceEnd = computeTokenTailEnd(source, safeCaret, /[A-Za-z0-9_]/);
     } else {
       const wm = segText.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)$/);
       mode = 'stmt';
       prefix = wm ? wm[1] : '';
       replaceStart = safeCaret - prefix.length;
+      if (prefix.length > 0) replaceEnd = computeTokenTailEnd(source, safeCaret, /[A-Za-z0-9_]/);
     }
   } else if (activeFrame.kind === 'contour' || activeFrame.kind === 'profile') {
     const trimmed = segText.trimStart();
     const stmtM = trimmed.match(/^(rect|circle|slot|polygon|start|line|arc|arc_cw|arc_ccw)\b(.*)$/);
     if (stmtM && stmtM[2].length > 0) {
       const tail = stmtM[2];
-      const numUnitM = tail.match(/(?:^|[\s,:])\d+(?:\.\d+)?\s*([A-Za-z/%]*)$/);
+      const numUnitM = tail.match(/(?:^|[\s,:])[-+]?\d+(?:\.\d+)?\s*([A-Za-z/%]*)$/);
       const kvM = tail.match(/([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([A-Za-z0-9_+-]*)$/);
       if (numUnitM) {
         mode = 'unit';
         activeKey = stmtM[1];
         prefix = numUnitM[1];
         replaceStart = safeCaret - prefix.length;
+        if (prefix.length > 0) replaceEnd = computeTokenTailEnd(source, safeCaret, /[A-Za-z/%]/);
       } else if (kvM) {
         mode = 'value';
         activeKey = kvM[1];
         prefix = kvM[2];
         replaceStart = safeCaret - prefix.length;
+        if (prefix.length > 0) replaceEnd = computeTokenTailEnd(source, safeCaret, /[A-Za-z0-9_]/);
       } else {
         const wm = tail.match(/([A-Za-z_][A-Za-z0-9_]*)$/);
         mode = 'inline_key';
         activeKey = stmtM[1];
         prefix = wm ? wm[1] : '';
         replaceStart = safeCaret - prefix.length;
+        if (prefix.length > 0) replaceEnd = computeTokenTailEnd(source, safeCaret, /[A-Za-z0-9_]/);
       }
     } else {
       const wm = segText.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)$/);
       mode = 'stmt';
       prefix = wm ? wm[1] : '';
       replaceStart = safeCaret - prefix.length;
+      if (prefix.length > 0) replaceEnd = computeTokenTailEnd(source, safeCaret, /[A-Za-z0-9_]/);
     }
-  } else if (['program', 'machine', 'stock', 'tool', 'workholding', 'datum', 'safety', 'op'].includes(activeFrame.kind)) {
-    const numUnitM = segText.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(?:dia\s+|rad\s+)?[-+]?\d+(?:\.\d+)?\s*([A-Za-z/%]*)$/);
-    const kvM = segText.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([A-Za-z0-9_+-]*)$/);
-    if (numUnitM) {
-      mode = 'unit';
-      activeKey = numUnitM[1];
-      prefix = numUnitM[2];
-      replaceStart = safeCaret - prefix.length;
-    } else if (kvM) {
+  } else if (['program', 'machine', 'stock', 'tool', 'workholding', 'datum', 'safety', 'defaults', 'op'].includes(activeFrame.kind)) {
+    const fieldFrag = splitLastTopLevelSegment(segText).fragment;
+    const parsed = parseFieldFragment(fieldFrag, safeCaret, source, { isCall: false });
+    mode = parsed.mode;
+    activeKey = parsed.activeKey;
+    prefix = parsed.prefix;
+    replaceStart = parsed.replaceStart;
+    replaceEnd = parsed.replaceEnd;
+    needsLeadingComma = parsed.needsLeadingComma;
+  } else {
+    // root, tools, setup, step, work_plane, macro, apply, for
+    const toolsRefM = activeFrame.kind === 'tools'
+      ? segText.match(/^\s*(referenced)\s*:\s*([A-Za-z0-9_]*)$/)
+      : null;
+    if (toolsRefM) {
       mode = 'value';
-      activeKey = kvM[1];
-      prefix = kvM[2];
+      activeKey = toolsRefM[1];
+      prefix = toolsRefM[2];
       replaceStart = safeCaret - prefix.length;
+      if (prefix.length > 0) replaceEnd = computeTokenTailEnd(source, safeCaret, /[A-Za-z0-9_]/);
     } else {
-      const wm = segText.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)$/);
-      if (wm || /^\s*$/.test(segText)) {
-        mode = 'key';
+      const multiM = segText.match(/(?:^|[\s;{}])((?:apply|clearnc|tool)\s+[A-Za-z0-9_]*)$/);
+      if (multiM) {
+        mode = 'stmt';
+        prefix = multiM[1];
+        replaceStart = safeCaret - prefix.length;
+        replaceEnd = /[A-Za-z0-9_]$/.test(prefix)
+          ? computeTokenTailEnd(source, safeCaret, /[A-Za-z0-9_]/)
+          : safeCaret;
+      } else {
+        const wm = segText.match(/([A-Za-z_][A-Za-z0-9_]*)$/);
+        mode = 'stmt';
         prefix = wm ? wm[1] : '';
         replaceStart = safeCaret - prefix.length;
-      } else {
-        mode = 'other';
+        if (prefix.length > 0) replaceEnd = computeTokenTailEnd(source, safeCaret, /[A-Za-z0-9_]/);
       }
     }
-  } else {
-    // root, tools, setup, step, macro, apply, for
-    const wm = segText.match(/([A-Za-z_][A-Za-z0-9_]*)$/);
-    mode = 'stmt';
-    prefix = wm ? wm[1] : '';
-    replaceStart = safeCaret - prefix.length;
   }
 
   // Build readable breadcrumb
@@ -1199,6 +1613,8 @@ export function analyzeCursorScope(source, caret, schema = null, flavor = null) 
     inComment: false,
     inString: inStr,
     hasClosingQuoteAfter,
+    needsLeadingComma,
+    segStart,
     frames,
     activeFrame,
     braceFrame,
@@ -1218,14 +1634,20 @@ function filterAndRank(items, prefix) {
   const filtered = q
     ? items.filter((it) =>
       it.name.toLowerCase().includes(q) ||
+      (it.rawValue && it.rawValue.toLowerCase().includes(q)) ||
       (it.keywords && it.keywords.toLowerCase().includes(q))
     )
     : items.slice();
 
   if (!q) return filtered;
   return filtered.sort((a, b) => {
-    const aStart = a.name.toLowerCase().startsWith(q) ? 0 : 1;
-    const bStart = b.name.toLowerCase().startsWith(q) ? 0 : 1;
+    const aNorm = (a.rawValue || a.name).replace(/^"/, '').toLowerCase();
+    const bNorm = (b.rawValue || b.name).replace(/^"/, '').toLowerCase();
+    const aExact = aNorm === q ? 0 : 1;
+    const bExact = bNorm === q ? 0 : 1;
+    if (aExact !== bExact) return aExact - bExact;
+    const aStart = (aNorm.startsWith(q) || a.name.toLowerCase().startsWith(q)) ? 0 : 1;
+    const bStart = (bNorm.startsWith(q) || b.name.toLowerCase().startsWith(q)) ? 0 : 1;
     if (aStart !== bStart) return aStart - bStart;
     return 0;
   });
@@ -1573,8 +1995,45 @@ function getValueItemsForScope(scopeKind, key, ctx, schema, inQuotes, opName = n
         { kind: 'choice', name: 'conventional', badge: 'milling', description: 'Conventional up-milling' },
       ];
     }
-    if (key === 'check_collisions') {
-      return ['true', 'false'].map((v) => ({ kind: 'choice', name: v, badge: 'bool', description: `Fixture collision checking: ${v}` }));
+    if (key === 'check_collisions' || key === 'optional_stop') {
+      return ['true', 'false'].map((v) => ({ kind: 'choice', name: v, badge: 'bool', description: `${key}: ${v}` }));
+    }
+    return liveSymbolItems('param', ctx, inQuotes);
+  }
+
+  // Defaults block (program / setup / step defaults)
+  if (scopeKind === 'defaults') {
+    if (key === 'coolant') {
+      return ['flood', 'through_spindle', 'mist', 'air', 'off'].map((v) => ({
+        kind: 'choice', name: v, badge: 'coolant', description: `Default coolant delivery: ${v}`,
+      }));
+    }
+    if (key === 'tool') return liveSymbolItems('tool', ctx, inQuotes);
+    if (key === 'strategy') {
+      return ['auto', 'concentric', 'trochoidal', 'adaptive', 'hem'].map((v) => ({
+        kind: 'choice', name: v, badge: 'strategy', description: `Default pocket strategy: ${v}`,
+      }));
+    }
+    if (key === 'comp_mode') {
+      const vals = flavor === 'lathe' ? ['cam', 'controller'] : ['cam', 'wear', 'controller'];
+      return vals.map((v) => ({ kind: 'choice', name: v, badge: 'comp mode', description: `Default compensation mode: ${v}` }));
+    }
+    if (key === 'entry') {
+      return [
+        { kind: 'call', name: 'helix', badge: 'entry', insertText: 'helix(dia: 10mm, ramp: 3deg)', description: 'Helical ramp entry (recommended for pockets)' },
+        { kind: 'call', name: 'ramp', badge: 'entry', insertText: 'ramp(angle: 3deg)', description: 'Linear zig-zag ramp entry' },
+        { kind: 'choice', name: 'plunge', badge: 'entry', description: 'Direct vertical Z plunge (center-cutting tool required)' },
+      ];
+    }
+    if (key === 'lead_in' || key === 'lead_out') {
+      return [
+        { kind: 'call', name: 'arc', badge: 'lead', insertText: 'arc(rad: 4mm)', description: 'Smooth tangential arc lead-in/out' },
+        { kind: 'call', name: 'tangent', badge: 'lead', insertText: 'tangent(len: 5mm)', description: 'Straight tangential lead extension' },
+        { kind: 'choice', name: 'none', badge: 'lead', description: 'No lead-in/out move' },
+      ];
+    }
+    if (key === 'chip_thinning') {
+      return ['true', 'false'].map((v) => ({ kind: 'choice', name: v, badge: 'bool', description: `Radial chip-thinning compensation: ${v}` }));
     }
     return liveSymbolItems('param', ctx, inQuotes);
   }
@@ -1632,7 +2091,7 @@ function getValueItemsForScope(scopeKind, key, ctx, schema, inQuotes, opName = n
       }));
     }
     if (key === 'coolant') {
-      return ['flood', 'mist', 'air', 'off'].map((v) => ({ kind: 'choice', name: v, badge: 'coolant', description: `Coolant delivery: ${v}` }));
+      return ['flood', 'through_spindle', 'mist', 'air', 'off'].map((v) => ({ kind: 'choice', name: v, badge: 'coolant', description: `Coolant delivery: ${v}` }));
     }
     if (key === 'entry') {
       return [
@@ -1648,14 +2107,14 @@ function getValueItemsForScope(scopeKind, key, ctx, schema, inQuotes, opName = n
         { kind: 'choice', name: 'none', badge: 'lead', description: 'No lead-in/out move' },
       ];
     }
-    if (key === 'tool' || key === 'from_tool') return liveSymbolItems('tool', ctx, inQuotes);
+    if (key === 'tool' || key === 'from_tool' || key === 'prev_tool') return liveSymbolItems('tool', ctx, inQuotes);
     if (key === 'probe_tool') return liveSymbolItems('probe_tool', ctx, inQuotes);
     if (key === 'contour' || key === 'boundary' || key === 'islands') return liveSymbolItems('contour', ctx, inQuotes);
     if (key === 'profile') return liveSymbolItems('profile', ctx, inQuotes);
     if (key === 'from_datum') return liveSymbolItems('datumTag', ctx, inQuotes);
     if (key === 'release' || key === 'release_clamps') return liveSymbolItems('clamp', ctx, inQuotes);
 
-    const opSchema = schema ? findOperationSchema(schema, opName, flavor) : null;
+    const opSchema = findOperationSchema(schema, opName, flavor);
     const pr = opSchema?.params?.find((p) => p.name === key);
     if (pr) {
       if (Array.isArray(pr.choices) && pr.choices.length > 0) {
@@ -1941,6 +2400,11 @@ export function getCompletionsAtCaret(source, caret, schema, programCtx, { force
       items = [{ kind: 'call', name: 'pin', badge: 'pin', insertText: 'pin(name: "pin_a", at: (-30mm, 0mm), dia: 8mm, height: 14mm)', description: 'Add a cylindrical dowel locating pin' }];
     } else if (lk === 'islands') {
       items = liveSymbolItems('contour', ctx, inString);
+    } else if (lk === 'open_sides') {
+      const wrapStr = (s) => (inString ? s : `"${s}"`);
+      items = ['+x', '-x', '+y', '-y'].map((s) => ({
+        kind: 'choice', name: wrapStr(s), rawValue: s, badge: 'open side', description: `Open stock side ${s}`,
+      }));
     } else if (lk === 'release' || lk === 'release_clamps') {
       items = liveSymbolItems('clamp', ctx, inString);
     } else if (lk === 'at' || lk === 'points') {
@@ -1963,6 +2427,7 @@ export function getCompletionsAtCaret(source, caret, schema, programCtx, { force
         : [{ kind: 'snippet', name: 'contour', badge: 'mill', insertText: 'contour outer_profile {\n  rect center: (0mm, 0mm), size: (100mm, 60mm), corner_rad: 6mm\n}', description: '2D closed milling contour (rect, circle, polygon, path)' }]
       ),
       { kind: 'snippet', name: 'macro', badge: 'block', insertText: 'macro hole_pattern (x, y) {\n  \n}', description: 'Reusable parameterized operation macro' },
+      { kind: 'snippet', name: 'defaults', badge: 'block', insertText: 'defaults {\n  coolant: flood\n}', description: 'Program-wide default operation parameters inherited by setups and steps' },
       { kind: 'snippet', name: 'setup', badge: 'block', insertText: 'setup "Op 1 — Primary Side" (axis: +Z) {\n  workholding {\n    type: vise\n    jaw_top_z: -12mm\n  }\n  datum {\n    work_offset: "G54"\n  }\n  safety {\n    retract_z: 25mm\n  }\n  step "Machining" {\n    \n  }\n}', description: 'CNC machine setup with workholding, datum, safety, and steps' },
     ];
   }
@@ -1972,7 +2437,7 @@ export function getCompletionsAtCaret(source, caret, schema, programCtx, { force
     if (mode === 'value') {
       title = `program › ${activeKey}`;
       items = getValueItemsForScope('program', activeKey, ctx, schema, inString);
-    } else {
+    } else if (mode === 'key') {
       title = 'program Fields';
       items = makeFieldItems(PROGRAM_FIELDS, braceFrame.existingKeys);
     }
@@ -1983,7 +2448,7 @@ export function getCompletionsAtCaret(source, caret, schema, programCtx, { force
     if (mode === 'value') {
       title = `machine › ${activeKey}`;
       items = getValueItemsForScope('machine', activeKey, ctx, schema, inString);
-    } else {
+    } else if (mode === 'key') {
       title = 'machine Fields (5-Axis)';
       items = makeFieldItems(MACHINE_FIELDS, braceFrame.existingKeys);
     }
@@ -2012,7 +2477,7 @@ export function getCompletionsAtCaret(source, caret, schema, programCtx, { force
     if (mode === 'value') {
       title = `stock › ${activeKey}`;
       items = getValueItemsForScope('stock', activeKey, ctx, schema, inString);
-    } else {
+    } else if (mode === 'key') {
       title = `stock Fields (${flavor === 'lathe' ? 'Lathe' : '3-Axis Mill'})`;
       items = makeFieldItems(flavor === 'lathe' ? STOCK_FIELDS_LATHE : STOCK_FIELDS_MILL, braceFrame.existingKeys);
     }
@@ -2061,7 +2526,7 @@ export function getCompletionsAtCaret(source, caret, schema, programCtx, { force
     if (mode === 'value') {
       title = `tool › ${activeKey}`;
       items = getValueItemsForScope('tool', activeKey, ctx, schema, inString);
-    } else {
+    } else if (mode === 'key') {
       title = braceFrame.typeValue ? `tool (${braceFrame.typeValue}) Fields` : 'tool Fields';
       items = makeFieldItems(getToolFieldsForType(braceFrame.typeValue, flavor), braceFrame.existingKeys);
     }
@@ -2184,6 +2649,7 @@ export function getCompletionsAtCaret(source, caret, schema, programCtx, { force
       { kind: 'snippet', name: 'workholding', badge: 'section', insertText: flavor === 'lathe' ? 'workholding {\n  chuck: three_jaw_hard\n  grip_len: 25mm\n}' : 'workholding {\n  type: vise\n  jaw_top_z: -12mm\n}', description: 'Fixture, vise, clamps, soft jaws, or chuck definition' },
       { kind: 'snippet', name: 'datum', badge: 'section', insertText: 'datum {\n  work_offset: "G54"\n  x_zero: part_center\n  y_zero: part_center\n  z_zero: finished_top\n}', description: 'Work coordinate offset (G54..G59) and zero references' },
       { kind: 'snippet', name: 'safety', badge: 'section', insertText: flavor === 'lathe' ? 'safety {\n  max_rpm: 3500 rpm\n  clearance_z: 5mm\n}' : 'safety {\n  retract_z: 25mm\n  cut_direction: climb\n}', description: 'Retract planes, RPM limits, and collision guardrails' },
+      { kind: 'snippet', name: 'defaults', badge: 'section', insertText: 'defaults {\n  coolant: flood\n}', description: 'Setup-level default operation parameters inherited by all steps in this setup' },
       { kind: 'snippet', name: 'step', badge: 'section', insertText: 'step "Step Title" {\n  \n}', description: 'Named machining step group containing operations' },
     ];
   }
@@ -2193,7 +2659,7 @@ export function getCompletionsAtCaret(source, caret, schema, programCtx, { force
     if (mode === 'value') {
       title = `workholding › ${activeKey}`;
       items = getValueItemsForScope('workholding', activeKey, ctx, schema, inString);
-    } else {
+    } else if (mode === 'key') {
       title = `workholding Fields (${flavor === 'lathe' ? 'Lathe' : '3-Axis Mill'})`;
       items = makeFieldItems(flavor === 'lathe' ? WORKHOLDING_FIELDS_LATHE : WORKHOLDING_FIELDS_MILL, braceFrame.existingKeys);
     }
@@ -2204,7 +2670,7 @@ export function getCompletionsAtCaret(source, caret, schema, programCtx, { force
     if (mode === 'value') {
       title = `datum › ${activeKey}`;
       items = getValueItemsForScope('datum', activeKey, ctx, schema, inString);
-    } else {
+    } else if (mode === 'key') {
       title = 'datum Fields';
       items = makeFieldItems(DATUM_FIELDS, braceFrame.existingKeys);
     }
@@ -2215,9 +2681,20 @@ export function getCompletionsAtCaret(source, caret, schema, programCtx, { force
     if (mode === 'value') {
       title = `safety › ${activeKey}`;
       items = getValueItemsForScope('safety', activeKey, ctx, schema, inString);
-    } else {
+    } else if (mode === 'key') {
       title = `safety Fields (${flavor === 'lathe' ? 'Lathe' : '3-Axis Mill'})`;
       items = makeFieldItems(flavor === 'lathe' ? SAFETY_FIELDS_LATHE : SAFETY_FIELDS_MILL, braceFrame.existingKeys);
+    }
+  }
+
+  // 16b. Defaults block
+  else if (activeFrame.kind === 'defaults') {
+    if (mode === 'value') {
+      title = `defaults › ${activeKey}`;
+      items = getValueItemsForScope('defaults', activeKey, ctx, schema, inString);
+    } else if (mode === 'key') {
+      title = `defaults Fields (${flavor === 'lathe' ? 'Lathe' : '3-Axis Mill'})`;
+      items = makeFieldItems(flavor === 'lathe' ? DEFAULTS_FIELDS_LATHE : DEFAULTS_FIELDS_MILL, braceFrame.existingKeys);
     }
   }
 
@@ -2233,11 +2710,20 @@ export function getCompletionsAtCaret(source, caret, schema, programCtx, { force
       paramsPreview: (op.params || []).map((p) => p.name).join(', '),
       opSchema: op,
     }));
+    const defaultsSnippet = {
+      kind: 'snippet',
+      name: 'defaults',
+      badge: 'section',
+      insertText: 'defaults {\n  coolant: flood\n}',
+      description: 'Step-level default operation parameters inherited by following operations in this step',
+    };
     const patterns = flavor === 'lathe'
       ? [
+        defaultsSnippet,
         { kind: 'snippet', name: 'repeat', badge: 'loop', insertText: 'repeat 2 times {\n  \n}', description: 'Repeat child operations N times' },
       ]
       : [
+        defaultsSnippet,
         ...(flavor === 'mill_5axis' ? [{ kind: 'snippet', name: 'work_plane', badge: '5-axis', insertText: 'work_plane "Front Port (-Y)" (tilt_a: 90deg, rotate_c: 0deg, origin: (0mm, -38mm, -24mm)) {\n  \n}', description: '3+2 tilted work plane (G68.2 / CYCLE800)' }] : []),
         { kind: 'snippet', name: 'apply bolt_circle', badge: 'pattern', insertText: 'apply bolt_circle(center: (0mm, 0mm), dia: 60mm, count: 6, start_deg: 0deg) {\n  \n}', description: 'Repeat operations around a circular bolt pattern' },
         { kind: 'snippet', name: 'apply grid', badge: 'pattern', insertText: 'apply grid(origin: (0mm, 0mm), cols: 3, rows: 2, dx: 25mm, dy: 25mm) {\n  \n}', description: 'Repeat operations on an X × Y rectangular grid' },
@@ -2262,8 +2748,8 @@ export function getCompletionsAtCaret(source, caret, schema, programCtx, { force
     if (mode === 'value') {
       title = `${opName} › ${activeKey}`;
       items = getValueItemsForScope('op', activeKey, ctx, schema, inString, opName);
-    } else {
-      const opSchema = schema ? findOperationSchema(schema, opName, flavor) : null;
+    } else if (mode === 'key') {
+      const opSchema = findOperationSchema(schema, opName, flavor);
       title = `${opName} Parameters`;
       if (opSchema) {
         const paramDefs = (opSchema.params || []).map((pr) => ({
@@ -2273,7 +2759,7 @@ export function getCompletionsAtCaret(source, caret, schema, programCtx, { force
           desc: pr.description || `Set ${pr.name} (${pr.unit_type || 'value'})`,
           triggerValues: Boolean(
             (Array.isArray(pr.choices) && pr.choices.length > 0) ||
-            ['tool', 'from_tool', 'probe_tool', 'contour', 'boundary', 'profile', 'coolant', 'side', 'entry', 'lead_in', 'lead_out', 'xy', 'rotation', 'z', 'seed', 'work_offset', 'action', 'from_datum'].includes(pr.name)
+            ['tool', 'from_tool', 'prev_tool', 'probe_tool', 'contour', 'boundary', 'profile', 'coolant', 'side', 'entry', 'lead_in', 'lead_out', 'xy', 'rotation', 'z', 'seed', 'work_offset', 'action', 'from_datum'].includes(pr.name)
           ),
         }));
         if (FEATURE_OPS_WITH_DATUM_TAG.has(opName) && !paramDefs.some((p) => p.name === 'datum_tag')) {
@@ -2286,6 +2772,78 @@ export function getCompletionsAtCaret(source, caret, schema, programCtx, { force
           });
         }
         items = makeFieldItems(paramDefs, braceFrame.existingKeys);
+      }
+    }
+  }
+
+  // Fallback for incomplete key followed by `:` (e.g. `pocket { str:| }`):
+  // If `activeKey` is not a valid field of the current block/op/call and has no values,
+  // offer matching field keys replacing `[keyStart, caret]` (including the `:`) so accepting
+  // never produces `strategy:: `.
+  if (
+    items.length === 0 &&
+    (mode === 'value' || mode === 'call_value') &&
+    prefix === '' &&
+    !inString &&
+    activeKey
+  ) {
+    let candidateFields = null;
+    if (activeFrame.kind === 'op') {
+      const opSchema = findOperationSchema(schema, activeFrame.opName, flavor);
+      if (opSchema) {
+        const paramDefs = (opSchema.params || []).map((pr) => ({
+          name: pr.name,
+          defaultVal: pr.default_value || pr.placeholder || '',
+          required: pr.required,
+          desc: pr.description || `Set ${pr.name} (${pr.unit_type || 'value'})`,
+          triggerValues: Boolean(
+            (Array.isArray(pr.choices) && pr.choices.length > 0) ||
+            ['tool', 'from_tool', 'prev_tool', 'probe_tool', 'contour', 'boundary', 'profile', 'coolant', 'side', 'entry', 'lead_in', 'lead_out', 'xy', 'rotation', 'z', 'seed', 'work_offset', 'action', 'from_datum'].includes(pr.name)
+          ),
+        }));
+        if (FEATURE_OPS_WITH_DATUM_TAG.has(activeFrame.opName) && !paramDefs.some((p) => p.name === 'datum_tag')) {
+          paramDefs.push({ name: 'datum_tag', defaultVal: '"D_FEATURE"', required: false, desc: 'Publish this machined feature as a named datum for later setups', triggerValues: false });
+        }
+        candidateFields = makeFieldItems(paramDefs, braceFrame.existingKeys);
+      }
+    } else if (activeFrame.kind === 'call' && CALL_SCHEMAS[activeFrame.callName]) {
+      candidateFields = makeFieldItems(
+        CALL_SCHEMAS[activeFrame.callName].params.map((p) => ({
+          name: p.name, defaultVal: p.defaultVal, required: p.required, desc: p.desc,
+          triggerValues: Boolean(p.sym || p.choices),
+        })),
+        activeFrame.existingKeys
+      );
+    } else {
+      const fieldMap = {
+        program: PROGRAM_FIELDS,
+        machine: MACHINE_FIELDS,
+        stock: flavor === 'lathe' ? STOCK_FIELDS_LATHE : STOCK_FIELDS_MILL,
+        tool: getToolFieldsForType(braceFrame.typeValue, flavor),
+        workholding: flavor === 'lathe' ? WORKHOLDING_FIELDS_LATHE : WORKHOLDING_FIELDS_MILL,
+        datum: DATUM_FIELDS,
+        safety: flavor === 'lathe' ? SAFETY_FIELDS_LATHE : SAFETY_FIELDS_MILL,
+        defaults: flavor === 'lathe' ? DEFAULTS_FIELDS_LATHE : DEFAULTS_FIELDS_MILL,
+      };
+      if (fieldMap[activeFrame.kind]) {
+        candidateFields = makeFieldItems(fieldMap[activeFrame.kind], braceFrame.existingKeys);
+      }
+    }
+    if (candidateFields && !candidateFields.some((f) => f.name === activeKey)) {
+      const matchedFields = filterAndRank(candidateFields, activeKey);
+      if (matchedFields.length > 0) {
+        const beforeSeg = source.slice(scope.segStart ?? 0, caret);
+        const keyColonM = beforeSeg.match(/([A-Za-z_][A-Za-z0-9_]*)\s*:\s*$/);
+        if (keyColonM) {
+          const rStart = caret - keyColonM[0].length;
+          return {
+            scope: { ...scope, mode: mode === 'call_value' ? 'call_key' : 'key', prefix: activeKey, replaceStart: rStart, replaceEnd: caret },
+            title: `${activeFrame.opName || activeFrame.callName || activeFrame.kind} Parameters`,
+            items: matchedFields,
+            replaceStart: rStart,
+            replaceEnd: caret,
+          };
+        }
       }
     }
   }
@@ -2328,6 +2886,7 @@ const KEYWORD_DOCS = {
   workholding: 'Fixture & clamping model (vise, strap_clamps, toe_clamps, dowel_subplate, soft_jaws, chuck).',
   datum: 'Work coordinate offset (G54–G59) and physical X/Y/Z zero references.',
   safety: 'Safe retract planes, RPM ceilings, cut direction, and fixture collision guardrails.',
+  defaults: 'Scoped default operation parameters (coolant, tool, speed, feed, strategy, step_down, ...) inherited by child operations.',
   step: 'Named machining step grouping one or more ordered CNC operations.',
   apply: 'Spatial pattern or symmetry transform (bolt_circle, grid, linear, mirror_x, mirror_y, rotate).',
   for: 'Parametric loop repeating nested operations across a range.',
@@ -2848,6 +3407,7 @@ export function resolveHoverInfo(source, offset, schema = null, defs = null, fla
       workholding: effFlavor === 'lathe' ? WORKHOLDING_FIELDS_LATHE : WORKHOLDING_FIELDS_MILL,
       datum: DATUM_FIELDS,
       safety: effFlavor === 'lathe' ? SAFETY_FIELDS_LATHE : SAFETY_FIELDS_MILL,
+      defaults: effFlavor === 'lathe' ? DEFAULTS_FIELDS_LATHE : DEFAULTS_FIELDS_MILL,
     };
     const fl = fieldLists[af.kind];
     const fld = fl?.find((f) => f.name === ident);
