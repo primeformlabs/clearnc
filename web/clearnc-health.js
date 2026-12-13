@@ -243,6 +243,671 @@ export function patchClearncSourceOps(source, patches) {
   return { source: out, changedCount };
 }
 
+/* ===== AUTO-DEFAULTS TRANSPARENCY & SAFE SOURCE-EDITING UTILITIES ===== */
+
+const NON_OP_BLOCK_KEYWORDS = new Set([
+  'program',
+  'params',
+  'tools',
+  'tool',
+  'contour',
+  'profile',
+  'setup',
+  'step',
+  'workholding',
+  'stock',
+  'machine',
+  'fixture',
+  'clamp',
+  'pin',
+  'macro',
+  'stages',
+  'soft_jaws',
+  'defaults',
+]);
+
+function getLineBoundsByNumber(source, lineNum) {
+  if (!source || !Number.isInteger(lineNum) || lineNum < 1) return null;
+  let curLine = 1;
+  let start = 0;
+  const len = source.length;
+  while (curLine < lineNum && start < len) {
+    const nl = source.indexOf('\n', start);
+    if (nl === -1) return null;
+    start = nl + 1;
+    curLine++;
+  }
+  if (curLine !== lineNum) return null;
+  let end = source.indexOf('\n', start);
+  if (end === -1) end = len;
+  if (end > start && source[end - 1] === '\r') end--;
+  return { start, end };
+}
+
+function skipCommentOrString(source, i, limit) {
+  const ch = source[i];
+  if (ch === '/' && source[i + 1] === '/') {
+    i += 2;
+    while (i < limit && source[i] !== '\n') i++;
+    return i;
+  }
+  if (ch === '/' && source[i + 1] === '*') {
+    i += 2;
+    while (i < limit) {
+      if (source[i] === '*' && source[i + 1] === '/') return i + 2;
+      i++;
+    }
+    return limit;
+  }
+  if (ch === '"') {
+    i++;
+    while (i < limit) {
+      if (source[i] === '\\') {
+        i += 2;
+        continue;
+      }
+      if (source[i] === '"') return i + 1;
+      i++;
+    }
+    return limit;
+  }
+  return i;
+}
+
+/**
+ * Locate the exact `{ ... }` range of an operation starting on 1-based `lineNum`.
+ * Never crosses into a following operation and never matches `defaults { ... }`
+ * unless `allowDefaults: true` is explicitly passed.
+ */
+export function findOpBlockForLine(source, lineNum, { opKind = null, allowDefaults = false } = {}) {
+  const bounds = getLineBoundsByNumber(source, lineNum);
+  if (!bounds) return null;
+
+  const len = source.length;
+  let i = bounds.start;
+  while (i < bounds.end) {
+    const ch = source[i];
+    if (ch === ' ' || ch === '\t') {
+      i++;
+      continue;
+    }
+    if (ch === '/' && source[i + 1] === '*') {
+      i = skipCommentOrString(source, i, len);
+      continue;
+    }
+    break;
+  }
+  if (i >= bounds.end) return null;
+  if (source[i] === '/' && source[i + 1] === '/') return null;
+
+  // Read leading operation identifier
+  if (!/[A-Za-z_]/.test(source[i])) return null;
+  const identStart = i;
+  while (i < bounds.end && /[A-Za-z0-9_]/.test(source[i])) i++;
+  const ident = source.slice(identStart, i);
+
+  if (NON_OP_BLOCK_KEYWORDS.has(ident)) {
+    if (!(allowDefaults && ident === 'defaults')) return null;
+  }
+  if (opKind && ident !== opKind) return null;
+
+  // Scan from end of ident to opening `{` (same line, or immediate next line for Allman style)
+  let openIdx = -1;
+  let crossedNewline = false;
+  while (i < len) {
+    const ch = source[i];
+    if (ch === ' ' || ch === '\t' || ch === '\r') {
+      i++;
+      continue;
+    }
+    if (ch === '\n') {
+      if (crossedNewline) return null;
+      crossedNewline = true;
+      i++;
+      continue;
+    }
+    if (ch === '/' && (source[i + 1] === '/' || source[i + 1] === '*')) {
+      i = skipCommentOrString(source, i, len);
+      continue;
+    }
+    if (ch === '{') {
+      openIdx = i;
+      break;
+    }
+    return null;
+  }
+  if (openIdx < 0) return null;
+
+  // Match closing `}`, ignoring strings and comments
+  let depth = 0;
+  i = openIdx;
+  while (i < len) {
+    const ch = source[i];
+    if (ch === '"' || (ch === '/' && (source[i + 1] === '/' || source[i + 1] === '*'))) {
+      i = skipCommentOrString(source, i, len);
+      continue;
+    }
+    if (ch === '{') {
+      depth++;
+    } else if (ch === '}') {
+      depth--;
+      if (depth === 0) {
+        return { opKind: ident, openIdx, closeIdx: i };
+      }
+    }
+    i++;
+  }
+  return null;
+}
+
+/**
+ * Scan all top-level `key: value` parameter spans inside a `{ ... }` op block.
+ * Tracks nested `(...)`, `{...}`, `[...]`, string literals, and comments so values like
+ * `entry: helix(dia: 0.7mm, ramp: 2deg)` or `lead_in: arc(rad: 0.45mm)` stay atomic.
+ */
+export function scanTopLevelBlockParams(source, openIdx, closeIdx) {
+  const params = [];
+  if (!source || openIdx < 0 || closeIdx <= openIdx || closeIdx >= source.length) {
+    return params;
+  }
+
+  let i = openIdx + 1;
+  while (i < closeIdx) {
+    const ch = source[i];
+    if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n' || ch === ',') {
+      i++;
+      continue;
+    }
+    if (ch === '"' || (ch === '/' && (source[i + 1] === '/' || source[i + 1] === '*'))) {
+      i = skipCommentOrString(source, i, closeIdx);
+      continue;
+    }
+
+    if (/[A-Za-z_]/.test(ch)) {
+      const keyStart = i;
+      while (i < closeIdx && /[A-Za-z0-9_]/.test(source[i])) i++;
+      const keyEnd = i;
+      let la = i;
+      while (la < closeIdx && (source[la] === ' ' || source[la] === '\t')) la++;
+
+      if (la < closeIdx && source[la] === ':' && source[la + 1] !== ':') {
+        const key = source.slice(keyStart, keyEnd);
+        const colonIdx = la;
+        let v = colonIdx + 1;
+        while (v < closeIdx && (source[v] === ' ' || source[v] === '\t')) v++;
+        const valStart = v;
+
+        let parenDepth = 0;
+        let braceDepth = 0;
+        let bracketDepth = 0;
+        let prevWasWs = false;
+
+        while (v < closeIdx) {
+          const c = source[v];
+          if (c === '"' || (c === '/' && (source[v + 1] === '/' || source[v + 1] === '*'))) {
+            if (parenDepth === 0 && braceDepth === 0 && bracketDepth === 0 && c === '/') {
+              break; // comment terminates top-level value
+            }
+            v = skipCommentOrString(source, v, closeIdx);
+            prevWasWs = false;
+            continue;
+          }
+          if (c === '(') {
+            parenDepth++;
+            v++;
+            prevWasWs = false;
+            continue;
+          }
+          if (c === ')') {
+            if (parenDepth > 0) parenDepth--;
+            v++;
+            prevWasWs = false;
+            continue;
+          }
+          if (c === '{') {
+            braceDepth++;
+            v++;
+            prevWasWs = false;
+            continue;
+          }
+          if (c === '}') {
+            if (braceDepth > 0) braceDepth--;
+            v++;
+            prevWasWs = false;
+            continue;
+          }
+          if (c === '[') {
+            bracketDepth++;
+            v++;
+            prevWasWs = false;
+            continue;
+          }
+          if (c === ']') {
+            if (bracketDepth > 0) bracketDepth--;
+            v++;
+            prevWasWs = false;
+            continue;
+          }
+
+          if (parenDepth === 0 && braceDepth === 0 && bracketDepth === 0) {
+            if (c === ',' || c === '\n' || c === '\r') break;
+            // Handle comma-less single-line sibling key (`key1: 1mm key2: 2mm`)
+            if (prevWasWs && /[A-Za-z_]/.test(c)) {
+              let kEnd = v;
+              while (kEnd < closeIdx && /[A-Za-z0-9_]/.test(source[kEnd])) kEnd++;
+              let kColon = kEnd;
+              while (kColon < closeIdx && (source[kColon] === ' ' || source[kColon] === '\t')) kColon++;
+              if (kColon < closeIdx && source[kColon] === ':' && source[kColon + 1] !== ':') {
+                break;
+              }
+            }
+          }
+
+          prevWasWs = c === ' ' || c === '\t';
+          v++;
+        }
+
+        let valEnd = v;
+        while (valEnd > valStart && (source[valEnd - 1] === ' ' || source[valEnd - 1] === '\t')) {
+          valEnd--;
+        }
+
+        params.push({
+          key,
+          keyStart,
+          keyEnd,
+          colonIdx,
+          valStart,
+          valEnd,
+        });
+        i = v;
+        continue;
+      }
+      continue;
+    }
+
+    // Skip any other unexpected punctuation safely
+    i++;
+  }
+
+  return params;
+}
+
+/**
+ * Safely remove a single top-level `key: value` parameter from an operation on 1-based `lineNum`.
+ * Preserves surrounding commas, spacing, nested `(...)` values on other params, comments,
+ * strings, and never modifies `defaults { ... }` unless `options.allowDefaults === true`.
+ */
+export function removeParamFromOpLine(source, lineNum, key, options = {}) {
+  if (!source || !key || !Number.isInteger(lineNum) || lineNum < 1) {
+    return { source: source ?? '', changed: false };
+  }
+
+  const block = findOpBlockForLine(source, lineNum, options);
+  if (!block) return { source, changed: false };
+
+  const params = scanTopLevelBlockParams(source, block.openIdx, block.closeIdx);
+  const idx = params.findIndex((p) => p.key === key);
+  if (idx === -1) return { source, changed: false };
+
+  const target = params[idx];
+
+  // Check if the parameter occupies its own line inside a multi-line op block
+  const lineStart = source.lastIndexOf('\n', target.keyStart - 1) + 1;
+  let lineEnd = source.indexOf('\n', target.valEnd);
+  const hasTrailingNl = lineEnd !== -1;
+  const lineEndWithNl = hasTrailingNl ? lineEnd + 1 : source.length;
+  const contentLineEnd = hasTrailingNl && lineEnd > lineStart && source[lineEnd - 1] === '\r'
+    ? lineEnd - 1
+    : (hasTrailingNl ? lineEnd : source.length);
+
+  const beforeOnLine = source.slice(lineStart, target.keyStart);
+  const afterOnLine = source.slice(target.valEnd, contentLineEnd);
+
+  if (/^[ \t]*$/.test(beforeOnLine)) {
+    // Pure standalone line (optional trailing comma + whitespace only) -> remove entire line
+    if (/^[ \t]*,?[ \t]*$/.test(afterOnLine)) {
+      const next = source.slice(0, lineStart) + source.slice(lineEndWithNl);
+      return { source: next, changed: true };
+    }
+    // Standalone param followed by an inline comment on the same line -> keep the comment intact
+    const commentMatch = afterOnLine.match(/^[ \t]*,?[ \t]*(\/\/|\/\*)/);
+    if (commentMatch) {
+      const commentOffset = target.valEnd + afterOnLine.indexOf(commentMatch[1]);
+      const next = source.slice(0, target.keyStart) + source.slice(commentOffset);
+      return { source: next, changed: true };
+    }
+  }
+
+  // Inline / single-line op removal with spotless comma & whitespace cleanup
+  let afterWs = target.valEnd;
+  while (afterWs < block.closeIdx && (source[afterWs] === ' ' || source[afterWs] === '\t')) {
+    afterWs++;
+  }
+  const hasTrailingComma = afterWs < block.closeIdx && source[afterWs] === ',';
+
+  let beforeWs = target.keyStart;
+  while (beforeWs > block.openIdx + 1 && (source[beforeWs - 1] === ' ' || source[beforeWs - 1] === '\t')) {
+    beforeWs--;
+  }
+  const hasLeadingComma = beforeWs > block.openIdx + 1 && source[beforeWs - 1] === ',';
+  const hasNextParam = idx < params.length - 1;
+
+  let cutStart = target.keyStart;
+  let cutEnd = target.valEnd;
+  let replacement = '';
+
+  if (hasTrailingComma && hasNextParam) {
+    // First or middle param with trailing comma: remove `key: value, `
+    cutStart = target.keyStart;
+    cutEnd = afterWs + 1;
+    while (cutEnd < block.closeIdx && (source[cutEnd] === ' ' || source[cutEnd] === '\t')) {
+      cutEnd++;
+    }
+  } else if (hasLeadingComma) {
+    // Last param (with or without trailing comma before `}`): remove `, key: value[,]`
+    cutStart = beforeWs - 1;
+    while (cutStart > block.openIdx + 1 && (source[cutStart - 1] === ' ' || source[cutStart - 1] === '\t')) {
+      cutStart--;
+    }
+    cutEnd = hasTrailingComma ? afterWs + 1 : target.valEnd;
+  } else {
+    // Only param in block, or comma-less inline param
+    cutStart = target.keyStart;
+    cutEnd = hasTrailingComma ? afterWs + 1 : target.valEnd;
+
+    const charBefore = cutStart > 0 ? source[cutStart - 1] : '';
+    const charAfter = cutEnd < source.length ? source[cutEnd] : '';
+    if ((charBefore === ' ' || charBefore === '\t') && (charAfter === ' ' || charAfter === '\t')) {
+      // Collapse double spaces to a single space
+      while (cutEnd < block.closeIdx && (source[cutEnd] === ' ' || source[cutEnd] === '\t')) {
+        cutEnd++;
+      }
+      if (cutEnd === block.closeIdx) {
+        // Only param in `{ key: val }` -> keep clean `{ }`
+        replacement = '';
+      }
+    } else if (charAfter === ' ' || charAfter === '\t') {
+      while (cutEnd < block.closeIdx && (source[cutEnd] === ' ' || source[cutEnd] === '\t')) {
+        cutEnd++;
+      }
+    }
+  }
+
+  const next = source.slice(0, cutStart) + replacement + source.slice(cutEnd);
+  return { source: next, changed: next !== source };
+}
+
+/**
+ * Safely strip ONLY redundant `"same"` explicit `key: value` parameters written directly on
+ * operations (`source_origin === "op"`) across an entire program in descending line order.
+ * Never touches conservative/aggressive/custom overrides, `defaults { ... }`, comments, or strings.
+ */
+export function cleanRedundantParamsInSource(source, audit) {
+  if (!source || !audit || !Array.isArray(audit.ops) || audit.ops.length === 0) {
+    return { source: source ?? '', removedCount: 0, opCount: 0 };
+  }
+
+  // Group removable keys by (source_line, op_kind)
+  const opsByLine = new Map();
+  for (const op of audit.ops) {
+    if (!op || !Number.isInteger(op.source_line) || op.source_line < 1) continue;
+    const diffs = Array.isArray(op.explicit_diffs) ? op.explicit_diffs : [];
+    const sameKeys = [];
+    for (const d of diffs) {
+      if (d && d.verdict === 'same' && d.source_origin === 'op' && d.key) {
+        if (!sameKeys.includes(d.key)) sameKeys.push(d.key);
+      }
+    }
+    if (sameKeys.length === 0) continue;
+    const entryKey = `${op.source_line}:${op.op_kind || ''}`;
+    if (!opsByLine.has(entryKey)) {
+      opsByLine.set(entryKey, {
+        source_line: op.source_line,
+        op_kind: op.op_kind || null,
+        keys: [...sameKeys],
+      });
+    } else {
+      const existing = opsByLine.get(entryKey);
+      for (const k of sameKeys) {
+        if (!existing.keys.includes(k)) existing.keys.push(k);
+      }
+    }
+  }
+
+  // Sort bottom-up by source_line so multi-line deletions never shift earlier line numbers
+  const tasks = Array.from(opsByLine.values()).sort((a, b) => b.source_line - a.source_line);
+
+  let out = source;
+  let removedCount = 0;
+  let opCount = 0;
+
+  for (const task of tasks) {
+    let opRemoved = 0;
+    for (const key of task.keys) {
+      const res = removeParamFromOpLine(out, task.source_line, key, { opKind: task.op_kind });
+      if (res.changed) {
+        out = res.source;
+        removedCount++;
+        opRemoved++;
+      }
+    }
+    if (opRemoved > 0) opCount++;
+  }
+
+  return { source: out, removedCount, opCount };
+}
+
+const GHOST_KEY_ORDER = [
+  'step_down',
+  'depth_of_cut',
+  'doc',
+  'step_over',
+  'peck',
+  'speed',
+  'feed',
+  'leave_wall',
+  'leave_floor',
+  'entry',
+  'lead_in',
+  'comp_mode',
+  'cut_direction',
+  'coolant',
+];
+
+function formatGhostItem(item) {
+  const k = String(item?.key || '').trim();
+  const v = String(item?.value || '').trim();
+  if (!k || !v) return '';
+
+  if (k === 'step_down') return `ap ${v}`;
+  if (k === 'depth_of_cut' || k === 'doc') return `doc ${v}`;
+  if (k === 'step_over') return `ae ${v}`;
+  if (k === 'speed') {
+    const rpmMatch = v.match(/^([0-9]+(?:\.[0-9]+)?)\s*rpm$/i);
+    if (rpmMatch) return `S${rpmMatch[1]}`;
+    return `Vc ${v}`;
+  }
+  if (k === 'feed') {
+    const fMatch = v.match(/^([0-9]+(?:\.[0-9]+)?)\s*mm\/min$/i);
+    if (fMatch) return `F${fMatch[1]}`;
+    return `F ${v}`;
+  }
+  if (k === 'leave_wall') return `wall ${v}`;
+  if (k === 'leave_floor') return `floor ${v}`;
+  if (k === 'peck') return `peck ${v}`;
+  if (k === 'entry') return v;
+  if (k === 'lead_in') return `lead ${v}`;
+  if (k === 'comp_mode') return `comp ${v}`;
+  if (k === 'coolant' || k === 'cut_direction') return v;
+  return `${k} ${v}`;
+}
+
+/**
+ * Format omitted `auto_applied` parameters into a calm, compact active-line ghost string,
+ * e.g. `auto: ap 3.2mm · ae 25% · S3450 · F460`.
+ */
+export function formatAutoAppliedGhost(autoApplied, { maxItems = 6 } = {}) {
+  if (!Array.isArray(autoApplied) || autoApplied.length === 0) return '';
+  const ordered = [...autoApplied].sort((a, b) => {
+    const ia = GHOST_KEY_ORDER.indexOf(a?.key);
+    const ib = GHOST_KEY_ORDER.indexOf(b?.key);
+    const ra = ia === -1 ? 999 : ia;
+    const rb = ib === -1 ? 999 : ib;
+    return ra - rb;
+  });
+
+  const parts = [];
+  for (const item of ordered) {
+    const txt = formatGhostItem(item);
+    if (txt) parts.push(txt);
+  }
+  if (parts.length === 0) return '';
+
+  if (parts.length > maxItems) {
+    const shown = parts.slice(0, maxItems);
+    const extra = parts.length - maxItems;
+    return `auto: ${shown.join(' · ')} · +${extra}`;
+  }
+  return `auto: ${parts.join(' · ')}`;
+}
+
+function roundSignedPct(n) {
+  if (typeof n !== 'number' || !Number.isFinite(n)) return null;
+  const r = Math.round(Math.abs(n));
+  return r === 0 ? 0 : (n < 0 ? -r : r);
+}
+
+/**
+ * Format an `explicit_diffs` verdict & signed delta percentage into crisp UI copy.
+ */
+export function formatAutoDefaultDelta(diff) {
+  if (!diff) return '';
+  const v = diff.verdict;
+  const pct = roundSignedPct(diff.delta_pct);
+  const pctStr = pct === null ? '' : `${pct > 0 ? '+' : ''}${pct}%`;
+
+  if (v === 'same') return 'Matches Auto · safe to omit';
+  if (v === 'conservative') return pctStr ? `${pctStr} · Conservative` : 'Conservative';
+  if (v === 'aggressive') return pctStr ? `${pctStr} · Aggressive` : 'Aggressive';
+  return 'Custom override';
+}
+
+function formatAutoDefaultDeltaCompact(diff) {
+  if (!diff) return '—';
+  const v = diff.verdict;
+  const pct = roundSignedPct(diff.delta_pct);
+  const pctStr = pct === null ? '' : `${pct > 0 ? '+' : ''}${pct}%`;
+
+  if (v === 'same') return 'Matches Auto';
+  if (v === 'conservative') return pctStr ? `${pctStr} · Conserv.` : 'Conservative';
+  if (v === 'aggressive') return pctStr ? `${pctStr} · Aggress.` : 'Aggressive';
+  return 'Custom';
+}
+
+/**
+ * Build a fast per-line lookup index for ClearNCEditor:
+ * - `opByLine`: Map<1-based line, OpDefaultsAudit> (for active-line ghost preview)
+ * - `diffSpansByLine`: Map<1-based line, Array<{ startCol, endCol, keyStart, valEnd, op, diff }>>
+ *   (powers hover diff tooltips and optional "Defaults" redundant-param dimming)
+ * - `redundantCount`: count of removable op-level `"same"` spans matched in source
+ */
+export function buildAutoDefaultsEditorIndex(source, audit) {
+  const opByLine = new Map();
+  const diffSpansByLine = new Map();
+  let redundantCount = 0;
+
+  if (!source || !audit || !Array.isArray(audit.ops) || audit.ops.length === 0) {
+    return { opByLine, diffSpansByLine, redundantCount };
+  }
+
+  // Precompute line start offsets once (O(N)) for fast offset -> (line, col) mapping
+  const lineStarts = [0];
+  for (let i = 0; i < source.length; i++) {
+    if (source[i] === '\n') lineStarts.push(i + 1);
+  }
+  const offsetToLineCol = (off) => {
+    let lo = 0;
+    let hi = lineStarts.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (lineStarts[mid] <= off) lo = mid;
+      else hi = mid - 1;
+    }
+    return { line: lo + 1, col: off - lineStarts[lo] };
+  };
+
+  for (const op of audit.ops) {
+    if (!op || !Number.isInteger(op.source_line) || op.source_line < 1) continue;
+    if (Array.isArray(op.auto_applied) && op.auto_applied.length > 0 && !opByLine.has(op.source_line)) {
+      opByLine.set(op.source_line, op);
+    }
+
+    const diffs = Array.isArray(op.explicit_diffs) ? op.explicit_diffs : [];
+    if (diffs.length === 0) continue;
+
+    const block = findOpBlockForLine(source, op.source_line, { opKind: op.op_kind || null });
+    if (!block) continue;
+
+    const params = scanTopLevelBlockParams(source, block.openIdx, block.closeIdx);
+    const paramByKey = new Map();
+    for (const p of params) {
+      if (!paramByKey.has(p.key)) paramByKey.set(p.key, p);
+    }
+
+    for (const diff of diffs) {
+      if (!diff || !diff.key) continue;
+      const span = paramByKey.get(diff.key);
+      if (!span) continue;
+
+      const startLoc = offsetToLineCol(span.keyStart);
+      const endLoc = offsetToLineCol(span.valEnd);
+      // Span lies on startLoc.line (single-line value) or start line of multi-line value
+      const endCol = endLoc.line === startLoc.line
+        ? endLoc.col
+        : ((lineStarts[startLoc.line] ?? source.length) - lineStarts[startLoc.line - 1]);
+
+      if (!diffSpansByLine.has(startLoc.line)) {
+        diffSpansByLine.set(startLoc.line, []);
+      }
+      diffSpansByLine.get(startLoc.line).push({
+        startCol: startLoc.col,
+        endCol,
+        keyStart: span.keyStart,
+        valEnd: span.valEnd,
+        op,
+        diff,
+      });
+
+      if (diff.verdict === 'same' && diff.source_origin === 'op') {
+        redundantCount++;
+      }
+    }
+  }
+
+  return { opByLine, diffSpansByLine, redundantCount };
+}
+
+function shouldShowAutoDefaultsCard(audit) {
+  if (!audit) return false;
+  const redundant = Number(audit.redundant_count) || 0;
+  const conservative = Number(audit.conservative_count) || 0;
+  const aggressive = Number(audit.aggressive_count) || 0;
+  const suggestions = Array.isArray(audit.step_suggestions) ? audit.step_suggestions.length : 0;
+  return redundant > 0 || conservative > 0 || aggressive > 0 || suggestions > 0;
+}
+
+function countRemovableSameOpParams(audit) {
+  if (!audit || !Array.isArray(audit.ops)) return 0;
+  let n = 0;
+  for (const op of audit.ops) {
+    for (const d of op?.explicit_diffs || []) {
+      if (d?.verdict === 'same' && d?.source_origin === 'op') n++;
+    }
+  }
+  return n;
+}
+
 /* ===== CLIENT-SIDE LIVE PHYSICS PREVIEW ===== */
 
 function evalGaugeStatusClient(val, optMin, optMax, op, kind) {
@@ -548,13 +1213,17 @@ function renderCycleBreakdownChart(ops, totalCycleS, selectedIdx) {
 /* ===== MAIN CONTROLLER CLASS ===== */
 
 export class ClearNCHealthPanel {
-  constructor(mountEl, { onApplyPatch, onJumpToLine, onSelectStep } = {}) {
+  constructor(mountEl, { onApplyPatch, onJumpToLine, onSelectStep, onOmitAutoDefault, onCleanRedundant } = {}) {
     this.mountEl = mountEl;
     this.onApplyPatch = onApplyPatch || (() => {});
     this.onJumpToLine = onJumpToLine || (() => {});
     this.onSelectStep = onSelectStep || (() => {});
+    this.onOmitAutoDefault = onOmitAutoDefault || (() => {});
+    this.onCleanRedundant = onCleanRedundant || (() => {});
 
     this.report = null;
+    this.autoDefaultsAudit = null;
+    this.autoDefaultsExpanded = false;
     this.selectedOpIdx = -1;
     this.draftByOpKey = new Map(); // opKey -> { speed, feed, doc, dirty, activePreset }
     this.autoTuneProfile = 'balanced'; // 'safe' | 'balanced' | 'fast'
@@ -564,8 +1233,11 @@ export class ClearNCHealthPanel {
     return `${op.setup_index}:${op.step_index}:${op.op_kind}:${op.source_line}`;
   }
 
-  setReport(report) {
+  setReport(report, autoDefaultsAudit) {
     this.report = report || null;
+    if (arguments.length >= 2) {
+      this.autoDefaultsAudit = autoDefaultsAudit || null;
+    }
     // Clear drafts whose ops disappeared or were freshly updated by compile
     this.draftByOpKey.clear();
     if (!this.report || !Array.isArray(this.report.ops) || this.report.ops.length === 0) {
@@ -573,6 +1245,11 @@ export class ClearNCHealthPanel {
     } else if (this.selectedOpIdx >= this.report.ops.length) {
       this.selectedOpIdx = 0;
     }
+    this.render();
+  }
+
+  setAutoDefaultsAudit(audit) {
+    this.autoDefaultsAudit = audit || null;
     this.render();
   }
 
@@ -807,6 +1484,145 @@ export class ClearNCHealthPanel {
     `;
   }
 
+  _renderAutoDefaultsCard(audit) {
+    if (!shouldShowAutoDefaultsCard(audit)) return '';
+
+    const redundantCount = Number(audit.redundant_count) || 0;
+    const removableCount = countRemovableSameOpParams(audit);
+    const tunedCount =
+      (Number(audit.conservative_count) || 0) +
+      (Number(audit.aggressive_count) || 0) +
+      (Number(audit.custom_count) || 0);
+    const suggestions = Array.isArray(audit.step_suggestions) ? audit.step_suggestions : [];
+
+    const summaryBits = [];
+    if (redundantCount > 0) {
+      summaryBits.push(`${redundantCount} match Auto`);
+    }
+    if (tunedCount > 0) {
+      summaryBits.push(`${tunedCount} tuned override${tunedCount === 1 ? '' : 's'}`);
+    }
+    if (summaryBits.length === 0 && suggestions.length > 0) {
+      summaryBits.push(`${suggestions.length} boilerplate hint${suggestions.length === 1 ? '' : 's'}`);
+    }
+
+    const rows = [];
+    for (const op of audit.ops || []) {
+      for (const diff of op?.explicit_diffs || []) {
+        if (!diff || !diff.key) continue;
+        rows.push({ op, diff });
+      }
+    }
+
+    const bodyHtml = this.autoDefaultsExpanded
+      ? `
+        <div class="ad-panel-body">
+          ${
+            rows.length > 0
+              ? `
+                <div class="ad-table-wrap">
+                  <table class="ad-table">
+                    <thead>
+                      <tr>
+                        <th>Line / Op</th>
+                        <th>Param</th>
+                        <th>Yours</th>
+                        <th>Auto</th>
+                        <th>Diff</th>
+                        <th>Action</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      ${rows
+                        .map(({ op, diff }) => {
+                          const canOmit = diff.source_origin === 'op';
+                          const originNote =
+                            diff.source_origin === 'step_default'
+                              ? 'step default'
+                              : diff.source_origin === 'setup_default'
+                                ? 'setup default'
+                                : '';
+                          const vCls = `is-${diff.verdict || 'custom'}`;
+                          return `
+                            <tr title="${escapeHtml(diff.reason || '')}">
+                              <td class="ad-cell-op">
+                                <button type="button" class="ad-line-btn" data-action="ad-jump-line" data-line="${op.source_line}" title="Jump to line ${op.source_line}">
+                                  L${op.source_line} · ${escapeHtml(op.op_kind || 'op')}
+                                </button>
+                              </td>
+                              <td class="ad-cell-key">${escapeHtml(diff.key)}</td>
+                              <td class="ad-cell-val">${escapeHtml(diff.user_value || '—')}</td>
+                              <td class="ad-cell-auto">${escapeHtml(diff.auto_value || '—')}</td>
+                              <td class="ad-cell-diff">
+                                <span class="ad-verdict-pill ${vCls}">${escapeHtml(formatAutoDefaultDeltaCompact(diff))}</span>
+                              </td>
+                              <td class="ad-cell-act">
+                                ${
+                                  canOmit
+                                    ? `<button type="button" class="ad-use-auto-btn" data-action="ad-use-auto" data-line="${op.source_line}" data-key="${escapeHtml(diff.key)}" data-op-kind="${escapeHtml(op.op_kind || '')}" title="Omit ${escapeHtml(diff.key)} and use ClearNC Auto (${escapeHtml(diff.auto_value || '')})">Use Auto</button>`
+                                    : `<span class="ad-origin-tag">${escapeHtml(originNote || 'inherited')}</span>`
+                                }
+                              </td>
+                            </tr>
+                          `;
+                        })
+                        .join('')}
+                    </tbody>
+                  </table>
+                </div>
+              `
+              : ''
+          }
+          ${
+            suggestions.length > 0
+              ? `
+                <div class="ad-suggestions">
+                  ${suggestions
+                    .map((s) => {
+                      const msg = typeof s === 'string' ? s : s?.message || s?.text || '';
+                      const firstLine = typeof s === 'object' && Array.isArray(s?.source_lines) && s.source_lines.length > 0
+                        ? s.source_lines[0]
+                        : null;
+                      if (!msg) return '';
+                      return `
+                        <div class="ad-suggestion-item">
+                          <span class="ad-suggestion-text">${escapeHtml(msg)}</span>
+                          ${
+                            firstLine
+                              ? `<button type="button" class="ad-line-btn" data-action="ad-jump-line" data-line="${firstLine}">L${firstLine}</button>`
+                              : ''
+                          }
+                        </div>
+                      `;
+                    })
+                    .join('')}
+                </div>
+              `
+              : ''
+          }
+        </div>
+      `
+      : '';
+
+    return `
+      <div class="ad-panel ${this.autoDefaultsExpanded ? 'is-expanded' : ''}">
+        <div class="ad-panel-head" data-action="ad-toggle" role="button" tabindex="0" aria-expanded="${this.autoDefaultsExpanded ? 'true' : 'false'}">
+          <div class="ad-panel-head-left">
+            <span class="ad-chevron">${this.autoDefaultsExpanded ? '▾' : '▸'}</span>
+            <span class="ad-panel-title">Auto-Defaults</span>
+            <span class="ad-panel-summary">${escapeHtml(summaryBits.join(' · '))}</span>
+          </div>
+          ${
+            removableCount > 0
+              ? `<button type="button" class="ad-clean-btn" data-action="ad-clean-redundant" title="Safely strip ${removableCount} redundant parameter${removableCount === 1 ? '' : 's'} matching ClearNC Auto (zero G-code change)">Clean Redundant</button>`
+              : ''
+          }
+        </div>
+        ${bodyHtml}
+      </div>
+    `;
+  }
+
   render() {
     if (!this.mountEl) return;
     const r = this.report;
@@ -949,6 +1765,8 @@ export class ClearNCHealthPanel {
           ${renderCycleBreakdownChart(r.ops, r.total_cycle_s, this.selectedOpIdx)}
         </div>
 
+        ${this._renderAutoDefaultsCard(this.autoDefaultsAudit)}
+
         <div class="ph-ops-section">
           <div class="ph-section-head">
             <span>Operating Windows &amp; Live Parameter Tuner</span>
@@ -1049,6 +1867,50 @@ export class ClearNCHealthPanel {
     // Auto-Tune All button
     root.querySelector('[data-action="autotune-all"]')?.addEventListener('click', () => {
       this._autoTuneAll(this.autoTuneProfile);
+    });
+
+    // Auto-Defaults collapsible accordion
+    const adHead = root.querySelector('[data-action="ad-toggle"]');
+    if (adHead) {
+      const toggleAd = () => {
+        this.autoDefaultsExpanded = !this.autoDefaultsExpanded;
+        this.render();
+      };
+      adHead.addEventListener('click', (e) => {
+        if (e.target.closest('[data-action="ad-clean-redundant"]')) return;
+        toggleAd();
+      });
+      adHead.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          toggleAd();
+        }
+      });
+    }
+
+    root.querySelector('[data-action="ad-clean-redundant"]')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (this.autoDefaultsAudit) {
+        this.onCleanRedundant(this.autoDefaultsAudit);
+      }
+    });
+
+    root.querySelectorAll('[data-action="ad-jump-line"]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const ln = Number(btn.dataset.line);
+        if (Number.isInteger(ln) && ln > 0) this.onJumpToLine(ln);
+      });
+    });
+
+    root.querySelectorAll('[data-action="ad-use-auto"]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const ln = Number(btn.dataset.line);
+        const key = btn.dataset.key;
+        const opKind = btn.dataset.opKind || null;
+        if (Number.isInteger(ln) && ln > 0 && key) {
+          this.onOmitAutoDefault(ln, key, opKind);
+        }
+      });
     });
 
     // Chart bars click -> select & scroll

@@ -45,6 +45,8 @@ import {
 import {
   ClearNCHealthPanel,
   patchClearncSourceOps,
+  removeParamFromOpLine,
+  cleanRedundantParamsInSource,
   updateHealthTabBadge,
 } from './clearnc-health.js?v=0.24.6';
 import { ClearNCDropzone } from './clearnc-dropzone.js?v=0.24.6';
@@ -1007,6 +1009,7 @@ export class ClearNCStudioElement extends HTMLElement {
     this._pendingVisualizerJump = null;
 
     this.editor.setDiagnostics(diags);
+    this.editor.setAutoDefaultsAudit(compJson?.auto_defaults_audit || null, source);
 
     if (crashCount > 0 && gougeCount > 0) {
       this._setStatus(`${crashCount} crash${crashCount === 1 ? '' : 'es'} · ${gougeCount} gouge${gougeCount === 1 ? '' : 's'}`, 'is-error');
@@ -1218,6 +1221,7 @@ export class ClearNCStudioElement extends HTMLElement {
         this._lastDiagnostics = errDiags;
         this._setStatus('Compiler Error', 'is-error');
         this.editor?.setDiagnostics(errDiags);
+        this.editor?.setAutoDefaultsAudit(null);
         this._updateProgramHeader();
         this._renderOptimizationBanner(null);
         this._updateAllTabBadges(null, 0, errDiags, null);
@@ -1232,6 +1236,7 @@ export class ClearNCStudioElement extends HTMLElement {
         this._lastDiagnostics = [];
         this._setStatus('Offline Mode', '');
         this.editor?.setDiagnostics([]);
+        this.editor?.setAutoDefaultsAudit(null);
         this._updateProgramHeader();
         this._renderOptimizationBanner(null);
         this._updateAllTabBadges(null, 0, [], null);
@@ -2901,6 +2906,11 @@ export class ClearNCStudioElement extends HTMLElement {
       onCompileNow: () => {
         this.compileNow();
       },
+      onAutoDefaultOmitted: (lineNum, key) => {
+        clearTimeout(this._debounceTimer);
+        this.compileNow();
+        this._showToast(`Omitted ${key} on L${lineNum} — using ClearNC Auto`);
+      },
     });
   }
 
@@ -3139,6 +3149,40 @@ export class ClearNCStudioElement extends HTMLElement {
           this.editor.setHighlightRange(range);
         }
       },
+      onOmitAutoDefault: (lineNum, key, opKind) => {
+        if (this._mode === 'view') {
+          this._showToast('Switch to Edit mode to omit parameters');
+          return;
+        }
+        const current = this.editor?.getValue() || '';
+        const { source: patched, changed } = removeParamFromOpLine(current, lineNum, key, { opKind });
+        if (!changed || patched === current) {
+          this._showToast(`Could not omit ${key} on L${lineNum}`);
+          return;
+        }
+        clearTimeout(this._debounceTimer);
+        this.editor.setValue(patched, { silent: false, keepHistory: true });
+        this.compileNow();
+        this._showToast(`Omitted ${key} on L${lineNum} — using ClearNC Auto`);
+      },
+      onCleanRedundant: (audit) => {
+        if (this._mode === 'view') {
+          this._showToast('Switch to Edit mode to clean redundant parameters');
+          return;
+        }
+        const current = this.editor?.getValue() || '';
+        const { source: patched, removedCount, opCount } = cleanRedundantParamsInSource(current, audit);
+        if (removedCount === 0 || patched === current) {
+          this._showToast('No redundant op parameters to clean');
+          return;
+        }
+        clearTimeout(this._debounceTimer);
+        this.editor.setValue(patched, { silent: false, keepHistory: true });
+        this.compileNow();
+        this._showToast(
+          `Cleaned ${removedCount} redundant param${removedCount === 1 ? '' : 's'} across ${opCount} op${opCount === 1 ? '' : 's'} (zero G-code change)`
+        );
+      },
     });
   }
 
@@ -3146,7 +3190,7 @@ export class ClearNCStudioElement extends HTMLElement {
     this._dirtyPanels.health = false;
     this._updateHealthBadge(report);
     if (this.healthPanel) {
-      this.healthPanel.setReport(report);
+      this.healthPanel.setReport(report, this.lastCompile?.auto_defaults_audit || null);
     }
   }
 
