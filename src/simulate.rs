@@ -1174,6 +1174,13 @@ pub fn extract_setup_profiles(
         }
     }
 
+    let (datum_shift_x, datum_shift_y) = if prog.flavor == "mill_3axis" {
+        let df = crate::datum_frame::resolve_mill3_xy_datum(prog, setup);
+        (df.shift_x, df.shift_y)
+    } else {
+        (0.0, 0.0)
+    };
+
     let mut overlays = Vec::new();
 
     // 1. Turning profiles (OD / ID / Face)
@@ -1182,7 +1189,7 @@ pub fn extract_setup_profiles(
     for prof in prof_list {
         let used_here = setup_prof_ops.contains_key(&prof.name);
         let unused_anywhere = !all_used_profiles.contains(&prof.name);
-        if !used_here && !(unused_anywhere && setup.index == 0) {
+        if !used_here && !(unused_anywhere && setup.index == 1) {
             continue;
         }
         let segs = crate::lathe_path::explicit(prof);
@@ -1219,7 +1226,7 @@ pub fn extract_setup_profiles(
     for cont in cont_list {
         let used_here = setup_cont_ops.contains_key(&cont.name);
         let unused_anywhere = !all_used_contours.contains(&cont.name);
-        if !used_here && !(unused_anywhere && setup.index == 0) {
+        if !used_here && !(unused_anywhere && setup.index == 1) {
             continue;
         }
         let (used_by, z_top, z_bot, xf) = setup_cont_ops
@@ -1259,7 +1266,7 @@ pub fn extract_setup_profiles(
             .into_iter()
             .map(|(x, y)| {
                 let (tx, ty) = xf.apply_xy(x, y);
-                [r3(tx), r3(ty)]
+                [r3(tx + datum_shift_x), r3(ty + datum_shift_y)]
             })
             .collect();
 
@@ -3490,7 +3497,7 @@ fn simulate_mill_setup(
             let cy = stock_min[1] + (iy as f64 + 0.5) * dy;
             for ix in 0..nx {
                 let cx = stock_min[0] + (ix as f64 + 0.5) * dx;
-                if !point_in_polygon(cx, cy, &stock_poly) {
+                if !point_in_polygon(cx - datum_shift[0], cy - datum_shift[1], &stock_poly) {
                     heights[iy * nx + ix] = stock_min[2];
                 }
             }
@@ -5473,7 +5480,7 @@ fn simulate_mill_setup(
             label: format!("{} X · Vise Stop", sm.work_offset),
             active_from_segment: active_from,
             x: vsx,
-            y: 0.0,
+            y: r2((stock_min[1] + stock_max[1]) * 0.5),
             z: r2(stock_min[2] * 0.5),
             dia: None,
             dia2: None,
@@ -5554,8 +5561,8 @@ fn simulate_mill_setup(
                 kind: "soft_jaw".into(),
                 label: format!("{} · Soft Jaw Pocket", sm.work_offset),
                 active_from_segment: 0,
-                x: 0.0,
-                y: 0.0,
+                x: r2((stock_min[0] + stock_max[0]) * 0.5),
+                y: r2((stock_min[1] + stock_max[1]) * 0.5),
                 z: 0.0,
                 dia: None,
                 dia2: None,
@@ -8776,7 +8783,7 @@ fn build_mill_referencing_plan(
                 check_note: Some(format!("Parallels plane at Z = -{h:.3} mm")),
                 datum_tags: Vec::new(),
                 touch_points: Vec::new(),
-                span_line: Some([[dim_x, 0.0, r3(-h)], [dim_x, 0.0, 0.0]]),
+                span_line: Some([[dim_x, stock_y_mid, r3(-h)], [dim_x, stock_y_mid, 0.0]]),
                 midpoint: None,
                 highlight_edge: None,
                 highlight_plane_z: Some(r3(-h)),
@@ -8803,7 +8810,8 @@ fn build_mill_referencing_plan(
                 check_note: depth_note,
                 datum_tags: Vec::new(),
                 touch_points: Vec::new(),
-                span_line: (step_z < -1e-3).then_some([[dim_x, 0.0, step_z], [dim_x, 0.0, 0.0]]),
+                span_line: (step_z < -1e-3)
+                    .then_some([[dim_x, stock_y_mid, step_z], [dim_x, stock_y_mid, 0.0]]),
                 midpoint: None,
                 highlight_edge: None,
                 highlight_plane_z: Some(z_ref),
@@ -8829,7 +8837,8 @@ fn build_mill_referencing_plan(
                 check_note: None,
                 datum_tags: Vec::new(),
                 touch_points: Vec::new(),
-                span_line: (sp_z < -1e-3).then_some([[dim_x, 0.0, sp_z], [dim_x, 0.0, 0.0]]),
+                span_line: (sp_z < -1e-3)
+                    .then_some([[dim_x, stock_y_mid, sp_z], [dim_x, stock_y_mid, 0.0]]),
                 midpoint: None,
                 highlight_edge: None,
                 highlight_plane_z: Some(sp_z),
@@ -8885,9 +8894,10 @@ fn build_mill_referencing_plan(
         // 3. X axis
         let mut next_tp: u8 = 1;
         let x_axis = if workholding_type == Some("soft_jaws") {
-            let (x0, x1, _, _) =
+            let (x0, x1, y0, y1) =
                 outer_bnds.unwrap_or((stock_min[0], stock_max[0], stock_min[1], stock_max[1]));
             let cx = r3((x0 + x1) * 0.5);
+            let cy = r3((y0 + y1) * 0.5);
             AxisReference {
                 axis: "x".into(),
                 label: "X0 (Length)".into(),
@@ -8902,8 +8912,8 @@ fn build_mill_referencing_plan(
                 check_note: None,
                 datum_tags: Vec::new(),
                 touch_points: Vec::new(),
-                span_line: Some([[r3(x0), 0.0, z_ref], [r3(x1), 0.0, z_ref]]),
-                midpoint: Some([cx, 0.0, z_ref]),
+                span_line: Some([[r3(x0), cy, z_ref], [r3(x1), cy, z_ref]]),
+                midpoint: Some([cx, cy, z_ref]),
                 highlight_edge: None,
                 highlight_plane_z: None,
                 active_from_segment: 0,
@@ -8949,11 +8959,11 @@ fn build_mill_referencing_plan(
                 touch_points: vec![TouchPointRef {
                     index: tp_idx,
                     label: format!("X = {vsx:.3}"),
-                    xyz: [vsx, 0.0, z_ref],
+                    xyz: [vsx, stock_y_mid, z_ref],
                     normal: [1.0, 0.0, 0.0],
                 }],
                 span_line: None,
-                midpoint: Some([0.0, 0.0, z_ref]),
+                midpoint: Some([0.0, stock_y_mid, z_ref]),
                 highlight_edge: None,
                 highlight_plane_z: None,
                 active_from_segment: 0,
@@ -9108,18 +9118,18 @@ fn build_mill_referencing_plan(
                     TouchPointRef {
                         index: tp1,
                         label: format!("X = {x_min:.3}"),
-                        xyz: [x_min, 0.0, z_top],
+                        xyz: [x_min, stock_y_mid, z_top],
                         normal: [1.0, 0.0, 0.0],
                     },
                     TouchPointRef {
                         index: tp2,
                         label: format!("X = {}", fmt_signed3(x_max)),
-                        xyz: [x_max, 0.0, z_top],
+                        xyz: [x_max, stock_y_mid, z_top],
                         normal: [-1.0, 0.0, 0.0],
                     },
                 ],
-                span_line: Some([[x_min, 0.0, z_top], [x_max, 0.0, z_top]]),
-                midpoint: Some([x_mid, 0.0, z_top]),
+                span_line: Some([[x_min, stock_y_mid, z_top], [x_max, stock_y_mid, z_top]]),
+                midpoint: Some([x_mid, stock_y_mid, z_top]),
                 highlight_edge: None,
                 highlight_plane_z: None,
                 active_from_segment: 0,
@@ -9129,8 +9139,9 @@ fn build_mill_referencing_plan(
 
         // 4. Y axis
         let y_axis = if workholding_type == Some("soft_jaws") {
-            let (_, _, y0, y1) =
+            let (x0, x1, y0, y1) =
                 outer_bnds.unwrap_or((stock_min[0], stock_max[0], stock_min[1], stock_max[1]));
+            let cx = r3((x0 + x1) * 0.5);
             let cy = r3((y0 + y1) * 0.5);
             AxisReference {
                 axis: "y".into(),
@@ -9146,8 +9157,8 @@ fn build_mill_referencing_plan(
                 check_note: None,
                 datum_tags: Vec::new(),
                 touch_points: Vec::new(),
-                span_line: Some([[0.0, r3(y1), z_ref], [0.0, r3(y0), z_ref]]),
-                midpoint: Some([0.0, cy, z_ref]),
+                span_line: Some([[cx, r3(y1), z_ref], [cx, r3(y0), z_ref]]),
+                midpoint: Some([cx, cy, z_ref]),
                 highlight_edge: None,
                 highlight_plane_z: None,
                 active_from_segment: 0,
@@ -9318,18 +9329,18 @@ fn build_mill_referencing_plan(
                     TouchPointRef {
                         index: tp3,
                         label: format!("Y = {}", fmt_signed3(y_max)),
-                        xyz: [0.0, y_max, z_top],
+                        xyz: [stock_x_mid, y_max, z_top],
                         normal: [0.0, -1.0, 0.0],
                     },
                     TouchPointRef {
                         index: tp4,
                         label: format!("Y = {y_min:.3}"),
-                        xyz: [0.0, y_min, z_top],
+                        xyz: [stock_x_mid, y_min, z_top],
                         normal: [0.0, 1.0, 0.0],
                     },
                 ],
-                span_line: Some([[0.0, y_max, z_top], [0.0, y_min, z_top]]),
-                midpoint: Some([0.0, y_mid, z_top]),
+                span_line: Some([[stock_x_mid, y_max, z_top], [stock_x_mid, y_min, z_top]]),
+                midpoint: Some([stock_x_mid, y_mid, z_top]),
                 highlight_edge: None,
                 highlight_plane_z: None,
                 active_from_segment: 0,
