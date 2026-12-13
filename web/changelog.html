@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.24.7" />
+  <link rel="stylesheet" href="./landing.css?v=0.24.8" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.24.7</span>
+        <span class="brand-tag">v0.24.8</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.24.7
+            Release Notes &middot; ClearNC v0.24.8
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -83,7 +83,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 54 of 54 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 55 of 55 releases</span>
         </div>
       </div>
     </section>
@@ -125,8 +125,38 @@
           </article>
           -->
 
-          <!-- ===== v0.24.7 (LATEST): Unified 3D IPW Carryover, Closed Solid-Contact Vise Jaws, Corner-Datum Profile Alignment, CNC-SIM06 & Step Skip ===== -->
-          <article id="v0.24.7" class="release-entry latest" data-categories="gcode sim language">
+          <!-- ===== v0.24.8 (LATEST): Calm Auto-Defaults Transparency & Diff + Collapsible Editor Code Folding ===== -->
+          <article id="v0.24.8" class="release-entry latest" data-categories="language gcode sim">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.24.8" target="_blank" rel="noopener noreferrer">v0.24.8</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 13, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-language">Editor &amp; UX</span>
+                <span class="release-tag tag-gcode">Auto-Defaults Audit</span>
+                <span class="release-tag tag-sim">Studio IDE</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Issue #67: Calm Auto-Defaults Transparency &amp; Collapsible Code Folding</span>
+                  <h2>Calm Auto-Defaults Transparency &amp; Diff + Collapsible Editor Code Folding</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge added">Added</span><span><strong>Auto-Defaults Audit Engine (Issue #67):</strong> Compares every explicit milling and turning parameter against ClearNC&rsquo;s shadow physics defaults, classifying overrides as <code>same</code> (&le;5%), <code>conservative</code>, <code>aggressive</code>, or <code>custom</code> with signed percent deltas, 1-line physics reasons, attribution (<code>op</code> / <code>step_default</code> / <code>setup_default</code>), and step-level deduplication suggestions when repeated across 3+ operations&mdash;exposed directly in WASM &amp; HTTP compile results with zero G-code drift.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Calm Auto-Defaults Studio UI (Zero Clutter by Default):</strong> Displays a quiet inline ghost preview of auto-derived parameters on the active cursor line only, an interactive hover diff tooltip comparing <em>Yours</em> vs <em>ClearNC Auto</em> with one-click undoable <strong>Omit &amp; Use Auto</strong>, an OFF-by-default <strong>Defaults</strong> status-bar toggle to gently dim redundant overrides, and a collapsed-by-default <strong>Auto-Defaults</strong> accordion in Load &amp; Health with one-click <strong>Clean Redundant</strong> cleanup.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Collapsible Code-Block Folding in ClearNC Studio Editor:</strong> Fold and unfold any multi-line <code>{ ... }</code> or <code>[ ... ]</code> block (<code>program</code>, <code>params</code>, <code>tools</code>, <code>contour</code>, <code>setup</code>, <code>workholding</code>, <code>stages</code>, <code>step</code>, multi-line ops) via subtle hover-revealed gutter chevrons, clickable <code>&hellip; N lines</code> summary pills, status-bar <strong>Fold / Unfold All</strong>, and keyboard shortcuts (<code>Ctrl+Shift+[</code> / <code>]</code>, <code>Ctrl+K Ctrl+0</code> / <code>J</code>), with lossless editing, canonical line numbers, and automatic unfold on diagnostics, Go-to-Line, Find, and history jumps.</span></li>
+                <li><span class="change-badge verified">Verified</span><span>Full verification across Rust unit &amp; regression suites (including new <code>auto_defaults_audit</code>, <code>auto_params</code>, <code>process_health</code>, and golden controller zero-drift checks), 16/16 Auto-Defaults UI tests against live <code>v0.24.8</code> WASM, 9/9 Editor Folding tests, 30/30 Node &amp; Cloudflare Team backend tests, and <code>v0.24.8</code> WASM Studio verification (55/55 machines, 19/19 examples, 31/31 JS files, 17/17 Team Client, 9/9 Mobile/PWA).</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html">Open ClearNC Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.24.7: Unified 3D IPW Carryover, Closed Solid-Contact Vise Jaws, Corner-Datum Profile Alignment, CNC-SIM06 & Step Skip ===== -->
+          <article id="v0.24.7" class="release-entry" data-categories="gcode sim language">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.24.7" target="_blank" rel="noopener noreferrer">v0.24.7</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 13, 2026</span>
@@ -139,7 +169,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; Multi-Setup Volumetric IPW, Solid-Contact Vise Jaws &amp; Corner-Datum Alignment</span>
+                  <span class="release-kicker">Multi-Setup Volumetric IPW, Solid-Contact Vise Jaws &amp; Corner-Datum Alignment</span>
                   <h2>Unified 3D IPW Carryover, Closed Solid-Contact Vise Jaws, Corner-Datum Profile Alignment, CNC-SIM06 &amp; Step Skip</h2>
                 </div>
               </div>
@@ -2331,7 +2361,7 @@
           <span class="brand">
             <span>ClearNC</span>
           </span>
-          <span>v0.24.7 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
+          <span>v0.24.8 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
         </div>
 
         <div class="footer-links">
@@ -2346,6 +2376,6 @@
     </div>
   </footer>
 
-  <script src="./landing.js?v=0.24.7"></script>
+  <script src="./landing.js?v=0.24.8"></script>
 </body>
 </html>

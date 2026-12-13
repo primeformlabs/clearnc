@@ -11,28 +11,28 @@ import {
   escapeHtml,
   renderHighlightedClearNC,
   extractProgramContext,
-} from './clearnc-highlighter.js?v=0.24.7';
+} from './clearnc-highlighter.js?v=0.24.8';
 import {
   findOperationSchema,
-} from './clearnc-schema.js?v=0.24.7';
+} from './clearnc-schema.js?v=0.24.8';
 import {
   analyzeCursorScope,
   getCompletionsAtCaret,
   extractDefinitions,
   resolveDefinitionAtOffset,
   resolveHoverInfo,
-} from './clearnc-context.js?v=0.24.7';
+} from './clearnc-context.js?v=0.24.8';
 import {
   buildAutoDefaultsEditorIndex,
   formatAutoAppliedGhost,
   formatAutoDefaultDelta,
   removeParamFromOpLine,
-} from './clearnc-health.js?v=0.24.7';
+} from './clearnc-health.js?v=0.24.8';
 import {
   FoldManager,
   filterHighlightedHtmlLines,
   formatFoldPlaceholder,
-} from './clearnc-folding.js?v=0.24.7';
+} from './clearnc-folding.js?v=0.24.8';
 
 const LINE_HEIGHT = 21;
 const PAD_TOP = 12;

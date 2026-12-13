@@ -8,7 +8,7 @@
  *   Keep `CLEARNC_CACHE_VERSION` in lockstep with `Cargo.toml` and `?v=...` query strings.
  */
 
-const CLEARNC_CACHE_VERSION = '0.24.7';
+const CLEARNC_CACHE_VERSION = '0.24.8';
 const CACHE_PREFIX = 'clearnc-studio-v';
 const CACHE_NAME = `${CACHE_PREFIX}${CLEARNC_CACHE_VERSION}`;
 
@@ -32,6 +32,7 @@ const VERSIONED_STUDIO_MODULES = [
   'clearnc-dev-api.js',
   'clearnc-dropzone.js',
   'clearnc-editor.js',
+  'clearnc-folding.js',
   'clearnc-health.js',
   'clearnc-highlighter.js',
   'clearnc-measure.js',
