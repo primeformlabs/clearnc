@@ -184,26 +184,41 @@ setup "Op 1 - 4 Slots" (axis: +Z) {{
     );
     assert!(d_ap.reason.contains("25% ae"), "reason should include ae context: {}", d_ap.reason);
 
-    // Same (redundant) params on pocket: feed, step_over, entry, leave_floor, coolant
-    for redundant_key in ["feed", "step_over", "entry", "leave_floor", "coolant"] {
-        let d = diff_of(p1, redundant_key);
+    // Same verdict params on pocket: feed, step_over, entry, leave_floor, coolant.
+    // Closed-loop zero-drift lockdown: because pocket `speed` is +20% aggressive, stripping `feed`
+    // would shift Auto feed +20% (speed<->feed coupling), so `feed` is NOT cleanable; keeping
+    // speed+feed+step_down keeps `wants_auto_secondary == false`, so `step_over`, `entry`, and
+    // `coolant` would not be restored by Auto and are ALSO `cleanable == false`!
+    // Only `leave_floor: 0mm` (compiler default 0mm) is provably zero-drift `cleanable == true`.
+    for same_key in ["feed", "step_over", "entry", "leave_floor", "coolant"] {
+        let d = diff_of(p1, same_key);
         assert_eq!(
             d.verdict, "same",
-            "Expected '{redundant_key}' on pocket to be 'same', got {d:?}"
+            "Expected '{same_key}' on pocket to be 'same', got {d:?}"
         );
         assert_eq!(d.source_origin, "op");
+        if same_key == "leave_floor" {
+            assert!(d.cleanable, "leave_floor: 0mm on pocket must be cleanable");
+        } else {
+            assert!(
+                !d.cleanable,
+                "Expected '{same_key}' on aggressive-speed pocket to be cleanable=false (zero-drift lockdown), got {d:?}"
+            );
+        }
     }
 
     // Custom overrides on pocket: leave_wall (0.25mm vs 0mm default), comp_mode (wear vs cam default)
     let d_lw = diff_of(p1, "leave_wall");
     assert_eq!(d_lw.verdict, "custom");
     assert_eq!(d_lw.auto_value, "0mm");
+    assert!(!d_lw.cleanable);
     let d_cm = diff_of(p1, "comp_mode");
     assert_eq!(d_cm.verdict, "custom");
     assert_eq!(d_cm.user_value, "wear");
     assert_eq!(d_cm.auto_value, "cam");
+    assert!(!d_cm.cleanable);
 
-    // Inspect first profile_inside op diffs
+    // Inspect first profile_inside op diffs — all 4 matching params are provably zero-drift cleanable!
     let f1 = audit
         .ops
         .iter()
@@ -215,16 +230,22 @@ setup "Op 1 - 4 Slots" (axis: +Z) {{
             d.verdict, "same",
             "Expected '{redundant_key}' on profile_inside to be 'same', got {d:?}"
         );
+        assert!(
+            d.cleanable,
+            "Expected '{redundant_key}' on profile_inside to be cleanable=true, got {d:?}"
+        );
     }
     let d_lead = diff_of(f1, "lead_in");
     assert_eq!(d_lead.verdict, "custom", "Custom lead_in arc(rad: 0.45mm) should differ from auto");
     assert_eq!(d_lead.user_value, "arc(rad: 0.45mm)");
     assert!(d_lead.auto_value.starts_with("arc(rad: "));
+    assert!(!d_lead.cleanable);
 
     // Verify aggregate summary counts across all 8 ops:
-    // Per pocket (x4): 5 same, 1 conservative, 1 aggressive, 2 custom
-    // Per profile_inside (x4): 4 same, 0 conservative, 0 aggressive, 2 custom
-    assert_eq!(audit.redundant_count, 4 * 5 + 4 * 4);
+    // `redundant_count` is driven 1:1 from `d.cleanable`:
+    // Per pocket (x4): 1 cleanable (leave_floor: 0mm), 1 conservative, 1 aggressive, 2 custom
+    // Per profile_inside (x4): 4 cleanable (speed, feed, step_down, coolant), 0 conservative, 0 aggressive, 2 custom
+    assert_eq!(audit.redundant_count, 4 * 1 + 4 * 4);
     assert_eq!(audit.conservative_count, 4);
     assert_eq!(audit.aggressive_count, 4);
     assert_eq!(audit.custom_count, 4 * 2 + 4 * 2);

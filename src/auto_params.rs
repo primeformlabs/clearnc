@@ -21,12 +21,12 @@
 //!    `bore_finish`, `groove`, `thread`, `corner_break`, `part_off`, `part_transfer`, centerline
 //!    `center_drill`/`drill`/`ream`/`tap`).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::f64::consts::PI;
 
 use serde::{Deserialize, Serialize};
 
-use crate::ast::{MacroDecl, ProgramAst, Stmt};
+use crate::ast::{Expr, MacroDecl, ProgramAst, Stmt};
 use crate::expander::{EvalVal, EvaluatedContour, EvaluatedProfile, ExpandedOp, ExpandedProgram};
 use crate::machines::MachineProfile;
 use crate::motion::MotionPlan;
@@ -83,6 +83,10 @@ pub struct ExplicitParamDiff {
     /// `"op"` | `"step_default"` | `"setup_default"` | `"auto"`
     pub source_origin: String,
     pub reason: String,
+    /// `true` ONLY when removing this inline op key is verified (closed-loop post-strip)
+    /// to preserve exact op fields, Z-levels, engagement regime, and cutting values (`<= 0.5%` drift).
+    #[serde(default)]
+    pub cleanable: bool,
 }
 
 /// Single resolved cutting parameter in an operation's effective recipe.
@@ -604,6 +608,7 @@ pub fn apply_milling_auto_params(
 
                 if wants_auto_secondary
                     && !op.fields.contains_key("step_over")
+                    && !(kind == "surface_finish" && op.fields.contains_key("scallop"))
                     && matches!(
                         kind.as_str(),
                         "face_mill" | "pocket" | "rest_pocket" | "level_rough" | "surface_finish"
@@ -3540,6 +3545,7 @@ const MILLING_STRIP_KEYS: &[&str] = &[
     "feed",
     "step_down",
     "step_over",
+    "strategy",
     "peck",
     "entry",
     "lead_in",
@@ -3554,6 +3560,7 @@ const MILLING_AUDIT_KEYS: &[&str] = &[
     "feed",
     "step_down",
     "step_over",
+    "strategy",
     "peck",
     "entry",
     "lead_in",
@@ -3716,6 +3723,8 @@ pub fn audit_program_defaults_with_context(
         });
 
     let mut op_audits: Vec<OpDefaultsAudit> = Vec::new();
+    // Parallel positional metadata for closed-loop post-strip shadow verification.
+    let mut op_audit_locs: Vec<AuditOpLocation> = Vec::new();
     // Track per-(setup_index, step_index, op_kind) op-level explicit keys for boilerplate detection.
     struct StepGroupEntry {
         setup_title: String,
@@ -3728,6 +3737,7 @@ pub fn audit_program_defaults_with_context(
 
     for (s_idx, setup) in prog_before_auto.setups.iter().enumerate() {
         let baseline_setup = baseline_prog.setups.get(s_idx);
+        let resolved_setup = resolved_prog.setups.get(s_idx);
         let setup_max_rpm = q_val(setup.safety.get("max_spindle"), &[Dimension::SpindleSpeed])
             .unwrap_or(machine_max_rpm)
             .min(machine_max_rpm);
@@ -3767,6 +3777,10 @@ pub fn audit_program_defaults_with_context(
                 }
 
                 let baseline_op = baseline_step.and_then(|bst| bst.ops.get(op_pos));
+                let resolved_op = resolved_setup
+                    .and_then(|rs| rs.steps.get(st_idx))
+                    .and_then(|rst| rst.ops.get(op_pos))
+                    .unwrap_or(op);
                 let sd_coupled_op = sd_coupled_result
                     .as_ref()
                     .and_then(|(p, _)| p.setups.get(s_idx))
@@ -3782,18 +3796,32 @@ pub fn audit_program_defaults_with_context(
                     .get(&(setup.index, step.index, op.op_index))
                     .copied();
 
-                let origin_map = ast_origins.get(&(
+                let ast_meta = ast_origins.get(&(
                     setup.index,
                     step.index,
                     op.span.line,
                     op.kind.clone(),
                 ));
                 let resolve_origin = |key: &str| -> String {
-                    origin_map
-                        .and_then(|m| m.get(key))
+                    ast_meta
+                        .and_then(|m| m.origins.get(key))
                         .copied()
                         .unwrap_or("op")
                         .to_string()
+                };
+                let key_ast_cleanable_ok = |key: &str, origin: &str| -> bool {
+                    if origin != "op" {
+                        return false;
+                    }
+                    if let Some(meta) = ast_meta {
+                        if meta.in_macro
+                            || meta.shadowed_defaults.contains(key)
+                            || meta.symbolic_keys.contains(key)
+                        {
+                            return false;
+                        }
+                    }
+                    true
                 };
 
                 // 3a. Omitted params auto-applied by ClearNC on the real program.
@@ -3876,23 +3904,30 @@ pub fn audit_program_defaults_with_context(
                                 continue;
                             };
                             let source_origin = resolve_origin(key);
+                            let ast_cleanable_ok = key_ast_cleanable_ok(key, &source_origin);
                             let base_val = baseline_op.and_then(|b| b.fields.get(key));
                             let base_field = baseline_bop
                                 .and_then(|b| b.fields.iter().find(|f| f.field == key));
 
                             let diff_opt = match key {
                                 "speed" => base_val.and_then(|bv| {
-                                    let auto_rpm = bv.as_qty().map(|q| q.value)?;
-                                    let user_rpm = match user_val.as_qty()? {
-                                        q if q.dimension == Dimension::SpindleSpeed => q.value,
-                                        q if q.dimension == Dimension::SurfaceSpeed => {
-                                            ((1000.0 * q.value) / (PI * eff_dia)).min(setup_max_rpm)
+                                    let bq = bv.as_qty()?;
+                                    let uq = user_val.as_qty()?;
+                                    let auto_rpm = bq.value;
+                                    let user_rpm = match uq.dimension {
+                                        Dimension::SpindleSpeed => uq.value,
+                                        Dimension::SurfaceSpeed => {
+                                            ((1000.0 * uq.value) / (PI * eff_dia)).min(setup_max_rpm)
                                         }
                                         _ => return None,
                                     };
                                     let auto_vc = (PI * eff_dia * auto_rpm) / 1000.0;
                                     let (delta_pct, verdict) =
                                         numeric_diff_verdict(user_rpm, auto_rpm, false);
+                                    let cleanable = ast_cleanable_ok
+                                        && verdict == "same"
+                                        && uq.dimension == bq.dimension
+                                        && strict_numeric_equiv(user_rpm, auto_rpm);
                                     Some(ExplicitParamDiff {
                                         key: key.into(),
                                         user_value: format_eval_val(user_val),
@@ -3905,17 +3940,18 @@ pub fn audit_program_defaults_with_context(
                                         reason: format!(
                                             "{mat_label} · {tool_tag} · balanced Vc={auto_vc:.0} m/min"
                                         ),
+                                        cleanable,
                                     })
                                 }),
                                 "feed" => base_val.and_then(|bv| {
-                                    let auto_vf = bv.as_qty().map(|q| q.value)?;
-                                    let user_vf = match user_val.as_qty()? {
-                                        q if q.dimension == Dimension::FeedPerMin => q.value,
-                                        q if q.dimension == Dimension::FeedPerRev => {
-                                            q.value * user_or_base_rpm
-                                        }
-                                        q if q.dimension == Dimension::FeedPerTooth => {
-                                            q.value * user_or_base_rpm * flutes
+                                    let bq = bv.as_qty()?;
+                                    let uq = user_val.as_qty()?;
+                                    let auto_vf = bq.value;
+                                    let user_vf = match uq.dimension {
+                                        Dimension::FeedPerMin => uq.value,
+                                        Dimension::FeedPerRev => uq.value * user_or_base_rpm,
+                                        Dimension::FeedPerTooth => {
+                                            uq.value * user_or_base_rpm * flutes
                                         }
                                         _ => return None,
                                     };
@@ -3936,6 +3972,10 @@ pub fn audit_program_defaults_with_context(
                                     } else {
                                         format!("fz={:.3} mm/tooth", auto_vf / (base_rpm * flutes))
                                     };
+                                    let cleanable = ast_cleanable_ok
+                                        && verdict == "same"
+                                        && uq.dimension == bq.dimension
+                                        && strict_numeric_equiv(user_vf, auto_vf);
                                     Some(ExplicitParamDiff {
                                         key: key.into(),
                                         user_value: format_eval_val(user_val),
@@ -3946,6 +3986,7 @@ pub fn audit_program_defaults_with_context(
                                         verdict,
                                         source_origin,
                                         reason: format!("{mat_label} · {tool_tag} · {chip_note}"),
+                                        cleanable,
                                     })
                                 }),
                                 "step_down" => {
@@ -3956,10 +3997,20 @@ pub fn audit_program_defaults_with_context(
                                         .and_then(|b| b.fields.iter().find(|f| f.field == "step_down"))
                                         .or(base_field);
                                     coupled_val.and_then(|bv| {
-                                        let auto_ap = bv.as_qty()?.value;
-                                        let user_ap = user_val.as_qty()?.value;
+                                        let bq = bv.as_qty()?;
+                                        let uq = user_val.as_qty()?;
+                                        let auto_ap = bq.value;
+                                        let user_ap = uq.value;
                                         let (delta_pct, verdict) =
                                             numeric_diff_verdict(user_ap, auto_ap, false);
+                                        let z_levels_match =
+                                            compute_milling_z_levels(resolved_op, user_ap)
+                                                == compute_milling_z_levels(resolved_op, auto_ap);
+                                        let cleanable = ast_cleanable_ok
+                                            && verdict == "same"
+                                            && uq.dimension == bq.dimension
+                                            && strict_numeric_equiv(user_ap, auto_ap)
+                                            && z_levels_match;
                                         Some(ExplicitParamDiff {
                                             key: key.into(),
                                             user_value: format_eval_val(user_val),
@@ -3973,26 +4024,29 @@ pub fn audit_program_defaults_with_context(
                                                 "{mat_label} · {tool_tag}{baseline_ae_tag} · {:.2}xD",
                                                 auto_ap / tdia.max(0.5)
                                             ),
+                                            cleanable,
                                         })
                                     })
                                 }
                                 "step_over" => base_val.and_then(|bv| {
-                                    let auto_pct = match bv.as_qty()? {
-                                        q if q.dimension == Dimension::Percent => q.value,
-                                        q if q.dimension == Dimension::Length => {
-                                            (q.value / tdia.max(0.5)) * 100.0
-                                        }
+                                    let bq = bv.as_qty()?;
+                                    let uq = user_val.as_qty()?;
+                                    let auto_pct = match bq.dimension {
+                                        Dimension::Percent => bq.value,
+                                        Dimension::Length => (bq.value / tdia.max(0.5)) * 100.0,
                                         _ => return None,
                                     };
-                                    let user_pct = match user_val.as_qty()? {
-                                        q if q.dimension == Dimension::Percent => q.value,
-                                        q if q.dimension == Dimension::Length => {
-                                            (q.value / tdia.max(0.5)) * 100.0
-                                        }
+                                    let user_pct = match uq.dimension {
+                                        Dimension::Percent => uq.value,
+                                        Dimension::Length => (uq.value / tdia.max(0.5)) * 100.0,
                                         _ => return None,
                                     };
                                     let (delta_pct, verdict) =
                                         numeric_diff_verdict(user_pct, auto_pct, false);
+                                    let cleanable = ast_cleanable_ok
+                                        && verdict == "same"
+                                        && uq.dimension == bq.dimension
+                                        && strict_numeric_equiv(user_pct, auto_pct);
                                     Some(ExplicitParamDiff {
                                         key: key.into(),
                                         user_value: format_eval_val(user_val),
@@ -4005,16 +4059,102 @@ pub fn audit_program_defaults_with_context(
                                         reason: format!(
                                             "{mat_label} · {tool_tag} · {auto_pct:.0}% D radial engagement"
                                         ),
+                                        cleanable,
                                     })
                                 }),
+                                "strategy" => {
+                                    let user_raw = user_val
+                                        .as_str()
+                                        .map(str::to_string)
+                                        .unwrap_or_else(|| format_eval_val(user_val));
+                                    let user_norm = user_raw.trim().to_ascii_lowercase();
+                                    let user_canon = match user_norm.as_str() {
+                                        "conventional" => "concentric",
+                                        other => other,
+                                    };
+                                    if op.kind == "pocket" {
+                                        let (base_cfg, is_open_base, is_narrow_base) = baseline_op
+                                            .map(|bop| {
+                                                resolve_pocket_adaptive_cfg(
+                                                    &baseline_prog,
+                                                    baseline_setup,
+                                                    bop,
+                                                    tool_map,
+                                                    env.work_hardening,
+                                                    setup_max_rpm,
+                                                )
+                                            })
+                                            .unwrap_or((None, false, false));
+                                        let auto_strategy = if let Some(ref cfg) = base_cfg {
+                                            if is_narrow_base && !is_open_base {
+                                                "trochoidal"
+                                            } else if cfg.effective_ae_mm <= tdia * 0.20 + 1e-6 {
+                                                "hem"
+                                            } else {
+                                                "adaptive"
+                                            }
+                                        } else {
+                                            "concentric"
+                                        };
+                                        let is_same =
+                                            user_canon == "auto" || user_canon == auto_strategy;
+                                        let auto_value = if user_canon == "auto" {
+                                            "auto".to_string()
+                                        } else {
+                                            auto_strategy.to_string()
+                                        };
+                                        let reason = match auto_strategy {
+                                            "hem" => format!(
+                                                "{mat_label} · {tool_tag} · Auto HEM low-engagement clearing"
+                                            ),
+                                            "trochoidal" => format!(
+                                                "{mat_label} · {tool_tag} · Auto narrow-slot trochoidal peeling"
+                                            ),
+                                            "adaptive" => format!(
+                                                "{mat_label} · {tool_tag} · Auto open-pocket adaptive clearing"
+                                            ),
+                                            _ => format!(
+                                                "{mat_label} · {tool_tag} · Auto concentric pocket clearing"
+                                            ),
+                                        };
+                                        let cleanable = ast_cleanable_ok && is_same;
+                                        Some(ExplicitParamDiff {
+                                            key: key.into(),
+                                            user_value: user_raw,
+                                            auto_value,
+                                            delta_pct: None,
+                                            verdict: if is_same { "same" } else { "custom" }.into(),
+                                            source_origin,
+                                            reason,
+                                            cleanable,
+                                        })
+                                    } else {
+                                        let is_same = user_canon == "auto";
+                                        Some(ExplicitParamDiff {
+                                            key: key.into(),
+                                            user_value: user_raw,
+                                            auto_value: "auto".into(),
+                                            delta_pct: None,
+                                            verdict: if is_same { "same" } else { "custom" }.into(),
+                                            source_origin,
+                                            reason: "ClearNC default operation strategy (auto)".into(),
+                                            cleanable: ast_cleanable_ok && is_same,
+                                        })
+                                    }
+                                }
                                 "peck" => {
                                     if let Some(bv) = base_val {
-                                        let auto_p = bv.as_qty().map(|q| q.value);
-                                        let user_p = user_val.as_qty().map(|q| q.value);
-                                        match (user_p, auto_p) {
-                                            (Some(u), Some(a)) => {
+                                        let bq = bv.as_qty();
+                                        let uq = user_val.as_qty();
+                                        match (uq, bq) {
+                                            (Some(uq), Some(bq)) => {
+                                                let (u, a) = (uq.value, bq.value);
                                                 let (delta_pct, verdict) =
                                                     numeric_diff_verdict(u, a, false);
+                                                let cleanable = ast_cleanable_ok
+                                                    && verdict == "same"
+                                                    && uq.dimension == bq.dimension
+                                                    && strict_numeric_equiv(u, a);
                                                 Some(ExplicitParamDiff {
                                                     key: key.into(),
                                                     user_value: format_eval_val(user_val),
@@ -4028,6 +4168,7 @@ pub fn audit_program_defaults_with_context(
                                                         "{mat_label} · {tool_tag} · {:.2}xD chip-break peck",
                                                         a / tdia.max(0.5)
                                                     ),
+                                                    cleanable,
                                                 })
                                             }
                                             _ => None,
@@ -4046,6 +4187,7 @@ pub fn audit_program_defaults_with_context(
                                             reason: format!(
                                                 "{mat_label} · {tool_tag} · shallow hole (<= 1.5xD, single-pass default)"
                                             ),
+                                            cleanable: false,
                                         })
                                     } else {
                                         None
@@ -4053,6 +4195,8 @@ pub fn audit_program_defaults_with_context(
                                 }
                                 "entry" => base_val.map(|bv| {
                                     let is_same = compare_strategy_call(user_val, bv);
+                                    let is_strict_same =
+                                        is_same && compare_strategy_call_strict(user_val, bv);
                                     ExplicitParamDiff {
                                         key: key.into(),
                                         user_value: format_eval_val(user_val),
@@ -4065,10 +4209,13 @@ pub fn audit_program_defaults_with_context(
                                         reason: format!(
                                             "{mat_label} · {tool_tag} · clearance-sized entry ramp"
                                         ),
+                                        cleanable: ast_cleanable_ok && is_strict_same,
                                     }
                                 }),
                                 "lead_in" => base_val.map(|bv| {
                                     let is_same = compare_strategy_call(user_val, bv);
+                                    let is_strict_same =
+                                        is_same && compare_strategy_call_strict(user_val, bv);
                                     ExplicitParamDiff {
                                         key: key.into(),
                                         user_value: format_eval_val(user_val),
@@ -4081,6 +4228,7 @@ pub fn audit_program_defaults_with_context(
                                         reason: format!(
                                             "{tool_tag} · tangent arc lead-in sized to contour clearance"
                                         ),
+                                        cleanable: ast_cleanable_ok && is_strict_same,
                                     }
                                 }),
                                 "leave_wall" | "leave_floor" => {
@@ -4093,6 +4241,7 @@ pub fn audit_program_defaults_with_context(
                                         None
                                     };
                                     let auto_mm = inherited.unwrap_or(0.0);
+                                    let has_leave_stock = op.fields.contains_key("leave_stock");
                                     user_mm.map(|u| {
                                         let (delta_pct, verdict) = if auto_mm.abs() < 1e-9 {
                                             if u.abs() < 1e-9 {
@@ -4118,6 +4267,11 @@ pub fn audit_program_defaults_with_context(
                                                 if key == "leave_wall" { "wall" } else { "floor" }
                                             )
                                         };
+                                        let cleanable = ast_cleanable_ok
+                                            && verdict == "same"
+                                            && !has_leave_stock
+                                            && strict_numeric_equiv(u, auto_mm)
+                                            && (op.kind != "rest_pocket" || inherited.is_some());
                                         ExplicitParamDiff {
                                             key: key.into(),
                                             user_value: format_eval_val(user_val),
@@ -4126,6 +4280,7 @@ pub fn audit_program_defaults_with_context(
                                             verdict,
                                             source_origin,
                                             reason,
+                                            cleanable,
                                         }
                                     })
                                 }
@@ -4154,6 +4309,8 @@ pub fn audit_program_defaults_with_context(
                                         verdict: if is_same { "same" } else { "custom" }.into(),
                                         source_origin,
                                         reason,
+                                        // Shop-floor G41/G42 cutter compensation is NEVER auto-stripped!
+                                        cleanable: false,
                                     })
                                 }
                                 "cut_direction" => {
@@ -4179,6 +4336,7 @@ pub fn audit_program_defaults_with_context(
                                         verdict: if is_same { "same" } else { "custom" }.into(),
                                         source_origin,
                                         reason,
+                                        cleanable: ast_cleanable_ok && is_same,
                                     })
                                 }
                                 "coolant" => base_val.map(|bv| {
@@ -4199,6 +4357,7 @@ pub fn audit_program_defaults_with_context(
                                         verdict: if is_same { "same" } else { "custom" }.into(),
                                         source_origin,
                                         reason: format!("default coolant for {mat_label}"),
+                                        cleanable: ast_cleanable_ok && is_same,
                                     }
                                 }),
                                 "passes" => base_val.and_then(|bv| {
@@ -4207,6 +4366,8 @@ pub fn audit_program_defaults_with_context(
                                     // More thread-mill passes = lighter per pass = conservative
                                     let (delta_pct, verdict) =
                                         numeric_diff_verdict(user_n, auto_n, true);
+                                    let exact_int = (user_n - auto_n).abs() <= 1e-9
+                                        && user_n.round() == auto_n.round();
                                     Some(ExplicitParamDiff {
                                         key: key.into(),
                                         user_value: format_eval_val(user_val),
@@ -4219,22 +4380,24 @@ pub fn audit_program_defaults_with_context(
                                         reason: format!(
                                             "{mat_label} · {tool_tag} · radial thread-mill pass count"
                                         ),
+                                        cleanable: ast_cleanable_ok && exact_int,
                                     })
                                 }),
                                 "spring_pass" => base_val.and_then(|bv| {
                                     let auto_b = bv.as_bool()?;
                                     let user_b = user_val.as_bool()?;
+                                    let is_same = user_b == auto_b;
                                     Some(ExplicitParamDiff {
                                         key: key.into(),
                                         user_value: user_b.to_string(),
                                         auto_value: auto_b.to_string(),
                                         delta_pct: None,
-                                        verdict: if user_b == auto_b { "same" } else { "custom" }
-                                            .into(),
+                                        verdict: if is_same { "same" } else { "custom" }.into(),
                                         source_origin,
                                         reason: format!(
                                             "{mat_label} · deflection relief spring pass"
                                         ),
+                                        cleanable: ast_cleanable_ok && is_same,
                                     })
                                 }),
                                 _ => None,
@@ -4292,6 +4455,7 @@ pub fn audit_program_defaults_with_context(
                                 continue;
                             };
                             let source_origin = resolve_origin(key);
+                            let ast_cleanable_ok = key_ast_cleanable_ok(key, &source_origin);
                             let base_lookup_key = match key {
                                 "depth_of_cut" => "doc",
                                 "leave_x" => "leave_dia",
@@ -4325,6 +4489,10 @@ pub fn audit_program_defaults_with_context(
                                     let base_reason = base_field
                                         .map(|f| f.reason.as_str())
                                         .unwrap_or("balanced cutting speed");
+                                    let cleanable = ast_cleanable_ok
+                                        && verdict == "same"
+                                        && uq.dimension == bq.dimension
+                                        && strict_numeric_equiv(u_num, a_num);
                                     Some(ExplicitParamDiff {
                                         key: key.into(),
                                         user_value: format_eval_val(user_val),
@@ -4335,6 +4503,7 @@ pub fn audit_program_defaults_with_context(
                                         verdict,
                                         source_origin,
                                         reason: format!("{mat_label} · {tool_tag} · {base_reason}"),
+                                        cleanable,
                                     })
                                 }),
                                 "feed" => base_val.and_then(|bv| {
@@ -4355,6 +4524,10 @@ pub fn audit_program_defaults_with_context(
                                     let base_reason = base_field
                                         .map(|f| f.reason.as_str())
                                         .unwrap_or("balanced turning feed");
+                                    let cleanable = ast_cleanable_ok
+                                        && verdict == "same"
+                                        && uq.dimension == bq.dimension
+                                        && strict_numeric_equiv(u_num, a_num);
                                     Some(ExplicitParamDiff {
                                         key: key.into(),
                                         user_value: format_eval_val(user_val),
@@ -4365,17 +4538,31 @@ pub fn audit_program_defaults_with_context(
                                         verdict,
                                         source_origin,
                                         reason: format!("{mat_label} · {tool_tag} · {base_reason}"),
+                                        cleanable,
                                     })
                                 }),
                                 "doc" | "depth_of_cut" | "peck" | "first_pass" | "min_pass"
                                 | "sync_rpm" => base_val.and_then(|bv| {
-                                    let auto_v = bv.as_qty()?.value;
-                                    let user_v = user_val.as_qty()?.value;
+                                    let bq = bv.as_qty()?;
+                                    let uq = user_val.as_qty()?;
+                                    let auto_v = bq.value;
+                                    let user_v = uq.value;
                                     let (delta_pct, verdict) =
                                         numeric_diff_verdict(user_v, auto_v, false);
                                     let base_reason = base_field
                                         .map(|f| f.reason.as_str())
                                         .unwrap_or("physics-coupled turning parameter");
+                                    let face_passes_ok = if matches!(key, "doc" | "depth_of_cut") {
+                                        compute_turning_face_passes(resolved_op, user_v)
+                                            == compute_turning_face_passes(resolved_op, auto_v)
+                                    } else {
+                                        true
+                                    };
+                                    let cleanable = ast_cleanable_ok
+                                        && verdict == "same"
+                                        && uq.dimension == bq.dimension
+                                        && strict_numeric_equiv(user_v, auto_v)
+                                        && face_passes_ok;
                                     Some(ExplicitParamDiff {
                                         key: key.into(),
                                         user_value: format_eval_val(user_val),
@@ -4386,19 +4573,32 @@ pub fn audit_program_defaults_with_context(
                                         verdict,
                                         source_origin,
                                         reason: format!("{mat_label} · {tool_tag} · {base_reason}"),
+                                        cleanable,
                                     })
                                 }),
                                 "leave_dia" | "leave_x" | "leave_z" | "finish_allowance"
                                 | "spring_passes" | "run_in" | "slow_feed_below" => {
                                     base_val.and_then(|bv| {
-                                        let auto_v = bv.as_qty()?.value;
-                                        let user_v = user_val.as_qty()?.value;
+                                        let bq = bv.as_qty()?;
+                                        let uq = user_val.as_qty()?;
+                                        let auto_v = bq.value;
+                                        let user_v = uq.value;
                                         // Higher stock allowance / spring passes / run_in / slow_feed_below = conservative
                                         let (delta_pct, verdict) =
                                             numeric_diff_verdict(user_v, auto_v, true);
                                         let base_reason = base_field
                                             .map(|f| f.reason.as_str())
                                             .unwrap_or("standard turning allowance/safety schedule");
+                                        let value_ok = if key == "spring_passes" {
+                                            (user_v - auto_v).abs() <= 1e-9
+                                                && user_v.round() == auto_v.round()
+                                        } else {
+                                            strict_numeric_equiv(user_v, auto_v)
+                                        };
+                                        let cleanable = ast_cleanable_ok
+                                            && verdict == "same"
+                                            && uq.dimension == bq.dimension
+                                            && value_ok;
                                         Some(ExplicitParamDiff {
                                             key: key.into(),
                                             user_value: format_eval_val(user_val),
@@ -4411,6 +4611,7 @@ pub fn audit_program_defaults_with_context(
                                             reason: format!(
                                                 "{mat_label} · {tool_tag} · {base_reason}"
                                             ),
+                                            cleanable,
                                         })
                                     })
                                 }
@@ -4430,6 +4631,7 @@ pub fn audit_program_defaults_with_context(
                                         source_origin,
                                         reason: "modified flank infeed reduces radial tool pressure"
                                             .into(),
+                                        cleanable: ast_cleanable_ok && is_same,
                                     }
                                 }),
                                 "coolant" => base_val.map(|bv| {
@@ -4450,6 +4652,7 @@ pub fn audit_program_defaults_with_context(
                                         verdict: if is_same { "same" } else { "custom" }.into(),
                                         source_origin,
                                         reason: format!("default turning coolant for {mat_label}"),
+                                        cleanable: ast_cleanable_ok && is_same,
                                     }
                                 }),
                                 _ => None,
@@ -4470,12 +4673,11 @@ pub fn audit_program_defaults_with_context(
                     }
                 }
 
-                // 3c. Tally summary counters
+                // 3c. Tally summary counters (`redundant_count` is tallied after closed-loop lockdown)
                 audit.total_ops += 1;
                 audit.auto_applied_count += auto_applied.len();
                 for d in &explicit_diffs {
                     match d.verdict.as_str() {
-                        "same" if d.source_origin == "op" => audit.redundant_count += 1,
                         "conservative" => audit.conservative_count += 1,
                         "aggressive" => audit.aggressive_count += 1,
                         "custom" => audit.custom_count += 1,
@@ -4502,11 +4704,6 @@ pub fn audit_program_defaults_with_context(
                     }
                 }
 
-                let resolved_setup = resolved_prog.setups.get(s_idx);
-                let resolved_op = resolved_setup
-                    .and_then(|rs| rs.steps.get(st_idx))
-                    .and_then(|rst| rst.ops.get(op_pos))
-                    .unwrap_or(op);
                 let is_finishing = classify_is_finishing(&op.kind, resolved_op, is_mill);
                 let resolved_recipe = Some(build_resolved_op_recipe(
                     &resolved_prog,
@@ -4521,6 +4718,14 @@ pub fn audit_program_defaults_with_context(
                     &resolve_origin,
                 ));
 
+                op_audit_locs.push(AuditOpLocation {
+                    s_idx,
+                    st_idx,
+                    op_pos,
+                    is_mill,
+                    setup_max_rpm,
+                    setup_cut_dir: setup_cut_dir.clone(),
+                });
                 op_audits.push(OpDefaultsAudit {
                     setup_index: setup.index,
                     setup_title: setup.title.clone(),
@@ -4538,6 +4743,24 @@ pub fn audit_program_defaults_with_context(
             }
         }
     }
+
+    // 3e. Closed-loop zero-drift shadow verification & shared `source_line` intersection.
+    // Guarantees that stripping all `cleanable == true` keys and re-running `apply_auto_params`
+    // yields identical resolved fields, Z-levels, engagement/RCT regimes, and `<= 0.5%` drift.
+    verify_and_lockdown_cleanable(
+        prog_before_auto,
+        &resolved_prog,
+        machine,
+        env.work_hardening,
+        &op_audit_locs,
+        &mut op_audits,
+    );
+
+    audit.redundant_count = op_audits
+        .iter()
+        .flat_map(|o| o.explicit_diffs.iter())
+        .filter(|d| d.cleanable)
+        .count();
 
     // 4. Synthesize step-level boilerplate suggestions (>= 3 distinct source lines repeating identical key: value)
     let mut step_suggestions: Vec<StepDefaultsSuggestion> = Vec::new();
@@ -4703,90 +4926,18 @@ fn build_resolved_op_recipe(
     if is_mill {
         let kind = resolved_op.kind.as_str();
         let tdia = tool.map(|t| resolve_tool_dia(t, resolved_op)).unwrap_or(10.0);
-        let eff_dia = if matches!(kind, "chamfer" | "edge_break") {
-            (tdia * 0.75).max(1.5)
-        } else {
-            tdia
-        };
-        let flutes = tool
-            .and_then(|t| t.get("flutes"))
-            .and_then(EvalVal::as_qty)
-            .map(|q| q.value)
-            .unwrap_or_else(|| turning_geom::default_milling_flutes(kind))
-            .max(1.0);
-
-        let actual_rpm = resolved_op
-            .fields
-            .get("speed")
-            .and_then(EvalVal::as_qty)
-            .map(|q| match q.dimension {
-                Dimension::SpindleSpeed => q.value.max(1.0),
-                Dimension::SurfaceSpeed => {
-                    ((1000.0 * q.value.max(0.1)) / (PI * eff_dia)).min(setup_max_rpm)
-                }
-                _ => 1000.0,
-            })
-            .unwrap_or(1000.0);
-
-        let nominal_feed = resolved_op
-            .fields
-            .get("feed")
-            .and_then(EvalVal::as_qty)
-            .map(|q| match q.dimension {
-                Dimension::FeedPerMin => q.value,
-                Dimension::FeedPerRev => q.value * actual_rpm,
-                Dimension::FeedPerTooth => q.value * actual_rpm * flutes,
-                _ => q.value,
-            })
-            .unwrap_or(0.0);
 
         let adaptive_cfg = if kind == "pocket" {
             tool.and_then(|tool_map| {
-                let bname = resolved_op.fields.get("boundary").and_then(EvalVal::as_str);
-                let is_open = resolved_setup.is_some_and(|st| {
-                    bname
-                        .and_then(|bn| resolved_prog.contours.get(bn))
-                        .is_some_and(|cont| {
-                            let leave_w =
-                                q_val(resolved_op.fields.get("leave_wall"), &[Dimension::Length])
-                                    .unwrap_or(0.0);
-                            crate::adaptive_mill::resolve_setup_stock_box_2d(
-                                resolved_prog,
-                                st,
-                                None,
-                            )
-                            .is_some_and(|stock_box| {
-                                crate::adaptive_mill::resolve_open_pocket_edges(
-                                    resolved_op,
-                                    cont,
-                                    &resolved_op.transform,
-                                    stock_box,
-                                    tdia,
-                                    leave_w,
-                                )
-                                .any()
-                            })
-                        })
-                });
-                let is_narrow_slot = work_hardening
-                    && is_narrow_trochoidal_slot_eligible(
-                        resolved_op,
-                        &resolved_prog.contours,
-                        tdia,
-                    );
-                let plunge_feed = (nominal_feed * 3.5).round() / 10.0;
-                crate::adaptive_mill::resolve_adaptive_config(
+                resolve_pocket_adaptive_cfg(
                     resolved_prog,
+                    resolved_setup,
                     resolved_op,
                     tool_map,
-                    tdia,
-                    nominal_feed.max(1.0),
-                    plunge_feed.max(1.0),
-                    Some(actual_rpm),
                     work_hardening,
-                    is_open,
-                    is_narrow_slot,
+                    setup_max_rpm,
                 )
+                .0
             })
         } else {
             None
@@ -4860,29 +5011,7 @@ fn build_resolved_op_recipe(
         if let Some(sd) = q_val(resolved_op.fields.get("step_down"), &[Dimension::Length])
             .filter(|&v| v > 1e-4)
         {
-            let span = if kind == "face_mill" {
-                match (
-                    q_val(resolved_op.fields.get("from_z"), &[Dimension::Length]),
-                    q_val(resolved_op.fields.get("to_z"), &[Dimension::Length]),
-                ) {
-                    (Some(fz), Some(tz)) => Some((fz - tz).abs()),
-                    _ => None,
-                }
-            } else {
-                let lf = q_val(resolved_op.fields.get("leave_floor"), &[Dimension::Length])
-                    .unwrap_or(0.0);
-                let zt =
-                    q_val(resolved_op.fields.get("z_top"), &[Dimension::Length]).unwrap_or(0.0);
-                if let Some(zb) = q_val(resolved_op.fields.get("z_bottom"), &[Dimension::Length]) {
-                    Some((zt - (zb + lf)).abs())
-                } else {
-                    q_val(resolved_op.fields.get("depth"), &[Dimension::Length])
-                        .map(|d| (d.abs() - lf).max(0.0))
-                }
-            };
-            if let Some(s) = span.filter(|&v| v > 1e-4) {
-                z_levels = Some(((s / sd) - 1e-6).ceil().max(1.0) as u32);
-            }
+            z_levels = compute_milling_z_levels(resolved_op, sd);
         }
 
         // Ordered effective cutting parameters
@@ -4983,6 +5112,17 @@ fn build_resolved_op_recipe(
             params.push(ResolvedRecipeParam {
                 key: "entry".into(),
                 label: "Entry".into(),
+                value: format_eval_val(v),
+                effective_value: None,
+                origin,
+                inline_removable,
+            });
+        }
+        if let Some(v) = user_op.fields.get("strategy") {
+            let (origin, inline_removable) = origin_for("strategy");
+            params.push(ResolvedRecipeParam {
+                key: "strategy".into(),
+                label: "Strategy".into(),
                 value: format_eval_val(v),
                 effective_value: None,
                 origin,
@@ -5172,14 +5312,719 @@ fn strip_baseline_cutting_params(prog: &mut ExpandedProgram) {
     }
 }
 
+#[derive(Debug, Clone)]
+struct AuditOpLocation {
+    s_idx: usize,
+    st_idx: usize,
+    op_pos: usize,
+    is_mill: bool,
+    setup_max_rpm: f64,
+    setup_cut_dir: Option<String>,
+}
+
+#[derive(Debug, Default)]
+struct OpVerifyFailure {
+    /// Keys newly injected into `verify_op` that were NOT in `resolved_op`
+    /// (typically a `wants_auto_secondary` `false -> true` flip).
+    extra_keys: Vec<String>,
+    /// Keys missing in `verify_op`, or whose value/dimension/Z-levels drifted > 0.5%.
+    mismatched_keys: Vec<String>,
+    /// Pocket adaptive/HEM/RCT regime or effective radial engagement drifted.
+    regime_drift: bool,
+}
+
+impl OpVerifyFailure {
+    fn is_empty(&self) -> bool {
+        self.extra_keys.is_empty() && self.mismatched_keys.is_empty() && !self.regime_drift
+    }
+}
+
+/// Strict relative tolerance (`<= 0.5%`) for zero-drift `cleanable` eligibility and shadow verification.
+fn strict_numeric_equiv(a: f64, b: f64) -> bool {
+    if b.abs() < 1e-9 {
+        return a.abs() < 1e-9;
+    }
+    ((a - b).abs() / b.abs()) <= 0.005 + 1e-12
+}
+
+/// Compute exact discrete Z-level count `ceil(span / step_down)` for a milling operation.
+fn compute_milling_z_levels(op: &ExpandedOp, step_down_mm: f64) -> Option<u32> {
+    if step_down_mm <= 1e-4 {
+        return None;
+    }
+    let span = if op.kind == "face_mill" {
+        match (
+            q_val(op.fields.get("from_z"), &[Dimension::Length]),
+            q_val(op.fields.get("to_z"), &[Dimension::Length]),
+        ) {
+            (Some(fz), Some(tz)) => Some((fz - tz).abs()),
+            _ => None,
+        }
+    } else {
+        let lf = q_val(op.fields.get("leave_floor"), &[Dimension::Length]).unwrap_or(0.0);
+        let zt = q_val(op.fields.get("z_top"), &[Dimension::Length]).unwrap_or(0.0);
+        if let Some(zb) = q_val(op.fields.get("z_bottom"), &[Dimension::Length]) {
+            Some((zt - (zb + lf)).abs())
+        } else {
+            q_val(op.fields.get("depth"), &[Dimension::Length]).map(|d| (d.abs() - lf).max(0.0))
+        }
+    };
+    span.filter(|&v| v > 1e-4)
+        .map(|s| ((s / step_down_mm) - 1e-6).ceil().max(1.0) as u32)
+}
+
+/// Compute exact discrete facing pass count `ceil(|from_z - to_z| / doc)` for turning face ops.
+fn compute_turning_face_passes(op: &ExpandedOp, doc_mm: f64) -> Option<u32> {
+    if doc_mm <= 1e-4 || !matches!(op.kind.as_str(), "face" | "back_face") {
+        return None;
+    }
+    let fz = q_val(op.fields.get("from_z"), &[Dimension::Length])?;
+    let tz = q_val(op.fields.get("to_z"), &[Dimension::Length])?;
+    let span = (fz - tz).abs();
+    if span > 1e-4 {
+        Some(((span / doc_mm) - 1e-6).ceil().max(1.0) as u32)
+    } else {
+        None
+    }
+}
+
+/// Resolve pocket `AdaptivePocketConfig` plus `(is_open, is_narrow_slot)` flags using the exact
+/// same geometry & physics inputs as `adaptive_mill` and `build_resolved_op_recipe`.
+fn resolve_pocket_adaptive_cfg(
+    prog: &ExpandedProgram,
+    setup: Option<&crate::expander::ExpandedSetup>,
+    op: &ExpandedOp,
+    tool_map: &HashMap<String, EvalVal>,
+    work_hardening: bool,
+    setup_max_rpm: f64,
+) -> (Option<crate::adaptive_mill::AdaptivePocketConfig>, bool, bool) {
+    if op.kind != "pocket" {
+        return (None, false, false);
+    }
+    let tdia = resolve_tool_dia(tool_map, op);
+    let flutes = tool_map
+        .get("flutes")
+        .and_then(EvalVal::as_qty)
+        .map(|q| q.value)
+        .unwrap_or_else(|| turning_geom::default_milling_flutes(&op.kind))
+        .max(1.0);
+    let actual_rpm = op
+        .fields
+        .get("speed")
+        .and_then(EvalVal::as_qty)
+        .map(|q| match q.dimension {
+            Dimension::SpindleSpeed => q.value.max(1.0),
+            Dimension::SurfaceSpeed => {
+                ((1000.0 * q.value.max(0.1)) / (PI * tdia.max(0.5))).min(setup_max_rpm)
+            }
+            _ => 1000.0,
+        })
+        .unwrap_or(1000.0);
+    let nominal_feed = op
+        .fields
+        .get("feed")
+        .and_then(EvalVal::as_qty)
+        .map(|q| match q.dimension {
+            Dimension::FeedPerMin => q.value,
+            Dimension::FeedPerRev => q.value * actual_rpm,
+            Dimension::FeedPerTooth => q.value * actual_rpm * flutes,
+            _ => q.value,
+        })
+        .unwrap_or(0.0);
+    let bname = op.fields.get("boundary").and_then(EvalVal::as_str);
+    let is_open = setup.is_some_and(|st| {
+        bname
+            .and_then(|bn| prog.contours.get(bn))
+            .is_some_and(|cont| {
+                let leave_w =
+                    q_val(op.fields.get("leave_wall"), &[Dimension::Length]).unwrap_or(0.0);
+                crate::adaptive_mill::resolve_setup_stock_box_2d(prog, st, None).is_some_and(
+                    |stock_box| {
+                        crate::adaptive_mill::resolve_open_pocket_edges(
+                            op,
+                            cont,
+                            &op.transform,
+                            stock_box,
+                            tdia,
+                            leave_w,
+                        )
+                        .any()
+                    },
+                )
+            })
+    });
+    let is_narrow_slot =
+        work_hardening && is_narrow_trochoidal_slot_eligible(op, &prog.contours, tdia);
+    let plunge_feed = (nominal_feed * 3.5).round() / 10.0;
+    let cfg = crate::adaptive_mill::resolve_adaptive_config(
+        prog,
+        op,
+        tool_map,
+        tdia,
+        nominal_feed.max(1.0),
+        plunge_feed.max(1.0),
+        Some(actual_rpm),
+        work_hardening,
+        is_open,
+        is_narrow_slot,
+    );
+    (cfg, is_open, is_narrow_slot)
+}
+
+/// Shared `source_line` INTERSECTION: when multiple expanded ops share `(source_line, op_kind)`
+/// (loops, `contours: [...]`, `boundary: [...]`, macros), a key is `cleanable = true` ONLY IF
+/// EVERY op sharing that `(source_line, op_kind)` has a diff for that key with `cleanable == true`.
+fn intersect_shared_source_line_cleanable(op_audits: &mut [OpDefaultsAudit]) {
+    let mut line_groups: HashMap<(usize, String), Vec<usize>> = HashMap::new();
+    for (idx, op) in op_audits.iter().enumerate() {
+        if op.source_line > 0 {
+            line_groups
+                .entry((op.source_line, op.op_kind.clone()))
+                .or_default()
+                .push(idx);
+        }
+    }
+    for indices in line_groups.into_values() {
+        if indices.len() <= 1 {
+            continue;
+        }
+        let mut all_candidate_keys: HashSet<String> = HashSet::new();
+        for &idx in &indices {
+            for d in &op_audits[idx].explicit_diffs {
+                if d.cleanable {
+                    all_candidate_keys.insert(d.key.clone());
+                }
+            }
+        }
+        for key in all_candidate_keys {
+            let cleanable_in_every_op = indices.iter().all(|&idx| {
+                op_audits[idx]
+                    .explicit_diffs
+                    .iter()
+                    .any(|d| d.key == key && d.cleanable)
+            });
+            if !cleanable_in_every_op {
+                for &idx in &indices {
+                    for d in &mut op_audits[idx].explicit_diffs {
+                        if d.key == key {
+                            d.cleanable = false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn canonical_field_key(key: &str, is_mill: bool) -> &str {
+    if !is_mill {
+        match key {
+            "depth_of_cut" => "doc",
+            "leave_x" => "leave_dia",
+            other => other,
+        }
+    } else {
+        key
+    }
+}
+
+fn eval_vals_strictly_equiv(key: &str, v_val: &EvalVal, r_val: &EvalVal) -> bool {
+    match (v_val, r_val) {
+        (EvalVal::Qty(vq), EvalVal::Qty(rq)) => {
+            if vq.dimension != rq.dimension {
+                return false;
+            }
+            if matches!(key, "passes" | "spring_passes") {
+                (vq.value - rq.value).abs() <= 1e-9 && vq.value.round() == rq.value.round()
+            } else {
+                strict_numeric_equiv(vq.value, rq.value)
+            }
+        }
+        (EvalVal::Call { .. }, EvalVal::Call { .. }) => {
+            compare_strategy_call_strict(v_val, r_val)
+        }
+        (EvalVal::Ident(vs) | EvalVal::Str(vs), EvalVal::Ident(rs) | EvalVal::Str(rs)) => {
+            if key == "coolant" {
+                normalize_coolant(vs) == normalize_coolant(rs)
+            } else if key == "comp_mode" {
+                normalize_comp_mode(vs) == normalize_comp_mode(rs)
+            } else {
+                vs.eq_ignore_ascii_case(rs)
+            }
+        }
+        (EvalVal::Bool(vb), EvalVal::Bool(rb)) => vb == rb,
+        _ => format_eval_val(v_val) == format_eval_val(r_val),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_op_equivalence(
+    verify_prog: &ExpandedProgram,
+    resolved_prog: &ExpandedProgram,
+    loc: &AuditOpLocation,
+    work_hardening: bool,
+) -> OpVerifyFailure {
+    let mut fail = OpVerifyFailure::default();
+    let Some(v_setup) = verify_prog.setups.get(loc.s_idx) else {
+        fail.regime_drift = true;
+        return fail;
+    };
+    let Some(r_setup) = resolved_prog.setups.get(loc.s_idx) else {
+        fail.regime_drift = true;
+        return fail;
+    };
+    let Some(v_op) = v_setup
+        .steps
+        .get(loc.st_idx)
+        .and_then(|st| st.ops.get(loc.op_pos))
+    else {
+        fail.regime_drift = true;
+        return fail;
+    };
+    let Some(r_op) = r_setup
+        .steps
+        .get(loc.st_idx)
+        .and_then(|st| st.ops.get(loc.op_pos))
+    else {
+        fail.regime_drift = true;
+        return fail;
+    };
+
+    // Build canonicalized field views (mapping turning aliases depth_of_cut -> doc, leave_x -> leave_dia,
+    // and ignoring internal `_`-prefixed metadata flags like `_auto_z_top`).
+    let mut v_canon: HashMap<&str, &EvalVal> = HashMap::with_capacity(v_op.fields.len());
+    for (k, v) in &v_op.fields {
+        if !k.starts_with('_') {
+            v_canon.insert(canonical_field_key(k, loc.is_mill), v);
+        }
+    }
+    let mut r_canon: HashMap<&str, &EvalVal> = HashMap::with_capacity(r_op.fields.len());
+    for (k, v) in &r_op.fields {
+        if !k.starts_with('_') {
+            r_canon.insert(canonical_field_key(k, loc.is_mill), v);
+        }
+    }
+
+    // 1. Check for newly injected keys in `verify_op` not present in `resolved_op`
+    //    (catches `wants_auto_secondary` false -> true cliff flips!).
+    //    Allow benign zero-valued `z_top: 0mm` / `z_face: 0mm` injected by live-Z tracking
+    //    when `cur_top_z == 0.0`, which equals the compiler's exact default 0mm.
+    for (&k, &v_val) in &v_canon {
+        if !r_canon.contains_key(k) {
+            let benign_zero_z = loc.is_mill
+                && matches!(k, "z_top" | "z_face")
+                && q_val(Some(v_val), &[Dimension::Length]).is_some_and(|v| v.abs() < 1e-9);
+            if !benign_zero_z {
+                fail.extra_keys.push(k.to_string());
+            }
+        }
+    }
+
+    // 2. Check every key present in `resolved_op` is either preserved in `verify_op` with matching
+    //    value/dimension, OR is an explicitly allowed compiler-default omission.
+    let has_leave_stock =
+        v_op.fields.contains_key("leave_stock") || r_op.fields.contains_key("leave_stock");
+    for (&k, &r_val) in &r_canon {
+        match v_canon.get(k) {
+            Some(&v_val) => {
+                if !eval_vals_strictly_equiv(k, v_val, r_val) {
+                    fail.mismatched_keys.push(k.to_string());
+                }
+            }
+            None => {
+                // Only compiler-defaulted non-auto-injected keys may legally disappear when stripped:
+                let allowed_omission = if loc.is_mill {
+                    match k {
+                        "leave_wall" | "leave_floor" => {
+                            !has_leave_stock
+                                && r_op.kind != "rest_pocket"
+                                && q_val(Some(r_val), &[Dimension::Length])
+                                    .is_some_and(|v| v.abs() < 1e-9)
+                        }
+                        "cut_direction" => {
+                            let def_cd = loc.setup_cut_dir.as_deref().unwrap_or("climb");
+                            r_val
+                                .as_str()
+                                .is_some_and(|s| s.eq_ignore_ascii_case(def_cd))
+                        }
+                        "strategy" => {
+                            // Allowed only if pocket adaptive/HEM/RCT regime check below passes.
+                            r_op.kind == "pocket"
+                        }
+                        _ => false,
+                    }
+                } else {
+                    false
+                };
+                if !allowed_omission {
+                    fail.mismatched_keys.push(k.to_string());
+                }
+            }
+        }
+    }
+
+    // 3. Discrete Z-level / facing pass-count parity
+    if loc.is_mill {
+        if let (Some(v_sd), Some(r_sd)) = (
+            q_val(v_op.fields.get("step_down"), &[Dimension::Length]),
+            q_val(r_op.fields.get("step_down"), &[Dimension::Length]),
+        ) {
+            if compute_milling_z_levels(v_op, v_sd) != compute_milling_z_levels(r_op, r_sd) {
+                if !fail.mismatched_keys.iter().any(|x| x == "step_down") {
+                    fail.mismatched_keys.push("step_down".to_string());
+                }
+            }
+        }
+    } else if matches!(r_op.kind.as_str(), "face" | "back_face") {
+        if let (Some(v_doc), Some(r_doc)) = (
+            q_val(v_canon.get("doc").copied(), &[Dimension::Length]),
+            q_val(r_canon.get("doc").copied(), &[Dimension::Length]),
+        ) {
+            if compute_turning_face_passes(v_op, v_doc) != compute_turning_face_passes(r_op, r_doc)
+            {
+                if !fail.mismatched_keys.iter().any(|x| x == "doc") {
+                    fail.mismatched_keys.push("doc".to_string());
+                }
+            }
+        }
+    }
+
+    // 4. Pocket HEM / Adaptive / RCT engagement regime parity
+    if loc.is_mill && r_op.kind == "pocket" {
+        let tool_name = r_op
+            .fields
+            .get("tool")
+            .and_then(EvalVal::as_str)
+            .unwrap_or("");
+        if let Some(tool_map) = resolved_prog.tools.get(tool_name) {
+            let tdia = resolve_tool_dia(tool_map, r_op);
+            let v_eff_ae = crate::adaptive_mill::effective_pocket_ae_mm(
+                verify_prog,
+                Some(v_setup),
+                v_op,
+                tdia,
+            );
+            let r_eff_ae = crate::adaptive_mill::effective_pocket_ae_mm(
+                resolved_prog,
+                Some(r_setup),
+                r_op,
+                tdia,
+            );
+            let eff_ae_match = match (v_eff_ae, r_eff_ae) {
+                (None, None) => true,
+                (Some(va), Some(ra)) => {
+                    let hem_thresh = tdia * 0.20 + 1e-6;
+                    (va <= hem_thresh) == (ra <= hem_thresh) && strict_numeric_equiv(va, ra)
+                }
+                _ => false,
+            };
+            let (v_cfg, _, _) = resolve_pocket_adaptive_cfg(
+                verify_prog,
+                Some(v_setup),
+                v_op,
+                tool_map,
+                work_hardening,
+                loc.setup_max_rpm,
+            );
+            let (r_cfg, _, _) = resolve_pocket_adaptive_cfg(
+                resolved_prog,
+                Some(r_setup),
+                r_op,
+                tool_map,
+                work_hardening,
+                loc.setup_max_rpm,
+            );
+            let cfg_match = match (v_cfg, r_cfg) {
+                (None, None) => true,
+                (Some(vc), Some(rc)) => {
+                    let hem_thresh = tdia * 0.20 + 1e-6;
+                    (vc.effective_ae_mm <= hem_thresh) == (rc.effective_ae_mm <= hem_thresh)
+                        && strict_numeric_equiv(vc.effective_ae_mm, rc.effective_ae_mm)
+                        && vc.chip_thinning == rc.chip_thinning
+                        && strict_numeric_equiv(vc.rct_factor, rc.rct_factor)
+                        && strict_numeric_equiv(vc.linear_cut_feed, rc.linear_cut_feed)
+                        && (vc.strategy.is_explicit_low_ae() || work_hardening)
+                            == (rc.strategy.is_explicit_low_ae() || work_hardening)
+                }
+                _ => false,
+            };
+            if !eff_ae_match || !cfg_match {
+                fail.regime_drift = true;
+            }
+        }
+    }
+
+    fail
+}
+
+fn drop_cleanable_key(op_audit: &mut OpDefaultsAudit, canonical_or_raw_key: &str) -> bool {
+    let mut dropped = false;
+    for d in &mut op_audit.explicit_diffs {
+        let matches_key = d.key == canonical_or_raw_key
+            || (canonical_or_raw_key == "doc" && d.key == "depth_of_cut")
+            || (canonical_or_raw_key == "depth_of_cut" && d.key == "doc")
+            || (canonical_or_raw_key == "leave_dia" && d.key == "leave_x")
+            || (canonical_or_raw_key == "leave_x" && d.key == "leave_dia");
+        if matches_key && d.cleanable {
+            d.cleanable = false;
+            dropped = true;
+        }
+    }
+    dropped
+}
+
+/// Closed-loop post-strip shadow verification & shared `source_line` intersection.
+///
+/// Strips ONLY candidate `cleanable` keys from a clone of `prog_before_auto`, re-runs
+/// `apply_auto_params`, and verifies EVERY op + setup `safety.max_spindle` against
+/// `resolved_prog`. Drops offending keys and re-verifies up to a provably zero-drift fixed point.
+fn verify_and_lockdown_cleanable(
+    prog_before_auto: &ExpandedProgram,
+    resolved_prog: &ExpandedProgram,
+    machine: Option<&MachineProfile>,
+    work_hardening: bool,
+    op_audit_locs: &[AuditOpLocation],
+    op_audits: &mut [OpDefaultsAudit],
+) {
+    // Initial shared `source_line` intersection before first shadow run so multi-op lines
+    // accurately reflect real source edits.
+    intersect_shared_source_line_cleanable(op_audits);
+
+    const CORE_KEYS: &[&str] = &["speed", "feed", "step_down", "doc", "depth_of_cut", "sync_rpm"];
+    const MAX_PASSES: usize = 4;
+
+    for pass in 0..MAX_PASSES {
+        let any_cleanable = op_audits
+            .iter()
+            .any(|o| o.explicit_diffs.iter().any(|d| d.cleanable));
+        if !any_cleanable {
+            break;
+        }
+
+        let mut verify_prog = prog_before_auto.clone();
+        for (idx, op_audit) in op_audits.iter().enumerate() {
+            let loc = &op_audit_locs[idx];
+            if let Some(v_op) = verify_prog
+                .setups
+                .get_mut(loc.s_idx)
+                .and_then(|s| s.steps.get_mut(loc.st_idx))
+                .and_then(|st| st.ops.get_mut(loc.op_pos))
+            {
+                for d in &op_audit.explicit_diffs {
+                    if d.cleanable {
+                        v_op.fields.remove(&d.key);
+                    }
+                }
+            }
+        }
+        apply_auto_params(&mut verify_prog, machine);
+
+        let mut any_failure = false;
+        let mut any_dropped = false;
+
+        // Check setup-level `safety.max_spindle` invariance (e.g. turning CSS injection)
+        let mut bad_max_spindle_setups: HashSet<usize> = HashSet::new();
+        for (s_idx, r_setup) in resolved_prog.setups.iter().enumerate() {
+            let r_ms = r_setup.safety.get("max_spindle");
+            let v_ms = verify_prog
+                .setups
+                .get(s_idx)
+                .and_then(|s| s.safety.get("max_spindle"));
+            let ms_ok = match (v_ms, r_ms) {
+                (None, None) => true,
+                (Some(vv), Some(rv)) => eval_vals_strictly_equiv("max_spindle", vv, rv),
+                _ => false,
+            };
+            if !ms_ok {
+                bad_max_spindle_setups.insert(s_idx);
+            }
+        }
+        if !bad_max_spindle_setups.is_empty() {
+            any_failure = true;
+            for &s_idx in &bad_max_spindle_setups {
+                let mut dropped_speed = false;
+                for (idx, loc) in op_audit_locs.iter().enumerate() {
+                    if loc.s_idx == s_idx && !loc.is_mill {
+                        if drop_cleanable_key(&mut op_audits[idx], "speed") {
+                            dropped_speed = true;
+                            any_dropped = true;
+                        }
+                    }
+                }
+                if !dropped_speed {
+                    for (idx, loc) in op_audit_locs.iter().enumerate() {
+                        if loc.s_idx == s_idx {
+                            for d in &mut op_audits[idx].explicit_diffs {
+                                if d.cleanable {
+                                    d.cleanable = false;
+                                    any_dropped = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Verify EVERY audited op against `resolved_prog`
+        let mut failed_setups_without_own_cleanable: HashSet<(usize, usize)> = HashSet::new();
+        for (idx, loc) in op_audit_locs.iter().enumerate() {
+            let failure = check_op_equivalence(&verify_prog, resolved_prog, loc, work_hardening);
+            if failure.is_empty() {
+                continue;
+            }
+            any_failure = true;
+
+            let op_had_cleanable = op_audits[idx].explicit_diffs.iter().any(|d| d.cleanable);
+            if !op_had_cleanable {
+                // Downstream op drifted due to an earlier op in this setup!
+                failed_setups_without_own_cleanable.insert((loc.s_idx, idx));
+                continue;
+            }
+
+            let mut dropped_here = false;
+            if !failure.extra_keys.is_empty() {
+                // `wants_auto_secondary` flipped `false -> true`: keep core keys intact first.
+                for &ck in CORE_KEYS {
+                    if drop_cleanable_key(&mut op_audits[idx], ck) {
+                        dropped_here = true;
+                    }
+                }
+            }
+            for mk in &failure.mismatched_keys {
+                if drop_cleanable_key(&mut op_audits[idx], mk) {
+                    dropped_here = true;
+                }
+            }
+            if failure.regime_drift {
+                for rk in ["strategy", "step_over", "step_down", "feed", "speed"] {
+                    if drop_cleanable_key(&mut op_audits[idx], rk) {
+                        dropped_here = true;
+                    }
+                }
+            }
+            if !dropped_here {
+                // Indirect coupling on this op (e.g. stripping `coolant` or `strategy` shifted
+                // another field): drop all remaining cleanable keys on this op.
+                for d in &mut op_audits[idx].explicit_diffs {
+                    if d.cleanable {
+                        d.cleanable = false;
+                        dropped_here = true;
+                    }
+                }
+            }
+            if dropped_here {
+                any_dropped = true;
+            }
+        }
+
+        for (s_idx, failed_idx) in failed_setups_without_own_cleanable {
+            for idx in 0..failed_idx {
+                if op_audit_locs[idx].s_idx == s_idx {
+                    for d in &mut op_audits[idx].explicit_diffs {
+                        if d.cleanable {
+                            d.cleanable = false;
+                            any_dropped = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if !any_failure {
+            // 100% verified zero-drift fixed point!
+            break;
+        }
+
+        // Re-apply shared `source_line` intersection after dropping failing keys
+        intersect_shared_source_line_cleanable(op_audits);
+
+        // Ultimate safety guard on final pass: never leave any unverified `cleanable` flag
+        if pass + 1 == MAX_PASSES || !any_dropped {
+            for op in op_audits.iter_mut() {
+                for d in &mut op.explicit_diffs {
+                    d.cleanable = false;
+                }
+            }
+            break;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct AstOpMeta {
+    /// key -> `"op"` | `"step_default"` | `"setup_default"`
+    origins: HashMap<String, &'static str>,
+    /// Keys already present in enclosing `defaults {}` (global/setup/step) before `Stmt::Op` overrides them.
+    shadowed_defaults: HashSet<String>,
+    /// Keys whose explicit RHS in `Stmt::Op` references a named variable or computed symbolic expression.
+    symbolic_keys: HashSet<String>,
+    /// True if this op lives inside a `macro` body.
+    in_macro: bool,
+}
+
 type AstOriginKey = (usize, usize, usize, String);
-type AstOriginMap = HashMap<AstOriginKey, HashMap<String, &'static str>>;
+type AstOriginMap = HashMap<AstOriginKey, AstOpMeta>;
+
+/// Determine whether an AST expression for op field `key` references a named variable (`params`,
+/// loop variable, macro parameter) or computed symbolic expression rather than a plain numeric,
+/// unit, string, bool, enum keyword, or strategy-call-of-literals.
+fn expr_is_symbolic(expr: &Expr, key: &str, bound_vars: &HashSet<String>) -> bool {
+    match expr {
+        Expr::Quantity(_, _) | Expr::Str(_, _) | Expr::Bool(_, _) => false,
+        Expr::Unary { op, operand, .. } => {
+            if matches!(op, '-' | '+') && matches!(operand.as_ref(), Expr::Quantity(_, _)) {
+                false
+            } else {
+                true
+            }
+        }
+        Expr::Binary { .. } | Expr::Range { .. } | Expr::LinePath { .. } => true,
+        Expr::Ident(name, _) => {
+            if bound_vars.contains(name) {
+                return true;
+            }
+            // Only known enum/keyword fields may legally take a bare identifier as a literal enum.
+            // Any bare identifier on a numeric/boolean key is a variable reference!
+            let is_enum_field = matches!(
+                key,
+                "coolant"
+                    | "cut_direction"
+                    | "comp_mode"
+                    | "strategy"
+                    | "infeed"
+                    | "entry"
+                    | "lead_in"
+            );
+            !is_enum_field
+        }
+        Expr::Call { args, kwargs, .. } => {
+            // Only strategy calls (`entry: helix(...)`, `lead_in: arc(...)`) of plain literals
+            // are non-symbolic; math/helper calls or calls with symbolic arguments are symbolic.
+            if !matches!(key, "entry" | "lead_in") {
+                return true;
+            }
+            args.iter().any(|a| expr_is_symbolic(a, "", bound_vars))
+                || kwargs
+                    .iter()
+                    .any(|(k, v)| expr_is_symbolic(v, k, bound_vars))
+        }
+        Expr::List(items, _) | Expr::Tuple(items, _) => {
+            items.iter().any(|e| expr_is_symbolic(e, "", bound_vars))
+        }
+    }
+}
 
 fn collect_ast_param_origins(ast: &ProgramAst) -> AstOriginMap {
     let mut out: AstOriginMap = HashMap::new();
     let mut macros: HashMap<&str, &MacroDecl> = HashMap::new();
     for m in &ast.macros {
         macros.insert(m.name.as_str(), m);
+    }
+
+    let mut base_vars: HashSet<String> = HashSet::new();
+    for (k, _) in &ast.params {
+        base_vars.insert(k.clone());
     }
 
     let mut global_origins: HashMap<String, &'static str> = HashMap::new();
@@ -5198,6 +6043,7 @@ fn collect_ast_param_origins(ast: &ProgramAst) -> AstOriginMap {
             collect_stmt_origins(
                 &st.body,
                 &setup_origins,
+                &base_vars,
                 &macros,
                 setup_index,
                 step_index,
@@ -5209,9 +6055,11 @@ fn collect_ast_param_origins(ast: &ProgramAst) -> AstOriginMap {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_stmt_origins(
     stmts: &[Stmt],
     inherited: &HashMap<String, &'static str>,
+    bound_vars: &HashSet<String>,
     macros: &HashMap<&str, &MacroDecl>,
     setup_index: usize,
     step_index: usize,
@@ -5228,19 +6076,64 @@ fn collect_stmt_origins(
             }
             Stmt::Op { kind, fields, span } => {
                 let mut op_map = current.clone();
-                for (k, _) in fields {
+                let mut shadowed = HashSet::new();
+                let mut symbolic = HashSet::new();
+                for (k, expr) in fields {
+                    if current.contains_key(k) {
+                        shadowed.insert(k.clone());
+                    }
+                    if expr_is_symbolic(expr, k, bound_vars) {
+                        symbolic.insert(k.clone());
+                    }
                     op_map.insert(k.clone(), "op");
                 }
-                out.insert((setup_index, step_index, span.line, kind.clone()), op_map);
+                let entry = out
+                    .entry((setup_index, step_index, span.line, kind.clone()))
+                    .or_default();
+                entry.origins.extend(op_map);
+                entry.shadowed_defaults.extend(shadowed);
+                entry.symbolic_keys.extend(symbolic);
+                if macro_depth > 0 {
+                    entry.in_macro = true;
+                }
             }
-            Stmt::Repeat { body, .. }
-            | Stmt::For { body, .. }
-            | Stmt::ForIn { body, .. }
-            | Stmt::Apply { body, .. }
-            | Stmt::WorkPlane { body, .. } => {
+            Stmt::Repeat {
+                var_name, body, ..
+            } => {
+                let mut next_vars = bound_vars.clone();
+                if let Some(v) = var_name {
+                    next_vars.insert(v.clone());
+                }
                 collect_stmt_origins(
                     body,
                     &current,
+                    &next_vars,
+                    macros,
+                    setup_index,
+                    step_index,
+                    macro_depth,
+                    out,
+                );
+            }
+            Stmt::For { var_name, body, .. } | Stmt::ForIn { var_name, body, .. } => {
+                let mut next_vars = bound_vars.clone();
+                next_vars.insert(var_name.clone());
+                collect_stmt_origins(
+                    body,
+                    &current,
+                    &next_vars,
+                    macros,
+                    setup_index,
+                    step_index,
+                    macro_depth,
+                    out,
+                );
+            }
+            Stmt::Apply { body, .. } | Stmt::WorkPlane { body, .. } => {
+                collect_stmt_origins(
+                    body,
+                    &current,
+                    bound_vars,
                     macros,
                     setup_index,
                     step_index,
@@ -5250,9 +6143,14 @@ fn collect_stmt_origins(
             }
             Stmt::MacroCall { name, .. } if macro_depth < 16 => {
                 if let Some(mdecl) = macros.get(name.as_str()) {
+                    let mut next_vars = bound_vars.clone();
+                    for p in &mdecl.params {
+                        next_vars.insert(p.clone());
+                    }
                     collect_stmt_origins(
                         &mdecl.body,
                         &current,
+                        &next_vars,
                         macros,
                         setup_index,
                         step_index,
@@ -5263,6 +6161,100 @@ fn collect_stmt_origins(
             }
             Stmt::Assert(_) | Stmt::MacroCall { .. } => {}
         }
+    }
+}
+
+/// Strict strategy call equality (`<= 0.01mm`, `<= 0.05deg`, exact kwarg set) for zero-drift `cleanable`.
+fn compare_strategy_call_strict(user_val: &EvalVal, auto_val: &EvalVal) -> bool {
+    match (user_val, auto_val) {
+        (
+            EvalVal::Call {
+                name: un,
+                args: ua,
+                kwargs: uk,
+            },
+            EvalVal::Call {
+                name: an,
+                args: aa,
+                kwargs: ak,
+            },
+        ) => {
+            if !un.eq_ignore_ascii_case(an) || ua.len() != aa.len() || uk.len() != ak.len() {
+                return false;
+            }
+            if !ua.is_empty() {
+                return format_eval_val(user_val) == format_eval_val(auto_val);
+            }
+            if un.eq_ignore_ascii_case("helix") {
+                let allowed = |k: &str| matches!(k, "dia" | "ramp" | "angle");
+                if !uk.keys().all(|k| allowed(k)) || !ak.keys().all(|k| allowed(k)) {
+                    return format_eval_val(user_val) == format_eval_val(auto_val);
+                }
+                let u_dia = q_val(uk.get("dia"), &[Dimension::Length, Dimension::Diameter]);
+                let a_dia = q_val(ak.get("dia"), &[Dimension::Length, Dimension::Diameter]);
+                let u_ramp = q_val(
+                    uk.get("ramp").or_else(|| uk.get("angle")),
+                    &[Dimension::Angle],
+                );
+                let a_ramp = q_val(
+                    ak.get("ramp").or_else(|| ak.get("angle")),
+                    &[Dimension::Angle],
+                );
+                let dia_ok = match (u_dia, a_dia) {
+                    (Some(u), Some(a)) => (u - a).abs() <= 0.01 + 1e-9,
+                    (None, None) => true,
+                    _ => false,
+                };
+                let ramp_ok = match (u_ramp, a_ramp) {
+                    (Some(u), Some(a)) => (u - a).abs() <= 0.05 + 1e-9,
+                    (None, None) => true,
+                    _ => false,
+                };
+                dia_ok && ramp_ok
+            } else if un.eq_ignore_ascii_case("ramp") {
+                let allowed = |k: &str| matches!(k, "angle" | "ramp");
+                if !uk.keys().all(|k| allowed(k)) || !ak.keys().all(|k| allowed(k)) {
+                    return format_eval_val(user_val) == format_eval_val(auto_val);
+                }
+                let u_ang = q_val(
+                    uk.get("angle").or_else(|| uk.get("ramp")),
+                    &[Dimension::Angle],
+                );
+                let a_ang = q_val(
+                    ak.get("angle").or_else(|| ak.get("ramp")),
+                    &[Dimension::Angle],
+                );
+                match (u_ang, a_ang) {
+                    (Some(u), Some(a)) => (u - a).abs() <= 0.05 + 1e-9,
+                    (None, None) => true,
+                    _ => false,
+                }
+            } else if un.eq_ignore_ascii_case("arc") {
+                let allowed = |k: &str| matches!(k, "rad" | "radius");
+                if !uk.keys().all(|k| allowed(k)) || !ak.keys().all(|k| allowed(k)) {
+                    return format_eval_val(user_val) == format_eval_val(auto_val);
+                }
+                let u_rad = q_val(
+                    uk.get("rad").or_else(|| uk.get("radius")),
+                    &[Dimension::Length, Dimension::Radius],
+                );
+                let a_rad = q_val(
+                    ak.get("rad").or_else(|| ak.get("radius")),
+                    &[Dimension::Length, Dimension::Radius],
+                );
+                match (u_rad, a_rad) {
+                    (Some(u), Some(a)) => (u - a).abs() <= 0.01 + 1e-9,
+                    (None, None) => true,
+                    _ => false,
+                }
+            } else {
+                format_eval_val(user_val) == format_eval_val(auto_val)
+            }
+        }
+        (EvalVal::Ident(u) | EvalVal::Str(u), EvalVal::Ident(a) | EvalVal::Str(a)) => {
+            u.eq_ignore_ascii_case(a)
+        }
+        _ => false,
     }
 }
 
