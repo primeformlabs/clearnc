@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.24.8" />
+  <link rel="stylesheet" href="./landing.css?v=0.24.9" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.24.8</span>
+        <span class="brand-tag">v0.24.9</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.24.8
+            Release Notes &middot; ClearNC v0.24.9
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -83,7 +83,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 55 of 55 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 56 of 56 releases</span>
         </div>
       </div>
     </section>
@@ -125,8 +125,38 @@
           </article>
           -->
 
-          <!-- ===== v0.24.8 (LATEST): Calm Auto-Defaults Transparency & Diff + Collapsible Editor Code Folding ===== -->
-          <article id="v0.24.8" class="release-entry latest" data-categories="language gcode sim">
+          <!-- ===== v0.24.9 (LATEST): Unified Multi-Setup Profile Carryover & Interactive Measure Tool ===== -->
+          <article id="v0.24.9" class="release-entry latest" data-categories="gcode sim language">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.24.9" target="_blank" rel="noopener noreferrer">v0.24.9</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 13, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-sim">3D IPW &amp; Carryover</span>
+                <span class="release-tag tag-gcode">Outer Roughing</span>
+                <span class="release-tag tag-language">Measure Tool</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Unified Multi-Setup Profile Carryover &amp; Interactive Measure Tool</span>
+                  <h2>Unified Multi-Setup Profile Carryover &amp; Interactive Measure Tool (Fixtures + Line/Between-Lines Angles)</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge added">Added</span><span><strong>Unified Multi-Setup Profile Carryover (3D Volumetric IPW &amp; CAD Solid):</strong> Propagates machined outer profiles, polygon billets, and detached exterior scrap removal seamlessly across flipped setups (with unified Z-top alignment), same-side reclamps, and 3+ setup chains in both the 3D volumetric IPW simulator and multi-tier CAD Solid visualizer.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Asymmetric, Polygon/Circle &amp; Partial-Side Outer Roughing:</strong> Extends compiler outer-stock roughing to handle asymmetric rectangular, polygonal, and circular billets plus partial-side <code>profile_outside</code> clipped-stock geometry cleanly across stock-center and corner datums.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Interactive Measure Tool Upgrade (Fixtures + Angle Modes):</strong> Adds part&thinsp;&harr;&thinsp;fixture snapping and measurement against vise jaws, parallels, vise stops, soft jaws, angle plates, toe/strap clamps, studs, subplates, 5-axis/INTEGREX fixtures, and lathe chuck/tailstock in both stock-center and corner-datum frames, plus single-line angle and 2-line / 3-point angle measurement with live visual angle arcs.</span></li>
+                <li><span class="change-badge verified">Verified</span><span>Full verification across Rust unit &amp; multi-setup carryover/physics/controller regression suites, 10/10 Measure Tool tests, 9/9 CAD Carryover tests, 16/16 Auto-Defaults UI tests, 9/9 Editor Folding tests, 30/30 Node &amp; Cloudflare Team backend tests, and <code>v0.24.9</code> WASM Studio verification (55/55 machines, 19/19 examples, 31/31 JS files, 17/17 Team Client, 9/9 Mobile/PWA).</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html">Open ClearNC Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.24.8: Calm Auto-Defaults Transparency & Diff + Collapsible Editor Code Folding ===== -->
+          <article id="v0.24.8" class="release-entry" data-categories="language gcode sim">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.24.8" target="_blank" rel="noopener noreferrer">v0.24.8</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 13, 2026</span>
@@ -139,7 +169,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; Issue #67: Calm Auto-Defaults Transparency &amp; Collapsible Code Folding</span>
+                  <span class="release-kicker">Issue #67: Calm Auto-Defaults Transparency &amp; Collapsible Code Folding</span>
                   <h2>Calm Auto-Defaults Transparency &amp; Diff + Collapsible Editor Code Folding</h2>
                 </div>
               </div>
@@ -2361,7 +2391,7 @@
           <span class="brand">
             <span>ClearNC</span>
           </span>
-          <span>v0.24.8 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
+          <span>v0.24.9 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
         </div>
 
         <div class="footer-links">
@@ -2376,6 +2406,6 @@
     </div>
   </footer>
 
-  <script src="./landing.js?v=0.24.8"></script>
+  <script src="./landing.js?v=0.24.9"></script>
 </body>
 </html>
