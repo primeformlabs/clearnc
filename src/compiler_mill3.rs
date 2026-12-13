@@ -15900,7 +15900,18 @@ fn outer_stock_rough_passes(
         if let Some((x0, x1, y0, y1)) = crate::geom2d::polygon_bounds(&poly_world) {
             let w = x1 - x0;
             let h = y1 - y0;
-            if w >= sx * 0.5 || h >= sy * 0.5 {
+            // Only emit automatic full-billet radial roughing passes when the polygon actually
+            // represents an outer part perimeter spanning the stock footprint (not a smaller
+            // interior boss, sub-feature, or isolated profile sitting well inside oversized stock).
+            // Under `pickup: rough_visual` (`visual_margin_mm > 0`), preserve the wider 50%-axis
+            // safety envelope so shifted rough billets are always peeled from outside.
+            let stock_area = (sx * sy).max(1.0);
+            let is_outer_footprint = if visual_margin_mm > 0.0 {
+                w >= sx * 0.5 || h >= sy * 0.5
+            } else {
+                (w >= sx * 0.65 && h >= sy * 0.65) || (w * h >= stock_area * 0.50)
+            };
+            if is_outer_footprint {
                 let raw_over = raw_stock_max_dist_outside_polygon(
                     &poly_world,
                     hx_raw,
