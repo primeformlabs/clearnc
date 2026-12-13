@@ -2539,7 +2539,7 @@ pub fn attach_to_process_health(auto_ops: &[AutoDerivedOp], health: &mut Process
     for hop in &mut health.ops {
         if let Some(found) = auto_ops.iter().find(|a| {
             a.setup_index == hop.setup_index
-                && (a.op_index == hop.op_index
+                && ((a.step_index == hop.step_index && a.op_index == hop.op_index)
                     || (a.source_line == hop.source_line
                         && a.op_kind == hop.op_kind
                         && a.tool_name == hop.tool_name))

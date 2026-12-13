@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::diagnostics::{SourceSpan, ValidationReport};
+use crate::diagnostics::{DiagnosticLocation, SourceSpan, ValidationReport};
 use crate::expander::{EvalVal, ExpandedProgram, ExpandedSetup};
 use crate::geom2d::{
     parse_eval_vertices, point_in_polygon, point_to_polygon_signed_dist, polygon_bounds,
@@ -1071,6 +1071,11 @@ impl SimulationResult {
                 Some(&c.step_title),
                 hint,
             );
+            report.attach_last_hierarchy(
+                (c.setup_index > 0).then_some(c.setup_index),
+                (c.step_index > 0).then_some(c.step_index),
+                None,
+            );
         }
         for w in self.all_warnings() {
             let rule = match w.code.as_str() {
@@ -1097,8 +1102,67 @@ impl SimulationResult {
                 Some(&w.step_title),
                 hint,
             );
+            let matches_last = report
+                .diagnostics
+                .last()
+                .is_some_and(|d| d.code == w.code && d.message == w.message);
+            if matches_last {
+                report.attach_last_hierarchy(
+                    (w.setup_index > 0).then_some(w.setup_index),
+                    (w.step_index > 0).then_some(w.step_index),
+                    None,
+                );
+                if w.code == "CNC-SIM06" {
+                    let (solid_grip_mm, jaw_height_mm, contact_pct) =
+                        parse_vise_grip_metrics(&w.message);
+                    let z_lo = ((w.z - jaw_height_mm) * 100.0).round() / 100.0;
+                    let z_hi = (w.z * 100.0).round() / 100.0;
+                    let short_label = if jaw_height_mm > 0.05 {
+                        format!(
+                            "CNC-SIM06 · Low vise grip (~{solid_grip_mm:.1}mm / {jaw_height_mm:.1}mm, {contact_pct:.0}%)"
+                        )
+                    } else {
+                        "CNC-SIM06 · 0.0mm vise grip".to_string()
+                    };
+                    report.attach_last_location(DiagnosticLocation {
+                        setup_index: (w.setup_index > 0).then_some(w.setup_index),
+                        x: w.x,
+                        y: w.y,
+                        z: w.z,
+                        dia: None,
+                        kind: Some("vise_grip".into()),
+                        overlay_kind: Some("vise_grip".into()),
+                        short_label: Some(short_label),
+                        z_span: Some([z_lo, z_hi]),
+                        jaw_height_mm: Some(jaw_height_mm),
+                        solid_grip_mm: Some(solid_grip_mm),
+                        contact_pct: Some(contact_pct),
+                        ..Default::default()
+                    });
+                }
+            }
         }
     }
+}
+
+/// Extract `(solid_grip_mm, jaw_height_mm, contact_pct)` from a formatted `CNC-SIM06` message.
+fn parse_vise_grip_metrics(msg: &str) -> (f64, f64, f64) {
+    let solid_grip = msg
+        .split_once("touches ~")
+        .and_then(|(_, rest)| rest.split_once("mm of the "))
+        .and_then(|(num, _)| num.trim().parse::<f64>().ok())
+        .unwrap_or(0.0);
+    let jaw_height = msg
+        .split_once("of the ")
+        .and_then(|(_, rest)| rest.split_once("mm jaw height"))
+        .and_then(|(num, _)| num.trim().parse::<f64>().ok())
+        .unwrap_or(0.0);
+    let contact_pct = msg
+        .split_once("solid stock (")
+        .and_then(|(_, rest)| rest.split_once("% grip"))
+        .and_then(|(num, _)| num.trim().parse::<f64>().ok())
+        .unwrap_or(0.0);
+    (solid_grip, jaw_height, contact_pct)
 }
 
 pub fn extract_setup_profiles(
@@ -8382,7 +8446,7 @@ fn audit_vise_jaw_grip_contact(
             code: "CNC-SIM06".into(),
             kind: "insufficient_vise_grip".into(),
             message: format!(
-                "Vise jaw top (jaw_top_z={:.2}mm) does not extend above the workpiece bottom/parallels (Z={:.2}mm) — 0.0mm clamping grip.",
+                "Vise jaw top (jaw_top_z={:.2}mm) does not extend above the workpiece bottom/parallels (Z={:.2}mm) — 0.0mm of solid stock grip. Part may tip or pull out under cutting load.",
                 jaw_top_z, z_bot
             ),
             setup_index: sm.index,
@@ -8566,15 +8630,15 @@ fn audit_vise_jaw_grip_contact(
             return (contact_y_opt, None);
         }
 
-        let notch_note = if bottom_notch_h >= 2.0 && effective_grip_h >= 0.5 {
-            format!(" ({:.1}mm bottom notch/step cut by prior setup)", bottom_notch_h)
+        let reason_suffix = if bottom_notch_h >= 2.0 && effective_grip_h >= 0.5 {
+            format!(" — {:.1}mm bottom notch/step cut by prior setup", bottom_notch_h)
         } else if effective_grip_h < 0.5 && contact_pct >= 1.0 {
-            " (narrow/unsupported edge contact only — wide cavity or L-step behind jaw)".to_string()
+            " — narrow/unsupported edge contact only, wide cavity or L-step behind jaw".to_string()
         } else {
             String::new()
         };
         let msg = format!(
-            "{label} vise jaw only grips ~{effective_grip_h:.1}mm of solid stock below jaw_top_z={jaw_top_z:.1}mm{notch_note} — nominal jaw band is {nominal_grip_h:.1}mm on a {part_h:.1}mm tall workpiece ({contact_pct:.0}% solid jaw contact). Part may tip or pull out under cutting load."
+            "{label} vise jaw only touches ~{effective_grip_h:.1}mm of the {nominal_grip_h:.1}mm jaw height on solid stock ({contact_pct:.0}% grip{reason_suffix}). Part may tip or pull out under cutting load."
         );
         (
             contact_y_opt,
