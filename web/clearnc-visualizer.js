@@ -9742,6 +9742,8 @@ export class ClearNCVisualizer {
       W, H, isDark,
       cam2d: { originX, originY, scale },
       L, od, id,
+      showFixtures: this.showFixtures,
+      ts,
     });
   }
 
@@ -10773,6 +10775,8 @@ export class ClearNCVisualizer {
       cam: { cx, cy, cz, cosY, sinY, cosP, sinP, centerX, centerY, scale },
       project,
       L, od, id,
+      showFixtures: this.showFixtures,
+      ts,
     });
   }
 
@@ -11430,6 +11434,9 @@ export class ClearNCVisualizer {
       cadMeshObj: m5CadMeshObj,
       cadTriData: m5CadBuilt?.triData || null,
       cadTriVertCount: m5CadBuilt?.triCount || 0,
+      cadEdgeData: m5CadBuilt?.edgeData || null,
+      cadEdgeCount: m5CadBuilt?.edgeCount || 0,
+      showFixtures: this.showFixtures,
     });
   }
 
@@ -11721,6 +11728,13 @@ export class ClearNCVisualizer {
           gl.bufferData(gl.ARRAY_BUFFER, built.edgeData, gl.STATIC_DRAW);
           this._glEdgeCount = built.edgeCount;
           this._glMeshKey = meshKey;
+          this._measureMill3Cad = {
+            key: meshKey,
+            triData: built.triData,
+            triCount: built.triCount,
+            edgeData: built.edgeData,
+            edgeCount: built.edgeCount,
+          };
         }
       } else {
         const decodedMill = this._getDecodedMillGrids(M);
@@ -12069,17 +12083,27 @@ export class ClearNCVisualizer {
       volMeshObj = this._selectMill5CadMesh(M.volumetric_mesh, fullCount, total).mesh;
       volBuilt = volMeshObj ? this._getDecodedMill5CadMesh(volMeshObj, this.theme) : null;
     }
+    const m3CadCache = (useCadSolid && !useVolumetric3D && this._measureMill3Cad?.key === this._glMeshKey)
+      ? this._measureMill3Cad
+      : null;
     this._measure?.drawOverlay(ctx, {
       kind: 'mill3',
       W, H, isDark,
       cam: { cx, cy, cz, cosY, sinY, cosP, sinP, centerX, centerY, scale },
       project,
       M,
+      fxCount,
+      showFixtures: this.showFixtures,
       getHeights: () => heights || this._getMillHeightsAt(setup, fullCount),
       getBottom: () => this._getDecodedMillGrids(M).bottom,
       volMeshKeyObj: volMeshObj,
       volTriData: volBuilt?.triData || null,
       volTriVertCount: volBuilt?.triCount || 0,
+      cadMeshKeyObj: m3CadCache,
+      cadTriData: m3CadCache?.triData || null,
+      cadTriVertCount: m3CadCache?.triCount || 0,
+      partEdgeData: volBuilt?.edgeData || m3CadCache?.edgeData || null,
+      partEdgeCount: volBuilt?.edgeCount || m3CadCache?.edgeCount || 0,
     });
   }
 

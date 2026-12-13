@@ -25,6 +25,15 @@ import {
   raycastVoxelGrid,
   raycastLathe3DCutaway,
   pickLathe2D,
+  buildMill3FixturePrimitives,
+  buildMill5FixturePrimitives,
+  buildLathe2DFixtureSegments,
+  buildLathe3DFixturePrimitives,
+  raycastFixturePrimitives,
+  extractFixtureSnapFeatures,
+  computeLineAngles,
+  computeThreePointAngle,
+  computeTwoLineAngle,
   computeMeasurementMetrics,
   MeasureController,
 } from '../web/clearnc-measure.js';
@@ -138,7 +147,7 @@ function decodeFloat32LENode(b64) {
       assert(err < 1e-8, `Projection inverse error too large: ${err}`);
     }
   }
-  console.log('PASS [1/6]: Exact orthographic projection <-> inverse ray roundtrip (< 1e-8 mm)');
+  console.log('PASS [1/10]: Exact orthographic projection <-> inverse ray roundtrip (< 1e-8 mm)');
 }
 
 // =========================================================================
@@ -201,7 +210,7 @@ function decodeFloat32LENode(b64) {
   const voidHit = raycastMillHeightfield(screenToRay3D(topCam, hx, hy), M, heights);
   assert.equal(voidHit, null, 'Through-hole center top-down should pass through void');
 
-  console.log(`PASS [2/6]: 3-Axis Mill synthetic heightfield raycast (max error = ${maxErr.toFixed(4)} mm < 0.08 mm)`);
+  console.log(`PASS [2/10]: 3-Axis Mill synthetic heightfield raycast (max error = ${maxErr.toFixed(4)} mm < 0.08 mm)`);
 }
 
 // =========================================================================
@@ -255,7 +264,7 @@ function decodeFloat32LENode(b64) {
   assert(Math.abs(m.dr - 10) < 1e-6);
   assert(Math.abs(m.dist - Math.hypot(30, 10)) < 1e-6);
 
-  console.log('PASS [3/6]: Lathe 2D Section exact inverse picking, OD/ID/shoulder snapping & metrics');
+  console.log('PASS [3/10]: Lathe 2D Section exact inverse picking, OD/ID/shoulder snapping & metrics');
 }
 
 // =========================================================================
@@ -300,7 +309,7 @@ function decodeFloat32LENode(b64) {
   assert(Math.abs(hit3.z - (-45)) < 0.05, `Lathe 3D revolved Z err: ${hit3.z}`);
   assert(Math.abs(hit3.dia - 50) < 0.05, `Lathe 3D revolved Ø err: ${hit3.dia}`);
 
-  console.log('PASS [4/6]: Lathe 3D 270° Cutaway analytic + revolved raycast (< 0.05 mm)');
+  console.log('PASS [4/10]: Lathe 3D 270° Cutaway analytic + revolved raycast (< 0.05 mm)');
 }
 
 // =========================================================================
@@ -438,7 +447,7 @@ function decodeFloat32LENode(b64) {
     assert(m5Hit, `Expected WASM ${exId} CAD mesh hit at viewport center`);
   }
 
-  console.log('PASS [5/6]: 5-Axis / Mill-Turn rotated mesh, voxel DDA & real WASM parts verified');
+  console.log('PASS [5/10]: 5-Axis / Mill-Turn rotated mesh, voxel DDA & real WASM parts verified');
 }
 
 // =========================================================================
@@ -500,7 +509,443 @@ function decodeFloat32LENode(b64) {
   assert(!mc.p1 && !mc.p2, 'Right-click clears pins');
   mc.destroy();
 
-  console.log('PASS [6/6]: MeasureController state machine, Esc handling & programmatic API verified');
+  console.log('PASS [6/10]: MeasureController state machine, Esc handling & programmatic API verified');
+}
+
+// =========================================================================
+// TEST 7: Fixture Snap Point/Surface Generation & Picking (All Fixture Types)
+// =========================================================================
+{
+  // 7a. 3-Axis Mill: Vise Jaws (honoring front_jaw_y_mm / rear_jaw_y_mm / jaw_top_z_mm),
+  //     Parallels, Strap Clamps + Protruding Studs (both is_stud & inline stud_z_top/stud_dia)
+  const Mvise = {
+    stock_min: [0, 0, -25],
+    stock_max: [100, 80, 0],
+    workholding_type: 'vise',
+    front_jaw_y_mm: -4,
+    rear_jaw_y_mm: 84,
+    jaw_top_z_mm: -6,
+    parallels_top_z_mm: -20,
+    vise_stop_x_mm: 0,
+    clamps: [
+      {
+        name: 'front_strap',
+        x_min: 10, x_max: 34,
+        y_min: -26, y_max: 14,
+        z_top: 16,
+        workpiece_bounds: [0, 100, 0, 80],
+        stud_z_top: 44,
+        stud_dia: 20,
+      },
+      {
+        name: 'rear_clamp_stud',
+        x_min: 60, x_max: 82,
+        y_min: 86, y_max: 108,
+        z_top: 48,
+        is_stud: true,
+      },
+    ],
+  };
+  const prims = buildMill3FixturePrimitives(Mvise, 0);
+  const rearJaw = prims.find((p) => p.label === 'Vise Jaw (+Y)');
+  const frontJaw = prims.find((p) => p.label === 'Vise Jaw (-Y)');
+  const parRear = prims.find((p) => p.label === 'Parallel (+Y)');
+  const parFront = prims.find((p) => p.label === 'Parallel (-Y)');
+  const studs = prims.filter((p) => p.category === 'clamp_stud');
+  assert(rearJaw && frontJaw, 'Expected both +Y and -Y vise jaw primitives');
+  assert.equal(rearJaw.min[1], 84, 'Rear jaw inner face must honor rear_jaw_y_mm');
+  assert.equal(frontJaw.max[1], -4, 'Front jaw inner face must honor front_jaw_y_mm');
+  assert.equal(rearJaw.max[2], -6, 'Rear jaw top must honor jaw_top_z_mm');
+  assert.equal(frontJaw.max[2], -6, 'Front jaw top must honor jaw_top_z_mm');
+  assert(parRear && parFront, 'Expected both +Y and -Y parallel primitives');
+  assert.equal(parRear.max[2], -20, 'Parallel top must honor parallels_top_z_mm');
+  assert.equal(studs.length, 2, 'Expected both inline stud_z_top and is_stud clamp studs');
+  assert(studs.some((s) => Math.abs(s.hi - 44) < 1e-6 && Math.abs(s.r - 10) < 1e-6), 'Inline stud_z_top/stud_dia exact');
+  assert(studs.some((s) => Math.abs(s.hi - 48) < 1e-6 && Math.abs(s.r - 11) < 1e-6), 'is_stud SimClampBox exact');
+
+  // Raycast directly onto front vise jaw top face (x=50, y=-9, z=-6) from isometric view
+  const camV = makeCam({ cx: 50, cy: 40, cz: -10, span: 150, yaw: -0.6, pitch: 0.65 });
+  const [jx, jy] = project3D(camV, 50, -9, -6);
+  const jawHit = raycastFixturePrimitives(screenToRay3D(camV, jx, jy), prims);
+  assert(jawHit, 'Expected raycast hit on movable vise jaw top face');
+  assert.equal(jawHit.source, 'fixture');
+  assert.equal(jawHit.targetLabel, 'Vise Jaw (-Y) Top');
+  assert(Math.hypot(jawHit.x - 50, jawHit.y - (-9), jawHit.z - (-6)) < 1e-4, 'Vise jaw top raycast exact');
+
+  // Raycast directly onto movable vise jaw inner gripping face (x=50, y=-4, z=-10) from +Y looking toward -Y
+  const camInner = makeCam({ cx: 50, cy: 40, cz: -10, span: 150, yaw: Math.PI, pitch: 0.15 });
+  const [ix, iy] = project3D(camInner, 50, -4, -10);
+  const innerHit = raycastFixturePrimitives(screenToRay3D(camInner, ix, iy), [frontJaw]);
+  assert(innerHit && innerHit.targetLabel === 'Vise Jaw (-Y) Face', `Expected Vise Jaw (-Y) Face, got ${innerHit?.targetLabel}`);
+  assert(Math.abs(innerHit.y - (-4)) < 1e-4, 'Front jaw inner face Y exact');
+
+  // Raycast directly onto clamp stud top (x=71, y=97, z=48)
+  const [stx, sty] = project3D(camV, 71, 97, 48);
+  const studHit = raycastFixturePrimitives(screenToRay3D(camV, stx, sty), prims);
+  assert(studHit && studHit.targetLabel === 'Clamp Stud Top', `Expected Clamp Stud Top, got ${studHit?.targetLabel}`);
+  assert(Math.abs(studHit.z - 48) < 1e-4, 'Clamp stud top Z exact');
+
+  // 7b. Soft Jaws + Subplate & Locating Pins + Angle Plate
+  const Msoft = {
+    stock_min: [-40, -30, -20],
+    stock_max: [40, 30, 0],
+    workholding_type: 'soft_jaws',
+    soft_jaw_contour: { shape: 'rect', cx: 0, cy: 0, w: 72, h: 52 },
+    soft_jaw_depth_mm: 10,
+    subplate: {
+      x_min: -90, x_max: 90, y_min: -60, y_max: 60, z_bottom: -36, z_top: -20,
+      pins: [{ x: -25, y: 0, dia: 8, z_bottom: -20, z_top: -6 }],
+    },
+  };
+  const softPrims = buildMill3FixturePrimitives(Msoft, 0);
+  assert(softPrims.some((p) => p.category === 'soft_jaw' && p.label === 'Soft Jaw (+Y)'), 'Expected +Y soft jaw');
+  assert(softPrims.some((p) => p.category === 'soft_jaw' && p.label === 'Soft Jaw (-Y)'), 'Expected -Y soft jaw');
+  assert(softPrims.some((p) => p.category === 'subplate'), 'Expected subplate primitive');
+  const pinPrim = softPrims.find((p) => p.category === 'locating_pin');
+  assert(pinPrim && Math.abs(pinPrim.hi - (-6)) < 1e-6 && Math.abs(pinPrim.r - 4) < 1e-6, 'Expected locating pin cylinder');
+  const softFeat = extractFixtureSnapFeatures(softPrims);
+  assert(softFeat.corners.some((c) => c.label === 'Locating Pin Top' && Math.abs(c.pt[0] - (-25)) < 1e-6 && Math.abs(c.pt[2] - (-6)) < 1e-6), 'Locating pin top center snap point');
+
+  const Mangle = { stock_min: [0, 0, -20], stock_max: [60, 40, 0], workholding_type: 'angle_plate' };
+  const anglePrims = buildMill3FixturePrimitives(Mangle, 0);
+  assert(anglePrims.some((p) => p.category === 'angle_plate' && p.faceLabels?.yMin === 'Angle Plate Face'), 'Expected angle plate primitive');
+
+  // 7c. 5-Axis Vise & INTEGREX Mill-Turn Chuck Jaws
+  const M5vise = {
+    stock_min: [-30, -25, -40],
+    stock_max: [30, 25, 0],
+    kinematics: 'trunnion_ac',
+    fixture: { fixture_type: 'five_axis_vise', base_z_mm: -72, top_z_mm: -32 },
+  };
+  const m5Prims = buildMill5FixturePrimitives(M5vise);
+  assert(m5Prims.some((p) => p.label === 'Vise Jaw (+Y)'), 'Expected 5-axis +Y vise jaw');
+  assert(m5Prims.some((p) => p.label === 'Vise Jaw (-Y)'), 'Expected 5-axis -Y vise jaw');
+  assert(m5Prims.some((p) => p.label === 'Rotary Platter'), 'Expected 5-axis rotary platter');
+
+  const M5int = {
+    stock_min: [-25, -25, -60],
+    stock_max: [25, 25, 0],
+    kinematics: 'integrex_mill_turn_bc',
+    fixture: { fixture_type: 'mill_turn_chucks', base_z_mm: -45, size_xy: [50, 25] },
+  };
+  const intPrims = buildMill5FixturePrimitives(M5int, { includeMachineBase: true });
+  assert.equal(intPrims.filter((p) => p.label === 'Chuck Jaw').length, 3, 'Expected 3 INTEGREX main chuck jaws');
+  assert.equal(intPrims.filter((p) => p.label === 'Sub-Chuck Jaw').length, 3, 'Expected 3 INTEGREX sub-chuck jaws');
+
+  // 7d. Lathe 2D & 3D Chuck Jaws + Tailstock
+  const Lfx = {
+    z_bins: [-70, -50, -30, 0],
+    z_min_mm: -70,
+    z_max_mm: 0,
+    stock_dia_mm: 50,
+    grip_len_mm: 20,
+    jaw_face_z_mm: -50,
+  };
+  const tsFx = { tipZ: 0, stockRad: 25, coneLen: 14, noseRad: 17, quillRad: 20, bodyFrontZ: 60, bodyLen: 45 };
+  const l2dFx = buildLathe2DFixtureSegments(Lfx, tsFx);
+  assert(l2dFx.corners.some((c) => c.label === 'Chuck Jaw Face' && Math.abs(c.z - (-50)) < 1e-6 && Math.abs(c.rSigned - 25) < 1e-6), 'Lathe 2D chuck jaw face corner');
+  assert(l2dFx.corners.some((c) => c.label === 'Tailstock Tip' && Math.abs(c.z) < 1e-6 && Math.abs(c.rSigned) < 1e-6), 'Lathe 2D tailstock tip corner');
+
+  const l3dPrims = buildLathe3DFixturePrimitives(Lfx, tsFx);
+  assert.equal(l3dPrims.filter((p) => p.label === 'Chuck Jaw').length, 3, 'Expected 3 Lathe 3D chuck jaws');
+  assert(l3dPrims.some((p) => p.label === 'Tailstock Center'), 'Expected Lathe 3D tailstock center cone');
+  const lCam3d = makeCam({ cx: -35, cy: 0, cz: 0, span: 120, yaw: -0.6, pitch: 0.55 });
+  // Raycast directly onto 3D chuck jaw #1 front face (x=-50, angle=15°, r=33)
+  const a15 = (15 * Math.PI) / 180;
+  const [cjx, cjy] = project3D(lCam3d, -50, Math.cos(a15) * 33, Math.sin(a15) * 33);
+  const cjHit = raycastFixturePrimitives(screenToRay3D(lCam3d, cjx, cjy), l3dPrims);
+  assert(cjHit && cjHit.fixtureCategory === 'chuck_jaw' && cjHit.targetLabel === 'Chuck Jaw Face', `Expected Lathe 3D chuck jaw hit, got ${cjHit?.targetLabel}`);
+
+  console.log('PASS [7/10]: Fixture primitives, raycasting & snap features verified (vise, parallels, clamps/studs, soft jaws, pins, 5-axis, lathe chuck/tailstock)');
+}
+
+// =========================================================================
+// TEST 8: Part <-> Vise Jaw & Part <-> Clamp Distance + ΔX/ΔY/ΔZ Accuracy
+// =========================================================================
+{
+  const nx = 100, ny = 80;
+  const M = {
+    nx, ny,
+    stock_min: [0, 0, -25],
+    stock_max: [100, 80, 0],
+    workholding_type: 'vise',
+    front_jaw_y_mm: -2,
+    rear_jaw_y_mm: 82,
+    jaw_top_z_mm: -8,
+    parallels_top_z_mm: -22,
+    clamps: [
+      {
+        name: 'c_left',
+        x_min: -24, x_max: 14,
+        y_min: 30, y_max: 50,
+        z_top: 18,
+        workpiece_bounds: [0, 100, 0, 80],
+        stud_z_top: 42,
+        stud_dia: 18,
+      },
+    ],
+  };
+  const heights = new Float32Array(nx * ny);
+  heights.fill(0);
+  const cam = makeCam({ cx: 50, cy: 40, cz: -10, span: 150, yaw: -0.55, pitch: 0.72, zoom: 1.1 });
+  const project = (x, y, z) => project3D(cam, x, y, z);
+
+  const fakeViz = {
+    showMeasure: false,
+    simulation: { flavor: 'mill_3axis' },
+    _dragging: false,
+    _activeSetup: () => ({ mill: M }),
+    _updateChrome() {},
+    render() {},
+  };
+  const mc = new MeasureController(fakeViz);
+  mc.setActive(true);
+  mc.updateScene({
+    kind: 'mill3',
+    W: 1000, H: 700, isDark: true,
+    cam, project, M, heights,
+    fxCount: 0,
+    showFixtures: true,
+  });
+
+  // 8a. Part corner (50, 0, 0) <-> Front Vise Jaw corner (50, -2, -8): wait use corner (0, 0, 0) & jaw corner (-5, -2, -8)
+  // First test Part top center (50, 20, 0) -> Front Vise Jaw top surface (50, -8, -8)
+  const [p1x, p1y] = project(50, 20, 0);
+  const [p2x, p2y] = project(50, -8, -8);
+  mc.handleClick(p1x, p1y, 0);
+  mc.handleClick(p2x, p2y, 0);
+  const stVise = mc.getState();
+  assert.equal(stVise.from.source, 'part', 'P1 should be on Part');
+  assert.equal(stVise.to.source, 'fixture', 'P2 should be on Fixture');
+  assert(stVise.to.targetLabel.includes('Vise Jaw (-Y)'), `Expected Vise Jaw (-Y) label, got ${stVise.to.targetLabel}`);
+  assert(Math.abs(stVise.metrics.dx - 0) < 0.05, `Part-to-vise ΔX err: ${stVise.metrics.dx}`);
+  assert(Math.abs(stVise.metrics.dy - (-28)) < 0.05, `Part-to-vise ΔY err: ${stVise.metrics.dy}`);
+  assert(Math.abs(stVise.metrics.dz - (-8)) < 0.05, `Part-to-vise ΔZ err: ${stVise.metrics.dz}`);
+  assert(Math.abs(stVise.metrics.dist3d - Math.hypot(28, 8)) < 0.06, `Part-to-vise 3D dist err: ${stVise.metrics.dist3d}`);
+
+  // 8b. Part Top Surface (50, 40, 0) <-> Strap Clamp Top (7, 40, 18)
+  const [c1x, c1y] = project(50, 40, 0);
+  const [c2x, c2y] = project(7, 40, 18);
+  mc.handleClick(c1x, c1y, 0);
+  mc.handleClick(c2x, c2y, 0);
+  const stClamp = mc.getState();
+  assert.equal(stClamp.from.source, 'part');
+  assert.equal(stClamp.to.source, 'fixture');
+  assert(stClamp.to.targetLabel.includes('Clamp'), `Expected Clamp label, got ${stClamp.to.targetLabel}`);
+  assert(Math.abs(stClamp.metrics.dz - 18) < 0.05, `Part-to-clamp ΔZ err: ${stClamp.metrics.dz}`);
+
+  // 8c. Fixture visibility toggle: when showFixtures === false, rays pass through hidden jaws (never hit 'fixture')
+  const [outFxX, outFxY] = project(-3, -10, -8);
+  const visFxHit = mc.pickAt(outFxX, outFxY);
+  assert(visFxHit && visFxHit.source === 'fixture', 'Outer vise jaw must be pickable when showFixtures is true');
+  mc.updateScene({
+    kind: 'mill3',
+    W: 1000, H: 700, isDark: true,
+    cam, project, M, heights,
+    fxCount: 0,
+    showFixtures: false,
+  });
+  const passThroughHit = mc.pickAt(p2x, p2y);
+  assert(!passThroughHit || passThroughHit.source === 'part', 'Ray must pass through hidden vise jaw to part behind it');
+  const hiddenOutHit = mc.pickAt(outFxX, outFxY);
+  assert.equal(hiddenOutHit, null, 'Hidden outer vise jaw must not be pickable when showFixtures is false');
+
+  // 8d. Lathe 2D Part Shoulder <-> Chuck Jaw Face distance
+  const zBins = [];
+  const od = [];
+  const id = [];
+  for (let z = -70; z <= 0.001; z += 0.5) {
+    zBins.push(Number(z.toFixed(2)));
+    od.push(z <= -30.0 + 1e-6 ? 25 : 15);
+    id.push(0);
+  }
+  const L = { z_bins: zBins, z_min_mm: -70, z_max_mm: 0, bin_size_mm: 0.5, stock_dia_mm: 50, grip_len_mm: 20, jaw_face_z_mm: -50 };
+  const cam2d = { originX: 600, originY: 350, scale: 6 };
+  mc.clear({ render: false });
+  mc.updateScene({ kind: 'lathe2d', W: 900, H: 600, isDark: true, cam2d, L, od, id, showFixtures: true });
+  mc.handleClick(cam2d.originX + (-30) * 6, cam2d.originY - 25 * 6, 0); // Part shoulder (Z=-30, R=25)
+  mc.handleClick(cam2d.originX + (-50) * 6, cam2d.originY - 35 * 6, 0); // Chuck Jaw Face (Z=-50, R=35)
+  const stLatheFx = mc.getState();
+  assert.equal(stLatheFx.from.source, 'part');
+  assert.equal(stLatheFx.to.source, 'fixture');
+  assert.equal(stLatheFx.to.targetLabel, 'Chuck Jaw Face');
+  assert(Math.abs(stLatheFx.metrics.dz - (-20)) < 0.05, `Lathe part-to-chuck ΔZ err: ${stLatheFx.metrics.dz}`);
+  mc.destroy();
+
+  console.log('PASS [8/10]: Part <-> Vise Jaw, Part <-> Clamp & Lathe Part <-> Chuck Jaw picking & accuracy verified');
+}
+
+// =========================================================================
+// TEST 9: Line Angle Math (0°, 30°, 45°, 90°, 135°, 3D Elevation, Lathe Taper)
+// =========================================================================
+{
+  const millLine = (dx, dy, dz = 0) => computeLineAngles({ x: 0, y: 0, z: 0 }, { x: dx, y: dy, z: dz }, 'mill3');
+
+  // 0°, 30°, 45°, 90°, 135°
+  const a0 = millLine(20, 0, 0);
+  assert(a0.valid && Math.abs(a0.angleXYDeg - 0) < 1e-6 && Math.abs(a0.angleFromXDeg - 0) < 1e-6 && Math.abs(a0.angleFromYDeg - 90) < 1e-6);
+  assert.equal(a0.hasElevation, false);
+
+  const a30 = millLine(Math.sqrt(3) * 10, 10, 0);
+  assert(Math.abs(a30.angleXYDeg - 30) < 1e-4 && Math.abs(a30.angleFromXDeg - 30) < 1e-4 && Math.abs(a30.angleFromYDeg - 60) < 1e-4);
+
+  const a45 = millLine(15, 15, 0);
+  assert(Math.abs(a45.angleXYDeg - 45) < 1e-6);
+
+  const a90 = millLine(0, 25, 0);
+  assert(Math.abs(a90.angleXYDeg - 90) < 1e-6 && Math.abs(a90.angleFromYDeg - 0) < 1e-6);
+
+  const a135 = millLine(-12, 12, 0);
+  assert(Math.abs(a135.angleXYDeg - 135) < 1e-6 && Math.abs(a135.angleFromXDeg - 45) < 1e-6);
+
+  // 3D Pitch / Elevation angle (∠Z)
+  const rampDown = millLine(20, 0, -20);
+  assert.equal(rampDown.hasElevation, true);
+  assert(Math.abs(rampDown.elevationDeg - (-45)) < 1e-6, `Expected -45° elevation, got ${rampDown.elevationDeg}`);
+
+  const rampUp = millLine(Math.sqrt(3) * 10, 0, 10);
+  assert.equal(rampUp.hasElevation, true);
+  assert(Math.abs(rampUp.elevationDeg - 30) < 1e-4, `Expected +30° elevation, got ${rampUp.elevationDeg}`);
+
+  const vertical = millLine(0, 0, -15);
+  assert.equal(vertical.angleXYDeg, null);
+  assert(Math.abs(vertical.elevationDeg - (-90)) < 1e-6);
+
+  // Degenerate zero-length line
+  const zero = millLine(0, 0, 0);
+  assert.equal(zero.valid, false);
+  assert.equal(zero.angleXYDeg, null);
+
+  // Lathe taper half-angle & included angle
+  const latheCyl = computeLineAngles({ z: 0, r: 20, rSigned: 20 }, { z: -40, r: 20, rSigned: 20 }, 'lathe2d');
+  assert(Math.abs(latheCyl.taperHalfAngleDeg - 0) < 1e-6 && Math.abs(latheCyl.taperIncludedAngleDeg - 0) < 1e-6);
+
+  const latheChamfer = computeLineAngles({ z: 0, r: 15, rSigned: 15 }, { z: -5, r: 20, rSigned: 20 }, 'lathe2d');
+  assert(Math.abs(latheChamfer.taperHalfAngleDeg - 45) < 1e-6 && Math.abs(latheChamfer.taperIncludedAngleDeg - 90) < 1e-6);
+
+  const latheTaper15 = computeLineAngles(
+    { z: 0, r: 10, rSigned: 10 },
+    { z: -20, r: 10 + 20 * Math.tan((15 * Math.PI) / 180), rSigned: 10 + 20 * Math.tan((15 * Math.PI) / 180) },
+    'lathe2d'
+  );
+  assert(Math.abs(latheTaper15.taperHalfAngleDeg - 15) < 1e-4 && Math.abs(latheTaper15.taperIncludedAngleDeg - 30) < 1e-4);
+
+  console.log('PASS [9/10]: Line angle math verified (0°, 30°, 45°, 90°, 135°, 3D elevation, lathe taper & zero-length guard)');
+}
+
+// =========================================================================
+// TEST 10: Between-Lines & 3-Point Vertex Angle Math + Interactive Angle Mode
+// =========================================================================
+{
+  // 10a. 3-Point Vertex Angles: 30°, 45°, 90°, 120°, parallel 0°, degenerate zero-length guard
+  const t30 = computeThreePointAngle([10, 0, 0], [0, 0, 0], [Math.sqrt(3) * 10, 10, 0], 'mill3');
+  assert(t30.valid && Math.abs(t30.angleDeg - 30) < 1e-4 && Math.abs(t30.supplementDeg - 150) < 1e-4);
+
+  const t45 = computeThreePointAngle([10, 0, 0], [0, 0, 0], [10, 10, 0], 'mill3');
+  assert(t45.valid && Math.abs(t45.angleDeg - 45) < 1e-6 && Math.abs(t45.supplementDeg - 135) < 1e-6);
+
+  const t90 = computeThreePointAngle([10, 0, 0], [0, 0, 0], [0, 10, 0], 'mill3');
+  assert(t90.valid && Math.abs(t90.angleDeg - 90) < 1e-6 && Math.abs(t90.supplementDeg - 90) < 1e-6);
+
+  const t120 = computeThreePointAngle([10, 0, 0], [0, 0, 0], [-5, Math.sqrt(3) * 5, 0], 'mill3');
+  assert(t120.valid && Math.abs(t120.angleDeg - 120) < 1e-4 && Math.abs(t120.supplementDeg - 60) < 1e-4);
+
+  const tPar = computeThreePointAngle([10, 0, 0], [0, 0, 0], [20, 0, 0], 'mill3');
+  assert(tPar.valid && Math.abs(tPar.angleDeg - 0) < 1e-6 && tPar.parallel === true);
+
+  const tDeg = computeThreePointAngle([0, 0, 0], [0, 0, 0], [10, 0, 0], 'mill3');
+  assert.equal(tDeg.valid, false);
+  assert.equal(tDeg.reason, 'zero_length');
+
+  // 10b. Two-Line Angles: shared vertex (30°, 90°, 120°), disjoint/skew sloped web vs vise jaw (30°), parallel (0°), zero-length
+  const lHoriz = { a: [0, 0, 0], b: [40, 0, 0], label: 'Vise Jaw (-Y) Face' };
+  const lSlope30 = { a: [0, 0, 0], b: [Math.sqrt(3) * 20, 20, 0], label: 'Part Edge' };
+  const lSlope120 = { a: [0, 0, 0], b: [-10, Math.sqrt(3) * 10, 0], label: 'Part Edge' };
+  const lPar = { a: [0, 30, -8], b: [40, 30, -8], label: 'Vise Jaw (+Y) Face' };
+  const lSkew30 = { a: [10, 20, 0], b: [10 + Math.sqrt(3) * 20, 40, 0], label: 'Part Web Edge' };
+  const lZero = { a: [5, 5, 0], b: [5, 5, 0], label: 'Degenerate' };
+
+  const two30 = computeTwoLineAngle(lHoriz, lSlope30, 'mill3');
+  assert(two30.valid && two30.sharedVertex && Math.abs(two30.angleDeg - 30) < 1e-4 && Math.abs(two30.supplementDeg - 150) < 1e-4);
+
+  const two120 = computeTwoLineAngle(lHoriz, lSlope120, 'mill3');
+  assert(two120.valid && two120.sharedVertex && Math.abs(two120.angleDeg - 120) < 1e-4 && Math.abs(two120.supplementDeg - 60) < 1e-4);
+
+  const twoPar = computeTwoLineAngle(lHoriz, lPar, 'mill3');
+  assert(twoPar.valid && twoPar.parallel === true && Math.abs(twoPar.angleDeg - 0) < 1e-6 && Math.abs(twoPar.supplementDeg - 180) < 1e-6);
+
+  const twoSkew = computeTwoLineAngle(lPar, lSkew30, 'mill3');
+  assert(twoSkew.valid && !twoSkew.parallel && Math.abs(twoSkew.angleDeg - 30) < 1e-4 && Math.abs(twoSkew.supplementDeg - 150) < 1e-4);
+
+  const twoDeg = computeTwoLineAngle(lHoriz, lZero, 'mill3');
+  assert.equal(twoDeg.valid, false);
+  assert.equal(twoDeg.reason, 'zero_length');
+
+  // 10c. Interactive MeasureController Angle Mode (2-line edge picking + 3-point vertex picking + Esc)
+  const M = {
+    nx: 40, ny: 40,
+    stock_min: [0, 0, -20],
+    stock_max: [100, 80, 0],
+    workholding_type: 'vise',
+    front_jaw_y_mm: 0,
+    rear_jaw_y_mm: 80,
+    jaw_top_z_mm: -5,
+  };
+  const heights = new Float32Array(40 * 40);
+  heights.fill(0);
+  // Sloped 30° CAD edge on top of part: (20, 20, 0) -> (20 + 20*sqrt(3), 40, 0)
+  const slopedB = [20 + Math.sqrt(3) * 20, 40, 0];
+  const partEdgeData = new Float32Array([
+    20, 20, 0, 0, 0, 0,
+    slopedB[0], slopedB[1], 0, 0, 0, 0,
+  ]);
+  const cam = makeCam({ cx: 50, cy: 40, cz: -5, span: 140, yaw: 0, pitch: 1.54, zoom: 1.1 });
+  const project = (x, y, z) => project3D(cam, x, y, z);
+
+  const fakeViz = {
+    showMeasure: false,
+    simulation: { flavor: 'mill_3axis' },
+    _dragging: false,
+    _activeSetup: () => ({ mill: M }),
+    _updateChrome() {},
+    render() {},
+  };
+  const mc = new MeasureController(fakeViz);
+  mc.setActive(true);
+  mc.setMode('angle');
+  mc.updateScene({
+    kind: 'mill3',
+    W: 1000, H: 700, isDark: true,
+    cam, project, M, heights,
+    fxCount: 0,
+    showFixtures: true,
+    partEdgeData,
+    partEdgeCount: 2,
+  });
+
+  // Click midpoint of sloped 30° part edge, then click midpoint of movable vise jaw (-Y) front edge (y=0, z=-5)
+  const [e1x, e1y] = project((20 + slopedB[0]) * 0.5, 30, 0);
+  const [e2x, e2y] = project(50, -11, -5); // outer edge of movable vise jaw (-Y), horizontal along X
+  mc.handleClick(e1x, e1y, 0);
+  mc.handleClick(e2x, e2y, 0);
+  const st2Line = mc.getState();
+  assert.equal(st2Line.mode, 'angle');
+  assert(st2Line.angle && st2Line.angle.mode === '2line', `Expected 2line angle mode, got ${JSON.stringify(st2Line.angle)}`);
+  assert(Math.abs(st2Line.angle.angleDeg - 30) < 0.05, `Expected 30° between sloped web & vise jaw, got ${st2Line.angle.angleDeg}`);
+  assert(Math.abs(st2Line.angle.supplementDeg - 150) < 0.05);
+
+  // Esc clears angle pins and stays active
+  assert.equal(mc.handleEscape(), true);
+  assert.equal(mc.active, true);
+  assert.equal(mc.getState().angle, null);
+
+  // Programmatic 3-point angle API (90° corner)
+  const st3Pt = mc.setAnglePoints({ p1: [30, 10, 0], vertex: [10, 10, 0], p2: [10, 35, 0] });
+  assert.equal(st3Pt.mode, 'angle');
+  assert(st3Pt.angle && st3Pt.angle.mode === '3point' && Math.abs(st3Pt.angle.angleDeg - 90) < 1e-4);
+  mc.destroy();
+
+  console.log('PASS [10/10]: Between-lines & 3-point vertex angle math + interactive Angle mode verified');
 }
 
 console.log('ALL MEASURE TOOL TESTS PASSED');
