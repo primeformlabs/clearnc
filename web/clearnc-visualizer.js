@@ -3152,6 +3152,7 @@ export class ClearNCVisualizer {
     this._exactInflight = false;
     this._exactInflightKey = '';
     this._exactPendingReq = null;
+    this._exactFailState = null;
     this._exactStepDevFrame = null;
     this._exactStepDevSetupIdx = -1;
     this._exactStepDevKey = '';
@@ -5817,13 +5818,24 @@ export class ClearNCVisualizer {
       this._exactFrameSetupIdx = -1;
       this._exactFrameKey = '';
       this._exactAppliedKey = '';
+    } else if (this._exactFrameSetupIdx !== this.setupIdx) {
+      this._exactAppliedKey = '';
+    }
+    if (this._exactPendingReq && this._exactPendingReq.setupIdx !== this.setupIdx) {
+      this._exactPendingReq = null;
     }
     if (this._exactStepDevFrame && this._exactStepDevSetupIdx !== this.setupIdx) {
       this._exactStepDevFrame = null;
       this._exactStepDevSetupIdx = -1;
       this._exactStepDevKey = '';
       this._exactStepDevAppliedKey = '';
+    } else if (this._exactStepDevSetupIdx !== this.setupIdx) {
+      this._exactStepDevAppliedKey = '';
     }
+    if (this._exactStepDevPendingReq && this._exactStepDevPendingReq.setupIdx !== this.setupIdx) {
+      this._exactStepDevPendingReq = null;
+    }
+    this._exactFailState = null;
     this._glMeshKey = '';
     if (this._exactClient && this._exactSessionId > 0) {
       this._requestExactFrame({ force: true });
@@ -5863,6 +5875,7 @@ export class ClearNCVisualizer {
     this._exactInflight = false;
     this._exactInflightKey = '';
     this._exactPendingReq = null;
+    this._exactFailState = null;
     this._exactStepDevFrame = null;
     this._exactStepDevSetupIdx = -1;
     this._exactStepDevKey = '';
@@ -5903,6 +5916,7 @@ export class ClearNCVisualizer {
     this._exactInflight = false;
     this._exactInflightKey = '';
     this._exactPendingReq = null;
+    this._exactFailState = null;
     this._exactStepDevFrame = null;
     this._exactStepDevSetupIdx = -1;
     this._exactStepDevKey = '';
@@ -5979,6 +5993,19 @@ export class ClearNCVisualizer {
     };
   }
 
+  _isExactWatchdogOrResetError(err) {
+    if (!err) return false;
+    if (
+      err.code === 'EXACT_WORKER_TIMEOUT' ||
+      err.code === 'EXACT_WORKER_RESET' ||
+      err.workerRespawned
+    ) {
+      return true;
+    }
+    const msg = String(err.message || err).toLowerCase();
+    return msg.includes('timed out') || msg.includes('respawn') || msg.includes('terminated');
+  }
+
   /**
    * Single-flight latest-frame coalescing evaluator for `evalExactFrame`.
    * Guarantees rapid scrubbing or high playback speeds never queue stale frames.
@@ -5986,11 +6013,29 @@ export class ClearNCVisualizer {
   _requestExactFrame({ force = false, includeFeatures = null } = {}) {
     const req = this._buildExactFrameRequest({ includeFeatures });
     if (!req) return;
+    if (force) {
+      this._exactFailState = null;
+    } else if (
+      this._exactFailState &&
+      this._exactFailState.key === req.key &&
+      this._exactFailState.count >= 2 &&
+      (Date.now() - this._exactFailState.at) < 30000
+    ) {
+      // Prevent runaway retry storms on the exact same failing frame during camera orbit;
+      // switching setups, scrubbing playPos, or force:true clears this immediately.
+      return;
+    }
     if (!force && (req.key === this._exactAppliedKey || req.key === this._exactInflightKey)) {
+      if (req.key === this._exactInflightKey) {
+        this._exactPendingReq = null;
+      }
       return;
     }
     if (this._exactInflight) {
-      if (req.key === this._exactInflightKey) return;
+      if (req.key === this._exactInflightKey) {
+        this._exactPendingReq = null;
+        return;
+      }
       this._exactPendingReq = req;
       return;
     }
@@ -6011,59 +6056,119 @@ export class ClearNCVisualizer {
     try {
       p = client.evalExactFrame(req.sessionId, req.setupIdx, req.segIdx, req.frac, req.includeFeatures);
     } catch (err) {
-      console.warn('[ClearNC Exact3D] evalExactFrame threw:', err?.message || err);
+      if (!err?._exactWarnLogged) {
+        console.warn('[ClearNC Exact3D] evalExactFrame threw:', err?.message || err);
+      }
+      const pending = this._exactPendingReq;
+      this._exactPendingReq = null;
       this._exactInflight = false;
       this._exactInflightKey = '';
-      this._syncExactReadoutBadge();
-      this._syncMobileEngineChip();
+      const prevFail = this._exactFailState;
+      this._exactFailState = {
+        key: req.key,
+        setupIdx: req.setupIdx,
+        count: prevFail && prevFail.key === req.key ? prevFail.count + 1 : 1,
+        isWatchdogOrReset: this._isExactWatchdogOrResetError(err),
+        at: Date.now(),
+      };
+      if (
+        pending &&
+        pending.gen === this._exactGen &&
+        pending.setupIdx === this.setupIdx &&
+        pending.key !== this._exactAppliedKey &&
+        pending.key !== req.key
+      ) {
+        this._exactFailState = null;
+        this._dispatchExactFrame(pending);
+      } else {
+        this._syncExactReadoutBadge();
+        this._syncMobileEngineChip();
+      }
       return;
     }
     Promise.resolve(p).then(
       (rawBuf) => {
+        if (req.gen !== this._exactGen) return;
         const pending = this._exactPendingReq;
         this._exactPendingReq = null;
         this._exactInflight = false;
         this._exactInflightKey = '';
 
         let applied = false;
-        if (req.gen === this._exactGen && req.setupIdx === this.setupIdx && rawBuf) {
+        if (req.setupIdx === this.setupIdx && rawBuf) {
           const parsed = this._parseExactBuffer(rawBuf);
           if (parsed && parsed.triCount > 0) {
             this._exactFrame = parsed;
             this._exactFrameSetupIdx = req.setupIdx;
             this._exactFrameKey = req.key;
             this._exactAppliedKey = req.key;
+            this._exactFailState = null;
             this._glMeshKey = '';
             applied = true;
           }
         }
 
-        if (pending && pending.gen === this._exactGen && pending.key !== this._exactAppliedKey) {
+        if (
+          pending &&
+          pending.gen === this._exactGen &&
+          pending.setupIdx === this.setupIdx &&
+          pending.key !== this._exactAppliedKey
+        ) {
           this._dispatchExactFrame(pending);
+        } else if (!applied && req.setupIdx !== this.setupIdx) {
+          const curReq = this._buildExactFrameRequest();
+          if (curReq && curReq.key !== this._exactAppliedKey) {
+            this._dispatchExactFrame(curReq);
+          }
         }
 
         if (applied) {
           this._syncExactReadoutBadge();
           this._syncMobileEngineChip();
           this.render();
-        } else if (req.gen === this._exactGen) {
+        } else {
           this._syncExactReadoutBadge();
           this._syncMobileEngineChip();
         }
       },
       (err) => {
-        console.warn('[ClearNC Exact3D] evalExactFrame failed:', err?.message || err);
+        if (req.gen !== this._exactGen) return;
+        if (!err?._exactWarnLogged) {
+          console.warn('[ClearNC Exact3D] evalExactFrame failed:', err?.message || err);
+        }
         const pending = this._exactPendingReq;
         this._exactPendingReq = null;
         this._exactInflight = false;
         this._exactInflightKey = '';
-        if (pending && pending.gen === this._exactGen && pending.key !== this._exactAppliedKey) {
+        if (this._exactAppliedKey === req.key) {
+          this._exactAppliedKey = '';
+        }
+        const prevFail = this._exactFailState;
+        this._exactFailState = {
+          key: req.key,
+          setupIdx: req.setupIdx,
+          count: prevFail && prevFail.key === req.key ? prevFail.count + 1 : 1,
+          isWatchdogOrReset: this._isExactWatchdogOrResetError(err),
+          at: Date.now(),
+        };
+        if (
+          pending &&
+          pending.gen === this._exactGen &&
+          pending.setupIdx === this.setupIdx &&
+          pending.key !== this._exactAppliedKey &&
+          pending.key !== req.key
+        ) {
+          this._exactFailState = null;
           this._dispatchExactFrame(pending);
+        } else if (req.setupIdx !== this.setupIdx) {
+          const curReq = this._buildExactFrameRequest();
+          if (curReq && curReq.key !== this._exactAppliedKey && curReq.key !== req.key) {
+            this._exactFailState = null;
+            this._dispatchExactFrame(curReq);
+          }
         }
-        if (req.gen === this._exactGen) {
-          this._syncExactReadoutBadge();
-          this._syncMobileEngineChip();
-        }
+        this._syncExactReadoutBadge();
+        this._syncMobileEngineChip();
       }
     );
   }
@@ -6135,11 +6240,17 @@ export class ClearNCVisualizer {
       p = client.computeExactStepDeviation(req.sessionId, req.setupIdx, req.segIdx, req.stepTris, req.tolMm);
     } catch (_err) {
       this._exactStepDevInflight = false;
+      this._exactStepDevPendingReq = null;
       return;
     }
     Promise.resolve(p).then(
       (rawBuf) => {
-        if (req.gen === this._exactGen && req.setupIdx === this.setupIdx && rawBuf) {
+        if (req.gen !== this._exactGen) return;
+        const pending = this._exactStepDevPendingReq;
+        this._exactStepDevPendingReq = null;
+        this._exactStepDevInflight = false;
+
+        if (req.setupIdx === this.setupIdx && rawBuf) {
           const parsed = this._parseExactBuffer(rawBuf);
           if (parsed && parsed.triCount > 0) {
             this._exactStepDevFrame = parsed;
@@ -6163,19 +6274,27 @@ export class ClearNCVisualizer {
           }
         }
 
-        const pending = this._exactStepDevPendingReq;
-        this._exactStepDevPendingReq = null;
-        this._exactStepDevInflight = false;
-
-        if (pending && pending.gen === this._exactGen && pending.key !== this._exactStepDevAppliedKey) {
+        if (
+          pending &&
+          pending.gen === this._exactGen &&
+          pending.setupIdx === this.setupIdx &&
+          pending.key !== this._exactStepDevAppliedKey
+        ) {
           this._dispatchExactStepDeviation(pending);
         }
       },
       () => {
+        if (req.gen !== this._exactGen) return;
         const pending = this._exactStepDevPendingReq;
         this._exactStepDevPendingReq = null;
         this._exactStepDevInflight = false;
-        if (pending && pending.gen === this._exactGen && pending.key !== this._exactStepDevAppliedKey) {
+        if (
+          pending &&
+          pending.gen === this._exactGen &&
+          pending.setupIdx === this.setupIdx &&
+          pending.key !== this._exactStepDevAppliedKey &&
+          pending.key !== req.key
+        ) {
           this._dispatchExactStepDeviation(pending);
         }
       }
@@ -6189,11 +6308,17 @@ export class ClearNCVisualizer {
       this._exactFrameKey = '';
       this._exactAppliedKey = '';
     }
+    if (this._exactPendingReq && this._exactPendingReq.setupIdx !== this.setupIdx) {
+      this._exactPendingReq = null;
+    }
     if (this._exactStepDevFrame && this._exactStepDevSetupIdx !== this.setupIdx) {
       this._exactStepDevFrame = null;
       this._exactStepDevSetupIdx = -1;
       this._exactStepDevKey = '';
       this._exactStepDevAppliedKey = '';
+    }
+    if (this._exactStepDevPendingReq && this._exactStepDevPendingReq.setupIdx !== this.setupIdx) {
+      this._exactStepDevPendingReq = null;
     }
     if (!this._exactClient || this._exactSessionId <= 0) return;
     this._requestExactFrame();
