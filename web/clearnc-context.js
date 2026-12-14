@@ -372,7 +372,7 @@ const DEFAULTS_FIELDS_MILL = [
   { name: 'plunge_feed', defaultVal: '400 mm/min', required: false, desc: 'Default axial plunge/ramp feed rate' },
   { name: 'step_down', defaultVal: '3.0mm', required: false, desc: 'Default axial step-down per Z pass' },
   { name: 'step_over', defaultVal: '45%', required: false, desc: 'Default radial step-over (% of tool diameter or mm)' },
-  { name: 'strategy', defaultVal: 'auto', required: false, desc: 'Default pocket clearing strategy (auto, concentric, trochoidal, adaptive, hem)', triggerValues: true },
+  { name: 'strategy', defaultVal: 'auto', required: false, desc: 'Default clearing/facing strategy (auto, concentric, conventional, trochoidal, adaptive, hem)', triggerValues: true },
   { name: 'comp_mode', defaultVal: 'cam', required: false, desc: 'Default cutter radius compensation mode (cam, wear, controller)', triggerValues: true },
   { name: 'entry', defaultVal: 'helix(dia: 10mm, ramp: 3deg)', required: false, desc: 'Default Z entry strategy (helix, ramp, plunge)', triggerValues: true },
   { name: 'lead_in', defaultVal: 'arc(rad: 4mm)', required: false, desc: 'Default tangential lead-in move', triggerValues: true },
@@ -2049,8 +2049,8 @@ function getValueItemsForScope(scopeKind, key, ctx, schema, inQuotes, opName = n
     }
     if (key === 'tool') return liveSymbolItems('tool', ctx, inQuotes);
     if (key === 'strategy') {
-      return ['auto', 'concentric', 'trochoidal', 'adaptive', 'hem'].map((v) => ({
-        kind: 'choice', name: v, badge: 'strategy', description: `Default pocket strategy: ${v}`,
+      return ['auto', 'concentric', 'conventional', 'trochoidal', 'adaptive', 'hem'].map((v) => ({
+        kind: 'choice', name: v, badge: 'strategy', description: `Default clearing/facing strategy: ${v}`,
       }));
     }
     if (key === 'comp_mode') {
@@ -2122,6 +2122,29 @@ function getValueItemsForScope(scopeKind, key, ctx, schema, inQuotes, opName = n
         return [{ kind: 'call', name: 'seat', badge: 'seat', insertText: `seat(feature: "${tag}", against: fixed_jaw)`, description: 'Seat finished feature against vise jaw, stop, or pin' }];
       }
       if (key === 'release') return liveSymbolItems('clamp', ctx, inQuotes);
+    }
+
+    if (opName === 'face_mill' && key === 'strategy') {
+      return [
+        {
+          kind: 'choice',
+          name: 'auto',
+          badge: 'strategy',
+          description: 'Auto facing strategy: picks deep-flute HEM side-facing for solid endmills on deep cuts, or conventional shallow facing for face mills',
+        },
+        {
+          kind: 'choice',
+          name: 'conventional',
+          badge: 'strategy',
+          description: 'Conventional shallow facing: wide 65–75% radial step-over × shallow axial depth passes',
+        },
+        {
+          kind: 'choice',
+          name: 'hem',
+          badge: 'strategy',
+          description: 'Deep-flute side-facing for solid endmills: light 12–15% radial step-over × deep axial depth + chip thinning to spread flute wear',
+        },
+      ];
     }
 
     if (key === 'work_offset') {
@@ -2945,7 +2968,8 @@ const VALUE_DOCS = {
   known_rough: 'Bootstrap mode: part is seated against a known mechanical stop/vise/pins; probe starts immediately.',
   none_axisymmetric: 'Rotation mode: axisymmetric part requiring no Z-axis angular alignment lock.',
   climb: 'Climb (down) milling — cutter rotates with feed direction for superior finish & tool life.',
-  conventional: 'Conventional (up) milling — cutter rotates against feed direction.',
+  conventional: 'Conventional (up) milling — cutter rotates against feed direction; or conventional shallow 65–75% step-over facing.',
+  hem: 'Deep-flute High-Efficiency Milling (HEM): light 12–15% radial step-over × deep axial depth + radial chip thinning to spread flute wear.',
   plunge: 'Direct vertical Z plunge entry (requires a center_cutting end mill).',
   flood: 'High-volume flood coolant (M08).',
   mist: 'Air-oil mist coolant (M07).',

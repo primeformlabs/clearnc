@@ -1524,6 +1524,12 @@ const POCKET_STRATEGY_OPTIONS = [
   { value: 'concentric', label: 'Concentric' },
 ];
 
+const FACE_MILL_STRATEGY_OPTIONS = [
+  { value: 'auto', label: 'Auto' },
+  { value: 'conventional', label: 'Conventional' },
+  { value: 'hem', label: 'HEM Side-Facing' },
+];
+
 const MILL_ENTRY_OPTIONS = [
   { value: 'auto', label: 'Auto' },
   { value: 'helix', label: 'Helix' },
@@ -1699,9 +1705,16 @@ function normalizeEntryEnumValue(raw) {
   return 'auto';
 }
 
-function normalizeStrategyEnumValue(raw) {
+function normalizeStrategyEnumValue(raw, opKind = '') {
   const s = String(raw || '').trim().toLowerCase();
   if (!s || s === 'auto') return 'auto';
+  if (opKind === 'face_mill') {
+    if (s.includes('hem') || s.includes('side')) return 'hem';
+    if (s.includes('conventional') || s.includes('shallow') || s.includes('zigzag') || s.includes('standard')) {
+      return 'conventional';
+    }
+    return 'auto';
+  }
   if (s.includes('hem')) return 'hem';
   if (s.includes('adaptive')) return 'adaptive';
   if (s.includes('trochoidal')) return 'trochoidal';
@@ -1773,7 +1786,7 @@ export function getOperationTunerParamSpecs(healthOp, auditOp = null, source = n
   } else if (kind === 'level_rough') {
     keys = ['step_over', 'step_down', 'speed', 'feed', 'entry'];
   } else if (kind === 'face_mill') {
-    keys = ['step_over', 'step_down', 'speed', 'feed'];
+    keys = ['strategy', 'step_over', 'step_down', 'speed', 'feed'];
   } else if (kind === 'profile_outside' || kind === 'profile_inside' || kind === 'contour') {
     keys =
       kind === 'profile_outside' || inlineParamRaw.has('step_over') || recipeParamByKey.has('step_over')
@@ -1806,12 +1819,13 @@ export function getOperationTunerParamSpecs(healthOp, auditOp = null, source = n
     const rp = recipeParamByKey.get(key) || null;
 
     if (key === 'strategy') {
-      const currentEnum = inlinePresent ? normalizeStrategyEnumValue(rawInline) : 'auto';
+      const strategyOptions = kind === 'face_mill' ? FACE_MILL_STRATEGY_OPTIONS : POCKET_STRATEGY_OPTIONS;
+      const currentEnum = inlinePresent ? normalizeStrategyEnumValue(rawInline, kind) : 'auto';
       specs.push({
         key,
         label: 'Strategy',
         controlType: 'enum',
-        options: POCKET_STRATEGY_OPTIONS,
+        options: strategyOptions,
         unit: '',
         mode: currentEnum === 'auto' && !inlinePresent ? 'auto' : mode,
         origin: currentEnum === 'auto' && !inlinePresent ? { code: 'auto', label: 'Auto' } : origin,

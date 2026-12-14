@@ -385,6 +385,7 @@ export const FALLBACK_SCHEMA = {
         p('skip_stages', 'string[]', false, '["1A"]', '["1A"]', 'Optional deny-list of workholding stage names/indices to skip for this operation'),
         p('step_down', 'mm', true, '1.5mm', '1.5mm', 'Axial depth of cut per facing level'),
         p('step_over', '% | mm', true, '65%', '65%', 'Radial cutter engagement (% of dia or mm)'),
+        p('strategy', 'enum', false, 'auto', 'hem', 'Facing strategy: auto (picks HEM side-facing for deep solid-endmill cuts or conventional shallow passes), conventional (wide 65–75% step-over × shallow depth), or hem (deep-flute side-facing: 12–15% radial step-over × deep axial depth + chip thinning)', ['auto', 'conventional', 'hem']),
         p('pattern', 'enum', false, 'zigzag', 'one_way', 'Facing pass pattern: zigzag (default) or one_way unidirectional climb', ['zigzag', 'one_way']),
         p('speed', 'rpm', true, '4000 rpm', '4000 rpm', 'Spindle speed (RPM)'),
         p('feed', 'mm/min', true, '1600 mm/min', '1600 mm/min', 'Cutting feed rate (mm/min)'),
@@ -1272,6 +1273,16 @@ export function normalizeSchema(remote) {
         choices: Array.isArray(rp.choices) && rp.choices.length > 0 ? rp.choices : (fbParam?.choices || null),
       };
     });
+
+    if (normParams.length > 0 && fbParams.length > 0) {
+      const seenParamNames = new Set(normParams.map((np) => np.name));
+      for (const fp of fbParams) {
+        if (fp?.name && !seenParamNames.has(fp.name)) {
+          normParams.push(fp);
+          seenParamNames.add(fp.name);
+        }
+      }
+    }
 
     mergedOps.push({
       name: rop.name,
