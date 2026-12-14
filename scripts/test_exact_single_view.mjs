@@ -198,6 +198,7 @@ function createHarnessVisualizer() {
     _exactInflight: false,
     _exactInflightKey: '',
     _exactPendingReq: null,
+    _exactFailState: null,
     _exactStepDevFrame: null,
     _exactStepDevSetupIdx: -1,
     _exactStepDevKey: '',
@@ -1178,6 +1179,361 @@ await runTest('Studio starts exact session on Tier-1 interactive compile, forwar
     else globalThis.customElements = prevCustomElements;
     if (prevCustomEvent === undefined) delete globalThis.CustomEvent;
     else globalThis.CustomEvent = prevCustomEvent;
+  }
+});
+
+// 9. v0.25.2 RC4: exactWorker watchdog timeout, auto-respawn, session rehydration & coalescing
+await runTest('exactWorker watchdog timeout rejects cleanly, terminates/respawns worker, logs single warning & recovers next setup', async () => {
+  const prevWorker = globalThis.Worker;
+  const prevWarn = console.warn;
+  const createdWorkers = [];
+  const warnings = [];
+  console.warn = (...args) => {
+    warnings.push(args.join(' '));
+  };
+
+  let hangNextCreate = false;
+  let hangSetupIdx = 1;
+  let nextWorkerSessionId = 50;
+  let holdEvalResolvers = null;
+
+  class WatchdogMockWorker {
+    constructor(url, opts) {
+      this.url = String(url);
+      this.opts = opts;
+      this.listeners = new Map();
+      this.messages = [];
+      this.terminated = false;
+      this.index = createdWorkers.length;
+      createdWorkers.push(this);
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    }
+    _emit(type, data) {
+      if (this.terminated) return;
+      for (const fn of this.listeners.get(type) || []) {
+        fn({ data });
+      }
+    }
+    postMessage(msg) {
+      this.messages.push(msg);
+      if (msg.type === 'init') {
+        queueMicrotask(() => this._emit('message', { type: 'result', id: msg.id, ok: true }));
+        return;
+      }
+      if (msg.type === 'exact_session_create') {
+        if (hangNextCreate) {
+          hangNextCreate = false;
+          // Intentionally never respond to simulate wedged session create
+          return;
+        }
+        const sid = nextWorkerSessionId++;
+        queueMicrotask(() => this._emit('message', {
+          type: 'result',
+          id: msg.id,
+          unsupported: false,
+          sessionId: sid,
+          setupCount: 4,
+        }));
+        return;
+      }
+      if (msg.type === 'exact_eval_frame') {
+        if (msg.payload.setupIdx === hangSetupIdx) {
+          // Intentionally never respond to simulate wedged WASM boolean on Setup 2
+          return;
+        }
+        const reply = () => {
+          const tris = [];
+          pushTri(tris, [0, 0, 0], [10, 0, 0], [0, 10, 0], [0, 0, 1]);
+          const vol = msg.payload.setupIdx === 0 ? 1727.28 : (msg.payload.setupIdx === 2 ? 1510.4 : 1320.0);
+          const buf = packExactFrameBinary({ triFloats: tris, volumeCm3: vol, segIdx: msg.payload.segIdx });
+          this._emit('message', { type: 'result', id: msg.id, buffer: buf });
+        };
+        if (holdEvalResolvers) {
+          holdEvalResolvers.push(reply);
+        } else {
+          queueMicrotask(reply);
+        }
+        return;
+      }
+      if (msg.type === 'exact_session_free') {
+        queueMicrotask(() => this._emit('message', { type: 'result', id: msg.id, ok: true }));
+      }
+    }
+    terminate() {
+      this.terminated = true;
+    }
+  }
+
+  globalThis.Worker = WatchdogMockWorker;
+  const wasmMod = await import('../web/clearnc-wasm.js?v=0.25.1');
+  try {
+    wasmMod.terminateWorker();
+    wasmMod.setExactWorkerTimeouts(null);
+
+    // Check default watchdog timeouts
+    const defaults = wasmMod.getExactWorkerTimeouts();
+    assert.equal(defaults.exact_eval_frame, 10000);
+    assert.equal(defaults.exact_session_create, 30000);
+
+    // Configure fast watchdog timeouts for unit test
+    wasmMod.setExactWorkerTimeouts({ evalExactFrame: 35, createExactSession: 35 });
+
+    await wasmMod.initWasm();
+    const created = await wasmMod.createExactSession({ source: 'program "mocha03" {}', mode: 'plan' });
+    assert.equal(created.sessionId, 50);
+    assert.equal(createdWorkers.length, 2, 'compilerWorker + exactWorker #1');
+    const exactWorker1 = createdWorkers[1];
+
+    // Setup 1 works normally
+    const s1Buf = await wasmMod.evalExactFrame(50, 0, 10, 0, 0);
+    assert.ok(Math.abs(parseExactFrameBinary(s1Buf).volumeCm3 - 1727.28) < 1e-2);
+
+    // Setup 2 hangs -> watchdog rejects cleanly, terminates exactWorker #1, respawns exactWorker #2, logs 1 warning
+    warnings.length = 0;
+    await assert.rejects(
+      () => wasmMod.evalExactFrame(50, 1, 3380, 0, 0),
+      (err) => {
+        assert.equal(err.code, 'EXACT_WORKER_TIMEOUT');
+        assert.equal(err.workerRespawned, true);
+        assert.ok(err.message.includes('timed out'));
+        return true;
+      }
+    );
+    assert.equal(exactWorker1.terminated, true, 'wedged exactWorker #1 must be terminated');
+    assert.equal(createdWorkers.length, 3, 'fresh exactWorker #2 must be proactively respawned');
+    const exactWorker2 = createdWorkers[2];
+    assert.equal(exactWorker2.terminated, false);
+    assert.equal(wasmMod.isUsingExactWorker(), true);
+    assert.equal(
+      warnings.filter((w) => w.includes('[ClearNC Exact3D]')).length,
+      1,
+      `expected exactly 1 [ClearNC Exact3D] warning, got: ${JSON.stringify(warnings)}`
+    );
+
+    // Subsequent evalExactFrame on Setup 3 transparently rehydrates session on exactWorker #2 & succeeds!
+    const s3Buf = await wasmMod.evalExactFrame(50, 2, 5, 0, 0);
+    const s3Parsed = parseExactFrameBinary(s3Buf);
+    assert.ok(s3Parsed && Math.abs(s3Parsed.volumeCm3 - 1510.4) < 1e-2);
+    assert.deepEqual(
+      exactWorker2.messages.map((m) => m.type),
+      ['init', 'exact_session_create', 'exact_eval_frame'],
+      'respawned worker must init, rehydrate session, and evaluate Setup 3 frame cleanly'
+    );
+    assert.equal(
+      exactWorker2.messages[2].payload.sessionId,
+      51,
+      'evalExactFrame must use the rehydrated worker sessionId'
+    );
+
+    // Verify single-flight latest-frame coalescing stays rock-solid on the respawned worker
+    holdEvalResolvers = [];
+    const p1 = wasmMod.evalExactFrame(50, 2, 1, 0, 0);
+    const p2 = wasmMod.evalExactFrame(50, 2, 2, 0, 0);
+    const p3 = wasmMod.evalExactFrame(50, 2, 3, 0, 0);
+    const p4 = wasmMod.evalExactFrame(50, 2, 4, 0, 0);
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(holdEvalResolvers.length, 1, 'only 1 evalExactFrame may be in-flight at a time');
+    holdEvalResolvers.shift()();
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(holdEvalResolvers.length, 1, 'only latest pending segIdx=4 should dispatch');
+    holdEvalResolvers.shift()();
+    const [r1, r2, r3, r4] = await Promise.all([p1, p2, p3, p4]);
+    assert.equal(parseExactFrameBinary(r1).segIdx, 1);
+    assert.equal(r2, null, 'superseded frame 2 must resolve null');
+    assert.equal(r3, null, 'superseded frame 3 must resolve null');
+    assert.equal(parseExactFrameBinary(r4).segIdx, 4);
+    holdEvalResolvers = null;
+
+    // createExactSession watchdog timeout also terminates & respawns cleanly, then next create succeeds
+    warnings.length = 0;
+    hangNextCreate = true;
+    await assert.rejects(
+      () => wasmMod.createExactSession({ source: 'program "stuck" {}', mode: 'plan' }),
+      (err) => err.code === 'EXACT_WORKER_TIMEOUT' && err.workerRespawned === true
+    );
+    assert.equal(exactWorker2.terminated, true, 'exactWorker #2 must be terminated on createExactSession timeout');
+    assert.equal(createdWorkers.length, 4, 'fresh exactWorker #3 must be respawned');
+    assert.equal(warnings.filter((w) => w.includes('[ClearNC Exact3D]')).length, 1);
+
+    const createdAfterRespawn = await wasmMod.createExactSession({ source: 'program "ok" {}', mode: 'plan' });
+    assert.ok(createdAfterRespawn.sessionId > 0);
+    assert.equal(createdWorkers[3].terminated, false);
+  } finally {
+    console.warn = prevWarn;
+    wasmMod.setExactWorkerTimeouts(null);
+    wasmMod.terminateWorker();
+    if (prevWorker === undefined) delete globalThis.Worker;
+    else globalThis.Worker = prevWorker;
+  }
+});
+
+// 10. v0.25.2 RC4: Visualizer auto-recovery after watchdog timeout & wrong-setup mesh prevention
+await runTest('Visualizer clears _exactInflight and loading HUD on watchdog timeout, recovers on setup switch/render & never shows wrong setup mesh', async () => {
+  const prevWorker = globalThis.Worker;
+  const prevWarn = console.warn;
+  const warnings = [];
+  console.warn = (...args) => {
+    warnings.push(args.join(' '));
+  };
+
+  let hangSetup1 = true;
+  let hangSetup3Once = true;
+  let nextSid = 70;
+
+  class VizRecoveryMockWorker {
+    constructor() {
+      this.listeners = new Map();
+      this.terminated = false;
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    }
+    _emit(type, data) {
+      if (this.terminated) return;
+      for (const fn of this.listeners.get(type) || []) fn({ data });
+    }
+    postMessage(msg) {
+      if (msg.type === 'init') {
+        queueMicrotask(() => this._emit('message', { type: 'result', id: msg.id, ok: true }));
+        return;
+      }
+      if (msg.type === 'exact_session_create') {
+        const sid = nextSid++;
+        queueMicrotask(() => this._emit('message', {
+          type: 'result',
+          id: msg.id,
+          unsupported: false,
+          sessionId: sid,
+          setupCount: 4,
+        }));
+        return;
+      }
+      if (msg.type === 'exact_eval_frame') {
+        if (msg.payload.setupIdx === 1 && hangSetup1) {
+          return; // Hang Setup 2
+        }
+        if (msg.payload.setupIdx === 3 && hangSetup3Once) {
+          hangSetup3Once = false;
+          return; // Transient hang on first Setup 4 attempt
+        }
+        const vols = [1727.28, 1600.0, 1490.5, 1320.0];
+        const tris = [];
+        pushTri(tris, [0, 0, 0], [10, 0, 0], [0, 10, 0], [0, 0, 1]);
+        const buf = packExactFrameBinary({
+          triFloats: tris,
+          volumeCm3: vols[msg.payload.setupIdx] || 1000,
+          segIdx: msg.payload.segIdx,
+        });
+        queueMicrotask(() => this._emit('message', { type: 'result', id: msg.id, buffer: buf }));
+        return;
+      }
+      if (msg.type === 'exact_session_free') {
+        queueMicrotask(() => this._emit('message', { type: 'result', id: msg.id, ok: true }));
+      }
+    }
+    terminate() {
+      this.terminated = true;
+    }
+  }
+
+  globalThis.Worker = VizRecoveryMockWorker;
+  const wasmMod = await import('../web/clearnc-wasm.js?v=0.25.1');
+  try {
+    wasmMod.terminateWorker();
+    wasmMod.setExactWorkerTimeouts({ evalExactFrame: 35, createExactSession: 100 });
+    await wasmMod.initWasm();
+
+    const { viz, hudHintEl, mEngineTxtEl } = createHarnessVisualizer();
+    const created = await wasmMod.createExactSession({ source: 'program "mocha03" {}', mode: 'plan' });
+    viz.setExactSession(wasmMod.ClearNCWasmClient, created.sessionId);
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Setup 1 active
+    assert.equal(viz._exactFrameSetupIdx, 0);
+    assert.ok(hudHintEl.textContent.includes('Exact 3D · 1727.28 cm³'));
+
+    // Switch to Setup 2 (which hangs) -> clears Setup 1 frame immediately, then watchdog times out
+    warnings.length = 0;
+    viz.selectSetup(2);
+    assert.equal(viz._exactFrame, null, 'Setup 1 frame must be cleared immediately on switch to Setup 2');
+    assert.equal(viz._exactInflight, true);
+    assert.ok(hudHintEl.textContent.includes('Exact 3D · loading…'));
+
+    await new Promise((r) => setTimeout(r, 75));
+    assert.equal(viz._exactInflight, false, '_exactInflight must clear after watchdog timeout');
+    assert.equal(viz._exactPendingReq, null);
+    assert.equal(hudHintEl.textContent.includes('loading…'), false, `HUD must not stay stuck on loading…: ${hudHintEl.textContent}`);
+    assert.equal(mEngineTxtEl.textContent.includes('loading…'), false, `Mobile chip must not stay stuck on loading…: ${mEngineTxtEl.textContent}`);
+    assert.equal(
+      warnings.filter((w) => w.includes('[ClearNC Exact3D]')).length,
+      1,
+      `watchdog timeout through visualizer must log a single [ClearNC Exact3D] warning, got: ${JSON.stringify(warnings)}`
+    );
+
+    // Switch to Setup 3 -> immediately recovers on respawned exactWorker and displays Setup 3 exact mesh!
+    viz.selectSetup(3);
+    assert.equal(viz._getActiveExactRenderFrame(0), null);
+    assert.equal(viz._getActiveExactRenderFrame(1), null);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(viz._exactInflight, false);
+    assert.equal(viz._exactFrameSetupIdx, 2);
+    assert.ok(viz._getActiveExactRenderFrame(2), 'Setup 3 exact mesh must display immediately once ready');
+    assert.ok(hudHintEl.textContent.includes('Exact 3D · 1490.50 cm³'), `unexpected Setup 3 HUD: ${hudHintEl.textContent}`);
+
+    // Switch to Setup 4 -> 1st attempt times out transiently -> next render() recovers Setup 4 cleanly!
+    viz.selectSetup(4);
+    assert.equal(viz._exactFrame, null, 'Setup 3 frame must clear on switch to Setup 4');
+    await new Promise((r) => setTimeout(r, 75));
+    assert.equal(viz._exactInflight, false);
+    assert.equal(hudHintEl.textContent.includes('loading…'), false);
+
+    viz.render();
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(viz._exactFrameSetupIdx, 3, 'next render() must recover Setup 4 exact mesh cleanly');
+    assert.ok(hudHintEl.textContent.includes('Exact 3D · 1320.00 cm³'), `unexpected Setup 4 HUD: ${hudHintEl.textContent}`);
+
+    // Rapid setup switch while an earlier setup's frame resolves late must NEVER display wrong setup's mesh
+    const { viz: viz2 } = createHarnessVisualizer();
+    const pendingBySetup = new Map();
+    const manualClient = {
+      evalExactFrame(_sid, setupIdx, segIdx) {
+        return new Promise((resolve) => {
+          pendingBySetup.set(setupIdx, () => {
+            const tris = [];
+            pushTri(tris, [0, 0, 0], [10, 0, 0], [0, 10, 0], [0, 0, 1]);
+            resolve(packExactFrameBinary({ triFloats: tris, volumeCm3: 100 + setupIdx * 10, segIdx }));
+          });
+        });
+      },
+      freeExactSession() {},
+    };
+    viz2.setExactSession(manualClient, 99);
+    assert.ok(pendingBySetup.has(0));
+    // Switch to Setup 2 while Setup 1 frame is still in-flight
+    viz2.selectSetup(2);
+    assert.equal(viz2.setupIdx, 1);
+    assert.equal(viz2._exactFrame, null);
+    // Setup 1's late response arrives -> MUST NOT apply to Setup 2, and MUST dispatch Setup 2 immediately
+    pendingBySetup.get(0)();
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(viz2._exactFrame, null, 'late Setup 1 frame must NEVER apply while viewing Setup 2');
+    assert.equal(viz2._getActiveExactRenderFrame(1), null);
+    assert.ok(pendingBySetup.has(1), 'Setup 2 frame must dispatch right after stale Setup 1 frame settles');
+    // Setup 2's response arrives -> immediately displays Setup 2 exact mesh
+    pendingBySetup.get(1)();
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(viz2._exactFrameSetupIdx, 1);
+    assert.ok(Math.abs(viz2._getActiveExactRenderFrame(1).frame.volumeCm3 - 110) < 1e-3);
+  } finally {
+    console.warn = prevWarn;
+    wasmMod.setExactWorkerTimeouts(null);
+    wasmMod.terminateWorker();
+    if (prevWorker === undefined) delete globalThis.Worker;
+    else globalThis.Worker = prevWorker;
   }
 });
 

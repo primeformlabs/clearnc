@@ -43,10 +43,68 @@ const inflightRpcs = new Map();
  */
 let exactWorker = null;
 let exactWorkerDisabled = false;
+let exactWorkerEpoch = 0;
 /** @type {Promise<boolean> | null} */
 let exactWorkerReadyPromise = null;
-/** @type {Map<number, { resolve: Function, reject: Function }>} */
+/** @type {Map<number, { resolve: Function, reject: Function, timer: any, type: string }>} */
 const exactInflightRpcs = new Map();
+/** @type {Map<number, { payload: any, workerSessionId: number, workerEpoch: number, rehydratePromise: Promise<number> | null }>} */
+const exactSessionRegistry = new Map();
+let nextFallbackExactSessionId = 100000;
+
+export const DEFAULT_EXACT_WATCHDOG_TIMEOUTS = Object.freeze({
+  init: 15000,
+  exact_session_create: 30000,
+  exact_eval_frame: 10000,
+  exact_step_deviation: 15000,
+  exact_session_free: 5000,
+});
+
+const EXACT_WATCHDOG_TIMEOUT_ALIASES = Object.freeze({
+  init: 'init',
+  initMs: 'init',
+  exact_session_create: 'exact_session_create',
+  createExactSession: 'exact_session_create',
+  createSessionMs: 'exact_session_create',
+  exact_eval_frame: 'exact_eval_frame',
+  evalExactFrame: 'exact_eval_frame',
+  evalFrameMs: 'exact_eval_frame',
+  exact_step_deviation: 'exact_step_deviation',
+  computeExactStepDeviation: 'exact_step_deviation',
+  stepDeviationMs: 'exact_step_deviation',
+  exact_session_free: 'exact_session_free',
+  freeExactSession: 'exact_session_free',
+  freeSessionMs: 'exact_session_free',
+});
+
+let exactWatchdogTimeouts = { ...DEFAULT_EXACT_WATCHDOG_TIMEOUTS };
+
+export function getExactWorkerTimeouts() {
+  return { ...exactWatchdogTimeouts };
+}
+
+export function setExactWorkerTimeouts(overrides = null) {
+  if (overrides === null) {
+    exactWatchdogTimeouts = { ...DEFAULT_EXACT_WATCHDOG_TIMEOUTS };
+    return getExactWorkerTimeouts();
+  }
+  if (typeof overrides !== 'object') {
+    return getExactWorkerTimeouts();
+  }
+  for (const [rawKey, rawVal] of Object.entries(overrides)) {
+    const key = EXACT_WATCHDOG_TIMEOUT_ALIASES[rawKey];
+    if (!key) continue;
+    if (rawVal === null) {
+      exactWatchdogTimeouts[key] = DEFAULT_EXACT_WATCHDOG_TIMEOUTS[key];
+    } else if (rawVal !== undefined) {
+      const ms = Number(rawVal);
+      if (Number.isFinite(ms) && ms >= 0) {
+        exactWatchdogTimeouts[key] = ms;
+      }
+    }
+  }
+  return getExactWorkerTimeouts();
+}
 
 /* ===== DIRECT IN-THREAD FALLBACK STATE ===== */
 
@@ -167,7 +225,7 @@ async function initWorkerBackend() {
   }
 }
 
-function teardownExactWorker(reason) {
+function teardownExactWorker(reason, { respawn = false } = {}) {
   const w = exactWorker;
   exactWorker = null;
   exactWorkerReadyPromise = null;
@@ -179,20 +237,57 @@ function teardownExactWorker(reason) {
     }
   }
   const err = reason instanceof Error ? reason : new Error(String(reason || 'Exact 3D worker terminated'));
-  for (const [, entry] of exactInflightRpcs) {
+  const pendingEntries = Array.from(exactInflightRpcs.values());
+  exactInflightRpcs.clear();
+  for (const entry of pendingEntries) {
+    if (entry.timer !== null && entry.timer !== undefined) {
+      clearTimeout(entry.timer);
+    }
     entry.reject(err);
   }
-  exactInflightRpcs.clear();
+  if (respawn && !workerDisabled && !exactWorkerDisabled && typeof Worker !== 'undefined') {
+    // Proactively spawn a fresh exactWorker so subsequent frames/setups recover immediately.
+    initExactWorkerBackend().catch(() => {});
+  }
 }
 
-function sendExactWorkerRpc(type, payload = undefined, extra = undefined, transfer = undefined) {
+function resolveExactRpcTimeoutMs(type, overrideMs) {
+  if (overrideMs !== undefined) {
+    const ms = Number(overrideMs);
+    return Number.isFinite(ms) && ms >= 0 ? ms : 0;
+  }
+  const configured = exactWatchdogTimeouts[type];
+  return Number.isFinite(configured) && configured >= 0 ? configured : 0;
+}
+
+function sendExactWorkerRpc(type, payload = undefined, extra = undefined, transfer = undefined, opts = undefined) {
   return new Promise((resolve, reject) => {
-    if (!exactWorker) {
+    const targetWorker = exactWorker;
+    if (!targetWorker) {
       reject(new Error('Exact 3D worker is not initialized'));
       return;
     }
     const id = nextRpcId++;
-    exactInflightRpcs.set(id, { resolve, reject });
+    const timeoutMs = resolveExactRpcTimeoutMs(type, opts?.timeoutMs);
+    let timer = null;
+    if (timeoutMs > 0) {
+      timer = setTimeout(() => {
+        const current = exactInflightRpcs.get(id);
+        if (!current || exactWorker !== targetWorker) return;
+        const shouldRespawn = type !== 'init';
+        const err = new Error(
+          `Exact 3D worker timed out after ${timeoutMs}ms during ${type}${shouldRespawn ? '; terminating and respawning worker' : ''}`
+        );
+        err.code = 'EXACT_WORKER_TIMEOUT';
+        err.rpcType = type;
+        err.timeoutMs = timeoutMs;
+        err.workerRespawned = shouldRespawn;
+        err._exactWarnLogged = true;
+        console.warn('[ClearNC Exact3D]', err.message);
+        teardownExactWorker(err, { respawn: shouldRespawn });
+      }, timeoutMs);
+    }
+    exactInflightRpcs.set(id, { resolve, reject, timer, type });
     try {
       const msg = {
         id,
@@ -202,11 +297,15 @@ function sendExactWorkerRpc(type, payload = undefined, extra = undefined, transf
         ...(extra || {}),
       };
       if (Array.isArray(transfer) && transfer.length > 0) {
-        exactWorker.postMessage(msg, transfer);
+        targetWorker.postMessage(msg, transfer);
       } else {
-        exactWorker.postMessage(msg);
+        targetWorker.postMessage(msg);
       }
     } catch (err) {
+      const entry = exactInflightRpcs.get(id);
+      if (entry?.timer !== null && entry?.timer !== undefined) {
+        clearTimeout(entry.timer);
+      }
       exactInflightRpcs.delete(id);
       reject(err);
     }
@@ -233,11 +332,16 @@ async function initExactWorkerBackend() {
     }
 
     exactWorker = worker;
+    exactWorkerEpoch += 1;
 
     worker.addEventListener('message', (event) => {
+      if (exactWorker !== worker) return;
       const msg = event.data || {};
       const entry = exactInflightRpcs.get(msg.id);
       if (!entry) return;
+      if (entry.timer !== null && entry.timer !== undefined) {
+        clearTimeout(entry.timer);
+      }
       exactInflightRpcs.delete(msg.id);
       if (msg.type === 'error') {
         entry.reject(new Error(msg.error || 'Exact 3D worker error'));
@@ -247,25 +351,62 @@ async function initExactWorkerBackend() {
     });
 
     worker.addEventListener('error', (event) => {
+      if (exactWorker !== worker) return;
       const detail = event?.message || 'Exact 3D worker runtime error';
-      teardownExactWorker(new Error(detail));
+      const err = new Error(detail);
+      err.code = 'EXACT_WORKER_RESET';
+      err.workerRespawned = false;
+      teardownExactWorker(err, { respawn: false });
     });
 
     worker.addEventListener('messageerror', () => {
-      teardownExactWorker(new Error('Exact 3D worker message serialization error'));
+      if (exactWorker !== worker) return;
+      const err = new Error('Exact 3D worker message serialization error');
+      err.code = 'EXACT_WORKER_RESET';
+      err.workerRespawned = false;
+      teardownExactWorker(err, { respawn: false });
     });
 
     try {
       await sendExactWorkerRpc('init');
-      return Boolean(exactWorker);
+      return exactWorker === worker;
     } catch (_err) {
-      teardownExactWorker(_err);
+      if (exactWorker === worker) {
+        teardownExactWorker(_err, { respawn: false });
+      }
       exactWorkerDisabled = true;
       return false;
     }
   })();
 
   return exactWorkerReadyPromise;
+}
+
+async function resolveWorkerSessionId(clientSessionId) {
+  const sid = clientSessionId >>> 0;
+  const entry = exactSessionRegistry.get(sid);
+  if (!entry) return sid;
+  if (entry.workerEpoch === exactWorkerEpoch && entry.workerSessionId > 0) {
+    return entry.workerSessionId;
+  }
+  if (!entry.rehydratePromise) {
+    const targetEpoch = exactWorkerEpoch;
+    entry.rehydratePromise = (async () => {
+      const res = await sendExactWorkerRpc('exact_session_create', entry.payload);
+      if (res?.unsupported || !res?.sessionId) {
+        throw new Error('Failed to re-create Exact 3D session after worker respawn');
+      }
+      const nextWorkerSid = res.sessionId >>> 0;
+      if (exactSessionRegistry.get(sid) === entry && exactWorkerEpoch === targetEpoch) {
+        entry.workerSessionId = nextWorkerSid;
+        entry.workerEpoch = targetEpoch;
+      }
+      return nextWorkerSid;
+    })().finally(() => {
+      entry.rehydratePromise = null;
+    });
+  }
+  return entry.rehydratePromise;
 }
 
 /* ===== DIRECT IN-THREAD WASM FALLBACK ===== */
@@ -427,7 +568,9 @@ export function terminateWorker() {
     pendingExactEval.resolve(null);
     pendingExactEval = null;
   }
-  teardownExactWorker(new Error('Exact 3D worker terminated by caller'));
+  exactSessionRegistry.clear();
+  exactWorkerDisabled = false;
+  teardownExactWorker(new Error('Exact 3D worker terminated by caller'), { respawn: false });
   teardownWorker(new Error('Compiler worker terminated by caller'));
 }
 
@@ -743,7 +886,11 @@ function copyDirectExactBinary(ex, ptr) {
 async function executeRawExactEval(params) {
   await initWasm();
   if (activeMode === 'worker' && (await initExactWorkerBackend()) && exactWorker) {
-    const res = await sendExactWorkerRpc('exact_eval_frame', params);
+    const workerSessionId = await resolveWorkerSessionId(params.sessionId);
+    const res = await sendExactWorkerRpc('exact_eval_frame', {
+      ...params,
+      sessionId: workerSessionId,
+    });
     if (res?.unsupported || !res?.buffer) return null;
     return res.buffer;
   }
@@ -768,29 +915,27 @@ async function executeRawExactEval(params) {
   }
 }
 
+function finishExactEvalJob(job, ok, value) {
+  if (activeExactEval === job) {
+    const next = pendingExactEval;
+    activeExactEval = null;
+    pendingExactEval = null;
+    if (next) {
+      startExactEvalJob(next);
+    }
+  }
+  if (ok) {
+    job.resolve(value);
+  } else {
+    job.reject(value);
+  }
+}
+
 function startExactEvalJob(job) {
   activeExactEval = job;
   executeRawExactEval(job.params).then(
-    (buffer) => {
-      const finished = activeExactEval;
-      const next = pendingExactEval;
-      activeExactEval = null;
-      pendingExactEval = null;
-      if (next) {
-        startExactEvalJob(next);
-      }
-      finished.resolve(buffer);
-    },
-    (err) => {
-      const finished = activeExactEval;
-      const next = pendingExactEval;
-      activeExactEval = null;
-      pendingExactEval = null;
-      if (next) {
-        startExactEvalJob(next);
-      }
-      finished.reject(err);
-    }
+    (buffer) => finishExactEvalJob(job, true, buffer),
+    (err) => finishExactEvalJob(job, false, err)
   );
 }
 
@@ -802,12 +947,29 @@ export async function createExactSession(req) {
   await initWasm();
   const payload = normalizeCompilePayload(req ?? {});
   if (activeMode === 'worker' && (await initExactWorkerBackend()) && exactWorker) {
+    const epochAtCreate = exactWorkerEpoch;
     const res = await sendExactWorkerRpc('exact_session_create', payload);
     if (res?.unsupported) {
       return { sessionId: 0, setupCount: 0, unsupported: true };
     }
+    const workerSessionId = res.sessionId >>> 0;
+    let clientSessionId = workerSessionId;
+    if (clientSessionId > 0) {
+      if (exactSessionRegistry.has(clientSessionId)) {
+        clientSessionId = nextFallbackExactSessionId++;
+        while (exactSessionRegistry.has(clientSessionId)) {
+          clientSessionId = nextFallbackExactSessionId++;
+        }
+      }
+      exactSessionRegistry.set(clientSessionId, {
+        payload,
+        workerSessionId,
+        workerEpoch: epochAtCreate,
+        rehydratePromise: null,
+      });
+    }
     return {
-      sessionId: res.sessionId >>> 0,
+      sessionId: clientSessionId,
       setupCount: res.setupCount >>> 0,
     };
   }
@@ -914,10 +1076,11 @@ export async function computeExactStepDeviation(
   }
 
   if (activeMode === 'worker' && (await initExactWorkerBackend()) && exactWorker) {
+    const workerSessionId = await resolveWorkerSessionId(sessionId);
     const res = await sendExactWorkerRpc(
       'exact_step_deviation',
       {
-        sessionId: sessionId >>> 0,
+        sessionId: workerSessionId,
         setupIdx: setupIdx >>> 0,
         segIdx: segIdx >>> 0,
         stepTris: f32,
@@ -981,8 +1144,15 @@ export async function freeExactSession(sessionId) {
     pendingExactEval.resolve(null);
     pendingExactEval = null;
   }
+  const entry = exactSessionRegistry.get(sid);
+  exactSessionRegistry.delete(sid);
   if (exactWorker) {
-    await sendExactWorkerRpc('exact_session_free', { sessionId: sid });
+    if (entry && entry.workerEpoch !== exactWorkerEpoch) {
+      return;
+    }
+    await sendExactWorkerRpc('exact_session_free', {
+      sessionId: entry ? entry.workerSessionId : sid,
+    });
     return;
   }
   if (activeMode === 'none') return;
@@ -1078,6 +1248,8 @@ export const ClearNCWasmClient = {
   initClearncWasm,
   isUsingWorker,
   isUsingExactWorker,
+  getExactWorkerTimeouts,
+  setExactWorkerTimeouts,
   hasClearncHttpServer,
   terminateWorker,
   getSchema,
