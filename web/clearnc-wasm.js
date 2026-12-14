@@ -34,6 +34,20 @@ let nextRpcId = 1;
 /** @type {Map<number, { resolve: Function, reject: Function }>} */
 const inflightRpcs = new Map();
 
+/**
+ * Dedicated lazily-initialized Web Worker for Exact 3D session & frame streaming.
+ * Reuses `./clearnc-compiler-worker.js` so `compileFull` and `certify` on `compilerWorker`
+ * can NEVER head-of-line block `exact_session_create`, `exact_eval_frame`,
+ * `exact_step_deviation`, or `exact_session_free`.
+ * @type {Worker | null}
+ */
+let exactWorker = null;
+let exactWorkerDisabled = false;
+/** @type {Promise<boolean> | null} */
+let exactWorkerReadyPromise = null;
+/** @type {Map<number, { resolve: Function, reject: Function }>} */
+const exactInflightRpcs = new Map();
+
 /* ===== DIRECT IN-THREAD FALLBACK STATE ===== */
 
 /** @type {WebAssembly.Module | null} */
@@ -153,6 +167,107 @@ async function initWorkerBackend() {
   }
 }
 
+function teardownExactWorker(reason) {
+  const w = exactWorker;
+  exactWorker = null;
+  exactWorkerReadyPromise = null;
+  if (w) {
+    try {
+      w.terminate();
+    } catch (_e) {
+      /* ignore */
+    }
+  }
+  const err = reason instanceof Error ? reason : new Error(String(reason || 'Exact 3D worker terminated'));
+  for (const [, entry] of exactInflightRpcs) {
+    entry.reject(err);
+  }
+  exactInflightRpcs.clear();
+}
+
+function sendExactWorkerRpc(type, payload = undefined, extra = undefined, transfer = undefined) {
+  return new Promise((resolve, reject) => {
+    if (!exactWorker) {
+      reject(new Error('Exact 3D worker is not initialized'));
+      return;
+    }
+    const id = nextRpcId++;
+    exactInflightRpcs.set(id, { resolve, reject });
+    try {
+      const msg = {
+        id,
+        type,
+        payload,
+        wasmUrl: wasmUrlObj.href,
+        ...(extra || {}),
+      };
+      if (Array.isArray(transfer) && transfer.length > 0) {
+        exactWorker.postMessage(msg, transfer);
+      } else {
+        exactWorker.postMessage(msg);
+      }
+    } catch (err) {
+      exactInflightRpcs.delete(id);
+      reject(err);
+    }
+  });
+}
+
+async function initExactWorkerBackend() {
+  if (workerDisabled || exactWorkerDisabled || typeof Worker === 'undefined') {
+    return false;
+  }
+  if (exactWorker && exactWorkerReadyPromise) {
+    return exactWorkerReadyPromise;
+  }
+
+  exactWorkerReadyPromise = (async () => {
+    let worker;
+    try {
+      const workerUrl = new URL(`./clearnc-compiler-worker.js${assetQuery}`, import.meta.url);
+      worker = new Worker(workerUrl, { type: 'module' });
+    } catch (_err) {
+      exactWorkerDisabled = true;
+      exactWorkerReadyPromise = null;
+      return false;
+    }
+
+    exactWorker = worker;
+
+    worker.addEventListener('message', (event) => {
+      const msg = event.data || {};
+      const entry = exactInflightRpcs.get(msg.id);
+      if (!entry) return;
+      exactInflightRpcs.delete(msg.id);
+      if (msg.type === 'error') {
+        entry.reject(new Error(msg.error || 'Exact 3D worker error'));
+      } else {
+        entry.resolve(msg);
+      }
+    });
+
+    worker.addEventListener('error', (event) => {
+      const detail = event?.message || 'Exact 3D worker runtime error';
+      teardownExactWorker(new Error(detail));
+    });
+
+    worker.addEventListener('messageerror', () => {
+      teardownExactWorker(new Error('Exact 3D worker message serialization error'));
+    });
+
+    try {
+      await sendExactWorkerRpc('init');
+      return Boolean(exactWorker);
+    } catch (_err) {
+      teardownExactWorker(_err);
+      exactWorkerDisabled = true;
+      return false;
+    }
+  })();
+
+  return exactWorkerReadyPromise;
+}
+
 /* ===== DIRECT IN-THREAD WASM FALLBACK ===== */
 
 function validateDirectExports(ex) {
@@ -188,14 +303,14 @@ async function loadWasmBytesDirect() {
 
 async function initDirectWasm() {
   if (directInstance) {
-    activeMode = 'direct';
+    if (!compilerWorker) activeMode = 'direct';
     return directInstance.exports;
   }
   if (directModule) {
     const instance = await WebAssembly.instantiate(directModule, {});
     validateDirectExports(instance.exports);
     directInstance = instance;
-    activeMode = 'direct';
+    if (!compilerWorker) activeMode = 'direct';
     return instance.exports;
   }
   if (!directReadyPromise) {
@@ -206,7 +321,7 @@ async function initDirectWasm() {
       validateDirectExports(instance.exports);
       directModule = module;
       directInstance = instance;
-      activeMode = 'direct';
+      if (!compilerWorker) activeMode = 'direct';
       return instance.exports;
     })().catch((err) => {
       directReadyPromise = null;
@@ -287,6 +402,10 @@ export function isUsingWorker() {
   return activeMode === 'worker' && Boolean(compilerWorker);
 }
 
+export function isUsingExactWorker() {
+  return Boolean(exactWorker);
+}
+
 /**
  * Returns true if the page was served by `clearnc serve` (detected cleanly via the
  * `X-ClearNC-Server` response header on the `examples.json` fetch, with zero extra requests
@@ -304,6 +423,11 @@ export function terminateWorker() {
   if (activeCompile) {
     activeCompile.superseded = true;
   }
+  if (pendingExactEval) {
+    pendingExactEval.resolve(null);
+    pendingExactEval = null;
+  }
+  teardownExactWorker(new Error('Exact 3D worker terminated by caller'));
   teardownWorker(new Error('Compiler worker terminated by caller'));
 }
 
@@ -618,8 +742,8 @@ function copyDirectExactBinary(ex, ptr) {
 
 async function executeRawExactEval(params) {
   await initWasm();
-  if (activeMode === 'worker' && compilerWorker) {
-    const res = await sendWorkerRpc('exact_eval_frame', params);
+  if (activeMode === 'worker' && (await initExactWorkerBackend()) && exactWorker) {
+    const res = await sendExactWorkerRpc('exact_eval_frame', params);
     if (res?.unsupported || !res?.buffer) return null;
     return res.buffer;
   }
@@ -677,8 +801,8 @@ function startExactEvalJob(job) {
 export async function createExactSession(req) {
   await initWasm();
   const payload = normalizeCompilePayload(req ?? {});
-  if (activeMode === 'worker' && compilerWorker) {
-    const res = await sendWorkerRpc('exact_session_create', payload);
+  if (activeMode === 'worker' && (await initExactWorkerBackend()) && exactWorker) {
+    const res = await sendExactWorkerRpc('exact_session_create', payload);
     if (res?.unsupported) {
       return { sessionId: 0, setupCount: 0, unsupported: true };
     }
@@ -789,8 +913,8 @@ export async function computeExactStepDeviation(
     f32 = new Float32Array(0);
   }
 
-  if (activeMode === 'worker' && compilerWorker) {
-    const res = await sendWorkerRpc(
+  if (activeMode === 'worker' && (await initExactWorkerBackend()) && exactWorker) {
+    const res = await sendExactWorkerRpc(
       'exact_step_deviation',
       {
         sessionId: sessionId >>> 0,
@@ -857,11 +981,11 @@ export async function freeExactSession(sessionId) {
     pendingExactEval.resolve(null);
     pendingExactEval = null;
   }
-  if (activeMode === 'none') return;
-  if (activeMode === 'worker' && compilerWorker) {
-    await sendWorkerRpc('exact_session_free', { sessionId: sid });
+  if (exactWorker) {
+    await sendExactWorkerRpc('exact_session_free', { sessionId: sid });
     return;
   }
+  if (activeMode === 'none') return;
   if (directInstance?.exports && typeof directInstance.exports.clearnc_exact_session_free === 'function') {
     directInstance.exports.clearnc_exact_session_free(sid);
   }
@@ -953,6 +1077,7 @@ export const ClearNCWasmClient = {
   initWasm,
   initClearncWasm,
   isUsingWorker,
+  isUsingExactWorker,
   hasClearncHttpServer,
   terminateWorker,
   getSchema,
