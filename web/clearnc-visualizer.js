@@ -16,7 +16,23 @@ import {
   buildLathe3DChuckJawsMesh,
   buildLathe3DTailstockMesh,
   evalLatheThreadGrooveFactor,
+  normalizeUnderSupportBox,
+  resolveUnderSupports,
+  filterActiveUnderSupports,
+  buildUnderSupportsCacheKey,
+  inferActiveStageName,
+  underSupportStageMatches,
 } from './clearnc-cad.js?v=0.25.7';
+
+export {
+  buildFixtureSolidAndEdgeMesh,
+  normalizeUnderSupportBox,
+  resolveUnderSupports,
+  filterActiveUnderSupports,
+  buildUnderSupportsCacheKey,
+  inferActiveStageName,
+  underSupportStageMatches,
+};
 import {
   decodeStepCadMesh,
   extractStepTrianglesFloat32,
@@ -1458,14 +1474,71 @@ function appendSolidBox3D(verts, x0, x1, y0, y1, z0, z1, r, g, b) {
 }
 
 /**
- * Build WebGL vertex buffer for opaque depth-buffered 3D workholding solids:
- * vise jaws (offset 0.05mm outward from stock skirt to prevent Z-fighting) and
- * active (non-released) strap clamps.
+ * Compute a deterministic fixture cache key for 3-Axis Mill WebGL solids/edges.
+ * Includes active `under_supports` geometry & stage state so live edits to `risers` / `parallels`
+ * immediately rebuild the 3D fixture mesh without a page reload.
  */
-function buildFixtureSolidMesh(M, fullCount) {
+export function buildMill3FixtureCacheKey(M, fxCount, {
+  simSource = 'plan',
+  setupIdx = 0,
+  theme = 'dark',
+  underSupports = null,
+  activeStageName = null,
+  setup = null,
+  sim = null,
+} = {}) {
+  const activeClampMask = Array.isArray(M.clamps)
+    ? M.clamps.map((cl) => ((cl.installed_at_segment != null && fxCount < cl.installed_at_segment) || (cl.released_at_segment != null && fxCount >= cl.released_at_segment) ? '0' : '1')).join('')
+    : '';
+  const activeToeMask = Array.isArray(M.toe_clamps)
+    ? M.toe_clamps.map((cl) => ((cl.installed_at_segment != null && fxCount < cl.installed_at_segment) || (cl.released_at_segment != null && fxCount >= cl.released_at_segment) ? '0' : '1')).join('')
+    : '';
+  const reseatedFlag = M.reseat_at_segment != null && fxCount >= M.reseat_at_segment ? '1' : '0';
+  const subplateTag = M.subplate ? `sp:${M.subplate.pins?.length || 0}:${M.subplate.z_top ?? ''}` : '';
+  const softJawTag = M.soft_jaw_contour ? `sj:${M.soft_jaw_depth_mm ?? ''}` : '';
+  const resolvedSupports = underSupports ?? resolveUnderSupports(M, setup, sim);
+  const underSupportTag = buildUnderSupportsCacheKey(resolvedSupports, fxCount, activeStageName, setup);
+  return [
+    simSource,
+    setupIdx,
+    theme,
+    M.workholding_type || '',
+    M.jaw_top_z_mm ?? '',
+    M.front_jaw_y_mm ?? '',
+    M.rear_jaw_y_mm ?? '',
+    M.parallels_top_z_mm ?? '',
+    M.vise_stop_x_mm ?? '',
+    reseatedFlag,
+    activeClampMask,
+    activeToeMask,
+    subplateTag,
+    softJawTag,
+    underSupportTag,
+    (M.stock_min || []).join(','),
+    (M.stock_max || []).join(','),
+  ].join('|');
+}
+
+/**
+ * Build WebGL vertex buffer for opaque depth-buffered 3D workholding solids:
+ * under-part risers/parallels, vise jaws (offset 0.05mm outward from stock skirt to prevent Z-fighting),
+ * and active (non-released) strap clamps.
+ */
+function buildFixtureSolidMesh(M, fullCount, opts = null) {
   const verts = [];
   const [xMin, yMin, zMin] = M.stock_min;
   const [xMax, yMax, zMax] = M.stock_max;
+
+  // Under-part risers / parallels / stage supports (machined steel-slate #64748b / #475569)
+  const rawUnderSupports = opts?.underSupports ?? resolveUnderSupports(M, opts?.setup ?? null, opts?.sim ?? null);
+  const activeUnderSupports = filterActiveUnderSupports(rawUnderSupports, {
+    fxCount: fullCount,
+    activeStageName: opts?.activeStageName ?? null,
+    setup: opts?.setup ?? null,
+  });
+  for (const sup of activeUnderSupports) {
+    appendSolidBox3D(verts, sup.x_min, sup.x_max, sup.y_min, sup.y_max, sup.z_bottom, sup.z_top, 0.392, 0.455, 0.545);
+  }
 
   // Vise jaws (matte dark-bronze / anodized industrial orange-steel)
   if (M.jaw_top_z_mm != null && M.workholding_type === 'vise') {
@@ -3903,6 +3976,7 @@ export class ClearNCVisualizer {
             <span class="viz-leg" data-leg="probe"><i style="background:#e879f9"></i>Probe</span>
             <span class="viz-leg" data-leg="rtcp" style="display:none;"><i style="background:#a78bfa"></i>5X RTCP</span>
             <span class="viz-leg" data-leg="fixture"><i style="background:#fb923c"></i>Clamp/Jaw</span>
+            <span class="viz-leg" data-leg="under-support" style="display:none;"><i style="background:#64748b"></i>Riser/Support</span>
             <span class="viz-leg" data-leg="crash" style="display:none;"><i style="background:#ef4444"></i>Crash</span>
             <span class="viz-leg" data-leg="gouge" style="display:none;"><i style="background:#ec4899"></i>Gouge</span>
             <span class="viz-leg" data-leg="targetcad" style="display:none;"><i style="background:#22d3ee"></i>STEP Overlay</span>
@@ -5687,7 +5761,9 @@ export class ClearNCVisualizer {
       push('#38bdf8', 'Cycle');
       push(isMill5 ? '#a78bfa' : '#e879f9', isMill5 ? '5X RTCP' : 'Probe');
     }
+    const hasUnderSupports = resolveUnderSupports(setup?.mill, setup, sim).length > 0;
     if (!compact || this.showFixtures) push('#fb923c', compact ? 'Clamp' : 'Clamp/Jaw');
+    if (this.showFixtures && hasUnderSupports) push('#64748b', compact ? 'Riser' : 'Riser/Support');
     push('#64748b', compact ? 'Solid' : 'Machined Solid');
     if (!compact || collCount > 0) push('#ef4444', collCount > 0 ? `Crash (${collCount})` : 'Crash/Gouge');
     if (gougeCount > 0) push('#ec4899', `Gouge (${gougeCount})`);
@@ -6943,6 +7019,7 @@ export class ClearNCVisualizer {
     const hasMesh = Boolean(this.targetCadMesh && (this.targetCadMesh.positions_f32_b64 || this.targetCadMesh.pos_f32_b64 || this.targetCadMesh.triangles));
     const hasDev = Boolean(this.stepDeviation?.available || (hasMesh && this._exactClient && this._exactSessionId > 0));
 
+    const hasUnderSupports = resolveUnderSupports(setup?.mill, setup, sim).length > 0;
     const rules = {
       cut: this.showToolpaths && !isCompare,
       'cmp-plan': this.showToolpaths && isCompare,
@@ -6956,6 +7033,7 @@ export class ClearNCVisualizer {
       probe: this.showToolpaths && !isMill5,
       rtcp: this.showToolpaths && isMill5,
       fixture: this.showFixtures,
+      'under-support': this.showFixtures && hasUnderSupports,
       crash: hasCollisions,
       gouge: hasGouges,
       targetcad: hasMesh && this.showTargetCad,
@@ -13261,6 +13339,9 @@ export class ClearNCVisualizer {
     );
     let millGlTool = null;
 
+    const underSupports = resolveUnderSupports(M, setup, this.simulation);
+    const activeUnderSupports = filterActiveUnderSupports(underSupports, { fxCount, setup });
+
     // 1. Hardware-Accelerated WebGL Exact Solid Mesh + Crisp Dark CAD Edges (with graceful legacy fallback)
     if (useWebGL && this.gl && (useExactM3 || useVolumetric3D || useCadSolid || heights)) {
       const gl = this.gl;
@@ -13337,37 +13418,22 @@ export class ClearNCVisualizer {
         }
       }
 
-      // 1b. Hardware Depth-Buffered Workholding Solids + Crisp Dark Edges (all 5 multi-setup plans)
+      // 1b. Hardware Depth-Buffered Workholding Solids + Crisp Dark Edges (all 5 multi-setup plans + under-part risers/parallels)
       // Uses fxCount so unconfirmed checkpoint transitions stay in their BEFORE state until confirmed!
-      const activeClampMask = Array.isArray(M.clamps)
-        ? M.clamps.map((cl) => ((cl.installed_at_segment != null && fxCount < cl.installed_at_segment) || (cl.released_at_segment != null && fxCount >= cl.released_at_segment) ? '0' : '1')).join('')
-        : '';
-      const activeToeMask = Array.isArray(M.toe_clamps)
-        ? M.toe_clamps.map((cl) => ((cl.installed_at_segment != null && fxCount < cl.installed_at_segment) || (cl.released_at_segment != null && fxCount >= cl.released_at_segment) ? '0' : '1')).join('')
-        : '';
-      const reseatedFlag = M.reseat_at_segment != null && fxCount >= M.reseat_at_segment ? '1' : '0';
-      const subplateTag = M.subplate ? `sp:${M.subplate.pins?.length || 0}:${M.subplate.z_top ?? ''}` : '';
-      const softJawTag = M.soft_jaw_contour ? `sj:${M.soft_jaw_depth_mm ?? ''}` : '';
-      const fixtureKey = [
-        this.simSource,
-        this.setupIdx,
-        this.theme,
-        M.workholding_type || '',
-        M.jaw_top_z_mm ?? '',
-        M.front_jaw_y_mm ?? '',
-        M.rear_jaw_y_mm ?? '',
-        M.parallels_top_z_mm ?? '',
-        M.vise_stop_x_mm ?? '',
-        reseatedFlag,
-        activeClampMask,
-        activeToeMask,
-        subplateTag,
-        softJawTag,
-        M.stock_min.join(','),
-        M.stock_max.join(','),
-      ].join('|');
+      const fixtureKey = buildMill3FixtureCacheKey(M, fxCount, {
+        simSource: this.simSource,
+        setupIdx: this.setupIdx,
+        theme: this.theme,
+        underSupports,
+        setup,
+        sim: this.simulation,
+      });
       if (this._glFixtureKey !== fixtureKey) {
-        const fxBuilt = buildFixtureSolidAndEdgeMesh(M, fxCount, this.theme);
+        const fxBuilt = buildFixtureSolidAndEdgeMesh(M, fxCount, this.theme, {
+          underSupports,
+          setup,
+          sim: this.simulation,
+        });
         gl.bindBuffer(gl.ARRAY_BUFFER, this._glFixtureVbo);
         gl.bufferData(gl.ARRAY_BUFFER, fxBuilt.triData, gl.STATIC_DRAW);
         this._glFixtureVertexCount = fxBuilt.triCount;
@@ -13430,6 +13496,29 @@ export class ClearNCVisualizer {
         xMin, xMax, yMin, yMax, zMin, zMax,
         isDark ? 'rgba(148, 163, 184, 0.34)' : 'rgba(71, 85, 105, 0.36)'
       );
+    }
+
+    // 3a. Under-Part Risers / Parallels / Stage Support labels (and 2D boxes ONLY in non-WebGL fallback)
+    if (this.showFixtures && activeUnderSupports.length > 0) {
+      for (const sup of activeUnderSupports) {
+        if (!useWebGL) {
+          this._drawBox3D(
+            ctx,
+            project,
+            sup.x_min, sup.x_max, sup.y_min, sup.y_max,
+            sup.z_bottom, sup.z_top,
+            isDark ? 'rgba(100, 116, 139, 0.30)' : 'rgba(71, 85, 105, 0.24)',
+            isDark ? '#64748b' : '#475569'
+          );
+        }
+        const lbl = sup.stage_name ? `${sup.name} (${sup.stage_name})` : sup.name;
+        const lblPt = project((sup.x_min + sup.x_max) * 0.5, sup.y_min, sup.z_bottom - 1.5);
+        ctx.save();
+        ctx.fillStyle = isDark ? '#94a3b8' : '#475569';
+        ctx.font = '600 10px monospace';
+        ctx.fillText(lbl, lblPt[0] - Math.min(48, lbl.length * 3), lblPt[1] + 10);
+        ctx.restore();
+      }
     }
 
     // 3. Strap Clamp & Toe Clamp labels (and 2D boxes ONLY in non-WebGL fallback)
@@ -13699,6 +13788,9 @@ export class ClearNCVisualizer {
       cam: { cx, cy, cz, cosY, sinY, cosP, sinP, centerX, centerY, scale },
       project,
       M,
+      setup,
+      sim: this.simulation,
+      underSupports,
       fxCount,
       showFixtures: this.showFixtures,
       getHeights: () => heights || this._getMillHeightsAt(setup, fullCount),
