@@ -9,12 +9,14 @@ import {
   MILL_TOOL_CATEGORIES,
   LATHE_TOOL_TYPES,
   TOOL_MATERIALS,
+  UDRILL_METRIC_PRESETS,
   MATERIAL_PRESETS,
   MILL_WORKHOLDING_TYPES,
   LATHE_CHUCK_TYPES,
   isLatheFlavor,
   sanitizeTool,
   validateTool,
+  createUDrillFromPreset,
   exportToolCribJson,
   importToolCribJson,
 } from './clearnc-tooling.js?v=0.25.4';
@@ -61,6 +63,17 @@ function fmtToolCode(tool, flavor) {
 
 function fmtToolGeometry(tool, flavor) {
   if (isLatheFlavor(flavor)) {
+    if (tool.type === 'u_drill') {
+      const bits = [
+        `Ø${tool.diameter_mm}mm`,
+        `${tool.angle_deg || 180}° Flat`,
+        `${tool.insert_count || tool.flutes || 2} Inserts`,
+      ];
+      if (tool.max_depth_mm) bits.push(`depth ${tool.max_depth_mm}`);
+      if (tool.through_coolant !== false) bits.push('TSC');
+      if (tool.nose_rad_mm) bits.push(`R${tool.nose_rad_mm}`);
+      return bits.join(' · ');
+    }
     const bits = [];
     if (tool.diameter_mm) {
       bits.push(tool.body_dia_mm ? `Ø${tool.diameter_mm}×Ø${tool.body_dia_mm}` : `Ø${tool.diameter_mm}`);
@@ -75,10 +88,22 @@ function fmtToolGeometry(tool, flavor) {
     bits.push(`${handTag}${mountTag} · tip ${tool.tip_direction}`);
     return bits.join(' · ');
   }
+  if (tool.category === 'u_drill') {
+    const bits = [
+      `Ø${tool.diameter_mm}mm`,
+      `${tool.angle_deg || 180}° Flat`,
+      `${tool.insert_count || tool.flutes || 2} Inserts`,
+      `FL ${tool.flute_length_mm}`,
+      `reach ${tool.reach_mm}`,
+    ];
+    if (tool.through_coolant !== false) bits.push('TSC');
+    bits.push('Indexable');
+    return bits.join(' · ');
+  }
   const bits = [`Ø${tool.diameter_mm}mm`, `${tool.flutes}F`, `FL ${tool.flute_length_mm}`, `reach ${tool.reach_mm}`];
   if (tool.angle_deg) bits.push(`${tool.angle_deg}°`);
   if (tool.pitch_mm) bits.push(`P${tool.pitch_mm}`);
-  bits.push(tool.tool_material === 'hss' ? 'HSS' : 'Carbide');
+  bits.push(tool.tool_material === 'hss' ? 'HSS' : tool.tool_material === 'indexable' ? 'Indexable' : 'Carbide');
   return bits.join(' · ');
 }
 
@@ -317,6 +342,7 @@ export function openToolsAndSetupModal(
     const lathe = isLatheFlavor(flavor);
     const categories = lathe ? LATHE_TOOL_TYPES : MILL_TOOL_CATEGORIES;
     const isNew = editingIndex === -1;
+    const isUDrill = (lathe ? tool.type : tool.category) === 'u_drill';
 
     return `
       <form class="tc-editor" data-el="tc-tool-form">
@@ -328,6 +354,25 @@ export function openToolsAndSetupModal(
         ${
           formErrors.length > 0
             ? `<div class="tc-err-box">${formErrors.map((e) => `<div>&bull; ${escapeHtml(e)}</div>`).join('')}</div>`
+            : ''
+        }
+
+        ${
+          isUDrill
+            ? `
+              <div class="tc-udrill-preset-bar" style="margin:6px 0 10px;padding:8px 10px;border:1px solid var(--border,#334155);border-radius:6px;background:rgba(245,158,11,0.08);">
+                <div style="font-size:11px;font-weight:600;margin-bottom:6px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                  <span>Indexable U-Drill Metric Presets</span>
+                  <span style="font-weight:400;opacity:0.85;">Flat 180° Nose &middot; 2 Carbide Inserts &middot; Through-Coolant (TSC)${lathe ? ' &middot; Eccentric Boring Ready' : ''}</span>
+                </div>
+                <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                  ${UDRILL_METRIC_PRESETS.map(
+                    (p) =>
+                      `<button type="button" class="ws-mini-btn" data-tc-udrill-preset="${escapeHtml(p.id)}" title="${escapeHtml(p.name)}">${escapeHtml(p.label)}</button>`
+                  ).join('')}
+                </div>
+              </div>
+            `
             : ''
         }
 
@@ -408,7 +453,7 @@ export function openToolsAndSetupModal(
                 </label>
                 <label class="tc-field">
                   <span>Included Angle (°)</span>
-                  <input type="number" name="angle_deg" min="10" max="179" step="1" value="${tool.angle_deg ?? ''}" placeholder="60 (center) / 118 (drill)" />
+                  <input type="number" name="angle_deg" min="10" max="180" step="1" value="${tool.angle_deg ?? ''}" placeholder="60 (center) / 118 (drill) / 180 (U-drill)" />
                 </label>
                 <label class="tc-field">
                   <span>Center Drill Body Ø (mm)</span>
@@ -474,7 +519,7 @@ export function openToolsAndSetupModal(
                 </label>
                 <label class="tc-field">
                   <span>Included Angle (°)</span>
-                  <input type="number" name="angle_deg" min="10" max="179" step="1" value="${tool.angle_deg ?? ''}" placeholder="60 / 90 / 118" />
+                  <input type="number" name="angle_deg" min="10" max="180" step="1" value="${tool.angle_deg ?? ''}" placeholder="60 / 90 / 118 / 180" />
                 </label>
                 <label class="tc-field">
                   <span>Tap Pitch (mm, taps only)</span>
@@ -1001,6 +1046,45 @@ export function openToolsAndSetupModal(
     });
 
     const form = backdrop.querySelector('[data-el="tc-tool-form"]');
+    const typeSelect = form?.querySelector('select[name="type"], select[name="category"]');
+    typeSelect?.addEventListener('change', () => {
+      if (!draftTool) return;
+      const nextKind = typeSelect.value;
+      const lathe = isLatheFlavor(activeFlavor);
+      const slot = Number(form.querySelector('input[name="tool_number"]')?.value || draftTool.tool_number || 1);
+      if (nextKind === 'u_drill') {
+        const presetTool = createUDrillFromPreset('udrill_20_3d', activeFlavor, slot);
+        draftTool = {
+          ...presetTool,
+          referenced: Boolean(form.querySelector('input[name="referenced"]')?.checked),
+        };
+      } else {
+        draftTool = {
+          ...draftTool,
+          ...(lathe ? { type: nextKind } : { category: nextKind }),
+        };
+      }
+      render();
+    });
+
+    backdrop.querySelectorAll('[data-tc-udrill-preset]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const presetId = btn.dataset.tcUdrillPreset;
+        const slot = Number(form?.querySelector('input[name="tool_number"]')?.value || draftTool?.tool_number || 1);
+        const hOff = Number(form?.querySelector('input[name="length_offset_number"]')?.value || slot);
+        const dOff = Number(form?.querySelector('input[name="diameter_offset_number"]')?.value || slot);
+        const presetTool = createUDrillFromPreset(presetId, activeFlavor, slot);
+        draftTool = {
+          ...presetTool,
+          length_offset_number: Number.isFinite(hOff) && hOff >= 1 ? hOff : slot,
+          ...(isLatheFlavor(activeFlavor) ? {} : { diameter_offset_number: Number.isFinite(dOff) && dOff >= 1 ? dOff : slot }),
+          referenced: Boolean(form?.querySelector('input[name="referenced"]')?.checked),
+        };
+        formErrors = [];
+        render();
+      });
+    });
+
     form?.addEventListener('submit', async (e) => {
       e.preventDefault();
       const crib = getActiveCrib();

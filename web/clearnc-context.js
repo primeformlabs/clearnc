@@ -112,6 +112,8 @@ const STOCK_FIELDS_LATHE = [
   { name: 'orientation', defaultVal: 'spindle_axis', required: false, desc: 'Bar stock orientation', triggerValues: true },
 ];
 
+const UDRILL_TYPE_DESC = 'Indexable insert U-drill — flat-bottom, continuous feed + through-coolant, no spot drill; supports slight eccentric boring on lathe';
+
 const TOOL_TYPES_MILL = [
   { name: 'face_mill', desc: 'Indexable face mill for planar surfacing' },
   { name: 'flat_end_mill', desc: 'Square-shoulder flat end mill' },
@@ -120,6 +122,8 @@ const TOOL_TYPES_MILL = [
   { name: 'chamfer_mill', desc: '90-degree chamfer / edge-break mill' },
   { name: 'spot_drill', desc: 'Spotting drill / countersink cone' },
   { name: 'twist_drill', desc: 'Helical twist drill for holes' },
+  { name: 'u_drill', desc: UDRILL_TYPE_DESC },
+  { name: 'indexable_drill', desc: UDRILL_TYPE_DESC },
   { name: 'reamer', desc: 'Precision H7 finishing reamer' },
   { name: 'tap', desc: 'Rigid thread cutting tap' },
   { name: 'boring_bar', desc: 'Single-point fine boring head' },
@@ -136,6 +140,8 @@ const TOOL_TYPES_LATHE = [
   { name: 'part_off', desc: 'Parting / cutoff blade' },
   { name: 'center_drill', desc: 'Centerline spotting / center drill' },
   { name: 'twist_drill', desc: 'Centerline twist drill' },
+  { name: 'u_drill', desc: UDRILL_TYPE_DESC },
+  { name: 'indexable_drill', desc: UDRILL_TYPE_DESC },
   { name: 'reamer', desc: 'Centerline finishing reamer' },
   { name: 'tap', desc: 'Centerline rigid tap' },
 ];
@@ -147,6 +153,30 @@ function getToolFieldsForType(toolType, flavor) {
     { name: isLathe ? 'station' : 'pocket', defaultVal: '1', required: false, desc: isLathe ? 'Turret station number' : 'ATC magazine pocket number' },
     { name: 'referenced', defaultVal: 'false', required: false, desc: 'Set false if tool offset is not yet taught on machine (auto-generates a one-time Tool Setup G-code program)', triggerValues: true },
   ];
+
+  if (toolType === 'u_drill' || toolType === 'indexable_drill') {
+    return [
+      ...base,
+      { name: 'dia', defaultVal: '20mm', required: true, desc: 'Indexable U-drill cutting diameter (e.g. 16mm, 20mm, 25mm, 32mm)' },
+      { name: 'flutes', defaultVal: '2', required: false, desc: 'Number of indexable carbide inserts (2: inner + peripheral)' },
+      { name: 'flute_len', defaultVal: '60mm', required: false, desc: 'Fluted drilling depth capacity (3×D–4×D, max 5×D)' },
+      { name: 'reach', defaultVal: '72mm', required: false, desc: 'Total overhang / usable stickout below flange or holder' },
+      { name: 'max_depth', defaultVal: '60mm', required: false, desc: 'Maximum axial drilling depth (typically 3×D–5×D)' },
+      { name: 'shank_dia', defaultVal: '25mm', required: false, desc: 'Cylindrical / Weldon flanged shank diameter' },
+      ...(isLathe
+        ? [
+            { name: 'max_reach', defaultVal: '72mm', required: false, desc: 'Maximum axial reach for lathe drilling or eccentric boring' },
+            { name: 'nose_rad', defaultVal: '0.4mm', required: false, desc: 'Peripheral carbide insert corner nose radius (for eccentric boring)' },
+          ]
+        : [
+            { name: 'holder_dia', defaultVal: '48mm', required: false, desc: 'Flange collar / tool holder outer diameter' },
+            { name: 'holder_len', defaultVal: '50mm', required: false, desc: 'Tool holder body length above shank' },
+            { name: 'gauge_len', defaultVal: '125mm', required: false, desc: 'Spindle gauge line to flat 180° nose tip length' },
+          ]),
+      { name: 'material', defaultVal: 'indexable', required: false, desc: 'Tool substrate (indexable carbide inserts)', triggerValues: true },
+      { name: 'coolant_type', defaultVal: 'tsc', required: false, desc: 'Coolant delivery capability (tsc through-spindle recommended for U-drills)', triggerValues: true },
+    ];
+  }
 
   if (toolType === 'od_thread' || toolType === 'id_thread') {
     return [
@@ -1887,6 +1917,15 @@ function getValueItemsForScope(scopeKind, key, ctx, schema, inQuotes, opName = n
     if (key === 'material') {
       return ['carbide', 'coated_carbide', 'hss', 'hss_oxide', 'hss_co', 'cobalt', 'indexable', 'ceramic'].map((v) => ({ kind: 'choice', name: v, badge: 'substrate', description: `Tool substrate: ${v}` }));
     }
+    if (key === 'coolant_type') {
+      return [
+        { v: 'tsc', desc: 'Through-spindle / internal coolant (recommended for indexable U-drills)' },
+        { v: 'external', desc: 'External flood coolant nozzles' },
+        { v: 'mql', desc: 'Minimum quantity lubrication mist' },
+        { v: 'air', desc: 'Compressed air blast' },
+        { v: 'dry', desc: 'Dry machining (no coolant)' },
+      ].map((c) => ({ kind: 'choice', name: c.v, badge: 'coolant', description: c.desc }));
+    }
     return liveSymbolItems('param', ctx, inQuotes);
   }
 
@@ -2509,6 +2548,13 @@ export function getCompletionsAtCaret(source, caret, schema, programCtx, { force
             ? 'tool od_finish {\n  type: od_turn\n  nose_rad: 0.4mm\n  hand: right\n}'
             : 'tool endmill_10 {\n  type: flat_end_mill\n  dia: 10mm\n  flute_len: 25mm\n  reach: 38mm\n  center_cutting: true\n}',
           description: 'Declare a new cutting tool or touch probe',
+        },
+        {
+          kind: 'snippet',
+          name: 'tool u_drill',
+          badge: 'u-drill',
+          insertText: 'tool u_drill_20 {\n  type: u_drill\n  dia: 20mm\n  flutes: 2\n  flute_len: 60mm\n  reach: 72mm\n}',
+          description: UDRILL_TYPE_DESC,
         },
         ...(flavor !== 'lathe' ? [{
           kind: 'snippet',

@@ -12124,8 +12124,11 @@ export class ClearNCVisualizer {
       ? (() => {
         const rawR = Math.abs(toolPos[0]);
         const tType = (activeLatheToolInfo?.tool_type || '').toLowerCase();
+        const opKind = (activeSeg?.op_kind || '').toLowerCase();
+        const isUDrill = tType === 'u_drill' || tType === 'indexable_drill';
+        const isEccentricBore = isUDrill && (opKind === 'bore_rough' || opKind === 'bore_finish');
         const isCenterlineDrill = isCenterlineLatheTool(tType) || tType === 'drill';
-        return [toolPos[2], 0, isCenterlineDrill && rawR < 0.5 ? 0 : rawR];
+        return [toolPos[2], 0, isCenterlineDrill && !isEccentricBore && rawR < 0.5 ? 0 : rawR];
       })()
       : null;
     let latheGlTool = null;

@@ -16,6 +16,7 @@ export const MILL_TOOL_CATEGORIES = [
   { id: 'chamfer_mill', label: 'Chamfer Mill' },
   { id: 'spot_drill', label: 'Spot Drill' },
   { id: 'drill_bit', label: 'Twist Drill' },
+  { id: 'u_drill', label: 'Indexable U-Drill' },
   { id: 'tap', label: 'Rigid Tap' },
   { id: 'touch_probe', label: '3D Touch Probe' },
 ];
@@ -30,12 +31,109 @@ export const LATHE_TOOL_TYPES = [
   { id: 'id_thread', label: 'ID Threading' },
   { id: 'center_drill', label: 'Center Drill' },
   { id: 'twist_drill', label: 'Twist Drill' },
+  { id: 'u_drill', label: 'Indexable U-Drill' },
   { id: 'tap', label: 'Tap' },
 ];
 
 export const TOOL_MATERIALS = [
   { id: 'carbide', label: 'Solid Carbide' },
+  { id: 'indexable', label: 'Indexable Carbide' },
   { id: 'hss', label: 'HSS / Cobalt' },
+];
+
+export const UDRILL_METRIC_PRESETS = [
+  {
+    id: 'udrill_16_3d',
+    label: 'Ø16 3×D',
+    assembly_id: 'UD-16-3D',
+    name: 'Ø16mm 3×D Indexable U-Drill (Flat Nose, 2 Inserts, TSC)',
+    diameter_mm: 16,
+    ld_ratio: 3,
+    flutes: 2,
+    insert_count: 2,
+    flute_length_mm: 48,
+    reach_mm: 60,
+    max_depth_mm: 48,
+    max_reach_mm: 60,
+    shank_diameter_mm: 20,
+    holder_diameter_mm: 42,
+    angle_deg: 180,
+    nose_geometry: 'flat',
+    nose_rad_mm: 0.4,
+    tool_material: 'indexable',
+    coolant_type: 'through_spindle',
+    through_coolant: true,
+    eccentric_boring: true,
+  },
+  {
+    id: 'udrill_20_3d',
+    label: 'Ø20 3×D',
+    assembly_id: 'UD-20-3D',
+    name: 'Ø20mm 3×D Indexable U-Drill (Flat Nose, 2 Inserts, TSC)',
+    diameter_mm: 20,
+    ld_ratio: 3,
+    flutes: 2,
+    insert_count: 2,
+    flute_length_mm: 60,
+    reach_mm: 72,
+    max_depth_mm: 60,
+    max_reach_mm: 72,
+    shank_diameter_mm: 25,
+    holder_diameter_mm: 48,
+    angle_deg: 180,
+    nose_geometry: 'flat',
+    nose_rad_mm: 0.4,
+    tool_material: 'indexable',
+    coolant_type: 'through_spindle',
+    through_coolant: true,
+    eccentric_boring: true,
+  },
+  {
+    id: 'udrill_25_4d',
+    label: 'Ø25 4×D',
+    assembly_id: 'UD-25-4D',
+    name: 'Ø25mm 4×D Indexable U-Drill (Flat Nose, 2 Inserts, TSC)',
+    diameter_mm: 25,
+    ld_ratio: 4,
+    flutes: 2,
+    insert_count: 2,
+    flute_length_mm: 100,
+    reach_mm: 114,
+    max_depth_mm: 100,
+    max_reach_mm: 114,
+    shank_diameter_mm: 25,
+    holder_diameter_mm: 52,
+    angle_deg: 180,
+    nose_geometry: 'flat',
+    nose_rad_mm: 0.4,
+    tool_material: 'indexable',
+    coolant_type: 'through_spindle',
+    through_coolant: true,
+    eccentric_boring: true,
+  },
+  {
+    id: 'udrill_32_3d',
+    label: 'Ø32 3×D',
+    assembly_id: 'UD-32-3D',
+    name: 'Ø32mm 3×D Indexable U-Drill (Flat Nose, 2 Inserts, TSC)',
+    diameter_mm: 32,
+    ld_ratio: 3,
+    flutes: 2,
+    insert_count: 2,
+    flute_length_mm: 96,
+    reach_mm: 112,
+    max_depth_mm: 96,
+    max_reach_mm: 112,
+    shank_diameter_mm: 32,
+    holder_diameter_mm: 60,
+    angle_deg: 180,
+    nose_geometry: 'flat',
+    nose_rad_mm: 0.8,
+    tool_material: 'indexable',
+    coolant_type: 'through_spindle',
+    through_coolant: true,
+    eccentric_boring: true,
+  },
 ];
 
 export const MATERIAL_PRESETS = [
@@ -145,29 +243,40 @@ export function sanitizeAssemblyId(raw, fallback = 'T1') {
  * Sanitize a 3-axis / 5-axis milling magazine tool entry into the canonical schema.
  */
 export function sanitizeMillTool(raw = {}, fallbackIndex = 1) {
-  const category = MILL_CATEGORY_SET.has(raw.category) ? raw.category : 'end_mill';
+  const rawCat = raw.category === 'indexable_drill' ? 'u_drill' : raw.category;
+  const category = MILL_CATEGORY_SET.has(rawCat) ? rawCat : 'end_mill';
+  const isUDrill = category === 'u_drill';
   const toolNum = toIntInRange(raw.tool_number ?? raw.pocket, 1, 999, fallbackIndex);
   const pocket = toIntInRange(raw.pocket ?? toolNum, 1, 999, toolNum);
   const lengthOffset = toIntInRange(raw.length_offset_number, 1, 999, toolNum);
   const diaOffset = toIntInRange(raw.diameter_offset_number, 1, 999, toolNum);
-  const diameter = toPosNum(raw.diameter_mm, category === 'face_mill' ? 50 : 10);
-  const flutes = toIntInRange(raw.flutes, 1, 24, category === 'drill_bit' || category === 'spot_drill' ? 2 : 3);
-  const fluteLen = toPosNum(raw.flute_length_mm, Math.max(diameter * 2.5, 16));
-  const reach = toPosNum(raw.reach_mm, Math.max(fluteLen + 12, 40));
-  const shank = toPosNum(raw.shank_diameter_mm, diameter);
+  const diameter = toPosNum(raw.diameter_mm, category === 'face_mill' ? 50 : isUDrill ? 20 : 10);
+  const flutes = toIntInRange(raw.flutes, 1, 24, category === 'drill_bit' || category === 'spot_drill' || isUDrill ? 2 : 3);
+  const fluteLen = toPosNum(raw.flute_length_mm, isUDrill ? Math.round(diameter * 3) : Math.max(diameter * 2.5, 16));
+  const reach = toPosNum(raw.reach_mm, isUDrill ? Math.max(fluteLen + 12, Math.round(diameter * 3.6)) : Math.max(fluteLen + 12, 40));
+  const defaultShank = isUDrill ? (diameter <= 16 ? 20 : diameter <= 25 ? 25 : Math.max(32, diameter)) : diameter;
+  const shank = toPosNum(raw.shank_diameter_mm, defaultShank);
   const holder = toPosNum(raw.holder_diameter_mm, Math.max(shank + 22, 32));
-  const toolMaterial = raw.tool_material === 'hss' ? 'hss' : 'carbide';
+  const toolMaterial = raw.tool_material === 'hss'
+    ? 'hss'
+    : raw.tool_material === 'indexable'
+      ? 'indexable'
+      : isUDrill
+        ? 'indexable'
+        : 'carbide';
   const pitch = category === 'tap' ? toPosNum(raw.pitch_mm, 1.25) : toOptPosNum(raw.pitch_mm);
   const defaultMillAngle =
     category === 'spot_drill' || category === 'chamfer_mill'
       ? 90
       : category === 'drill_bit'
         ? 118
-        : null;
+        : isUDrill
+          ? 180
+          : null;
   const angleDeg =
     toOptPosNum(raw.angle_deg) !== null ? toOptPosNum(raw.angle_deg) : defaultMillAngle;
   const assemblyId = sanitizeAssemblyId(raw.assembly_id || raw.id, `T${toolNum}`);
-  const name = String(raw.name || `${diameter}mm ${category.replace(/_/g, ' ')}`).trim() || assemblyId;
+  const name = String(raw.name || (isUDrill ? `Ø${diameter}mm Indexable U-Drill` : `${diameter}mm ${category.replace(/_/g, ' ')}`)).trim() || assemblyId;
 
   const out = {
     assembly_id: assemblyId,
@@ -188,6 +297,13 @@ export function sanitizeMillTool(raw = {}, fallbackIndex = 1) {
   };
   if (pitch !== null) out.pitch_mm = pitch;
   if (angleDeg !== null) out.angle_deg = angleDeg;
+  if (isUDrill) {
+    out.nose_geometry = 'flat';
+    out.insert_count = toIntInRange(raw.insert_count ?? flutes, 1, 8, 2);
+    out.through_coolant = raw.through_coolant !== false;
+    out.coolant_type = raw.coolant_type || 'through_spindle';
+    out.ld_ratio = toPosNum(raw.ld_ratio, Math.round((fluteLen / diameter) * 10) / 10);
+  }
   return out;
 }
 
@@ -195,12 +311,14 @@ export function sanitizeMillTool(raw = {}, fallbackIndex = 1) {
  * Sanitize a CNC lathe turret tool entry into the canonical schema.
  */
 export function sanitizeLatheTool(raw = {}, fallbackIndex = 1) {
-  const type = LATHE_TYPE_SET.has(raw.type || raw.category) ? (raw.type || raw.category) : 'od_turn';
+  const rawType = (raw.type || raw.category) === 'indexable_drill' ? 'u_drill' : (raw.type || raw.category);
+  const type = LATHE_TYPE_SET.has(rawType) ? rawType : 'od_turn';
+  const isUDrill = type === 'u_drill';
   const toolNum = toIntInRange(raw.tool_number ?? raw.station, 1, 99, fallbackIndex);
   const lengthOffset = toIntInRange(raw.length_offset_number, 1, 99, toolNum);
-  const hand = raw.hand === 'right' ? 'right' : raw.hand === 'neutral' ? 'neutral' : 'left';
+  const hand = raw.hand === 'right' ? 'right' : raw.hand === 'neutral' ? 'neutral' : isUDrill ? 'neutral' : 'left';
   const mounting = raw.mounting === 'inverted' ? 'inverted' : 'upright';
-  const isCenterline = type === 'center_drill' || type === 'twist_drill' || type === 'tap';
+  const isCenterline = type === 'center_drill' || type === 'twist_drill' || isUDrill || type === 'tap';
   const isInternal = type === 'id_bore' || type === 'id_groove' || type === 'id_thread';
   const isGrooveOrPart = type === 'od_groove' || type === 'id_groove' || type === 'part_off';
 
@@ -208,7 +326,7 @@ export function sanitizeLatheTool(raw = {}, fallbackIndex = 1) {
   const tipDirection = toIntInRange(raw.tip_direction, 1, 8, defaultTip);
   const noseComp = raw.nose_comp === undefined ? !isCenterline : Boolean(raw.nose_comp);
   const assemblyId = sanitizeAssemblyId(raw.assembly_id || raw.id, `L${toolNum}`);
-  const name = String(raw.name || `T${String(toolNum).padStart(2, '0')} ${type.replace(/_/g, ' ')}`).trim() || assemblyId;
+  const name = String(raw.name || (isUDrill ? `T${String(toolNum).padStart(2, '0')} Indexable U-Drill` : `T${String(toolNum).padStart(2, '0')} ${type.replace(/_/g, ' ')}`)).trim() || assemblyId;
 
   const out = {
     assembly_id: assemblyId,
@@ -216,7 +334,7 @@ export function sanitizeLatheTool(raw = {}, fallbackIndex = 1) {
     type,
     tool_number: toolNum,
     length_offset_number: lengthOffset,
-    nose_rad_mm: isCenterline ? toNonNegNum(raw.nose_rad_mm, 0) : toPosNum(raw.nose_rad_mm, 0.4),
+    nose_rad_mm: isUDrill ? toNonNegNum(raw.nose_rad_mm, 0.4) : isCenterline ? toNonNegNum(raw.nose_rad_mm, 0) : toPosNum(raw.nose_rad_mm, 0.4),
     hand,
     mounting,
     tip_direction: tipDirection,
@@ -241,14 +359,24 @@ export function sanitizeLatheTool(raw = {}, fallbackIndex = 1) {
     if (toOptPosNum(raw.max_depth_mm) !== null) out.max_depth_mm = toOptPosNum(raw.max_depth_mm);
   }
   if (isCenterline) {
-    out.diameter_mm = toPosNum(raw.diameter_mm, type === 'center_drill' ? 3.15 : 10);
-    out.max_depth_mm = toPosNum(raw.max_depth_mm, type === 'center_drill' ? 8 : 60);
+    out.diameter_mm = toPosNum(raw.diameter_mm, type === 'center_drill' ? 3.15 : isUDrill ? 20 : 10);
+    out.max_depth_mm = toPosNum(raw.max_depth_mm, type === 'center_drill' ? 8 : isUDrill ? Math.round(out.diameter_mm * 3) : 60);
     if (type === 'center_drill') {
       out.angle_deg = toPosNum(raw.angle_deg, 60);
       out.body_dia_mm = toPosNum(raw.body_dia_mm, Math.round(Math.max(out.diameter_mm * 2.5, out.diameter_mm + 3) * 100) / 100);
       out.pilot_len_mm = toPosNum(raw.pilot_len_mm, out.diameter_mm);
     } else if (type === 'twist_drill') {
       out.angle_deg = toPosNum(raw.angle_deg, 118);
+    } else if (isUDrill) {
+      out.angle_deg = toPosNum(raw.angle_deg, 180);
+      out.flutes = toIntInRange(raw.flutes, 1, 8, 2);
+      out.insert_count = toIntInRange(raw.insert_count ?? out.flutes, 1, 8, 2);
+      out.max_reach_mm = toPosNum(raw.max_reach_mm, Math.max(out.max_depth_mm + 12, Math.round(out.diameter_mm * 3.6)));
+      out.nose_geometry = 'flat';
+      out.through_coolant = raw.through_coolant !== false;
+      out.coolant_type = raw.coolant_type || 'through_spindle';
+      out.eccentric_boring = raw.eccentric_boring !== false;
+      out.ld_ratio = toPosNum(raw.ld_ratio, Math.round((out.max_depth_mm / out.diameter_mm) * 10) / 10);
     }
     if (type === 'tap') {
       out.pitch_mm = toPosNum(raw.pitch_mm, 1.5);
@@ -264,6 +392,41 @@ export function sanitizeLatheTool(raw = {}, fallbackIndex = 1) {
   }
 
   return out;
+}
+
+/**
+ * Instantiate a sanitized metric indexable U-drill from `UDRILL_METRIC_PRESETS`
+ * for either milling or lathe Tool Cribs.
+ */
+export function createUDrillFromPreset(presetId, flavor = 'mill_3axis', slotNumber = 1) {
+  const preset = UDRILL_METRIC_PRESETS.find((p) => p.id === presetId || p.assembly_id === presetId) || UDRILL_METRIC_PRESETS[1];
+  const slot = toIntInRange(slotNumber, 1, isLatheFlavor(flavor) ? 99 : 999, 1);
+  if (isLatheFlavor(flavor)) {
+    return sanitizeLatheTool(
+      {
+        ...preset,
+        type: 'u_drill',
+        tool_number: slot,
+        length_offset_number: slot,
+        hand: 'neutral',
+        mounting: 'upright',
+        tip_direction: 7,
+        nose_comp: false,
+      },
+      slot
+    );
+  }
+  return sanitizeMillTool(
+    {
+      ...preset,
+      category: 'u_drill',
+      pocket: slot,
+      tool_number: slot,
+      length_offset_number: slot,
+      diameter_offset_number: slot,
+    },
+    slot
+  );
 }
 
 export function sanitizeTool(raw, flavor = 'mill_3axis', fallbackIndex = 1) {
@@ -317,13 +480,13 @@ export function validateTool(tool, flavor = 'mill_3axis') {
     if (['id_bore', 'id_groove', 'id_thread'].includes(tool.type)) {
       if (!(Number(tool.min_bore_mm) > 0)) errors.push('Minimum bore diameter (mm) must be > 0.');
     }
-    if (['center_drill', 'twist_drill', 'tap'].includes(tool.type)) {
+    if (['center_drill', 'twist_drill', 'u_drill', 'tap'].includes(tool.type)) {
       if (!(Number(tool.diameter_mm) > 0)) errors.push('Drill / tap diameter (mm) must be > 0.');
     }
     if (tool.angle_deg !== undefined && tool.angle_deg !== '' && tool.angle_deg !== null) {
       const ang = Number(tool.angle_deg);
-      if (!Number.isFinite(ang) || ang < 10 || ang > 179) {
-        errors.push('Included angle (°) must be between 10 and 179.');
+      if (!Number.isFinite(ang) || ang < 10 || ang > 180) {
+        errors.push('Included angle (°) must be between 10 and 180.');
       }
     }
     if (tool.type === 'center_drill' && tool.body_dia_mm !== undefined && tool.body_dia_mm !== '' && tool.body_dia_mm !== null) {
@@ -358,8 +521,8 @@ export function validateTool(tool, flavor = 'mill_3axis') {
     }
     if (tool.angle_deg !== undefined && tool.angle_deg !== '' && tool.angle_deg !== null) {
       const ang = Number(tool.angle_deg);
-      if (!Number.isFinite(ang) || ang < 10 || ang > 179) {
-        errors.push('Included angle (°) must be between 10 and 179.');
+      if (!Number.isFinite(ang) || ang < 10 || ang > 180) {
+        errors.push('Included angle (°) must be between 10 and 180.');
       }
     }
   }
@@ -384,6 +547,7 @@ export function createDefaultToolCribs(now = Date.now()) {
     { assembly_id: 'DR-6.8', name: '6.8mm Carbide Drill (M8 Tap)', category: 'drill_bit', diameter_mm: 6.8, flutes: 2, flute_length_mm: 42, reach_mm: 60, shank_diameter_mm: 8, holder_diameter_mm: 34, tool_material: 'carbide', pocket: 10, tool_number: 10, length_offset_number: 10, diameter_offset_number: 10 },
     { assembly_id: 'TAP-M8', name: 'M8x1.25 Spiral-Flute Rigid Tap', category: 'tap', diameter_mm: 8.0, flutes: 3, flute_length_mm: 24, reach_mm: 55, pitch_mm: 1.25, shank_diameter_mm: 8, holder_diameter_mm: 36, tool_material: 'hss', pocket: 11, tool_number: 11, length_offset_number: 11, diameter_offset_number: 11 },
     { assembly_id: 'PROBE-1', name: '3D Spindle Touch Probe (Ø6 Ruby)', category: 'touch_probe', diameter_mm: 6.0, flutes: 1, flute_length_mm: 40, reach_mm: 85, shank_diameter_mm: 16, holder_diameter_mm: 52, tool_material: 'carbide', pocket: 12, tool_number: 12, length_offset_number: 12, diameter_offset_number: 12 },
+    { ...UDRILL_METRIC_PRESETS[1], category: 'u_drill', pocket: 13, tool_number: 13, length_offset_number: 13, diameter_offset_number: 13 },
   ].map((t, i) => sanitizeMillTool(t, i + 1));
 
   const latheTools = [
@@ -397,6 +561,7 @@ export function createDefaultToolCribs(now = Date.now()) {
     { assembly_id: 'THD-OD60', name: '60° Metric ISO OD Threading', type: 'od_thread', tool_number: 8, length_offset_number: 8, nose_rad_mm: 0.15, hand: 'left', mounting: 'upright', tip_direction: 3, nose_comp: false },
     { assembly_id: 'TAP-M10', name: 'M10x1.5 Rigid Axial Tap', type: 'tap', tool_number: 9, length_offset_number: 9, nose_rad_mm: 0, hand: 'neutral', mounting: 'upright', tip_direction: 7, nose_comp: false, diameter_mm: 10.0, pitch_mm: 1.5, max_depth_mm: 40 },
     { assembly_id: 'PART-3', name: '3.0mm Part-Off Blade', type: 'part_off', tool_number: 10, length_offset_number: 10, nose_rad_mm: 0.2, hand: 'left', mounting: 'upright', tip_direction: 3, nose_comp: false, width_mm: 3.0, max_depth_mm: 38 },
+    { ...UDRILL_METRIC_PRESETS[1], type: 'u_drill', tool_number: 11, length_offset_number: 11, hand: 'neutral', mounting: 'upright', tip_direction: 7, nose_comp: false },
   ].map((t, i) => sanitizeLatheTool(t, i + 1));
 
   return [
