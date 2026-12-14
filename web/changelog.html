@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.25.7" />
+  <link rel="stylesheet" href="./landing.css?v=0.25.8" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.25.7</span>
+        <span class="brand-tag">v0.25.8</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.25.7
+            Release Notes &middot; ClearNC v0.25.8
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -83,7 +83,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 68 of 68 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 69 of 69 releases</span>
         </div>
       </div>
     </section>
@@ -125,8 +125,38 @@
           </article>
           -->
 
-          <!-- ===== v0.25.7 (LATEST): Open-Pocket Deep-Flute HEM Physics, Open-Air Entry & Drill Peck-vs-Depth Guard ===== -->
-          <article id="v0.25.7" class="release-entry latest" data-categories="gcode sim language">
+          <!-- ===== v0.25.8 (LATEST): Workpiece Under-Support 3D View, Clamp-Over-Air Safety & Cantilever Plate Chatter Physics ===== -->
+          <article id="v0.25.8" class="release-entry latest" data-categories="gcode sim language">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.25.8" target="_blank" rel="noopener noreferrer">v0.25.8</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 14, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-sim">Under-Support 3D</span>
+                <span class="release-tag tag-gcode">CNC-M23 &amp; M24</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Workholding &amp; Plate Rigidity</span>
+                  <h2>Workpiece Under-Support 3D View, Clamp-Over-Air Safety &amp; Cantilever Plate Chatter Physics</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge added">Added</span><span><strong>First-Class Workpiece Under-Support Modeling (<code>risers</code> / <code>parallels</code> / <code>supports</code>):</strong> Model steel riser blocks, parallels, and wing jacks beneath thin plates and long workpieces directly in ClearNC setups, automatically resolved to exact physical world bounds beneath stock bottom (<code>Z = -thickness</code>) across multi-stage setups and exported in the 3D simulation payload.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong><code>CNC-M23</code> Clamp-Over-Air Workholding Safety Gate:</strong> Detects every strap or step clamp whose clamping footprint lands over unsupported air rather than a solid riser, parallel, or wing support&mdash;evaluating each multi-stage workholding configuration independently so only truly unsupported stages are flagged, and clearing immediately when wing supports are placed underneath.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong><code>CNC-M24</code> Cantilever Plate Overhang &amp; Chatter Deflection Physics:</strong> Computes exact unsupported cantilever overhang length, overhang-to-thickness ratio, and Euler&ndash;Bernoulli plate bending deflection (in &mu;m) under cutting forces, warning operators when overhanging thin plates will vibrate, bow, or chatter during facing and milling passes.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Live 3D Under-Support Visualization, Measure Integration &amp; Smart Autocomplete:</strong> ClearNC Studio now renders ground-steel riser blocks and parallels in 3D beneath the stock with interactive hover/click tooltips, snaps the Measure tool to support faces and edges, and provides context-aware editor autocomplete and schema validation for under-support syntax.</span></li>
+                <li><span class="change-badge verified">Verified</span><span>Full verification across 123 Rust test suites (865/865 passed), all 12 JS/Studio/WASM suites, zero-import <code>v0.25.8</code> WASM Studio bundle verification, 30/30 Team backend tests, and live end-to-end WASM smoke verification on a 650&times;145&times;20&nbsp;mm SUS304 multi-stage riser setup.</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html">Open ClearNC Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.25.7: Open-Pocket Deep-Flute HEM Physics, Open-Air Entry & Drill Peck-vs-Depth Guard ===== -->
+          <article id="v0.25.7" class="release-entry" data-categories="gcode sim language">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.25.7" target="_blank" rel="noopener noreferrer">v0.25.7</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 14, 2026</span>
@@ -138,7 +168,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; Deep-Flute HEM &amp; Drilling Safety</span>
+                  <span class="release-kicker">Deep-Flute HEM &amp; Drilling Safety</span>
                   <h2>Open-Pocket Deep-Flute HEM Physics, Open-Air Entry &amp; Drill Peck-vs-Depth Guard</h2>
                 </div>
               </div>
@@ -2752,7 +2782,7 @@
           <span class="brand">
             <span>ClearNC</span>
           </span>
-          <span>v0.25.7 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
+          <span>v0.25.8 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
         </div>
 
         <div class="footer-links">
@@ -2767,6 +2797,6 @@
     </div>
   </footer>
 
-  <script src="./landing.js?v=0.25.7"></script>
+  <script src="./landing.js?v=0.25.8"></script>
 </body>
 </html>
