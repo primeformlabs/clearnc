@@ -1083,7 +1083,11 @@ test('getOperationTunerParamSpecs returns full operation-aware parameter control
     audit.ops[0],
     MULTI_SETUP_SUS304
   );
-  assert.deepEqual(faceSpecs.map((s) => s.key), ['step_over', 'step_down', 'speed', 'feed']);
+  assert.deepEqual(faceSpecs.map((s) => s.key), ['strategy', 'step_over', 'step_down', 'speed', 'feed']);
+  assert.deepEqual(
+    faceSpecs.find((s) => s.key === 'strategy').options.map((o) => o.value),
+    ['auto', 'conventional', 'hem']
+  );
 
   const drillSpecs = getOperationTunerParamSpecs(
     {
