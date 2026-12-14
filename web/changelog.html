@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.25.8" />
+  <link rel="stylesheet" href="./landing.css?v=0.25.9" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.25.8</span>
+        <span class="brand-tag">v0.25.9</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.25.8
+            Release Notes &middot; ClearNC v0.25.9
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -83,7 +83,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 69 of 69 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 70 of 70 releases</span>
         </div>
       </div>
     </section>
@@ -125,8 +125,38 @@
           </article>
           -->
 
-          <!-- ===== v0.25.8 (LATEST): Workpiece Under-Support 3D View, Clamp-Over-Air Safety & Cantilever Plate Chatter Physics ===== -->
-          <article id="v0.25.8" class="release-entry latest" data-categories="gcode sim language">
+          <!-- ===== v0.25.9 (LATEST): Company-Scoped Tools & Setup Sync + Calm Fixed-Height File Cards ===== -->
+          <article id="v0.25.9" class="release-entry latest" data-categories="language sim">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.25.9" target="_blank" rel="noopener noreferrer">v0.25.9</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 14, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-language">Team Sync</span>
+                <span class="release-tag tag-sim">Studio UX</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Multi-Company Collaboration &amp; Studio Ergonomics</span>
+                  <h2>Company-Scoped Tools &amp; Setup Sync + Calm Fixed-Height File Cards</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge added">Added</span><span><strong>Per-Company Shared Tools &amp; Setup Live Sync:</strong> Shop Tool Cribs and Setup Presets now sync automatically per company workspace across both Node SQLite and Cloudflare Durable Objects team backends, with real-time WebSocket <code>crib.updated</code> broadcasts and live modal refresh for every connected teammate.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Strict Multi-Company Isolation &amp; Role-Based Access:</strong> Switching companies cleanly isolates each company&rsquo;s Tool Cribs and Setup Presets without ever polluting personal local browser storage; signing out restores personal local presets, and Viewer members get clear read-only protection across all tooling and setup controls.</span></li>
+                <li><span class="change-badge improved">Improved</span><span><strong>Calm, Fixed-Height Files Sidebar Cards:</strong> Redesigned the Studio Files sidebar into clean, scannable fixed-height cards that stay consistent across Local and Team workspaces without vertical jitter or cramped inline button rows.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Floating <code>&ctdot;</code> &amp; Right-Click File Context Menu:</strong> Every file card now offers a viewport-clamped floating context menu (via the <code>&ctdot;</code> trigger or right-click) with role-aware actions&mdash;open, rename, duplicate, version history, export, review submission, and delete&mdash;plus keyboard navigation and escape dismissal.</span></li>
+                <li><span class="change-badge verified">Verified</span><span>Full verification across 32/32 Team backend tests (19/19 Node SQLite + 13/13 Cloudflare Durable Objects), all 14 JS/Studio/WASM suites (including per-company Tools &amp; Setup live HTTP+WS sync and calm file card UI regression suites), zero-import <code>v0.25.9</code> WASM Studio bundle verification, and clean Rust library check.</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html">Open ClearNC Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.25.8: Workpiece Under-Support 3D View, Clamp-Over-Air Safety & Cantilever Plate Chatter Physics ===== -->
+          <article id="v0.25.8" class="release-entry" data-categories="gcode sim language">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.25.8" target="_blank" rel="noopener noreferrer">v0.25.8</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 14, 2026</span>
@@ -138,7 +168,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; Workholding &amp; Plate Rigidity</span>
+                  <span class="release-kicker">Workholding &amp; Plate Rigidity</span>
                   <h2>Workpiece Under-Support 3D View, Clamp-Over-Air Safety &amp; Cantilever Plate Chatter Physics</h2>
                 </div>
               </div>
@@ -2782,7 +2812,7 @@
           <span class="brand">
             <span>ClearNC</span>
           </span>
-          <span>v0.25.8 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
+          <span>v0.25.9 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
         </div>
 
         <div class="footer-links">
@@ -2797,6 +2827,6 @@
     </div>
   </footer>
 
-  <script src="./landing.js?v=0.25.8"></script>
+  <script src="./landing.js?v=0.25.9"></script>
 </body>
 </html>
