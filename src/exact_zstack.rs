@@ -20,7 +20,7 @@
 //! - Strict manifold/watertightness verifier & exact volume calculation.
 //! - Exact 2D `(Z, R)` Lathe profile with insert/drill subtraction and 270°/360° watertight revolution.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::{PI, TAU};
 
 use i_overlay::i_float::int::point::IntPoint;
@@ -1800,7 +1800,7 @@ impl ExactZStack {
             } else {
                 slab.region.clone()
             };
-            let new_narrow = intersect_shapes(&new_narrow, &new_wide);
+            let new_narrow = resolve_pinch_vertices_2d(&intersect_shapes(&new_narrow, &new_wide));
 
             if new_narrow == cur_narrow && new_wide == slab.region {
                 continue;
@@ -2007,6 +2007,72 @@ impl ExactZStack {
         }
         self.last_rebuilt_slab_count = rebuilt;
         rebuilt
+    }
+
+    /// Verifies strict 2-manifold watertightness across all cached slab meshes at `1 µm` integer
+    /// quantization without allocating an intermediate merged `ExactMesh`.
+    pub fn verify_watertight_cached(&self) -> MeshIntegrityReport {
+        let total_tris: usize = self
+            .slabs
+            .iter()
+            .map(|s| s.cached_mesh.tags.len().min(s.cached_mesh.positions.len() / 3))
+            .sum();
+        let mut directed: HashMap<([i64; 3], [i64; 3]), u32> =
+            HashMap::with_capacity(total_tris * 3);
+        let mut degenerate = 0usize;
+
+        for slab in &self.slabs {
+            for tri in slab.cached_mesh.positions.chunks_exact(3) {
+                let qa = quantize_f32_um(tri[0]);
+                let qb = quantize_f32_um(tri[1]);
+                let qc = quantize_f32_um(tri[2]);
+                if qa == qb || qb == qc || qc == qa {
+                    degenerate += 1;
+                    continue;
+                }
+                let ab = [
+                    (qb[0] - qa[0]) as i128,
+                    (qb[1] - qa[1]) as i128,
+                    (qb[2] - qa[2]) as i128,
+                ];
+                let ac = [
+                    (qc[0] - qa[0]) as i128,
+                    (qc[1] - qa[1]) as i128,
+                    (qc[2] - qa[2]) as i128,
+                ];
+                let cx = ab[1] * ac[2] - ab[2] * ac[1];
+                let cy = ab[2] * ac[0] - ab[0] * ac[2];
+                let cz = ab[0] * ac[1] - ab[1] * ac[0];
+                if cx == 0 && cy == 0 && cz == 0 {
+                    degenerate += 1;
+                    continue;
+                }
+                *directed.entry((qa, qb)).or_insert(0) += 1;
+                *directed.entry((qb, qc)).or_insert(0) += 1;
+                *directed.entry((qc, qa)).or_insert(0) += 1;
+            }
+        }
+
+        let mut open_boundary = 0usize;
+        let mut non_manifold = 0usize;
+        for (&(u, v), &count) in &directed {
+            if count > 1 {
+                non_manifold += 1;
+            }
+            let opp = directed.get(&(v, u)).copied().unwrap_or(0);
+            if opp != count {
+                open_boundary += 1;
+            }
+        }
+
+        MeshIntegrityReport {
+            triangle_count: total_tris,
+            unique_edges: directed.len() / 2,
+            open_boundary_edges: open_boundary,
+            non_manifold_edges: non_manifold,
+            degenerate_triangles: degenerate,
+            signed_volume_mm3: self.volume_mm3_no_ramps(),
+        }
     }
 
     /// Exports the full watertight 3D mesh (`ExactMesh`) AND exact solid volume in one pass
@@ -2229,6 +2295,24 @@ impl ExactZStack {
     // Watertight per-slab meshing (zero T-junctions!)
     // -----------------------------------------------------------------------
 
+    /// Returns `(top_interface, bot_interface, bevel_band_opt)` for slab `idx`.
+    /// For beveled slabs, computes ONE shared `split_interface(&slab.region, &b.narrow_region)`
+    /// so `wide_split`, `narrow_split`, and `bevel_band` share EVERY crossing vertex (including
+    /// oblique `±0.5 µm` integer-rounded crossings) identically with adjacent slabs!
+    fn slab_bevel_interface(&self, idx: usize) -> (IntRegion, IntRegion, Option<IntRegion>) {
+        let slab = &self.slabs[idx];
+        if let Some(ref b) = slab.bevel {
+            let sp = split_interface(&slab.region, &b.narrow_region);
+            if b.on_top {
+                (sp.clip_split, sp.subj_split, Some(sp.subj_minus_clip))
+            } else {
+                (sp.subj_split, sp.clip_split, Some(sp.subj_minus_clip))
+            }
+        } else {
+            (slab.region.clone(), slab.region.clone(), None)
+        }
+    }
+
     fn build_slab_mesh(&self, idx: usize) -> ExactMesh {
         let slab = &self.slabs[idx];
         let mut mesh = ExactMesh::default();
@@ -2239,15 +2323,25 @@ impl ExactZStack {
         let z_lo = um_to_mm(slab.z_lo_um);
         let z_hi = um_to_mm(slab.z_hi_um);
 
-        let prev_top: Option<&IntRegion> = if idx > 0 && self.slabs[idx - 1].z_hi_um == slab.z_lo_um
-        {
-            Some(self.slabs[idx - 1].top_region())
-        } else {
-            None
-        };
-        let next_bot: Option<&IntRegion> =
+        let (self_top_base, self_bot_base, mut bevel_band) = self.slab_bevel_interface(idx);
+
+        let prev_top: Option<IntRegion> =
+            if idx > 0 && self.slabs[idx - 1].z_hi_um == slab.z_lo_um {
+                Some(if self.slabs[idx - 1].bevel.is_some() {
+                    self.slab_bevel_interface(idx - 1).0
+                } else {
+                    self.slabs[idx - 1].region.clone()
+                })
+            } else {
+                None
+            };
+        let next_bot: Option<IntRegion> =
             if idx + 1 < self.slabs.len() && self.slabs[idx + 1].z_lo_um == slab.z_hi_um {
-                Some(self.slabs[idx + 1].bot_region())
+                Some(if self.slabs[idx + 1].bevel.is_some() {
+                    self.slab_bevel_interface(idx + 1).1
+                } else {
+                    self.slabs[idx + 1].region.clone()
+                })
             } else {
                 None
             };
@@ -2278,11 +2372,11 @@ impl ExactZStack {
         // 1. Exact shared-graph interface decomposition at z_hi and z_lo so adjacent slabs
         //    share identical split boundary vertices even at oblique integer-rounded crossings!
         let (mut top_cap, split_top_boundary) = match next_bot {
-            Some(nb) => {
-                let sp = split_interface(slab.top_region(), nb);
+            Some(ref nb) => {
+                let sp = split_interface(&self_top_base, nb);
                 (sp.subj_minus_clip, sp.subj_split)
             }
-            None => (slab.top_region().clone(), slab.top_region().clone()),
+            None => (self_top_base.clone(), self_top_base.clone()),
         };
         for cone in &top_open_cones {
             let ring = cone.open_ring();
@@ -2298,11 +2392,11 @@ impl ExactZStack {
         }
 
         let (mut bot_cap, split_bot_boundary) = match prev_top {
-            Some(pt) => {
-                let sp = split_interface(pt, slab.bot_region());
+            Some(ref pt) => {
+                let sp = split_interface(pt, &self_bot_base);
                 (sp.clip_minus_subj, sp.clip_split)
             }
-            None => (slab.bot_region().clone(), slab.bot_region().clone()),
+            None => (self_bot_base.clone(), self_bot_base.clone()),
         };
         for cone in &bot_open_cones {
             let ring = cone.open_ring();
@@ -2317,6 +2411,21 @@ impl ExactZStack {
             }
         }
 
+        // Compute `bevel_band` directly from the FINAL interface-split wide & narrow boundaries
+        // so `bevel_band` shares 100% identical edges (including any `±0.5 µm` oblique crossings
+        // from adjacent slabs `prev_top` / `next_bot`) with both caps and vertical walls!
+        if let Some(ref b) = slab.bevel {
+            if split_bot_boundary != self_bot_base || split_top_boundary != self_top_base {
+                let (wide_fin, narrow_fin) = if b.on_top {
+                    (&split_bot_boundary, &split_top_boundary)
+                } else {
+                    (&split_top_boundary, &split_bot_boundary)
+                };
+                let sp_fin = split_interface(wide_fin, narrow_fin);
+                bevel_band = Some(sp_fin.subj_minus_clip);
+            }
+        }
+
         // 2. Collect symmetric shared plane vertex sets at z_hi and z_lo for exact collinear splits
         let mut hi_verts = self.collect_plane_verts_at_z(slab.z_hi_um);
         collect_region_verts(&top_cap, &mut hi_verts);
@@ -2325,10 +2434,6 @@ impl ExactZStack {
         collect_region_verts(&bot_cap, &mut lo_verts);
         collect_region_verts(&split_bot_boundary, &mut lo_verts);
 
-        let bevel_band = slab
-            .bevel
-            .as_ref()
-            .map(|b| diff_shapes(&slab.region, &b.narrow_region));
         if let Some(ref band) = bevel_band {
             collect_region_verts(band, &mut hi_verts);
             collect_region_verts(band, &mut lo_verts);
@@ -2350,6 +2455,8 @@ impl ExactZStack {
                 slab,
                 bevel,
                 band,
+                &split_bot_boundary,
+                &split_top_boundary,
                 &lo_verts,
                 &hi_verts,
                 &mut mesh,
@@ -2380,30 +2487,32 @@ impl ExactZStack {
     /// across lower slab, upper slab, bevel bands, exposed caps, and drill cone rings.
     fn collect_plane_verts_at_z(&self, z_um: i32) -> Vec<IntPt> {
         let mut verts = Vec::new();
-        let lower = self.slabs.iter().find(|s| s.z_hi_um == z_um);
-        let upper = self.slabs.iter().find(|s| s.z_lo_um == z_um);
+        let lower_idx = self.slabs.iter().position(|s| s.z_hi_um == z_um);
+        let upper_idx = self.slabs.iter().position(|s| s.z_lo_um == z_um);
 
-        if let Some(s) = lower {
-            collect_region_verts(&s.region, &mut verts);
-            if let Some(ref b) = s.bevel {
-                collect_region_verts(&b.narrow_region, &mut verts);
-                let band = diff_shapes(&s.region, &b.narrow_region);
-                collect_region_verts(&band, &mut verts);
+        let lo_iface = lower_idx.map(|i| self.slab_bevel_interface(i));
+        let hi_iface = upper_idx.map(|i| self.slab_bevel_interface(i));
+
+        if let Some((ref top, ref bot, ref band)) = lo_iface {
+            collect_region_verts(top, &mut verts);
+            collect_region_verts(bot, &mut verts);
+            if let Some(ref b) = band {
+                collect_region_verts(b, &mut verts);
             }
         }
-        if let Some(s) = upper {
-            collect_region_verts(&s.region, &mut verts);
-            if let Some(ref b) = s.bevel {
-                collect_region_verts(&b.narrow_region, &mut verts);
-                let band = diff_shapes(&s.region, &b.narrow_region);
-                collect_region_verts(&band, &mut verts);
+        if let Some((ref top, ref bot, ref band)) = hi_iface {
+            collect_region_verts(top, &mut verts);
+            collect_region_verts(bot, &mut verts);
+            if let Some(ref b) = band {
+                collect_region_verts(b, &mut verts);
             }
         }
-        if let (Some(lo), Some(hi)) = (lower, upper) {
-            let cap_up = diff_shapes(lo.top_region(), hi.bot_region());
-            let cap_dn = diff_shapes(hi.bot_region(), lo.top_region());
-            collect_region_verts(&cap_up, &mut verts);
-            collect_region_verts(&cap_dn, &mut verts);
+        if let (Some((ref lo_top, _, _)), Some((_, ref hi_bot, _))) = (&lo_iface, &hi_iface) {
+            let sp = split_interface(lo_top, hi_bot);
+            collect_region_verts(&sp.subj_split, &mut verts);
+            collect_region_verts(&sp.clip_split, &mut verts);
+            collect_region_verts(&sp.subj_minus_clip, &mut verts);
+            collect_region_verts(&sp.clip_minus_subj, &mut verts);
         }
         for c in &self.drill_cones {
             if c.z_open_um == z_um {
@@ -2465,11 +2574,14 @@ impl ExactZStack {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit_beveled_slab_walls_and_chamfer(
         &self,
         slab: &ZSlab,
         bevel: &SlabBevel,
         band: &IntRegion,
+        split_bot: &IntRegion,
+        split_top: &IntRegion,
         lo_verts: &[IntPt],
         hi_verts: &[IntPt],
         mesh: &mut ExactMesh,
@@ -2477,13 +2589,30 @@ impl ExactZStack {
         let z_lo = um_to_mm(slab.z_lo_um);
         let z_hi = um_to_mm(slab.z_hi_um);
 
+        let (wide_boundary, narrow_boundary, narrow_z, narrow_verts, wide_verts) = if bevel.on_top {
+            (split_bot, split_top, z_hi, hi_verts, lo_verts)
+        } else {
+            (split_top, split_bot, z_lo, lo_verts, hi_verts)
+        };
+
+        let mut narrow_vert_set: HashSet<IntPt> = HashSet::new();
+        for shape in narrow_boundary {
+            for contour in shape {
+                for &pt in contour {
+                    narrow_vert_set.insert(pt);
+                }
+            }
+        }
+        let narrow_index = build_contour_vertex_index(narrow_boundary);
+
         // Unified deterministic vertex height function for every point on the beveled slab:
-        // - Points on `∂narrow_region` lie strictly at `z_hi` (if on_top) or `z_lo` (if !on_top).
+        // - Points on `∂narrow_boundary` (including oblique `split_interface` crossings) lie
+        //   strictly at `z_hi` (if on_top) or `z_lo` (if !on_top).
         // - Other points evaluate the exact minimum/maximum conical cutter height across sweeps,
         //   snapped within 2 µm of z_lo/z_hi so edges match neighboring slabs with 0 µm error.
         let z_at = |p: IntPt| -> f64 {
-            if point_on_region_boundary(p, &bevel.narrow_region) {
-                return if bevel.on_top { z_hi } else { z_lo };
+            if narrow_vert_set.contains(&p) || point_on_region_boundary(p, narrow_boundary) {
+                return narrow_z;
             }
             let [x, y] = pt_to_mm(p);
             if bevel.on_top {
@@ -2519,21 +2648,25 @@ impl ExactZStack {
             }
         };
 
-        // Union of z_lo and z_hi plane vertices so bevel edges and vertical wall edges share
-        // identical collinear subdivisions with zero T-junctions.
-        let mut all_verts = Vec::with_capacity(lo_verts.len() + hi_verts.len());
-        all_verts.extend_from_slice(lo_verts);
-        all_verts.extend_from_slice(hi_verts);
-        dedup_points(&mut all_verts);
-
-        // 1. Emit angled bevel triangles over `band = wide \ narrow`
+        // 1. Emit angled bevel triangles over `band = wide \ narrow` (using `triangulate_shapes`
+        //    which preserves all non-collinear oblique crossings from `split_interface` while safely
+        //    removing exact collinear vertices before MonotoneTriangulator, then restoring exact
+        //    plane-consistent collinear splits on every edge!).
         if !band.is_empty() {
-            let tri = triangulate_validated_shapes(band);
+            let tri = triangulate_shapes(band);
             for t in tri.indices.chunks_exact(3) {
                 let a = tri.points[t[0] as usize];
                 let b = tri.points[t[1] as usize];
                 let c = tri.points[t[2] as usize];
-                let sub_tris = split_triangle_2d_on_verts(a, b, c, &all_verts);
+                let sub_tris = split_bevel_triangle_2d(
+                    a,
+                    b,
+                    c,
+                    &z_at,
+                    narrow_z,
+                    narrow_verts,
+                    wide_verts,
+                );
                 for [p0, p1, p2] in sub_tris {
                     let [x0, y0] = pt_to_mm(p0);
                     let [x1, y1] = pt_to_mm(p1);
@@ -2566,8 +2699,9 @@ impl ExactZStack {
             }
         }
 
-        // 2. Emit remaining vertical wall triangles along `∂slab.region`
-        for shape in &slab.region {
+        // 2. Emit remaining vertical wall triangles along `∂wide_boundary` (sharing exact
+        //    `split_interface` vertices with both `bevel_band` and adjacent slabs!)
+        for shape in wide_boundary {
             for contour in shape {
                 let n = contour.len();
                 if n < 3 {
@@ -2580,7 +2714,7 @@ impl ExactZStack {
                         continue;
                     }
                     let tag = self.classify_wall_edge(a, b, slab.z_lo_um, slab.z_hi_um);
-                    let chain = split_segment_chain(a, b, &all_verts);
+                    let chain = split_segment_chain(a, b, wide_verts);
                     for seg in chain.windows(2) {
                         let p = seg[0];
                         let q = seg[1];
@@ -2590,6 +2724,18 @@ impl ExactZStack {
                         let zq = z_at(q);
 
                         if bevel.on_top {
+                            // Full-height un-chamfered wall segment: zipper against narrow_boundary at z_hi
+                            if (zp - z_hi).abs() <= 1e-6 && (zq - z_hi).abs() <= 1e-6 {
+                                let top_chain = extract_interface_chain(
+                                    p,
+                                    q,
+                                    narrow_boundary,
+                                    &narrow_index,
+                                    hi_verts,
+                                );
+                                emit_zipper_wall(&[p, q], &top_chain, z_lo, z_hi, tag, mesh);
+                                continue;
+                            }
                             // Vertical wall extends from z_lo up to (zp, zq)
                             let hp = zp - z_lo;
                             let hq = zq - z_lo;
@@ -2609,6 +2755,18 @@ impl ExactZStack {
                                 mesh.push_tri(p_lo, q_lo, q_hi, tag);
                             }
                         } else {
+                            // Full-height un-chamfered wall segment: zipper against narrow_boundary at z_lo
+                            if (zp - z_lo).abs() <= 1e-6 && (zq - z_lo).abs() <= 1e-6 {
+                                let bot_chain = extract_interface_chain(
+                                    p,
+                                    q,
+                                    narrow_boundary,
+                                    &narrow_index,
+                                    lo_verts,
+                                );
+                                emit_zipper_wall(&bot_chain, &[p, q], z_lo, z_hi, tag, mesh);
+                                continue;
+                            }
                             // Vertical wall extends from (zp, zq) up to z_hi
                             let hp = z_hi - zp;
                             let hq = z_hi - zq;
@@ -3397,6 +3555,63 @@ fn split_triangle_2d_on_verts(
                 next.push(tri);
             } else {
                 // Keep only split vertices that preserve strictly positive CCW sub-triangles
+                let mut chain = Vec::with_capacity(raw_chain.len());
+                chain.push(u);
+                for &mid in &raw_chain[1..raw_chain.len() - 1] {
+                    if cross_i128(*chain.last().unwrap(), mid, opp) > 0
+                        && cross_i128(mid, v, opp) > 0
+                    {
+                        chain.push(mid);
+                    }
+                }
+                chain.push(v);
+                if chain.len() == 2 {
+                    next.push(tri);
+                } else {
+                    for w in chain.windows(2) {
+                        let mut sub = [IntPoint::new(0, 0); 3];
+                        sub[edge_slot] = w[0];
+                        sub[(edge_slot + 1) % 3] = w[1];
+                        sub[(edge_slot + 2) % 3] = opp;
+                        next.push(sub);
+                    }
+                }
+            }
+        }
+        tris = next;
+    }
+    tris
+}
+
+/// Fan-splits a bevel triangle `(a, b, c)` using `narrow_verts` on edges lying at `narrow_z`
+/// (matching the narrow cap & adjacent slab 1:1) and `wide_verts` on all other edges (matching
+/// `wide_boundary`, vertical walls, and the opposite slab 1:1).
+fn split_bevel_triangle_2d<F: Fn(IntPt) -> f64>(
+    a: IntPt,
+    b: IntPt,
+    c: IntPt,
+    z_at: &F,
+    narrow_z: f64,
+    narrow_verts: &[IntPt],
+    wide_verts: &[IntPt],
+) -> Vec<[IntPt; 3]> {
+    let mut tris = vec![[a, b, c]];
+    for edge_slot in 0..3 {
+        let mut next = Vec::with_capacity(tris.len());
+        for tri in tris {
+            let u = tri[edge_slot];
+            let v = tri[(edge_slot + 1) % 3];
+            let opp = tri[(edge_slot + 2) % 3];
+            let edge_verts =
+                if (z_at(u) - narrow_z).abs() <= 1e-6 && (z_at(v) - narrow_z).abs() <= 1e-6 {
+                    narrow_verts
+                } else {
+                    wide_verts
+                };
+            let raw_chain = split_segment_chain(u, v, edge_verts);
+            if raw_chain.len() == 2 {
+                next.push(tri);
+            } else {
                 let mut chain = Vec::with_capacity(raw_chain.len());
                 chain.push(u);
                 for &mid in &raw_chain[1..raw_chain.len() - 1] {

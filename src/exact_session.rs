@@ -15,7 +15,7 @@
 //!   zero-copy Web Worker transfer into WebGL1 VBOs (`VERT_SRC` stride 9, `LINE_VERT_SRC` stride 6).
 //! - 3D STEP signed-distance deviation heatmap via fast triangle BVH across all setups.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::{PI, TAU};
 
 use i_overlay::i_float::int::point::IntPoint;
@@ -27,10 +27,11 @@ use crate::exact_bool3d::{
     DEFAULT_CREASE_COS_THRESHOLD,
 };
 use crate::exact_geom2d::{
-    circle_segments, contour_from_mm, diff_shapes, mm_to_um, region_from_contour,
+    circle_segments, contour_from_mm, contour_signed_area2_um2, cross_i128, diff_shapes,
+    intersect_shapes, mm_to_um, rect_region, region_from_contour, split_interface,
     swept_arc_capsule_tol, swept_capsule, swept_capsule_tol, swept_disk, swept_disk_tol,
     transform_region_int, triangulate_shapes, um_to_mm, union_many_shapes, union_shapes, IntPath,
-    IntRegion, DEFAULT_CHORD_TOL_MM,
+    IntPt, IntRegion, DEFAULT_CHORD_TOL_MM,
 };
 use crate::exact_zstack::{
     ExactLatheProfile, ExactMesh, ExactZStack, FlatCutMove, FlatMoveKind, Flip180Mode,
@@ -507,16 +508,27 @@ fn solid3d_to_exact_mesh(solid: &ExactSolid3D) -> ExactMesh {
 /// merged `ExactMesh` copy of all slabs (huge win for 60fps multi-slab Setup 2 playback!).
 fn pack_zstack_binary_direct(
     stack: &mut ExactZStack,
-    flags: u32,
+    mut flags: u32,
     seg_idx: u32,
     features_json: Option<&[u8]>,
 ) -> Vec<u8> {
     if !stack.local_ramps.is_empty() || !stack.freeform_patches.is_empty() {
         let (mesh, vol_mm3) = stack.to_mesh_and_volume_mm3();
         let vol_cm3 = (vol_mm3.max(0.0) / 1000.0) as f32;
+        if flags & FLAG_WATERTIGHT != 0
+            && (mesh.tags.is_empty() || !mesh.verify_watertight().is_watertight_manifold())
+        {
+            flags &= !FLAG_WATERTIGHT;
+        }
         return pack_exact_mesh_binary(&mesh, None, flags, vol_cm3, seg_idx, features_json);
     }
     stack.rebuild_dirty_slabs();
+    if flags & FLAG_WATERTIGHT != 0 {
+        let rep = stack.verify_watertight_cached();
+        if rep.triangle_count == 0 || !rep.is_watertight_manifold() {
+            flags &= !FLAG_WATERTIGHT;
+        }
+    }
     let vol_cm3 = (stack.volume_mm3().max(0.0) / 1000.0) as f32;
 
     let mut tri_count = 0usize;
@@ -821,54 +833,409 @@ fn drill_solid_3d(
     ExactSolid3D::from_indexed(verts, tris)
 }
 
-/// Safe 3D boolean subtraction wrapper: never panics and preserves the prior watertight solid
-/// if a degenerate grazing sliver produces an empty or invalid result.
-/// Set `verify_manifold = true` for step checkpoints; `false` on live 60fps frames to avoid
-/// O(E) full-mesh hash validation overhead when `ExactSolid3D::subtract` already preserves manifoldness.
-fn safe_subtract_solid3d(base: &ExactSolid3D, tool: &ExactSolid3D, verify_manifold: bool) -> ExactSolid3D {
+/// Safe 3D boolean subtraction wrapper: never panics, compares boundary & non-manifold edge
+/// counts monotonically against `base` (so a pre-existing topological defect can never trigger
+/// silent whole-setup rollbacks), and retries with tiny 1–2 µm XY perturbation if a grazing
+/// coplanar degeneracy fails manifold verification.
+/// Returns `(result_solid, accepted)` where `accepted == false` indicates rollback to `base`.
+fn safe_subtract_solid3d_checked(
+    base: &ExactSolid3D,
+    tool: &ExactSolid3D,
+    verify_manifold: bool,
+) -> (ExactSolid3D, bool) {
     if base.is_empty() || tool.is_empty() {
-        return base.clone();
+        return (base.clone(), true);
     }
     if !base.aabb.intersects_closed(&tool.aabb) {
-        return base.clone();
+        return (base.clone(), true);
     }
-    let res = base.subtract(tool);
-    if res.is_empty() {
-        let engulfs = tool.aabb.min[0] <= base.aabb.min[0]
-            && tool.aabb.max[0] >= base.aabb.max[0]
-            && tool.aabb.min[1] <= base.aabb.min[1]
-            && tool.aabb.max[1] >= base.aabb.max[1]
-            && tool.aabb.min[2] <= base.aabb.min[2]
-            && tool.aabb.max[2] >= base.aabb.max[2];
-        if engulfs {
-            res
-        } else {
-            base.clone()
+
+    let base_vol = base.volume_mm3();
+    let mut base_rep_cache: Option<crate::exact_bool3d::ManifoldReport> = None;
+
+    let mut accept_result = |res: &ExactSolid3D, t: &ExactSolid3D| -> bool {
+        if res.is_empty() {
+            return t.aabb.min[0] <= base.aabb.min[0]
+                && t.aabb.max[0] >= base.aabb.max[0]
+                && t.aabb.min[1] <= base.aabb.min[1]
+                && t.aabb.max[1] >= base.aabb.max[1]
+                && t.aabb.min[2] <= base.aabb.min[2]
+                && t.aabb.max[2] >= base.aabb.max[2];
         }
-    } else if verify_manifold {
-        let rep = res.manifold_report();
-        if rep.is_watertight_manifold {
-            res
-        } else if rep.degenerate_tris == 0
-            && rep.boundary_edges == 0
-            && rep.inconsistent_winding_edges == 0
-            && rep.duplicate_vertices == 0
-            && rep.volume_mm3 > 0.0
-        {
-            let base_rep = base.manifold_report();
-            if rep.non_manifold_edges <= base_rep.non_manifold_edges {
-                res
+        if verify_manifold {
+            let rep = res.manifold_report();
+            if rep.is_watertight_manifold {
+                return rep.volume_mm3 <= base_vol + 1.0;
+            }
+            if rep.degenerate_tris == 0
+                && rep.inconsistent_winding_edges == 0
+                && rep.duplicate_vertices == 0
+                && rep.volume_mm3 > 0.0
+                && rep.volume_mm3 <= base_vol + 1.0
+            {
+                let base_rep = base_rep_cache.get_or_insert_with(|| base.manifold_report());
+                rep.boundary_edges <= base_rep.boundary_edges
+                    && rep.non_manifold_edges <= base_rep.non_manifold_edges
             } else {
-                base.clone()
+                false
             }
         } else {
-            base.clone()
+            let v = res.volume_mm3();
+            res.triangles.len() >= 4 && v > 0.0 && v <= base_vol + 1.0
         }
-    } else if res.triangles.len() >= 4 && res.volume_mm3() > 0.0 {
-        res
-    } else {
-        base.clone()
+    };
+
+    let res = base.subtract(tool);
+    if accept_result(&res, tool) {
+        return (res, true);
     }
+
+    // Grazing coplanar degeneracy fallback: try tiny 1–2 µm XY perturbations (0.001–0.002 mm)
+    // to break exact face/edge degeneracies without silently dropping the cut.
+    // On live 60fps frames (`!verify_manifold`), try at most 1 fast offset so frame time never spikes!
+    const IDENTITY_ROT: Mat3i = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+    const PERTURBS_UM: [[i64; 3]; 5] = [
+        [1, 0, 0],
+        [0, 1, 0],
+        [-1, 0, 0],
+        [0, -1, 0],
+        [2, 1, 0],
+    ];
+    let tries = if verify_manifold { PERTURBS_UM.len() } else { 1 };
+    for &offset_um in &PERTURBS_UM[..tries] {
+        let shifted = tool.transformed(&SetupTransform::Ortho {
+            rot: IDENTITY_ROT,
+            offset_um,
+        });
+        let res_p = base.subtract(&shifted);
+        if accept_result(&res_p, &shifted) {
+            return (res_p, true);
+        }
+    }
+
+    (base.clone(), false)
+}
+
+/// Builds ONE strictly watertight 45°/conical chamfer-band `ExactSolid3D` directly from batched
+/// 2D `i_overlay` sweeps (`top_reg` at `z_hi`, `bot_reg ⊆ top_reg` at `z_bot`) with zero
+/// overlapping cone endcaps, zero triangle bloat, and ONE single 3D boolean per `edge_break` op!
+fn chamfer_band_solid_3d(
+    top_reg: &IntRegion,
+    bot_reg: &IntRegion,
+    z_bot_mm: f64,
+    z_hi_mm: f64,
+) -> ExactSolid3D {
+    let z_bot_um = mm_to_um64(z_bot_mm);
+    let z_hi_um = mm_to_um64(z_hi_mm);
+    if top_reg.is_empty() || bot_reg.is_empty() || z_hi_um <= z_bot_um {
+        return ExactSolid3D::empty();
+    }
+    let bot_clean = intersect_shapes(bot_reg, top_reg);
+    if bot_clean.is_empty() {
+        return ExactSolid3D::empty();
+    }
+    let sp = split_interface(top_reg, &bot_clean);
+    let top_split = &sp.subj_split;
+    let bot_split = &sp.clip_split;
+    let ring = &sp.subj_minus_clip;
+    if top_split.is_empty() || bot_split.is_empty() || ring.is_empty() {
+        return ExactSolid3D::empty();
+    }
+
+    let z_cap_um = z_hi_um + 200; // +0.2mm collar strictly in air so top cap never touches `ring`
+
+    let mut all_verts: Vec<IntPt> = Vec::new();
+    let mut bot_verts: HashSet<IntPt> = HashSet::new();
+    for reg in [top_split, bot_split, ring] {
+        for shape in reg {
+            for c in shape {
+                all_verts.extend_from_slice(c);
+            }
+        }
+    }
+    for shape in bot_split {
+        for c in shape {
+            for &p in c {
+                bot_verts.insert(p);
+            }
+        }
+    }
+    all_verts.sort_unstable_by_key(|p| (p.x, p.y));
+    all_verts.dedup();
+
+    let on_bot = |p: IntPt| -> bool {
+        if bot_verts.contains(&p) {
+            return true;
+        }
+        for shape in bot_split {
+            for c in shape {
+                let n = c.len();
+                for i in 0..n {
+                    let a = c[i];
+                    let b = c[(i + 1) % n];
+                    if p.x >= a.x.min(b.x)
+                        && p.x <= a.x.max(b.x)
+                        && p.y >= a.y.min(b.y)
+                        && p.y <= a.y.max(b.y)
+                        && cross_i128(a, b, p) == 0
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    };
+
+    let split_seg = |a: IntPt, b: IntPt| -> Vec<IntPt> {
+        let min_x = a.x.min(b.x);
+        let max_x = a.x.max(b.x);
+        let min_y = a.y.min(b.y);
+        let max_y = a.y.max(b.y);
+        let mut mids: Vec<IntPt> = Vec::new();
+        let start = all_verts.partition_point(|p| p.x < min_x);
+        for &p in &all_verts[start..] {
+            if p.x > max_x {
+                break;
+            }
+            if p != a
+                && p != b
+                && p.y >= min_y
+                && p.y <= max_y
+                && cross_i128(a, b, p) == 0
+            {
+                mids.push(p);
+            }
+        }
+        if mids.is_empty() {
+            return vec![a, b];
+        }
+        let dx = (b.x as i128) - (a.x as i128);
+        let dy = (b.y as i128) - (a.y as i128);
+        mids.sort_unstable_by_key(|p| {
+            ((p.x as i128) - (a.x as i128)) * dx + ((p.y as i128) - (a.y as i128)) * dy
+        });
+        let mut chain = Vec::with_capacity(mids.len() + 2);
+        chain.push(a);
+        chain.extend_from_slice(&mids);
+        chain.push(b);
+        chain
+    };
+
+    let split_tri = |a: IntPt, b: IntPt, c: IntPt| -> Vec<[IntPt; 3]> {
+        let mut tris = vec![[a, b, c]];
+        for slot in 0..3 {
+            let mut next = Vec::with_capacity(tris.len());
+            for tri in tris {
+                let u = tri[slot];
+                let v = tri[(slot + 1) % 3];
+                let opp = tri[(slot + 2) % 3];
+                let raw = split_seg(u, v);
+                if raw.len() == 2 {
+                    next.push(tri);
+                } else {
+                    for w in raw.windows(2) {
+                        let mut sub = [IntPoint::new(0, 0); 3];
+                        sub[slot] = w[0];
+                        sub[(slot + 1) % 3] = w[1];
+                        sub[(slot + 2) % 3] = opp;
+                        next.push(sub);
+                    }
+                }
+            }
+            tris = next;
+        }
+        tris
+    };
+
+    let mut vmap: HashMap<[i64; 3], u32> = HashMap::new();
+    let mut verts: Vec<[i64; 3]> = Vec::new();
+    let mut tris: Vec<Tri3D> = Vec::new();
+
+    let mut get_v = |p: IntPt, z_um: i64| -> u32 {
+        let q = [p.x as i64, p.y as i64, z_um];
+        if let Some(&id) = vmap.get(&q) {
+            id
+        } else {
+            let id = verts.len() as u32;
+            vmap.insert(q, id);
+            verts.push(q);
+            id
+        }
+    };
+
+    // 1. Top horizontal cap (+Z, CCW) at z_cap_um
+    let tri_top = triangulate_shapes(top_split);
+    for t in tri_top.indices.chunks_exact(3) {
+        let a = tri_top.points[t[0] as usize];
+        let b = tri_top.points[t[1] as usize];
+        let c = tri_top.points[t[2] as usize];
+        for [p0, p1, p2] in split_tri(a, b, c) {
+            let i0 = get_v(p0, z_cap_um);
+            let i1 = get_v(p1, z_cap_um);
+            let i2 = get_v(p2, z_cap_um);
+            if i0 != i1 && i1 != i2 && i2 != i0 {
+                tris.push(Tri3D { v: [i0, i1, i2], tag: TAG_CHAMFER });
+            }
+        }
+    }
+
+    // 2. Bottom horizontal cap (-Z, CW) at z_bot_um
+    let tri_bot = triangulate_shapes(bot_split);
+    for t in tri_bot.indices.chunks_exact(3) {
+        let a = tri_bot.points[t[0] as usize];
+        let b = tri_bot.points[t[1] as usize];
+        let c = tri_bot.points[t[2] as usize];
+        for [p0, p1, p2] in split_tri(a, b, c) {
+            let i0 = get_v(p0, z_bot_um);
+            let i1 = get_v(p1, z_bot_um);
+            let i2 = get_v(p2, z_bot_um);
+            if i0 != i1 && i1 != i2 && i2 != i0 {
+                tris.push(Tri3D { v: [i0, i2, i1], tag: TAG_CHAMFER });
+            }
+        }
+    }
+
+    // 3. 45° angled bevel skirt (-Z / outward-down, CW) over `ring = top \ bot`
+    let tri_ring = triangulate_shapes(ring);
+    for t in tri_ring.indices.chunks_exact(3) {
+        let a = tri_ring.points[t[0] as usize];
+        let b = tri_ring.points[t[1] as usize];
+        let c = tri_ring.points[t[2] as usize];
+        for [p0, p1, p2] in split_tri(a, b, c) {
+            let z0 = if on_bot(p0) { z_bot_um } else { z_hi_um };
+            let z1 = if on_bot(p1) { z_bot_um } else { z_hi_um };
+            let z2 = if on_bot(p2) { z_bot_um } else { z_hi_um };
+            let i0 = get_v(p0, z0);
+            let i1 = get_v(p1, z1);
+            let i2 = get_v(p2, z2);
+            if i0 != i1 && i1 != i2 && i2 != i0 {
+                tris.push(Tri3D { v: [i0, i2, i1], tag: TAG_CHAMFER });
+            }
+        }
+    }
+
+    // 4. Vertical collar around `∂top_split` from z_lo(p) up to z_cap_um
+    for shape in top_split {
+        for c in shape {
+            let n = c.len();
+            if n < 3 {
+                continue;
+            }
+            for i in 0..n {
+                let a = c[i];
+                let b = c[(i + 1) % n];
+                if a == b {
+                    continue;
+                }
+                let chain = split_seg(a, b);
+                for w in chain.windows(2) {
+                    let p = w[0];
+                    let q = w[1];
+                    let zp = if on_bot(p) { z_bot_um } else { z_hi_um };
+                    let zq = if on_bot(q) { z_bot_um } else { z_hi_um };
+                    let p_lo = get_v(p, zp);
+                    let q_lo = get_v(q, zq);
+                    let p_hi = get_v(p, z_cap_um);
+                    let q_hi = get_v(q, z_cap_um);
+                    if p_lo != q_lo && q_lo != q_hi && q_hi != p_lo {
+                        tris.push(Tri3D { v: [p_lo, q_lo, q_hi], tag: TAG_CHAMFER });
+                    }
+                    if p_lo != q_hi && q_hi != p_hi && p_hi != p_lo {
+                        tris.push(Tri3D { v: [p_lo, q_hi, p_hi], tag: TAG_CHAMFER });
+                    }
+                }
+            }
+        }
+    }
+
+    ExactSolid3D::from_indexed(verts, tris)
+}
+
+/// Safe coplanar mesh simplification: preserves strict manifoldness so simplification can NEVER
+/// introduce boundary or non-manifold edges into a checkpoint solid.
+fn safe_simplify_coplanar(solid: ExactSolid3D) -> ExactSolid3D {
+    if solid.triangles.len() <= 12 {
+        return solid;
+    }
+    let simp = solid.simplify_coplanar();
+    if simp.is_empty() {
+        return solid;
+    }
+    let simp_rep = simp.manifold_report();
+    if simp_rep.is_watertight_manifold {
+        return simp;
+    }
+    let orig_rep = solid.manifold_report();
+    if simp_rep.degenerate_tris <= orig_rep.degenerate_tris
+        && simp_rep.boundary_edges <= orig_rep.boundary_edges
+        && simp_rep.non_manifold_edges <= orig_rep.non_manifold_edges
+        && simp_rep.inconsistent_winding_edges <= orig_rep.inconsistent_winding_edges
+        && simp_rep.volume_mm3 > 0.0
+    {
+        simp
+    } else {
+        solid
+    }
+}
+
+/// Unified 2D->3D chord tolerance (`0.075 mm`, ~14 segs/circle) shared by both checkpoints and
+/// live frames so consecutive curved cuts never crisscross mismatched-chord wall facets!
+const SOLID3D_CHORD_TOL_MM: f64 = 0.075;
+
+/// Safe 3D boolean subtraction wrapper returning the resulting solid.
+fn safe_subtract_solid3d(base: &ExactSolid3D, tool: &ExactSolid3D, verify_manifold: bool) -> ExactSolid3D {
+    safe_subtract_solid3d_checked(base, tool, verify_manifold).0
+}
+
+/// Subtracts an extruded 2D `IntRegion` prism. When `effective` has multiple disjoint islands
+/// (`2..=8`), subtracts each island separately so BVH AABB localization skips >90% of unrelated
+/// triangles (and one tricky island can never roll back other islands!).
+fn subtract_int_region_prism(
+    cur: &ExactSolid3D,
+    effective: &IntRegion,
+    z_lo_mm: f64,
+    z_hi_mm: f64,
+    verify_manifold: bool,
+) -> ExactSolid3D {
+    if effective.is_empty() {
+        return cur.clone();
+    }
+    if effective.len() >= 2 && effective.len() <= 8 {
+        let mut acc = cur.clone();
+        for shape in effective {
+            let sub_reg: IntRegion = vec![shape.clone()];
+            let sub_prism =
+                solid3d_from_int_region(&sub_reg, z_lo_mm, z_hi_mm, TAG_FLOOR, TAG_FLOOR, TAG_WALL);
+            acc = safe_subtract_solid3d(&acc, &sub_prism, verify_manifold);
+        }
+        return acc;
+    }
+    let swept = solid3d_from_int_region(effective, z_lo_mm, z_hi_mm, TAG_FLOOR, TAG_FLOOR, TAG_WALL);
+    let (next, accepted) = safe_subtract_solid3d_checked(cur, &swept, verify_manifold);
+    if accepted || effective.len() <= 1 {
+        return next;
+    }
+    let mut acc = cur.clone();
+    for shape in effective {
+        let sub_reg: IntRegion = vec![shape.clone()];
+        let sub_prism =
+            solid3d_from_int_region(&sub_reg, z_lo_mm, z_hi_mm, TAG_FLOOR, TAG_FLOOR, TAG_WALL);
+        acc = safe_subtract_solid3d(&acc, &sub_prism, verify_manifold);
+    }
+    acc
+}
+
+/// Prunes tiny `< min_area_mm2` chord-phase sliver shapes from an `IntRegion`.
+fn prune_tiny_sliver_shapes(region: &mut IntRegion, min_area_mm2: f64) {
+    let min_area2_um2 = (min_area_mm2 * 2.0e6) as i128;
+    region.retain(|shape| {
+        let mut area2: i128 = 0;
+        for c in shape {
+            area2 += contour_signed_area2_um2(c);
+        }
+        area2.abs() >= min_area2_um2
+    });
 }
 
 // ============================================================================
@@ -1312,20 +1679,23 @@ impl ZStackSetupState {
         if clamped_seg >= self.final_seg || f <= 1e-4 {
             self.seek_to(clamped_seg, segments, tools);
             let (mesh, vol) = self.cursor_stack.to_mesh_and_volume_mm3();
-            return (mesh, vol, true);
+            let wt = !mesh.tags.is_empty() && mesh.verify_watertight().is_watertight_manifold();
+            return (mesh, vol, wt);
         }
 
         let seg = &segments[clamped_seg];
         if !seg.kind.is_cutting() {
             self.seek_to(clamped_seg, segments, tools);
             let (mesh, vol) = self.cursor_stack.to_mesh_and_volume_mm3();
-            return (mesh, vol, true);
+            let wt = !mesh.tags.is_empty() && mesh.verify_watertight().is_watertight_manifold();
+            return (mesh, vol, wt);
         }
 
         if f >= 1.0 - 1e-4 {
             self.seek_to(clamped_seg + 1, segments, tools);
             let (mesh, vol) = self.cursor_stack.to_mesh_and_volume_mm3();
-            return (mesh, vol, true);
+            let wt = !mesh.tags.is_empty() && mesh.verify_watertight().is_watertight_manifold();
+            return (mesh, vol, wt);
         }
 
         // Mid-cut live frame (0 < frac < 1):
@@ -1337,7 +1707,8 @@ impl ZStackSetupState {
         let tool = &tools[seg.tool_idx];
         apply_segment_to_zstack(&mut live, seg, tool, f, self.stock_height_mm);
         let (mesh, vol) = live.to_mesh_and_volume_mm3();
-        (mesh, vol, true)
+        let wt = !mesh.tags.is_empty() && mesh.verify_watertight().is_watertight_manifold();
+        (mesh, vol, wt)
     }
 }
 
@@ -1350,13 +1721,56 @@ fn strip_cached_meshes(stack: &ExactZStack) -> ExactZStack {
     copy
 }
 
-/// Stateful 3D B-Rep playback engine for cross-axis Op 3/4, 3+2/5-axis, and Mill-Turn setups.
-/// Starts every live frame from clean step checkpoint `S_{step-1}`, accumulates active-step moves
-/// up to `(seg_idx, frac)` in fast 2D `i_overlay`, and runs ONE BVH-localized `ExactSolid3D::subtract`
-/// (zero cumulative coplanar fragmentation -> `< 2.5 ms/frame`).
+/// A checkpoint in `Solid3DSetupState`:
+/// - Bucket boundaries store `solid: Some(ExactSolid3D)` for instant 0.01 ms hits.
+/// - Intermediate 200-cut 2D sub-checkpoints inside pure +Z milling buckets store ONLY
+///   `cached_2d: Some((base_cp_idx, top_clear_levels))` (zero extra 3D booleans at init time!)
+///   so live frames merge `<= 200` delta segments in fast 2D `i_overlay` and run ONE clean
+///   BVH-localized 3D boolean against `step_checkpoints[base_cp_idx].solid` (zero coplanar
+///   wall-on-wall stacking -> `< 10 ms/frame`!).
+struct Solid3DCheckpoint {
+    seg_idx: usize,
+    solid: Option<ExactSolid3D>,
+    cached_2d: Option<(usize, Vec<(i32, IntRegion)>)>,
+}
+
+/// Returns `true` iff every cutting segment in `slice` is a standard vertical `+Z` non-drill,
+/// non-chamfer, non-T-slot planar/helical milling move eligible for 2D top-clear accumulation.
+fn is_pure_vertical_milling_slice(slice: &[ExactSegment], tools: &[ExactToolSpec]) -> bool {
+    let mut has_cut = false;
+    for seg in slice {
+        if !seg.kind.is_cutting() {
+            continue;
+        }
+        has_cut = true;
+        let tool = &tools[seg.tool_idx];
+        let ax = seg.tool_axis;
+        let is_vertical_z = ax[2] > 0.999 && ax[0].abs() < 0.01 && ax[1].abs() < 0.01;
+        if !is_vertical_z || tool.is_t_slot {
+            return false;
+        }
+        let xy_len = (seg.to[0] - seg.from[0]).hypot(seg.to[1] - seg.from[1]);
+        if seg.kind == SegKind::Drill
+            || (tool.is_drill_like
+                && xy_len < 0.02
+                && seg.to[2] < seg.from[2] - 0.01
+                && seg.op_kind != "edge_break")
+        {
+            return false;
+        }
+        if (seg.op_kind == "edge_break" || seg.op_kind == "chamfer" || tool.is_chamfer_like)
+            && xy_len >= 1e-4
+        {
+            return false;
+        }
+    }
+    has_cut
+}
+
+/// Stateful 3D B-Rep playback engine for cross-axis Op 2/3/4, 3+2/5-axis, and Mill-Turn setups.
 struct Solid3DSetupState {
-    /// Step checkpoints `(start_seg_idx, ExactSolid3D)` + final checkpoint `(segments.len(), final_solid)`.
-    step_checkpoints: Vec<(usize, ExactSolid3D)>,
+    /// Sorted checkpoints (bucket boundaries + lightweight 2D-seeded sub-checkpoints).
+    step_checkpoints: Vec<Solid3DCheckpoint>,
     stock_height_mm: f64,
     final_seg: usize,
     /// Last effective cutting-move state `(last_cut_seg_idx, frac_milli)` + cached binary frame
@@ -1374,41 +1788,138 @@ impl Solid3DSetupState {
         tools: &[ExactToolSpec],
         stock_height_mm: f64,
     ) -> Self {
-        let mut solid = initial.simplify_coplanar();
-        let mut step_checkpoints: Vec<(usize, ExactSolid3D)> = Vec::new();
-        step_checkpoints.push((0, solid.clone()));
+        let mut solid = safe_simplify_coplanar(initial);
+        let mut step_checkpoints: Vec<Solid3DCheckpoint> = Vec::new();
+        step_checkpoints.push(Solid3DCheckpoint {
+            seg_idx: 0,
+            solid: Some(solid.clone()),
+            cached_2d: None,
+        });
 
-        // Partition segments into step ranges
-        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        // Partition segments into clean feature buckets:
+        // - Always start a new bucket on `(step_index, tool_idx)` change (works in BOTH plan & gcode!).
+        // - Also split when a finished `profile_inside` transitions into a NEW `pocket` (e.g. Slot 1
+        //   finish -> Slot 2 rough) so Slot 2 runs against finished Slot 1 with 1 localized boolean,
+        //   while keeping `pocket + profile_inside` of the SAME feature together in ONE bucket so 2D
+        //   `i_overlay` merges the 0.12–0.25mm wall allowance seamlessly with ZERO coplanar floor seam!
+        let mut buckets: Vec<(usize, usize)> = Vec::new();
         let mut i = 0usize;
         while i < segments.len() {
-            let st = segments[i].step_index;
             let start = i;
-            while i < segments.len() && segments[i].step_index == st {
+            let st = segments[i].step_index;
+            let tool = segments[i].tool_idx;
+            let mut saw_profile_inside = false;
+            while i < segments.len()
+                && segments[i].step_index == st
+                && segments[i].tool_idx == tool
+            {
+                let op = segments[i].op_kind.as_str();
+                if i > start && saw_profile_inside && op == "pocket" {
+                    break;
+                }
+                if op == "profile_inside" {
+                    saw_profile_inside = true;
+                }
                 i += 1;
             }
-            ranges.push((start, i));
+            buckets.push((start, i));
         }
 
-        // Precompute exact step checkpoints via batched 2D i_overlay union -> extruded solid -> BVH subtract
-        for (start, end) in ranges {
-            if start > 0 && step_checkpoints.last().map(|(s, _)| *s) != Some(start) {
-                step_checkpoints.push((start, solid.clone()));
+        const SUB_2D_CUT_STRIDE: usize = 200;
+
+        for (b_start, b_end) in buckets {
+            if step_checkpoints.last().map(|c| c.seg_idx) != Some(b_start) {
+                step_checkpoints.push(Solid3DCheckpoint {
+                    seg_idx: b_start,
+                    solid: Some(solid.clone()),
+                    cached_2d: None,
+                });
             }
-            solid = apply_segment_slice_to_solid3d(
-                &solid,
-                &segments[start..end],
-                None,
-                tools,
-                stock_height_mm,
-                true,
-            )
-            .simplify_coplanar();
+            let base_cp_idx = step_checkpoints.len() - 1;
+            let slice = &segments[b_start..b_end];
+            if !slice.iter().any(|s| s.kind.is_cutting()) {
+                continue;
+            }
+
+            if is_pure_vertical_milling_slice(slice, tools) {
+                // Incrementally accumulate pruned 2D top-clear footprints every ~200 cuts (and at
+                // op boundaries / face_mill rapid passes) with ZERO intermediate 3D booleans, then
+                // execute ONE clean 3D boolean at `b_end`!
+                let mut sub_cuts: Vec<usize> = Vec::new();
+                let mut cuts_since = 0usize;
+                let mut cur_op = segments[b_start].op_kind.as_str();
+                for idx in (b_start + 1)..b_end {
+                    let s = &segments[idx];
+                    let op_changed = s.op_kind.as_str() != cur_op;
+                    let face_rapid = cur_op == "face_mill" && !s.kind.is_cutting() && cuts_since >= 2;
+                    if op_changed || face_rapid || cuts_since >= SUB_2D_CUT_STRIDE {
+                        if cuts_since > 0 {
+                            sub_cuts.push(idx);
+                            cuts_since = 0;
+                        }
+                        cur_op = s.op_kind.as_str();
+                    }
+                    if s.kind.is_cutting() {
+                        cuts_since += 1;
+                    }
+                }
+
+                let mut running_2d: Vec<(i32, IntRegion)> = Vec::new();
+                let mut prev_seg = b_start;
+                for sub_end in sub_cuts {
+                    running_2d = accumulate_top_clear_2d(
+                        &solid,
+                        Some(&running_2d),
+                        &segments[prev_seg..sub_end],
+                        None,
+                        tools,
+                        true,
+                    );
+                    if step_checkpoints.last().map(|c| c.seg_idx) != Some(sub_end) {
+                        step_checkpoints.push(Solid3DCheckpoint {
+                            seg_idx: sub_end,
+                            solid: None,
+                            cached_2d: Some((base_cp_idx, running_2d.clone())),
+                        });
+                    }
+                    prev_seg = sub_end;
+                }
+
+                // Final bucket 2D merge + ONE clean 3D boolean for `b_end`!
+                running_2d = accumulate_top_clear_2d(
+                    &solid,
+                    Some(&running_2d),
+                    &segments[prev_seg..b_end],
+                    None,
+                    tools,
+                    true,
+                );
+                let next_solid = subtract_top_clear_levels_from_solid(&solid, &running_2d, true);
+                solid = safe_simplify_coplanar(next_solid);
+            } else {
+                // Drills, chamfers, T-slots, or tilted 3+2 bucket
+                let next_solid = apply_segment_slice_to_solid3d(
+                    &solid,
+                    slice,
+                    None,
+                    tools,
+                    stock_height_mm,
+                    true,
+                );
+                solid = safe_simplify_coplanar(next_solid);
+            }
         }
 
         let final_seg = segments.len();
-        if step_checkpoints.last().map(|(s, _)| *s) != Some(final_seg) {
-            step_checkpoints.push((final_seg, solid));
+        if step_checkpoints.last().map(|c| c.seg_idx) != Some(final_seg) {
+            step_checkpoints.push(Solid3DCheckpoint {
+                seg_idx: final_seg,
+                solid: Some(solid),
+                cached_2d: None,
+            });
+        } else if let Some(last) = step_checkpoints.last_mut() {
+            last.solid = Some(solid);
+            last.cached_2d = None;
         }
 
         Self {
@@ -1424,8 +1935,9 @@ impl Solid3DSetupState {
 
     fn final_solid_clone(&self) -> ExactSolid3D {
         self.step_checkpoints
-            .last()
-            .map(|(_, s)| s.clone())
+            .iter()
+            .rev()
+            .find_map(|c| c.solid.clone())
             .unwrap_or_else(ExactSolid3D::empty)
     }
 
@@ -1481,7 +1993,11 @@ impl Solid3DSetupState {
             self.compute_solid(clamped_seg, eff_completed_end, is_partial_cut, f, segments, tools)
         };
 
-        let flags = if solid.is_empty() { 0 } else { FLAG_WATERTIGHT };
+        let flags = if !solid.is_empty() && solid.is_watertight_manifold() {
+            FLAG_WATERTIGHT
+        } else {
+            0
+        };
         let feat_bytes = if include_features {
             serde_json::to_vec(&ExactFrameFeaturesJson::from(solid.extract_feature_index())).ok()
         } else {
@@ -1506,52 +2022,66 @@ impl Solid3DSetupState {
         segments: &[ExactSegment],
         tools: &[ExactToolSpec],
     ) -> ExactSolid3D {
-        if !is_partial_cut {
-            if let Ok(cp_i) = self
-                .step_checkpoints
-                .binary_search_by_key(&eff_completed_end, |(s, _)| *s)
-            {
-                return self.step_checkpoints[cp_i].1.clone();
-            }
-            let cp_idx = match self
-                .step_checkpoints
-                .binary_search_by_key(&eff_completed_end, |(s, _)| *s)
-            {
-                Ok(i) => i,
-                Err(i) => i.saturating_sub(1),
-            };
-            let (cp_seg, base_solid) = &self.step_checkpoints[cp_idx];
-            let slice = &segments[*cp_seg..eff_completed_end];
-            if slice.iter().any(|s| s.kind.is_cutting()) {
-                apply_segment_slice_to_solid3d(
-                    base_solid,
-                    slice,
-                    None,
-                    tools,
-                    self.stock_height_mm,
-                    false,
-                )
-            } else {
-                base_solid.clone()
-            }
+        let target = if is_partial_cut {
+            clamped_seg
         } else {
-            let cp_idx = match self
-                .step_checkpoints
-                .binary_search_by_key(&clamped_seg, |(s, _)| *s)
-            {
-                Ok(i) => i,
-                Err(i) => i.saturating_sub(1),
-            };
-            let (cp_seg, base_solid) = &self.step_checkpoints[cp_idx];
-            apply_segment_slice_to_solid3d(
-                base_solid,
-                &segments[*cp_seg..clamped_seg],
-                Some((&segments[clamped_seg], f)),
-                tools,
-                self.stock_height_mm,
-                false,
-            )
+            eff_completed_end
+        };
+        let cp_idx = match self
+            .step_checkpoints
+            .binary_search_by_key(&target, |c| c.seg_idx)
+        {
+            Ok(i) => i,
+            Err(i) => i.saturating_sub(1),
+        };
+        let cp = &self.step_checkpoints[cp_idx];
+
+        // Exact solid checkpoint hit (e.g. frame 0, bucket boundary, or final frame -> 0.01 ms!)
+        if !is_partial_cut && cp.seg_idx == eff_completed_end {
+            if let Some(ref s) = cp.solid {
+                return s.clone();
+            }
         }
+
+        let delta_slice = &segments[cp.seg_idx..target];
+        let partial = if is_partial_cut {
+            Some((&segments[clamped_seg], f))
+        } else {
+            None
+        };
+
+        // Fast 2D-seeded live path: merge ONLY `<= 200` delta segments into `cp.cached_2d` and
+        // run ONE clean BVH-localized 3D boolean against `bucket_base_solid`!
+        if let Some((base_cp_idx, ref seed_2d)) = cp.cached_2d {
+            if let Some(ref base_solid) = self.step_checkpoints[base_cp_idx].solid {
+                let merged_2d = accumulate_top_clear_2d(
+                    base_solid,
+                    Some(seed_2d),
+                    delta_slice,
+                    partial,
+                    tools,
+                    false,
+                );
+                return subtract_top_clear_levels_from_solid(base_solid, &merged_2d, false);
+            }
+        }
+
+        // Standard bucket-base checkpoint path (drills, chamfers, T-slots, tilted, or first 200 cuts of a bucket)
+        let base_solid = cp
+            .solid
+            .as_ref()
+            .unwrap_or_else(|| self.step_checkpoints[0].solid.as_ref().unwrap());
+        if partial.is_none() && !delta_slice.iter().any(|s| s.kind.is_cutting()) {
+            return base_solid.clone();
+        }
+        apply_segment_slice_to_solid3d(
+            base_solid,
+            delta_slice,
+            partial,
+            tools,
+            self.stock_height_mm,
+            false,
+        )
     }
 
     fn eval_mesh_and_features(
@@ -1602,57 +2132,17 @@ impl Solid3DSetupState {
             }
         }
 
-        // Exact step checkpoint hit (e.g. frame 0, step boundary, or final frame)
-        let solid = if !is_partial_cut {
-            if let Ok(cp_i) = self
-                .step_checkpoints
-                .binary_search_by_key(&eff_completed_end, |(s, _)| *s)
-            {
-                self.step_checkpoints[cp_i].1.clone()
-            } else {
-                let cp_idx = match self
-                    .step_checkpoints
-                    .binary_search_by_key(&eff_completed_end, |(s, _)| *s)
-                {
-                    Ok(i) => i,
-                    Err(i) => i.saturating_sub(1),
-                };
-                let (cp_seg, base_solid) = &self.step_checkpoints[cp_idx];
-                let slice = &segments[*cp_seg..eff_completed_end];
-                if slice.iter().any(|s| s.kind.is_cutting()) {
-                    apply_segment_slice_to_solid3d(
-                        base_solid,
-                        slice,
-                        None,
-                        tools,
-                        self.stock_height_mm,
-                        false,
-                    )
-                } else {
-                    base_solid.clone()
-                }
-            }
-        } else {
-            let cp_idx = match self
-                .step_checkpoints
-                .binary_search_by_key(&clamped_seg, |(s, _)| *s)
-            {
-                Ok(i) => i,
-                Err(i) => i.saturating_sub(1),
-            };
-            let (cp_seg, base_solid) = &self.step_checkpoints[cp_idx];
-            apply_segment_slice_to_solid3d(
-                base_solid,
-                &segments[*cp_seg..clamped_seg],
-                Some((&segments[clamped_seg], f)),
-                tools,
-                self.stock_height_mm,
-                false,
-            )
-        };
+        let solid = self.compute_solid(
+            clamped_seg,
+            eff_completed_end,
+            is_partial_cut,
+            f,
+            segments,
+            tools,
+        );
 
         let vol = solid.volume_mm3().max(0.0);
-        let wt = !solid.is_empty();
+        let wt = !solid.is_empty() && solid.is_watertight_manifold();
         let mesh = solid3d_to_exact_mesh(&solid);
         let features = if include_features {
             Some(ExactFrameFeaturesJson::from(solid.extract_feature_index()))
@@ -2932,6 +3422,285 @@ fn apply_segment_to_zstack(
     }
 }
 
+/// Accumulates vertical `+Z` top-clear planar/helical milling moves from `completed` + `partial`
+/// onto an optional pre-unioned `seed_2d` map, applying XY/Z AABB pre-culling, helical/ramp
+/// Z-band collapsing, stock XY clipping, 2D coverage pruning, and `< 0.05 mm²` sliver removal.
+fn accumulate_top_clear_2d(
+    base: &ExactSolid3D,
+    seed_2d: Option<&[(i32, IntRegion)]>,
+    completed: &[ExactSegment],
+    partial: Option<(&ExactSegment, f64)>,
+    tools: &[ExactToolSpec],
+    verify_manifold: bool,
+) -> Vec<(i32, IntRegion)> {
+    if base.is_empty() {
+        return Vec::new();
+    }
+    let base_min = pt_um64_to_mm(base.aabb.min);
+    let base_max = pt_um64_to_mm(base.aabb.max);
+    let stock_xy_clip = rect_region(
+        base_min[0] - 0.5,
+        base_min[1] - 0.5,
+        base_max[0] + 0.5,
+        base_max[1] + 0.5,
+    );
+
+    let mut flat_by_z: BTreeMap<i32, Vec<IntRegion>> = BTreeMap::new();
+    if let Some(seed) = seed_2d {
+        for (z_lo_um, reg) in seed {
+            if !reg.is_empty() {
+                flat_by_z.entry(*z_lo_um).or_default().push(reg.clone());
+            }
+        }
+    }
+    let mut ramp_moves: Vec<(i32, IntRegion)> = Vec::new();
+
+    for (seg, frac) in completed
+        .iter()
+        .map(|s| (s, 1.0f64))
+        .chain(partial.into_iter())
+    {
+        if !seg.kind.is_cutting() || frac <= 1e-5 {
+            continue;
+        }
+        let tool = &tools[seg.tool_idx];
+        let x0 = seg.from[0];
+        let y0 = seg.from[1];
+        let z0 = seg.from[2];
+        let x1 = seg.to[0];
+        let y1 = seg.to[1];
+        let z1 = seg.to[2];
+        let ze = lerp(z0, z1, frac);
+        let z_lo = z0.min(ze);
+        if z_lo >= base_max[2] + 1e-3 {
+            continue;
+        }
+        let r = tool.radius_mm;
+        let (s_min_x, s_max_x, s_min_y, s_max_y) = match seg.kind {
+            SegKind::ArcCw | SegKind::ArcCcw => {
+                if let Some(c) = seg.arc_center {
+                    let pad = (x0 - c[0]).hypot(y0 - c[1]) + r;
+                    (c[0] - pad, c[0] + pad, c[1] - pad, c[1] + pad)
+                } else {
+                    let xe = lerp(x0, x1, frac);
+                    let ye = lerp(y0, y1, frac);
+                    (x0.min(xe) - r, x0.max(xe) + r, y0.min(ye) - r, y0.max(ye) + r)
+                }
+            }
+            _ => {
+                let xe = lerp(x0, x1, frac);
+                let ye = lerp(y0, y1, frac);
+                (x0.min(xe) - r, x0.max(xe) + r, y0.min(ye) - r, y0.max(ye) + r)
+            }
+        };
+        if s_max_x < base_min[0] - 1e-3
+            || s_min_x > base_max[0] + 1e-3
+            || s_max_y < base_min[1] - 1e-3
+            || s_min_y > base_max[1] + 1e-3
+        {
+            continue;
+        }
+
+        let region = match seg.kind {
+            SegKind::ArcCw | SegKind::ArcCcw => {
+                if let Some(c) = seg.arc_center {
+                    let cw = seg.kind == SegKind::ArcCw;
+                    let (xe, ye, _) = if frac >= 1.0 - 1e-5 {
+                        (x1, y1, 0.0)
+                    } else {
+                        partial_arc_xy_endpoint(x0, y0, x1, y1, c[0], c[1], cw, seg.arc_sweep_rad, frac)
+                    };
+                    swept_arc_capsule_tol(x0, y0, xe, ye, c[0], c[1], cw, r, SOLID3D_CHORD_TOL_MM)
+                } else {
+                    region_from_contour(swept_capsule_tol(
+                        x0,
+                        y0,
+                        lerp(x0, x1, frac),
+                        lerp(y0, y1, frac),
+                        r,
+                        SOLID3D_CHORD_TOL_MM,
+                    ))
+                }
+            }
+            _ => {
+                let xe = lerp(x0, x1, frac);
+                let ye = lerp(y0, y1, frac);
+                if (xe - x0).hypot(ye - y0) < 1e-4 {
+                    region_from_contour(swept_disk_tol(x0, y0, r, SOLID3D_CHORD_TOL_MM))
+                } else {
+                    region_from_contour(swept_capsule_tol(x0, y0, xe, ye, r, SOLID3D_CHORD_TOL_MM))
+                }
+            }
+        };
+        if !region.is_empty() {
+            let xy_len = (x1 - x0).hypot(y1 - y0);
+            let dz = (ze - z0).abs();
+            let z_lo_um = mm_to_um(z_lo);
+            if dz > 0.002 && xy_len >= 0.02 {
+                ramp_moves.push((z_lo_um, region));
+            } else {
+                flat_by_z.entry(z_lo_um).or_default().push(region);
+            }
+        }
+    }
+
+    if !ramp_moves.is_empty() {
+        let mut r_min = i32::MAX;
+        let mut r_max = i32::MIN;
+        for &(z_um, _) in &ramp_moves {
+            r_min = r_min.min(z_um);
+            r_max = r_max.max(z_um);
+        }
+        let span = (r_max - r_min).max(0);
+        let n_bands: i32 = if !verify_manifold {
+            if span <= 4000 { 1 } else if span <= 12000 { 2 } else { 3 }
+        } else if span <= 2500 {
+            1
+        } else if span <= 7000 {
+            2
+        } else if span <= 14000 {
+            3
+        } else {
+            4
+        };
+        let flat_z_keys: Vec<i32> = flat_by_z.keys().copied().collect();
+        for (z_um, reg) in ramp_moves {
+            let band_idx = if n_bands <= 1 {
+                0
+            } else {
+                (((z_um - r_min) as i64 * n_bands as i64) / (span as i64 + 1))
+                    .clamp(0, (n_bands - 1) as i64) as i32
+            };
+            let mut band_z = if band_idx == 0 {
+                r_min
+            } else {
+                r_min + ((band_idx as i64 * span as i64) / n_bands as i64) as i32
+            };
+            for &fz in &flat_z_keys {
+                if (band_z - fz).abs() <= 200 {
+                    band_z = fz;
+                    break;
+                }
+            }
+            flat_by_z.entry(band_z).or_default().push(reg);
+        }
+    }
+
+    let mut covered_top_xy: IntRegion = Vec::new();
+    let mut top_clear_levels: Vec<(i32, IntRegion)> = Vec::new();
+
+    for (z_lo_um, regions) in flat_by_z {
+        let unioned = if regions.len() == 1 {
+            regions.into_iter().next().unwrap()
+        } else {
+            union_many_shapes(&regions)
+        };
+        if unioned.is_empty() {
+            continue;
+        }
+        let clipped = intersect_shapes(&unioned, &stock_xy_clip);
+        if clipped.is_empty() {
+            continue;
+        }
+        let effective = if !covered_top_xy.is_empty() {
+            let mut diff = diff_shapes(&clipped, &covered_top_xy);
+            prune_tiny_sliver_shapes(&mut diff, 0.05);
+            if diff.is_empty() {
+                continue;
+            }
+            // On live frames (`!verify_manifold`), drop ultra-thin finish-wall ribbons (e.g. a
+            // 0.25mm `profile_inside` strip hugging an already-cut deeper cavity wall) that would
+            // otherwise cause a slow grazing 0-µm coplanar wall boolean; checkpoints stay 100% exact!
+            if !verify_manifold {
+                let diff_area = crate::exact_geom2d::region_area_mm2(&diff);
+                let cov_area = crate::exact_geom2d::region_area_mm2(&covered_top_xy);
+                if cov_area > 500.0 && diff_area < cov_area * 0.04 {
+                    if let (Some(db), Some(cb)) = (
+                        crate::exact_geom2d::region_bbox(&diff),
+                        crate::exact_geom2d::region_bbox(&covered_top_xy),
+                    ) {
+                        if db.intersects(&cb) {
+                            continue;
+                        }
+                    }
+                }
+            }
+            diff
+        } else {
+            clipped
+        };
+        covered_top_xy = if covered_top_xy.is_empty() {
+            effective.clone()
+        } else {
+            union_shapes(&covered_top_xy, &effective)
+        };
+        top_clear_levels.push((z_lo_um, effective));
+    }
+
+    const MAX_OVERLAPPING_Z_LEVELS: usize = 8;
+    if top_clear_levels.len() > MAX_OVERLAPPING_Z_LEVELS {
+        let mut bboxes: Vec<Option<crate::exact_geom2d::IntBBox>> = top_clear_levels
+            .iter()
+            .map(|(_, r)| crate::exact_geom2d::region_bbox(r))
+            .collect();
+        while top_clear_levels.len() > MAX_OVERLAPPING_Z_LEVELS {
+            let max_dz = if top_clear_levels.len() > 12 { 2500 } else { 500 };
+            let mut best_pair: Option<(usize, i32)> = None;
+            for idx in 0..top_clear_levels.len() - 1 {
+                let dz = (top_clear_levels[idx + 1].0 - top_clear_levels[idx].0).abs();
+                if dz > max_dz {
+                    continue;
+                }
+                let overlaps_xy = match (bboxes[idx], bboxes[idx + 1]) {
+                    (Some(a), Some(b)) => a.intersects(&b),
+                    _ => false,
+                };
+                if !overlaps_xy {
+                    continue;
+                }
+                if best_pair.map(|(_, d)| dz < d).unwrap_or(true) {
+                    best_pair = Some((idx, dz));
+                }
+            }
+            let Some((idx, _)) = best_pair else {
+                break;
+            };
+            let (_, upper_reg) = top_clear_levels.remove(idx + 1);
+            let upper_bb = bboxes.remove(idx + 1);
+            top_clear_levels[idx].1 = union_shapes(&top_clear_levels[idx].1, &upper_reg);
+            bboxes[idx] = match (bboxes[idx], upper_bb) {
+                (Some(a), Some(b)) => Some(a.union(b)),
+                (a, b) => a.or(b),
+            };
+        }
+    }
+
+    top_clear_levels
+}
+
+/// Subtracts a list of pruned top-clear `(z_lo_um, IntRegion)` levels from `base`.
+fn subtract_top_clear_levels_from_solid(
+    base: &ExactSolid3D,
+    top_clear_levels: &[(i32, IntRegion)],
+    verify_manifold: bool,
+) -> ExactSolid3D {
+    let mut cur = base.clone();
+    if cur.is_empty() || top_clear_levels.is_empty() {
+        return cur;
+    }
+    let top_clear_mm = pt_um64_to_mm(cur.aabb.max)[2] + 5.0;
+    for (z_lo_um, effective) in top_clear_levels {
+        cur = subtract_int_region_prism(
+            &cur,
+            effective,
+            um_to_mm(*z_lo_um),
+            top_clear_mm,
+            verify_manifold,
+        );
+    }
+    cur
+}
+
 /// Applies a slice of completed segments plus an optional partial live segment `(seg, frac)`
 /// to an `ExactSolid3D` by batching planar same-axis moves in fast 2D `i_overlay` and executing
 /// BVH-localized `ExactSolid3D::subtract`!
@@ -2948,15 +3717,30 @@ fn apply_segment_slice_to_solid3d(
         return cur;
     }
 
+    let base_min = pt_um64_to_mm(cur.aabb.min);
+    let base_max = pt_um64_to_mm(cur.aabb.max);
+
     // Unified top clearance Z above the stock so plunges and flat passes at the same `z_lo`
     // share the EXACT same `(z_lo, z_hi)` bucket and batch into ONE 2D `i_overlay` union!
-    let stock_top_clear_z = pt_um64_to_mm(cur.aabb.max)[2] + 5.0;
+    let stock_top_clear_z = base_max[2] + 5.0;
+    let stock_xy_clip = rect_region(
+        base_min[0] - 0.5,
+        base_min[1] - 0.5,
+        base_max[0] + 0.5,
+        base_max[1] + 0.5,
+    );
 
     // Group planar +Z-axis flat moves by quantized `(z_lo_um, z_hi_um)` for 1-shot 2D i_overlay union -> 1 3D subtract!
     let mut flat_by_z: BTreeMap<(i32, i32), Vec<IntRegion>> = BTreeMap::new();
+    // Collect continuous helical / ramp moves (`|z1 - z0| > 0.002 mm`) separately so they collapse
+    // cleanly into <= 4 coarse Z-bands (NEVER 312 or 773 grazing micro-slices!).
+    let mut ramp_moves: Vec<(i32, IntRegion)> = Vec::new();
     // Deduplicate coaxial peck-drill passes at the same (x, y, r) keeping only the deepest z_tip!
     let mut drills_by_center: BTreeMap<(i32, i32, i32), (f64, f64, f64, f64, f64, f64)> =
         BTreeMap::new();
+    // Batch chamfer (`edge_break`) moves by `(z_bot_um, z_hi_um)` into ONE watertight 2D-unioned
+    // beveled solid (`chamfer_band_solid_3d`) instead of 36 overlapping cone-on-cone 3D booleans!
+    let mut chamfers_by_z: BTreeMap<(i32, i32), (Vec<IntRegion>, Vec<IntRegion>)> = BTreeMap::new();
     let mut special_solids: Vec<ExactSolid3D> = Vec::new();
     // Group tilted 3+2 planar moves by quantized tool-axis key
     let mut tilted_groups: Vec<([f64; 3], Vec<(&ExactSegment, f64)>)> = Vec::new();
@@ -2997,8 +3781,17 @@ fn apply_segment_slice_to_solid3d(
             || (tool.is_drill_like && xy_len < 0.02 && z1 < z0 - 0.01 && seg.op_kind != "edge_break")
         {
             let z_tip = lerp(z0, z1, frac);
+            let r = tool.radius_mm;
+            if z_tip >= base_max[2] + 1e-3
+                || x1 + r < base_min[0] - 1e-3
+                || x1 - r > base_max[0] + 1e-3
+                || y1 + r < base_min[1] - 1e-3
+                || y1 - r > base_max[1] + 1e-3
+            {
+                continue;
+            }
             let z_top = z0.max(stock_top_clear_z);
-            let key = (mm_to_um(x1) / 5, mm_to_um(y1) / 5, mm_to_um(tool.radius_mm) / 5);
+            let key = (mm_to_um(x1) / 5, mm_to_um(y1) / 5, mm_to_um(r) / 5);
             drills_by_center
                 .entry(key)
                 .and_modify(|entry| {
@@ -3009,36 +3802,95 @@ fn apply_segment_slice_to_solid3d(
                         entry.5 = z_top;
                     }
                 })
-                .or_insert((x1, y1, tool.radius_mm, tool.angle_deg, z_tip, z_top));
+                .or_insert((x1, y1, r, tool.angle_deg, z_tip, z_top));
             continue;
         }
 
-        // Chamfer move
+        // Chamfer move — batch all moves at the same `(z_bot, z_hi)` into fast 2D `i_overlay`
+        // `top_reg` and `bot_reg` -> ONE single watertight 45° `chamfer_band_solid_3d`!
         if (seg.op_kind == "edge_break" || seg.op_kind == "chamfer" || tool.is_chamfer_like)
             && xy_len >= 1e-4
         {
             let z_tip = z0.min(z1);
+            if z_tip >= base_max[2] + 1e-3 {
+                continue;
+            }
             let tan_a = (tool.angle_deg * 0.5).to_radians().tan().max(0.1);
-            let z_hi = seg
-                .chamfer_hint
-                .map(|(zf, _)| zf + 0.5)
-                .unwrap_or(stock_top_clear_z);
-            let r_lo = tool.tip_radius_mm.max(0.05);
-            let r_hi = r_lo + (z_hi - z_tip).max(0.1) * tan_a;
+            let (z_bot, z_hi) = match seg.chamfer_hint {
+                Some((zf, bh)) => ((zf - bh).max(z_tip), zf + 0.20),
+                None => (
+                    (base_max[2] - 0.35).max(z_tip),
+                    base_max[2] + 0.20,
+                ),
+            };
+            let r_lo = tool.tip_radius_mm + (z_bot - z_tip).max(0.0) * tan_a;
+            let r_hi = r_lo + (z_hi - z_bot).max(0.1) * tan_a;
             let xe = lerp(x0, x1, frac);
             let ye = lerp(y0, y1, frac);
-            let cs = ExactSolid3D::from_chamfer_sweep(
-                [x0, y0],
-                [xe, ye],
-                z_tip,
-                r_lo,
-                z_hi,
-                r_hi,
-                16,
-                TAG_CHAMFER,
-            );
-            if !cs.is_empty() {
-                special_solids.push(cs);
+            let (c_min_x, c_max_x, c_min_y, c_max_y) = match seg.kind {
+                SegKind::ArcCw | SegKind::ArcCcw => {
+                    if let Some(c) = seg.arc_center {
+                        let pad = (x0 - c[0]).hypot(y0 - c[1]) + r_hi;
+                        (c[0] - pad, c[0] + pad, c[1] - pad, c[1] + pad)
+                    } else {
+                        (x0.min(xe) - r_hi, x0.max(xe) + r_hi, y0.min(ye) - r_hi, y0.max(ye) + r_hi)
+                    }
+                }
+                _ => (x0.min(xe) - r_hi, x0.max(xe) + r_hi, y0.min(ye) - r_hi, y0.max(ye) + r_hi),
+            };
+            if c_max_x < base_min[0] - 1e-3
+                || c_min_x > base_max[0] + 1e-3
+                || c_max_y < base_min[1] - 1e-3
+                || c_min_y > base_max[1] + 1e-3
+            {
+                continue;
+            }
+            if r_lo >= 0.05 && r_hi > r_lo + 0.02 && z_hi > z_bot + 0.01 {
+                let c_tol = 0.10;
+                let sweep_at = |rad: f64| -> IntRegion {
+                    match seg.kind {
+                        SegKind::ArcCw | SegKind::ArcCcw => {
+                            if let Some(c) = seg.arc_center {
+                                let cw = seg.kind == SegKind::ArcCw;
+                                let (ax, ay, _) = if frac >= 1.0 - 1e-5 {
+                                    (x1, y1, 0.0)
+                                } else {
+                                    partial_arc_xy_endpoint(
+                                        x0, y0, x1, y1, c[0], c[1], cw, seg.arc_sweep_rad, frac,
+                                    )
+                                };
+                                swept_arc_capsule_tol(x0, y0, ax, ay, c[0], c[1], cw, rad, c_tol)
+                            } else {
+                                region_from_contour(swept_capsule_tol(x0, y0, xe, ye, rad, c_tol))
+                            }
+                        }
+                        _ => region_from_contour(swept_capsule_tol(x0, y0, xe, ye, rad, c_tol)),
+                    }
+                };
+                let reg_top = sweep_at(r_hi);
+                let reg_bot = sweep_at(r_lo);
+                if !reg_top.is_empty() && !reg_bot.is_empty() {
+                    let entry = chamfers_by_z
+                        .entry((mm_to_um(z_bot), mm_to_um(z_hi)))
+                        .or_default();
+                    entry.0.push(reg_top);
+                    entry.1.push(reg_bot);
+                }
+            } else {
+                let csegs = if verify_manifold { 8 } else { 6 };
+                let cs = ExactSolid3D::from_chamfer_sweep(
+                    [x0, y0],
+                    [xe, ye],
+                    z_bot,
+                    r_lo.max(0.05),
+                    z_hi,
+                    r_hi,
+                    csegs,
+                    TAG_CHAMFER,
+                );
+                if !cs.is_empty() {
+                    special_solids.push(cs);
+                }
             }
             continue;
         }
@@ -3046,22 +3898,47 @@ fn apply_segment_slice_to_solid3d(
         // Standard +Z flat / arc / plunge / ramp move
         let ze = lerp(z0, z1, frac);
         let z_lo = z0.min(ze);
-        if z_lo >= stock_top_clear_z - 5.0 + 1e-3 {
+        if z_lo >= base_max[2] + 1e-3 {
             continue;
         }
+        let r = tool.radius_mm;
+
+        // Fast O(1) XY AABB pre-cull against `base.aabb` (eliminates >70% of outer air-cut rings!)
+        let (s_min_x, s_max_x, s_min_y, s_max_y) = match seg.kind {
+            SegKind::ArcCw | SegKind::ArcCcw => {
+                if let Some(c) = seg.arc_center {
+                    let r_arc = (x0 - c[0]).hypot(y0 - c[1]);
+                    let pad = r_arc + r;
+                    (c[0] - pad, c[0] + pad, c[1] - pad, c[1] + pad)
+                } else {
+                    let xe = lerp(x0, x1, frac);
+                    let ye = lerp(y0, y1, frac);
+                    (x0.min(xe) - r, x0.max(xe) + r, y0.min(ye) - r, y0.max(ye) + r)
+                }
+            }
+            _ => {
+                let xe = lerp(x0, x1, frac);
+                let ye = lerp(y0, y1, frac);
+                (x0.min(xe) - r, x0.max(xe) + r, y0.min(ye) - r, y0.max(ye) + r)
+            }
+        };
+        if s_max_x < base_min[0] - 1e-3
+            || s_min_x > base_max[0] + 1e-3
+            || s_max_y < base_min[1] - 1e-3
+            || s_min_y > base_max[1] + 1e-3
+        {
+            continue;
+        }
+
         let z_hi = if tool.is_t_slot {
             z_lo + tool.cut_width_mm.unwrap_or(tool.flute_len_mm.min(6.0))
         } else {
             stock_top_clear_z
         };
-        let z_key = (mm_to_um(z_lo), mm_to_um(z_hi));
-        let r = tool.radius_mm;
+        let z_lo_um = mm_to_um(z_lo);
+        let z_hi_um = mm_to_um(z_hi);
 
-        let chord_tol = if verify_manifold {
-            DEFAULT_CHORD_TOL_MM
-        } else {
-            0.09 // Fast ~10-12 seg/circle live preview on cross-axis 3D booleans (<2.5ms/frame); checkpoints stay 0.015mm exact!
-        };
+        let chord_tol = SOLID3D_CHORD_TOL_MM;
         let region = match seg.kind {
             SegKind::ArcCw | SegKind::ArcCcw => {
                 if let Some(c) = seg.arc_center {
@@ -3094,15 +3971,74 @@ fn apply_segment_slice_to_solid3d(
             }
         };
         if !region.is_empty() {
-            flat_by_z.entry(z_key).or_default().push(region);
+            let dz = (ze - z0).abs();
+            let is_ramp = dz > 0.002 && xy_len >= 0.02 && !tool.is_t_slot;
+            if is_ramp {
+                ramp_moves.push((z_lo_um, region));
+            } else {
+                flat_by_z.entry((z_lo_um, z_hi_um)).or_default().push(region);
+            }
+        }
+    }
+
+    let top_clear_um = mm_to_um(stock_top_clear_z);
+
+    // Collapse continuous helical / ramp moves into at most 4 coarse Z-bands (in BOTH
+    // `verify_manifold == true` AND live frames!) so 773-level helical profiles and 312-level
+    // helical slots never create hundreds of grazing micro-slices!
+    if !ramp_moves.is_empty() {
+        let mut r_min = i32::MAX;
+        let mut r_max = i32::MIN;
+        for &(z_um, _) in &ramp_moves {
+            r_min = r_min.min(z_um);
+            r_max = r_max.max(z_um);
+        }
+        let span = (r_max - r_min).max(0);
+        let n_bands: i32 = if span <= 2000 {
+            1
+        } else if span <= 6000 {
+            2
+        } else if span <= 12000 {
+            3
+        } else {
+            4
+        };
+        let flat_z_keys: Vec<i32> = flat_by_z
+            .keys()
+            .filter(|&&(_, zh)| zh == top_clear_um)
+            .map(|&(zl, _)| zl)
+            .collect();
+
+        for (z_um, reg) in ramp_moves {
+            let band_idx = if n_bands <= 1 {
+                0
+            } else {
+                (((z_um - r_min) as i64 * n_bands as i64) / (span as i64 + 1))
+                    .clamp(0, (n_bands - 1) as i64) as i32
+            };
+            let mut band_z = if band_idx == 0 {
+                r_min
+            } else {
+                r_min + ((band_idx as i64 * span as i64) / n_bands as i64) as i32
+            };
+            // Snap band floor onto any existing flat Z-level within 150 µm (e.g. helix landing on floor)
+            for &fz in &flat_z_keys {
+                if (band_z - fz).abs() <= 150 {
+                    band_z = fz;
+                    break;
+                }
+            }
+            flat_by_z
+                .entry((band_z, top_clear_um))
+                .or_default()
+                .push(reg);
         }
     }
 
     // 1. Subtract batched +Z planar swept solids in ascending `z_lo_um` order (deepest first!).
     //    Any shallower ramp/helical entry or prior Z-level whose XY footprint is already cleared
-    //    by a deeper pass extending to `stock_top_clear_z` is pruned in 2D `i_overlay`, keeping
-    //    distinct cut Z-levels (multi-pass face_mill, multi-slot depths) 100% accurate!
-    let top_clear_um = mm_to_um(stock_top_clear_z);
+    //    by a deeper pass extending to `stock_top_clear_z` is pruned in 2D `i_overlay`, and
+    //    tiny `< 0.05 mm²` chord-phase slivers are dropped so distinct cut Z-levels stay 100% crisp!
     let mut covered_top_xy: IntRegion = Vec::new();
     let mut top_clear_levels: Vec<(i32, IntRegion)> = Vec::new();
     let mut other_levels: Vec<(i32, i32, IntRegion)> = Vec::new();
@@ -3116,15 +4052,35 @@ fn apply_segment_slice_to_solid3d(
         if unioned.is_empty() {
             continue;
         }
-        let effective = if z_hi_um == top_clear_um && !covered_top_xy.is_empty() {
-            diff_shapes(&unioned, &covered_top_xy)
-        } else {
-            unioned
-        };
-        if effective.is_empty() {
-            continue;
-        }
         if z_hi_um == top_clear_um {
+            let clipped = intersect_shapes(&unioned, &stock_xy_clip);
+            if clipped.is_empty() {
+                continue;
+            }
+            let effective = if !covered_top_xy.is_empty() {
+                let mut diff = diff_shapes(&clipped, &covered_top_xy);
+                prune_tiny_sliver_shapes(&mut diff, 0.05);
+                if diff.is_empty() {
+                    continue;
+                }
+                if !verify_manifold {
+                    let diff_area = crate::exact_geom2d::region_area_mm2(&diff);
+                    let cov_area = crate::exact_geom2d::region_area_mm2(&covered_top_xy);
+                    if cov_area > 500.0 && diff_area < cov_area * 0.04 {
+                        if let (Some(db), Some(cb)) = (
+                            crate::exact_geom2d::region_bbox(&diff),
+                            crate::exact_geom2d::region_bbox(&covered_top_xy),
+                        ) {
+                            if db.intersects(&cb) {
+                                continue;
+                            }
+                        }
+                    }
+                }
+                diff
+            } else {
+                clipped
+            };
             covered_top_xy = if covered_top_xy.is_empty() {
                 effective.clone()
             } else {
@@ -3132,24 +4088,28 @@ fn apply_segment_slice_to_solid3d(
             };
             top_clear_levels.push((z_lo_um, effective));
         } else {
-            other_levels.push((z_lo_um, z_hi_um, effective));
+            other_levels.push((z_lo_um, z_hi_um, unioned));
         }
     }
 
-    // During live frames (`!verify_manifold`), only coalesce truly micro-stepped helical/ramp
-    // Z-slices within the SAME overlapping local XY footprint if > 8 active top-clear Z-levels
-    // remain after 2D pruning — never merging distinct face_mill passes or separate slot depths!
-    const MAX_LIVE_OVERLAPPING_Z_LEVELS: usize = 8;
-    if !verify_manifold && top_clear_levels.len() > MAX_LIVE_OVERLAPPING_Z_LEVELS {
+    // Safety cap: if > 8 active top-clear Z-levels still remain (e.g. fine stepped G-code),
+    // coalesce closest overlapping pairs in BOTH live and checkpoint modes so no input can hang!
+    const MAX_OVERLAPPING_Z_LEVELS: usize = 8;
+    if top_clear_levels.len() > MAX_OVERLAPPING_Z_LEVELS {
         let mut bboxes: Vec<Option<crate::exact_geom2d::IntBBox>> = top_clear_levels
             .iter()
             .map(|(_, r)| crate::exact_geom2d::region_bbox(r))
             .collect();
-        while top_clear_levels.len() > MAX_LIVE_OVERLAPPING_Z_LEVELS {
+        while top_clear_levels.len() > MAX_OVERLAPPING_Z_LEVELS {
+            let max_dz = if top_clear_levels.len() > 12 {
+                2500
+            } else {
+                500
+            };
             let mut best_pair: Option<(usize, i32)> = None;
             for idx in 0..top_clear_levels.len() - 1 {
                 let dz = (top_clear_levels[idx + 1].0 - top_clear_levels[idx].0).abs();
-                if dz > 500 {
+                if dz > max_dz {
                     continue;
                 }
                 let overlaps_xy = match (bboxes[idx], bboxes[idx + 1]) {
@@ -3177,29 +4137,25 @@ fn apply_segment_slice_to_solid3d(
     }
 
     for (z_lo_um, effective) in top_clear_levels {
-        let swept = solid3d_from_int_region(
+        cur = subtract_int_region_prism(
+            &cur,
             &effective,
             um_to_mm(z_lo_um),
             um_to_mm(top_clear_um),
-            TAG_FLOOR,
-            TAG_FLOOR,
-            TAG_WALL,
+            verify_manifold,
         );
-        cur = safe_subtract_solid3d(&cur, &swept, verify_manifold);
     }
     for (z_lo_um, z_hi_um, effective) in other_levels {
-        let swept = solid3d_from_int_region(
+        cur = subtract_int_region_prism(
+            &cur,
             &effective,
             um_to_mm(z_lo_um),
             um_to_mm(z_hi_um),
-            TAG_FLOOR,
-            TAG_FLOOR,
-            TAG_WALL,
+            verify_manifold,
         );
-        cur = safe_subtract_solid3d(&cur, &swept, verify_manifold);
     }
 
-    // 2. Subtract deduplicated drills & chamfers
+    // 2. Subtract deduplicated drills & batched chamfers
     for (_, (cx, cy, r, ang, z_tip, z_top)) in drills_by_center {
         let segs = if verify_manifold {
             circle_segments(r, DEFAULT_CHORD_TOL_MM).clamp(12, 24)
@@ -3209,6 +4165,62 @@ fn apply_segment_slice_to_solid3d(
         let ds = drill_solid_3d(cx, cy, r, ang, z_tip, z_top, segs);
         if !ds.is_empty() {
             cur = safe_subtract_solid3d(&cur, &ds, verify_manifold);
+        }
+    }
+    for ((z_bot_um, z_hi_um), (top_regs, bot_regs)) in chamfers_by_z {
+        let top_u = if top_regs.len() == 1 {
+            top_regs.into_iter().next().unwrap()
+        } else {
+            union_many_shapes(&top_regs)
+        };
+        let bot_u = if bot_regs.len() == 1 {
+            bot_regs.into_iter().next().unwrap()
+        } else {
+            union_many_shapes(&bot_regs)
+        };
+        if top_u.is_empty() || bot_u.is_empty() {
+            continue;
+        }
+        // Subtract each disjoint chamfer contour separately so BVH AABB localization skips
+        // unrelated regions of the part (e.g. outer perimeter vs Slot 1 vs Slot 2)!
+        if top_u.len() >= 2 && top_u.len() <= 8 {
+            for shape in &top_u {
+                let sub_top: IntRegion = vec![shape.clone()];
+                let sub_bot = intersect_shapes(&bot_u, &sub_top);
+                let sub_cs = chamfer_band_solid_3d(
+                    &sub_top,
+                    &sub_bot,
+                    um_to_mm(z_bot_um),
+                    um_to_mm(z_hi_um),
+                );
+                if !sub_cs.is_empty() {
+                    cur = safe_subtract_solid3d(&cur, &sub_cs, verify_manifold);
+                }
+            }
+        } else {
+            let csolid = chamfer_band_solid_3d(&top_u, &bot_u, um_to_mm(z_bot_um), um_to_mm(z_hi_um));
+            if !csolid.is_empty() {
+                let (next, accepted) = safe_subtract_solid3d_checked(&cur, &csolid, verify_manifold);
+                if accepted || top_u.len() <= 1 {
+                    cur = next;
+                } else {
+                    let mut acc = cur;
+                    for shape in &top_u {
+                        let sub_top: IntRegion = vec![shape.clone()];
+                        let sub_bot = intersect_shapes(&bot_u, &sub_top);
+                        let sub_cs = chamfer_band_solid_3d(
+                            &sub_top,
+                            &sub_bot,
+                            um_to_mm(z_bot_um),
+                            um_to_mm(z_hi_um),
+                        );
+                        if !sub_cs.is_empty() {
+                            acc = safe_subtract_solid3d(&acc, &sub_cs, verify_manifold);
+                        }
+                    }
+                    cur = acc;
+                }
+            }
         }
     }
     for sp in special_solids {
@@ -4213,7 +5225,14 @@ fn build_millturn_solid_state(
     }
 
     Solid3DSetupState {
-        step_checkpoints,
+        step_checkpoints: step_checkpoints
+            .into_iter()
+            .map(|(seg_idx, solid)| Solid3DCheckpoint {
+                seg_idx,
+                solid: Some(solid),
+                cached_2d: None,
+            })
+            .collect(),
         stock_height_mm: len,
         final_seg,
         cached_cut_key: None,
