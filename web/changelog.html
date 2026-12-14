@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.25.5" />
+  <link rel="stylesheet" href="./landing.css?v=0.25.6" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.25.5</span>
+        <span class="brand-tag">v0.25.6</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.25.5
+            Release Notes &middot; ClearNC v0.25.6
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -83,7 +83,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 66 of 66 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 67 of 67 releases</span>
         </div>
       </div>
     </section>
@@ -125,8 +125,38 @@
           </article>
           -->
 
-          <!-- ===== v0.25.5 (LATEST): Full First-Class U-Drill Support & Conical Chamfer Plunge Fix ===== -->
-          <article id="v0.25.5" class="release-entry latest" data-categories="gcode sim language">
+          <!-- ===== v0.25.6 (LATEST): Deep-Flute HEM Side-Facing & End-Mill Bottom-Tip Wear Protection ===== -->
+          <article id="v0.25.6" class="release-entry latest" data-categories="gcode sim language">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.25.6" target="_blank" rel="noopener noreferrer">v0.25.6</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 14, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-gcode">HEM Side-Facing</span>
+                <span class="release-tag tag-language">Tip-Wear Safety</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; High-Efficiency Facing &amp; Tool Life</span>
+                  <h2>Deep-Flute HEM Side-Facing &amp; End-Mill Bottom-Tip Wear Protection</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge added">Added</span><span><strong>Automatic Deep-Flute HEM Side-Facing for Solid Endmills:</strong> When facing thick stock with a solid carbide endmill (and <code>step_over</code> omitted or <code>strategy: hem</code>), Auto-Defaults now selects light 12&ndash;18% radial engagement paired with deep deflection-coupled axial depth (up to <code>min(0.85&times;flute_len, 2.0&times;D)</code>) and Radial Chip Thinning (RCT) feed boost, spreading heat and wear across up to 8&ndash;10&times; more flute length instead of burning out the bottom corner.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Climb-Only Outside-In Side-Peel Toolpaths:</strong> HEM side-facing enters from open air outside the stock edge and executes unidirectional climb-milling side-peel slices with RCT-boosted cutting feed and fast micro-lift open-air returns, eliminating conventional back-cut rubbing in stainless steel and titanium while preserving full top-face coverage and zero collisions.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>End-Mill Bottom-Tip Wear Advisory &amp; HEM Process Health:</strong> Emits a clear non-blocking warning (<code>endmill_tip_wear_shallow_facing</code>) whenever a solid endmill is forced into wide radial engagement and shallow axial passes across thick stock, while updating Process Health deflection and load physics for low-immersion deep-flute HEM cuts (with zero spurious warnings on indexable face mills or shallow finish skims).</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Studio Autocomplete &amp; Health Card Strategy Tuner:</strong> Added <code>strategy: auto | conventional | hem</code> completions and hover docs for <code>face_mill</code> plus live strategy and step-over toggling inside the Load &amp; Health What-If Tuner.</span></li>
+                <li><span class="change-badge verified">Verified</span><span>Full verification across the Rust test suite, all JS Studio/UI/WASM test suites, <code>v0.25.6</code> zero-import WASM Studio verification (55/55 machines, 19/19 examples, 32/32 JS syntax, 17/17 Team Client, 9/9 Mobile/PWA), and 30/30 Team backend tests.</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html">Open ClearNC Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.25.5: Full First-Class U-Drill Support & Conical Chamfer Plunge Fix ===== -->
+          <article id="v0.25.5" class="release-entry" data-categories="gcode sim language">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.25.5" target="_blank" rel="noopener noreferrer">v0.25.5</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 14, 2026</span>
@@ -138,7 +168,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; Indexable Drilling &amp; Chamfer Fidelity</span>
+                  <span class="release-kicker">Indexable Drilling &amp; Chamfer Fidelity</span>
                   <h2>Full First-Class U-Drill Support &amp; Conical Chamfer Vertical-Plunge Fix</h2>
                 </div>
               </div>
@@ -2693,7 +2723,7 @@
           <span class="brand">
             <span>ClearNC</span>
           </span>
-          <span>v0.25.5 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
+          <span>v0.25.6 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
         </div>
 
         <div class="footer-links">
@@ -2708,6 +2738,6 @@
     </div>
   </footer>
 
-  <script src="./landing.js?v=0.25.5"></script>
+  <script src="./landing.js?v=0.25.6"></script>
 </body>
 </html>
