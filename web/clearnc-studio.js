@@ -4,22 +4,22 @@
  * live validation/compilation, G-code inspection, and bidirectional step traceability.
  */
 
-import { STUDIO_CSS } from './clearnc-styles.js?v=0.25.2';
+import { STUDIO_CSS } from './clearnc-styles.js?v=0.25.3';
 import {
   CONTROLLERS_BY_FLAVOR,
   FALLBACK_SCHEMA,
   FALLBACK_EXAMPLES,
   NEW_TEMPLATES,
   normalizeSchema,
-} from './clearnc-schema.js?v=0.25.2';
+} from './clearnc-schema.js?v=0.25.3';
 import {
   escapeHtml,
   highlightGcodeLine,
   extractProgramContext,
-} from './clearnc-highlighter.js?v=0.25.2';
-import { ClearNCEditor } from './clearnc-editor.js?v=0.25.2';
-import { ClearNCVisualizer } from './clearnc-visualizer.js?v=0.25.2';
-import * as ClearNCWasm from './clearnc-wasm.js?v=0.25.2';
+} from './clearnc-highlighter.js?v=0.25.3';
+import { ClearNCEditor } from './clearnc-editor.js?v=0.25.3';
+import { ClearNCVisualizer } from './clearnc-visualizer.js?v=0.25.3';
+import * as ClearNCWasm from './clearnc-wasm.js?v=0.25.3';
 import {
   ClearNCWorkspace,
   parseImportedCncFile,
@@ -33,24 +33,24 @@ import {
   saveFilesPanelWidth,
   clearSavedFilesPanelWidth,
   resolveEffectiveFilesPanelWidth,
-} from './clearnc-workspace.js?v=0.25.2';
-import { openReviewSubmitModal } from './clearnc-review-submit.js?v=0.25.2';
+} from './clearnc-workspace.js?v=0.25.3';
+import { openReviewSubmitModal } from './clearnc-review-submit.js?v=0.25.3';
 import {
   formatCertificationBadgeState,
   hasReportableVerificationFailure,
   openCertificationModal,
   submitVerificationFailureToGitHub,
-} from './clearnc-certify.js?v=0.25.2';
+} from './clearnc-certify.js?v=0.25.3';
 import {
   buildToolOffsetsMap,
   buildToolReferencedOverrides,
   extractDeclaredToolReferencedMap,
-} from './clearnc-tooling.js?v=0.25.2';
-import { ClearNCStepProviderClient } from './clearnc-step-provider.js?v=0.25.2';
+} from './clearnc-tooling.js?v=0.25.3';
+import { ClearNCStepProviderClient } from './clearnc-step-provider.js?v=0.25.3';
 import {
   openToolsAndSetupModal,
   openStepImportModal,
-} from './clearnc-tooling-ui.js?v=0.25.2';
+} from './clearnc-tooling-ui.js?v=0.25.3';
 import {
   ClearNCHealthPanel,
   patchClearncSourceOps,
@@ -62,7 +62,7 @@ import {
   computeAutoAllImpactSummary,
   computeOpWhatIfComparison,
   updateHealthTabBadge,
-} from './clearnc-health.js?v=0.25.2';
+} from './clearnc-health.js?v=0.25.3';
 import {
   stripRedundantSetupPrefix,
   formatSetupHeaderTitle,
@@ -78,12 +78,12 @@ import {
   sortDiagnosticsBySetup,
   normalizeVizHudStepText,
   formatVizSetupButton,
-} from './clearnc-hierarchy.js?v=0.25.2';
-import { ClearNCDropzone } from './clearnc-dropzone.js?v=0.25.2';
+} from './clearnc-hierarchy.js?v=0.25.3';
+import { ClearNCDropzone } from './clearnc-dropzone.js?v=0.25.3';
 import {
   openVisualOrienterModal,
   patchSetupOrientationInSource,
-} from './clearnc-orienter.js?v=0.25.2';
+} from './clearnc-orienter.js?v=0.25.3';
 import {
   TeamWorkspaceClient,
   TeamConflictError,
@@ -98,8 +98,8 @@ import {
   resolveTeamDropTarget,
   computeLineDiff,
   decideRemoteFileUpdateAction,
-} from './clearnc-team.js?v=0.25.2';
-import { installClearNCDevApi } from './clearnc-dev-api.js?v=0.25.2';
+} from './clearnc-team.js?v=0.25.3';
+import { installClearNCDevApi } from './clearnc-dev-api.js?v=0.25.3';
 import {
   CNC_QUICK_SYMBOLS,
   MOBILE_SUBSHEET_TITLES,
@@ -109,7 +109,7 @@ import {
   normalizeMobileSubsheet,
   insertQuickSymbolAtSelection,
   resolveDefaultSimulationResolution,
-} from './clearnc-mobile.js?v=0.25.2';
+} from './clearnc-mobile.js?v=0.25.3';
 
 function formatCycleTime(seconds) {
   if (seconds === null || seconds === undefined || Number.isNaN(seconds)) return '—';
@@ -317,7 +317,7 @@ export class ClearNCStudioElement extends HTMLElement {
     this._mobileExampleBarDismissed = false;
     this._showReturnToMobilePill = false;
     this._mobileResizeRaf = null;
-    this._activeTab = 'timeline';
+    this._activeTab = 'visualize';
     this._selectedGcodeSetup = null;
     this._machineDialectFilter = 'all';
     this._pickerPreviewFlavor = null;
@@ -466,6 +466,22 @@ export class ClearNCStudioElement extends HTMLElement {
     this.visualizer?.setMobileMode?.(this._uiMode === 'mobile');
     if (this._uiMode === 'mobile') {
       this._setMobileTab(this._mobileTab, { force: true });
+    } else {
+      let urlTab = null;
+      try {
+        const rawTab = new URLSearchParams(window.location.search).get('tab');
+        if (rawTab) {
+          const normalized = rawTab.trim().toLowerCase();
+          if (['visualize', 'timeline', 'health', 'gcode', 'diagnostics'].includes(normalized)) {
+            urlTab = normalized;
+          }
+        }
+      } catch (_e) { /* ignore malformed URL */ }
+      if (urlTab && urlTab !== this._activeTab) {
+        this._switchTab(urlTab);
+      } else if (this._activeTab === 'visualize' && this._layout !== 'code' && this.visualizer) {
+        requestAnimationFrame(() => this.visualizer?.resize?.());
+      }
     }
     this._initHealthPanel();
     this._initSplitter();
@@ -1495,7 +1511,7 @@ export class ClearNCStudioElement extends HTMLElement {
             <div class="brand">
               <span>ClearNC</span>
               <span class="brand-sub">Studio</span>
-              <a class="version-pill" href="./changelog.html" title="ClearNC v0.25.2 Release Notes">v0.25.2</a>
+              <a class="version-pill" href="./changelog.html" title="ClearNC v0.25.3 Release Notes">v0.25.3</a>
               <a class="cloud-brand-credit" data-el="cloud-brand-credit" style="display:none;" target="_blank" rel="noopener noreferrer"></a>
             </div>
             <span class="flavor-badge" data-flavor="mill_3axis">3-AXIS MILL</span>
@@ -1831,7 +1847,7 @@ export class ClearNCStudioElement extends HTMLElement {
 
             <div class="splitter" title="Drag to resize panes"></div>
 
-            <aside class="pane-right" data-active-tab="timeline">
+            <aside class="pane-right" data-active-tab="visualize">
               <div class="pane-progress-bar" data-el="pane-progress-bar" aria-hidden="true">
                 <div class="pane-progress-fill"></div>
               </div>
@@ -1842,19 +1858,19 @@ export class ClearNCStudioElement extends HTMLElement {
               </div>
               <div class="panel-tabs">
                 <div class="tab-list" role="tablist">
-                  <button type="button" class="tab-btn" role="tab" data-tab="visualize">
+                  <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-tab="visualize">
                     Visualize <span class="tab-badge is-clean" data-badge="visualize">OK</span>
                   </button>
-                  <button type="button" class="tab-btn active" role="tab" data-tab="timeline">
+                  <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="timeline">
                     Steps Timeline <span class="tab-badge" data-badge="timeline">0</span>
                   </button>
-                  <button type="button" class="tab-btn" role="tab" data-tab="health">
+                  <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="health">
                     Load &amp; Health <span class="tab-badge" data-badge="health">—</span>
                   </button>
-                  <button type="button" class="tab-btn" role="tab" data-tab="gcode">
+                  <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="gcode">
                     Compiled G-Code <span class="tab-badge" data-badge="gcode">—</span>
                   </button>
-                  <button type="button" class="tab-btn" role="tab" data-tab="diagnostics">
+                  <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="diagnostics">
                     Diagnostics <span class="tab-badge is-clean" data-badge="diagnostics">0</span>
                   </button>
                 </div>
@@ -1866,11 +1882,11 @@ export class ClearNCStudioElement extends HTMLElement {
               </div>
 
               <div class="panel-body">
-                <div class="tab-pane" data-pane="visualize" style="overflow:hidden;">
+                <div class="tab-pane active" data-pane="visualize" style="overflow:hidden;">
                   <div class="viz-mount" style="flex:1;display:flex;min-height:0;"></div>
                 </div>
 
-                <div class="tab-pane active" data-pane="timeline">
+                <div class="tab-pane" data-pane="timeline">
                   <div class="kpi-strip" data-el="kpi-strip">
                     <div class="kpi-card"><div class="kpi-label">Est. Cycle</div><div class="kpi-value" data-kpi="cycle">—</div></div>
                     <div class="kpi-card"><div class="kpi-label">Setups</div><div class="kpi-value" data-kpi="setups">0</div></div>
@@ -1939,7 +1955,7 @@ export class ClearNCStudioElement extends HTMLElement {
               <div class="m-drawer-head">
                 <div class="m-drawer-brand">
                   <span class="m-drawer-title">ClearNC Studio</span>
-                  <span class="m-drawer-ver">v0.25.2</span>
+                  <span class="m-drawer-ver">v0.25.3</span>
                 </div>
                 <button type="button" class="m-drawer-close" data-m-action="close-drawer" aria-label="Close menu">&times;</button>
               </div>
@@ -4968,7 +4984,9 @@ export class ClearNCStudioElement extends HTMLElement {
       this.paneRightEl.dataset.activeTab = tabName;
     }
     this.shadowRoot.querySelectorAll('.tab-btn').forEach((b) => {
-      b.classList.toggle('active', b.dataset.tab === tabName);
+      const isActive = b.dataset.tab === tabName;
+      b.classList.toggle('active', isActive);
+      b.setAttribute('aria-selected', isActive ? 'true' : 'false');
     });
     this.shadowRoot.querySelectorAll('.tab-pane').forEach((p) => {
       p.classList.toggle('active', p.dataset.pane === tabName);
@@ -7691,7 +7709,7 @@ export class ClearNCStudioElement extends HTMLElement {
       [];
     const version = this.schema?.engine_version
       ? `v${this.schema.engine_version}`
-      : 'v0.25.2';
+      : 'v0.25.3';
     const fallbackBase = (this._activeExampleId || this.programCtx.programName || 'program').replace(/[^A-Za-z0-9_-]/g, '_');
 
     return {

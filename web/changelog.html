@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.25.2" />
+  <link rel="stylesheet" href="./landing.css?v=0.25.3" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.25.2</span>
+        <span class="brand-tag">v0.25.3</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.25.2
+            Release Notes &middot; ClearNC v0.25.3
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -83,7 +83,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 63 of 63 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 64 of 64 releases</span>
         </div>
       </div>
     </section>
@@ -125,8 +125,36 @@
           </article>
           -->
 
-          <!-- ===== v0.25.2 (LATEST): Watertight Bevels, Zero-Hang Cross-Axis Carving, Worker Auto-Recovery & Toolpath Scope ===== -->
-          <article id="v0.25.2" class="release-entry latest" data-categories="5axis gcode sim">
+          <!-- ===== v0.25.3 (LATEST): Visualize Default Initial Tab in ClearNC Studio ===== -->
+          <article id="v0.25.3" class="release-entry latest" data-categories="sim language">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.25.3" target="_blank" rel="noopener noreferrer">v0.25.3</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 14, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-sim">Studio UX</span>
+                <span class="release-tag tag-language">Default View</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Instant 3D Part Preview</span>
+                  <h2>Default ClearNC Studio Right Pane to the Live 3D Visualize Tab</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge improved">Improved</span><span><strong>Visualize Opens First by Default:</strong> ClearNC Studio now opens directly on the <strong>Visualize</strong> tab instead of Steps Timeline, putting the clean, watertight Exact 3D part preview front-and-center on first load while keeping one-click access to Steps Timeline, Load &amp; Health, Compiled G-Code, and Diagnostics.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Direct URL Tab Overrides &amp; Accessibility Sync:</strong> Added support for explicit <code>?tab=timeline|health|gcode|diagnostics|visualize</code> deep links alongside synchronized <code>aria-selected</code> tab states across all right-pane views.</span></li>
+                <li><span class="change-badge verified">Verified</span><span>Full verification across JS Studio/UI/WASM test suites, <code>v0.25.3</code> WASM Studio verification (55/55 machines, 19/19 examples, 32/32 JS syntax, 17/17 Team Client, 9/9 Mobile/PWA), and Rust library tests.</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html">Open ClearNC Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.25.2: Watertight Bevels, Zero-Hang Cross-Axis Carving, Worker Auto-Recovery & Toolpath Scope ===== -->
+          <article id="v0.25.2" class="release-entry" data-categories="5axis gcode sim">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.25.2" target="_blank" rel="noopener noreferrer">v0.25.2</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 14, 2026</span>
@@ -139,7 +167,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; Watertight Exact 3D &amp; Clean Viewport</span>
+                  <span class="release-kicker">Watertight Exact 3D &amp; Clean Viewport</span>
                   <h2>Watertight Edge-Break Carryover, Zero-Hang Cross-Axis Carving &amp; Scoped Toolpaths</h2>
                 </div>
               </div>
@@ -2605,7 +2633,7 @@
           <span class="brand">
             <span>ClearNC</span>
           </span>
-          <span>v0.25.2 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
+          <span>v0.25.3 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
         </div>
 
         <div class="footer-links">
@@ -2620,6 +2648,6 @@
     </div>
   </footer>
 
-  <script src="./landing.js?v=0.25.2"></script>
+  <script src="./landing.js?v=0.25.3"></script>
 </body>
 </html>

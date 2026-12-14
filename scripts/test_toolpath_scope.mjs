@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * ClearNC v0.25.2 — Hide Toolpaths by Default & Operation-Scoped Toolpaths/Rapids (`Op | Step | Setup`) Tests
+ * ClearNC v0.25.3 — Hide Toolpaths by Default & Operation-Scoped Toolpaths/Rapids (`Op | Step | Setup`) Tests
  *
  * Verifies:
  *  1. Default state: showToolpaths === false, showRapids === false, toolpathScope === 'op',
@@ -371,7 +371,7 @@ function createRecordingCtx() {
   return { ctx, strokes };
 }
 
-console.log('Running ClearNC v0.25.2 Toolpath Default-OFF & Operation Scope Tests...');
+console.log('Running ClearNC v0.25.3 Toolpath Default-OFF & Operation Scope Tests...');
 
 // 1. Default State & UI Visibility Contract
 await runTest('Default state: showToolpaths=false, showRapids=false, toolpathScope="op", scope control hidden when both OFF', () => {
@@ -838,6 +838,37 @@ await runTest('ClearNC Studio wires Steps Timeline, Load & Health, and Editor cu
 
   const stylesSrc = fs.readFileSync(path.join(webDir, 'clearnc-styles.js'), 'utf8');
   assert.ok(stylesSrc.includes('.viz-tp-scope-seg'), 'Styles must style .viz-tp-scope-seg');
+});
+
+// 10. ClearNC Studio default initial right-pane tab is Visualize (v0.25.3)
+await runTest('ClearNC Studio defaults initial right-pane tab to Visualize with URL ?tab= override support', () => {
+  const studioSrc = fs.readFileSync(path.join(webDir, 'clearnc-studio.js'), 'utf8');
+  assert.ok(studioSrc.includes("this._activeTab = 'visualize';"), 'this._activeTab must default to visualize');
+  assert.equal(studioSrc.includes("this._activeTab = 'timeline';"), false, 'this._activeTab must not default to timeline');
+  assert.ok(studioSrc.includes('<aside class="pane-right" data-active-tab="visualize">'), 'pane-right must initialize data-active-tab="visualize"');
+  assert.ok(
+    studioSrc.includes('<button type="button" class="tab-btn active" role="tab" aria-selected="true" data-tab="visualize">'),
+    'Visualize tab button must start active with aria-selected="true"'
+  );
+  assert.equal(
+    studioSrc.includes('class="tab-btn active" role="tab" data-tab="timeline"') ||
+      studioSrc.includes('class="tab-btn active" role="tab" aria-selected="true" data-tab="timeline"'),
+    false,
+    'Steps Timeline tab button must not start active'
+  );
+  assert.ok(
+    studioSrc.includes('<div class="tab-pane active" data-pane="visualize"'),
+    'Visualize tab pane must start active'
+  );
+  assert.equal(
+    studioSrc.includes('<div class="tab-pane active" data-pane="timeline">'),
+    false,
+    'Steps Timeline tab pane must not start active'
+  );
+  assert.ok(
+    studioSrc.includes("new URLSearchParams(window.location.search).get('tab')"),
+    'Studio must support explicit URL ?tab=... overrides'
+  );
 });
 
 console.log(`\nToolpath Scope Tests: ${passed} passed, ${failed} failed`);
