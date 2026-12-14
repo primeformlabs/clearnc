@@ -3143,6 +3143,7 @@ export class ClearNCVisualizer {
     // Unified Physically Exact WASM Session & Single-Flight Frame Streaming State (v0.25.0)
     this._exactClient = null;
     this._exactSessionId = 0;
+    this._exactSessionLoading = false;
     this._exactGen = 0;
     this._exactFrame = null;
     this._exactFrameSetupIdx = -1;
@@ -3440,7 +3441,7 @@ export class ClearNCVisualizer {
 
           <button type="button" class="viz-m-engine-chip" data-el="m-engine-chip" title="Exact 3D physical simulation readout — tap for Display &amp; Layers">
             <span class="viz-m-engine-dot" aria-hidden="true"></span>
-            <span class="viz-m-engine-txt" data-el="m-engine-txt">Exact 3D &middot; 1 &micro;m</span>
+            <span class="viz-m-engine-txt" data-el="m-engine-txt">Exact 3D &middot; loading&hellip;</span>
           </button>
 
           <div class="viz-hud-tl-stack">
@@ -3522,7 +3523,7 @@ export class ClearNCVisualizer {
             <span class="viz-leg" data-leg="stepdiff-over" style="display:none;"><i style="background:#f52438"></i>Gouge</span>
           </div>
 
-          <div class="viz-hud viz-hud-br" data-el="hud-hint">Exact 3D &middot; 1 &micro;m &middot; Drag orbit &middot; Shift+Drag pan &middot; Scroll zoom</div>
+          <div class="viz-hud viz-hud-br" data-el="hud-hint">Exact 3D &middot; loading&hellip; &middot; Drag orbit &middot; Shift+Drag pan &middot; Scroll zoom</div>
 
           <div class="viz-m-legend-bar" data-el="m-legend-bar" aria-label="Pinned color legend"></div>
 
@@ -4048,7 +4049,7 @@ export class ClearNCVisualizer {
     });
 
     this.mMeasureBtnEl?.addEventListener('click', () => {
-      this._measure?.setActive(!this.showMeasure);
+      this.setMeasureActive(!this.showMeasure);
     });
 
     this.mLayersBtnEl?.addEventListener('click', () => {
@@ -4078,7 +4079,7 @@ export class ClearNCVisualizer {
     this.mMeasurePillEl?.addEventListener('click', () => {
       const next = !this.showMeasure;
       if (next && this._mobileActiveSheet) this._setMobileSheet(null);
-      this._measure?.setActive(next);
+      this.setMeasureActive(next);
     });
 
     this.mLayersPillEl?.addEventListener('click', () => {
@@ -4495,7 +4496,7 @@ export class ClearNCVisualizer {
           this.showDatums = !this.showDatums;
           btn.classList.toggle('active', this.showDatums);
         } else if (key === 'measure') {
-          this._measure.setActive(!this.showMeasure);
+          this.setMeasureActive(!this.showMeasure);
           if (this._mobileMode && this.showMeasure) {
             this._setMobileDrawerOpen(false);
           }
@@ -4597,6 +4598,7 @@ export class ClearNCVisualizer {
         this._glMeshKey = '';
         this._glFixtureKey = '';
         this.playPos = this._activeSetup()?.segments?.length || 0;
+        this._invalidateExactFrameForSetupSwitch();
         this._updateChrome();
         this.render();
       }
@@ -5217,20 +5219,27 @@ export class ClearNCVisualizer {
     const sim = this.simulation;
     const setup = this._activeSetup();
     const isLathe = sim?.flavor === 'lathe';
-    const isMill5 = Boolean(setup?.mill5) || sim?.flavor === 'mill_5axis' || sim?.flavor === 'mill_turn';
+    const is3D = !isLathe || this.latheView === '3d';
     const active = this._getActiveExactRenderFrame(this.setupIdx, { requireLathe: isLathe && this.latheView === '3d' });
     const activeFrame = active?.frame || null;
-    const volStr = activeFrame && Number.isFinite(activeFrame.volumeCm3) && activeFrame.volumeCm3 > 0
-      ? `${activeFrame.volumeCm3.toFixed(1)} cm³`
-      : '1 µm';
+    const isExactLoading = Boolean(
+      this._exactSessionLoading ||
+      (this._exactSessionId > 0 && (this._exactInflight || this._exactPendingReq))
+    );
 
-    let label = `Exact 3D · ${volStr}`;
+    let label;
     if (!setup) {
-      label = 'Exact 3D · 1 µm';
-    } else if (isLathe) {
-      label = this.latheView === '3d' ? `Exact 3D · ${volStr}` : 'Exact 2D · Section';
-    } else if (isMill5) {
-      label = `Exact 3D · ${volStr}`;
+      label = isExactLoading ? 'Exact 3D · loading…' : 'Preview 3D';
+    } else if (!is3D) {
+      label = 'Exact 2D · Section';
+    } else if (activeFrame) {
+      label = Number.isFinite(activeFrame.volumeCm3) && activeFrame.volumeCm3 > 0
+        ? `Exact 3D · ${activeFrame.volumeCm3.toFixed(1)} cm³`
+        : 'Exact 3D';
+    } else if (isExactLoading) {
+      label = 'Exact 3D · loading…';
+    } else {
+      label = 'Preview 3D';
     }
     this.mEngineTxtEl.textContent = label;
     this.mEngineChipEl.classList.remove('is-voxel');
@@ -5344,6 +5353,7 @@ export class ClearNCVisualizer {
             this._focusedRefAxis = null;
             this._camAnim = null;
             this.playPos = this._activeSetup()?.segments?.length || 0;
+            this._invalidateExactFrameForSetupSwitch();
             this._updateChrome();
             this._notifyCurrentStep();
             this.render();
@@ -5769,10 +5779,60 @@ export class ClearNCVisualizer {
   }
 
   setMeasureActive(enabled) {
-    this._measure?.setActive(enabled);
-    if (enabled && this._exactSessionId > 0 && (!this._exactFrame || !this._exactFrame.features)) {
-      this._requestExactFrame({ force: true, includeFeatures: true });
+    const next = Boolean(enabled);
+    if (this._measure) {
+      this._measure.setActive(next);
+    } else {
+      this.showMeasure = next;
+      this._updateChrome?.();
     }
+    if (
+      next &&
+      this._exactSessionId > 0 &&
+      (!this._exactFrame || this._exactFrameSetupIdx !== this.setupIdx || !this._exactFrame.features)
+    ) {
+      this._requestExactFrame({ includeFeatures: true });
+    }
+  }
+
+  /**
+   * Indicate whether the studio is asynchronously initializing a WASM exact 3D session so the
+   * HUD readout honestly displays `Exact 3D · loading…` until the first exact frame arrives.
+   */
+  setExactSessionLoading(loading) {
+    const next = Boolean(loading);
+    if (this._exactSessionLoading === next) return;
+    this._exactSessionLoading = next;
+    this._syncExactReadoutBadge();
+    this._syncMobileEngineChip();
+  }
+
+  /**
+   * Clear any cached exact frame / STEP deviation frame belonging to a different setup and
+   * immediately request the newly selected setup's exact frame on the dedicated exact worker.
+   */
+  _invalidateExactFrameForSetupSwitch() {
+    if (this._exactFrame && this._exactFrameSetupIdx !== this.setupIdx) {
+      this._exactFrame = null;
+      this._exactFrameSetupIdx = -1;
+      this._exactFrameKey = '';
+      this._exactAppliedKey = '';
+    }
+    if (this._exactStepDevFrame && this._exactStepDevSetupIdx !== this.setupIdx) {
+      this._exactStepDevFrame = null;
+      this._exactStepDevSetupIdx = -1;
+      this._exactStepDevKey = '';
+      this._exactStepDevAppliedKey = '';
+    }
+    this._glMeshKey = '';
+    if (this._exactClient && this._exactSessionId > 0) {
+      this._requestExactFrame({ force: true });
+      if (this.showStepDiff && this.targetCadMesh) {
+        this._requestExactStepDeviation({ force: true });
+      }
+    }
+    this._syncExactReadoutBadge();
+    this._syncMobileEngineChip();
   }
 
   /* ===== UNIFIED EXACT PHYSICAL WASM FRAME STREAMING (v0.25.0) ===== */
@@ -5795,6 +5855,7 @@ export class ClearNCVisualizer {
     this._exactGen += 1;
     this._exactClient = wasmClient && nextId > 0 ? wasmClient : null;
     this._exactSessionId = this._exactClient ? nextId : 0;
+    this._exactSessionLoading = false;
     this._exactFrame = null;
     this._exactFrameSetupIdx = -1;
     this._exactFrameKey = '';
@@ -5816,9 +5877,12 @@ export class ClearNCVisualizer {
       if (this.showStepDiff && this.targetCadMesh) {
         this._requestExactStepDeviation({ force: true });
       }
+      this._syncExactReadoutBadge();
+      this._syncMobileEngineChip();
     } else {
       this._syncStepOverlayChrome();
       this._syncExactReadoutBadge();
+      this._syncMobileEngineChip();
     }
   }
 
@@ -5831,6 +5895,7 @@ export class ClearNCVisualizer {
     this._exactGen += 1;
     this._exactClient = null;
     this._exactSessionId = 0;
+    this._exactSessionLoading = false;
     this._exactFrame = null;
     this._exactFrameSetupIdx = -1;
     this._exactFrameKey = '';
@@ -5868,6 +5933,7 @@ export class ClearNCVisualizer {
       } catch (_e) { /* ignore */ }
     }
     this._syncExactReadoutBadge();
+    this._syncMobileEngineChip();
   }
 
   _parseExactBuffer(buf) {
@@ -5899,7 +5965,7 @@ export class ClearNCVisualizer {
     }
     const wantFeatures = includeFeatures != null
       ? (includeFeatures ? 1 : 0)
-      : (!this.playing || this.showMeasure ? 1 : 0);
+      : (this.showMeasure ? 1 : 0);
     const setupIdx = this.setupIdx;
     const key = `${this._exactSessionId}:${setupIdx}:${segIdx}:${frac.toFixed(2)}:${wantFeatures}`;
     return {
@@ -5924,6 +5990,7 @@ export class ClearNCVisualizer {
       return;
     }
     if (this._exactInflight) {
+      if (req.key === this._exactInflightKey) return;
       this._exactPendingReq = req;
       return;
     }
@@ -5943,43 +6010,59 @@ export class ClearNCVisualizer {
     let p;
     try {
       p = client.evalExactFrame(req.sessionId, req.setupIdx, req.segIdx, req.frac, req.includeFeatures);
-    } catch (_err) {
+    } catch (err) {
+      console.warn('[ClearNC Exact3D] evalExactFrame threw:', err?.message || err);
       this._exactInflight = false;
       this._exactInflightKey = '';
+      this._syncExactReadoutBadge();
+      this._syncMobileEngineChip();
       return;
     }
     Promise.resolve(p).then(
       (rawBuf) => {
-        if (req.gen === this._exactGen && rawBuf) {
+        const pending = this._exactPendingReq;
+        this._exactPendingReq = null;
+        this._exactInflight = false;
+        this._exactInflightKey = '';
+
+        let applied = false;
+        if (req.gen === this._exactGen && req.setupIdx === this.setupIdx && rawBuf) {
           const parsed = this._parseExactBuffer(rawBuf);
-          if (parsed) {
+          if (parsed && parsed.triCount > 0) {
             this._exactFrame = parsed;
             this._exactFrameSetupIdx = req.setupIdx;
             this._exactFrameKey = req.key;
             this._exactAppliedKey = req.key;
             this._glMeshKey = '';
-            this._syncExactReadoutBadge();
-            this._syncMobileEngineChip();
-            this.render();
+            applied = true;
           }
         }
 
-        const pending = this._exactPendingReq;
-        this._exactPendingReq = null;
-        this._exactInflight = false;
-        this._exactInflightKey = '';
-
         if (pending && pending.gen === this._exactGen && pending.key !== this._exactAppliedKey) {
           this._dispatchExactFrame(pending);
         }
+
+        if (applied) {
+          this._syncExactReadoutBadge();
+          this._syncMobileEngineChip();
+          this.render();
+        } else if (req.gen === this._exactGen) {
+          this._syncExactReadoutBadge();
+          this._syncMobileEngineChip();
+        }
       },
-      () => {
+      (err) => {
+        console.warn('[ClearNC Exact3D] evalExactFrame failed:', err?.message || err);
         const pending = this._exactPendingReq;
         this._exactPendingReq = null;
         this._exactInflight = false;
         this._exactInflightKey = '';
         if (pending && pending.gen === this._exactGen && pending.key !== this._exactAppliedKey) {
           this._dispatchExactFrame(pending);
+        }
+        if (req.gen === this._exactGen) {
+          this._syncExactReadoutBadge();
+          this._syncMobileEngineChip();
         }
       }
     );
@@ -6056,7 +6139,7 @@ export class ClearNCVisualizer {
     }
     Promise.resolve(p).then(
       (rawBuf) => {
-        if (req.gen === this._exactGen && rawBuf) {
+        if (req.gen === this._exactGen && req.setupIdx === this.setupIdx && rawBuf) {
           const parsed = this._parseExactBuffer(rawBuf);
           if (parsed && parsed.triCount > 0) {
             this._exactStepDevFrame = parsed;
@@ -6100,6 +6183,18 @@ export class ClearNCVisualizer {
   }
 
   _syncExactFrameIfNeeded() {
+    if (this._exactFrame && this._exactFrameSetupIdx !== this.setupIdx) {
+      this._exactFrame = null;
+      this._exactFrameSetupIdx = -1;
+      this._exactFrameKey = '';
+      this._exactAppliedKey = '';
+    }
+    if (this._exactStepDevFrame && this._exactStepDevSetupIdx !== this.setupIdx) {
+      this._exactStepDevFrame = null;
+      this._exactStepDevSetupIdx = -1;
+      this._exactStepDevKey = '';
+      this._exactStepDevAppliedKey = '';
+    }
     if (!this._exactClient || this._exactSessionId <= 0) return;
     this._requestExactFrame();
     if (this.showStepDiff && this.targetCadMesh) {
@@ -6142,9 +6237,20 @@ export class ClearNCVisualizer {
     const isLathe = this.simulation?.flavor === 'lathe';
     const active = this._getActiveExactRenderFrame(this.setupIdx, { requireLathe: isLathe && this.latheView === '3d' });
     const vol = active?.frame?.volumeCm3;
-    const base = is3D
-      ? (Number.isFinite(vol) && vol > 0 ? `Exact 3D · ${vol.toFixed(2)} cm³` : 'Exact 3D · 1 µm')
-      : 'Exact 2D · 1 µm';
+    const isExactLoading = Boolean(
+      this._exactSessionLoading ||
+      (this._exactSessionId > 0 && (this._exactInflight || this._exactPendingReq))
+    );
+    let base;
+    if (!is3D) {
+      base = 'Exact 2D · 1 µm';
+    } else if (active?.frame) {
+      base = Number.isFinite(vol) && vol > 0 ? `Exact 3D · ${vol.toFixed(2)} cm³` : 'Exact 3D';
+    } else if (isExactLoading) {
+      base = 'Exact 3D · loading…';
+    } else {
+      base = 'Preview 3D';
+    }
     if (is3D && isMill5 && kinLabel) {
       return `${base} · ${kinLabel} · ${viewLabel}`;
     }
@@ -6183,7 +6289,7 @@ export class ClearNCVisualizer {
     this._glFixtureKey = '';
     if (this.scrubberEl) this.scrubberEl.value = '0';
     this._syncCheckpointPanel?.();
-    this._requestExactFrame({ force: true, includeFeatures: true });
+    this._requestExactFrame({ force: true });
     this._notifyCurrentStep?.();
     this._syncMobileEngineChip();
     this.render();
@@ -6512,6 +6618,7 @@ export class ClearNCVisualizer {
     {
       preservePosition = false,
       preserveResolution = false,
+      preserveExactSession = false,
       gouges = null,
       diagnostics = null,
       gcodeSimulation = null,
@@ -6520,6 +6627,11 @@ export class ClearNCVisualizer {
       gcodeText = null,
     } = {}
   ) {
+    if (!preserveExactSession) {
+      if (this._exactSessionId > 0 || this._exactFrame || this._exactStepDevFrame || this._exactInflight) {
+        this.clearExactSession({ free: true });
+      }
+    }
     const prevFlavor = this.simulation?.flavor;
     const prevKin = this._activeSetup()?.mill5?.kinematics;
     this.planSimulation = sim || null;
@@ -6791,6 +6903,7 @@ export class ClearNCVisualizer {
         this.playPos = clamp(segIdx === segs.length - 1 ? segs.length : segIdx + 0.99, 0, segs.length);
       }
     }
+    this._invalidateExactFrameForSetupSwitch();
     this._updateChrome();
     this._notifyCurrentStep();
     this.render();
@@ -6847,6 +6960,7 @@ export class ClearNCVisualizer {
     this._measure?.handleContextChange();
     const total = this._activeSetup()?.segments?.length || 0;
     this.playPos = total;
+    this._invalidateExactFrameForSetupSwitch();
     this._updateChrome();
     if (this.simSource !== 'plan') this._notifyCurrentStep();
     this.render();
@@ -6866,6 +6980,7 @@ export class ClearNCVisualizer {
       this._pendingNextSetupIdx = -1;
       const total = this._activeSetup()?.segments?.length || 0;
       this.playPos = total;
+      this._invalidateExactFrameForSetupSwitch();
     }
     const setup = this._activeSetup();
     if (!setup) return;
@@ -6943,6 +7058,7 @@ export class ClearNCVisualizer {
       if (segs[i].step_index === stepNumber) lastSegIdx = i;
     }
     this.playPos = lastSegIdx >= 0 ? lastSegIdx + 1 : segs.length;
+    this._invalidateExactFrameForSetupSwitch();
     this._updateChrome();
     if (this.simSource !== 'plan') this._notifyCurrentStep();
     this.render();
@@ -6964,6 +7080,7 @@ export class ClearNCVisualizer {
     const total = this._activeSetup()?.segments?.length || 0;
     const target = typeof collision.move_index === 'number' ? collision.move_index + 1 : total;
     this.playPos = clamp(target, 0, total);
+    this._invalidateExactFrameForSetupSwitch();
     this._updateChrome();
     this.render();
     if (!silent) this._notifyCurrentStep();
@@ -7030,6 +7147,7 @@ export class ClearNCVisualizer {
     if (total > 0 && this.playPos <= 0) {
       this.playPos = total;
     }
+    this._invalidateExactFrameForSetupSwitch();
     this._syncDiagnosticToggle();
     this._updateChrome();
     this.render();
@@ -7130,6 +7248,7 @@ export class ClearNCVisualizer {
         this._activeCheckpointSegIdx = -1;
         this._dismissedCheckpointSegIdx = -1;
         this._pendingNextSetupIdx = -1;
+        this._invalidateExactFrameForSetupSwitch();
         this._updateChrome();
       }
       if (this.cpPanelEl) this.cpPanelEl.style.display = 'none';
@@ -7152,6 +7271,7 @@ export class ClearNCVisualizer {
       this._dismissedCheckpointSegIdx = -1;
       this.playPos = 0;
       if (this.cpPanelEl) this.cpPanelEl.style.display = 'none';
+      this._invalidateExactFrameForSetupSwitch();
       this._updateChrome();
       const nextTotal = this._activeSetup()?.segments?.length || 0;
       if (nextTotal > 0) {
@@ -7414,9 +7534,9 @@ export class ClearNCVisualizer {
     this.playing = false;
     this._syncPlayBtnLabel();
     // Flush an immediate redraw on pause/stop so the canvas never stays frozen on a
-    // mid-playback frame, and request ExactFeatureIndex for paused Measure precision.
+    // mid-playback frame (only request ExactFeatureIndex when Measure Tool is active).
     if (wasPlaying && !silent) {
-      this._requestExactFrame?.({ includeFeatures: true });
+      this._requestExactFrame?.();
       this.render();
       this._syncMobileEngineChip();
     }
@@ -7768,6 +7888,7 @@ export class ClearNCVisualizer {
           this._focusedRefAxis = null;
           this._camAnim = null;
           this.playPos = this._activeSetup()?.segments?.length || 0;
+          this._invalidateExactFrameForSetupSwitch();
           this._updateChrome();
           this._notifyCurrentStep();
           this.render();
@@ -11316,7 +11437,7 @@ export class ClearNCVisualizer {
       exactTriVertCount: exactLatheMeasure ? exactLatheMeasure.triCount * 3 : 0,
       exactEdgeData: exactLatheMeasure?.edgeData || null,
       exactEdgeCount: exactLatheMeasure ? exactLatheMeasure.edgeCount * 2 : 0,
-      exactFeatures: exactLatheMeasure?.features || this._exactFrame?.features || null,
+      exactFeatures: exactLatheMeasure?.features || (this._exactFrameSetupIdx === this.setupIdx ? this._exactFrame?.features : null) || null,
       exactFrameKeyObj: exactLatheMeasure || null,
     });
   }
@@ -11997,7 +12118,7 @@ export class ClearNCVisualizer {
       exactTriVertCount: exactM5Measure ? exactM5Measure.triCount * 3 : 0,
       exactEdgeData: exactM5Measure?.edgeData || null,
       exactEdgeCount: exactM5Measure ? exactM5Measure.edgeCount * 2 : 0,
-      exactFeatures: exactM5Measure?.features || this._exactFrame?.features || null,
+      exactFeatures: exactM5Measure?.features || (this._exactFrameSetupIdx === this.setupIdx ? this._exactFrame?.features : null) || null,
       exactFrameKeyObj: exactM5Measure || null,
       showFixtures: this.showFixtures,
     });
@@ -12641,7 +12762,7 @@ export class ClearNCVisualizer {
       exactTriVertCount: exactM3Measure ? exactM3Measure.triCount * 3 : 0,
       exactEdgeData: exactM3Measure?.edgeData || null,
       exactEdgeCount: exactM3Measure ? exactM3Measure.edgeCount * 2 : 0,
-      exactFeatures: exactM3Measure?.features || this._exactFrame?.features || null,
+      exactFeatures: exactM3Measure?.features || (this._exactFrameSetupIdx === this.setupIdx ? this._exactFrame?.features : null) || null,
       exactFrameKeyObj: exactM3Measure || null,
     });
   }

@@ -392,7 +392,14 @@ export class ClearNCStudioElement extends HTMLElement {
     this._exactSessionSeq = 0;
     this._exactSessionId = 0;
     this._exactSessionMode = 'plan';
+    this._exactSessionCompileSeq = 0;
+    this._exactSessionStartedSeq = 0;
+    this._exactSessionStartedMode = 'plan';
+    this._exactSessionFailed = false;
+    this._lastAppliedCompileSeq = 0;
     this._lastExactSessionReq = null;
+    this._proveMode = null;
+    this._safeRestartBlocks = null;
     this._preserveVizResOnNextFlush = false;
     this._compileState = 'idle'; // 'idle' | 'pending' | 'compiling'
     this._dirtyPanels = {
@@ -1036,11 +1043,13 @@ export class ClearNCStudioElement extends HTMLElement {
       preservePosition = false,
       controller = null,
       toolOffsets = null,
+      toolSetup = null,
       mill3Post = null,
       resolution = this._resolution,
     } = {}
   ) {
     if (seq !== this._compileSeq) return;
+    this._lastAppliedCompileSeq = seq;
     this._setCompileState('idle');
     this.online = true;
     this._lastCompileError = null;
@@ -1142,21 +1151,27 @@ export class ClearNCStudioElement extends HTMLElement {
       })
     );
 
-    // Start/refresh stateful WASM exact 3D session asynchronously without blocking initial compile UI paint
-    if (!isPreviewTier && sim && source && source.trim()) {
-      const exactReq = {
+    // Start/refresh stateful WASM exact 3D session asynchronously on the dedicated exactWorker
+    // for BOTH Tier-1 preview and full compiles so interactive edits never leave _exactSessionId === 0.
+    if (sim && source && source.trim()) {
+      const exactReq = this._buildExactSessionRequest({
         source,
-        controller: controller || null,
-        tool_offsets: toolOffsets,
-        optimize_tool_changes: this._optimizeToolChanges,
-        pickup_mode: this._pickupMode,
-        has_probe: this._pickupMode === 'probe',
-        ...(mill3Post ? { mill3_post: mill3Post } : {}),
-      };
+        controller,
+        toolOffsets,
+        toolSetup,
+        mill3Post,
+        compJson,
+      });
       this._lastExactSessionReq = { seq, req: exactReq };
       const exactMode = this.visualizer?.simSource === 'gcode' ? 'gcode' : 'plan';
-      this._startExactSession(seq, exactReq, exactMode);
-    } else if (!isPreviewTier && !sim) {
+      const alreadyStartedForSeq =
+        this._exactSessionStartedSeq === seq &&
+        this._exactSessionStartedMode === exactMode &&
+        !this._exactSessionFailed;
+      if (!alreadyStartedForSeq) {
+        this._startExactSession(seq, exactReq, exactMode);
+      }
+    } else if (!sim) {
       this._teardownExactSession();
     }
 
@@ -1175,10 +1190,49 @@ export class ClearNCStudioElement extends HTMLElement {
     }
   }
 
+  _buildExactSessionRequest({
+    source,
+    controller = null,
+    toolOffsets = null,
+    toolSetup = null,
+    mill3Post = null,
+    compJson = null,
+  } = {}) {
+    const effectiveToolSetup = toolSetup || this._buildToolSetupOptions(source);
+    const proveModeRaw =
+      this._proveMode ??
+      mill3Post?.prove_mode ??
+      compJson?.setup_card?.prove_mode;
+    const safeRestartRaw =
+      this._safeRestartBlocks ??
+      mill3Post?.safe_restart_blocks ??
+      compJson?.setup_card?.safe_restart_blocks;
+    const proveMode = Boolean(proveModeRaw);
+    const safeRestartBlocks =
+      safeRestartRaw !== undefined && safeRestartRaw !== null
+        ? Boolean(safeRestartRaw)
+        : proveMode;
+    return {
+      source,
+      controller: controller || null,
+      tool_offsets: toolOffsets,
+      tool_setup: effectiveToolSetup,
+      optimize_tool_changes: this._optimizeToolChanges,
+      pickup_mode: this._pickupMode,
+      has_probe: this._pickupMode === 'probe',
+      prove_mode: proveMode,
+      safe_restart_blocks: safeRestartBlocks,
+      ...(mill3Post ? { mill3_post: mill3Post } : {}),
+    };
+  }
+
   _teardownExactSession() {
     this._exactSessionSeq += 1;
     const prevId = this._exactSessionId;
     this._exactSessionId = 0;
+    this._exactSessionCompileSeq = 0;
+    this._exactSessionStartedSeq = 0;
+    this._exactSessionFailed = false;
     if (this.visualizer && typeof this.visualizer.clearExactSession === 'function') {
       this.visualizer.clearExactSession({ free: true });
     } else if (prevId > 0 && typeof ClearNCWasm.freeExactSession === 'function') {
@@ -1186,19 +1240,45 @@ export class ClearNCStudioElement extends HTMLElement {
         ClearNCWasm.freeExactSession(prevId);
       } catch (_e) { /* ignore */ }
     }
+    this.visualizer?.setExactSessionLoading?.(false);
   }
 
   async _startExactSession(compileSeq, reqBase, mode = 'plan') {
-    if (typeof ClearNCWasm.createExactSession !== 'function') return;
+    if (typeof ClearNCWasm.createExactSession !== 'function') {
+      console.warn('[ClearNC Exact3D] createExactSession is unavailable on WASM client; falling back to preview renderer.');
+      this.visualizer?.setExactSessionLoading?.(false);
+      return;
+    }
     const sessionSeq = ++this._exactSessionSeq;
     const effectiveMode = mode === 'gcode' ? 'gcode' : 'plan';
+    this._exactSessionStartedSeq = compileSeq;
+    this._exactSessionStartedMode = effectiveMode;
+    this._exactSessionFailed = false;
+    this.visualizer?.setExactSessionLoading?.(true);
     try {
       const res = await ClearNCWasm.createExactSession({
         ...(reqBase || {}),
         mode: effectiveMode,
       });
+      if (res?.unsupported) {
+        if (sessionSeq === this._exactSessionSeq && compileSeq === this._compileSeq) {
+          this._exactSessionFailed = true;
+          this.visualizer?.setExactSessionLoading?.(false);
+        }
+        console.warn(
+          '[ClearNC Exact3D] Loaded clearnc.wasm does not export exact 3D session APIs (unsupported); verify web/clearnc.wasm is up to date.'
+        );
+        return;
+      }
       const sessionId = Number(res?.sessionId ?? res?.session_id ?? 0) || 0;
-      if (sessionId <= 0) return;
+      if (sessionId <= 0) {
+        if (sessionSeq === this._exactSessionSeq && compileSeq === this._compileSeq) {
+          this._exactSessionFailed = true;
+          this.visualizer?.setExactSessionLoading?.(false);
+        }
+        console.warn('[ClearNC Exact3D] createExactSession returned sessionId=0; falling back to preview renderer.');
+        return;
+      }
       if (sessionSeq !== this._exactSessionSeq || compileSeq !== this._compileSeq) {
         try {
           ClearNCWasm.freeExactSession?.(sessionId);
@@ -1207,17 +1287,31 @@ export class ClearNCStudioElement extends HTMLElement {
       }
       this._exactSessionId = sessionId;
       this._exactSessionMode = effectiveMode;
+      this._exactSessionCompileSeq = compileSeq;
       this.visualizer?.setExactSession?.(ClearNCWasm, sessionId);
-    } catch (_err) {
-      // Graceful fallback: visualizer continues rendering cleanly if exact session is unavailable
+    } catch (err) {
+      if (sessionSeq === this._exactSessionSeq && compileSeq === this._compileSeq) {
+        this._exactSessionFailed = true;
+        this.visualizer?.setExactSessionLoading?.(false);
+      }
+      console.warn('[ClearNC Exact3D] Failed to create exact 3D session:', err?.message || err);
     }
   }
 
   _onVisualizerSimSourceChange(nextSource) {
     const desiredMode = nextSource === 'gcode' ? 'gcode' : 'plan';
     if (!this._lastExactSessionReq) return;
-    if (this._exactSessionId > 0 && this._exactSessionMode === desiredMode) return;
-    this._startExactSession(this._lastExactSessionReq.seq, this._lastExactSessionReq.req, desiredMode);
+    if (
+      this._exactSessionId > 0 &&
+      this._exactSessionMode === desiredMode &&
+      this._exactSessionCompileSeq === this._compileSeq
+    ) {
+      return;
+    }
+    const reqSeq = this._lastExactSessionReq.seq;
+    const reqPayload = this._lastExactSessionReq.req;
+    this._teardownExactSession();
+    this._startExactSession(reqSeq, reqPayload, desiredMode);
   }
 
   async _runResolutionUpgrade(seq, { source, controller, toolOffsets, mill3Post, toolSetup, targetResolution }) {
@@ -1239,6 +1333,7 @@ export class ClearNCStudioElement extends HTMLElement {
         preservePosition: true,
         controller,
         toolOffsets,
+        toolSetup,
         mill3Post,
         resolution: targetResolution,
       });
@@ -1259,6 +1354,12 @@ export class ClearNCStudioElement extends HTMLElement {
     const seq = ++this._reqSeq;
     this._compileSeq = seq;
     const source = this.source;
+    // Immediately tear down stale exact session/mesh on every new compile so a previous
+    // example's exact geometry can never render against the new program's toolpaths.
+    this._teardownExactSession();
+    if (source.trim()) {
+      this.visualizer?.setExactSessionLoading?.(true);
+    }
     const controller = this._getEffectiveController();
     const targetResolution = this._resolution;
     const useTwoTier = Boolean(
@@ -1293,6 +1394,7 @@ export class ClearNCStudioElement extends HTMLElement {
         preservePosition: false,
         controller,
         toolOffsets,
+        toolSetup,
         mill3Post,
         resolution: firstResolution,
       });
@@ -1312,6 +1414,7 @@ export class ClearNCStudioElement extends HTMLElement {
     } catch (err) {
       if (seq !== this._compileSeq) return;
       this._setCompileState('idle');
+      this._teardownExactSession();
       // Safety: immediately clear all stale compiled NC, verification state, and 3D simulation so
       // an operator can never view a stale green "Verified" badge or download stale NC after a failure.
       this.lastValidate = null;
@@ -4684,9 +4787,15 @@ export class ClearNCStudioElement extends HTMLElement {
         this._preserveVizPosOnNextFlush = false;
         const preserveResolution = Boolean(this._preserveVizResOnNextFlush);
         this._preserveVizResOnNextFlush = false;
+        const preserveExactSession = Boolean(
+          this._lastAppliedCompileSeq > 0 &&
+          (this._exactSessionCompileSeq === this._lastAppliedCompileSeq ||
+            (this._exactSessionStartedSeq === this._lastAppliedCompileSeq && !this._exactSessionFailed))
+        );
         this.visualizer.setSimulation(this.lastSimulation, {
           preservePosition,
           preserveResolution,
+          preserveExactSession,
           gouges: this._lastGouges,
           diagnostics: this._lastDiagnostics,
           gcodeSimulation: gv?.gcode_simulation || null,

@@ -189,6 +189,7 @@ function createHarnessVisualizer() {
     _pendingNextSetupIdx: -1,
     _exactClient: null,
     _exactSessionId: 0,
+    _exactSessionLoading: false,
     _exactGen: 0,
     _exactFrame: null,
     _exactFrameSetupIdx: -1,
@@ -204,6 +205,9 @@ function createHarnessVisualizer() {
     _exactStepDevInflight: false,
     _exactStepDevPendingReq: null,
     _stepTrisCache: new WeakMap(),
+    _ncModalsCache: new Map(),
+    _segModalsCache: new WeakMap(),
+    _compareHeatmapCache: new WeakMap(),
     onStepDeviationChange: () => {},
     onSimSourceChange: () => {},
     simulation: {
@@ -219,7 +223,20 @@ function createHarnessVisualizer() {
     _syncLegend() {},
     _syncMobileLayersBadge() {},
     _syncCheckpointPanel() {},
+    _syncDiagnosticToggle() {},
+    _hideDiagTooltip() {},
+    _resetMillCarveState() {},
+    _disposeGlTileVbos() {},
+    _setGcodeTextSource() {},
+    _recomputeStepDeviation() {},
+    _updateChrome() {
+      this._syncExactReadoutBadge();
+      this._syncMobileEngineChip();
+    },
     _notifyCurrentStep() {},
+    setCameraPreset() {},
+    setResolution() {},
+    resize() {},
     _syncMobileEngineChip() {
       chipSyncCount++;
       ClearNCVisualizer.prototype._syncMobileEngineChip.call(this);
@@ -416,26 +433,44 @@ await runTest('Single-flight latest-frame coalescing drops stale scrub requests,
   assert.equal(viz._exactFrame.segIdx, 9);
   assert.ok(hudHintEl.textContent.includes('Exact 3D · 33.25 cm³'));
 
-  // Pause while playing -> immediate redraw AND includeFeatures=1 request!
+  // Pause while playing with Measure OFF -> immediate redraw AND ZERO redundant includeFeatures=1 tax!
   const rendersBeforePause = getRenderCount();
   const chipsBeforePause = getChipSyncCount();
   viz.pause();
   assert.equal(viz.playing, false);
   assert.ok(getRenderCount() > rendersBeforePause, 'pause() must immediately trigger redraw');
   assert.ok(getChipSyncCount() > chipsBeforePause, 'pause() must immediately sync mobile chip');
-  assert.equal(calls.length, 3, 'pause() must fetch exact features (includeFeatures=1) for Measure precision');
-  assert.equal(calls[2].includeFeatures, 1);
-  resolvers.shift()(33.25);
-  await new Promise((r) => setTimeout(r, 0));
-  assert.ok(viz._exactFrame.features !== null);
+  assert.equal(calls.length, 2, 'pause() with showMeasure=false must NOT pay +1.9s includeFeatures=1 tax');
+  assert.equal(viz._exactFrame.features, null, 'paused frame with Measure OFF must not extract features');
 
-  // Stop -> resets to playPos=0 and fetches segIdx=0 with includeFeatures=1
+  // Stop while Measure OFF -> resets to playPos=0 and fetches segIdx=0 with includeFeatures=0
   viz.stop();
   assert.equal(viz.playPos, 0);
-  assert.equal(calls.length, 4);
-  assert.equal(calls[3].segIdx, 0);
-  assert.equal(calls[3].includeFeatures, 1);
+  assert.equal(calls.length, 3);
+  assert.equal(calls[2].segIdx, 0);
+  assert.equal(calls[2].includeFeatures, 0, 'stop() with showMeasure=false must request includeFeatures=0');
   resolvers.shift()(64.0);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(viz._exactFrame.features, null);
+
+  // Toggle Measure Tool ON (false -> true) -> IMMEDIATELY triggers one exact frame refresh with includeFeatures=1!
+  viz.setMeasureActive(true);
+  assert.equal(viz.showMeasure, true);
+  assert.equal(calls.length, 4, 'toggling Measure ON must immediately request exact features');
+  assert.equal(calls[3].segIdx, 0);
+  assert.equal(calls[3].includeFeatures, 1, 'Measure ON must request includeFeatures=1');
+  resolvers.shift()(64.0);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.ok(viz._exactFrame.features !== null, 'exact features must populate once Measure ON refresh completes');
+
+  // Toggle Measure Tool back OFF -> subsequent scrubs go back to fast includeFeatures=0
+  viz.setMeasureActive(false);
+  assert.equal(viz.showMeasure, false);
+  viz.playPos = 4;
+  viz._requestExactFrame();
+  assert.equal(calls.length, 5);
+  assert.equal(calls[4].includeFeatures, 0, 'paused scrub after Measure OFF must request includeFeatures=0');
+  resolvers.shift()(58.0);
   await new Promise((r) => setTimeout(r, 0));
 
   // Teardown frees WASM session and clears cached frames
@@ -702,6 +737,448 @@ await runTest('3D STEP deviation extracts flat triangles, evaluates across Op 1.
     assert.ok(stepMatchPill.textContent.includes('Excess'), 'HUD badge must display max excess');
   }
   assert.ok(devCalls.some((c) => c.setupIdx === 2 && c.triFloatsLen === 18), 'Op 3 cross-axis setup must pass STEP triangles to WASM');
+});
+
+// 6. v0.25.1 A1: Dedicated exactWorker isolation — certify/compile NEVER starves Exact 3D RPCs
+await runTest('Dedicated exactWorker isolates exact session/frame/deviation/free RPCs from blocked certify/compile worker', async () => {
+  const prevWorker = globalThis.Worker;
+  const createdWorkers = [];
+  let releaseBlockedCertify = null;
+
+  class MockWorker {
+    constructor(url, opts) {
+      this.url = String(url);
+      this.opts = opts;
+      this.listeners = new Map();
+      this.messages = [];
+      this.terminated = false;
+      this.index = createdWorkers.length;
+      createdWorkers.push(this);
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    }
+    _emit(type, data) {
+      for (const fn of this.listeners.get(type) || []) {
+        fn({ data });
+      }
+    }
+    postMessage(msg) {
+      this.messages.push(msg);
+      if (msg.type === 'init') {
+        queueMicrotask(() => this._emit('message', { type: 'result', id: msg.id, ok: true }));
+        return;
+      }
+      if (msg.type === 'certify') {
+        // Intentionally hold certify blocked to simulate 10-second heavy certification on compilerWorker!
+        releaseBlockedCertify = () => {
+          const enc = new TextEncoder().encode(JSON.stringify({ ok: true, grade: 'A' }));
+          this._emit('message', { type: 'result', id: msg.id, rawBuffer: enc.buffer });
+        };
+        return;
+      }
+      if (msg.type === 'exact_session_create') {
+        queueMicrotask(() => this._emit('message', {
+          type: 'result',
+          id: msg.id,
+          unsupported: false,
+          sessionId: 42,
+          setupCount: 4,
+        }));
+        return;
+      }
+      if (msg.type === 'exact_eval_frame') {
+        const tris = [];
+        pushTri(tris, [0, 0, 0], [10, 0, 0], [0, 10, 0], [0, 0, 1]);
+        const buf = packExactFrameBinary({ triFloats: tris, volumeCm3: 91.5, segIdx: msg.payload.segIdx });
+        queueMicrotask(() => this._emit('message', { type: 'result', id: msg.id, buffer: buf }));
+        return;
+      }
+      if (msg.type === 'exact_step_deviation') {
+        const tris = [];
+        pushTri(tris, [0, 0, 0], [10, 0, 0], [0, 10, 0], [0, 0, 1]);
+        const buf = packExactFrameBinary({
+          triFloats: tris,
+          flags: EXACT_FRAME_FLAG_WATERTIGHT | EXACT_FRAME_FLAG_STEP_DEVIATION,
+          volumeCm3: 91.5,
+          segIdx: msg.payload.segIdx,
+        });
+        queueMicrotask(() => this._emit('message', { type: 'result', id: msg.id, buffer: buf }));
+        return;
+      }
+      if (msg.type === 'exact_session_free') {
+        queueMicrotask(() => this._emit('message', { type: 'result', id: msg.id, ok: true }));
+        return;
+      }
+    }
+    terminate() {
+      this.terminated = true;
+    }
+  }
+
+  globalThis.Worker = MockWorker;
+  const wasmMod = await import('../web/clearnc-wasm.js?v=0.25.0');
+  try {
+    wasmMod.terminateWorker();
+    await wasmMod.initWasm();
+    assert.equal(wasmMod.isUsingWorker(), true, 'compilerWorker must initialize');
+    assert.equal(createdWorkers.length, 1, 'exactWorker must be lazily initialized only on first exact call');
+    assert.equal(wasmMod.isUsingExactWorker(), false, 'exactWorker must not spawn before first exact RPC');
+
+    // Block compilerWorker with a long-running certify RPC
+    let certifyDone = false;
+    const certifyPromise = wasmMod.certify({ source: 'program "p" {}' }).then((r) => {
+      certifyDone = true;
+      return r;
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(certifyDone, false, 'certify must still be blocked on compilerWorker');
+
+    // Run full exact lifecycle WHILE certify is blocked on compilerWorker!
+    const created = await wasmMod.createExactSession({ source: 'program "p" {}', mode: 'plan' });
+    assert.equal(created.sessionId, 42);
+    assert.equal(created.setupCount, 4);
+    assert.equal(createdWorkers.length, 2, 'exactWorker must be a separate second Worker instance');
+    assert.equal(wasmMod.isUsingExactWorker(), true);
+    assert.ok(
+      createdWorkers[1].url.includes('clearnc-compiler-worker.js'),
+      `exactWorker must reuse clearnc-compiler-worker.js, got ${createdWorkers[1].url}`
+    );
+
+    const frameBuf = await wasmMod.evalExactFrame(42, 0, 5, 0, 0);
+    const parsed = parseExactFrameBinary(frameBuf);
+    assert.ok(parsed && Math.abs(parsed.volumeCm3 - 91.5) < 1e-4);
+
+    const devBuf = await wasmMod.computeExactStepDeviation(42, 1, 5, new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]), 0.05);
+    assert.ok(parseExactFrameBinary(devBuf)?.hasStepDeviation);
+
+    await wasmMod.freeExactSession(42);
+
+    // Certify is STILL blocked on compilerWorker — proving ZERO head-of-line starvation!
+    assert.equal(certifyDone, false, 'exact RPCs must complete while certify is still blocked on compilerWorker');
+    assert.deepEqual(
+      createdWorkers[0].messages.map((m) => m.type),
+      ['init', 'certify'],
+      'compilerWorker must ONLY receive init & certify'
+    );
+    assert.deepEqual(
+      createdWorkers[1].messages.map((m) => m.type),
+      ['init', 'exact_session_create', 'exact_eval_frame', 'exact_step_deviation', 'exact_session_free'],
+      'exactWorker must receive all exact 3D RPCs exclusively'
+    );
+
+    // Release certify and verify clean shutdown terminates BOTH workers
+    releaseBlockedCertify();
+    const certRes = await certifyPromise;
+    assert.equal(certRes?.ok, true);
+
+    wasmMod.terminateWorker();
+    assert.equal(createdWorkers[0].terminated, true, 'terminateWorker must terminate compilerWorker');
+    assert.equal(createdWorkers[1].terminated, true, 'terminateWorker must terminate exactWorker');
+    assert.equal(wasmMod.isUsingExactWorker(), false);
+  } finally {
+    wasmMod.terminateWorker();
+    if (prevWorker === undefined) {
+      delete globalThis.Worker;
+    } else {
+      globalThis.Worker = prevWorker;
+    }
+  }
+});
+
+// 7. v0.25.1 A2 + A5: Honest HUD loading/fallback/volume readout, instant setup switch, and stale session clear on setSimulation
+await runTest('HUD shows loading… before first exact frame, setup switch clears stale frame immediately, and setSimulation clears stale session', async () => {
+  const { viz, hudHintEl, mEngineTxtEl } = createHarnessVisualizer();
+
+  // Before exact session is started/loading, HUD must NOT misleadingly say "Exact 3D · 1 µm"
+  viz._syncExactReadoutBadge();
+  viz._syncMobileEngineChip();
+  assert.equal(hudHintEl.textContent.includes('Exact 3D · 1 µm'), false, `fallback HUD must not claim Exact 3D · 1 µm: ${hudHintEl.textContent}`);
+  assert.ok(hudHintEl.textContent.includes('Preview 3D'), `expected honest fallback label, got: ${hudHintEl.textContent}`);
+  assert.equal(mEngineTxtEl.textContent, 'Preview 3D');
+
+  // When exact session starts initializing -> HUD shows "Exact 3D · loading…"
+  viz.setExactSessionLoading(true);
+  assert.ok(hudHintEl.textContent.includes('Exact 3D · loading…'), `expected loading HUD, got: ${hudHintEl.textContent}`);
+  assert.equal(mEngineTxtEl.textContent, 'Exact 3D · loading…');
+
+  const calls = [];
+  const resolvers = [];
+  const freed = [];
+  const mockClient = {
+    evalExactFrame(sessionId, setupIdx, segIdx, frac, includeFeatures) {
+      calls.push({ sessionId, setupIdx, segIdx, frac, includeFeatures });
+      return new Promise((resolve) => {
+        resolvers.push((vol) => {
+          const tris = [];
+          pushTri(tris, [0, 0, 0], [10, 0, 0], [0, 10, 0], [0, 0, 1]);
+          resolve(packExactFrameBinary({ triFloats: tris, volumeCm3: vol, segIdx }));
+        });
+      });
+    },
+    freeExactSession(id) {
+      freed.push(id);
+    },
+  };
+
+  // Bind session -> first frame in-flight -> HUD stays "Exact 3D · loading…" until frame arrives
+  viz.setExactSession(mockClient, 101);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].setupIdx, 0);
+  assert.equal(calls[0].includeFeatures, 0, 'initial paused frame with Measure OFF must pass includeFeatures=0');
+  assert.ok(hudHintEl.textContent.includes('Exact 3D · loading…'), `in-flight initial frame must show loading…, got: ${hudHintEl.textContent}`);
+
+  // Setup 1 exact frame arrives -> HUD updates to Exact 3D · 84.25 cm³
+  resolvers.shift()(84.25);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.ok(hudHintEl.textContent.includes('Exact 3D · 84.25 cm³'), `expected volume HUD, got: ${hudHintEl.textContent}`);
+  assert.equal(mEngineTxtEl.textContent, 'Exact 3D · 84.3 cm³');
+  assert.ok(viz._getActiveExactRenderFrame(0), 'Setup 1 exact frame must be active');
+
+  // Switch Setup 1 -> Setup 2 -> prior Setup 1 exact frame MUST clear immediately & fetch Setup 2 frame!
+  viz.selectSetup(2);
+  assert.equal(viz.setupIdx, 1);
+  assert.equal(viz._exactFrame, null, 'switching to Setup 2 must immediately clear stale Setup 1 exact frame');
+  assert.equal(viz._getActiveExactRenderFrame(0), null);
+  assert.equal(viz._getActiveExactRenderFrame(1), null);
+  assert.equal(calls.length, 2, 'switching to Setup 2 must immediately request Setup 2 exact frame');
+  assert.equal(calls[1].setupIdx, 1);
+  assert.equal(calls[1].segIdx, 15);
+  assert.equal(calls[1].includeFeatures, 0);
+  assert.ok(hudHintEl.textContent.includes('Exact 3D · loading…'), `while Setup 2 frame is in-flight HUD must show loading…, got: ${hudHintEl.textContent}`);
+
+  // Setup 2 exact frame arrives -> renders Setup 2 exact mesh & HUD shows Setup 2 volume
+  resolvers.shift()(61.5);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.ok(viz._getActiveExactRenderFrame(1), 'Setup 2 exact frame must be active once loaded');
+  assert.ok(hudHintEl.textContent.includes('Exact 3D · 61.50 cm³'), `expected Setup 2 volume, got: ${hudHintEl.textContent}`);
+
+  // Loading a different program via setSimulation() MUST immediately clear stale exact frame & free old session!
+  const newProgramSim = {
+    flavor: 'mill_3axis',
+    setups: [
+      { setup_index: 1, segments: new Array(6).fill({ kind: 'cut' }), mill: { nx: 32, ny: 32 } },
+    ],
+  };
+  viz.setSimulation(newProgramSim);
+  assert.deepEqual(freed, [101], 'setSimulation for a new program must immediately free prior exact session');
+  assert.equal(viz._exactSessionId, 0, 'setSimulation must clear stale _exactSessionId');
+  assert.equal(viz._exactFrame, null, 'setSimulation must clear stale _exactFrame');
+  assert.equal(viz._getActiveExactRenderFrame(0), null, 'previous program exact mesh must NEVER render on new program');
+});
+
+// 8. v0.25.1 A2 + A3 + A5: Studio Tier-1 exact session start, exactReq forwarding & console.warn on unsupported/error
+await runTest('Studio starts exact session on Tier-1 interactive compile, forwards tool_setup/prove_mode/safe_restart_blocks & warns on unsupported/error', async () => {
+  const prevHTMLElement = globalThis.HTMLElement;
+  const prevCustomElements = globalThis.customElements;
+  const prevCustomEvent = globalThis.CustomEvent;
+  const prevWorker = globalThis.Worker;
+  const prevWarn = console.warn;
+
+  if (typeof globalThis.HTMLElement === 'undefined') {
+    globalThis.HTMLElement = class {};
+  }
+  if (typeof globalThis.customElements === 'undefined') {
+    const reg = new Map();
+    globalThis.customElements = {
+      get: (k) => reg.get(k),
+      define: (k, v) => reg.set(k, v),
+    };
+  }
+  if (typeof globalThis.CustomEvent === 'undefined') {
+    globalThis.CustomEvent = class CustomEvent {
+      constructor(type, init = {}) {
+        this.type = type;
+        this.detail = init.detail;
+      }
+    };
+  }
+
+  let exactCreateBehavior = 'ok';
+  const receivedCreatePayloads = [];
+  const freedSessionIds = [];
+  let nextMockSid = 300;
+  const warnings = [];
+  console.warn = (...args) => {
+    warnings.push(args.join(' '));
+  };
+
+  class StudioMockWorker {
+    constructor() {
+      this.listeners = new Map();
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    }
+    _emit(type, data) {
+      for (const fn of this.listeners.get(type) || []) fn({ data });
+    }
+    postMessage(msg) {
+      if (msg.type === 'init') {
+        queueMicrotask(() => this._emit('message', { type: 'result', id: msg.id, ok: true }));
+        return;
+      }
+      if (msg.type === 'exact_session_create') {
+        receivedCreatePayloads.push(msg.payload);
+        if (exactCreateBehavior === 'unsupported') {
+          queueMicrotask(() => this._emit('message', { type: 'result', id: msg.id, unsupported: true, sessionId: 0, setupCount: 0 }));
+        } else if (exactCreateBehavior === 'error') {
+          queueMicrotask(() => this._emit('message', { type: 'error', id: msg.id, error: 'simulated exact trap' }));
+        } else {
+          const sid = ++nextMockSid;
+          queueMicrotask(() => this._emit('message', { type: 'result', id: msg.id, unsupported: false, sessionId: sid, setupCount: 2 }));
+        }
+        return;
+      }
+      if (msg.type === 'exact_session_free') {
+        freedSessionIds.push(msg.payload.sessionId);
+        queueMicrotask(() => this._emit('message', { type: 'result', id: msg.id, ok: true }));
+        return;
+      }
+    }
+    terminate() {}
+  }
+
+  globalThis.Worker = StudioMockWorker;
+  const wasmMod = await import('../web/clearnc-wasm.js?v=0.25.0');
+  const { ClearNCStudioElement } = await import('../web/clearnc-studio.js');
+  try {
+    wasmMod.terminateWorker();
+
+    const loadingStates = [];
+    const boundSessions = [];
+    let clearedCount = 0;
+    const studio = Object.create(ClearNCStudioElement.prototype);
+    Object.assign(studio, {
+      _compileSeq: 1,
+      _reqSeq: 1,
+      _exactSessionSeq: 0,
+      _exactSessionId: 0,
+      _exactSessionMode: 'plan',
+      _exactSessionCompileSeq: 0,
+      _exactSessionStartedSeq: 0,
+      _exactSessionStartedMode: 'plan',
+      _exactSessionFailed: false,
+      _lastAppliedCompileSeq: 0,
+      _lastExactSessionReq: null,
+      _optimizeToolChanges: true,
+      _pickupMode: 'probe',
+      _resolution: 'high',
+      _proveMode: true,
+      _safeRestartBlocks: null,
+      _selectedGcodeSetup: null,
+      _preserveVizPosOnNextFlush: false,
+      _preserveVizResOnNextFlush: false,
+      editor: { setDiagnostics() {}, setAutoDefaultsAudit() {} },
+      visualizer: {
+        simSource: 'plan',
+        playing: false,
+        setExactSessionLoading(on) { loadingStates.push(Boolean(on)); },
+        setExactSession(_client, sid) { boundSessions.push(sid); },
+        clearExactSession() { clearedCount++; },
+        pause() {},
+      },
+      _buildToolSetupOptions() {
+        return { include_all_tools: true, tool_referenced_overrides: { fm: true } };
+      },
+      _setCompileState() {},
+      _setStatus() {},
+      _getCompiledUsedTools() { return []; },
+      _updateProgramHeader() {},
+      _renderOptimizationBanner() {},
+      _updateAllTabBadges() {},
+      _updateCertificationBadge() {},
+      _markAllPanelsDirty() {},
+      _isRightPaneVisible() { return false; },
+      _flushActivePanel() {},
+      _runCertification() {},
+      dispatchEvent() {},
+    });
+
+    // 1. Verify _buildExactSessionRequest forwards tool_setup, prove_mode, safe_restart_blocks
+    const builtReq = studio._buildExactSessionRequest({
+      source: 'program "bracket" {}',
+      controller: 'haas_ngc',
+      toolOffsets: null,
+      toolSetup: { include_all_tools: true, tool_referenced_overrides: { t1: false } },
+      mill3Post: { optional_stop_on_tool_change: true },
+      compJson: { setup_card: { prove_mode: true } },
+    });
+    assert.deepEqual(builtReq.tool_setup, { include_all_tools: true, tool_referenced_overrides: { t1: false } });
+    assert.equal(builtReq.prove_mode, true, 'exactReq must forward prove_mode');
+    assert.equal(builtReq.safe_restart_blocks, true, 'prove_mode=true must default safe_restart_blocks=true when unset');
+
+    // Explicit safe_restart_blocks=false overrides prove_mode default
+    studio._safeRestartBlocks = false;
+    const builtReq2 = studio._buildExactSessionRequest({ source: 'program "bracket" {}' });
+    assert.equal(builtReq2.prove_mode, true);
+    assert.equal(builtReq2.safe_restart_blocks, false);
+
+    // 2. Verify Tier-1 interactive preview compile (isPreviewTier: true) DOES start exact session!
+    const sim = { flavor: 'mill_3axis', setups: [{ setup_index: 1, segments: [] }] };
+    studio._applyCompileResult(1, 'program "tier1" {}', { validation: { diagnostics: [] } }, { ok: true, simulation: sim }, sim, null, {
+      isPreviewTier: true,
+      preservePosition: false,
+      controller: 'haas_ngc',
+      toolSetup: { include_all_tools: false, tool_referenced_overrides: { fm: true } },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(receivedCreatePayloads.length, 1, 'Tier-1 preview compile must start exact session immediately');
+    assert.equal(studio._exactSessionId, 301);
+    assert.deepEqual(boundSessions, [301]);
+    assert.deepEqual(receivedCreatePayloads[0].tool_setup, {
+      include_all_tools: false,
+      tool_referenced_overrides: { fm: true },
+    });
+    assert.equal(receivedCreatePayloads[0].prove_mode, true);
+    assert.equal(receivedCreatePayloads[0].safe_restart_blocks, false);
+
+    // Tier-2 upgrade for the SAME seq=1 must NOT tear down or redundantly recreate exact session!
+    studio._applyCompileResult(1, 'program "tier1" {}', { validation: { diagnostics: [] } }, { ok: true, simulation: sim }, sim, null, {
+      isPreviewTier: false,
+      preservePosition: true,
+      controller: 'haas_ngc',
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(receivedCreatePayloads.length, 1, 'Tier-2 upgrade for same compileSeq must reuse live exact session');
+
+    // 3. _teardownExactSession clears visualizer immediately & invalidates seq
+    const seqBeforeTeardown = studio._exactSessionSeq;
+    studio._teardownExactSession();
+    assert.equal(studio._exactSessionId, 0);
+    assert.ok(studio._exactSessionSeq > seqBeforeTeardown);
+    assert.equal(clearedCount, 1);
+
+    // 4. Unsupported WASM & runtime error must log console.warn('[ClearNC Exact3D] ...') and clear loading state
+    exactCreateBehavior = 'unsupported';
+    await studio._startExactSession(1, { source: 'program "u" {}' }, 'plan');
+    assert.ok(
+      warnings.some((w) => w.includes('[ClearNC Exact3D]') && w.includes('unsupported')),
+      `expected unsupported console.warn, got: ${JSON.stringify(warnings)}`
+    );
+    assert.equal(loadingStates[loadingStates.length - 1], false, 'loading state must clear on unsupported');
+
+    exactCreateBehavior = 'error';
+    await studio._startExactSession(1, { source: 'program "e" {}' }, 'plan');
+    assert.ok(
+      warnings.some((w) => w.includes('[ClearNC Exact3D]') && w.includes('simulated exact trap')),
+      `expected error console.warn, got: ${JSON.stringify(warnings)}`
+    );
+    assert.equal(loadingStates[loadingStates.length - 1], false, 'loading state must clear on error');
+  } finally {
+    console.warn = prevWarn;
+    wasmMod.terminateWorker();
+    if (prevWorker === undefined) delete globalThis.Worker;
+    else globalThis.Worker = prevWorker;
+    if (prevHTMLElement === undefined) delete globalThis.HTMLElement;
+    else globalThis.HTMLElement = prevHTMLElement;
+    if (prevCustomElements === undefined) delete globalThis.customElements;
+    else globalThis.customElements = prevCustomElements;
+    if (prevCustomEvent === undefined) delete globalThis.CustomEvent;
+    else globalThis.CustomEvent = prevCustomEvent;
+  }
 });
 
 console.log(`Single Exact View tests: ${passed} passed, ${failed} failed`);
