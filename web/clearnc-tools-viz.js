@@ -516,8 +516,8 @@ function drawUDrillInserts3D(ctx, project, px, py, pz, F, fluteR, insH) {
   const insSpecs = [
     // Inner central insert (on -U flute, spanning centerline out to ~0.58R)
     { u0: -fluteR * 0.58, u1: fluteR * 0.12, h1: insH * 0.92, vOff: -fluteR * 0.10 },
-    // Outer peripheral insert (on +U flute, stepped across to proud outer cutting edge ~1.04R)
-    { u0: fluteR * 0.42, u1: fluteR * 1.04, h1: insH, vOff: fluteR * 0.10 },
+    // Outer peripheral insert (on +U flute, stepped across to exact outer cutting edge at +1.0R)
+    { u0: fluteR * 0.42, u1: fluteR, h1: insH, vOff: fluteR * 0.10 },
   ];
 
   const ordered = insSpecs.map((sp) => {
@@ -804,19 +804,35 @@ export function drawMillingTool3D(ctx, project, tipPos, axis, tInfo, activeSeg, 
   } else if (kind === 'u_drill') {
     // Indexable U-Drill: flat 180° nose + dual stepped gold carbide inserts + coolant-fluted body + flanged collar
     const insH = clamp(fluteR * 0.62, 3.2, 8.5);
+    const bodyR = fluteR * 0.96;
     const turns = clamp(fluteLen / Math.max(fluteR * 12, 18), 0.14, 0.48);
+    let Fins = F;
+    if (Array.isArray(opts.radialDir)) {
+      const rDotA = opts.radialDir[0] * F.ax + opts.radialDir[1] * F.ay + opts.radialDir[2] * F.az;
+      const rx = opts.radialDir[0] - rDotA * F.ax;
+      const ry = opts.radialDir[1] - rDotA * F.ay;
+      const rz = opts.radialDir[2] - rDotA * F.az;
+      const rl = Math.hypot(rx, ry, rz);
+      if (rl > 1e-4) {
+        const ux = rx / rl, uy = ry / rl, uz = rz / rl;
+        const vx = F.ay * uz - F.az * uy;
+        const vy = F.az * ux - F.ax * uz;
+        const vz = F.ax * uy - F.ay * ux;
+        Fins = { ax: F.ax, ay: F.ay, az: F.az, ux, uy, uz, vx, vy, vz };
+      }
+    }
     sections.push({
-      h0: 0, h1: fluteLen, r0: fluteR, r1: fluteR,
+      h0: 0, h1: fluteLen, r0: bodyR, r1: bodyR,
       ...PAL_STEEL,
       drawDetail: (c) => {
         drawHelicalFlutes3D(c, project, px, py, pz, F, {
-          h0: insH * 0.75, h1: fluteLen, r0: fluteR, r1: fluteR,
+          h0: insH * 0.75, h1: fluteLen, r0: bodyR, r1: bodyR,
           fluteCount: 2, turns,
           color: 'rgba(15, 23, 42, 0.72)',
           highlightColor: 'rgba(226, 232, 240, 0.55)',
           lineWidth: clamp(fluteR * scale * 0.36, 1.3, 3.0),
         });
-        drawUDrillInserts3D(c, project, px, py, pz, F, fluteR, insH);
+        drawUDrillInserts3D(c, project, px, py, pz, Fins, fluteR, insH);
       },
     });
     // Distinct wider steel flange collar above the fluted body
@@ -824,7 +840,7 @@ export function drawMillingTool3D(ctx, project, tipPos, axis, tInfo, activeSeg, 
     const flangeH = clamp(fluteR * 0.72, 4.5, 11.0);
     const chamfH = Math.min(2.0, flangeH * 0.28);
     sections.push({
-      h0: fluteLen, h1: fluteLen + chamfH, r0: fluteR, r1: flangeR,
+      h0: fluteLen, h1: fluteLen + chamfH, r0: bodyR, r1: flangeR,
       ...PAL_STEEL, noNearCap: true,
     });
     sections.push({
@@ -1253,7 +1269,7 @@ export function drawMillingTool3D(ctx, project, tipPos, axis, tInfo, activeSeg, 
  * ============================================================================ */
 
 function drawLatheAxialTool2D(ctx, tx, cy, scale, tInfo, kind, isDark) {
-  const rawDia = Math.max(1.2, tInfo?.dia_mm || 10);
+  const rawDia = Math.max(1.2, tInfo?.dia_mm || (kind === 'u_drill' ? 20 : 10));
   const rPx = Math.max(3.2, rawDia * 0.5 * scale);
   const fluteLenPx = clamp((tInfo?.flute_len_mm || Math.min(48, rawDia * 3.2)) * scale, Math.max(24, rPx * 3.2), 140);
   const reachPx = Math.max(fluteLenPx + 10, clamp((tInfo?.reach_mm || (rawDia * 4.2)) * scale, fluteLenPx + 10, 175));
@@ -1288,20 +1304,21 @@ function drawLatheAxialTool2D(ctx, tx, cy, scale, tInfo, kind, isDark) {
     ctx.strokeRect(flangeEnd, cy - shankR2d, shankEnd - flangeEnd, shankR2d * 2);
 
     // Wider chamfered steel flange collar
+    const bodyR2d = rPx * 0.96;
     ctx.fillStyle = makeSteelGrad(cy - flangeR, cy + flangeR);
     ctx.beginPath();
-    ctx.moveTo(fluteEnd, cy - rPx);
+    ctx.moveTo(fluteEnd, cy - bodyR2d);
     ctx.lineTo(fluteEnd + flangeChamfPx, cy - flangeR);
     ctx.lineTo(flangeEnd, cy - flangeR);
     ctx.lineTo(flangeEnd, cy + flangeR);
     ctx.lineTo(fluteEnd + flangeChamfPx, cy + flangeR);
-    ctx.lineTo(fluteEnd, cy + rPx);
+    ctx.lineTo(fluteEnd, cy + bodyR2d);
     ctx.closePath();
     ctx.fill();
     ctx.stroke();
 
-    // Flat-nose nitrided alloy-steel fluted drill body (strictly flat 180° nose at x = tx)
-    const bodyGrad = ctx.createLinearGradient(0, cy - rPx, 0, cy + rPx);
+    // Flat-nose nitrided alloy-steel fluted drill body (slightly under nominal OD for chip clearance behind outer insert)
+    const bodyGrad = ctx.createLinearGradient(0, cy - bodyR2d, 0, cy + bodyR2d);
     bodyGrad.addColorStop(0, '#334155');
     bodyGrad.addColorStop(0.28, '#cbd5e1');
     bodyGrad.addColorStop(0.68, '#64748b');
@@ -1310,10 +1327,10 @@ function drawLatheAxialTool2D(ctx, tx, cy, scale, tInfo, kind, isDark) {
     ctx.strokeStyle = edgeCol;
     ctx.lineWidth = 1.25;
     ctx.beginPath();
-    ctx.moveTo(tx, cy - rPx);
-    ctx.lineTo(fluteEnd, cy - rPx);
-    ctx.lineTo(fluteEnd, cy + rPx);
-    ctx.lineTo(tx, cy + rPx);
+    ctx.moveTo(tx, cy - bodyR2d);
+    ctx.lineTo(fluteEnd, cy - bodyR2d);
+    ctx.lineTo(fluteEnd, cy + bodyR2d);
+    ctx.lineTo(tx, cy + bodyR2d);
     ctx.closePath();
     ctx.fill();
     ctx.stroke();
@@ -1367,8 +1384,8 @@ function drawLatheAxialTool2D(ctx, tx, cy, scale, tInfo, kind, isDark) {
       ctx.fill();
     };
 
-    // Outer peripheral insert (upper cutting edge, proud at OD)
-    drawGoldInsert2D(cy - rPx * 1.05, cy - rPx * 0.22);
+    // Outer peripheral insert (upper cutting edge seated at exact +toolR OD)
+    drawGoldInsert2D(cy - rPx, cy - rPx * 0.22);
     // Central inner insert (stepped across spindle centerline)
     drawGoldInsert2D(cy - rPx * 0.12, cy + rPx * 0.66);
 
@@ -1601,7 +1618,14 @@ export function drawLatheTool2D(ctx, toX, toY, originY, scale, toolPos, tInfo, a
   ) {
     const opKind = (activeSeg?.op_kind || '').toLowerCase();
     const isEccentricBore = kind === 'u_drill' && (opKind === 'bore_rough' || opKind === 'bore_finish');
-    const cy = !isEccentricBore && r < 0.5 ? originY : ty;
+    let cy;
+    if (isEccentricBore) {
+      const toolR = Math.max(0, (tInfo?.dia_mm || 20) * 0.5);
+      const axisR = r >= toolR ? (r - toolR) : r;
+      cy = toY(axisR);
+    } else {
+      cy = r < 0.5 ? originY : ty;
+    }
     drawLatheAxialTool2D(ctx, tx, cy, scale, tInfo, kind, isDark);
     ctx.restore();
     return;
@@ -1952,6 +1976,7 @@ export function drawLatheTool3D(ctx, project, scale, tipPos3D, tInfo, activeSeg,
       isIntegrex: false,
       showAxisGuide: false,
       showTcpDot: true,
+      radialDir: R,
     });
     return;
   }
@@ -2638,29 +2663,47 @@ export function buildMillingToolWebGLMesh(tipPos, axis, tInfo, activeSeg, opts =
   } else if (kind === 'u_drill') {
     // Dedicated Indexable U-Drill 3D solid:
     //  - Flat 180° cutting nose at h = 0 (two stepped gold carbide indexable inserts)
-    //  - Nitrided alloy-steel coolant-fluted cylindrical body (0.25mm axial relief behind insert face -> zero z-fighting)
+    //  - Nitrided alloy-steel coolant-fluted cylindrical body (0.96*R for realistic chip clearance behind outer insert + 0.25mm axial relief)
     //  - Distinct wider flanged steel collar between fluted body and Weldon shank
     const COL_UDRILL_BODY = isCollision ? [0.95, 0.24, 0.24] : [0.46, 0.53, 0.62];
+    const bodyR = fluteR * 0.96;
     const insH = clamp(fluteR * 0.62, 3.2, 8.5);
     const insHalfT = clamp(fluteR * 0.16, 1.0, 2.8);
     const bodyReliefH = Math.min(0.25, insH * 0.08);
 
+    // Align outer peripheral insert along opts.radialDir (e.g. lathe +R bore wall) when provided
+    let insUx = F.ux, insUy = F.uy, insUz = F.uz;
+    let insVx = F.vx, insVy = F.vy, insVz = F.vz;
+    if (Array.isArray(opts.radialDir)) {
+      const rDotA = opts.radialDir[0] * F.ax + opts.radialDir[1] * F.ay + opts.radialDir[2] * F.az;
+      const rx = opts.radialDir[0] - rDotA * F.ax;
+      const ry = opts.radialDir[1] - rDotA * F.ay;
+      const rz = opts.radialDir[2] - rDotA * F.az;
+      const rl = Math.hypot(rx, ry, rz);
+      if (rl > 1e-4) {
+        insUx = rx / rl; insUy = ry / rl; insUz = rz / rl;
+        insVx = F.ay * insUz - F.az * insUy;
+        insVy = F.az * insUx - F.ax * insUz;
+        insVz = F.ax * insUy - F.ay * insUx;
+      }
+    }
+
     // Fluted alloy-steel cylindrical body with flat bottom face right behind inserts
-    B.pushFrustum(px, py, pz, F, bodyReliefH, fluteLen, fluteR, fluteR, COL_UDRILL_BODY, {
+    B.pushFrustum(px, py, pz, F, bodyReliefH, fluteLen, bodyR, bodyR, COL_UDRILL_BODY, {
       segs: 26,
       cap0: true,
       cap1: false,
       edgeRgb: EDGE_DARK,
     });
     const turns = clamp(fluteLen / Math.max(fluteR * 12, 18), 0.14, 0.48);
-    B.pushHelicalFlutes(px, py, pz, F, insH * 0.75, fluteLen, fluteR, fluteR, 2, turns, EDGE_DARK);
+    B.pushHelicalFlutes(px, py, pz, F, insH * 0.75, fluteLen, bodyR, bodyR, 2, turns, EDGE_DARK);
 
-    // Insert 1: Central / inner gold carbide indexable insert (spans centerline r=0 out to 0.58R on -U side, flush at h=0)
+    // Insert 1: Central / inner gold carbide indexable insert (spans centerline r=0 out to 0.58R on -insU side, flush at h=0)
     B.pushExtrudedPrism(
       [px, py, pz],
       [F.ax, F.ay, F.az],
-      [-F.ux, -F.uy, -F.uz],
-      [-F.vx, -F.vy, -F.vz],
+      [-insUx, -insUy, -insUz],
+      [-insVx, -insVy, -insVz],
       [
         [0, -fluteR * 0.12],
         [insH * 0.92, -fluteR * 0.12],
@@ -2672,17 +2715,17 @@ export function buildMillingToolWebGLMesh(tipPos, axis, tInfo, activeSeg, opts =
       EDGE_GOLD
     );
 
-    // Insert 2: Outer / peripheral gold carbide indexable insert (180° opposed on +U side, 0.42R..1.035R proud OD, flush at h=0)
+    // Insert 2: Outer / peripheral gold carbide indexable insert (180° opposed on +insU side, 0.42R..1.00R exact OD, flush at h=0)
     B.pushExtrudedPrism(
       [px, py, pz],
       [F.ax, F.ay, F.az],
-      [F.ux, F.uy, F.uz],
-      [F.vx, F.vy, F.vz],
+      [insUx, insUy, insUz],
+      [insVx, insVy, insVz],
       [
         [0, fluteR * 0.42],
         [insH, fluteR * 0.42],
-        [insH, fluteR * 1.035],
-        [0, fluteR * 1.035],
+        [insH, fluteR],
+        [0, fluteR],
       ],
       insHalfT,
       COL_GOLD,
@@ -2693,7 +2736,7 @@ export function buildMillingToolWebGLMesh(tipPos, axis, tInfo, activeSeg, opts =
     const flangeR = Math.max(fluteR * 1.28, shankR * 1.18);
     const flangeH = clamp(fluteR * 0.72, 4.5, 11.0);
     const chamfH = Math.min(2.0, flangeH * 0.28);
-    B.pushFrustum(px, py, pz, F, fluteLen, fluteLen + chamfH, fluteR, flangeR, COL_STEEL, {
+    B.pushFrustum(px, py, pz, F, fluteLen, fluteLen + chamfH, bodyR, flangeR, COL_STEEL, {
       segs: 26,
       cap0: false,
       cap1: false,
@@ -2925,6 +2968,7 @@ export function buildLatheToolWebGLMesh(tipPos3D, tInfo, activeSeg, opts = {}) {
       isDark,
       showSpindleNose: false,
       isIntegrex: false,
+      radialDir: R,
     });
   }
 

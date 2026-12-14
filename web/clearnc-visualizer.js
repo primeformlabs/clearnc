@@ -12128,7 +12128,14 @@ export class ClearNCVisualizer {
         const isUDrill = tType === 'u_drill' || tType === 'indexable_drill';
         const isEccentricBore = isUDrill && (opKind === 'bore_rough' || opKind === 'bore_finish');
         const isCenterlineDrill = isCenterlineLatheTool(tType) || tType === 'drill';
-        return [toolPos[2], 0, isCenterlineDrill && !isEccentricBore && rawR < 0.5 ? 0 : rawR];
+        let axisR = rawR;
+        if (isEccentricBore) {
+          const toolR = Math.max(0, (activeLatheToolInfo?.dia_mm || 20) * 0.5);
+          axisR = rawR >= toolR ? (rawR - toolR) : rawR;
+        } else if (isCenterlineDrill && rawR < 0.5) {
+          axisR = 0;
+        }
+        return [toolPos[2], 0, axisR];
       })()
       : null;
     let latheGlTool = null;

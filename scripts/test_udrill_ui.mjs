@@ -327,7 +327,7 @@ test('3D Mill U-drill WebGL mesh has flat 180° nose at Z=0, dual gold carbide i
     const nearSide = Math.min(Math.abs(goldMinAx), Math.abs(goldMaxAx));
     assert.ok(
       goldMinAx < -4.0 && goldMaxAx > 4.0 && farSide > 9.8 && nearSide > 5.0,
-      `${toolType}: expected dual opposed inserts spanning both sides (inner ~5.8mm + outer ~10.35mm), got [${goldMinAx.toFixed(2)}..${goldMaxAx.toFixed(2)}]`
+      `${toolType}: expected dual opposed inserts spanning both sides (inner ~5.8mm + outer ~10.0mm), got [${goldMinAx.toFixed(2)}..${goldMaxAx.toFixed(2)}]`
     );
 
     // Distinct wider steel flange collar above fluted body (max radial extent > 1.25 * R)
@@ -391,15 +391,45 @@ test('2D Lathe U-drill draw path renders flat nose, dual gold carbide inserts, f
   const pointedApex = ctxDrill.calls.some((c) => c.op === 'moveTo' && Math.abs(c.x - 370) < 1e-6 && Math.abs(c.y - 300) < 1e-6);
   assert.equal(pointedApex, false, '2D U-drill must have a flat 180° nose, NOT a pointed twist-drill apex at (tx, cy)');
 
-  // B) Eccentric bore_rough move at r=0.75 (or r=10.75) -> stays offset off centerline (cy = toY(r) !== originY!)
+  // B) Eccentric bore_rough / bore_finish for Ø20mm U-drill (toolR=10) boring Ø21.5mm (toolPos[0]=10.75)
+  //    -> true axis centerline sits at axisR = 10.75 - 10.0 = 0.75mm, outer peripheral insert touches exact toY(10.75)!
+  const drillAvgY = (screwArcs[0].y + screwArcs[1].y) * 0.5;
+  for (const opKind of ['bore_rough', 'bore_finish']) {
+    const ctxBoreWall = makeMockCanvas2D();
+    drawLatheTool2D(ctxBoreWall, toX, toY, originY, scale, [10.75, 0, -10], tInfo, { op_kind: opKind, kind: 'cut' }, true);
+    const boreWallArcs = ctxBoreWall.calls.filter((c) => c.op === 'arc');
+    const boreWallAvgY = (boreWallArcs[0].y + boreWallArcs[1].y) * 0.5;
+    assert.ok(
+      Math.abs((drillAvgY - boreWallAvgY) - 0.75 * scale) < 1e-4,
+      `${opKind} Ø20 U-drill boring Ø21.5 (r=10.75) must center at axisR=0.75mm (+${(0.75 * scale).toFixed(2)}px), got ${(drillAvgY - boreWallAvgY).toFixed(2)}px`
+    );
+    // Outer peripheral insert top edge (first gold gradient y0) must align with bore wall toY(10.75) = 267.75px!
+    const boreGoldGrads = ctxBoreWall.gradients.filter((g) => g.stops.some((s) => s.color === '#f59e0b'));
+    const outerInsertTopY = Math.min(...boreGoldGrads.map((g) => g.y0));
+    assert.ok(
+      Math.abs(outerInsertTopY - toY(10.75)) < 1e-4,
+      `${opKind} outer peripheral insert top edge must touch exact bore wall toY(10.75)=${toY(10.75)}, got ${outerInsertTopY}`
+    );
+
+    // Lead-in / retract at nominal U-drill radius r = 10.0mm -> centers cleanly at axisR = 0.0mm (originY)
+    const ctxLeadIn = makeMockCanvas2D();
+    drawLatheTool2D(ctxLeadIn, toX, toY, originY, scale, [10.0, 0, 2], tInfo, { op_kind: opKind, kind: 'rapid' }, true);
+    const leadArcs = ctxLeadIn.calls.filter((c) => c.op === 'arc');
+    const leadAvgY = (leadArcs[0].y + leadArcs[1].y) * 0.5;
+    assert.ok(
+      Math.abs(drillAvgY - leadAvgY) < 1e-4,
+      `${opKind} lead-in/retract at r=10.0mm must center at axisR=0.0mm, got delta ${(drillAvgY - leadAvgY).toFixed(3)}px`
+    );
+  }
+
+  // C) Direct centerline offset r = 0.75 (< toolR) -> preserved at axisR = 0.75mm
   const ctxBore = makeMockCanvas2D();
   drawLatheTool2D(ctxBore, toX, toY, originY, scale, [0.75, 0, -10], tInfo, { op_kind: 'bore_rough', kind: 'cut' }, true);
   const boreArcs = ctxBore.calls.filter((c) => c.op === 'arc');
-  const drillAvgY = (screwArcs[0].y + screwArcs[1].y) * 0.5;
   const boreAvgY = (boreArcs[0].y + boreArcs[1].y) * 0.5;
   assert.ok(
     Math.abs((drillAvgY - boreAvgY) - 0.75 * scale) < 1e-4,
-    `Eccentric bore_rough must shift 2D U-drill radially by +r*scale (${(0.75 * scale).toFixed(2)}px), got ${(drillAvgY - boreAvgY).toFixed(2)}px`
+    `Eccentric bore_rough direct offset r=0.75 must shift 2D U-drill radially by +r*scale (${(0.75 * scale).toFixed(2)}px), got ${(drillAvgY - boreAvgY).toFixed(2)}px`
   );
 });
 
@@ -507,16 +537,50 @@ test('ClearNCVisualizer._renderLathe3D snaps u_drill r < 0.5 on drill moves, pre
     assert.ok(toolMeshCalls[0].mesh.triCount > 0);
   }
 
-  // 2. Eccentric bore_rough / bore_finish with r >= 0.5 (and even small offset r = 0.35) -> does NOT snap to 0!
+  // 2. Eccentric bore_rough / bore_finish:
+  //    - Ø20mm U-drill (toolR=10) boring Ø21.5mm (toolPos[0]=10.75) -> axis centerline at 0.750mm,
+  //      outer peripheral gold insert sits at exact +Z = 0.75 + 10.0 = 10.75mm touching the bore wall!
+  //    - Lead-in / retract at r = 10.0mm -> centers at 0.000mm
+  //    - Direct centerline offsets < toolR (0.35, 0.75) -> preserved without snapping to 0!
   for (const toolType of ['u_drill', 'indexable_drill']) {
     for (const opKind of ['bore_rough', 'bore_finish']) {
-      for (const rOff of [0.35, 0.75, 10.75]) {
+      // Cutting-edge radius r = 10.75mm (Ø21.5mm bore with Ø20mm U-drill) -> axisR = 0.750mm
+      toolMeshCalls.length = 0;
+      viz._renderLathe3D(mockCtx, 900, 600, makeSetup({ toolType, opKind, segX: 10.75 }), true);
+      assert.equal(toolMeshCalls.length, 1);
+      assert.ok(
+        toolMeshCalls[0].key.endsWith(',0.750'),
+        `${toolType} ${opKind} Ø20 U-drill at r=10.75 must center at 0.750, got ${toolMeshCalls[0].key}`
+      );
+      const st = analyzeGlMesh(toolMeshCalls[0].mesh);
+      const maxGoldZ = st.goldVerts.reduce((m, v) => Math.max(m, v[2]), -Infinity);
+      const minGoldZ = st.goldVerts.reduce((m, v) => Math.min(m, v[2]), Infinity);
+      assert.ok(
+        Math.abs(maxGoldZ - 10.75) < 1e-4,
+        `${toolType} ${opKind} outer peripheral insert must sit at exact Z=10.75mm (axisR 0.75 + toolR 10.0), got maxGoldZ=${maxGoldZ}`
+      );
+      assert.ok(
+        minGoldZ > -10.75 && minGoldZ < 0,
+        `${toolType} ${opKind} inner insert must stay inside opposite bore wall (-10.75mm), got minGoldZ=${minGoldZ}`
+      );
+
+      // Lead-in / retract at nominal U-drill radius r = 10.0mm -> axisR = 0.000mm
+      toolMeshCalls.length = 0;
+      viz._renderLathe3D(mockCtx, 900, 600, makeSetup({ toolType, opKind, segX: 10.0 }), true);
+      assert.equal(toolMeshCalls.length, 1);
+      assert.ok(
+        toolMeshCalls[0].key.endsWith(',0.000'),
+        `${toolType} ${opKind} lead-in at r=10.0 must center at 0.000, got ${toolMeshCalls[0].key}`
+      );
+
+      // Direct centerline offsets < toolR (0.35, 0.75) -> preserved as-is, never snapped to 0
+      for (const rOff of [0.35, 0.75]) {
         toolMeshCalls.length = 0;
         viz._renderLathe3D(mockCtx, 900, 600, makeSetup({ toolType, opKind, segX: rOff }), true);
         assert.equal(toolMeshCalls.length, 1);
         assert.ok(
           toolMeshCalls[0].key.endsWith(`,${rOff.toFixed(3)}`),
-          `${toolType} ${opKind} at r=${rOff} must NOT snap to 0, got ${toolMeshCalls[0].key}`
+          `${toolType} ${opKind} at direct offset r=${rOff} must stay ${rOff.toFixed(3)}, got ${toolMeshCalls[0].key}`
         );
       }
     }
