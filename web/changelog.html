@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.25.4" />
+  <link rel="stylesheet" href="./landing.css?v=0.25.5" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.25.4</span>
+        <span class="brand-tag">v0.25.5</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.25.4
+            Release Notes &middot; ClearNC v0.25.5
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -83,7 +83,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 65 of 65 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 66 of 66 releases</span>
         </div>
       </div>
     </section>
@@ -125,8 +125,38 @@
           </article>
           -->
 
-          <!-- ===== v0.25.4 (LATEST): Exact 3D Lathe Horizontal Orientation, Cutaway, Chuck Jaws & 2D/3D Stock Parity ===== -->
-          <article id="v0.25.4" class="release-entry latest" data-categories="sim gcode">
+          <!-- ===== v0.25.5 (LATEST): Full First-Class U-Drill Support & Conical Chamfer Plunge Fix ===== -->
+          <article id="v0.25.5" class="release-entry latest" data-categories="gcode sim language">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.25.5" target="_blank" rel="noopener noreferrer">v0.25.5</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 14, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-gcode">U-Drill &amp; Safety</span>
+                <span class="release-tag tag-sim">Exact 3D &amp; Visuals</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Indexable Drilling &amp; Chamfer Fidelity</span>
+                  <h2>Full First-Class U-Drill Support &amp; Conical Chamfer Vertical-Plunge Fix</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge added">Added</span><span><strong>Dedicated U-Drill Auto-Defaults &amp; Process Health:</strong> First-class indexable-carbide <code>u_drill</code> / <code>indexable_drill</code> support across milling, turning, and mill-turn with material-specific surface speed and feed windows, continuous feed without auto-pecking, through-spindle coolant preference, and alloy-steel body deflection modeling.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Shop-Floor U-Drill Safety Checks &amp; Eccentric Lathe Boring:</strong> Added 4 shop-floor validator checks (no pre-spotting/pilot before a U-drill, no full-retract peck, through-coolant verification, and 5&times;D depth limit) plus eccentric lathe/mill-turn <code>bore_rough</code>/<code>bore_finish</code> boring with safe radial oversize bounds and minimum-diameter protection.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>180&deg; Flat-Bottom Geometry, Autocomplete, Tool Crib &amp; Dual-Insert 2D/3D Visuals:</strong> Exact 3D milling and 2D/3D lathe simulations now carve true 180&deg; flat-bottom U-drill holes and eccentric bores, paired with editor autocomplete, Tool Crib presets (&Oslash;16/&Oslash;20/&Oslash;25/&Oslash;32), and realistic flat-nose dual-insert U-drill visuals in 3D Mill, 2D Lathe, and 3D Lathe.</span></li>
+                <li><span class="change-badge improved">Improved</span><span><strong>Conical Chamfer / Countersink Vertical-Plunge Fix:</strong> Initial vertical Z-down plunges of chamfer and countersink tools now carve using the true conical radius at each Z height instead of falling back to full shank diameter, eliminating wide counterbore ledges on narrow chamfered slots across Setup 1 and Setups 2&ndash;4.</span></li>
+                <li><span class="change-badge verified">Verified</span><span>Full verification across the Rust test suite, all JS Studio/UI/WASM test suites, <code>v0.25.5</code> WASM Studio verification (55/55 machines, 19/19 examples, 32/32 JS syntax, 17/17 Team Client, 9/9 Mobile/PWA), and 30/30 Team backend tests.</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html">Open ClearNC Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.25.4: Exact 3D Lathe Horizontal Orientation, Cutaway, Chuck Jaws & 2D/3D Stock Parity ===== -->
+          <article id="v0.25.4" class="release-entry" data-categories="sim gcode">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.25.4" target="_blank" rel="noopener noreferrer">v0.25.4</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 14, 2026</span>
@@ -138,7 +168,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; Exact 3D Turning</span>
+                  <span class="release-kicker">Exact 3D Turning</span>
                   <h2>Exact 3D Lathe Horizontal Orientation, Camera-Facing Cutaway, Chuck Jaws &amp; 2D/3D Stock Parity</h2>
                 </div>
               </div>
@@ -2663,7 +2693,7 @@
           <span class="brand">
             <span>ClearNC</span>
           </span>
-          <span>v0.25.4 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
+          <span>v0.25.5 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
         </div>
 
         <div class="footer-links">
@@ -2678,6 +2708,6 @@
     </div>
   </footer>
 
-  <script src="./landing.js?v=0.25.4"></script>
+  <script src="./landing.js?v=0.25.5"></script>
 </body>
 </html>
