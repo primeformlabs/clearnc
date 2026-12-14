@@ -2213,6 +2213,25 @@ export const STUDIO_CSS = /* css */ `
   border-color: #0891b2;
   color: #ffffff;
 }
+.viz-tp-scope-seg {
+  border-color: color-mix(in srgb, #22c55e 38%, var(--border-strong));
+  background: color-mix(in srgb, var(--bg-surface) 80%, transparent);
+}
+.viz-tp-scope-seg .viz-btn {
+  font-weight: 600;
+  font-size: 10px;
+  padding: 0 5px;
+}
+.viz-tp-scope-seg .viz-btn.active {
+  background: #22c55e;
+  border-color: #22c55e;
+  color: #052e16;
+}
+.studio-root[data-theme="light"] .viz-tp-scope-seg .viz-btn.active {
+  background: #16a34a;
+  border-color: #16a34a;
+  color: #ffffff;
+}
 .viz-btn, .viz-select {
   height: 25px;
   font-size: 11px;

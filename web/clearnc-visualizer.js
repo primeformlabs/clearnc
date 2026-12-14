@@ -326,6 +326,376 @@ export function decodeHeightGrid(b64, scale, fallbackArr) {
   return null;
 }
 
+/* ===== OPERATION-SCOPED TOOLPATH FILTERING (v0.25.2 — OP | STEP | SETUP) ===== */
+
+const _NON_CUTTING_SEG_KINDS = new Set(['pause', 'tailstock_engage', 'tailstock_retract']);
+const _NON_CUTTING_OP_KINDS = new Set([
+  'setup_end',
+  'pause',
+  'optional_stop',
+  'check_tool',
+  'clamp_swap',
+  'dwell',
+  'tool_change',
+  'bar_stop',
+  'tailstock_engage',
+  'tailstock_retract',
+]);
+
+function _isNonCuttingMetaSegment(seg) {
+  if (!seg) return true;
+  const kind = String(seg.kind || '').toLowerCase();
+  if (_NON_CUTTING_SEG_KINDS.has(kind)) return true;
+  const opKind = String(seg.op_kind || '').toLowerCase();
+  if (opKind && _NON_CUTTING_OP_KINDS.has(opKind)) return true;
+  return false;
+}
+
+function _isCuttingMotionSegment(seg) {
+  if (!seg || _isNonCuttingMetaSegment(seg)) return false;
+  const kind = String(seg.kind || '').toLowerCase();
+  return kind !== 'rapid';
+}
+
+function _resolvePlayPosSegmentIndex(playPos, total) {
+  if (total <= 0) return -1;
+  const p = Number(playPos);
+  if (!Number.isFinite(p) || p >= total) return total - 1;
+  if (p <= 0) return 0;
+  const fl = Math.floor(p);
+  // Exact positive integer playPos (e.g. scrubber tick, stepBy, jumpToStep = lastSegIdx + 1)
+  // represents completion of segments [0..fl-1]; segment `fl` has not started yet.
+  if (p - fl < 1e-6) {
+    return clamp(fl - 1, 0, total - 1);
+  }
+  return clamp(fl, 0, total - 1);
+}
+
+/**
+ * Assign a deterministic `opGroupId` to every segment in a setup so individual
+ * operations inside the same step (e.g. `slot_l pocket`, `slot_l profile_inside`,
+ * `slot_r pocket`, `slot_r profile_inside`) are cleanly distinguished via
+ * `(step_index, source_line, op_kind)`, with contiguous `(step_index, op_kind, tool_idx)`
+ * fallback when `source_line` is absent/0 (e.g. G-code replay).
+ */
+export function computeSegmentOpGroups(segments) {
+  const segs = Array.isArray(segments) ? segments : [];
+  const total = segs.length;
+  const segmentGroupIds = new Int32Array(total);
+  const groups = [];
+  const bySourceLine = new Map();
+  const byStepIndex = new Map();
+  const keyToGroupId = new Map();
+
+  let prevFallbackSig = null;
+  let prevFallbackGroupId = -1;
+
+  for (let i = 0; i < total; i++) {
+    const seg = segs[i];
+    const stepIndex = Number.isFinite(Number(seg?.step_index)) ? Number(seg.step_index) : 0;
+    const rawLine = Number(seg?.source_line);
+    const sourceLine = Number.isFinite(rawLine) && rawLine > 0 ? Math.trunc(rawLine) : 0;
+    const opKind = String(seg?.op_kind || '');
+    const toolId =
+      seg?.tool_idx !== undefined && seg?.tool_idx !== null
+        ? String(seg.tool_idx)
+        : String(seg?.tool_name || '');
+    const isMeta = _isNonCuttingMetaSegment(seg);
+    const isCutting = _isCuttingMotionSegment(seg);
+
+    let groupId;
+    if (sourceLine > 0) {
+      prevFallbackSig = null;
+      prevFallbackGroupId = -1;
+      const key = `s:${stepIndex}|l:${sourceLine}|op:${opKind}`;
+      const existing = keyToGroupId.get(key);
+      if (existing !== undefined) {
+        groupId = existing;
+      } else {
+        groupId = groups.length;
+        keyToGroupId.set(key, groupId);
+        groups.push({
+          opGroupId: groupId,
+          key,
+          stepIndex,
+          sourceLine,
+          opKind,
+          toolId,
+          startIdx: i,
+          endIdx: i + 1,
+          count: 0,
+          hasCutting: false,
+          isMeta,
+        });
+        let list = bySourceLine.get(sourceLine);
+        if (!list) {
+          list = [];
+          bySourceLine.set(sourceLine, list);
+        }
+        list.push(groupId);
+      }
+    } else {
+      const fallbackSig = `s:${stepIndex}|op:${opKind}|t:${toolId}`;
+      if (prevFallbackSig === fallbackSig && prevFallbackGroupId >= 0) {
+        groupId = prevFallbackGroupId;
+      } else {
+        groupId = groups.length;
+        prevFallbackSig = fallbackSig;
+        prevFallbackGroupId = groupId;
+        groups.push({
+          opGroupId: groupId,
+          key: `g:${groupId}|${fallbackSig}`,
+          stepIndex,
+          sourceLine: 0,
+          opKind,
+          toolId,
+          startIdx: i,
+          endIdx: i + 1,
+          count: 0,
+          hasCutting: false,
+          isMeta,
+        });
+      }
+    }
+
+    segmentGroupIds[i] = groupId;
+    const grp = groups[groupId];
+    if (i < grp.startIdx) grp.startIdx = i;
+    if (i + 1 > grp.endIdx) grp.endIdx = i + 1;
+    grp.count += 1;
+    if (isCutting) grp.hasCutting = true;
+    if (!isMeta) grp.isMeta = false;
+
+    let stInfo = byStepIndex.get(stepIndex);
+    if (!stInfo) {
+      stInfo = {
+        stepIndex,
+        startIdx: i,
+        endIdx: i + 1,
+        cuttingStartIdx: isMeta ? -1 : i,
+        cuttingEndIdx: isMeta ? -1 : i + 1,
+        hasCutting: isCutting,
+        hasNonMeta: !isMeta,
+        groupIds: [],
+      };
+      byStepIndex.set(stepIndex, stInfo);
+    } else {
+      if (i < stInfo.startIdx) stInfo.startIdx = i;
+      if (i + 1 > stInfo.endIdx) stInfo.endIdx = i + 1;
+      if (!isMeta) {
+        if (stInfo.cuttingStartIdx === -1 || i < stInfo.cuttingStartIdx) stInfo.cuttingStartIdx = i;
+        if (i + 1 > stInfo.cuttingEndIdx) stInfo.cuttingEndIdx = i + 1;
+        stInfo.hasNonMeta = true;
+      }
+      if (isCutting) stInfo.hasCutting = true;
+    }
+    if (stInfo.groupIds.length === 0 || stInfo.groupIds[stInfo.groupIds.length - 1] !== groupId) {
+      if (!stInfo.groupIds.includes(groupId)) {
+        stInfo.groupIds.push(groupId);
+      }
+    }
+  }
+
+  return {
+    segmentGroupIds,
+    groups,
+    bySourceLine,
+    byStepIndex,
+  };
+}
+
+/**
+ * Resolve visible segment range & scope metadata for `scope` in `'op' | 'step' | 'setup'`.
+ *
+ * - `'setup'` -> all segments `[0, segments.length)`
+ * - `'step'`  -> all segments matching active step (`focusedStepIndex` if explicitly focused,
+ *                else active segment at `playPos`, falling back to nearest preceding cutting
+ *                segment when at `SETUP_END` or on a `PAUSE`/`CHECK_TOOL`)
+ * - `'op'`    -> ONLY segments belonging to the single active operation (`focusedLine` if an
+ *                op line is focused, else operation at `playPos`, falling back to nearest
+ *                preceding cutting operation at `SETUP_END` or `PAUSE`/`CHECK_TOOL`)
+ */
+export function resolveVisibleToolpathRange(
+  segments,
+  opGroups,
+  { scope = 'op', playPos = null, focusedLine = null, focusedStepIndex = null } = {}
+) {
+  const segs = Array.isArray(segments) ? segments : [];
+  const total = segs.length;
+  const normScope = scope === 'step' || scope === 'setup' ? scope : 'op';
+
+  if (total === 0) {
+    return {
+      scope: normScope,
+      startIdx: 0,
+      endIdx: 0,
+      opGroupId: null,
+      stepIndex: null,
+      sourceLine: null,
+      opKind: null,
+      focused: false,
+      cacheKey: `${normScope}:empty`,
+    };
+  }
+
+  if (normScope === 'setup') {
+    return {
+      scope: 'setup',
+      startIdx: 0,
+      endIdx: total,
+      opGroupId: null,
+      stepIndex: null,
+      sourceLine: null,
+      opKind: null,
+      focused: false,
+      cacheKey: `setup:0:${total}`,
+    };
+  }
+
+  const og =
+    opGroups && opGroups.segmentGroupIds && opGroups.segmentGroupIds.length === total
+      ? opGroups
+      : computeSegmentOpGroups(segs);
+
+  const effectivePlayPos = playPos === null || playPos === undefined ? total : playPos;
+  const fLine = Number(focusedLine);
+  const hasFocusedLine = Number.isFinite(fLine) && fLine > 0;
+  const hasFocusedStep =
+    focusedStepIndex !== null &&
+    focusedStepIndex !== undefined &&
+    Number.isFinite(Number(focusedStepIndex));
+  const fStep = hasFocusedStep ? Number(focusedStepIndex) : null;
+
+  const findNearestCuttingGroupId = (startSegIdx) => {
+    const curGid = og.segmentGroupIds[startSegIdx];
+    const curGrp = og.groups[curGid];
+    if (curGrp && curGrp.hasCutting && !curGrp.isMeta) return curGid;
+
+    // Walk backward first (handles SETUP_END, PAUSE, CHECK_TOOL cleanly!)
+    for (let k = startSegIdx - 1; k >= 0; k--) {
+      const gid = og.segmentGroupIds[k];
+      const g = og.groups[gid];
+      if (g && g.hasCutting && !g.isMeta) return gid;
+    }
+
+    // Forward fallback if paused on a leading checkpoint before the first cut
+    for (let k = startSegIdx + 1; k < total; k++) {
+      const gid = og.segmentGroupIds[k];
+      const g = og.groups[gid];
+      if (g && g.hasCutting && !g.isMeta) return gid;
+    }
+
+    // Degenerate rapid-only fallback: nearest non-meta group
+    if (curGrp && !curGrp.isMeta) return curGid;
+    for (let k = startSegIdx - 1; k >= 0; k--) {
+      const gid = og.segmentGroupIds[k];
+      if (og.groups[gid] && !og.groups[gid].isMeta) return gid;
+    }
+    for (let k = startSegIdx + 1; k < total; k++) {
+      const gid = og.segmentGroupIds[k];
+      if (og.groups[gid] && !og.groups[gid].isMeta) return gid;
+    }
+    return curGid;
+  };
+
+  if (normScope === 'step') {
+    let targetStep = null;
+    let isFocused = false;
+
+    if (hasFocusedStep) {
+      const stInfo = og.byStepIndex.get(fStep);
+      if (stInfo && (stInfo.hasCutting || stInfo.hasNonMeta)) {
+        targetStep = fStep;
+        isFocused = true;
+      }
+    }
+    if (targetStep === null && hasFocusedLine) {
+      const gids = og.bySourceLine.get(Math.trunc(fLine));
+      if (gids && gids.length > 0) {
+        const picked =
+          gids.map((id) => og.groups[id]).find((g) => g && g.hasCutting && !g.isMeta) ||
+          og.groups[gids[0]];
+        if (picked) {
+          targetStep = picked.stepIndex;
+          isFocused = true;
+        }
+      }
+    }
+    if (targetStep === null) {
+      const activeIdx = _resolvePlayPosSegmentIndex(effectivePlayPos, total);
+      const gid = findNearestCuttingGroupId(activeIdx);
+      const grp = og.groups[gid];
+      targetStep = grp ? grp.stepIndex : 0;
+    }
+
+    const stInfo = og.byStepIndex.get(targetStep);
+    if (!stInfo) {
+      return {
+        scope: 'step',
+        startIdx: 0,
+        endIdx: total,
+        opGroupId: null,
+        stepIndex: targetStep,
+        sourceLine: null,
+        opKind: null,
+        focused: isFocused,
+        cacheKey: `step:${targetStep}:0:${total}`,
+      };
+    }
+    const startIdx =
+      stInfo.hasNonMeta && stInfo.cuttingStartIdx >= 0 ? stInfo.cuttingStartIdx : stInfo.startIdx;
+    const endIdx =
+      stInfo.hasNonMeta && stInfo.cuttingEndIdx >= 0 ? stInfo.cuttingEndIdx : stInfo.endIdx;
+    return {
+      scope: 'step',
+      startIdx,
+      endIdx,
+      opGroupId: null,
+      stepIndex: targetStep,
+      sourceLine: null,
+      opKind: null,
+      focused: isFocused,
+      cacheKey: `step:${targetStep}:${startIdx}:${endIdx}:${isFocused ? 1 : 0}`,
+    };
+  }
+
+  // normScope === 'op'
+  let targetGrp = null;
+  let isFocused = false;
+
+  if (hasFocusedLine) {
+    const gids = og.bySourceLine.get(Math.trunc(fLine));
+    if (gids && gids.length > 0) {
+      const cands = gids.map((id) => og.groups[id]).filter(Boolean);
+      targetGrp =
+        (hasFocusedStep ? cands.find((g) => g.stepIndex === fStep && g.hasCutting && !g.isMeta) : null) ||
+        cands.find((g) => g.hasCutting && !g.isMeta) ||
+        (hasFocusedStep ? cands.find((g) => g.stepIndex === fStep && !g.isMeta) : null) ||
+        cands.find((g) => !g.isMeta) ||
+        null;
+      if (targetGrp) isFocused = true;
+    }
+  }
+
+  if (!targetGrp) {
+    const activeIdx = _resolvePlayPosSegmentIndex(effectivePlayPos, total);
+    const gid = findNearestCuttingGroupId(activeIdx);
+    targetGrp = og.groups[gid] || og.groups[0];
+  }
+
+  return {
+    scope: 'op',
+    startIdx: targetGrp.startIdx,
+    endIdx: targetGrp.endIdx,
+    opGroupId: targetGrp.opGroupId,
+    stepIndex: targetGrp.stepIndex,
+    sourceLine: targetGrp.sourceLine > 0 ? targetGrp.sourceLine : null,
+    opKind: targetGrp.opKind || null,
+    focused: isFocused,
+    cacheKey: `op:${targetGrp.opGroupId}:${targetGrp.startIdx}:${targetGrp.endIdx}:${isFocused ? 1 : 0}`,
+  };
+}
+
 /* ===== WEBGL1 SHADERS (EXACT MATCH WITH 2D OVERLAY PROJECTION) ===== */
 
 const VERT_SRC = `
@@ -3203,8 +3573,18 @@ export class ClearNCVisualizer {
     this._lastNotifiedStepKey = null;
 
     // Display toggles
-    this.showToolpaths = true;
-    this.showRapids = true;
+    this.showToolpaths = false;
+    this.showRapids = false;
+    this.toolpathScope = 'op'; // 'op' | 'step' | 'setup'
+    this.focusedOpLine = null;
+    this.focusedStepIndex = null;
+    this._opGroupsCache = new WeakMap();
+    this._cachedToolpathRange = null;
+    this._cachedToolpathRangeSegs = null;
+    this._cachedToolpathRangeScope = '';
+    this._cachedToolpathRangeActiveKey = null;
+    this._cachedToolpathRangeFocusLine = 0;
+    this._cachedToolpathRangeFocusStep = null;
     this.showFixtures = true;
     this.showStockGhost = true;
     this.showDatums = true;
@@ -3396,8 +3776,13 @@ export class ClearNCVisualizer {
               <button type="button" class="viz-btn active" data-lview="2d">2D Section</button>
               <button type="button" class="viz-btn" data-lview="3d">3D Cutaway</button>
             </div>
-            <button type="button" class="viz-btn active" data-toggle="toolpaths" title="Show or hide toolpath lines to inspect the pure machined solid">Toolpaths</button>
-            <button type="button" class="viz-btn active" data-toggle="rapids" title="Toggle amber rapid moves">Rapids</button>
+            <button type="button" class="viz-btn" data-toggle="toolpaths" aria-pressed="false" title="Show or hide toolpath lines to inspect the pure machined solid">Toolpaths</button>
+            <button type="button" class="viz-btn" data-toggle="rapids" aria-pressed="false" title="Toggle amber rapid moves">Rapids</button>
+            <div class="viz-seg viz-tp-scope-seg" data-el="tp-scope" role="group" aria-label="Toolpath Scope" style="display:none;">
+              <button type="button" class="viz-btn active" data-action="tp-scope" data-scope="op" aria-pressed="true" title="Show toolpaths for the single active or focused operation">Op</button>
+              <button type="button" class="viz-btn" data-action="tp-scope" data-scope="step" aria-pressed="false" title="Show all toolpaths in the active step">Step</button>
+              <button type="button" class="viz-btn" data-action="tp-scope" data-scope="setup" aria-pressed="false" title="Show all toolpaths across the entire setup">Setup</button>
+            </div>
             <button type="button" class="viz-btn active" data-toggle="fixtures" title="Show or hide workholding fixtures, clamps, vise jaws, chuck &amp; tailstock">Fixtures</button>
             <button type="button" class="viz-btn active" data-toggle="stock" title="Toggle raw stock wireframe">Stock</button>
             <button type="button" class="viz-btn active" data-toggle="datums" data-el="datums-toggle-btn" title="Toggle 3D/2D work-offset &amp; setup referencing overlays">Datums</button>
@@ -3612,8 +3997,8 @@ export class ClearNCVisualizer {
             <div class="viz-m-sec">
               <div class="viz-m-sec-label">Visibility Layers (Live 3D)</div>
               <div class="viz-m-toggle-grid" data-el="m-a-layers">
-                <button type="button" class="viz-m-layer-pill on" data-m-a-toggle="toolpaths"><span>Toolpaths</span><span class="viz-m-dot-ind" aria-hidden="true"></span></button>
-                <button type="button" class="viz-m-layer-pill on" data-m-a-toggle="rapids"><span>Rapids</span><span class="viz-m-dot-ind" aria-hidden="true"></span></button>
+                <button type="button" class="viz-m-layer-pill" data-m-a-toggle="toolpaths" aria-pressed="false"><span>Toolpaths</span><span class="viz-m-dot-ind" aria-hidden="true"></span></button>
+                <button type="button" class="viz-m-layer-pill" data-m-a-toggle="rapids" aria-pressed="false"><span>Rapids</span><span class="viz-m-dot-ind" aria-hidden="true"></span></button>
                 <button type="button" class="viz-m-layer-pill on" data-m-a-toggle="fixtures"><span>Fixtures</span><span class="viz-m-dot-ind" aria-hidden="true"></span></button>
                 <button type="button" class="viz-m-layer-pill on" data-m-a-toggle="stock"><span>Raw Stock</span><span class="viz-m-dot-ind" aria-hidden="true"></span></button>
                 <button type="button" class="viz-m-layer-pill" data-m-a-toggle="datums"><span>Datum Labels</span><span class="viz-m-dot-ind" aria-hidden="true"></span></button>
@@ -3623,6 +4008,11 @@ export class ClearNCVisualizer {
                 <button type="button" class="viz-m-layer-pill" data-m-a-toggle="targetcad" style="display:none;"><span>STEP Overlay</span><span class="viz-m-dot-ind" aria-hidden="true"></span></button>
                 <button type="button" class="viz-m-layer-pill" data-m-a-toggle="stepdiff" style="display:none;"><span>STEP Diff</span><span class="viz-m-dot-ind" aria-hidden="true"></span></button>
                 <button type="button" class="viz-m-layer-pill on" data-m-a-toggle="diagnostics" style="display:none;"><span>Issues</span><span class="viz-m-dot-ind" aria-hidden="true"></span></button>
+              </div>
+              <div class="viz-m-seg-row cols-3" data-el="m-a-tp-scope" role="group" aria-label="Toolpath Scope" style="display:none;margin-top:7px;">
+                <button type="button" class="viz-m-seg-btn compact active" data-action="tp-scope" data-scope="op" aria-pressed="true">Op</button>
+                <button type="button" class="viz-m-seg-btn compact" data-action="tp-scope" data-scope="step" aria-pressed="false">Step</button>
+                <button type="button" class="viz-m-seg-btn compact" data-action="tp-scope" data-scope="setup" aria-pressed="false">Setup</button>
               </div>
             </div>
 
@@ -3718,6 +4108,7 @@ export class ClearNCVisualizer {
     this.mAMill5ViewEl = q('[data-el="m-a-mill5-view"]');
     this.mALatheViewEl = q('[data-el="m-a-lathe-view"]');
     this.mALayersEl = q('[data-el="m-a-layers"]');
+    this.mATpScopeEl = q('[data-el="m-a-tp-scope"]');
     this.mALegendEl = q('[data-el="m-a-legend"]');
     this.mAProfilesEl = q('[data-el="m-a-profiles"]');
     this.mCStepTitleEl = q('[data-el="m-c-step-title"]');
@@ -3742,6 +4133,9 @@ export class ClearNCVisualizer {
     this.orientPartBtnEl = q('[data-el="orient-part-btn"]');
     this.mill5ViewEl = q('[data-el="mill5-view"]');
     this.latheViewEl = q('[data-el="lathe-view"]');
+    this.toolpathsToggleBtnEl = q('[data-toggle="toolpaths"]');
+    this.rapidsToggleBtnEl = q('[data-toggle="rapids"]');
+    this.tpScopeEl = q('[data-el="tp-scope"]');
     this.stageEl = q('.viz-stage');
     this.glCanvas = q('.viz-webgl');
     this.canvas = q('.viz-canvas');
@@ -4177,13 +4571,9 @@ export class ClearNCVisualizer {
         const key = btn.dataset.mAToggle;
         const desktopBtn = this.hostEl.querySelector(`[data-toggle="${key}"]`);
         if (key === 'toolpaths') {
-          this.showToolpaths = !this.showToolpaths;
-          desktopBtn?.classList.toggle('active', this.showToolpaths);
-          this._syncLegend();
+          this.setShowToolpaths(!this.showToolpaths, { silent: true });
         } else if (key === 'rapids') {
-          this.showRapids = !this.showRapids;
-          desktopBtn?.classList.toggle('active', this.showRapids);
-          this._syncLegend();
+          this.setShowRapids(!this.showRapids, { silent: true });
         } else if (key === 'fixtures') {
           this.showFixtures = !this.showFixtures;
           desktopBtn?.classList.toggle('active', this.showFixtures);
@@ -4229,6 +4619,12 @@ export class ClearNCVisualizer {
         this._syncMobileLayersBadge();
         this._syncMobileSheetA();
         this.render();
+      });
+    });
+
+    this.mATpScopeEl?.querySelectorAll('[data-action="tp-scope"]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.setToolpathScope(btn.dataset.scope);
       });
     });
 
@@ -4440,6 +4836,7 @@ export class ClearNCVisualizer {
 
     this.scrubberEl.addEventListener('input', () => {
       this.pause({ silent: true });
+      this.clearFocusedOperation();
       this.playPos = Number(this.scrubberEl.value) || 0;
       if (this.playPos <= 0.01) {
         this._confirmedCheckpoints.clear();
@@ -4460,6 +4857,7 @@ export class ClearNCVisualizer {
       const total = setup?.segments?.length || 0;
       if (!Number.isFinite(targetSeg) || total === 0) return;
       this.pause({ silent: true });
+      this.clearFocusedOperation();
       // Land cleanly on the target segment so user sees the engage/retract frame & checkpoint callout
       this.playPos = clamp(targetSeg + 0.01, 0, total);
       this.scrubberEl.value = String(Math.floor(this.playPos));
@@ -4475,17 +4873,21 @@ export class ClearNCVisualizer {
       btn.addEventListener('click', () => this.setCameraPreset(btn.dataset.cam));
     });
 
+    this.tpScopeEl?.querySelectorAll('[data-action="tp-scope"]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.setToolpathScope(btn.dataset.scope);
+      });
+    });
+
     this.hostEl.querySelectorAll('[data-toggle]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const key = btn.dataset.toggle;
         if (key === 'toolpaths') {
-          this.showToolpaths = !this.showToolpaths;
-          btn.classList.toggle('active', this.showToolpaths);
-          this._syncLegend();
+          this.setShowToolpaths(!this.showToolpaths);
+          return;
         } else if (key === 'rapids') {
-          this.showRapids = !this.showRapids;
-          btn.classList.toggle('active', this.showRapids);
-          this._syncLegend();
+          this.setShowRapids(!this.showRapids);
+          return;
         } else if (key === 'fixtures') {
           this.showFixtures = !this.showFixtures;
           btn.classList.toggle('active', this.showFixtures);
@@ -5205,7 +5607,8 @@ export class ClearNCVisualizer {
       this.autoPause ||
       this._mobileShowDatumLabels ||
       this._mobilePinLegend ||
-      !this.showToolpaths ||
+      this.showToolpaths ||
+      this.showRapids ||
       !this.showFixtures;
     if (this.mLayersBtnEl) {
       this.mLayersBtnEl.classList.toggle('has-badge', Boolean(hasSpecialLayer));
@@ -5264,15 +5667,17 @@ export class ClearNCVisualizer {
       items.push(`<span class="viz-m-swatch-item"><i class="viz-m-swatch" style="background:${bg}"></i>${label}</span>`);
     };
     if (isCompare) {
-      push('rgba(134, 239, 172, 0.75)', 'Plan');
-      push('#06b6d4', 'G-Code');
+      if (!compact || this.showToolpaths) {
+        push('rgba(134, 239, 172, 0.75)', 'Plan');
+        push('#06b6d4', 'G-Code');
+      }
       if (setupDivCount > 0) push('#f97316', `Divergence (${setupDivCount})`);
       if (hasCompareHm) {
         push('#22c55e', 'In-Tol');
         push('linear-gradient(90deg,#facc15,#ef4444)', 'Excess');
         push('linear-gradient(90deg,#22d3ee,#2563eb)', 'Overcut');
       }
-    } else {
+    } else if (!compact || this.showToolpaths) {
       push('#22c55e', compact ? 'Cut' : 'Cut Pass');
     }
     if (!compact || this.showRapids) push('#f59e0b', 'Rapid');
@@ -5353,6 +5758,7 @@ export class ClearNCVisualizer {
             this._pendingNextSetupIdx = -1;
             this._focusedRefAxis = null;
             this._camAnim = null;
+            this.clearFocusedOperation();
             this.playPos = this._activeSetup()?.segments?.length || 0;
             this._invalidateExactFrameForSetupSwitch();
             this._updateChrome();
@@ -5431,6 +5837,7 @@ export class ClearNCVisualizer {
         }
       }
     }
+    this._syncToolpathScopeChrome();
 
     // 5. Restored Color & Profile Legend
     if (this.mALegendEl) {
@@ -6542,7 +6949,7 @@ export class ClearNCVisualizer {
       'cmp-hm-intol': hasCompareHm,
       'cmp-hm-excess': hasCompareHm,
       'cmp-hm-overcut': hasCompareHm,
-      rapid: this.showToolpaths && this.showRapids,
+      rapid: this.showRapids,
       cycle: this.showToolpaths,
       probe: this.showToolpaths && !isMill5,
       rtcp: this.showToolpaths && isMill5,
@@ -6798,8 +7205,11 @@ export class ClearNCVisualizer {
     this.focusedDiagnostic = null;
     this.hoveredDiagnostic = null;
     this._camAnim = null;
+    this._cachedToolpathRange = null;
+    this._cachedToolpathRangeSegs = null;
     if (!preservePosition) {
       this._focusedRefAxis = null;
+      this.clearFocusedOperation();
       this._measure?.handleContextChange();
     }
     this._hideDiagTooltip();
@@ -6996,6 +7406,7 @@ export class ClearNCVisualizer {
     this._lastNotifiedStepKey = null;
     this._lastNotifiedGcodeKey = null;
     this.focusedDivergence = null;
+    this.clearFocusedOperation();
 
     this._updateChrome();
     this._notifyCurrentStep();
@@ -7019,6 +7430,7 @@ export class ClearNCVisualizer {
       this._glFixtureKey = '';
     }
     this.pause({ silent: true });
+    this.clearFocusedOperation();
     this.focusedDivergence = div;
     const setup = this._activeSetup();
     const segs = setup?.segments || [];
@@ -7082,6 +7494,7 @@ export class ClearNCVisualizer {
     this._pendingNextSetupIdx = -1;
     this._focusedRefAxis = null;
     this._camAnim = null;
+    this.clearFocusedOperation();
     this._measure?.handleContextChange();
     const total = this._activeSetup()?.segments?.length || 0;
     this.playPos = total;
@@ -7161,6 +7574,229 @@ export class ClearNCVisualizer {
     }
   }
 
+  setShowToolpaths(enabled, { silent = false } = {}) {
+    this.showToolpaths = Boolean(enabled);
+    this._syncToolpathScopeChrome();
+    this._syncLegend();
+    this._syncMobileLayersBadge();
+    if (this._mobileActiveSheet === 'sheetA') this._syncMobileSheetA();
+    if (!silent) this.render();
+  }
+
+  setShowRapids(enabled, { silent = false } = {}) {
+    this.showRapids = Boolean(enabled);
+    this._syncToolpathScopeChrome();
+    this._syncLegend();
+    this._syncMobileLayersBadge();
+    if (this._mobileActiveSheet === 'sheetA') this._syncMobileSheetA();
+    if (!silent) this.render();
+  }
+
+  setToolpathScope(scope, { silent = false } = {}) {
+    const next = scope === 'step' || scope === 'setup' ? scope : 'op';
+    if (next === this.toolpathScope) {
+      this._syncToolpathScopeChrome();
+      return;
+    }
+    this.toolpathScope = next;
+    this._cachedToolpathRange = null;
+    this._syncToolpathScopeChrome();
+    if (this._mobileActiveSheet === 'sheetA') this._syncMobileSheetA();
+    if (!silent && (this.showToolpaths || this.showRapids)) {
+      this.render();
+    }
+  }
+
+  setFocusedOperation(opts = null) {
+    if (!opts) {
+      return this.clearFocusedOperation({ render: true });
+    }
+    const rawLine = Number(opts.line ?? opts.sourceLine ?? opts.source_line ?? 0);
+    const nextLine = Number.isFinite(rawLine) && rawLine > 0 ? Math.trunc(rawLine) : null;
+    const rawStep = opts.stepIndex ?? opts.step_index;
+    const nextStep =
+      rawStep !== null && rawStep !== undefined && Number.isFinite(Number(rawStep))
+        ? Number(rawStep)
+        : null;
+    const rawSetup = opts.setupIndex ?? opts.setup_index;
+    const nextSetup =
+      rawSetup !== null && rawSetup !== undefined && Number.isFinite(Number(rawSetup))
+        ? Number(rawSetup)
+        : null;
+
+    const setup = this._activeSetup();
+    if (setup && nextSetup !== null && setup.setup_index !== nextSetup) {
+      return false;
+    }
+
+    const segs = setup?.segments || [];
+    let matched = false;
+    let resolvedLine = nextLine;
+    let resolvedStep = nextStep;
+
+    if (segs.length > 0) {
+      const opGroups = this._getSegmentOpGroups(segs);
+      const lineMatched = Boolean(nextLine !== null && opGroups?.bySourceLine.has(nextLine));
+      const stepMatched = Boolean(nextStep !== null && opGroups?.byStepIndex.has(nextStep));
+      matched = lineMatched || stepMatched;
+      resolvedLine = lineMatched ? nextLine : null;
+      resolvedStep = stepMatched ? nextStep : null;
+      if (lineMatched && resolvedStep === null) {
+        const gids = opGroups.bySourceLine.get(nextLine);
+        const firstGrp = gids?.length ? opGroups.groups[gids[0]] : null;
+        if (firstGrp) resolvedStep = firstGrp.stepIndex;
+      }
+    }
+
+    const changed = this.focusedOpLine !== resolvedLine || this.focusedStepIndex !== resolvedStep;
+    this.focusedOpLine = resolvedLine;
+    this.focusedStepIndex = resolvedStep;
+    if (changed) {
+      this._cachedToolpathRange = null;
+      if (this.showToolpaths || this.showRapids) {
+        this.render();
+      }
+    }
+    return matched;
+  }
+
+  clearFocusedOperation({ render = false } = {}) {
+    const had = this.focusedOpLine !== null || this.focusedStepIndex !== null;
+    this.focusedOpLine = null;
+    this.focusedStepIndex = null;
+    if (had) {
+      this._cachedToolpathRange = null;
+      if (render && (this.showToolpaths || this.showRapids)) {
+        this.render();
+      }
+    }
+    return had;
+  }
+
+  _syncToolpathScopeChrome() {
+    const showAny = Boolean(this.showToolpaths || this.showRapids);
+    if (this.toolpathsToggleBtnEl) {
+      this.toolpathsToggleBtnEl.classList.toggle('active', Boolean(this.showToolpaths));
+      this.toolpathsToggleBtnEl.setAttribute('aria-pressed', String(Boolean(this.showToolpaths)));
+    }
+    if (this.rapidsToggleBtnEl) {
+      this.rapidsToggleBtnEl.classList.toggle('active', Boolean(this.showRapids));
+      this.rapidsToggleBtnEl.setAttribute('aria-pressed', String(Boolean(this.showRapids)));
+    }
+    if (this.tpScopeEl) {
+      this.tpScopeEl.style.display = showAny ? '' : 'none';
+      this.tpScopeEl.querySelectorAll('[data-action="tp-scope"]').forEach((btn) => {
+        const on = btn.dataset.scope === this.toolpathScope;
+        btn.classList.toggle('active', on);
+        btn.setAttribute('aria-pressed', String(on));
+      });
+    }
+    if (this.mATpScopeEl) {
+      this.mATpScopeEl.style.display = showAny ? '' : 'none';
+      this.mATpScopeEl.querySelectorAll('[data-action="tp-scope"]').forEach((btn) => {
+        const on = btn.dataset.scope === this.toolpathScope;
+        btn.classList.toggle('active', on);
+        btn.setAttribute('aria-pressed', String(on));
+      });
+    }
+  }
+
+  _getSegmentOpGroups(segs) {
+    if (!Array.isArray(segs) || segs.length === 0) return null;
+    let cached = this._opGroupsCache.get(segs);
+    if (!cached) {
+      cached = computeSegmentOpGroups(segs);
+      this._opGroupsCache.set(segs, cached);
+    }
+    return cached;
+  }
+
+  _getVisibleToolpathRange(segs, opGroups) {
+    if (!Array.isArray(segs) || segs.length === 0) return null;
+    const total = segs.length;
+    const scope = this.toolpathScope || 'op';
+    const fLine = this.focusedOpLine || 0;
+    const fStep = this.focusedStepIndex ?? null;
+    let activeKey = -1;
+    if (scope !== 'setup') {
+      const segIdx = _resolvePlayPosSegmentIndex(this.playPos, total);
+      activeKey =
+        scope === 'op'
+          ? (opGroups && segIdx >= 0 ? opGroups.segmentGroupIds[segIdx] : segIdx)
+          : (segIdx >= 0 ? (Number.isFinite(Number(segs[segIdx]?.step_index)) ? Number(segs[segIdx].step_index) : 0) : -1);
+    }
+    if (
+      this._cachedToolpathRange &&
+      this._cachedToolpathRangeSegs === segs &&
+      this._cachedToolpathRangeScope === scope &&
+      this._cachedToolpathRangeActiveKey === activeKey &&
+      this._cachedToolpathRangeFocusLine === fLine &&
+      this._cachedToolpathRangeFocusStep === fStep
+    ) {
+      return this._cachedToolpathRange;
+    }
+    const range = resolveVisibleToolpathRange(segs, opGroups, {
+      scope,
+      playPos: this.playPos,
+      focusedLine: fLine > 0 ? fLine : null,
+      focusedStepIndex: fStep,
+    });
+    this._cachedToolpathRange = range;
+    this._cachedToolpathRangeSegs = segs;
+    this._cachedToolpathRangeScope = scope;
+    this._cachedToolpathRangeActiveKey = activeKey;
+    this._cachedToolpathRangeFocusLine = fLine;
+    this._cachedToolpathRangeFocusStep = fStep;
+    return range;
+  }
+
+  _resolveComparePlanRange(planSegs, activeVis, fullCount, total) {
+    if (!Array.isArray(planSegs) || planSegs.length === 0) return null;
+    const opGroups = this._getSegmentOpGroups(planSegs);
+    if (!activeVis || activeVis.scope === 'setup') {
+      return {
+        opGroups,
+        vis: resolveVisibleToolpathRange(planSegs, opGroups, {
+          scope: 'setup',
+          playPos: planSegs.length,
+        }),
+      };
+    }
+    const scaledPlayPos =
+      fullCount >= total
+        ? planSegs.length
+        : (this.playPos / Math.max(1, total)) * planSegs.length;
+    const vis = resolveVisibleToolpathRange(planSegs, opGroups, {
+      scope: activeVis.scope,
+      playPos: scaledPlayPos,
+      focusedLine: activeVis.sourceLine || this.focusedOpLine || null,
+      focusedStepIndex: activeVis.stepIndex ?? this.focusedStepIndex ?? null,
+    });
+    return { opGroups, vis };
+  }
+
+  _matchesVisRange(i, seg, opGroups, vis) {
+    if (!vis || vis.scope === 'setup') return true;
+    if (vis.scope === 'op') {
+      return opGroups ? opGroups.segmentGroupIds[i] === vis.opGroupId : true;
+    }
+    if (vis.scope === 'step') {
+      const sIdx = Number.isFinite(Number(seg?.step_index)) ? Number(seg.step_index) : 0;
+      return sIdx === vis.stepIndex;
+    }
+    return true;
+  }
+
+  _shouldDrawSegment(seg, { isPlanCompare = false } = {}) {
+    if (!seg) return false;
+    if (seg.kind === 'pause' || seg.kind === 'tailstock_engage' || seg.kind === 'tailstock_retract') {
+      return false;
+    }
+    if (!isPlanCompare && seg.collision) return true;
+    if (seg.kind === 'rapid') return Boolean(this.showRapids);
+    return Boolean(this.showToolpaths);
+  }
+
   jumpToStep(setupNumber, stepNumber) {
     if (!this.simulation?.setups) return;
     const idx = this.simulation.setups.findIndex((s) => s.setup_index === setupNumber);
@@ -7175,6 +7811,7 @@ export class ClearNCVisualizer {
     if (!setup) return;
 
     this.pause({ silent: true });
+    this.clearFocusedOperation();
     this._pendingNextSetupIdx = -1;
     this._dismissedCheckpointSegIdx = -1;
     const segs = setup.segments || [];
@@ -7199,6 +7836,7 @@ export class ClearNCVisualizer {
       this._glFixtureKey = '';
     }
     this.pause({ silent: true });
+    this.clearFocusedOperation();
     this._pendingNextSetupIdx = -1;
     this._dismissedCheckpointSegIdx = -1;
     this.focusedCollision = collision;
@@ -7377,6 +8015,7 @@ export class ClearNCVisualizer {
         this._updateChrome();
       }
       if (this.cpPanelEl) this.cpPanelEl.style.display = 'none';
+      this.clearFocusedOperation();
       this.playing = true;
       this._lastTs = performance.now();
       this._syncPlayBtnLabel();
@@ -7671,6 +8310,7 @@ export class ClearNCVisualizer {
     const setup = this._activeSetup();
     if (!setup || !setup.segments?.length) return;
     this.pause({ silent: true });
+    this.clearFocusedOperation();
     const segs = setup.segments;
     const stepEndsSet = new Set([0, segs.length]);
     let curStep = segs[0].step_index;
@@ -7986,6 +8626,7 @@ export class ClearNCVisualizer {
     }
     this._syncMobileLayersBadge();
     this._syncMobileEngineChip();
+    this._syncToolpathScopeChrome();
     if (this.mExtraModalsBtnEl) {
       const showModalsOpt = hasGcodeSim && (isGcodeOnly || isCompare);
       this.mExtraModalsBtnEl.style.display = showModalsOpt ? '' : 'none';
@@ -8012,6 +8653,7 @@ export class ClearNCVisualizer {
           this._pendingNextSetupIdx = -1;
           this._focusedRefAxis = null;
           this._camAnim = null;
+          this.clearFocusedOperation();
           this.playPos = this._activeSetup()?.segments?.length || 0;
           this._invalidateExactFrameForSetupSwitch();
           this._updateChrome();
@@ -10391,70 +11033,98 @@ export class ClearNCVisualizer {
       this._drawLatheTailstock2D(ctx, ts, toX, toY, originY, isDark);
     }
 
-    // 5. Toolpaths (toggleable via Toolpaths & Rapids buttons; dual Plan + G-Code overlay in Compare mode)
+    // 5. Toolpaths (toggleable via Toolpaths & Rapids buttons; scoped to Op | Step | Setup; dual Plan + G-Code in Compare mode)
     const drawLimit = Math.min(total, Math.ceil(this.playPos));
     const latheRefFocusDim = Boolean(this._focusedRefAxis && hasLatheRef);
     const isCompare = this.simSource === 'compare' && Boolean(this.gcodeSimulation);
-    ctx.save();
-    if (isCompare) {
-      const planSetup = this._getPlanSetupForActive();
-      const planSegs = planSetup?.segments || [];
-      const planDrawLimit =
-        fullCount >= total
-          ? planSegs.length
-          : Math.min(planSegs.length, Math.ceil((this.playPos / Math.max(1, total)) * planSegs.length));
-      for (let i = 0; i < planDrawLimit; i++) {
-        const s = planSegs[i];
-        if (s.kind === 'pause' || s.kind === 'tailstock_engage' || s.kind === 'tailstock_retract') continue;
-        if (!this.showToolpaths) continue;
-        if (s.kind === 'rapid' && !this.showRapids) continue;
-        ctx.globalAlpha = latheRefFocusDim ? 0.14 : (s.kind === 'rapid' ? 0.22 : 0.42);
+    const showAnyPaths = this.showToolpaths || this.showRapids;
+    const hasColls = (this.simulation?.collisions?.length || 0) > 0;
+    if (showAnyPaths || hasColls) {
+      const opGroups = showAnyPaths ? this._getSegmentOpGroups(segs) : null;
+      const vis = showAnyPaths ? this._getVisibleToolpathRange(segs, opGroups) : null;
+      ctx.save();
+      if (isCompare && showAnyPaths) {
+        const planSetup = this._getPlanSetupForActive();
+        const planSegs = planSetup?.segments || [];
+        const planDrawLimit =
+          fullCount >= total
+            ? planSegs.length
+            : Math.min(planSegs.length, Math.ceil((this.playPos / Math.max(1, total)) * planSegs.length));
+        const planScope = this._resolveComparePlanRange(planSegs, vis, fullCount, total);
+        const planStart = planScope?.vis ? planScope.vis.startIdx : 0;
+        const planEnd = planScope?.vis
+          ? (planScope.vis.focused ? planScope.vis.endIdx : Math.min(planScope.vis.endIdx, planDrawLimit))
+          : planDrawLimit;
+        for (let i = planStart; i < planEnd; i++) {
+          const s = planSegs[i];
+          if (!this._shouldDrawSegment(s, { isPlanCompare: true })) continue;
+          if (planScope?.vis && !this._matchesVisRange(i, s, planScope.opGroups, planScope.vis)) continue;
+          ctx.globalAlpha = latheRefFocusDim ? 0.14 : (s.kind === 'rapid' ? 0.22 : 0.42);
+          ctx.beginPath();
+          if (s.kind === 'rapid') {
+            ctx.strokeStyle = isDark ? 'rgba(245, 158, 11, 0.7)' : 'rgba(217, 119, 6, 0.7)';
+            ctx.lineWidth = 1.1;
+            ctx.setLineDash([4, 4]);
+          } else {
+            ctx.strokeStyle = isDark ? '#86efac' : '#16a34a';
+            ctx.lineWidth = 3.4;
+            ctx.setLineDash([]);
+          }
+          strokeLatheSegment(ctx, (z, r) => [toX(z), toY(r)], s, 1);
+          ctx.stroke();
+        }
+      }
+      const loopStart = showAnyPaths && vis ? vis.startIdx : 0;
+      const loopEnd = showAnyPaths && vis
+        ? (vis.focused ? vis.endIdx : Math.min(vis.endIdx, drawLimit))
+        : drawLimit;
+      for (let i = loopStart; i < loopEnd; i++) {
+        const s = segs[i];
+        if (!this._shouldDrawSegment(s)) continue;
+        if (showAnyPaths && vis && !s.collision && !this._matchesVisRange(i, s, opGroups, vis)) continue;
+
+        const isCurrent = (!vis || !vis.focused) && i === fullCount && fullCount < total;
+        const tEnd = isCurrent ? frac : 1;
+
+        ctx.globalAlpha = (!s.collision && latheRefFocusDim) ? 0.20 : 1.0;
         ctx.beginPath();
-        if (s.kind === 'rapid') {
-          ctx.strokeStyle = isDark ? 'rgba(245, 158, 11, 0.7)' : 'rgba(217, 119, 6, 0.7)';
-          ctx.lineWidth = 1.1;
+        if (s.collision) {
+          ctx.strokeStyle = '#ef4444';
+          ctx.lineWidth = 2.8;
+          ctx.setLineDash([]);
+        } else if (s.kind === 'rapid') {
+          ctx.strokeStyle = isCompare ? 'rgba(245, 158, 11, 0.52)' : 'rgba(245, 158, 11, 0.72)';
+          ctx.lineWidth = 1.2;
           ctx.setLineDash([4, 4]);
+        } else if (s.kind === 'drill' || s.kind === 'thread') {
+          ctx.strokeStyle = isCompare ? (isDark ? '#38bdf8' : '#0284c7') : '#38bdf8';
+          ctx.lineWidth = 1.9;
+          ctx.setLineDash([]);
         } else {
-          ctx.strokeStyle = isDark ? '#86efac' : '#16a34a';
-          ctx.lineWidth = 3.4;
+          ctx.strokeStyle = isCompare ? (isDark ? '#06b6d4' : '#0891b2') : '#22c55e';
+          ctx.lineWidth = 1.85;
           ctx.setLineDash([]);
         }
-        strokeLatheSegment(ctx, (z, r) => [toX(z), toY(r)], s, 1);
+        strokeLatheSegment(ctx, (z, r) => [toX(z), toY(r)], s, tEnd);
         ctx.stroke();
       }
-    }
-    for (let i = 0; i < drawLimit; i++) {
-      const s = segs[i];
-      if (s.kind === 'pause' || s.kind === 'tailstock_engage' || s.kind === 'tailstock_retract') continue;
-      if (!s.collision && !this.showToolpaths) continue;
-      if (s.kind === 'rapid' && !this.showRapids && !s.collision) continue;
-
-      const isCurrent = i === fullCount && fullCount < total;
-      const tEnd = isCurrent ? frac : 1;
-
-      ctx.globalAlpha = (!s.collision && latheRefFocusDim) ? 0.20 : 1.0;
-      ctx.beginPath();
-      if (s.collision) {
+      if (hasColls && showAnyPaths && vis && vis.scope !== 'setup') {
+        ctx.globalAlpha = 1.0;
         ctx.strokeStyle = '#ef4444';
         ctx.lineWidth = 2.8;
         ctx.setLineDash([]);
-      } else if (s.kind === 'rapid') {
-        ctx.strokeStyle = isCompare ? 'rgba(245, 158, 11, 0.52)' : 'rgba(245, 158, 11, 0.72)';
-        ctx.lineWidth = 1.2;
-        ctx.setLineDash([4, 4]);
-      } else if (s.kind === 'drill' || s.kind === 'thread') {
-        ctx.strokeStyle = isCompare ? (isDark ? '#38bdf8' : '#0284c7') : '#38bdf8';
-        ctx.lineWidth = 1.9;
-        ctx.setLineDash([]);
-      } else {
-        ctx.strokeStyle = isCompare ? (isDark ? '#06b6d4' : '#0891b2') : '#22c55e';
-        ctx.lineWidth = 1.85;
-        ctx.setLineDash([]);
+        for (let i = 0; i < drawLimit; i++) {
+          if (i >= loopStart && i < loopEnd) continue;
+          const s = segs[i];
+          if (!s?.collision || s.kind === 'pause' || s.kind === 'tailstock_engage' || s.kind === 'tailstock_retract') continue;
+          const tEnd = i === fullCount && fullCount < total ? frac : 1;
+          ctx.beginPath();
+          strokeLatheSegment(ctx, (z, r) => [toX(z), toY(r)], s, tEnd);
+          ctx.stroke();
+        }
       }
-      strokeLatheSegment(ctx, (z, r) => [toX(z), toY(r)], s, tEnd);
-      ctx.stroke();
+      ctx.restore();
     }
-    ctx.restore();
 
     // 6. Animated Realistic Shape-Accurate Lathe Tool Insert + Holder (hidden during tailstock-only engage/retract moves)
     if (activeSeg && activeSeg.kind !== 'tailstock_engage' && activeSeg.kind !== 'tailstock_retract' && activeSeg.kind !== 'pause') {
@@ -11425,66 +12095,94 @@ export class ClearNCVisualizer {
     const drawLimit = Math.min(total, Math.ceil(this.playPos));
     const lathe3DRefFocusDim = Boolean(this._focusedRefAxis && this._effectiveShowDatums() && setup?.referencing?.axes?.length);
     const isCompare = this.simSource === 'compare' && Boolean(this.gcodeSimulation);
-    ctx.save();
-    if (isCompare) {
-      const planSetup = this._getPlanSetupForActive();
-      const planSegs = planSetup?.segments || [];
-      const planDrawLimit =
-        fullCount >= total
-          ? planSegs.length
-          : Math.min(planSegs.length, Math.ceil((this.playPos / Math.max(1, total)) * planSegs.length));
-      for (let i = 0; i < planDrawLimit; i++) {
-        const s = planSegs[i];
-        if (s.kind === 'pause' || s.kind === 'tailstock_engage' || s.kind === 'tailstock_retract') continue;
-        if (!this.showToolpaths) continue;
-        if (s.kind === 'rapid' && !this.showRapids) continue;
-        ctx.globalAlpha = lathe3DRefFocusDim ? 0.14 : (s.kind === 'rapid' ? 0.22 : 0.42);
+    const showAnyPaths = this.showToolpaths || this.showRapids;
+    const hasColls = (this.simulation?.collisions?.length || 0) > 0;
+    if (showAnyPaths || hasColls) {
+      const opGroups = showAnyPaths ? this._getSegmentOpGroups(segs) : null;
+      const vis = showAnyPaths ? this._getVisibleToolpathRange(segs, opGroups) : null;
+      ctx.save();
+      if (isCompare && showAnyPaths) {
+        const planSetup = this._getPlanSetupForActive();
+        const planSegs = planSetup?.segments || [];
+        const planDrawLimit =
+          fullCount >= total
+            ? planSegs.length
+            : Math.min(planSegs.length, Math.ceil((this.playPos / Math.max(1, total)) * planSegs.length));
+        const planScope = this._resolveComparePlanRange(planSegs, vis, fullCount, total);
+        const planStart = planScope?.vis ? planScope.vis.startIdx : 0;
+        const planEnd = planScope?.vis
+          ? (planScope.vis.focused ? planScope.vis.endIdx : Math.min(planScope.vis.endIdx, planDrawLimit))
+          : planDrawLimit;
+        for (let i = planStart; i < planEnd; i++) {
+          const s = planSegs[i];
+          if (!this._shouldDrawSegment(s, { isPlanCompare: true })) continue;
+          if (planScope?.vis && !this._matchesVisRange(i, s, planScope.opGroups, planScope.vis)) continue;
+          ctx.globalAlpha = lathe3DRefFocusDim ? 0.14 : (s.kind === 'rapid' ? 0.22 : 0.42);
+          ctx.beginPath();
+          if (s.kind === 'rapid') {
+            ctx.strokeStyle = isDark ? 'rgba(245, 158, 11, 0.7)' : 'rgba(217, 119, 6, 0.7)';
+            ctx.lineWidth = 1.05;
+            ctx.setLineDash([4, 4]);
+          } else {
+            ctx.strokeStyle = isDark ? '#86efac' : '#16a34a';
+            ctx.lineWidth = 3.2;
+            ctx.setLineDash([]);
+          }
+          strokeLatheSegment(ctx, (z, r) => project(z, 0, r), s, 1);
+          ctx.stroke();
+        }
+      }
+      const loopStart = showAnyPaths && vis ? vis.startIdx : 0;
+      const loopEnd = showAnyPaths && vis
+        ? (vis.focused ? vis.endIdx : Math.min(vis.endIdx, drawLimit))
+        : drawLimit;
+      for (let i = loopStart; i < loopEnd; i++) {
+        const s = segs[i];
+        if (!this._shouldDrawSegment(s)) continue;
+        if (showAnyPaths && vis && !s.collision && !this._matchesVisRange(i, s, opGroups, vis)) continue;
+
+        const isCurrent = (!vis || !vis.focused) && i === fullCount && fullCount < total;
+        const tEnd = isCurrent ? frac : 1;
+
+        ctx.globalAlpha = (!s.collision && lathe3DRefFocusDim) ? 0.20 : 1.0;
         ctx.beginPath();
-        if (s.kind === 'rapid') {
-          ctx.strokeStyle = isDark ? 'rgba(245, 158, 11, 0.7)' : 'rgba(217, 119, 6, 0.7)';
-          ctx.lineWidth = 1.05;
+        if (s.collision) {
+          ctx.strokeStyle = '#ef4444';
+          ctx.lineWidth = 2.8;
+          ctx.setLineDash([]);
+        } else if (s.kind === 'rapid') {
+          ctx.strokeStyle = isCompare ? 'rgba(245, 158, 11, 0.50)' : 'rgba(245, 158, 11, 0.65)';
+          ctx.lineWidth = 1.1;
           ctx.setLineDash([4, 4]);
+        } else if (s.kind === 'drill' || s.kind === 'thread') {
+          ctx.strokeStyle = isCompare ? (isDark ? '#38bdf8' : '#0284c7') : '#38bdf8';
+          ctx.lineWidth = 1.8;
+          ctx.setLineDash([]);
         } else {
-          ctx.strokeStyle = isDark ? '#86efac' : '#16a34a';
-          ctx.lineWidth = 3.2;
+          ctx.strokeStyle = isCompare ? (isDark ? '#06b6d4' : '#0891b2') : '#22c55e';
+          ctx.lineWidth = 1.75;
           ctx.setLineDash([]);
         }
-        strokeLatheSegment(ctx, (z, r) => project(z, 0, r), s, 1);
+        strokeLatheSegment(ctx, (z, r) => project(z, 0, r), s, tEnd);
         ctx.stroke();
       }
-    }
-    for (let i = 0; i < drawLimit; i++) {
-      const s = segs[i];
-      if (s.kind === 'pause' || s.kind === 'tailstock_engage' || s.kind === 'tailstock_retract') continue;
-      if (!s.collision && !this.showToolpaths) continue;
-      if (s.kind === 'rapid' && !this.showRapids && !s.collision) continue;
-
-      const isCurrent = i === fullCount && fullCount < total;
-      const tEnd = isCurrent ? frac : 1;
-
-      ctx.globalAlpha = (!s.collision && lathe3DRefFocusDim) ? 0.20 : 1.0;
-      ctx.beginPath();
-      if (s.collision) {
+      if (hasColls && showAnyPaths && vis && vis.scope !== 'setup') {
+        ctx.globalAlpha = 1.0;
         ctx.strokeStyle = '#ef4444';
         ctx.lineWidth = 2.8;
         ctx.setLineDash([]);
-      } else if (s.kind === 'rapid') {
-        ctx.strokeStyle = isCompare ? 'rgba(245, 158, 11, 0.50)' : 'rgba(245, 158, 11, 0.65)';
-        ctx.lineWidth = 1.1;
-        ctx.setLineDash([4, 4]);
-      } else if (s.kind === 'drill' || s.kind === 'thread') {
-        ctx.strokeStyle = isCompare ? (isDark ? '#38bdf8' : '#0284c7') : '#38bdf8';
-        ctx.lineWidth = 1.8;
-        ctx.setLineDash([]);
-      } else {
-        ctx.strokeStyle = isCompare ? (isDark ? '#06b6d4' : '#0891b2') : '#22c55e';
-        ctx.lineWidth = 1.75;
-        ctx.setLineDash([]);
+        for (let i = 0; i < drawLimit; i++) {
+          if (i >= loopStart && i < loopEnd) continue;
+          const s = segs[i];
+          if (!s?.collision || s.kind === 'pause' || s.kind === 'tailstock_engage' || s.kind === 'tailstock_retract') continue;
+          const tEnd = i === fullCount && fullCount < total ? frac : 1;
+          ctx.beginPath();
+          strokeLatheSegment(ctx, (z, r) => project(z, 0, r), s, tEnd);
+          ctx.stroke();
+        }
       }
-      strokeLatheSegment(ctx, (z, r) => project(z, 0, r), s, tEnd);
-      ctx.stroke();
+      ctx.restore();
     }
-    ctx.restore();
 
     // Animated 3D Lathe Tool (2D fallback only when WebGL is unavailable; WebGL renders depth-buffered 3D tool above!)
     if (showLatheTool && !latheGlTool?.triVbo) {
@@ -12059,91 +12757,123 @@ export class ClearNCVisualizer {
       }
     }
 
-    // 3. 3D 5-Axis Toolpaths (rotates rigidly with workpiece in Machine View!; dual Plan + G-Code in Compare mode)
+    // 3. 3D 5-Axis Toolpaths (rotates rigidly with workpiece in Machine View!; scoped to Op | Step | Setup; dual Plan + G-Code in Compare mode)
     const drawLimit = Math.min(total, Math.ceil(this.playPos));
     const isCompare = this.simSource === 'compare' && Boolean(this.gcodeSimulation);
     const refFocusDim5 = Boolean(this._focusedRefAxis && this._effectiveShowDatums() && setup?.referencing?.axes?.length);
-    ctx.save();
-    if (isCompare) {
-      const planSetup = this._getPlanSetupForActive();
-      const planSegs = planSetup?.segments || [];
-      const planDrawLimit =
-        fullCount >= total
-          ? planSegs.length
-          : Math.min(planSegs.length, Math.ceil((this.playPos / Math.max(1, total)) * planSegs.length));
-      for (let i = 0; i < planDrawLimit; i++) {
-        const s = planSegs[i];
-        if (s.kind === 'pause') continue;
-        if (!this.showToolpaths) continue;
-        if (s.kind === 'rapid' && !this.showRapids) continue;
-        ctx.globalAlpha = refFocusDim5 ? 0.14 : (s.kind === 'rapid' ? 0.20 : 0.40);
+    const showAnyPaths = this.showToolpaths || this.showRapids;
+    const hasColls = (this.simulation?.collisions?.length || 0) > 0;
+    if (showAnyPaths || hasColls) {
+      const opGroups = showAnyPaths ? this._getSegmentOpGroups(segs) : null;
+      const vis = showAnyPaths ? this._getVisibleToolpathRange(segs, opGroups) : null;
+      ctx.save();
+      if (isCompare && showAnyPaths) {
+        const planSetup = this._getPlanSetupForActive();
+        const planSegs = planSetup?.segments || [];
+        const planDrawLimit =
+          fullCount >= total
+            ? planSegs.length
+            : Math.min(planSegs.length, Math.ceil((this.playPos / Math.max(1, total)) * planSegs.length));
+        const planScope = this._resolveComparePlanRange(planSegs, vis, fullCount, total);
+        const planStart = planScope?.vis ? planScope.vis.startIdx : 0;
+        const planEnd = planScope?.vis
+          ? (planScope.vis.focused ? planScope.vis.endIdx : Math.min(planScope.vis.endIdx, planDrawLimit))
+          : planDrawLimit;
+        for (let i = planStart; i < planEnd; i++) {
+          const s = planSegs[i];
+          if (!this._shouldDrawSegment(s, { isPlanCompare: true })) continue;
+          if (planScope?.vis && !this._matchesVisRange(i, s, planScope.opGroups, planScope.vis)) continue;
+          ctx.globalAlpha = refFocusDim5 ? 0.14 : (s.kind === 'rapid' ? 0.20 : 0.40);
+          ctx.beginPath();
+          if (s.kind === 'rapid') {
+            ctx.strokeStyle = isDark ? 'rgba(245, 158, 11, 0.7)' : 'rgba(217, 119, 6, 0.7)';
+            ctx.lineWidth = 1.05;
+            ctx.setLineDash([4, 4]);
+          } else {
+            ctx.strokeStyle = isDark ? '#86efac' : '#16a34a';
+            ctx.lineWidth = 3.2;
+            ctx.setLineDash([]);
+          }
+          if (s.from_dia != null) {
+            strokeLatheSegment(ctx, (z, r) => projectPart(r, 0, z), s, 1);
+          } else {
+            strokeMillSegment(ctx, projectPart, s, 1);
+          }
+          ctx.stroke();
+        }
+      }
+      const loopStart = showAnyPaths && vis ? vis.startIdx : 0;
+      const loopEnd = showAnyPaths && vis
+        ? (vis.focused ? vis.endIdx : Math.min(vis.endIdx, drawLimit))
+        : drawLimit;
+      for (let i = loopStart; i < loopEnd; i++) {
+        const s = segs[i];
+        if (!this._shouldDrawSegment(s)) continue;
+        if (showAnyPaths && vis && !s.collision && !this._matchesVisRange(i, s, opGroups, vis)) continue;
+
+        const isCurrent = (!vis || !vis.focused) && i === fullCount && fullCount < total;
+        const tEnd = isCurrent ? frac : 1;
+
+        const isSimul5x = s.op_kind === 'sampled_5axis' || (
+          s.from_tool_axis && s.tool_axis &&
+          Math.hypot(
+            s.tool_axis[0] - s.from_tool_axis[0],
+            s.tool_axis[1] - s.from_tool_axis[1],
+            s.tool_axis[2] - s.from_tool_axis[2]
+          ) > 1e-3
+        );
+
+        ctx.globalAlpha = (!s.collision && refFocusDim5) ? 0.18 : 1.0;
         ctx.beginPath();
-        if (s.kind === 'rapid') {
-          ctx.strokeStyle = isDark ? 'rgba(245, 158, 11, 0.7)' : 'rgba(217, 119, 6, 0.7)';
+        if (s.collision) {
+          ctx.strokeStyle = '#ef4444';
+          ctx.lineWidth = 2.8;
+          ctx.setLineDash([]);
+        } else if (s.kind === 'rapid') {
+          ctx.strokeStyle = isCompare ? 'rgba(245, 158, 11, 0.48)' : 'rgba(245, 158, 11, 0.58)';
           ctx.lineWidth = 1.05;
           ctx.setLineDash([4, 4]);
+        } else if (s.kind === 'drill') {
+          ctx.strokeStyle = isCompare ? (isDark ? '#38bdf8' : '#0284c7') : '#38bdf8';
+          ctx.lineWidth = 1.75;
+          ctx.setLineDash([]);
+        } else if (isSimul5x) {
+          ctx.strokeStyle = isCompare ? (isDark ? '#22d3ee' : '#0e7490') : '#a78bfa';
+          ctx.lineWidth = 2.0;
+          ctx.setLineDash([]);
         } else {
-          ctx.strokeStyle = isDark ? '#86efac' : '#16a34a';
-          ctx.lineWidth = 3.2;
+          ctx.strokeStyle = isCompare ? (isDark ? '#06b6d4' : '#0891b2') : '#22c55e';
+          ctx.lineWidth = 1.65;
           ctx.setLineDash([]);
         }
         if (s.from_dia != null) {
-          strokeLatheSegment(ctx, (z, r) => projectPart(r, 0, z), s, 1);
+          strokeLatheSegment(ctx, (z, r) => projectPart(r, 0, z), s, tEnd);
         } else {
-          strokeMillSegment(ctx, projectPart, s, 1);
+          strokeMillSegment(ctx, projectPart, s, tEnd);
         }
         ctx.stroke();
       }
-    }
-    for (let i = 0; i < drawLimit; i++) {
-      const s = segs[i];
-      if (s.kind === 'pause') continue;
-      if (!s.collision && !this.showToolpaths) continue;
-      if (s.kind === 'rapid' && !this.showRapids && !s.collision) continue;
-
-      const isCurrent = i === fullCount && fullCount < total;
-      const tEnd = isCurrent ? frac : 1;
-
-      const isSimul5x = s.op_kind === 'sampled_5axis' || (
-        s.from_tool_axis && s.tool_axis &&
-        Math.hypot(
-          s.tool_axis[0] - s.from_tool_axis[0],
-          s.tool_axis[1] - s.from_tool_axis[1],
-          s.tool_axis[2] - s.from_tool_axis[2]
-        ) > 1e-3
-      );
-
-      ctx.globalAlpha = (!s.collision && refFocusDim5) ? 0.18 : 1.0;
-      ctx.beginPath();
-      if (s.collision) {
+      if (hasColls && showAnyPaths && vis && vis.scope !== 'setup') {
+        ctx.globalAlpha = 1.0;
         ctx.strokeStyle = '#ef4444';
         ctx.lineWidth = 2.8;
         ctx.setLineDash([]);
-      } else if (s.kind === 'rapid') {
-        ctx.strokeStyle = isCompare ? 'rgba(245, 158, 11, 0.48)' : 'rgba(245, 158, 11, 0.58)';
-        ctx.lineWidth = 1.05;
-        ctx.setLineDash([4, 4]);
-      } else if (s.kind === 'drill') {
-        ctx.strokeStyle = isCompare ? (isDark ? '#38bdf8' : '#0284c7') : '#38bdf8';
-        ctx.lineWidth = 1.75;
-        ctx.setLineDash([]);
-      } else if (isSimul5x) {
-        ctx.strokeStyle = isCompare ? (isDark ? '#22d3ee' : '#0e7490') : '#a78bfa';
-        ctx.lineWidth = 2.0;
-        ctx.setLineDash([]);
-      } else {
-        ctx.strokeStyle = isCompare ? (isDark ? '#06b6d4' : '#0891b2') : '#22c55e';
-        ctx.lineWidth = 1.65;
-        ctx.setLineDash([]);
+        for (let i = 0; i < drawLimit; i++) {
+          if (i >= loopStart && i < loopEnd) continue;
+          const s = segs[i];
+          if (!s?.collision || s.kind === 'pause') continue;
+          const tEnd = i === fullCount && fullCount < total ? frac : 1;
+          ctx.beginPath();
+          if (s.from_dia != null) {
+            strokeLatheSegment(ctx, (z, r) => projectPart(r, 0, z), s, tEnd);
+          } else {
+            strokeMillSegment(ctx, projectPart, s, tEnd);
+          }
+          ctx.stroke();
+        }
       }
-      if (s.from_dia != null) {
-        strokeLatheSegment(ctx, (z, r) => projectPart(r, 0, z), s, tEnd);
-      } else {
-        strokeMillSegment(ctx, projectPart, s, tEnd);
-      }
-      ctx.stroke();
+      ctx.restore();
     }
-    ctx.restore();
 
     // 4. Workpiece G54 Origin & Active Tilted 3+2 Work Plane Overlay (rotates with workpiece!)
     if (this._effectiveShowDatums()) {
@@ -12457,7 +13187,7 @@ export class ClearNCVisualizer {
     const showMillTool = Boolean(
       activeSeg &&
       activeSeg.kind !== 'pause' &&
-      (this.showToolpaths || this.playing || activeSeg.collision || activeSeg.kind === 'probe' || fullCount < total)
+      (this.showToolpaths || this.showRapids || this.playing || activeSeg.collision || activeSeg.kind === 'probe' || fullCount < total)
     );
     let millGlTool = null;
 
@@ -12680,118 +13410,146 @@ export class ClearNCVisualizer {
       }
     }
 
-    // 5. 3D Toolpath Segments (toggleable via Toolpaths & Rapids buttons; dual Plan + G-Code overlay in Compare mode!)
+    // 5. 3D Toolpath Segments (toggleable via Toolpaths & Rapids buttons; scoped to Op | Step | Setup; dual Plan + G-Code in Compare mode!)
     // For multi-stage workholding (clamp_swap M00 checkpoints), softly dim prior-stage
     // toolpaths once the active fixture has moved past the swap so current-stage paths
     // clearly stand out around the active clamps.
     const drawLimit = Math.min(total, Math.ceil(this.playPos));
     const millRefFocusDim = Boolean(this._focusedRefAxis && this._effectiveShowDatums() && setup?.referencing?.axes?.length);
     const isCompare = this.simSource === 'compare' && Boolean(this.gcodeSimulation);
-    let activeStageStartSeg = 0;
-    const stageScanLimit = Math.min(total, fxCount + 1);
-    for (let i = 0; i < stageScanLimit; i++) {
-      const s = segs[i];
-      if (s.kind === 'pause' && (s.op_kind === 'clamp_swap' || s.checkpoint?.kind === 'clamp_swap')) {
-        activeStageStartSeg = i + 1;
+    const showAnyPaths = this.showToolpaths || this.showRapids;
+    const hasColls = (this.simulation?.collisions?.length || 0) > 0;
+    if (showAnyPaths || hasColls) {
+      let activeStageStartSeg = 0;
+      const stageScanLimit = Math.min(total, fxCount + 1);
+      for (let i = 0; i < stageScanLimit; i++) {
+        const s = segs[i];
+        if (s.kind === 'pause' && (s.op_kind === 'clamp_swap' || s.checkpoint?.kind === 'clamp_swap')) {
+          activeStageStartSeg = i + 1;
+        }
       }
-    }
-    ctx.save();
-    if (isCompare) {
-      const planSetup = this._getPlanSetupForActive();
-      const planSegs = planSetup?.segments || [];
-      const planDrawLimit =
-        fullCount >= total
-          ? planSegs.length
-          : Math.min(planSegs.length, Math.ceil((this.playPos / Math.max(1, total)) * planSegs.length));
-      let planStageStart = 0;
-      if (activeStageStartSeg > 0) {
-        const planFxLimit = Math.min(planSegs.length, planDrawLimit);
-        for (let i = 0; i < planFxLimit; i++) {
-          const ps = planSegs[i];
-          if (ps.kind === 'pause' && (ps.op_kind === 'clamp_swap' || ps.checkpoint?.kind === 'clamp_swap')) {
-            planStageStart = i + 1;
+      const opGroups = showAnyPaths ? this._getSegmentOpGroups(segs) : null;
+      const vis = showAnyPaths ? this._getVisibleToolpathRange(segs, opGroups) : null;
+      ctx.save();
+      if (isCompare && showAnyPaths) {
+        const planSetup = this._getPlanSetupForActive();
+        const planSegs = planSetup?.segments || [];
+        const planDrawLimit =
+          fullCount >= total
+            ? planSegs.length
+            : Math.min(planSegs.length, Math.ceil((this.playPos / Math.max(1, total)) * planSegs.length));
+        let planStageStart = 0;
+        if (activeStageStartSeg > 0) {
+          const planFxLimit = Math.min(planSegs.length, planDrawLimit);
+          for (let i = 0; i < planFxLimit; i++) {
+            const ps = planSegs[i];
+            if (ps.kind === 'pause' && (ps.op_kind === 'clamp_swap' || ps.checkpoint?.kind === 'clamp_swap')) {
+              planStageStart = i + 1;
+            }
           }
         }
+        const planScope = this._resolveComparePlanRange(planSegs, vis, fullCount, total);
+        const planStart = planScope?.vis ? planScope.vis.startIdx : 0;
+        const planEnd = planScope?.vis
+          ? (planScope.vis.focused ? planScope.vis.endIdx : Math.min(planScope.vis.endIdx, planDrawLimit))
+          : planDrawLimit;
+        for (let i = planStart; i < planEnd; i++) {
+          const s = planSegs[i];
+          if (!this._shouldDrawSegment(s, { isPlanCompare: true })) continue;
+          if (planScope?.vis && !this._matchesVisRange(i, s, planScope.opGroups, planScope.vis)) continue;
+          const isPlanPriorStage = planStageStart > 0 && i < planStageStart;
+          if (millRefFocusDim) {
+            ctx.globalAlpha = 0.12;
+          } else if (isPlanPriorStage) {
+            ctx.globalAlpha = s.kind === 'rapid' ? 0.08 : 0.14;
+          } else {
+            ctx.globalAlpha = s.kind === 'rapid' ? 0.20 : 0.40;
+          }
+          ctx.beginPath();
+          if (s.kind === 'rapid') {
+            ctx.strokeStyle = isDark ? 'rgba(245, 158, 11, 0.7)' : 'rgba(217, 119, 6, 0.7)';
+            ctx.lineWidth = 1.0;
+            ctx.setLineDash([4, 4]);
+          } else {
+            ctx.strokeStyle = isDark ? '#86efac' : '#16a34a';
+            ctx.lineWidth = 3.2;
+            ctx.setLineDash([]);
+          }
+          strokeMillSegment(ctx, project, s, 1);
+          ctx.stroke();
+        }
       }
-      for (let i = 0; i < planDrawLimit; i++) {
-        const s = planSegs[i];
-        if (s.kind === 'pause') continue;
-        if (!this.showToolpaths) continue;
-        if (s.kind === 'rapid' && !this.showRapids) continue;
-        const isPlanPriorStage = planStageStart > 0 && i < planStageStart;
-        if (millRefFocusDim) {
-          ctx.globalAlpha = 0.12;
-        } else if (isPlanPriorStage) {
-          ctx.globalAlpha = s.kind === 'rapid' ? 0.08 : 0.14;
+      const loopStart = showAnyPaths && vis ? vis.startIdx : 0;
+      const loopEnd = showAnyPaths && vis
+        ? (vis.focused ? vis.endIdx : Math.min(vis.endIdx, drawLimit))
+        : drawLimit;
+      for (let i = loopStart; i < loopEnd; i++) {
+        const s = segs[i];
+        if (!this._shouldDrawSegment(s)) continue;
+        if (showAnyPaths && vis && !s.collision && !this._matchesVisRange(i, s, opGroups, vis)) continue;
+
+        const isCurrent = (!vis || !vis.focused) && i === fullCount && fullCount < total;
+        const tEnd = isCurrent ? frac : 1;
+        const isPriorStage = activeStageStartSeg > 0 && i < activeStageStartSeg;
+
+        if (s.collision) {
+          ctx.globalAlpha = 1.0;
+        } else if (millRefFocusDim) {
+          ctx.globalAlpha = 0.18;
+        } else if (isPriorStage) {
+          ctx.globalAlpha = s.kind === 'rapid' ? 0.12 : 0.22;
         } else {
-          ctx.globalAlpha = s.kind === 'rapid' ? 0.20 : 0.40;
+          ctx.globalAlpha = 1.0;
         }
         ctx.beginPath();
-        if (s.kind === 'rapid') {
-          ctx.strokeStyle = isDark ? 'rgba(245, 158, 11, 0.7)' : 'rgba(217, 119, 6, 0.7)';
-          ctx.lineWidth = 1.0;
+        if (s.collision) {
+          ctx.strokeStyle = '#ef4444';
+          ctx.lineWidth = 2.8;
+          ctx.setLineDash([]);
+        } else if (s.kind === 'probe') {
+          ctx.strokeStyle = '#e879f9';
+          ctx.lineWidth = 2.0;
+          ctx.setLineDash([6, 3]);
+        } else if (s.kind === 'rapid') {
+          ctx.strokeStyle = isCompare ? 'rgba(245, 158, 11, 0.50)' : 'rgba(245, 158, 11, 0.62)';
+          ctx.lineWidth = 1.05;
           ctx.setLineDash([4, 4]);
+        } else if (s.kind === 'drill') {
+          ctx.strokeStyle = isCompare ? (isDark ? '#38bdf8' : '#0284c7') : '#38bdf8';
+          ctx.lineWidth = 1.7;
+          ctx.setLineDash([]);
         } else {
-          ctx.strokeStyle = isDark ? '#86efac' : '#16a34a';
-          ctx.lineWidth = 3.2;
+          ctx.strokeStyle = isCompare ? (isDark ? '#06b6d4' : '#0891b2') : '#22c55e';
+          ctx.lineWidth = isCompare ? 1.65 : 1.5;
           ctx.setLineDash([]);
         }
-        strokeMillSegment(ctx, project, s, 1);
+        const p1 = strokeMillSegment(ctx, project, s, tEnd);
         ctx.stroke();
-      }
-    }
-    for (let i = 0; i < drawLimit; i++) {
-      const s = segs[i];
-      if (s.kind === 'pause') continue;
-      if (!s.collision && !this.showToolpaths) continue;
-      if (s.kind === 'rapid' && !this.showRapids && !s.collision) continue;
 
-      const isCurrent = i === fullCount && fullCount < total;
-      const tEnd = isCurrent ? frac : 1;
-      const isPriorStage = activeStageStartSeg > 0 && i < activeStageStartSeg;
-
-      if (s.collision) {
-        ctx.globalAlpha = 1.0;
-      } else if (millRefFocusDim) {
-        ctx.globalAlpha = 0.18;
-      } else if (isPriorStage) {
-        ctx.globalAlpha = s.kind === 'rapid' ? 0.12 : 0.22;
-      } else {
-        ctx.globalAlpha = 1.0;
+        if (s.kind === 'probe') {
+          ctx.fillStyle = '#22d3ee';
+          ctx.beginPath();
+          ctx.arc(p1[0], p1[1], 3.0, 0, Math.PI * 2);
+          ctx.fill();
+        }
       }
-      ctx.beginPath();
-      if (s.collision) {
+      if (hasColls && showAnyPaths && vis && vis.scope !== 'setup') {
+        ctx.globalAlpha = 1.0;
         ctx.strokeStyle = '#ef4444';
         ctx.lineWidth = 2.8;
         ctx.setLineDash([]);
-      } else if (s.kind === 'probe') {
-        ctx.strokeStyle = '#e879f9';
-        ctx.lineWidth = 2.0;
-        ctx.setLineDash([6, 3]);
-      } else if (s.kind === 'rapid') {
-        ctx.strokeStyle = isCompare ? 'rgba(245, 158, 11, 0.50)' : 'rgba(245, 158, 11, 0.62)';
-        ctx.lineWidth = 1.05;
-        ctx.setLineDash([4, 4]);
-      } else if (s.kind === 'drill') {
-        ctx.strokeStyle = isCompare ? (isDark ? '#38bdf8' : '#0284c7') : '#38bdf8';
-        ctx.lineWidth = 1.7;
-        ctx.setLineDash([]);
-      } else {
-        ctx.strokeStyle = isCompare ? (isDark ? '#06b6d4' : '#0891b2') : '#22c55e';
-        ctx.lineWidth = isCompare ? 1.65 : 1.5;
-        ctx.setLineDash([]);
+        for (let i = 0; i < drawLimit; i++) {
+          if (i >= loopStart && i < loopEnd) continue;
+          const s = segs[i];
+          if (!s?.collision || s.kind === 'pause') continue;
+          const tEnd = i === fullCount && fullCount < total ? frac : 1;
+          ctx.beginPath();
+          strokeMillSegment(ctx, project, s, tEnd);
+          ctx.stroke();
+        }
       }
-      const p1 = strokeMillSegment(ctx, project, s, tEnd);
-      ctx.stroke();
-
-      if (s.kind === 'probe') {
-        ctx.fillStyle = '#22d3ee';
-        ctx.beginPath();
-        ctx.arc(p1[0], p1[1], 3.0, 0, Math.PI * 2);
-        ctx.fill();
-      }
+      ctx.restore();
     }
-    ctx.restore();
 
     // 6. Animated Shape-Accurate 3D Cutting Tool OR 3D Ruby-Tip Touch Probe
     //    (WebGL renders the depth-buffered 3D tool above; keep 2D draw only as non-WebGL fallback!)

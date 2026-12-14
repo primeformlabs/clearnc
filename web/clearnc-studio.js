@@ -3151,6 +3151,28 @@ export class ClearNCStudioElement extends HTMLElement {
         );
       },
     });
+
+    // Lightweight live cursor sync in Edit mode (Code/Both views): arrowing onto an operation
+    // line isolates that operation in the 3D visualizer when Toolpaths or Rapids are ON.
+    this._lastCursorFocusLine = 0;
+    this.editor?.textareaEl?.addEventListener('keyup', (e) => {
+      if (
+        e.key === 'ArrowUp' ||
+        e.key === 'ArrowDown' ||
+        e.key === 'ArrowLeft' ||
+        e.key === 'ArrowRight' ||
+        e.key === 'Home' ||
+        e.key === 'End' ||
+        e.key === 'PageUp' ||
+        e.key === 'PageDown'
+      ) {
+        const ln = Number(this.editor?.activeLine || 0);
+        if (ln > 0 && ln !== this._lastCursorFocusLine) {
+          this._lastCursorFocusLine = ln;
+          this._syncVisualizerFocusedLine(ln);
+        }
+      }
+    });
   }
 
   _initVisualizer() {
@@ -3501,6 +3523,9 @@ export class ClearNCStudioElement extends HTMLElement {
           this.editor.scrollToLine(lineNum, { focus: this._mode === 'edit', col: 1 });
           this.editor.setHighlightRange({ start: lineNum, end: lineNum });
         }
+        if (lineNum > 0) {
+          this._syncVisualizerFocusedLine(lineNum);
+        }
       },
       onSelectStep: (setupIndex, stepIndex, sourceLine, opts = {}) => {
         if (sourceLine > 0 && this.editor) {
@@ -3508,6 +3533,13 @@ export class ClearNCStudioElement extends HTMLElement {
           if (opts?.scrollToLine !== false) {
             this.editor.scrollToLine(sourceLine, { focus: false, col: 1 });
           }
+        }
+        if (this.visualizer && typeof this.visualizer.setFocusedOperation === 'function') {
+          this.visualizer.setFocusedOperation({
+            setupIndex: Number.isFinite(Number(setupIndex)) ? Number(setupIndex) : null,
+            stepIndex: Number.isFinite(Number(stepIndex)) ? Number(stepIndex) : null,
+            line: Number(sourceLine) > 0 ? Number(sourceLine) : null,
+          });
         }
       },
       onOmitAutoDefault: (lineNum, key, opKind) => {
@@ -4808,6 +4840,13 @@ export class ClearNCStudioElement extends HTMLElement {
           this._pendingVisualizerJump = null;
           if (pending.type === 'step') {
             this.visualizer.jumpToStep(pending.setupIndex, pending.stepIndex);
+            if (typeof this.visualizer.setFocusedOperation === 'function') {
+              this.visualizer.setFocusedOperation({
+                setupIndex: pending.setupIndex,
+                stepIndex: pending.stepIndex,
+                line: pending.focusOpLine > 0 ? pending.focusOpLine : null,
+              });
+            }
           } else if (pending.type === 'ref_axis') {
             this.visualizer.focusReferencingAxis(pending.setupIndex, pending.axis, {
               expandCard: true,
@@ -5510,14 +5549,18 @@ export class ClearNCStudioElement extends HTMLElement {
       });
     });
 
-    // Operation row click -> jump to exact op line & select step
+    // Operation row click -> jump to exact op line & select step + isolate op toolpath
     this.timelineListEl.querySelectorAll('[data-action="tl-select-op"]').forEach((btn) => {
       btn.addEventListener('click', (e) => {
         e.stopPropagation();
         const setupIndex = Number(btn.dataset.setupIdx);
         const stepIndex = Number(btn.dataset.stepIdx);
         const sourceLine = Number(btn.dataset.sourceLine);
-        this._selectStep(setupIndex, stepIndex, sourceLine, { openGcode: false, scrollEditor: false });
+        this._selectStep(setupIndex, stepIndex, sourceLine, {
+          openGcode: false,
+          scrollEditor: false,
+          focusOpLine: sourceLine,
+        });
         if (sourceLine > 0) {
           this.editor.scrollToLine(sourceLine, { focus: this._mode === 'edit', col: 1 });
         }
@@ -5567,7 +5610,12 @@ export class ClearNCStudioElement extends HTMLElement {
     });
   }
 
-  _selectStep(setupIndex, stepIndex, fallbackSourceLine, { openGcode = false, scrollEditor = true } = {}) {
+  _selectStep(
+    setupIndex,
+    stepIndex,
+    fallbackSourceLine,
+    { openGcode = false, scrollEditor = true, focusOpLine = null } = {}
+  ) {
     const entries = this.lastCompile?.source_map?.entries || [];
     const trace = entries.find(
       (e) => e.setup_index === setupIndex && e.step_index === stepIndex
@@ -5597,11 +5645,24 @@ export class ClearNCStudioElement extends HTMLElement {
     this._renderOrMarkDirty('timeline');
     this._renderOrMarkDirty('gcode');
 
+    const focusLineNum = Number(focusOpLine) > 0 ? Number(focusOpLine) : null;
     if (this.visualizer) {
       if (this._dirtyPanels.visualize) {
-        this._pendingVisualizerJump = { type: 'step', setupIndex, stepIndex };
+        this._pendingVisualizerJump = {
+          type: 'step',
+          setupIndex,
+          stepIndex,
+          focusOpLine: focusLineNum,
+        };
       } else {
         this.visualizer.jumpToStep(setupIndex, stepIndex);
+        if (typeof this.visualizer.setFocusedOperation === 'function') {
+          this.visualizer.setFocusedOperation({
+            setupIndex,
+            stepIndex,
+            line: focusLineNum,
+          });
+        }
       }
     }
 
@@ -5625,12 +5686,36 @@ export class ClearNCStudioElement extends HTMLElement {
     );
   }
 
+  _syncVisualizerFocusedLine(lineNum) {
+    if (!this.visualizer || typeof this.visualizer.setFocusedOperation !== 'function') return;
+    const ln = Number(lineNum);
+    if (!Number.isFinite(ln) || ln <= 0) return;
+    let setupIndex = null;
+    let stepIndex = null;
+    for (const su of this.programCtx?.setups || []) {
+      for (const st of su.steps || []) {
+        if (ln >= st.line && ln <= st.endLine) {
+          setupIndex = su.index;
+          stepIndex = st.index;
+          break;
+        }
+      }
+      if (stepIndex !== null) break;
+    }
+    this.visualizer.setFocusedOperation({ setupIndex, stepIndex, line: ln });
+  }
+
   _traceFromClearNCLine(lineNum) {
+    this._lastCursorFocusLine = Number(lineNum) || 0;
     // Find which ClearNC step contains `lineNum` (never scroll the editor on in-editor click!)
     for (const su of this.programCtx.setups) {
       for (const st of su.steps) {
         if (lineNum >= st.line && lineNum <= st.endLine) {
-          this._selectStep(su.index, st.index, st.line, { openGcode: false, scrollEditor: false });
+          this._selectStep(su.index, st.index, st.line, {
+            openGcode: false,
+            scrollEditor: false,
+            focusOpLine: lineNum,
+          });
           return;
         }
       }
@@ -5672,6 +5757,7 @@ export class ClearNCStudioElement extends HTMLElement {
     this.selectedTrace = null;
     this._mobileGcodeTraceExplicit = false;
     this.editor.setHighlightRange(null);
+    this.visualizer?.clearFocusedOperation?.({ render: true });
     this._renderOrMarkDirty('timeline');
     this._renderOrMarkDirty('gcode');
   }
