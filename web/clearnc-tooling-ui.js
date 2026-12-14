@@ -103,7 +103,17 @@ function fmtToolGeometry(tool, flavor) {
   const bits = [`Ø${tool.diameter_mm}mm`, `${tool.flutes}F`, `FL ${tool.flute_length_mm}`, `reach ${tool.reach_mm}`];
   if (tool.angle_deg) bits.push(`${tool.angle_deg}°`);
   if (tool.pitch_mm) bits.push(`P${tool.pitch_mm}`);
-  bits.push(tool.tool_material === 'hss' ? 'HSS' : tool.tool_material === 'indexable' ? 'Indexable' : 'Carbide');
+  const matBadge =
+    tool.tool_material === 'hss'
+      ? 'HSS (M2)'
+      : tool.tool_material === 'hss_co'
+        ? 'HSS-Co'
+        : tool.tool_material === 'coated_carbide'
+          ? 'Coated Carbide'
+          : tool.tool_material === 'indexable'
+            ? 'Indexable'
+            : 'Carbide';
+  bits.push(matBadge);
   return bits.join(' · ');
 }
 
@@ -2086,6 +2096,8 @@ export function openStepImportModal(
         evaluationDepth: state.evaluationDepth,
         splitLatheSetups: state.splitLatheSetups,
         includeCadMesh: state.includeCadMesh,
+        strictOwnedTools: Boolean(crib && Array.isArray(crib.tools) && crib.tools.length > 0),
+        optionalStop: true,
       });
 
       const response = await providerClient.evaluateStep(file.bytes, request, {

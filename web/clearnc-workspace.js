@@ -916,9 +916,9 @@ export class ClearNCWorkspace {
     }
 
     const starters = createDefaultToolCribs();
+    const existingFlavors = new Set(Array.from(this._toolCribs.values()).map((c) => c.flavor));
     for (const starter of starters) {
-      const hasFlavor = Array.from(this._toolCribs.values()).some((c) => c.flavor === starter.flavor);
-      if (!hasFlavor) {
+      if (!existingFlavors.has(starter.flavor)) {
         this._toolCribs.set(starter.id, starter);
         await this._adapter.putToolCrib(starter).catch(() => {});
       }

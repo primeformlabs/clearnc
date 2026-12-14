@@ -20,6 +20,10 @@ const repoRoot = path.resolve(__dirname, '..');
 const webDir = path.join(repoRoot, 'web');
 
 import {
+  TOOL_MATERIALS,
+  normalizeToolMaterial,
+  sanitizeMillTool,
+  createInternalShopM80MillCrib,
   createDefaultToolCribs,
   createDefaultSetupPresets,
   validateTool,
@@ -556,6 +560,49 @@ async function runTests() {
   assert.ok(millMismatchDev.millCellStatus.some((v) => v === 1), 'Mismatched millCellStatus must contain uncut (=1) cells');
   assert.ok(millMismatchDev.millCellStatus.some((v) => v === 2), 'Mismatched millCellStatus must contain overcut (=2) cells');
   assert.ok(millMismatchDev.millCellStatus.some((v) => v === 0), 'Mismatched millCellStatus must keep matched (=0) cells');
+
+  // 8. Tool substrate separation (Plain M2 HSS vs Cobalt HSS vs Coated Carbide vs Indexable) & M80 Shop Crib
+  const matIds = TOOL_MATERIALS.map((m) => m.id);
+  assert.ok(matIds.includes('hss') && matIds.includes('hss_co') && matIds.includes('coated_carbide') && matIds.includes('indexable'));
+  assert.equal(normalizeToolMaterial('hss_co'), 'hss_co');
+  assert.equal(normalizeToolMaterial('cobalt'), 'hss_co');
+  assert.equal(normalizeToolMaterial('coated_carbide'), 'coated_carbide');
+  assert.equal(normalizeToolMaterial('hss'), 'hss');
+
+  const hssCoDrill = sanitizeMillTool({
+    assembly_id: 'DR-CO-8',
+    category: 'drill_bit',
+    diameter_mm: 8,
+    tool_material: 'hss_co',
+    depth_ref: 'full_dia',
+    comp_mode: 'wear',
+  });
+  assert.equal(hssCoDrill.tool_material, 'hss_co', 'Cobalt HSS must NOT be coerced to carbide');
+  assert.equal(hssCoDrill.depth_ref, 'full_dia');
+  assert.equal(hssCoDrill.comp_mode, 'wear');
+
+  const m80Crib = createInternalShopM80MillCrib();
+  assert.equal(m80Crib.machineId, 'mitsubishi_m80');
+  assert.equal(m80Crib.tools.length, 11);
+  for (const t of m80Crib.tools) {
+    const v = validateTool(t, 'mill_3axis');
+    assert.equal(v.valid, true, `M80 shop tool ${t.assembly_id} invalid: ${v.errors.join('; ')}`);
+  }
+  const drill65 = m80Crib.tools.find((t) => t.assembly_id === 'drill_65');
+  assert.ok(drill65 && drill65.tool_material === 'hss' && drill65.depth_ref === 'full_dia' && drill65.angle_deg === 118);
+  const face63 = m80Crib.tools.find((t) => t.assembly_id === 'face_63');
+  assert.ok(face63 && face63.tool_material === 'indexable' && face63.max_step_over_pct === 60 && face63.center_cutting === false);
+  const strictReq = buildStepEvalRequest({
+    partName: 'mocha_plate.step',
+    materialFamily: 'stainless',
+    materialGrade: 'SS304',
+    controller: 'mitsubishi_m80',
+    tools: m80Crib.tools,
+    strictOwnedTools: true,
+    optionalStop: true,
+  });
+  assert.equal(strictReq.strict_owned_tools, true);
+  assert.equal(strictReq.optional_stop, true);
 
   console.log(
     'STEP Provider & Tooling Infrastructure tests OK: starters, JSON round-trip, workspace persistence, zero-import WASM C-ABI fixture (ok + err), v0.2.0 cad_mesh preview/overlay/deviation analysis (latheDiff + millCellStatus), and live clearnc.wasm decoupled T/H/D (T14/H24 & T0717) verified (0 errors, 0 crashes, 0 gouges).'
