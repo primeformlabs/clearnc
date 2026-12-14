@@ -329,8 +329,8 @@ fn mocha03_sus304_four_variants_audit_hem_sliver_reposition_and_volume_parity() 
         .parse()
         .expect("numeric step_down");
     assert!(
-        sd_val_d >= 6.0 && sd_val_d <= 10.0,
-        "Variant D must select deep deflection-coupled HEM step_down (~7.4mm), got {sd_val_d}mm"
+        sd_val_d >= 14.0 && sd_val_d <= 24.0,
+        "Variant D must select deep open-pocket distributed-deflection HEM step_down (~18.5mm), got {sd_val_d}mm"
     );
     // RCT 1.40x must be ON in Variant D (430 * 1.4003 ≈ 602.1 mm/min)
     assert!(
@@ -361,10 +361,10 @@ fn mocha03_sus304_four_variants_audit_hem_sliver_reposition_and_volume_parity() 
     // -------------------------------------------------------------------------
     // Fix 3 (P1): Zero Phantom Micro-Sliver Z-Levels
     // -------------------------------------------------------------------------
-    assert_eq!(mb.z_levels.len(), 5, "Variant B should have 5 clean Z-levels: {:?}", mb.z_levels);
-    assert_eq!(md.z_levels.len(), 5, "Variant D should have 5 clean Z-levels: {:?}", md.z_levels);
+    assert_eq!(mb.z_levels.len(), 2, "Variant B should have 2 clean deep-flute HEM Z-levels: {:?}", mb.z_levels);
+    assert_eq!(md.z_levels.len(), 2, "Variant D should have 2 clean deep-flute HEM Z-levels: {:?}", md.z_levels);
     assert!(
-        mb.last_pass_mm >= 5.0 && md.last_pass_mm >= 5.0,
+        mb.last_pass_mm >= 14.0 && md.last_pass_mm >= 14.0,
         "No micro-sliver last pass allowed: B={:.3}mm, D={:.3}mm",
         mb.last_pass_mm,
         md.last_pass_mm
@@ -438,7 +438,7 @@ fn mocha03_sus304_four_variants_audit_hem_sliver_reposition_and_volume_parity() 
     assert_eq!(recipe_d.strategy, "HEM Adaptive + RCT");
     assert!(recipe_d.rct_active);
     assert_eq!(recipe_d.rct_factor, Some(1.4));
-    assert_eq!(recipe_d.z_levels, Some(5));
+    assert_eq!(recipe_d.z_levels, Some(2));
     let so_d = recipe_d.params.iter().find(|p| p.key == "step_over").expect("step_over param D");
     assert_eq!(so_d.origin, "auto");
     assert!(!so_d.inline_removable);
@@ -446,7 +446,7 @@ fn mocha03_sus304_four_variants_audit_hem_sliver_reposition_and_volume_parity() 
     let sd_d = recipe_d.params.iter().find(|p| p.key == "step_down").expect("step_down param D");
     assert_eq!(sd_d.origin, "auto");
     assert!(!sd_d.inline_removable);
-    assert_eq!(sd_d.value, "7.40 mm");
+    assert_eq!(sd_d.value, "18.50 mm");
 
     let recipe_c = audit_c.ops[0]
         .resolved_recipe
