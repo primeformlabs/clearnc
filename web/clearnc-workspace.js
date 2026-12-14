@@ -16,6 +16,7 @@
  */
 
 import {
+  createInternalShopM80MillCrib,
   createDefaultToolCribs,
   createDefaultSetupPresets,
   sanitizeToolCrib,
@@ -1738,9 +1739,9 @@ export class ClearNCWorkspace {
 
   _ensureFlavorStartersInMemory() {
     const starters = createDefaultToolCribs();
+    const existingFlavors = new Set(Array.from(this._toolCribs.values()).map((c) => c.flavor));
     for (const starter of starters) {
-      const hasFlavor = Array.from(this._toolCribs.values()).some((c) => c.flavor === starter.flavor);
-      if (!hasFlavor) {
+      if (!existingFlavors.has(starter.flavor)) {
         this._toolCribs.set(starter.id, starter);
       }
     }
@@ -2091,6 +2092,32 @@ export class ClearNCWorkspace {
       this._captureLocalToolsSnapshot();
     }
     const out = this.getToolCrib(starter.id);
+    this._emit({ type: 'tool_crib_save', crib: out });
+    return out;
+  }
+
+  /**
+   * Load the built-in physical shop preset crib (default: Internal Shop M80 VMC / MOCHA Crib)
+   * and persist it locally or sync it to the active Company/Team workspace.
+   */
+  async loadShopPresetCrib(presetId = 'crib_shop_m80_mill_3axis') {
+    await this._ensureInit();
+    this._assertCompanyToolsWritable();
+    const preset =
+      presetId === 'crib_shop_m80_mill_3axis'
+        ? createInternalShopM80MillCrib()
+        : createDefaultToolCribs().find((c) => c.id === presetId);
+    if (!preset) return null;
+    this._toolCribs.set(preset.id, preset);
+    this._activeToolCribIds[preset.flavor] = preset.id;
+    if (this._companyToolsCtx) {
+      await this._persistCompanyToolsSync();
+    } else {
+      await this._adapter.putToolCrib(preset);
+      await this._adapter.putState('activeToolCribIds', { ...this._activeToolCribIds });
+      this._captureLocalToolsSnapshot();
+    }
+    const out = this.getToolCrib(preset.id);
     this._emit({ type: 'tool_crib_save', crib: out });
     return out;
   }

@@ -244,15 +244,22 @@ await runTest('ClearNCWorkspace: company mode isolates local storage, prevents c
   await ws.resetStarterToolCrib('lathe');
   assert.equal(syncSavesA.length, 4);
 
+  const m80Loaded = await ws.loadShopPresetCrib('crib_shop_m80_mill_3axis');
+  assert.equal(m80Loaded.tools.length, 11);
+  assert.equal(m80Loaded.tools.find((t) => t.assembly_id === 'drill_65')?.tool_material, 'hss');
+  assert.equal(m80Loaded.tools.find((t) => t.assembly_id === 'face_63')?.max_step_over_pct, 60);
+  assert.equal(syncSavesA.length, 5);
+  assert.equal(syncSavesA.at(-1).activeToolCribIds.mill_3axis, 'crib_shop_m80_mill_3axis');
+
   await ws.saveSetupPresets({
     ...ws.getSetupPresets(),
     material: { family: 'titanium', grade: 'Ti-6Al-4V', customGrade: 'Acme-Ti' },
   });
-  assert.equal(syncSavesA.length, 5);
+  assert.equal(syncSavesA.length, 6);
   assert.equal(syncSavesA.at(-1).setupPresets.material.grade, 'Ti-6Al-4V');
 
   await ws.resetSetupPresets();
-  assert.equal(syncSavesA.length, 6);
+  assert.equal(syncSavesA.length, 7);
   assert.equal(syncSavesA.at(-1).setupPresets.material.grade, 'AL6061-T6');
 
   // Confirm underlying local adapter STILL has ONLY the user's personal local crib & presets!
