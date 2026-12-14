@@ -4,22 +4,22 @@
  * live validation/compilation, G-code inspection, and bidirectional step traceability.
  */
 
-import { STUDIO_CSS } from './clearnc-styles.js?v=0.25.6';
+import { STUDIO_CSS } from './clearnc-styles.js?v=0.25.7';
 import {
   CONTROLLERS_BY_FLAVOR,
   FALLBACK_SCHEMA,
   FALLBACK_EXAMPLES,
   NEW_TEMPLATES,
   normalizeSchema,
-} from './clearnc-schema.js?v=0.25.6';
+} from './clearnc-schema.js?v=0.25.7';
 import {
   escapeHtml,
   highlightGcodeLine,
   extractProgramContext,
-} from './clearnc-highlighter.js?v=0.25.6';
-import { ClearNCEditor } from './clearnc-editor.js?v=0.25.6';
-import { ClearNCVisualizer } from './clearnc-visualizer.js?v=0.25.6';
-import * as ClearNCWasm from './clearnc-wasm.js?v=0.25.6';
+} from './clearnc-highlighter.js?v=0.25.7';
+import { ClearNCEditor } from './clearnc-editor.js?v=0.25.7';
+import { ClearNCVisualizer } from './clearnc-visualizer.js?v=0.25.7';
+import * as ClearNCWasm from './clearnc-wasm.js?v=0.25.7';
 import {
   ClearNCWorkspace,
   parseImportedCncFile,
@@ -33,24 +33,24 @@ import {
   saveFilesPanelWidth,
   clearSavedFilesPanelWidth,
   resolveEffectiveFilesPanelWidth,
-} from './clearnc-workspace.js?v=0.25.6';
-import { openReviewSubmitModal } from './clearnc-review-submit.js?v=0.25.6';
+} from './clearnc-workspace.js?v=0.25.7';
+import { openReviewSubmitModal } from './clearnc-review-submit.js?v=0.25.7';
 import {
   formatCertificationBadgeState,
   hasReportableVerificationFailure,
   openCertificationModal,
   submitVerificationFailureToGitHub,
-} from './clearnc-certify.js?v=0.25.6';
+} from './clearnc-certify.js?v=0.25.7';
 import {
   buildToolOffsetsMap,
   buildToolReferencedOverrides,
   extractDeclaredToolReferencedMap,
-} from './clearnc-tooling.js?v=0.25.6';
-import { ClearNCStepProviderClient } from './clearnc-step-provider.js?v=0.25.6';
+} from './clearnc-tooling.js?v=0.25.7';
+import { ClearNCStepProviderClient } from './clearnc-step-provider.js?v=0.25.7';
 import {
   openToolsAndSetupModal,
   openStepImportModal,
-} from './clearnc-tooling-ui.js?v=0.25.6';
+} from './clearnc-tooling-ui.js?v=0.25.7';
 import {
   ClearNCHealthPanel,
   patchClearncSourceOps,
@@ -62,7 +62,7 @@ import {
   computeAutoAllImpactSummary,
   computeOpWhatIfComparison,
   updateHealthTabBadge,
-} from './clearnc-health.js?v=0.25.6';
+} from './clearnc-health.js?v=0.25.7';
 import {
   stripRedundantSetupPrefix,
   formatSetupHeaderTitle,
@@ -78,12 +78,12 @@ import {
   sortDiagnosticsBySetup,
   normalizeVizHudStepText,
   formatVizSetupButton,
-} from './clearnc-hierarchy.js?v=0.25.6';
-import { ClearNCDropzone } from './clearnc-dropzone.js?v=0.25.6';
+} from './clearnc-hierarchy.js?v=0.25.7';
+import { ClearNCDropzone } from './clearnc-dropzone.js?v=0.25.7';
 import {
   openVisualOrienterModal,
   patchSetupOrientationInSource,
-} from './clearnc-orienter.js?v=0.25.6';
+} from './clearnc-orienter.js?v=0.25.7';
 import {
   TeamWorkspaceClient,
   TeamConflictError,
@@ -98,8 +98,8 @@ import {
   resolveTeamDropTarget,
   computeLineDiff,
   decideRemoteFileUpdateAction,
-} from './clearnc-team.js?v=0.25.6';
-import { installClearNCDevApi } from './clearnc-dev-api.js?v=0.25.6';
+} from './clearnc-team.js?v=0.25.7';
+import { installClearNCDevApi } from './clearnc-dev-api.js?v=0.25.7';
 import {
   CNC_QUICK_SYMBOLS,
   MOBILE_SUBSHEET_TITLES,
@@ -109,7 +109,7 @@ import {
   normalizeMobileSubsheet,
   insertQuickSymbolAtSelection,
   resolveDefaultSimulationResolution,
-} from './clearnc-mobile.js?v=0.25.6';
+} from './clearnc-mobile.js?v=0.25.7';
 
 function formatCycleTime(seconds) {
   if (seconds === null || seconds === undefined || Number.isNaN(seconds)) return '—';
@@ -1511,7 +1511,7 @@ export class ClearNCStudioElement extends HTMLElement {
             <div class="brand">
               <span>ClearNC</span>
               <span class="brand-sub">Studio</span>
-              <a class="version-pill" href="./changelog.html" title="ClearNC v0.25.6 Release Notes">v0.25.6</a>
+              <a class="version-pill" href="./changelog.html" title="ClearNC v0.25.7 Release Notes">v0.25.7</a>
               <a class="cloud-brand-credit" data-el="cloud-brand-credit" style="display:none;" target="_blank" rel="noopener noreferrer"></a>
             </div>
             <span class="flavor-badge" data-flavor="mill_3axis">3-AXIS MILL</span>
@@ -1955,7 +1955,7 @@ export class ClearNCStudioElement extends HTMLElement {
               <div class="m-drawer-head">
                 <div class="m-drawer-brand">
                   <span class="m-drawer-title">ClearNC Studio</span>
-                  <span class="m-drawer-ver">v0.25.6</span>
+                  <span class="m-drawer-ver">v0.25.7</span>
                 </div>
                 <button type="button" class="m-drawer-close" data-m-action="close-drawer" aria-label="Close menu">&times;</button>
               </div>
@@ -7709,7 +7709,7 @@ export class ClearNCStudioElement extends HTMLElement {
       [];
     const version = this.schema?.engine_version
       ? `v${this.schema.engine_version}`
-      : 'v0.25.6';
+      : 'v0.25.7';
     const fallbackBase = (this._activeExampleId || this.programCtx.programName || 'program').replace(/[^A-Za-z0-9_-]/g, '_');
 
     return {

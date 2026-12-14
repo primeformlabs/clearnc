@@ -1325,11 +1325,16 @@ fn evaluate_lathe_op(
                 eff_doc_mm = doc_val;
             }
             let (d_opt_min, d_opt_max) = fam.lathe_doc_window(kind, nose_rad);
+            let hole_depth = q_val(op.fields.get("depth"), &[Dimension::Length]).unwrap_or(0.0);
             let (mut d_st, mut d_nt) = if dk == "peck" && is_udrill {
-                (
-                    "high".to_string(),
-                    Some("Pecking chips/breaks indexable U-drill inserts — omit peck and use continuous feed with through-spindle coolant".to_string()),
-                )
+                if hole_depth <= 1e-6 || doc_val < hole_depth - 1e-6 {
+                    (
+                        "high".to_string(),
+                        Some("Pecking chips/breaks indexable U-drill inserts — omit peck and use continuous feed with through-spindle coolant".to_string()),
+                    )
+                } else {
+                    ("optimal".to_string(), None)
+                }
             } else {
                 evaluate_band(doc_val, d_opt_min, d_opt_max, "Depth of cut", fam.display_name())
             };
@@ -2381,11 +2386,26 @@ fn evaluate_milling_op(
                 }
                 ap_max = (ap_max * derate).max(ap_min + 0.15);
             }
+            let hole_depth = q_val(op.fields.get("depth"), &[Dimension::Length])
+                .or_else(|| {
+                    match (
+                        q_val(op.fields.get("z_top"), &[Dimension::Length]),
+                        q_val(op.fields.get("z_bottom"), &[Dimension::Length]),
+                    ) {
+                        (Some(zt), Some(zb)) => Some((zt - zb).abs()),
+                        _ => None,
+                    }
+                })
+                .unwrap_or(0.0);
             let (d_st, d_nt) = if dk == "peck" && is_udrill {
-                (
-                    "high".to_string(),
-                    Some("Pecking chips/breaks indexable U-drill inserts — omit peck and use continuous feed with through-spindle coolant".to_string()),
-                )
+                if hole_depth <= 1e-6 || val < hole_depth - 1e-6 {
+                    (
+                        "high".to_string(),
+                        Some("Pecking chips/breaks indexable U-drill inserts — omit peck and use continuous feed with through-spindle coolant".to_string()),
+                    )
+                } else {
+                    ("optimal".to_string(), None)
+                }
             } else if dk == "peck"
                 && matches!(fam, MaterialFamily::Stainless | MaterialFamily::Titanium)
                 && matches!(substrate, "hss" | "hss_oxide")

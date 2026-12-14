@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.25.6" />
+  <link rel="stylesheet" href="./landing.css?v=0.25.7" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.25.6</span>
+        <span class="brand-tag">v0.25.7</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.25.6
+            Release Notes &middot; ClearNC v0.25.7
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -83,7 +83,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 67 of 67 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 68 of 68 releases</span>
         </div>
       </div>
     </section>
@@ -125,8 +125,37 @@
           </article>
           -->
 
-          <!-- ===== v0.25.6 (LATEST): Deep-Flute HEM Side-Facing & End-Mill Bottom-Tip Wear Protection ===== -->
-          <article id="v0.25.6" class="release-entry latest" data-categories="gcode sim language">
+          <!-- ===== v0.25.7 (LATEST): Open-Pocket Deep-Flute HEM Physics, Open-Air Entry & Drill Peck-vs-Depth Guard ===== -->
+          <article id="v0.25.7" class="release-entry latest" data-categories="gcode sim language">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.25.7" target="_blank" rel="noopener noreferrer">v0.25.7</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 14, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-gcode">Open-Pocket HEM</span>
+                <span class="release-tag tag-language">Drill Peck Guard</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Deep-Flute HEM &amp; Drilling Safety</span>
+                  <h2>Open-Pocket Deep-Flute HEM Physics, Open-Air Entry &amp; Drill Peck-vs-Depth Guard</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge improved">Improved</span><span><strong>Open-Pocket Deep-Flute HEM Physics &amp; Unified Deflection:</strong> Auto-Defaults and Process Health now share a unified distributed-load deflection model for low-immersion solid endmill HEM cuts (load centroid shifted to the engaged flute midpoint with realistic <code>0.45</code> radial force ratio and Radial Chip Thinning feed boost), upgrading deep open pockets from 4&ndash;5 shallow passes to 2 full-flute HEM passes (~2&times; faster cycle time) while preserving conservative multi-pass protection on closed/blind pockets.</span></li>
+                <li><span class="change-badge improved">Improved</span><span><strong>Open-Air Outside Entry for Open Pockets:</strong> Auto-entry now detects open-air stock boundaries and enters horizontally from outside the stock instead of wasting cycle time on unnecessary helical ramps inside open cavities, while keeping safe helical/ramp entry for closed pockets.</span></li>
+                <li><span class="change-badge improved">Improved</span><span><strong>Drill &amp; U-Drill Peck-vs-Depth Guard &amp; Single-Pass G-Code:</strong> When a programmed <code>peck</code> depth is greater than or equal to total hole <code>depth</code> (no actual multi-peck cycle occurs), ClearNC now suppresses false <code>udrill_peck_discouraged</code> / <code>mill_drill_peck_too_deep</code> warnings, reports Optimal green health on the Load &amp; Health card, and compiles clean single-pass continuous plunges (<code>G01</code> on Lathe/Mill-Turn, <code>G81</code> on Mill) instead of unnecessary <code>G74</code>/<code>G83</code> cycles, while preserving full multi-peck warnings and cycles whenever <code>peck &lt; depth</code>.</span></li>
+                <li><span class="change-badge verified">Verified</span><span>Full verification across 122 Rust test suites, all JS Studio/UI/WASM test suites, <code>v0.25.7</code> zero-import WASM Studio verification (55/55 machines, 19/19 examples, 32/32 JS syntax, 17/17 Team Client, 9/9 Mobile/PWA), and 30/30 Team backend tests.</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html">Open ClearNC Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.25.6: Deep-Flute HEM Side-Facing & End-Mill Bottom-Tip Wear Protection ===== -->
+          <article id="v0.25.6" class="release-entry" data-categories="gcode sim language">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.25.6" target="_blank" rel="noopener noreferrer">v0.25.6</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 14, 2026</span>
@@ -138,7 +167,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; High-Efficiency Facing &amp; Tool Life</span>
+                  <span class="release-kicker">High-Efficiency Facing &amp; Tool Life</span>
                   <h2>Deep-Flute HEM Side-Facing &amp; End-Mill Bottom-Tip Wear Protection</h2>
                 </div>
               </div>
@@ -2723,7 +2752,7 @@
           <span class="brand">
             <span>ClearNC</span>
           </span>
-          <span>v0.25.6 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
+          <span>v0.25.7 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
         </div>
 
         <div class="footer-links">
@@ -2738,6 +2767,6 @@
     </div>
   </footer>
 
-  <script src="./landing.js?v=0.25.6"></script>
+  <script src="./landing.js?v=0.25.7"></script>
 </body>
 </html>

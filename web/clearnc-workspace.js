@@ -20,7 +20,7 @@ import {
   createDefaultSetupPresets,
   sanitizeToolCrib,
   sanitizeSetupPresets,
-} from './clearnc-tooling.js?v=0.25.6';
+} from './clearnc-tooling.js?v=0.25.7';
 
 export const WORKSPACE_DB_NAME = 'clearnc_studio_v1';
 export const WORKSPACE_DB_VERSION = 2;

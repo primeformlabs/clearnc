@@ -795,15 +795,60 @@ setup "Op 1" {{
                 gc.contains("G01 Z-4."),
                 "Lathe single-pass U-drill ({controller}) should emit clean G01 Z-4. continuous plunge!\n{gc}"
             );
+            let health = res.process_health.as_ref().expect("lathe process_health");
+            let op_h = health.ops.iter().find(|o| o.op_kind == "drill").expect("lathe drill health");
+            let doc_g = op_h.doc.as_ref().expect("lathe peck gauge");
+            assert_eq!(
+                doc_g.status, "optimal",
+                "Lathe U-drill single-pass (depth={depth_mm}, peck={peck_mm}) peck gauge must be optimal, got {:?} ({:?})",
+                doc_g.status, doc_g.note
+            );
         }
     }
 
-    // peck (7mm) < depth (20mm): actual multi-peck WILL occur -> MUST still warn udrill_peck_discouraged & emit G74!
+    // Optimal U-drill speed/feed with depth=4mm, peck=7mm must report overall health "optimal" (green card!)
+    let optimal_shallow = r#"
+clearnc v1
+program "UDrill_Lathe_Optimal_Health" {
+  flavor: lathe
+  units: metric
+  material: "1045 Carbon Steel"
+}
+stock { form: round_bar, dia: 50mm, length: 60mm }
+tools {
+  tool drill_20 { station: 1, type: u_drill, dia: 20mm, max_depth: 60mm, reach: 65mm }
+}
+safety { max_spindle: 3500 rpm, safe_index: (dia 120mm, z 30mm), clearance_rad: 2mm, clearance_z: 2mm }
+setup "Op 1" {
+  workholding { chuck: hard_3jaw, grip_len: 18mm, jaw_face_z: -42mm }
+  datum { z_zero: finished_front_face }
+  step "Recess U-Drill" {
+    drill { tool: drill_20, depth: 4mm, peck: 7mm, speed: 2400 rpm, feed: 0.10 mm/rev, coolant: through_spindle }
+  }
+}
+"#;
+    let res_opt = clearnc::compile_program(optimal_shallow, Some("fanuc_lathe"), None, None);
+    assert!(res_opt.ok, "Optimal shallow U-drill failed: {:?}", res_opt.validation.diagnostics);
+    let h_opt = res_opt.process_health.as_ref().expect("process_health");
+    assert_eq!(
+        h_opt.ops[0].overall_status, "optimal",
+        "Lathe U-drill depth=4mm peck=7mm with optimal speed/feed must report overall_status == optimal, got {:?} (doc={:?})",
+        h_opt.ops[0].overall_status, h_opt.ops[0].doc
+    );
+
+    // peck (7mm) < depth (20mm): actual multi-peck WILL occur -> MUST still warn udrill_peck_discouraged, flag health high & emit G74!
     let res_deep = clearnc::compile_program(&make_src(20.0, 7.0), Some("fanuc_lathe"), None, None);
     assert!(res_deep.ok);
     assert!(
         has_warning(&res_deep.validation, "udrill_peck_discouraged"),
         "Lathe U-drill depth=20mm peck=7mm MUST still emit udrill_peck_discouraged warning!"
+    );
+    let h_deep = res_deep.process_health.as_ref().expect("deep process_health");
+    let doc_deep = h_deep.ops[0].doc.as_ref().expect("deep peck gauge");
+    assert_eq!(
+        doc_deep.status, "high",
+        "Lathe U-drill depth=20mm peck=7mm peck gauge MUST still be flagged high, got {:?}",
+        doc_deep.status
     );
     let gc_deep = all_gcode_text(&res_deep);
     assert!(
@@ -860,14 +905,32 @@ setup "Op 1" (axis: +Z) {{
         let gc = all_gcode_text(&res);
         assert!(gc.contains("G81"), "Mill single-pass U-drill must emit G81!\n{gc}");
         assert!(!gc.contains("G83") && !gc.contains("G73"), "Mill single-pass U-drill must NOT emit G83/G73!\n{gc}");
+        let h_mill = res.process_health.as_ref().expect("mill process_health");
+        assert_eq!(
+            h_mill.ops[0].doc.as_ref().expect("mill peck gauge").status,
+            "optimal",
+            "Mill U-drill single-pass (depth={depth_mm}, peck={peck_mm}) peck gauge must be optimal"
+        );
+        assert_eq!(
+            h_mill.ops[0].overall_status,
+            "optimal",
+            "Mill U-drill single-pass (depth={depth_mm}, peck={peck_mm}) overall health must be optimal, got {:?}",
+            h_mill.ops[0]
+        );
     }
 
-    // Mill U-drill: depth=20mm, peck=7mm -> MUST still warn udrill_peck_discouraged & emit G83/G73
+    // Mill U-drill: depth=20mm, peck=7mm -> MUST still warn udrill_peck_discouraged, flag health high & emit G83/G73
     let res_mill_deep = clearnc::compile_program(&make_mill_src(20.0, 7.0), Some("fanuc_mill"), None, None);
     assert!(res_mill_deep.ok);
     assert!(
         has_warning(&res_mill_deep.validation, "udrill_peck_discouraged"),
         "Mill U-drill depth=20mm peck=7mm MUST still emit udrill_peck_discouraged!"
+    );
+    let h_mill_deep = res_mill_deep.process_health.as_ref().expect("mill deep process_health");
+    assert_eq!(
+        h_mill_deep.ops[0].doc.as_ref().expect("mill deep peck gauge").status,
+        "high",
+        "Mill U-drill depth=20mm peck=7mm peck gauge MUST still be flagged high"
     );
     let gc_mill_deep = all_gcode_text(&res_mill_deep);
     assert!(
