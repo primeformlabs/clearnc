@@ -2501,7 +2501,7 @@ export function createTeamServer(options = {}) {
           }
         }
 
-        // ---- Shared Team Tool Cribs ----
+        // ---- Shared Team Tool Cribs & Setup Presets ----
 
         if (pathname === "/api/team/cribs" && method === "GET") {
           const teamId = (url.searchParams.get("teamId") || "").trim();
@@ -2547,8 +2547,16 @@ export function createTeamServer(options = {}) {
             });
           }
           const cribPayload = body.crib !== undefined ? body.crib : body.payload;
-          if (cribPayload === undefined) {
-            return sendJson(res, 400, { error: "invalid_crib", message: "crib payload is required." });
+          if (
+            cribPayload === undefined ||
+            cribPayload === null ||
+            typeof cribPayload !== "object" ||
+            Array.isArray(cribPayload)
+          ) {
+            return sendJson(res, 400, {
+              error: "invalid_crib",
+              message: "crib payload must be a JSON object.",
+            });
           }
           const payloadJson = JSON.stringify(cribPayload);
           if (Buffer.byteLength(payloadJson, "utf8") > quotas.maxFileBytes) {

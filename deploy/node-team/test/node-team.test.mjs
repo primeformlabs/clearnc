@@ -1682,6 +1682,240 @@ describe("Issue #60 — RFC 6455 WS Live Sync, Folders, Trash, Edit Locks, RBAC,
     }
   });
 
+  it("isolates Company A vs Company B Tools & Setup bundles (toolCribs + setupPresets), broadcasts scoped WS crib.updated, blocks Viewers, and persists across server restart", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "clearnc-company-tools-"));
+    const dbFile = path.join(tmpDir, "company-tools.db");
+    const envCfg = {
+      ORG_NAME: "ClearNC Cloud Company Tools Test",
+      PUBLIC_ORIGIN: "https://clearnc.design2order.in",
+      SESSION_SECRET: "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+    };
+
+    let srv1 = createTeamServer({ dbPath: dbFile, disableRateLimit: true, env: envCfg });
+    let srv2 = null;
+    try {
+      await new Promise((r) => srv1.server.listen(0, "127.0.0.1", r));
+      const port1 = srv1.server.address().port;
+      const url1 = `http://127.0.0.1:${port1}`;
+
+      const ownerA = await apiJson(url1, "/auth/signup", {
+        method: "POST",
+        body: { name: "Owner A", email: "ownera@compa.io", password: "Password123!" },
+      });
+      const editorA = await apiJson(url1, "/auth/signup", {
+        method: "POST",
+        body: { name: "Editor A", email: "editora@compa.io", password: "Password123!" },
+      });
+      const viewerA = await apiJson(url1, "/auth/signup", {
+        method: "POST",
+        body: { name: "Viewer A", email: "viewera@compa.io", password: "Password123!" },
+      });
+      const ownerB = await apiJson(url1, "/auth/signup", {
+        method: "POST",
+        body: { name: "Owner B", email: "ownerb@compb.io", password: "Password123!" },
+      });
+
+      const compA = (
+        await apiJson(url1, "/api/team/teams", {
+          method: "POST",
+          cookie: ownerA.cookie,
+          body: { name: "Company A Machining" },
+        })
+      ).data.team;
+      const compB = (
+        await apiJson(url1, "/api/team/teams", {
+          method: "POST",
+          cookie: ownerB.cookie,
+          body: { name: "Company B Aerospace" },
+        })
+      ).data.team;
+
+      const invEditorA = (
+        await apiJson(url1, `/api/team/teams/${compA.id}/invites`, {
+          method: "POST",
+          cookie: ownerA.cookie,
+          body: { role: "member" },
+        })
+      ).data.invite;
+      await apiJson(url1, `/api/team/invites/${invEditorA.token}/accept`, {
+        method: "POST",
+        cookie: editorA.cookie,
+        body: {},
+      });
+
+      const invViewerA = (
+        await apiJson(url1, `/api/team/teams/${compA.id}/invites`, {
+          method: "POST",
+          cookie: ownerA.cookie,
+          body: { role: "viewer" },
+        })
+      ).data.invite;
+      await apiJson(url1, `/api/team/invites/${invViewerA.token}/accept`, {
+        method: "POST",
+        cookie: viewerA.cookie,
+        body: {},
+      });
+
+      // Invalid payloads rejected cleanly
+      const badNull = await apiJson(url1, "/api/team/cribs", {
+        method: "PUT",
+        cookie: ownerA.cookie,
+        body: { teamId: compA.id, crib: null },
+      });
+      assert.equal(badNull.status, 400);
+      assert.equal(badNull.data.error, "invalid_crib");
+
+      const missingTeam = await apiJson(url1, "/api/team/cribs", { cookie: ownerA.cookie });
+      assert.equal(missingTeam.status, 400);
+      assert.equal(missingTeam.data.error, "team_id_required");
+
+      // Viewer blocked with 403 viewer_read_only
+      const viewerPut = await apiJson(url1, "/api/team/cribs", {
+        method: "PUT",
+        cookie: viewerA.cookie,
+        body: { teamId: compA.id, crib: { version: 1, toolCribs: [], activeToolCribIds: {}, setupPresets: {} } },
+      });
+      assert.equal(viewerPut.status, 403);
+      assert.equal(viewerPut.data.error, "viewer_read_only");
+
+      // Connect live WebSockets for Company A (ownerA + viewerA) and Company B (ownerB)
+      const wsOwnerA = await connectTestWs(port1, ownerA.cookie, `?teamId=${compA.id}`);
+      const wsViewerA = await connectTestWs(port1, viewerA.cookie, `?teamId=${compA.id}`);
+      const wsOwnerB = await connectTestWs(port1, ownerB.cookie, `?teamId=${compB.id}`);
+      try {
+        await wsOwnerA.nextJson(); // initial presence.state
+        await wsViewerA.nextJson();
+        await wsOwnerB.nextJson();
+
+        const bundleA = {
+          version: 1,
+          toolCribs: [
+            {
+              id: "crib_compA_mill",
+              name: "Company A Haas VF2",
+              flavor: "mill_3axis",
+              applyOffsetsToCompile: true,
+              tools: [
+                { assembly_id: "CA-EM12", name: "12mm 4F AlTiN", category: "end_mill", diameter_mm: 12, tool_number: 7 },
+              ],
+            },
+          ],
+          activeToolCribIds: { mill_3axis: "crib_compA_mill" },
+          setupPresets: {
+            material: { family: "stainless", grade: "SS316L", customGrade: "316L-Medical" },
+            stock: { mode: "explicit", autoAllowanceMm: 3, millBlock: { x_mm: 150, y_mm: 95, z_mm: 35 } },
+            workholding: { mill: { type: "soft_jaws", parallels_height_mm: 28, jaw_grip_height_mm: 8 } },
+          },
+        };
+
+        const bundleB = {
+          version: 1,
+          toolCribs: [
+            {
+              id: "crib_compB_mill",
+              name: "Company B Makino Cell",
+              flavor: "mill_3axis",
+              applyOffsetsToCompile: true,
+              tools: [
+                { assembly_id: "CB-FM63", name: "63mm Ti Face Mill", category: "face_mill", diameter_mm: 63, tool_number: 1 },
+              ],
+            },
+          ],
+          activeToolCribIds: { mill_3axis: "crib_compB_mill" },
+          setupPresets: {
+            material: { family: "titanium", grade: "Ti-6Al-4V", customGrade: "" },
+            stock: { mode: "auto", autoAllowanceMm: 5 },
+          },
+        };
+
+        // Editor A saves Company A Tools & Setup bundle
+        const saveA = await apiJson(url1, "/api/team/cribs", {
+          method: "PUT",
+          cookie: editorA.cookie,
+          body: { teamId: compA.id, crib: bundleA },
+        });
+        assert.equal(saveA.status, 200);
+        assert.deepEqual(saveA.data.crib, bundleA);
+        assert.deepEqual(saveA.data.payload, bundleA);
+        assert.equal(saveA.data.updatedBy, editorA.data.user.id);
+        assert.equal(saveA.data.updatedByName, "Editor A");
+
+        // Owner A and Viewer A both receive live WS crib.updated with full bundle & actor
+        const evOwnerA = await wsOwnerA.nextJson();
+        assert.equal(evOwnerA.type, "crib.updated");
+        assert.equal(evOwnerA.teamId, compA.id);
+        assert.deepEqual(evOwnerA.crib, bundleA);
+        assert.deepEqual(evOwnerA.payload, bundleA);
+        assert.equal(evOwnerA.updatedByName, "Editor A");
+        assert.equal(evOwnerA.by.id, editorA.data.user.id);
+
+        const evViewerA = await wsViewerA.nextJson();
+        assert.equal(evViewerA.type, "crib.updated");
+        assert.equal(evViewerA.teamId, compA.id);
+        assert.deepEqual(evViewerA.crib.setupPresets, bundleA.setupPresets);
+
+        // Company B MUST NOT receive Company A's WS broadcast!
+        await wsOwnerB.expectNoMessage(150);
+
+        // Company B saves its own bundle using `{ payload }` backward-compatible key
+        const saveB = await apiJson(url1, "/api/team/cribs", {
+          method: "PUT",
+          cookie: ownerB.cookie,
+          body: { teamId: compB.id, payload: bundleB },
+        });
+        assert.equal(saveB.status, 200);
+        assert.deepEqual(saveB.data.crib, bundleB);
+
+        const evOwnerB = await wsOwnerB.nextJson();
+        assert.equal(evOwnerB.type, "crib.updated");
+        assert.equal(evOwnerB.teamId, compB.id);
+        assert.deepEqual(evOwnerB.crib, bundleB);
+        await wsOwnerA.expectNoMessage(150);
+
+        // Cross-company HTTP access strictly forbidden
+        assert.equal((await apiJson(url1, `/api/team/cribs?teamId=${compA.id}`, { cookie: ownerB.cookie })).status, 403);
+        assert.equal(
+          (
+            await apiJson(url1, "/api/team/cribs", {
+              method: "PUT",
+              cookie: ownerB.cookie,
+              body: { teamId: compA.id, crib: bundleB },
+            })
+          ).status,
+          403
+        );
+      } finally {
+        wsOwnerA.close();
+        wsViewerA.close();
+        wsOwnerB.close();
+      }
+
+      // Close server 1 and restart server 2 on the same SQLite DB file -> full persistence verified!
+      await srv1.close();
+      srv1 = null;
+
+      srv2 = createTeamServer({ dbPath: dbFile, disableRateLimit: true, env: envCfg });
+      await new Promise((r) => srv2.server.listen(0, "127.0.0.1", r));
+      const url2 = `http://127.0.0.1:${srv2.server.address().port}`;
+
+      const reloadA = await apiJson(url2, `/api/team/cribs?teamId=${compA.id}`, { cookie: viewerA.cookie });
+      assert.equal(reloadA.status, 200);
+      assert.equal(reloadA.data.crib.toolCribs[0].name, "Company A Haas VF2");
+      assert.equal(reloadA.data.crib.setupPresets.material.grade, "SS316L");
+      assert.equal(reloadA.data.crib.setupPresets.workholding.mill.type, "soft_jaws");
+      assert.equal(reloadA.data.updatedByName, "Editor A");
+
+      const reloadB = await apiJson(url2, `/api/team/cribs?teamId=${compB.id}`, { cookie: ownerB.cookie });
+      assert.equal(reloadB.status, 200);
+      assert.equal(reloadB.data.crib.toolCribs[0].name, "Company B Makino Cell");
+      assert.equal(reloadB.data.crib.setupPresets.material.grade, "Ti-6Al-4V");
+    } finally {
+      if (srv1) await srv1.close();
+      if (srv2) await srv2.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   it("serves studio.html, sw.js, manifest.webmanifest, and unversioned examples.json with no-cache, and ?v= assets as immutable", async () => {
     const htmlRes = await fetch(`${baseUrl}/studio.html`);
     assert.equal(htmlRes.status, 200);

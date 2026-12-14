@@ -296,6 +296,15 @@ export class TeamWorkspaceDO {
         CREATE INDEX IF NOT EXISTS idx_team_files_scope_owner_updated
         ON team_files (scope, owner_id, updated_at)
       `);
+      this.sql.exec(`
+        CREATE TABLE IF NOT EXISTS team_cribs (
+          team_id TEXT PRIMARY KEY,
+          payload_json TEXT NOT NULL,
+          updated_by TEXT NOT NULL,
+          updated_by_name TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        )
+      `);
     });
   }
 
@@ -321,6 +330,18 @@ export class TeamWorkspaceDO {
           return jsonResponse({ error: "method_not_allowed" }, 405);
         }
         return this.handleWebSocketUpgrade(request, user);
+      }
+
+      // Shared Team Tool Cribs & Setup Presets: /api/team/cribs
+      if (pathname === "/api/team/cribs") {
+        if (method === "GET") {
+          return this.handleGetCrib(user, url);
+        }
+        if (method === "PUT") {
+          const body = await readJsonBody(request);
+          return this.handleSaveCrib(user, url, body);
+        }
+        return jsonResponse({ error: "method_not_allowed" }, 405);
       }
 
       // Collection routes: /api/team/files
@@ -390,6 +411,115 @@ export class TeamWorkspaceDO {
       throw new HttpError(403, "forbidden", "You do not have permission to access this personal file.");
     }
     return row;
+  }
+
+  /**
+   * GET /api/team/cribs
+   * @param {{ id: string, email: string, name: string }} _user
+   * @param {URL} url
+   */
+  handleGetCrib(_user, url) {
+    const teamId = (url.searchParams.get("teamId") || "").trim() || "default";
+    const rows = this.sql
+      .exec(`SELECT * FROM team_cribs WHERE team_id = ?`, teamId)
+      .toArray();
+    const row = rows[0] || null;
+    let crib = null;
+    if (row) {
+      try {
+        crib = JSON.parse(row.payload_json);
+      } catch {
+        crib = null;
+      }
+    }
+    return jsonResponse({
+      teamId,
+      crib,
+      payload: crib,
+      updatedBy: row?.updated_by || null,
+      updatedByName: row?.updated_by_name || null,
+      updatedAt: row?.updated_at || null,
+    });
+  }
+
+  /**
+   * PUT /api/team/cribs
+   * @param {{ id: string, email: string, name: string }} user
+   * @param {URL} url
+   * @param {Record<string, any>} body
+   */
+  handleSaveCrib(user, url, body) {
+    const teamId = String(body.teamId || url.searchParams.get("teamId") || "").trim() || "default";
+    const cribPayload = body.crib !== undefined ? body.crib : body.payload;
+    if (
+      cribPayload === undefined ||
+      cribPayload === null ||
+      typeof cribPayload !== "object" ||
+      Array.isArray(cribPayload)
+    ) {
+      throw new HttpError(400, "invalid_crib", "crib payload must be a JSON object.");
+    }
+    const payloadJson = JSON.stringify(cribPayload);
+    if (textEncoder.encode(payloadJson).byteLength > MAX_FILE_SOURCE_BYTES) {
+      throw new HttpError(413, "crib_too_large", "Tool crib payload exceeds maximum size.");
+    }
+
+    const now = new Date().toISOString();
+    this.sql.exec(
+      `INSERT INTO team_cribs (team_id, payload_json, updated_by, updated_by_name, updated_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(team_id) DO UPDATE SET
+         payload_json = excluded.payload_json,
+         updated_by = excluded.updated_by,
+         updated_by_name = excluded.updated_by_name,
+         updated_at = excluded.updated_at`,
+      teamId,
+      payloadJson,
+      user.id,
+      user.name,
+      now,
+    );
+
+    this.broadcastCribUpdated(teamId, cribPayload, user, now);
+
+    return jsonResponse({
+      teamId,
+      crib: cribPayload,
+      payload: cribPayload,
+      updatedBy: user.id,
+      updatedByName: user.name,
+      updatedAt: now,
+    });
+  }
+
+  /**
+   * Broadcast a `crib.updated` event to all connected org WebSockets.
+   * @param {string} teamId
+   * @param {Record<string, any>} cribPayload
+   * @param {{ id: string, email: string, name: string }} byUser
+   * @param {string} updatedAt
+   */
+  broadcastCribUpdated(teamId, cribPayload, byUser, updatedAt) {
+    const event = {
+      type: "crib.updated",
+      teamId,
+      crib: cribPayload,
+      payload: cribPayload,
+      updatedBy: byUser.id,
+      updatedByName: byUser.name,
+      updatedAt,
+      by: { id: byUser.id, email: byUser.email, name: byUser.name },
+    };
+    const serialized = JSON.stringify(event);
+    for (const ws of this.ctx.getWebSockets()) {
+      const att = this.readAttachment(ws);
+      if (!att || !att.user) continue;
+      try {
+        ws.send(serialized);
+      } catch {
+        // ignore broken socket
+      }
+    }
   }
 
   /**

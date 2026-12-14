@@ -7421,7 +7421,7 @@ export class ClearNCStudioElement extends HTMLElement {
 
   _openToolsAndSetupModal(initialTab = 'crib', initialFlavor = null, onClosedOrChanged = null) {
     const fl = initialFlavor || this.programCtx?.flavor || 'mill_3axis';
-    openToolsAndSetupModal(this.shadowRoot, {
+    this._toolsSetupModalHandle = openToolsAndSetupModal(this.shadowRoot, {
       workspace: this.workspace,
       providerClient: this.stepProvider,
       initialTab,
@@ -8123,6 +8123,8 @@ export class ClearNCStudioElement extends HTMLElement {
       this._showToast(`Failed to load cloud files: ${err?.message || 'Network error'}`, { kind: 'warn' });
     }
 
+    await this._syncCompanyToolsAndSetup({ recompile: false });
+
     this.teamClient.connectWs();
     this._renderWorkspaceSidebar();
     this._renderEditorTabs();
@@ -8635,6 +8637,7 @@ export class ClearNCStudioElement extends HTMLElement {
               await this.teamClient.listTeams();
               await this.teamClient.listFiles();
             }
+            await this._syncCompanyToolsAndSetup({ recompile: true });
             this._closeCloudModal();
             this._renderTeamSidebar();
             this._renderTeamEditorTabs();
@@ -8681,6 +8684,7 @@ export class ClearNCStudioElement extends HTMLElement {
     this._teamDirty = false;
     this._teamConflict = null;
     this._renderTeamConflictBanner();
+    this._clearCompanyToolsAndSetup({ recompile: false });
 
     if (this._cloudMultiTenant) {
       this._enterCloudGuestMode();
@@ -8710,6 +8714,7 @@ export class ClearNCStudioElement extends HTMLElement {
     this._teamDirty = false;
     this._teamConflict = null;
     this._renderTeamConflictBanner();
+    this._clearCompanyToolsAndSetup({ recompile: false });
 
     if (this._cloudMultiTenant) {
       this._enterCloudGuestMode();
@@ -9417,6 +9422,8 @@ export class ClearNCStudioElement extends HTMLElement {
         this._showToast(`Failed to switch team: ${err?.message || 'Error'}`, { kind: 'warn' });
       }
     }
+
+    await this._syncCompanyToolsAndSetup({ recompile: true });
 
     this._renderTeamSidebar();
     this._renderTeamEditorTabs();
@@ -10612,9 +10619,132 @@ export class ClearNCStudioElement extends HTMLElement {
     }
   }
 
+  _clearCompanyToolsAndSetup({ recompile = true } = {}) {
+    this._companyToolsLoadSeq = (this._companyToolsLoadSeq || 0) + 1;
+    this.workspace?.clearCompanyToolsContext?.();
+    this._toolsSetupModalHandle?.refresh?.();
+    if (recompile && this.source?.trim()) {
+      const activeCrib = this._getActiveToolCrib();
+      if (activeCrib?.applyOffsetsToCompile !== false) {
+        this.compileNow();
+      }
+    }
+  }
+
+  async _syncCompanyToolsAndSetup({ recompile = true } = {}) {
+    if (!this.workspace) return;
+    if (!this._teamMode || !this.teamClient || !this.teamClient.isAuthenticated) {
+      this._clearCompanyToolsAndSetup({ recompile });
+      return;
+    }
+
+    const isMulti = Boolean(this._cloudMultiTenant);
+    const activeTeam = isMulti ? this.teamClient.getActiveTeam() : null;
+    const teamId = isMulti ? (this.teamClient.activeTeamId || activeTeam?.id || null) : 'default';
+    if (!teamId) {
+      this._clearCompanyToolsAndSetup({ recompile });
+      return;
+    }
+
+    const teamName = isMulti
+      ? (activeTeam?.name || 'Team')
+      : (this.teamClient.orgName || this._teamConfig?.orgName || 'Team Workspace');
+    const readOnly = !this.teamClient.canEditActiveTeam();
+    const loadSeq = (this._companyToolsLoadSeq = (this._companyToolsLoadSeq || 0) + 1);
+
+    this.workspace.setCompanyToolsContext({
+      teamId,
+      teamName,
+      readOnly,
+      onSyncSave: async (bundle) => {
+        try {
+          const saved = await this.teamClient.saveTeamCrib(isMulti ? teamId : null, bundle);
+          return {
+            ok: true,
+            updatedBy: saved?.updatedBy ?? this._teamUser?.id ?? null,
+            updatedByName: saved?.updatedByName ?? this._teamUser?.name ?? null,
+            updatedAt: saved?.updatedAt ?? new Date().toISOString(),
+          };
+        } catch (err) {
+          if (err instanceof TeamAuthError) {
+            this._handleSessionExpired();
+          } else {
+            const msg =
+              err?.data?.error === 'viewer_read_only'
+                ? `View-only access: cannot edit ${teamName} Tools & Setup`
+                : `Could not sync ${teamName} Tools & Setup: ${err?.message || 'Error'}`;
+            this._showToast(msg, { kind: 'warn' });
+          }
+          return { ok: false, error: err };
+        }
+      },
+    });
+
+    try {
+      const res = await this.teamClient.getTeamCrib(isMulti ? teamId : null);
+      if (loadSeq !== this._companyToolsLoadSeq) return;
+      const currentTeamId = isMulti ? this.teamClient.activeTeamId : 'default';
+      if (!this._teamMode || currentTeamId !== teamId) return;
+      const payload = res?.crib !== undefined ? res.crib : (res?.payload ?? null);
+      this.workspace.applyCompanyToolsAndSetup(teamId, payload, {
+        teamName,
+        readOnly,
+        updatedBy: res?.updatedBy ?? null,
+        updatedByName: res?.updatedByName ?? null,
+        updatedAt: res?.updatedAt ?? null,
+      });
+      this._toolsSetupModalHandle?.refresh?.();
+      if (recompile && this.source?.trim()) {
+        const activeCrib = this._getActiveToolCrib();
+        if (activeCrib?.applyOffsetsToCompile !== false) {
+          this.compileNow();
+        }
+      }
+    } catch (err) {
+      if (loadSeq !== this._companyToolsLoadSeq) return;
+      if (err instanceof TeamAuthError) {
+        this._handleSessionExpired();
+        return;
+      }
+      // Restore clean local fallback so previous company's tools never bleed on transient fetch error
+      this.workspace.applyCompanyToolsAndSetup(teamId, null, { teamName, readOnly });
+      this._toolsSetupModalHandle?.refresh?.();
+    }
+  }
+
   _handleTeamWsCribUpdated(ev) {
-    if (ev?.by?.id && ev.by.id !== this._teamUser?.id) {
-      this._showToast(`${ev.by.name || 'A teammate'} updated the shared team tool crib`);
+    if (!ev || !this._teamMode || !this.teamClient) return;
+    const isMulti = Boolean(this._cloudMultiTenant);
+    const expectedTeamId = isMulti ? this.teamClient.activeTeamId : 'default';
+    if (isMulti) {
+      if (!expectedTeamId || ev.teamId !== expectedTeamId) return;
+    } else if (ev.teamId && ev.teamId !== 'default') {
+      return;
+    }
+
+    const actorId = ev.by?.id || ev.updatedBy || '';
+    const isSelf = Boolean(actorId && this._teamUser?.id && actorId === this._teamUser.id);
+    const activeTeam = isMulti ? this.teamClient.getActiveTeam() : null;
+    const teamName = activeTeam?.name || this.teamClient.orgName || this._teamConfig?.orgName || 'Team';
+    const payload = ev.crib !== undefined ? ev.crib : (ev.payload ?? null);
+
+    if (!isSelf) {
+      this.workspace?.applyCompanyToolsAndSetup?.(expectedTeamId, payload, {
+        teamName,
+        readOnly: !this.teamClient.canEditActiveTeam(),
+        updatedBy: ev.updatedBy ?? ev.by?.id ?? null,
+        updatedByName: ev.updatedByName ?? ev.by?.name ?? null,
+        updatedAt: ev.updatedAt ?? null,
+      });
+      this._toolsSetupModalHandle?.refresh?.();
+      const activeCrib = this._getActiveToolCrib();
+      if (activeCrib?.applyOffsetsToCompile !== false && this.source?.trim()) {
+        this.compileNow();
+      }
+      const actorName = ev.by?.name || ev.updatedByName || 'A teammate';
+      this._showToast(`${actorName} updated ${teamName} Tools & Setup`);
+    } else {
+      this._toolsSetupModalHandle?.refresh?.();
     }
   }
 
@@ -10650,6 +10780,7 @@ export class ClearNCStudioElement extends HTMLElement {
   async _handleTeamFilesResynced() {
     this._renderTeamSidebar();
     this._renderTeamEditorTabs();
+    this._syncCompanyToolsAndSetup({ recompile: true }).catch(() => {});
     const active = this._activeTeamFile;
     if (!active) return;
 
@@ -11777,6 +11908,7 @@ export class ClearNCStudioElement extends HTMLElement {
             const team = await this.teamClient.createTeam(name);
             this._saveActiveTeamId(team.id);
             await this.teamClient.listFiles(team.id);
+            await this._syncCompanyToolsAndSetup({ recompile: true });
             this._closeCloudModal();
             this._renderTeamSidebar();
             this._renderTeamEditorTabs();
@@ -12068,6 +12200,7 @@ export class ClearNCStudioElement extends HTMLElement {
             if (isSelf) {
               this._saveActiveTeamId(this.teamClient.activeTeamId);
               await this.teamClient.listFiles().catch(() => {});
+              await this._syncCompanyToolsAndSetup({ recompile: true });
               this._closeCloudModal();
               this._renderTeamSidebar();
               this._renderTeamEditorTabs();

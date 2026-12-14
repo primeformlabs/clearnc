@@ -741,6 +741,8 @@ export class ClearNCWorkspace {
     this._toolCribs = new Map(); // id -> sanitized tool crib
     this._activeToolCribIds = {}; // flavor -> cribId
     this._setupPresets = createDefaultSetupPresets();
+    this._companyToolsCtx = null; // null | { teamId, teamName, readOnly, onSyncSave, synced, updatedBy, updatedByName, updatedAt }
+    this._localToolsSnapshot = null; // deep snapshot of local browser cribs + presets for clean isolation & restore
     this._stepProviderConfig = {
       mode: 'url', // 'none' | 'url' | 'local' | 'mock'
       url: DEFAULT_STEP_PROVIDER_URL,
@@ -935,6 +937,7 @@ export class ClearNCWorkspace {
 
     const savedPresets = await this._adapter.getState('setupPresets').catch(() => null);
     this._setupPresets = sanitizeSetupPresets(savedPresets || {});
+    this._captureLocalToolsSnapshot();
 
     const savedProvider = await this._adapter.getState('stepProviderConfig').catch(() => null);
     let lsProvider = null;
@@ -1725,6 +1728,271 @@ export class ClearNCWorkspace {
 
   /* ===== TOOL CRIBS, SETUP PRESETS & EXTERNAL STEP PROVIDER STORAGE ===== */
 
+  _captureLocalToolsSnapshot() {
+    this._localToolsSnapshot = {
+      toolCribs: Array.from(this._toolCribs.values()).map((c) => JSON.parse(JSON.stringify(c))),
+      activeToolCribIds: { ...this._activeToolCribIds },
+      setupPresets: JSON.parse(JSON.stringify(this._setupPresets)),
+    };
+  }
+
+  _ensureFlavorStartersInMemory() {
+    const starters = createDefaultToolCribs();
+    for (const starter of starters) {
+      const hasFlavor = Array.from(this._toolCribs.values()).some((c) => c.flavor === starter.flavor);
+      if (!hasFlavor) {
+        this._toolCribs.set(starter.id, starter);
+      }
+    }
+    for (const flavor of ['mill_3axis', 'lathe', 'mill_5axis', 'mill_turn']) {
+      const cid = this._activeToolCribIds[flavor];
+      if (!cid || !this._toolCribs.has(cid)) {
+        const first = Array.from(this._toolCribs.values()).find((c) => c.flavor === flavor);
+        if (first) this._activeToolCribIds[flavor] = first.id;
+      }
+    }
+  }
+
+  _restoreLocalToolsSnapshot() {
+    this._toolCribs.clear();
+    if (this._localToolsSnapshot) {
+      for (const raw of this._localToolsSnapshot.toolCribs || []) {
+        const clean = sanitizeToolCrib(raw);
+        this._toolCribs.set(clean.id, clean);
+      }
+      this._activeToolCribIds = { ...(this._localToolsSnapshot.activeToolCribIds || {}) };
+      this._setupPresets = sanitizeSetupPresets(this._localToolsSnapshot.setupPresets || {});
+    } else {
+      this._activeToolCribIds = {};
+      this._setupPresets = createDefaultSetupPresets();
+    }
+    this._ensureFlavorStartersInMemory();
+  }
+
+  _assertCompanyToolsWritable() {
+    if (this._companyToolsCtx?.readOnly) {
+      const err = new Error('Viewers have read-only access to company Tools & Setup.');
+      err.code = 'viewer_read_only';
+      throw err;
+    }
+  }
+
+  async _persistCompanyToolsSync(payload = null) {
+    const ctx = this._companyToolsCtx;
+    if (!ctx || ctx.readOnly) return null;
+    const bundle = payload || this.exportToolsAndSetupPayload();
+    if (typeof ctx.onSyncSave !== 'function') {
+      ctx.synced = true;
+      return null;
+    }
+    const res = await ctx.onSyncSave(bundle, { teamId: ctx.teamId });
+    if (this._companyToolsCtx === ctx && res?.ok !== false) {
+      ctx.synced = true;
+      if (res && typeof res === 'object') {
+        if (res.updatedBy !== undefined) ctx.updatedBy = res.updatedBy;
+        if (res.updatedByName !== undefined) ctx.updatedByName = res.updatedByName;
+        if (res.updatedAt !== undefined) ctx.updatedAt = res.updatedAt;
+      }
+    }
+    return res ?? null;
+  }
+
+  /**
+   * Export the complete sanitized Tools & Setup bundle for company sync:
+   * `{ version: 1, toolCribs: [...], activeToolCribIds: {...}, setupPresets: {...} }`.
+   */
+  exportToolsAndSetupPayload() {
+    const toolCribs = Array.from(this._toolCribs.values()).map((c) => sanitizeToolCrib(c));
+    const activeToolCribIds = {};
+    for (const flavor of ['mill_3axis', 'lathe', 'mill_5axis', 'mill_turn']) {
+      const id = this.getActiveToolCribId(flavor);
+      if (id) activeToolCribIds[flavor] = id;
+    }
+    const setupPresets = sanitizeSetupPresets(this._setupPresets || {});
+    return {
+      version: 1,
+      toolCribs,
+      activeToolCribIds,
+      setupPresets,
+    };
+  }
+
+  /**
+   * Return current company Tools & Setup sync status for Studio UI chrome.
+   */
+  getCompanyToolsStatus() {
+    const ctx = this._companyToolsCtx;
+    if (!ctx) {
+      return {
+        isCompanyMode: false,
+        teamId: null,
+        teamName: '',
+        readOnly: false,
+        synced: false,
+        updatedBy: null,
+        updatedByName: null,
+        updatedAt: null,
+      };
+    }
+    return {
+      isCompanyMode: true,
+      teamId: ctx.teamId,
+      teamName: ctx.teamName,
+      readOnly: Boolean(ctx.readOnly),
+      synced: Boolean(ctx.synced),
+      updatedBy: ctx.updatedBy || null,
+      updatedByName: ctx.updatedByName || null,
+      updatedAt: ctx.updatedAt || null,
+    };
+  }
+
+  /**
+   * Enter or update company-scoped Tools & Setup mode.
+   * Local IndexedDB/localStorage is never mutated while company mode is active.
+   */
+  setCompanyToolsContext({ teamId, teamName = '', readOnly = false, onSyncSave = null } = {}) {
+    const id = teamId ? String(teamId).trim() : '';
+    if (!id) {
+      return this.clearCompanyToolsContext();
+    }
+    if (!this._companyToolsCtx && !this._localToolsSnapshot) {
+      this._captureLocalToolsSnapshot();
+    }
+    const prev = this._companyToolsCtx;
+    const sameTeam = Boolean(prev && prev.teamId === id);
+    this._companyToolsCtx = {
+      teamId: id,
+      teamName: String(teamName || 'Team').trim() || 'Team',
+      readOnly: Boolean(readOnly),
+      onSyncSave: typeof onSyncSave === 'function' ? onSyncSave : null,
+      synced: sameTeam ? Boolean(prev.synced) : false,
+      updatedBy: sameTeam ? prev.updatedBy : null,
+      updatedByName: sameTeam ? prev.updatedByName : null,
+      updatedAt: sameTeam ? prev.updatedAt : null,
+    };
+    this._emit({ type: 'company_tools_context', status: this.getCompanyToolsStatus() });
+    return this.getCompanyToolsStatus();
+  }
+
+  /**
+   * Apply a company's Tools & Setup bundle into memory without polluting local browser storage.
+   * Supports canonical `{ version: 1, toolCribs, activeToolCribIds, setupPresets }`, partial bundles,
+   * legacy single-crib payloads (`{ tools: [...] }`), and `null` (uninitialized company).
+   */
+  applyCompanyToolsAndSetup(teamId, payload, meta = {}) {
+    const id = teamId ? String(teamId).trim() : '';
+    if (!id) return false;
+
+    if (this._companyToolsCtx) {
+      if (this._companyToolsCtx.teamId !== id) {
+        return false; // Ignore stale/cross-company payload
+      }
+      if (meta?.teamName) {
+        this._companyToolsCtx.teamName = String(meta.teamName).trim() || this._companyToolsCtx.teamName;
+      }
+      if (meta?.readOnly !== undefined) {
+        this._companyToolsCtx.readOnly = Boolean(meta.readOnly);
+      }
+    } else {
+      if (!this._localToolsSnapshot) {
+        this._captureLocalToolsSnapshot();
+      }
+      this._companyToolsCtx = {
+        teamId: id,
+        teamName: String(meta?.teamName || 'Team').trim() || 'Team',
+        readOnly: Boolean(meta?.readOnly),
+        onSyncSave: typeof meta?.onSyncSave === 'function' ? meta.onSyncSave : null,
+        synced: false,
+        updatedBy: null,
+        updatedByName: null,
+        updatedAt: null,
+      };
+    }
+
+    const ctx = this._companyToolsCtx;
+
+    if (payload === null || payload === undefined) {
+      // Company has not synced Tools & Setup yet: restore user's local snapshot (never previous company's data!)
+      this._restoreLocalToolsSnapshot();
+      ctx.synced = false;
+      ctx.updatedBy = null;
+      ctx.updatedByName = null;
+      ctx.updatedAt = null;
+      this._emit({ type: 'company_tools_applied', teamId: ctx.teamId, synced: false, status: this.getCompanyToolsStatus() });
+      return true;
+    }
+
+    this._toolCribs.clear();
+    this._activeToolCribIds = {};
+
+    if (payload && typeof payload === 'object') {
+      if (Array.isArray(payload.toolCribs)) {
+        for (const raw of payload.toolCribs) {
+          if (!raw || typeof raw !== 'object') continue;
+          const clean = sanitizeToolCrib(raw);
+          this._toolCribs.set(clean.id, clean);
+        }
+        if (payload.activeToolCribIds && typeof payload.activeToolCribIds === 'object') {
+          for (const [flavor, cribId] of Object.entries(payload.activeToolCribIds)) {
+            if (typeof cribId === 'string' && this._toolCribs.has(cribId)) {
+              this._activeToolCribIds[flavor] = cribId;
+            }
+          }
+        }
+      } else if (Array.isArray(payload.tools)) {
+        // Backward compatibility with legacy single-crib payloads
+        const clean = sanitizeToolCrib(payload);
+        this._toolCribs.set(clean.id, clean);
+        this._activeToolCribIds[clean.flavor] = clean.id;
+      }
+      this._setupPresets = sanitizeSetupPresets(payload.setupPresets || {});
+    } else {
+      this._setupPresets = createDefaultSetupPresets();
+    }
+
+    this._ensureFlavorStartersInMemory();
+
+    ctx.synced = true;
+    ctx.updatedBy = meta?.updatedBy ?? meta?.by?.id ?? null;
+    ctx.updatedByName = meta?.updatedByName ?? meta?.by?.name ?? null;
+    ctx.updatedAt = meta?.updatedAt ?? null;
+
+    this._emit({ type: 'company_tools_applied', teamId: ctx.teamId, synced: true, status: this.getCompanyToolsStatus() });
+    return true;
+  }
+
+  /**
+   * Leave company mode (e.g. sign-out) and cleanly restore personal browser IndexedDB/localStorage Tools & Setup.
+   */
+  clearCompanyToolsContext() {
+    this._companyToolsCtx = null;
+    this._restoreLocalToolsSnapshot();
+    const status = this.getCompanyToolsStatus();
+    this._emit({ type: 'company_tools_cleared', status });
+    return status;
+  }
+
+  /**
+   * Explicitly seed/push the current in-memory Tools & Setup bundle to the active company.
+   */
+  async syncCurrentToCompany() {
+    await this._ensureInit();
+    if (!this._companyToolsCtx) {
+      return { ok: false, reason: 'not_in_company_mode' };
+    }
+    this._assertCompanyToolsWritable();
+    const payload = this.exportToolsAndSetupPayload();
+    const response = await this._persistCompanyToolsSync(payload);
+    const status = this.getCompanyToolsStatus();
+    this._emit({ type: 'company_tools_synced', teamId: this._companyToolsCtx.teamId, status });
+    return {
+      ok: response?.ok !== false,
+      payload,
+      response,
+      status,
+    };
+  }
+
   listToolCribs(flavor = null) {
     const all = Array.from(this._toolCribs.values()).map((c) => JSON.parse(JSON.stringify(c)));
     const filtered = flavor ? all.filter((c) => c.flavor === flavor) : all;
@@ -1750,21 +2018,33 @@ export class ClearNCWorkspace {
 
   async setActiveToolCribId(flavor, id) {
     await this._ensureInit();
+    this._assertCompanyToolsWritable();
     if (!this._toolCribs.has(id)) return null;
     this._activeToolCribIds[flavor] = id;
-    await this._adapter.putState('activeToolCribIds', { ...this._activeToolCribIds });
+    if (this._companyToolsCtx) {
+      await this._persistCompanyToolsSync();
+    } else {
+      await this._adapter.putState('activeToolCribIds', { ...this._activeToolCribIds });
+      this._captureLocalToolsSnapshot();
+    }
     this._emit({ type: 'tool_crib_active', flavor, id });
     return this.getToolCrib(id);
   }
 
   async saveToolCrib(rawCrib) {
     await this._ensureInit();
+    this._assertCompanyToolsWritable();
     const clean = sanitizeToolCrib({ ...rawCrib, updatedAt: Date.now() });
     this._toolCribs.set(clean.id, clean);
-    await this._adapter.putToolCrib(clean);
     if (!this._activeToolCribIds[clean.flavor] || !this._toolCribs.has(this._activeToolCribIds[clean.flavor])) {
       this._activeToolCribIds[clean.flavor] = clean.id;
+    }
+    if (this._companyToolsCtx) {
+      await this._persistCompanyToolsSync();
+    } else {
+      await this._adapter.putToolCrib(clean);
       await this._adapter.putState('activeToolCribIds', { ...this._activeToolCribIds });
+      this._captureLocalToolsSnapshot();
     }
     const out = this.getToolCrib(clean.id);
     this._emit({ type: 'tool_crib_save', crib: out });
@@ -1773,6 +2053,7 @@ export class ClearNCWorkspace {
 
   async deleteToolCrib(id) {
     await this._ensureInit();
+    this._assertCompanyToolsWritable();
     const existing = this._toolCribs.get(id);
     if (!existing) return false;
     const sameFlavor = Array.from(this._toolCribs.values()).filter((c) => c.flavor === existing.flavor);
@@ -1780,11 +2061,16 @@ export class ClearNCWorkspace {
       return false; // Always keep at least one crib per flavor
     }
     this._toolCribs.delete(id);
-    await this._adapter.deleteToolCrib(id);
     if (this._activeToolCribIds[existing.flavor] === id) {
       const replacement = Array.from(this._toolCribs.values()).find((c) => c.flavor === existing.flavor);
       this._activeToolCribIds[existing.flavor] = replacement ? replacement.id : '';
+    }
+    if (this._companyToolsCtx) {
+      await this._persistCompanyToolsSync();
+    } else {
+      await this._adapter.deleteToolCrib(id);
       await this._adapter.putState('activeToolCribIds', { ...this._activeToolCribIds });
+      this._captureLocalToolsSnapshot();
     }
     this._emit({ type: 'tool_crib_delete', id, flavor: existing.flavor });
     return true;
@@ -1792,12 +2078,18 @@ export class ClearNCWorkspace {
 
   async resetStarterToolCrib(flavor = 'mill_3axis') {
     await this._ensureInit();
+    this._assertCompanyToolsWritable();
     const starter = createDefaultToolCribs().find((c) => c.flavor === flavor);
     if (!starter) return null;
     this._toolCribs.set(starter.id, starter);
-    await this._adapter.putToolCrib(starter);
     this._activeToolCribIds[flavor] = starter.id;
-    await this._adapter.putState('activeToolCribIds', { ...this._activeToolCribIds });
+    if (this._companyToolsCtx) {
+      await this._persistCompanyToolsSync();
+    } else {
+      await this._adapter.putToolCrib(starter);
+      await this._adapter.putState('activeToolCribIds', { ...this._activeToolCribIds });
+      this._captureLocalToolsSnapshot();
+    }
     const out = this.getToolCrib(starter.id);
     this._emit({ type: 'tool_crib_save', crib: out });
     return out;
@@ -1809,8 +2101,29 @@ export class ClearNCWorkspace {
 
   async saveSetupPresets(rawPresets) {
     await this._ensureInit();
+    this._assertCompanyToolsWritable();
     this._setupPresets = sanitizeSetupPresets(rawPresets);
-    await this._adapter.putState('setupPresets', this._setupPresets);
+    if (this._companyToolsCtx) {
+      await this._persistCompanyToolsSync();
+    } else {
+      await this._adapter.putState('setupPresets', this._setupPresets);
+      this._captureLocalToolsSnapshot();
+    }
+    const out = this.getSetupPresets();
+    this._emit({ type: 'setup_presets', presets: out });
+    return out;
+  }
+
+  async resetSetupPresets() {
+    await this._ensureInit();
+    this._assertCompanyToolsWritable();
+    this._setupPresets = createDefaultSetupPresets();
+    if (this._companyToolsCtx) {
+      await this._persistCompanyToolsSync();
+    } else {
+      await this._adapter.putState('setupPresets', this._setupPresets);
+      this._captureLocalToolsSnapshot();
+    }
     const out = this.getSetupPresets();
     this._emit({ type: 'setup_presets', presets: out });
     return out;

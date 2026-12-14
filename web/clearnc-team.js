@@ -823,6 +823,19 @@ export class TeamWorkspaceClient {
   }
 
   /**
+   * Returns `true` if the signed-in user has write permission in the active team/workspace
+   * (`owner`, `admin`, `member`/`editor`), and `false` for `viewer` or unauthenticated state.
+   */
+  canEditActiveTeam() {
+    if (!this.isAuthenticated) return false;
+    if (!this.isMultiTenant) return true;
+    const team = this.getActiveTeam();
+    if (!team) return false;
+    const role = String(team.role || 'member').toLowerCase();
+    return role === 'owner' || role === 'admin' || role === 'member' || role === 'editor';
+  }
+
+  /**
    * Subscribe to client events. Returns an unsubscribe callback.
    * Events: 'ws-state', 'auth-required', 'files-synced', 'file.created',
    *         'file.updated', 'file.deleted', 'presence.state'
@@ -1156,6 +1169,7 @@ export class TeamWorkspaceClient {
     }
     if (this.activeTeamId === nextId) return this.activeTeamId;
     this.activeTeamId = nextId;
+    this.crib = null;
     this.viewers = {};
     if (this._ws && this._ws.readyState === 1) {
       this.sendTeamSubscribe(nextId);
@@ -2511,16 +2525,19 @@ export class TeamWorkspaceClient {
         if (this.isMultiTenant && teamId && this.activeTeamId && teamId !== this.activeTeamId) {
           return;
         }
+        const byUser = normalizeUser(msg.by);
+        const cribPayload = msg.crib !== undefined ? msg.crib : (msg.payload ?? null);
         this.crib = {
           teamId,
-          crib: msg.crib ?? msg.payload ?? null,
-          updatedBy: msg.updatedBy ?? null,
-          updatedByName: msg.updatedByName ?? null,
+          crib: cribPayload,
+          payload: cribPayload,
+          updatedBy: msg.updatedBy ?? byUser?.id ?? null,
+          updatedByName: msg.updatedByName ?? byUser?.name ?? null,
           updatedAt: msg.updatedAt ?? null,
         };
         this._emit('crib.updated', {
           ...this.crib,
-          by: normalizeUser(msg.by),
+          by: byUser,
         });
         return;
       }
