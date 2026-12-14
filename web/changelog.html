@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.25.0" />
+  <link rel="stylesheet" href="./landing.css?v=0.25.1" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.25.0</span>
+        <span class="brand-tag">v0.25.1</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.25.0
+            Release Notes &middot; ClearNC v0.25.1
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -83,7 +83,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 61 of 61 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 62 of 62 releases</span>
         </div>
       </div>
     </section>
@@ -125,8 +125,39 @@
           </article>
           -->
 
-          <!-- ===== v0.25.0 (LATEST): Unified Physically Exact 3D Engine (Issue #52) ===== -->
-          <article id="v0.25.0" class="release-entry latest" data-categories="5axis gcode sim language">
+          <!-- ===== v0.25.1 (LATEST): Dedicated Exact 3D Worker, Crisp Multi-Setup Carryover & 700x Faster Ramped Slots ===== -->
+          <article id="v0.25.1" class="release-entry latest" data-categories="5axis gcode sim">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.25.1" target="_blank" rel="noopener noreferrer">v0.25.1</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 14, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-sim">Exact 3D Worker</span>
+                <span class="release-tag tag-5axis">Multi-Setup 3D</span>
+                <span class="release-tag tag-gcode">Zero-Lag Playback</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Exact 3D Responsiveness &amp; Multi-Setup Precision</span>
+                  <h2>Dedicated Exact 3D Worker, Crisp Multi-Setup Carryover &amp; 700&times; Faster Helical/Ramped Slots</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge improved">Improved</span><span><strong>Dedicated Exact 3D Worker &amp; Instant Frame Streaming:</strong> Exact 3D frames now execute on a dedicated background Web Worker isolated from compilation and safety certification (eliminating the 6&ndash;15&thinsp;s fallback to grainy legacy voxels), feature extraction runs on demand only when Measure is active (eliminating ~1.9&thinsp;s pause lag), stale frames clear immediately on compile/setup switches, and the HUD reports honest loading vs. exact-volume status.</span></li>
+                <li><span class="change-badge improved">Improved</span><span><strong>Crisp Smooth Carryover Across Setup 1 &rarr; 2 &rarr; 3 &rarr; 4:</strong> Resolved 2D pinch vertices on Op&thinsp;1 rounded corners and hardened manifold handoff so Setup&thinsp;2, Setup&thinsp;3, and Setup&thinsp;4 preserve razor-sharp round corners and circular holes with zero erased cuts.</span></li>
+                <li><span class="change-badge improved">Improved</span><span><strong>True Move-by-Move Multi-Pass Facing &amp; Multi-Slot Carving:</strong> Removed cross-axis multi-Z depth collapsing so multi-pass top facing and multi-slot cuts carve progressively move-by-move on Setup&thinsp;2&ndash;4 instead of snapping or freezing.</span></li>
+                <li><span class="change-badge improved">Improved</span><span><strong>700&times; Faster Helical/Ramped Slots &amp; 90&deg; Side-Setup Z-Datum Parity:</strong> Ramped slot micro-slabs now collapse immediately once cleared by flat passes (Op&thinsp;1 helical slots drop from 58k tris / 1,200&thinsp;ms to ~1.6k tris / ~1.6&thinsp;ms/frame), and 90&deg;-rotated setups align Z-datums cleanly after prior outside profiling.</span></li>
+                <li><span class="change-badge verified">Verified</span><span>Full verification across the complete Rust workspace suite (<code>cargo test --all-targets</code>, 118 suites including <code>exact_v251_regressions</code>, <code>exact_session_playback</code>, <code>exact_zstack_kernel</code>, and <code>exact_bool3d_fuzz</code>, 0 failures), live zero-import <code>v0.25.1</code> WASM binary playback smoke test, 8/8 Exact Single View tests, 10/10 Measure Tool tests, 9/9 CAD Carryover tests, 12/12 Live Volumetric Playback tests, 6/6 Files Panel Resize tests, 19/19 Auto-Defaults UI tests, 17/17 Auto All &amp; Recipe tests, 7/7 Hierarchy &amp; Filters tests, 26/26 Autocomplete tests, 9/9 Editor Folding tests, 9/9 Mobile/PWA tests, 30/30 Team backend tests, and <code>v0.25.1</code> WASM Studio verification (55/55 machines, 19/19 examples, 32/32 JS files, 17/17 Team Client).</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html">Open ClearNC Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.25.0: Unified Physically Exact 3D Engine (Issue #52) ===== -->
+          <article id="v0.25.0" class="release-entry" data-categories="5axis gcode sim language">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.25.0" target="_blank" rel="noopener noreferrer">v0.25.0</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 13, 2026</span>
@@ -139,7 +170,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; Issue #52: Unified Physically Exact 3D Engine</span>
+                  <span class="release-kicker">Issue #52: Unified Physically Exact 3D Engine</span>
                   <h2>Unified Physically Exact 3D Engine, Exact Feature Measure Tool &amp; True Multi-Setup 3D STEP Deviation</h2>
                 </div>
               </div>
@@ -2543,7 +2574,7 @@
           <span class="brand">
             <span>ClearNC</span>
           </span>
-          <span>v0.25.0 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
+          <span>v0.25.1 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
         </div>
 
         <div class="footer-links">
@@ -2558,6 +2589,6 @@
     </div>
   </footer>
 
-  <script src="./landing.js?v=0.25.0"></script>
+  <script src="./landing.js?v=0.25.1"></script>
 </body>
 </html>

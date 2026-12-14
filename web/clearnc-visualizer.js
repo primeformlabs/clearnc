@@ -15,23 +15,23 @@ import {
   buildLathe3DCutawayMesh,
   buildLathe3DTailstockMesh,
   evalLatheThreadGrooveFactor,
-} from './clearnc-cad.js?v=0.25.0';
+} from './clearnc-cad.js?v=0.25.1';
 import {
   decodeStepCadMesh,
   extractStepTrianglesFloat32,
   parseExactStepDeviationSummary,
   computeStepDeviationAnalysis,
-} from './clearnc-step-preview.js?v=0.25.0';
+} from './clearnc-step-preview.js?v=0.25.1';
 import {
   drawMillingTool3D,
   drawLatheTool2D,
   drawLatheTool3D,
   buildMillingToolWebGLMesh,
   buildLatheToolWebGLMesh,
-} from './clearnc-tools-viz.js?v=0.25.0';
-import { MeasureController } from './clearnc-measure.js?v=0.25.0';
+} from './clearnc-tools-viz.js?v=0.25.1';
+import { MeasureController } from './clearnc-measure.js?v=0.25.1';
 
-/* ===== FROZEN EXACT FRAME BINARY PROTOCOL (v0.25.0 — MAGIC "CNCE") ===== */
+/* ===== FROZEN EXACT FRAME BINARY PROTOCOL (v0.25.1 — MAGIC "CNCE") ===== */
 
 export const EXACT_FRAME_MAGIC = 0x434e4345; // "CNCE" little-endian u32
 export const EXACT_FRAME_VERSION = 1;
@@ -3140,7 +3140,7 @@ export class ClearNCVisualizer {
     this.onDivergenceClick = options.onDivergenceClick || (() => {});
     this.onSimSourceChange = options.onSimSourceChange || (() => {});
 
-    // Unified Physically Exact WASM Session & Single-Flight Frame Streaming State (v0.25.0)
+    // Unified Physically Exact WASM Session & Single-Flight Frame Streaming State (v0.25.1)
     this._exactClient = null;
     this._exactSessionId = 0;
     this._exactSessionLoading = false;
@@ -5835,7 +5835,7 @@ export class ClearNCVisualizer {
     this._syncMobileEngineChip();
   }
 
-  /* ===== UNIFIED EXACT PHYSICAL WASM FRAME STREAMING (v0.25.0) ===== */
+  /* ===== UNIFIED EXACT PHYSICAL WASM FRAME STREAMING (v0.25.1) ===== */
 
   /**
    * Bind a stateful WASM exact geometry session for zero-copy 60fps binary frame streaming.
