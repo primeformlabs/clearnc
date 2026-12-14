@@ -1785,6 +1785,7 @@ pub(crate) fn build_tool_info(prog: &ExpandedProgram) -> BTreeMap<String, SimToo
             .or_else(|| q_val(tf.get("tip_angle"), &[Dimension::Angle, Dimension::Count]))
             .or_else(|| match tool_type.as_str() {
                 "twist_drill" => Some(118.0),
+                "u_drill" | "indexable_drill" => Some(180.0),
                 "spot_drill" | "chamfer_mill" | "countersink" => Some(90.0),
                 "engraver" => Some(60.0),
                 "center_drill" => Some(60.0),
@@ -5646,6 +5647,8 @@ fn simulate_mill_setup(
                     let is_drill_like = matches!(
                         tool_type_str,
                         "twist_drill"
+                            | "u_drill"
+                            | "indexable_drill"
                             | "spot_drill"
                             | "center_drill"
                             | "rigid_tap"
@@ -7321,14 +7324,18 @@ fn run_mill_dimensional_audit(
                     }
                     let z_top = q_val(op.fields.get("z_top"), &[Dimension::Length]).unwrap_or(0.0);
                     let depth = q_val(op.fields.get("depth"), &[Dimension::Length]).unwrap_or(10.0);
-                    let tip_angle_deg = tool_fields
-                        .and_then(|tf| q_val(tf.get("angle"), &[Dimension::Angle]))
-                        .unwrap_or(match op.kind.as_str() {
-                            "spot_drill" | "countersink" => 90.0,
-                            "center_drill" => 60.0,
-                            "bore" | "tap" | "ream" => 180.0,
-                            _ => 118.0,
-                        });
+                    let tip_angle_deg = if matches!(tool_type, "u_drill" | "indexable_drill") {
+                        180.0
+                    } else {
+                        tool_fields
+                            .and_then(|tf| q_val(tf.get("angle"), &[Dimension::Angle]))
+                            .unwrap_or(match op.kind.as_str() {
+                                "spot_drill" | "countersink" => 90.0,
+                                "center_drill" => 60.0,
+                                "bore" | "tap" | "ream" => 180.0,
+                                _ => 118.0,
+                            })
+                    };
                     let explicit_dref = if op.kind == "drill" && tool_type == "twist_drill" {
                         tool_fields.and_then(|tf| crate::validator::resolve_explicit_depth_ref(op, tf))
                     } else {

@@ -1514,11 +1514,28 @@ pub fn compile_millturn_with_options(
                         "bore_rough" => {
                             if let Some(prof) = op.fields.get("profile").and_then(EvalVal::as_str).and_then(|n| prog.profiles.get(n)) {
                                 turned_id_profile = Some(prof);
+                                let is_udrill = crate::process_health::tool_is_udrill(cur_tool_fields);
+                                let udrill_dia = q_or(cur_tool_fields.get("dia"), 0.0);
+                                let has_following_finish = setup.steps.iter().any(|st| {
+                                    st.ops.iter().any(|o| {
+                                        o.kind == "bore_finish"
+                                            && o.fields.get("profile").and_then(EvalVal::as_str)
+                                                == Some(prof.name.as_str())
+                                    })
+                                });
                                 let doc = q_or(op.fields.get("doc"), 1.0).max(0.1);
-                                let leave_dia = q_or(op.fields.get("leave_dia"), 0.3);
+                                let default_leave_dia = if is_udrill && !has_following_finish { 0.0 } else { 0.3 };
+                                let leave_dia = q_or(op.fields.get("leave_dia"), default_leave_dia).max(0.0);
                                 if prof.segments.len() >= 2 {
-                                    let start_d = prof.segments.iter().map(|s| s.dia_mm).reduce(f64::min).unwrap_or(12.0);
+                                    let prof_min_d = prof.segments.iter().map(|s| s.dia_mm).reduce(f64::min).unwrap_or(12.0);
                                     let max_d = prof.segments.iter().map(|s| s.dia_mm).reduce(f64::max).unwrap_or(18.0) - leave_dia;
+                                    let start_d = if drilled_bore_dia > 1e-3 {
+                                        prof_min_d.min(drilled_bore_dia)
+                                    } else if is_udrill && udrill_dia > 1e-3 {
+                                        udrill_dia.min(prof_min_d)
+                                    } else {
+                                        prof_min_d
+                                    };
                                     // The bore from its mouth inward (the front face on the main
                                     // spindle, the rear face on the sub): each pass stops where it
                                     // gets narrower.
@@ -1532,14 +1549,31 @@ pub fn compile_millturn_with_options(
                                     } else {
                                         clr_z
                                     };
-                                    for next_d in lathe_path::bore_pass_diameters(&path, start_d, max_d, doc, leave_dia) {
+                                    let eff_doc = if is_udrill && drilled_bore_dia <= 1e-3 {
+                                        doc.max(((max_d - start_d).abs() * 0.5) + 0.05)
+                                    } else {
+                                        doc
+                                    };
+                                    let mut pass_dias = lathe_path::bore_pass_diameters(&path, start_d, max_d, eff_doc, leave_dia);
+                                    if is_udrill && pass_dias.is_empty() && max_d >= udrill_dia - 1e-6 && max_d > 0.5 {
+                                        pass_dias.push(max_d);
+                                    }
+                                    for next_d in pass_dias {
                                         let Some(z_end) = lathe_path::bore_reach(&path, (next_d + leave_dia) / 2.0) else {
                                             continue;
                                         };
+                                        let ret_d = if is_udrill {
+                                            (next_d - 0.5).max(udrill_dia)
+                                        } else {
+                                            (next_d - 2.0 * clr_r).max(0.0)
+                                        };
                                         moves.push(make_turn_mv("rapid", Some(next_d), Some(z_entry), None, None, None, json!({})));
                                         moves.push(make_turn_mv("linear", Some(next_d), Some(z_end), None, Some(feed), Some(fmode.clone()), json!({})));
-                                        moves.push(make_turn_mv("linear", Some((next_d - 2.0 * clr_r).max(0.0)), Some(z_end), None, Some(feed), Some(fmode.clone()), json!({})));
-                                        moves.push(make_turn_mv("rapid", Some((next_d - 2.0 * clr_r).max(0.0)), Some(z_entry), None, None, None, json!({})));
+                                        moves.push(make_turn_mv("linear", Some(ret_d), Some(z_end), None, Some(feed), Some(fmode.clone()), json!({})));
+                                        moves.push(make_turn_mv("rapid", Some(ret_d), Some(z_entry), None, None, None, json!({})));
+                                    }
+                                    if max_d > 0.5 {
+                                        drilled_bore_dia = drilled_bore_dia.max(max_d);
                                     }
                                 }
                             }
@@ -1627,7 +1661,9 @@ pub fn compile_millturn_with_options(
                                         moves.push(make_turn_mv("rapid", Some(ret_d), Some(z_entry), None, None, None, json!({})));
                                     }
                                 } else {
-                                let apply_id_comp = hand != TurningHand::Right && nose_r > 1e-6;
+                                let is_udrill_bf = crate::process_health::tool_is_udrill(cur_tool_fields);
+                                let udrill_bf_dia = q_or(cur_tool_fields.get("dia"), 0.0);
+                                let apply_id_comp = !is_udrill_bf && hand != TurningHand::Right && nose_r > 1e-6;
                                 let (tip_dr, tip_dz) = if apply_id_comp {
                                     let td = default_tip_direction(hand, true);
                                     tip_vector(td).map(|(r, z)| (r as f64, z as f64)).unwrap_or((1.0, 0.0))
@@ -1692,7 +1728,11 @@ pub fn compile_millturn_with_options(
                                     } else {
                                         clr_z
                                     };
-                                    let safe_bore_d = (2.0 * first_seg.a.r - 2.0 * clr_r).max(0.0);
+                                    let safe_bore_d = if is_udrill_bf {
+                                        2.0 * first_seg.a.r
+                                    } else {
+                                        (2.0 * first_seg.a.r - 2.0 * clr_r).max(0.0)
+                                    };
                                     moves.push(make_turn_mv("rapid", Some(safe_bore_d), Some(z_entry), None, None, None, json!({})));
                                     moves.push(make_turn_mv("linear", Some(2.0 * first_seg.a.r), Some(first_seg.a.z), None, Some(feed), Some(fmode.clone()), json!({})));
                                     for seg in &segs {
@@ -1704,7 +1744,11 @@ pub fn compile_millturn_with_options(
                                         moves.push(make_turn_mv(kind, Some(2.0 * seg.b.r), Some(seg.b.z), rad, Some(feed), Some(fmode.clone()), json!({})));
                                     }
                                     let last_pt = segs.last().unwrap().b;
-                                    let ret_d = (2.0 * last_pt.r - 2.0 * clr_r).max(0.0);
+                                    let ret_d = if is_udrill_bf {
+                                        (2.0 * last_pt.r - 0.5).max(udrill_bf_dia)
+                                    } else {
+                                        (2.0 * last_pt.r - 2.0 * clr_r).max(0.0)
+                                    };
                                     moves.push(make_turn_mv("linear", Some(ret_d), Some(last_pt.z), None, Some(feed), Some(fmode.clone()), json!({})));
                                     moves.push(make_turn_mv("rapid", Some(ret_d), Some(z_entry), None, None, None, json!({})));
                                 } else if let Some(first) = prof.segments.first() {
@@ -1997,7 +2041,11 @@ pub fn compile_millturn_with_options(
                             } else {
                                 None
                             };
-                            let drill_angle = q_or(cur_tool_fields.get("angle"), 118.0);
+                            let drill_angle = if crate::process_health::is_udrill_type(tool_type) {
+                                180.0
+                            } else {
+                                q_or(cur_tool_fields.get("angle"), 118.0)
+                            };
                             let tip_h = if op.kind == "drill"
                                 && tool_type == "twist_drill"
                                 && tdia_opt.unwrap_or(0.0) > 1e-6

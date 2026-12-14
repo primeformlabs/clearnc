@@ -489,6 +489,10 @@ pub fn apply_milling_auto_params(
                     continue;
                 };
 
+                let machine_supports_tsc =
+                    machine.map_or(true, |m| m.options.tsc_on_mcode.is_some());
+                let is_udrill = process_health::tool_is_udrill(tool_map);
+
                 // -----------------------------------------------------------------
                 // 2. Coolant default (before speed/peck so TSC vs flood is known)
                 // -----------------------------------------------------------------
@@ -498,6 +502,11 @@ pub fn apply_milling_auto_params(
                         .and_then(EvalVal::as_str)
                         .unwrap_or("");
                     let chosen_coolant = if matches!(tool_cool, "tsc" | "through_spindle") {
+                        "through_spindle"
+                    } else if is_udrill
+                        && machine_supports_tsc
+                        && !matches!(tool_cool, "external" | "flood" | "mql" | "mist" | "air" | "dry")
+                    {
                         "through_spindle"
                     } else if mech.name.contains("Polymer") {
                         "mist"
@@ -509,7 +518,11 @@ pub fn apply_milling_auto_params(
                     fields_log.push(AutoDerivedField {
                         field: "coolant".into(),
                         value: chosen_coolant.into(),
-                        reason: format!("default coolant for {}", mech.name),
+                        reason: if is_udrill && chosen_coolant == "through_spindle" {
+                            "through-spindle coolant preferred for indexable U-drill chip evacuation".into()
+                        } else {
+                            format!("default coolant for {}", mech.name)
+                        },
                     });
                 }
 
@@ -736,8 +749,14 @@ pub fn apply_milling_auto_params(
                         _ => 1000.0,
                     }
                 } else {
-                    let (mut vc_min, mut vc_max) =
-                        process_health::mill_vc_window_for(&material, &kind, Some(tool_map), is_tsc);
+                    let udrill_ld = cut_span_z.unwrap_or(tdia * 2.0) / tdia.max(1.0);
+                    let (mut vc_min, mut vc_max) = if is_udrill
+                        && matches!(kind.as_str(), "drill" | "cross_drill" | "axial_drill")
+                    {
+                        process_health::udrill_vc_window_for(&material, udrill_ld)
+                    } else {
+                        process_health::mill_vc_window_for(&material, &kind, Some(tool_map), is_tsc)
+                    };
                     if let Some(vc_cap) =
                         q_val(tool_map.get("vc_max"), &[Dimension::SurfaceSpeed])
                     {
@@ -853,11 +872,21 @@ pub fn apply_milling_auto_params(
                             _ => fq.value,
                         };
                     } else {
-                        let (fpr_min, fpr_max) =
-                            process_health::mill_hole_fpr_window_for(&material, &kind, tdia, Some(tool_map));
+                        let udrill_ld = cut_span_z.unwrap_or(tdia * 2.0) / tdia.max(1.0);
+                        let (fpr_min, fpr_max) = if is_udrill
+                            && matches!(kind.as_str(), "drill" | "cross_drill" | "axial_drill")
+                        {
+                            process_health::udrill_fpr_window_for(&material, tdia, udrill_ld)
+                        } else {
+                            process_health::mill_hole_fpr_window_for(&material, &kind, tdia, Some(tool_map))
+                        };
                         let mut fpr = lerp(fpr_min, fpr_max, 0.50);
                         if env.work_hardening {
-                            let rub_floor = (0.006 * tdia).max(0.02) * 1.20;
+                            let rub_floor = if is_udrill {
+                                0.045
+                            } else {
+                                (0.006 * tdia).max(0.02) * 1.20
+                            };
                             fpr = fpr.max(rub_floor).min(fpr_max);
                         }
                         let phys_cap = (0.06 * tdia).max(0.15) * 0.80;
@@ -919,8 +948,9 @@ pub fn apply_milling_auto_params(
                 }
 
                 // Stepdown (`step_down`) or Peck (`peck`)
+                // NEVER auto-inject `peck` on indexable U-drills (`u_drill` / `indexable_drill`): pecking chips/breaks inserts!
                 if matches!(kind.as_str(), "drill" | "cross_drill" | "axial_drill") {
-                    if wants_auto_secondary && !op.fields.contains_key("peck") {
+                    if !is_udrill && wants_auto_secondary && !op.fields.contains_key("peck") {
                         let hole_depth = cut_span_z.unwrap_or(0.0);
                         if env.work_hardening || hole_depth > tdia * 1.5 {
                             let (peck_min, peck_max) = process_health::mill_peck_window_for(
@@ -1547,6 +1577,15 @@ pub fn apply_turning_auto_params(
                 })
             });
 
+        let bore_finish_profiles: std::collections::HashSet<String> = setup
+            .steps
+            .iter()
+            .flat_map(|st| st.ops.iter())
+            .filter(|op| op.kind == "bore_finish")
+            .filter_map(|op| op.fields.get("profile").and_then(EvalVal::as_str))
+            .map(str::to_string)
+            .collect();
+
         let has_explicit_max_spindle = setup.safety.contains_key("max_spindle");
         let auto_setup_max_rpm = safe_css_max_rpm(
             stock_dia,
@@ -1726,6 +1765,29 @@ pub fn apply_turning_auto_params(
                         && op_side == "id");
                 let is_face_groove = kind == "groove" && op_side == "face";
 
+                let machine_supports_tsc =
+                    machine.map_or(true, |m| m.options.tsc_on_mcode.is_some());
+                let is_udrill = process_health::tool_is_udrill(tool_map);
+                let udrill_turn_ld = if is_udrill {
+                    let dep = if kind == "drill" {
+                        q_val(op.fields.get("depth"), &[Dimension::Length])
+                            .or_else(|| {
+                                q_val(op.fields.get("z_bottom"), &[Dimension::Length]).map(f64::abs)
+                            })
+                            .unwrap_or(tool_dia * 2.0)
+                    } else {
+                        op.fields
+                            .get("profile")
+                            .and_then(EvalVal::as_str)
+                            .and_then(|pn| profiles.get(pn))
+                            .and_then(|p| p.segments.iter().map(|s| s.z_mm.abs()).reduce(f64::max))
+                            .unwrap_or(tool_dia * 2.0)
+                    };
+                    dep / tool_dia.max(1.0)
+                } else {
+                    2.0
+                };
+
                 // -----------------------------------------------------------------
                 // 2. Coolant default (material- & tool-aware)
                 // -----------------------------------------------------------------
@@ -1735,6 +1797,11 @@ pub fn apply_turning_auto_params(
                         .and_then(EvalVal::as_str)
                         .unwrap_or("");
                     let chosen_coolant = if matches!(tool_cool, "tsc" | "through_spindle") {
+                        "through_spindle"
+                    } else if is_udrill
+                        && machine_supports_tsc
+                        && !matches!(tool_cool, "external" | "flood" | "mql" | "mist" | "air" | "dry")
+                    {
                         "through_spindle"
                     } else if mech.name.contains("Polymer") {
                         "mist"
@@ -1746,7 +1813,11 @@ pub fn apply_turning_auto_params(
                     fields_log.push(AutoDerivedField {
                         field: "coolant".into(),
                         value: chosen_coolant.into(),
-                        reason: format!("default turning coolant for {}", mech.name),
+                        reason: if is_udrill && chosen_coolant == "through_spindle" {
+                            "through-spindle coolant preferred for indexable U-drill chip evacuation".into()
+                        } else {
+                            format!("default turning coolant for {}", mech.name)
+                        },
                     });
                 }
                 let is_tsc = process_health::is_tsc_coolant(op, Some(tool_map));
@@ -1803,8 +1874,11 @@ pub fn apply_turning_auto_params(
                         _ => (120.0, 1000.0),
                     }
                 } else if is_fixed_rpm_op {
-                    let (mut vc_min, mut vc_max) =
-                        process_health::lathe_vc_window_for(&material, window_op_kind, Some(tool_map));
+                    let (mut vc_min, mut vc_max) = if is_udrill && kind == "drill" {
+                        process_health::udrill_vc_window_for(&material, udrill_turn_ld)
+                    } else {
+                        process_health::lathe_vc_window_for(&material, window_op_kind, Some(tool_map))
+                    };
                     if let Some(vmin) = q_val(tool_map.get("vc_min"), &[Dimension::SurfaceSpeed]) {
                         vc_min = vc_min.max(vmin);
                     }
@@ -1876,8 +1950,13 @@ pub fn apply_turning_auto_params(
                     (chosen_vc, chosen_rpm)
                 } else {
                     // Constant Surface Speed (G96, m/min)
-                    let (mut vc_min, mut vc_max) =
-                        process_health::lathe_vc_window_for(&material, window_op_kind, Some(tool_map));
+                    let (mut vc_min, mut vc_max) = if is_udrill
+                        && matches!(kind.as_str(), "bore_rough" | "bore_finish")
+                    {
+                        process_health::udrill_vc_window_for(&material, udrill_turn_ld)
+                    } else {
+                        process_health::lathe_vc_window_for(&material, window_op_kind, Some(tool_map))
+                    };
                     if let Some(vmin) = q_val(tool_map.get("vc_min"), &[Dimension::SurfaceSpeed]) {
                         vc_min = vc_min.max(vmin);
                     }
@@ -2004,9 +2083,19 @@ pub fn apply_turning_auto_params(
                     }
                     pitch
                 } else {
-                    let (fmin, fmax) =
-                        process_health::lathe_feed_window_for(&material, window_op_kind, tool_dia);
-                    let mut chosen_fpr = match kind.as_str() {
+                    let (fmin, fmax) = if is_udrill
+                        && matches!(kind.as_str(), "drill" | "bore_rough" | "bore_finish")
+                    {
+                        process_health::udrill_fpr_window_for(&material, tool_dia, udrill_turn_ld)
+                    } else {
+                        process_health::lathe_feed_window_for(&material, window_op_kind, tool_dia)
+                    };
+                    let mut chosen_fpr = if is_udrill
+                        && matches!(kind.as_str(), "drill" | "bore_rough" | "bore_finish")
+                    {
+                        lerp(fmin, fmax, 0.50).clamp(fmin, fmax)
+                    } else {
+                    match kind.as_str() {
                         "turn_finish" | "bore_finish" => {
                             // Couple finish feed to insert nose radius for Ra <= 2.2 um
                             let target_ra_um = if kind == "bore_finish" { 1.8 } else { 2.2 };
@@ -2060,6 +2149,7 @@ pub fn apply_turning_auto_params(
                             }
                             base.clamp(fmin, fmax)
                         }
+                    }
                     };
 
                     // Respect tool max_feed & geometric nose ceiling (< 2 * nose_rad)
@@ -2240,7 +2330,18 @@ pub fn apply_turning_auto_params(
                 }
 
                 // Sensible roughing stock allowances (`leave_dia`, `leave_z`) if omitted on intent-only roughing
-                if matches!(kind.as_str(), "turn_rough" | "bore_rough") && wants_auto_secondary {
+                // (Skip auto finish allowance on eccentric U-drill `bore_rough` when no `bore_finish` follows on that profile.)
+                let skip_udrill_finish_alw = is_udrill
+                    && kind == "bore_rough"
+                    && op
+                        .fields
+                        .get("profile")
+                        .and_then(EvalVal::as_str)
+                        .is_none_or(|pn| !bore_finish_profiles.contains(pn));
+                if matches!(kind.as_str(), "turn_rough" | "bore_rough")
+                    && wants_auto_secondary
+                    && !skip_udrill_finish_alw
+                {
                     if !op.fields.contains_key("leave_dia") && !op.fields.contains_key("leave_x") {
                         let mut ld: f64 = if kind == "bore_rough" {
                             if env.work_hardening { 0.4 } else { 0.3 }
@@ -2329,7 +2430,8 @@ pub fn apply_turning_auto_params(
                 }
 
                 // Centerline `drill` chip-breaking `peck`
-                if kind == "drill" && wants_auto_secondary && !op.fields.contains_key("peck") {
+                // NEVER auto-inject `peck` on indexable U-drills (`u_drill` / `indexable_drill`): pecking chips/breaks inserts!
+                if kind == "drill" && !is_udrill && wants_auto_secondary && !op.fields.contains_key("peck") {
                     let hole_depth = q_val(op.fields.get("depth"), &[Dimension::Length])
                         .or_else(|| {
                             q_val(op.fields.get("z_bottom"), &[Dimension::Length]).map(f64::abs)

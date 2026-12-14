@@ -284,7 +284,7 @@ pub(crate) fn allowed_op_keys(kind: &str) -> Option<&'static [&'static str]> {
 fn allowed_tool_types_for_op(op_kind: &str, op: &ExpandedOp) -> Option<&'static [&'static str]> {
     match op_kind {
         "face" | "back_face" | "turn_rough" | "turn_finish" => Some(&["od_turn"]),
-        "bore_rough" | "bore_finish" => Some(&["id_bore"]),
+        "bore_rough" | "bore_finish" => Some(&["id_bore", "u_drill", "indexable_drill"]),
         "groove" => {
             let side = op.fields.get("side").and_then(EvalVal::as_str);
             match side {
@@ -4491,6 +4491,10 @@ fn turning_tool_envelope_from_tool(
     turret: turning_geom::TurretPosition,
     default_mounting: turning_geom::ToolMounting,
 ) -> Option<TurningToolEnvelope> {
+    if crate::process_health::tool_is_udrill(tool) {
+        // Indexable U-drill eccentric boring does not use an ISO rhombic boring-bar wedge envelope.
+        return None;
+    }
     let insert_code = tool.get("insert").and_then(EvalVal::as_str);
     let eff_hand = turning_geom::resolve_effective_tool_hand(tool, turret, default_mounting);
     let approach_deg = q_val(tool.get("approach"), &[Dimension::Angle]);
@@ -4506,6 +4510,185 @@ fn turning_tool_envelope_from_tool(
         is_id,
     )
     .ok()
+}
+
+/// Shop-floor safety & process validation rules shared across Milling, Lathe, and Mill-Turn
+/// for indexable U-drills (`u_drill` / `indexable_drill`):
+/// - `udrill_peck_discouraged`: warn if explicit `peck` is set (pecking chips/breaks indexable inserts)
+/// - `udrill_needs_tsc`: warn if coolant is off/mist/air or `depth > 2.0 * D` without through-spindle coolant
+/// - `udrill_ld_limit`: warn if hole depth exceeds standard `5.0 * D` max U-drill L/D
+#[allow(clippy::too_many_arguments)]
+fn validate_udrill_common_safety(
+    op: &ExpandedOp,
+    tool_name: &str,
+    tool: &HashMap<String, EvalVal>,
+    depth_mm: f64,
+    code: &str,
+    s_title: &str,
+    st_title: &str,
+    report: &mut ValidationReport,
+) {
+    if !crate::process_health::tool_is_udrill(tool) {
+        return;
+    }
+    let tdia = q_val(tool.get("dia"), &[Dimension::Length, Dimension::Diameter]).unwrap_or(0.0);
+
+    // 1. No full-retract peck on indexable U-drills
+    if let Some(peck_v) = q_val(op.fields.get("peck"), &[Dimension::Length]) {
+        if peck_v > 1e-6 {
+            report.add_warning(
+                code,
+                "udrill_peck_discouraged",
+                format!(
+                    "Indexable U-drill '{tool_name}' has explicit peck ({peck_v:.2}mm) — pecking shocks and chips/breaks indexable carbide inserts."
+                ),
+                Some(op.span),
+                Some(s_title),
+                Some(st_title),
+                Some("Omit `peck` and run continuous feed with `coolant: through_spindle` instead of G83 pecking."),
+            );
+        }
+    }
+
+    // 2. Through-spindle coolant advisory
+    let cool = op
+        .fields
+        .get("coolant")
+        .and_then(EvalVal::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_tsc = crate::process_health::is_tsc_coolant(op, Some(tool));
+    let bad_cool = matches!(cool.as_str(), "off" | "dry" | "mist" | "air");
+    let deep_no_tsc = tdia > 0.5 && depth_mm > 2.0 * tdia + 1e-6 && !is_tsc;
+    if bad_cool {
+        report.add_warning(
+            code,
+            "udrill_needs_tsc",
+            format!(
+                "Indexable U-drill '{tool_name}' is running with coolant '{cool}' — U-drills require high-pressure through-spindle coolant to flush chips and prevent insert fracture."
+            ),
+            Some(op.span),
+            Some(s_title),
+            Some(st_title),
+            Some("Set `coolant: through_spindle` (or at minimum high-pressure flood on shallow <= 2×D holes)."),
+        );
+    } else if deep_no_tsc {
+        report.add_warning(
+            code,
+            "udrill_needs_tsc",
+            format!(
+                "Indexable U-drill '{tool_name}' (Ø{tdia:.1}mm) drills {depth_mm:.1}mm ({:.1}×D > 2.0×D) without through-spindle coolant — severe chip-packing and insert breakage risk.",
+                depth_mm / tdia
+            ),
+            Some(op.span),
+            Some(s_title),
+            Some(st_title),
+            Some("Enable `coolant: through_spindle` for U-drill holes deeper than 2.0×D."),
+        );
+    }
+
+    // 3. L/D depth limit check (> 5.0 * D)
+    if tdia > 0.5 && depth_mm > 5.0 * tdia + 1e-6 {
+        report.add_warning(
+            code,
+            "udrill_ld_limit",
+            format!(
+                "Indexable U-drill '{tool_name}' (Ø{tdia:.1}mm) hole depth {depth_mm:.1}mm ({:.2}×D) exceeds standard 5.0×D U-drill limit ({:.1}mm).",
+                depth_mm / tdia,
+                5.0 * tdia
+            ),
+            Some(op.span),
+            Some(s_title),
+            Some(st_title),
+            Some("Keep U-drill depth <= 5.0×D or switch to a deep-hole solid carbide / gun drill."),
+        );
+    }
+}
+
+/// Lathe / Mill-Turn eccentric offset boring validation for `u_drill` / `indexable_drill`.
+#[allow(clippy::too_many_arguments)]
+fn validate_udrill_eccentric_bore(
+    op: &ExpandedOp,
+    tool_name: &str,
+    tool: &HashMap<String, EvalVal>,
+    pname: &str,
+    prof: &EvaluatedProfile,
+    bore_depth_mm: f64,
+    s_title: &str,
+    st_title: &str,
+    report: &mut ValidationReport,
+) {
+    if !crate::process_health::tool_is_udrill(tool) {
+        return;
+    }
+    let tdia = q_val(tool.get("dia"), &[Dimension::Length, Dimension::Diameter]).unwrap_or(0.0);
+    let min_bore_d = prof.segments.iter().map(|s| s.dia_mm).reduce(f64::min).unwrap_or(0.0);
+    let max_bore_d = prof.segments.iter().map(|s| s.dia_mm).reduce(f64::max).unwrap_or(0.0);
+
+    if tdia > 0.5 && min_bore_d < tdia - 1e-6 {
+        report.add_error(
+            "CNC-L04",
+            "udrill_bore_smaller_than_tool",
+            format!(
+                "Target bore profile '{pname}' minimum diameter (Ø{min_bore_d:.2}mm) is smaller than U-drill '{tool_name}' diameter (Ø{tdia:.2}mm)."
+            ),
+            Some(op.span),
+            Some(s_title),
+            Some(st_title),
+            Some("Use a U-drill smaller than or equal to the target bore diameter, or use an `id_bore` boring bar."),
+        );
+    } else if tdia > 0.5 {
+        let radial_offset = ((max_bore_d - tdia) * 0.5).max(0.0);
+        let safe_radial_limit = 1.5_f64.max(0.10 * tdia);
+        if radial_offset > safe_radial_limit + 1e-6 {
+            report.add_warning(
+                "CNC-L17",
+                "udrill_eccentric_oversize_limit",
+                format!(
+                    "Eccentric U-drill '{tool_name}' (Ø{tdia:.2}mm) radial offset ({radial_offset:.2}mm to bore Ø{max_bore_d:.2}mm) exceeds safe oversize limit ({safe_radial_limit:.2}mm radial / Ø{:.2}mm max) — risk of center-core pillar interference and insert fracture.",
+                    tdia + 2.0 * safe_radial_limit
+                ),
+                Some(op.span),
+                Some(s_title),
+                Some(st_title),
+                Some("Keep U-drill eccentric radial shift within max(1.5mm, 0.10×D), or finish opening the bore with an `id_bore` bar."),
+            );
+        }
+    }
+
+    if let Some(md) = q_val(tool.get("max_depth"), &[Dimension::Length])
+        .or_else(|| q_val(tool.get("reach"), &[Dimension::Length]))
+    {
+        if bore_depth_mm > md + 1e-6 {
+            report.add_error(
+                "CNC-L04",
+                "lathe_boring_bar_reach",
+                format!(
+                    "Eccentric U-drill bore depth ({bore_depth_mm:.2}mm) exceeds U-drill '{tool_name}' max_depth/reach ({md:.2}mm)."
+                ),
+                Some(op.span),
+                Some(s_title),
+                Some(st_title),
+                Some("Use a longer-reach U-drill or reduce bore depth."),
+            );
+        }
+    }
+
+    if op.kind == "bore_finish" {
+        report.add_warning(
+            "CNC-L17",
+            "udrill_bore_finish_tolerance",
+            format!(
+                "Operation 'bore_finish' uses indexable U-drill '{tool_name}' — eccentric U-drill boring typically holds ±0.10–0.20mm tolerance; use a dedicated `id_bore` finishing bar for tight bore tolerances."
+            ),
+            Some(op.span),
+            Some(s_title),
+            Some(st_title),
+            Some("Follow eccentric U-drill roughing with a dedicated `id_bore` finishing bar when tight IT7/IT8 tolerance or fine Ra is required."),
+        );
+    }
+
+    validate_udrill_common_safety(op, tool_name, tool, bore_depth_mm, "CNC-L17", s_title, st_title, report);
 }
 
 /// Enforce Issue #20 turning insert & approach-angle profile accessibility (`CNC-L15`).
@@ -5830,7 +6013,14 @@ fn validate_milling_cutting_load(
                             Some(&hint),
                         );
                     }
-                } else if env.work_hardening && fpr < (0.006 * tdia).max(0.02) {
+                } else if env.work_hardening
+                    && fpr
+                        < if crate::process_health::tool_is_udrill(tool) {
+                            0.04
+                        } else {
+                            (0.006 * tdia).max(0.02)
+                        }
+                {
                     report.add_warning(
                         "CNC-M14",
                         "mill_drill_rubbing_work_hardening",
@@ -5846,7 +6036,7 @@ fn validate_milling_cutting_load(
                 }
             }
         }
-        if op.kind == "drill" && env.work_hardening && tdia > 0.5 {
+        if op.kind == "drill" && env.work_hardening && tdia > 0.5 && !crate::process_health::tool_is_udrill(tool) {
             let hole_depth = q_val(op.fields.get("depth"), &[Dimension::Length]).unwrap_or(0.0);
             let is_deep_hss = matches!(substrate, "hss" | "hss_oxide" | "hss_co")
                 && !is_tsc
@@ -7625,6 +7815,7 @@ fn validate_lathe(
                                     ..Default::default()
                                 });
                             }
+                            let is_udrill_bore = crate::process_health::tool_is_udrill(tool);
                             let min_bore = q_val(tool.get("min_bore"), &[Dimension::Length, Dimension::Diameter]);
                             let max_reach = q_val(tool.get("max_reach"), &[Dimension::Length]);
                             let bore_z_lo = prof.segments.iter().map(|s| s.z_mm).reduce(f64::min).unwrap_or(0.0);
@@ -7636,7 +7827,20 @@ fn validate_lathe(
                                 .unwrap_or(0.0)
                                 .max(current_front_z);
                             let available_bore_dia = bore_profile.min_dia_on_range(bore_z_lo, bore_z_hi);
-                            if let Some(mb) = min_bore {
+                            if is_udrill_bore {
+                                let bore_depth = (current_front_z - bore_z_lo).abs();
+                                validate_udrill_eccentric_bore(
+                                    op,
+                                    tool_name,
+                                    tool,
+                                    pname,
+                                    prof,
+                                    bore_depth,
+                                    s_title,
+                                    st_title,
+                                    report,
+                                );
+                            } else if let Some(mb) = min_bore {
                                 if available_bore_dia < mb - 1e-6 {
                                     report.add_error(
                                         "CNC-L04",
@@ -7866,6 +8070,35 @@ fn validate_lathe(
                                 }
                             }
                         }
+                        let is_udrill_lathe = crate::process_health::tool_is_udrill(tool);
+                        if op.kind == "drill" && is_udrill_lathe {
+                            let td_val = tool_dia.unwrap_or(0.0);
+                            let prior_smaller_drill = last_centerline_drill
+                                .is_some_and(|(prev_d, _, _)| td_val > 0.5 && prev_d < td_val - 0.05);
+                            if center_drilled || prior_smaller_drill {
+                                report.add_warning(
+                                    "CNC-L14",
+                                    "udrill_prior_spot_or_pilot",
+                                    format!(
+                                        "Indexable U-drill '{tool_name}' runs on lathe centerline after a prior center_drill/spot_drill or smaller pilot drill — pre-spotting or pilot drilling leaves an unsupported center that causes severe radial deflection and insert fracture."
+                                    ),
+                                    Some(op.span),
+                                    Some(s_title),
+                                    Some(st_title),
+                                    Some("Remove the prior center_drill/spot_drill/pilot drill and start the U-drill directly on a flat faced solid end."),
+                                );
+                            }
+                            validate_udrill_common_safety(
+                                op,
+                                tool_name,
+                                tool,
+                                eff_depth,
+                                "CNC-L14",
+                                s_title,
+                                st_title,
+                                report,
+                            );
+                        }
                         // Bug #12: Lathe tap pilot hole & feed-vs-pitch validation
                         if op.kind == "tap" {
                             validate_tap_feed_vs_pitch(op, tool, "CNC-L08", s_title, st_title, report);
@@ -7940,7 +8173,11 @@ fn validate_lathe(
                         } else if let Some(td) = tool_dia {
                             bore_profile.add_axial_hole(current_front_z.max(setup_front_z), drill_z_bottom, td);
                             if op.kind == "drill" {
-                                let tip_angle = q_val(tool.get("angle"), &[Dimension::Angle]).unwrap_or(118.0);
+                                let tip_angle = if is_udrill_lathe {
+                                    180.0
+                                } else {
+                                    q_val(tool.get("angle"), &[Dimension::Angle]).unwrap_or(118.0)
+                                };
                                 last_centerline_drill = Some((td, eff_depth, tip_angle));
                             }
                         }
@@ -12283,8 +12520,13 @@ fn validate_mill3(
                             );
                         }
                         let tdia = q_val(tool.get("dia"), &[Dimension::Length, Dimension::Diameter]).unwrap_or(0.0);
-                        let tip_angle = q_val(tool.get("angle"), &[Dimension::Angle]).unwrap_or(118.0);
                         let tool_type = tool.get("type").and_then(EvalVal::as_str).unwrap_or("");
+                        let is_udrill_m3 = crate::process_health::is_udrill_type(tool_type);
+                        let tip_angle = if is_udrill_m3 {
+                            180.0
+                        } else {
+                            q_val(tool.get("angle"), &[Dimension::Angle]).unwrap_or(118.0)
+                        };
                         let explicit_dref = resolve_explicit_depth_ref(op, tool);
                         let cone_mm = drill_point_cone_mm(tdia, tip_angle);
                         let htop = z_top.unwrap_or(0.0);
@@ -12415,9 +12657,41 @@ fn validate_mill3(
                         }
                         let mut warned_spot_dia = false;
                         let mut warned_spot_angle = false;
+                        let mut warned_udrill_prior = false;
+                        if is_udrill_m3 {
+                            validate_udrill_common_safety(
+                                op,
+                                tool_name,
+                                tool,
+                                eff_tip_depth,
+                                "CNC-M14",
+                                s_title,
+                                st_title,
+                                report,
+                            );
+                        }
                         for (px, py) in pts {
                             let key = ((px * 100.0).round() as i64, (py * 100.0).round() as i64);
-                            if let Some((spot_dia, spot_angle, spot_dep, spot_tool)) = spotted_holes.get(&key) {
+                            if is_udrill_m3 {
+                                let has_prior_spot = spotted_holes.contains_key(&key);
+                                let has_prior_pilot = drilled_holes
+                                    .get(&key)
+                                    .is_some_and(|&(prev_d, _, _)| tdia > 0.5 && prev_d < tdia - 0.05);
+                                if !warned_udrill_prior && (has_prior_spot || has_prior_pilot) {
+                                    warned_udrill_prior = true;
+                                    report.add_warning(
+                                        "CNC-M14",
+                                        "udrill_prior_spot_or_pilot",
+                                        format!(
+                                            "Indexable U-drill '{tool_name}' at ({px:.2}mm, {py:.2}mm) runs after a prior spot_drill/center_drill or smaller pilot drill — pre-spotting or pilot drilling causes severe radial deflection and indexable insert fracture."
+                                        ),
+                                        Some(op.span),
+                                        Some(s_title),
+                                        Some(st_title),
+                                        Some("Remove the prior spot_drill/pilot drill at U-drill hole coordinates and start directly on a flat solid face."),
+                                    );
+                                }
+                            } else if let Some((spot_dia, spot_angle, spot_dep, spot_tool)) = spotted_holes.get(&key) {
                                 // For tapped holes, spotting up to tap_major + 1.2mm is an intentional 45-deg thread lead-in chamfer.
                                 let max_ok_spot_dia = tapped_hole_major
                                     .get(&key)
@@ -13410,8 +13684,10 @@ fn validate_mill5(
             }
         }
 
-        // Per-work-plane drilled hole map: (plane_name, rx, ry) -> (dia, depth, tip_angle_deg)
+        // Per-work-plane drilled & spotted hole maps: (plane_name, rx, ry)
         let mut drilled_holes: HashMap<(String, i64, i64), (f64, f64, f64)> = HashMap::new();
+        let mut spotted_holes_m5: std::collections::HashSet<(String, i64, i64)> =
+            std::collections::HashSet::new();
         let mut seen_cutting_op = false;
         let mut seen_precision_by_plane: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut needs_datum_relocate = false;
@@ -14014,6 +14290,15 @@ fn validate_mill5(
                 if op.kind == "slot" {
                     validate_slot_cutter_fit(op, prog, tool_name, tool, s_title, st_title, report);
                 }
+                if matches!(op.kind.as_str(), "spot_drill" | "center_drill") {
+                    for (x, y) in resolve_op_points(op, prog) {
+                        spotted_holes_m5.insert((
+                            wp_key.clone(),
+                            (x * 100.0).round() as i64,
+                            (y * 100.0).round() as i64,
+                        ));
+                    }
+                }
                 if op.kind == "drill" {
                     if let Err(bad) = parse_depth_ref(op.fields.get("depth_ref")) {
                         report.add_error(
@@ -14029,8 +14314,13 @@ fn validate_mill5(
                         );
                     }
                     let tdia = q_val(tool.get("dia"), &[Dimension::Length, Dimension::Diameter]).unwrap_or(0.0);
-                    let tip_angle = q_val(tool.get("angle"), &[Dimension::Angle]).unwrap_or(118.0);
                     let tool_type = tool.get("type").and_then(EvalVal::as_str).unwrap_or("");
+                    let is_udrill_m5 = crate::process_health::is_udrill_type(tool_type);
+                    let tip_angle = if is_udrill_m5 {
+                        180.0
+                    } else {
+                        q_val(tool.get("angle"), &[Dimension::Angle]).unwrap_or(118.0)
+                    };
                     let eff_tip_depth = if tool_type == "twist_drill"
                         && resolve_explicit_depth_ref(op, tool) == Some(LatheDepthRef::FullDia)
                     {
@@ -14038,11 +14328,42 @@ fn validate_mill5(
                     } else {
                         cut_depth
                     };
-                    for (x, y) in resolve_op_points(op, prog) {
-                        drilled_holes.insert(
-                            (wp_key.clone(), (x * 100.0).round() as i64, (y * 100.0).round() as i64),
-                            (tdia, eff_tip_depth, tip_angle),
+                    if is_udrill_m5 {
+                        validate_udrill_common_safety(
+                            op,
+                            tool_name,
+                            tool,
+                            eff_tip_depth,
+                            "CNC-M14",
+                            s_title,
+                            st_title,
+                            report,
                         );
+                    }
+                    let mut warned_udrill_prior_m5 = false;
+                    for (x, y) in resolve_op_points(op, prog) {
+                        let key = (wp_key.clone(), (x * 100.0).round() as i64, (y * 100.0).round() as i64);
+                        if is_udrill_m5 && !warned_udrill_prior_m5 {
+                            let has_spot = spotted_holes_m5.contains(&key);
+                            let has_pilot = drilled_holes
+                                .get(&key)
+                                .is_some_and(|&(prev_d, _, _)| tdia > 0.5 && prev_d < tdia - 0.05);
+                            if has_spot || has_pilot {
+                                warned_udrill_prior_m5 = true;
+                                report.add_warning(
+                                    "CNC-M14",
+                                    "udrill_prior_spot_or_pilot",
+                                    format!(
+                                        "Indexable U-drill '{tool_name}' at ({x:.2}mm, {y:.2}mm) on plane '{wp_key}' runs after a prior spot_drill/center_drill or smaller pilot drill — pre-spotting causes severe radial deflection and insert fracture."
+                                    ),
+                                    Some(op.span),
+                                    Some(s_title),
+                                    Some(st_title),
+                                    Some("Remove the prior spot_drill/pilot drill and start the U-drill directly on a flat solid face."),
+                                );
+                            }
+                        }
+                        drilled_holes.insert(key, (tdia, eff_tip_depth, tip_angle));
                     }
                 } else if op.kind == "tap" {
                     validate_tap_feed_vs_pitch(op, tool, "CNC-M02", s_title, st_title, report);
@@ -14201,6 +14522,9 @@ fn validate_millturn(
         let mut prior_relief_zones: Vec<turning_geom::ClearedReliefZone> = Vec::new();
         let mut transferred_to_sub = false;
         let mut drilled_holes: HashMap<(String, i64, i64), (f64, f64, f64)> = HashMap::new();
+        let mut spotted_holes_mt: std::collections::HashSet<(String, i64, i64)> =
+            std::collections::HashSet::new();
+        let mut center_drilled_mt = false;
         let mut last_centerline_drill: Option<(f64, f64, f64)> = None;
         let mut warned_b_axis_gauge: std::collections::HashSet<String> = std::collections::HashSet::new();
 
@@ -15028,7 +15352,27 @@ fn validate_millturn(
                             turned_od_profile = Some(prof);
                         }
                         if op.kind.starts_with("bore_") {
-                            if let Some(mb) = q_val(tool.get("min_bore"), &[Dimension::Length, Dimension::Diameter]) {
+                            let is_udrill_mt_bore = crate::process_health::tool_is_udrill(tool);
+                            let min_z_b = prof.segments.iter().map(|s| s.z_mm).reduce(f64::min).unwrap_or(0.0);
+                            let max_z_b = prof.segments.iter().map(|s| s.z_mm).reduce(f64::max).unwrap_or(0.0);
+                            let bore_depth_mt = if transferred_to_sub {
+                                (max_z_b - min_z_b).abs()
+                            } else {
+                                min_z_b.abs()
+                            };
+                            if is_udrill_mt_bore {
+                                validate_udrill_eccentric_bore(
+                                    op,
+                                    tool_name,
+                                    tool,
+                                    pname,
+                                    prof,
+                                    bore_depth_mt,
+                                    s_title,
+                                    st_title,
+                                    report,
+                                );
+                            } else if let Some(mb) = q_val(tool.get("min_bore"), &[Dimension::Length, Dimension::Diameter]) {
                                 if current_bore_dia < mb - 1e-6 {
                                     report.add_error(
                                         "CNC-L04",
@@ -15046,19 +15390,12 @@ fn validate_millturn(
                             if let Some(mr) = q_val(tool.get("max_reach"), &[Dimension::Length])
                                 .or_else(|| q_val(tool.get("reach"), &[Dimension::Length]))
                             {
-                                let min_z = prof.segments.iter().map(|s| s.z_mm).reduce(f64::min).unwrap_or(0.0);
-                                let max_z = prof.segments.iter().map(|s| s.z_mm).reduce(f64::max).unwrap_or(0.0);
-                                let bore_depth = if transferred_to_sub {
-                                    (max_z - min_z).abs()
-                                } else {
-                                    min_z.abs()
-                                };
-                                if bore_depth > mr + 1e-6 {
+                                if !is_udrill_mt_bore && bore_depth_mt > mr + 1e-6 {
                                     report.add_error(
                                         "CNC-L04",
                                         "lathe_boring_bar_reach",
                                         format!(
-                                            "Bore depth ({bore_depth:.2}mm) exceeds boring bar '{tool_name}' max_reach ({mr:.2}mm)."
+                                            "Bore depth ({bore_depth_mt:.2}mm) exceeds boring bar '{tool_name}' max_reach ({mr:.2}mm)."
                                         ),
                                         Some(op.span),
                                         Some(s_title),
@@ -15206,11 +15543,59 @@ fn validate_millturn(
                             }
                         }
                     }
+                    "center_drill" | "spot_drill" => {
+                        if op.work_plane.is_none() && op.fields.get("at").is_none() {
+                            center_drilled_mt = true;
+                        } else {
+                            let wp_key = op.work_plane.as_ref().map(|w| w.name.clone()).unwrap_or_default();
+                            for (x, y) in resolve_op_points(op, prog) {
+                                spotted_holes_mt.insert((
+                                    wp_key.clone(),
+                                    (x * 100.0).round() as i64,
+                                    (y * 100.0).round() as i64,
+                                ));
+                            }
+                        }
+                    }
                     "drill" => {
                         let tdia = q_val(tool.get("dia"), &[Dimension::Length, Dimension::Diameter]).unwrap_or(0.0);
-                        let tip_angle = q_val(tool.get("angle"), &[Dimension::Angle]).unwrap_or(118.0);
+                        let is_udrill_mt = crate::process_health::tool_is_udrill(tool);
+                        let tip_angle = if is_udrill_mt {
+                            180.0
+                        } else {
+                            q_val(tool.get("angle"), &[Dimension::Angle]).unwrap_or(118.0)
+                        };
                         let depth = q_val(op.fields.get("depth"), &[Dimension::Length]).unwrap_or(10.0);
+                        if is_udrill_mt {
+                            validate_udrill_common_safety(
+                                op,
+                                tool_name,
+                                tool,
+                                depth,
+                                "CNC-MT14",
+                                s_title,
+                                st_title,
+                                report,
+                            );
+                        }
                         if op.work_plane.is_none() && op.fields.get("at").is_none() {
+                            if is_udrill_mt {
+                                let prior_smaller = last_centerline_drill
+                                    .is_some_and(|(prev_d, _, _)| tdia > 0.5 && prev_d < tdia - 0.05);
+                                if center_drilled_mt || prior_smaller {
+                                    report.add_warning(
+                                        "CNC-MT14",
+                                        "udrill_prior_spot_or_pilot",
+                                        format!(
+                                            "Indexable U-drill '{tool_name}' runs on spindle centerline after a prior center_drill/spot_drill or smaller pilot drill — pre-spotting causes severe radial deflection and insert fracture."
+                                        ),
+                                        Some(op.span),
+                                        Some(s_title),
+                                        Some(st_title),
+                                        Some("Remove the prior center_drill/spot_drill/pilot drill and start the U-drill directly on a flat solid face."),
+                                    );
+                                }
+                            }
                             let max_drill_bar = if stock_spec.has_explicit_size {
                                 Some(stock_spec.across_flats_mm)
                             } else {
@@ -15243,11 +15628,30 @@ fn validate_millturn(
                             }
                         } else {
                             let wp_key = op.work_plane.as_ref().map(|w| w.name.clone()).unwrap_or_default();
+                            let mut warned_udrill_mt_offaxis = false;
                             for (x, y) in resolve_op_points(op, prog) {
-                                drilled_holes.insert(
-                                    (wp_key.clone(), (x * 100.0).round() as i64, (y * 100.0).round() as i64),
-                                    (tdia, depth, tip_angle),
-                                );
+                                let key = (wp_key.clone(), (x * 100.0).round() as i64, (y * 100.0).round() as i64);
+                                if is_udrill_mt && !warned_udrill_mt_offaxis {
+                                    let has_spot = spotted_holes_mt.contains(&key);
+                                    let has_pilot = drilled_holes
+                                        .get(&key)
+                                        .is_some_and(|&(prev_d, _, _)| tdia > 0.5 && prev_d < tdia - 0.05);
+                                    if has_spot || has_pilot {
+                                        warned_udrill_mt_offaxis = true;
+                                        report.add_warning(
+                                            "CNC-MT14",
+                                            "udrill_prior_spot_or_pilot",
+                                            format!(
+                                                "Indexable U-drill '{tool_name}' at ({x:.2}mm, {y:.2}mm) on plane '{wp_key}' runs after a prior spot_drill/center_drill or smaller pilot drill — pre-spotting causes severe radial deflection and insert fracture."
+                                            ),
+                                            Some(op.span),
+                                            Some(s_title),
+                                            Some(st_title),
+                                            Some("Remove the prior spot_drill/pilot drill and start the U-drill directly on a flat solid face."),
+                                        );
+                                    }
+                                }
+                                drilled_holes.insert(key, (tdia, depth, tip_angle));
                             }
                         }
                     }

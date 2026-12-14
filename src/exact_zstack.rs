@@ -1455,10 +1455,19 @@ impl ExactZStack {
         if r_full <= 1e-4 || self.slabs.is_empty() {
             return;
         }
-        let angle = point_angle_deg.clamp(30.0, 178.0);
-        let half_rad = (angle * 0.5).to_radians();
-        let tan_half = half_rad.tan();
-        let cone_h = r_full / tan_half;
+        let is_flat_bottom = point_angle_deg >= 179.0;
+        let angle = if is_flat_bottom {
+            180.0
+        } else {
+            point_angle_deg.clamp(30.0, 178.0)
+        };
+        let (tan_half, cone_h) = if is_flat_bottom {
+            (0.0, 0.0)
+        } else {
+            let half_rad = (angle * 0.5).to_radians();
+            let t = half_rad.tan();
+            (t, r_full / t)
+        };
 
         let frac_clamped = frac.clamp(0.0, 1.0);
         let z_tip_mm = z_start_mm + (z_tip_target_mm - z_start_mm) * frac_clamped;
@@ -1499,6 +1508,9 @@ impl ExactZStack {
         }
 
         // 2. Analytic conical tip cavity across slabs overlapping (z_tip_um, z_cyl_bot_um)
+        if is_flat_bottom {
+            return;
+        }
         let cone_hi = z_cyl_bot_um.min(self.max_z_um());
         let cone_lo = z_tip_um.max(self.min_z_um());
         if cone_hi <= cone_lo {
@@ -2947,22 +2959,32 @@ impl ExactLatheProfile {
         if r <= 1e-4 {
             return;
         }
-        let half_rad = (point_angle_deg.clamp(30.0, 178.0) * 0.5).to_radians();
-        let cone_h = r / half_rad.tan();
-        let dir = if z_start_mm >= z_tip_mm { 1.0 } else { -1.0 };
-        let z_cyl = z_tip_mm + dir * cone_h;
-
-        let pts = if (z_start_mm - z_tip_mm).abs() <= cone_h {
-            // Partial cone entry
-            let r_entry = (z_start_mm - z_tip_mm).abs() * half_rad.tan();
-            vec![(z_tip_mm, 0.0), (z_start_mm, r_entry), (z_start_mm, 0.0)]
-        } else {
+        let pts = if point_angle_deg >= 179.0 {
+            // Flat-bottomed drill (U-drill / indexable_drill): zero cone height, exact cylindrical bottom.
             vec![
                 (z_tip_mm, 0.0),
-                (z_cyl, r),
+                (z_tip_mm, r),
                 (z_start_mm, r),
                 (z_start_mm, 0.0),
             ]
+        } else {
+            let half_rad = (point_angle_deg.clamp(30.0, 178.0) * 0.5).to_radians();
+            let cone_h = r / half_rad.tan();
+            let dir = if z_start_mm >= z_tip_mm { 1.0 } else { -1.0 };
+            let z_cyl = z_tip_mm + dir * cone_h;
+
+            if (z_start_mm - z_tip_mm).abs() <= cone_h {
+                // Partial cone entry
+                let r_entry = (z_start_mm - z_tip_mm).abs() * half_rad.tan();
+                vec![(z_tip_mm, 0.0), (z_start_mm, r_entry), (z_start_mm, 0.0)]
+            } else {
+                vec![
+                    (z_tip_mm, 0.0),
+                    (z_cyl, r),
+                    (z_start_mm, r),
+                    (z_start_mm, 0.0),
+                ]
+            }
         };
         let poly = contour_from_mm(&pts);
         if !poly.is_empty() {

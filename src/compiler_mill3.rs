@@ -7313,7 +7313,14 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                     tool_angle_opt.unwrap_or(if tool_type == "spot_drill" { 90.0 } else { 60.0 }),
                                 ),
                                 "countersink" => ("countersink", tool_angle_opt.unwrap_or(90.0)),
-                                "drill" => ("drill", tool_angle_opt.unwrap_or(118.0)),
+                                "drill" => (
+                                    "drill",
+                                    if crate::process_health::is_udrill_type(tool_type) {
+                                        180.0
+                                    } else {
+                                        tool_angle_opt.unwrap_or(118.0)
+                                    },
+                                ),
                                 "tap" => ("tap", 180.0),
                                 "bore" => ("bore", 180.0),
                                 "ream" => ("ream", 180.0),
@@ -7328,12 +7335,16 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                             } else {
                                 q_or(tool.get("dia"), 6.0)
                             };
-                            let explicit_dref = if op.kind == "drill" && tool_type == "twist_drill" {
+                            let explicit_dref = if op.kind == "drill"
+                                && matches!(tool_type, "twist_drill" | "u_drill" | "indexable_drill")
+                            {
                                 resolve_explicit_depth_ref(op, tool)
                             } else {
                                 None
                             };
-                            let tip_cone_h = if explicit_dref == Some(LatheDepthRef::FullDia) {
+                            let tip_cone_h = if explicit_dref == Some(LatheDepthRef::FullDia)
+                                && !crate::process_health::is_udrill_type(tool_type)
+                            {
                                 drill_point_cone_height_mm(hole_dia, tip_angle_deg)
                             } else {
                                 0.0

@@ -273,6 +273,48 @@ impl MaterialFamily {
         matches!(self, Self::Stainless | Self::Titanium)
     }
 
+    /// Dedicated indexable-carbide U-drill (`u_drill` / `indexable_drill`) cutting speed window `(opt_min, opt_max)` in m/min,
+    /// gently derated when hole depth ratio `L/D > 3.5`.
+    fn udrill_vc_window(self, ld_ratio: f64) -> (f64, f64) {
+        let base = match self {
+            Self::Aluminum => (180.0, 300.0),    // ~240 m/min nominal
+            Self::MildSteel => (135.0, 205.0),   // ~170 m/min nominal (150–180)
+            Self::AlloySteel => (125.0, 195.0),  // ~160 m/min nominal (150–180)
+            Self::Stainless => (85.0, 135.0),    // ~110 m/min nominal (100–120)
+            Self::CastIron => (140.0, 200.0),    // ~170 m/min nominal
+            Self::Titanium => (35.0, 55.0),      // ~45 m/min nominal (40–50)
+            Self::BrassCopper => (160.0, 280.0), // ~220 m/min nominal
+            Self::Polymer => (150.0, 270.0),     // ~210 m/min nominal
+        };
+        let scale = if ld_ratio > 3.5 {
+            (1.0 - 0.12 * ((ld_ratio - 3.5) / 1.5).clamp(0.0, 1.5)).clamp(0.78, 1.0)
+        } else {
+            1.0
+        };
+        ((base.0 * scale).round(), (base.1 * scale).round())
+    }
+
+    /// Dedicated indexable-carbide U-drill feed-per-rev window `(opt_min, opt_max)` in mm/rev (~0.06–0.14 mm/rev),
+    /// scaled cleanly by diameter & material and gently derated at 4×D–5×D.
+    fn udrill_fpr_window(self, tdia_mm: f64, ld_ratio: f64) -> (f64, f64) {
+        let d_fac = (tdia_mm.max(10.0) / 20.0).powf(0.35).clamp(0.78, 1.30);
+        let ld_fac = if ld_ratio > 3.5 {
+            (1.0 - 0.15 * ((ld_ratio - 3.5) / 1.5).clamp(0.0, 1.5)).clamp(0.75, 1.0)
+        } else {
+            1.0
+        };
+        let (bmin, bmax) = match self {
+            Self::Aluminum | Self::BrassCopper | Self::Polymer => (0.080, 0.145),
+            Self::MildSteel | Self::CastIron => (0.070, 0.130),
+            Self::AlloySteel => (0.060, 0.120),
+            Self::Stainless => (0.055, 0.110),
+            Self::Titanium => (0.050, 0.095),
+        };
+        let fmin = ((bmin * d_fac * ld_fac) * 1000.0).round() / 1000.0;
+        let fmax = ((bmax * d_fac * ld_fac) * 1000.0).round() / 1000.0;
+        (fmin.clamp(0.04, 0.16), fmax.clamp(0.07, 0.20))
+    }
+
     /// Lathe coated-carbide (and HSS for center_drill/tap) cutting speed windows `(opt_min, opt_max)` in m/min.
     fn lathe_vc_window(self, op_kind: &str, is_hss: bool) -> (f64, f64) {
         let base = match (self, op_kind) {
@@ -1016,12 +1058,34 @@ fn evaluate_lathe_op(
     let kind = op.kind.as_str();
     let speed_qty = op.fields.get("speed").and_then(EvalVal::as_qty)?;
     let is_hss = tool.is_some_and(tool_is_hss);
+    let is_udrill = tool.is_some_and(tool_is_udrill);
     let nose_rad = tool
         .and_then(|t| q_val(t.get("nose_rad"), &[Dimension::Length]))
-        .unwrap_or_else(|| if matches!(kind, "turn_finish" | "bore_finish") { 0.4 } else { 0.8 });
+        .unwrap_or_else(|| {
+            if is_udrill || matches!(kind, "turn_finish" | "bore_finish") {
+                0.4
+            } else {
+                0.8
+            }
+        });
     let tool_dia = tool
         .and_then(|t| q_val(t.get("dia"), &[Dimension::Diameter, Dimension::Length]))
         .unwrap_or(10.0);
+    let udrill_ld = if is_udrill {
+        let dep = if kind == "drill" {
+            q_val(op.fields.get("depth"), &[Dimension::Length]).unwrap_or(tool_dia * 2.0)
+        } else {
+            op.fields
+                .get("profile")
+                .and_then(EvalVal::as_str)
+                .and_then(|pn| prog.profiles.get(pn))
+                .and_then(|p| p.segments.iter().map(|s| s.z_mm.abs()).reduce(f64::max))
+                .unwrap_or(tool_dia * 2.0)
+        };
+        dep / tool_dia.max(1.0)
+    } else {
+        2.0
+    };
     let blade_width = tool
         .and_then(|t| q_val(t.get("width"), &[Dimension::Length]))
         .unwrap_or(3.0);
@@ -1065,7 +1129,11 @@ fn evaluate_lathe_op(
     };
 
     // Speed window in m/min, then converted to prog_unit so gauge & slider share exact units
-    let (vc_opt_min, vc_opt_max) = fam.lathe_vc_window(kind, is_hss);
+    let (vc_opt_min, vc_opt_max) = if is_udrill && matches!(kind, "drill" | "bore_rough" | "bore_finish") {
+        fam.udrill_vc_window(udrill_ld)
+    } else {
+        fam.lathe_vc_window(kind, is_hss)
+    };
     let (spd_opt_min, spd_opt_max) = if speed_prog_unit == "rpm" {
         let mut rmin = (1000.0 * vc_opt_min) / (PI * ref_dia.max(1.0));
         let mut rmax = (1000.0 * vc_opt_max) / (PI * ref_dia.max(1.0));
@@ -1154,7 +1222,11 @@ fn evaluate_lathe_op(
                 Some("Pitch-locked to thread spec".to_string()),
             )
         } else if let Some(fq) = feed_qty {
-            let (fmin_rev, fmax_rev) = fam.lathe_feed_window(kind, tool_dia);
+            let (fmin_rev, fmax_rev) = if is_udrill && matches!(kind, "drill" | "bore_rough" | "bore_finish") {
+                fam.udrill_fpr_window(tool_dia, udrill_ld)
+            } else {
+                fam.lathe_feed_window(kind, tool_dia)
+            };
             let (fp_val, fp_unit, f_rev, fopt_min, fopt_max) = match fq.dimension {
                 Dimension::FeedPerRev => (fq.value, "mm/rev".to_string(), fq.value, fmin_rev, fmax_rev),
                 Dimension::FeedPerMin => {
@@ -1200,7 +1272,11 @@ fn evaluate_lathe_op(
             };
             (fp_val, fp_unit, f_rev, fopt_min, fopt_max, f_st, f_nt, sec)
         } else {
-            let (fmin_rev, fmax_rev) = fam.lathe_feed_window(kind, tool_dia);
+            let (fmin_rev, fmax_rev) = if is_udrill && matches!(kind, "drill" | "bore_rough" | "bore_finish") {
+                fam.udrill_fpr_window(tool_dia, udrill_ld)
+            } else {
+                fam.lathe_feed_window(kind, tool_dia)
+            };
             let mid = 0.5 * (fmin_rev + fmax_rev);
             (mid, "mm/rev".to_string(), mid, fmin_rev, fmax_rev, "optimal".to_string(), None, None)
         };
@@ -1249,10 +1325,18 @@ fn evaluate_lathe_op(
                 eff_doc_mm = doc_val;
             }
             let (d_opt_min, d_opt_max) = fam.lathe_doc_window(kind, nose_rad);
-            let (mut d_st, mut d_nt) = evaluate_band(doc_val, d_opt_min, d_opt_max, "Depth of cut", fam.display_name());
+            let (mut d_st, mut d_nt) = if dk == "peck" && is_udrill {
+                (
+                    "high".to_string(),
+                    Some("Pecking chips/breaks indexable U-drill inserts — omit peck and use continuous feed with through-spindle coolant".to_string()),
+                )
+            } else {
+                evaluate_band(doc_val, d_opt_min, d_opt_max, "Depth of cut", fam.display_name())
+            };
 
             // Crucial Stainless/Titanium rubbing check: doc < nose_rad * 0.85
             if dk == "doc"
+                && !is_udrill
                 && matches!(kind, "turn_rough" | "turn_finish" | "bore_rough" | "bore_finish" | "face" | "back_face")
                 && nose_rad > 0.05
                 && doc_val < nose_rad * 0.85 - 1e-6
@@ -1320,7 +1404,12 @@ fn evaluate_lathe_op(
     let torque_load_pct = (req_torque_nm / avail_torque_nm.max(0.5)) * 100.0;
     let torque_status = torque_load_band(torque_load_pct);
     let spindle_load_pct = power_load_pct.max(torque_load_pct);
-    let cutting_force_n = mech.specific_cutting_force_n_mm2 * eff_doc_mm * fpr;
+    let cutting_force_n = if is_udrill && kind == "drill" {
+        // U-drill net tangential cutting force (~0.5 * kc * R * fn) + axial thrust (~0.45 * kc * R * fn)
+        0.50 * mech.specific_cutting_force_n_mm2 * eff_doc_mm * fpr
+    } else {
+        mech.specific_cutting_force_n_mm2 * eff_doc_mm * fpr
+    };
 
     let mrr_cm3_min = if matches!(kind, "drill" | "center_drill" | "ream" | "tap") {
         (PI * tool_dia * tool_dia * 0.25) * (fpr * actual_rpm) / 1000.0
@@ -1328,7 +1417,19 @@ fn evaluate_lathe_op(
         eff_doc_mm * fpr * actual_vc
     };
 
-    let deflection_um = if matches!(kind, "drill" | "center_drill" | "ream" | "tap") {
+    let deflection_um = if is_udrill && matches!(kind, "drill" | "bore_rough" | "bore_finish") {
+        // Alloy-steel U-drill body Euler-Bernoulli cantilever deflection (`d_core ≈ 0.78*D`, `E = 210 GPa`)
+        let d_core = (0.78 * tool_dia).max(2.0);
+        let inertia_mm4 = (PI * d_core.powi(4) / 64.0).max(1e-6);
+        let depth_mm = (udrill_ld * tool_dia).max(tool_dia * 2.0);
+        let l_eff = (depth_mm * 0.65).max(tool_dia * 2.0);
+        let f_rad = if kind == "drill" {
+            0.03 * cutting_force_n
+        } else {
+            0.35 * cutting_force_n
+        };
+        ((f_rad * l_eff.powi(3)) / (3.0 * 210_000.0 * inertia_mm4)) * 1000.0
+    } else if matches!(kind, "drill" | "center_drill" | "ream" | "tap") {
         0.0
     } else {
         evaluate_lathe_op_deflection_um(prog, ctx, op, eff_doc_mm, fpr, mech)
@@ -1588,6 +1689,23 @@ fn evaluate_milling_op(
         .and_then(|t| t.get("type"))
         .and_then(EvalVal::as_str)
         .unwrap_or("");
+    let is_udrill = is_udrill_type(tool_type);
+    let udrill_hole_ld = if is_udrill {
+        let dep = q_val(op.fields.get("depth"), &[Dimension::Length])
+            .or_else(|| {
+                match (
+                    q_val(op.fields.get("z_top"), &[Dimension::Length]),
+                    q_val(op.fields.get("z_bottom"), &[Dimension::Length]),
+                ) {
+                    (Some(zt), Some(zb)) => Some((zt - zb).abs()),
+                    _ => None,
+                }
+            })
+            .unwrap_or(tdia * 2.0);
+        dep / tdia.max(1.0)
+    } else {
+        2.0
+    };
 
     let flutes = tool
         .and_then(|t| t.get("flutes"))
@@ -1649,7 +1767,11 @@ fn evaluate_milling_op(
         None
     };
 
-    let (vc_opt_min, mut vc_opt_max) = fam.mill_vc_window(physics_kind, substrate, is_tsc);
+    let (vc_opt_min, mut vc_opt_max) = if is_udrill && matches!(physics_kind, "drill" | "cross_drill" | "axial_drill") {
+        fam.udrill_vc_window(udrill_hole_ld)
+    } else {
+        fam.mill_vc_window(physics_kind, substrate, is_tsc)
+    };
     if is_plain_hss_stainless_drill && prior_pilot_dia.is_some() {
         vc_opt_max = if substrate == "hss_oxide" { 8.0 } else { 7.5 };
     }
@@ -1799,7 +1921,11 @@ fn evaluate_milling_op(
         )
     } else if let Some(fq) = feed_qty {
         if is_hole_op {
-            let (fpr_min, fpr_max) = fam.mill_hole_fpr_window(kind, tdia, substrate);
+            let (fpr_min, fpr_max) = if is_udrill && matches!(kind, "drill" | "cross_drill" | "axial_drill") {
+                fam.udrill_fpr_window(tdia, udrill_hole_ld)
+            } else {
+                fam.mill_hole_fpr_window(kind, tdia, substrate)
+            };
             let round_hole_feed = |v: f64| -> f64 {
                 if v < 60.0 {
                     v.round().max(5.0)
@@ -2213,7 +2339,12 @@ fn evaluate_milling_op(
                 ap_min = (ap_min * derate).max((tdia * 0.08).max(0.25));
                 ap_max = (ap_max * derate).max(ap_min + 0.15);
             }
-            let (d_st, d_nt) = if dk == "peck"
+            let (d_st, d_nt) = if dk == "peck" && is_udrill {
+                (
+                    "high".to_string(),
+                    Some("Pecking chips/breaks indexable U-drill inserts — omit peck and use continuous feed with through-spindle coolant".to_string()),
+                )
+            } else if dk == "peck"
                 && matches!(fam, MaterialFamily::Stainless | MaterialFamily::Titanium)
                 && matches!(substrate, "hss" | "hss_oxide")
                 && !is_tsc
@@ -2328,8 +2459,15 @@ fn evaluate_milling_op(
         0.0
     };
 
-    // Euler-Bernoulli endmill cantilever deflection: delta = F_r * L^3 / (3 * E * I)
-    let deflection_um = if is_hole_op || is_pitch_locked {
+    // Euler-Bernoulli endmill / U-drill cantilever deflection: delta = F_r * L^3 / (3 * E * I)
+    let deflection_um = if is_udrill && matches!(kind, "drill" | "cross_drill" | "axial_drill") {
+        let d_core = (0.78 * tdia).max(2.0);
+        let inertia_mm4 = (PI * d_core.powi(4) / 64.0).max(1e-6);
+        let depth_mm = (udrill_hole_ld * tdia).max(tdia * 2.0);
+        let l_eff = (depth_mm * 0.65).max(tdia * 2.0);
+        let radial_force_n = 0.03 * cutting_force_n;
+        ((radial_force_n * l_eff.powi(3)) / (3.0 * 210_000.0 * inertia_mm4)) * 1000.0
+    } else if is_hole_op || is_pitch_locked {
         0.0
     } else {
         let e_mpa = if is_hss { 210_000.0 } else { 580_000.0 }; // HSS vs solid carbide
@@ -3649,6 +3787,28 @@ fn classify_is_milling_op(flavor: &str, op_kind: &str, tool: Option<&HashMap<Str
     }
 }
 
+pub(crate) fn is_udrill_type(tool_type: &str) -> bool {
+    matches!(tool_type, "u_drill" | "indexable_drill")
+}
+
+pub(crate) fn tool_is_udrill(tool: &HashMap<String, EvalVal>) -> bool {
+    tool.get("type")
+        .and_then(EvalVal::as_str)
+        .is_some_and(is_udrill_type)
+}
+
+pub(crate) fn udrill_vc_window_for(material: &str, ld_ratio: f64) -> (f64, f64) {
+    let mech = turning_geom::material_mechanics(material);
+    let fam = MaterialFamily::from_mechanics_name(mech.name);
+    fam.udrill_vc_window(ld_ratio)
+}
+
+pub(crate) fn udrill_fpr_window_for(material: &str, tdia_mm: f64, ld_ratio: f64) -> (f64, f64) {
+    let mech = turning_geom::material_mechanics(material);
+    let fam = MaterialFamily::from_mechanics_name(mech.name);
+    fam.udrill_fpr_window(tdia_mm, ld_ratio)
+}
+
 pub(crate) fn tool_substrate_class(tool: &HashMap<String, EvalVal>) -> &'static str {
     if let Some(m) = tool.get("material").and_then(EvalVal::as_str) {
         let ml = m.to_ascii_lowercase();
@@ -3723,6 +3883,11 @@ pub(crate) fn mill_vc_window_for(
 ) -> (f64, f64) {
     let mech = turning_geom::material_mechanics(material);
     let fam = MaterialFamily::from_mechanics_name(mech.name);
+    if tool.is_some_and(tool_is_udrill)
+        && matches!(op_kind, "drill" | "cross_drill" | "axial_drill")
+    {
+        return fam.udrill_vc_window(2.0);
+    }
     let sub = tool.map(tool_substrate_class).unwrap_or("carbide");
     fam.mill_vc_window(op_kind, sub, is_tsc)
 }
@@ -3769,6 +3934,11 @@ pub(crate) fn mill_hole_fpr_window_for(
 ) -> (f64, f64) {
     let mech = turning_geom::material_mechanics(material);
     let fam = MaterialFamily::from_mechanics_name(mech.name);
+    if tool.is_some_and(tool_is_udrill)
+        && matches!(op_kind, "drill" | "cross_drill" | "axial_drill")
+    {
+        return fam.udrill_fpr_window(tdia_mm, 2.0);
+    }
     let sub = tool.map(tool_substrate_class).unwrap_or("carbide");
     fam.mill_hole_fpr_window(op_kind, tdia_mm, sub)
 }
@@ -3790,6 +3960,11 @@ pub(crate) fn lathe_vc_window_for(
 ) -> (f64, f64) {
     let mech = turning_geom::material_mechanics(material);
     let fam = MaterialFamily::from_mechanics_name(mech.name);
+    if tool.is_some_and(tool_is_udrill)
+        && matches!(op_kind, "drill" | "bore_rough" | "bore_finish")
+    {
+        return fam.udrill_vc_window(2.0);
+    }
     let is_hss = tool.is_some_and(tool_is_hss);
     let mut win = fam.lathe_vc_window(op_kind, is_hss);
     if !is_hss {

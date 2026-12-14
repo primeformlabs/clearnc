@@ -451,6 +451,15 @@ pub fn compile_lathe_with_options(
             }
         }
 
+        let bore_finish_profiles: std::collections::HashSet<String> = setup
+            .steps
+            .iter()
+            .flat_map(|st| st.ops.iter())
+            .filter(|op| op.kind == "bore_finish")
+            .filter_map(|op| op.fields.get("profile").and_then(EvalVal::as_str))
+            .map(str::to_string)
+            .collect();
+
         let mut moves = Vec::new();
         let mut active_tool: Option<String> = None;
         let mut turned_od_profile: Option<&EvaluatedProfile> = None;
@@ -1430,9 +1439,14 @@ pub fn compile_lathe_with_options(
                     "bore_rough" => {
                         if let Some(prof) = op.fields.get("profile").and_then(EvalVal::as_str).and_then(|n| prog.profiles.get(n)) {
                             turned_id_profile = Some(prof);
+                            let is_udrill = crate::process_health::tool_is_udrill(tool);
+                            let udrill_dia = q_or(tool.get("dia"), 0.0);
+                            let has_following_finish = bore_finish_profiles.contains(&prof.name);
                             let doc = q_or(op.fields.get("doc"), 1.0).max(0.1);
-                            let leave_dia = q_or(op.fields.get("leave_dia"), 0.3).max(0.0);
-                            let leave_z = q_or(op.fields.get("leave_z"), 0.1).max(0.0);
+                            let default_leave_dia = if is_udrill && !has_following_finish { 0.0 } else { 0.3 };
+                            let default_leave_z = if is_udrill && !has_following_finish { 0.0 } else { 0.1 };
+                            let leave_dia = q_or(op.fields.get("leave_dia"), default_leave_dia).max(0.0);
+                            let leave_z = q_or(op.fields.get("leave_z"), default_leave_z).max(0.0);
                             if prof.segments.len() >= 2 {
                                 let prof_min_d = prof.segments.iter().map(|s| s.dia_mm).reduce(f64::min).unwrap_or(10.0);
                                 let max_d = prof.segments.iter().map(|s| s.dia_mm).reduce(f64::max).unwrap_or(16.0) - leave_dia;
@@ -1457,19 +1471,37 @@ pub fn compile_lathe_with_options(
                                     )
                                 } else if drilled_bore_dia > 1e-3 {
                                     prof_min_d.min(drilled_bore_dia)
+                                } else if is_udrill && udrill_dia > 1e-3 {
+                                    udrill_dia.min(prof_min_d)
                                 } else {
                                     prof_min_d
                                 };
-                                for next_d in lathe_path::bore_pass_diameters(&path, start_d, max_d, doc, leave_dia) {
+                                let eff_doc = if is_udrill && drilled_bore_dia <= 1e-3 {
+                                    // Eccentric U-drill plunging from solid: single continuous plunge per bore step
+                                    doc.max(((max_d - start_d).abs() * 0.5) + 0.05)
+                                } else {
+                                    doc
+                                };
+                                let mut pass_dias = lathe_path::bore_pass_diameters(&path, start_d, max_d, eff_doc, leave_dia);
+                                if is_udrill && pass_dias.is_empty() && max_d >= udrill_dia - 1e-6 && max_d > 0.5 {
+                                    pass_dias.push(max_d);
+                                }
+                                for next_d in pass_dias {
                                     if let Some(z_end) = lathe_path::bore_reach(&path, (next_d + leave_dia) / 2.0) {
                                         if !op2_stock_clip
                                             .as_ref()
                                             .is_some_and(|c| c.should_skip_bore_pass(next_d, z_end, front_z))
                                         {
+                                            let retract_d = if is_udrill {
+                                                // Back off slightly toward centerline without crossing tool body diameter
+                                                (next_d - 0.5).max(udrill_dia)
+                                            } else {
+                                                (next_d - 2.0 * clr_r).max(0.0)
+                                            };
                                             moves.push(Move { kind: "rapid".into(), dia: Some(next_d), z: Some(front_clr_z), ..base.clone() });
                                             moves.push(Move { kind: "linear".into(), dia: Some(next_d), z: Some(z_end), feed: Some(feed), feed_mode: Some(fmode.clone()), ..base.clone() });
-                                            moves.push(Move { kind: "linear".into(), dia: Some((next_d - 2.0 * clr_r).max(0.0)), z: Some(z_end), feed: Some(feed), feed_mode: Some(fmode.clone()), ..base.clone() });
-                                            moves.push(Move { kind: "rapid".into(), dia: Some((next_d - 2.0 * clr_r).max(0.0)), z: Some(front_clr_z), ..base.clone() });
+                                            moves.push(Move { kind: "linear".into(), dia: Some(retract_d), z: Some(z_end), feed: Some(feed), feed_mode: Some(fmode.clone()), ..base.clone() });
+                                            moves.push(Move { kind: "rapid".into(), dia: Some(retract_d), z: Some(front_clr_z), ..base.clone() });
                                         }
                                     }
                                     // Internal bore undercut pocket(s) behind a narrower front throat
@@ -1478,7 +1510,11 @@ pub fn compile_lathe_with_options(
                                         if z_right <= z_left + 0.05 {
                                             continue;
                                         }
-                                        let safe_id = (start_d - 2.0 * clr_r).max(0.0);
+                                        let safe_id = if is_udrill {
+                                            (start_d - 0.5).max(udrill_dia)
+                                        } else {
+                                            (start_d - 2.0 * clr_r).max(0.0)
+                                        };
                                         let plunge_feed = (feed * 0.5 * 1000.0).round() / 1000.0;
                                         moves.push(Move { kind: "rapid".into(), dia: Some(safe_id), z: Some(front_clr_z), ..base.clone() });
                                         moves.push(Move { kind: "rapid".into(), dia: Some(safe_id), z: Some(z_right), ..base.clone() });
@@ -1487,6 +1523,10 @@ pub fn compile_lathe_with_options(
                                         moves.push(Move { kind: "linear".into(), dia: Some(safe_id), z: Some(z_left), feed: Some(feed), feed_mode: Some(fmode.clone()), ..base.clone() });
                                         moves.push(Move { kind: "rapid".into(), dia: Some(safe_id), z: Some(front_clr_z), ..base.clone() });
                                     }
+                                }
+                                if max_d > 0.5 {
+                                    drilled_bore_dia = drilled_bore_dia.max(max_d);
+                                    op2_drilled_bore_dia = op2_drilled_bore_dia.max(max_d);
                                 }
                                 let run_cleanup = match op.fields.get("cleanup_pass").and_then(EvalVal::as_bool) {
                                     Some(v) => v,
@@ -1581,11 +1621,22 @@ pub fn compile_lathe_with_options(
                                     moves.push(Move { kind: "rapid".into(), dia: Some(safe_id_retract), z: Some(entry_z), ..base.clone() });
                                 }
                             } else {
-                            let comp = NoseComp::from_tool_on(tool, "id", turret, default_mounting);
+                            let is_udrill = crate::process_health::tool_is_udrill(tool);
+                            let udrill_dia = q_or(tool.get("dia"), 0.0);
+                            let comp = if is_udrill {
+                                None
+                            } else {
+                                NoseComp::from_tool_on(tool, "id", turret, default_mounting)
+                            };
                             let seg_normals = compute_profile_normals(prof, false);
                             if let Some(first) = prof.segments.first() {
                                 let (fd, _) = apply_comp(comp, first.dia_mm, first.z_mm, seg_normals.first().copied());
-                                moves.push(Move { kind: "rapid".into(), dia: Some((fd - 2.0 * clr_r).max(0.0)), z: Some(front_clr_z), ..base.clone() });
+                                let lead_in_d = if is_udrill {
+                                    fd
+                                } else {
+                                    (fd - 2.0 * clr_r).max(0.0)
+                                };
+                                moves.push(Move { kind: "rapid".into(), dia: Some(lead_in_d), z: Some(front_clr_z), ..base.clone() });
                                 for (idx, seg) in prof.segments.iter().enumerate() {
                                     let kind = if idx > 0 && seg.kind == "arc" && seg.radius_mm.is_some() {
                                         if seg.direction.as_deref() == Some("ccw") { "arc_ccw" } else { "arc_cw" }
@@ -1605,8 +1656,12 @@ pub fn compile_lathe_with_options(
                                 }
                                 let last = prof.segments.last().unwrap();
                                 let (ld, lz) = apply_comp(comp, last.dia_mm, last.z_mm, seg_normals.last().copied());
-                                let safe_id_retract = (ld - 2.0 * clr_r).max(0.0);
-                                if comp.is_some() {
+                                let safe_id_retract = if is_udrill {
+                                    (ld - 0.5).max(udrill_dia)
+                                } else {
+                                    (ld - 2.0 * clr_r).max(0.0)
+                                };
+                                if comp.is_some() || is_udrill {
                                     moves.push(Move { kind: "linear".into(), dia: Some(safe_id_retract), z: Some(lz), feed: Some(feed), feed_mode: Some(fmode.clone()), ..base.clone() });
                                 }
                                 moves.push(Move { kind: "rapid".into(), dia: Some(safe_id_retract), z: Some(front_clr_z), ..base.clone() });
@@ -2025,7 +2080,11 @@ pub fn compile_lathe_with_options(
                         } else {
                             None
                         };
-                        let drill_angle = q_or(tool.get("angle"), 118.0);
+                        let drill_angle = if crate::process_health::is_udrill_type(tool_type) {
+                            180.0
+                        } else {
+                            q_or(tool.get("angle"), 118.0)
+                        };
                         let tip_h = if op.kind == "drill" && tool_type == "twist_drill" && td > 1e-6 {
                             drill_point_cone_height_mm(td, drill_angle)
                         } else {

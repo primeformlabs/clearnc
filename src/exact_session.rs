@@ -752,12 +752,16 @@ fn drill_solid_3d(
 ) -> ExactSolid3D {
     let r = r_mm.max(0.05);
     let segs = segs.clamp(8, 36);
-    let half_rad = (point_angle_deg.clamp(30.0, 178.0) * 0.5).to_radians();
-    let cone_h = r / half_rad.tan();
-    let z_cyl_mm = z_tip_mm + cone_h;
     if z_top_mm <= z_tip_mm + 0.005 {
         return ExactSolid3D::empty();
     }
+    if point_angle_deg >= 179.0 {
+        // Flat-bottomed drill (U-drill / indexable_drill): pure watertight cylinder (`cone_h = 0.0`).
+        return ExactSolid3D::from_frustum(cx_mm, cy_mm, z_tip_mm, r, z_top_mm, r, segs, TAG_HOLE);
+    }
+    let half_rad = (point_angle_deg.clamp(30.0, 178.0) * 0.5).to_radians();
+    let cone_h = r / half_rad.tan();
+    let z_cyl_mm = z_tip_mm + cone_h;
     if z_top_mm <= z_cyl_mm + 0.01 {
         let r_top = ((z_top_mm - z_tip_mm) * half_rad.tan()).clamp(0.05, r);
         return ExactSolid3D::from_frustum(cx_mm, cy_mm, z_tip_mm, 0.0, z_top_mm, r_top, segs, TAG_HOLE);
@@ -1351,14 +1355,20 @@ impl ExactToolSpec {
         } else {
             0.0
         };
+        let is_udrill = matches!(tool_type.as_str(), "u_drill" | "indexable_drill");
         let default_angle = match tool_type.as_str() {
             "spot_drill" | "countersink" | "chamfer_mill" => 90.0,
             "engraver" | "center_drill" => 60.0,
+            "u_drill" | "indexable_drill" => 180.0,
             _ => 118.0,
         };
-        let angle_deg = q_val(tf.get("angle"), &[Dimension::Angle])
-            .unwrap_or(default_angle)
-            .clamp(20.0, 178.0);
+        let angle_deg = if is_udrill {
+            180.0
+        } else {
+            q_val(tf.get("angle"), &[Dimension::Angle])
+                .unwrap_or(default_angle)
+                .clamp(20.0, 180.0)
+        };
         let tip_radius_mm = q_val(tf.get("tip_rad"), &[Dimension::Length])
             .or_else(|| {
                 q_val(tf.get("tip_dia"), &[Dimension::Length, Dimension::Diameter]).map(|d| d * 0.5)
@@ -1377,7 +1387,13 @@ impl ExactToolSpec {
         );
         let is_drill_like = matches!(
             tool_type.as_str(),
-            "twist_drill" | "spot_drill" | "center_drill" | "countersink" | "rigid_tap"
+            "twist_drill"
+                | "spot_drill"
+                | "center_drill"
+                | "countersink"
+                | "rigid_tap"
+                | "u_drill"
+                | "indexable_drill"
         );
         let is_t_slot = tool_type == "t_slot_cutter";
 
@@ -1407,12 +1423,18 @@ impl ExactToolSpec {
             .or(info.reach_mm)
             .unwrap_or(45.0)
             .max(5.0);
+        let is_udrill = matches!(tool_type.as_str(), "u_drill" | "indexable_drill");
         let default_angle = match tool_type.as_str() {
             "spot_drill" | "countersink" | "chamfer_mill" => 90.0,
             "engraver" | "center_drill" => 60.0,
+            "u_drill" | "indexable_drill" => 180.0,
             _ => 118.0,
         };
-        let angle_deg = info.angle_deg.unwrap_or(default_angle).clamp(20.0, 178.0);
+        let angle_deg = if is_udrill {
+            180.0
+        } else {
+            info.angle_deg.unwrap_or(default_angle).clamp(20.0, 180.0)
+        };
         let tip_radius_mm = info.corner_rad_mm.unwrap_or(match tool_type.as_str() {
             "chamfer_mill" => 0.2,
             "engraver" => 0.15,
@@ -1424,7 +1446,13 @@ impl ExactToolSpec {
         );
         let is_drill_like = matches!(
             tool_type.as_str(),
-            "twist_drill" | "spot_drill" | "center_drill" | "countersink" | "rigid_tap"
+            "twist_drill"
+                | "spot_drill"
+                | "center_drill"
+                | "countersink"
+                | "rigid_tap"
+                | "u_drill"
+                | "indexable_drill"
         );
         let is_t_slot = tool_type == "t_slot_cutter";
         Self {
@@ -1774,9 +1802,7 @@ fn is_pure_vertical_milling_slice(slice: &[ExactSegment], tools: &[ExactToolSpec
         {
             return false;
         }
-        if (seg.op_kind == "edge_break" || seg.op_kind == "chamfer" || tool.is_chamfer_like)
-            && xy_len >= 1e-4
-        {
+        if seg.op_kind == "edge_break" || seg.op_kind == "chamfer" || tool.is_chamfer_like {
             return false;
         }
     }
@@ -3361,12 +3387,81 @@ fn apply_segment_to_zstack(
         return;
     }
 
-    // 2. Chamfer / edge_break sweeps (conical bevel live along p0 -> lerp(p0, p1, frac))
+    // 2. Chamfer / edge_break / conical countersink-engraver moves (conical profile only —
+    //    NEVER fall through to Section 3's flat-endmill full-diameter `subtract_disk` / `subtract_ramp`!)
     let is_chamfer_op =
         seg.op_kind == "edge_break" || seg.op_kind == "chamfer" || tool.is_chamfer_like;
-    if is_chamfer_op && xy_len >= 1e-4 && (z1 - z0).abs() <= 0.05 {
-        let z_tip = z0.min(z1);
-        let tan_half = (tool.angle_deg * 0.5).to_radians().tan().max(0.1);
+    if is_chamfer_op {
+        // Pure vertical Z move (plunge or retract) with a conical tool
+        if xy_len < 1e-4 {
+            if z1 >= z0 - 1e-5 {
+                // Vertical retract removes zero material
+                return;
+            }
+            let z_cur = lerp(z0, z1, f);
+            let z_top_stock = um_to_mm(stack.max_z_um());
+            if z_cur >= z_top_stock - 1e-4 {
+                return;
+            }
+            let tan_half = (tool.angle_deg.clamp(20.0, 178.0) * 0.5).to_radians().tan().max(0.05);
+            let r_at_top = (tool.tip_radius_mm + (z_top_stock - z_cur) * tan_half).min(tool.radius_mm);
+            if r_at_top <= 0.005 {
+                return;
+            }
+            // Fast exact air-plunge check: if the true conical footprint at `z_top_stock` does not
+            // intersect any solid material in `[z_cur, z_top_stock]`, skip completely (zero slab
+            // splits and zero full-diameter flat counterbore gouge!).
+            let probe_disk = region_from_contour(swept_disk(x1, y1, r_at_top));
+            let z_cur_um = mm_to_um(z_cur);
+            let z_top_um = mm_to_um(z_top_stock);
+            let touches_metal = stack.slabs.iter().any(|s| {
+                s.z_hi_um > z_cur_um
+                    && s.z_lo_um < z_top_um
+                    && !intersect_shapes(&probe_disk, s.top_region()).is_empty()
+            });
+            if !touches_metal || seg.op_kind == "edge_break" {
+                // For `edge_break`, the immediately following horizontal bevel sweep (`subtract_chamfer_move`
+                // / `subtract_chamfer_arc`) already starts at `(x1, y1)` with full conical endcaps and
+                // avoids shattering the bevel slab into stepped micro-slices.
+                return;
+            }
+            if tool.tip_radius_mm <= 0.02 {
+                // Sharp conical plunge into solid metal (real countersinking / spot-drilling)
+                stack.subtract_drill(x1, y1, tool.dia_mm, tool.angle_deg, z0, z1, f);
+            } else {
+                // Truncated conical tip (`r(z) = min(R, tip_r + (z - z_cur) * tan(angle/2))`)
+                let max_cone_h = (tool.radius_mm - tool.tip_radius_mm).max(0.0) / tan_half;
+                let z_cone_top = (z_cur + max_cone_h).min(z_top_stock + 0.05);
+                if z_cone_top > z_cur + 1e-4 {
+                    let n_steps = 8usize;
+                    let dz_step = (z_cone_top - z_cur) / (n_steps as f64);
+                    for k in 0..n_steps {
+                        let za = z_cur + dz_step * (k as f64);
+                        let zb = z_cur + dz_step * ((k + 1) as f64);
+                        let zm = 0.5 * (za + zb);
+                        let r_at = (tool.tip_radius_mm + (zm - z_cur) * tan_half).min(tool.radius_mm);
+                        if r_at > 0.01 {
+                            stack.subtract_disk(x1, y1, r_at, za, zb, false);
+                        }
+                    }
+                }
+                if z_cur + max_cone_h < z_top_stock - 1e-4 {
+                    stack.subtract_disk(x1, y1, tool.radius_mm, z_cur + max_cone_h, z_top_stock + 1.0, false);
+                }
+            }
+            return;
+        }
+        // Z-ramp retract upward removes zero material
+        if z1 > z0 + 0.05 {
+            return;
+        }
+        // Horizontal or downward chamfer sweep
+        let z_tip = if (z1 - z0).abs() <= 0.05 {
+            z0.min(z1)
+        } else {
+            lerp(z0, z1, f)
+        };
+        let tan_half = (tool.angle_deg.clamp(20.0, 178.0) * 0.5).to_radians().tan().max(0.1);
         let max_cone_h = (tool.radius_mm - tool.tip_radius_mm).max(0.2) / tan_half;
         let (z_face, bevel_h) = if let Some((zf, sz)) = seg.chamfer_hint {
             (zf, sz.max(0.05))
@@ -3421,6 +3516,7 @@ fn apply_segment_to_zstack(
                 }
             }
         }
+        return;
     }
 
     // 3. Standard endmill / face_mill / bullnose / t_slot / ball moves
@@ -3863,12 +3959,86 @@ fn apply_segment_slice_to_solid3d(
             continue;
         }
 
-        // Chamfer move — batch all moves at the same `(z_bot, z_hi)` into fast 2D `i_overlay`
-        // `top_reg` and `bot_reg` -> ONE single watertight 45° `chamfer_band_solid_3d`!
-        if (seg.op_kind == "edge_break" || seg.op_kind == "chamfer" || tool.is_chamfer_like)
-            && xy_len >= 1e-4
-        {
-            let z_tip = z0.min(z1);
+        // Chamfer / conical tool moves — NEVER fall through to flat-endmill full-diameter extrusion!
+        if seg.op_kind == "edge_break" || seg.op_kind == "chamfer" || tool.is_chamfer_like {
+            if xy_len < 1e-4 {
+                // For `edge_break`, the following chamfer sweep already covers the start point with exact conical endcaps;
+                // only real vertical conical plunges (`countersink`, etc.) into solid need a standalone cone boolean.
+                if z1 < z0 - 1e-5 && seg.op_kind != "edge_break" {
+                    let z_tip = lerp(z0, z1, frac);
+                    if z_tip < base_max[2] - 1e-3 {
+                        let tan_a = (tool.angle_deg.clamp(20.0, 178.0) * 0.5).to_radians().tan().max(0.05);
+                        let r_at_top = (tool.tip_radius_mm + (base_max[2] - z_tip) * tan_a).min(tool.radius_mm);
+                        if x1 + r_at_top < base_min[0] - 1e-3
+                            || x1 - r_at_top > base_max[0] + 1e-3
+                            || y1 + r_at_top < base_min[1] - 1e-3
+                            || y1 - r_at_top > base_max[1] + 1e-3
+                        {
+                            continue;
+                        }
+                        if tool.tip_radius_mm <= 0.02 {
+                            let z_top = z0.max(stock_top_clear_z);
+                            let key = (mm_to_um(x1) / 5, mm_to_um(y1) / 5, mm_to_um(tool.radius_mm) / 5);
+                            drills_by_center
+                                .entry(key)
+                                .and_modify(|entry| {
+                                    if z_tip < entry.4 {
+                                        entry.4 = z_tip;
+                                    }
+                                    if z_top > entry.5 {
+                                        entry.5 = z_top;
+                                    }
+                                })
+                                .or_insert((x1, y1, tool.radius_mm, tool.angle_deg, z_tip, z_top));
+                        } else {
+                            let max_cone_h = (tool.radius_mm - tool.tip_radius_mm).max(0.0) / tan_a;
+                            let z_cone_full = z_tip + max_cone_h;
+                            let z_hi = z_cone_full.min(base_max[2] + 0.20);
+                            let csegs = if verify_manifold { 12 } else { 8 };
+                            if z_hi > z_tip + 0.005 {
+                                let r_hi = (tool.tip_radius_mm + (z_hi - z_tip) * tan_a).min(tool.radius_mm);
+                                let cs = ExactSolid3D::from_frustum(
+                                    x1,
+                                    y1,
+                                    z_tip,
+                                    tool.tip_radius_mm,
+                                    z_hi,
+                                    r_hi,
+                                    csegs,
+                                    TAG_CHAMFER,
+                                );
+                                if !cs.is_empty() {
+                                    special_solids.push(cs);
+                                }
+                            }
+                            if z_cone_full < base_max[2] + 0.20 {
+                                let cyl = ExactSolid3D::from_frustum(
+                                    x1,
+                                    y1,
+                                    z_cone_full,
+                                    tool.radius_mm,
+                                    stock_top_clear_z,
+                                    tool.radius_mm,
+                                    csegs,
+                                    TAG_CHAMFER,
+                                );
+                                if !cyl.is_empty() {
+                                    special_solids.push(cyl);
+                                }
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            if z1 > z0 + 0.05 {
+                continue;
+            }
+            let z_tip = if (z1 - z0).abs() <= 0.05 {
+                z0.min(z1)
+            } else {
+                lerp(z0, z1, frac)
+            };
             if z_tip >= base_max[2] + 1e-3 {
                 continue;
             }
@@ -4367,8 +4537,10 @@ fn apply_segment_to_lathe(
     let z0 = seg.from[2];
     let z1 = lerp(z0, seg.to[2], frac);
 
-    // 1. Centerline drilling
-    if seg.kind == SegKind::Drill || tool.is_drill_like {
+    // 1. Centerline drilling (excluding eccentric offset lathe boring with a U-drill!)
+    let is_eccentric_udrill_bore = matches!(tool.tool_type.as_str(), "u_drill" | "indexable_drill")
+        && matches!(seg.op_kind.as_str(), "bore_rough" | "bore_finish");
+    if (seg.kind == SegKind::Drill || tool.is_drill_like) && !is_eccentric_udrill_bore {
         prof.subtract_drill(z0, z1, tool.dia_mm, tool.angle_deg);
         return;
     }
