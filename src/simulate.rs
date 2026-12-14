@@ -8049,7 +8049,7 @@ fn cad_contour_interior_point(c: &CadContour2D) -> Option<(f64, f64)> {
 /// `datum_frame.rs`'s `CanonicalMachinedPlanes` and `compiler_mill3.rs`'s `ipw_vol_frame`):
 /// accounts for both prior full-face `face_mill` AND prior perpendicular `profile_outside`
 /// trimming on the setup's up-face, while respecting `z_zero: stock_top` vs `finished_top_face`.
-fn resolve_setup_volumetric_raw_top_z(
+pub(crate) fn resolve_setup_volumetric_raw_top_z(
     prog: &ExpandedProgram,
     exp_setup: &ExpandedSetup,
     setup_rot: crate::motion::Mat3i,

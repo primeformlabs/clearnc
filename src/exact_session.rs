@@ -512,8 +512,8 @@ fn pack_zstack_binary_direct(
     features_json: Option<&[u8]>,
 ) -> Vec<u8> {
     if !stack.local_ramps.is_empty() || !stack.freeform_patches.is_empty() {
-        let mesh = stack.to_mesh();
-        let vol_cm3 = (stack.volume_mm3().max(0.0) / 1000.0) as f32;
+        let (mesh, vol_mm3) = stack.to_mesh_and_volume_mm3();
+        let vol_cm3 = (vol_mm3.max(0.0) / 1000.0) as f32;
         return pack_exact_mesh_binary(&mesh, None, flags, vol_cm3, seg_idx, features_json);
     }
     stack.rebuild_dirty_slabs();
@@ -634,6 +634,11 @@ fn solid3d_from_int_region(
     if region.is_empty() || z_lo >= z_hi {
         return ExactSolid3D::empty();
     }
+    let clean_region = crate::exact_zstack::resolve_pinch_vertices_2d(region);
+    if clean_region.is_empty() {
+        return ExactSolid3D::empty();
+    }
+    let region = &clean_region;
     let mut vert_map: HashMap<[i64; 3], u32> = HashMap::new();
     let mut verts: Vec<[i64; 3]> = Vec::new();
     let mut tris: Vec<Tri3D> = Vec::new();
@@ -841,8 +846,21 @@ fn safe_subtract_solid3d(base: &ExactSolid3D, tool: &ExactSolid3D, verify_manifo
             base.clone()
         }
     } else if verify_manifold {
-        if res.is_watertight_manifold() {
+        let rep = res.manifold_report();
+        if rep.is_watertight_manifold {
             res
+        } else if rep.degenerate_tris == 0
+            && rep.boundary_edges == 0
+            && rep.inconsistent_winding_edges == 0
+            && rep.duplicate_vertices == 0
+            && rep.volume_mm3 > 0.0
+        {
+            let base_rep = base.manifold_report();
+            if rep.non_manifold_edges <= base_rep.non_manifold_edges {
+                res
+            } else {
+                base.clone()
+            }
         } else {
             base.clone()
         }
@@ -1293,23 +1311,20 @@ impl ZStackSetupState {
 
         if clamped_seg >= self.final_seg || f <= 1e-4 {
             self.seek_to(clamped_seg, segments, tools);
-            let mesh = self.cursor_stack.to_mesh();
-            let vol = self.cursor_stack.volume_mm3();
+            let (mesh, vol) = self.cursor_stack.to_mesh_and_volume_mm3();
             return (mesh, vol, true);
         }
 
         let seg = &segments[clamped_seg];
         if !seg.kind.is_cutting() {
             self.seek_to(clamped_seg, segments, tools);
-            let mesh = self.cursor_stack.to_mesh();
-            let vol = self.cursor_stack.volume_mm3();
+            let (mesh, vol) = self.cursor_stack.to_mesh_and_volume_mm3();
             return (mesh, vol, true);
         }
 
         if f >= 1.0 - 1e-4 {
             self.seek_to(clamped_seg + 1, segments, tools);
-            let mesh = self.cursor_stack.to_mesh();
-            let vol = self.cursor_stack.volume_mm3();
+            let (mesh, vol) = self.cursor_stack.to_mesh_and_volume_mm3();
             return (mesh, vol, true);
         }
 
@@ -1321,8 +1336,7 @@ impl ZStackSetupState {
         let mut live = self.cursor_stack.clone();
         let tool = &tools[seg.tool_idx];
         apply_segment_to_zstack(&mut live, seg, tool, f, self.stock_height_mm);
-        let mesh = live.to_mesh();
-        let vol = live.volume_mm3();
+        let (mesh, vol) = live.to_mesh_and_volume_mm3();
         (mesh, vol, true)
     }
 }
@@ -3085,32 +3099,14 @@ fn apply_segment_slice_to_solid3d(
     }
 
     // 1. Subtract batched +Z planar swept solids in ascending `z_lo_um` order (deepest first!).
-    //    Any shallower ramp/helical entry whose XY footprint is already cleared by a deeper
-    //    pass extending to `stock_top_clear_z` is pruned in 2D `i_overlay`, collapsing 5+ ramp
-    //    booleans into ONE single BVH-localized 3D boolean!
-    //    During live 60fps intermediate frames (`!verify_manifold`), if multiple ramp levels
-    //    accumulate inside the same step, coalesce them into the deepest active level so every
-    //    live cross-axis frame runs AT MOST ONE single 3D boolean (`< 2.5 ms`).
+    //    Any shallower ramp/helical entry or prior Z-level whose XY footprint is already cleared
+    //    by a deeper pass extending to `stock_top_clear_z` is pruned in 2D `i_overlay`, keeping
+    //    distinct cut Z-levels (multi-pass face_mill, multi-slot depths) 100% accurate!
     let top_clear_um = mm_to_um(stock_top_clear_z);
-    if !verify_manifold && flat_by_z.len() > 1 {
-        let mut deepest_top: Option<(i32, Vec<IntRegion>)> = None;
-        let mut kept: BTreeMap<(i32, i32), Vec<IntRegion>> = BTreeMap::new();
-        for ((z_lo_um, z_hi_um), mut regs) in flat_by_z {
-            if z_hi_um == top_clear_um {
-                match deepest_top {
-                    None => deepest_top = Some((z_lo_um, regs)),
-                    Some((_, ref mut acc)) => acc.append(&mut regs),
-                }
-            } else {
-                kept.entry((z_lo_um, z_hi_um)).or_default().append(&mut regs);
-            }
-        }
-        if let Some((z_lo_um, regs)) = deepest_top {
-            kept.insert((z_lo_um, top_clear_um), regs);
-        }
-        flat_by_z = kept;
-    }
     let mut covered_top_xy: IntRegion = Vec::new();
+    let mut top_clear_levels: Vec<(i32, IntRegion)> = Vec::new();
+    let mut other_levels: Vec<(i32, i32, IntRegion)> = Vec::new();
+
     for ((z_lo_um, z_hi_um), regions) in flat_by_z {
         let unioned = if regions.len() == 1 {
             regions.into_iter().next().unwrap()
@@ -3134,7 +3130,64 @@ fn apply_segment_slice_to_solid3d(
             } else {
                 union_shapes(&covered_top_xy, &effective)
             };
+            top_clear_levels.push((z_lo_um, effective));
+        } else {
+            other_levels.push((z_lo_um, z_hi_um, effective));
         }
+    }
+
+    // During live frames (`!verify_manifold`), only coalesce truly micro-stepped helical/ramp
+    // Z-slices within the SAME overlapping local XY footprint if > 8 active top-clear Z-levels
+    // remain after 2D pruning — never merging distinct face_mill passes or separate slot depths!
+    const MAX_LIVE_OVERLAPPING_Z_LEVELS: usize = 8;
+    if !verify_manifold && top_clear_levels.len() > MAX_LIVE_OVERLAPPING_Z_LEVELS {
+        let mut bboxes: Vec<Option<crate::exact_geom2d::IntBBox>> = top_clear_levels
+            .iter()
+            .map(|(_, r)| crate::exact_geom2d::region_bbox(r))
+            .collect();
+        while top_clear_levels.len() > MAX_LIVE_OVERLAPPING_Z_LEVELS {
+            let mut best_pair: Option<(usize, i32)> = None;
+            for idx in 0..top_clear_levels.len() - 1 {
+                let dz = (top_clear_levels[idx + 1].0 - top_clear_levels[idx].0).abs();
+                if dz > 500 {
+                    continue;
+                }
+                let overlaps_xy = match (bboxes[idx], bboxes[idx + 1]) {
+                    (Some(a), Some(b)) => a.intersects(&b),
+                    _ => false,
+                };
+                if !overlaps_xy {
+                    continue;
+                }
+                if best_pair.map(|(_, d)| dz < d).unwrap_or(true) {
+                    best_pair = Some((idx, dz));
+                }
+            }
+            let Some((idx, _)) = best_pair else {
+                break;
+            };
+            let (_, upper_reg) = top_clear_levels.remove(idx + 1);
+            let upper_bb = bboxes.remove(idx + 1);
+            top_clear_levels[idx].1 = union_shapes(&top_clear_levels[idx].1, &upper_reg);
+            bboxes[idx] = match (bboxes[idx], upper_bb) {
+                (Some(a), Some(b)) => Some(a.union(b)),
+                (a, b) => a.or(b),
+            };
+        }
+    }
+
+    for (z_lo_um, effective) in top_clear_levels {
+        let swept = solid3d_from_int_region(
+            &effective,
+            um_to_mm(z_lo_um),
+            um_to_mm(top_clear_um),
+            TAG_FLOOR,
+            TAG_FLOOR,
+            TAG_WALL,
+        );
+        cur = safe_subtract_solid3d(&cur, &swept, verify_manifold);
+    }
+    for (z_lo_um, z_hi_um, effective) in other_levels {
         let swept = solid3d_from_int_region(
             &effective,
             um_to_mm(z_lo_um),
@@ -3368,10 +3421,16 @@ fn build_mill3_session_from_plan(
             infer_mill3_stock_bounds(prog, exp_setup, sm, ori.rot, &faced_by_face, &prev_metas);
         let removed_top_alw = compute_setup_face_removal(exp_setup);
         let stock_h = (stock_max[2] - stock_min[2]).abs().max(1.0);
+        let raw_top_z = crate::simulate::resolve_setup_volumetric_raw_top_z(
+            prog,
+            exp_setup,
+            ori.rot,
+            stock_max[2],
+        );
         let cur_frame = SetupFrame3D::new_with_xy_center(
             raw_dims,
             ori.rot,
-            raw_center[2] + SetupFrame3D::new(raw_dims, ori.rot, stock_max[2]).local_raw_dims[2] * 0.5,
+            raw_top_z,
             raw_center[0],
             raw_center[1],
         );
@@ -3481,10 +3540,16 @@ fn build_mill3_session_from_sim(
             .unwrap_or(([-50.0, -50.0, -25.0], [50.0, 50.0, 0.0]));
         let stock_h = (stock_max[2] - stock_min[2]).abs().max(1.0);
         let removed_top_alw = compute_setup_face_removal(exp_setup);
+        let raw_top_z = crate::simulate::resolve_setup_volumetric_raw_top_z(
+            prog,
+            exp_setup,
+            ori.rot,
+            stock_max[2],
+        );
         let cur_frame = SetupFrame3D::new_with_xy_center(
             raw_dims,
             ori.rot,
-            stock_max[2],
+            raw_top_z,
             datum_shift[0],
             datum_shift[1],
         );
@@ -4258,19 +4323,21 @@ fn extract_mill3_segments_from_moves(
             mv.kind.as_str(),
             "optional_stop" | "check_tool" | "inprocess_probe"
         ) {
-            out.push(ExactSegment {
-                kind: SegKind::NonCut,
-                step_index: mv.step_index,
-                op_kind: mv.op_kind.clone(),
-                tool_idx: t_idx,
-                from: [cur_x, cur_y, cur_z],
-                to: [cur_x, cur_y, cur_z],
-                arc_center: None,
-                arc_sweep_rad: None,
-                tool_axis: [0.0, 0.0, 1.0],
-                is_turn_move: false,
-                chamfer_hint: None,
-            });
+            if !mv_already_done {
+                out.push(ExactSegment {
+                    kind: SegKind::NonCut,
+                    step_index: mv.step_index,
+                    op_kind: mv.op_kind.clone(),
+                    tool_idx: t_idx,
+                    from: [cur_x, cur_y, cur_z],
+                    to: [cur_x, cur_y, cur_z],
+                    arc_center: None,
+                    arc_sweep_rad: None,
+                    tool_axis: [0.0, 0.0, 1.0],
+                    is_turn_move: false,
+                    chamfer_hint: None,
+                });
+            }
             continue;
         }
         if mv.kind == "inprocess_probe_end" {
