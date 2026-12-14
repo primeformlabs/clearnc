@@ -193,7 +193,7 @@ pub(crate) fn allowed_op_keys(kind: &str) -> Option<&'static [&'static str]> {
             "datum_tag", "datum_tags", "stages", "skip_stages",
         ]),
         "face_mill" => Some(&[
-            "tool", "boundary", "contour", "from_z", "to_z", "stage_z", "step_down", "equal_z_steps", "step_over", "pattern",
+            "tool", "boundary", "contour", "from_z", "to_z", "stage_z", "step_down", "equal_z_steps", "step_over", "strategy", "pattern",
             "trim_to_profile", "trim_margin",
             "speed", "feed", "coolant",
             "stages", "skip_stages",
@@ -3798,7 +3798,21 @@ fn validate_common_op(
         }
     }
     if let Some(sv) = op.fields.get("strategy") {
-        if let Err(bad) = crate::adaptive_mill::parse_pocket_strategy(Some(sv)) {
+        if op.kind == "face_mill" {
+            if let Err(bad) = crate::adaptive_mill::parse_face_mill_strategy(Some(sv)) {
+                report.add_error(
+                    "CNC-U12",
+                    "invalid_face_mill_strategy",
+                    format!(
+                        "Operation 'face_mill' has unknown strategy '{bad}'. Expected 'auto', 'conventional', or 'hem'."
+                    ),
+                    Some(op.span),
+                    Some(s_title),
+                    Some(st_title),
+                    Some("Set strategy to 'auto' (default), 'conventional', or 'hem' (deep-flute side-facing for solid endmills)."),
+                );
+            }
+        } else if let Err(bad) = crate::adaptive_mill::parse_pocket_strategy(Some(sv)) {
             report.add_error(
                 "CNC-U12",
                 "invalid_pocket_strategy",
@@ -6325,6 +6339,21 @@ fn validate_milling_cutting_load(
         Some(q) if q.dimension == Dimension::Length => q.value,
         _ => if op.kind == "slot" {
             tdia
+        } else if op.kind == "face_mill" {
+            let cap_frac = tool
+                .get("max_step_over")
+                .and_then(EvalVal::as_qty)
+                .map(|q| {
+                    if q.dimension == Dimension::Percent {
+                        (q.value / 100.0).clamp(0.10, 0.90)
+                    } else if q.dimension == Dimension::Length && tdia > 0.5 {
+                        (q.value / tdia).clamp(0.10, 0.90)
+                    } else {
+                        0.75
+                    }
+                })
+                .unwrap_or(0.75);
+            tdia * cap_frac.min(0.75)
         } else if op.kind == "profile_outside" {
             let (eff_ae, _) = crate::process_health::profile_outside_radial_engagement_mm(prog, op, tdia, Some(tool));
             eff_ae
@@ -6341,6 +6370,65 @@ fn validate_milling_cutting_load(
     } else {
         nominal_ae_v
     };
+
+    if op.kind == "face_mill" && tdia > 0.5 {
+        let fm_strategy = crate::adaptive_mill::parse_face_mill_strategy(op.fields.get("strategy"))
+            .unwrap_or(crate::adaptive_mill::FaceMillStrategy::Auto);
+        if fm_strategy == crate::adaptive_mill::FaceMillStrategy::Hem
+            && crate::adaptive_mill::tool_is_indexable_face_mill(tool)
+        {
+            report.add_warning(
+                "CNC-W02",
+                "face_mill_hem_requires_solid_endmill",
+                format!(
+                    "Operation 'face_mill' requests `strategy: hem` with indexable cutter '{tool_name}' ({ttype}), but HEM deep-flute side-facing is designed for solid endmills — indexable face mills do not have long helical side flutes for full-depth radial peeling."
+                ),
+                Some(op.span),
+                Some(s_title),
+                Some(st_title),
+                Some("Switch to a solid carbide endmill for `strategy: hem`, or use `strategy: conventional` (or `auto`) with an indexable face mill."),
+            );
+        }
+
+        // End-Mill Bottom-Tip Wear / Low Flute Utilization Advisory:
+        // Solid endmill (flute_len >= 1.5*D) facing thick stock (>= 3.0mm, >= 3 Z-levels)
+        // with wide radial step-over (>= 45% D) and shallow axial depth (<= 20% flute_len & <= 25% D).
+        if crate::adaptive_mill::tool_is_solid_endmill(tool) {
+            let flute_len = q_val(tool.get("flute_len"), &[Dimension::Length]).unwrap_or(tdia * 2.0);
+            if let (Some(span), Some(ap_v)) = (cut_span_z, eff_ap) {
+                let z_levels = if ap_v > 1e-4 {
+                    ((span / ap_v) - 1e-6).ceil().max(1.0) as u32
+                } else {
+                    1
+                };
+                if flute_len >= 1.5 * tdia - 1e-6
+                    && span >= 3.0 - 1e-6
+                    && z_levels >= 3
+                    && ae_v >= 0.45 * tdia - 1e-6
+                    && ap_v <= 0.20 * flute_len + 1e-6
+                    && ap_v <= 0.25 * tdia + 1e-6
+                {
+                    let ae_pct = (ae_v / tdia) * 100.0;
+                    let flute_str = if (flute_len - flute_len.round()).abs() < 1e-4 {
+                        format!("{flute_len:.0}")
+                    } else {
+                        format!("{flute_len:.1}")
+                    };
+                    report.add_warning(
+                        "CNC-W02",
+                        "endmill_tip_wear_shallow_facing",
+                        format!(
+                            "Bottom-tip wear risk: end mill is only using {ap_v:.2}mm of its {flute_str}mm flute across {z_levels} passes at {ae_pct:.0}% step-over. Omit step_over (or set strategy: hem) for deep-flute side-facing (12–15% radial × full depth) to spread wear across the flute, or switch to an indexable face mill."
+                        ),
+                        Some(op.span),
+                        Some(s_title),
+                        Some(st_title),
+                        Some("Omit `step_over` (or set `strategy: hem`) for deep-flute HEM side-facing (12–15% radial × full depth), or switch to an indexable face mill."),
+                    );
+                }
+            }
+        }
+    }
 
     if matches!(op.kind.as_str(), "profile_outside" | "profile_inside" | "pocket" | "rest_pocket" | "slot") && tdia > 0.5 {
         let reach_mm = q_val(tool.get("reach"), &[Dimension::Length]).unwrap_or(0.0);

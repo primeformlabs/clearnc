@@ -3182,7 +3182,18 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                         let eff_sx_fm = sx + 2.0 * visual_margin_mm;
                         let eff_sy_fm = sy + 2.0 * visual_margin_mm;
                         let fm_step_down = q_or(op.fields.get("step_down"), 1.0).max(0.1);
-                        let profile_trim_plan = if fm_bounds.is_none() && eff_fz > tz + 1e-6 {
+                        let fm_hem_cfg = crate::adaptive_mill::resolve_hem_face_mill_config(
+                            prog,
+                            op,
+                            tool,
+                            feed,
+                            resolved_rpm,
+                        );
+                        let profile_trim_plan = if fm_bounds.is_none()
+                            && eff_fz > tz + 1e-6
+                            && (fm_hem_cfg.is_none()
+                                || parse_face_trim_mode(op) == FaceTrimMode::ForceTrue)
+                        {
                             let compute_plan = || {
                                 let ds_env = collect_downstream_profile_envelope(
                                     prog,
@@ -3542,6 +3553,7 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                 clearance_z,
                                 cut_dir,
                                 feed,
+                                fm_hem_cfg,
                                 op2_stock_clip.as_ref(),
                                 &base,
                                 &mut moves,
@@ -17609,7 +17621,8 @@ fn compute_face_mill_cross_positions(
 
     if is_one_way {
         let cover = cross_len + 0.5;
-        let eff_max_ae = (max_ae - chamfer).max(1.0).min(max_pitch_no_gap).max(1.0);
+        let min_step = if max_ae < 1.0 { 0.2 } else { 1.0 };
+        let eff_max_ae = (max_ae - chamfer).max(min_step).min(max_pitch_no_gap).max(min_step);
         let n_passes = (cover / eff_max_ae).ceil().max(1.0) as usize;
         if n_passes == 1 && cross_len <= tdia_eff - 2.0 * min_single_overhang + 1e-6 && cross_len <= max_ae + 1e-6 {
             return vec![0.0];
@@ -18254,6 +18267,7 @@ fn compile_face_mill_op(
     clearance_z: f64,
     cut_dir: &str,
     feed: f64,
+    hem_cfg: Option<crate::adaptive_mill::HemFaceMillConfig>,
     op2_clip: Option<&crate::op2_stock_clip::Mill3Op2StockClip>,
     base: &Move,
     moves: &mut Vec<Move>,
@@ -18279,19 +18293,25 @@ fn compile_face_mill_op(
         })
         .map(|m| m.clamp(10.0, 90.0).min(75.0))
         .unwrap_or(75.0);
-    let max_ae = match op.fields.get("step_over").and_then(EvalVal::as_qty) {
-        Some(q) if q.dimension == Dimension::Percent => tdia * (q.value.clamp(10.0, 95.0) / 100.0),
-        Some(q) if q.dimension == Dimension::Length => q.value.clamp(1.0, tdia * 0.95),
-        _ => tdia * (default_so_pct / 100.0),
-    }
-    .max(1.0);
+    let max_ae = if let Some(h) = hem_cfg {
+        h.effective_ae_mm
+    } else {
+        match op.fields.get("step_over").and_then(EvalVal::as_qty) {
+            Some(q) if q.dimension == Dimension::Percent => tdia * (q.value.clamp(10.0, 95.0) / 100.0),
+            Some(q) if q.dimension == Dimension::Length => q.value.clamp(1.0, tdia * 0.95),
+            _ => tdia * (default_so_pct / 100.0),
+        }
+        .max(1.0)
+    };
 
     let pattern = op
         .fields
         .get("pattern")
         .and_then(EvalVal::as_str)
         .unwrap_or("zigzag");
-    let is_one_way = pattern.eq_ignore_ascii_case("one_way");
+    let is_hem = hem_cfg.is_some();
+    let is_one_way = is_hem || pattern.eq_ignore_ascii_case("one_way");
+    let cut_dir_eff = if is_hem { "climb" } else { cut_dir };
 
     // Heavy-cut power guardrail: on deep face-roughing cuts (`step_down > 1.25mm`) in high-force
     // steels/stainless/titanium/superalloys, cap Pass 1 radial engagement to `max_ae` so spindle
@@ -18306,7 +18326,7 @@ fn compile_face_mill_op(
         (tp.along_y, tp.long_lo, tp.long_hi, tp.pass_cross.clone())
     } else if let Some(bb) = boundary_bounds {
         let layout = crate::workholding_stages::compute_face_mill_pass_layout_in_bounds(
-            op, tool, sx, sy, cut_dir, Some(bb),
+            op, tool, sx, sy, cut_dir_eff, Some(bb),
         );
         (false, layout.x_left, layout.x_right, layout.pass_ys)
     } else {
@@ -18319,7 +18339,7 @@ fn compile_face_mill_op(
             max_ae,
             is_one_way,
             false,
-            cut_dir,
+            cut_dir_eff,
             cap_pass1_to_max_ae,
         );
         let (along_y, long_len, pass_cross) = if sy > sx + 1e-6 {
@@ -18330,7 +18350,7 @@ fn compile_face_mill_op(
                 max_ae,
                 is_one_way,
                 true,
-                cut_dir,
+                cut_dir_eff,
                 cap_pass1_to_max_ae,
             );
             if passes_y.len() < passes_x.len() {
@@ -18402,8 +18422,151 @@ fn compile_face_mill_op(
         ..base.clone()
     });
 
-    if is_one_way {
+    if let Some(hem) = hem_cfg.filter(|_| {
+        entry_air_lc.is_none() && !has_trimmed_rim && boundary_bounds.is_none()
+    }) {
+        // Deep-Flute HEM Side-Facing: unidirectional climb-only outside-in side-peel slices
+        // with open-air entry, RCT-boosted cutting feed, and fast micro-lift open-air return
+        // along the already-cleared lane (zero conventional back-cut rubbing!).
+        let cut_feed = hem.linear_cut_feed;
+        let lift_feed = hem.reposition_feed.min(3000.0);
+        let (s_long, e_long) = if start_at_hi_init {
+            (long_hi, long_lo)
+        } else {
+            (long_lo, long_hi)
+        };
+        let n_passes = pass_cross.len();
         let mut prev_z_top = from_z;
+        for (lvl_idx, &z_next) in z_levels.iter().enumerate() {
+            let safe_hop_z = (prev_z_top + clearance_z).max(clearance_z).min(retract_z);
+            if lvl_idx > 0 {
+                moves.push(Move {
+                    kind: "rapid".into(),
+                    z: Some(safe_hop_z),
+                    ..base.clone()
+                });
+            }
+            let (sx0, sy0) = make_xy(s_long, pass_cross[0]);
+            moves.push(Move {
+                kind: "rapid".into(),
+                x: Some(sx0),
+                y: Some(sy0),
+                ..base.clone()
+            });
+            if lvl_idx == 0 {
+                moves.push(Move {
+                    kind: "rapid".into(),
+                    z: Some(safe_hop_z),
+                    ..base.clone()
+                });
+            }
+            moves.push(Move {
+                kind: "linear".into(),
+                z: Some(z_next),
+                feed: Some(plunge_feed),
+                feed_mode: Some("mm_min".into()),
+                ..base.clone()
+            });
+
+            let z_lift = (((z_next + hem.micro_lift_mm).min(safe_hop_z)) * 1000.0).round() / 1000.0;
+            for (idx, &cross) in pass_cross.iter().enumerate() {
+                let (ex_pos, ey_pos) = make_xy(e_long, cross);
+                let mut cut_mv = Move {
+                    kind: "linear".into(),
+                    x: Some(ex_pos),
+                    y: Some(ey_pos),
+                    z: Some(z_next),
+                    feed: Some(cut_feed),
+                    feed_mode: Some("mm_min".into()),
+                    ..base.clone()
+                };
+                if idx + 1 == n_passes {
+                    cut_mv.meta = json!({
+                        "hem_side_face": true,
+                        "rct_factor": r2(hem.rct_factor),
+                        "cad_event": {
+                            "kind": "face",
+                            "z_new": r2(z_next)
+                        }
+                    });
+                } else {
+                    cut_mv.meta = json!({
+                        "hem_side_face": true,
+                        "rct_factor": r2(hem.rct_factor)
+                    });
+                }
+                moves.push(cut_mv);
+
+                if idx + 1 < n_passes {
+                    let next_cross = pass_cross[idx + 1];
+                    let cleared_dir = if cross >= next_cross { 1.0 } else { -1.0 };
+                    let ret_cross = cross + cleared_dir * 0.4;
+                    let (rx_end, ry_end) = make_xy(e_long, ret_cross);
+                    let (rx_start, ry_start) = make_xy(s_long, ret_cross);
+                    let (nx_start, ny_start) = make_xy(s_long, next_cross);
+
+                    let mut m_up = Move {
+                        kind: "linear".into(),
+                        z: Some(z_lift),
+                        feed: Some(lift_feed),
+                        feed_mode: Some("mm_min".into()),
+                        ..base.clone()
+                    };
+                    m_up.meta = json!({ "micro_lift": true });
+                    moves.push(m_up);
+
+                    let mut m_clear = Move {
+                        kind: "linear".into(),
+                        x: Some(rx_end),
+                        y: Some(ry_end),
+                        z: Some(z_lift),
+                        feed: Some(hem.reposition_feed),
+                        feed_mode: Some("mm_min".into()),
+                        ..base.clone()
+                    };
+                    m_clear.meta = json!({ "micro_lift": true, "reposition_chord": true });
+                    moves.push(m_clear);
+
+                    let mut m_ret = Move {
+                        kind: "linear".into(),
+                        x: Some(rx_start),
+                        y: Some(ry_start),
+                        z: Some(z_lift),
+                        feed: Some(hem.reposition_feed),
+                        feed_mode: Some("mm_min".into()),
+                        ..base.clone()
+                    };
+                    m_ret.meta = json!({ "micro_lift": true, "reposition_chord": true });
+                    moves.push(m_ret);
+
+                    let mut m_step = Move {
+                        kind: "linear".into(),
+                        x: Some(nx_start),
+                        y: Some(ny_start),
+                        z: Some(z_lift),
+                        feed: Some(hem.reposition_feed),
+                        feed_mode: Some("mm_min".into()),
+                        ..base.clone()
+                    };
+                    m_step.meta = json!({ "micro_lift": true, "reposition_chord": true });
+                    moves.push(m_step);
+
+                    let mut m_dn = Move {
+                        kind: "linear".into(),
+                        z: Some(z_next),
+                        feed: Some(hem.reentry_feed),
+                        feed_mode: Some("mm_min".into()),
+                        ..base.clone()
+                    };
+                    m_dn.meta = json!({ "micro_lift_reentry": true });
+                    moves.push(m_dn);
+                }
+            }
+            prev_z_top = z_next;
+        }
+    } else if is_one_way {
+        let mut prev_z_top = from_z;
+        let cut_feed_ow = hem_cfg.map_or(feed, |h| h.linear_cut_feed);
         for (lvl_idx, &z_next) in z_levels.iter().enumerate() {
             let safe_hop_z = if has_trimmed_rim {
                 (from_z + clearance_z).max(clearance_z).min(retract_z)
@@ -18426,7 +18589,7 @@ fn compile_face_mill_op(
                 }
                 let (sx_pos, sy_pos) = make_xy(s_long, cross);
                 let (ex_pos, ey_pos) = make_xy(e_long, cross);
-                let pass_feed = if idx == 0 && pass1_slotted_first { slot_feed } else { feed };
+                let pass_feed = if idx == 0 && pass1_slotted_first { slot_feed } else { cut_feed_ow };
                 if let Some((air_l, air_c)) = entry_air_lc {
                     // Drop in 100% open air outside stock edge, feed linearly into pass start.
                     let (ax, ay) = make_xy(air_l, air_c);

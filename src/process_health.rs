@@ -2217,17 +2217,23 @@ fn evaluate_milling_op(
         }
     };
 
-    let stickout_ld = if kind == "face_mill" || is_hole_op {
+    let is_solid_endmill_tool = tool.is_some_and(crate::adaptive_mill::tool_is_solid_endmill);
+    let stickout_ld = if (kind == "face_mill" && !is_solid_endmill_tool) || is_hole_op {
         1.0
     } else {
         let reach_mm = tool
             .and_then(|t| q_val(t.get("reach"), &[Dimension::Length]))
+            .or_else(|| {
+                tool.and_then(|t| q_val(t.get("flute_len"), &[Dimension::Length]))
+                    .map(|fl| fl * 1.15)
+            })
             .unwrap_or(tdia * 2.5);
         (reach_mm / tdia.max(0.5)).max(1.0)
     };
 
     let mut doc_gauge: Option<ParamGauge> = None;
     let mut is_solid_endmill_facing = false;
+    let mut is_hem_face_mill = false;
     let mut ap_mm = if let Some(p) = tm_phys {
         p.ap_mm
     } else {
@@ -2262,18 +2268,20 @@ fn evaluate_milling_op(
             } else {
                 fam.mill_ap_window(kind, tdia)
             };
-            let tool_mat = tool
-                .and_then(|t| t.get("material"))
-                .and_then(EvalVal::as_str)
-                .unwrap_or(if tool_type == "face_mill" { "indexable_carbide" } else { "carbide" })
-                .to_ascii_lowercase();
             is_solid_endmill_facing = dk == "step_down"
                 && kind == "face_mill"
-                && matches!(
-                    tool_type,
-                    "flat_end_mill" | "bull_nose_end_mill" | "end_mill" | "roughing_end_mill" | "ball_end_mill"
-                )
-                && !tool_mat.contains("indexable");
+                && is_solid_endmill_tool;
+            let fm_strategy = if kind == "face_mill" {
+                crate::adaptive_mill::parse_face_mill_strategy(op.fields.get("strategy"))
+                    .unwrap_or(crate::adaptive_mill::FaceMillStrategy::Auto)
+            } else {
+                crate::adaptive_mill::FaceMillStrategy::Auto
+            };
+            is_hem_face_mill = is_solid_endmill_facing
+                && fm_strategy != crate::adaptive_mill::FaceMillStrategy::Conventional
+                && ae_mm <= tdia * 0.25 + 1e-6
+                && (fm_strategy == crate::adaptive_mill::FaceMillStrategy::Hem
+                    || ae_mm <= tdia * 0.22 + 1e-6);
             let fm_explicit_corner_rad = if dk == "step_down" && kind == "face_mill" && fam.work_hardening() {
                 tool.and_then(|t| {
                     q_val(t.get("corner_rad"), &[Dimension::Length])
@@ -2296,10 +2304,12 @@ fn evaluate_milling_op(
             // Couple allowable ap_max with actual peak radial engagement ae (including
             // closed-pocket 100% full-slot opening passes, low-engagement HEM trochoidal
             // peeling, post-pocket light wall finishing) and L/D stickout!
-            let explicit_adaptive = crate::adaptive_mill::parse_pocket_strategy(op.fields.get("strategy"))
-                .is_ok_and(|s| s.is_explicit_adaptive());
+            let explicit_adaptive = kind == "pocket"
+                && crate::adaptive_mill::parse_pocket_strategy(op.fields.get("strategy"))
+                    .is_ok_and(|s| s.is_explicit_adaptive());
             let is_low_ae_hem = dk == "step_down"
                 && (is_zero_stock_bore_spring
+                    || is_hem_face_mill
                     || troch_peel_ae.is_some_and(|ae| {
                         ae <= tdia * if explicit_adaptive { 0.25 } else { 0.20 } + 1e-6
                     })
@@ -2310,6 +2320,8 @@ fn evaluate_milling_op(
                     .unwrap_or(tdia * 2.0);
                 let hem_cap = if is_zero_stock_bore_spring {
                     (flute_len * 0.95).min(tdia * 2.5)
+                } else if is_hem_face_mill {
+                    (flute_len * 0.85).min(tdia * 2.0)
                 } else {
                     (flute_len * 0.92).min(tdia * 2.2)
                 };
@@ -2336,7 +2348,11 @@ fn evaluate_milling_op(
             }
             if dk == "step_down" && stickout_ld > 3.0 {
                 let derate = (3.0 / stickout_ld).clamp(0.45, 1.0);
-                ap_min = (ap_min * derate).max((tdia * 0.08).max(0.25));
+                if is_solid_endmill_facing {
+                    ap_min = (ap_min * derate).min(ap_min).max(0.10);
+                } else {
+                    ap_min = (ap_min * derate).max((tdia * 0.08).max(0.25));
+                }
                 ap_max = (ap_max * derate).max(ap_min + 0.15);
             }
             let (d_st, d_nt) = if dk == "peck" && is_udrill {
@@ -2436,14 +2452,20 @@ fn evaluate_milling_op(
         let mrr = (PI * tdia * tdia * 0.25) * vf_mm_min / 1000.0;
         (p, mrr)
     } else {
+        let hem_fm_rct = if is_hem_face_mill {
+            crate::adaptive_mill::compute_rct_factor(ae_mm, tdia)
+        } else {
+            1.0
+        };
+        let eff_vf = vf_mm_min * hem_fm_rct;
         let p = turning_geom::estimate_milling_power_kw(
             mech.specific_cutting_force_n_mm2,
             ap_mm,
             ae_mm,
-            vf_mm_min,
+            eff_vf,
             0.80,
         );
-        let mrr = (ap_mm * nominal_ae_mm * vf_mm_min) / 1000.0;
+        let mrr = (ap_mm * nominal_ae_mm * eff_vf) / 1000.0;
         (p, mrr)
     };
 
@@ -2479,9 +2501,12 @@ fn evaluate_milling_op(
             })
             .unwrap_or_else(|| (tdia * 3.0).clamp(18.0, 55.0));
 
-        let (d_eff, l_eff) = if kind == "face_mill" {
+        let (d_eff, l_eff) = if kind == "face_mill" && !is_solid_endmill_tool {
             // Rigid shell arbor
             ((tdia * 0.55).max(22.0), (stickout_mm * 0.65).min(35.0))
+        } else if is_hem_face_mill {
+            // Distributed deep-flute side-peel load centroid sits ap/2 up from the tip.
+            (tdia * 0.80, (stickout_mm - 0.5 * ap_mm).max(stickout_mm * 0.60))
         } else if let Some(p) = tm_phys {
             // Thread mill relieved neck core diameter
             (p.effective_neck_dia_mm, stickout_mm)
@@ -2490,7 +2515,9 @@ fn evaluate_milling_op(
             (tdia * 0.80, stickout_mm)
         };
         let inertia_mm4 = (PI * d_eff.powi(4) / 64.0).max(1e-6);
-        let radial_force_n = 0.65 * cutting_force_n;
+        // Low-immersion climb HEM side-peeling exerts a lower radial/tangential force ratio (~0.45)
+        // than wide-immersion conventional facing or full-width slotting (~0.65).
+        let radial_force_n = (if is_hem_face_mill { 0.45 } else { 0.65 }) * cutting_force_n;
         let defl_mm = (radial_force_n * l_eff.powi(3)) / (3.0 * e_mpa * inertia_mm4);
         defl_mm * 1000.0
     };
