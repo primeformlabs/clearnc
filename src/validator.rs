@@ -106,7 +106,7 @@ const TOOL_ALLOWED_KEYS: &[&str] = &[
 
 const WORKHOLDING_ALLOWED_KEYS: &[&str] = &[
     "type", "chuck", "main_chuck", "jaw_face_z", "sub_jaw_face_z", "jaw_top_z",
-    "jaw_clear_z", "jaw_height", "vise_top_z", "parallels_top_z", "parallels", "risers", "grip_z", "grip_len",
+    "jaw_clear_z", "jaw_height", "vise_top_z", "parallels_top_z", "parallels", "risers", "supports", "grip_z", "grip_len",
     "riser_height", "from_setup", "workpiece", "orient", "flip", "flipped", "pins", "keep_out",
     "stages", "clamp_clearance", "blend_overlap", "allow_overlapping_stages", "only_stage", "resume_from_stage",
     "pocket_shape", "pocket_depth", "sub_spindle", "tailstock_active",
@@ -3266,7 +3266,20 @@ fn validate_blocks_and_tools(
             }
         }
 
-        // Validate multi-stage workholding stage clamps (same positive size / unit checks)
+        // Validate setup-level under-part supports (parallels / risers / supports)
+        for sup_key in ["parallels", "risers", "supports"] {
+            if let Some(val) = setup.workholding.get(sup_key) {
+                validate_under_support_list_val(
+                    val,
+                    &format!("workholding.{sup_key}"),
+                    Some(setup.span),
+                    Some(s_title),
+                    report,
+                );
+            }
+        }
+
+        // Validate multi-stage workholding stage clamps & per-stage under-supports (same positive size / unit checks)
         if let Some(EvalVal::List(stage_items)) = setup.workholding.get("stages") {
             for (sidx, st) in stage_items.iter().enumerate() {
                 if let EvalVal::Call { name, kwargs, .. } = st {
@@ -3276,6 +3289,17 @@ fn validate_blocks_and_tools(
                             .and_then(EvalVal::as_str)
                             .map(str::to_owned)
                             .unwrap_or_else(|| format!("Stage {}", sidx + 1));
+                        for sup_key in ["parallels", "risers", "supports"] {
+                            if let Some(val) = kwargs.get(sup_key) {
+                                validate_under_support_list_val(
+                                    val,
+                                    &format!("stage '{st_name}'.{sup_key}"),
+                                    Some(setup.span),
+                                    Some(s_title),
+                                    report,
+                                );
+                            }
+                        }
                         if let Some(EvalVal::List(items)) = kwargs.get("keep_out") {
                             for (idx, it) in items.iter().enumerate() {
                                 if let EvalVal::Call { name: cn, kwargs: ckw, .. } = it {
@@ -10862,6 +10886,12 @@ fn validate_mill3(
         } else {
             crate::workholding_stages::validate_single_stage_strap_clamps(prog, setup, report);
         }
+        crate::workholding_stages::validate_setup_under_support_physics(
+            prog,
+            setup,
+            multistage_cfg.as_ref(),
+            report,
+        );
         let mut active_clamps = if multistage_cfg.is_some() {
             HashMap::new()
         } else {
@@ -12273,7 +12303,21 @@ fn validate_mill3(
                                     }
                                     let out_sign = if area2 >= 0.0 { 1.0 } else { -1.0 };
                                     let out_off = tr_p + lw_p;
+                                    let op_stage_filter = multistage_cfg
+                                        .as_ref()
+                                        .map(|cfg| crate::workholding_stages::parse_op_stage_filter(op, cfg).0);
                                     'sup_prof: for sup in &under_supports {
+                                        if let (Some(ref sname), Some(ref cfg), Some(ref flt)) =
+                                            (&sup.stage_name, &multistage_cfg, &op_stage_filter)
+                                        {
+                                            let active_for_op = cfg.stages.iter().enumerate().any(|(i, st)| {
+                                                st.name.trim().eq_ignore_ascii_case(sname.trim())
+                                                    && flt.allowed.get(i).copied().unwrap_or(true)
+                                            });
+                                            if !active_for_op {
+                                                continue;
+                                            }
+                                        }
                                         if zb >= sup.z_top - 0.05 {
                                             continue;
                                         }
@@ -12678,7 +12722,21 @@ fn validate_mill3(
                         // Issue #45 Bug #3: Exact XY + Z collision check against modeled under-part parallels/risers
                         if !under_supports.is_empty() {
                             let dr_r = (tdia * 0.5 - 0.05).max(0.0);
+                            let op_stage_filter = multistage_cfg
+                                .as_ref()
+                                .map(|cfg| crate::workholding_stages::parse_op_stage_filter(op, cfg).0);
                             'sup_drill: for sup in &under_supports {
+                                if let (Some(ref sname), Some(ref cfg), Some(ref flt)) =
+                                    (&sup.stage_name, &multistage_cfg, &op_stage_filter)
+                                {
+                                    let active_for_op = cfg.stages.iter().enumerate().any(|(i, st)| {
+                                        st.name.trim().eq_ignore_ascii_case(sname.trim())
+                                            && flt.allowed.get(i).copied().unwrap_or(true)
+                                    });
+                                    if !active_for_op {
+                                        continue;
+                                    }
+                                }
                                 if worst_tip_z >= sup.z_top - 0.05 {
                                     continue;
                                 }
@@ -13260,6 +13318,152 @@ fn validate_clamp_stud_kwargs(
             step_title,
             report,
         );
+    }
+}
+
+fn validate_under_support_list_val(
+    val: &EvalVal,
+    field_label: &str,
+    span: Option<crate::diagnostics::SourceSpan>,
+    setup_title: Option<&str>,
+    report: &mut ValidationReport,
+) {
+    let EvalVal::List(items) = val else {
+        report.add_error(
+            "CNC-M06",
+            "invalid_under_support_geometry",
+            format!("Field '{field_label}' must be a list of riser(...), parallel(...), or support(...) entries."),
+            span,
+            setup_title,
+            None,
+            Some("Example: `risers: [riser(name: \"center_base\", center: (0mm, 0mm), size: (265mm, 250mm), z_top: -20mm, height: 25mm)]`."),
+        );
+        return;
+    };
+    for (idx, it) in items.iter().enumerate() {
+        let EvalVal::Call { name, kwargs, .. } = it else {
+            report.add_error(
+                "CNC-M06",
+                "invalid_under_support_geometry",
+                format!("{field_label}[{idx}] must be a riser(...), parallel(...), support(...), block(...), or jack(...) entry."),
+                span,
+                setup_title,
+                None,
+                None,
+            );
+            continue;
+        };
+        if !matches!(
+            name.as_str(),
+            "parallel" | "riser" | "support" | "block" | "jack"
+        ) {
+            report.add_error(
+                "CNC-M06",
+                "invalid_under_support_geometry",
+                format!("{field_label}[{idx}] uses unknown support call '{name}'. Expected riser(...), parallel(...), support(...), block(...), or jack(...)."),
+                span,
+                setup_title,
+                None,
+                None,
+            );
+            continue;
+        }
+        let sname = kwargs
+            .get("name")
+            .and_then(EvalVal::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("{name}_{}", idx + 1));
+        let lbl = format!("{field_label} '{sname}'");
+        if let Some(zt) = kwargs.get("z_top") {
+            check_qty_unit_and_sign(zt, &[Dimension::Length], SignRule::Any, &format!("{lbl}.z_top"), span, setup_title, None, report);
+        }
+        if let Some(ht) = kwargs.get("height") {
+            if check_qty_unit_and_sign(ht, &[Dimension::Length], SignRule::Positive, &format!("{lbl}.height"), span, setup_title, None, report).is_none() {
+                report.add_error(
+                    "CNC-M06",
+                    "invalid_under_support_geometry",
+                    format!("{lbl} height must be a strictly positive length in mm."),
+                    span,
+                    setup_title,
+                    None,
+                    Some("Specify a positive support height (e.g. `height: 25mm`)."),
+                );
+            }
+        }
+        if let Some(center) = kwargs.get("center") {
+            match center {
+                EvalVal::Tuple(t) if t.len() >= 2 => {
+                    check_qty_unit_and_sign(&t[0], &[Dimension::Length], SignRule::Any, &format!("{lbl}.center.x"), span, setup_title, None, report);
+                    check_qty_unit_and_sign(&t[1], &[Dimension::Length], SignRule::Any, &format!("{lbl}.center.y"), span, setup_title, None, report);
+                }
+                _ => {
+                    report.add_error(
+                        "CNC-M06",
+                        "invalid_under_support_geometry",
+                        format!("{lbl} center must be an (X mm, Y mm) tuple."),
+                        span,
+                        setup_title,
+                        None,
+                        None,
+                    );
+                }
+            }
+        } else {
+            if let Some(xv) = kwargs.get("x") {
+                check_qty_unit_and_sign(xv, &[Dimension::Length], SignRule::Any, &format!("{lbl}.x"), span, setup_title, None, report);
+            }
+            if let Some(yv) = kwargs.get("y") {
+                check_qty_unit_and_sign(yv, &[Dimension::Length], SignRule::Any, &format!("{lbl}.y"), span, setup_title, None, report);
+            }
+        }
+        if let Some(sz) = kwargs.get("size") {
+            match sz {
+                EvalVal::Tuple(t) if t.len() >= 2 => {
+                    let sx = check_qty_unit_and_sign(&t[0], &[Dimension::Length], SignRule::Positive, &format!("{lbl}.size.x"), span, setup_title, None, report);
+                    let sy = check_qty_unit_and_sign(&t[1], &[Dimension::Length], SignRule::Positive, &format!("{lbl}.size.y"), span, setup_title, None, report);
+                    if sx.is_none() || sy.is_none() {
+                        report.add_error(
+                            "CNC-M06",
+                            "invalid_under_support_geometry",
+                            format!("{lbl} size must specify strictly positive (X mm, Y mm) dimensions."),
+                            span,
+                            setup_title,
+                            None,
+                            Some("Use positive width and depth for every under-support (e.g. `size: (265mm, 250mm)`)."),
+                        );
+                    }
+                }
+                _ => {
+                    report.add_error(
+                        "CNC-M06",
+                        "invalid_under_support_geometry",
+                        format!("{lbl} size must be a strictly positive (X mm, Y mm) tuple."),
+                        span,
+                        setup_title,
+                        None,
+                        None,
+                    );
+                }
+            }
+        } else {
+            let w_opt = kwargs.get("width").and_then(|v| {
+                check_qty_unit_and_sign(v, &[Dimension::Length], SignRule::Positive, &format!("{lbl}.width"), span, setup_title, None, report)
+            });
+            let d_opt = kwargs.get("length").or_else(|| kwargs.get("depth")).and_then(|v| {
+                check_qty_unit_and_sign(v, &[Dimension::Length], SignRule::Positive, &format!("{lbl}.depth"), span, setup_title, None, report)
+            });
+            if w_opt.is_none() || d_opt.is_none() {
+                report.add_error(
+                    "CNC-M06",
+                    "invalid_under_support_geometry",
+                    format!("{lbl} must specify strictly positive `size: (X mm, Y mm)` (or `width:` and `length:`/`depth:`)."),
+                    span,
+                    setup_title,
+                    None,
+                    Some("Add e.g. `size: (265mm, 250mm)`."),
+                );
+            }
+        }
     }
 }
 

@@ -1267,6 +1267,7 @@ pub fn simulate_millturn(
         collision_count: all_collisions.len(),
         collisions: all_collisions,
         setups,
+        under_supports: Vec::new(),
     }
 }
 
@@ -2636,6 +2637,7 @@ pub fn simulate_millturn_setup(
             }),
         }),
         referencing,
+        under_supports: Vec::new(),
     }
 }
 

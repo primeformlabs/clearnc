@@ -497,9 +497,9 @@ pub fn min_recommended_clamp_bite_mm(material: &str) -> f64 {
     }
 }
 
-/// Permanent under-part support block (parallel or riser) beneath the workpiece in a setup
-/// (Issue #45 Bug #3). Checked by validator, simulator, and formal certifier whenever toolpaths
-/// (full-depth outer profiles, through-drills, pockets, etc.) break below `z_top`.
+/// Under-part support block (parallel, riser, subplate, or machinist jack) beneath the workpiece
+/// in a setup (Issue #45 Bug #3, v0.25.8). Checked by validator (`CNC-M06`, `CNC-M23`, `CNC-M24`),
+/// simulator (`CNC-SIM02` + 3D `under_supports`), and formal certifier.
 #[derive(Debug, Clone)]
 pub struct UnderSupportBox {
     pub name: String,
@@ -509,20 +509,13 @@ pub struct UnderSupportBox {
     pub y_max: f64,
     pub z_top: f64,
     pub z_bottom: f64,
+    /// `None` for setup-wide `workholding.risers`/`parallels`/`supports` (active in ALL stages);
+    /// `Some(stage_name)` for temporary per-stage supports declared inside `stage(...)`.
+    pub stage_name: Option<String>,
 }
 
-/// Parse optional `workholding.parallels` and `workholding.risers` support blocks for a setup.
-/// Supports `parallel(...)`, `riser(...)`, `support(...)`, and `block(...)` entries with:
-/// - `name: "..."`
-/// - `center: (x, y)` + `size: (w, h)` (or `x:`, `y:`, `width:`, `length:`/`depth:`)
-/// - optional `z_top:` (defaults to `parallels_top_z` or `-stock_z`)
-/// - optional `height:` (defaults to `25.0mm`)
-/// - optional `mirror: [x] | [y] | [x, y]`
-pub fn extract_under_supports(
-    prog: &ExpandedProgram,
-    setup: &ExpandedSetup,
-) -> Vec<UnderSupportBox> {
-    let default_z_top = eval_mm(setup.workholding.get("parallels_top_z")).unwrap_or_else(|| {
+fn default_under_support_z_top(prog: &ExpandedProgram, setup: &ExpandedSetup) -> f64 {
+    eval_mm(setup.workholding.get("parallels_top_z")).unwrap_or_else(|| {
         let z_zero_is_bottom = setup
             .datum
             .get("z_zero")
@@ -531,86 +524,80 @@ pub fn extract_under_supports(
         if z_zero_is_bottom {
             0.0
         } else {
-            let stock_h = match prog.stock.get("size") {
-                Some(EvalVal::Tuple(v)) if v.len() >= 3 => eval_mm(v.get(2)).unwrap_or(20.0),
-                _ => 20.0,
-            };
+            let stock_h = eval_mm(setup.datum.get("part_thickness")).unwrap_or_else(|| {
+                match prog.stock.get("size") {
+                    Some(EvalVal::Tuple(v)) if v.len() >= 3 => eval_mm(v.get(2)).unwrap_or(20.0),
+                    _ => 20.0,
+                }
+            });
             -stock_h.abs()
         }
-    });
-    let mut out = Vec::new();
-    let mut seq = 0usize;
-    for key in ["parallels", "risers"] {
-        let Some(EvalVal::List(items)) = setup.workholding.get(key) else {
+    })
+}
+
+fn parse_under_support_items(
+    items: &[EvalVal],
+    default_z_top: f64,
+    stage_name: Option<&str>,
+    seq: &mut usize,
+    out: &mut Vec<UnderSupportBox>,
+) {
+    for it in items {
+        let EvalVal::Call { name, kwargs, .. } = it else {
             continue;
         };
-        for it in items {
-            let EvalVal::Call { name, kwargs, .. } = it else {
-                continue;
-            };
-            if !matches!(name.as_str(), "parallel" | "riser" | "support" | "block") {
-                continue;
-            }
-            seq += 1;
-            let base_name = kwargs
-                .get("name")
-                .and_then(EvalVal::as_str)
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("{name}_{seq}"));
-            let center = match kwargs.get("center") {
-                Some(EvalVal::Tuple(t)) if t.len() >= 2 => {
-                    match (eval_mm(t.first()), eval_mm(t.get(1))) {
-                        (Some(cx), Some(cy)) => Some((cx, cy)),
-                        _ => None,
-                    }
-                }
-                _ => match (eval_mm(kwargs.get("x")), eval_mm(kwargs.get("y"))) {
+        if !matches!(
+            name.as_str(),
+            "parallel" | "riser" | "support" | "block" | "jack"
+        ) {
+            continue;
+        }
+        *seq += 1;
+        let base_name = kwargs
+            .get("name")
+            .and_then(EvalVal::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("{name}_{}", *seq));
+        let center = match kwargs.get("center") {
+            Some(EvalVal::Tuple(t)) if t.len() >= 2 => {
+                match (eval_mm(t.first()), eval_mm(t.get(1))) {
                     (Some(cx), Some(cy)) => Some((cx, cy)),
                     _ => None,
-                },
-            };
-            let size = match kwargs.get("size") {
-                Some(EvalVal::Tuple(t)) if t.len() >= 2 => {
-                    match (eval_mm(t.first()), eval_mm(t.get(1))) {
-                        (Some(sx), Some(sy)) if sx > 0.0 && sy > 0.0 => Some((sx, sy)),
-                        _ => None,
-                    }
                 }
-                _ => match (
-                    eval_mm(kwargs.get("width")),
-                    eval_mm(kwargs.get("length")).or_else(|| eval_mm(kwargs.get("depth"))),
-                ) {
+            }
+            _ => match (eval_mm(kwargs.get("x")), eval_mm(kwargs.get("y"))) {
+                (Some(cx), Some(cy)) => Some((cx, cy)),
+                _ => None,
+            },
+        };
+        let size = match kwargs.get("size") {
+            Some(EvalVal::Tuple(t)) if t.len() >= 2 => {
+                match (eval_mm(t.first()), eval_mm(t.get(1))) {
                     (Some(sx), Some(sy)) if sx > 0.0 && sy > 0.0 => Some((sx, sy)),
                     _ => None,
-                },
-            };
-            let (Some((cx, cy)), Some((sx, sy))) = (center, size) else {
-                continue;
-            };
-            let z_top = eval_mm(kwargs.get("z_top")).unwrap_or(default_z_top);
-            let height = eval_mm(kwargs.get("height")).unwrap_or(25.0).max(1.0);
-            let z_bottom = z_top - height;
-
-            let mut mirror_x = false;
-            let mut mirror_y = false;
-            match kwargs.get("mirror") {
-                Some(EvalVal::List(axes)) => {
-                    for a in axes {
-                        if let Some(s) = a.as_str() {
-                            match s.to_ascii_lowercase().as_str() {
-                                "x" => mirror_x = true,
-                                "y" => mirror_y = true,
-                                "xy" | "both" => {
-                                    mirror_x = true;
-                                    mirror_y = true;
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
                 }
-                Some(v) => {
-                    if let Some(s) = v.as_str() {
+            }
+            _ => match (
+                eval_mm(kwargs.get("width")),
+                eval_mm(kwargs.get("length")).or_else(|| eval_mm(kwargs.get("depth"))),
+            ) {
+                (Some(sx), Some(sy)) if sx > 0.0 && sy > 0.0 => Some((sx, sy)),
+                _ => None,
+            },
+        };
+        let (Some((cx, cy)), Some((sx, sy))) = (center, size) else {
+            continue;
+        };
+        let z_top = eval_mm(kwargs.get("z_top")).unwrap_or(default_z_top);
+        let height = eval_mm(kwargs.get("height")).unwrap_or(25.0).max(1.0);
+        let z_bottom = z_top - height;
+
+        let mut mirror_x = false;
+        let mut mirror_y = false;
+        match kwargs.get("mirror") {
+            Some(EvalVal::List(axes)) => {
+                for a in axes {
+                    if let Some(s) = a.as_str() {
                         match s.to_ascii_lowercase().as_str() {
                             "x" => mirror_x = true,
                             "y" => mirror_y = true,
@@ -622,37 +609,118 @@ pub fn extract_under_supports(
                         }
                     }
                 }
-                None => {}
             }
+            Some(v) => {
+                if let Some(s) = v.as_str() {
+                    match s.to_ascii_lowercase().as_str() {
+                        "x" => mirror_x = true,
+                        "y" => mirror_y = true,
+                        "xy" | "both" => {
+                            mirror_x = true;
+                            mirror_y = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            None => {}
+        }
 
-            let xs: Vec<(f64, &str)> = if mirror_x && cx.abs() > 1e-4 {
-                vec![(cx, "_px"), (-cx, "_mx")]
-            } else {
-                vec![(cx, "")]
-            };
-            let ys: Vec<(f64, &str)> = if mirror_y && cy.abs() > 1e-4 {
-                vec![(cy, "_py"), (-cy, "_my")]
-            } else {
-                vec![(cy, "")]
-            };
-            let hx = sx * 0.5;
-            let hy = sy * 0.5;
-            for &(mx, sx_tag) in &xs {
-                for &(my, sy_tag) in &ys {
-                    out.push(UnderSupportBox {
-                        name: format!("{base_name}{sx_tag}{sy_tag}"),
-                        x_min: mx - hx,
-                        x_max: mx + hx,
-                        y_min: my - hy,
-                        y_max: my + hy,
-                        z_top,
-                        z_bottom,
-                    });
+        let xs: Vec<(f64, &str)> = if mirror_x && cx.abs() > 1e-4 {
+            vec![(cx, "_px"), (-cx, "_mx")]
+        } else {
+            vec![(cx, "")]
+        };
+        let ys: Vec<(f64, &str)> = if mirror_y && cy.abs() > 1e-4 {
+            vec![(cy, "_py"), (-cy, "_my")]
+        } else {
+            vec![(cy, "")]
+        };
+        let hx = sx * 0.5;
+        let hy = sy * 0.5;
+        for &(mx, sx_tag) in &xs {
+            for &(my, sy_tag) in &ys {
+                out.push(UnderSupportBox {
+                    name: format!("{base_name}{sx_tag}{sy_tag}"),
+                    x_min: mx - hx,
+                    x_max: mx + hx,
+                    y_min: my - hy,
+                    y_max: my + hy,
+                    z_top,
+                    z_bottom,
+                    stage_name: stage_name.map(str::to_string),
+                });
+            }
+        }
+    }
+}
+
+/// Parse optional setup-level `workholding.parallels` / `workholding.risers` / `workholding.supports`
+/// (`stage_name: None`, active in ALL stages) AND per-stage `stages[*].parallels` / `risers` / `supports`
+/// (`stage_name: Some(stage.name)`).
+///
+/// Supports `parallel(...)`, `riser(...)`, `support(...)`, `block(...)`, and `jack(...)` entries with:
+/// - `name: "..."`
+/// - `center: (x, y)` + `size: (w, h)` (or `x:`, `y:`, `width:`, `length:`/`depth:`)
+/// - optional `z_top:` (defaults to `parallels_top_z` or `-part_thickness` / `-stock_z`)
+/// - optional `height:` (defaults to `25.0mm`)
+/// - optional `mirror: [x] | [y] | [x, y]`
+pub fn extract_under_supports(
+    prog: &ExpandedProgram,
+    setup: &ExpandedSetup,
+) -> Vec<UnderSupportBox> {
+    let default_z_top = default_under_support_z_top(prog, setup);
+    let mut out = Vec::new();
+    let mut seq = 0usize;
+    for key in ["parallels", "risers", "supports"] {
+        if let Some(EvalVal::List(items)) = setup.workholding.get(key) {
+            parse_under_support_items(items, default_z_top, None, &mut seq, &mut out);
+        }
+    }
+    if let Some(EvalVal::List(stage_vals)) = setup.workholding.get("stages") {
+        for (idx, sv) in stage_vals.iter().enumerate() {
+            if let EvalVal::Call { name, kwargs, .. } = sv {
+                if name != "stage" {
+                    continue;
+                }
+                let sname = kwargs
+                    .get("name")
+                    .and_then(EvalVal::as_str)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("Stage {}", idx + 1));
+                for key in ["parallels", "risers", "supports"] {
+                    if let Some(EvalVal::List(items)) = kwargs.get(key) {
+                        parse_under_support_items(
+                            items,
+                            default_z_top,
+                            Some(&sname),
+                            &mut seq,
+                            &mut out,
+                        );
+                    }
                 }
             }
         }
     }
     out
+}
+
+/// Extract active under-part supports for a specific workholding stage (or setup-wide when `stage_name` is `None`):
+/// always includes setup-wide supports (`stage_name: None`) PLUS any per-stage supports matching `stage_name`.
+pub fn extract_under_supports_for_stage(
+    prog: &ExpandedProgram,
+    setup: &ExpandedSetup,
+    stage_name: Option<&str>,
+) -> Vec<UnderSupportBox> {
+    let target = stage_name.map(|s| s.trim());
+    extract_under_supports(prog, setup)
+        .into_iter()
+        .filter(|sup| match (&sup.stage_name, target) {
+            (None, _) => true,
+            (Some(sn), Some(t)) => sn.trim().eq_ignore_ascii_case(t),
+            (Some(_), None) => false,
+        })
+        .collect()
 }
 
 /// Compute raw stock XY bounds and effective active workpiece XY bounds for `setup`.
@@ -1255,6 +1323,1051 @@ pub fn validate_single_stage_strap_clamps(
                     }
                 }
             }
+        }
+    }
+}
+
+/// Resolve the workpiece bottom Z plane (mm) for seating checks on under-part supports.
+fn setup_workpiece_z_bottom(prog: &ExpandedProgram, setup: &ExpandedSetup) -> f64 {
+    let z_zero_is_bottom = setup
+        .datum
+        .get("z_zero")
+        .and_then(EvalVal::as_str)
+        .is_some_and(|z| matches!(z, "stock_bottom" | "bottom" | "vise_jaw"));
+    if z_zero_is_bottom {
+        return 0.0;
+    }
+    if let Some(ptz) = eval_mm(setup.workholding.get("parallels_top_z")) {
+        return ptz;
+    }
+    if let Some(pt) = eval_mm(setup.datum.get("part_thickness")) {
+        return -pt.abs();
+    }
+    let (raw_sx, raw_sy, raw_sz) = match prog.stock.get("size") {
+        Some(EvalVal::Tuple(t)) if t.len() >= 3 => (
+            eval_mm(t.first()).unwrap_or(100.0).abs().max(1.0),
+            eval_mm(t.get(1)).unwrap_or(100.0).abs().max(1.0),
+            eval_mm(t.get(2)).unwrap_or(20.0).abs().max(1.0),
+        ),
+        _ => (
+            100.0,
+            100.0,
+            eval_mm(
+                prog.stock
+                    .get("thickness")
+                    .or_else(|| prog.stock.get("height")),
+            )
+            .unwrap_or(20.0)
+            .abs()
+            .max(1.0),
+        ),
+    };
+    let resolved_oris = crate::motion::resolve_setup_orientations(&prog.setups);
+    let rot = resolved_oris
+        .iter()
+        .find(|o| o.setup_index == setup.index)
+        .map(|o| o.rot)
+        .unwrap_or_else(|| crate::motion::default_rotation_for_axis(&setup.orientation));
+    let (_, _, local_sz) = crate::motion::setup_local_extents(rot, (raw_sx, raw_sy, raw_sz));
+    -local_sz.abs()
+}
+
+/// Resolve effective plate thickness (mm, floored at 2.0mm) for cantilever deflection physics.
+fn setup_plate_thickness_mm(
+    prog: &ExpandedProgram,
+    setup: &ExpandedSetup,
+    seated_supports: &[&UnderSupportBox],
+) -> f64 {
+    if let Some(pt) = eval_mm(setup.datum.get("part_thickness")) {
+        return pt.abs().max(2.0);
+    }
+    let z_zero_is_bottom = setup
+        .datum
+        .get("z_zero")
+        .and_then(EvalVal::as_str)
+        .is_some_and(|z| matches!(z, "stock_bottom" | "bottom" | "vise_jaw"));
+    let mut min_face_to_z: Option<f64> = None;
+    let mut max_face_from_z: Option<f64> = None;
+    for st in &setup.steps {
+        for op in &st.ops {
+            if op.kind == "face_mill" {
+                if let Some(tz) = eval_mm(op.fields.get("to_z")) {
+                    min_face_to_z = Some(min_face_to_z.map_or(tz, |m| m.min(tz)));
+                }
+                if let Some(fz) = eval_mm(op.fields.get("from_z")) {
+                    max_face_from_z = Some(max_face_from_z.map_or(fz, |m| m.max(fz)));
+                }
+            }
+        }
+    }
+    if let Some(sup_top) = seated_supports
+        .iter()
+        .map(|s| s.z_top)
+        .reduce(f64::max)
+    {
+        if let Some(top_z) = min_face_to_z {
+            let diff = top_z - sup_top;
+            if diff >= 2.0 {
+                return diff;
+            }
+        } else if !z_zero_is_bottom && sup_top < -1.0 {
+            return sup_top.abs().max(2.0);
+        }
+    }
+    if !z_zero_is_bottom {
+        if let Some(ptz) = eval_mm(setup.workholding.get("parallels_top_z")).filter(|&z| z < -1.0) {
+            return ptz.abs().max(2.0);
+        }
+    }
+    let (raw_sx, raw_sy, raw_sz) = match prog.stock.get("size") {
+        Some(EvalVal::Tuple(t)) if t.len() >= 3 => (
+            eval_mm(t.first()).unwrap_or(100.0).abs().max(1.0),
+            eval_mm(t.get(1)).unwrap_or(100.0).abs().max(1.0),
+            eval_mm(t.get(2)).unwrap_or(20.0).abs().max(1.0),
+        ),
+        _ => (
+            100.0,
+            100.0,
+            eval_mm(
+                prog.stock
+                    .get("thickness")
+                    .or_else(|| prog.stock.get("height")),
+            )
+            .unwrap_or(20.0)
+            .abs()
+            .max(1.0),
+        ),
+    };
+    let resolved_oris = crate::motion::resolve_setup_orientations(&prog.setups);
+    let rot = resolved_oris
+        .iter()
+        .find(|o| o.setup_index == setup.index)
+        .map(|o| o.rot)
+        .unwrap_or_else(|| crate::motion::default_rotation_for_axis(&setup.orientation));
+    let (_, _, local_sz) = crate::motion::setup_local_extents(rot, (raw_sx, raw_sy, raw_sz));
+    let face_alw = match (max_face_from_z, min_face_to_z) {
+        (Some(fz), Some(tz)) => (fz - tz).max(0.0),
+        _ => 0.0,
+    };
+    (local_sz - face_alw).max(2.0)
+}
+
+/// Compute the fraction (`0.0..=1.0`) of a clamp's contact pad on the workpiece that is directly
+/// backed by at least one seated under-support box. Returns `None` if the clamp has no part contact.
+pub fn compute_clamp_under_support_ratio(
+    c: &StageClamp,
+    wp_bounds: &WorkpieceXyBounds,
+    seated_supports: &[&UnderSupportBox],
+) -> Option<f64> {
+    let [wx0, wx1, wy0, wy1] = wp_bounds.effective;
+    let bx0 = c.x_min.max(wx0);
+    let bx1 = c.x_max.min(wx1);
+    let by0 = c.y_min.max(wy0);
+    let by1 = c.y_max.min(wy1);
+    if bx1 <= bx0 + 0.5 || by1 <= by0 + 0.5 {
+        return None;
+    }
+    if seated_supports.is_empty() {
+        return Some(0.0);
+    }
+    // Exact analytical 2D sweep-line union area for rectangular clamps (zero grid quantization error)
+    if c.polygon.as_ref().map_or(true, |p| p.len() < 3) {
+        let pad_area = (bx1 - bx0) * (by1 - by0);
+        if pad_area <= 1e-6 {
+            return None;
+        }
+        let mut xs = Vec::with_capacity(seated_supports.len() * 2 + 2);
+        xs.push(bx0);
+        xs.push(bx1);
+        for s in seated_supports {
+            if s.x_max > bx0 && s.x_min < bx1 && s.y_max > by0 && s.y_min < by1 {
+                xs.push(s.x_min.clamp(bx0, bx1));
+                xs.push(s.x_max.clamp(bx0, bx1));
+            }
+        }
+        xs.sort_by(|a, b| a.total_cmp(b));
+        xs.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+
+        let mut covered_area = 0.0;
+        let mut y_spans: Vec<(f64, f64)> = Vec::with_capacity(seated_supports.len());
+        for w in xs.windows(2) {
+            let x0 = w[0];
+            let x1 = w[1];
+            let dx = x1 - x0;
+            if dx <= 1e-9 {
+                continue;
+            }
+            let xm = 0.5 * (x0 + x1);
+            y_spans.clear();
+            for s in seated_supports {
+                if s.x_min <= xm + 1e-9 && s.x_max >= xm - 1e-9 {
+                    let y0 = s.y_min.clamp(by0, by1);
+                    let y1 = s.y_max.clamp(by0, by1);
+                    if y1 > y0 + 1e-9 {
+                        y_spans.push((y0, y1));
+                    }
+                }
+            }
+            if y_spans.is_empty() {
+                continue;
+            }
+            y_spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut cur_y0 = y_spans[0].0;
+            let mut cur_y1 = y_spans[0].1;
+            let mut y_len = 0.0;
+            for &(ny0, ny1) in &y_spans[1..] {
+                if ny0 <= cur_y1 + 1e-9 {
+                    cur_y1 = cur_y1.max(ny1);
+                } else {
+                    y_len += cur_y1 - cur_y0;
+                    cur_y0 = ny0;
+                    cur_y1 = ny1;
+                }
+            }
+            y_len += cur_y1 - cur_y0;
+            covered_area += dx * y_len;
+        }
+        return Some((covered_area / pad_area).clamp(0.0, 1.0));
+    }
+
+    let nx = ((bx1 - bx0) / 0.5).ceil().clamp(16.0, 64.0) as usize;
+    let ny = ((by1 - by0) / 0.5).ceil().clamp(16.0, 64.0) as usize;
+    let dx = (bx1 - bx0) / (nx as f64);
+    let dy = (by1 - by0) / (ny as f64);
+
+    let mut total = 0usize;
+    let mut supported = 0usize;
+    for ix in 0..nx {
+        let px = bx0 + (ix as f64 + 0.5) * dx;
+        for iy in 0..ny {
+            let py = by0 + (iy as f64 + 0.5) * dy;
+            if let Some(ref poly) = c.polygon {
+                if poly.len() >= 3 && !point_in_polygon(px, py, poly) {
+                    continue;
+                }
+            }
+            total += 1;
+            if seated_supports.iter().any(|s| {
+                px >= s.x_min - 1e-4
+                    && px <= s.x_max + 1e-4
+                    && py >= s.y_min - 1e-4
+                    && py <= s.y_max + 1e-4
+            }) {
+                supported += 1;
+            }
+        }
+    }
+    if total == 0 {
+        None
+    } else {
+        Some((supported as f64) / (total as f64))
+    }
+}
+
+/// Check a single clamp against active seated under-supports and emit `CNC-M23`
+/// (`clamp_over_unsupported_air`, High-Risk Warning) whenever `< 50%` of its contact pad is supported.
+#[allow(clippy::too_many_arguments)]
+fn check_clamp_over_unsupported_air(
+    c: &StageClamp,
+    wp_bounds: &WorkpieceXyBounds,
+    seated_supports: &[&UnderSupportBox],
+    datum_frame: &crate::datum_frame::Mill3DatumFrame,
+    setup_index: usize,
+    setup_title: &str,
+    stage_name: Option<&str>,
+    span: crate::diagnostics::SourceSpan,
+    report: &mut ValidationReport,
+) {
+    let Some(supported_ratio) = compute_clamp_under_support_ratio(c, wp_bounds, seated_supports)
+    else {
+        return;
+    };
+    if supported_ratio >= 0.50 {
+        return;
+    }
+    let unsupported_pct = ((1.0 - supported_ratio) * 100.0).round();
+    let stage_paren = match stage_name {
+        Some(sn) => format!(" (Stage {sn})"),
+        None => String::new(),
+    };
+    let prev_len = report.diagnostics.len();
+    report.add_warning(
+        "CNC-M23",
+        "clamp_over_unsupported_air",
+        format!(
+            "{unsupported_pct:.0}% of clamp '{}'{} presses over unsupported air outside the declared riser/base — tightening will bow the plate and cause spring-back flatness errors when unclamped.",
+            c.name, stage_paren
+        ),
+        Some(span),
+        Some(setup_title),
+        None,
+        Some("Move the clamp over the declared riser/subplate, or add a matched riser block / machinist screw jack directly under the clamp."),
+    );
+    if report.diagnostics.len() > prev_len {
+        report.attach_last_hierarchy(Some(setup_index), None, stage_name.map(str::to_string));
+        let [wx0, wx1, wy0, wy1] = wp_bounds.effective;
+        let cx_int = 0.5 * (c.x_min.max(wx0) + c.x_max.min(wx1));
+        let cy_int = 0.5 * (c.y_min.max(wy0) + c.y_max.min(wy1));
+        let (mx, my) = datum_frame.to_machine_xy(cx_int, cy_int);
+        report.attach_last_location(crate::diagnostics::DiagnosticLocation {
+            setup_index: Some(setup_index),
+            x: (mx * 100.0).round() / 100.0,
+            y: (my * 100.0).round() / 100.0,
+            z: 0.0,
+            dia: None,
+            kind: Some("clamp_over_air".into()),
+            overlay_kind: Some("zone_ring".into()),
+            short_label: Some(format!("CNC-M23 · {} ({unsupported_pct:.0}% over air)", c.name)),
+            radius_mm: Some(0.5 * (c.x_max - c.x_min).hypot(c.y_max - c.y_min).clamp(15.0, 60.0)),
+            ..Default::default()
+        });
+    }
+}
+
+/// Estimate milling vertical/bending cutting load `F_cut_n` (Newtons) for cantilever plate deflection.
+fn estimate_op_cantilever_load_n(
+    op: &ExpandedOp,
+    tool: &HashMap<String, EvalVal>,
+    material: &str,
+) -> (f64, f64) {
+    let mech = crate::turning_geom::material_mechanics(material);
+    let e_mpa = mech.youngs_modulus_gpa * 1000.0;
+    let tdia = eval_mm(tool.get("dia"))
+        .or_else(|| eval_mm(tool.get("tip_dia")))
+        .unwrap_or(12.0)
+        .max(1.0);
+    let flutes = tool
+        .get("flutes")
+        .and_then(EvalVal::as_qty)
+        .map(|q| q.value)
+        .unwrap_or(if op.kind == "face_mill" { 5.0 } else { 4.0 })
+        .max(1.0);
+
+    let (vc_m_min, rpm) = match op.fields.get("speed").and_then(EvalVal::as_qty) {
+        Some(q) if q.dimension == Dimension::SurfaceSpeed && q.value > 0.0 => {
+            let vc = q.value;
+            let r = (vc * 1000.0) / (std::f64::consts::PI * tdia);
+            (vc, r.max(10.0))
+        }
+        Some(q)
+            if matches!(q.dimension, Dimension::SpindleSpeed | Dimension::Count)
+                && q.value > 0.0 =>
+        {
+            let r = q.value;
+            let vc = std::f64::consts::PI * tdia * r / 1000.0;
+            (vc.max(5.0), r)
+        }
+        _ => {
+            let vc = if mech.specific_cutting_force_n_mm2 >= 1800.0 {
+                95.0
+            } else {
+                220.0
+            };
+            let r = (vc * 1000.0) / (std::f64::consts::PI * tdia);
+            (vc, r.max(10.0))
+        }
+    };
+
+    let vf_mm_min = match op.fields.get("feed").and_then(EvalVal::as_qty) {
+        Some(q) if q.dimension == Dimension::FeedPerMin && q.value > 0.0 => q.value,
+        Some(q) if q.dimension == Dimension::FeedPerTooth && q.value > 0.0 => {
+            q.value * flutes * rpm
+        }
+        Some(q) if q.dimension == Dimension::FeedPerRev && q.value > 0.0 => q.value * rpm,
+        _ => 240.0,
+    };
+
+    let ap_mm = eval_mm(op.fields.get("step_down")).unwrap_or_else(|| {
+        if op.kind == "face_mill" {
+            let fz = eval_mm(op.fields.get("from_z")).unwrap_or(1.5);
+            let tz = eval_mm(op.fields.get("to_z")).unwrap_or(0.0);
+            (fz - tz).abs().clamp(0.2, 5.0)
+        } else {
+            let zt = eval_mm(op.fields.get("z_top")).unwrap_or(0.0);
+            let zb = eval_mm(op.fields.get("z_bottom")).unwrap_or(-5.0);
+            (zt - zb).abs().clamp(0.2, tdia * 1.5)
+        }
+    });
+
+    let ae_mm = match op.fields.get("step_over").and_then(EvalVal::as_qty) {
+        Some(q) if q.dimension == Dimension::Percent && q.value > 0.0 => tdia * (q.value / 100.0),
+        Some(q) if q.dimension == Dimension::Length && q.value > 0.0 => q.value,
+        _ => match op.kind.as_str() {
+            "face_mill" => tdia * 0.60,
+            "slot" => tdia,
+            "profile_outside" | "profile_inside" => tdia * 0.25,
+            _ => tdia * 0.45,
+        },
+    };
+
+    let p_kw = crate::turning_geom::estimate_milling_power_kw(
+        mech.specific_cutting_force_n_mm2,
+        ap_mm,
+        ae_mm,
+        vf_mm_min,
+        0.80,
+    );
+    let f_tan = (p_kw * 0.80 * 60_000.0) / vc_m_min.max(10.0);
+    let is_light_hem = op.kind != "face_mill" && ae_mm <= 0.22 * tdia;
+    let k_ax = if is_light_hem { 0.30 } else { 0.65 };
+    let kc_ratio = (mech.specific_cutting_force_n_mm2 / 2400.0).clamp(0.10, 1.30);
+    // Physically realistic edge-ploughing / axial hammering floor when milling metal with dull/positive inserts
+    let f_floor = kc_ratio * tdia.clamp(6.0, 80.0) * if is_light_hem { 2.5 } else { 7.5 };
+    let f_cut_n = (f_tan * k_ax).max(f_floor);
+    (f_cut_n, e_mpa)
+}
+
+#[derive(Debug, Clone)]
+struct OverhangAudit {
+    max_overhang_mm: f64,
+    worst_pt: (f64, f64),
+    dominant_x: bool,
+    sides_label: String,
+}
+
+fn evaluate_points_overhang(
+    pts: &[(f64, f64)],
+    seated_supports: &[&UnderSupportBox],
+) -> Option<OverhangAudit> {
+    if pts.is_empty() || seated_supports.is_empty() {
+        return None;
+    }
+    let mut env_x0 = f64::INFINITY;
+    let mut env_x1 = f64::NEG_INFINITY;
+    let mut env_y0 = f64::INFINITY;
+    let mut env_y1 = f64::NEG_INFINITY;
+    for s in seated_supports {
+        env_x0 = env_x0.min(s.x_min);
+        env_x1 = env_x1.max(s.x_max);
+        env_y0 = env_y0.min(s.y_min);
+        env_y1 = env_y1.max(s.y_max);
+    }
+
+    let mut max_neg_x = 0.0f64;
+    let mut max_pos_x = 0.0f64;
+    let mut max_neg_y = 0.0f64;
+    let mut max_pos_y = 0.0f64;
+    let mut max_mid = 0.0f64;
+
+    let mut global_max = 0.0f64;
+    let mut worst_pt = pts[0];
+    let mut worst_dom_x = true;
+
+    for &(px, py) in pts {
+        let mut best_dist = f64::INFINITY;
+        let mut best_dx = 0.0f64;
+        let mut best_dy = 0.0f64;
+        for s in seated_supports {
+            let cx = px.clamp(s.x_min, s.x_max);
+            let cy = py.clamp(s.y_min, s.y_max);
+            let dx = px - cx;
+            let dy = py - cy;
+            let d = dx.hypot(dy);
+            if d < best_dist {
+                best_dist = d;
+                best_dx = dx;
+                best_dy = dy;
+            }
+        }
+        if best_dist <= 1e-4 {
+            continue;
+        }
+        let outside_env =
+            px < env_x0 - 1e-4 || px > env_x1 + 1e-4 || py < env_y0 - 1e-4 || py > env_y1 + 1e-4;
+        let l_eff = if outside_env {
+            best_dist
+        } else {
+            // Fixed-fixed / bridged span between supports is ~8x stiffer than a free cantilever -> L_eff = dist / 2
+            best_dist * 0.5
+        };
+        let dom_x = best_dx.abs() >= best_dy.abs();
+        if outside_env {
+            if dom_x {
+                if best_dx < 0.0 {
+                    max_neg_x = max_neg_x.max(l_eff);
+                } else {
+                    max_pos_x = max_pos_x.max(l_eff);
+                }
+            } else if best_dy < 0.0 {
+                max_neg_y = max_neg_y.max(l_eff);
+            } else {
+                max_pos_y = max_pos_y.max(l_eff);
+            }
+        } else {
+            max_mid = max_mid.max(l_eff);
+        }
+        if l_eff > global_max {
+            global_max = l_eff;
+            worst_pt = (px, py);
+            worst_dom_x = dom_x;
+        }
+    }
+
+    if global_max <= 1e-3 {
+        return None;
+    }
+
+    let thresh = global_max * 0.90;
+    let mut sides: Vec<&'static str> = Vec::new();
+    if max_neg_x >= thresh {
+        sides.push("left (-X)");
+    }
+    if max_pos_x >= thresh {
+        sides.push("right (+X)");
+    }
+    if max_neg_y >= thresh {
+        sides.push("front (-Y)");
+    }
+    if max_pos_y >= thresh {
+        sides.push("rear (+Y)");
+    }
+    if sides.is_empty() && max_mid >= thresh {
+        sides.push("interior span");
+    }
+    let sides_label = if sides.is_empty() {
+        "overhanging edge".to_string()
+    } else {
+        sides.join(" & ")
+    };
+
+    Some(OverhangAudit {
+        max_overhang_mm: global_max,
+        worst_pt,
+        dominant_x: worst_dom_x,
+        sides_label,
+    })
+}
+
+fn sample_op_cut_points(
+    op: &ExpandedOp,
+    prog: &ExpandedProgram,
+    wp_bounds: &WorkpieceXyBounds,
+    stage_clamps: &[StageClamp],
+    earlier_stages: &[&WorkholdingStage],
+    clamp_clearance_mm: f64,
+) -> Vec<(f64, f64)> {
+    let [wx0, wx1, wy0, wy1] = wp_bounds.effective;
+    let mut pts = Vec::new();
+
+    if op.kind == "face_mill" {
+        let (fx0, fx1, fy0, fy1) = if let Some(bname) = op.fields.get("boundary").and_then(EvalVal::as_str) {
+            if let Some(cont) = prog.contours.get(bname) {
+                if let Some(poly) = contour_to_polygon(cont) {
+                    let tpoly: Vec<(f64, f64)> = poly
+                        .into_iter()
+                        .map(|(x, y)| op.transform.apply_xy(x, y))
+                        .collect();
+                    if let Some((x0, x1, y0, y1)) = polygon_bounds(&tpoly) {
+                        (x0.max(wx0), x1.min(wx1), y0.max(wy0), y1.min(wy1))
+                    } else {
+                        (wx0, wx1, wy0, wy1)
+                    }
+                } else {
+                    (wx0, wx1, wy0, wy1)
+                }
+            } else {
+                (wx0, wx1, wy0, wy1)
+            }
+        } else {
+            (wx0, wx1, wy0, wy1)
+        };
+        if fx1 <= fx0 + 0.5 || fy1 <= fy0 + 0.5 {
+            return pts;
+        }
+        let nx = ((fx1 - fx0) / 10.0).ceil().clamp(16.0, 72.0) as usize;
+        let ny = ((fy1 - fy0) / 10.0).ceil().clamp(10.0, 36.0) as usize;
+        for ix in 0..=nx {
+            let px = fx0 + (fx1 - fx0) * (ix as f64) / (nx as f64);
+            for iy in 0..=ny {
+                let py = fy0 + (fy1 - fy0) * (iy as f64) / (ny as f64);
+                if stage_clamps.iter().any(|c| c.blocks_xy(px, py, 0.5)) {
+                    continue;
+                }
+                if !earlier_stages.is_empty() {
+                    // Point was already machined in an earlier stage unless EVERY earlier stage blocked it
+                    // within its clamp footprint (+ radial clearance, since face-mill cutter edge reaches clamp + clearance)
+                    let still_unfaced = earlier_stages.iter().all(|prev_st| {
+                        prev_st
+                            .clamps
+                            .iter()
+                            .any(|c| c.blocks_xy(px, py, clamp_clearance_mm + 1.0))
+                    });
+                    if !still_unfaced {
+                        continue;
+                    }
+                }
+                pts.push((px, py));
+            }
+        }
+        return pts;
+    }
+
+    let cname = op
+        .fields
+        .get("contour")
+        .or_else(|| op.fields.get("boundary"))
+        .and_then(EvalVal::as_str);
+    let Some(cont) = cname.and_then(|cn| prog.contours.get(cn)) else {
+        return pts;
+    };
+    let Some(raw_poly) = contour_to_polygon(cont) else {
+        return pts;
+    };
+    let poly: Vec<(f64, f64)> = raw_poly
+        .into_iter()
+        .map(|(x, y)| op.transform.apply_xy(x, y))
+        .collect();
+    if poly.len() < 2 {
+        return pts;
+    }
+
+    if op.kind == "profile_outside" || op.kind == "profile_inside" {
+        for i in 0..poly.len() {
+            let a = poly[i];
+            let b = poly[(i + 1) % poly.len()];
+            let len = (b.0 - a.0).hypot(b.1 - a.1);
+            let segs = ((len / 10.0).ceil() as usize).clamp(1, 60);
+            for k in 0..=segs {
+                let t = (k as f64) / (segs as f64);
+                let px = (a.0 + (b.0 - a.0) * t).clamp(wx0, wx1);
+                let py = (a.1 + (b.1 - a.1) * t).clamp(wy0, wy1);
+                if stage_clamps.iter().any(|c| c.blocks_xy(px, py, 0.5)) {
+                    continue;
+                }
+                pts.push((px, py));
+            }
+        }
+    } else if let Some((cx0, cx1, cy0, cy1)) = polygon_bounds(&poly) {
+        let bx0 = cx0.max(wx0);
+        let bx1 = cx1.min(wx1);
+        let by0 = cy0.max(wy0);
+        let by1 = cy1.min(wy1);
+        if bx1 > bx0 + 0.5 && by1 > by0 + 0.5 {
+            let nx = ((bx1 - bx0) / 10.0).ceil().clamp(8.0, 48.0) as usize;
+            let ny = ((by1 - by0) / 10.0).ceil().clamp(8.0, 32.0) as usize;
+            for ix in 0..=nx {
+                let px = bx0 + (bx1 - bx0) * (ix as f64) / (nx as f64);
+                for iy in 0..=ny {
+                    let py = by0 + (by1 - by0) * (iy as f64) / (ny as f64);
+                    if poly.len() >= 3 && !point_in_polygon(px, py, &poly) {
+                        continue;
+                    }
+                    if stage_clamps.iter().any(|c| c.blocks_xy(px, py, 0.5)) {
+                        continue;
+                    }
+                    pts.push((px, py));
+                }
+            }
+            // Also include polygon vertices clamped to workpiece bounds for exact edge sampling
+            for &(vx, vy) in &poly {
+                let px = vx.clamp(wx0, wx1);
+                let py = vy.clamp(wy0, wy1);
+                if !stage_clamps.iter().any(|c| c.blocks_xy(px, py, 0.5)) {
+                    pts.push((px, py));
+                }
+            }
+        }
+    }
+    pts
+}
+
+/// Validate Clamping-Over-Air (`CNC-M23`, `clamp_over_unsupported_air`) AND Cantilever Plate
+/// Overhang Deflection & Chatter Physics (`CNC-M24`, `workpiece_overhang_chatter` /
+/// `workpiece_overhang_advisory`) for a milling setup.
+///
+/// **CRITICAL GUARD:** Immediately returns with ZERO diagnostics whenever no under-part supports
+/// (`risers` / `parallels` / `supports`) are explicitly declared for the setup/stage.
+pub fn validate_setup_under_support_physics(
+    prog: &ExpandedProgram,
+    setup: &ExpandedSetup,
+    stage_cfg: Option<&StageConfig>,
+    report: &mut ValidationReport,
+) {
+    let all_supports = extract_under_supports(prog, setup);
+    if all_supports.is_empty() {
+        return;
+    }
+
+    let wp_bounds = setup_workpiece_xy_bounds(prog, setup);
+    let wp_z_bottom = setup_workpiece_z_bottom(prog, setup);
+    let datum_frame = crate::datum_frame::resolve_mill3_xy_datum(prog, setup);
+    let s_title = setup.title.as_str();
+
+    // -------------------------------------------------------------------------
+    // 1. Clamping-Over-Unsupported-Air Safety Gate (CNC-M23)
+    // -------------------------------------------------------------------------
+    if let Some(cfg) = stage_cfg {
+        for st in &cfg.stages {
+            let stage_sups = extract_under_supports_for_stage(prog, setup, Some(&st.name));
+            if stage_sups.is_empty() {
+                continue;
+            }
+            let seated: Vec<&UnderSupportBox> = stage_sups
+                .iter()
+                .filter(|s| s.z_top >= wp_z_bottom - 2.0)
+                .collect();
+            for c in &st.clamps {
+                check_clamp_over_unsupported_air(
+                    c,
+                    &wp_bounds,
+                    &seated,
+                    &datum_frame,
+                    setup.index,
+                    s_title,
+                    Some(&st.name),
+                    setup.span,
+                    report,
+                );
+            }
+        }
+    } else {
+        let setup_sups = extract_under_supports_for_stage(prog, setup, None);
+        if !setup_sups.is_empty() {
+            let seated: Vec<&UnderSupportBox> = setup_sups
+                .iter()
+                .filter(|s| s.z_top >= wp_z_bottom - 2.0)
+                .collect();
+            if let Some(EvalVal::List(items)) = setup.workholding.get("keep_out") {
+                for (ci, item) in items.iter().enumerate() {
+                    if let Some(c) = parse_clamp_eval(item, ci) {
+                        check_clamp_over_unsupported_air(
+                            &c,
+                            &wp_bounds,
+                            &seated,
+                            &datum_frame,
+                            setup.index,
+                            s_title,
+                            None,
+                            setup.span,
+                            report,
+                        );
+                    }
+                }
+            }
+            for step in &setup.steps {
+                for op in &step.ops {
+                    if op.kind == "clamp_swap" {
+                        if let Some(EvalVal::List(items)) = op.fields.get("install_clamps") {
+                            for (ci, item) in items.iter().enumerate() {
+                                if let Some(c) = parse_clamp_eval(item, ci) {
+                                    check_clamp_over_unsupported_air(
+                                        &c,
+                                        &wp_bounds,
+                                        &seated,
+                                        &datum_frame,
+                                        setup.index,
+                                        s_title,
+                                        Some(&step.title),
+                                        op.span,
+                                        report,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. Cantilever Plate Overhang Deflection & Chatter Physics (CNC-M24)
+    // -------------------------------------------------------------------------
+    let [wx0, wx1, wy0, wy1] = wp_bounds.effective;
+    let plate_x = (wx1 - wx0).abs().max(1.0);
+    let plate_y = (wy1 - wy0).abs().max(1.0);
+
+    // Single-stage active clamps (for clipping face_mill footprint if clamps are declared)
+    let single_stage_clamps: Vec<StageClamp> = if stage_cfg.is_none() {
+        setup
+            .workholding
+            .get("keep_out")
+            .and_then(|v| match v {
+                EvalVal::List(items) => Some(
+                    items
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, it)| parse_clamp_eval(it, i))
+                        .collect(),
+                ),
+                _ => None,
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    // Track worst CNC-M24 finding per (stage_key, step_index) so multiple rough/finish passes
+    // in the same step report one clear, highest-severity diagnostic rather than duplicate spam.
+    struct WorstOverhangFinding {
+        is_high: bool,
+        defl_um: f64,
+        ld_plate: f64,
+        l_overhang: f64,
+        t_mm: f64,
+        airy_mm: f64,
+        sides_label: String,
+        worst_pt: (f64, f64),
+        op_kind: String,
+        tool_name: String,
+        step_title: String,
+        step_index: usize,
+        stage_name: Option<String>,
+        span: crate::diagnostics::SourceSpan,
+    }
+    let mut worst_by_key: HashMap<(Option<String>, usize), WorstOverhangFinding> = HashMap::new();
+    let mut key_order: Vec<(Option<String>, usize)> = Vec::new();
+
+    for step in &setup.steps {
+        for op in &step.ops {
+            if !matches!(
+                op.kind.as_str(),
+                "face_mill" | "pocket" | "rest_pocket" | "profile_outside" | "profile_inside" | "slot"
+            ) {
+                continue;
+            }
+            let tool_name = op.fields.get("tool").and_then(EvalVal::as_str).unwrap_or("");
+            let Some(tool) = prog.tools.get(tool_name) else {
+                continue;
+            };
+            let (f_cut_n, e_mpa) = estimate_op_cantilever_load_n(op, tool, &prog.material);
+
+            if let Some(cfg) = stage_cfg {
+                let (filter, _) = parse_op_stage_filter(op, cfg);
+                let eligible_indices: Vec<usize> = (0..cfg.stages.len())
+                    .filter(|&i| filter.allowed.get(i).copied().unwrap_or(true))
+                    .collect();
+
+                let mut earlier_stages: Vec<&WorkholdingStage> = Vec::new();
+                for &s_idx in &eligible_indices {
+                    let st = &cfg.stages[s_idx];
+                    let stage_sups = extract_under_supports_for_stage(prog, setup, Some(&st.name));
+                    if stage_sups.is_empty() {
+                        earlier_stages.push(st);
+                        continue;
+                    }
+                    let seated: Vec<&UnderSupportBox> = stage_sups
+                        .iter()
+                        .filter(|s| s.z_top >= wp_z_bottom - 2.0)
+                        .collect();
+                    if seated.is_empty() {
+                        earlier_stages.push(st);
+                        continue;
+                    }
+
+                    // For non-face_mill contour ops, only evaluate in stages that aren't completely
+                    // blocked if an earlier stage already ran the entire contour cleanly.
+                    let pts = sample_op_cut_points(
+                        op,
+                        prog,
+                        &wp_bounds,
+                        &st.clamps,
+                        if op.kind == "face_mill" {
+                            &earlier_stages
+                        } else {
+                            &[]
+                        },
+                        cfg.clamp_clearance_mm,
+                    );
+                    if let Some(audit) = evaluate_points_overhang(&pts, &seated) {
+                        let t_mm = setup_plate_thickness_mm(prog, setup, &seated);
+                        let l_ov = audit.max_overhang_mm;
+                        let ld_plate = l_ov / t_mm;
+                        let (perp_w, span_len) = if audit.dominant_x {
+                            (plate_y, plate_x)
+                        } else {
+                            (plate_x, plate_y)
+                        };
+                        let b_mm = perp_w.min(2.0 * l_ov).max(10.0);
+                        let i_mm4 = b_mm * t_mm.powi(3) / 12.0;
+                        let defl_um = (f_cut_n * l_ov.powi(3) / (3.0 * e_mpa * i_mm4)) * 1000.0;
+
+                        if ld_plate > 3.5 || defl_um >= 25.0 {
+                            let is_high = ld_plate >= 6.0 || defl_um >= 50.0;
+                            let map_key = (Some(st.name.clone()), step.index);
+                            let replace = match worst_by_key.get(&map_key) {
+                                None => {
+                                    key_order.push(map_key.clone());
+                                    true
+                                }
+                                Some(prev) => {
+                                    (is_high && !prev.is_high)
+                                        || (is_high == prev.is_high && defl_um > prev.defl_um)
+                                }
+                            };
+                            if replace {
+                                worst_by_key.insert(
+                                    map_key,
+                                    WorstOverhangFinding {
+                                        is_high,
+                                        defl_um,
+                                        ld_plate,
+                                        l_overhang: l_ov,
+                                        t_mm,
+                                        airy_mm: 0.22 * span_len,
+                                        sides_label: audit.sides_label,
+                                        worst_pt: audit.worst_pt,
+                                        op_kind: op.kind.clone(),
+                                        tool_name: tool_name.to_string(),
+                                        step_title: step.title.clone(),
+                                        step_index: step.index,
+                                        stage_name: Some(st.name.clone()),
+                                        span: op.span,
+                                    },
+                                );
+                            }
+                        }
+                    }
+
+                    // For non-face_mill contour ops that fit completely unobstructed in this stage,
+                    // the multistage planner schedules them in this single stage only.
+                    if op.kind != "face_mill" && !pts.is_empty() {
+                        let op_z_bot = op_bottom_z(op, tool);
+                        let all_clear = pts.iter().all(|&(px, py)| {
+                            point_clear_of_stage(px, py, st, tool, op_z_bot, cfg.clamp_clearance_mm)
+                        });
+                        if all_clear {
+                            break;
+                        }
+                    }
+                    earlier_stages.push(st);
+                }
+            } else {
+                let setup_sups = extract_under_supports_for_stage(prog, setup, None);
+                if setup_sups.is_empty() {
+                    continue;
+                }
+                let seated: Vec<&UnderSupportBox> = setup_sups
+                    .iter()
+                    .filter(|s| s.z_top >= wp_z_bottom - 2.0)
+                    .collect();
+                if seated.is_empty() {
+                    continue;
+                }
+                let pts = sample_op_cut_points(
+                    op,
+                    prog,
+                    &wp_bounds,
+                    &single_stage_clamps,
+                    &[],
+                    DEFAULT_CLAMP_CLEARANCE_MM,
+                );
+                if let Some(audit) = evaluate_points_overhang(&pts, &seated) {
+                    let t_mm = setup_plate_thickness_mm(prog, setup, &seated);
+                    let l_ov = audit.max_overhang_mm;
+                    let ld_plate = l_ov / t_mm;
+                    let (perp_w, span_len) = if audit.dominant_x {
+                        (plate_y, plate_x)
+                    } else {
+                        (plate_x, plate_y)
+                    };
+                    let b_mm = perp_w.min(2.0 * l_ov).max(10.0);
+                    let i_mm4 = b_mm * t_mm.powi(3) / 12.0;
+                    let defl_um = (f_cut_n * l_ov.powi(3) / (3.0 * e_mpa * i_mm4)) * 1000.0;
+
+                    if ld_plate > 3.5 || defl_um >= 25.0 {
+                        let is_high = ld_plate >= 6.0 || defl_um >= 50.0;
+                        let map_key = (None, step.index);
+                        let replace = match worst_by_key.get(&map_key) {
+                            None => {
+                                key_order.push(map_key.clone());
+                                true
+                            }
+                            Some(prev) => {
+                                (is_high && !prev.is_high)
+                                    || (is_high == prev.is_high && defl_um > prev.defl_um)
+                            }
+                        };
+                        if replace {
+                            worst_by_key.insert(
+                                map_key,
+                                WorstOverhangFinding {
+                                    is_high,
+                                    defl_um,
+                                    ld_plate,
+                                    l_overhang: l_ov,
+                                    t_mm,
+                                    airy_mm: 0.22 * span_len,
+                                    sides_label: audit.sides_label,
+                                    worst_pt: audit.worst_pt,
+                                    op_kind: op.kind.clone(),
+                                    tool_name: tool_name.to_string(),
+                                    step_title: step.title.clone(),
+                                    step_index: step.index,
+                                    stage_name: None,
+                                    span: op.span,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for k in key_order {
+        let Some(f) = worst_by_key.remove(&k) else {
+            continue;
+        };
+        let safe_l = 3.0 * f.t_mm;
+        let stage_ctx = match &f.stage_name {
+            Some(sn) => format!(" (Stage {sn})"),
+            None => String::new(),
+        };
+        let (rule, msg) = if f.is_high {
+            (
+                "workpiece_overhang_chatter",
+                format!(
+                    "Unsupported workpiece overhang of {:.1}mm ({:.1}× plate thickness) on {}{} under '{}' ({}) — estimated cantilever wing deflection ~{:.0} µm will cause severe chatter and flatness error.",
+                    f.l_overhang, f.ld_plate, f.sides_label, stage_ctx, f.op_kind, f.tool_name, f.defl_um
+                ),
+            )
+        } else {
+            (
+                "workpiece_overhang_advisory",
+                format!(
+                    "Moderate unsupported workpiece overhang of {:.1}mm ({:.1}× plate thickness) on {}{} under '{}' ({}) — estimated cantilever wing deflection ~{:.0} µm may cause chatter or surface finish marks.",
+                    f.l_overhang, f.ld_plate, f.sides_label, stage_ctx, f.op_kind, f.tool_name, f.defl_um
+                ),
+            )
+        };
+        let hint = format!(
+            "Add matched support blocks or machinist screw jacks under the overhanging ends (keep overhang <= {safe_l:.0}mm = 3× plate thickness) during {}, or space two vises ~{:.0}mm inward from each end with a center support.",
+            if f.op_kind == "face_mill" { "facing" } else { "milling" },
+            f.airy_mm
+        );
+        let prev_len = report.diagnostics.len();
+        report.add_warning(
+            "CNC-M24",
+            rule,
+            msg,
+            Some(f.span),
+            Some(s_title),
+            Some(&f.step_title),
+            Some(&hint),
+        );
+        if report.diagnostics.len() > prev_len {
+            report.attach_last_hierarchy(
+                Some(setup.index),
+                Some(f.step_index),
+                f.stage_name.clone(),
+            );
+            let (mx, my) = datum_frame.to_machine_xy(f.worst_pt.0, f.worst_pt.1);
+            report.attach_last_location(crate::diagnostics::DiagnosticLocation {
+                setup_index: Some(setup.index),
+                x: (mx * 100.0).round() / 100.0,
+                y: (my * 100.0).round() / 100.0,
+                z: 0.0,
+                dia: None,
+                kind: Some("workpiece_overhang".into()),
+                overlay_kind: Some("zone_ring".into()),
+                short_label: Some(format!(
+                    "CNC-M24 · {:.0}mm overhang (~{:.0} µm)",
+                    f.l_overhang, f.defl_um
+                )),
+                radius_mm: Some((f.l_overhang * 0.25).clamp(15.0, 50.0)),
+                ..Default::default()
+            });
         }
     }
 }

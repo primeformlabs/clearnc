@@ -2237,6 +2237,7 @@ pub fn simulate_mill5_setup(
             }),
         }),
         referencing,
+        under_supports: Vec::new(),
     }
 }
 
