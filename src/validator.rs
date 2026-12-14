@@ -4528,7 +4528,7 @@ fn turning_tool_envelope_from_tool(
 
 /// Shop-floor safety & process validation rules shared across Milling, Lathe, and Mill-Turn
 /// for indexable U-drills (`u_drill` / `indexable_drill`):
-/// - `udrill_peck_discouraged`: warn if explicit `peck` is set (pecking chips/breaks indexable inserts)
+/// - `udrill_peck_discouraged`: warn if explicit `peck` causes multi-peck retracts (`peck < depth`; pecking chips/breaks indexable inserts)
 /// - `udrill_needs_tsc`: warn if coolant is off/mist/air or `depth > 2.0 * D` without through-spindle coolant
 /// - `udrill_ld_limit`: warn if hole depth exceeds standard `5.0 * D` max U-drill L/D
 #[allow(clippy::too_many_arguments)]
@@ -4547,9 +4547,10 @@ fn validate_udrill_common_safety(
     }
     let tdia = q_val(tool.get("dia"), &[Dimension::Length, Dimension::Diameter]).unwrap_or(0.0);
 
-    // 1. No full-retract peck on indexable U-drills
+    // 1. No full-retract peck on indexable U-drills (only when peck < depth so actual pecking occurs;
+    //    when peck >= depth, the hole finishes in a single continuous plunge with zero peck retracts)
     if let Some(peck_v) = q_val(op.fields.get("peck"), &[Dimension::Length]) {
-        if peck_v > 1e-6 {
+        if peck_v > 1e-6 && (depth_mm <= 1e-6 || peck_v < depth_mm - 1e-6) {
             report.add_warning(
                 code,
                 "udrill_peck_discouraged",
@@ -6051,19 +6052,36 @@ fn validate_milling_cutting_load(
             }
         }
         if op.kind == "drill" && env.work_hardening && tdia > 0.5 && !crate::process_health::tool_is_udrill(tool) {
-            let hole_depth = q_val(op.fields.get("depth"), &[Dimension::Length]).unwrap_or(0.0);
+            let hole_depth = q_val(op.fields.get("depth"), &[Dimension::Length])
+                .or_else(|| {
+                    match (
+                        q_val(op.fields.get("z_top"), &[Dimension::Length]),
+                        q_val(op.fields.get("z_bottom"), &[Dimension::Length]),
+                    ) {
+                        (Some(zt), Some(zb)) if zt > zb => Some(zt - zb),
+                        _ => None,
+                    }
+                })
+                .unwrap_or(0.0);
             let is_deep_hss = matches!(substrate, "hss" | "hss_oxide" | "hss_co")
                 && !is_tsc
                 && hole_depth >= tdia * 2.5 - 1e-6;
             if let Some(peck_v) = q_val(op.fields.get("peck"), &[Dimension::Length]) {
+                // If peck >= hole_depth, no multi-peck cycle occurs — effective single-pass plunge
+                // depth is hole_depth, not the nominal peck value.
+                let eff_peck = if hole_depth > 1e-6 && peck_v >= hole_depth - 1e-6 {
+                    hole_depth
+                } else {
+                    peck_v
+                };
                 let (_, mut peck_max) = crate::process_health::mill_peck_window_for(&prog.material, tdia, Some(tool), is_tsc);
                 let is_strict_hss_peck = matches!(substrate, "hss" | "hss_oxide") && !is_tsc;
                 if is_deep_hss {
                     peck_max = peck_max.min((tdia * 0.28).max(0.8));
                 }
                 let peck_limit = if is_strict_hss_peck || is_deep_hss { peck_max + 1e-6 } else { peck_max * 1.15 };
-                if peck_v > peck_limit {
-                    let risk_suffix = if is_strict_hss_peck && peck_v > (tdia * 0.40).max(peck_max * 1.25) + 1e-6 {
+                if eff_peck > peck_limit {
+                    let risk_suffix = if is_strict_hss_peck && eff_peck > (tdia * 0.40).max(peck_max * 1.25) + 1e-6 {
                         "severe flute-gullet packing & chip-welding risk (> 0.40×D)"
                     } else {
                         "high chip-packing and overheating risk"
@@ -6081,8 +6099,8 @@ fn validate_milling_cutting_load(
                         "CNC-M14",
                         "mill_drill_peck_too_deep",
                         format!(
-                            "Drill peck depth ({peck_v:.2}mm = {:.2}×D) is too deep for {} with {substrate} Ø{tdia:.1}mm '{tool_name}' (recommended <= {peck_max:.2}mm) — {risk_suffix}.",
-                            peck_v / tdia, env.name
+                            "Drill peck depth ({eff_peck:.2}mm = {:.2}×D) is too deep for {} with {substrate} Ø{tdia:.1}mm '{tool_name}' (recommended <= {peck_max:.2}mm) — {risk_suffix}.",
+                            eff_peck / tdia, env.name
                         ),
                         Some(op.span),
                         Some(s_title),

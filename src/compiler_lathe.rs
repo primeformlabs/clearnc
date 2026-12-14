@@ -2068,7 +2068,7 @@ pub fn compile_lathe_with_options(
                         let Some(depth) = op.fields.get("depth").and_then(EvalVal::as_qty).map(|q| q.value) else {
                             continue;
                         };
-                        let peck = q_or(op.fields.get("peck"), 0.0);
+                        let raw_peck = q_or(op.fields.get("peck"), 0.0);
                         let td = prog.tools.get(&tool_name).and_then(|t| t.get("dia")).and_then(EvalVal::as_qty).map(|q| q.value).unwrap_or(0.0);
                         if matches!(op.kind.as_str(), "drill" | "ream") && td > 0.0 {
                             drilled_bore_dia = drilled_bore_dia.max(td);
@@ -2095,6 +2095,13 @@ pub fn compile_lathe_with_options(
                         } else {
                             depth
                         };
+                        // When peck >= programmed depth, the hole completes in a single continuous pass
+                        // with zero pecking retracts — emit a clean continuous plunge instead of G74.
+                        let peck = if raw_peck > 1e-6 && raw_peck < prog_depth - 1e-6 {
+                            raw_peck
+                        } else {
+                            0.0
+                        };
                         if matches!(op.kind.as_str(), "drill" | "ream") && td > 0.0 {
                             drilled_bore_depth = drilled_bore_depth.max(prog_depth - tip_h);
                         }
@@ -2113,10 +2120,10 @@ pub fn compile_lathe_with_options(
                             dmeta["z_start_mm"] = json!(front_z);
                             dmeta["z_bottom_mm"] = json!(z_bottom);
                         }
-                        let ckind = if peck > 0.0 {
-                            "cycle_peck"
-                        } else if op.kind == "tap" {
+                        let ckind = if op.kind == "tap" {
                             "cycle_tap"
+                        } else if peck > 0.0 {
+                            "cycle_peck"
                         } else {
                             "cycle_drill"
                         };

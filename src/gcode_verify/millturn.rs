@@ -2215,6 +2215,16 @@ pub fn verify_millturn_gcode(
                             if let (Some(x), Some(y), Some(z)) = (m.x, m.y, m.z) {
                                 expected.push((m.source_line, m.kind.as_str(), [x, y, z], Some("mm_min")));
                             }
+                        } else if m.kind == "cycle_drill" && m.meta["peck_mm"].as_f64().unwrap_or(0.0) <= 0.0 {
+                            // Centerline non-peck turning drill emits G01 Z.. F.. + G00 Z..
+                            if let (Some(x), Some(y), Some(z)) = (m.x, m.y, m.z) {
+                                let exp_fm = match m.feed_mode.as_deref() {
+                                    Some("mm_min") => Some("mm_min"),
+                                    Some("mm_rev") => Some("mm_rev"),
+                                    _ => None,
+                                };
+                                expected.push((m.source_line, "linear", [x, y, z], exp_fm));
+                            }
                         }
                     }
                     _ => {}

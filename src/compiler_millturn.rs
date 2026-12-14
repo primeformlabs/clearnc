@@ -2061,11 +2061,18 @@ pub fn compile_millturn_with_options(
                             } else {
                                 depth
                             };
-                            let peck = q_or(op.fields.get("peck"), 0.0);
-                            let ckind = if peck > 0.0 {
-                                "cycle_peck"
-                            } else if op.kind == "tap" {
+                            let raw_peck = q_or(op.fields.get("peck"), 0.0);
+                            // When peck >= programmed depth, the hole completes in a single continuous pass
+                            // with zero pecking retracts — emit a clean continuous plunge instead of G74.
+                            let peck = if raw_peck > 1e-6 && raw_peck < prog_depth - 1e-6 {
+                                raw_peck
+                            } else {
+                                0.0
+                            };
+                            let ckind = if op.kind == "tap" {
                                 "cycle_tap"
+                            } else if peck > 0.0 {
+                                "cycle_peck"
                             } else {
                                 "cycle_drill"
                             };

@@ -724,3 +724,251 @@ setup "Op 1" (axis: +Z) {{
         }
     }
 }
+
+// ============================================================================
+// 6. v0.25.7: Drill & U-Drill Peck-Greater-Than-Or-Equal-To-Depth Guard
+// ============================================================================
+
+fn all_gcode_text(res: &clearnc::CompileResult) -> String {
+    match res.gcode.as_ref() {
+        Some(clearnc::CompiledGcode::Single(s)) => s.clone(),
+        Some(clearnc::CompiledGcode::Setups(map)) => map.values().cloned().collect::<Vec<_>>().join("\n"),
+        None => String::new(),
+    }
+}
+
+#[test]
+fn udrill_lathe_peck_ge_depth_no_warning_and_single_pass_gcode() {
+    let make_src = |depth_mm: f64, peck_mm: f64| {
+        format!(
+            r#"
+clearnc v1
+program "UDrill_Lathe_Peck_Guard" {{
+  flavor: lathe
+  units: metric
+  material: "EN24T Steel"
+}}
+stock {{ form: round_bar, dia: 50mm, length: 60mm }}
+tools {{
+  tool drill_20 {{ station: 1, type: u_drill, dia: 20mm, max_depth: 60mm, reach: 65mm }}
+}}
+safety {{ max_spindle: 3000 rpm, safe_index: (dia 120mm, z 30mm), clearance_rad: 2mm, clearance_z: 2mm }}
+setup "Op 1" {{
+  workholding {{ chuck: hard_3jaw, grip_len: 18mm, jaw_face_z: -42mm }}
+  datum {{ z_zero: finished_front_face }}
+  step "Recess U-Drill" {{
+    drill {{ tool: drill_20, depth: {depth_mm}mm, peck: {peck_mm}mm, speed: 880 rpm, feed: 0.29 mm/rev, coolant: flood }}
+  }}
+}}
+"#
+        )
+    };
+
+    // peck (7mm) > depth (4mm) and peck (4mm) == depth (4mm): single continuous pass, ZERO udrill_peck_discouraged, NO G74!
+    for &(depth_mm, peck_mm) in &[(4.0, 7.0), (4.0, 4.0)] {
+        for controller in ["fanuc_lathe", "haas_st20"] {
+            let res = clearnc::compile_program(&make_src(depth_mm, peck_mm), Some(controller), None, None);
+            assert!(res.ok, "Lathe U-drill depth={depth_mm} peck={peck_mm} ({controller}) failed: {:?}", res.validation.diagnostics);
+            assert!(
+                !has_warning(&res.validation, "udrill_peck_discouraged"),
+                "depth={depth_mm}mm peck={peck_mm}mm ({controller}) must NOT emit udrill_peck_discouraged! Diagnostics: {:?}",
+                res.validation.diagnostics
+            );
+            let plan = res.motion_plan.as_ref().expect("motion plan");
+            let drill_mv = plan.setups[0]
+                .moves
+                .iter()
+                .find(|m| matches!(m.kind.as_str(), "cycle_drill" | "cycle_peck"))
+                .expect("drill cycle move");
+            assert_eq!(
+                drill_mv.kind, "cycle_drill",
+                "depth={depth_mm}mm peck={peck_mm}mm must emit cycle_drill, not cycle_peck"
+            );
+            assert_eq!(drill_mv.meta["peck_mm"].as_f64().unwrap_or(0.0), 0.0);
+
+            let gc = all_gcode_text(&res);
+            assert!(
+                !gc.contains("G74"),
+                "Lathe single-pass U-drill (depth={depth_mm}, peck={peck_mm}, {controller}) must NOT emit G74 peck cycle!\n{gc}"
+            );
+            assert!(
+                gc.contains("G01 Z-4."),
+                "Lathe single-pass U-drill ({controller}) should emit clean G01 Z-4. continuous plunge!\n{gc}"
+            );
+        }
+    }
+
+    // peck (7mm) < depth (20mm): actual multi-peck WILL occur -> MUST still warn udrill_peck_discouraged & emit G74!
+    let res_deep = clearnc::compile_program(&make_src(20.0, 7.0), Some("fanuc_lathe"), None, None);
+    assert!(res_deep.ok);
+    assert!(
+        has_warning(&res_deep.validation, "udrill_peck_discouraged"),
+        "Lathe U-drill depth=20mm peck=7mm MUST still emit udrill_peck_discouraged warning!"
+    );
+    let gc_deep = all_gcode_text(&res_deep);
+    assert!(
+        gc_deep.contains("G74"),
+        "Lathe multi-peck drill (depth=20mm, peck=7mm) must preserve G74 peck cycle!\n{gc_deep}"
+    );
+}
+
+#[test]
+fn udrill_mill_and_millturn_peck_ge_depth_no_warning_and_single_pass_gcode() {
+    let make_mill_src = |depth_mm: f64, peck_mm: f64| {
+        format!(
+            r#"
+clearnc v1
+program "UDrill_Mill_Peck_Guard" {{
+  flavor: mill_3axis
+  units: metric
+  material: "1045 Carbon Steel"
+}}
+stock {{ form: block, size: (100mm, 100mm, 40mm) }}
+tools {{
+  tool ud20 {{ pocket: 1, type: u_drill, dia: 20mm, max_depth: 60mm, reach: 65mm }}
+}}
+safety {{ retract_z: 30mm, clearance_z: 2mm }}
+points holes {{ (0mm, 0mm) }}
+setup "Op 1" (axis: +Z) {{
+  datum {{ work_offset: "G54", x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }}
+  step "U-Drill" {{
+    drill {{ tool: ud20, at: holes, z_top: 0mm, depth: {depth_mm}mm, peck: {peck_mm}mm, speed: 2400 rpm, feed: 240 mm/min, coolant: flood }}
+  }}
+}}
+"#
+        )
+    };
+
+    // Mill U-drill: depth=4mm, peck=7mm and depth=4mm, peck=4mm -> 0 udrill_peck_discouraged, G81 (no G83/G73)
+    for &(depth_mm, peck_mm) in &[(4.0, 7.0), (4.0, 4.0)] {
+        let res = clearnc::compile_program(&make_mill_src(depth_mm, peck_mm), Some("fanuc_mill"), None, None);
+        assert!(res.ok, "Mill U-drill depth={depth_mm} peck={peck_mm} failed: {:?}", res.validation.diagnostics);
+        assert!(
+            !has_warning(&res.validation, "udrill_peck_discouraged"),
+            "Mill U-drill depth={depth_mm}mm peck={peck_mm}mm must NOT emit udrill_peck_discouraged! Diagnostics: {:?}",
+            res.validation.diagnostics
+        );
+        let plan = res.motion_plan.as_ref().expect("motion plan");
+        let drill_mv = plan.setups[0]
+            .moves
+            .iter()
+            .find(|m| matches!(m.kind.as_str(), "cycle_drill" | "cycle_peck"))
+            .expect("mill drill move");
+        assert_eq!(drill_mv.kind, "cycle_drill");
+        assert_eq!(drill_mv.meta["peck_mm"].as_f64().unwrap_or(0.0), 0.0);
+
+        let gc = all_gcode_text(&res);
+        assert!(gc.contains("G81"), "Mill single-pass U-drill must emit G81!\n{gc}");
+        assert!(!gc.contains("G83") && !gc.contains("G73"), "Mill single-pass U-drill must NOT emit G83/G73!\n{gc}");
+    }
+
+    // Mill U-drill: depth=20mm, peck=7mm -> MUST still warn udrill_peck_discouraged & emit G83/G73
+    let res_mill_deep = clearnc::compile_program(&make_mill_src(20.0, 7.0), Some("fanuc_mill"), None, None);
+    assert!(res_mill_deep.ok);
+    assert!(
+        has_warning(&res_mill_deep.validation, "udrill_peck_discouraged"),
+        "Mill U-drill depth=20mm peck=7mm MUST still emit udrill_peck_discouraged!"
+    );
+    let gc_mill_deep = all_gcode_text(&res_mill_deep);
+    assert!(
+        gc_mill_deep.contains("G83") || gc_mill_deep.contains("G73"),
+        "Mill multi-peck drill (depth=20mm, peck=7mm) must preserve G83/G73!\n{gc_mill_deep}"
+    );
+
+    // Mill-Turn centerline U-drill: depth=4mm, peck=7mm -> 0 udrill_peck_discouraged & single-pass (no G74)
+    let make_mt_src = |depth_mm: f64, peck_mm: f64| {
+        format!(
+            r#"
+clearnc v1
+program "UDrill_MillTurn_Peck_Guard" {{
+  flavor: mill_turn
+  units: metric
+  material: "1045 Carbon Steel"
+}}
+stock {{ form: round_bar, dia: 50mm, length: 60mm }}
+tools {{
+  tool ud20 {{ station: 1, type: u_drill, dia: 20mm, max_depth: 60mm, reach: 65mm }}
+}}
+safety {{ max_spindle: 3000 rpm, safe_index: (dia 120mm, z 30mm), clearance_rad: 2mm, clearance_z: 2mm }}
+setup "Op 1" {{
+  workholding {{ chuck: hard_3jaw, grip_len: 18mm, jaw_face_z: -42mm }}
+  datum {{ z_zero: finished_front_face }}
+  step "Centerline U-Drill" {{
+    drill {{ tool: ud20, depth: {depth_mm}mm, peck: {peck_mm}mm, speed: 1200 rpm, feed: 0.12 mm/rev, coolant: flood }}
+  }}
+}}
+"#
+        )
+    };
+    let res_mt_shallow = clearnc::compile_program(&make_mt_src(4.0, 7.0), None, None, None);
+    assert!(res_mt_shallow.ok, "Mill-Turn shallow U-drill failed: {:?}", res_mt_shallow.validation.diagnostics);
+    assert!(
+        !has_warning(&res_mt_shallow.validation, "udrill_peck_discouraged"),
+        "Mill-Turn U-drill depth=4mm peck=7mm must NOT emit udrill_peck_discouraged!"
+    );
+    let gc_mt_shallow = all_gcode_text(&res_mt_shallow);
+    assert!(!gc_mt_shallow.contains("G74"), "Mill-Turn single-pass U-drill must NOT emit G74!\n{gc_mt_shallow}");
+
+    let res_mt_deep = clearnc::compile_program(&make_mt_src(20.0, 7.0), None, None, None);
+    assert!(res_mt_deep.ok);
+    assert!(
+        has_warning(&res_mt_deep.validation, "udrill_peck_discouraged"),
+        "Mill-Turn U-drill depth=20mm peck=7mm MUST still emit udrill_peck_discouraged!"
+    );
+    let gc_mt_deep = all_gcode_text(&res_mt_deep);
+    assert!(gc_mt_deep.contains("G74"), "Mill-Turn multi-peck drill (depth=20mm, peck=7mm) must emit G74!\n{gc_mt_deep}");
+}
+
+#[test]
+fn twist_drill_shallow_hole_peck_ge_depth_no_false_too_deep_and_clean_g81() {
+    let make_src = |depth_mm: f64, peck_mm: f64| {
+        format!(
+            r#"
+clearnc v1
+program "TwistDrill_Shallow_Peck_Guard" {{
+  flavor: mill_3axis
+  units: metric
+  material: "304 Stainless Steel"
+}}
+stock {{ form: block, size: (100mm, 100mm, 40mm) }}
+tools {{
+  tool d10 {{ pocket: 1, type: twist_drill, dia: 10mm, material: hss_co, angle: 135deg, max_depth: 50mm, reach: 55mm }}
+}}
+safety {{ retract_z: 30mm, clearance_z: 2mm }}
+points holes {{ (0mm, 0mm) }}
+setup "Op 1" (axis: +Z) {{
+  datum {{ work_offset: "G54", x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }}
+  step "Drill Stainless" {{
+    drill {{ tool: d10, at: holes, z_top: 0mm, depth: {depth_mm}mm, peck: {peck_mm}mm, speed: 450 rpm, feed: 45 mm/min, coolant: flood }}
+  }}
+}}
+"#
+        )
+    };
+
+    // Ø10mm HSS-Co in 304 Stainless: peck_max = 6.0mm (limit 6.9mm).
+    // depth=4mm, peck=7mm -> effective single-pass depth is 4mm (<= 6.9mm): NO false "peck depth is too deep" & clean G81!
+    let res_shallow = clearnc::compile_program(&make_src(4.0, 7.0), Some("fanuc_mill"), None, None);
+    assert!(res_shallow.ok, "Shallow twist drill failed: {:?}", res_shallow.validation.diagnostics);
+    assert!(
+        !has_warning(&res_shallow.validation, "mill_drill_peck_too_deep"),
+        "Shallow hole (depth=4mm, peck=7mm) must NOT emit false mill_drill_peck_too_deep warning! Diagnostics: {:?}",
+        res_shallow.validation.diagnostics
+    );
+    let gc_shallow = all_gcode_text(&res_shallow);
+    assert!(gc_shallow.contains("G81"), "Shallow twist drill (peck >= depth) must emit G81!\n{gc_shallow}");
+    assert!(!gc_shallow.contains("G83") && !gc_shallow.contains("G73"), "Shallow twist drill (peck >= depth) must NOT emit G83/G73!\n{gc_shallow}");
+
+    // Deep hole (depth=20mm, peck=7mm) -> actual 7mm peck (> 6.9mm limit): MUST still emit mill_drill_peck_too_deep & G83/G73!
+    let res_deep = clearnc::compile_program(&make_src(20.0, 7.0), Some("fanuc_mill"), None, None);
+    assert!(res_deep.ok);
+    assert!(
+        has_warning(&res_deep.validation, "mill_drill_peck_too_deep"),
+        "Deep hole (depth=20mm, peck=7mm) MUST still emit mill_drill_peck_too_deep warning!"
+    );
+    let gc_deep = all_gcode_text(&res_deep);
+    assert!(
+        gc_deep.contains("G83") || gc_deep.contains("G73"),
+        "Deep twist drill (depth=20mm, peck=7mm) must preserve G83/G73!\n{gc_deep}"
+    );
+}

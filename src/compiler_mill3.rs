@@ -7301,18 +7301,9 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                         } else if !pts.is_empty() {
                             let z_top = q_or(op.fields.get("z_top"), 0.0);
                             let depth = q_or(op.fields.get("depth"), 10.0);
-                            let peck = q_or(op.fields.get("peck"), 0.0);
+                            let raw_peck = q_or(op.fields.get("peck"), 0.0);
                             let dwell_s = q_or(op.fields.get("dwell"), 0.0);
                             let rpm = resolved_rpm.unwrap_or(800.0);
-                            let (ckind, use_feed, pitch_opt) = if op.kind == "tap" {
-                                let spec = tool.get("spec").and_then(EvalVal::as_str).unwrap_or("M6x1.0");
-                                let pitch = parse_iso_metric(spec).map(|(_, p)| p).unwrap_or(1.0);
-                                ("cycle_tap", (rpm * pitch * 100.0).round() / 100.0, Some(pitch))
-                            } else if peck > 0.0 {
-                                ("cycle_peck", feed, None)
-                            } else {
-                                ("cycle_drill", feed, None)
-                            };
                             let tool_angle_opt = q_opt(tool.get("angle"));
                             let tool_type = tool.get("type").and_then(EvalVal::as_str).unwrap_or("");
                             let (hole_kind, tip_angle_deg) = match op.kind.as_str() {
@@ -7384,6 +7375,22 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                             };
                             let r_plane = crate::cycle_opt::live_z_drill_r_plane(live_z_top, clearance_z);
                             let live_cycle_depth = (live_z_top - z_bot_hole).max(0.1);
+                            // When peck >= actual hole depth, the drill finishes in a single continuous plunge
+                            // with zero pecking retracts — emit G81 (`cycle_drill`) instead of G83/G73.
+                            let peck = if raw_peck > 1e-6 && raw_peck < live_cycle_depth - 1e-6 {
+                                raw_peck
+                            } else {
+                                0.0
+                            };
+                            let (ckind, use_feed, pitch_opt) = if op.kind == "tap" {
+                                let spec = tool.get("spec").and_then(EvalVal::as_str).unwrap_or("M6x1.0");
+                                let pitch = parse_iso_metric(spec).map(|(_, p)| p).unwrap_or(1.0);
+                                ("cycle_tap", (rpm * pitch * 100.0).round() / 100.0, Some(pitch))
+                            } else if peck > 0.0 {
+                                ("cycle_peck", feed, None)
+                            } else {
+                                ("cycle_drill", feed, None)
+                            };
                             let peck_mode = if ckind == "cycle_peck" {
                                 let explicit_pm = crate::cycle_opt::parse_peck_mode_val(
                                     op.fields.get("peck_mode"),
