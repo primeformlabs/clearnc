@@ -75,6 +75,207 @@ pub fn parse_pocket_strategy(val: Option<&EvalVal>) -> Result<PocketStrategy, St
     }
 }
 
+/// Optional facing strategy for `face_mill` operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FaceMillStrategy {
+    Auto,
+    Conventional,
+    Hem,
+}
+
+/// Parse optional `strategy` field on a `face_mill` operation.
+pub fn parse_face_mill_strategy(val: Option<&EvalVal>) -> Result<FaceMillStrategy, String> {
+    let Some(v) = val else {
+        return Ok(FaceMillStrategy::Auto);
+    };
+    let Some(s) = v.as_str() else {
+        return Err("non-string value".to_string());
+    };
+    match s.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(FaceMillStrategy::Auto),
+        "conventional" => Ok(FaceMillStrategy::Conventional),
+        "hem" => Ok(FaceMillStrategy::Hem),
+        other => Err(other.to_string()),
+    }
+}
+
+/// Returns `true` when `tool` is an indexable face mill / shell mill / fly cutter (not a solid endmill).
+pub fn tool_is_indexable_face_mill(tool: &HashMap<String, EvalVal>) -> bool {
+    let ttype = tool
+        .get("type")
+        .and_then(EvalVal::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mat = tool
+        .get("material")
+        .and_then(EvalVal::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        ttype.as_str(),
+        "face_mill" | "shell_mill" | "fly_cutter" | "indexable_end_mill"
+    ) || mat.contains("indexable")
+}
+
+/// Returns `true` when `tool` is a solid endmill suitable for deep-flute HEM side-facing.
+pub fn tool_is_solid_endmill(tool: &HashMap<String, EvalVal>) -> bool {
+    if tool_is_indexable_face_mill(tool) {
+        return false;
+    }
+    let ttype = tool
+        .get("type")
+        .and_then(EvalVal::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        ttype.as_str(),
+        "flat_end_mill"
+            | "flat_endmill"
+            | "roughing_end_mill"
+            | "roughing_endmill"
+            | "bull_nose_end_mill"
+            | "bullnose_endmill"
+            | "ball_end_mill"
+            | "ball_endmill"
+            | "end_mill"
+    )
+}
+
+/// Returns `true` when `auto_params` should select Deep-Flute HEM Side-Facing for this `face_mill` op.
+pub fn should_auto_hem_face_mill(
+    op: &ExpandedOp,
+    tool: &HashMap<String, EvalVal>,
+    tdia: f64,
+    cut_span_z: Option<f64>,
+) -> bool {
+    if op.kind != "face_mill" || tdia <= 0.5 || !tool_is_solid_endmill(tool) {
+        return false;
+    }
+    let flute_len = q_opt(tool.get("flute_len")).unwrap_or(tdia * 2.0);
+    if flute_len < 1.5 * tdia - 1e-6 {
+        return false;
+    }
+    let strategy = parse_face_mill_strategy(op.fields.get("strategy")).unwrap_or(FaceMillStrategy::Auto);
+    if strategy == FaceMillStrategy::Conventional {
+        return false;
+    }
+    let explicit_ae_frac = op.fields.get("step_over").and_then(EvalVal::as_qty).and_then(|q| {
+        match q.dimension {
+            Dimension::Percent => Some(q.value / 100.0),
+            Dimension::Length => Some(q.value / tdia.max(0.5)),
+            _ => None,
+        }
+    });
+    match strategy {
+        FaceMillStrategy::Hem => explicit_ae_frac.is_none_or(|f| f <= 0.25 + 1e-6),
+        FaceMillStrategy::Auto => {
+            let is_thick_stock =
+                cut_span_z.is_some_and(|z| z >= 3.0 - 1e-6 && z >= 0.30 * tdia - 1e-6);
+            is_thick_stock && explicit_ae_frac.is_none_or(|f| f <= 0.20 + 1e-6)
+        }
+        FaceMillStrategy::Conventional => false,
+    }
+}
+
+/// Resolved Deep-Flute HEM Side-Facing configuration for a solid-endmill `face_mill` operation.
+#[derive(Debug, Clone, Copy)]
+pub struct HemFaceMillConfig {
+    pub strategy: FaceMillStrategy,
+    pub effective_ae_mm: f64,
+    pub micro_lift_mm: f64,
+    pub rct_factor: f64,
+    pub max_feed_mm_min: f64,
+    pub linear_cut_feed: f64,
+    pub reposition_feed: f64,
+    pub reentry_feed: f64,
+}
+
+/// Default micro-lift (mm) for HEM side-facing open-air return strokes.
+pub const DEFAULT_HEM_FACE_MICRO_LIFT_MM: f64 = 0.3;
+
+/// Resolve HEM Side-Facing configuration for a `face_mill` operation when active.
+///
+/// Active for solid endmills (never indexable face/shell/fly mills) when `strategy != conventional`
+/// AND either `strategy == hem` (with radial engagement <= 45% D) OR low-ae deep-flute facing
+/// (`ae <= 22% D` and `ap >= 0.35 * D`, or thick stock `>= 3.0mm` with `ap >= 2.5mm`).
+pub fn resolve_hem_face_mill_config(
+    prog: &ExpandedProgram,
+    op: &ExpandedOp,
+    tool: &HashMap<String, EvalVal>,
+    nominal_feed: f64,
+    resolved_rpm: Option<f64>,
+) -> Option<HemFaceMillConfig> {
+    if op.kind != "face_mill" || !tool_is_solid_endmill(tool) {
+        return None;
+    }
+    let strategy = parse_face_mill_strategy(op.fields.get("strategy")).unwrap_or(FaceMillStrategy::Auto);
+    if strategy == FaceMillStrategy::Conventional {
+        return None;
+    }
+    let tdia = q_or(tool.get("dia"), 12.0).max(0.5);
+    let flute_len = q_opt(tool.get("flute_len")).unwrap_or(tdia * 2.0);
+    if flute_len < 1.5 * tdia - 1e-6 && strategy != FaceMillStrategy::Hem {
+        return None;
+    }
+    let from_z = q_or(op.fields.get("from_z"), 1.0);
+    let to_z = q_or(op.fields.get("to_z"), 0.0);
+    let cut_span_z = (from_z - to_z).abs();
+    let step_down = q_or(op.fields.get("step_down"), cut_span_z.min(1.0)).max(0.1);
+    let actual_max_ap = step_down.min(cut_span_z.max(0.1));
+
+    let effective_ae_mm = match op.fields.get("step_over").and_then(EvalVal::as_qty) {
+        Some(q) if q.dimension == Dimension::Percent => {
+            (tdia * (q.value.clamp(5.0, 95.0) / 100.0)).max(0.2)
+        }
+        Some(q) if q.dimension == Dimension::Length => q.value.clamp(0.2, tdia * 0.95),
+        _ => {
+            if strategy == FaceMillStrategy::Hem {
+                (tdia * 0.15).max(0.2)
+            } else {
+                (tdia * 0.75).max(0.2)
+            }
+        }
+    };
+
+    let active = match strategy {
+        FaceMillStrategy::Hem => effective_ae_mm <= tdia * 0.45 + 1e-6,
+        FaceMillStrategy::Auto => {
+            effective_ae_mm <= tdia * 0.22 + 1e-6
+                && (actual_max_ap >= tdia * 0.35 - 1e-6
+                    || (cut_span_z >= 3.0 - 1e-6 && actual_max_ap >= 2.5 - 1e-6))
+        }
+        FaceMillStrategy::Conventional => false,
+    };
+    if !active {
+        return None;
+    }
+
+    let rct_factor = compute_rct_factor(effective_ae_mm, tdia);
+    let max_feed_mm_min = resolve_max_feed_mm_min(prog, tool, resolved_rpm);
+    let linear_cut_feed =
+        (((nominal_feed * rct_factor).min(max_feed_mm_min)) * 10.0).round() / 10.0;
+    let max_feed_cap = max_feed_mm_min.min(6000.0);
+    let reposition_feed = (((nominal_feed * 3.0)
+        .max(linear_cut_feed * 1.5)
+        .max(3000.0)
+        .min(max_feed_cap))
+        * 10.0)
+        .round()
+        / 10.0;
+    let reentry_feed = ((nominal_feed.max(400.0).min(max_feed_mm_min).min(2500.0)) * 10.0).round() / 10.0;
+
+    Some(HemFaceMillConfig {
+        strategy,
+        effective_ae_mm,
+        micro_lift_mm: DEFAULT_HEM_FACE_MICRO_LIFT_MM,
+        rct_factor,
+        max_feed_mm_min,
+        linear_cut_feed,
+        reposition_feed,
+        reentry_feed,
+    })
+}
+
 /// Setup-space 2D stock X/Y bounds.
 #[derive(Debug, Clone, Copy)]
 pub struct StockBox2D {

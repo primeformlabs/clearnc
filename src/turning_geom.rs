@@ -1796,7 +1796,19 @@ pub fn milling_chip_load_bounds_for_envelope(
     tdia_mm: f64,
 ) -> MillingChipLoadBounds {
     let d = tdia_mm.max(1.0);
-    let is_face_mill = op_kind == "face_mill" || tool_type == "face_mill";
+    let is_solid_endmill_type = matches!(
+        tool_type,
+        "flat_end_mill"
+            | "flat_endmill"
+            | "roughing_end_mill"
+            | "roughing_endmill"
+            | "bull_nose_end_mill"
+            | "bullnose_endmill"
+            | "ball_end_mill"
+            | "ball_endmill"
+            | "end_mill"
+    );
+    let is_face_mill = (op_kind == "face_mill" && !is_solid_endmill_type) || tool_type == "face_mill";
     let is_thread_mill = op_kind == "thread_mill" || tool_type == "thread_mill";
 
     let (opt_min, opt_max) = if is_thread_mill {

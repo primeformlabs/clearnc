@@ -492,6 +492,7 @@ pub fn build_schema() -> ClearncSchema {
                 p("skip_stages", "stage_list", false, None, "[\"1A\"]", "Optional deny-list of workholding stage names/indices to skip for this operation", &[]),
                 p("step_down", "mm", true, Some("1.5mm"), "1.5mm", "Axial depth of cut per facing level", &[]),
                 p("step_over", "%", true, Some("75%"), "75%", "Lateral width-of-cut percentage of cutter diameter", &[]),
+                p("strategy", "enum", false, Some("auto"), "auto", "Facing strategy: auto (auto-selects deep-flute HEM side-facing for solid endmills on thick stock), conventional, or hem", &["auto", "conventional", "hem"]),
                 p("pattern", "enum", false, Some("zigzag"), "zigzag", "Facing pass pattern: bidirectional zigzag (default) or unidirectional one_way climb", &["zigzag", "one_way"]),
                 p("speed", "rpm | m/min", true, Some("4000 rpm"), "4000 rpm", "Spindle speed (rpm) or surface speed (m/min)", &[]),
                 p("feed", "mm/min | mm/tooth", true, Some("1600 mm/min"), "1600 mm/min", "Table feed rate (mm/min) or chip load (mm/tooth)", &[]),
