@@ -12,6 +12,10 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
+  buildLathe3DChuckJawsMesh,
+} from '../web/clearnc-cad.js';
+
+import {
   ClearNCVisualizer,
   EXACT_FRAME_MAGIC,
   EXACT_FRAME_VERSION,
@@ -1535,6 +1539,242 @@ await runTest('Visualizer clears _exactInflight and loading HUD on watchdog time
     if (prevWorker === undefined) delete globalThis.Worker;
     else globalThis.Worker = prevWorker;
   }
+});
+
+await runTest('Lathe 3D chuck jaws mesh, Exact 3D base VBO rendering, lathe axes triad (true), lToolKey & centerline drill snap', () => {
+  // 1. buildLathe3DChuckJawsMesh: round bar gripping at [jaw_face_z - grip_len, jaw_face_z]
+  const latheData = {
+    z_min_mm: -120,
+    z_max_mm: 1.5,
+    jaw_face_z_mm: -95,
+    grip_len_mm: 25,
+    stock_dia_mm: 50,
+    z_bins: [-120, -108, -95, -50, 0, 1.5],
+    initial_od_r: [25, 25, 25, 25, 25, 25],
+  };
+  const jawsMesh = buildLathe3DChuckJawsMesh(latheData, 'dark');
+  assert.equal(jawsMesh.triCount, 108, '3 chuck jaws x 6 faces x 2 tris x 3 verts = 108 vertices');
+  assert.equal(jawsMesh.edgeCount, 72, '3 chuck jaws x 12 edges x 2 verts = 72 vertices');
+  assert.equal(jawsMesh.triData.length, jawsMesh.triCount * 9);
+  assert.equal(jawsMesh.edgeData.length, jawsMesh.edgeCount * 6);
+
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minR = Infinity;
+  for (let i = 0; i < jawsMesh.triData.length; i += 9) {
+    const x = jawsMesh.triData[i];
+    const y = jawsMesh.triData[i + 1];
+    const z = jawsMesh.triData[i + 2];
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    const r = Math.hypot(y, z);
+    if (r < minR) minR = r;
+  }
+  assert.ok(minX >= -120.001 && minX <= -119.999, `jaw back face must be at jawZ0=-120, got ${minX}`);
+  assert.ok(maxX <= latheData.jaw_face_z_mm + 1e-4, `all chuck jaw vertices must satisfy x <= jaw_face_z (-95), got ${maxX}`);
+  assert.ok(minR >= 25.0, `chuck jaws must seat on or outside bar OD radius 25mm, got ${minR}`);
+
+  for (let i = 0; i < jawsMesh.edgeData.length; i += 6) {
+    const ex = jawsMesh.edgeData[i];
+    assert.ok(ex >= -120.001 && ex <= latheData.jaw_face_z_mm + 1e-4, `edge x=${ex} must lie in [-120, -95]`);
+  }
+
+  // Hex bar seats cleanly on AF/2 flats and zero grip_len produces empty mesh
+  const hexJaws = buildLathe3DChuckJawsMesh({
+    ...latheData,
+    stock_form: 'hex_bar',
+    stock_across_flats_mm: 36,
+    stock_dia_mm: 41.57,
+  }, 'light');
+  assert.equal(hexJaws.triCount, 108);
+  assert.equal(hexJaws.edgeCount, 72);
+  let hexMinR = Infinity;
+  for (let i = 0; i < hexJaws.triData.length; i += 9) {
+    hexMinR = Math.min(hexMinR, Math.hypot(hexJaws.triData[i + 1], hexJaws.triData[i + 2]));
+  }
+  assert.ok(hexMinR >= 18.0 && hexMinR < 20.0, `hex chuck jaws should seat on AF/2=18mm flat, got ${hexMinR}`);
+
+  const emptyJaws = buildLathe3DChuckJawsMesh({ ...latheData, grip_len_mm: 0 }, 'dark');
+  assert.equal(emptyJaws.triCount, 0);
+  assert.equal(emptyJaws.edgeCount, 0);
+
+  // 2. _renderLathe3D integration: Exact 3D chuck jaws via base VBO, axes triad=true, lToolKey & drill snap
+  const makeLathe3DHarness = () => {
+    const { viz } = createHarnessVisualizer();
+    const glBuffers = [];
+    const gl = {
+      ARRAY_BUFFER: 0x8892,
+      STATIC_DRAW: 0x88e4,
+      _bound: null,
+      bindBuffer(_target, buf) { this._bound = buf; },
+      bufferData(_target, data) { glBuffers.push({ buf: this._bound, length: data?.length || 0 }); },
+    };
+    const drawSceneCalls = [];
+    const triadCalls = [];
+    const toolMeshCalls = [];
+
+    const exactTris = [];
+    pushTri(exactTris, [-120, 25, 0], [0, 25, 0], [0, 0, 25], [0, 0.7, 0.7]);
+    const exactFrame = parseExactFrameBinary(
+      packExactFrameBinary({
+        triFloats: exactTris,
+        flags: EXACT_FRAME_FLAG_WATERTIGHT | EXACT_FRAME_FLAG_LATHE,
+        volumeCm3: 235.6,
+        segIdx: 0,
+      })
+    );
+
+    Object.assign(viz, {
+      gl,
+      _glVbo: { id: 'partVbo' },
+      _glEdgeVbo: { id: 'partEdgeVbo' },
+      _glFixtureVbo: { id: 'fxVbo' },
+      _glFixtureEdgeVbo: { id: 'fxEdgeVbo' },
+      _glBaseVbo: { id: 'baseVbo' },
+      _glBaseEdgeVbo: { id: 'baseEdgeVbo' },
+      _glBaseVertexCount: 0,
+      _glBaseEdgeCount: 0,
+      _glBaseKey: '',
+      _glFixtureVertexCount: 0,
+      _glFixtureEdgeCount: 0,
+      _glFixtureKey: '',
+      yaw: -0.66,
+      pitch: 0.58,
+      millZoom: 1,
+      millPanX: 0,
+      millPanY: 0,
+      showFixtures: true,
+      showToolpaths: false,
+      showRapids: false,
+      showProfiles: false,
+      playPos: 0,
+      gouges: [],
+      _measure: null,
+      simulation: {
+        flavor: 'lathe',
+        collisions: [],
+        setups: [],
+      },
+      _effectiveFixtureCount() { return 0; },
+      _getLatheProfileAt() { return { od: latheData.initial_od_r, id: [0, 0, 0, 0, 0, 0] }; },
+      _getLatheTailstockState() { return null; },
+      _updateHud() {},
+      _getActiveExactRenderFrame() { return { frame: exactFrame, key: 'lathe_exact_0' }; },
+      _prepareTargetCadOverlay() { return { triVbo: null, triCount: 0, edgeVbo: null, edgeCount: 0, alpha: 0.24 }; },
+      _effectiveShowDatums() { return false; },
+      _drawStepMismatchPins() {},
+      _drawLathe3DProfiles() {},
+      _drawLathe3DDiagnosticOverlays() {},
+      _uploadGlToolMesh(key, builder) {
+        toolMeshCalls.push({ key, built: builder() });
+        return { triVbo: { id: 'toolVbo' }, triCount: 12, edgeVbo: null, edgeCount: 0 };
+      },
+      _drawGlScene(...args) { drawSceneCalls.push(args); },
+      _drawAxesTriad(...args) { triadCalls.push(args); },
+    });
+
+    const mockCtx = {
+      save() {}, restore() {}, beginPath() {}, stroke() {}, fill() {},
+      moveTo() {}, lineTo() {}, arc() {}, setLineDash() {}, fillText() {},
+    };
+    return { viz, mockCtx, drawSceneCalls, triadCalls, toolMeshCalls };
+  };
+
+  const makeSetup = ({ setupIndex = 1, toolName = 'T1', toolInfo, segX = 0.25, segZ = -10, segKind = 'drill' }) => ({
+    setup_index: setupIndex,
+    lathe: latheData,
+    tools: { [toolName]: toolInfo },
+    segments: [{
+      kind: segKind,
+      tool_name: toolName,
+      from: [segX, 0, 5],
+      to: [segX, 0, segZ],
+      collision: false,
+    }],
+  });
+
+  const { viz, mockCtx, drawSceneCalls, triadCalls, toolMeshCalls } = makeLathe3DHarness();
+
+  // Render Exact 3D Lathe with showFixtures = true and centerline twist_drill at r = 0.25 (< 0.5)
+  const drillSetup0 = makeSetup({
+    setupIndex: 1,
+    toolName: 'T01',
+    toolInfo: { tool_type: 'twist_drill', dia_mm: 10, width_mm: 0, nose_rad_mm: 0 },
+    segX: 0.25,
+    segZ: -20,
+    segKind: 'drill',
+  });
+  viz.setupIdx = 0;
+  viz._renderLathe3D(mockCtx, 900, 600, drillSetup0, true);
+
+  assert.equal(drawSceneCalls.length, 1);
+  const callWithFx = drawSceneCalls[0];
+  // _drawGlScene args: (cam, triVbo, triCount, edgeVbo, edgeCount, fxTri, fxTriC, fxEdge, fxEdgeC, baseTri, baseTriC, baseEdge, baseEdgeC, ...)
+  assert.equal(callWithFx[9], viz._glBaseVbo, 'Exact 3D Lathe must pass chuck jaws via baseTriVbo when showFixtures=true');
+  assert.equal(callWithFx[10], 108, 'Exact 3D Lathe baseTriCount must match 108 chuck jaw vertices');
+  assert.equal(callWithFx[11], viz._glBaseEdgeVbo, 'Exact 3D Lathe must pass chuck jaw edges via baseEdgeVbo');
+  assert.equal(callWithFx[12], 72, 'Exact 3D Lathe baseEdgeCount must match 72 chuck jaw edge vertices');
+  assert.ok(viz._glBaseKey.startsWith('lathe3d_jaws:'), `expected lathe3d_jaws base key, got ${viz._glBaseKey}`);
+
+  // Axes triad must pass `true` for lathe Z-horizontal / X-vertical labels
+  assert.equal(triadCalls.length, 1);
+  assert.equal(triadCalls[0][7], true, '_renderLathe3D must pass true to _drawAxesTriad for lathe Z-horizontal / X-vertical labels');
+
+  // Centerline drill at r=0.25 (<0.5) must snap radial coordinate to 0.000, and lToolKey must include setupIdx & dimensions
+  const drillKey0 = toolMeshCalls[0].key;
+  assert.ok(drillKey0.startsWith('l3d:0:'), `lToolKey must include setupIdx=0, got ${drillKey0}`);
+  assert.ok(drillKey0.includes(':10:'), `lToolKey must include dia_mm=10, got ${drillKey0}`);
+  assert.ok(drillKey0.endsWith(',0.000'), `centerline twist_drill at r=0.25 must snap tip3D[2] to 0.000, got ${drillKey0}`);
+
+  // All 5 centerline drill kinds snap r < 0.5 to 0; r >= 0.5 is NOT snapped
+  for (const kind of ['center_drill', 'spot_drill', 'tap', 'reamer']) {
+    toolMeshCalls.length = 0;
+    const s = makeSetup({ toolName: 'T01', toolInfo: { tool_type: kind, dia_mm: 8 }, segX: 0.35, segZ: -5 });
+    viz._renderLathe3D(mockCtx, 900, 600, s, true);
+    assert.ok(toolMeshCalls[0].key.endsWith(',0.000'), `${kind} at r=0.35 must snap to 0.000, got ${toolMeshCalls[0].key}`);
+  }
+  toolMeshCalls.length = 0;
+  viz._renderLathe3D(
+    mockCtx, 900, 600,
+    makeSetup({ toolName: 'T01', toolInfo: { tool_type: 'twist_drill', dia_mm: 8 }, segX: 1.25, segZ: -5 }),
+    true
+  );
+  assert.ok(toolMeshCalls[0].key.endsWith(',1.250'), `twist_drill at r=1.25 must NOT snap to 0, got ${toolMeshCalls[0].key}`);
+
+  // Non-centerline OD turn tool at r=0.25 must NOT snap; setupIdx & tool dimensions (width_mm, nose_rad_mm) must alter lToolKey
+  toolMeshCalls.length = 0;
+  viz.setupIdx = 0;
+  viz._renderLathe3D(
+    mockCtx, 900, 600,
+    makeSetup({ setupIndex: 1, toolName: 'T01', toolInfo: { tool_type: 'od_turn', dia_mm: 0, width_mm: 3.0, nose_rad_mm: 0.4 }, segX: 0.25, segZ: -5, segKind: 'cut' }),
+    true
+  );
+  const turnKeyA = toolMeshCalls[0].key;
+  assert.ok(turnKeyA.endsWith(',0.250'), `od_turn at r=0.25 must NOT snap to 0, got ${turnKeyA}`);
+
+  viz.setupIdx = 1;
+  viz._renderLathe3D(
+    mockCtx, 900, 600,
+    makeSetup({ setupIndex: 2, toolName: 'T01', toolInfo: { tool_type: 'od_turn', dia_mm: 0, width_mm: 3.0, nose_rad_mm: 0.4 }, segX: 0.25, segZ: -5, segKind: 'cut' }),
+    true
+  );
+  const turnKeySetup1 = toolMeshCalls[1].key;
+  assert.notEqual(turnKeyA, turnKeySetup1, 'lToolKey must differ across setups even with identical tool_name');
+
+  viz._renderLathe3D(
+    mockCtx, 900, 600,
+    makeSetup({ setupIndex: 2, toolName: 'T01', toolInfo: { tool_type: 'od_turn', dia_mm: 0, width_mm: 4.0, nose_rad_mm: 0.8 }, segX: 0.25, segZ: -5, segKind: 'cut' }),
+    true
+  );
+  const turnKeyDimChanged = toolMeshCalls[2].key;
+  assert.notEqual(turnKeySetup1, turnKeyDimChanged, 'lToolKey must differ when width_mm / nose_rad_mm change');
+
+  // Toggling showFixtures = false hides chuck jaws in Exact 3D Lathe View
+  viz.showFixtures = false;
+  drawSceneCalls.length = 0;
+  viz._renderLathe3D(mockCtx, 900, 600, drillSetup0, true);
+  assert.equal(drawSceneCalls[0][9], null, 'showFixtures=false must pass null baseTriVbo');
+  assert.equal(drawSceneCalls[0][10], 0, 'showFixtures=false must pass 0 baseTriCount');
 });
 
 console.log(`Single Exact View tests: ${passed} passed, ${failed} failed`);

@@ -13,6 +13,7 @@ import {
   tessellateContour2D,
   buildFixtureSolidAndEdgeMesh,
   buildLathe3DCutawayMesh,
+  buildLathe3DChuckJawsMesh,
   buildLathe3DTailstockMesh,
   evalLatheThreadGrooveFactor,
 } from './clearnc-cad.js?v=0.25.3';
@@ -28,6 +29,7 @@ import {
   drawLatheTool3D,
   buildMillingToolWebGLMesh,
   buildLatheToolWebGLMesh,
+  isCenterlineLatheTool,
 } from './clearnc-tools-viz.js?v=0.25.3';
 import { MeasureController } from './clearnc-measure.js?v=0.25.3';
 
@@ -12000,7 +12002,8 @@ export class ClearNCVisualizer {
     };
 
     const exactLathe = this._getActiveExactRenderFrame(this.setupIdx, { requireLathe: true });
-    if (exactLathe && exactLathe.frame.triCount > 0) {
+    const useExactLathe = Boolean(exactLathe && exactLathe.frame.triCount > 0);
+    if (useExactLathe) {
       const f = exactLathe.frame;
       const meshKey = `exact_lathe3d:${exactLathe.key}:${this.theme}:${this.showFixtures ? 1 : 0}`;
       if (this._glMeshKey !== meshKey) {
@@ -12032,6 +12035,55 @@ export class ClearNCVisualizer {
         this._glEdgeCount = built.edgeCount;
         this._glMeshKey = meshKey;
       }
+    }
+
+    // 3D Chuck Jaws for Exact 3D Lathe View (rendered via stationary base VBOs so jaws grip the chuck end cleanly)
+    const showLatheJaws = Boolean(
+      useExactLathe && this.showFixtures && gripLen > 0 && this.gl && this._glBaseVbo && this._glBaseEdgeVbo
+    );
+    if (showLatheJaws) {
+      let jawOdSig = '';
+      const initOdArr = Array.isArray(L.initial_od_r) ? L.initial_od_r : null;
+      const zBinsArr = Array.isArray(L.z_bins) ? L.z_bins : null;
+      if (initOdArr && zBinsArr && initOdArr.length === zBinsArr.length && initOdArr.length > 0) {
+        let jawMaxR = 0;
+        const inset = jawZ1 - jawZ0 > 1.2 ? 0.35 : 0;
+        for (let i = 0; i < zBinsArr.length; i++) {
+          if (zBinsArr[i] >= jawZ0 + inset && zBinsArr[i] <= jawZ1 - inset && initOdArr[i] > jawMaxR) {
+            jawMaxR = initOdArr[i];
+          }
+        }
+        jawOdSig = `${initOdArr.length}:${jawMaxR.toFixed(2)}`;
+      }
+      const jawsKey = [
+        'lathe3d_jaws',
+        this.simSource,
+        this.setupIdx,
+        this.theme,
+        gripLen.toFixed(2),
+        jawZ1.toFixed(2),
+        (L.z_min_mm ?? 0).toFixed(2),
+        (L.stock_dia_mm || 0).toFixed(2),
+        L.stock_form || '',
+        (L.stock_across_flats_mm || 0).toFixed(2),
+        L.workpiece_source || '',
+        jawOdSig,
+      ].join(':');
+      if (this._glBaseKey !== jawsKey) {
+        const jawsBuilt = buildLathe3DChuckJawsMesh(L, this.theme);
+        const gl = this.gl;
+        gl.bindBuffer(gl.ARRAY_BUFFER, this._glBaseVbo);
+        gl.bufferData(gl.ARRAY_BUFFER, jawsBuilt.triData, gl.STATIC_DRAW);
+        this._glBaseVertexCount = jawsBuilt.triCount;
+        gl.bindBuffer(gl.ARRAY_BUFFER, this._glBaseEdgeVbo);
+        gl.bufferData(gl.ARRAY_BUFFER, jawsBuilt.edgeData, gl.STATIC_DRAW);
+        this._glBaseEdgeCount = jawsBuilt.edgeCount;
+        this._glBaseKey = jawsKey;
+      }
+    } else if (this._glBaseVertexCount !== 0 || this._glBaseEdgeCount !== 0) {
+      this._glBaseVertexCount = 0;
+      this._glBaseEdgeCount = 0;
+      this._glBaseKey = '';
     }
 
     // Animated 3D Tailstock Live Center + Bearing Collar + Cylindrical Quill + Cast Body
@@ -12067,11 +12119,20 @@ export class ClearNCVisualizer {
 
     const showLatheTs = this.showFixtures && Boolean(ts);
     const showLatheTool = Boolean(activeSeg && activeSeg.kind !== 'tailstock_engage' && activeSeg.kind !== 'tailstock_retract' && activeSeg.kind !== 'pause');
+    const activeLatheToolInfo = showLatheTool ? setup.tools?.[activeSeg.tool_name] : null;
+    const activeLatheTip3D = showLatheTool
+      ? (() => {
+        const rawR = Math.abs(toolPos[0]);
+        const tType = (activeLatheToolInfo?.tool_type || '').toLowerCase();
+        const isCenterlineDrill = isCenterlineLatheTool(tType) || tType === 'drill';
+        return [toolPos[2], 0, isCenterlineDrill && rawR < 0.5 ? 0 : rawR];
+      })()
+      : null;
     let latheGlTool = null;
     if (showLatheTool && this.gl) {
-      const tInfo = setup.tools?.[activeSeg.tool_name];
-      const tip3D = [toolPos[2], 0, Math.abs(toolPos[0])];
-      const lToolKey = `l3d:${this.theme}:${activeSeg.tool_name || ''}:${activeSeg.kind || ''}:${activeSeg.collision ? 1 : 0}:${tip3D[0].toFixed(3)},${tip3D[2].toFixed(3)}`;
+      const tInfo = activeLatheToolInfo;
+      const tip3D = activeLatheTip3D;
+      const lToolKey = `l3d:${this.setupIdx}:${this.theme}:${activeSeg.tool_name || ''}:${tInfo?.tool_type || ''}:${tInfo?.dia_mm ?? ''}:${tInfo?.width_mm ?? ''}:${tInfo?.nose_rad_mm ?? ''}:${tInfo?.corner_rad_mm ?? ''}:${tInfo?.reach_mm ?? ''}:${tInfo?.angle_deg ?? ''}:${activeSeg.kind || ''}:${activeSeg.collision ? 1 : 0}:${tip3D[0].toFixed(3)},${tip3D[2].toFixed(3)}`;
       latheGlTool = this._uploadGlToolMesh(lToolKey, () => buildLatheToolWebGLMesh(tip3D, tInfo, activeSeg, {
         isDark,
         spindleDir: [1, 0, 0],
@@ -12086,7 +12147,8 @@ export class ClearNCVisualizer {
       this._glEdgeVbo, this._glEdgeCount,
       showLatheTs ? this._glFixtureVbo : null, showLatheTs ? this._glFixtureVertexCount : 0,
       showLatheTs ? this._glFixtureEdgeVbo : null, showLatheTs ? this._glFixtureEdgeCount : 0,
-      null, 0, null, 0,
+      showLatheJaws ? this._glBaseVbo : null, showLatheJaws ? this._glBaseVertexCount : 0,
+      showLatheJaws ? this._glBaseEdgeVbo : null, showLatheJaws ? this._glBaseEdgeCount : 0,
       ov.triVbo, ov.triCount, ov.edgeVbo, ov.edgeCount, ov.alpha,
       latheGlTool
     );
@@ -12186,9 +12248,7 @@ export class ClearNCVisualizer {
 
     // Animated 3D Lathe Tool (2D fallback only when WebGL is unavailable; WebGL renders depth-buffered 3D tool above!)
     if (showLatheTool && !latheGlTool?.triVbo) {
-      const tInfo = setup.tools?.[activeSeg.tool_name];
-      const tip3D = [toolPos[2], 0, Math.abs(toolPos[0])];
-      drawLatheTool3D(ctx, project, scale, tip3D, tInfo, activeSeg, {
+      drawLatheTool3D(ctx, project, scale, activeLatheTip3D, activeLatheToolInfo, activeSeg, {
         isDark,
         spindleDir: [1, 0, 0],
         radialDir: [0, 0, 1],
@@ -12239,12 +12299,12 @@ export class ClearNCVisualizer {
     // Level 1 & Level 2 3D Lathe Diagnostic Overlays (projected insert wedge, rings, pins)
     this._drawLathe3DDiagnosticOverlays(ctx, W, H, project, setup, isDark);
 
-    // Mini XYZ triad (showing spindle Z axis along horizontal X)
+    // Mini XYZ triad (showing spindle Z axis along horizontal X, radial X along vertical Z)
     const triadX = this._mobileMode ? 32 : 42;
     const triadY = this._mobileMode
       ? (this._mobilePinLegend ? H - 102 : H - 40)
       : ((this.showProfiles && setup?.profiles?.length > 0) ? H - 104 : H - 62);
-    this._drawAxesTriad(ctx, triadX, triadY, cosY, sinY, cosP, sinP, false, this._mobileMode ? this._activeWorkOffsetLabel(setup) : '');
+    this._drawAxesTriad(ctx, triadX, triadY, cosY, sinY, cosP, sinP, true, this._mobileMode ? this._activeWorkOffsetLabel(setup) : '');
 
     // Interactive Measure Tool overlay
     const exactLatheMeasure = exactLathe?.frame || null;
