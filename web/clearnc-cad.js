@@ -2728,7 +2728,6 @@ export function buildLathe3DCutawayMesh(L, od, id, theme = 'dark', stepDiff = nu
   const COL_THREAD_ID = [0.46, 0.57, 0.70];
   const COL_END = [0.70, 0.76, 0.82];
   const COL_CUTAWAY = [0.88, 0.78, 0.66]; // warm machined cross-section steel so internal bore pops!
-  const COL_JAW = [0.78, 0.43, 0.16];
   const COL_UNCUT = [0.98, 0.34, 0.22];
   const COL_UNCUT_CUT = [0.98, 0.30, 0.18];
   const COL_OVERCUT = [0.96, 0.14, 0.22];
@@ -3198,71 +3197,99 @@ export function buildLathe3DCutawayMesh(L, od, id, theme = 'dark', stepDiff = nu
   }
 
   // 3. Three solid shaded 3D chuck jaws gripping the bar/carried blank OD (seated cleanly on hex flats at AF/2 for hex_bar!)
-  const gripLen = Math.max(0, L.grip_len_mm || 0);
-  if (showFixtures && gripLen > 0) {
-    const jawZ1 = L.jaw_face_z_mm != null ? L.jaw_face_z_mm : (L.z_min_mm + gripLen);
-    const jawZ0 = jawZ1 - gripLen;
-    let jawBlankR = 0;
-    const initOdArr = Array.isArray(L.initial_od_r) ? L.initial_od_r : null;
-    if (initOdArr && initOdArr.length === nBins) {
-      const inset = jawZ1 - jawZ0 > 1.2 ? 0.35 : 0;
-      for (let i = 0; i < nBins; i++) {
-        if (zBins[i] >= jawZ0 + inset && zBins[i] <= jawZ1 - inset && initOdArr[i] > jawBlankR) {
-          jawBlankR = initOdArr[i];
-        }
-      }
-    }
-    const baseSeatR = jawBlankR > 0.05 ? jawBlankR : (L.stock_dia_mm || 40) * 0.5;
-    const jawSeatR = (isHex ? Math.min(baseSeatR, hexFlatR) : baseSeatR) + 0.08;
-    const jawOuterR = jawSeatR + Math.max(15, jawSeatR * 0.65);
-    const halfThick = isHex
-      ? Math.min(Math.max(5, jawSeatR * 0.34), jawSeatR * 0.52)
-      : Math.max(6, jawSeatR * 0.34);
-
-    // For hex_bar, align all 3 jaws flush with hex flats (30°, 210°, 330°) while keeping the 90°..180° cutaway open!
-    const jawAngles = isHex ? [30, 210, 330] : [15, 225, 315];
-    for (const deg of jawAngles) {
-      const a = (deg * Math.PI) / 180;
-      const ca = Math.cos(a), sa = Math.sin(a);
-      const ty = -sa, tz = ca; // tangent perpendicular to radial direction
-
-      // 8 corners of oriented 3D jaw block along radial (ca, sa) and tangential (ty, tz)
-      const pt = (x, r, t) => [x, ca * r + ty * t, sa * r + tz * t];
-      const v0 = pt(jawZ0, jawSeatR, -halfThick);
-      const v1 = pt(jawZ1, jawSeatR, -halfThick);
-      const v2 = pt(jawZ1, jawOuterR, -halfThick);
-      const v3 = pt(jawZ0, jawOuterR, -halfThick);
-      const v4 = pt(jawZ0, jawSeatR, halfThick);
-      const v5 = pt(jawZ1, jawSeatR, halfThick);
-      const v6 = pt(jawZ1, jawOuterR, halfThick);
-      const v7 = pt(jawZ0, jawOuterR, halfThick);
-
-      const addOrientedFace = (a, b, c, d, nx, ny, nz) => {
-        mb.addFlatQuad(a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2], d[0], d[1], d[2], nx, ny, nz, COL_JAW);
-      };
-      // +tangent (v4,v5,v6,v7)
-      addOrientedFace(v4, v5, v6, v7, 0, ty, tz);
-      // -tangent (v0,v3,v2,v1)
-      addOrientedFace(v0, v3, v2, v1, 0, -ty, -tz);
-      // +radial outer (v3,v7,v6,v2)
-      addOrientedFace(v3, v7, v6, v2, 0, ca, sa);
-      // -radial inner contact (v0,v1,v5,v4)
-      addOrientedFace(v0, v1, v5, v4, 0, -ca, -sa);
-      // +X front jaw face (v1,v2,v6,v5)
-      addOrientedFace(v1, v2, v6, v5, 1, 0, 0);
-      // -X back jaw face (v0,v4,v7,v3)
-      addOrientedFace(v0, v4, v7, v3, -1, 0, 0);
-
-      // Crisp dark jaw edges
-      const pairs = [
-        [v0, v1], [v1, v2], [v2, v3], [v3, v0],
-        [v4, v5], [v5, v6], [v6, v7], [v7, v4],
-        [v0, v4], [v1, v5], [v2, v6], [v3, v7],
-      ];
-      for (const [p, q] of pairs) mb.addEdge(p[0], p[1], p[2], q[0], q[1], q[2]);
-    }
+  if (showFixtures) {
+    appendLathe3DChuckJaws(mb, L);
   }
 
+  return mb.finish();
+}
+
+/**
+ * Append three solid shaded 3D chuck jaws gripping the bar/carried blank OD
+ * (seated cleanly on hex flats at AF/2 for hex_bar, matching 2D Section jaw_face_z / grip_len).
+ */
+function appendLathe3DChuckJaws(mb, L) {
+  if (!L) return;
+  const gripLen = Math.max(0, L.grip_len_mm || 0);
+  if (gripLen <= 0) return;
+
+  const COL_JAW = [0.78, 0.43, 0.16];
+  const zBins = Array.isArray(L.z_bins) ? L.z_bins : [];
+  const nBins = zBins.length;
+  const isHex = L.stock_form === 'hex_bar' && Number.isFinite(L.stock_across_flats_mm) && L.stock_across_flats_mm > 0;
+  const hexFlatR = isHex ? L.stock_across_flats_mm * 0.5 : Infinity;
+
+  const jawZ1 = L.jaw_face_z_mm != null ? L.jaw_face_z_mm : ((L.z_min_mm ?? 0) + gripLen);
+  const jawZ0 = jawZ1 - gripLen;
+  let jawBlankR = 0;
+  const initOdArr = Array.isArray(L.initial_od_r) ? L.initial_od_r : null;
+  if (initOdArr && initOdArr.length === nBins && nBins > 0) {
+    const inset = jawZ1 - jawZ0 > 1.2 ? 0.35 : 0;
+    for (let i = 0; i < nBins; i++) {
+      if (zBins[i] >= jawZ0 + inset && zBins[i] <= jawZ1 - inset && initOdArr[i] > jawBlankR) {
+        jawBlankR = initOdArr[i];
+      }
+    }
+  }
+  const baseSeatR = jawBlankR > 0.05 ? jawBlankR : (L.stock_dia_mm || 40) * 0.5;
+  const jawSeatR = (isHex ? Math.min(baseSeatR, hexFlatR) : baseSeatR) + 0.08;
+  const jawOuterR = jawSeatR + Math.max(15, jawSeatR * 0.65);
+  const halfThick = isHex
+    ? Math.min(Math.max(5, jawSeatR * 0.34), jawSeatR * 0.52)
+    : Math.max(6, jawSeatR * 0.34);
+
+  // For hex_bar, align all 3 jaws flush with hex flats (30°, 210°, 330°) while keeping the 90°..180° cutaway open!
+  const jawAngles = isHex ? [30, 210, 330] : [15, 225, 315];
+  for (const deg of jawAngles) {
+    const a = (deg * Math.PI) / 180;
+    const ca = Math.cos(a), sa = Math.sin(a);
+    const ty = -sa, tz = ca; // tangent perpendicular to radial direction
+
+    // 8 corners of oriented 3D jaw block along radial (ca, sa) and tangential (ty, tz)
+    const pt = (x, r, t) => [x, ca * r + ty * t, sa * r + tz * t];
+    const v0 = pt(jawZ0, jawSeatR, -halfThick);
+    const v1 = pt(jawZ1, jawSeatR, -halfThick);
+    const v2 = pt(jawZ1, jawOuterR, -halfThick);
+    const v3 = pt(jawZ0, jawOuterR, -halfThick);
+    const v4 = pt(jawZ0, jawSeatR, halfThick);
+    const v5 = pt(jawZ1, jawSeatR, halfThick);
+    const v6 = pt(jawZ1, jawOuterR, halfThick);
+    const v7 = pt(jawZ0, jawOuterR, halfThick);
+
+    const addOrientedFace = (a, b, c, d, nx, ny, nz) => {
+      mb.addFlatQuad(a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2], d[0], d[1], d[2], nx, ny, nz, COL_JAW);
+    };
+    // +tangent (v4,v5,v6,v7)
+    addOrientedFace(v4, v5, v6, v7, 0, ty, tz);
+    // -tangent (v0,v3,v2,v1)
+    addOrientedFace(v0, v3, v2, v1, 0, -ty, -tz);
+    // +radial outer (v3,v7,v6,v2)
+    addOrientedFace(v3, v7, v6, v2, 0, ca, sa);
+    // -radial inner contact (v0,v1,v5,v4)
+    addOrientedFace(v0, v1, v5, v4, 0, -ca, -sa);
+    // +X front jaw face (v1,v2,v6,v5)
+    addOrientedFace(v1, v2, v6, v5, 1, 0, 0);
+    // -X back jaw face (v0,v4,v7,v3)
+    addOrientedFace(v0, v4, v7, v3, -1, 0, 0);
+
+    // Crisp dark jaw edges
+    const pairs = [
+      [v0, v1], [v1, v2], [v2, v3], [v3, v0],
+      [v4, v5], [v5, v6], [v6, v7], [v7, v4],
+      [v0, v4], [v1, v5], [v2, v6], [v3, v7],
+    ];
+    for (const [p, q] of pairs) mb.addEdge(p[0], p[1], p[2], q[0], q[1], q[2]);
+  }
+}
+
+/**
+ * Build standalone 3D solid + crisp edge mesh for the 3 lathe chuck jaws
+ * gripping along horizontal spindle +X at [jaw_face_z - grip_len, jaw_face_z].
+ */
+export function buildLathe3DChuckJawsMesh(L, theme = 'dark') {
+  const ec = getEdgeColor(theme);
+  const mb = new MeshBuilder(ec);
+  appendLathe3DChuckJaws(mb, L);
   return mb.finish();
 }
 
