@@ -10,7 +10,8 @@ use clearnc::exact_geom2d::{
 };
 use clearnc::exact_zstack::{
     measure_drill_cone_angle_deg, ExactLatheProfile, ExactZStack, FlatCutMove, FlatMoveKind,
-    Flip180Mode, FreeformPatch, TAG_CHAMFER, TAG_FLOOR, TAG_FREEFORM, TAG_RAW, TAG_WALL,
+    Flip180Mode, FreeformPatch, TAG_CHAMFER, TAG_CUTAWAY, TAG_FLOOR, TAG_FREEFORM, TAG_RAW,
+    TAG_WALL,
 };
 
 // ---------------------------------------------------------------------------
@@ -611,6 +612,101 @@ fn test_exact_lathe_profile_revolved_270_and_360() {
         "270° lathe cutaway volume err {:.4}% (mesh={:.2}, exact={:.2})",
         rel_err270 * 100.0,
         rep270.signed_volume_mm3,
+        exact270
+    );
+}
+
+#[test]
+fn test_exact_lathe_profile_revolved_x_horizontal_270_cutaway() {
+    // 1. Simple solid bar: z ∈ [-80, +1.5], R = 22.5 mm -> exact 270° volume = 0.75 * π * R^2 * L
+    let z_min = -80.0;
+    let z_max = 1.5;
+    let rad = 22.5;
+    let bar = ExactLatheProfile::from_bar(z_min, z_max, rad);
+    let mesh = bar.to_revolved_mesh_x(180.0, 270.0, 48);
+    let rep = mesh.verify_watertight();
+    assert!(
+        rep.is_watertight_manifold(),
+        "Horizontal +X 270° bar cutaway must be strictly watertight: {rep:?}"
+    );
+    assert_eq!(rep.degenerate_triangles, 0);
+    assert_eq!(rep.open_boundary_edges, 0);
+    assert_eq!(rep.non_manifold_edges, 0);
+
+    // Check bounding box: X ∈ [z_min, z_max], Y/Z ∈ [-R, R], and ZERO vertices inside open quadrant (Y < 0, Z > 0)
+    let mut min_p = [f32::INFINITY; 3];
+    let mut max_p = [f32::NEG_INFINITY; 3];
+    for p in &mesh.positions {
+        for k in 0..3 {
+            min_p[k] = min_p[k].min(p[k]);
+            max_p[k] = max_p[k].max(p[k]);
+        }
+        assert!(
+            !(p[1] < -1e-3 && p[2] > 1e-3),
+            "Vertex {:?} invaded open camera-facing cutaway quadrant (Y < 0, Z > 0)!",
+            p
+        );
+    }
+    assert!((min_p[0] as f64 - z_min).abs() < 1e-3, "min X={}", min_p[0]);
+    assert!((max_p[0] as f64 - z_max).abs() < 1e-3, "max X={}", max_p[0]);
+    assert!((min_p[1] as f64 + rad).abs() < 1e-2, "min Y={}", min_p[1]);
+    assert!((max_p[1] as f64 - rad).abs() < 1e-2, "max Y={}", max_p[1]);
+    assert!((min_p[2] as f64 + rad).abs() < 1e-2, "min Z={}", min_p[2]);
+    assert!((max_p[2] as f64 - rad).abs() < 1e-2, "max Z={}", max_p[2]);
+
+    // Check cutaway cap normals & TAG_CUTAWAY:
+    // - Start cap (α = 180°, Y <= 0, Z = 0): outward normal (0, 0, +1)
+    // - End cap   (α = 450° ≡ 90°, Y = 0, Z >= 0): outward normal (0, -1, 0)
+    let mut start_cap_tris = 0usize;
+    let mut end_cap_tris = 0usize;
+    for (ti, &tag) in mesh.tags.iter().enumerate() {
+        if tag != TAG_CUTAWAY {
+            continue;
+        }
+        let n = mesh.normals[ti * 3];
+        if n[2] > 0.99 {
+            assert!(n[0].abs() < 1e-4 && n[1].abs() < 1e-4, "start cap normal {:?}", n);
+            start_cap_tris += 1;
+        } else if n[1] < -0.99 {
+            assert!(n[0].abs() < 1e-4 && n[2].abs() < 1e-4, "end cap normal {:?}", n);
+            end_cap_tris += 1;
+        } else {
+            panic!("Unexpected TAG_CUTAWAY normal {:?}", n);
+        }
+    }
+    assert!(start_cap_tris > 0 && end_cap_tris > 0);
+    assert_eq!(start_cap_tris, end_cap_tris);
+
+    // Check exact 270° revolved volume: 0.75 * π * R^2 * L
+    let analytic_vol = 0.75 * PI * rad * rad * (z_max - z_min);
+    let rel_err = (rep.signed_volume_mm3 - analytic_vol).abs() / analytic_vol;
+    assert!(
+        rel_err < 0.005,
+        "270° bar volume err {:.4}% (mesh={:.2}, analytic={:.2})",
+        rel_err * 100.0,
+        rep.signed_volume_mm3,
+        analytic_vol
+    );
+
+    // 2. Stepped + grooved + drilled profile in +X cutaway orientation
+    let mut stepped = ExactLatheProfile::from_bar(-60.0, 0.0, 20.0);
+    stepped.subtract_od_pass(0.5, 12.0, -30.0, 12.0, 0.8);
+    stepped.subtract_polygon_rz(&[(-45.0, 15.0), (-40.0, 15.0), (-40.0, 22.0), (-45.0, 22.0)]);
+    stepped.subtract_drill(1.0, -22.0, 10.0, 118.0);
+
+    let smesh = stepped.to_revolved_mesh_x(180.0, 270.0, 48);
+    let srep = smesh.verify_watertight();
+    assert!(
+        srep.is_watertight_manifold(),
+        "Horizontal +X stepped/drilled cutaway not watertight: {srep:?}"
+    );
+    let exact270 = stepped.volume_mm3(270.0);
+    let srel = (srep.signed_volume_mm3 - exact270).abs() / exact270;
+    assert!(
+        srel < 0.005,
+        "Stepped 270° volume err {:.4}% (mesh={:.2}, exact={:.2})",
+        srel * 100.0,
+        srep.signed_volume_mm3,
         exact270
     );
 }

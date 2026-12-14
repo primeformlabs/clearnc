@@ -35,7 +35,7 @@ use crate::exact_geom2d::{
 };
 use crate::exact_zstack::{
     ExactLatheProfile, ExactMesh, ExactZStack, FlatCutMove, FlatMoveKind, Flip180Mode,
-    TAG_CHAMFER, TAG_FLOOR, TAG_FREEFORM, TAG_HOLE, TAG_RAW, TAG_WALL,
+    TAG_CHAMFER, TAG_CUTAWAY, TAG_FLOOR, TAG_FREEFORM, TAG_HOLE, TAG_RAW, TAG_WALL,
 };
 use crate::expander::{EvalVal, ExpandedProgram, ExpandedSetup};
 use crate::geom2d::{parse_eval_vertices, polygon_bounds, tessellate_loop, DEFAULT_ARC_SEGS};
@@ -83,6 +83,7 @@ pub fn tag_color_rgb(tag: u8) -> [f32; 3] {
         TAG_HOLE => [0.60, 0.70, 0.80],
         TAG_CHAMFER => [0.90, 0.93, 0.96],
         TAG_FREEFORM => [0.76, 0.83, 0.89],
+        TAG_CUTAWAY => [0.88, 0.78, 0.66],
         _ => [0.71, 0.79, 0.86],
     }
 }
@@ -1286,6 +1287,7 @@ struct ExactToolSpec {
     tip_radius_mm: f64,
     angle_deg: f64,
     cut_width_mm: Option<f64>,
+    blade_z_shift_mm: f64,
     is_chamfer_like: bool,
     is_drill_like: bool,
     is_t_slot: bool,
@@ -1301,6 +1303,7 @@ impl Default for ExactToolSpec {
             tip_radius_mm: 0.0,
             angle_deg: 118.0,
             cut_width_mm: None,
+            blade_z_shift_mm: 0.0,
             is_chamfer_like: false,
             is_drill_like: false,
             is_t_slot: false,
@@ -1339,6 +1342,15 @@ impl ExactToolSpec {
             .max(5.0);
         let cut_width_mm = q_val(tf.get("cut_width"), &[Dimension::Length])
             .or_else(|| q_val(tf.get("width"), &[Dimension::Length]));
+        let blade_z_shift_mm = if matches!(
+            tool_type.as_str(),
+            "od_groove" | "id_groove" | "part_off"
+        ) {
+            crate::validator::resolve_ref_edge(tf)
+                .blade_z_shift_mm(cut_width_mm.unwrap_or(3.0))
+        } else {
+            0.0
+        };
         let default_angle = match tool_type.as_str() {
             "spot_drill" | "countersink" | "chamfer_mill" => 90.0,
             "engraver" | "center_drill" => 60.0,
@@ -1377,6 +1389,7 @@ impl ExactToolSpec {
             tip_radius_mm,
             angle_deg,
             cut_width_mm,
+            blade_z_shift_mm,
             is_chamfer_like,
             is_drill_like,
             is_t_slot,
@@ -1422,6 +1435,7 @@ impl ExactToolSpec {
             tip_radius_mm,
             angle_deg,
             cut_width_mm: info.cut_width_mm.or(info.width_mm),
+            blade_z_shift_mm: 0.0,
             is_chamfer_like,
             is_drill_like,
             is_t_slot,
@@ -1444,6 +1458,8 @@ struct ExactSegment {
     is_turn_move: bool,
     /// Optional explicit chamfer metadata `(z_face_mm, bevel_size_mm)` from `edge_break` op.
     chamfer_hint: Option<(f64, f64)>,
+    /// Optional per-move groove/part-off blade Z shift (`mv.meta["blade_z_shift_mm"]`).
+    blade_z_shift_mm: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2164,15 +2180,25 @@ struct LatheSetupState {
     final_seg: usize,
 }
 
+/// Built `LatheSetupState` plus carryover metadata matching `FinishedLatheSetupState`.
+struct LatheSetupBuildResult {
+    state: LatheSetupState,
+    pre_partoff_prof: ExactLatheProfile,
+    post_prof: ExactLatheProfile,
+    part_off_z: Option<f64>,
+    part_off_kerf: f64,
+}
+
 impl LatheSetupState {
-    fn build(
+    fn build_with_summary(
         initial: ExactLatheProfile,
         segments: &[ExactSegment],
         tools: &[ExactToolSpec],
-    ) -> Self {
+    ) -> LatheSetupBuildResult {
         let mut prof = initial.clone();
         let mut checkpoints = Vec::new();
         checkpoints.push((0, prof.clone()));
+        let mut pre_partoff: Option<(ExactLatheProfile, f64, f64)> = None;
 
         let mut cur_step = segments.first().map(|s| s.step_index).unwrap_or(0);
         for (idx, seg) in segments.iter().enumerate() {
@@ -2185,19 +2211,40 @@ impl LatheSetupState {
                 cur_step = seg.step_index;
             }
             if seg.kind.is_cutting() {
-                apply_segment_to_lathe(&mut prof, seg, &tools[seg.tool_idx], 1.0);
+                let tool = &tools[seg.tool_idx];
+                if pre_partoff.is_none()
+                    && (seg.op_kind == "part_off" || tool.tool_type == "part_off")
+                {
+                    let blade_w = tool.cut_width_mm.unwrap_or(3.0).max(0.5);
+                    let blade_z_shift = seg.blade_z_shift_mm.unwrap_or(tool.blade_z_shift_mm);
+                    let phys_blade_front_z = seg.to[2] - blade_z_shift;
+                    pre_partoff = Some((prof.clone(), phys_blade_front_z, blade_w));
+                }
+                apply_segment_to_lathe(&mut prof, seg, tool, 1.0);
             }
         }
+        let post_prof = prof.clone();
         let final_seg = segments.len();
         if checkpoints.last().map(|(s, _)| *s) != Some(final_seg) {
             checkpoints.push((final_seg, prof));
         }
 
-        Self {
-            checkpoints,
-            cursor_seg: 0,
-            cursor_profile: initial,
-            final_seg,
+        let (pre_partoff_prof, part_off_z, part_off_kerf) = match pre_partoff {
+            Some((po_prof, po_z, po_kerf)) => (po_prof, Some(po_z), po_kerf),
+            None => (post_prof.clone(), None, 0.0),
+        };
+
+        LatheSetupBuildResult {
+            state: Self {
+                checkpoints,
+                cursor_seg: 0,
+                cursor_profile: initial,
+                final_seg,
+            },
+            pre_partoff_prof,
+            post_prof,
+            part_off_z,
+            part_off_kerf,
         }
     }
 
@@ -2249,7 +2296,7 @@ impl LatheSetupState {
         } else {
             self.cursor_profile.clone()
         };
-        let mesh = prof.to_revolved_mesh(270.0, 48);
+        let mesh = prof.to_revolved_mesh_x(180.0, 270.0, 48);
         let vol = prof.volume_mm3(360.0);
         (mesh, vol, true)
     }
@@ -2595,7 +2642,10 @@ impl ExactSimSession {
         let mut within_count = 0usize;
         let mut stat_count = 0usize;
 
-        let has_machined = mesh.tags.iter().any(|&t| t != TAG_RAW);
+        let has_machined = mesh
+            .tags
+            .iter()
+            .any(|&t| t != TAG_RAW && t != TAG_CUTAWAY);
 
         if bvh.is_empty() {
             for ti in 0..mesh.tags.len() {
@@ -2606,6 +2656,13 @@ impl ExactSimSession {
             }
         } else {
             for (ti, &tag) in mesh.tags.iter().enumerate() {
+                if tag == TAG_CUTAWAY {
+                    let c = tag_color_rgb(TAG_CUTAWAY);
+                    colors.push(c);
+                    colors.push(c);
+                    colors.push(c);
+                    continue;
+                }
                 let count_for_stats = !has_machined || tag != TAG_RAW;
                 for k in 0..3 {
                     let vi = ti * 3 + k;
@@ -4296,11 +4353,19 @@ fn apply_segment_to_lathe(
     if !seg.kind.is_cutting() || frac <= 1e-5 {
         return;
     }
-    let r0 = seg.from[0].abs();
+    // Preserve over-center facing/part-off cuts (`seg.to[0] <= 0.0` clamps cleanly to R = 0
+    // instead of `.abs()` leaving a center pip), while still handling rear-turret negative-X moves.
+    let (r0, r1) = if seg.from[0] < -1.0 && seg.to[0] < -1.0 {
+        let a = seg.from[0].abs();
+        (a, lerp(a, seg.to[0].abs(), frac))
+    } else {
+        (
+            seg.from[0].max(0.0),
+            lerp(seg.from[0], seg.to[0], frac).max(0.0),
+        )
+    };
     let z0 = seg.from[2];
-    let r1 = lerp(r0, seg.to[0].abs(), frac);
     let z1 = lerp(z0, seg.to[2], frac);
-    let nose_r = tool.tip_radius_mm.max(0.05);
 
     // 1. Centerline drilling
     if seg.kind == SegKind::Drill || tool.is_drill_like {
@@ -4308,7 +4373,8 @@ fn apply_segment_to_lathe(
         return;
     }
 
-    // 2. Grooving & part-off (rectangular insert width `w`)
+    // 2. Grooving & part-off (rectangular blade span `[phys_blade_back_z, phys_blade_front_z]`
+    //    aligned 1:1 with `simulate_lathe_setup` in `src/simulate.rs:2522-2532, 2737-2796`)
     let is_groove = matches!(
         seg.op_kind.as_str(),
         "groove" | "part_off" | "od_groove" | "id_groove"
@@ -4318,18 +4384,75 @@ fn apply_segment_to_lathe(
     );
     if is_groove {
         let w = tool.cut_width_mm.unwrap_or(3.0).max(0.5);
-        let z_lo = z0.min(z1) - w * 0.5;
-        let z_hi = z0.max(z1) + w * 0.5;
-        let (r_lo, r_hi) = if tool.tool_type == "id_groove" {
-            (0.0, r0.max(r1))
+        let blade_z_shift = seg.blade_z_shift_mm.unwrap_or(tool.blade_z_shift_mm);
+        let phys_z0 = z0 - blade_z_shift;
+        let phys_z1 = z1 - blade_z_shift;
+        let is_id_groove = tool.tool_type == "id_groove" || seg.op_kind == "id_groove";
+        if (phys_z1 - phys_z0).abs() <= 1e-4 {
+            let phys_blade_front_z = phys_z1;
+            let phys_blade_back_z = phys_blade_front_z - w;
+            let (r_lo, r_hi) = if is_id_groove {
+                (0.0, r0.max(r1))
+            } else {
+                (r0.min(r1), prof.max_radius_mm + 5.0)
+            };
+            prof.subtract_polygon_rz(&[
+                (phys_blade_back_z, r_lo),
+                (phys_blade_front_z, r_lo),
+                (phys_blade_front_z, r_hi),
+                (phys_blade_back_z, r_hi),
+            ]);
+        } else if is_id_groove {
+            let ((za, ra), (zb, rb)) = if r0 >= r1 {
+                ((phys_z0, r0), (phys_z1, r1))
+            } else {
+                ((phys_z1, r1), (phys_z0, r0))
+            };
+            if za <= zb {
+                prof.subtract_polygon_rz(&[
+                    (za - w, 0.0),
+                    (zb, 0.0),
+                    (zb, rb),
+                    (za, ra),
+                    (za - w, ra),
+                ]);
+            } else {
+                prof.subtract_polygon_rz(&[
+                    (zb - w, 0.0),
+                    (za, 0.0),
+                    (za, ra),
+                    (za - w, ra),
+                    (zb - w, rb),
+                ]);
+            }
         } else {
-            (r0.min(r1), prof.max_radius_mm + 5.0)
-        };
-        prof.subtract_polygon_rz(&[(z_lo, r_lo), (z_hi, r_lo), (z_hi, r_hi), (z_lo, r_hi)]);
+            let top_r = prof.max_radius_mm + 5.0;
+            let ((za, ra), (zb, rb)) = if r0 <= r1 {
+                ((phys_z0, r0), (phys_z1, r1))
+            } else {
+                ((phys_z1, r1), (phys_z0, r0))
+            };
+            if za <= zb {
+                prof.subtract_polygon_rz(&[
+                    (za - w, ra),
+                    (za, ra),
+                    (zb, rb),
+                    (zb, top_r),
+                    (za - w, top_r),
+                ]);
+            } else {
+                prof.subtract_polygon_rz(&[
+                    (zb - w, rb),
+                    (za - w, ra),
+                    (za, ra),
+                    (za, top_r),
+                    (zb - w, top_r),
+                ]);
+            }
+        }
         return;
     }
 
-    // 3. ID boring / internal threading
     let is_id = matches!(
         tool.tool_type.as_str(),
         "id_bore" | "boring_bar" | "id_thread"
@@ -4337,41 +4460,80 @@ fn apply_segment_to_lathe(
         seg.op_kind.as_str(),
         "bore_rough" | "bore_finish" | "id_bore" | "id_thread"
     );
-    if is_id {
-        let z_lo = z0.min(z1);
-        let z_hi = z0.max(z1);
-        if (z_hi - z_lo) > 1e-4 {
-            prof.subtract_polygon_rz(&[(z0, 0.0), (z1, 0.0), (z1, r1), (z0, r0)]);
-        }
-        prof.subtract_insert_move(z0, r0, z1, r1, nose_r);
-        return;
-    }
 
-    // 4. Arc turning moves
+    // 3. Arc turning moves (exact circular polyline closed to top_r for OD or R=0 for ID;
+    //    programmed path is the insert tangent profile — never inflate radially/axially by nose_r)
     if matches!(seg.kind, SegKind::ArcCw | SegKind::ArcCcw) {
         if let Some(c) = seg.arc_center {
             let cr = c[0];
             let cz = c[2];
-            let cw = seg.kind == SegKind::ArcCw;
-            prof.subtract_insert_arc(z0, r0, z1, r1, cz, cr, cw, nose_r);
-            // Also clear radially outside the arc chord for OD profiles
-            prof.subtract_od_pass(z0, r0, z1, r1, nose_r);
-            return;
+            let r_arc = (z0 - cz).hypot(r0 - cr);
+            if r_arc > 1e-4 {
+                let a0 = (r0 - cr).atan2(z0 - cz);
+                let sweep = seg.arc_sweep_rad.unwrap_or_else(|| {
+                    let a1 = (seg.to[0].max(0.0) - cr).atan2(seg.to[2] - cz);
+                    let mut d = a1 - a0;
+                    if seg.kind == SegKind::ArcCw {
+                        while d >= -1e-6 {
+                            d -= TAU;
+                        }
+                    } else {
+                        while d <= 1e-6 {
+                            d += TAU;
+                        }
+                    }
+                    d
+                }) * frac;
+                let n_steps = ((sweep.abs() / 0.1).ceil() as usize).clamp(4, 32);
+                let mut poly: Vec<(f64, f64)> = Vec::with_capacity(n_steps + 3);
+                for k in 0..=n_steps {
+                    let a = a0 + sweep * (k as f64) / (n_steps as f64);
+                    poly.push((cz + r_arc * a.cos(), (cr + r_arc * a.sin()).max(0.0)));
+                }
+                let last_z = poly.last().map(|p| p.0).unwrap_or(z1);
+                let first_z = poly.first().map(|p| p.0).unwrap_or(z0);
+                if (last_z - first_z).abs() > 1e-4 {
+                    if is_id {
+                        poly.push((last_z, 0.0));
+                        poly.push((first_z, 0.0));
+                    } else {
+                        let top_r = prof.max_radius_mm + 5.0;
+                        poly.push((last_z, top_r));
+                        poly.push((first_z, top_r));
+                    }
+                    prof.subtract_polygon_rz(&poly);
+                }
+                return;
+            }
         }
+    }
+
+    // 4. ID boring / internal threading (exact programmed profile trapezoid, matching 2D simulation)
+    if is_id {
+        if (z1 - z0).abs() > 1e-4 {
+            prof.subtract_polygon_rz(&[(z0, 0.0), (z1, 0.0), (z1, r1), (z0, r0)]);
+        }
+        return;
     }
 
     // 5. Facing cut (radial move at nearly constant Z)
     if (z1 - z0).abs() < 0.05 && (r1 - r0).abs() > 0.05 {
         let z_cut = z0.min(z1);
-        let z_top = prof.z_max_mm + 5.0;
-        let r_lo = r0.min(r1);
-        let r_hi = (r0.max(r1)).max(prof.max_radius_mm + 5.0);
-        prof.subtract_polygon_rz(&[(z_cut, r_lo), (z_top, r_lo), (z_top, r_hi), (z_cut, r_hi)]);
+        let is_face_cut = seg.op_kind == "face"
+            || (seg.op_kind.is_empty() && r1 < r0 && z_cut >= -2.0);
+        if is_face_cut {
+            let z_top = prof.z_max_mm + 5.0;
+            let r_lo = r0.min(r1);
+            let r_hi = (r0.max(r1)).max(prof.max_radius_mm + 5.0);
+            prof.subtract_polygon_rz(&[(z_cut, r_lo), (z_top, r_lo), (z_top, r_hi), (z_cut, r_hi)]);
+        }
         return;
     }
 
-    // 6. Standard OD rough/finish/thread pass
-    prof.subtract_od_pass(z0, r0, z1, r1, nose_r);
+    // 6. Standard OD rough/finish/thread pass (exact programmed tangent profile — zero nose_r gouge)
+    if (z1 - z0).abs() > 1e-4 {
+        prof.subtract_od_pass(z0, r0, z1, r1, 0.0);
+    }
 }
 
 // ============================================================================
@@ -4825,12 +4987,33 @@ fn build_initial_mill3_zstack(
 // Lathe Builders
 // ----------------------------------------------------------------------------
 
+/// Carried-over exact lathe state across setups (1:1 mirror of `FinishedLatheSetupState`).
+struct PrevLatheExactState<'a> {
+    exp_setup: &'a ExpandedSetup,
+    pre_partoff_prof: ExactLatheProfile,
+    post_prof: ExactLatheProfile,
+    z_min: f64,
+    z_max: f64,
+    part_off_z: Option<f64>,
+    part_off_kerf: f64,
+    jaw_face_z: f64,
+    carried_part_len: Option<f64>,
+}
+
+struct InitialLatheProfileMeta {
+    profile: ExactLatheProfile,
+    z_min: f64,
+    z_max: f64,
+    resolved_jaw_face_z: f64,
+    carried_len_opt: Option<f64>,
+}
+
 fn build_lathe_session_from_plan(
     prog: &ExpandedProgram,
     plan: &MotionPlan,
 ) -> Result<ExactSimSession, String> {
     let mut sessions = Vec::with_capacity(plan.setups.len());
-    let mut prev_final_prof: Option<ExactLatheProfile> = None;
+    let mut prev_state: Option<PrevLatheExactState<'_>> = None;
 
     for (si, sm) in plan.setups.iter().enumerate() {
         let exp_setup = prog
@@ -4841,9 +5024,48 @@ fn build_lathe_session_from_plan(
             .ok_or_else(|| format!("Missing ExpandedSetup for lathe setup {}", sm.index))?;
         let (tools, tool_index_map) = build_tool_table_from_prog(prog);
         let segments = extract_lathe_segments_from_moves(sm, &tool_index_map);
-        let initial = build_initial_lathe_profile(prog, exp_setup, sm, prev_final_prof.as_ref());
-        let state = LatheSetupState::build(initial, &segments, &tools);
-        prev_final_prof = state.checkpoints.last().map(|(_, p)| p.clone());
+        let min_cut_z = sm
+            .moves
+            .iter()
+            .filter(|m| {
+                matches!(
+                    m.kind.as_str(),
+                    "linear"
+                        | "arc_cw"
+                        | "arc_ccw"
+                        | "cycle_drill"
+                        | "cycle_peck"
+                        | "cycle_tap"
+                        | "cycle_thread"
+                )
+            })
+            .filter_map(|m| m.z)
+            .fold(0.0f64, f64::min);
+        let init_meta = build_initial_lathe_profile(
+            prog,
+            exp_setup,
+            sm.flipped,
+            min_cut_z,
+            prev_state.as_ref(),
+            None,
+        );
+        let built = LatheSetupState::build_with_summary(init_meta.profile, &segments, &tools);
+
+        let carried_part_len = built
+            .part_off_z
+            .map(|pz| (-pz).max(0.5))
+            .or(init_meta.carried_len_opt);
+        prev_state = Some(PrevLatheExactState {
+            exp_setup,
+            pre_partoff_prof: built.pre_partoff_prof,
+            post_prof: built.post_prof,
+            z_min: init_meta.z_min,
+            z_max: init_meta.z_max,
+            part_off_z: built.part_off_z,
+            part_off_kerf: built.part_off_kerf,
+            jaw_face_z: init_meta.resolved_jaw_face_z,
+            carried_part_len,
+        });
 
         sessions.push(ExactSetupSession {
             setup_index: sm.index,
@@ -4851,7 +5073,7 @@ fn build_lathe_session_from_plan(
             is_lathe: true,
             tools,
             segments,
-            engine: SetupExactEngine::Lathe(state),
+            engine: SetupExactEngine::Lathe(built.state),
         });
     }
 
@@ -4868,12 +5090,34 @@ fn build_lathe_session_from_sim(
 ) -> Result<ExactSimSession, String> {
     let mut sessions = Vec::with_capacity(sim.setups.len());
     let empty_hints = HashMap::new();
+    let mut prev_state: Option<PrevLatheExactState<'_>> = None;
 
-    for su in &sim.setups {
+    for (si, su) in sim.setups.iter().enumerate() {
+        let exp_setup_opt = prog
+            .setups
+            .iter()
+            .find(|s| s.index == su.setup_index)
+            .or_else(|| prog.setups.get(si));
         let (tools, tool_index_map) = build_tool_table_from_sim(su, &prog.tools);
         let segments = extract_segments_from_sim(su, &tool_index_map, &empty_hints, true);
-        let initial = if let Some(ref l) = su.lathe {
-            if l.pre_bore_mm > 0.05 {
+        let min_cut_z = segments
+            .iter()
+            .filter(|s| s.kind.is_cutting())
+            .map(|s| s.to[2])
+            .fold(0.0f64, f64::min);
+
+        let override_bounds = su.lathe.as_ref().map(|l| (l.z_min_mm, l.z_max_mm));
+        let init_meta = if let Some(exp_setup) = exp_setup_opt {
+            build_initial_lathe_profile(
+                prog,
+                exp_setup,
+                false,
+                min_cut_z,
+                prev_state.as_ref(),
+                override_bounds,
+            )
+        } else if let Some(ref l) = su.lathe {
+            let prof = if l.pre_bore_mm > 0.05 && l.pre_bore_mm < l.stock_dia_mm - 0.1 {
                 ExactLatheProfile::from_tube(
                     l.z_min_mm,
                     l.z_max_mm,
@@ -4882,11 +5126,43 @@ fn build_lathe_session_from_sim(
                 )
             } else {
                 ExactLatheProfile::from_bar(l.z_min_mm, l.z_max_mm, l.stock_dia_mm * 0.5)
+            };
+            InitialLatheProfileMeta {
+                profile: prof,
+                z_min: l.z_min_mm,
+                z_max: l.z_max_mm,
+                resolved_jaw_face_z: l.jaw_face_z_mm.unwrap_or(l.z_min_mm + l.grip_len_mm),
+                carried_len_opt: None,
             }
         } else {
-            ExactLatheProfile::from_bar(-80.0, 2.0, 25.0)
+            InitialLatheProfileMeta {
+                profile: ExactLatheProfile::from_bar(-80.0, 2.0, 25.0),
+                z_min: -80.0,
+                z_max: 2.0,
+                resolved_jaw_face_z: -55.0,
+                carried_len_opt: None,
+            }
         };
-        let state = LatheSetupState::build(initial, &segments, &tools);
+
+        let built = LatheSetupState::build_with_summary(init_meta.profile, &segments, &tools);
+
+        if let Some(exp_setup) = exp_setup_opt {
+            let carried_part_len = built
+                .part_off_z
+                .map(|pz| (-pz).max(0.5))
+                .or(init_meta.carried_len_opt);
+            prev_state = Some(PrevLatheExactState {
+                exp_setup,
+                pre_partoff_prof: built.pre_partoff_prof,
+                post_prof: built.post_prof,
+                z_min: init_meta.z_min,
+                z_max: init_meta.z_max,
+                part_off_z: built.part_off_z,
+                part_off_kerf: built.part_off_kerf,
+                jaw_face_z: init_meta.resolved_jaw_face_z,
+                carried_part_len,
+            });
+        }
 
         sessions.push(ExactSetupSession {
             setup_index: su.setup_index,
@@ -4894,7 +5170,7 @@ fn build_lathe_session_from_sim(
             is_lathe: true,
             tools,
             segments,
-            engine: SetupExactEngine::Lathe(state),
+            engine: SetupExactEngine::Lathe(built.state),
         });
     }
 
@@ -4905,56 +5181,289 @@ fn build_lathe_session_from_sim(
     })
 }
 
+/// Builds the initial exact `(Z, R)` lathe profile for a setup with 1:1 parity against
+/// `simulate_lathe_setup` (`src/simulate.rs:1870-2145`): honors `stock.stick_out`, `stock.pre_bore`,
+/// `workholding.jaw_face_z`, `workholding.grip_len`, `datum.z_zero` (`back_face|jaw_stop|chuck_face`),
+/// `workholding.workpiece` (`parted|remaining_stock|stock`), and 180°-flipped Setup 2 carryover.
 fn build_initial_lathe_profile(
     prog: &ExpandedProgram,
     exp_setup: &ExpandedSetup,
-    sm: &SetupMotion,
-    _prev: Option<&ExactLatheProfile>,
-) -> ExactLatheProfile {
-    let stock_dia = q_val(
-        prog.stock.get("dia").or_else(|| prog.stock.get("od")),
-        &[Dimension::Length, Dimension::Diameter],
-    )
-    .unwrap_or(50.0)
-    .max(2.0);
+    sm_flipped: bool,
+    min_cut_z: f64,
+    prev: Option<&PrevLatheExactState<'_>>,
+    override_bounds: Option<(f64, f64)>,
+) -> InitialLatheProfileMeta {
+    let stock_spec = crate::turning_geom::resolve_turning_stock(&prog.stock, 40.0);
+    let stock_dia = stock_spec.envelope_dia_mm.max(2.0);
     let pre_bore = q_val(
-        prog.stock.get("id").or_else(|| prog.stock.get("bore")),
+        prog.stock
+            .get("pre_bore")
+            .or_else(|| prog.stock.get("id"))
+            .or_else(|| prog.stock.get("bore")),
         &[Dimension::Length, Dimension::Diameter],
     )
     .unwrap_or(0.0)
     .max(0.0);
-    let stock_len = q_val(
-        prog.stock.get("len").or_else(|| prog.stock.get("length")),
-        &[Dimension::Length],
-    )
-    .or_else(|| q_val(exp_setup.workholding.get("stick_out"), &[Dimension::Length]))
-    .unwrap_or(100.0)
-    .max(5.0);
+    let stick_out = q_val(prog.stock.get("stick_out"), &[Dimension::Length])
+        .or_else(|| {
+            q_val(
+                prog.stock.get("len").or_else(|| prog.stock.get("length")),
+                &[Dimension::Length],
+            )
+        })
+        .or_else(|| q_val(exp_setup.workholding.get("stick_out"), &[Dimension::Length]))
+        .unwrap_or(80.0);
+    let jaw_face_z = q_val(exp_setup.workholding.get("jaw_face_z"), &[Dimension::Length]);
+    let declared_grip_len = q_val(exp_setup.workholding.get("grip_len"), &[Dimension::Length]);
+    let jaw_margin = q_val(exp_setup.safety.get("jaw_margin"), &[Dimension::Length]).unwrap_or(2.0);
+    let z_zero_mode = crate::validator::resolve_lathe_z_zero(exp_setup);
+    let is_back_datum = z_zero_mode.is_back_datum();
+    let back_front_z = if is_back_datum {
+        crate::validator::lathe_front_face_z(prog, exp_setup)
+    } else {
+        0.0
+    };
 
-    let mut face_max_z = 0.0f64;
-    let mut min_cut_z = -stock_len;
+    let mut z_max = back_front_z;
+    let mut face_from_max: Option<f64> = None;
+    let mut face_to_min: Option<f64> = None;
     for st in &exp_setup.steps {
         for op in &st.ops {
             if op.kind == "face" {
                 if let Some(fz) = q_val(op.fields.get("from_z"), &[Dimension::Length]) {
-                    face_max_z = face_max_z.max(fz);
+                    z_max = z_max.max(fz);
+                    face_from_max = Some(face_from_max.map_or(fz, |cur| cur.max(fz)));
+                }
+                if let Some(tz) = q_val(op.fields.get("to_z"), &[Dimension::Length]) {
+                    face_to_min = Some(face_to_min.map_or(tz, |cur| cur.min(tz)));
                 }
             }
         }
     }
-    for mv in &sm.moves {
-        if let Some(z) = mv.z {
-            if matches!(mv.kind.as_str(), "linear" | "arc_cw" | "arc_ccw" | "cycle_drill" | "cycle_peck") {
-                min_cut_z = min_cut_z.min(z - 5.0);
+    let setup_face_alw = match (face_from_max, face_to_min) {
+        (Some(f), Some(t)) if f > t => f - t,
+        (Some(f), None) if f > 0.0 => f,
+        _ => 0.0,
+    };
+
+    let wp_mode = crate::validator::resolve_lathe_workpiece_mode(exp_setup);
+    let eff_prev = match wp_mode {
+        crate::validator::LatheWorkpieceMode::Stock => None,
+        crate::validator::LatheWorkpieceMode::Parted
+        | crate::validator::LatheWorkpieceMode::RemainingStock => prev,
+    };
+    let flipped = wp_mode == crate::validator::LatheWorkpieceMode::Parted
+        && eff_prev.is_some()
+        && (sm_flipped || crate::validator::lathe_setup_flipped(exp_setup));
+    let flip_len: Option<f64> = if let Some(prev_state) = eff_prev {
+        if flipped {
+            crate::validator::infer_lathe_flip_length_declared(
+                prog,
+                prev_state.exp_setup,
+                exp_setup,
+            )
+            .or_else(|| prev_state.part_off_z.map(|pz| (-pz - setup_face_alw).max(0.5)))
+            .or_else(|| {
+                prev_state
+                    .carried_part_len
+                    .map(|pl| (pl - setup_face_alw).max(0.5))
+            })
+            .or_else(|| {
+                crate::validator::lathe_flip_length_fallback(prog, prev_state.exp_setup, exp_setup)
+            })
+            .or_else(|| Some(((-prev_state.z_min) - setup_face_alw).max(0.5)))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let carried_len_opt: Option<f64> = if wp_mode == crate::validator::LatheWorkpieceMode::Parted {
+        if let Some(prev_state) = eff_prev {
+            if flipped {
+                flip_len
+            } else if let Some(pz) = prev_state.part_off_z {
+                Some((-pz).max(0.5))
+            } else {
+                prev_state.carried_part_len
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let remaining_stick_out_opt: Option<f64> =
+        if wp_mode == crate::validator::LatheWorkpieceMode::RemainingStock {
+            eff_prev.and_then(|prev_state| {
+                prev_state.part_off_z.map(|po_z| {
+                    let remnant_face = po_z - prev_state.part_off_kerf.max(0.0);
+                    (remnant_face - setup_face_alw - prev_state.jaw_face_z).max(5.0)
+                })
+            })
+        } else {
+            None
+        };
+
+    let (mut z_min, grip_len, eff_jaw_face_z_opt) = if is_back_datum {
+        if wp_mode == crate::validator::LatheWorkpieceMode::Parted {
+            if let Some(prev_state) = eff_prev {
+                if let Some(pz) = prev_state.part_off_z {
+                    z_max = z_max.max((-pz).max(0.5));
+                } else if let Some(cl) = prev_state.carried_part_len {
+                    z_max = z_max.max(cl);
+                }
             }
         }
-    }
-    let z_max = face_max_z.max(0.0);
-    let z_min = (z_max - stock_len).min(min_cut_z);
-    if pre_bore > 0.05 && pre_bore < stock_dia - 0.1 {
-        ExactLatheProfile::from_tube(z_min, z_max, pre_bore * 0.5, stock_dia * 0.5)
+        if let Some(jfz) = jaw_face_z {
+            let gl = declared_grip_len
+                .unwrap_or(if jfz > 0.5 { jfz } else { 15.0 })
+                .max(0.0);
+            let zm = (jfz - gl).min(0.0);
+            (zm, gl, Some(jfz))
+        } else {
+            let gl = declared_grip_len.unwrap_or(15.0).max(0.0);
+            let zm = if wp_mode == crate::validator::LatheWorkpieceMode::Parted
+                && eff_prev.is_some()
+            {
+                0.0
+            } else {
+                -gl
+            };
+            (zm, gl, Some(0.0))
+        }
+    } else if let Some(clen) = carried_len_opt {
+        if let Some(jfz) = jaw_face_z {
+            let gl = declared_grip_len.unwrap_or(25.0).max(0.0);
+            let zm = (jfz - gl).min(-clen).min(min_cut_z - 2.0).min(-10.0);
+            (zm, gl, Some(jfz))
+        } else {
+            let zm = (-clen).min(min_cut_z - 2.0).min(-10.0);
+            let gl = match declared_grip_len {
+                Some(g) => g.max(0.0),
+                None => {
+                    let base_g = (clen * 0.45).clamp(6.0, 25.0);
+                    let avail_behind_cut = if min_cut_z < -0.5 {
+                        ((min_cut_z - jaw_margin) - zm).max(4.0)
+                    } else {
+                        (-zm) * 0.75
+                    };
+                    base_g.min(avail_behind_cut).min((-zm) * 0.75).max(4.0)
+                }
+            };
+            let zm_fin = zm.min(-gl);
+            if declared_grip_len.is_some() {
+                let jfz = (gl - clen).min(0.0);
+                (zm_fin.min(jfz - gl), gl, Some(jfz))
+            } else {
+                (zm_fin, gl, None)
+            }
+        }
+    } else if let Some(rem_so) = remaining_stick_out_opt {
+        let gl = declared_grip_len.unwrap_or(25.0).max(0.0);
+        let eff_jfz = jaw_face_z.unwrap_or(-rem_so);
+        let zm = (eff_jfz - gl).min(min_cut_z - 2.0).min(-10.0);
+        (zm, gl, Some(eff_jfz))
     } else {
-        ExactLatheProfile::from_bar(z_min, z_max, stock_dia * 0.5)
+        let gl = declared_grip_len.unwrap_or(25.0);
+        let jaw_face = jaw_face_z.unwrap_or(-stick_out);
+        ((jaw_face - gl.max(0.0)).min(-20.0), gl, jaw_face_z)
+    };
+
+    if let Some((ov_min, ov_max)) = override_bounds {
+        z_min = ov_min;
+        z_max = ov_max;
+    }
+
+    let resolved_jaw_face_z = eff_jaw_face_z_opt.unwrap_or(z_min + grip_len);
+    let raw_stock_profile = || {
+        if pre_bore > 0.05 && pre_bore < stock_dia - 0.1 {
+            ExactLatheProfile::from_tube(z_min, z_max, pre_bore * 0.5, stock_dia * 0.5)
+        } else {
+            ExactLatheProfile::from_bar(z_min, z_max, stock_dia * 0.5)
+        }
+    };
+
+    let carried_opt: Option<ExactLatheProfile> = match (wp_mode, eff_prev) {
+        (crate::validator::LatheWorkpieceMode::RemainingStock, Some(prev_state)) => {
+            let remnant_face = prev_state
+                .part_off_z
+                .map(|po_z| po_z - prev_state.part_off_kerf.max(0.0))
+                .unwrap_or(0.0);
+            let dz = setup_face_alw - remnant_face;
+            let mut prof = prev_state.post_prof.shift_z(
+                dz,
+                prev_state.z_min - 1.0,
+                remnant_face,
+                z_min,
+                z_max,
+                stock_dia * 0.5,
+            );
+            let shifted_prev_min = prev_state.z_min + dz;
+            if z_min < shifted_prev_min - 1e-3 {
+                prof.union_bar_span(
+                    z_min,
+                    shifted_prev_min.min(z_max),
+                    pre_bore * 0.5,
+                    stock_dia * 0.5,
+                );
+            }
+            (!prof.region.is_empty()).then_some(prof)
+        }
+        (crate::validator::LatheWorkpieceMode::Parted, Some(prev_state)) => {
+            let z_clip_lo = prev_state.part_off_z.unwrap_or(prev_state.z_min);
+            let z_clip_hi = prev_state.z_max + 10.0;
+            if flipped {
+                let prev_was_back =
+                    crate::validator::resolve_lathe_z_zero(prev_state.exp_setup).is_back_datum();
+                let l_fin = flip_len.unwrap_or(0.0);
+                let z_sum_mm = if is_back_datum && !prev_was_back {
+                    0.0
+                } else {
+                    -l_fin
+                };
+                let prof = prev_state.pre_partoff_prof.flip_z_about(
+                    z_sum_mm,
+                    z_clip_lo,
+                    z_clip_hi,
+                    z_min,
+                    z_max,
+                    stock_dia * 0.5,
+                );
+                (!prof.region.is_empty()).then_some(prof)
+            } else {
+                let mut prof = prev_state.pre_partoff_prof.shift_z(
+                    0.0,
+                    z_clip_lo,
+                    z_clip_hi,
+                    z_min,
+                    z_max,
+                    stock_dia * 0.5,
+                );
+                if prev_state.part_off_z.is_none() && z_min < prev_state.z_min - 1e-3 {
+                    prof.union_bar_span(
+                        z_min,
+                        prev_state.z_min.min(z_max),
+                        pre_bore * 0.5,
+                        stock_dia * 0.5,
+                    );
+                }
+                (!prof.region.is_empty()).then_some(prof)
+            }
+        }
+        _ => None,
+    };
+
+    let profile = carried_opt.unwrap_or_else(raw_stock_profile);
+
+    InitialLatheProfileMeta {
+        profile,
+        z_min,
+        z_max,
+        resolved_jaw_face_z,
+        carried_len_opt,
     }
 }
 
@@ -5334,6 +5843,7 @@ fn extract_mill3_segments_from_moves(
                     tool_axis: [0.0, 0.0, 1.0],
                     is_turn_move: false,
                     chamfer_hint: None,
+                    blade_z_shift_mm: None,
                 });
             }
             continue;
@@ -5355,6 +5865,7 @@ fn extract_mill3_segments_from_moves(
                     tool_axis: [0.0, 0.0, 1.0],
                     is_turn_move: false,
                     chamfer_hint: None,
+                    blade_z_shift_mm: None,
                 });
             }
             continue;
@@ -5420,6 +5931,7 @@ fn extract_mill3_segments_from_moves(
                 tool_axis: [0.0, 0.0, 1.0],
                 is_turn_move: false,
                 chamfer_hint,
+                blade_z_shift_mm: None,
             });
         }
 
@@ -5472,6 +5984,7 @@ fn extract_lathe_segments_from_moves(
                 tool_axis: [0.0, 0.0, 1.0],
                 is_turn_move: true,
                 chamfer_hint: None,
+                blade_z_shift_mm: None,
             });
             continue;
         }
@@ -5490,6 +6003,7 @@ fn extract_lathe_segments_from_moves(
                 tool_axis: [0.0, 0.0, 1.0],
                 is_turn_move: true,
                 chamfer_hint: None,
+                blade_z_shift_mm: None,
             });
             cur_dia = nd;
             cur_z = nz;
@@ -5525,6 +6039,7 @@ fn extract_lathe_segments_from_moves(
             tool_axis: [0.0, 0.0, 1.0],
             is_turn_move: true,
             chamfer_hint: None,
+            blade_z_shift_mm: mv.meta["blade_z_shift_mm"].as_f64(),
         });
 
         cur_dia = next_dia;
@@ -5582,6 +6097,7 @@ fn extract_mill5_segments_from_moves(
                 tool_axis: cur_axis,
                 is_turn_move: false,
                 chamfer_hint: None,
+                blade_z_shift_mm: None,
             });
             continue;
         }
@@ -5619,6 +6135,7 @@ fn extract_mill5_segments_from_moves(
             tool_axis: cur_axis,
             is_turn_move: false,
             chamfer_hint: chamfer_hints.get(&(mv.step_index, mv.source_line)).copied(),
+            blade_z_shift_mm: None,
         });
         cur_pos = next_pos;
     }
@@ -5684,6 +6201,7 @@ fn extract_millturn_segments_from_moves(
                 tool_axis: cur_axis,
                 is_turn_move: cur_mode == "turn",
                 chamfer_hint: None,
+                blade_z_shift_mm: None,
             });
             continue;
         }
@@ -5719,6 +6237,7 @@ fn extract_millturn_segments_from_moves(
                 tool_axis: cur_axis,
                 is_turn_move: true,
                 chamfer_hint: None,
+                blade_z_shift_mm: mv.meta["blade_z_shift_mm"].as_f64(),
             });
             cur_dia = nd;
             cur_pos = to;
@@ -5740,6 +6259,7 @@ fn extract_millturn_segments_from_moves(
                 tool_axis: cur_axis,
                 is_turn_move: false,
                 chamfer_hint: None,
+                blade_z_shift_mm: None,
             });
             cur_pos = next_pos;
         }
@@ -5783,6 +6303,7 @@ fn extract_segments_from_sim(
                 tool_axis,
                 is_turn_move,
                 chamfer_hint: chamfer_hints.get(&(s.step_index, s.source_line)).copied(),
+                blade_z_shift_mm: None,
             }
         })
         .collect()

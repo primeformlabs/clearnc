@@ -45,6 +45,7 @@ pub const TAG_WALL: u8 = 2;
 pub const TAG_HOLE: u8 = 3;
 pub const TAG_CHAMFER: u8 = 4;
 pub const TAG_FREEFORM: u8 = 5;
+pub const TAG_CUTAWAY: u8 = 6;
 
 /// Cosine threshold for sharp crease-edge extraction (`cos(25°) ≈ 0.9063`).
 const CREASE_COS_THRESHOLD: f64 = 0.906_307_787;
@@ -2979,6 +2980,131 @@ impl ExactLatheProfile {
         }
     }
 
+    /// Creates a profile from an already-validated 2D `(Z, R)` `IntRegion` and bounding metadata.
+    pub fn from_region_bounds(
+        region: IntRegion,
+        z_min_mm: f64,
+        z_max_mm: f64,
+        max_radius_mm: f64,
+    ) -> Self {
+        let z0 = z_min_mm.min(z_max_mm);
+        let z1 = z_min_mm.max(z_max_mm);
+        let r = max_radius_mm.max(0.0);
+        let mut prof = Self {
+            region,
+            z_min_mm: z0,
+            z_max_mm: z1,
+            max_radius_mm: r,
+        };
+        prof.clip_non_negative_r();
+        prof
+    }
+
+    /// Clips this profile's `(Z, R)` region to `z ∈ [z_lo_mm, z_hi_mm]`, `r ∈ [0, max_r_mm]`,
+    /// then flips axially via `z_new = z_sum_mm - z_old` (1 µm integer-exact) and clips to
+    /// `[new_z_min_mm, new_z_max_mm]`. Used for 180°-flipped Setup 2 lathe carryover.
+    pub fn flip_z_about(
+        &self,
+        z_sum_mm: f64,
+        z_clip_lo_mm: f64,
+        z_clip_hi_mm: f64,
+        new_z_min_mm: f64,
+        new_z_max_mm: f64,
+        max_r_mm: f64,
+    ) -> Self {
+        let z0 = new_z_min_mm.min(new_z_max_mm);
+        let z1 = new_z_min_mm.max(new_z_max_mm);
+        let r_max = max_r_mm.max(0.0);
+        if self.region.is_empty() || r_max <= 0.0 {
+            return Self::from_region_bounds(Vec::new(), z0, z1, r_max);
+        }
+        let src_clip = rect_region(
+            z_clip_lo_mm.min(z_clip_hi_mm),
+            0.0,
+            z_clip_lo_mm.max(z_clip_hi_mm),
+            r_max,
+        );
+        let clipped = intersect_shapes(&self.region, &src_clip);
+        if clipped.is_empty() {
+            return Self::from_region_bounds(Vec::new(), z0, z1, r_max);
+        }
+        let z_sum_um = mm_to_um(z_sum_mm);
+        let flipped = transform_region_int(
+            &clipped,
+            |p| IntPoint::new(z_sum_um.saturating_sub(p.x), p.y),
+            true,
+        );
+        let simplified = simplify_region(&flipped);
+        let dst_clip = rect_region(z0, 0.0, z1, r_max);
+        let final_reg = intersect_shapes(&simplified, &dst_clip);
+        Self::from_region_bounds(final_reg, z0, z1, r_max)
+    }
+
+    /// Clips this profile's `(Z, R)` region to `z ∈ [z_clip_lo_mm, z_clip_hi_mm]`,
+    /// shifts axially via `z_new = z_old + dz_mm` (1 µm integer-exact), and clips to
+    /// `[new_z_min_mm, new_z_max_mm]`. Used for non-flipped Setup 2 / remaining-stock carryover.
+    pub fn shift_z(
+        &self,
+        dz_mm: f64,
+        z_clip_lo_mm: f64,
+        z_clip_hi_mm: f64,
+        new_z_min_mm: f64,
+        new_z_max_mm: f64,
+        max_r_mm: f64,
+    ) -> Self {
+        let z0 = new_z_min_mm.min(new_z_max_mm);
+        let z1 = new_z_min_mm.max(new_z_max_mm);
+        let r_max = max_r_mm.max(0.0);
+        if self.region.is_empty() || r_max <= 0.0 {
+            return Self::from_region_bounds(Vec::new(), z0, z1, r_max);
+        }
+        let src_clip = rect_region(
+            z_clip_lo_mm.min(z_clip_hi_mm),
+            0.0,
+            z_clip_lo_mm.max(z_clip_hi_mm),
+            r_max,
+        );
+        let clipped = intersect_shapes(&self.region, &src_clip);
+        if clipped.is_empty() {
+            return Self::from_region_bounds(Vec::new(), z0, z1, r_max);
+        }
+        let dz_um = mm_to_um(dz_mm);
+        let shifted = if dz_um == 0 {
+            clipped
+        } else {
+            transform_region_int(
+                &clipped,
+                |p| IntPoint::new(p.x.saturating_add(dz_um), p.y),
+                false,
+            )
+        };
+        let dst_clip = rect_region(z0, 0.0, z1, r_max);
+        let final_reg = intersect_shapes(&simplify_region(&shifted), &dst_clip);
+        Self::from_region_bounds(final_reg, z0, z1, r_max)
+    }
+
+    /// Unions a raw stock extension spanning `z ∈ [z_lo_mm, z_hi_mm]`, `r ∈ [r_in_mm, r_out_mm]`
+    /// onto the back of this profile (for non-parted or remaining-stock carryover into deeper jaws).
+    pub fn union_bar_span(&mut self, z_lo_mm: f64, z_hi_mm: f64, r_in_mm: f64, r_out_mm: f64) {
+        let z0 = z_lo_mm.min(z_hi_mm);
+        let z1 = z_lo_mm.max(z_hi_mm);
+        let ri = r_in_mm.max(0.0);
+        let ro = r_out_mm.max(ri);
+        if z1 - z0 <= 1e-4 || ro - ri <= 1e-4 {
+            return;
+        }
+        let ext = rect_region(z0, ri, z1, ro);
+        if self.region.is_empty() {
+            self.region = ext;
+        } else {
+            self.region = union_many_shapes(&[self.region.clone(), ext]);
+        }
+        self.z_min_mm = self.z_min_mm.min(z0);
+        self.z_max_mm = self.z_max_mm.max(z1);
+        self.max_radius_mm = self.max_radius_mm.max(ro);
+        self.clip_non_negative_r();
+    }
+
     fn clip_non_negative_r(&mut self) {
         let half_plane = rect_region(
             self.z_min_mm - 10.0,
@@ -3126,6 +3252,139 @@ impl ExactLatheProfile {
                 let b1 = rev_pt(b, c_end, s_end);
                 let c1 = rev_pt(c, c_end, s_end);
                 mesh.push_tri(a1, b1, c1, TAG_RAW);
+            }
+        }
+
+        mesh.recompute_crease_edges();
+        mesh
+    }
+
+    /// Revolves the exact 2D `(Z, R)` profile around the **horizontal `+X` spindle axis** into a
+    /// watertight 3D `ExactMesh` matching ClearNC Lathe 3D world coordinates:
+    /// `P(z, r, α) = [z, r * cos(α), r * sin(α)]` with `α ∈ [start_deg, start_deg + sweep_deg]`.
+    ///
+    /// - For `start_deg = 180.0, sweep_deg = 270.0` (`α ∈ [180°, 450°]`):
+    ///   - Open 90° cutaway quadrant is `α ∈ (90°, 180°)` (`Y < 0, Z > 0`, facing the default Iso camera).
+    ///   - Start cap at `α = 180°` (`Y = -r, Z = 0`): outward normal `(0, 0, +1)` (horizontal shelf facing UP).
+    ///   - End cap at `α = 450° ≡ 90°` (`Y = 0, Z = +r`): outward normal `(0, -1, 0)` (vertical section
+    ///     coplanar with the 3D cutting tool & toolpaths).
+    ///   - Both cutaway caps are tagged `TAG_CUTAWAY` for distinct warm-steel cross-section shading.
+    /// - For `sweep_deg >= 359.9`: closed 360° solid of revolution (zero end caps).
+    pub fn to_revolved_mesh_x(
+        &self,
+        start_deg: f64,
+        sweep_deg: f64,
+        angular_segs: usize,
+    ) -> ExactMesh {
+        let mut mesh = ExactMesh::default();
+        if self.region.is_empty() {
+            return mesh;
+        }
+        let clean_region = resolve_pinch_vertices_2d(&self.region);
+        if clean_region.is_empty() {
+            return mesh;
+        }
+        let is_full = sweep_deg >= 359.9;
+        let start_rad = start_deg.to_radians();
+        let sweep_rad = if is_full {
+            TAU
+        } else {
+            sweep_deg.clamp(10.0, 359.0).to_radians()
+        };
+        let n_seg = angular_segs.clamp(8, 128);
+
+        // Precompute ring angles (ensure exact wrap-around for 360°)
+        let angles: Vec<(f64, f64)> = (0..=n_seg)
+            .map(|k| {
+                let alpha = if is_full && k == n_seg {
+                    start_rad
+                } else {
+                    start_rad + sweep_rad * (k as f64) / (n_seg as f64)
+                };
+                (alpha.cos(), alpha.sin())
+            })
+            .collect();
+
+        // Exact quantized 3D point helper in horizontal +X spindle coordinates:
+        // `[z, r * cos(α), r * sin(α)]` so revolved skin & cutaway caps share identical 1 µm vertices.
+        let rev_pt = |p: IntPt, cos_a: f64, sin_a: f64| -> [f64; 3] {
+            let x = um_to_mm(p.x);
+            if p.y <= 0 {
+                [x, 0.0, 0.0]
+            } else {
+                let r = um_to_mm(p.y);
+                [
+                    x,
+                    um_to_mm(mm_to_um(r * cos_a)),
+                    um_to_mm(mm_to_um(r * sin_a)),
+                ]
+            }
+        };
+
+        // 1. Revolved outer/inner surfaces along every contour edge of `(Z, R)`.
+        // `(x, y, z) -> (z, x, y)` is a cyclic permutation with det = +1, so `(e_x, e_r, e_α)`
+        // is right-handed and revolved skin winding `(p0, q0, q1)` + `(p0, q1, p1)` stays outward CCW.
+        for shape in &clean_region {
+            for contour in shape {
+                let m = contour.len();
+                if m < 3 {
+                    continue;
+                }
+                for i in 0..m {
+                    let p = contour[i];
+                    let q = contour[(i + 1) % m];
+                    if p == q || (p.y <= 0 && q.y <= 0) {
+                        continue; // Axis segment has zero radius — closed directly by cutaway caps
+                    }
+                    let tag = if p.x == q.x {
+                        TAG_FLOOR
+                    } else if p.y == q.y {
+                        TAG_WALL
+                    } else {
+                        TAG_CHAMFER
+                    };
+                    for k in 0..n_seg {
+                        let (c0, s0) = angles[k];
+                        let (c1, s1) = angles[k + 1];
+                        let p0 = rev_pt(p, c0, s0);
+                        let q0 = rev_pt(q, c0, s0);
+                        let p1 = rev_pt(p, c1, s1);
+                        let q1 = rev_pt(q, c1, s1);
+
+                        if p.y <= 0 {
+                            mesh.push_tri(p0, q0, q1, tag);
+                        } else if q.y <= 0 {
+                            mesh.push_tri(p0, q0, p1, tag);
+                        } else {
+                            mesh.push_tri(p0, q0, q1, tag);
+                            mesh.push_tri(p0, q1, p1, tag);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Cutaway cross-section caps at α = start_rad and α = start_rad + sweep_rad when !is_full
+        if !is_full {
+            let tri = triangulate_validated_shapes(&clean_region);
+            let (c_start, s_start) = angles[0];
+            let (c_end, s_end) = angles[n_seg];
+            for t in tri.indices.chunks_exact(3) {
+                let a = tri.points[t[0] as usize];
+                let b = tri.points[t[1] as usize];
+                let c = tri.points[t[2] as usize];
+
+                // Start cap at α = start_rad (e.g. 180° -> outward normal -e_α = (0, 0, +1)): CCW `(a0, c0, b0)`
+                let a0 = rev_pt(a, c_start, s_start);
+                let b0 = rev_pt(b, c_start, s_start);
+                let c0 = rev_pt(c, c_start, s_start);
+                mesh.push_tri(a0, c0, b0, TAG_CUTAWAY);
+
+                // End cap at α = start_rad + sweep_rad (e.g. 450° ≡ 90° -> outward normal +e_α = (0, -1, 0)): CCW `(a1, b1, c1)`
+                let a1 = rev_pt(a, c_end, s_end);
+                let b1 = rev_pt(b, c_end, s_end);
+                let c1 = rev_pt(c, c_end, s_end);
+                mesh.push_tri(a1, b1, c1, TAG_CUTAWAY);
             }
         }
 

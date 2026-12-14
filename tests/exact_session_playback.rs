@@ -517,6 +517,336 @@ fn lathe_exact_profile_binary_flag_and_monotonic_turning() {
         fend.volume_cm3
     );
     assert!(fend.features.is_some());
+
+    // Verify horizontal +X spindle alignment against 2D simulation z_min..z_max (1:1 parity)
+    let sim = clearnc::compile_program(&src, None, None, None)
+        .simulation
+        .expect("compile_program simulation for drive_shaft_lathe");
+    let l2d = sim.setups[0].lathe.as_ref().expect("2D lathe data");
+    let (mut min_x, mut max_x) = (f32::INFINITY, f32::NEG_INFINITY);
+    let mut has_warm_cutaway = false;
+    for chunk in f0.tri_data.chunks_exact(9) {
+        let (x, y, z) = (chunk[0], chunk[1], chunk[2]);
+        min_x = min_x.min(x);
+        max_x = max_x.max(x);
+        assert!(
+            !(y < -1e-3 && z > 1e-3),
+            "drive_shaft_lathe vertex ({x},{y},{z}) invaded open quadrant Y<0, Z>0"
+        );
+        if (chunk[6] - 0.88).abs() < 0.02
+            && (chunk[7] - 0.78).abs() < 0.02
+            && (chunk[8] - 0.66).abs() < 0.02
+        {
+            has_warm_cutaway = true;
+        }
+    }
+    assert!(
+        (min_x as f64 - l2d.z_min_mm).abs() < 0.05 && (max_x as f64 - l2d.z_max_mm).abs() < 0.05,
+        "drive_shaft_lathe 3D X bounds [{min_x:.2}, {max_x:.2}] must match 2D [{:.2}, {:.2}]",
+        l2d.z_min_mm,
+        l2d.z_max_mm
+    );
+    assert!(has_warm_cutaway, "Lathe cutaway caps must be shaded warm steel");
+}
+
+#[test]
+fn lathe_3d_hb401_and_two_setup_flipped_plus_back_datum_parity() {
+    // 1. Built-in hb401_threaded_body_id_lathe.cnc: 2D vs 3D X bounds parity + open quadrant + monotonic volume
+    let hb_src = std::fs::read_to_string(examples_dir().join("hb401_threaded_body_id_lathe.cnc"))
+        .expect("read hb401_threaded_body_id_lathe.cnc");
+    let hb_sim = clearnc::compile_program(&hb_src, None, None, None)
+        .simulation
+        .expect("hb401 2D simulation");
+    let hb_2d = hb_sim.setups[0].lathe.as_ref().expect("hb401 lathe data");
+    let mut hb_sess = ExactSimSession::from_source(&hb_src, &ExactSessionOptions::default())
+        .expect("hb401 ExactSimSession");
+    let hb_segs = hb_sess.segment_count(0);
+    let hb0 = parse_exact_frame_binary(&hb_sess.eval_frame(0, 0, 0.0, false)).unwrap();
+    let hb_end = parse_exact_frame_binary(&hb_sess.eval_frame(0, hb_segs, 0.0, false)).unwrap();
+    let (mut hb_min_x, mut hb_max_x) = (f32::INFINITY, f32::NEG_INFINITY);
+    for c in hb0.tri_data.chunks_exact(9) {
+        hb_min_x = hb_min_x.min(c[0]);
+        hb_max_x = hb_max_x.max(c[0]);
+        assert!(!(c[1] < -1e-3 && c[2] > 1e-3));
+    }
+    assert!(
+        (hb_min_x as f64 - hb_2d.z_min_mm).abs() < 0.05
+            && (hb_max_x as f64 - hb_2d.z_max_mm).abs() < 0.05,
+        "hb401 3D X bounds [{hb_min_x:.2}, {hb_max_x:.2}] != 2D [{:.2}, {:.2}]",
+        hb_2d.z_min_mm,
+        hb_2d.z_max_mm
+    );
+    assert!(hb_end.volume_cm3 < hb0.volume_cm3);
+
+    // 2. Two-setup flipped lathe program with part-off & Op 2 facing/drilling/boring (Plan + G-code replay)
+    let two_op_src = r#"
+clearnc v1
+program "TwoOp_Flipped_Parity_Test" {
+  flavor:   lathe
+  units:    metric
+  material: "EN24T" (275 HB)
+}
+stock {
+  form:      round_bar
+  dia:       45mm
+  stick_out: 72mm
+}
+tools {
+  tool od_rough  { type: od_turn,     insert: "CNMG120408", hand: right, nose_rad: 0.8mm, approach: 95deg }
+  tool od_finish { type: od_turn,     insert: "VNMG160404", hand: right, nose_rad: 0.4mm, approach: 93deg }
+  tool od_groove { type: od_groove,   width: 3.0mm, max_depth: 10mm }
+  tool cutoff    { type: part_off,    width: 3.0mm, max_dia: 50mm }
+  tool drill_16  { type: twist_drill, dia: 16mm, max_depth: 60mm }
+  tool bore_bar  { type: id_bore,     min_bore: 14mm, max_reach: 30mm, nose_rad: 0.4mm }
+}
+profile od_step (side: od) {
+  start dia 0mm,  z 0mm
+  line  dia 20mm, z 0mm chamfer 1.0mm
+  line  dia 20mm, z -45mm
+  line  dia 40mm, z -45mm
+  line  dia 40mm, z -57.5mm
+}
+profile id_recess (side: id) {
+  start dia 26mm, z 0mm
+  line  dia 26mm, z -4mm
+  line  dia 15.5mm, z -4mm
+}
+setup "Op 1 - Turn and Part Off" {
+  workholding {
+    chuck:      hard_3jaw
+    grip_len:   25mm
+    jaw_face_z: -69mm
+  }
+  datum { z_zero: finished_front_face }
+  safety { safe_index: (dia 120mm, z 50mm), clearance_rad: 2mm, clearance_z: 2mm, max_spindle: 1500 rpm }
+  step "Face" {
+    face { tool: od_rough, from_z: 1.5mm, to_z: 0mm, doc: 0.75mm, speed: 150 m/min, feed: 0.2 mm/rev, coolant: flood }
+  }
+  step "Turn OD" {
+    turn_rough { tool: od_rough, profile: od_step, doc: 1.5mm, leave_dia: 0.4mm, leave_z: 0.15mm, speed: 150 m/min, feed: 0.22 mm/rev, coolant: flood }
+    turn_finish { tool: od_finish, profile: od_step, speed: 180 m/min, feed: 0.1 mm/rev, coolant: flood }
+  }
+  step "Groove" {
+    groove { tool: od_groove, side: od, z_start: -20mm, width: 3.0mm, to_dia: dia 16mm, peck: 1.0mm, speed: 100 m/min, feed: 0.08 mm/rev, coolant: flood }
+  }
+  step "Part off" {
+    part_off { tool: cutoff, at_z: -54mm, to_dia: dia 0mm, slow_feed_below: dia 12mm, speed: 90 m/min, feed: 0.06 mm/rev, coolant: flood }
+  }
+}
+setup "Op 2 - Flip and Bore Recess" {
+  workholding {
+    chuck:      soft_3jaw
+    grip_len:   40mm
+    jaw_face_z: -13mm
+  }
+  datum { z_zero: finished_front_face }
+  safety { safe_index: (dia 120mm, z 50mm), clearance_rad: 2mm, clearance_z: 2mm, max_spindle: 1800 rpm }
+  step "Face flange" {
+    face { tool: od_finish, from_z: 1.0mm, to_z: 0mm, doc: 0.5mm, speed: 160 m/min, feed: 0.15 mm/rev, coolant: flood }
+  }
+  step "Drill and bore recess" {
+    drill { tool: drill_16, depth: 4mm, peck: 4mm, speed: 900 rpm, feed: 0.2 mm/rev, coolant: flood }
+    bore_rough { tool: bore_bar, profile: id_recess, doc: 0.6mm, leave_dia: 0.3mm, speed: 120 m/min, feed: 0.12 mm/rev, coolant: flood }
+    bore_finish { tool: bore_bar, profile: id_recess, speed: 160 m/min, feed: 0.08 mm/rev, coolant: flood }
+  }
+}
+"#;
+    let two_sim = clearnc::compile_program(two_op_src, None, None, None)
+        .simulation
+        .expect("two-op 2D simulation");
+    let mut two_sess = ExactSimSession::from_source(two_op_src, &ExactSessionOptions::default())
+        .expect("two-op ExactSimSession");
+    assert_eq!(two_sess.setup_count(), 2);
+    for si in 0..2 {
+        let l2d = two_sim.setups[si].lathe.as_ref().expect("2D lathe");
+        let n_segs = two_sess.segment_count(si);
+        let f0 = parse_exact_frame_binary(&two_sess.eval_frame(si, 0, 0.0, false)).unwrap();
+        let fend = parse_exact_frame_binary(&two_sess.eval_frame(si, n_segs, 0.0, false)).unwrap();
+        let (mut min_x, mut max_x) = (f32::INFINITY, f32::NEG_INFINITY);
+        for c in f0.tri_data.chunks_exact(9) {
+            min_x = min_x.min(c[0]);
+            max_x = max_x.max(c[0]);
+            assert!(!(c[1] < -1e-3 && c[2] > 1e-3));
+        }
+        assert!(
+            (min_x as f64 - l2d.z_min_mm).abs() < 0.05
+                && (max_x as f64 - l2d.z_max_mm).abs() < 0.05,
+            "TwoOp setup {} 3D X [{min_x:.2}, {max_x:.2}] != 2D [{:.2}, {:.2}]",
+            si + 1,
+            l2d.z_min_mm,
+            l2d.z_max_mm
+        );
+        // Verify monotonic non-increasing volume across all segments
+        let mut prev_vol = f0.volume_cm3;
+        for s in 1..=n_segs {
+            let fs = parse_exact_frame_binary(&two_sess.eval_frame(si, s, 0.0, false)).unwrap();
+            assert!(
+                fs.volume_cm3 <= prev_vol + 1e-3,
+                "TwoOp setup {} seg {s} volume increased: {prev_vol:.4} -> {:.4}",
+                si + 1,
+                fs.volume_cm3
+            );
+            prev_vol = fs.volume_cm3;
+        }
+        assert!(fend.volume_cm3 < f0.volume_cm3);
+    }
+
+    // 3. Back-datum (z_zero: back_face) lathe setup: bar must sit in [+0, +part_len] (+ grip_len behind Z=0)
+    let back_src = r#"
+clearnc v1
+program "Back_Datum_Lathe_Test" {
+  flavor:   lathe
+  units:    metric
+  material: "EN8" (180 HB)
+}
+stock {
+  form:      round_bar
+  dia:       40mm
+  stick_out: 60mm
+}
+tools {
+  tool od_rough { type: od_turn, insert: "CNMG120408", hand: right, nose_rad: 0.8mm, approach: 95deg }
+}
+profile od_back (side: od) {
+  start dia 0mm,  z 50mm
+  line  dia 32mm, z 50mm
+  line  dia 32mm, z 10mm
+}
+setup "Op 1 - Back Datum" {
+  workholding {
+    chuck:      hard_3jaw
+    grip_len:   15mm
+    jaw_face_z: 0mm
+  }
+  datum {
+    z_zero:      back_face
+    part_length: 50mm
+  }
+  safety { safe_index: (dia 120mm, z 90mm), clearance_rad: 2mm, clearance_z: 2mm, max_spindle: 2000 rpm }
+  step "Face front" {
+    face { tool: od_rough, from_z: 51.5mm, to_z: 50mm, doc: 1.5mm, speed: 180 m/min, feed: 0.2 mm/rev, coolant: flood }
+  }
+  step "Turn OD" {
+    turn_rough { tool: od_rough, profile: od_back, doc: 2.0mm, leave_dia: 0.2mm, leave_z: 0.1mm, speed: 180 m/min, feed: 0.25 mm/rev, coolant: flood }
+  }
+}
+"#;
+    let back_sim = clearnc::compile_program(back_src, None, None, None)
+        .simulation
+        .expect("back-datum 2D sim");
+    let back_2d = back_sim.setups[0].lathe.as_ref().expect("back-datum lathe");
+    let mut back_sess = ExactSimSession::from_source(back_src, &ExactSessionOptions::default())
+        .expect("back-datum ExactSimSession");
+    let bf0 = parse_exact_frame_binary(&back_sess.eval_frame(0, 0, 0.0, false)).unwrap();
+    let bf_end = parse_exact_frame_binary(
+        &back_sess.eval_frame(0, back_sess.segment_count(0), 0.0, false),
+    )
+    .unwrap();
+    let (mut bmin_x, mut bmax_x) = (f32::INFINITY, f32::NEG_INFINITY);
+    for c in bf0.tri_data.chunks_exact(9) {
+        bmin_x = bmin_x.min(c[0]);
+        bmax_x = bmax_x.max(c[0]);
+    }
+    assert!(
+        (bmin_x as f64 - back_2d.z_min_mm).abs() < 0.05
+            && (bmax_x as f64 - back_2d.z_max_mm).abs() < 0.05,
+        "back_datum 3D X [{bmin_x:.2}, {bmax_x:.2}] != 2D [{:.2}, {:.2}]",
+        back_2d.z_min_mm,
+        back_2d.z_max_mm
+    );
+    assert!(bmax_x > 49.0, "back_datum part front must be on +X side: {bmax_x}");
+    assert!(bf_end.volume_cm3 < bf0.volume_cm3);
+
+    // 4. Optional local lathe parity verification via CLEARNC_LATHE_PARITY_CNC env var
+    if let Ok(path) = std::env::var("CLEARNC_LATHE_PARITY_CNC") {
+        let ext_src = std::fs::read_to_string(&path).expect("read CLEARNC_LATHE_PARITY_CNC");
+        let ext_sim = clearnc::compile_program(&ext_src, None, None, None)
+            .simulation
+            .expect("2D sim for CLEARNC_LATHE_PARITY_CNC");
+        for mode in ["plan", "gcode"] {
+            let mut ext_sess = ExactSimSession::from_source(
+                &ext_src,
+                &ExactSessionOptions {
+                    mode: Some(mode.into()),
+                    ..Default::default()
+                },
+            )
+            .expect("ExactSimSession for CLEARNC_LATHE_PARITY_CNC");
+            assert_eq!(ext_sess.setup_count(), ext_sim.setups.len());
+            for si in 0..ext_sess.setup_count() {
+                let l2d = ext_sim.setups[si].lathe.as_ref().expect("2D lathe data");
+                let n_segs = ext_sess.segment_count(si);
+                let f0 = parse_exact_frame_binary(&ext_sess.eval_frame(si, 0, 0.0, false)).unwrap();
+                let fend =
+                    parse_exact_frame_binary(&ext_sess.eval_frame(si, n_segs, 0.0, false)).unwrap();
+                let check_topo = |f: &clearnc::exact_session::DecodedExactFrame| {
+                    let mut em = clearnc::exact_zstack::ExactMesh::default();
+                    let mut min_x = f32::INFINITY;
+                    let mut max_x = f32::NEG_INFINITY;
+                    let mut min_y = f32::INFINITY;
+                    let mut max_y = f32::NEG_INFINITY;
+                    let mut min_z = f32::INFINITY;
+                    let mut max_z = f32::NEG_INFINITY;
+                    for tri in f.tri_data.chunks_exact(27) {
+                        for k in 0..3 {
+                            let off = k * 9;
+                            let p = [tri[off], tri[off + 1], tri[off + 2]];
+                            let n = [tri[off + 3], tri[off + 4], tri[off + 5]];
+                            min_x = min_x.min(p[0]);
+                            max_x = max_x.max(p[0]);
+                            min_y = min_y.min(p[1]);
+                            max_y = max_y.max(p[1]);
+                            min_z = min_z.min(p[2]);
+                            max_z = max_z.max(p[2]);
+                            assert!(!(p[1] < -1e-3 && p[2] > 1e-3), "open quadrant invaded: {p:?}");
+                            em.positions.push(p);
+                            em.normals.push(n);
+                        }
+                        em.tags.push(0);
+                    }
+                    let rep = em.verify_watertight();
+                    (min_x, max_x, min_y, max_y, min_z, max_z, rep)
+                };
+                let (x0_min, x0_max, y0_min, y0_max, z0_min, z0_max, rep0) = check_topo(&f0);
+                let (xe_min, xe_max, _, _, _, _, repe) = check_topo(&fend);
+                assert!(rep0.is_watertight_manifold(), "setup {} start not watertight: {rep0:?}", si + 1);
+                assert!(repe.is_watertight_manifold(), "setup {} end not watertight: {repe:?}", si + 1);
+                assert!(
+                    (x0_min as f64 - l2d.z_min_mm).abs() < 0.05
+                        && (x0_max as f64 - l2d.z_max_mm).abs() < 0.05,
+                    "[{mode}] Setup {} 3D X [{x0_min:.2}, {x0_max:.2}] != 2D [{:.2}, {:.2}]",
+                    si + 1,
+                    l2d.z_min_mm,
+                    l2d.z_max_mm
+                );
+                let mut prev_vol = f0.volume_cm3;
+                for s in 1..=n_segs {
+                    let fs = parse_exact_frame_binary(&ext_sess.eval_frame(si, s, 0.0, false)).unwrap();
+                    assert!(
+                        fs.volume_cm3 <= prev_vol + 1e-3,
+                        "[{mode}] Setup {} seg {s} vol increased: {prev_vol:.4} -> {:.4}",
+                        si + 1,
+                        fs.volume_cm3
+                    );
+                    prev_vol = fs.volume_cm3;
+                }
+                assert!(fend.volume_cm3 < f0.volume_cm3);
+                println!(
+                    "[LATHE PARITY {mode}] Setup {}: segs={n_segs} 2D_Z=[{:.2}, {:.2}] 3D_X_start=[{x0_min:.2}, {x0_max:.2}] 3D_X_end=[{xe_min:.2}, {xe_max:.2}] YZ=[{y0_min:.2}..{y0_max:.2}, {z0_min:.2}..{z0_max:.2}] vol={:.3}->{:.3}cm3 tris={}->{} wt=(degen={},bnd={},nm={})",
+                    si + 1,
+                    l2d.z_min_mm,
+                    l2d.z_max_mm,
+                    f0.volume_cm3,
+                    fend.volume_cm3,
+                    f0.tri_count,
+                    fend.tri_count,
+                    repe.degenerate_triangles,
+                    repe.open_boundary_edges,
+                    repe.non_manifold_edges
+                );
+            }
+        }
+    }
 }
 
 #[test]
