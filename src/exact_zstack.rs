@@ -27,11 +27,12 @@ use i_overlay::i_float::int::point::IntPoint;
 
 use crate::exact_geom2d::{
     circle_segments, contour_from_mm, contour_signed_area2_um2, cross_i128, dedup_int_contour,
-    diff_contours, diff_many_shapes, diff_shapes, ensure_ccw, mm_to_um, point_in_region, pt_mm,
-    pt_to_mm, rect_region, region_area_mm2, region_bbox, region_from_contour, simplify_region,
-    split_interface, swept_arc_capsule, swept_capsule, swept_disk, swept_disk_n,
-    transform_region_int, triangulate_shapes, triangulate_validated_shapes, um_to_mm,
-    union_contours, IntBBox, IntPath, IntPt, IntRegion, DEFAULT_CHORD_TOL_MM, INV_SCALE,
+    diff_contours, diff_many_shapes, diff_shapes, ensure_ccw, intersect_shapes, mm_to_um,
+    point_in_region, pt_mm, pt_to_mm, rect_region, region_area_mm2, region_bbox,
+    region_from_contour, simplify_region, split_interface, swept_arc_capsule, swept_capsule,
+    swept_disk, swept_disk_n, transform_region_int, triangulate_shapes,
+    triangulate_validated_shapes, um_to_mm, union_contours, union_many_shapes, IntBBox, IntPath,
+    IntPt, IntRegion, DEFAULT_CHORD_TOL_MM, INV_SCALE,
 };
 
 // ---------------------------------------------------------------------------
@@ -790,7 +791,7 @@ impl ExactZStack {
     pub fn from_region(region: IntRegion, z_bot: f64, z_top: f64) -> Self {
         let z_lo_um = mm_to_um(z_bot.min(z_top));
         let z_hi_um = mm_to_um(z_bot.max(z_top));
-        let clean = simplify_region(&region);
+        let clean = resolve_pinch_vertices_2d(&simplify_region(&region));
         let slabs = if clean.is_empty() || z_hi_um <= z_lo_um {
             Vec::new()
         } else {
@@ -958,10 +959,13 @@ impl ExactZStack {
             let new_reg = diff_contours(&slab.region, contours);
             let changed = new_reg != slab.region;
             if changed {
-                slab.region = new_reg;
+                slab.region = resolve_pinch_vertices_2d(&new_reg);
                 slab.refresh_bbox();
                 if let Some(ref mut bev) = slab.bevel {
-                    bev.narrow_region = diff_contours(&bev.narrow_region, contours);
+                    bev.narrow_region = intersect_shapes(
+                        &diff_contours(&bev.narrow_region, contours),
+                        &slab.region,
+                    );
                     if bev.narrow_region == slab.region {
                         slab.bevel = None;
                     }
@@ -1087,10 +1091,13 @@ impl ExactZStack {
             }
             let new_reg = diff_shapes(&slab.region, cut_region);
             if new_reg != slab.region {
-                slab.region = new_reg;
+                slab.region = resolve_pinch_vertices_2d(&new_reg);
                 slab.refresh_bbox();
                 if let Some(ref mut bev) = slab.bevel {
-                    bev.narrow_region = diff_shapes(&bev.narrow_region, cut_region);
+                    bev.narrow_region = intersect_shapes(
+                        &diff_shapes(&bev.narrow_region, cut_region),
+                        &slab.region,
+                    );
                     if bev.narrow_region == slab.region {
                         slab.bevel = None;
                     }
@@ -1151,10 +1158,13 @@ impl ExactZStack {
             }
             let new_reg = diff_many_shapes(&slab.region, cut_regions);
             if new_reg != slab.region {
-                slab.region = new_reg;
+                slab.region = resolve_pinch_vertices_2d(&new_reg);
                 slab.refresh_bbox();
                 if let Some(ref mut bev) = slab.bevel {
-                    bev.narrow_region = diff_many_shapes(&bev.narrow_region, cut_regions);
+                    bev.narrow_region = intersect_shapes(
+                        &diff_many_shapes(&bev.narrow_region, cut_regions),
+                        &slab.region,
+                    );
                     if bev.narrow_region == slab.region {
                         slab.bevel = None;
                     }
@@ -1200,16 +1210,13 @@ impl ExactZStack {
             return;
         }
         let dz = (z_from_mm - z_to_mm).abs();
-        let steps = ((dz / 0.25).ceil() as usize).clamp(4, 16);
+        let steps = ((dz / 0.5).ceil() as usize).clamp(1, 8);
         let mut micro_slabs = Vec::with_capacity(steps);
         let mut bbox: Option<IntBBox> = None;
         let stack_lo = self.min_z_um();
         let stack_hi = self.max_z_um();
-        let z_lo_all = mm_to_um(z_from_mm.min(z_to_mm)).max(stack_lo);
-        let z_hi_all = mm_to_um(z_from_mm.max(z_to_mm) + flute_len_mm).min(stack_hi);
-        if z_hi_all <= z_lo_all {
-            return;
-        }
+        let mut z_lo_all = i32::MAX;
+        let mut z_hi_all = i32::MIN;
 
         for s in 0..steps {
             let t0 = (s as f64) / (steps as f64);
@@ -1226,16 +1233,27 @@ impl ExactZStack {
                 continue;
             }
             let reg = region_from_contour(swept_capsule(ax, ay, bx, by, r));
-            if let Some(b) = region_bbox(&reg) {
-                bbox = Some(match bbox {
-                    Some(prev) => prev.union(b),
-                    None => b,
-                });
-                micro_slabs.push((z_lo, z_hi, reg));
+            if let Some((hit_lo, hit_hi, clipped)) =
+                clip_ramp_micro_slab_against_slabs(&self.slabs, z_lo, z_hi, &reg)
+            {
+                if let Some(b) = region_bbox(&clipped) {
+                    bbox = Some(match bbox {
+                        Some(prev) => prev.union(b),
+                        None => b,
+                    });
+                    z_lo_all = z_lo_all.min(hit_lo);
+                    z_hi_all = z_hi_all.max(hit_hi);
+                    micro_slabs.push((hit_lo, hit_hi, clipped));
+                }
             }
         }
 
         if let Some(bbox) = bbox {
+            if !self.local_ramps.is_empty() {
+                for (mz_lo, mz_hi, mreg) in &micro_slabs {
+                    self.prune_earlier_ramps_covered_by(mreg, *mz_lo, *mz_hi);
+                }
+            }
             self.local_ramps.push(LocalRampCut {
                 bbox,
                 z_lo_um: z_lo_all,
@@ -1262,20 +1280,17 @@ impl ExactZStack {
     ) {
         let turns = (total_sweep_rad.abs() / TAU).max(0.1);
         let dz = (z_from_mm - z_to_mm).abs();
-        let steps = ((dz / 0.25).ceil() as usize)
-            .max((turns * 8.0).ceil() as usize)
-            .clamp(4, 32);
+        let steps = ((dz / 0.5).ceil() as usize)
+            .max((turns * 4.0).ceil() as usize)
+            .clamp(1, 12);
         let cw = total_sweep_rad < 0.0;
         let mut micro_slabs = Vec::with_capacity(steps);
         let mut bbox: Option<IntBBox> = None;
 
         let stack_lo = self.min_z_um();
         let stack_hi = self.max_z_um();
-        let z_lo_all = mm_to_um(z_from_mm.min(z_to_mm)).max(stack_lo);
-        let z_hi_all = mm_to_um(z_from_mm.max(z_to_mm) + flute_len_mm).min(stack_hi);
-        if z_hi_all <= z_lo_all {
-            return;
-        }
+        let mut z_lo_all = i32::MAX;
+        let mut z_hi_all = i32::MIN;
 
         for s in 0..steps {
             let t0 = (s as f64) / (steps as f64);
@@ -1294,16 +1309,27 @@ impl ExactZStack {
                 continue;
             }
             let reg = swept_arc_capsule(x0, y0, x1, y1, cx, cy, cw, tool_r_mm);
-            if let Some(b) = region_bbox(&reg) {
-                bbox = Some(match bbox {
-                    Some(prev) => prev.union(b),
-                    None => b,
-                });
-                micro_slabs.push((z_lo, z_hi, reg));
+            if let Some((hit_lo, hit_hi, clipped)) =
+                clip_ramp_micro_slab_against_slabs(&self.slabs, z_lo, z_hi, &reg)
+            {
+                if let Some(b) = region_bbox(&clipped) {
+                    bbox = Some(match bbox {
+                        Some(prev) => prev.union(b),
+                        None => b,
+                    });
+                    z_lo_all = z_lo_all.min(hit_lo);
+                    z_hi_all = z_hi_all.max(hit_hi);
+                    micro_slabs.push((hit_lo, hit_hi, clipped));
+                }
             }
         }
 
         if let Some(bbox) = bbox {
+            if !self.local_ramps.is_empty() {
+                for (mz_lo, mz_hi, mreg) in &micro_slabs {
+                    self.prune_earlier_ramps_covered_by(mreg, *mz_lo, *mz_hi);
+                }
+            }
             self.local_ramps.push(LocalRampCut {
                 bbox,
                 z_lo_um: z_lo_all,
@@ -1313,8 +1339,8 @@ impl ExactZStack {
         }
     }
 
-    fn collapse_ramps_covered_by(&mut self, cut_region: &IntRegion, cut_lo: i32, cut_hi: i32) {
-        if self.local_ramps.is_empty() {
+    fn prune_earlier_ramps_covered_by(&mut self, cut_region: &IntRegion, cut_lo: i32, cut_hi: i32) {
+        if self.local_ramps.is_empty() || cut_region.is_empty() {
             return;
         }
         let Some(cb) = region_bbox(cut_region) else {
@@ -1324,13 +1350,83 @@ impl ExactZStack {
             if !ramp.bbox.intersects(&cb) || ramp.z_hi_um <= cut_lo || ramp.z_lo_um >= cut_hi {
                 return true;
             }
+            let mut new_bbox: Option<IntBBox> = None;
+            let mut new_z_lo = i32::MAX;
+            let mut new_z_hi = i32::MIN;
             ramp.micro_slabs.retain_mut(|(mz_lo, mz_hi, mreg)| {
                 if cut_lo <= *mz_lo && cut_hi >= *mz_hi {
                     *mreg = diff_shapes(mreg, cut_region);
+                    if mreg.is_empty() || region_area_mm2(mreg) < 0.05 {
+                        return false;
+                    }
                 }
-                !mreg.is_empty()
+                if let Some(b) = region_bbox(mreg) {
+                    new_bbox = Some(match new_bbox {
+                        Some(prev) => prev.union(b),
+                        None => b,
+                    });
+                    new_z_lo = new_z_lo.min(*mz_lo);
+                    new_z_hi = new_z_hi.max(*mz_hi);
+                    true
+                } else {
+                    false
+                }
             });
-            !ramp.micro_slabs.is_empty()
+            if let Some(b) = new_bbox {
+                ramp.bbox = b;
+                ramp.z_lo_um = new_z_lo;
+                ramp.z_hi_um = new_z_hi;
+                !ramp.micro_slabs.is_empty()
+            } else {
+                false
+            }
+        });
+    }
+
+    fn collapse_ramps_covered_by(&mut self, cut_region: &IntRegion, cut_lo: i32, cut_hi: i32) {
+        if self.local_ramps.is_empty() {
+            return;
+        }
+        let Some(cb) = region_bbox(cut_region) else {
+            return;
+        };
+        let slabs = &self.slabs;
+        self.local_ramps.retain_mut(|ramp| {
+            if !ramp.bbox.intersects(&cb) || ramp.z_hi_um <= cut_lo || ramp.z_lo_um >= cut_hi {
+                return true;
+            }
+            let mut new_bbox: Option<IntBBox> = None;
+            let mut new_z_lo = i32::MAX;
+            let mut new_z_hi = i32::MIN;
+            ramp.micro_slabs.retain_mut(|(mz_lo, mz_hi, mreg)| {
+                let Some((hit_lo, hit_hi, remaining)) =
+                    clip_ramp_micro_slab_against_slabs(slabs, *mz_lo, *mz_hi, mreg)
+                else {
+                    return false;
+                };
+                *mz_lo = hit_lo;
+                *mz_hi = hit_hi;
+                *mreg = remaining;
+                if let Some(b) = region_bbox(mreg) {
+                    new_bbox = Some(match new_bbox {
+                        Some(prev) => prev.union(b),
+                        None => b,
+                    });
+                    new_z_lo = new_z_lo.min(hit_lo);
+                    new_z_hi = new_z_hi.max(hit_hi);
+                    true
+                } else {
+                    false
+                }
+            });
+            if let Some(b) = new_bbox {
+                ramp.bbox = b;
+                ramp.z_lo_um = new_z_lo;
+                ramp.z_hi_um = new_z_hi;
+                !ramp.micro_slabs.is_empty()
+            } else {
+                false
+            }
         });
     }
 
@@ -1700,10 +1796,11 @@ impl ExactZStack {
 
             let new_narrow = diff_shapes(&cur_narrow, &sweep_top);
             let new_wide = if !sweep_bot.is_empty() {
-                diff_shapes(&slab.region, &sweep_bot)
+                resolve_pinch_vertices_2d(&diff_shapes(&slab.region, &sweep_bot))
             } else {
                 slab.region.clone()
             };
+            let new_narrow = intersect_shapes(&new_narrow, &new_wide);
 
             if new_narrow == cur_narrow && new_wide == slab.region {
                 continue;
@@ -1910,6 +2007,20 @@ impl ExactZStack {
         }
         self.last_rebuilt_slab_count = rebuilt;
         rebuilt
+    }
+
+    /// Exports the full watertight 3D mesh (`ExactMesh`) AND exact solid volume in one pass
+    /// (avoiding double ramp materialization when `!self.local_ramps.is_empty()`).
+    pub fn to_mesh_and_volume_mm3(&mut self) -> (ExactMesh, f64) {
+        if !self.local_ramps.is_empty() {
+            let mut resolved = self.materialized_with_ramps();
+            let vol = resolved.volume_mm3_no_ramps();
+            let mesh = resolved.to_mesh();
+            return (mesh, vol);
+        }
+        let mesh = self.to_mesh();
+        let vol = self.volume_mm3_no_ramps();
+        (mesh, vol)
     }
 
     /// Exports the full watertight 3D mesh (`ExactMesh`), reusing all clean cached slab meshes
@@ -2956,6 +3067,143 @@ fn collect_region_verts(region: &IntRegion, out: &mut Vec<IntPt>) {
 fn dedup_points(pts: &mut Vec<IntPt>) {
     pts.sort_unstable_by_key(|p| (p.x, p.y));
     pts.dedup();
+}
+
+/// Clips a ramp/helix micro-slab `(mz_lo, mz_hi, mreg)` against the actual remaining solid
+/// `slab.region` across all overlapping slabs in `slabs`. Returns `None` if the cut area
+/// has already been completely milled away (or only `< 0.05 mm²` chord-phase slivers remain).
+fn clip_ramp_micro_slab_against_slabs(
+    slabs: &[ZSlab],
+    mz_lo: i32,
+    mz_hi: i32,
+    mreg: &IntRegion,
+) -> Option<(i32, i32, IntRegion)> {
+    if mreg.is_empty() || mz_hi <= mz_lo {
+        return None;
+    }
+    let mb = region_bbox(mreg)?;
+    let mut active_hits: Vec<IntRegion> = Vec::new();
+    let mut hit_z_lo = i32::MAX;
+    let mut hit_z_hi = i32::MIN;
+    for slab in slabs {
+        if slab.z_hi_um <= mz_lo || slab.z_lo_um >= mz_hi {
+            continue;
+        }
+        let Some(sb) = slab.bbox else {
+            continue;
+        };
+        if !sb.intersects(&mb) {
+            continue;
+        }
+        let inter = intersect_shapes(mreg, &slab.region);
+        if !inter.is_empty() {
+            hit_z_lo = hit_z_lo.min(slab.z_lo_um.max(mz_lo));
+            hit_z_hi = hit_z_hi.max(slab.z_hi_um.min(mz_hi));
+            active_hits.push(inter);
+        }
+    }
+    if active_hits.is_empty() || hit_z_hi <= hit_z_lo {
+        return None;
+    }
+    let remaining = if active_hits.len() == 1 {
+        active_hits.into_iter().next().unwrap()
+    } else {
+        union_many_shapes(&active_hits)
+    };
+    if remaining.is_empty() || region_area_mm2(&remaining) < 0.05 {
+        return None;
+    }
+    Some((hit_z_lo, hit_z_hi, remaining))
+}
+
+/// Detects and cleanly resolves 2D pinch vertices (duplicate vertices across/within contours
+/// or T-touch vertices lying strictly on another contour edge) by subtracting a tiny `2 µm`
+/// square clip at each pinch point through `i_overlay`, ensuring extruded 3D walls remain
+/// strictly 2-manifold (`non_manifold_edges == 0`). Zero-overhead fast path when no pinch exists.
+pub(crate) fn resolve_pinch_vertices_2d(region: &IntRegion) -> IntRegion {
+    if region.is_empty() {
+        return Vec::new();
+    }
+    let mut cur: Option<IntRegion> = None;
+    for pass in 0..3i32 {
+        let src: &IntRegion = cur.as_ref().unwrap_or(region);
+        let mut total_v = 0usize;
+        for shape in src {
+            for contour in shape {
+                total_v += contour.len();
+            }
+        }
+        if total_v < 4 {
+            break;
+        }
+
+        let mut all_pts: Vec<IntPt> = Vec::with_capacity(total_v);
+        for shape in src {
+            for contour in shape {
+                all_pts.extend_from_slice(contour);
+            }
+        }
+        all_pts.sort_unstable_by_key(|p| (p.x, p.y));
+
+        let mut pinch_pts: Vec<IntPt> = Vec::new();
+        for w in all_pts.windows(2) {
+            if w[0] == w[1] {
+                pinch_pts.push(w[0]);
+            }
+        }
+        all_pts.dedup();
+
+        // Also detect T-touch pinch vertices where a vertex of one contour lies strictly
+        // inside an edge of another contour (which `split_segment_chain` would extrude into
+        // a 4-triangle `(2,2)` non-manifold vertical edge).
+        for shape in src {
+            for contour in shape {
+                let n = contour.len();
+                if n < 3 {
+                    continue;
+                }
+                for i in 0..n {
+                    let a = contour[i];
+                    let b = contour[(i + 1) % n];
+                    if a == b {
+                        continue;
+                    }
+                    let min_x = a.x.min(b.x);
+                    let max_x = a.x.max(b.x);
+                    let min_y = a.y.min(b.y);
+                    let max_y = a.y.max(b.y);
+                    let start = all_pts.partition_point(|p| p.x < min_x);
+                    for &p in &all_pts[start..] {
+                        if p.x > max_x {
+                            break;
+                        }
+                        if p.y >= min_y && p.y <= max_y && point_strictly_on_segment(p, a, b) {
+                            pinch_pts.push(p);
+                        }
+                    }
+                }
+            }
+        }
+
+        if pinch_pts.is_empty() {
+            break;
+        }
+        dedup_points(&mut pinch_pts);
+        let r = 2 + pass;
+        let clips: Vec<IntPath> = pinch_pts
+            .into_iter()
+            .map(|p| {
+                vec![
+                    IntPoint::new(p.x - r, p.y - r),
+                    IntPoint::new(p.x + r, p.y - r),
+                    IntPoint::new(p.x + r, p.y + r),
+                    IntPoint::new(p.x - r, p.y + r),
+                ]
+            })
+            .collect();
+        cur = Some(diff_contours(src, &clips));
+    }
+    cur.unwrap_or_else(|| region.clone())
 }
 
 /// Returns true iff `p` lies strictly in the interior of integer segment `a -> b` (exact `cross == 0`).
