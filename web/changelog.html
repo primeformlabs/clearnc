@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.25.3" />
+  <link rel="stylesheet" href="./landing.css?v=0.25.4" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.25.3</span>
+        <span class="brand-tag">v0.25.4</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.25.3
+            Release Notes &middot; ClearNC v0.25.4
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -83,7 +83,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 64 of 64 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 65 of 65 releases</span>
         </div>
       </div>
     </section>
@@ -125,8 +125,38 @@
           </article>
           -->
 
-          <!-- ===== v0.25.3 (LATEST): Visualize Default Initial Tab in ClearNC Studio ===== -->
-          <article id="v0.25.3" class="release-entry latest" data-categories="sim language">
+          <!-- ===== v0.25.4 (LATEST): Exact 3D Lathe Horizontal Orientation, Cutaway, Chuck Jaws & 2D/3D Stock Parity ===== -->
+          <article id="v0.25.4" class="release-entry latest" data-categories="sim gcode">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.25.4" target="_blank" rel="noopener noreferrer">v0.25.4</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 14, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-sim">Exact 3D Lathe</span>
+                <span class="release-tag tag-gcode">2D/3D Parity</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Exact 3D Turning</span>
+                  <h2>Exact 3D Lathe Horizontal Orientation, Camera-Facing Cutaway, Chuck Jaws &amp; 2D/3D Stock Parity</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge improved">Improved</span><span><strong>Horizontal Spindle Alignment (1:1 with 2D Section):</strong> Exact 3D Lathe now aligns horizontally along the spindle axis (<code>Z</code> horizontal, <code>X</code> radial), matching the 2D Section, OD/ID turning tools, boring bars, centerline drills, profile overlays, Measure tool, and STEP Compare 1:1 while keeping Mill-Turn INTEGREX kinematics intact.</span></li>
+                <li><span class="change-badge improved">Improved</span><span><strong>Camera-Facing 270&deg; Cutaway &amp; Interior Shading:</strong> The Exact 3D Lathe cutaway now opens toward the camera along <code>+X</code> with warm steel interior section shading coplanar with the cutting tool so internal bores, shoulders, and grooves remain clearly visible during live cutting.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>3D Chuck Jaws, Z/X Triad &amp; Multi-Setup Tool Hygiene:</strong> Restored 3D chuck jaws clamping the bar in Exact 3D Lathe view, corrected Z/X axes triad labels, snapped centerline drills cleanly onto the spindle axis, and hardened multi-setup tool cache keys across setups.</span></li>
+                <li><span class="change-badge improved">Improved</span><span><strong>1:1 2D/3D Stock, Chuck Grip, Groove Blade &amp; Setup 2 Carryover Parity:</strong> Synchronized bar stock stick-out, chuck grip, back-face datum, groove/part-off blade span, and Setup 2 180&deg;-flipped carryover between 2D Section and Exact 3D across both Plan and G-Code Replay modes.</span></li>
+                <li><span class="change-badge verified">Verified</span><span>Full verification across the Rust test suite, JS Studio/UI/WASM test suites, <code>v0.25.4</code> WASM Studio verification (55/55 machines, 19/19 examples, 32/32 JS syntax, 17/17 Team Client, 9/9 Mobile/PWA), and 30/30 Team backend tests.</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html?example=stepped_shaft_lathe">Try Lathe in Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.25.3: Visualize Default Initial Tab in ClearNC Studio ===== -->
+          <article id="v0.25.3" class="release-entry" data-categories="sim language">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.25.3" target="_blank" rel="noopener noreferrer">v0.25.3</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 14, 2026</span>
@@ -138,7 +168,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; Instant 3D Part Preview</span>
+                  <span class="release-kicker">Instant 3D Part Preview</span>
                   <h2>Default ClearNC Studio Right Pane to the Live 3D Visualize Tab</h2>
                 </div>
               </div>
@@ -2633,7 +2663,7 @@
           <span class="brand">
             <span>ClearNC</span>
           </span>
-          <span>v0.25.3 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
+          <span>v0.25.4 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
         </div>
 
         <div class="footer-links">
@@ -2648,6 +2678,6 @@
     </div>
   </footer>
 
-  <script src="./landing.js?v=0.25.3"></script>
+  <script src="./landing.js?v=0.25.4"></script>
 </body>
 </html>
