@@ -4396,8 +4396,7 @@ select.btn-ide option {
   position: relative;
   display: flex;
   align-items: center;
-  gap: 7px;
-  padding: 6px 7px;
+  padding: 6px 7px 6px 8px;
   border-radius: var(--radius-sm);
   border: 1px solid transparent;
   cursor: pointer;
@@ -4406,10 +4405,19 @@ select.btn-ide option {
 }
 .ws-file-item:hover {
   background: var(--bg-hover);
+  border-color: var(--border);
+}
+.ws-file-item.is-menu-open {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
 }
 .ws-file-item.active {
   background: var(--accent-bg);
   border-color: var(--border-strong);
+}
+.ws-file-item.active:hover {
+  background: var(--accent-bg);
+  border-color: var(--hover-border);
 }
 .ws-flavor-tag {
   font-family: var(--font-mono);
@@ -4435,15 +4443,36 @@ select.btn-ide option {
   color: var(--c-millturn);
 }
 .ws-file-main {
-  flex: 1;
+  flex: 1 1 auto;
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 1px;
+  gap: 2px;
+}
+.ws-file-row-top {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  min-height: 24px;
+  min-width: 0;
+}
+.ws-file-row-sub {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  height: 16px;
+  min-height: 16px;
+  min-width: 0;
+  flex-wrap: nowrap;
+  overflow: hidden;
 }
 .ws-file-name {
+  flex: 1 1 auto;
+  min-width: 0;
   font-size: 12px;
   font-weight: 500;
+  line-height: 1.3;
   color: var(--text-primary);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -4453,8 +4482,11 @@ select.btn-ide option {
   font-weight: 600;
 }
 .ws-file-meta {
+  flex: 1 1 auto;
+  min-width: 0;
   font-family: var(--font-mono);
   font-size: 9.5px;
+  line-height: 1.25;
   color: var(--text-muted);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -4462,7 +4494,7 @@ select.btn-ide option {
 }
 .ws-rename-input {
   width: 100%;
-  height: 22px;
+  height: 24px;
   padding: 0 5px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--accent);
@@ -4472,60 +4504,145 @@ select.btn-ide option {
   font-size: 11.5px;
   outline: none;
 }
-.ws-item-actions {
-  display: none;
-  align-items: center;
-  gap: 2px;
-  flex-shrink: 0;
-}
-.ws-file-item:hover .ws-item-actions,
-.ws-file-item.active .ws-item-actions,
-.ws-file-item:focus-within .ws-item-actions {
-  display: inline-flex;
-}
-.ws-act-btn {
+.ws-file-menu-trigger {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 20px;
-  height: 20px;
-  padding: 0 4px;
+  width: 24px;
+  height: 24px;
+  min-width: 24px;
+  padding: 0;
   border: 1px solid transparent;
-  border-radius: 3px;
+  border-radius: var(--radius-sm);
   background: transparent;
-  color: var(--text-secondary);
-  font-size: 11px;
-  font-weight: 600;
+  color: var(--text-muted);
+  font-size: 15px;
+  line-height: 1;
   cursor: pointer;
-  font-family: inherit;
+  flex-shrink: 0;
+  opacity: 0.68;
+  transition: background 0.1s ease, border-color 0.1s ease, color 0.1s ease, opacity 0.1s ease;
 }
-.ws-act-btn:hover {
-  background: var(--bg-surface);
+.ws-file-item:hover .ws-file-menu-trigger,
+.ws-file-item.active .ws-file-menu-trigger,
+.ws-file-item.is-menu-open .ws-file-menu-trigger,
+.ws-file-menu-trigger:focus-visible {
+  opacity: 1;
+  color: var(--text-secondary);
+}
+.ws-file-menu-trigger:hover,
+.ws-file-menu-trigger.is-open,
+.ws-file-menu-trigger[aria-expanded="true"] {
+  opacity: 1;
+  background: var(--accent-bg);
   border-color: var(--border-strong);
   color: var(--text-primary);
 }
-.ws-act-btn.is-danger:hover {
-  background: var(--red-bg);
-  border-color: color-mix(in srgb, var(--red) 45%, transparent);
-  color: var(--red);
+.ws-file-menu-trigger:focus-visible {
+  outline: 1.5px solid var(--accent);
+  outline-offset: -1px;
 }
-.ws-fork-btn {
-  height: 20px;
-  padding: 0 6px;
-  border-radius: 3px;
+
+/* ===== FLOATING FILE CARD CONTEXT MENU ===== */
+.ws-file-context-menu {
+  position: fixed;
+  z-index: 950;
+  min-width: 196px;
+  max-width: 260px;
+  padding: 4px;
+  border-radius: 8px;
   border: 1px solid var(--border-strong);
   background: var(--bg-surface);
   color: var(--text-primary);
-  font-size: 10px;
-  font-weight: 600;
-  cursor: pointer;
+  box-shadow: var(--shadow), 0 4px 14px rgba(0, 0, 0, 0.18);
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  overflow-y: auto;
+  outline: none;
+  animation: wsCtxMenuIn 0.09s ease-out;
+}
+.ws-file-context-menu[hidden] {
+  display: none !important;
+}
+@keyframes wsCtxMenuIn {
+  from {
+    opacity: 0;
+    transform: translateY(-3px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+.ws-ctx-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 30px;
+  padding: 5px 9px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-primary);
   font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.25;
+  text-align: left;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: background 0.08s ease, color 0.08s ease;
+}
+.ws-ctx-menu-item:hover:not(:disabled),
+.ws-ctx-menu-item:focus-visible:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+  outline: none;
+}
+.ws-ctx-menu-item:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.ws-ctx-menu-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+  color: var(--text-muted);
+}
+.ws-ctx-menu-item:hover:not(:disabled) .ws-ctx-menu-icon,
+.ws-ctx-menu-item:focus-visible:not(:disabled) .ws-ctx-menu-icon {
+  color: var(--text-secondary);
+}
+.ws-ctx-menu-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
-.ws-fork-btn:hover {
-  background: var(--accent-strong);
-  border-color: var(--accent-strong);
-  color: var(--on-accent);
+.ws-ctx-menu-divider {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--border);
+  flex-shrink: 0;
+}
+.ws-ctx-menu-item.is-danger {
+  color: var(--red);
+}
+.ws-ctx-menu-item.is-danger .ws-ctx-menu-icon {
+  color: var(--red);
+}
+.ws-ctx-menu-item.is-danger:hover:not(:disabled),
+.ws-ctx-menu-item.is-danger:focus-visible:not(:disabled) {
+  background: var(--red-bg);
+  color: var(--red);
 }
 
 .ws-tools-row {
@@ -8676,12 +8793,24 @@ select.btn-ide option {
   opacity: 0.9;
 }
 .ws-file-drag-grip {
-  margin-top: 2px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 10px;
+  height: 20px;
+  padding: 0;
+  font-size: 12px;
+  letter-spacing: 0;
+  opacity: 0.35;
+  transition: opacity 0.1s ease, color 0.1s ease;
+}
+.ws-team-file-item:hover .ws-file-drag-grip {
+  opacity: 0.85;
+  color: var(--text-secondary);
 }
 .ws-team-file-item {
-  align-items: flex-start;
-  padding: 6px 6px;
-  gap: 4px;
+  align-items: center;
+  padding: 6px 6px 6px 7px;
 }
 .ws-team-file-item.is-dragging {
   opacity: 0.45;
@@ -8699,22 +8828,12 @@ select.btn-ide option {
     box-shadow: none;
   }
 }
-.ws-team-file-top {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  min-width: 0;
-}
-.ws-team-file-top .ws-file-name {
-  flex: 1;
-  min-width: 0;
-}
 .ws-team-flavor-pill {
   font-family: var(--font-mono);
   font-size: 9px;
   font-weight: 700;
   letter-spacing: 0.02em;
-  padding: 1px 4px;
+  padding: 1px 5px;
   border-radius: 3px;
   flex-shrink: 0;
   background: color-mix(in srgb, var(--c-mill3) 14%, transparent);
@@ -8732,13 +8851,6 @@ select.btn-ide option {
   background: color-mix(in srgb, var(--c-millturn) 14%, transparent);
   color: var(--c-millturn);
 }
-.ws-team-file-sub {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 4px;
-  margin-top: 2px;
-}
 .ws-team-viewer-pill {
   display: inline-flex;
   align-items: center;
@@ -8752,7 +8864,8 @@ select.btn-ide option {
   font-family: var(--font-mono);
   font-size: 9px;
   font-weight: 600;
-  max-width: 100%;
+  flex-shrink: 0;
+  max-width: 110px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -8788,6 +8901,10 @@ select.btn-ide option {
   font-family: var(--font-mono);
   font-size: 9px;
   font-weight: 600;
+  flex-shrink: 0;
+  max-width: 86px;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 .ws-team-lock-pill.is-mine {
@@ -8799,18 +8916,6 @@ select.btn-ide option {
 .ws-team-act-chip:disabled {
   opacity: 0.58;
   cursor: wait;
-}
-.ws-team-item-actions {
-  display: none;
-  align-items: center;
-  gap: 1px;
-  margin-top: 4px;
-  flex-wrap: wrap;
-}
-.ws-team-file-item:hover .ws-team-item-actions,
-.ws-team-file-item.active .ws-team-item-actions,
-.ws-team-file-item:focus-within .ws-team-item-actions {
-  display: flex;
 }
 .ws-team-act-chip {
   height: 19px;
@@ -10397,7 +10502,6 @@ select.btn-ide option {
 .m-topbar,
 .m-files-controls,
 .m-ws-sec-toggle,
-.m-file-more-btn,
 .m-example-bar-dismiss,
 .m-code-fab-pill,
 .m-code-more-menu,
@@ -10782,8 +10886,6 @@ select.btn-ide option {
 .studio-root[data-ui="mobile"] .ws-sidebar .ws-my-programs .ws-head-actions,
 .studio-root[data-ui="mobile"] .ws-sidebar .ws-my-static-label,
 .studio-root[data-ui="mobile"] .ws-sidebar .ws-report-btn,
-.studio-root[data-ui="mobile"] .ws-sidebar .ws-item-actions,
-.studio-root[data-ui="mobile"] .ws-sidebar .ws-team-item-actions,
 .studio-root[data-ui="mobile"] .ws-sidebar [data-el="ws-open-folder-btn"] {
   display: none !important;
 }
@@ -10935,11 +11037,15 @@ select.btn-ide option {
   border-radius: 11px;
   border: 1px solid var(--border);
   background: var(--bg-surface);
-  gap: 9px;
 }
 .studio-root[data-ui="mobile"] .ws-sidebar .ws-file-item.active {
   border-color: var(--accent);
   background: var(--accent-bg);
+}
+.studio-root[data-ui="mobile"] .ws-sidebar .ws-file-row-top {
+  height: auto;
+  min-height: 36px;
+  gap: 7px;
 }
 .studio-root[data-ui="mobile"] .ws-sidebar .ws-file-name {
   font-size: 13.5px;
@@ -10948,24 +11054,20 @@ select.btn-ide option {
 .studio-root[data-ui="mobile"] .ws-sidebar .ws-file-meta {
   font-size: 11px;
 }
-.studio-root[data-ui="mobile"] .m-file-more-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 44px;
-  height: 44px;
-  min-width: 44px;
-  border-radius: 10px;
-  border: none;
-  background: transparent;
+.studio-root[data-ui="mobile"] .ws-sidebar .ws-file-drag-grip {
+  display: none;
+}
+.studio-root[data-ui="mobile"] .ws-sidebar .ws-file-menu-trigger {
+  width: 36px;
+  height: 36px;
+  min-width: 36px;
+  border-radius: 9px;
   color: var(--text-secondary);
-  font-size: 20px;
-  line-height: 1;
-  cursor: pointer;
-  flex-shrink: 0;
+  font-size: 19px;
+  opacity: 1;
   touch-action: manipulation;
 }
-.studio-root[data-ui="mobile"] .m-file-more-btn:active {
+.studio-root[data-ui="mobile"] .ws-sidebar .ws-file-menu-trigger:active {
   background: var(--bg-hover);
   color: var(--text-primary);
 }

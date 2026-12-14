@@ -218,6 +218,181 @@ function flavorPillLabel(flavor) {
   return '3-Axis';
 }
 
+const FILE_CONTEXT_MENU_ICONS = {
+  history:
+    '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M8 4.8V8l2.2 1.4"/></svg>',
+  rename:
+    '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.3 2.5a1.5 1.5 0 0 1 2.1 2.1L5.6 12.4 2.5 13.5l1.1-3.1 7.7-7.9z"/></svg>',
+  folder:
+    '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 4.2A1.2 1.2 0 0 1 3.2 3h3l1.3 1.5h5.3A1.2 1.2 0 0 1 14 5.7v6.1a1.2 1.2 0 0 1-1.2 1.2H3.2A1.2 1.2 0 0 1 2 11.8V4.2z"/></svg>',
+  move:
+    '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5.5h10M10 2.5l3 3-3 3M13 10.5H3M6 7.5l-3 3 3 3"/></svg>',
+  copy:
+    '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1.4"/><path d="M10.5 5.5V3.9A1.4 1.4 0 0 0 9.1 2.5H3.9A1.4 1.4 0 0 0 2.5 3.9v5.2a1.4 1.4 0 0 0 1.4 1.4h1.6"/></svg>',
+  download:
+    '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.5v7.5M5 7.5L8 10.5l3-3M3 13h10"/></svg>',
+  trash:
+    '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.2h11M6 4.2V2.8h4v1.4M4.2 4.2l.6 8.6a1.1 1.1 0 0 0 1.1 1h4.2a1.1 1.1 0 0 0 1.1-1l.6-8.6"/></svg>',
+};
+
+/**
+ * Build grouped floating context-menu items for any Files sidebar file card
+ * (Shared Team, Personal Cloud, Local "My Programs", or Built-in Example),
+ * enforcing viewer read-only and active-team permission guards.
+ */
+export function buildFileCardContextMenuItems(opts = {}) {
+  const {
+    kind = 'team',
+    scope = 'personal',
+    version = 1,
+    supportsVersionHistory = true,
+    readOnlyViewer = false,
+    role = '',
+    hasActiveTeam = true,
+    sharedScopeLabel = 'Shared Team',
+    teamMode = false,
+  } = opts;
+
+  const isViewer = Boolean(readOnlyViewer || String(role || '').toLowerCase() === 'viewer');
+  const teamName = String(sharedScopeLabel || '').trim() || 'Shared Team';
+  const canWriteShared = Boolean(hasActiveTeam) && !isViewer;
+
+  if (kind === 'local') {
+    return [
+      { type: 'item', id: 'rename', label: 'Rename', icon: 'rename' },
+      { type: 'item', id: 'duplicate', label: 'Duplicate', icon: 'copy' },
+      { type: 'item', id: 'download', label: 'Download .cnc', icon: 'download' },
+      { type: 'divider' },
+      { type: 'item', id: 'delete', label: 'Delete', icon: 'trash', danger: true },
+    ];
+  }
+
+  if (kind === 'example') {
+    if (teamMode) {
+      const items = [
+        { type: 'item', id: 'fork-personal', label: 'Save Copy to My Personal', icon: 'copy' },
+      ];
+      if (canWriteShared) {
+        items.push({
+          type: 'item',
+          id: 'fork-shared',
+          label: `Save Copy to ${teamName}`,
+          icon: 'move',
+        });
+      }
+      return items;
+    }
+    return [{ type: 'item', id: 'fork', label: 'Fork to My Programs', icon: 'copy' }];
+  }
+
+  // Cloud file cards ('team': scope === 'shared' | 'personal')
+  const isShared = scope === 'shared';
+  const canEditFile = isShared ? !isViewer : true;
+  const verNum =
+    Number.isFinite(Number(version)) && Number(version) > 0
+      ? Math.floor(Number(version))
+      : 1;
+
+  const items = [];
+  if (supportsVersionHistory) {
+    items.push({
+      type: 'item',
+      id: 'history',
+      label: `Version History (v${verNum})`,
+      icon: 'history',
+    });
+  }
+  if (canEditFile) {
+    items.push({ type: 'item', id: 'rename', label: 'Rename', icon: 'rename' });
+    items.push({ type: 'item', id: 'move-modal', label: 'Move to Folder\u2026', icon: 'folder' });
+  }
+  if (isShared) {
+    if (canEditFile) {
+      items.push({ type: 'item', id: 'move', label: 'Move to Personal', icon: 'move' });
+    }
+    items.push({ type: 'item', id: 'copy', label: 'Copy to Personal', icon: 'copy' });
+  } else if (canWriteShared) {
+    items.push({ type: 'item', id: 'move', label: `Move to ${teamName}`, icon: 'move' });
+    items.push({ type: 'item', id: 'copy', label: `Copy to ${teamName}`, icon: 'copy' });
+  }
+  items.push({ type: 'item', id: 'download', label: 'Download .cnc', icon: 'download' });
+
+  if (canEditFile) {
+    items.push({ type: 'divider' });
+    items.push({
+      type: 'item',
+      id: 'delete',
+      label: 'Move to Trash',
+      icon: 'trash',
+      danger: true,
+    });
+  }
+
+  return items;
+}
+
+/**
+ * Compute viewport-clamped & auto-flipped fixed coordinates for the floating
+ * file-card context menu so cards near the bottom or edges never clip off-screen.
+ */
+export function clampContextMenuPosition(opts = {}) {
+  const {
+    anchorRect = null,
+    anchorX = 0,
+    anchorY = 0,
+    menuWidth = 210,
+    menuHeight = 220,
+    viewportWidth = 1280,
+    viewportHeight = 800,
+    margin = 8,
+    gap = 4,
+  } = opts;
+
+  const vw = Math.max(120, Number(viewportWidth) || 0);
+  const vh = Math.max(120, Number(viewportHeight) || 0);
+  const m = Math.max(0, Number(margin) || 0);
+  const g = Math.max(0, Number(gap) || 0);
+  const maxHeight = Math.max(120, Math.floor(vh - m * 2));
+  const mw = Math.min(Math.max(0, Number(menuWidth) || 0), Math.max(0, vw - m * 2));
+  const mh = Math.min(Math.max(0, Number(menuHeight) || 0), maxHeight);
+
+  let left;
+  let top;
+  let flippedX = false;
+  let flippedY = false;
+
+  if (anchorRect && typeof anchorRect === 'object') {
+    left = (Number(anchorRect.right) || 0) - mw;
+    if (left < m) {
+      left = Number(anchorRect.left) || m;
+      flippedX = true;
+    }
+    top = (Number(anchorRect.bottom) || 0) + g;
+    if (top + mh > vh - m) {
+      top = (Number(anchorRect.top) || 0) - mh - g;
+      flippedY = true;
+    }
+  } else {
+    left = Number(anchorX) || 0;
+    if (left + mw > vw - m) {
+      left = left - mw;
+      flippedX = true;
+    }
+    top = Number(anchorY) || 0;
+    if (top + mh > vh - m) {
+      top = top - mh;
+      flippedY = true;
+    }
+  }
+
+  const maxLeft = Math.max(m, vw - mw - m);
+  const maxTop = Math.max(m, vh - mh - m);
+  left = Math.round(Math.min(Math.max(left, m), maxLeft));
+  top = Math.round(Math.min(Math.max(top, m), maxTop));
+
+  return { left, top, maxHeight, flippedX, flippedY };
+}
+
 const FLAVOR_META = [
   { id: 'mill_3axis', shortLabel: '3-Axis', fullLabel: '3-Axis Milling' },
   { id: 'mill_5axis', shortLabel: '5-Axis', fullLabel: '5-Axis Milling' },
@@ -366,6 +541,10 @@ export class ClearNCStudioElement extends HTMLElement {
     this._teamEditingSentAt = 0;
     this._teamEditingActive = false;
     this._teamUnsubs = [];
+    this._fileContextMenu = null;
+    this._onFileMenuDocPointerDown = null;
+    this._onFileMenuDocKeyDown = null;
+    this._onFileMenuScrollOrResize = null;
 
     this.lastValidate = null;
     this.lastCompile = null;
@@ -613,6 +792,7 @@ export class ClearNCStudioElement extends HTMLElement {
     this._teamJustMovedTimer = null;
     clearTimeout(this._teamEditingIdleTimer);
     this._teamEditingIdleTimer = null;
+    this._closeFileContextMenu({ restoreFocus: false });
     this._closeCloudModal();
     this._cleanupTeamSubscriptions();
     this._teardownExactSession();
@@ -2154,6 +2334,8 @@ export class ClearNCStudioElement extends HTMLElement {
 
         <div class="team-auth-gate" data-el="team-auth-gate" role="dialog" aria-modal="true" aria-label="Sign in to ClearNC Team Workspace"></div>
 
+        <div class="ws-file-context-menu" data-el="ws-file-context-menu" role="menu" aria-hidden="true" tabindex="-1" hidden></div>
+
         <div class="studio-toast" data-el="studio-toast" role="status" aria-live="polite"></div>
       </div>
     `;
@@ -2186,6 +2368,7 @@ export class ClearNCStudioElement extends HTMLElement {
     this.importCncInputEl = q('[data-el="import-cnc-input"]');
     this.importStepInputEl = q('[data-el="import-step-input"]');
     this.restoreJsonInputEl = q('[data-el="restore-json-input"]');
+    this.wsFileContextMenuEl = q('[data-el="ws-file-context-menu"]');
     this.toastEl = q('[data-el="studio-toast"]');
 
     // Team Workspace DOM refs (dormant unless Team Mode is enabled)
@@ -2349,6 +2532,7 @@ export class ClearNCStudioElement extends HTMLElement {
     this.mReturnPillEl = q('[data-el="m-return-pill"]');
 
     this._bindShellEvents();
+    this._bindFileContextMenuEvents();
     this._bindMobileShellEvents();
   }
 
@@ -2509,37 +2693,7 @@ export class ClearNCStudioElement extends HTMLElement {
 
     // Delegated clicks inside "My Programs" list
     this.wsMyListEl.addEventListener('click', async (e) => {
-      const actBtn = e.target.closest('[data-ws-act]');
-      if (actBtn) {
-        e.stopPropagation();
-        const act = actBtn.dataset.wsAct;
-        const id = actBtn.dataset.fileId;
-        if (!id) return;
-        if (act === 'rename') {
-          this._renamingFileId = id;
-          this._renderWorkspaceSidebar();
-          const inp = this.wsMyListEl.querySelector('.ws-rename-input');
-          if (inp) {
-            inp.focus();
-            const dot = inp.value.lastIndexOf('.');
-            inp.setSelectionRange(0, dot > 0 ? dot : inp.value.length);
-          }
-        } else if (act === 'duplicate') {
-          const dup = await this.workspace.duplicateFile(id);
-          if (dup) {
-            await this._activateWorkspaceFile(dup.id);
-            this._showToast(`Duplicated as ${dup.name}`);
-          }
-        } else if (act === 'download') {
-          const rec = this.workspace.getFile(id);
-          if (rec) downloadTextFile(rec.name, rec.source);
-        } else if (act === 'delete') {
-          const rec = this.workspace.getFile(id);
-          if (rec) this._confirmDeleteWorkspaceFile(rec);
-        }
-        return;
-      }
-      if (e.target.closest('.ws-rename-input')) return;
+      if (e.target.closest('[data-file-menu-trigger]') || e.target.closest('.ws-rename-input')) return;
       const item = e.target.closest('[data-ws-file-id]');
       if (item) {
         const fileRec = this.workspace.getFile(item.dataset.wsFileId);
@@ -2574,31 +2728,7 @@ export class ClearNCStudioElement extends HTMLElement {
 
     // Delegated clicks inside "Built-in Examples" list
     this.wsExListEl.addEventListener('click', async (e) => {
-      const teamForkBtn = e.target.closest('[data-team-fork-example]');
-      if (teamForkBtn && this._teamMode) {
-        e.stopPropagation();
-        const ex = this.examples.find((x) => x.id === teamForkBtn.dataset.teamForkExample);
-        const targetScope = teamForkBtn.dataset.teamForkScope || 'personal';
-        if (ex) {
-          await this._saveExampleToTeam(ex, targetScope);
-        }
-        return;
-      }
-      const forkBtn = e.target.closest('[data-fork-example]');
-      if (forkBtn) {
-        e.stopPropagation();
-        const ex = this.examples.find((x) => x.id === forkBtn.dataset.forkExample);
-        if (ex) {
-          const rec = await this.workspace.forkExample(ex, {
-            controller: ex.flavor === (this.programCtx.flavor || 'mill_3axis') ? this._getEffectiveController() : '',
-            pickupMode: this._pickupMode,
-            optimize: this._optimizeToolChanges,
-          });
-          await this._activateWorkspaceFile(rec.id);
-          this._showToast(`Saved "${rec.name}" to My Programs`);
-        }
-        return;
-      }
+      if (e.target.closest('[data-file-menu-trigger]')) return;
       const item = e.target.closest('[data-ws-example-id]');
       if (item) {
         if (this._teamMode && this._activeTeamFile && this._teamDirty && !this._teamConflict) {
@@ -7254,35 +7384,12 @@ export class ClearNCStudioElement extends HTMLElement {
       }
     } else {
       this.wsMyListEl.innerHTML = files
-        .map((f) => {
-          const isActive = f.id === activeFileId;
-          const isRenaming = f.id === this._renamingFileId;
-          const relTime = formatRelativeTime(f.updatedAt);
-          const folderTag = f.folderHandleName ? ` · 📁` : '';
-          return `
-            <div class="ws-file-item${isActive ? ' active' : ''}" data-ws-file-id="${escapeHtml(f.id)}" title="${escapeHtml(f.name)}">
-              <span class="ws-flavor-tag" data-flavor="${escapeHtml(f.flavor || 'mill_3axis')}">${flavorShortCode(f.flavor)}</span>
-              <div class="ws-file-main">
-                ${
-                  isRenaming
-                    ? `<input type="text" class="ws-rename-input" data-rename-id="${escapeHtml(f.id)}" value="${escapeHtml(f.name)}" />`
-                    : `<div class="ws-file-name">${escapeHtml(f.name)}</div><div class="ws-file-meta">${escapeHtml(relTime)}${folderTag}</div>`
-                }
-              </div>
-              ${
-                isRenaming
-                  ? ''
-                  : `<div class="ws-item-actions">
-                      <button type="button" class="ws-act-btn" data-ws-act="rename" data-file-id="${escapeHtml(f.id)}" title="Rename">&#9998;</button>
-                      <button type="button" class="ws-act-btn" data-ws-act="duplicate" data-file-id="${escapeHtml(f.id)}" title="Duplicate">&#10697;</button>
-                      <button type="button" class="ws-act-btn" data-ws-act="download" data-file-id="${escapeHtml(f.id)}" title="Download .cnc">&#8595;</button>
-                      <button type="button" class="ws-act-btn is-danger" data-ws-act="delete" data-file-id="${escapeHtml(f.id)}" title="Delete">&times;</button>
-                    </div>
-                    <button type="button" class="m-file-more-btn" data-m-file-more="local" data-file-id="${escapeHtml(f.id)}" data-file-name="${escapeHtml(f.name)}" aria-label="Actions for ${escapeHtml(f.name)}" title="Actions">&ctdot;</button>`
-              }
-            </div>
-          `;
-        })
+        .map((f) =>
+          this._renderLocalFileRowHtml(f, {
+            isActive: f.id === activeFileId,
+            isRenaming: f.id === this._renamingFileId,
+          })
+        )
         .join('');
     }
 
@@ -7292,22 +7399,540 @@ export class ClearNCStudioElement extends HTMLElement {
         '<div class="ws-empty m-ws-empty-compact">No examples match this filter</div>';
     } else {
       this.wsExListEl.innerHTML = filteredExamples
-        .map((ex) => {
-          const isActive = !activeFileId && this._activeExampleId === ex.id;
-          return `
-            <div class="ws-file-item${isActive ? ' active' : ''}" data-ws-example-id="${escapeHtml(ex.id)}" title="${escapeHtml(ex.name)}">
-              <span class="ws-flavor-tag" data-flavor="${escapeHtml(ex.flavor || 'mill_3axis')}">${flavorShortCode(ex.flavor)}</span>
-              <div class="ws-file-main">
-                <div class="ws-file-name">${escapeHtml(ex.name)}</div>
-              </div>
-              <div class="ws-item-actions">
-                <button type="button" class="ws-fork-btn" data-fork-example="${escapeHtml(ex.id)}" title="Save editable copy to My Programs">Fork</button>
-              </div>
-              <button type="button" class="m-file-more-btn" data-m-file-more="example" data-example-id="${escapeHtml(ex.id)}" data-file-name="${escapeHtml(ex.name)}" aria-label="Actions for ${escapeHtml(ex.name)}" title="Actions">&ctdot;</button>
-            </div>
-          `;
-        })
+        .map((ex) =>
+          this._renderExampleRowHtml(ex, {
+            isActive: !activeFileId && this._activeExampleId === ex.id,
+          })
+        )
         .join('');
+    }
+  }
+
+  _renderLocalFileRowHtml(f, { isActive = false, isRenaming = false } = {}) {
+    const relTime = formatRelativeTime(f.updatedAt);
+    const folderTag = f.folderHandleName ? ' · 📁' : '';
+    const metaText = `${relTime || 'Saved locally'}${folderTag}`;
+    const menuKey = `local:${f.id}`;
+    const isMenuOpen = this._fileContextMenu?.key === menuKey;
+    return `
+      <div class="ws-file-item ws-local-file-item${isActive ? ' active' : ''}${isMenuOpen ? ' is-menu-open' : ''}"
+           data-ws-file-id="${escapeHtml(f.id)}"
+           data-ws-file-name="${escapeHtml(f.name)}"
+           title="${escapeHtml(f.name)}">
+        <div class="ws-file-main">
+          ${
+            isRenaming
+              ? `<input type="text" class="ws-rename-input" data-rename-id="${escapeHtml(f.id)}" value="${escapeHtml(f.name)}" />`
+              : `
+                <div class="ws-file-row-top">
+                  <span class="ws-file-name">${escapeHtml(f.name)}</span>
+                  <span class="ws-team-flavor-pill" data-flavor="${escapeHtml(f.flavor || 'mill_3axis')}">${flavorPillLabel(f.flavor)}</span>
+                  <button type="button"
+                          class="ws-file-menu-trigger${isMenuOpen ? ' is-open' : ''}"
+                          draggable="false"
+                          data-file-menu-trigger
+                          data-file-menu-kind="local"
+                          data-file-id="${escapeHtml(f.id)}"
+                          data-file-name="${escapeHtml(f.name)}"
+                          aria-haspopup="menu"
+                          aria-expanded="${isMenuOpen ? 'true' : 'false'}"
+                          aria-label="More actions for ${escapeHtml(f.name)}"
+                          title="More actions">&#8943;</button>
+                </div>
+                <div class="ws-file-row-sub">
+                  <span class="ws-file-meta">${escapeHtml(metaText)}</span>
+                </div>
+              `
+          }
+        </div>
+      </div>
+    `;
+  }
+
+  _renderExampleRowHtml(ex, { isActive = false } = {}) {
+    const menuKey = `example:${ex.id}`;
+    const isMenuOpen = this._fileContextMenu?.key === menuKey;
+    return `
+      <div class="ws-file-item ws-example-file-item${isActive ? ' active' : ''}${isMenuOpen ? ' is-menu-open' : ''}"
+           data-ws-example-id="${escapeHtml(ex.id)}"
+           data-ws-example-name="${escapeHtml(ex.name)}"
+           title="${escapeHtml(ex.name)}">
+        <div class="ws-file-main">
+          <div class="ws-file-row-top">
+            <span class="ws-file-name">${escapeHtml(ex.name)}</span>
+            <span class="ws-team-flavor-pill" data-flavor="${escapeHtml(ex.flavor || 'mill_3axis')}">${flavorPillLabel(ex.flavor)}</span>
+            <button type="button"
+                    class="ws-file-menu-trigger${isMenuOpen ? ' is-open' : ''}"
+                    draggable="false"
+                    data-file-menu-trigger
+                    data-file-menu-kind="example"
+                    data-example-id="${escapeHtml(ex.id)}"
+                    data-file-name="${escapeHtml(ex.name)}"
+                    aria-haspopup="menu"
+                    aria-expanded="${isMenuOpen ? 'true' : 'false'}"
+                    aria-label="More actions for ${escapeHtml(ex.name)}"
+                    title="More actions">&#8943;</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  _isActiveTeamViewer() {
+    const activeTeam = this.teamClient?.getActiveTeam?.();
+    return String(activeTeam?.role || '').toLowerCase() === 'viewer';
+  }
+
+  _hasActiveTeamForSharedActions() {
+    if (!this._teamMode) return false;
+    if (!this._cloudMultiTenant) return true;
+    return Boolean(this.teamClient?.activeTeamId);
+  }
+
+  _bindFileContextMenuEvents() {
+    if (!this.wsSidebarEl) return;
+
+    // Unified capture-phase handler for calm file card `⋯` trigger buttons (Desktop floating menu & Mobile sheet)
+    this.wsSidebarEl.addEventListener(
+      'click',
+      (e) => {
+        const trigger = e.target.closest('[data-file-menu-trigger]');
+        if (!trigger) return;
+        e.preventDefault();
+        e.stopPropagation();
+        if (this._uiMode === 'mobile') {
+          this._openMobileFileActions(trigger);
+          return;
+        }
+        this._toggleFileContextMenuFromTrigger(trigger);
+      },
+      true
+    );
+
+    // Right-click context menu on any sidebar file card (Shared, Personal, Local, Example)
+    this.wsSidebarEl.addEventListener('contextmenu', (e) => {
+      if (e.target.closest('.ws-rename-input, input, textarea')) return;
+      const teamRow = e.target.closest('[data-team-file-id]');
+      if (teamRow) {
+        e.preventDefault();
+        e.stopPropagation();
+        const triggerEl = teamRow.querySelector('[data-file-menu-trigger]');
+        this._openFileContextMenu({
+          kind: 'team',
+          scope: teamRow.dataset.teamFileScope || 'personal',
+          fileId: teamRow.dataset.teamFileId || '',
+          fileName: teamRow.dataset.teamFileName || 'program.cnc',
+          triggerEl,
+          point: { x: e.clientX, y: e.clientY },
+        });
+        return;
+      }
+      const localRow = e.target.closest('[data-ws-file-id]');
+      if (localRow) {
+        e.preventDefault();
+        e.stopPropagation();
+        const triggerEl = localRow.querySelector('[data-file-menu-trigger]');
+        this._openFileContextMenu({
+          kind: 'local',
+          fileId: localRow.dataset.wsFileId || '',
+          fileName: localRow.dataset.wsFileName || 'program.cnc',
+          triggerEl,
+          point: { x: e.clientX, y: e.clientY },
+        });
+        return;
+      }
+      const exRow = e.target.closest('[data-ws-example-id]');
+      if (exRow) {
+        e.preventDefault();
+        e.stopPropagation();
+        const triggerEl = exRow.querySelector('[data-file-menu-trigger]');
+        this._openFileContextMenu({
+          kind: 'example',
+          exampleId: exRow.dataset.wsExampleId || '',
+          fileName: exRow.dataset.wsExampleName || 'Example',
+          triggerEl,
+          point: { x: e.clientX, y: e.clientY },
+        });
+      }
+    });
+
+    if (this.wsFileContextMenuEl) {
+      this.wsFileContextMenuEl.addEventListener('click', async (e) => {
+        const itemBtn = e.target.closest('[data-ctx-act]');
+        if (!itemBtn || itemBtn.disabled) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const act = itemBtn.dataset.ctxAct;
+        const ctx = this._fileContextMenu;
+        this._closeFileContextMenu({ restoreFocus: false });
+        if (!act || !ctx) return;
+        if (ctx.kind === 'team') {
+          await this._runTeamFileAction(act, ctx.scope, ctx.fileId);
+        } else if (ctx.kind === 'local') {
+          await this._runLocalFileAction(act, ctx.fileId);
+        } else if (ctx.kind === 'example') {
+          await this._runExampleAction(act, ctx.exampleId);
+        }
+      });
+
+      this.wsFileContextMenuEl.addEventListener('keydown', (e) => {
+        if (!this._fileContextMenu) return;
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          this._closeFileContextMenu({ restoreFocus: true });
+          return;
+        }
+        if (e.key === 'Tab') {
+          this._closeFileContextMenu({ restoreFocus: false });
+          return;
+        }
+        const items = Array.from(
+          this.wsFileContextMenuEl.querySelectorAll('[role="menuitem"]:not(:disabled)')
+        );
+        if (items.length === 0) return;
+        const curIdx = items.indexOf(this.shadowRoot?.activeElement);
+        if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          items[(curIdx + 1) % items.length]?.focus();
+        } else if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          items[(curIdx - 1 + items.length) % items.length]?.focus();
+        } else if (e.key === 'Home') {
+          e.preventDefault();
+          items[0]?.focus();
+        } else if (e.key === 'End') {
+          e.preventDefault();
+          items[items.length - 1]?.focus();
+        }
+      });
+    }
+  }
+
+  _buildContextMenuItemsForTarget({ kind, scope = 'personal', fileId = '' }) {
+    if (kind === 'local') {
+      return buildFileCardContextMenuItems({ kind: 'local' });
+    }
+    if (kind === 'example') {
+      return buildFileCardContextMenuItems({
+        kind: 'example',
+        teamMode: Boolean(this._teamMode),
+        hasActiveTeam: this._hasActiveTeamForSharedActions(),
+        readOnlyViewer: this._isActiveTeamViewer(),
+        sharedScopeLabel: this._getSharedScopeLabel(),
+      });
+    }
+    const meta = this.teamClient?.getCachedFileMeta?.(scope, fileId);
+    const activeTeam = this.teamClient?.getActiveTeam?.();
+    return buildFileCardContextMenuItems({
+      kind: 'team',
+      scope,
+      version: meta?.version || 1,
+      supportsVersionHistory: Boolean(this._teamMode && this.teamClient),
+      readOnlyViewer: this._isActiveTeamViewer(),
+      role: activeTeam?.role || '',
+      hasActiveTeam: this._hasActiveTeamForSharedActions(),
+      sharedScopeLabel: this._getSharedScopeLabel(),
+    });
+  }
+
+  _toggleFileContextMenuFromTrigger(trigger) {
+    const kind = trigger.dataset.fileMenuKind || 'local';
+    const scope = trigger.dataset.scope || 'personal';
+    const fileId = trigger.dataset.fileId || '';
+    const exampleId = trigger.dataset.exampleId || '';
+    const fileName = trigger.dataset.fileName || 'Program';
+    const key =
+      kind === 'team' ? `team:${scope}:${fileId}` : kind === 'example' ? `example:${exampleId}` : `local:${fileId}`;
+    if (this._fileContextMenu && this._fileContextMenu.key === key) {
+      this._closeFileContextMenu({ restoreFocus: false });
+      return;
+    }
+    this._openFileContextMenu({
+      kind,
+      scope,
+      fileId,
+      exampleId,
+      fileName,
+      triggerEl: trigger,
+      point: null,
+    });
+  }
+
+  _openFileContextMenu({
+    kind,
+    scope = 'personal',
+    fileId = '',
+    exampleId = '',
+    fileName = '',
+    triggerEl = null,
+    point = null,
+  }) {
+    const menuEl = this.wsFileContextMenuEl;
+    if (!menuEl) return;
+
+    this._closeFileContextMenu({ restoreFocus: false });
+
+    const items = this._buildContextMenuItemsForTarget({ kind, scope, fileId });
+    if (!items || items.length === 0) return;
+
+    const key =
+      kind === 'team' ? `team:${scope}:${fileId}` : kind === 'example' ? `example:${exampleId}` : `local:${fileId}`;
+    const rowEl = triggerEl?.closest?.('.ws-file-item') || null;
+
+    menuEl.setAttribute('aria-label', `Actions for ${fileName || 'file'}`);
+    menuEl.innerHTML = items
+      .map((entry) => {
+        if (entry.type === 'divider') {
+          return '<div class="ws-ctx-menu-divider" role="separator"></div>';
+        }
+        const iconSvg = FILE_CONTEXT_MENU_ICONS[entry.icon] || '';
+        return `
+          <button type="button"
+                  class="ws-ctx-menu-item${entry.danger ? ' is-danger' : ''}"
+                  role="menuitem"
+                  data-ctx-act="${escapeHtml(entry.id)}"${entry.disabled ? ' disabled' : ''}>
+            <span class="ws-ctx-menu-icon">${iconSvg}</span>
+            <span class="ws-ctx-menu-label">${escapeHtml(entry.label)}</span>
+          </button>
+        `;
+      })
+      .join('');
+
+    // Measure and clamp inside viewport bounds so bottom/edge cards never clip
+    menuEl.style.visibility = 'hidden';
+    menuEl.style.left = '0px';
+    menuEl.style.top = '0px';
+    menuEl.style.maxHeight = '';
+    menuEl.hidden = false;
+    menuEl.setAttribute('aria-hidden', 'false');
+
+    const rect = menuEl.getBoundingClientRect();
+    const anchorRect = !point && triggerEl ? triggerEl.getBoundingClientRect() : null;
+    const pos = clampContextMenuPosition({
+      anchorRect,
+      anchorX: point?.x ?? 0,
+      anchorY: point?.y ?? 0,
+      menuWidth: rect.width || 210,
+      menuHeight: rect.height || 220,
+      viewportWidth: window.innerWidth || 1280,
+      viewportHeight: window.innerHeight || 800,
+    });
+
+    menuEl.style.left = `${pos.left}px`;
+    menuEl.style.top = `${pos.top}px`;
+    menuEl.style.maxHeight = `${pos.maxHeight}px`;
+    menuEl.style.visibility = '';
+
+    triggerEl?.setAttribute('aria-expanded', 'true');
+    triggerEl?.classList.add('is-open');
+    rowEl?.classList.add('is-menu-open');
+
+    this._fileContextMenu = {
+      key,
+      kind,
+      scope,
+      fileId,
+      exampleId,
+      fileName,
+      triggerEl,
+      rowEl,
+    };
+
+    this._onFileMenuDocPointerDown = (e) => {
+      if (!this._fileContextMenu) return;
+      const path = typeof e.composedPath === 'function' ? e.composedPath() : [e.target];
+      if (path.includes(menuEl)) return;
+      if (triggerEl && path.includes(triggerEl)) return;
+      this._closeFileContextMenu({ restoreFocus: false });
+    };
+    this._onFileMenuDocKeyDown = (e) => {
+      if (!this._fileContextMenu) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        this._closeFileContextMenu({ restoreFocus: true });
+      }
+    };
+    this._onFileMenuScrollOrResize = () => {
+      if (!this._fileContextMenu) return;
+      this._closeFileContextMenu({ restoreFocus: false });
+    };
+
+    document.addEventListener('pointerdown', this._onFileMenuDocPointerDown, true);
+    document.addEventListener('keydown', this._onFileMenuDocKeyDown, true);
+    this.wsSidebarEl?.addEventListener('scroll', this._onFileMenuScrollOrResize, {
+      capture: true,
+      passive: true,
+    });
+    window.addEventListener('resize', this._onFileMenuScrollOrResize);
+
+    try {
+      menuEl.focus({ preventScroll: true });
+    } catch (_e) { /* ignore */ }
+  }
+
+  _closeFileContextMenu({ restoreFocus = false } = {}) {
+    if (this._onFileMenuDocPointerDown) {
+      document.removeEventListener('pointerdown', this._onFileMenuDocPointerDown, true);
+      this._onFileMenuDocPointerDown = null;
+    }
+    if (this._onFileMenuDocKeyDown) {
+      document.removeEventListener('keydown', this._onFileMenuDocKeyDown, true);
+      this._onFileMenuDocKeyDown = null;
+    }
+    if (this._onFileMenuScrollOrResize) {
+      this.wsSidebarEl?.removeEventListener('scroll', this._onFileMenuScrollOrResize, true);
+      window.removeEventListener('resize', this._onFileMenuScrollOrResize);
+      this._onFileMenuScrollOrResize = null;
+    }
+
+    const prev = this._fileContextMenu;
+    this._fileContextMenu = null;
+
+    if (prev?.triggerEl) {
+      prev.triggerEl.setAttribute('aria-expanded', 'false');
+      prev.triggerEl.classList.remove('is-open');
+    }
+    if (prev?.rowEl) {
+      prev.rowEl.classList.remove('is-menu-open');
+    }
+    // Also clean any stale active-menu states after a background re-render
+    this.wsSidebarEl?.querySelectorAll('.ws-file-item.is-menu-open').forEach((el) => {
+      el.classList.remove('is-menu-open');
+    });
+    this.wsSidebarEl?.querySelectorAll('[data-file-menu-trigger][aria-expanded="true"]').forEach((el) => {
+      el.setAttribute('aria-expanded', 'false');
+      el.classList.remove('is-open');
+    });
+
+    if (this.wsFileContextMenuEl) {
+      this.wsFileContextMenuEl.hidden = true;
+      this.wsFileContextMenuEl.setAttribute('aria-hidden', 'true');
+      this.wsFileContextMenuEl.innerHTML = '';
+    }
+
+    if (restoreFocus && prev?.triggerEl?.isConnected) {
+      try {
+        prev.triggerEl.focus({ preventScroll: true });
+      } catch (_e) { /* ignore */ }
+    }
+  }
+
+  async _runLocalFileAction(act, id) {
+    if (!id || !this.workspace) return;
+    if (act === 'rename') {
+      this._renamingFileId = id;
+      this._renderWorkspaceSidebar();
+      const inp = this.wsMyListEl?.querySelector('.ws-rename-input');
+      if (inp) {
+        inp.focus();
+        const dot = inp.value.lastIndexOf('.');
+        inp.setSelectionRange(0, dot > 0 ? dot : inp.value.length);
+      }
+    } else if (act === 'duplicate') {
+      const dup = await this.workspace.duplicateFile(id);
+      if (dup) {
+        await this._activateWorkspaceFile(dup.id);
+        this._showToast(`Duplicated as ${dup.name}`);
+      }
+    } else if (act === 'download') {
+      const rec = this.workspace.getFile(id);
+      if (rec) downloadTextFile(rec.name, rec.source);
+    } else if (act === 'delete') {
+      const rec = this.workspace.getFile(id);
+      if (rec) this._confirmDeleteWorkspaceFile(rec);
+    }
+  }
+
+  async _runTeamFileAction(act, scope, id) {
+    if (!scope || !id || !this.teamClient) return;
+    const isViewer = this._isActiveTeamViewer();
+    if (act === 'history') {
+      await this._openVersionHistoryModal(scope, id);
+    } else if (act === 'move-modal') {
+      if (scope === 'shared' && isViewer) {
+        this._showToast('Read-only viewers cannot move shared programs', { kind: 'warn' });
+        return;
+      }
+      this._openMoveCopyModal(scope, id, 'move');
+    } else if (act === 'move') {
+      if (scope === 'shared' && isViewer) {
+        this._showToast('Read-only viewers cannot move shared programs', { kind: 'warn' });
+        return;
+      }
+      const targetScope = scope === 'personal' ? 'shared' : 'personal';
+      if (targetScope === 'shared') {
+        if (!this._requireActiveTeamForShared()) return;
+        if (isViewer) {
+          this._showToast('Read-only viewers cannot move programs into Shared Team', { kind: 'warn' });
+          return;
+        }
+      }
+      const meta = this.teamClient.getCachedFileMeta(scope, id);
+      await this._moveTeamFile(scope, id, targetScope, meta?.folder || '');
+    } else if (act === 'copy') {
+      const targetScope = scope === 'personal' ? 'shared' : 'personal';
+      if (targetScope === 'shared') {
+        if (!this._requireActiveTeamForShared()) return;
+        if (isViewer) {
+          this._showToast('Read-only viewers cannot copy programs into Shared Team', { kind: 'warn' });
+          return;
+        }
+      }
+      const meta = this.teamClient.getCachedFileMeta(scope, id);
+      await this._copyTeamFile(scope, id, targetScope, meta?.folder || '');
+    } else if (act === 'rename') {
+      if (scope === 'shared' && isViewer) {
+        this._showToast('Read-only viewers cannot rename shared programs', { kind: 'warn' });
+        return;
+      }
+      this._teamRenamingKey = `${scope}:${id}`;
+      this._renderTeamSidebar();
+      const inp = this.wsTeamSectionsEl?.querySelector('.ws-rename-input');
+      if (inp) {
+        inp.focus();
+        const slash = inp.value.lastIndexOf('/');
+        const dot = inp.value.lastIndexOf('.');
+        const start = slash >= 0 ? slash + 1 : 0;
+        const end = dot > start ? dot : inp.value.length;
+        inp.setSelectionRange(start, end);
+      }
+    } else if (act === 'download') {
+      await this._downloadTeamFile(scope, id);
+    } else if (act === 'delete') {
+      if (scope === 'shared' && isViewer) {
+        this._showToast('Read-only viewers cannot delete shared programs', { kind: 'warn' });
+        return;
+      }
+      this._confirmDeleteTeamFile(scope, id);
+    }
+  }
+
+  async _runExampleAction(act, exampleId) {
+    if (!exampleId) return;
+    const ex = this.examples.find((x) => x.id === exampleId);
+    if (!ex) return;
+    if (act === 'fork') {
+      const rec = await this.workspace.forkExample(ex, {
+        controller:
+          ex.flavor === (this.programCtx.flavor || 'mill_3axis')
+            ? this._getEffectiveController()
+            : '',
+        pickupMode: this._pickupMode,
+        optimize: this._optimizeToolChanges,
+      });
+      await this._activateWorkspaceFile(rec.id);
+      this._showToast(`Saved "${rec.name}" to My Programs`);
+    } else if (act === 'fork-personal') {
+      await this._saveExampleToTeam(ex, 'personal');
+    } else if (act === 'fork-shared') {
+      if (!this._requireActiveTeamForShared()) return;
+      if (this._isActiveTeamViewer()) {
+        this._showToast('Read-only viewers cannot save examples into Shared Team', { kind: 'warn' });
+        return;
+      }
+      await this._saveExampleToTeam(ex, 'shared');
     }
   }
 
@@ -8953,52 +9578,7 @@ export class ClearNCStudioElement extends HTMLElement {
           return;
         }
 
-        const actBtn = e.target.closest('[data-team-act]');
-        if (actBtn) {
-          e.stopPropagation();
-          const act = actBtn.dataset.teamAct;
-          const scope = actBtn.dataset.scope;
-          const id = actBtn.dataset.fileId;
-          if (!scope || !id) return;
-          if (act === 'history') {
-            await this._openVersionHistoryModal(scope, id);
-          } else if (act === 'move-modal') {
-            this._openMoveCopyModal(scope, id, 'move');
-          } else if (act === 'move') {
-            const targetScope = scope === 'personal' ? 'shared' : 'personal';
-            if (targetScope === 'shared' && !this._requireActiveTeamForShared()) return;
-            const meta = this.teamClient.getCachedFileMeta(scope, id);
-            await this._withTeamBtnBusy(actBtn, 'Moving…', () =>
-              this._moveTeamFile(scope, id, targetScope, meta?.folder || '')
-            );
-          } else if (act === 'copy') {
-            const targetScope = scope === 'personal' ? 'shared' : 'personal';
-            if (targetScope === 'shared' && !this._requireActiveTeamForShared()) return;
-            const meta = this.teamClient.getCachedFileMeta(scope, id);
-            await this._withTeamBtnBusy(actBtn, 'Copying…', () =>
-              this._copyTeamFile(scope, id, targetScope, meta?.folder || '')
-            );
-          } else if (act === 'rename') {
-            this._teamRenamingKey = `${scope}:${id}`;
-            this._renderTeamSidebar();
-            const inp = this.wsTeamSectionsEl.querySelector('.ws-rename-input');
-            if (inp) {
-              inp.focus();
-              const slash = inp.value.lastIndexOf('/');
-              const dot = inp.value.lastIndexOf('.');
-              const start = slash >= 0 ? slash + 1 : 0;
-              const end = dot > start ? dot : inp.value.length;
-              inp.setSelectionRange(start, end);
-            }
-          } else if (act === 'download') {
-            await this._withTeamBtnBusy(actBtn, '…', () => this._downloadTeamFile(scope, id));
-          } else if (act === 'delete') {
-            this._confirmDeleteTeamFile(scope, id);
-          }
-          return;
-        }
-
-        if (e.target.closest('.ws-rename-input')) return;
+        if (e.target.closest('[data-file-menu-trigger]') || e.target.closest('.ws-rename-input')) return;
 
         const row = e.target.closest('[data-team-file-id]');
         if (row) {
@@ -9069,8 +9649,17 @@ export class ClearNCStudioElement extends HTMLElement {
       };
 
       this.wsTeamSectionsEl.addEventListener('dragstart', (e) => {
+        if (e.target.closest('[data-file-menu-trigger]') || e.target.closest('.ws-rename-input')) {
+          e.preventDefault();
+          return;
+        }
+        this._closeFileContextMenu({ restoreFocus: false });
         const fileRow = e.target.closest('[data-team-file-id]');
         if (fileRow) {
+          if (fileRow.getAttribute('draggable') === 'false') {
+            e.preventDefault();
+            return;
+          }
           const payload = {
             kind: 'file',
             scope: fileRow.dataset.teamFileScope,
@@ -9479,7 +10068,7 @@ export class ClearNCStudioElement extends HTMLElement {
       this.wsTeamSharedListEl.innerHTML = this._renderTeamFileListHtml('shared', sharedFiltered, sharedAll.length);
     }
 
-    // Built-in Examples list with Team Save buttons (Personal / Shared)
+    // Built-in Examples list (calm fixed-height rows with floating context menu)
     if (this.wsExListEl) {
       const hasActiveTeam = Boolean(this._activeTeamFile);
       const filteredExamples = this.examples.filter((ex) => this._matchesMobileFileFilter(ex));
@@ -9487,22 +10076,11 @@ export class ClearNCStudioElement extends HTMLElement {
         filteredExamples.length === 0
           ? '<div class="ws-empty m-ws-empty-compact">No examples match this filter</div>'
           : filteredExamples
-              .map((ex) => {
-                const isActive = !hasActiveTeam && this._activeExampleId === ex.id;
-                return `
-                  <div class="ws-file-item${isActive ? ' active' : ''}" data-ws-example-id="${escapeHtml(ex.id)}" title="${escapeHtml(ex.name)}">
-                    <span class="ws-flavor-tag" data-flavor="${escapeHtml(ex.flavor || 'mill_3axis')}">${flavorShortCode(ex.flavor)}</span>
-                    <div class="ws-file-main">
-                      <div class="ws-file-name">${escapeHtml(ex.name)}</div>
-                    </div>
-                    <div class="ws-item-actions ws-ex-team-btns">
-                      <button type="button" class="ws-fork-btn" data-team-fork-example="${escapeHtml(ex.id)}" data-team-fork-scope="personal" title="Save copy to My Personal">Personal</button>
-                      <button type="button" class="ws-fork-btn" data-team-fork-example="${escapeHtml(ex.id)}" data-team-fork-scope="shared" title="Save copy to Shared Team">Shared</button>
-                    </div>
-                    <button type="button" class="m-file-more-btn" data-m-file-more="example" data-example-id="${escapeHtml(ex.id)}" data-file-name="${escapeHtml(ex.name)}" aria-label="Actions for ${escapeHtml(ex.name)}" title="Actions">&ctdot;</button>
-                  </div>
-                `;
-              })
+              .map((ex) =>
+                this._renderExampleRowHtml(ex, {
+                  isActive: !hasActiveTeam && this._activeExampleId === ex.id,
+                })
+              )
               .join('');
     }
   }
@@ -9589,14 +10167,22 @@ export class ClearNCStudioElement extends HTMLElement {
       this._activeTeamFile.id === f.id;
     const isJustMoved = this._teamJustMovedId && this._teamJustMovedId === `${scope}:${f.id}`;
     const isRenaming = this._teamRenamingKey === `${scope}:${f.id}`;
+    const isViewer = this._isActiveTeamViewer();
+    const canDrag = !isRenaming && !(scope === 'shared' && isViewer);
     const relTime = formatTeamRelativeTime(f.updatedAt);
     const authorName = f.updatedBy?.name || f.createdBy?.name || '';
+    const verNum = Number(f.version) > 0 ? Math.floor(Number(f.version)) : 1;
+    const verLabel = `v${verNum}`;
     const metaText =
       scope === 'shared'
-        ? (authorName ? `Edited by ${authorName}${relTime ? ` · ${relTime}` : ''}` : relTime || 'Shared')
-        : [relTime || 'Just created', f.version > 1 ? `v${f.version}` : ''].filter(Boolean).join(' · ');
+        ? [authorName ? `Edited by ${authorName}` : '', relTime || (authorName ? '' : 'Shared'), verLabel]
+            .filter(Boolean)
+            .join(' · ')
+        : [relTime || 'Just created', verLabel].filter(Boolean).join(' · ');
 
-    const otherViewers = scope === 'shared' ? this.teamClient.getOtherViewers(f.id) : [];
+    const otherViewers = scope === 'shared' && this.teamClient?.getOtherViewers
+      ? this.teamClient.getOtherViewers(f.id)
+      : [];
     let viewerPillHtml = '';
     if (otherViewers.length > 0) {
       const editors = otherViewers.filter((u) => u.editing);
@@ -9622,51 +10208,47 @@ export class ClearNCStudioElement extends HTMLElement {
     }
 
     const renameVal = f.folder ? `${f.folder}/${f.name}` : f.name;
-    const moveLabel = scope === 'personal' ? '↗ Shared' : '↙ Personal';
-    const moveTitle = scope === 'personal' ? 'Quick move to Shared Team' : 'Quick move to My Personal';
-    const copyLabel = scope === 'personal' ? 'Copy → Shared' : 'Copy → Personal';
-    const copyTitle = scope === 'personal' ? 'Quick copy to Shared Team' : 'Quick copy to My Personal';
+    const menuKey = `team:${scope}:${f.id}`;
+    const isMenuOpen = this._fileContextMenu?.key === menuKey;
 
     return `
-      <div class="ws-file-item ws-team-file-item${isActive ? ' active' : ''}${isJustMoved ? ' is-just-moved' : ''}"
-           draggable="${isRenaming ? 'false' : 'true'}"
+      <div class="ws-file-item ws-team-file-item${isActive ? ' active' : ''}${isJustMoved ? ' is-just-moved' : ''}${isMenuOpen ? ' is-menu-open' : ''}"
+           draggable="${canDrag ? 'true' : 'false'}"
            data-team-file-id="${escapeHtml(f.id)}"
            data-team-file-scope="${escapeHtml(scope)}"
            data-team-file-name="${escapeHtml(f.name)}"
            data-team-file-folder="${escapeHtml(f.folder || '')}"
            title="${escapeHtml(f.folder ? `${f.folder}/${f.name}` : f.name)}">
-        ${isRenaming ? '' : '<span class="ws-drag-grip ws-file-drag-grip" aria-hidden="true" title="Drag to move to another folder or workspace">&#8942;&#8942;</span>'}
         <div class="ws-file-main">
           ${
             isRenaming
               ? `<input type="text" class="ws-rename-input" data-team-rename-scope="${escapeHtml(scope)}" data-team-rename-id="${escapeHtml(f.id)}" value="${escapeHtml(renameVal)}" title="Enter filename or folder/filename.cnc" />`
               : `
-                <div class="ws-team-file-top">
+                <div class="ws-file-row-top">
+                  ${canDrag ? '<span class="ws-drag-grip ws-file-drag-grip" aria-hidden="true" title="Drag to move to another folder or workspace">&#8942;</span>' : ''}
                   <span class="ws-file-name">${escapeHtml(f.name)}</span>
                   <span class="ws-team-flavor-pill" data-flavor="${escapeHtml(f.flavor || 'mill_3axis')}">${flavorPillLabel(f.flavor)}</span>
+                  <button type="button"
+                          class="ws-file-menu-trigger${isMenuOpen ? ' is-open' : ''}"
+                          draggable="false"
+                          data-file-menu-trigger
+                          data-file-menu-kind="team"
+                          data-scope="${escapeHtml(scope)}"
+                          data-file-id="${escapeHtml(f.id)}"
+                          data-file-name="${escapeHtml(f.name)}"
+                          aria-haspopup="menu"
+                          aria-expanded="${isMenuOpen ? 'true' : 'false'}"
+                          aria-label="More actions for ${escapeHtml(f.name)}"
+                          title="More actions">&#8943;</button>
                 </div>
-                <div class="ws-team-file-sub">
+                <div class="ws-file-row-sub">
                   <span class="ws-file-meta">${escapeHtml(metaText)}</span>
                   ${lockPillHtml}
                   ${viewerPillHtml}
                 </div>
-                <div class="ws-team-item-actions">
-                  <button type="button" class="ws-team-act-chip" data-team-act="history" data-scope="${escapeHtml(scope)}" data-file-id="${escapeHtml(f.id)}" title="Version history &amp; visual diff (v${f.version || 1})">&#128339; v${f.version || 1}</button>
-                  <button type="button" class="ws-team-act-chip" data-team-act="move-modal" data-scope="${escapeHtml(scope)}" data-file-id="${escapeHtml(f.id)}" title="Move or Copy to any folder or team">&#8644; Folder</button>
-                  <button type="button" class="ws-team-act-chip" data-team-act="move" data-scope="${escapeHtml(scope)}" data-file-id="${escapeHtml(f.id)}" title="${escapeHtml(moveTitle)}">${moveLabel}</button>
-                  <button type="button" class="ws-team-act-chip" data-team-act="copy" data-scope="${escapeHtml(scope)}" data-file-id="${escapeHtml(f.id)}" title="${escapeHtml(copyTitle)}">${copyLabel}</button>
-                  <button type="button" class="ws-team-act-chip" data-team-act="rename" data-scope="${escapeHtml(scope)}" data-file-id="${escapeHtml(f.id)}" title="Rename or change folder (e.g. Subfolder/part.cnc)">&#9998;</button>
-                  <button type="button" class="ws-team-act-chip" data-team-act="download" data-scope="${escapeHtml(scope)}" data-file-id="${escapeHtml(f.id)}" title="Download .cnc">&#8595;</button>
-                  <button type="button" class="ws-team-act-chip is-danger" data-team-act="delete" data-scope="${escapeHtml(scope)}" data-file-id="${escapeHtml(f.id)}" title="Move to Trash">&times;</button>
-                </div>
               `
           }
         </div>
-        ${
-          isRenaming
-            ? ''
-            : `<button type="button" class="m-file-more-btn" data-m-file-more="team" data-scope="${escapeHtml(scope)}" data-file-id="${escapeHtml(f.id)}" data-file-name="${escapeHtml(f.name)}" aria-label="Actions for ${escapeHtml(f.name)}" title="Actions">&ctdot;</button>`
-        }
       </div>
     `;
   }
@@ -12943,50 +13525,27 @@ export class ClearNCStudioElement extends HTMLElement {
   }
 
   _openMobileFileActions(btn) {
-    const kind = btn.dataset.mFileMore;
+    const kind = btn.dataset.fileMenuKind || btn.dataset.mFileMore || 'local';
     const name = btn.dataset.fileName || 'Program';
+    const fileId = btn.dataset.fileId || '';
+    const scope = btn.dataset.scope || 'personal';
+    const exampleId = btn.dataset.exampleId || '';
+
+    const menuItems = this._buildContextMenuItemsForTarget({ kind, scope, fileId })
+      .filter((entry) => entry.type === 'item')
+      .map((entry) => ({
+        id: `${kind}:${entry.id}`,
+        label: entry.label,
+        danger: Boolean(entry.danger),
+      }));
+
+    const sheetItems = [{ id: `${kind}:code`, label: 'Open in Part Code' }, ...menuItems];
     if (kind === 'local') {
-      const id = btn.dataset.fileId;
-      this._openMobileActionSheet(
-        name,
-        [
-          { id: 'local:code', label: 'Open in Part Code' },
-          { id: 'local:rename', label: 'Rename' },
-          { id: 'local:duplicate', label: 'Duplicate Copy' },
-          { id: 'local:download', label: 'Download .cnc' },
-          { id: 'local:delete', label: 'Delete Program', danger: true },
-        ],
-        { kind: 'local', id, name }
-      );
+      this._openMobileActionSheet(name, sheetItems, { kind: 'local', id: fileId, name });
     } else if (kind === 'team') {
-      const id = btn.dataset.fileId;
-      const scope = btn.dataset.scope || 'personal';
-      const moveLabel = scope === 'personal' ? 'Move to Shared Team' : 'Move to My Personal';
-      const copyLabel = scope === 'personal' ? 'Copy to Shared Team' : 'Copy to My Personal';
-      this._openMobileActionSheet(
-        name,
-        [
-          { id: 'team:code', label: 'Open in Part Code' },
-          { id: 'team:history', label: 'Version History & Diff' },
-          { id: 'team:move-modal', label: 'Move / Copy to Folder…' },
-          { id: 'team:move', label: moveLabel },
-          { id: 'team:copy', label: copyLabel },
-          { id: 'team:rename', label: 'Rename / Folder' },
-          { id: 'team:download', label: 'Download .cnc' },
-          { id: 'team:delete', label: 'Move to Trash', danger: true },
-        ],
-        { kind: 'team', id, scope, name }
-      );
+      this._openMobileActionSheet(name, sheetItems, { kind: 'team', id: fileId, scope, name });
     } else if (kind === 'example') {
-      const exampleId = btn.dataset.exampleId;
-      const items = [{ id: 'example:code', label: 'Open in Part Code' }];
-      if (this._teamMode) {
-        items.push({ id: 'example:fork-personal', label: 'Save Copy to My Personal' });
-        items.push({ id: 'example:fork-shared', label: 'Save Copy to Shared Team' });
-      } else {
-        items.push({ id: 'example:fork', label: 'Fork to My Programs' });
-      }
-      this._openMobileActionSheet(name, items, { kind: 'example', exampleId, name });
+      this._openMobileActionSheet(name, sheetItems, { kind: 'example', exampleId, name });
     }
   }
 
@@ -13407,13 +13966,6 @@ export class ClearNCStudioElement extends HTMLElement {
       'click',
       (e) => {
         if (this._uiMode !== 'mobile') return;
-        const moreBtn = e.target.closest('[data-m-file-more]');
-        if (moreBtn) {
-          e.preventDefault();
-          e.stopPropagation();
-          this._openMobileFileActions(moreBtn);
-          return;
-        }
         const actBtn = e.target.closest('[data-m-action]');
         if (!actBtn) return;
         const act = actBtn.dataset.mAction;
@@ -13460,60 +14012,22 @@ export class ClearNCStudioElement extends HTMLElement {
         if (act === 'local:code') {
           await this._activateWorkspaceFile(ctx.id);
           this._setMobileTab('code');
-        } else if (act === 'local:rename') {
-          this._renamingFileId = ctx.id;
-          this._renderWorkspaceSidebar();
-          const inp = this.wsMyListEl?.querySelector('.ws-rename-input');
-          if (inp) {
-            inp.focus();
-            const dot = inp.value.lastIndexOf('.');
-            inp.setSelectionRange(0, dot > 0 ? dot : inp.value.length);
-          }
-        } else if (act === 'local:duplicate') {
-          const dup = await this.workspace.duplicateFile(ctx.id);
-          if (dup) {
-            await this._activateWorkspaceFile(dup.id);
-            this._showToast(`Duplicated as ${dup.name}`);
-          }
-        } else if (act === 'local:download') {
-          const f = this.workspace.getFile(ctx.id);
-          if (f) downloadTextFile(f.name, f.source);
-        } else if (act === 'local:delete') {
-          const btn = this.wsMyListEl?.querySelector(`[data-ws-act="delete"][data-file-id="${CSS.escape(ctx.id)}"]`);
-          btn?.click?.();
+        } else if (act.startsWith('local:')) {
+          await this._runLocalFileAction(act.slice(6), ctx.id);
         }
       } else if (ctx.kind === 'team' && ctx.id) {
         if (act === 'team:code') {
           await this._activateTeamFile(ctx.scope, ctx.id);
           this._setMobileTab('code');
-        } else if (act === 'team:history') {
-          await this._openVersionHistoryModal(ctx.scope, ctx.id);
-        } else if (act === 'team:move-modal') {
-          this._openMoveCopyModal(ctx.scope, ctx.id, 'move');
-        } else {
-          const subAct = act.slice(5); // move | copy | rename | download | delete
-          const btn = this.wsTeamSectionsEl?.querySelector(
-            `[data-team-act="${CSS.escape(subAct)}"][data-scope="${CSS.escape(ctx.scope)}"][data-file-id="${CSS.escape(ctx.id)}"]`
-          );
-          btn?.click?.();
+        } else if (act.startsWith('team:')) {
+          await this._runTeamFileAction(act.slice(5), ctx.scope, ctx.id);
         }
       } else if (ctx.kind === 'example' && ctx.exampleId) {
         if (act === 'example:code') {
           this.loadExample(ctx.exampleId);
           this._setMobileTab('code');
-        } else if (act === 'example:fork') {
-          const btn = this.wsExListEl?.querySelector(`[data-fork-example="${CSS.escape(ctx.exampleId)}"]`);
-          btn?.click?.();
-        } else if (act === 'example:fork-personal') {
-          const btn = this.wsExListEl?.querySelector(
-            `[data-team-fork-example="${CSS.escape(ctx.exampleId)}"][data-team-fork-scope="personal"]`
-          );
-          btn?.click?.();
-        } else if (act === 'example:fork-shared') {
-          const btn = this.wsExListEl?.querySelector(
-            `[data-team-fork-example="${CSS.escape(ctx.exampleId)}"][data-team-fork-scope="shared"]`
-          );
-          btn?.click?.();
+        } else if (act.startsWith('example:')) {
+          await this._runExampleAction(act.slice(8), ctx.exampleId);
         }
       }
     });
