@@ -2414,7 +2414,211 @@ function contourBounds2D(c) {
   return null;
 }
 
-export function buildFixtureSolidAndEdgeMesh(M, fullCount, theme = 'dark') {
+function normalizeStageToken(s) {
+  return String(s || '').trim().replace(/^stage\s+/i, '').toLowerCase();
+}
+
+export function underSupportStageMatches(supStage, activeStage) {
+  const a = normalizeStageToken(supStage);
+  const b = normalizeStageToken(activeStage);
+  if (!a || !b) return false;
+  if (a === b) return true;
+  if (b.startsWith(a) && /^[\s\-_:(]/.test(b.slice(a.length))) return true;
+  if (a.startsWith(b) && /^[\s\-_:(]/.test(a.slice(b.length))) return true;
+  return false;
+}
+
+function extractStageNameFromSegment(seg) {
+  if (!seg || typeof seg !== 'object') return null;
+  const explicit = String(seg.stage_name ?? seg.stage ?? '').trim();
+  if (explicit) return explicit;
+  const rawTitle = String(seg.step_title ?? seg.title ?? '').trim();
+  const m = rawTitle.match(/^\[([^\]]+)\]/);
+  if (!m) return null;
+  const inside = m[1].trim();
+  const dash = inside.match(/^(.+?)\s*-\s*(partial|remainder|remaining|finish|rough|\d+\s*\/\s*\d+.*)$/i);
+  const candidate = (dash ? dash[1] : inside).trim();
+  if (/^(?:stage\s+)?\d+[a-z]\b/i.test(candidate) || /^stage\s+\S+/i.test(candidate)) {
+    return candidate;
+  }
+  return null;
+}
+
+/**
+ * Infer active multi-stage clamping name at fixture segment index `fxCount`
+ * from `setup.segments` (falls back gracefully when single-stage or empty).
+ */
+export function inferActiveStageName(setup, fxCount = 0) {
+  const segs = Array.isArray(setup?.segments) ? setup.segments : [];
+  if (segs.length === 0) return null;
+  const count = Number.isFinite(fxCount) ? Math.max(0, Math.floor(fxCount)) : 0;
+  const clamped = Math.min(segs.length - 1, count);
+
+  // Check current / most recent non-pause segment at or before `fxCount`
+  for (let i = clamped; i >= 0; i--) {
+    const s = segs[i];
+    if (!s) continue;
+    if (s.kind === 'pause' && (s.op_kind === 'clamp_swap' || s.checkpoint?.kind === 'clamp_swap')) {
+      // If fxCount is strictly past this clamp_swap pause, look forward for the new stage
+      if (count > i) break;
+      continue;
+    }
+    const stg = extractStageNameFromSegment(s);
+    if (stg) return stg;
+  }
+
+  // Look forward from `clamped` (e.g. right after a clamp_swap pause or at segment 0)
+  for (let i = clamped; i < segs.length; i++) {
+    const s = segs[i];
+    if (!s || s.kind === 'pause') continue;
+    const stg = extractStageNameFromSegment(s);
+    if (stg) return stg;
+  }
+  return null;
+}
+
+/**
+ * Normalize a single exported `SimUnderSupportBox` entry into validated 3D bounds.
+ * Returns `null` for invalid or degenerate boxes.
+ */
+export function normalizeUnderSupportBox(sup) {
+  if (!sup || typeof sup !== 'object') return null;
+  const xMinRaw = Number(sup.x_min);
+  const xMaxRaw = Number(sup.x_max);
+  const yMinRaw = Number(sup.y_min);
+  const yMaxRaw = Number(sup.y_max);
+  const zTopRaw = Number(sup.z_top);
+  const zBotRaw = Number(sup.z_bottom);
+  if (
+    !Number.isFinite(xMinRaw) || !Number.isFinite(xMaxRaw) ||
+    !Number.isFinite(yMinRaw) || !Number.isFinite(yMaxRaw) ||
+    !Number.isFinite(zTopRaw) || !Number.isFinite(zBotRaw)
+  ) {
+    return null;
+  }
+  const x_min = Math.min(xMinRaw, xMaxRaw);
+  const x_max = Math.max(xMinRaw, xMaxRaw);
+  const y_min = Math.min(yMinRaw, yMaxRaw);
+  const y_max = Math.max(yMinRaw, yMaxRaw);
+  const z_bottom = Math.min(zBotRaw, zTopRaw);
+  const z_top = Math.max(zBotRaw, zTopRaw);
+  if (x_max - x_min <= 1e-4 || y_max - y_min <= 1e-4 || z_top - z_bottom <= 1e-4) {
+    return null;
+  }
+  const rawStage = sup.stage_name != null ? String(sup.stage_name).trim() : '';
+  return {
+    name: String(sup.name || 'Riser/Support').trim() || 'Riser/Support',
+    x_min,
+    x_max,
+    y_min,
+    y_max,
+    z_bottom,
+    z_top,
+    stage_name: rawStage || null,
+    installed_at_segment: Number.isFinite(Number(sup.installed_at_segment)) && sup.installed_at_segment !== null
+      ? Number(sup.installed_at_segment)
+      : null,
+    released_at_segment: Number.isFinite(Number(sup.released_at_segment)) && sup.released_at_segment !== null
+      ? Number(sup.released_at_segment)
+      : null,
+  };
+}
+
+/**
+ * Resolve declared `under_supports` for the active setup from:
+ *   1. `M.under_supports` (`setup.mill.under_supports`)
+ *   2. `setup.under_supports`
+ *   3. Top-level `sim.under_supports` (without leaking another setup's supports in multi-setup jobs)
+ */
+export function resolveUnderSupports(M, setup = null, sim = null) {
+  if (Array.isArray(M?.under_supports) && M.under_supports.length > 0) return M.under_supports;
+  if (Array.isArray(setup?.under_supports) && setup.under_supports.length > 0) return setup.under_supports;
+  if (Array.isArray(M?.under_supports) || Array.isArray(setup?.under_supports)) return [];
+  if (Array.isArray(sim?.setups) && sim.setups.length > 1) {
+    const anySetupHasOwn = sim.setups.some(
+      (s) => (Array.isArray(s?.under_supports) && s.under_supports.length > 0) ||
+             (Array.isArray(s?.mill?.under_supports) && s.mill.under_supports.length > 0)
+    );
+    if (anySetupHasOwn) return [];
+  }
+  if (Array.isArray(sim?.under_supports) && sim.under_supports.length > 0) return sim.under_supports;
+  return [];
+}
+
+/**
+ * Filter normalized under-supports for the active stage / playback segment `fxCount`.
+ * - Setup-wide supports (`stage_name == null`) remain active across all stages of the setup.
+ * - Stage-scoped supports (`stage_name` set) are visible only when their stage/segment window is active.
+ */
+export function filterActiveUnderSupports(supports, { fxCount = 0, activeStageName = null, setup = null } = {}) {
+  if (!Array.isArray(supports) || supports.length === 0) return [];
+  const count = Number.isFinite(fxCount) ? fxCount : 0;
+  const explicitStage = activeStageName != null && String(activeStageName).trim() !== ''
+    ? String(activeStageName).trim()
+    : null;
+  let inferredStage = undefined;
+  const getInferredStage = () => {
+    if (inferredStage === undefined) {
+      inferredStage = setup ? inferActiveStageName(setup, count) : null;
+    }
+    return inferredStage;
+  };
+
+  const active = [];
+  for (const raw of supports) {
+    const sup = normalizeUnderSupportBox(raw);
+    if (!sup) continue;
+
+    // Setup-wide support (always visible unless explicit segment window excludes it)
+    if (!sup.stage_name) {
+      const notYet = sup.installed_at_segment != null && count < sup.installed_at_segment;
+      const done = sup.released_at_segment != null && count >= sup.released_at_segment;
+      if (!notYet && !done) active.push(sup);
+      continue;
+    }
+
+    // Stage-scoped support: explicit stage selection takes priority
+    if (explicitStage) {
+      if (underSupportStageMatches(sup.stage_name, explicitStage)) active.push(sup);
+      continue;
+    }
+
+    // Next honor Rust-exported segment bounds (exact parity with M.clamps)
+    if (sup.installed_at_segment != null || sup.released_at_segment != null) {
+      const notYet = sup.installed_at_segment != null && count < sup.installed_at_segment;
+      const done = sup.released_at_segment != null && count >= sup.released_at_segment;
+      if (!notYet && !done) active.push(sup);
+      continue;
+    }
+
+    // Fallback: infer active stage name from setup.segments at fxCount
+    const segStage = getInferredStage();
+    if (segStage) {
+      if (underSupportStageMatches(sup.stage_name, segStage)) active.push(sup);
+      continue;
+    }
+
+    active.push(sup);
+  }
+  return active;
+}
+
+/**
+ * Deterministic cache key signature for active under-supports so live edits to
+ * `risers: [...]` / `parallels: [...]` immediately trigger WebGL & Measure rebuilds.
+ */
+export function buildUnderSupportsCacheKey(supports, fxCount = 0, activeStageName = null, setup = null) {
+  const active = filterActiveUnderSupports(supports, { fxCount, activeStageName, setup });
+  if (active.length === 0) return '';
+  return active
+    .map(
+      (s) =>
+        `${s.name}:${s.x_min.toFixed(3)},${s.x_max.toFixed(3)},${s.y_min.toFixed(3)},${s.y_max.toFixed(3)},${s.z_bottom.toFixed(3)},${s.z_top.toFixed(3)}:${s.stage_name || ''}`
+    )
+    .join(';');
+}
+
+export function buildFixtureSolidAndEdgeMesh(M, fullCount, theme = 'dark', opts = null) {
   const ec = getEdgeColor(theme);
   const mb = new MeshBuilder(ec);
   const [xMin, yMin, zMin] = M.stock_min;
@@ -2427,8 +2631,38 @@ export function buildFixtureSolidAndEdgeMesh(M, fullCount, theme = 'dark') {
   const closedYMax = typeof M.rear_jaw_y_mm === 'number' ? M.rear_jaw_y_mm : yMax;
   const closedYMin = typeof M.front_jaw_y_mm === 'number' ? M.front_jaw_y_mm : yMin;
 
-  // 1. Steel Parallels underneath part (Plan 1 / Plan 2 vise setups)
-  if (typeof M.parallels_top_z_mm === 'number') {
+  // 0. Explicit Under-Part Risers, Parallels & Stage Support Blocks (machined steel-slate #64748b / #475569)
+  const rawUnderSupports = opts?.underSupports ?? resolveUnderSupports(M, opts?.setup ?? null, opts?.sim ?? null);
+  const activeUnderSupports = filterActiveUnderSupports(rawUnderSupports, {
+    fxCount: fullCount,
+    activeStageName: opts?.activeStageName ?? null,
+    setup: opts?.setup ?? null,
+  });
+  if (activeUnderSupports.length > 0) {
+    const topCol = [0.392, 0.455, 0.545];  // #64748b machined steel-slate top seating face
+    const sideCol = [0.278, 0.333, 0.412]; // #475569 deep anodized slate sidewalls & base
+    for (const sup of activeUnderSupports) {
+      const { x_min: x0, x_max: x1, y_min: y0, y_max: y1, z_bottom: z0, z_top: z1 } = sup;
+      // +Z top seating face (lighter steel-slate metallic sheen)
+      mb.addFlatQuad(x0, y0, z1, x1, y0, z1, x1, y1, z1, x0, y1, z1, 0, 0, 1, topCol);
+      // -Z bottom & 4 vertical walls (deep steel-slate)
+      mb.addFlatQuad(x0, y1, z0, x1, y1, z0, x1, y0, z0, x0, y0, z0, 0, 0, -1, sideCol);
+      mb.addFlatQuad(x1, y0, z0, x1, y1, z0, x1, y1, z1, x1, y0, z1, 1, 0, 0, sideCol);
+      mb.addFlatQuad(x0, y1, z0, x0, y0, z0, x0, y0, z1, x0, y1, z1, -1, 0, 0, sideCol);
+      mb.addFlatQuad(x1, y1, z0, x0, y1, z0, x0, y1, z1, x1, y1, z1, 0, 1, 0, sideCol);
+      mb.addFlatQuad(x0, y0, z0, x1, y0, z0, x1, y0, z1, x0, y0, z1, 0, -1, 0, sideCol);
+      // Crisp dark CAD edge outline on all 12 edges
+      const edges = [
+        [x0, y0, z0, x1, y0, z0], [x1, y0, z0, x1, y1, z0], [x1, y1, z0, x0, y1, z0], [x0, y1, z0, x0, y0, z0],
+        [x0, y0, z1, x1, y0, z1], [x1, y0, z1, x1, y1, z1], [x1, y1, z1, x0, y1, z1], [x0, y1, z1, x0, y0, z1],
+        [x0, y0, z0, x0, y0, z1], [x1, y0, z0, x1, y0, z1], [x1, y1, z0, x1, y1, z1], [x0, y1, z0, x0, y1, z1],
+      ];
+      for (const s of edges) mb.addEdge(s[0], s[1], s[2], s[3], s[4], s[5]);
+    }
+  }
+
+  // 1. Steel Parallels underneath part (Plan 1 / Plan 2 vise setups when no explicit under_supports declared)
+  if (rawUnderSupports.length === 0 && typeof M.parallels_top_z_mm === 'number') {
     const pzTop = M.parallels_top_z_mm - 0.05;
     const pzBot = pzTop - 12.0;
     const parCol = [0.42, 0.47, 0.54];

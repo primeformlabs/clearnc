@@ -126,6 +126,9 @@ export const FALLBACK_SCHEMA = {
       p('type', 'enum', false, 'vise', 'vise', 'Milling workholding fixture type', ['vise', 'soft_jaws', 'strap_clamps', 'toe_clamps', 'dowel_subplate', 'vise_v_block', 'dovetail_vise', 'five_axis_vise', 'riser', 'pyramid', 'zero_point_chuck']),
       p('jaw_top_z', 'mm', false, '-12mm', '-12mm', 'Milling vise jaw top Z for collision checking'),
       p('parallels_top_z', 'mm', false, '-22mm', '-22mm', 'Optional parallels top Z level for through-hole clearance checking'),
+      p('risers', 'riser[]', false, '[riser(name: "center_base", center: (0mm, 0mm), size: (265mm, 250mm), z_top: -20mm, height: 25mm)]', '[riser(name: "center_base", center: (0mm, 0mm), size: (265mm, 250mm), z_top: -20mm, height: 25mm)]', 'Under-part risers, center bases, or inset subplates supporting the workpiece from below (checked for clamp-over-air and cantilever overhang chatter)'),
+      p('parallels', 'parallel[]', false, '[parallel(name: "par_bar", center: (0mm, 35mm), size: (120mm, 12mm), z_top: -20mm, height: 25mm, mirror: [y])]', '[parallel(name: "par_bar", center: (0mm, 35mm), size: (120mm, 12mm), z_top: -20mm, height: 25mm)]', 'Ground steel parallels or under-part support bars beneath the workpiece'),
+      p('stages', 'stage[]', false, '[stage(name: "Stage 1A", keep_out: [clamp(name: "left_strap", at: (-50mm, 0mm), size: (24mm, 18mm), height: 14mm)], risers: [support(name: "temp_jack", center: (-180mm, 0mm), size: (40mm, 40mm), z_top: -20mm, height: 25mm)])]', '[stage(name: "1A", keep_out: [...])]', 'Multi-stage clamping and optional per-stage temporary under-part supports'),
       p('from_setup', 'count', false, '1', '1', 'Prior setup index to inherit finished CAD geometry from'),
       p('workpiece', 'enum', false, 'parted', 'parted', 'Lathe post-parting material source: parted (parted-off piece), stock (fresh bar stock), or remaining_stock (bar stub left in chuck)', ['parted', 'stock', 'remaining_stock']),
       p('flip', 'string', false, '"flip_front_to_back"', '"flip_front_to_back"', 'Plain-English 6-sided workpiece orientation move relative to from_setup', [
@@ -1300,7 +1303,18 @@ export function normalizeSchema(remote) {
     }
   }
 
-  const rawBlocks = Array.isArray(remote.blocks) && remote.blocks.length > 0 ? remote.blocks : FALLBACK_SCHEMA.blocks;
+  const rawBlocks = Array.isArray(remote.blocks) && remote.blocks.length > 0
+    ? remote.blocks.map((rb) => {
+        const fb = FALLBACK_SCHEMA.blocks.find((b) => b.name === rb.name);
+        if (!fb || !Array.isArray(fb.params) || fb.params.length === 0) return rb;
+        const rParams = Array.isArray(rb.params) ? rb.params.slice() : [];
+        const seenP = new Set(rParams.map((pr) => pr.name));
+        for (const fp of fb.params) {
+          if (!seenP.has(fp.name)) rParams.push(fp);
+        }
+        return { ...rb, params: rParams };
+      })
+    : FALLBACK_SCHEMA.blocks;
 
   // Normalize controllers map if provided by server
   const controllers = {};

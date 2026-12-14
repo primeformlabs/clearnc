@@ -306,7 +306,11 @@ function getToolFieldsForType(toolType, flavor) {
 const WORKHOLDING_FIELDS_MILL = [
   { name: 'type', defaultVal: 'vise', required: true, desc: 'Workholding fixture type (vise, strap_clamps, toe_clamps, dowel_subplate, soft_jaws)', triggerValues: true },
   { name: 'jaw_top_z', defaultVal: '-12mm', required: false, desc: 'Z height of vise jaw top surface (collision boundary)' },
+  { name: 'parallels_top_z', defaultVal: '-20mm', required: false, desc: 'Default top Z seating plane for under-part parallels and risers' },
   { name: 'parallels_height', defaultVal: '20mm', required: false, desc: 'Height of ground steel parallels supporting workpiece' },
+  { name: 'risers', defaultVal: '[riser(name: "center_base", center: (0mm, 0mm), size: (265mm, 250mm), z_top: -20mm, height: 25mm)]', required: false, desc: 'Under-part risers, center bases, or inset subplates supporting the workpiece from below (visualized in 3D & checked for clamp-over-air CNC-M23 and cantilever overhang chatter CNC-M24)' },
+  { name: 'parallels', defaultVal: '[parallel(name: "par_bar", center: (0mm, 35mm), size: (120mm, 12mm), z_top: -20mm, height: 25mm, mirror: [y])]', required: false, desc: 'Ground steel parallels or under-part support bars beneath the workpiece (visualized in 3D & checked for through-cut clearance and plate support)' },
+  { name: 'stages', defaultVal: '[stage(name: "2A", keep_out: [clamp(name: "left_strap", at: (-50mm, 0mm), size: (24mm, 18mm), height: 14mm)], risers: [support(name: "wing_jack", center: (-180mm, 0mm), size: (40mm, 40mm), z_top: -20mm, height: 25mm)])]', required: false, desc: 'Multi-stage clamping configurations with optional per-stage temporary risers, parallels, or screw jacks' },
   { name: 'vise_stop_x', defaultVal: '-50mm', required: false, desc: 'X position of reusable vise work stop' },
   { name: 'from_setup', defaultVal: '1', required: false, desc: 'Prior setup index (1-based) to carry finished part geometry from' },
   { name: 'flip', defaultVal: '"flip_front_to_back"', required: false, desc: 'Plain-English 6-sided workpiece move from previous setup (e.g. flip_front_to_back, flip_left_to_right, stand_right_up, turn_90_cw)', triggerValues: true },
@@ -605,6 +609,81 @@ const CALL_SCHEMAS = {
       { name: 'height', defaultVal: '14mm', required: true, desc: 'Pin protrusion above subplate face' },
     ],
   },
+  riser: {
+    desc: 'Declare an under-part riser block, center base, or inset subplate supporting the workpiece from below (visualized in 3D & checked for clamp-over-air CNC-M23, cantilever overhang chatter CNC-M24, and through-cut clearance CNC-SIM02)',
+    params: [
+      { name: 'name', defaultVal: '"center_base"', required: false, desc: 'Unique riser/subplate label shown in 3D view and diagnostics' },
+      { name: 'center', defaultVal: '(0mm, 0mm)', required: true, desc: 'Riser center XY position in setup coordinates' },
+      { name: 'size', defaultVal: '(265mm, 250mm)', required: true, desc: 'Riser rectangular XY footprint (width X, depth Y)' },
+      { name: 'z_top', defaultVal: '-20mm', required: false, desc: 'Top seating plane Z of the riser (defaults to parallels_top_z or workpiece bottom)' },
+      { name: 'height', defaultVal: '25mm', required: false, desc: 'Vertical height of the riser below z_top (defaults to 25mm)' },
+      { name: 'mirror', defaultVal: '[x]', required: false, desc: 'Optional symmetry mirroring across X and/or Y ([x], [y], or [x, y])' },
+      { name: 'x', defaultVal: '0mm', required: false, desc: 'Alternate explicit center X coordinate (when center tuple omitted)' },
+      { name: 'y', defaultVal: '0mm', required: false, desc: 'Alternate explicit center Y coordinate (when center tuple omitted)' },
+      { name: 'width', defaultVal: '265mm', required: false, desc: 'Alternate explicit X width (when size tuple omitted)' },
+      { name: 'length', defaultVal: '250mm', required: false, desc: 'Alternate explicit Y length (when size tuple omitted)' },
+      { name: 'depth', defaultVal: '250mm', required: false, desc: 'Alternate explicit Y depth (alias for length)' },
+    ],
+  },
+  parallel: {
+    desc: 'Declare a ground steel parallel bar supporting the workpiece from below (supports mirror: [x] | [y] | [x, y] for matched pairs)',
+    params: [
+      { name: 'name', defaultVal: '"par_bar"', required: false, desc: 'Parallel bar label shown in 3D view and diagnostics' },
+      { name: 'center', defaultVal: '(0mm, 35mm)', required: true, desc: 'Parallel center XY position in setup coordinates' },
+      { name: 'size', defaultVal: '(120mm, 12mm)', required: true, desc: 'Parallel bar XY dimensions (length X, thickness Y)' },
+      { name: 'z_top', defaultVal: '-20mm', required: false, desc: 'Top seating plane Z of the parallel (defaults to parallels_top_z or workpiece bottom)' },
+      { name: 'height', defaultVal: '25mm', required: false, desc: 'Vertical height of the parallel bar below z_top (defaults to 25mm)' },
+      { name: 'mirror', defaultVal: '[y]', required: false, desc: 'Mirror across axis to declare a matched pair ([x], [y], or [x, y])' },
+      { name: 'x', defaultVal: '0mm', required: false, desc: 'Alternate explicit center X coordinate' },
+      { name: 'y', defaultVal: '35mm', required: false, desc: 'Alternate explicit center Y coordinate' },
+      { name: 'width', defaultVal: '120mm', required: false, desc: 'Alternate explicit X width' },
+      { name: 'length', defaultVal: '12mm', required: false, desc: 'Alternate explicit Y length' },
+      { name: 'depth', defaultVal: '12mm', required: false, desc: 'Alternate explicit Y depth' },
+    ],
+  },
+  support: {
+    desc: 'Declare a support block or temporary machinist screw jack beneath overhanging plate wings (use in workholding.risers for permanent support, or inside stage(..., risers/supports: [...]) for temporary facing-stage jacks removed before side-milling)',
+    params: [
+      { name: 'name', defaultVal: '"wing_jack"', required: false, desc: 'Support block or screw jack label' },
+      { name: 'center', defaultVal: '(-180mm, 0mm)', required: true, desc: 'Support center XY position under the plate wing or clamp' },
+      { name: 'size', defaultVal: '(40mm, 40mm)', required: true, desc: 'Support pad XY footprint (width X, depth Y)' },
+      { name: 'z_top', defaultVal: '-20mm', required: false, desc: 'Top seating plane Z touching the workpiece bottom' },
+      { name: 'height', defaultVal: '25mm', required: false, desc: 'Vertical height below z_top (defaults to 25mm)' },
+      { name: 'mirror', defaultVal: '[x]', required: false, desc: 'Mirror symmetrically under both left/right or front/back wings ([x], [y], [x, y])' },
+      { name: 'x', defaultVal: '-180mm', required: false, desc: 'Alternate explicit center X coordinate' },
+      { name: 'y', defaultVal: '0mm', required: false, desc: 'Alternate explicit center Y coordinate' },
+      { name: 'width', defaultVal: '40mm', required: false, desc: 'Alternate explicit X width' },
+      { name: 'length', defaultVal: '40mm', required: false, desc: 'Alternate explicit Y length' },
+      { name: 'depth', defaultVal: '40mm', required: false, desc: 'Alternate explicit Y depth' },
+    ],
+  },
+  block: {
+    desc: 'Declare an under-part spacer or support block beneath the workpiece (alias of riser/support)',
+    params: [
+      { name: 'name', defaultVal: '"support_block"', required: false, desc: 'Support block label' },
+      { name: 'center', defaultVal: '(0mm, 0mm)', required: true, desc: 'Block center XY position' },
+      { name: 'size', defaultVal: '(60mm, 60mm)', required: true, desc: 'Block XY footprint (width X, depth Y)' },
+      { name: 'z_top', defaultVal: '-20mm', required: false, desc: 'Top seating plane Z touching the workpiece bottom' },
+      { name: 'height', defaultVal: '25mm', required: false, desc: 'Vertical height below z_top (defaults to 25mm)' },
+      { name: 'mirror', defaultVal: '[x]', required: false, desc: 'Optional symmetry mirror ([x], [y], [x, y])' },
+    ],
+  },
+  stage: {
+    desc: 'Declare a multi-stage workholding stage (clamps + optional per-stage temporary risers/parallels/supports) or per-stage recovery Z override',
+    params: [
+      { name: 'name', defaultVal: '"2A"', required: true, desc: 'Workholding stage identifier (e.g. "1A", "2A", "2B")' },
+      { name: 'keep_out', defaultVal: '[clamp(name: "left_strap", at: (-50mm, 0mm), size: (24mm, 18mm), height: 14mm)]', required: false, desc: 'Active clamps installed during this workholding stage' },
+      { name: 'risers', defaultVal: '[riser(name: "temp_riser", center: (-180mm, 0mm), size: (45mm, 45mm), z_top: -20mm, height: 25mm, mirror: [x])]', required: false, desc: 'Temporary per-stage under-part risers active only during this stage (removed at clamp swap)' },
+      { name: 'parallels', defaultVal: '[parallel(name: "temp_par", center: (0mm, 35mm), size: (120mm, 12mm), z_top: -20mm, height: 25mm, mirror: [y])]', required: false, desc: 'Temporary per-stage steel parallels active only during this stage' },
+      { name: 'supports', defaultVal: '[support(name: "wing_jack", center: (-180mm, 0mm), size: (40mm, 40mm), z_top: -20mm, height: 25mm, mirror: [x])]', required: false, desc: 'Temporary per-stage machinist screw jacks or support blocks active only during this stage' },
+      { name: 'note', defaultVal: '"Install outer wing jacks before facing"', required: false, desc: 'Operator setup/swap note displayed for this stage' },
+      { name: 'skip', defaultVal: 'true', required: false, desc: 'Skip this stage during recovery re-run (stage_z override)' },
+      { name: 'already_at_z', defaultVal: '-1.5mm', required: false, desc: 'Pre-machined Z level already reached in this stage (stage_z override)' },
+      { name: 'from_z', defaultVal: '0.3mm', required: false, desc: 'Override starting Z level for this stage (stage_z override)' },
+      { name: 'to_z', defaultVal: '-1.5mm', required: false, desc: 'Override target Z level for this stage (stage_z override)' },
+      { name: 'step_down', defaultVal: '0.8mm', required: false, desc: 'Override axial step-down for this stage (stage_z override)' },
+    ],
+  },
   seat: {
     desc: 'Declare a finished Op 1 feature seated against a physical fixture reference',
     params: [
@@ -680,6 +759,43 @@ const CALL_SCHEMAS = {
     ],
   },
 };
+
+const UNDER_SUPPORT_ITEMS = {
+  riser: {
+    kind: 'call',
+    name: 'riser',
+    badge: 'riser',
+    insertText: 'riser(name: "center_base", center: (0mm, 0mm), size: (265mm, 250mm), z_top: -20mm, height: 25mm)',
+    description: 'Add a center base, riser block, or inset subplate under the workpiece',
+  },
+  parallel: {
+    kind: 'call',
+    name: 'parallel',
+    badge: 'parallel',
+    insertText: 'parallel(name: "par_bar", center: (0mm, 35mm), size: (120mm, 12mm), z_top: -20mm, height: 25mm, mirror: [y])',
+    description: 'Add a ground steel parallel bar under the workpiece',
+  },
+  support: {
+    kind: 'call',
+    name: 'support',
+    badge: 'support',
+    insertText: 'support(name: "wing_jack", center: (-180mm, 0mm), size: (40mm, 40mm), z_top: -20mm, height: 25mm, mirror: [x])',
+    description: 'Add a temporary support block or machinist screw jack beneath overhanging plate wings',
+  },
+  stage: {
+    kind: 'call',
+    name: 'stage',
+    badge: 'stage',
+    insertText: 'stage(name: "2A", keep_out: [clamp(name: "left_strap", at: (-50mm, 0mm), size: (24mm, 18mm), height: 14mm)], risers: [support(name: "wing_jack", center: (-180mm, 0mm), size: (40mm, 40mm), z_top: -20mm, height: 25mm)])',
+    description: 'Add a workholding stage with clamps and optional per-stage temporary supports',
+  },
+};
+
+function getUnderSupportListItems(listKey) {
+  if (listKey === 'parallels') return [UNDER_SUPPORT_ITEMS.parallel, UNDER_SUPPORT_ITEMS.riser, UNDER_SUPPORT_ITEMS.support];
+  if (listKey === 'supports') return [UNDER_SUPPORT_ITEMS.support, UNDER_SUPPORT_ITEMS.riser, UNDER_SUPPORT_ITEMS.parallel];
+  return [UNDER_SUPPORT_ITEMS.riser, UNDER_SUPPORT_ITEMS.support, UNDER_SUPPORT_ITEMS.parallel];
+}
 
 /* ===== UNIVERSAL LOCATE_DATUM VALUE CONSTRUCTORS ===== */
 
@@ -1991,6 +2107,12 @@ function getValueItemsForScope(scopeKind, key, ctx, schema, inQuotes, opName = n
     if (key === 'keep_out' || key === 'toe_clamps') {
       return [{ kind: 'call', name: 'clamp', badge: 'fixture', insertText: 'clamp(name: "left_strap", at: (-50mm, 0mm), size: (24mm, 18mm), height: 14mm)', description: 'Add fixture clamp keep-out zone' }];
     }
+    if (key === 'risers' || key === 'parallels' || key === 'supports') {
+      return getUnderSupportListItems(key);
+    }
+    if (key === 'stages') {
+      return [UNDER_SUPPORT_ITEMS.stage];
+    }
     if (key === 'pins') {
       return [{ kind: 'call', name: 'pin', badge: 'fixture', insertText: 'pin(name: "pin_a", at: (-30mm, 0mm), dia: 8mm, height: 14mm)', description: 'Add cylindrical dowel locating pin' }];
     }
@@ -2227,6 +2349,19 @@ function getCallValueItems(callName, key, ctx, inQuotes) {
   if (key === 'axis') {
     return ['x', 'y'].map((v) => ({ kind: 'choice', name: v, badge: 'axis', description: `Axis orientation: ${v}` }));
   }
+  if (key === 'risers' || key === 'parallels' || key === 'supports') {
+    return getUnderSupportListItems(key);
+  }
+  if (key === 'keep_out') {
+    return [{ kind: 'call', name: 'clamp', badge: 'clamp', insertText: 'clamp(name: "left_strap", at: (-50mm, 0mm), size: (24mm, 18mm), height: 14mm)', description: 'Add fixture clamp keep-out zone' }];
+  }
+  if (key === 'mirror') {
+    return [
+      { kind: 'choice', name: '[x]', badge: 'mirror', description: 'Mirror symmetrically across X (left & right pair)' },
+      { kind: 'choice', name: '[y]', badge: 'mirror', description: 'Mirror symmetrically across Y (front & rear pair)' },
+      { kind: 'choice', name: '[x, y]', badge: 'mirror', description: 'Mirror symmetrically across all 4 quadrants' },
+    ];
+  }
   return liveSymbolItems('param', ctx, inQuotes);
 }
 
@@ -2458,6 +2593,12 @@ export function getCompletionsAtCaret(source, caret, schema, programCtx, { force
       items = [{ kind: 'call', name: 'seat', badge: 'seat', insertText: `seat(feature: "${tag}", against: fixed_jaw)`, description: 'Seat a published Op 1 feature against a fixture surface' }];
     } else if (lk === 'keep_out' || lk === 'toe_clamps') {
       items = [{ kind: 'call', name: 'clamp', badge: 'clamp', insertText: 'clamp(name: "left_strap", at: (-50mm, 0mm), size: (24mm, 18mm), height: 14mm)', description: 'Add a physical clamp keep-out zone' }];
+    } else if (lk === 'risers' || lk === 'parallels' || lk === 'supports') {
+      items = getUnderSupportListItems(lk);
+    } else if (lk === 'stages') {
+      items = [UNDER_SUPPORT_ITEMS.stage];
+    } else if (lk === 'mirror') {
+      items = ['x', 'y'].map((a) => ({ kind: 'choice', name: a, badge: 'axis', description: `Mirror symmetrically across ${a.toUpperCase()} axis` }));
     } else if (lk === 'pins') {
       items = [{ kind: 'call', name: 'pin', badge: 'pin', insertText: 'pin(name: "pin_a", at: (-30mm, 0mm), dia: 8mm, height: 14mm)', description: 'Add a cylindrical dowel locating pin' }];
     } else if (lk === 'islands') {
@@ -2987,6 +3128,9 @@ const VALUE_DOCS = {
   fixed_jaw: 'Hardened fixed rear vise jaw providing repeatable Y and angular alignment.',
   vise_stop: 'Reusable mechanical vise work stop providing repeatable X alignment.',
   dowel_pin: 'Ground cylindrical steel locating pin in fixture subplate.',
+  risers: 'Under-part risers, center bases, or inset subplates declared in workholding or stage(...) — rendered in 3D and checked for clamp-over-air (CNC-M23) and cantilever overhang chatter (CNC-M24).',
+  parallels: 'Ground steel parallels or under-part support bars supporting the workpiece from below — rendered in 3D and checked for through-cut clearance and plate support.',
+  supports: 'Per-stage temporary support blocks or machinist screw jacks placed beneath overhanging plate wings during heavy facing stages and removed for side-milling.',
 };
 
 /**

@@ -11,6 +11,12 @@
  * - Line Angle readout on every 2-point measurement + dedicated Angle Mode (3-point vertex & 2-line edge angle)
  */
 
+import {
+  resolveUnderSupports,
+  filterActiveUnderSupports,
+  buildUnderSupportsCacheKey,
+} from './clearnc-cad.js?v=0.25.7';
+
 const EPS = 1e-7;
 const TRI_CHUNK_SIZE = 64;
 const RAD2DEG = 180 / Math.PI;
@@ -1711,7 +1717,7 @@ function makeRotatedJawPrim(axialAxis, angleRad, rIn, rOut, halfThick, aLo, aHi,
  * - Machined subplate & cylindrical dowel locating pins
  * - Strap clamps (nose, outboard bar, heel riser) & protruding threaded studs (is_stud or stud_z_top/stud_dia)
  */
-export function buildMill3FixturePrimitives(M, fullCount = 0) {
+export function buildMill3FixturePrimitives(M, fullCount = 0, opts = null) {
   const out = [];
   if (!M || !Array.isArray(M.stock_min) || !Array.isArray(M.stock_max)) return out;
   const [xMin, yMin, zMin] = M.stock_min;
@@ -1725,11 +1731,30 @@ export function buildMill3FixturePrimitives(M, fullCount = 0) {
   const closedYMin = typeof M.front_jaw_y_mm === 'number' ? M.front_jaw_y_mm : yMin;
   const push = (p) => { if (p) out.push(p); };
 
-  // 1. Steel Parallels underneath part
+  // 0. Explicit Under-Part Risers, Parallels & Stage Support Blocks
+  const rawUnderSupports = opts?.underSupports ?? resolveUnderSupports(M, opts?.setup ?? null, opts?.sim ?? null);
+  const activeUnderSupports = filterActiveUnderSupports(rawUnderSupports, {
+    fxCount: count,
+    activeStageName: opts?.activeStageName ?? null,
+    setup: opts?.setup ?? null,
+  });
+  for (const sup of activeUnderSupports) {
+    const supLabel = sup.name && sup.name !== 'Riser/Support' ? `Riser (${sup.name})` : 'Riser/Support';
+    push(makeBoxPrim(sup.x_min, sup.x_max, sup.y_min, sup.y_max, sup.z_bottom, sup.z_top, supLabel, 'under_support', {
+      zMax: `${supLabel} Top`,
+      zMin: `${supLabel} Base`,
+      xMin: `${supLabel} Face`,
+      xMax: `${supLabel} Face`,
+      yMin: `${supLabel} Face`,
+      yMax: `${supLabel} Face`,
+    }));
+  }
+
+  // 1. Steel Parallels underneath part (synthetic placeholder when no explicit under_supports declared)
   const parallelsTop = typeof M.parallels_top_z_mm === 'number'
     ? M.parallels_top_z_mm
     : (typeof M.parallels_top_z === 'number' ? M.parallels_top_z : null);
-  if (parallelsTop != null) {
+  if (rawUnderSupports.length === 0 && parallelsTop != null) {
     const pzTop = parallelsTop;
     const pzBot = pzTop - 12.0;
     const parClosedYMax = typeof M.rear_parallel_y_mm === 'number' ? M.rear_parallel_y_mm : closedYMax;
@@ -3748,9 +3773,16 @@ export class MeasureController {
     if (s.kind === 'mill3' && s.M) {
       const M = s.M;
       const fxCount = Number.isFinite(s.fxCount) ? s.fxCount : 0;
-      const key = `m3:${M.workholding_type || ''}:${M.jaw_top_z_mm ?? M.jaw_top_z ?? ''}:${M.front_jaw_y_mm ?? ''}:${M.rear_jaw_y_mm ?? ''}:${M.parallels_top_z_mm ?? ''}:${M.vise_stop_x_mm ?? ''}:${fxCount}:${M.clamps?.length || 0}:${M.toe_clamps?.length || 0}:${M.subplate ? 1 : 0}:${M.soft_jaw_contour ? 1 : 0}:${M.stock_min?.join(',')}`;
+      const underSupports = s.underSupports ?? resolveUnderSupports(M, s.setup ?? null, s.sim ?? null);
+      const usKey = buildUnderSupportsCacheKey(underSupports, fxCount, s.activeStageName ?? null, s.setup ?? null);
+      const key = `m3:${M.workholding_type || ''}:${M.jaw_top_z_mm ?? M.jaw_top_z ?? ''}:${M.front_jaw_y_mm ?? ''}:${M.rear_jaw_y_mm ?? ''}:${M.parallels_top_z_mm ?? ''}:${M.vise_stop_x_mm ?? ''}:${fxCount}:${M.clamps?.length || 0}:${M.toe_clamps?.length || 0}:${M.subplate ? 1 : 0}:${M.soft_jaw_contour ? 1 : 0}:${usKey}:${M.stock_min?.join(',')}`;
       if (this._fxCacheKey === key && this._fxCache) return this._fxCache;
-      const primitives = buildMill3FixturePrimitives(M, fxCount);
+      const primitives = buildMill3FixturePrimitives(M, fxCount, {
+        underSupports,
+        activeStageName: s.activeStageName ?? null,
+        setup: s.setup ?? null,
+        sim: s.sim ?? null,
+      });
       const features = extractFixtureSnapFeatures(primitives);
       this._fxCacheKey = key;
       this._fxCache = { primitives, features };
