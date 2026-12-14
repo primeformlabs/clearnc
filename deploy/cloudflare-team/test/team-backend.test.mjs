@@ -1017,3 +1017,119 @@ describe("TeamWorkspaceDO — WebSocket real-time broadcasts and presence", () =
     assert.equal((await callWorker("/api/team/ws", { cookie: aliceCookie })).status, 426);
   });
 });
+
+// ---------------------------------------------------------------------------
+// 5. TeamWorkspaceDO — Shared Tools & Setup Cribs + Live WS Broadcast
+// ---------------------------------------------------------------------------
+
+describe("TeamWorkspaceDO — GET/PUT /api/team/cribs & live crib.updated broadcast", () => {
+  const ALICE = { id: "oid-alice", email: "alice@example.com", name: "Alice Chen" };
+  const BOB = { id: "oid-bob", email: "bob@example.com", name: "Bob Kumar" };
+
+  it("persists Tools & Setup bundles keyed by teamId (defaulting to 'default'), isolates keys, and broadcasts crib.updated over WS", async () => {
+    const { authCookieFor, callWorker, connectWs } = createTestHarness();
+    const aliceCookie = await authCookieFor(ALICE);
+    const bobCookie = await authCookieFor(BOB);
+
+    // Unauthenticated requests are rejected with 401
+    assert.equal((await callWorker("/api/team/cribs")).status, 401);
+    assert.equal(
+      (await callWorker("/api/team/cribs", { method: "PUT", body: { crib: { version: 1 } } })).status,
+      401,
+    );
+
+    // Initially empty (defaults to teamId = "default")
+    const initRes = await callWorker("/api/team/cribs", { cookie: aliceCookie });
+    assert.equal(initRes.status, 200);
+    const initData = await initRes.json();
+    assert.equal(initData.teamId, "default");
+    assert.equal(initData.crib, null);
+    assert.equal(initData.payload, null);
+    assert.equal(initData.updatedBy, null);
+
+    // Reject invalid payloads
+    const badRes = await callWorker("/api/team/cribs", {
+      method: "PUT",
+      cookie: aliceCookie,
+      body: { crib: null },
+    });
+    assert.equal(badRes.status, 400);
+    assert.equal((await badRes.json()).error, "invalid_crib");
+
+    // Connect Alice & Bob sockets and drain initial presence
+    const aliceWs = await connectWs(ALICE);
+    const bobWs = await connectWs(BOB);
+    aliceWs.drainMessages();
+    bobWs.drainMessages();
+
+    const bundleDefault = {
+      version: 1,
+      toolCribs: [
+        {
+          id: "crib_org_mill",
+          name: "Org VMC Magazine",
+          flavor: "mill_3axis",
+          tools: [{ assembly_id: "EM-10", name: "10mm End Mill", tool_number: 3 }],
+        },
+      ],
+      activeToolCribIds: { mill_3axis: "crib_org_mill" },
+      setupPresets: {
+        material: { family: "steel", grade: "4140", customGrade: "" },
+        workholding: { mill: { type: "hard_vise", parallels_height_mm: 30 } },
+      },
+    };
+
+    // Alice saves default org Tools & Setup
+    const putRes = await callWorker("/api/team/cribs", {
+      method: "PUT",
+      cookie: aliceCookie,
+      body: { crib: bundleDefault },
+    });
+    assert.equal(putRes.status, 200);
+    const putData = await putRes.json();
+    assert.equal(putData.teamId, "default");
+    assert.deepEqual(putData.crib, bundleDefault);
+    assert.deepEqual(putData.payload, bundleDefault);
+    assert.equal(putData.updatedBy, ALICE.id);
+    assert.equal(putData.updatedByName, ALICE.name);
+    assert.ok(putData.updatedAt);
+
+    // Bob receives live WS crib.updated event
+    const bobMsgs = bobWs.drainMessages();
+    const cribEv = bobMsgs.find((m) => m.type === "crib.updated");
+    assert.ok(cribEv, "Bob should receive live crib.updated WS event");
+    assert.equal(cribEv.teamId, "default");
+    assert.deepEqual(cribEv.crib, bundleDefault);
+    assert.deepEqual(cribEv.payload, bundleDefault);
+    assert.equal(cribEv.updatedBy, ALICE.id);
+    assert.equal(cribEv.updatedByName, ALICE.name);
+    assert.equal(cribEv.by.id, ALICE.id);
+
+    // Bob reads back persisted Tools & Setup via GET
+    const getRes = await callWorker("/api/team/cribs", { cookie: bobCookie });
+    assert.equal(getRes.status, 200);
+    const getData = await getRes.json();
+    assert.deepEqual(getData.crib, bundleDefault);
+    assert.equal(getData.updatedByName, ALICE.name);
+
+    // Explicit teamId isolation inside DO storage
+    const cellBundle = {
+      version: 1,
+      toolCribs: [{ id: "crib_cell_b", name: "Lathe Cell B", flavor: "lathe", tools: [] }],
+      activeToolCribIds: { lathe: "crib_cell_b" },
+      setupPresets: { material: { family: "brass", grade: "C36000", customGrade: "" } },
+    };
+    const putCellB = await callWorker("/api/team/cribs", {
+      method: "PUT",
+      cookie: bobCookie,
+      body: { teamId: "cell-b", payload: cellBundle },
+    });
+    assert.equal(putCellB.status, 200);
+
+    const readDefault = await (await callWorker("/api/team/cribs", { cookie: bobCookie })).json();
+    const readCellB = await (await callWorker("/api/team/cribs?teamId=cell-b", { cookie: aliceCookie })).json();
+    assert.equal(readDefault.crib.setupPresets.material.grade, "4140");
+    assert.equal(readCellB.crib.setupPresets.material.grade, "C36000");
+    assert.equal(readCellB.updatedByName, BOB.name);
+  });
+});

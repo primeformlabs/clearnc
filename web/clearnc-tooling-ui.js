@@ -142,6 +142,8 @@ export function openToolsAndSetupModal(
   let formErrors = [];
   let providerVerifyMsg = null; // { kind: 'ok'|'err'|'info', text: string }
   let verifyingProvider = false;
+  let syncingCompany = false;
+  let viewerSelectedCribId = null;
 
   const backdrop = document.createElement('div');
   backdrop.className = 'studio-modal-backdrop cnc-setup-backdrop';
@@ -153,6 +155,9 @@ export function openToolsAndSetupModal(
     backdrop.remove();
     document.removeEventListener('keydown', onKeyDown);
   };
+  backdrop.addEventListener('click', (e) => {
+    if (e.target === backdrop) close();
+  });
   const onKeyDown = (e) => {
     if (e.key === 'Escape') {
       e.preventDefault();
@@ -167,7 +172,31 @@ export function openToolsAndSetupModal(
     } catch (_e) { /* ignore */ }
   };
 
+  function getCompanyStatus() {
+    return typeof workspace?.getCompanyToolsStatus === 'function'
+      ? workspace.getCompanyToolsStatus()
+      : {
+          isCompanyMode: false,
+          teamId: null,
+          teamName: '',
+          readOnly: false,
+          synced: false,
+          updatedBy: null,
+          updatedByName: null,
+          updatedAt: null,
+        };
+  }
+
+  function isReadOnly() {
+    const st = getCompanyStatus();
+    return Boolean(st.isCompanyMode && st.readOnly);
+  }
+
   function getActiveCrib() {
+    if (isReadOnly() && viewerSelectedCribId) {
+      const rec = workspace.getToolCrib(viewerSelectedCribId);
+      if (rec && rec.flavor === activeFlavor) return rec;
+    }
     return workspace.getActiveToolCrib(activeFlavor);
   }
 
@@ -220,6 +249,8 @@ export function openToolsAndSetupModal(
     const lathe = isLatheFlavor(activeFlavor);
     const categories = lathe ? LATHE_TOOL_TYPES : MILL_TOOL_CATEGORIES;
     const q = searchQuery.trim().toLowerCase();
+    const readOnly = isReadOnly();
+    const roDisabled = readOnly ? ' disabled' : '';
 
     const filteredTools = (activeCrib?.tools || [])
       .map((tool, idx) => ({ tool, idx }))
@@ -251,10 +282,10 @@ export function openToolsAndSetupModal(
               )
               .join('')}
           </select>
-          <button type="button" class="btn" data-tc-action="new-crib">+ New</button>
-          <button type="button" class="btn" data-tc-action="dup-crib">Duplicate</button>
-          <button type="button" class="btn" data-tc-action="reset-starter" title="Restore curated metric starter toolkit">Reset Starter</button>
-          ${cribs.length > 1 ? `<button type="button" class="btn btn-danger-outline" data-tc-action="del-crib">Delete</button>` : ''}
+          <button type="button" class="btn" data-tc-action="new-crib"${roDisabled}${readOnly ? ' title="View-only access"' : ''}>+ New</button>
+          <button type="button" class="btn" data-tc-action="dup-crib"${roDisabled}${readOnly ? ' title="View-only access"' : ''}>Duplicate</button>
+          <button type="button" class="btn" data-tc-action="reset-starter"${roDisabled} title="${readOnly ? 'View-only access' : 'Restore curated metric starter toolkit'}">Reset Starter</button>
+          ${cribs.length > 1 ? `<button type="button" class="btn btn-danger-outline" data-tc-action="del-crib"${roDisabled}${readOnly ? ' title="View-only access"' : ''}>Delete</button>` : ''}
         </div>
       </div>
 
@@ -269,21 +300,21 @@ export function openToolsAndSetupModal(
               )
               .join('')}
           </select>
-          <button type="button" class="btn btn-primary" data-tc-action="add-tool">+ Add Tool</button>
+          <button type="button" class="btn btn-primary" data-tc-action="add-tool"${roDisabled}${readOnly ? ' title="View-only access"' : ''}>+ Add Tool</button>
         </div>
         <div class="tc-io-row">
           <label class="tc-check-label" title="Send active Tool Crib T/H/D numbers as tool_offsets when compiling in ClearNC Studio">
-            <input type="checkbox" data-el="tc-apply-offsets"${activeCrib?.applyOffsetsToCompile !== false ? ' checked' : ''} />
+            <input type="checkbox" data-el="tc-apply-offsets"${activeCrib?.applyOffsetsToCompile !== false ? ' checked' : ''}${roDisabled} />
             <span>Apply T/H/D offsets to compiler</span>
           </label>
           <div style="display:flex;gap:6px;">
-            <button type="button" class="btn" data-tc-action="import-json">Import JSON</button>
+            <button type="button" class="btn" data-tc-action="import-json"${roDisabled}${readOnly ? ' title="View-only access"' : ''}>Import JSON</button>
             <button type="button" class="btn" data-tc-action="export-json">Export JSON</button>
           </div>
         </div>
       </div>
 
-      <div class="tc-workspace-split${editingIndex !== null ? ' has-editor' : ''}">
+      <div class="tc-workspace-split${!readOnly && editingIndex !== null ? ' has-editor' : ''}">
         <div class="tc-table-wrap">
           <table class="tc-table">
             <thead>
@@ -300,28 +331,28 @@ export function openToolsAndSetupModal(
             <tbody>
               ${
                 filteredTools.length === 0
-                  ? `<tr><td colspan="7" class="tc-empty">No tools match the current filter. Click <strong>+ Add Tool</strong> to create one.</td></tr>`
+                  ? `<tr><td colspan="7" class="tc-empty">No tools match the current filter.${readOnly ? '' : ' Click <strong>+ Add Tool</strong> to create one.'}</td></tr>`
                   : filteredTools
                       .map(({ tool, idx }) => {
                         const catVal = lathe ? tool.type : tool.category;
                         const catLabel = categories.find((c) => c.id === catVal)?.label || catVal;
                         const isRef = Boolean(tool.referenced);
                         return `
-                          <tr class="${editingIndex === idx ? 'is-selected' : ''}" data-tc-row="${idx}">
+                          <tr class="${!readOnly && editingIndex === idx ? 'is-selected' : ''}" data-tc-row="${idx}">
                             <td><span class="tc-code-pill">${escapeHtml(fmtToolCode(tool, activeFlavor))}</span></td>
                             <td><code class="tc-id">${escapeHtml(tool.assembly_id)}</code></td>
                             <td>${escapeHtml(tool.name)}</td>
                             <td><span class="tc-cat-badge">${escapeHtml(catLabel)}</span></td>
                             <td class="tc-geom-cell">${escapeHtml(fmtToolGeometry(tool, activeFlavor))}</td>
                             <td>
-                              <button type="button" class="tc-ref-badge ${isRef ? 'is-referenced' : 'is-unreferenced'}" data-tc-tool-act="toggle-ref" data-idx="${idx}" aria-pressed="${isRef ? 'true' : 'false'}" title="${isRef ? 'Already Set on machine (auto-skipped in Tool Setup). Click to mark Needs Touch-Off.' : 'Needs Touch-Off (included in Tool Setup). Click to mark Already Set.'}">
+                              <button type="button" class="tc-ref-badge ${isRef ? 'is-referenced' : 'is-unreferenced'}" data-tc-tool-act="toggle-ref" data-idx="${idx}" aria-pressed="${isRef ? 'true' : 'false'}"${roDisabled} title="${readOnly ? 'View-only access' : isRef ? 'Already Set on machine (auto-skipped in Tool Setup). Click to mark Needs Touch-Off.' : 'Needs Touch-Off (included in Tool Setup). Click to mark Already Set.'}">
                                 ${isRef ? '&#10003; Already Set' : '&#9675; Needs Touch-Off'}
                               </button>
                             </td>
                             <td class="tc-row-actions">
-                              <button type="button" class="ws-mini-btn" data-tc-tool-act="edit" data-idx="${idx}">Edit</button>
-                              <button type="button" class="ws-mini-btn" data-tc-tool-act="dup" data-idx="${idx}">Dup</button>
-                              <button type="button" class="ws-mini-btn is-danger" data-tc-tool-act="del" data-idx="${idx}">&times;</button>
+                              <button type="button" class="ws-mini-btn" data-tc-tool-act="edit" data-idx="${idx}"${roDisabled}>Edit</button>
+                              <button type="button" class="ws-mini-btn" data-tc-tool-act="dup" data-idx="${idx}"${roDisabled}>Dup</button>
+                              <button type="button" class="ws-mini-btn is-danger" data-tc-tool-act="del" data-idx="${idx}"${roDisabled}>&times;</button>
                             </td>
                           </tr>
                         `;
@@ -332,7 +363,7 @@ export function openToolsAndSetupModal(
           </table>
         </div>
 
-        ${editingIndex !== null && draftTool ? renderToolEditorForm(draftTool, activeFlavor) : ''}
+        ${!readOnly && editingIndex !== null && draftTool ? renderToolEditorForm(draftTool, activeFlavor) : ''}
       </div>
       <input type="file" accept=".json,application/json" data-el="tc-import-file" style="display:none;" />
     `;
@@ -544,6 +575,8 @@ export function openToolsAndSetupModal(
   function renderSetupTab() {
     const presets = workspace.getSetupPresets();
     const matFam = MATERIAL_PRESETS.find((m) => m.family === presets.material.family) || MATERIAL_PRESETS[0];
+    const readOnly = isReadOnly();
+    const roDisabled = readOnly ? ' disabled' : '';
 
     return `
       <form class="tc-setup-form" data-el="tc-setup-form">
@@ -552,7 +585,7 @@ export function openToolsAndSetupModal(
           <div class="tc-form-grid tc-grid-3">
             <label class="tc-field">
               <span>Material Family</span>
-              <select name="mat_family" data-el="setup-mat-family">
+              <select name="mat_family" data-el="setup-mat-family"${roDisabled}>
                 ${MATERIAL_PRESETS.map(
                   (m) => `<option value="${m.family}"${m.family === presets.material.family ? ' selected' : ''}>${escapeHtml(m.label)}</option>`
                 ).join('')}
@@ -560,7 +593,7 @@ export function openToolsAndSetupModal(
             </label>
             <label class="tc-field">
               <span>Alloy Grade</span>
-              <select name="mat_grade" data-el="setup-mat-grade">
+              <select name="mat_grade" data-el="setup-mat-grade"${roDisabled}>
                 ${matFam.grades
                   .map(
                     (g) => `<option value="${escapeHtml(g.id)}"${g.id === presets.material.grade ? ' selected' : ''}>${escapeHtml(g.label)}</option>`
@@ -570,7 +603,7 @@ export function openToolsAndSetupModal(
             </label>
             <label class="tc-field">
               <span>Custom Grade Override (optional)</span>
-              <input type="text" name="mat_custom" value="${escapeHtml(presets.material.customGrade || '')}" placeholder="e.g. 6082-T6 or S45C" />
+              <input type="text" name="mat_custom" value="${escapeHtml(presets.material.customGrade || '')}" placeholder="e.g. 6082-T6 or S45C"${roDisabled} />
             </label>
           </div>
         </div>
@@ -579,11 +612,11 @@ export function openToolsAndSetupModal(
           <div class="tc-section-head">Stock Sizing Strategy</div>
           <div class="tc-radio-row">
             <label class="tc-check-label">
-              <input type="radio" name="stock_mode" value="auto"${presets.stock.mode !== 'explicit' ? ' checked' : ''} />
+              <input type="radio" name="stock_mode" value="auto"${presets.stock.mode !== 'explicit' ? ' checked' : ''}${roDisabled} />
               <span><strong>Auto</strong> &mdash; Size stock from STEP bounding geometry + allowance</span>
             </label>
             <label class="tc-check-label">
-              <input type="radio" name="stock_mode" value="explicit"${presets.stock.mode === 'explicit' ? ' checked' : ''} />
+              <input type="radio" name="stock_mode" value="explicit"${presets.stock.mode === 'explicit' ? ' checked' : ''}${roDisabled} />
               <span><strong>Explicit Override</strong> &mdash; Use exact bar / block dimensions below</span>
             </label>
           </div>
@@ -591,31 +624,31 @@ export function openToolsAndSetupModal(
           <div class="tc-form-grid tc-grid-4" style="margin-top:8px;">
             <label class="tc-field">
               <span>Auto Stock Allowance (mm)</span>
-              <input type="number" name="stock_allowance" min="0" step="0.5" value="${presets.stock.autoAllowanceMm}" />
+              <input type="number" name="stock_allowance" min="0" step="0.5" value="${presets.stock.autoAllowanceMm}"${roDisabled} />
             </label>
             <label class="tc-field">
               <span>Mill Block X (mm)</span>
-              <input type="number" name="block_x" min="5" step="1" value="${presets.stock.millBlock.x_mm}" />
+              <input type="number" name="block_x" min="5" step="1" value="${presets.stock.millBlock.x_mm}"${roDisabled} />
             </label>
             <label class="tc-field">
               <span>Mill Block Y (mm)</span>
-              <input type="number" name="block_y" min="5" step="1" value="${presets.stock.millBlock.y_mm}" />
+              <input type="number" name="block_y" min="5" step="1" value="${presets.stock.millBlock.y_mm}"${roDisabled} />
             </label>
             <label class="tc-field">
               <span>Mill Block Z (mm)</span>
-              <input type="number" name="block_z" min="2" step="1" value="${presets.stock.millBlock.z_mm}" />
+              <input type="number" name="block_z" min="2" step="1" value="${presets.stock.millBlock.z_mm}"${roDisabled} />
             </label>
             <label class="tc-field">
               <span>Lathe Bar Ø (mm)</span>
-              <input type="number" name="bar_dia" min="4" step="1" value="${presets.stock.latheBar.dia_mm}" />
+              <input type="number" name="bar_dia" min="4" step="1" value="${presets.stock.latheBar.dia_mm}"${roDisabled} />
             </label>
             <label class="tc-field">
               <span>Lathe Bar Length (mm)</span>
-              <input type="number" name="bar_len" min="10" step="1" value="${presets.stock.latheBar.length_mm}" />
+              <input type="number" name="bar_len" min="10" step="1" value="${presets.stock.latheBar.length_mm}"${roDisabled} />
             </label>
             <label class="tc-field">
               <span>Lathe Stickout (mm)</span>
-              <input type="number" name="bar_stickout" min="10" step="1" value="${presets.stock.latheBar.stickout_mm}" />
+              <input type="number" name="bar_stickout" min="10" step="1" value="${presets.stock.latheBar.stickout_mm}"${roDisabled} />
             </label>
           </div>
         </div>
@@ -626,7 +659,7 @@ export function openToolsAndSetupModal(
             <div class="tc-form-grid">
               <label class="tc-field" style="grid-column:1/-1;">
                 <span>Fixture Style</span>
-                <select name="wh_mill_type">
+                <select name="wh_mill_type"${roDisabled}>
                   ${MILL_WORKHOLDING_TYPES.map(
                     (w) => `<option value="${w.id}"${w.id === presets.workholding.mill.type ? ' selected' : ''}>${escapeHtml(w.label)}</option>`
                   ).join('')}
@@ -634,19 +667,19 @@ export function openToolsAndSetupModal(
               </label>
               <label class="tc-field">
                 <span>Parallels Height (mm)</span>
-                <input type="number" name="wh_parallels" min="0" step="1" value="${presets.workholding.mill.parallels_height_mm}" />
+                <input type="number" name="wh_parallels" min="0" step="1" value="${presets.workholding.mill.parallels_height_mm}"${roDisabled} />
               </label>
               <label class="tc-field">
                 <span>Jaw Grip Height (mm)</span>
-                <input type="number" name="wh_jaw_grip" min="1" step="0.5" value="${presets.workholding.mill.jaw_grip_height_mm}" />
+                <input type="number" name="wh_jaw_grip" min="1" step="0.5" value="${presets.workholding.mill.jaw_grip_height_mm}"${roDisabled} />
               </label>
               <label class="tc-field">
                 <span>Jaw Width (mm)</span>
-                <input type="number" name="wh_jaw_width" min="20" step="5" value="${presets.workholding.mill.jaw_width_mm}" />
+                <input type="number" name="wh_jaw_width" min="20" step="5" value="${presets.workholding.mill.jaw_width_mm}"${roDisabled} />
               </label>
               <label class="tc-field">
                 <span>Clamp Z Clearance (mm)</span>
-                <input type="number" name="wh_clamp_z" min="0" step="1" value="${presets.workholding.mill.clamp_clearance_z_mm}" />
+                <input type="number" name="wh_clamp_z" min="0" step="1" value="${presets.workholding.mill.clamp_clearance_z_mm}"${roDisabled} />
               </label>
             </div>
           </div>
@@ -656,21 +689,21 @@ export function openToolsAndSetupModal(
             <div class="tc-form-grid">
               <label class="tc-field">
                 <span>Turret Position</span>
-                <select name="wh_lathe_turret">
+                <select name="wh_lathe_turret"${roDisabled}>
                   <option value="rear_slant"${presets.workholding.lathe.turret_position !== 'front_flat' ? ' selected' : ''}>Rear Slant-Bed Turret</option>
                   <option value="front_flat"${presets.workholding.lathe.turret_position === 'front_flat' ? ' selected' : ''}>Front Flat-Bed Toolpost</option>
                 </select>
               </label>
               <label class="tc-field">
                 <span>Default Tool Mounting</span>
-                <select name="wh_lathe_mounting">
+                <select name="wh_lathe_mounting"${roDisabled}>
                   <option value="inverted"${presets.workholding.lathe.tool_mounting !== 'upright' ? ' selected' : ''}>Inverted (Rake Down · M03 Rear)</option>
                   <option value="upright"${presets.workholding.lathe.tool_mounting === 'upright' ? ' selected' : ''}>Upright (Rake Up · M04 Rear)</option>
                 </select>
               </label>
               <label class="tc-field" style="grid-column:1/-1;">
                 <span>Chuck / Jaw Style</span>
-                <select name="wh_lathe_chuck">
+                <select name="wh_lathe_chuck"${roDisabled}>
                   ${LATHE_CHUCK_TYPES.map(
                     (w) => `<option value="${w.id}"${w.id === presets.workholding.lathe.chuck_type ? ' selected' : ''}>${escapeHtml(w.label)}</option>`
                   ).join('')}
@@ -678,34 +711,35 @@ export function openToolsAndSetupModal(
               </label>
               <label class="tc-field">
                 <span>Min Chuck Grip (mm)</span>
-                <input type="number" name="wh_lathe_grip" min="5" step="1" value="${presets.workholding.lathe.min_grip_mm}" />
+                <input type="number" name="wh_lathe_grip" min="5" step="1" value="${presets.workholding.lathe.min_grip_mm}"${roDisabled} />
               </label>
               <label class="tc-field">
                 <span>Jaw Face Clearance (mm)</span>
-                <input type="number" name="wh_lathe_clear" min="0" step="0.5" value="${presets.workholding.lathe.jaw_face_clearance_mm}" />
+                <input type="number" name="wh_lathe_clear" min="0" step="0.5" value="${presets.workholding.lathe.jaw_face_clearance_mm}"${roDisabled} />
               </label>
               <label class="tc-field">
                 <span>Min Grip Dia (mm)</span>
-                <input type="number" name="wh_lathe_min_dia" min="2" step="1" value="${presets.workholding.lathe.min_dia_mm}" />
+                <input type="number" name="wh_lathe_min_dia" min="2" step="1" value="${presets.workholding.lathe.min_dia_mm}"${roDisabled} />
               </label>
               <label class="tc-field">
                 <span>Max Grip Dia (mm)</span>
-                <input type="number" name="wh_lathe_max_dia" min="10" step="5" value="${presets.workholding.lathe.max_dia_mm}" />
+                <input type="number" name="wh_lathe_max_dia" min="10" step="5" value="${presets.workholding.lathe.max_dia_mm}"${roDisabled} />
               </label>
               <label class="tc-check-label" style="grid-column:1/-1;">
-                <input type="checkbox" name="wh_lathe_tailstock"${presets.workholding.lathe.tailstock_enabled ? ' checked' : ''} />
+                <input type="checkbox" name="wh_lathe_tailstock"${presets.workholding.lathe.tailstock_enabled ? ' checked' : ''}${roDisabled} />
                 <span>Enable Live-Center Tailstock Support (when L/D &ge; threshold)</span>
               </label>
               <label class="tc-field">
                 <span>Tailstock L/D Threshold</span>
-                <input type="number" name="wh_lathe_ld" min="1.5" step="0.5" value="${presets.workholding.lathe.tailstock_min_ld_ratio}" />
+                <input type="number" name="wh_lathe_ld" min="1.5" step="0.5" value="${presets.workholding.lathe.tailstock_min_ld_ratio}"${roDisabled} />
               </label>
             </div>
           </div>
         </div>
 
         <div class="tc-setup-foot">
-          <button type="submit" class="btn btn-primary">Save Setup Presets</button>
+          <button type="button" class="btn" data-tc-action="reset-setup"${roDisabled}${readOnly ? ' title="View-only access"' : ''}>Reset Defaults</button>
+          <button type="submit" class="btn btn-primary"${roDisabled}${readOnly ? ' title="View-only access"' : ''}>Save Setup Presets</button>
         </div>
       </form>
     `;
@@ -791,6 +825,36 @@ export function openToolsAndSetupModal(
     `;
   }
 
+  function renderFooterHtml() {
+    const st = getCompanyStatus();
+    if (!st.isCompanyMode) {
+      return `
+        <span class="tc-foot-note" data-el="tc-foot-note">&#128274; Stored locally in your browser (IndexedDB / localStorage)</span>
+        <button type="button" class="btn btn-primary" data-modal-close>Done</button>
+      `;
+    }
+    const teamLabel = escapeHtml(st.teamName || 'Team');
+    if (st.readOnly) {
+      const bySuffix = st.synced && st.updatedByName ? ` &middot; Updated by ${escapeHtml(st.updatedByName)}` : '';
+      return `
+        <span class="tc-foot-note" data-el="tc-foot-note">&#128065; Shared by ${teamLabel} &middot; View-only${bySuffix}</span>
+        <button type="button" class="btn btn-primary" data-modal-close>Done</button>
+      `;
+    }
+    if (!st.synced) {
+      return `
+        <span class="tc-foot-note" data-el="tc-foot-note">&#9729; Not yet synced to ${teamLabel}</span>
+        <button type="button" class="btn" data-tc-action="sync-company"${syncingCompany ? ' disabled' : ''}>${syncingCompany ? 'Syncing…' : `Sync to ${teamLabel}`}</button>
+        <button type="button" class="btn btn-primary" data-modal-close>Done</button>
+      `;
+    }
+    const bySuffix = st.updatedByName ? ` &middot; Updated by ${escapeHtml(st.updatedByName)}` : '';
+    return `
+      <span class="tc-foot-note" data-el="tc-foot-note">&#9729; Shared with ${teamLabel} &middot; Synced live${bySuffix}</span>
+      <button type="button" class="btn btn-primary" data-modal-close>Done</button>
+    `;
+  }
+
   function render() {
     backdrop.innerHTML = `
       <div class="studio-modal tc-modal">
@@ -811,8 +875,7 @@ export function openToolsAndSetupModal(
         </div>
 
         <div class="studio-modal-foot">
-          <span class="tc-foot-note">&#128274; Stored locally in your browser (IndexedDB / localStorage)</span>
-          <button type="button" class="btn btn-primary" data-modal-close>Done</button>
+          ${renderFooterHtml()}
         </div>
       </div>
     `;
@@ -823,9 +886,6 @@ export function openToolsAndSetupModal(
     backdrop.querySelectorAll('[data-modal-close]').forEach((btn) => {
       btn.addEventListener('click', close);
     });
-    backdrop.addEventListener('click', (e) => {
-      if (e.target === backdrop) close();
-    });
 
     backdrop.querySelectorAll('[data-main-tab]').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -833,6 +893,27 @@ export function openToolsAndSetupModal(
         providerVerifyMsg = null;
         render();
       });
+    });
+
+    const syncCompanyBtn = backdrop.querySelector('[data-tc-action="sync-company"]');
+    syncCompanyBtn?.addEventListener('click', async () => {
+      if (isReadOnly() || syncingCompany) return;
+      if (typeof workspace?.syncCurrentToCompany !== 'function') return;
+      syncingCompany = true;
+      render();
+      try {
+        const res = await workspace.syncCurrentToCompany();
+        if (res?.ok) {
+          const st = getCompanyStatus();
+          notifyChange('tool_crib');
+          onToast?.(`Synced Tools & Setup to ${st.teamName || 'Team'}`);
+        }
+      } catch (err) {
+        onToast?.(err?.message || 'Could not sync Tools & Setup to company');
+      } finally {
+        syncingCompany = false;
+        if (backdrop.isConnected) render();
+      }
     });
 
     if (activeTab === 'crib') bindToolCribEvents();
@@ -844,6 +925,7 @@ export function openToolsAndSetupModal(
     backdrop.querySelectorAll('[data-tc-flavor]').forEach((btn) => {
       btn.addEventListener('click', () => {
         activeFlavor = btn.dataset.tcFlavor;
+        viewerSelectedCribId = null;
         searchQuery = '';
         categoryFilter = 'all';
         editingIndex = null;
@@ -855,6 +937,11 @@ export function openToolsAndSetupModal(
 
     const cribSelect = backdrop.querySelector('[data-el="tc-crib-select"]');
     cribSelect?.addEventListener('change', async () => {
+      if (isReadOnly()) {
+        viewerSelectedCribId = cribSelect.value;
+        render();
+        return;
+      }
       await workspace.setActiveToolCribId(activeFlavor, cribSelect.value);
       editingIndex = null;
       draftTool = null;
@@ -882,6 +969,7 @@ export function openToolsAndSetupModal(
 
     const applyOffsetsCb = backdrop.querySelector('[data-el="tc-apply-offsets"]');
     applyOffsetsCb?.addEventListener('change', async () => {
+      if (isReadOnly()) return;
       const crib = getActiveCrib();
       if (!crib) return;
       crib.applyOffsetsToCompile = applyOffsetsCb.checked;
@@ -892,10 +980,12 @@ export function openToolsAndSetupModal(
           ? 'Tool Crib T/H/D offsets enabled for ClearNC compilation'
           : 'Tool Crib T/H/D offsets paused'
       );
+      render();
     });
 
     const importFileInput = backdrop.querySelector('[data-el="tc-import-file"]');
     importFileInput?.addEventListener('change', async () => {
+      if (isReadOnly()) return;
       const file = importFileInput.files?.[0];
       if (!file) return;
       try {
@@ -917,7 +1007,16 @@ export function openToolsAndSetupModal(
     backdrop.querySelectorAll('[data-tc-action]').forEach((btn) => {
       btn.addEventListener('click', async () => {
         const act = btn.dataset.tcAction;
+        if (act === 'sync-company') return; // handled in bindEvents()
         const crib = getActiveCrib();
+        if (act === 'export-json' && crib) {
+          const json = exportToolCribJson(crib);
+          const slug = crib.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'tool-crib';
+          downloadTextFile(`${slug}.json`, json, 'application/json;charset=utf-8');
+          onToast?.(`Exported ${slug}.json (${crib.tools.length} tools)`);
+          return;
+        }
+        if (isReadOnly()) return;
         if (act === 'new-crib') {
           const created = await workspace.saveToolCrib({
             name: `Custom ${FLAVOR_TABS.find((f) => f.id === activeFlavor)?.label || activeFlavor} Crib`,
@@ -969,11 +1068,6 @@ export function openToolsAndSetupModal(
           draftTool = null;
           formErrors = [];
           render();
-        } else if (act === 'export-json' && crib) {
-          const json = exportToolCribJson(crib);
-          const slug = crib.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'tool-crib';
-          downloadTextFile(`${slug}.json`, json, 'application/json;charset=utf-8');
-          onToast?.(`Exported ${slug}.json (${crib.tools.length} tools)`);
         } else if (act === 'import-json') {
           importFileInput.value = '';
           importFileInput.click();
@@ -984,6 +1078,7 @@ export function openToolsAndSetupModal(
     backdrop.querySelectorAll('[data-tc-tool-act]').forEach((btn) => {
       btn.addEventListener('click', async (e) => {
         e.stopPropagation();
+        if (isReadOnly()) return;
         const act = btn.dataset.tcToolAct;
         const idx = Number(btn.dataset.idx);
         const crib = getActiveCrib();
@@ -1087,6 +1182,7 @@ export function openToolsAndSetupModal(
 
     form?.addEventListener('submit', async (e) => {
       e.preventDefault();
+      if (isReadOnly()) return;
       const crib = getActiveCrib();
       if (!crib) return;
       const fd = new FormData(form);
@@ -1163,9 +1259,21 @@ export function openToolsAndSetupModal(
       }
     });
 
+    const resetSetupBtn = backdrop.querySelector('[data-tc-action="reset-setup"]');
+    resetSetupBtn?.addEventListener('click', async () => {
+      if (isReadOnly()) return;
+      if (typeof workspace?.resetSetupPresets === 'function') {
+        await workspace.resetSetupPresets();
+      }
+      notifyChange('setup_presets');
+      onToast?.('Reset material, stock & workholding presets to defaults');
+      render();
+    });
+
     const form = backdrop.querySelector('[data-el="tc-setup-form"]');
     form?.addEventListener('submit', async (e) => {
       e.preventDefault();
+      if (isReadOnly()) return;
       const fd = new FormData(form);
       const current = workspace.getSetupPresets();
       const next = {
@@ -1213,6 +1321,7 @@ export function openToolsAndSetupModal(
       await workspace.saveSetupPresets(next);
       notifyChange('setup_presets');
       onToast?.('Saved material, stock & workholding presets');
+      render();
     });
   }
 
@@ -1316,6 +1425,23 @@ export function openToolsAndSetupModal(
     });
   }
 
+  const refresh = () => {
+    if (!backdrop.isConnected) return;
+    if (isReadOnly()) {
+      editingIndex = null;
+      draftTool = null;
+      formErrors = [];
+    } else if (editingIndex !== null && editingIndex >= 0) {
+      const crib = getActiveCrib();
+      if (!crib || !crib.tools[editingIndex]) {
+        editingIndex = null;
+        draftTool = null;
+        formErrors = [];
+      }
+    }
+    render();
+  };
+
   render();
   mountRoot.appendChild(backdrop);
   providerClient.refreshProviderMetadata?.().then((st) => {
@@ -1324,7 +1450,7 @@ export function openToolsAndSetupModal(
       render();
     }
   }).catch(() => {});
-  return { close };
+  return { close, refresh, isOpen: () => backdrop.isConnected };
 }
 
 /* ============================================================================

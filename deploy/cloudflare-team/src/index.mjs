@@ -569,9 +569,10 @@ export default {
       });
     }
 
-    // 4. Authenticated Files API & WebSocket live sync -> TeamWorkspaceDO
+    // 4. Authenticated Files, Cribs & WebSocket live sync -> TeamWorkspaceDO
     if (
       pathname === "/api/team/ws" ||
+      pathname === "/api/team/cribs" ||
       pathname === "/api/team/files" ||
       pathname.startsWith("/api/team/files/")
     ) {
