@@ -622,6 +622,23 @@ pub struct SimClampBox {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SimUnderSupportBox {
+    pub name: String,
+    pub x_min: f64,
+    pub x_max: f64,
+    pub y_min: f64,
+    pub y_max: f64,
+    pub z_top: f64,
+    pub z_bottom: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_at_segment: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub released_at_segment: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MillStepSnapshot {
     pub step_index: usize,
     pub step_title: String,
@@ -885,6 +902,8 @@ pub struct MillSimData {
     pub vise_stop_x_mm: Option<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub toe_clamps: Vec<SimClampBox>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub under_supports: Vec<SimUnderSupportBox>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subplate: Option<SimSubplate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1007,6 +1026,8 @@ pub struct SetupSimulation {
     pub mill5: Option<crate::simulate_mill5::Mill5SimData>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub referencing: Option<SetupReferencingPlan>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub under_supports: Vec<SimUnderSupportBox>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1016,6 +1037,8 @@ pub struct SimulationResult {
     pub collision_count: usize,
     pub collisions: Vec<SimCollision>,
     pub setups: Vec<SetupSimulation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub under_supports: Vec<SimUnderSupportBox>,
 }
 
 impl SimulationResult {
@@ -1688,12 +1711,24 @@ pub fn simulate_program_with_lathe_context(
         }
     }
 
+    let under_supports: Vec<SimUnderSupportBox> = setups
+        .iter()
+        .find_map(|s| {
+            if !s.under_supports.is_empty() {
+                Some(s.under_supports.clone())
+            } else {
+                None
+            }
+        })
+        .unwrap_or_default();
+
     SimulationResult {
         ok: all_collisions.is_empty(),
         flavor: prog.flavor.clone(),
         collision_count: all_collisions.len(),
         collisions: all_collisions,
         setups,
+        under_supports,
     }
 }
 
@@ -3248,6 +3283,7 @@ fn simulate_lathe_setup(
             mill: None,
             mill5: None,
             referencing,
+            under_supports: Vec::new(),
         },
         finished_state,
     )
@@ -4009,10 +4045,34 @@ fn simulate_mill_setup(
             shift_sim_clamp_box(c, datum_shift[0], datum_shift[1]);
         }
     }
-    let mut support_boxes: Vec<SimClampBox> =
-        crate::workholding_stages::extract_under_supports(prog, exp_setup)
-            .into_iter()
-            .map(|sup| SimClampBox {
+    let raw_under_supports =
+        crate::workholding_stages::extract_under_supports(prog, exp_setup);
+    let mut sim_under_supports: Vec<SimUnderSupportBox> = raw_under_supports
+        .iter()
+        .map(|sup| {
+            let (dx, dy) = if datum_frame.is_shifted() {
+                (datum_shift[0], datum_shift[1])
+            } else {
+                (0.0, 0.0)
+            };
+            SimUnderSupportBox {
+                name: sup.name.clone(),
+                x_min: r2(sup.x_min + dx),
+                x_max: r2(sup.x_max + dx),
+                y_min: r2(sup.y_min + dy),
+                y_max: r2(sup.y_max + dy),
+                z_top: r2(sup.z_top),
+                z_bottom: r2(sup.z_bottom),
+                stage_name: sup.stage_name.clone(),
+                installed_at_segment: None,
+                released_at_segment: None,
+            }
+        })
+        .collect();
+    let support_boxes: Vec<(Option<String>, SimClampBox)> = raw_under_supports
+        .into_iter()
+        .map(|sup| {
+            let mut sb = SimClampBox {
                 name: sup.name,
                 x_min: r2(sup.x_min),
                 x_max: r2(sup.x_max),
@@ -4027,17 +4087,33 @@ fn simulate_mill_setup(
                 workpiece_bounds: None,
                 mount: Some("under_support".into()),
                 is_stud: false,
-            })
-            .collect();
-    if datum_frame.is_shifted() {
-        for sb in &mut support_boxes {
-            shift_sim_clamp_box(sb, datum_shift[0], datum_shift[1]);
-        }
+            };
+            if datum_frame.is_shifted() {
+                shift_sim_clamp_box(&mut sb, datum_shift[0], datum_shift[1]);
+            }
+            (sup.stage_name, sb)
+        })
+        .collect();
+    let stage_cfg_sim = crate::workholding_stages::extract_stage_config_for_setup(exp_setup);
+    let init_stage_idx = exp_setup
+        .workholding
+        .get("_ms_start_stage")
+        .and_then(EvalVal::as_qty)
+        .map(|q| q.value.round().max(0.0) as usize)
+        .unwrap_or(0);
+    let mut current_stage_name: Option<String> = stage_cfg_sim
+        .as_ref()
+        .and_then(|cfg| cfg.stages.get(init_stage_idx))
+        .map(|st| st.name.clone());
+    let mut stage_seg_ranges: Vec<(String, usize, Option<usize>)> = Vec::new();
+    if let Some(ref sn) = current_stage_name {
+        stage_seg_ranges.push((sn.clone(), 0, None));
     }
     let initial_clamps = clamps.clone();
     let mut active_clamps: HashSet<String> = clamps.iter().map(|c| c.name.clone()).collect();
 
-    let mut swap_releases: Vec<(Option<Vec<String>>, Vec<SimClampBox>)> = Vec::new();
+    let mut swap_releases: Vec<(Option<Vec<String>>, Vec<SimClampBox>, Option<String>)> =
+        Vec::new();
     for st in &exp_setup.steps {
         for op in &st.ops {
             if op.kind == "clamp_swap" {
@@ -4064,7 +4140,12 @@ fn simulate_mill_setup(
                     }
                     _ => Vec::new(),
                 };
-                swap_releases.push((rel, inst));
+                let next_stage = op
+                    .fields
+                    .get("stage_name")
+                    .and_then(EvalVal::as_str)
+                    .map(str::to_string);
+                swap_releases.push((rel, inst, next_stage));
             }
         }
     }
@@ -4567,11 +4648,20 @@ fn simulate_mill_setup(
 
             let mut released_names = Vec::new();
             if mv.op_kind == "clamp_swap" {
-                let (rel_opt, inst_clamps) = swap_releases
+                let (rel_opt, inst_clamps, next_stage_opt) = swap_releases
                     .get(swap_cursor)
                     .cloned()
-                    .unwrap_or((None, Vec::new()));
+                    .unwrap_or((None, Vec::new(), None));
                 swap_cursor += 1;
+                if let Some(next_st) = next_stage_opt {
+                    if let Some(last_rng) = stage_seg_ranges.last_mut() {
+                        if last_rng.2.is_none() {
+                            last_rng.2 = Some(seg_idx);
+                        }
+                    }
+                    stage_seg_ranges.push((next_st.clone(), seg_idx, None));
+                    current_stage_name = Some(next_st);
+                }
                 // Install new stage clamps FIRST (keeps workpiece locked on G54/G55)
                 for mut nc in inst_clamps {
                     nc.installed_at_segment = Some(seg_idx);
@@ -5015,7 +5105,15 @@ fn simulate_mill_setup(
                 }
             }
             if !clamp_hit {
-                for sb in &support_boxes {
+                for (sb_stage, sb) in &support_boxes {
+                    if let Some(ref st_name) = sb_stage {
+                        let active_now = current_stage_name
+                            .as_deref()
+                            .is_some_and(|cur| cur.trim().eq_ignore_ascii_case(st_name.trim()));
+                        if !active_now {
+                            continue;
+                        }
+                    }
                     if szp < sb.z_top - 0.05 && disk_hits_box(sxp, syp, (tool_r - 0.05).max(0.0), sb) {
                         push_collision(
                             "CNC-SIM02",
@@ -6302,6 +6400,24 @@ fn simulate_mill_setup(
         inherited_through_pockets,
     };
 
+    if !stage_seg_ranges.is_empty() {
+        sim_under_supports.retain_mut(|sup| {
+            let Some(ref sn) = sup.stage_name else {
+                return true;
+            };
+            if let Some((_, start_seg, end_seg)) = stage_seg_ranges
+                .iter()
+                .find(|(rname, _, _)| rname.trim().eq_ignore_ascii_case(sn.trim()))
+            {
+                sup.installed_at_segment = (*start_seg > 0).then_some(*start_seg);
+                sup.released_at_segment = *end_seg;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
     let sim_out = SetupSimulation {
         setup_index: sm.index,
         title: sm.title.clone(),
@@ -6337,6 +6453,7 @@ fn simulate_mill_setup(
             reseat_at_segment,
             vise_stop_x_mm,
             toe_clamps,
+            under_supports: sim_under_supports.clone(),
             subplate,
             soft_jaw_contour,
             soft_jaw_depth_mm,
@@ -6352,6 +6469,7 @@ fn simulate_mill_setup(
         }),
         mill5: None,
         referencing,
+        under_supports: sim_under_supports,
     };
     (sim_out, fin_geom)
 }

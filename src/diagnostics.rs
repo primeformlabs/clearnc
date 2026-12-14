@@ -110,6 +110,8 @@ pub fn classify_warning_risk_tier(code: &str, rule: &str) -> &'static str {
             | "mill_non_jaw_side_parallels_clearance"
             | "sim_insufficient_vise_grip"
             | "sim_unplanned_engagement_spike"
+            | "clamp_over_unsupported_air"
+            | "workpiece_overhang_chatter"
     ) {
         return "high";
     }
