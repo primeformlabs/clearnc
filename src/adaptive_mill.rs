@@ -872,6 +872,30 @@ fn raw_step_over_mm(op: &ExpandedOp, tdia: f64, strategy: PocketStrategy) -> (f6
 /// returning its true peak radial engagement `ae` (mm) for `validator.rs` and `process_health.rs`.
 ///
 /// Returns `None` for classic closed concentric pockets (which incur 100% full-width opening).
+/// Return `true` when `op` is a `pocket` with at least one exposed open stock edge (explicit
+/// `open_sides` or boundary reaching/crossing a stock X/Y face) so chips fall straight out and
+/// the cutter enters from open air outside the stock.
+pub(crate) fn is_geom_open_pocket(
+    prog: &ExpandedProgram,
+    setup: &ExpandedSetup,
+    op: &ExpandedOp,
+    tdia: f64,
+) -> bool {
+    if op.kind != "pocket" {
+        return false;
+    }
+    let Some(bname) = op.fields.get("boundary").and_then(EvalVal::as_str) else {
+        return false;
+    };
+    let Some(cont) = prog.contours.get(bname) else {
+        return false;
+    };
+    let leave_w = q_or(op.fields.get("leave_wall"), 0.0);
+    resolve_setup_stock_box_2d(prog, setup, None).is_some_and(|stock_box| {
+        resolve_open_pocket_edges(op, cont, &op.transform, stock_box, tdia, leave_w).any()
+    })
+}
+
 pub fn effective_pocket_ae_mm(
     prog: &ExpandedProgram,
     setup: Option<&ExpandedSetup>,
@@ -2677,8 +2701,8 @@ pub(crate) fn try_compile_adaptive_or_open_pocket(
     let det = op.transform.a * op.transform.d - op.transform.b * op.transform.c;
     let climb_ccw = climb ^ (det < 0.0);
     let concave_arc = if tr > 0.1 { Some((tr, climb_ccw)) } else { None };
-    let entry_strategy = parse_entry_strategy(op, tdia);
-    let (use_helix, req_helix_r, helix_ramp_deg) = match entry_strategy {
+    let mut entry_strategy = parse_entry_strategy(op, tdia);
+    let (mut use_helix, mut req_helix_r, mut helix_ramp_deg) = match entry_strategy {
         EntryStrategy::Helix { req_r, ramp_deg } => (true, req_r, ramp_deg),
         _ => (false, 0.0, 2.5),
     };
@@ -2756,6 +2780,17 @@ pub(crate) fn try_compile_adaptive_or_open_pocket(
         // All open sides were blocked by active clamps/vise jaws or invalid geometry:
         // fall back cleanly to closed-pocket entry (never enter from a blocked open side!).
         region.open = OpenEdges::default();
+        if !op.fields.contains_key("entry") {
+            let fallback_ramp = if mat_env.work_hardening { 2.0 } else { 3.0 };
+            let fallback_r = (tdia * 0.325).max(0.25);
+            entry_strategy = EntryStrategy::Helix {
+                req_r: fallback_r,
+                ramp_deg: fallback_ramp,
+            };
+            use_helix = true;
+            req_helix_r = fallback_r;
+            helix_ramp_deg = fallback_ramp;
+        }
         if !cfg.strategy.is_explicit_low_ae() && !mat_env.work_hardening {
             return false;
         }

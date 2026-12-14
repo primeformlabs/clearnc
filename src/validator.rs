@@ -12367,7 +12367,11 @@ fn validate_mill3(
                         Some(v) => v.as_str().unwrap_or("plunge"),
                         None => "plunge",
                     };
-                    let has_open_sides = op.kind == "pocket" && op.fields.contains_key("open_sides");
+                    let tdia_cc = q_val(tool.get("dia"), &[Dimension::Length, Dimension::Diameter])
+                        .unwrap_or(10.0);
+                    let has_open_sides = op.kind == "pocket"
+                        && (op.fields.contains_key("open_sides")
+                            || crate::adaptive_mill::is_geom_open_pocket(prog, setup, op, tdia_cc));
                     if !cc && entry_kind == "plunge" && !has_open_sides {
                         report.add_error(
                             "CNC-M01",

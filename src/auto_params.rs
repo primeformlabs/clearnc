@@ -584,25 +584,7 @@ pub fn apply_milling_auto_params(
 
                 let is_open_pocket = kind == "pocket"
                     && setup_snapshot.is_some_and(|st| {
-                        contour_name
-                            .as_deref()
-                            .and_then(|cn| contours.get(cn))
-                            .is_some_and(|cont| {
-                                let leave_w = q_val(op.fields.get("leave_wall"), &[Dimension::Length])
-                                    .unwrap_or(0.0);
-                                crate::adaptive_mill::resolve_setup_stock_box_2d(&prog_snapshot, st, None)
-                                    .is_some_and(|stock_box| {
-                                        crate::adaptive_mill::resolve_open_pocket_edges(
-                                            op,
-                                            cont,
-                                            &op.transform,
-                                            stock_box,
-                                            tdia,
-                                            leave_w,
-                                        )
-                                        .any()
-                                    })
-                            })
+                        crate::adaptive_mill::is_geom_open_pocket(&prog_snapshot, st, op, tdia)
                     });
 
                 // -----------------------------------------------------------------
@@ -1055,6 +1037,9 @@ pub fn apply_milling_auto_params(
                     if is_hem_face_mill_ap {
                         let hem_cap = (flute_len * 0.85).min(tdia * 2.0);
                         ap_max = ap_max.max(hem_cap);
+                    } else if is_pocket_low_ae_hem && is_open_pocket {
+                        let hem_cap = (flute_len * 0.85).min(tdia * 2.5);
+                        ap_max = ap_max.max(hem_cap);
                     } else if is_low_ae_hem {
                         let hem_cap = (flute_len * 0.92).min(tdia * 2.2);
                         ap_max = ap_max.max(hem_cap);
@@ -1091,10 +1076,10 @@ pub fn apply_milling_auto_params(
                     }
 
                     // Respect physical tool limits (`flute_len`, `max_doc`) and validator guards
-                    if kind != "face_mill" {
-                        ap_max = ap_max.min((flute_len * 0.92).max(ap_min));
-                    } else if is_hem_face_mill_ap {
+                    if is_hem_face_mill_ap || (is_pocket_low_ae_hem && is_open_pocket) {
                         ap_max = ap_max.min((flute_len * 0.85).max(ap_min));
+                    } else if kind != "face_mill" {
+                        ap_max = ap_max.min((flute_len * 0.92).max(ap_min));
                     }
                     if let Some(max_doc) = q_val(tool_map.get("max_doc"), &[Dimension::Length]) {
                         ap_max = ap_max.min(max_doc);
@@ -1148,8 +1133,16 @@ pub fn apply_milling_auto_params(
                             ap_max
                         }
                     } else if is_pocket_low_ae_hem {
-                        // Low-ae adaptive / HEM pocket: ~1.0xD for external flood, up to 1.5xD for TSC
-                        let hem_target = if is_tsc { tdia * 1.5 } else { tdia * 1.0 };
+                        // Open/exposed HEM pockets evacuate chips straight off the open edge,
+                        // supporting deep-flute passes (1.8xD flood, 2.0xD TSC); closed/blind
+                        // pockets stay conservative (1.0xD flood, 1.5xD TSC) for chip flushing.
+                        let hem_target = if is_open_pocket {
+                            if is_tsc { tdia * 2.0 } else { tdia * 1.8 }
+                        } else if is_tsc {
+                            tdia * 1.5
+                        } else {
+                            tdia * 1.0
+                        };
                         let base = hem_target.clamp(ap_min, ap_max);
                         if let Some(span) = cut_span_z {
                             if span <= ap_max && span <= base * 1.25 {
@@ -1193,7 +1186,19 @@ pub fn apply_milling_auto_params(
 
                     // Couple `ap` (and auto `feed` if needed) against spindle power <= 65%
                     // and Euler-Bernoulli endmill deflection <= 22 um (strictly green <= 25 um).
-                    let phys_rct = if is_hem_face_mill_ap {
+                    let pocket_rct_active = is_pocket_low_ae_hem
+                        && op
+                            .fields
+                            .get("chip_thinning")
+                            .and_then(EvalVal::as_bool)
+                            .unwrap_or(
+                                pocket_strategy.is_explicit_adaptive()
+                                    || (pocket_strategy
+                                        == crate::adaptive_mill::PocketStrategy::Auto
+                                        && env.work_hardening
+                                        && ae_mm <= tdia * 0.20 + 1e-6),
+                            );
+                    let phys_rct = if is_hem_face_mill_ap || pocket_rct_active {
                         crate::adaptive_mill::compute_rct_factor(ae_mm, tdia)
                     } else {
                         1.0
@@ -1211,8 +1216,9 @@ pub fn apply_milling_auto_params(
                         ap = (ap * (power_limit_kw / req_kw)).clamp(ap_min, ap_max);
                     }
 
-                    let defl_um = estimate_endmill_deflection_um(
+                    let mut defl_um = estimate_endmill_deflection_um(
                         &kind,
+                        is_hem_face_mill_ap,
                         tool_map,
                         tdia,
                         is_hss,
@@ -1223,26 +1229,32 @@ pub fn apply_milling_auto_params(
                         actual_vc,
                     );
                     if defl_um > 22.0 {
-                        let scale = 20.0 / defl_um;
-                        ap = (ap * scale).clamp(ap_min, ap_max);
-                        if feed_auto {
-                            let defl_after = estimate_endmill_deflection_um(
+                        // Refine `ap` iteratively because distributed-flute `L_eff = stickout - 0.5*ap`
+                        // increases slightly as `ap` shrinks.
+                        for _ in 0..4 {
+                            if defl_um <= 22.0 || ap <= ap_min + 1e-6 {
+                                break;
+                            }
+                            let scale = (20.0 / defl_um).min(0.92);
+                            ap = (ap * scale).clamp(ap_min, ap_max);
+                            defl_um = estimate_endmill_deflection_um(
                                 &kind,
+                                is_hem_face_mill_ap,
                                 tool_map,
                                 tdia,
                                 is_hss,
                                 mech.specific_cutting_force_n_mm2,
                                 ap,
                                 ae_mm,
-                                chosen_vf_mm_min * phys_rct,
+                                eff_vf_for_phys,
                                 actual_vc,
                             );
-                            if defl_after > 22.0 {
-                                let fscale = 20.0 / defl_after;
-                                chosen_fz = (chosen_fz * fscale).clamp(fz_min, fz_max);
-                                chosen_vf_mm_min =
-                                    round_feed_min(chosen_fz * actual_rpm * flutes);
-                            }
+                        }
+                        if feed_auto && defl_um > 22.0 {
+                            let fscale = 20.0 / defl_um;
+                            chosen_fz = (chosen_fz * fscale).clamp(fz_min, fz_max);
+                            chosen_vf_mm_min =
+                                round_feed_min(chosen_fz * actual_rpm * flutes);
                         }
                     }
 
@@ -1259,6 +1271,24 @@ pub fn apply_milling_auto_params(
                                 eq_up = ceil2(span / n);
                             }
                             if eq_up >= ap_min && eq_up <= ap_max + 1e-9 {
+                                let eq_defl = estimate_endmill_deflection_um(
+                                    &kind,
+                                    is_hem_face_mill_ap,
+                                    tool_map,
+                                    tdia,
+                                    is_hss,
+                                    mech.specific_cutting_force_n_mm2,
+                                    eq_up,
+                                    ae_mm,
+                                    chosen_vf_mm_min * phys_rct,
+                                    actual_vc,
+                                );
+                                if eq_defl > 22.5 {
+                                    let next_eq = ceil2(span / (n + 1.0));
+                                    if next_eq >= ap_min && next_eq <= ap_max + 1e-9 {
+                                        eq_up = next_eq;
+                                    }
+                                }
                                 ap_out = eq_up.max(0.1);
                             }
                         } else if span <= ap_max + 1e-9 && span >= ap_min * 0.97 {
@@ -1280,6 +1310,14 @@ pub fn apply_milling_auto_params(
                     } else if is_hem_face_mill_ap {
                         format!(
                             "deep-flute HEM side-facing ap ({:.2}xD, {:.0}% of {}mm flute) in {}",
+                            ap_out / tdia,
+                            (ap_out / flute_len.max(1.0)) * 100.0,
+                            fmt_trim(flute_len),
+                            mech.name
+                        )
+                    } else if is_pocket_low_ae_hem && is_open_pocket {
+                        format!(
+                            "open-pocket deep-flute HEM ap ({:.2}xD, {:.0}% of {}mm flute) in {}",
                             ap_out / tdia,
                             (ap_out / flute_len.max(1.0)) * 100.0,
                             fmt_trim(flute_len),
@@ -1338,11 +1376,13 @@ pub fn apply_milling_auto_params(
                 }
 
                 // -----------------------------------------------------------------
-                // 7. Entry strategy on `pocket` / `rest_pocket`
+                // 7. Entry strategy on closed `pocket` / `rest_pocket`
+                //    (open pockets enter horizontally from open air outside stock!)
                 // -----------------------------------------------------------------
                 if wants_auto_secondary
                     && !op.fields.contains_key("entry")
                     && matches!(kind.as_str(), "pocket" | "rest_pocket")
+                    && !is_open_pocket
                 {
                     let leave_w =
                         q_val(op.fields.get("leave_wall"), &[Dimension::Length]).unwrap_or(0.0);
@@ -3180,6 +3220,7 @@ fn estimate_profile_outside_ae(
 #[allow(clippy::too_many_arguments)]
 fn estimate_endmill_deflection_um(
     kind: &str,
+    is_hem_face_mill: bool,
     tool: &HashMap<String, EvalVal>,
     tdia: f64,
     is_hss: bool,
@@ -3201,11 +3242,18 @@ fn estimate_endmill_deflection_um(
         })
         .unwrap_or_else(|| (tdia * 3.0).clamp(18.0, 55.0));
     let is_solid_em = crate::adaptive_mill::tool_is_solid_endmill(tool);
-    let is_hem_side_face = kind == "face_mill" && is_solid_em && ae_mm <= tdia * 0.25 + 1e-6;
+    let is_hem_distributed = process_health::is_solid_endmill_hem_distributed_load(
+        kind,
+        is_solid_em,
+        is_hem_face_mill,
+        tdia,
+        ae_mm,
+        ap_mm,
+    );
     let (d_eff, l_eff) = if kind == "face_mill" && !is_solid_em {
         ((tdia * 0.55).max(22.0), (stickout_mm * 0.65).min(35.0))
-    } else if is_hem_side_face {
-        // Distributed deep-flute side-peel load centroid sits ap/2 up from the tip.
+    } else if is_hem_distributed {
+        // Distributed deep-flute HEM side-peel load centroid sits ap/2 up from the tip.
         (tdia * 0.80, (stickout_mm - 0.5 * ap_mm).max(stickout_mm * 0.60))
     } else {
         (tdia * 0.80, stickout_mm)
@@ -3213,7 +3261,7 @@ fn estimate_endmill_deflection_um(
     let inertia_mm4 = (PI * d_eff.powi(4) / 64.0).max(1e-6);
     // Low-immersion climb HEM side-peeling exerts a lower radial/tangential force ratio (~0.45)
     // than wide-immersion conventional facing or full-width slotting (~0.65).
-    let radial_force_n = (if is_hem_side_face { 0.45 } else { 0.65 }) * cutting_force_n;
+    let radial_force_n = (if is_hem_distributed { 0.45 } else { 0.65 }) * cutting_force_n;
     ((radial_force_n * l_eff.powi(3)) / (3.0 * e_mpa * inertia_mm4)) * 1000.0
 }
 
@@ -4420,25 +4468,53 @@ pub fn audit_program_defaults_with_context(
                                         None
                                     }
                                 }
-                                "entry" => base_val.map(|bv| {
-                                    let is_same = compare_strategy_call(user_val, bv);
-                                    let is_strict_same =
-                                        is_same && compare_strategy_call_strict(user_val, bv);
-                                    ExplicitParamDiff {
-                                        key: key.into(),
-                                        user_value: format_eval_val(user_val),
-                                        auto_value: base_field
-                                            .map(|f| f.value.clone())
-                                            .unwrap_or_else(|| format_eval_val(bv)),
-                                        delta_pct: None,
-                                        verdict: if is_same { "same" } else { "custom" }.into(),
-                                        source_origin,
-                                        reason: format!(
-                                            "{mat_label} · {tool_tag} · clearance-sized entry ramp"
-                                        ),
-                                        cleanable: ast_cleanable_ok && is_strict_same,
+                                "entry" => {
+                                    if let Some(bv) = base_val {
+                                        let is_same = compare_strategy_call(user_val, bv);
+                                        let is_strict_same =
+                                            is_same && compare_strategy_call_strict(user_val, bv);
+                                        Some(ExplicitParamDiff {
+                                            key: key.into(),
+                                            user_value: format_eval_val(user_val),
+                                            auto_value: base_field
+                                                .map(|f| f.value.clone())
+                                                .unwrap_or_else(|| format_eval_val(bv)),
+                                            delta_pct: None,
+                                            verdict: if is_same { "same" } else { "custom" }.into(),
+                                            source_origin,
+                                            reason: format!(
+                                                "{mat_label} · {tool_tag} · clearance-sized entry ramp"
+                                            ),
+                                            cleanable: ast_cleanable_ok && is_strict_same,
+                                        })
+                                    } else if op.kind == "pocket"
+                                        && baseline_op.is_some_and(|bop| {
+                                            baseline_setup.is_some_and(|st| {
+                                                crate::adaptive_mill::is_geom_open_pocket(
+                                                    &baseline_prog,
+                                                    st,
+                                                    bop,
+                                                    tdia,
+                                                )
+                                            })
+                                        })
+                                    {
+                                        Some(ExplicitParamDiff {
+                                            key: key.into(),
+                                            user_value: format_eval_val(user_val),
+                                            auto_value: "open-air".into(),
+                                            delta_pct: None,
+                                            verdict: "custom".into(),
+                                            source_origin,
+                                            reason: format!(
+                                                "{mat_label} · {tool_tag} · open pocket enters from open air (no helical ramp needed)"
+                                            ),
+                                            cleanable: false,
+                                        })
+                                    } else {
+                                        None
                                     }
-                                }),
+                                }
                                 "lead_in" => base_val.map(|bv| {
                                     let is_same = compare_strategy_call(user_val, bv);
                                     let is_strict_same =
@@ -5160,20 +5236,21 @@ fn build_resolved_op_recipe(
         let kind = resolved_op.kind.as_str();
         let tdia = tool.map(|t| resolve_tool_dia(t, resolved_op)).unwrap_or(10.0);
 
-        let adaptive_cfg = if kind == "pocket" {
-            tool.and_then(|tool_map| {
-                resolve_pocket_adaptive_cfg(
+        let (adaptive_cfg, is_open_pocket_recipe) = if kind == "pocket" {
+            tool.map(|tool_map| {
+                let (cfg, is_open, _) = resolve_pocket_adaptive_cfg(
                     resolved_prog,
                     resolved_setup,
                     resolved_op,
                     tool_map,
                     work_hardening,
                     setup_max_rpm,
-                )
-                .0
+                );
+                (cfg, is_open)
             })
+            .unwrap_or((None, false))
         } else {
-            None
+            (None, false)
         };
 
         let hem_fm_cfg = if kind == "face_mill" {
@@ -5374,6 +5451,15 @@ fn build_resolved_op_recipe(
                 effective_value: None,
                 origin,
                 inline_removable,
+            });
+        } else if kind == "pocket" && is_open_pocket_recipe {
+            params.push(ResolvedRecipeParam {
+                key: "entry".into(),
+                label: "Entry".into(),
+                value: "open-air".into(),
+                effective_value: None,
+                origin: "auto".into(),
+                inline_removable: false,
             });
         }
         if let Some(v) = user_op.fields.get("strategy") {
@@ -5740,27 +5826,8 @@ fn resolve_pocket_adaptive_cfg(
             _ => q.value,
         })
         .unwrap_or(0.0);
-    let bname = op.fields.get("boundary").and_then(EvalVal::as_str);
     let is_open = setup.is_some_and(|st| {
-        bname
-            .and_then(|bn| prog.contours.get(bn))
-            .is_some_and(|cont| {
-                let leave_w =
-                    q_val(op.fields.get("leave_wall"), &[Dimension::Length]).unwrap_or(0.0);
-                crate::adaptive_mill::resolve_setup_stock_box_2d(prog, st, None).is_some_and(
-                    |stock_box| {
-                        crate::adaptive_mill::resolve_open_pocket_edges(
-                            op,
-                            cont,
-                            &op.transform,
-                            stock_box,
-                            tdia,
-                            leave_w,
-                        )
-                        .any()
-                    },
-                )
-            })
+        crate::adaptive_mill::is_geom_open_pocket(prog, st, op, tdia)
     });
     let is_narrow_slot =
         work_hardening && is_narrow_trochoidal_slot_eligible(op, &prog.contours, tdia);
