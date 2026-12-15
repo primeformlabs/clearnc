@@ -618,6 +618,46 @@ async function runTests() {
   assert.equal(op2Dev.matchPct, 100, `Op 2 matched face should score 100%, got ${op2Dev.matchPct}%`);
   assert.equal(op2Dev.overcutPct, 0);
 
+  // Op 2 underside pocket wall matching via `bottom_z`: vertical wall at x=0 (inward x<0 solid,
+  // outward x>0 cut from underside in Op 1 so bottom_z = -6 while final_z = -2).
+  const op2BottomGrid = new Float32Array(nxM * nyM);
+  for (let iy = 0; iy < nyM; iy++) {
+    for (let ix = 0; ix < nxM; ix++) {
+      const px = -12 + (ix + 0.5) * (24 / nxM);
+      op2BottomGrid[iy * nxM + ix] = px > 0 ? -6 : -14;
+    }
+  }
+  // Vertical wall triangle at x = 0, y in [-4, 4], z in [-13, -7], outward normal (+1, 0, 0)
+  const wallPos = new Float32Array([
+    0, -4, -13,  0, 4, -13,  0, 4, -7,
+    0, -4, -13,  0, 4, -7,   0, -4, -7,
+  ]);
+  const wallNorm = new Float32Array([
+    1, 0, 0,  1, 0, 0,  1, 0, 0,
+    1, 0, 0,  1, 0, 0,  1, 0, 0,
+  ]);
+  const wallCadMesh = {
+    frame: 'setup_datum',
+    setup_idx: 1,
+    bbox_mm: { min: [-10, -10, -14], max: [10, 10, -2] },
+    pos_f32_b64: Buffer.from(wallPos.buffer).toString('base64'),
+    norm_f32_b64: Buffer.from(wallNorm.buffer).toString('base64'),
+  };
+  const op2WithBottomSim = {
+    ...multiSetupSim,
+    setups: [
+      multiSetupSim.setups[0],
+      {
+        ...multiSetupSim.setups[1],
+        mill: { ...multiSetupSim.setups[1].mill, bottom_z: op2BottomGrid },
+      },
+    ],
+  };
+  const op2BottomWallDev = computeStepDeviationAnalysis(wallCadMesh, op2WithBottomSim, { setupIdx: 1 });
+  assert.equal(op2BottomWallDev.matchPct, 100, `Op 2 underside pocket wall cut in Op 1 should match 100%, got ${op2BottomWallDev.matchPct}%`);
+  assert.equal(op2BottomWallDev.uncutPct, 0);
+  assert.equal(op2BottomWallDev.overcutPct, 0);
+
   // 8. Tool substrate separation (Plain M2 HSS vs Cobalt HSS vs Coated Carbide vs Indexable) & M80 Shop Crib
   const matIds = TOOL_MATERIALS.map((m) => m.id);
   assert.ok(matIds.includes('hss') && matIds.includes('hss_co') && matIds.includes('coated_carbide') && matIds.includes('indexable'));
