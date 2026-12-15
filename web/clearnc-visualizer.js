@@ -22,7 +22,7 @@ import {
   buildUnderSupportsCacheKey,
   inferActiveStageName,
   underSupportStageMatches,
-} from './clearnc-cad.js?v=0.26.1';
+} from './clearnc-cad.js?v=0.26.2';
 
 export {
   buildFixtureSolidAndEdgeMesh,
@@ -39,7 +39,7 @@ import {
   parseExactStepDeviationSummary,
   computeStepDeviationAnalysis,
   transformCadMeshForSetup,
-} from './clearnc-step-preview.js?v=0.26.1';
+} from './clearnc-step-preview.js?v=0.26.2';
 import {
   drawMillingTool3D,
   drawLatheTool2D,
@@ -47,8 +47,8 @@ import {
   buildMillingToolWebGLMesh,
   buildLatheToolWebGLMesh,
   isCenterlineLatheTool,
-} from './clearnc-tools-viz.js?v=0.26.1';
-import { MeasureController } from './clearnc-measure.js?v=0.26.1';
+} from './clearnc-tools-viz.js?v=0.26.2';
+import { MeasureController } from './clearnc-measure.js?v=0.26.2';
 
 /* ===== FROZEN EXACT FRAME BINARY PROTOCOL (v0.26.1 — MAGIC "CNCE") ===== */
 

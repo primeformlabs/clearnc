@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.26.1" />
+  <link rel="stylesheet" href="./landing.css?v=0.26.2" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.26.1</span>
+        <span class="brand-tag">v0.26.2</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.26.1
+            Release Notes &middot; ClearNC v0.26.2
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -125,8 +125,36 @@
           </article>
           -->
 
-          <!-- ===== v0.26.1 (LATEST): Single-Row Studio Top Bar, Help (?) Icon, Unified Status Pill & RA Studio Settings ===== -->
-          <article id="v0.26.1" class="release-entry latest" data-categories="sim language">
+          <!-- ===== v0.26.2 (LATEST): 3D Volumetric Multi-Setup STEP Match, Op 2 Underside bottom_z Analysis, Relieved-Neck CNC-SIM03 & M80 Shop Crib ===== -->
+          <article id="v0.26.2" class="release-entry latest" data-categories="sim language">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.26.2" target="_blank" rel="noopener noreferrer">v0.26.2</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 15, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-sim">3D STEP Match</span>
+                <span class="release-tag tag-language">Shop Tooling</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Universal STEP-to-CNC Accuracy</span>
+                  <h2>3D Volumetric Multi-Setup STEP Match, Op 2 Underside Analysis &amp; Relieved-Neck Clearance</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge added">Added</span><span><strong>True 3D Volumetric Multi-Setup STEP Match:</strong> Evaluates multi-setup 3-axis and indexed milling programs directly against ClearNC&apos;s cumulative 3D voxel solid (<code>volumetric_mesh.final_mesh</code>) with exact +Z ray parity and vise-jaw/overhang awareness, plus Op 2+ <code>bottom_z</code> underside wall evaluation in 2.5D mode.</span></li>
+                <li><span class="change-badge improved">Improved</span><span><strong>Relieved-Neck Clearance in <code>CNC-SIM03</code>:</strong> Long-reach end mills with reduced neck diameters (<code>neck_dia &lt; dia</code>) now honor physical relieved-neck wall clearance during deep-pocket and tall-wall verification instead of raising false shank collisions.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Internal Shop M80 VMC Crib &amp; Design2CNC <code>v0.2.4</code> Support:</strong> Ships the 11-tool Mitsubishi M80 shop crib preset in local and Company Tools &amp; Setup, paired with Design2CNC <code>v0.2.4</code> native <code>face_mill</code>, <code>pocket</code>, <code>drill</code>, <code>profile_outside</code>, two-sided through-hole splits, and monotonic lathe ID boring.</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html">Open ClearNC Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.26.1: Single-Row Studio Top Bar, Help (?) Icon, Unified Status Pill & RA Studio Settings ===== -->
+          <article id="v0.26.1" class="release-entry" data-categories="sim language">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.26.1" target="_blank" rel="noopener noreferrer">v0.26.1</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 15, 2026</span>

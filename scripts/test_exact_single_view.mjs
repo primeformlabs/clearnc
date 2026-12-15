@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * ClearNC v0.26.1 — Unified Physically Exact Single-View UI, Binary Frame Streaming,
+ * ClearNC v0.26.2 — Unified Physically Exact Single-View UI, Binary Frame Streaming,
  * Exact Measure Tool (Triangle-BVH + ExactFeatureIndex), and 3D STEP Deviation Tests.
  *
  * Zero external dependencies — runnable via `node scripts/test_exact_single_view.mjs`.
@@ -263,7 +263,7 @@ function createHarnessVisualizer() {
   };
 }
 
-console.log('Running ClearNC v0.26.1 Single Exact Physical View tests...');
+console.log('Running ClearNC v0.26.2 Single Exact Physical View tests...');
 
 // 1. UI Cleanup Contract: CAD Solid / Voxel Standard / High / Ultra completely removed
 await runTest('CAD Solid / Voxel Standard / High / Ultra dropdowns & mobile quality pills are completely removed', () => {
@@ -823,7 +823,7 @@ await runTest('Dedicated exactWorker isolates exact session/frame/deviation/free
   }
 
   globalThis.Worker = MockWorker;
-  const wasmMod = await import('../web/clearnc-wasm.js?v=0.26.1');
+  const wasmMod = await import('../web/clearnc-wasm.js?v=0.26.2');
   try {
     wasmMod.terminateWorker();
     await wasmMod.initWasm();
@@ -1047,7 +1047,7 @@ await runTest('Studio starts exact session on Tier-1 interactive compile, forwar
   }
 
   globalThis.Worker = StudioMockWorker;
-  const wasmMod = await import('../web/clearnc-wasm.js?v=0.26.1');
+  const wasmMod = await import('../web/clearnc-wasm.js?v=0.26.2');
   const { ClearNCStudioElement } = await import('../web/clearnc-studio.js');
   try {
     wasmMod.terminateWorker();
@@ -1272,7 +1272,7 @@ await runTest('exactWorker watchdog timeout rejects cleanly, terminates/respawns
   }
 
   globalThis.Worker = WatchdogMockWorker;
-  const wasmMod = await import('../web/clearnc-wasm.js?v=0.26.1');
+  const wasmMod = await import('../web/clearnc-wasm.js?v=0.26.2');
   try {
     wasmMod.terminateWorker();
     wasmMod.setExactWorkerTimeouts(null);
@@ -1445,7 +1445,7 @@ await runTest('Visualizer clears _exactInflight and loading HUD on watchdog time
   }
 
   globalThis.Worker = VizRecoveryMockWorker;
-  const wasmMod = await import('../web/clearnc-wasm.js?v=0.26.1');
+  const wasmMod = await import('../web/clearnc-wasm.js?v=0.26.2');
   try {
     wasmMod.terminateWorker();
     wasmMod.setExactWorkerTimeouts({ evalExactFrame: 35, createExactSession: 100 });

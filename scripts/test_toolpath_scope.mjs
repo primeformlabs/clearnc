@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * ClearNC v0.26.1 — Hide Toolpaths by Default & Operation-Scoped Toolpaths/Rapids (`Op | Step | Setup`) Tests
+ * ClearNC v0.26.2 — Hide Toolpaths by Default & Operation-Scoped Toolpaths/Rapids (`Op | Step | Setup`) Tests
  *
  * Verifies:
  *  1. Default state: showToolpaths === false, showRapids === false, toolpathScope === 'op',
@@ -371,7 +371,7 @@ function createRecordingCtx() {
   return { ctx, strokes };
 }
 
-console.log('Running ClearNC v0.26.1 Toolpath Default-OFF & Operation Scope Tests...');
+console.log('Running ClearNC v0.26.2 Toolpath Default-OFF & Operation Scope Tests...');
 
 // 1. Default State & UI Visibility Contract
 await runTest('Default state: showToolpaths=false, showRapids=false, toolpathScope="op", scope control hidden when both OFF', () => {
