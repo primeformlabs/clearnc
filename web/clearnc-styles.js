@@ -5893,11 +5893,11 @@ select.btn-ide option {
 /* ===== STEP MATCH % PILL & DEVIATION BREAKDOWN CARD IN VISUALIZER HUD ===== */
 .viz-step-match-wrap {
   position: absolute;
-  top: 10px;
+  bottom: 36px;
   right: 10px;
   z-index: 22;
   display: flex;
-  flex-direction: column;
+  flex-direction: column-reverse;
   align-items: flex-end;
   gap: 6px;
 }

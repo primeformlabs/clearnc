@@ -7074,10 +7074,12 @@ export class ClearNCVisualizer {
     if (isExact3D) {
       const gougeStr = (d.maxGougeMm || 0).toFixed(2);
       const excessStr = (d.maxExcessMm || 0).toFixed(2);
-      pill.textContent = `3D STEP (Op ${setupNum}): ${d.matchPct.toFixed(1)}% in tol · Gouge ${gougeStr}mm · Excess ${excessStr}mm ${this._stepDiffCardOpen ? '▴' : '▾'}`;
+      pill.textContent = `3D STEP (Op ${setupNum}): ${d.matchPct.toFixed(1)}% in tol · Gouge ${gougeStr}mm · Excess ${excessStr}mm ${this._stepDiffCardOpen ? '▾' : '▴'}`;
     } else {
+      const multiSetup = (this.simulation?.setups?.length || 1) > 1;
+      const scopeTag = multiSetup ? ' (Op 1)' : '';
       const overTag = d.overcutPct > 0 ? ` · ${d.maxOvercutMm.toFixed(2)}mm overcut` : '';
-      pill.textContent = `STEP Match: ${d.matchPct.toFixed(1)}%${overTag} ${this._stepDiffCardOpen ? '▴' : '▾'}`;
+      pill.textContent = `STEP Match${scopeTag}: ${d.matchPct.toFixed(1)}%${overTag} ${this._stepDiffCardOpen ? '▾' : '▴'}`;
     }
 
     if (!this._stepDiffCardOpen) {
