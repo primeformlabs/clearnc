@@ -33,7 +33,20 @@ export const LATHE_TOOL_TYPES = [
   { id: 'twist_drill', label: 'Twist Drill' },
   { id: 'u_drill', label: 'Indexable U-Drill' },
   { id: 'tap', label: 'Tap' },
+  { id: 'touch_probe', label: 'Touch Probe' },
 ];
+
+export const PROBE_PROTOCOLS = [
+  { id: 'auto', label: 'Auto (Match Controller)' },
+  { id: 'renishaw', label: 'Renishaw Inspection Plus' },
+  { id: 'mitsubishi', label: 'Mitsubishi M80 / M700' },
+  { id: 'fanuc', label: 'Fanuc Macro B' },
+  { id: 'haas', label: 'Haas WIPS' },
+  { id: 'heidenhain', label: 'Heidenhain TCH PROBE' },
+  { id: 'siemens', label: 'Siemens CYCLE977/978' },
+];
+
+const PROBE_PROTOCOL_SET = new Set(PROBE_PROTOCOLS.map((p) => p.id));
 
 export const TOOL_MATERIALS = [
   { id: 'carbide', label: 'Solid Carbide' },
@@ -246,17 +259,27 @@ export function sanitizeMillTool(raw = {}, fallbackIndex = 1) {
   const rawCat = raw.category === 'indexable_drill' ? 'u_drill' : raw.category;
   const category = MILL_CATEGORY_SET.has(rawCat) ? rawCat : 'end_mill';
   const isUDrill = category === 'u_drill';
+  const isTouchProbe = category === 'touch_probe';
   const toolNum = toIntInRange(raw.tool_number ?? raw.pocket, 1, 999, fallbackIndex);
   const pocket = toIntInRange(raw.pocket ?? toolNum, 1, 999, toolNum);
   const lengthOffset = toIntInRange(raw.length_offset_number, 1, 999, toolNum);
   const diaOffset = toIntInRange(raw.diameter_offset_number, 1, 999, toolNum);
-  const diameter = toPosNum(raw.diameter_mm, category === 'face_mill' ? 50 : isUDrill ? 20 : 10);
-  const flutes = toIntInRange(raw.flutes, 1, 24, category === 'drill_bit' || category === 'spot_drill' || isUDrill ? 2 : 3);
-  const fluteLen = toPosNum(raw.flute_length_mm, isUDrill ? Math.round(diameter * 3) : Math.max(diameter * 2.5, 16));
-  const reach = toPosNum(raw.reach_mm, isUDrill ? Math.max(fluteLen + 12, Math.round(diameter * 3.6)) : Math.max(fluteLen + 12, 40));
-  const defaultShank = isUDrill ? (diameter <= 16 ? 20 : diameter <= 25 ? 25 : Math.max(32, diameter)) : diameter;
+  const diameter = isTouchProbe
+    ? toPosNum(raw.stylus_dia ?? raw.stylus_dia_mm ?? raw.dia ?? raw.diameter_mm, 6)
+    : toPosNum(raw.diameter_mm, category === 'face_mill' ? 50 : isUDrill ? 20 : 10);
+  const flutes = toIntInRange(raw.flutes, 1, 24, isTouchProbe ? 1 : category === 'drill_bit' || category === 'spot_drill' || isUDrill ? 2 : 3);
+  const stylusLen = isTouchProbe
+    ? toPosNum(raw.stylus_len ?? raw.stylus_len_mm ?? raw.reach ?? raw.reach_mm, 50)
+    : null;
+  const fluteLen = isTouchProbe
+    ? Math.min(stylusLen, toPosNum(raw.flute_length_mm, stylusLen))
+    : toPosNum(raw.flute_length_mm, isUDrill ? Math.round(diameter * 3) : Math.max(diameter * 2.5, 16));
+  const reach = isTouchProbe
+    ? stylusLen
+    : toPosNum(raw.reach_mm, isUDrill ? Math.max(fluteLen + 12, Math.round(diameter * 3.6)) : Math.max(fluteLen + 12, 40));
+  const defaultShank = isTouchProbe ? 16 : isUDrill ? (diameter <= 16 ? 20 : diameter <= 25 ? 25 : Math.max(32, diameter)) : diameter;
   const shank = toPosNum(raw.shank_diameter_mm, defaultShank);
-  const holder = toPosNum(raw.holder_diameter_mm, Math.max(shank + 22, 32));
+  const holder = toPosNum(raw.holder_diameter_mm, isTouchProbe ? 52 : Math.max(shank + 22, 32));
   const toolMaterial = raw.tool_material === 'hss'
     ? 'hss'
     : raw.tool_material === 'indexable'
@@ -275,8 +298,15 @@ export function sanitizeMillTool(raw = {}, fallbackIndex = 1) {
           : null;
   const angleDeg =
     toOptPosNum(raw.angle_deg) !== null ? toOptPosNum(raw.angle_deg) : defaultMillAngle;
-  const assemblyId = sanitizeAssemblyId(raw.assembly_id || raw.id, `T${toolNum}`);
-  const name = String(raw.name || (isUDrill ? `Ø${diameter}mm Indexable U-Drill` : `${diameter}mm ${category.replace(/_/g, ' ')}`)).trim() || assemblyId;
+  const assemblyId = sanitizeAssemblyId(raw.assembly_id || raw.id, isTouchProbe ? `PROBE-${toolNum}` : `T${toolNum}`);
+  const name = String(
+    raw.name ||
+      (isTouchProbe
+        ? `3D Touch Probe (Ø${diameter} Ruby)`
+        : isUDrill
+          ? `Ø${diameter}mm Indexable U-Drill`
+          : `${diameter}mm ${category.replace(/_/g, ' ')}`)
+  ).trim() || assemblyId;
 
   const out = {
     assembly_id: assemblyId,
@@ -304,6 +334,15 @@ export function sanitizeMillTool(raw = {}, fallbackIndex = 1) {
     out.coolant_type = raw.coolant_type || 'through_spindle';
     out.ld_ratio = toPosNum(raw.ld_ratio, Math.round((fluteLen / diameter) * 10) / 10);
   }
+  if (isTouchProbe) {
+    const rawProto = String(raw.probe_protocol || 'auto').trim().toLowerCase();
+    out.stylus_dia = diameter;
+    out.stylus_len = stylusLen;
+    out.probe_protocol = PROBE_PROTOCOL_SET.has(rawProto) ? rawProto : 'auto';
+    out.approach_feed = toPosNum(raw.approach_feed ?? raw.approach_feed_mm_min, 1500);
+    out.measure_feed = toPosNum(raw.measure_feed ?? raw.measure_feed_mm_min, 150);
+    out.overtravel = toPosNum(raw.overtravel ?? raw.overtravel_mm, 3);
+  }
   return out;
 }
 
@@ -314,19 +353,27 @@ export function sanitizeLatheTool(raw = {}, fallbackIndex = 1) {
   const rawType = (raw.type || raw.category) === 'indexable_drill' ? 'u_drill' : (raw.type || raw.category);
   const type = LATHE_TYPE_SET.has(rawType) ? rawType : 'od_turn';
   const isUDrill = type === 'u_drill';
-  const toolNum = toIntInRange(raw.tool_number ?? raw.station, 1, 99, fallbackIndex);
+  const isTouchProbe = type === 'touch_probe';
+  const toolNum = toIntInRange(raw.tool_number ?? raw.station ?? raw.pocket, 1, 99, fallbackIndex);
   const lengthOffset = toIntInRange(raw.length_offset_number, 1, 99, toolNum);
-  const hand = raw.hand === 'right' ? 'right' : raw.hand === 'neutral' ? 'neutral' : isUDrill ? 'neutral' : 'left';
+  const hand = raw.hand === 'right' ? 'right' : raw.hand === 'neutral' ? 'neutral' : isUDrill || isTouchProbe ? 'neutral' : 'left';
   const mounting = raw.mounting === 'inverted' ? 'inverted' : 'upright';
   const isCenterline = type === 'center_drill' || type === 'twist_drill' || isUDrill || type === 'tap';
   const isInternal = type === 'id_bore' || type === 'id_groove' || type === 'id_thread';
   const isGrooveOrPart = type === 'od_groove' || type === 'id_groove' || type === 'part_off';
 
-  const defaultTip = isCenterline ? 7 : isInternal ? 2 : 3;
+  const defaultTip = isCenterline || isTouchProbe ? 7 : isInternal ? 2 : 3;
   const tipDirection = toIntInRange(raw.tip_direction, 1, 8, defaultTip);
-  const noseComp = raw.nose_comp === undefined ? !isCenterline : Boolean(raw.nose_comp);
-  const assemblyId = sanitizeAssemblyId(raw.assembly_id || raw.id, `L${toolNum}`);
-  const name = String(raw.name || (isUDrill ? `T${String(toolNum).padStart(2, '0')} Indexable U-Drill` : `T${String(toolNum).padStart(2, '0')} ${type.replace(/_/g, ' ')}`)).trim() || assemblyId;
+  const noseComp = raw.nose_comp === undefined ? !(isCenterline || isTouchProbe) : Boolean(raw.nose_comp);
+  const assemblyId = sanitizeAssemblyId(raw.assembly_id || raw.id, isTouchProbe ? `PROBE-${toolNum}` : `L${toolNum}`);
+  const name = String(
+    raw.name ||
+      (isTouchProbe
+        ? `T${String(toolNum).padStart(2, '0')} Turret Touch Probe`
+        : isUDrill
+          ? `T${String(toolNum).padStart(2, '0')} Indexable U-Drill`
+          : `T${String(toolNum).padStart(2, '0')} ${type.replace(/_/g, ' ')}`)
+  ).trim() || assemblyId;
 
   const out = {
     assembly_id: assemblyId,
@@ -334,13 +381,28 @@ export function sanitizeLatheTool(raw = {}, fallbackIndex = 1) {
     type,
     tool_number: toolNum,
     length_offset_number: lengthOffset,
-    nose_rad_mm: isUDrill ? toNonNegNum(raw.nose_rad_mm, 0.4) : isCenterline ? toNonNegNum(raw.nose_rad_mm, 0) : toPosNum(raw.nose_rad_mm, 0.4),
+    nose_rad_mm: isUDrill ? toNonNegNum(raw.nose_rad_mm, 0.4) : isCenterline || isTouchProbe ? toNonNegNum(raw.nose_rad_mm, 0) : toPosNum(raw.nose_rad_mm, 0.4),
     hand,
     mounting,
     tip_direction: tipDirection,
     nose_comp: noseComp,
     referenced: Boolean(raw.referenced),
   };
+
+  if (isTouchProbe) {
+    const stylusDia = toPosNum(raw.stylus_dia ?? raw.stylus_dia_mm ?? raw.dia ?? raw.diameter_mm, 6);
+    const stylusLen = toPosNum(raw.stylus_len ?? raw.stylus_len_mm ?? raw.reach ?? raw.reach_mm ?? raw.max_reach_mm, 50);
+    const rawProto = String(raw.probe_protocol || 'auto').trim().toLowerCase();
+    out.diameter_mm = stylusDia;
+    out.stylus_dia = stylusDia;
+    out.stylus_len = stylusLen;
+    out.max_reach_mm = stylusLen;
+    out.probe_protocol = PROBE_PROTOCOL_SET.has(rawProto) ? rawProto : 'auto';
+    out.approach_feed = toPosNum(raw.approach_feed ?? raw.approach_feed_mm_min, 1500);
+    out.measure_feed = toPosNum(raw.measure_feed ?? raw.measure_feed_mm_min, 150);
+    out.overtravel = toPosNum(raw.overtravel ?? raw.overtravel_mm, 3);
+    return out;
+  }
 
   if (isInternal) {
     out.min_bore_mm = toPosNum(raw.min_bore_mm, 16);
@@ -463,6 +525,25 @@ export function validateTool(tool, flavor = 'mill_3axis') {
     if (!LATHE_TYPE_SET.has(tool.type)) {
       errors.push(`Unsupported lathe tool type "${tool.type}".`);
     }
+    if (tool.type === 'touch_probe') {
+      const sDia = Number(tool.stylus_dia ?? tool.dia ?? tool.diameter_mm);
+      if (!(sDia > 0)) errors.push('Ruby stylus diameter (mm) must be > 0.');
+      const sLen = Number(tool.stylus_len ?? tool.reach ?? tool.reach_mm ?? tool.max_reach_mm);
+      if (!(sLen > 0)) errors.push('Stylus length / reach (mm) must be > 0.');
+      if (tool.probe_protocol !== undefined && tool.probe_protocol !== '' && !PROBE_PROTOCOL_SET.has(String(tool.probe_protocol).toLowerCase())) {
+        errors.push(`Unsupported probe protocol "${tool.probe_protocol}".`);
+      }
+      if (tool.approach_feed !== undefined && tool.approach_feed !== '' && !(Number(tool.approach_feed) > 0)) {
+        errors.push('Approach feed (mm/min) must be > 0.');
+      }
+      if (tool.measure_feed !== undefined && tool.measure_feed !== '' && !(Number(tool.measure_feed) > 0)) {
+        errors.push('Measure feed (mm/min) must be > 0.');
+      }
+      if (tool.overtravel !== undefined && tool.overtravel !== '' && !(Number(tool.overtravel) > 0)) {
+        errors.push('Overtravel (mm) must be > 0.');
+      }
+      return { valid: errors.length === 0, errors };
+    }
     const tip = Number(tool.tip_direction);
     if (!Number.isInteger(tip) || tip < 1 || tip > 8) {
       errors.push('ISO tip direction must be an integer from 1 to 8.');
@@ -501,6 +582,29 @@ export function validateTool(tool, flavor = 'mill_3axis') {
     if (!MILL_CATEGORY_SET.has(tool.category)) {
       errors.push(`Unsupported milling tool category "${tool.category}".`);
     }
+    const dNum = Number(tool.diameter_offset_number);
+    if (!Number.isInteger(dNum) || dNum < 1 || dNum > 999) {
+      errors.push('Diameter offset (D) must be an integer between 1 and 999.');
+    }
+    if (tool.category === 'touch_probe') {
+      const sDia = Number(tool.stylus_dia ?? tool.dia ?? tool.diameter_mm);
+      if (!(sDia > 0)) errors.push('Ruby stylus diameter (mm) must be > 0.');
+      const sLen = Number(tool.stylus_len ?? tool.reach ?? tool.reach_mm);
+      if (!(sLen > 0)) errors.push('Stylus length / reach (mm) must be > 0.');
+      if (tool.probe_protocol !== undefined && tool.probe_protocol !== '' && !PROBE_PROTOCOL_SET.has(String(tool.probe_protocol).toLowerCase())) {
+        errors.push(`Unsupported probe protocol "${tool.probe_protocol}".`);
+      }
+      if (tool.approach_feed !== undefined && tool.approach_feed !== '' && !(Number(tool.approach_feed) > 0)) {
+        errors.push('Approach feed (mm/min) must be > 0.');
+      }
+      if (tool.measure_feed !== undefined && tool.measure_feed !== '' && !(Number(tool.measure_feed) > 0)) {
+        errors.push('Measure feed (mm/min) must be > 0.');
+      }
+      if (tool.overtravel !== undefined && tool.overtravel !== '' && !(Number(tool.overtravel) > 0)) {
+        errors.push('Overtravel (mm) must be > 0.');
+      }
+      return { valid: errors.length === 0, errors };
+    }
     if (!(Number(tool.diameter_mm) > 0)) {
       errors.push('Cutter diameter (mm) must be > 0.');
     }
@@ -511,10 +615,6 @@ export function validateTool(tool, flavor = 'mill_3axis') {
       errors.push('Usable reach (mm) must be > 0.');
     } else if (Number(tool.reach_mm) < Number(tool.flute_length_mm)) {
       errors.push('Usable reach (mm) must be >= flute length (mm).');
-    }
-    const dNum = Number(tool.diameter_offset_number);
-    if (!Number.isInteger(dNum) || dNum < 1 || dNum > 999) {
-      errors.push('Diameter offset (D) must be an integer between 1 and 999.');
     }
     if (tool.category === 'tap' && !(Number(tool.pitch_mm) > 0)) {
       errors.push('Tap pitch (mm) must be > 0.');
@@ -546,7 +646,7 @@ export function createDefaultToolCribs(now = Date.now()) {
     { assembly_id: 'DR-5.0', name: '5.0mm Carbide Twist Drill', category: 'drill_bit', diameter_mm: 5.0, flutes: 2, flute_length_mm: 34, reach_mm: 52, shank_diameter_mm: 6, holder_diameter_mm: 32, tool_material: 'carbide', pocket: 9, tool_number: 9, length_offset_number: 9, diameter_offset_number: 9 },
     { assembly_id: 'DR-6.8', name: '6.8mm Carbide Drill (M8 Tap)', category: 'drill_bit', diameter_mm: 6.8, flutes: 2, flute_length_mm: 42, reach_mm: 60, shank_diameter_mm: 8, holder_diameter_mm: 34, tool_material: 'carbide', pocket: 10, tool_number: 10, length_offset_number: 10, diameter_offset_number: 10 },
     { assembly_id: 'TAP-M8', name: 'M8x1.25 Spiral-Flute Rigid Tap', category: 'tap', diameter_mm: 8.0, flutes: 3, flute_length_mm: 24, reach_mm: 55, pitch_mm: 1.25, shank_diameter_mm: 8, holder_diameter_mm: 36, tool_material: 'hss', pocket: 11, tool_number: 11, length_offset_number: 11, diameter_offset_number: 11 },
-    { assembly_id: 'PROBE-1', name: '3D Spindle Touch Probe (Ø6 Ruby)', category: 'touch_probe', diameter_mm: 6.0, flutes: 1, flute_length_mm: 40, reach_mm: 85, shank_diameter_mm: 16, holder_diameter_mm: 52, tool_material: 'carbide', pocket: 12, tool_number: 12, length_offset_number: 12, diameter_offset_number: 12 },
+    { assembly_id: 'PROBE-1', name: '3D Spindle Touch Probe (Ø6 Ruby)', category: 'touch_probe', diameter_mm: 6.0, stylus_dia: 6.0, stylus_len: 50.0, flutes: 1, flute_length_mm: 40, reach_mm: 50, shank_diameter_mm: 16, holder_diameter_mm: 52, probe_protocol: 'auto', approach_feed: 1500, measure_feed: 150, overtravel: 3, tool_material: 'carbide', pocket: 12, tool_number: 12, length_offset_number: 12, diameter_offset_number: 12 },
     { ...UDRILL_METRIC_PRESETS[1], category: 'u_drill', pocket: 13, tool_number: 13, length_offset_number: 13, diameter_offset_number: 13 },
   ].map((t, i) => sanitizeMillTool(t, i + 1));
 
@@ -675,6 +775,7 @@ export function createDefaultSetupPresets() {
       splitLatheSetups: false,
       evaluationDepth: 'fast', // 'fast' | 'full'
     },
+    datumPickupFallback: 'auto', // 'auto' (Guided Macro when no probe declared) | 'manual' (M00 checklist)
   };
 }
 
@@ -743,6 +844,7 @@ export function sanitizeSetupPresets(raw = {}) {
       splitLatheSetups: Boolean(gen.splitLatheSetups),
       evaluationDepth: gen.evaluationDepth === 'full' ? 'full' : 'fast',
     },
+    datumPickupFallback: raw.datumPickupFallback === 'manual' ? 'manual' : 'auto',
   };
 }
 

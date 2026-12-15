@@ -3728,6 +3728,29 @@ export const STUDIO_CSS = /* css */ `
   color: var(--text-muted);
   flex-shrink: 0;
 }
+.machine-cert-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  color: var(--green);
+  background: color-mix(in srgb, var(--green) 14%, transparent);
+}
+.machine-cert-icon[data-tier="controller_verified"] {
+  color: var(--green);
+  background: color-mix(in srgb, var(--green) 14%, transparent);
+}
+.machine-cert-icon[data-tier="shop_floor_proven"] {
+  color: var(--green);
+  background: color-mix(in srgb, var(--green) 16%, transparent);
+}
+.machine-cert-icon[data-tier="spec_verified"] {
+  color: var(--amber);
+  background: color-mix(in srgb, var(--amber) 13%, transparent);
+}
 .cert-pill {
   display: inline-flex;
   align-items: center;
@@ -4783,6 +4806,49 @@ select.btn-ide option {
   color: var(--text-muted);
   border: 1px solid var(--border);
 }
+.editor-tab-lock {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 3px;
+  font-size: 11px;
+  line-height: 1;
+  color: var(--text-muted);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: opacity 0.12s, background 0.12s, color 0.12s;
+}
+.editor-tab-lock.is-unlocked {
+  opacity: 0;
+}
+.editor-tab:hover .editor-tab-lock.is-unlocked,
+.editor-tab.active .editor-tab-lock.is-unlocked,
+.editor-tab-lock.is-unlocked:focus-visible {
+  opacity: 0.65;
+}
+.editor-tab-lock.is-unlocked:hover {
+  opacity: 1;
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+.editor-tab-lock.is-locked-mine {
+  opacity: 1;
+  color: var(--accent-strong);
+  background: color-mix(in srgb, var(--accent-strong) 14%, transparent);
+}
+.editor-tab-lock.is-locked-mine:hover {
+  background: color-mix(in srgb, var(--accent-strong) 22%, transparent);
+}
+.editor-tab-lock.is-locked-other {
+  opacity: 1;
+  color: var(--amber);
+  background: color-mix(in srgb, var(--amber) 14%, transparent);
+}
+.editor-tab-lock.is-locked-other:hover {
+  background: color-mix(in srgb, var(--amber) 22%, transparent);
+}
 .editor-tab-close {
   display: inline-flex;
   align-items: center;
@@ -4836,6 +4902,10 @@ select.btn-ide option {
   font-size: 10.5px;
   color: var(--text-muted);
   white-space: nowrap;
+}
+.editor-save-pill[hidden],
+.editor-save-pill:empty {
+  display: none;
 }
 .editor-save-pill.is-saved {
   color: var(--green);
@@ -8380,19 +8450,43 @@ select.btn-ide option {
   transform: rotate(-90deg);
 }
 
-/* Top-bar User & Live Sync Status Chip */
-.team-user-chip {
+/* Top-right Compact Account Avatar Button & Floating Account/Company Menu */
+.team-account-btn {
+  position: relative;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  justify-content: center;
+  width: 30px;
   height: 30px;
-  padding: 0 4px 0 8px;
-  border-radius: 999px;
+  padding: 0;
+  border-radius: 50%;
   border: 1px solid var(--border-strong);
   background: var(--bg-elevated);
   color: var(--text-primary);
-  font-size: 12px;
-  white-space: nowrap;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: border-color 0.14s ease, box-shadow 0.14s ease, transform 0.1s ease;
+}
+.team-account-btn:hover,
+.team-account-btn.is-open,
+.team-account-btn:focus-visible {
+  border-color: var(--accent-strong);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent-strong) 24%, transparent);
+  outline: none;
+}
+.team-account-btn .team-avatar {
+  width: 26px;
+  height: 26px;
+  font-size: 10.5px;
+}
+.team-account-btn .team-sync-dot {
+  position: absolute;
+  right: -1px;
+  bottom: -1px;
+  width: 8px;
+  height: 8px;
+  border: 1.5px solid var(--bg-app);
+  box-shadow: none;
 }
 .team-sync-dot {
   width: 7px;
@@ -8403,12 +8497,10 @@ select.btn-ide option {
 }
 .team-sync-dot[data-state="connected"] {
   background: var(--green);
-  box-shadow: 0 0 0 2px var(--green-bg);
 }
 .team-sync-dot[data-state="connecting"],
 .team-sync-dot[data-state="reconnecting"] {
   background: var(--amber);
-  box-shadow: 0 0 0 2px var(--amber-bg);
   animation: teamPulse 1.3s ease-in-out infinite;
 }
 @keyframes teamPulse {
@@ -8419,8 +8511,8 @@ select.btn-ide option {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 20px;
-  height: 20px;
+  width: 22px;
+  height: 22px;
   border-radius: 50%;
   background: var(--accent-strong);
   color: var(--on-accent);
@@ -8430,31 +8522,128 @@ select.btn-ide option {
   letter-spacing: 0.02em;
   flex-shrink: 0;
 }
-.team-user-name {
-  max-width: 112px;
+.team-account-menu {
+  position: fixed;
+  z-index: 140;
+  min-width: 236px;
+  max-width: 292px;
+  padding: 6px;
+  border-radius: 10px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.38);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  overflow-y: auto;
+}
+.team-account-menu[hidden] {
+  display: none;
+}
+.account-menu-header {
+  padding: 7px 9px 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.account-menu-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
   overflow: hidden;
   text-overflow: ellipsis;
-  font-weight: 500;
-  font-size: 12px;
-  color: var(--text-primary);
+  white-space: nowrap;
 }
-.team-signout-btn {
-  height: 22px;
-  padding: 0 8px;
-  border-radius: 999px;
-  border: 1px solid var(--border-strong);
-  background: transparent;
-  color: var(--text-secondary);
-  font-family: inherit;
+.account-menu-email {
   font-size: 11px;
-  font-weight: 500;
-  cursor: pointer;
-  transition: background 0.12s, color 0.12s, border-color 0.12s;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
-.team-signout-btn:hover {
-  background: var(--bg-hover);
-  border-color: var(--hover-border);
+.account-menu-sync {
+  margin-top: 3px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+.account-menu-section-label {
+  padding: 4px 9px 2px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+.account-menu-divider {
+  height: 1px;
+  margin: 4px 4px;
+  background: var(--border);
+}
+.account-menu-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 9px;
+  border-radius: var(--radius-sm);
+  border: 0;
+  background: transparent;
   color: var(--text-primary);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 450;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.1s ease, color 0.1s ease;
+}
+.account-menu-item:hover,
+.account-menu-item:focus-visible {
+  background: var(--bg-hover);
+  outline: none;
+}
+.account-menu-item.is-active {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.account-menu-item.is-danger {
+  color: var(--red);
+}
+.account-menu-item.is-danger:hover,
+.account-menu-item.is-danger:focus-visible {
+  background: color-mix(in srgb, var(--red) 12%, transparent);
+}
+.account-menu-check {
+  width: 14px;
+  height: 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--green);
+  font-size: 12px;
+  font-weight: 700;
+}
+.account-menu-item-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.account-menu-item-meta {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+.account-menu-empty {
+  padding: 4px 9px 6px;
+  font-size: 11px;
+  color: var(--text-muted);
 }
 
 /* Team Sidebar Search & Quick Actions */
@@ -9317,79 +9506,36 @@ select.btn-ide option {
   justify-content: center;
 }
 
-/* Multi-Tenant Team Switcher Bar (above Shared section) */
+/* Multi-Tenant Zero-Team Compact Link (company switcher lives in top-right Account menu) */
 .ws-team-switcher-wrap {
   display: none;
   flex-direction: column;
-  gap: 5px;
-  padding: 7px 8px;
+  padding: 6px 8px;
   border-bottom: 1px solid var(--border);
   background: var(--bg-surface);
   flex-shrink: 0;
 }
-.studio-root[data-multi-tenant="true"] .ws-team-switcher-wrap {
+.studio-root[data-multi-tenant="true"] .ws-team-switcher-wrap:not(:empty) {
   display: flex;
 }
-.ws-team-switcher-row {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-}
-.ws-team-switcher-select {
-  flex: 1;
-  min-width: 0;
+.ws-team-zero-link {
+  width: 100%;
   height: 26px;
-  padding: 0 7px;
+  padding: 0 8px;
   border-radius: var(--radius-sm);
-  border: 1px solid var(--border-strong);
-  background: var(--bg-app);
-  color: var(--text-primary);
+  border: 1px dashed var(--border-strong);
+  background: transparent;
+  color: var(--accent-strong);
   font-family: inherit;
   font-size: 11.5px;
-  font-weight: 600;
-  outline: none;
+  font-weight: 500;
   cursor: pointer;
+  text-align: center;
+  transition: background 0.12s ease, border-color 0.12s ease;
 }
-.ws-team-switcher-select:focus {
-  border-color: var(--hover-border);
-}
-.ws-team-switcher-actions {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-}
-.ws-team-switcher-actions .ws-mini-btn {
-  flex: 1;
-  height: 23px;
-  font-size: 10.5px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 4px;
-}
-.ws-team-zero-card {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 9px 10px;
-  border-radius: var(--radius);
-  border: 1px dashed var(--border-strong);
-  background: var(--bg-elevated);
-}
-.ws-team-zero-title {
-  font-size: 11.5px;
-  font-weight: 600;
-  color: var(--text-primary);
-}
-.ws-team-zero-desc {
-  font-size: 10.5px;
-  line-height: 1.4;
-  color: var(--text-secondary);
-}
-.ws-team-zero-card .btn {
-  height: 26px;
-  font-size: 11.5px;
-  justify-content: center;
+.ws-team-zero-link:hover {
+  background: var(--bg-hover);
+  border-color: var(--accent-strong);
 }
 
 /* Editor Header History Button */
