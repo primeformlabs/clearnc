@@ -20,7 +20,10 @@ use crate::compiler_lathe::{
     od_rough_z_intervals_with_tool, parse_tool_hand, profile_finish_min_z, sample_profile_polyline,
     tip_vector, tnrc_code_for_tip,
 };
-use crate::compiler_mill3::{compile_mill3_with_pickup_mode, PickupMode};
+use crate::compiler_mill3::{
+    compile_mill3_with_pickup_mode, resolve_op_datum_pickup, resolve_setup_has_probe, PickupMode,
+    TouchProbeSpec,
+};
 use crate::compiler_mill5::{op_spindle_rpm, work_plane_basis};
 use crate::expander::{EvalVal, EvaluatedProfile, ExpandedOp, ExpandedProgram, ExpandedSetup, ExpandedStep, WorkPlaneSpec};
 use crate::lathe_path;
@@ -632,12 +635,8 @@ pub fn compile_millturn_with_options(
                         .trim_start_matches(['G', 'g'])
                         .parse()
                         .unwrap_or(if active_spindle == "sub" { 55 } else { 54 });
-                    let probe_tool = op
-                        .fields
-                        .get("probe_tool")
-                        .and_then(EvalVal::as_str)
-                        .unwrap_or("")
-                        .to_string();
+                    let (resolved_pickup, probe_tool) =
+                        resolve_op_datum_pickup(prog, setup, op, pickup_mode);
                     let manual_method = op
                         .fields
                         .get("manual_method")
@@ -692,7 +691,8 @@ pub fn compile_millturn_with_options(
                         moves.push(Move { kind: "spindle".into(), spindle_dir: Some("stop".into()), ..base.clone() });
                     }
 
-                    if pickup_mode == PickupMode::Probe && !probe_tool.is_empty() {
+                    if resolved_pickup == PickupMode::Probe && !probe_tool.is_empty() {
+                        let probe_spec = TouchProbeSpec::from_program(prog, &probe_tool);
                         if !tools_used.contains(&probe_tool) {
                             tools_used.push(probe_tool.clone());
                         }
@@ -716,28 +716,44 @@ pub fn compile_millturn_with_options(
                             active_tool = Some(probe_tool.clone());
                         }
                         if let Some((ref fk, ez, pd, z_tol)) = z_clause {
+                            let mut z_meta = json!({
+                                "locate_datum": true,
+                                "feature": fk,
+                                "expected_z_mm": ez,
+                                "dia_mm": pd,
+                                "tol_mm": z_tol,
+                                "work_offset": loc_wo,
+                                "wo_num": wo_num,
+                                "spindle": active_spindle,
+                                "mt_mode": desired_mode,
+                            });
+                            probe_spec.inject_meta(&mut z_meta);
                             moves.push(Move {
                                 kind: "probe_datum_z".into(),
                                 dia: Some(pd),
                                 x: Some(pd * 0.5),
                                 y: Some(0.0),
                                 z: Some(ez),
+                                feed: probe_spec.measure_feed_mm_min,
                                 tool_name: Some(probe_tool.clone()),
-                                meta: json!({
-                                    "locate_datum": true,
-                                    "feature": fk,
-                                    "expected_z_mm": ez,
-                                    "dia_mm": pd,
-                                    "tol_mm": z_tol,
-                                    "work_offset": loc_wo,
-                                    "wo_num": wo_num,
-                                    "spindle": active_spindle,
-                                    "mt_mode": desired_mode,
-                                }),
+                                meta: z_meta,
                                 ..base.clone()
                             });
                         }
                         if let Some((ref fk, az, ad, ec, c_tol)) = c_clause {
+                            let mut c_meta = json!({
+                                "locate_datum": true,
+                                "feature": fk,
+                                "at_z_mm": az,
+                                "at_dia_mm": ad,
+                                "expected_c_deg": ec,
+                                "tol_deg": c_tol,
+                                "work_offset": loc_wo,
+                                "wo_num": wo_num,
+                                "spindle": active_spindle,
+                                "mt_mode": desired_mode,
+                            });
+                            probe_spec.inject_meta(&mut c_meta);
                             moves.push(Move {
                                 kind: "probe_datum_c".into(),
                                 dia: Some(ad),
@@ -745,19 +761,9 @@ pub fn compile_millturn_with_options(
                                 y: Some(0.0),
                                 z: Some(az),
                                 c: Some(ec),
+                                feed: probe_spec.measure_feed_mm_min,
                                 tool_name: Some(probe_tool.clone()),
-                                meta: json!({
-                                    "locate_datum": true,
-                                    "feature": fk,
-                                    "at_z_mm": az,
-                                    "at_dia_mm": ad,
-                                    "expected_c_deg": ec,
-                                    "tol_deg": c_tol,
-                                    "work_offset": loc_wo,
-                                    "wo_num": wo_num,
-                                    "spindle": active_spindle,
-                                    "mt_mode": desired_mode,
-                                }),
+                                meta: c_meta,
                                 ..base.clone()
                             });
                         }
@@ -823,7 +829,7 @@ pub fn compile_millturn_with_options(
                         moves.push(Move { kind: "coolant".into(), coolant: Some("off".into()), ..base.clone() });
                         moves.push(Move { kind: "spindle".into(), spindle_dir: Some("stop".into()), ..base.clone() });
                     }
-                    if pickup_mode == PickupMode::Probe {
+                    if resolve_setup_has_probe(prog, setup, pickup_mode) {
                         let cur_mode_str = active_mode.unwrap_or("turn");
                         if !chk_tool.is_empty() && active_tool.as_deref() != Some(chk_tool.as_str()) {
                             moves.push(Move {

@@ -8,7 +8,7 @@ use std::f64::consts::PI;
 
 use serde_json::json;
 
-use crate::expander::{EvalVal, EvaluatedContour, ExpandedOp, ExpandedProgram, Transform2D};
+use crate::expander::{EvalVal, EvaluatedContour, ExpandedOp, ExpandedProgram, ExpandedSetup, Transform2D};
 use crate::geom2d::{
     contour_is_pre_offset, contour_to_polygon, offset_polygon, polygon_bounds,
 };
@@ -25,6 +25,7 @@ const CIRCLE_SEGS: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PickupMode {
+    Auto,
     Manual,
     GuidedMacro,
     Probe,
@@ -33,6 +34,7 @@ pub enum PickupMode {
 impl PickupMode {
     pub fn resolve(pickup_mode: Option<&str>, has_probe: Option<bool>) -> Self {
         match pickup_mode.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("auto") => Self::Auto,
             Some("probe" | "with_probe" | "auto_probe") => Self::Probe,
             Some("guided_macro" | "guided" | "macro") => Self::GuidedMacro,
             Some("manual" | "manual_pickup") => Self::Manual,
@@ -43,6 +45,261 @@ impl PickupMode {
                     Self::Manual
                 }
             }
+        }
+    }
+}
+
+pub(crate) const PROBE_PROTOCOLS: &[&str] = &[
+    "auto",
+    "renishaw",
+    "mitsubishi",
+    "fanuc",
+    "haas",
+    "heidenhain",
+    "siemens",
+];
+
+pub(crate) const DATUM_PICKUP_METHODS: &[&str] = &[
+    "auto",
+    "guided_macro",
+    "manual",
+    "probe",
+];
+
+/// Parsed specifications of a declared `type: touch_probe` tool.
+#[derive(Debug, Clone)]
+pub(crate) struct TouchProbeSpec {
+    pub tool_name: String,
+    pub stylus_dia_mm: f64,
+    pub stylus_len_mm: Option<f64>,
+    pub probe_protocol: String,
+    pub approach_feed_mm_min: f64,
+    pub approach_feed_explicit: bool,
+    pub measure_feed_mm_min: Option<f64>,
+    pub overtravel_mm: Option<f64>,
+    pub repeatability_mm: Option<f64>,
+}
+
+impl TouchProbeSpec {
+    pub(crate) fn from_tool(tool_name: &str, tf: &HashMap<String, EvalVal>) -> Self {
+        let qty_mm = |k: &str| tf.get(k).and_then(EvalVal::as_qty).map(|q| q.value);
+        let stylus_dia_mm = qty_mm("stylus_dia")
+            .or_else(|| qty_mm("tip_dia"))
+            .or_else(|| qty_mm("dia"))
+            .filter(|v| *v > 0.0)
+            .unwrap_or(6.0);
+        let stylus_len_mm = qty_mm("stylus_len")
+            .or_else(|| qty_mm("reach"))
+            .or_else(|| qty_mm("length"))
+            .filter(|v| *v > 0.0);
+        let probe_protocol = tf
+            .get("probe_protocol")
+            .or_else(|| tf.get("macro_family"))
+            .and_then(EvalVal::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "auto".to_string());
+        let (approach_feed_mm_min, approach_feed_explicit) = match qty_mm("approach_feed").filter(|v| *v > 0.0) {
+            Some(f) => (f, true),
+            None => (3000.0, false),
+        };
+        let measure_feed_mm_min = qty_mm("measure_feed").filter(|v| *v > 0.0);
+        let overtravel_mm = qty_mm("overtravel").filter(|v| *v > 0.0);
+        let repeatability_mm = qty_mm("repeatability").filter(|v| *v > 0.0);
+        Self {
+            tool_name: tool_name.to_string(),
+            stylus_dia_mm,
+            stylus_len_mm,
+            probe_protocol,
+            approach_feed_mm_min,
+            approach_feed_explicit,
+            measure_feed_mm_min,
+            overtravel_mm,
+            repeatability_mm,
+        }
+    }
+
+    pub(crate) fn from_program(prog: &ExpandedProgram, tool_name: &str) -> Self {
+        if let Some(tf) = prog.tools.get(tool_name) {
+            Self::from_tool(tool_name, tf)
+        } else {
+            let empty = HashMap::new();
+            Self::from_tool(tool_name, &empty)
+        }
+    }
+
+    pub(crate) fn inject_meta(&self, meta: &mut serde_json::Value) {
+        if let Some(obj) = meta.as_object_mut() {
+            obj.insert("probe_tool".into(), json!(self.tool_name));
+            obj.insert("stylus_dia_mm".into(), json!(r3(self.stylus_dia_mm)));
+            obj.insert("probe_protocol".into(), json!(self.probe_protocol));
+            obj.insert("approach_feed_mm_min".into(), json!(r2(self.approach_feed_mm_min)));
+            if let Some(sl) = self.stylus_len_mm {
+                obj.insert("stylus_len_mm".into(), json!(r3(sl)));
+            }
+            if let Some(mf) = self.measure_feed_mm_min {
+                obj.insert("measure_feed_mm_min".into(), json!(r2(mf)));
+            }
+            if let Some(ot) = self.overtravel_mm {
+                obj.insert("overtravel_mm".into(), json!(r3(ot)));
+            }
+            if let Some(rep) = self.repeatability_mm {
+                obj.insert("repeatability_mm".into(), json!((rep * 10000.0).round() / 10000.0));
+            }
+        }
+    }
+
+    pub(crate) fn summary_note(&self) -> String {
+        let mut parts = vec![format!("stylus D{:.2}mm", self.stylus_dia_mm)];
+        if let Some(sl) = self.stylus_len_mm {
+            parts.push(format!("length {:.1}mm", sl));
+        }
+        if self.probe_protocol != "auto" {
+            parts.push(format!("protocol {}", self.probe_protocol));
+        }
+        if self.approach_feed_explicit {
+            parts.push(format!("approach {:.0} mm/min", self.approach_feed_mm_min));
+        }
+        if let Some(mf) = self.measure_feed_mm_min {
+            parts.push(format!("measure {:.0} mm/min", mf));
+        }
+        if let Some(ot) = self.overtravel_mm {
+            parts.push(format!("overtravel {:.2}mm", ot));
+        }
+        if let Some(rep) = self.repeatability_mm {
+            parts.push(format!("repeatability {:.4}mm", rep));
+        }
+        format!("Touch probe '{}': {}", self.tool_name, parts.join(", "))
+    }
+}
+
+/// Find the first declared `type: touch_probe` tool in program declaration order.
+pub(crate) fn first_touch_probe_tool(prog: &ExpandedProgram) -> Option<String> {
+    for name in &prog.tools_declared {
+        if prog
+            .tools
+            .get(name)
+            .and_then(|tf| tf.get("type"))
+            .and_then(EvalVal::as_str)
+            == Some("touch_probe")
+        {
+            return Some(name.clone());
+        }
+    }
+    let mut names: Vec<&String> = prog.tools.keys().collect();
+    names.sort();
+    for name in names {
+        if prog
+            .tools
+            .get(name)
+            .and_then(|tf| tf.get("type"))
+            .and_then(EvalVal::as_str)
+            == Some("touch_probe")
+        {
+            return Some(name.clone());
+        }
+    }
+    None
+}
+
+fn parse_lang_pickup_method(val: Option<&EvalVal>) -> Option<PickupMode> {
+    match val.and_then(EvalVal::as_str).map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("manual") => Some(PickupMode::Manual),
+        Some("guided_macro") => Some(PickupMode::GuidedMacro),
+        Some("probe") => Some(PickupMode::Probe),
+        _ => None, // "auto" or omitted -> continue precedence chain
+    }
+}
+
+/// Resolve the effective datum pickup mode (`Manual` | `GuidedMacro` | `Probe`) and bound probe tool
+/// for a `locate_datum` / `datum_pickup` operation.
+///
+/// Precedence when `requested_mode == PickupMode::Auto`:
+/// 1. Op-level `method` (`manual` | `guided_macro` | `probe`; `auto`/omitted continues)
+/// 2. Setup/program-level `safety.datum_pickup` (`manual` | `guided_macro` | `probe`; `auto`/omitted continues)
+/// 3. Automatic detection:
+///    - If `op.probe_tool` is specified OR any tool in `prog.tools` has `type == "touch_probe"`
+///      -> `PickupMode::Probe`, automatically binding the first declared `touch_probe` if `op.probe_tool` was omitted.
+///    - Otherwise -> `PickupMode::GuidedMacro`.
+pub(crate) fn resolve_op_datum_pickup(
+    prog: &ExpandedProgram,
+    setup: &ExpandedSetup,
+    op: &ExpandedOp,
+    requested_mode: PickupMode,
+) -> (PickupMode, String) {
+    let explicit_probe_tool = op
+        .fields
+        .get("probe_tool")
+        .and_then(EvalVal::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    let auto_probe_tool = if !explicit_probe_tool.is_empty() {
+        Some(explicit_probe_tool.clone())
+    } else {
+        first_touch_probe_tool(prog)
+    };
+
+    match requested_mode {
+        PickupMode::Manual => (PickupMode::Manual, explicit_probe_tool),
+        PickupMode::GuidedMacro => (PickupMode::GuidedMacro, explicit_probe_tool),
+        PickupMode::Probe => match auto_probe_tool {
+            Some(pt) => (PickupMode::Probe, pt),
+            None => (PickupMode::Manual, String::new()),
+        },
+        PickupMode::Auto => {
+            let lang_override = parse_lang_pickup_method(op.fields.get("method"))
+                .or_else(|| parse_lang_pickup_method(setup.safety.get("datum_pickup")));
+            match lang_override {
+                Some(PickupMode::Manual) => (PickupMode::Manual, String::new()),
+                Some(PickupMode::GuidedMacro) => (PickupMode::GuidedMacro, String::new()),
+                Some(PickupMode::Probe) => match auto_probe_tool {
+                    Some(pt) => (PickupMode::Probe, pt),
+                    None => (PickupMode::Manual, String::new()),
+                },
+                Some(PickupMode::Auto) | None => match auto_probe_tool {
+                    Some(pt) => (PickupMode::Probe, pt),
+                    None => (PickupMode::GuidedMacro, String::new()),
+                },
+            }
+        }
+    }
+}
+
+/// Resolve whether non-datum probe ops (`check_tool`, `probe_adjust`, inline `verify_size`) should
+/// emit touch-probe cycles for a given setup.
+pub(crate) fn resolve_setup_has_probe(
+    prog: &ExpandedProgram,
+    setup: &ExpandedSetup,
+    pickup_mode: PickupMode,
+) -> bool {
+    match pickup_mode {
+        PickupMode::Probe => true,
+        PickupMode::Manual | PickupMode::GuidedMacro => false,
+        PickupMode::Auto => match parse_lang_pickup_method(setup.safety.get("datum_pickup")) {
+            Some(PickupMode::Manual | PickupMode::GuidedMacro) => false,
+            Some(PickupMode::Probe) | Some(PickupMode::Auto) | None => {
+                first_touch_probe_tool(prog).is_some()
+            }
+        },
+    }
+}
+
+/// Propagate declared `TouchProbeSpec` metadata and approach/measure feeds onto emitted probe moves.
+fn apply_probe_spec_to_moves(moves_slice: &mut [Move], spec: &TouchProbeSpec) {
+    for mv in moves_slice.iter_mut() {
+        if mv.kind == "probe" {
+            spec.inject_meta(&mut mv.meta);
+            let cyc = mv.meta["probe_cycle"].as_str().unwrap_or("");
+            if matches!(cyc, "on" | "protected" | "protected_xy" | "coarse_outer" | "off") {
+                if spec.approach_feed_explicit {
+                    mv.feed = Some(r2(spec.approach_feed_mm_min));
+                }
+            } else if let Some(mf) = spec.measure_feed_mm_min {
+                mv.feed = Some(r2(mf));
+            }
+        } else if mv.kind == "pause" && mv.meta["mode"].as_str() == Some("probe") {
+            spec.inject_meta(&mut mv.meta);
         }
     }
 }
@@ -67,8 +324,6 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
     pickup_mode: PickupMode,
     initial_deepest_cut_z: f64,
 ) -> MotionPlan {
-    let has_probe = pickup_mode == PickupMode::Probe;
-    let is_guided = pickup_mode == PickupMode::GuidedMacro;
     let uses_phase3_ref = program_uses_mill_referencing(prog);
     let stock_dims = stock_xyz(&prog.stock);
     let mut tools_used = Vec::new();
@@ -926,12 +1181,8 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                         .trim_start_matches('g')
                         .parse()
                         .unwrap_or(53 + setup.index as u64);
-                    let probe_tool = op
-                        .fields
-                        .get("probe_tool")
-                        .and_then(EvalVal::as_str)
-                        .unwrap_or("")
-                        .to_string();
+                    let (resolved_pickup, probe_tool) =
+                        resolve_op_datum_pickup(prog, setup, op, pickup_mode);
                     let manual_method = op
                         .fields
                         .get("manual_method")
@@ -1223,8 +1474,8 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                         }
                     };
 
-                    let use_probe = has_probe && !probe_tool.is_empty();
-                    let use_guided = is_guided;
+                    let use_probe = resolved_pickup == PickupMode::Probe && !probe_tool.is_empty();
+                    let use_guided = resolved_pickup == PickupMode::GuidedMacro;
                     let g68_active = (use_probe || use_guided)
                         && (two_feature_mode
                             || matches!(
@@ -1699,6 +1950,8 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                         last_spindle_rpm = None;
                         last_coolant = None;
                         at_z_home = true;
+                        let probe_start_idx = moves.len();
+                        let probe_spec = TouchProbeSpec::from_program(prog, &probe_tool);
                         moves.push(Move {
                             kind: "pause".into(),
                             meta: build_datum_meta(
@@ -1730,13 +1983,7 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
 
                         let z_clear = (z_surface + 18.0).max(15.0).min(retract_z);
                         let z_probe = (z_surface - 5.0).min(-3.5);
-                        let tip_rad = prog
-                            .tools
-                            .get(&probe_tool)
-                            .and_then(|tf| tf.get("tip_dia").or_else(|| tf.get("dia")))
-                            .and_then(EvalVal::as_qty)
-                            .map(|q| q.value / 2.0)
-                            .unwrap_or(3.0);
+                        let tip_rad = probe_spec.stylus_dia_mm / 2.0;
 
                         let pbase = Move {
                             tool_name: Some(probe_tool.clone()),
@@ -2481,6 +2728,7 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                             meta: json!({ "probe_cycle": "off", "work_offset_num": wo_num }),
                             ..pbase
                         });
+                        apply_probe_spec_to_moves(&mut moves[probe_start_idx..], &probe_spec);
                     }
                     continue;
                 }
@@ -2531,15 +2779,11 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                         .and_then(EvalVal::as_str)
                         .unwrap_or("")
                         .to_string();
-                    let probe_tool = op
-                        .fields
-                        .get("probe_tool")
-                        .and_then(EvalVal::as_str)
-                        .unwrap_or("")
-                        .to_string();
+                    let (resolved_pickup, probe_tool) =
+                        resolve_op_datum_pickup(prog, setup, op, pickup_mode);
 
-                    let use_probe = has_probe && !probe_tool.is_empty();
-                    if is_guided {
+                    let use_probe = resolved_pickup == PickupMode::Probe && !probe_tool.is_empty();
+                    if resolved_pickup == PickupMode::GuidedMacro {
                         let p_num = wo_num.saturating_sub(53).clamp(1, 6);
                         let checklist = vec![
                             format!("1. {flip_note}"),
@@ -2686,6 +2930,8 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                             ..base.clone()
                         });
 
+                        let probe_start_idx = moves.len().saturating_sub(1);
+                        let probe_spec = TouchProbeSpec::from_program(prog, &probe_tool);
                         if !tools_used.contains(&probe_tool) {
                             tools_used.push(probe_tool.clone());
                         }
@@ -2712,13 +2958,7 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                         };
                         let z_clear = (z_surface + 15.0).min(retract_z);
                         let z_probe = (z_surface - 7.5).min(-3.0);
-                        let tip_rad = prog
-                            .tools
-                            .get(&probe_tool)
-                            .and_then(|tf| tf.get("tip_dia").or_else(|| tf.get("dia")))
-                            .and_then(EvalVal::as_qty)
-                            .map(|q| q.value / 2.0)
-                            .unwrap_or(3.0);
+                        let tip_rad = probe_spec.stylus_dia_mm / 2.0;
 
                         let pbase = Move {
                             tool_name: Some(probe_tool.clone()),
@@ -2878,6 +3118,7 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                             }),
                             ..pbase
                         });
+                        apply_probe_spec_to_moves(&mut moves[probe_start_idx..], &probe_spec);
                     }
                     continue;
                 }
@@ -2947,7 +3188,7 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                     last_spindle_rpm = None;
                     last_coolant = None;
                     at_z_home = true;
-                    if has_probe {
+                    if resolve_setup_has_probe(prog, setup, pickup_mode) {
                         if !chk_tool.is_empty() && active_tool.as_deref() != Some(chk_tool.as_str()) {
                             let tc_meta = if uses_phase3_ref {
                                 build_mill_tool_ref_meta(setup, &chk_tool, tf, cut_dir)
@@ -3018,7 +3259,7 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                         at_z_home: &mut at_z_home,
                         retract_z,
                         clearance_z,
-                        has_probe,
+                        has_probe: resolve_setup_has_probe(prog, setup, pickup_mode),
                         setup_uses_g68,
                         loop_counter: &mut inprocess_probe_loop_counter,
                         snapshots: &contour_cut_snapshots,
@@ -7747,7 +7988,7 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                 at_z_home: &mut at_z_home,
                                 retract_z,
                                 clearance_z,
-                                has_probe,
+                                has_probe: resolve_setup_has_probe(prog, setup, pickup_mode),
                                 setup_uses_g68,
                                 loop_counter: &mut inprocess_probe_loop_counter,
                                 snapshots: &contour_cut_snapshots,

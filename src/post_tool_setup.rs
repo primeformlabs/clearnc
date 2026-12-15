@@ -903,6 +903,25 @@ pub fn generate_tool_setup_gcode(
     let is_lathe_like = is_lathe || is_millturn;
     let (headstock, turret, default_mounting) =
         resolve_lathe_machine_layout(&prog.machine, Some(&machine));
+    let effective_pickup_mode = match pickup_mode {
+        PickupMode::Auto => {
+            let all_manual = !prog.setups.is_empty()
+                && prog.setups.iter().all(|s| {
+                    s.safety
+                        .get("datum_pickup")
+                        .and_then(EvalVal::as_str)
+                        .is_some_and(|v| v.eq_ignore_ascii_case("manual"))
+                });
+            if all_manual {
+                PickupMode::Manual
+            } else if crate::compiler_mill3::first_touch_probe_tool(prog).is_some() {
+                PickupMode::Probe
+            } else {
+                PickupMode::GuidedMacro
+            }
+        }
+        other => other,
+    };
     let is_lathe_auto_skim = is_lathe
         && matches!(
             dialect,
@@ -912,7 +931,7 @@ pub fn generate_tool_setup_gcode(
                 | ControllerDialect::Siemens840d
                 | ControllerDialect::OkumaOsp
         )
-        && pickup_mode != PickupMode::Probe
+        && effective_pickup_mode != PickupMode::Probe
         && headstock == HeadstockSide::Left;
 
     if is_lathe_auto_skim {
@@ -923,12 +942,14 @@ pub fn generate_tool_setup_gcode(
 
     let slot_map = build_slot_map(plan, tooling_map);
     let setup_num = setup_program_number(main_program_number);
-    let mode_label = match pickup_mode {
+    let mode_label = match effective_pickup_mode {
         PickupMode::Probe => "AUTO TOOL-SETTER PRESET",
-        PickupMode::Manual | PickupMode::GuidedMacro if is_lathe_auto_skim => {
+        PickupMode::Manual | PickupMode::GuidedMacro | PickupMode::Auto if is_lathe_auto_skim => {
             "SEMI-AUTO SKIM-CUT SETUP CYCLE - NATIVE MEASURE"
         }
-        PickupMode::Manual | PickupMode::GuidedMacro => "MANUAL SKIM-CUT & TOUCH-OFF - NO PROBE",
+        PickupMode::Manual | PickupMode::GuidedMacro | PickupMode::Auto => {
+            "MANUAL SKIM-CUT & TOUCH-OFF - NO PROBE"
+        }
     };
 
     let mut lines: Vec<String> = Vec::new();
@@ -1314,7 +1335,7 @@ pub fn generate_tool_setup_gcode(
             slot,
         );
 
-        if pickup_mode == PickupMode::Probe && tt != "touch_probe" && tt != "bar_stop" {
+        if effective_pickup_mode == PickupMode::Probe && tt != "touch_probe" && tt != "bar_stop" {
             emit_probe_tool_setter(
                 &mut lines,
                 dialect,

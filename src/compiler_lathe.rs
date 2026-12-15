@@ -10,7 +10,9 @@ use std::collections::HashMap;
 
 use serde_json::json;
 
-use crate::compiler_mill3::PickupMode;
+use crate::compiler_mill3::{
+    resolve_op_datum_pickup, resolve_setup_has_probe, PickupMode, TouchProbeSpec,
+};
 use crate::expander::{EvalVal, EvaluatedProfile, EvaluatedProfileSeg, ExpandedOp, ExpandedProgram, ExpandedSetup};
 use crate::lathe_opt;
 use crate::lathe_path;
@@ -725,12 +727,8 @@ pub fn compile_lathe_with_options(
                         .trim_start_matches(['G', 'g'])
                         .parse()
                         .unwrap_or(53 + setup.index as u64);
-                    let probe_tool = op
-                        .fields
-                        .get("probe_tool")
-                        .and_then(EvalVal::as_str)
-                        .unwrap_or("")
-                        .to_string();
+                    let (resolved_pickup, probe_tool) =
+                        resolve_op_datum_pickup(prog, setup, op, pickup_mode);
                     let manual_method = op
                         .fields
                         .get("manual_method")
@@ -764,9 +762,10 @@ pub fn compile_lathe_with_options(
                     moves.push(Move { kind: "rapid".into(), dia: Some(si_dia), z: Some(si_z), ..base.clone() });
                     moves.push(Move { kind: "spindle".into(), spindle_dir: Some("stop".into()), ..base.clone() });
 
-                    if pickup_mode == PickupMode::Probe && !probe_tool.is_empty() {
+                    if resolved_pickup == PickupMode::Probe && !probe_tool.is_empty() {
                         let empty_tool = HashMap::new();
                         let tf = prog.tools.get(&probe_tool).unwrap_or(&empty_tool);
+                        let probe_spec = TouchProbeSpec::from_tool(&probe_tool, tf);
                         if !tools_used.contains(&probe_tool) {
                             tools_used.push(probe_tool.clone());
                         }
@@ -804,20 +803,23 @@ pub fn compile_lathe_with_options(
                             meta: json!({ "locate_datum": true }),
                             ..base.clone()
                         });
+                        let mut probe_meta = json!({
+                            "locate_datum": true,
+                            "feature": feature_kind,
+                            "expected_z_mm": expected_z,
+                            "dia_mm": probe_dia,
+                            "tol_mm": z_tol,
+                            "work_offset": loc_wo,
+                            "wo_num": wo_num,
+                        });
+                        probe_spec.inject_meta(&mut probe_meta);
                         moves.push(Move {
                             kind: "probe_datum_z".into(),
                             dia: Some(probe_dia),
                             z: Some(expected_z),
+                            feed: probe_spec.measure_feed_mm_min,
                             tool_name: Some(probe_tool.clone()),
-                            meta: json!({
-                                "locate_datum": true,
-                                "feature": feature_kind,
-                                "expected_z_mm": expected_z,
-                                "dia_mm": probe_dia,
-                                "tol_mm": z_tol,
-                                "work_offset": loc_wo,
-                                "wo_num": wo_num,
-                            }),
+                            meta: probe_meta,
                             ..base.clone()
                         });
                         moves.push(Move {
@@ -878,7 +880,7 @@ pub fn compile_lathe_with_options(
                     moves.push(Move { kind: "coolant".into(), coolant: Some("off".into()), ..base.clone() });
                     moves.push(Move { kind: "rapid".into(), dia: Some(si_dia), z: Some(si_z), ..base.clone() });
                     moves.push(Move { kind: "spindle".into(), spindle_dir: Some("stop".into()), ..base.clone() });
-                    if pickup_mode == PickupMode::Probe {
+                    if resolve_setup_has_probe(prog, setup, pickup_mode) {
                         if !chk_tool.is_empty() && active_tool.as_deref() != Some(chk_tool.as_str()) {
                             moves.push(Move {
                                 kind: "tool_change".into(),

@@ -2082,6 +2082,42 @@ pub fn post_mill3_with_options(
                                 modal.g_mode = Some(0);
                                 modal.z = Some(fz);
                             }
+                            let has_rich_spec = mv.meta["stylus_len_mm"].as_f64().is_some()
+                                || mv.meta["measure_feed_mm_min"].as_f64().is_some()
+                                || mv.meta["overtravel_mm"].as_f64().is_some()
+                                || mv.meta["repeatability_mm"].as_f64().is_some()
+                                || mv.meta["probe_protocol"]
+                                    .as_str()
+                                    .is_some_and(|p| p != "auto");
+                            if has_rich_spec {
+                                let mut parts = Vec::new();
+                                if let Some(sd) = mv.meta["stylus_dia_mm"].as_f64() {
+                                    parts.push(format!("D{}", fmt_num(sd)));
+                                }
+                                if let Some(sl) = mv.meta["stylus_len_mm"].as_f64() {
+                                    parts.push(format!("L{}", fmt_num(sl)));
+                                }
+                                if let Some(proto) = mv.meta["probe_protocol"].as_str() {
+                                    if proto != "auto" {
+                                        parts.push(proto.to_ascii_uppercase());
+                                    }
+                                }
+                                if let Some(af) = mv.meta["approach_feed_mm_min"].as_f64() {
+                                    parts.push(format!("APP F{}", fmt_num(af)));
+                                }
+                                if let Some(mf) = mv.meta["measure_feed_mm_min"].as_f64() {
+                                    parts.push(format!("MEAS F{}", fmt_num(mf)));
+                                }
+                                if let Some(ot) = mv.meta["overtravel_mm"].as_f64() {
+                                    parts.push(format!("OT {}", fmt_num(ot)));
+                                }
+                                if !parts.is_empty() {
+                                    lines.push(fmt_comment_line(
+                                        is_siemens,
+                                        &format!("PROBE {}", parts.join(" ")),
+                                    ));
+                                }
+                            }
                             lines.push(fmt_inline_comment(is_siemens, "G65 P9832", "RENISHAW PROBE ON"));
                         }
                         "protected" | "protected_xy" => {
@@ -2110,11 +2146,16 @@ pub fn post_mill3_with_options(
                         "bore" | "boss" => {
                             let dia = mv.meta["dia_mm"].as_f64().unwrap_or(32.0);
                             let tol = mv.meta["tol_mm"].as_f64().unwrap_or(0.05);
+                            let q_ot = mv.meta["overtravel_mm"]
+                                .as_f64()
+                                .map(|v| format!(" Q{}", fmt_num(v)))
+                                .unwrap_or_default();
                             lines.push(format!(
-                                "G65 P9814 D{} H{} S{}",
+                                "G65 P9814 D{} H{} S{}{}",
                                 fmt_num(dia),
                                 fmt_num(tol),
-                                wo_num
+                                wo_num,
+                                q_ot
                             ));
                         }
                         "two_hole_a" => {
@@ -2297,28 +2338,34 @@ pub fn post_mill3_with_options(
                                 .or(mv.z)
                                 .unwrap_or(0.0);
                             let tol = mv.meta["tol_mm"].as_f64();
+                            let q_ot = mv.meta["overtravel_mm"]
+                                .as_f64()
+                                .map(|v| format!(" Q{}", fmt_num(v)))
+                                .unwrap_or_default();
                             if cycle == "shelf_z" {
                                 lines.push(fmt_inline_comment(
                                     is_siemens,
                                     &format!(
-                                        "G65 P9811 Z{} H{} S{}",
+                                        "G65 P9811 Z{} H{} S{}{}",
                                         fmt_num(z_surf),
                                         fmt_num(tol.unwrap_or(0.2)),
-                                        wo_num
+                                        wo_num,
+                                        q_ot
                                     ),
                                     "SHELF Z",
                                 ));
                             } else if cycle == "parallels_z" {
                                 lines.push(fmt_inline_comment(
                                     is_siemens,
-                                    &format!("G65 P9811 Z{} S{}", fmt_num(z_surf), wo_num),
+                                    &format!("G65 P9811 Z{} S{}{}", fmt_num(z_surf), wo_num, q_ot),
                                     "PARALLELS TOP Z REFERENCE",
                                 ));
                             } else {
                                 lines.push(format!(
-                                    "G65 P9811 Z{} S{}",
+                                    "G65 P9811 Z{} S{}{}",
                                     fmt_num(z_surf),
-                                    wo_num
+                                    wo_num,
+                                    q_ot
                                 ));
                             }
                         }
