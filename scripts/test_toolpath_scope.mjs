@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * ClearNC v0.26.0 — Hide Toolpaths by Default & Operation-Scoped Toolpaths/Rapids (`Op | Step | Setup`) Tests
+ * ClearNC v0.26.1 — Hide Toolpaths by Default & Operation-Scoped Toolpaths/Rapids (`Op | Step | Setup`) Tests
  *
  * Verifies:
  *  1. Default state: showToolpaths === false, showRapids === false, toolpathScope === 'op',
@@ -371,7 +371,7 @@ function createRecordingCtx() {
   return { ctx, strokes };
 }
 
-console.log('Running ClearNC v0.26.0 Toolpath Default-OFF & Operation Scope Tests...');
+console.log('Running ClearNC v0.26.1 Toolpath Default-OFF & Operation Scope Tests...');
 
 // 1. Default State & UI Visibility Contract
 await runTest('Default state: showToolpaths=false, showRapids=false, toolpathScope="op", scope control hidden when both OFF', () => {
@@ -840,7 +840,7 @@ await runTest('ClearNC Studio wires Steps Timeline, Load & Health, and Editor cu
   assert.ok(stylesSrc.includes('.viz-tp-scope-seg'), 'Styles must style .viz-tp-scope-seg');
 });
 
-// 10. ClearNC Studio default initial right-pane tab is Visualize (v0.26.0)
+// 10. ClearNC Studio default initial right-pane tab is Visualize (v0.26.1)
 await runTest('ClearNC Studio defaults initial right-pane tab to Visualize with URL ?tab= override support', () => {
   const studioSrc = fs.readFileSync(path.join(webDir, 'clearnc-studio.js'), 'utf8');
   assert.ok(studioSrc.includes("this._activeTab = 'visualize';"), 'this._activeTab must default to visualize');
