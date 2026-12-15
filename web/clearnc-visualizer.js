@@ -38,6 +38,7 @@ import {
   extractStepTrianglesFloat32,
   parseExactStepDeviationSummary,
   computeStepDeviationAnalysis,
+  transformCadMeshForSetup,
 } from './clearnc-step-preview.js?v=0.26.0';
 import {
   drawMillingTool3D,
@@ -6325,6 +6326,10 @@ export class ClearNCVisualizer {
     }
     this._exactFailState = null;
     this._glMeshKey = '';
+    this._glOverlayKey = '';
+    if (this.targetCadMesh && this.simulation) {
+      this._recomputeStepDeviation();
+    }
     if (this._exactClient && this._exactSessionId > 0) {
       this._requestExactFrame({ force: true });
       if (this.showStepDiff && this.targetCadMesh) {
@@ -6661,8 +6666,35 @@ export class ClearNCVisualizer {
     );
   }
 
-  _getStepTrianglesForCurrentSetup() {
+  _getTargetCadMeshForSetup(setupIdx = this.setupIdx) {
     const mesh = this.targetCadMesh;
+    if (!mesh) return null;
+    if (
+      setupIdx <= 0 ||
+      this.simulation?.flavor !== 'mill_3axis' ||
+      (mesh.frame && mesh.frame !== 'op1_datum')
+    ) {
+      return mesh;
+    }
+    if (!this._setupCadMeshCache) this._setupCadMeshCache = new WeakMap();
+    let bySim = this._setupCadMeshCache.get(mesh);
+    if (!bySim) {
+      bySim = new WeakMap();
+      this._setupCadMeshCache.set(mesh, bySim);
+    }
+    let bySetup = bySim.get(this.simulation);
+    if (!bySetup) {
+      bySetup = new Map();
+      bySim.set(this.simulation, bySetup);
+    }
+    if (bySetup.has(setupIdx)) return bySetup.get(setupIdx);
+    const transformed = transformCadMeshForSetup(mesh, this.simulation, setupIdx);
+    bySetup.set(setupIdx, transformed);
+    return transformed;
+  }
+
+  _getStepTrianglesForCurrentSetup() {
+    const mesh = this._getTargetCadMeshForSetup(this.setupIdx);
     if (!mesh) return new Float32Array(0);
     const isLathe = this.simulation?.flavor === 'lathe';
     const axisMap =
@@ -6962,15 +6994,21 @@ export class ClearNCVisualizer {
       this.stepDeviation = null;
     } else if (this._exactClient && this._exactSessionId > 0 && this.showStepDiff) {
       this._requestExactStepDeviation({ force: true });
-      if (!this.stepDeviation?.is3DExact) {
-        this.stepDeviation = computeStepDeviationAnalysis(this.targetCadMesh, this.simulation, {
-          setupIdx: 0,
-        });
+      if (!this.stepDeviation?.is3DExact || this.stepDeviation?.setupIdx !== this.setupIdx) {
+        const evalIdx = this.simulation.flavor === 'mill_3axis' ? this.setupIdx : 0;
+        this.stepDeviation = computeStepDeviationAnalysis(
+          this._getTargetCadMeshForSetup(evalIdx),
+          this.simulation,
+          { setupIdx: evalIdx }
+        );
       }
     } else {
-      this.stepDeviation = computeStepDeviationAnalysis(this.targetCadMesh, this.simulation, {
-        setupIdx: 0,
-      });
+      const evalIdx = this.simulation.flavor === 'mill_3axis' ? this.setupIdx : 0;
+      this.stepDeviation = computeStepDeviationAnalysis(
+        this._getTargetCadMeshForSetup(evalIdx),
+        this.simulation,
+        { setupIdx: evalIdx }
+      );
     }
     this._glOverlayKey = '';
     this._renderStepMatchHud();
@@ -7080,7 +7118,7 @@ export class ClearNCVisualizer {
       pill.textContent = `3D STEP (Op ${setupNum}): ${d.matchPct.toFixed(1)}% in tol · Gouge ${gougeStr}mm · Excess ${excessStr}mm ${this._stepDiffCardOpen ? '▾' : '▴'}`;
     } else {
       const multiSetup = (this.simulation?.setups?.length || 1) > 1;
-      const scopeTag = multiSetup ? ' (Op 1)' : '';
+      const scopeTag = multiSetup ? ` (Op ${setupNum})` : '';
       const overTag = d.overcutPct > 0 ? ` · ${d.maxOvercutMm.toFixed(2)}mm overcut` : '';
       pill.textContent = `STEP Match${scopeTag}: ${d.matchPct.toFixed(1)}%${overTag} ${this._stepDiffCardOpen ? '▾' : '▴'}`;
     }
@@ -7133,7 +7171,7 @@ export class ClearNCVisualizer {
       </div>
     ` : `
       <div class="viz-sm-head">
-        <strong>STEP vs. Machined (Op 1)</strong>
+        <strong>STEP vs. Machined (Op ${setupNum})</strong>
         <button type="button" class="viz-sm-close" data-step-hud-act="close-card" aria-label="Close">&times;</button>
       </div>
       <div class="viz-sm-bar" aria-label="Surface match distribution">
@@ -7145,7 +7183,7 @@ export class ClearNCVisualizer {
         <div><i style="background:#29cc7a"></i>Matched (±${d.toleranceMm.toFixed(2)}mm): <strong>${d.matchPct.toFixed(1)}%</strong>${matchSub}</div>
         <div><i style="background:#fa5738"></i>Uncut stock: <strong>${d.uncutPct.toFixed(1)}%</strong>${uncutSub}</div>
         <div><i style="background:#f52438"></i>Overcut / gouge: <strong>${d.overcutPct.toFixed(1)}%</strong>${overSub}</div>
-        ${d.op2UnreachablePct > 0.5 ? `<div class="viz-sm-muted">Op 2 / workholding side: ${d.op2UnreachablePct.toFixed(1)}%${d.op2AreaMm2 > 0 ? ` (${fmtArea(d.op2AreaMm2)})` : ''} (excluded from Op 1 %)</div>` : ''}
+        ${d.op2UnreachablePct > 0.5 ? `<div class="viz-sm-muted">${setupNum === 1 ? 'Op 2 / workholding side' : 'Underside / workholding side'}: ${d.op2UnreachablePct.toFixed(1)}%${d.op2AreaMm2 > 0 ? ` (${fmtArea(d.op2AreaMm2)})` : ''} (excluded from Op ${setupNum} %)</div>` : ''}
       </div>
       <ul class="viz-sm-findings">
         ${(d.findings || []).map((f) => `<li>${esc(f)}</li>`).join('')}
@@ -7166,10 +7204,11 @@ export class ClearNCVisualizer {
     if (this.showStepDiff && !this.showTargetCad && this._hasActiveExactStepDevFrameFor(this.setupIdx)) {
       return { triVbo: null, triCount: 0, edgeVbo: null, edgeCount: 0, alpha: 0.24 };
     }
-    // Op 1 datum-aligned overlay applies cleanly on Op 1 (setupIdx === 0)
-    if (this.targetCadMesh.frame === 'op1_datum' && this.setupIdx !== 0) {
+    // Op 1 datum-aligned overlay transforms automatically onto Op 2..N for 3-axis milling
+    if (this.targetCadMesh.frame === 'op1_datum' && this.setupIdx !== 0 && this.simulation?.flavor !== 'mill_3axis') {
       return { triVbo: null, triCount: 0, edgeVbo: null, edgeCount: 0, alpha: 0.24 };
     }
+    const activeCadMesh = this._getTargetCadMeshForSetup(this.setupIdx) || this.targetCadMesh;
 
     const hasDirectSolidDiff = Boolean(
       this.showStepDiff &&
@@ -7182,18 +7221,19 @@ export class ClearNCVisualizer {
 
     const mode = this.showStepDiff && this.stepDeviation?.available && !hasDirectSolidDiff ? 'diff' : 'cad';
     const axisMap =
-      isLathe3D && this.targetCadMesh.coordinate_convention === 'lathe_op1_spindle_z'
+      isLathe3D && activeCadMesh.coordinate_convention === 'lathe_op1_spindle_z'
         ? 'lathe_z_to_x'
         : 'identity';
     const key = [
       mode,
+      this.setupIdx,
       this.theme,
       axisMap,
-      this.targetCadMesh.triangle_count || 0,
-      this.targetCadMesh.edge_segment_count || 0,
+      activeCadMesh.triangle_count || 0,
+      activeCadMesh.edge_segment_count || 0,
       this.stepDeviation?.matchPct ?? -1,
       this.stepDeviation?.overcutPct ?? -1,
-      (this.targetCadMesh.positions_f32_b64 || this.targetCadMesh.pos_f32_b64 || '').slice(0, 24),
+      (activeCadMesh.positions_f32_b64 || activeCadMesh.pos_f32_b64 || '').slice(0, 24),
     ].join('|');
 
     if (this._glOverlayKey !== key) {
@@ -7206,7 +7246,7 @@ export class ClearNCVisualizer {
         this._glOverlayEdgeCount = this.stepDeviation.heatmapEdgeVertexCount;
       } else {
         const isDark = this.theme !== 'light';
-        const decoded = decodeStepCadMesh(this.targetCadMesh, {
+        const decoded = decodeStepCadMesh(activeCadMesh, {
           faceColor: isDark ? [0.16, 0.80, 0.94] : [0.05, 0.54, 0.72],
           edgeColor: isDark ? [0.22, 0.95, 0.98] : [0.02, 0.44, 0.64],
           axisMap,
@@ -13270,7 +13310,10 @@ export class ClearNCVisualizer {
         ? this._getCompareHeatmapData(setup)
         : null;
     const activeMillDiff =
-      !activeCompareHeatmap && this.showStepDiff && this.setupIdx === 0 && this.stepDeviation?.available
+      !activeCompareHeatmap &&
+      this.showStepDiff &&
+      (this.stepDeviation?.setupIdx ?? 0) === this.setupIdx &&
+      this.stepDeviation?.available
         ? this.stepDeviation.millCellStatus
         : null;
     const {

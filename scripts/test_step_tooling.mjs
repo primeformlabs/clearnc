@@ -42,6 +42,7 @@ import {
 import {
   decodeStepCadMesh,
   computeStepDeviationAnalysis,
+  transformCadMeshForSetup,
 } from '../web/clearnc-step-preview.js';
 
 /* ---------- Helper: Build a real zero-import .wasm fixture implementing the exact C-ABI ---------- */
@@ -560,6 +561,62 @@ async function runTests() {
   assert.ok(millMismatchDev.millCellStatus.some((v) => v === 1), 'Mismatched millCellStatus must contain uncut (=1) cells');
   assert.ok(millMismatchDev.millCellStatus.some((v) => v === 2), 'Mismatched millCellStatus must contain overcut (=2) cells');
   assert.ok(millMismatchDev.millCellStatus.some((v) => v === 0), 'Mismatched millCellStatus must keep matched (=0) cells');
+
+  // 7b. Multi-setup Op 2 (180-deg flip_front_to_back) CAD mesh transform + STEP deviation
+  const op2BoxVerts = new Float32Array([
+    // Bottom face in Op 1 (Z=-14, normal -Z) -> becomes Op 2 TOP face at Z=-2, normal +Z!
+    -10, -10, -14,  10, -10, -14,  10, 10, -14,
+    -10, -10, -14,  10,  10, -14, -10, 10, -14,
+    // Top face in Op 1 (Z=-2, normal +Z) -> becomes Op 2 BOTTOM face at Z=-14, normal -Z!
+    -10, -10, -2,   10,  10, -2,   10, -10, -2,
+    -10, -10, -2,  -10,  10, -2,   10,  10, -2,
+  ]);
+  const op2BoxNorms = new Float32Array([
+    0, 0, -1,  0, 0, -1,  0, 0, -1,
+    0, 0, -1,  0, 0, -1,  0, 0, -1,
+    0, 0,  1,  0, 0,  1,  0, 0,  1,
+    0, 0,  1,  0, 0,  1,  0, 0,  1,
+  ]);
+  const op2CadMesh = {
+    frame: 'op1_datum',
+    pos_f32_b64: Buffer.from(op2BoxVerts.buffer).toString('base64'),
+    norm_f32_b64: Buffer.from(op2BoxNorms.buffer).toString('base64'),
+    bbox_mm: { min: [-10, -10, -14], max: [10, 10, -2] },
+  };
+  const op2Grid = new Float32Array(nxM * nyM).fill(-2.0);
+  const multiSetupSim = {
+    flavor: 'mill_3axis',
+    setups: [
+      {
+        setup_index: 1,
+        orientation: '+Z',
+        mill: { nx: nxM, ny: nyM, stock_min: [-12, -12, -16], stock_max: [12, 12, 0], final_z: op2Grid },
+      },
+      {
+        setup_index: 2,
+        orientation: '-Z',
+        mill: {
+          nx: nxM,
+          ny: nyM,
+          flip: 'flip_front_to_back',
+          from_setup: 1,
+          stock_min: [-12, -12, -14],
+          stock_max: [12, 12, 0],
+          final_z: op2Grid,
+        },
+      },
+    ],
+  };
+  const flippedMesh = transformCadMeshForSetup(op2CadMesh, multiSetupSim, 1);
+  assert.equal(flippedMesh.frame, 'setup_datum');
+  assert.equal(flippedMesh.setup_idx, 1);
+  assert.ok(Math.abs(flippedMesh.bbox_mm.min[2] - (-14)) < 1e-4, `Op 2 min Z should sit on parallels (-14), got ${flippedMesh.bbox_mm.min[2]}`);
+  assert.ok(Math.abs(flippedMesh.bbox_mm.max[2] - (-2)) < 1e-4, `Op 2 max Z should be finished top (-2), got ${flippedMesh.bbox_mm.max[2]}`);
+  const op2Dev = computeStepDeviationAnalysis(op2CadMesh, multiSetupSim, { setupIdx: 1 });
+  assert.equal(op2Dev.available, true);
+  assert.equal(op2Dev.setupIdx, 1);
+  assert.equal(op2Dev.matchPct, 100, `Op 2 matched face should score 100%, got ${op2Dev.matchPct}%`);
+  assert.equal(op2Dev.overcutPct, 0);
 
   // 8. Tool substrate separation (Plain M2 HSS vs Cobalt HSS vs Coated Carbide vs Indexable) & M80 Shop Crib
   const matIds = TOOL_MATERIALS.map((m) => m.id);
