@@ -1904,6 +1904,40 @@ function liveSymbolItems(kind, ctx, inQuotes = false) {
   return [];
 }
 
+const MILLING_MULTI_TOOL_TYPES = new Set([
+  'face_mill',
+  'flat_end_mill',
+  'bull_end_mill',
+  'ball_end_mill',
+]);
+
+function getMillingToolListCompletions(ctx) {
+  const millingTools = (ctx?.tools || []).filter((t) => MILLING_MULTI_TOOL_TYPES.has(t.type));
+  const listNames = millingTools.length > 0
+    ? millingTools.map((t) => t.name)
+    : ['rough_12', 'finish_6'];
+  const listSnippet = `[${listNames.join(', ')}]`;
+  return [
+    {
+      kind: 'choice',
+      name: 'auto',
+      badge: 'auto',
+      description: 'Automatically pick the fastest safe combination from all compatible milling tools in this program',
+    },
+    {
+      kind: 'choice',
+      name: listSnippet,
+      rawValue: listSnippet,
+      insertText: listSnippet,
+      badge: 'tool list',
+      description:
+        millingTools.length > 0
+          ? `Explicit milling tool list populated from this program (${millingTools.length} compatible milling tool${millingTools.length === 1 ? '' : 's'})`
+          : 'Explicit list of milling tools for multi-tool material removal',
+    },
+  ];
+}
+
 function getValueItemsForScope(scopeKind, key, ctx, schema, inQuotes, opName = null) {
   const wrapStr = (s) => (inQuotes ? s : `"${s}"`);
   const flavor = ctx?.flavor || 'mill_3axis';
@@ -2332,6 +2366,48 @@ function getValueItemsForScope(scopeKind, key, ctx, schema, inQuotes, opName = n
       ];
     }
 
+    if (key === 'tools' && (opName === 'pocket' || opName === 'level_rough')) {
+      return getMillingToolListCompletions(ctx);
+    }
+    if (key === 'optimize' && (opName === 'pocket' || opName === 'level_rough')) {
+      return [
+        {
+          kind: 'choice',
+          name: 'balanced',
+          badge: 'recommended',
+          description: 'Recommended: fastest total cycle time while preferring indexable face mills on wide open slabs to save endmill wear',
+        },
+        {
+          kind: 'choice',
+          name: 'fastest',
+          badge: 'policy',
+          description: 'Minimize total cycle time including tool changes',
+        },
+        {
+          kind: 'choice',
+          name: 'tool_life',
+          badge: 'policy',
+          description: 'Maximize indexable face-mill usage to reduce solid-carbide endmill wear',
+        },
+      ];
+    }
+    if (key === 'finish' && (opName === 'pocket' || opName === 'level_rough')) {
+      return [
+        {
+          kind: 'choice',
+          name: 'true',
+          badge: 'bool',
+          description: 'Auto-emit a final wall/floor finish pass after multi-tool roughing using the smallest dispatched end mill',
+        },
+        {
+          kind: 'choice',
+          name: 'false',
+          badge: 'bool',
+          description: 'Leave roughing stock allowance without an automatic finish pass (default)',
+        },
+      ];
+    }
+
     if (key === 'work_offset') {
       return ['G54', 'G55', 'G56', 'G57', 'G58', 'G59'].map((g) => ({
         kind: 'choice', name: wrapStr(g), rawValue: g, badge: 'offset', description: `Work coordinate register ${g}`,
@@ -2666,6 +2742,15 @@ export function getCompletionsAtCaret(source, caret, schema, programCtx, { force
       items = [{ kind: 'call', name: 'pin', badge: 'pin', insertText: 'pin(name: "pin_a", at: (-30mm, 0mm), dia: 8mm, height: 14mm)', description: 'Add a cylindrical dowel locating pin' }];
     } else if (lk === 'islands') {
       items = liveSymbolItems('contour', ctx, inString);
+    } else if (lk === 'tools') {
+      const millingTools = (ctx?.tools || []).filter((t) => MILLING_MULTI_TOOL_TYPES.has(t.type));
+      const pool = millingTools.length > 0 ? millingTools : (ctx?.tools || []);
+      items = pool.map((t) => ({
+        kind: 'symbol',
+        name: t.name,
+        badge: t.type,
+        description: `Declared milling tool (${t.type})`,
+      }));
     } else if (lk === 'open_sides') {
       const wrapStr = (s) => (inString ? s : `"${s}"`);
       items = ['+x', '-x', '+y', '-y'].map((s) => ({
@@ -3032,7 +3117,7 @@ export function getCompletionsAtCaret(source, caret, schema, programCtx, { force
           desc: pr.description || `Set ${pr.name} (${pr.unit_type || 'value'})`,
           triggerValues: Boolean(
             (Array.isArray(pr.choices) && pr.choices.length > 0) ||
-            ['tool', 'from_tool', 'prev_tool', 'probe_tool', 'contour', 'boundary', 'profile', 'coolant', 'side', 'entry', 'lead_in', 'lead_out', 'xy', 'rotation', 'z', 'seed', 'work_offset', 'action', 'from_datum'].includes(pr.name)
+            ['tool', 'tools', 'optimize', 'finish', 'from_tool', 'prev_tool', 'probe_tool', 'contour', 'boundary', 'profile', 'coolant', 'side', 'entry', 'lead_in', 'lead_out', 'xy', 'rotation', 'z', 'seed', 'work_offset', 'action', 'from_datum'].includes(pr.name)
           ),
         }));
         if (FEATURE_OPS_WITH_DATUM_TAG.has(opName) && !paramDefs.some((p) => p.name === 'datum_tag')) {
@@ -3071,7 +3156,7 @@ export function getCompletionsAtCaret(source, caret, schema, programCtx, { force
           desc: pr.description || `Set ${pr.name} (${pr.unit_type || 'value'})`,
           triggerValues: Boolean(
             (Array.isArray(pr.choices) && pr.choices.length > 0) ||
-            ['tool', 'from_tool', 'prev_tool', 'probe_tool', 'contour', 'boundary', 'profile', 'coolant', 'side', 'entry', 'lead_in', 'lead_out', 'xy', 'rotation', 'z', 'seed', 'work_offset', 'action', 'from_datum'].includes(pr.name)
+            ['tool', 'tools', 'optimize', 'finish', 'from_tool', 'prev_tool', 'probe_tool', 'contour', 'boundary', 'profile', 'coolant', 'side', 'entry', 'lead_in', 'lead_out', 'xy', 'rotation', 'z', 'seed', 'work_offset', 'action', 'from_datum'].includes(pr.name)
           ),
         }));
         if (FEATURE_OPS_WITH_DATUM_TAG.has(activeFrame.opName) && !paramDefs.some((p) => p.name === 'datum_tag')) {
@@ -3198,6 +3283,10 @@ const VALUE_DOCS = {
   guided_macro: 'Guided operator datum pickup macro (#3006 prompt + #5021-#5023 capture -> G10 L2 work offset update). Default fallback when no touch_probe is declared.',
   batched: 'Dependency-safe tool batching that groups compatible cuts per tool to minimize ATC tool changes (ClearNC default).',
   strict: 'Preserve exact written feature-by-feature step order without tool-change batching.',
+  auto: 'Automatic ClearNC selection — chooses the fastest safe multi-tool combination, strategy, or parameters based on geometry and tool crib.',
+  balanced: 'Multi-tool policy (recommended): fastest total cycle time while preferring indexable face mills on wide open slabs to save endmill wear.',
+  fastest: 'Multi-tool policy: minimize total cycle time including tool changes.',
+  tool_life: 'Multi-tool policy: maximize indexable face-mill usage to reduce solid-carbide endmill wear.',
   renishaw: 'Renishaw Inspection Plus probing macro family (G65 P9810 / P9811 / P9812 / P9814).',
   mitsubishi: 'Mitsubishi M80 / M700 controller probing macro family.',
   fanuc: 'Fanuc Macro B probing dialect.',
@@ -3659,7 +3748,7 @@ export function resolveHoverInfo(source, offset, schema = null, defs = null, fla
           tokenEnd: e,
         };
       }
-      const opSchema = schema ? findOperationSchema(schema, af.opName, effFlavor) : null;
+      const opSchema = findOperationSchema(schema, af.opName, effFlavor);
       const pr = opSchema?.params?.find((p) => p.name === ident);
       if (pr) {
         return {

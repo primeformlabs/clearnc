@@ -62,6 +62,9 @@ import {
   computeAutoAllImpactSummary,
   computeOpWhatIfComparison,
   updateHealthTabBadge,
+  extractMultiToolPlans,
+  matchMultiToolPlansForStep,
+  renderTimelineMultiToolChipHtml,
 } from './clearnc-health.js?v=0.26.1';
 import {
   stripRedundantSetupPrefix,
@@ -4087,6 +4090,10 @@ export class ClearNCStudioElement extends HTMLElement {
     return await resp.json();
   }
 
+  _getMultiToolPlans() {
+    return extractMultiToolPlans(this.lastCompile, this.lastSimulation);
+  }
+
   _renderHealth(report) {
     this._dirtyPanels.health = false;
     this._updateHealthBadge(report);
@@ -4094,7 +4101,8 @@ export class ClearNCStudioElement extends HTMLElement {
       this.healthPanel.setReport(
         report,
         this.lastCompile?.auto_defaults_audit || null,
-        this._buildSetupMetaMap()
+        this._buildSetupMetaMap(),
+        this._getMultiToolPlans()
       );
     }
   }
@@ -5685,8 +5693,9 @@ export class ClearNCStudioElement extends HTMLElement {
     const allStepsExpanded =
       allStepKeys.length > 0 && allStepKeys.every((k) => this._timelineExpandedSteps.has(k));
     const canExpandMore = anyGroupCollapsed || !allStepsExpanded;
+    const multiToolPlans = this._getMultiToolPlans();
 
-    const renderStepCardHtml = (sm) => {
+    const renderStepCardHtml = (sm, su = null) => {
       const isSelected =
         this.selectedTrace &&
         this.selectedTrace.setup_index === sm.setupIndex &&
@@ -5708,6 +5717,12 @@ export class ClearNCStudioElement extends HTMLElement {
           ? `<span class="step-duration" title="Estimated step time: ${formatCycleTime(sm.stepSec)}${sharePct != null ? ` (${sharePct}% of total cycle)` : ''}">${formatCycleTime(sm.stepSec)}</span>`
           : '';
       const opsCount = sm.ops.length;
+      const stepMtpPlans =
+        multiToolPlans.length > 0 ? matchMultiToolPlansForStep(multiToolPlans, sm, su) : [];
+      const mtpChipsHtml =
+        stepMtpPlans.length > 0
+          ? `<div class="tl-mtp-list">${stepMtpPlans.map((p) => renderTimelineMultiToolChipHtml(p)).join('')}</div>`
+          : '';
 
       const opsListHtml =
         isStepExpanded && opsCount > 0
@@ -5771,6 +5786,7 @@ export class ClearNCStudioElement extends HTMLElement {
               ${ncBadge}
             </div>
           </div>
+          ${mtpChipsHtml}
           ${opsListHtml}
         </div>
       `;
@@ -5837,13 +5853,13 @@ export class ClearNCStudioElement extends HTMLElement {
                         ${sg.cycleS > 0 ? `<span class="step-duration">${escapeHtml(formatCycleTime(sg.cycleS))}</span>` : ''}
                       </span>
                     </button>
-                    ${isStageCollapsed ? '' : `<div class="step-cards">${sg.steps.map(renderStepCardHtml).join('')}</div>`}
+                    ${isStageCollapsed ? '' : `<div class="step-cards">${sg.steps.map((st) => renderStepCardHtml(st, su)).join('')}</div>`}
                   </div>
                 `;
               })
               .join('');
           } else {
-            innerHtml = `<div class="step-cards">${su.steps.map(renderStepCardHtml).join('')}</div>`;
+            innerHtml = `<div class="step-cards">${su.steps.map((st) => renderStepCardHtml(st, su)).join('')}</div>`;
           }
         }
 
@@ -5969,10 +5985,27 @@ export class ClearNCStudioElement extends HTMLElement {
       });
     });
 
+    // Multi-Tool Plan inline chip click -> highlight & scroll to source_line in editor
+    this.timelineListEl.querySelectorAll('[data-action="tl-mtp-jump"]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const ln = Number(btn.dataset.line);
+        if (ln > 0 && this.editor) {
+          if (this._layout === 'visual') {
+            this._layout = 'both';
+            this._applyLayout({ save: true });
+          }
+          this.editor.scrollToLine(ln, { focus: this._mode === 'edit', col: 1 });
+          this.editor.setHighlightRange({ start: ln, end: ln });
+          this._syncVisualizerFocusedLine(ln);
+        }
+      });
+    });
+
     // Wire click events on step cards
     this.timelineListEl.querySelectorAll('.step-card').forEach((card) => {
       card.addEventListener('click', (e) => {
-        if (e.target.closest('[data-action="tl-toggle-step-ops"], [data-action="tl-select-op"]')) return;
+        if (e.target.closest('[data-action="tl-toggle-step-ops"], [data-action="tl-select-op"], [data-action="tl-mtp-jump"]')) return;
         const setupIndex = Number(card.dataset.setupIdx);
         const stepIndex = Number(card.dataset.stepIdx);
         const sourceLine = Number(card.dataset.sourceLine);
@@ -5980,7 +6013,7 @@ export class ClearNCStudioElement extends HTMLElement {
         this._selectStep(setupIndex, stepIndex, sourceLine, { openGcode: clickedNcBadge });
       });
       card.addEventListener('dblclick', (e) => {
-        if (e.target.closest('[data-action="tl-toggle-step-ops"], [data-action="tl-select-op"]')) return;
+        if (e.target.closest('[data-action="tl-toggle-step-ops"], [data-action="tl-select-op"], [data-action="tl-mtp-jump"]')) return;
         const setupIndex = Number(card.dataset.setupIdx);
         const stepIndex = Number(card.dataset.stepIdx);
         const sourceLine = Number(card.dataset.sourceLine);
