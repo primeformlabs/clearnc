@@ -32,6 +32,7 @@ pub mod lathe_path;
 pub mod lexer;
 pub mod machines;
 pub mod motion;
+pub mod multi_tool_planner;
 pub mod op2_stock_clip;
 pub mod optimizer;
 pub mod parser;
@@ -107,6 +108,9 @@ pub use motion::{
     SoftJawSpec, SourceMap, ThreadCycleMode, ToolSetupOptions, ToolSlot, ToolingMap, TraceEntry,
     CANONICAL_FLIP_MODES, CANONICAL_ORIENT_MODES,
 };
+pub use multi_tool_planner::{
+    MultiToolDispatchEntry, MultiToolPlanSummary, MultiToolPolicy, MultiToolSkipEntry,
+};
 pub use optimizer::{optimize_program, OptimizationSummary};
 pub use parser::{parse, ParseError};
 pub use pretty::format_program;
@@ -163,6 +167,8 @@ pub struct CompileResult {
     pub auto_defaults_audit: Option<AutoDefaultsAudit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setup_card: Option<PreFlightSetupCard>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub multi_tool_plans: Vec<MultiToolPlanSummary>,
 }
 
 /// Validate a [`ProgramAst`] directly in memory without reparsing text.
@@ -174,7 +180,7 @@ pub fn validate_ast_for_controller(
     ast: &ProgramAst,
     controller: Option<&str>,
 ) -> (ValidationReport, ExpandedProgram) {
-    let (report, expanded, _, _) = validate_ast_for_controller_with_auto(ast, controller);
+    let (report, expanded, _, _, _) = validate_ast_for_controller_with_auto(ast, controller);
     (report, expanded)
 }
 
@@ -186,10 +192,13 @@ fn validate_ast_for_controller_with_auto(
     ExpandedProgram,
     Vec<AutoDerivedOp>,
     Option<AutoDefaultsAudit>,
+    Vec<MultiToolPlanSummary>,
 ) {
     let mut report = ValidationReport::default();
     let mut expanded = expander::expand_program(ast, &mut report);
     let machine = controller.and_then(machines::resolve_machine);
+    let multi_tool_plans =
+        multi_tool_planner::plan_multi_tool_ops(&mut expanded, machine.as_ref(), &mut report);
     let pre_auto = expanded.clone();
     let auto_ops = auto_params::apply_auto_params(&mut expanded, machine.as_ref());
     let defaults_audit = auto_params::audit_program_defaults_with_context(
@@ -199,7 +208,7 @@ fn validate_ast_for_controller_with_auto(
         Some(&auto_ops),
     );
     validator::validate_program_for_machine(&expanded, machine.as_ref(), &mut report);
-    (report, expanded, auto_ops, Some(defaults_audit))
+    (report, expanded, auto_ops, Some(defaults_audit), multi_tool_plans)
 }
 
 pub fn validate_source(source: &str) -> (ValidationReport, Option<ExpandedProgram>) {
@@ -210,7 +219,7 @@ pub fn validate_source_for_controller(
     source: &str,
     controller: Option<&str>,
 ) -> (ValidationReport, Option<ExpandedProgram>) {
-    let (report, expanded, _, _) = validate_source_for_controller_with_auto(source, controller);
+    let (report, expanded, _, _, _) = validate_source_for_controller_with_auto(source, controller);
     (report, expanded)
 }
 
@@ -222,17 +231,20 @@ fn validate_source_for_controller_with_auto(
     Option<ExpandedProgram>,
     Vec<AutoDerivedOp>,
     Option<AutoDefaultsAudit>,
+    Vec<MultiToolPlanSummary>,
 ) {
     let mut report = ValidationReport::default();
     let ast = match parse(source) {
         Ok(a) => a,
         Err(e) => {
             report.add_error("CNC-SYN", "syntax_error", e.message, Some(e.span), None, None, None);
-            return (report, None, Vec::new(), None);
+            return (report, None, Vec::new(), None, Vec::new());
         }
     };
     let mut expanded = expander::expand_program(&ast, &mut report);
     let machine = controller.and_then(machines::resolve_machine);
+    let multi_tool_plans =
+        multi_tool_planner::plan_multi_tool_ops(&mut expanded, machine.as_ref(), &mut report);
     let pre_auto = expanded.clone();
     let auto_ops = auto_params::apply_auto_params(&mut expanded, machine.as_ref());
     let defaults_audit = auto_params::audit_program_defaults_with_context(
@@ -242,7 +254,7 @@ fn validate_source_for_controller_with_auto(
         Some(&auto_ops),
     );
     validator::validate_program_for_machine(&expanded, machine.as_ref(), &mut report);
-    (report, Some(expanded), auto_ops, Some(defaults_audit))
+    (report, Some(expanded), auto_ops, Some(defaults_audit), multi_tool_plans)
 }
 
 pub fn simulate_ast(
@@ -336,14 +348,38 @@ pub fn simulate_source_with_pickup_mode(
     Option<ExpandedProgram>,
     Option<OptimizationSummary>,
 ) {
-    let (mut report, expanded_opt) = validate_source(source);
+    let (report, sim, exp, opt, _) = simulate_source_with_pickup_mode_and_plans(
+        source,
+        optimize_tool_changes,
+        resolution,
+        has_probe,
+        pickup_mode,
+    );
+    (report, sim, exp, opt)
+}
+
+pub fn simulate_source_with_pickup_mode_and_plans(
+    source: &str,
+    optimize_tool_changes: Option<bool>,
+    resolution: Option<&str>,
+    has_probe: Option<bool>,
+    pickup_mode: Option<&str>,
+) -> (
+    ValidationReport,
+    Option<SimulationResult>,
+    Option<ExpandedProgram>,
+    Option<OptimizationSummary>,
+    Vec<MultiToolPlanSummary>,
+) {
+    let (mut report, expanded_opt, _, _, multi_tool_plans) =
+        validate_source_for_controller_with_auto(source, None);
     let Some(expanded) = expanded_opt else {
-        return (report, None, None, None);
+        return (report, None, None, None, multi_tool_plans);
     };
     if expanded.setups.is_empty()
         || !matches!(expanded.flavor.as_str(), "lathe" | "mill_3axis" | "mill_5axis" | "mill_turn")
     {
-        return (report, None, Some(expanded), None);
+        return (report, None, Some(expanded), None, multi_tool_plans);
     }
     let staged = workholding_stages::distribute_multistage_program(&expanded);
     let (optimized, opt_summary) = optimizer::optimize_program(&staged, optimize_tool_changes);
@@ -365,7 +401,7 @@ pub fn simulate_source_with_pickup_mode(
     }
     let sim = simulate::simulate_program_with_resolution(&optimized, &plan, SimResolution::from_opt(resolution));
     sim.append_diagnostics(&mut report);
-    (report, Some(sim), Some(optimized), Some(opt_summary))
+    (report, Some(sim), Some(optimized), Some(opt_summary), multi_tool_plans)
 }
 
 pub fn compile_program(
@@ -438,9 +474,18 @@ pub fn compile_program_with_all_options(
 /// Compile a [`ProgramAst`] directly in memory with full v2 [`CompileOptions`]
 /// (decoupled T/H/D `ToolingMap`, `G52` shifts, `G76` threading, soft-jaw sub-programs, etc.).
 pub fn compile_ast(ast: &ProgramAst, options: &CompileOptions) -> CompileResult {
-    let (report, expanded, auto_ops, auto_defaults_audit) =
+    let (report, expanded, auto_ops, auto_defaults_audit, multi_tool_plans) =
         validate_ast_for_controller_with_auto(ast, options.controller.as_deref());
-    compile_expanded(expanded, report, auto_ops, auto_defaults_audit, options, None, None)
+    compile_expanded(
+        expanded,
+        report,
+        auto_ops,
+        auto_defaults_audit,
+        multi_tool_plans,
+        options,
+        None,
+        None,
+    )
 }
 
 /// Compile ClearNC source text with full v2 [`CompileOptions`].
@@ -455,7 +500,7 @@ pub fn compile_program_with_config_and_pickup(
     has_probe: Option<bool>,
     pickup_mode: Option<&str>,
 ) -> CompileResult {
-    let (report, expanded_opt, auto_ops, auto_defaults_audit) =
+    let (report, expanded_opt, auto_ops, auto_defaults_audit, multi_tool_plans) =
         validate_source_for_controller_with_auto(source, options.controller.as_deref());
     let Some(expanded) = expanded_opt else {
         return CompileResult {
@@ -476,9 +521,19 @@ pub fn compile_program_with_config_and_pickup(
             auto_derived_ops: Vec::new(),
             auto_defaults_audit: None,
             setup_card: None,
+            multi_tool_plans,
         };
     };
-    compile_expanded(expanded, report, auto_ops, auto_defaults_audit, options, has_probe, pickup_mode)
+    compile_expanded(
+        expanded,
+        report,
+        auto_ops,
+        auto_defaults_audit,
+        multi_tool_plans,
+        options,
+        has_probe,
+        pickup_mode,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -555,11 +610,13 @@ fn macro_free_pickup(
     Some(PickupMode::Manual)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compile_expanded(
     expanded: ExpandedProgram,
     mut report: ValidationReport,
     auto_derived_ops: Vec<AutoDerivedOp>,
     auto_defaults_audit: Option<AutoDefaultsAudit>,
+    multi_tool_plans: Vec<MultiToolPlanSummary>,
     options: &CompileOptions,
     has_probe: Option<bool>,
     pickup_mode: Option<&str>,
@@ -634,6 +691,7 @@ fn compile_expanded(
                     auto_derived_ops,
                     auto_defaults_audit,
                     setup_card: card,
+                    multi_tool_plans,
                 };
             }
             let post_res = if options.lathe_post.split_setups {
@@ -721,6 +779,7 @@ fn compile_expanded(
                         auto_derived_ops,
                         auto_defaults_audit,
                         setup_card: card,
+                        multi_tool_plans,
                     }
                 }
                 Err(msg) => {
@@ -751,6 +810,7 @@ fn compile_expanded(
                         auto_derived_ops,
                         auto_defaults_audit,
                         setup_card: card,
+                        multi_tool_plans,
                     }
                 }
             }
@@ -821,6 +881,7 @@ fn compile_expanded(
                     auto_derived_ops,
                     auto_defaults_audit,
                     setup_card: card,
+                    multi_tool_plans,
                 };
             }
             match post_mill3::post_mill3_with_options(
@@ -896,6 +957,7 @@ fn compile_expanded(
                         auto_derived_ops,
                         auto_defaults_audit,
                         setup_card: card,
+                        multi_tool_plans,
                     }
                 }
                 Err(msg) => {
@@ -926,6 +988,7 @@ fn compile_expanded(
                         auto_derived_ops,
                         auto_defaults_audit,
                         setup_card: card,
+                        multi_tool_plans,
                     }
                 }
             }
@@ -987,6 +1050,7 @@ fn compile_expanded(
                     auto_derived_ops,
                     auto_defaults_audit,
                     setup_card: card,
+                    multi_tool_plans,
                 };
             }
             match post_mill5::post_mill5_with_tooling_map(
@@ -1061,6 +1125,7 @@ fn compile_expanded(
                         auto_derived_ops,
                         auto_defaults_audit,
                         setup_card: card,
+                        multi_tool_plans,
                     }
                 }
                 Err(msg) => {
@@ -1091,6 +1156,7 @@ fn compile_expanded(
                         auto_derived_ops,
                         auto_defaults_audit,
                         setup_card: card,
+                        multi_tool_plans,
                     }
                 }
             }
@@ -1151,6 +1217,7 @@ fn compile_expanded(
                     auto_derived_ops,
                     auto_defaults_audit,
                     setup_card: card,
+                    multi_tool_plans,
                 };
             }
             match post_millturn::post_millturn(
@@ -1225,6 +1292,7 @@ fn compile_expanded(
                         auto_derived_ops,
                         auto_defaults_audit,
                         setup_card: card,
+                        multi_tool_plans,
                     }
                 }
                 Err(msg) => {
@@ -1255,6 +1323,7 @@ fn compile_expanded(
                         auto_derived_ops,
                         auto_defaults_audit,
                         setup_card: card,
+                        multi_tool_plans,
                     }
                 }
             }
@@ -1281,6 +1350,7 @@ fn compile_expanded(
                 auto_derived_ops,
                 auto_defaults_audit,
                 setup_card: None,
+                multi_tool_plans,
             }
         }
     }

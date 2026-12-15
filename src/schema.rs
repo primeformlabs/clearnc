@@ -505,7 +505,10 @@ pub fn build_schema() -> ClearncSchema {
             "roughing",
             "Z-level roughing for deep 3D cavities or stepped stock removal",
             vec![
-                p("tool", "tool_ref", true, Some("rough_12"), "rough_12", "Roughing end mill declared in tools block", &[]),
+                p("tool", "tool_ref", false, Some("rough_12"), "rough_12", "Roughing end mill declared in tools block (omit when using multi-tool 'tools')", &[]),
+                p("tools", "tool_list | auto", false, None, "[face_63, rough_12, finish_6]", "Multi-tool material removal pool: list of compatible milling tools or 'auto' to pool all compatible milling cutters in the program", &["auto"]),
+                p("optimize", "enum", false, Some("balanced"), "balanced", "Multi-tool selection policy: balanced (default: fastest cycle time while preferring indexable face mills on wide open slabs to save endmill wear), fastest, or tool_life", &["balanced", "fastest", "tool_life"]),
+                p("finish", "bool", false, Some("false"), "false", "When true, automatically appends a full-depth finish wall pass (profile_inside) using the smallest qualifying finishing endmill", &["true", "false"]),
                 p("boundary", "contour_ref", false, Some("main_pocket"), "main_pocket", "Optional containment contour name", &[]),
                 p("z_top", "mm", true, Some("0mm"), "0mm", "Top Z level of roughing band", &[]),
                 p("z_bottom", "mm", true, Some("-10mm"), "-10mm", "Bottom Z level of roughing band", &[]),
@@ -532,7 +535,10 @@ pub fn build_schema() -> ClearncSchema {
             "pocketing",
             "Clear a closed 2D pocket boundary with optional islands and helical/ramp entry",
             vec![
-                p("tool", "tool_ref", true, Some("rough_12"), "rough_12", "End mill declared in tools block", &[]),
+                p("tool", "tool_ref", false, Some("rough_12"), "rough_12", "End mill declared in tools block (omit when using multi-tool 'tools')", &[]),
+                p("tools", "tool_list | auto", false, None, "[face_63, rough_12, finish_6]", "Multi-tool material removal pool: list of compatible milling tools or 'auto' to pool all compatible milling cutters in the program", &["auto"]),
+                p("optimize", "enum", false, Some("balanced"), "balanced", "Multi-tool selection policy: balanced (default: fastest cycle time while preferring indexable face mills on wide open slabs to save endmill wear), fastest, or tool_life", &["balanced", "fastest", "tool_life"]),
+                p("finish", "bool", false, Some("false"), "false", "When true, automatically appends a full-depth finish wall pass (profile_inside) using the smallest qualifying finishing endmill", &["true", "false"]),
                 p("boundary", "contour_ref", true, Some("main_pocket"), "main_pocket", "Closed pocket contour declared in a contour block", &[]),
                 p("islands", "contour_list", false, Some("[]"), "[]", "Optional list of island contours to leave standing", &[]),
                 p("z_top", "mm", true, Some("0mm"), "0mm", "Pocket top Z level", &[]),

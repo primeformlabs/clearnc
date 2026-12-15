@@ -26,11 +26,12 @@ use crate::motion::{
     tooling_map_from_pockets, CompileOptions, LathePostOptions, Mill3PostOptions, ToolSetupOptions,
     ToolingMap,
 };
+use crate::multi_tool_planner::MultiToolPlanSummary;
 use crate::optimizer::OptimizationSummary;
 use crate::schema::build_schema;
 use crate::simulate::SimulationResult;
 use crate::{
-    compile_program_with_config_and_pickup, parse, simulate_source_with_pickup_mode,
+    compile_program_with_config_and_pickup, parse, simulate_source_with_pickup_mode_and_plans,
     validate_source,
 };
 
@@ -222,6 +223,8 @@ pub struct SimulateResponse {
     pub simulation: Option<SimulationResult>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub optimization: Option<OptimizationSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub multi_tool_plans: Vec<MultiToolPlanSummary>,
 }
 
 pub fn resolve_examples_dir(web_dir: &Path) -> PathBuf {
@@ -383,13 +386,14 @@ pub fn handle_http_request(req: &HttpRequest, cfg: &ServerConfig) -> HttpRespons
                 Ok(r) => r,
                 Err(e) => return HttpResponse::error(400, "Bad Request", format!("Invalid JSON body: {e}")),
             };
-            let (report, sim_opt, exp_opt, opt_summary) = simulate_source_with_pickup_mode(
-                &body_req.source,
-                body_req.optimize_tool_changes,
-                body_req.resolution.as_deref(),
-                body_req.has_probe,
-                body_req.pickup_mode.as_deref(),
-            );
+            let (report, sim_opt, exp_opt, opt_summary, multi_tool_plans) =
+                simulate_source_with_pickup_mode_and_plans(
+                    &body_req.source,
+                    body_req.optimize_tool_changes,
+                    body_req.resolution.as_deref(),
+                    body_req.has_probe,
+                    body_req.pickup_mode.as_deref(),
+                );
             let ok = report.ok() && sim_opt.as_ref().is_none_or(|s| s.ok);
             let resp = SimulateResponse {
                 ok,
@@ -398,6 +402,7 @@ pub fn handle_http_request(req: &HttpRequest, cfg: &ServerConfig) -> HttpRespons
                 validation: report,
                 simulation: sim_opt,
                 optimization: opt_summary,
+                multi_tool_plans,
             };
             HttpResponse::json(200, "OK", &resp)
         }

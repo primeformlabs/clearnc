@@ -55,7 +55,8 @@ const MILLTURN_HOLE_OPS: &[&str] = &[
 
 const KNOWN_TOOL_TYPES: &[&str] = &[
     "od_turn", "id_bore", "od_groove", "id_groove", "face_groove", "od_thread", "id_thread", "part_off",
-    "face_mill", "flat_end_mill", "ball_end_mill", "bull_nose_end_mill", "chamfer_mill",
+    "face_mill", "shell_mill", "fly_cutter",
+    "flat_end_mill", "roughing_end_mill", "ball_end_mill", "bull_nose_end_mill", "bullnose_end_mill", "chamfer_mill",
     "engraver", "t_slot_cutter", "keyseat_cutter",
     "spot_drill", "center_drill", "twist_drill", "indexable_drill", "u_drill",
     "countersink", "rigid_tap", "tap", "thread_mill", "reamer", "bore_head", "touch_probe", "bar_stop",
@@ -201,7 +202,7 @@ pub(crate) fn allowed_op_keys(kind: &str) -> Option<&'static [&'static str]> {
             "stages", "skip_stages",
         ]),
         "pocket" => Some(&[
-            "tool", "boundary", "contour", "islands", "z_top", "z_bottom", "depth",
+            "tool", "tools", "optimize", "finish", "boundary", "contour", "islands", "z_top", "z_bottom", "depth",
             "step_down", "equal_z_steps", "step_over", "strategy", "open_sides", "micro_lift", "max_engagement", "chip_thinning",
             "entry", "leave_wall", "leave_floor", "plunge_feed",
             "comp_mode", "verify_size", "in_process_probe", "speed", "feed", "coolant", "datum_tag", "datum_tags",
@@ -247,8 +248,8 @@ pub(crate) fn allowed_op_keys(kind: &str) -> Option<&'static [&'static str]> {
             "stages", "skip_stages",
         ]),
         "level_rough" => Some(&[
-            "tool", "boundary", "contour", "islands", "z_top", "z_bottom", "step_down",
-            "step_over", "leave_stock", "leave_wall", "leave_floor", "entry", "moves",
+            "tool", "tools", "optimize", "finish", "boundary", "contour", "islands", "z_top", "z_bottom", "depth", "step_down",
+            "step_over", "strategy", "open_sides", "leave_stock", "leave_wall", "leave_floor", "entry", "moves",
             "speed", "feed", "coolant", "stages", "skip_stages",
         ]),
         "surface_finish" => Some(&[
@@ -315,10 +316,16 @@ fn allowed_tool_types_for_op(op_kind: &str, op: &ExpandedOp) -> Option<&'static 
         "circle_mill" => Some(&["flat_end_mill", "bull_nose_end_mill"]),
         "tap" => Some(&["rigid_tap", "tap"]),
         "thread_mill" => Some(&["thread_mill"]),
-        "face_mill" => Some(&["face_mill", "flat_end_mill", "bull_nose_end_mill"]),
-        "pocket" => Some(&["face_mill", "flat_end_mill", "ball_end_mill", "bull_nose_end_mill"]),
+        "face_mill" => Some(&[
+            "face_mill", "shell_mill", "fly_cutter",
+            "flat_end_mill", "roughing_end_mill", "bull_nose_end_mill", "bullnose_end_mill",
+        ]),
+        "pocket" => Some(&[
+            "face_mill", "shell_mill", "fly_cutter",
+            "flat_end_mill", "roughing_end_mill", "ball_end_mill", "bull_nose_end_mill", "bullnose_end_mill",
+        ]),
         "rest_pocket" | "profile_outside" | "profile_inside" | "slot" | "level_rough" => {
-            Some(&["flat_end_mill", "ball_end_mill", "bull_nose_end_mill"])
+            Some(&["flat_end_mill", "roughing_end_mill", "ball_end_mill", "bull_nose_end_mill", "bullnose_end_mill"])
         }
         "surface_finish" | "sampled_surface" | "sampled_5axis" => {
             Some(&["ball_end_mill", "flat_end_mill", "bull_nose_end_mill"])
@@ -11622,6 +11629,13 @@ fn validate_mill3(
                     }
                 }
 
+                if op.fields.get("_mt_invalid").and_then(EvalVal::as_bool) == Some(true)
+                    || crate::multi_tool_planner::is_multi_tool_op(op)
+                {
+                    validate_op_unknown_keys(op, s_title, st_title, report);
+                    continue;
+                }
+
                 let tool_name = op.fields.get("tool").and_then(EvalVal::as_str).unwrap_or("");
                 let Some(tool) = prog.tools.get(tool_name) else {
                     report.add_error(
@@ -12088,11 +12102,23 @@ fn validate_mill3(
                     }
                 }
                 if let Some(fl) = flute_len {
+                    let is_indexable_fm_open_pocket = op.kind == "pocket"
+                        && crate::adaptive_mill::tool_is_indexable_face_mill(tool)
+                        && q_val(op.fields.get("step_down"), &[Dimension::Length])
+                            .is_some_and(|sd| sd <= fl + 1e-6)
+                        && (op.fields.contains_key("open_sides")
+                            || crate::adaptive_mill::is_geom_open_pocket(
+                                prog,
+                                setup,
+                                op,
+                                tool_dia_opt.unwrap_or(50.0),
+                            ));
                     if matches!(
                         op.kind.as_str(),
                         "pocket" | "rest_pocket" | "profile_outside" | "profile_inside" | "slot" | "surface_finish"
                     ) && cut_depth > fl + 1e-6
                         && !has_relieved_neck
+                        && !is_indexable_fm_open_pocket
                     {
                         report.add_error(
                             "CNC-M05",
@@ -14497,6 +14523,13 @@ fn validate_mill5(
                     }
                 }
 
+                if op.fields.get("_mt_invalid").and_then(EvalVal::as_bool) == Some(true)
+                    || crate::multi_tool_planner::is_multi_tool_op(op)
+                {
+                    validate_op_unknown_keys(op, s_title, st_title, report);
+                    continue;
+                }
+
                 let tool_name = op.fields.get("tool").and_then(EvalVal::as_str).unwrap_or("");
                 let Some(tool) = prog.tools.get(tool_name) else {
                     report.add_error(
@@ -15418,6 +15451,13 @@ fn validate_millturn(
                             );
                         }
                     }
+                }
+
+                if op.fields.get("_mt_invalid").and_then(EvalVal::as_bool) == Some(true)
+                    || crate::multi_tool_planner::is_multi_tool_op(op)
+                {
+                    validate_op_unknown_keys(op, s_title, st_title, report);
+                    continue;
                 }
 
                 let tool_name = op.fields.get("tool").and_then(EvalVal::as_str).unwrap_or("");
