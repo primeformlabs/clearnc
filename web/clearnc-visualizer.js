@@ -3409,6 +3409,7 @@ const VIZ_MOBILE_CSS = `
 }
 .viz-root[data-mobile="true"] .viz-controls [data-action="prev-step"],
 .viz-root[data-mobile="true"] .viz-controls [data-action="next-step"],
+.viz-root[data-mobile="true"] .viz-controls [data-toggle="autopause"],
 .viz-root[data-mobile="true"] .viz-step-lbl,
 .viz-root[data-mobile="true"] .viz-controls [data-el="speed"] {
   display: none;
@@ -3866,7 +3867,6 @@ export class ClearNCVisualizer {
             <button type="button" class="viz-btn" data-toggle="targetcad" data-el="target-cad-btn" style="display:none;" title="Overlay the original imported STEP geometry over ClearNC's machined output (off by default)">STEP Overlay</button>
             <button type="button" class="viz-btn" data-toggle="stepdiff" data-el="step-diff-btn" style="display:none;" title="Highlight only mismatched STEP surfaces in red over ClearNC's machined solid">STEP Diff</button>
             <button type="button" class="viz-btn active" data-toggle="diagnostics" data-el="diag-toggle-btn" style="display:none;" title="Toggle 2D/3D diagnostic pins and collision-zone overlays">Issues</button>
-            <button type="button" class="viz-btn" data-toggle="autopause" title="Automatically pause playback at M00 operator checkpoints">Auto-Pause</button>
           </div>
           <div class="viz-m-extra-opts" data-el="viz-m-extra-opts">
             <button type="button" class="viz-btn" data-m-extra="heatmap" style="display:none;">Compare Heatmap</button>
@@ -3995,7 +3995,7 @@ export class ClearNCVisualizer {
               <span>Layers</span>
               <span class="viz-m-pill-dot" aria-hidden="true"></span>
             </button>
-            <button type="button" class="viz-m-thumb-pill" data-m-act="job-pill" title="Job, Multi-Stage, M01 &amp; Recovery">
+            <button type="button" class="viz-m-thumb-pill" data-m-act="job-pill" title="Job, Multi-Stage &amp; Recovery">
               <span>Job</span>
               <span class="viz-m-pill-badge" data-el="m-job-badge"></span>
             </button>
@@ -4007,6 +4007,7 @@ export class ClearNCVisualizer {
             <button type="button" class="viz-btn viz-play-btn" data-action="play" title="Play / Pause simulation">&#9654; Play</button>
             <button type="button" class="viz-btn" data-action="prev-step" title="Previous step">&laquo;<span class="viz-step-lbl"> Step</span></button>
             <button type="button" class="viz-btn" data-action="next-step" title="Next step"><span class="viz-step-lbl">Step </span>&raquo;</button>
+            <button type="button" class="viz-btn viz-autopause-btn" data-toggle="autopause" aria-pressed="false" title="Automatically pause playback at operator checkpoints">Auto-Pause</button>
             <select class="viz-select" data-el="speed" title="Playback speed">
               <option value="0.5">0.5x</option>
               <option value="1" selected>1x</option>
@@ -4666,6 +4667,7 @@ export class ClearNCVisualizer {
         } else if (key === 'autopause') {
           this.autoPause = !this.autoPause;
           desktopBtn?.classList.toggle('active', this.autoPause);
+          desktopBtn?.setAttribute('aria-pressed', this.autoPause ? 'true' : 'false');
           this._syncCheckpointPanel();
         } else if (key === 'profiles') {
           this.showProfiles = !this.showProfiles;
@@ -5007,6 +5009,7 @@ export class ClearNCVisualizer {
         } else if (key === 'autopause') {
           this.autoPause = !this.autoPause;
           btn.classList.toggle('active', this.autoPause);
+          btn.setAttribute('aria-pressed', this.autoPause ? 'true' : 'false');
           this._syncCheckpointPanel();
           this._syncMobileLayersBadge();
         }
