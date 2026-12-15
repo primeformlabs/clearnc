@@ -2678,6 +2678,406 @@ function renderCycleBreakdownChart(ops, totalCycleS, selectedIdx, filterSummary 
   `;
 }
 
+/* ===== MULTI-TOOL PLAN TRANSPARENCY CARD & TIMELINE CHIP ===== */
+
+const MULTI_TOOL_POLICY_LABELS = {
+  balanced: 'Balanced',
+  fastest: 'Fastest',
+  tool_life: 'Tool Life',
+};
+
+const MULTI_TOOL_ROLE_LABELS = {
+  bulk_face: 'Bulk Face',
+  hem_rough: 'HEM Rough',
+  rough: 'Rough',
+  pocket_rough: 'Pocket Rough',
+  rest_rough: 'Rest Rough',
+  rest_corners: 'Rest Corners',
+  finish_wall: 'Finish Wall',
+  finish_pass: 'Finish Pass',
+  finish: 'Finish',
+  semi_finish: 'Semi-Finish',
+};
+
+const MULTI_TOOL_TYPE_LABELS = {
+  face_mill: 'Face Mill',
+  flat_end_mill: 'Flat End Mill',
+  bull_end_mill: 'Bull End Mill',
+  ball_end_mill: 'Ball End Mill',
+};
+
+function toTitleLabel(raw, fallback = '') {
+  const s = String(raw || '').trim();
+  if (!s) return fallback;
+  return s
+    .split(/[_\s-]+/)
+    .filter(Boolean)
+    .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+    .join(' ');
+}
+
+export function extractMultiToolPlans(compileResult, simResult = null) {
+  const raw = compileResult?.multi_tool_plans || simResult?.multi_tool_plans || [];
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  return raw.filter((p) => p && typeof p === 'object');
+}
+
+export function formatMultiToolPolicy(policy) {
+  const key = String(policy || 'balanced').trim().toLowerCase();
+  return MULTI_TOOL_POLICY_LABELS[key] || toTitleLabel(key, 'Balanced');
+}
+
+export function formatMultiToolRole(role) {
+  const key = String(role || '').trim().toLowerCase();
+  return MULTI_TOOL_ROLE_LABELS[key] || toTitleLabel(key, 'Rough');
+}
+
+function formatMultiToolType(toolType) {
+  const key = String(toolType || '').trim().toLowerCase();
+  return MULTI_TOOL_TYPE_LABELS[key] || toTitleLabel(key, '');
+}
+
+function formatMultiToolDia(diaMm) {
+  const n = Number(diaMm);
+  if (!Number.isFinite(n) || n <= 0) return '';
+  const rounded = Math.abs(n - Math.round(n)) < 0.05 ? String(Math.round(n)) : Number(n.toFixed(1)).toString();
+  return `Ø${rounded}`;
+}
+
+function formatMultiToolVolume(volCm3) {
+  const n = Number(volCm3);
+  if (!Number.isFinite(n) || n <= 0) return '';
+  return n >= 100 ? `${n.toFixed(1)} cm³` : `${n.toFixed(1)} cm³`;
+}
+
+function formatSavedDuration(sec) {
+  const s = Number(sec);
+  if (!Number.isFinite(s) || s <= 0) return '';
+  const totalSec = Math.round(s);
+  const m = Math.floor(totalSec / 60);
+  const rem = totalSec % 60;
+  if (m > 0) return `${m}m ${String(rem).padStart(2, '0')}s`;
+  return `${rem}s`;
+}
+
+export function formatMultiToolTimeSaved(timeSavedS) {
+  const s = Number(timeSavedS);
+  if (!Number.isFinite(s) || s <= 5) return '';
+  return `Saves ${formatSavedDuration(s)} vs single tool`;
+}
+
+function normalizeSkippedReason(toolName, rawReason) {
+  const reason = String(rawReason || '').trim();
+  if (!reason) return 'Not selected for this region';
+  const esc = String(toolName || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  if (esc) {
+    const leadRe = new RegExp(`^skipped\\s+\`?${esc}\`?\\s*(?:\\([^)]*\\))?\\s*[:—-]\\s*`, 'i');
+    const stripped = reason.replace(leadRe, '').trim();
+    if (stripped) return stripped;
+  }
+  return reason;
+}
+
+/**
+ * Render the calm, collapsible Multi-Tool Plan Breakdown card for Load & Health.
+ * CRITICAL CALMNESS RULE: returns empty string when `plans` is empty so normal
+ * single-tool programs have zero extra clutter.
+ */
+export function renderMultiToolPlansCardHtml(
+  plans,
+  { cardCollapsed = false, expandedPlanIndices = new Set() } = {}
+) {
+  const list = Array.isArray(plans) ? plans.filter((p) => p && typeof p === 'object') : [];
+  if (list.length === 0) return '';
+
+  const expandedSet =
+    expandedPlanIndices instanceof Set
+      ? expandedPlanIndices
+      : new Set(Array.isArray(expandedPlanIndices) ? expandedPlanIndices : []);
+
+  const totalSavedS = list.reduce((acc, p) => {
+    const s = Number(p.time_saved_s);
+    return acc + (Number.isFinite(s) && s > 5 ? s : 0);
+  }, 0);
+  const totalToolsUsed = new Set(
+    list.flatMap((p) => (Array.isArray(p.dispatched) ? p.dispatched.map((d) => d?.tool).filter(Boolean) : []))
+  ).size;
+
+  const summaryBits = [];
+  if (list.length === 1 && list[0].boundary) {
+    summaryBits.push(list[0].boundary);
+  }
+  if (totalToolsUsed > 0) {
+    summaryBits.push(`${totalToolsUsed} tool${totalToolsUsed === 1 ? '' : 's'}`);
+  }
+  const totalSavedText = totalSavedS > 5 ? `Saves ${formatSavedDuration(totalSavedS)}` : '';
+
+  const plansHtml = cardCollapsed
+    ? ''
+    : `
+      <div class="mtp-panel-body">
+        ${list
+          .map((plan, idx) => {
+            const sourceLine = Number.isInteger(Number(plan.source_line)) && Number(plan.source_line) > 0
+              ? Number(plan.source_line)
+              : 0;
+            const boundaryName = String(plan.boundary || plan.step_title || `Region ${idx + 1}`).trim();
+            const policyKey = String(plan.policy || 'balanced').trim().toLowerCase();
+            const policyLabel = formatMultiToolPolicy(policyKey);
+            const depthVal = Number(plan.depth_mm);
+            const depthLabel = Number.isFinite(depthVal) && depthVal > 0
+              ? `${Number(depthVal.toFixed(1))}mm deep`
+              : '';
+            const volLabel = formatMultiToolVolume(plan.total_volume_cm3);
+            const savedBadgeText = formatMultiToolTimeSaved(plan.time_saved_s);
+            const dispatched = Array.isArray(plan.dispatched) ? plan.dispatched.filter((d) => d && d.tool) : [];
+            const skipped = Array.isArray(plan.skipped) ? plan.skipped.filter((s) => s && s.tool) : [];
+            const isExpanded = expandedSet.has(idx);
+
+            // Compute normalized bar widths
+            const rawSum = dispatched.reduce((acc, d) => acc + Math.max(0, Number(d.volume_pct) || 0), 0);
+            const barSegmentsHtml = dispatched
+              .map((d, segIdx) => {
+                const pct = Math.max(0, Number(d.volume_pct) || 0);
+                const widthPct = rawSum > 0 ? (pct / rawSum) * 100 : (100 / Math.max(1, dispatched.length));
+                const diaStr = formatMultiToolDia(d.dia_mm);
+                const roleStr = formatMultiToolRole(d.role);
+                const tip = `${diaStr ? `${diaStr} ` : ''}${d.tool} (${Math.round(pct)}% · ${roleStr})`;
+                return `<span class="mtp-vol-seg mtp-seg-${segIdx % 5}" style="width:${widthPct.toFixed(2)}%" title="${escapeHtml(tip)}"></span>`;
+              })
+              .join('');
+
+            const chainHtml = dispatched
+              .map((d, segIdx) => {
+                const pct = Math.max(0, Number(d.volume_pct) || 0);
+                const diaStr = formatMultiToolDia(d.dia_mm);
+                const roleStr = formatMultiToolRole(d.role);
+                const arrow = segIdx > 0 ? '<span class="mtp-chain-arrow" aria-hidden="true">→</span>' : '';
+                return `
+                  ${arrow}
+                  <span class="mtp-chain-node">
+                    <span class="mtp-seg-dot mtp-seg-${segIdx % 5}" aria-hidden="true"></span>
+                    <span class="mtp-chain-tool">${escapeHtml(diaStr ? `${diaStr} ${d.tool}` : d.tool)}</span>
+                    <span class="mtp-chain-meta">(${Math.round(pct)}% · ${escapeHtml(roleStr)})</span>
+                  </span>
+                `;
+              })
+              .join('');
+
+            const detailsHtml = isExpanded
+              ? `
+                <div class="mtp-details">
+                  ${
+                    dispatched.length > 0
+                      ? `
+                        <div class="mtp-dispatched-list">
+                          ${dispatched
+                            .map((d, segIdx) => {
+                              const diaStr = formatMultiToolDia(d.dia_mm);
+                              const typeStr = formatMultiToolType(d.tool_type);
+                              const roleStr = formatMultiToolRole(d.role);
+                              const pctNum = Math.max(0, Number(d.volume_pct) || 0);
+                              const pctTxt = `${Number(pctNum.toFixed(1))}%`;
+                              const estTimeTxt = Number.isFinite(Number(d.est_time_s)) && Number(d.est_time_s) > 0
+                                ? fmtTime(d.est_time_s)
+                                : '';
+                              const reasonTxt = String(d.reason || '').trim();
+                              return `
+                                <div class="mtp-dispatched-row">
+                                  <div class="mtp-dispatched-main">
+                                    <span class="mtp-seg-dot mtp-seg-${segIdx % 5}" aria-hidden="true"></span>
+                                    <span class="mtp-dispatched-tool">${escapeHtml(diaStr ? `${diaStr} ${d.tool}` : d.tool)}</span>
+                                    ${typeStr ? `<span class="mtp-dispatched-type">${escapeHtml(typeStr)}</span>` : ''}
+                                    <span class="mtp-role-badge">${escapeHtml(roleStr)}</span>
+                                    <span class="mtp-dispatched-metrics">
+                                      <span class="mtp-metric-pct">${escapeHtml(pctTxt)}</span>
+                                      ${estTimeTxt ? `<span class="mtp-metric-time">${escapeHtml(estTimeTxt)}</span>` : ''}
+                                    </span>
+                                  </div>
+                                  ${reasonTxt ? `<div class="mtp-item-reason">${escapeHtml(reasonTxt)}</div>` : ''}
+                                </div>
+                              `;
+                            })
+                            .join('')}
+                        </div>
+                      `
+                      : ''
+                  }
+                  ${
+                    (Number(plan.est_total_time_s) > 0 || Number(plan.est_single_tool_time_s) > 0)
+                      ? `
+                        <div class="mtp-time-summary">
+                          ${Number(plan.est_total_time_s) > 0 ? `<span>Multi-tool est. <strong>${escapeHtml(fmtTime(plan.est_total_time_s))}</strong></span>` : ''}
+                          ${Number(plan.est_single_tool_time_s) > 0 ? `<span>Single-tool baseline <strong>${escapeHtml(fmtTime(plan.est_single_tool_time_s))}</strong></span>` : ''}
+                          ${savedBadgeText ? `<span class="mtp-time-saved-inline">${escapeHtml(savedBadgeText)}</span>` : ''}
+                        </div>
+                      `
+                      : ''
+                  }
+                  ${
+                    skipped.length > 0
+                      ? `
+                        <div class="mtp-skipped-section">
+                          <div class="mtp-skipped-title">Skipped tools (${skipped.length})</div>
+                          <div class="mtp-skipped-list">
+                            ${skipped
+                              .map((s) => {
+                                const diaStr = formatMultiToolDia(s.dia_mm);
+                                const reasonTxt = normalizeSkippedReason(s.tool, s.reason);
+                                return `
+                                  <div class="mtp-skipped-row">
+                                    <span class="mtp-skipped-lead">Skipped <code>${escapeHtml(s.tool)}</code>${diaStr ? ` <span class="mtp-skipped-dia">(${escapeHtml(diaStr)})</span>` : ''}:</span>
+                                    <span class="mtp-skipped-reason">${escapeHtml(reasonTxt)}</span>
+                                  </div>
+                                `;
+                              })
+                              .join('')}
+                          </div>
+                        </div>
+                      `
+                      : ''
+                  }
+                </div>
+              `
+              : '';
+
+            const toggleLabel = isExpanded
+              ? 'Hide details ▾'
+              : `Details${skipped.length > 0 ? ` · ${skipped.length} skipped` : ''} ▸`;
+
+            return `
+              <div class="mtp-plan-card${sourceLine > 0 ? ' is-clickable' : ''}${isExpanded ? ' is-expanded' : ''}"
+                   data-mtp-plan-idx="${idx}"
+                   ${sourceLine > 0 ? `data-action="mtp-jump-line" data-line="${sourceLine}" tabindex="0" title="Click to highlight line ${sourceLine} in editor"` : ''}>
+                <div class="mtp-plan-head">
+                  <div class="mtp-plan-head-left">
+                    <span class="mtp-boundary">${escapeHtml(boundaryName)}</span>
+                    ${sourceLine > 0 ? `<span class="mtp-line-pill">L${sourceLine}</span>` : ''}
+                    <span class="mtp-policy-badge is-${escapeHtml(policyKey)}">${escapeHtml(policyLabel)}</span>
+                    ${volLabel ? `<span class="mtp-vol-badge">${escapeHtml(volLabel)}</span>` : ''}
+                    ${depthLabel ? `<span class="mtp-meta-chip">${escapeHtml(depthLabel)}</span>` : ''}
+                    ${savedBadgeText ? `<span class="mtp-saved-badge">${escapeHtml(savedBadgeText)}</span>` : ''}
+                  </div>
+                  <div class="mtp-plan-head-right">
+                    <button type="button" class="mtp-details-btn" data-action="mtp-toggle-details" data-plan-idx="${idx}" aria-expanded="${isExpanded ? 'true' : 'false'}">${escapeHtml(toggleLabel)}</button>
+                  </div>
+                </div>
+                ${
+                  dispatched.length > 0
+                    ? `
+                      <div class="mtp-vol-bar" role="img" aria-label="Volume share across ${dispatched.length} tools">${barSegmentsHtml}</div>
+                      <div class="mtp-chain">${chainHtml}</div>
+                    `
+                    : ''
+                }
+                ${detailsHtml}
+              </div>
+            `;
+          })
+          .join('')}
+      </div>
+    `;
+
+  const cardTitle = list.length === 1 ? 'Multi-Tool Plan' : `Multi-Tool Plans (${list.length})`;
+
+  return `
+    <div class="mtp-panel${cardCollapsed ? ' is-collapsed' : ''}" data-el="multi-tool-plans">
+      <div class="mtp-panel-head" data-action="mtp-toggle-card" role="button" tabindex="0" aria-expanded="${cardCollapsed ? 'false' : 'true'}">
+        <div class="mtp-panel-head-left">
+          <span class="mtp-chevron">${cardCollapsed ? '▸' : '▾'}</span>
+          <span class="mtp-panel-title">${escapeHtml(cardTitle)}</span>
+          ${summaryBits.length > 0 ? `<span class="mtp-panel-summary">${escapeHtml(summaryBits.join(' · '))}</span>` : ''}
+        </div>
+        ${totalSavedText ? `<span class="mtp-saved-pill">${escapeHtml(totalSavedText)}</span>` : ''}
+      </div>
+      ${plansHtml}
+    </div>
+  `;
+}
+
+/**
+ * Match Multi-Tool Plan entries to a Steps Timeline step model.
+ * Returns [] when no plans match (normal single-tool programs).
+ */
+export function matchMultiToolPlansForStep(plans, stepModel, setupModel = null) {
+  if (!Array.isArray(plans) || plans.length === 0 || !stepModel) return [];
+  const opLines = new Set();
+  if (Number(stepModel.srcLine) > 0) opLines.add(Number(stepModel.srcLine));
+  for (const op of stepModel.ops || []) {
+    if (Number(op?.line) > 0) opLines.add(Number(op.line));
+  }
+  const stepTitles = new Set(
+    [stepModel.cleanTitle, stepModel.trace?.step_title]
+      .map((s) => String(s || '').trim().toLowerCase())
+      .filter(Boolean)
+  );
+  const setupTitles = new Set(
+    [setupModel?.title, setupModel?.cleanTitle]
+      .map((s) => String(s || '').trim().toLowerCase())
+      .filter(Boolean)
+  );
+
+  const matched = [];
+  for (const plan of plans) {
+    if (!plan || typeof plan !== 'object') continue;
+    const pLine = Number(plan.source_line || 0);
+    if (pLine > 0 && opLines.has(pLine)) {
+      matched.push(plan);
+      continue;
+    }
+    const pStep = String(plan.step_title || '').trim().toLowerCase();
+    if (pStep && stepTitles.has(pStep)) {
+      const pSetup = String(plan.setup_name || '').trim().toLowerCase();
+      if (!pSetup || setupTitles.size === 0 || setupTitles.has(pSetup)) {
+        matched.push(plan);
+      }
+    }
+  }
+  return matched;
+}
+
+/**
+ * Render a compact inline Multi-Tool breakdown chip for a Steps Timeline step card.
+ * Returns '' when plan is null/empty.
+ */
+export function renderTimelineMultiToolChipHtml(plan) {
+  if (!plan || typeof plan !== 'object') return '';
+  const dispatched = Array.isArray(plan.dispatched) ? plan.dispatched.filter((d) => d && d.tool) : [];
+  if (dispatched.length === 0) return '';
+
+  const sourceLine = Number.isInteger(Number(plan.source_line)) && Number(plan.source_line) > 0
+    ? Number(plan.source_line)
+    : 0;
+  const policyKey = String(plan.policy || 'balanced').trim().toLowerCase();
+  const policyLabel = formatMultiToolPolicy(policyKey);
+  const savedS = Number(plan.time_saved_s);
+  const savedShort = Number.isFinite(savedS) && savedS > 5 ? `Saves ${formatSavedDuration(savedS)}` : '';
+
+  const chainHtml = dispatched
+    .map((d, i) => {
+      const diaStr = formatMultiToolDia(d.dia_mm);
+      const pct = Math.round(Math.max(0, Number(d.volume_pct) || 0));
+      const arrow = i > 0 ? '<span class="tl-mtp-arrow" aria-hidden="true">→</span>' : '';
+      return `${arrow}<span class="tl-mtp-node">${escapeHtml(diaStr ? `${diaStr} ${d.tool}` : d.tool)} <span class="tl-mtp-pct">(${pct}%)</span></span>`;
+    })
+    .join('');
+
+  const tipParts = [
+    plan.boundary ? `Multi-tool plan for ${plan.boundary}` : 'Multi-tool plan',
+    `Policy: ${policyLabel}`,
+    savedShort || '',
+    sourceLine > 0 ? `Click to jump to L${sourceLine}` : '',
+  ].filter(Boolean);
+
+  return `
+    <button type="button" class="tl-mtp-chip" data-action="tl-mtp-jump" data-line="${sourceLine}" title="${escapeHtml(tipParts.join(' · '))}">
+      <span class="tl-mtp-tag is-${escapeHtml(policyKey)}">${escapeHtml(policyLabel)}</span>
+      <span class="tl-mtp-chain">${chainHtml}</span>
+      ${savedShort ? `<span class="tl-mtp-saved">${escapeHtml(savedShort)}</span>` : ''}
+    </button>
+  `;
+}
+
 /* ===== MAIN CONTROLLER CLASS ===== */
 
 export class ClearNCHealthPanel {
@@ -2713,6 +3113,9 @@ export class ClearNCHealthPanel {
     this.report = null;
     this.autoDefaultsAudit = null;
     this.setupMetaByIndex = null;
+    this.multiToolPlans = [];
+    this.multiToolCardCollapsed = false;
+    this.multiToolExpandedPlans = new Set();
     this.autoDefaultsExpanded = false;
     this.autoAllOpen = false;
     this.autoAllKeepFinishing = true;
@@ -2757,13 +3160,23 @@ export class ClearNCHealthPanel {
     }
   }
 
-  setReport(report, autoDefaultsAudit, setupMetaByIndex) {
+  setReport(report, autoDefaultsAudit, setupMetaByIndex, multiToolPlans) {
     this.report = report || null;
     if (arguments.length >= 2) {
       this.autoDefaultsAudit = autoDefaultsAudit || null;
     }
     if (arguments.length >= 3) {
       this.setupMetaByIndex = setupMetaByIndex || null;
+    }
+    if (arguments.length >= 4) {
+      this.multiToolPlans = Array.isArray(multiToolPlans)
+        ? multiToolPlans.filter((p) => p && typeof p === 'object')
+        : [];
+      for (const idx of Array.from(this.multiToolExpandedPlans)) {
+        if (idx >= this.multiToolPlans.length) {
+          this.multiToolExpandedPlans.delete(idx);
+        }
+      }
     }
     // Clear drafts/sandboxes and close stale Auto All preview on fresh compile
     this.draftByOpKey.clear();
@@ -2793,6 +3206,25 @@ export class ClearNCHealthPanel {
     this.autoAllPreview = null;
     this._autoAllReqSeq++;
     this.render();
+  }
+
+  setMultiToolPlans(plans) {
+    this.multiToolPlans = Array.isArray(plans)
+      ? plans.filter((p) => p && typeof p === 'object')
+      : [];
+    for (const idx of Array.from(this.multiToolExpandedPlans)) {
+      if (idx >= this.multiToolPlans.length) {
+        this.multiToolExpandedPlans.delete(idx);
+      }
+    }
+    this.render();
+  }
+
+  _renderMultiToolPlansCard() {
+    return renderMultiToolPlansCardHtml(this.multiToolPlans, {
+      cardCollapsed: this.multiToolCardCollapsed,
+      expandedPlanIndices: this.multiToolExpandedPlans,
+    });
   }
 
   _findAuditOpForHealthOp(healthOp) {
@@ -4490,6 +4922,8 @@ export class ClearNCHealthPanel {
           ${renderCycleBreakdownChart(orderedFilteredOps, r.total_cycle_s, this.selectedOpIdx, filterSummary)}
         </div>
 
+        ${this._renderMultiToolPlansCard()}
+
         ${this._renderAutoDefaultsCard(this.autoDefaultsAudit)}
 
         <div class="ph-ops-section">
@@ -4674,6 +5108,56 @@ export class ClearNCHealthPanel {
     // Auto-Tune All button
     root.querySelector('[data-action="autotune-all"]')?.addEventListener('click', () => {
       this._autoTuneAll(this.autoTuneProfile);
+    });
+
+    // Multi-Tool Plan card collapse toggle
+    const mtpHead = root.querySelector('[data-action="mtp-toggle-card"]');
+    if (mtpHead) {
+      const toggleMtpCard = () => {
+        this.multiToolCardCollapsed = !this.multiToolCardCollapsed;
+        this.render();
+      };
+      mtpHead.addEventListener('click', toggleMtpCard);
+      mtpHead.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          toggleMtpCard();
+        }
+      });
+    }
+
+    // Multi-Tool Plan per-region details toggle
+    root.querySelectorAll('[data-action="mtp-toggle-details"]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const idx = Number(btn.dataset.planIdx);
+        if (!Number.isInteger(idx) || idx < 0) return;
+        if (this.multiToolExpandedPlans.has(idx)) {
+          this.multiToolExpandedPlans.delete(idx);
+        } else {
+          this.multiToolExpandedPlans.add(idx);
+        }
+        this.render();
+      });
+    });
+
+    // Multi-Tool Plan card click -> highlight & scroll to source_line in editor
+    root.querySelectorAll('[data-action="mtp-jump-line"]').forEach((card) => {
+      const jump = () => {
+        const ln = Number(card.dataset.line);
+        if (Number.isInteger(ln) && ln > 0) this.onJumpToLine(ln);
+      };
+      card.addEventListener('click', (e) => {
+        if (e.target.closest('[data-action="mtp-toggle-details"]')) return;
+        jump();
+      });
+      card.addEventListener('keydown', (e) => {
+        if (e.target.closest('[data-action="mtp-toggle-details"]')) return;
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          jump();
+        }
+      });
     });
 
     // Auto-Defaults collapsible accordion

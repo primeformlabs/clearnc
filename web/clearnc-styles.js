@@ -7158,6 +7158,459 @@ select.btn-ide option {
   font-size: 10.5px;
 }
 
+/* Calm collapsible Multi-Tool Plan card inside Load & Health */
+.mtp-panel {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-surface);
+  overflow: hidden;
+}
+.mtp-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  cursor: pointer;
+  user-select: none;
+  transition: background 0.12s;
+}
+.mtp-panel-head:hover {
+  background: var(--bg-elevated);
+}
+.mtp-panel-head-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.mtp-chevron {
+  font-size: 11px;
+  color: var(--text-muted);
+  width: 10px;
+  text-align: center;
+  flex-shrink: 0;
+}
+.mtp-panel-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.mtp-panel-summary {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+.mtp-saved-pill,
+.mtp-saved-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--green) 34%, transparent);
+  background: color-mix(in srgb, var(--green-bg) 78%, transparent);
+  color: color-mix(in srgb, var(--green) 88%, var(--text-primary));
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.mtp-panel-body {
+  border-top: 1px solid var(--border);
+  background: var(--bg-app);
+  padding: 8px 10px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.mtp-plan-card {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  padding: 9px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  transition: border-color 0.12s, background 0.12s;
+}
+.mtp-plan-card.is-clickable {
+  cursor: pointer;
+}
+.mtp-plan-card.is-clickable:hover {
+  border-color: var(--border-strong);
+  background: color-mix(in srgb, var(--bg-elevated) 55%, var(--bg-surface));
+}
+.mtp-plan-card:focus-visible {
+  outline: 1.5px solid var(--accent);
+  outline-offset: 1px;
+}
+.mtp-plan-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.mtp-plan-head-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.mtp-plan-head-right {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+.mtp-boundary {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.mtp-line-pill,
+.mtp-meta-chip,
+.mtp-vol-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  white-space: nowrap;
+}
+.mtp-vol-badge {
+  color: var(--text-primary);
+}
+.mtp-policy-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--c-mill3) 34%, var(--border));
+  background: color-mix(in srgb, var(--c-mill3) 12%, transparent);
+  color: var(--c-mill3);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.mtp-policy-badge.is-fastest {
+  border-color: color-mix(in srgb, var(--amber) 36%, var(--border));
+  background: var(--amber-bg);
+  color: var(--amber);
+}
+.mtp-policy-badge.is-tool_life {
+  border-color: color-mix(in srgb, var(--green) 36%, var(--border));
+  background: var(--green-bg);
+  color: var(--green);
+}
+.mtp-details-btn {
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 10.5px;
+  font-weight: 500;
+  padding: 2px 8px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.12s, border-color 0.12s, color 0.12s;
+}
+.mtp-details-btn:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+.mtp-vol-bar {
+  display: flex;
+  width: 100%;
+  height: 7px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  gap: 1px;
+}
+.mtp-vol-seg {
+  display: block;
+  height: 100%;
+  min-width: 3px;
+  transition: opacity 0.12s;
+}
+.mtp-vol-seg:hover {
+  opacity: 0.85;
+}
+.mtp-seg-0 { background: var(--c-mill3); }
+.mtp-seg-1 { background: var(--green); }
+.mtp-seg-2 { background: var(--amber); }
+.mtp-seg-3 { background: var(--purple); }
+.mtp-seg-4 { background: var(--copper); }
+
+.mtp-chain {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px 6px;
+  font-size: 11px;
+  line-height: 1.4;
+}
+.mtp-chain-node {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+}
+.mtp-seg-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  display: inline-block;
+}
+.mtp-chain-tool {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.mtp-chain-meta {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-secondary);
+}
+.mtp-chain-arrow {
+  color: var(--text-muted);
+  font-size: 11px;
+  user-select: none;
+}
+
+.mtp-details {
+  border-top: 1px solid var(--border);
+  padding-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.mtp-dispatched-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.mtp-dispatched-row {
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid color-mix(in srgb, var(--border) 80%, transparent);
+  background: var(--bg-app);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.mtp-dispatched-main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.mtp-dispatched-tool {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.mtp-dispatched-type {
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+.mtp-role-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 6px;
+  border-radius: 3px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 10px;
+}
+.mtp-dispatched-metrics {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+}
+.mtp-metric-pct {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+.mtp-metric-time {
+  color: var(--text-secondary);
+}
+.mtp-item-reason {
+  font-size: 11px;
+  color: var(--text-secondary);
+  padding-left: 13px;
+  line-height: 1.4;
+}
+.mtp-time-summary {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-secondary);
+  padding: 4px 2px 0;
+}
+.mtp-time-summary strong {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+.mtp-time-saved-inline {
+  color: color-mix(in srgb, var(--green) 88%, var(--text-primary));
+  font-weight: 600;
+}
+.mtp-skipped-section {
+  border-top: 1px dashed var(--border);
+  padding-top: 7px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.mtp-skipped-title {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.mtp-skipped-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.mtp-skipped-row {
+  font-size: 11px;
+  color: var(--text-muted);
+  line-height: 1.4;
+}
+.mtp-skipped-lead code {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-secondary);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  padding: 0 4px;
+}
+.mtp-skipped-dia {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-muted);
+}
+.mtp-skipped-reason {
+  color: var(--text-secondary);
+}
+
+/* Compact inline Multi-Tool chip in Steps Timeline */
+.tl-mtp-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 6px;
+}
+.tl-mtp-chip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px 6px;
+  width: 100%;
+  text-align: left;
+  padding: 4px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 10.5px;
+  cursor: pointer;
+  transition: border-color 0.12s, background 0.12s;
+}
+.tl-mtp-chip:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+.tl-mtp-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--c-mill3) 34%, var(--border));
+  background: color-mix(in srgb, var(--c-mill3) 12%, transparent);
+  color: var(--c-mill3);
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.tl-mtp-tag.is-fastest {
+  border-color: color-mix(in srgb, var(--amber) 36%, var(--border));
+  background: var(--amber-bg);
+  color: var(--amber);
+}
+.tl-mtp-tag.is-tool_life {
+  border-color: color-mix(in srgb, var(--green) 36%, var(--border));
+  background: var(--green-bg);
+  color: var(--green);
+}
+.tl-mtp-chain {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 3px 4px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-primary);
+}
+.tl-mtp-pct {
+  color: var(--text-secondary);
+}
+.tl-mtp-arrow {
+  color: var(--text-muted);
+}
+.tl-mtp-saved {
+  margin-left: auto;
+  padding: 0 6px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--green) 32%, transparent);
+  background: color-mix(in srgb, var(--green-bg) 75%, transparent);
+  color: color-mix(in srgb, var(--green) 88%, var(--text-primary));
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.studio-root[data-theme="light"] .mtp-plan-card {
+  background: var(--bg-surface);
+}
+.studio-root[data-theme="light"] .mtp-dispatched-row {
+  background: var(--bg-elevated);
+}
+
 /* Collapsible Auto-Defaults card inside Load & Health */
 .ad-panel {
   border: 1px solid var(--border);

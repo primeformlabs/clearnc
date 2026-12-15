@@ -420,6 +420,9 @@ export const FALLBACK_SCHEMA = {
       summary: 'Rough 3D cavity or open region by constant Z levels',
       params: [
         p('tool', 'tool', true, 'rough_12', 'rough_12', 'Roughing flat end mill'),
+        p('tools', 'auto | tool[]', false, 'auto', 'auto', 'Multi-tool material removal: auto (automatically pick the fastest safe combination from all compatible milling tools) or an explicit list [tool_a, tool_b, ...]', ['auto']),
+        p('optimize', 'enum', false, 'balanced', 'balanced', 'Multi-tool optimization objective: balanced (recommended — fastest cycle time while preferring indexable face mills on wide open slabs to save endmill wear), fastest (minimize total cycle time including tool changes), or tool_life (maximize indexable face-mill usage)', ['balanced', 'fastest', 'tool_life']),
+        p('finish', 'bool', false, 'false', 'false', 'Auto-emit a final wall/floor finish pass after multi-tool roughing using the smallest dispatched end mill', ['true', 'false']),
         p('boundary', 'contour', true, 'main_pocket', 'main_pocket', 'Outer roughing boundary contour'),
         p('z_top', 'mm', true, '0mm', '0mm', 'Top Z elevation of roughing region'),
         p('z_bottom', 'mm', true, '-12mm', '-12mm', 'Bottom Z elevation of roughing region'),
@@ -439,6 +442,9 @@ export const FALLBACK_SCHEMA = {
       summary: 'Clear enclosed pocket cavity with optional bosses/islands',
       params: [
         p('tool', 'tool', true, 'rough_12', 'rough_12', 'Flat end mill (requires center_cutting or helix/ramp entry)'),
+        p('tools', 'auto | tool[]', false, 'auto', 'auto', 'Multi-tool material removal: auto (automatically pick the fastest safe combination from all compatible milling tools) or an explicit list [tool_a, tool_b, ...]', ['auto']),
+        p('optimize', 'enum', false, 'balanced', 'balanced', 'Multi-tool optimization objective: balanced (recommended — fastest cycle time while preferring indexable face mills on wide open slabs to save endmill wear), fastest (minimize total cycle time including tool changes), or tool_life (maximize indexable face-mill usage)', ['balanced', 'fastest', 'tool_life']),
+        p('finish', 'bool', false, 'false', 'false', 'Auto-emit a final wall/floor finish pass after multi-tool roughing using the smallest dispatched end mill', ['true', 'false']),
         p('boundary', 'contour', true, 'main_pocket', 'main_pocket', 'Outer pocket boundary contour'),
         p('islands', 'contour[]', false, '[]', '[center_boss]', 'Optional list of internal island contours to avoid'),
         p('z_top', 'mm', true, '0mm', '0mm', 'Pocket top Z plane'),
