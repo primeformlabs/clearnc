@@ -134,7 +134,7 @@ console.log('Running ClearNC v0.26.0 Studio Header Declutter & Probe Integration
 
 await runTest('Top header places .machine-picker directly beside .flavor-badge with compact checkmark icon (no CTRL-VERIFIED pill)', () => {
   const toolbar = extractDesktopToolbarHtml();
-  const firstGroupMatch = toolbar.match(/<div class="toolbar-group">([\s\S]*?)<\/div>\s*<div class="toolbar-group/);
+  const firstGroupMatch = toolbar.match(/<div class="toolbar-group toolbar-group-left">([\s\S]*?)<\/div>\s*<div class="toolbar-group/);
   assert.ok(firstGroupMatch, 'Must find first .toolbar-group in desktop header');
   const firstGroup = firstGroupMatch[1];
 
@@ -264,6 +264,14 @@ await runTest('Top-right account control renders compact initials avatar (RA) wi
   assert.ok(accountIdx > signInIdx && signInIdx > statusIdx, 'Account avatar button must sit at the far right of the top header bar');
   assert.ok(toolbar.includes('class="team-account-btn"'), 'Top-right avatar must use compact circular .team-account-btn');
   assert.ok(toolbar.includes('aria-haspopup="menu"'), 'Top-right avatar button must declare aria-haspopup="menu"');
+
+  // Verify dedicated .toolbar-account-group pins RA avatar to far top-right on both wide and <=1520px wrapped headers
+  const accountGroupMatch = toolbar.match(/<div class="toolbar-group toolbar-account-group">([\s\S]*?)<\/div>/);
+  assert.ok(accountGroupMatch, 'Desktop header must wrap account controls in dedicated .toolbar-account-group');
+  assert.ok(accountGroupMatch[1].includes('data-el="cloud-signin-btn"') && accountGroupMatch[1].includes('data-el="team-user-chip"'),
+    '.toolbar-account-group must contain cloud-signin-btn and team-user-chip');
+  assert.ok(STUDIO_CSS.includes('.toolbar-account-group') && STUDIO_CSS.includes('@media (max-width: 1520px)'),
+    'CSS must pin .toolbar-account-group to top-right on <=1520px wrapped headers');
 
   // Verify CSS sizes avatar button to compact ~30px circle
   assert.ok(STUDIO_CSS.includes('.team-account-btn') && STUDIO_CSS.includes('border-radius: 50%'), 'CSS must style .team-account-btn as a circular button');

@@ -203,6 +203,37 @@ export const STUDIO_CSS = /* css */ `
   flex-wrap: wrap;
 }
 
+.toolbar-group-left {
+  order: 1;
+}
+
+.toolbar-group-right {
+  order: 2;
+  margin-left: auto;
+}
+
+.toolbar-account-group {
+  order: 3;
+  flex-shrink: 0;
+  flex-wrap: nowrap;
+}
+
+@media (max-width: 1520px) {
+  .toolbar-group-left {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+  .toolbar-account-group {
+    order: 2;
+    margin-left: auto;
+  }
+  .toolbar-group-right {
+    order: 3;
+    flex: 1 0 100%;
+    margin-left: 0;
+  }
+}
+
 .brand {
   display: flex;
   align-items: baseline;

@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.25.9" />
+  <link rel="stylesheet" href="./landing.css?v=0.26.0" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.25.9</span>
+        <span class="brand-tag">v0.26.0</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.25.9
+            Release Notes &middot; ClearNC v0.26.0
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -83,7 +83,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 70 of 70 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 71 of 71 releases</span>
         </div>
       </div>
     </section>
@@ -125,8 +125,37 @@
           </article>
           -->
 
-          <!-- ===== v0.25.9 (LATEST): Company-Scoped Tools & Setup Sync + Calm Fixed-Height File Cards ===== -->
-          <article id="v0.25.9" class="release-entry latest" data-categories="language sim">
+          <!-- ===== v0.26.0 (LATEST): Studio Header Declutter, Account/Company Menu & Language-Native Probing ===== -->
+          <article id="v0.26.0" class="release-entry latest" data-categories="language gcode sim">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.26.0" target="_blank" rel="noopener noreferrer">v0.26.0</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 15, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-language">Language &amp; Probing</span>
+                <span class="release-tag tag-sim">Studio UX</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Language-Native Probing &amp; Calm Studio Ergonomics</span>
+                  <h2>Studio Header Declutter, Account/Company Menu &amp; Language-Native Probe Pickup</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge added">Added</span><span><strong>Language-Native Touch Probe Specifications &amp; Auto Datum Pickup:</strong> Declare touch probes directly in ClearNC programs and Shop Tool Cribs with physical stylus specifications (<code>stylus_ball_diameter</code>, <code>probe_length</code>, <code>probe_feed</code>, <code>fast_approach_feed</code>, <code>overtravel</code>, <code>macro_dialect</code>). Automatic datum pickup resolves declared probes seamlessly across all 4 machine flavors and falls back cleanly to guided macros when no probe is loaded.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Program-Controlled Tool Ordering &amp; Datum Method Overrides:</strong> Express tool-order strategy (<code>tool_order</code>) and per-setup datum pickup behavior directly in program/safety declarations with full validator diagnostics, autocomplete, and hover documentation&mdash;removing redundant toolbar toggles.</span></li>
+                <li><span class="change-badge improved">Improved</span><span><strong>Decluttered Studio Header &amp; Top-Right Account/Company Menu:</strong> Moved the machine picker right beside the machine-type badge with a compact verification checkmark, consolidated Live Sync status into a single quiet indicator, embedded the shared-file lock toggle inline on the editor tab, moved plain-English <strong>Auto-Pause</strong> next to 3D playback controls, and replaced bulky sidebar/header account controls with a compact top-right initials avatar dropdown for switching companies, managing members, and signing out.</span></li>
+                <li><span class="change-badge verified">Verified</span><span>Full verification across the entire Rust test suite, 32/32 Team backend tests (19/19 Node SQLite + 13/13 Cloudflare Durable Objects), all 15 JS/Studio/WASM test suites, and zero-import <code>v0.26.0</code> WASM verification (55/55 machines, 6/6 Exact 3D exports).</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html">Open ClearNC Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.25.9: Company-Scoped Tools & Setup Sync + Calm Fixed-Height File Cards ===== -->
+          <article id="v0.25.9" class="release-entry" data-categories="language sim">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.25.9" target="_blank" rel="noopener noreferrer">v0.25.9</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 14, 2026</span>
@@ -138,7 +167,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; Multi-Company Collaboration &amp; Studio Ergonomics</span>
+                  <span class="release-kicker">Multi-Company Collaboration &amp; Studio Ergonomics</span>
                   <h2>Company-Scoped Tools &amp; Setup Sync + Calm Fixed-Height File Cards</h2>
                 </div>
               </div>
@@ -2812,7 +2841,7 @@
           <span class="brand">
             <span>ClearNC</span>
           </span>
-          <span>v0.25.9 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
+          <span>v0.26.0 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
         </div>
 
         <div class="footer-links">
@@ -2827,6 +2856,6 @@
     </div>
   </footer>
 
-  <script src="./landing.js?v=0.25.9"></script>
+  <script src="./landing.js?v=0.26.0"></script>
 </body>
 </html>
