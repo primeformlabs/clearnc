@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Unit & Studio UI regression tests for ClearNC v0.26.0:
+ * Unit & Studio UI regression tests for ClearNC v0.26.1:
  * `face_mill` Deep-Flute HEM Side-Facing (`strategy: auto | conventional | hem`).
  *
  * Covers:
@@ -133,7 +133,7 @@ test('FALLBACK_SCHEMA exposes face_mill.strategy with auto, conventional, hem ch
 test('normalizeSchema preserves face_mill.strategy even when remote schema omits it', () => {
   const olderRemote = {
     version: 'v1',
-    engine_version: '0.26.0',
+    engine_version: '0.26.1',
     operations: [
       {
         name: 'face_mill',

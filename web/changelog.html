@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.26.0" />
+  <link rel="stylesheet" href="./landing.css?v=0.26.1" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.26.0</span>
+        <span class="brand-tag">v0.26.1</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.26.0
+            Release Notes &middot; ClearNC v0.26.1
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -83,7 +83,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 71 of 71 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 72 of 72 releases</span>
         </div>
       </div>
     </section>
@@ -125,8 +125,37 @@
           </article>
           -->
 
-          <!-- ===== v0.26.0 (LATEST): Studio Header Declutter, Account/Company Menu & Language-Native Probing ===== -->
-          <article id="v0.26.0" class="release-entry latest" data-categories="language gcode sim">
+          <!-- ===== v0.26.1 (LATEST): Single-Row Studio Top Bar, Help (?) Icon, Unified Status Pill & RA Studio Settings ===== -->
+          <article id="v0.26.1" class="release-entry latest" data-categories="sim language">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.26.1" target="_blank" rel="noopener noreferrer">v0.26.1</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 15, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-sim">Studio UX</span>
+                <span class="release-tag tag-language">Top Bar</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Single-Row Studio Chrome</span>
+                  <h2>Single-Row Studio Top Bar, Help (?) Icon, Unified Status Pill &amp; RA Menu Settings</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge improved">Improved</span><span><strong>Guaranteed 48px Single-Row Desktop Top Bar:</strong> Eliminated two-row header wrapping across laptop and desktop viewports with a balanced single-row layout: <strong>Files</strong>, <strong>ClearNC Studio</strong> brand, machine flavor badge &amp; verified machine picker on the left; a compact <strong>3-icon layout switcher</strong> (Code / Split / 3D) in the center; and a quiet action cluster on the right.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Unified Status Pill:</strong> Merged compile state and formal safety certification into one clickable status pill that prioritizes active status (Compiling, Certifying, Crashes/Errors, Warnings, Safety Certified / Lean 4 Certified, Valid) with a combined tooltip showing both compile and certification details.</span></li>
+                <li><span class="change-badge improved">Improved</span><span><strong>Compact <code>?</code> Help Icon &amp; RA Studio Menu Settings:</strong> Moved <strong>Docs &amp; Tutorial</strong> to a subtle circular <code>?</code> icon beside the top-right account avatar (opening in a new tab), moved Theme toggle, Read-Only View Mode, and Review Queue into the initials account dropdown (keeping Theme visible when signed out/offline), placed a compact magnifying-glass <strong>Find</strong> button directly in the editor tab bar, and relocated multi-stage Export/Recovery controls into the right-pane tabs when active.</span></li>
+                <li><span class="change-badge verified">Verified</span><span>Full verification across 32/32 Team backend tests (19/19 Node SQLite + 13/13 Cloudflare Durable Objects), all 15 JS/Studio/WASM suites, Rust library sanity check, and zero-import <code>v0.26.1</code> WASM build (55/55 machines, 6/6 Exact 3D exports).</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html">Open ClearNC Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.26.0: Studio Header Declutter, Account/Company Menu & Language-Native Probing ===== -->
+          <article id="v0.26.0" class="release-entry" data-categories="language gcode sim">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.26.0" target="_blank" rel="noopener noreferrer">v0.26.0</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 15, 2026</span>
@@ -138,7 +167,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; Language-Native Probing &amp; Calm Studio Ergonomics</span>
+                  <span class="release-kicker">Language-Native Probing &amp; Calm Studio Ergonomics</span>
                   <h2>Studio Header Declutter, Account/Company Menu &amp; Language-Native Probe Pickup</h2>
                 </div>
               </div>
@@ -2841,7 +2870,7 @@
           <span class="brand">
             <span>ClearNC</span>
           </span>
-          <span>v0.26.0 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
+          <span>v0.26.1 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
         </div>
 
         <div class="footer-links">
@@ -2856,6 +2885,6 @@
     </div>
   </footer>
 
-  <script src="./landing.js?v=0.26.0"></script>
+  <script src="./landing.js?v=0.26.1"></script>
 </body>
 </html>

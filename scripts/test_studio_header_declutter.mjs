@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Comprehensive UI & contract regression tests for ClearNC v0.26.0 Studio Header Declutter,
+ * Comprehensive UI & contract regression tests for ClearNC v0.26.1 Studio Header Declutter,
  * Compact Top-Right Account/Company Dropdown, Machine Picker Checkmark, Sidebar Cleanup,
  * Single Live Sync Dot, Quiet Editor Save Pill, Inline Tab Lock, Plain-English Auto-Pause,
  * Tool Crib touch_probe specs, Setup datumPickupFallback, and Autocomplete/Hover docs.
@@ -41,6 +41,7 @@ const {
   ClearNCStudioElement,
   formatMachineCertTooltip,
   buildAccountMenuModel,
+  resolveUnifiedStatusState,
 } = await import('../web/clearnc-studio.js');
 
 const __filename = fileURLToPath(import.meta.url);
@@ -126,7 +127,7 @@ function makeFakeElement(tag = 'div') {
   };
 }
 
-console.log('Running ClearNC v0.26.0 Studio Header Declutter & Probe Integration tests...');
+console.log('Running ClearNC v0.26.1 Studio Header Declutter & Probe Integration tests...');
 
 /* =========================================================================
  * 1. TOP HEADER: MACHINE PICKER BESIDE MACHINE TYPE + COMPACT CHECKMARK
@@ -140,10 +141,10 @@ await runTest('Top header places .machine-picker directly beside .flavor-badge w
 
   const flavorIdx = firstGroup.indexOf('class="flavor-badge"');
   const pickerIdx = firstGroup.indexOf('class="machine-picker"');
-  const findIdx = firstGroup.indexOf('data-action="ide-find"');
+  const toolsIdx = firstGroup.indexOf('data-action="open-tools-setup"');
   assert.ok(flavorIdx >= 0, 'First toolbar-group must contain .flavor-badge');
   assert.ok(pickerIdx > flavorIdx, '.machine-picker must appear right after .flavor-badge in first toolbar-group');
-  assert.ok(pickerIdx < findIdx, '.machine-picker must appear directly beside .flavor-badge (before Find)');
+  assert.ok(pickerIdx < toolsIdx, '.machine-picker must appear directly beside .flavor-badge (before Tools & Setup)');
 
   // Button inside .machine-picker-btn must NOT contain loud text badge like CTRL-VERIFIED / Controller-Verified
   const pickerBtnMatch = firstGroup.match(/<button[^>]*class="machine-picker-btn"[^>]*>([\s\S]*?)<\/button>/);
@@ -257,25 +258,196 @@ await runTest('Top-right account control renders compact initials avatar (RA) wi
   assert.ok(!toolbar.includes('team-signout-btn'), 'Top header must NOT render inline .team-signout-btn');
   assert.ok(!toolbar.includes('Sign out</button>'), 'Top header must NOT contain inline Sign out button');
 
-  // Account button must be at the far right of toolbar (after status pill and cloud-signin-btn)
-  const statusIdx = toolbar.indexOf('data-el="status"');
+  // Account button must be at the far right of toolbar (after unified status pill, help icon, and cloud-signin-btn)
+  const statusIdx = toolbar.indexOf('data-el="unified-status-pill"');
+  const helpIdx = toolbar.indexOf('data-action="open-docs-help"');
   const signInIdx = toolbar.indexOf('data-el="cloud-signin-btn"');
   const accountIdx = toolbar.indexOf('data-el="team-user-chip"');
-  assert.ok(accountIdx > signInIdx && signInIdx > statusIdx, 'Account avatar button must sit at the far right of the top header bar');
+  assert.ok(statusIdx >= 0 && helpIdx > statusIdx && signInIdx > helpIdx && accountIdx > signInIdx,
+    'Order on right must be: unified status pill -> ? help -> Sign In / RA account avatar');
   assert.ok(toolbar.includes('class="team-account-btn"'), 'Top-right avatar must use compact circular .team-account-btn');
   assert.ok(toolbar.includes('aria-haspopup="menu"'), 'Top-right avatar button must declare aria-haspopup="menu"');
 
-  // Verify dedicated .toolbar-account-group pins RA avatar to far top-right on both wide and <=1520px wrapped headers
+  // Verify dedicated .toolbar-account-group holds signed-out theme fallback, ? help link, Sign In, and RA avatar
   const accountGroupMatch = toolbar.match(/<div class="toolbar-group toolbar-account-group">([\s\S]*?)<\/div>/);
-  assert.ok(accountGroupMatch, 'Desktop header must wrap account controls in dedicated .toolbar-account-group');
-  assert.ok(accountGroupMatch[1].includes('data-el="cloud-signin-btn"') && accountGroupMatch[1].includes('data-el="team-user-chip"'),
-    '.toolbar-account-group must contain cloud-signin-btn and team-user-chip');
-  assert.ok(STUDIO_CSS.includes('.toolbar-account-group') && STUDIO_CSS.includes('@media (max-width: 1520px)'),
-    'CSS must pin .toolbar-account-group to top-right on <=1520px wrapped headers');
+  assert.ok(accountGroupMatch, 'Desktop header must wrap account & help controls in dedicated .toolbar-account-group');
+  assert.ok(
+    accountGroupMatch[1].includes('data-action="theme"') &&
+      accountGroupMatch[1].includes('data-action="open-docs-help"') &&
+      accountGroupMatch[1].includes('data-el="cloud-signin-btn"') &&
+      accountGroupMatch[1].includes('data-el="team-user-chip"'),
+    '.toolbar-account-group must contain signed-out theme button, ? help link, cloud-signin-btn, and team-user-chip'
+  );
+
+  // Verify CSS enforces TRUE single-row desktop header (flex-wrap: nowrap; 48px tall; NO <=1520px 2-row wrap)
+  assert.ok(STUDIO_CSS.includes('.toolbar-account-group'), 'CSS must style .toolbar-account-group');
+  assert.ok(!STUDIO_CSS.includes('@media (max-width: 1520px)'), 'CSS must NOT have old <=1520px two-row wrapping rule');
+  const toolbarCssMatch = STUDIO_CSS.match(/\.toolbar\s*\{([\s\S]*?)\}/);
+  assert.ok(toolbarCssMatch, 'Must find .toolbar CSS rule');
+  assert.ok(toolbarCssMatch[1].includes('flex-wrap: nowrap'), '.toolbar must enforce flex-wrap: nowrap');
+  assert.ok(toolbarCssMatch[1].includes('height: 48px') && toolbarCssMatch[1].includes('min-height: 48px'), '.toolbar must be 48px single-row height');
+  assert.ok(STUDIO_CSS.includes('@media (min-width: 960px)'), 'CSS must include explicit desktop min-width: 960px single-row guarantee');
 
   // Verify CSS sizes avatar button to compact ~30px circle
   assert.ok(STUDIO_CSS.includes('.team-account-btn') && STUDIO_CSS.includes('border-radius: 50%'), 'CSS must style .team-account-btn as a circular button');
   assert.ok(STUDIO_CSS.includes('.team-account-menu'), 'CSS must style floating .team-account-menu');
+});
+
+await runTest('Single-Row Top Bar: removes left Docs & Tutorial, Edit/View, Review, Find, multi-stage controls; adds ? Help icon, compact 3-icon layout switcher, and unified status pill', () => {
+  const toolbar = extractDesktopToolbarHtml();
+
+  // 1. No left Docs & Tutorial button; brand leads directly after Files
+  assert.ok(!toolbar.includes('btn-docs') && !toolbar.includes('Docs &amp; Tutorial</span>'),
+    'Desktop toolbar must NOT have left-side Docs & Tutorial button');
+  const filesIdx = toolbar.indexOf('data-action="toggle-sidebar"');
+  const brandIdx = toolbar.indexOf('class="brand"');
+  const betweenFilesAndBrand = toolbar.slice(filesIdx, brandIdx);
+  assert.ok(!betweenFilesAndBrand.includes('<a '), 'ClearNC Studio brand must lead directly after Files button');
+
+  // Compact ? Help icon beside RA opens ./index.html in new tab
+  const helpTag = toolbar.match(/<a[^>]*data-action="open-docs-help"[^>]*>/)?.[0] || '';
+  assert.ok(helpTag.includes('class="btn btn-icon btn-help"'), '? Help icon must use .btn.btn-icon.btn-help');
+  assert.ok(helpTag.includes('href="./index.html"'), '? Help icon must link to ./index.html');
+  assert.ok(helpTag.includes('target="_blank"'), '? Help icon must open in new tab');
+  assert.ok(helpTag.includes('rel="noopener noreferrer"'), '? Help icon must set rel="noopener noreferrer"');
+  assert.ok(helpTag.includes('aria-label="Docs &amp; Tutorial"'), '? Help icon must set aria-label');
+
+  // 2. Unified status pill replaces cert-badge + status in top bar
+  assert.ok(toolbar.includes('data-el="unified-status-pill"'), 'Desktop toolbar must render unified status pill');
+  assert.ok(!toolbar.includes('data-el="cert-badge"'), 'Desktop toolbar must NOT render separate [data-el="cert-badge"]');
+  assert.ok(!toolbar.includes('data-el="status"'), 'Desktop toolbar must NOT render separate [data-el="status"]');
+
+  // 3. Compact 3-icon layout switcher (SVG icons with title + aria-label, no visible text words)
+  assert.ok(toolbar.includes('class="segmented segmented-layout"'), 'Layout switcher must use compact .segmented-layout');
+  for (const mode of ['code', 'both', 'visual']) {
+    const btnMatch = toolbar.match(new RegExp(`<button[^>]*data-layout-btn="${mode}"[^>]*>([\\s\\S]*?)<\\/button>`));
+    assert.ok(btnMatch, `Layout switcher must include data-layout-btn="${mode}"`);
+    assert.ok(btnMatch[0].includes('title=') && btnMatch[0].includes('aria-label='), `Layout button ${mode} must have title & aria-label`);
+    assert.ok(btnMatch[1].includes('<svg'), `Layout button ${mode} must render compact SVG icon`);
+    const visibleText = btnMatch[1].replace(/<svg[\s\S]*?<\/svg>/g, '').trim();
+    assert.equal(visibleText, '', `Layout button ${mode} must be icon-only (no text label)`);
+  }
+
+  // 4. Removed Edit|View segmented control and standalone Review button from desktop toolbar
+  assert.ok(!toolbar.includes('data-mode-btn'), 'Desktop toolbar must NOT render Edit | View [data-mode-btn]');
+  assert.ok(!toolbar.includes('data-action="open-review"'), 'Desktop toolbar must NOT render standalone Review button');
+  assert.ok(STUDIO_CSS.includes('.studio-root[data-team-mode="true"] .toolbar-theme-btn') && STUDIO_CSS.includes('display: none'),
+    'Signed-in top bar must hide standalone theme icon via CSS');
+
+  // Offline/signed-out fallback: theme button toggles with _teamUser
+  const themeBtn = makeFakeElement('button');
+  const themeCtx = { _teamUser: { id: 'u1', name: 'Rajesh' }, themeBtnEl: themeBtn };
+  ClearNCStudioElement.prototype._syncThemeButtonVisibility.call(themeCtx);
+  assert.equal(themeBtn.style.display, 'none', 'Top-bar theme icon must be hidden when signed in');
+  themeCtx._teamUser = null;
+  ClearNCStudioElement.prototype._syncThemeButtonVisibility.call(themeCtx);
+  assert.equal(themeBtn.style.display, '', 'Top-bar theme icon must be visible when signed out / offline');
+
+  // 5. Find removed from top bar and placed in editor tab bar (both local & team renders)
+  assert.ok(!toolbar.includes('data-action="ide-find"'), 'Desktop toolbar must NOT contain Find button');
+  const localTabsBar = makeFakeElement('div');
+  const localSavePill = makeFakeElement('span');
+  localTabsBar.querySelector = (sel) => (sel === '[data-el="editor-save-pill"]' ? localSavePill : null);
+  ClearNCStudioElement.prototype._renderEditorTabs.call({
+    _teamMode: false,
+    _activeExampleId: 'ex1',
+    _exampleDirty: false,
+    _saveState: 'saved',
+    examples: [{ id: 'ex1', name: 'demo.cnc', flavor: 'mill_3axis' }],
+    programCtx: { flavor: 'mill_3axis' },
+    workspace: { isInitialized: true, getOpenTabFiles: () => [], getActiveTabId: () => null },
+    editorTabsBarEl: localTabsBar,
+    _renderSaveIndicator: ClearNCStudioElement.prototype._renderSaveIndicator,
+    _syncMobileChrome: () => {},
+  });
+  assert.ok(localTabsBar.innerHTML.includes('class="editor-find-btn"') && localTabsBar.innerHTML.includes('data-action="ide-find"'),
+    'Local editor tab bar must render compact magnifying-glass Find icon button');
+
+  // 6. Multi-stage controls moved out of top bar into right-pane .panel-tabs (hidden by default)
+  assert.ok(!toolbar.includes('data-el="stage-export"'), 'Desktop toolbar must NOT contain [data-el="stage-export"]');
+  assert.ok(!toolbar.includes('data-el="stage-recovery-wrap"'), 'Desktop toolbar must NOT contain [data-el="stage-recovery-wrap"]');
+  const panelTabsMatch = studioSource.match(/<div class="panel-tabs">([\s\S]*?)<div class="opt-bar"/);
+  assert.ok(panelTabsMatch, 'Must find .panel-tabs section');
+  assert.ok(panelTabsMatch[1].includes('data-el="stage-export"') && panelTabsMatch[1].includes('data-el="stage-recovery-wrap"'),
+    'Multi-stage export & Recovery controls must live in right-pane .panel-tabs');
+  assert.ok(panelTabsMatch[1].includes('data-el="stage-controls" style="display:none;"'),
+    'Multi-stage controls wrapper must be hidden by default until multi-stage program is active');
+});
+
+await runTest('Unified status pill resolves priority states (compiling, certifying, errors/crashes, warnings, certified, valid, ready) and tooltip shows both compile & safety status', () => {
+  const leanCert = { state: 'lean4', label: 'Lean 4 Certified', title: 'Certified Safe by Lean 4 Proof Kernel (1 setup, 42 blocks)' };
+  const wasmCert = { state: 'wasm_gate', label: 'Safety Gate Certified', title: 'Certified Safe by Browser WASM Safety Gate (1 setup, 42 blocks)' };
+  const idleCert = { state: 'idle', label: 'Cert Ready', title: 'Compile a valid program to run formal safety certification' };
+  const failedCert = { state: 'failed', label: 'Certification Failed', title: 'Formal certification failed (1 safety violation)' };
+
+  const compiling = resolveUnifiedStatusState({ compileState: 'compiling', statusText: 'Compiling…', statusCls: 'is-compiling', certBadge: idleCert });
+  assert.equal(compiling.kind, 'busy');
+  assert.equal(compiling.label, 'Compiling…');
+
+  const certifying = resolveUnifiedStatusState({ compileState: 'idle', statusText: 'Verified · Est. 42s', statusCls: 'is-ok', certBadge: { state: 'certifying', label: 'Certifying…', title: 'Running formal safety certification…' }, certifying: true });
+  assert.equal(certifying.kind, 'busy');
+  assert.equal(certifying.label, 'Certifying…');
+
+  const crashes = resolveUnifiedStatusState({ compileState: 'idle', statusText: '2 crashes · 2 errors', statusCls: 'is-error', certBadge: failedCert });
+  assert.equal(crashes.kind, 'error');
+  assert.equal(crashes.label, '2 crashes · 2 errors');
+  assert.equal(crashes.clickAction, 'diagnostics');
+  assert.ok(crashes.title.includes('Compile: 2 crashes · 2 errors') && crashes.title.includes('Safety: Formal certification failed'),
+    'Tooltip must show BOTH compile status and safety certification status');
+
+  const warns = resolveUnifiedStatusState({ compileState: 'idle', statusText: 'Valid · 3 warnings', statusCls: 'is-warn', certBadge: wasmCert });
+  assert.equal(warns.kind, 'warn');
+  assert.equal(warns.label, '3 warnings');
+  assert.equal(warns.clickAction, 'diagnostics');
+  assert.ok(warns.title.includes('Compile: Valid · 3 warnings') && warns.title.includes('Browser WASM Safety Gate'));
+
+  const certifiedLean = resolveUnifiedStatusState({ compileState: 'idle', statusText: 'Verified · Est. 1m 05s', statusCls: 'is-ok', certBadge: leanCert });
+  assert.equal(certifiedLean.kind, 'certified');
+  assert.equal(certifiedLean.icon, '✓');
+  assert.equal(certifiedLean.label, 'Certified');
+  assert.equal(certifiedLean.clickAction, 'cert-modal');
+  assert.ok(certifiedLean.title.includes('Verified · Est. 1m 05s') && certifiedLean.title.includes('Lean 4 Proof Kernel'));
+
+  const certifiedWasm = resolveUnifiedStatusState({ compileState: 'idle', statusText: 'Verified · Est. 40s', statusCls: 'is-ok', certBadge: wasmCert });
+  assert.equal(certifiedWasm.kind, 'certified');
+  assert.equal(certifiedWasm.icon, '✓');
+  assert.equal(certifiedWasm.label, 'Safety Certified');
+  assert.equal(certifiedWasm.clickAction, 'cert-modal');
+
+  const validOnly = resolveUnifiedStatusState({ compileState: 'idle', statusText: 'Valid · 0 errors', statusCls: 'is-ok', certBadge: idleCert });
+  assert.equal(validOnly.kind, 'ok');
+  assert.equal(validOnly.icon, '✓');
+  assert.equal(validOnly.label, 'Valid');
+  assert.equal(validOnly.clickAction, 'cert-modal');
+
+  // Verify live Studio methods _setStatus and _updateCertificationBadge drive unifiedStatusPillEl seamlessly
+  const pillEl = makeFakeElement('button');
+  const iconEl = makeFakeElement('span');
+  const textEl = makeFakeElement('span');
+  const ctx = {
+    _compileState: 'idle',
+    _statusText: 'Ready',
+    _statusCls: '',
+    _certifying: false,
+    online: true,
+    lastCompile: { gcode: { op1: 'G0 X0' } },
+    lastCertification: { status: 'certified', engine: 'lean4_kernel', sections_checked: 1, blocks_checked: 20 },
+    unifiedStatusPillEl: pillEl,
+    unifiedStatusIconEl: iconEl,
+    unifiedStatusTextEl: textEl,
+    _updateUnifiedStatusPill: ClearNCStudioElement.prototype._updateUnifiedStatusPill,
+    _syncMobileChrome: () => {},
+  };
+  ClearNCStudioElement.prototype._setStatus.call(ctx, 'Verified · Est. 12s', 'is-ok');
+  assert.equal(pillEl.dataset.statusKind, 'certified');
+  assert.equal(pillEl.dataset.clickAction, 'cert-modal');
+  assert.equal(iconEl.textContent, '✓');
+  assert.equal(textEl.textContent, 'Certified');
+
+  ClearNCStudioElement.prototype._setStatus.call(ctx, '2 errors', 'is-error');
+  assert.equal(pillEl.dataset.statusKind, 'error');
+  assert.equal(pillEl.dataset.clickAction, 'diagnostics');
+  assert.equal(textEl.textContent, '2 errors');
 });
 
 await runTest('Account & Company dropdown menu renders user info, company list with checkmark, Invite/Members, Create New Company/Team, and Sign Out, and handles actions & Escape/outside close', async () => {
@@ -289,6 +461,8 @@ await runTest('Account & Company dropdown menu renders user info, company list w
     activeTeamId: 't1',
     multiTenant: true,
     wsState: 'connected',
+    theme: 'dark',
+    mode: 'view',
   });
   assert.equal(model.initials, 'RA');
   assert.equal(model.userName, 'Rajesh Akkineni');
@@ -298,6 +472,8 @@ await runTest('Account & Company dropdown menu renders user info, company list w
   assert.equal(model.teams[0].active, true);
   assert.equal(model.teams[1].active, false);
   assert.equal(model.canManageMembers, true);
+  assert.equal(model.themeToggleLabel, 'Switch to Light Theme');
+  assert.equal(model.isViewMode, true);
 
   // Full open/action/Escape lifecycle test on mock Studio context
   const docListeners = new Map();
@@ -329,6 +505,8 @@ await runTest('Account & Company dropdown menu renders user info, company list w
       _teamMode: true,
       _cloudMultiTenant: true,
       _teamUser: { id: 'u1', name: 'Rajesh Akkineni', email: 'rajesh@primeform.io' },
+      _theme: 'dark',
+      _mode: 'edit',
       _accountMenuOpen: false,
       _onAccountMenuDocPointerDown: null,
       _onAccountMenuDocKeyDown: null,
@@ -347,6 +525,16 @@ await runTest('Account & Company dropdown menu renders user info, company list w
       _closeFileContextMenu: () => {},
       _closeAllTeamNewMenus: () => {},
       _setMachinePickerOpen: () => {},
+      _saveTheme: (t) => calls.push(['save-theme', t]),
+      set theme(t) {
+        this._theme = t;
+        calls.push(['set-theme', t]);
+      },
+      set mode(m) {
+        this._mode = m;
+        calls.push(['set-mode', m]);
+      },
+      _openReviewModal: () => calls.push(['open-review']),
       _switchActiveTeam: async (id) => calls.push(['switch-team', id]),
       _openTeamMembersModal: async () => calls.push(['team-members']),
       _openCreateTeamModal: () => calls.push(['team-create']),
@@ -369,6 +557,17 @@ await runTest('Account & Company dropdown menu renders user info, company list w
     assert.ok(menuEl.innerHTML.includes('aria-checked="true"'), 'Active company must have active checkmark');
     assert.ok(menuEl.innerHTML.includes('Invite / Manage Members'), 'Menu must include Invite / Manage Members action');
     assert.ok(menuEl.innerHTML.includes('Create New Company / Team'), 'Menu must include Create New Company / Team action');
+    // Studio section between Company/Team and Sign Out
+    const companyIdx = menuEl.innerHTML.indexOf('Company / Team');
+    const studioIdx = menuEl.innerHTML.indexOf('>Studio<');
+    const signOutIdx = menuEl.innerHTML.indexOf('Sign Out');
+    assert.ok(studioIdx > companyIdx && studioIdx < signOutIdx, 'STUDIO section must appear between Company / Team and Sign Out');
+    assert.ok(menuEl.innerHTML.includes('Switch to Light Theme') && menuEl.innerHTML.includes('data-account-act="toggle-theme"'),
+      'STUDIO section must include Theme toggle');
+    assert.ok(menuEl.innerHTML.includes('View-Only Mode') && menuEl.innerHTML.includes('data-account-act="toggle-view-mode"'),
+      'STUDIO section must include View-Only Mode toggle');
+    assert.ok(menuEl.innerHTML.includes('Submit for Review / Report Issue') && menuEl.innerHTML.includes('data-account-act="open-review"'),
+      'STUDIO section must include Submit for Review / Report Issue');
     assert.ok(menuEl.innerHTML.includes('Sign Out'), 'Menu must include Sign Out action');
 
     // Escape closes menu & restores focus
@@ -379,7 +578,7 @@ await runTest('Account & Company dropdown menu renders user info, company list w
     assert.equal(menuEl.hidden, true);
     assert.equal(triggerEl.focused, true);
 
-    // Reopen & test actions
+    // Reopen & test actions (company + studio + signout)
     ctx._openAccountMenu();
     await ctx._handleAccountMenuAction('switch-team', 't2');
     assert.equal(ctx._accountMenuOpen, false);
@@ -388,11 +587,24 @@ await runTest('Account & Company dropdown menu renders user info, company list w
     ctx._openAccountMenu();
     await ctx._handleAccountMenuAction('team-create');
     ctx._openAccountMenu();
+    await ctx._handleAccountMenuAction('toggle-theme');
+    ctx._openAccountMenu();
+    assert.ok(menuEl.innerHTML.includes('Switch to Dark Theme'), 'Theme label must update to Switch to Dark Theme when in light mode');
+    await ctx._handleAccountMenuAction('toggle-view-mode');
+    ctx._openAccountMenu();
+    assert.ok(menuEl.innerHTML.includes('role="menuitemcheckbox" aria-checked="true" data-account-act="toggle-view-mode"'),
+      'View-Only Mode must display checked state when mode is view');
+    await ctx._handleAccountMenuAction('open-review');
+    ctx._openAccountMenu();
     await ctx._handleAccountMenuAction('signout');
     assert.deepEqual(calls, [
       ['switch-team', 't2'],
       ['team-members'],
       ['team-create'],
+      ['save-theme', 'light'],
+      ['set-theme', 'light'],
+      ['set-mode', 'view'],
+      ['open-review'],
       ['signout'],
     ]);
   } finally {
@@ -564,9 +776,11 @@ await runTest('Shared file editor tab embeds compact inline Lock icon and remove
     _renderTeamSaveIndicator: ClearNCStudioElement.prototype._renderTeamSaveIndicator,
   });
 
-  // 1. Unlocked shared tab for editor
+  // 1. Unlocked shared tab for editor (also verifies compact Find icon in editor tab bar)
   ClearNCStudioElement.prototype._renderTeamEditorTabs.call(makeCtx({ role: 'member' }));
   assert.ok(!tabsBarEl.innerHTML.includes('editor-lock-btn'), 'Must NOT render standalone right-side .editor-lock-btn');
+  assert.ok(tabsBarEl.innerHTML.includes('class="editor-find-btn"') && tabsBarEl.innerHTML.includes('data-action="ide-find"'),
+    'Team editor tab bar must render compact magnifying-glass Find icon beside vN / Note / Save');
   assert.ok(tabsBarEl.innerHTML.includes('editor-tab-lock is-unlocked'), 'Unlocked shared tab must contain inline .editor-tab-lock');
   assert.ok(tabsBarEl.innerHTML.includes('Lock file for exclusive editing'), 'Unlocked tab lock must include clear tooltip');
   // Personal tab must NOT have lock icon
