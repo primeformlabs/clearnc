@@ -478,13 +478,31 @@ fn build_setup_card(
         (xz, yz, zz, "standard".to_string(), None)
     };
 
-    // Include explicit locate_datum manual notes from setup steps
+    // Include explicit locate_datum manual notes and declared touch_probe specs from setup steps
+    let mut noted_probes: Vec<String> = Vec::new();
     for st in &setup.steps {
         for op in &st.ops {
-            if op.kind == "locate_datum" {
+            if matches!(op.kind.as_str(), "locate_datum" | "datum_pickup") {
                 if let Some(note) = op.fields.get("manual_note").and_then(EvalVal::as_str) {
                     if !instructions.iter().any(|existing| existing == note) {
                         instructions.push(note.to_string());
+                    }
+                }
+                let pt = op
+                    .fields
+                    .get("probe_tool")
+                    .and_then(EvalVal::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| crate::compiler_mill3::first_touch_probe_tool(prog));
+                if let Some(pt_name) = pt {
+                    if !noted_probes.contains(&pt_name) {
+                        noted_probes.push(pt_name.clone());
+                        let spec = crate::compiler_mill3::TouchProbeSpec::from_program(prog, &pt_name);
+                        let note = spec.summary_note();
+                        if !instructions.iter().any(|existing| existing == &note) {
+                            instructions.push(note);
+                        }
                     }
                 }
             }
@@ -724,12 +742,27 @@ fn build_tool_crib(
             .and_then(EvalVal::as_str)
             .unwrap_or("tool")
             .to_string();
-        let diameter_mm = tf.and_then(|m| eval_mm(m.get("dia"))).map(r3);
+        let diameter_mm = tf
+            .and_then(|m| {
+                eval_mm(
+                    m.get("dia")
+                        .or_else(|| m.get("stylus_dia"))
+                        .or_else(|| m.get("tip_dia")),
+                )
+            })
+            .map(r3);
         let flute_length_mm = tf
             .and_then(|m| eval_mm(m.get("flute_len").or_else(|| m.get("max_depth"))))
             .map(r2);
         let declared_reach_mm = tf
-            .and_then(|m| eval_mm(m.get("reach").or_else(|| m.get("stickout"))))
+            .and_then(|m| {
+                eval_mm(
+                    m.get("reach")
+                        .or_else(|| m.get("stylus_len"))
+                        .or_else(|| m.get("length"))
+                        .or_else(|| m.get("stickout")),
+                )
+            })
             .map(r2);
         let holder_dia_mm = tf.and_then(|m| eval_mm(m.get("holder_dia"))).map(r2);
         let material = tf

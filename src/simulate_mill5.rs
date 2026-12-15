@@ -351,6 +351,7 @@ impl ToolAssembly5 {
         let dia = tf
             .and_then(|m| {
                 q_val(m.get("dia"), &[Dimension::Length, Dimension::Diameter])
+                    .or_else(|| q_val(m.get("stylus_dia"), &[Dimension::Length, Dimension::Diameter]))
                     .or_else(|| q_val(m.get("tip_dia"), &[Dimension::Length, Dimension::Diameter]))
             })
             .or_else(|| info.and_then(|i| i.dia_mm))

@@ -4,22 +4,22 @@
  * live validation/compilation, G-code inspection, and bidirectional step traceability.
  */
 
-import { STUDIO_CSS } from './clearnc-styles.js?v=0.25.9';
+import { STUDIO_CSS } from './clearnc-styles.js?v=0.26.0';
 import {
   CONTROLLERS_BY_FLAVOR,
   FALLBACK_SCHEMA,
   FALLBACK_EXAMPLES,
   NEW_TEMPLATES,
   normalizeSchema,
-} from './clearnc-schema.js?v=0.25.9';
+} from './clearnc-schema.js?v=0.26.0';
 import {
   escapeHtml,
   highlightGcodeLine,
   extractProgramContext,
-} from './clearnc-highlighter.js?v=0.25.9';
-import { ClearNCEditor } from './clearnc-editor.js?v=0.25.9';
-import { ClearNCVisualizer } from './clearnc-visualizer.js?v=0.25.9';
-import * as ClearNCWasm from './clearnc-wasm.js?v=0.25.9';
+} from './clearnc-highlighter.js?v=0.26.0';
+import { ClearNCEditor } from './clearnc-editor.js?v=0.26.0';
+import { ClearNCVisualizer } from './clearnc-visualizer.js?v=0.26.0';
+import * as ClearNCWasm from './clearnc-wasm.js?v=0.26.0';
 import {
   ClearNCWorkspace,
   parseImportedCncFile,
@@ -33,24 +33,24 @@ import {
   saveFilesPanelWidth,
   clearSavedFilesPanelWidth,
   resolveEffectiveFilesPanelWidth,
-} from './clearnc-workspace.js?v=0.25.9';
-import { openReviewSubmitModal } from './clearnc-review-submit.js?v=0.25.9';
+} from './clearnc-workspace.js?v=0.26.0';
+import { openReviewSubmitModal } from './clearnc-review-submit.js?v=0.26.0';
 import {
   formatCertificationBadgeState,
   hasReportableVerificationFailure,
   openCertificationModal,
   submitVerificationFailureToGitHub,
-} from './clearnc-certify.js?v=0.25.9';
+} from './clearnc-certify.js?v=0.26.0';
 import {
   buildToolOffsetsMap,
   buildToolReferencedOverrides,
   extractDeclaredToolReferencedMap,
-} from './clearnc-tooling.js?v=0.25.9';
-import { ClearNCStepProviderClient } from './clearnc-step-provider.js?v=0.25.9';
+} from './clearnc-tooling.js?v=0.26.0';
+import { ClearNCStepProviderClient } from './clearnc-step-provider.js?v=0.26.0';
 import {
   openToolsAndSetupModal,
   openStepImportModal,
-} from './clearnc-tooling-ui.js?v=0.25.9';
+} from './clearnc-tooling-ui.js?v=0.26.0';
 import {
   ClearNCHealthPanel,
   patchClearncSourceOps,
@@ -62,7 +62,7 @@ import {
   computeAutoAllImpactSummary,
   computeOpWhatIfComparison,
   updateHealthTabBadge,
-} from './clearnc-health.js?v=0.25.9';
+} from './clearnc-health.js?v=0.26.0';
 import {
   stripRedundantSetupPrefix,
   formatSetupHeaderTitle,
@@ -78,12 +78,12 @@ import {
   sortDiagnosticsBySetup,
   normalizeVizHudStepText,
   formatVizSetupButton,
-} from './clearnc-hierarchy.js?v=0.25.9';
-import { ClearNCDropzone } from './clearnc-dropzone.js?v=0.25.9';
+} from './clearnc-hierarchy.js?v=0.26.0';
+import { ClearNCDropzone } from './clearnc-dropzone.js?v=0.26.0';
 import {
   openVisualOrienterModal,
   patchSetupOrientationInSource,
-} from './clearnc-orienter.js?v=0.25.9';
+} from './clearnc-orienter.js?v=0.26.0';
 import {
   TeamWorkspaceClient,
   TeamConflictError,
@@ -98,8 +98,8 @@ import {
   resolveTeamDropTarget,
   computeLineDiff,
   decideRemoteFileUpdateAction,
-} from './clearnc-team.js?v=0.25.9';
-import { installClearNCDevApi } from './clearnc-dev-api.js?v=0.25.9';
+} from './clearnc-team.js?v=0.26.0';
+import { installClearNCDevApi } from './clearnc-dev-api.js?v=0.26.0';
 import {
   CNC_QUICK_SYMBOLS,
   MOBILE_SUBSHEET_TITLES,
@@ -109,7 +109,7 @@ import {
   normalizeMobileSubsheet,
   insertQuickSymbolAtSelection,
   resolveDefaultSimulationResolution,
-} from './clearnc-mobile.js?v=0.25.9';
+} from './clearnc-mobile.js?v=0.26.0';
 
 function formatCycleTime(seconds) {
   if (seconds === null || seconds === undefined || Number.isNaN(seconds)) return '—';
@@ -393,6 +393,85 @@ export function clampContextMenuPosition(opts = {}) {
   return { left, top, maxHeight, flippedX, flippedY };
 }
 
+/**
+ * Format compact certification checkmark tooltip & accessibility metadata for
+ * the top-header machine picker button.
+ */
+export function formatMachineCertTooltip(machine = {}) {
+  const tier = machine?.certification || 'spec_verified';
+  const label = machine?.name || machine?.model || machine?.id || 'selected controller';
+  if (tier === 'controller_verified') {
+    return {
+      tier,
+      isVerified: true,
+      shortLabel: 'Controller-Verified',
+      tooltip: `Controller-Verified: post-processor G-code syntax, canned cycles, and macro dialects verified for ${label}`,
+    };
+  }
+  if (tier === 'shop_floor_proven') {
+    return {
+      tier,
+      isVerified: true,
+      shortLabel: 'Shop-Floor Proven',
+      tooltip: `Shop-Floor Proven: post-processor validated on live production runs for ${label}`,
+    };
+  }
+  return {
+    tier: 'spec_verified',
+    isVerified: false,
+    shortLabel: 'Spec-Verified',
+    tooltip: `Spec-Verified: post-processor configured from OEM controller specifications for ${label}`,
+  };
+}
+
+/**
+ * Build structured view model for the top-right Account & Company dropdown menu.
+ */
+export function buildAccountMenuModel(opts = {}) {
+  const {
+    user = null,
+    teams = [],
+    activeTeamId = null,
+    multiTenant = false,
+    orgName = '',
+    wsState = 'disconnected',
+  } = opts;
+  const safeUser = user && typeof user === 'object' ? user : {};
+  const userName = String(safeUser.name || safeUser.email || 'Account').trim();
+  const userEmail = String(safeUser.email || '').trim();
+  const initials = getUserInitials(safeUser);
+  const syncLabel =
+    wsState === 'connected'
+      ? 'Live sync connected'
+      : wsState === 'reconnecting'
+        ? 'Reconnecting live sync…'
+        : wsState === 'connecting'
+          ? 'Connecting live sync…'
+          : 'Cloud sync';
+  const teamList = Array.isArray(teams)
+    ? teams.map((t) => ({
+        id: t.id,
+        name: t.name || 'Company',
+        memberCount: Number.isFinite(Number(t.memberCount)) ? Number(t.memberCount) : null,
+        role: t.role || '',
+        active: Boolean(activeTeamId && t.id === activeTeamId),
+      }))
+    : [];
+  return {
+    userName,
+    userEmail,
+    initials,
+    syncState: wsState || 'disconnected',
+    syncLabel,
+    orgName: String(orgName || '').trim(),
+    showCompanySection: Boolean(multiTenant),
+    teams: teamList,
+    activeTeamId: activeTeamId || null,
+    canManageMembers: Boolean(multiTenant && (activeTeamId || teamList.length > 0)),
+    showCreateTeam: Boolean(multiTenant),
+  };
+}
+
 const FLAVOR_META = [
   { id: 'mill_3axis', shortLabel: '3-Axis', fullLabel: '3-Axis Milling' },
   { id: 'mill_5axis', shortLabel: '5-Axis', fullLabel: '5-Axis Milling' },
@@ -463,14 +542,14 @@ export class ClearNCStudioElement extends HTMLElement {
     this._theme = 'dark';
     this._apiBase = '';
     this._controller = '';
-    this._optimizeToolChanges = true;
+    this._optimizeToolChanges = null; // null lets ClearNC program `tool_order` decide (defaults to batched)
     this._optionalStopOnToolChange = false;
     this._stageExportFilter = 'all'; // 'all' | 'only:<name>' | 'resume:<name>'
     this._stageRecoveryOverrides = new Map(); // stageName -> { skip_facing, skip_all_ops, already_at_z_mm, from_z_mm }
     this._stageNames = [];
     this._stageRecoveryOpen = false;
     this._jobToolRefOverrides = new Map(); // toolName -> boolean (true = Already Set / Skip, false = Needs Touch-Off)
-    this._pickupMode = 'manual'; // 'manual' | 'guided_macro' | 'probe'
+    this._pickupMode = 'auto'; // 'auto' | 'manual' | 'guided_macro' | 'probe'
     this._resolution = 'high';
     this._userPickedResolution = false;
     this._preserveVizPosOnNextFlush = false;
@@ -528,6 +607,7 @@ export class ClearNCStudioElement extends HTMLElement {
     this._teamSavedSource = '';
     this._teamDirty = false;
     this._teamSaving = false;
+    this._teamSaveError = false;
     this._teamSaveTimer = null;
     this._teamConflict = null;
     this._teamConflictShowDiff = true;
@@ -545,6 +625,10 @@ export class ClearNCStudioElement extends HTMLElement {
     this._onFileMenuDocPointerDown = null;
     this._onFileMenuDocKeyDown = null;
     this._onFileMenuScrollOrResize = null;
+    this._accountMenuOpen = false;
+    this._onAccountMenuDocPointerDown = null;
+    this._onAccountMenuDocKeyDown = null;
+    this._onAccountMenuResize = null;
 
     this.lastValidate = null;
     this.lastCompile = null;
@@ -610,13 +694,14 @@ export class ClearNCStudioElement extends HTMLElement {
     this._apiBase = (this.getAttribute('api-base') || '').replace(/\/+$/, '');
     this._controller = this.getAttribute('controller') || '';
     if (this.hasAttribute('optimize-tools')) {
-      this._optimizeToolChanges = this.getAttribute('optimize-tools') !== 'false';
+      const attrVal = this.getAttribute('optimize-tools');
+      this._optimizeToolChanges = attrVal === 'true' ? true : attrVal === 'false' ? false : null;
     }
     if (this.hasAttribute('pickup-mode')) {
       const pm = this.getAttribute('pickup-mode');
-      this._pickupMode = ['manual', 'guided_macro', 'probe'].includes(pm) ? pm : 'manual';
+      this._pickupMode = ['auto', 'manual', 'guided_macro', 'probe'].includes(pm) ? pm : 'auto';
     } else if (this.hasAttribute('has-probe')) {
-      this._pickupMode = this.getAttribute('has-probe') === 'true' ? 'probe' : 'manual';
+      this._pickupMode = this.getAttribute('has-probe') === 'true' ? 'probe' : 'auto';
     }
     if (this.hasAttribute('step-provider-url')) {
       const spUrl = (this.getAttribute('step-provider-url') || '').trim();
@@ -793,6 +878,7 @@ export class ClearNCStudioElement extends HTMLElement {
     clearTimeout(this._teamEditingIdleTimer);
     this._teamEditingIdleTimer = null;
     this._closeFileContextMenu({ restoreFocus: false });
+    this._closeAccountMenu({ restoreFocus: false });
     this._closeCloudModal();
     this._cleanupTeamSubscriptions();
     this._teardownExactSession();
@@ -824,18 +910,18 @@ export class ClearNCStudioElement extends HTMLElement {
       this._controller = newVal || '';
       this._syncControllerDropdown();
     } else if (name === 'optimize-tools') {
-      this._optimizeToolChanges = newVal !== 'false';
+      this._optimizeToolChanges = newVal === 'true' ? true : newVal === 'false' ? false : null;
       this._syncOptimizeToggle();
       this.compileNow();
     } else if (name === 'pickup-mode') {
-      const next = ['manual', 'guided_macro', 'probe'].includes(newVal) ? newVal : 'manual';
+      const next = ['auto', 'manual', 'guided_macro', 'probe'].includes(newVal) ? newVal : 'auto';
       if (next !== this._pickupMode) {
         this._pickupMode = next;
         this._syncProbeToggle();
         this.compileNow();
       }
     } else if (name === 'has-probe') {
-      const next = newVal === 'true' ? 'probe' : 'manual';
+      const next = newVal === 'true' ? 'probe' : 'auto';
       if (next !== this._pickupMode) {
         this._pickupMode = next;
         this._syncProbeToggle();
@@ -874,18 +960,29 @@ export class ClearNCStudioElement extends HTMLElement {
     return this._pickupMode;
   }
   set pickupMode(val) {
-    const next = ['manual', 'guided_macro', 'probe'].includes(val) ? val : 'manual';
+    const next = ['auto', 'manual', 'guided_macro', 'probe'].includes(val) ? val : 'auto';
     if (next === this._pickupMode) return;
     this._pickupMode = next;
     this._syncProbeToggle();
     this._persistActiveFileMeta();
     this.compileNow();
   }
+  _getEffectivePickupMode(source = '') {
+    if (this._pickupMode && this._pickupMode !== 'auto') {
+      return this._pickupMode;
+    }
+    const fallback = this.workspace?.getSetupPresets?.()?.datumPickupFallback;
+    if (fallback === 'manual') {
+      const hasDeclaredProbe = /\btype\s*:\s*touch_probe\b/.test(String(source || ''));
+      return hasDeclaredProbe ? 'auto' : 'manual';
+    }
+    return 'auto';
+  }
   get hasProbe() {
     return this._pickupMode === 'probe';
   }
   set hasProbe(val) {
-    this.pickupMode = val ? 'probe' : 'manual';
+    this.pickupMode = val ? 'probe' : 'auto';
   }
   get optionalStopOnToolChange() {
     return this._optionalStopOnToolChange;
@@ -1066,7 +1163,7 @@ export class ClearNCStudioElement extends HTMLElement {
     return this._optimizeToolChanges;
   }
   set optimizeToolChanges(val) {
-    const next = Boolean(val);
+    const next = val === null || val === undefined || val === 'auto' ? null : Boolean(val);
     if (next === this._optimizeToolChanges) return;
     this._optimizeToolChanges = next;
     this._syncOptimizeToggle();
@@ -1144,6 +1241,7 @@ export class ClearNCStudioElement extends HTMLElement {
     let sim = null;
     let opt = null;
     const effectiveToolSetup = toolSetup || this._buildToolSetupOptions(source);
+    const effectivePickupMode = this._getEffectivePickupMode(source);
 
     if (this._backend === 'wasm') {
       const fullRes = await ClearNCWasm.compileFull({
@@ -1153,8 +1251,8 @@ export class ClearNCStudioElement extends HTMLElement {
         tool_setup: effectiveToolSetup,
         optimize_tool_changes: this._optimizeToolChanges,
         resolution,
-        pickup_mode: this._pickupMode,
-        has_probe: this._pickupMode === 'probe',
+        pickup_mode: effectivePickupMode,
+        has_probe: effectivePickupMode === 'probe',
         ...(mill3Post ? { mill3_post: mill3Post } : {}),
       });
       if (fullRes?.superseded || seq !== this._compileSeq) {
@@ -1184,8 +1282,8 @@ export class ClearNCStudioElement extends HTMLElement {
           tool_setup: effectiveToolSetup,
           optimize_tool_changes: this._optimizeToolChanges,
           resolution,
-          pickup_mode: this._pickupMode,
-          has_probe: this._pickupMode === 'probe',
+          pickup_mode: effectivePickupMode,
+          has_probe: effectivePickupMode === 'probe',
           ...(mill3Post ? { mill3_post: mill3Post } : {}),
         }),
       }),
@@ -1211,8 +1309,8 @@ export class ClearNCStudioElement extends HTMLElement {
             source,
             optimize_tool_changes: this._optimizeToolChanges,
             resolution,
-            pickup_mode: this._pickupMode,
-            has_probe: this._pickupMode === 'probe',
+            pickup_mode: effectivePickupMode,
+            has_probe: effectivePickupMode === 'probe',
           }),
         });
         if (seq !== this._compileSeq) return { superseded: true };
@@ -1373,14 +1471,15 @@ export class ClearNCStudioElement extends HTMLElement {
 
     // Run formal safety certification asynchronously whenever final G-code was generated
     if (!isPreviewTier && compJson?.gcode) {
+      const effectivePickupMode = this._getEffectivePickupMode(source);
       this._runCertification(seq, {
         source,
         controller: controller || null,
         tool_offsets: toolOffsets,
         optimize_tool_changes: this._optimizeToolChanges,
         resolution,
-        pickup_mode: this._pickupMode,
-        has_probe: this._pickupMode === 'probe',
+        pickup_mode: effectivePickupMode,
+        has_probe: effectivePickupMode === 'probe',
         ...(mill3Post ? { mill3_post: mill3Post } : {}),
       });
     }
@@ -1395,6 +1494,7 @@ export class ClearNCStudioElement extends HTMLElement {
     compJson = null,
   } = {}) {
     const effectiveToolSetup = toolSetup || this._buildToolSetupOptions(source);
+    const effectivePickupMode = this._getEffectivePickupMode(source);
     const proveModeRaw =
       this._proveMode ??
       mill3Post?.prove_mode ??
@@ -1414,8 +1514,8 @@ export class ClearNCStudioElement extends HTMLElement {
       tool_offsets: toolOffsets,
       tool_setup: effectiveToolSetup,
       optimize_tool_changes: this._optimizeToolChanges,
-      pickup_mode: this._pickupMode,
-      has_probe: this._pickupMode === 'probe',
+      pickup_mode: effectivePickupMode,
+      has_probe: effectivePickupMode === 'probe',
       prove_mode: proveMode,
       safe_restart_blocks: safeRestartBlocks,
       ...(mill3Post ? { mill3_post: mill3Post } : {}),
@@ -1683,7 +1783,7 @@ export class ClearNCStudioElement extends HTMLElement {
       <style>${STUDIO_CSS}</style>
       <div class="studio-root" data-theme="dark" data-mode="edit" data-layout="both" data-compile-state="idle" data-ui="desktop" data-mobile-tab="3d">
         <header class="toolbar">
-          <div class="toolbar-group">
+          <div class="toolbar-group toolbar-group-left">
             <button type="button" class="btn btn-files is-active" data-action="toggle-sidebar" aria-pressed="true" title="Toggle Local Workspace &amp; Files Sidebar">
               &#9776; Files <span class="btn-files-badge" data-el="files-count-badge">0</span>
             </button>
@@ -1691,21 +1791,15 @@ export class ClearNCStudioElement extends HTMLElement {
             <div class="brand">
               <span>ClearNC</span>
               <span class="brand-sub">Studio</span>
-              <a class="version-pill" href="./changelog.html" title="ClearNC v0.25.9 Release Notes">v0.25.9</a>
+              <a class="version-pill" href="./changelog.html" title="ClearNC v0.26.0 Release Notes">v0.26.0</a>
               <a class="cloud-brand-credit" data-el="cloud-brand-credit" style="display:none;" target="_blank" rel="noopener noreferrer"></a>
             </div>
             <span class="flavor-badge" data-flavor="mill_3axis">3-AXIS MILL</span>
-
-            <button type="button" class="btn btn-ide" data-action="ide-find" title="Find &amp; Replace in program (Ctrl+F / Ctrl+H)">Find</button>
-            <button type="button" class="btn btn-ide" data-action="open-tools-setup" title="Manage Tool Crib (T/H/D offsets), Material/Stock/Workholding &amp; STEP Provider">Tools &amp; Setup</button>
-          </div>
-
-          <div class="toolbar-group">
             <div class="machine-picker" data-el="machine-picker">
               <select class="machine-picker-native" data-el="controller" aria-label="Target CNC Controller" tabindex="-1"></select>
               <button type="button" class="machine-picker-btn" data-el="machine-picker-btn" aria-haspopup="listbox" aria-expanded="false" title="Select target CNC machine &amp; controller">
                 <span class="machine-picker-label" data-el="machine-picker-label">Mitsubishi M80</span>
-                <span class="cert-pill" data-el="machine-picker-cert" data-tier="controller_verified">Controller-Verified</span>
+                <span class="machine-cert-icon" data-el="machine-picker-cert" data-tier="controller_verified" role="img" aria-label="Controller-Verified" title="Controller-Verified: post-processor G-code syntax, canned cycles, and macro dialects verified for Mitsubishi M80"><svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.2 8.4l3.1 3.1 6.5-6.8"/></svg></span>
                 <span class="machine-picker-caret">&#9662;</span>
               </button>
               <div class="machine-popover" data-el="machine-popover" role="dialog" aria-label="Select CNC Machine">
@@ -1728,12 +1822,11 @@ export class ClearNCStudioElement extends HTMLElement {
               </div>
             </div>
 
-            <div class="segmented" role="group" aria-label="Tool-Change Order">
-              <button type="button" data-opt-btn="batched" class="active" title="Dependency-safe tool batching to minimize tool changes">Batch Tools</button>
-              <button type="button" data-opt-btn="strict" title="Keep exact feature-by-feature step order">Strict Order</button>
-            </div>
+            <button type="button" class="btn btn-ide" data-action="ide-find" title="Find &amp; Replace in program (Ctrl+F / Ctrl+H)">Find</button>
+            <button type="button" class="btn btn-ide" data-action="open-tools-setup" title="Manage Tool Crib (T/H/D offsets), Material/Stock/Workholding &amp; STEP Provider">Tools &amp; Setup</button>
+          </div>
 
-            <button type="button" class="btn btn-ide" data-action="toggle-opt-stop" aria-pressed="false" title="Emit M01 optional stop at safe Z home before each tool change (mill_3axis)">M01</button>
+          <div class="toolbar-group toolbar-group-right">
             <select class="btn btn-ide" data-el="stage-export" style="display:none;" aria-label="Multi-stage export filter" title="Export all stages, a single stage, or resume from a stage"></select>
             <div class="stage-recovery-wrap" data-el="stage-recovery-wrap" style="display:none;">
               <button type="button" class="btn btn-ide" data-action="toggle-stage-recovery" aria-expanded="false" title="Per-stage recovery overrides: skip facing/ops or set pre-machined Z (already_at_z) / uneven stock top">Recovery</button>
@@ -1744,12 +1837,6 @@ export class ClearNCStudioElement extends HTMLElement {
                 </div>
                 <div class="stage-recovery-list" data-el="stage-recovery-list"></div>
               </div>
-            </div>
-
-            <div class="segmented" data-el="probe-toggle" role="group" aria-label="Multi-Setup Datum Pickup Mode">
-              <button type="button" data-probe-btn="manual" class="active" title="Emit M00 manual operator datum pickup checklist">Manual</button>
-              <button type="button" data-probe-btn="guided_macro" title="Emit Mitsubishi M80 / Fanuc #3006 guided jog &amp; #5021-#5023 -&gt; G10 L2 capture macros">Guided Macro</button>
-              <button type="button" data-probe-btn="probe" title="Emit automated 3D touch-probe macro cycles (G65 P9814/P9811)">With Probe</button>
             </div>
 
             <div class="segmented" role="group" aria-label="Workspace Layout" title="Switch between Code, Both, or Visualization layout">
@@ -1764,7 +1851,6 @@ export class ClearNCStudioElement extends HTMLElement {
             </div>
 
             <button type="button" class="btn btn-icon" data-action="theme" title="Switch to light theme" aria-label="Switch to light theme"><svg class="icon-sun" width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M7.5 1H8.5V3.5H7.5z"/><path d="M10.8 3.4H13.3V4.4H10.8z" transform="rotate(-45 12.041 3.923)"/><path d="M12.5 7.5H15V8.5H12.5z"/><path d="M11.6 10.8H12.6V13.3H11.6z" transform="rotate(-45 12.075 12.04)"/><path d="M7.5 12.5H8.5V15H7.5z"/><path d="M2.7 11.6H5.2V12.6H2.7z" transform="rotate(-45 3.96 12.078)"/><path d="M1 7.5H3.5V8.5H1z"/><path d="M3.4 2.7H4.4V5.2H3.4z" transform="rotate(-45 3.925 3.961)"/><path d="M8,6c1.1,0,2,0.9,2,2s-0.9,2-2,2S6,9.1,6,8S6.9,6,8,6 M8,5C6.3,5,5,6.3,5,8s1.3,3,3,3s3-1.3,3-3S9.7,5,8,5z"/></svg><svg class="icon-moon" width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M7.2,2.3c-1,4.4,1.7,8.7,6.1,9.8c0.1,0,0.1,0,0.2,0c-1.1,1.2-2.7,1.8-4.3,1.8c-0.1,0-0.2,0-0.2,0C5.6,13.8,3,11,3.2,7.7 C3.2,5.3,4.8,3.1,7.2,2.3 M8,1L8,1C4.1,1.6,1.5,5.3,2.1,9.1c0.6,3.3,3.4,5.8,6.8,5.9c0.1,0,0.2,0,0.3,0c2.3,0,4.4-1.1,5.8-3 c0.2-0.2,0.1-0.6-0.1-0.7c-0.1-0.1-0.2-0.1-0.3-0.1c-3.9-0.3-6.7-3.8-6.4-7.6C8.3,3,8.4,2.4,8.6,1.8c0.1-0.3,0-0.6-0.3-0.7 C8.1,1,8.1,1,8,1z"/></svg></button>
-            <button type="button" class="btn" data-action="download-cnc" title="Download ClearNC source (.cnc)">.cnc</button>
             <button type="button" class="btn btn-ide btn-review-trigger" data-action="open-review" title="Opt-in diagnostic report &amp; GitHub review submission">Review</button>
             <button type="button" class="cert-status-badge" data-el="cert-badge" data-cert-state="idle" title="Formal safety certification status">
               <span class="cert-badge-icon" aria-hidden="true">&#9670;</span>
@@ -1772,13 +1858,14 @@ export class ClearNCStudioElement extends HTMLElement {
               <span class="cert-badge-text" data-el="cert-badge-text">Cert Ready</span>
             </button>
             <span class="status-pill" data-el="status"><span class="dot"></span><span class="status-spinner" aria-hidden="true"></span><span class="status-text">Ready</span></span>
-            <button type="button" class="btn-cloud-signin" data-el="cloud-signin-btn" data-action="open-cloud-auth" style="display:none;" title="Sign in or create an account for Cloud Sync &amp; Team folders">&#9729; Sign In / Cloud Sync</button>
-            <div class="team-user-chip" data-el="team-user-chip" style="display:none;">
-              <span class="team-sync-dot" data-el="team-sync-dot" data-state="disconnected" title="Team sync status"></span>
+          </div>
+
+          <div class="toolbar-group toolbar-account-group">
+            <button type="button" class="btn-cloud-signin" data-el="cloud-signin-btn" data-action="open-cloud-auth" style="display:none;" title="Sign in or create an account for Cloud Sync &amp; Team folders">Sign In</button>
+            <button type="button" class="team-account-btn" data-el="team-user-chip" data-action="toggle-account-menu" aria-haspopup="menu" aria-expanded="false" aria-label="Account and company menu" style="display:none;">
               <span class="team-avatar" data-el="team-avatar">TM</span>
-              <span class="team-user-name" data-el="team-user-name">User</span>
-              <button type="button" class="team-signout-btn" data-action="team-signout" title="Sign out of Team Workspace">Sign out</button>
-            </div>
+              <span class="team-sync-dot" data-el="team-sync-dot" data-state="disconnected" aria-hidden="true"></span>
+            </button>
           </div>
         </header>
 
@@ -1891,7 +1978,6 @@ export class ClearNCStudioElement extends HTMLElement {
                       <span class="ws-team-sec-icon" aria-hidden="true"><svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor"><path d="M8 1a7 7 0 1 0 0 14A7 7 0 0 0 8 1zm4.9 6h-2.1a10.6 10.6 0 0 0-.9-3.5A5.5 5.5 0 0 1 12.9 7zM8 2.6c.7.9 1.3 2.4 1.5 4.4h-3c.2-2 .8-3.5 1.5-4.4zM6.1 3.5A10.6 10.6 0 0 0 5.2 7H3.1a5.5 5.5 0 0 1 3-3.5zM3.1 9h2.1c.2 1.3.5 2.5.9 3.5A5.5 5.5 0 0 1 3.1 9zm4.9 4.4c-.7-.9-1.3-2.4-1.5-4.4h3c-.2 2-.8 3.5-1.5 4.4zm1.9-.9c.4-1 .7-2.2.9-3.5h2.1a5.5 5.5 0 0 1-3 3.5z"/></svg></span>
                       <span data-el="ws-team-shared-title">Shared Team</span>
                       <span class="ws-count" data-el="ws-team-shared-count">0</span>
-                      <span class="ws-team-live-badge" data-el="ws-team-live-badge" data-state="disconnected"><span class="ws-team-live-dot"></span>LIVE</span>
                     </button>
                     <div class="ws-head-actions">
                       <button type="button" class="ws-icon-btn" data-action="ws-team-new-folder" data-scope="shared" data-el="ws-team-new-folder-shared" title="Create new folder in Shared Team">+ Folder</button>
@@ -2086,7 +2172,7 @@ export class ClearNCStudioElement extends HTMLElement {
                       <span class="m-gc-machine-name" data-m-el="gcode-machine-name">Mitsubishi M80</span>
                       <span class="m-gc-caret" aria-hidden="true">&#9662;</span>
                     </button>
-                    <button type="button" class="m-gc-btn m-gc-job" data-m-action="open-job-sheet" data-m-el="gcode-job-btn" title="Job, M01, Multi-Stage &amp; Recovery">
+                    <button type="button" class="m-gc-btn m-gc-job" data-m-action="open-job-sheet" data-m-el="gcode-job-btn" title="Job, Multi-Stage &amp; Recovery">
                       <span>Job</span>
                       <span class="m-gc-job-badge" data-m-el="gcode-job-badge"></span>
                     </button>
@@ -2135,7 +2221,7 @@ export class ClearNCStudioElement extends HTMLElement {
               <div class="m-drawer-head">
                 <div class="m-drawer-brand">
                   <span class="m-drawer-title">ClearNC Studio</span>
-                  <span class="m-drawer-ver">v0.25.9</span>
+                  <span class="m-drawer-ver">v0.26.0</span>
                 </div>
                 <button type="button" class="m-drawer-close" data-m-action="close-drawer" aria-label="Close menu">&times;</button>
               </div>
@@ -2187,7 +2273,7 @@ export class ClearNCStudioElement extends HTMLElement {
                   <span class="m-drawer-meta">T/H/D</span>
                 </button>
                 <button type="button" class="m-drawer-item" data-m-action="open-job-sheet">
-                  <span class="m-drawer-item-left"><span class="m-drawer-ic" aria-hidden="true">&#9881;</span><span>Job, M01 &amp; Recovery</span></span>
+                  <span class="m-drawer-item-left"><span class="m-drawer-ic" aria-hidden="true">&#9881;</span><span>Job &amp; Recovery</span></span>
                   <span class="m-drawer-meta" data-m-el="drawer-job-meta">Default</span>
                 </button>
 
@@ -2254,23 +2340,15 @@ export class ClearNCStudioElement extends HTMLElement {
           </div>
         </aside>
 
-        <!-- Sheet B: Job, Multi-Stage, M01 & Recovery Bottom Sheet -->
+        <!-- Sheet B: Job, Multi-Stage & Recovery Bottom Sheet -->
         <div class="m-job-backdrop" data-el="m-job-backdrop" aria-hidden="true"></div>
-        <section class="m-job-sheet" data-el="m-job-sheet" role="dialog" aria-modal="true" aria-label="Job, Multi-Stage, M01 and Recovery">
+        <section class="m-job-sheet" data-el="m-job-sheet" role="dialog" aria-modal="true" aria-label="Job, Multi-Stage and Recovery">
           <div class="m-sheet-handle" aria-hidden="true"></div>
           <div class="m-job-head">
-            <h3>Job, M01 &amp; Recovery</h3>
+            <h3>Job &amp; Recovery</h3>
             <button type="button" class="m-sheet-close-btn" data-m-action="close-job-sheet" aria-label="Close Job Controls">&times;</button>
           </div>
           <div class="m-job-body">
-            <div class="m-job-switch-row" data-m-el="job-m01-row">
-              <div class="m-job-switch-copy">
-                <div class="m-job-switch-title">M01 Optional Stop</div>
-                <div class="m-job-switch-sub">Pause at safe Z home before each tool change</div>
-              </div>
-              <button type="button" class="m-switch-btn" role="switch" aria-checked="false" data-m-action="job-toggle-m01" data-m-el="job-m01-switch" aria-label="Toggle M01 Optional Stop"></button>
-            </div>
-
             <div class="m-job-sec" data-m-el="job-stage-section" hidden>
               <div class="m-job-sec-label">Multi-Stage Export Filter</div>
               <select class="m-job-select" data-m-el="job-stage-select" aria-label="Multi-Stage Export Filter"></select>
@@ -2282,23 +2360,6 @@ export class ClearNCStudioElement extends HTMLElement {
                 <button type="button" class="m-job-reset-btn" data-m-action="job-reset-recovery">Reset All</button>
               </div>
               <div class="m-job-recovery-list" data-m-el="job-recovery-list"></div>
-            </div>
-
-            <div class="m-job-sec">
-              <div class="m-job-sec-label">Tool Order</div>
-              <div class="m-seg" role="group" aria-label="Tool Order">
-                <button type="button" data-opt-btn="batched" class="active">Batch Tools</button>
-                <button type="button" data-opt-btn="strict">Strict Order</button>
-              </div>
-            </div>
-
-            <div class="m-job-sec" data-m-el="more-probe-row">
-              <div class="m-job-sec-label">Execution / Datum Pickup Mode</div>
-              <div class="m-seg" role="group" aria-label="Execution Mode">
-                <button type="button" data-probe-btn="manual" class="active">Manual</button>
-                <button type="button" data-probe-btn="guided_macro">Guided Macro</button>
-                <button type="button" data-probe-btn="probe">With Probe</button>
-              </div>
             </div>
           </div>
         </section>
@@ -2335,6 +2396,7 @@ export class ClearNCStudioElement extends HTMLElement {
         <div class="team-auth-gate" data-el="team-auth-gate" role="dialog" aria-modal="true" aria-label="Sign in to ClearNC Team Workspace"></div>
 
         <div class="ws-file-context-menu" data-el="ws-file-context-menu" role="menu" aria-hidden="true" tabindex="-1" hidden></div>
+        <div class="team-account-menu" data-el="team-account-menu" role="menu" aria-hidden="true" tabindex="-1" hidden></div>
 
         <div class="studio-toast" data-el="studio-toast" role="status" aria-live="polite"></div>
       </div>
@@ -2380,6 +2442,7 @@ export class ClearNCStudioElement extends HTMLElement {
     this.wsTeamSwitcherWrapEl = q('[data-el="ws-team-switcher-wrap"]');
     this.wsTeamSharedTitleEl = q('[data-el="ws-team-shared-title"]');
     this.teamUserChipEl = q('[data-el="team-user-chip"]');
+    this.teamAccountMenuEl = q('[data-el="team-account-menu"]');
     this.teamSyncDotEl = q('[data-el="team-sync-dot"]');
     this.teamAvatarEl = q('[data-el="team-avatar"]');
     this.teamUserNameEl = q('[data-el="team-user-name"]');
@@ -2393,7 +2456,6 @@ export class ClearNCStudioElement extends HTMLElement {
     this.wsTeamSharedCountEl = q('[data-el="ws-team-shared-count"]');
     this.wsTeamPersonalListEl = q('[data-el="ws-team-personal-list"]');
     this.wsTeamSharedListEl = q('[data-el="ws-team-shared-list"]');
-    this.wsTeamLiveBadgeEl = q('[data-el="ws-team-live-badge"]');
     this.wsTeamNewPersonalEl = q('[data-el="ws-team-new-personal"]');
     this.wsTeamNewSharedEl = q('[data-el="ws-team-new-shared"]');
     this.wsTeamNewFolderSharedEl = q('[data-el="ws-team-new-folder-shared"]');
@@ -2747,11 +2809,20 @@ export class ClearNCStudioElement extends HTMLElement {
     });
 
     // Delegated clicks on Open Editor Tabs bar
+    this.editorTabsBarEl.addEventListener('keydown', async (e) => {
+      if (e.key !== 'Enter' && e.key !== ' ') return;
+      const lockBtn = e.target.closest('[data-action="team-toggle-lock"]');
+      if (lockBtn && this._teamMode) {
+        e.preventDefault();
+        e.stopPropagation();
+        await this._toggleActiveFileLock(lockBtn, lockBtn.dataset.lockFileId || null);
+      }
+    });
     this.editorTabsBarEl.addEventListener('click', async (e) => {
       const lockBtn = e.target.closest('[data-action="team-toggle-lock"]');
-      if (lockBtn && this._teamMode && this._activeTeamFile) {
+      if (lockBtn && this._teamMode) {
         e.stopPropagation();
-        await this._toggleActiveFileLock(lockBtn);
+        await this._toggleActiveFileLock(lockBtn, lockBtn.dataset.lockFileId || null);
         return;
       }
       const histBtn = e.target.closest('[data-action="team-open-history"]');
@@ -3007,8 +3078,8 @@ export class ClearNCStudioElement extends HTMLElement {
       this.theme = next;
     });
 
-    // Download .cnc (always allowed freely)
-    sr.querySelector('[data-action="download-cnc"]').addEventListener('click', () => {
+    // Download .cnc (guarded; removed from desktop top toolbar in v0.26.0 — lives in file card menu)
+    sr.querySelector('[data-action="download-cnc"]')?.addEventListener('click', () => {
       const activeFile = this._getActiveWorkspaceFile();
       const filename = activeFile
         ? activeFile.name
@@ -3628,9 +3699,10 @@ export class ClearNCStudioElement extends HTMLElement {
     if (opt.policy === 'strict') {
       this.optPillEl.classList.add('is-strict');
       this.optPillEl.textContent = `Tool order: Strict (${after} change${after === 1 ? '' : 's'})`;
-      this.optMetaEl.textContent = this._optimizeToolChanges
-        ? 'Locked by program (tool_order: strict)'
-        : 'Original feature-by-feature order';
+      this.optMetaEl.textContent =
+        this._optimizeToolChanges === false
+          ? 'Original feature-by-feature order'
+          : 'Program policy (tool_order: strict)';
     } else if (saved > 0) {
       this.optPillEl.classList.add('is-saved');
       this.optPillEl.textContent = `Tool changes: ${before} → ${after} (-${saved}, saved ${formatCycleTime(savedSec)})`;
@@ -3845,6 +3917,7 @@ export class ClearNCStudioElement extends HTMLElement {
     const toolOffsets = this._getActiveToolOffsets(candidateSource);
     const toolSetup = this._buildToolSetupOptions(candidateSource);
     const mill3Post = this._buildMill3PostOptions();
+    const effectivePickupMode = this._getEffectivePickupMode(candidateSource);
     const payload = {
       source: candidateSource,
       controller: controller || null,
@@ -3852,8 +3925,8 @@ export class ClearNCStudioElement extends HTMLElement {
       tool_setup: toolSetup,
       optimize_tool_changes: this._optimizeToolChanges,
       resolution: 'fast',
-      pickup_mode: this._pickupMode,
-      has_probe: this._pickupMode === 'probe',
+      pickup_mode: effectivePickupMode,
+      has_probe: effectivePickupMode === 'probe',
       ...(mill3Post ? { mill3_post: mill3Post } : {}),
     };
 
@@ -4605,11 +4678,13 @@ export class ClearNCStudioElement extends HTMLElement {
       this._pickerPreviewFlavor = null;
       this._machineFocusIndex = -1;
       this.machineSearchEl.value = '';
-      // Avoid clipping off the left edge when toolbar wraps on narrower viewports
+      // Align popover to left edge of picker (now beside machine type on the left),
+      // falling back to right-aligned only if left-aligned would overflow the right edge.
       const rect = this.machinePickerEl.getBoundingClientRect();
       const popWidth = Math.min(460, window.innerWidth - 24);
+      const fitsLeftAligned = rect.left + popWidth <= window.innerWidth - 12;
       const clipsLeft = rect.right - popWidth < 12;
-      this.machinePopoverEl.classList.toggle('align-left', clipsLeft);
+      this.machinePopoverEl.classList.toggle('align-left', fitsLeftAligned || clipsLeft);
       this._renderMachinePopoverList('');
       requestAnimationFrame(() => this.machineSearchEl.focus());
     }
@@ -4669,15 +4744,16 @@ export class ClearNCStudioElement extends HTMLElement {
     const active = this._getActiveMachineProfile();
     if (!active) return;
     this.machinePickerLabelEl.textContent = active.name || active.model || active.id;
-    const tier = active.certification || 'spec_verified';
-    this.machinePickerCertEl.dataset.tier = tier;
-    this.machinePickerCertEl.textContent =
-      tier === 'controller_verified'
-        ? 'Ctrl-Verified'
-        : tier === 'shop_floor_proven'
-          ? 'Shop-Proven'
-          : 'Spec-Verified';
-    this.machinePickerBtnEl.title = `${active.manufacturer} ${active.model} (${active.controller_display || active.id}) · ${active.certification_label || 'Verified'}`;
+    const certMeta = formatMachineCertTooltip(active);
+    if (this.machinePickerCertEl) {
+      this.machinePickerCertEl.dataset.tier = certMeta.tier;
+      this.machinePickerCertEl.setAttribute('aria-label', certMeta.tooltip);
+      this.machinePickerCertEl.title = certMeta.tooltip;
+      this.machinePickerCertEl.innerHTML = certMeta.isVerified
+        ? '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.2 8.4l3.1 3.1 6.5-6.8"/></svg>'
+        : '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="5.5"/><path d="M5.6 8.2l1.7 1.7 3.2-3.4"/></svg>';
+    }
+    this.machinePickerBtnEl.title = `${active.manufacturer ? `${active.manufacturer} ` : ''}${active.model || active.name || active.id} (${active.controller_display || active.id}) · ${certMeta.tooltip}`;
     this._syncDownloadGcodeButton();
     this._syncMobileChrome();
   }
@@ -7159,16 +7235,8 @@ export class ClearNCStudioElement extends HTMLElement {
     if (this.exampleSelectEl) this.exampleSelectEl.value = '';
     this.visualizer?.setTargetCadMesh?.(this._stepCadMeshes.get(id) || null);
 
-    // Restore per-file machine, pickupMode, and tool-batching settings cleanly
+    // Restore per-file target machine cleanly (tool_order & datum pickup are controlled by ClearNC source / Setup presets)
     this._controller = file.controller || '';
-    if (['manual', 'guided_macro', 'probe'].includes(file.pickupMode)) {
-      this._pickupMode = file.pickupMode;
-      this._syncProbeToggle();
-    }
-    if (typeof file.optimize === 'boolean') {
-      this._optimizeToolChanges = file.optimize;
-      this._syncOptimizeToggle();
-    }
 
     this.setSource(file.source, { compile });
     this._restoreViewState(`file:${file.id}`);
@@ -7993,16 +8061,19 @@ export class ClearNCStudioElement extends HTMLElement {
     pill.className = 'editor-save-pill';
     if (activeFileId) {
       if (this._saveState === 'saving') {
+        pill.hidden = false;
         pill.classList.add('is-saving');
         pill.innerHTML = '<span class="editor-save-dot"></span>Saving&hellip;';
       } else {
-        pill.classList.add('is-saved');
-        pill.innerHTML = '<span class="editor-save-dot"></span>Saved locally';
+        pill.hidden = true;
+        pill.innerHTML = '';
       }
-    } else if (this._activeExampleId) {
-      pill.textContent = this._exampleDirty ? 'Unsaved example edits' : 'Built-in example';
+    } else if (this._activeExampleId && this._exampleDirty) {
+      pill.hidden = false;
+      pill.textContent = 'Unsaved example edits';
     } else {
-      pill.textContent = '';
+      pill.hidden = true;
+      pill.innerHTML = '';
     }
   }
 
@@ -8054,7 +8125,7 @@ export class ClearNCStudioElement extends HTMLElement {
       onToast: (msg) => this._showToast(msg),
       onChanged: (reason) => {
         this._syncStepProviderBadge();
-        if (reason === 'tool_crib' || reason === 'tool_offsets') {
+        if (reason === 'tool_crib' || reason === 'tool_offsets' || reason === 'setup_presets') {
           this.compileNow();
         }
         onClosedOrChanged?.(reason);
@@ -8127,8 +8198,6 @@ export class ClearNCStudioElement extends HTMLElement {
     if (chosenController) {
       this._controller = chosenController;
     }
-    this._optimizeToolChanges = request?.optimize_tool_changes !== false;
-    this._syncOptimizeToggle();
 
     if (response.cad_mesh && (response.cad_mesh.positions_f32_b64 || response.cad_mesh.pos_f32_b64)) {
       this._stepCadMeshes.set(rec.id, response.cad_mesh);
@@ -8287,14 +8356,15 @@ export class ClearNCStudioElement extends HTMLElement {
     const controller = this._getEffectiveController();
     const toolOffsets = this._getActiveToolOffsets(source);
     const mill3Post = this._buildMill3PostOptions();
+    const effectivePickupMode = this._getEffectivePickupMode(source);
     return this._runCertification(seq, {
       source,
       controller: controller || null,
       tool_offsets: toolOffsets,
       optimize_tool_changes: this._optimizeToolChanges,
       resolution: this._resolution,
-      pickup_mode: this._pickupMode,
-      has_probe: this._pickupMode === 'probe',
+      pickup_mode: effectivePickupMode,
+      has_probe: effectivePickupMode === 'probe',
       ...(mill3Post ? { mill3_post: mill3Post } : {}),
       gcode_override: gcodeOverride ?? null,
     });
@@ -8334,7 +8404,7 @@ export class ClearNCStudioElement extends HTMLElement {
       [];
     const version = this.schema?.engine_version
       ? `v${this.schema.engine_version}`
-      : 'v0.25.9';
+      : 'v0.26.0';
     const fallbackBase = (this._activeExampleId || this.programCtx.programName || 'program').replace(/[^A-Za-z0-9_-]/g, '_');
 
     return {
@@ -8658,15 +8728,17 @@ export class ClearNCStudioElement extends HTMLElement {
     delete this.rootEl.dataset.multiTenant;
     this.rootEl.dataset.cloudGuest = 'true';
     this.wsSidebarEl?.setAttribute('aria-label', 'Local Workspace Files');
+    this._closeAccountMenu({ restoreFocus: false });
     if (this.teamUserChipEl) this.teamUserChipEl.style.display = 'none';
     if (this.cloudSignInBtnEl) {
       this.cloudSignInBtnEl.style.display = 'inline-flex';
       this.cloudSignInBtnEl.innerHTML = this._pendingInvite?.valid
-        ? `&#9729; Join ${escapeHtml(this._pendingInvite.teamName)}`
-        : '&#9729; Sign In / Cloud Sync';
+        ? `Join ${escapeHtml(this._pendingInvite.teamName)}`
+        : 'Sign In';
     }
     this._renderCloudGuestBanner();
     if (this.wsPrivacyPillEl) {
+      this.wsPrivacyPillEl.style.display = '';
       this.wsPrivacyPillEl.classList.remove('is-team-sync', 'is-team-reconnecting');
       this.wsPrivacyPillEl.innerHTML = '<svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor" style="vertical-align:-2px;margin-right:4px" aria-hidden="true"><path d="M11 7V5a3 3 0 0 0-6 0v2H4a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1V8a1 1 0 0 0-1-1h-1zm-4.5-2a1.5 1.5 0 0 1 3 0v2h-3V5z"/></svg>Local Mode &middot; Sign in for Cloud Sync';
       this.wsPrivacyPillEl.title = 'Local browser storage active. Sign in to sync to ClearNC Cloud.';
@@ -9240,7 +9312,8 @@ export class ClearNCStudioElement extends HTMLElement {
         modalEl.querySelector('[data-action="invite-decline"]')?.addEventListener('click', () => {
           this._pendingInvite = null;
           this._clearInviteFromUrl();
-          this._closeCloudModal();
+          this._closeAccountMenu({ restoreFocus: false });
+    this._closeCloudModal();
         });
         const acceptBtn = modalEl.querySelector('[data-action="invite-accept"]');
         const errEl = modalEl.querySelector('[data-el="invite-accept-error"]');
@@ -9263,7 +9336,8 @@ export class ClearNCStudioElement extends HTMLElement {
               await this.teamClient.listFiles();
             }
             await this._syncCompanyToolsAndSetup({ recompile: true });
-            this._closeCloudModal();
+            this._closeAccountMenu({ restoreFocus: false });
+    this._closeCloudModal();
             this._renderTeamSidebar();
             this._renderTeamEditorTabs();
             this._showToast(`Joined "${team?.name || invite.teamName}"!`);
@@ -9329,6 +9403,7 @@ export class ClearNCStudioElement extends HTMLElement {
     }
     clearTimeout(this._teamSaveTimer);
     this._teamSaveTimer = null;
+    this._closeAccountMenu({ restoreFocus: false });
     this._closeCloudModal();
     this._cleanupTeamSubscriptions();
     await this.teamClient.logout();
@@ -9366,56 +9441,255 @@ export class ClearNCStudioElement extends HTMLElement {
   _renderTeamUserChip() {
     if (!this.teamUserChipEl || !this._teamUser) return;
     const user = this._teamUser;
-    const orgName = this.teamClient?.orgName || this._teamConfig?.orgName || 'Team Workspace';
+    const orgName = this.teamClient?.orgName || this._teamConfig?.orgName || 'ClearNC Cloud';
+    const initials = getUserInitials(user);
     this.teamUserChipEl.style.display = 'inline-flex';
-    if (this.teamAvatarEl) this.teamAvatarEl.textContent = getUserInitials(user);
-    if (this.teamUserNameEl) this.teamUserNameEl.textContent = user.name || user.email;
+    if (this.teamAvatarEl) this.teamAvatarEl.textContent = initials;
+    this.teamUserChipEl.setAttribute(
+      'aria-label',
+      `${user.name || user.email || 'Account'} (${initials}) — Account & Company menu`
+    );
     this._updateTeamSyncChrome();
-    this.teamUserChipEl.title = `${user.name}${user.email ? ` (${user.email})` : ''} · ${orgName}`;
+    if (this._accountMenuOpen) {
+      this._renderAccountMenuContents();
+    }
   }
 
   _updateTeamSyncChrome() {
     if (!this._teamMode || !this.teamClient) return;
     const state = this.teamClient.wsState || 'disconnected';
-    const orgName = this.teamClient.orgName || this._teamConfig?.orgName || 'Team Workspace';
+    const orgName = this.teamClient.orgName || this._teamConfig?.orgName || 'ClearNC Cloud';
     const stateLabel =
       state === 'connected'
-        ? 'Live sync connected'
+        ? 'Live Sync Active'
         : state === 'reconnecting'
-          ? 'Reconnecting live sync…'
+          ? 'Reconnecting…'
           : state === 'connecting'
-            ? 'Connecting live sync…'
+            ? 'Connecting…'
             : 'Sync offline';
 
     if (this.teamSyncDotEl) {
       this.teamSyncDotEl.dataset.state = state;
-      this.teamSyncDotEl.title = stateLabel;
+      this.teamSyncDotEl.title = `${orgName} · ${stateLabel}`;
     }
     if (this.teamUserChipEl && this._teamUser) {
-      this.teamUserChipEl.title = `${this._teamUser.name}${this._teamUser.email ? ` (${this._teamUser.email})` : ''} · ${orgName} · ${stateLabel}`;
-    }
-    if (this.wsTeamLiveBadgeEl) {
-      this.wsTeamLiveBadgeEl.dataset.state = state;
-      this.wsTeamLiveBadgeEl.title = stateLabel;
-      const badgeTxt = state === 'connected' ? 'LIVE' : state === 'reconnecting' ? 'SYNC…' : 'SYNC';
-      this.wsTeamLiveBadgeEl.innerHTML = `<span class="ws-team-live-dot"></span>${badgeTxt}`;
+      this.teamUserChipEl.title = `${this._teamUser.name || this._teamUser.email}${this._teamUser.email ? ` (${this._teamUser.email})` : ''} · ${orgName} · ${stateLabel}`;
     }
     if (this.wsPrivacyPillEl) {
-      this.wsPrivacyPillEl.classList.toggle('is-team-sync', state === 'connected');
-      this.wsPrivacyPillEl.classList.toggle(
-        'is-team-reconnecting',
-        state === 'reconnecting' || state === 'connecting'
-      );
-      const syncTag =
-        state === 'connected'
-          ? 'Live Sync Active'
-          : state === 'reconnecting'
-            ? 'Reconnecting…'
-            : 'Team Workspace';
-      this.wsPrivacyPillEl.innerHTML = `&#9729; ${escapeHtml(orgName)} &middot; ${syncTag}`;
-      this.wsPrivacyPillEl.title = `${orgName} Team Workspace · ${stateLabel}`;
+      // Hide persistent bottom-left sync card when healthy/live-connected;
+      // only show a compact warning if offline or reconnecting.
+      if (state === 'connected') {
+        this.wsPrivacyPillEl.style.display = 'none';
+        this.wsPrivacyPillEl.classList.remove('is-team-sync', 'is-team-reconnecting');
+      } else {
+        this.wsPrivacyPillEl.style.display = '';
+        this.wsPrivacyPillEl.classList.remove('is-team-sync');
+        this.wsPrivacyPillEl.classList.add('is-team-reconnecting');
+        const warnText =
+          state === 'reconnecting'
+            ? 'Reconnecting to Cloud Sync…'
+            : state === 'connecting'
+              ? 'Connecting to Cloud Sync…'
+              : 'Cloud Sync offline';
+        this.wsPrivacyPillEl.innerHTML = `&#9888; ${escapeHtml(warnText)}`;
+        this.wsPrivacyPillEl.title = `${orgName} · ${stateLabel}`;
+      }
+    }
+    if (this._accountMenuOpen) {
+      this._renderAccountMenuContents();
     }
     this._syncMobileChrome();
+  }
+
+  _buildAccountMenuModel() {
+    const activeTeam = this.teamClient?.getActiveTeam?.() || null;
+    const teams = Array.isArray(this.teamClient?.teams) ? this.teamClient.teams : [];
+    const orgName = activeTeam?.name || this.teamClient?.orgName || this._teamConfig?.orgName || 'ClearNC Cloud';
+    return buildAccountMenuModel({
+      user: this._teamUser,
+      teams,
+      activeTeamId: this.teamClient?.activeTeamId || activeTeam?.id || null,
+      multiTenant: Boolean(this._cloudMultiTenant),
+      orgName,
+      wsState: this.teamClient?.wsState || 'disconnected',
+    });
+  }
+
+  _renderAccountMenuContents() {
+    const menuEl = this.teamAccountMenuEl;
+    if (!menuEl || !this._teamUser) return;
+    const model = this._buildAccountMenuModel();
+    const checkSvg =
+      '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.2 8.4l3.1 3.1 6.5-6.8"/></svg>';
+    const companySectionHtml = model.showCompanySection
+      ? `
+        <div class="account-menu-divider" role="separator"></div>
+        <div class="account-menu-section-label">Company / Team</div>
+        ${
+          model.teams.length > 0
+            ? model.teams
+                .map(
+                  (t) => `
+                    <button type="button"
+                            class="account-menu-item${t.active ? ' is-active' : ''}"
+                            role="menuitemradio"
+                            aria-checked="${t.active ? 'true' : 'false'}"
+                            data-account-act="switch-team"
+                            data-team-id="${escapeHtml(t.id)}">
+                      <span class="account-menu-check" aria-hidden="true">${t.active ? checkSvg : ''}</span>
+                      <span class="account-menu-item-label">${escapeHtml(t.name)}</span>
+                      ${t.memberCount != null ? `<span class="account-menu-item-meta">${t.memberCount}</span>` : ''}
+                    </button>
+                  `
+                )
+                .join('')
+            : '<div class="account-menu-empty">No company or team yet</div>'
+        }
+        ${
+          model.canManageMembers
+            ? `<button type="button" class="account-menu-item" role="menuitem" data-account-act="team-members">
+                 <span class="account-menu-check" aria-hidden="true"></span>
+                 <span class="account-menu-item-label">Invite / Manage Members&hellip;</span>
+               </button>`
+            : ''
+        }
+        <button type="button" class="account-menu-item" role="menuitem" data-account-act="team-create">
+          <span class="account-menu-check" aria-hidden="true">+</span>
+          <span class="account-menu-item-label">Create New Company / Team&hellip;</span>
+        </button>
+      `
+      : '';
+
+    menuEl.innerHTML = `
+      <div class="account-menu-header">
+        <div class="account-menu-name">${escapeHtml(model.userName)}</div>
+        ${model.userEmail ? `<div class="account-menu-email">${escapeHtml(model.userEmail)}</div>` : ''}
+        <div class="account-menu-sync" data-state="${escapeHtml(model.syncState)}">
+          <span class="team-sync-dot" data-state="${escapeHtml(model.syncState)}" aria-hidden="true"></span>
+          <span>${escapeHtml(model.syncLabel)}</span>
+        </div>
+      </div>
+      ${companySectionHtml}
+      <div class="account-menu-divider" role="separator"></div>
+      <button type="button" class="account-menu-item is-danger" role="menuitem" data-account-act="signout">
+        <span class="account-menu-check" aria-hidden="true"></span>
+        <span class="account-menu-item-label">Sign Out</span>
+      </button>
+    `;
+  }
+
+  _toggleAccountMenu() {
+    if (this._accountMenuOpen) {
+      this._closeAccountMenu({ restoreFocus: false });
+    } else {
+      this._openAccountMenu();
+    }
+  }
+
+  _openAccountMenu() {
+    const menuEl = this.teamAccountMenuEl;
+    const triggerEl = this.teamUserChipEl;
+    if (!menuEl || !triggerEl || !this._teamUser) return;
+
+    this._closeFileContextMenu({ restoreFocus: false });
+    this._closeAllTeamNewMenus();
+    this._setMachinePickerOpen(false);
+    this._closeAccountMenu({ restoreFocus: false });
+
+    this._renderAccountMenuContents();
+
+    menuEl.style.visibility = 'hidden';
+    menuEl.style.left = '0px';
+    menuEl.style.top = '0px';
+    menuEl.style.maxHeight = '';
+    menuEl.hidden = false;
+    menuEl.setAttribute('aria-hidden', 'false');
+
+    const rect = menuEl.getBoundingClientRect();
+    const anchorRect = triggerEl.getBoundingClientRect();
+    const pos = clampContextMenuPosition({
+      anchorRect,
+      menuWidth: rect.width || 248,
+      menuHeight: rect.height || 240,
+      viewportWidth: window.innerWidth || 1280,
+      viewportHeight: window.innerHeight || 800,
+      margin: 8,
+      gap: 6,
+    });
+
+    menuEl.style.left = `${pos.left}px`;
+    menuEl.style.top = `${pos.top}px`;
+    menuEl.style.maxHeight = `${pos.maxHeight}px`;
+    menuEl.style.visibility = '';
+    menuEl.classList.add('is-open');
+
+    this._accountMenuOpen = true;
+    triggerEl.classList.add('is-open');
+    triggerEl.setAttribute('aria-expanded', 'true');
+
+    this._onAccountMenuDocPointerDown = (e) => {
+      const path = typeof e.composedPath === 'function' ? e.composedPath() : [e.target];
+      if (path.includes(menuEl) || path.includes(triggerEl)) return;
+      this._closeAccountMenu({ restoreFocus: false });
+    };
+    this._onAccountMenuDocKeyDown = (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        this._closeAccountMenu({ restoreFocus: true });
+      }
+    };
+    this._onAccountMenuResize = () => {
+      this._closeAccountMenu({ restoreFocus: false });
+    };
+    document.addEventListener('pointerdown', this._onAccountMenuDocPointerDown, true);
+    document.addEventListener('keydown', this._onAccountMenuDocKeyDown, true);
+    window.addEventListener('resize', this._onAccountMenuResize, { passive: true });
+  }
+
+  _closeAccountMenu({ restoreFocus = false } = {}) {
+    if (this._onAccountMenuDocPointerDown) {
+      document.removeEventListener('pointerdown', this._onAccountMenuDocPointerDown, true);
+      this._onAccountMenuDocPointerDown = null;
+    }
+    if (this._onAccountMenuDocKeyDown) {
+      document.removeEventListener('keydown', this._onAccountMenuDocKeyDown, true);
+      this._onAccountMenuDocKeyDown = null;
+    }
+    if (this._onAccountMenuResize) {
+      window.removeEventListener('resize', this._onAccountMenuResize);
+      this._onAccountMenuResize = null;
+    }
+    const wasOpen = this._accountMenuOpen;
+    this._accountMenuOpen = false;
+    if (this.teamAccountMenuEl) {
+      this.teamAccountMenuEl.classList.remove('is-open');
+      this.teamAccountMenuEl.hidden = true;
+      this.teamAccountMenuEl.setAttribute('aria-hidden', 'true');
+      this.teamAccountMenuEl.innerHTML = '';
+    }
+    if (this.teamUserChipEl) {
+      this.teamUserChipEl.classList.remove('is-open');
+      this.teamUserChipEl.setAttribute('aria-expanded', 'false');
+      if (restoreFocus && wasOpen) {
+        try {
+          this.teamUserChipEl.focus();
+        } catch (_e) { /* ignore */ }
+      }
+    }
+  }
+
+  async _handleAccountMenuAction(act, teamId = '') {
+    this._closeAccountMenu({ restoreFocus: false });
+    if (act === 'switch-team' && teamId) {
+      await this._switchActiveTeam(teamId);
+    } else if (act === 'team-members') {
+      await this._openTeamMembersModal();
+    } else if (act === 'team-create') {
+      this._openCreateTeamModal();
+    } else if (act === 'signout') {
+      await this._handleTeamSignOut();
+    }
   }
 
   _closeAllTeamNewMenus() {
@@ -9438,18 +9712,25 @@ export class ClearNCStudioElement extends HTMLElement {
       });
     });
 
-    // Sign out button
+    // Top-right Account Avatar button & floating Account/Company dropdown menu
+    this.teamUserChipEl?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this._toggleAccountMenu();
+    });
+    this.teamAccountMenuEl?.addEventListener('click', async (e) => {
+      const btn = e.target.closest('[data-account-act]');
+      if (!btn || btn.disabled) return;
+      e.stopPropagation();
+      await this._handleAccountMenuAction(btn.dataset.accountAct, btn.dataset.teamId || '');
+    });
+
+    // Legacy sign out button guard
     sr.querySelector('[data-action="team-signout"]')?.addEventListener('click', () => {
       this._handleTeamSignOut();
     });
 
-    // Multi-tenant Team Switcher (dropdown + Create Team + Members & Invites)
+    // Sidebar zero-team link (company switching & management now live in top-right RA Account menu)
     if (this.wsTeamSwitcherWrapEl) {
-      this.wsTeamSwitcherWrapEl.addEventListener('change', async (e) => {
-        const sel = e.target.closest('[data-el="ws-team-switcher"]');
-        if (!sel || !this._cloudMultiTenant) return;
-        await this._switchActiveTeam(sel.value);
-      });
       this.wsTeamSwitcherWrapEl.addEventListener('click', async (e) => {
         const btn = e.target.closest('[data-action]');
         if (!btn) return;
@@ -9945,35 +10226,18 @@ export class ClearNCStudioElement extends HTMLElement {
     }
 
     if (teams.length === 0) {
+      this.wsTeamSwitcherWrapEl.style.display = '';
       this.wsTeamSwitcherWrapEl.innerHTML = `
-        <div class="ws-team-zero-card">
-          <div class="ws-team-zero-title">Collaborate with your shop</div>
-          <div class="ws-team-zero-desc">Create a Team to share .cnc programs, live presence, and version history.</div>
-          <button type="button" class="btn btn-primary" data-action="team-create-open">+ Create Team</button>
-        </div>
+        <button type="button" class="ws-team-zero-link" data-action="team-create-open">+ Create a Company / Team</button>
       `;
-      return;
+    } else {
+      // Company switcher, Invite/Members, and + New Team now live in the top-right Account dropdown menu.
+      this.wsTeamSwitcherWrapEl.innerHTML = '';
+      this.wsTeamSwitcherWrapEl.style.display = 'none';
     }
-
-    const optionsHtml = teams
-      .map((t) => {
-        const selected = t.id === this.teamClient.activeTeamId ? ' selected' : '';
-        const countStr = `${t.memberCount} ${t.memberCount === 1 ? 'member' : 'members'}`;
-        return `<option value="${escapeHtml(t.id)}"${selected}>${escapeHtml(t.name)} (${countStr})</option>`;
-      })
-      .join('');
-
-    this.wsTeamSwitcherWrapEl.innerHTML = `
-      <div class="ws-team-switcher-row">
-        <select class="ws-team-switcher-select" data-el="ws-team-switcher" aria-label="Active Team" title="Switch active team workspace">
-          ${optionsHtml}
-        </select>
-      </div>
-      <div class="ws-team-switcher-actions">
-        <button type="button" class="ws-mini-btn" data-action="team-members-open" title="View members &amp; create invite links">Invite / Members</button>
-        <button type="button" class="ws-mini-btn" data-action="team-create-open" title="Create a new team workspace">+ New Team</button>
-      </div>
-    `;
+    if (this._accountMenuOpen) {
+      this._renderAccountMenuContents();
+    }
   }
 
   async _switchActiveTeam(teamId) {
@@ -10263,6 +10527,10 @@ export class ClearNCStudioElement extends HTMLElement {
   _renderTeamEditorTabs() {
     if (!this.editorTabsBarEl || !this._teamMode) return;
     const tabsHtml = [];
+    const myId = this._teamUser?.id || '';
+    const activeTeam = this.teamClient?.getActiveTeam?.();
+    const isViewer = this._isActiveTeamViewer();
+    const canForceUnlock = activeTeam?.role === 'owner' || activeTeam?.role === 'admin';
 
     for (const tab of this._teamOpenTabs) {
       const meta =
@@ -10280,11 +10548,32 @@ export class ClearNCStudioElement extends HTMLElement {
       const scopeGlyph = tab.scope === 'shared' ? '&#127760;' : '&#128274;';
       const scopeTitle = tab.scope === 'shared' ? 'Shared Team' : 'My Personal';
       const dirtyPrefix = isActive && this._teamDirty ? '* ' : '';
+
+      let tabLockHtml = '';
+      if (tab.scope === 'shared') {
+        const lockedBy = meta.lockedBy ?? (isActive ? this._activeTeamFile?.lockedBy : null) ?? null;
+        const lockedByName = meta.lockedByName ?? (isActive ? this._activeTeamFile?.lockedByName : null) ?? null;
+        if (!lockedBy) {
+          if (!isViewer) {
+            tabLockHtml = `<span class="editor-tab-lock is-unlocked" role="button" tabindex="0" data-action="team-toggle-lock" data-lock-file-id="${escapeHtml(tab.id)}" title="Lock file for exclusive editing" aria-label="Lock file for exclusive editing">&#128275;</span>`;
+          }
+        } else if (myId && lockedBy === myId) {
+          tabLockHtml = `<span class="editor-tab-lock is-locked-mine" role="button" tabindex="0" data-action="team-toggle-lock" data-lock-file-id="${escapeHtml(tab.id)}" title="Locked by you — click to unlock" aria-label="Locked by you — click to unlock">&#128274;</span>`;
+        } else {
+          const holderName = lockedByName || 'teammate';
+          const tip = canForceUnlock
+            ? `Locked by ${holderName} — click to unlock`
+            : `Locked by ${holderName}`;
+          tabLockHtml = `<span class="editor-tab-lock is-locked-other" role="button" tabindex="0" data-action="team-toggle-lock" data-lock-file-id="${escapeHtml(tab.id)}" title="${escapeHtml(tip)}" aria-label="${escapeHtml(tip)}">&#128274;</span>`;
+        }
+      }
+
       tabsHtml.push(`
         <button type="button" class="editor-tab${isActive ? ' active' : ''}" role="tab" aria-selected="${isActive}" data-tab-team-scope="${escapeHtml(tab.scope)}" data-tab-team-id="${escapeHtml(tab.id)}" title="${escapeHtml(meta.folder ? `${meta.folder}/${meta.name}` : meta.name)} (${scopeTitle})">
           <span class="editor-tab-scope" aria-hidden="true">${scopeGlyph}</span>
           <span class="ws-flavor-dot" data-flavor="${escapeHtml(meta.flavor || 'mill_3axis')}"></span>
           <span class="editor-tab-label">${dirtyPrefix}${escapeHtml(meta.name)}</span>
+          ${tabLockHtml}
           <span class="editor-tab-close" data-close-team-scope="${escapeHtml(tab.scope)}" data-close-team-tab="${escapeHtml(tab.id)}" title="Close tab">&times;</span>
         </button>
       `);
@@ -10303,7 +10592,6 @@ export class ClearNCStudioElement extends HTMLElement {
     }
 
     let presenceChipHtml = '';
-    let lockBtnHtml = '';
     if (this._activeTeamFile && this._activeTeamFile.scope === 'shared') {
       const others = this.teamClient?.getOtherViewers(this._activeTeamFile.id) || [];
       if (others.length > 0) {
@@ -10317,24 +10605,6 @@ export class ClearNCStudioElement extends HTMLElement {
           const label = names.length <= 2 ? names.join(', ') : `${names[0]}, ${names[1]} +${names.length - 2}`;
           presenceChipHtml = `<span class="editor-presence-chip" title="Teammates currently viewing this file: ${escapeHtml(others.map((u) => u.name).join(', '))}"><span class="ws-team-viewer-dot"></span>Viewing: ${escapeHtml(label)}</span>`;
         }
-      }
-
-      const cached = this.teamClient?.getCachedFileMeta('shared', this._activeTeamFile.id);
-      const lockedBy = cached?.lockedBy ?? this._activeTeamFile.lockedBy ?? null;
-      const lockedByName = cached?.lockedByName ?? this._activeTeamFile.lockedByName ?? null;
-      const myId = this._teamUser?.id || '';
-      const activeTeam = this.teamClient?.getActiveTeam?.();
-      const canForceUnlock = activeTeam?.role === 'owner' || activeTeam?.role === 'admin';
-      if (!lockedBy) {
-        lockBtnHtml = `<button type="button" class="editor-lock-btn" data-action="team-toggle-lock" title="Lock this shared program for exclusive editing">&#128275; Lock</button>`;
-      } else if (myId && lockedBy === myId) {
-        lockBtnHtml = `<button type="button" class="editor-lock-btn is-locked-mine" data-action="team-toggle-lock" title="Locked by you — click to release edit lock">&#128274; Unlock</button>`;
-      } else {
-        const holderShort = (lockedByName || 'Teammate').split(/\s+/)[0];
-        const tip = canForceUnlock
-          ? `Locked by ${lockedByName || 'teammate'} — click to force unlock`
-          : `Locked for editing by ${lockedByName || 'teammate'}`;
-        lockBtnHtml = `<button type="button" class="editor-lock-btn is-locked-other" data-action="team-toggle-lock" title="${escapeHtml(tip)}">&#128274; ${escapeHtml(holderShort)}${canForceUnlock ? ' · Unlock' : ''}</button>`;
       }
     }
 
@@ -10357,8 +10627,7 @@ export class ClearNCStudioElement extends HTMLElement {
       </div>
       <div class="editor-tabs-right">
         ${presenceChipHtml}
-        <span class="editor-save-pill" data-el="editor-save-pill"></span>
-        ${lockBtnHtml}
+        <span class="editor-save-pill" data-el="editor-save-pill" hidden></span>
         ${historyBtnHtml}
         ${saveNoteBtnHtml}
         ${saveBtnHtml}
@@ -10372,26 +10641,35 @@ export class ClearNCStudioElement extends HTMLElement {
     if (!pill) return;
     pill.className = 'editor-save-pill';
     if (this._teamConflict) {
+      pill.hidden = false;
       pill.classList.add('is-conflict');
       pill.innerHTML = `<span class="editor-save-dot"></span>${this._teamConflict.reason === 'deleted' ? 'Removed remotely' : 'Sync conflict'}`;
       return;
     }
     if (this._activeTeamFile) {
       if (this._teamSaving) {
+        pill.hidden = false;
         pill.classList.add('is-saving');
         pill.innerHTML = '<span class="editor-save-dot"></span>Saving&hellip;';
+      } else if (this._teamSaveError) {
+        pill.hidden = false;
+        pill.classList.add('is-conflict');
+        pill.innerHTML = '<span class="editor-save-dot"></span>Save failed';
       } else if (this._teamDirty) {
+        pill.hidden = false;
         pill.classList.add('is-saving');
         pill.innerHTML = '<span class="editor-save-dot"></span>Unsaved';
       } else {
-        pill.classList.add('is-saved');
-        const scopeTag = this._activeTeamFile.scope === 'shared' ? 'Shared' : 'Personal';
-        pill.innerHTML = `<span class="editor-save-dot"></span>Synced &middot; ${scopeTag} v${this._activeTeamFile.version || 1}`;
+        // Cleanly saved & synced: keep editor tab bar calm (sync dot is on top-right RA avatar & version is on vN button)
+        pill.hidden = true;
+        pill.innerHTML = '';
       }
-    } else if (this._activeExampleId) {
-      pill.textContent = this._exampleDirty ? 'Unsaved example edits' : 'Built-in example';
+    } else if (this._activeExampleId && this._exampleDirty) {
+      pill.hidden = false;
+      pill.textContent = 'Unsaved example edits';
     } else {
-      pill.textContent = '';
+      pill.hidden = true;
+      pill.innerHTML = '';
     }
   }
 
@@ -10509,6 +10787,7 @@ export class ClearNCStudioElement extends HTMLElement {
     this._teamSavedSource = fullFile.source ?? '';
     this._teamDirty = false;
     this._teamSaving = false;
+    this._teamSaveError = false;
     this._teamConflict = null;
     this._activeExampleId = null;
     this._exampleDirty = false;
@@ -10727,6 +11006,7 @@ export class ClearNCStudioElement extends HTMLElement {
     }
 
     this._teamSaving = true;
+    this._teamSaveError = false;
     this._renderTeamSaveIndicator();
 
     try {
@@ -10811,6 +11091,7 @@ export class ClearNCStudioElement extends HTMLElement {
         return false;
       }
       if (!(err instanceof TeamAuthError)) {
+        this._teamSaveError = true;
         this._renderTeamSaveIndicator();
         const isViewerRo = err?.status === 403 && err?.data?.error === 'viewer_read_only';
         this._showToast(
@@ -11723,15 +12004,18 @@ export class ClearNCStudioElement extends HTMLElement {
           b.addEventListener('click', () => this._closeCloudModal())
         );
         el.querySelector('[data-action="cdiff-reload"]')?.addEventListener('click', async () => {
-          this._closeCloudModal();
+          this._closeAccountMenu({ restoreFocus: false });
+    this._closeCloudModal();
           await this._resolveTeamConflictReload();
         });
         el.querySelector('[data-action="cdiff-personal"]')?.addEventListener('click', async () => {
-          this._closeCloudModal();
+          this._closeAccountMenu({ restoreFocus: false });
+    this._closeCloudModal();
           await this._resolveTeamConflictSaveCopyToPersonal();
         });
         el.querySelector('[data-action="cdiff-overwrite"]')?.addEventListener('click', async () => {
-          this._closeCloudModal();
+          this._closeAccountMenu({ restoreFocus: false });
+    this._closeCloudModal();
           await this._resolveTeamConflictOverwrite();
         });
       },
@@ -11777,7 +12061,8 @@ export class ClearNCStudioElement extends HTMLElement {
           }
           const ok = await this._saveActiveTeamFile({ explicit: true, note: note || undefined });
           if (ok) {
-            this._closeCloudModal();
+            this._closeAccountMenu({ restoreFocus: false });
+    this._closeCloudModal();
           } else if (btn) {
             btn.disabled = false;
             btn.textContent = 'Save Revision';
@@ -11787,12 +12072,19 @@ export class ClearNCStudioElement extends HTMLElement {
     });
   }
 
-  async _toggleActiveFileLock(btn = null) {
-    if (!this.teamClient || !this._activeTeamFile || this._activeTeamFile.scope !== 'shared') return;
-    const active = this._activeTeamFile;
-    const cached = this.teamClient.getCachedFileMeta('shared', active.id);
-    const lockedBy = cached?.lockedBy ?? active.lockedBy ?? null;
-    const lockedByName = cached?.lockedByName ?? active.lockedByName ?? null;
+  async _toggleActiveFileLock(btn = null, targetFileId = null) {
+    if (!this.teamClient) return;
+    if (this._isActiveTeamViewer()) {
+      this._showToast('View-only access: cannot change edit lock', { kind: 'warn' });
+      return;
+    }
+    const fileId = targetFileId || (this._activeTeamFile?.scope === 'shared' ? this._activeTeamFile.id : null);
+    if (!fileId) return;
+    const isActiveTarget = Boolean(this._activeTeamFile && this._activeTeamFile.scope === 'shared' && this._activeTeamFile.id === fileId);
+    const cached = this.teamClient.getCachedFileMeta('shared', fileId);
+    const targetName = cached?.name || (isActiveTarget ? this._activeTeamFile.name : 'program.cnc');
+    const lockedBy = cached?.lockedBy ?? (isActiveTarget ? this._activeTeamFile.lockedBy : null) ?? null;
+    const lockedByName = cached?.lockedByName ?? (isActiveTarget ? this._activeTeamFile.lockedByName : null) ?? null;
     const myId = this._teamUser?.id || '';
     const activeTeam = this.teamClient.getActiveTeam?.();
     const canForceUnlock = activeTeam?.role === 'owner' || activeTeam?.role === 'admin';
@@ -11805,41 +12097,45 @@ export class ClearNCStudioElement extends HTMLElement {
     await this._withTeamBtnBusy(btn, '…', async () => {
       try {
         if (!lockedBy) {
-          const res = await this.teamClient.lockFile(active.id);
-          if (res.file) this._activeTeamFile = { ...this._activeTeamFile, ...res.file };
+          const res = await this.teamClient.lockFile(fileId);
+          if (isActiveTarget && res.file) this._activeTeamFile = { ...this._activeTeamFile, ...res.file };
           this._renderTeamEditorTabs();
           this._renderTeamSidebar();
-          this._showToast(`Locked "${active.name}" for exclusive editing`);
+          this._showToast(`Locked "${targetName}" for exclusive editing`);
         } else {
           const isForce = lockedBy !== myId;
-          const res = await this.teamClient.unlockFile(active.id, { force: isForce });
-          if (res.file) {
-            this._activeTeamFile = { ...this._activeTeamFile, ...res.file };
-          } else {
-            this._activeTeamFile = {
-              ...this._activeTeamFile,
-              lockedBy: null,
-              lockedByName: null,
-              lockedAt: null,
-            };
+          const res = await this.teamClient.unlockFile(fileId, { force: isForce });
+          if (isActiveTarget) {
+            if (res.file) {
+              this._activeTeamFile = { ...this._activeTeamFile, ...res.file };
+            } else {
+              this._activeTeamFile = {
+                ...this._activeTeamFile,
+                lockedBy: null,
+                lockedByName: null,
+                lockedAt: null,
+              };
+            }
           }
           this._renderTeamEditorTabs();
           this._renderTeamSidebar();
           this._showToast(
             isForce
-              ? `Force-unlocked "${active.name}"`
-              : `Unlocked "${active.name}"`
+              ? `Force-unlocked "${targetName}"`
+              : `Unlocked "${targetName}"`
           );
         }
       } catch (err) {
         if (err instanceof TeamLockedError) {
-          this.teamClient._applyLockToCachedFile(active.id, err);
-          this._activeTeamFile = {
-            ...this._activeTeamFile,
-            lockedBy: err.lockedBy,
-            lockedByName: err.lockedByName,
-            lockedAt: err.lockedAt,
-          };
+          this.teamClient._applyLockToCachedFile(fileId, err);
+          if (isActiveTarget) {
+            this._activeTeamFile = {
+              ...this._activeTeamFile,
+              lockedBy: err.lockedBy,
+              lockedByName: err.lockedByName,
+              lockedAt: err.lockedAt,
+            };
+          }
           this._renderTeamEditorTabs();
           this._renderTeamSidebar();
           this._showToast(`Already locked by ${err.lockedByName || 'another teammate'}`, { kind: 'warn' });
@@ -11901,7 +12197,8 @@ export class ClearNCStudioElement extends HTMLElement {
           try {
             await this.teamClient.createFolder({ scope, path: fullPath });
             this._expandTeamDestination(scope, fullPath);
-            this._closeCloudModal();
+            this._closeAccountMenu({ restoreFocus: false });
+    this._closeCloudModal();
             this._renderTeamSidebar();
             this._syncMobileChrome();
             this._showToast(`Created folder "${fullPath}" in ${scopeLabel}`);
@@ -11940,7 +12237,8 @@ export class ClearNCStudioElement extends HTMLElement {
         el.querySelectorAll('[data-new-in-folder-flavor]').forEach((btn) => {
           btn.addEventListener('click', async () => {
             const flavor = btn.dataset.newInFolderFlavor;
-            this._closeCloudModal();
+            this._closeAccountMenu({ restoreFocus: false });
+    this._closeCloudModal();
             await this._createNewTeamProgram(scope, flavor, cleanFolder);
           });
         });
@@ -12060,7 +12358,8 @@ export class ClearNCStudioElement extends HTMLElement {
             targetTeamId: dstTeamId || undefined,
           });
           if (ok) {
-            this._closeCloudModal();
+            this._closeAccountMenu({ restoreFocus: false });
+    this._closeCloudModal();
           } else if (submitBtn) {
             submitBtn.disabled = false;
             submitBtn.textContent = 'Save Changes';
@@ -12241,7 +12540,8 @@ export class ClearNCStudioElement extends HTMLElement {
                   targetTeamId: dstTeamId || undefined,
                 });
           if (res) {
-            this._closeCloudModal();
+            this._closeAccountMenu({ restoreFocus: false });
+    this._closeCloudModal();
           } else if (submitBtn) {
             submitBtn.disabled = false;
             submitBtn.textContent = mode === 'copy' ? 'Copy Program' : 'Move Program';
@@ -12366,6 +12666,7 @@ export class ClearNCStudioElement extends HTMLElement {
   /* ===== CLOUD MODALS: CREATE TEAM, MEMBERS & INVITES, VERSION HISTORY ===== */
 
   _openCloudModal({ title, badgeHtml = '', size = 'md', bodyClass = '', bodyHtml = '', footHtml = '', onMount = null } = {}) {
+    this._closeAccountMenu({ restoreFocus: false });
     this._closeCloudModal();
     const backdrop = document.createElement('div');
     backdrop.className = 'cloud-modal-backdrop';
@@ -12491,7 +12792,8 @@ export class ClearNCStudioElement extends HTMLElement {
             this._saveActiveTeamId(team.id);
             await this.teamClient.listFiles(team.id);
             await this._syncCompanyToolsAndSetup({ recompile: true });
-            this._closeCloudModal();
+            this._closeAccountMenu({ restoreFocus: false });
+    this._closeCloudModal();
             this._renderTeamSidebar();
             this._renderTeamEditorTabs();
             this._showToast(`Created team "${team.name}"`);
@@ -12783,7 +13085,8 @@ export class ClearNCStudioElement extends HTMLElement {
               this._saveActiveTeamId(this.teamClient.activeTeamId);
               await this.teamClient.listFiles().catch(() => {});
               await this._syncCompanyToolsAndSetup({ recompile: true });
-              this._closeCloudModal();
+              this._closeAccountMenu({ restoreFocus: false });
+    this._closeCloudModal();
               this._renderTeamSidebar();
               this._renderTeamEditorTabs();
               this._showToast(`Left "${state.team?.name || 'team'}"`);
@@ -13086,7 +13389,8 @@ export class ClearNCStudioElement extends HTMLElement {
           this.setSource(nextSource, { compile: true });
           this._renderTeamConflictBanner();
         }
-        this._closeCloudModal();
+        this._closeAccountMenu({ restoreFocus: false });
+    this._closeCloudModal();
         this._renderTeamSidebar();
         this._renderTeamEditorTabs();
         this._showToast(`Restored "${restored.name}" from v${selectedVer} (now v${restored.version})`);
@@ -13490,7 +13794,7 @@ export class ClearNCStudioElement extends HTMLElement {
 
     // 4. Sync Job badges on G-Code strip & Sidebar Drawer
     const tags = [];
-    if (m01) tags.push('M01');
+    if (m01) tags.push('Stop');
     if (stageFilter !== 'all') tags.push('Stg');
     if (recCount > 0) tags.push(`R${recCount}`);
     const badgeText = tags.join('·');

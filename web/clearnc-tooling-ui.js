@@ -8,6 +8,7 @@
 import {
   MILL_TOOL_CATEGORIES,
   LATHE_TOOL_TYPES,
+  PROBE_PROTOCOLS,
   TOOL_MATERIALS,
   UDRILL_METRIC_PRESETS,
   MATERIAL_PRESETS,
@@ -19,15 +20,15 @@ import {
   createUDrillFromPreset,
   exportToolCribJson,
   importToolCribJson,
-} from './clearnc-tooling.js?v=0.25.9';
+} from './clearnc-tooling.js?v=0.26.0';
 import {
   downloadTextFile,
   DEFAULT_STEP_PROVIDER_URL,
   DESIGN2CNC_REPO_URL,
   DESIGN2CNC_SITE_URL,
-} from './clearnc-workspace.js?v=0.25.9';
-import { buildStepEvalRequest } from './clearnc-step-provider.js?v=0.25.9';
-import { StepPreviewCanvas } from './clearnc-step-preview.js?v=0.25.9';
+} from './clearnc-workspace.js?v=0.26.0';
+import { buildStepEvalRequest } from './clearnc-step-provider.js?v=0.26.0';
+import { StepPreviewCanvas } from './clearnc-step-preview.js?v=0.26.0';
 
 function escapeHtml(str) {
   return String(str ?? '')
@@ -62,6 +63,16 @@ function fmtToolCode(tool, flavor) {
 }
 
 function fmtToolGeometry(tool, flavor) {
+  const isProbe = isLatheFlavor(flavor) ? tool.type === 'touch_probe' : tool.category === 'touch_probe';
+  if (isProbe) {
+    const sDia = tool.stylus_dia ?? tool.diameter_mm ?? 6;
+    const sLen = tool.stylus_len ?? tool.reach_mm ?? tool.max_reach_mm ?? 50;
+    const proto = tool.probe_protocol || 'auto';
+    const appF = tool.approach_feed ?? 1500;
+    const measF = tool.measure_feed ?? 150;
+    const ot = tool.overtravel ?? 3;
+    return `Ruby Ø${sDia}mm · L ${sLen}mm · ${proto} · F${appF}/${measF} · OT ${ot}mm`;
+  }
   if (isLatheFlavor(flavor)) {
     if (tool.type === 'u_drill') {
       const bits = [
@@ -384,7 +395,9 @@ export function openToolsAndSetupModal(
     const lathe = isLatheFlavor(flavor);
     const categories = lathe ? LATHE_TOOL_TYPES : MILL_TOOL_CATEGORIES;
     const isNew = editingIndex === -1;
-    const isUDrill = (lathe ? tool.type : tool.category) === 'u_drill';
+    const kindVal = lathe ? tool.type : tool.category;
+    const isUDrill = kindVal === 'u_drill';
+    const isTouchProbe = kindVal === 'touch_probe';
 
     return `
       <form class="tc-editor" data-el="tc-tool-form">
@@ -440,7 +453,66 @@ export function openToolsAndSetupModal(
           </label>
 
           ${
-            lathe
+            isTouchProbe
+              ? `
+                <label class="tc-field">
+                  <span>${lathe ? 'Turret Station (<code>Txx</code>)' : 'Magazine Pocket (<code>T</code>)'}</span>
+                  <input type="number" name="tool_number" min="1" max="${lathe ? 99 : 999}" step="1" value="${tool.tool_number}" />
+                </label>
+                <label class="tc-field">
+                  <span>${lathe ? 'Offset Register (<code>TxxYY</code>)' : 'Length Offset (<code>H</code>)'}</span>
+                  <input type="number" name="length_offset_number" min="1" max="${lathe ? 99 : 999}" step="1" value="${tool.length_offset_number}" />
+                </label>
+                ${
+                  lathe
+                    ? ''
+                    : `
+                      <label class="tc-field">
+                        <span>Diameter Offset (<code>D</code>)</span>
+                        <input type="number" name="diameter_offset_number" min="1" max="999" step="1" value="${tool.diameter_offset_number ?? tool.tool_number}" />
+                      </label>
+                    `
+                }
+                <label class="tc-field">
+                  <span>Ruby Ball Ø (<code>stylus_dia</code>, mm)</span>
+                  <input type="number" name="stylus_dia" min="0.5" step="0.5" value="${tool.stylus_dia ?? tool.diameter_mm ?? 6}" />
+                </label>
+                <label class="tc-field">
+                  <span>Stylus Length / Reach (<code>stylus_len</code>, mm)</span>
+                  <input type="number" name="stylus_len" min="5" step="1" value="${tool.stylus_len ?? tool.reach_mm ?? tool.max_reach_mm ?? 50}" />
+                </label>
+                <label class="tc-field">
+                  <span>Probe Protocol (<code>probe_protocol</code>)</span>
+                  <select name="probe_protocol">
+                    ${PROBE_PROTOCOLS.map(
+                      (p) => `<option value="${p.id}"${(tool.probe_protocol || 'auto') === p.id ? ' selected' : ''}>${escapeHtml(p.label)}</option>`
+                    ).join('')}
+                  </select>
+                </label>
+                <label class="tc-field">
+                  <span>Approach Feed (<code>approach_feed</code>, mm/min)</span>
+                  <input type="number" name="approach_feed" min="50" step="50" value="${tool.approach_feed ?? 1500}" />
+                </label>
+                <label class="tc-field">
+                  <span>Measure Feed (<code>measure_feed</code>, mm/min)</span>
+                  <input type="number" name="measure_feed" min="10" step="10" value="${tool.measure_feed ?? 150}" />
+                </label>
+                <label class="tc-field">
+                  <span>Max Overtravel (<code>overtravel</code>, mm)</span>
+                  <input type="number" name="overtravel" min="0.5" step="0.5" value="${tool.overtravel ?? 3}" />
+                </label>
+                ${
+                  lathe
+                    ? ''
+                    : `
+                      <label class="tc-field">
+                        <span>Probe Body / Holder Dia (mm)</span>
+                        <input type="number" name="holder_diameter_mm" min="10" step="1" value="${tool.holder_diameter_mm ?? 52}" />
+                      </label>
+                    `
+                }
+              `
+              : lathe
               ? `
                 <label class="tc-field">
                   <span>Turret Station (<code>Txx</code>)</span>
@@ -745,6 +817,20 @@ export function openToolsAndSetupModal(
                 <input type="number" name="wh_lathe_ld" min="1.5" step="0.5" value="${presets.workholding.lathe.tailstock_min_ld_ratio}"${roDisabled} />
               </label>
             </div>
+          </div>
+        </div>
+
+        <div class="tc-section-card" data-el="setup-datum-pickup-card">
+          <div class="tc-section-head">Datum Pickup Default (When No Touch Probe Is Declared)</div>
+          <p class="tc-hint" style="margin:0 0 8px;">When a ClearNC program declares a <code>touch_probe</code> tool, ClearNC automatically uses it for <code>locate_datum</code> / <code>datum_pickup</code>. Otherwise, choose the shop default when the program does not explicitly specify <code>safety { datum_pickup: ... }</code> or <code>method: ...</code>:</p>
+          <div class="tc-form-grid">
+            <label class="tc-field" style="grid-column:1/-1;">
+              <span>Default Multi-Setup Datum Pickup Mode</span>
+              <select name="datum_pickup_fallback" data-el="setup-datum-pickup-fallback"${roDisabled}>
+                <option value="auto"${presets.datumPickupFallback !== 'manual' ? ' selected' : ''}>Auto (Guided Macro when no probe declared)</option>
+                <option value="manual"${presets.datumPickupFallback === 'manual' ? ' selected' : ''}>Manual M00 Checklist (operator edge-finder / indicator)</option>
+              </select>
+            </label>
           </div>
         </div>
 
@@ -1173,6 +1259,28 @@ export function openToolsAndSetupModal(
           ...presetTool,
           referenced: Boolean(form.querySelector('input[name="referenced"]')?.checked),
         };
+      } else if (nextKind === 'touch_probe') {
+        draftTool = sanitizeTool(
+          {
+            ...draftTool,
+            ...(lathe ? { type: 'touch_probe' } : { category: 'touch_probe' }),
+            assembly_id: draftTool.assembly_id && !/^[TL]-?\d+$/i.test(draftTool.assembly_id) ? draftTool.assembly_id : `PROBE-${slot}`,
+            name: draftTool.name && /probe/i.test(draftTool.name) ? draftTool.name : '3D Spindle Touch Probe (Ø6 Ruby)',
+            tool_number: slot,
+            pocket: slot,
+            length_offset_number: slot,
+            diameter_offset_number: slot,
+            stylus_dia: draftTool.stylus_dia ?? 6,
+            stylus_len: draftTool.stylus_len ?? 50,
+            probe_protocol: draftTool.probe_protocol || 'auto',
+            approach_feed: draftTool.approach_feed ?? 1500,
+            measure_feed: draftTool.measure_feed ?? 150,
+            overtravel: draftTool.overtravel ?? 3,
+            referenced: Boolean(form.querySelector('input[name="referenced"]')?.checked),
+          },
+          activeFlavor,
+          slot
+        );
       } else {
         draftTool = {
           ...draftTool,
@@ -1218,6 +1326,7 @@ export function openToolsAndSetupModal(
         raw.pocket = raw.tool_number;
       }
 
+      const isProbeSubmit = (lathe ? raw.type : raw.category) === 'touch_probe';
       // Preserve validation accuracy on raw inputs before sanitizing
       const candidate = {
         ...raw,
@@ -1225,10 +1334,22 @@ export function openToolsAndSetupModal(
         pocket: Number(raw.tool_number),
         length_offset_number: Number(raw.length_offset_number),
         diameter_offset_number: lathe ? undefined : Number(raw.diameter_offset_number),
-        diameter_mm: raw.diameter_mm !== '' && raw.diameter_mm !== undefined ? Number(raw.diameter_mm) : undefined,
+        diameter_mm: isProbeSubmit
+          ? (raw.stylus_dia !== '' && raw.stylus_dia !== undefined ? Number(raw.stylus_dia) : undefined)
+          : (raw.diameter_mm !== '' && raw.diameter_mm !== undefined ? Number(raw.diameter_mm) : undefined),
+        stylus_dia: raw.stylus_dia !== '' && raw.stylus_dia !== undefined ? Number(raw.stylus_dia) : undefined,
+        stylus_len: raw.stylus_len !== '' && raw.stylus_len !== undefined ? Number(raw.stylus_len) : undefined,
+        probe_protocol: raw.probe_protocol !== undefined ? String(raw.probe_protocol).trim().toLowerCase() : undefined,
+        approach_feed: raw.approach_feed !== '' && raw.approach_feed !== undefined ? Number(raw.approach_feed) : undefined,
+        measure_feed: raw.measure_feed !== '' && raw.measure_feed !== undefined ? Number(raw.measure_feed) : undefined,
+        overtravel: raw.overtravel !== '' && raw.overtravel !== undefined ? Number(raw.overtravel) : undefined,
         flutes: raw.flutes !== undefined ? Number(raw.flutes) : undefined,
-        flute_length_mm: raw.flute_length_mm !== undefined ? Number(raw.flute_length_mm) : undefined,
-        reach_mm: raw.reach_mm !== undefined ? Number(raw.reach_mm) : undefined,
+        flute_length_mm: isProbeSubmit
+          ? (raw.stylus_len !== '' && raw.stylus_len !== undefined ? Number(raw.stylus_len) : undefined)
+          : (raw.flute_length_mm !== undefined ? Number(raw.flute_length_mm) : undefined),
+        reach_mm: isProbeSubmit
+          ? (raw.stylus_len !== '' && raw.stylus_len !== undefined ? Number(raw.stylus_len) : undefined)
+          : (raw.reach_mm !== undefined ? Number(raw.reach_mm) : undefined),
         shank_diameter_mm: raw.shank_diameter_mm !== undefined ? Number(raw.shank_diameter_mm) : undefined,
         holder_diameter_mm: raw.holder_diameter_mm !== undefined ? Number(raw.holder_diameter_mm) : undefined,
         pitch_mm: raw.pitch_mm ? Number(raw.pitch_mm) : undefined,
@@ -1238,7 +1359,9 @@ export function openToolsAndSetupModal(
         nose_rad_mm: raw.nose_rad_mm !== '' && raw.nose_rad_mm !== undefined ? Number(raw.nose_rad_mm) : 0,
         tip_direction: raw.tip_direction !== undefined ? Number(raw.tip_direction) : undefined,
         min_bore_mm: raw.min_bore_mm ? Number(raw.min_bore_mm) : undefined,
-        max_reach_mm: raw.max_reach_mm ? Number(raw.max_reach_mm) : undefined,
+        max_reach_mm: isProbeSubmit
+          ? (raw.stylus_len !== '' && raw.stylus_len !== undefined ? Number(raw.stylus_len) : undefined)
+          : (raw.max_reach_mm ? Number(raw.max_reach_mm) : undefined),
         width_mm: raw.width_mm ? Number(raw.width_mm) : undefined,
         max_depth_mm: raw.max_depth_mm ? Number(raw.max_depth_mm) : undefined,
       };
@@ -1337,6 +1460,7 @@ export function openToolsAndSetupModal(
             tailstock_min_ld_ratio: Number(fd.get('wh_lathe_ld')),
           },
         },
+        datumPickupFallback: fd.get('datum_pickup_fallback') === 'manual' ? 'manual' : 'auto',
       };
       await workspace.saveSetupPresets(next);
       notifyChange('setup_presets');

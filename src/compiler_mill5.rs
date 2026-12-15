@@ -11,7 +11,10 @@ use std::collections::HashMap;
 
 use serde_json::json;
 
-use crate::compiler_mill3::{build_mill_tool_ref_meta, compile_mill3_with_initial_cut_z, PickupMode};
+use crate::compiler_mill3::{
+    build_mill_tool_ref_meta, compile_mill3_with_initial_cut_z, resolve_op_datum_pickup,
+    resolve_setup_has_probe, PickupMode, TouchProbeSpec,
+};
 use crate::expander::{EvalVal, ExpandedOp, ExpandedProgram, ExpandedSetup, ExpandedStep, WorkPlaneSpec};
 use crate::motion::{MotionPlan, Move, SetupMotion};
 use crate::validator::{
@@ -700,7 +703,7 @@ pub fn compile_mill5_with_pickup_mode(
                     });
                     active_rpm = None;
                     active_coolant = None;
-                    if pickup_mode == PickupMode::Probe {
+                    if resolve_setup_has_probe(prog, setup, pickup_mode) {
                         if !chk_tool.is_empty() && active_tool.as_deref() != Some(chk_tool.as_str()) {
                             let empty_tool = HashMap::new();
                             let tf = prog.tools.get(&chk_tool).unwrap_or(&empty_tool);
@@ -787,12 +790,8 @@ pub fn compile_mill5_with_pickup_mode(
                         .trim_start_matches('g')
                         .parse()
                         .unwrap_or(53 + setup.index as u64);
-                    let probe_tool = op
-                        .fields
-                        .get("probe_tool")
-                        .and_then(EvalVal::as_str)
-                        .unwrap_or("")
-                        .to_string();
+                    let (resolved_pickup, probe_tool) =
+                        resolve_op_datum_pickup(prog, setup, op, pickup_mode);
                     let manual_method = op
                         .fields
                         .get("manual_method")
@@ -806,7 +805,7 @@ pub fn compile_mill5_with_pickup_mode(
                         .unwrap_or("")
                         .to_string();
                     let tol = q_or(op.fields.get("tol"), 0.1);
-                    let use_probe = pickup_mode == PickupMode::Probe && !probe_tool.is_empty();
+                    let use_probe = resolved_pickup == PickupMode::Probe && !probe_tool.is_empty();
 
                     // Switch work_plane only if needed; preserve active tilted plane across ops!
                     if !wp_same(&active_wp, &op_wp) {
@@ -941,6 +940,8 @@ pub fn compile_mill5_with_pickup_mode(
                     }
 
                     if use_probe {
+                        let probe_spec = TouchProbeSpec::from_program(prog, &probe_tool);
+                        let probe_start_idx = moves.len();
                         let safe_g = transform_pt(origin, u, v, w, 0.0, 0.0, retract_z);
                         let p_clr = transform_pt(origin, u, v, w, 0.0, 0.0, clearance_z.max(5.0));
                         let probe_base = Move {
@@ -979,7 +980,7 @@ pub fn compile_mill5_with_pickup_mode(
                             x: Some(p_clr[0]),
                             y: Some(p_clr[1]),
                             z: Some(p_clr[2]),
-                            feed: Some(3000.0),
+                            feed: Some(probe_spec.approach_feed_mm_min),
                             meta: json!({
                                 "probe_cycle": "protected",
                                 "work_offset": wo,
@@ -1057,6 +1058,19 @@ pub fn compile_mill5_with_pickup_mode(
                             }),
                             ..probe_base
                         });
+                        for pmv in &mut moves[probe_start_idx..] {
+                            if pmv.kind == "probe" {
+                                probe_spec.inject_meta(&mut pmv.meta);
+                                if !matches!(
+                                    pmv.meta["probe_cycle"].as_str(),
+                                    Some("on" | "protected" | "off")
+                                ) {
+                                    if let Some(mf) = probe_spec.measure_feed_mm_min {
+                                        pmv.feed = Some(mf);
+                                    }
+                                }
+                            }
+                        }
                         cur_global = safe_g;
                     } else {
                         moves.push(Move {

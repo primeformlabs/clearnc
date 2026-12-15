@@ -1795,6 +1795,7 @@ pub(crate) fn build_tool_info(prog: &ExpandedProgram) -> BTreeMap<String, SimToo
             .unwrap_or("tool")
             .to_string();
         let dia_mm = q_val(tf.get("dia"), &[Dimension::Length, Dimension::Diameter])
+            .or_else(|| q_val(tf.get("stylus_dia"), &[Dimension::Length, Dimension::Diameter]))
             .or_else(|| q_val(tf.get("tip_dia"), &[Dimension::Length, Dimension::Diameter]))
             .or_else(|| {
                 tf.get("spec")
@@ -1805,6 +1806,8 @@ pub(crate) fn build_tool_info(prog: &ExpandedProgram) -> BTreeMap<String, SimToo
             .map(r2);
         let flute_len_mm = q_val(tf.get("flute_len"), &[Dimension::Length]).map(r2);
         let reach_mm = q_val(tf.get("reach"), &[Dimension::Length])
+            .or_else(|| q_val(tf.get("stylus_len"), &[Dimension::Length]))
+            .or_else(|| q_val(tf.get("length"), &[Dimension::Length]))
             .or_else(|| q_val(tf.get("max_depth"), &[Dimension::Length]))
             .or_else(|| q_val(tf.get("max_reach"), &[Dimension::Length]))
             .map(r2);
@@ -4907,6 +4910,7 @@ fn simulate_mill_setup(
         let tool_dia = tool_fields
             .and_then(|tf| {
                 q_val(tf.get("dia"), &[Dimension::Length, Dimension::Diameter])
+                    .or_else(|| q_val(tf.get("stylus_dia"), &[Dimension::Length, Dimension::Diameter]))
                     .or_else(|| q_val(tf.get("tip_dia"), &[Dimension::Length, Dimension::Diameter]))
                     // A tap given only `spec: "M6x1"` is a 6 mm tool, not the 10 mm fallback.
                     .or_else(|| {

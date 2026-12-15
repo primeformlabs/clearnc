@@ -9,7 +9,7 @@
 import {
   getOperationsForFlavor,
   findOperationSchema,
-} from './clearnc-schema.js?v=0.25.9';
+} from './clearnc-schema.js?v=0.26.0';
 
 const STRUCT_BLOCKS = new Set([
   'program', 'machine', 'params', 'stock', 'tools', 'tool',
@@ -38,6 +38,7 @@ const PROGRAM_FIELDS = [
   { name: 'units', defaultVal: 'mm', required: true, desc: 'Dimensional units (mm)', triggerValues: true },
   { name: 'material', defaultVal: '"6061-T6" (95 HB)', required: true, desc: 'Workpiece alloy & hardness specification', triggerValues: true },
   { name: 'author', defaultVal: 'auto_cam', required: false, desc: 'Program author (auto_cam, engineer, operator)', triggerValues: true },
+  { name: 'tool_order', defaultVal: 'batched', required: false, desc: 'Tool-change ordering policy: batched (dependency-safe tool batching, default) or strict (exact written step order)', triggerValues: true },
   { name: 'part_number', defaultVal: '"PN-001"', required: false, desc: 'Drawing / part number identifier' },
   { name: 'revision', defaultVal: '"A"', required: false, desc: 'Part drawing revision' },
 ];
@@ -144,6 +145,7 @@ const TOOL_TYPES_LATHE = [
   { name: 'indexable_drill', desc: UDRILL_TYPE_DESC },
   { name: 'reamer', desc: 'Centerline finishing reamer' },
   { name: 'tap', desc: 'Centerline rigid tap' },
+  { name: 'touch_probe', desc: 'Turret 3D/Z touch probe — automatically bound by locate_datum in auto mode' },
 ];
 
 function getToolFieldsForType(toolType, flavor) {
@@ -238,6 +240,21 @@ function getToolFieldsForType(toolType, flavor) {
     ];
   }
 
+  if (toolType === 'touch_probe') {
+    return [
+      ...base,
+      { name: 'stylus_dia', defaultVal: '6mm', required: false, desc: 'Ruby stylus ball tip diameter (mm; fallback/alias: dia)' },
+      { name: 'stylus_len', defaultVal: '50mm', required: false, desc: 'Stylus length / usable reach below probe body (mm; alias: reach)' },
+      { name: 'probe_protocol', defaultVal: '"auto"', required: false, desc: 'Probe macro protocol family ("auto", "renishaw", "mitsubishi", "fanuc", "haas", "heidenhain", "siemens")', triggerValues: true },
+      { name: 'approach_feed', defaultVal: '1500 mm/min', required: false, desc: 'Protected positioning approach feed rate (mm/min)' },
+      { name: 'measure_feed', defaultVal: '150 mm/min', required: false, desc: 'Slow measurement probing touch feed rate (mm/min)' },
+      { name: 'overtravel', defaultVal: '3mm', required: false, desc: 'Maximum safe stylus overtravel distance (mm)' },
+      { name: 'dia', defaultVal: '6mm', required: false, desc: 'Ruby stylus ball tip diameter (alias for stylus_dia)' },
+      { name: 'reach', defaultVal: '50mm', required: false, desc: 'Stylus reach below probe body (alias for stylus_len)' },
+      ...(!isLathe ? [{ name: 'holder_dia', defaultVal: '52mm', required: false, desc: 'Probe receiver body / holder outer diameter (collision check)' }] : []),
+    ];
+  }
+
   if (isLathe) {
     return [
       ...base,
@@ -260,14 +277,6 @@ function getToolFieldsForType(toolType, flavor) {
       { name: 'dia', defaultVal: '12mm', required: false, desc: 'Shank / drill diameter' },
       { name: 'reach', defaultVal: '45mm', required: false, desc: 'Usable overhang / boring reach' },
       { name: 'material', defaultVal: 'carbide', required: false, desc: 'Tool substrate material', triggerValues: true },
-    ];
-  }
-
-  if (toolType === 'touch_probe') {
-    return [
-      ...base,
-      { name: 'dia', defaultVal: '6mm', required: true, desc: 'Ruby stylus ball tip diameter' },
-      { name: 'reach', defaultVal: '50mm', required: false, desc: 'Stylus reach below probe body' },
     ];
   }
 
@@ -353,6 +362,8 @@ const SAFETY_FIELDS_MILL = [
   { name: 'max_feed', defaultVal: '4000 mm/min', required: false, desc: 'Maximum allowed cutting feed rate' },
   { name: 'cut_direction', defaultVal: 'climb', required: false, desc: 'Default milling engagement direction (climb or conventional)', triggerValues: true },
   { name: 'optional_stop', defaultVal: 'false', required: false, desc: 'Emit M01 optional stop at safe Z home before each tool change (mill_3axis)', triggerValues: true },
+  { name: 'tool_order', defaultVal: 'batched', required: false, desc: 'Tool-change ordering policy: batched (dependency-safe tool batching, default) or strict (exact written step order)', triggerValues: true },
+  { name: 'datum_pickup', defaultVal: 'auto', required: false, desc: 'Program-level multi-setup datum pickup strategy: auto (uses declared touch_probe if present, else guided_macro), guided_macro, manual (M00 checklist), or probe', triggerValues: true },
   { name: 'max_drill_tip_z', defaultVal: '-22.0mm', required: false, desc: 'Hard minimum Z floor enforced on drill point tips (including cone height)' },
   { name: 'check_collisions', defaultVal: 'true', required: false, desc: 'Enable fixture/jaw collision checking', triggerValues: true },
 ];
@@ -365,6 +376,8 @@ const SAFETY_FIELDS_LATHE = [
   { name: 'clearance_z', defaultVal: '5mm', required: false, desc: 'Safe axial clearance in front of Z0 face' },
   { name: 'retract_x', defaultVal: 'dia 120mm', required: false, desc: 'Safe turret index X diameter' },
   { name: 'retract_z', defaultVal: '80mm', required: false, desc: 'Safe turret index Z position' },
+  { name: 'tool_order', defaultVal: 'batched', required: false, desc: 'Tool-change ordering policy: batched (dependency-safe tool batching, default) or strict (exact written step order)', triggerValues: true },
+  { name: 'datum_pickup', defaultVal: 'auto', required: false, desc: 'Program-level datum pickup strategy: auto (uses declared touch_probe if present, else guided_macro), guided_macro, manual (M00 checklist), or probe', triggerValues: true },
   { name: 'check_collisions', defaultVal: 'true', required: false, desc: 'Enable chuck jaw collision checking', triggerValues: true },
 ];
 
@@ -1925,6 +1938,12 @@ function getValueItemsForScope(scopeKind, key, ctx, schema, inQuotes, opName = n
         { kind: 'choice', name: 'operator', badge: 'author', description: 'Shop-floor CNC operator' },
       ];
     }
+    if (key === 'tool_order') {
+      return [
+        { kind: 'choice', name: 'batched', badge: 'order', description: 'Dependency-safe tool batching to minimize tool changes (default)' },
+        { kind: 'choice', name: 'strict', badge: 'order', description: 'Preserve exact written feature-by-feature step order' },
+      ];
+    }
   }
 
   // Machine block (5-axis / Mill-Turn)
@@ -2032,6 +2051,24 @@ function getValueItemsForScope(scopeKind, key, ctx, schema, inQuotes, opName = n
     }
     if (key === 'material') {
       return ['carbide', 'coated_carbide', 'hss', 'hss_oxide', 'hss_co', 'cobalt', 'indexable', 'ceramic'].map((v) => ({ kind: 'choice', name: v, badge: 'substrate', description: `Tool substrate: ${v}` }));
+    }
+    if (key === 'probe_protocol') {
+      const protos = [
+        { v: 'auto', desc: 'Automatically match target CNC controller probe dialect (default)' },
+        { v: 'renishaw', desc: 'Renishaw Inspection Plus macros (G65 P9810 / P9811 / P9814)' },
+        { v: 'mitsubishi', desc: 'Mitsubishi M80 / M700 probing cycles' },
+        { v: 'fanuc', desc: 'Fanuc Macro B probing cycles' },
+        { v: 'haas', desc: 'Haas WIPS / Renishaw probing macros' },
+        { v: 'heidenhain', desc: 'Heidenhain TCH PROBE native cycles' },
+        { v: 'siemens', desc: 'Siemens Sinumerik CYCLE977 / CYCLE978 cycles' },
+      ];
+      return protos.map((pr) => ({
+        kind: 'choice',
+        name: wrapStr(pr.v),
+        rawValue: pr.v,
+        badge: 'protocol',
+        description: pr.desc,
+      }));
     }
     if (key === 'coolant_type') {
       return [
@@ -2156,6 +2193,20 @@ function getValueItemsForScope(scopeKind, key, ctx, schema, inQuotes, opName = n
         { kind: 'choice', name: 'conventional', badge: 'milling', description: 'Conventional up-milling' },
       ];
     }
+    if (key === 'tool_order') {
+      return [
+        { kind: 'choice', name: 'batched', badge: 'order', description: 'Dependency-safe tool batching to minimize tool changes (default)' },
+        { kind: 'choice', name: 'strict', badge: 'order', description: 'Preserve exact written feature-by-feature step order' },
+      ];
+    }
+    if (key === 'datum_pickup') {
+      return [
+        { kind: 'choice', name: 'auto', badge: 'pickup', description: 'Automatic: uses declared touch_probe if present, otherwise guided_macro (default)' },
+        { kind: 'choice', name: 'guided_macro', badge: 'pickup', description: 'Controller guided jog & work-offset capture macro (#3006 / #5021-#5023 -> G10 L2)' },
+        { kind: 'choice', name: 'manual', badge: 'pickup', description: 'Plain M00 manual operator datum pickup checklist (edge-finder / dial indicator)' },
+        { kind: 'choice', name: 'probe', badge: 'pickup', description: 'Automated 3D touch-probe macro cycle (requires a declared type: touch_probe tool)' },
+      ];
+    }
     if (key === 'check_collisions' || key === 'optional_stop') {
       return ['true', 'false'].map((v) => ({ kind: 'choice', name: v, badge: 'bool', description: `${key}: ${v}` }));
     }
@@ -2212,6 +2263,18 @@ function getValueItemsForScope(scopeKind, key, ctx, schema, inQuotes, opName = n
 
   // Operation block values
   if (scopeKind === 'op') {
+    if (opName === 'locate_datum' || opName === 'datum_pickup') {
+      if (key === 'method') {
+        return [
+          { kind: 'choice', name: 'auto', badge: 'pickup', description: 'Automatic: uses declared touch_probe if present, otherwise guided_macro (default)' },
+          { kind: 'choice', name: 'guided_macro', badge: 'pickup', description: 'Controller guided jog & work-offset capture macro (#3006 / #5021-#5023 -> G10 L2)' },
+          { kind: 'choice', name: 'manual', badge: 'pickup', description: 'Plain M00 manual operator datum pickup checklist (overrides declared probe for this op)' },
+          { kind: 'choice', name: 'probe', badge: 'pickup', description: 'Automated 3D touch-probe cycle (requires a declared type: touch_probe tool)' },
+        ];
+      }
+      if (key === 'probe_tool') return liveSymbolItems('probe_tool', ctx, inQuotes);
+    }
+
     if (opName === 'locate_datum') {
       if (key === 'xy') return XY_LOCATOR_ITEMS.map((it) => ({ ...it, insertText: hydrateTemplate(it.insertText, ctx) }));
       if (key === 'rotation') return ROTATION_LOCATOR_ITEMS.map((it) => ({ ...it, insertText: hydrateTemplate(it.insertText, ctx) }));
@@ -2720,13 +2783,13 @@ export function getCompletionsAtCaret(source, caret, schema, programCtx, { force
           insertText: 'tool u_drill_20 {\n  type: u_drill\n  dia: 20mm\n  flutes: 2\n  flute_len: 60mm\n  reach: 72mm\n}',
           description: UDRILL_TYPE_DESC,
         },
-        ...(flavor !== 'lathe' ? [{
+        {
           kind: 'snippet',
           name: 'tool probe_3d',
           badge: 'probe',
-          insertText: 'tool probe_3d {\n  type: touch_probe\n  dia: 6mm\n  reach: 50mm\n}',
-          description: 'Declare a 3D ruby-tip spindle touch probe',
-        }] : []),
+          insertText: 'tool probe_3d {\n  type: touch_probe\n  stylus_dia: 6mm\n  stylus_len: 50mm\n  probe_protocol: "auto"\n}',
+          description: 'Declare a 3D ruby-tip touch probe (auto-bound by locate_datum / datum_pickup)',
+        },
       ];
     }
   }
@@ -3131,6 +3194,16 @@ const VALUE_DOCS = {
   risers: 'Under-part risers, center bases, or inset subplates declared in workholding or stage(...) — rendered in 3D and checked for clamp-over-air (CNC-M23) and cantilever overhang chatter (CNC-M24).',
   parallels: 'Ground steel parallels or under-part support bars supporting the workpiece from below — rendered in 3D and checked for through-cut clearance and plate support.',
   supports: 'Per-stage temporary support blocks or machinist screw jacks placed beneath overhanging plate wings during heavy facing stages and removed for side-milling.',
+  touch_probe: '3D ruby-tip spindle/turret touch probe — when declared in tools {}, locate_datum / datum_pickup automatically bind and emit probe cycles in auto mode.',
+  guided_macro: 'Guided operator datum pickup macro (#3006 prompt + #5021-#5023 capture -> G10 L2 work offset update). Default fallback when no touch_probe is declared.',
+  batched: 'Dependency-safe tool batching that groups compatible cuts per tool to minimize ATC tool changes (ClearNC default).',
+  strict: 'Preserve exact written feature-by-feature step order without tool-change batching.',
+  renishaw: 'Renishaw Inspection Plus probing macro family (G65 P9810 / P9811 / P9812 / P9814).',
+  mitsubishi: 'Mitsubishi M80 / M700 controller probing macro family.',
+  fanuc: 'Fanuc Macro B probing dialect.',
+  haas: 'Haas WIPS / Renishaw probing dialect.',
+  heidenhain: 'Heidenhain TCH PROBE native probing dialect.',
+  siemens: 'Siemens Sinumerik CYCLE977 / CYCLE978 probing dialect.',
 };
 
 /**

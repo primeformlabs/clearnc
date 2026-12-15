@@ -22,7 +22,7 @@ import {
   buildUnderSupportsCacheKey,
   inferActiveStageName,
   underSupportStageMatches,
-} from './clearnc-cad.js?v=0.25.9';
+} from './clearnc-cad.js?v=0.26.0';
 
 export {
   buildFixtureSolidAndEdgeMesh,
@@ -38,7 +38,7 @@ import {
   extractStepTrianglesFloat32,
   parseExactStepDeviationSummary,
   computeStepDeviationAnalysis,
-} from './clearnc-step-preview.js?v=0.25.9';
+} from './clearnc-step-preview.js?v=0.26.0';
 import {
   drawMillingTool3D,
   drawLatheTool2D,
@@ -46,10 +46,10 @@ import {
   buildMillingToolWebGLMesh,
   buildLatheToolWebGLMesh,
   isCenterlineLatheTool,
-} from './clearnc-tools-viz.js?v=0.25.9';
-import { MeasureController } from './clearnc-measure.js?v=0.25.9';
+} from './clearnc-tools-viz.js?v=0.26.0';
+import { MeasureController } from './clearnc-measure.js?v=0.26.0';
 
-/* ===== FROZEN EXACT FRAME BINARY PROTOCOL (v0.25.9 — MAGIC "CNCE") ===== */
+/* ===== FROZEN EXACT FRAME BINARY PROTOCOL (v0.26.0 — MAGIC "CNCE") ===== */
 
 export const EXACT_FRAME_MAGIC = 0x434e4345; // "CNCE" little-endian u32
 export const EXACT_FRAME_VERSION = 1;
@@ -344,7 +344,7 @@ export function decodeHeightGrid(b64, scale, fallbackArr) {
   return null;
 }
 
-/* ===== OPERATION-SCOPED TOOLPATH FILTERING (v0.25.9 — OP | STEP | SETUP) ===== */
+/* ===== OPERATION-SCOPED TOOLPATH FILTERING (v0.26.0 — OP | STEP | SETUP) ===== */
 
 const _NON_CUTTING_SEG_KINDS = new Set(['pause', 'tailstock_engage', 'tailstock_retract']);
 const _NON_CUTTING_OP_KINDS = new Set([
@@ -3409,6 +3409,7 @@ const VIZ_MOBILE_CSS = `
 }
 .viz-root[data-mobile="true"] .viz-controls [data-action="prev-step"],
 .viz-root[data-mobile="true"] .viz-controls [data-action="next-step"],
+.viz-root[data-mobile="true"] .viz-controls [data-toggle="autopause"],
 .viz-root[data-mobile="true"] .viz-step-lbl,
 .viz-root[data-mobile="true"] .viz-controls [data-el="speed"] {
   display: none;
@@ -3585,7 +3586,7 @@ export class ClearNCVisualizer {
     this.onDivergenceClick = options.onDivergenceClick || (() => {});
     this.onSimSourceChange = options.onSimSourceChange || (() => {});
 
-    // Unified Physically Exact WASM Session & Single-Flight Frame Streaming State (v0.25.9)
+    // Unified Physically Exact WASM Session & Single-Flight Frame Streaming State (v0.26.0)
     this._exactClient = null;
     this._exactSessionId = 0;
     this._exactSessionLoading = false;
@@ -3866,7 +3867,6 @@ export class ClearNCVisualizer {
             <button type="button" class="viz-btn" data-toggle="targetcad" data-el="target-cad-btn" style="display:none;" title="Overlay the original imported STEP geometry over ClearNC's machined output (off by default)">STEP Overlay</button>
             <button type="button" class="viz-btn" data-toggle="stepdiff" data-el="step-diff-btn" style="display:none;" title="Highlight only mismatched STEP surfaces in red over ClearNC's machined solid">STEP Diff</button>
             <button type="button" class="viz-btn active" data-toggle="diagnostics" data-el="diag-toggle-btn" style="display:none;" title="Toggle 2D/3D diagnostic pins and collision-zone overlays">Issues</button>
-            <button type="button" class="viz-btn" data-toggle="autopause" title="Automatically pause playback at M00 operator checkpoints">Auto-Pause</button>
           </div>
           <div class="viz-m-extra-opts" data-el="viz-m-extra-opts">
             <button type="button" class="viz-btn" data-m-extra="heatmap" style="display:none;">Compare Heatmap</button>
@@ -3995,7 +3995,7 @@ export class ClearNCVisualizer {
               <span>Layers</span>
               <span class="viz-m-pill-dot" aria-hidden="true"></span>
             </button>
-            <button type="button" class="viz-m-thumb-pill" data-m-act="job-pill" title="Job, Multi-Stage, M01 &amp; Recovery">
+            <button type="button" class="viz-m-thumb-pill" data-m-act="job-pill" title="Job, Multi-Stage &amp; Recovery">
               <span>Job</span>
               <span class="viz-m-pill-badge" data-el="m-job-badge"></span>
             </button>
@@ -4007,6 +4007,7 @@ export class ClearNCVisualizer {
             <button type="button" class="viz-btn viz-play-btn" data-action="play" title="Play / Pause simulation">&#9654; Play</button>
             <button type="button" class="viz-btn" data-action="prev-step" title="Previous step">&laquo;<span class="viz-step-lbl"> Step</span></button>
             <button type="button" class="viz-btn" data-action="next-step" title="Next step"><span class="viz-step-lbl">Step </span>&raquo;</button>
+            <button type="button" class="viz-btn viz-autopause-btn" data-toggle="autopause" aria-pressed="false" title="Automatically pause playback at operator checkpoints">Auto-Pause</button>
             <select class="viz-select" data-el="speed" title="Playback speed">
               <option value="0.5">0.5x</option>
               <option value="1" selected>1x</option>
@@ -4666,6 +4667,7 @@ export class ClearNCVisualizer {
         } else if (key === 'autopause') {
           this.autoPause = !this.autoPause;
           desktopBtn?.classList.toggle('active', this.autoPause);
+          desktopBtn?.setAttribute('aria-pressed', this.autoPause ? 'true' : 'false');
           this._syncCheckpointPanel();
         } else if (key === 'profiles') {
           this.showProfiles = !this.showProfiles;
@@ -5007,6 +5009,7 @@ export class ClearNCVisualizer {
         } else if (key === 'autopause') {
           this.autoPause = !this.autoPause;
           btn.classList.toggle('active', this.autoPause);
+          btn.setAttribute('aria-pressed', this.autoPause ? 'true' : 'false');
           this._syncCheckpointPanel();
           this._syncMobileLayersBadge();
         }
@@ -6332,7 +6335,7 @@ export class ClearNCVisualizer {
     this._syncMobileEngineChip();
   }
 
-  /* ===== UNIFIED EXACT PHYSICAL WASM FRAME STREAMING (v0.25.9) ===== */
+  /* ===== UNIFIED EXACT PHYSICAL WASM FRAME STREAMING (v0.26.0) ===== */
 
   /**
    * Bind a stateful WASM exact geometry session for zero-copy 60fps binary frame streaming.
