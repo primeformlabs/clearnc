@@ -6168,15 +6168,17 @@ select.btn-ide option {
 /* ===== STEP MATCH % PILL & DEVIATION BREAKDOWN CARD IN VISUALIZER HUD ===== */
 .viz-step-match-wrap {
   position: absolute;
-  top: 10px;
+  bottom: 36px;
   right: 10px;
+  max-height: calc(100% - 46px);
   z-index: 22;
   display: flex;
-  flex-direction: column;
+  flex-direction: column-reverse;
   align-items: flex-end;
   gap: 6px;
 }
 .viz-step-match-pill {
+  flex-shrink: 0;
   padding: 5px 10px;
   border-radius: 999px;
   border: 1px solid var(--border-strong);
@@ -6211,6 +6213,10 @@ select.btn-ide option {
 }
 .viz-step-match-card {
   width: min(310px, 82vw);
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: 100%;
+  overflow-y: auto;
   padding: 10px 12px;
   border-radius: var(--radius);
   border: 1px solid var(--border-strong);

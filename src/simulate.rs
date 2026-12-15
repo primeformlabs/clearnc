@@ -5368,6 +5368,15 @@ fn simulate_mill_setup(
                 2
             };
 
+            let neck_r_opt = tool_fields
+                .and_then(|tf| q_val(tf.get("neck_dia"), &[Dimension::Length, Dimension::Diameter]))
+                .map(|d| d * 0.5);
+            // A physically relieved neck or reduced shank (`neck_dia` or `shank_dia <= dia - 0.1mm`)
+            // clears vertical walls above `flute_len`; only `tool_reach` / holder stages limit depth.
+            let has_relieved_neck = neck_r_opt
+                .or(shank_r_opt)
+                .is_some_and(|nr| nr > 0.0 && nr <= tool_r - 0.05);
+
             for &(cx, cy, cz) in &check_points[..n_check] {
                 let flute_probe_r = if is_indexable_face_tool {
                     (tool_r - 1.0).max(1.0)
@@ -5376,7 +5385,7 @@ fn simulate_mill_setup(
                 };
                 if let Some(local_top) = max_height_under_disk(&heights, &bottom_z, stock_min, dx, dy, nx, ny, cx, cy, flute_probe_r) {
                     let immersion = local_top - cz;
-                    if is_wall_mill {
+                    if is_wall_mill && !has_relieved_neck {
                         if let Some(fl) = tool_flute {
                             if immersion > fl + 0.25 {
                                 push_collision(

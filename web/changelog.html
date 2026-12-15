@@ -83,7 +83,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 73 of 73 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 74 of 74 releases</span>
         </div>
       </div>
     </section>
@@ -148,6 +148,34 @@
                 <li><span class="change-badge added">Added</span><span><strong>Studio Plan Breakdown &amp; Editor Autocomplete:</strong> Added a calm, on-demand <strong>Multi-Tool Plan</strong> transparency card in Load &amp; Health (hidden on single-tool programs) showing dispatched tool chains, volume share, cycle-time savings vs. single-tool machining, and exact skip reasons, plus compact timeline badges and full autocomplete/hover docs for <code>tools</code>, <code>optimize</code>, and <code>finish</code>.</span></li>
                 <li><span class="change-badge improved">Improved</span><span><strong>Open-Air Entry &amp; Multi-Tool Engagement Verification:</strong> Open-plateau peeling now prioritizes open pass-start edges so large face mills step over in open air at nominal radial engagement instead of nose-plunging into solid stock, <code>CNC-SIM05</code> tracks planned engagement per <code>(step, line, tool, op_kind)</code> across expanded multi-tool sub-ops, and <code>profile_inside</code> / <code>profile_outside</code> honor declared <code>leave_floor</code> allowances.</span></li>
                 <li><span class="change-badge verified">Verified</span><span>Full verification across 100% of Rust test targets (including 6/6 <code>multi_tool_intent</code> regression tests), 32/32 Team backend tests (19/19 Node SQLite + 13/13 Cloudflare Durable Objects), all 16 JS/Studio/WASM suites, and zero-import <code>v0.27.0</code> WASM build (55/55 machines, 19/19 examples, 6/6 Exact 3D exports).</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html">Open ClearNC Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.26.2: 3D Volumetric Multi-Setup STEP Match, Op 2 Underside bottom_z Analysis, Relieved-Neck CNC-SIM03 & M80 Shop Crib ===== -->
+          <article id="v0.26.2" class="release-entry" data-categories="sim language">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.26.2" target="_blank" rel="noopener noreferrer">v0.26.2</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 15, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-sim">3D STEP Match</span>
+                <span class="release-tag tag-language">Shop Tooling</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Universal STEP-to-CNC Accuracy</span>
+                  <h2>3D Volumetric Multi-Setup STEP Match, Op 2 Underside Analysis &amp; Relieved-Neck Clearance</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge added">Added</span><span><strong>True 3D Volumetric Multi-Setup STEP Match:</strong> Evaluates multi-setup 3-axis and indexed milling programs directly against ClearNC&apos;s cumulative 3D voxel solid (<code>volumetric_mesh.final_mesh</code>) with exact +Z ray parity and vise-jaw/overhang awareness, plus Op 2+ <code>bottom_z</code> underside wall evaluation in 2.5D mode.</span></li>
+                <li><span class="change-badge improved">Improved</span><span><strong>Relieved-Neck Clearance in <code>CNC-SIM03</code>:</strong> Long-reach end mills with reduced neck diameters (<code>neck_dia &lt; dia</code>) now honor physical relieved-neck wall clearance during deep-pocket and tall-wall verification instead of raising false shank collisions.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Internal Shop M80 VMC Crib &amp; Design2CNC <code>v0.2.4</code> Support:</strong> Ships the 11-tool Mitsubishi M80 shop crib preset in local and Company Tools &amp; Setup, paired with Design2CNC <code>v0.2.4</code> native <code>face_mill</code>, <code>pocket</code>, <code>drill</code>, <code>profile_outside</code>, two-sided through-hole splits, and monotonic lathe ID boring.</span></li>
               </ul>
               <div class="release-actions">
                 <a class="btn btn-secondary btn-sm" href="./studio.html">Open ClearNC Studio <span class="arr" aria-hidden="true">&rarr;</span></a>

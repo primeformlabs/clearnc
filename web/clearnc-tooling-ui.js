@@ -114,7 +114,17 @@ function fmtToolGeometry(tool, flavor) {
   const bits = [`Ø${tool.diameter_mm}mm`, `${tool.flutes}F`, `FL ${tool.flute_length_mm}`, `reach ${tool.reach_mm}`];
   if (tool.angle_deg) bits.push(`${tool.angle_deg}°`);
   if (tool.pitch_mm) bits.push(`P${tool.pitch_mm}`);
-  bits.push(tool.tool_material === 'hss' ? 'HSS' : tool.tool_material === 'indexable' ? 'Indexable' : 'Carbide');
+  const matBadge =
+    tool.tool_material === 'hss'
+      ? 'HSS (M2)'
+      : tool.tool_material === 'hss_co'
+        ? 'HSS-Co'
+        : tool.tool_material === 'coated_carbide'
+          ? 'Coated Carbide'
+          : tool.tool_material === 'indexable'
+            ? 'Indexable'
+            : 'Carbide';
+  bits.push(matBadge);
   return bits.join(' · ');
 }
 
@@ -296,6 +306,7 @@ export function openToolsAndSetupModal(
           <button type="button" class="btn" data-tc-action="new-crib"${roDisabled}${readOnly ? ' title="View-only access"' : ''}>+ New</button>
           <button type="button" class="btn" data-tc-action="dup-crib"${roDisabled}${readOnly ? ' title="View-only access"' : ''}>Duplicate</button>
           <button type="button" class="btn" data-tc-action="reset-starter"${roDisabled} title="${readOnly ? 'View-only access' : 'Restore curated metric starter toolkit'}">Reset Starter</button>
+          ${activeFlavor === 'mill_3axis' ? `<button type="button" class="btn" data-tc-action="load-m80-crib"${roDisabled} title="${readOnly ? 'View-only access' : 'Load Internal Shop M80 VMC physical tool crib (11 proven cutters)'}">M80 Shop Crib</button>` : ''}
           ${cribs.length > 1 ? `<button type="button" class="btn btn-danger-outline" data-tc-action="del-crib"${roDisabled}${readOnly ? ' title="View-only access"' : ''}>Delete</button>` : ''}
         </div>
       </div>
@@ -1135,6 +1146,15 @@ export function openToolsAndSetupModal(
           notifyChange('tool_crib');
           onToast?.('Restored metric starter toolkit');
           render();
+        } else if (act === 'load-m80-crib') {
+          const loaded = await workspace.loadShopPresetCrib('crib_shop_m80_mill_3axis');
+          if (loaded) {
+            editingIndex = null;
+            draftTool = null;
+            notifyChange('tool_crib');
+            onToast?.(`Loaded "${loaded.name}" (${loaded.tools.length} physical shop tools)`);
+            render();
+          }
         } else if (act === 'del-crib' && crib) {
           const ok = await workspace.deleteToolCrib(crib.id);
           if (ok) {
@@ -2210,6 +2230,8 @@ export function openStepImportModal(
         evaluationDepth: state.evaluationDepth,
         splitLatheSetups: state.splitLatheSetups,
         includeCadMesh: state.includeCadMesh,
+        strictOwnedTools: Boolean(crib && Array.isArray(crib.tools) && crib.tools.length > 0),
+        optionalStop: true,
       });
 
       const response = await providerClient.evaluateStep(file.bytes, request, {

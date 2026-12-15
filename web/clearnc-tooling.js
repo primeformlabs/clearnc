@@ -50,9 +50,26 @@ const PROBE_PROTOCOL_SET = new Set(PROBE_PROTOCOLS.map((p) => p.id));
 
 export const TOOL_MATERIALS = [
   { id: 'carbide', label: 'Solid Carbide' },
+  { id: 'coated_carbide', label: 'Coated Solid Carbide (TiAlN / AlTiN)' },
   { id: 'indexable', label: 'Indexable Carbide' },
-  { id: 'hss', label: 'HSS / Cobalt' },
+  { id: 'hss_co', label: 'Cobalt HSS (M35 / M42)' },
+  { id: 'hss', label: 'Plain HSS (M2 Uncoated)' },
 ];
+
+export function normalizeToolMaterial(raw, defaultMaterial = 'carbide') {
+  const key = String(raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[\s-]+/g, '_');
+  if (key === 'hss' || key === 'm2' || key === 'hss_m2' || key === 'hss_oxide') return 'hss';
+  if (key === 'hss_co' || key === 'hssco' || key === 'cobalt' || key === 'm35' || key === 'm42') {
+    return 'hss_co';
+  }
+  if (key === 'coated_carbide' || key === 'tialn' || key === 'altin') return 'coated_carbide';
+  if (key === 'indexable' || key === 'indexable_carbide') return 'indexable';
+  if (key === 'carbide' || key === 'solid_carbide') return 'carbide';
+  return defaultMaterial;
+}
 
 export const UDRILL_METRIC_PRESETS = [
   {
@@ -280,13 +297,31 @@ export function sanitizeMillTool(raw = {}, fallbackIndex = 1) {
   const defaultShank = isTouchProbe ? 16 : isUDrill ? (diameter <= 16 ? 20 : diameter <= 25 ? 25 : Math.max(32, diameter)) : diameter;
   const shank = toPosNum(raw.shank_diameter_mm, defaultShank);
   const holder = toPosNum(raw.holder_diameter_mm, isTouchProbe ? 52 : Math.max(shank + 22, 32));
-  const toolMaterial = raw.tool_material === 'hss'
-    ? 'hss'
-    : raw.tool_material === 'indexable'
-      ? 'indexable'
-      : isUDrill
-        ? 'indexable'
-        : 'carbide';
+  const toolMaterial = normalizeToolMaterial(
+    raw.tool_material ?? raw.material,
+    isUDrill || category === 'face_mill' ? 'indexable' : 'carbide'
+  );
+  const rawCompMode = String(raw.comp_mode || '').trim().toLowerCase().replace(/-/g, '_');
+  const compMode =
+    rawCompMode === 'wear'
+      ? 'wear'
+      : rawCompMode === 'controller' || rawCompMode === 'control' || rawCompMode === 'in_control' || rawCompMode === 'crc'
+        ? 'controller'
+        : rawCompMode === 'cam' || rawCompMode === 'computer' || rawCompMode === 'g40'
+          ? 'cam'
+          : null;
+  const depthRef = ['full_dia', 'tip'].includes(String(raw.depth_ref || '').trim().toLowerCase())
+    ? String(raw.depth_ref).trim().toLowerCase()
+    : null;
+  const maxStepOverPct = toOptPosNum(raw.max_step_over_pct ?? raw.max_step_over);
+  const tipRad =
+    raw.tip_rad_mm !== undefined && raw.tip_rad_mm !== null && raw.tip_rad_mm !== ''
+      ? toNonNegNum(raw.tip_rad_mm, 0)
+      : null;
+  const centerCutting =
+    raw.center_cutting === undefined
+      ? category !== 'face_mill'
+      : Boolean(raw.center_cutting);
   const pitch = category === 'tap' ? toPosNum(raw.pitch_mm, 1.25) : toOptPosNum(raw.pitch_mm);
   const defaultMillAngle =
     category === 'spot_drill' || category === 'chamfer_mill'
@@ -327,6 +362,17 @@ export function sanitizeMillTool(raw = {}, fallbackIndex = 1) {
   };
   if (pitch !== null) out.pitch_mm = pitch;
   if (angleDeg !== null) out.angle_deg = angleDeg;
+  if (compMode !== null) out.comp_mode = compMode;
+  if (depthRef !== null) out.depth_ref = depthRef;
+  if (maxStepOverPct !== null) out.max_step_over_pct = Math.min(100, Math.max(5, maxStepOverPct));
+  if (tipRad !== null) out.tip_rad_mm = tipRad;
+  const neckDia = toOptPosNum(raw.neck_diameter_mm ?? raw.neck_dia_mm);
+  const neckLen = toOptPosNum(raw.neck_length_mm ?? raw.neck_len_mm);
+  if (neckDia !== null) out.neck_diameter_mm = neckDia;
+  if (neckLen !== null) out.neck_length_mm = neckLen;
+  if (raw.center_cutting !== undefined || category === 'face_mill') {
+    out.center_cutting = centerCutting;
+  }
   if (isUDrill) {
     out.nose_geometry = 'flat';
     out.insert_count = toIntInRange(raw.insert_count ?? flutes, 1, 8, 2);
@@ -631,6 +677,227 @@ export function validateTool(tool, flavor = 'mill_3axis') {
 }
 
 /**
+ * Curated physical tool crib matching the shop Mitsubishi M80 VMC real cutters
+ * proven on production stainless (SUS304) and aluminum parts (MOCHA / plate fixtures).
+ * Contains strictly real physical tools — plain M2 HSS Miranda drills explicitly tagged `hss`
+ * so ClearNC enforces safe SUS304 cutting speeds (6–9 m/min) and prevents drill burnout.
+ */
+export function createInternalShopM80MillCrib(now = Date.now()) {
+  const shopTools = [
+    {
+      assembly_id: 'face_63',
+      name: 'Ø63mm 5F Face Mill (TABIKUT APMT1604 R0.8)',
+      category: 'face_mill',
+      diameter_mm: 63,
+      flutes: 5,
+      flute_length_mm: 10,
+      reach_mm: 45,
+      shank_diameter_mm: 22,
+      holder_diameter_mm: 63,
+      tool_material: 'indexable',
+      max_step_over_pct: 60,
+      center_cutting: false,
+      pocket: 1,
+      tool_number: 1,
+      length_offset_number: 1,
+      diameter_offset_number: 1,
+    },
+    {
+      assembly_id: 'rough_12',
+      name: 'Ø12mm 4F Coated Carbide Rougher (FL45)',
+      category: 'end_mill',
+      diameter_mm: 12,
+      flutes: 4,
+      flute_length_mm: 45,
+      reach_mm: 45,
+      shank_diameter_mm: 12,
+      holder_diameter_mm: 40,
+      tool_material: 'coated_carbide',
+      comp_mode: 'wear',
+      center_cutting: true,
+      pocket: 2,
+      tool_number: 2,
+      length_offset_number: 2,
+      diameter_offset_number: 2,
+    },
+    {
+      assembly_id: 'drill_65',
+      name: 'Ø6.5mm Miranda M2 Plain HSS Twist Drill (118°)',
+      category: 'drill_bit',
+      diameter_mm: 6.5,
+      flutes: 2,
+      flute_length_mm: 35,
+      reach_mm: 42,
+      shank_diameter_mm: 6.5,
+      holder_diameter_mm: 36,
+      angle_deg: 118,
+      depth_ref: 'full_dia',
+      tool_material: 'hss',
+      pocket: 3,
+      tool_number: 3,
+      length_offset_number: 3,
+      diameter_offset_number: 3,
+    },
+    {
+      assembly_id: 'slot_8',
+      name: 'Ø8mm 3F Coated Carbide End Mill (FL23)',
+      category: 'end_mill',
+      diameter_mm: 8,
+      flutes: 3,
+      flute_length_mm: 23,
+      reach_mm: 26,
+      shank_diameter_mm: 8,
+      holder_diameter_mm: 36,
+      tool_material: 'coated_carbide',
+      comp_mode: 'wear',
+      center_cutting: true,
+      pocket: 4,
+      tool_number: 4,
+      length_offset_number: 4,
+      diameter_offset_number: 4,
+    },
+    {
+      assembly_id: 'em_6',
+      name: 'Ø6mm 3F Coated Carbide End Mill (FL22)',
+      category: 'end_mill',
+      diameter_mm: 6,
+      flutes: 3,
+      flute_length_mm: 22,
+      reach_mm: 26,
+      shank_diameter_mm: 6,
+      holder_diameter_mm: 32,
+      tool_material: 'coated_carbide',
+      comp_mode: 'wear',
+      center_cutting: true,
+      pocket: 5,
+      tool_number: 5,
+      length_offset_number: 5,
+      diameter_offset_number: 5,
+    },
+    {
+      assembly_id: 'spot_10',
+      name: 'Ø10mm 120° Coated Carbide Spot Drill',
+      category: 'spot_drill',
+      diameter_mm: 10,
+      flutes: 2,
+      flute_length_mm: 18,
+      reach_mm: 30,
+      shank_diameter_mm: 10,
+      holder_diameter_mm: 36,
+      angle_deg: 120,
+      tool_material: 'coated_carbide',
+      pocket: 6,
+      tool_number: 6,
+      length_offset_number: 6,
+      diameter_offset_number: 6,
+    },
+    {
+      assembly_id: 'csk_10',
+      name: 'Ø10mm 90° Coated Carbide Chamfer Mill',
+      category: 'chamfer_mill',
+      diameter_mm: 10,
+      flutes: 4,
+      flute_length_mm: 10,
+      reach_mm: 32,
+      shank_diameter_mm: 10,
+      holder_diameter_mm: 36,
+      angle_deg: 90,
+      tip_rad_mm: 0,
+      tool_material: 'coated_carbide',
+      pocket: 7,
+      tool_number: 7,
+      length_offset_number: 7,
+      diameter_offset_number: 7,
+    },
+    {
+      assembly_id: 'drill_90',
+      name: 'Ø9.0mm Miranda M2 Plain HSS Twist Drill (118°)',
+      category: 'drill_bit',
+      diameter_mm: 9.0,
+      flutes: 2,
+      flute_length_mm: 35,
+      reach_mm: 45,
+      shank_diameter_mm: 9.0,
+      holder_diameter_mm: 36,
+      angle_deg: 118,
+      depth_ref: 'full_dia',
+      tool_material: 'hss',
+      pocket: 8,
+      tool_number: 8,
+      length_offset_number: 8,
+      diameter_offset_number: 8,
+    },
+    {
+      assembly_id: 'rough_12_long',
+      name: 'Ø12mm 4F Long-Reach Coated Carbide End Mill (Reach 65)',
+      category: 'end_mill',
+      diameter_mm: 12,
+      flutes: 4,
+      flute_length_mm: 44,
+      reach_mm: 65,
+      neck_diameter_mm: 11.4,
+      neck_length_mm: 65,
+      shank_diameter_mm: 12,
+      holder_diameter_mm: 40,
+      tool_material: 'coated_carbide',
+      comp_mode: 'wear',
+      center_cutting: true,
+      pocket: 9,
+      tool_number: 9,
+      length_offset_number: 9,
+      diameter_offset_number: 9,
+    },
+    {
+      assembly_id: 'drill_80',
+      name: 'Ø8.0mm Miranda M2 Plain HSS Twist Drill (118°)',
+      category: 'drill_bit',
+      diameter_mm: 8.0,
+      flutes: 2,
+      flute_length_mm: 40,
+      reach_mm: 45,
+      shank_diameter_mm: 8.0,
+      holder_diameter_mm: 36,
+      angle_deg: 118,
+      depth_ref: 'full_dia',
+      tool_material: 'hss',
+      pocket: 10,
+      tool_number: 10,
+      length_offset_number: 10,
+      diameter_offset_number: 10,
+    },
+    {
+      assembly_id: 'finish_6_long',
+      name: 'Ø6mm 4F Long-Flute Coated Carbide End Mill (FL44)',
+      category: 'end_mill',
+      diameter_mm: 6,
+      flutes: 4,
+      flute_length_mm: 44,
+      reach_mm: 44,
+      shank_diameter_mm: 6,
+      holder_diameter_mm: 32,
+      tool_material: 'coated_carbide',
+      comp_mode: 'wear',
+      center_cutting: true,
+      pocket: 11,
+      tool_number: 11,
+      length_offset_number: 11,
+      diameter_offset_number: 11,
+    },
+  ].map((t, i) => sanitizeMillTool(t, i + 1));
+
+  return {
+    id: 'crib_shop_m80_mill_3axis',
+    name: 'Internal Shop — M80 VMC (MOCHA Crib)',
+    flavor: 'mill_3axis',
+    machineId: 'mitsubishi_m80',
+    builtinStarter: true,
+    applyOffsetsToCompile: true,
+    tools: shopTools,
+    updatedAt: now,
+  };
+}
+
+/**
  * Create curated metric starter toolkits aligned with ClearNC's built-in machine profiles.
  */
 export function createDefaultToolCribs(now = Date.now()) {
@@ -675,6 +942,7 @@ export function createDefaultToolCribs(now = Date.now()) {
       tools: mill3Tools,
       updatedAt: now,
     },
+    createInternalShopM80MillCrib(now),
     {
       id: 'crib_starter_lathe',
       name: 'Metric CNC Lathe Starter Turret',
