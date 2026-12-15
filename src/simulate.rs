@@ -4272,8 +4272,7 @@ fn simulate_mill_setup(
         initial_jaw_had_front = init_audit.had_front_contact;
         initial_jaw_had_rear = init_audit.had_rear_contact;
     }
-    let (planned_eng_by_line, planned_eng_by_step_op) =
-        build_planned_engagement_maps(prog, exp_setup);
+    let planned_eng_maps = build_planned_engagement_maps(prog, exp_setup);
     let mut z_level_cut_counts: HashMap<(usize, usize, i32), usize> = HashMap::new();
     let mut last_step: Option<(usize, String, usize)> = None;
     let mut reported_clamping_path_broken = false;
@@ -5865,12 +5864,12 @@ fn simulate_mill_setup(
                     let prior_cuts_at_z = *cut_cnt;
                     *cut_cnt += 1;
 
-                    let planned_opt = planned_eng_by_line
-                        .get(&(mv.step_index, mv.source_line))
-                        .or_else(|| {
-                            planned_eng_by_step_op.get(&(mv.step_index, mv.op_kind.clone()))
-                        })
-                        .copied();
+                    let planned_opt = planned_eng_maps.lookup(
+                        mv.step_index,
+                        mv.source_line,
+                        cur_tool.as_deref().or(mv.tool_name.as_deref()),
+                        &mv.op_kind,
+                    );
 
                     if let Some(planned) = planned_opt {
                         let actual_ap = move_peak_ap.max(move_carve_stats.max_ap_mm);
@@ -5892,7 +5891,15 @@ fn simulate_mill_setup(
                             && actual_area > 1.6 * planned_area;
 
                         if area_spike && !mv_already_done {
-                            let warn_key = (mv.step_index, mv.source_line, "CNC-SIM05".to_string());
+                            let warn_key = (
+                                mv.step_index,
+                                mv.source_line,
+                                format!(
+                                    "CNC-SIM05:{}:{}",
+                                    cur_tool.as_deref().unwrap_or(""),
+                                    mv.op_kind
+                                ),
+                            );
                             if seen_warnings.insert(warn_key) {
                                 let ratio = actual_area / planned_area;
                                 sim_warnings.push(SimCollision {
@@ -10037,15 +10044,62 @@ fn extract_stock_holder_stages(
     stages
 }
 
+struct PlannedEngagementMaps {
+    by_line_tool_op: HashMap<(usize, usize, String, String), PlannedEngagement>,
+    by_line_tool: HashMap<(usize, usize, String), PlannedEngagement>,
+    by_step_tool_op: HashMap<(usize, String, String), PlannedEngagement>,
+    by_line: HashMap<(usize, usize), PlannedEngagement>,
+    by_step_op: HashMap<(usize, String), PlannedEngagement>,
+}
+
+impl PlannedEngagementMaps {
+    fn lookup(
+        &self,
+        step_index: usize,
+        source_line: usize,
+        tool_name: Option<&str>,
+        op_kind: &str,
+    ) -> Option<PlannedEngagement> {
+        if let Some(tool) = tool_name.filter(|t| !t.is_empty()) {
+            if let Some(&e) = self.by_line_tool_op.get(&(
+                step_index,
+                source_line,
+                tool.to_string(),
+                op_kind.to_string(),
+            )) {
+                return Some(e);
+            }
+            if let Some(&e) = self
+                .by_line_tool
+                .get(&(step_index, source_line, tool.to_string()))
+            {
+                return Some(e);
+            }
+            if let Some(&e) = self
+                .by_step_tool_op
+                .get(&(step_index, tool.to_string(), op_kind.to_string()))
+            {
+                return Some(e);
+            }
+        }
+        self.by_line
+            .get(&(step_index, source_line))
+            .or_else(|| self.by_step_op.get(&(step_index, op_kind.to_string())))
+            .copied()
+    }
+}
+
 fn build_planned_engagement_maps(
     prog: &ExpandedProgram,
     exp_setup: &ExpandedSetup,
-) -> (
-    HashMap<(usize, usize), PlannedEngagement>,
-    HashMap<(usize, String), PlannedEngagement>,
-) {
-    let mut by_line: HashMap<(usize, usize), PlannedEngagement> = HashMap::new();
-    let mut by_step_op: HashMap<(usize, String), PlannedEngagement> = HashMap::new();
+) -> PlannedEngagementMaps {
+    let mut maps = PlannedEngagementMaps {
+        by_line_tool_op: HashMap::new(),
+        by_line_tool: HashMap::new(),
+        by_step_tool_op: HashMap::new(),
+        by_line: HashMap::new(),
+        by_step_op: HashMap::new(),
+    };
 
     for st in &exp_setup.steps {
         for op in &st.ops {
@@ -10062,11 +10116,8 @@ fn build_planned_engagement_maps(
             ) {
                 continue;
             }
-            let tool_fields = op
-                .fields
-                .get("tool")
-                .and_then(EvalVal::as_str)
-                .and_then(|n| prog.tools.get(n));
+            let tool_name = op.fields.get("tool").and_then(EvalVal::as_str);
+            let tool_fields = tool_name.and_then(|n| prog.tools.get(n));
             let tdia = tool_fields
                 .and_then(|tf| q_val(tf.get("dia"), &[Dimension::Length, Dimension::Diameter]))
                 .unwrap_or(10.0)
@@ -10131,12 +10182,22 @@ fn build_planned_engagement_maps(
                 ap_mm: ap_mm.max(0.15),
                 allows_opening_slot,
             };
-            by_line.insert((st.index, op.span.line), eng);
-            by_step_op.entry((st.index, op.kind.clone())).or_insert(eng);
+            if let Some(tn) = tool_name.filter(|t| !t.is_empty()) {
+                maps.by_line_tool_op
+                    .insert((st.index, op.span.line, tn.to_string(), op.kind.clone()), eng);
+                maps.by_line_tool
+                    .entry((st.index, op.span.line, tn.to_string()))
+                    .or_insert(eng);
+                maps.by_step_tool_op
+                    .entry((st.index, tn.to_string(), op.kind.clone()))
+                    .or_insert(eng);
+            }
+            maps.by_line.entry((st.index, op.span.line)).or_insert(eng);
+            maps.by_step_op.entry((st.index, op.kind.clone())).or_insert(eng);
         }
     }
 
-    (by_line, by_step_op)
+    maps
 }
 
 #[allow(clippy::too_many_arguments)]

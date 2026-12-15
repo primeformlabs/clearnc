@@ -2989,9 +2989,12 @@ fn compile_open_pocket_levels(
     let y_open_lo = stock.y_min - open_ext;
     let y_open_hi = stock.y_max + open_ext;
 
-    // Build candidate entry-face configurations (prefer ±X over ±Y so vise jaws on ±Y stay clear)
-    // and select the first face with a strictly valid, clamp-free outside-stock open-air entry point.
-    let mut candidates: Vec<((f64, f64), (f64, f64), f64, f64, f64, f64, (f64, f64))> = Vec::new();
+    // Build candidate entry-face configurations:
+    // Strongly prefer faces whose pass-start edge (`t_min`) is ALSO an open edge (`start_open == true`),
+    // so every peel step-over happens in 100% open air outside the stock instead of plunging nose-first
+    // into solid stock at a closed side wall (which would produce ~99% diameter engagement on large face mills!).
+    // Within each tier, preserve ±X over ±Y preference so vise jaws on ±Y stay clear.
+    let mut candidates: Vec<(bool, (f64, f64), (f64, f64), f64, f64, f64, f64, (f64, f64))> = Vec::new();
     if eff_open.pos_x {
         let x_wall_min = if eff_open.neg_x {
             x_open_lo
@@ -3010,7 +3013,9 @@ fn compile_open_pocket_levels(
             by1 - eff_region.keep
         };
         let (t0, t1) = if climb { (-y_hi, -y_lo) } else { (y_lo, y_hi) };
+        let start_open = if climb { eff_open.pos_y } else { eff_open.neg_y };
         candidates.push((
+            start_open,
             (-1.0, 0.0),
             (stock.x_max + tr, 0.0),
             0.0,
@@ -3038,7 +3043,9 @@ fn compile_open_pocket_levels(
             by1 - eff_region.keep
         };
         let (t0, t1) = if climb { (y_lo, y_hi) } else { (-y_hi, -y_lo) };
+        let start_open = if climb { eff_open.neg_y } else { eff_open.pos_y };
         candidates.push((
+            start_open,
             (1.0, 0.0),
             (stock.x_min - tr, 0.0),
             0.0,
@@ -3066,7 +3073,9 @@ fn compile_open_pocket_levels(
             bx1 - eff_region.keep
         };
         let (t0, t1) = if climb { (x_lo, x_hi) } else { (-x_hi, -x_lo) };
+        let start_open = if climb { eff_open.neg_x } else { eff_open.pos_x };
         candidates.push((
+            start_open,
             (0.0, -1.0),
             (0.0, stock.y_max + tr),
             0.0,
@@ -3094,7 +3103,9 @@ fn compile_open_pocket_levels(
             bx1 - eff_region.keep
         };
         let (t0, t1) = if climb { (-x_hi, -x_lo) } else { (x_lo, x_hi) };
+        let start_open = if climb { eff_open.pos_x } else { eff_open.neg_x };
         candidates.push((
+            start_open,
             (0.0, 1.0),
             (0.0, stock.y_min - tr),
             0.0,
@@ -3104,9 +3115,10 @@ fn compile_open_pocket_levels(
             (0.0, y_open_lo),
         ));
     }
+    candidates.sort_by_key(|c| !c.0);
 
     let mut chosen = None;
-    for (n_dir, origin_ref, s_start, s_end, t_min, t_max, entry_origin) in candidates {
+    for (_start_open, n_dir, origin_ref, s_start, s_end, t_min, t_max, entry_origin) in candidates {
         let t_dir = if climb {
             (-n_dir.1, n_dir.0)
         } else {

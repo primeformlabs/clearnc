@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Comprehensive UI & contract regression tests for ClearNC v0.26.1 Studio Header Declutter,
+ * Comprehensive UI & contract regression tests for ClearNC v0.27.0 Studio Header Declutter,
  * Compact Top-Right Account/Company Dropdown, Machine Picker Checkmark, Sidebar Cleanup,
  * Single Live Sync Dot, Quiet Editor Save Pill, Inline Tab Lock, Plain-English Auto-Pause,
  * Tool Crib touch_probe specs, Setup datumPickupFallback, and Autocomplete/Hover docs.
@@ -127,7 +127,7 @@ function makeFakeElement(tag = 'div') {
   };
 }
 
-console.log('Running ClearNC v0.26.1 Studio Header Declutter & Probe Integration tests...');
+console.log('Running ClearNC v0.27.0 Studio Header Declutter & Probe Integration tests...');
 
 /* =========================================================================
  * 1. TOP HEADER: MACHINE PICKER BESIDE MACHINE TYPE + COMPACT CHECKMARK

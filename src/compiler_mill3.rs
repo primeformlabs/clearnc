@@ -5597,7 +5597,7 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                             MillCompMode::Cam
                         };
                         let crc_code = if cut_dir == "conventional" { "G42" } else { "G41" };
-                        let (z_top, z_bot, step_down, inside, offset, leave_w) = if op.kind == "edge_break" {
+                        let (z_top, z_bot, step_down, inside, offset, leave_w, leave_f) = if op.kind == "edge_break" {
                             let zf = q_or(op.fields.get("z_face"), 0.0);
                             let sz = q_or(op.fields.get("size"), 0.5);
                             // Same cone model the validator checks the tip against: the tip runs
@@ -5612,12 +5612,22 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                             let half_tan = (q_or(tool.get("angle"), 90.0).clamp(10.0, 170.0) * 0.5).to_radians().tan();
                             let center_off = tip_r + tip_off * half_tan;
                             let ins = op.fields.get("side").and_then(EvalVal::as_str) == Some("inside");
-                            (zf, zf - (sz + tip_off), (sz + tip_off).max(0.1), ins, if ins { -center_off } else { center_off }, 0.0)
+                            (zf, zf - (sz + tip_off), (sz + tip_off).max(0.1), ins, if ins { -center_off } else { center_off }, 0.0, 0.0)
                         } else {
                             let mut zt = q_or(op.fields.get("z_top"), 0.0);
-                            let zb = q_opt(op.fields.get("z_bottom"))
+                            let lf = if matches!(op.kind.as_str(), "profile_inside" | "profile_outside") {
+                                q_or(op.fields.get("leave_floor"), 0.0).max(0.0)
+                            } else {
+                                0.0
+                            };
+                            let raw_zb = q_opt(op.fields.get("z_bottom"))
                                 .or_else(|| q_opt(op.fields.get("depth")).map(|d| zt - d.abs()))
                                 .unwrap_or(-10.0);
+                            let zb = if lf > 0.0 && raw_zb < zt {
+                                (raw_zb + lf).min(zt)
+                            } else {
+                                raw_zb
+                            };
                             // Issue #41: When profile-aware face_mill left an uncut outer scrap rim at
                             // `rim_z_top`, raise `profile_outside` roughing `z_top` to `rim_z_top` so the
                             // endmill never rapids or plunges into the unfaced outer rim. Once outer roughing
@@ -5662,7 +5672,7 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                             } else {
                                 tr + lw
                             };
-                            (zt, zb, sd, ins, eff_off, lw)
+                            (zt, zb, sd, ins, eff_off, lw, lf)
                         };
 
                         let is_cyl_stock = prog
@@ -5866,7 +5876,7 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                         base_move: base.clone(),
                                         cad_event_template: cad_boundary,
                                         cad_islands,
-                                        leave_floor: 0.0,
+                                        leave_floor: leave_f,
                                         synthetic_prev: Some(synthetic_prev),
                                         prefer_synthetic_prev: !matching_prior,
                                     };

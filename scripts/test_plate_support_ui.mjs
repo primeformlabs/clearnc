@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Unit & Integration tests for ClearNC v0.26.1:
+ * Unit & Integration tests for ClearNC v0.27.0:
  * Live 3D Under-Support Riser/Parallel Visualization, Measure Tool Integration,
  * and Editor Autocomplete / Schema / Hover Docs.
  */
@@ -111,7 +111,7 @@ function meshBoundsFromTriData(triData, triCount) {
   return { minX, maxX, minY, maxY, minZ, maxZ };
 }
 
-console.log('Running ClearNC v0.26.1 Plate Under-Support UI & Autocomplete tests...');
+console.log('Running ClearNC v0.27.0 Plate Under-Support UI & Autocomplete tests...');
 
 /* =========================================================================
  * 1. SCHEMA & NORMALIZATION
@@ -133,7 +133,7 @@ test('FALLBACK_SCHEMA exposes workholding.risers, workholding.parallels, and wor
 test('normalizeSchema merges workholding.risers and workholding.parallels when remote schema omits them', () => {
   const olderRemote = {
     version: 'v1',
-    engine_version: '0.26.1',
+    engine_version: '0.27.0',
     blocks: [
       {
         name: 'workholding',

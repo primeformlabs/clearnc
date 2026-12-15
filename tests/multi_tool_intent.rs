@@ -756,3 +756,112 @@ setup "Op 1" (axis: +Z) {
         "Single-tool program must omit empty multi_tool_plans from JSON"
     );
 }
+
+#[test]
+fn test6_three_tool_open_step_with_finish_true_zero_sim05_and_safety_certified() {
+    // Live browser preview regression: 3-tool open step in 4140 steel with `finish: true`
+    // expands 4 sub-ops (face_63 pocket, rough_12 rest_pocket, finish_6 rest_pocket, finish_6 profile_inside)
+    // all sharing the same source_line.
+    // Must produce:
+    //  - 0 CNC-SIM05 unplanned engagement spike warnings (no cross-tool planned-engagement collision AND
+    //    face_63 enters from open air along the open pass-start edge instead of plunging nose-first 99% D)
+    //  - 0 High-Risk diagnostics
+    //  - 0 collisions, 0 part gouges (even when `leave_floor: 0.15mm` is paired with `finish: true`)
+    //  - Clean Safety Certified status!
+    let make_src = |leave_floor_line: &str| {
+        format!(
+            r#"clearnc v1
+program "MultiTool_OpenStep_Finish" {{
+  flavor:   mill_3axis
+  units:    metric
+  material: "4140" (220 HB)
+}}
+stock {{ form: block, size: (160mm, 100mm, 30mm) }}
+tools {{
+  tool face_63  {{ pocket: 1, type: face_mill,     dia: 63mm, flutes: 5, flute_len: 6mm,  reach: 45mm, holder_dia: 50mm, center_cutting: false, material: coated_carbide }}
+  tool rough_12 {{ pocket: 2, type: flat_end_mill, dia: 12mm, flutes: 4, flute_len: 28mm, reach: 36mm, shank_dia: 12mm, holder_dia: 40mm, center_cutting: true, material: coated_carbide }}
+  tool finish_6 {{ pocket: 3, type: flat_end_mill, dia: 6mm,  flutes: 4, flute_len: 24mm, reach: 30mm, shank_dia: 6mm,  holder_dia: 32mm, center_cutting: true, material: coated_carbide }}
+}}
+contour main_cavity {{
+  rect center: (10mm, -10mm), size: (140mm, 80mm), corner_rad: 4mm
+}}
+setup "Op 1 - Wide Open Step" (axis: +Z) {{
+  workholding {{ type: vise, grip_z: 6mm, jaw_top_z: -24mm }}
+  datum {{ work_offset: "G54", x_zero: stock_center, y_zero: stock_center, z_zero: finished_top_face }}
+  safety {{ retract_z: 35mm, clearance_z: 2.0mm, cut_direction: climb }}
+  step "1.1 Multi-Tool Open Step" {{
+    pocket {{
+      tools: [face_63, rough_12, finish_6]
+      optimize: balanced
+      finish: true
+      boundary: main_cavity
+      z_top: 0mm
+      z_bottom: -20mm
+      leave_wall: 0.25mm
+      {leave_floor_line}
+    }}
+  }}
+}}
+"#
+        )
+    };
+
+    for leave_floor_line in ["leave_floor: 0.15mm", "leave_floor: 0mm"] {
+        let src = make_src(leave_floor_line);
+        let res = compile_and_verify_clean(&src, "mitsubishi_m80");
+        assert_eq!(res.multi_tool_plans.len(), 1);
+        let plan = &res.multi_tool_plans[0];
+        let roles: Vec<(&str, &str)> = plan
+            .dispatched
+            .iter()
+            .map(|d| (d.tool.as_str(), d.role.as_str()))
+            .collect();
+        assert_eq!(
+            roles,
+            vec![
+                ("face_63", "bulk_face"),
+                ("rough_12", "hem_rough"),
+                ("finish_6", "rest_rough"),
+                ("finish_6", "finish_wall"),
+            ],
+            "Expected all 4 roles dispatched for {leave_floor_line}, got {:?}",
+            plan.dispatched
+        );
+
+        let sim = res.simulation.as_ref().expect("simulation missing");
+        let sim05_warnings: Vec<_> = sim
+            .all_warnings()
+            .into_iter()
+            .filter(|w| w.code == "CNC-SIM05")
+            .collect();
+        assert!(
+            sim05_warnings.is_empty(),
+            "Expected 0 CNC-SIM05 warnings for {leave_floor_line}, got {:?}",
+            sim05_warnings
+        );
+
+        let diag_sim05: Vec<_> = res
+            .validation
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "CNC-SIM05")
+            .collect();
+        assert!(
+            diag_sim05.is_empty(),
+            "Expected 0 CNC-SIM05 validation diagnostics for {leave_floor_line}, got {:?}",
+            diag_sim05
+        );
+
+        let high_risk: Vec<_> = res
+            .validation
+            .diagnostics
+            .iter()
+            .filter(|d| d.risk_tier.as_deref() == Some("high"))
+            .collect();
+        assert!(
+            high_risk.is_empty(),
+            "Expected 0 High-Risk diagnostics (clean Safety Certified) for {leave_floor_line}, got {:?}",
+            high_risk
+        );
+    }
+}

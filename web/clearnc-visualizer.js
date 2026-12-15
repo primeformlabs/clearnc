@@ -22,7 +22,7 @@ import {
   buildUnderSupportsCacheKey,
   inferActiveStageName,
   underSupportStageMatches,
-} from './clearnc-cad.js?v=0.26.1';
+} from './clearnc-cad.js?v=0.27.0';
 
 export {
   buildFixtureSolidAndEdgeMesh,
@@ -38,7 +38,7 @@ import {
   extractStepTrianglesFloat32,
   parseExactStepDeviationSummary,
   computeStepDeviationAnalysis,
-} from './clearnc-step-preview.js?v=0.26.1';
+} from './clearnc-step-preview.js?v=0.27.0';
 import {
   drawMillingTool3D,
   drawLatheTool2D,
@@ -46,10 +46,10 @@ import {
   buildMillingToolWebGLMesh,
   buildLatheToolWebGLMesh,
   isCenterlineLatheTool,
-} from './clearnc-tools-viz.js?v=0.26.1';
-import { MeasureController } from './clearnc-measure.js?v=0.26.1';
+} from './clearnc-tools-viz.js?v=0.27.0';
+import { MeasureController } from './clearnc-measure.js?v=0.27.0';
 
-/* ===== FROZEN EXACT FRAME BINARY PROTOCOL (v0.26.1 — MAGIC "CNCE") ===== */
+/* ===== FROZEN EXACT FRAME BINARY PROTOCOL (v0.27.0 — MAGIC "CNCE") ===== */
 
 export const EXACT_FRAME_MAGIC = 0x434e4345; // "CNCE" little-endian u32
 export const EXACT_FRAME_VERSION = 1;
@@ -344,7 +344,7 @@ export function decodeHeightGrid(b64, scale, fallbackArr) {
   return null;
 }
 
-/* ===== OPERATION-SCOPED TOOLPATH FILTERING (v0.26.1 — OP | STEP | SETUP) ===== */
+/* ===== OPERATION-SCOPED TOOLPATH FILTERING (v0.27.0 — OP | STEP | SETUP) ===== */
 
 const _NON_CUTTING_SEG_KINDS = new Set(['pause', 'tailstock_engage', 'tailstock_retract']);
 const _NON_CUTTING_OP_KINDS = new Set([
@@ -3586,7 +3586,7 @@ export class ClearNCVisualizer {
     this.onDivergenceClick = options.onDivergenceClick || (() => {});
     this.onSimSourceChange = options.onSimSourceChange || (() => {});
 
-    // Unified Physically Exact WASM Session & Single-Flight Frame Streaming State (v0.26.1)
+    // Unified Physically Exact WASM Session & Single-Flight Frame Streaming State (v0.27.0)
     this._exactClient = null;
     this._exactSessionId = 0;
     this._exactSessionLoading = false;
@@ -6335,7 +6335,7 @@ export class ClearNCVisualizer {
     this._syncMobileEngineChip();
   }
 
-  /* ===== UNIFIED EXACT PHYSICAL WASM FRAME STREAMING (v0.26.1) ===== */
+  /* ===== UNIFIED EXACT PHYSICAL WASM FRAME STREAMING (v0.27.0) ===== */
 
   /**
    * Bind a stateful WASM exact geometry session for zero-copy 60fps binary frame streaming.
