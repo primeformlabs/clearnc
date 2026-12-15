@@ -2223,7 +2223,8 @@ fn evaluate_milling_op(
     };
 
     let is_solid_endmill_tool = tool.is_some_and(crate::adaptive_mill::tool_is_solid_endmill);
-    let stickout_ld = if (kind == "face_mill" && !is_solid_endmill_tool) || is_hole_op {
+    let is_indexable_fm_tool = tool.is_some_and(crate::adaptive_mill::tool_is_indexable_face_mill);
+    let stickout_ld = if (matches!(kind, "face_mill" | "pocket") && is_indexable_fm_tool) || is_hole_op {
         1.0
     } else {
         let reach_mm = tool
@@ -2300,7 +2301,12 @@ fn evaluate_milling_op(
                 }
                 (pmin, pmax)
             } else {
-                fam.mill_ap_window(kind, tdia)
+                let ap_kind = if kind == "pocket" && is_indexable_fm_tool {
+                    "face_mill"
+                } else {
+                    kind
+                };
+                fam.mill_ap_window(ap_kind, tdia)
             };
             is_solid_endmill_facing = dk == "step_down"
                 && kind == "face_mill"

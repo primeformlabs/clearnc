@@ -569,10 +569,13 @@ pub fn apply_milling_auto_params(
                 };
 
                 let is_solid_em = crate::adaptive_mill::tool_is_solid_endmill(tool_map);
-                let stickout_ld =
-                    if (kind == "face_mill" && !is_solid_em) || is_hole_op || is_pitch_locked {
-                        1.0
-                    } else {
+                let is_indexable_fm = crate::adaptive_mill::tool_is_indexable_face_mill(tool_map);
+                let stickout_ld = if ((kind == "face_mill" || kind == "pocket") && !is_solid_em)
+                    || is_hole_op
+                    || is_pitch_locked
+                {
+                    1.0
+                } else {
                         let reach_mm = q_val(tool_map.get("reach"), &[Dimension::Length])
                             .or_else(|| {
                                 q_val(tool_map.get("flute_len"), &[Dimension::Length])
@@ -601,6 +604,7 @@ pub fn apply_milling_auto_params(
                     && env.work_hardening
                     && is_narrow_trochoidal_slot_eligible(op, &contours, tdia);
                 let is_wh_hem_pocket = kind == "pocket"
+                    && is_solid_em
                     && env.work_hardening
                     && pocket_strategy == crate::adaptive_mill::PocketStrategy::Auto
                     && (is_open_pocket
@@ -678,6 +682,7 @@ pub fn apply_milling_auto_params(
                                 15.0
                             }
                         }
+                        "pocket" if is_indexable_fm => 65.0,
                         "pocket" => {
                             if env.work_hardening
                                 || mech.name.contains("Steel")
@@ -771,7 +776,12 @@ pub fn apply_milling_auto_params(
                     {
                         process_health::udrill_vc_window_for(&material, udrill_ld)
                     } else {
-                        process_health::mill_vc_window_for(&material, &kind, Some(tool_map), is_tsc)
+                        let vc_kind = if kind == "pocket" && is_indexable_fm {
+                            "face_mill"
+                        } else {
+                            kind.as_str()
+                        };
+                        process_health::mill_vc_window_for(&material, vc_kind, Some(tool_map), is_tsc)
                     };
                     if let Some(vc_cap) =
                         q_val(tool_map.get("vc_max"), &[Dimension::SurfaceSpeed])
@@ -1019,8 +1029,13 @@ pub fn apply_milling_auto_params(
                         }
                     }
                 } else if uses_step_down && !op.fields.contains_key("step_down") {
+                    let ap_kind = if kind == "pocket" && is_indexable_fm {
+                        "face_mill"
+                    } else {
+                        kind.as_str()
+                    };
                     let (mut ap_min, mut ap_max) =
-                        process_health::mill_ap_window_for(&material, &kind, tdia);
+                        process_health::mill_ap_window_for(&material, ap_kind, tdia);
 
                     let flute_len = q_val(tool_map.get("flute_len"), &[Dimension::Length])
                         .unwrap_or(tdia * 2.0);
@@ -1109,7 +1124,7 @@ pub fn apply_milling_auto_params(
                         } else {
                             ap_max.min(tdia * 1.5)
                         }
-                    } else if kind == "face_mill" {
+                    } else if kind == "face_mill" || (kind == "pocket" && is_indexable_fm) {
                         if let Some(span) = cut_span_z {
                             if span <= ap_max {
                                 span

@@ -1,0 +1,2250 @@
+//! Multi-Tool Intent Material Removal Planner (`tools: [...]` & `tools: auto`).
+//!
+//! Allows a machinist to specify **WHAT** material should be removed (a `pocket` or
+//! `level_rough` boundary + depth + `leave_wall`/`leave_floor`) and hand ClearNC a pool
+//! of candidate milling tools (`tools: [face_63, rough_12, finish_6]` or `tools: auto`).
+//!
+//! Using integer-exact 2D morphological opening (`i_overlay` via `exact_geom2d`) and
+//! ClearNC's real material/cutting physics (`turning_geom` + `process_health` +
+//! `adaptive_mill`), this module:
+//! 1. Validates multi-tool syntax, tool existence, cutter compatibility, `optimize` policy,
+//!    and `finish` flag.
+//! 2. Checks geometric reachability, Z-reach, center-cutting/open-air entry, vise/clamp
+//!    clearance, and exact incremental area `ΔA_i = Area(Reachable(P, R_i) \ ClearedSoFar)`
+//!    for every candidate cutter — automatically skipping redundant or ineligible tools with
+//!    crisp machinist-readable reasons.
+//! 3. Compares **Plan A (Indexable Face Mill on open plateau + HEM Endmill(s) on remainder)**
+//!    vs **Plan B (Solid Endmill(s) only)** under the selected policy (`balanced` default |
+//!    `fastest` | `tool_life`) including a 15-second tool-change penalty per additional tool.
+//! 4. Expands each multi-tool intent op into first-class ClearNC sub-ops (`pocket`,
+//!    `rest_pocket`, optional `profile_inside`) BEFORE `auto_params -> validator -> optimizer
+//!    -> compile_mill3 -> simulate -> process_health -> post -> gcode_verify`.
+
+use std::collections::{HashMap, HashSet};
+use std::f64::consts::PI;
+
+use serde::{Deserialize, Serialize};
+
+use crate::adaptive_mill::{
+    compute_rct_factor, parse_open_sides, resolve_open_pocket_edges, resolve_setup_stock_box_2d,
+    tool_is_indexable_face_mill, OpenEdges, OpenSidesSpec, StockBox2D, OPEN_FACE_TOL_MM,
+};
+use crate::diagnostics::{SourceSpan, ValidationReport};
+use crate::exact_geom2d::{
+    contour_from_mm, diff_shapes, intersect_shapes, pt_to_mm, rect_region, region_area_mm2,
+    region_bbox, region_from_contour, simplify_region, swept_capsule_tol, union_contours,
+    union_many_shapes, union_shapes, IntPath, IntRegion,
+};
+use crate::expander::{
+    EvalVal, EvaluatedContour, EvaluatedContourItem, ExpandedOp, ExpandedProgram, ExpandedSetup,
+    Transform2D,
+};
+use crate::geom2d::{contour_to_polygon, dedup_ring, parse_eval_vertices, polygon_bounds, tessellate_loop};
+use crate::machines::MachineProfile;
+use crate::process_health;
+use crate::turning_geom;
+use crate::units::{Dimension, Quantity};
+
+/// Tool-change time penalty (seconds) applied per extra tool beyond the first tool.
+pub const TOOL_CHANGE_PENALTY_S: f64 = 15.0;
+/// Minimum wall clearance (mm) maintained by an indexable face mill from closed vertical walls/islands.
+const FACE_MILL_WALL_CLEARANCE_MM: f64 = 1.5;
+/// Chordal tolerance (mm) for exact morphological erosion/dilation capsules.
+const MORPH_CHORD_TOL_MM: f64 = 0.015;
+/// Minimum radial cusp thickness (mm) below which geometric remainder is chordal noise, not real stock.
+const MIN_REAL_CUSP_MM: f64 = 0.15;
+
+// ============================================================================
+// Public JSON Contract Types (Synced 1:1 with Studio UI `multi_tool_plans`)
+// ============================================================================
+
+/// Multi-tool optimization policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MultiToolPolicy {
+    Balanced,
+    Fastest,
+    ToolLife,
+}
+
+impl MultiToolPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Balanced => "balanced",
+            Self::Fastest => "fastest",
+            Self::ToolLife => "tool_life",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "balanced" => Some(Self::Balanced),
+            "fastest" => Some(Self::Fastest),
+            "tool_life" | "tool-life" => Some(Self::ToolLife),
+            _ => None,
+        }
+    }
+}
+
+/// One tool dispatched by the multi-tool planner for a target feature.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MultiToolDispatchEntry {
+    pub tool: String,
+    pub tool_type: String,
+    pub dia_mm: f64,
+    /// `"bulk_face"` | `"hem_rough"` | `"rest_rough"` | `"finish_wall"`
+    pub role: String,
+    pub volume_pct: f64,
+    pub est_time_s: f64,
+    pub reason: String,
+}
+
+/// One candidate tool considered by the multi-tool planner and intentionally skipped.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MultiToolSkipEntry {
+    pub tool: String,
+    pub tool_type: String,
+    pub dia_mm: f64,
+    pub reason: String,
+}
+
+/// Structured decision report for one expanded multi-tool `pocket` / `level_rough` op.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MultiToolPlanSummary {
+    pub source_line: usize,
+    pub setup_name: String,
+    pub step_title: String,
+    pub boundary: String,
+    pub policy: String,
+    pub depth_mm: f64,
+    pub total_volume_cm3: f64,
+    pub dispatched: Vec<MultiToolDispatchEntry>,
+    pub skipped: Vec<MultiToolSkipEntry>,
+    pub est_total_time_s: f64,
+    pub est_single_tool_time_s: f64,
+    pub time_saved_s: f64,
+}
+
+// ============================================================================
+// Cutter Compatibility Helpers
+// ============================================================================
+
+/// Returns `true` when `ttype` is an indexable face/shell/fly cutter supported by multi-tool ops.
+pub fn is_compatible_face_cutter_type(ttype: &str) -> bool {
+    matches!(
+        ttype.trim().to_ascii_lowercase().as_str(),
+        "face_mill" | "shell_mill" | "fly_cutter"
+    )
+}
+
+/// Returns `true` when `ttype` is a solid endmill supported by multi-tool ops.
+pub fn is_compatible_endmill_type(ttype: &str) -> bool {
+    matches!(
+        ttype.trim().to_ascii_lowercase().as_str(),
+        "flat_end_mill"
+            | "roughing_end_mill"
+            | "bull_nose_end_mill"
+            | "bullnose_end_mill"
+    )
+}
+
+/// Returns `true` when `ttype` is any milling cutter compatible with `tools: [...]` / `tools: auto`.
+pub fn is_compatible_multi_tool_type(ttype: &str) -> bool {
+    is_compatible_face_cutter_type(ttype) || is_compatible_endmill_type(ttype)
+}
+
+/// Returns `true` when `op` is a `pocket` or `level_rough` carrying a multi-tool `tools` field.
+pub fn is_multi_tool_op(op: &ExpandedOp) -> bool {
+    matches!(op.kind.as_str(), "pocket" | "level_rough") && op.fields.contains_key("tools")
+}
+
+// ============================================================================
+// Main Planner Entry Point
+// ============================================================================
+
+/// Validate and expand all multi-tool `pocket` / `level_rough` ops in `prog` into concrete
+/// single-tool ClearNC operations, returning structured decision summaries for Studio/API output.
+pub fn plan_multi_tool_ops(
+    prog: &mut ExpandedProgram,
+    machine: Option<&MachineProfile>,
+    report: &mut ValidationReport,
+) -> Vec<MultiToolPlanSummary> {
+    let has_any = prog.setups.iter().any(|su| {
+        su.steps
+            .iter()
+            .any(|st| st.ops.iter().any(is_multi_tool_op))
+    });
+    if !has_any {
+        return Vec::new();
+    }
+
+    let mut summaries: Vec<MultiToolPlanSummary> = Vec::new();
+    let mut synthetic_contours: Vec<(String, EvaluatedContour)> = Vec::new();
+    let mut seq_counter: usize = 0;
+
+    // Immutable snapshot for read-only stock/contour/setup queries while mutating ops.
+    let prog_snap = prog.clone();
+    let setup_count = prog.setups.len();
+
+    for setup_idx in 0..setup_count {
+        let setup_snap = &prog_snap.setups[setup_idx];
+        let step_count = prog.setups[setup_idx].steps.len();
+
+        for step_idx in 0..step_count {
+            let orig_ops = std::mem::take(&mut prog.setups[setup_idx].steps[step_idx].ops);
+            let mut new_ops: Vec<ExpandedOp> = Vec::with_capacity(orig_ops.len());
+
+            for op in orig_ops {
+                if !is_multi_tool_op(&op) {
+                    new_ops.push(op);
+                    continue;
+                }
+                seq_counter += 1;
+                match plan_single_multi_tool_op(
+                    &prog_snap,
+                    setup_snap,
+                    &op,
+                    machine,
+                    seq_counter,
+                    &mut synthetic_contours,
+                    report,
+                ) {
+                    Some((expanded_sub_ops, summary)) => {
+                        new_ops.extend(expanded_sub_ops);
+                        summaries.push(summary);
+                    }
+                    None => {
+                        // Validation or eligibility error was already emitted to `report`.
+                        // Keep the original op (tagged `_mt_invalid`) so validator skips spurious
+                        // cascading `unknown_tool ""` diagnostics.
+                        let mut failed_op = op;
+                        failed_op
+                            .fields
+                            .insert("_mt_invalid".into(), EvalVal::Bool(true));
+                        new_ops.push(failed_op);
+                    }
+                }
+            }
+
+            // Re-index op_index deterministically within the step.
+            for (idx, op) in new_ops.iter_mut().enumerate() {
+                op.op_index = idx;
+            }
+            prog.setups[setup_idx].steps[step_idx].ops = new_ops;
+        }
+    }
+
+    for (name, cont) in synthetic_contours {
+        prog.contours.insert(name, cont);
+    }
+
+    summaries
+}
+
+// ============================================================================
+// Single Multi-Tool Op Planning
+// ============================================================================
+
+#[derive(Debug, Clone)]
+struct CandidateTool {
+    name: String,
+    tool_type: String,
+    dia_mm: f64,
+    radius_mm: f64,
+    flutes: f64,
+    flute_len_mm: f64,
+    reach_mm: f64,
+    holder_dia_mm: f64,
+    center_cutting: bool,
+    is_face_mill: bool,
+    decl_order: usize,
+    raw: HashMap<String, EvalVal>,
+}
+
+#[derive(Debug, Clone)]
+struct EndmillChainStep {
+    tool_idx: usize,
+    role: &'static str,
+    delta_area_mm2: f64,
+    est_time_s: f64,
+    reason: String,
+}
+
+#[derive(Debug, Clone)]
+struct CandidatePlan {
+    face_step: Option<(usize, f64, f64, IntRegion)>, // (tool_idx, face_area_mm2, face_time_s, reachable)
+    endmill_steps: Vec<EndmillChainStep>,
+    skipped_endmills: Vec<(usize, String)>,
+    total_time_s: f64,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_single_multi_tool_op(
+    prog: &ExpandedProgram,
+    setup: &ExpandedSetup,
+    op: &ExpandedOp,
+    machine: Option<&MachineProfile>,
+    seq_id: usize,
+    synthetic_contours: &mut Vec<(String, EvaluatedContour)>,
+    report: &mut ValidationReport,
+) -> Option<(Vec<ExpandedOp>, MultiToolPlanSummary)> {
+    let s_title = setup.title.as_str();
+    let st_title = op.step_title.as_str();
+    let mut had_error = false;
+
+    // 1. Ambiguous `tool` + `tools` check
+    if op.fields.contains_key("tool") {
+        report.add_error(
+            "CNC-M15",
+            "multi_tool_ambiguous_tool_field",
+            format!(
+                "Operation '{}' specifies both 'tool' and 'tools' — use either a single 'tool' or a multi-tool 'tools' pool, not both.",
+                op.kind
+            ),
+            Some(op.span),
+            Some(s_title),
+            Some(st_title),
+            Some("Remove 'tool:' when using multi-tool 'tools: [...]' or 'tools: auto'."),
+        );
+        had_error = true;
+    }
+
+    // 2. Validate `optimize` enum
+    let policy = match op.fields.get("optimize") {
+        None => MultiToolPolicy::Balanced,
+        Some(v) => match v.as_str().and_then(MultiToolPolicy::parse) {
+            Some(p) => p,
+            None => {
+                report.add_error(
+                    "CNC-VAL",
+                    "invalid_multi_tool_optimize",
+                    format!(
+                        "Operation '{}' field 'optimize' must be one of: balanced, fastest, tool_life.",
+                        op.kind
+                    ),
+                    Some(op.span),
+                    Some(s_title),
+                    Some(st_title),
+                    Some("Use `optimize: balanced` (default), `optimize: fastest`, or `optimize: tool_life`."),
+                );
+                had_error = true;
+                MultiToolPolicy::Balanced
+            }
+        },
+    };
+
+    // 3. Validate `finish` bool
+    let want_finish = match op.fields.get("finish") {
+        None => false,
+        Some(EvalVal::Bool(b)) => *b,
+        Some(_) => {
+            report.add_error(
+                "CNC-VAL",
+                "invalid_multi_tool_finish",
+                format!("Operation '{}' field 'finish' must be a boolean (true or false).", op.kind),
+                Some(op.span),
+                Some(s_title),
+                Some(st_title),
+                Some("Use `finish: true` or `finish: false`."),
+            );
+            had_error = true;
+            false
+        }
+    };
+
+    // 4. Parse & validate `tools` pool (`auto` or `[t1, t2, ...]`)
+    let mut candidate_names: Vec<String> = Vec::new();
+    match op.fields.get("tools") {
+        Some(v) if v.as_str().is_some_and(|s| s.eq_ignore_ascii_case("auto")) => {
+            for tname in &prog.tools_declared {
+                if let Some(tmap) = prog.tools.get(tname) {
+                    let ttype = tmap.get("type").and_then(EvalVal::as_str).unwrap_or("");
+                    if is_compatible_multi_tool_type(ttype) {
+                        candidate_names.push(tname.clone());
+                    }
+                }
+            }
+            if candidate_names.is_empty() {
+                report.add_error(
+                    "CNC-M15",
+                    "multi_tool_no_compatible_tools",
+                    format!(
+                        "Operation '{}' uses 'tools: auto', but no compatible milling cutters (face_mill, shell_mill, fly_cutter, flat_end_mill, roughing_end_mill, bull_nose_end_mill) are declared in 'tools'.",
+                        op.kind
+                    ),
+                    Some(op.span),
+                    Some(s_title),
+                    Some(st_title),
+                    Some("Declare at least one compatible milling cutter in the `tools { ... }` block."),
+                );
+                had_error = true;
+            }
+        }
+        Some(EvalVal::List(items)) => {
+            if items.is_empty() {
+                report.add_error(
+                    "CNC-M15",
+                    "multi_tool_empty_pool",
+                    format!("Operation '{}' field 'tools' cannot be an empty list.", op.kind),
+                    Some(op.span),
+                    Some(s_title),
+                    Some(st_title),
+                    Some("Provide at least one milling tool name (e.g. `tools: [rough_12, finish_6]`) or `tools: auto`."),
+                );
+                had_error = true;
+            }
+            let mut seen: HashSet<String> = HashSet::new();
+            for item in items {
+                let Some(tname) = item.as_str() else {
+                    report.add_error(
+                        "CNC-M15",
+                        "multi_tool_invalid_entry",
+                        format!("Operation '{}' field 'tools' entries must be tool identifiers.", op.kind),
+                        Some(op.span),
+                        Some(s_title),
+                        Some(st_title),
+                        None,
+                    );
+                    had_error = true;
+                    continue;
+                };
+                if !seen.insert(tname.to_string()) {
+                    continue;
+                }
+                let Some(tmap) = prog.tools.get(tname) else {
+                    report.add_error(
+                        "CNC-U10",
+                        "unknown_tool",
+                        format!("Tool '{tname}' referenced in '{}' tools list is not declared in 'tools'.", op.kind),
+                        Some(op.span),
+                        Some(s_title),
+                        Some(st_title),
+                        None,
+                    );
+                    had_error = true;
+                    continue;
+                };
+                let ttype = tmap.get("type").and_then(EvalVal::as_str).unwrap_or("");
+                if !is_compatible_multi_tool_type(ttype) {
+                    report.add_error(
+                        "CNC-M15",
+                        "multi_tool_incompatible_cutter",
+                        format!(
+                            "Tool '{tname}' (type '{ttype}') is not a compatible milling cutter for multi-tool '{}' (allowed: face_mill, shell_mill, fly_cutter, flat_end_mill, roughing_end_mill, bull_nose_end_mill).",
+                            op.kind
+                        ),
+                        Some(op.span),
+                        Some(s_title),
+                        Some(st_title),
+                        Some("Remove drills, taps, probes, and turning inserts from `tools: [...]`."),
+                    );
+                    had_error = true;
+                    continue;
+                }
+                candidate_names.push(tname.to_string());
+            }
+        }
+        _ => {
+            report.add_error(
+                "CNC-M15",
+                "multi_tool_invalid_tools_field",
+                format!(
+                    "Operation '{}' field 'tools' must be a list of tool names (`[face_63, rough_12, finish_6]`) or `auto`.",
+                    op.kind
+                ),
+                Some(op.span),
+                Some(s_title),
+                Some(st_title),
+                None,
+            );
+            had_error = true;
+        }
+    }
+
+    if had_error {
+        return None;
+    }
+
+    // 5. Resolve boundary contour & stock box
+    let stock_box = resolve_setup_stock_box_2d(prog, setup, None);
+    let raw_boundary_name = op
+        .fields
+        .get("boundary")
+        .or_else(|| op.fields.get("contour"))
+        .and_then(EvalVal::as_str)
+        .map(str::to_string);
+
+    let (boundary_name, boundary_cont, boundary_is_synthetic_stock) = match raw_boundary_name {
+        Some(ref bname) => match prog.contours.get(bname) {
+            Some(c) => (bname.clone(), c.clone(), false),
+            None => {
+                report.add_error(
+                    "CNC-U11",
+                    "unknown_contour",
+                    format!("Contour '{bname}' referenced by '{}' is not declared.", op.kind),
+                    Some(op.span),
+                    Some(s_title),
+                    Some(st_title),
+                    None,
+                );
+                return None;
+            }
+        },
+        None if op.kind == "level_rough" => {
+            let Some(sb) = stock_box else {
+                report.add_error(
+                    "CNC-M15",
+                    "multi_tool_missing_boundary",
+                    "Multi-tool 'level_rough' requires a 'boundary' contour or rectangular stock.",
+                    Some(op.span),
+                    Some(s_title),
+                    Some(st_title),
+                    None,
+                );
+                return None;
+            };
+            let cname = format!("__mt_stock_L{}_{}", op.span.line, seq_id);
+            let cont = rect_evaluated_contour(&cname, sb.x_min, sb.y_min, sb.x_max, sb.y_max, op.span);
+            synthetic_contours.push((cname.clone(), cont.clone()));
+            (cname, cont, true)
+        }
+        None => {
+            report.add_error(
+                "CNC-M15",
+                "multi_tool_missing_boundary",
+                format!("Operation '{}' with 'tools' requires a 'boundary' contour.", op.kind),
+                Some(op.span),
+                Some(s_title),
+                Some(st_title),
+                None,
+            );
+            return None;
+        }
+    };
+
+    // 6. Resolve Z bounds and allowances
+    let z_top = q_mm(op.fields.get("z_top")).unwrap_or(0.0);
+    let z_bottom = q_mm(op.fields.get("z_bottom"))
+        .or_else(|| q_mm(op.fields.get("depth")).map(|d| z_top - d.abs()))
+        .unwrap_or(-10.0);
+    let user_leave_stock = q_mm(op.fields.get("leave_stock")).unwrap_or(0.0).max(0.0);
+    let user_leave_wall = q_mm(op.fields.get("leave_wall"))
+        .unwrap_or(user_leave_stock)
+        .max(0.0);
+    let user_leave_floor = q_mm(op.fields.get("leave_floor"))
+        .unwrap_or(user_leave_stock)
+        .max(0.0);
+
+    // When `finish: true`, ensure roughing leaves a safe 0.25mm radial wall allowance if user left 0mm.
+    let rough_leave_wall = if want_finish && user_leave_wall < 0.05 {
+        0.25
+    } else {
+        user_leave_wall
+    };
+    let finish_leave_floor = user_leave_floor;
+    let target_bot = z_bottom + user_leave_floor;
+    let cut_depth_mm = (z_top - target_bot).abs().max(0.1);
+    let full_depth_mm = (z_top - z_bottom).abs().max(cut_depth_mm);
+
+    // 7. Build CandidateTool metadata
+    let decl_order_map: HashMap<&str, usize> = prog
+        .tools_declared
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.as_str(), i))
+        .collect();
+
+    let mut candidates: Vec<CandidateTool> = Vec::with_capacity(candidate_names.len());
+    for name in &candidate_names {
+        let tmap = &prog.tools[name];
+        let tool_type = tmap
+            .get("type")
+            .and_then(EvalVal::as_str)
+            .unwrap_or("flat_end_mill")
+            .to_string();
+        let dia_mm = q_mm(tmap.get("dia")).unwrap_or(10.0).max(0.5);
+        let is_fm = is_compatible_face_cutter_type(&tool_type) || tool_is_indexable_face_mill(tmap);
+        let flutes = q_count(tmap.get("flutes"))
+            .unwrap_or_else(|| if is_fm { 5.0 } else { 4.0 })
+            .max(1.0);
+        let flute_len_mm = q_mm(tmap.get("flute_len"))
+            .unwrap_or_else(|| if is_fm { 6.0 } else { dia_mm * 2.5 });
+        let reach_mm = q_mm(tmap.get("reach"))
+            .or_else(|| q_mm(tmap.get("max_reach")))
+            .unwrap_or_else(|| if is_fm { 45.0 } else { flute_len_mm * 1.15 });
+        let holder_dia_mm = q_mm(tmap.get("holder_dia")).unwrap_or(dia_mm);
+        let center_cutting = tmap
+            .get("center_cutting")
+            .and_then(EvalVal::as_bool)
+            .unwrap_or(!is_fm);
+
+        candidates.push(CandidateTool {
+            name: name.clone(),
+            tool_type,
+            dia_mm,
+            radius_mm: dia_mm * 0.5,
+            flutes,
+            flute_len_mm,
+            reach_mm,
+            holder_dia_mm,
+            center_cutting,
+            is_face_mill: is_fm,
+            decl_order: *decl_order_map.get(name.as_str()).unwrap_or(&999),
+            raw: tmap.clone(),
+        });
+    }
+
+    // 8. Build exact 2D target polygon P = (boundary \ islands) ∩ stock_box
+    let island_contours: Vec<&EvaluatedContour> = match op.fields.get("islands") {
+        Some(EvalVal::List(list)) => list
+            .iter()
+            .filter_map(EvalVal::as_str)
+            .filter_map(|n| prog.contours.get(n))
+            .collect(),
+        _ => Vec::new(),
+    };
+    let boundary_world_pts = high_res_contour_world_pts(&boundary_cont, &op.transform)?;
+    let boundary_region = region_from_contour(contour_from_mm(&boundary_world_pts));
+    if boundary_region.is_empty() {
+        report.add_error(
+            "CNC-M15",
+            "multi_tool_empty_boundary",
+            format!("Boundary contour '{}' has zero area.", boundary_name),
+            Some(op.span),
+            Some(s_title),
+            Some(st_title),
+            None,
+        );
+        return None;
+    }
+
+    let mut islands_region: IntRegion = Vec::new();
+    for ic in &island_contours {
+        if let Some(ipts) = high_res_contour_world_pts(ic, &op.transform) {
+            let ireg = region_from_contour(contour_from_mm(&ipts));
+            if !ireg.is_empty() {
+                islands_region = union_shapes(&islands_region, &ireg);
+            }
+        }
+    }
+
+    let mut target_p = if islands_region.is_empty() {
+        boundary_region.clone()
+    } else {
+        diff_shapes(&boundary_region, &islands_region)
+    };
+    if let Some(sb) = stock_box {
+        let stock_reg = rect_region(sb.x_min, sb.y_min, sb.x_max, sb.y_max);
+        let clipped = intersect_shapes(&target_p, &stock_reg);
+        if region_area_mm2(&clipped) > 1.0 {
+            target_p = clipped;
+        }
+    }
+    let total_area_mm2 = region_area_mm2(&target_p);
+    if total_area_mm2 < 1.0 {
+        report.add_error(
+            "CNC-M15",
+            "multi_tool_empty_target",
+            format!("Target pocket '{}' has negligible uncut area ({total_area_mm2:.2} mm²).", boundary_name),
+            Some(op.span),
+            Some(s_title),
+            Some(st_title),
+            None,
+        );
+        return None;
+    }
+
+    let total_volume_cm3 = (total_area_mm2 * full_depth_mm) / 1000.0;
+
+    // Resolve vise jaw_top_z to filter out jaw-blocked open sides (exact match with adaptive_mill)
+    let jaw_top_z = q_mm(setup.workholding.get("jaw_top_z"));
+    let filter_open_for_jaw = |mut oe: OpenEdges| -> OpenEdges {
+        if let Some(jtz) = jaw_top_z {
+            if target_bot <= jtz + 0.5 {
+                oe.pos_y = false;
+                oe.neg_y = false;
+            }
+        }
+        oe
+    };
+
+    // Detect general open edges (using smallest tool diameter for geometric open-pocket detection)
+    let min_cand_dia = candidates
+        .iter()
+        .map(|c| c.dia_mm)
+        .fold(f64::INFINITY, f64::min)
+        .max(1.0);
+    let general_open = if boundary_is_synthetic_stock {
+        filter_open_for_jaw(OpenEdges {
+            neg_x: true,
+            pos_x: true,
+            neg_y: true,
+            pos_y: true,
+        })
+    } else {
+        stock_box
+            .map(|sb| {
+                filter_open_for_jaw(resolve_open_pocket_edges(
+                    op,
+                    &boundary_cont,
+                    &op.transform,
+                    sb,
+                    min_cand_dia,
+                    rough_leave_wall,
+                ))
+            })
+            .unwrap_or_default()
+    };
+
+    // Build roughable target region (P minus `rough_leave_wall` on closed walls/islands)
+    let max_cand_r = candidates
+        .iter()
+        .map(|c| c.radius_mm)
+        .fold(10.0_f64, f64::max);
+    let general_ext = build_open_extended_region(
+        &boundary_world_pts,
+        &boundary_region,
+        &islands_region,
+        stock_box,
+        general_open,
+        (max_cand_r * 2.5 + 25.0).max(50.0),
+    );
+    let rough_target_p = if rough_leave_wall > 1e-4 {
+        intersect_shapes(&erode_region(&general_ext, rough_leave_wall), &target_p)
+    } else {
+        target_p.clone()
+    };
+    let rough_target_area_mm2 = region_area_mm2(&rough_target_p).max(1.0);
+
+    // 9. Classify candidate tools & evaluate per-tool geometric eligibility
+    let mut skipped: Vec<MultiToolSkipEntry> = Vec::new();
+    let mut eligible_face_mills: Vec<(usize, IntRegion, f64, OpenEdges, f64)> = Vec::new(); // (idx, reachable, area, open_edges, wall_clear)
+    let mut eligible_endmills: Vec<(usize, IntRegion, f64)> = Vec::new(); // (idx, reachable, area)
+    let mut finish_eligible_endmills: Vec<usize> = Vec::new();
+
+    let explicit_plunge = matches!(
+        op.fields.get("entry").and_then(EvalVal::as_str),
+        Some(s) if s.eq_ignore_ascii_case("plunge")
+    );
+
+    for (idx, cand) in candidates.iter().enumerate() {
+        // Check Z-reach
+        if cand.reach_mm + 1e-4 < cut_depth_mm {
+            skipped.push(MultiToolSkipEntry {
+                tool: cand.name.clone(),
+                tool_type: cand.tool_type.clone(),
+                dia_mm: r2(cand.dia_mm),
+                reason: format!(
+                    "reach {:.1}mm < cut depth {:.1}mm",
+                    cand.reach_mm, cut_depth_mm
+                ),
+            });
+            continue;
+        }
+
+        if cand.is_face_mill {
+            // Indexable face mill: MUST have open-air horizontal entry!
+            let fm_open = if boundary_is_synthetic_stock {
+                general_open
+            } else {
+                stock_box
+                    .map(|sb| {
+                        filter_open_for_jaw(resolve_open_pocket_edges(
+                            op,
+                            &boundary_cont,
+                            &op.transform,
+                            sb,
+                            cand.dia_mm,
+                            rough_leave_wall + FACE_MILL_WALL_CLEARANCE_MM,
+                        ))
+                    })
+                    .unwrap_or_default()
+            };
+
+            if !fm_open.any() {
+                let reason = if !general_open.any() {
+                    "Enclosed pocket has no open-air entry for non-center-cutting face mill".to_string()
+                } else {
+                    format!(
+                        "Ø{:.0}mm face mill cannot horizontally enter narrow open pocket",
+                        cand.dia_mm
+                    )
+                };
+                skipped.push(MultiToolSkipEntry {
+                    tool: cand.name.clone(),
+                    tool_type: cand.tool_type.clone(),
+                    dia_mm: r2(cand.dia_mm),
+                    reason,
+                });
+                continue;
+            }
+
+            // Extra wall clearance if holder/arbor diameter exceeds cutter diameter below flute_len
+            let holder_extra = if cut_depth_mm > cand.flute_len_mm + 0.5
+                && cand.holder_dia_mm > cand.dia_mm + 0.5
+            {
+                (cand.holder_dia_mm - cand.dia_mm) * 0.5 + 1.0
+            } else {
+                0.0
+            };
+            let wall_clear = FACE_MILL_WALL_CLEARANCE_MM + holder_extra;
+            let fm_ext = build_open_extended_region(
+                &boundary_world_pts,
+                &boundary_region,
+                &islands_region,
+                stock_box,
+                fm_open,
+                (cand.radius_mm * 2.5 + 25.0).max(50.0),
+            );
+            let reachable = compute_reachable_region(
+                &rough_target_p,
+                &fm_ext,
+                cand.radius_mm,
+                rough_leave_wall + wall_clear,
+            );
+            let reach_area = region_area_mm2(&reachable);
+            if reach_area < 1.0 {
+                skipped.push(MultiToolSkipEntry {
+                    tool: cand.name.clone(),
+                    tool_type: cand.tool_type.clone(),
+                    dia_mm: r2(cand.dia_mm),
+                    reason: format!(
+                        "Ø{:.0}mm face mill does not fit safely clear of pocket walls",
+                        cand.dia_mm
+                    ),
+                });
+                continue;
+            }
+            eligible_face_mills.push((idx, reachable, reach_area, fm_open, wall_clear));
+        } else {
+            // Solid endmill
+            if !general_open.any() && !cand.center_cutting && explicit_plunge {
+                skipped.push(MultiToolSkipEntry {
+                    tool: cand.name.clone(),
+                    tool_type: cand.tool_type.clone(),
+                    dia_mm: r2(cand.dia_mm),
+                    reason: "Non-center-cutting endmill cannot plunge vertically into enclosed pocket"
+                        .to_string(),
+                });
+                continue;
+            }
+
+            let em_open = if boundary_is_synthetic_stock {
+                general_open
+            } else {
+                stock_box
+                    .map(|sb| {
+                        filter_open_for_jaw(resolve_open_pocket_edges(
+                            op,
+                            &boundary_cont,
+                            &op.transform,
+                            sb,
+                            cand.dia_mm,
+                            rough_leave_wall,
+                        ))
+                    })
+                    .unwrap_or_default()
+            };
+            let em_ext = build_open_extended_region(
+                &boundary_world_pts,
+                &boundary_region,
+                &islands_region,
+                stock_box,
+                em_open,
+                (cand.radius_mm * 2.5 + 25.0).max(40.0),
+            );
+            let reachable = compute_reachable_region(
+                &rough_target_p,
+                &em_ext,
+                cand.radius_mm,
+                rough_leave_wall,
+            );
+            let reach_area = region_area_mm2(&reachable);
+            if reach_area < 1.0 {
+                skipped.push(MultiToolSkipEntry {
+                    tool: cand.name.clone(),
+                    tool_type: cand.tool_type.clone(),
+                    dia_mm: r2(cand.dia_mm),
+                    reason: format!(
+                        "Ø{:.1}mm cutter does not fit inside pocket geometry",
+                        cand.dia_mm
+                    ),
+                });
+                continue;
+            }
+            eligible_endmills.push((idx, reachable, reach_area));
+            if cand.reach_mm + 1e-4 >= full_depth_mm {
+                finish_eligible_endmills.push(idx);
+            }
+        }
+    }
+
+    if eligible_face_mills.is_empty() && eligible_endmills.is_empty() {
+        let reasons: Vec<String> = skipped
+            .iter()
+            .map(|s| format!("{}: {}", s.tool, s.reason))
+            .collect();
+        report.add_error(
+            "CNC-M15",
+            "multi_tool_no_eligible_tools",
+            format!(
+                "No candidate tool in '{}' is eligible for boundary '{}' (depth {:.1}mm): {}.",
+                op.kind,
+                boundary_name,
+                cut_depth_mm,
+                reasons.join("; ")
+            ),
+            Some(op.span),
+            Some(s_title),
+            Some(st_title),
+            Some("Add a milling cutter with sufficient reach and diameter to fit this feature."),
+        );
+        return None;
+    }
+
+    // Sort eligible endmills largest diameter -> smallest diameter.
+    // Tie-break at equal diameter: prefer roughing_end_mill first, then declaration order.
+    eligible_endmills.sort_by(|a, b| {
+        let ca = &candidates[a.0];
+        let cb = &candidates[b.0];
+        cb.dia_mm
+            .total_cmp(&ca.dia_mm)
+            .then_with(|| {
+                let a_rough = ca.tool_type == "roughing_end_mill";
+                let b_rough = cb.tool_type == "roughing_end_mill";
+                b_rough.cmp(&a_rough)
+            })
+            .then_with(|| ca.decl_order.cmp(&cb.decl_order))
+    });
+
+    // 10. Build Plan B (Solid Endmills only)
+    let phys_ctx = PhysicsContext::new(prog, setup, op, machine);
+    let plan_b = if !eligible_endmills.is_empty() {
+        Some(build_endmill_plan(
+            &candidates,
+            &eligible_endmills,
+            None,
+            rough_target_area_mm2,
+            cut_depth_mm,
+            general_open.any(),
+            &phys_ctx,
+        ))
+    } else {
+        None
+    };
+
+    // 11. Build best Plan A (Indexable Face Mill on open plateau + HEM Endmill(s) on remainder)
+    let mut best_plan_a: Option<(CandidatePlan, usize, f64, OpenEdges, f64)> = None;
+    let mut face_mill_eval_info: Vec<(usize, f64, f64, f64)> = Vec::new(); // (idx, area, area_pct, plan_a_time)
+
+    for (fm_idx, fm_reach, fm_area, fm_open, wall_clear) in &eligible_face_mills {
+        let fm_cand = &candidates[*fm_idx];
+        let fm_time = estimate_cut_time_s(
+            fm_cand,
+            *fm_area,
+            cut_depth_mm,
+            true,
+            false,
+            &phys_ctx,
+        );
+        let plan_a = build_endmill_plan(
+            &candidates,
+            &eligible_endmills,
+            Some((*fm_idx, *fm_area, fm_time, fm_reach.clone())),
+            rough_target_area_mm2,
+            cut_depth_mm,
+            general_open.any(),
+            &phys_ctx,
+        );
+        let area_pct = (*fm_area / rough_target_area_mm2 * 100.0).clamp(0.0, 100.0);
+        face_mill_eval_info.push((*fm_idx, *fm_area, area_pct, plan_a.total_time_s));
+
+        let is_better = match &best_plan_a {
+            None => true,
+            Some((prev_plan, _, prev_area, _, _)) => match policy {
+                MultiToolPolicy::ToolLife => *fm_area > *prev_area + 1e-3,
+                MultiToolPolicy::Fastest | MultiToolPolicy::Balanced => {
+                    plan_a.total_time_s < prev_plan.total_time_s - 1e-3
+                }
+            },
+        };
+        if is_better {
+            best_plan_a = Some((plan_a, *fm_idx, *fm_area, *fm_open, *wall_clear));
+        }
+    }
+
+    // 12. Policy Selection: Plan A vs Plan B (`balanced` | `fastest` | `tool_life`)
+    let (chosen_plan, chosen_fm_meta) = match (best_plan_a, plan_b) {
+        (Some((pa, fm_idx, fm_area, fm_open, wall_clear)), Some(pb)) => {
+            let fm_area_pct = (fm_area / rough_target_area_mm2 * 100.0).clamp(0.0, 100.0);
+            let pick_a = match policy {
+                MultiToolPolicy::Balanced => {
+                    fm_area_pct >= 25.0
+                        && fm_area >= 600.0
+                        && pa.total_time_s <= pb.total_time_s * 1.15
+                }
+                MultiToolPolicy::Fastest => pa.total_time_s < pb.total_time_s,
+                MultiToolPolicy::ToolLife => fm_area_pct >= 15.0 && fm_area >= 400.0,
+            };
+
+            if pick_a {
+                // Any OTHER eligible face mills not chosen get recorded as skipped
+                for &(other_idx, _, _, _) in &face_mill_eval_info {
+                    if other_idx != fm_idx {
+                        let oc = &candidates[other_idx];
+                        skipped.push(MultiToolSkipEntry {
+                            tool: oc.name.clone(),
+                            tool_type: oc.tool_type.clone(),
+                            dia_mm: r2(oc.dia_mm),
+                            reason: format!(
+                                "Face mill '{}' already clears the open plateau more efficiently",
+                                candidates[fm_idx].name
+                            ),
+                        });
+                    }
+                }
+                (pa, Some((fm_idx, fm_open, wall_clear)))
+            } else {
+                // Record exact quantitative skip reason for each eligible face mill
+                let primary_em_name = pb
+                    .endmill_steps
+                    .first()
+                    .map(|s| candidates[s.tool_idx].name.as_str())
+                    .unwrap_or("endmill");
+                for &(other_idx, area, area_pct, pa_time) in &face_mill_eval_info {
+                    let fc = &candidates[other_idx];
+                    let reason = match policy {
+                        MultiToolPolicy::Fastest => format!(
+                            "Faster without face mill ({:.0}s vs {:.0}s with tool change) — '{}' clears full volume in fewer tools",
+                            pb.total_time_s, pa_time, primary_em_name
+                        ),
+                        MultiToolPolicy::ToolLife => format!(
+                            "Open zone too small ({:.0}% / {:.0} mm² < 15% & 400 mm² threshold) — '{}' clears full volume",
+                            area_pct, area, primary_em_name
+                        ),
+                        MultiToolPolicy::Balanced => {
+                            if area_pct < 25.0 || area < 600.0 {
+                                format!(
+                                    "Narrow open zone ({:.0}% area) — '{}' HEM clears full volume faster in fewer tools",
+                                    area_pct, primary_em_name
+                                )
+                            } else {
+                                format!(
+                                    "Slower with tool change ({:.0}s vs {:.0}s, >15% overhead) — '{}' HEM clears full volume faster",
+                                    pa_time, pb.total_time_s, primary_em_name
+                                )
+                            }
+                        }
+                    };
+                    skipped.push(MultiToolSkipEntry {
+                        tool: fc.name.clone(),
+                        tool_type: fc.tool_type.clone(),
+                        dia_mm: r2(fc.dia_mm),
+                        reason,
+                    });
+                }
+                (pb, None)
+            }
+        }
+        (Some((pa, fm_idx, _, fm_open, wall_clear)), None) => {
+            for &(other_idx, _, _, _) in &face_mill_eval_info {
+                if other_idx != fm_idx {
+                    let oc = &candidates[other_idx];
+                    skipped.push(MultiToolSkipEntry {
+                        tool: oc.name.clone(),
+                        tool_type: oc.tool_type.clone(),
+                        dia_mm: r2(oc.dia_mm),
+                        reason: format!(
+                            "Face mill '{}' already clears the open plateau more efficiently",
+                            candidates[fm_idx].name
+                        ),
+                    });
+                }
+            }
+            (pa, Some((fm_idx, fm_open, wall_clear)))
+        }
+        (None, Some(pb)) => (pb, None),
+        (None, None) => return None,
+    };
+
+    // Select optional finish tool when `finish: true`
+    let finish_tool_idx: Option<usize> = if want_finish {
+        let mut fin_cands = finish_eligible_endmills.clone();
+        fin_cands.sort_by(|&a, &b| {
+            let ca = &candidates[a];
+            let cb = &candidates[b];
+            ca.dia_mm
+                .total_cmp(&cb.dia_mm)
+                .then_with(|| {
+                    // Prefer flat_end_mill / bull_nose over roughing_end_mill for finishing walls!
+                    let a_fin = ca.tool_type != "roughing_end_mill";
+                    let b_fin = cb.tool_type != "roughing_end_mill";
+                    b_fin.cmp(&a_fin)
+                })
+                .then_with(|| ca.decl_order.cmp(&cb.decl_order))
+        });
+        fin_cands.first().copied()
+    } else {
+        None
+    };
+
+    // Add skipped endmills (unless they are dispatched as the dedicated finish pass!)
+    for (em_idx, reason) in &chosen_plan.skipped_endmills {
+        if finish_tool_idx == Some(*em_idx) {
+            continue;
+        }
+        let ec = &candidates[*em_idx];
+        skipped.push(MultiToolSkipEntry {
+            tool: ec.name.clone(),
+            tool_type: ec.tool_type.clone(),
+            dia_mm: r2(ec.dia_mm),
+            reason: reason.clone(),
+        });
+    }
+
+    // 13. Emit Concrete First-Class ClearNC Sub-Ops & Build Dispatch Summary
+    let mut sub_ops: Vec<ExpandedOp> = Vec::new();
+    let mut dispatched: Vec<MultiToolDispatchEntry> = Vec::new();
+    let mut last_tool_name: Option<String> = None;
+
+    // 13a. Optional Indexable Face Mill sub-op
+    if let (Some((fm_idx, fm_area, fm_time, fm_reachable)), Some((_, fm_open, wall_clear))) =
+        (&chosen_plan.face_step, chosen_fm_meta)
+    {
+        let fm = &candidates[*fm_idx];
+        let vol_pct = (*fm_area / rough_target_area_mm2 * 100.0).clamp(0.0, 100.0);
+
+        // Register safe clipped contour `__mt_face_L{line}` for the face mill open plateau.
+        // When there are NO islands and NO narrow bays (simple open plateau), use the safe
+        // inset boundary so open_pocket_levels has crisp straight walls; otherwise use the
+        // exact reachable plateau outer polygon(s) so islands and narrow bays are cleanly excluded!
+        let face_contour_name = format!("__mt_face_L{}_{}", op.span.line, seq_id);
+        let face_cont = build_face_plateau_contour(
+            &face_contour_name,
+            fm_reachable,
+            &boundary_world_pts,
+            &islands_region,
+            stock_box,
+            fm_open,
+            rough_leave_wall + wall_clear,
+            op.span,
+        );
+        let use_synthetic = face_cont.is_some();
+        if let Some(fc) = face_cont {
+            synthetic_contours.push((face_contour_name.clone(), fc));
+        }
+
+        let mut fm_op = clone_clean_base_op(op, "pocket");
+        fm_op.fields.insert("tool".into(), EvalVal::Ident(fm.name.clone()));
+        if use_synthetic {
+            fm_op
+                .fields
+                .insert("boundary".into(), EvalVal::Ident(face_contour_name));
+            fm_op.fields.remove("contour");
+            fm_op.fields.remove("islands");
+            // Synthetic plateau contour is already in world coordinates and already inset by
+            // `rough_leave_wall + wall_clear` from every closed wall & island.
+            fm_op.fields.insert("leave_wall".into(), EvalVal::Qty(Quantity::mm(0.0)));
+            fm_op.transform = Transform2D {
+                dz: op.transform.dz,
+                label: op.transform.label.clone(),
+                ..Transform2D::default()
+            };
+        } else {
+            fm_op
+                .fields
+                .insert("boundary".into(), EvalVal::Ident(boundary_name.clone()));
+            fm_op.fields.remove("contour");
+            fm_op.fields.insert(
+                "leave_wall".into(),
+                EvalVal::Qty(Quantity::mm(r3(rough_leave_wall + wall_clear))),
+            );
+        }
+        fm_op
+            .fields
+            .insert("leave_floor".into(), EvalVal::Qty(Quantity::mm(r3(user_leave_floor))));
+        fm_op.fields.insert("z_top".into(), EvalVal::Qty(Quantity::mm(r3(z_top))));
+        fm_op
+            .fields
+            .insert("z_bottom".into(), EvalVal::Qty(Quantity::mm(r3(z_bottom))));
+        fm_op.fields.remove("depth");
+        fm_op
+            .fields
+            .insert("open_sides".into(), open_edges_to_eval_val(fm_open));
+        // Face-mill safe radial step-over (65% D, clamped to tool max_step_over) & axial depth
+        let fm_so = q_pct_or_mm_to_pct(fm.raw.get("max_step_over"), fm.dia_mm)
+            .map(|m| m.min(65.0))
+            .unwrap_or(65.0)
+            .clamp(30.0, 75.0);
+        fm_op.fields.insert(
+            "step_over".into(),
+            EvalVal::Qty(Quantity::new(fm_so.round(), Dimension::Percent)),
+        );
+        let fm_ap = choose_face_mill_step_down(fm, cut_depth_mm, &phys_ctx);
+        fm_op
+            .fields
+            .insert("step_down".into(), EvalVal::Qty(Quantity::mm(r2(fm_ap))));
+        // Tag micro_lift cleanly for open peeling
+        fm_op.fields.remove("strategy");
+
+        sub_ops.push(fm_op);
+        last_tool_name = Some(fm.name.clone());
+
+        let reason = match policy {
+            MultiToolPolicy::ToolLife => format!(
+                "Open plateau ({:.1}% area) — maximizes indexable insert usage to protect endmills",
+                vol_pct
+            ),
+            MultiToolPolicy::Fastest => format!(
+                "Open plateau ({:.1}% area) — highest MRR bulk removal",
+                vol_pct
+            ),
+            MultiToolPolicy::Balanced => format!(
+                "Open plateau ({:.1}% area) — saves solid-carbide endmill wear",
+                vol_pct
+            ),
+        };
+        dispatched.push(MultiToolDispatchEntry {
+            tool: fm.name.clone(),
+            tool_type: fm.tool_type.clone(),
+            dia_mm: r2(fm.dia_mm),
+            role: "bulk_face".to_string(),
+            volume_pct: r1(vol_pct),
+            est_time_s: r1(*fm_time),
+            reason,
+        });
+    }
+
+    // 13b. Endmill chain (primary HEM rougher + smaller corner/channel rest endmills)
+    for (step_i, em_step) in chosen_plan.endmill_steps.iter().enumerate() {
+        let em = &candidates[em_step.tool_idx];
+        let vol_pct = (em_step.delta_area_mm2 / rough_target_area_mm2 * 100.0).clamp(0.0, 100.0);
+        let has_prior_tool = last_tool_name.is_some();
+
+        let sub_kind = if has_prior_tool { "rest_pocket" } else { "pocket" };
+        let mut em_op = clone_clean_base_op(op, sub_kind);
+        em_op.fields.insert("tool".into(), EvalVal::Ident(em.name.clone()));
+        em_op
+            .fields
+            .insert("boundary".into(), EvalVal::Ident(boundary_name.clone()));
+        em_op.fields.remove("contour");
+        em_op.fields.insert("z_top".into(), EvalVal::Qty(Quantity::mm(r3(z_top))));
+        em_op
+            .fields
+            .insert("z_bottom".into(), EvalVal::Qty(Quantity::mm(r3(z_bottom))));
+        em_op.fields.remove("depth");
+        em_op.fields.insert(
+            "leave_wall".into(),
+            EvalVal::Qty(Quantity::mm(r3(rough_leave_wall))),
+        );
+        em_op.fields.insert(
+            "leave_floor".into(),
+            EvalVal::Qty(Quantity::mm(r3(user_leave_floor))),
+        );
+
+        if let Some(ref prev_name) = last_tool_name {
+            em_op
+                .fields
+                .insert("from_tool".into(), EvalVal::Ident(prev_name.clone()));
+            // Remove pocket-only fields not valid on rest_pocket
+            em_op.fields.remove("strategy");
+            em_op.fields.remove("open_sides");
+            em_op.fields.remove("micro_lift");
+            em_op.fields.remove("max_engagement");
+            em_op.fields.remove("chip_thinning");
+            em_op.fields.remove("comp_mode");
+            em_op.fields.remove("plunge_feed");
+            em_op.fields.remove("verify_size");
+            em_op.fields.remove("in_process_probe");
+        } else if step_i == 0 && general_open.any() && !em_op.fields.contains_key("open_sides") {
+            let em_open = if boundary_is_synthetic_stock {
+                general_open
+            } else {
+                stock_box
+                    .map(|sb| {
+                        filter_open_for_jaw(resolve_open_pocket_edges(
+                            op,
+                            &boundary_cont,
+                            &op.transform,
+                            sb,
+                            em.dia_mm,
+                            rough_leave_wall,
+                        ))
+                    })
+                    .unwrap_or_default()
+            };
+            if em_open.any() {
+                em_op
+                    .fields
+                    .insert("open_sides".into(), open_edges_to_eval_val(em_open));
+            }
+        }
+
+        sub_ops.push(em_op);
+        last_tool_name = Some(em.name.clone());
+
+        dispatched.push(MultiToolDispatchEntry {
+            tool: em.name.clone(),
+            tool_type: em.tool_type.clone(),
+            dia_mm: r2(em.dia_mm),
+            role: em_step.role.to_string(),
+            volume_pct: r1(vol_pct),
+            est_time_s: r1(em_step.est_time_s),
+            reason: em_step.reason.clone(),
+        });
+    }
+
+    // 13c. Optional Finish Wall Pass (`finish: true`)
+    let mut extra_finish_time_s = 0.0;
+    let mut finish_tool_change_s = 0.0;
+    if let Some(fin_idx) = finish_tool_idx {
+        let fin = &candidates[fin_idx];
+        let mut fin_op = clone_clean_base_op(op, "profile_inside");
+        fin_op.fields.insert("tool".into(), EvalVal::Ident(fin.name.clone()));
+        fin_op
+            .fields
+            .insert("contour".into(), EvalVal::Ident(boundary_name.clone()));
+        fin_op.fields.remove("boundary");
+        fin_op.fields.remove("islands");
+        fin_op.fields.remove("strategy");
+        fin_op.fields.remove("open_sides");
+        fin_op.fields.remove("micro_lift");
+        fin_op.fields.remove("max_engagement");
+        fin_op.fields.remove("chip_thinning");
+        fin_op.fields.remove("plunge_feed");
+        fin_op.fields.remove("entry");
+        fin_op.fields.insert("z_top".into(), EvalVal::Qty(Quantity::mm(r3(z_top))));
+        fin_op
+            .fields
+            .insert("z_bottom".into(), EvalVal::Qty(Quantity::mm(r3(z_bottom))));
+        fin_op.fields.remove("depth");
+        fin_op
+            .fields
+            .insert("leave_wall".into(), EvalVal::Qty(Quantity::mm(0.0)));
+        fin_op.fields.insert(
+            "leave_floor".into(),
+            EvalVal::Qty(Quantity::mm(r3(finish_leave_floor))),
+        );
+        fin_op
+            .fields
+            .insert("comp_mode".into(), EvalVal::Ident("wear".into()));
+
+        // Estimate finish wall pass time from contour perimeter
+        let perim_mm = contour_perimeter_mm(&boundary_world_pts);
+        let fin_time = estimate_finish_wall_time_s(fin, perim_mm, full_depth_mm, &phys_ctx);
+        extra_finish_time_s = fin_time;
+        if last_tool_name.as_deref() != Some(fin.name.as_str()) {
+            finish_tool_change_s = TOOL_CHANGE_PENALTY_S;
+        }
+
+        sub_ops.push(fin_op);
+        dispatched.push(MultiToolDispatchEntry {
+            tool: fin.name.clone(),
+            tool_type: fin.tool_type.clone(),
+            dia_mm: r2(fin.dia_mm),
+            role: "finish_wall".to_string(),
+            volume_pct: 0.0,
+            est_time_s: r1(fin_time),
+            reason: format!(
+                "Full-depth wall finish pass (leave_wall: 0mm, wear comp) clearing {:.2}mm allowance",
+                rough_leave_wall
+            ),
+        });
+    }
+
+    // 14. Normalize volume_pct across roughing/rest tools so percentages sum cleanly to ~100%
+    let rough_pct_sum: f64 = dispatched
+        .iter()
+        .filter(|d| d.role != "finish_wall")
+        .map(|d| d.volume_pct)
+        .sum();
+    if rough_pct_sum > 1e-3 && (rough_pct_sum - 100.0).abs() > 0.2 {
+        for d in &mut dispatched {
+            if d.role != "finish_wall" {
+                d.volume_pct = r1((d.volume_pct / rough_pct_sum) * 100.0);
+            }
+        }
+    }
+
+    // 15. Compute honest single-tool baseline (smallest dispatched roughing/rest tool cutting full volume)
+    let est_total_time_s = r1(chosen_plan.total_time_s + extra_finish_time_s + finish_tool_change_s);
+    let unique_rough_tools: usize = {
+        let mut s = HashSet::new();
+        for d in &dispatched {
+            if d.role != "finish_wall" {
+                s.insert(d.tool.as_str());
+            }
+        }
+        s.len()
+    };
+    let est_single_tool_time_s = if unique_rough_tools <= 1 && finish_tool_change_s < 1e-3 {
+        est_total_time_s
+    } else {
+        let smallest_rough_idx = chosen_plan
+            .endmill_steps
+            .last()
+            .map(|s| s.tool_idx)
+            .or_else(|| chosen_plan.face_step.as_ref().map(|f| f.0));
+        match smallest_rough_idx {
+            Some(idx) => {
+                let single_rough = estimate_cut_time_s(
+                    &candidates[idx],
+                    rough_target_area_mm2,
+                    cut_depth_mm,
+                    general_open.any(),
+                    false,
+                    &phys_ctx,
+                );
+                r1((single_rough + extra_finish_time_s).max(est_total_time_s))
+            }
+            None => est_total_time_s,
+        }
+    };
+    let time_saved_s = r1((est_single_tool_time_s - est_total_time_s).max(0.0));
+
+    let summary = MultiToolPlanSummary {
+        source_line: op.span.line,
+        setup_name: setup.title.clone(),
+        step_title: op.step_title.clone(),
+        boundary: boundary_name,
+        policy: policy.as_str().to_string(),
+        depth_mm: r2(full_depth_mm),
+        total_volume_cm3: r2(total_volume_cm3),
+        dispatched,
+        skipped,
+        est_total_time_s,
+        est_single_tool_time_s,
+        time_saved_s,
+    };
+
+    Some((sub_ops, summary))
+}
+
+/// Greedily chain eligible solid endmills from largest to smallest over remaining uncovered area.
+fn build_endmill_plan(
+    candidates: &[CandidateTool],
+    eligible_endmills: &[(usize, IntRegion, f64)],
+    face_step: Option<(usize, f64, f64, IntRegion)>,
+    rough_target_area_mm2: f64,
+    cut_depth_mm: f64,
+    is_open: bool,
+    phys_ctx: &PhysicsContext,
+) -> CandidatePlan {
+    let mut cleared_so_far: IntRegion = face_step
+        .as_ref()
+        .map(|(_, _, _, reg)| reg.clone())
+        .unwrap_or_default();
+    let mut prev_tool_name: Option<String> = face_step
+        .as_ref()
+        .map(|(idx, _, _, _)| candidates[*idx].name.clone());
+
+    let mut endmill_steps: Vec<EndmillChainStep> = Vec::new();
+    let mut skipped_endmills: Vec<(usize, String)> = Vec::new();
+    let mut cut_time_sum = face_step.as_ref().map_or(0.0, |(_, _, t, _)| *t);
+    let mut tool_count: usize = usize::from(face_step.is_some());
+
+    for &(em_idx, ref em_reach, _) in eligible_endmills {
+        let em = &candidates[em_idx];
+        let diff = if cleared_so_far.is_empty() {
+            em_reach.clone()
+        } else {
+            diff_shapes(em_reach, &cleared_so_far)
+        };
+        let delta_area = region_area_mm2(&diff);
+        let delta_pct = (delta_area / rough_target_area_mm2 * 100.0).clamp(0.0, 100.0);
+
+        // Verify real radial cusp thickness >= MIN_REAL_CUSP_MM so tiny polygon chordal sagitta
+        // around already-satisfied large corners (e.g. R12 with Ø12) never causes a false dispatch!
+        let has_real_cusp = if cleared_so_far.is_empty() {
+            delta_area >= 1.0
+        } else if delta_area < 1.0 {
+            false
+        } else {
+            let core = erode_region(&diff, MIN_REAL_CUSP_MM);
+            region_area_mm2(&core) > 0.05
+        };
+
+        let meaningful = has_real_cusp && (delta_area >= 1.0 || delta_pct >= 0.5);
+        if !meaningful {
+            let prev = prev_tool_name.as_deref().unwrap_or("larger tool");
+            skipped_endmills.push((
+                em_idx,
+                format!("Larger tool '{prev}' already reaches 100% of pocket geometry"),
+            ));
+            continue;
+        }
+
+        let is_first_em = endmill_steps.is_empty();
+        let is_rest = !is_first_em;
+        let role = if is_first_em { "hem_rough" } else { "rest_rough" };
+        let est_t = estimate_cut_time_s(
+            em,
+            delta_area,
+            cut_depth_mm,
+            is_open && is_first_em,
+            is_rest,
+            phys_ctx,
+        );
+        let reason = if face_step.is_some() && is_first_em {
+            format!(
+                "Clears {:.1}% remainder along walls & corners left by face mill",
+                delta_pct
+            )
+        } else if is_first_em {
+            format!(
+                "Primary bulk clearing ({:.1}% of pocket volume)",
+                delta_pct
+            )
+        } else {
+            format!(
+                "Rest-clears tight corners / narrow zones ({:.1}% area, {:.1} mm²)",
+                delta_pct, delta_area
+            )
+        };
+
+        endmill_steps.push(EndmillChainStep {
+            tool_idx: em_idx,
+            role,
+            delta_area_mm2: delta_area,
+            est_time_s: est_t,
+            reason,
+        });
+        cleared_so_far = union_shapes(&cleared_so_far, em_reach);
+        prev_tool_name = Some(em.name.clone());
+        cut_time_sum += est_t;
+        tool_count += 1;
+    }
+
+    let tool_changes = tool_count.saturating_sub(1);
+    let total_time_s = cut_time_sum + (tool_changes as f64) * TOOL_CHANGE_PENALTY_S;
+
+    CandidatePlan {
+        face_step,
+        endmill_steps,
+        skipped_endmills,
+        total_time_s,
+    }
+}
+
+// ============================================================================
+// Exact 2D Morphological Opening (`i_overlay` via `exact_geom2d`)
+// ============================================================================
+
+/// Exact 2D boundary stroke of radius `dist_mm` around all outer & hole contours of `region`.
+fn stroke_region_boundary(region: &IntRegion, dist_mm: f64) -> IntRegion {
+    if region.is_empty() || dist_mm <= 1e-4 {
+        return Vec::new();
+    }
+    let mut capsules: Vec<IntPath> = Vec::new();
+    for shape in region {
+        for contour in shape {
+            let n = contour.len();
+            if n < 2 {
+                continue;
+            }
+            for i in 0..n {
+                let a = pt_to_mm(contour[i]);
+                let b = pt_to_mm(contour[(i + 1) % n]);
+                let cap = swept_capsule_tol(a[0], a[1], b[0], b[1], dist_mm, MORPH_CHORD_TOL_MM);
+                if cap.len() >= 3 {
+                    capsules.push(cap);
+                }
+            }
+        }
+    }
+    union_contours(&capsules)
+}
+
+/// Exact morphological erosion: `Erode(A, d) = A \ Stroke(∂A, d)`.
+pub(crate) fn erode_region(region: &IntRegion, dist_mm: f64) -> IntRegion {
+    if region.is_empty() || dist_mm <= 1e-4 {
+        return region.clone();
+    }
+    let stroke = stroke_region_boundary(region, dist_mm);
+    if stroke.is_empty() {
+        return region.clone();
+    }
+    diff_shapes(region, &stroke)
+}
+
+/// Exact morphological dilation: `Dilate(A, d) = A ∪ Stroke(∂A, d)`.
+pub(crate) fn dilate_region(region: &IntRegion, dist_mm: f64) -> IntRegion {
+    if region.is_empty() || dist_mm <= 1e-4 {
+        return region.clone();
+    }
+    let stroke = stroke_region_boundary(region, dist_mm);
+    if stroke.is_empty() {
+        return region.clone();
+    }
+    union_shapes(region, &stroke)
+}
+
+/// Exact reachable region for a circular cutter of radius `tool_r` staying at least `wall_margin`
+/// clear of every closed wall/island of `open_ext`:
+/// `Reachable = Dilate(Erode(open_ext, tool_r + wall_margin), tool_r) ∩ target_p`.
+fn compute_reachable_region(
+    target_p: &IntRegion,
+    open_ext: &IntRegion,
+    tool_r: f64,
+    wall_margin: f64,
+) -> IntRegion {
+    let centers = erode_region(open_ext, tool_r + wall_margin);
+    if region_area_mm2(&centers) < 1e-4 {
+        return Vec::new();
+    }
+    let swept = dilate_region(&centers, tool_r);
+    intersect_shapes(&swept, target_p)
+}
+
+/// Extend ONLY open stock edges of `boundary_world_pts` outward by `ext_mm`, then subtract `islands`.
+fn build_open_extended_region(
+    boundary_world_pts: &[(f64, f64)],
+    boundary_region: &IntRegion,
+    islands_region: &IntRegion,
+    stock_box: Option<StockBox2D>,
+    open: OpenEdges,
+    ext_mm: f64,
+) -> IntRegion {
+    let mut base = boundary_region.clone();
+    if open.any() {
+        if let (Some(sb), Some((pbx0, pbx1, pby0, pby1))) =
+            (stock_box, polygon_bounds(boundary_world_pts))
+        {
+            let ref_x_min = sb.x_min.max(pbx0);
+            let ref_x_max = sb.x_max.min(pbx1);
+            let ref_y_min = sb.y_min.max(pby0);
+            let ref_y_max = sb.y_max.min(pby1);
+
+            let mut extras: Vec<IntRegion> = vec![boundary_region.clone()];
+            let n = boundary_world_pts.len();
+            for i in 0..n {
+                let a = boundary_world_pts[i];
+                let b = boundary_world_pts[(i + 1) % n];
+                if open.neg_x
+                    && a.0 <= ref_x_min + OPEN_FACE_TOL_MM
+                    && b.0 <= ref_x_min + OPEN_FACE_TOL_MM
+                {
+                    let x_out = a.0.min(b.0).min(sb.x_min) - ext_mm;
+                    let quad = contour_from_mm(&[a, b, (x_out, b.1), (x_out, a.1)]);
+                    if !quad.is_empty() {
+                        extras.push(region_from_contour(quad));
+                    }
+                } else if open.pos_x
+                    && a.0 >= ref_x_max - OPEN_FACE_TOL_MM
+                    && b.0 >= ref_x_max - OPEN_FACE_TOL_MM
+                {
+                    let x_out = a.0.max(b.0).max(sb.x_max) + ext_mm;
+                    let quad = contour_from_mm(&[a, b, (x_out, b.1), (x_out, a.1)]);
+                    if !quad.is_empty() {
+                        extras.push(region_from_contour(quad));
+                    }
+                } else if open.neg_y
+                    && a.1 <= ref_y_min + OPEN_FACE_TOL_MM
+                    && b.1 <= ref_y_min + OPEN_FACE_TOL_MM
+                {
+                    let y_out = a.1.min(b.1).min(sb.y_min) - ext_mm;
+                    let quad = contour_from_mm(&[a, b, (b.0, y_out), (a.0, y_out)]);
+                    if !quad.is_empty() {
+                        extras.push(region_from_contour(quad));
+                    }
+                } else if open.pos_y
+                    && a.1 >= ref_y_max - OPEN_FACE_TOL_MM
+                    && b.1 >= ref_y_max - OPEN_FACE_TOL_MM
+                {
+                    let y_out = a.1.max(b.1).max(sb.y_max) + ext_mm;
+                    let quad = contour_from_mm(&[a, b, (b.0, y_out), (a.0, y_out)]);
+                    if !quad.is_empty() {
+                        extras.push(region_from_contour(quad));
+                    }
+                }
+            }
+
+            // Fill adjacent open-corner quadrants (e.g. +X & -Y open corner) so rounded open
+            // corners on rect contours merge seamlessly into open air without pinching the face mill.
+            let corner_pad = 6.0_f64;
+            if open.neg_x && open.neg_y {
+                extras.push(rect_region(
+                    sb.x_min - ext_mm,
+                    sb.y_min - ext_mm,
+                    ref_x_min + corner_pad,
+                    ref_y_min + corner_pad,
+                ));
+            }
+            if open.pos_x && open.neg_y {
+                extras.push(rect_region(
+                    ref_x_max - corner_pad,
+                    sb.y_min - ext_mm,
+                    sb.x_max + ext_mm,
+                    ref_y_min + corner_pad,
+                ));
+            }
+            if open.pos_x && open.pos_y {
+                extras.push(rect_region(
+                    ref_x_max - corner_pad,
+                    ref_y_max - corner_pad,
+                    sb.x_max + ext_mm,
+                    sb.y_max + ext_mm,
+                ));
+            }
+            if open.neg_x && open.pos_y {
+                extras.push(rect_region(
+                    sb.x_min - ext_mm,
+                    ref_y_max - corner_pad,
+                    ref_x_min + corner_pad,
+                    sb.y_max + ext_mm,
+                ));
+            }
+
+            base = union_many_shapes(&extras);
+        }
+    }
+
+    if islands_region.is_empty() {
+        simplify_region(&base)
+    } else {
+        diff_shapes(&base, islands_region)
+    }
+}
+
+/// Build the synthetic safe contour `__mt_face_L{line}` for an indexable face mill's open plateau.
+#[allow(clippy::too_many_arguments)]
+fn build_face_plateau_contour(
+    name: &str,
+    fm_reachable: &IntRegion,
+    boundary_world_pts: &[(f64, f64)],
+    islands_region: &IntRegion,
+    stock_box: Option<StockBox2D>,
+    fm_open: OpenEdges,
+    wall_margin_mm: f64,
+    span: SourceSpan,
+) -> Option<EvaluatedContour> {
+    // Fast clean path: if there are NO islands and boundary is axis-aligned rectangular within
+    // stock bounds, emit a crisp axis-aligned rect inset by `wall_margin_mm` on closed walls only.
+    if islands_region.is_empty() {
+        if let Some((bx0, bx1, by0, by1)) = polygon_bounds(boundary_world_pts) {
+            let rect_area = (bx1 - bx0) * (by1 - by0);
+            let poly_area = region_area_mm2(&region_from_contour(contour_from_mm(boundary_world_pts)));
+            if rect_area > 1.0 && (poly_area / rect_area) > 0.96 {
+                let x0 = if fm_open.neg_x {
+                    stock_box.map_or(bx0, |s| bx0.min(s.x_min))
+                } else {
+                    bx0 + wall_margin_mm
+                };
+                let x1 = if fm_open.pos_x {
+                    stock_box.map_or(bx1, |s| bx1.max(s.x_max))
+                } else {
+                    bx1 - wall_margin_mm
+                };
+                let y0 = if fm_open.neg_y {
+                    stock_box.map_or(by0, |s| by0.min(s.y_min))
+                } else {
+                    by0 + wall_margin_mm
+                };
+                let y1 = if fm_open.pos_y {
+                    stock_box.map_or(by1, |s| by1.max(s.y_max))
+                } else {
+                    by1 - wall_margin_mm
+                };
+                if x1 > x0 + 1.0 && y1 > y0 + 1.0 {
+                    return Some(rect_evaluated_contour(name, x0, y0, x1, y1, span));
+                }
+            }
+        }
+    }
+
+    // General path (L-shape, concave polygon, or pocket with islands): extract largest simple
+    // outer polygon from `fm_reachable` (which already excludes all islands and narrow bays!).
+    let best_outer = fm_reachable
+        .iter()
+        .filter_map(|shape| {
+            let outer = shape.first()?;
+            if outer.len() < 3 {
+                return None;
+            }
+            let area = region_area_mm2(&vec![vec![outer.clone()]]);
+            Some((area, outer))
+        })
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, outer)| outer)?;
+
+    // Simplify dense arc vertices gently (keep <= 120 vertices, >= 0.05mm apart)
+    let raw_pts: Vec<(f64, f64)> = best_outer
+        .iter()
+        .map(|&p| {
+            let m = pt_to_mm(p);
+            (r3(m[0]), r3(m[1]))
+        })
+        .collect();
+    let pts = dedup_ring(&raw_pts, 0.05);
+    if pts.len() < 3 {
+        return None;
+    }
+
+    // Check bbox is meaningful
+    let _ = region_bbox(fm_reachable)?;
+
+    let pt_vals: Vec<EvalVal> = pts
+        .into_iter()
+        .map(|(x, y)| EvalVal::Tuple(vec![EvalVal::Qty(Quantity::mm(x)), EvalVal::Qty(Quantity::mm(y))]))
+        .collect();
+    let mut fields = HashMap::new();
+    fields.insert("points".into(), EvalVal::List(pt_vals));
+    Some(EvaluatedContour {
+        name: name.to_string(),
+        items: vec![EvaluatedContourItem {
+            kind: "polygon".into(),
+            fields,
+        }],
+        span,
+    })
+}
+
+fn rect_evaluated_contour(
+    name: &str,
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    span: SourceSpan,
+) -> EvaluatedContour {
+    let cx = r3(0.5 * (x0 + x1));
+    let cy = r3(0.5 * (y0 + y1));
+    let w = r3((x1 - x0).abs().max(0.5));
+    let h = r3((y1 - y0).abs().max(0.5));
+    let mut fields = HashMap::new();
+    fields.insert(
+        "center".into(),
+        EvalVal::Tuple(vec![
+            EvalVal::Qty(Quantity::mm(cx)),
+            EvalVal::Qty(Quantity::mm(cy)),
+        ]),
+    );
+    fields.insert(
+        "size".into(),
+        EvalVal::Tuple(vec![
+            EvalVal::Qty(Quantity::mm(w)),
+            EvalVal::Qty(Quantity::mm(h)),
+        ]),
+    );
+    EvaluatedContour {
+        name: name.to_string(),
+        items: vec![EvaluatedContourItem {
+            kind: "rect".into(),
+            fields,
+        }],
+        span,
+    }
+}
+
+/// High-resolution world-space tessellation of `EvaluatedContour` (24 segments per 90° corner
+/// so R4 vs R12 corner radii are resolved to < 7 µm precision during morphological opening).
+fn high_res_contour_world_pts(cont: &EvaluatedContour, tf: &Transform2D) -> Option<Vec<(f64, f64)>> {
+    const CORNER_SEGS: usize = 24;
+    if cont.items.len() == 1 && cont.items[0].kind == "rect" {
+        let it = &cont.items[0];
+        let (cx, cy) = tuple_xy(it.fields.get("center")).unwrap_or((0.0, 0.0));
+        let (w, h) = tuple_xy(it.fields.get("size")).unwrap_or((40.0, 40.0));
+        let hx = (w * 0.5).max(0.1);
+        let hy = (h * 0.5).max(0.1);
+        let cr = q_mm(it.fields.get("corner_rad"))
+            .unwrap_or(0.0)
+            .clamp(0.0, (hx.min(hy) - 0.01).max(0.0));
+        let ang_deg = q_angle_deg(it.fields.get("angle")).unwrap_or(0.0);
+        let (sa, ca) = ang_deg.to_radians().sin_cos();
+        let rot = |lx: f64, ly: f64| -> (f64, f64) {
+            let rx = cx + (lx - cx) * ca - (ly - cy) * sa;
+            let ry = cy + (lx - cx) * sa + (ly - cy) * ca;
+            tf.apply_xy(rx, ry)
+        };
+        let local_pts: Vec<(f64, f64)> = if cr > 0.05 {
+            let corners = [
+                (cx + hx - cr, cy - hy + cr, -PI * 0.5, 0.0),
+                (cx + hx - cr, cy + hy - cr, 0.0, PI * 0.5),
+                (cx - hx + cr, cy + hy - cr, PI * 0.5, PI),
+                (cx - hx + cr, cy - hy + cr, PI, 1.5 * PI),
+            ];
+            let mut p = Vec::with_capacity(4 * (CORNER_SEGS + 1));
+            for (acx, acy, a0, a1) in corners {
+                for s in 0..=CORNER_SEGS {
+                    let a = a0 + (a1 - a0) * (s as f64) / (CORNER_SEGS as f64);
+                    p.push((acx + cr * a.cos(), acy + cr * a.sin()));
+                }
+            }
+            dedup_ring(&p, 1e-5)
+        } else {
+            vec![
+                (cx - hx, cy - hy),
+                (cx + hx, cy - hy),
+                (cx + hx, cy + hy),
+                (cx - hx, cy + hy),
+            ]
+        };
+        return Some(local_pts.into_iter().map(|(x, y)| rot(x, y)).collect());
+    }
+    if cont.items.len() == 1 && matches!(cont.items[0].kind.as_str(), "polygon" | "polyline") {
+        let it = &cont.items[0];
+        let raw_pts = it
+            .fields
+            .get("points")
+            .or_else(|| it.fields.get("vertices"));
+        let verts = parse_eval_vertices(raw_pts, it.fields.get("bulges"));
+        if verts.len() >= 3 {
+            let pts = tessellate_loop(&verts, 20);
+            if pts.len() >= 3 {
+                return Some(pts.into_iter().map(|(x, y)| tf.apply_xy(x, y)).collect());
+            }
+        }
+    }
+    let poly = contour_to_polygon(cont)?;
+    if poly.len() < 3 {
+        return None;
+    }
+    Some(poly.into_iter().map(|(x, y)| tf.apply_xy(x, y)).collect())
+}
+
+// ============================================================================
+// Physics-Coupled MRR & Cycle-Time Estimator
+// ============================================================================
+
+struct PhysicsContext {
+    material: String,
+    mech_name: String,
+    kc11: f64,
+    work_hardening: bool,
+    env: turning_geom::MaterialCuttingEnvelope,
+    machine_power_kw: f64,
+    max_rpm: f64,
+    is_tsc_op: bool,
+}
+
+impl PhysicsContext {
+    fn new(
+        prog: &ExpandedProgram,
+        setup: &ExpandedSetup,
+        op: &ExpandedOp,
+        machine: Option<&MachineProfile>,
+    ) -> Self {
+        let mech = turning_geom::material_mechanics(&prog.material);
+        let env = turning_geom::material_cutting_envelope(&prog.material);
+        let machine_power_kw = q_count(prog.machine.get("spindle_power_kw"))
+            .unwrap_or_else(|| machine.map(|m| m.rated_spindle_power_kw()).unwrap_or(15.0))
+            .max(1.5);
+        let machine_max_rpm = machine
+            .map(|m| m.kinematics.max_spindle_rpm as f64)
+            .filter(|&r| r > 100.0)
+            .unwrap_or(12000.0);
+        let max_rpm = q_rpm(setup.safety.get("max_spindle"))
+            .unwrap_or(machine_max_rpm)
+            .min(machine_max_rpm);
+        let is_tsc_op = process_health::is_tsc_coolant(op, None);
+        Self {
+            material: prog.material.clone(),
+            mech_name: mech.name.to_string(),
+            kc11: mech.specific_cutting_force_n_mm2.max(500.0),
+            work_hardening: env.work_hardening,
+            env,
+            machine_power_kw,
+            max_rpm,
+            is_tsc_op,
+        }
+    }
+}
+
+fn choose_face_mill_step_down(cand: &CandidateTool, cut_depth_mm: f64, ctx: &PhysicsContext) -> f64 {
+    let (ap_min, mut ap_max) =
+        process_health::mill_ap_window_for(&ctx.material, "face_mill", cand.dia_mm);
+    if let Some(max_doc) = q_mm(cand.raw.get("max_doc")) {
+        ap_max = ap_max.min(max_doc).max(0.2);
+    }
+    ap_max = ap_max.min(cand.flute_len_mm.max(0.5)).max(ap_min.min(ap_max));
+    let target = ap_min + (ap_max - ap_min) * 0.78;
+    if cut_depth_mm <= ap_max + 1e-4 {
+        cut_depth_mm.max(0.2)
+    } else {
+        let n_z = (cut_depth_mm / target.max(0.3)).ceil().max(1.0);
+        (cut_depth_mm / n_z).clamp(ap_min.min(ap_max), ap_max)
+    }
+}
+
+/// Estimate real cutting time (seconds) for `cand` removing `area_mm2 × cut_depth_mm`.
+fn estimate_cut_time_s(
+    cand: &CandidateTool,
+    area_mm2: f64,
+    cut_depth_mm: f64,
+    is_open: bool,
+    is_rest: bool,
+    ctx: &PhysicsContext,
+) -> f64 {
+    if area_mm2 <= 1e-3 || cut_depth_mm <= 1e-3 {
+        return 0.0;
+    }
+    let is_tsc = ctx.is_tsc_op
+        || matches!(
+            cand.raw.get("coolant_type").and_then(EvalVal::as_str),
+            Some("tsc" | "through_spindle")
+        );
+
+    let op_kind_phys = if cand.is_face_mill {
+        "face_mill"
+    } else if is_rest {
+        "rest_pocket"
+    } else {
+        "pocket"
+    };
+
+    let (vc_min, vc_max) =
+        process_health::mill_vc_window_for(&ctx.material, op_kind_phys, Some(&cand.raw), is_tsc);
+    let vc_frac = if cand.is_face_mill { 0.65 } else { 0.50 };
+    let mut vc = vc_min + (vc_max - vc_min) * vc_frac;
+    if let Some(lo) = q_sfm_or_mmin(cand.raw.get("vc_min")) {
+        vc = vc.max(lo);
+    }
+    if let Some(hi) = q_sfm_or_mmin(cand.raw.get("vc_max")) {
+        vc = vc.min(hi);
+    }
+    let rpm = ((1000.0 * vc) / (PI * cand.dia_mm.max(0.5))).clamp(150.0, ctx.max_rpm);
+
+    let fz_bounds = turning_geom::milling_chip_load_bounds_for_envelope(
+        &ctx.env,
+        op_kind_phys,
+        &cand.tool_type,
+        cand.dia_mm,
+    );
+    let fz_frac = if cand.is_face_mill { 0.65 } else { 0.45 };
+    let mut fz = fz_bounds.opt_min + (fz_bounds.opt_max - fz_bounds.opt_min) * fz_frac;
+    if let Some(mfz) = q_mm(cand.raw.get("max_fz")) {
+        fz = fz.min(mfz);
+    }
+    fz = fz.max(0.008);
+
+    let max_feed = q_feed(cand.raw.get("max_feed")).unwrap_or(6000.0);
+
+    let (ap_eff, ae_mm, rct, overhead) = if cand.is_face_mill {
+        let ap = choose_face_mill_step_down(cand, cut_depth_mm, ctx);
+        let so_pct = q_pct_or_mm_to_pct(cand.raw.get("max_step_over"), cand.dia_mm)
+            .map(|m| m.min(70.0))
+            .unwrap_or(70.0)
+            .clamp(30.0, 75.0);
+        let ae = cand.dia_mm * (so_pct / 100.0);
+        (ap, ae, 1.0, 1.18)
+    } else if is_rest {
+        let (ap_min, mut ap_max) =
+            process_health::mill_ap_window_for(&ctx.material, "rest_pocket", cand.dia_mm);
+        ap_max = ap_max.min(cand.flute_len_mm * 0.85).max(ap_min.min(ap_max));
+        if let Some(md) = q_mm(cand.raw.get("max_doc")) {
+            ap_max = ap_max.min(md);
+        }
+        let target_ap = (ap_min + ap_max) * 0.5;
+        let n_z = (cut_depth_mm / target_ap.max(0.25)).ceil().max(1.0);
+        let ap = (cut_depth_mm / n_z).min(ap_max);
+        let ae = cand.dia_mm * if ctx.work_hardening { 0.25 } else { 0.35 };
+        (ap, ae, 1.0, 1.45)
+    } else {
+        let is_hem = is_open || cut_depth_mm >= cand.dia_mm * 1.5 || ctx.work_hardening;
+        let stickout_ld = (cand.reach_mm / cand.dia_mm.max(0.5)).max(1.0);
+        let ld_derate = if stickout_ld > 2.5 {
+            (2.5 / stickout_ld).clamp(0.55, 1.0)
+        } else {
+            1.0
+        };
+        if is_hem {
+            let ae_frac = if ctx.work_hardening {
+                0.12
+            } else if ctx.mech_name.contains("Steel") || ctx.mech_name.contains("Iron") {
+                0.14
+            } else {
+                0.18
+            };
+            let ae = cand.dia_mm * ae_frac;
+            let rct = compute_rct_factor(ae, cand.dia_mm);
+            let mut ap_cap = (cand.flute_len_mm * 0.85)
+                .min(cand.dia_mm * if is_open { 1.6 } else { 1.15 })
+                * ld_derate;
+            if let Some(md) = q_mm(cand.raw.get("max_doc")) {
+                ap_cap = ap_cap.min(md);
+            }
+            ap_cap = ap_cap.max(0.5);
+            let n_z = (cut_depth_mm / ap_cap).ceil().max(1.0);
+            let ap = (cut_depth_mm / n_z).min(ap_cap);
+            (ap, ae, rct, 1.32)
+        } else {
+            let (ap_min, mut ap_max) =
+                process_health::mill_ap_window_for(&ctx.material, "pocket", cand.dia_mm);
+            ap_max = (ap_max * ld_derate)
+                .min(cand.flute_len_mm * 0.85)
+                .max(ap_min.min(ap_max));
+            if let Some(md) = q_mm(cand.raw.get("max_doc")) {
+                ap_max = ap_max.min(md);
+            }
+            let target_ap = (ap_min + ap_max) * 0.55;
+            let n_z = (cut_depth_mm / target_ap.max(0.3)).ceil().max(1.0);
+            let ap = (cut_depth_mm / n_z).min(ap_max);
+            let ae = cand.dia_mm * if ctx.mech_name.contains("Steel") { 0.35 } else { 0.45 };
+            (ap, ae, 1.0, 1.22)
+        }
+    };
+
+    let feed_mm_min = (rpm * cand.flutes * fz * rct).clamp(40.0, max_feed);
+    let raw_mrr_cm3_min = (ap_eff * ae_mm * feed_mm_min) / 1000.0;
+    // Cap MRR by 75% of available spindle power (`P_kW ≈ MRR_cm3_min * kc11 / 60_000`)
+    let power_mrr_cap = (ctx.machine_power_kw * 0.75 * 60_000.0) / ctx.kc11;
+    let mrr_cm3_min = raw_mrr_cm3_min.min(power_mrr_cap).max(0.2);
+
+    let vol_cm3 = (area_mm2 * cut_depth_mm) / 1000.0;
+    let base_s = (vol_cm3 / mrr_cm3_min) * 60.0 * overhead;
+    if is_rest {
+        let z_levels = (cut_depth_mm / ap_eff.max(0.3)).ceil().max(1.0);
+        base_s + z_levels * 1.5
+    } else {
+        base_s
+    }
+}
+
+fn estimate_finish_wall_time_s(
+    cand: &CandidateTool,
+    perim_mm: f64,
+    full_depth_mm: f64,
+    ctx: &PhysicsContext,
+) -> f64 {
+    let (vc_min, vc_max) = process_health::mill_vc_window_for(
+        &ctx.material,
+        "profile_inside",
+        Some(&cand.raw),
+        ctx.is_tsc_op,
+    );
+    let vc = vc_min + (vc_max - vc_min) * 0.65;
+    let rpm = ((1000.0 * vc) / (PI * cand.dia_mm.max(0.5))).clamp(200.0, ctx.max_rpm);
+    let fz_bounds = turning_geom::milling_chip_load_bounds_for_envelope(
+        &ctx.env,
+        "profile_inside",
+        &cand.tool_type,
+        cand.dia_mm,
+    );
+    let fz = fz_bounds.opt_min + (fz_bounds.opt_max - fz_bounds.opt_min) * 0.35;
+    let feed = (rpm * cand.flutes * fz.max(0.01)).clamp(60.0, 4000.0);
+    let ap_max = (cand.flute_len_mm * 0.90).min(cand.dia_mm * 2.2).max(1.0);
+    let n_z = (full_depth_mm / ap_max).ceil().max(1.0);
+    ((perim_mm * n_z) / feed) * 60.0 * 1.25 + 2.0
+}
+
+// ============================================================================
+// Small Utility Helpers
+// ============================================================================
+
+fn clone_clean_base_op(op: &ExpandedOp, new_kind: &str) -> ExpandedOp {
+    let mut cloned = op.clone();
+    cloned.kind = new_kind.to_string();
+    cloned.fields.remove("tools");
+    cloned.fields.remove("optimize");
+    cloned.fields.remove("finish");
+    cloned.fields.remove("tool");
+    cloned.fields.remove("leave_stock");
+    cloned.fields.remove("_mt_invalid");
+    // Strip single-tool cutting params if not explicitly meaningful across heterogeneous tools
+    // (keep user's `coolant`, `stages`, `skip_stages`, `datum_tag`, `datum_tags`!)
+    cloned
+}
+
+fn open_edges_to_eval_val(open: OpenEdges) -> EvalVal {
+    let mut list = Vec::new();
+    if open.pos_x {
+        list.push(EvalVal::Str("+x".into()));
+    }
+    if open.neg_x {
+        list.push(EvalVal::Str("-x".into()));
+    }
+    if open.pos_y {
+        list.push(EvalVal::Str("+y".into()));
+    }
+    if open.neg_y {
+        list.push(EvalVal::Str("-y".into()));
+    }
+    if list.is_empty() {
+        EvalVal::Ident("none".into())
+    } else {
+        EvalVal::List(list)
+    }
+}
+
+fn contour_perimeter_mm(pts: &[(f64, f64)]) -> f64 {
+    let n = pts.len();
+    if n < 2 {
+        return 0.0;
+    }
+    let mut sum = 0.0;
+    for i in 0..n {
+        let a = pts[i];
+        let b = pts[(i + 1) % n];
+        sum += (b.0 - a.0).hypot(b.1 - a.1);
+    }
+    sum
+}
+
+fn tuple_xy(v: Option<&EvalVal>) -> Option<(f64, f64)> {
+    let EvalVal::Tuple(items) = v? else {
+        return None;
+    };
+    if items.len() < 2 {
+        return None;
+    }
+    Some((items[0].as_qty()?.value, items[1].as_qty()?.value))
+}
+
+fn q_mm(v: Option<&EvalVal>) -> Option<f64> {
+    let q = v?.as_qty()?;
+    matches!(q.dimension, Dimension::Length | Dimension::Diameter).then_some(q.value)
+}
+
+fn q_count(v: Option<&EvalVal>) -> Option<f64> {
+    let q = v?.as_qty()?;
+    matches!(q.dimension, Dimension::Count).then_some(q.value)
+}
+
+fn q_rpm(v: Option<&EvalVal>) -> Option<f64> {
+    let q = v?.as_qty()?;
+    matches!(q.dimension, Dimension::SpindleSpeed | Dimension::Count).then_some(q.value)
+}
+
+fn q_sfm_or_mmin(v: Option<&EvalVal>) -> Option<f64> {
+    let q = v?.as_qty()?;
+    matches!(q.dimension, Dimension::SurfaceSpeed | Dimension::Count).then_some(q.value)
+}
+
+fn q_feed(v: Option<&EvalVal>) -> Option<f64> {
+    let q = v?.as_qty()?;
+    matches!(q.dimension, Dimension::FeedPerMin | Dimension::Count).then_some(q.value)
+}
+
+fn q_angle_deg(v: Option<&EvalVal>) -> Option<f64> {
+    let q = v?.as_qty()?;
+    matches!(q.dimension, Dimension::Angle | Dimension::Count).then_some(q.value)
+}
+
+fn q_pct_or_mm_to_pct(v: Option<&EvalVal>, tdia: f64) -> Option<f64> {
+    let q = v?.as_qty()?;
+    match q.dimension {
+        Dimension::Percent => Some(q.value),
+        Dimension::Length if tdia > 0.5 => Some((q.value / tdia) * 100.0),
+        _ => None,
+    }
+}
+
+#[inline]
+fn r1(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
+}
+
+#[inline]
+fn r2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+#[inline]
+fn r3(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
+}
+
+/// Helper used by validator to confirm whether an `open_sides` field on a multi-tool op is valid.
+#[allow(dead_code)]
+pub(crate) fn validate_open_sides_field(op: &ExpandedOp) -> Result<OpenSidesSpec, String> {
+    parse_open_sides(op.fields.get("open_sides"))
+}

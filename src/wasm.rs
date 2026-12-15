@@ -24,11 +24,13 @@ use crate::motion::{
     tooling_map_from_pockets, CompileOptions, LathePostOptions, Mill3PostOptions, ToolSetupOptions,
     ToolingMap,
 };
+use crate::multi_tool_planner::MultiToolPlanSummary;
 use crate::optimizer::OptimizationSummary;
 use crate::schema::build_schema;
 use crate::simulate::SimulationResult;
 use crate::{
-    compile_program_with_config_and_pickup, simulate_source_with_pickup_mode, validate_source,
+    compile_program_with_config_and_pickup, simulate_source_with_pickup_mode_and_plans,
+    validate_source,
 };
 
 #[derive(Debug, Clone, Deserialize)]
@@ -124,6 +126,8 @@ struct SimulateResp {
     simulation: Option<SimulationResult>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     optimization: Option<OptimizationSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    multi_tool_plans: Vec<MultiToolPlanSummary>,
 }
 
 pub fn schema_json() -> Result<Vec<u8>, String> {
@@ -223,13 +227,14 @@ pub fn compile_json(input: &[u8]) -> Result<Vec<u8>, String> {
 pub fn simulate_json(input: &[u8]) -> Result<Vec<u8>, String> {
     let req: SimulateReq =
         serde_json::from_slice(input).map_err(|e| format!("Invalid simulate JSON: {e}"))?;
-    let (report, sim_opt, exp_opt, opt_summary) = simulate_source_with_pickup_mode(
-        &req.source,
-        req.optimize_tool_changes,
-        req.resolution.as_deref(),
-        req.has_probe,
-        req.pickup_mode.as_deref(),
-    );
+    let (report, sim_opt, exp_opt, opt_summary, multi_tool_plans) =
+        simulate_source_with_pickup_mode_and_plans(
+            &req.source,
+            req.optimize_tool_changes,
+            req.resolution.as_deref(),
+            req.has_probe,
+            req.pickup_mode.as_deref(),
+        );
     let ok = report.ok() && sim_opt.as_ref().is_none_or(|s| s.ok);
     let resp = SimulateResp {
         ok,
@@ -238,6 +243,7 @@ pub fn simulate_json(input: &[u8]) -> Result<Vec<u8>, String> {
         validation: report,
         simulation: sim_opt,
         optimization: opt_summary,
+        multi_tool_plans,
     };
     serde_json::to_vec(&resp).map_err(|e| format!("Simulate serialization failed: {e}"))
 }

@@ -5348,6 +5348,10 @@ fn simulate_mill_setup(
                 tool_type_str,
                 "t_slot_cutter" | "keyseat_cutter" | "t_slot"
             );
+            let is_indexable_face_tool = matches!(
+                tool_type_str,
+                "face_mill" | "shell_mill" | "fly_cutter"
+            );
             let is_engrave_cut = mv.op_kind == "engrave" || tool_type_str == "engraver";
             let is_wall_mill = !is_tslot_tool
                 && matches!(
@@ -5366,7 +5370,12 @@ fn simulate_mill_setup(
             };
 
             for &(cx, cy, cz) in &check_points[..n_check] {
-                if let Some(local_top) = max_height_under_disk(&heights, &bottom_z, stock_min, dx, dy, nx, ny, cx, cy, tool_r + cell_diag) {
+                let flute_probe_r = if is_indexable_face_tool {
+                    (tool_r - 1.0).max(1.0)
+                } else {
+                    tool_r + cell_diag
+                };
+                if let Some(local_top) = max_height_under_disk(&heights, &bottom_z, stock_min, dx, dy, nx, ny, cx, cy, flute_probe_r) {
                     let immersion = local_top - cz;
                     if is_wall_mill {
                         if let Some(fl) = tool_flute {

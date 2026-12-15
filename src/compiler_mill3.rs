@@ -4044,8 +4044,61 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                         }
                                     };
 
+                                    // Open-pocket awareness for `rest_pocket`: when the pocket boundary reaches
+                                    // open stock faces (not blocked by vise jaws), extend ONLY those open edges
+                                    // outward by `tr + OPEN_SIDE_EXTRA_MARGIN_MM` so rest-machining sweeps
+                                    // cleanly past open stock faces with zero corner sliver while strictly
+                                    // protecting every closed wall & island.
+                                    let rest_stock_box = crate::adaptive_mill::resolve_setup_stock_box_2d(
+                                        prog,
+                                        setup,
+                                        Some(cur_rot),
+                                    );
+                                    let mut rest_open_edges = rest_stock_box
+                                        .map(|st| {
+                                            crate::adaptive_mill::resolve_open_pocket_edges(
+                                                op,
+                                                cont,
+                                                &op.transform,
+                                                st,
+                                                tdia,
+                                                leave_w,
+                                            )
+                                        })
+                                        .unwrap_or_default();
+                                    if let Some(jtz) = jaw_top_z {
+                                        if target_bot <= jtz + 0.5 {
+                                            rest_open_edges.pos_y = false;
+                                            rest_open_edges.neg_y = false;
+                                        }
+                                    }
+                                    let rest_open_ext_cont: Option<EvaluatedContour> =
+                                        if rest_open_edges.any() {
+                                            rest_stock_box.and_then(|st| {
+                                                build_open_extended_rest_contour(
+                                                    cont,
+                                                    &op.transform,
+                                                    st,
+                                                    rest_open_edges,
+                                                    tr + crate::adaptive_mill::OPEN_SIDE_EXTRA_MARGIN_MM,
+                                                )
+                                            })
+                                        } else {
+                                            None
+                                        };
+                                    let rest_ident_tf = Transform2D {
+                                        dz: op.transform.dz,
+                                        label: op.transform.label.clone(),
+                                        ..Transform2D::default()
+                                    };
+                                    let (rest_cont_ref, rest_tf_ref): (&EvaluatedContour, &Transform2D) =
+                                        match rest_open_ext_cont.as_ref() {
+                                            Some(ec) => (ec, &rest_ident_tf),
+                                            None => (cont, &op.transform),
+                                        };
+
                                     let wall0_raw: Vec<ContourPath2D> =
-                                        contour_paths(cont, -keep, &op.transform, true, cut_dir)
+                                        contour_paths(rest_cont_ref, -keep, rest_tf_ref, true, cut_dir)
                                             .into_iter()
                                             .flat_map(|wp| {
                                                 wall_loop_outside_island_refs(&wp, &all_island_keepouts)
@@ -4116,17 +4169,23 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                             .unwrap_or(tdia * 2.0);
 
                                         let oracle_check = crate::rest_stock2d::RestCavityOracle {
-                                            boundary: cont,
+                                            boundary: rest_cont_ref,
                                             islands: &island_contours,
-                                            transform: &op.transform,
+                                            transform: rest_tf_ref,
                                             keep,
                                         };
+                                        let max_span_xy = (w_bbox.1 - w_bbox.0)
+                                            .max(w_bbox.3 - w_bbox.2)
+                                            .max(tdia * 4.0);
+                                        let max_wall_layers =
+                                            ((max_span_xy * 0.55 / peel_step).ceil() as usize)
+                                                .clamp(20, 80);
                                         let mut wall_layers: Vec<Vec<crate::rest_stock2d::RestPath2D>> =
                                             vec![wall0_rest];
-                                        for k in 1..=20usize {
+                                        for k in 1..=max_wall_layers {
                                             let inset_k = keep + (k as f64) * peel_step;
                                             let layer_k: Vec<crate::rest_stock2d::RestPath2D> =
-                                                contour_paths(cont, -inset_k, &op.transform, true, cut_dir)
+                                                contour_paths(rest_cont_ref, -inset_k, rest_tf_ref, true, cut_dir)
                                                     .into_iter()
                                                     .flat_map(|wp| {
                                                         wall_loop_outside_island_refs(&wp, &all_island_keepouts)
@@ -4219,9 +4278,9 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                             plunge_feed,
                                             climb: cut_dir != "conventional",
                                             oracle: crate::rest_stock2d::RestCavityOracle {
-                                                boundary: cont,
+                                                boundary: rest_cont_ref,
                                                 islands: &island_contours,
-                                                transform: &op.transform,
+                                                transform: rest_tf_ref,
                                                 keep,
                                             },
                                             base_move: base.clone(),
@@ -9135,6 +9194,212 @@ fn resolve_explicit_prev_tool_dia(op: &ExpandedOp, prog: &ExpandedProgram) -> Op
 
 /// Build an exact 2D synthetic previous-tool cleared stock slice for corner-only rest machining.
 #[allow(clippy::too_many_arguments)]
+/// Build an open-extended copy of `cont` (in world coordinates) for `rest_pocket` when the
+/// boundary touches open stock faces, extending ONLY open edges outward by `ext_mm` while keeping
+/// all closed walls & closed corner radii 100% intact.
+fn build_open_extended_rest_contour(
+    cont: &EvaluatedContour,
+    tf: &Transform2D,
+    stock: crate::adaptive_mill::StockBox2D,
+    open: crate::adaptive_mill::OpenEdges,
+    ext_mm: f64,
+) -> Option<EvaluatedContour> {
+    if !open.any() || ext_mm <= 1e-4 {
+        return None;
+    }
+    let is_axis_aligned = tf.b.abs() < 1e-6 && tf.c.abs() < 1e-6;
+    if is_axis_aligned && cont.items.len() == 1 && cont.items[0].kind == "rect" {
+        let it = &cont.items[0];
+        let ang = q_or(it.fields.get("angle"), 0.0);
+        if ang.abs() < 1e-6 {
+            let (cx, cy) = tuple_xy(it.fields.get("center")).unwrap_or((0.0, 0.0));
+            let (w, h) = tuple_xy(it.fields.get("size")).unwrap_or((0.0, 0.0));
+            if w > 1e-6 && h > 1e-6 {
+                let p0 = tf.apply_xy(cx - w * 0.5, cy - h * 0.5);
+                let p1 = tf.apply_xy(cx + w * 0.5, cy + h * 0.5);
+                let mut rx0 = p0.0.min(p1.0);
+                let mut rx1 = p0.0.max(p1.0);
+                let mut ry0 = p0.1.min(p1.1);
+                let mut ry1 = p0.1.max(p1.1);
+                if open.neg_x {
+                    rx0 = rx0.min(stock.x_min) - ext_mm;
+                }
+                if open.pos_x {
+                    rx1 = rx1.max(stock.x_max) + ext_mm;
+                }
+                if open.neg_y {
+                    ry0 = ry0.min(stock.y_min) - ext_mm;
+                }
+                if open.pos_y {
+                    ry1 = ry1.max(stock.y_max) + ext_mm;
+                }
+                let mut fields = HashMap::new();
+                fields.insert(
+                    "center".into(),
+                    EvalVal::Tuple(vec![
+                        EvalVal::Qty(crate::units::Quantity::mm(0.5 * (rx0 + rx1))),
+                        EvalVal::Qty(crate::units::Quantity::mm(0.5 * (ry0 + ry1))),
+                    ]),
+                );
+                fields.insert(
+                    "size".into(),
+                    EvalVal::Tuple(vec![
+                        EvalVal::Qty(crate::units::Quantity::mm((rx1 - rx0).max(0.5))),
+                        EvalVal::Qty(crate::units::Quantity::mm((ry1 - ry0).max(0.5))),
+                    ]),
+                );
+                if let Some(cr) = it.fields.get("corner_rad") {
+                    fields.insert("corner_rad".into(), cr.clone());
+                }
+                return Some(EvaluatedContour {
+                    name: cont.name.clone(),
+                    items: vec![crate::expander::EvaluatedContourItem {
+                        kind: "rect".into(),
+                        fields,
+                    }],
+                    span: cont.span,
+                });
+            }
+        }
+    }
+
+    // General polygon: extrude only edges lying on/beyond open stock faces.
+    let raw_poly = crate::geom2d::contour_to_polygon(cont)?;
+    let mut world_poly: Vec<(f64, f64)> = raw_poly
+        .into_iter()
+        .map(|(lx, ly)| tf.apply_xy(lx, ly))
+        .collect();
+    if world_poly.len() > 2 {
+        let first = world_poly[0];
+        if let Some(&last) = world_poly.last() {
+            if (first.0 - last.0).hypot(first.1 - last.1) < 1e-6 {
+                world_poly.pop();
+            }
+        }
+    }
+    let n = world_poly.len();
+    if n < 3 {
+        return None;
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum OpenFace {
+        None,
+        NegX,
+        PosX,
+        NegY,
+        PosY,
+    }
+
+    let tol = crate::adaptive_mill::OPEN_FACE_TOL_MM;
+    let (pbx0, pbx1, pby0, pby1) = crate::geom2d::polygon_bounds(&world_poly)?;
+    let ref_x_min = stock.x_min.max(pbx0);
+    let ref_x_max = stock.x_max.min(pbx1);
+    let ref_y_min = stock.y_min.max(pby0);
+    let ref_y_max = stock.y_max.min(pby1);
+
+    let mut edge_faces = Vec::with_capacity(n);
+    let mut any_open = false;
+    for i in 0..n {
+        let a = world_poly[i];
+        let b = world_poly[(i + 1) % n];
+        let face = if open.neg_x && a.0 <= ref_x_min + tol && b.0 <= ref_x_min + tol {
+            OpenFace::NegX
+        } else if open.pos_x && a.0 >= ref_x_max - tol && b.0 >= ref_x_max - tol {
+            OpenFace::PosX
+        } else if open.neg_y && a.1 <= ref_y_min + tol && b.1 <= ref_y_min + tol {
+            OpenFace::NegY
+        } else if open.pos_y && a.1 >= ref_y_max - tol && b.1 >= ref_y_max - tol {
+            OpenFace::PosY
+        } else {
+            OpenFace::None
+        };
+        if face != OpenFace::None {
+            any_open = true;
+        }
+        edge_faces.push(face);
+    }
+    if !any_open {
+        return None;
+    }
+
+    let project_face = |p: (f64, f64), f: OpenFace| -> (f64, f64) {
+        match f {
+            OpenFace::NegX => (p.0.min(stock.x_min) - ext_mm, p.1),
+            OpenFace::PosX => (p.0.max(stock.x_max) + ext_mm, p.1),
+            OpenFace::NegY => (p.0, p.1.min(stock.y_min) - ext_mm),
+            OpenFace::PosY => (p.0, p.1.max(stock.y_max) + ext_mm),
+            OpenFace::None => p,
+        }
+    };
+
+    let mut ext_poly: Vec<(f64, f64)> = Vec::with_capacity(n + 8);
+    let mut push_dedup = |p: (f64, f64)| {
+        if ext_poly
+            .last()
+            .is_none_or(|&q| (p.0 - q.0).hypot(p.1 - q.1) > 1e-6)
+        {
+            ext_poly.push(p);
+        }
+    };
+    for i in 0..n {
+        let v = world_poly[i];
+        let prev_f = edge_faces[(i + n - 1) % n];
+        let next_f = edge_faces[i];
+        match (prev_f, next_f) {
+            (OpenFace::None, OpenFace::None) => push_dedup(v),
+            (OpenFace::None, f) => {
+                push_dedup(v);
+                push_dedup(project_face(v, f));
+            }
+            (f, OpenFace::None) => {
+                push_dedup(project_face(v, f));
+                push_dedup(v);
+            }
+            (f1, f2) if f1 == f2 => push_dedup(project_face(v, f1)),
+            (f1, f2) => {
+                let p1 = project_face(v, f1);
+                let is_opposite = matches!(
+                    (f1, f2),
+                    (OpenFace::NegX, OpenFace::PosX)
+                        | (OpenFace::PosX, OpenFace::NegX)
+                        | (OpenFace::NegY, OpenFace::PosY)
+                        | (OpenFace::PosY, OpenFace::NegY)
+                );
+                if is_opposite {
+                    push_dedup(p1);
+                    push_dedup(project_face(v, f2));
+                } else {
+                    push_dedup(project_face(p1, f2));
+                }
+            }
+        }
+    }
+    let ext_poly = crate::geom2d::dedup_ring(&ext_poly, 1e-4);
+    if ext_poly.len() < 3 {
+        return None;
+    }
+    let pt_vals: Vec<EvalVal> = ext_poly
+        .into_iter()
+        .map(|(x, y)| {
+            EvalVal::Tuple(vec![
+                EvalVal::Qty(crate::units::Quantity::mm(x)),
+                EvalVal::Qty(crate::units::Quantity::mm(y)),
+            ])
+        })
+        .collect();
+    let mut fields = HashMap::new();
+    fields.insert("points".into(), EvalVal::List(pt_vals));
+    Some(EvaluatedContour {
+        name: cont.name.clone(),
+        items: vec![crate::expander::EvaluatedContourItem {
+            kind: "polygon".into(),
+            fields,
+        }],
+        span: cont.span,
+    })
+}
+
 fn build_synthetic_prev_tool_stock(
     cont: &EvaluatedContour,
     island_contours: &[&EvaluatedContour],

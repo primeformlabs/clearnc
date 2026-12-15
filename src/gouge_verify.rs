@@ -1199,7 +1199,7 @@ fn check_mill_op_samples(
             "pocket" | "rest_pocket" => {
                 if let Some(bname) = op.fields.get("boundary").and_then(EvalVal::as_str) {
                     if let Some(bcont) = prog.contours.get(bname) {
-                        let sd_opt = if mv.op_kind == "pocket" {
+                        let sd_opt = if matches!(mv.op_kind.as_str(), "pocket" | "rest_pocket") {
                             if let Some(st) = prog.setups.iter().find(|s| s.index == setup_idx) {
                                 crate::adaptive_mill::pocket_wall_signed_dist(prog, st, op, (sx, sy), bcont, tool_r * 2.0)
                             } else {
@@ -2466,7 +2466,7 @@ fn replay_mill3_gcode_gouges(
                                     let fname = if op.kind == "profile_inside" { "contour" } else { "boundary" };
                                     if let Some(bname) = op.fields.get(fname).and_then(EvalVal::as_str) {
                                         if let Some(bcont) = prog.contours.get(bname) {
-                                            let sd_opt = if op.kind == "pocket" {
+                                            let sd_opt = if matches!(op.kind.as_str(), "pocket" | "rest_pocket") {
                                                 if let Some(st) = prog.setups.iter().find(|s| s.index == setup_idx) {
                                                     crate::adaptive_mill::pocket_wall_signed_dist(prog, st, op, (sx, sy), bcont, tool_r * 2.0)
                                                 } else {
@@ -3246,7 +3246,7 @@ fn replay_tilted_milling_gcode_gouges(
                                         let fname = if op.kind == "profile_inside" { "contour" } else { "boundary" };
                                         if let Some(bname) = op.fields.get(fname).and_then(EvalVal::as_str) {
                                             if let Some(bcont) = prog.contours.get(bname) {
-                                                let sd_opt = if op.kind == "pocket" {
+                                                let sd_opt = if matches!(op.kind.as_str(), "pocket" | "rest_pocket") {
                                                     if let Some(st) = prog.setups.iter().find(|s| s.index == setup_idx) {
                                                         crate::adaptive_mill::pocket_wall_signed_dist(prog, st, op, (sx, sy), bcont, tool_r * 2.0)
                                                     } else {

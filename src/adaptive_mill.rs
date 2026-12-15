@@ -134,6 +134,7 @@ pub fn tool_is_solid_endmill(tool: &HashMap<String, EvalVal>) -> bool {
             | "roughing_end_mill"
             | "roughing_endmill"
             | "bull_nose_end_mill"
+            | "bullnose_end_mill"
             | "bullnose_endmill"
             | "ball_end_mill"
             | "ball_endmill"
