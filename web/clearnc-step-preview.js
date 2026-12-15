@@ -1110,26 +1110,46 @@ export function computeStepDeviationAnalysis(
     };
 
     evalTriangle = (cx, cy, cz, nx, ny, nz) => {
-      // Bottom / underside faces cannot be reached from +Z in Op 1
+      // Bottom / underside faces cannot be reached from +Z in this setup
       if (nz < -0.45) {
         return { status: 'op2', delta: 0, zone: 'Underside (Op 2)' };
       }
 
       // Top / sloped upward faces
       if (nz >= 0.35) {
-        const delta = sampleBestNear(cx, cy, cz);
+        let delta = sampleBestNear(cx, cy, cz);
+        // On steep bevels/chamfers right along an outer cliff or countersink rim (0.35 <= nz < 0.85),
+        // cell quantization can land just past the drop-off; check half a cell inward along (-nx, -ny)
+        // before declaring a cliff drop-off as a gouge.
+        if (nz < 0.85 && Math.abs(delta) > effectiveTol) {
+          const nxy = Math.hypot(nx, ny);
+          if (nxy > 1e-4) {
+            const ux = nx / nxy;
+            const uy = ny / nxy;
+            const inwardDelta = sampleBestNear(cx - ux * cellSpan * 0.75, cy - uy * cellSpan * 0.75, cz);
+            if (Math.abs(inwardDelta) < Math.abs(delta)) delta = inwardDelta;
+          }
+        }
         if (delta < -effectiveTol) return { status: 'overcut', delta, zone: `Top/floor near (${cx.toFixed(1)}, ${cy.toFixed(1)})mm` };
         if (delta > effectiveTol) return { status: 'uncut', delta, zone: `Top/floor near (${cx.toFixed(1)}, ${cy.toFixed(1)})mm` };
         return { status: 'match', delta, zone: 'Top/floor' };
       }
 
-      // Vertical / steep side wall
+      // Vertical / steep side wall: probe a 3-point inward/outward band so sharp outer corners
+      // and small countersink/hole rims do not false-alarm on a single heightmap cell drop-off.
       const nxy = Math.hypot(nx, ny) || 1;
       const ux = nx / nxy;
       const uy = ny / nxy;
       const eps = cellSpan * 1.15;
-      const zIn = sampleCell(cx - ux * eps, cy - uy * eps);
-      const zOut = sampleCell(cx + ux * eps, cy + uy * eps);
+      const zIn = Math.max(
+        sampleCell(cx - ux * eps * 0.5, cy - uy * eps * 0.5),
+        sampleCell(cx - ux * eps, cy - uy * eps),
+        sampleCell(cx - ux * eps * 1.5, cy - uy * eps * 1.5)
+      );
+      const zOut = Math.min(
+        sampleCell(cx + ux * eps * 0.65, cy + uy * eps * 0.65),
+        sampleCell(cx + ux * eps * 1.25, cy + uy * eps * 1.25)
+      );
 
       if (zIn < cz - effectiveTol) {
         return { status: 'overcut', delta: zIn - cz, zone: `Wall near (${cx.toFixed(1)}, ${cy.toFixed(1)}, Z=${cz.toFixed(1)})mm` };
