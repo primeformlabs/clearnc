@@ -20,6 +20,10 @@ const repoRoot = path.resolve(__dirname, '..');
 const webDir = path.join(repoRoot, 'web');
 
 import {
+  TOOL_MATERIALS,
+  normalizeToolMaterial,
+  sanitizeMillTool,
+  createInternalShopM80MillCrib,
   createDefaultToolCribs,
   createDefaultSetupPresets,
   validateTool,
@@ -38,6 +42,7 @@ import {
 import {
   decodeStepCadMesh,
   computeStepDeviationAnalysis,
+  transformCadMeshForSetup,
 } from '../web/clearnc-step-preview.js';
 
 /* ---------- Helper: Build a real zero-import .wasm fixture implementing the exact C-ABI ---------- */
@@ -556,6 +561,105 @@ async function runTests() {
   assert.ok(millMismatchDev.millCellStatus.some((v) => v === 1), 'Mismatched millCellStatus must contain uncut (=1) cells');
   assert.ok(millMismatchDev.millCellStatus.some((v) => v === 2), 'Mismatched millCellStatus must contain overcut (=2) cells');
   assert.ok(millMismatchDev.millCellStatus.some((v) => v === 0), 'Mismatched millCellStatus must keep matched (=0) cells');
+
+  // 7b. Multi-setup Op 2 (180-deg flip_front_to_back) CAD mesh transform + STEP deviation
+  const op2BoxVerts = new Float32Array([
+    // Bottom face in Op 1 (Z=-14, normal -Z) -> becomes Op 2 TOP face at Z=-2, normal +Z!
+    -10, -10, -14,  10, -10, -14,  10, 10, -14,
+    -10, -10, -14,  10,  10, -14, -10, 10, -14,
+    // Top face in Op 1 (Z=-2, normal +Z) -> becomes Op 2 BOTTOM face at Z=-14, normal -Z!
+    -10, -10, -2,   10,  10, -2,   10, -10, -2,
+    -10, -10, -2,  -10,  10, -2,   10,  10, -2,
+  ]);
+  const op2BoxNorms = new Float32Array([
+    0, 0, -1,  0, 0, -1,  0, 0, -1,
+    0, 0, -1,  0, 0, -1,  0, 0, -1,
+    0, 0,  1,  0, 0,  1,  0, 0,  1,
+    0, 0,  1,  0, 0,  1,  0, 0,  1,
+  ]);
+  const op2CadMesh = {
+    frame: 'op1_datum',
+    pos_f32_b64: Buffer.from(op2BoxVerts.buffer).toString('base64'),
+    norm_f32_b64: Buffer.from(op2BoxNorms.buffer).toString('base64'),
+    bbox_mm: { min: [-10, -10, -14], max: [10, 10, -2] },
+  };
+  const op2Grid = new Float32Array(nxM * nyM).fill(-2.0);
+  const multiSetupSim = {
+    flavor: 'mill_3axis',
+    setups: [
+      {
+        setup_index: 1,
+        orientation: '+Z',
+        mill: { nx: nxM, ny: nyM, stock_min: [-12, -12, -16], stock_max: [12, 12, 0], final_z: op2Grid },
+      },
+      {
+        setup_index: 2,
+        orientation: '-Z',
+        mill: {
+          nx: nxM,
+          ny: nyM,
+          flip: 'flip_front_to_back',
+          from_setup: 1,
+          stock_min: [-12, -12, -14],
+          stock_max: [12, 12, 0],
+          final_z: op2Grid,
+        },
+      },
+    ],
+  };
+  const flippedMesh = transformCadMeshForSetup(op2CadMesh, multiSetupSim, 1);
+  assert.equal(flippedMesh.frame, 'setup_datum');
+  assert.equal(flippedMesh.setup_idx, 1);
+  assert.ok(Math.abs(flippedMesh.bbox_mm.min[2] - (-14)) < 1e-4, `Op 2 min Z should sit on parallels (-14), got ${flippedMesh.bbox_mm.min[2]}`);
+  assert.ok(Math.abs(flippedMesh.bbox_mm.max[2] - (-2)) < 1e-4, `Op 2 max Z should be finished top (-2), got ${flippedMesh.bbox_mm.max[2]}`);
+  const op2Dev = computeStepDeviationAnalysis(op2CadMesh, multiSetupSim, { setupIdx: 1 });
+  assert.equal(op2Dev.available, true);
+  assert.equal(op2Dev.setupIdx, 1);
+  assert.equal(op2Dev.matchPct, 100, `Op 2 matched face should score 100%, got ${op2Dev.matchPct}%`);
+  assert.equal(op2Dev.overcutPct, 0);
+
+  // 8. Tool substrate separation (Plain M2 HSS vs Cobalt HSS vs Coated Carbide vs Indexable) & M80 Shop Crib
+  const matIds = TOOL_MATERIALS.map((m) => m.id);
+  assert.ok(matIds.includes('hss') && matIds.includes('hss_co') && matIds.includes('coated_carbide') && matIds.includes('indexable'));
+  assert.equal(normalizeToolMaterial('hss_co'), 'hss_co');
+  assert.equal(normalizeToolMaterial('cobalt'), 'hss_co');
+  assert.equal(normalizeToolMaterial('coated_carbide'), 'coated_carbide');
+  assert.equal(normalizeToolMaterial('hss'), 'hss');
+
+  const hssCoDrill = sanitizeMillTool({
+    assembly_id: 'DR-CO-8',
+    category: 'drill_bit',
+    diameter_mm: 8,
+    tool_material: 'hss_co',
+    depth_ref: 'full_dia',
+    comp_mode: 'wear',
+  });
+  assert.equal(hssCoDrill.tool_material, 'hss_co', 'Cobalt HSS must NOT be coerced to carbide');
+  assert.equal(hssCoDrill.depth_ref, 'full_dia');
+  assert.equal(hssCoDrill.comp_mode, 'wear');
+
+  const m80Crib = createInternalShopM80MillCrib();
+  assert.equal(m80Crib.machineId, 'mitsubishi_m80');
+  assert.equal(m80Crib.tools.length, 11);
+  for (const t of m80Crib.tools) {
+    const v = validateTool(t, 'mill_3axis');
+    assert.equal(v.valid, true, `M80 shop tool ${t.assembly_id} invalid: ${v.errors.join('; ')}`);
+  }
+  const drill65 = m80Crib.tools.find((t) => t.assembly_id === 'drill_65');
+  assert.ok(drill65 && drill65.tool_material === 'hss' && drill65.depth_ref === 'full_dia' && drill65.angle_deg === 118);
+  const face63 = m80Crib.tools.find((t) => t.assembly_id === 'face_63');
+  assert.ok(face63 && face63.tool_material === 'indexable' && face63.max_step_over_pct === 60 && face63.center_cutting === false);
+  const strictReq = buildStepEvalRequest({
+    partName: 'mocha_plate.step',
+    materialFamily: 'stainless',
+    materialGrade: 'SS304',
+    controller: 'mitsubishi_m80',
+    tools: m80Crib.tools,
+    strictOwnedTools: true,
+    optionalStop: true,
+  });
+  assert.equal(strictReq.strict_owned_tools, true);
+  assert.equal(strictReq.optional_stop, true);
 
   console.log(
     'STEP Provider & Tooling Infrastructure tests OK: starters, JSON round-trip, workspace persistence, zero-import WASM C-ABI fixture (ok + err), v0.2.0 cad_mesh preview/overlay/deviation analysis (latheDiff + millCellStatus), and live clearnc.wasm decoupled T/H/D (T14/H24 & T0717) verified (0 errors, 0 crashes, 0 gouges).'

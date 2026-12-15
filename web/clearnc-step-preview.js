@@ -424,13 +424,226 @@ function decodeInt16HeightGrid(b64, scale, fallbackArr) {
   return null;
 }
 
+const MAT3_IDENTITY = [
+  [1, 0, 0],
+  [0, 1, 0],
+  [0, 0, 1],
+];
+
+function mat3Mul(a, b) {
+  const out = [
+    [0, 0, 0],
+    [0, 0, 0],
+    [0, 0, 0],
+  ];
+  for (let i = 0; i < 3; i++) {
+    for (let j = 0; j < 3; j++) {
+      out[i][j] = a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j];
+    }
+  }
+  return out;
+}
+
+function mat3Transpose(m) {
+  return [
+    [m[0][0], m[1][0], m[2][0]],
+    [m[0][1], m[1][1], m[2][1]],
+    [m[0][2], m[1][2], m[2][2]],
+  ];
+}
+
+function flipRotationMatrix(rawFlip) {
+  switch (String(rawFlip || '').trim().toLowerCase()) {
+    case 'flip_front_to_back':
+      return [[1, 0, 0], [0, -1, 0], [0, 0, -1]];
+    case 'flip_left_to_right':
+      return [[-1, 0, 0], [0, 1, 0], [0, 0, -1]];
+    case 'stand_right_up':
+      return [[0, 0, 1], [0, 1, 0], [-1, 0, 0]];
+    case 'stand_left_up':
+      return [[0, 0, -1], [0, 1, 0], [1, 0, 0]];
+    case 'stand_front_up':
+      return [[1, 0, 0], [0, 0, -1], [0, 1, 0]];
+    case 'stand_back_up':
+      return [[1, 0, 0], [0, 0, 1], [0, -1, 0]];
+    case 'turn_90_cw':
+      return [[0, -1, 0], [1, 0, 0], [0, 0, 1]];
+    case 'turn_90_ccw':
+      return [[0, 1, 0], [-1, 0, 0], [0, 0, 1]];
+    case 'turn_180':
+      return [[-1, 0, 0], [0, -1, 0], [0, 0, 1]];
+    default:
+      return MAT3_IDENTITY;
+  }
+}
+
+function defaultRotationForAxis(rawAxis) {
+  switch (String(rawAxis || '+Z').trim().toUpperCase()) {
+    case '-Z':
+      return flipRotationMatrix('flip_front_to_back');
+    case '+X':
+      return flipRotationMatrix('stand_right_up');
+    case '-X':
+      return flipRotationMatrix('stand_left_up');
+    case '-Y':
+      return flipRotationMatrix('stand_front_up');
+    case '+Y':
+      return flipRotationMatrix('stand_back_up');
+    case '+Z':
+    default:
+      return MAT3_IDENTITY;
+  }
+}
+
+function rotateBoxExtents(R, minPt, maxPt) {
+  const mn = [Infinity, Infinity, Infinity];
+  const mx = [-Infinity, -Infinity, -Infinity];
+  for (let ix = 0; ix < 2; ix++) {
+    const x = ix === 0 ? minPt[0] : maxPt[0];
+    for (let iy = 0; iy < 2; iy++) {
+      const y = iy === 0 ? minPt[1] : maxPt[1];
+      for (let iz = 0; iz < 2; iz++) {
+        const z = iz === 0 ? minPt[2] : maxPt[2];
+        const rx = R[0][0] * x + R[0][1] * y + R[0][2] * z;
+        const ry = R[1][0] * x + R[1][1] * y + R[1][2] * z;
+        const rz = R[2][0] * x + R[2][1] * y + R[2][2] * z;
+        if (rx < mn[0]) mn[0] = rx;
+        if (rx > mx[0]) mx[0] = rx;
+        if (ry < mn[1]) mn[1] = ry;
+        if (ry > mx[1]) mx[1] = ry;
+        if (rz < mn[2]) mn[2] = rz;
+        if (rz > mx[2]) mx[2] = rz;
+      }
+    }
+  }
+  return { min: mn, max: mx };
+}
+
 /**
- * Compare an Op 1 datum-aligned Target STEP `cad_mesh` against ClearNC's compiled
- * simulation (3-Axis Milling height grid or CNC Lathe revolved OD/ID profile).
+ * Transform an Op 1 datum-aligned Target STEP `cad_mesh` into `setupIdx`'s local
+ * workpiece coordinate frame using ClearNC's multi-setup flip / orientation chain
+ * and stock bounding boxes. Preserves triangle winding (proper rotation, det(R) = +1).
+ */
+export function transformCadMeshForSetup(cadMesh, simulation, setupIdx = 0) {
+  if (!cadMesh || !simulation || !Array.isArray(simulation.setups)) return cadMesh;
+  if (setupIdx <= 0 || setupIdx >= simulation.setups.length) return cadMesh;
+  if (simulation.flavor !== 'mill_3axis') return cadMesh;
+  if (cadMesh.frame && cadMesh.frame !== 'op1_datum') return cadMesh;
+
+  const s0 = simulation.setups[0];
+  const sK = simulation.setups[setupIdx];
+  if (!s0?.mill?.stock_min || !s0?.mill?.stock_max || !sK?.mill?.stock_min || !sK?.mill?.stock_max) {
+    return cadMesh;
+  }
+
+  // Resolve setup-local -> Op 1 rotation chain matching clearnc::motion::resolve_setup_orientations
+  const rotByIndex = new Map();
+  const rot0 = defaultRotationForAxis(s0.orientation || '+Z');
+  rotByIndex.set(s0.setup_index ?? 1, rot0);
+  let rotK = rot0;
+  for (let i = 1; i <= setupIdx; i++) {
+    const su = simulation.setups[i];
+    const flip = su?.mill?.flip;
+    let r;
+    if (flip && String(flip).trim().toLowerCase() !== 'none') {
+      const baseIdx = su.mill.from_setup ?? 1;
+      const baseRot = rotByIndex.get(baseIdx) || rot0;
+      r = mat3Mul(baseRot, flipRotationMatrix(flip));
+    } else {
+      r = defaultRotationForAxis(su?.orientation || '+Z');
+    }
+    rotByIndex.set(su?.setup_index ?? (i + 1), r);
+    if (i === setupIdx) rotK = r;
+  }
+
+  // R maps Op 1 coordinates -> Setup k local coordinates
+  const R = mat3Mul(mat3Transpose(rotK), rot0);
+
+  const s0R = rotateBoxExtents(R, s0.mill.stock_min, s0.mill.stock_max);
+  const sKMin = sK.mill.stock_min;
+  const sKMax = sK.mill.stock_max;
+
+  const partBbox =
+    cadMesh.bbox_mm && Array.isArray(cadMesh.bbox_mm.min) && Array.isArray(cadMesh.bbox_mm.max)
+      ? cadMesh.bbox_mm
+      : null;
+  const pR = partBbox ? rotateBoxExtents(R, partBbox.min, partBbox.max) : null;
+
+  const dx = 0.5 * (sKMin[0] + sKMax[0]) - 0.5 * (s0R.min[0] + s0R.max[0]);
+  const dy = 0.5 * (sKMin[1] + sKMax[1]) - 0.5 * (s0R.min[1] + s0R.max[1]);
+  let dz = sKMax[2] - s0R.max[2];
+  if (pR && pR.min[2] + dz < sKMin[2] - 1e-4) {
+    dz = sKMin[2] - pR.min[2];
+  }
+
+  const transformVec3Buffer = (b64, applyTranslate) => {
+    const src = decodeFloat32LE(b64);
+    const dst = new Float32Array(src.length);
+    const tx = applyTranslate ? dx : 0;
+    const ty = applyTranslate ? dy : 0;
+    const tz = applyTranslate ? dz : 0;
+    let mnX = Infinity, mnY = Infinity, mnZ = Infinity;
+    let mxX = -Infinity, mxY = -Infinity, mxZ = -Infinity;
+    for (let i = 0; i + 2 < src.length; i += 3) {
+      const x = src[i], y = src[i + 1], z = src[i + 2];
+      const ox = R[0][0] * x + R[0][1] * y + R[0][2] * z + tx;
+      const oy = R[1][0] * x + R[1][1] * y + R[1][2] * z + ty;
+      const oz = R[2][0] * x + R[2][1] * y + R[2][2] * z + tz;
+      dst[i] = ox;
+      dst[i + 1] = oy;
+      dst[i + 2] = oz;
+      if (ox < mnX) mnX = ox;
+      if (ox > mxX) mxX = ox;
+      if (oy < mnY) mnY = oy;
+      if (oy > mxY) mxY = oy;
+      if (oz < mnZ) mnZ = oz;
+      if (oz > mxZ) mxZ = oz;
+    }
+    return {
+      b64: encodeFloat32LEBase64(dst),
+      bbox: Number.isFinite(mnX) ? { min: [mnX, mnY, mnZ], max: [mxX, mxY, mxZ] } : null,
+    };
+  };
+
+  const out = { ...cadMesh, frame: 'setup_datum', setup_idx: setupIdx };
+  let newBbox = null;
+  if (cadMesh.positions_f32_b64) {
+    const tPos = transformVec3Buffer(cadMesh.positions_f32_b64, true);
+    out.positions_f32_b64 = tPos.b64;
+    newBbox = tPos.bbox;
+  }
+  if (cadMesh.pos_f32_b64) {
+    const tPos = transformVec3Buffer(cadMesh.pos_f32_b64, true);
+    out.pos_f32_b64 = tPos.b64;
+    if (!newBbox) newBbox = tPos.bbox;
+  }
+  if (cadMesh.normals_f32_b64) {
+    out.normals_f32_b64 = transformVec3Buffer(cadMesh.normals_f32_b64, false).b64;
+  }
+  if (cadMesh.norm_f32_b64) {
+    out.norm_f32_b64 = transformVec3Buffer(cadMesh.norm_f32_b64, false).b64;
+  }
+  if (cadMesh.edges_f32_b64) {
+    out.edges_f32_b64 = transformVec3Buffer(cadMesh.edges_f32_b64, true).b64;
+  }
+  if (newBbox) {
+    out.bbox_mm = newBbox;
+    out.dimensions_mm = {
+      x: Math.max(0, newBbox.max[0] - newBbox.min[0]),
+      y: Math.max(0, newBbox.max[1] - newBbox.min[1]),
+      z: Math.max(0, newBbox.max[2] - newBbox.min[2]),
+    };
+  }
+  return out;
+}
+
+/**
+ * Compare a Target STEP `cad_mesh` against ClearNC's compiled simulation
+ * (3-Axis Milling height grid across Op 1..N or CNC Lathe revolved OD/ID profile).
  *
- * Returns area-weighted Match %, Overcut %, Uncut Stock %, Op 2 Unreachable %,
+ * Returns area-weighted Match %, Overcut %, Uncut Stock %, underside/other-op %,
  * maximum overcut & uncut distances in mm, human-readable location findings, and
- * a pre-colored WebGL1 deviation heatmap mesh (Green=Match, Red=Overcut, Blue=Uncut, Slate=Op 2).
+ * a pre-colored WebGL1 deviation heatmap mesh.
  */
 export function computeStepDeviationAnalysis(
   cadMesh,
@@ -439,8 +652,9 @@ export function computeStepDeviationAnalysis(
 ) {
   const empty = {
     available: false,
-    reason: 'No STEP mesh or Op 1 simulation available',
+    reason: 'No STEP mesh or simulation available',
     flavor: simulation?.flavor || 'mill_3axis',
+    setupIdx,
     toleranceMm,
     matchPct: 0,
     overcutPct: 0,
@@ -465,11 +679,21 @@ export function computeStepDeviationAnalysis(
   };
 
   if (!cadMesh || !simulation || !Array.isArray(simulation.setups)) return empty;
-  if (setupIdx !== 0) {
-    return { ...empty, reason: 'STEP deviation comparison is aligned to Op 1 datum' };
+  if (setupIdx < 0 || setupIdx >= simulation.setups.length) {
+    return { ...empty, reason: `Setup ${setupIdx + 1} is not available in simulation` };
   }
-  const setup = simulation.setups[0];
+  const setup = simulation.setups[setupIdx];
   if (!setup) return empty;
+  if (simulation.flavor === 'lathe' && setupIdx !== 0) {
+    return { ...empty, reason: 'Lathe 2.5D STEP deviation comparison is aligned to Op 1 datum' };
+  }
+
+  // Automatically orient Op 1 datum meshes into Setup 2..N local coordinates when needed
+  const activeMesh =
+    setupIdx > 0 && simulation.flavor === 'mill_3axis' && cadMesh.frame === 'op1_datum'
+      ? transformCadMeshForSetup(cadMesh, simulation, setupIdx)
+      : cadMesh;
+  cadMesh = activeMesh;
 
   const isLathe = simulation.flavor === 'lathe' && Boolean(setup.lathe);
   const isMill = simulation.flavor === 'mill_3axis' && Boolean(setup.mill);
@@ -886,26 +1110,46 @@ export function computeStepDeviationAnalysis(
     };
 
     evalTriangle = (cx, cy, cz, nx, ny, nz) => {
-      // Bottom / underside faces cannot be reached from +Z in Op 1
+      // Bottom / underside faces cannot be reached from +Z in this setup
       if (nz < -0.45) {
         return { status: 'op2', delta: 0, zone: 'Underside (Op 2)' };
       }
 
       // Top / sloped upward faces
       if (nz >= 0.35) {
-        const delta = sampleBestNear(cx, cy, cz);
+        let delta = sampleBestNear(cx, cy, cz);
+        // On steep bevels/chamfers right along an outer cliff or countersink rim (0.35 <= nz < 0.85),
+        // cell quantization can land just past the drop-off; check half a cell inward along (-nx, -ny)
+        // before declaring a cliff drop-off as a gouge.
+        if (nz < 0.85 && Math.abs(delta) > effectiveTol) {
+          const nxy = Math.hypot(nx, ny);
+          if (nxy > 1e-4) {
+            const ux = nx / nxy;
+            const uy = ny / nxy;
+            const inwardDelta = sampleBestNear(cx - ux * cellSpan * 0.75, cy - uy * cellSpan * 0.75, cz);
+            if (Math.abs(inwardDelta) < Math.abs(delta)) delta = inwardDelta;
+          }
+        }
         if (delta < -effectiveTol) return { status: 'overcut', delta, zone: `Top/floor near (${cx.toFixed(1)}, ${cy.toFixed(1)})mm` };
         if (delta > effectiveTol) return { status: 'uncut', delta, zone: `Top/floor near (${cx.toFixed(1)}, ${cy.toFixed(1)})mm` };
         return { status: 'match', delta, zone: 'Top/floor' };
       }
 
-      // Vertical / steep side wall
+      // Vertical / steep side wall: probe a 3-point inward/outward band so sharp outer corners
+      // and small countersink/hole rims do not false-alarm on a single heightmap cell drop-off.
       const nxy = Math.hypot(nx, ny) || 1;
       const ux = nx / nxy;
       const uy = ny / nxy;
       const eps = cellSpan * 1.15;
-      const zIn = sampleCell(cx - ux * eps, cy - uy * eps);
-      const zOut = sampleCell(cx + ux * eps, cy + uy * eps);
+      const zIn = Math.max(
+        sampleCell(cx - ux * eps * 0.5, cy - uy * eps * 0.5),
+        sampleCell(cx - ux * eps, cy - uy * eps),
+        sampleCell(cx - ux * eps * 1.5, cy - uy * eps * 1.5)
+      );
+      const zOut = Math.min(
+        sampleCell(cx + ux * eps * 0.65, cy + uy * eps * 0.65),
+        sampleCell(cx + ux * eps * 1.25, cy + uy * eps * 1.25)
+      );
 
       if (zIn < cz - effectiveTol) {
         return { status: 'overcut', delta: zIn - cz, zone: `Wall near (${cx.toFixed(1)}, ${cy.toFixed(1)}, Z=${cz.toFixed(1)})mm` };
@@ -1122,23 +1366,26 @@ export function computeStepDeviationAnalysis(
     overcutPct
   );
 
+  const opLabel = `Op ${(setup.setup_index ?? (setupIdx + 1))}`;
   const findings = [];
   if (overcutPct > 0) {
-    findings.push(`Overcut detected on ${overcutPct.toFixed(1)}% of Op 1 surface (max ${maxOvercutMm.toFixed(2)}mm at ${worstOvercutZone})`);
+    findings.push(`Overcut detected on ${overcutPct.toFixed(1)}% of ${opLabel} surface (max ${maxOvercutMm.toFixed(2)}mm at ${worstOvercutZone})`);
   } else {
     findings.push(`No overcuts detected vs. STEP target (±${effectiveTol.toFixed(2)}mm tolerance)`);
   }
   if (uncutPct > 0) {
-    findings.push(`Uncut rest stock on ${uncutPct.toFixed(1)}% of Op 1 surface (max ${maxUncutMm.toFixed(2)}mm at ${worstUncutZone})`);
+    findings.push(`Uncut rest stock on ${uncutPct.toFixed(1)}% of ${opLabel} surface (max ${maxUncutMm.toFixed(2)}mm at ${worstUncutZone})`);
   }
   if (op2UnreachablePct > 0.5) {
-    findings.push(`${op2UnreachablePct.toFixed(1)}% of total CAD area is on the Op 2 / workholding side (excluded from Op 1 score)`);
+    const undersideDesc = setupIdx === 0 ? 'the Op 2 / workholding side' : 'the underside / workholding side';
+    findings.push(`${op2UnreachablePct.toFixed(1)}% of total CAD area is on ${undersideDesc} (excluded from ${opLabel} score)`);
   }
 
   return {
     available: true,
     reason: null,
     flavor: simulation.flavor,
+    setupIdx,
     toleranceMm: effectiveTol,
     matchPct,
     overcutPct,

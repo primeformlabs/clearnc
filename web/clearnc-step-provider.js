@@ -128,6 +128,8 @@ export function buildStepEvalRequest({
   previewOnly = false,
   includeCadMesh = false,
   meshDeflectionMm = null,
+  strictOwnedTools = false,
+  optionalStop = true,
   providerOptions = null,
 } = {}) {
   const presets = createDefaultSetupPresets();
@@ -190,6 +192,8 @@ export function buildStepEvalRequest({
   if (previewOnly) req.preview_only = true;
   if (includeCadMesh) req.include_cad_mesh = true;
   if (Number(meshDeflectionMm) > 0) req.mesh_deflection_mm = Number(meshDeflectionMm);
+  if (strictOwnedTools) req.strict_owned_tools = true;
+  if (optionalStop !== undefined && optionalStop !== null) req.optional_stop = Boolean(optionalStop);
 
   if (providerOptions && typeof providerOptions === 'object' && Object.keys(providerOptions).length > 0) {
     req.provider_options = providerOptions;
