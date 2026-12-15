@@ -5936,6 +5936,8 @@ select.btn-ide option {
 }
 .viz-step-match-card {
   width: min(310px, 82vw);
+  max-height: calc(100% - 56px);
+  overflow-y: auto;
   padding: 10px 12px;
   border-radius: var(--radius);
   border: 1px solid var(--border-strong);
