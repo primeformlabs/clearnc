@@ -366,6 +366,10 @@ export function sanitizeMillTool(raw = {}, fallbackIndex = 1) {
   if (depthRef !== null) out.depth_ref = depthRef;
   if (maxStepOverPct !== null) out.max_step_over_pct = Math.min(100, Math.max(5, maxStepOverPct));
   if (tipRad !== null) out.tip_rad_mm = tipRad;
+  const neckDia = toOptPosNum(raw.neck_diameter_mm ?? raw.neck_dia_mm);
+  const neckLen = toOptPosNum(raw.neck_length_mm ?? raw.neck_len_mm);
+  if (neckDia !== null) out.neck_diameter_mm = neckDia;
+  if (neckLen !== null) out.neck_length_mm = neckLen;
   if (raw.center_cutting !== undefined || category === 'face_mill') {
     out.center_cutting = centerCutting;
   }
@@ -831,6 +835,8 @@ export function createInternalShopM80MillCrib(now = Date.now()) {
       flutes: 4,
       flute_length_mm: 44,
       reach_mm: 65,
+      neck_diameter_mm: 11.4,
+      neck_length_mm: 65,
       shank_diameter_mm: 12,
       holder_diameter_mm: 40,
       tool_material: 'coated_carbide',

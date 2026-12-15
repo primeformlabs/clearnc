@@ -520,6 +520,34 @@ function rotateBoxExtents(R, minPt, maxPt) {
 }
 
 /**
+ * Resolve per-setup `setup-local -> Op 1` 3x3 rotation matrices matching
+ * `clearnc::motion::resolve_setup_orientations`.
+ */
+function resolveSetupRotationMatrices(simulation) {
+  const setups = simulation?.setups;
+  if (!Array.isArray(setups) || setups.length === 0) return [];
+  const rotByIndex = new Map();
+  const rot0 = defaultRotationForAxis(setups[0]?.orientation || '+Z');
+  rotByIndex.set(setups[0]?.setup_index ?? 1, rot0);
+  const out = [rot0];
+  for (let i = 1; i < setups.length; i++) {
+    const su = setups[i];
+    const flip = su?.mill?.flip;
+    let r;
+    if (flip && String(flip).trim().toLowerCase() !== 'none') {
+      const baseIdx = su.mill.from_setup ?? 1;
+      const baseRot = rotByIndex.get(baseIdx) || rot0;
+      r = mat3Mul(baseRot, flipRotationMatrix(flip));
+    } else {
+      r = defaultRotationForAxis(su?.orientation || '+Z');
+    }
+    rotByIndex.set(su?.setup_index ?? (i + 1), r);
+    out.push(r);
+  }
+  return out;
+}
+
+/**
  * Transform an Op 1 datum-aligned Target STEP `cad_mesh` into `setupIdx`'s local
  * workpiece coordinate frame using ClearNC's multi-setup flip / orientation chain
  * and stock bounding boxes. Preserves triangle winding (proper rotation, det(R) = +1).
@@ -536,25 +564,9 @@ export function transformCadMeshForSetup(cadMesh, simulation, setupIdx = 0) {
     return cadMesh;
   }
 
-  // Resolve setup-local -> Op 1 rotation chain matching clearnc::motion::resolve_setup_orientations
-  const rotByIndex = new Map();
-  const rot0 = defaultRotationForAxis(s0.orientation || '+Z');
-  rotByIndex.set(s0.setup_index ?? 1, rot0);
-  let rotK = rot0;
-  for (let i = 1; i <= setupIdx; i++) {
-    const su = simulation.setups[i];
-    const flip = su?.mill?.flip;
-    let r;
-    if (flip && String(flip).trim().toLowerCase() !== 'none') {
-      const baseIdx = su.mill.from_setup ?? 1;
-      const baseRot = rotByIndex.get(baseIdx) || rot0;
-      r = mat3Mul(baseRot, flipRotationMatrix(flip));
-    } else {
-      r = defaultRotationForAxis(su?.orientation || '+Z');
-    }
-    rotByIndex.set(su?.setup_index ?? (i + 1), r);
-    if (i === setupIdx) rotK = r;
-  }
+  const rots = resolveSetupRotationMatrices(simulation);
+  const rot0 = rots[0];
+  const rotK = rots[setupIdx] || rot0;
 
   // R maps Op 1 coordinates -> Setup k local coordinates
   const R = mat3Mul(mat3Transpose(rotK), rot0);
@@ -728,6 +740,9 @@ export function computeStepDeviationAnalysis(
   let rasterizeRawTri = () => {};
   let finalizeDirectDiff = () => ({ latheDiff: null, millCellStatus: null, pinOverrideUncut: null, pinOverrideOvercut: null });
   let effectiveTol = Number(toleranceMm) || 0.15;
+
+  const hasLaterSetups = setupIdx < simulation.setups.length - 1;
+  let useVolumetric3D = false;
 
   if (isLathe) {
     const L = setup.lathe;
@@ -977,6 +992,242 @@ export function computeStepDeviationAnalysis(
     };
   } else {
     const M = setup.mill;
+    const vm = M.volumetric_mesh;
+    const hasVolMesh = Boolean(
+      vm?.final_mesh?.pos_f32_b64 &&
+      vm?.final_mesh?.norm_f32_b64 &&
+      (vm.final_mesh.tri_count > 0 || vm.final_mesh.pos_f32_b64.length > 0) &&
+      M.stock_min &&
+      M.stock_max
+    );
+    const jawTopZ = Number.isFinite(M.jaw_top_z_mm) ? Number(M.jaw_top_z_mm) : -Infinity;
+
+    if (hasVolMesh) {
+      // Multi-axis 3D volumetric comparison against ClearNC's cumulative 3D voxel solid
+      // (`volumetric_mesh.final_mesh`) using a spatial hash + exact +Z ray point-in-solid parity.
+      useVolumetric3D = true;
+      const vpos = decodeFloat32LE(vm.final_mesh.pos_f32_b64);
+      const vnorm = decodeFloat32LE(vm.final_mesh.norm_f32_b64);
+      const vTris = Math.floor(vpos.length / 9);
+      const [sxMin, syMin, szMin] = M.stock_min;
+      const [sxMax, syMax, szMax] = M.stock_max;
+      const voxelSize = Math.max(
+        (sxMax - sxMin) / (vm.nx || 96),
+        (syMax - syMin) / (vm.ny || 96),
+        (szMax - szMin) / (vm.nz || 96)
+      );
+      effectiveTol = Math.max(effectiveTol, Math.round(voxelSize * 1.15 * 100) / 100);
+
+      const cell = Math.max(6.0, voxelSize * 5.0);
+      const invCell = 1 / cell;
+      const grid = new Map();
+      const hGrid = new Map();
+      for (let t = 0; t < vTris; t++) {
+        const o = t * 9;
+        const x0 = Math.min(vpos[o], vpos[o + 3], vpos[o + 6]);
+        const x1 = Math.max(vpos[o], vpos[o + 3], vpos[o + 6]);
+        const y0 = Math.min(vpos[o + 1], vpos[o + 4], vpos[o + 7]);
+        const y1 = Math.max(vpos[o + 1], vpos[o + 4], vpos[o + 7]);
+        const z0 = Math.min(vpos[o + 2], vpos[o + 5], vpos[o + 8]);
+        const z1 = Math.max(vpos[o + 2], vpos[o + 5], vpos[o + 8]);
+        const ix0 = Math.floor(x0 * invCell);
+        const ix1 = Math.floor(x1 * invCell);
+        const iy0 = Math.floor(y0 * invCell);
+        const iy1 = Math.floor(y1 * invCell);
+        const iz0 = Math.floor(z0 * invCell);
+        const iz1 = Math.floor(z1 * invCell);
+        for (let iz = iz0; iz <= iz1; iz++) {
+          for (let iy = iy0; iy <= iy1; iy++) {
+            for (let ix = ix0; ix <= ix1; ix++) {
+              const k = `${ix},${iy},${iz}`;
+              let arr = grid.get(k);
+              if (!arr) { arr = []; grid.set(k, arr); }
+              arr.push(t);
+            }
+          }
+        }
+        if (Math.abs(vnorm[o + 2]) > 0.5) {
+          for (let iy = iy0; iy <= iy1; iy++) {
+            for (let ix = ix0; ix <= ix1; ix++) {
+              const k = `${ix},${iy}`;
+              let arr = hGrid.get(k);
+              if (!arr) { arr = []; hGrid.set(k, arr); }
+              arr.push(t);
+            }
+          }
+        }
+      }
+
+      const ptTriDistSq = (px, py, pz, ax, ay, az, bx, by, bz, cx, cy, cz) => {
+        const abx = bx - ax, aby = by - ay, abz = bz - az;
+        const acx = cx - ax, acy = cy - ay, acz = cz - az;
+        const apx = px - ax, apy = py - ay, apz = pz - az;
+        const d1 = abx * apx + aby * apy + abz * apz;
+        const d2 = acx * apx + acy * apy + acz * apz;
+        if (d1 <= 0 && d2 <= 0) return apx * apx + apy * apy + apz * apz;
+        const bpx = px - bx, bpy = py - by, bpz = pz - bz;
+        const d3 = abx * bpx + aby * bpy + abz * bpz;
+        const d4 = acx * bpx + acy * bpy + acz * bpz;
+        if (d3 >= 0 && d4 <= d3) return bpx * bpx + bpy * bpy + bpz * bpz;
+        const vc = d1 * d4 - d3 * d2;
+        if (vc <= 0 && d1 >= 0 && d3 <= 0) {
+          const v = d1 / (d1 - d3);
+          const dx = apx - v * abx, dy = apy - v * aby, dz = apz - v * abz;
+          return dx * dx + dy * dy + dz * dz;
+        }
+        const cpx = px - cx, cpy = py - cy, cpz = pz - cz;
+        const d5 = abx * cpx + aby * cpy + abz * cpz;
+        const d6 = acx * cpx + acy * cpy + acz * cpz;
+        if (d6 >= 0 && d5 <= d6) return cpx * cpx + cpy * cpy + cpz * cpz;
+        const vb = d5 * d2 - d1 * d6;
+        if (vb <= 0 && d2 >= 0 && d6 <= 0) {
+          const w = d2 / (d2 - d6);
+          const dx = apx - w * acx, dy = apy - w * acy, dz = apz - w * acz;
+          return dx * dx + dy * dy + dz * dz;
+        }
+        const va = d3 * d6 - d5 * d4;
+        if (va <= 0 && (d4 - d3) >= 0 && (d5 - d6) >= 0) {
+          const w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+          const dx = bpx - w * (cx - bx), dy = bpy - w * (cy - by), dz = bpz - w * (cz - bz);
+          return dx * dx + dy * dy + dz * dz;
+        }
+        const denom = 1 / (va + vb + vc);
+        const v = vb * denom, w = vc * denom;
+        const dx = apx - abx * v - acx * w;
+        const dy = apy - aby * v - acy * w;
+        const dz = apz - abz * v - acz * w;
+        return dx * dx + dy * dy + dz * dz;
+      };
+
+      const rayCrossesHorizTri = (px, py, pz, ax, ay, az, bx, by, bz, cx, cy, cz) => {
+        if ((az + bz + cz) / 3 <= pz) return false;
+        const jx = px + 1.37e-4;
+        const jy = py + 2.19e-4;
+        const d1 = (jx - bx) * (ay - by) - (ax - bx) * (jy - by);
+        const d2 = (jx - cx) * (by - cy) - (bx - cx) * (jy - cy);
+        const d3 = (jx - ax) * (cy - ay) - (cx - ax) * (jy - ay);
+        const hasNeg = d1 < 0 || d2 < 0 || d3 < 0;
+        const hasPos = d1 > 0 || d2 > 0 || d3 > 0;
+        return !(hasNeg && hasPos);
+      };
+
+      // Approach axes (unit +Z of each setup transformed into current setupIdx local frame)
+      const completedAxes = [];
+      const futureAxes = [];
+      if (hasLaterSetups) {
+        const rots = resolveSetupRotationMatrices(simulation);
+        const rotK = rots[setupIdx] || rots[0];
+        const rotKT = mat3Transpose(rotK);
+        for (let s = 0; s < rots.length; s++) {
+          const rs = rots[s];
+          const canonZ = [rs[0][2], rs[1][2], rs[2][2]];
+          const localAxis = [
+            rotKT[0][0] * canonZ[0] + rotKT[0][1] * canonZ[1] + rotKT[0][2] * canonZ[2],
+            rotKT[1][0] * canonZ[0] + rotKT[1][1] * canonZ[1] + rotKT[1][2] * canonZ[2],
+            rotKT[2][0] * canonZ[0] + rotKT[2][1] * canonZ[1] + rotKT[2][2] * canonZ[2],
+          ];
+          if (s <= setupIdx) completedAxes.push(localAxis);
+          else futureAxes.push(localAxis);
+        }
+      }
+
+      const seen = new Int32Array(vTris);
+      const seen2 = new Int32Array(vTris);
+      let stamp = 0;
+      let stamp2 = 0;
+
+      evalTriangle = (cx, cy, cz, nx, ny, nz) => {
+        const ix = Math.floor(cx * invCell);
+        const iy = Math.floor(cy * invCell);
+        const iz = Math.floor(cz * invCell);
+        let bestD2 = Infinity;
+        stamp++;
+        for (let rad = 1; rad <= 4; rad++) {
+          for (let dz = -rad; dz <= rad; dz++) {
+            for (let dy = -rad; dy <= rad; dy++) {
+              for (let dx = -rad; dx <= rad; dx++) {
+                const arr = grid.get(`${ix + dx},${iy + dy},${iz + dz}`);
+                if (!arr) continue;
+                for (let k = 0; k < arr.length; k++) {
+                  const vt = arr[k];
+                  if (seen[vt] === stamp) continue;
+                  seen[vt] = stamp;
+                  const o = vt * 9;
+                  const d2 = ptTriDistSq(
+                    cx, cy, cz,
+                    vpos[o], vpos[o + 1], vpos[o + 2],
+                    vpos[o + 3], vpos[o + 4], vpos[o + 5],
+                    vpos[o + 6], vpos[o + 7], vpos[o + 8]
+                  );
+                  if (d2 < bestD2) bestD2 = d2;
+                }
+              }
+            }
+          }
+          if (bestD2 <= (rad * cell) * (rad * cell)) break;
+        }
+        if (!Number.isFinite(bestD2)) {
+          for (let vt = 0; vt < vTris; vt++) {
+            const o = vt * 9;
+            const d2 = ptTriDistSq(
+              cx, cy, cz,
+              vpos[o], vpos[o + 1], vpos[o + 2],
+              vpos[o + 3], vpos[o + 4], vpos[o + 5],
+              vpos[o + 6], vpos[o + 7], vpos[o + 8]
+            );
+            if (d2 < bestD2) bestD2 = d2;
+          }
+        }
+        const dist = Number.isFinite(bestD2) ? Math.sqrt(bestD2) : 0;
+        if (dist <= effectiveTol) {
+          return { status: 'match', delta: 0, zone: '3D surface' };
+        }
+
+        // Exact +Z ray parity on horizontal faces of the closed axis-aligned volumetric solid
+        let crossings = 0;
+        const hArr = hGrid.get(`${ix},${iy}`);
+        if (hArr) {
+          stamp2++;
+          for (let k = 0; k < hArr.length; k++) {
+            const vt = hArr[k];
+            if (seen2[vt] === stamp2) continue;
+            seen2[vt] = stamp2;
+            const o = vt * 9;
+            if (rayCrossesHorizTri(
+              cx, cy, cz,
+              vpos[o], vpos[o + 1], vpos[o + 2],
+              vpos[o + 3], vpos[o + 4], vpos[o + 5],
+              vpos[o + 6], vpos[o + 7], vpos[o + 8]
+            )) {
+              crossings++;
+            }
+          }
+        }
+        const insideMachined = (crossings & 1) === 1;
+        if (!insideMachined) {
+          return {
+            status: 'overcut',
+            delta: -dist,
+            zone: `3D surface near (${cx.toFixed(1)}, ${cy.toFixed(1)}, Z=${cz.toFixed(1)})mm`,
+          };
+        }
+        if (hasLaterSetups) {
+          if (cz < jawTopZ + effectiveTol) {
+            return { status: 'op2', delta: 0, zone: 'Vise jaw / later setup' };
+          }
+          const facesFuture = futureAxes.some((a) => nx * a[0] + ny * a[1] + nz * a[2] > 0.35);
+          const facesCompleted = completedAxes.some((a) => nx * a[0] + ny * a[1] + nz * a[2] > 0.35);
+          if (facesFuture || !facesCompleted) {
+            return { status: 'op2', delta: 0, zone: 'Pending later setup' };
+          }
+        }
+        return {
+          status: 'uncut',
+          delta: dist,
+          zone: `3D surface near (${cx.toFixed(1)}, ${cy.toFixed(1)}, Z=${cz.toFixed(1)})mm`,
+        };
+      };
+    } else {
     const heights = decodeInt16HeightGrid(M.final_z_b64, M.height_scale || 0.01, M.final_z);
     if (!heights || !M.nx || !M.ny || !M.stock_min || !M.stock_max) return empty;
 
@@ -1131,7 +1382,12 @@ export function computeStepDeviationAnalysis(
           }
         }
         if (delta < -effectiveTol) return { status: 'overcut', delta, zone: `Top/floor near (${cx.toFixed(1)}, ${cy.toFixed(1)})mm` };
-        if (delta > effectiveTol) return { status: 'uncut', delta, zone: `Top/floor near (${cx.toFixed(1)}, ${cy.toFixed(1)})mm` };
+        if (delta > effectiveTol) {
+          if (hasLaterSetups && cz < jawTopZ + effectiveTol) {
+            return { status: 'op2', delta: 0, zone: 'Vise jaw / later setup' };
+          }
+          return { status: 'uncut', delta, zone: `Top/floor near (${cx.toFixed(1)}, ${cy.toFixed(1)})mm` };
+        }
         return { status: 'match', delta, zone: 'Top/floor' };
       }
 
@@ -1155,10 +1411,22 @@ export function computeStepDeviationAnalysis(
         return { status: 'overcut', delta: zIn - cz, zone: `Wall near (${cx.toFixed(1)}, ${cy.toFixed(1)}, Z=${cz.toFixed(1)})mm` };
       }
       if (zOut > cz + effectiveTol) {
+        if (hasLaterSetups) {
+          if (cz < jawTopZ + effectiveTol) {
+            return { status: 'op2', delta: 0, zone: 'Vise jaw grip (next setup)' };
+          }
+          // True underside/overhang cavity shadowed by a solid STEP roof directly above (cx, cy, cz)
+          const rix = Math.floor((cx + ux * eps * 0.75 - xMin) / dx);
+          const riy = Math.floor((cy + uy * eps * 0.75 - yMin) / dy);
+          if (rix >= 0 && rix < nxG && riy >= 0 && riy < nyG && targetTopZ[riy * nxG + rix] > cz + effectiveTol) {
+            return { status: 'op2', delta: 0, zone: 'Op 2 underside cavity (next setup)' };
+          }
+        }
         return { status: 'uncut', delta: zOut - cz, zone: `Wall near (${cx.toFixed(1)}, ${cy.toFixed(1)}, Z=${cz.toFixed(1)})mm` };
       }
       return { status: 'match', delta: 0, zone: 'Wall' };
     };
+    }
   }
 
   const COLOR_OVERCUT = [0.96, 0.14, 0.22]; // Deep crimson red: overcut / gouge
@@ -1181,9 +1449,9 @@ export function computeStepDeviationAnalysis(
 
   // Adaptive longest-edge subdivision keeps mismatch boundaries sharp (~2.5mm patches)
   // instead of lighting up an entire coarse CAD cylinder or wall triangle.
-  const MAX_EDGE_MM = isLathe ? 2.5 : 3.0;
-  const MAX_SUBDIV_DEPTH = 4;
-  const MAX_TOTAL_PATCHES = 24000;
+  const MAX_EDGE_MM = isLathe ? 2.5 : useVolumetric3D ? 6.0 : 3.0;
+  const MAX_SUBDIV_DEPTH = useVolumetric3D ? 2 : 4;
+  const MAX_TOTAL_PATCHES = useVolumetric3D ? 12000 : 24000;
   let patchBudget = MAX_TOTAL_PATCHES;
 
   const evalSubTriangle = (
@@ -1209,7 +1477,10 @@ export function computeStepDeviationAnalysis(
         let my = (ay + by) * 0.5;
         const mz = (az + bz) * 0.5;
         // On revolved lathe surfaces, preserve exact cylindrical radius on circumferential chords (zero sagitta!)
-        if (isLathe) {
+        const hasLaterSetups = setupIdx < simulation.setups.length - 1;
+  let useVolumetric3D = false;
+
+  if (isLathe) {
           const rA = Math.hypot(ax, ay);
           const rB = Math.hypot(bx, by);
           const rCur = Math.hypot(mx, my);
@@ -1316,6 +1587,7 @@ export function computeStepDeviationAnalysis(
     }
   };
 
+  // Pass 1: rasterize CAD target top surfaces so overhang/underside checks and direct-diff maps see the full solid.
   for (let t = 0; t < triCount; t++) {
     const i0 = idx ? idx[t * 3] * 3 : t * 9;
     const i1 = idx ? idx[t * 3 + 1] * 3 : t * 9 + 3;
@@ -1347,6 +1619,31 @@ export function computeStepDeviationAnalysis(
     const fnz = al > 1e-6 ? anz / al : gz;
 
     rasterizeRawTri(x0, y0, z0, x1, y1, z1, x2, y2, z2, fnx, fny, fnz);
+  }
+
+  // Pass 2: evaluate subdivided surface patches against the machined solid / heightfield.
+  for (let t = 0; t < triCount; t++) {
+    const i0 = idx ? idx[t * 3] * 3 : t * 9;
+    const i1 = idx ? idx[t * 3 + 1] * 3 : t * 9 + 3;
+    const i2 = idx ? idx[t * 3 + 2] * 3 : t * 9 + 6;
+    if (i0 + 2 >= pos.length || i1 + 2 >= pos.length || i2 + 2 >= pos.length) continue;
+
+    const x0 = pos[i0], y0 = pos[i0 + 1], z0 = pos[i0 + 2];
+    const x1 = pos[i1], y1 = pos[i1 + 1], z1 = pos[i1 + 2];
+    const x2 = pos[i2], y2 = pos[i2 + 1], z2 = pos[i2 + 2];
+
+    const ax = x1 - x0, ay = y1 - y0, az = z1 - z0;
+    const bx = x2 - x0, by = y2 - y0, bz = z2 - z0;
+    const crx = ay * bz - az * by;
+    const cry = az * bx - ax * bz;
+    const crz = ax * by - ay * bx;
+    const crLen = Math.hypot(crx, cry, crz) || 1;
+    const gx = crx / crLen, gy = cry / crLen, gz = crz / crLen;
+
+    const n0x = hasNorms ? norm[i0] : gx, n0y = hasNorms ? norm[i0 + 1] : gy, n0z = hasNorms ? norm[i0 + 2] : gz;
+    const n1x = hasNorms ? norm[i1] : gx, n1y = hasNorms ? norm[i1 + 1] : gy, n1z = hasNorms ? norm[i1 + 2] : gz;
+    const n2x = hasNorms ? norm[i2] : gx, n2y = hasNorms ? norm[i2 + 1] : gy, n2z = hasNorms ? norm[i2 + 2] : gz;
+
     evalSubTriangle(x0, y0, z0, n0x, n0y, n0z, x1, y1, z1, n1x, n1y, n1z, x2, y2, z2, n2x, n2y, n2z, 0);
   }
 
