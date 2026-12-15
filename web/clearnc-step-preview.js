@@ -1230,6 +1230,9 @@ export function computeStepDeviationAnalysis(
     } else {
     const heights = decodeInt16HeightGrid(M.final_z_b64, M.height_scale || 0.01, M.final_z);
     if (!heights || !M.nx || !M.ny || !M.stock_min || !M.stock_max) return empty;
+    const bottomHeights = (M.bottom_z_b64 || M.bottom_z)
+      ? decodeInt16HeightGrid(M.bottom_z_b64, M.height_scale || 0.01, M.bottom_z)
+      : null;
 
     const [xMin, yMin, zMin] = M.stock_min;
     const [xMax, yMax] = M.stock_max;
@@ -1343,6 +1346,14 @@ export function computeStepDeviationAnalysis(
       return heights[iy * nxG + ix];
     };
 
+    const sampleBottomCell = (x, y) => {
+      if (!bottomHeights) return zMin;
+      const ix = Math.floor((x - xMin) / dx);
+      const iy = Math.floor((y - yMin) / dy);
+      if (ix < 0 || ix >= nxG || iy < 0 || iy >= nyG) return zMin;
+      return bottomHeights[iy * nxG + ix];
+    };
+
     const sampleBestNear = (x, y, targetZ) => {
       const ix0 = Math.floor((x - xMin) / dx);
       const iy0 = Math.floor((y - yMin) / dy);
@@ -1406,11 +1417,27 @@ export function computeStepDeviationAnalysis(
         sampleCell(cx + ux * eps * 0.65, cy + uy * eps * 0.65),
         sampleCell(cx + ux * eps * 1.25, cy + uy * eps * 1.25)
       );
+      const zInBot = bottomHeights
+        ? Math.min(
+            sampleBottomCell(cx - ux * eps * 0.5, cy - uy * eps * 0.5),
+            sampleBottomCell(cx - ux * eps, cy - uy * eps),
+            sampleBottomCell(cx - ux * eps * 1.5, cy - uy * eps * 1.5)
+          )
+        : zMin;
+      const zOutBot = bottomHeights
+        ? Math.max(
+            sampleBottomCell(cx + ux * eps * 0.65, cy + uy * eps * 0.65),
+            sampleBottomCell(cx + ux * eps * 1.25, cy + uy * eps * 1.25)
+          )
+        : zMin;
 
       if (zIn < cz - effectiveTol) {
         return { status: 'overcut', delta: zIn - cz, zone: `Wall near (${cx.toFixed(1)}, ${cy.toFixed(1)}, Z=${cz.toFixed(1)})mm` };
       }
-      if (zOut > cz + effectiveTol) {
+      if (bottomHeights && zInBot > cz + effectiveTol) {
+        return { status: 'overcut', delta: cz - zInBot, zone: `Underside wall near (${cx.toFixed(1)}, ${cy.toFixed(1)}, Z=${cz.toFixed(1)})mm` };
+      }
+      if (zOut > cz + effectiveTol && zOutBot < cz - effectiveTol) {
         if (hasLaterSetups) {
           if (cz < jawTopZ + effectiveTol) {
             return { status: 'op2', delta: 0, zone: 'Vise jaw grip (next setup)' };
