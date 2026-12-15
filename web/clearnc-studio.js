@@ -435,11 +435,15 @@ export function buildAccountMenuModel(opts = {}) {
     multiTenant = false,
     orgName = '',
     wsState = 'disconnected',
+    theme = 'dark',
+    mode = 'edit',
   } = opts;
   const safeUser = user && typeof user === 'object' ? user : {};
   const userName = String(safeUser.name || safeUser.email || 'Account').trim();
   const userEmail = String(safeUser.email || '').trim();
   const initials = getUserInitials(safeUser);
+  const resolvedTheme = theme === 'light' ? 'light' : 'dark';
+  const resolvedMode = mode === 'view' ? 'view' : 'edit';
   const syncLabel =
     wsState === 'connected'
       ? 'Live sync connected'
@@ -469,6 +473,107 @@ export function buildAccountMenuModel(opts = {}) {
     activeTeamId: activeTeamId || null,
     canManageMembers: Boolean(multiTenant && (activeTeamId || teamList.length > 0)),
     showCreateTeam: Boolean(multiTenant),
+    theme: resolvedTheme,
+    themeToggleLabel: resolvedTheme === 'light' ? 'Switch to Dark Theme' : 'Switch to Light Theme',
+    mode: resolvedMode,
+    isViewMode: resolvedMode === 'view',
+  };
+}
+
+/**
+ * Resolve the single unified top-bar status pill from compile status and formal
+ * safety certification state. Priority:
+ *   1. Compiling / Pending -> busy spinner + "Compiling…"
+ *   2. Crashes / Compile Errors -> red pill -> click opens Diagnostics
+ *   3. Certifying -> busy spinner + "Certifying…"
+ *   4. Certification Failed -> red pill -> click opens Diagnostics
+ *   5. Warnings -> amber pill ("N warnings") -> click opens Diagnostics
+ *   6. Certified & Clean -> green pill ("Certified" / "Safety Certified") -> click opens Cert Modal
+ *   7. Valid / Clean -> green pill ("Valid") -> click triggers/views Cert Modal
+ *   8. Idle / Ready / Offline -> quiet pill ("Ready" / "Offline Mode") -> click triggers/views Cert Modal
+ */
+export function resolveUnifiedStatusState(opts = {}) {
+  const {
+    compileState = 'idle',
+    statusText = 'Ready',
+    statusCls = '',
+    certBadge = null,
+    certifying = false,
+  } = opts;
+
+  const safeStatusText = String(statusText || 'Ready').trim() || 'Ready';
+  const badge = certBadge && typeof certBadge === 'object'
+    ? certBadge
+    : { state: 'idle', label: 'Cert Ready', title: 'Compile a valid program to run formal safety certification' };
+
+  let kind = 'idle';
+  let label = safeStatusText;
+  let icon = '◆';
+  let clickAction = 'cert-modal';
+
+  if (compileState === 'compiling' || compileState === 'pending') {
+    kind = 'busy';
+    label = 'Compiling…';
+    icon = '';
+    clickAction = 'diagnostics';
+  } else if (statusCls === 'is-error') {
+    kind = 'error';
+    label = safeStatusText;
+    icon = '⚠';
+    clickAction = 'diagnostics';
+  } else if (certifying || badge.state === 'certifying') {
+    kind = 'busy';
+    label = 'Certifying…';
+    icon = '';
+    clickAction = 'cert-modal';
+  } else if (badge.state === 'failed') {
+    kind = 'error';
+    label = 'Cert Failed';
+    icon = '⚠';
+    clickAction = 'diagnostics';
+  } else if (statusCls === 'is-warn') {
+    kind = 'warn';
+    label = safeStatusText.replace(/^Valid\s*[·•-]\s*/i, '') || safeStatusText;
+    icon = '⚠';
+    clickAction = 'diagnostics';
+  } else if (badge.state === 'lean4') {
+    kind = 'certified';
+    label = 'Certified';
+    icon = '✓';
+    clickAction = 'cert-modal';
+  } else if (badge.state === 'wasm_gate') {
+    kind = 'certified';
+    label = 'Safety Certified';
+    icon = '✓';
+    clickAction = 'cert-modal';
+  } else if (statusCls === 'is-ok') {
+    kind = 'ok';
+    label = 'Valid';
+    icon = '✓';
+    clickAction = 'cert-modal';
+  } else {
+    kind = 'idle';
+    label = safeStatusText;
+    icon = '◆';
+    clickAction = 'cert-modal';
+  }
+
+  const certSummary = badge.title || badge.label || 'Cert Ready';
+  const actionHint =
+    clickAction === 'diagnostics'
+      ? 'Click to open Diagnostics'
+      : 'Click for Safety Certification details';
+  const title = `Compile: ${safeStatusText} · Safety: ${certSummary} (${actionHint})`;
+  const ariaLabel = icon ? `${label} — ${actionHint}` : `${label}`;
+
+  return {
+    kind,
+    label,
+    icon,
+    certState: badge.state || 'idle',
+    clickAction,
+    title,
+    ariaLabel,
   };
 }
 
@@ -665,6 +770,8 @@ export class ClearNCStudioElement extends HTMLElement {
     this._safeRestartBlocks = null;
     this._preserveVizResOnNextFlush = false;
     this._compileState = 'idle'; // 'idle' | 'pending' | 'compiling'
+    this._statusText = 'Ready';
+    this._statusCls = '';
     this._dirtyPanels = {
       visualize: false,
       timeline: false,
@@ -1058,6 +1165,7 @@ export class ClearNCStudioElement extends HTMLElement {
     }
     this._stageNames = names;
     if (names.length < 2) {
+      if (this.stageControlsEl) this.stageControlsEl.style.display = 'none';
       this.stageExportSelectEl.style.display = 'none';
       if (this.stageRecoveryWrapEl) this.stageRecoveryWrapEl.style.display = 'none';
       this._closeStageRecoveryPopover();
@@ -1088,6 +1196,7 @@ export class ClearNCStudioElement extends HTMLElement {
     const valid = options.some((o) => o.val === prev);
     this._stageExportFilter = valid ? prev : 'all';
     this.stageExportSelectEl.value = this._stageExportFilter;
+    if (this.stageControlsEl) this.stageControlsEl.style.display = '';
     this.stageExportSelectEl.style.display = '';
     if (this.stageRecoveryWrapEl) this.stageRecoveryWrapEl.style.display = '';
     this._syncStageRecoveryUi();
@@ -1787,7 +1896,6 @@ export class ClearNCStudioElement extends HTMLElement {
             <button type="button" class="btn btn-files is-active" data-action="toggle-sidebar" aria-pressed="true" title="Toggle Local Workspace &amp; Files Sidebar">
               &#9776; Files <span class="btn-files-badge" data-el="files-count-badge">0</span>
             </button>
-            <a class="btn btn-docs" href="./index.html" title="Back to ClearNC Documentation &amp; Tutorial"><svg class="icon-left" width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M6.7 12.3 2.9 8.5 15 8.5 15 7.5 2.9 7.5 6.7 3.7 6 3 1 8 6 13z"/></svg><span>Docs &amp; Tutorial</span></a>
             <div class="brand">
               <span>ClearNC</span>
               <span class="brand-sub">Studio</span>
@@ -1822,45 +1930,34 @@ export class ClearNCStudioElement extends HTMLElement {
               </div>
             </div>
 
-            <button type="button" class="btn btn-ide" data-action="ide-find" title="Find &amp; Replace in program (Ctrl+F / Ctrl+H)">Find</button>
             <button type="button" class="btn btn-ide" data-action="open-tools-setup" title="Manage Tool Crib (T/H/D offsets), Material/Stock/Workholding &amp; STEP Provider">Tools &amp; Setup</button>
           </div>
 
           <div class="toolbar-group toolbar-group-right">
-            <select class="btn btn-ide" data-el="stage-export" style="display:none;" aria-label="Multi-stage export filter" title="Export all stages, a single stage, or resume from a stage"></select>
-            <div class="stage-recovery-wrap" data-el="stage-recovery-wrap" style="display:none;">
-              <button type="button" class="btn btn-ide" data-action="toggle-stage-recovery" aria-expanded="false" title="Per-stage recovery overrides: skip facing/ops or set pre-machined Z (already_at_z) / uneven stock top">Recovery</button>
-              <div class="stage-recovery-popover" data-el="stage-recovery-popover" hidden>
-                <div class="stage-recovery-head">
-                  <span>Multi-Stage Recovery</span>
-                  <button type="button" class="btn btn-xs" data-action="reset-stage-recovery" title="Clear all per-stage recovery overrides">Reset</button>
-                </div>
-                <div class="stage-recovery-list" data-el="stage-recovery-list"></div>
-              </div>
+            <div class="segmented segmented-layout" role="group" aria-label="Workspace Layout" title="Switch between Code, Split, or Visual layout">
+              <button type="button" data-layout-btn="code" aria-pressed="false" title="Code only" aria-label="Code only">
+                <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="1.6"/><path d="M5 6h6M5 8.5h4.5M5 11h5.5"/></svg>
+              </button>
+              <button type="button" data-layout-btn="both" class="active" aria-pressed="true" title="Split Code &amp; Visual" aria-label="Split Code &amp; Visual">
+                <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="1.6"/><line x1="8" y1="2.5" x2="8" y2="13.5"/></svg>
+              </button>
+              <button type="button" data-layout-btn="visual" aria-pressed="false" title="Visual full width" aria-label="Visual full width">
+                <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="1.6"/><path d="M8 5.2l3 1.7v3.4L8 12l-3-1.7V6.9l3-1.7z"/></svg>
+              </button>
             </div>
 
-            <div class="segmented" role="group" aria-label="Workspace Layout" title="Switch between Code, Both, or Visualization layout">
-              <button type="button" data-layout-btn="code" aria-pressed="false" title="Show Code Editor only">Code</button>
-              <button type="button" data-layout-btn="both" class="active" aria-pressed="true" title="Show Code and Visualization side by side">Both</button>
-              <button type="button" data-layout-btn="visual" aria-pressed="false" title="Show Visualization &amp; Panels full width">Visual</button>
-            </div>
-
-            <div class="segmented" role="group" aria-label="Studio Mode">
-              <button type="button" data-mode-btn="edit" class="active">Edit</button>
-              <button type="button" data-mode-btn="view">View</button>
-            </div>
-
-            <button type="button" class="btn btn-icon" data-action="theme" title="Switch to light theme" aria-label="Switch to light theme"><svg class="icon-sun" width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M7.5 1H8.5V3.5H7.5z"/><path d="M10.8 3.4H13.3V4.4H10.8z" transform="rotate(-45 12.041 3.923)"/><path d="M12.5 7.5H15V8.5H12.5z"/><path d="M11.6 10.8H12.6V13.3H11.6z" transform="rotate(-45 12.075 12.04)"/><path d="M7.5 12.5H8.5V15H7.5z"/><path d="M2.7 11.6H5.2V12.6H2.7z" transform="rotate(-45 3.96 12.078)"/><path d="M1 7.5H3.5V8.5H1z"/><path d="M3.4 2.7H4.4V5.2H3.4z" transform="rotate(-45 3.925 3.961)"/><path d="M8,6c1.1,0,2,0.9,2,2s-0.9,2-2,2S6,9.1,6,8S6.9,6,8,6 M8,5C6.3,5,5,6.3,5,8s1.3,3,3,3s3-1.3,3-3S9.7,5,8,5z"/></svg><svg class="icon-moon" width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M7.2,2.3c-1,4.4,1.7,8.7,6.1,9.8c0.1,0,0.1,0,0.2,0c-1.1,1.2-2.7,1.8-4.3,1.8c-0.1,0-0.2,0-0.2,0C5.6,13.8,3,11,3.2,7.7 C3.2,5.3,4.8,3.1,7.2,2.3 M8,1L8,1C4.1,1.6,1.5,5.3,2.1,9.1c0.6,3.3,3.4,5.8,6.8,5.9c0.1,0,0.2,0,0.3,0c2.3,0,4.4-1.1,5.8-3 c0.2-0.2,0.1-0.6-0.1-0.7c-0.1-0.1-0.2-0.1-0.3-0.1c-3.9-0.3-6.7-3.8-6.4-7.6C8.3,3,8.4,2.4,8.6,1.8c0.1-0.3,0-0.6-0.3-0.7 C8.1,1,8.1,1,8,1z"/></svg></button>
-            <button type="button" class="btn btn-ide btn-review-trigger" data-action="open-review" title="Opt-in diagnostic report &amp; GitHub review submission">Review</button>
-            <button type="button" class="cert-status-badge" data-el="cert-badge" data-cert-state="idle" title="Formal safety certification status">
-              <span class="cert-badge-icon" aria-hidden="true">&#9670;</span>
-              <span class="cert-badge-spinner" aria-hidden="true"></span>
-              <span class="cert-badge-text" data-el="cert-badge-text">Cert Ready</span>
+            <button type="button" class="unified-status-pill" data-el="unified-status-pill" data-status-kind="idle" data-cert-state="idle" data-click-action="cert-modal" title="Compile: Ready · Safety: Compile a valid program to run formal safety certification (Click for Safety Certification details)" aria-label="Ready — Click for Safety Certification details">
+              <span class="unified-status-icon" data-el="unified-status-icon" aria-hidden="true">&#9670;</span>
+              <span class="unified-status-spinner" aria-hidden="true"></span>
+              <span class="unified-status-text" data-el="unified-status-text">Ready</span>
             </button>
-            <span class="status-pill" data-el="status"><span class="dot"></span><span class="status-spinner" aria-hidden="true"></span><span class="status-text">Ready</span></span>
           </div>
 
           <div class="toolbar-group toolbar-account-group">
+            <button type="button" class="btn btn-icon toolbar-theme-btn" data-action="theme" title="Switch to light theme" aria-label="Switch to light theme"><svg class="icon-sun" width="15" height="15" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M7.5 1H8.5V3.5H7.5z"/><path d="M10.8 3.4H13.3V4.4H10.8z" transform="rotate(-45 12.041 3.923)"/><path d="M12.5 7.5H15V8.5H12.5z"/><path d="M11.6 10.8H12.6V13.3H11.6z" transform="rotate(-45 12.075 12.04)"/><path d="M7.5 12.5H8.5V15H7.5z"/><path d="M2.7 11.6H5.2V12.6H2.7z" transform="rotate(-45 3.96 12.078)"/><path d="M1 7.5H3.5V8.5H1z"/><path d="M3.4 2.7H4.4V5.2H3.4z" transform="rotate(-45 3.925 3.961)"/><path d="M8,6c1.1,0,2,0.9,2,2s-0.9,2-2,2S6,9.1,6,8S6.9,6,8,6 M8,5C6.3,5,5,6.3,5,8s1.3,3,3,3s3-1.3,3-3S9.7,5,8,5z"/></svg><svg class="icon-moon" width="15" height="15" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M7.2,2.3c-1,4.4,1.7,8.7,6.1,9.8c0.1,0,0.1,0,0.2,0c-1.1,1.2-2.7,1.8-4.3,1.8c-0.1,0-0.2,0-0.2,0C5.6,13.8,3,11,3.2,7.7 C3.2,5.3,4.8,3.1,7.2,2.3 M8,1L8,1C4.1,1.6,1.5,5.3,2.1,9.1c0.6,3.3,3.4,5.8,6.8,5.9c0.1,0,0.2,0,0.3,0c2.3,0,4.4-1.1,5.8-3 c0.2-0.2,0.1-0.6-0.1-0.7c-0.1-0.1-0.2-0.1-0.3-0.1c-3.9-0.3-6.7-3.8-6.4-7.6C8.3,3,8.4,2.4,8.6,1.8c0.1-0.3,0-0.6-0.3-0.7 C8.1,1,8.1,1,8,1z"/></svg></button>
+            <a class="btn btn-icon btn-help" href="./index.html" target="_blank" rel="noopener noreferrer" data-action="open-docs-help" title="Docs &amp; Tutorial (opens in new tab)" aria-label="Docs &amp; Tutorial">
+              <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="6.5"/><path d="M6.2 6.2a1.9 1.9 0 0 1 3.6.7c0 1.2-1.8 1.5-1.8 2.6"/><circle cx="8" cy="11.7" r="0.65" fill="currentColor" stroke="none"/></svg>
+            </a>
             <button type="button" class="btn-cloud-signin" data-el="cloud-signin-btn" data-action="open-cloud-auth" style="display:none;" title="Sign in or create an account for Cloud Sync &amp; Team folders">Sign In</button>
             <button type="button" class="team-account-btn" data-el="team-user-chip" data-action="toggle-account-menu" aria-haspopup="menu" aria-expanded="false" aria-label="Account and company menu" style="display:none;">
               <span class="team-avatar" data-el="team-avatar">TM</span>
@@ -2139,6 +2236,19 @@ export class ClearNCStudioElement extends HTMLElement {
                   <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="diagnostics">
                     Diagnostics <span class="tab-badge is-clean" data-badge="diagnostics">0</span>
                   </button>
+                </div>
+                <div class="panel-tabs-stage-controls" data-el="stage-controls" style="display:none;">
+                  <select class="btn btn-ide panel-stage-select" data-el="stage-export" style="display:none;" aria-label="Multi-stage export filter" title="Export all stages, a single stage, or resume from a stage"></select>
+                  <div class="stage-recovery-wrap" data-el="stage-recovery-wrap" style="display:none;">
+                    <button type="button" class="btn btn-ide panel-stage-btn" data-action="toggle-stage-recovery" aria-expanded="false" title="Per-stage recovery overrides: skip facing/ops or set pre-machined Z (already_at_z) / uneven stock top">Recovery</button>
+                    <div class="stage-recovery-popover" data-el="stage-recovery-popover" hidden>
+                      <div class="stage-recovery-head">
+                        <span>Multi-Stage Recovery</span>
+                        <button type="button" class="btn btn-xs" data-action="reset-stage-recovery" title="Clear all per-stage recovery overrides">Reset</button>
+                      </div>
+                      <div class="stage-recovery-list" data-el="stage-recovery-list"></div>
+                    </div>
+                  </div>
                 </div>
               </div>
 
@@ -2475,6 +2585,7 @@ export class ClearNCStudioElement extends HTMLElement {
     this.machinePopoverListEl = q('[data-el="machine-popover-list"]');
     this.downloadGcodeBtnEl = q('[data-action="download-gcode"]');
     this.optStopBtnEl = q('[data-action="toggle-opt-stop"]');
+    this.stageControlsEl = q('[data-el="stage-controls"]');
     this.stageExportSelectEl = q('[data-el="stage-export"]');
     this.stageRecoveryWrapEl = q('[data-el="stage-recovery-wrap"]');
     this.stageRecoveryBtnEl = q('[data-action="toggle-stage-recovery"]');
@@ -2482,6 +2593,9 @@ export class ClearNCStudioElement extends HTMLElement {
     this.stageRecoveryListEl = q('[data-el="stage-recovery-list"]');
     this.stageRecoveryResetBtnEl = q('[data-action="reset-stage-recovery"]');
     this.probeToggleEl = q('[data-el="probe-toggle"]');
+    this.unifiedStatusPillEl = q('[data-el="unified-status-pill"]');
+    this.unifiedStatusIconEl = q('[data-el="unified-status-icon"]');
+    this.unifiedStatusTextEl = q('[data-el="unified-status-text"]');
     this.certBadgeEl = q('[data-el="cert-badge"]');
     this.certBadgeIconEl = q('.cert-badge-icon');
     this.certBadgeTextEl = q('[data-el="cert-badge-text"]');
@@ -2608,11 +2722,11 @@ export class ClearNCStudioElement extends HTMLElement {
       this._syncSidebarVisibility();
     });
 
-    // IDE quick toolbar actions (Find & Tools/Setup; Format runs on Shift+Alt+F and Ctrl+S)
-    sr.querySelector('[data-action="ide-find"]').addEventListener('click', () => {
+    // IDE quick toolbar actions (Find lives in editor tab bar via delegated click; Format runs on Shift+Alt+F and Ctrl+S)
+    sr.querySelector('[data-action="ide-find"]')?.addEventListener('click', () => {
       this.editor?.openFind?.();
     });
-    sr.querySelector('[data-action="open-tools-setup"]').addEventListener('click', () => {
+    sr.querySelector('[data-action="open-tools-setup"]')?.addEventListener('click', () => {
       this._openToolsAndSetupModal('crib');
     });
     sr.querySelectorAll('[data-action="ws-import-step"]').forEach((btn) => {
@@ -2819,6 +2933,12 @@ export class ClearNCStudioElement extends HTMLElement {
       }
     });
     this.editorTabsBarEl.addEventListener('click', async (e) => {
+      const findBtn = e.target.closest('[data-action="ide-find"]');
+      if (findBtn) {
+        e.stopPropagation();
+        this.editor?.openFind?.();
+        return;
+      }
       const lockBtn = e.target.closest('[data-action="team-toggle-lock"]');
       if (lockBtn && this._teamMode) {
         e.stopPropagation();
@@ -3071,8 +3191,8 @@ export class ClearNCStudioElement extends HTMLElement {
       });
     });
 
-    // Theme toggle
-    this.themeBtnEl.addEventListener('click', () => {
+    // Theme toggle (offline/signed-out top bar fallback; signed-in users also have it in RA menu)
+    this.themeBtnEl?.addEventListener('click', () => {
       const next = this._theme === 'dark' ? 'light' : 'dark';
       this._saveTheme(next);
       this.theme = next;
@@ -3108,21 +3228,43 @@ export class ClearNCStudioElement extends HTMLElement {
       this._clearTraceSelection();
     });
 
-    // Certification badge opens Formal Safety Certification detail modal
+    // Unified status pill: errors/warnings open Diagnostics; clean/certified opens Safety Certification details
+    this.unifiedStatusPillEl?.addEventListener('click', () => {
+      const action = this.unifiedStatusPillEl.dataset.clickAction || 'cert-modal';
+      if (action === 'diagnostics') {
+        if (this._layout === 'code') {
+          this._layout = 'both';
+          this._applyLayout({ save: true });
+        }
+        this._switchTab('diagnostics');
+      } else if (
+        !this.lastCertification &&
+        !this.lastCompile?.gcode_verification &&
+        this.lastCompile?.gcode &&
+        !this._certifying
+      ) {
+        this.certifyNow();
+      } else {
+        this._openCertificationModal();
+      }
+    });
+
+    // Legacy guarded bindings (for embedder compatibility if custom markup includes old elements)
     this.certBadgeEl?.addEventListener('click', () => {
       this._openCertificationModal();
     });
 
-    // Status pill clicks straight to Diagnostics tab
-    this.statusPillEl.style.cursor = 'pointer';
-    this.statusPillEl.title = 'Click to view safety diagnostics';
-    this.statusPillEl.addEventListener('click', () => {
-      if (this._layout === 'code') {
-        this._layout = 'both';
-        this._applyLayout({ save: true });
-      }
-      this._switchTab('diagnostics');
-    });
+    if (this.statusPillEl) {
+      this.statusPillEl.style.cursor = 'pointer';
+      this.statusPillEl.title = 'Click to view safety diagnostics';
+      this.statusPillEl.addEventListener('click', () => {
+        if (this._layout === 'code') {
+          this._layout = 'both';
+          this._applyLayout({ save: true });
+        }
+        this._switchTab('diagnostics');
+      });
+    }
 
     // Tabs
     sr.querySelectorAll('.tab-btn').forEach((btn) => {
@@ -4406,12 +4548,18 @@ export class ClearNCStudioElement extends HTMLElement {
     this.rootEl.dataset.mode = this._mode;
     this.rootEl.dataset.theme = this._theme;
     const themeLabel = this._theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme';
-    this.themeBtnEl.title = themeLabel;
-    this.themeBtnEl.setAttribute('aria-label', themeLabel);
+    if (this.themeBtnEl) {
+      this.themeBtnEl.title = themeLabel;
+      this.themeBtnEl.setAttribute('aria-label', themeLabel);
+    }
 
     this.shadowRoot.querySelectorAll('[data-mode-btn]').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.modeBtn === this._mode);
     });
+
+    if (this._accountMenuOpen) {
+      this._renderAccountMenuContents();
+    }
 
     // Hide edit-only toolbar controls in View mode for clean HMI presentation
     const hideInView = this._mode === 'view';
@@ -5003,8 +5151,15 @@ export class ClearNCStudioElement extends HTMLElement {
   }
 
   _setStatus(text, cls) {
-    this.statusTextEl.textContent = text;
-    this.statusPillEl.className = `status-pill ${cls || ''}`.trim();
+    this._statusText = text || 'Ready';
+    this._statusCls = cls || '';
+    if (this.statusTextEl) {
+      this.statusTextEl.textContent = this._statusText;
+    }
+    if (this.statusPillEl) {
+      this.statusPillEl.className = `status-pill ${this._statusCls}`.trim();
+    }
+    this._updateUnifiedStatusPill();
     this._syncMobileChrome();
   }
 
@@ -8043,6 +8198,7 @@ export class ClearNCStudioElement extends HTMLElement {
       </div>
       <div class="editor-tabs-right">
         <span class="editor-save-pill" data-el="editor-save-pill"></span>
+        <button type="button" class="editor-find-btn" data-action="ide-find" title="Find &amp; Replace (Ctrl+F / Ctrl+H)" aria-label="Find &amp; Replace"><svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="M10.4 10.4L14 14"/></svg></button>
       </div>
     `;
     this._renderSaveIndicator();
@@ -8370,28 +8526,58 @@ export class ClearNCStudioElement extends HTMLElement {
     });
   }
 
+  _updateUnifiedStatusPill() {
+    if (!this.unifiedStatusPillEl) return;
+    const certBadge = formatCertificationBadgeState(this.lastCertification, {
+      certifying: this._certifying,
+      gcodeVerification: this.lastCompile?.gcode_verification || null,
+      hasGcode: Boolean(this.lastCompile?.gcode),
+      online: this.online,
+    });
+    const state = resolveUnifiedStatusState({
+      compileState: this._compileState,
+      statusText: this._statusText,
+      statusCls: this._statusCls,
+      certBadge,
+      certifying: this._certifying,
+    });
+    this.unifiedStatusPillEl.dataset.statusKind = state.kind;
+    this.unifiedStatusPillEl.dataset.certState = state.certState;
+    this.unifiedStatusPillEl.dataset.clickAction = state.clickAction;
+    this.unifiedStatusPillEl.title = state.title;
+    this.unifiedStatusPillEl.setAttribute('aria-label', state.ariaLabel);
+    if (this.unifiedStatusIconEl) {
+      this.unifiedStatusIconEl.textContent = state.icon;
+    }
+    if (this.unifiedStatusTextEl) {
+      this.unifiedStatusTextEl.textContent = state.label;
+    }
+  }
+
   _updateCertificationBadge() {
-    if (!this.certBadgeEl || !this.certBadgeTextEl) return;
     const badge = formatCertificationBadgeState(this.lastCertification, {
       certifying: this._certifying,
       gcodeVerification: this.lastCompile?.gcode_verification || null,
       hasGcode: Boolean(this.lastCompile?.gcode),
       online: this.online,
     });
-    this.certBadgeEl.dataset.certState = badge.state;
-    this.certBadgeEl.title = badge.title;
-    this.certBadgeTextEl.textContent = badge.label;
-    if (this.certBadgeIconEl) {
-      if (badge.state === 'lean4' || badge.state === 'wasm_gate') {
-        this.certBadgeIconEl.innerHTML = '&#10003;';
-      } else if (badge.state === 'failed') {
-        this.certBadgeIconEl.innerHTML = '&#9888;';
-      } else if (badge.state === 'unsupported') {
-        this.certBadgeIconEl.innerHTML = '&#8212;';
-      } else {
-        this.certBadgeIconEl.innerHTML = '&#9670;';
+    if (this.certBadgeEl && this.certBadgeTextEl) {
+      this.certBadgeEl.dataset.certState = badge.state;
+      this.certBadgeEl.title = badge.title;
+      this.certBadgeTextEl.textContent = badge.label;
+      if (this.certBadgeIconEl) {
+        if (badge.state === 'lean4' || badge.state === 'wasm_gate') {
+          this.certBadgeIconEl.innerHTML = '&#10003;';
+        } else if (badge.state === 'failed') {
+          this.certBadgeIconEl.innerHTML = '&#9888;';
+        } else if (badge.state === 'unsupported') {
+          this.certBadgeIconEl.innerHTML = '&#8212;';
+        } else {
+          this.certBadgeIconEl.innerHTML = '&#9670;';
+        }
       }
     }
+    this._updateUnifiedStatusPill();
     this._syncMobileChrome();
   }
 
@@ -8730,6 +8916,7 @@ export class ClearNCStudioElement extends HTMLElement {
     this.wsSidebarEl?.setAttribute('aria-label', 'Local Workspace Files');
     this._closeAccountMenu({ restoreFocus: false });
     if (this.teamUserChipEl) this.teamUserChipEl.style.display = 'none';
+    this._syncThemeButtonVisibility();
     if (this.cloudSignInBtnEl) {
       this.cloudSignInBtnEl.style.display = 'inline-flex';
       this.cloudSignInBtnEl.innerHTML = this._pendingInvite?.valid
@@ -8776,6 +8963,7 @@ export class ClearNCStudioElement extends HTMLElement {
     }
     delete this.rootEl.dataset.cloudGuest;
     if (this.cloudSignInBtnEl) this.cloudSignInBtnEl.style.display = 'none';
+    this._syncThemeButtonVisibility();
 
     this.wsSidebarEl?.setAttribute(
       'aria-label',
@@ -9031,6 +9219,7 @@ export class ClearNCStudioElement extends HTMLElement {
     `;
     this.teamAuthGateEl.classList.add('visible');
     if (this.teamUserChipEl) this.teamUserChipEl.style.display = 'none';
+    this._syncThemeButtonVisibility();
 
     const devForm = this.teamAuthGateEl.querySelector('[data-el="team-dev-auth-form"]');
     if (devForm) {
@@ -9438,12 +9627,19 @@ export class ClearNCStudioElement extends HTMLElement {
     this._syncMobileChrome();
   }
 
+  _syncThemeButtonVisibility() {
+    if (this.themeBtnEl) {
+      this.themeBtnEl.style.display = this._teamUser ? 'none' : '';
+    }
+  }
+
   _renderTeamUserChip() {
     if (!this.teamUserChipEl || !this._teamUser) return;
     const user = this._teamUser;
     const orgName = this.teamClient?.orgName || this._teamConfig?.orgName || 'ClearNC Cloud';
     const initials = getUserInitials(user);
     this.teamUserChipEl.style.display = 'inline-flex';
+    this._syncThemeButtonVisibility();
     if (this.teamAvatarEl) this.teamAvatarEl.textContent = initials;
     this.teamUserChipEl.setAttribute(
       'aria-label',
@@ -9512,6 +9708,8 @@ export class ClearNCStudioElement extends HTMLElement {
       multiTenant: Boolean(this._cloudMultiTenant),
       orgName,
       wsState: this.teamClient?.wsState || 'disconnected',
+      theme: this._theme,
+      mode: this._mode,
     });
   }
 
@@ -9521,6 +9719,12 @@ export class ClearNCStudioElement extends HTMLElement {
     const model = this._buildAccountMenuModel();
     const checkSvg =
       '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.2 8.4l3.1 3.1 6.5-6.8"/></svg>';
+    const sunSvg =
+      '<svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M7.5 1H8.5V3.5H7.5z"/><path d="M10.8 3.4H13.3V4.4H10.8z" transform="rotate(-45 12.041 3.923)"/><path d="M12.5 7.5H15V8.5H12.5z"/><path d="M11.6 10.8H12.6V13.3H11.6z" transform="rotate(-45 12.075 12.04)"/><path d="M7.5 12.5H8.5V15H7.5z"/><path d="M2.7 11.6H5.2V12.6H2.7z" transform="rotate(-45 3.96 12.078)"/><path d="M1 7.5H3.5V8.5H1z"/><path d="M3.4 2.7H4.4V5.2H3.4z" transform="rotate(-45 3.925 3.961)"/><path d="M8,6c1.1,0,2,0.9,2,2s-0.9,2-2,2S6,9.1,6,8S6.9,6,8,6 M8,5C6.3,5,5,6.3,5,8s1.3,3,3,3s3-1.3,3-3S9.7,5,8,5z"/></svg>';
+    const moonSvg =
+      '<svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M7.2,2.3c-1,4.4,1.7,8.7,6.1,9.8c0.1,0,0.1,0,0.2,0c-1.1,1.2-2.7,1.8-4.3,1.8c-0.1,0-0.2,0-0.2,0C5.6,13.8,3,11,3.2,7.7 C3.2,5.3,4.8,3.1,7.2,2.3 M8,1L8,1C4.1,1.6,1.5,5.3,2.1,9.1c0.6,3.3,3.4,5.8,6.8,5.9c0.1,0,0.2,0,0.3,0c2.3,0,4.4-1.1,5.8-3 c0.2-0.2,0.1-0.6-0.1-0.7c-0.1-0.1-0.2-0.1-0.3-0.1c-3.9-0.3-6.7-3.8-6.4-7.6C8.3,3,8.4,2.4,8.6,1.8c0.1-0.3,0-0.6-0.3-0.7 C8.1,1,8.1,1,8,1z"/></svg>';
+    const reviewSvg =
+      '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3.5h10v7.5H6.5L3 13.5V3.5z"/><path d="M6 6.5h4M6 8.8h2.5"/></svg>';
     const companySectionHtml = model.showCompanySection
       ? `
         <div class="account-menu-divider" role="separator"></div>
@@ -9560,6 +9764,23 @@ export class ClearNCStudioElement extends HTMLElement {
       `
       : '';
 
+    const studioSectionHtml = `
+      <div class="account-menu-divider" role="separator"></div>
+      <div class="account-menu-section-label">Studio</div>
+      <button type="button" class="account-menu-item" role="menuitem" data-account-act="toggle-theme">
+        <span class="account-menu-icon" aria-hidden="true">${model.theme === 'dark' ? sunSvg : moonSvg}</span>
+        <span class="account-menu-item-label">${escapeHtml(model.themeToggleLabel)}</span>
+      </button>
+      <button type="button" class="account-menu-item${model.isViewMode ? ' is-active' : ''}" role="menuitemcheckbox" aria-checked="${model.isViewMode ? 'true' : 'false'}" data-account-act="toggle-view-mode">
+        <span class="account-menu-check" aria-hidden="true">${model.isViewMode ? checkSvg : ''}</span>
+        <span class="account-menu-item-label">View-Only Mode</span>
+      </button>
+      <button type="button" class="account-menu-item" role="menuitem" data-account-act="open-review">
+        <span class="account-menu-icon" aria-hidden="true">${reviewSvg}</span>
+        <span class="account-menu-item-label">Submit for Review / Report Issue&hellip;</span>
+      </button>
+    `;
+
     menuEl.innerHTML = `
       <div class="account-menu-header">
         <div class="account-menu-name">${escapeHtml(model.userName)}</div>
@@ -9570,6 +9791,7 @@ export class ClearNCStudioElement extends HTMLElement {
         </div>
       </div>
       ${companySectionHtml}
+      ${studioSectionHtml}
       <div class="account-menu-divider" role="separator"></div>
       <button type="button" class="account-menu-item is-danger" role="menuitem" data-account-act="signout">
         <span class="account-menu-check" aria-hidden="true"></span>
@@ -9687,6 +9909,14 @@ export class ClearNCStudioElement extends HTMLElement {
       await this._openTeamMembersModal();
     } else if (act === 'team-create') {
       this._openCreateTeamModal();
+    } else if (act === 'toggle-theme') {
+      const next = this._theme === 'dark' ? 'light' : 'dark';
+      this._saveTheme?.(next);
+      this.theme = next;
+    } else if (act === 'toggle-view-mode') {
+      this.mode = this._mode === 'view' ? 'edit' : 'view';
+    } else if (act === 'open-review') {
+      this._openReviewModal();
     } else if (act === 'signout') {
       await this._handleTeamSignOut();
     }
@@ -10628,6 +10858,7 @@ export class ClearNCStudioElement extends HTMLElement {
       <div class="editor-tabs-right">
         ${presenceChipHtml}
         <span class="editor-save-pill" data-el="editor-save-pill" hidden></span>
+        <button type="button" class="editor-find-btn" data-action="ide-find" title="Find &amp; Replace (Ctrl+F / Ctrl+H)" aria-label="Find &amp; Replace"><svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="M10.4 10.4L14 14"/></svg></button>
         ${historyBtnHtml}
         ${saveNoteBtnHtml}
         ${saveBtnHtml}
