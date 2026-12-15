@@ -92,7 +92,9 @@ const MACHINE_ALLOWED_KEYS: &[&str] = &[
 ];
 
 const TOOL_ALLOWED_KEYS: &[&str] = &[
-    "type", "dia", "body_dia", "pilot_len", "tip_dia", "flutes", "flute_len", "cut_width", "thickness",
+    "type", "dia", "body_dia", "pilot_len", "tip_dia", "stylus_dia", "stylus_len", "length",
+    "probe_protocol", "macro_family", "approach_feed", "measure_feed", "overtravel", "repeatability",
+    "flutes", "flute_len", "cut_width", "thickness",
     "reach", "max_reach",
     "shank_dia", "neck_dia", "holder_dia", "holder_len", "holder_stages", "gauge_len", "center_cutting",
     "max_depth", "max_dia", "min_bore", "max_step_over", "spec", "lead_threads", "pitch", "teeth",
@@ -125,7 +127,7 @@ const DATUM_ALLOWED_KEYS: &[&str] = &[
 const SAFETY_ALLOWED_KEYS: &[&str] = &[
     "retract_z", "clearance_z", "cut_direction", "safe_index", "max_spindle",
     "clearance_rad", "clearance_sphere_rad", "jaw_margin", "tool_order",
-    "optional_stop", "max_drill_tip_z",
+    "optional_stop", "max_drill_tip_z", "datum_pickup",
 ];
 
 pub(crate) fn allowed_op_keys(kind: &str) -> Option<&'static [&'static str]> {
@@ -269,10 +271,10 @@ pub(crate) fn allowed_op_keys(kind: &str) -> Option<&'static [&'static str]> {
         "reclamp" => Some(&["action", "instruction", "release", "release_clamps", "seats"]),
         "datum_pickup" => Some(&[
             "feature_type", "flip_note", "from_datum", "manual_method", "manual_note",
-            "nominal_dia", "probe_tool", "tol_dia", "work_offset", "z_surface",
+            "method", "nominal_dia", "probe_tool", "tol_dia", "work_offset", "z_surface",
         ]),
         "locate_datum" => Some(&[
-            "c", "manual_method", "manual_note", "probe_tool", "rotation", "seed", "tol", "work_offset", "xy", "z",
+            "c", "manual_method", "manual_note", "method", "probe_tool", "rotation", "seed", "tol", "work_offset", "xy", "z",
         ]),
         "bar_stop" => Some(&["tool", "z", "dia", "pause_note", "feed"]),
         "check_tool" => Some(&["tool", "mode", "tol", "manual_note", "stage", "stages", "skip_stages"]),
@@ -2284,6 +2286,51 @@ fn validate_op_unknown_keys(
     }
 }
 
+fn validate_datum_pickup_method(
+    prog: &ExpandedProgram,
+    op: &ExpandedOp,
+    s_title: &str,
+    st_title: &str,
+    report: &mut ValidationReport,
+) {
+    if let Some(mv) = op.fields.get("method") {
+        let ms = mv.as_str().map(|s| s.trim().to_ascii_lowercase());
+        match ms.as_deref() {
+            Some(v) if crate::compiler_mill3::DATUM_PICKUP_METHODS.contains(&v) => {
+                if v == "probe" && crate::compiler_mill3::first_touch_probe_tool(prog).is_none() {
+                    report.add_error(
+                        "CNC-U10",
+                        "probe_pickup_requires_touch_probe",
+                        format!(
+                            "{}.method is set to 'probe', but no tool with `type: touch_probe` is declared in `tools {{ ... }}`.",
+                            op.kind
+                        ),
+                        Some(op.span),
+                        Some(s_title),
+                        Some(st_title),
+                        Some("Declare a touch probe tool (e.g. `tool probe_3d { type: touch_probe, stylus_dia: 6mm, reach: 50mm }`) in `tools { ... }`, or set `method: auto` / `guided_macro` / `manual`."),
+                    );
+                }
+            }
+            _ => {
+                let shown = mv.as_str().unwrap_or("<non-string>");
+                report.add_error(
+                    "CNC-U00",
+                    "invalid_datum_pickup_method",
+                    format!(
+                        "Unknown {}.method '{shown}'. Expected one of: auto, guided_macro, manual, probe.",
+                        op.kind
+                    ),
+                    Some(op.span),
+                    Some(s_title),
+                    Some(st_title),
+                    Some("Set `method: auto`, `guided_macro`, `manual`, or `probe`."),
+                );
+            }
+        }
+    }
+}
+
 fn validate_blocks_and_tools(
     prog: &ExpandedProgram,
     machine: Option<&crate::machines::MachineProfile>,
@@ -2644,11 +2691,40 @@ fn validate_blocks_and_tools(
                 );
             }
         }
+        for proto_key in ["probe_protocol", "macro_family"] {
+            if let Some(pv) = tf.get(proto_key) {
+                let ps = pv.as_str().map(|s| s.trim().to_ascii_lowercase());
+                match ps.as_deref() {
+                    Some(p) if crate::compiler_mill3::PROBE_PROTOCOLS.contains(&p) => {}
+                    _ => {
+                        let shown = pv.as_str().unwrap_or("<non-string>");
+                        report.add_error(
+                            "CNC-U10",
+                            "invalid_probe_protocol",
+                            format!(
+                                "Tool '{tname}' has unknown {proto_key} '{shown}' (expected one of: auto, renishaw, mitsubishi, fanuc, haas, heidenhain, siemens)."
+                            ),
+                            None,
+                            None,
+                            None,
+                            Some("Set `probe_protocol: \"auto\"` (or \"renishaw\", \"mitsubishi\", \"fanuc\", \"haas\", \"heidenhain\", \"siemens\")."),
+                        );
+                    }
+                }
+            }
+        }
         for (k, allowed, sign) in [
             ("dia", &[Dimension::Length, Dimension::Diameter][..], SignRule::Positive),
             ("body_dia", &[Dimension::Length, Dimension::Diameter][..], SignRule::Positive),
             ("pilot_len", &[Dimension::Length][..], SignRule::Positive),
             ("tip_dia", &[Dimension::Length, Dimension::Diameter][..], SignRule::Positive),
+            ("stylus_dia", &[Dimension::Length, Dimension::Diameter][..], SignRule::Positive),
+            ("stylus_len", &[Dimension::Length][..], SignRule::Positive),
+            ("length", &[Dimension::Length][..], SignRule::Positive),
+            ("approach_feed", &[Dimension::FeedPerMin, Dimension::FeedPerRev][..], SignRule::Positive),
+            ("measure_feed", &[Dimension::FeedPerMin, Dimension::FeedPerRev][..], SignRule::Positive),
+            ("overtravel", &[Dimension::Length][..], SignRule::Positive),
+            ("repeatability", &[Dimension::Length][..], SignRule::Positive),
             ("shank_dia", &[Dimension::Length, Dimension::Diameter][..], SignRule::Positive),
             ("neck_dia", &[Dimension::Length, Dimension::Diameter][..], SignRule::Positive),
             ("holder_dia", &[Dimension::Length, Dimension::Diameter][..], SignRule::Positive),
@@ -3607,6 +3683,38 @@ fn validate_blocks_and_tools(
                 None,
                 report,
             );
+        }
+        if let Some(dp) = setup.safety.get("datum_pickup") {
+            let dp_s = dp.as_str().map(|s| s.trim().to_ascii_lowercase());
+            match dp_s.as_deref() {
+                Some(v) if crate::compiler_mill3::DATUM_PICKUP_METHODS.contains(&v) => {
+                    if v == "probe" && crate::compiler_mill3::first_touch_probe_tool(prog).is_none() {
+                        report.add_error(
+                            "CNC-U10",
+                            "probe_pickup_requires_touch_probe",
+                            "safety.datum_pickup is set to 'probe', but no tool with `type: touch_probe` is declared in `tools { ... }`.".to_string(),
+                            Some(setup.span),
+                            Some(s_title),
+                            None,
+                            Some("Declare a touch probe tool (e.g. `tool probe_3d { type: touch_probe, stylus_dia: 6mm, reach: 50mm }`) in `tools { ... }`, or set `datum_pickup: auto` / `guided_macro` / `manual`."),
+                        );
+                    }
+                }
+                _ => {
+                    let shown = dp.as_str().unwrap_or("<non-string>");
+                    report.add_error(
+                        "CNC-U00",
+                        "invalid_datum_pickup_mode",
+                        format!(
+                            "Unknown safety.datum_pickup '{shown}'. Expected one of: auto, guided_macro, manual, probe."
+                        ),
+                        Some(setup.span),
+                        Some(s_title),
+                        None,
+                        Some("Set `datum_pickup: auto`, `guided_macro`, `manual`, or `probe` inside `safety { ... }`."),
+                    );
+                }
+            }
         }
     }
 
@@ -7463,6 +7571,7 @@ fn validate_lathe(
                 }
                 if op.kind == "locate_datum" {
                     validate_op_unknown_keys(op, s_title, st_title, report);
+                    validate_datum_pickup_method(prog, op, s_title, st_title, report);
                     if tailstock_active {
                         report.add_error(
                             "CNC-L03",
@@ -11169,6 +11278,7 @@ fn validate_mill3(
 
                 if op.kind == "locate_datum" {
                     validate_op_unknown_keys(op, s_title, st_title, report);
+                    validate_datum_pickup_method(prog, op, s_title, st_title, report);
                     if seen_precision_op {
                         report.add_error(
                             "CNC-M12",
@@ -11457,6 +11567,7 @@ fn validate_mill3(
                             }
                         }
                     }
+                    validate_datum_pickup_method(prog, op, s_title, st_title, report);
                     continue;
                 }
 
@@ -14110,6 +14221,7 @@ fn validate_mill5(
                             Some("Move 'locate_datum' before pockets, profiles, holes, or edge breaks on this plane."),
                         );
                     }
+                    validate_datum_pickup_method(prog, op, s_title, st_title, report);
                     if let Some(pt_name) = op.fields.get("probe_tool").and_then(EvalVal::as_str) {
                         if !pt_name.is_empty() {
                             match prog.tools.get(pt_name) {
@@ -14321,6 +14433,7 @@ fn validate_mill5(
                             }
                         }
                     }
+                    validate_datum_pickup_method(prog, op, s_title, st_title, report);
                     needs_datum_relocate = false;
                     continue;
                 }
@@ -15035,6 +15148,7 @@ fn validate_millturn(
 
                 if op.kind == "locate_datum" {
                     validate_op_unknown_keys(op, s_title, st_title, report);
+                    validate_datum_pickup_method(prog, op, s_title, st_title, report);
                     if let Some(pt_name) = op.fields.get("probe_tool").and_then(EvalVal::as_str) {
                         if !pt_name.is_empty() {
                             match prog.tools.get(pt_name) {

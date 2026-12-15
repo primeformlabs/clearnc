@@ -1323,6 +1323,7 @@ impl ExactToolSpec {
             .unwrap_or("flat_end_mill")
             .to_string();
         let dia_mm = q_val(tf.get("dia"), &[Dimension::Length, Dimension::Diameter])
+            .or_else(|| q_val(tf.get("stylus_dia"), &[Dimension::Length, Dimension::Diameter]))
             .or_else(|| q_val(tf.get("tip_dia"), &[Dimension::Length, Dimension::Diameter]))
             .or_else(|| {
                 tf.get("spec")

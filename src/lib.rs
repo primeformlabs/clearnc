@@ -528,14 +528,17 @@ fn macro_free_pickup(
     if !matches!(m.dialect, ControllerDialect::Siemens840d | ControllerDialect::OkumaOsp) {
         return None;
     }
-    let uses_macro = plan.setups.iter().flat_map(|s| &s.moves).any(|mv| {
+    let uses_probe = plan.setups.iter().flat_map(|s| &s.moves).any(|mv| {
         mv.kind == "probe"
-            || (mv.kind == "pause" && matches!(mv.meta["mode"].as_str(), Some("guided_macro" | "probe")))
+            || (mv.kind == "pause" && mv.meta["mode"].as_str() == Some("probe"))
     });
-    if !uses_macro {
+    let uses_guided = plan.setups.iter().flat_map(|s| &s.moves).any(|mv| {
+        mv.kind == "pause" && mv.meta["mode"].as_str() == Some("guided_macro")
+    });
+    if !uses_probe && !uses_guided {
         return None;
     }
-    let requested = if mode == PickupMode::Probe { "Probe" } else { "Guided-macro" };
+    let requested = if uses_probe { "Probe" } else { "Guided-macro" };
     report.add_warning(
         "CNC-GC07",
         "pickup_macro_unsupported_dialect",
@@ -761,9 +764,10 @@ fn compile_expanded(
             );
             let (optimized, opt_summary) =
                 optimizer::optimize_program(&staged, options.optimize_tool_changes);
-            let mode = compiler_mill3::PickupMode::resolve(pickup_mode, has_probe);
+            let mut mode = compiler_mill3::PickupMode::resolve(pickup_mode, has_probe);
             let mut plan = compiler_mill3::compile_mill3_with_pickup_mode(&optimized, mode);
             if let Some(m) = macro_free_pickup(&plan, mode, machine.as_ref(), &mut report) {
+                mode = m;
                 plan = compiler_mill3::compile_mill3_with_pickup_mode(&optimized, m);
             }
             auto_params::annotate_motion_plan(&auto_derived_ops, &mut plan);
