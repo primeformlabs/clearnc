@@ -60,6 +60,13 @@ jobs:
           cargo build --target wasm32-unknown-unknown --release --lib
           cp target/wasm32-unknown-unknown/release/clearnc.wasm web/clearnc.wasm
 
+      - name: Upload built clearnc.wasm artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: clearnc-wasm
+          path: web/clearnc.wasm
+          retention-days: 7
+
       - name: Bundle examples and verify Studio JS + all WASM examples + cloud backends
         run: |
           node scripts/ci_web_verify.mjs --bundle-examples

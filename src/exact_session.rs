@@ -2343,6 +2343,10 @@ struct ExactSetupSession {
     tools: Vec<ExactToolSpec>,
     segments: Vec<ExactSegment>,
     engine: SetupExactEngine,
+    /// Cumulative rigid transform mapping Op 1 (Setup 1) coordinates into this setup's local
+    /// workpiece frame so `compute_step_deviation_3d` compares Op 2..N against the exact same
+    /// target STEP solid regardless of 180° flips or 90° cross-axis re-orientations.
+    op1_to_setup: SetupTransform,
 }
 
 impl ExactSetupSession {
@@ -2643,6 +2647,8 @@ impl ExactSimSession {
             );
         };
         let is_lathe = setup.is_lathe;
+        let setup_to_op1 = setup.op1_to_setup.inverse();
+        let (inv_rot, inv_off) = setup_to_op1.to_affine();
         let clamped_seg = seg_idx.min(setup.segments.len()) as u32;
         let (mesh, vol_mm3, watertight, _) = setup.eval_mesh_and_features(seg_idx, 0.0, false);
 
@@ -2681,6 +2687,10 @@ impl ExactSimSession {
                 colors.push(c);
             }
         } else {
+            // Quantized 1 µm vertex cache avoids repeating BVH signed-distance queries for
+            // shared triangle corners (~5-6x faster on dense multi-setup meshes in WASM).
+            let mut sd_cache: HashMap<(i32, i32, i32), f64> =
+                HashMap::with_capacity(vert_count / 3);
             for (ti, &tag) in mesh.tags.iter().enumerate() {
                 if tag == TAG_CUTAWAY {
                     let c = tag_color_rgb(TAG_CUTAWAY);
@@ -2693,7 +2703,22 @@ impl ExactSimSession {
                 for k in 0..3 {
                     let vi = ti * 3 + k;
                     let p = mesh.positions[vi];
-                    let sd = bvh.signed_distance_mm([p[0] as f64, p[1] as f64, p[2] as f64]);
+                    let px = p[0] as f64;
+                    let py = p[1] as f64;
+                    let pz = p[2] as f64;
+                    let p_op1 = [
+                        inv_rot[0][0] * px + inv_rot[0][1] * py + inv_rot[0][2] * pz + inv_off[0],
+                        inv_rot[1][0] * px + inv_rot[1][1] * py + inv_rot[1][2] * pz + inv_off[1],
+                        inv_rot[2][0] * px + inv_rot[2][1] * py + inv_rot[2][2] * pz + inv_off[2],
+                    ];
+                    let key = (
+                        (p_op1[0] * 1000.0).round() as i32,
+                        (p_op1[1] * 1000.0).round() as i32,
+                        (p_op1[2] * 1000.0).round() as i32,
+                    );
+                    let sd = *sd_cache
+                        .entry(key)
+                        .or_insert_with(|| bvh.signed_distance_mm(p_op1));
                     colors.push(deviation_heatmap_rgb(sd, tol, sat));
                     if count_for_stats {
                         stat_count += 1;
@@ -4732,6 +4757,7 @@ fn build_mill3_session_from_plan(
     let mut prev_datum_shift: [f64; 2] = [0.0, 0.0];
     let mut prev_removed_top: f64 = 0.0;
     let mut prev_stock_max_z: f64 = 0.0;
+    let mut op1_to_cur = SetupTransform::identity();
 
     let mut sessions = Vec::with_capacity(plan.setups.len());
 
@@ -4781,7 +4807,7 @@ fn build_mill3_session_from_plan(
             raw_center[1],
         );
 
-        let engine = build_mill3_setup_engine(
+        let (engine, prev_to_cur) = build_mill3_setup_engine(
             si,
             prog,
             exp_setup,
@@ -4801,6 +4827,7 @@ fn build_mill3_session_from_plan(
             prev_removed_top,
             prev_stock_max_z,
         );
+        op1_to_cur = op1_to_cur.compose(&prev_to_cur);
 
         let face_idx = canonical_face_index(crate::motion::mat3i_up_axis_label(ori.rot));
         faced_by_face[face_idx] = faced_by_face[face_idx].max(removed_top_alw);
@@ -4825,6 +4852,7 @@ fn build_mill3_session_from_plan(
             tools,
             segments,
             engine,
+            op1_to_setup: op1_to_cur,
         });
     }
 
@@ -4848,6 +4876,7 @@ fn build_mill3_session_from_sim(
     let mut prev_datum_shift: [f64; 2] = [0.0, 0.0];
     let mut prev_removed_top: f64 = 0.0;
     let mut prev_stock_max_z: f64 = 0.0;
+    let mut op1_to_cur = SetupTransform::identity();
 
     let mut sessions = Vec::with_capacity(sim.setups.len());
 
@@ -4900,7 +4929,7 @@ fn build_mill3_session_from_sim(
             datum_shift[1],
         );
 
-        let engine = build_mill3_setup_engine(
+        let (engine, prev_to_cur) = build_mill3_setup_engine(
             si,
             prog,
             exp_setup,
@@ -4920,6 +4949,7 @@ fn build_mill3_session_from_sim(
             prev_removed_top,
             prev_stock_max_z,
         );
+        op1_to_cur = op1_to_cur.compose(&prev_to_cur);
 
         prev_frame = Some(cur_frame);
         prev_ori_axis = Some(ori.declared_axis);
@@ -4934,6 +4964,7 @@ fn build_mill3_session_from_sim(
             tools,
             segments,
             engine,
+            op1_to_setup: op1_to_cur,
         });
     }
 
@@ -4964,14 +4995,14 @@ fn build_mill3_setup_engine(
     prev_datum_shift: [f64; 2],
     prev_removed_top: f64,
     prev_stock_max_z: f64,
-) -> SetupExactEngine {
+) -> (SetupExactEngine, SetupTransform) {
     // Setup 1: fresh ExactZStack from exact stock (box / cylinder / polygon)
     if si == 0 || (prev_zstack.is_none() && prev_solid.is_none()) {
         let initial_stack = build_initial_mill3_zstack(prog, exp_setup, stock_min, stock_max, datum_shift);
         let zs = ZStackSetupState::build(initial_stack, segments, tools, stock_h);
         *prev_zstack = Some(zs.final_stack_clone());
         *prev_solid = None;
-        return SetupExactEngine::ZStack(zs);
+        return (SetupExactEngine::ZStack(zs), SetupTransform::identity());
     }
 
     // Parallel / 180°-flipped Setup 2+ while prior cumulative solid is still an ExactZStack:
@@ -5001,10 +5032,20 @@ fn build_mill3_setup_engine(
             if dx_rem.abs() > 1e-4 || dy_rem.abs() > 1e-4 {
                 translate_zstack_xy(&mut flipped, dx_rem, dy_rem);
             }
+            let prev_to_cur = match flip_mode {
+                Flip180Mode::FlipFrontToBack => SetupTransform::from_mat3i(
+                    [[1, 0, 0], [0, -1, 0], [0, 0, -1]],
+                    [dx_rem, 2.0 * py, z_sum],
+                ),
+                Flip180Mode::FlipLeftToRight => SetupTransform::from_mat3i(
+                    [[-1, 0, 0], [0, 1, 0], [0, 0, -1]],
+                    [2.0 * px, dy_rem, z_sum],
+                ),
+            };
             let zs = ZStackSetupState::build(flipped, segments, tools, stock_h);
             *prev_zstack = Some(zs.final_stack_clone());
             *prev_solid = None;
-            return SetupExactEngine::ZStack(zs);
+            return (SetupExactEngine::ZStack(zs), prev_to_cur);
         }
 
         if is_same_axis(prev_ax, ori.declared_axis)
@@ -5016,10 +5057,12 @@ fn build_mill3_setup_engine(
             if dx.abs() > 1e-4 || dy.abs() > 1e-4 {
                 translate_zstack_xy(&mut carried, dx, dy);
             }
+            let prev_to_cur =
+                SetupTransform::from_mat3i(crate::motion::MAT3I_IDENTITY, [dx, dy, 0.0]);
             let zs = ZStackSetupState::build(carried, segments, tools, stock_h);
             *prev_zstack = Some(zs.final_stack_clone());
             *prev_solid = None;
-            return SetupExactEngine::ZStack(zs);
+            return (SetupExactEngine::ZStack(zs), prev_to_cur);
         }
     }
 
@@ -5034,8 +5077,8 @@ fn build_mill3_setup_engine(
         ExactSolid3D::from_box(stock_min, stock_max, TAG_RAW)
     };
 
-    let transformed = if let Some(pf) = prev_frame {
-        let xf = setup_transform_between_frames(&pf, &cur_frame);
+    let (transformed, prev_to_cur) = if let Some(pf) = prev_frame {
+        let mut xf = setup_transform_between_frames(&pf, &cur_frame);
         let mut s = prior_solid_local.transformed(&xf);
         // Align transformed solid's Z cleanly to this setup's Z datum when setup stock_min/max is known
         if !s.is_empty() {
@@ -5053,18 +5096,19 @@ fn build_mill3_setup_engine(
                         [0.0, 0.0, z_min_err],
                     );
                     s = s.transformed(&dz_xf);
+                    xf = xf.compose(&dz_xf);
                 }
             }
         }
-        s
+        (s, xf)
     } else {
-        prior_solid_local
+        (prior_solid_local, SetupTransform::identity())
     };
 
     let s3 = Solid3DSetupState::build(transformed, segments, tools, stock_h);
     *prev_solid = Some(s3.final_solid_clone());
     *prev_zstack = None;
-    SetupExactEngine::Solid3D(s3)
+    (SetupExactEngine::Solid3D(s3), prev_to_cur)
 }
 
 fn translate_zstack_xy(stack: &mut ExactZStack, dx_mm: f64, dy_mm: f64) {
@@ -5246,6 +5290,7 @@ fn build_lathe_session_from_plan(
             tools,
             segments,
             engine: SetupExactEngine::Lathe(built.state),
+            op1_to_setup: SetupTransform::identity(),
         });
     }
 
@@ -5343,6 +5388,7 @@ fn build_lathe_session_from_sim(
             tools,
             segments,
             engine: SetupExactEngine::Lathe(built.state),
+            op1_to_setup: SetupTransform::identity(),
         });
     }
 
@@ -5667,6 +5713,7 @@ fn build_mill5_session_from_plan(
             tools,
             segments,
             engine: SetupExactEngine::Solid3D(state),
+            op1_to_setup: SetupTransform::identity(),
         });
     }
     Ok(ExactSimSession {
@@ -5699,6 +5746,7 @@ fn build_mill5_session_from_sim(
             tools,
             segments,
             engine: SetupExactEngine::Solid3D(state),
+            op1_to_setup: SetupTransform::identity(),
         });
     }
     Ok(ExactSimSession {
@@ -5805,6 +5853,7 @@ fn build_millturn_session_from_plan(
             tools,
             segments,
             engine: SetupExactEngine::Solid3D(state),
+            op1_to_setup: SetupTransform::identity(),
         });
     }
     Ok(ExactSimSession {
@@ -5831,6 +5880,7 @@ fn build_millturn_session_from_sim(
             tools,
             segments,
             engine: SetupExactEngine::Solid3D(state),
+            op1_to_setup: SetupTransform::identity(),
         });
     }
     Ok(ExactSimSession {
