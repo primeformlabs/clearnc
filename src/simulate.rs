@@ -3563,14 +3563,20 @@ fn evaluate_lathe_sim04_illegal_plunge(
     // Positive when moving radially INTO stock material.
     let radial_in = if is_id_turning { dr } else { -dr };
     let plunge_thresh = nose_r + 0.5;
-    // Compiler-generated behind-flange valley roughing passes step radially by `1 × doc` at
-    // reduced feed; permit a single planned `doc` step on roughing ops while flagging any deeper
-    // blind radial plunge (and enforce strict `nose_rad + 0.5mm` on all other ops/moves).
+    // High-clearance profiling inserts (35° VNMG / 55° DNMG with >= 30° back-flank clearance)
+    // can safely take a shallow radial lead-in (<= 2.5mm) without trailing-flank rub, while
+    // low-clearance roughing inserts (80° CNMG/WNMG, < 30° clearance) stay capped at
+    // `nose_r + 0.5mm` (or `1 × planned_doc` on compiler-generated valley roughing passes).
+    let base_radial_thresh = if trailing_clearance_deg >= 30.0 {
+        plunge_thresh.max(2.5)
+    } else {
+        plunge_thresh
+    };
     let radial_plunge_thresh = match planned_doc {
         Some(doc) if matches!(op_kind, "turn_rough" | "bore_rough") => {
-            plunge_thresh.max(doc + 0.25)
+            base_radial_thresh.max(doc + 0.25)
         }
-        _ => plunge_thresh,
+        _ => base_radial_thresh,
     };
     let trail_step = (bin_size * 1.5).max(0.5);
 
