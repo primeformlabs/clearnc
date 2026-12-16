@@ -124,12 +124,20 @@ jobs:
           TAG="${{ github.event.inputs.tag || github.ref_name }}"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
+      - name: Install binaryen (wasm-opt)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y binaryen
+          wasm-opt --version
+
       - name: Build & verify WASM bundle, Studio JS, 55 machines & cloud backends
         run: |
-          cargo build --target wasm32-unknown-unknown --release --lib
-          cp target/wasm32-unknown-unknown/release/clearnc.wasm web/clearnc.wasm
+          cargo build --target wasm32-unknown-unknown --profile wasm-release --lib
+          WASM=target/wasm32-unknown-unknown/wasm-release/clearnc.wasm
+          wasm-opt -Oz --enable-bulk-memory --enable-nontrapping-float-to-int "$WASM" -o web/clearnc.wasm
           node scripts/ci_web_verify.mjs --bundle-examples
-          node --test deploy/node-team/test/node-team.test.mjs deploy/cloudflare-team/test/team-backend.test.mjs
+          node --test deploy/node-team/test/node-team.test.mjs deploy/cloudflare-team/test/*.test.mjs
+          node scripts/ci_perf_budget.mjs
           STAGE="clearnc-${{ steps.meta.outputs.tag }}-web-wasm"
           mkdir -p "$STAGE"
           cp web/clearnc.wasm web/examples.json "$STAGE/"

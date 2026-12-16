@@ -321,6 +321,7 @@ impl KeepOutBoxUm {
             && self.closest_xy_dist_sq(tx, ty) <= (holder_rad as i128) * (holder_rad as i128)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn to_cli_spec(&self) -> String {
         format!(
             "{}:{:.3},{:.3},{:.3},{:.3},{:.3},{:.3}",
@@ -390,6 +391,7 @@ struct LatheEnvelope {
 }
 
 impl LatheEnvelope {
+    #[cfg(not(target_arch = "wasm32"))]
     fn to_cli_args(&self) -> Vec<String> {
         let mut args = vec![
             "--stock-dia".into(),
@@ -490,6 +492,7 @@ struct Mill3Envelope {
 }
 
 impl Mill3Envelope {
+    #[cfg(not(target_arch = "wasm32"))]
     fn to_cli_args(&self) -> Vec<String> {
         let mut args = vec![
             "--retract-z".into(),
@@ -591,6 +594,7 @@ struct Mill5Envelope {
 }
 
 impl Mill5Envelope {
+    #[cfg(not(target_arch = "wasm32"))]
     fn to_cli_args(&self) -> Vec<String> {
         let mut args = vec![
             "--dialect".into(),
@@ -705,6 +709,7 @@ struct MillTurnEnvelope {
 }
 
 impl MillTurnEnvelope {
+    #[cfg(not(target_arch = "wasm32"))]
     fn to_cli_args(&self) -> Vec<String> {
         let mut args = vec![
             "--dialect".into(),
@@ -5125,7 +5130,7 @@ pub fn certify_program(req: &CertifyRequest, exec_opts: &CertifyExecOptions) -> 
         resolve_certifier_bin(exec_opts.explicit_certifier_bin.as_deref())
     };
     #[cfg(target_arch = "wasm32")]
-    let lean_bin: Option<()> = None;
+    let _lean_bin: Option<()> = None;
 
     let (engine, engine_label, fallback_note) = {
         #[cfg(not(target_arch = "wasm32"))]
@@ -5373,6 +5378,7 @@ pub fn certify_program(req: &CertifyRequest, exec_opts: &CertifyExecOptions) -> 
             .and_then(|idx| exp.setups.get(idx.saturating_sub(1)))
             .or_else(|| exp.setups.first());
 
+        #[cfg(not(target_arch = "wasm32"))]
         let (mode_str, cli_args, env_sum, wasm_res) = match flavor.as_str() {
             "lathe" => {
                 let env = build_lathe_envelope(&exp, machine_opt.as_ref());
@@ -5420,6 +5426,26 @@ pub fn certify_program(req: &CertifyRequest, exec_opts: &CertifyExecOptions) -> 
             }
             _ => continue,
         };
+        #[cfg(target_arch = "wasm32")]
+        let (env_sum, wasm_res) = match flavor.as_str() {
+            "lathe" => {
+                let env = build_lathe_envelope(&exp, machine_opt.as_ref());
+                (env.summary(), Some(check_lathe_wasm(&env, nc)))
+            }
+            "mill_3axis" => {
+                let env = build_mill3_envelope(&exp, exp_setup, machine_opt.as_ref());
+                (env.summary(), Some(check_mill3_wasm(&env, nc)))
+            }
+            "mill_5axis" => {
+                let env = build_mill5_envelope(&exp, exp_setup, machine_opt.as_ref());
+                (env.summary(), Some(check_mill5_wasm(&env, nc)))
+            }
+            "mill_turn" => {
+                let env = build_millturn_envelope(&exp, exp_setup, machine_opt.as_ref());
+                (env.summary(), Some(check_millturn_wasm(&env, nc)))
+            }
+            _ => continue,
+        };
 
         if envelope_summary.is_empty() {
             envelope_summary = env_sum;
@@ -5448,6 +5474,7 @@ pub fn certify_program(req: &CertifyRequest, exec_opts: &CertifyExecOptions) -> 
             continue;
         }
 
+        #[cfg(not(target_arch = "wasm32"))]
         let _ = (mode_str, cli_args);
         if let Some(wr) = wasm_res {
             match wr {

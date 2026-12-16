@@ -55,10 +55,17 @@ jobs:
         with:
           shared-key: wasm32-release
 
-      - name: Build release WebAssembly engine from source
+      - name: Install binaryen (wasm-opt)
         run: |
-          cargo build --target wasm32-unknown-unknown --release --lib
-          cp target/wasm32-unknown-unknown/release/clearnc.wasm web/clearnc.wasm
+          sudo apt-get update
+          sudo apt-get install -y binaryen
+          wasm-opt --version
+
+      - name: Build size-optimized WebAssembly engine from source (wasm-release + wasm-opt -Oz)
+        run: |
+          cargo build --target wasm32-unknown-unknown --profile wasm-release --lib
+          WASM=target/wasm32-unknown-unknown/wasm-release/clearnc.wasm
+          wasm-opt -Oz --enable-bulk-memory --enable-nontrapping-float-to-int "$WASM" -o web/clearnc.wasm
 
       - name: Upload built clearnc.wasm artifact
         uses: actions/upload-artifact@v4
@@ -70,4 +77,13 @@ jobs:
       - name: Bundle examples and verify Studio JS + all WASM examples + cloud backends
         run: |
           node scripts/ci_web_verify.mjs --bundle-examples
-          node --test deploy/node-team/test/node-team.test.mjs deploy/cloudflare-team/test/team-backend.test.mjs
+          node --test deploy/node-team/test/node-team.test.mjs deploy/cloudflare-team/test/*.test.mjs
+
+      - name: Viz performance gate
+        run: node scripts/test_viz_perf.mjs
+
+      - name: Measure tool tests
+        run: node scripts/test_measure_tool.mjs
+
+      - name: WASM size & compile-latency budget
+        run: node scripts/ci_perf_budget.mjs
