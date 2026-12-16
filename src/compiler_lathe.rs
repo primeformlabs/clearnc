@@ -327,8 +327,15 @@ pub fn compile_lathe_with_options(
     // setup_index -> conservative machined OD/ID envelope for stock-aware Op 2 clipping
     let mut prev_stock_states: HashMap<usize, crate::op2_stock_clip::LatheSetupStockState> =
         HashMap::new();
-    // A tube or pre-bored bar: `id` and `pre_bore` both name the existing through bore.
-    let stock_bore = q_or(prog.stock.get("id").or_else(|| prog.stock.get("pre_bore")), 0.0);
+    // A tube or pre-bored bar: `id`, `pre_bore`, and `bore` all name the existing through bore.
+    let stock_bore = q_or(
+        prog.stock
+            .get("id")
+            .or_else(|| prog.stock.get("pre_bore"))
+            .or_else(|| prog.stock.get("bore")),
+        0.0,
+    )
+    .max(0.0);
 
     for setup in &prog.setups {
         let z_zero_mode = resolve_lathe_z_zero(setup);
@@ -519,6 +526,14 @@ pub fn compile_lathe_with_options(
         } else {
             carried_bore.map_or(0.0, |b| b.1)
         };
+        // Strictly finite drilled/reamed bore state (separate from infinite tubular `stock_bore`
+        // and from `bore_rough` profiles, which `LatheSetupStockState` already records per-Z).
+        let mut actual_drill_dia: f64 = carried_bore
+            .filter(|b| b.1.is_finite() && b.1 > 1e-3)
+            .map_or(0.0, |b| b.0);
+        let mut actual_drill_depth: f64 = carried_bore
+            .filter(|b| b.1.is_finite() && b.1 > 1e-3)
+            .map_or(0.0, |b| b.1);
         let mut setup_part_off: Option<(f64, f64, f64)> = None;
 
         let build_tool_change_meta = |tname: &str, tf: &HashMap<String, EvalVal>, is_id_op: bool| {
@@ -2075,6 +2090,7 @@ pub fn compile_lathe_with_options(
                         if matches!(op.kind.as_str(), "drill" | "ream") && td > 0.0 {
                             drilled_bore_dia = drilled_bore_dia.max(td);
                             op2_drilled_bore_dia = op2_drilled_bore_dia.max(td);
+                            actual_drill_dia = actual_drill_dia.max(td);
                         }
                         let tool_type = tool.get("type").and_then(EvalVal::as_str).unwrap_or("");
                         let explicit_dref = if op.kind == "drill" {
@@ -2105,7 +2121,9 @@ pub fn compile_lathe_with_options(
                             0.0
                         };
                         if matches!(op.kind.as_str(), "drill" | "ream") && td > 0.0 {
-                            drilled_bore_depth = drilled_bore_depth.max(prog_depth - tip_h);
+                            let full_depth = (prog_depth - tip_h).max(0.0);
+                            drilled_bore_depth = drilled_bore_depth.max(full_depth);
+                            actual_drill_depth = actual_drill_depth.max(full_depth);
                         }
                         let z_bottom = if is_back_datum {
                             front_z - prog_depth
@@ -2335,7 +2353,7 @@ pub fn compile_lathe_with_options(
 
         let cur_cum_z = g52_shift.map(|s| s[2]).unwrap_or(0.0);
         prev_setup_info.insert(setup.index, (work_offset.clone(), cur_cum_z, setup_part_off));
-        setup_bores.insert(setup.index, (drilled_bore_dia, drilled_bore_depth));
+        setup_bores.insert(setup.index, (actual_drill_dia, actual_drill_depth));
         let setup_carried_len = setup_part_off
             .map(|(at_z, _, fz)| (fz - at_z).abs())
             .or_else(|| op2_stock_clip.as_ref().and_then(|c| c.carried_part_len));
@@ -2350,8 +2368,8 @@ pub fn compile_lathe_with_options(
                 jaw_face_z,
                 setup_part_off,
                 setup_carried_len,
-                drilled_bore_dia,
-                drilled_bore_depth,
+                actual_drill_dia,
+                actual_drill_depth,
                 op2_stock_clip.as_ref(),
                 &moves,
             ),

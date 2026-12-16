@@ -1,5 +1,7 @@
+use clearnc::certify::{certify_program, CertifyExecOptions, CertifyRequest};
 use clearnc::compiler_lathe::compile_lathe;
 use clearnc::diagnostics::ValidationReport;
+use clearnc::exact_session::{parse_exact_frame_binary, ExactSessionOptions, ExactSimSession};
 use clearnc::expander::expand_program;
 use clearnc::parse;
 use clearnc::simulate::{simulate_program, LatheSimData};
@@ -664,4 +666,337 @@ setup "Op 2" {
         "Expected CNC-L23 warning when workpiece: stock is combined with flipped: true, got {:?}",
         out_warn.validation.diagnostics
     );
+}
+
+fn verify_tubular_remnant_full_pipeline(src: &str, label: &str, expected_setups: usize) {
+    let out = compile_program_full(src, Some("syntec_22ta"), None, Some(8120), Some(false), Some("standard"));
+    assert!(
+        out.ok,
+        "{label}: compile_program_full failed:\n{}",
+        out.validation.format_human()
+    );
+    let sim = out.simulation.as_ref().expect("simulation must exist");
+    assert_eq!(
+        sim.collision_count, 0,
+        "{label}: unexpected simulation collisions: {:?}",
+        sim.collisions
+    );
+    assert_eq!(sim.setups.len(), expected_setups, "{label}: setup count mismatch");
+
+    let gcv = out
+        .gcode_verification
+        .as_ref()
+        .expect("gcode_verification must exist");
+    assert!(
+        gcv.ok,
+        "{label}: gcode_verification failed: {:?}",
+        gcv.issues
+    );
+
+    let cert = certify_program(
+        &CertifyRequest {
+            source: src.to_string(),
+            controller: Some("syntec_22ta".to_string()),
+            tooling_map: None,
+            tool_offsets: None,
+            program_number: Some(8120),
+            optimize_tool_changes: Some(false),
+            resolution: Some("standard".into()),
+            mill3_post: None,
+            lathe_post: None,
+            has_probe: Some(false),
+            pickup_mode: Some("manual".into()),
+            gcode_override: None,
+        },
+        &CertifyExecOptions::default(),
+    );
+    assert!(
+        cert.ok,
+        "{label}: certify_program failed: status={}, failures={:?}",
+        cert.status, cert.failures
+    );
+
+    let mut exact = ExactSimSession::from_source(src, &ExactSessionOptions::default())
+        .unwrap_or_else(|e| panic!("{label}: ExactSimSession creation failed: {e}"));
+    assert_eq!(exact.setup_count(), expected_setups);
+    for si in 0..expected_setups {
+        let n_segs = exact.segment_count(si);
+        let f0 = parse_exact_frame_binary(&exact.eval_frame(si, 0, 0.0, false))
+            .unwrap_or_else(|e| panic!("{label} setup {} f0 parse: {e}", si + 1));
+        let fend = parse_exact_frame_binary(&exact.eval_frame(si, n_segs, 0.0, false))
+            .unwrap_or_else(|e| panic!("{label} setup {} fend parse: {e}", si + 1));
+        assert!(
+            f0.volume_cm3 > 0.1 && fend.volume_cm3 > 0.0 && fend.volume_cm3 <= f0.volume_cm3 + 1e-3,
+            "{label} setup {}: invalid exact volumes init={:.3}cm3 final={:.3}cm3",
+            si + 1,
+            f0.volume_cm3,
+            fend.volume_cm3
+        );
+        // Verify hollow tubular volume is strictly less than a solid Ø50mm bar of the same Z span
+        let l2d = sim.setups[si].lathe.as_ref().expect("lathe sim data");
+        let solid_vol_cm3 =
+            std::f64::consts::PI * (l2d.stock_dia_mm * 0.5).powi(2) * (l2d.z_max_mm - l2d.z_min_mm) / 1000.0;
+        assert!(
+            (f0.volume_cm3 as f64) < solid_vol_cm3 * 0.90,
+            "{label} setup {}: expected hollow tube volume < 90% solid ({:.2}cm3), got {:.2}cm3",
+            si + 1,
+            solid_vol_cm3,
+            f0.volume_cm3
+        );
+    }
+}
+
+#[test]
+fn tubular_stock_variants_with_remaining_stock_compile_simulate_certify_and_exact_run() {
+    let stock_variants = [
+        ("tube_dia_pre_bore", "stock { form: tube, dia: 50mm, pre_bore: 20mm, stick_out: 100mm }"),
+        ("tube_od_id", "stock { form: tube, od: 50mm, id: 20mm, stick_out: 100mm }"),
+        ("round_bar_pre_bore", "stock { form: round_bar, dia: 50mm, pre_bore: 20mm, stick_out: 100mm }"),
+    ];
+
+    for (label, stock_line) in stock_variants {
+        let src = format!(
+            r#"clearnc v1
+program "TUBE-REMNANT-{label}" {{
+  flavor:   lathe
+  units:    metric
+  material: "6061-T6"
+}}
+{stock_line}
+tools {{
+  tool od_r {{ type: od_turn,  nose_rad: 0.8mm, approach: 95deg, tip_direction: 3 }}
+  tool bb16 {{ type: id_bore,  min_bore: 16mm, max_reach: 40mm, nose_rad: 0.4mm, tip_direction: 2 }}
+  tool part {{ type: part_off, width: 3.0mm, max_dia: 55mm }}
+}}
+profile od_op1 (side: od) {{
+  start dia 44mm, z 0mm
+  line to dia 44mm, z -24mm
+  line to dia 50mm, z -24mm
+}}
+profile id_op1 (side: id) {{
+  start dia 30mm, z 0mm
+  line to dia 30mm, z -20mm
+}}
+profile od_op2 (side: od) {{
+  start dia 42mm, z 0mm
+  line to dia 42mm, z -20mm
+  line to dia 50mm, z -20mm
+}}
+profile id_op2 (side: id) {{
+  start dia 28mm, z 0mm
+  line to dia 28mm, z -18mm
+}}
+setup "Op 1 - Bore, Turn, and Part Tubular Spacer" {{
+  workholding {{ chuck: hard_3jaw, grip_len: 25mm, jaw_face_z: -100mm }}
+  datum {{ work_offset: "G54", z_zero: finished_front_face }}
+  safety {{ safe_index: (dia 150mm, z 40mm), clearance_rad: 2mm, clearance_z: 2mm, jaw_margin: 3mm, max_spindle: 2600 rpm }}
+  step "Face Op 1" {{ face {{ tool: od_r, from_z: 1.0mm, to_z: 0mm, speed: 240 m/min, feed: 0.18 mm/rev, coolant: flood }} }}
+  step "Turn Op 1" {{ turn_rough {{ tool: od_r, profile: od_op1, doc: 2.0mm, speed: 240 m/min, feed: 0.20 mm/rev, coolant: flood }} }}
+  step "Bore Op 1" {{
+    bore_rough  {{ tool: bb16, profile: id_op1, doc: 1.5mm, leave_dia: 0.4mm, leave_z: 0.1mm, speed: 180 m/min, feed: 0.15 mm/rev, coolant: flood }}
+    bore_finish {{ tool: bb16, profile: id_op1, speed: 200 m/min, feed: 0.08 mm/rev, coolant: flood }}
+  }}
+  step "Part Off Op 1" {{ part_off {{ tool: part, at_z: -26mm, to_dia: dia 18mm, speed: 120 m/min, feed: 0.08 mm/rev, coolant: flood }} }}
+}}
+setup "Op 2 - Continue on Tubular Remnant" {{
+  workholding {{ chuck: hard_3jaw, from_setup: 1, workpiece: remaining_stock, grip_len: 25mm }}
+  datum {{ z_zero: finished_front_face }}
+  safety {{ safe_index: (dia 150mm, z 40mm), clearance_rad: 2mm, clearance_z: 2mm, jaw_margin: 3mm, max_spindle: 2600 rpm }}
+  step "Face Remnant" {{ face {{ tool: od_r, from_z: 0.5mm, to_z: 0mm, speed: 240 m/min, feed: 0.16 mm/rev, coolant: flood }} }}
+  step "Turn Op 2" {{ turn_rough {{ tool: od_r, profile: od_op2, doc: 2.0mm, speed: 240 m/min, feed: 0.20 mm/rev, coolant: flood }} }}
+  step "Bore Op 2" {{
+    bore_rough  {{ tool: bb16, profile: id_op2, doc: 1.5mm, leave_dia: 0.4mm, leave_z: 0.1mm, speed: 180 m/min, feed: 0.15 mm/rev, coolant: flood }}
+    bore_finish {{ tool: bb16, profile: id_op2, speed: 200 m/min, feed: 0.08 mm/rev, coolant: flood }}
+  }}
+}}
+"#
+        );
+        verify_tubular_remnant_full_pipeline(&src, label, 2);
+
+        let out = compile_program_full(&src, Some("syntec_22ta"), None, Some(8120), Some(false), Some("standard"));
+        let sim = out.simulation.as_ref().unwrap();
+        let op2 = sim.setups[1].lathe.as_ref().unwrap();
+        assert_eq!(op2.workpiece_source.as_deref(), Some("remaining_stock"));
+        assert!(
+            (op2.pre_bore_mm - 20.0).abs() <= 0.1,
+            "{label}: Op 2 pre_bore_mm should be 20.0, got {}",
+            op2.pre_bore_mm
+        );
+        // Op 1's shallow Ø30mm bore (to Z=-20mm) must NOT leak into Op 2's remnant behind Z=-29mm:
+        // Op 2 must start at true raw tube ID Ø20mm (R=10mm) and bore cleanly to Ø28mm (R=14mm)!
+        let (init_od, init_id) = sample_at_z(op2, -10.0);
+        assert!(
+            (init_od - 25.0).abs() <= 0.2 && (init_id - 10.0).abs() <= 0.2,
+            "{label}: Op 2 remnant at Z=-10 must start at OD_r=25, ID_r=10, got OD_r={init_od}, ID_r={init_id}"
+        );
+        let (fin_od, fin_id) = sample_final_at_z(op2, -10.0);
+        assert!(
+            (fin_od - 21.0).abs() <= 0.3 && (fin_id - 14.0).abs() <= 0.3,
+            "{label}: Op 2 final at Z=-10 should be OD_r=21, ID_r=14, got OD_r={fin_od}, ID_r={fin_id}"
+        );
+        // Verify G52 work shift emitted for auto remaining_stock: -(26 + 3 + 0.5) = -29.500mm
+        let nc = match out.gcode.as_ref().unwrap() {
+            clearnc::CompiledGcode::Single(s) => s.clone(),
+            clearnc::CompiledGcode::Setups(m) => m.values().cloned().collect::<Vec<_>>().join("\n"),
+        };
+        assert!(
+            nc.contains("G52 Z-29.500"),
+            "{label}: expected auto G52 Z-29.500 shift on tubular remaining_stock:\n{nc}"
+        );
+    }
+}
+
+#[test]
+fn tubular_remaining_stock_with_bar_pull_stop_and_chained_setup3_preserves_tube_id() {
+    // 1. Tubular stock + Setup 2 remaining_stock WITH bar_stop (bar pull, z_shift: manual, full stick_out restored)
+    let src_bar_pull = r#"clearnc v1
+program "TUBE-BAR-PULL-REMNANT" {
+  flavor:   lathe
+  units:    metric
+  material: "6061-T6"
+}
+stock { form: tube, od: 50mm, id: 20mm, stick_out: 95mm }
+tools {
+  tool stop { type: bar_stop }
+  tool od_r { type: od_turn,  nose_rad: 0.8mm, approach: 95deg, tip_direction: 3 }
+  tool bb16 { type: id_bore,  min_bore: 16mm, max_reach: 45mm, nose_rad: 0.4mm, tip_direction: 2 }
+  tool part { type: part_off, width: 3.0mm, max_dia: 55mm }
+}
+profile od_p (side: od) {
+  start dia 44mm, z 0mm
+  line to dia 44mm, z -24mm
+  line to dia 50mm, z -24mm
+}
+profile id_p (side: id) {
+  start dia 28mm, z 0mm
+  line to dia 28mm, z -20mm
+}
+setup "Op 1 - First Tubular Ring" {
+  workholding { chuck: hard_3jaw, grip_len: 25mm, jaw_face_z: -95mm }
+  datum { work_offset: "G54", z_zero: finished_front_face }
+  safety { safe_index: (dia 150mm, z 40mm), clearance_rad: 2mm, clearance_z: 2mm, jaw_margin: 3mm, max_spindle: 2600 rpm }
+  step "Face" { face { tool: od_r, from_z: 1.0mm, to_z: 0mm, speed: 240 m/min, feed: 0.18 mm/rev, coolant: flood } }
+  step "Turn" { turn_rough { tool: od_r, profile: od_p, doc: 2.0mm, speed: 240 m/min, feed: 0.20 mm/rev, coolant: flood } }
+  step "Bore" { bore_rough { tool: bb16, profile: id_p, doc: 1.5mm, speed: 180 m/min, feed: 0.15 mm/rev, coolant: flood } }
+  step "Part" { part_off { tool: part, at_z: -26mm, to_dia: dia 18mm, speed: 120 m/min, feed: 0.08 mm/rev, coolant: flood } }
+}
+setup "Op 2 - Pull Tube to Stop & Machine Next Ring" {
+  workholding { chuck: hard_3jaw, from_setup: 1, workpiece: remaining_stock, grip_len: 25mm, jaw_face_z: -95mm }
+  datum { work_offset: "G54", z_zero: finished_front_face, z_shift: manual }
+  safety { safe_index: (dia 150mm, z 40mm), clearance_rad: 2mm, clearance_z: 2mm, jaw_margin: 3mm, max_spindle: 2600 rpm }
+  step "Pull Tube to Stop" {
+    bar_stop { tool: stop, z: 0.5mm, dia: dia 30mm, feed: 250 mm/min, pause_note: "PULL TUBE TO STOP & CLAMP" }
+  }
+  step "Face" { face { tool: od_r, from_z: 0.5mm, to_z: 0mm, speed: 240 m/min, feed: 0.16 mm/rev, coolant: flood } }
+  step "Turn" { turn_rough { tool: od_r, profile: od_p, doc: 2.0mm, speed: 240 m/min, feed: 0.20 mm/rev, coolant: flood } }
+  step "Bore" { bore_rough { tool: bb16, profile: id_p, doc: 1.5mm, speed: 180 m/min, feed: 0.15 mm/rev, coolant: flood } }
+  step "Part" { part_off { tool: part, at_z: -26mm, to_dia: dia 18mm, speed: 120 m/min, feed: 0.08 mm/rev, coolant: flood } }
+}
+"#;
+    verify_tubular_remnant_full_pipeline(src_bar_pull, "tube_bar_pull", 2);
+    let out_bp = compile_program_full(src_bar_pull, Some("syntec_22ta"), None, Some(8121), Some(false), Some("standard"));
+    let op2_bp = out_bp.simulation.as_ref().unwrap().setups[1].lathe.as_ref().unwrap();
+    // Newly pulled-out tail deep near chuck jaws (Z=-80mm) must ALSO preserve Ø20mm tube ID (R=10mm)!
+    let (od_deep, id_deep) = sample_at_z(op2_bp, -80.0);
+    assert!(
+        (od_deep - 25.0).abs() <= 0.2 && (id_deep - 10.0).abs() <= 0.2,
+        "Bar-pulled tube tail at Z=-80 must preserve OD_r=25, ID_r=10, got OD_r={od_deep}, ID_r={id_deep}"
+    );
+    let nc_bp = match out_bp.gcode.as_ref().unwrap() {
+        clearnc::CompiledGcode::Single(s) => s.clone(),
+        clearnc::CompiledGcode::Setups(m) => m.values().cloned().collect::<Vec<_>>().join("\n"),
+    };
+    assert!(nc_bp.contains("PULL TUBE TO STOP"), "Missing bar_stop pause note:\n{nc_bp}");
+    assert!(!nc_bp.contains("G52 Z-29"), "Manual bar-pull must not emit G52 shift:\n{nc_bp}");
+
+    // 2. Chained 3-setup tubular remaining_stock: Op 1 -> Op 2 (remaining_stock) -> Op 3 (remaining_stock)
+    //    with a deep Ø26mm drill in Op 1 penetrating past Op 1's kerf into Op 2, then parted before Op 3!
+    let src_chain3 = r#"clearnc v1
+program "TUBE-CHAINED-3SETUP-REMNANT" {
+  flavor:   lathe
+  units:    metric
+  material: "6061-T6"
+}
+stock { form: tube, dia: 50mm, pre_bore: 20mm, stick_out: 110mm }
+tools {
+  tool od_r { type: od_turn,  nose_rad: 0.8mm, approach: 95deg, tip_direction: 3 }
+  tool d26  { type: u_drill,  dia: 26mm, max_depth: 70mm }
+  tool bb16 { type: id_bore,  min_bore: 16mm, max_reach: 45mm, nose_rad: 0.4mm, tip_direction: 2 }
+  tool part { type: part_off, width: 3.0mm, max_dia: 55mm }
+}
+profile id_op2 (side: id) {
+  start dia 32mm, z 0mm
+  line to dia 32mm, z -12mm
+}
+profile id_op3 (side: id) {
+  start dia 28mm, z 0mm
+  line to dia 28mm, z -15mm
+}
+setup "Op 1 - Deep U-Drill & Part Ring 1" {
+  workholding { chuck: hard_3jaw, grip_len: 25mm, jaw_face_z: -110mm }
+  datum { work_offset: "G54", z_zero: finished_front_face }
+  safety { safe_index: (dia 150mm, z 40mm), clearance_rad: 2mm, clearance_z: 2mm, jaw_margin: 3mm, max_spindle: 2600 rpm }
+  step "Face 1" { face { tool: od_r, from_z: 1.0mm, to_z: 0mm, speed: 240 m/min, feed: 0.18 mm/rev, coolant: flood } }
+  step "Deep Drill Past Part 1" { drill { tool: d26, depth: 40mm, speed: 1200 rpm, feed: 0.12 mm/rev, coolant: flood } }
+  step "Part 1" { part_off { tool: part, at_z: -20mm, to_dia: dia 18mm, speed: 120 m/min, feed: 0.08 mm/rev, coolant: flood } }
+}
+setup "Op 2 - Remnant Ring 2 (Carries Ø26 Front, Ø20 Back)" {
+  workholding { chuck: hard_3jaw, from_setup: 1, workpiece: remaining_stock, grip_len: 25mm }
+  datum { z_zero: finished_front_face }
+  safety { safe_index: (dia 150mm, z 40mm), clearance_rad: 2mm, clearance_z: 2mm, jaw_margin: 3mm, max_spindle: 2600 rpm }
+  step "Face 2" { face { tool: od_r, from_z: 0.5mm, to_z: 0mm, speed: 240 m/min, feed: 0.16 mm/rev, coolant: flood } }
+  step "Bore 2" { bore_rough { tool: bb16, profile: id_op2, doc: 1.5mm, speed: 180 m/min, feed: 0.15 mm/rev, coolant: flood } }
+  step "Part 2" { part_off { tool: part, at_z: -22mm, to_dia: dia 18mm, speed: 120 m/min, feed: 0.08 mm/rev, coolant: flood } }
+}
+setup "Op 3 - Remnant Ring 3 (Fresh Raw Ø20 Tube)" {
+  workholding { chuck: hard_3jaw, from_setup: 2, workpiece: remaining_stock, grip_len: 25mm }
+  datum { z_zero: finished_front_face }
+  safety { safe_index: (dia 150mm, z 40mm), clearance_rad: 2mm, clearance_z: 2mm, jaw_margin: 3mm, max_spindle: 2600 rpm }
+  step "Face 3" { face { tool: od_r, from_z: 0.5mm, to_z: 0mm, speed: 240 m/min, feed: 0.16 mm/rev, coolant: flood } }
+  step "Bore 3" {
+    bore_rough  { tool: bb16, profile: id_op3, doc: 1.5mm, leave_dia: 0.4mm, leave_z: 0.1mm, speed: 180 m/min, feed: 0.15 mm/rev, coolant: flood }
+    bore_finish { tool: bb16, profile: id_op3, speed: 200 m/min, feed: 0.08 mm/rev, coolant: flood }
+  }
+}
+"#;
+    verify_tubular_remnant_full_pipeline(src_chain3, "tube_chain3", 3);
+
+    let out3 = compile_program_full(src_chain3, Some("syntec_22ta"), None, Some(8122), Some(false), Some("standard"));
+    let sim3 = out3.simulation.as_ref().unwrap();
+    let op2_3 = sim3.setups[1].lathe.as_ref().unwrap();
+    let op3_3 = sim3.setups[2].lathe.as_ref().unwrap();
+
+    // Op 2 front (Z=-8mm): Op 1's 40mm Ø26mm U-drill penetrated 17mm past -23mm kerf -> ID_r = 13mm
+    // Op 2 back (Z=-30mm): beyond Op 1 drill -> raw tube ID_r = 10mm
+    let (_, op2_id_front) = sample_at_z(op2_3, -8.0);
+    let (_, op2_id_back) = sample_at_z(op2_3, -30.0);
+    assert!(
+        (op2_id_front - 13.0).abs() <= 0.3,
+        "Op 2 front at Z=-8 should carry Ø26mm drill (R=13mm), got {op2_id_front}"
+    );
+    assert!(
+        (op2_id_back - 10.0).abs() <= 0.2,
+        "Op 2 deeper at Z=-30 should return to raw Ø20mm tube (R=10mm), got {op2_id_back}"
+    );
+
+    // Op 3 starts behind Op 2's -25mm kerf (48mm total consumed > 40mm drill): must start at raw Ø20mm tube (R=10mm)
+    // and finish bored cleanly to Ø28mm (R=14mm)!
+    let (op3_init_od, op3_init_id) = sample_at_z(op3_3, -8.0);
+    assert!(
+        (op3_init_od - 25.0).abs() <= 0.2 && (op3_init_id - 10.0).abs() <= 0.2,
+        "Op 3 must start at raw Ø50/Ø20 tube (OD_r=25, ID_r=10), got OD_r={op3_init_od}, ID_r={op3_init_id}"
+    );
+    let (_, op3_fin_id) = sample_final_at_z(op3_3, -8.0);
+    assert!(
+        (op3_fin_id - 14.0).abs() <= 0.3,
+        "Op 3 final bore at Z=-8 should be Ø28mm (R=14mm), got {op3_fin_id}"
+    );
+
+    // Cumulative G52 shifts: Op 2 = -(20 + 3 + 0.5) = -23.500, Op 3 = -23.5 - (22 + 3 + 0.5) = -49.000
+    let nc3 = match out3.gcode.as_ref().unwrap() {
+        clearnc::CompiledGcode::Single(s) => s.clone(),
+        clearnc::CompiledGcode::Setups(m) => m.values().cloned().collect::<Vec<_>>().join("\n"),
+    };
+    assert!(nc3.contains("G52 Z-23.500"), "Missing Op 2 G52 Z-23.500:\n{nc3}");
+    assert!(nc3.contains("G52 Z-49.000"), "Missing Op 3 G52 Z-49.000:\n{nc3}");
 }

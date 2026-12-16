@@ -6956,7 +6956,14 @@ fn validate_lathe(
     } else {
         None
     };
-    let stock_bore = q_val(prog.stock.get("pre_bore"), &[Dimension::Length, Dimension::Diameter]).unwrap_or(0.0);
+    let stock_bore = q_val(
+        prog.stock
+            .get("pre_bore")
+            .or_else(|| prog.stock.get("id"))
+            .or_else(|| prog.stock.get("bore")),
+        &[Dimension::Length, Dimension::Diameter],
+    )
+    .unwrap_or(0.0);
     let mut finished_lathe_bores: HashMap<usize, (&ExpandedSetup, LatheBoreProfile)> = HashMap::new();
     let mut setup_stick_outs: HashMap<usize, f64> = HashMap::new();
 
@@ -7232,6 +7239,7 @@ fn validate_lathe(
                             })
                         })
                         .or_else(|| q_val(prog.stock.get("stick_out"), &[Dimension::Length]))
+                        .or_else(|| q_val(prog.stock.get("length"), &[Dimension::Length]))
                         .unwrap_or(80.0);
                     let setup_face_alw = lathe_setup_face_allowance(setup);
                     Some((prev_so - (po_z.abs() + kerf + setup_face_alw)).max(5.0))
@@ -13899,27 +13907,40 @@ fn validate_stock_forms(prog: &ExpandedProgram, report: &mut ValidationReport) {
     let form = prog.stock.get("form").and_then(EvalVal::as_str).unwrap_or("");
     match form {
         "tube" => {
-            let od = q_val(prog.stock.get("od"), &[Dimension::Length, Dimension::Diameter]).unwrap_or(0.0);
-            let id = q_val(prog.stock.get("id"), &[Dimension::Length, Dimension::Diameter]).unwrap_or(-1.0);
+            let od = q_val(
+                prog.stock.get("od").or_else(|| prog.stock.get("dia")),
+                &[Dimension::Length, Dimension::Diameter],
+            )
+            .unwrap_or(0.0);
+            let id = q_val(
+                prog.stock
+                    .get("id")
+                    .or_else(|| prog.stock.get("pre_bore"))
+                    .or_else(|| prog.stock.get("bore")),
+                &[Dimension::Length, Dimension::Diameter],
+            )
+            .unwrap_or(-1.0);
             let len = q_val(prog.stock.get("length"), &[Dimension::Length])
                 .or_else(|| q_val(prog.stock.get("height"), &[Dimension::Length]))
+                .or_else(|| q_val(prog.stock.get("stick_out"), &[Dimension::Length]))
+                .or_else(|| q_val(prog.stock.get("len"), &[Dimension::Length]))
                 .unwrap_or(0.0);
             if od <= 0.0 || id < 0.0 || id >= od {
                 report.add_error(
                     "CNC-5X04",
                     "invalid_tube_stock",
-                    format!("Tube stock requires 0 <= id < od (got id={id:.2}mm, od={od:.2}mm)."),
+                    format!("Tube stock requires 0 <= id/pre_bore < od/dia (got id={id:.2}mm, od={od:.2}mm)."),
                     None,
                     None,
                     None,
-                    Some("Set `id` strictly smaller than `od` (e.g., `od: 90mm, id: 50mm`)."),
+                    Some("Set `id` (or `pre_bore`) strictly smaller than `od` (or `dia`), e.g. `od: 90mm, id: 50mm`."),
                 );
             }
             if len <= 0.0 {
                 report.add_error(
                     "CNC-5X04",
                     "invalid_tube_stock",
-                    "Tube stock requires a positive `length` (or `height`).",
+                    "Tube stock requires a positive `length`, `height`, or `stick_out`.",
                     None,
                     None,
                     None,
@@ -15092,6 +15113,7 @@ fn validate_millturn(
     };
     let stock_bore = q_val(prog.stock.get("pre_bore"), &[Dimension::Length, Dimension::Diameter])
         .or_else(|| q_val(prog.stock.get("id"), &[Dimension::Length, Dimension::Diameter]))
+        .or_else(|| q_val(prog.stock.get("bore"), &[Dimension::Length, Dimension::Diameter]))
         .unwrap_or(0.0);
 
     for setup in &prog.setups {

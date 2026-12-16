@@ -627,17 +627,28 @@ impl LatheSetupStockState {
         prior_clip: Option<&LatheOp2StockClip>,
         moves: &[Move],
     ) -> Self {
-        let mut min_z = jaw_face_z.unwrap_or(-100.0).min(front_z - 50.0);
+        let mut min_z = jaw_face_z
+            .filter(|v| v.is_finite())
+            .unwrap_or(-100.0)
+            .min(front_z - 50.0);
         let mut max_z = front_z + 5.0;
         if let Some((po_z, bw, _)) = part_off {
-            min_z = min_z.min(po_z - bw - 5.0);
+            if po_z.is_finite() && bw.is_finite() {
+                min_z = min_z.min(po_z - bw - 5.0);
+            }
         }
         if let Some(cl) = carried_part_len {
-            min_z = min_z.min(front_z - cl - 5.0);
+            if cl.is_finite() {
+                min_z = min_z.min(front_z - cl - 5.0);
+            }
         }
         if let Some(pc) = prior_clip {
-            min_z = min_z.min(pc.z_min);
-            max_z = max_z.max(pc.z_max);
+            if pc.z_min.is_finite() {
+                min_z = min_z.min(pc.z_min);
+            }
+            if pc.z_max.is_finite() {
+                max_z = max_z.max(pc.z_max);
+            }
         }
         for mv in moves {
             if matches!(
@@ -645,21 +656,26 @@ impl LatheSetupStockState {
                 "linear" | "arc_cw" | "arc_ccw" | "cycle_drill" | "cycle_peck"
             ) {
                 if let Some(z) = mv.z {
-                    min_z = min_z.min(z - 2.0);
-                    max_z = max_z.max(z + 2.0);
+                    if z.is_finite() {
+                        min_z = min_z.min(z - 2.0);
+                        max_z = max_z.max(z + 2.0);
+                    }
                 }
             }
         }
-        if max_z <= min_z + 1.0 {
+        if !min_z.is_finite() {
+            min_z = -100.0;
+        }
+        if !max_z.is_finite() || max_z <= min_z + 1.0 {
             max_z = min_z + 20.0;
         }
-        let span = max_z - min_z;
+        let span = (max_z - min_z).clamp(10.0, 20_000.0);
         let bin_size = if span / LATHE_BIN_SIZE_MM > 4000.0 {
             (span / 4000.0 * 100.0).ceil() / 100.0
         } else {
             LATHE_BIN_SIZE_MM
         };
-        let n_bins = ((span / bin_size).ceil() as usize).max(16);
+        let n_bins = ((span / bin_size).ceil() as usize).clamp(16, 4096);
 
         let mut od_dia = vec![stock_dia; n_bins];
         let mut id_dia = vec![stock_bore; n_bins];
@@ -797,28 +813,83 @@ pub(crate) fn clip_lathe_op2_stock(
     match wp_mode {
         LatheWorkpieceMode::Stock => None,
         LatheWorkpieceMode::RemainingStock => {
-            // Remaining bar stub behind the parting blade: OD is untouched raw bar;
-            // only a deep drill extending past the parting kerf carries over as an ID bore.
+            // Remaining bar/tube stub behind the parting blade: OD is untouched raw stock;
+            // only a deep drill extending past the parting kerf carries over as a larger ID bore,
+            // while any tubular `stock_bore` continues through the entire remaining stub.
             let (at_z, blade_w, prev_fz) = prev.part_off?;
-            let rest_depth = prev.drilled_bore_depth - ((prev_fz - at_z).abs() + blade_w);
+            let consumed_z = (prev_fz - at_z).abs() + blade_w;
+            let rest_depth = prev.drilled_bore_depth - consumed_z;
             let (cb_dia, cb_depth) = if rest_depth > 0.05 && prev.drilled_bore_dia > 1e-3 {
-                (prev.drilled_bore_dia, rest_depth)
+                (prev.drilled_bore_dia.max(stock_bore), rest_depth)
             } else {
                 (stock_bore, if stock_bore > 0.0 { f64::INFINITY } else { 0.0 })
             };
-            let z_min = (cur_front_z - rest_depth.max(50.0) - 5.0).min(-60.0);
-            let z_max = cur_front_z + 5.0;
-            let n_bins = (((z_max - z_min) / LATHE_BIN_SIZE_MM).ceil() as usize).max(16);
-            let mut id_dia = vec![stock_bore; n_bins];
+            // Never let non-finite `rest_depth` (e.g., `f64::INFINITY` from tubular through-bore)
+            // enter `z_min` / `n_bins` allocation math!
+            let finite_rest_depth = if rest_depth.is_finite() {
+                rest_depth.max(0.0)
+            } else {
+                0.0
+            };
+            let mut span_back = finite_rest_depth.clamp(50.0, 2000.0);
+            if let Some(so) = q_opt(prog.stock.get("stick_out"))
+                .or_else(|| q_opt(prog.stock.get("length")))
+                .or_else(|| q_opt(prog.stock.get("len")))
+            {
+                if so.is_finite() && so > 0.0 {
+                    span_back = span_back.max(so.min(2000.0));
+                }
+            }
+            if let Some(jfz) = q_opt(cur_setup.workholding.get("jaw_face_z")) {
+                if jfz.is_finite() {
+                    span_back = span_back.max((cur_front_z - jfz).abs().min(2000.0));
+                }
+            }
+            for st in &cur_setup.steps {
+                for op in &st.ops {
+                    if let Some(pname) = op.fields.get("profile").and_then(EvalVal::as_str) {
+                        if let Some(prof) = prog.profiles.get(pname) {
+                            for seg in &prof.segments {
+                                if seg.z_mm.is_finite() {
+                                    span_back = span_back.max((cur_front_z - seg.z_mm).abs().min(2000.0));
+                                }
+                            }
+                        }
+                    }
+                    for key in ["depth", "at_z", "z", "to_z", "from_z"] {
+                        if let Some(v) = q_opt(op.fields.get(key)) {
+                            if v.is_finite() {
+                                let d = if key == "depth" {
+                                    v.abs()
+                                } else {
+                                    (cur_front_z - v).abs()
+                                };
+                                span_back = span_back.max(d.min(2000.0));
+                            }
+                        }
+                    }
+                }
+            }
+            let safe_front_z = if cur_front_z.is_finite() { cur_front_z } else { 0.0 };
+            let z_min = (safe_front_z - span_back - 5.0).min(-60.0);
+            let z_max = safe_front_z + 5.0;
+            let span = (z_max - z_min).clamp(10.0, 20_000.0);
+            let bin_size = if span / LATHE_BIN_SIZE_MM > 4000.0 {
+                (span / 4000.0 * 100.0).ceil() / 100.0
+            } else {
+                LATHE_BIN_SIZE_MM
+            };
+            let n_bins = ((span / bin_size).ceil() as usize).clamp(16, 4096);
+            let mut id_dia = vec![stock_bore.max(0.0); n_bins];
             if cb_dia > 1e-3 && cb_depth > 0.05 {
                 let z_lo = if cb_depth.is_finite() {
-                    cur_front_z - cb_depth
+                    safe_front_z - cb_depth + 0.05
                 } else {
-                    z_min
+                    z_min - 1.0
                 };
                 for (i, slot) in id_dia.iter_mut().enumerate() {
-                    let zc = z_min + (i as f64 + 0.5) * LATHE_BIN_SIZE_MM;
-                    if zc >= z_lo + 0.05 && zc <= cur_front_z + 0.5 {
+                    let zc = z_min + (i as f64 + 0.5) * bin_size;
+                    if zc >= z_lo && zc <= safe_front_z + 0.5 {
                         *slot = slot.max(cb_dia);
                     }
                 }
@@ -826,13 +897,13 @@ pub(crate) fn clip_lathe_op2_stock(
             Some(LatheOp2StockClip {
                 from_setup: from_idx,
                 raw_stock_dia: stock_dia,
-                stock_bore,
+                stock_bore: stock_bore.max(0.0),
                 carried_part_len: None,
                 carried_bore_dia: cb_dia,
                 carried_bore_depth: cb_depth,
                 z_min,
                 z_max,
-                bin_size: LATHE_BIN_SIZE_MM,
+                bin_size,
                 od_dia: vec![stock_dia; n_bins],
                 id_dia,
             })
@@ -865,13 +936,13 @@ pub(crate) fn clip_lathe_op2_stock(
                 } else {
                     cur_front_z + setup_face_alw + 5.0
                 };
-                let span = (z_max - z_min).max(10.0);
+                let span = (z_max - z_min).clamp(10.0, 20_000.0);
                 let bin_size = if span / LATHE_BIN_SIZE_MM > 4000.0 {
                     (span / 4000.0 * 100.0).ceil() / 100.0
                 } else {
                     LATHE_BIN_SIZE_MM
                 };
-                let n_bins = ((span / bin_size).ceil() as usize).max(16);
+                let n_bins = ((span / bin_size).ceil() as usize).clamp(16, 4096);
                 let mut od_dia = vec![stock_dia; n_bins];
                 let mut id_dia = vec![stock_bore; n_bins];
 
@@ -1203,5 +1274,127 @@ mod tests {
         // Carried Ø18mm bore -> safe start is 17.5mm (never cuts air from 10mm)
         let start = clip.effective_bore_start_dia(10.0, 29.7, 0.0, -25.0, 0.0);
         assert!((start - 17.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn remaining_stock_handles_infinite_tubular_bore_depth_and_large_spans_without_panic() {
+        let src = r#"clearnc v1
+program "Tubular_Remnant_Unit" {
+  flavor: lathe
+  units: metric
+  material: "6061-T6"
+}
+stock { form: tube, od: 50mm, id: 20mm, stick_out: 120mm }
+tools {
+  tool od_r   { type: od_turn, nose_rad: 0.8mm }
+  tool cutoff { type: part_off, width: 3.0mm, max_dia: 55mm }
+}
+setup "Op 1" {
+  workholding { chuck: hard_3jaw, grip_len: 25mm, jaw_face_z: -120mm }
+  datum { z_zero: finished_front_face }
+  safety { safe_index: (dia 140mm, z 40mm), clearance_rad: 2mm, clearance_z: 2mm, max_spindle: 2600 rpm }
+  step "Part" { part_off { tool: cutoff, at_z: -30mm, to_dia: dia 18mm, speed: 120 m/min, feed: 0.08 mm/rev, coolant: flood } }
+}
+setup "Op 2" {
+  workholding { chuck: hard_3jaw, from_setup: 1, workpiece: remaining_stock, grip_len: 25mm }
+  datum { z_zero: finished_front_face }
+  safety { safe_index: (dia 140mm, z 40mm), clearance_rad: 2mm, clearance_z: 2mm, max_spindle: 2600 rpm }
+  step "Face" { face { tool: od_r, from_z: 0.5mm, to_z: 0mm, speed: 240 m/min, feed: 0.16 mm/rev, coolant: flood } }
+}
+"#;
+        let parsed = crate::parse(src).expect("parse");
+        let mut rep = crate::diagnostics::ValidationReport::default();
+        let prog = crate::expander::expand_program(&parsed, &mut rep);
+
+        // 1. Direct regression for f64::INFINITY drilled_bore_depth (previously panicked with usize::MAX)
+        let mut prev_states = HashMap::new();
+        prev_states.insert(
+            1usize,
+            LatheSetupStockState {
+                setup_index: 1,
+                stock_dia: 50.0,
+                stock_bore: 20.0,
+                front_z: 0.0,
+                is_back_datum: false,
+                part_off: Some((-30.0, 3.0, 0.0)),
+                carried_part_len: Some(30.0),
+                drilled_bore_dia: 20.0,
+                drilled_bore_depth: f64::INFINITY,
+                z_min: -125.0,
+                z_max: 5.0,
+                bin_size: LATHE_BIN_SIZE_MM,
+                od_dia: vec![50.0; 520],
+                id_dia: vec![20.0; 520],
+            },
+        );
+        let clip_inf = clip_lathe_op2_stock(
+            &prev_states,
+            &prog,
+            Some(&prog.setups[0]),
+            &prog.setups[1],
+            Some(1),
+            LatheWorkpieceMode::RemainingStock,
+            false,
+            false,
+            0.0,
+            50.0,
+            20.0,
+            0.5,
+        )
+        .expect("RemainingStock clip must succeed with infinite tubular bore depth");
+        assert!(clip_inf.z_min.is_finite() && clip_inf.z_max.is_finite());
+        assert!(clip_inf.z_min <= -120.0, "must honor 120mm stick_out, got {}", clip_inf.z_min);
+        assert!(clip_inf.id_dia.len() <= 4096 && clip_inf.id_dia.len() >= 16);
+        assert!((clip_inf.carried_bore_dia - 20.0).abs() < 1e-6);
+        assert!((clip_inf.min_carried_id_over(-80.0, 0.0) - 20.0).abs() < 1e-6);
+
+        // 2. Tubular stock with deeper Ø28mm drill extending 17mm past the -33mm kerf
+        prev_states.get_mut(&1).unwrap().drilled_bore_dia = 28.0;
+        prev_states.get_mut(&1).unwrap().drilled_bore_depth = 50.0;
+        let clip_deep = clip_lathe_op2_stock(
+            &prev_states,
+            &prog,
+            Some(&prog.setups[0]),
+            &prog.setups[1],
+            Some(1),
+            LatheWorkpieceMode::RemainingStock,
+            false,
+            false,
+            0.0,
+            50.0,
+            20.0,
+            0.5,
+        )
+        .expect("RemainingStock clip with deep drill past parting");
+        assert!((clip_deep.carried_bore_dia - 28.0).abs() < 1e-6);
+        assert!((clip_deep.carried_bore_depth - 17.0).abs() < 1e-6);
+        assert!((clip_deep.sample_id_at_z(-10.0) - 28.0).abs() < 1e-6);
+        assert!((clip_deep.sample_id_at_z(-30.0) - 20.0).abs() < 1e-6);
+
+        // 3. Large stick_out (> 1000mm) dynamically scales bin_size and caps bins <= 4096
+        let mut huge_prog = prog.clone();
+        huge_prog.stock.insert(
+            "stick_out".into(),
+            EvalVal::Qty(crate::units::Quantity::mm(1800.0)),
+        );
+        let clip_huge = clip_lathe_op2_stock(
+            &prev_states,
+            &huge_prog,
+            Some(&huge_prog.setups[0]),
+            &huge_prog.setups[1],
+            Some(1),
+            LatheWorkpieceMode::RemainingStock,
+            false,
+            false,
+            0.0,
+            50.0,
+            20.0,
+            0.5,
+        )
+        .expect("RemainingStock clip with large stick_out");
+        assert!(clip_huge.bin_size > LATHE_BIN_SIZE_MM);
+        assert!(clip_huge.id_dia.len() <= 4096);
+        assert!((clip_huge.sample_id_at_z(-10.0) - 28.0).abs() < 1e-6);
+        assert!((clip_huge.sample_id_at_z(-500.0) - 20.0).abs() < 1e-6);
     }
 }
