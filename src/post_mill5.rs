@@ -8,6 +8,9 @@
 use std::collections::{BTreeMap, HashMap};
 
 use crate::compiler_mill5::{g68_2_euler_zxz, work_plane_basis};
+use crate::gcode_sanitize::{
+    sanitize_comment_body, sanitize_lines_in_place, truncate_comment_body, wrap_comment_lines,
+};
 use crate::machines::{ControllerDialect, MachineProfile, RigidTapStyle};
 use crate::motion::{
     tooling_map_from_pockets, MotionPlan, SourceMap, ToolSlot, ToolingMap, TraceEntry,
@@ -27,19 +30,15 @@ fn fmt_num(v: f64) -> String {
     }
 }
 
-/// Comment text a control accepts: ASCII only. Long dashes become `-`, the degree sign is dropped,
-/// and any other non-ASCII character becomes a space.
+/// Sanitize comment text into strictly controller-safe uppercase 7-bit ASCII
+/// with zero nested parens, zero macro brackets `[ ]`, and zero unsafe symbols.
 fn comment(s: &str) -> String {
-    s.chars()
-        .filter(|&c| c != '°')
-        .map(|c| match c {
-            '(' => '[',
-            ')' => ']',
-            '—' | '–' | '−' => '-',
-            c if c.is_ascii() && !c.is_ascii_control() => c.to_ascii_uppercase(),
-            _ => ' ',
-        })
-        .collect()
+    let clean = sanitize_comment_body(s, ControllerDialect::MitsubishiM80);
+    if clean.is_empty() {
+        "CLEARNC".into()
+    } else {
+        truncate_comment_body(&clean, 70)
+    }
 }
 
 fn okuma_wcs_h(wo: &str) -> u32 {
@@ -389,9 +388,9 @@ pub fn post_mill5_with_tooling_map(
 
         if is_siemens {
             lines.push(format!("; CLEARNC 5-AXIS {} - {}", comment(&plan.program_name), comment(&setup.title)));
-            lines.push(format!("; CONTROLLER: {} | MATERIAL: {}", comment(&machine.header_label()), comment(&plan.material)));
+            lines.push(format!("; CONTROLLER: {} / MATERIAL: {}", comment(&machine.header_label()), comment(&plan.material)));
             for note in &setup.datum_comments {
-                lines.push(format!("; {}", comment(note)));
+                lines.extend(wrap_comment_lines(note, machine.dialect));
             }
             crate::post_mill3::emit_mill_tool_referencing_summary(&mut lines, setup, &slot_map, true);
             for hook in &machine.hooks.program_header_lines {
@@ -408,12 +407,12 @@ pub fn post_mill5_with_tooling_map(
                 comment(&setup.title)
             ));
             lines.push(format!(
-                "(CLEARNC 5-AXIS | CONTROLLER: {} | MATERIAL: {})",
+                "(CLEARNC 5-AXIS / CONTROLLER: {} / MATERIAL: {})",
                 comment(&machine.header_label()),
                 comment(&plan.material)
             ));
             for note in &setup.datum_comments {
-                lines.push(format!("({})", comment(note)));
+                lines.extend(wrap_comment_lines(note, machine.dialect));
             }
             crate::post_mill3::emit_mill_tool_referencing_summary(&mut lines, setup, &slot_map, false);
             for hook in &machine.hooks.program_header_lines {
@@ -432,12 +431,12 @@ pub fn post_mill5_with_tooling_map(
                 comment(&setup.title)
             ));
             lines.push(format!(
-                "(CLEARNC 5-AXIS | CONTROLLER: {} | MATERIAL: {})",
+                "(CLEARNC 5-AXIS / CONTROLLER: {} / MATERIAL: {})",
                 comment(&machine.header_label()),
                 comment(&plan.material)
             ));
             for note in &setup.datum_comments {
-                lines.push(format!("({})", comment(note)));
+                lines.extend(wrap_comment_lines(note, machine.dialect));
             }
             crate::post_mill3::emit_mill_tool_referencing_summary(&mut lines, setup, &slot_map, false);
             for hook in &machine.hooks.program_header_lines {
@@ -458,12 +457,12 @@ pub fn post_mill5_with_tooling_map(
                 comment(&setup.title)
             ));
             lines.push(format!(
-                "(CLEARNC 5-AXIS | CONTROLLER: {} | MATERIAL: {})",
+                "(CLEARNC 5-AXIS / CONTROLLER: {} / MATERIAL: {})",
                 comment(&machine.header_label()),
                 comment(&plan.material)
             ));
             for note in &setup.datum_comments {
-                lines.push(format!("({})", comment(note)));
+                lines.extend(wrap_comment_lines(note, machine.dialect));
             }
             crate::post_mill3::emit_mill_tool_referencing_summary(&mut lines, setup, &slot_map, false);
             for hook in &machine.hooks.program_header_lines {
@@ -1910,6 +1909,7 @@ pub fn post_mill5_with_tooling_map(
             lines.push("%".into());
         }
 
+        sanitize_lines_in_place(&mut lines, machine.dialect);
         out_files.insert(format!("setup_{}", setup.index), lines.join("\n"));
     }
 

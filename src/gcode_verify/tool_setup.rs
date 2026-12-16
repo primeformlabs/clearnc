@@ -744,6 +744,14 @@ pub fn verify_tool_setup_gcode_with_tooling(
         );
     }
 
+    super::append_controller_compliance_issues(
+        gcode,
+        dialect,
+        TOOL_SETUP_PROGRAM_KEY,
+        None,
+        &mut issues,
+    );
+
     let error_count = issues
         .iter()
         .filter(|i| i.severity == Severity::Error)

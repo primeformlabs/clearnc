@@ -11,6 +11,10 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use crate::gcode_sanitize::{
+    sanitize_comment_body, sanitize_lines_in_place, truncate_comment_body, wrap_comment_lines,
+};
+use crate::machines::ControllerDialect;
 use crate::motion::{MotionPlan, SourceMap, TraceEntry};
 
 fn fmt_num(v: f64) -> String {
@@ -23,43 +27,21 @@ fn fmt_num(v: f64) -> String {
 }
 
 fn comment(text: &str) -> String {
-    let mut out = String::new();
-    for ch in text.chars() {
-        if ch == '°' {
-            continue;
-        }
-        let mapped = match ch {
-            '—' | '–' | '−' => '-',
-            c if c.is_ascii_alphanumeric() || matches!(c, ' ' | '.' | '_' | '/' | '+' | '-') => {
-                c.to_ascii_uppercase()
-            }
-            _ => ' ',
-        };
-        out.push(mapped);
-        if out.len() >= 68 {
-            break;
-        }
+    let clean = sanitize_comment_body(text, ControllerDialect::MazakEia);
+    if clean.is_empty() {
+        "CLEARNC".into()
+    } else {
+        truncate_comment_body(&clean, 68)
     }
-    let trimmed = out.trim();
-    if trimmed.is_empty() { "CLEARNC".into() } else { trimmed.to_string() }
 }
 
 fn ref_comment(text: &str) -> String {
-    let mut out = String::new();
-    for ch in text.to_ascii_uppercase().chars() {
-        if ch.is_ascii_alphanumeric()
-            || matches!(ch, ' ' | '.' | '_' | '/' | '+' | '-' | ':' | '=' | ',' | '|' | '>' | '\'')
-        {
-            out.push(ch);
-        } else {
-            out.push(' ');
-        }
-        if out.len() >= 92 {
-            break;
-        }
+    let clean = sanitize_comment_body(text, ControllerDialect::MazakEia);
+    if clean.is_empty() {
+        "CLEARNC".into()
+    } else {
+        truncate_comment_body(&clean, 70)
     }
-    let trimmed = out.trim();
-    if trimmed.is_empty() { "CLEARNC".into() } else { trimmed.to_string() }
 }
 
 fn emit_millturn_referencing_summary(
@@ -73,12 +55,32 @@ fn emit_millturn_referencing_summary(
     }
     let is_siemens = dialect == crate::machines::ControllerDialect::Siemens840d;
     let is_okuma = dialect == crate::machines::ControllerDialect::OkumaOsp;
+    let max_inner = crate::gcode_sanitize::ControllerGcodeLimits::for_dialect(dialect)
+        .max_comment_line_len
+        .saturating_sub(2);
     let push_c = |lines: &mut Vec<String>, body: &str| {
-        let clean = ref_comment(body);
-        if is_siemens {
-            lines.push(format!("; {clean}"));
+        if body.contains(" | ") {
+            let mut cur = String::new();
+            for clause in body.split(" | ") {
+                let clean_clause = sanitize_comment_body(clause, dialect);
+                if clean_clause.is_empty() {
+                    continue;
+                }
+                if cur.is_empty() {
+                    cur = clean_clause;
+                } else if cur.len() + 3 + clean_clause.len() <= max_inner {
+                    cur.push_str(" / ");
+                    cur.push_str(&clean_clause);
+                } else {
+                    lines.extend(wrap_comment_lines(&cur, dialect));
+                    cur = clean_clause;
+                }
+            }
+            if !cur.is_empty() {
+                lines.extend(wrap_comment_lines(&cur, dialect));
+            }
         } else {
-            lines.push(format!("({clean})"));
+            lines.extend(wrap_comment_lines(body, dialect));
         }
     };
     push_c(lines, "MILL-TURN REFERENCING CONTRACT");
@@ -507,13 +509,13 @@ pub fn post_millturn_for_machine(
                     let c_phase_on = mv.meta["c_phase_sync"].as_bool().unwrap_or(false);
                     let seat_mode = mv.meta["seat_mode"].as_str().unwrap_or("grip_len");
 
-                    lines.push("(AUTOMATED SUB-SPINDLE HANDOFF: OP 1 -> OP 2)".into());
+                    lines.push("(AUTOMATED SUB-SPINDLE HANDOFF: OP 1 TO OP 2)".into());
                     lines.push("M307 (SUB-SPINDLE CHUCK OPEN)".into());
                     lines.push(format!("G97 S{sync_rpm} M03"));
                     if !c_phase_explicit {
-                        lines.push("M511 (SYNCHRONIZE MAIN & SUB-SPINDLE PHASE/SPEED)".into());
+                        lines.push("M511 (SYNCHRONIZE MAIN AND SUB-SPINDLE PHASE/SPEED)".into());
                     } else if c_phase_on {
-                        lines.push("M511 (SYNCHRONIZE MAIN & SUB-SPINDLE SPEED)".into());
+                        lines.push("M511 (SYNCHRONIZE MAIN AND SUB-SPINDLE SPEED)".into());
                         lines.push("M513 (LOCK C1-C2 PHASE SYNC)".into());
                     } else {
                         lines.push("M511 (SPEED SYNC ONLY - C-PHASE SYNC SKIPPED)".into());
@@ -966,6 +968,7 @@ pub fn post_millturn_for_machine(
         lines.push("M30".into());
         lines.push("%".into());
 
+        sanitize_lines_in_place(&mut lines, ControllerDialect::MazakEia);
         out_files.insert(format!("setup_{}", setup.index), format!("{}\n", lines.join("\n")));
     }
 
@@ -1795,6 +1798,7 @@ fn post_millturn_okuma_osp(
         lines.push("M02".into());
         lines.push("%".into());
 
+        sanitize_lines_in_place(&mut lines, ControllerDialect::OkumaOsp);
         out_files.insert(format!("setup_{}", setup.index), format!("{}\n", lines.join("\n")));
     }
 
@@ -2211,6 +2215,7 @@ fn post_millturn_siemens_840d(
         lines.push("M05".into());
         lines.push("M30".into());
 
+        sanitize_lines_in_place(&mut lines, ControllerDialect::Siemens840d);
         out_files.insert(format!("setup_{}", setup.index), format!("{}\n", lines.join("\n")));
     }
 

@@ -530,7 +530,7 @@ setup "Full Mill-Turn Referencing" {
     let res_m_man = compile_mt(src, "mazak_integrex_i200st", Some("manual"));
     assert!(res_m_man.ok);
     let nc_m_man = flatten_gcode(res_m_man.gcode.as_ref().unwrap());
-    assert!(nc_m_man.contains("M01 (OPERATOR CHECK: INSPECT TOOL 'D6_CROSS' FOR BREAKAGE)"));
+    assert!(nc_m_man.contains("M01 (OPERATOR CHECK: INSPECT TOOL D6_CROSS FOR BREAKAGE)"));
     assert!(!nc_m_man.contains("G65 P9858"));
 
     // Okuma MULTUS in probe mode: CALL OO30 + full G-code verification passes!

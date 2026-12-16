@@ -50,7 +50,7 @@ fn all_twelve_lathe_machines_emit_oem_tailstock_codes_and_pass_full_verification
         ),
         (
             "jyoti_dx200",
-            "M00 (OPERATOR: ADVANCE TAILSTOCK TO CENTER HOLE, CHECK PRESSURE, CYCLE START)",
+            "M00 (OPERATOR: ADVANCE TAILSTOCK TO CENTER HOLE, CHECK PRESSURE, START)",
             "M00 (OPERATOR: RETRACT TAILSTOCK CLEAR OF WORKPIECE, CYCLE START)",
             None,
         ),
@@ -58,14 +58,14 @@ fn all_twelve_lathe_machines_emit_oem_tailstock_codes_and_pass_full_verification
         ("haas_st25", "M21 (TAILSTOCK ENGAGE)", "M22 (TAILSTOCK RETRACT)", None),
         (
             "siemens_828d_lathe",
-            "M00 ; OPERATOR: ADVANCE TAILSTOCK TO CENTER HOLE, CHECK PRESSURE, CYCLE START",
+            "M00 ; OPERATOR: ADVANCE TAILSTOCK TO CENTER HOLE, CHECK PRESSURE, START",
             "M00 ; OPERATOR: RETRACT TAILSTOCK CLEAR OF WORKPIECE, CYCLE START",
             None,
         ),
         ("okuma_lb3000_ex2", "M56 (TAILSTOCK ENGAGE)", "M55 (TAILSTOCK RETRACT)", None),
         (
             "jyoti_dx200_siemens",
-            "M00 ; OPERATOR: ADVANCE TAILSTOCK TO CENTER HOLE, CHECK PRESSURE, CYCLE START",
+            "M00 ; OPERATOR: ADVANCE TAILSTOCK TO CENTER HOLE, CHECK PRESSURE, START",
             "M00 ; OPERATOR: RETRACT TAILSTOCK CLEAR OF WORKPIECE, CYCLE START",
             None,
         ),
@@ -485,7 +485,7 @@ fn defect_injection_catches_tailstock_mcode_and_manual_m00_with_spindle_running(
         ("okuma_lb3000_ex2", "M56 (TAILSTOCK ENGAGE)"),
         (
             "jyoti_dx200",
-            "M00 (OPERATOR: ADVANCE TAILSTOCK TO CENTER HOLE, CHECK PRESSURE, CYCLE START)",
+            "M00 (OPERATOR: ADVANCE TAILSTOCK TO CENTER HOLE, CHECK PRESSURE, START)",
         ),
     ] {
         let res = compile_program_full(&src, Some(machine_id), None, None, Some(false), Some("standard"));

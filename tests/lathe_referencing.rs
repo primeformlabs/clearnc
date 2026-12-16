@@ -433,7 +433,7 @@ setup "Op 1 - Pull, Probe, Face, Part & Check" {
         let nc = gcode_text(res.gcode.as_ref().unwrap());
         assert!(nc.contains("MANUAL Z0 LOCATE"), "manual ctrl={ctrl} missing M00 locate:\n{nc}");
         assert!(nc.contains("M01"), "manual ctrl={ctrl} missing M01 check_tool:\n{nc}");
-        assert!(nc.contains("INSPECT TOOL 'CUTOFF' FOR BREAKAGE"), "manual ctrl={ctrl} missing check_tool note:\n{nc}");
+        assert!(nc.contains("INSPECT TOOL CUTOFF FOR BREAKAGE"), "manual ctrl={ctrl} missing check_tool note:\n{nc}");
     }
 }
 

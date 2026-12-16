@@ -7,6 +7,12 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use crate::gcode_sanitize::{
+    format_comment_line as sanitize_format_comment_line,
+    format_inline_comment as sanitize_format_inline_comment, sanitize_comment_body,
+    sanitize_lines_in_place, truncate_comment_body, wrap_comment_lines_with_indent,
+    wrap_comment_lines_with_options,
+};
 use crate::machines::{ControllerDialect, RigidTapStyle, SafeHomeStyle};
 use crate::motion::{
     tooling_map_from_pockets, Mill3PostOptions, MotionPlan, Move, SoftJawSpec, SourceMap, ToolSlot,
@@ -23,20 +29,21 @@ fn fmt_num(v: f64) -> String {
     }
 }
 
-fn comment(text: &str) -> String {
-    let mut out = String::new();
-    for ch in text.to_ascii_uppercase().chars() {
-        if ch.is_ascii_alphanumeric() || matches!(ch, ' ' | '.' | '_' | '/' | '+' | '-') {
-            out.push(ch);
-        } else {
-            out.push(' ');
-        }
-        if out.len() >= 72 {
-            break;
-        }
+fn comment_dialect(is_siemens: bool) -> ControllerDialect {
+    if is_siemens {
+        ControllerDialect::Siemens840d
+    } else {
+        ControllerDialect::MitsubishiM80
     }
-    let trimmed = out.trim();
-    if trimmed.is_empty() { "CLEARNC".into() } else { trimmed.to_string() }
+}
+
+fn comment(text: &str) -> String {
+    let clean = sanitize_comment_body(text, ControllerDialect::MitsubishiM80);
+    if clean.is_empty() {
+        "CLEARNC".into()
+    } else {
+        truncate_comment_body(&clean, 70)
+    }
 }
 
 fn sanitize_siemens_prog_name(text: &str) -> String {
@@ -58,215 +65,44 @@ fn sanitize_siemens_prog_name(text: &str) -> String {
     if trimmed.is_empty() { "CLEARNC".into() } else { trimmed.to_string() }
 }
 
-fn ref_comment(text: &str) -> String {
-    let mut out = String::new();
-    for ch in text.to_ascii_uppercase().chars() {
-        if ch.is_ascii_alphanumeric()
-            || matches!(ch, ' ' | '.' | '_' | '/' | '+' | '-' | ':' | '=' | ',')
-        {
-            out.push(ch);
-        } else if ch == '|' {
-            out.push('/');
-        } else if ch == '(' || ch == ')' {
-            out.push(' ');
-        } else {
-            out.push(' ');
-        }
-        if out.len() >= 120 {
-            break;
-        }
-    }
-    let trimmed = out.trim();
-    if trimmed.is_empty() { "CLEARNC".into() } else { trimmed.to_string() }
-}
-
 fn fmt_ref_comment_line(is_siemens: bool, text: &str) -> String {
-    if is_siemens {
-        format!("; {}", ref_comment(text))
-    } else {
-        format!("({})", ref_comment(text))
-    }
+    sanitize_format_comment_line(text, comment_dialect(is_siemens))
 }
 
 fn fmt_ref_inline_comment(is_siemens: bool, code: &str, text: &str) -> String {
-    if is_siemens {
-        format!("{code} ; {}", ref_comment(text))
-    } else {
-        format!("{code} ({})", ref_comment(text))
-    }
+    sanitize_format_inline_comment(code, text, comment_dialect(is_siemens))
 }
 
 fn emit_datum_note_lines(lines: &mut Vec<String>, is_siemens: bool, note: &str) {
+    let dialect = comment_dialect(is_siemens);
     if note.starts_with("ROUGH VISUAL")
         || note.starts_with("2-EDGE CORNER")
         || note.starts_with("EDGE DATUM")
         || note.starts_with("MULTI-VISE")
     {
-        lines.extend(fmt_wrapped_checklist_lines(is_siemens, note, 68));
+        lines.extend(wrap_comment_lines_with_indent(note, dialect, "  "));
     } else {
-        lines.push(fmt_comment_line(is_siemens, note));
+        let wrapped = wrap_comment_lines_with_indent(note, dialect, "  ");
+        if wrapped.is_empty() {
+            lines.push(fmt_comment_line(is_siemens, note));
+        } else {
+            lines.extend(wrapped);
+        }
     }
 }
 
 fn fmt_comment_line(is_siemens: bool, text: &str) -> String {
-    if text.starts_with("REF:") {
-        return fmt_ref_comment_line(is_siemens, text);
-    }
-    if is_siemens {
-        format!("; {}", comment(text))
-    } else {
-        format!("({})", comment(text))
-    }
+    sanitize_format_comment_line(text, comment_dialect(is_siemens))
 }
 
 fn fmt_inline_comment(is_siemens: bool, code: &str, text: &str) -> String {
-    if is_siemens {
-        format!("{code} ; {}", comment(text))
-    } else {
-        format!("{code} ({})", comment(text))
-    }
-}
-
-/// Sanitize operator checklist text into strictly controller-safe uppercase ASCII
-/// (`A-Z`, `0-9`, `' '`, `'.'`, `'_'`, `'/'`, `'+'`, `'-'`, `':'`, `'='`, `','`)
-/// with zero nested parentheses and readable replacements for common CAD/Unicode symbols.
-fn sanitize_checklist_text(text: &str) -> String {
-    let mut raw = String::with_capacity(text.len() + 16);
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '-' if chars.peek() == Some(&'>') => {
-                chars.next();
-                raw.push_str(" - ");
-            }
-            '<' if chars.peek() == Some(&'=') => {
-                chars.next();
-                raw.push_str(" MAX ");
-            }
-            '>' if chars.peek() == Some(&'=') => {
-                chars.next();
-                raw.push_str(" MIN ");
-            }
-            '→' | '⇒' | '➜' => raw.push_str(" - "),
-            'Ø' | 'ø' | '⌀' => raw.push_str(" DIA "),
-            '°' => raw.push_str("DEG"),
-            '±' => raw.push_str("+/-"),
-            'θ' | 'Θ' => raw.push_str("THETA"),
-            '≤' => raw.push_str(" MAX "),
-            '≥' => raw.push_str(" MIN "),
-            '×' => raw.push('X'),
-            '—' | '–' => raw.push_str(" - "),
-            '·' | '•' => raw.push_str(" / "),
-            '|' => raw.push_str(" / "),
-            '&' => raw.push_str(" AND "),
-            ';' => raw.push(','),
-            '(' | ')' | '[' | ']' | '{' | '}' => raw.push(' '),
-            c if c.is_ascii_alphanumeric() => raw.push(c.to_ascii_uppercase()),
-            ' ' | '.' | '_' | '/' | '+' | '-' | ':' | '=' | ',' => raw.push(ch),
-            _ => raw.push(' '),
-        }
-    }
-
-    let mut out = String::with_capacity(raw.len());
-    let mut prev_space = true;
-    for ch in raw.chars() {
-        if ch == ' ' {
-            if !prev_space {
-                out.push(' ');
-                prev_space = true;
-            }
-        } else {
-            if matches!(ch, ':' | ',') && out.ends_with(' ') {
-                out.pop();
-            }
-            out.push(ch);
-            prev_space = false;
-        }
-    }
-    if out.ends_with(' ') {
-        out.pop();
-    }
-    out
+    sanitize_format_inline_comment(code, text, comment_dialect(is_siemens))
 }
 
 /// Format an operator checklist item into 1..N word-wrapped controller comment lines,
-/// each with inner text `<= max_len` (so `(...)` or `; ...` stays `<= max_len + 2`).
-/// Continuation lines are indented with two spaces so multi-line instructions are clear on CNC screens.
+/// each strictly `<= ControllerGcodeLimits::for_dialect(dialect).max_comment_line_len`.
 fn fmt_wrapped_checklist_lines(is_siemens: bool, text: &str, max_len: usize) -> Vec<String> {
-    let clean = sanitize_checklist_text(text);
-    if clean.is_empty() {
-        return Vec::new();
-    }
-    let limit = max_len.max(8);
-    let cont_prefix = "  ";
-    let mut wrapped: Vec<String> = Vec::new();
-    let mut current = String::new();
-
-    for word in clean.split(' ') {
-        if word.is_empty() {
-            continue;
-        }
-        if current.is_empty() {
-            let prefix = if wrapped.is_empty() { "" } else { cont_prefix };
-            let avail = limit.saturating_sub(prefix.len()).max(1);
-            if word.len() <= avail {
-                current.push_str(prefix);
-                current.push_str(word);
-            } else {
-                let mut rest = word;
-                while !rest.is_empty() {
-                    let p = if wrapped.is_empty() && current.is_empty() { "" } else { cont_prefix };
-                    let a = limit.saturating_sub(p.len()).max(1);
-                    let take = rest.len().min(a);
-                    let (head, tail) = rest.split_at(take);
-                    if tail.is_empty() {
-                        current.push_str(p);
-                        current.push_str(head);
-                    } else {
-                        wrapped.push(format!("{p}{head}"));
-                    }
-                    rest = tail;
-                }
-            }
-        } else if current.len() + 1 + word.len() <= limit {
-            current.push(' ');
-            current.push_str(word);
-        } else {
-            wrapped.push(std::mem::take(&mut current));
-            let avail = limit.saturating_sub(cont_prefix.len()).max(1);
-            if word.len() <= avail {
-                current.push_str(cont_prefix);
-                current.push_str(word);
-            } else {
-                let mut rest = word;
-                while !rest.is_empty() {
-                    let take = rest.len().min(avail);
-                    let (head, tail) = rest.split_at(take);
-                    if tail.is_empty() {
-                        current.push_str(cont_prefix);
-                        current.push_str(head);
-                    } else {
-                        wrapped.push(format!("{cont_prefix}{head}"));
-                    }
-                    rest = tail;
-                }
-            }
-        }
-    }
-    if !current.is_empty() {
-        wrapped.push(current);
-    }
-
-    wrapped
-        .into_iter()
-        .map(|line| {
-            if is_siemens {
-                format!("; {line}")
-            } else {
-                format!("({line})")
-            }
-        })
-        .collect()
+    wrap_comment_lines_with_options(text, comment_dialect(is_siemens), "  ", Some(max_len))
 }
 
 pub(crate) fn emit_mill_tool_referencing_summary(
@@ -306,7 +142,8 @@ pub(crate) fn emit_mill_tool_referencing_summary(
         let mut parts: Vec<String> = Vec::new();
         let lref = mv.meta["length_ref"].as_str().unwrap_or("tip");
         if lref == "ball_center" {
-            parts.push("LENGTH REF: BALL CENTER (+R) - TOUCH OFF AT BALL CENTER (+R)".into());
+            parts.push("LENGTH REF: BALL CENTER +R".into());
+            parts.push("TOUCH OFF AT BALL CENTER +R".into());
         } else {
             parts.push("LENGTH REF: TIP".into());
         }
@@ -356,10 +193,43 @@ pub(crate) fn emit_mill_tool_referencing_summary(
             };
             parts.push(comp_lbl);
         }
-        lines.push(fmt_ref_comment_line(
-            is_siemens,
-            &format!("REF {reg} {}: {}", tn.to_ascii_uppercase(), parts.join(" | ")),
-        ));
+        // Pack `/`-delimited referencing clauses cleanly onto lines <= controller limit
+        // without truncating critical operator warnings (e.g. SET R=..., TOUCH OFF AT BALL CENTER).
+        let dialect = comment_dialect(is_siemens);
+        let max_inner = crate::gcode_sanitize::ControllerGcodeLimits::for_dialect(dialect)
+            .max_comment_line_len
+            .saturating_sub(2);
+        let prefix = format!("REF {reg} {}: ", tn.to_ascii_uppercase());
+        let mut cur = prefix;
+        let mut first_part = true;
+        for part in &parts {
+            let clean_part = sanitize_comment_body(part, dialect);
+            if clean_part.is_empty() {
+                continue;
+            }
+            let sep = if first_part { "" } else { " / " };
+            if cur.len() + sep.len() + clean_part.len() <= max_inner {
+                cur.push_str(sep);
+                cur.push_str(&clean_part);
+                first_part = false;
+            } else {
+                if !first_part {
+                    lines.push(fmt_ref_comment_line(is_siemens, &cur));
+                    cur = format!("  {clean_part}");
+                } else {
+                    lines.extend(wrap_comment_lines_with_indent(
+                        &format!("{cur}{clean_part}"),
+                        dialect,
+                        "  ",
+                    ));
+                    cur.clear();
+                }
+                first_part = false;
+            }
+        }
+        if !cur.trim().is_empty() {
+            lines.extend(wrap_comment_lines_with_indent(&cur, dialect, "  "));
+        }
     }
 }
 
@@ -540,7 +410,7 @@ fn okuma_wcs_from_iso(wo: &str) -> String {
 
 fn fmt_prove_z_check_comment(is_siemens: bool, z_target_mm: f64) -> String {
     let msg = format!(
-        "PROVE CHECK: Z-APPROACH TO Z{:+.3} - VERIFY DTG & RAPID OVERRIDE 25%",
+        "PROVE CHECK: Z-APPROACH TO Z{:+.3} - VERIFY DTG, 25PCT RAPID",
         z_target_mm
     );
     if is_siemens {
@@ -552,7 +422,7 @@ fn fmt_prove_z_check_comment(is_siemens: bool, z_target_mm: f64) -> String {
 
 fn fmt_prove_banner_line(is_siemens: bool) -> String {
     const BANNER: &str =
-        "=== FIRST-ARTICLE PROVING MODE: M01 ACTIVE, CHECK DTG BEFORE Z APPROACH ===";
+        "FIRST-ARTICLE PROVING MODE: M01 ACTIVE, CHECK DTG BEFORE Z APPROACH";
     if is_siemens {
         format!("; {BANNER}")
     } else {
@@ -3131,6 +3001,7 @@ pub fn post_mill3_with_options(
             }
         }
 
+        sanitize_lines_in_place(&mut lines, machine.dialect);
         setup_nc.insert(format!("setup_{}", setup.index), format!("{}\n", lines.join("\n")));
     }
 
@@ -3237,6 +3108,7 @@ fn emit_soft_jaw_subprogram(
     }
     lines.push("M30".into());
     lines.push("%".into());
+    sanitize_lines_in_place(&mut lines, dialect);
     format!("{}\n", lines.join("\n"))
 }
 
@@ -3358,10 +3230,10 @@ mod tests {
             .join(" ");
 
         assert!(joined.contains("DIA 10.0MM"), "expected Ø -> DIA: {joined}");
-        assert!(joined.contains("+/-0.05MM"), "expected ± -> +/-: {joined}");
+        assert!(joined.contains("+-0.05MM"), "expected ± -> +-: {joined}");
         assert!(joined.contains("MAX 0.01MM"), "expected ≤ -> MAX: {joined}");
-        assert!(joined.contains("180DEG"), "expected ° -> DEG: {joined}");
-        assert!(joined.contains(" - SET G55 X0 / Y0"), "expected → and | sanitized: {joined}");
+        assert!(joined.contains("180 DEG"), "expected ° -> DEG: {joined}");
+        assert!(joined.contains("TO SET G55 X0 / Y0"), "expected → and | sanitized: {joined}");
         assert!(joined.contains("XY + THETA LOCKED"), "expected θ -> THETA: {joined}");
 
         for line in &lines {
@@ -3529,10 +3401,10 @@ mod tests {
             "T02 M06 after M00 must emit safe G91 G28 Z0.: {between_m00_and_t02:?}"
         );
 
-        // 6. Verify all checklist comments stayed <= 70 chars and preserved trailing text
-        assert!(nc.contains("180DEG"), "missing sanitized 180DEG:\n{nc}");
+        // 6. Verify all checklist comments stayed <= 72 chars and preserved trailing text
+        assert!(nc.contains("180 DEG"), "missing sanitized 180 DEG:\n{nc}");
         assert!(nc.contains("12.000MM"), "missing 12.000MM:\n{nc}");
-        assert!(nc.contains("+/-0.01MM"), "missing +/-0.01MM:\n{nc}");
+        assert!(nc.contains("+-0.01MM"), "missing +-0.01MM:\n{nc}");
         assert!(nc.contains("DIA 120MM"), "missing DIA 120MM:\n{nc}");
         assert!(nc.contains("CARRIER TAB FACING"), "trailing checklist text truncated:\n{nc}");
         assert!(nc.contains("G55 X0"), "missing G55 X0:\n{nc}");

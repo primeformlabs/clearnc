@@ -3749,6 +3749,14 @@ fn replay_and_verify_mill_setup(
         });
     }
 
+    super::append_controller_compliance_issues(
+        nc_text,
+        dialect,
+        program_key,
+        Some(setup_idx),
+        &mut issues,
+    );
+
     let modal_errors = issues.iter().filter(|i| i.severity == Severity::Error).count();
 
     let mut max_dev = 0.0f64;

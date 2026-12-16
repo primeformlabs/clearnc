@@ -686,7 +686,7 @@ setup "Op 1 - 2-Stage" (axis: +Z) {
 
     // Unsplit step in multi-stage setup must NOT have PARTIAL/REMAINDER/hole-fraction suffix
     assert!(
-        nc_1a.contains("1A ENDS  SINGLE-STAGE CENTER HOLES ONLY"),
+        nc_1a.contains("1A ENDS SINGLE-STAGE CENTER HOLES ONLY"),
         "Unsplit step in Stage 1A must keep clean stage title without split suffix, got:\n{nc_1a}"
     );
 

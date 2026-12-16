@@ -107,7 +107,13 @@ pub fn verify_mill5_gcode(
             .unwrap_or(30.0);
         let safe_home_z = clr_sphere.max(retract_z + 100.0);
 
-        let mut modal_errors = 0usize;
+        let mut modal_errors = super::append_controller_compliance_issues(
+            nc_text,
+            dialect.unwrap_or(ControllerDialect::FanucIso),
+            prog_key,
+            Some(setup_idx),
+            &mut issues,
+        );
         let mut eq_errors = 0usize;
         let mut sim_moves: Vec<Move> = Vec::new();
         let mut replayed_endpoints: Vec<(usize, String, [f64; 3])> = Vec::new();

@@ -11,6 +11,10 @@ use std::f64::consts::PI;
 
 use crate::compiler_mill3::PickupMode;
 use crate::expander::{EvalVal, ExpandedProgram};
+use crate::gcode_sanitize::{
+    format_inline_comment, sanitize_comment_body, sanitize_lines_in_place, truncate_comment_body,
+    wrap_comment_lines,
+};
 use crate::machines::{
     self, ControllerDialect, HeadstockSide, MachineProfile, ToolMounting, TurretPosition,
 };
@@ -21,31 +25,19 @@ use crate::turning_geom::{
 };
 
 fn sanitize_comment(s: &str) -> String {
-    s.chars()
-        .map(|c| match c {
-            '(' | ')' | ';' => ' ',
-            other => other,
-        })
-        .collect::<String>()
-        .to_ascii_uppercase()
+    let clean = sanitize_comment_body(s, ControllerDialect::MitsubishiM80);
+    truncate_comment_body(&clean, 70)
 }
 
 fn push_comment(lines: &mut Vec<String>, dialect: ControllerDialect, text: &str) {
-    let clean = sanitize_comment(text);
-    if dialect == ControllerDialect::Siemens840d {
-        lines.push(format!("; {clean}"));
-    } else {
-        lines.push(format!("({clean})"));
+    let wrapped = wrap_comment_lines(text, dialect);
+    if !wrapped.is_empty() {
+        lines.extend(wrapped);
     }
 }
 
 fn push_m00(lines: &mut Vec<String>, dialect: ControllerDialect, text: &str) {
-    let clean = sanitize_comment(text);
-    if dialect == ControllerDialect::Siemens840d {
-        lines.push(format!("M00 ; {clean}"));
-    } else {
-        lines.push(format!("M00 ({clean})"));
-    }
+    lines.push(format_inline_comment("M00", text, dialect));
 }
 
 fn build_slot_map(plan: &MotionPlan, tooling_map: Option<&ToolingMap>) -> HashMap<String, ToolSlot> {
@@ -1287,7 +1279,7 @@ pub fn generate_tool_setup_gcode(
             &mut lines,
             dialect,
             &format!(
-                "TOOL {}/{}: {} [TYPE: {}, {}, OFFSET {}]",
+                "TOOL {}/{}: {} - TYPE: {}, {}, OFFSET {}",
                 idx + 1,
                 unreferenced.len(),
                 tname,
@@ -1543,7 +1535,7 @@ pub fn generate_tool_setup_gcode(
                                 None,
                                 0.50,
                                 2,
-                                "RETRACT X ONLY +15MM RADIAL - Z LOCKED AT SKIMMED FACE",
+                                "RETRACT X ONLY +15MM RADIAL - Z LOCKED",
                             );
                             lines.push("M05".into());
                             push_m00(
@@ -1617,9 +1609,12 @@ pub fn generate_tool_setup_gcode(
                                 push_comment(
                                     &mut lines,
                                     dialect,
-                                    &format!(
-                                        "STEP 1 - Z0: SPINDLE OFF - HIGHLIGHT {target_off_lbl} - TOUCH TIP TO {lathe_z_ref} -> Z0 MEASURE"
-                                    ),
+                                    &format!("STEP 1 - Z0: SPINDLE OFF - HIGHLIGHT {target_off_lbl}"),
+                                );
+                                push_comment(
+                                    &mut lines,
+                                    dialect,
+                                    &format!("TOUCH TIP TO {lathe_z_ref} TO Z0 MEASURE"),
                                 );
                             } else {
                                 push_comment(
@@ -1776,8 +1771,13 @@ pub fn generate_tool_setup_gcode(
                             push_comment(
                                 &mut lines,
                                 dialect,
+                                "PRE-CONDITION: SOLID BAR - PILOT HOLE MUST ALREADY BE DRILLED",
+                            );
+                            push_comment(
+                                &mut lines,
+                                dialect,
                                 &format!(
-                                    "PRE-CONDITION: SOLID BAR - PILOT HOLE MUST ALREADY BE DRILLED [MIN DIA {min_bore:.1}MM, MIN DEPTH {min_pilot_depth:.1}MM] BEFORE ID AUTO-SKIM"
+                                    "MIN DIA {min_bore:.1}MM, MIN DEPTH {min_pilot_depth:.1}MM BEFORE ID AUTO-SKIM"
                                 ),
                             );
                         }
@@ -1791,7 +1791,12 @@ pub fn generate_tool_setup_gcode(
                         push_comment(
                             &mut lines,
                             dialect,
-                            "STEP 2 - POSITION: JOG BAR TIP TO KISS INNER BORE WALL AT FRONT BORE MOUTH EDGE [Z~0, NOT DEEP INSIDE] -> AUTO -> PRESS CYCLE START",
+                            "STEP 2 - POSITION: JOG BAR TIP TO FRONT BORE MOUTH EDGE",
+                        );
+                        push_comment(
+                            &mut lines,
+                            dialect,
+                            "KISS INNER BORE WALL AT Z 0 NOT DEEP INSIDE - AUTO - CYCLE START",
                         );
                         push_m00(
                             &mut lines,
@@ -1862,7 +1867,7 @@ pub fn generate_tool_setup_gcode(
                             Some(id_len + 30.0),
                             0.50,
                             2,
-                            "RETRACT Z ONLY +30MM CLEAR OF BORE - X LOCKED AT SKIMMED ID",
+                            "RETRACT Z ONLY +30MM CLEAR - X LOCKED",
                         );
                         lines.push("M05".into());
 
@@ -2129,9 +2134,19 @@ pub fn generate_tool_setup_gcode(
                     push_comment(
                         &mut lines,
                         dialect,
+                        &format!("STEP 2 - X: HIGHLIGHT {target_off_lbl}"),
+                    );
+                    push_comment(
+                        &mut lines,
+                        dialect,
                         &format!(
-                            "STEP 2 - X: HIGHLIGHT {target_off_lbl} - TOUCH {ref_edge} OF {width:.2}MM FACE GROOVE BLADE TO SKIMMED KNOWN OD WITH 0.05MM FEELER -> X<OD+0.10> MEASURE"
+                            "TOUCH {ref_edge} OF {width:.2}MM FACE GROOVE BLADE TO SKIMMED KNOWN OD"
                         ),
+                    );
+                    push_comment(
+                        &mut lines,
+                        dialect,
+                        "USE 0.05MM FEELER TO X OD+0.10 MEASURE",
                     );
                     push_comment(
                         &mut lines,
@@ -2385,5 +2400,6 @@ pub fn generate_tool_setup_gcode(
         }
     }
 
+    sanitize_lines_in_place(&mut lines, dialect);
     Some(format!("{}\n", lines.join("\n")))
 }

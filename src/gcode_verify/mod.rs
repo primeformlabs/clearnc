@@ -23,6 +23,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::diagnostics::{Severity, SourceSpan, ValidationReport};
 use crate::expander::{EvalVal, ExpandedProgram};
+use crate::gcode_sanitize::audit_gcode_controller_compliance;
+use crate::machines::ControllerDialect;
 use crate::motion::{
     tooling_map_from_pockets, LathePostOptions, Mill3PostOptions, MotionPlan, ToolSlot, ToolingMap,
 };
@@ -921,6 +923,34 @@ pub(crate) fn build_compare_summary(
         setups,
         divergences,
     }
+}
+
+/// Hard Hardware-Compliance Gate (`CNC-GC12`): audit emitted NC text for controller-level
+/// ASCII, parenthesis-nesting, forbidden-comment-symbol, and comment-line-length compliance.
+/// Returns the number of `CNC-GC12` errors appended.
+pub(crate) fn append_controller_compliance_issues(
+    gcode: &str,
+    dialect: ControllerDialect,
+    program_key: &str,
+    setup_index: Option<usize>,
+    issues: &mut Vec<GcodeVerifyIssue>,
+) -> usize {
+    let violations = audit_gcode_controller_compliance(gcode, dialect);
+    let count = violations.len();
+    for v in violations {
+        issues.push(GcodeVerifyIssue {
+            code: "CNC-GC12".into(),
+            severity: Severity::Error,
+            rule: "gcode_controller_syntax_violation".into(),
+            program_key: program_key.to_string(),
+            gcode_line: v.line,
+            message: v.message,
+            hint: Some(v.hint),
+            setup_index,
+            source_line: None,
+        });
+    }
+    count
 }
 
 #[allow(clippy::too_many_arguments)]
