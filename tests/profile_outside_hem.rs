@@ -60,6 +60,51 @@ fn count_profile_outside_passes_at_z(res: &clearnc::CompileResult, target_z: f64
     lead_ins
 }
 
+/// Inspect HEM lead-in/lead-out arc radii, max |X|/|Y| bounds, and vertical Z retract count
+/// (upward transitions to `z >= clearance_z - 0.1`) for `profile_outside` moves.
+fn inspect_profile_outside_hem_envelope_and_retracts(
+    res: &clearnc::CompileResult,
+    clearance_z: f64,
+) -> (f64, f64, f64, f64, usize) {
+    let plan = res.motion_plan.as_ref().expect("motion_plan missing");
+    let mut max_lead_r = 0.0_f64;
+    let mut min_lead_r = f64::INFINITY;
+    let mut max_abs_x = 0.0_f64;
+    let mut max_abs_y = 0.0_f64;
+    let mut z_retracts = 0usize;
+    let mut prev_z: Option<f64> = None;
+
+    for mv in &plan.setups[0].moves {
+        if mv.op_kind != "profile_outside" {
+            if let Some(z) = mv.z {
+                prev_z = Some(z);
+            }
+            continue;
+        }
+        if let Some(x) = mv.x {
+            max_abs_x = max_abs_x.max(x.abs());
+        }
+        if let Some(y) = mv.y {
+            max_abs_y = max_abs_y.max(y.abs());
+        }
+        let is_lead = mv.meta.get("hem_lead_in").and_then(|v| v.as_bool()).unwrap_or(false)
+            || mv.meta.get("hem_lead_out").and_then(|v| v.as_bool()).unwrap_or(false);
+        if is_lead && matches!(mv.kind.as_str(), "arc_cw" | "arc_ccw") {
+            let r = mv.i.unwrap_or(0.0).hypot(mv.j.unwrap_or(0.0));
+            max_lead_r = max_lead_r.max(r);
+            min_lead_r = min_lead_r.min(r);
+        }
+        if let Some(z) = mv.z {
+            let was_cutting_depth = prev_z.is_some_and(|pz| pz < clearance_z - 0.1);
+            if z >= clearance_z - 0.1 && (was_cutting_depth || prev_z.is_none()) {
+                z_retracts += 1;
+            }
+            prev_z = Some(z);
+        }
+    }
+    (max_lead_r, min_lead_r, max_abs_x, max_abs_y, z_retracts)
+}
+
 fn sus304_22mm_outside_profile_program(reach_mm: f64, extra_fields: &str) -> String {
     // Stock 100×80×35mm -> outer contour 56×36mm (corner_rad: 6mm) => exact 22.0mm radial overhang
     // on X and Y, 22.0mm axial depth (`z_top: 0mm, z_bottom: -22mm`), jaw_top_z: -24mm.
@@ -184,6 +229,26 @@ fn test1_sus304_22mm_outside_profile_auto_and_hem_vs_conventional() {
             "{label}: Expected >= 12 concentric outside-in HEM peel rings with open-air arc lead-in across 22mm overhang, got {lead_in_count}"
         );
 
+        // Strict HEM lead-in/lead-out arc radius, compact X/Y envelope & minimal vertical Z retracts
+        let (max_lead_r, min_lead_r, max_abs_x, max_abs_y, z_retracts) =
+            inspect_profile_outside_hem_envelope_and_retracts(&res, 2.0);
+        assert!(
+            min_lead_r >= 1.5 - 1e-6 && max_lead_r <= 6.0 + 1e-6,
+            "{label}: Expected every hem_lead_in/hem_lead_out arc radius in [1.5, 6.0]mm, got [{min_lead_r:.3}, {max_lead_r:.3}]mm"
+        );
+        let max_env_x = 100.0 * 0.5 + 12.0 + 15.0;
+        let max_env_y = 80.0 * 0.5 + 12.0 + 15.0;
+        assert!(
+            max_abs_x <= max_env_x + 1e-6 && max_abs_y <= max_env_y + 1e-6,
+            "{label}: Toolpath exceeded compact envelope (max |x|={max_abs_x:.2} <= {max_env_x:.1}, max |y|={max_abs_y:.2} <= {max_env_y:.1})"
+        );
+        let max_retracts = 8 * levels.len();
+        assert!(
+            z_retracts <= max_retracts,
+            "{label}: Expected <= {max_retracts} vertical Z retracts across {} Z-level(s), got {z_retracts}",
+            levels.len()
+        );
+
         // ResolvedOpRecipe: "HEM Outside Peel + RCT", 12% step_over, rct_active == true, effective_value feed!
         let audit = res.auto_defaults_audit.as_ref().expect("auto_defaults_audit missing");
         let recipe = audit.ops[0].resolved_recipe.as_ref().expect("resolved_recipe missing");
@@ -266,7 +331,7 @@ fn test1_sus304_22mm_outside_profile_auto_and_hem_vs_conventional() {
 
         let cycle_s = res.estimated_cycle_seconds.unwrap_or(ph.total_cycle_s);
         println!(
-            "[HEM {label}] z_levels={} ap={ap_used:.2}mm ae={} rct={rct_f:.2}x feed={nom_feed_num:.0}->{eff_feed_num:.0}mm/min defl={:.1}um cycle={cycle_s:.1}s",
+            "[HEM {label}] z_levels={} ap={ap_used:.2}mm ae={} rct={rct_f:.2}x feed={nom_feed_num:.0}->{eff_feed_num:.0}mm/min defl={:.1}um lead_r=[{min_lead_r:.2},{max_lead_r:.2}]mm maxXY=({max_abs_x:.2},{max_abs_y:.2})mm z_retracts={z_retracts} cycle={cycle_s:.1}s",
             levels.len(),
             so_param.value,
             op_h.deflection_um
@@ -667,6 +732,97 @@ setup "Op 1" (axis: +Z) {
         assert!(
             sim_warns.is_empty(),
             "Built-in example {name} emitted sim physics warnings: {sim_warns:?}"
+        );
+    }
+}
+
+#[test]
+fn test5_hem_lead_arcs_compact_envelope_and_corner_wrap_retracts() {
+    // 22mm SUS304 100x80 -> 56x36 R8 outside profile:
+    // Verifies normalized unit tangents (tight R~3mm lead-in/lead-out arcs, never R66mm),
+    // compact open-air envelope around stock, smooth 2-segment corner-wrap linking, and <= 8 Z retracts.
+    let src = r#"clearnc v1
+program "SUS304_22mm_Outside_Profile_R8_HEM" {
+  flavor:   mill_3axis
+  units:    metric
+  material: "SUS304" (170 HB)
+}
+stock { form: block, size: (100mm, 80mm, 35mm) }
+tools {
+  tool rough_12 { pocket: 1, type: flat_end_mill, dia: 12mm, flutes: 4, flute_len: 45mm, reach: 45mm, shank_dia: 12mm, holder_dia: 40mm, center_cutting: true }
+}
+contour outer {
+  rect center: (0mm, 0mm), size: (56mm, 36mm), corner_rad: 8mm
+}
+setup "Op 1 - Outside Profile 22mm R8 SUS304" (axis: +Z) {
+  workholding { type: vise, grip_z: 10mm, jaw_top_z: -24mm }
+  datum { work_offset: "G54", x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+  safety { retract_z: 35mm, clearance_z: 2.0mm, cut_direction: climb }
+  step "1.1 Rough Outside Profile R8" {
+    profile_outside { tool: rough_12, contour: outer, z_top: 0mm, z_bottom: -22mm }
+  }
+}
+"#;
+
+    let res = compile_program_full(src, Some("mitsubishi_m80"), None, Some(2721), Some(false), None);
+    assert_safety_certified(src, &res, "R8 22mm SUS304 HEM");
+
+    let levels = extract_profile_outside_cut_z_levels(&res);
+    assert_eq!(
+        levels.len(),
+        1,
+        "Expected single full-depth 22mm HEM pass for reach=45mm, got {levels:?}"
+    );
+    let lead_in_count = count_profile_outside_passes_at_z(&res, levels[0]);
+    assert!(
+        lead_in_count >= 14,
+        "Expected >= 14 concentric HEM rings with tangential arc lead-in, got {lead_in_count}"
+    );
+
+    let (max_lead_r, min_lead_r, max_abs_x, max_abs_y, z_retracts) =
+        inspect_profile_outside_hem_envelope_and_retracts(&res, 2.0);
+    let ph = res.process_health.as_ref().expect("process_health missing");
+    let cycle_s = res.estimated_cycle_seconds.unwrap_or(ph.total_cycle_s);
+    println!(
+        "[HEM R8 100x80->56x36] rings={lead_in_count} lead_r=[{min_lead_r:.2},{max_lead_r:.2}]mm maxXY=({max_abs_x:.2},{max_abs_y:.2})mm z_retracts={z_retracts} cycle={cycle_s:.1}s"
+    );
+
+    // Every hem_lead_in / hem_lead_out arc radius strictly in [1.5, 6.0] mm
+    assert!(
+        min_lead_r >= 1.5 - 1e-6 && max_lead_r <= 6.0 + 1e-6,
+        "Every hem_lead_in/hem_lead_out arc radius must be in [1.5, 6.0]mm, got [{min_lead_r:.3}, {max_lead_r:.3}]mm"
+    );
+    // Every move stays strictly inside |x| <= sx/2 + tdia + 15.0 and |y| <= sy/2 + tdia + 15.0
+    let max_env_x = 100.0 * 0.5 + 12.0 + 15.0; // 77.0mm
+    let max_env_y = 80.0 * 0.5 + 12.0 + 15.0; // 67.0mm
+    assert!(
+        max_abs_x <= max_env_x + 1e-6,
+        "Max |X| ({max_abs_x:.2}mm) exceeded compact envelope {max_env_x:.1}mm"
+    );
+    assert!(
+        max_abs_y <= max_env_y + 1e-6,
+        "Max |Y| ({max_abs_y:.2}mm) exceeded compact envelope {max_env_y:.1}mm"
+    );
+    // Total vertical Z retracts across 4-corner peel + 16 concentric rings <= 8!
+    assert!(
+        z_retracts <= 8,
+        "Expected <= 8 vertical Z retracts across 4-corner + concentric rings pass, got {z_retracts}"
+    );
+
+    // Exact 3D watertight check in both plan and gcode modes
+    for mode in ["plan", "gcode"] {
+        let opts = ExactSessionOptions {
+            mode: Some(mode.to_string()),
+            ..Default::default()
+        };
+        let mut session = ExactSimSession::from_source(src, &opts)
+            .expect("ExactSimSession creation failed");
+        let n_segs = session.segment_count(0);
+        let f_end = parse_exact_frame_binary(&session.eval_frame(0, n_segs, 0.0, false)).unwrap();
+        assert_ne!(
+            f_end.flags & FLAG_WATERTIGHT,
+            0,
+            "R8 HEM [{mode}]: Final Exact 3D solid must be watertight!"
         );
     }
 }

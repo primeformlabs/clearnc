@@ -7406,7 +7406,9 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                     .map(|r| r.max(min_lead_r))
                                     .unwrap_or_else(|| ((min_lead_r.min((tdia * 0.45).max(min_lead_r))) * 10.0).round() / 10.0);
                                 let is_pt_open_air = |p: (f64, f64)| -> bool {
-                                    p.0.abs() >= sx * 0.5 + tr + 1.0 || p.1.abs() >= sy * 0.5 + tr + 1.0
+                                    let dx = (p.0.abs() - sx * 0.5).max(0.0);
+                                    let dy = (p.1.abs() - sy * 0.5).max(0.0);
+                                    dx.hypot(dy) >= tr + 0.15
                                 };
                                 let seg_is_open_air = |a: (f64, f64), b: (f64, f64)| -> bool {
                                     (0..=8).all(|k| {
@@ -7418,6 +7420,8 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                 let mut z_cur = z_top;
 
                                 for (z_pass_idx, &z_next) in prof_z_levels.iter().enumerate() {
+                                    let jaw_clear_at_z = jaw_top_z.is_none_or(|jtz| z_next >= jtz + 0.5);
+                                    let low_air_link_allowed = !setup_has_clamps && jaw_clear_at_z;
                                     let mut cur_xy: Option<(f64, f64)> = None;
                                     let mut prev_was_closed_ring = false;
                                     let mut prev_ring_normal: Option<(f64, f64)> = None;
@@ -7470,10 +7474,40 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                                 let n_s = (-t_s.1, t_s.0);
                                                 let n_e = (-t_e.1, t_e.0);
 
+                                                // For straight-wall entry, add a gentle ~10 deg tangential ramp-in
+                                                // from the previous ring's cleared line (`ae + 0.15mm` outside) so
+                                                // the tight R~3mm open-air lead-in arc never rams steeply into a flat
+                                                // wall (prevents CNC-SIM05 2.5x engagement spikes in SUS304/Ti).
+                                                let last_line_len = match opt_path.segs.last() {
+                                                    Some(PathSeg2D::Line { to }) => {
+                                                        let prev_pt = if opt_path.segs.len() >= 2 {
+                                                            opt_path.segs[opt_path.segs.len() - 2].end()
+                                                        } else {
+                                                            opt_path.start
+                                                        };
+                                                        (to.0 - prev_pt.0).hypot(to.1 - prev_pt.1)
+                                                    }
+                                                    _ => 0.0,
+                                                };
+                                                let ae_entry = hem_cfg.effective_ae_mm + 0.15;
+                                                let ramp_len = if last_line_len >= 3.0 {
+                                                    (ae_entry / 0.176).clamp(3.0, 10.0).min(last_line_len * 0.85)
+                                                } else {
+                                                    0.0
+                                                };
+                                                let p_touch = if ramp_len > 0.0 {
+                                                    (
+                                                        opt_path.start.0 - t_s.0 * ramp_len + n_s.0 * ae_entry,
+                                                        opt_path.start.1 - t_s.1 * ramp_len + n_s.1 * ae_entry,
+                                                    )
+                                                } else {
+                                                    opt_path.start
+                                                };
+
                                                 // Pick largest safe open-air arc lead radius that clears the part contour.
                                                 let mut chosen_r = None;
                                                 for cand_r in [hem_lead_r, (hem_cfg.effective_ae_mm + 1.0).max(1.5), 1.5] {
-                                                    let c_in_c = (opt_path.start.0 + n_s.0 * cand_r, opt_path.start.1 + n_s.1 * cand_r);
+                                                    let c_in_c = (p_touch.0 + n_s.0 * cand_r, p_touch.1 + n_s.1 * cand_r);
                                                     let a_in_c = (c_in_c.0 - t_s.0 * cand_r, c_in_c.1 - t_s.1 * cand_r);
                                                     let mid_in_c = (
                                                         c_in_c.0 + (-t_s.0 - n_s.0) * cand_r * std::f64::consts::FRAC_1_SQRT_2,
@@ -7488,7 +7522,7 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                                     let clear_ok = cont_opt.is_none_or(|c| {
                                                         // `signed_dist_contour` is NEGATIVE outside the contour!
                                                         let max_sd = -(tr + leave_w - 0.05);
-                                                        [a_in_c, mid_in_c, a_out_c, mid_out_c].into_iter().all(|pt| {
+                                                        [a_in_c, mid_in_c, p_touch, a_out_c, mid_out_c].into_iter().all(|pt| {
                                                             crate::gouge_verify::signed_dist_contour(
                                                                 pt,
                                                                 c,
@@ -7504,17 +7538,17 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                                 }
 
                                                 if let Some(r) = chosen_r {
-                                                    let c_in = (opt_path.start.0 + n_s.0 * r, opt_path.start.1 + n_s.1 * r);
+                                                    let c_in = (p_touch.0 + n_s.0 * r, p_touch.1 + n_s.1 * r);
                                                     let a_in = (c_in.0 - t_s.0 * r, c_in.1 - t_s.1 * r);
                                                     let c_out = (p_end.0 + n_e.0 * r, p_end.1 + n_e.1 * r);
                                                     let a_out = (c_out.0 + t_e.0 * r, c_out.1 + t_e.1 * r);
 
                                                     let can_direct_air_link = prev_was_closed_ring
-                                                        && !setup_has_clamps
+                                                        && low_air_link_allowed
                                                         && prev_ring_normal.is_some_and(|pn| (pn.0 * n_s.0 + pn.1 * n_s.1) > 0.98)
                                                         && cur_xy.is_some_and(|prev| {
                                                             (prev.0 - a_in.0).hypot(prev.1 - a_in.1)
-                                                                <= (4.0 * r + hem_cfg.effective_ae_mm + 2.0)
+                                                                <= (4.0 * r + ramp_len + hem_cfg.effective_ae_mm + 2.5)
                                                         });
 
                                                     if can_direct_air_link {
@@ -7545,8 +7579,8 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                                     // Smooth 90° open-air tangential arc lead-in (CCW into CW climb wall)
                                                     moves.push(Move {
                                                         kind: "arc_ccw".into(),
-                                                        x: Some(opt_path.start.0),
-                                                        y: Some(opt_path.start.1),
+                                                        x: Some(p_touch.0),
+                                                        y: Some(p_touch.1),
                                                         z: Some(z_next),
                                                         i: Some(c_in.0 - a_in.0),
                                                         j: Some(c_in.1 - a_in.1),
@@ -7555,6 +7589,20 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                                         meta: json!({ "hem_lead_in": true }),
                                                         ..base.clone()
                                                     });
+
+                                                    // Gentle ~10° tangential ramp-in from open-air lead-in onto wall
+                                                    if ramp_len > 0.0 {
+                                                        moves.push(Move {
+                                                            kind: "linear".into(),
+                                                            x: Some(opt_path.start.0),
+                                                            y: Some(opt_path.start.1),
+                                                            z: Some(z_next),
+                                                            feed: Some(eff_cut_feed),
+                                                            feed_mode: Some("mm_min".into()),
+                                                            meta: json!({ "hem_lead_in_ramp": true }),
+                                                            ..base.clone()
+                                                        });
+                                                    }
 
                                                     emit_contour_path_moves_scaled(
                                                         &mut moves,
@@ -7600,10 +7648,72 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                         } else {
                                             // Open HEM peel pass (corner-clip arc or partial `sides` pass — always climb!)
                                             let can_open_link = prev_open_end_in_air
-                                                && !setup_has_clamps
+                                                && low_air_link_allowed
                                                 && cur_xy.is_some_and(|prev| seg_is_open_air(prev, path.start));
+                                            let corner_wrap_wp = if !can_open_link
+                                                && prev_open_end_in_air
+                                                && low_air_link_allowed
+                                                && is_pt_open_air(path.start)
+                                            {
+                                                cur_xy.and_then(|prev| {
+                                                    if prev.0 * path.start.0 > 0.0 && prev.1 * path.start.1 > 0.0 {
+                                                        let qx = if prev.0 >= 0.0 { 1.0 } else { -1.0 };
+                                                        let qy = if prev.1 >= 0.0 { 1.0 } else { -1.0 };
+                                                        let wx = qx
+                                                            * prev
+                                                                .0
+                                                                .abs()
+                                                                .max(path.start.0.abs())
+                                                                .max(sx * 0.5 + tr + 1.5);
+                                                        let wy = qy
+                                                            * prev
+                                                                .1
+                                                                .abs()
+                                                                .max(path.start.1.abs())
+                                                                .max(sy * 0.5 + tr + 1.5);
+                                                        let wp = (wx, wy);
+                                                        if is_pt_open_air(wp)
+                                                            && seg_is_open_air(prev, wp)
+                                                            && seg_is_open_air(wp, path.start)
+                                                        {
+                                                            Some(wp)
+                                                        } else {
+                                                            None
+                                                        }
+                                                    } else {
+                                                        None
+                                                    }
+                                                })
+                                            } else {
+                                                None
+                                            };
                                             if can_open_link {
                                                 if cur_xy.is_some_and(|prev| (prev.0 - path.start.0).hypot(prev.1 - path.start.1) > 1e-4) {
+                                                    moves.push(Move {
+                                                        kind: "linear".into(),
+                                                        x: Some(path.start.0),
+                                                        y: Some(path.start.1),
+                                                        z: Some(z_next),
+                                                        feed: Some(hem_reposition_feed),
+                                                        feed_mode: Some("mm_min".into()),
+                                                        meta: json!({ "hem_reposition": true }),
+                                                        ..base.clone()
+                                                    });
+                                                }
+                                            } else if let Some(wp) = corner_wrap_wp {
+                                                if cur_xy.is_some_and(|prev| (prev.0 - wp.0).hypot(prev.1 - wp.1) > 1e-4) {
+                                                    moves.push(Move {
+                                                        kind: "linear".into(),
+                                                        x: Some(wp.0),
+                                                        y: Some(wp.1),
+                                                        z: Some(z_next),
+                                                        feed: Some(hem_reposition_feed),
+                                                        feed_mode: Some("mm_min".into()),
+                                                        meta: json!({ "hem_reposition": true }),
+                                                        ..base.clone()
+                                                    });
+                                                }
+                                                if (wp.0 - path.start.0).hypot(wp.1 - path.start.1) > 1e-4 {
                                                     moves.push(Move {
                                                         kind: "linear".into(),
                                                         x: Some(path.start.0),
@@ -11601,7 +11711,8 @@ fn path_start_tangent(path: &ContourPath2D) -> Option<(f64, f64)> {
             if ccw { (-ry, rx) } else { (ry, -rx) }
         }
     };
-    if dx.hypot(dy) > 1e-6 { Some((dx, dy)) } else { None }
+    let len = dx.hypot(dy);
+    if len > 1e-6 { Some((dx / len, dy / len)) } else { None }
 }
 
 fn path_end_pt_and_tangent(path: &ContourPath2D) -> Option<((f64, f64), (f64, f64))> {
@@ -11620,8 +11731,9 @@ fn path_end_pt_and_tangent(path: &ContourPath2D) -> Option<((f64, f64), (f64, f6
                     if ccw { (-ry, rx) } else { (ry, -rx) }
                 }
             };
-            return if dx.hypot(dy) > 1e-6 {
-                Some((end, (dx, dy)))
+            let len = dx.hypot(dy);
+            return if len > 1e-6 {
+                Some((end, (dx / len, dy / len)))
             } else {
                 None
             };
