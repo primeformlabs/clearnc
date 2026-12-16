@@ -6659,6 +6659,20 @@ select.btn-ide option {
   border-radius: var(--radius-sm);
   padding: 1px 6px;
 }
+.ph-op-contour {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--indigo);
+  background: var(--indigo-bg);
+  border: 1px solid var(--indigo-border);
+  border-radius: 999px;
+  padding: 1px 7px;
+  max-width: 170px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .ph-op-tool {
   font-family: var(--font-mono);
   font-size: 10.5px;

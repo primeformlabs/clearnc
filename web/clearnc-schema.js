@@ -398,7 +398,8 @@ export const FALLBACK_SCHEMA = {
       summary: 'Face mill stock top surface (or a selective boundary contour) down to target Z plane',
       params: [
         p('tool', 'tool', true, 'face_50', 'face_50', 'Face mill cutter'),
-        p('boundary', 'contour', false, 'face_zone', 'face_zone', 'Optional containment contour to face only a selective region'),
+        p('boundary', 'contour | contour[]', false, 'face_zone', 'face_zone', 'Optional containment contour or list of contours [c1, c2, ...] to face selective regions (alias: boundaries)'),
+        p('boundaries', 'contour[]', false, '[pad_l, pad_r]', '[c1, c2]', 'Plural alias for boundary — list of containment contours [c1, c2, ...] to face in one operation'),
         p('from_z', 'mm', true, '1.5mm', '1.5mm', 'Starting top stock Z height'),
         p('to_z', 'mm', true, '0mm', '0mm', 'Finished face Z height'),
         p('stage_z', 'stage[]', false, '[stage(name: "Stage 1A", skip: true, already_at_z: -1.5mm), stage(name: "Stage 1B", from_z: 0.3mm, to_z: -1.5mm)]', '[stage(name: "1A", skip: true, already_at_z: -1.5mm)]', 'Optional per-stage (from_z, to_z, step_down, skip, already_at_z) overrides for multi-stage setups'),
@@ -423,7 +424,8 @@ export const FALLBACK_SCHEMA = {
         p('tools', 'auto | tool[]', false, 'auto', 'auto', 'Multi-tool material removal: auto (automatically pick the fastest safe combination from all compatible milling tools) or an explicit list [tool_a, tool_b, ...]', ['auto']),
         p('optimize', 'enum', false, 'balanced', 'balanced', 'Multi-tool optimization objective: balanced (recommended — fastest cycle time while preferring indexable face mills on wide open slabs to save endmill wear), fastest (minimize total cycle time including tool changes), or tool_life (maximize indexable face-mill usage)', ['balanced', 'fastest', 'tool_life']),
         p('finish', 'bool', false, 'false', 'false', 'Auto-emit a final wall/floor finish pass after multi-tool roughing using the smallest dispatched end mill', ['true', 'false']),
-        p('boundary', 'contour', true, 'main_pocket', 'main_pocket', 'Outer roughing boundary contour'),
+        p('boundary', 'contour | contour[]', true, 'main_pocket', 'main_pocket', 'Outer roughing boundary contour or list of contours [c1, c2, ...] (alias: boundaries)'),
+        p('boundaries', 'contour[]', false, '[cavity_l, cavity_r]', '[c1, c2]', 'Plural alias for boundary — list of roughing boundary contours [c1, c2, ...] to machine in one operation'),
         p('z_top', 'mm', true, '0mm', '0mm', 'Top Z elevation of roughing region'),
         p('z_bottom', 'mm', true, '-12mm', '-12mm', 'Bottom Z elevation of roughing region'),
         p('step_down', 'mm', true, '2.0mm', '2.0mm', 'Z slice thickness per level'),
@@ -445,7 +447,8 @@ export const FALLBACK_SCHEMA = {
         p('tools', 'auto | tool[]', false, 'auto', 'auto', 'Multi-tool material removal: auto (automatically pick the fastest safe combination from all compatible milling tools) or an explicit list [tool_a, tool_b, ...]', ['auto']),
         p('optimize', 'enum', false, 'balanced', 'balanced', 'Multi-tool optimization objective: balanced (recommended — fastest cycle time while preferring indexable face mills on wide open slabs to save endmill wear), fastest (minimize total cycle time including tool changes), or tool_life (maximize indexable face-mill usage)', ['balanced', 'fastest', 'tool_life']),
         p('finish', 'bool', false, 'false', 'false', 'Auto-emit a final wall/floor finish pass after multi-tool roughing using the smallest dispatched end mill', ['true', 'false']),
-        p('boundary', 'contour', true, 'main_pocket', 'main_pocket', 'Outer pocket boundary contour'),
+        p('boundary', 'contour | contour[]', true, 'main_pocket', 'main_pocket', 'Outer pocket boundary contour or list of contours [c1, c2, ...] (alias: boundaries)'),
+        p('boundaries', 'contour[]', false, '[pocket_l, pocket_r]', '[c1, c2]', 'Plural alias for boundary — list of pocket boundary contours [c1, c2, ...] to clear in one operation'),
         p('islands', 'contour[]', false, '[]', '[center_boss]', 'Optional list of internal island contours to avoid'),
         p('z_top', 'mm', true, '0mm', '0mm', 'Pocket top Z plane'),
         p('z_bottom', 'mm', true, '-10mm', '-10mm', 'Pocket floor Z depth'),
@@ -472,7 +475,8 @@ export const FALLBACK_SCHEMA = {
       summary: 'Rest-machine tight pocket corners left behind by a larger roughing cutter',
       params: [
         p('tool', 'tool', true, 'finish_6', 'finish_6', 'Smaller end mill for corner cleanout'),
-        p('boundary', 'contour', true, 'main_pocket', 'main_pocket', 'Target pocket contour'),
+        p('boundary', 'contour | contour[]', true, 'main_pocket', 'main_pocket', 'Target pocket boundary contour or list of contours [c1, c2, ...] (alias: boundaries)'),
+        p('boundaries', 'contour[]', false, '[pocket_l, pocket_r]', '[c1, c2]', 'Plural alias for boundary — list of pocket boundary contours [c1, c2, ...] to rest-machine in one operation'),
         p('islands', 'contour[]', false, '[]', '[center_boss]', 'Optional islands inside pocket'),
         p('from_tool', 'tool', true, 'rough_12', 'rough_12', 'Previous larger tool whose uncut material is targeted'),
         p('z_top', 'mm', true, '0mm', '0mm', 'Top Z elevation'),
@@ -494,7 +498,8 @@ export const FALLBACK_SCHEMA = {
         p('tools', 'auto | tool[]', false, 'auto', 'auto', 'Multi-tool material removal: auto (automatically pick the fastest safe combination from all compatible milling tools) or an explicit list [tool_a, tool_b, ...]', ['auto']),
         p('optimize', 'enum', false, 'balanced', 'balanced', 'Multi-tool optimization objective: balanced (recommended — fastest cycle time while preferring indexable face mills on wide open slabs to save endmill wear), fastest (minimize total cycle time including tool changes), or tool_life (maximize indexable face-mill usage)', ['balanced', 'fastest', 'tool_life']),
         p('finish', 'bool', false, 'false', 'false', 'Auto-emit a final wall/floor finish pass after multi-tool roughing using the smallest dispatched end mill', ['true', 'false']),
-        p('contour', 'contour', true, 'outer_profile', 'outer_profile', 'Closed contour name to machine outside'),
+        p('contour', 'contour | contour[]', true, 'outer_profile', 'outer_profile', 'Closed contour or list of contours [c1, c2, ...] to machine outside (alias: contours)'),
+        p('contours', 'contour[]', false, '[boss_l, boss_r]', '[c1, c2]', 'Plural alias for contour — list of contours [c1, c2, ...] to machine outside in one operation'),
         p('sides', 'enum', false, 'all', 'x_ends', 'Selected outer walls: all (closed loop), x_ends / left / right (non-jaw ±X ends), or y_ends / front / rear', ['all', 'x_ends', 'left', 'right', 'y_ends', 'front', 'rear']),
         p('z_top', 'mm', true, '0mm', '0mm', 'Top Z elevation'),
         p('z_bottom', 'mm', true, '-20mm', '-20mm', 'Bottom Z depth'),
@@ -516,7 +521,8 @@ export const FALLBACK_SCHEMA = {
       summary: 'Finish-mill the inside wall of a pocket or cutout contour',
       params: [
         p('tool', 'tool', true, 'finish_6', 'finish_6', 'Finishing end mill'),
-        p('contour', 'contour', true, 'main_pocket', 'main_pocket', 'Closed contour name to machine inside'),
+        p('contour', 'contour | contour[]', true, 'main_pocket', 'main_pocket', 'Closed contour or list of contours [c1, c2, ...] to machine inside (alias: contours)'),
+        p('contours', 'contour[]', false, '[pocket_l, pocket_r]', '[c1, c2]', 'Plural alias for contour — list of contours [c1, c2, ...] to machine inside in one operation'),
         p('z_top', 'mm', true, '0mm', '0mm', 'Top Z elevation'),
         p('z_bottom', 'mm', true, '-10mm', '-10mm', 'Bottom Z depth'),
         p('step_down', 'mm', true, '5.0mm', '5.0mm', 'Axial depth per pass'),
@@ -600,12 +606,35 @@ export const FALLBACK_SCHEMA = {
       summary: 'Chamfer or corner-round sharp outer or pocket edges at a Z face',
       params: [
         p('tool', 'tool', true, 'chamfer_10', 'chamfer_10', 'Chamfer mill or corner-rounding mill'),
-        p('contour', 'contour', true, 'outer_profile', 'outer_profile', 'Target edge contour name'),
+        p('contour', 'contour | contour[]', true, 'outer_profile', 'outer_profile', 'Target edge contour or list of contours [c1, c2, ...] to break/chamfer (alias: contours)'),
+        p('contours', 'contour[]', false, '[outer_profile, main_pocket]', '[c1, c2]', 'Plural alias for contour — list of edge contours [c1, c2, ...] to break/chamfer in one operation'),
         p('side', 'enum', false, 'outside', 'outside', 'Machining side of contour', ['outside', 'inside']),
         p('z_face', 'mm', true, '0mm', '0mm', 'Z height of the face whose edge is broken'),
         p('size', 'mm', true, '0.8mm', '0.8mm', 'Chamfer/edge-break width'),
         p('speed', 'rpm', true, '8000 rpm', '8000 rpm', 'Spindle speed (RPM)'),
         p('feed', 'mm/min', true, '1200 mm/min', '1200 mm/min', 'Edge-break feed rate (mm/min)'),
+        p('coolant', 'enum', false, 'flood', 'flood', 'Coolant delivery mode', COOLANT_CHOICES),
+      ],
+    },
+    {
+      name: 'engrave',
+      flavor: 'mill_3axis',
+      category: 'finishing',
+      summary: 'Single-line CNC vector text or 2D contour engraving with minimal pen-lifts',
+      params: [
+        p('tool', 'tool', true, 'engrave_v', 'engrave_v', 'Engraver, spot drill, chamfer mill, or ball end mill'),
+        p('text', 'string', false, '"PART-01 REV A"', '"PART-01 REV A"', 'ASCII text string to engrave (or use contour / contours to trace 2D geometry)'),
+        p('contour', 'contour | contour[]', false, 'engrave_path', 'engrave_path', 'Optional 2D contour or list of contours [c1, c2, ...] to engrave/trace (alias: contours)'),
+        p('contours', 'contour[]', false, '[logo_l, logo_r]', '[c1, c2]', 'Plural alias for contour — list of 2D contours [c1, c2, ...] to engrave/trace in one operation'),
+        p('at', 'point2d', false, '(0mm, 0mm)', '(0mm, 0mm)', 'Anchor XY position on the part face (for text engraving)'),
+        p('height', 'mm', false, '6mm', '6mm', 'Character cap height in mm (for text engraving)'),
+        p('depth', 'mm', true, '0.25mm', '0.25mm', 'Engraving depth below z_face (typically 0.1–0.5mm)'),
+        p('z_face', 'mm', false, '0mm', '0mm', 'Surface Z elevation to engrave on (default 0mm)'),
+        p('angle', 'deg', false, '0deg', '0deg', 'Optional counter-clockwise rotation angle around anchor point'),
+        p('align', 'enum', false, 'left', 'center', 'Horizontal text alignment relative to anchor point', ['left', 'center', 'right']),
+        p('spacing', 'count', false, '1.0', '1.0', 'Optional character spacing multiplier (default 1.0)'),
+        p('speed', 'rpm', true, '6000 rpm', '6000 rpm', 'Spindle speed (RPM)'),
+        p('feed', 'mm/min', true, '250 mm/min', '250 mm/min', 'Engraving feed rate (mm/min)'),
         p('coolant', 'enum', false, 'flood', 'flood', 'Coolant delivery mode', COOLANT_CHOICES),
       ],
     },
@@ -616,7 +645,8 @@ export const FALLBACK_SCHEMA = {
       summary: '3D ball end-mill surface finishing with controlled scallop height',
       params: [
         p('tool', 'tool', true, 'ball_6', 'ball_6', 'Ball end mill cutter'),
-        p('boundary', 'contour', true, 'main_pocket', 'main_pocket', '3D surface finishing boundary contour'),
+        p('boundary', 'contour | contour[]', true, 'main_pocket', 'main_pocket', '3D surface finishing boundary contour or list of contours [c1, c2, ...] (alias: boundaries)'),
+        p('boundaries', 'contour[]', false, '[surf_l, surf_r]', '[c1, c2]', 'Plural alias for boundary — list of 3D finishing boundary contours [c1, c2, ...] in one operation'),
         p('z_top', 'mm', true, '0mm', '0mm', 'Top Z elevation'),
         p('z_bottom', 'mm', true, '-10mm', '-10mm', 'Lowest Z elevation'),
         p('scallop', 'mm', false, '0.0125mm', '0.0125mm', 'Target surface cusp/scallop height'),
@@ -1300,9 +1330,16 @@ export function normalizeSchema(remote) {
       const defVal = rp.default_value !== undefined && rp.default_value !== null && rp.default_value !== ''
         ? rp.default_value
         : (rp.placeholder || fbParam?.default_value || fbParam?.placeholder || '');
+      const rawUnitType = rp.unit_type || rp.unit || fbParam?.unit_type || 'value';
+      const unitType =
+        (rp.name === 'contour' || rp.name === 'boundary') &&
+        fbParam?.unit_type === 'contour | contour[]' &&
+        (rawUnitType === 'contour' || rawUnitType === 'contour_ref')
+          ? 'contour | contour[]'
+          : rawUnitType;
       return {
         name: rp.name,
-        unit_type: rp.unit_type || rp.unit || fbParam?.unit_type || 'value',
+        unit_type: unitType,
         required: rp.required !== undefined ? Boolean(rp.required) : Boolean(fbParam?.required),
         default_value: defVal,
         placeholder: rp.placeholder || defVal || fbParam?.placeholder || '',
