@@ -10,3 +10,5 @@ import ClearNCProofs.FiveAxisKinematics
 import ClearNCProofs.TrochoidalHem
 import ClearNCProofs.ProcessGeometry
 import ClearNCProofs.AdvancedCamSafety
+import ClearNCProofs.ToolSetupSafety
+import ClearNCProofs.MultiStageSafety

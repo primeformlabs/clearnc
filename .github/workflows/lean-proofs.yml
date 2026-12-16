@@ -224,6 +224,11 @@ jobs:
           #print axioms ClearNCProofs.AdvancedCamSafety.conservative_rest_stock_never_treats_uncut_as_air
           #print axioms ClearNCProofs.AdvancedCamSafety.corner_cusp_peeling_bounds_engagement
           #print axioms ClearNCProofs.AdvancedCamSafety.witness_rest_machining_12mm_to_4mm
+          #print axioms ClearNCProofs.ToolSetupSafety.checkToolSetup_sound
+          #print axioms ClearNCProofs.ToolSetupSafety.toolSetup_sound_program_end
+          #print axioms ClearNCProofs.MultiStageSafety.multiStage_clamp_and_stud_clearance_sound
+          #print axioms ClearNCProofs.MultiStageSafety.underSupports_sound
+          #print axioms ClearNCProofs.MultiStageSafety.fiveAxis_retract_before_reorient_ordering
           EOF
           OUT=$(lake env lean /tmp/check_axioms.lean)
           echo "$OUT"
