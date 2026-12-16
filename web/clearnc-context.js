@@ -2366,10 +2366,56 @@ function getValueItemsForScope(scopeKind, key, ctx, schema, inQuotes, opName = n
       ];
     }
 
-    if (key === 'tools' && (opName === 'pocket' || opName === 'level_rough')) {
+    if (opName === 'profile_outside' && key === 'strategy') {
+      return [
+        {
+          kind: 'choice',
+          name: 'auto',
+          badge: 'strategy',
+          description: 'Automatically choose deep-flute HEM outside peel on thick radial stock, or clean contour finish on light skims',
+        },
+        {
+          kind: 'choice',
+          name: 'hem',
+          badge: 'strategy',
+          description: 'Deep-flute HEM outside-in peeling: light 10–14% radial step-over × deep axial depth + radial chip thinning to spread flute wear',
+        },
+        {
+          kind: 'choice',
+          name: 'conventional',
+          badge: 'strategy',
+          description: 'Traditional contour profiling with wider radial step-over and shallower axial passes',
+        },
+      ];
+    }
+
+    if (opName === 'profile_inside' && key === 'strategy') {
+      return [
+        {
+          kind: 'choice',
+          name: 'auto',
+          badge: 'strategy',
+          description: 'Automatically choose deep-flute HEM peeling on heavy radial stock, or clean contour finish on light skims',
+        },
+        {
+          kind: 'choice',
+          name: 'hem',
+          badge: 'strategy',
+          description: 'Deep-flute HEM profiling: light 10–14% radial step-over × deep axial depth + radial chip thinning to spread flute wear',
+        },
+        {
+          kind: 'choice',
+          name: 'conventional',
+          badge: 'strategy',
+          description: 'Traditional contour profiling with wider radial step-over and shallower axial passes',
+        },
+      ];
+    }
+
+    if (key === 'tools' && (opName === 'pocket' || opName === 'level_rough' || opName === 'profile_outside')) {
       return getMillingToolListCompletions(ctx);
     }
-    if (key === 'optimize' && (opName === 'pocket' || opName === 'level_rough')) {
+    if (key === 'optimize' && (opName === 'pocket' || opName === 'level_rough' || opName === 'profile_outside')) {
       return [
         {
           kind: 'choice',
@@ -2391,7 +2437,7 @@ function getValueItemsForScope(scopeKind, key, ctx, schema, inQuotes, opName = n
         },
       ];
     }
-    if (key === 'finish' && (opName === 'pocket' || opName === 'level_rough')) {
+    if (key === 'finish' && (opName === 'pocket' || opName === 'level_rough' || opName === 'profile_outside')) {
       return [
         {
           kind: 'choice',
@@ -2404,6 +2450,22 @@ function getValueItemsForScope(scopeKind, key, ctx, schema, inQuotes, opName = n
           name: 'false',
           badge: 'bool',
           description: 'Leave roughing stock allowance without an automatic finish pass (default)',
+        },
+      ];
+    }
+    if (key === 'chip_thinning') {
+      return [
+        {
+          kind: 'choice',
+          name: 'true',
+          badge: 'bool',
+          description: 'Enable radial chip-thinning (RCT) feed compensation when ae < 50% D (default)',
+        },
+        {
+          kind: 'choice',
+          name: 'false',
+          badge: 'bool',
+          description: 'Disable radial chip-thinning (RCT) feed boost and use programmed feed directly',
         },
       ];
     }
@@ -3117,7 +3179,7 @@ export function getCompletionsAtCaret(source, caret, schema, programCtx, { force
           desc: pr.description || `Set ${pr.name} (${pr.unit_type || 'value'})`,
           triggerValues: Boolean(
             (Array.isArray(pr.choices) && pr.choices.length > 0) ||
-            ['tool', 'tools', 'optimize', 'finish', 'from_tool', 'prev_tool', 'probe_tool', 'contour', 'boundary', 'profile', 'coolant', 'side', 'entry', 'lead_in', 'lead_out', 'xy', 'rotation', 'z', 'seed', 'work_offset', 'action', 'from_datum'].includes(pr.name)
+            ['tool', 'tools', 'optimize', 'finish', 'strategy', 'chip_thinning', 'from_tool', 'prev_tool', 'probe_tool', 'contour', 'boundary', 'profile', 'coolant', 'side', 'entry', 'lead_in', 'lead_out', 'xy', 'rotation', 'z', 'seed', 'work_offset', 'action', 'from_datum'].includes(pr.name)
           ),
         }));
         if (FEATURE_OPS_WITH_DATUM_TAG.has(opName) && !paramDefs.some((p) => p.name === 'datum_tag')) {
@@ -3156,7 +3218,7 @@ export function getCompletionsAtCaret(source, caret, schema, programCtx, { force
           desc: pr.description || `Set ${pr.name} (${pr.unit_type || 'value'})`,
           triggerValues: Boolean(
             (Array.isArray(pr.choices) && pr.choices.length > 0) ||
-            ['tool', 'tools', 'optimize', 'finish', 'from_tool', 'prev_tool', 'probe_tool', 'contour', 'boundary', 'profile', 'coolant', 'side', 'entry', 'lead_in', 'lead_out', 'xy', 'rotation', 'z', 'seed', 'work_offset', 'action', 'from_datum'].includes(pr.name)
+            ['tool', 'tools', 'optimize', 'finish', 'strategy', 'chip_thinning', 'from_tool', 'prev_tool', 'probe_tool', 'contour', 'boundary', 'profile', 'coolant', 'side', 'entry', 'lead_in', 'lead_out', 'xy', 'rotation', 'z', 'seed', 'work_offset', 'action', 'from_datum'].includes(pr.name)
           ),
         }));
         if (FEATURE_OPS_WITH_DATUM_TAG.has(activeFrame.opName) && !paramDefs.some((p) => p.name === 'datum_tag')) {
