@@ -12,6 +12,8 @@
 //!   - `CNC-SIM01`: Rapid (`G00`) collision into uncut 3D stock (skipping pure `+tool_axis` retracts)
 //!   - `CNC-SIM02`: Cutter or stepped tool-holder collision with 5-axis fixture (vise/riser/trunnion)
 //!   - `CNC-SIM03`: Non-cutting shank or stepped tool-holder collision into uncut 3D stock
+//!   - `CNC-SIM04`: Illegal axial plunge into uncut 3D stock by a non-center-cutting tool (3+2 planes)
+//!   - `CNC-SIM05`: Unplanned cutting engagement spike (`actual_ae * actual_ap > 1.6x` planned, 3+2 planes)
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -415,6 +417,357 @@ impl ToolAssembly5 {
 }
 
 // ============================================================================
+// INLINE VOXEL CUTTING PHYSICS (CNC-SIM04 & CNC-SIM05)
+// ============================================================================
+
+/// Per-segment 3D voxel removal and cutting engagement statistics.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct CarveStats3D {
+    pub cells_cut: usize,
+    pub removed_vol_mm3: f64,
+    pub max_ap_mm: f64,
+    pub min_perp_mm: f64,
+    pub max_perp_mm: f64,
+    pub has_perp: bool,
+    pub plunge_solid_cells: usize,
+    pub plunge_core_solid_cells: usize,
+    pub center_cell_solid: bool,
+    pub max_plunge_overcut_mm: f64,
+}
+
+impl CarveStats3D {
+    #[inline]
+    pub fn actual_ae_mm(&self, tool_r: f64) -> f64 {
+        if self.has_perp {
+            (self.max_perp_mm - self.min_perp_mm).clamp(0.0, 2.0 * tool_r)
+        } else {
+            0.0
+        }
+    }
+
+    #[inline]
+    pub fn merge(&mut self, other: &Self) {
+        self.cells_cut += other.cells_cut;
+        self.removed_vol_mm3 += other.removed_vol_mm3;
+        self.max_ap_mm = self.max_ap_mm.max(other.max_ap_mm);
+        if other.has_perp {
+            if !self.has_perp {
+                self.min_perp_mm = other.min_perp_mm;
+                self.max_perp_mm = other.max_perp_mm;
+                self.has_perp = true;
+            } else {
+                self.min_perp_mm = self.min_perp_mm.min(other.min_perp_mm);
+                self.max_perp_mm = self.max_perp_mm.max(other.max_perp_mm);
+            }
+        }
+        self.plunge_solid_cells += other.plunge_solid_cells;
+        self.plunge_core_solid_cells += other.plunge_core_solid_cells;
+        self.center_cell_solid |= other.center_cell_solid;
+        self.max_plunge_overcut_mm = self.max_plunge_overcut_mm.max(other.max_plunge_overcut_mm);
+    }
+}
+
+/// Planned radial/axial cutting engagement for a milling op in a setup.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PlannedEngagement {
+    pub ae_mm: f64,
+    pub ap_mm: f64,
+    pub allows_opening_slot: bool,
+}
+
+/// Extract planned `(ae_mm, ap_mm)` maps keyed by `(step_index, source_line)` and `(step_index, op_kind)`.
+pub(crate) fn build_planned_engagement_maps(
+    prog: &ExpandedProgram,
+    exp_setup: &ExpandedSetup,
+) -> (
+    HashMap<(usize, usize), PlannedEngagement>,
+    HashMap<(usize, String), PlannedEngagement>,
+) {
+    let mut by_line: HashMap<(usize, usize), PlannedEngagement> = HashMap::new();
+    let mut by_step_op: HashMap<(usize, String), PlannedEngagement> = HashMap::new();
+
+    for st in &exp_setup.steps {
+        for op in &st.ops {
+            if !matches!(
+                op.kind.as_str(),
+                "face_mill"
+                    | "pocket"
+                    | "rest_pocket"
+                    | "profile_outside"
+                    | "profile_inside"
+                    | "adaptive"
+                    | "level_rough"
+                    | "flat"
+            ) {
+                continue;
+            }
+            let tool_fields = op
+                .fields
+                .get("tool")
+                .and_then(EvalVal::as_str)
+                .and_then(|n| prog.tools.get(n));
+            let tdia = tool_fields
+                .and_then(|tf| q_val(tf.get("dia"), &[Dimension::Length, Dimension::Diameter]))
+                .unwrap_or(10.0)
+                .max(1.0);
+
+            let explicit_sd = q_val(op.fields.get("step_down"), &[Dimension::Length]);
+            let ap_mm = if let Some(sd) = explicit_sd {
+                sd.max(0.1)
+            } else if op.kind == "face_mill" {
+                let fz = q_val(op.fields.get("from_z"), &[Dimension::Length]).unwrap_or(1.0);
+                let tz = q_val(op.fields.get("to_z"), &[Dimension::Length]).unwrap_or(0.0);
+                (fz - tz).abs().clamp(0.1, 2.0)
+            } else {
+                let zt = q_val(op.fields.get("z_top"), &[Dimension::Length]).unwrap_or(0.0);
+                let zb = q_val(op.fields.get("z_bottom"), &[Dimension::Length])
+                    .or_else(|| q_val(op.fields.get("depth"), &[Dimension::Length]).map(|d| zt - d.abs()));
+                if let Some(zb) = zb {
+                    (zt - zb).abs().max(0.1)
+                } else {
+                    (tdia * 0.25).clamp(0.5, 4.0)
+                }
+            };
+
+            let explicit_so = op.fields.get("step_over").and_then(EvalVal::as_qty).map(|q| {
+                if q.dimension == Dimension::Percent {
+                    (tdia * q.value / 100.0).clamp(0.2, tdia)
+                } else if q.dimension == Dimension::Length {
+                    q.value.clamp(0.2, tdia)
+                } else if q.value > tdia && q.value <= 100.0 {
+                    (tdia * q.value / 100.0).clamp(0.2, tdia)
+                } else {
+                    q.value.clamp(0.2, tdia)
+                }
+            });
+
+            let ae_mm = if let Some(so) = explicit_so {
+                so
+            } else {
+                match op.kind.as_str() {
+                    "face_mill" => {
+                        let max_so_pct = tool_fields
+                            .and_then(|tf| tf.get("max_step_over").and_then(EvalVal::as_qty))
+                            .map(|q| q.value)
+                            .unwrap_or(75.0)
+                            .clamp(25.0, 95.0);
+                        tdia * (max_so_pct / 100.0)
+                    }
+                    "pocket" | "level_rough" => tdia * 0.55,
+                    "rest_pocket" | "adaptive" => tdia * 0.45,
+                    _ => tdia,
+                }
+            };
+
+            let allows_opening_slot = matches!(
+                op.kind.as_str(),
+                "pocket" | "rest_pocket" | "level_rough" | "adaptive" | "face_mill"
+            );
+
+            let eng = PlannedEngagement {
+                ae_mm: ae_mm.max(0.25),
+                ap_mm: ap_mm.max(0.15),
+                allows_opening_slot,
+            };
+            by_line.insert((st.index, op.span.line), eng);
+            by_step_op.entry((st.index, op.kind.clone())).or_insert(eng);
+        }
+    }
+
+    (by_line, by_step_op)
+}
+
+/// Evaluate `CNC-SIM04` (illegal axial plunge by a non-center-cutting tool) for an indexed 3+2 move.
+pub(crate) fn evaluate_sim04_illegal_plunge(
+    mv: &Move,
+    cur_pos: [f64; 3],
+    next_pos: [f64; 3],
+    axis: [f64; 3],
+    tool_name: Option<&str>,
+    tool_fields: Option<&HashMap<String, EvalVal>>,
+    stats: &CarveStats3D,
+) -> Option<String> {
+    if mv.kind != "linear"
+        || mv.meta["already_done"].as_bool().unwrap_or(false)
+        || matches!(
+            mv.op_kind.as_str(),
+            "drill"
+                | "peck_drill"
+                | "spot_drill"
+                | "center_drill"
+                | "tap"
+                | "ream"
+                | "bore"
+                | "countersink"
+                | "engrave"
+        )
+    {
+        return None;
+    }
+
+    let delta = v_sub(next_pos, cur_pos);
+    let v_ax = v_dot(delta, axis);
+    let v_perp = v_sub(delta, v_scale(axis, v_ax));
+    let perp_d2 = v_dot(v_perp, v_perp);
+    if perp_d2 >= 0.05 * 0.05 || v_ax >= -0.15 {
+        return None;
+    }
+
+    let tool_type_str = tool_fields
+        .and_then(|tf| tf.get("type"))
+        .and_then(EvalVal::as_str)
+        .unwrap_or("");
+    let explicit_cc = tool_fields
+        .and_then(|tf| tf.get("center_cutting"))
+        .and_then(EvalVal::as_bool);
+    let is_drill_like = matches!(
+        tool_type_str,
+        "twist_drill"
+            | "u_drill"
+            | "indexable_drill"
+            | "spot_drill"
+            | "center_drill"
+            | "rigid_tap"
+            | "tap"
+            | "reamer"
+            | "boring_bar"
+            | "countersink"
+            | "engraver"
+    );
+    let is_non_cc = !is_drill_like
+        && match explicit_cc {
+            Some(false) => true,
+            Some(true) => false,
+            None => matches!(
+                tool_type_str,
+                "face_mill" | "t_slot_cutter" | "keyseat_cutter" | "t_slot" | "chamfer_mill"
+            ),
+        };
+    if !is_non_cc {
+        return None;
+    }
+
+    let min_plunge_depth = if tool_type_str == "chamfer_mill" { 0.50 } else { 0.15 };
+    let requires_core_solid = !matches!(
+        tool_type_str,
+        "face_mill" | "t_slot_cutter" | "keyseat_cutter" | "t_slot"
+    );
+    let min_vol = if tool_type_str == "chamfer_mill" { 1.0 } else { 0.05 };
+    let is_edge_break_chamfer = mv.op_kind == "edge_break" && tool_type_str == "chamfer_mill";
+    let core_ok = if tool_type_str == "chamfer_mill" {
+        stats.center_cell_solid
+    } else {
+        !requires_core_solid || stats.plunge_core_solid_cells > 0
+    };
+
+    if !is_edge_break_chamfer
+        && core_ok
+        && stats.plunge_solid_cells > 0
+        && stats.removed_vol_mm3 > min_vol
+        && stats.max_plunge_overcut_mm > min_plunge_depth
+    {
+        Some(format!(
+            "Illegal vertical axial plunge into uncut solid stock: non-center-cutting {} '{}' plunged {:.2}mm into solid material (removed {:.1}mm³) at ({:.1}, {:.1}, {:.2})mm.",
+            if tool_type_str.is_empty() { "tool" } else { tool_type_str },
+            tool_name.unwrap_or("tool"),
+            stats.max_plunge_overcut_mm,
+            stats.removed_vol_mm3,
+            next_pos[0],
+            next_pos[1],
+            next_pos[2]
+        ))
+    } else {
+        None
+    }
+}
+
+/// Evaluate `CNC-SIM05` (unplanned engagement spike `> 1.6x` planned) for an indexed 3+2 planar cut.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_sim05_engagement_spike(
+    mv: &Move,
+    cur_pos: [f64; 3],
+    next_pos: [f64; 3],
+    axis: [f64; 3],
+    tool_name: Option<&str>,
+    stats: &CarveStats3D,
+    move_peak_ae: f64,
+    move_peak_ap: f64,
+    planned_eng_by_line: &HashMap<(usize, usize), PlannedEngagement>,
+    planned_eng_by_step_op: &HashMap<(usize, String), PlannedEngagement>,
+) -> Option<String> {
+    if !matches!(mv.kind.as_str(), "linear" | "arc_cw" | "arc_ccw")
+        || mv.meta["already_done"].as_bool().unwrap_or(false)
+        || stats.cells_cut < 3
+        || matches!(
+            mv.op_kind.as_str(),
+            "slot"
+                | "t_slot"
+                | "drill"
+                | "peck_drill"
+                | "spot_drill"
+                | "center_drill"
+                | "tap"
+                | "ream"
+                | "bore"
+                | "countersink"
+                | "edge_break"
+                | "engrave"
+                | "thread_mill"
+        )
+    {
+        return None;
+    }
+
+    let delta = v_sub(next_pos, cur_pos);
+    let v_ax = v_dot(delta, axis);
+    if v_ax.abs() > 0.05 {
+        return None;
+    }
+    let perp_len = v_len(v_sub(delta, v_scale(axis, v_ax)));
+    let is_arc_mv = matches!(mv.kind.as_str(), "arc_cw" | "arc_ccw");
+    if !is_arc_mv && perp_len <= 0.5 {
+        return None;
+    }
+
+    let planned = planned_eng_by_line
+        .get(&(mv.step_index, mv.source_line))
+        .or_else(|| planned_eng_by_step_op.get(&(mv.step_index, mv.op_kind.clone())))
+        .copied()?;
+
+    let actual_ap = move_peak_ap.max(stats.max_ap_mm);
+    let actual_ae = move_peak_ae;
+    let planned_area = (planned.ae_mm * planned.ap_mm).max(0.1);
+    let actual_area = actual_ae * actual_ap;
+
+    let is_nominal_opening_slot =
+        planned.allows_opening_slot && actual_ap <= planned.ap_mm * 1.20 + 0.15;
+
+    if !is_nominal_opening_slot
+        && actual_ap > 0.35
+        && actual_ae > 0.5
+        && actual_area > 1.6 * planned_area
+    {
+        let ratio = actual_area / planned_area;
+        Some(format!(
+            "Unplanned cutting engagement spike ({:.2}× planned): '{}' saw actual ae={:.2}mm × ap={:.2}mm ({:.2}mm²) vs planned ae={:.2}mm × ap={:.2}mm ({:.2}mm²) at ({:.1}, {:.1}, {:.2})mm.",
+            ratio,
+            tool_name.unwrap_or("tool"),
+            actual_ae,
+            actual_ap,
+            actual_area,
+            planned.ae_mm,
+            planned.ap_mm,
+            planned_area,
+            next_pos[0],
+            next_pos[1],
+            next_pos[2]
+        ))
+    } else {
+        None
+    }
+}
+
+// ============================================================================
 // 3D BIT-PACKED VOXEL GRID
 // ============================================================================
 
@@ -551,7 +904,8 @@ impl VoxelGrid {
     }
 
     /// Analytical 3D oriented-cylinder sweep with fixed unit tool axis `u`.
-    /// Clears every occupied voxel swept by the cutting tool moving linearly from `p0` to `p1`.
+    /// Clears every occupied voxel swept by the cutting tool moving linearly from `p0` to `p1`,
+    /// returning inline 3D removal and cutting-physics engagement statistics.
     fn carve_fixed_axis_segment(
         &mut self,
         p0: [f64; 3],
@@ -560,7 +914,8 @@ impl VoxelGrid {
         tool_r: f64,
         flute_len: f64,
         tip_shape: TipShape5,
-    ) {
+    ) -> CarveStats3D {
+        let mut stats = CarveStats3D::default();
         let eff_r = tool_r + 0.06;
         let eff_r2 = eff_r * eff_r;
         let top0 = v_add(p0, v_scale(u, flute_len));
@@ -577,7 +932,7 @@ impl VoxelGrid {
             p0[2].max(p1[2]).max(top0[2]).max(top1[2]) + eff_r,
         ];
         let Some(([ix0, iy0, iz0], [ix1, iy1, iz1])) = self.clamp_aabb(bmin, bmax) else {
-            return;
+            return stats;
         };
 
         let mv_vec = v_sub(p1, p0);
@@ -590,6 +945,29 @@ impl VoxelGrid {
         let p_lo = if v_ax < 0.0 { p1 } else { p0 };
         let extra_h = v_ax.abs();
         let inv_v_perp_len2 = if pure_axial { 0.0 } else { 1.0 / v_perp_len2 };
+        let is_axial_plunge = v_ax < -0.15 && v_perp_len2 < 0.05 * 0.05;
+        let cell_u = u[0].abs() * self.dx + u[1].abs() * self.dy + u[2].abs() * self.dz;
+        let voxel_vol = self.dx * self.dy * self.dz;
+        let core_r2 = (0.35 * tool_r).max(0.65 * self.cell_max).powi(2);
+
+        if is_axial_plunge {
+            let ray_step = (self.cell_max * 0.4).clamp(0.2, 0.7);
+            let n_ray = ((extra_h / ray_step).ceil() as usize).clamp(1, 32);
+            for k in 0..=n_ray {
+                let h_t = extra_h * (k as f64) / (n_ray as f64);
+                if self.is_point_occupied(v_add(p1, v_scale(u, h_t))) {
+                    stats.center_cell_solid = true;
+                    break;
+                }
+            }
+        }
+
+        let lat = if pure_axial {
+            [0.0, 0.0, 0.0]
+        } else {
+            let fwd = v_scale(v_perp, inv_v_perp_len2.sqrt());
+            v_cross(u, fwd)
+        };
 
         for iz in iz0..=iz1 {
             let cz = self.stock_min[2] + (iz as f64 + 0.5) * self.dz;
@@ -616,6 +994,20 @@ impl VoxelGrid {
                             let r = r2.sqrt().min(tool_r);
                             if h >= tip_shape.h_at_radius(r) - h_eps {
                                 self.clear_idx(idx);
+                                stats.cells_cut += 1;
+                                stats.removed_vol_mm3 += voxel_vol;
+                                if is_axial_plunge && h >= -h_eps && h <= extra_h + 0.5 * cell_u {
+                                    let overcut = (h + 0.5 * cell_u).min(extra_h);
+                                    if overcut > 0.10 {
+                                        stats.plunge_solid_cells += 1;
+                                        if overcut > stats.max_plunge_overcut_mm {
+                                            stats.max_plunge_overcut_mm = overcut;
+                                        }
+                                        if r2 <= core_r2 {
+                                            stats.plunge_core_solid_cells += 1;
+                                        }
+                                    }
+                                }
                             }
                         }
                     } else {
@@ -644,11 +1036,48 @@ impl VoxelGrid {
                         let r_min = r_min2.sqrt().min(tool_r);
                         if h_hi >= tip_shape.h_at_radius(r_min) - h_eps {
                             self.clear_idx(idx);
+                            stats.cells_cut += 1;
+                            stats.removed_vol_mm3 += voxel_vol;
+                            let cell_ap = (w_u - t_star * v_ax).max(0.0);
+                            if cell_ap > stats.max_ap_mm {
+                                stats.max_ap_mm = cell_ap;
+                            }
+                            if cell_ap > 0.15 {
+                                let perp = v_dot(d_perp, lat);
+                                if !stats.has_perp {
+                                    stats.min_perp_mm = perp;
+                                    stats.max_perp_mm = perp;
+                                    stats.has_perp = true;
+                                } else {
+                                    if perp < stats.min_perp_mm {
+                                        stats.min_perp_mm = perp;
+                                    }
+                                    if perp > stats.max_perp_mm {
+                                        stats.max_perp_mm = perp;
+                                    }
+                                }
+                            }
+                            if is_axial_plunge {
+                                let h_end = v_dot(v_sub(q, p1), u);
+                                if h_end >= -h_eps && h_end <= extra_h + 0.5 * cell_u {
+                                    let overcut = (h_end + 0.5 * cell_u).min(extra_h);
+                                    if overcut > 0.10 {
+                                        stats.plunge_solid_cells += 1;
+                                        if overcut > stats.max_plunge_overcut_mm {
+                                            stats.max_plunge_overcut_mm = overcut;
+                                        }
+                                        if r_min2 <= core_r2 {
+                                            stats.plunge_core_solid_cells += 1;
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
         }
+        stats
     }
 
     /// Carve a general 5-axis cutting segment `(p0, u0) -> (p1, u1)`.
@@ -659,24 +1088,24 @@ impl VoxelGrid {
         p1: [f64; 3],
         u1: [f64; 3],
         tool: ToolAssembly5,
-    ) {
+    ) -> CarveStats3D {
         let dot_u = v_dot(u0, u1).clamp(-1.0, 1.0);
         if dot_u > 0.9999 {
-            self.carve_fixed_axis_segment(p0, p1, u1, tool.radius, tool.flute_len, tool.tip_shape);
-            return;
+            return self.carve_fixed_axis_segment(p0, p1, u1, tool.radius, tool.flute_len, tool.tip_shape);
         }
         let dist = v_len(v_sub(p1, p0));
         let angle_deg = dot_u.acos().to_degrees();
         let n_dist = (dist / (self.cell_max * 0.75).max(0.5)).ceil() as usize;
         let n_ang = (angle_deg / 3.0).ceil() as usize;
         let subs = n_dist.max(n_ang).clamp(2, 32);
+        let mut total = CarveStats3D::default();
         let mut prev_p = p0;
         for k in 1..=subs {
             let t = (k as f64) / (subs as f64);
             let t_mid = (k as f64 - 0.5) / (subs as f64);
             let next_p = v_lerp(p0, p1, t);
             let u_mid = v_norm(v_lerp(u0, u1, t_mid));
-            self.carve_fixed_axis_segment(
+            let sub = self.carve_fixed_axis_segment(
                 prev_p,
                 next_p,
                 u_mid,
@@ -684,8 +1113,10 @@ impl VoxelGrid {
                 tool.flute_len,
                 tool.tip_shape,
             );
+            total.merge(&sub);
             prev_p = next_p;
         }
+        total
     }
 
     /// Check if an oriented disk at center `c`, normal `u`, radius `rad` hits any occupied 3D voxel.
@@ -1507,6 +1938,9 @@ pub fn simulate_mill5_setup(
     let mut cur_work_plane: Option<String> = None;
     let mut cur_tool: Option<String> = None;
     let mut pending_plane_index = false;
+    let mut in_rtcp = false;
+    let (planned_eng_by_line, planned_eng_by_step_op) =
+        build_planned_engagement_maps(prog, exp_setup);
 
     let point_outside_stock_margin = |p: [f64; 3], margin: f64| -> bool {
         p[0] < spec.stock_min[0] - margin
@@ -1561,6 +1995,7 @@ pub fn simulate_mill5_setup(
                 cur_axis = axis;
                 cur_work_plane = Some(wp_name.clone());
                 pending_plane_index = true;
+                in_rtcp = false;
                 record_work_plane(
                     &mut work_planes,
                     &mut seen_planes,
@@ -1578,6 +2013,7 @@ pub fn simulate_mill5_setup(
                 cur_axis = [0.0, 0.0, 1.0];
                 cur_rotary = [0.0, 0.0, 0.0];
                 pending_plane_index = true;
+                in_rtcp = false;
                 continue;
             }
             "rtcp_on" => {
@@ -1599,11 +2035,13 @@ pub fn simulate_mill5_setup(
                     mv.c.unwrap_or(cur_rotary[2]),
                 ];
                 pending_plane_index = true;
+                in_rtcp = true;
                 continue;
             }
             "rtcp_off" => {
                 cur_work_plane = None;
                 pending_plane_index = true;
+                in_rtcp = false;
                 continue;
             }
             _ => {}
@@ -2111,15 +2549,64 @@ pub fn simulate_mill5_setup(
         }
 
         // --------------------------------------------------------------------
-        // 4. 3D VOLUMETRIC MATERIAL REMOVAL
+        // 4. 3D VOLUMETRIC MATERIAL REMOVAL + INLINE CUTTING PHYSICS (SIM04/05)
         // --------------------------------------------------------------------
         if is_cutting {
+            let mut move_carve_stats = CarveStats3D::default();
+            let mut move_peak_ae = 0.0f64;
+            let mut move_peak_ap = 0.0f64;
+            let mut peak_ae_ap = 0.0f64;
             for (ci, &(c0, c1)) in chords.iter().enumerate() {
                 let frac0 = (ci as f64) / (chords.len() as f64);
                 let frac1 = ((ci + 1) as f64) / (chords.len() as f64);
                 let u0 = v_norm(v_lerp(from_axis, next_axis, frac0));
                 let u1 = v_norm(v_lerp(from_axis, next_axis, frac1));
-                grid.carve_5axis_segment(c0, u0, c1, u1, tool);
+                let sub_st = grid.carve_5axis_segment(c0, u0, c1, u1, tool);
+                let sub_ae = sub_st.actual_ae_mm(tool.radius);
+                let sub_ap = sub_st.max_ap_mm;
+                let sub_prod = sub_ae * sub_ap;
+                if sub_prod > peak_ae_ap {
+                    peak_ae_ap = sub_prod;
+                    move_peak_ae = sub_ae;
+                    move_peak_ap = sub_ap;
+                }
+                move_carve_stats.merge(&sub_st);
+            }
+
+            let is_indexed_3plus2 = !in_rtcp
+                && mv.op_kind != "sampled_5axis"
+                && !mv.meta["rtcp"].as_bool().unwrap_or(false)
+                && v_dot(from_axis, next_axis) > 0.9999
+                && (next_rotary[0] - cur_rotary[0]).abs() < 0.05
+                && (next_rotary[1] - cur_rotary[1]).abs() < 0.05
+                && (next_rotary[2] - cur_rotary[2]).abs() < 0.05;
+
+            if is_indexed_3plus2 {
+                if let Some(msg) = evaluate_sim04_illegal_plunge(
+                    mv,
+                    cur_pos,
+                    next_pos,
+                    next_axis,
+                    cur_tool.as_deref(),
+                    tf_opt,
+                    &move_carve_stats,
+                ) {
+                    push_collision("CNC-SIM04", "illegal_axial_plunge", msg, next_pos);
+                }
+                if let Some(msg) = evaluate_sim05_engagement_spike(
+                    mv,
+                    cur_pos,
+                    next_pos,
+                    next_axis,
+                    cur_tool.as_deref(),
+                    &move_carve_stats,
+                    move_peak_ae,
+                    move_peak_ap,
+                    &planned_eng_by_line,
+                    &planned_eng_by_step_op,
+                ) {
+                    push_collision("CNC-SIM05", "unplanned_engagement_spike", msg, next_pos);
+                }
             }
         }
 

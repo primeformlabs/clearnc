@@ -22,7 +22,7 @@ use std::process::{Command, Stdio};
 use serde::{Deserialize, Serialize};
 
 use crate::expander::{EvalVal, ExpandedProgram, ExpandedSetup};
-use crate::machines::{resolve_machine, ControllerDialect, MachineProfile};
+use crate::machines::{resolve_machine_with_custom, ControllerDialect, MachineProfile};
 use crate::motion::{
     tooling_map_from_pockets, CompileOptions, LathePostOptions, Mill3PostOptions, ToolingMap,
 };
@@ -5115,6 +5115,8 @@ pub fn certify_program(req: &CertifyRequest, exec_opts: &CertifyExecOptions) -> 
         resolution: req.resolution.clone(),
         mill3_post: req.mill3_post.clone().unwrap_or_default(),
         lathe_post: req.lathe_post.clone().unwrap_or_default(),
+        mill5_post: Default::default(),
+        millturn_post: Default::default(),
         tool_setup: Default::default(),
     };
 
@@ -5299,7 +5301,7 @@ pub fn certify_program(req: &CertifyRequest, exec_opts: &CertifyExecOptions) -> 
         exp
     };
 
-    let machine_opt = resolve_machine(&ctrl_name);
+    let machine_opt = resolve_machine_with_custom(&ctrl_name);
     let setups: Vec<(String, String)> = match &req.gcode_override {
         Some(GcodeOverride::Single(nc)) => vec![("setup_1".into(), nc.clone())],
         Some(GcodeOverride::Setups(map)) => map.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),

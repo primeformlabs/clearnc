@@ -22,8 +22,11 @@ use crate::datum_frame::{
 };
 use crate::expander::{EvalVal, EvaluatedContour, ExpandedProgram, ExpandedSetup};
 use crate::geom2d::{contour_to_polygon, polygon_bounds};
-use crate::machines::resolve_machine;
+use crate::machines::{
+    default_machine_id, resolve_machine, resolve_machine_for_flavor, resolve_machine_with_custom, MachineProfile, TailstockMode,
+};
 use crate::motion::{Mill3PostOptions, MotionPlan, ToolSlot, ToolingMap};
+use crate::turning_geom::resolve_turning_stock;
 use crate::units::Dimension;
 use crate::workholding_stages::{
     compute_clamp_grip, extract_stage_config_for_setup, extract_under_supports, parse_clamp_eval,
@@ -49,6 +52,10 @@ pub struct StockSetupSummary {
     pub id_mm: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub length_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stickout_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub across_flats_mm: Option<f64>,
     pub summary: String,
 }
 
@@ -113,6 +120,204 @@ pub struct SwapCheckpointCard {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AxisTravelLimit {
+    pub min_deg: f64,
+    pub max_deg: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LatheTailstockCard {
+    pub mode: String,
+    pub used_in_program: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engage_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retract_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dwell_sec: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub center_z_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LatheMachineCard {
+    pub turret_position: String,
+    pub headstock_side: String,
+    pub default_tool_mounting: String,
+    pub turret_taper: String,
+    pub x_travel_mm: f64,
+    pub z_travel_mm: f64,
+    pub machine_max_spindle_rpm: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chuck_size_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bar_stickout_mm: Option<f64>,
+    pub tailstock: LatheTailstockCard,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LatheSetupCard {
+    pub chuck_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grip_depth_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jaw_face_z_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jaw_margin_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bar_stickout_mm: Option<f64>,
+    pub safe_index_dia_mm: f64,
+    pub safe_index_z_mm: f64,
+    pub g50_max_spindle_rpm: f64,
+    pub work_offset: String,
+    pub z_zero_face: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub g52_z_shift_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tailstock_actions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailstock_center_z_mm: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IndexedWorkPlaneCard {
+    pub name: String,
+    pub tilt_a_deg: f64,
+    pub tilt_b_deg: f64,
+    pub rotate_c_deg: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Mill5AxisCard {
+    pub kinematics_archetype: String,
+    pub x_travel_mm: f64,
+    pub y_travel_mm: f64,
+    pub z_travel_mm: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub a_limits_deg: Option<AxisTravelLimit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub b_limits_deg: Option<AxisTravelLimit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub c_limits_deg: Option<AxisTravelLimit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clearance_sphere_rad_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtcp_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_plane_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotary_clamp_mcode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotary_unclamp_mcode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub c_axis_clamp_mcode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub c_axis_unclamp_mcode: Option<String>,
+    pub uses_indexed_planes: bool,
+    pub uses_simultaneous_rtcp: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rtcp_checklist: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tool_stickout_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tool_gauge_len_mm: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Mill5SetupCard {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub riser_height_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vise_top_z_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grip_z_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stock_height_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stack_height_above_table_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_z_travel_mm: Option<f64>,
+    pub table_clearance_summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clearance_sphere_rad_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub work_planes: Vec<IndexedWorkPlaneCard>,
+    pub uses_simultaneous_rtcp: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpindleHandoffCard {
+    pub part_off_tool: String,
+    pub part_off_z_mm: f64,
+    pub sub_grip_len_mm: f64,
+    pub sync_rpm: f64,
+    pub sub_work_offset: String,
+    pub c_phase_sync: bool,
+    pub c_phase_sync_policy: String,
+    pub seat_mode: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MillTurnCard {
+    pub kinematics_archetype: String,
+    pub taper: String,
+    pub has_sub_spindle: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chuck_size_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_chuck_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub b_limits_deg: Option<AxisTravelLimit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub c_limits_deg: Option<AxisTravelLimit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clearance_sphere_rad_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub c_axis_clamp_mcode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub c_axis_unclamp_mcode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_plane_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtcp_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub b_axis_angles_deg: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub b_axis_clearance_notes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub handoffs: Vec<SpindleHandoffCard>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MillTurnSetupCard {
+    pub main_chuck_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chuck_size_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grip_depth_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jaw_face_z_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jaw_margin_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bar_stickout_mm: Option<f64>,
+    pub sub_spindle_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub_jaw_face_z_mm: Option<f64>,
+    pub safe_index_dia_mm: f64,
+    pub safe_index_z_mm: f64,
+    pub g50_max_spindle_rpm: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clearance_sphere_rad_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub b_axis_angles_deg: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub handoffs: Vec<SpindleHandoffCard>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SetupCard {
     pub setup_index: usize,
     pub title: String,
@@ -135,6 +340,12 @@ pub struct SetupCard {
     pub stages: Vec<WorkholdingStageCard>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub swap_checkpoints: Vec<SwapCheckpointCard>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lathe: Option<LatheSetupCard>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mill_5axis: Option<Mill5SetupCard>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mill_turn: Option<MillTurnSetupCard>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -164,6 +375,30 @@ pub struct ToolCribEntry {
     pub max_feed_mm_min: Option<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub setups_used: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub insert: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hand: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nose_radius_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_bore_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gauge_len_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder_len_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_css_m_min: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_feed_mm_rev: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spindle_side: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub_spindle_offset: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -196,6 +431,12 @@ pub struct PreFlightSetupCard {
     pub setups: Vec<SetupCard>,
     pub tools: Vec<ToolCribEntry>,
     pub inspection_checkpoints: Vec<InspectionCheckpoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lathe: Option<LatheMachineCard>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mill_5axis: Option<Mill5AxisCard>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mill_turn: Option<MillTurnCard>,
 }
 
 fn r1(v: f64) -> f64 {
@@ -230,6 +471,44 @@ fn format_duration_display(seconds: f64) -> String {
     }
 }
 
+fn eval_deg_range(v: Option<&EvalVal>) -> Option<AxisTravelLimit> {
+    match v {
+        Some(EvalVal::Range(lo, hi)) => {
+            let a = lo.as_qty()?.value;
+            let b = hi.as_qty()?.value;
+            Some(AxisTravelLimit {
+                min_deg: r2(a.min(b)),
+                max_deg: r2(a.max(b)),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn limit_from_arr(arr: Option<[f64; 2]>) -> Option<AxisTravelLimit> {
+    arr.map(|[lo, hi]| AxisTravelLimit {
+        min_deg: r2(lo.min(hi)),
+        max_deg: r2(lo.max(hi)),
+    })
+}
+
+fn resolve_machine_profile(controller: &str, flavor: &str) -> Option<MachineProfile> {
+    resolve_machine_for_flavor(controller, flavor)
+        .ok()
+        .or_else(|| resolve_machine(controller))
+        .or_else(|| resolve_machine(default_machine_id(flavor)))
+}
+
+fn eval_safe_index(setup: &ExpandedSetup, stock_dia: f64, front_z: f64) -> (f64, f64) {
+    match setup.safety.get("safe_index") {
+        Some(EvalVal::Tuple(t)) if t.len() == 2 => (
+            t[0].as_qty().map(|q| q.value).unwrap_or(stock_dia + 80.0),
+            t[1].as_qty().map(|q| q.value).unwrap_or(front_z + 50.0),
+        ),
+        _ => (stock_dia + 80.0, front_z + 50.0),
+    }
+}
+
 fn build_stock_summary(prog: &ExpandedProgram) -> StockSetupSummary {
     let form = prog
         .stock
@@ -246,21 +525,83 @@ fn build_stock_summary(prog: &ExpandedProgram) -> StockSetupSummary {
             sz = eval_mm(t.get(2)).map(r3);
         }
     }
-    let od = eval_mm(prog.stock.get("od").or_else(|| prog.stock.get("dia"))).map(r3);
-    let id = eval_mm(prog.stock.get("id").or_else(|| prog.stock.get("bore_dia"))).map(r3);
-    let len = eval_mm(prog.stock.get("length").or_else(|| prog.stock.get("len"))).map(r3);
 
-    let summary = match (sx, sy, sz, od, id, len) {
-        (Some(x), Some(y), Some(z), _, _, _) => {
+    if prog.flavor == "mill_3axis" {
+        let od = eval_mm(prog.stock.get("od").or_else(|| prog.stock.get("dia"))).map(r3);
+        let id = eval_mm(prog.stock.get("id").or_else(|| prog.stock.get("bore_dia"))).map(r3);
+        let len = eval_mm(prog.stock.get("length").or_else(|| prog.stock.get("len"))).map(r3);
+
+        let summary = match (sx, sy, sz, od, id, len) {
+            (Some(x), Some(y), Some(z), _, _, _) => {
+                format!("{form} {x:.1} x {y:.1} x {z:.1} mm")
+            }
+            (_, _, _, Some(d), Some(bi), Some(l)) if bi > 0.0 => {
+                format!("{form} OD {d:.1} mm x ID {bi:.1} mm x L {l:.1} mm")
+            }
+            (_, _, _, Some(d), _, Some(l)) => {
+                format!("{form} OD {d:.1} mm x L {l:.1} mm")
+            }
+            (_, _, _, Some(d), _, None) => {
+                format!("{form} OD {d:.1} mm")
+            }
+            _ => form.clone(),
+        };
+
+        return StockSetupSummary {
+            form,
+            size_x_mm: sx,
+            size_y_mm: sy,
+            size_z_mm: sz,
+            od_mm: od,
+            id_mm: id,
+            length_mm: len,
+            stickout_mm: None,
+            across_flats_mm: None,
+            summary,
+        };
+    }
+
+    let stickout_mm = eval_mm(prog.stock.get("stick_out")).map(r3);
+    let across_flats_mm = eval_mm(prog.stock.get("across_flats")).map(r3);
+    let mut od = eval_mm(prog.stock.get("od").or_else(|| prog.stock.get("dia"))).map(r3);
+    if od.is_none() && form == "hex_bar" {
+        let ts = resolve_turning_stock(&prog.stock, 40.0);
+        if ts.has_explicit_size {
+            od = Some(r3(ts.envelope_dia_mm));
+        }
+    }
+    let id = eval_mm(
+        prog.stock
+            .get("id")
+            .or_else(|| prog.stock.get("bore_dia"))
+            .or_else(|| prog.stock.get("pre_bore")),
+    )
+    .map(r3);
+    let len = eval_mm(
+        prog.stock
+            .get("length")
+            .or_else(|| prog.stock.get("len"))
+            .or_else(|| prog.stock.get("stick_out")),
+    )
+    .map(r3);
+
+    let summary = match (sx, sy, sz, across_flats_mm, od, id, len) {
+        (Some(x), Some(y), Some(z), _, _, _, _) => {
             format!("{form} {x:.1} x {y:.1} x {z:.1} mm")
         }
-        (_, _, _, Some(d), Some(bi), Some(l)) if bi > 0.0 => {
+        (_, _, _, Some(af), Some(ac), _, Some(l)) => {
+            format!("{form} AF {af:.1} mm (AC {ac:.1} mm) x L {l:.1} mm")
+        }
+        (_, _, _, Some(af), _, _, Some(l)) => {
+            format!("{form} AF {af:.1} mm x L {l:.1} mm")
+        }
+        (_, _, _, _, Some(d), Some(bi), Some(l)) if bi > 0.0 => {
             format!("{form} OD {d:.1} mm x ID {bi:.1} mm x L {l:.1} mm")
         }
-        (_, _, _, Some(d), _, Some(l)) => {
+        (_, _, _, _, Some(d), _, Some(l)) => {
             format!("{form} OD {d:.1} mm x L {l:.1} mm")
         }
-        (_, _, _, Some(d), _, None) => {
+        (_, _, _, _, Some(d), _, None) => {
             format!("{form} OD {d:.1} mm")
         }
         _ => form.clone(),
@@ -274,6 +615,8 @@ fn build_stock_summary(prog: &ExpandedProgram) -> StockSetupSummary {
         od_mm: od,
         id_mm: id,
         length_mm: len,
+        stickout_mm,
+        across_flats_mm,
         summary,
     }
 }
@@ -355,11 +698,104 @@ fn extract_single_stage_clamps(setup: &ExpandedSetup) -> Vec<StageClamp> {
     out
 }
 
+fn resolve_tailstock_mode(prog: &ExpandedProgram, machine: Option<&MachineProfile>) -> TailstockMode {
+    prog.machine
+        .get("tailstock")
+        .or_else(|| prog.machine.get("tailstock_mode"))
+        .and_then(EvalVal::as_str)
+        .and_then(|s| TailstockMode::parse(s).ok())
+        .unwrap_or_else(|| machine.map(|m| m.options.tailstock_mode).unwrap_or(TailstockMode::None))
+}
+
+fn collect_setup_tailstock_actions(
+    setup: &ExpandedSetup,
+    setup_motion: Option<&crate::motion::SetupMotion>,
+) -> (Vec<String>, Option<f64>) {
+    let mut actions = Vec::new();
+    let mut center_z = eval_mm(setup.workholding.get("tailstock_center_z")).map(r2);
+    for st in &setup.steps {
+        for op in &st.ops {
+            if op.kind == "tailstock" {
+                let act = op
+                    .fields
+                    .get("action")
+                    .and_then(EvalVal::as_str)
+                    .unwrap_or("retract");
+                if !actions.iter().any(|a| a == act) {
+                    actions.push(act.to_string());
+                }
+                if center_z.is_none() {
+                    center_z = eval_mm(op.fields.get("center_z")).map(r2);
+                }
+            }
+        }
+    }
+    if actions.is_empty() {
+        if let Some(sm) = setup_motion {
+            for mv in &sm.moves {
+                if mv.kind == "tailstock" {
+                    if let Some(act) = mv.meta["action"].as_str() {
+                        if !actions.iter().any(|a| a == act) {
+                            actions.push(act.to_string());
+                        }
+                    }
+                    if center_z.is_none() {
+                        center_z = mv.meta["center_z_mm"].as_f64().map(r2);
+                    }
+                }
+            }
+        }
+    }
+    (actions, center_z)
+}
+
+fn collect_setup_handoffs(setup_motion: Option<&crate::motion::SetupMotion>) -> Vec<SpindleHandoffCard> {
+    let mut out = Vec::new();
+    let Some(sm) = setup_motion else {
+        return out;
+    };
+    for mv in &sm.moves {
+        if mv.kind != "part_transfer" {
+            continue;
+        }
+        out.push(SpindleHandoffCard {
+            part_off_tool: mv.meta["part_off_tool"]
+                .as_str()
+                .or(mv.tool_name.as_deref())
+                .unwrap_or("cutoff")
+                .to_string(),
+            part_off_z_mm: r2(mv.meta["physical_at_z_mm"]
+                .as_f64()
+                .or_else(|| mv.meta["at_z_mm"].as_f64())
+                .or(mv.z)
+                .unwrap_or(-80.0)),
+            sub_grip_len_mm: r2(mv.meta["sub_grip_len_mm"].as_f64().unwrap_or(20.0)),
+            sync_rpm: mv.meta["sync_rpm"].as_f64().unwrap_or(800.0).round(),
+            sub_work_offset: mv.meta["sub_work_offset"]
+                .as_str()
+                .unwrap_or("G55")
+                .to_string(),
+            c_phase_sync: mv.meta["c_phase_sync"].as_bool().unwrap_or(false),
+            c_phase_sync_policy: mv.meta["c_phase_sync_policy"]
+                .as_str()
+                .unwrap_or("AUTO")
+                .to_string(),
+            seat_mode: mv.meta["seat_mode"]
+                .as_str()
+                .unwrap_or("grip_len")
+                .to_string(),
+        });
+    }
+    out
+}
+
 fn build_setup_card(
     prog: &ExpandedProgram,
     setup: &ExpandedSetup,
     plan: &MotionPlan,
     mill3_post: &Mill3PostOptions,
+    machine: Option<&MachineProfile>,
+    stock: &StockSetupSummary,
 ) -> SetupCard {
     let setup_motion = plan.setups.iter().find(|s| s.index == setup.index);
     let work_offset = mill3_post
@@ -386,6 +822,8 @@ fn build_setup_card(
     let workholding_type = setup
         .workholding
         .get("type")
+        .or_else(|| setup.workholding.get("chuck"))
+        .or_else(|| setup.workholding.get("main_chuck"))
         .and_then(EvalVal::as_str)
         .unwrap_or("fixture")
         .to_string();
@@ -402,6 +840,10 @@ fn build_setup_card(
     let retract_z_mm = eval_mm(setup.safety.get("retract_z")).map(r3);
     let clearance_z_mm = eval_mm(setup.safety.get("clearance_z")).map(r3);
     let parallels_top_z_mm = eval_mm(setup.workholding.get("parallels_top_z")).map(r3);
+
+    let g52_z_shift_mm = setup_motion
+        .and_then(|sm| sm.g52_shift)
+        .map(|s| r3(s[2]));
 
     // Build datum instructions
     let mut instructions: Vec<String> = Vec::new();
@@ -455,6 +897,112 @@ fn build_setup_card(
             instructions.push(format!("Set {work_offset} Z0 at {zz}."));
         }
         (xz, yz, zz, pm, vm)
+    } else if prog.flavor == "lathe" {
+        let xz = setup
+            .datum
+            .get("x_zero")
+            .and_then(EvalVal::as_str)
+            .unwrap_or("spindle_center")
+            .to_string();
+        let yz = setup
+            .datum
+            .get("y_zero")
+            .and_then(EvalVal::as_str)
+            .unwrap_or("N/A")
+            .to_string();
+        let zz = setup
+            .datum
+            .get("z_zero")
+            .or_else(|| setup.datum.get("z0"))
+            .and_then(EvalVal::as_str)
+            .unwrap_or("finished_front_face")
+            .to_string();
+        instructions.push(format!(
+            "Set {work_offset} Z0 = {zz} (X0 = {xz}, diameter mode)."
+        ));
+        if let Some(gl) = eval_mm(setup.workholding.get("grip_len")) {
+            if let Some(jfz) = eval_mm(setup.workholding.get("jaw_face_z")) {
+                instructions.push(format!(
+                    "Verify chuck jaw grip depth {gl:.1} mm with jaw face at Z={jfz:.1} mm."
+                ));
+            } else {
+                instructions.push(format!("Verify chuck jaw grip depth {gl:.1} mm."));
+            }
+        }
+        if let Some(z_shift) = g52_z_shift_mm {
+            instructions.push(format!(
+                "Remaining-stock G52 Z work shift active: Z{z_shift:.3} mm from Setup 1."
+            ));
+        }
+        (xz, yz, zz, "standard".to_string(), None)
+    } else if prog.flavor == "mill_5axis" {
+        let xz = setup
+            .datum
+            .get("x_zero")
+            .and_then(EvalVal::as_str)
+            .unwrap_or("stock_center")
+            .to_string();
+        let yz = setup
+            .datum
+            .get("y_zero")
+            .and_then(EvalVal::as_str)
+            .unwrap_or("stock_center")
+            .to_string();
+        let zz = setup
+            .datum
+            .get("z_zero")
+            .or_else(|| setup.datum.get("z0"))
+            .and_then(EvalVal::as_str)
+            .unwrap_or("stock_top")
+            .to_string();
+        instructions.push(format!(
+            "Set {work_offset} datum: X0={xz}, Y0={yz}, Z0={zz}."
+        ));
+        if let Some(rh) = eval_mm(setup.workholding.get("riser_height")) {
+            instructions.push(format!(
+                "Verify {rh:.1} mm riser/fixture stack centered on rotary platter before RTCP/tilted planes."
+            ));
+        }
+        if let Some(m) = machine {
+            if let (Some(wp), Some(rtcp)) = (
+                m.options.work_plane_code.as_deref(),
+                m.options.rtcp_code.as_deref(),
+            ) {
+                instructions.push(format!(
+                    "Confirm {wp} tilted work-plane & {rtcp} RTCP pivot calibration active on {work_offset}."
+                ));
+            }
+        }
+        (xz, yz, zz, "standard".to_string(), None)
+    } else if prog.flavor == "mill_turn" {
+        let xz = setup
+            .datum
+            .get("x_zero")
+            .and_then(EvalVal::as_str)
+            .unwrap_or("spindle_center")
+            .to_string();
+        let yz = setup
+            .datum
+            .get("y_zero")
+            .and_then(EvalVal::as_str)
+            .unwrap_or("spindle_center")
+            .to_string();
+        let zz = setup
+            .datum
+            .get("z_zero")
+            .or_else(|| setup.datum.get("z0"))
+            .and_then(EvalVal::as_str)
+            .unwrap_or("finished_front_face")
+            .to_string();
+        let cz = setup
+            .datum
+            .get("c_zero")
+            .and_then(EvalVal::as_str)
+            .unwrap_or("arbitrary");
+        instructions.push(format!(
+            "Set main spindle {work_offset} datum: X0={xz}, Z0={zz}, C0={cz}."
+        ));
+        (xz, yz, zz, "standard".to_string(), None)
     } else {
         let xz = setup
             .datum
@@ -630,6 +1178,190 @@ fn build_setup_card(
         }
     }
 
+    let lathe_setup = if prog.flavor == "lathe" {
+        let stock_dia = stock.od_mm.unwrap_or(40.0);
+        let bar_stickout_mm = eval_mm(prog.stock.get("stick_out"))
+            .or(stock.length_mm)
+            .map(r2);
+        let front_z = bar_stickout_mm.unwrap_or(50.0);
+        let (si_dia, si_z) = eval_safe_index(setup, stock_dia, front_z);
+        let machine_max_rpm = machine.map(|m| m.kinematics.max_spindle_rpm as f64).unwrap_or(4000.0);
+        let g50_max = setup
+            .safety
+            .get("max_spindle")
+            .and_then(EvalVal::as_qty)
+            .map(|q| q.value)
+            .unwrap_or(2500.0)
+            .min(machine_max_rpm);
+        let (tailstock_actions, tailstock_center_z_mm) =
+            collect_setup_tailstock_actions(setup, setup_motion);
+        Some(LatheSetupCard {
+            chuck_type: workholding_type.clone(),
+            grip_depth_mm: eval_mm(setup.workholding.get("grip_len")).map(r2),
+            jaw_face_z_mm: eval_mm(setup.workholding.get("jaw_face_z")).map(r2),
+            jaw_margin_mm: eval_mm(setup.safety.get("jaw_margin")).map(r2),
+            bar_stickout_mm,
+            safe_index_dia_mm: r2(si_dia),
+            safe_index_z_mm: r2(si_z),
+            g50_max_spindle_rpm: g50_max.round(),
+            work_offset: work_offset.clone(),
+            z_zero_face: z_zero.clone(),
+            g52_z_shift_mm,
+            tailstock_actions,
+            tailstock_center_z_mm,
+        })
+    } else {
+        None
+    };
+
+    let mill5_setup = if prog.flavor == "mill_5axis" {
+        let riser_height_mm = eval_mm(setup.workholding.get("riser_height")).map(r2);
+        let vise_top_z_mm = eval_mm(setup.workholding.get("vise_top_z")).map(r2);
+        let grip_z_mm = eval_mm(setup.workholding.get("grip_z")).map(r2);
+        let stock_height_mm = stock.size_z_mm.or(stock.length_mm).map(r2);
+        let fixture_part_h = vise_top_z_mm.map(|v| v.abs()).or(stock_height_mm);
+        let stack_height_above_table_mm = match (riser_height_mm, fixture_part_h) {
+            (Some(rh), Some(fh)) => Some(r2(rh + fh)),
+            (Some(rh), None) => Some(r2(rh)),
+            (None, Some(fh)) => Some(r2(fh)),
+            (None, None) => None,
+        };
+        let z_travel = machine.map(|m| m.kinematics.z_travel_mm);
+        let remaining_z_travel_mm = match (z_travel, stack_height_above_table_mm) {
+            (Some(zt), Some(st)) => Some(r2(zt - st)),
+            _ => None,
+        };
+        let clr_sphere = eval_mm(setup.safety.get("clearance_sphere_rad"))
+            .or_else(|| eval_mm(prog.machine.get("clearance_sphere_rad")))
+            .or_else(|| machine.and_then(|m| m.kinematics.clearance_sphere_rad_mm))
+            .map(r2);
+        let table_clearance_summary = match (
+            riser_height_mm,
+            stack_height_above_table_mm,
+            z_travel,
+            remaining_z_travel_mm,
+        ) {
+            (Some(rh), Some(stack), Some(zt), Some(rem)) => format!(
+                "Riser {rh:.1} mm + fixture/stock stack = {stack:.1} mm above table vs Z-travel {zt:.1} mm ({rem:.1} mm headroom before tool assembly)"
+            ),
+            (None, Some(stack), Some(zt), Some(rem)) => format!(
+                "No riser declared; fixture/stock stack = {stack:.1} mm above platter vs Z-travel {zt:.1} mm ({rem:.1} mm headroom before tool assembly)"
+            ),
+            _ => "Verify fixture height vs trunnion/table clearance and Z-travel before rotary tilt.".to_string(),
+        };
+
+        let mut work_planes: Vec<IndexedWorkPlaneCard> = Vec::new();
+        let mut uses_simultaneous_rtcp = false;
+        if let Some(sm) = setup_motion {
+            for mv in &sm.moves {
+                if mv.kind == "work_plane_on" {
+                    let wp_name = mv.meta["name"]
+                        .as_str()
+                        .or(mv.work_plane.as_deref())
+                        .unwrap_or("work_plane")
+                        .to_string();
+                    let a = r2(mv.meta["tilt_a_deg"].as_f64().or(mv.a).unwrap_or(0.0));
+                    let b = r2(mv.meta["tilt_b_deg"].as_f64().or(mv.b).unwrap_or(0.0));
+                    let c = r2(mv.meta["rotate_c_deg"].as_f64().or(mv.c).unwrap_or(0.0));
+                    if !work_planes.iter().any(|w| {
+                        w.name == wp_name
+                            && (w.tilt_a_deg - a).abs() < 1e-3
+                            && (w.tilt_b_deg - b).abs() < 1e-3
+                            && (w.rotate_c_deg - c).abs() < 1e-3
+                    }) {
+                        work_planes.push(IndexedWorkPlaneCard {
+                            name: wp_name,
+                            tilt_a_deg: a,
+                            tilt_b_deg: b,
+                            rotate_c_deg: c,
+                        });
+                    }
+                } else if mv.kind == "rtcp_on" {
+                    uses_simultaneous_rtcp = true;
+                }
+            }
+        }
+        Some(Mill5SetupCard {
+            riser_height_mm,
+            vise_top_z_mm,
+            grip_z_mm,
+            stock_height_mm,
+            stack_height_above_table_mm,
+            remaining_z_travel_mm,
+            table_clearance_summary,
+            clearance_sphere_rad_mm: clr_sphere,
+            work_planes,
+            uses_simultaneous_rtcp,
+        })
+    } else {
+        None
+    };
+
+    let mill_turn_setup = if prog.flavor == "mill_turn" {
+        let stock_dia = stock.od_mm.unwrap_or(50.0);
+        let bar_stickout_mm = eval_mm(prog.stock.get("stick_out"))
+            .or(stock.length_mm)
+            .map(r2);
+        let (si_dia, si_z) = eval_safe_index(setup, stock_dia, 0.0);
+        let machine_max_rpm = machine.map(|m| m.kinematics.max_spindle_rpm as f64).unwrap_or(4000.0);
+        let g50_max = setup
+            .safety
+            .get("max_spindle")
+            .and_then(EvalVal::as_qty)
+            .map(|q| q.value)
+            .unwrap_or(3000.0)
+            .min(machine_max_rpm);
+        let chuck_size_mm = eval_mm(setup.workholding.get("chuck_size"))
+            .or_else(|| machine.and_then(|m| m.kinematics.chuck_size_mm))
+            .map(r2);
+        let sub_spindle_enabled = setup
+            .workholding
+            .get("sub_spindle")
+            .and_then(EvalVal::as_bool)
+            .unwrap_or_else(|| machine.is_some_and(|m| m.kinematics.has_sub_spindle));
+        let clr_sphere = eval_mm(setup.safety.get("clearance_sphere_rad"))
+            .or_else(|| eval_mm(prog.machine.get("clearance_sphere_rad")))
+            .or_else(|| machine.and_then(|m| m.kinematics.clearance_sphere_rad_mm))
+            .map(r2);
+        let mut b_angles: Vec<f64> = Vec::new();
+        if let Some(sm) = setup_motion {
+            for mv in &sm.moves {
+                let b_opt = match mv.kind.as_str() {
+                    "work_plane_on" => mv.meta["tilt_b_deg"].as_f64().or(mv.b),
+                    "tool_change" => mv.meta["b_axis_flip_deg"].as_f64(),
+                    "part_transfer" => mv.b,
+                    _ => None,
+                };
+                if let Some(b) = b_opt {
+                    let br = r2(b);
+                    if !b_angles.iter().any(|x| (*x - br).abs() < 1e-3) {
+                        b_angles.push(br);
+                    }
+                }
+            }
+        }
+        b_angles.sort_by(|a, b| a.total_cmp(b));
+        let handoffs = collect_setup_handoffs(setup_motion);
+        Some(MillTurnSetupCard {
+            main_chuck_type: workholding_type.clone(),
+            chuck_size_mm,
+            grip_depth_mm: eval_mm(setup.workholding.get("grip_len")).map(r2),
+            jaw_face_z_mm: eval_mm(setup.workholding.get("jaw_face_z")).map(r2),
+            jaw_margin_mm: eval_mm(setup.safety.get("jaw_margin")).map(r2),
+            bar_stickout_mm,
+            sub_spindle_enabled,
+            sub_jaw_face_z_mm: eval_mm(setup.workholding.get("sub_jaw_face_z")).map(r2),
+            safe_index_dia_mm: r2(si_dia),
+            safe_index_z_mm: r2(si_z),
+            g50_max_spindle_rpm: g50_max.round(),
+            clearance_sphere_rad_mm: clr_sphere,
+            b_axis_angles_deg: b_angles,
+            handoffs,
+        })
+    } else {
+        None
+    };
+
     SetupCard {
         setup_index: setup.index,
         title: setup.title.clone(),
@@ -653,6 +1385,9 @@ fn build_setup_card(
         },
         stages,
         swap_checkpoints,
+        lathe: lathe_setup,
+        mill_5axis: mill5_setup,
+        mill_turn: mill_turn_setup,
     }
 }
 
@@ -661,7 +1396,12 @@ struct ToolRuntimeStats {
     deepest_z: Option<f64>,
     highest_cut_z: Option<f64>,
     max_rpm: Option<f64>,
+    max_css: Option<f64>,
     max_feed: Option<f64>,
+    max_feed_rev: Option<f64>,
+    modes: BTreeSet<String>,
+    spindles: BTreeSet<String>,
+    sub_offset: Option<usize>,
     setups: BTreeSet<usize>,
 }
 
@@ -670,6 +1410,7 @@ fn build_tool_crib(
     plan: &MotionPlan,
     slot_map: &HashMap<String, ToolSlot>,
 ) -> Vec<ToolCribEntry> {
+    let is_mill3 = prog.flavor == "mill_3axis";
     let mut stats: HashMap<String, ToolRuntimeStats> = HashMap::new();
 
     for setup in &plan.setups {
@@ -678,7 +1419,24 @@ fn build_tool_crib(
             if mv.kind == "tool_change" {
                 active_tool = mv.tool_name.clone();
                 if let Some(ref tn) = active_tool {
-                    stats.entry(tn.clone()).or_default().setups.insert(setup.index);
+                    let st = stats.entry(tn.clone()).or_default();
+                    st.setups.insert(setup.index);
+                    if !is_mill3 {
+                        if let Some(m) = mv.meta["mt_mode"].as_str() {
+                            let lbl = match m {
+                                "turn" => "turning",
+                                "mill" => "live_milling",
+                                other => other,
+                            };
+                            st.modes.insert(lbl.to_string());
+                        }
+                        if let Some(sp) = mv.meta["spindle"].as_str() {
+                            st.spindles.insert(sp.to_string());
+                        }
+                        if let Some(so) = mv.meta["sub_spindle_offset"].as_u64() {
+                            st.sub_offset = Some(so as usize);
+                        }
+                    }
                 }
                 continue;
             }
@@ -693,6 +1451,18 @@ fn build_tool_crib(
                     st.max_rpm = Some(st.max_rpm.map_or(rpm, |cur| cur.max(rpm)));
                 }
             }
+            if !is_mill3 {
+                if let Some(mrpm) = mv.max_rpm {
+                    if mrpm > 0.0 {
+                        st.max_rpm = Some(st.max_rpm.map_or(mrpm, |cur| cur.max(mrpm)));
+                    }
+                }
+                if let Some(css) = mv.surface_speed_m_min {
+                    if css > 0.0 {
+                        st.max_css = Some(st.max_css.map_or(css, |cur| cur.max(css)));
+                    }
+                }
+            }
             let is_cut = matches!(
                 mv.kind.as_str(),
                 "linear"
@@ -703,14 +1473,23 @@ fn build_tool_crib(
                     | "cycle_tap"
                     | "thread_pass"
                     | "groove"
-            );
+            ) || (!is_mill3 && mv.kind == "part_transfer");
             if is_cut {
                 if let Some(f) = mv.feed {
                     if f > 0.0 {
-                        st.max_feed = Some(st.max_feed.map_or(f, |cur| cur.max(f)));
+                        if !is_mill3 && mv.feed_mode.as_deref() == Some("mm_rev") {
+                            st.max_feed_rev = Some(st.max_feed_rev.map_or(f, |cur| cur.max(f)));
+                        } else {
+                            st.max_feed = Some(st.max_feed.map_or(f, |cur| cur.max(f)));
+                        }
                     }
                 }
-                if let Some(z) = mv.z {
+                let cut_z = if !is_mill3 {
+                    mv.meta["local_z"].as_f64().or(mv.z)
+                } else {
+                    mv.z
+                };
+                if let Some(z) = cut_z {
                     st.deepest_z = Some(st.deepest_z.map_or(z, |cur| cur.min(z)));
                     st.highest_cut_z = Some(st.highest_cut_z.map_or(z, |cur| cur.max(z)));
                 }
@@ -760,7 +1539,8 @@ fn build_tool_crib(
                     m.get("reach")
                         .or_else(|| m.get("stylus_len"))
                         .or_else(|| m.get("length"))
-                        .or_else(|| m.get("stickout")),
+                        .or_else(|| m.get("stickout"))
+                        .or_else(|| m.get("max_reach")),
                 )
             })
             .map(r2);
@@ -786,6 +1566,93 @@ fn build_tool_crib(
             None => flute_length_mm.map(|fl| r1(fl + 2.0)),
         };
 
+        let (
+            insert,
+            hand,
+            nose_radius_mm,
+            width_mm,
+            min_bore_mm,
+            gauge_len_mm,
+            holder_len_mm,
+            max_css_m_min,
+            max_feed_mm_rev,
+            tool_mode,
+            spindle_side,
+            sub_spindle_offset,
+        ) = if is_mill3 {
+            (None, None, None, None, None, None, None, None, None, None, None, None)
+        } else {
+            let insert = tf
+                .and_then(|m| m.get("insert"))
+                .and_then(EvalVal::as_str)
+                .map(str::to_string);
+            let hand = tf
+                .and_then(|m| m.get("hand"))
+                .and_then(EvalVal::as_str)
+                .map(str::to_string);
+            let nose_radius_mm = tf.and_then(|m| eval_mm(m.get("nose_rad"))).map(r2);
+            let width_mm = tf.and_then(|m| eval_mm(m.get("width"))).map(r2);
+            let min_bore_mm = tf.and_then(|m| eval_mm(m.get("min_bore"))).map(r2);
+            let gauge_len_mm = tf.and_then(|m| eval_mm(m.get("gauge_len"))).map(r2);
+            let holder_len_mm = tf.and_then(|m| eval_mm(m.get("holder_len"))).map(r2);
+            let max_css_m_min = rt.and_then(|s| s.max_css).map(r1);
+            let max_feed_mm_rev = rt.and_then(|s| s.max_feed_rev).map(r3);
+            let tool_mode = if prog.flavor == "mill_turn" {
+                let modes = rt.map(|s| &s.modes);
+                match modes {
+                    Some(m) if m.len() > 1 => Some("turning+live".to_string()),
+                    Some(m) if !m.is_empty() => m.iter().next().cloned(),
+                    _ => {
+                        let is_turn = matches!(
+                            tool_type.as_str(),
+                            "od_turn"
+                                | "id_bore"
+                                | "od_groove"
+                                | "id_groove"
+                                | "od_thread"
+                                | "id_thread"
+                                | "part_off"
+                        );
+                        Some(if is_turn { "turning" } else { "live_milling" }.to_string())
+                    }
+                }
+            } else if prog.flavor == "lathe" {
+                Some("turning".to_string())
+            } else {
+                None
+            };
+            let spindle_side = if prog.flavor == "mill_turn" {
+                rt.and_then(|s| {
+                    if s.spindles.is_empty() {
+                        None
+                    } else {
+                        Some(s.spindles.iter().cloned().collect::<Vec<_>>().join("+"))
+                    }
+                })
+            } else {
+                None
+            };
+            let sub_spindle_offset = rt.and_then(|s| s.sub_offset).or_else(|| {
+                tf.and_then(|m| m.get("sub_spindle_offset"))
+                    .and_then(EvalVal::as_qty)
+                    .map(|q| q.value.round() as usize)
+            });
+            (
+                insert,
+                hand,
+                nose_radius_mm,
+                width_mm,
+                min_bore_mm,
+                gauge_len_mm,
+                holder_len_mm,
+                max_css_m_min,
+                max_feed_mm_rev,
+                tool_mode,
+                spindle_side,
+                sub_spindle_offset,
+            )
+        };
+
         entries.push(ToolCribEntry {
             tool_number: slot.tool_number,
             h_offset: slot.h_offset(),
@@ -804,6 +1671,18 @@ fn build_tool_crib(
             setups_used: rt
                 .map(|s| s.setups.iter().copied().collect())
                 .unwrap_or_default(),
+            insert,
+            hand,
+            nose_radius_mm,
+            width_mm,
+            min_bore_mm,
+            gauge_len_mm,
+            holder_len_mm,
+            max_css_m_min,
+            max_feed_mm_rev,
+            tool_mode,
+            spindle_side,
+            sub_spindle_offset,
         });
     }
 
@@ -854,6 +1733,99 @@ fn build_inspection_checkpoints(prog: &ExpandedProgram) -> Vec<InspectionCheckpo
                             face_max_from_z = Some(face_max_from_z.map_or(fz, |c| c.max(fz)));
                         }
                     }
+                    "turn_finish" | "bore_finish" if prog.flavor != "mill_3axis" => {
+                        if let Some(pname) = op.fields.get("profile").and_then(EvalVal::as_str) {
+                            let key = format!("S{}:prof:{pname}:{}", setup.index, op.kind);
+                            if seen_keys.insert(key) {
+                                if let Some(prof) = prog.profiles.get(pname) {
+                                    let (mut min_d, mut max_d) = (f64::INFINITY, f64::NEG_INFINITY);
+                                    let (mut min_z, mut max_z) = (f64::INFINITY, f64::NEG_INFINITY);
+                                    for seg in &prof.segments {
+                                        min_d = min_d.min(seg.dia_mm);
+                                        max_d = max_d.max(seg.dia_mm);
+                                        min_z = min_z.min(seg.z_mm);
+                                        max_z = max_z.max(seg.z_mm);
+                                    }
+                                    if min_d.is_finite() && max_d.is_finite() {
+                                        let is_id = op.kind == "bore_finish" || prof.side == "id";
+                                        let cat = if is_id { "turned_id" } else { "turned_od" };
+                                        let lbl = if is_id { "ID" } else { "OD" };
+                                        let nom = if (max_d - min_d).abs() < 0.01 {
+                                            format!("{lbl} {max_d:.2} mm, Z {max_z:.2}..{min_z:.2} mm")
+                                        } else {
+                                            format!("{lbl} {min_d:.2}..{max_d:.2} mm, Z {max_z:.2}..{min_z:.2} mm")
+                                        };
+                                        out.push(InspectionCheckpoint {
+                                            setup_index: setup.index,
+                                            stage: Some(format!("Setup {}", setup.index)),
+                                            category: cat.into(),
+                                            feature: pname.to_string(),
+                                            nominal_mm: nom,
+                                            note: "Measure finished diameter with micrometer/bore gauge and verify wear offset".into(),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    "groove" if prog.flavor != "mill_3axis" => {
+                        let root_d = eval_mm(op.fields.get("to_dia"));
+                        let w = eval_mm(op.fields.get("width"));
+                        let zs = eval_mm(op.fields.get("z_start"));
+                        if let Some(rd) = root_d {
+                            let side = op.fields.get("side").and_then(EvalVal::as_str).unwrap_or("od");
+                            let z_str = zs.map(|z| format!("@ Z{z:.2}")).unwrap_or_default();
+                            let w_str = w.map(|wv| format!(" x W {wv:.2} mm")).unwrap_or_default();
+                            let key = format!("S{}:groove:{side}:{rd:.2}:{z_str}", setup.index);
+                            if seen_keys.insert(key) {
+                                out.push(InspectionCheckpoint {
+                                    setup_index: setup.index,
+                                    stage: Some(format!("Setup {}", setup.index)),
+                                    category: "groove".into(),
+                                    feature: format!("{} groove {}", side.to_ascii_uppercase(), z_str),
+                                    nominal_mm: format!("DIA {rd:.2} mm{w_str}"),
+                                    note: "Verify groove root diameter and width with blade mic / gauge".into(),
+                                });
+                            }
+                        }
+                    }
+                    "thread" if prog.flavor != "mill_3axis" => {
+                        let spec = op.fields.get("spec").and_then(EvalVal::as_str).unwrap_or("thread");
+                        let cls = op.fields.get("class").and_then(EvalVal::as_str).unwrap_or("");
+                        let side = op.fields.get("side").and_then(EvalVal::as_str).unwrap_or("od");
+                        let z_end = eval_mm(op.fields.get("z_end"));
+                        let key = format!("S{}:thread:{side}:{spec}:{cls}", setup.index);
+                        if seen_keys.insert(key) {
+                            let nom = if let Some(ze) = z_end {
+                                format!("{spec} {cls} (to Z{ze:.2} mm)").trim().to_string()
+                            } else {
+                                format!("{spec} {cls}").trim().to_string()
+                            };
+                            out.push(InspectionCheckpoint {
+                                setup_index: setup.index,
+                                stage: Some(format!("Setup {}", setup.index)),
+                                category: "thread".into(),
+                                feature: format!("{} {spec}", side.to_ascii_uppercase()),
+                                nominal_mm: nom,
+                                note: "Check thread pitch diameter with GO / NO-GO ring or plug gauge".into(),
+                            });
+                        }
+                    }
+                    "part_off" | "part_transfer" if prog.flavor != "mill_3axis" => {
+                        if let Some(az) = eval_mm(op.fields.get("at_z")) {
+                            let key = format!("S{}:part_len:{az:.2}", setup.index);
+                            if seen_keys.insert(key) {
+                                out.push(InspectionCheckpoint {
+                                    setup_index: setup.index,
+                                    stage: Some(format!("Setup {}", setup.index)),
+                                    category: "part_length".into(),
+                                    feature: "Parted overall length".into(),
+                                    nominal_mm: format!("{:.2} mm (part-off Z{az:.2} mm)", az.abs()),
+                                    note: "Verify overall part length with caliper/micrometer on first piece".into(),
+                                });
+                            }
+                        }
+                    }
                     "profile_outside" => {
                         let leave = eval_mm(op.fields.get("leave_wall")).unwrap_or(0.0);
                         if leave > 1e-4 {
@@ -873,9 +1845,16 @@ fn build_inspection_checkpoints(prog: &ExpandedProgram) -> Vec<InspectionCheckpo
                                         let depth_note = z_bot
                                             .map(|zb| format!("to Z={zb:.2} mm; verify wear offset D before full batch"))
                                             .unwrap_or_else(|| "verify wear offset D before full batch".into());
+                                        let wp_stage = if prog.flavor != "mill_3axis" {
+                                            op.work_plane.as_ref().map(|w| w.name.clone())
+                                        } else {
+                                            None
+                                        };
                                         out.push(InspectionCheckpoint {
                                             setup_index: setup.index,
-                                            stage: final_stage_name.clone().or_else(|| Some(format!("Setup {}", setup.index))),
+                                            stage: wp_stage
+                                                .or_else(|| final_stage_name.clone())
+                                                .or_else(|| Some(format!("Setup {}", setup.index))),
                                             category: "outer_profile".into(),
                                             feature: cname.to_string(),
                                             nominal_mm: nom,
@@ -897,7 +1876,16 @@ fn build_inspection_checkpoints(prog: &ExpandedProgram) -> Vec<InspectionCheckpo
                             .or_else(|| op.fields.get("boundary"))
                             .and_then(EvalVal::as_str);
                         if let Some(cname) = cname_opt {
-                            let key = format!("S{}:inner:{cname}", setup.index);
+                            let wp_tag = if prog.flavor != "mill_3axis" {
+                                op.work_plane.as_ref().map(|w| w.name.as_str()).unwrap_or("")
+                            } else {
+                                ""
+                            };
+                            let key = if wp_tag.is_empty() {
+                                format!("S{}:inner:{cname}", setup.index)
+                            } else {
+                                format!("S{}:inner:{wp_tag}:{cname}", setup.index)
+                            };
                             if seen_keys.insert(key) {
                                 if let Some(cont) = prog.contours.get(cname) {
                                     if let Some((dx, dy, is_circ)) = contour_bbox_dims(cont) {
@@ -917,9 +1905,16 @@ fn build_inspection_checkpoints(prog: &ExpandedProgram) -> Vec<InspectionCheckpo
                                                 .unwrap_or_else(|| format!("W {:.2} x L {:.2} mm", w, l));
                                             ("slot_or_pocket", d_str)
                                         };
+                                        let wp_stage = if prog.flavor != "mill_3axis" {
+                                            op.work_plane.as_ref().map(|w| w.name.clone())
+                                        } else {
+                                            None
+                                        };
                                         out.push(InspectionCheckpoint {
                                             setup_index: setup.index,
-                                            stage: final_stage_name.clone().or_else(|| Some(format!("Setup {}", setup.index))),
+                                            stage: wp_stage
+                                                .or_else(|| final_stage_name.clone())
+                                                .or_else(|| Some(format!("Setup {}", setup.index))),
                                             category: cat.into(),
                                             feature: cname.to_string(),
                                             nominal_mm: nom,
@@ -1021,6 +2016,314 @@ fn build_inspection_checkpoints(prog: &ExpandedProgram) -> Vec<InspectionCheckpo
     out
 }
 
+fn build_lathe_machine_card(
+    prog: &ExpandedProgram,
+    plan: &MotionPlan,
+    machine: Option<&MachineProfile>,
+    stock: &StockSetupSummary,
+) -> LatheMachineCard {
+    let turret_position = prog
+        .machine
+        .get("turret")
+        .and_then(EvalVal::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            machine
+                .map(|m| m.options.turret_position.as_str().to_string())
+                .unwrap_or_else(|| "rear_slant".into())
+        });
+    let headstock_side = prog
+        .machine
+        .get("headstock")
+        .and_then(EvalVal::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            machine
+                .map(|m| m.options.headstock_side.as_str().to_string())
+                .unwrap_or_else(|| "left".into())
+        });
+    let default_tool_mounting = prog
+        .machine
+        .get("tool_mounting")
+        .and_then(EvalVal::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            machine
+                .map(|m| m.options.default_tool_mounting.as_str().to_string())
+                .unwrap_or_else(|| "inverted".into())
+        });
+    let ts_mode = resolve_tailstock_mode(prog, machine);
+    let mut actions = Vec::new();
+    let mut center_z = None;
+    for s in &prog.setups {
+        let sm = plan.setups.iter().find(|m| m.index == s.index);
+        let (sa, cz) = collect_setup_tailstock_actions(s, sm);
+        for a in sa {
+            if !actions.contains(&a) {
+                actions.push(a);
+            }
+        }
+        if center_z.is_none() {
+            center_z = cz;
+        }
+    }
+    let used_in_program = !actions.is_empty();
+    let (engage_code, retract_code, dwell_sec) = match ts_mode {
+        TailstockMode::None => (None, None, None),
+        TailstockMode::ManualOperator => (
+            Some("M00 (manual operator engage)".into()),
+            Some("M00 (manual operator retract)".into()),
+            None,
+        ),
+        TailstockMode::ProgrammableHydraulic | TailstockMode::ProgrammableServo => (
+            machine
+                .and_then(|m| m.options.tailstock_engage_mcode.clone())
+                .or_else(|| Some("M21".into())),
+            machine
+                .and_then(|m| m.options.tailstock_retract_mcode.clone())
+                .or_else(|| Some("M22".into())),
+            machine.and_then(|m| m.options.tailstock_dwell_sec),
+        ),
+    };
+    LatheMachineCard {
+        turret_position,
+        headstock_side,
+        default_tool_mounting,
+        turret_taper: machine
+            .map(|m| m.kinematics.taper.clone())
+            .unwrap_or_else(|| "VDI40".into()),
+        x_travel_mm: machine.map(|m| m.kinematics.x_travel_mm).unwrap_or(210.0),
+        z_travel_mm: machine.map(|m| m.kinematics.z_travel_mm).unwrap_or(520.0),
+        machine_max_spindle_rpm: machine.map(|m| m.kinematics.max_spindle_rpm).unwrap_or(4000),
+        chuck_size_mm: prog
+            .setups
+            .iter()
+            .find_map(|s| eval_mm(s.workholding.get("chuck_size")))
+            .or_else(|| machine.and_then(|m| m.kinematics.chuck_size_mm))
+            .map(r2),
+        bar_stickout_mm: stock.stickout_mm.or(stock.length_mm).map(r2),
+        tailstock: LatheTailstockCard {
+            mode: ts_mode.as_str().to_string(),
+            used_in_program,
+            engage_code,
+            retract_code,
+            dwell_sec,
+            center_z_mm: center_z,
+            actions,
+        },
+    }
+}
+
+fn build_mill5_card(
+    prog: &ExpandedProgram,
+    machine: Option<&MachineProfile>,
+    setups: &[SetupCard],
+    tools: &[ToolCribEntry],
+) -> Mill5AxisCard {
+    let kinematics_archetype = prog
+        .machine
+        .get("kinematics")
+        .and_then(EvalVal::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            machine
+                .map(|m| m.kinematics.archetype.clone())
+                .unwrap_or_else(|| "trunnion_ac".into())
+        });
+    let a_limits_deg = eval_deg_range(prog.machine.get("a_limits"))
+        .or_else(|| limit_from_arr(machine.and_then(|m| m.kinematics.a_limits_deg)));
+    let b_limits_deg = eval_deg_range(prog.machine.get("b_limits"))
+        .or_else(|| limit_from_arr(machine.and_then(|m| m.kinematics.b_limits_deg)));
+    let c_limits_deg = eval_deg_range(prog.machine.get("c_limits"))
+        .or_else(|| limit_from_arr(machine.and_then(|m| m.kinematics.c_limits_deg)));
+    let clearance_sphere_rad_mm = eval_mm(prog.machine.get("clearance_sphere_rad"))
+        .or_else(|| machine.and_then(|m| m.kinematics.clearance_sphere_rad_mm))
+        .map(r2);
+    let rtcp_code = machine.and_then(|m| m.options.rtcp_code.clone());
+    let work_plane_code = machine.and_then(|m| m.options.work_plane_code.clone());
+    let rotary_clamp_mcode = machine.and_then(|m| m.options.rotary_clamp_mcode.clone());
+    let rotary_unclamp_mcode = machine.and_then(|m| m.options.rotary_unclamp_mcode.clone());
+    let c_axis_clamp_mcode = machine.and_then(|m| m.options.c_axis_clamp_mcode.clone());
+    let c_axis_unclamp_mcode = machine.and_then(|m| m.options.c_axis_unclamp_mcode.clone());
+
+    let uses_indexed_planes = setups
+        .iter()
+        .any(|s| s.mill_5axis.as_ref().is_some_and(|m| !m.work_planes.is_empty()));
+    let uses_simultaneous_rtcp = setups
+        .iter()
+        .any(|s| s.mill_5axis.as_ref().is_some_and(|m| m.uses_simultaneous_rtcp));
+
+    let max_tool_stickout_mm = tools
+        .iter()
+        .filter_map(|t| t.min_required_stickout_mm.or(t.declared_reach_mm))
+        .reduce(f64::max)
+        .map(r1);
+    let max_tool_gauge_len_mm = tools
+        .iter()
+        .filter_map(|t| t.gauge_len_mm)
+        .reduce(f64::max)
+        .map(r1);
+
+    let mut rtcp_checklist = Vec::new();
+    if let Some(ref wp) = work_plane_code {
+        if uses_indexed_planes {
+            rtcp_checklist.push(format!(
+                "Verify {wp} tilted work-plane option enabled and G54/datum anchored to trunnion/table center."
+            ));
+        }
+    }
+    if let Some(ref rtcp) = rtcp_code {
+        let mode_note = if uses_simultaneous_rtcp {
+            "active for simultaneous 5-axis toolpaths (verify G93 inverse-time feed & pivot length)"
+        } else {
+            "enabled and tool gauge/pivot lengths measured accurately"
+        };
+        rtcp_checklist.push(format!("Confirm {rtcp} RTCP/TCPM {mode_note}."));
+    }
+    match (rotary_unclamp_mcode.as_deref(), rotary_clamp_mcode.as_deref()) {
+        (Some(u), Some(c)) => {
+            let c_extra = match (c_axis_unclamp_mcode.as_deref(), c_axis_clamp_mcode.as_deref()) {
+                (Some(cu), Some(cc)) => format!("; C-axis {cu}/{cc}"),
+                _ => String::new(),
+            };
+            rtcp_checklist.push(format!(
+                "Check rotary brake interlocks: unclamp {u} / clamp {c}{c_extra} before indexing."
+            ));
+        }
+        _ => {
+            rtcp_checklist.push("Verify rotary axis brake/clamp state transitions before tilted cuts.".into());
+        }
+    }
+    if let Some(cs) = clearance_sphere_rad_mm {
+        let tool_note = max_tool_gauge_len_mm
+            .or(max_tool_stickout_mm)
+            .map(|tl| format!(" (max tool len/stickout {tl:.1} mm)"))
+            .unwrap_or_default();
+        rtcp_checklist.push(format!(
+            "Verify tool assembly + holder clears {cs:.1} mm clearance sphere{tool_note} on all rotary re-indexes."
+        ));
+    }
+
+    Mill5AxisCard {
+        kinematics_archetype,
+        x_travel_mm: machine.map(|m| m.kinematics.x_travel_mm).unwrap_or(750.0),
+        y_travel_mm: machine.map(|m| m.kinematics.y_travel_mm).unwrap_or(650.0),
+        z_travel_mm: machine.map(|m| m.kinematics.z_travel_mm).unwrap_or(560.0),
+        a_limits_deg,
+        b_limits_deg,
+        c_limits_deg,
+        clearance_sphere_rad_mm,
+        rtcp_code,
+        work_plane_code,
+        rotary_clamp_mcode,
+        rotary_unclamp_mcode,
+        c_axis_clamp_mcode,
+        c_axis_unclamp_mcode,
+        uses_indexed_planes,
+        uses_simultaneous_rtcp,
+        rtcp_checklist,
+        max_tool_stickout_mm,
+        max_tool_gauge_len_mm,
+    }
+}
+
+fn build_millturn_card(
+    prog: &ExpandedProgram,
+    machine: Option<&MachineProfile>,
+    setups: &[SetupCard],
+) -> MillTurnCard {
+    let kinematics_archetype = prog
+        .machine
+        .get("kinematics")
+        .and_then(EvalVal::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            machine
+                .map(|m| m.kinematics.archetype.clone())
+                .unwrap_or_else(|| "integrex_mill_turn_bc".into())
+        });
+    let b_limits_deg = eval_deg_range(prog.machine.get("b_limits"))
+        .or_else(|| limit_from_arr(machine.and_then(|m| m.kinematics.b_limits_deg)));
+    let c_limits_deg = eval_deg_range(prog.machine.get("c_limits"))
+        .or_else(|| limit_from_arr(machine.and_then(|m| m.kinematics.c_limits_deg)));
+    let clearance_sphere_rad_mm = eval_mm(prog.machine.get("clearance_sphere_rad"))
+        .or_else(|| machine.and_then(|m| m.kinematics.clearance_sphere_rad_mm))
+        .map(r2);
+    let c_axis_clamp_mcode = machine.and_then(|m| {
+        m.options
+            .c_axis_clamp_mcode
+            .clone()
+            .or_else(|| m.options.rotary_clamp_mcode.clone())
+    });
+    let c_axis_unclamp_mcode = machine.and_then(|m| {
+        m.options
+            .c_axis_unclamp_mcode
+            .clone()
+            .or_else(|| m.options.rotary_unclamp_mcode.clone())
+    });
+
+    let mut b_axis_angles_deg: Vec<f64> = Vec::new();
+    let mut handoffs: Vec<SpindleHandoffCard> = Vec::new();
+    for s in setups {
+        if let Some(ref mt) = s.mill_turn {
+            for &ang in &mt.b_axis_angles_deg {
+                if !b_axis_angles_deg.iter().any(|x| (*x - ang).abs() < 1e-3) {
+                    b_axis_angles_deg.push(ang);
+                }
+            }
+            handoffs.extend(mt.handoffs.clone());
+        }
+    }
+    b_axis_angles_deg.sort_by(|a, b| a.total_cmp(b));
+
+    let mut b_axis_clearance_notes = Vec::new();
+    if let Some(ref bl) = b_limits_deg {
+        b_axis_clearance_notes.push(format!(
+            "B-axis travel envelope [{:.1} deg .. {:.1} deg]; retract to safe index before B indexing.",
+            bl.min_deg, bl.max_deg
+        ));
+    }
+    if let Some(cs) = clearance_sphere_rad_mm {
+        b_axis_clearance_notes.push(format!(
+            "Clearance sphere radius {cs:.1} mm around B-head pivot; verify jaw face & sub-spindle standoff clear head swing."
+        ));
+    }
+    if !b_axis_angles_deg.is_empty() {
+        let ang_list: Vec<String> = b_axis_angles_deg.iter().map(|a| format!("B{a:.1}")).collect();
+        b_axis_clearance_notes.push(format!("Programmed B-head angles: {}.", ang_list.join(", ")));
+    }
+
+    MillTurnCard {
+        kinematics_archetype,
+        taper: machine
+            .map(|m| m.kinematics.taper.clone())
+            .unwrap_or_else(|| "CAPTO C6".into()),
+        has_sub_spindle: prog
+            .machine
+            .get("has_sub_spindle")
+            .and_then(EvalVal::as_bool)
+            .unwrap_or_else(|| machine.is_some_and(|m| m.kinematics.has_sub_spindle)),
+        chuck_size_mm: setups
+            .iter()
+            .find_map(|s| s.mill_turn.as_ref().and_then(|m| m.chuck_size_mm))
+            .or_else(|| machine.and_then(|m| m.kinematics.chuck_size_mm))
+            .map(r2),
+        main_chuck_type: setups
+            .first()
+            .and_then(|s| s.mill_turn.as_ref().map(|m| m.main_chuck_type.clone())),
+        b_limits_deg,
+        c_limits_deg,
+        clearance_sphere_rad_mm,
+        c_axis_clamp_mcode,
+        c_axis_unclamp_mcode,
+        work_plane_code: machine.and_then(|m| m.options.work_plane_code.clone()),
+        rtcp_code: machine.and_then(|m| m.options.rtcp_code.clone()),
+        b_axis_angles_deg,
+        b_axis_clearance_notes,
+        handoffs,
+    }
+}
+
 /// Generate a complete [`PreFlightSetupCard`] for any compiled ClearNC program.
 pub fn generate_setup_card(
     prog: &ExpandedProgram,
@@ -1031,9 +2334,10 @@ pub fn generate_setup_card(
     mill3_post: &Mill3PostOptions,
 ) -> PreFlightSetupCard {
     let slot_map = plan.resolve_tool_slot_map(tooling_map);
-    let machine_label = resolve_machine(controller)
+    let machine_label = resolve_machine_with_custom(controller)
         .map(|m| m.header_label())
         .unwrap_or_else(|| controller.to_ascii_uppercase());
+    let machine = resolve_machine_profile(controller, &prog.flavor);
 
     let total_tool_changes: usize = plan
         .setups
@@ -1045,10 +2349,26 @@ pub fn generate_setup_card(
     let setups: Vec<SetupCard> = prog
         .setups
         .iter()
-        .map(|s| build_setup_card(prog, s, plan, mill3_post))
+        .map(|s| build_setup_card(prog, s, plan, mill3_post, machine.as_ref(), &stock))
         .collect();
     let tools = build_tool_crib(prog, plan, &slot_map);
     let inspection_checkpoints = build_inspection_checkpoints(prog);
+
+    let lathe = if prog.flavor == "lathe" {
+        Some(build_lathe_machine_card(prog, plan, machine.as_ref(), &stock))
+    } else {
+        None
+    };
+    let mill_5axis = if prog.flavor == "mill_5axis" {
+        Some(build_mill5_card(prog, machine.as_ref(), &setups, &tools))
+    } else {
+        None
+    };
+    let mill_turn = if prog.flavor == "mill_turn" {
+        Some(build_millturn_card(prog, machine.as_ref(), &setups))
+    } else {
+        None
+    };
 
     PreFlightSetupCard {
         program_name: prog.name.clone(),
@@ -1067,6 +2387,9 @@ pub fn generate_setup_card(
         setups,
         tools,
         inspection_checkpoints,
+        lathe,
+        mill_5axis,
+        mill_turn,
     }
 }
 
@@ -1106,38 +2429,280 @@ impl PreFlightSetupCard {
         }
         let _ = writeln!(out);
 
-        // Tool Crib & Minimum Stickout Table
-        let _ = writeln!(out, "## Tool Crib & Minimum Stickout");
-        if self.tools.is_empty() {
-            let _ = writeln!(out, "_No tools declared._");
-        } else {
+        // Flavor-specific Pre-Flight Machine & Kinematics Overview
+        if let Some(ref lc) = self.lathe {
+            let _ = writeln!(out, "## Lathe Pre-Flight Checklist & Machine Setup");
+            let _ = writeln!(out, "| Parameter | Value |");
+            let _ = writeln!(out, "|---|---|");
+            let _ = writeln!(out, "| Turret Position / Taper | `{}` (`{}`) |", lc.turret_position, lc.turret_taper);
+            let _ = writeln!(out, "| Headstock / Tool Mounting | `{}` / `{}` |", lc.headstock_side, lc.default_tool_mounting);
+            let _ = writeln!(out, "| Axis Travel (X / Z) | {:.1} mm / {:.1} mm |", lc.x_travel_mm, lc.z_travel_mm);
+            let _ = writeln!(out, "| Machine Max Spindle | {} RPM |", lc.machine_max_spindle_rpm);
+            if let Some(cs) = lc.chuck_size_mm {
+                let _ = writeln!(out, "| Chuck Size | {:.1} mm |", cs);
+            }
+            if let Some(so) = lc.bar_stickout_mm {
+                let _ = writeln!(out, "| Bar Stickout | {:.1} mm |", so);
+            }
+            let ts_used = if lc.tailstock.used_in_program { "Active in program" } else { "Not used in program" };
+            let _ = writeln!(out, "| Tailstock Mode | `{}` ({}) |", lc.tailstock.mode, ts_used);
+            if let (Some(ref eng), Some(ref ret)) = (lc.tailstock.engage_code.as_ref(), lc.tailstock.retract_code.as_ref()) {
+                let dwell = lc.tailstock.dwell_sec.map(|d| format!(" (dwell {d:.1}s)")).unwrap_or_default();
+                let _ = writeln!(out, "| Tailstock Engage / Retract | `{eng}` / `{ret}`{dwell} |");
+            }
+            if let Some(cz) = lc.tailstock.center_z_mm {
+                let _ = writeln!(out, "| Tailstock Live-Center Z | `{cz:.2} mm` |");
+            }
+            let _ = writeln!(out);
+        }
+
+        if let Some(ref m5) = self.mill_5axis {
+            let _ = writeln!(out, "## 5-Axis Kinematics, Limits & RTCP Pre-Flight Checklist");
+            let _ = writeln!(out, "| Parameter | Value |");
+            let _ = writeln!(out, "|---|---|");
+            let _ = writeln!(out, "| Kinematics Archetype | `{}` |", m5.kinematics_archetype);
+            let _ = writeln!(out, "| Linear Travel (X / Y / Z) | {:.1} / {:.1} / {:.1} mm |", m5.x_travel_mm, m5.y_travel_mm, m5.z_travel_mm);
+            if let Some(ref al) = m5.a_limits_deg {
+                let _ = writeln!(out, "| Trunnion / Head A Limits | `{:.1}° .. {:.1}°` |", al.min_deg, al.max_deg);
+            }
+            if let Some(ref bl) = m5.b_limits_deg {
+                let _ = writeln!(out, "| Trunnion / Head B Limits | `{:.1}° .. {:.1}°` |", bl.min_deg, bl.max_deg);
+            }
+            if let Some(ref cl) = m5.c_limits_deg {
+                let _ = writeln!(out, "| Rotary Table C Limits | `{:.1}° .. {:.1}°` |", cl.min_deg, cl.max_deg);
+            }
+            if let Some(cs) = m5.clearance_sphere_rad_mm {
+                let _ = writeln!(out, "| Clearance Sphere Radius | `{cs:.1} mm` |");
+            }
+            if let Some(ms) = m5.max_tool_stickout_mm {
+                let _ = writeln!(out, "| Max Required Tool Stickout | `{ms:.1} mm` |");
+            }
+            if let Some(mg) = m5.max_tool_gauge_len_mm {
+                let _ = writeln!(out, "| Max Declared Gauge Length | `{mg:.1} mm` |");
+            }
+            let rtcp_str = m5.rtcp_code.as_deref().unwrap_or("-");
+            let wp_str = m5.work_plane_code.as_deref().unwrap_or("-");
+            let _ = writeln!(out, "| RTCP / Work Plane Codes | `{rtcp_str}` / `{wp_str}` |");
+            let clamp_str = match (m5.rotary_unclamp_mcode.as_deref(), m5.rotary_clamp_mcode.as_deref()) {
+                (Some(u), Some(c)) => format!("Unclamp `{u}` / Clamp `{c}`"),
+                _ => "-".into(),
+            };
+            let c_clamp_str = match (m5.c_axis_unclamp_mcode.as_deref(), m5.c_axis_clamp_mcode.as_deref()) {
+                (Some(u), Some(c)) => format!(" (C-Axis: `{u}` / `{c}`)"),
+                _ => String::new(),
+            };
+            let _ = writeln!(out, "| Rotary Clamp Codes | {clamp_str}{c_clamp_str} |");
             let _ = writeln!(
                 out,
-                "| T# | H/D | Tool Name | Type | Dia (mm) | Flute Len (mm) | Min Stickout (mm) | Deepest Z (mm) | Max RPM | Max Feed (mm/min) |"
+                "| 5-Axis Modes Active | Indexed 3+2: `{}` \\| Simultaneous RTCP: `{}` |",
+                if m5.uses_indexed_planes { "yes" } else { "no" },
+                if m5.uses_simultaneous_rtcp { "yes" } else { "no" }
             );
-            let _ = writeln!(out, "|---|---|---|---|---:|---:|---:|---:|---:|---:|");
-            for t in &self.tools {
-                let dia = t.diameter_mm.map(|v| format!("{v:.2}")).unwrap_or_else(|| "-".into());
-                let fl = t.flute_length_mm.map(|v| format!("{v:.1}")).unwrap_or_else(|| "-".into());
-                let st = t.min_required_stickout_mm.map(|v| format!("{v:.1}")).unwrap_or_else(|| "-".into());
-                let dz = t.deepest_z_min_mm.map(|v| format!("{v:.3}")).unwrap_or_else(|| "-".into());
-                let rpm = t.max_rpm.map(|v| format!("{v:.0}")).unwrap_or_else(|| "-".into());
-                let feed = t.max_feed_mm_min.map(|v| format!("{v:.1}")).unwrap_or_else(|| "-".into());
+            if !m5.rtcp_checklist.is_empty() {
+                let _ = writeln!(out);
+                let _ = writeln!(out, "**RTCP / TCPM Operator Checklist:**");
+                for item in &m5.rtcp_checklist {
+                    let _ = writeln!(out, "- [ ] {item}");
+                }
+            }
+            let _ = writeln!(out);
+        }
+
+        if let Some(ref mt) = self.mill_turn {
+            let _ = writeln!(out, "## Mill-Turn Kinematics, C-Axis, B-Axis & Sub-Spindle Setup");
+            let _ = writeln!(out, "| Parameter | Value |");
+            let _ = writeln!(out, "|---|---|");
+            let _ = writeln!(out, "| Kinematics / Spindle Taper | `{}` (`{}`) |", mt.kinematics_archetype, mt.taper);
+            let chuck_str = match (mt.main_chuck_type.as_deref(), mt.chuck_size_mm) {
+                (Some(ct), Some(sz)) => format!("`{ct}` ({sz:.1} mm)"),
+                (Some(ct), None) => format!("`{ct}` (verify jaw bore for stock)"),
+                (None, Some(sz)) => format!("{sz:.1} mm"),
+                (None, None) => "-".into(),
+            };
+            let _ = writeln!(out, "| Main Chuck / Size | {chuck_str} |");
+            let _ = writeln!(out, "| Sub-Spindle Available | `{}` |", if mt.has_sub_spindle { "yes" } else { "no" });
+            if let Some(ref bl) = mt.b_limits_deg {
+                let _ = writeln!(out, "| B-Axis Head Limits | `{:.1}° .. {:.1}°` |", bl.min_deg, bl.max_deg);
+            }
+            if let Some(ref cl) = mt.c_limits_deg {
+                let _ = writeln!(out, "| C-Axis Limits | `{:.1}° .. {:.1}°` |", cl.min_deg, cl.max_deg);
+            }
+            if let Some(cs) = mt.clearance_sphere_rad_mm {
+                let _ = writeln!(out, "| B-Axis Clearance Sphere | `{cs:.1} mm` |");
+            }
+            let c_brake = match (mt.c_axis_unclamp_mcode.as_deref(), mt.c_axis_clamp_mcode.as_deref()) {
+                (Some(u), Some(c)) => format!("Unclamp `{u}` / Clamp `{c}`"),
+                _ => "-".into(),
+            };
+            let _ = writeln!(out, "| C-Axis Brake / Clamp M-Codes | {c_brake} |");
+            let _ = writeln!(
+                out,
+                "| Tilted Work Plane / RTCP | `{}` / `{}` |",
+                mt.work_plane_code.as_deref().unwrap_or("-"),
+                mt.rtcp_code.as_deref().unwrap_or("-")
+            );
+            if !mt.b_axis_clearance_notes.is_empty() {
+                let _ = writeln!(out);
+                let _ = writeln!(out, "**B-Axis Head Clearances:**");
+                for note in &mt.b_axis_clearance_notes {
+                    let _ = writeln!(out, "- {note}");
+                }
+            }
+            if !mt.handoffs.is_empty() {
+                let _ = writeln!(out);
+                let _ = writeln!(out, "**Main / Sub-Spindle Handoff (`part_transfer`):**");
+                let _ = writeln!(out, "| Part-Off Tool | Part-Off Z (mm) | Sub Grip Len (mm) | Sync RPM | Sub Offset | C-Phase Sync | Seat Mode |");
+                let _ = writeln!(out, "|---|---:|---:|---:|---|---|---|");
+                for h in &mt.handoffs {
+                    let _ = writeln!(
+                        out,
+                        "| `{}` | {:.2} | {:.1} | {:.0} | `{}` | `{}` ({}) | `{}` |",
+                        h.part_off_tool,
+                        h.part_off_z_mm,
+                        h.sub_grip_len_mm,
+                        h.sync_rpm,
+                        h.sub_work_offset,
+                        if h.c_phase_sync { "ON" } else { "OFF" },
+                        h.c_phase_sync_policy,
+                        h.seat_mode
+                    );
+                }
+            }
+            let _ = writeln!(out);
+        }
+
+        // Tool Crib & Minimum Stickout Table
+        if self.flavor == "lathe" {
+            let _ = writeln!(out, "## Turret Tool Crib (Station List)");
+            if self.tools.is_empty() {
+                let _ = writeln!(out, "_No tools declared._");
+            } else {
                 let _ = writeln!(
                     out,
-                    "| `T{:02}` | `H{:02}/D{:02}` | `{}` | {} | {} | {} | **{}** | {} | {} | {} |",
-                    t.tool_number,
-                    t.h_offset,
-                    t.d_offset,
-                    t.name,
-                    t.tool_type,
-                    dia,
-                    fl,
-                    st,
-                    dz,
-                    rpm,
-                    feed
+                    "| T# / Offset | Tool Name | Type | Insert / Dia | Hand / Nose R | Reach / Min Bore | Max RPM / CSS | Max Feed | Deepest Z (mm) |"
                 );
+                let _ = writeln!(out, "|---|---|---|---|---|---|---|---:|---:|");
+                for t in &self.tools {
+                    let t_code = format!("T{:02}{:02}", t.tool_number, t.h_offset);
+                    let ins_dia = match (t.insert.as_deref(), t.diameter_mm) {
+                        (Some(ins), _) => format!("`{ins}`"),
+                        (None, Some(d)) => format!("Ø{d:.2} mm"),
+                        (None, None) => t.width_mm.map(|w| format!("W{w:.1} mm")).unwrap_or_else(|| "-".into()),
+                    };
+                    let hand_r = match (t.hand.as_deref(), t.nose_radius_mm) {
+                        (Some(h), Some(r)) => format!("{h} / R{r:.2}"),
+                        (Some(h), None) => h.to_string(),
+                        (None, Some(r)) => format!("R{r:.2}"),
+                        (None, None) => "-".into(),
+                    };
+                    let reach_bore = match (t.declared_reach_mm, t.min_bore_mm) {
+                        (Some(r), Some(b)) => format!("reach {r:.1} / min Ø{b:.1}"),
+                        (Some(r), None) => format!("reach {r:.1} mm"),
+                        (None, Some(b)) => format!("min Ø{b:.1} mm"),
+                        (None, None) => t
+                            .min_required_stickout_mm
+                            .map(|s| format!("min {s:.1} mm"))
+                            .unwrap_or_else(|| "-".into()),
+                    };
+                    let spd = match (t.max_rpm, t.max_css_m_min) {
+                        (Some(r), Some(c)) => format!("{r:.0} rpm / {c:.0} m/min"),
+                        (Some(r), None) => format!("{r:.0} rpm"),
+                        (None, Some(c)) => format!("{c:.0} m/min"),
+                        (None, None) => "-".into(),
+                    };
+                    let feed = match (t.max_feed_mm_rev, t.max_feed_mm_min) {
+                        (Some(fr), _) => format!("{fr:.3} mm/rev"),
+                        (None, Some(fm)) => format!("{fm:.1} mm/min"),
+                        (None, None) => "-".into(),
+                    };
+                    let dz = t.deepest_z_min_mm.map(|v| format!("{v:.3}")).unwrap_or_else(|| "-".into());
+                    let _ = writeln!(
+                        out,
+                        "| `T{:02}` (`{t_code}`) | `{}` | {} | {} | {} | {} | {} | {} | {} |",
+                        t.tool_number, t.name, t.tool_type, ins_dia, hand_r, reach_bore, spd, feed, dz
+                    );
+                }
+            }
+        } else if self.flavor == "mill_turn" {
+            let _ = writeln!(out, "## Turret & Live-Tool Crib");
+            if self.tools.is_empty() {
+                let _ = writeln!(out, "_No tools declared._");
+            } else {
+                let _ = writeln!(
+                    out,
+                    "| T# | Mode | Spindle | Tool Name | Type | Insert / Dia | Min Stickout / Reach | Max RPM / CSS | Max Feed |"
+                );
+                let _ = writeln!(out, "|---|---|---|---|---|---|---:|---|---|");
+                for t in &self.tools {
+                    let mode = t.tool_mode.as_deref().unwrap_or("-");
+                    let sp = match (t.spindle_side.as_deref(), t.sub_spindle_offset) {
+                        (Some(s), Some(so)) => format!("{s} (off {so:02})"),
+                        (Some(s), None) => s.to_string(),
+                        (None, Some(so)) => format!("main+sub (off {so:02})"),
+                        (None, None) => "-".into(),
+                    };
+                    let ins_dia = match (t.insert.as_deref(), t.diameter_mm) {
+                        (Some(ins), _) => format!("`{ins}`"),
+                        (None, Some(d)) => format!("Ø{d:.2} mm"),
+                        (None, None) => t.width_mm.map(|w| format!("W{w:.1} mm")).unwrap_or_else(|| "-".into()),
+                    };
+                    let stick = t
+                        .min_required_stickout_mm
+                        .or(t.declared_reach_mm)
+                        .map(|v| format!("{v:.1} mm"))
+                        .unwrap_or_else(|| "-".into());
+                    let spd = match (t.max_rpm, t.max_css_m_min) {
+                        (Some(r), Some(c)) => format!("{r:.0} rpm / {c:.0} m/min"),
+                        (Some(r), None) => format!("{r:.0} rpm"),
+                        (None, Some(c)) => format!("{c:.0} m/min"),
+                        (None, None) => "-".into(),
+                    };
+                    let feed = match (t.max_feed_mm_rev, t.max_feed_mm_min) {
+                        (Some(fr), Some(fm)) => format!("{fr:.3} mm/rev / {fm:.0} mm/min"),
+                        (Some(fr), None) => format!("{fr:.3} mm/rev"),
+                        (None, Some(fm)) => format!("{fm:.1} mm/min"),
+                        (None, None) => "-".into(),
+                    };
+                    let _ = writeln!(
+                        out,
+                        "| `T{:02}` | `{mode}` | {sp} | `{}` | {} | {} | **{}** | {} | {} |",
+                        t.tool_number, t.name, t.tool_type, ins_dia, stick, spd, feed
+                    );
+                }
+            }
+        } else {
+            let _ = writeln!(out, "## Tool Crib & Minimum Stickout");
+            if self.tools.is_empty() {
+                let _ = writeln!(out, "_No tools declared._");
+            } else {
+                let _ = writeln!(
+                    out,
+                    "| T# | H/D | Tool Name | Type | Dia (mm) | Flute Len (mm) | Min Stickout (mm) | Deepest Z (mm) | Max RPM | Max Feed (mm/min) |"
+                );
+                let _ = writeln!(out, "|---|---|---|---|---:|---:|---:|---:|---:|---:|");
+                for t in &self.tools {
+                    let dia = t.diameter_mm.map(|v| format!("{v:.2}")).unwrap_or_else(|| "-".into());
+                    let fl = t.flute_length_mm.map(|v| format!("{v:.1}")).unwrap_or_else(|| "-".into());
+                    let st = t.min_required_stickout_mm.map(|v| format!("{v:.1}")).unwrap_or_else(|| "-".into());
+                    let dz = t.deepest_z_min_mm.map(|v| format!("{v:.3}")).unwrap_or_else(|| "-".into());
+                    let rpm = t.max_rpm.map(|v| format!("{v:.0}")).unwrap_or_else(|| "-".into());
+                    let feed = t.max_feed_mm_min.map(|v| format!("{v:.1}")).unwrap_or_else(|| "-".into());
+                    let _ = writeln!(
+                        out,
+                        "| `T{:02}` | `H{:02}/D{:02}` | `{}` | {} | {} | {} | **{}** | {} | {} | {} |",
+                        t.tool_number,
+                        t.h_offset,
+                        t.d_offset,
+                        t.name,
+                        t.tool_type,
+                        dia,
+                        fl,
+                        st,
+                        dz,
+                        rpm,
+                        feed
+                    );
+                }
             }
         }
         let _ = writeln!(out);
@@ -1257,6 +2822,100 @@ impl PreFlightSetupCard {
                 }
             }
 
+            if let Some(ref ls) = su.lathe {
+                let mut lbits = vec![format!("Chuck: `{}`", ls.chuck_type)];
+                if let Some(gd) = ls.grip_depth_mm {
+                    lbits.push(format!("Jaw Grip Depth: `{gd:.1} mm`"));
+                }
+                if let Some(jfz) = ls.jaw_face_z_mm {
+                    lbits.push(format!("Jaw Face Z: `{jfz:.1} mm`"));
+                }
+                if let Some(jm) = ls.jaw_margin_mm {
+                    lbits.push(format!("Jaw Margin: `{jm:.1} mm`"));
+                }
+                if let Some(so) = ls.bar_stickout_mm {
+                    lbits.push(format!("Bar Stickout: `{so:.1} mm`"));
+                }
+                let _ = writeln!(out, "- **Lathe Workholding:** {}", lbits.join(" | "));
+                let _ = writeln!(
+                    out,
+                    "- **Safe Index / Spindle Clamp:** Safe Index `(X Ø{:.1} mm, Z {:.1} mm)` | Spindle Limit: `G50 S{:.0}` | Work Offset: `{}` (`Z0 = {}`)",
+                    ls.safe_index_dia_mm,
+                    ls.safe_index_z_mm,
+                    ls.g50_max_spindle_rpm,
+                    ls.work_offset,
+                    ls.z_zero_face
+                );
+                if let Some(gs) = ls.g52_z_shift_mm {
+                    let _ = writeln!(out, "- **Op 2 Work Shift:** `G52 Z{gs:.3}` mm");
+                }
+                if !ls.tailstock_actions.is_empty() {
+                    let cz = ls
+                        .tailstock_center_z_mm
+                        .map(|z| format!(" (center Z={z:.1} mm)"))
+                        .unwrap_or_default();
+                    let _ = writeln!(
+                        out,
+                        "- **Tailstock Sequence:** `{}`{cz}",
+                        ls.tailstock_actions.join(" -> ")
+                    );
+                }
+            }
+
+            if let Some(ref m5s) = su.mill_5axis {
+                let _ = writeln!(out, "- **Riser / Fixture vs Table Clearance:** {}", m5s.table_clearance_summary);
+                if let Some(cs) = m5s.clearance_sphere_rad_mm {
+                    let _ = writeln!(
+                        out,
+                        "- **5-Axis Envelope:** Clearance Sphere Radius `{cs:.1} mm` | Simultaneous RTCP: `{}`",
+                        if m5s.uses_simultaneous_rtcp { "yes" } else { "no" }
+                    );
+                }
+                if !m5s.work_planes.is_empty() {
+                    let _ = writeln!(out, "- **Indexed 3+2 Work Planes:**");
+                    let _ = writeln!(out, "  | Work Plane | Tilt A (deg) | Tilt B (deg) | Rotate C (deg) |");
+                    let _ = writeln!(out, "  |---|---:|---:|---:|");
+                    for wp in &m5s.work_planes {
+                        let _ = writeln!(
+                            out,
+                            "  | `{}` | {:.2} | {:.2} | {:.2} |",
+                            wp.name, wp.tilt_a_deg, wp.tilt_b_deg, wp.rotate_c_deg
+                        );
+                    }
+                }
+            }
+
+            if let Some(ref mts) = su.mill_turn {
+                let mut mbits = vec![format!("Main Chuck: `{}`", mts.main_chuck_type)];
+                if let Some(cs) = mts.chuck_size_mm {
+                    mbits.push(format!("Size: `{cs:.1} mm`"));
+                }
+                if let Some(gd) = mts.grip_depth_mm {
+                    mbits.push(format!("Grip Depth: `{gd:.1} mm`"));
+                }
+                if let Some(jfz) = mts.jaw_face_z_mm {
+                    mbits.push(format!("Main Jaw Face Z: `{jfz:.1} mm`"));
+                }
+                if let Some(so) = mts.bar_stickout_mm {
+                    mbits.push(format!("Bar Stickout: `{so:.1} mm`"));
+                }
+                let _ = writeln!(out, "- **Mill-Turn Workholding:** {}", mbits.join(" | "));
+                let sub_str = match (mts.sub_spindle_enabled, mts.sub_jaw_face_z_mm) {
+                    (true, Some(sj)) => format!("Enabled (`sub_jaw_face_z = {sj:.1} mm`)"),
+                    (true, None) => "Enabled".into(),
+                    (false, _) => "Disabled".into(),
+                };
+                let _ = writeln!(
+                    out,
+                    "- **Sub-Spindle / Safe Index / G50:** Sub-Spindle: {sub_str} | Safe Index `(X Ø{:.1} mm, Z {:.1} mm)` | Spindle Limit: `G50 S{:.0}`",
+                    mts.safe_index_dia_mm, mts.safe_index_z_mm, mts.g50_max_spindle_rpm
+                );
+                if !mts.b_axis_angles_deg.is_empty() {
+                    let b_list: Vec<String> = mts.b_axis_angles_deg.iter().map(|a| format!("B{a:.1}°")).collect();
+                    let _ = writeln!(out, "- **Programmed B-Axis Angles:** {}", b_list.join(", "));
+                }
+            }
+
             if !su.swap_checkpoints.is_empty() {
                 let _ = writeln!(out, "- **M00 Stage Swap / Reclamp Checkpoints:**");
                 for cp in &su.swap_checkpoints {
@@ -1316,24 +2975,184 @@ impl PreFlightSetupCard {
         );
         let _ = writeln!(out);
 
-        let _ = writeln!(out, "--- TOOL CRIB & MINIMUM STICKOUT ---");
-        for t in &self.tools {
-            let dia = t.diameter_mm.map(|v| format!("D{v:.2}")).unwrap_or_else(|| "-".into());
-            let st = t
-                .min_required_stickout_mm
-                .map(|v| format!("min_stickout={v:.1}mm"))
-                .unwrap_or_else(|| "min_stickout=-".into());
-            let dz = t
-                .deepest_z_min_mm
-                .map(|v| format!("Zmin={v:.3}mm"))
-                .unwrap_or_else(|| "Zmin=-".into());
-            let rpm = t.max_rpm.map(|v| format!("{v:.0}rpm")).unwrap_or_else(|| "-".into());
-            let feed = t.max_feed_mm_min.map(|v| format!("{v:.0}mm/min")).unwrap_or_else(|| "-".into());
+        if let Some(ref lc) = self.lathe {
+            let _ = writeln!(out, "--- LATHE PRE-FLIGHT CHECKLIST & MACHINE SETUP ---");
             let _ = writeln!(
                 out,
-                "  T{:02} (H{:02}/D{:02}) {:<12} {:<15} {:<8} {:<20} {:<14} {} {}",
-                t.tool_number, t.h_offset, t.d_offset, t.name, t.tool_type, dia, st, dz, rpm, feed
+                "  Turret     : {} ({}) | Headstock: {} | Mounting: {}",
+                lc.turret_position, lc.turret_taper, lc.headstock_side, lc.default_tool_mounting
             );
+            let _ = writeln!(
+                out,
+                "  Travels    : X {:.1} mm / Z {:.1} mm | Machine Max RPM: {}",
+                lc.x_travel_mm, lc.z_travel_mm, lc.machine_max_spindle_rpm
+            );
+            if let Some(so) = lc.bar_stickout_mm {
+                let _ = writeln!(out, "  Stickout   : {:.1} mm", so);
+            }
+            if let Some(cs) = lc.chuck_size_mm {
+                let _ = writeln!(out, "  Chuck Size : {:.1} mm", cs);
+            }
+            let _ = writeln!(
+                out,
+                "  Tailstock  : {} (used={}, engage={}, retract={})",
+                lc.tailstock.mode,
+                lc.tailstock.used_in_program,
+                lc.tailstock.engage_code.as_deref().unwrap_or("-"),
+                lc.tailstock.retract_code.as_deref().unwrap_or("-")
+            );
+            let _ = writeln!(out);
+        }
+
+        if let Some(ref m5) = self.mill_5axis {
+            let _ = writeln!(out, "--- 5-AXIS KINEMATICS, LIMITS & RTCP CHECKLIST ---");
+            let _ = writeln!(
+                out,
+                "  Archetype  : {} | XYZ Travels: {:.1} / {:.1} / {:.1} mm",
+                m5.kinematics_archetype, m5.x_travel_mm, m5.y_travel_mm, m5.z_travel_mm
+            );
+            if let Some(ref al) = m5.a_limits_deg {
+                let _ = writeln!(out, "  A Limits   : {:.1} .. {:.1} deg", al.min_deg, al.max_deg);
+            }
+            if let Some(ref bl) = m5.b_limits_deg {
+                let _ = writeln!(out, "  B Limits   : {:.1} .. {:.1} deg", bl.min_deg, bl.max_deg);
+            }
+            if let Some(ref cl) = m5.c_limits_deg {
+                let _ = writeln!(out, "  C Limits   : {:.1} .. {:.1} deg", cl.min_deg, cl.max_deg);
+            }
+            let _ = writeln!(
+                out,
+                "  RTCP/Plane : {} / {} | Rotary Clamp: {}/{}",
+                m5.rtcp_code.as_deref().unwrap_or("-"),
+                m5.work_plane_code.as_deref().unwrap_or("-"),
+                m5.rotary_unclamp_mcode.as_deref().unwrap_or("-"),
+                m5.rotary_clamp_mcode.as_deref().unwrap_or("-")
+            );
+            if let Some(cs) = m5.clearance_sphere_rad_mm {
+                let _ = writeln!(out, "  Clr Sphere : {:.1} mm", cs);
+            }
+            for item in &m5.rtcp_checklist {
+                let _ = writeln!(out, "  [ ] {item}");
+            }
+            let _ = writeln!(out);
+        }
+
+        if let Some(ref mt) = self.mill_turn {
+            let _ = writeln!(out, "--- MILL-TURN KINEMATICS, C-AXIS, B-AXIS & SUB-SPINDLE ---");
+            let _ = writeln!(
+                out,
+                "  Archetype  : {} ({}) | Sub-Spindle: {}",
+                mt.kinematics_archetype,
+                mt.taper,
+                if mt.has_sub_spindle { "yes" } else { "no" }
+            );
+            let _ = writeln!(
+                out,
+                "  Chuck      : {} | Size: {}",
+                mt.main_chuck_type.as_deref().unwrap_or("-"),
+                mt.chuck_size_mm.map(|s| format!("{s:.1} mm")).unwrap_or_else(|| "not specified".into())
+            );
+            if let Some(ref bl) = mt.b_limits_deg {
+                let _ = writeln!(out, "  B Limits   : {:.1} .. {:.1} deg", bl.min_deg, bl.max_deg);
+            }
+            if let Some(ref cl) = mt.c_limits_deg {
+                let _ = writeln!(out, "  C Limits   : {:.1} .. {:.1} deg", cl.min_deg, cl.max_deg);
+            }
+            let _ = writeln!(
+                out,
+                "  C-Brake    : unclamp={} / clamp={} | Plane/RTCP: {}/{}",
+                mt.c_axis_unclamp_mcode.as_deref().unwrap_or("-"),
+                mt.c_axis_clamp_mcode.as_deref().unwrap_or("-"),
+                mt.work_plane_code.as_deref().unwrap_or("-"),
+                mt.rtcp_code.as_deref().unwrap_or("-")
+            );
+            for note in &mt.b_axis_clearance_notes {
+                let _ = writeln!(out, "  B-Clearance: {note}");
+            }
+            for h in &mt.handoffs {
+                let _ = writeln!(
+                    out,
+                    "  Handoff    : tool={} Z={:.2}mm sub_grip={:.1}mm sync={}rpm -> {} (C-phase={} / {})",
+                    h.part_off_tool,
+                    h.part_off_z_mm,
+                    h.sub_grip_len_mm,
+                    h.sync_rpm,
+                    h.sub_work_offset,
+                    h.c_phase_sync,
+                    h.seat_mode
+                );
+            }
+            let _ = writeln!(out);
+        }
+
+        if self.flavor == "lathe" {
+            let _ = writeln!(out, "--- TURRET TOOL CRIB (STATION LIST) ---");
+            for t in &self.tools {
+                let ins_dia = t
+                    .insert
+                    .clone()
+                    .or_else(|| t.diameter_mm.map(|v| format!("D{v:.2}")))
+                    .unwrap_or_else(|| "-".into());
+                let spd = match (t.max_rpm, t.max_css_m_min) {
+                    (Some(r), Some(c)) => format!("{r:.0}rpm/{c:.0}m/min"),
+                    (Some(r), None) => format!("{r:.0}rpm"),
+                    (None, Some(c)) => format!("{c:.0}m/min"),
+                    (None, None) => "-".into(),
+                };
+                let feed = match (t.max_feed_mm_rev, t.max_feed_mm_min) {
+                    (Some(fr), _) => format!("{fr:.3}mm/rev"),
+                    (None, Some(fm)) => format!("{fm:.0}mm/min"),
+                    (None, None) => "-".into(),
+                };
+                let dz = t.deepest_z_min_mm.map(|v| format!("Zmin={v:.3}mm")).unwrap_or_else(|| "Zmin=-".into());
+                let _ = writeln!(
+                    out,
+                    "  T{:02}{:02} {:<12} {:<13} {:<12} {} {} {}",
+                    t.tool_number, t.h_offset, t.name, t.tool_type, ins_dia, dz, spd, feed
+                );
+            }
+        } else if self.flavor == "mill_turn" {
+            let _ = writeln!(out, "--- TURRET & LIVE-TOOL CRIB ---");
+            for t in &self.tools {
+                let mode = t.tool_mode.as_deref().unwrap_or("-");
+                let sp = t.spindle_side.as_deref().unwrap_or("-");
+                let ins_dia = t
+                    .insert
+                    .clone()
+                    .or_else(|| t.diameter_mm.map(|v| format!("D{v:.2}")))
+                    .unwrap_or_else(|| "-".into());
+                let spd = match (t.max_rpm, t.max_css_m_min) {
+                    (Some(r), Some(c)) => format!("{r:.0}rpm/{c:.0}m/min"),
+                    (Some(r), None) => format!("{r:.0}rpm"),
+                    (None, Some(c)) => format!("{c:.0}m/min"),
+                    (None, None) => "-".into(),
+                };
+                let _ = writeln!(
+                    out,
+                    "  T{:02} [{:<12} | {:<8}] {:<12} {:<13} {:<12} {}",
+                    t.tool_number, mode, sp, t.name, t.tool_type, ins_dia, spd
+                );
+            }
+        } else {
+            let _ = writeln!(out, "--- TOOL CRIB & MINIMUM STICKOUT ---");
+            for t in &self.tools {
+                let dia = t.diameter_mm.map(|v| format!("D{v:.2}")).unwrap_or_else(|| "-".into());
+                let st = t
+                    .min_required_stickout_mm
+                    .map(|v| format!("min_stickout={v:.1}mm"))
+                    .unwrap_or_else(|| "min_stickout=-".into());
+                let dz = t
+                    .deepest_z_min_mm
+                    .map(|v| format!("Zmin={v:.3}mm"))
+                    .unwrap_or_else(|| "Zmin=-".into());
+                let rpm = t.max_rpm.map(|v| format!("{v:.0}rpm")).unwrap_or_else(|| "-".into());
+                let feed = t.max_feed_mm_min.map(|v| format!("{v:.0}mm/min")).unwrap_or_else(|| "-".into());
+                let _ = writeln!(
+                    out,
+                    "  T{:02} (H{:02}/D{:02}) {:<12} {:<15} {:<8} {:<20} {:<14} {} {}",
+                    t.tool_number, t.h_offset, t.d_offset, t.name, t.tool_type, dia, st, dz, rpm, feed
+                );
+            }
         }
         let _ = writeln!(out);
 
@@ -1368,6 +3187,43 @@ impl PreFlightSetupCard {
                         );
                     }
                 }
+            }
+            if let Some(ref ls) = su.lathe {
+                let _ = writeln!(
+                    out,
+                    "  Lathe      : chuck={} grip={:.1}mm jaw_face_z={} stickout={} safe_index=(X{:.1}, Z{:.1}) G50 S{:.0} Z0={}",
+                    ls.chuck_type,
+                    ls.grip_depth_mm.unwrap_or(0.0),
+                    ls.jaw_face_z_mm.map(|z| format!("{z:.1}mm")).unwrap_or_else(|| "-".into()),
+                    ls.bar_stickout_mm.map(|s| format!("{s:.1}mm")).unwrap_or_else(|| "-".into()),
+                    ls.safe_index_dia_mm,
+                    ls.safe_index_z_mm,
+                    ls.g50_max_spindle_rpm,
+                    ls.z_zero_face
+                );
+            }
+            if let Some(ref m5s) = su.mill_5axis {
+                let _ = writeln!(out, "  Clearance  : {}", m5s.table_clearance_summary);
+                for wp in &m5s.work_planes {
+                    let _ = writeln!(
+                        out,
+                        "    - WorkPlane {}: A={:.2} B={:.2} C={:.2}",
+                        wp.name, wp.tilt_a_deg, wp.tilt_b_deg, wp.rotate_c_deg
+                    );
+                }
+            }
+            if let Some(ref mts) = su.mill_turn {
+                let _ = writeln!(
+                    out,
+                    "  Mill-Turn  : chuck={} grip={} jaw_face_z={} sub={} safe_index=(X{:.1}, Z{:.1}) G50 S{:.0}",
+                    mts.main_chuck_type,
+                    mts.grip_depth_mm.map(|g| format!("{g:.1}mm")).unwrap_or_else(|| "-".into()),
+                    mts.jaw_face_z_mm.map(|z| format!("{z:.1}mm")).unwrap_or_else(|| "-".into()),
+                    if mts.sub_spindle_enabled { "on" } else { "off" },
+                    mts.safe_index_dia_mm,
+                    mts.safe_index_z_mm,
+                    mts.g50_max_spindle_rpm
+                );
             }
             for cp in &su.swap_checkpoints {
                 let _ = writeln!(out, "  M00 Swap: {} -> {}", cp.step_title, cp.reason);

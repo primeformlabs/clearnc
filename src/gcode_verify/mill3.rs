@@ -804,7 +804,7 @@ fn replay_and_verify_mill_setup(
     let mut ref_d_offsets: HashMap<usize, f64> = HashMap::new();
     let mut ref_tool_crc_offsets: HashMap<String, f64> = HashMap::new();
 
-    let machine_profile = crate::machines::resolve_machine(controller);
+    let machine_profile = crate::machines::resolve_machine_with_custom(controller);
     let dialect = machine_profile
         .as_ref()
         .map(|m| m.dialect)

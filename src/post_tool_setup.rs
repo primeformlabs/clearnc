@@ -877,7 +877,7 @@ pub fn generate_tool_setup_gcode(
         return None;
     }
 
-    let machine: MachineProfile = machines::resolve_machine(controller)
+    let machine: MachineProfile = machines::resolve_machine_with_custom(controller)
         .or_else(|| {
             let fallback = match prog.flavor.as_str() {
                 "lathe" => "syntec_22ta",

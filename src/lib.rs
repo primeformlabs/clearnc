@@ -111,8 +111,9 @@ pub use motion::{
     inverse_transform_xy_for_flip, is_flip_about_y, is_side_axis, normalize_flip_mode,
     normalize_flip_mode_or_default, normalize_orient_mode, orient_to_axis, setup_local_extents,
     setup_stock_dims, tooling_map_from_pockets, transform_xy_for_flip, CompileOptions,
-    LathePostOptions, Mill3PostOptions, MotionPlan, Move, SetupFaceMapping, SetupMotion,
-    SoftJawSpec, SourceMap, ThreadCycleMode, ToolSetupOptions, ToolSlot, ToolingMap, TraceEntry,
+    LathePostOptions, Mill3PostOptions, Mill5PostOptions, MillTurnPostOptions, MotionPlan, Move,
+    SetupFaceMapping, SetupMotion, SoftJawSpec, SourceMap, ThreadCycleMode, ToolSetupOptions,
+    ToolSlot, ToolingMap, TraceEntry,
     CANONICAL_FLIP_MODES, CANONICAL_ORIENT_MODES,
 };
 pub use multi_tool_planner::{
@@ -203,7 +204,7 @@ fn validate_ast_for_controller_with_auto(
 ) {
     let mut report = ValidationReport::default();
     let mut expanded = expander::expand_program(ast, &mut report);
-    let machine = controller.and_then(machines::resolve_machine);
+    let machine = controller.and_then(machines::resolve_machine_with_custom);
     let multi_tool_plans =
         multi_tool_planner::plan_multi_tool_ops(&mut expanded, machine.as_ref(), &mut report);
     let pre_auto = expanded.clone();
@@ -249,7 +250,7 @@ fn validate_source_for_controller_with_auto(
         }
     };
     let mut expanded = expander::expand_program(&ast, &mut report);
-    let machine = controller.and_then(machines::resolve_machine);
+    let machine = controller.and_then(machines::resolve_machine_with_custom);
     let multi_tool_plans =
         multi_tool_planner::plan_multi_tool_ops(&mut expanded, machine.as_ref(), &mut report);
     let pre_auto = expanded.clone();
@@ -565,6 +566,8 @@ pub fn compile_program_with_pickup_mode(
             ..Default::default()
         },
         lathe_post: LathePostOptions::default(),
+        mill5_post: Default::default(),
+        millturn_post: Default::default(),
         tool_setup: ToolSetupOptions::default(),
     };
     compile_program_with_config_and_pickup(source, &opts, has_probe, pickup_mode)
@@ -643,7 +646,7 @@ fn compile_expanded(
     match expanded.flavor.as_str() {
         "lathe" => {
             let ctrl = controller.unwrap_or("syntec_22ta");
-            let machine = machines::resolve_machine(ctrl);
+            let machine = machines::resolve_machine_with_custom(ctrl);
             let (optimized, opt_summary) =
                 optimizer::optimize_program(&expanded, options.optimize_tool_changes);
             let mode = compiler_mill3::PickupMode::resolve(pickup_mode, has_probe);
@@ -824,7 +827,7 @@ fn compile_expanded(
         }
         "mill_3axis" => {
             let ctrl = controller.unwrap_or("mitsubishi_m80");
-            let machine = machines::resolve_machine(ctrl);
+            let machine = machines::resolve_machine_with_custom(ctrl);
             let staged = workholding_stages::distribute_multistage_program_with_options(
                 &expanded,
                 &options.mill3_post,
@@ -1002,7 +1005,7 @@ fn compile_expanded(
         }
         "mill_5axis" => {
             let ctrl = controller.unwrap_or("fanuc_5axis");
-            let machine = machines::resolve_machine(ctrl);
+            let machine = machines::resolve_machine_with_custom(ctrl);
             let (optimized, opt_summary) =
                 optimizer::optimize_program(&expanded, options.optimize_tool_changes);
             let mode = compiler_mill3::PickupMode::resolve(pickup_mode, has_probe);
@@ -1060,11 +1063,12 @@ fn compile_expanded(
                     multi_tool_plans,
                 };
             }
-            match post_mill5::post_mill5_with_tooling_map(
+            match post_mill5::post_mill5_with_options(
                 &plan,
                 ctrl,
                 options.tooling_map.as_ref(),
                 options.program_number.unwrap_or(5001),
+                &options.mill5_post,
             ) {
                 Ok((nc_map, smap)) => {
                     let gcode = CompiledGcode::Setups(nc_map);
@@ -1170,7 +1174,7 @@ fn compile_expanded(
         }
         "mill_turn" => {
             let ctrl = controller.unwrap_or("mazak_integrex_i200st");
-            let machine = machines::resolve_machine(ctrl);
+            let machine = machines::resolve_machine_with_custom(ctrl);
             let (optimized, opt_summary) = optimizer::optimize_program(&expanded, Some(false));
             let mode = compiler_mill3::PickupMode::resolve(pickup_mode, has_probe);
             let mut plan = compiler_millturn::compile_millturn_with_options(&optimized, mode);
@@ -1227,11 +1231,12 @@ fn compile_expanded(
                     multi_tool_plans,
                 };
             }
-            match post_millturn::post_millturn(
+            match post_millturn::post_millturn_with_options(
                 &plan,
                 ctrl,
                 pocket_map_legacy.as_ref(),
                 options.program_number.unwrap_or(6001),
+                &options.millturn_post,
             ) {
                 Ok((nc_map, smap)) => {
                     let gcode = CompiledGcode::Setups(nc_map);

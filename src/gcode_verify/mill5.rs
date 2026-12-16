@@ -30,7 +30,7 @@ pub fn verify_mill5_gcode(
     tooling_map: Option<&HashMap<String, usize>>,
     resolution: SimResolution,
 ) -> GcodeVerificationReport {
-    let machine_profile = crate::machines::resolve_machine(controller);
+    let machine_profile = crate::machines::resolve_machine_with_custom(controller);
     let dialect = machine_profile.as_ref().map(|m| m.dialect);
     let is_haas = dialect == Some(ControllerDialect::HaasNgc);
     let is_okuma = dialect == Some(ControllerDialect::OkumaOsp);
@@ -355,6 +355,14 @@ pub fn verify_mill5_gcode(
                     setup_index: Some(setup_idx),
                     source_line: None,
                 });
+                continue;
+            }
+
+            // G52 local-coordinate shift. ClearNC's 5-axis post emits a bare
+            // `G52 X0. Y0. Z0.` reset in M80 headers and safe-restart blocks; it is a
+            // modal offset command, not a motion block, so it must never be replayed
+            // as a rapid/cut move to the origin.
+            if has_g_code(&codes, "G52") {
                 continue;
             }
 
