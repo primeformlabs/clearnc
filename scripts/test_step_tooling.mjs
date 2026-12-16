@@ -701,6 +701,26 @@ async function runTests() {
   assert.equal(strictReq.strict_owned_tools, true);
   assert.equal(strictReq.optional_stop, true);
 
+  // Phase 4: Verify static GitHub Pages host skips `/api/team/config` probe (zero 404 console spam)
+  const { TeamWorkspaceClient } = await import(new URL('../web/clearnc-team.js', import.meta.url));
+  let probeCalled = false;
+  const ghPagesTeam = new TeamWorkspaceClient({
+    location: { protocol: 'https:', hostname: 'primeformlabs.github.io', origin: 'https://primeformlabs.github.io' },
+    fetch: async () => {
+      probeCalled = true;
+      return { ok: false, status: 404 };
+    },
+  });
+  const ghCfg = await ghPagesTeam.probeConfig();
+  assert.equal(ghCfg.enabled, false);
+  assert.equal(probeCalled, false, 'Static *.github.io host without explicit apiBase must NOT issue 404 /api/team/config probe');
+
+  // Phase 4: Verify Visualizer ownerKey guard prevents cross-part stale STEP deviation in Code-only mode
+  const vizSrc = fs.readFileSync(new URL('../web/clearnc-visualizer.js', import.meta.url), 'utf8');
+  assert.ok(vizSrc.includes('_targetCadMeshOwnerKey') && vizSrc.includes('_simulationOwnerKey'), 'Visualizer must track mesh/simulation ownerKey to prevent cross-part stale STEP Match');
+  const studioSrc = fs.readFileSync(new URL('../web/clearnc-studio.js', import.meta.url), 'utf8');
+  assert.ok(studioSrc.includes('deferDeviation: Boolean(compile)') && studioSrc.includes('ownerKey: this._activeFileOwnerKey'), 'Studio must pass ownerKey and deferDeviation on file switch');
+
   console.log(
     'STEP Provider & Tooling Infrastructure tests OK: starters, JSON round-trip, workspace persistence, zero-import WASM C-ABI fixture (ok + err), v0.2.0 cad_mesh preview/overlay/deviation analysis (latheDiff + millCellStatus), and live clearnc.wasm decoupled T/H/D (T14/H24 & T0717) verified (0 errors, 0 crashes, 0 gouges).'
   );

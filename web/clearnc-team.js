@@ -880,8 +880,9 @@ export class TeamWorkspaceClient {
       this.config = disabled;
       return this.config;
     }
-    // Skip probe on file:// pages without explicit apiBase
-    if (!this._apiBase && this._location?.protocol === 'file:') {
+    // Skip probe on file:// or static GitHub Pages hosts without explicit apiBase
+    const host = String(this._location?.hostname || '').toLowerCase();
+    if (!this._apiBase && (this._location?.protocol === 'file:' || host.endsWith('.github.io'))) {
       this.config = disabled;
       return this.config;
     }
