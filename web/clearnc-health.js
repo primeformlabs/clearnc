@@ -85,10 +85,26 @@ function overallStatusLabel(status) {
   }
 }
 
+/**
+ * Extract the optional target contour/boundary name from a health or audit operation entry.
+ * Supports `op.contour`, `op.boundary`, or `op.contour_name` and degrades cleanly to `''` when absent.
+ */
+export function getHealthOpContourName(op) {
+  if (!op || typeof op !== 'object') return '';
+  for (const candidate of [op.contour, op.boundary, op.contour_name]) {
+    if (typeof candidate === 'string') {
+      const trimmed = candidate.trim();
+      if (trimmed) return trimmed;
+    }
+  }
+  return '';
+}
+
 function shortOpLabel(op, idx) {
   const kind = (op.op_kind || 'op').replace(/_/g, ' ');
   const code = op.opCode || `${op.setup_index || 1}.${op.step_index || 1}`;
-  return `${code} · ${kind}`;
+  const contourName = getHealthOpContourName(op);
+  return contourName ? `${code} · ${kind} · ${contourName}` : `${code} · ${kind}`;
 }
 
 /* ===== BRACE-AWARE CLEARNC SOURCE PATCHER ===== */
@@ -2014,6 +2030,16 @@ export function getOperationTunerParamSpecs(healthOp, auditOp = null, source = n
 
 function findMatchingOpInList(ops, targetOp) {
   if (!Array.isArray(ops) || !targetOp) return null;
+  const targetContour = getHealthOpContourName(targetOp);
+  if (targetContour && Number.isInteger(targetOp.source_line) && targetOp.source_line > 0) {
+    const exactContour = ops.find(
+      (o) =>
+        o.source_line === targetOp.source_line &&
+        (!o.op_kind || !targetOp.op_kind || o.op_kind === targetOp.op_kind) &&
+        getHealthOpContourName(o) === targetContour
+    );
+    if (exactContour) return exactContour;
+  }
   const exact = ops.find(
     (o) =>
       (o.setup_index || 1) === (targetOp.setup_index || 1) &&
@@ -2613,9 +2639,11 @@ function renderThresholdBarChart({ title, unit, ops, selectedIdx, activeStatusFi
       const barOpacity = isSel ? '1' : matchesFilter ? '0.86' : '0.18';
       const lbl = `${op.setup_index || 1}.${op.step_index || 1}`;
       const stepLabel = formatStepCode(op.setup_index || 1, op.step_index || 1);
+      const contourTag = getHealthOpContourName(op);
+      const kindWithContour = contourTag ? `${op.op_kind} · ${contourTag}` : op.op_kind;
       return `
         <g class="ph-chart-bar ${isSel ? 'is-selected' : ''} ${matchesFilter ? '' : 'is-dimmed'}" data-chart-op-idx="${origIdx}">
-          <title>${escapeHtml(`Setup ${op.setup_index || 1} · ${stepLabel}: ${op.step_title} (${op.op_kind}) — ${v.toFixed(1)} ${unit}`)}</title>
+          <title>${escapeHtml(`Setup ${op.setup_index || 1} · ${stepLabel}: ${op.step_title} (${kindWithContour}) — ${v.toFixed(1)} ${unit}`)}</title>
           <rect x="${(padL + i * slotW).toFixed(1)}" y="${padT}" width="${slotW.toFixed(1)}" height="${plotH + padB}" fill="transparent" />
           <rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" rx="2" fill="${color}" opacity="${barOpacity}" ${isSel ? 'stroke="var(--text-primary)" stroke-width="1.5"' : ''} />
           ${i % labelEvery === 0 ? `<text x="${(x + barW / 2).toFixed(1)}" y="${(H - 8).toFixed(1)}" text-anchor="middle" class="ph-svg-axis">${escapeHtml(lbl)}</text>` : ''}
@@ -2680,8 +2708,10 @@ function renderCycleBreakdownChart(ops, totalCycleS, selectedIdx, filterSummary 
       const share = Math.round((s / sumS) * 100);
       const isSel = origIdx === selectedIdx;
       const barCls = `is-${op.overall_status}`;
+      const contourTag = getHealthOpContourName(op);
+      const kindWithContour = contourTag ? `${op.op_kind} · ${contourTag}` : op.op_kind;
       return `
-        <button type="button" class="ph-cyc-row ${isSel ? 'is-selected' : ''}" data-chart-op-idx="${origIdx}" title="${escapeHtml(`Setup ${op.setup_index || 1} · ${op.opCode || formatStepCode(op.setup_index || 1, op.step_index || 1)} · ${op._cleanStepTitle || op.step_title} (${op.op_kind}) — ${fmtTime(s)} (${share}%)`)}">
+        <button type="button" class="ph-cyc-row ${isSel ? 'is-selected' : ''}" data-chart-op-idx="${origIdx}" title="${escapeHtml(`Setup ${op.setup_index || 1} · ${op.opCode || formatStepCode(op.setup_index || 1, op.step_index || 1)} · ${op._cleanStepTitle || op.step_title} (${kindWithContour}) — ${fmtTime(s)} (${share}%)`)}">
           <span class="ph-cyc-name">${escapeHtml(shortOpLabel(op, i))}</span>
           <span class="ph-cyc-track"><span class="ph-cyc-fill ${barCls}" style="width:${pctW.toFixed(1)}%;"></span></span>
           <span class="ph-cyc-val">${escapeHtml(fmtTime(s))}</span>
@@ -3160,7 +3190,8 @@ export class ClearNCHealthPanel {
   }
 
   _opKey(op) {
-    return `${op.setup_index}:${op.step_index}:${op.op_kind}:${op.source_line}`;
+    const contour = getHealthOpContourName(op);
+    return `${op.setup_index}:${op.step_index}:${op.op_index ?? ''}:${op.op_kind}:${op.source_line}${contour ? `:${contour}` : ''}`;
   }
 
   _sourceFingerprint() {
@@ -3174,7 +3205,8 @@ export class ClearNCHealthPanel {
   }
 
   _benchmarkCacheKey(op) {
-    return `${this._sourceFingerprint()}:${op?.source_line || 0}:${op?.op_kind || ''}`;
+    const contour = getHealthOpContourName(op);
+    return `${this._sourceFingerprint()}:${op?.source_line || 0}:${op?.op_kind || ''}${contour ? `:${contour}` : ''}`;
   }
 
   _clearSandboxTimers() {
@@ -3256,7 +3288,26 @@ export class ClearNCHealthPanel {
   _findAuditOpForHealthOp(healthOp) {
     const auditOps = getAuditOps(this.autoDefaultsAudit);
     if (!healthOp || auditOps.length === 0) return null;
+    const targetContour = getHealthOpContourName(healthOp);
     if (Number.isInteger(healthOp.source_line) && healthOp.source_line > 0) {
+      if (targetContour) {
+        const exactContour = auditOps.find(
+          (a) =>
+            a.source_line === healthOp.source_line &&
+            (!a.op_kind || !healthOp.op_kind || a.op_kind === healthOp.op_kind) &&
+            getHealthOpContourName(a) === targetContour
+        );
+        if (exactContour) return exactContour;
+      }
+      if (Number.isInteger(healthOp.op_index) && healthOp.op_index > 0) {
+        const exactIdx = auditOps.find(
+          (a) =>
+            a.source_line === healthOp.source_line &&
+            (!a.op_kind || !healthOp.op_kind || a.op_kind === healthOp.op_kind) &&
+            a.op_index === healthOp.op_index
+        );
+        if (exactIdx) return exactIdx;
+      }
       const exact = auditOps.find(
         (a) =>
           a.source_line === healthOp.source_line &&
@@ -4274,7 +4325,26 @@ export class ClearNCHealthPanel {
   _findHealthOpForAuditOp(auditOp) {
     const healthOps = Array.isArray(this.report?.ops) ? this.report.ops : [];
     if (!auditOp || healthOps.length === 0) return null;
+    const targetContour = getHealthOpContourName(auditOp);
     if (Number.isInteger(auditOp.source_line) && auditOp.source_line > 0) {
+      if (targetContour) {
+        const exactContour = healthOps.find(
+          (h) =>
+            h.source_line === auditOp.source_line &&
+            (!h.op_kind || !auditOp.op_kind || h.op_kind === auditOp.op_kind) &&
+            getHealthOpContourName(h) === targetContour
+        );
+        if (exactContour) return exactContour;
+      }
+      if (Number.isInteger(auditOp.op_index) && auditOp.op_index > 0) {
+        const exactIdx = healthOps.find(
+          (h) =>
+            h.source_line === auditOp.source_line &&
+            (!h.op_kind || !auditOp.op_kind || h.op_kind === auditOp.op_kind) &&
+            h.op_index === auditOp.op_index
+        );
+        if (exactIdx) return exactIdx;
+      }
       const exact = healthOps.find(
         (h) =>
           h.source_line === auditOp.source_line &&
@@ -4661,6 +4731,10 @@ export class ClearNCHealthPanel {
     const reasonText = op._statusReason || getOperationStatusReason(op);
     const opCode = op.opCode || formatOpCode(op.setup_index || 1, op.step_index || 1, op.opSeqInStep || op.op_index || 1);
     const kindLabel = (op.op_kind || 'op').replace(/_/g, ' ');
+    const contourName = getHealthOpContourName(op);
+    const contourTagHtml = contourName
+      ? `<span class="ph-op-contour" title="Target contour: ${escapeHtml(contourName)}">${escapeHtml(contourName)}</span>`
+      : '';
     const auditOp = this._findAuditOpForHealthOp(op);
     const currentSource = this.getCurrentSource?.() || '';
     const recipe = resolveOperationRecipe(op, auditOp);
@@ -4682,6 +4756,7 @@ export class ClearNCHealthPanel {
               <span class="ph-status-dot ${stCls}" title="${escapeHtml(overallStatusLabel(normStatus))}"></span>
               <span class="ph-op-code">${escapeHtml(opCode)}</span>
               <span class="ph-op-kind">${escapeHtml(kindLabel)}</span>
+              ${contourTagHtml}
               <span class="ph-op-tool">${escapeHtml(op.tool_summary || op.tool_name || '')}</span>
               ${op.source_line ? `<span class="ph-op-line">L${op.source_line}</span>` : ''}
             </div>

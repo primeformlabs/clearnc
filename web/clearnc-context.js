@@ -1938,6 +1938,101 @@ function getMillingToolListCompletions(ctx) {
   ];
 }
 
+function getContourValueCompletions(ctx, inQuotes = false, { preferList = false } = {}) {
+  const singles = liveSymbolItems('contour', ctx, inQuotes);
+  const contours = Array.isArray(ctx?.contours) ? ctx.contours : [];
+  const listNames = contours.length >= 2
+    ? contours
+    : contours.length === 1
+      ? [contours[0]]
+      : ['c1', 'c2'];
+  const listSnippet = `[${listNames.join(', ')}]`;
+  const listItem = {
+    kind: 'choice',
+    name: listSnippet,
+    rawValue: listSnippet,
+    insertText: listSnippet,
+    badge: 'contour list',
+    description:
+      contours.length >= 2
+        ? `Multi-contour list populated from this program (${contours.length} declared contours)`
+        : 'Multi-contour list [c1, c2, ...] to machine multiple contours in one operation',
+  };
+  return preferList ? [listItem, ...singles] : [...singles, listItem];
+}
+
+/**
+ * Scan top-level identifiers already present inside a `[...]` list starting at `openOffset`,
+ * excluding the token currently being typed/replaced at `[replaceStart, replaceEnd]`.
+ * Works across single-line, multi-line, closed `]`, and unclosed `[` lists while skipping
+ * comments, strings, nested delimiters, and following `key:` parameters.
+ */
+function collectExistingListIdentifiers(source, openOffset, replaceStart, replaceEnd) {
+  const existing = new Set();
+  if (!source || openOffset < 0 || openOffset >= source.length) return existing;
+
+  const n = source.length;
+  let i = openOffset + 1;
+  let depth = 0;
+  let inStr = false;
+  let inLineComment = false;
+  let inBlockComment = false;
+
+  while (i < n) {
+    const ch = source[i];
+    const next = source[i + 1];
+
+    if (inLineComment) {
+      if (ch === '\n') inLineComment = false;
+      i++;
+      continue;
+    }
+    if (inBlockComment) {
+      if (ch === '*' && next === '/') { inBlockComment = false; i += 2; continue; }
+      i++;
+      continue;
+    }
+    if (inStr) {
+      if (ch === '\\') { i += 2; continue; }
+      if (ch === '"') inStr = false;
+      i++;
+      continue;
+    }
+
+    if (ch === '/' && next === '/') { inLineComment = true; i += 2; continue; }
+    if (ch === '/' && next === '*') { inBlockComment = true; i += 2; continue; }
+    if (ch === '"') { inStr = true; i++; continue; }
+
+    if (depth === 0 && (ch === ']' || ch === '}')) break;
+    if (ch === '[' || ch === '(' || ch === '{') { depth++; i++; continue; }
+    if (ch === ']' || ch === ')' || ch === '}') { depth = Math.max(0, depth - 1); i++; continue; }
+
+    if (depth === 0 && /[A-Za-z_]/.test(ch)) {
+      const tokStart = i;
+      while (i < n && /[A-Za-z0-9_]/.test(source[i])) i++;
+      const tokEnd = i;
+
+      // Guard unclosed `[` from bleeding into a subsequent `key: value` parameter
+      let j = i;
+      while (j < n && (source[j] === ' ' || source[j] === '\t')) j++;
+      if (j < n && source[j] === ':' && source[j + 1] !== ':') break;
+
+      const overlapsActive =
+        replaceStart === replaceEnd
+          ? (tokStart <= replaceStart && replaceStart <= tokEnd)
+          : (tokStart < replaceEnd && tokEnd > replaceStart);
+      if (!overlapsActive) {
+        existing.add(source.slice(tokStart, tokEnd));
+      }
+      continue;
+    }
+
+    i++;
+  }
+
+  return existing;
+}
+
 function getValueItemsForScope(scopeKind, key, ctx, schema, inQuotes, opName = null) {
   const wrapStr = (s) => (inQuotes ? s : `"${s}"`);
   const flavor = ctx?.flavor || 'mill_3axis';
@@ -2494,7 +2589,9 @@ function getValueItemsForScope(scopeKind, key, ctx, schema, inQuotes, opName = n
     }
     if (key === 'tool' || key === 'from_tool' || key === 'prev_tool') return liveSymbolItems('tool', ctx, inQuotes);
     if (key === 'probe_tool') return liveSymbolItems('probe_tool', ctx, inQuotes);
-    if (key === 'contour' || key === 'boundary' || key === 'islands') return liveSymbolItems('contour', ctx, inQuotes);
+    if (key === 'contour' || key === 'boundary') return getContourValueCompletions(ctx, inQuotes, { preferList: false });
+    if (key === 'contours' || key === 'boundaries') return getContourValueCompletions(ctx, inQuotes, { preferList: true });
+    if (key === 'islands') return liveSymbolItems('contour', ctx, inQuotes);
     if (key === 'profile') return liveSymbolItems('profile', ctx, inQuotes);
     if (key === 'from_datum') return liveSymbolItems('datumTag', ctx, inQuotes);
     if (key === 'release' || key === 'release_clamps') return liveSymbolItems('clamp', ctx, inQuotes);
@@ -2802,8 +2899,14 @@ export function getCompletionsAtCaret(source, caret, schema, programCtx, { force
       items = ['x', 'y'].map((a) => ({ kind: 'choice', name: a, badge: 'axis', description: `Mirror symmetrically across ${a.toUpperCase()} axis` }));
     } else if (lk === 'pins') {
       items = [{ kind: 'call', name: 'pin', badge: 'pin', insertText: 'pin(name: "pin_a", at: (-30mm, 0mm), dia: 8mm, height: 14mm)', description: 'Add a cylindrical dowel locating pin' }];
-    } else if (lk === 'islands') {
-      items = liveSymbolItems('contour', ctx, inString);
+    } else if (lk === 'contour' || lk === 'contours' || lk === 'boundary' || lk === 'boundaries' || lk === 'islands') {
+      const existing = collectExistingListIdentifiers(
+        source,
+        activeFrame.openOffset,
+        scope.replaceStart,
+        scope.replaceEnd
+      );
+      items = liveSymbolItems('contour', ctx, inString).filter((it) => !existing.has(it.name));
     } else if (lk === 'tools') {
       const millingTools = (ctx?.tools || []).filter((t) => MILLING_MULTI_TOOL_TYPES.has(t.type));
       const pool = millingTools.length > 0 ? millingTools : (ctx?.tools || []);
@@ -3179,7 +3282,7 @@ export function getCompletionsAtCaret(source, caret, schema, programCtx, { force
           desc: pr.description || `Set ${pr.name} (${pr.unit_type || 'value'})`,
           triggerValues: Boolean(
             (Array.isArray(pr.choices) && pr.choices.length > 0) ||
-            ['tool', 'tools', 'optimize', 'finish', 'strategy', 'chip_thinning', 'from_tool', 'prev_tool', 'probe_tool', 'contour', 'boundary', 'profile', 'coolant', 'side', 'entry', 'lead_in', 'lead_out', 'xy', 'rotation', 'z', 'seed', 'work_offset', 'action', 'from_datum'].includes(pr.name)
+            ['tool', 'tools', 'optimize', 'finish', 'strategy', 'chip_thinning', 'from_tool', 'prev_tool', 'probe_tool', 'contour', 'contours', 'boundary', 'boundaries', 'profile', 'coolant', 'side', 'entry', 'lead_in', 'lead_out', 'xy', 'rotation', 'z', 'seed', 'work_offset', 'action', 'from_datum'].includes(pr.name)
           ),
         }));
         if (FEATURE_OPS_WITH_DATUM_TAG.has(opName) && !paramDefs.some((p) => p.name === 'datum_tag')) {
@@ -3218,7 +3321,7 @@ export function getCompletionsAtCaret(source, caret, schema, programCtx, { force
           desc: pr.description || `Set ${pr.name} (${pr.unit_type || 'value'})`,
           triggerValues: Boolean(
             (Array.isArray(pr.choices) && pr.choices.length > 0) ||
-            ['tool', 'tools', 'optimize', 'finish', 'strategy', 'chip_thinning', 'from_tool', 'prev_tool', 'probe_tool', 'contour', 'boundary', 'profile', 'coolant', 'side', 'entry', 'lead_in', 'lead_out', 'xy', 'rotation', 'z', 'seed', 'work_offset', 'action', 'from_datum'].includes(pr.name)
+            ['tool', 'tools', 'optimize', 'finish', 'strategy', 'chip_thinning', 'from_tool', 'prev_tool', 'probe_tool', 'contour', 'contours', 'boundary', 'boundaries', 'profile', 'coolant', 'side', 'entry', 'lead_in', 'lead_out', 'xy', 'rotation', 'z', 'seed', 'work_offset', 'action', 'from_datum'].includes(pr.name)
           ),
         }));
         if (FEATURE_OPS_WITH_DATUM_TAG.has(activeFrame.opName) && !paramDefs.some((p) => p.name === 'datum_tag')) {
