@@ -99,6 +99,624 @@ pub fn parse_face_mill_strategy(val: Option<&EvalVal>) -> Result<FaceMillStrateg
     }
 }
 
+/// Optional profiling strategy for `profile_outside` / `profile_inside` operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProfileStrategy {
+    Auto,
+    Conventional,
+    Hem,
+}
+
+/// Parse optional `strategy` field on a `profile_outside` / `profile_inside` operation.
+pub fn parse_profile_strategy(val: Option<&EvalVal>) -> Result<ProfileStrategy, String> {
+    let Some(v) = val else {
+        return Ok(ProfileStrategy::Auto);
+    };
+    let Some(s) = v.as_str() else {
+        return Err("non-string value".to_string());
+    };
+    match s.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(ProfileStrategy::Auto),
+        "conventional" => Ok(ProfileStrategy::Conventional),
+        "hem" => Ok(ProfileStrategy::Hem),
+        other => Err(other.to_string()),
+    }
+}
+
+/// Default HEM outside-in radial step-over (% of cutter diameter) by material family.
+pub fn profile_outside_hem_default_ae_pct(material: &str) -> f64 {
+    let env = crate::turning_geom::material_cutting_envelope(material);
+    let mech = crate::turning_geom::material_mechanics(material);
+    if env.work_hardening {
+        12.0
+    } else if mech.name.contains("Steel") || mech.name.contains("Iron") {
+        14.0
+    } else {
+        18.0
+    }
+}
+
+/// Parse `profile_outside` `sides` field into `(is_all, [front, left, rear, right])`.
+pub fn parse_profile_outside_sides_mask(op: &ExpandedOp) -> (bool, [bool; 4]) {
+    match op.fields.get("sides") {
+        None => (true, [true; 4]),
+        Some(v) if v.as_str().is_some() => match v.as_str().unwrap() {
+            "all" => (true, [true; 4]),
+            "x_ends" => (false, [false, true, false, true]),
+            "left" => (false, [false, true, false, false]),
+            "right" => (false, [false, false, false, true]),
+            "y_ends" => (false, [true, false, true, false]),
+            "front" => (false, [true, false, false, false]),
+            "rear" => (false, [false, false, true, false]),
+            _ => (true, [true; 4]),
+        },
+        Some(EvalVal::List(items)) => {
+            let mut mask = [false; 4];
+            for it in items {
+                if let Some(s) = it.as_str() {
+                    match s {
+                        "all" => mask = [true; 4],
+                        "x_ends" => {
+                            mask[1] = true;
+                            mask[3] = true;
+                        }
+                        "y_ends" => {
+                            mask[0] = true;
+                            mask[2] = true;
+                        }
+                        "front" => mask[0] = true,
+                        "left" => mask[1] = true,
+                        "rear" => mask[2] = true,
+                        "right" => mask[3] = true,
+                        _ => {}
+                    }
+                }
+            }
+            let is_all = mask.iter().all(|&b| b) || mask.iter().all(|&b| !b);
+            (is_all, if is_all { [true; 4] } else { mask })
+        }
+        Some(_) => (true, [true; 4]),
+    }
+}
+
+/// Returns `true` if contour `cname` is referenced as an island inside any pocket op of `setup`.
+pub fn contour_is_pocket_island_in_setup(setup: &ExpandedSetup, cname: &str) -> bool {
+    for st in &setup.steps {
+        for cand in &st.ops {
+            if matches!(cand.kind.as_str(), "pocket" | "rest_pocket" | "level_rough") {
+                if let Some(EvalVal::List(list)) = cand.fields.get("islands") {
+                    if list.iter().any(|v| v.as_str() == Some(cname)) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Resolve the minimum prior `leave_wall` cleared by earlier `profile_outside` ops on the same
+/// contour (and compatible stage/sides) whose union of Z intervals covers `op`'s `[z_bot, z_top]`.
+///
+/// When `stop_at_step_op` is `Some((step_idx, op_idx))`, scans strictly before that `(step_idx, op_idx)`;
+/// otherwise scans strictly before pointer `op`.
+pub fn prior_profile_outside_cleared_lw(
+    setup: &ExpandedSetup,
+    op: &ExpandedOp,
+    stop_at_step_op: Option<(usize, usize)>,
+) -> Option<f64> {
+    if op.kind != "profile_outside" {
+        return None;
+    }
+    let cname = op.fields.get("contour").and_then(EvalVal::as_str)?;
+    let (_, op_mask) = parse_profile_outside_sides_mask(op);
+    let op_stage_idx = op
+        .fields
+        .get("_ms_stage_index")
+        .and_then(EvalVal::as_qty)
+        .map(|q| q.value.round() as usize);
+    let op_zt = q_opt(op.fields.get("z_top")).unwrap_or(0.0);
+    let op_zb = q_opt(op.fields.get("z_bottom"))
+        .or_else(|| q_opt(op.fields.get("depth")).map(|d| op_zt - d.abs()))
+        .unwrap_or(-10.0);
+    let target_lo = op_zb.min(op_zt);
+    let target_hi = op_zt.max(op_zb);
+
+    let mut hist: Vec<(f64, f64, f64)> = Vec::new();
+    'scan: for (st_idx, st) in setup.steps.iter().enumerate() {
+        for (op_idx, cand) in st.ops.iter().enumerate() {
+            if let Some((stop_st, stop_op)) = stop_at_step_op {
+                if st_idx == stop_st && op_idx == stop_op {
+                    break 'scan;
+                }
+            } else if std::ptr::eq(cand, op) {
+                break 'scan;
+            }
+            if cand.kind != "profile_outside" {
+                continue;
+            }
+            if cand.fields.get("contour").and_then(EvalVal::as_str) != Some(cname) {
+                continue;
+            }
+            let cand_stage = cand
+                .fields
+                .get("_ms_stage_index")
+                .and_then(EvalVal::as_qty)
+                .map(|q| q.value.round() as usize);
+            if let Some(cs) = cand_stage {
+                let is_split_global = cand
+                    .fields
+                    .get("_ms_stage_mode")
+                    .and_then(EvalVal::as_str)
+                    == Some("split")
+                    && cand
+                        .fields
+                        .get("_ms_emit_cad")
+                        .and_then(EvalVal::as_bool)
+                        .unwrap_or(true)
+                    && !cand.fields.contains_key("stages")
+                    && !cand.fields.contains_key("skip_stages");
+                if op_stage_idx != Some(cs) && !is_split_global {
+                    continue;
+                }
+            }
+            let (_, cand_mask) = parse_profile_outside_sides_mask(cand);
+            if !(0..4).all(|i| !op_mask[i] || cand_mask[i]) {
+                continue;
+            }
+            let c_lw = q_opt(cand.fields.get("leave_wall")).unwrap_or(0.0).max(0.0);
+            let c_zt = q_opt(cand.fields.get("z_top")).unwrap_or(0.0);
+            let c_zb = q_opt(cand.fields.get("z_bottom"))
+                .or_else(|| q_opt(cand.fields.get("depth")).map(|d| c_zt - d.abs()))
+                .unwrap_or(-10.0);
+            hist.push((c_lw, c_zt, c_zb));
+        }
+    }
+
+    if hist.is_empty() {
+        return None;
+    }
+
+    let mut cands: Vec<f64> = hist.iter().map(|&(lw, _, _)| lw).collect();
+    cands.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    cands.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+
+    for cand_lw in cands {
+        let mut spans: Vec<(f64, f64)> = hist
+            .iter()
+            .filter(|&&(lw, _, _)| lw <= cand_lw + 1e-6)
+            .map(|&(_, zt, zb)| (zb.min(zt), zt.max(zb)))
+            .collect();
+        spans.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        let mut covered_hi = target_lo;
+        for (lo, hi) in spans {
+            if hi < target_lo - 1e-4 {
+                continue;
+            }
+            if lo > covered_hi + 1e-4 {
+                break;
+            }
+            if hi > covered_hi {
+                covered_hi = hi;
+            }
+            if covered_hi >= target_hi - 1e-4 {
+                return Some(cand_lw);
+            }
+        }
+    }
+    None
+}
+
+/// Compute exact maximum outside radial stock overhang (mm) between raw/live stock and
+/// `contour + leave_wall`, capped by explicit `radial_stock` if given.
+pub fn profile_outside_overhang_mm(
+    prog: &ExpandedProgram,
+    setup: Option<&ExpandedSetup>,
+    op: &ExpandedOp,
+    prev_cleared_lw: Option<f64>,
+) -> f64 {
+    if op.kind != "profile_outside" {
+        return 0.0;
+    }
+    let leave_w = q_opt(op.fields.get("leave_wall")).unwrap_or(0.0).max(0.0);
+    let explicit_rs = q_opt(op.fields.get("radial_stock")).filter(|&v| v >= 0.0);
+    let strategy = parse_profile_strategy(op.fields.get("strategy")).unwrap_or(ProfileStrategy::Auto);
+    let cname_opt = op.fields.get("contour").and_then(EvalVal::as_str);
+
+    if let (Some(st), Some(cn)) = (setup, cname_opt) {
+        if contour_is_pocket_island_in_setup(st, cn) {
+            return 0.0;
+        }
+    }
+
+    if let Some(prev_lw) = prev_cleared_lw {
+        let live = (prev_lw - leave_w).max(0.0);
+        return explicit_rs.map_or(live, |rs| live.min(rs));
+    }
+
+    let stock_box = setup
+        .and_then(|st| resolve_setup_stock_box_2d(prog, st, None))
+        .or_else(|| match prog.stock.get("size") {
+            Some(EvalVal::Tuple(t)) if t.len() >= 2 => {
+                let sx = t[0].as_qty().map(|q| q.value).unwrap_or(0.0);
+                let sy = t[1].as_qty().map(|q| q.value).unwrap_or(0.0);
+                if sx > 0.1 && sy > 0.1 {
+                    Some(StockBox2D {
+                        x_min: -sx * 0.5,
+                        x_max: sx * 0.5,
+                        y_min: -sy * 0.5,
+                        y_max: sy * 0.5,
+                    })
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        });
+
+    let Some(sb) = stock_box else {
+        return explicit_rs.unwrap_or(0.0);
+    };
+    let Some(cont) = cname_opt.and_then(|n| prog.contours.get(n)) else {
+        return explicit_rs.unwrap_or(0.0);
+    };
+    if contour_is_pre_offset(cont) {
+        return explicit_rs.unwrap_or(0.0);
+    }
+
+    let sx = (sb.x_max - sb.x_min).abs();
+    let sy = (sb.y_max - sb.y_min).abs();
+    let (sides_all, sides_mask) = parse_profile_outside_sides_mask(op);
+    let is_cyl_stock = prog
+        .stock
+        .get("orientation")
+        .and_then(EvalVal::as_str)
+        .is_some_and(|o| o == "spindle_axis_along_x")
+        || prog
+            .stock
+            .get("form")
+            .and_then(EvalVal::as_str)
+            .is_some_and(|f| matches!(f, "round_bar" | "cylinder" | "cylinder_x"));
+    let axis_aligned = op.transform.b.abs() < 1e-6 && op.transform.c.abs() < 1e-6;
+
+    let mut raw_max_over = 0.0_f64;
+    let mut matched_primitive = false;
+    for it in &cont.items {
+        if it.kind == "rect" && axis_aligned {
+            matched_primitive = true;
+            let (cx, cy) = tuple_xy(it.fields.get("center")).unwrap_or((0.0, 0.0));
+            let (w, h) = tuple_xy(it.fields.get("size")).unwrap_or((0.0, 0.0));
+            let (wcx, wcy) = op.transform.apply_xy(cx, cy);
+            let w_world = w * op.transform.a.abs();
+            let h_world = h * op.transform.d.abs();
+            if w_world < sx * 0.5
+                && h_world < sy * 0.5
+                && strategy != ProfileStrategy::Hem
+                && explicit_rs.is_none()
+            {
+                continue;
+            }
+            let cr = q_opt(op.fields.get("corner_rad"))
+                .unwrap_or_else(|| q_or(it.fields.get("corner_rad"), 0.0))
+                .max(0.0);
+            let over_x_pos = (sb.x_max - (wcx + w_world * 0.5) - leave_w).max(0.0);
+            let over_x_neg = ((wcx - w_world * 0.5) - sb.x_min - leave_w).max(0.0);
+            let over_y_pos = (sb.y_max - (wcy + h_world * 0.5) - leave_w).max(0.0);
+            let over_y_neg = ((wcy - h_world * 0.5) - sb.y_min - leave_w).max(0.0);
+
+            if sides_all {
+                let wall_over = over_x_pos
+                    .max(over_x_neg)
+                    .max(over_y_pos)
+                    .max(over_y_neg);
+                let hx_in = (w_world * 0.5 - cr).max(0.0);
+                let hy_in = (h_world * 0.5 - cr).max(0.0);
+                let corner_checks = [
+                    ((sb.x_max - (wcx + hx_in)).max(0.0), (sb.y_max - (wcy + hy_in)).max(0.0)),
+                    ((sb.x_max - (wcx + hx_in)).max(0.0), ((wcy - hy_in) - sb.y_min).max(0.0)),
+                    (((wcx - hx_in) - sb.x_min).max(0.0), ((wcy - hy_in) - sb.y_min).max(0.0)),
+                    (((wcx - hx_in) - sb.x_min).max(0.0), (sb.y_max - (wcy + hy_in)).max(0.0)),
+                ];
+                let corner_over = corner_checks
+                    .into_iter()
+                    .map(|(dx_c, dy_c)| (dx_c.hypot(dy_c) - (cr + leave_w)).max(0.0))
+                    .fold(0.0_f64, f64::max);
+                raw_max_over = raw_max_over.max(wall_over.max(corner_over));
+            } else {
+                let mut side_over = 0.0_f64;
+                if sides_mask[0] {
+                    side_over = side_over.max(over_y_neg);
+                }
+                if sides_mask[1] {
+                    side_over = side_over.max(over_x_neg);
+                }
+                if sides_mask[2] {
+                    side_over = side_over.max(over_y_pos);
+                }
+                if sides_mask[3] {
+                    side_over = side_over.max(over_x_pos);
+                }
+                if cr > 0.01 {
+                    let dx_c = ((sb.x_max - wcx) - (w_world * 0.5 - cr))
+                        .max((wcx - sb.x_min) - (w_world * 0.5 - cr))
+                        .max(0.0);
+                    let dy_c = ((sb.y_max - wcy) - (h_world * 0.5 - cr))
+                        .max((wcy - sb.y_min) - (h_world * 0.5 - cr))
+                        .max(0.0);
+                    let corner_over = (dx_c.hypot(dy_c) - (cr + leave_w)).max(0.0);
+                    side_over = side_over.max(corner_over);
+                }
+                raw_max_over = raw_max_over.max(side_over);
+            }
+        } else if it.kind == "circle" {
+            matched_primitive = true;
+            let (cx, cy) = tuple_xy(it.fields.get("center")).unwrap_or((0.0, 0.0));
+            let dia = q_or(it.fields.get("dia"), 20.0);
+            let (wcx, wcy) = op.transform.apply_xy(cx, cy);
+            let scale = op.transform.a.hypot(op.transform.c);
+            let r = (dia * 0.5 * scale).max(0.5);
+            if 2.0 * r < sx * 0.5
+                && 2.0 * r < sy * 0.5
+                && strategy != ProfileStrategy::Hem
+                && explicit_rs.is_none()
+            {
+                continue;
+            }
+            let raw_over = if is_cyl_stock {
+                let hx_raw = sx * 0.5;
+                let hy_raw = sy * 0.5;
+                (wcx.hypot(wcy) + hx_raw.max(hy_raw) - r).max(0.0)
+            } else {
+                let raw_corners = [
+                    (sb.x_max, sb.y_max),
+                    (sb.x_max, sb.y_min),
+                    (sb.x_min, sb.y_min),
+                    (sb.x_min, sb.y_max),
+                ];
+                let max_corner_dist = raw_corners
+                    .into_iter()
+                    .map(|(rx, ry)| (rx - wcx).hypot(ry - wcy))
+                    .fold(0.0_f64, f64::max);
+                (max_corner_dist - r).max(0.0)
+            };
+            raw_max_over = raw_max_over.max((raw_over - leave_w).max(0.0));
+        }
+    }
+
+    if !matched_primitive {
+        if let Some(poly) = contour_to_polygon(cont) {
+            let poly_world: Vec<(f64, f64)> = poly
+                .into_iter()
+                .map(|(x, y)| op.transform.apply_xy(x, y))
+                .collect();
+            if let Some((x0, x1, y0, y1)) = polygon_bounds(&poly_world) {
+                let w = x1 - x0;
+                let h = y1 - y0;
+                let stock_area = (sx * sy).max(1.0);
+                let is_outer_footprint = (w >= sx * 0.65 && h >= sy * 0.65)
+                    || (w * h >= stock_area * 0.50)
+                    || strategy == ProfileStrategy::Hem
+                    || explicit_rs.is_some();
+                if is_outer_footprint && poly_world.len() >= 3 {
+                    let dist_to_poly_boundary = |px: f64, py: f64| -> f64 {
+                        let mut best_sq = f64::INFINITY;
+                        let n = poly_world.len();
+                        for i in 0..n {
+                            let (ax, ay) = poly_world[i];
+                            let (bx, by) = poly_world[(i + 1) % n];
+                            let dx = bx - ax;
+                            let dy = by - ay;
+                            let len_sq = dx * dx + dy * dy;
+                            let t = if len_sq > 1e-12 {
+                                (((px - ax) * dx + (py - ay) * dy) / len_sq).clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            };
+                            let cx = ax + t * dx;
+                            let cy = ay + t * dy;
+                            let d_sq = (px - cx) * (px - cx) + (py - cy) * (py - cy);
+                            if d_sq < best_sq {
+                                best_sq = d_sq;
+                            }
+                        }
+                        best_sq.sqrt()
+                    };
+                    let mut max_d = 0.0_f64;
+                    let steps = 12usize;
+                    let cyl_r = (sx * 0.5).max(sy * 0.5);
+                    for iy in 0..=steps {
+                        let fy = (iy as f64) / (steps as f64);
+                        let py = sb.y_min + (sb.y_max - sb.y_min) * fy;
+                        for ix in 0..=steps {
+                            let fx = (ix as f64) / (steps as f64);
+                            let px = sb.x_min + (sb.x_max - sb.x_min) * fx;
+                            if is_cyl_stock && px.hypot(py) > cyl_r + 1e-6 {
+                                continue;
+                            }
+                            if !point_inside_polygon((px, py), &poly_world) {
+                                max_d = max_d.max(dist_to_poly_boundary(px, py));
+                            }
+                        }
+                    }
+                    raw_max_over = (max_d - leave_w).max(0.0);
+                }
+            }
+        }
+    }
+
+    match explicit_rs {
+        Some(rs) if raw_max_over > 1e-4 => raw_max_over.min(rs),
+        Some(rs) => rs,
+        None => raw_max_over,
+    }
+}
+
+/// Returns `true` when `auto_params` should select Deep-Flute HEM Outside-In Peeling for this
+/// `profile_outside` op.
+pub fn should_auto_hem_profile_outside(
+    op: &ExpandedOp,
+    tool: &HashMap<String, EvalVal>,
+    tdia: f64,
+    cut_span_z: Option<f64>,
+    outer_overhang_mm: f64,
+) -> bool {
+    if op.kind != "profile_outside" || tdia <= 0.5 || !tool_is_solid_endmill(tool) {
+        return false;
+    }
+    let strategy = parse_profile_strategy(op.fields.get("strategy")).unwrap_or(ProfileStrategy::Auto);
+    if strategy == ProfileStrategy::Conventional {
+        return false;
+    }
+    let explicit_ae_frac = op.fields.get("step_over").and_then(EvalVal::as_qty).and_then(|q| {
+        match q.dimension {
+            Dimension::Percent => Some(q.value / 100.0),
+            Dimension::Length => Some(q.value / tdia.max(0.5)),
+            _ => None,
+        }
+    });
+    match strategy {
+        ProfileStrategy::Hem => explicit_ae_frac.is_none_or(|f| f <= 0.25 + 1e-6),
+        ProfileStrategy::Auto => {
+            // Critical finishing-skim guard: thin wall skims (<= 0.15*D) stay clean single-pass finish!
+            if outer_overhang_mm <= 0.15 * tdia + 1e-6 {
+                return false;
+            }
+            let is_thick_axial =
+                cut_span_z.is_some_and(|z| z >= 3.0 - 1e-6 && z >= 0.40 * tdia - 1e-6);
+            let has_substantial_stock = outer_overhang_mm >= 0.25 * tdia - 1e-6;
+            is_thick_axial
+                && has_substantial_stock
+                && explicit_ae_frac.is_none_or(|f| f <= 0.22 + 1e-6)
+        }
+        ProfileStrategy::Conventional => false,
+    }
+}
+
+/// Resolved Deep-Flute HEM Outside-In Peel configuration for a solid-endmill `profile_outside` op.
+#[derive(Debug, Clone, Copy)]
+pub struct HemProfileOutsideConfig {
+    pub strategy: ProfileStrategy,
+    pub effective_ae_mm: f64,
+    pub outer_overhang_mm: f64,
+    pub chip_thinning: bool,
+    pub rct_factor: f64,
+    pub max_feed_mm_min: f64,
+    pub linear_cut_feed: f64,
+    pub reposition_feed: f64,
+    pub reentry_feed: f64,
+}
+
+/// Resolve Deep-Flute HEM Outside-In Peel configuration for a `profile_outside` op when active.
+///
+/// Active for solid endmills when `strategy != conventional` AND:
+/// - `strategy == hem` (with radial engagement `<= 45% D`), OR
+/// - `strategy == auto` with substantial outer radial stock (`>= 0.25*D`, never finishing skims
+///   `<= 0.15*D`), low radial step-over (`ae <= 22% D`), and deep axial engagement (`ap >= 0.40*D`
+///   and `cut_span_z >= 3.0mm`).
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_hem_profile_outside_config(
+    prog: &ExpandedProgram,
+    setup: Option<&ExpandedSetup>,
+    op: &ExpandedOp,
+    tool: &HashMap<String, EvalVal>,
+    nominal_feed: f64,
+    resolved_rpm: Option<f64>,
+    prev_cleared_lw: Option<f64>,
+) -> Option<HemProfileOutsideConfig> {
+    if op.kind != "profile_outside" || !tool_is_solid_endmill(tool) {
+        return None;
+    }
+    let strategy = parse_profile_strategy(op.fields.get("strategy")).unwrap_or(ProfileStrategy::Auto);
+    if strategy == ProfileStrategy::Conventional {
+        return None;
+    }
+    let tdia = q_or(tool.get("dia"), 12.0).max(0.5);
+    let z_top = q_or(op.fields.get("z_top"), 0.0);
+    let z_bot = q_opt(op.fields.get("z_bottom"))
+        .or_else(|| q_opt(op.fields.get("depth")).map(|d| z_top - d.abs()))
+        .unwrap_or(-10.0);
+    let cut_span_z = (z_top - z_bot).abs();
+    let step_down = q_or(op.fields.get("step_down"), cut_span_z.max(0.1)).max(0.1);
+    let actual_max_ap = step_down.min(cut_span_z.max(0.1));
+
+    let outer_overhang_mm = profile_outside_overhang_mm(prog, setup, op, prev_cleared_lw);
+    let hem_default_pct = profile_outside_hem_default_ae_pct(&prog.material);
+
+    let effective_ae_mm = match op.fields.get("step_over").and_then(EvalVal::as_qty) {
+        Some(q) if q.dimension == Dimension::Percent => {
+            (tdia * (q.value.clamp(5.0, 95.0) / 100.0)).max(0.2)
+        }
+        Some(q) if q.dimension == Dimension::Length => q.value.clamp(0.2, tdia * 0.95),
+        _ => {
+            if strategy == ProfileStrategy::Hem {
+                (tdia * (hem_default_pct / 100.0)).max(0.2)
+            } else {
+                // Without explicit/auto step_over under `auto`, conventional outer roughing defaults
+                // to 25% (stainless) / 35% (steel) / 45% (aluminum) — never falsely activates HEM.
+                let env = crate::turning_geom::material_cutting_envelope(&prog.material);
+                let mech = crate::turning_geom::material_mechanics(&prog.material);
+                let conv_frac = if env.work_hardening {
+                    0.25
+                } else if mech.name.contains("Steel") || mech.name.contains("Iron") {
+                    0.35
+                } else {
+                    0.45
+                };
+                (tdia * conv_frac).max(0.2)
+            }
+        }
+    };
+
+    let active = match strategy {
+        ProfileStrategy::Hem => effective_ae_mm <= tdia * 0.45 + 1e-6,
+        ProfileStrategy::Auto => {
+            outer_overhang_mm >= tdia * 0.25 - 1e-6
+                && effective_ae_mm <= tdia * 0.22 + 1e-6
+                && actual_max_ap >= tdia * 0.40 - 1e-6
+                && cut_span_z >= 3.0 - 1e-6
+        }
+        ProfileStrategy::Conventional => false,
+    };
+    if !active {
+        return None;
+    }
+
+    let chip_thinning = op
+        .fields
+        .get("chip_thinning")
+        .and_then(EvalVal::as_bool)
+        .unwrap_or(true);
+    let rct_factor = if chip_thinning {
+        compute_rct_factor(effective_ae_mm, tdia)
+    } else {
+        1.0
+    };
+    let max_feed_mm_min = resolve_max_feed_mm_min(prog, tool, resolved_rpm);
+    let linear_cut_feed =
+        (((nominal_feed * rct_factor).min(max_feed_mm_min)) * 10.0).round() / 10.0;
+    let max_feed_cap = max_feed_mm_min.min(6000.0);
+    let reposition_feed = (((nominal_feed * 3.0)
+        .max(linear_cut_feed * 1.5)
+        .max(3000.0)
+        .min(max_feed_cap))
+        * 10.0)
+        .round()
+        / 10.0;
+    let reentry_feed = ((nominal_feed.max(400.0).min(max_feed_mm_min).min(2500.0)) * 10.0).round() / 10.0;
+
+    Some(HemProfileOutsideConfig {
+        strategy,
+        effective_ae_mm,
+        outer_overhang_mm,
+        chip_thinning,
+        rct_factor,
+        max_feed_mm_min,
+        linear_cut_feed,
+        reposition_feed,
+        reentry_feed,
+    })
+}
+
 /// Returns `true` when `tool` is an indexable face mill / shell mill / fly cutter (not a solid endmill).
 pub fn tool_is_indexable_face_mill(tool: &HashMap<String, EvalVal>) -> bool {
     let ttype = tool

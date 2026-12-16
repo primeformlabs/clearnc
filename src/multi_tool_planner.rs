@@ -152,9 +152,10 @@ pub fn is_compatible_multi_tool_type(ttype: &str) -> bool {
     is_compatible_face_cutter_type(ttype) || is_compatible_endmill_type(ttype)
 }
 
-/// Returns `true` when `op` is a `pocket` or `level_rough` carrying a multi-tool `tools` field.
+/// Returns `true` when `op` is a `pocket`, `level_rough`, or `profile_outside` carrying a multi-tool `tools` field.
 pub fn is_multi_tool_op(op: &ExpandedOp) -> bool {
-    matches!(op.kind.as_str(), "pocket" | "level_rough") && op.fields.contains_key("tools")
+    matches!(op.kind.as_str(), "pocket" | "level_rough" | "profile_outside")
+        && op.fields.contains_key("tools")
 }
 
 // ============================================================================
@@ -508,10 +509,15 @@ fn plan_single_multi_tool_op(
             (cname, cont, true)
         }
         None => {
+            let field_name = if op.kind == "profile_outside" {
+                "contour"
+            } else {
+                "boundary"
+            };
             report.add_error(
                 "CNC-M15",
                 "multi_tool_missing_boundary",
-                format!("Operation '{}' with 'tools' requires a 'boundary' contour.", op.kind),
+                format!("Operation '{}' with 'tools' requires a '{field_name}' contour.", op.kind),
                 Some(op.span),
                 Some(s_title),
                 Some(st_title),
@@ -591,6 +597,29 @@ fn plan_single_multi_tool_op(
             decl_order: *decl_order_map.get(name.as_str()).unwrap_or(&999),
             raw: tmap.clone(),
         });
+    }
+
+    if op.kind == "profile_outside" {
+        return plan_multi_tool_profile_outside(
+            prog,
+            setup,
+            op,
+            machine,
+            policy,
+            want_finish,
+            stock_box,
+            boundary_name,
+            &boundary_cont,
+            z_top,
+            z_bottom,
+            rough_leave_wall,
+            user_leave_floor,
+            finish_leave_floor,
+            cut_depth_mm,
+            full_depth_mm,
+            &candidates,
+            report,
+        );
     }
 
     // 8. Build exact 2D target polygon P = (boundary \ islands) ∩ stock_box
@@ -1391,6 +1420,463 @@ fn plan_single_multi_tool_op(
                     rough_target_area_mm2,
                     cut_depth_mm,
                     general_open.any(),
+                    false,
+                    &phys_ctx,
+                );
+                r1((single_rough + extra_finish_time_s).max(est_total_time_s))
+            }
+            None => est_total_time_s,
+        }
+    };
+    let time_saved_s = r1((est_single_tool_time_s - est_total_time_s).max(0.0));
+
+    let summary = MultiToolPlanSummary {
+        source_line: op.span.line,
+        setup_name: setup.title.clone(),
+        step_title: op.step_title.clone(),
+        boundary: boundary_name,
+        policy: policy.as_str().to_string(),
+        depth_mm: r2(full_depth_mm),
+        total_volume_cm3: r2(total_volume_cm3),
+        dispatched,
+        skipped,
+        est_total_time_s,
+        est_single_tool_time_s,
+        time_saved_s,
+    };
+
+    Some((sub_ops, summary))
+}
+
+/// Multi-tool planner for `profile_outside` (`tools: [...]` or `tools: auto`):
+/// computes exact removable exterior radial stock `stock_rect \ (contour + leave_wall)`,
+/// dispatches the largest eligible HEM endmill to peel heavy outside stock, dispatches
+/// smaller endmill(s) only when concave outside corners leave real geometric cusps, and
+/// appends a clean `profile_outside` wall finish pass (`leave_wall: 0mm, comp_mode: wear`)
+/// when `finish: true`.
+#[allow(clippy::too_many_arguments)]
+fn plan_multi_tool_profile_outside(
+    prog: &ExpandedProgram,
+    setup: &ExpandedSetup,
+    op: &ExpandedOp,
+    machine: Option<&MachineProfile>,
+    policy: MultiToolPolicy,
+    want_finish: bool,
+    stock_box: Option<StockBox2D>,
+    boundary_name: String,
+    boundary_cont: &EvaluatedContour,
+    z_top: f64,
+    z_bottom: f64,
+    rough_leave_wall: f64,
+    user_leave_floor: f64,
+    finish_leave_floor: f64,
+    cut_depth_mm: f64,
+    full_depth_mm: f64,
+    candidates: &[CandidateTool],
+    report: &mut ValidationReport,
+) -> Option<(Vec<ExpandedOp>, MultiToolPlanSummary)> {
+    let s_title = setup.title.as_str();
+    let st_title = op.step_title.as_str();
+
+    let Some(sb) = stock_box else {
+        report.add_error(
+            "CNC-M15",
+            "multi_tool_missing_stock",
+            "Multi-tool 'profile_outside' requires a rectangular stock block to compute removable exterior stock.",
+            Some(op.span),
+            Some(s_title),
+            Some(st_title),
+            None,
+        );
+        return None;
+    };
+
+    let contour_world_pts = high_res_contour_world_pts(boundary_cont, &op.transform)?;
+    let contour_region = region_from_contour(contour_from_mm(&contour_world_pts));
+    if contour_region.is_empty() {
+        report.add_error(
+            "CNC-M15",
+            "multi_tool_empty_boundary",
+            format!("Contour '{}' has zero area.", boundary_name),
+            Some(op.span),
+            Some(s_title),
+            Some(st_title),
+            None,
+        );
+        return None;
+    }
+
+    let stock_reg = rect_region(sb.x_min, sb.y_min, sb.x_max, sb.y_max);
+    let part_with_alw = if rough_leave_wall > 1e-4 {
+        dilate_region(&contour_region, rough_leave_wall)
+    } else {
+        contour_region.clone()
+    };
+
+    let mut target_p = diff_shapes(&stock_reg, &contour_region);
+    let mut rough_target_p = diff_shapes(&stock_reg, &part_with_alw);
+
+    // Honor partial `sides:` selection if specified.
+    let (sides_all, sides_mask) = crate::adaptive_mill::parse_profile_outside_sides_mask(op);
+    if !sides_all {
+        if let Some((bx0, bx1, by0, by1)) = polygon_bounds(&contour_world_pts) {
+            let mut side_regions: Vec<IntRegion> = Vec::new();
+            if sides_mask[0] && by0 > sb.y_min + 1e-3 {
+                side_regions.push(rect_region(sb.x_min, sb.y_min, sb.x_max, by0));
+            }
+            if sides_mask[1] && bx0 > sb.x_min + 1e-3 {
+                side_regions.push(rect_region(sb.x_min, sb.y_min, bx0, sb.y_max));
+            }
+            if sides_mask[2] && sb.y_max > by1 + 1e-3 {
+                side_regions.push(rect_region(sb.x_min, by1, sb.x_max, sb.y_max));
+            }
+            if sides_mask[3] && sb.x_max > bx1 + 1e-3 {
+                side_regions.push(rect_region(bx1, sb.y_min, sb.x_max, sb.y_max));
+            }
+            if !side_regions.is_empty() {
+                let side_clip = union_many_shapes(&side_regions);
+                target_p = intersect_shapes(&target_p, &side_clip);
+                rough_target_p = intersect_shapes(&rough_target_p, &side_clip);
+            }
+        }
+    }
+
+    let total_area_mm2 = region_area_mm2(&target_p);
+    if total_area_mm2 < 1.0 {
+        report.add_error(
+            "CNC-M15",
+            "multi_tool_empty_target",
+            format!(
+                "Target outer profile '{}' has negligible removable exterior stock ({total_area_mm2:.2} mm²).",
+                boundary_name
+            ),
+            Some(op.span),
+            Some(s_title),
+            Some(st_title),
+            None,
+        );
+        return None;
+    }
+    let rough_target_area_mm2 = region_area_mm2(&rough_target_p).max(1.0);
+    let total_volume_cm3 = (total_area_mm2 * full_depth_mm) / 1000.0;
+
+    // Evaluate candidate cutters for exterior profiling
+    let mut skipped: Vec<MultiToolSkipEntry> = Vec::new();
+    let mut eligible_endmills: Vec<(usize, IntRegion, f64)> = Vec::new();
+    let mut finish_eligible_endmills: Vec<usize> = Vec::new();
+
+    for (idx, cand) in candidates.iter().enumerate() {
+        if cand.reach_mm + 1e-4 < cut_depth_mm {
+            skipped.push(MultiToolSkipEntry {
+                tool: cand.name.clone(),
+                tool_type: cand.tool_type.clone(),
+                dia_mm: r2(cand.dia_mm),
+                reason: format!(
+                    "reach {:.1}mm < cut depth {:.1}mm",
+                    cand.reach_mm, cut_depth_mm
+                ),
+            });
+            continue;
+        }
+        if cand.is_face_mill {
+            skipped.push(MultiToolSkipEntry {
+                tool: cand.name.clone(),
+                tool_type: cand.tool_type.clone(),
+                dia_mm: r2(cand.dia_mm),
+                reason: "Indexable face mill not eligible for outer contour profiling — solid endmill required"
+                    .to_string(),
+            });
+            continue;
+        }
+
+        let pad = (cand.radius_mm * 2.5 + 25.0).max(40.0);
+        let outer_box = rect_region(
+            sb.x_min - pad,
+            sb.y_min - pad,
+            sb.x_max + pad,
+            sb.y_max + pad,
+        );
+        let outer_ext = diff_shapes(&outer_box, &part_with_alw);
+        let centers = erode_region(&outer_ext, cand.radius_mm);
+        let reachable = if region_area_mm2(&centers) < 1e-4 {
+            Vec::new()
+        } else {
+            let swept = dilate_region(&centers, cand.radius_mm);
+            intersect_shapes(&swept, &rough_target_p)
+        };
+        let reach_area = region_area_mm2(&reachable);
+        if reach_area < 1.0 {
+            skipped.push(MultiToolSkipEntry {
+                tool: cand.name.clone(),
+                tool_type: cand.tool_type.clone(),
+                dia_mm: r2(cand.dia_mm),
+                reason: format!(
+                    "Ø{:.1}mm cutter cannot reach exterior stock around contour '{}'",
+                    cand.dia_mm, boundary_name
+                ),
+            });
+            continue;
+        }
+        eligible_endmills.push((idx, reachable, reach_area));
+        if cand.reach_mm + 1e-4 >= full_depth_mm {
+            finish_eligible_endmills.push(idx);
+        }
+    }
+
+    if eligible_endmills.is_empty() {
+        let reasons: Vec<String> = skipped
+            .iter()
+            .map(|s| format!("{}: {}", s.tool, s.reason))
+            .collect();
+        report.add_error(
+            "CNC-M15",
+            "multi_tool_no_eligible_tools",
+            format!(
+                "No candidate solid endmill in 'profile_outside' is eligible for contour '{}' (depth {:.1}mm): {}.",
+                boundary_name,
+                cut_depth_mm,
+                reasons.join("; ")
+            ),
+            Some(op.span),
+            Some(s_title),
+            Some(st_title),
+            Some("Add a solid endmill with sufficient reach to profile this outer contour."),
+        );
+        return None;
+    }
+
+    // Sort eligible endmills largest diameter -> smallest diameter
+    eligible_endmills.sort_by(|a, b| {
+        let ca = &candidates[a.0];
+        let cb = &candidates[b.0];
+        cb.dia_mm
+            .total_cmp(&ca.dia_mm)
+            .then_with(|| {
+                let a_rough = ca.tool_type == "roughing_end_mill";
+                let b_rough = cb.tool_type == "roughing_end_mill";
+                b_rough.cmp(&a_rough)
+            })
+            .then_with(|| ca.decl_order.cmp(&cb.decl_order))
+    });
+
+    let phys_ctx = PhysicsContext::new(prog, setup, op, machine);
+    let chosen_plan = build_endmill_plan(
+        candidates,
+        &eligible_endmills,
+        None,
+        rough_target_area_mm2,
+        cut_depth_mm,
+        true,
+        &phys_ctx,
+    );
+
+    // Optional finish wall tool when `finish: true`
+    let finish_tool_idx: Option<usize> = if want_finish {
+        let mut fin_cands = finish_eligible_endmills;
+        fin_cands.sort_by(|&a, &b| {
+            let ca = &candidates[a];
+            let cb = &candidates[b];
+            ca.dia_mm
+                .total_cmp(&cb.dia_mm)
+                .then_with(|| {
+                    let a_fin = ca.tool_type != "roughing_end_mill";
+                    let b_fin = cb.tool_type != "roughing_end_mill";
+                    b_fin.cmp(&a_fin)
+                })
+                .then_with(|| ca.decl_order.cmp(&cb.decl_order))
+        });
+        fin_cands.first().copied()
+    } else {
+        None
+    };
+
+    for (em_idx, reason) in &chosen_plan.skipped_endmills {
+        if finish_tool_idx == Some(*em_idx) {
+            continue;
+        }
+        let ec = &candidates[*em_idx];
+        skipped.push(MultiToolSkipEntry {
+            tool: ec.name.clone(),
+            tool_type: ec.tool_type.clone(),
+            dia_mm: r2(ec.dia_mm),
+            reason: reason.replace("pocket geometry", "outer contour geometry"),
+        });
+    }
+
+    let user_explicit_conventional = matches!(
+        crate::adaptive_mill::parse_profile_strategy(op.fields.get("strategy")),
+        Ok(crate::adaptive_mill::ProfileStrategy::Conventional)
+    );
+
+    let mut sub_ops: Vec<ExpandedOp> = Vec::new();
+    let mut dispatched: Vec<MultiToolDispatchEntry> = Vec::new();
+    let mut last_tool_name: Option<String> = None;
+    let mut prev_em_rad: Option<f64> = None;
+
+    for (step_i, em_step) in chosen_plan.endmill_steps.iter().enumerate() {
+        let em = &candidates[em_step.tool_idx];
+        let vol_pct = (em_step.delta_area_mm2 / rough_target_area_mm2 * 100.0).clamp(0.0, 100.0);
+
+        let mut em_op = clone_clean_base_op(op, "profile_outside");
+        em_op.fields.insert("tool".into(), EvalVal::Ident(em.name.clone()));
+        em_op
+            .fields
+            .insert("contour".into(), EvalVal::Ident(boundary_name.clone()));
+        em_op.fields.remove("boundary");
+        em_op.fields.insert("z_top".into(), EvalVal::Qty(Quantity::mm(r3(z_top))));
+        em_op
+            .fields
+            .insert("z_bottom".into(), EvalVal::Qty(Quantity::mm(r3(z_bottom))));
+        em_op.fields.remove("depth");
+        em_op.fields.insert(
+            "leave_wall".into(),
+            EvalVal::Qty(Quantity::mm(r3(rough_leave_wall))),
+        );
+        em_op.fields.insert(
+            "leave_floor".into(),
+            EvalVal::Qty(Quantity::mm(r3(user_leave_floor))),
+        );
+
+        if step_i == 0 {
+            if !user_explicit_conventional {
+                em_op
+                    .fields
+                    .insert("strategy".into(), EvalVal::Ident("hem".into()));
+            }
+        } else {
+            // Concave outside corner rest-clearing pass: only clear the remaining corner cusp.
+            em_op.fields.remove("strategy");
+            if let Some(pr) = prev_em_rad {
+                let cusp_mm = ((pr - em.radius_mm) * 0.45 + 0.5).clamp(0.5, em.dia_mm * 0.5);
+                em_op
+                    .fields
+                    .insert("radial_stock".into(), EvalVal::Qty(Quantity::mm(r2(cusp_mm))));
+            }
+        }
+
+        let reason = if step_i == 0 {
+            format!(
+                "Primary HEM outside-in peeling ({:.1}% of outer stock volume)",
+                vol_pct
+            )
+        } else {
+            format!(
+                "Rest-clears concave outer corners ({:.1}% area, {:.1} mm²)",
+                vol_pct, em_step.delta_area_mm2
+            )
+        };
+
+        sub_ops.push(em_op);
+        last_tool_name = Some(em.name.clone());
+        prev_em_rad = Some(em.radius_mm);
+
+        dispatched.push(MultiToolDispatchEntry {
+            tool: em.name.clone(),
+            tool_type: em.tool_type.clone(),
+            dia_mm: r2(em.dia_mm),
+            role: em_step.role.to_string(),
+            volume_pct: r1(vol_pct),
+            est_time_s: r1(em_step.est_time_s),
+            reason,
+        });
+    }
+
+    // Optional clean finish wall pass (`finish: true`)
+    let mut extra_finish_time_s = 0.0;
+    let mut finish_tool_change_s = 0.0;
+    if let Some(fin_idx) = finish_tool_idx {
+        let fin = &candidates[fin_idx];
+        let mut fin_op = clone_clean_base_op(op, "profile_outside");
+        fin_op
+            .fields
+            .insert("tool".into(), EvalVal::Ident(fin.name.clone()));
+        fin_op
+            .fields
+            .insert("contour".into(), EvalVal::Ident(boundary_name.clone()));
+        fin_op.fields.remove("boundary");
+        fin_op.fields.remove("strategy");
+        fin_op.fields.remove("chip_thinning");
+        fin_op.fields.remove("step_over");
+        fin_op.fields.remove("step_down");
+        fin_op.fields.remove("speed");
+        fin_op.fields.remove("feed");
+        fin_op.fields.remove("radial_stock");
+        fin_op
+            .fields
+            .insert("z_top".into(), EvalVal::Qty(Quantity::mm(r3(z_top))));
+        fin_op
+            .fields
+            .insert("z_bottom".into(), EvalVal::Qty(Quantity::mm(r3(z_bottom))));
+        fin_op.fields.remove("depth");
+        fin_op
+            .fields
+            .insert("leave_wall".into(), EvalVal::Qty(Quantity::mm(0.0)));
+        fin_op.fields.insert(
+            "leave_floor".into(),
+            EvalVal::Qty(Quantity::mm(r3(finish_leave_floor))),
+        );
+        fin_op
+            .fields
+            .insert("comp_mode".into(), EvalVal::Ident("wear".into()));
+
+        let perim_mm = contour_perimeter_mm(&contour_world_pts);
+        let fin_time = estimate_finish_wall_time_s(fin, perim_mm, full_depth_mm, &phys_ctx);
+        extra_finish_time_s = fin_time;
+        if last_tool_name.as_deref() != Some(fin.name.as_str()) {
+            finish_tool_change_s = TOOL_CHANGE_PENALTY_S;
+        }
+
+        sub_ops.push(fin_op);
+        dispatched.push(MultiToolDispatchEntry {
+            tool: fin.name.clone(),
+            tool_type: fin.tool_type.clone(),
+            dia_mm: r2(fin.dia_mm),
+            role: "finish_wall".to_string(),
+            volume_pct: 0.0,
+            est_time_s: r1(fin_time),
+            reason: format!(
+                "Full-depth outer wall finish pass (leave_wall: 0mm, wear comp) clearing {:.2}mm allowance",
+                rough_leave_wall
+            ),
+        });
+    }
+
+    // Normalize roughing/rest volume_pct to ~100%
+    let rough_pct_sum: f64 = dispatched
+        .iter()
+        .filter(|d| d.role != "finish_wall")
+        .map(|d| d.volume_pct)
+        .sum();
+    if rough_pct_sum > 1e-3 && (rough_pct_sum - 100.0).abs() > 0.2 {
+        for d in &mut dispatched {
+            if d.role != "finish_wall" {
+                d.volume_pct = r1((d.volume_pct / rough_pct_sum) * 100.0);
+            }
+        }
+    }
+
+    let est_total_time_s = r1(chosen_plan.total_time_s + extra_finish_time_s + finish_tool_change_s);
+    let unique_rough_tools: usize = {
+        let mut s = HashSet::new();
+        for d in &dispatched {
+            if d.role != "finish_wall" {
+                s.insert(d.tool.as_str());
+            }
+        }
+        s.len()
+    };
+    let est_single_tool_time_s = if unique_rough_tools <= 1 && finish_tool_change_s < 1e-3 {
+        est_total_time_s
+    } else {
+        let smallest_rough_idx = finish_tool_idx
+            .or_else(|| chosen_plan.endmill_steps.last().map(|s| s.tool_idx));
+        match smallest_rough_idx {
+            Some(idx) => {
+                let single_rough = estimate_cut_time_s(
+                    &candidates[idx],
+                    rough_target_area_mm2,
+                    cut_depth_mm,
+                    true,
                     false,
                     &phys_ctx,
                 );

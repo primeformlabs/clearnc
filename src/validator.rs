@@ -215,7 +215,8 @@ pub(crate) fn allowed_op_keys(kind: &str) -> Option<&'static [&'static str]> {
             "stages", "skip_stages",
         ]),
         "profile_outside" => Some(&[
-            "tool", "contour", "path", "sides", "corner_rad", "z_top", "z_bottom", "depth", "step_down", "equal_z_steps", "step_over",
+            "tool", "tools", "optimize", "finish", "contour", "path", "sides", "corner_rad", "z_top", "z_bottom", "depth", "step_down", "equal_z_steps", "step_over",
+            "strategy", "chip_thinning",
             "radial_stock", "climb_only", "pattern",
             "leave_wall", "leave_floor", "lead_in", "lead_out", "finish_allowance",
             "entry", "helix_ramp",
@@ -225,6 +226,7 @@ pub(crate) fn allowed_op_keys(kind: &str) -> Option<&'static [&'static str]> {
         "profile_inside" => Some(&[
             "tool", "contour", "path", "from_tool", "prev_tool", "prev_tool_dia",
             "z_top", "z_bottom", "depth", "step_down", "equal_z_steps", "step_over",
+            "strategy", "chip_thinning",
             "climb_only", "pattern",
             "leave_wall", "leave_floor", "lead_in", "lead_out", "finish_allowance",
             "entry", "helix_ramp",
@@ -3949,6 +3951,21 @@ fn validate_common_op(
                     Some(s_title),
                     Some(st_title),
                     Some("Set strategy to 'auto' (default), 'conventional', or 'hem' (deep-flute side-facing for solid endmills)."),
+                );
+            }
+        } else if matches!(op.kind.as_str(), "profile_outside" | "profile_inside") {
+            if let Err(bad) = crate::adaptive_mill::parse_profile_strategy(Some(sv)) {
+                report.add_error(
+                    "CNC-U12",
+                    "invalid_profile_strategy",
+                    format!(
+                        "Operation '{}' has unknown strategy '{bad}'. Expected 'auto', 'conventional', or 'hem'.",
+                        op.kind
+                    ),
+                    Some(op.span),
+                    Some(s_title),
+                    Some(st_title),
+                    Some("Set strategy to 'auto' (default), 'conventional', or 'hem' (deep-flute HEM outside-in peeling for solid endmills)."),
                 );
             }
         } else if let Err(bad) = crate::adaptive_mill::parse_pocket_strategy(Some(sv)) {

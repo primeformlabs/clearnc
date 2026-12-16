@@ -233,8 +233,8 @@ pub fn apply_milling_auto_params(
         // Prior roughing pocket state per `(work_plane, contour_name)`.
         let mut prior_pockets: HashMap<(Option<String>, String), PriorPocketState> = HashMap::new();
 
-        for step in &mut setup.steps {
-            for op in &mut step.ops {
+        for (step_idx, step) in setup.steps.iter_mut().enumerate() {
+            for (op_idx, op) in step.ops.iter_mut().enumerate() {
                 let tool_name = op
                     .fields
                     .get("tool")
@@ -622,16 +622,55 @@ pub fn apply_milling_auto_params(
                         op, tool_map, tdia, cut_span_z,
                     );
 
+                let prof_strategy = if kind == "profile_outside" {
+                    crate::adaptive_mill::parse_profile_strategy(op.fields.get("strategy"))
+                        .unwrap_or(crate::adaptive_mill::ProfileStrategy::Auto)
+                } else {
+                    crate::adaptive_mill::ProfileStrategy::Auto
+                };
+                let prior_outside_lw = if kind == "profile_outside" {
+                    setup_snapshot.and_then(|st| {
+                        crate::adaptive_mill::prior_profile_outside_cleared_lw(
+                            st,
+                            op,
+                            Some((step_idx, op_idx)),
+                        )
+                    })
+                } else {
+                    None
+                };
+                let profile_outside_overhang = if kind == "profile_outside" {
+                    crate::adaptive_mill::profile_outside_overhang_mm(
+                        &prog_snapshot,
+                        setup_snapshot,
+                        op,
+                        prior_outside_lw,
+                    )
+                } else {
+                    0.0
+                };
+                let is_hem_profile_outside = kind == "profile_outside"
+                    && crate::adaptive_mill::should_auto_hem_profile_outside(
+                        op,
+                        tool_map,
+                        tdia,
+                        cut_span_z,
+                        profile_outside_overhang,
+                    );
+
                 if (wants_auto_secondary
                     || (kind == "face_mill"
                         && fm_strategy == crate::adaptive_mill::FaceMillStrategy::Hem
-                        && is_hem_face_mill))
+                        && is_hem_face_mill)
+                    || (kind == "profile_outside"
+                        && prof_strategy == crate::adaptive_mill::ProfileStrategy::Hem
+                        && is_hem_profile_outside))
                     && !op.fields.contains_key("step_over")
                     && !(kind == "surface_finish" && op.fields.contains_key("scallop"))
-                    && matches!(
+                    && (matches!(
                         kind.as_str(),
                         "face_mill" | "pocket" | "rest_pocket" | "level_rough" | "surface_finish"
-                    )
+                    ) || (kind == "profile_outside" && is_hem_profile_outside))
                 {
                     let mut pct = match kind.as_str() {
                         "face_mill" if is_hem_face_mill => {
@@ -644,6 +683,9 @@ pub fn apply_milling_auto_params(
                             }
                         }
                         "face_mill" => 75.0,
+                        "profile_outside" if is_hem_profile_outside => {
+                            crate::adaptive_mill::profile_outside_hem_default_ae_pct(&material)
+                        }
                         "pocket" if explicit_adaptive => {
                             if let Some(cap_mm) = crate::adaptive_mill::max_engagement_to_ae_mm(
                                 op.fields.get("max_engagement"),
@@ -729,6 +771,11 @@ pub fn apply_milling_auto_params(
                     let reason = if is_hem_face_mill {
                         format!(
                             "{pct_r:.0}% D deep-flute HEM side-facing radial stepover in {}",
+                            mech.name
+                        )
+                    } else if is_hem_profile_outside {
+                        format!(
+                            "{pct_r:.0}% D deep-flute HEM outside-in radial peel in {}",
                             mech.name
                         )
                     } else if explicit_adaptive {
@@ -865,7 +912,13 @@ pub fn apply_milling_auto_params(
                             }
                         }
                         "profile_outside" => {
-                            estimate_profile_outside_ae(op, &contours, &stock, tdia, Some(tool_map), mech.name)
+                            if profile_outside_overhang > 1e-4
+                                && profile_outside_overhang <= tdia * 0.15 + 1e-6
+                            {
+                                profile_outside_overhang.max(0.05)
+                            } else {
+                                estimate_profile_outside_ae(op, &contours, &stock, tdia, Some(tool_map), mech.name)
+                            }
                         }
                         "profile_inside" | "surface_finish" => prior_inside_ae.unwrap_or_else(|| {
                             q_val(op.fields.get("leave_wall"), &[Dimension::Length])
@@ -1045,14 +1098,28 @@ pub fn apply_milling_auto_params(
                     let is_pocket_low_ae_hem =
                         troch_peel_ae.is_some_and(|ae| ae <= hem_ae_thresh);
                     let is_hem_face_mill_ap = is_hem_face_mill && ae_mm <= tdia * 0.25 + 1e-6;
+                    let is_hem_profile_outside_ap =
+                        is_hem_profile_outside && ae_mm <= tdia * 0.25 + 1e-6;
+                    let is_light_outside_finish_skim = kind == "profile_outside"
+                        && !is_hem_profile_outside_ap
+                        && is_solid_em
+                        && prof_strategy != crate::adaptive_mill::ProfileStrategy::Conventional
+                        && profile_outside_overhang > 1e-4
+                        && profile_outside_overhang <= tdia * 0.15 + 1e-6
+                        && ae_mm <= tdia * 0.15 + 1e-6;
                     let is_low_ae_hem = is_pocket_low_ae_hem
                         || is_hem_face_mill_ap
+                        || is_hem_profile_outside_ap
+                        || is_light_outside_finish_skim
                         || prior_inside_ae.is_some_and(|ae| ae <= tdia * 0.15);
 
                     if is_hem_face_mill_ap {
                         let hem_cap = (flute_len * 0.85).min(tdia * 2.0);
                         ap_max = ap_max.max(hem_cap);
-                    } else if is_pocket_low_ae_hem && is_open_pocket {
+                    } else if (is_pocket_low_ae_hem && is_open_pocket)
+                        || is_hem_profile_outside_ap
+                        || is_light_outside_finish_skim
+                    {
                         let hem_cap = (flute_len * 0.85).min(tdia * 2.5);
                         ap_max = ap_max.max(hem_cap);
                     } else if is_low_ae_hem {
@@ -1091,7 +1158,11 @@ pub fn apply_milling_auto_params(
                     }
 
                     // Respect physical tool limits (`flute_len`, `max_doc`) and validator guards
-                    if is_hem_face_mill_ap || (is_pocket_low_ae_hem && is_open_pocket) {
+                    if is_hem_face_mill_ap
+                        || (is_pocket_low_ae_hem && is_open_pocket)
+                        || is_hem_profile_outside_ap
+                        || is_light_outside_finish_skim
+                    {
                         ap_max = ap_max.min((flute_len * 0.85).max(ap_min));
                     } else if kind != "face_mill" {
                         ap_max = ap_max.min((flute_len * 0.92).max(ap_min));
@@ -1135,8 +1206,10 @@ pub fn apply_milling_auto_params(
                         } else {
                             lerp(ap_min, ap_max, 0.50)
                         }
-                    } else if prior_inside_ae.is_some_and(|ae| ae <= tdia * 0.15) {
-                        // Post-pocket finish skim: full-flute pass up to ap_max!
+                    } else if prior_inside_ae.is_some_and(|ae| ae <= tdia * 0.15)
+                        || is_light_outside_finish_skim
+                    {
+                        // Post-pocket / light wall finish skim: full-flute pass up to ap_max!
                         if let Some(span) = cut_span_z {
                             if span <= ap_max {
                                 span
@@ -1146,6 +1219,27 @@ pub fn apply_milling_auto_params(
                             }
                         } else {
                             ap_max
+                        }
+                    } else if is_hem_profile_outside_ap {
+                        // Deep-flute HEM outside-in peeling evacuates chips directly into open air,
+                        // supporting full-flute deep passes (1.8xD flood, 2.0xD TSC) coupled to
+                        // <= 22 um distributed-flute deflection.
+                        let hem_target = if is_tsc { tdia * 2.0 } else { tdia * 1.8 };
+                        let base = hem_target.clamp(ap_min, ap_max);
+                        if let Some(span) = cut_span_z {
+                            if span <= ap_max && span <= base * 1.25 {
+                                span
+                            } else {
+                                let n = (span / (base * 1.10)).ceil().max(1.0);
+                                let eq = span / n;
+                                if eq >= ap_min && eq <= ap_max {
+                                    eq
+                                } else {
+                                    base
+                                }
+                            }
+                        } else {
+                            base
                         }
                     } else if is_pocket_low_ae_hem {
                         // Open/exposed HEM pockets evacuate chips straight off the open edge,
@@ -1213,11 +1307,18 @@ pub fn apply_milling_auto_params(
                                         && env.work_hardening
                                         && ae_mm <= tdia * 0.20 + 1e-6),
                             );
-                    let phys_rct = if is_hem_face_mill_ap || pocket_rct_active {
-                        crate::adaptive_mill::compute_rct_factor(ae_mm, tdia)
-                    } else {
-                        1.0
-                    };
+                    let profile_outside_rct_active = is_hem_profile_outside_ap
+                        && op
+                            .fields
+                            .get("chip_thinning")
+                            .and_then(EvalVal::as_bool)
+                            .unwrap_or(true);
+                    let phys_rct =
+                        if is_hem_face_mill_ap || pocket_rct_active || profile_outside_rct_active {
+                            crate::adaptive_mill::compute_rct_factor(ae_mm, tdia)
+                        } else {
+                            1.0
+                        };
                     let eff_vf_for_phys = chosen_vf_mm_min * phys_rct;
                     let power_limit_kw = machine_power_kw * 0.65;
                     let req_kw = turning_geom::estimate_milling_power_kw(
@@ -1317,14 +1418,24 @@ pub fn apply_milling_auto_params(
                     }
                     op.fields
                         .insert("step_down".into(), EvalVal::Qty(Quantity::mm(ap_out)));
-                    let ap_reason = if prior_inside_ae.is_some_and(|ae| ae <= tdia * 0.15) {
+                    let ap_reason = if prior_inside_ae.is_some_and(|ae| ae <= tdia * 0.15)
+                        || is_light_outside_finish_skim
+                    {
                         format!(
-                            "full-flute finish skim ({:.0}%D) on post-pocket wall stock",
+                            "full-flute finish skim ({:.0}%D) on light wall stock",
                             (ap_out / tdia) * 100.0
                         )
                     } else if is_hem_face_mill_ap {
                         format!(
                             "deep-flute HEM side-facing ap ({:.2}xD, {:.0}% of {}mm flute) in {}",
+                            ap_out / tdia,
+                            (ap_out / flute_len.max(1.0)) * 100.0,
+                            fmt_trim(flute_len),
+                            mech.name
+                        )
+                    } else if is_hem_profile_outside_ap {
+                        format!(
+                            "deep-flute HEM outside-peel ap ({:.2}xD, {:.0}% of {}mm flute) in {}",
                             ap_out / tdia,
                             (ap_out / flute_len.max(1.0)) * 100.0,
                             fmt_trim(flute_len),
@@ -4418,6 +4529,49 @@ pub fn audit_program_defaults_with_context(
                                             reason,
                                             cleanable,
                                         })
+                                    } else if op.kind == "profile_outside" {
+                                        let base_hem = baseline_op.and_then(|bop| {
+                                            resolve_profile_outside_hem_cfg(
+                                                &baseline_prog,
+                                                baseline_setup,
+                                                bop,
+                                                tool_map,
+                                                setup_max_rpm,
+                                            )
+                                        });
+                                        let auto_strategy = if base_hem.is_some() {
+                                            "hem"
+                                        } else {
+                                            "conventional"
+                                        };
+                                        let prof_user_canon = user_norm.as_str();
+                                        let is_same = prof_user_canon == "auto"
+                                            || prof_user_canon == auto_strategy;
+                                        let auto_value = if prof_user_canon == "auto" {
+                                            "auto".to_string()
+                                        } else {
+                                            auto_strategy.to_string()
+                                        };
+                                        let reason = if auto_strategy == "hem" {
+                                            format!(
+                                                "{mat_label} · {tool_tag} · Auto deep-flute HEM outside-in peeling"
+                                            )
+                                        } else {
+                                            format!(
+                                                "{mat_label} · {tool_tag} · Auto conventional outside profiling"
+                                            )
+                                        };
+                                        let cleanable = ast_cleanable_ok && is_same;
+                                        Some(ExplicitParamDiff {
+                                            key: key.into(),
+                                            user_value: user_raw,
+                                            auto_value,
+                                            delta_pct: None,
+                                            verdict: if is_same { "same" } else { "custom" }.into(),
+                                            source_origin,
+                                            reason,
+                                            cleanable,
+                                        })
                                     } else {
                                         let is_same = user_canon == "auto";
                                         Some(ExplicitParamDiff {
@@ -5276,6 +5430,20 @@ fn build_resolved_op_recipe(
             None
         };
 
+        let hem_prof_cfg = if kind == "profile_outside" {
+            tool.and_then(|tool_map| {
+                resolve_profile_outside_hem_cfg(
+                    resolved_prog,
+                    resolved_setup,
+                    resolved_op,
+                    tool_map,
+                    setup_max_rpm,
+                )
+            })
+        } else {
+            None
+        };
+
         if let Some(ref cfg) = adaptive_cfg {
             if cfg.chip_thinning && cfg.rct_factor > 1.01 {
                 rct_active = true;
@@ -5283,6 +5451,11 @@ fn build_resolved_op_recipe(
             }
         } else if let Some(ref cfg) = hem_fm_cfg {
             if cfg.rct_factor > 1.01 {
+                rct_active = true;
+                rct_factor = Some(round2(cfg.rct_factor));
+            }
+        } else if let Some(ref cfg) = hem_prof_cfg {
+            if cfg.chip_thinning && cfg.rct_factor > 1.01 {
                 rct_active = true;
                 rct_factor = Some(round2(cfg.rct_factor));
             }
@@ -5323,7 +5496,20 @@ fn build_resolved_op_recipe(
                     "Face Mill".to_string()
                 }
             }
-            "profile_outside" | "profile_inside" | "contour" | "profile" => {
+            "profile_outside" => {
+                if hem_prof_cfg.is_some() {
+                    if rct_active {
+                        "HEM Outside Peel + RCT".to_string()
+                    } else {
+                        "HEM Outside Peel".to_string()
+                    }
+                } else if is_finishing {
+                    "Profile Finish".to_string()
+                } else {
+                    "Profile Rough".to_string()
+                }
+            }
+            "profile_inside" | "contour" | "profile" => {
                 if is_finishing {
                     "Profile Finish".to_string()
                 } else {
@@ -5380,6 +5566,12 @@ fn build_resolved_op_recipe(
                     hem_fm_cfg
                         .as_ref()
                         .filter(|c| c.rct_factor > 1.01)
+                        .map(|c| format!("{:.0} mm/min", c.linear_cut_feed))
+                })
+                .or_else(|| {
+                    hem_prof_cfg
+                        .as_ref()
+                        .filter(|c| c.chip_thinning && c.rct_factor > 1.01)
                         .map(|c| format!("{:.0} mm/min", c.linear_cut_feed))
                 });
             params.push(ResolvedRecipeParam {
@@ -5798,6 +5990,63 @@ fn resolve_face_mill_hem_cfg(
     )
 }
 
+/// Resolve HEM Outside-In Peel configuration for a `profile_outside` operation using the exact
+/// same inputs as `compiler_mill3.rs` and `build_resolved_op_recipe`.
+fn resolve_profile_outside_hem_cfg(
+    prog: &ExpandedProgram,
+    setup: Option<&crate::expander::ExpandedSetup>,
+    op: &ExpandedOp,
+    tool_map: &HashMap<String, EvalVal>,
+    setup_max_rpm: f64,
+) -> Option<crate::adaptive_mill::HemProfileOutsideConfig> {
+    if op.kind != "profile_outside" {
+        return None;
+    }
+    let tdia = resolve_tool_dia(tool_map, op);
+    let flutes = tool_map
+        .get("flutes")
+        .and_then(EvalVal::as_qty)
+        .map(|q| q.value)
+        .unwrap_or_else(|| turning_geom::default_milling_flutes(&op.kind))
+        .max(1.0);
+    let actual_rpm = op
+        .fields
+        .get("speed")
+        .and_then(EvalVal::as_qty)
+        .map(|q| match q.dimension {
+            Dimension::SpindleSpeed => q.value.max(1.0),
+            Dimension::SurfaceSpeed => {
+                ((1000.0 * q.value.max(0.1)) / (PI * tdia.max(0.5))).min(setup_max_rpm)
+            }
+            _ => 1000.0,
+        })
+        .unwrap_or(1000.0);
+    let nominal_feed = op
+        .fields
+        .get("feed")
+        .and_then(EvalVal::as_qty)
+        .map(|q| match q.dimension {
+            Dimension::FeedPerMin => q.value,
+            Dimension::FeedPerTooth => q.value * actual_rpm * flutes,
+            Dimension::FeedPerRev => q.value * actual_rpm,
+            _ => q.value,
+        })
+        .unwrap_or(400.0)
+        .max(1.0);
+    let prev_lw = setup.and_then(|st| {
+        crate::adaptive_mill::prior_profile_outside_cleared_lw(st, op, None)
+    });
+    crate::adaptive_mill::resolve_hem_profile_outside_config(
+        prog,
+        setup,
+        op,
+        tool_map,
+        nominal_feed,
+        Some(actual_rpm),
+        prev_lw,
+    )
+}
+
 /// Resolve pocket `AdaptivePocketConfig` plus `(is_open, is_narrow_slot)` flags using the exact
 /// same geometry & physics inputs as `adaptive_mill` and `build_resolved_op_recipe`.
 fn resolve_pocket_adaptive_cfg(
@@ -6039,8 +6288,8 @@ fn check_op_equivalence(
                                 .is_some_and(|s| s.eq_ignore_ascii_case(def_cd))
                         }
                         "strategy" => {
-                            // Allowed only if pocket/face_mill HEM/RCT regime check below passes.
-                            matches!(r_op.kind.as_str(), "pocket" | "face_mill")
+                            // Allowed only if pocket/face_mill/profile_outside HEM/RCT regime check below passes.
+                            matches!(r_op.kind.as_str(), "pocket" | "face_mill" | "profile_outside")
                         }
                         _ => false,
                     }
@@ -6156,6 +6405,41 @@ fn check_op_equivalence(
                 (None, None) => true,
                 (Some(vc), Some(rc)) => {
                     strict_numeric_equiv(vc.effective_ae_mm, rc.effective_ae_mm)
+                        && strict_numeric_equiv(vc.rct_factor, rc.rct_factor)
+                        && strict_numeric_equiv(vc.linear_cut_feed, rc.linear_cut_feed)
+                }
+                _ => false,
+            };
+            if !cfg_match {
+                fail.regime_drift = true;
+            }
+        }
+    } else if loc.is_mill && r_op.kind == "profile_outside" {
+        let tool_name = r_op
+            .fields
+            .get("tool")
+            .and_then(EvalVal::as_str)
+            .unwrap_or("");
+        if let Some(tool_map) = resolved_prog.tools.get(tool_name) {
+            let v_cfg = resolve_profile_outside_hem_cfg(
+                verify_prog,
+                Some(v_setup),
+                v_op,
+                tool_map,
+                loc.setup_max_rpm,
+            );
+            let r_cfg = resolve_profile_outside_hem_cfg(
+                resolved_prog,
+                Some(r_setup),
+                r_op,
+                tool_map,
+                loc.setup_max_rpm,
+            );
+            let cfg_match = match (v_cfg, r_cfg) {
+                (None, None) => true,
+                (Some(vc), Some(rc)) => {
+                    strict_numeric_equiv(vc.effective_ae_mm, rc.effective_ae_mm)
+                        && vc.chip_thinning == rc.chip_thinning
                         && strict_numeric_equiv(vc.rct_factor, rc.rct_factor)
                         && strict_numeric_equiv(vc.linear_cut_feed, rc.linear_cut_feed)
                 }

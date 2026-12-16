@@ -2141,6 +2141,16 @@ fn evaluate_milling_op(
 
     let troch_peel_ae = crate::adaptive_mill::effective_pocket_ae_mm(prog, Some(setup), op, tdia);
     let prior_inside_ae = prior_internal_rough_ae_mm(prog, setup, op);
+    let prior_outside_lw = if kind == "profile_outside" {
+        crate::adaptive_mill::prior_profile_outside_cleared_lw(setup, op, None)
+    } else {
+        None
+    };
+    let profile_outside_overhang = if kind == "profile_outside" {
+        crate::adaptive_mill::profile_outside_overhang_mm(prog, Some(setup), op, prior_outside_lw)
+    } else {
+        0.0
+    };
     let tm_phys = (kind == "thread_mill")
         .then(|| crate::thread_mill::evaluate_thread_mill_physics(op, tool, &prog.material));
     // Nominal radial engagement ae (accounting for true stock overhang + corners on profile_outside!)
@@ -2168,8 +2178,14 @@ fn evaluate_milling_op(
             }
             "thread_mill" => tm_phys.map_or((tdia * 0.12).max(0.3), |p| p.ae_mm),
             "profile_outside" => {
-                let (eff_ae, _) = profile_outside_radial_engagement_mm(prog, op, tdia, tool);
-                eff_ae
+                if profile_outside_overhang > 1e-4
+                    && profile_outside_overhang <= tdia * 0.15 + 1e-6
+                {
+                    profile_outside_overhang.max(0.05)
+                } else {
+                    let (eff_ae, _) = profile_outside_radial_engagement_mm(prog, op, tdia, tool);
+                    eff_ae
+                }
             }
             "profile_inside" | "surface_finish" => {
                 if is_zero_stock_bore_spring {
@@ -2240,6 +2256,33 @@ fn evaluate_milling_op(
     let mut doc_gauge: Option<ParamGauge> = None;
     let mut is_solid_endmill_facing = false;
     let mut is_hem_face_mill = false;
+    let prof_strategy = if kind == "profile_outside" {
+        crate::adaptive_mill::parse_profile_strategy(op.fields.get("strategy"))
+            .unwrap_or(crate::adaptive_mill::ProfileStrategy::Auto)
+    } else {
+        crate::adaptive_mill::ProfileStrategy::Auto
+    };
+    let is_hem_profile_outside = kind == "profile_outside"
+        && is_solid_endmill_tool
+        && prof_strategy != crate::adaptive_mill::ProfileStrategy::Conventional
+        && ae_mm <= tdia * 0.25 + 1e-6
+        && (prof_strategy == crate::adaptive_mill::ProfileStrategy::Hem
+            || (profile_outside_overhang >= tdia * 0.25 - 1e-6
+                && ae_mm <= tdia * 0.22 + 1e-6
+                && cut_span_z.is_some_and(|z| z >= 3.0 - 1e-6 && z >= 0.40 * tdia - 1e-6)));
+    let is_light_outside_finish_skim = kind == "profile_outside"
+        && !is_hem_profile_outside
+        && is_solid_endmill_tool
+        && prof_strategy != crate::adaptive_mill::ProfileStrategy::Conventional
+        && profile_outside_overhang > 1e-4
+        && profile_outside_overhang <= tdia * 0.15 + 1e-6
+        && ae_mm <= tdia * 0.15 + 1e-6;
+    let profile_outside_rct_active = is_hem_profile_outside
+        && op
+            .fields
+            .get("chip_thinning")
+            .and_then(EvalVal::as_bool)
+            .unwrap_or(true);
     let pocket_strategy = if kind == "pocket" {
         crate::adaptive_mill::parse_pocket_strategy(op.fields.get("strategy"))
             .unwrap_or(crate::adaptive_mill::PocketStrategy::Auto)
@@ -2347,6 +2390,8 @@ fn evaluate_milling_op(
             let is_low_ae_hem = dk == "step_down"
                 && (is_zero_stock_bore_spring
                     || is_hem_face_mill
+                    || is_hem_profile_outside
+                    || is_light_outside_finish_skim
                     || is_pocket_low_ae_hem
                     || prior_inside_ae.is_some_and(|ae| ae <= tdia * 0.15));
             if is_low_ae_hem {
@@ -2357,7 +2402,10 @@ fn evaluate_milling_op(
                     (flute_len * 0.95).min(tdia * 2.5)
                 } else if is_hem_face_mill {
                     (flute_len * 0.85).min(tdia * 2.0)
-                } else if is_pocket_low_ae_hem && is_open_pocket {
+                } else if (is_pocket_low_ae_hem && is_open_pocket)
+                    || is_hem_profile_outside
+                    || is_light_outside_finish_skim
+                {
                     (flute_len * 0.85).min(tdia * 2.5)
                 } else {
                     (flute_len * 0.92).min(tdia * 2.2)
@@ -2504,7 +2552,7 @@ fn evaluate_milling_op(
         let mrr = (PI * tdia * tdia * 0.25) * vf_mm_min / 1000.0;
         (p, mrr)
     } else {
-        let phys_rct = if is_hem_face_mill || pocket_rct_active {
+        let phys_rct = if is_hem_face_mill || pocket_rct_active || profile_outside_rct_active {
             crate::adaptive_mill::compute_rct_factor(ae_mm, tdia)
         } else {
             1.0
