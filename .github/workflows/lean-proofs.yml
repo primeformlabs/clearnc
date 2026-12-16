@@ -266,7 +266,7 @@ jobs:
           ./target/debug/clearnc certify examples/intent_only_shaft_lathe.cnc
           ./target/debug/clearnc certify examples/clamp_swap_plate_mill3.cnc --require-lean4
           ./target/debug/clearnc certify examples/mocha01_bedplate_multistage_mill3.cnc --require-lean4
-          CLEARNC_CERTIFY_BIN=./proofs/.lake/build/bin/clearnc-certify cargo test --test advanced_cam_integration --test turning_auto_params --test issue40_shopfloor_fixes --test lean_multistage_certification
+          CLEARNC_REQUIRE_LEAN4=1 CLEARNC_CERTIFY_BIN=./proofs/.lake/build/bin/clearnc-certify cargo test --test advanced_cam_integration --test turning_auto_params --test issue40_shopfloor_fixes --test lean_multistage_certification
 
       - name: Verify crash-injected G-code mutations are rejected
         run: |

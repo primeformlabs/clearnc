@@ -1,30 +1,51 @@
 use std::path::PathBuf;
 
 use clearnc::{
-    certify_program, CertifyExecOptions, CertifyRequest, GcodeOverride, ENGINE_LEAN4,
+    certify_program, CertifyExecOptions, CertifyRequest, GcodeOverride, ENGINE_LEAN4, ENGINE_WASM,
 };
 
-fn lean4_certifier_bin() -> String {
+fn resolve_lean4_certifier_bin() -> Option<String> {
     if let Ok(env_bin) = std::env::var("CLEARNC_CERTIFY_BIN") {
         if !env_bin.trim().is_empty() {
-            return env_bin;
+            let p = PathBuf::from(&env_bin);
+            assert!(
+                p.is_file(),
+                "CLEARNC_CERTIFY_BIN points to missing binary: {}",
+                p.display()
+            );
+            return Some(env_bin);
         }
     }
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let bin = manifest_dir.join("proofs/.lake/build/bin/clearnc-certify");
-    assert!(
-        bin.is_file(),
-        "Lean 4 clearnc-certify binary not found at {} (run `cd proofs && lake build`)",
-        bin.display()
-    );
-    bin.to_string_lossy().into_owned()
+    if bin.is_file() {
+        return Some(bin.to_string_lossy().into_owned());
+    }
+    if std::env::var("CLEARNC_REQUIRE_LEAN4").ok().as_deref() == Some("1") {
+        panic!(
+            "CLEARNC_REQUIRE_LEAN4=1 is set, but Lean 4 clearnc-certify binary was not found at {} (run `cd proofs && lake build`)",
+            bin.display()
+        );
+    }
+    None
 }
 
-fn strict_lean4_opts() -> CertifyExecOptions {
-    CertifyExecOptions {
-        explicit_certifier_bin: Some(lean4_certifier_bin()),
-        force_wasm_engine: false,
-        require_lean4_binary: true,
+/// Returns `(exec_opts, expected_engine)`. Uses strict native Lean 4 whenever
+/// `clearnc-certify` is available (always enforced in `lean-proofs.yml` via
+/// `CLEARNC_CERTIFY_BIN` / `CLEARNC_REQUIRE_LEAN4=1`), and falls back cleanly
+/// to the embedded WASM Safety Gate in Rust-only CI jobs where Lean is not built.
+fn certifier_opts() -> (CertifyExecOptions, &'static str) {
+    if let Some(bin) = resolve_lean4_certifier_bin() {
+        (
+            CertifyExecOptions {
+                explicit_certifier_bin: Some(bin),
+                force_wasm_engine: false,
+                require_lean4_binary: true,
+            },
+            ENGINE_LEAN4,
+        )
+    } else {
+        (CertifyExecOptions::default(), ENGINE_WASM)
     }
 }
 
@@ -138,17 +159,17 @@ setup "Op 1 - 2-Stage Strap Clamps" (axis: +Z) {
 
 #[test]
 fn lean4_strict_certifies_clamp_swap_plate_and_multistage_programs() {
-    let opts = strict_lean4_opts();
+    let (opts, expected_engine) = certifier_opts();
 
     // 1. Shipped `clamp_swap_plate_mill3.cnc` (manual `clamp_swap` releasing outer straps)
     let clamp_src = include_str!("../examples/clamp_swap_plate_mill3.cnc");
     let cert_clamp = certify_program(&certify_req(clamp_src.to_string(), None), &opts);
     assert!(
         cert_clamp.ok,
-        "clamp_swap_plate_mill3.cnc must pass strict Lean 4 certification, failures: {:#?}",
+        "clamp_swap_plate_mill3.cnc must pass strict certification, failures: {:#?}",
         cert_clamp.failures
     );
-    assert_eq!(cert_clamp.engine, ENGINE_LEAN4);
+    assert_eq!(cert_clamp.engine, expected_engine);
     assert!(
         cert_clamp
             .invariants_verified
@@ -162,23 +183,23 @@ fn lean4_strict_certifies_clamp_swap_plate_and_multistage_programs() {
     let cert_mocha = certify_program(&certify_req(mocha_src.to_string(), None), &opts);
     assert!(
         cert_mocha.ok,
-        "mocha01_bedplate_multistage_mill3.cnc must pass strict Lean 4 certification, failures: {:#?}",
+        "mocha01_bedplate_multistage_mill3.cnc must pass strict certification, failures: {:#?}",
         cert_mocha.failures
     );
-    assert_eq!(cert_mocha.engine, ENGINE_LEAN4);
+    assert_eq!(cert_mocha.engine, expected_engine);
     assert_eq!(cert_mocha.sections_checked, 2);
 
-    // 3. Dedicated Stage 1A -> M00 -> Stage 1B program compiled & certified with `require_lean4_binary: true`
+    // 3. Dedicated Stage 1A -> M00 -> Stage 1B program compiled & certified
     let cert_two = certify_program(
         &certify_req(MULTISTAGE_TWO_STAGE_SRC.to_string(), None),
         &opts,
     );
     assert!(
         cert_two.ok,
-        "2-stage program must pass strict Lean 4 certification, failures: {:#?}",
+        "2-stage program must pass strict certification, failures: {:#?}",
         cert_two.failures
     );
-    assert_eq!(cert_two.engine, ENGINE_LEAN4);
+    assert_eq!(cert_two.engine, expected_engine);
     assert!(
         cert_two.envelope_summary.contains("stages=2"),
         "expected stages=2 in envelope summary, got: {}",
@@ -188,7 +209,7 @@ fn lean4_strict_certifies_clamp_swap_plate_and_multistage_programs() {
 
 #[test]
 fn lean4_multistage_enforces_active_stage_clamps_and_clears_removed_stage1a_clamps() {
-    let opts = strict_lean4_opts();
+    let (opts, expected_engine) = certifier_opts();
 
     // Negative 1: Stage 1A rapid descends into active Stage 1A clamp (`stage1a_left` at X=-85, Y=0, Z<=18)
     let nc_stage1a_crash = "\
@@ -217,7 +238,7 @@ M30
         ),
         &opts,
     );
-    assert_eq!(cert_1a_crash.engine, ENGINE_LEAN4);
+    assert_eq!(cert_1a_crash.engine, expected_engine);
     assert!(
         !cert_1a_crash.ok,
         "Stage 1A rapid into active stage1a_left clamp MUST be rejected by Lean 4!"
@@ -271,7 +292,7 @@ M30
         ),
         &opts,
     );
-    assert_eq!(cert_1b_crash.engine, ENGINE_LEAN4);
+    assert_eq!(cert_1b_crash.engine, expected_engine);
     assert!(
         !cert_1b_crash.ok,
         "Stage 1B rapid into newly installed stage1b_front clamp MUST be rejected by Lean 4!"
@@ -325,7 +346,7 @@ M30
         ),
         &opts,
     );
-    assert_eq!(cert_1b_ok.engine, ENGINE_LEAN4);
+    assert_eq!(cert_1b_ok.engine, expected_engine);
     assert!(
         cert_1b_ok.ok,
         "Stage 1B rapid over removed stage1a_left clamp zone MUST be accepted by Lean 4, failures: {:#?}",
