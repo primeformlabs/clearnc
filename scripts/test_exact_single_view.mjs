@@ -823,7 +823,7 @@ await runTest('Dedicated exactWorker isolates exact session/frame/deviation/free
   }
 
   globalThis.Worker = MockWorker;
-  const wasmMod = await import('../web/clearnc-wasm.js?v=0.27.0');
+  const wasmMod = await import('../web/clearnc-wasm.js?v=0.27.1');
   try {
     wasmMod.terminateWorker();
     await wasmMod.initWasm();
@@ -1047,7 +1047,7 @@ await runTest('Studio starts exact session on Tier-1 interactive compile, forwar
   }
 
   globalThis.Worker = StudioMockWorker;
-  const wasmMod = await import('../web/clearnc-wasm.js?v=0.27.0');
+  const wasmMod = await import('../web/clearnc-wasm.js?v=0.27.1');
   const { ClearNCStudioElement } = await import('../web/clearnc-studio.js');
   try {
     wasmMod.terminateWorker();
@@ -1272,7 +1272,7 @@ await runTest('exactWorker watchdog timeout rejects cleanly, terminates/respawns
   }
 
   globalThis.Worker = WatchdogMockWorker;
-  const wasmMod = await import('../web/clearnc-wasm.js?v=0.27.0');
+  const wasmMod = await import('../web/clearnc-wasm.js?v=0.27.1');
   try {
     wasmMod.terminateWorker();
     wasmMod.setExactWorkerTimeouts(null);
@@ -1445,7 +1445,7 @@ await runTest('Visualizer clears _exactInflight and loading HUD on watchdog time
   }
 
   globalThis.Worker = VizRecoveryMockWorker;
-  const wasmMod = await import('../web/clearnc-wasm.js?v=0.27.0');
+  const wasmMod = await import('../web/clearnc-wasm.js?v=0.27.1');
   try {
     wasmMod.terminateWorker();
     wasmMod.setExactWorkerTimeouts({ evalExactFrame: 35, createExactSession: 100 });

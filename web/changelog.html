@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.27.0" />
+  <link rel="stylesheet" href="./landing.css?v=0.27.1" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.27.0</span>
+        <span class="brand-tag">v0.27.1</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.27.0
+            Release Notes &middot; ClearNC v0.27.1
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -83,7 +83,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 74 of 74 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 75 of 75 releases</span>
         </div>
       </div>
     </section>
@@ -125,8 +125,38 @@
           </article>
           -->
 
-          <!-- ===== v0.27.0 (LATEST): Multi-Tool Intent Material Removal (tools: [...] & tools: auto, Balanced Policy & Studio Plan Breakdown) ===== -->
-          <article id="v0.27.0" class="release-entry latest" data-categories="language gcode sim">
+          <!-- ===== v0.27.1 (LATEST): Deep-Flute HEM & Multi-Tool Outside Profiling, Universal Controller G-Code Sanitizer (CNC-GC12) & Controller-Safe Export ===== -->
+          <article id="v0.27.1" class="release-entry latest" data-categories="language gcode sim">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.27.1" target="_blank" rel="noopener noreferrer">v0.27.1</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 16, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-language">HEM Outside Peel</span>
+                <span class="release-tag tag-gcode">CNC-GC12 Sanitizer</span>
+                <span class="release-tag tag-sim">Controller Export</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Deep-Flute HEM Outside Profiling &amp; Universal Controller Compliance</span>
+                  <h2>Deep-Flute HEM &amp; Multi-Tool Outside Profiling, Universal G-Code Sanitizer (<code>CNC-GC12</code>) &amp; Controller-Safe Export</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge added">Added</span><span><strong>Deep-Flute HEM &amp; Multi-Tool Outside Profiling:</strong> <code>profile_outside</code> now supports <code>strategy: auto | conventional | hem</code>, <code>chip_thinning</code> (Radial Chip Thinning feed boost), and multi-tool intent (<code>tools: [...] | auto</code>, <code>optimize</code>, <code>finish</code>) with deflection-coupled deep axial engagement, compact R3 open-air tangential arc lead-in/out + gentle tangential ramp-in, smooth low-Z 2-segment corner-wrap and concentric-ring air linking, plus a live Strategy selector in Load &amp; Health and full editor autocomplete/hover docs.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Universal Controller-Aware G-Code Sanitizer &amp; Hard <code>CNC-GC12</code> Gate:</strong> Every post-processor (3-Axis Mill, 5-Axis Mill, Lathe, Mill-Turn, Tool Setup) now enforces pure 7-bit printable ASCII, strips unsafe macro/control symbols and nested parentheses inside comments while preserving Macro B / Siemens / Okuma syntax and 1:1 SourceMaps, wraps comment lines to controller display limits, and enforces a hard <code>CNC-GC12</code> gate inside <code>gcode_verify</code> and <code>certify</code>.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Controller-Safe G-Code Export Filenames &amp; CRLF Normalization:</strong> Compiled NC downloads in Studio and Rust now format filenames strictly for target hardware limits (uppercase <code>A-Z0-9_</code> &le;32 chars for ISO <code>.NC</code>/<code>.EIA</code>, letter-leading &le;24 chars <code>.MPF</code> for Siemens, strict <code>A-Z0-9</code> letter-leading &le;16 chars <code>.MIN</code> for Okuma, &le;24 chars <code>.H</code> for Heidenhain, preserving setup suffixes within budget) and normalize all downloads to CNC-standard CRLF (<code>\r\n</code>) ending cleanly after <code>%</code>.</span></li>
+                <li><span class="change-badge verified">Verified</span><span>Full verification across 100% of Rust test targets (including <code>profile_outside_hem</code>, <code>controller_gcode_compliance</code>, and <code>multi_tool_intent</code>), Team backend suites, all JS/Studio/filename regression tests, and zero-import <code>v0.27.1</code> WASM build (55/55 machines, 19/19 examples, 6/6 Exact 3D exports).</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html">Open ClearNC Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.27.0: Multi-Tool Intent Material Removal (tools: [...] & tools: auto, Balanced Policy & Studio Plan Breakdown) ===== -->
+          <article id="v0.27.0" class="release-entry" data-categories="language gcode sim">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.27.0" target="_blank" rel="noopener noreferrer">v0.27.0</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 15, 2026</span>
@@ -139,7 +169,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; Multi-Tool Intent Material Removal</span>
+                  <span class="release-kicker">Multi-Tool Intent Material Removal</span>
                   <h2>Multi-Tool Intent Material Removal (<code>tools: [...]</code> &amp; <code>tools: auto</code>, Balanced Policy &amp; Studio Plan Breakdown)</h2>
                 </div>
               </div>
@@ -2928,7 +2958,7 @@
           <span class="brand">
             <span>ClearNC</span>
           </span>
-          <span>v0.27.0 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
+          <span>v0.27.1 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
         </div>
 
         <div class="footer-links">
@@ -2943,6 +2973,6 @@
     </div>
   </footer>
 
-  <script src="./landing.js?v=0.27.0"></script>
+  <script src="./landing.js?v=0.27.1"></script>
 </body>
 </html>
