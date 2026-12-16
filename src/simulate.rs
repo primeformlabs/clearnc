@@ -13712,7 +13712,7 @@ setup "Op1" {
         };
         let op2_man_nc = &man_nc["setup_2"];
         assert!(op2_man_nc.contains("G55"), "Op 2 NC should use G55:\n{op2_man_nc}");
-        assert!(op2_man_nc.contains("M00 (RECLAMP  RE-SEAT ON EXPOSED FINISHED WALLS)"), "Missing reclamp M00:\n{op2_man_nc}");
+        assert!(op2_man_nc.contains("M00 (RECLAMP: RE-SEAT ON EXPOSED FINISHED WALLS)"), "Missing reclamp M00:\n{op2_man_nc}");
         assert!(op2_man_nc.contains("M00 (CONFIRM G55 DATUM LOCATED BEFORE CUTTING OP 2)"), "Missing locate_datum M00:\n{op2_man_nc}");
         assert!(!op2_man_nc.contains("G65"), "Manual mode must NOT emit Renishaw G65 probe cycles:\n{op2_man_nc}");
 

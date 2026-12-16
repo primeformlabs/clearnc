@@ -11,6 +11,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use crate::gcode_sanitize::{
+    sanitize_comment_body, sanitize_lines_in_place, truncate_comment_body, wrap_comment_lines,
+};
 use crate::machines::{ControllerDialect, MachineProfile};
 use crate::motion::{
     tooling_map_from_pockets, LathePostOptions, MotionPlan, Move, SourceMap, ThreadCycleMode,
@@ -47,37 +50,21 @@ fn fmt_num(v: f64) -> String {
 }
 
 fn comment(text: &str) -> String {
-    let mut out = String::new();
-    for ch in text.to_ascii_uppercase().chars() {
-        if ch.is_ascii_alphanumeric() || matches!(ch, ' ' | '.' | '_' | '/' | '+' | '-') {
-            out.push(ch);
-        } else {
-            out.push(' ');
-        }
-        if out.len() >= 56 {
-            break;
-        }
+    let clean = sanitize_comment_body(text, ControllerDialect::SyntecTurn);
+    if clean.is_empty() {
+        "CLEARNC".into()
+    } else {
+        truncate_comment_body(&clean, 56)
     }
-    let trimmed = out.trim();
-    if trimmed.is_empty() { "CLEARNC".into() } else { trimmed.to_string() }
 }
 
 fn ref_comment(text: &str) -> String {
-    let mut out = String::new();
-    for ch in text.to_ascii_uppercase().chars() {
-        if ch.is_ascii_alphanumeric()
-            || matches!(ch, ' ' | '.' | '_' | '/' | '+' | '-' | ':' | '=' | ',' | '>' | '\'')
-        {
-            out.push(ch);
-        } else {
-            out.push(' ');
-        }
-        if out.len() >= 84 {
-            break;
-        }
+    let clean = sanitize_comment_body(text, ControllerDialect::SyntecTurn);
+    if clean.is_empty() {
+        "CLEARNC".into()
+    } else {
+        truncate_comment_body(&clean, 70)
     }
-    let trimmed = out.trim();
-    if trimmed.is_empty() { "CLEARNC".into() } else { trimmed.to_string() }
 }
 
 fn emit_referencing_summary(
@@ -92,12 +79,7 @@ fn emit_referencing_summary(
     let is_siemens = dialect == ControllerDialect::Siemens840d;
     let is_okuma = dialect == ControllerDialect::OkumaOsp;
     let push_c = |lines: &mut Vec<String>, body: &str| {
-        let clean = ref_comment(body);
-        if is_siemens {
-            lines.push(format!("; {clean}"));
-        } else {
-            lines.push(format!("({clean})"));
-        }
+        lines.extend(wrap_comment_lines(body, dialect));
     };
     for dc in &setup.datum_comments {
         push_c(lines, &format!("REF: {dc}"));
@@ -497,6 +479,7 @@ pub fn post_lathe_setups(
         }
         lines.push("M30".into());
         lines.push("%".into());
+        sanitize_lines_in_place(&mut lines, machine.dialect);
         setup_nc.insert(format!("setup_{}", setup.index), format!("{}\n", lines.join("\n")));
     }
 
@@ -649,6 +632,7 @@ fn post_lathe_iso(
     }
     lines.push("M30".into());
     lines.push("%".into());
+    sanitize_lines_in_place(&mut lines, machine.dialect);
 
     Ok((
         format!("{}\n", lines.join("\n")),
@@ -713,7 +697,7 @@ fn emit_tailstock_move(
     if tailstock_is_manual(mv, machine) {
         modal.restore_per_rev(lines, per_rev_code);
         let msg = if is_engage {
-            "OPERATOR: ADVANCE TAILSTOCK TO CENTER HOLE, CHECK PRESSURE, CYCLE START"
+            "OPERATOR: ADVANCE TAILSTOCK TO CENTER HOLE, CHECK PRESSURE, START"
         } else {
             "OPERATOR: RETRACT TAILSTOCK CLEAR OF WORKPIECE, CYCLE START"
         };
@@ -1112,6 +1096,7 @@ fn post_lathe_haas(
     }
     lines.push("M30".into());
     lines.push("%".into());
+    sanitize_lines_in_place(&mut lines, machine.dialect);
 
     Ok((
         format!("{}\n", lines.join("\n")),
@@ -1503,6 +1488,7 @@ fn post_lathe_siemens(
         lines.push(hook.clone());
     }
     lines.push("M30".into());
+    sanitize_lines_in_place(&mut lines, machine.dialect);
 
     Ok((
         format!("{}\n", lines.join("\n")),
@@ -1861,6 +1847,7 @@ fn post_lathe_okuma(
         lines.push(hook.clone());
     }
     lines.push("M02".into());
+    sanitize_lines_in_place(&mut lines, machine.dialect);
 
     Ok((
         format!("{}\n", lines.join("\n")),

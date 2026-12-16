@@ -275,7 +275,7 @@ fn prove_mode_on_mocha01_emits_banner_m01_dtg_checkpoints_safe_restart_and_certi
     let nc2 = get_setup_nc(res.gcode.as_ref().unwrap(), "setup_2");
 
     const BANNER: &str =
-        "(=== FIRST-ARTICLE PROVING MODE: M01 ACTIVE, CHECK DTG BEFORE Z APPROACH ===)";
+        "(FIRST-ARTICLE PROVING MODE: M01 ACTIVE, CHECK DTG BEFORE Z APPROACH)";
     assert!(nc1.contains(BANNER), "setup_1 missing prove banner");
     assert!(nc2.contains(BANNER), "setup_2 missing prove banner");
 
@@ -311,7 +311,7 @@ fn prove_mode_on_mocha01_emits_banner_m01_dtg_checkpoints_safe_restart_and_certi
         "expected >= 3 Z-approach DTG checkpoints in MOCHA-01 setup_2, got {prove_checks_2}"
     );
     assert!(
-        nc1.contains("VERIFY DTG & RAPID OVERRIDE 25%"),
+        nc1.contains("VERIFY DTG, 25PCT RAPID"),
         "missing DTG & rapid override hint in prove check comment"
     );
 

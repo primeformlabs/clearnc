@@ -216,7 +216,7 @@ setup "Op 1 - Precision Bore" (axis: +Z) {
         assert!(nc_m.contains("NOMINAL: 30.000MM"), "{ctrl} manual mode missing nominal:\n{nc_m}");
         assert!(nc_m.contains("TOL: +/-0.015MM"), "{ctrl} manual mode missing tolerance:\n{nc_m}");
         assert!(
-            nc_m.contains("+0.020MM UNDERSIZE -> ADJUST"),
+            nc_m.contains("+0.020MM UNDERSIZE TO ADJUST"),
             "{ctrl} manual mode missing internal sign guidance:\n{nc_m}"
         );
         assert!(
@@ -350,11 +350,11 @@ setup "Op 1 - Slot & Boss" (axis: +Z) {
     );
     let nc_m = gcode_text(res_m.gcode.as_ref().unwrap());
     assert!(
-        nc_m.contains("SIGN GUIDE INTERNAL: +0.020MM UNDERSIZE -> ADJUST D25 BY -0.010MM"),
+        nc_m.contains("SIGN GUIDE INTERNAL: +0.020MM UNDERSIZE TO ADJUST D25 BY -0.010MM"),
         "Missing internal D25 sign guidance:\n{nc_m}"
     );
     assert!(
-        nc_m.contains("SIGN GUIDE EXTERNAL: +0.020MM OVERSIZE -> ADJUST D26 BY -0.010MM"),
+        nc_m.contains("SIGN GUIDE EXTERNAL: +0.020MM OVERSIZE TO ADJUST D26 BY -0.010MM"),
         "Missing external D26 sign guidance:\n{nc_m}"
     );
     assert!(!nc_m.contains("G65"), "Manual mode must not emit G65:\n{nc_m}");

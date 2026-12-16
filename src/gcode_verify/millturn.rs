@@ -84,7 +84,16 @@ pub fn verify_millturn_gcode(
         };
         let sub_safe_index_z = -100.0f64;
 
-        let mut modal_errors = 0usize;
+        let mut modal_errors = super::append_controller_compliance_issues(
+            nc_text,
+            machine_opt
+                .as_ref()
+                .map(|m| m.dialect)
+                .unwrap_or(crate::machines::ControllerDialect::MazakEia),
+            prog_key,
+            Some(setup_idx),
+            &mut issues,
+        );
         let mut eq_errors = 0usize;
         let mut sim_moves: Vec<Move> = Vec::new();
         let mut replayed_endpoints: Vec<(usize, String, [f64; 3], Option<&'static str>)> = Vec::new();

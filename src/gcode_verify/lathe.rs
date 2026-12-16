@@ -2585,6 +2585,14 @@ fn replay_and_verify_lathe_program(
         );
     }
 
+    super::append_controller_compliance_issues(
+        nc_text,
+        dialect,
+        program_key,
+        Some(first_setup_idx),
+        &mut issues,
+    );
+
     let modal_errors = issues.iter().filter(|i| i.severity == Severity::Error).count();
 
     let eq_start = issues.len();

@@ -33,25 +33,24 @@ fn canonical_gcode(gc: &CompiledGcode) -> String {
 #[test]
 fn all_nine_legacy_controllers_match_exact_golden_gcode_bytes() {
     let cases: &[(&str, &str, u64, usize)] = &[
-        // Updated after monotonic outer-profile tracking & open-air bidirectional corner-only raw-stock clipping
-        // (934/938/949 lines on sensor_bracket_mill3.cnc; -9 lines vs v0.20.0, zero mid-depth retracts,
-        // eliminates full-perimeter air laps on oversized raw corners; audited: 0 collisions / 0 gouges / Lean 4 certified).
-        ("sensor_bracket_mill3.cnc", "mitsubishi_m80", 0x487c868871602018, 934),
-        ("sensor_bracket_mill3.cnc", "fanuc_mill", 0x7e1e1a0381b64f16, 938),
-        ("sensor_bracket_mill3.cnc", "mazak_matrix_nexus2", 0x722b9eb0de7e44a3, 949),
-        // Updated after v0.21.0 pocket Z-level safe_link_z linking (Z2 vs Z30 between consecutive Z-levels)
-        // + nearest-point straight-radial concentric ring stepover on hex_seat (+4 lines: 625->629 fanuc_5axis,
-        // 626->630 mitsubishi_m80_5axis, 475->479 siemens_840d); audited: 0 collisions / 0 gouges / Lean 4 certified.
-        ("manifold_5sided_mill5.cnc", "fanuc_5axis", 0x9ff61e95637df600, 629),
-        ("manifold_5sided_mill5.cnc", "mitsubishi_m80_5axis", 0xa5b45293ff5afc21, 630),
-        ("manifold_5sided_mill5.cnc", "siemens_840d", 0x087d47ac03ddf550, 479),
-        // Updated after G71-style profile-following rough cleanup pass on chamfered/filleted `od_shaft`
-        // (+11 lines: 228->239; narrow 3.0mm/3.5mm grooves unchanged; audited: 0 collisions, 0 gouges, Lean 4 certified).
-        ("drive_shaft_lathe.cnc", "syntec_22ta", 0x4a17571edcf18389, 239),
-        ("drive_shaft_lathe.cnc", "fanuc_lathe", 0x17340e9aa7d4b7a9, 239),
-        // Updated after v0.21.0 pocket Z-level safe_link_z linking (Z2 vs Z25 between Z-levels on B90 wrench flats;
-        // same 351 lines; audited: 0 collisions, 0 gouges, Lean 4 millturn certified).
-        ("drive_hub_integrex_i200st.cnc", "mazak_integrex_i200st", 0xaa566890f18ecac1, 351),
+        // Updated in v0.27.1 after Universal Controller-Aware G-Code Sanitizer & CNC-GC12 gate
+        // (identical line counts 934/938/949; zero motion/code changes; strictly sanitized comments:
+        // pure 7-bit ASCII, zero nested parens, zero forbidden ISO symbols & | [ ] >, <= 72 chars).
+        ("sensor_bracket_mill3.cnc", "mitsubishi_m80", 0x7a5f604e844996ac, 934),
+        ("sensor_bracket_mill3.cnc", "fanuc_mill", 0xc4b79aea359185f2, 938),
+        ("sensor_bracket_mill3.cnc", "mazak_matrix_nexus2", 0x5ab702bf3bf2bf83, 949),
+        // Updated in v0.27.1 after CNC-GC12 sanitizer (identical line counts 629/630/479;
+        // removes | and [ ] brackets from 5-axis ISO comments & normalizes ° -> DEG).
+        ("manifold_5sided_mill5.cnc", "fanuc_5axis", 0x16be741460d765a7, 629),
+        ("manifold_5sided_mill5.cnc", "mitsubishi_m80_5axis", 0x09a90c97c7754cae, 630),
+        ("manifold_5sided_mill5.cnc", "siemens_840d", 0x026bd3cd6f3b4b21, 479),
+        // Updated in v0.27.1 after CNC-GC12 sanitizer (identical line counts 239/239;
+        // sanitizes & -> AND in step comments).
+        ("drive_shaft_lathe.cnc", "syntec_22ta", 0xe3f671cc4951e207, 239),
+        ("drive_shaft_lathe.cnc", "fanuc_lathe", 0x77aedb282a4cc4a7, 239),
+        // Updated in v0.27.1 after CNC-GC12 sanitizer (identical 351 lines;
+        // sanitizes & -> AND and -> -> TO in mill-turn comments).
+        ("drive_hub_integrex_i200st.cnc", "mazak_integrex_i200st", 0xbf80f9755df9ad90, 351),
     ];
 
     let ex_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples");

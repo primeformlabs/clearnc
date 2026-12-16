@@ -47,7 +47,7 @@ setup "Op 1" {
             "G28 U0.",
             "T0100 (OD_R - OFFSET 00 CANCELLED FOR SAFE SETUP)",
             "G01 U-45.600 F0.12 (CONTROLLED FACE SKIM PASS)",
-            "G01 U71.600 F0.50 (RETRACT X ONLY +15MM RADIAL - Z LOCKED AT SKIMMED FACE)",
+            "G01 U71.600 F0.50 (RETRACT X ONLY +15MM RADIAL - Z LOCKED)",
             "G01 W-12.000 F0.12 (CONTROLLED 10.0MM OD SKIM PASS)",
             "M30",
             false,
@@ -58,7 +58,7 @@ setup "Op 1" {
             "G28 U0.",
             "T0100 (OD_R - OFFSET 00 CANCELLED FOR SAFE SETUP)",
             "G01 U-45.600 F0.12 (CONTROLLED FACE SKIM PASS)",
-            "G01 U71.600 F0.50 (RETRACT X ONLY +15MM RADIAL - Z LOCKED AT SKIMMED FACE)",
+            "G01 U71.600 F0.50 (RETRACT X ONLY +15MM RADIAL - Z LOCKED)",
             "G01 W-12.000 F0.12 (CONTROLLED 10.0MM OD SKIM PASS)",
             "M30",
             false,
@@ -69,7 +69,7 @@ setup "Op 1" {
             "G53 G00 X0.",
             "T0100 (OD_R - OFFSET 00 CANCELLED FOR SAFE SETUP)",
             "G01 U-45.600 F0.12 (CONTROLLED FACE SKIM PASS)",
-            "G01 U71.600 F0.50 (RETRACT X ONLY +15MM RADIAL - Z LOCKED AT SKIMMED FACE)",
+            "G01 U71.600 F0.50 (RETRACT X ONLY +15MM RADIAL - Z LOCKED)",
             "G01 W-12.000 F0.12 (CONTROLLED 10.0MM OD SKIM PASS)",
             "M30",
             false,
@@ -80,7 +80,7 @@ setup "Op 1" {
             "SUPA G00 X220. Z300. D0",
             "T1 D0 ; OD_R - OFFSET D0 CANCELLED FOR SAFE SETUP",
             "G01 X=IC(-45.600) F0.12 ; CONTROLLED FACE SKIM PASS",
-            "G01 X=IC(71.600) F0.50 ; RETRACT X ONLY +15MM RADIAL - Z LOCKED AT SKIMMED FACE",
+            "G01 X=IC(71.600) F0.50 ; RETRACT X ONLY +15MM RADIAL - Z LOCKED",
             "G01 Z=IC(-12.000) F0.12 ; CONTROLLED 10.0MM OD SKIM PASS",
             "M30",
             true,
@@ -91,7 +91,7 @@ setup "Op 1" {
             "G00 X260. Z300.",
             "T000100 (OD_R - OFFSET 00 CANCELLED FOR SAFE SETUP)",
             "G91\nG01 X-45.600 F0.12 (CONTROLLED FACE SKIM PASS)\nG90",
-            "G91\nG01 X71.600 F0.50 (RETRACT X ONLY +15MM RADIAL - Z LOCKED AT SKIMMED FACE)\nG90",
+            "G91\nG01 X71.600 F0.50 (RETRACT X ONLY +15MM RADIAL - Z LOCKED)\nG90",
             "G91\nG01 Z-12.000 F0.12 (CONTROLLED 10.0MM OD SKIM PASS)\nG90",
             "M02",
             false,
@@ -121,7 +121,7 @@ setup "Op 1" {
         assert!(!setup_nc.contains("G96"), "ctrl={ctrl} setup skim must never use G96 CSS:\n{setup_nc}");
         // od_f was explicitly marked referenced: true, so it must NOT appear in the setup program
         assert!(!setup_nc.contains("OD_F"), "ctrl={ctrl} must skip referenced: true tool od_f:\n{setup_nc}");
-        assert!(setup_nc.contains("CAM G40 MODE -> SET R=0.00"), "ctrl={ctrl} missing CAM G40 R=0 note:\n{setup_nc}");
+        assert!(setup_nc.contains("CAM G40 MODE TO SET R=0.00"), "ctrl={ctrl} missing CAM G40 R=0 note:\n{setup_nc}");
         assert!(
             setup_nc.contains("D10")
                 && setup_nc.contains("NO OD TOUCH NEEDED - TURRET BORE IS ON SPINDLE CENTERLINE")
@@ -347,11 +347,11 @@ setup "Op 1" {
     // 1. Smart sequencing: OD_R (1st) -> OD_F (2nd) -> D16 (3rd, before ID_B) -> ID_B (4th) -> THR (5th, last)
     //    AND every tool keeps its EXACT top-level declaration index:
     //    thr=T01, id_b=T02, d16=T03, od_f=T04, od_r=T05 in BOTH setup AND production G-code!
-    let p_od_r = setup_nc.find("TOOL 1/5: OD_R [TYPE: OD_TURN, STATION T05, OFFSET 05]").expect("OD_R should be setup step 1 with station T05");
-    let p_od_f = setup_nc.find("TOOL 2/5: OD_F [TYPE: OD_TURN, STATION T04, OFFSET 04]").expect("OD_F should be setup step 2 with station T04");
-    let p_d16 = setup_nc.find("TOOL 3/5: D16 [TYPE: TWIST_DRILL, STATION T03, OFFSET 03]").expect("D16 should be setup step 3 with station T03");
-    let p_id_b = setup_nc.find("TOOL 4/5: ID_B [TYPE: ID_BORE, STATION T02, OFFSET 02]").expect("ID_B should be setup step 4 with station T02");
-    let p_thr = setup_nc.find("TOOL 5/5: THR [TYPE: OD_THREAD, STATION T01, OFFSET 01]").expect("THR should be setup step 5 with station T01");
+    let p_od_r = setup_nc.find("TOOL 1/5: OD_R - TYPE: OD_TURN, STATION T05, OFFSET 05").expect("OD_R should be setup step 1 with station T05");
+    let p_od_f = setup_nc.find("TOOL 2/5: OD_F - TYPE: OD_TURN, STATION T04, OFFSET 04").expect("OD_F should be setup step 2 with station T04");
+    let p_d16 = setup_nc.find("TOOL 3/5: D16 - TYPE: TWIST_DRILL, STATION T03, OFFSET 03").expect("D16 should be setup step 3 with station T03");
+    let p_id_b = setup_nc.find("TOOL 4/5: ID_B - TYPE: ID_BORE, STATION T02, OFFSET 02").expect("ID_B should be setup step 4 with station T02");
+    let p_thr = setup_nc.find("TOOL 5/5: THR - TYPE: OD_THREAD, STATION T01, OFFSET 01").expect("THR should be setup step 5 with station T01");
     assert!(p_od_r < p_od_f && p_od_f < p_d16 && p_d16 < p_id_b && p_id_b < p_thr);
     assert!(setup_nc.contains("T0500 (OD_R - OFFSET 00 CANCELLED FOR SAFE SETUP)"));
     assert!(setup_nc.contains("T0400 (OD_F - OFFSET 00 CANCELLED FOR SAFE SETUP)"));
@@ -396,7 +396,7 @@ setup "Op 1" {
     assert!(p_rad_rel < p_ax_ret, "radial relief U-1.000 must precede axial retract W5.000:\n{id_b_block}");
     assert!(id_b_block.contains("G01 U1.600 F0.25"), "ID bore must feed outward (+U) 0.30mm radial DOC:\n{id_b_block}");
     assert!(id_b_block.contains("G01 W-15.000 F0.10 (CONTROLLED 10.0MM ID BORE SKIM PASS)"), "missing ID bore skim W-15.000:\n{id_b_block}");
-    assert!(id_b_block.contains("G01 W40.000 F0.50 (RETRACT Z ONLY +30MM CLEAR OF BORE - X LOCKED AT SKIMMED ID)"), "missing ID Z-only retract:\n{id_b_block}");
+    assert!(id_b_block.contains("G01 W40.000 F0.50 (RETRACT Z ONLY +30MM CLEAR - X LOCKED)"), "missing ID Z-only retract:\n{id_b_block}");
 
     // 5. Threading tool stays strictly static (never starts spindle or emits G01)
     let thr_block = &setup_nc[p_thr..];
@@ -659,9 +659,9 @@ setup "Op 1" {
     assert!(prod.contains("T1121 (CUTOFF)"), "expected T1121 for station: 11 offset: 21 cutoff:\n{prod}");
 
     // Syntec setup sequences OD_R first, yet MUST preserve station T08 / T03 / T11 (offset 21)!
-    assert!(setup.contains("TOOL 1/3: OD_R [TYPE: OD_TURN, STATION T08, OFFSET 08]") && setup.contains("T0800 (OD_R"), "setup OD_R must keep T08:\n{setup}");
-    assert!(setup.contains("TOOL 2/3: D10 [TYPE: TWIST_DRILL, STATION T03, OFFSET 03]") && setup.contains("T0300 (D10"), "setup D10 must keep T03:\n{setup}");
-    assert!(setup.contains("TOOL 3/3: CUTOFF [TYPE: PART_OFF, STATION T11, OFFSET 21]") && setup.contains("T1100 (CUTOFF"), "setup CUTOFF must keep T11/21:\n{setup}");
+    assert!(setup.contains("TOOL 1/3: OD_R - TYPE: OD_TURN, STATION T08, OFFSET 08") && setup.contains("T0800 (OD_R"), "setup OD_R must keep T08:\n{setup}");
+    assert!(setup.contains("TOOL 2/3: D10 - TYPE: TWIST_DRILL, STATION T03, OFFSET 03") && setup.contains("T0300 (D10"), "setup D10 must keep T03:\n{setup}");
+    assert!(setup.contains("TOOL 3/3: CUTOFF - TYPE: PART_OFF, STATION T11, OFFSET 21") && setup.contains("T1100 (CUTOFF"), "setup CUTOFF must keep T11/21:\n{setup}");
 
     // 2. Mill: mix of explicit pocket/index and auto-numbered tool (auto skips claimed pocket 2!)
     let mill_src = r#"
@@ -1072,10 +1072,10 @@ setup "Op 1" {
     assert!(!nc.contains("Z LENGTH H"), "lathe tool fell through to milling Z LENGTH H:\n{nc}");
 
     // Smart sequencing: OD_R (prio 0) -> U20 & IDR16 (prio 2) -> FG3 (prio 4)
-    let p_od = nc.find("OD_R [TYPE: OD_TURN").expect("OD_R");
-    let p_u = nc.find("U20 [TYPE: U_DRILL").expect("U20");
-    let p_idr = nc.find("IDR16 [TYPE: INDEXABLE_DRILL").expect("IDR16");
-    let p_fg = nc.find("FG3 [TYPE: FACE_GROOVE").expect("FG3");
+    let p_od = nc.find("OD_R - TYPE: OD_TURN").expect("OD_R");
+    let p_u = nc.find("U20 - TYPE: U_DRILL").expect("U20");
+    let p_idr = nc.find("IDR16 - TYPE: INDEXABLE_DRILL").expect("IDR16");
+    let p_fg = nc.find("FG3 - TYPE: FACE_GROOVE").expect("FG3");
     assert!(p_od < p_u && p_od < p_idr && p_u < p_fg && p_idr < p_fg, "wrong sequencing:\n{nc}");
 
     // u_drill & indexable_drill: centerline X=0.000, front insert tip, NO twist-drill point-cone note

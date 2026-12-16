@@ -5341,7 +5341,30 @@ pub fn certify_program(req: &CertifyRequest, exec_opts: &CertifyExecOptions) -> 
     let mut failures: Vec<CertificationFailure> = Vec::new();
     let mut envelope_summary = String::new();
 
+    let compliance_dialect = machine_opt
+        .as_ref()
+        .map(|m| m.dialect)
+        .unwrap_or(match flavor.as_str() {
+            "lathe" => ControllerDialect::SyntecTurn,
+            "mill_turn" => ControllerDialect::MazakEia,
+            _ => ControllerDialect::MitsubishiM80,
+        });
+
     for (key, nc) in &setups {
+        let compliance_issues =
+            crate::gcode_sanitize::audit_gcode_controller_compliance(nc, compliance_dialect);
+        for ci in compliance_issues {
+            let (gcode_line, context) = build_context(nc, ci.line);
+            failures.push(CertificationFailure {
+                setup: key.clone(),
+                line: ci.line,
+                code: "CNC-GC12".into(),
+                message: ci.message,
+                gcode_line,
+                context,
+            });
+        }
+
         let setup_idx: Option<usize> = key
             .strip_prefix("setup_")
             .and_then(|s| s.split('_').next())

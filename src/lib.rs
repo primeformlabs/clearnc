@@ -22,6 +22,7 @@ pub mod exact_geom2d;
 pub mod exact_session;
 pub mod exact_zstack;
 pub mod expander;
+pub mod gcode_sanitize;
 pub mod gcode_verify;
 pub mod geom2d;
 pub mod gouge_verify;
@@ -85,6 +86,11 @@ pub use certify::{
 };
 pub use diagnostics::{Diagnostic, Severity, SourceSpan, ValidationReport};
 pub use expander::ExpandedProgram;
+pub use gcode_sanitize::{
+    audit_gcode_controller_compliance, sanitize_comment_body, sanitize_line_in_place,
+    sanitize_lines_in_place, wrap_comment_lines, CommentStyle, ComplianceViolationKind,
+    ControllerGcodeLimits, GcodeComplianceIssue,
+};
 pub use gcode_verify::{
     verify_compiled_gcode, verify_compiled_gcode_with_options, verify_lathe_gcode,
     verify_lathe_gcode_with_options, verify_mill5_gcode, verify_mill_gcode,
@@ -2141,7 +2147,7 @@ setup "Op 1" (axis: +Z) {{
 
         // Defect D: remove M511 sync before M306 sub-chuck clamp
         let mut bad_sync = nc_map.clone();
-        bad_sync.insert("setup_1".into(), nc_map["setup_1"].replace("M511 (SYNCHRONIZE MAIN & SUB-SPINDLE PHASE/SPEED)", "(REMOVED M511)"));
+        bad_sync.insert("setup_1".into(), nc_map["setup_1"].replace("M511 (SYNCHRONIZE MAIN AND SUB-SPINDLE PHASE/SPEED)", "(REMOVED M511)"));
         let rep_sync = verify_millturn_gcode(&exp, &plan, &CompiledGcode::Setups(bad_sync), "mazak_integrex_i200st", None, SimResolution::Standard);
         assert!(!rep_sync.ok && rep_sync.issues.iter().any(|i| i.rule == "gcode_transfer_without_sync"), "Expected gcode_transfer_without_sync");
     }
