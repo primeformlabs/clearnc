@@ -594,6 +594,8 @@ pub struct LatheSimData {
     pub step_snapshots: Vec<LatheStepSnapshot>,
     #[serde(default)]
     pub threads: Vec<LatheThreadZone>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<SimCollision>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1042,13 +1044,18 @@ pub struct SimulationResult {
 }
 
 impl SimulationResult {
-    /// Collect all non-fatal simulation physics warnings (e.g. `CNC-SIM05`) across all mill setups.
+    /// Collect all non-fatal simulation physics warnings (e.g. `CNC-SIM05`) across all setups.
     pub fn all_warnings(&self) -> Vec<&SimCollision> {
-        self.setups
-            .iter()
-            .filter_map(|s| s.mill.as_ref())
-            .flat_map(|m| m.warnings.iter())
-            .collect()
+        let mut warnings = Vec::new();
+        for setup in &self.setups {
+            if let Some(mill) = &setup.mill {
+                warnings.extend(mill.warnings.iter());
+            }
+            if let Some(lathe) = &setup.lathe {
+                warnings.extend(lathe.warnings.iter());
+            }
+        }
+        warnings
     }
 
     /// Collect all part-vs-target dimensional audit findings (`unmachined_ridges` + `floor_gouges`)
@@ -1927,6 +1934,27 @@ fn simulate_lathe_setup(
     let jaw_face_z = q_val(exp_setup.workholding.get("jaw_face_z"), &[Dimension::Length]);
     let declared_grip_len = q_val(exp_setup.workholding.get("grip_len"), &[Dimension::Length]);
     let jaw_margin = q_val(exp_setup.safety.get("jaw_margin"), &[Dimension::Length]).unwrap_or(2.0);
+    let mut planned_radial_doc_by_line: HashMap<usize, f64> = HashMap::new();
+    let mut planned_radial_doc_by_tool: HashMap<String, f64> = HashMap::new();
+    for st in &exp_setup.steps {
+        for op in &st.ops {
+            if matches!(op.kind.as_str(), "turn_rough" | "bore_rough") {
+                if let Some(doc) = q_val(op.fields.get("doc"), &[Dimension::Length]) {
+                    if doc > 0.0 {
+                        planned_radial_doc_by_line.insert(op.span.line, doc);
+                        if let Some(tname) = op.fields.get("tool").and_then(EvalVal::as_str) {
+                            let entry = planned_radial_doc_by_tool
+                                .entry(tname.to_string())
+                                .or_insert(0.0);
+                            if doc > *entry {
+                                *entry = doc;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     let tailstock_initial_active = exp_setup
         .workholding
         .get("tailstock_active")
@@ -1934,6 +1962,8 @@ fn simulate_lathe_setup(
         .unwrap_or(false);
     let mut tailstock_active = tailstock_initial_active;
     let mut tailstock_center_z = q_val(exp_setup.workholding.get("tailstock_center_z"), &[Dimension::Length]);
+    let (lathe_headstock, lathe_turret, lathe_default_mounting) =
+        crate::turning_geom::resolve_lathe_machine_layout(&prog.machine, lathe_machine);
     let default_lathe_post = crate::motion::LathePostOptions::default();
     let eff_lathe_post = lathe_post.unwrap_or(&default_lathe_post);
     let z_zero_mode = crate::validator::resolve_lathe_z_zero(exp_setup);
@@ -2217,6 +2247,8 @@ fn simulate_lathe_setup(
     let mut threads: Vec<LatheThreadZone> = Vec::new();
     let mut tailstock_events: Vec<TailstockSimEvent> = Vec::new();
     let mut seen_collisions: HashSet<(usize, usize, String)> = HashSet::new();
+    let mut warnings: Vec<SimCollision> = Vec::new();
+    let mut seen_warnings: HashSet<(usize, usize, String)> = HashSet::new();
 
     let z_to_bin = |z: f64| -> Option<usize> {
         if z < z_min - 1e-4 || z > z_max + 1e-4 {
@@ -2564,6 +2596,28 @@ fn simulate_lathe_setup(
             }
         };
 
+        let mut push_warning = |code: &str, kind: &str, msg: String, dia_hit: f64, z_hit: f64| {
+            let key = (mv.step_index, mv.source_line, code.to_string());
+            if seen_warnings.insert(key) {
+                warnings.push(SimCollision {
+                    code: code.to_string(),
+                    kind: kind.to_string(),
+                    message: msg,
+                    setup_index: sm.index,
+                    setup_title: sm.title.clone(),
+                    step_index: mv.step_index,
+                    step_title: mv.step_title.clone(),
+                    move_index: seg_idx,
+                    source_line: mv.source_line,
+                    tool_name: cur_tool.clone(),
+                    x: r2(dia_hit / 2.0),
+                    y: 0.0,
+                    z: r2(z_hit),
+                    dia: Some(r2(dia_hit)),
+                });
+            }
+        };
+
         let is_non_cutting_ref = matches!(
             mv.op_kind.as_str(),
             "bar_stop" | "locate_datum" | "check_tool"
@@ -2770,6 +2824,95 @@ fn simulate_lathe_setup(
                                 );
                             }
                         }
+                    }
+                }
+
+                // Inline CNC-SIM04: illegal radial or steep back-flank plunge by a non-plunging
+                // turning insert (od_turn / id_bore / od_rough / od_finish / id_rough / id_finish).
+                if mv.kind == "linear" {
+                    let planned_doc_opt = planned_radial_doc_by_line
+                        .get(&mv.source_line)
+                        .copied()
+                        .or_else(|| {
+                            cur_tool
+                                .as_deref()
+                                .and_then(|t| planned_radial_doc_by_tool.get(t))
+                                .copied()
+                        });
+                    if let Some((msg, hit_dia, hit_z)) = evaluate_lathe_sim04_illegal_plunge(
+                        cur_tool.as_deref().unwrap_or("tool"),
+                        tool_type,
+                        tool_fields,
+                        &mv.op_kind,
+                        planned_doc_opt,
+                        r0,
+                        cur_z,
+                        r1,
+                        next_z,
+                        back_front_z,
+                        bin_size,
+                        lathe_headstock,
+                        lathe_turret,
+                        lathe_default_mounting,
+                        &od_r,
+                        &id_r,
+                        &z_to_bin,
+                    ) {
+                        push_collision(
+                            "CNC-SIM04",
+                            "illegal_axial_plunge",
+                            msg,
+                            hit_dia,
+                            hit_z,
+                        );
+                    }
+                }
+
+                if let Some(&planned_doc) = planned_radial_doc_by_line.get(&mv.source_line) {
+                    let is_bore = mv.op_kind == "bore_rough";
+                    let mut max_eng = 0.0_f64;
+                    let mut max_dia = cur_dia;
+                    let mut max_z = cur_z;
+                    let samples = 8usize;
+                    for i in 0..=samples {
+                        let t = i as f64 / samples as f64;
+                        let dia_t = cur_dia + (next_dia - cur_dia) * t;
+                        let z_t = cur_z + (next_z - cur_z) * t;
+                        let r_t = (dia_t * 0.5).max(0.0);
+                        let Some(bi) = z_to_bin(z_t) else { continue };
+                        let eng = if is_bore {
+                            if id_r[bi] <= 0.05 {
+                                continue;
+                            }
+                            (r_t - id_r[bi]).max(0.0)
+                        } else {
+                            if od_r[bi] <= 0.05 {
+                                continue;
+                            }
+                            (od_r[bi] - r_t).max(0.0)
+                        };
+                        if eng > max_eng {
+                            max_eng = eng;
+                            max_dia = dia_t;
+                            max_z = z_t;
+                        }
+                    }
+                    if max_eng > planned_doc * 1.6 + 0.15 {
+                        push_warning(
+                            "CNC-SIM05",
+                            "unplanned_engagement_spike",
+                            format!(
+                                "Lathe '{}' removes {:.2}mm radially at Z={:.2}mm (Ø{:.2}mm) — {:.2}× the planned {:.2}mm depth of cut; check for skipped roughing passes or extra raw stock.",
+                                cur_tool.as_deref().unwrap_or("tool"),
+                                max_eng,
+                                max_z,
+                                max_dia,
+                                max_eng / planned_doc,
+                                planned_doc
+                            ),
+                            max_dia,
+                            max_z,
+                        );
                     }
                 }
 
@@ -3296,6 +3439,7 @@ fn simulate_lathe_setup(
                 final_id_r: id_r.iter().map(|&v| r2(v)).collect(),
                 step_snapshots,
                 threads,
+                warnings,
             }),
             mill: None,
             mill5: None,
@@ -3322,6 +3466,334 @@ fn canonical_face_index(axis: &str) -> usize {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn evaluate_lathe_sim04_illegal_plunge(
+    tool_name: &str,
+    tool_type: &str,
+    tool_fields: Option<&HashMap<String, EvalVal>>,
+    op_kind: &str,
+    planned_doc: Option<f64>,
+    r0: f64,
+    z0: f64,
+    r1: f64,
+    z1: f64,
+    front_face_z: f64,
+    bin_size: f64,
+    headstock: crate::turning_geom::HeadstockSide,
+    turret: crate::turning_geom::TurretPosition,
+    default_mounting: crate::turning_geom::ToolMounting,
+    od_r: &[f64],
+    id_r: &[f64],
+    z_to_bin: &impl Fn(f64) -> Option<usize>,
+) -> Option<(String, f64, f64)> {
+    let is_od_turning = matches!(tool_type, "od_turn" | "od_rough" | "od_finish");
+    let is_id_turning = matches!(tool_type, "id_bore" | "id_rough" | "id_finish");
+    if !is_od_turning && !is_id_turning {
+        return None;
+    }
+    if matches!(
+        op_kind,
+        "face"
+            | "back_face"
+            | "groove"
+            | "part_off"
+            | "thread"
+            | "drill"
+            | "center_drill"
+            | "spot_drill"
+            | "ream"
+            | "tap"
+    ) {
+        return None;
+    }
+
+    let insert_code = tool_fields
+        .and_then(|tf| tf.get("insert"))
+        .and_then(EvalVal::as_str);
+    let eff_hand = tool_fields
+        .map(|tf| crate::turning_geom::resolve_effective_tool_hand(tf, turret, default_mounting))
+        .unwrap_or(crate::turning_geom::TurningHand::Right);
+    let approach_deg = tool_fields.and_then(|tf| q_val(tf.get("approach"), &[Dimension::Angle]));
+    let fallback_nose_r = if is_id_turning { 0.4 } else { 0.8 };
+    let explicit_nose_r =
+        tool_fields.and_then(|tf| q_val(tf.get("nose_rad"), &[Dimension::Length]));
+    let tool_env = crate::turning_geom::TurningToolEnvelope::from_tool_params(
+        insert_code,
+        Some(eff_hand.as_str()),
+        approach_deg,
+        explicit_nose_r.unwrap_or(fallback_nose_r).max(0.0),
+        is_id_turning,
+    )
+    .or_else(|_| {
+        crate::turning_geom::TurningToolEnvelope::from_tool_params(
+            None,
+            Some(eff_hand.as_str()),
+            approach_deg,
+            explicit_nose_r.unwrap_or(fallback_nose_r).max(0.0),
+            is_id_turning,
+        )
+    })
+    .ok();
+
+    let nose_r = explicit_nose_r
+        .or_else(|| tool_env.as_ref().map(|e| e.nose_rad_mm))
+        .unwrap_or(fallback_nose_r)
+        .max(0.0);
+    let trailing_clearance_deg = tool_env
+        .as_ref()
+        .map(|e| e.trailing_clearance_deg.max(0.0))
+        .unwrap_or(if is_id_turning { 30.0 } else { 5.0 });
+    let hand = tool_env.as_ref().map(|e| e.hand).unwrap_or(eff_hand);
+    let is_round_insert = tool_env.as_ref().is_some_and(|e| e.insert.is_round);
+
+    // Normal axial cutting direction accounting for headstock side, turret position, and mounting:
+    // Left headstock chuck sits at -Z; Right effective hand cuts toward chuck, Left away from chuck.
+    let chuck_z = match headstock {
+        crate::turning_geom::HeadstockSide::Left => -1.0,
+        crate::turning_geom::HeadstockSide::Right => 1.0,
+    };
+    let feed_z = match hand {
+        crate::turning_geom::TurningHand::Left => -chuck_z,
+        crate::turning_geom::TurningHand::Right | crate::turning_geom::TurningHand::Neutral => {
+            chuck_z
+        }
+    };
+
+    let dz = z1 - z0;
+    let dr = r1 - r0;
+    // Positive when moving radially INTO stock material.
+    let radial_in = if is_id_turning { dr } else { -dr };
+    let plunge_thresh = nose_r + 0.5;
+    // Compiler-generated behind-flange valley roughing passes step radially by `1 × doc` at
+    // reduced feed; permit a single planned `doc` step on roughing ops while flagging any deeper
+    // blind radial plunge (and enforce strict `nose_rad + 0.5mm` on all other ops/moves).
+    let radial_plunge_thresh = match planned_doc {
+        Some(doc) if matches!(op_kind, "turn_rough" | "bore_rough") => {
+            plunge_thresh.max(doc + 0.25)
+        }
+        _ => plunge_thresh,
+    };
+    let trail_step = (bin_size * 1.5).max(0.5);
+
+    // Helper: confined radial engagement at (r, z) requiring uncut solid stock both at `z`
+    // and on the trailing (back-flank) side so legitimate front-face / step-shoulder facing
+    // cuts over open air never false-trigger.
+    let confined_engagement_at = |r: f64, z: f64| -> f64 {
+        let Some(bi_here) = z_to_bin(z) else {
+            return 0.0;
+        };
+        let od_here = od_r[bi_here];
+        if od_here <= 0.05 {
+            return 0.0;
+        }
+        let trail_ok_od = |z_probe: f64| -> f64 {
+            z_to_bin(z_probe).map(|bi| od_r[bi]).unwrap_or(0.0)
+        };
+        let trail_ok_id = |z_probe: f64| -> f64 {
+            z_to_bin(z_probe)
+                .map(|bi| if od_r[bi] > 0.05 { id_r[bi] } else { f64::INFINITY })
+                .unwrap_or(f64::INFINITY)
+        };
+
+        if is_od_turning {
+            let od_trail = match hand {
+                crate::turning_geom::TurningHand::Neutral => {
+                    trail_ok_od(z + trail_step).min(trail_ok_od(z - trail_step))
+                }
+                _ => trail_ok_od(z - feed_z * trail_step),
+            };
+            (od_here.min(od_trail) - r).max(0.0)
+        } else {
+            let id_here = id_r[bi_here];
+            let id_trail = match hand {
+                crate::turning_geom::TurningHand::Neutral => {
+                    trail_ok_id(z + trail_step).max(trail_ok_id(z - trail_step))
+                }
+                _ => trail_ok_id(z - feed_z * trail_step),
+            };
+            let confined_id = id_here.max(id_trail);
+            if !confined_id.is_finite() {
+                0.0
+            } else {
+                (r.min(od_here) - confined_id).max(0.0)
+            }
+        }
+    };
+
+    // 1. Strict radial plunge into solid stock (|ΔZ| <= 0.05 mm)
+    if dz.abs() <= 0.05 {
+        if is_round_insert || radial_in <= radial_plunge_thresh {
+            return None;
+        }
+        let z_mid = 0.5 * (z0 + z1);
+        // Never flag valid front-face passes / lead-ins at or in front of the datum face.
+        if is_od_turning
+            && hand != crate::turning_geom::TurningHand::Left
+            && z_mid >= front_face_z - 0.15
+        {
+            return None;
+        }
+        let Some(bi_here) = z_to_bin(z_mid) else {
+            return None;
+        };
+        let od_here = od_r[bi_here];
+        if od_here <= 0.05 {
+            return None;
+        }
+        let buried_depth = if is_od_turning {
+            let od_trail = match hand {
+                crate::turning_geom::TurningHand::Neutral => z_to_bin(z_mid + trail_step)
+                    .map(|bi| od_r[bi])
+                    .unwrap_or(0.0)
+                    .min(z_to_bin(z_mid - trail_step).map(|bi| od_r[bi]).unwrap_or(0.0)),
+                _ => z_to_bin(z_mid - feed_z * trail_step)
+                    .map(|bi| od_r[bi])
+                    .unwrap_or(0.0),
+            };
+            let confined_od = od_here.min(od_trail);
+            (r0.min(confined_od) - r1).max(0.0)
+        } else {
+            let id_here = id_r[bi_here];
+            let id_trail = match hand {
+                crate::turning_geom::TurningHand::Neutral => {
+                    let a = z_to_bin(z_mid + trail_step)
+                        .map(|bi| if od_r[bi] > 0.05 { id_r[bi] } else { f64::INFINITY })
+                        .unwrap_or(f64::INFINITY);
+                    let b = z_to_bin(z_mid - trail_step)
+                        .map(|bi| if od_r[bi] > 0.05 { id_r[bi] } else { f64::INFINITY })
+                        .unwrap_or(f64::INFINITY);
+                    a.max(b)
+                }
+                _ => z_to_bin(z_mid - feed_z * trail_step)
+                    .map(|bi| if od_r[bi] > 0.05 { id_r[bi] } else { f64::INFINITY })
+                    .unwrap_or(f64::INFINITY),
+            };
+            let confined_id = id_here.max(id_trail);
+            if !confined_id.is_finite() {
+                0.0
+            } else {
+                (r1.min(od_here) - r0.max(confined_id)).max(0.0)
+            }
+        };
+
+        if buried_depth > radial_plunge_thresh {
+            let side_label = if is_id_turning { "ID boring" } else { "OD turning" };
+            return Some((
+                format!(
+                    "Illegal radial plunge: non-plunging {} insert '{}' ({}) plunges {:.2}mm radially into solid stock at Z={:.2}mm (Ø{:.2}mm -> Ø{:.2}mm, exceeds safe plunge threshold {:.2}mm).",
+                    side_label,
+                    tool_name,
+                    tool_type,
+                    buried_depth,
+                    z_mid,
+                    r0 * 2.0,
+                    r1 * 2.0,
+                    radial_plunge_thresh,
+                ),
+                r1 * 2.0,
+                z_mid,
+            ));
+        }
+        return None;
+    }
+
+    // 2. Steep back-flank or backward axial dive into uncut solid material (|ΔZ| > 0.05 mm)
+    let axial_fwd = if hand == crate::turning_geom::TurningHand::Neutral {
+        dz.abs()
+    } else {
+        dz * feed_z
+    };
+
+    // Sample live engagement along the segment to verify we are genuinely cutting uncut solid stock.
+    let samples = 12usize;
+    let mut max_confined_eng = 0.0_f64;
+    let mut max_raw_eng = 0.0_f64;
+    let mut hit_dia = r1 * 2.0;
+    let mut hit_z = z1;
+    for i in 1..=samples {
+        let t = i as f64 / samples as f64;
+        let r_t = r0 + dr * t;
+        let z_t = z0 + dz * t;
+        let c_eng = confined_engagement_at(r_t, z_t);
+        if c_eng > max_confined_eng {
+            max_confined_eng = c_eng;
+            hit_dia = r_t * 2.0;
+            hit_z = z_t;
+        }
+        if let Some(bi) = z_to_bin(z_t) {
+            if od_r[bi] > 0.05 {
+                let raw = if is_od_turning {
+                    (od_r[bi] - r_t).max(0.0)
+                } else {
+                    (r_t.min(od_r[bi]) - id_r[bi]).max(0.0)
+                };
+                if raw > max_raw_eng {
+                    max_raw_eng = raw;
+                    if max_confined_eng <= 0.05 {
+                        hit_dia = r_t * 2.0;
+                        hit_z = z_t;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2a. Forward move diving inward steeper than the insert's trailing clearance angle.
+    if axial_fwd > 0.05 && radial_in > plunge_thresh && max_confined_eng > plunge_thresh {
+        let dive_angle_deg = radial_in.atan2(axial_fwd).to_degrees();
+        if dive_angle_deg > trailing_clearance_deg + 2.0 {
+            let side_label = if is_id_turning { "ID boring" } else { "OD turning" };
+            return Some((
+                format!(
+                    "Illegal back-flank plunge: non-plunging {} insert '{}' ({}) dives at {:.1}deg into solid stock at Ø{:.2}mm, Z={:.2}mm ({:.2}mm radial engagement exceeds insert trailing clearance {:.1}deg).",
+                    side_label,
+                    tool_name,
+                    tool_type,
+                    dive_angle_deg,
+                    hit_dia,
+                    hit_z,
+                    max_confined_eng,
+                    trailing_clearance_deg,
+                ),
+                hit_dia,
+                hit_z,
+            ));
+        }
+    }
+
+    // 2b. Backward axial dive (opposite to insert hand's cutting direction) into uncut solid stock.
+    if hand != crate::turning_geom::TurningHand::Neutral
+        && axial_fwd < -0.05
+        && radial_in >= -0.05
+        && max_raw_eng > plunge_thresh
+    {
+        let side_label = if is_id_turning { "ID boring" } else { "OD turning" };
+        let hand_label = match hand {
+            crate::turning_geom::TurningHand::Left => "left-hand",
+            _ => "right-hand",
+        };
+        return Some((
+            format!(
+                "Illegal backward axial dive: {} {} insert '{}' ({}) feeds backward (ΔZ={:+.2}mm) into uncut solid stock at Ø{:.2}mm, Z={:.2}mm ({:.2}mm radial engagement exceeds {:.2}mm).",
+                hand_label,
+                side_label,
+                tool_name,
+                tool_type,
+                dz,
+                hit_dia,
+                hit_z,
+                max_raw_eng,
+                plunge_thresh,
+            ),
+            hit_dia,
+            hit_z,
+        ));
+    }
+
+    None
+}
+
+
+
 fn simulate_mill_setup(
     prog: &ExpandedProgram,
     exp_setup: &ExpandedSetup,
