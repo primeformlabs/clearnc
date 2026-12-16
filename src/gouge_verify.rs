@@ -2102,26 +2102,6 @@ fn verify_lathe_setup_gouges(
             source_line: Some(wg.source_line),
         });
     }
-
-    for ((step_idx, op_kind, source_line), cut_count) in unchecked_explicit_ops {
-        issues.push(GcodeVerifyIssue {
-            code: "CNC-GC06".into(),
-            severity: Severity::Warning,
-            rule: "unchecked_explicit_toolpath".into(),
-            program_key: program_key.to_string(),
-            gcode_line: 0,
-            message: format!(
-                "Step {} contains {} cutting move(s) via '{}' that bypass contour-based CNC-GC06 finished-part gouge checking.",
-                step_idx, cut_count, op_kind
-            ),
-            hint: Some(
-                "Use native ClearNC ops (pocket, profile_outside, profile_inside, bore) for full CNC-GC06 gouge proof, or inspect in 3D STEP Compare."
-                    .into(),
-            ),
-            setup_index: Some(sm.index),
-            source_line: (source_line > 0).then_some(source_line),
-        });
-    }
 }
 
 fn min_dist_to_zr_poly(pt: (f64, f64), poly: &[lathe_path::P]) -> f64 {
@@ -4006,7 +3986,7 @@ setup "Op 1 - Explicit" (axis: +Z) {
   }
 }
 "#;
-        let res = crate::compile_program(src, None, None, None, None, Some(false), Some("coarse"));
+        let res = crate::compile_program(src, None, None, None);
         assert!(res.ok, "explicit sampled_surface warning must not fail compile: {:?}", res.validation);
         let gv = res.gcode_verification.expect("expected gcode_verification");
         assert!(
