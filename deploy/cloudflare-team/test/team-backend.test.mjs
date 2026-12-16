@@ -1,6 +1,5 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { DatabaseSync } from "node:sqlite";
 
 import {
   COOKIE_OAUTH,
@@ -10,216 +9,26 @@ import {
   createSessionCookie,
   decodeJwtPayload,
   generatePkcePair,
+  hashPassword,
   parseCookies,
   sanitizeReturnTo,
   sha256Base64Url,
   signPayload,
   validateMicrosoftIdTokenClaims,
+  verifyPassword,
   verifyPayload,
 } from "../src/auth.mjs";
-import worker from "../src/index.mjs";
-import {
-  MAX_WS_SOURCE_BYTES,
-  TeamWorkspaceDO,
-  sanitizeFileName,
-  sanitizeFolder,
-} from "../src/workspace-do.mjs";
+import { sanitizeFileName, sanitizeFolder } from "../src/workspace-do.mjs";
+import { createTestHarness as createBaseHarness } from "./harness.mjs";
 
-// ---------------------------------------------------------------------------
-// Test Harness: Real SQLite (`node:sqlite`) + Mock WebSocket Hibernation DO
-// ---------------------------------------------------------------------------
-
-/**
- * Wrap Node's built-in SQLite `DatabaseSync` to match Cloudflare Durable Objects'
- * `ctx.storage.sql.exec(query, ...bindings)` cursor API.
- */
-function createMockDoSql() {
-  const db = new DatabaseSync(":memory:");
-  return {
-    db,
-    exec(query, ...bindings) {
-      const trimmed = query.trim();
-      const stmt = db.prepare(trimmed);
-      if (/^SELECT\b/i.test(trimmed)) {
-        const rows = stmt.all(...bindings).map((r) => ({ ...r }));
-        return {
-          toArray: () => rows,
-          one: () => {
-            if (rows.length !== 1) throw new Error(`Expected 1 row, got ${rows.length}`);
-            return rows[0];
-          },
-          [Symbol.iterator]: () => rows[Symbol.iterator](),
-        };
-      }
-      stmt.run(...bindings);
-      return {
-        toArray: () => [],
-        [Symbol.iterator]: () => [][Symbol.iterator](),
-      };
-    },
-  };
-}
-
-class MockWebSocket {
-  constructor(label = "") {
-    this.label = label;
-    this.attachment = null;
-    this.sent = [];
-    this.closed = false;
-    this.closeInfo = null;
-    this.peer = null;
-  }
-
-  serializeAttachment(value) {
-    this.attachment = structuredClone(value);
-  }
-
-  deserializeAttachment() {
-    return this.attachment === null ? null : structuredClone(this.attachment);
-  }
-
-  send(data) {
-    if (this.closed) {
-      throw new Error("Socket is closed");
-    }
-    this.sent.push(typeof data === "string" ? JSON.parse(data) : data);
-  }
-
-  close(code = 1000, reason = "") {
-    this.closed = true;
-    this.closeInfo = { code, reason };
-  }
-
-  drainMessages() {
-    const copy = this.sent.slice();
-    this.sent.length = 0;
-    return copy;
-  }
-}
-
-function createTestHarness(envOverrides = {}) {
-  const sql = createMockDoSql();
-  /** @type {Set<MockWebSocket>} */
-  const acceptedSockets = new Set();
-
-  const ctx = {
-    storage: { sql },
-    blockConcurrencyWhile(fn) {
-      return Promise.resolve().then(fn);
-    },
-    acceptWebSocket(ws) {
-      acceptedSockets.add(ws);
-    },
-    getWebSockets() {
-      return Array.from(acceptedSockets);
-    },
-  };
-
-  const baseEnv = {
-    ORG_NAME: "Test Precision Works",
+/** Harness with Microsoft Entra ID configured (this file covers the SSO / cookie / PKCE layer). */
+function createTestHarness(overrides = {}) {
+  return createBaseHarness({
     MS_TENANT_ID: "11111111-2222-3333-4444-555555555555",
     MS_CLIENT_ID: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
     MS_CLIENT_SECRET: "super-secret-entra-client-secret",
-    SESSION_SECRET: "test-hmac-session-secret-32bytes-minimum!!",
-    ALLOWED_EMAIL_DOMAINS: "",
-    DEV_AUTH: "false",
-    __createWebSocketPair() {
-      const client = new MockWebSocket("client");
-      const server = new MockWebSocket("server");
-      client.peer = server;
-      server.peer = client;
-      return [client, server];
-    },
-    __createWsUpgradeResponse(client) {
-      const res = new Response(null, { status: 200, headers: { "X-Mock-Ws-Upgrade": "101" } });
-      res.webSocket = client;
-      return res;
-    },
-    ASSETS: {
-      async fetch(req) {
-        const u = new URL(req.url);
-        return new Response(`STATIC:${u.pathname}`, {
-          status: 200,
-          headers: { "Content-Type": "text/html" },
-        });
-      },
-    },
-    ...envOverrides,
-  };
-
-  const workspaceDo = new TeamWorkspaceDO(ctx, baseEnv);
-
-  const env = {
-    ...baseEnv,
-    TEAM_WORKSPACE: {
-      idFromName(name) {
-        return { name };
-      },
-      get() {
-        return {
-          fetch: (req) => workspaceDo.fetch(req),
-        };
-      },
-    },
-  };
-
-  /**
-   * Create a valid `Cookie: clearnc_session=...` header for a user.
-   */
-  async function authCookieFor(user) {
-    const setCookie = await createSessionCookie(user, env.SESSION_SECRET, true);
-    return setCookie.split(";")[0];
-  }
-
-  /**
-   * Perform an HTTP request against the Worker entrypoint.
-   */
-  async function callWorker(path, { method = "GET", headers = {}, body, cookie } = {}) {
-    const hdrs = new Headers(headers);
-    if (cookie) hdrs.set("Cookie", cookie);
-    if (body !== undefined && !hdrs.has("Content-Type")) {
-      hdrs.set("Content-Type", "application/json");
-    }
-    const req = new Request(`https://studio.example.com${path}`, {
-      method,
-      headers: hdrs,
-      body: body !== undefined ? (typeof body === "string" ? body : JSON.stringify(body)) : undefined,
-    });
-    return worker.fetch(req, env, {});
-  }
-
-  /**
-   * Open a WebSocket connection for a user through the Worker -> DO upgrade path.
-   * Returns the server-side MockWebSocket (where DO calls `ws.send(...)`).
-   */
-  async function connectWs(user) {
-    const cookie = await authCookieFor(user);
-    const res = await callWorker("/api/team/ws", {
-      method: "GET",
-      cookie,
-      headers: { Upgrade: "websocket" },
-    });
-    assert.equal(res.headers.get("X-Mock-Ws-Upgrade"), "101");
-    assert.ok(res.webSocket);
-    const serverWs = res.webSocket.peer;
-    assert.ok(serverWs);
-    return serverWs;
-  }
-
-  function disconnectWs(serverWs) {
-    acceptedSockets.delete(serverWs);
-    return workspaceDo.webSocketClose(serverWs, 1000, "client_closed", true);
-  }
-
-  return {
-    env,
-    workspaceDo,
-    acceptedSockets,
-    authCookieFor,
-    callWorker,
-    connectWs,
-    disconnectWs,
-  };
+    ...overrides,
+  });
 }
 
 function makeFakeJwt(payloadObj) {
@@ -363,7 +172,7 @@ describe("auth.mjs — HMAC cookies, PKCE S256, and single-tenant OIDC validatio
     assert.equal(expired.status, 401);
   });
 
-  it("sanitizes returnTo, folders, and filenames safely", () => {
+  it("sanitizes returnTo, folders, and filenames safely (shared protocol rules)", () => {
     assert.equal(sanitizeReturnTo("/studio.html?file=1"), "/studio.html?file=1");
     assert.equal(sanitizeReturnTo("https://evil.example/phish"), "/studio.html");
     assert.equal(sanitizeReturnTo("//evil.example"), "/studio.html");
@@ -372,14 +181,24 @@ describe("auth.mjs — HMAC cookies, PKCE S256, and single-tenant OIDC validatio
     assert.equal(sanitizeFolder("/mill3///brackets/rev-a/"), "mill3/brackets/rev-a");
     assert.equal(sanitizeFolder("\\lathe\\shafts\\"), "lathe/shafts");
     assert.equal(sanitizeFolder(""), "");
-    assert.throws(() => sanitizeFolder("mill3/../secrets"), /must not contain/);
-    assert.throws(() => sanitizeFolder("./local"), /must not contain/);
+    assert.throws(() => sanitizeFolder("mill3/../secrets"), /Invalid folder path/);
 
     assert.equal(sanitizeFileName("bracket"), "bracket.cnc");
     assert.equal(sanitizeFileName("bracket.CNC"), "bracket.cnc");
-    assert.equal(sanitizeFileName("sub/dir/valve.cnc"), "subdirvalve.cnc");
-    assert.throws(() => sanitizeFileName("../escape.cnc"), /must not contain/);
-    assert.throws(() => sanitizeFileName(".cnc"), /must include characters/);
+    assert.equal(sanitizeFileName("sub/dir/valve.cnc"), "valve.cnc");
+    assert.throws(() => sanitizeFileName(".cnc"), /Filename cannot be empty/);
+  });
+
+  it("hashes passwords with salted PBKDF2-SHA256 and verifies in constant time", async () => {
+    const h1 = await hashPassword("hunter2-hunter2");
+    const h2 = await hashPassword("hunter2-hunter2");
+    assert.match(h1, /^pbkdf2:sha256:100000:[0-9a-f]{32}:[0-9a-f]{64}$/);
+    assert.notEqual(h1, h2); // random per-user salt
+    assert.equal(await verifyPassword("hunter2-hunter2", h1), true);
+    assert.equal(await verifyPassword("hunter2-hunter3", h1), false);
+    assert.equal(await verifyPassword("hunter2-hunter2", "scrypt:aa:bb"), false);
+    assert.equal(await verifyPassword(null, h1), false);
+    assert.equal(await verifyPassword("x", "pbkdf2:sha256:100000:zz:zz"), false);
   });
 
   it("builds Microsoft authorize URL and decodes JWT payloads accurately", () => {
@@ -417,8 +236,12 @@ describe("index.mjs — Config, Microsoft Entra OIDC flow, session cookies, and 
     assert.equal(cfgRes.status, 200);
     assert.deepEqual(await cfgRes.json(), {
       enabled: true,
+      mode: "multi_tenant",
       provider: "microsoft",
       orgName: "Test Precision Works",
+      brandName: null,
+      brandUrl: null,
+      auth: { password: true, microsoft: true, signupEnabled: true },
       loginUrl: "/auth/login",
       logoutUrl: "/auth/logout",
       devAuth: false,
@@ -545,6 +368,7 @@ describe("index.mjs — Config, Microsoft Entra OIDC flow, session cookies, and 
     assert.deepEqual(await meRes.json(), {
       user: { id: "oid-alice", email: "alice@precision.test", name: "Alice Machinist" },
       orgName: "Test Precision Works",
+      teams: [],
     });
 
     // Tampered session cookie is rejected
@@ -589,547 +413,3 @@ describe("index.mjs — Config, Microsoft Entra OIDC flow, session cookies, and 
   });
 });
 
-// ---------------------------------------------------------------------------
-// 3. Files API: Personal Isolation, Shared Visibility, Move, Copy, 409 Conflict
-// ---------------------------------------------------------------------------
-
-describe("TeamWorkspaceDO — Personal isolation, Shared collaboration, Move/Copy, and 409 Conflict", () => {
-  const ALICE = { id: "user-alice", email: "alice@org.test", name: "Alice" };
-  const BOB = { id: "user-bob", email: "bob@org.test", name: "Bob" };
-
-  it("enforces strict Personal isolation between User A and User B while sharing Shared files", async () => {
-    const { authCookieFor, callWorker } = createTestHarness();
-    const aliceCookie = await authCookieFor(ALICE);
-    const bobCookie = await authCookieFor(BOB);
-
-    // Alice creates a personal file and a shared file
-    const pCreate = await callWorker("/api/team/files", {
-      method: "POST",
-      cookie: aliceCookie,
-      body: {
-        scope: "personal",
-        folder: "/drafts//mill3/",
-        name: "secret_fixture",
-        source: "flavor mill3\nstock 100 100 25",
-        flavor: "mill3",
-        material: "6061-T6",
-      },
-    });
-    assert.equal(pCreate.status, 201);
-    const { file: alicePersonal } = await pCreate.json();
-    assert.equal(alicePersonal.scope, "personal");
-    assert.equal(alicePersonal.ownerId, ALICE.id);
-    assert.equal(alicePersonal.folder, "drafts/mill3");
-    assert.equal(alicePersonal.name, "secret_fixture.cnc");
-    assert.equal(alicePersonal.version, 1);
-
-    const sCreate = await callWorker("/api/team/files", {
-      method: "POST",
-      cookie: aliceCookie,
-      body: {
-        scope: "shared",
-        folder: "production/lathe",
-        name: "drive_shaft.cnc",
-        source: "flavor lathe\nstock od 50 len 120",
-        flavor: "lathe",
-        material: "4140",
-      },
-    });
-    assert.equal(sCreate.status, 201);
-    const { file: sharedFile } = await sCreate.json();
-    assert.equal(sharedFile.scope, "shared");
-    assert.equal(sharedFile.ownerId, null);
-
-    // Alice lists files: sees 1 personal + 1 shared, neither containing `source`
-    const aliceListRes = await callWorker("/api/team/files", { cookie: aliceCookie });
-    assert.equal(aliceListRes.status, 200);
-    const aliceList = await aliceListRes.json();
-    assert.equal(aliceList.personal.length, 1);
-    assert.equal(aliceList.shared.length, 1);
-    assert.equal("source" in aliceList.personal[0], false);
-    assert.equal("source" in aliceList.shared[0], false);
-
-    // Bob lists files: sees 0 personal + 1 shared
-    const bobListRes = await callWorker("/api/team/files", { cookie: bobCookie });
-    assert.equal(bobListRes.status, 200);
-    const bobList = await bobListRes.json();
-    assert.equal(bobList.personal.length, 0);
-    assert.equal(bobList.shared.length, 1);
-    assert.equal(bobList.shared[0].id, sharedFile.id);
-
-    // Bob CANNOT read, update, delete, move, or copy Alice's personal file
-    assert.equal(
-      (await callWorker(`/api/team/files/personal/${alicePersonal.id}`, { cookie: bobCookie })).status,
-      403,
-    );
-    assert.equal(
-      (
-        await callWorker(`/api/team/files/personal/${alicePersonal.id}`, {
-          method: "PUT",
-          cookie: bobCookie,
-          body: { source: "pwned" },
-        })
-      ).status,
-      403,
-    );
-    assert.equal(
-      (
-        await callWorker(`/api/team/files/personal/${alicePersonal.id}`, {
-          method: "DELETE",
-          cookie: bobCookie,
-        })
-      ).status,
-      403,
-    );
-    assert.equal(
-      (
-        await callWorker(`/api/team/files/personal/${alicePersonal.id}/move`, {
-          method: "POST",
-          cookie: bobCookie,
-          body: { targetScope: "shared" },
-        })
-      ).status,
-      403,
-    );
-    assert.equal(
-      (
-        await callWorker(`/api/team/files/personal/${alicePersonal.id}/copy`, {
-          method: "POST",
-          cookie: bobCookie,
-          body: { targetScope: "personal" },
-        })
-      ).status,
-      403,
-    );
-
-    // Bob CAN read and edit the shared file
-    const bobGetShared = await callWorker(`/api/team/files/shared/${sharedFile.id}`, { cookie: bobCookie });
-    assert.equal(bobGetShared.status, 200);
-    assert.equal((await bobGetShared.json()).file.source, "flavor lathe\nstock od 50 len 120");
-  });
-
-  it("detects concurrent edits via expectedVersion -> 409 Conflict and allows force overwrite", async () => {
-    const { authCookieFor, callWorker } = createTestHarness();
-    const aliceCookie = await authCookieFor(ALICE);
-    const bobCookie = await authCookieFor(BOB);
-
-    const created = await (
-      await callWorker("/api/team/files", {
-        method: "POST",
-        cookie: aliceCookie,
-        body: { scope: "shared", name: "manifold.cnc", source: "v1-source" },
-      })
-    ).json();
-    const fileId = created.file.id;
-    assert.equal(created.file.version, 1);
-
-    // Alice saves v1 -> v2
-    const aliceSave = await callWorker(`/api/team/files/shared/${fileId}`, {
-      method: "PUT",
-      cookie: aliceCookie,
-      body: { source: "v2-alice-edit", expectedVersion: 1 },
-    });
-    assert.equal(aliceSave.status, 200);
-    assert.equal((await aliceSave.json()).file.version, 2);
-
-    // Bob tries saving with stale expectedVersion=1 -> 409 Conflict with latest server copy
-    const bobConflict = await callWorker(`/api/team/files/shared/${fileId}`, {
-      method: "PUT",
-      cookie: bobCookie,
-      body: { source: "v2-bob-stale", expectedVersion: 1 },
-    });
-    assert.equal(bobConflict.status, 409);
-    const conflictBody = await bobConflict.json();
-    assert.equal(conflictBody.error, "conflict");
-    assert.equal(conflictBody.current.version, 2);
-    assert.equal(conflictBody.current.source, "v2-alice-edit");
-    assert.equal(conflictBody.current.updatedBy.id, ALICE.id);
-
-    // Bob force-overwrites -> 200 and increments version to 3
-    const bobForce = await callWorker(`/api/team/files/shared/${fileId}`, {
-      method: "PUT",
-      cookie: bobCookie,
-      body: { source: "v3-bob-forced", expectedVersion: 1, force: true },
-    });
-    assert.equal(bobForce.status, 200);
-    const forced = (await bobForce.json()).file;
-    assert.equal(forced.version, 3);
-    assert.equal(forced.source, "v3-bob-forced");
-    assert.equal(forced.updatedBy.id, BOB.id);
-  });
-
-  it("supports atomic Move (Personal <-> Shared) and Copy (Personal <-> Shared)", async () => {
-    const { authCookieFor, callWorker } = createTestHarness();
-    const aliceCookie = await authCookieFor(ALICE);
-    const bobCookie = await authCookieFor(BOB);
-
-    // Create personal file as Alice
-    const { file: orig } = await (
-      await callWorker("/api/team/files", {
-        method: "POST",
-        cookie: aliceCookie,
-        body: { scope: "personal", folder: "wip", name: "housing.cnc", source: "housing v1", flavor: "mill5" },
-      })
-    ).json();
-
-    // Copy Personal -> Shared
-    const copyToSharedRes = await callWorker(`/api/team/files/personal/${orig.id}/copy`, {
-      method: "POST",
-      cookie: aliceCookie,
-      body: { targetScope: "shared", targetFolder: "released", targetName: "housing_prod" },
-    });
-    assert.equal(copyToSharedRes.status, 201);
-    const { file: sharedCopy } = await copyToSharedRes.json();
-    assert.notEqual(sharedCopy.id, orig.id);
-    assert.equal(sharedCopy.scope, "shared");
-    assert.equal(sharedCopy.ownerId, null);
-    assert.equal(sharedCopy.folder, "released");
-    assert.equal(sharedCopy.name, "housing_prod.cnc");
-    assert.equal(sharedCopy.version, 1);
-    assert.equal(sharedCopy.source, "housing v1");
-
-    // Copy Shared -> Personal (as Bob)
-    const copyToPersonalRes = await callWorker(`/api/team/files/shared/${sharedCopy.id}/copy`, {
-      method: "POST",
-      cookie: bobCookie,
-      body: { targetScope: "personal", targetFolder: "bobs-scratch" },
-    });
-    assert.equal(copyToPersonalRes.status, 201);
-    const { file: bobCopy } = await copyToPersonalRes.json();
-    assert.notEqual(bobCopy.id, sharedCopy.id);
-    assert.equal(bobCopy.scope, "personal");
-    assert.equal(bobCopy.ownerId, BOB.id);
-    assert.equal(bobCopy.version, 1);
-
-    // Move Alice's original Personal -> Shared
-    const moveToSharedRes = await callWorker(`/api/team/files/personal/${orig.id}/move`, {
-      method: "POST",
-      cookie: aliceCookie,
-      body: { targetScope: "shared", targetFolder: "team-review" },
-    });
-    assert.equal(moveToSharedRes.status, 200);
-    const { file: movedShared } = await moveToSharedRes.json();
-    assert.equal(movedShared.id, orig.id);
-    assert.equal(movedShared.scope, "shared");
-    assert.equal(movedShared.ownerId, null);
-    assert.equal(movedShared.folder, "team-review");
-    assert.equal(movedShared.version, 2);
-
-    // Bob can now see and read it in Shared
-    assert.equal(
-      (await callWorker(`/api/team/files/shared/${orig.id}`, { cookie: bobCookie })).status,
-      200,
-    );
-
-    // Bob moves it from Shared -> Bob's Personal
-    const moveToPersonalRes = await callWorker(`/api/team/files/shared/${orig.id}/move`, {
-      method: "POST",
-      cookie: bobCookie,
-      body: { targetScope: "personal", targetFolder: "private" },
-    });
-    assert.equal(moveToPersonalRes.status, 200);
-    const { file: movedToBob } = await moveToPersonalRes.json();
-    assert.equal(movedToBob.scope, "personal");
-    assert.equal(movedToBob.ownerId, BOB.id);
-    assert.equal(movedToBob.version, 3);
-
-    // Alice can no longer access it in Shared (404) or Bob's Personal (403)
-    assert.equal(
-      (await callWorker(`/api/team/files/shared/${orig.id}`, { cookie: aliceCookie })).status,
-      404,
-    );
-    assert.equal(
-      (await callWorker(`/api/team/files/personal/${orig.id}`, { cookie: aliceCookie })).status,
-      403,
-    );
-  });
-});
-
-// ---------------------------------------------------------------------------
-// 4. WebSocket Hibernation Live Sync & Viewer Presence
-// ---------------------------------------------------------------------------
-
-describe("TeamWorkspaceDO — WebSocket real-time broadcasts and presence", () => {
-  const ALICE = { id: "user-alice", email: "alice@org.test", name: "Alice" };
-  const BOB = { id: "user-bob", email: "bob@org.test", name: "Bob" };
-
-  it("handles ping/pong, deduplicated presence.open, disconnect cleanup, and scoped mutation broadcasts", async () => {
-    const { workspaceDo, authCookieFor, callWorker, connectWs, disconnectWs } = createTestHarness();
-    const aliceCookie = await authCookieFor(ALICE);
-    const bobCookie = await authCookieFor(BOB);
-
-    const aliceTab1 = await connectWs(ALICE);
-    const aliceTab2 = await connectWs(ALICE);
-    const bobTab1 = await connectWs(BOB);
-
-    // Initial presence.state sent on connect
-    assert.deepEqual(aliceTab1.drainMessages(), [{ type: "presence.state", viewers: {} }]);
-    assert.deepEqual(aliceTab2.drainMessages(), [{ type: "presence.state", viewers: {} }]);
-    assert.deepEqual(bobTab1.drainMessages(), [{ type: "presence.state", viewers: {} }]);
-
-    // Ping -> Pong
-    await workspaceDo.webSocketMessage(aliceTab1, JSON.stringify({ type: "ping" }));
-    assert.deepEqual(aliceTab1.drainMessages(), [{ type: "pong" }]);
-    assert.deepEqual(bobTab1.drainMessages(), []);
-
-    // Alice creates a PERSONAL file -> broadcast ONLY to Alice's two tabs, NEVER to Bob
-    const pRes = await callWorker("/api/team/files", {
-      method: "POST",
-      cookie: aliceCookie,
-      body: { scope: "personal", name: "my_part.cnc", source: "personal-code" },
-    });
-    const { file: personalFile } = await pRes.json();
-
-    const a1Msgs = aliceTab1.drainMessages();
-    const a2Msgs = aliceTab2.drainMessages();
-    const b1Msgs = bobTab1.drainMessages();
-
-    assert.equal(a1Msgs.length, 1);
-    assert.equal(a1Msgs[0].type, "file.created");
-    assert.equal(a1Msgs[0].scope, "personal");
-    assert.equal(a1Msgs[0].file.id, personalFile.id);
-    assert.equal(a1Msgs[0].source, "personal-code");
-    assert.equal(a2Msgs.length, 1);
-    assert.equal(a2Msgs[0].file.id, personalFile.id);
-    assert.equal(b1Msgs.length, 0);
-
-    // Alice creates a SHARED file -> broadcast to ALL connected org sockets (Alice + Bob)
-    const sRes = await callWorker("/api/team/files", {
-      method: "POST",
-      cookie: aliceCookie,
-      body: { scope: "shared", name: "shared_plate.cnc", source: "shared-v1" },
-    });
-    const { file: sharedFile } = await sRes.json();
-
-    const sharedA1 = aliceTab1.drainMessages();
-    const sharedB1 = bobTab1.drainMessages();
-    aliceTab2.drainMessages();
-    assert.equal(sharedA1[0].type, "file.created");
-    assert.equal(sharedA1[0].scope, "shared");
-    assert.equal(sharedB1[0].type, "file.created");
-    assert.equal(sharedB1[0].file.id, sharedFile.id);
-    assert.equal(sharedB1[0].source, "shared-v1");
-
-    // Large source (> 262144 bytes) omits inline `source` in WS broadcast
-    const hugeSource = "G01 X10.\n".repeat(35_000);
-    assert.ok(Buffer.byteLength(hugeSource, "utf8") > MAX_WS_SOURCE_BYTES);
-    await callWorker(`/api/team/files/shared/${sharedFile.id}`, {
-      method: "PUT",
-      cookie: bobCookie,
-      body: { source: hugeSource },
-    });
-    const largeEvent = aliceTab1.drainMessages()[0];
-    aliceTab2.drainMessages();
-    bobTab1.drainMessages();
-    assert.equal(largeEvent.type, "file.updated");
-    assert.equal("source" in largeEvent, false);
-    assert.equal(largeEvent.file.version, 2);
-    assert.equal(largeEvent.by.id, BOB.id);
-
-    // Presence: Alice opens shared file in BOTH tabs -> deduplicated to 1 Alice entry
-    await workspaceDo.webSocketMessage(
-      aliceTab1,
-      JSON.stringify({ type: "presence.open", scope: "shared", fileId: sharedFile.id }),
-    );
-    await workspaceDo.webSocketMessage(
-      aliceTab2,
-      JSON.stringify({ type: "presence.open", scope: "shared", fileId: sharedFile.id }),
-    );
-    await workspaceDo.webSocketMessage(
-      bobTab1,
-      JSON.stringify({ type: "presence.open", scope: "shared", fileId: sharedFile.id }),
-    );
-
-    const latestPresence = bobTab1.drainMessages().at(-1);
-    aliceTab1.drainMessages();
-    aliceTab2.drainMessages();
-    assert.equal(latestPresence.type, "presence.state");
-    assert.equal(latestPresence.viewers[sharedFile.id].length, 2);
-    assert.deepEqual(
-      latestPresence.viewers[sharedFile.id].map((u) => u.id).sort(),
-      [ALICE.id, BOB.id],
-    );
-
-    // Bob disconnects -> presence immediately removes Bob and notifies Alice
-    await disconnectWs(bobTab1);
-    const afterBobLeft = aliceTab1.drainMessages().at(-1);
-    aliceTab2.drainMessages();
-    assert.equal(afterBobLeft.type, "presence.state");
-    assert.deepEqual(
-      afterBobLeft.viewers[sharedFile.id].map((u) => u.id),
-      [ALICE.id],
-    );
-
-    // Move Shared -> Personal clears presence and broadcasts shared delete + personal create
-    const bobTab2 = await connectWs(BOB);
-    bobTab2.drainMessages();
-
-    await callWorker(`/api/team/files/shared/${sharedFile.id}/move`, {
-      method: "POST",
-      cookie: aliceCookie,
-      body: { targetScope: "personal" },
-    });
-
-    const aliceMoveEvents = aliceTab1.drainMessages();
-    const bobMoveEvents = bobTab2.drainMessages();
-    assert.ok(aliceMoveEvents.some((e) => e.type === "presence.state" && !e.viewers[sharedFile.id]));
-    assert.ok(aliceMoveEvents.some((e) => e.type === "file.deleted" && e.scope === "shared" && e.id === sharedFile.id));
-    assert.ok(aliceMoveEvents.some((e) => e.type === "file.created" && e.scope === "personal" && e.file.id === sharedFile.id));
-
-    // Bob receives shared file.deleted (and presence update), NEVER Alice's personal file.created
-    assert.ok(bobMoveEvents.some((e) => e.type === "file.deleted" && e.scope === "shared" && e.id === sharedFile.id));
-    assert.equal(
-      bobMoveEvents.some((e) => e.scope === "personal"),
-      false,
-    );
-
-    // Deleting a shared file removes it, clears presence, and broadcasts file.deleted to all org sockets
-    const { file: toDelete } = await (
-      await callWorker("/api/team/files", {
-        method: "POST",
-        cookie: aliceCookie,
-        body: { scope: "shared", name: "temp_op.cnc", source: "temp" },
-      })
-    ).json();
-    aliceTab1.drainMessages();
-    bobTab2.drainMessages();
-
-    await workspaceDo.webSocketMessage(
-      bobTab2,
-      JSON.stringify({ type: "presence.open", scope: "shared", fileId: toDelete.id }),
-    );
-    aliceTab1.drainMessages();
-    bobTab2.drainMessages();
-
-    const delRes = await callWorker(`/api/team/files/shared/${toDelete.id}`, {
-      method: "DELETE",
-      cookie: aliceCookie,
-    });
-    assert.equal(delRes.status, 200);
-    assert.deepEqual(await delRes.json(), { ok: true, id: toDelete.id, scope: "shared" });
-
-    const bobDelMsgs = bobTab2.drainMessages();
-    assert.ok(bobDelMsgs.some((e) => e.type === "presence.state" && !e.viewers[toDelete.id]));
-    assert.ok(bobDelMsgs.some((e) => e.type === "file.deleted" && e.scope === "shared" && e.id === toDelete.id));
-
-    // Unauthenticated or non-upgrade requests to /api/team/ws are rejected
-    assert.equal((await callWorker("/api/team/ws", { headers: { Upgrade: "websocket" } })).status, 401);
-    assert.equal((await callWorker("/api/team/ws", { cookie: aliceCookie })).status, 426);
-  });
-});
-
-// ---------------------------------------------------------------------------
-// 5. TeamWorkspaceDO — Shared Tools & Setup Cribs + Live WS Broadcast
-// ---------------------------------------------------------------------------
-
-describe("TeamWorkspaceDO — GET/PUT /api/team/cribs & live crib.updated broadcast", () => {
-  const ALICE = { id: "oid-alice", email: "alice@example.com", name: "Alice Chen" };
-  const BOB = { id: "oid-bob", email: "bob@example.com", name: "Bob Kumar" };
-
-  it("persists Tools & Setup bundles keyed by teamId (defaulting to 'default'), isolates keys, and broadcasts crib.updated over WS", async () => {
-    const { authCookieFor, callWorker, connectWs } = createTestHarness();
-    const aliceCookie = await authCookieFor(ALICE);
-    const bobCookie = await authCookieFor(BOB);
-
-    // Unauthenticated requests are rejected with 401
-    assert.equal((await callWorker("/api/team/cribs")).status, 401);
-    assert.equal(
-      (await callWorker("/api/team/cribs", { method: "PUT", body: { crib: { version: 1 } } })).status,
-      401,
-    );
-
-    // Initially empty (defaults to teamId = "default")
-    const initRes = await callWorker("/api/team/cribs", { cookie: aliceCookie });
-    assert.equal(initRes.status, 200);
-    const initData = await initRes.json();
-    assert.equal(initData.teamId, "default");
-    assert.equal(initData.crib, null);
-    assert.equal(initData.payload, null);
-    assert.equal(initData.updatedBy, null);
-
-    // Reject invalid payloads
-    const badRes = await callWorker("/api/team/cribs", {
-      method: "PUT",
-      cookie: aliceCookie,
-      body: { crib: null },
-    });
-    assert.equal(badRes.status, 400);
-    assert.equal((await badRes.json()).error, "invalid_crib");
-
-    // Connect Alice & Bob sockets and drain initial presence
-    const aliceWs = await connectWs(ALICE);
-    const bobWs = await connectWs(BOB);
-    aliceWs.drainMessages();
-    bobWs.drainMessages();
-
-    const bundleDefault = {
-      version: 1,
-      toolCribs: [
-        {
-          id: "crib_org_mill",
-          name: "Org VMC Magazine",
-          flavor: "mill_3axis",
-          tools: [{ assembly_id: "EM-10", name: "10mm End Mill", tool_number: 3 }],
-        },
-      ],
-      activeToolCribIds: { mill_3axis: "crib_org_mill" },
-      setupPresets: {
-        material: { family: "steel", grade: "4140", customGrade: "" },
-        workholding: { mill: { type: "hard_vise", parallels_height_mm: 30 } },
-      },
-    };
-
-    // Alice saves default org Tools & Setup
-    const putRes = await callWorker("/api/team/cribs", {
-      method: "PUT",
-      cookie: aliceCookie,
-      body: { crib: bundleDefault },
-    });
-    assert.equal(putRes.status, 200);
-    const putData = await putRes.json();
-    assert.equal(putData.teamId, "default");
-    assert.deepEqual(putData.crib, bundleDefault);
-    assert.deepEqual(putData.payload, bundleDefault);
-    assert.equal(putData.updatedBy, ALICE.id);
-    assert.equal(putData.updatedByName, ALICE.name);
-    assert.ok(putData.updatedAt);
-
-    // Bob receives live WS crib.updated event
-    const bobMsgs = bobWs.drainMessages();
-    const cribEv = bobMsgs.find((m) => m.type === "crib.updated");
-    assert.ok(cribEv, "Bob should receive live crib.updated WS event");
-    assert.equal(cribEv.teamId, "default");
-    assert.deepEqual(cribEv.crib, bundleDefault);
-    assert.deepEqual(cribEv.payload, bundleDefault);
-    assert.equal(cribEv.updatedBy, ALICE.id);
-    assert.equal(cribEv.updatedByName, ALICE.name);
-    assert.equal(cribEv.by.id, ALICE.id);
-
-    // Bob reads back persisted Tools & Setup via GET
-    const getRes = await callWorker("/api/team/cribs", { cookie: bobCookie });
-    assert.equal(getRes.status, 200);
-    const getData = await getRes.json();
-    assert.deepEqual(getData.crib, bundleDefault);
-    assert.equal(getData.updatedByName, ALICE.name);
-
-    // Explicit teamId isolation inside DO storage
-    const cellBundle = {
-      version: 1,
-      toolCribs: [{ id: "crib_cell_b", name: "Lathe Cell B", flavor: "lathe", tools: [] }],
-      activeToolCribIds: { lathe: "crib_cell_b" },
-      setupPresets: { material: { family: "brass", grade: "C36000", customGrade: "" } },
-    };
-    const putCellB = await callWorker("/api/team/cribs", {
-      method: "PUT",
-      cookie: bobCookie,
-      body: { teamId: "cell-b", payload: cellBundle },
-    });
-    assert.equal(putCellB.status, 200);
-
-    const readDefault = await (await callWorker("/api/team/cribs", { cookie: bobCookie })).json();
-    const readCellB = await (await callWorker("/api/team/cribs?teamId=cell-b", { cookie: aliceCookie })).json();
-    assert.equal(readDefault.crib.setupPresets.material.grade, "4140");
-    assert.equal(readCellB.crib.setupPresets.material.grade, "C36000");
-    assert.equal(readCellB.updatedByName, BOB.name);
-  });
-});

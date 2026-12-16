@@ -40,30 +40,45 @@ import {
   verifyPayload,
 } from "../../cloudflare-team/src/auth.mjs";
 
+import {
+  ADMIN_ROLES,
+  DEFAULT_QUOTAS,
+  DEFAULT_RATE_LIMIT,
+  DEFAULT_WS_HEARTBEAT_MS,
+  EMAIL_RE,
+  INLINE_WS_SOURCE_MAX,
+  INVITE_TTL_MS,
+  VALID_ROLES,
+  VALID_SCOPES,
+  WRITE_ROLES,
+  buildCollisionSafeCopyName,
+  canManageMembers,
+  canWrite,
+  escapeSqlLike,
+  expandFolderPrefixes,
+  getParentFolder,
+  normalizeEmail,
+  normalizeFolderPath as sanitizeFolder,
+  normalizeRole,
+  parsePositiveInt,
+  slugifyTeamName,
+  validateFileName as sanitizeFileName,
+} from "../../shared/team-protocol.mjs";
+
+// Re-export the shared helpers under their historical names (public API of this module).
+export {
+  buildCollisionSafeCopyName,
+  expandFolderPrefixes,
+  getParentFolder,
+  normalizeEmail,
+  sanitizeFileName,
+  sanitizeFolder,
+  slugifyTeamName,
+};
+
 import { acceptNodeWebSocket } from "./ws-lite.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const INLINE_WS_SOURCE_MAX = 512 * 1024;
-const VALID_SCOPES = new Set(["personal", "shared"]);
-const VALID_ROLES = new Set(["owner", "admin", "member", "viewer"]);
-const WRITE_ROLES = new Set(["owner", "admin", "member"]);
-const ADMIN_ROLES = new Set(["owner", "admin"]);
-const DEFAULT_WS_HEARTBEAT_MS = 30000;
-const INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
-
-const DEFAULT_QUOTAS = {
-  maxFileBytes: 512 * 1024, // 512 KB per .cnc file
-  maxPersonalFiles: 200,
-  maxSharedFilesPerTeam: 500,
-  maxOwnedTeams: 10,
-  maxFileVersions: 50,
-};
-
-const DEFAULT_RATE_LIMIT = {
-  maxAttempts: 20,
-  windowMs: 15 * 60 * 1000, // 15 minutes
-};
 
 const MIME_TYPES = {
   ".html": "text/html; charset=utf-8",
@@ -83,12 +98,6 @@ const MIME_TYPES = {
   ".cnc": "text/plain; charset=utf-8",
   ".md": "text/markdown; charset=utf-8",
 };
-
-function parsePositiveInt(val, fallback) {
-  if (val === undefined || val === null || val === "") return fallback;
-  const n = Number(val);
-  return Number.isInteger(n) && n > 0 ? n : fallback;
-}
 
 export function hashPassword(password) {
   const saltHex = randomBytes(16).toString("hex");
@@ -112,55 +121,6 @@ export function verifyPassword(password, storedHash) {
   }
 }
 
-export function normalizeEmail(raw) {
-  if (typeof raw !== "string") return null;
-  const email = raw.trim().toLowerCase();
-  if (!email || email.length > 254 || !EMAIL_RE.test(email)) return null;
-  return email;
-}
-
-export function slugifyTeamName(name) {
-  const slug = String(name || "")
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 60);
-  return slug || "team";
-}
-
-export function sanitizeFolder(raw) {
-  if (typeof raw !== "string") return "";
-  const cleaned = raw.replace(/\\/g, "/").trim();
-  if (!cleaned) return "";
-  const parts = cleaned
-    .split("/")
-    .map((p) => p.trim())
-    .filter((p) => p.length > 0 && p !== ".");
-  for (const p of parts) {
-    if (p === ".." || /[\x00-\x1f<>:"|?*]/.test(p)) {
-      throw new Error("Invalid folder path");
-    }
-  }
-  return parts.join("/");
-}
-
-export function sanitizeFileName(raw) {
-  const base = String(raw || "")
-    .trim()
-    .replace(/^.*[\\/]/, "")
-    .replace(/[<>:"/\\|?*\x00-\x1f]/g, "_")
-    .replace(/\s+/g, " ")
-    .replace(/[. ]+$/, "")
-    .trim();
-  if (!base) throw new Error("Filename cannot be empty");
-  if (/\.cnc$/i.test(base)) {
-    const stem = base.slice(0, -4).trim();
-    if (!stem) throw new Error("Filename cannot be empty");
-    return `${stem}.cnc`;
-  }
-  return `${base}.cnc`;
-}
-
 function safeDecodeURIComponent(seg) {
   try {
     return decodeURIComponent(seg);
@@ -179,48 +139,6 @@ function parseUserJson(raw, fallback = { id: "", name: "Unknown", email: "" }) {
     // ignore
   }
   return fallback;
-}
-
-export function getParentFolder(folderPath) {
-  const clean = sanitizeFolder(folderPath || "");
-  if (!clean) return "";
-  const idx = clean.lastIndexOf("/");
-  return idx === -1 ? "" : clean.slice(0, idx);
-}
-
-export function expandFolderPrefixes(folderPath) {
-  const clean = sanitizeFolder(folderPath || "");
-  if (!clean) return [];
-  const parts = clean.split("/");
-  const prefixes = [];
-  for (let i = 1; i <= parts.length; i++) {
-    prefixes.push(parts.slice(0, i).join("/"));
-  }
-  return prefixes;
-}
-
-function escapeSqlLike(str) {
-  return String(str).replace(/[\\%_]/g, "\\$&");
-}
-
-export function buildCollisionSafeCopyName(baseName, existingLowerNames) {
-  const sanitized = sanitizeFileName(baseName);
-  if (!existingLowerNames.has(sanitized.toLowerCase())) {
-    return sanitized;
-  }
-  const stemRaw = sanitized.slice(0, -4); // remove .cnc
-  const cleanStem = stemRaw.replace(/\s+\(copy(?:\s+\d+)?\)$/i, "").trim() || stemRaw;
-  const firstCandidate = `${cleanStem} (copy).cnc`;
-  if (!existingLowerNames.has(firstCandidate.toLowerCase())) {
-    return firstCandidate;
-  }
-  for (let n = 2; n < 10000; n++) {
-    const candidate = `${cleanStem} (copy ${n}).cnc`;
-    if (!existingLowerNames.has(candidate.toLowerCase())) {
-      return candidate;
-    }
-  }
-  return `${cleanStem} (${Date.now()}).cnc`;
 }
 
 function rowToFile(row, includeSource) {
@@ -762,11 +680,11 @@ export function createTeamServer(options = {}) {
   }
 
   function hasTeamWriteAccess(membership) {
-    return Boolean(membership && WRITE_ROLES.has(membership.role));
+    return Boolean(membership && canWrite(membership.role));
   }
 
   function hasTeamAdminAccess(membership) {
-    return Boolean(membership && ADMIN_ROLES.has(membership.role));
+    return Boolean(membership && canManageMembers(membership.role));
   }
 
   function loadAccessibleFile(scope, id, userId, { includeDeleted = false, onlyDeleted = false } = {}) {
@@ -1700,7 +1618,7 @@ export function createTeamServer(options = {}) {
           if (!target) {
             return sendJson(res, 404, { error: "member_not_found" });
           }
-          const newRole = String(body.role || "").trim().toLowerCase();
+          const newRole = normalizeRole(body.role) || "";
           if (!VALID_ROLES.has(newRole)) {
             return sendJson(res, 400, {
               error: "invalid_role",
@@ -1825,7 +1743,7 @@ export function createTeamServer(options = {}) {
               return sendJson(res, 400, { error: "invalid_email", message: "Please provide a valid email address." });
             }
           }
-          const requestedRole = body.role !== undefined ? String(body.role).trim().toLowerCase() : "member";
+          const requestedRole = body.role !== undefined ? normalizeRole(body.role) || "" : "member";
           if (!VALID_ROLES.has(requestedRole)) {
             return sendJson(res, 400, {
               error: "invalid_role",

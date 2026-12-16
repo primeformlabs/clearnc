@@ -647,3 +647,75 @@ export function validateMicrosoftIdTokenClaims(
     user: { id, email, name: name || email },
   };
 }
+
+// ---------------------------------------------------------------------------
+// v2 email/password hashing (Web Crypto PBKDF2-SHA256 — works in Workers AND Node)
+// ---------------------------------------------------------------------------
+
+/** Cloudflare Workers cap PBKDF2 at 100,000 iterations. */
+export const PBKDF2_ITERATIONS = 100000;
+
+function bytesToHex(bytes) {
+  let out = "";
+  for (const b of bytes) out += b.toString(16).padStart(2, "0");
+  return out;
+}
+
+function hexToBytes(hex) {
+  if (typeof hex !== "string" || hex.length === 0 || hex.length % 2 !== 0 || /[^0-9a-f]/i.test(hex)) {
+    return null;
+  }
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  return out;
+}
+
+async function pbkdf2Bits(password, saltBytes, iterations) {
+  const key = await crypto.subtle.importKey("raw", textEncoder.encode(password), "PBKDF2", false, [
+    "deriveBits",
+  ]);
+  const bits = await crypto.subtle.deriveBits(
+    { name: "PBKDF2", hash: "SHA-256", salt: saltBytes, iterations },
+    key,
+    256,
+  );
+  return new Uint8Array(bits);
+}
+
+/**
+ * Hash a password as `pbkdf2:sha256:<iterations>:<saltHex>:<hashHex>` (random 16-byte salt).
+ * @param {string} password
+ * @param {number} [iterations]
+ * @returns {Promise<string>}
+ */
+export async function hashPassword(password, iterations = PBKDF2_ITERATIONS) {
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const derived = await pbkdf2Bits(String(password), salt, iterations);
+  return `pbkdf2:sha256:${iterations}:${bytesToHex(salt)}:${bytesToHex(derived)}`;
+}
+
+/**
+ * Constant-time verification of a `pbkdf2:sha256:...` hash.
+ * @param {unknown} password
+ * @param {unknown} stored
+ * @returns {Promise<boolean>}
+ */
+export async function verifyPassword(password, stored) {
+  if (typeof password !== "string" || typeof stored !== "string") return false;
+  const parts = stored.split(":");
+  if (parts.length !== 5 || parts[0] !== "pbkdf2" || parts[1] !== "sha256") return false;
+  const iterations = Number(parts[2]);
+  if (!Number.isInteger(iterations) || iterations < 1 || iterations > 1_000_000) return false;
+  const salt = hexToBytes(parts[3]);
+  const expected = hexToBytes(parts[4]);
+  if (!salt || !expected || expected.length !== 32) return false;
+  let actual;
+  try {
+    actual = await pbkdf2Bits(password, salt, iterations);
+  } catch {
+    return false;
+  }
+  let diff = 0;
+  for (let i = 0; i < expected.length; i++) diff |= expected[i] ^ actual[i];
+  return diff === 0;
+}
