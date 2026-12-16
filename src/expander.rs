@@ -222,9 +222,15 @@ pub fn expand_program(ast: &ProgramAst, report: &mut ValidationReport) -> Expand
         global_env: HashMap::new(),
         macros,
         points: HashMap::new(),
+        contours: HashMap::new(),
         contour_mirrors: HashMap::new(),
         coord_origin: (0.0, 0.0),
         op_counter: 0,
+        mc_group_counter: 0,
+        prog_tool_order: ast.tool_order.clone(),
+        cur_setup_tool_order: None,
+        cur_step_order: None,
+        last_op_centroid: None,
     };
     exp.run(ast, report)
 }
@@ -233,9 +239,15 @@ struct Expander {
     global_env: HashMap<String, EvalVal>,
     macros: HashMap<String, MacroDecl>,
     points: HashMap<String, Vec<(f64, f64)>>,
+    contours: HashMap<String, EvaluatedContour>,
     contour_mirrors: HashMap<String, Vec<Transform2D>>,
     coord_origin: (f64, f64),
     op_counter: usize,
+    mc_group_counter: usize,
+    prog_tool_order: Option<String>,
+    cur_setup_tool_order: Option<String>,
+    cur_step_order: Option<String>,
+    last_op_centroid: Option<(f64, f64)>,
 }
 
 impl Expander {
@@ -362,6 +374,7 @@ impl Expander {
             }
             contours.insert(c.name.clone(), evaluated);
         }
+        self.contours = contours.clone();
 
         let mut points = HashMap::new();
         for pd in &ast.points {
@@ -459,9 +472,15 @@ impl Expander {
                 .unwrap_or_else(|| if matches!(ast.flavor.as_str(), "lathe" | "mill_turn") { "Z".into() } else { "+Z".into() });
 
             let mut steps = Vec::new();
+            self.cur_setup_tool_order = safety
+                .get("tool_order")
+                .and_then(EvalVal::as_str)
+                .map(str::to_string);
+            self.last_op_centroid = None;
             for (st_idx, st) in sdecl.steps.iter().enumerate() {
                 let mut ops = Vec::new();
                 let env = self.global_env.clone();
+                self.cur_step_order = st.order.clone();
                 self.expand_stmts(
                     &st.body,
                     &env,
@@ -718,41 +737,19 @@ impl Expander {
                         }
                     }
 
-                    // Expand multi-contour ops (`contours: [a, b]` or `contour: [a, b]` or `boundary: [a, b]`)
-                    let mut op_variants: Vec<HashMap<String, EvalVal>> = Vec::new();
-                    if let Some(EvalVal::List(c_items)) = ev.remove("contours") {
-                        let target_key = if matches!(
-                            kind.as_str(),
-                            "pocket" | "rest_pocket" | "level_rough" | "surface_finish"
-                        ) {
-                            "boundary"
-                        } else {
-                            "contour"
-                        };
-                        for item in c_items {
-                            let mut sub = ev.clone();
-                            sub.insert(target_key.into(), item);
-                            op_variants.push(sub);
-                        }
-                    } else if matches!(ev.get("contour"), Some(EvalVal::List(_))) {
-                        if let Some(EvalVal::List(c_items)) = ev.remove("contour") {
-                            for item in c_items {
-                                let mut sub = ev.clone();
-                                sub.insert("contour".into(), item);
-                                op_variants.push(sub);
-                            }
-                        }
-                    } else if matches!(ev.get("boundary"), Some(EvalVal::List(_))) {
-                        if let Some(EvalVal::List(c_items)) = ev.remove("boundary") {
-                            for item in c_items {
-                                let mut sub = ev.clone();
-                                sub.insert("boundary".into(), item);
-                                op_variants.push(sub);
-                            }
-                        }
-                    } else {
-                        op_variants.push(ev);
-                    }
+                    // Unified multi-contour expansion & validation:
+                    // Supports singular list (`contour: [a, b]`, `boundary: [p1, p2]`) and plural aliases
+                    // (`contours: [a, b]`, `boundaries: [p1, p2]`, with `contours` mapping cleanly to
+                    // `boundary` on boundary ops including `face_mill`).
+                    let op_variants = self.expand_multi_contour_variants(
+                        kind,
+                        ev,
+                        transform,
+                        *span,
+                        setup_title,
+                        step_title,
+                        report,
+                    );
 
                     for op_ev in op_variants {
                         let cname = op_ev
@@ -761,6 +758,13 @@ impl Expander {
                             .and_then(EvalVal::as_str);
                         if let Some(mirror_xforms) = cname.and_then(|n| self.contour_mirrors.get(n)).cloned() {
                             for mxform in &mirror_xforms {
+                                let comp_tf = transform.compose(mxform);
+                                if let Some(cent) = cname
+                                    .and_then(|n| self.contours.get(n))
+                                    .and_then(|c| contour_world_centroid(c, &comp_tf))
+                                {
+                                    self.last_op_centroid = Some(cent);
+                                }
                                 self.op_counter += 1;
                                 out_ops.push(ExpandedOp {
                                     kind: kind.clone(),
@@ -769,13 +773,23 @@ impl Expander {
                                     step_title: step_title.to_string(),
                                     step_index,
                                     op_index: self.op_counter,
-                                    transform: transform.compose(mxform),
+                                    transform: comp_tf,
                                     work_plane: work_plane.cloned(),
                                     macro_trace: macro_stack.to_vec(),
                                     span: *span,
                                 });
                             }
                         } else {
+                            if let Some(cent) = cname
+                                .and_then(|n| self.contours.get(n))
+                                .and_then(|c| contour_world_centroid(c, transform))
+                            {
+                                self.last_op_centroid = Some(cent);
+                            } else if let Some(at_v) = op_ev.get("at") {
+                                if let Some(pt) = self.eval_op_anchor_xy(at_v, transform) {
+                                    self.last_op_centroid = Some(pt);
+                                }
+                            }
                             self.op_counter += 1;
                             out_ops.push(ExpandedOp {
                                 kind: kind.clone(),
@@ -3061,4 +3075,363 @@ pub(crate) fn expand_clamp_list_mirrors(items: &[EvalVal]) -> Vec<EvalVal> {
         }
     }
     out
+}
+
+/// Returns `(is_supported, canonical_target_key, accepts_boundaries_key)` for multi-contour ops.
+fn multi_contour_op_spec(kind: &str) -> Option<(&'static str, bool)> {
+    match kind {
+        "pocket" | "rest_pocket" | "level_rough" | "face_mill" | "surface_finish" => {
+            Some(("boundary", true))
+        }
+        "profile_outside" | "profile_inside" | "edge_break" | "engrave" => {
+            Some(("contour", false))
+        }
+        _ => None,
+    }
+}
+
+fn eval_val_short_desc(v: &EvalVal) -> String {
+    match v {
+        EvalVal::Qty(q) => format!("{:.3}", q.value),
+        EvalVal::Str(s) => format!("\"{s}\""),
+        EvalVal::Ident(s) => s.clone(),
+        EvalVal::Bool(b) => b.to_string(),
+        EvalVal::Tuple(_) => "<tuple>".into(),
+        EvalVal::List(_) => "<list>".into(),
+        EvalVal::Range(_, _) => "<range>".into(),
+        EvalVal::LinePath { .. } => "<line_path>".into(),
+        EvalVal::Call { name, .. } => format!("{name}(...)"),
+    }
+}
+
+/// Compute the world-space 2D centroid `(cx, cy)` of an evaluated contour under `tf`.
+pub(crate) fn contour_world_centroid(
+    cont: &EvaluatedContour,
+    tf: &Transform2D,
+) -> Option<(f64, f64)> {
+    if let Some(poly) = crate::geom2d::contour_to_polygon(cont) {
+        if !poly.is_empty() {
+            let mut min_x = f64::INFINITY;
+            let mut max_x = f64::NEG_INFINITY;
+            let mut min_y = f64::INFINITY;
+            let mut max_y = f64::NEG_INFINITY;
+            for &(vx, vy) in &poly {
+                let (wx, wy) = tf.apply_xy(vx, vy);
+                min_x = min_x.min(wx);
+                max_x = max_x.max(wx);
+                min_y = min_y.min(wy);
+                max_y = max_y.max(wy);
+            }
+            if min_x.is_finite() && min_y.is_finite() {
+                return Some((0.5 * (min_x + max_x), 0.5 * (min_y + max_y)));
+            }
+        }
+    }
+    // Fallback for open/raw contour items (e.g. start/line/arc or circle/rect with explicit center)
+    let mut sum_x = 0.0;
+    let mut sum_y = 0.0;
+    let mut count = 0usize;
+    for it in &cont.items {
+        for key in ["center", "at", "from", "to"] {
+            if let Some(EvalVal::Tuple(t)) = it.fields.get(key) {
+                if t.len() >= 2 {
+                    if let (Some(qx), Some(qy)) = (t[0].as_qty(), t[1].as_qty()) {
+                        let (wx, wy) = tf.apply_xy(qx.value, qy.value);
+                        sum_x += wx;
+                        sum_y += wy;
+                        count += 1;
+                    }
+                }
+            }
+        }
+    }
+    if count > 0 {
+        Some((sum_x / (count as f64), sum_y / (count as f64)))
+    } else {
+        None
+    }
+}
+
+/// Nearest-neighbor shortest-travel ordering over contour names given their world-space centroids.
+/// When `anchor` is `Some((ax, ay))`, starts at the contour closest to `anchor`; otherwise starts
+/// at index 0 (the first written contour). Ties break deterministically by original written index.
+fn sequence_contours_nearest_neighbor(
+    names: &[String],
+    centroids: &[Option<(f64, f64)>],
+    anchor: Option<(f64, f64)>,
+) -> Vec<String> {
+    if names.len() <= 1 || centroids.iter().any(Option::is_none) {
+        return names.to_vec();
+    }
+    let pts: Vec<(f64, f64)> = centroids.iter().map(|c| c.unwrap()).collect();
+    let n = names.len();
+    let mut used = vec![false; n];
+    let mut order: Vec<usize> = Vec::with_capacity(n);
+
+    let first_idx = if let Some((ax, ay)) = anchor {
+        (0..n)
+            .min_by(|&i, &j| {
+                let di = (pts[i].0 - ax).powi(2) + (pts[i].1 - ay).powi(2);
+                let dj = (pts[j].0 - ax).powi(2) + (pts[j].1 - ay).powi(2);
+                di.total_cmp(&dj).then_with(|| i.cmp(&j))
+            })
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    used[first_idx] = true;
+    order.push(first_idx);
+
+    while order.len() < n {
+        let cur = pts[*order.last().unwrap()];
+        let next_idx = (0..n)
+            .filter(|&i| !used[i])
+            .min_by(|&i, &j| {
+                let di = (pts[i].0 - cur.0).powi(2) + (pts[i].1 - cur.1).powi(2);
+                let dj = (pts[j].0 - cur.0).powi(2) + (pts[j].1 - cur.1).powi(2);
+                di.total_cmp(&dj).then_with(|| i.cmp(&j))
+            })
+            .unwrap();
+        used[next_idx] = true;
+        order.push(next_idx);
+    }
+
+    order.into_iter().map(|i| names[i].clone()).collect()
+}
+
+impl Expander {
+    fn eval_op_anchor_xy(&self, at_val: &EvalVal, tf: &Transform2D) -> Option<(f64, f64)> {
+        match at_val {
+            EvalVal::Tuple(t) if t.len() >= 2 => {
+                let qx = t[0].as_qty()?;
+                let qy = t[1].as_qty()?;
+                Some(tf.apply_xy(qx.value, qy.value))
+            }
+            EvalVal::Ident(name) | EvalVal::Str(name) => {
+                let pts = self.points.get(name)?;
+                let last = pts.last()?;
+                Some(tf.apply_xy(last.0, last.1))
+            }
+            EvalVal::List(items) => items.last().and_then(|v| self.eval_op_anchor_xy(v, tf)),
+            _ => None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn expand_multi_contour_variants(
+        &mut self,
+        kind: &str,
+        mut ev: HashMap<String, EvalVal>,
+        transform: &Transform2D,
+        span: SourceSpan,
+        setup_title: &str,
+        step_title: &str,
+        report: &mut ValidationReport,
+    ) -> Vec<HashMap<String, EvalVal>> {
+        let Some((target_key, accepts_boundaries)) = multi_contour_op_spec(kind) else {
+            return vec![ev];
+        };
+
+        let has_contour = ev.contains_key("contour");
+        let has_contours = ev.contains_key("contours");
+        let has_boundary = accepts_boundaries && ev.contains_key("boundary");
+        let has_boundaries = accepts_boundaries && ev.contains_key("boundaries");
+
+        // 1. Reject conflicting singular + plural contour/boundary specifications on the same op
+        let active_keys: Vec<&'static str> = [
+            has_contour.then_some("contour"),
+            has_contours.then_some("contours"),
+            has_boundary.then_some("boundary"),
+            has_boundaries.then_some("boundaries"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+
+        if active_keys.len() > 1 {
+            report.add_error(
+                "CNC-U12",
+                "conflicting_contour_fields",
+                format!(
+                    "Operation '{}' specifies conflicting contour/boundary fields ({}). Use only one.",
+                    kind,
+                    active_keys.join(" and ")
+                ),
+                Some(span),
+                Some(setup_title),
+                Some(step_title),
+                Some("Specify either a single contour or one list field (e.g. `contour: [a, b]` or `contours: [a, b]`)."),
+            );
+            return Vec::new();
+        }
+
+        // Determine if this op uses a list or plural alias
+        let source_key: Option<&'static str> = if has_contours {
+            Some("contours")
+        } else if has_boundaries {
+            Some("boundaries")
+        } else if matches!(ev.get("contour"), Some(EvalVal::List(_))) {
+            Some("contour")
+        } else if accepts_boundaries && matches!(ev.get("boundary"), Some(EvalVal::List(_))) {
+            Some("boundary")
+        } else {
+            None
+        };
+
+        let Some(src_key) = source_key else {
+            return vec![ev];
+        };
+
+        let raw_val = ev.remove(src_key).unwrap();
+        let raw_items: Vec<EvalVal> = match raw_val {
+            EvalVal::List(items) => items,
+            EvalVal::Ident(s) => vec![EvalVal::Ident(s)],
+            EvalVal::Str(s) => vec![EvalVal::Str(s)],
+            other => {
+                report.add_error(
+                    "CNC-U12",
+                    "invalid_contour_list",
+                    format!(
+                        "Operation '{}' field '{}' must be a list of contour names, got '{}'.",
+                        kind,
+                        src_key,
+                        eval_val_short_desc(&other)
+                    ),
+                    Some(span),
+                    Some(setup_title),
+                    Some(step_title),
+                    Some("Pass a non-empty list of declared contour identifiers, e.g. `[boss_a, boss_b]`."),
+                );
+                return Vec::new();
+            }
+        };
+
+        // 2. Reject empty lists (NEVER silently drop ops!)
+        if raw_items.is_empty() {
+            report.add_error(
+                "CNC-U12",
+                "empty_contour_list",
+                format!(
+                    "Operation '{}' field '{}' cannot be an empty list.",
+                    kind, src_key
+                ),
+                Some(span),
+                Some(setup_title),
+                Some(step_title),
+                Some("Provide at least one declared contour name in the list, e.g. `[contour_a, contour_b]`."),
+            );
+            return Vec::new();
+        }
+
+        // 3. Validate each element is an identifier/string & deduplicate with warning
+        let mut names: Vec<String> = Vec::with_capacity(raw_items.len());
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut had_invalid_item = false;
+        for item in raw_items {
+            match item.as_str() {
+                Some(s) if !s.trim().is_empty() => {
+                    let s_owned = s.to_string();
+                    if !seen.insert(s_owned.clone()) {
+                        report.add_warning(
+                            "CNC-U12",
+                            "duplicate_contour_in_list",
+                            format!(
+                                "Operation '{}' lists duplicate contour '{}' in '{}'; deduplicating so it is not machined twice.",
+                                kind, s_owned, src_key
+                            ),
+                            Some(span),
+                            Some(setup_title),
+                            Some(step_title),
+                            Some("Remove the duplicate contour name from the list."),
+                        );
+                    } else {
+                        names.push(s_owned);
+                    }
+                }
+                _ => {
+                    had_invalid_item = true;
+                    report.add_error(
+                        "CNC-U12",
+                        "invalid_contour_list_entry",
+                        format!(
+                            "Operation '{}' field '{}' contains invalid entry '{}' — expected a declared contour name.",
+                            kind,
+                            src_key,
+                            eval_val_short_desc(&item)
+                        ),
+                        Some(span),
+                        Some(setup_title),
+                        Some(step_title),
+                        Some("Every entry in a multi-contour list must be a contour identifier (e.g. `[boss_a, boss_b]`)."),
+                    );
+                }
+            }
+        }
+
+        if names.is_empty() {
+            if !had_invalid_item {
+                report.add_error(
+                    "CNC-U12",
+                    "empty_contour_list",
+                    format!(
+                        "Operation '{}' field '{}' resolved to zero contours.",
+                        kind, src_key
+                    ),
+                    Some(span),
+                    Some(setup_title),
+                    Some(step_title),
+                    None,
+                );
+            }
+            return Vec::new();
+        }
+
+        // 4. Shortest-travel nearest-neighbor sequencing for >= 2 contours unless strict order is active
+        let op_order = ev.get("order").and_then(EvalVal::as_str);
+        let is_strict = self.prog_tool_order.as_deref() == Some("strict")
+            || self.cur_setup_tool_order.as_deref() == Some("strict")
+            || self.cur_step_order.as_deref() == Some("strict")
+            || op_order.is_some_and(|s| s.eq_ignore_ascii_case("strict"));
+
+        let sequenced = if !is_strict && names.len() >= 2 {
+            let centroids: Vec<Option<(f64, f64)>> = names
+                .iter()
+                .map(|n| {
+                    self.contours
+                        .get(n)
+                        .and_then(|c| contour_world_centroid(c, transform))
+                })
+                .collect();
+            sequence_contours_nearest_neighbor(&names, &centroids, self.last_op_centroid)
+        } else {
+            names
+        };
+
+        // 5. Stamp internal multi-contour metadata so downstream planner, validator, compiler, and process_health
+        //    know all expanded ops originated from one multi-contour list.
+        self.mc_group_counter += 1;
+        let group_id = format!("mc_{}", self.mc_group_counter);
+        let siblings_val = EvalVal::List(
+            sequenced
+                .iter()
+                .map(|n| EvalVal::Str(n.clone()))
+                .collect(),
+        );
+        let count_val = EvalVal::Qty(Quantity::count(sequenced.len() as f64));
+
+        // Note: on boundary ops where user wrote `contour: [p1, p2]`, map cleanly to `boundary`
+        // (canonical key for boundary ops) while preserving `contour` on contour ops.
+        let mut variants = Vec::with_capacity(sequenced.len());
+        for (idx, cname) in sequenced.iter().enumerate() {
+            let mut sub = ev.clone();
+            sub.insert(target_key.into(), EvalVal::Ident(cname.clone()));
+            sub.insert("_mc_group_id".into(), EvalVal::Str(group_id.clone()));
+            sub.insert("_mc_contour".into(), EvalVal::Str(cname.clone()));
+            sub.insert("_mc_siblings".into(), siblings_val.clone());
+            sub.insert("_mc_index".into(), EvalVal::Qty(Quantity::count(idx as f64)));
+            sub.insert("_mc_count".into(), count_val.clone());
+            variants.push(sub);
+        }
+        variants
+    }
 }

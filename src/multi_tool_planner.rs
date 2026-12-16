@@ -194,16 +194,79 @@ pub fn plan_multi_tool_ops(
             let orig_ops = std::mem::take(&mut prog.setups[setup_idx].steps[step_idx].ops);
             let mut new_ops: Vec<ExpandedOp> = Vec::with_capacity(orig_ops.len());
 
-            for op in orig_ops {
-                if !is_multi_tool_op(&op) {
-                    new_ops.push(op);
+            let mut idx_in_step = 0usize;
+            while idx_in_step < orig_ops.len() {
+                let op = &orig_ops[idx_in_step];
+                if !is_multi_tool_op(op) {
+                    new_ops.push(op.clone());
+                    idx_in_step += 1;
                     continue;
                 }
+
+                // Coalesce multi-contour `profile_outside` ops sharing the same `_mc_group_id`
+                // (>= 2 sibling bosses, sides: all) so bulk stock roughing & rest clearing treat
+                // ALL sibling bosses together as protected keep-out islands!
+                let mc_group_id = if op.kind == "profile_outside"
+                    && crate::adaptive_mill::parse_profile_outside_sides_mask(op).0
+                {
+                    op.fields
+                        .get("_mc_group_id")
+                        .and_then(EvalVal::as_str)
+                        .map(str::to_string)
+                } else {
+                    None
+                };
+
+                if let Some(ref gid) = mc_group_id {
+                    let mut end_idx = idx_in_step + 1;
+                    while end_idx < orig_ops.len() {
+                        let cand = &orig_ops[end_idx];
+                        if cand.kind == "profile_outside"
+                            && is_multi_tool_op(cand)
+                            && cand.fields.get("_mc_group_id").and_then(EvalVal::as_str)
+                                == Some(gid.as_str())
+                        {
+                            end_idx += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if end_idx - idx_in_step >= 2 {
+                        let group_slice = &orig_ops[idx_in_step..end_idx];
+                        seq_counter += 1;
+                        match plan_multi_boss_profile_outside_group(
+                            &prog_snap,
+                            setup_snap,
+                            group_slice,
+                            machine,
+                            seq_counter,
+                            &mut synthetic_contours,
+                            report,
+                        ) {
+                            Some((expanded_sub_ops, summary)) => {
+                                new_ops.extend(expanded_sub_ops);
+                                summaries.push(summary);
+                            }
+                            None => {
+                                for gop in group_slice {
+                                    let mut failed_op = gop.clone();
+                                    failed_op
+                                        .fields
+                                        .insert("_mt_invalid".into(), EvalVal::Bool(true));
+                                    new_ops.push(failed_op);
+                                }
+                            }
+                        }
+                        idx_in_step = end_idx;
+                        continue;
+                    }
+                }
+
                 seq_counter += 1;
                 match plan_single_multi_tool_op(
                     &prog_snap,
                     setup_snap,
-                    &op,
+                    op,
                     machine,
                     seq_counter,
                     &mut synthetic_contours,
@@ -217,13 +280,14 @@ pub fn plan_multi_tool_ops(
                         // Validation or eligibility error was already emitted to `report`.
                         // Keep the original op (tagged `_mt_invalid`) so validator skips spurious
                         // cascading `unknown_tool ""` diagnostics.
-                        let mut failed_op = op;
+                        let mut failed_op = op.clone();
                         failed_op
                             .fields
                             .insert("_mt_invalid".into(), EvalVal::Bool(true));
                         new_ops.push(failed_op);
                     }
                 }
+                idx_in_step += 1;
             }
 
             // Re-index op_index deterministically within the step.
@@ -1892,6 +1956,798 @@ fn plan_multi_tool_profile_outside(
         setup_name: setup.title.clone(),
         step_title: op.step_title.clone(),
         boundary: boundary_name,
+        policy: policy.as_str().to_string(),
+        depth_mm: r2(full_depth_mm),
+        total_volume_cm3: r2(total_volume_cm3),
+        dispatched,
+        skipped,
+        est_total_time_s,
+        est_single_tool_time_s,
+        time_saved_s,
+    };
+
+    Some((sub_ops, summary))
+}
+
+/// Multi-tool planner for a multi-contour `profile_outside` group (`contour: [boss_a, boss_b, ...]`,
+/// `tools: [...]` or `tools: auto`):
+/// 1. Validates the tool pool, sibling boss contours, and exact inter-boss clearance (`CNC-M25`)
+///    against the smallest qualifying solid endmill.
+/// 2. Builds an open-perimeter stock clearing pocket (`boundary: __mc_stock_..., islands: [b1, b2, ...]`,
+///    `open_sides: ["+x", "-x", "+y", "-y"]`) so larger cutters clear all reachable exterior stock
+///    around ALL sibling bosses without ever gouging ANY boss, while smaller cutters rest-clear
+///    narrow inter-boss channels & corner cusps (`rest_pocket`).
+/// 3. When `finish: true`, appends one clean `profile_outside` wall finish pass (`leave_wall: 0mm`,
+///    `comp_mode: wear`) per sibling boss (preserving `_mc_group_id`, `_mc_contour`, `_mc_siblings`).
+#[allow(clippy::too_many_arguments)]
+fn plan_multi_boss_profile_outside_group(
+    prog: &ExpandedProgram,
+    setup: &ExpandedSetup,
+    group_ops: &[ExpandedOp],
+    machine: Option<&MachineProfile>,
+    seq_id: usize,
+    synthetic_contours: &mut Vec<(String, EvaluatedContour)>,
+    report: &mut ValidationReport,
+) -> Option<(Vec<ExpandedOp>, MultiToolPlanSummary)> {
+    let op = group_ops.first()?;
+    let s_title = setup.title.as_str();
+    let st_title = op.step_title.as_str();
+    let mut had_error = false;
+
+    // 1. Ambiguous `tool` + `tools` check
+    if op.fields.contains_key("tool") {
+        report.add_error(
+            "CNC-M15",
+            "multi_tool_ambiguous_tool_field",
+            "Operation 'profile_outside' specifies both 'tool' and 'tools' — use either a single 'tool' or a multi-tool 'tools' pool, not both.",
+            Some(op.span),
+            Some(s_title),
+            Some(st_title),
+            Some("Remove 'tool:' when using multi-tool 'tools: [...]' or 'tools: auto'."),
+        );
+        had_error = true;
+    }
+
+    // 2. Validate `optimize` enum
+    let policy = match op.fields.get("optimize") {
+        None => MultiToolPolicy::Balanced,
+        Some(v) => match v.as_str().and_then(MultiToolPolicy::parse) {
+            Some(p) => p,
+            None => {
+                report.add_error(
+                    "CNC-VAL",
+                    "invalid_multi_tool_optimize",
+                    "Operation 'profile_outside' field 'optimize' must be one of: balanced, fastest, tool_life.",
+                    Some(op.span),
+                    Some(s_title),
+                    Some(st_title),
+                    Some("Use `optimize: balanced` (default), `optimize: fastest`, or `optimize: tool_life`."),
+                );
+                had_error = true;
+                MultiToolPolicy::Balanced
+            }
+        },
+    };
+
+    // 3. Validate `finish` bool
+    let want_finish = match op.fields.get("finish") {
+        None => false,
+        Some(EvalVal::Bool(b)) => *b,
+        Some(_) => {
+            report.add_error(
+                "CNC-VAL",
+                "invalid_multi_tool_finish",
+                "Operation 'profile_outside' field 'finish' must be a boolean (true or false).",
+                Some(op.span),
+                Some(s_title),
+                Some(st_title),
+                Some("Use `finish: true` or `finish: false`."),
+            );
+            had_error = true;
+            false
+        }
+    };
+
+    // 4. Parse & validate `tools` pool
+    let mut candidate_names: Vec<String> = Vec::new();
+    match op.fields.get("tools") {
+        Some(v) if v.as_str().is_some_and(|s| s.eq_ignore_ascii_case("auto")) => {
+            for tname in &prog.tools_declared {
+                if let Some(tmap) = prog.tools.get(tname) {
+                    let ttype = tmap.get("type").and_then(EvalVal::as_str).unwrap_or("");
+                    if is_compatible_multi_tool_type(ttype) {
+                        candidate_names.push(tname.clone());
+                    }
+                }
+            }
+            if candidate_names.is_empty() {
+                report.add_error(
+                    "CNC-M15",
+                    "multi_tool_no_compatible_tools",
+                    "Operation 'profile_outside' uses 'tools: auto', but no compatible milling cutters are declared in 'tools'.",
+                    Some(op.span),
+                    Some(s_title),
+                    Some(st_title),
+                    Some("Declare at least one compatible solid endmill in the `tools { ... }` block."),
+                );
+                had_error = true;
+            }
+        }
+        Some(EvalVal::List(items)) => {
+            if items.is_empty() {
+                report.add_error(
+                    "CNC-M15",
+                    "multi_tool_empty_pool",
+                    "Operation 'profile_outside' field 'tools' cannot be an empty list.",
+                    Some(op.span),
+                    Some(s_title),
+                    Some(st_title),
+                    Some("Provide at least one milling tool name (e.g. `tools: [rough_12, finish_6]`) or `tools: auto`."),
+                );
+                had_error = true;
+            }
+            let mut seen: HashSet<String> = HashSet::new();
+            for item in items {
+                let Some(tname) = item.as_str() else {
+                    report.add_error(
+                        "CNC-M15",
+                        "multi_tool_invalid_entry",
+                        "Operation 'profile_outside' field 'tools' entries must be tool identifiers.",
+                        Some(op.span),
+                        Some(s_title),
+                        Some(st_title),
+                        None,
+                    );
+                    had_error = true;
+                    continue;
+                };
+                if !seen.insert(tname.to_string()) {
+                    continue;
+                }
+                let Some(tmap) = prog.tools.get(tname) else {
+                    report.add_error(
+                        "CNC-U10",
+                        "unknown_tool",
+                        format!("Tool '{tname}' referenced in 'profile_outside' tools list is not declared in 'tools'."),
+                        Some(op.span),
+                        Some(s_title),
+                        Some(st_title),
+                        None,
+                    );
+                    had_error = true;
+                    continue;
+                };
+                let ttype = tmap.get("type").and_then(EvalVal::as_str).unwrap_or("");
+                if !is_compatible_multi_tool_type(ttype) {
+                    report.add_error(
+                        "CNC-M15",
+                        "multi_tool_incompatible_cutter",
+                        format!(
+                            "Tool '{tname}' (type '{ttype}') is not a compatible milling cutter for multi-tool 'profile_outside'."
+                        ),
+                        Some(op.span),
+                        Some(s_title),
+                        Some(st_title),
+                        Some("Remove drills, taps, probes, and turning inserts from `tools: [...]`."),
+                    );
+                    had_error = true;
+                    continue;
+                }
+                candidate_names.push(tname.to_string());
+            }
+        }
+        _ => {
+            report.add_error(
+                "CNC-M15",
+                "multi_tool_invalid_tools_field",
+                "Operation 'profile_outside' field 'tools' must be a list of tool names (`[rough_12, finish_6]`) or `auto`.",
+                Some(op.span),
+                Some(s_title),
+                Some(st_title),
+                None,
+            );
+            had_error = true;
+        }
+    }
+
+    // 5. Resolve all sibling boss contours
+    let mut bosses: Vec<(String, &ExpandedOp, &EvaluatedContour, Vec<(f64, f64)>, IntRegion)> = Vec::new();
+    for gop in group_ops {
+        let Some(cname) = gop.fields.get("contour").and_then(EvalVal::as_str) else {
+            had_error = true;
+            continue;
+        };
+        let Some(cont) = prog.contours.get(cname) else {
+            report.add_error(
+                "CNC-U12",
+                "unknown_contour",
+                format!("Contour '{cname}' referenced by 'profile_outside' is not declared."),
+                Some(gop.span),
+                Some(s_title),
+                Some(st_title),
+                Some("Check contour spelling or declare `contour {name} { ... }` before use."),
+            );
+            had_error = true;
+            continue;
+        };
+        let Some(wpts) = high_res_contour_world_pts(cont, &gop.transform) else {
+            had_error = true;
+            continue;
+        };
+        let reg = region_from_contour(contour_from_mm(&wpts));
+        if reg.is_empty() {
+            report.add_error(
+                "CNC-M15",
+                "multi_tool_empty_boundary",
+                format!("Contour '{cname}' has zero area."),
+                Some(gop.span),
+                Some(s_title),
+                Some(st_title),
+                None,
+            );
+            had_error = true;
+            continue;
+        }
+        bosses.push((cname.to_string(), gop, cont, wpts, reg));
+    }
+
+    if had_error || bosses.len() < 2 {
+        return None;
+    }
+
+    let Some(sb) = resolve_setup_stock_box_2d(prog, setup, None) else {
+        report.add_error(
+            "CNC-M15",
+            "multi_tool_missing_stock",
+            "Multi-tool multi-contour 'profile_outside' requires a rectangular stock block.",
+            Some(op.span),
+            Some(s_title),
+            Some(st_title),
+            None,
+        );
+        return None;
+    };
+
+    // 6. Resolve Z bounds and allowances
+    let z_top = q_mm(op.fields.get("z_top")).unwrap_or(0.0);
+    let z_bottom = q_mm(op.fields.get("z_bottom"))
+        .or_else(|| q_mm(op.fields.get("depth")).map(|d| z_top - d.abs()))
+        .unwrap_or(-10.0);
+    let user_leave_stock = q_mm(op.fields.get("leave_stock")).unwrap_or(0.0).max(0.0);
+    let user_leave_wall = q_mm(op.fields.get("leave_wall"))
+        .unwrap_or(user_leave_stock)
+        .max(0.0);
+    let user_leave_floor = q_mm(op.fields.get("leave_floor"))
+        .unwrap_or(user_leave_stock)
+        .max(0.0);
+    let rough_leave_wall = if want_finish && user_leave_wall < 0.05 {
+        0.25
+    } else {
+        user_leave_wall
+    };
+    let finish_leave_floor = user_leave_floor;
+    let target_bot = z_bottom + user_leave_floor;
+    let cut_depth_mm = (z_top - target_bot).abs().max(0.1);
+    let full_depth_mm = (z_top - z_bottom).abs().max(cut_depth_mm);
+
+    // 7. Build candidate tool pool
+    let decl_order_map: HashMap<&str, usize> = prog
+        .tools_declared
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.as_str(), i))
+        .collect();
+    let mut candidates: Vec<CandidateTool> = Vec::with_capacity(candidate_names.len());
+    for name in &candidate_names {
+        let tmap = &prog.tools[name];
+        let tool_type = tmap
+            .get("type")
+            .and_then(EvalVal::as_str)
+            .unwrap_or("flat_end_mill")
+            .to_string();
+        let dia_mm = q_mm(tmap.get("dia")).unwrap_or(10.0).max(0.5);
+        let is_fm = is_compatible_face_cutter_type(&tool_type) || tool_is_indexable_face_mill(tmap);
+        let flutes = q_count(tmap.get("flutes"))
+            .unwrap_or_else(|| if is_fm { 5.0 } else { 4.0 })
+            .max(1.0);
+        let flute_len_mm = q_mm(tmap.get("flute_len"))
+            .unwrap_or_else(|| if is_fm { 6.0 } else { dia_mm * 2.5 });
+        let reach_mm = q_mm(tmap.get("reach"))
+            .or_else(|| q_mm(tmap.get("max_reach")))
+            .unwrap_or_else(|| if is_fm { 45.0 } else { flute_len_mm * 1.15 });
+        let holder_dia_mm = q_mm(tmap.get("holder_dia")).unwrap_or(dia_mm);
+        let center_cutting = tmap
+            .get("center_cutting")
+            .and_then(EvalVal::as_bool)
+            .unwrap_or(!is_fm);
+
+        candidates.push(CandidateTool {
+            name: name.clone(),
+            tool_type,
+            dia_mm,
+            radius_mm: dia_mm * 0.5,
+            flutes,
+            flute_len_mm,
+            reach_mm,
+            holder_dia_mm,
+            center_cutting,
+            is_face_mill: is_fm,
+            decl_order: *decl_order_map.get(name.as_str()).unwrap_or(&999),
+            raw: tmap.clone(),
+        });
+    }
+
+    // 8. Exact combined 2D stock-minus-all-bosses target region
+    let stock_reg = rect_region(sb.x_min, sb.y_min, sb.x_max, sb.y_max);
+    let boss_regs: Vec<IntRegion> = bosses.iter().map(|b| b.4.clone()).collect();
+    let bosses_union = union_many_shapes(&boss_regs);
+    let bosses_with_alw = if rough_leave_wall > 1e-4 {
+        dilate_region(&bosses_union, rough_leave_wall)
+    } else {
+        bosses_union.clone()
+    };
+    let target_p = diff_shapes(&stock_reg, &bosses_union);
+    let rough_target_p = diff_shapes(&stock_reg, &bosses_with_alw);
+
+    let total_area_mm2 = region_area_mm2(&target_p);
+    if total_area_mm2 < 1.0 {
+        report.add_error(
+            "CNC-M15",
+            "multi_tool_empty_target",
+            "Multi-contour 'profile_outside' has negligible removable exterior stock around sibling bosses.",
+            Some(op.span),
+            Some(s_title),
+            Some(st_title),
+            None,
+        );
+        return None;
+    }
+    let rough_target_area_mm2 = region_area_mm2(&rough_target_p).max(1.0);
+    let total_volume_cm3 = (total_area_mm2 * full_depth_mm) / 1000.0;
+
+    // 9. Evaluate candidate endmills for combined multi-boss reachability
+    let mut skipped: Vec<MultiToolSkipEntry> = Vec::new();
+    let mut eligible_endmills: Vec<(usize, IntRegion, f64)> = Vec::new();
+    let mut finish_eligible_endmills: Vec<usize> = Vec::new();
+
+    for (idx, cand) in candidates.iter().enumerate() {
+        if cand.reach_mm + 1e-4 < cut_depth_mm {
+            skipped.push(MultiToolSkipEntry {
+                tool: cand.name.clone(),
+                tool_type: cand.tool_type.clone(),
+                dia_mm: r2(cand.dia_mm),
+                reason: format!("reach {:.1}mm < cut depth {:.1}mm", cand.reach_mm, cut_depth_mm),
+            });
+            continue;
+        }
+        if cand.is_face_mill {
+            skipped.push(MultiToolSkipEntry {
+                tool: cand.name.clone(),
+                tool_type: cand.tool_type.clone(),
+                dia_mm: r2(cand.dia_mm),
+                reason: "Indexable face mill not eligible for outer contour profiling — solid endmill required".to_string(),
+            });
+            continue;
+        }
+        let pad = (cand.radius_mm * 2.5 + 25.0).max(40.0);
+        let outer_box = rect_region(
+            sb.x_min - pad,
+            sb.y_min - pad,
+            sb.x_max + pad,
+            sb.y_max + pad,
+        );
+        let outer_ext = diff_shapes(&outer_box, &bosses_with_alw);
+        let centers = erode_region(&outer_ext, cand.radius_mm);
+        let reachable = if region_area_mm2(&centers) < 1e-4 {
+            Vec::new()
+        } else {
+            let swept = dilate_region(&centers, cand.radius_mm);
+            intersect_shapes(&swept, &rough_target_p)
+        };
+        let reach_area = region_area_mm2(&reachable);
+        if reach_area < 1.0 {
+            skipped.push(MultiToolSkipEntry {
+                tool: cand.name.clone(),
+                tool_type: cand.tool_type.clone(),
+                dia_mm: r2(cand.dia_mm),
+                reason: format!(
+                    "Ø{:.1}mm cutter cannot reach exterior stock around sibling bosses",
+                    cand.dia_mm
+                ),
+            });
+            continue;
+        }
+        eligible_endmills.push((idx, reachable, reach_area));
+        if cand.reach_mm + 1e-4 >= full_depth_mm {
+            finish_eligible_endmills.push(idx);
+        }
+    }
+
+    if eligible_endmills.is_empty() {
+        let reasons: Vec<String> = skipped
+            .iter()
+            .map(|s| format!("{}: {}", s.tool, s.reason))
+            .collect();
+        report.add_error(
+            "CNC-M15",
+            "multi_tool_no_eligible_tools",
+            format!(
+                "No candidate solid endmill in multi-contour 'profile_outside' is eligible (depth {:.1}mm): {}.",
+                cut_depth_mm,
+                reasons.join("; ")
+            ),
+            Some(op.span),
+            Some(s_title),
+            Some(st_title),
+            Some("Add a solid endmill with sufficient reach to clear the exterior stock around these bosses."),
+        );
+        return None;
+    }
+
+    // 10. CNC-M25 Sibling-Boss Clearance Check using the smallest qualifying tool in the pool!
+    let smallest_cand = eligible_endmills
+        .iter()
+        .map(|(i, _, _)| &candidates[*i])
+        .min_by(|a, b| a.dia_mm.total_cmp(&b.dia_mm))
+        .unwrap();
+    let required_gap = smallest_cand.dia_mm + 2.0 * rough_leave_wall;
+    let mut boss_gap_failed = false;
+    for i in 0..bosses.len() {
+        for j in (i + 1)..bosses.len() {
+            if let Some((min_gap, (mid_x, mid_y))) = crate::geom2d::min_contour_gap_mm(
+                bosses[i].2,
+                &bosses[i].1.transform,
+                bosses[j].2,
+                &bosses[j].1.transform,
+            ) {
+                if min_gap < required_gap - 0.02 {
+                    boss_gap_failed = true;
+                    let max_fit_dia = (min_gap - 2.0 * rough_leave_wall).max(0.0);
+                    report.add_error(
+                        "CNC-M25",
+                        "mill_sibling_boss_clearance",
+                        format!(
+                            "Insufficient clearance between sibling bosses '{}' and '{}': exact gap is {min_gap:.2}mm, but smallest qualifying tool '{}' requires {required_gap:.2}mm (Ø{:.1}mm + 2×{rough_leave_wall:.2}mm leave_wall).",
+                            bosses[i].0, bosses[j].0, smallest_cand.name, smallest_cand.dia_mm
+                        ),
+                        Some(op.span),
+                        Some(s_title),
+                        Some(st_title),
+                        Some(&format!(
+                            "Add a smaller endmill (<= Ø{max_fit_dia:.1}mm) to `tools: [...]` so the inter-boss channel can be machined cleanly."
+                        )),
+                    );
+                    report.attach_last_location(crate::diagnostics::DiagnosticLocation {
+                        setup_index: Some(setup.index),
+                        x: mid_x,
+                        y: mid_y,
+                        z: z_top,
+                        overlay_kind: Some("zone_ring".into()),
+                        radius_mm: Some((smallest_cand.radius_mm).max(1.0)),
+                        short_label: Some(format!(
+                            "CNC-M25 · Boss gap {min_gap:.1}mm < {required_gap:.1}mm"
+                        )),
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+    }
+    if boss_gap_failed {
+        return None;
+    }
+
+    // 11. Plan greedy multi-tool roughing + rest clearing over stock \ bosses
+    eligible_endmills.sort_by(|a, b| {
+        let ca = &candidates[a.0];
+        let cb = &candidates[b.0];
+        cb.dia_mm
+            .total_cmp(&ca.dia_mm)
+            .then_with(|| {
+                let a_rough = ca.tool_type == "roughing_end_mill";
+                let b_rough = cb.tool_type == "roughing_end_mill";
+                b_rough.cmp(&a_rough)
+            })
+            .then_with(|| ca.decl_order.cmp(&cb.decl_order))
+    });
+
+    let phys_ctx = PhysicsContext::new(prog, setup, op, machine);
+    let chosen_plan = build_endmill_plan(
+        &candidates,
+        &eligible_endmills,
+        None,
+        rough_target_area_mm2,
+        cut_depth_mm,
+        true,
+        &phys_ctx,
+    );
+
+    let finish_tool_idx: Option<usize> = if want_finish {
+        let mut fin_cands = finish_eligible_endmills;
+        fin_cands.sort_by(|&a, &b| {
+            let ca = &candidates[a];
+            let cb = &candidates[b];
+            ca.dia_mm
+                .total_cmp(&cb.dia_mm)
+                .then_with(|| {
+                    let a_fin = ca.tool_type != "roughing_end_mill";
+                    let b_fin = cb.tool_type != "roughing_end_mill";
+                    b_fin.cmp(&a_fin)
+                })
+                .then_with(|| ca.decl_order.cmp(&cb.decl_order))
+        });
+        fin_cands.first().copied()
+    } else {
+        None
+    };
+
+    for (em_idx, reason) in &chosen_plan.skipped_endmills {
+        if finish_tool_idx == Some(*em_idx) {
+            continue;
+        }
+        let ec = &candidates[*em_idx];
+        skipped.push(MultiToolSkipEntry {
+            tool: ec.name.clone(),
+            tool_type: ec.tool_type.clone(),
+            dia_mm: r2(ec.dia_mm),
+            reason: reason.replace("pocket geometry", "multi-boss exterior geometry"),
+        });
+    }
+
+    // 12. Register synthetic open-stock perimeter contour covering the full stock block
+    let stock_cont_name = format!("__mc_stock_L{}_{}", op.span.line, seq_id);
+    let stock_cont = rect_evaluated_contour(
+        &stock_cont_name,
+        sb.x_min,
+        sb.y_min,
+        sb.x_max,
+        sb.y_max,
+        op.span,
+    );
+    synthetic_contours.push((stock_cont_name.clone(), stock_cont));
+
+    let boss_names: Vec<String> = bosses.iter().map(|b| b.0.clone()).collect();
+    let boss_label = boss_names.join(", ");
+    let islands_val = EvalVal::List(
+        boss_names
+            .iter()
+            .map(|n| EvalVal::Ident(n.clone()))
+            .collect(),
+    );
+    let siblings_val = EvalVal::List(
+        boss_names
+            .iter()
+            .map(|n| EvalVal::Str(n.clone()))
+            .collect(),
+    );
+    let all_open = OpenEdges {
+        pos_x: true,
+        neg_x: true,
+        pos_y: true,
+        neg_y: true,
+    };
+
+    let strip_profile_only_fields = |target: &mut ExpandedOp| {
+        for k in [
+            "contour",
+            "sides",
+            "corner_rad",
+            "radial_stock",
+            "climb_only",
+            "pattern",
+            "lead_in",
+            "lead_out",
+            "finish_allowance",
+            "helix_ramp",
+        ] {
+            target.fields.remove(k);
+        }
+    };
+
+    let mut sub_ops: Vec<ExpandedOp> = Vec::new();
+    let mut dispatched: Vec<MultiToolDispatchEntry> = Vec::new();
+    let mut last_tool_name: Option<String> = None;
+
+    for (step_i, em_step) in chosen_plan.endmill_steps.iter().enumerate() {
+        let em = &candidates[em_step.tool_idx];
+        let vol_pct = (em_step.delta_area_mm2 / rough_target_area_mm2 * 100.0).clamp(0.0, 100.0);
+        let sub_kind = if step_i == 0 { "pocket" } else { "rest_pocket" };
+
+        let mut em_op = clone_clean_base_op(op, sub_kind);
+        strip_profile_only_fields(&mut em_op);
+        em_op.fields.insert("tool".into(), EvalVal::Ident(em.name.clone()));
+        em_op
+            .fields
+            .insert("boundary".into(), EvalVal::Ident(stock_cont_name.clone()));
+        em_op.fields.insert("islands".into(), islands_val.clone());
+        em_op.fields.insert("z_top".into(), EvalVal::Qty(Quantity::mm(r3(z_top))));
+        em_op
+            .fields
+            .insert("z_bottom".into(), EvalVal::Qty(Quantity::mm(r3(z_bottom))));
+        em_op.fields.remove("depth");
+        em_op.fields.insert(
+            "leave_wall".into(),
+            EvalVal::Qty(Quantity::mm(r3(rough_leave_wall))),
+        );
+        em_op.fields.insert(
+            "leave_floor".into(),
+            EvalVal::Qty(Quantity::mm(r3(user_leave_floor))),
+        );
+        em_op
+            .fields
+            .insert("_mc_contour".into(), EvalVal::Str(boss_label.clone()));
+        em_op
+            .fields
+            .insert("_mc_siblings".into(), siblings_val.clone());
+
+        if let Some(ref prev_name) = last_tool_name {
+            em_op
+                .fields
+                .insert("from_tool".into(), EvalVal::Ident(prev_name.clone()));
+            em_op.fields.remove("strategy");
+            em_op.fields.remove("open_sides");
+            em_op.fields.remove("micro_lift");
+            em_op.fields.remove("max_engagement");
+            em_op.fields.remove("chip_thinning");
+            em_op.fields.remove("comp_mode");
+            em_op.fields.remove("plunge_feed");
+            em_op.fields.remove("verify_size");
+            em_op.fields.remove("in_process_probe");
+        } else {
+            em_op
+                .fields
+                .insert("open_sides".into(), open_edges_to_eval_val(all_open));
+            em_op
+                .fields
+                .insert("strategy".into(), EvalVal::Ident("adaptive".into()));
+        }
+
+        let reason = if step_i == 0 {
+            format!(
+                "Primary open-stock HEM roughing around sibling bosses [{}] ({:.1}% volume)",
+                boss_label, vol_pct
+            )
+        } else {
+            format!(
+                "Rest-clears inter-boss channels & corner cusps ({:.1}% area, {:.1} mm²)",
+                vol_pct, em_step.delta_area_mm2
+            )
+        };
+
+        sub_ops.push(em_op);
+        last_tool_name = Some(em.name.clone());
+
+        dispatched.push(MultiToolDispatchEntry {
+            tool: em.name.clone(),
+            tool_type: em.tool_type.clone(),
+            dia_mm: r2(em.dia_mm),
+            role: em_step.role.to_string(),
+            volume_pct: r1(vol_pct),
+            est_time_s: r1(em_step.est_time_s),
+            reason,
+        });
+    }
+
+    // 13. Optional per-boss clean wall finish passes (`finish: true`)
+    let mut extra_finish_time_s = 0.0;
+    let mut finish_tool_change_s = 0.0;
+    if let Some(fin_idx) = finish_tool_idx {
+        let fin = &candidates[fin_idx];
+        let mut total_perim_mm = 0.0;
+        for (bname, bop, _, bwpts, _) in &bosses {
+            let mut fin_op = clone_clean_base_op(bop, "profile_outside");
+            fin_op
+                .fields
+                .insert("tool".into(), EvalVal::Ident(fin.name.clone()));
+            fin_op
+                .fields
+                .insert("contour".into(), EvalVal::Ident(bname.clone()));
+            fin_op.fields.remove("boundary");
+            fin_op.fields.remove("strategy");
+            fin_op.fields.remove("chip_thinning");
+            fin_op.fields.remove("step_over");
+            fin_op.fields.remove("step_down");
+            fin_op.fields.remove("speed");
+            fin_op.fields.remove("feed");
+            fin_op.fields.remove("radial_stock");
+            fin_op
+                .fields
+                .insert("z_top".into(), EvalVal::Qty(Quantity::mm(r3(z_top))));
+            fin_op
+                .fields
+                .insert("z_bottom".into(), EvalVal::Qty(Quantity::mm(r3(z_bottom))));
+            fin_op.fields.remove("depth");
+            fin_op
+                .fields
+                .insert("leave_wall".into(), EvalVal::Qty(Quantity::mm(0.0)));
+            fin_op.fields.insert(
+                "leave_floor".into(),
+                EvalVal::Qty(Quantity::mm(r3(finish_leave_floor))),
+            );
+            fin_op
+                .fields
+                .insert("comp_mode".into(), EvalVal::Ident("wear".into()));
+            fin_op
+                .fields
+                .insert("_mc_contour".into(), EvalVal::Str(bname.clone()));
+            fin_op
+                .fields
+                .insert("_mc_siblings".into(), siblings_val.clone());
+
+            total_perim_mm += contour_perimeter_mm(bwpts);
+            sub_ops.push(fin_op);
+        }
+
+        let fin_time = estimate_finish_wall_time_s(fin, total_perim_mm, full_depth_mm, &phys_ctx);
+        extra_finish_time_s = fin_time;
+        if last_tool_name.as_deref() != Some(fin.name.as_str()) {
+            finish_tool_change_s = TOOL_CHANGE_PENALTY_S;
+        }
+        dispatched.push(MultiToolDispatchEntry {
+            tool: fin.name.clone(),
+            tool_type: fin.tool_type.clone(),
+            dia_mm: r2(fin.dia_mm),
+            role: "finish_wall".to_string(),
+            volume_pct: 0.0,
+            est_time_s: r1(fin_time),
+            reason: format!(
+                "Full-depth wall finish pass on [{}] (leave_wall: 0mm, wear comp) clearing {:.2}mm allowance",
+                boss_label, rough_leave_wall
+            ),
+        });
+    }
+
+    // 14. Normalize volume_pct and compute honest baseline timing
+    let rough_pct_sum: f64 = dispatched
+        .iter()
+        .filter(|d| d.role != "finish_wall")
+        .map(|d| d.volume_pct)
+        .sum();
+    if rough_pct_sum > 1e-3 && (rough_pct_sum - 100.0).abs() > 0.2 {
+        for d in &mut dispatched {
+            if d.role != "finish_wall" {
+                d.volume_pct = r1((d.volume_pct / rough_pct_sum) * 100.0);
+            }
+        }
+    }
+
+    let est_total_time_s = r1(chosen_plan.total_time_s + extra_finish_time_s + finish_tool_change_s);
+    let unique_rough_tools: usize = {
+        let mut s = HashSet::new();
+        for d in &dispatched {
+            if d.role != "finish_wall" {
+                s.insert(d.tool.as_str());
+            }
+        }
+        s.len()
+    };
+    let est_single_tool_time_s = if unique_rough_tools <= 1 && finish_tool_change_s < 1e-3 {
+        est_total_time_s
+    } else {
+        let smallest_rough_idx = finish_tool_idx
+            .or_else(|| chosen_plan.endmill_steps.last().map(|s| s.tool_idx));
+        match smallest_rough_idx {
+            Some(idx) => {
+                let single_rough = estimate_cut_time_s(
+                    &candidates[idx],
+                    rough_target_area_mm2,
+                    cut_depth_mm,
+                    true,
+                    false,
+                    &phys_ctx,
+                );
+                r1((single_rough + extra_finish_time_s).max(est_total_time_s))
+            }
+            None => est_total_time_s,
+        }
+    };
+    let time_saved_s = r1((est_single_tool_time_s - est_total_time_s).max(0.0));
+
+    let summary = MultiToolPlanSummary {
+        source_line: op.span.line,
+        setup_name: setup.title.clone(),
+        step_title: op.step_title.clone(),
+        boundary: boss_label,
         policy: policy.as_str().to_string(),
         depth_mm: r2(full_depth_mm),
         total_volume_cm3: r2(total_volume_cm3),

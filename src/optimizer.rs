@@ -361,6 +361,17 @@ fn extract_meta(op: &ExpandedOp, prog: &ExpandedProgram) -> OpMeta {
             }
         }
     }
+    // For multi-boss `profile_outside`, all sibling bosses share the surrounding exterior stock,
+    // so track every sibling in `contours` to preserve rough->finish precedence across the group.
+    if op.kind == "profile_outside" {
+        if let Some(EvalVal::List(sibs)) = op.fields.get("_mc_siblings") {
+            for it in sibs {
+                if let Some(name) = it.as_str() {
+                    contours.insert(name.to_string());
+                }
+            }
+        }
+    }
 
     let profile = op
         .fields

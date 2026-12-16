@@ -689,3 +689,105 @@ fn tuple_xy(v: Option<&EvalVal>) -> Option<(f64, f64)> {
 fn q_or(v: Option<&EvalVal>, default: f64) -> f64 {
     v.and_then(EvalVal::as_qty).map(|q| q.value).unwrap_or(default)
 }
+
+fn closest_pt_on_segment(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+    let dx = b.0 - a.0;
+    let dy = b.1 - a.1;
+    let len2 = dx * dx + dy * dy;
+    if len2 <= 1e-18 {
+        return a;
+    }
+    let t = (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / len2).clamp(0.0, 1.0);
+    (a.0 + t * dx, a.1 + t * dy)
+}
+
+fn segments_intersect_2d(
+    a1: (f64, f64),
+    b1: (f64, f64),
+    a2: (f64, f64),
+    b2: (f64, f64),
+) -> Option<(f64, f64)> {
+    let r = (b1.0 - a1.0, b1.1 - a1.1);
+    let s = (b2.0 - a2.0, b2.1 - a2.1);
+    let rxs = r.0 * s.1 - r.1 * s.0;
+    if rxs.abs() <= 1e-12 {
+        return None;
+    }
+    let qp = (a2.0 - a1.0, a2.1 - a1.1);
+    let t = (qp.0 * s.1 - qp.1 * s.0) / rxs;
+    let u = (qp.0 * r.1 - qp.1 * r.0) / rxs;
+    if (-1e-9..=1.0 + 1e-9).contains(&t) && (-1e-9..=1.0 + 1e-9).contains(&u) {
+        let tc = t.clamp(0.0, 1.0);
+        Some((a1.0 + tc * r.0, a1.1 + tc * r.1))
+    } else {
+        None
+    }
+}
+
+/// Exact minimum edge-to-edge distance (mm) and gap midpoint `(mx, my)` between two closed
+/// contours transformed into world space. Returns `0.0` if the contours touch or overlap.
+pub fn min_contour_gap_mm(
+    c1: &EvaluatedContour,
+    tf1: &crate::expander::Transform2D,
+    c2: &EvaluatedContour,
+    tf2: &crate::expander::Transform2D,
+) -> Option<(f64, (f64, f64))> {
+    let p1: Vec<(f64, f64)> = contour_to_polygon(c1)?
+        .into_iter()
+        .map(|(x, y)| tf1.apply_xy(x, y))
+        .collect();
+    let p2: Vec<(f64, f64)> = contour_to_polygon(c2)?
+        .into_iter()
+        .map(|(x, y)| tf2.apply_xy(x, y))
+        .collect();
+    if p1.len() < 3 || p2.len() < 3 {
+        return None;
+    }
+    // Check containment overlap first
+    for &(x, y) in &p1 {
+        if point_in_polygon(x, y, &p2) {
+            return Some((0.0, (x, y)));
+        }
+    }
+    for &(x, y) in &p2 {
+        if point_in_polygon(x, y, &p1) {
+            return Some((0.0, (x, y)));
+        }
+    }
+
+    let n1 = p1.len();
+    let n2 = p2.len();
+    let mut best_d2 = f64::INFINITY;
+    let mut best_mid = (0.0, 0.0);
+
+    for i in 0..n1 {
+        let a1 = p1[i];
+        let b1 = p1[(i + 1) % n1];
+        for j in 0..n2 {
+            let a2 = p2[j];
+            let b2 = p2[(j + 1) % n2];
+            if let Some(ip) = segments_intersect_2d(a1, b1, a2, b2) {
+                return Some((0.0, ip));
+            }
+            let candidates = [
+                (a1, closest_pt_on_segment(a1, a2, b2)),
+                (b1, closest_pt_on_segment(b1, a2, b2)),
+                (closest_pt_on_segment(a2, a1, b1), a2),
+                (closest_pt_on_segment(b2, a1, b1), b2),
+            ];
+            for (q1, q2) in candidates {
+                let d2 = (q1.0 - q2.0).powi(2) + (q1.1 - q2.1).powi(2);
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                    best_mid = (0.5 * (q1.0 + q2.0), 0.5 * (q1.1 + q2.1));
+                }
+            }
+        }
+    }
+
+    if best_d2.is_finite() {
+        Some((best_d2.sqrt(), best_mid))
+    } else {
+        None
+    }
+}

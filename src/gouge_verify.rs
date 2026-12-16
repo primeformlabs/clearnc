@@ -2280,8 +2280,22 @@ fn replay_mill3_gcode_gouges(
                         .iter()
                         .all(|o| matches!(o.kind.as_str(), "pocket" | "rest_pocket" | "profile_inside"));
                 let all_outside = !ops.is_empty() && ops.iter().all(|o| o.kind == "profile_outside");
+                // Multi-tool multi-boss steps can combine `pocket`/`rest_pocket` (synthetic stock boundary +
+                // boss islands) with `profile_outside` wall finish passes on those same bosses using the same tool.
+                let mixed_multi_boss = !all_inside
+                    && !all_outside
+                    && !ops.is_empty()
+                    && ops.iter().all(|o| {
+                        o.kind == "profile_outside"
+                            || (matches!(o.kind.as_str(), "pocket" | "rest_pocket")
+                                && o.fields.get("islands").is_some()
+                                && o.fields
+                                    .get("boundary")
+                                    .and_then(EvalVal::as_str)
+                                    .is_some_and(|b| b.starts_with("__mc_stock_")))
+                    });
 
-                if all_inside || all_outside {
+                if all_inside || all_outside || mixed_multi_boss {
                     let any_controller_crc = ops.iter().any(|o| {
                         let empty_tf = HashMap::new();
                         let tf = o
@@ -2525,25 +2539,51 @@ fn replay_mill3_gcode_gouges(
                                         }
                                     }
                                 }
-                            } else if all_outside {
+                            } else if all_outside || mixed_multi_boss {
                                 for op in &ops {
-                                    if let Some(cname) = op.fields.get("contour").and_then(EvalVal::as_str) {
-                                        if let Some(ccont) = prog.contours.get(cname) {
-                                            if let Some(sd) = signed_dist_contour((sx, sy), ccont, &op.transform) {
-                                                let gouge = sd + req_clear;
-                                                if gouge > GOUGE_TOL_MM {
-                                                    record(
-                                                        "part_gouge_profile_outside",
-                                                        gouge,
-                                                        sx,
-                                                        sy,
-                                                        sz,
-                                                        format!(
-                                                            "Part gouge (G-code L{}): cut {:.3}mm into outer contour '{}' at ({:.2}, {:.2}, Z{:.2}).",
-                                                            gcode_line, gouge, cname, sx, sy, sz
-                                                        ),
-                                                        format!("Keep cutter center >= {:.2}mm outside contour '{}'.", req_clear, cname),
-                                                    );
+                                    if op.kind == "profile_outside" {
+                                        if let Some(cname) = op.fields.get("contour").and_then(EvalVal::as_str) {
+                                            if let Some(ccont) = prog.contours.get(cname) {
+                                                if let Some(sd) = signed_dist_contour((sx, sy), ccont, &op.transform) {
+                                                    let gouge = sd + req_clear;
+                                                    if gouge > GOUGE_TOL_MM {
+                                                        record(
+                                                            "part_gouge_profile_outside",
+                                                            gouge,
+                                                            sx,
+                                                            sy,
+                                                            sz,
+                                                            format!(
+                                                                "Part gouge (G-code L{}): cut {:.3}mm into outer contour '{}' at ({:.2}, {:.2}, Z{:.2}).",
+                                                                gcode_line, gouge, cname, sx, sy, sz
+                                                            ),
+                                                            format!("Keep cutter center >= {:.2}mm outside contour '{}'.", req_clear, cname),
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    } else if let Some(EvalVal::List(isl_list)) = op.fields.get("islands") {
+                                        for item in isl_list {
+                                            if let Some(iname) = item.as_str() {
+                                                if let Some(icont) = prog.contours.get(iname) {
+                                                    if let Some(sd) = signed_dist_contour((sx, sy), icont, &op.transform) {
+                                                        let gouge = sd + req_clear;
+                                                        if gouge > GOUGE_TOL_MM {
+                                                            record(
+                                                                "part_gouge_island",
+                                                                gouge,
+                                                                sx,
+                                                                sy,
+                                                                sz,
+                                                                format!(
+                                                                    "Part gouge (G-code L{}): cut {:.3}mm into sibling boss '{}' at ({:.2}, {:.2}, Z{:.2}).",
+                                                                    gcode_line, gouge, iname, sx, sy, sz
+                                                                ),
+                                                                format!("Keep cutter center >= {:.2}mm outside boss '{}'.", req_clear, iname),
+                                                            );
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
@@ -3045,8 +3085,22 @@ fn replay_tilted_milling_gcode_gouges(
                         .iter()
                         .all(|o| matches!(o.kind.as_str(), "pocket" | "rest_pocket" | "profile_inside"));
                 let all_outside = !ops.is_empty() && ops.iter().all(|o| o.kind == "profile_outside");
+                // Multi-tool multi-boss steps can combine `pocket`/`rest_pocket` (synthetic stock boundary +
+                // boss islands) with `profile_outside` wall finish passes on those same bosses using the same tool.
+                let mixed_multi_boss = !all_inside
+                    && !all_outside
+                    && !ops.is_empty()
+                    && ops.iter().all(|o| {
+                        o.kind == "profile_outside"
+                            || (matches!(o.kind.as_str(), "pocket" | "rest_pocket")
+                                && o.fields.get("islands").is_some()
+                                && o.fields
+                                    .get("boundary")
+                                    .and_then(EvalVal::as_str)
+                                    .is_some_and(|b| b.starts_with("__mc_stock_")))
+                    });
 
-                if all_inside || all_outside {
+                if all_inside || all_outside || mixed_multi_boss {
                     let any_controller_crc = ops.iter().any(|o| {
                         let empty_tf = HashMap::new();
                         let tf = o
@@ -3305,25 +3359,51 @@ fn replay_tilted_milling_gcode_gouges(
                                             }
                                         }
                                     }
-                                } else if all_outside {
+                                } else if all_outside || mixed_multi_boss {
                                     for op in &ops {
-                                        if let Some(cname) = op.fields.get("contour").and_then(EvalVal::as_str) {
-                                            if let Some(ccont) = prog.contours.get(cname) {
-                                                if let Some(sd) = signed_dist_contour((sx, sy), ccont, &op.transform) {
-                                                    let gouge = sd + req_clear;
-                                                    if gouge > GOUGE_TOL_MM {
-                                                        record(
-                                                            "part_gouge_profile_outside",
-                                                            gouge,
-                                                            sx,
-                                                            sy,
-                                                            sz,
-                                                            format!(
-                                                                "Part gouge (G-code L{}): cut {:.3}mm into outer contour '{}' at ({:.2}, {:.2}, Z{:.2}).",
-                                                                gcode_line, gouge, cname, sx, sy, sz
-                                                            ),
-                                                            format!("Keep cutter center >= {:.2}mm outside contour '{}'.", req_clear, cname),
-                                                        );
+                                        if op.kind == "profile_outside" {
+                                            if let Some(cname) = op.fields.get("contour").and_then(EvalVal::as_str) {
+                                                if let Some(ccont) = prog.contours.get(cname) {
+                                                    if let Some(sd) = signed_dist_contour((sx, sy), ccont, &op.transform) {
+                                                        let gouge = sd + req_clear;
+                                                        if gouge > GOUGE_TOL_MM {
+                                                            record(
+                                                                "part_gouge_profile_outside",
+                                                                gouge,
+                                                                sx,
+                                                                sy,
+                                                                sz,
+                                                                format!(
+                                                                    "Part gouge (G-code L{}): cut {:.3}mm into outer contour '{}' at ({:.2}, {:.2}, Z{:.2}).",
+                                                                    gcode_line, gouge, cname, sx, sy, sz
+                                                                ),
+                                                                format!("Keep cutter center >= {:.2}mm outside contour '{}'.", req_clear, cname),
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        } else if let Some(EvalVal::List(isl_list)) = op.fields.get("islands") {
+                                            for item in isl_list {
+                                                if let Some(iname) = item.as_str() {
+                                                    if let Some(icont) = prog.contours.get(iname) {
+                                                        if let Some(sd) = signed_dist_contour((sx, sy), icont, &op.transform) {
+                                                            let gouge = sd + req_clear;
+                                                            if gouge > GOUGE_TOL_MM {
+                                                                record(
+                                                                    "part_gouge_island",
+                                                                    gouge,
+                                                                    sx,
+                                                                    sy,
+                                                                    sz,
+                                                                    format!(
+                                                                        "Part gouge (G-code L{}): cut {:.3}mm into sibling boss '{}' at ({:.2}, {:.2}, Z{:.2}).",
+                                                                        gcode_line, gouge, iname, sx, sy, sz
+                                                                    ),
+                                                                    format!("Keep cutter center >= {:.2}mm outside boss '{}'.", req_clear, iname),
+                                                                );
+                                                            }
+                                                        }
                                                     }
                                                 }
                                             }
