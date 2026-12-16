@@ -884,7 +884,7 @@ export function isOpFinishing(auditOp, healthOp = null) {
 
   const strategy = String(auditOp?.resolved_recipe?.strategy || '').toLowerCase();
   if (strategy.includes('finish')) return true;
-  if (strategy.includes('rough')) return false;
+  if (strategy.includes('rough') || strategy.includes('peel') || strategy.includes('hem')) return false;
 
   if (PROFILE_OP_KINDS.has(kind)) {
     const diffs = Array.isArray(auditOp?.explicit_diffs) ? auditOp.explicit_diffs : [];
@@ -1197,7 +1197,12 @@ function inferFallbackStrategyName(healthOp, auditOp, finishing) {
     return 'Conventional Pocket';
   }
   if (kind === 'face_mill' || kind === 'face' || kind === 'back_face') return 'Face Mill';
-  if (PROFILE_OP_KINDS.has(kind)) return finishing ? 'Profile Finish' : 'Profile Rough';
+  if (PROFILE_OP_KINDS.has(kind)) {
+    if (stratText.includes('hem') || stratText.includes('peel')) {
+      return stratText.includes('rct') ? 'HEM Outside Peel + RCT' : 'HEM Outside Peel';
+    }
+    return finishing ? 'Profile Finish' : 'Profile Rough';
+  }
   if (kind === 'drill') {
     const hasPeck =
       diffs.some((d) => d?.key === 'peck') || autoApplied.some((a) => a?.key === 'peck');
@@ -1530,6 +1535,12 @@ const FACE_MILL_STRATEGY_OPTIONS = [
   { value: 'hem', label: 'HEM Side-Facing' },
 ];
 
+export const PROFILE_STRATEGY_OPTIONS = [
+  { value: 'auto', label: 'Auto' },
+  { value: 'conventional', label: 'Conventional' },
+  { value: 'hem', label: 'HEM Outside Peel' },
+];
+
 const MILL_ENTRY_OPTIONS = [
   { value: 'auto', label: 'Auto' },
   { value: 'helix', label: 'Helix' },
@@ -1705,12 +1716,20 @@ function normalizeEntryEnumValue(raw) {
   return 'auto';
 }
 
-function normalizeStrategyEnumValue(raw, opKind = '') {
+export function normalizeStrategyEnumValue(raw, opKind = '') {
   const s = String(raw || '').trim().toLowerCase();
+  const kind = String(opKind || '').trim().toLowerCase();
   if (!s || s === 'auto') return 'auto';
-  if (opKind === 'face_mill') {
+  if (kind === 'face_mill') {
     if (s.includes('hem') || s.includes('side')) return 'hem';
     if (s.includes('conventional') || s.includes('shallow') || s.includes('zigzag') || s.includes('standard')) {
+      return 'conventional';
+    }
+    return 'auto';
+  }
+  if (kind === 'profile_outside' || kind === 'profile_inside') {
+    if (s.includes('hem') || s.includes('peel')) return 'hem';
+    if (s.includes('conventional') || s.includes('contour') || s.includes('standard') || s.includes('profile')) {
       return 'conventional';
     }
     return 'auto';
@@ -1787,9 +1806,11 @@ export function getOperationTunerParamSpecs(healthOp, auditOp = null, source = n
     keys = ['step_over', 'step_down', 'speed', 'feed', 'entry'];
   } else if (kind === 'face_mill') {
     keys = ['strategy', 'step_over', 'step_down', 'speed', 'feed'];
-  } else if (kind === 'profile_outside' || kind === 'profile_inside' || kind === 'contour') {
+  } else if (kind === 'profile_outside') {
+    keys = ['strategy', 'step_over', 'step_down', 'speed', 'feed', 'entry'];
+  } else if (kind === 'profile_inside' || kind === 'contour') {
     keys =
-      kind === 'profile_outside' || inlineParamRaw.has('step_over') || recipeParamByKey.has('step_over')
+      inlineParamRaw.has('step_over') || recipeParamByKey.has('step_over')
         ? ['step_over', 'step_down', 'speed', 'feed', 'entry']
         : ['step_down', 'speed', 'feed', 'entry'];
   } else if (kind === 'slot') {
@@ -1819,7 +1840,12 @@ export function getOperationTunerParamSpecs(healthOp, auditOp = null, source = n
     const rp = recipeParamByKey.get(key) || null;
 
     if (key === 'strategy') {
-      const strategyOptions = kind === 'face_mill' ? FACE_MILL_STRATEGY_OPTIONS : POCKET_STRATEGY_OPTIONS;
+      const strategyOptions =
+        kind === 'face_mill'
+          ? FACE_MILL_STRATEGY_OPTIONS
+          : (kind === 'profile_outside' || kind === 'profile_inside')
+            ? PROFILE_STRATEGY_OPTIONS
+            : POCKET_STRATEGY_OPTIONS;
       const currentEnum = inlinePresent ? normalizeStrategyEnumValue(rawInline, kind) : 'auto';
       specs.push({
         key,
