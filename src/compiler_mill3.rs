@@ -7205,20 +7205,31 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                 //    and on Z-level changes exit outward past raw material, drop in open air
                                 //    right at that end, and feed back in to cut the return pass!
                                 let climb_here = eff_cut_dir != "conventional";
-                                // Issue #46 Item #6: Honor explicit climb-only / one-way mode (and explicit `strategy: hem`) on split profile_outside
-                                let climb_only_split = prof_hem_cfg.is_some_and(|c| {
-                                    c.strategy == crate::adaptive_mill::ProfileStrategy::Hem
-                                })
-                                    || op
-                                        .fields
-                                        .get("climb_only")
-                                        .and_then(EvalVal::as_bool)
-                                        .unwrap_or(false)
-                                    || op
-                                        .fields
-                                        .get("pattern")
-                                        .and_then(EvalVal::as_str)
-                                        .is_some_and(|p| p.eq_ignore_ascii_case("one_way"));
+                                // Issue #46 Item #6 + v0.27.3: Default split `profile_outside` to
+                                // one-way climb-only whenever HEM (auto or explicit) is active OR
+                                // when machining work-hardening alloys (SUS304/SS316/Ti/Inconel)
+                                // in climb mode, unless the user explicitly opts into bidirectional
+                                // zig-zag (`climb_only: false` or `pattern: zigzag`).
+                                let explicit_climb_only =
+                                    op.fields.get("climb_only").and_then(EvalVal::as_bool);
+                                let explicit_pattern =
+                                    op.fields.get("pattern").and_then(EvalVal::as_str);
+                                let explicit_zigzag = explicit_climb_only == Some(false)
+                                    || explicit_pattern.is_some_and(|p| {
+                                        p.eq_ignore_ascii_case("zigzag")
+                                            || p.eq_ignore_ascii_case("zig_zag")
+                                            || p.eq_ignore_ascii_case("bidirectional")
+                                    });
+                                let is_work_hardening =
+                                    crate::turning_geom::material_cutting_envelope(&prog.material)
+                                        .work_hardening;
+                                let auto_climb_only =
+                                    prof_hem_cfg.is_some() || (is_work_hardening && climb_here);
+                                let climb_only_split = !explicit_zigzag
+                                    && (explicit_climb_only == Some(true)
+                                        || explicit_pattern
+                                            .is_some_and(|p| p.eq_ignore_ascii_case("one_way"))
+                                        || auto_climb_only);
                                 let entry_feed = (eff_cut_feed * 0.75).max(plunge_feed);
                                 // Issue #46 Item #7: High-feed open-air reposition outside stock (safe for Lean 4
                                 // RAPID_LATERAL_BELOW_CLEARANCE while avoiding slow G01 F450 crawling in air!).
@@ -7413,6 +7424,67 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                                 let plunge_pt = entry_air.unwrap_or(opt_path.start);
                                                 let plunge_in_air =
                                                     entry_air.is_some() || is_pt_open_air(plunge_pt);
+                                                // For deep-flute HEM split passes entering from open air onto a
+                                                // clamp-bounded straight wall, roll in smoothly via a shallow
+                                                // tangential CCW arc from `ae + 0.15mm` outside the cut line
+                                                // instead of ramming perpendicular (90°) into the wall (which
+                                                // engages a ~7.8mm full-flute chord and triggers CNC-SIM05).
+                                                let split_hem_arc_lead: Option<((f64, f64), (f64, f64), (f64, f64), ContourPath2D)> =
+                                                    if let Some(hem_cfg) = prof_hem_cfg {
+                                                        if !is_closed && entry_air.is_some() && eff_climb {
+                                                            let dy = (hem_cfg.effective_ae_mm + 0.15).max(0.5);
+                                                            let max_dx = split_blend_overlap_mm.max(4.0).min(tdia * 0.65);
+                                                            // Pick largest arc radius whose entry chord `dx` stays within `max_dx`
+                                                            // (gentle <=40° roll-in from open cleared air onto the cut line).
+                                                            let arc_r_from_dx = (max_dx * max_dx + dy * dy) / (2.0 * dy);
+                                                            let arc_r = arc_r_from_dx.clamp(dy * 2.0, (tdia * 1.25).max(dy * 2.0));
+                                                            let dx_arc = (arc_r * arc_r - (arc_r - dy) * (arc_r - dy)).max(0.0).sqrt();
+                                                            if let Some(PathSeg2D::Line { to }) = opt_path.segs.first() {
+                                                                let dx = to.0 - opt_path.start.0;
+                                                                let dy_seg = to.1 - opt_path.start.1;
+                                                                let seg_len = dx.hypot(dy_seg);
+                                                                if seg_len >= dx_arc + 2.0 && dx_arc >= 1.5 {
+                                                                    let t = (dx / seg_len, dy_seg / seg_len);
+                                                                    let n = (-t.1, t.0);
+                                                                    let a_start = (
+                                                                        opt_path.start.0 + n.0 * dy,
+                                                                        opt_path.start.1 + n.1 * dy,
+                                                                    );
+                                                                    let a_end = (
+                                                                        opt_path.start.0 + t.0 * dx_arc,
+                                                                        opt_path.start.1 + t.1 * dx_arc,
+                                                                    );
+                                                                    let c = (
+                                                                        a_end.0 + n.0 * arc_r,
+                                                                        a_end.1 + n.1 * arc_r,
+                                                                    );
+                                                                    if seg_clear_clamps(plunge_pt, a_start)
+                                                                        && seg_clear_clamps(a_start, a_end)
+                                                                        && seg_clear_clamps(a_start, c)
+                                                                        && seg_clear_clamps(c, a_end)
+                                                                    {
+                                                                        let mut trimmed = opt_path.clone();
+                                                                        trimmed.start = a_end;
+                                                                        Some((a_start, a_end, c, trimmed))
+                                                                    } else {
+                                                                        None
+                                                                    }
+                                                                } else {
+                                                                    None
+                                                                }
+                                                            } else {
+                                                                None
+                                                            }
+                                                        } else {
+                                                            None
+                                                        }
+                                                    } else {
+                                                        None
+                                                    };
+                                                let entry_target = split_hem_arc_lead
+                                                    .as_ref()
+                                                    .map(|(a_start, _, _, _)| *a_start)
+                                                    .unwrap_or(opt_path.start);
                                                 let mut linked_without_retract = false;
 
                                                 // Case 1: Same-Z direct radial stepover right at the current end
@@ -7462,18 +7534,22 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                                                             z: Some(z_next),
                                                                             feed: Some(open_air_reposition_feed),
                                                                             feed_mode: Some("mm_min".into()),
+                                                                            meta: json!({
+                                                                                "open_air_reposition": true,
+                                                                                "hem_reposition": prof_hem_cfg.is_some()
+                                                                            }),
                                                                             ..base.clone()
                                                                         });
                                                                     }
                                                                 }
-                                                                if (opt_path.start.0 - plunge_pt.0)
-                                                                    .hypot(opt_path.start.1 - plunge_pt.1)
+                                                                if (entry_target.0 - plunge_pt.0)
+                                                                    .hypot(entry_target.1 - plunge_pt.1)
                                                                     > 1e-4
                                                                 {
                                                                     moves.push(Move {
                                                                         kind: "linear".into(),
-                                                                        x: Some(opt_path.start.0),
-                                                                        y: Some(opt_path.start.1),
+                                                                        x: Some(entry_target.0),
+                                                                        y: Some(entry_target.1),
                                                                         z: Some(z_next),
                                                                         feed: Some(entry_feed),
                                                                         feed_mode: Some("mm_min".into()),
@@ -7505,8 +7581,20 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                                                     x: Some(plunge_pt.0),
                                                                     y: Some(plunge_pt.1),
                                                                     z: Some(prev_z),
-                                                                    feed: Some(entry_feed),
+                                                                    feed: Some(if cur_in_open_air {
+                                                                        open_air_reposition_feed
+                                                                    } else {
+                                                                        entry_feed
+                                                                    }),
                                                                     feed_mode: Some("mm_min".into()),
+                                                                    meta: if cur_in_open_air {
+                                                                        json!({
+                                                                            "open_air_reposition": true,
+                                                                            "hem_reposition": prof_hem_cfg.is_some()
+                                                                        })
+                                                                    } else {
+                                                                        base.meta.clone()
+                                                                    },
                                                                     ..base.clone()
                                                                 });
                                                             }
@@ -7519,14 +7607,14 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                                                     ..base.clone()
                                                                 });
                                                             }
-                                                            if (opt_path.start.0 - plunge_pt.0)
-                                                                .hypot(opt_path.start.1 - plunge_pt.1)
+                                                            if (entry_target.0 - plunge_pt.0)
+                                                                .hypot(entry_target.1 - plunge_pt.1)
                                                                 > 1e-4
                                                             {
                                                                 moves.push(Move {
                                                                     kind: "linear".into(),
-                                                                    x: Some(opt_path.start.0),
-                                                                    y: Some(opt_path.start.1),
+                                                                    x: Some(entry_target.0),
+                                                                    y: Some(entry_target.1),
                                                                     z: Some(z_next),
                                                                     feed: Some(entry_feed),
                                                                     feed_mode: Some("mm_min".into()),
@@ -7554,11 +7642,15 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                                     moves.push(Move { kind: "rapid".into(), z: Some(approach_z), ..base.clone() });
                                                     let z_drop_feed = if plunge_in_air { entry_feed } else { plunge_feed };
                                                     moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(z_drop_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
-                                                    if entry_air.is_some() {
+                                                    if entry_air.is_some()
+                                                        && (entry_target.0 - plunge_pt.0)
+                                                            .hypot(entry_target.1 - plunge_pt.1)
+                                                            > 1e-4
+                                                    {
                                                         moves.push(Move {
                                                             kind: "linear".into(),
-                                                            x: Some(opt_path.start.0),
-                                                            y: Some(opt_path.start.1),
+                                                            x: Some(entry_target.0),
+                                                            y: Some(entry_target.1),
                                                             z: Some(z_next),
                                                             feed: Some(entry_feed),
                                                             feed_mode: Some("mm_min".into()),
@@ -7567,9 +7659,29 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                                     }
                                                 }
 
+                                                let cut_path_ref = if let Some((a_start, a_end, c, ref trimmed)) =
+                                                    split_hem_arc_lead
+                                                {
+                                                    moves.push(Move {
+                                                        kind: "arc_ccw".into(),
+                                                        x: Some(a_end.0),
+                                                        y: Some(a_end.1),
+                                                        z: Some(z_next),
+                                                        i: Some(c.0 - a_start.0),
+                                                        j: Some(c.1 - a_start.1),
+                                                        feed: Some(entry_feed),
+                                                        feed_mode: Some("mm_min".into()),
+                                                        meta: json!({ "hem_lead_in": true }),
+                                                        ..base.clone()
+                                                    });
+                                                    trimmed
+                                                } else {
+                                                    &opt_path
+                                                };
+
                                                 emit_contour_path_moves_scaled(
                                                     &mut moves,
-                                                    &opt_path,
+                                                    cut_path_ref,
                                                     z_next,
                                                     eff_cut_feed,
                                                     None,
@@ -7588,6 +7700,11 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                                         && *next_fin;
                                                     if next_uses_crc || crate::profile_opt::is_closed_path(next_p) {
                                                         false
+                                                    } else if climb_only_split {
+                                                        let d0 = (opt_end.0 - next_p.start.0)
+                                                            .hypot(opt_end.1 - next_p.start.1);
+                                                        d0 <= tdia * 0.85
+                                                            && seg_clear_clamps(opt_end, next_p.start)
                                                     } else {
                                                         let next_end = path_end_pt_and_tangent(next_p)
                                                             .map(|(p, _)| p)

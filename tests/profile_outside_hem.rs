@@ -826,3 +826,255 @@ setup "Op 1 - Outside Profile 22mm R8 SUS304" (axis: +Z) {
         );
     }
 }
+
+fn split_stage_sus304_plate_program(extra_profile_fields: &str, stage_split_two_ops: bool) -> String {
+    // 660x147x20mm SUS304 plate from 668x155x20mm raw block (4mm radial stock per side on Front/Rear,
+    // yielding 3 concentric 12% Auto-HEM radial passes per split segment).
+    // Stage 1A end clamps hold X = ±260mm; Stage 1B middle strap clamps hold X = 0mm on ±Y edges.
+    let steps_block = if stage_split_two_ops {
+        format!(
+            r#"  step "Stage 1A Clear Front/Rear Spans" {{
+    profile_outside {{
+      tool: rough_12,
+      contour: plate_outer,
+      stages: ["1A"],
+      sides: ["front", "rear"],
+      z_top: 0mm,
+      z_bottom: -20mm,
+      leave_wall: 0.25mm{extra_profile_fields}
+    }}
+  }}
+  step "Stage 1B Finish Under Stage 1A Clamps (skip_stages 1A)" {{
+    profile_outside {{
+      tool: rough_12,
+      contour: plate_outer,
+      skip_stages: ["1A"],
+      sides: ["front", "rear"],
+      z_top: 0mm,
+      z_bottom: -20mm,
+      leave_wall: 0.25mm{extra_profile_fields}
+    }}
+  }}"#
+        )
+    } else {
+        format!(
+            r#"  step "Split Stage Front/Rear Outside Profile" {{
+    profile_outside {{
+      tool: rough_12,
+      contour: plate_outer,
+      sides: ["front", "rear"],
+      z_top: 0mm,
+      z_bottom: -20mm,
+      leave_wall: 0.25mm{extra_profile_fields}
+    }}
+  }}"#
+        )
+    };
+    format!(
+        r#"clearnc v1
+program "SUS304_Split_Stage_Climb_Only" {{
+  flavor:   mill_3axis
+  units:    metric
+  material: "SUS304" (170 HB)
+}}
+stock {{ form: block, size: (668mm, 155mm, 20mm) }}
+tools {{
+  tool rough_12 {{ pocket: 1, type: flat_end_mill, dia: 12mm, flutes: 4, flute_len: 30mm, reach: 36mm, shank_dia: 12mm, holder_dia: 40mm, center_cutting: true, material: coated_carbide }}
+}}
+contour plate_outer (coords: centered) {{
+  rect center: (0mm, 0mm), size: (660mm, 147mm)
+}}
+setup "Op 1 - Split Stage SUS304 Plate" (axis: +Z) {{
+  workholding {{
+    type: strap_clamps
+    clamp_clearance: 3.0mm
+    blend_overlap: 4.0mm
+    stages: [
+      stage(name: "1A", keep_out: [
+        clamp(name: "end_clamp", edge: "+y", at: 260mm, width: 60mm, bite: 35mm, overhang: 40mm, z_top: 22mm, mirror: [x, y])
+      ]),
+      stage(name: "1B", keep_out: [
+        clamp(name: "mid_clamp", edge: "+y", at: 0mm, width: 60mm, bite: 35mm, overhang: 40mm, z_top: 22mm, mirror: [y])
+      ])
+    ]
+  }}
+  datum {{ work_offset: "G54", x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }}
+  safety {{ retract_z: 35mm, clearance_z: 2.0mm, cut_direction: climb }}
+{steps_block}
+}}
+"#
+    )
+}
+
+/// Inspect horizontal linear cutting passes (`|dx| > 20mm`, `|dy| < 0.5mm`, `z < -0.1mm`, excluding
+/// open-air return repositions) on Front (`y < -70`) and Rear (`y > 70`) edges.
+/// Returns `(front_neg_x, front_pos_x, rear_pos_x, rear_neg_x)`.
+fn count_front_rear_x_cut_directions(res: &clearnc::CompileResult) -> (usize, usize, usize, usize) {
+    let plan = res.motion_plan.as_ref().expect("motion_plan missing");
+    let mut cur_x = 0.0_f64;
+    let mut cur_y = 0.0_f64;
+    let mut cur_z = 100.0_f64;
+    let mut front_neg_x = 0usize;
+    let mut front_pos_x = 0usize;
+    let mut rear_pos_x = 0usize;
+    let mut rear_neg_x = 0usize;
+
+    for mv in &plan.setups[0].moves {
+        let nx = mv.x.unwrap_or(cur_x);
+        let ny = mv.y.unwrap_or(cur_y);
+        let nz = mv.z.unwrap_or(cur_z);
+
+        let is_open_air_repo = mv
+            .meta
+            .get("open_air_reposition")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+            || mv
+                .meta
+                .get("hem_reposition")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+
+        if mv.op_kind == "profile_outside" && mv.kind == "linear" && nz < -0.1 && cur_z < -0.1 {
+            let dx = nx - cur_x;
+            let dy = ny - cur_y;
+            if is_open_air_repo {
+                // Any open-air reposition move MUST stay strictly outside raw stock!
+                assert!(
+                    ny.abs() >= 155.0 * 0.5 + 6.0 + 1.4,
+                    "Open-air reposition move at y={ny:.2} is not strictly outside stock!"
+                );
+            } else if dx.abs() > 20.0 && dy.abs() < 0.5 {
+                if ny < -70.0 {
+                    if dx < 0.0 {
+                        front_neg_x += 1;
+                    } else {
+                        front_pos_x += 1;
+                    }
+                } else if ny > 70.0 {
+                    if dx > 0.0 {
+                        rear_pos_x += 1;
+                    } else {
+                        rear_neg_x += 1;
+                    }
+                }
+            }
+        }
+
+        cur_x = nx;
+        cur_y = ny;
+        cur_z = nz;
+    }
+    (front_neg_x, front_pos_x, rear_pos_x, rear_neg_x)
+}
+
+#[test]
+fn test6_split_stage_sus304_auto_hem_defaults_to_strict_one_way_climb_only() {
+    // Split-stage SUS304 660x147x20 plate, middle strap clamps, `sides: ["front", "rear"]`,
+    // `step_down: 22mm`, NO `climb_only: true` and NO `strategy: hem` — tested both as automatic
+    // 2-stage split AND with explicit `stages: ["1A"]` + `skip_stages: ["1A"]`!
+    for (label, two_ops) in [
+        ("auto 2-stage split SUS304 Auto-HEM", false),
+        ("explicit skip_stages 1A SUS304 Auto-HEM", true),
+    ] {
+        let src = split_stage_sus304_plate_program(", step_down: 22mm", two_ops);
+        let res = compile_program_full(&src, Some("mitsubishi_m80"), None, Some(2730), Some(false), None);
+        assert_safety_certified(&src, &res, label);
+
+        // Verify Auto-HEM activated automatically (without explicit `strategy: hem`)
+        let audit = res.auto_defaults_audit.as_ref().expect("auto_defaults_audit missing");
+        let recipe = audit
+            .ops
+            .iter()
+            .find_map(|o| o.resolved_recipe.as_ref())
+            .expect("resolved_recipe missing");
+        assert!(
+            recipe.strategy.contains("HEM"),
+            "{label}: Expected Auto-HEM to activate on deep SUS304 split profile_outside, got '{}'",
+            recipe.strategy
+        );
+        assert!(recipe.rct_active, "{label}: Expected RCT active under Auto-HEM");
+
+        // Every single cutting pass on Front moves strictly -X (Right->Left, climb) and
+        // every single cutting pass on Rear moves strictly +X (Left->Right, climb) — ZERO conventional returns!
+        let (front_neg, front_pos, rear_pos, rear_neg) = count_front_rear_x_cut_directions(&res);
+        println!(
+            "[{label}] front_climb(-X)={front_neg} front_conv(+X)={front_pos} rear_climb(+X)={rear_pos} rear_conv(-X)={rear_neg}"
+        );
+        assert!(
+            front_neg >= 10,
+            "{label}: Expected multiple climb (-X) cutting passes on Front edges, got {front_neg}"
+        );
+        assert!(
+            rear_pos >= 10,
+            "{label}: Expected multiple climb (+X) cutting passes on Rear edges, got {rear_pos}"
+        );
+        assert_eq!(
+            front_pos, 0,
+            "{label}: Auto-HEM split SUS304 Front edges must have ZERO conventional (+X) return cuts, got {front_pos}"
+        );
+        assert_eq!(
+            rear_neg, 0,
+            "{label}: Auto-HEM split SUS304 Rear edges must have ZERO conventional (-X) return cuts, got {rear_neg}"
+        );
+    }
+}
+
+#[test]
+fn test7_split_stage_sus304_conventional_shallow_auto_climb_only_work_hardening() {
+    // Split-stage SUS304 conventional shallow (`strategy: conventional`, `step_down: 2mm`, NO `climb_only`):
+    // Must stay 100% one-way climb-only automatically due to work-hardening stainless steel!
+    let src = split_stage_sus304_plate_program(", strategy: conventional, step_down: 2mm", false);
+    let res = compile_program_full(&src, Some("mitsubishi_m80"), None, Some(2731), Some(false), None);
+    assert_safety_certified(&src, &res, "split-stage SUS304 conventional work-hardening climb-only");
+
+    let (front_neg, front_pos, rear_pos, rear_neg) = count_front_rear_x_cut_directions(&res);
+    println!(
+        "[Split SUS304 Conventional 2mm] front_climb(-X)={front_neg} front_conv(+X)={front_pos} rear_climb(+X)={rear_pos} rear_conv(-X)={rear_neg}"
+    );
+    assert!(
+        front_neg >= 20,
+        "Expected multiple shallow climb (-X) passes on Front edges, got {front_neg}"
+    );
+    assert!(
+        rear_pos >= 20,
+        "Expected multiple shallow climb (+X) passes on Rear edges, got {rear_pos}"
+    );
+    assert_eq!(
+        front_pos, 0,
+        "Work-hardening SUS304 split Front edges must have ZERO conventional (+X) cuts, got {front_pos}"
+    );
+    assert_eq!(
+        rear_neg, 0,
+        "Work-hardening SUS304 split Rear edges must have ZERO conventional (-X) cuts, got {rear_neg}"
+    );
+}
+
+#[test]
+fn test8_split_stage_sus304_explicit_zigzag_opt_out_honored() {
+    // Explicit opt-out via `climb_only: false` AND via `pattern: zigzag` must honor bidirectional zig-zag!
+    for (label, opt_out) in [
+        ("climb_only: false", ", strategy: conventional, step_down: 4mm, climb_only: false"),
+        ("pattern: zigzag", ", strategy: conventional, step_down: 4mm, pattern: zigzag"),
+    ] {
+        let src = split_stage_sus304_plate_program(opt_out, false);
+        let res = compile_program_full(&src, Some("mitsubishi_m80"), None, Some(2732), Some(false), None);
+        assert!(
+            res.ok,
+            "{label}: Compile failed:\n{}",
+            res.validation.format_human()
+        );
+        let (front_neg, front_pos, rear_pos, rear_neg) = count_front_rear_x_cut_directions(&res);
+        println!(
+            "[Split SUS304 Opt-Out {label}] front(-X)={front_neg} front(+X)={front_pos} rear(+X)={rear_pos} rear(-X)={rear_neg}"
+        );
+        assert!(
+            front_neg > 0 && front_pos > 0,
+            "{label}: Expected bidirectional (-X and +X) cuts on Front edges, got -X={front_neg}, +X={front_pos}"
+        );
+        assert!(
+            rear_pos > 0 && rear_neg > 0,
+            "{label}: Expected bidirectional (+X and -X) cuts on Rear edges, got +X={rear_pos}, -X={rear_neg}"
+        );
+    }
+}

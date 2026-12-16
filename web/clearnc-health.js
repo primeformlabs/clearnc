@@ -9,7 +9,7 @@
  *   Safe / Balanced / Fast presets, and an airtight brace-aware ClearNC source patcher.
  */
 
-import { escapeHtml } from './clearnc-highlighter.js?v=0.27.2';
+import { escapeHtml } from './clearnc-highlighter.js?v=0.27.3';
 import {
   groupByMachiningHierarchy,
   filterHierarchyAndPruneEmpty,
@@ -19,7 +19,7 @@ import {
   formatSetupBadge,
   formatStepCode,
   formatOpCode,
-} from './clearnc-hierarchy.js?v=0.27.2';
+} from './clearnc-hierarchy.js?v=0.27.3';
 
 /* ===== FORMATTING HELPERS ===== */
 

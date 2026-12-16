@@ -5883,8 +5883,19 @@ fn simulate_mill_setup(
                     if let Some(planned) = planned_opt {
                         let actual_ap = move_peak_ap.max(move_carve_stats.max_ap_mm);
                         let actual_ae = move_peak_ae;
+                        let cell_xy = dx.max(dy);
+                        // Heightfield `actual_ae` (`max_perp - min_perp`) is quantized to discrete
+                        // cell centers spaced `cell_xy` apart. On long plates (e.g. 660mm+ where
+                        // `cell_xy ~ 2.6mm`), a clean thin HEM strip (`planned.ae ~ 1.44mm`) can
+                        // span two adjacent rows (~1.1× `cell_xy`) without any real radial overload.
+                        let ae_for_spike = if actual_ae <= planned.ae_mm + cell_xy * 0.85 {
+                            actual_ae.min(planned.ae_mm)
+                        } else {
+                            (actual_ae - cell_xy * 0.5).max(0.0)
+                        };
                         let planned_area = (planned.ae_mm * planned.ap_mm).max(0.1);
                         let actual_area = actual_ae * actual_ap;
+                        let spike_area = ae_for_spike * actual_ap;
 
                         // Roughing ops (pocket/face_mill/adaptive/level_rough/rest_pocket) intentionally take
                         // full-width opening slots or pass-1 entries at nominal axial depth (`ap <= 1.2 * planned_ap`).
@@ -5897,7 +5908,7 @@ fn simulate_mill_setup(
                         let area_spike = !is_nominal_opening_slot
                             && actual_ap > 0.35
                             && actual_ae > 0.5
-                            && actual_area > 1.6 * planned_area;
+                            && spike_area > 1.6 * planned_area;
 
                         if area_spike && !mv_already_done {
                             let warn_key = (

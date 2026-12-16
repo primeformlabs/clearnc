@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.27.2" />
+  <link rel="stylesheet" href="./landing.css?v=0.27.3" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.27.2</span>
+        <span class="brand-tag">v0.27.3</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.27.2
+            Release Notes &middot; ClearNC v0.27.3
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -125,8 +125,37 @@
           </article>
           -->
 
-          <!-- ===== v0.27.2 (LATEST): Native Multi-Contour Lists, Shortest-Travel Sequencing & Sibling-Boss Clearance Gate (CNC-M25) ===== -->
-          <article id="v0.27.2" class="release-entry latest" data-categories="language gcode sim">
+          <!-- ===== v0.27.3 (LATEST): Split-Stage profile_outside Climb-Only Default for Auto-HEM & Work-Hardening Alloys ===== -->
+          <article id="v0.27.3" class="release-entry latest" data-categories="gcode sim">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.27.3" target="_blank" rel="noopener noreferrer">v0.27.3</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 16, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-gcode">Climb-Only Split HEM</span>
+                <span class="release-tag tag-sim">Work-Hardening Safety</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Split-Stage Climb-Only Profiling &amp; Smooth HEM Arc Entry</span>
+                  <h2>Automatic One-Way Climb-Only Split <code>profile_outside</code> for Auto-HEM &amp; Work-Hardening Alloys</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge fixed">Fixed</span><span><strong>Auto-HEM &amp; Work-Hardening Climb-Only Default on Split-Stage <code>profile_outside</code>:</strong> Multi-stage split <code>profile_outside</code> now automatically stays strictly one-way climb-only whenever HEM activates (including default <code>strategy: auto</code>) OR when machining work-hardening alloys (SUS304, SS316, Titanium, Inconel) in climb mode &mdash; eliminating conventional return cuts that rub and work-harden stainless walls.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Explicit Bidirectional Opt-Out Preserved:</strong> Programmers who intentionally want bidirectional zig-zag on split-stage outside profiles can still opt in explicitly with <code>climb_only: false</code> or <code>pattern: zigzag</code>.</span></li>
+                <li><span class="change-badge fixed">Fixed</span><span><strong>Smooth Tangential HEM Arc Lead-In &amp; Clean Open-Air Exit/Reposition:</strong> Clamp-bounded split HEM roughing passes now roll in tangentially via a shallow open-air arc instead of feeding perpendicular into uncut stock, pull cleanly to open air between one-way passes, and account for heightfield cell spacing on long plates during <code>CNC-SIM05</code> engagement checks.</span></li>
+                <li><span class="change-badge verified">Verified</span><span>Full verification across 100% of Rust test targets (including new split-stage SUS304 Auto-HEM, conventional shallow work-hardening, and explicit zig-zag opt-out tests in <code>profile_outside_hem</code>), Team backend suites, all JS/Studio regression tests, and zero-import <code>v0.27.3</code> WASM build (55/55 machines, 19/19 examples, 6/6 Exact 3D exports).</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html">Open ClearNC Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.27.2: Native Multi-Contour Lists, Shortest-Travel Sequencing & Sibling-Boss Clearance Gate (CNC-M25) ===== -->
+          <article id="v0.27.2" class="release-entry" data-categories="language gcode sim">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.27.2" target="_blank" rel="noopener noreferrer">v0.27.2</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 16, 2026</span>
@@ -139,7 +168,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; Native Multi-Contour Lists &amp; Sibling-Boss Keep-Out Protection</span>
+                  <span class="release-kicker">Native Multi-Contour Lists &amp; Sibling-Boss Keep-Out Protection</span>
                   <h2>Native Multi-Contour Lists, Shortest-Travel Sequencing &amp; Sibling-Boss Clearance Gate (<code>CNC-M25</code>)</h2>
                 </div>
               </div>
@@ -2989,7 +3018,7 @@
           <span class="brand">
             <span>ClearNC</span>
           </span>
-          <span>v0.27.2 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
+          <span>v0.27.3 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
         </div>
 
         <div class="footer-links">
@@ -3004,6 +3033,6 @@
     </div>
   </footer>
 
-  <script src="./landing.js?v=0.27.2"></script>
+  <script src="./landing.js?v=0.27.3"></script>
 </body>
 </html>
