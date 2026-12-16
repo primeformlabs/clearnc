@@ -4533,7 +4533,11 @@ fn apply_segment_to_lathe(
     tool: &ExactToolSpec,
     frac: f64,
 ) {
-    if !seg.kind.is_cutting() || frac <= 1e-5 {
+    if !seg.kind.is_cutting()
+        || frac <= 1e-5
+        || matches!(seg.op_kind.as_str(), "bar_stop" | "locate_datum" | "check_tool")
+        || matches!(tool.tool_type.as_str(), "bar_stop" | "touch_probe")
+    {
         return;
     }
     // Preserve over-center facing/part-off cuts (`seg.to[0] <= 0.0` clamps cleanly to R = 0
@@ -5757,7 +5761,10 @@ fn build_initial_mill5_solid(prog: &ExpandedProgram) -> (ExactSolid3D, f64) {
             .unwrap_or(90.0)
             .max(4.0);
             let id = q_val(
-                prog.stock.get("id").or_else(|| prog.stock.get("bore")),
+                prog.stock
+                    .get("id")
+                    .or_else(|| prog.stock.get("pre_bore"))
+                    .or_else(|| prog.stock.get("bore")),
                 &[Dimension::Length, Dimension::Diameter],
             )
             .unwrap_or(od * 0.5)
@@ -6173,7 +6180,10 @@ fn extract_lathe_segments_from_moves(
             });
             continue;
         }
-        if matches!(mv.kind.as_str(), "probe_datum_z" | "check_tool") {
+        if matches!(mv.kind.as_str(), "probe_datum_z" | "check_tool")
+            || mv.op_kind == "bar_stop"
+            || mv.meta["bar_stop"].as_bool() == Some(true)
+        {
             let nd = mv.dia.unwrap_or(cur_dia);
             let nz = mv.z.unwrap_or(cur_z);
             out.push(ExactSegment {

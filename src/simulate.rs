@@ -1908,8 +1908,22 @@ fn simulate_lathe_setup(
 ) -> (SetupSimulation, FinishedLatheSetupState) {
     let stock_spec = crate::turning_geom::resolve_turning_stock(&prog.stock, 40.0);
     let stock_dia = stock_spec.envelope_dia_mm;
-    let pre_bore = q_val(prog.stock.get("pre_bore"), &[Dimension::Length, Dimension::Diameter]).unwrap_or(0.0);
-    let stick_out = q_val(prog.stock.get("stick_out"), &[Dimension::Length]).unwrap_or(80.0);
+    let pre_bore = q_val(
+        prog.stock
+            .get("pre_bore")
+            .or_else(|| prog.stock.get("id"))
+            .or_else(|| prog.stock.get("bore")),
+        &[Dimension::Length, Dimension::Diameter],
+    )
+    .unwrap_or(0.0);
+    let stick_out = q_val(prog.stock.get("stick_out"), &[Dimension::Length])
+        .or_else(|| {
+            q_val(
+                prog.stock.get("length").or_else(|| prog.stock.get("len")),
+                &[Dimension::Length],
+            )
+        })
+        .unwrap_or(80.0);
     let jaw_face_z = q_val(exp_setup.workholding.get("jaw_face_z"), &[Dimension::Length]);
     let declared_grip_len = q_val(exp_setup.workholding.get("grip_len"), &[Dimension::Length]);
     let jaw_margin = q_val(exp_setup.safety.get("jaw_margin"), &[Dimension::Length]).unwrap_or(2.0);
