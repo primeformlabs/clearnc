@@ -13,6 +13,7 @@ use crate::geom2d::{
     contour_is_pre_offset, contour_to_polygon, offset_polygon, polygon_bounds,
 };
 use crate::motion::{MotionPlan, Move, SetupMotion, SoftJawSpec};
+pub use crate::setup_opt;
 use crate::units::Dimension;
 use crate::validator::{
     drill_point_cone_height_mm, parse_iso_metric, program_uses_mill_referencing,
@@ -319,15 +320,34 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
     compile_mill3_with_initial_cut_z(prog, pickup_mode, 0.0)
 }
 
+/// Compile a 3-axis milling program and also return each setup's final `LiveIpw25D`
+/// (heightfield + analytical cleared-region ledger) for diagnostics and testing.
+pub fn compile_mill3_with_ipw(
+    prog: &ExpandedProgram,
+    pickup_mode: PickupMode,
+) -> (MotionPlan, Vec<crate::ipw25d::LiveIpw25D>) {
+    compile_mill3_inner(prog, pickup_mode, 0.0, true)
+}
+
 pub(crate) fn compile_mill3_with_initial_cut_z(
     prog: &ExpandedProgram,
     pickup_mode: PickupMode,
     initial_deepest_cut_z: f64,
 ) -> MotionPlan {
+    compile_mill3_inner(prog, pickup_mode, initial_deepest_cut_z, false).0
+}
+
+fn compile_mill3_inner(
+    prog: &ExpandedProgram,
+    pickup_mode: PickupMode,
+    initial_deepest_cut_z: f64,
+    capture_ipw: bool,
+) -> (MotionPlan, Vec<crate::ipw25d::LiveIpw25D>) {
     let uses_phase3_ref = program_uses_mill_referencing(prog);
     let stock_dims = stock_xyz(&prog.stock);
     let mut tools_used = Vec::new();
     let mut setups = Vec::new();
+    let mut captured_ipws = Vec::new();
     let mut published_datum_xy: HashMap<String, (crate::motion::Mat3i, f64, f64)> = HashMap::new();
     let mut published_datum_bounds: HashMap<String, (crate::motion::Mat3i, f64, f64, f64, f64)> = HashMap::new();
     let mut prev_mill3_stock: HashMap<usize, crate::op2_stock_clip::Mill3SetupStockState> = HashMap::new();
@@ -482,22 +502,36 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
         let mut at_z_home = true;
         let mut last_spindle_rpm: Option<f64> = None;
         let mut last_coolant: Option<String> = None;
-        // Tracks `(leave_w_mm, z_top_mm, z_bot_mm)` of completed `profile_outside` passes per
-        // `(contour_name, stage_index_opt)` so sequential radial roughing passes step strictly
-        // monotonically inward within each workholding stage and Z-interval. Global `None` is ONLY
-        // written when an unfiltered full-coverage op finishes all stages — single-stage / stage-filtered
-        // ops (`stages: ["1A"]` / `skip_stages`) never suppress another stage's roughing (Issue #45 Bug #1).
-        let mut outer_profile_cleared: HashMap<(String, Option<usize>), Vec<(f64, f64, f64)>> =
-            HashMap::new();
+        // Unified Live 2.5D IPW combining compact fixed-point heightfield (<= 64k cells)
+        // with the exact analytical cleared-region ledger (outer_profile_cleared,
+        // stage_pocket_cleared_segs, trimmed_face_rim, and RestStock2D).
+        let ipw_bounds = crate::adaptive_mill::resolve_setup_stock_box_2d(prog, setup, Some(cur_rot))
+            .map(|b| {
+                (
+                    b.x_min - visual_margin_mm,
+                    b.x_max + visual_margin_mm,
+                    b.y_min - visual_margin_mm,
+                    b.y_max + visual_margin_mm,
+                )
+            })
+            .unwrap_or((
+                -sx * 0.5 - visual_margin_mm,
+                sx * 0.5 + visual_margin_mm,
+                -sy * 0.5 - visual_margin_mm,
+                sy * 0.5 + visual_margin_mm,
+            ));
+        let ipw_init_z = setup_raw_z_top.max(raised_stage_top_z);
+        let mut ipw = crate::ipw25d::LiveIpw25D::new(
+            ipw_bounds.0,
+            ipw_bounds.1,
+            ipw_bounds.2,
+            ipw_bounds.3,
+            ipw_init_z,
+            sz_local,
+        );
         // Tracks multi-contour `profile_outside` group IDs whose combined open-stock roughing pass
         // has already cleared exterior stock and all sibling boss island loops at `leave_wall`.
         let mut mc_group_roughed: std::collections::HashSet<String> = std::collections::HashSet::new();
-        // Issue #45 #4: Track stage-clipped `pocket`/`rest_pocket` XY cutting centerlines
-        // per `(contour_name, transform_sig, stage_idx)` so subsequent split `profile_inside`
-        // finish passes never overrun the preceding stage's roughed pocket boundary and always
-        // plunge in open air inside the roughed interior.
-        let mut stage_pocket_cleared_segs: HashMap<(String, [i64; 7], usize), Vec<StagePocketClearedZone>> =
-            HashMap::new();
         // PR #51 H1: Track actually-finished arc-length coverage bins per split `profile_inside`
         // ring `(contour_name, transform_sig, leave_w_um, z_top_um, z_bot_um, ring_idx)` after
         // pocket-clearance clipping & arc lead-in/out trimming so Stage k+1 inherits any shortened
@@ -510,16 +544,9 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
         let mut cross_op_profile_run: Option<CrossOpProfileRun> = None;
         // Pre-drilled pilot holes in this setup: (x, y, dia, z_top, full_dia_z_bottom)
         let mut drilled_pilots: Vec<(f64, f64, f64, f64, f64)> = Vec::new();
-        // Per-setup exact 2D remaining-stock tracker for stock-aware rest machining
-        let mut rest_stock = crate::rest_stock2d::RestStock2D::new();
         let mut op2_extra_cleared: Vec<crate::rest_stock2d::ClearedRecord> = Vec::new();
         let mut setup_face_from_max: Option<f64> = None;
         let mut setup_face_to_min: Option<f64> = None;
-        // Issue #41: When profile-aware `face_mill` trims unused outer scrap margins,
-        // track `(trimmed_bounds, uncut_rim_top_z)` so downstream `profile_outside` roughing
-        // automatically raises its `z_top` to `uncut_rim_top_z` and never plunges/rapids into
-        // the unfaced outer rim.
-        let mut trimmed_face_rim: Option<((f64, f64, f64, f64), f64)> = None;
         // Cache one consistent profile-aware face_mill trim plan per logical multi-stage face_mill op
         // (keyed by source span `(line, col)`) so Stage 1A and Stage 1B share identical Y-row grids.
         let mut ms_face_trim_cache: HashMap<(usize, usize), Option<ProfileAwareFacePlan>> =
@@ -3600,10 +3627,7 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                         });
                         if let Some(ref tp) = profile_trim_plan {
                             if eff_fz > tz + 1e-6 {
-                                trimmed_face_rim = Some((
-                                    tp.trimmed_bounds,
-                                    trimmed_face_rim.map_or(eff_fz, |(_, prev_z)| prev_z.max(eff_fz)),
-                                ));
+                                ipw.record_trimmed_face_rim(tp.trimmed_bounds, eff_fz);
                             }
                         }
                         if let Some(ref segs) = staged_segs_opt {
@@ -3776,7 +3800,7 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                             if ms_emit_cad
                                 && tz <= 1e-4
                                 && fm_bounds.is_none()
-                                && trimmed_face_rim.is_none()
+                                && !ipw.has_trimmed_face_rim()
                             {
                                 clearance_z = base_clearance_z;
                             }
@@ -3968,10 +3992,7 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                                 lin_segs,
                                             ) {
                                                 let xsig = crate::workholding_stages::contour_transform_sig(&op.transform);
-                                                stage_pocket_cleared_segs
-                                                    .entry((cn.to_string(), xsig, si))
-                                                    .or_default()
-                                                    .push(zone);
+                                                ipw.record_stage_pocket_cleared(cn, xsig, si, zone);
                                             }
                                         }
                                     }
@@ -4141,12 +4162,12 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                             )
                                         });
                                     let has_prior_stock = w_bbox.0.is_finite()
-                                        && rest_stock.has_records_near(w_bbox, tr + 2.0);
+                                        && ipw.rest_stock().has_records_near(w_bbox, tr + 2.0);
                                     let sig = crate::rest_stock2d::transform_signature(&op.transform);
                                     let prefer_synthetic_prev = explicit_prev_dia
                                         .filter(|&pd| pd > tdia + 0.05)
                                         .is_some_and(|pd| {
-                                            let matching_prior = rest_stock
+                                            let matching_prior = ipw.rest_stock()
                                                 .infer_from_tool(bname, tdia, sig)
                                                 .is_some_and(|p| {
                                                     (p.tool_dia - pd).abs() <= 0.25
@@ -4165,7 +4186,7 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                                     .and_then(|t| q_opt(t.get("dia")))
                                             })
                                             .or_else(|| {
-                                                rest_stock
+                                                ipw.rest_stock()
                                                     .infer_from_tool(bname, tdia, sig)
                                                     .map(|p| p.tool_dia)
                                             })
@@ -4294,7 +4315,7 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                             prefer_synthetic_prev,
                                         };
                                         crate::rest_stock2d::plan_and_emit_rest_pocket(
-                                            &rest_stock,
+                                            ipw.rest_stock(),
                                             &candidates,
                                             &params,
                                             &mut moves,
@@ -5660,7 +5681,7 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                             // endmill never rapids or plunges into the unfaced outer rim. Once outer roughing
                             // has cleared the rim down to `zb`, subsequent finish passes stay at faced `zt`.
                             if op.kind == "profile_outside" {
-                                if let Some((_rim_bounds, rim_z_top)) = trimmed_face_rim {
+                                if let Some((_rim_bounds, rim_z_top)) = ipw.trimmed_face_rim() {
                                     if zt < rim_z_top - 1e-4 {
                                         let cn_here = op
                                             .fields
@@ -5672,17 +5693,8 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                             .get("_ms_stage_index")
                                             .and_then(EvalVal::as_qty)
                                             .map(|q| q.value.round() as usize);
-                                        let already_cleared_rim = !cn_here.is_empty() && {
-                                            let has_key = |sk: Option<usize>| -> bool {
-                                                outer_profile_cleared
-                                                    .get(&(cn_here.to_string(), sk))
-                                                    .is_some_and(|hist| {
-                                                        hist.iter().any(|&(_, hzt, hzb)| hzt >= rim_z_top - 1e-4 && hzb <= zb + 1e-6)
-                                                    })
-                                            };
-                                            has_key(None)
-                                                || si_here.is_some_and(|si| has_key(Some(si)))
-                                        };
+                                        let already_cleared_rim = ipw
+                                            .outer_profile_cleared_covers_rim(cn_here, si_here, rim_z_top, zb);
                                         if !already_cleared_rim {
                                             zt = zt.max(rim_z_top);
                                         }
@@ -5861,7 +5873,7 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                         cut_dir,
                                     );
                                     let sig = crate::rest_stock2d::transform_signature(&op.transform);
-                                    let matching_prior = rest_stock
+                                    let matching_prior = ipw.rest_stock()
                                         .infer_from_tool(cname, tdia, sig)
                                         .is_some_and(|p| {
                                             (p.tool_dia - prev_dia).abs() <= 0.25
@@ -5908,7 +5920,7 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                         prefer_synthetic_prev: !matching_prior,
                                     };
                                     crate::rest_stock2d::plan_and_emit_rest_pocket(
-                                        &rest_stock,
+                                        ipw.rest_stock(),
                                         &candidates,
                                         &params,
                                         &mut moves,
@@ -5977,53 +5989,8 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                     .get("_ms_stage_index")
                                     .and_then(EvalVal::as_qty)
                                     .map(|q| q.value.round() as usize);
-                                let prev_cleared_lw_mc = if !cname_str.is_empty() {
-                                    let mut combined: Vec<(f64, f64, f64)> = Vec::new();
-                                    if let Some(h) = outer_profile_cleared.get(&(cname_str.to_string(), None)) {
-                                        combined.extend_from_slice(h);
-                                    }
-                                    if let Some(si) = ms_stage_idx {
-                                        if let Some(h) = outer_profile_cleared.get(&(cname_str.to_string(), Some(si))) {
-                                            combined.extend_from_slice(h);
-                                        }
-                                    }
-                                    let mut cands: Vec<f64> = combined.iter().map(|&(lw, _, _)| lw).collect();
-                                    cands.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-                                    cands.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
-                                    let target_lo = z_bot.min(z_top);
-                                    let target_hi = z_top.max(z_bot);
-                                    let mut found = None;
-                                    for cand_lw in cands {
-                                        let mut spans: Vec<(f64, f64)> = combined
-                                            .iter()
-                                            .filter(|&&(lw, _, _)| lw <= cand_lw + 1e-6)
-                                            .map(|&(_, zt, zb)| (zb.min(zt), zt.max(zb)))
-                                            .collect();
-                                        spans.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-                                        let mut covered_hi = target_lo;
-                                        for (lo, hi) in spans {
-                                            if hi < target_lo - 1e-4 {
-                                                continue;
-                                            }
-                                            if lo > covered_hi + 1e-4 {
-                                                break;
-                                            }
-                                            if hi > covered_hi {
-                                                covered_hi = hi;
-                                            }
-                                            if covered_hi >= target_hi - 1e-4 {
-                                                found = Some(cand_lw);
-                                                break;
-                                            }
-                                        }
-                                        if found.is_some() {
-                                            break;
-                                        }
-                                    }
-                                    found
-                                } else {
-                                    None
-                                };
+                                let prev_cleared_lw_mc = ipw
+                                    .min_outer_profile_cleared_lw(cname_str, ms_stage_idx, z_top, z_bot);
                                 let explicit_rs = q_opt(op.fields.get("radial_stock")).filter(|&v| v >= 0.0);
                                 let eff_prev_lw = match (explicit_rs, prev_cleared_lw_mc) {
                                     (Some(rs), Some(plw)) => Some(plw.min(leave_w + rs)),
@@ -6107,19 +6074,14 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                         &base,
                                         &mut moves,
                                     ) {
-                                        let rec = (leave_w, z_top, z_bot);
                                         for sib_name in &mc_sibling_names {
-                                            if let Some(si) = ms_stage_idx {
-                                                outer_profile_cleared
-                                                    .entry((sib_name.clone(), Some(si)))
-                                                    .or_default()
-                                                    .push(rec);
-                                            } else {
-                                                outer_profile_cleared
-                                                    .entry((sib_name.clone(), None))
-                                                    .or_default()
-                                                    .push(rec);
-                                            }
+                                            ipw.record_outer_profile_cleared(
+                                                sib_name,
+                                                ms_stage_idx,
+                                                leave_w,
+                                                z_top,
+                                                z_bot,
+                                            );
                                         }
                                         if let Some(ref gid) = mc_group_id_opt {
                                             mc_group_roughed.insert(gid.clone());
@@ -6565,54 +6527,8 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                                 || op.fields.contains_key("skip_stages")
                                                 || op.fields.contains_key("_step_stages")
                                                 || op.fields.contains_key("_step_skip_stages");
-                                            let prev_cleared_lw = if !cname_str.is_empty() {
-                                                // A prior allowance `cand_lw` only covers this op's Z-span
-                                                // `[z_bot, z_top]` if the union of recorded `(zt, zb)` bands
-                                                // with `lw <= cand_lw` spans the ENTIRE `[z_bot, z_top]` interval!
-                                                let min_covering_lw = |hist: &[(f64, f64, f64)]| -> Option<f64> {
-                                                    let mut cands: Vec<f64> = hist.iter().map(|&(lw, _, _)| lw).collect();
-                                                    cands.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-                                                    cands.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
-                                                    for cand_lw in cands {
-                                                        let mut spans: Vec<(f64, f64)> = hist
-                                                            .iter()
-                                                            .filter(|&&(lw, _, _)| lw <= cand_lw + 1e-6)
-                                                            .map(|&(_, zt, zb)| (zb.min(zt), zt.max(zb)))
-                                                            .collect();
-                                                        spans.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-                                                        let target_lo = z_bot.min(z_top);
-                                                        let target_hi = z_top.max(z_bot);
-                                                        let mut covered_hi = target_lo;
-                                                        for (lo, hi) in spans {
-                                                            if hi < target_lo - 1e-4 {
-                                                                continue;
-                                                            }
-                                                            if lo > covered_hi + 1e-4 {
-                                                                break;
-                                                            }
-                                                            if hi > covered_hi {
-                                                                covered_hi = hi;
-                                                            }
-                                                            if covered_hi >= target_hi - 1e-4 {
-                                                                return Some(cand_lw);
-                                                            }
-                                                        }
-                                                    }
-                                                    None
-                                                };
-                                                let mut combined: Vec<(f64, f64, f64)> = Vec::new();
-                                                if let Some(h) = outer_profile_cleared.get(&(cname_str.to_string(), None)) {
-                                                    combined.extend_from_slice(h);
-                                                }
-                                                if let Some(si) = ms_stage_idx {
-                                                    if let Some(h) = outer_profile_cleared.get(&(cname_str.to_string(), Some(si))) {
-                                                        combined.extend_from_slice(h);
-                                                    }
-                                                }
-                                                min_covering_lw(&combined)
-                                            } else {
-                                                None
-                                            };
+                                            let prev_cleared_lw = ipw
+                                                .min_outer_profile_cleared_lw(cname_str, ms_stage_idx, z_top, z_bot);
                                             let explicit_radial_stock = q_opt(op.fields.get("radial_stock")).filter(|&v| v >= 0.0);
                                             let eff_prev_cleared_lw = match (explicit_radial_stock, prev_cleared_lw) {
                                                 (Some(rs), Some(plw)) => Some(plw.min(leave_w + rs)),
@@ -6639,26 +6555,34 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                                 rings.push((r, false));
                                             }
                                             if !cname_str.is_empty() {
-                                                let rec = (leave_w, z_top, z_bot);
                                                 if let Some(si) = ms_stage_idx {
-                                                    outer_profile_cleared
-                                                        .entry((cname_str.to_string(), Some(si)))
-                                                        .or_default()
-                                                        .push(rec);
+                                                    ipw.record_outer_profile_cleared(
+                                                        cname_str,
+                                                        Some(si),
+                                                        leave_w,
+                                                        z_top,
+                                                        z_bot,
+                                                    );
                                                     if ms_stage_mode == Some("split")
                                                         && ms_emit_cad_here
                                                         && !is_stage_filtered
                                                     {
-                                                        outer_profile_cleared
-                                                            .entry((cname_str.to_string(), None))
-                                                            .or_default()
-                                                            .push(rec);
+                                                        ipw.record_outer_profile_cleared(
+                                                            cname_str,
+                                                            None,
+                                                            leave_w,
+                                                            z_top,
+                                                            z_bot,
+                                                        );
                                                     }
                                                 } else {
-                                                    outer_profile_cleared
-                                                        .entry((cname_str.to_string(), None))
-                                                        .or_default()
-                                                        .push(rec);
+                                                    ipw.record_outer_profile_cleared(
+                                                        cname_str,
+                                                        None,
+                                                        leave_w,
+                                                        z_top,
+                                                        z_bot,
+                                                    );
                                                 }
                                             }
                                         }
@@ -6699,15 +6623,9 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                 if inside && op.kind == "profile_inside" {
                                     if let Some(cn) = contour_name {
                                         let xsig = crate::workholding_stages::contour_transform_sig(&op.transform);
-                                        for st_prev in 0..=s_idx {
-                                            if let Some(zs) = stage_pocket_cleared_segs.get(&(cn.to_string(), xsig, st_prev)) {
-                                                // H3: Only pockets that actually cut down to at least `z_bot`
-                                                // may certify interior open-air plunge & wall backing!
-                                                stage_pocket_zones_here.extend(
-                                                    zs.iter().filter(|z| z.covers_z(z_bot)).cloned(),
-                                                );
-                                            }
-                                        }
+                                        stage_pocket_zones_here.extend(
+                                            ipw.stage_pocket_cleared_zones_up_to(cn, xsig, s_idx, z_bot),
+                                        );
                                     }
                                 }
                                 let min_stage = op
@@ -8562,7 +8480,7 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                             // slow-feeding through empty air from original `z_top`.
                             let live_z_top = if op.kind == "drill" {
                                 crate::cycle_opt::cleared_drill_surface_z(
-                                    &rest_stock,
+                                    ipw.rest_stock(),
                                     &pts,
                                     hole_dia,
                                     z_top,
@@ -8828,64 +8746,127 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                     }
                 }
 
-                // Update per-setup 2D remaining-stock tracker from actual emitted toolpath moves
-                if matches!(
-                    op.kind.as_str(),
-                    "pocket" | "rest_pocket" | "profile_inside" | "slot" | "level_rough" | "drill" | "bore" | "circle_mill" | "ream"
-                ) && op_moves_start < moves.len()
+                // Optional opt-in setup/op-level engagement-aware feed modulation using LiveIpw25D
+                // BEFORE carving this op's moves into the heightfield so the modulator sees the true
+                // entering stock state (zero effect unless explicitly enabled via `engagement_feed_opt: true`).
+                let engagement_opt_enabled = op
+                    .fields
+                    .get("engagement_feed_opt")
+                    .and_then(EvalVal::as_bool)
+                    .or_else(|| {
+                        setup
+                            .safety
+                            .get("engagement_feed_opt")
+                            .and_then(EvalVal::as_bool)
+                    })
+                    .unwrap_or(false);
+                if engagement_opt_enabled
+                    && op_moves_start < moves.len()
+                    && matches!(
+                        op.kind.as_str(),
+                        "pocket" | "rest_pocket" | "profile_outside" | "profile_inside" | "slot"
+                    )
                 {
-                    let init_x = moves[..op_moves_start]
-                        .iter()
-                        .rev()
-                        .find_map(|m| m.x)
-                        .unwrap_or(0.0);
-                    let init_y = moves[..op_moves_start]
-                        .iter()
-                        .rev()
-                        .find_map(|m| m.y)
-                        .unwrap_or(0.0);
-                    let init_z = moves[..op_moves_start]
-                        .iter()
-                        .rev()
-                        .find_map(|m| m.z)
-                        .unwrap_or(retract_z);
                     let op_tdia = q_or(tool.get("dia"), 0.0);
-                    let tip_ang = q_opt(tool.get("angle"));
-                    let is_twist = tool.get("type").and_then(EvalVal::as_str) == Some("twist_drill");
-                    rest_stock.record_op_moves(
-                        op,
-                        &tool_name,
-                        op_tdia,
-                        tip_ang,
-                        is_twist,
-                        &moves[op_moves_start..],
-                        (init_x, init_y, init_z),
+                    if op_tdia > 1e-3 {
+                        let nominal_ae = op
+                            .fields
+                            .get("step_over")
+                            .and_then(EvalVal::as_qty)
+                            .map(|q| {
+                                if q.dimension == Dimension::Percent {
+                                    (op_tdia * (q.value / 100.0)).max(0.2)
+                                } else {
+                                    q.value.max(0.2)
+                                }
+                            })
+                            .unwrap_or(op_tdia * 0.40);
+                        let allow_rct = op
+                            .fields
+                            .get("chip_thinning")
+                            .and_then(EvalVal::as_bool)
+                            .unwrap_or(true);
+                        let max_feed = q_opt(op.fields.get("max_feed"))
+                            .unwrap_or_else(|| (feed * 1.5).max(feed));
+                        let _stats = setup_opt::modulate_engagement_feeds(
+                            &mut moves[op_moves_start..],
+                            &ipw,
+                            op_tdia,
+                            nominal_ae,
+                            max_feed,
+                            allow_rct,
+                        );
+                    }
+                }
+
+                // Update unified LiveIpw25D (compact 2.5D heightfield + exact 2D RestStock2D ledger)
+                // from actual emitted toolpath moves.
+                if op_moves_start < moves.len() {
+                    let is_rest_tracked = matches!(
+                        op.kind.as_str(),
+                        "pocket"
+                            | "rest_pocket"
+                            | "profile_inside"
+                            | "slot"
+                            | "level_rough"
+                            | "drill"
+                            | "bore"
+                            | "circle_mill"
+                            | "ream"
                     );
-                } else if op.kind == "profile_outside" && op_moves_start < moves.len() {
-                    let init_x = moves[..op_moves_start]
-                        .iter()
-                        .rev()
-                        .find_map(|m| m.x)
-                        .unwrap_or(0.0);
-                    let init_y = moves[..op_moves_start]
-                        .iter()
-                        .rev()
-                        .find_map(|m| m.y)
-                        .unwrap_or(0.0);
-                    let init_z = moves[..op_moves_start]
-                        .iter()
-                        .rev()
-                        .find_map(|m| m.z)
-                        .unwrap_or(retract_z);
-                    let op_tdia = q_or(tool.get("dia"), 0.0);
-                    let op_zt = q_or(op.fields.get("z_top"), 0.0);
-                    crate::op2_stock_clip::record_mill3_outer_profile_moves(
-                        op_tdia,
-                        op_zt,
-                        &moves[op_moves_start..],
-                        (init_x, init_y, init_z),
-                        &mut op2_extra_cleared,
-                    );
+                    let is_heightfield_carved = is_rest_tracked
+                        || matches!(
+                            op.kind.as_str(),
+                            "face_mill"
+                                | "profile_outside"
+                                | "edge_break"
+                                | "spot_drill"
+                                | "countersink"
+                                | "tap"
+                                | "t_slot"
+                                | "thread_mill"
+                                | "surface_finish"
+                        );
+                    if is_heightfield_carved {
+                        let init_x = moves[..op_moves_start]
+                            .iter()
+                            .rev()
+                            .find_map(|m| m.x)
+                            .unwrap_or(0.0);
+                        let init_y = moves[..op_moves_start]
+                            .iter()
+                            .rev()
+                            .find_map(|m| m.y)
+                            .unwrap_or(0.0);
+                        let init_z = moves[..op_moves_start]
+                            .iter()
+                            .rev()
+                            .find_map(|m| m.z)
+                            .unwrap_or(retract_z);
+                        let op_tdia = q_or(tool.get("dia"), 0.0);
+                        let tip_ang = q_opt(tool.get("angle"));
+                        let is_twist = tool.get("type").and_then(EvalVal::as_str) == Some("twist_drill");
+                        ipw.record_op_moves(
+                            op,
+                            &tool_name,
+                            op_tdia,
+                            tip_ang,
+                            is_twist,
+                            &moves[op_moves_start..],
+                            (init_x, init_y, init_z),
+                            is_rest_tracked,
+                        );
+                        if op.kind == "profile_outside" {
+                            let op_zt = q_or(op.fields.get("z_top"), 0.0);
+                            crate::op2_stock_clip::record_mill3_outer_profile_moves(
+                                op_tdia,
+                                op_zt,
+                                &moves[op_moves_start..],
+                                (init_x, init_y, init_z),
+                                &mut op2_extra_cleared,
+                            );
+                        }
+                    }
                 }
 
                 // Phase 3 ball-end / bull-nose length_ref: ball_center Z shift (+R in programmed Z)
@@ -9128,7 +9109,11 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
         };
         let mut effective_local_stock_z = sz_local;
         let mut effective_faced_to_z = setup_face_to_min;
-        let mut setup_cleared = rest_stock.records;
+        let mut setup_cleared = if capture_ipw {
+            ipw.rest_stock().records.clone()
+        } else {
+            ipw.take_rest_stock_records()
+        };
         setup_cleared.extend(op2_extra_cleared);
         // Carry forward prior facing & thickness removal across multi-setup chains (Bug #6)
         if let Some(ref clip) = op2_stock_clip {
@@ -9181,7 +9166,7 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                 cleared_records: setup_cleared,
             },
         );
-        if trimmed_face_rim.is_none() {
+        if !ipw.has_trimmed_face_rim() {
             let mut full_fz: Option<f64> = q_opt(setup.workholding.get("_ms_max_initial_stock_z"))
                 .filter(|&z| z > 0.0);
             let mut full_tz: Option<f64> = None;
@@ -9316,17 +9301,23 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
             setup_pause: None,
             moves,
         });
+        if capture_ipw {
+            captured_ipws.push(ipw);
+        }
     }
 
-    MotionPlan {
-        program_name: prog.name.clone(),
-        flavor: prog.flavor.clone(),
-        material: prog.material.clone(),
-        tools_used,
-        tools_declared: prog.tools_declared.clone(),
-        tool_declared_slots: prog.tool_declared_slots.clone(),
-        setups,
-    }
+    (
+        MotionPlan {
+            program_name: prog.name.clone(),
+            flavor: prog.flavor.clone(),
+            material: prog.material.clone(),
+            tools_used,
+            tools_declared: prog.tools_declared.clone(),
+            tool_declared_slots: prog.tool_declared_slots.clone(),
+            setups,
+        },
+        captured_ipws,
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -12607,132 +12598,7 @@ pub(crate) fn parse_lead_arc_rad(v: Option<&EvalVal>) -> Option<f64> {
     }
 }
 
-/// Issue #45 #4 & PR #51 H2/H3: Recorded XY cutting centerline zone & cut depth of a
-/// stage-split `pocket`/`rest_pocket`.
-#[derive(Debug, Clone)]
-struct StagePocketClearedZone {
-    tool_r: f64,
-    leave_w: f64,
-    z_bottom: f64,
-    bbox: (f64, f64, f64, f64),
-    linear_bbox: Option<(f64, f64, f64, f64)>,
-    segs: Vec<((f64, f64), (f64, f64))>,
-    linear_segs: Vec<((f64, f64), (f64, f64))>,
-}
-
-impl StagePocketClearedZone {
-    fn from_segs(
-        tool_r: f64,
-        leave_w: f64,
-        z_bottom: f64,
-        segs: Vec<((f64, f64), (f64, f64))>,
-        linear_segs: Vec<((f64, f64), (f64, f64))>,
-    ) -> Option<Self> {
-        if segs.is_empty() || !z_bottom.is_finite() {
-            return None;
-        }
-        let (mut x0, mut x1, mut y0, mut y1) = (
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-        );
-        for &(a, b) in &segs {
-            x0 = x0.min(a.0).min(b.0);
-            x1 = x1.max(a.0).max(b.0);
-            y0 = y0.min(a.1).min(b.1);
-            y1 = y1.max(a.1).max(b.1);
-        }
-        let linear_bbox = if linear_segs.is_empty() {
-            None
-        } else {
-            let (mut lx0, mut lx1, mut ly0, mut ly1) = (
-                f64::INFINITY,
-                f64::NEG_INFINITY,
-                f64::INFINITY,
-                f64::NEG_INFINITY,
-            );
-            for &(a, b) in &linear_segs {
-                lx0 = lx0.min(a.0).min(b.0);
-                lx1 = lx1.max(a.0).max(b.0);
-                ly0 = ly0.min(a.1).min(b.1);
-                ly1 = ly1.max(a.1).max(b.1);
-            }
-            Some((lx0, lx1, ly0, ly1))
-        };
-        Some(Self {
-            tool_r,
-            leave_w,
-            z_bottom,
-            bbox: (x0, x1, y0, y1),
-            linear_bbox,
-            segs,
-            linear_segs,
-        })
-    }
-
-    /// True if this roughed pocket stage actually cut at least as deep as `target_z`
-    /// (preventing a shallower pocket from falsely certifying a deeper `profile_inside` plunge).
-    fn covers_z(&self, target_z: f64) -> bool {
-        self.z_bottom <= target_z + 0.05
-    }
-
-    /// True if a `profile_inside` finish point `pt` (with inward wall normal `inward_n`
-    /// and tool radius `fin_tr`) lies within the wall-finish envelope backed by this roughed
-    /// pocket stage. When `is_controller` is true (`comp_mode: controller`), `pt` lies on the
-    /// nominal contour wall rather than tool center, so we shift inward by an additional `+ fin_tr`
-    /// to map to tool-center space before matching the pocket cutting envelope.
-    fn covers_wall_pt_with_normal(
-        &self,
-        pt: (f64, f64),
-        inward_n: (f64, f64),
-        fin_tr: f64,
-        is_arc: bool,
-        is_controller: bool,
-    ) -> bool {
-        let ctrl_shift = if is_controller { fin_tr } else { 0.0 };
-        let shift = (ctrl_shift + self.leave_w + (self.tool_r - fin_tr).max(0.0)).max(0.0);
-        let shifted = (pt.0 + inward_n.0 * shift, pt.1 + inward_n.1 * shift);
-        let tol = 0.03;
-        if shifted.0 < self.bbox.0 - tol
-            || shifted.0 > self.bbox.1 + tol
-            || shifted.1 < self.bbox.2 - tol
-            || shifted.1 > self.bbox.3 + tol
-        {
-            return false;
-        }
-        let check_segs = if !is_arc && !self.linear_segs.is_empty() {
-            &self.linear_segs
-        } else {
-            &self.segs
-        };
-        point_dist_to_segs(shifted, check_segs) <= tol
-    }
-
-    /// True if an interior open-air plunge / lead-in tool-center point `pt` lies strictly inside
-    /// the already-roughed interior of this pocket stage (never past the roughed seam).
-    fn covers_interior_pt(&self, pt: (f64, f64), fin_tr: f64) -> bool {
-        let extra_r = (self.tool_r - fin_tr).max(0.0);
-        let pad = extra_r + 0.05;
-        let check_bbox = self.linear_bbox.unwrap_or(self.bbox);
-        let in_lin_bbox = pt.0 >= check_bbox.0 - pad
-            && pt.0 <= check_bbox.1 + pad
-            && pt.1 >= check_bbox.2 - pad
-            && pt.1 <= check_bbox.3 + pad;
-        let in_full_bbox = pt.0 >= self.bbox.0 - pad
-            && pt.0 <= self.bbox.1 + pad
-            && pt.1 >= self.bbox.2 - pad
-            && pt.1 <= self.bbox.3 + pad;
-        if !in_full_bbox {
-            return false;
-        }
-        let d = point_dist_to_segs(pt, &self.segs);
-        // Strictly on/inside the swept pocket centerline (within `extra_r + 0.02mm`), OR
-        // between adjacent pocket stepover lanes strictly inside the linear pocket bounds!
-        d <= extra_r + 0.02
-            || (in_lin_bbox && (d <= self.leave_w + extra_r + 0.05 || d <= (self.tool_r * 0.48 + extra_r)))
-    }
-}
+use crate::ipw25d::StagePocketClearedZone;
 
 fn extract_xy_cutting_segs(
     moves: &[Move],
@@ -12809,25 +12675,6 @@ fn extract_xy_cutting_segs(
     } else {
         Some((segs, linear_segs, min_cut_z))
     }
-}
-
-fn point_dist_to_seg(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
-    let dx = b.0 - a.0;
-    let dy = b.1 - a.1;
-    let l2 = dx * dx + dy * dy;
-    if l2 <= 1e-12 {
-        return (p.0 - a.0).hypot(p.1 - a.1);
-    }
-    let t = (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / l2).clamp(0.0, 1.0);
-    let qx = a.0 + dx * t;
-    let qy = a.1 + dy * t;
-    (p.0 - qx).hypot(p.1 - qy)
-}
-
-fn point_dist_to_segs(p: (f64, f64), segs: &[((f64, f64), (f64, f64))]) -> f64 {
-    segs.iter()
-        .map(|&(a, b)| point_dist_to_seg(p, a, b))
-        .fold(f64::INFINITY, f64::min)
 }
 
 fn eval_seg_at_frac(from: (f64, f64), seg: &PathSeg2D, frac: f64) -> (f64, f64) {

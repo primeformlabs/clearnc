@@ -10,6 +10,7 @@
 //!   workholding/stock/shank collision simulator (`CNC-GC05`), reporting exact 1-based G-code
 //!   line numbers for every finding, followed by finished-part gouge verification (`CNC-GC06`).
 
+mod fast_sim;
 pub mod lathe;
 pub mod lexer;
 pub mod mill3;
@@ -35,6 +36,7 @@ use crate::CompiledGcode;
 pub use lathe::{verify_lathe_gcode, verify_lathe_gcode_with_options};
 pub use lexer::DialectSyntax;
 pub use mill3::{verify_mill_gcode, verify_mill_gcode_with_options};
+use mill3::verify_mill_gcode_with_plan_sim;
 pub use mill5::verify_mill5_gcode;
 pub use millturn::verify_millturn_gcode;
 pub use tool_setup::{verify_tool_setup_gcode, verify_tool_setup_gcode_with_tooling};
@@ -1002,13 +1004,38 @@ pub fn verify_compiled_gcode_with_options(
     lathe_opts: &LathePostOptions,
     resolution: SimResolution,
 ) -> GcodeVerificationReport {
+    verify_compiled_gcode_with_plan_sim(
+        prog,
+        plan,
+        gcode,
+        controller,
+        tooling_map,
+        mill3_opts,
+        lathe_opts,
+        resolution,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_compiled_gcode_with_plan_sim(
+    prog: &ExpandedProgram,
+    plan: &MotionPlan,
+    gcode: &CompiledGcode,
+    controller: &str,
+    tooling_map: Option<&ToolingMap>,
+    mill3_opts: &Mill3PostOptions,
+    lathe_opts: &LathePostOptions,
+    resolution: SimResolution,
+    plan_sim: Option<&SimulationResult>,
+) -> GcodeVerificationReport {
     let pocket_map: Option<HashMap<String, usize>> = tooling_map.map(|m| {
         m.iter()
             .map(|(k, slot)| (k.clone(), slot.tool_number))
             .collect()
     });
     let mut report = match prog.flavor.as_str() {
-        "mill_3axis" => verify_mill_gcode_with_options(
+        "mill_3axis" => verify_mill_gcode_with_plan_sim(
             prog,
             plan,
             gcode,
@@ -1016,6 +1043,7 @@ pub fn verify_compiled_gcode_with_options(
             tooling_map,
             mill3_opts,
             resolution,
+            plan_sim,
         ),
         "mill_5axis" => verify_mill5_gcode(prog, plan, gcode, controller, pocket_map.as_ref(), resolution),
         "mill_turn" => verify_millturn_gcode(prog, plan, gcode, controller, pocket_map.as_ref(), resolution),

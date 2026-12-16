@@ -11,10 +11,11 @@ use crate::motion::{
     tooling_map_from_pockets, Mill3PostOptions, MotionPlan, Move, SetupMotion, SoftJawSpec,
     ToolSlot, ToolingMap,
 };
-use crate::simulate::{simulate_program_with_resolution, SimResolution};
+use crate::simulate::{simulate_program_with_resolution, SimResolution, SimulationResult};
 use crate::units::Dimension;
 use crate::CompiledGcode;
 
+use super::fast_sim::{try_build_fast_gcode_simulation, ReplayFastPathFlags};
 use super::lexer::{parse_gcode_line_with_syntax, DialectSyntax};
 use super::{
     build_compare_summary, build_slot_map, count_plan_cutting_moves, finalize_report, fmt_modal,
@@ -539,6 +540,29 @@ pub fn verify_mill_gcode_with_options(
     opts: &Mill3PostOptions,
     resolution: SimResolution,
 ) -> GcodeVerificationReport {
+    verify_mill_gcode_with_plan_sim(
+        prog,
+        plan,
+        gcode,
+        controller,
+        tooling_map,
+        opts,
+        resolution,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_mill_gcode_with_plan_sim(
+    prog: &ExpandedProgram,
+    plan: &MotionPlan,
+    gcode: &CompiledGcode,
+    controller: &str,
+    tooling_map: Option<&ToolingMap>,
+    opts: &Mill3PostOptions,
+    resolution: SimResolution,
+    plan_sim: Option<&SimulationResult>,
+) -> GcodeVerificationReport {
     let slot_map = build_slot_map(plan, tooling_map);
     let all_tool_names: Vec<String> = prog.tools.keys().cloned().collect();
 
@@ -558,6 +582,7 @@ pub fn verify_mill_gcode_with_options(
     let mut setup_key_by_idx: HashMap<usize, String> = HashMap::new();
     let mut setup_max_dev: HashMap<usize, f64> = HashMap::new();
     let mut setup_eq_errors: HashMap<usize, usize> = HashMap::new();
+    let mut replay_flags: HashMap<usize, ReplayFastPathFlags> = HashMap::new();
     let mut total_replayed_moves = 0usize;
     let mut global_max_dev = 0.0f64;
 
@@ -587,7 +612,7 @@ pub fn verify_mill_gcode_with_options(
         let expected_setup = plan.setups.iter().find(|s| s.index == setup_idx);
         let exp_setup = prog.setups.get(setup_idx.saturating_sub(1));
 
-        let (summary, mut issues, mut divs, replayed_sm) = replay_and_verify_mill_setup(
+        let (summary, mut issues, mut divs, replayed_sm, flags) = replay_and_verify_mill_setup(
             prog_key,
             nc_text,
             controller,
@@ -599,6 +624,7 @@ pub fn verify_mill_gcode_with_options(
             &all_tool_names,
             opts,
         );
+        replay_flags.insert(setup_idx, flags);
         total_replayed_moves += summary.replayed_moves;
         global_max_dev = global_max_dev.max(summary.max_deviation_mm);
         setup_max_dev
@@ -625,7 +651,21 @@ pub fn verify_mill_gcode_with_options(
     };
 
     let gcode_sim = if !replayed_plan.setups.is_empty() && !prog.setups.is_empty() {
-        let mut sim = simulate_program_with_resolution(prog, &replayed_plan, resolution);
+        let mut sim = plan_sim
+            .and_then(|ps| {
+                try_build_fast_gcode_simulation(
+                    prog,
+                    plan,
+                    &replayed_plan,
+                    ps,
+                    resolution,
+                    &prog_summaries,
+                    &all_issues,
+                    &all_divergences,
+                    &replay_flags,
+                )
+            })
+            .unwrap_or_else(|| simulate_program_with_resolution(prog, &replayed_plan, resolution));
         prepare_gcode_simulation(&mut sim, gcode, &setup_key_by_idx);
         for s in &sim.setups {
             let gc_cuts = s.segments.iter().filter(|seg| is_cutting_seg_kind(&seg.kind)).count();
@@ -699,7 +739,13 @@ fn replay_and_verify_mill_setup(
     slot_map: &HashMap<String, ToolSlot>,
     all_tool_names: &[String],
     opts: &Mill3PostOptions,
-) -> (GcodeProgramSummary, Vec<GcodeVerifyIssue>, Vec<GcodeDivergence>, SetupMotion) {
+) -> (
+    GcodeProgramSummary,
+    Vec<GcodeVerifyIssue>,
+    Vec<GcodeDivergence>,
+    SetupMotion,
+    ReplayFastPathFlags,
+) {
     let mut issues: Vec<GcodeVerifyIssue> = Vec::new();
     let mut divergences: Vec<GcodeDivergence> = Vec::new();
     let lines: Vec<&str> = nc_text.lines().collect();
@@ -776,6 +822,7 @@ fn replay_and_verify_mill_setup(
     let mut observed_nonzero_g52: Option<[f64; 3]> = None;
     let mut saw_g52_cancel = false;
     let mut g68_active = false;
+    let mut used_g68 = false;
     let mut g05_active = false;
     let mut probe_active = false;
 
@@ -801,6 +848,7 @@ fn replay_and_verify_mill_setup(
     let mut crc_side: i8 = 0; // 0 = G40, +1 = G41 (left), -1 = G42 (right)
     let mut crc_d_reg: Option<usize> = None;
     let mut crc_span: Option<CrcReplaySpan> = None;
+    let mut used_nonzero_crc = false;
     let mut ref_d_offsets: HashMap<usize, f64> = HashMap::new();
     let mut ref_tool_crc_offsets: HashMap<String, f64> = HashMap::new();
 
@@ -1753,6 +1801,7 @@ fn replay_and_verify_mill_setup(
         // G68 / G69 coordinate rotation
         if pl.has_g(68) {
             g68_active = true;
+            used_g68 = true;
             events.push(MillReplayEvent::G68On { line: line_no });
             continue;
         }
@@ -3649,6 +3698,7 @@ fn replay_and_verify_mill_setup(
                         crc_side = new_side;
                         let offset_r = resolve_crc_radius(crc_d_reg);
                         if offset_r > 1e-4 {
+                            used_nonzero_crc = true;
                             if let Some(ref mut sp) = crc_span {
                                 sp.blocks.push(crc_block);
                             } else {
@@ -3930,7 +3980,13 @@ fn replay_and_verify_mill_setup(
         moves: sim_moves,
     };
 
-    (summary, issues, divergences, replayed_sm)
+    let flags = ReplayFastPathFlags {
+        used_nonzero_crc,
+        used_g68,
+        used_external: false,
+        raw_max_dev_mm: max_dev,
+    };
+    (summary, issues, divergences, replayed_sm, flags)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4027,7 +4083,7 @@ fn verify_single_soft_jaw_program(
         sm
     });
 
-    let (mut summary, issues, _divs, _replayed) = replay_and_verify_mill_setup(
+    let (mut summary, issues, _divs, _replayed, _flags) = replay_and_verify_mill_setup(
         program_key,
         nc_text,
         controller,
