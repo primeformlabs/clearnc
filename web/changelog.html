@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.27.1" />
+  <link rel="stylesheet" href="./landing.css?v=0.27.2" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.27.1</span>
+        <span class="brand-tag">v0.27.2</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.27.1
+            Release Notes &middot; ClearNC v0.27.2
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -83,7 +83,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 75 of 75 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 76 of 76 releases</span>
         </div>
       </div>
     </section>
@@ -125,8 +125,39 @@
           </article>
           -->
 
-          <!-- ===== v0.27.1 (LATEST): Deep-Flute HEM & Multi-Tool Outside Profiling, Universal Controller G-Code Sanitizer (CNC-GC12) & Controller-Safe Export ===== -->
-          <article id="v0.27.1" class="release-entry latest" data-categories="language gcode sim">
+          <!-- ===== v0.27.2 (LATEST): Native Multi-Contour Lists, Shortest-Travel Sequencing & Sibling-Boss Clearance Gate (CNC-M25) ===== -->
+          <article id="v0.27.2" class="release-entry latest" data-categories="language gcode sim">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.27.2" target="_blank" rel="noopener noreferrer">v0.27.2</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 16, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-language">Multi-Contour Lists</span>
+                <span class="release-tag tag-gcode">CNC-M25 Keep-Out</span>
+                <span class="release-tag tag-sim">Studio Autocomplete</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Native Multi-Contour Lists &amp; Sibling-Boss Keep-Out Protection</span>
+                  <h2>Native Multi-Contour Lists, Shortest-Travel Sequencing &amp; Sibling-Boss Clearance Gate (<code>CNC-M25</code>)</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge added">Added</span><span><strong>Native Multi-Contour Lists Across 9 Milling Operations:</strong> Write <code>contour: [...]</code> / <code>contours: [...]</code> or <code>boundary: [...]</code> / <code>boundaries: [...]</code> on <code>profile_outside</code>, <code>profile_inside</code>, <code>pocket</code>, <code>rest_pocket</code>, <code>level_rough</code>, <code>edge_break</code>, <code>engrave</code>, <code>face_mill</code>, and <code>surface_finish</code> to machine multiple features in a single intent block.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Automatic Nearest-Neighbor Shortest-Travel Sequencing:</strong> Multi-contour operations automatically order contours to minimize rapid air travel across setups and prior tool positions, while honoring explicit <code>order: strict</code> or <code>tool_order: strict</code> whenever exact written order is required.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Neighbor-Boss Keep-Out Protection &amp; <code>CNC-M25</code> Sibling-Boss Clearance Gate:</strong> Multi-boss <code>profile_outside</code> automatically shields every sibling boss as a strict keep-out zone during roughing and finishing, blocks undersized single-tool inter-boss gaps with a hard <code>CNC-M25</code> diagnostic, and rescues tight inter-boss channels automatically when paired with multi-tool intent (<code>tools: [...]</code> / <code>tools: auto</code> + <code>finish: true</code>).</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Studio Multi-Contour Autocomplete &amp; Per-Contour Health Cards:</strong> Inside-<code>[...]</code> autocomplete lists declared contours while filtering out names already selected in the same list, and Load &amp; Health op cards display compact per-contour badges with safe shared-line live tuning.</span></li>
+                <li><span class="change-badge verified">Verified</span><span>Full verification across 100% of Rust test targets (including <code>multi_contour_lists</code>, <code>profile_outside_hem</code>, <code>multi_tool_intent</code>, and <code>controller_gcode_compliance</code>), Team backend suites, all JS/Studio regression tests, and zero-import <code>v0.27.2</code> WASM build (55/55 machines, 19/19 examples, 6/6 Exact 3D exports).</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html">Open ClearNC Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.27.1: Deep-Flute HEM & Multi-Tool Outside Profiling, Universal Controller G-Code Sanitizer (CNC-GC12) & Controller-Safe Export ===== -->
+          <article id="v0.27.1" class="release-entry" data-categories="language gcode sim">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.27.1" target="_blank" rel="noopener noreferrer">v0.27.1</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 16, 2026</span>
@@ -139,7 +170,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; Deep-Flute HEM Outside Profiling &amp; Universal Controller Compliance</span>
+                  <span class="release-kicker">Deep-Flute HEM Outside Profiling &amp; Universal Controller Compliance</span>
                   <h2>Deep-Flute HEM &amp; Multi-Tool Outside Profiling, Universal G-Code Sanitizer (<code>CNC-GC12</code>) &amp; Controller-Safe Export</h2>
                 </div>
               </div>
@@ -2958,7 +2989,7 @@
           <span class="brand">
             <span>ClearNC</span>
           </span>
-          <span>v0.27.1 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
+          <span>v0.27.2 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
         </div>
 
         <div class="footer-links">
@@ -2973,6 +3004,6 @@
     </div>
   </footer>
 
-  <script src="./landing.js?v=0.27.1"></script>
+  <script src="./landing.js?v=0.27.2"></script>
 </body>
 </html>

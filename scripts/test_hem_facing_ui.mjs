@@ -133,7 +133,7 @@ test('FALLBACK_SCHEMA exposes face_mill.strategy with auto, conventional, hem ch
 test('normalizeSchema preserves face_mill.strategy even when remote schema omits it', () => {
   const olderRemote = {
     version: 'v1',
-    engine_version: '0.27.1',
+    engine_version: '0.27.2',
     operations: [
       {
         name: 'face_mill',
