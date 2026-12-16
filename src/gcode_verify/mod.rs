@@ -1020,7 +1020,7 @@ pub fn verify_compiled_gcode_with_options(
     // Run Finished-Part Gouge Verification (`CNC-GC06`) across all supported flavors.
     let (gouge_issues, gouge_findings) =
         crate::gouge_verify::verify_finished_part_gouges(prog, plan, gcode, pocket_map.as_ref());
-    if !gouge_findings.is_empty() {
+    if !gouge_findings.is_empty() || !gouge_issues.is_empty() {
         for f in &gouge_findings {
             if let Some(ps) = report.programs.iter_mut().find(|p| p.program_key == f.program_key) {
                 ps.part_gouges += 1;
