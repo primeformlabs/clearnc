@@ -5596,7 +5596,31 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                         } else {
                             MillCompMode::Cam
                         };
-                        let crc_code = if cut_dir == "conventional" { "G42" } else { "G41" };
+                        let prev_cleared_lw_hem = if op.kind == "profile_outside" {
+                            crate::adaptive_mill::prior_profile_outside_cleared_lw(setup, op, None)
+                        } else {
+                            None
+                        };
+                        let prof_hem_cfg = if op.kind == "profile_outside" {
+                            crate::adaptive_mill::resolve_hem_profile_outside_config(
+                                prog,
+                                Some(setup),
+                                op,
+                                tool,
+                                feed,
+                                resolved_rpm,
+                                prev_cleared_lw_hem,
+                            )
+                        } else {
+                            None
+                        };
+                        let eff_cut_dir: &str = if prof_hem_cfg.is_some() { "climb" } else { cut_dir };
+                        let eff_cut_feed: f64 = prof_hem_cfg.map_or(feed, |c| c.linear_cut_feed);
+                        let hem_reposition_feed: f64 =
+                            prof_hem_cfg.map_or((feed * 3.0).clamp(1800.0, 4000.0), |c| c.reposition_feed);
+                        let hem_reentry_feed: f64 =
+                            prof_hem_cfg.map_or(plunge_feed.max(400.0), |c| c.reentry_feed);
+                        let crc_code = if eff_cut_dir == "conventional" { "G42" } else { "G41" };
                         let (z_top, z_bot, step_down, inside, offset, leave_w, leave_f) = if op.kind == "edge_break" {
                             let zf = q_or(op.fields.get("z_face"), 0.0);
                             let sz = q_or(op.fields.get("size"), 0.5);
@@ -5958,7 +5982,7 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                             }
                                         }
                                     } else if op.kind == "profile_outside" && !profile_sides_all {
-                                        let poly = contour_polyline(c, 0.0, &op.transform, false, cut_dir);
+                                        let poly = contour_polyline(c, 0.0, &op.transform, false, eff_cut_dir);
                                         if !poly.is_empty() {
                                             let mut min_x = f64::INFINITY;
                                             let mut max_x = f64::NEG_INFINITY;
@@ -5978,26 +6002,31 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                             let y_hi = max_y.max(stock_max_y) + tr + 3.0;
                                             let x_lo = min_x.min(stock_min_x) - tr - 3.0;
                                             let x_hi = max_x.max(stock_max_x) + tr + 3.0;
-                                            let step_r = op
-                                                .fields
-                                                .get("step_over")
-                                                .and_then(EvalVal::as_qty)
-                                                .map(|q| {
-                                                    if q.dimension == Dimension::Percent {
-                                                        (tdia * (q.value / 100.0)).max(0.25)
-                                                    } else {
-                                                        q.value.max(0.25)
-                                                    }
+                                            let step_r = prof_hem_cfg
+                                                .map(|hc| hc.effective_ae_mm.max(0.25))
+                                                .or_else(|| {
+                                                    op.fields
+                                                        .get("step_over")
+                                                        .and_then(EvalVal::as_qty)
+                                                        .map(|q| {
+                                                            if q.dimension == Dimension::Percent {
+                                                                (tdia * (q.value / 100.0)).max(0.25)
+                                                            } else {
+                                                                q.value.max(0.25)
+                                                            }
+                                                        })
                                                 })
                                                 .unwrap_or_else(|| (tdia * 0.65).max(1.0));
-                                            let trigger_over = if op.fields.contains_key("step_over") {
+                                            let trigger_over = if prof_hem_cfg.is_some()
+                                                || op.fields.contains_key("step_over")
+                                            {
                                                 step_r * 1.10
                                             } else {
                                                 tdia * 0.75
                                             };
                                             let fin_off = if contour_is_pre_offset(c) { 0.0 } else { offset };
                                             let cam_fin_off = if contour_is_pre_offset(c) { 0.0 } else { tr + leave_w };
-                                            let flip_dir = (cut_dir == "conventional") ^ op.transform.is_reflected();
+                                            let flip_dir = (eff_cut_dir == "conventional") ^ op.transform.is_reflected();
 
                                             // Check for rounded-rectangle corner_rad (from op override or rect contour)
                                             let rect_cr_opt = c.items.iter().find_map(|it| {
@@ -6314,7 +6343,8 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                                     } else {
                                                         q.value.max(0.25)
                                                     }
-                                                });
+                                                })
+                                                .or_else(|| prof_hem_cfg.map(|hc| hc.effective_ae_mm.max(0.25)));
                                             let is_stage_filtered = op.fields.contains_key("stages")
                                                 || op.fields.contains_key("skip_stages")
                                                 || op.fields.contains_key("_step_stages")
@@ -6383,8 +6413,9 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                                 leave_w,
                                                 eff_prev_cleared_lw,
                                                 op_step_over_mm,
+                                                prof_hem_cfg.is_some(),
                                                 &op.transform,
-                                                cut_dir,
+                                                eff_cut_dir,
                                                 &prog.material,
                                                 tool,
                                             );
@@ -6415,7 +6446,7 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                                 }
                                             }
                                         }
-                                        for r in contour_paths(c, eff_offset, &op.transform, inside, cut_dir) {
+                                        for r in contour_paths(c, eff_offset, &op.transform, inside, eff_cut_dir) {
                                             rings.push((r, true));
                                         }
                                     }
@@ -6764,8 +6795,24 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                 None
                             };
 
+                            let explicit_helix_requested = op
+                                .fields
+                                .get("helix_ramp")
+                                .and_then(EvalVal::as_bool)
+                                == Some(true)
+                                || matches!(
+                                    op.fields.get("entry"),
+                                    Some(EvalVal::Ident(s) | EvalVal::Str(s))
+                                        if matches!(s.as_str(), "helix" | "ramp")
+                                )
+                                || matches!(
+                                    op.fields.get("entry"),
+                                    Some(EvalVal::Call { name, .. })
+                                        if matches!(name.as_str(), "helix" | "ramp")
+                                );
                             let helix_mode = if matches!(op.kind.as_str(), "profile_outside" | "profile_inside")
                                 && profile_sides_all
+                                && (prof_hem_cfg.is_none() || explicit_helix_requested)
                             {
                                 crate::profile_opt::resolve_profile_helix_mode(op, z_top, z_bot, step_down)
                             } else {
@@ -6809,7 +6856,7 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                             hop_z,
                                             clearance_z,
                                             plunge_feed,
-                                            feed,
+                                            feed: eff_cut_feed,
                                             crc_code,
                                             comp_mode: if *is_finish_pass { prof_comp_mode } else { MillCompMode::Cam },
                                             lead_in_mm: lead_d,
@@ -6901,22 +6948,29 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                 // 3. Step directly across adjacent same-Z radial passes when clear of clamps,
                                 //    and on Z-level changes exit outward past raw material, drop in open air
                                 //    right at that end, and feed back in to cut the return pass!
-                                let climb_here = cut_dir != "conventional";
-                                // Issue #46 Item #6: Honor explicit climb-only / one-way mode on split profile_outside
-                                let climb_only_split = op
-                                    .fields
-                                    .get("climb_only")
-                                    .and_then(EvalVal::as_bool)
-                                    .unwrap_or(false)
+                                let climb_here = eff_cut_dir != "conventional";
+                                // Issue #46 Item #6: Honor explicit climb-only / one-way mode (and explicit `strategy: hem`) on split profile_outside
+                                let climb_only_split = prof_hem_cfg.is_some_and(|c| {
+                                    c.strategy == crate::adaptive_mill::ProfileStrategy::Hem
+                                })
+                                    || op
+                                        .fields
+                                        .get("climb_only")
+                                        .and_then(EvalVal::as_bool)
+                                        .unwrap_or(false)
                                     || op
                                         .fields
                                         .get("pattern")
                                         .and_then(EvalVal::as_str)
                                         .is_some_and(|p| p.eq_ignore_ascii_case("one_way"));
-                                let entry_feed = (feed * 0.75).max(plunge_feed);
+                                let entry_feed = (eff_cut_feed * 0.75).max(plunge_feed);
                                 // Issue #46 Item #7: High-feed open-air reposition outside stock (safe for Lean 4
                                 // RAPID_LATERAL_BELOW_CLEARANCE while avoiding slow G01 F450 crawling in air!).
-                                let open_air_reposition_feed = (feed * 4.0).clamp(1800.0, 4000.0);
+                                let open_air_reposition_feed = if prof_hem_cfg.is_some() {
+                                    hem_reposition_feed
+                                } else {
+                                    (feed * 4.0).clamp(1800.0, 4000.0)
+                                };
                                 let force_eq_z_prof = op.fields.get("equal_z_steps").and_then(EvalVal::as_bool).unwrap_or(false);
                                 let prof_z_levels = compute_balanced_z_levels(z_top, z_bot, step_down, force_eq_z_prof);
                                 let same_side_link_z = (z_top + clearance_z).max(clearance_z).min(retract_z);
@@ -7027,7 +7081,7 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                                     safe_link_z,
                                                     clearance_z,
                                                     plunge_feed,
-                                                    feed,
+                                                    eff_cut_feed,
                                                     crc_code,
                                                     prof_comp_mode,
                                                     lead_d,
@@ -7261,7 +7315,7 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                                     &mut moves,
                                                     &opt_path,
                                                     z_next,
-                                                    feed,
+                                                    eff_cut_feed,
                                                     None,
                                                     &base,
                                                 );
@@ -7338,6 +7392,266 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                         let centroid = cluster_passes_centroid(cluster_passes);
                                         cur_op_split_profile_ranges.push((centroid, cluster_move_start, cluster_move_end));
                                     }
+                                }
+                            } else if let Some(hem_cfg) = prof_hem_cfg {
+                                // Deep-Flute HEM Climb-Only Outside-In Peel Emitter:
+                                // - Balanced equal deep Z-levels (`step_down` up to 1.8–2.0×D, deflection-coupled)
+                                // - Climb-only outside-in radial peeling passes (corner-clip arcs + concentric rings / sides)
+                                // - Open-air 90° tangential arc lead-in / lead-out (never plunges into solid metal!)
+                                // - Radial Chip Thinning (RCT) feed boost on cutting passes (honoring `chip_thinning: false`)
+                                // - High-feed open-air G01 linking between consecutive concentric rings at the same Z
+                                let prof_z_levels = compute_balanced_z_levels(z_top, z_bot, step_down, true);
+                                let min_lead_r = (hem_cfg.effective_ae_mm + 1.5).max(2.0);
+                                let hem_lead_r = lead_arc_r
+                                    .map(|r| r.max(min_lead_r))
+                                    .unwrap_or_else(|| ((min_lead_r.min((tdia * 0.45).max(min_lead_r))) * 10.0).round() / 10.0);
+                                let is_pt_open_air = |p: (f64, f64)| -> bool {
+                                    p.0.abs() >= sx * 0.5 + tr + 1.0 || p.1.abs() >= sy * 0.5 + tr + 1.0
+                                };
+                                let seg_is_open_air = |a: (f64, f64), b: (f64, f64)| -> bool {
+                                    (0..=8).all(|k| {
+                                        let t = (k as f64) / 8.0;
+                                        is_pt_open_air((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t))
+                                    })
+                                };
+                                let cont_opt = contour_name.and_then(|n| prog.contours.get(n));
+                                let mut z_cur = z_top;
+
+                                for (z_pass_idx, &z_next) in prof_z_levels.iter().enumerate() {
+                                    let mut cur_xy: Option<(f64, f64)> = None;
+                                    let mut prev_was_closed_ring = false;
+                                    let mut prev_ring_normal: Option<(f64, f64)> = None;
+                                    let mut prev_open_end_in_air = false;
+
+                                    for (p_idx, (path, is_finish_pass)) in passes.iter().enumerate() {
+                                        let hop_z = if z_pass_idx == 0 && p_idx == 0 {
+                                            retract_z
+                                        } else {
+                                            safe_link_z
+                                        };
+                                        let pass_is_closed = crate::profile_opt::is_closed_path(path);
+
+                                        if *is_finish_pass && prof_comp_mode != MillCompMode::Cam {
+                                            moves.push(Move { kind: "rapid".into(), z: Some(hop_z), ..base.clone() });
+                                            emit_crc_contour_pass_with_outline(
+                                                &mut moves,
+                                                path,
+                                                z_cur,
+                                                z_next,
+                                                safe_link_z,
+                                                clearance_z,
+                                                hem_reentry_feed,
+                                                eff_cut_feed,
+                                                crc_code,
+                                                prof_comp_mode,
+                                                lead_d,
+                                                lead_out_d,
+                                                Some(hem_lead_r),
+                                                false,
+                                                tr,
+                                                false,
+                                                None,
+                                                None,
+                                                None,
+                                                0.0,
+                                                &base,
+                                            );
+                                            cur_xy = None;
+                                            prev_was_closed_ring = false;
+                                            prev_ring_normal = None;
+                                            prev_open_end_in_air = false;
+                                        } else if pass_is_closed {
+                                            let opt_path = crate::profile_opt::rotate_to_longest_straight_midpoint(path);
+                                            let tan_start = path_start_tangent(&opt_path);
+                                            let end_info = path_end_pt_and_tangent(&opt_path);
+
+                                            if let (Some(t_s), Some((p_end, t_e))) = (tan_start, end_info) {
+                                                // CW climb outside contour: outward open-air normal is (-ty, tx).
+                                                let n_s = (-t_s.1, t_s.0);
+                                                let n_e = (-t_e.1, t_e.0);
+
+                                                // Pick largest safe open-air arc lead radius that clears the part contour.
+                                                let mut chosen_r = None;
+                                                for cand_r in [hem_lead_r, (hem_cfg.effective_ae_mm + 1.0).max(1.5), 1.5] {
+                                                    let c_in_c = (opt_path.start.0 + n_s.0 * cand_r, opt_path.start.1 + n_s.1 * cand_r);
+                                                    let a_in_c = (c_in_c.0 - t_s.0 * cand_r, c_in_c.1 - t_s.1 * cand_r);
+                                                    let mid_in_c = (
+                                                        c_in_c.0 + (-t_s.0 - n_s.0) * cand_r * std::f64::consts::FRAC_1_SQRT_2,
+                                                        c_in_c.1 + (-t_s.1 - n_s.1) * cand_r * std::f64::consts::FRAC_1_SQRT_2,
+                                                    );
+                                                    let c_out_c = (p_end.0 + n_e.0 * cand_r, p_end.1 + n_e.1 * cand_r);
+                                                    let a_out_c = (c_out_c.0 + t_e.0 * cand_r, c_out_c.1 + t_e.1 * cand_r);
+                                                    let mid_out_c = (
+                                                        c_out_c.0 + (t_e.0 - n_e.0) * cand_r * std::f64::consts::FRAC_1_SQRT_2,
+                                                        c_out_c.1 + (t_e.1 - n_e.1) * cand_r * std::f64::consts::FRAC_1_SQRT_2,
+                                                    );
+                                                    let clear_ok = cont_opt.is_none_or(|c| {
+                                                        // `signed_dist_contour` is NEGATIVE outside the contour!
+                                                        let max_sd = -(tr + leave_w - 0.05);
+                                                        [a_in_c, mid_in_c, a_out_c, mid_out_c].into_iter().all(|pt| {
+                                                            crate::gouge_verify::signed_dist_contour(
+                                                                pt,
+                                                                c,
+                                                                &op.transform,
+                                                            )
+                                                            .is_none_or(|sd| sd <= max_sd)
+                                                        })
+                                                    });
+                                                    if clear_ok {
+                                                        chosen_r = Some(cand_r);
+                                                        break;
+                                                    }
+                                                }
+
+                                                if let Some(r) = chosen_r {
+                                                    let c_in = (opt_path.start.0 + n_s.0 * r, opt_path.start.1 + n_s.1 * r);
+                                                    let a_in = (c_in.0 - t_s.0 * r, c_in.1 - t_s.1 * r);
+                                                    let c_out = (p_end.0 + n_e.0 * r, p_end.1 + n_e.1 * r);
+                                                    let a_out = (c_out.0 + t_e.0 * r, c_out.1 + t_e.1 * r);
+
+                                                    let can_direct_air_link = prev_was_closed_ring
+                                                        && !setup_has_clamps
+                                                        && prev_ring_normal.is_some_and(|pn| (pn.0 * n_s.0 + pn.1 * n_s.1) > 0.98)
+                                                        && cur_xy.is_some_and(|prev| {
+                                                            (prev.0 - a_in.0).hypot(prev.1 - a_in.1)
+                                                                <= (4.0 * r + hem_cfg.effective_ae_mm + 2.0)
+                                                        });
+
+                                                    if can_direct_air_link {
+                                                        moves.push(Move {
+                                                            kind: "linear".into(),
+                                                            x: Some(a_in.0),
+                                                            y: Some(a_in.1),
+                                                            z: Some(z_next),
+                                                            feed: Some(hem_reposition_feed),
+                                                            feed_mode: Some("mm_min".into()),
+                                                            meta: json!({ "hem_reposition": true }),
+                                                            ..base.clone()
+                                                        });
+                                                    } else {
+                                                        moves.push(Move { kind: "rapid".into(), z: Some(hop_z), ..base.clone() });
+                                                        moves.push(Move { kind: "rapid".into(), x: Some(a_in.0), y: Some(a_in.1), ..base.clone() });
+                                                        let approach_z = crate::cycle_opt::live_z_approach(z_cur, z_top, clearance_z, hop_z);
+                                                        moves.push(Move { kind: "rapid".into(), z: Some(approach_z), ..base.clone() });
+                                                        moves.push(Move {
+                                                            kind: "linear".into(),
+                                                            z: Some(z_next),
+                                                            feed: Some(hem_reentry_feed),
+                                                            feed_mode: Some("mm_min".into()),
+                                                            ..base.clone()
+                                                        });
+                                                    }
+
+                                                    // Smooth 90° open-air tangential arc lead-in (CCW into CW climb wall)
+                                                    moves.push(Move {
+                                                        kind: "arc_ccw".into(),
+                                                        x: Some(opt_path.start.0),
+                                                        y: Some(opt_path.start.1),
+                                                        z: Some(z_next),
+                                                        i: Some(c_in.0 - a_in.0),
+                                                        j: Some(c_in.1 - a_in.1),
+                                                        feed: Some(eff_cut_feed),
+                                                        feed_mode: Some("mm_min".into()),
+                                                        meta: json!({ "hem_lead_in": true }),
+                                                        ..base.clone()
+                                                    });
+
+                                                    emit_contour_path_moves_scaled(
+                                                        &mut moves,
+                                                        &opt_path,
+                                                        z_next,
+                                                        eff_cut_feed,
+                                                        None,
+                                                        &base,
+                                                    );
+
+                                                    // Smooth 90° tangential arc lead-out back into open air
+                                                    moves.push(Move {
+                                                        kind: "arc_ccw".into(),
+                                                        x: Some(a_out.0),
+                                                        y: Some(a_out.1),
+                                                        z: Some(z_next),
+                                                        i: Some(c_out.0 - p_end.0),
+                                                        j: Some(c_out.1 - p_end.1),
+                                                        feed: Some(eff_cut_feed),
+                                                        feed_mode: Some("mm_min".into()),
+                                                        meta: json!({ "hem_lead_out": true }),
+                                                        ..base.clone()
+                                                    });
+
+                                                    cur_xy = Some(a_out);
+                                                    prev_was_closed_ring = true;
+                                                    prev_ring_normal = Some(n_e);
+                                                    prev_open_end_in_air = false;
+                                                    continue;
+                                                }
+                                            }
+
+                                            // Fallback if tangent could not be resolved
+                                            moves.push(Move { kind: "rapid".into(), z: Some(hop_z), ..base.clone() });
+                                            moves.push(Move { kind: "rapid".into(), x: Some(opt_path.start.0), y: Some(opt_path.start.1), ..base.clone() });
+                                            moves.push(Move { kind: "rapid".into(), z: Some(crate::cycle_opt::live_z_approach(z_cur, z_top, clearance_z, hop_z)), ..base.clone() });
+                                            moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(hem_reentry_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
+                                            emit_contour_path_moves_scaled(&mut moves, &opt_path, z_next, eff_cut_feed, None, &base);
+                                            cur_xy = Some(opt_path.end());
+                                            prev_was_closed_ring = false;
+                                            prev_ring_normal = None;
+                                            prev_open_end_in_air = false;
+                                        } else {
+                                            // Open HEM peel pass (corner-clip arc or partial `sides` pass — always climb!)
+                                            let can_open_link = prev_open_end_in_air
+                                                && !setup_has_clamps
+                                                && cur_xy.is_some_and(|prev| seg_is_open_air(prev, path.start));
+                                            if can_open_link {
+                                                if cur_xy.is_some_and(|prev| (prev.0 - path.start.0).hypot(prev.1 - path.start.1) > 1e-4) {
+                                                    moves.push(Move {
+                                                        kind: "linear".into(),
+                                                        x: Some(path.start.0),
+                                                        y: Some(path.start.1),
+                                                        z: Some(z_next),
+                                                        feed: Some(hem_reposition_feed),
+                                                        feed_mode: Some("mm_min".into()),
+                                                        meta: json!({ "hem_reposition": true }),
+                                                        ..base.clone()
+                                                    });
+                                                }
+                                            } else {
+                                                moves.push(Move { kind: "rapid".into(), z: Some(hop_z), ..base.clone() });
+                                                moves.push(Move { kind: "rapid".into(), x: Some(path.start.0), y: Some(path.start.1), ..base.clone() });
+                                                let approach_z = crate::cycle_opt::live_z_approach(z_cur, z_top, clearance_z, hop_z);
+                                                moves.push(Move { kind: "rapid".into(), z: Some(approach_z), ..base.clone() });
+                                                moves.push(Move {
+                                                    kind: "linear".into(),
+                                                    z: Some(z_next),
+                                                    feed: Some(hem_reentry_feed),
+                                                    feed_mode: Some("mm_min".into()),
+                                                    ..base.clone()
+                                                });
+                                            }
+                                            emit_contour_path_moves_scaled(
+                                                &mut moves,
+                                                path,
+                                                z_next,
+                                                eff_cut_feed,
+                                                None,
+                                                &base,
+                                            );
+                                            let ep = path.end();
+                                            cur_xy = Some(ep);
+                                            prev_was_closed_ring = false;
+                                            prev_ring_normal = None;
+                                            prev_open_end_in_air = is_pt_open_air(ep);
+                                        }
+                                    }
+
+                                    // Emit progressive CAD event on the final cutting move of this Z pass
+                                    if let Some(ev) = build_cad_event(z_next) {
+                                        attach_cad_to_last_cut(&mut moves, ev);
+                                    }
+
+                                    let end_z = if z_next <= z_bot + 1e-6 { retract_z } else { safe_link_z };
+                                    moves.push(Move { kind: "rapid".into(), z: Some(end_z), ..base.clone() });
+                                    z_cur = z_next;
                                 }
                             } else {
                                 let force_eq_z_prof = op.fields.get("equal_z_steps").and_then(EvalVal::as_bool).unwrap_or(false);
@@ -16211,6 +16525,7 @@ fn compute_balanced_z_levels(z_top: f64, z_bot: f64, step_down: f64, force_equal
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn outer_stock_rough_passes(
     cont: &EvaluatedContour,
     sx: f64,
@@ -16221,6 +16536,7 @@ fn outer_stock_rough_passes(
     leave_w: f64,
     prev_cleared_lw: Option<f64>,
     op_step_over_mm: Option<f64>,
+    is_hem_mode: bool,
     transform: &Transform2D,
     cut_dir: &str,
     material: &str,
@@ -16292,7 +16608,7 @@ fn outer_stock_rough_passes(
             let w_world = w * transform.a.abs();
             let h_world = h * transform.d.abs();
             // Only add stock-clearing passes if contour is an outer part profile (not a small internal boss)
-            if w_world < sx * 0.5 && h_world < sy * 0.5 {
+            if w_world < sx * 0.5 && h_world < sy * 0.5 && !is_hem_mode {
                 return Vec::new();
             }
             let cr = q_or(it.fields.get("corner_rad"), 0.0).max(0.0);
@@ -16304,7 +16620,7 @@ fn outer_stock_rough_passes(
             let wall_over_y = over_y_pos.max(over_y_neg);
             let over_x = (wall_over_x - leave_w).max(0.0);
             let over_y = (wall_over_y - leave_w).max(0.0);
-            let corner_over = if cr > 0.0 {
+            let corner_over = if cr > 0.0 || is_hem_mode {
                 let hx_in = (w_world * 0.5 - cr).max(0.0);
                 let hy_in = (h_world * 0.5 - cr).max(0.0);
                 let corner_checks = [
@@ -16351,7 +16667,7 @@ fn outer_stock_rough_passes(
                 // When ALL FOUR asymmetric straight walls of this offset ring sit strictly outside
                 // the raw stock block (only raw corner triangles protrude), emit short corner-only
                 // peeling arcs instead of full-perimeter empty-air laps!
-                let straight_walls_in_air = cr > 0.5
+                let straight_walls_in_air = (cr > 0.5 || is_hem_mode)
                     && visual_margin_mm <= 0.0
                     && wcx.abs() < 1e-3
                     && wcy.abs() < 1e-3
@@ -16391,7 +16707,7 @@ fn outer_stock_rough_passes(
             let (wcx, wcy) = transform.apply_xy(cx, cy);
             let scale = transform.a.hypot(transform.c);
             let r = (dia * 0.5 * scale).max(0.5);
-            if 2.0 * r < sx * 0.5 && 2.0 * r < sy * 0.5 {
+            if 2.0 * r < sx * 0.5 && 2.0 * r < sy * 0.5 && !is_hem_mode {
                 return Vec::new();
             }
             let raw_over = if is_cyl_stock {
@@ -16452,8 +16768,8 @@ fn outer_stock_rough_passes(
             // Under `pickup: rough_visual` (`visual_margin_mm > 0`), preserve the wider 50%-axis
             // safety envelope so shifted rough billets are always peeled from outside.
             let stock_area = (sx * sy).max(1.0);
-            let is_outer_footprint = if visual_margin_mm > 0.0 {
-                w >= sx * 0.5 || h >= sy * 0.5
+            let is_outer_footprint = if is_hem_mode || visual_margin_mm > 0.0 {
+                is_hem_mode || w >= sx * 0.5 || h >= sy * 0.5
             } else {
                 (w >= sx * 0.65 && h >= sy * 0.65) || (w * h >= stock_area * 0.50)
             };
