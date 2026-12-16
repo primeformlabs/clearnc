@@ -82,6 +82,9 @@ pub struct ProcessHealthOp {
     pub step_index: usize,
     pub step_title: String,
     pub op_kind: String,
+    /// Target contour or boundary name (e.g. `"boss_a"`, `"slot_l"`), populated when the op targets a contour/boundary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contour: Option<String>,
     pub tool_name: String,
     pub tool_summary: String,
     pub source_line: usize,
@@ -808,7 +811,7 @@ pub fn evaluate_process_health(
     };
 
     let mut ops: Vec<ProcessHealthOp> = Vec::new();
-    let mut seen_keys: HashMap<(usize, usize, String, usize, String), usize> = HashMap::new();
+    let mut seen_keys: HashMap<(usize, usize, String, usize, String, String), usize> = HashMap::new();
 
     for setup in &prog.setups {
         let mut lathe_ctx = LatheSetupContext::from_setup(prog, setup);
@@ -849,12 +852,19 @@ pub fn evaluate_process_health(
                     .and_then(EvalVal::as_str)
                     .unwrap_or("")
                     .to_string();
+                let mc_contour_key = op
+                    .fields
+                    .get("_mc_contour")
+                    .and_then(EvalVal::as_str)
+                    .unwrap_or("")
+                    .to_string();
                 let dedup_key = (
                     setup.index,
                     step.index,
                     op.kind.clone(),
                     op.span.line,
                     tool_name.clone(),
+                    mc_contour_key,
                 );
                 if seen_keys.contains_key(&dedup_key) {
                     // Already evaluated this source operation (e.g., expanded via mirror/bolt_circle/repeat)
@@ -1512,6 +1522,7 @@ fn evaluate_lathe_op(
         step_index,
         step_title: step_title.to_string(),
         op_kind: kind.to_string(),
+        contour: None,
         tool_name: tool_name.to_string(),
         tool_summary: summarize_tool(tool_name, tool),
         source_line: op.span.line,
@@ -2812,6 +2823,18 @@ fn evaluate_milling_op(
         step_index,
         step_title: step_title.to_string(),
         op_kind: kind.to_string(),
+        contour: op
+            .fields
+            .get("_mc_contour")
+            .and_then(EvalVal::as_str)
+            .or_else(|| {
+                op.fields
+                    .get("contour")
+                    .or_else(|| op.fields.get("boundary"))
+                    .and_then(EvalVal::as_str)
+                    .filter(|s| !s.starts_with("__"))
+            })
+            .map(str::to_string),
         tool_name: tool_name.to_string(),
         tool_summary: summarize_tool(tool_name, tool),
         source_line: op.span.line,

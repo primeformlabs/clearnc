@@ -196,26 +196,26 @@ pub(crate) fn allowed_op_keys(kind: &str) -> Option<&'static [&'static str]> {
             "datum_tag", "datum_tags", "stages", "skip_stages",
         ]),
         "face_mill" => Some(&[
-            "tool", "boundary", "contour", "from_z", "to_z", "stage_z", "step_down", "equal_z_steps", "step_over", "strategy", "pattern",
+            "tool", "boundary", "boundaries", "contour", "contours", "order", "from_z", "to_z", "stage_z", "step_down", "equal_z_steps", "step_over", "strategy", "pattern",
             "trim_to_profile", "trim_margin",
             "speed", "feed", "coolant",
             "stages", "skip_stages",
         ]),
         "pocket" => Some(&[
-            "tool", "tools", "optimize", "finish", "boundary", "contour", "islands", "z_top", "z_bottom", "depth",
+            "tool", "tools", "optimize", "finish", "boundary", "boundaries", "contour", "contours", "order", "islands", "z_top", "z_bottom", "depth",
             "step_down", "equal_z_steps", "step_over", "strategy", "open_sides", "micro_lift", "max_engagement", "chip_thinning",
             "entry", "leave_wall", "leave_floor", "plunge_feed",
             "comp_mode", "verify_size", "in_process_probe", "speed", "feed", "coolant", "datum_tag", "datum_tags",
             "stages", "skip_stages",
         ]),
         "rest_pocket" => Some(&[
-            "tool", "from_tool", "prev_tool", "prev_tool_dia", "boundary", "contour", "islands", "z_top", "z_bottom", "depth",
+            "tool", "from_tool", "prev_tool", "prev_tool_dia", "boundary", "boundaries", "contour", "contours", "order", "islands", "z_top", "z_bottom", "depth",
             "step_down", "equal_z_steps", "step_over", "entry", "leave_wall", "leave_floor",
             "speed", "feed", "coolant", "datum_tag", "datum_tags",
             "stages", "skip_stages",
         ]),
         "profile_outside" => Some(&[
-            "tool", "tools", "optimize", "finish", "contour", "path", "sides", "corner_rad", "z_top", "z_bottom", "depth", "step_down", "equal_z_steps", "step_over",
+            "tool", "tools", "optimize", "finish", "contour", "contours", "order", "path", "sides", "corner_rad", "z_top", "z_bottom", "depth", "step_down", "equal_z_steps", "step_over",
             "strategy", "chip_thinning",
             "radial_stock", "climb_only", "pattern",
             "leave_wall", "leave_floor", "lead_in", "lead_out", "finish_allowance",
@@ -224,7 +224,7 @@ pub(crate) fn allowed_op_keys(kind: &str) -> Option<&'static [&'static str]> {
             "stages", "skip_stages",
         ]),
         "profile_inside" => Some(&[
-            "tool", "contour", "path", "from_tool", "prev_tool", "prev_tool_dia",
+            "tool", "contour", "contours", "order", "path", "from_tool", "prev_tool", "prev_tool_dia",
             "z_top", "z_bottom", "depth", "step_down", "equal_z_steps", "step_over",
             "strategy", "chip_thinning",
             "climb_only", "pattern",
@@ -245,21 +245,21 @@ pub(crate) fn allowed_op_keys(kind: &str) -> Option<&'static [&'static str]> {
             "stages", "skip_stages",
         ]),
         "engrave" => Some(&[
-            "tool", "text", "at", "height", "depth", "z_face", "z_top", "angle", "align",
+            "tool", "text", "contour", "contours", "order", "at", "height", "depth", "z_face", "z_top", "angle", "align",
             "spacing", "speed", "feed", "plunge_feed", "coolant", "datum_tag", "datum_tags",
             "stages", "skip_stages",
         ]),
         "level_rough" => Some(&[
-            "tool", "tools", "optimize", "finish", "boundary", "contour", "islands", "z_top", "z_bottom", "depth", "step_down",
+            "tool", "tools", "optimize", "finish", "boundary", "boundaries", "contour", "contours", "order", "islands", "z_top", "z_bottom", "depth", "step_down",
             "step_over", "strategy", "open_sides", "leave_stock", "leave_wall", "leave_floor", "entry", "moves",
             "speed", "feed", "coolant", "stages", "skip_stages",
         ]),
         "surface_finish" => Some(&[
-            "tool", "boundary", "contour", "z_top", "z_bottom", "step_over", "scallop",
+            "tool", "boundary", "boundaries", "contour", "contours", "order", "z_top", "z_bottom", "step_over", "scallop",
             "moves", "speed", "feed", "coolant", "stages", "skip_stages",
         ]),
         "edge_break" => Some(&[
-            "tool", "contour", "path", "side", "size", "z_face", "z_top", "floor_z", "tip_offset", "speed", "feed", "coolant",
+            "tool", "contour", "contours", "order", "path", "side", "size", "z_face", "z_top", "floor_z", "tip_offset", "speed", "feed", "coolant",
             "stages", "skip_stages",
         ]),
         "sampled_surface" | "raw_toolpath" => Some(&[
@@ -12732,6 +12732,40 @@ fn validate_mill3(
                     );
                 }
 
+                if matches!(
+                    op.kind.as_str(),
+                    "profile_outside"
+                        | "profile_inside"
+                        | "edge_break"
+                        | "engrave"
+                        | "pocket"
+                        | "rest_pocket"
+                        | "level_rough"
+                        | "face_mill"
+                        | "surface_finish"
+                ) {
+                    if let Some(ov) = op.fields.get("order") {
+                        let valid_order = ov.as_str().is_some_and(|s| {
+                            matches!(s.to_ascii_lowercase().as_str(), "auto" | "shortest" | "strict")
+                        });
+                        if !valid_order {
+                            report.add_error(
+                                "CNC-U04",
+                                "invalid_contour_order",
+                                format!(
+                                    "Operation '{}' has unknown order '{}'. Expected 'auto' or 'strict'.",
+                                    op.kind,
+                                    ov.as_str().unwrap_or("<non-string>")
+                                ),
+                                Some(op.span),
+                                Some(s_title),
+                                Some(st_title),
+                                Some("Use 'order: auto' (shortest-travel contour sequencing) or 'order: strict' (preserve exact written order)."),
+                            );
+                        }
+                    }
+                }
+
                 if matches!(op.kind.as_str(), "spot_drill" | "drill" | "countersink" | "ream" | "bore" | "circle_mill" | "tap" | "thread_mill") {
                     if let Some(ov) = op.fields.get("order") {
                         let valid_order = ov.as_str().is_some_and(|s| {
@@ -13342,6 +13376,128 @@ fn validate_mill3(
                     removed_top_alw: cur_removed_top_alw,
                 },
             );
+        }
+        validate_sibling_boss_clearance(prog, setup, report);
+    }
+}
+
+/// CNC-M25: Check exact world-space minimum edge-to-edge gap between every pair of sibling
+/// bosses in a multi-contour `profile_outside` group (`>= 2` contours).
+/// If `min_gap < min_tool_dia + 2 * leave_wall - 0.02`, emit a blocking `CNC-M25` diagnostic
+/// naming both bosses, the exact gap, and the required cutter clearance.
+pub(crate) fn validate_sibling_boss_clearance(
+    prog: &ExpandedProgram,
+    setup: &ExpandedSetup,
+    report: &mut ValidationReport,
+) {
+    let s_title = setup.title.as_str();
+    for step in &setup.steps {
+        let st_title = step.title.as_str();
+        let mut groups: Vec<(String, Vec<&ExpandedOp>)> = Vec::new();
+        let mut group_idx: HashMap<String, usize> = HashMap::new();
+
+        for op in &step.ops {
+            if op.kind != "profile_outside" {
+                continue;
+            }
+            if op.fields.get("_mt_invalid").and_then(EvalVal::as_bool) == Some(true) {
+                continue;
+            }
+            let (sides_all, _) = crate::adaptive_mill::parse_profile_outside_sides_mask(op);
+            if !sides_all {
+                continue;
+            }
+            let Some(gid) = op.fields.get("_mc_group_id").and_then(EvalVal::as_str) else {
+                continue;
+            };
+            if let Some(&idx) = group_idx.get(gid) {
+                groups[idx].1.push(op);
+            } else {
+                let idx = groups.len();
+                group_idx.insert(gid.to_string(), idx);
+                groups.push((gid.to_string(), vec![op]));
+            }
+        }
+
+        for (_gid, ops) in groups {
+            if ops.len() < 2 {
+                continue;
+            }
+            let mut bosses: Vec<(&str, &ExpandedOp, &EvaluatedContour)> = Vec::new();
+            let mut seen_names: std::collections::HashSet<&str> = std::collections::HashSet::new();
+            for op in &ops {
+                if let Some(cname) = op.fields.get("contour").and_then(EvalVal::as_str) {
+                    if seen_names.insert(cname) {
+                        if let Some(cont) = prog.contours.get(cname) {
+                            bosses.push((cname, *op, cont));
+                        }
+                    }
+                }
+            }
+            if bosses.len() < 2 {
+                continue;
+            }
+
+            // Resolve smallest cutter diameter for this group
+            let mut min_tool_dia: Option<(f64, String)> = None;
+            for &(_, op, _) in &bosses {
+                if let Some(tname) = op.fields.get("tool").and_then(EvalVal::as_str) {
+                    if let Some(tf) = prog.tools.get(tname) {
+                        if let Some(d) = q_val(tf.get("dia"), &[Dimension::Length, Dimension::Diameter]) {
+                            if min_tool_dia.as_ref().is_none_or(|(md, _)| d < *md) {
+                                min_tool_dia = Some((d, tname.to_string()));
+                            }
+                        }
+                    }
+                }
+            }
+            let Some((tdia, tool_label)) = min_tool_dia else {
+                continue;
+            };
+            let leave_w = q_val(bosses[0].1.fields.get("leave_wall"), &[Dimension::Length])
+                .unwrap_or(0.0)
+                .max(0.0);
+            let z_top = q_val(bosses[0].1.fields.get("z_top"), &[Dimension::Length]).unwrap_or(0.0);
+            let required_gap = tdia + 2.0 * leave_w;
+
+            for i in 0..bosses.len() {
+                for j in (i + 1)..bosses.len() {
+                    let (name_i, op_i, cont_i) = bosses[i];
+                    let (name_j, op_j, cont_j) = bosses[j];
+                    if let Some((min_gap, (mid_x, mid_y))) =
+                        crate::geom2d::min_contour_gap_mm(cont_i, &op_i.transform, cont_j, &op_j.transform)
+                    {
+                        if min_gap < required_gap - 0.02 {
+                            let max_fit_dia = (min_gap - 2.0 * leave_w).max(0.0);
+                            report.add_error(
+                                "CNC-M25",
+                                "mill_sibling_boss_clearance",
+                                format!(
+                                    "Insufficient clearance between sibling bosses '{name_i}' and '{name_j}': exact gap is {min_gap:.2}mm, but tool '{tool_label}' requires {required_gap:.2}mm (Ø{tdia:.1}mm + 2×{leave_w:.2}mm leave_wall)."
+                                ),
+                                Some(op_i.span),
+                                Some(s_title),
+                                Some(st_title),
+                                Some(&format!(
+                                    "Use a smaller endmill (<= Ø{max_fit_dia:.1}mm) or switch to a multi-tool pool (`tools: [{tool_label}, finish_small], finish: true`) so the larger tool clears outside and the smaller tool clears the {min_gap:.2}mm inter-boss channel."
+                                )),
+                            );
+                            report.attach_last_location(crate::diagnostics::DiagnosticLocation {
+                                setup_index: Some(setup.index),
+                                x: mid_x,
+                                y: mid_y,
+                                z: z_top,
+                                overlay_kind: Some("zone_ring".into()),
+                                radius_mm: Some((tdia * 0.5).max(1.0)),
+                                short_label: Some(format!(
+                                    "CNC-M25 · Boss gap {min_gap:.1}mm < {required_gap:.1}mm"
+                                )),
+                                ..Default::default()
+                            });
+                        }
+                    }
+                }
+            }
         }
     }
 }

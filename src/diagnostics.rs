@@ -112,6 +112,7 @@ pub fn classify_warning_risk_tier(code: &str, rule: &str) -> &'static str {
             | "sim_unplanned_engagement_spike"
             | "clamp_over_unsupported_air"
             | "workpiece_overhang_chatter"
+            | "mill_sibling_boss_clearance"
     ) {
         return "high";
     }
