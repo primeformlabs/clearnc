@@ -805,6 +805,178 @@ pub fn audit_gcode_controller_compliance(
     issues
 }
 
+/// Normalize compiled G-code text to CNC-standard CRLF (`\r\n`) line endings,
+/// ending cleanly with a trailing `\r\n` so USB/CF/DNC controllers read the final `%`.
+pub fn normalize_gcode_crlf(gcode: &str) -> String {
+    if gcode.is_empty() {
+        return String::new();
+    }
+    let lf = gcode.replace("\r\n", "\n").replace('\r', "\n");
+    let trimmed = lf.trim_end_matches('\n');
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(trimmed.len() + trimmed.matches('\n').count() + 2);
+    for (idx, line) in trimmed.split('\n').enumerate() {
+        if idx > 0 {
+            out.push_str("\r\n");
+        }
+        out.push_str(line);
+    }
+    out.push_str("\r\n");
+    out
+}
+
+fn strip_known_program_extension(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    const EXTS: &[&str] = &[".cnc", ".nc", ".eia", ".mpf", ".min", ".ngc", ".tap"];
+    let lower = trimmed.to_ascii_lowercase();
+    for ext in EXTS {
+        if lower.ends_with(ext) && trimmed.len() > ext.len() {
+            return &trimmed[..trimmed.len() - ext.len()];
+        }
+    }
+    trimmed
+}
+
+fn sanitize_ascii_token(raw: &str, allow_underscore: bool) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_uppercase());
+        } else if allow_underscore && !out.is_empty() && !out.ends_with('_') {
+            out.push('_');
+        }
+    }
+    if allow_underscore {
+        while out.ends_with('_') {
+            out.pop();
+        }
+    }
+    out
+}
+
+fn normalize_controller_extension(ext: &str, default_ext: &str) -> String {
+    let clean: String = ext
+        .trim()
+        .trim_start_matches('.')
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    if clean.is_empty() {
+        default_ext.to_ascii_uppercase()
+    } else {
+        format!(".{clean}")
+    }
+}
+
+/// Format a controller-safe CNC program filename (stem + uppercase extension) matching
+/// physical hardware filesystem and DNC limits:
+/// - **Mitsubishi M80 / Fanuc / Haas / Mazak / Syntec / Brother (ISO `.NC`/`.EIA`):**
+///   strictly uppercase `A-Z`, `0-9`, `_` (no spaces, hyphens, or special symbols;
+///   consecutive `_` collapsed; leading/trailing `_` trimmed), max 32-char stem
+///   preserving `setup_suffix` cleanly within budget, fallback `PROGRAM`.
+/// - **Siemens SINUMERIK (`.MPF`):**
+///   strictly uppercase `A-Z`, `0-9`, `_`, MUST start with `A-Z` (prepends `P_` if
+///   starting with a digit), max 24-char stem, `.MPF` extension (zero hyphens).
+/// - **Okuma OSP (`.MIN`):**
+///   strictly uppercase `A-Z`, `0-9` ONLY (no `_` or `-`), MUST start with `A-Z`
+///   (prepends `P` if starting with a digit), max 16-char stem, `.MIN` extension.
+/// - **Heidenhain (`.H` when `ext` is `.h`/`h`):**
+///   strictly uppercase `A-Z`, `0-9`, `_`, max 24-char stem, `.H` extension.
+pub fn sanitize_controller_filename(
+    raw_name: &str,
+    dialect: ControllerDialect,
+    setup_suffix: Option<&str>,
+    ext: &str,
+) -> String {
+    let resolved_ext = normalize_controller_extension(ext, dialect.file_extension());
+    let is_siemens = matches!(dialect, ControllerDialect::Siemens840d) || resolved_ext == ".MPF";
+    let is_okuma = matches!(dialect, ControllerDialect::OkumaOsp) || resolved_ext == ".MIN";
+    let is_heidenhain = !is_siemens && !is_okuma && resolved_ext == ".H";
+
+    let (allow_underscore, must_start_letter, digit_prefix, max_stem_len, final_ext) = if is_okuma {
+        (false, true, "P", 16usize, ".MIN".to_string())
+    } else if is_siemens {
+        (true, true, "P_", 24usize, ".MPF".to_string())
+    } else if is_heidenhain {
+        (true, false, "", 24usize, ".H".to_string())
+    } else {
+        (true, false, "", 32usize, resolved_ext)
+    };
+
+    let stripped = strip_known_program_extension(raw_name);
+    let mut base = sanitize_ascii_token(stripped, allow_underscore);
+    if base.is_empty() {
+        base.push_str("PROGRAM");
+    }
+    if must_start_letter && base.as_bytes()[0].is_ascii_digit() {
+        base = format!("{digit_prefix}{base}");
+    }
+
+    let clean_suffix = setup_suffix
+        .map(|s| sanitize_ascii_token(s, allow_underscore))
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            if allow_underscore {
+                format!("_{s}")
+            } else {
+                s
+            }
+        })
+        .unwrap_or_default();
+
+    let stem = if clean_suffix.is_empty() {
+        let mut s: String = base.chars().take(max_stem_len).collect();
+        if allow_underscore {
+            while s.ends_with('_') {
+                s.pop();
+            }
+        }
+        if s.is_empty() {
+            "PROGRAM".to_string()
+        } else {
+            s
+        }
+    } else if clean_suffix.len() >= max_stem_len {
+        let mut s = clean_suffix.trim_start_matches('_').to_string();
+        if must_start_letter && s.as_bytes().first().is_some_and(|b| b.is_ascii_digit()) {
+            s = format!("{digit_prefix}{s}");
+        }
+        let mut truncated: String = s.chars().take(max_stem_len).collect();
+        if allow_underscore {
+            while truncated.ends_with('_') {
+                truncated.pop();
+            }
+        }
+        if truncated.is_empty() {
+            "PROGRAM".to_string()
+        } else {
+            truncated
+        }
+    } else {
+        let base_budget = max_stem_len - clean_suffix.len();
+        let mut head: String = base.chars().take(base_budget).collect();
+        if allow_underscore {
+            while head.ends_with('_') {
+                head.pop();
+            }
+        }
+        if head.is_empty() {
+            let mut s = clean_suffix.trim_start_matches('_').to_string();
+            if must_start_letter && s.as_bytes().first().is_some_and(|b| b.is_ascii_digit()) {
+                s = format!("{digit_prefix}{s}");
+            }
+            s.chars().take(max_stem_len).collect()
+        } else {
+            format!("{head}{clean_suffix}")
+        }
+    };
+
+    format!("{stem}{final_ext}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -896,5 +1068,121 @@ mod tests {
         assert!(issues.iter().any(|i| i.line == 4 && i.kind == ComplianceViolationKind::CommentLineTooLong));
         assert!(issues.iter().any(|i| i.line == 5 && i.kind == ComplianceViolationKind::UnbalancedParenthesis));
         assert!(issues.iter().any(|i| i.line == 6 && i.kind == ComplianceViolationKind::UnbalancedParenthesis));
+    }
+
+    #[test]
+    fn sanitize_controller_filename_enforces_hardware_limits_across_dialects() {
+        let nasty = "mocha01 outer (4 edges) Ø12 — v2!.cnc";
+
+        // Mitsubishi M80 / Fanuc / Haas / Mazak / Syntec / Brother: <=32 stem, A-Z0-9_, uppercase ext
+        assert_eq!(
+            sanitize_controller_filename(nasty, ControllerDialect::MitsubishiM80, None, ".nc"),
+            "MOCHA01_OUTER_4_EDGES_12_V2.NC"
+        );
+        assert_eq!(
+            sanitize_controller_filename(nasty, ControllerDialect::FanucIso, None, ".eia"),
+            "MOCHA01_OUTER_4_EDGES_12_V2.EIA"
+        );
+        assert_eq!(
+            sanitize_controller_filename(nasty, ControllerDialect::HaasNgc, Some("_op2"), ".nc"),
+            "MOCHA01_OUTER_4_EDGES_12_V2_OP2.NC"
+        );
+
+        // Siemens SINUMERIK: <=24 stem, A-Z0-9_, must start with letter (P_), .MPF, zero hyphens
+        assert_eq!(
+            sanitize_controller_filename(nasty, ControllerDialect::Siemens840d, None, ".mpf"),
+            "MOCHA01_OUTER_4_EDGES_12.MPF"
+        );
+        assert_eq!(
+            sanitize_controller_filename("12mm_part-test.cnc", ControllerDialect::Siemens840d, None, ".mpf"),
+            "P_12MM_PART_TEST.MPF"
+        );
+
+        // Okuma OSP: <=16 stem, A-Z0-9 ONLY (no _ or -), must start with letter (P), .MIN
+        assert_eq!(
+            sanitize_controller_filename(nasty, ControllerDialect::OkumaOsp, None, ".min"),
+            "MOCHA01OUTER4EDG.MIN"
+        );
+        assert_eq!(
+            sanitize_controller_filename("12mm_part-test.cnc", ControllerDialect::OkumaOsp, None, ".min"),
+            "P12MMPARTTEST.MIN"
+        );
+
+        // Heidenhain (.H): <=24 stem, A-Z0-9_, .H
+        assert_eq!(
+            sanitize_controller_filename(nasty, ControllerDialect::FanucIso, None, ".h"),
+            "MOCHA01_OUTER_4_EDGES_12.H"
+        );
+        assert_eq!(
+            sanitize_controller_filename("12mm_part-test.cnc", ControllerDialect::FanucIso, None, ".h"),
+            "12MM_PART_TEST.H"
+        );
+    }
+
+    #[test]
+    fn sanitize_controller_filename_preserves_setup_suffix_and_fallback() {
+        let long_name = "aerospace_titanium_manifold_housing_rev4_outer_profile_12mm.cnc";
+
+        let m80 = sanitize_controller_filename(
+            long_name,
+            ControllerDialect::MitsubishiM80,
+            Some("_op2"),
+            ".nc",
+        );
+        assert_eq!(m80, "AEROSPACE_TITANIUM_MANIFOLD_OP2.NC");
+        assert!(m80.trim_end_matches(".NC").len() <= 32);
+        assert!(!m80.contains("__"));
+
+        let siemens = sanitize_controller_filename(
+            long_name,
+            ControllerDialect::Siemens840d,
+            Some("_op2"),
+            ".mpf",
+        );
+        assert_eq!(siemens, "AEROSPACE_TITANIUM_M_OP2.MPF");
+        assert_eq!(siemens.trim_end_matches(".MPF").len(), 24);
+        assert!(siemens.as_bytes()[0].is_ascii_uppercase());
+
+        let okuma = sanitize_controller_filename(
+            long_name,
+            ControllerDialect::OkumaOsp,
+            Some("_op2"),
+            ".min",
+        );
+        assert_eq!(okuma, "AEROSPACETITAOP2.MIN");
+        assert_eq!(okuma.trim_end_matches(".MIN").len(), 16);
+        assert!(!okuma.contains('_'));
+
+        let heidenhain = sanitize_controller_filename(
+            long_name,
+            ControllerDialect::FanucIso,
+            Some("_op2"),
+            ".h",
+        );
+        assert_eq!(heidenhain, "AEROSPACE_TITANIUM_M_OP2.H");
+        assert_eq!(heidenhain.trim_end_matches(".H").len(), 24);
+
+        // Fallback when raw name has zero alphanumeric chars
+        assert_eq!(
+            sanitize_controller_filename("  --- () Ø !!! .cnc", ControllerDialect::MitsubishiM80, None, ".nc"),
+            "PROGRAM.NC"
+        );
+        assert_eq!(
+            sanitize_controller_filename("!!!", ControllerDialect::OkumaOsp, Some("op2"), ".min"),
+            "PROGRAMOP2.MIN"
+        );
+    }
+
+    #[test]
+    fn normalize_gcode_crlf_enforces_standard_crlf_and_trailing_newline() {
+        let lf = "%\nO1001\nG90 G17 G40 G49 G80\nM30\n%";
+        let crlf = normalize_gcode_crlf(lf);
+        assert_eq!(crlf, "%\r\nO1001\r\nG90 G17 G40 G49 G80\r\nM30\r\n%\r\n");
+        assert!(crlf.ends_with("\r\n"));
+        // Idempotent on already-CRLF input
+        assert_eq!(normalize_gcode_crlf(&crlf), crlf);
+        // Handles mixed CR / LF / CRLF
+        assert_eq!(normalize_gcode_crlf("%\rO1001\r\nM30\n%\n\n"), "%\r\nO1001\r\nM30\r\n%\r\n");
+        assert_eq!(normalize_gcode_crlf(""), "");
     }
 }

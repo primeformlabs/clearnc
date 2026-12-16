@@ -87,9 +87,10 @@ pub use certify::{
 pub use diagnostics::{Diagnostic, Severity, SourceSpan, ValidationReport};
 pub use expander::ExpandedProgram;
 pub use gcode_sanitize::{
-    audit_gcode_controller_compliance, sanitize_comment_body, sanitize_line_in_place,
-    sanitize_lines_in_place, wrap_comment_lines, CommentStyle, ComplianceViolationKind,
-    ControllerGcodeLimits, GcodeComplianceIssue,
+    audit_gcode_controller_compliance, normalize_gcode_crlf, sanitize_comment_body,
+    sanitize_controller_filename, sanitize_line_in_place, sanitize_lines_in_place,
+    wrap_comment_lines, CommentStyle, ComplianceViolationKind, ControllerGcodeLimits,
+    GcodeComplianceIssue,
 };
 pub use gcode_verify::{
     verify_compiled_gcode, verify_compiled_gcode_with_options, verify_lathe_gcode,

@@ -428,6 +428,157 @@ export function formatMachineCertTooltip(machine = {}) {
 }
 
 /**
+ * Normalize compiled G-code text to CNC-standard CRLF (`\r\n`) line endings,
+ * ending cleanly with `\r\n` so every USB/CF/DNC controller reads the final `%`.
+ *
+ * @param {string} gcode
+ * @returns {string}
+ */
+export function normalizeGcodeCrlf(gcode) {
+  const raw = String(gcode ?? '');
+  if (!raw) return '';
+  const trimmed = raw
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n')
+    .replace(/\n+$/, '');
+  if (!trimmed) return '';
+  return `${trimmed.replace(/\n/g, '\r\n')}\r\n`;
+}
+
+function _stripKnownProgramExt(name) {
+  return String(name ?? '')
+    .trim()
+    .replace(/\.(cnc|nc|eia|mpf|min|ngc|tap)$/i, '');
+}
+
+function _sanitizeAsciiFilenameToken(raw, allowUnderscore) {
+  const s = String(raw ?? '');
+  if (allowUnderscore) {
+    return s
+      .toUpperCase()
+      .replace(/[^A-Z0-9]+/g, '_')
+      .replace(/^_+|_+$/g, '');
+  }
+  return s.toUpperCase().replace(/[^A-Z0-9]+/g, '');
+}
+
+function _normalizeControllerExt(ext, defaultExt) {
+  const clean = String(ext ?? '')
+    .trim()
+    .replace(/^\.+/, '')
+    .replace(/[^A-Za-z0-9]+/g, '')
+    .toUpperCase();
+  return clean ? `.${clean}` : defaultExt;
+}
+
+/**
+ * Format a controller-safe CNC program filename (stem + uppercase extension) matching
+ * physical hardware filesystem & DNC controller limits:
+ * - Mitsubishi M80 / Fanuc / Haas / Mazak / Syntec / Brother (ISO `.NC` / `.EIA`):
+ *   strictly uppercase `A-Z`, `0-9`, `_` (no spaces, hyphens, or special symbols;
+ *   consecutive `_` collapsed; leading/trailing `_` trimmed), max 32-char stem
+ *   preserving `setupSuffix` cleanly within budget, fallback `PROGRAM`.
+ * - Siemens SINUMERIK (`.MPF`):
+ *   strictly uppercase `A-Z`, `0-9`, `_`, MUST start with `A-Z` (prepends `P_` if
+ *   starting with a digit), max 24-char stem, `.MPF` extension (zero hyphens).
+ * - Okuma OSP (`.MIN`):
+ *   strictly uppercase `A-Z`, `0-9` ONLY (NO `_` or `-`), MUST start with `A-Z`
+ *   (prepends `P` if starting with a digit), max 16-char stem, `.MIN` extension.
+ * - Heidenhain (`.H`):
+ *   strictly uppercase `A-Z`, `0-9`, `_`, max 24-char stem, `.H` extension.
+ *
+ * @param {string} rawName
+ * @param {object} [opts]
+ * @param {string} [opts.controller]
+ * @param {string} [opts.dialect]
+ * @param {string} [opts.setupSuffix]
+ * @param {string} [opts.extension]
+ * @returns {string}
+ */
+export function formatControllerSafeGcodeFilename(
+  rawName,
+  { controller = '', dialect = '', setupSuffix = '', extension = '' } = {},
+) {
+  const hay = `${dialect || ''} ${controller || ''}`.toLowerCase();
+  const extHint = String(extension || '').trim().toLowerCase();
+
+  const isOkuma = hay.includes('okuma') || hay.includes('osp') || extHint === '.min' || extHint === 'min';
+  const isSiemens =
+    !isOkuma &&
+    (hay.includes('siemens') ||
+      hay.includes('sinumerik') ||
+      hay.includes('840d') ||
+      hay.includes('828d') ||
+      extHint === '.mpf' ||
+      extHint === 'mpf');
+  const isHeidenhain =
+    !isOkuma &&
+    !isSiemens &&
+    (hay.includes('heidenhain') || hay.includes('tnc') || extHint === '.h' || extHint === 'h');
+
+  let allowUnderscore = true;
+  let mustStartLetter = false;
+  let digitPrefix = '';
+  let maxStemLen = 32;
+  let finalExt = _normalizeControllerExt(extension, '.NC');
+
+  if (isOkuma) {
+    allowUnderscore = false;
+    mustStartLetter = true;
+    digitPrefix = 'P';
+    maxStemLen = 16;
+    finalExt = '.MIN';
+  } else if (isSiemens) {
+    allowUnderscore = true;
+    mustStartLetter = true;
+    digitPrefix = 'P_';
+    maxStemLen = 24;
+    finalExt = '.MPF';
+  } else if (isHeidenhain) {
+    allowUnderscore = true;
+    mustStartLetter = false;
+    digitPrefix = '';
+    maxStemLen = 24;
+    finalExt = '.H';
+  }
+
+  let base = _sanitizeAsciiFilenameToken(_stripKnownProgramExt(rawName), allowUnderscore);
+  if (!base) base = 'PROGRAM';
+  if (mustStartLetter && /^[0-9]/.test(base)) {
+    base = `${digitPrefix}${base}`;
+  }
+
+  const suffixCore = _sanitizeAsciiFilenameToken(setupSuffix, allowUnderscore);
+  const cleanSuffix = suffixCore ? (allowUnderscore ? `_${suffixCore}` : suffixCore) : '';
+
+  let stem;
+  if (!cleanSuffix) {
+    stem = base.slice(0, maxStemLen);
+    if (allowUnderscore) stem = stem.replace(/_+$/g, '');
+    if (!stem) stem = 'PROGRAM';
+  } else if (cleanSuffix.length >= maxStemLen) {
+    let s = cleanSuffix.replace(/^_+/g, '');
+    if (mustStartLetter && /^[0-9]/.test(s)) s = `${digitPrefix}${s}`;
+    stem = s.slice(0, maxStemLen);
+    if (allowUnderscore) stem = stem.replace(/_+$/g, '');
+    if (!stem) stem = 'PROGRAM';
+  } else {
+    const baseBudget = maxStemLen - cleanSuffix.length;
+    let head = base.slice(0, baseBudget);
+    if (allowUnderscore) head = head.replace(/_+$/g, '');
+    if (!head) {
+      let s = cleanSuffix.replace(/^_+/g, '');
+      if (mustStartLetter && /^[0-9]/.test(s)) s = `${digitPrefix}${s}`;
+      stem = s.slice(0, maxStemLen);
+    } else {
+      stem = `${head}${cleanSuffix}`;
+    }
+  }
+
+  return `${stem}${finalExt}`;
+}
+
+/**
  * Build structured view model for the top-right Account & Company dropdown menu.
  */
 export function buildAccountMenuModel(opts = {}) {
@@ -8699,10 +8850,16 @@ export class ClearNCStudioElement extends HTMLElement {
     const rawName = activeFile
       ? activeFile.name.replace(/\.cnc$/i, '')
       : this.programCtx.programName || 'program';
-    const base = rawName.replace(/[^A-Za-z0-9_-]/g, '_');
-    const suffix = this._selectedGcodeSetup ? `_${this._selectedGcodeSetup}` : '';
-    const ext = this._getActiveFileExtension();
-    const filename = `${base}${suffix}${ext}`;
+    const activeMachine = this._getActiveMachineProfile();
+    const rawExt = this._getActiveFileExtension();
+    const filename = formatControllerSafeGcodeFilename(rawName, {
+      controller: activeMachine?.id || this._getEffectiveController(),
+      dialect: activeMachine?.dialect || '',
+      setupSuffix: this._selectedGcodeSetup ? `_${this._selectedGcodeSetup}` : '',
+      extension: rawExt,
+    });
+    const ext = filename.includes('.') ? filename.slice(filename.lastIndexOf('.')) : rawExt.toUpperCase();
+    const crlfNc = normalizeGcodeCrlf(nc);
 
     const crashes = this.lastSimulation?.collision_count || 0;
     const gv = this.lastCompile?.gcode_verification || null;
@@ -8713,7 +8870,7 @@ export class ClearNCStudioElement extends HTMLElement {
     const errCount = diags.filter((d) => d.severity === 'error').length;
 
     if (crashes === 0 && gouges === 0 && !gvFailed && !certFailed && errCount === 0) {
-      downloadTextFile(filename, nc);
+      downloadTextFile(filename, crlfNc);
       return;
     }
 
@@ -8756,7 +8913,7 @@ export class ClearNCStudioElement extends HTMLElement {
       cls: 'btn btn-danger-outline',
       onClick: () => {
         this._closeConfirmModal();
-        downloadTextFile(filename, nc);
+        downloadTextFile(filename, crlfNc);
       },
     });
 
