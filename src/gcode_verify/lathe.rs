@@ -23,8 +23,11 @@ use crate::simulate::{simulate_program_with_lathe_context, SimResolution};
 use crate::units::Dimension;
 use crate::CompiledGcode;
 
+use super::control_emu::EmulatedBlock;
+use super::external::ControllerOffsetTable;
 use super::lexer::{
     decode_lathe_tool_word, decode_okuma_tool_word, parse_gcode_line_with_syntax, DialectSyntax,
+    ParsedLine,
 };
 use super::{
     build_compare_summary, build_slot_map, count_plan_cutting_moves, finalize_report, fmt_modal,
@@ -299,6 +302,51 @@ fn push_issue(
     });
 }
 
+struct LatheParsedItem {
+    line_no: usize,
+    raw: String,
+    pl: ParsedLine,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn replay_and_verify_lathe_blocks(
+    program_key: &str,
+    prog_kind: &str,
+    blocks: &[EmulatedBlock],
+    total_source_lines: usize,
+    prog: &ExpandedProgram,
+    expected_setups: &[SetupMotion],
+    controller: &str,
+    slot_map: &HashMap<String, ToolSlot>,
+    all_tool_names: &[String],
+    opts: &LathePostOptions,
+    offset_table: Option<&ControllerOffsetTable>,
+    is_external: bool,
+) -> (GcodeProgramSummary, Vec<GcodeVerifyIssue>, Vec<GcodeDivergence>, Vec<SetupMotion>) {
+    let items: Vec<LatheParsedItem> = blocks
+        .iter()
+        .map(|b| LatheParsedItem {
+            line_no: b.source_gcode_line,
+            raw: b.rendered_line.clone(),
+            pl: b.parsed.clone(),
+        })
+        .collect();
+    replay_and_verify_lathe_items(
+        program_key,
+        prog_kind,
+        &items,
+        total_source_lines.max(1),
+        prog,
+        expected_setups,
+        controller,
+        slot_map,
+        all_tool_names,
+        opts,
+        offset_table,
+        is_external,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn replay_and_verify_lathe_program(
     program_key: &str,
@@ -312,8 +360,82 @@ fn replay_and_verify_lathe_program(
     opts: &LathePostOptions,
 ) -> (GcodeProgramSummary, Vec<GcodeVerifyIssue>, Vec<GcodeDivergence>, Vec<SetupMotion>) {
     let mut issues: Vec<GcodeVerifyIssue> = Vec::new();
-    let mut divergences: Vec<GcodeDivergence> = Vec::new();
+    let machine_opt = crate::machines::resolve_machine(controller);
+    let dialect = machine_opt
+        .as_ref()
+        .map(|m| m.dialect)
+        .unwrap_or(ControllerDialect::SyntecTurn);
+    let syntax = DialectSyntax::from_dialect(dialect);
     let lines: Vec<&str> = nc_text.lines().collect();
+    let first_setup_idx = expected_setups.first().map(|s| s.index).unwrap_or(1);
+    let items: Vec<LatheParsedItem> = lines
+        .iter()
+        .enumerate()
+        .map(|(idx0, raw)| {
+            let line_no = idx0 + 1;
+            let pl = parse_gcode_line_with_syntax(
+                line_no,
+                raw,
+                program_key,
+                Some(first_setup_idx),
+                syntax,
+                &mut issues,
+            );
+            LatheParsedItem {
+                line_no,
+                raw: (*raw).to_string(),
+                pl,
+            }
+        })
+        .collect();
+    let (mut summary, mut replay_issues, divs, setups) = replay_and_verify_lathe_items(
+        program_key,
+        prog_kind,
+        &items,
+        lines.len(),
+        prog,
+        expected_setups,
+        controller,
+        slot_map,
+        all_tool_names,
+        opts,
+        None,
+        false,
+    );
+    issues.append(&mut replay_issues);
+    summary.modal_errors = issues
+        .iter()
+        .filter(|i| i.severity == Severity::Error && i.code != "CNC-GC04")
+        .count();
+    summary.ok = summary.modal_errors == 0 && summary.equivalence_errors == 0;
+    (summary, issues, divs, setups)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn replay_and_verify_lathe_items(
+    program_key: &str,
+    prog_kind: &str,
+    items: &[LatheParsedItem],
+    total_source_lines: usize,
+    prog: &ExpandedProgram,
+    expected_setups: &[SetupMotion],
+    controller: &str,
+    slot_map: &HashMap<String, ToolSlot>,
+    all_tool_names: &[String],
+    opts: &LathePostOptions,
+    offset_table: Option<&ControllerOffsetTable>,
+    is_external: bool,
+) -> (GcodeProgramSummary, Vec<GcodeVerifyIssue>, Vec<GcodeDivergence>, Vec<SetupMotion>) {
+    let mut issues: Vec<GcodeVerifyIssue> = Vec::new();
+    let mut divergences: Vec<GcodeDivergence> = Vec::new();
+    // Reconstruct the raw program text for the controller-compliance audit. The parsed
+    // items retain their original source lines, so line numbers stay aligned whether we
+    // came from a compiler-emitted program or an externally emulated one.
+    let nc_text = items
+        .iter()
+        .map(|it| it.raw.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
 
     let machine_opt = crate::machines::resolve_machine(controller);
     let (engage_m, retract_m): (Option<i32>, Option<i32>) = {
@@ -364,14 +486,14 @@ fn replay_and_verify_lathe_program(
     let mut saw_okuma_header = false;
     let mut saw_m30 = false;
     let mut saw_m02 = false;
-    let mut metric_g21 = false;
-    let mut metric_g71 = false;
-    let mut plane_g18 = false;
-    let mut comp_g40 = false;
+    let mut metric_g21 = is_external;
+    let mut metric_g71 = is_external && is_siemens;
+    let mut plane_g18 = is_external;
+    let mut comp_g40 = is_external;
     let mut tnrc_active: Option<i32> = None;
-    let mut feed_rev_g99 = false;
-    let mut feed_rev_g95 = false;
-    let mut active_feed_mode: Option<&'static str> = None;
+    let mut feed_rev_g99 = is_external && !is_siemens && !is_okuma;
+    let mut feed_rev_g95 = is_external && (is_siemens || is_okuma);
+    let mut active_feed_mode: Option<&'static str> = if is_external { Some("mm_rev") } else { None };
     let mut diamon_active = false;
     let mut g50_clamp_set = false;
     let mut lims_rpm: Option<f64> = None;
@@ -399,16 +521,11 @@ fn replay_and_verify_lathe_program(
     let mut moves_by_setup: BTreeMap<usize, Vec<Move>> = BTreeMap::new();
     let mut work_offset_by_setup: HashMap<usize, String> = HashMap::new();
 
-    for (idx0, raw) in lines.iter().enumerate() {
-        let line_no = idx0 + 1;
-        let pl = parse_gcode_line_with_syntax(
-            line_no,
-            raw,
-            program_key,
-            Some(cur_setup_idx),
-            syntax,
-            &mut issues,
-        );
+    let _ = syntax;
+    for item in items {
+        let line_no = item.line_no;
+        let raw = item.raw.as_str();
+        let pl = &item.pl;
 
         if is_okuma && pl.is_okuma_header {
             saw_okuma_header = true;
@@ -924,16 +1041,17 @@ fn replay_and_verify_lathe_program(
                 );
             }
             if spindle_on {
-                push_issue(
-                    &mut issues,
-                    "CNC-GC02",
-                    "gcode_unsafe_modal_state",
-                    program_key,
-                    line_no,
-                    cur_setup_idx,
-                    format!("Lathe spindle was not stopped with M05 before {end_code}."),
-                    Some("Emit M05 before program end."),
-                );
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: if is_external { Severity::Warning } else { Severity::Error },
+                    rule: "gcode_unsafe_modal_state".into(),
+                    program_key: program_key.into(),
+                    gcode_line: line_no,
+                    message: format!("Lathe spindle was not stopped with M05 before {end_code}."),
+                    hint: Some("Emit M05 before program end.".into()),
+                    setup_index: Some(cur_setup_idx),
+                    source_line: None,
+                });
             }
             continue;
         }
@@ -1335,8 +1453,9 @@ fn replay_and_verify_lathe_program(
                     }
                     let station = t_raw as usize;
                     let offset = active_d.unwrap_or(0) as usize;
-                    active_tool_name =
-                        resolve_tool_name_slot(station, &pl.comments, slot_map, all_tool_names);
+                    active_tool_name = offset_table
+                        .and_then(|tbl| tbl.t_tool_names.get(&station).cloned())
+                        .or_else(|| resolve_tool_name_slot(station, &pl.comments, slot_map, all_tool_names));
                     events.push(LatheReplayEvent::ToolChange {
                         line: line_no,
                         station,
@@ -1387,8 +1506,14 @@ fn replay_and_verify_lathe_program(
                         );
                     }
                     has_active_tool_offset = offset > 0;
-                    active_tool_name =
-                        resolve_tool_name_slot(station, &pl.comments, slot_map, all_tool_names);
+                    active_tool_name = offset_table
+                        .and_then(|tbl| {
+                            tbl.t_tool_names
+                                .get(&(t_raw as usize))
+                                .or_else(|| tbl.t_tool_names.get(&station))
+                                .cloned()
+                        })
+                        .or_else(|| resolve_tool_name_slot(station, &pl.comments, slot_map, all_tool_names));
                     events.push(LatheReplayEvent::ToolChange {
                         line: line_no,
                         station,
@@ -1442,8 +1567,14 @@ fn replay_and_verify_lathe_program(
                     );
                 }
                 has_active_tool_offset = offset > 0;
-                active_tool_name =
-                    resolve_tool_name_slot(station, &pl.comments, slot_map, all_tool_names);
+                active_tool_name = offset_table
+                    .and_then(|tbl| {
+                        tbl.t_tool_names
+                            .get(&(t_raw as usize))
+                            .or_else(|| tbl.t_tool_names.get(&station))
+                            .cloned()
+                    })
+                    .or_else(|| resolve_tool_name_slot(station, &pl.comments, slot_map, all_tool_names));
                 events.push(LatheReplayEvent::ToolChange {
                     line: line_no,
                     station,
@@ -2507,8 +2638,34 @@ fn replay_and_verify_lathe_program(
         }
     }
 
-    if is_siemens {
-        if !saw_siemens_header {
+    if !is_external {
+        if is_siemens {
+            if !saw_siemens_header {
+                push_issue(
+                    &mut issues,
+                    "CNC-GC01",
+                    "gcode_syntax_error",
+                    program_key,
+                    1,
+                    first_setup_idx,
+                    "Siemens turning program is missing a '%_N_..._MPF' or ';' header.",
+                    None,
+                );
+            }
+        } else if is_okuma {
+            if !saw_okuma_header {
+                push_issue(
+                    &mut issues,
+                    "CNC-GC01",
+                    "gcode_syntax_error",
+                    program_key,
+                    1,
+                    first_setup_idx,
+                    "Okuma OSP-L turning program is missing a '$<PROG>.MIN%' header.",
+                    None,
+                );
+            }
+        } else if !saw_o {
             push_issue(
                 &mut issues,
                 "CNC-GC01",
@@ -2516,60 +2673,49 @@ fn replay_and_verify_lathe_program(
                 program_key,
                 1,
                 first_setup_idx,
-                "Siemens turning program is missing a '%_N_..._MPF' or ';' header.",
+                "Lathe G-code program is missing an O<number> header.",
                 None,
             );
         }
-    } else if is_okuma {
-        if !saw_okuma_header {
-            push_issue(
-                &mut issues,
-                "CNC-GC01",
-                "gcode_syntax_error",
-                program_key,
-                1,
-                first_setup_idx,
-                "Okuma OSP-L turning program is missing a '$<PROG>.MIN%' header.",
-                None,
-            );
-        }
-    } else if !saw_o {
-        push_issue(
-            &mut issues,
-            "CNC-GC01",
-            "gcode_syntax_error",
-            program_key,
-            1,
-            first_setup_idx,
-            "Lathe G-code program is missing an O<number> header.",
-            None,
-        );
-    }
 
-    if is_okuma {
-        if !saw_m02 {
+        if is_okuma {
+            if !saw_m02 {
+                push_issue(
+                    &mut issues,
+                    "CNC-GC01",
+                    "gcode_syntax_error",
+                    program_key,
+                    total_source_lines.max(1),
+                    cur_setup_idx,
+                    "Okuma OSP-L turning program is missing M02 program end.",
+                    Some("End Okuma OSP-L .min programs with M02 (no trailing %)."),
+                );
+            }
+        } else if !saw_m30 {
             push_issue(
                 &mut issues,
                 "CNC-GC01",
                 "gcode_syntax_error",
                 program_key,
-                lines.len().max(1),
+                total_source_lines.max(1),
                 cur_setup_idx,
-                "Okuma OSP-L turning program is missing M02 program end.",
-                Some("End Okuma OSP-L .min programs with M02 (no trailing %)."),
+                "Lathe G-code program is missing M30 program end.",
+                None,
             );
         }
-    } else if !saw_m30 {
-        push_issue(
-            &mut issues,
-            "CNC-GC01",
-            "gcode_syntax_error",
-            program_key,
-            lines.len().max(1),
-            cur_setup_idx,
-            "Lathe G-code program is missing M30 program end.",
-            None,
-        );
+    } else if !saw_m30 && !saw_m02 {
+        if let Some(gc) = tnrc_active {
+            push_issue(
+                &mut issues,
+                "CNC-GC02",
+                "gcode_unsafe_modal_state",
+                program_key,
+                total_source_lines.max(1),
+                cur_setup_idx,
+                format!("Program ended while tool nose radius compensation G{gc} was still active (missing G40)."),
+                Some("Cancel TNRC with G40 before program end."),
+            );
+        }
     }
 
     if let Some((first_ln, _)) = pending_g76_first {
@@ -2586,7 +2732,7 @@ fn replay_and_verify_lathe_program(
     }
 
     super::append_controller_compliance_issues(
-        nc_text,
+        &nc_text,
         dialect,
         program_key,
         Some(first_setup_idx),
@@ -2656,7 +2802,7 @@ fn replay_and_verify_lathe_program(
             None
         },
         ok: modal_errors == 0 && equivalence_errors == 0,
-        total_lines: lines.len(),
+        total_lines: total_source_lines,
         replayed_moves: events.len(),
         modal_errors,
         equivalence_errors,

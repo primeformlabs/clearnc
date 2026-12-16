@@ -261,6 +261,13 @@ pub fn certify_json(input: &[u8]) -> Result<Vec<u8>, String> {
     serde_json::to_vec(&report).map_err(|e| format!("Certify serialization failed: {e}"))
 }
 
+pub fn verify_nc_json(input: &[u8]) -> Result<Vec<u8>, String> {
+    let req: crate::gcode_verify::ExternalNcVerifyRequest =
+        serde_json::from_slice(input).map_err(|e| format!("Invalid verify-nc JSON: {e}"))?;
+    let report = crate::gcode_verify::verify_external_nc(&req);
+    serde_json::to_vec(&report).map_err(|e| format!("Verify-NC serialization failed: {e}"))
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct ExactSessionReq {
     source: String,
@@ -393,6 +400,16 @@ mod abi {
             unsafe { std::slice::from_raw_parts(ptr, len) }
         };
         finish(certify_json(slice))
+    }
+
+    #[no_mangle]
+    pub extern "C" fn clearnc_verify_nc(ptr: *const u8, len: usize) -> i32 {
+        let slice = if ptr.is_null() || len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(ptr, len) }
+        };
+        finish(verify_nc_json(slice))
     }
 
     // ------------------------------------------------------------------------
@@ -596,5 +613,18 @@ mod tests {
         assert_eq!(cert_val["flavor"], "mill_3axis");
         assert_eq!(cert_val["sections_checked"], 2);
         assert!(!cert_val["invariants_verified"].as_array().unwrap().is_empty());
+
+        let vnc_req = serde_json::to_vec(&serde_json::json!({
+            "gcode": "O2001\nG90 G21 G17\nT01 M06\nS6000 M03\nG00 G43 H01 Z25.\nG00 X0. Y0.\nG01 Z-2. F400.\nG01 X20. F800.\nG00 Z25.\nM05\nG91 G28 Z0.\nG90\nM30\n",
+            "controller": "fanuc_mill",
+            "flavor": "mill_3axis",
+            "stock": { "form": "block", "size": [100.0, 80.0, 20.0] },
+            "tools": [{ "t": 1, "h": 1, "d": 1, "tool_type": "flat_end_mill", "dia_mm": 10.0, "flute_len_mm": 22.0, "reach_mm": 35.0, "center_cutting": true }]
+        }))
+        .unwrap();
+        let vnc_val: serde_json::Value =
+            serde_json::from_slice(&verify_nc_json(&vnc_req).unwrap()).unwrap();
+        assert_eq!(vnc_val["ok"], true, "verify_nc_json failed: {vnc_val}");
+        assert_eq!(vnc_val["sim_collisions_total"], 0);
     }
 }

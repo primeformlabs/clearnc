@@ -10,6 +10,8 @@
 //!   workholding/stock/shank collision simulator (`CNC-GC05`), reporting exact 1-based G-code
 //!   line numbers for every finding, followed by finished-part gouge verification (`CNC-GC06`).
 
+pub mod control_emu;
+pub mod external;
 pub mod lathe;
 pub mod lexer;
 pub mod mill3;
@@ -32,6 +34,11 @@ use crate::simulate::{SimResolution, SimulationResult};
 use crate::units::Dimension;
 use crate::CompiledGcode;
 
+pub use control_emu::{emulate_program, ControlEmuOptions, ControlEmuResult, EmulatedBlock};
+pub use external::{
+    verify_external_nc, ControllerOffsetTable, ExternalClampBox, ExternalFixtureSpec,
+    ExternalNcVerifyReport, ExternalNcVerifyRequest, ExternalStockSpec, ExternalToolOffset,
+};
 pub use lathe::{verify_lathe_gcode, verify_lathe_gcode_with_options};
 pub use lexer::DialectSyntax;
 pub use mill3::{verify_mill_gcode, verify_mill_gcode_with_options};
