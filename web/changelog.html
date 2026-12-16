@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.27.3" />
+  <link rel="stylesheet" href="./landing.css?v=0.27.4" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.27.3</span>
+        <span class="brand-tag">v0.27.4</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.27.3
+            Release Notes &middot; ClearNC v0.27.4
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -83,7 +83,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 76 of 76 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 77 of 77 releases</span>
         </div>
       </div>
     </section>
@@ -125,8 +125,38 @@
           </article>
           -->
 
-          <!-- ===== v0.27.3 (LATEST): Split-Stage profile_outside Climb-Only Default for Auto-HEM & Work-Hardening Alloys ===== -->
-          <article id="v0.27.3" class="release-entry latest" data-categories="gcode sim">
+          <!-- ===== v0.27.4 (LATEST): Tubular Remaining-Stock Safety, Pre-Machined Setup-1 Datums & Axis-Aware Studio Autocomplete ===== -->
+          <article id="v0.27.4" class="release-entry latest" data-categories="language gcode sim">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.27.4" target="_blank" rel="noopener noreferrer">v0.27.4</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 16, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-language">Pre-Machined Datums</span>
+                <span class="release-tag tag-gcode">Tubular Bar-Pull Fix</span>
+                <span class="release-tag tag-sim">Datum Autocomplete</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Tubular Stock Carryover, Pre-Machined Faces &amp; Studio Datum Autocomplete</span>
+                  <h2>Tubular Remaining-Stock Crash Fix, Pre-Machined Setup-1 Part Datums (<code>pre_machined</code>) &amp; Axis-Aware Datum Autocomplete</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge fixed">Fixed</span><span><strong>Tubular / Pre-Bored Stock &amp; Remaining-Stock Bar-Pull Crash Fix:</strong> Resolved a capacity-overflow panic when chaining <code>workpiece: remaining_stock</code> on hollow tube / pre-bored lathe bars and unified hollow bore carryover across lathe simulation, geometry verification, and multi-part bar-pull setups.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Pre-Machined Workpiece Face Declarations (<code>pre_machined</code>):</strong> Declare already-machined faces on <code>stock { pre_machined: [left, front] }</code> (or <code>all</code> / <code>xy</code> / <code>true</code>, plus optional setup-local override in <code>datum</code>) to enable Setup-1 <code>part_left</code> / <code>part_right</code> / <code>part_front</code> / <code>part_rear</code> datums and <code>corner:</code> shorthands on standalone Op 2 or pre-squared stock &mdash; projecting canonical faces accurately through 3D setup flips while keeping raw-stock Setup-1 mistakes hard-blocked by <code>CNC-M15</code>.</span></li>
+                <li><span class="change-badge improved">Improved</span><span><strong>ClearNC Studio Axis-Aware Datum Autocomplete:</strong> Upgraded datum completions in ClearNC Studio so <code>x_zero</code> suggests <code>stock_left</code>/<code>stock_right</code>/<code>part_left</code>/<code>part_right</code> (plus <code>op1_front_face</code> on lathe/mill-turn), <code>y_zero</code> suggests <code>stock_front</code>/<code>stock_rear</code>/<code>part_front</code>/<code>part_rear</code> (plus <code>shaft_centerline</code> on mill-turn), and added full <code>corner</code> and inside-<code>[...]</code> <code>pre_machined</code> face completions.</span></li>
+                <li><span class="change-badge verified">Verified</span><span>Full verification across 100% of Rust test targets (including new <code>pre_machined_datum</code> and tubular carryover regression tests), Team backend suites (32/32), all Studio/JS regression tests (including 30/30 autocomplete tests), and zero-import <code>v0.27.4</code> WASM build (55/55 machines, 19/19 examples, 6/6 Exact 3D exports).</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html">Open ClearNC Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.27.3: Split-Stage profile_outside Climb-Only Default for Auto-HEM & Work-Hardening Alloys ===== -->
+          <article id="v0.27.3" class="release-entry" data-categories="gcode sim">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.27.3" target="_blank" rel="noopener noreferrer">v0.27.3</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 16, 2026</span>
@@ -138,7 +168,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; Split-Stage Climb-Only Profiling &amp; Smooth HEM Arc Entry</span>
+                  <span class="release-kicker">Split-Stage Climb-Only Profiling &amp; Smooth HEM Arc Entry</span>
                   <h2>Automatic One-Way Climb-Only Split <code>profile_outside</code> for Auto-HEM &amp; Work-Hardening Alloys</h2>
                 </div>
               </div>
@@ -3018,7 +3048,7 @@
           <span class="brand">
             <span>ClearNC</span>
           </span>
-          <span>v0.27.3 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
+          <span>v0.27.4 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
         </div>
 
         <div class="footer-links">
@@ -3033,6 +3063,6 @@
     </div>
   </footer>
 
-  <script src="./landing.js?v=0.27.3"></script>
+  <script src="./landing.js?v=0.27.4"></script>
 </body>
 </html>

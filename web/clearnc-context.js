@@ -9,7 +9,7 @@
 import {
   getOperationsForFlavor,
   findOperationSchema,
-} from './clearnc-schema.js?v=0.27.3';
+} from './clearnc-schema.js?v=0.27.4';
 
 const STRUCT_BLOCKS = new Set([
   'program', 'machine', 'params', 'stock', 'tools', 'tool',
@@ -89,6 +89,7 @@ const STOCK_FIELDS_MILL = [
   { name: 'allowance_z', defaultVal: '1.5mm', required: false, desc: 'Facing allowance on top face' },
   { name: 'from_program', defaultVal: '"Op1_Program"', required: false, desc: 'Inherit stock geometry from a prior program' },
   { name: 'orientation', defaultVal: 'top_up', required: false, desc: 'Initial stock orientation in fixture', triggerValues: true },
+  { name: 'pre_machined', defaultVal: '[left, front]', required: false, desc: 'Workpiece faces already machined in a prior program (all, xy, or list: [left, right, front, rear, top, bottom]) — enables Setup-1 part_left/part_right/part_front/part_rear datums', triggerValues: true },
 ];
 
 const MACHINE_FIELDS = [
@@ -345,9 +346,13 @@ const WORKHOLDING_FIELDS_LATHE = [
 
 const DATUM_FIELDS = [
   { name: 'work_offset', defaultVal: '"G54"', required: true, desc: 'CNC work coordinate offset register (G54..G59)', triggerValues: true },
-  { name: 'x_zero', defaultVal: 'part_center', required: false, desc: 'X0 physical origin reference', triggerValues: true },
-  { name: 'y_zero', defaultVal: 'part_center', required: false, desc: 'Y0 physical origin reference', triggerValues: true },
+  { name: 'corner', defaultVal: 'front_left', required: false, desc: 'Corner G54/G55 datum shorthand on mill_3axis block stock (front_left, rear_left, front_right, rear_right)', triggerValues: true },
+  { name: 'x_zero', defaultVal: 'stock_center', required: false, desc: 'X0 physical origin reference (stock_center, stock_left, stock_right, part_left, part_right, datum_bore)', triggerValues: true },
+  { name: 'y_zero', defaultVal: 'stock_center', required: false, desc: 'Y0 physical origin reference (stock_center, stock_front, stock_rear, part_front, part_rear, datum_bore)', triggerValues: true },
   { name: 'z_zero', defaultVal: 'finished_front_face', required: false, desc: 'Z0 height origin reference', triggerValues: true },
+  { name: 'pre_machined', defaultVal: '[left, front]', required: false, desc: 'Setup-local pre-machined faces override (all, xy, or [left, right, front, rear, top, bottom])', triggerValues: true },
+  { name: 'pickup', defaultVal: 'edge_finder', required: false, desc: 'Datum pickup mode (edge_finder, probe, rough_visual)', triggerValues: true },
+  { name: 'visual_margin', defaultVal: '3.0mm', required: false, desc: 'Rough-visual corner pickup uncertainty margin (mm)' },
   { name: 'z_shift', defaultVal: 'auto', required: false, desc: 'Lathe remaining_stock work-shift mode (auto = cumulative G52/TRANS, manual = suppress)', triggerValues: true },
   { name: 'xy_from_datum', defaultVal: '"D_CENTER_BORE"', required: false, desc: 'Inherit XY datum from an earlier setup datum_tag', triggerValues: true },
   { name: 'z_from_datum', defaultVal: '"D_TOP_FACE"', required: false, desc: 'Inherit Z datum from an earlier setup datum_tag', triggerValues: true },
@@ -2033,6 +2038,30 @@ function collectExistingListIdentifiers(source, openOffset, replaceStart, replac
   return existing;
 }
 
+const PRE_MACHINED_FACE_ITEMS = [
+  { name: 'left', badge: '-X face', description: 'Left (-X / x_min) workpiece wall already machined', aliases: ['left', 'x_min'] },
+  { name: 'right', badge: '+X face', description: 'Right (+X / x_max) workpiece wall already machined', aliases: ['right', 'x_max'] },
+  { name: 'front', badge: '-Y face', description: 'Front (-Y / y_min) workpiece wall already machined', aliases: ['front', 'y_min'] },
+  { name: 'rear', badge: '+Y face', description: 'Rear (+Y / back / y_max) workpiece wall already machined', aliases: ['rear', 'back', 'y_max'] },
+  { name: 'top', badge: '+Z face', description: 'Top (+Z / z_max) workpiece face already machined', aliases: ['top', 'z_max'] },
+  { name: 'bottom', badge: '-Z face', description: 'Bottom (-Z / z_min) workpiece face already machined', aliases: ['bottom', 'z_min'] },
+];
+
+function getPreMachinedValueItems() {
+  return [
+    { kind: 'choice', name: 'all', badge: 'faces', description: 'All 6 workpiece faces already machined (pre-squared blank)' },
+    { kind: 'choice', name: '[left, front]', badge: 'faces', description: 'Pre-machined left (-X) and front (-Y) datum walls' },
+    { kind: 'choice', name: 'xy', badge: 'faces', description: 'All 4 perimeter walls pre-machined (left, right, front, rear)' },
+    { kind: 'choice', name: 'true', badge: 'bool', description: 'All 6 workpiece faces already machined (alias for all)' },
+    ...PRE_MACHINED_FACE_ITEMS.map(({ name, badge, description }) => ({
+      kind: 'choice',
+      name,
+      badge,
+      description,
+    })),
+  ];
+}
+
 function getValueItemsForScope(scopeKind, key, ctx, schema, inQuotes, opName = null) {
   const wrapStr = (s) => (inQuotes ? s : `"${s}"`);
   const flavor = ctx?.flavor || 'mill_3axis';
@@ -2108,6 +2137,9 @@ function getValueItemsForScope(scopeKind, key, ctx, schema, inQuotes, opName = n
       return ['top_up', 'flipped_x', 'flipped_y'].map((v) => ({
         kind: 'choice', name: v, badge: 'orientation', description: `Stock orientation: ${v}`,
       }));
+    }
+    if (key === 'pre_machined') {
+      return getPreMachinedValueItems();
     }
     return liveSymbolItems('param', ctx, inQuotes);
   }
@@ -2292,11 +2324,66 @@ function getValueItemsForScope(scopeKind, key, ctx, schema, inQuotes, opName = n
         kind: 'choice', name: wrapStr(g), rawValue: g, badge: 'offset', description: `Work coordinate system ${g}`,
       }));
     }
-    if (key === 'x_zero' || key === 'y_zero') {
-      // Block stock is programmed from its centre: CNC-M15 refuses an edge or jaw origin.
-      return ['stock_center', 'part_center', 'center', 'datum_bore'].map((v) => ({
-        kind: 'choice', name: v, badge: 'origin', description: `Datum origin reference: ${v}`,
+    if (key === 'corner') {
+      const CORNER_CHOICES = [
+        { v: 'front_left', desc: 'Front-Left (-X, -Y) corner — raw stock corner (Op 1) or finished-wall corner (Op 2 / pre_machined)' },
+        { v: 'rear_left', desc: 'Rear-Left (-X, +Y) corner — fixed-jaw left corner' },
+        { v: 'front_right', desc: 'Front-Right (+X, -Y) corner' },
+        { v: 'rear_right', desc: 'Rear-Right (+X, +Y) corner — fixed-jaw right corner' },
+        { v: 'bottom_left', desc: 'Alias for front_left (-X, -Y)' },
+        { v: 'top_left', desc: 'Alias for rear_left (-X, +Y)' },
+        { v: 'bottom_right', desc: 'Alias for front_right (+X, -Y)' },
+        { v: 'top_right', desc: 'Alias for rear_right (+X, +Y)' },
+      ];
+      return CORNER_CHOICES.map((c) => ({
+        kind: 'choice', name: c.v, badge: 'corner', description: c.desc,
       }));
+    }
+    if (key === 'x_zero') {
+      const X_ZERO_CHOICES = [
+        { v: 'stock_center', desc: 'X0 at raw stock X centerline (default)' },
+        { v: 'stock_left', desc: 'X0 at raw stock left (-X) wall' },
+        { v: 'stock_right', desc: 'X0 at raw stock right (+X) wall' },
+        { v: 'part_left', desc: 'X0 at finished left (-X) part wall (prior setup or pre_machined)' },
+        { v: 'part_right', desc: 'X0 at finished right (+X) part wall (prior setup or pre_machined)' },
+        { v: 'part_center', desc: 'X0 at finished part X center' },
+        { v: 'center', desc: 'X0 at workpiece centerline' },
+        { v: 'datum_bore', desc: 'X0 at indicated datum bore center' },
+        ...(flavor === 'lathe' || flavor === 'mill_turn'
+          ? [{ v: 'op1_front_face', desc: 'X0 referenced to Op 1 front face (lathe / mill-turn)' }]
+          : []),
+      ];
+      return X_ZERO_CHOICES.map((c) => ({
+        kind: 'choice', name: c.v, badge: 'x origin', description: c.desc,
+      }));
+    }
+    if (key === 'y_zero') {
+      const Y_ZERO_CHOICES = [
+        { v: 'stock_center', desc: 'Y0 at raw stock Y centerline (default)' },
+        { v: 'stock_front', desc: 'Y0 at raw stock front (-Y) wall' },
+        { v: 'stock_rear', desc: 'Y0 at raw stock rear (+Y, fixed jaw) wall' },
+        { v: 'part_front', desc: 'Y0 at finished front (-Y) part wall (prior setup or pre_machined)' },
+        { v: 'part_rear', desc: 'Y0 at finished rear (+Y, fixed jaw) part wall (prior setup or pre_machined)' },
+        { v: 'part_center', desc: 'Y0 at finished part Y center' },
+        { v: 'center', desc: 'Y0 at workpiece centerline' },
+        { v: 'datum_bore', desc: 'Y0 at indicated datum bore center' },
+        ...(flavor === 'mill_turn'
+          ? [{ v: 'shaft_centerline', desc: 'Y0 on spindle / shaft centerline (mill-turn)' }]
+          : []),
+      ];
+      return Y_ZERO_CHOICES.map((c) => ({
+        kind: 'choice', name: c.v, badge: 'y origin', description: c.desc,
+      }));
+    }
+    if (key === 'pre_machined') {
+      return getPreMachinedValueItems();
+    }
+    if (key === 'pickup') {
+      return [
+        { kind: 'choice', name: 'edge_finder', badge: 'pickup', description: 'Standard edge-finder corner/edge pickup' },
+        { kind: 'choice', name: 'probe', badge: 'pickup', description: '3D touch-probe corner/edge pickup' },
+        { kind: 'choice', name: 'rough_visual', badge: 'pickup', description: 'Fast eyeballed Op 1 corner setup on generous raw stock (requires visual_margin clearance)' },
+      ];
     }
     if (key === 'z_zero') {
       return ['finished_top', 'stock_top', 'finished_face', 'parallels', 'subplate_top', 'chuck_face'].map((v) => ({
@@ -2920,6 +3007,22 @@ export function getCompletionsAtCaret(source, caret, schema, programCtx, { force
       const wrapStr = (s) => (inString ? s : `"${s}"`);
       items = ['+x', '-x', '+y', '-y'].map((s) => ({
         kind: 'choice', name: wrapStr(s), rawValue: s, badge: 'open side', description: `Open stock side ${s}`,
+      }));
+    } else if (lk === 'pre_machined') {
+      const existing = collectExistingListIdentifiers(
+        source,
+        activeFrame.openOffset,
+        scope.replaceStart,
+        scope.replaceEnd
+      );
+      const existingLower = new Set(Array.from(existing, (s) => s.toLowerCase()));
+      items = PRE_MACHINED_FACE_ITEMS.filter(
+        (f) => !f.aliases.some((al) => existingLower.has(al))
+      ).map(({ name, badge, description }) => ({
+        kind: 'choice',
+        name,
+        badge,
+        description,
       }));
     } else if (lk === 'release' || lk === 'release_clamps') {
       items = liveSymbolItems('clamp', ctx, inString);

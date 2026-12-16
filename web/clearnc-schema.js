@@ -66,6 +66,7 @@ export const FALLBACK_SCHEMA = {
       p('dovetail_angle', 'deg', false, '45deg', '45deg', 'Dovetail grip bevel angle'),
       p('allowance', 'mm', false, '2mm', '2mm', 'Near-net-shape machining stock allowance'),
       p('stick_out', 'mm', false, '95mm', '95mm', 'Bar protrusion from chuck jaw face (lathe)'),
+      p('pre_machined', 'bool | ident | ident[]', false, '[left, front]', '[left, front]', 'Workpiece faces already machined prior to this program (all, xy, or list: left, right, front, rear, top, bottom) — enables Setup-1 part_left/part_right/part_front/part_rear datums', ['all', '[left, front]', 'xy', 'left', 'right', 'front', 'rear', 'top', 'bottom']),
     ]},
     { name: 'tools', flavor: 'core', category: 'structure', summary: 'Logical cutting tool declarations (with optional type, station/pocket/index, offset, mounting, sub_spindle_offset, ref_edge, length_ref, depth_ref, comp_mode, second_offset, and 5-axis holder geometry)', params: [
       p('type', 'enum', true, 'flat_end_mill', 'u_drill', 'Cutting tool type (including u_drill / indexable_drill flat-bottom indexable U-drill)', [
@@ -151,8 +152,14 @@ export const FALLBACK_SCHEMA = {
         '"turn_180"',
       ]),
     ]},
-    { name: 'datum', flavor: 'core', category: 'safety', summary: 'Part coordinate zero reference (X0, Y0, Z0, C0, work_offset, z_shift, 5-axis anchor)', params: [
+    { name: 'datum', flavor: 'core', category: 'safety', summary: 'Part coordinate zero reference (X0, Y0, Z0, C0, corner, pre_machined, work_offset, z_shift, 5-axis anchor)', params: [
       p('work_offset', 'string', false, '"G54"', '"G54"', 'Controller work coordinate offset (G54..G59)'),
+      p('corner', 'ident', false, 'front_left', 'front_left', 'Corner G54/G55 datum shorthand on block stock (mill_3axis)', ['front_left', 'rear_left', 'front_right', 'rear_right', 'bottom_left', 'top_left', 'bottom_right', 'top_right']),
+      p('x_zero', 'ident', false, 'stock_center', 'stock_center', 'X0 origin reference (stock_center, stock_left, stock_right, part_left, part_right, datum_bore, op1_front_face)', ['stock_center', 'stock_left', 'stock_right', 'part_left', 'part_right', 'part_center', 'center', 'datum_bore', 'op1_front_face']),
+      p('y_zero', 'ident', false, 'stock_center', 'stock_center', 'Y0 origin reference (stock_center, stock_front, stock_rear, part_front, part_rear, datum_bore, shaft_centerline)', ['stock_center', 'stock_front', 'stock_rear', 'part_front', 'part_rear', 'part_center', 'center', 'datum_bore', 'shaft_centerline']),
+      p('pre_machined', 'bool | ident | ident[]', false, '[left, front]', '[left, front]', 'Optional setup-local override declaring already-machined faces in local setup axes', ['all', '[left, front]', 'xy', 'left', 'right', 'front', 'rear', 'top', 'bottom']),
+      p('pickup', 'ident', false, 'edge_finder', 'rough_visual', 'Datum pickup mode (edge_finder, probe, rough_visual)', ['edge_finder', 'probe', 'rough_visual']),
+      p('visual_margin', 'mm', false, '3.0mm', '3.0mm', 'Visual corner pickup tolerance margin (mm) for pickup: rough_visual'),
       p('anchor', 'enum', false, 'work_offset', 'work_offset', '5-Axis datum anchor: work_offset (default WCS origin) or trunnion_center (rotary table center with riser_height)', ['work_offset', 'trunnion_center']),
       p('z_zero', 'enum', false, 'finished_front_face', 'finished_front_face', 'Lathe Z0 anchor: finished_front_face (part in -Z), raw_front_face, or jaw_stop / back_face / chuck_face (part in +Z)', ['finished_front_face', 'raw_front_face', 'jaw_stop', 'back_face', 'chuck_face', 'stock_top', 'finished_top_face']),
       p('z_shift', 'enum', false, 'auto', 'auto', 'Automatic G52/TRANS Z work shift on remaining_stock setups (auto or manual)', ['auto', 'manual']),

@@ -1200,6 +1200,7 @@ pub fn build_schema() -> ClearncSchema {
                 p("pre_bore", "mm", false, Some("0mm"), "0mm", "Optional existing tube/bore ID (lathe)", &[]),
                 p("from_program", "string", false, None, "\"Drive_Shaft_Op1\"", "Reference to prior operation program for multi-op stock", &[]),
                 p("orientation", "ident", false, None, "spindle_axis_along_x", "Stock orientation relative to machine axes", &[]),
+                p("pre_machined", "bool | ident | ident[]", false, None, "[left, front]", "Workpiece faces already machined prior to this program (true/all, xy/sides, or list of canonical faces: left, right, front, rear, top, bottom) — enables Setup-1 part_left/part_right/part_front/part_rear datums and projects through 3D setup flips", &["all", "[left, front]", "xy", "left", "right", "front", "rear", "top", "bottom"]),
             ],
         ),
         op(
@@ -1505,6 +1506,7 @@ pub fn build_schema() -> ClearncSchema {
                 p("z_zero", "ident", true, Some("finished_top_face"), "finished_top_face", "Z datum reference", &["finished_top_face", "finished_front_face", "finished_bottom_face", "stock_top", "shaft_centerline"]),
                 p("pickup", "ident", false, Some("edge_finder"), "rough_visual", "Datum pickup mode: standard edge_finder/probe, or rough_visual for fast eyeballed Op 1 corner setup on generous raw stock", &["edge_finder", "probe", "rough_visual"]),
                 p("visual_margin", "mm", false, Some("3.0mm"), "3.0mm", "Visual corner pickup tolerance margin (mm) when pickup: rough_visual — verified against stock allowance and added to clamp clearance & outer roughing approach", &[]),
+                p("pre_machined", "bool | ident | ident[]", false, None, "[left, front]", "Optional setup-local override declaring already-machined faces in local setup axes (true/all, xy/sides, or list: left, right, front, rear, top, bottom)", &["all", "[left, front]", "xy", "left", "right", "front", "rear", "top", "bottom"]),
             ],
         ),
         op(

@@ -101,6 +101,143 @@ pub enum DatumPickupMode {
     RoughVisual,
 }
 
+/// Set of workpiece faces declared as already machined prior to this program or setup.
+///
+/// Indexed by axis `(0: X, 1: Y, 2: Z)` and side (`min`: `-X`/`-Y`/`-Z`, `max`: `+X`/`+Y`/`+Z`).
+/// - On `stock { pre_machined: ... }`, faces are in canonical Op 1 stock coordinates and are
+///   projected through each setup's 3D `Mat3i` orientation matrix into local edges.
+/// - On `datum { pre_machined: ... }`, faces are a setup-local override in local setup axes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PreMachinedFaces {
+    /// `[left (-X), front (-Y), bottom (-Z)]`
+    pub min: [bool; 3],
+    /// `[right (+X), rear (+Y), top (+Z)]`
+    pub max: [bool; 3],
+}
+
+impl PreMachinedFaces {
+    pub const fn all() -> Self {
+        Self {
+            min: [true; 3],
+            max: [true; 3],
+        }
+    }
+
+    pub fn any(&self) -> bool {
+        self.min.iter().any(|&b| b) || self.max.iter().any(|&b| b)
+    }
+
+    /// Apply a single face token (case-insensitive) to this face set.
+    pub fn apply_token(&mut self, raw: &str) -> Result<(), String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "left" | "-x" | "x_min" => self.min[0] = true,
+            "right" | "+x" | "x_max" => self.max[0] = true,
+            "front" | "-y" | "y_min" => self.min[1] = true,
+            "rear" | "back" | "+y" | "y_max" => self.max[1] = true,
+            "top" | "+z" | "z_max" => self.max[2] = true,
+            "bottom" | "-z" | "z_min" => self.min[2] = true,
+            "xy" | "sides" => {
+                self.min[0] = true;
+                self.max[0] = true;
+                self.min[1] = true;
+                self.max[1] = true;
+            }
+            "all" => {
+                *self = Self::all();
+            }
+            "none" => {}
+            other => return Err(other.to_string()),
+        }
+        Ok(())
+    }
+
+    /// Project canonical Op 1 pre-machined faces through a setup's `Mat3i` rotation matrix into
+    /// local XY edge flags `[left (-X), right (+X), front (-Y), rear (+Y)]`.
+    pub fn project_local_xy(&self, rot: crate::motion::Mat3i) -> [bool; 4] {
+        let (ax, sgn) = rot_axes(rot);
+        let proj = |k: usize| -> (bool, bool) {
+            let a = ax[k];
+            if sgn[k] > 0 {
+                (self.min[a], self.max[a])
+            } else {
+                (self.max[a], self.min[a])
+            }
+        };
+        let (left, right) = proj(0);
+        let (front, rear) = proj(1);
+        [left, right, front, rear]
+    }
+
+    /// Extract setup-local XY edge flags `[left (-X), right (+X), front (-Y), rear (+Y)]`
+    /// directly without canonical rotation (for `datum.pre_machined`).
+    pub const fn local_xy(&self) -> [bool; 4] {
+        [self.min[0], self.max[0], self.min[1], self.max[1]]
+    }
+}
+
+/// Parse a `pre_machined` field value (`true`/`false`, single face token, or list of face tokens).
+///
+/// Returns `Err(bad_tokens)` listing every unrecognized token or invalid value type.
+pub fn parse_pre_machined_val(val: &EvalVal) -> Result<PreMachinedFaces, Vec<String>> {
+    let mut faces = PreMachinedFaces::default();
+    match val {
+        EvalVal::Bool(true) => Ok(PreMachinedFaces::all()),
+        EvalVal::Bool(false) => Ok(faces),
+        EvalVal::Str(s) | EvalVal::Ident(s) => {
+            if let Err(bad) = faces.apply_token(s) {
+                return Err(vec![bad]);
+            }
+            Ok(faces)
+        }
+        EvalVal::List(items) => {
+            let mut bad = Vec::new();
+            for item in items {
+                match item {
+                    EvalVal::Str(s) | EvalVal::Ident(s) => {
+                        if let Err(tok) = faces.apply_token(s) {
+                            bad.push(tok);
+                        }
+                    }
+                    _ => bad.push("<non-identifier>".to_string()),
+                }
+            }
+            if !bad.is_empty() {
+                return Err(bad);
+            }
+            Ok(faces)
+        }
+        _ => Err(vec!["<invalid value>".to_string()]),
+    }
+}
+
+/// Resolve setup-local `[left, right, front, rear]` pre-machined face flags for `setup`.
+///
+/// Honors `datum.pre_machined` in local setup axes as a setup-local override when present;
+/// otherwise projects canonical `stock.pre_machined` through the setup's 3D `Mat3i` rotation.
+fn resolve_local_pre_machined_xy(prog: &ExpandedProgram, setup: &ExpandedSetup) -> [bool; 4] {
+    if let Some(local_val) = setup.datum.get("pre_machined") {
+        return parse_pre_machined_val(local_val)
+            .map(|f| f.local_xy())
+            .unwrap_or([false; 4]);
+    }
+    if let Some(stock_val) = prog.stock.get("pre_machined") {
+        let Ok(faces) = parse_pre_machined_val(stock_val) else {
+            return [false; 4];
+        };
+        if !faces.any() {
+            return [false; 4];
+        }
+        let resolved_oris = crate::motion::resolve_setup_orientations(&prog.setups);
+        let cur_rot = resolved_oris
+            .iter()
+            .find(|o| o.setup_index == setup.index)
+            .map(|o| o.rot)
+            .unwrap_or_else(|| crate::motion::default_rotation_for_axis(&setup.orientation));
+        return faces.project_local_xy(cur_rot);
+    }
+    [false; 4]
+}
+
 /// Per-edge resolved finished part walls in a setup's internal stock-center XY frame.
 ///
 /// Each edge is `Some(coord_mm)` only when a prior setup's machined geometry (a full-face
@@ -1303,9 +1440,28 @@ pub fn resolve_mill3_xy_datum(
 
     let wp_bounds = crate::workholding_stages::setup_workpiece_xy_bounds(prog, setup);
     let raw_stock_bounds = wp_bounds.raw_stock;
-    let (resolved_part_edges, prior_face_milled) =
+    let (mut resolved_part_edges, prior_face_milled) =
         infer_prior_machined_part_edges_with_flags(prog, setup);
     let part_bounds = infer_setup_part_xy_bounds(prog, setup, &wp_bounds);
+    let local_pre_machined = resolve_local_pre_machined_xy(prog, setup);
+
+    // Apply declared `pre_machined` faces for any edge NOT already resolved from an earlier setup:
+    // - If `part_bounds` exists (e.g. finished outer profile wall in this setup while ends are still raw),
+    //   resolve that edge to `part_bounds[edge]`.
+    // - Otherwise (e.g. hole/pocket Op 2 program on a pre-squared blank), resolve to `raw_stock_bounds[edge]`.
+    let fallback_pre_bounds = part_bounds.unwrap_or(raw_stock_bounds);
+    if local_pre_machined[0] && resolved_part_edges.x_min.is_none() {
+        resolved_part_edges.x_min = Some(fallback_pre_bounds[0]);
+    }
+    if local_pre_machined[1] && resolved_part_edges.x_max.is_none() {
+        resolved_part_edges.x_max = Some(fallback_pre_bounds[1]);
+    }
+    if local_pre_machined[2] && resolved_part_edges.y_min.is_none() {
+        resolved_part_edges.y_min = Some(fallback_pre_bounds[2]);
+    }
+    if local_pre_machined[3] && resolved_part_edges.y_max.is_none() {
+        resolved_part_edges.y_max = Some(fallback_pre_bounds[3]);
+    }
 
     let mut x_zero = XZeroKind::StockCenter;
     let mut y_zero = YZeroKind::StockCenter;
@@ -1317,16 +1473,20 @@ pub fn resolve_mill3_xy_datum(
             let use_part_x = if is_left {
                 (wp_bounds.reduced_from_prior && resolved_part_edges.x_min.is_some())
                     || prior_face_milled[0]
+                    || local_pre_machined[0]
             } else {
                 (wp_bounds.reduced_from_prior && resolved_part_edges.x_max.is_some())
                     || prior_face_milled[1]
+                    || local_pre_machined[1]
             };
             let use_part_y = if is_front {
                 (wp_bounds.reduced_from_prior && resolved_part_edges.y_min.is_some())
                     || prior_face_milled[2]
+                    || local_pre_machined[2]
             } else {
                 (wp_bounds.reduced_from_prior && resolved_part_edges.y_max.is_some())
                     || prior_face_milled[3]
+                    || local_pre_machined[3]
             };
             x_zero = match (is_left, use_part_x) {
                 (true, true) => XZeroKind::PartLeft,
@@ -1719,5 +1879,112 @@ setup "Op2 +Y" (axis: +Y) {
         assert_eq!(unres[0].field, "y_zero");
         assert_eq!(unres[0].edge, "part_front");
         assert_eq!(unres[0].canonical_face, "+Z (TOP)");
+    }
+
+    #[test]
+    fn pre_machined_token_parser_accepts_aliases_and_rejects_bogus() {
+        let all_bool = parse_pre_machined_val(&EvalVal::Bool(true)).unwrap();
+        assert_eq!(all_bool, PreMachinedFaces::all());
+
+        let none_bool = parse_pre_machined_val(&EvalVal::Bool(false)).unwrap();
+        assert!(!none_bool.any());
+
+        let all_str = parse_pre_machined_val(&EvalVal::Ident("ALL".into())).unwrap();
+        assert_eq!(all_str, PreMachinedFaces::all());
+
+        let sides = parse_pre_machined_val(&EvalVal::Ident("xy".into())).unwrap();
+        assert_eq!(sides.min, [true, true, false]);
+        assert_eq!(sides.max, [true, true, false]);
+
+        let aliases = parse_pre_machined_val(&EvalVal::List(vec![
+            EvalVal::Str("-X".into()),
+            EvalVal::Str("y_min".into()),
+            EvalVal::Ident("Back".into()),
+            EvalVal::Str("+z".into()),
+        ]))
+        .unwrap();
+        assert_eq!(aliases.min, [true, true, false]);
+        assert_eq!(aliases.max, [false, true, true]);
+
+        let err = parse_pre_machined_val(&EvalVal::List(vec![
+            EvalVal::Ident("left".into()),
+            EvalVal::Ident("bogus".into()),
+        ]))
+        .unwrap_err();
+        assert_eq!(err, vec!["bogus".to_string()]);
+    }
+
+    #[test]
+    fn pre_machined_stock_projects_through_3d_flips_and_preserves_prior_cuts() {
+        // Stock 120 x 100 x 80 -> canonical [-60,60] x [-50,50] x [-40,40].
+        // Declare canonical `left` (-X), `rear` (+Y), and `top` (+Z) as pre_machined.
+        // Setup 1 (+Z) faces +Z by 2.0mm -> canonical +Z moves to +38.0 (prior cut must win over raw +40.0!).
+        // Setup 2 (-Z, flip_front_to_back): local X = +canon X, local Y = -canon Y ->
+        //   local left (-X) = canon left (pre_machined -> -60.0),
+        //   local front (-Y) = canon rear (pre_machined -> -50.0),
+        //   local rear (+Y) = canon front (NOT pre_machined -> None!).
+        // Setup 3 (+Y, stand_back_up): local X = +canon X, local Y = -canon Z ->
+        //   local front (-Y) = canon top (machined by Op 1 face_mill -> -38.0, NOT -40.0!),
+        //   local rear (+Y) = canon bottom (NOT pre_machined -> None!).
+        let src = r#"
+clearnc v1
+program "PreMachinedFlip" {
+  flavor: mill_3axis
+  units: metric
+  material: "6061-T6" (95 HB)
+  author: engineer
+}
+stock { form: block, size: (120mm, 100mm, 80mm), pre_machined: [left, rear, top] }
+tools {
+  tool fm50 { pocket: 1, type: face_mill, dia: 50mm, flutes: 5, flute_len: 10mm, reach: 40mm }
+}
+setup "Op1 +Z" (axis: +Z) {
+  workholding { type: vise, jaw_top_z: -60mm }
+  datum { work_offset: "G54", x_zero: part_left, y_zero: part_rear, z_zero: finished_top_face }
+  safety { retract_z: 25mm, clearance_z: 2mm, cut_direction: climb }
+  step "Face +Z" {
+    face_mill { tool: fm50, from_z: 2.0mm, to_z: 0mm, step_down: 1.0mm, step_over: 65%, speed: 3000 rpm, feed: 900 mm/min, coolant: flood }
+  }
+}
+setup "Op2 -Z" (axis: -Z) {
+  workholding { type: vise, from_setup: 1, flip: "flip_front_to_back", jaw_top_z: -60mm }
+  datum { work_offset: "G55", x_zero: part_left, y_zero: part_front, z_zero: stock_top }
+  safety { retract_z: 25mm, clearance_z: 2mm, cut_direction: climb }
+  step "Face -Z" {
+    face_mill { tool: fm50, from_z: 0mm, to_z: -1.0mm, step_down: 1.0mm, step_over: 65%, speed: 3000 rpm, feed: 900 mm/min, coolant: flood }
+  }
+}
+setup "Op3 +Y" (axis: +Y) {
+  workholding { type: vise, from_setup: 1, flip: "stand_back_up", jaw_top_z: -80mm }
+  datum { work_offset: "G56", x_zero: part_left, y_zero: part_front, z_zero: stock_top }
+  safety { retract_z: 25mm, clearance_z: 2mm, cut_direction: climb }
+  step "Face +Y" {
+    face_mill { tool: fm50, from_z: 1.0mm, to_z: 0mm, step_down: 1.0mm, step_over: 65%, speed: 3000 rpm, feed: 900 mm/min, coolant: flood }
+  }
+}
+"#;
+        let prog = expand_src(src);
+
+        let f1 = resolve_mill3_xy_datum(&prog, &prog.setups[0]);
+        assert!(unresolved_part_datum_edges(&prog, &prog.setups[0]).is_empty());
+        assert!((f1.resolved_part_edges.x_min.unwrap() - (-60.0)).abs() < 1e-6);
+        assert_eq!(f1.resolved_part_edges.x_max, None);
+        assert_eq!(f1.resolved_part_edges.y_min, None);
+        assert!((f1.resolved_part_edges.y_max.unwrap() - 50.0).abs() < 1e-6);
+
+        let f2 = resolve_mill3_xy_datum(&prog, &prog.setups[1]);
+        assert!(unresolved_part_datum_edges(&prog, &prog.setups[1]).is_empty());
+        assert!((f2.resolved_part_edges.x_min.unwrap() - (-60.0)).abs() < 1e-6);
+        assert!((f2.resolved_part_edges.y_min.unwrap() - (-50.0)).abs() < 1e-6);
+        assert_eq!(f2.resolved_part_edges.y_max, None);
+
+        let f3 = resolve_mill3_xy_datum(&prog, &prog.setups[2]);
+        assert!(unresolved_part_datum_edges(&prog, &prog.setups[2]).is_empty());
+        assert!((f3.resolved_part_edges.x_min.unwrap() - (-60.0)).abs() < 1e-6);
+        assert!(
+            (f3.resolved_part_edges.y_min.unwrap() - (-38.0)).abs() < 1e-6,
+            "Prior Op 1 face_mill (+38.0 -> local -38.0) must win over pre_machined raw bound (-40.0), got {:?}",
+            f3.resolved_part_edges.y_min
+        );
     }
 }

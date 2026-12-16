@@ -771,4 +771,88 @@ test('ClearNCEditor folded earlier block + inline autocomplete later in file use
   assert.ok(editor.getValue().includes('tool rough_12'), 'folded tools block intact');
 });
 
+/* =========================================================================
+ * DATUM X_ZERO / Y_ZERO / CORNER / PRE_MACHINED AUTOCOMPLETE (v0.27.4)
+ * ========================================================================= */
+
+test('datum x_zero suggests stock_left/stock_right/part_left/part_right and excludes Y edges', () => {
+  const marked = `${BASE_HEADER}\nsetup "Op 1" (axis: +Z) {\n  datum { work_offset: "G54", x_zero: | }\n}`;
+  const { source, caret } = withCaret(marked);
+  const ctx = extractProgramContext(source);
+  const res = getCompletionsAtCaret(source, caret, FALLBACK_SCHEMA, ctx, { forceAll: true });
+  const names = res.items.map((it) => it.name);
+  for (const expected of ['stock_center', 'stock_left', 'stock_right', 'part_left', 'part_right', 'part_center', 'center', 'datum_bore']) {
+    assert.ok(names.includes(expected), `x_zero should suggest ${expected}, got [${names.join(', ')}]`);
+  }
+  assert.ok(!names.includes('part_front'), 'x_zero must not suggest Y-axis part_front');
+  assert.ok(!names.includes('stock_rear'), 'x_zero must not suggest Y-axis stock_rear');
+
+  const rPartLeft = completeAt(`${BASE_HEADER}\nsetup "Op 1" (axis: +Z) {\n  datum { work_offset: "G54", x_zero: part_l| }\n}`, 'part_left');
+  assert.ok(rPartLeft.edit.newValue.includes('x_zero: part_left }'));
+});
+
+test('datum y_zero suggests stock_front/stock_rear/part_front/part_rear and excludes X edges', () => {
+  const marked = `${BASE_HEADER}\nsetup "Op 1" (axis: +Z) {\n  datum { work_offset: "G54", y_zero: | }\n}`;
+  const { source, caret } = withCaret(marked);
+  const ctx = extractProgramContext(source);
+  const res = getCompletionsAtCaret(source, caret, FALLBACK_SCHEMA, ctx, { forceAll: true });
+  const names = res.items.map((it) => it.name);
+  for (const expected of ['stock_center', 'stock_front', 'stock_rear', 'part_front', 'part_rear', 'part_center', 'center', 'datum_bore']) {
+    assert.ok(names.includes(expected), `y_zero should suggest ${expected}, got [${names.join(', ')}]`);
+  }
+  assert.ok(!names.includes('part_left'), 'y_zero must not suggest X-axis part_left');
+  assert.ok(!names.includes('stock_right'), 'y_zero must not suggest X-axis stock_right');
+
+  const rPartFront = completeAt(`${BASE_HEADER}\nsetup "Op 1" (axis: +Z) {\n  datum { work_offset: "G54", y_zero: part_f| }\n}`, 'part_front');
+  assert.ok(rPartFront.edit.newValue.includes('y_zero: part_front }'));
+});
+
+test('mill_turn x_zero includes op1_front_face and y_zero includes shaft_centerline', () => {
+  const mtBase = 'clearnc v1\nprogram "MT" {\n  flavor: mill_turn\n  units: mm\n  material: "4140"\n}\n';
+  const rx = withCaret(`${mtBase}setup "Op 1" {\n  datum { work_offset: "G54", x_zero: | }\n}`);
+  const xNames = getCompletionsAtCaret(rx.source, rx.caret, FALLBACK_SCHEMA, extractProgramContext(rx.source), { forceAll: true }).items.map((i) => i.name);
+  assert.ok(xNames.includes('op1_front_face'), `mill_turn x_zero should include op1_front_face, got [${xNames.join(', ')}]`);
+
+  const ry = withCaret(`${mtBase}setup "Op 1" {\n  datum { work_offset: "G54", y_zero: | }\n}`);
+  const yNames = getCompletionsAtCaret(ry.source, ry.caret, FALLBACK_SCHEMA, extractProgramContext(ry.source), { forceAll: true }).items.map((i) => i.name);
+  assert.ok(yNames.includes('shaft_centerline'), `mill_turn y_zero should include shaft_centerline, got [${yNames.join(', ')}]`);
+});
+
+test('datum corner key + value completions and stock/datum pre_machined list face completions', () => {
+  // Key completions in datum and stock
+  const rCornerKey = completeAt(`${BASE_HEADER}\nsetup "Op 1" {\n  datum { work_offset: "G54", cor| }\n}`, 'corner');
+  assert.ok(rCornerKey.edit.newValue.includes('corner:  }'));
+
+  const rCornerVal = completeAt(`${BASE_HEADER}\nsetup "Op 1" {\n  datum { work_offset: "G54", corner: fr| }\n}`, 'front_left');
+  assert.ok(rCornerVal.edit.newValue.includes('corner: front_left }'));
+
+  const rStockPmKey = completeAt(`${BASE_HEADER}\nstock { form: block, size: (120mm, 80mm, 25mm), pre_| }`, 'pre_machined');
+  assert.ok(rStockPmKey.edit.newValue.includes('pre_machined:  }'));
+
+  const rDatumPmKey = completeAt(`${BASE_HEADER}\nsetup "Op 1" {\n  datum { work_offset: "G54", pre_| }\n}`, 'pre_machined');
+  assert.ok(rDatumPmKey.edit.newValue.includes('pre_machined:  }'));
+
+  // Value completions for stock.pre_machined
+  const pmVal = withCaret(`${BASE_HEADER}\nstock { form: block, pre_machined: | }`);
+  const pmNames = getCompletionsAtCaret(pmVal.source, pmVal.caret, FALLBACK_SCHEMA, extractProgramContext(pmVal.source), { forceAll: true }).items.map((i) => i.name);
+  assert.ok(pmNames.includes('all'), 'pre_machined should suggest all');
+  assert.ok(pmNames.includes('[left, front]'), 'pre_machined should suggest [left, front]');
+
+  // Inside list brackets: pre_machined: [|] suggests all 6 faces
+  const listEmpty = withCaret(`${BASE_HEADER}\nstock { form: block, pre_machined: [|] }`);
+  const listEmptyNames = getCompletionsAtCaret(listEmpty.source, listEmpty.caret, FALLBACK_SCHEMA, extractProgramContext(listEmpty.source), { forceAll: true }).items.map((i) => i.name);
+  assert.deepEqual(listEmptyNames, ['left', 'right', 'front', 'rear', 'top', 'bottom']);
+
+  // Inside list brackets with already-entered faces excluded: pre_machined: [left, front, |]
+  const listPartial = withCaret(`${BASE_HEADER}\nstock { form: block, pre_machined: [left, front, |] }`);
+  const listPartialNames = getCompletionsAtCaret(listPartial.source, listPartial.caret, FALLBACK_SCHEMA, extractProgramContext(listPartial.source), { forceAll: true }).items.map((i) => i.name);
+  assert.deepEqual(listPartialNames, ['right', 'rear', 'top', 'bottom']);
+
+  // Datum-level pre_machined list also excludes entered faces
+  const datumList = withCaret(`${BASE_HEADER}\nsetup "Op 1" {\n  datum { work_offset: "G54", pre_machined: [back, |] }\n}`);
+  const datumListNames = getCompletionsAtCaret(datumList.source, datumList.caret, FALLBACK_SCHEMA, extractProgramContext(datumList.source), { forceAll: true }).items.map((i) => i.name);
+  assert.ok(!datumListNames.includes('rear'), 'back alias should exclude rear');
+  assert.ok(datumListNames.includes('left') && datumListNames.includes('front'));
+});
+
 console.log(`\nAll ${passed} autocomplete & prefix-replacement tests passed!`);

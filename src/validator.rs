@@ -81,7 +81,7 @@ const STOCK_ALLOWED_KEYS: &[&str] = &[
     "length", "height", "thickness", "axis",
     "dovetail_height", "dovetail_angle", "allowance", "allowance_face", "allowance_top",
     "stick_out", "pre_bore", "bore", "from_program", "orientation", "part_length",
-    "top_z", "points", "vertices", "bulges",
+    "top_z", "points", "vertices", "bulges", "pre_machined",
 ];
 
 const MACHINE_ALLOWED_KEYS: &[&str] = &[
@@ -122,7 +122,7 @@ const WORKHOLDING_ALLOWED_KEYS: &[&str] = &[
 const DATUM_ALLOWED_KEYS: &[&str] = &[
     "work_offset", "work_offsets", "station_order", "xy_from_datum", "part_thickness", "x_zero",
     "y_zero", "z_zero", "z0", "z_shift", "c_zero", "origin", "shift", "g52_shift", "notes",
-    "instructions", "anchor", "corner", "pickup", "visual_margin",
+    "instructions", "anchor", "corner", "pickup", "visual_margin", "pre_machined",
 ];
 
 const SAFETY_ALLOWED_KEYS: &[&str] = &[
@@ -2383,6 +2383,22 @@ fn validate_blocks_and_tools(
     ] {
         if let Some(v) = prog.stock.get(k) {
             check_qty_unit_and_sign(v, allowed, sign, &format!("stock.{k}"), None, None, None, report);
+        }
+    }
+    if let Some(pm_val) = prog.stock.get("pre_machined") {
+        if let Err(bad_tokens) = crate::datum_frame::parse_pre_machined_val(pm_val) {
+            report.add_error(
+                "CNC-M15",
+                "invalid_pre_machined",
+                format!(
+                    "stock.pre_machined contains unrecognized face(s): {}. Expected true/false, all, xy/sides, or faces from: left (-x/x_min), right (+x/x_max), front (-y/y_min), rear/back (+y/y_max), top (+z/z_max), bottom (-z/z_min).",
+                    bad_tokens.join(", ")
+                ),
+                None,
+                None,
+                None,
+                Some("Example: `stock { form: block, size: (120mm, 80mm, 25mm), pre_machined: [left, front] }` or `pre_machined: all`."),
+            );
         }
     }
 
@@ -9319,6 +9335,24 @@ fn check_xy_datum(
             .flat_map(|st| &st.ops)
             .any(|op| matches!(op.kind.as_str(), "datum_pickup" | "locate_datum"));
 
+    // Validate `datum.pre_machined` if declared
+    if let Some(pm_val) = setup.datum.get("pre_machined") {
+        if let Err(bad_tokens) = crate::datum_frame::parse_pre_machined_val(pm_val) {
+            report.add_error(
+                "CNC-M15",
+                "invalid_pre_machined",
+                format!(
+                    "datum.pre_machined contains unrecognized face(s): {}. Expected true/false, all, xy/sides, or faces from: left (-x/x_min), right (+x/x_max), front (-y/y_min), rear/back (+y/y_max), top (+z/z_max), bottom (-z/z_min).",
+                    bad_tokens.join(", ")
+                ),
+                Some(setup.span),
+                Some(setup.title.as_str()),
+                None,
+                Some("Example: `datum { work_offset: \"G54\", x_zero: part_left, y_zero: part_front, pre_machined: [left, front] }` or declare `pre_machined` on `stock`."),
+            );
+        }
+    }
+
     // Validate `datum.pickup` (and `visual_margin`) if declared
     let pickup_res = crate::datum_frame::parse_pickup_mode(setup);
     if let Err(bad_pickup) = &pickup_res {
@@ -9432,6 +9466,7 @@ fn check_xy_datum(
         };
         let hint = format!(
             "Machine the {} face in an earlier setup (full-face `face_mill` or `profile_outside`), \
+             declare `pre_machined: [...]` on `stock` (or `datum`) if that face was already machined in an earlier separate program, \
              or use `{}: {}` / `{}: stock_center` if touching off raw stock.",
             unres.canonical_face, unres.field, raw_alt, unres.field
         );
