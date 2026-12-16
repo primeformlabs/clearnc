@@ -511,9 +511,24 @@ impl Mill3Envelope {
             args.push("--flute-len".into());
             args.push(fmt_um_mm(self.flute_len_um));
         }
-        for ko in &self.keep_outs {
-            args.push("--keep-out".into());
-            args.push(ko.to_cli_spec());
+        if !self.stage_keep_outs.is_empty() {
+            args.push("--stage-count".into());
+            args.push(self.stage_keep_outs.len().to_string());
+            for (stage_idx, boxes) in self.stage_keep_outs.iter().enumerate() {
+                for ko in boxes {
+                    args.push("--stage-keep-out".into());
+                    args.push(format!("{stage_idx}:{}", ko.to_cli_spec()));
+                }
+            }
+            if self.base_clearance_z_um < self.clearance_z_um {
+                args.push("--base-clearance-z".into());
+                args.push(fmt_um_mm(self.base_clearance_z_um));
+            }
+        } else {
+            for ko in &self.keep_outs {
+                args.push("--keep-out".into());
+                args.push(ko.to_cli_spec());
+            }
         }
         args
     }
@@ -528,13 +543,19 @@ impl Mill3Envelope {
         } else {
             String::new()
         };
+        let stage_str = if self.stage_keep_outs.len() > 1 {
+            format!(", stages={}", self.stage_keep_outs.len())
+        } else {
+            String::new()
+        };
         format!(
-            "dialect={}, retract_z={}mm, clearance_z={}mm, vise_z={}mm, keep_outs={}{}",
+            "dialect={}, retract_z={}mm, clearance_z={}mm, vise_z={}mm, keep_outs={}{}{}",
             self.dialect.cli_str(),
             fmt_um_mm(self.retract_z_um),
             fmt_um_mm(self.clearance_z_um),
             fmt_um_mm(self.vise_z_um),
             self.keep_outs.len(),
+            stage_str,
             holder_str
         )
     }
@@ -1045,6 +1066,39 @@ fn build_mill3_envelope(
                     z_max: mm_to_um(sup.z_top),
                 });
             }
+            // Manual `clamp_swap { release_clamps: [...] }` transitions: construct per-stage
+            // keep-out lists so both Lean 4 and WASM Safety Gate drop released clamps after M00.
+            let clamp_swaps: Vec<&crate::expander::ExpandedOp> = setup
+                .steps
+                .iter()
+                .flat_map(|st| st.ops.iter())
+                .filter(|op| op.kind == "clamp_swap")
+                .collect();
+            if !clamp_swaps.is_empty() && !keep_outs.is_empty() {
+                let mut active = keep_outs.clone();
+                stage_keep_outs.push(active.clone());
+                for swap_op in clamp_swaps {
+                    match swap_op.fields.get("release_clamps") {
+                        Some(EvalVal::List(items)) => {
+                            let rel: Vec<String> = items
+                                .iter()
+                                .filter_map(EvalVal::as_str)
+                                .map(str::to_string)
+                                .collect();
+                            active.retain(|b| {
+                                !rel.iter().any(|r| {
+                                    b.name == *r || b.name == format!("{r}_stud")
+                                })
+                            });
+                        }
+                        Some(v) if v.as_str() == Some("all") => {
+                            active.clear();
+                        }
+                        _ => {}
+                    }
+                    stage_keep_outs.push(active.clone());
+                }
+            }
         }
     }
     Mill3Envelope {
@@ -1323,6 +1377,11 @@ pub fn invariants_for_flavor(flavor: &str) -> Vec<VerifiedInvariant> {
                 theorem: "mill3_soundness_pr26_31_guards".into(),
                 module: "ClearNCProofs.SafetyGate".into(),
                 summary: "Per-dialect isolation, Siemens TRANS cancel, tap-before-drill prerequisite & degenerate-arc rejection".into(),
+            },
+            VerifiedInvariant {
+                theorem: "mill3_soundness_multistage_keepouts".into(),
+                module: "ClearNCProofs.SafetyGate".into(),
+                summary: "Stage-aware M00 clamp-swap transitions enforce active stage keep-outs across rapids, arcs & tool holder".into(),
             },
         ],
         "mill_5axis" => vec![
@@ -2918,7 +2977,9 @@ fn check_mill3_wasm(env: &Mill3Envelope, gcode: &str) -> Result<usize, GateRejec
                 .copied()
                 .unwrap_or("")
                 .to_ascii_uppercase();
-            if line_txt.contains("CLAMP SWAP") && stage_idx + 1 < env.stage_keep_outs.len() {
+            if (line_txt.contains("CLAMP") || line_txt.contains("STAGE"))
+                && stage_idx + 1 < env.stage_keep_outs.len()
+            {
                 stage_idx += 1;
             }
         }

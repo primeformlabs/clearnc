@@ -171,6 +171,7 @@ structure RichBlock where
   siemensCycleDepth : Option Micron := none
   transOn           : Bool := false
   transOff          : Bool := false
+  isStageSwap       : Bool := false
   unknownCmds       : List String := []
   deriving Repr, DecidableEq
 
@@ -201,6 +202,7 @@ def RichBlock.toLatheMill3 (rb : RichBlock) : Block :=
     siemensCycleDepth := rb.siemensCycleDepth
     transOn := rb.transOn
     transOff := rb.transOff
+    isStageSwap := rb.isStageSwap
     unknownCmds := rb.unknownCmds }
 
 def RichBlock.toMill5 (rb : RichBlock) : Mill5Block :=
@@ -461,7 +463,12 @@ def parseGcodeLine (lineNo : Nat) (raw : String) : RichBlock :=
       parseWordsFuel (chars.length + 1) chars { lineNo := lineNo, supa := true }
     else
       let chars := cleaned.toList
-      parseWordsFuel (chars.length + 1) chars { lineNo := lineNo }
+      let parsed := parseWordsFuel (chars.length + 1) chars { lineNo := lineNo }
+      let rawUpper := raw.toUpper
+      let stageSwap :=
+        parsed.mCodes.contains 0 &&
+        ((rawUpper.splitOn "CLAMP").length > 1 || (rawUpper.splitOn "STAGE").length > 1)
+      { parsed with isStageSwap := stageSwap }
 
 /-- Section of G-code (supports both single programs and `=== setup_N ===` multi-setup streams). -/
 structure ProgramSection where
@@ -537,6 +544,65 @@ def parseKeepOutArg (spec : String) : Option KeepOutBox :=
       | _, _, _, _, _, _ => none
     | _ => none
   | _ => none
+
+/-- Parse 5- or 6-coordinate keep-out bounds (`xmin,xmax,ymin,ymax,ztop` or `xmin,xmax,ymin,ymax,zmin,zmax`). -/
+def parseKeepOutCoords (name coordsStr : String) : Option KeepOutBox :=
+  match coordsStr.splitOn "," with
+  | [sx1, sx2, sy1, sy2, sz1, sz2] =>
+    match parseMicrons sx1, parseMicrons sx2,
+          parseMicrons sy1, parseMicrons sy2,
+          parseMicrons sz1, parseMicrons sz2 with
+    | some x1, some x2, some y1, some y2, some z1, some z2 =>
+      some { name := name, xMin := x1, xMax := x2, yMin := y1, yMax := y2, zMin := z1, zMax := z2 }
+    | _, _, _, _, _, _ => none
+  | [sx1, sx2, sy1, sy2, szTop] =>
+    match parseMicrons sx1, parseMicrons sx2,
+          parseMicrons sy1, parseMicrons sy2,
+          parseMicrons szTop with
+    | some x1, some x2, some y1, some y2, some z2 =>
+      some { name := name, xMin := x1, xMax := x2, yMin := y1, yMax := y2, zMin := 0, zMax := z2 }
+    | _, _, _, _, _ => none
+  | _ => none
+
+/-- Parse a stage-scoped keep-out specification:
+    - `<stageIdx>:<name>:<xmin>,<xmax>,<ymin>,<ymax>,<zmin>,<zmax>`
+    - `<stageIdx>:<name>:<xmin>,<xmax>,<ymin>,<ymax>,<ztop>` (with `zmin = 0`)
+    - `<stageIdx>:<xmin>,<xmax>,<ymin>,<ymax>,<ztop>` (with auto-name and `zmin = 0`) -/
+def parseStageKeepOutArg (spec : String) : Option (Nat × KeepOutBox) :=
+  match spec.splitOn ":" with
+  | [idxStr, name, coordsStr] =>
+    match parseIntVal idxStr with
+    | some idx =>
+      if idx ≥ 0 then
+        (parseKeepOutCoords name coordsStr).map (fun box => (idx.toNat, box))
+      else none
+    | none => none
+  | [idxStr, coordsStr] =>
+    match parseIntVal idxStr with
+    | some idx =>
+      if idx ≥ 0 then
+        let stIdx := idx.toNat
+        (parseKeepOutCoords s!"stage_{stIdx}_clamp" coordsStr).map (fun box => (stIdx, box))
+      else none
+    | none => none
+  | _ => none
+
+/-- Pad `stages` with empty keep-out lists so `stages.length >= n`. -/
+def ensureStageCount (stages : List (List KeepOutBox)) (n : Nat) : List (List KeepOutBox) :=
+  if stages.length ≥ n then stages
+  else stages ++ List.replicate (n - stages.length) []
+
+/-- Append `box` to slot `idx` of `stages` (expanding with empty slots as needed). -/
+def addStageKeepOut (stages : List (List KeepOutBox)) (idx : Nat) (box : KeepOutBox) :
+    List (List KeepOutBox) :=
+  let padded := ensureStageCount stages (idx + 1)
+  let rec updateAt (k : Nat) : List (List KeepOutBox) → List (List KeepOutBox)
+    | [] => []
+    | xs :: rest =>
+      match k with
+      | 0      => (xs ++ [box]) :: rest
+      | k' + 1 => xs :: updateAt k' rest
+  updateAt idx padded
 
 def parseArgsLoop (cfg : CliConfig) : List String → Except String CliConfig
   | [] => .ok cfg
@@ -713,6 +779,13 @@ def parseArgsLoop (cfg : CliConfig) : List String → Except String CliConfig
           mill5Cfg := { cfg.mill5Cfg with clearanceZ := z } }
         rest
     | none => .error s!"Invalid --clearance-z value '{v}'."
+  | "--base-clearance-z" :: v :: rest =>
+    match parseMicrons v with
+    | some z =>
+      parseArgsLoop
+        { cfg with mill3Cfg := { cfg.mill3Cfg with baseClearanceZ := some z } }
+        rest
+    | none => .error s!"Invalid --base-clearance-z value '{v}'."
   | "--safe-rotary-z" :: v :: rest =>
     match parseMicrons v with
     | some z =>
@@ -831,6 +904,27 @@ def parseArgsLoop (cfg : CliConfig) : List String → Except String CliConfig
           millTurnCfg := { cfg.millTurnCfg with keepOuts := cfg.millTurnCfg.keepOuts ++ [box] } }
         rest
     | none => .error s!"Invalid --keep-out spec '{spec}' (expected name:xmin,xmax,ymin,ymax,zmin,zmax)."
+  | "--stage-count" :: v :: rest =>
+    match parseIntVal v with
+    | some n =>
+      if n ≥ 0 then
+        parseArgsLoop
+          { cfg with
+            mill3Cfg := { cfg.mill3Cfg with
+              stageKeepOuts := ensureStageCount cfg.mill3Cfg.stageKeepOuts n.toNat } }
+          rest
+      else
+        .error s!"Invalid --stage-count value '{v}' (expected non-negative integer)."
+    | none => .error s!"Invalid --stage-count value '{v}'."
+  | "--stage-keep-out" :: spec :: rest =>
+    match parseStageKeepOutArg spec with
+    | some (stIdx, box) =>
+      parseArgsLoop
+        { cfg with
+          mill3Cfg := { cfg.mill3Cfg with
+            stageKeepOuts := addStageKeepOut cfg.mill3Cfg.stageKeepOuts stIdx box } }
+        rest
+    | none => .error s!"Invalid --stage-keep-out spec '{spec}' (expected <stageIdx>:[name:]xmin,xmax,ymin,ymax,[zmin,]zmax)."
   | "-" :: rest => parseArgsLoop { cfg with filePath := none } rest
   | arg :: rest =>
     if arg.startsWith "--" then
@@ -1137,6 +1231,9 @@ def printUsage : IO Unit := do
   IO.println ""
   IO.println "Shared options:"
   IO.println "  --keep-out <name:xmin,xmax,ymin,ymax,zmin,zmax>   Add 3D keep-out box (mm)"
+  IO.println "  --stage-count <N>                                 Declare N workholding stages for mill3"
+  IO.println "  --stage-keep-out <idx:[name:]x1,x2,y1,y2,[z1,]z2> Add stage-scoped 3D keep-out box for mill3 (mm)"
+  IO.println "  --base-clearance-z <mm>                           Lowered clearance Z after final stage faces stockTopZ"
   IO.println "  --verify-tool-setup                               Verify Companion Tool Setup NC invariants"
   IO.println "  --tool-slot <station[:offset]>                    Add expected ToolSlot for --verify-tool-setup"
 
@@ -1280,7 +1377,7 @@ def main (args : List String) : IO UInt32 := do
   | .mill3 =>
     IO.println s!"Mode:             mill3 ({fmtMill3Dialect cfg.mill3Cfg.dialect})"
     IO.println s!"Sections Checked: {sections.length} ({totalBlocks} NC blocks verified)"
-    IO.println s!"Safety Envelope:  retract_z={cfg.mill3Cfg.retractZ}um, clearance_z={cfg.mill3Cfg.clearanceZ}um, vise_z={cfg.mill3Cfg.viseJawTopZ}um, keep_outs={cfg.mill3Cfg.keepOuts.length}"
+    IO.println s!"Safety Envelope:  retract_z={cfg.mill3Cfg.retractZ}um, clearance_z={cfg.mill3Cfg.clearanceZ}um, vise_z={cfg.mill3Cfg.viseJawTopZ}um, keep_outs={cfg.mill3Cfg.keepOuts.length}, stages={cfg.mill3Cfg.stageKeepOuts.length}"
     IO.println "Proven Theorems (ClearNCProofs.SafetyGate, zero sorry, standard axioms):"
     IO.println "  [PROVED] mill3_soundness_rapid_safety           : Entire 3D G00 rapid segment clears vise/clamps mid-flight & clearance"
     IO.println "  [PROVED] mill3_soundness_no_g68_leak_tool_change: G68 coordinate rotation never leaked across M06; Z home enforced"
@@ -1292,6 +1389,7 @@ def main (args : List String) : IO UInt32 := do
     IO.println "  [PROVED] mill3_soundness_comp_and_tap_safety    : Cutter comp avoids arcs/leaks; rigid tapping excludes smoothing & comp"
     IO.println "  [PROVED] mill3_soundness_holder_clearance       : Stepped tool-holder tier clears all configured 3D keep-out boxes"
     IO.println "  [PROVED] mill3_soundness_pr26_31_guards         : Dialect isolation, TRANS cancel, tap-before-drill & degenerate-arc safety"
+    IO.println "  [PROVED] mill3_soundness_multistage_keepouts    : Per-stage M00 clamp-swap keep-out clearance & monotonic stage tracking"
   | .mill5 =>
     IO.println s!"Mode:             mill5 ({fmtMill5Dialect cfg.mill5Cfg.dialect})"
     IO.println s!"Sections Checked: {sections.length} ({totalBlocks} NC blocks verified)"

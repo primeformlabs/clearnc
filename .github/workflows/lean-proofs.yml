@@ -115,6 +115,8 @@ jobs:
           #print axioms ClearNCProofs.SafetyGate.mill3_soundness_holder_clearance
           #print axioms ClearNCProofs.SafetyGate.mill3_soundness_fail_closed
           #print axioms ClearNCProofs.SafetyGate.mill3_soundness_pr26_31_guards
+          #print axioms ClearNCProofs.SafetyGate.mill3_stage_index_monotonic
+          #print axioms ClearNCProofs.SafetyGate.mill3_soundness_multistage_keepouts
           #print axioms ClearNCProofs.SafetyGate.KeepOutBox.segmentIntersectsB_eq_false_implies_clears
           #print axioms ClearNCProofs.SafetyGate.arcConsistentIntB_eq_true_implies_consistent
           #print axioms ClearNCProofs.SafetyGate.KeepOutBox.arcIntersectsB_eq_false_implies_clears
@@ -128,6 +130,10 @@ jobs:
           #print axioms ClearNCProofs.SafetyGate.mill3_rejects_siemens_g52_dialect_command
           #print axioms ClearNCProofs.SafetyGate.mill3_rejects_trans_active_at_end
           #print axioms ClearNCProofs.SafetyGate.mill3_rejects_degenerate_full_circle_arc
+          #print axioms ClearNCProofs.SafetyGate.mill3_accepts_multistage_swap_clears_removed_clamp_witness
+          #print axioms ClearNCProofs.SafetyGate.mill3_rejects_stage0_rapid_into_stage0_clamp
+          #print axioms ClearNCProofs.SafetyGate.mill3_rejects_stage1_rapid_into_stage1_clamp
+          #print axioms ClearNCProofs.SafetyGate.mill3_non_swap_m00_preserves_stage0_clamps
           #print axioms ClearNCProofs.SafetyGateMill5.hasPriorMill5HoleB_eq_true_iff
           #print axioms ClearNCProofs.SafetyGateMill5.mill5_soundness_master
           #print axioms ClearNCProofs.SafetyGateMill5.mill5_soundness_rotary_index_safety
@@ -258,7 +264,9 @@ jobs:
           ./target/debug/clearnc certify examples/drive_hub_integrex_i200st.cnc --controller okuma_multus_u3000
           ./target/debug/clearnc certify examples/intent_only_manifold_mill3.cnc
           ./target/debug/clearnc certify examples/intent_only_shaft_lathe.cnc
-          CLEARNC_CERTIFY_BIN=./proofs/.lake/build/bin/clearnc-certify cargo test --test advanced_cam_integration --test turning_auto_params
+          ./target/debug/clearnc certify examples/clamp_swap_plate_mill3.cnc --require-lean4
+          ./target/debug/clearnc certify examples/mocha01_bedplate_multistage_mill3.cnc --require-lean4
+          CLEARNC_CERTIFY_BIN=./proofs/.lake/build/bin/clearnc-certify cargo test --test advanced_cam_integration --test turning_auto_params --test issue40_shopfloor_fixes --test lean_multistage_certification
 
       - name: Verify crash-injected G-code mutations are rejected
         run: |
