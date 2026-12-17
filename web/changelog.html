@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.27.4" />
+  <link rel="stylesheet" href="./landing.css?v=0.27.5" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.27.4</span>
+        <span class="brand-tag">v0.27.5</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.27.4
+            Release Notes &middot; ClearNC v0.27.5
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -83,7 +83,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 77 of 77 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 78 of 78 releases</span>
         </div>
       </div>
     </section>
@@ -125,8 +125,38 @@
           </article>
           -->
 
-          <!-- ===== v0.27.4 (LATEST): Tubular Remaining-Stock Safety, Pre-Machined Setup-1 Datums & Axis-Aware Studio Autocomplete ===== -->
-          <article id="v0.27.4" class="release-entry latest" data-categories="language gcode sim">
+          <!-- ===== v0.27.5 (LATEST): Automatic Drill-then-Enlarge for Bores (#83) & Entry Pilot Drills for Narrow Closed Slots (#84) ===== -->
+          <article id="v0.27.5" class="release-entry latest" data-categories="language gcode sim">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.27.5" target="_blank" rel="noopener noreferrer">v0.27.5</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 17, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-language">Drill-then-Enlarge</span>
+                <span class="release-tag tag-gcode">Slot Entry Pilots</span>
+                <span class="release-tag tag-sim">Blind &amp; Through Guards</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Automatic Drilling Strategies (#83 &amp; #84)</span>
+                  <h2>Automatic Drill-then-Enlarge for Helical Bores &amp; Open-Air Entry Pilot Drills for Narrow Closed Slots</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge added">Added</span><span><strong>Automatic Drill-then-Enlarge on <code>bore</code> &amp; <code>circle_mill</code> (#83):</strong> Using <code>tools: auto</code> (or <code>tools: [...]</code>) on bores &ge; 5 mm deep automatically selects the largest safe owned twist drill or indexable U-drill, prepends a compatible <code>spot_drill</code> when needed for twist drills (never for U-drills), passes <code>pilot_dia</code> into helical enlargement, and appends a wear-compensated finish pass when <code>finish: true</code> is requested &mdash; skipping pilot drilling automatically whenever cycle-time savings do not beat the tool-change penalty or a prior coaxial pilot already exists.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Blind Flat-Bottom &amp; Through-Hole Clearance Guards:</strong> Pilot drills on blind bores and slots stop strictly &ge; 0.20 mm above <code>z_bottom</code> (accounting for point cone angle) with automatic inner center-cone cleanup on large blind bores so floors mill 100% flat with zero drill dimple; through-holes strictly enforce <code>max_drill_tip_z</code>, modeled under-part parallels/risers, parallel tops, and stock-bottom breakthrough limits.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Automatic Open-Air Entry Pilot Drills for Narrow Closed Slots (#84):</strong> Closed slots where cutter diameter exceeds 70% of slot width using <code>entry: auto</code> or <code>tools: auto</code> now pre-drill a wall-cleared (&ge; 0.25 mm/side) entry pilot at an unobstructed centerline point clear of under-supports, plunge cleanly into the cleared pilot, preserve strict <code>spot_drill &rarr; drill &rarr; slot</code> batch ordering, and ramp gently for non-center-cutting floor passes below the blind drill cone &mdash; while never overriding explicit <code>ramp</code>/<code>helix</code>/<code>plunge</code> entries, open-edge slots, or wide slots.</span></li>
+                <li><span class="change-badge verified">Verified</span><span>Full verification across Rust library &amp; integration suites (including 8 new #83/#84 end-to-end physics, gouge, clearance, and Exact 3D tests), Studio multi-tool UI tests, and zero-import <code>v0.27.5</code> WASM bundle verification.</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html">Open ClearNC Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.27.4: Tubular Remaining-Stock Safety, Pre-Machined Setup-1 Datums & Axis-Aware Studio Autocomplete ===== -->
+          <article id="v0.27.4" class="release-entry" data-categories="language gcode sim">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.27.4" target="_blank" rel="noopener noreferrer">v0.27.4</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 16, 2026</span>
@@ -139,7 +169,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; Tubular Stock Carryover, Pre-Machined Faces &amp; Studio Datum Autocomplete</span>
+                  <span class="release-kicker">Tubular Stock Carryover, Pre-Machined Faces &amp; Studio Datum Autocomplete</span>
                   <h2>Tubular Remaining-Stock Crash Fix, Pre-Machined Setup-1 Part Datums (<code>pre_machined</code>) &amp; Axis-Aware Datum Autocomplete</h2>
                 </div>
               </div>
@@ -3048,7 +3078,7 @@
           <span class="brand">
             <span>ClearNC</span>
           </span>
-          <span>v0.27.4 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
+          <span>v0.27.5 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
         </div>
 
         <div class="footer-links">
@@ -3063,6 +3093,6 @@
     </div>
   </footer>
 
-  <script src="./landing.js?v=0.27.4"></script>
+  <script src="./landing.js?v=0.27.5"></script>
 </body>
 </html>
