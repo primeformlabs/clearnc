@@ -966,6 +966,7 @@ pub fn compile_lathe_with_options(
                 }
 
                 // Spindle & coolant
+                let mut op_spindle_rpm: Option<f64> = None;
                 if let Some(sp) = op.fields.get("speed").and_then(EvalVal::as_qty) {
                     let is_centerline_op = matches!(
                         op.kind.as_str(),
@@ -982,7 +983,27 @@ pub fn compile_lathe_with_options(
                         let mounting = resolve_tool_mounting(tool, default_mounting);
                         required_spindle_dir(headstock, turret, hand, mounting)
                     };
-                    if sp.dimension == Dimension::SurfaceSpeed {
+                    if op.kind == "tap" && sp.dimension == Dimension::SurfaceSpeed {
+                        let major_dia = op
+                            .fields
+                            .get("spec")
+                            .or_else(|| tool.get("spec"))
+                            .and_then(EvalVal::as_str)
+                            .and_then(parse_iso_metric)
+                            .map(|(d, _)| d)
+                            .unwrap_or_else(|| q_or(tool.get("dia"), 10.0))
+                            .max(0.5);
+                        let resolved_rpm = ((1000.0 * sp.value) / (std::f64::consts::PI * major_dia))
+                            .clamp(1.0, max_rpm)
+                            .round();
+                        op_spindle_rpm = Some(resolved_rpm);
+                        moves.push(Move {
+                            kind: "spindle".into(),
+                            spindle_rpm: Some(resolved_rpm),
+                            spindle_dir: Some(sdir.into()),
+                            ..base.clone()
+                        });
+                    } else if sp.dimension == Dimension::SurfaceSpeed {
                         moves.push(Move {
                             kind: "spindle".into(),
                             surface_speed_m_min: Some(sp.value),
@@ -991,6 +1012,7 @@ pub fn compile_lathe_with_options(
                             ..base.clone()
                         });
                     } else if sp.dimension == Dimension::SpindleSpeed {
+                        op_spindle_rpm = Some(sp.value);
                         moves.push(Move {
                             kind: "spindle".into(),
                             spindle_rpm: Some(sp.value),
@@ -2140,20 +2162,39 @@ pub fn compile_lathe_with_options(
                             dmeta["z_start_mm"] = json!(front_z);
                             dmeta["z_bottom_mm"] = json!(z_bottom);
                         }
-                        let ckind = if op.kind == "tap" {
-                            "cycle_tap"
+                        let (ckind, cycle_feed, cycle_fmode) = if op.kind == "tap" {
+                            let spec = op
+                                .fields
+                                .get("spec")
+                                .or_else(|| tool.get("spec"))
+                                .and_then(EvalVal::as_str)
+                                .unwrap_or("");
+                            let pitch = parse_iso_metric(spec)
+                                .map(|(_, p)| p)
+                                .unwrap_or_else(|| {
+                                    if fmode == "mm_rev" {
+                                        feed
+                                    } else if let Some(rpm) = op_spindle_rpm.filter(|&r| r > 1.0) {
+                                        (feed / rpm * 1000.0).round() / 1000.0
+                                    } else {
+                                        1.0
+                                    }
+                                });
+                            dmeta["pitch_mm"] = json!(pitch);
+                            ("cycle_tap", pitch, "mm_rev".to_string())
                         } else if peck > 0.0 {
-                            "cycle_peck"
+                            ("cycle_peck", feed, fmode.clone())
                         } else {
-                            "cycle_drill"
+                            ("cycle_drill", feed, fmode.clone())
                         };
                         moves.push(Move { kind: "rapid".into(), dia: Some(0.0), z: Some(front_clr_z), ..base.clone() });
                         moves.push(Move {
                             kind: ckind.into(),
                             dia: Some(0.0),
                             z: Some(z_bottom),
-                            feed: Some(feed),
-                            feed_mode: Some(fmode.clone()),
+                            feed: Some(cycle_feed),
+                            feed_mode: Some(cycle_fmode),
+                            spindle_rpm: if op.kind == "tap" { op_spindle_rpm } else { None },
                             meta: dmeta,
                             ..base.clone()
                         });

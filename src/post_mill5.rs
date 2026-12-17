@@ -1581,6 +1581,20 @@ pub fn post_mill5_with_tooling_map(
                             }
                         }
                         "cycle_tap" => {
+                            let rpm = mv
+                                .spindle_rpm
+                                .or_else(|| mv.meta["rpm"].as_f64())
+                                .map(|v| v.round() as i64)
+                                .unwrap_or(active_rpm);
+                            let pitch = mv.meta["pitch_mm"]
+                                .as_f64()
+                                .unwrap_or_else(|| feed / (rpm.max(1) as f64));
+                            let peck = mv.meta["peck_mm"].as_f64().unwrap_or(0.0);
+                            let q_word = if peck > 0.0 {
+                                format!(" Q{}", fmt_num(peck))
+                            } else {
+                                String::new()
+                            };
                             if is_okuma || machine.options.rigid_tap_style == RigidTapStyle::OkumaG284 {
                                 lines.push(format!(
                                     "G284 X{} Y{} Z{} R{} F{} M53",
@@ -1591,22 +1605,69 @@ pub fn post_mill5_with_tooling_map(
                                     fmt_num(feed)
                                 ));
                             } else {
-                                if !is_siemens && machine.options.rigid_tap_style != RigidTapStyle::HaasDirectG84 {
-                                    let rpm = mv
-                                        .spindle_rpm
-                                        .or_else(|| mv.meta["rpm"].as_f64())
-                                        .map(|v| v.round() as i64)
-                                        .unwrap_or(active_rpm);
-                                    lines.push(format!("M29 S{rpm}"));
+                                match machine.options.rigid_tap_style {
+                                    RigidTapStyle::MitsubishiCommaR1 => {
+                                        lines.push(format!(
+                                            "G99 G84 X{} Y{} Z{} R{}{q_word} F{} ,R1 S{rpm} ,S{rpm}",
+                                            fmt_num(px),
+                                            fmt_num(py),
+                                            fmt_num(pz),
+                                            fmt_num(r_pl),
+                                            fmt_num(pitch)
+                                        ));
+                                    }
+                                    RigidTapStyle::BrotherG77 => {
+                                        lines.push(format!(
+                                            "G99 G77 X{} Y{} Z{} R{} I{}{q_word} S{rpm}",
+                                            fmt_num(px),
+                                            fmt_num(py),
+                                            fmt_num(pz),
+                                            fmt_num(r_pl),
+                                            fmt_num(pitch)
+                                        ));
+                                    }
+                                    RigidTapStyle::SiemensCycle84 => {
+                                        if let Some((call, _, _)) =
+                                            crate::post_mill3::siemens_drill_cycle(mv, pz, active_rpm)
+                                        {
+                                            lines.push(format!("G00 X{} Y{}", fmt_num(px), fmt_num(py)));
+                                            lines.push(call);
+                                            modal.reset();
+                                            continue;
+                                        }
+                                        lines.push(format!(
+                                            "G99 G84 X{} Y{} Z{} R{}{q_word} F{}",
+                                            fmt_num(px),
+                                            fmt_num(py),
+                                            fmt_num(pz),
+                                            fmt_num(r_pl),
+                                            fmt_num(feed)
+                                        ));
+                                    }
+                                    RigidTapStyle::HaasDirectG84 => {
+                                        lines.push(format!(
+                                            "G99 G84 X{} Y{} Z{} R{}{q_word} F{}",
+                                            fmt_num(px),
+                                            fmt_num(py),
+                                            fmt_num(pz),
+                                            fmt_num(r_pl),
+                                            fmt_num(feed)
+                                        ));
+                                    }
+                                    RigidTapStyle::FanucM29 | RigidTapStyle::OkumaG284 => {
+                                        if !is_siemens {
+                                            lines.push(format!("M29 S{rpm}"));
+                                        }
+                                        lines.push(format!(
+                                            "G99 G84 X{} Y{} Z{} R{}{q_word} F{}",
+                                            fmt_num(px),
+                                            fmt_num(py),
+                                            fmt_num(pz),
+                                            fmt_num(r_pl),
+                                            fmt_num(feed)
+                                        ));
+                                    }
                                 }
-                                lines.push(format!(
-                                    "G99 G84 X{} Y{} Z{} R{} F{}",
-                                    fmt_num(px),
-                                    fmt_num(py),
-                                    fmt_num(pz),
-                                    fmt_num(r_pl),
-                                    fmt_num(feed)
-                                ));
                             }
                         }
                         _ => {}

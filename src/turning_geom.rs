@@ -1905,6 +1905,39 @@ pub fn estimate_milling_power_kw(
         / (60_000_000.0 * eff)
 }
 
+/// Estimate required rigid-tapping spindle motor power (kW) and volumetric MRR (cm³/min)
+/// for cutting an ISO 60° internal metric thread into a pre-drilled minor-diameter pilot hole.
+///
+/// Geometry:
+/// - ISO minor diameter $D_1 = D - 1.082532 P$, mean thread diameter $D_m = D - 0.541266 P$.
+/// - Axial trapezoidal 60° thread groove area:
+///   $A_{\text{groove}} = \frac{0.75 P + 0.125 P}{2} \cdot 0.541266 P = 0.236804 P^2$.
+/// - Volume removed per revolution: $V_{\text{rev}} = \pi D_m A_{\text{groove}}$ ($\text{mm}^3/\text{rev}$).
+/// - $\text{MRR} = V_{\text{rev}} \cdot N / 1000$ ($\text{cm}^3/\text{min}$).
+/// - Cutting power includes a 1.85× tapping factor (`K_tap`) accounting for thin-chip Kienzle
+///   size effect on chamfer teeth, flank/land friction, and flute chip-evacuation drag:
+///   $P_{\text{kW}} = (K_c \cdot K_{\text{tap}} \cdot V_{\text{rev}} \cdot N) / (60 \times 10^6 \cdot \eta)$.
+pub fn estimate_tapping_power_and_mrr(
+    kc_n_mm2: f64,
+    major_dia_mm: f64,
+    pitch_mm: f64,
+    rpm: f64,
+    efficiency: f64,
+) -> (f64, f64) {
+    const TAP_FRICTION_FACTOR: f64 = 1.85;
+    let eff = efficiency.clamp(0.4, 1.0);
+    let d = major_dia_mm.max(0.5);
+    let p = pitch_mm.max(0.2);
+    let n = rpm.max(0.0);
+    let d_mean = (d - 0.541266 * p).max(d * 0.5);
+    let groove_area_mm2 = 0.236804 * p * p;
+    let vol_per_rev_mm3 = std::f64::consts::PI * d_mean * groove_area_mm2;
+    let mrr_cm3_min = (vol_per_rev_mm3 * n) / 1000.0;
+    let power_kw =
+        (kc_n_mm2.max(0.0) * TAP_FRICTION_FACTOR * vol_per_rev_mm3 * n) / (60_000_000.0 * eff);
+    (power_kw, mrr_cm3_min)
+}
+
 /// Theoretical turned surface roughness $R_a$ in micrometers: $R_a \approx \frac{f^2}{32 r_\varepsilon} \times 1000$.
 pub fn theoretical_turning_ra_um(feed_mm_rev: f64, nose_rad_mm: f64) -> f64 {
     if nose_rad_mm <= 1e-4 {

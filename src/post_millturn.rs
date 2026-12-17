@@ -868,6 +868,9 @@ pub fn post_millturn_for_machine(
                         let fword = mv.feed.map(|f| format!(" F{}", fmt_num(f))).unwrap_or_default();
                         if mv.kind == "cycle_tap" {
                             modal.restore_turn_per_rev(&mut lines, "G99");
+                            if let Some(rpm) = mv.spindle_rpm.filter(|&r| r > 0.0) {
+                                lines.push(format!("M29 S{}", rpm.round() as i64));
+                            }
                             lines.push(format!("G84 Z{}{}", fmt_num(z_target), fword));
                             lines.push("G80".into());
                         } else if peck > 0.0 {
@@ -1878,6 +1881,7 @@ fn post_millturn_siemens_840d(
         let mut active_pocket = 1usize;
         let mut active_spindle = "main";
         let mut active_sub_wo = "G55".to_string();
+        let mut active_rpm: i64 = 500;
         let mut modal = MtModalState::default();
         let mut cur_step: Option<(usize, String, usize, usize, Vec<String>)> = None;
 
@@ -1977,6 +1981,7 @@ fn post_millturn_siemens_840d(
                         lines.push("M05".into());
                     } else if in_mill_mode {
                         let rpm = mv.spindle_rpm.unwrap_or(6000.0).round() as i64;
+                        active_rpm = rpm.max(1);
                         lines.push(format!("S3={rpm} M3=3 ; LIVE TOOL SPINDLE"));
                     } else {
                         let m_run = if mv.spindle_dir.as_deref() == Some("ccw") { "M04" } else { "M03" };
@@ -1986,6 +1991,7 @@ fn post_millturn_siemens_840d(
                             }
                             lines.push(format!("G96 S{} {m_run}", vc.round() as i64));
                         } else if let Some(rpm) = mv.spindle_rpm {
+                            active_rpm = (rpm.round() as i64).max(1);
                             lines.push(format!("G97 S{} {m_run}", rpm.round() as i64));
                         }
                     }
@@ -2187,10 +2193,59 @@ fn post_millturn_siemens_840d(
                     if let Some(f) = mv.feed { w.push(format!("F{}", fmt_num(f))); }
                     lines.push(w.join(" "));
                 }
-                "cycle_drill" | "cycle_peck" | "cycle_tap" => {
+                "cycle_drill" | "cycle_peck" => {
                     let z_target = mv.z.unwrap_or(-15.0);
                     let fword = mv.feed.map(|f| format!(" F{}", fmt_num(f))).unwrap_or_default();
                     lines.push(format!("G01 Z{}{}", fmt_num(z_target), fword));
+                }
+                "cycle_tap" => {
+                    if in_mill_mode {
+                        let px = mv.meta["local_x"].as_f64().or(mv.x).unwrap_or(0.0);
+                        let py = mv.meta["local_y"].as_f64().or(mv.y).unwrap_or(0.0);
+                        let pz = mv.meta["local_z"].as_f64().or(mv.z).unwrap_or(-10.0);
+                        lines.push(format!("G00 X{} Y{}", fmt_num(px), fmt_num(py)));
+                        if let Some((call, _, _)) =
+                            crate::post_mill3::siemens_drill_cycle(mv, pz, active_rpm)
+                        {
+                            lines.push(call);
+                        } else {
+                            let r_pl = mv.meta["r_plane_mm"].as_f64().unwrap_or(2.0);
+                            let rpm = mv.spindle_rpm.map(|r| r.round() as i64).unwrap_or(active_rpm);
+                            let pitch = mv.meta["pitch_mm"]
+                                .as_f64()
+                                .unwrap_or_else(|| mv.feed.unwrap_or(rpm as f64) / (rpm.max(1) as f64));
+                            lines.push(format!(
+                                "CYCLE84({}, 0., {}, {}, , 0., 3, , {}, 0., {rpm}., {rpm}.)",
+                                fmt_num(r_pl),
+                                fmt_num(r_pl.max(2.0)),
+                                fmt_num(pz),
+                                fmt_num(pitch),
+                            ));
+                        }
+                    } else {
+                        modal.restore_turn_per_rev(&mut lines, "G95");
+                        let depth = mv.meta["depth_mm"].as_f64().unwrap_or(10.0);
+                        let z_start = mv.meta["z_start_mm"].as_f64().unwrap_or(0.0);
+                        let z_bottom = mv.meta["z_bottom_mm"].as_f64().or(mv.z).unwrap_or(-depth);
+                        let retract = mv.meta["retract_z_mm"].as_f64().unwrap_or(z_start + 2.0);
+                        let pitch = mv.meta["pitch_mm"].as_f64().or(mv.feed).unwrap_or(1.25);
+                        let rpm = mv
+                            .spindle_rpm
+                            .map(|r| r.round() as i64)
+                            .unwrap_or(active_rpm)
+                            .max(100);
+                        lines.push(format!(
+                            "MCALL CYCLE84({}, {}, {}, {}, , 0., 3, , {}, 0., {rpm}., {rpm}.)",
+                            fmt_num(retract.max(z_start + 5.0)),
+                            fmt_num(z_start),
+                            fmt_num((retract - z_start).abs().max(2.0)),
+                            fmt_num(z_bottom),
+                            fmt_num(pitch),
+                        ));
+                        lines.push("G00 X0.".into());
+                        lines.push("MCALL".into());
+                    }
+                    modal.reset();
                 }
                 _ => {}
             }

@@ -200,7 +200,9 @@ pub(crate) fn op_spindle_rpm(prog: &ExpandedProgram, op: &ExpandedOp, tool_name:
                 .and_then(EvalVal::as_qty)
                 .map(|q| q.value)
                 .or_else(|| {
-                    tool.and_then(|t| t.get("spec"))
+                    op.fields
+                        .get("spec")
+                        .or_else(|| tool.and_then(|t| t.get("spec")))
                         .and_then(EvalVal::as_str)
                         .and_then(parse_iso_metric_dia)
                 })

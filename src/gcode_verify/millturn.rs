@@ -2031,6 +2031,7 @@ pub fn verify_millturn_gcode(
                         1 => "linear",
                         2 => "arc_cw",
                         3 => "arc_ccw",
+                        84 => "cycle_tap",
                         _ => "linear",
                     };
                     let tool_type = active_tool
@@ -2041,6 +2042,8 @@ pub fn verify_millturn_gcode(
                         .unwrap_or("");
                     let op_k = if motion_mode == 0 {
                         "rapid"
+                    } else if motion_mode == 84 {
+                        "tap"
                     } else if tool_type == "bar_stop" {
                         "bar_stop"
                     } else if tool_type == "id_bore" {
@@ -2079,7 +2082,7 @@ pub fn verify_millturn_gcode(
                         step_title: cur_step_title.clone(),
                         ..Default::default()
                     });
-                    if !in_transfer_block && matches!(kind, "linear" | "arc_cw" | "arc_ccw") {
+                    if !in_transfer_block && matches!(kind, "linear" | "arc_cw" | "arc_ccw" | "cycle_tap") {
                         replayed_endpoints.push((ln, kind.to_string(), g, active_feed_mode));
                     }
                 }
@@ -2223,6 +2226,10 @@ pub fn verify_millturn_gcode(
                         if exp_mill {
                             if let (Some(x), Some(y), Some(z)) = (m.x, m.y, m.z) {
                                 expected.push((m.source_line, m.kind.as_str(), [x, y, z], Some("mm_min")));
+                            }
+                        } else if m.kind == "cycle_tap" {
+                            if let (Some(x), Some(y), Some(z)) = (m.x, m.y, m.z) {
+                                expected.push((m.source_line, "cycle_tap", [x, y, z], Some("mm_rev")));
                             }
                         } else if m.kind == "cycle_drill" && m.meta["peck_mm"].as_f64().unwrap_or(0.0) <= 0.0 {
                             // Centerline non-peck turning drill emits G01 Z.. F.. + G00 Z..
