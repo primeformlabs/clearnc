@@ -543,4 +543,62 @@ test('Measure Tool includes active under_supports in raycast/snap targets and me
   assert.equal(fx2.primitives.filter((p) => p.category === 'under_support').length, 1);
 });
 
+test('3D fixture labels stay hidden by default and only appear on hover', () => {
+  const proto = ClearNCVisualizer.prototype;
+  const mock = Object.create(proto);
+  mock.showFixtures = true;
+  mock._hitFixtureBoxes = [];
+  mock.stageEl = { clientWidth: 900, clientHeight: 600 };
+  mock.diagTooltipEl = {
+    className: '',
+    style: {},
+    innerHTML: '',
+    offsetWidth: 220,
+    offsetHeight: 56,
+  };
+  const proj = (x, y, z) => [400 + x, 300 - y, -z];
+  mock._pushFixtureHitBox(proj, [-100, -60, -10, 10, 0, 15], {
+    id: 'clamp:0:s1_clamp_1_mx',
+    name: 's1_clamp_1_mx',
+    kindLabel: 'STRAP CLAMP',
+    color: '#fb923c',
+    boundsStr: '40.0 × 20.0mm · Top Z 15.0mm',
+  });
+  mock._pushFixtureHitBox(proj, [-85, -75, -5, 5, 15, 25], {
+    id: 'clamp:1:s1_clamp_1_mx_stud',
+    name: 's1_clamp_1_mx_stud',
+    kindLabel: 'CLAMP STUD',
+    color: '#fb923c',
+    boundsStr: '10.0 × 10.0mm · Top Z 25.0mm',
+  });
+  mock._pushFixtureHitBox(proj, [-20, 20, -25, -15, -25, -20], {
+    id: 'sup:0:parallel_2_my',
+    name: 'parallel_2_my',
+    kindLabel: 'UNDER-SUPPORT',
+    color: '#94a3b8',
+    boundsStr: '40.0 × 10.0mm · Z -25.0 to -20.0mm',
+  });
+
+  // Hovering empty canvas returns null
+  assert.equal(mock._hitTestFixture(10, 10), null);
+  // Hovering over the stud wins over the wider strap clamp underneath
+  const studHit = mock._hitTestFixture(320, 300);
+  assert.ok(studHit && studHit.name === 's1_clamp_1_mx_stud', `Expected stud hit, got ${studHit?.name}`);
+  // Hovering over the strap body outside the stud hits the strap clamp
+  const strapHit = mock._hitTestFixture(305, 300);
+  assert.ok(strapHit && strapHit.name === 's1_clamp_1_mx', `Expected strap hit, got ${strapHit?.name}`);
+  // Hovering over parallel hits parallel_2_my
+  const supHit = mock._hitTestFixture(400, 320);
+  assert.ok(supHit && supHit.name === 'parallel_2_my', `Expected parallel hit, got ${supHit?.name}`);
+
+  mock._showFixtureTooltip(supHit, 400, 320);
+  assert.equal(mock.diagTooltipEl.style.display, 'block');
+  assert.ok(mock.diagTooltipEl.innerHTML.includes('parallel_2_my'));
+  assert.ok(mock.diagTooltipEl.innerHTML.includes('UNDER-SUPPORT'));
+
+  // Toggling fixtures OFF disables fixture hover picking
+  mock.showFixtures = false;
+  assert.equal(mock._hitTestFixture(400, 320), null);
+});
+
 console.log(`\nPASS: ${passed} plate-support UI & autocomplete tests passed.`);

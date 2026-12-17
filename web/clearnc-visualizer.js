@@ -3673,7 +3673,9 @@ export class ClearNCVisualizer {
     this._refCardPhaseKey = '';
     this._camAnim = null;
     this.hoveredProfileName = null;
+    this.hoveredFixture = null;
     this._hitProfilePolys = [];
+    this._hitFixtureBoxes = [];
     this.showTargetCad = false;  // Default OFF: show pure ClearNC machined output until user enables STEP Overlay
     this.showStepDiff = false;   // Default OFF: color-coded Green/Blue/Red STEP deviation heatmap
     this.targetCadMesh = null;
@@ -4654,6 +4656,10 @@ export class ClearNCVisualizer {
           this.setShowRapids(!this.showRapids, { silent: true });
         } else if (key === 'fixtures') {
           this.showFixtures = !this.showFixtures;
+          if (!this.showFixtures && this.hoveredFixture) {
+            this.hoveredFixture = null;
+            this._hideDiagTooltip();
+          }
           desktopBtn?.classList.toggle('active', this.showFixtures);
           this._syncLegend();
         } else if (key === 'stock') {
@@ -4969,6 +4975,10 @@ export class ClearNCVisualizer {
           return;
         } else if (key === 'fixtures') {
           this.showFixtures = !this.showFixtures;
+          if (!this.showFixtures && this.hoveredFixture) {
+            this.hoveredFixture = null;
+            this._hideDiagTooltip();
+          }
           btn.classList.toggle('active', this.showFixtures);
           this._syncLegend();
         } else if (key === 'stock') {
@@ -5213,6 +5223,10 @@ export class ClearNCVisualizer {
       this._dragMoved = false;
       this._hideDiagTooltip();
       const is2DLathe = this.simulation?.flavor === 'lathe' && this.latheView !== '3d';
+      if (this.hoveredFixture) {
+        this.hoveredFixture = null;
+        this._hideDiagTooltip();
+      }
       this._dragMode = (e.button === 2 || e.shiftKey || is2DLathe) ? 'pan' : 'orbit';
       this._dragLastX = e.clientX;
       this._dragLastY = e.clientY;
@@ -5230,9 +5244,13 @@ export class ClearNCVisualizer {
       }
       const diagHit = this._hitTestDiag(mx, my);
       if (diagHit) {
-        const changed = this.hoveredDiagnostic !== diagHit.diag || this.hoveredProfileName !== null;
+        const changed =
+          this.hoveredDiagnostic !== diagHit.diag ||
+          this.hoveredProfileName !== null ||
+          this.hoveredFixture !== null;
         this.hoveredDiagnostic = diagHit.diag;
         this.hoveredProfileName = null;
+        this.hoveredFixture = null;
         this._syncProfileChipHover();
         this.canvas.style.cursor = 'pointer';
         this._showDiagTooltip(diagHit.diag, mx, my);
@@ -5244,8 +5262,12 @@ export class ClearNCVisualizer {
         this._hitGougeBoxes.some((h) => Math.hypot(mx - h.x, my - h.y) <= h.r + 6) ||
         this._hitDivergenceBoxes.some((h) => Math.hypot(mx - h.x, my - h.y) <= h.r + 6);
       if (overCrashOrGouge) {
-        const changed = this.hoveredDiagnostic !== null || this.hoveredProfileName !== null;
+        const changed =
+          this.hoveredDiagnostic !== null ||
+          this.hoveredProfileName !== null ||
+          this.hoveredFixture !== null;
         this.hoveredProfileName = null;
+        this.hoveredFixture = null;
         this._syncProfileChipHover();
         this._hideDiagTooltip();
         this.canvas.style.cursor = 'pointer';
@@ -5254,18 +5276,38 @@ export class ClearNCVisualizer {
       }
       const profHit = this._hitTestProfile(mx, my);
       if (profHit) {
-        const changed = this.hoveredProfileName !== profHit.profile.name || this.hoveredDiagnostic !== null;
+        const changed =
+          this.hoveredProfileName !== profHit.profile.name ||
+          this.hoveredDiagnostic !== null ||
+          this.hoveredFixture !== null;
         this.hoveredDiagnostic = null;
         this.hoveredProfileName = profHit.profile.name;
+        this.hoveredFixture = null;
         this._syncProfileChipHover();
         this.canvas.style.cursor = 'pointer';
         this._showProfileTooltip(profHit.profile, profHit.color, mx, my);
         if (changed) this.render();
         return;
       }
-      this.canvas.style.cursor = '';
-      if (this.hoveredDiagnostic || this.hoveredProfileName) {
+      const fxHit = this._hitTestFixture(mx, my);
+      if (fxHit) {
+        const changed =
+          this.hoveredFixture?.id !== fxHit.id ||
+          this.hoveredDiagnostic !== null ||
+          this.hoveredProfileName !== null;
+        this.hoveredDiagnostic = null;
         this.hoveredProfileName = null;
+        this.hoveredFixture = fxHit;
+        this._syncProfileChipHover();
+        this.canvas.style.cursor = 'default';
+        this._showFixtureTooltip(fxHit, mx, my);
+        if (changed) this.render();
+        return;
+      }
+      this.canvas.style.cursor = '';
+      if (this.hoveredDiagnostic || this.hoveredProfileName || this.hoveredFixture) {
+        this.hoveredProfileName = null;
+        this.hoveredFixture = null;
         this._syncProfileChipHover();
         this._hideDiagTooltip();
         this.render();
@@ -5277,8 +5319,9 @@ export class ClearNCVisualizer {
     this.canvas.addEventListener('mouseleave', () => {
       this.canvas.style.cursor = '';
       this._measure?.handleMouseLeave();
-      if (this.hoveredDiagnostic || this.hoveredProfileName) {
+      if (this.hoveredDiagnostic || this.hoveredProfileName || this.hoveredFixture) {
         this.hoveredProfileName = null;
+        this.hoveredFixture = null;
         this._syncProfileChipHover();
         this._hideDiagTooltip();
         this.render();
@@ -5581,8 +5624,18 @@ export class ClearNCVisualizer {
         return;
       }
     }
-    if (this.hoveredDiagnostic || this.hoveredProfileName) {
+    const fxHit = this._hitTestFixture(mx, my, 10);
+    if (fxHit) {
+      this.hoveredFixture = fxHit;
       this.hoveredProfileName = null;
+      this._syncProfileChipHover();
+      this._showFixtureTooltip(fxHit, mx, my);
+      this.render();
+      return;
+    }
+    if (this.hoveredDiagnostic || this.hoveredProfileName || this.hoveredFixture) {
+      this.hoveredProfileName = null;
+      this.hoveredFixture = null;
       this._syncProfileChipHover();
       this._hideDiagTooltip();
       this.render();
@@ -9975,6 +10028,7 @@ export class ClearNCVisualizer {
     this._hitDivergenceBoxes = [];
     this._hitDiagBoxes = [];
     this._hitProfilePolys = [];
+    this._hitFixtureBoxes = [];
     const setup = this._activeSetup();
     const glReady = Boolean(this.gl && !(typeof this.gl.isContextLost === 'function' && this.gl.isContextLost()));
     const isLathe3D = Boolean(setup && this.simulation?.flavor === 'lathe' && this.latheView === '3d' && setup.lathe && glReady);
@@ -13546,9 +13600,10 @@ export class ClearNCVisualizer {
       );
     }
 
-    // 3a. Under-Part Risers / Parallels / Stage Support labels (and 2D boxes ONLY in non-WebGL fallback)
+    // 3a. Under-Part Risers / Parallels / Stage Support hit-targets (hover-only labels; 2D boxes ONLY in non-WebGL fallback)
     if (this.showFixtures && activeUnderSupports.length > 0) {
-      for (const sup of activeUnderSupports) {
+      for (let i = 0; i < activeUnderSupports.length; i++) {
+        const sup = activeUnderSupports[i];
         if (!useWebGL) {
           this._drawBox3D(
             ctx,
@@ -13560,42 +13615,66 @@ export class ClearNCVisualizer {
           );
         }
         const lbl = sup.stage_name ? `${sup.name} (${sup.stage_name})` : sup.name;
-        const lblPt = project((sup.x_min + sup.x_max) * 0.5, sup.y_min, sup.z_bottom - 1.5);
-        ctx.save();
-        ctx.fillStyle = isDark ? '#94a3b8' : '#475569';
-        ctx.font = '600 10px monospace';
-        ctx.fillText(lbl, lblPt[0] - Math.min(48, lbl.length * 3), lblPt[1] + 10);
-        ctx.restore();
+        const fxColor = isDark ? '#94a3b8' : '#475569';
+        const hitId = `sup:${i}:${lbl}`;
+        this._pushFixtureHitBox(project, [sup.x_min, sup.x_max, sup.y_min, sup.y_max, sup.z_bottom, sup.z_top], {
+          id: hitId,
+          name: lbl,
+          kindLabel: sup.stage_name ? `UNDER-SUPPORT · ${sup.stage_name}` : 'UNDER-SUPPORT',
+          color: fxColor,
+          boundsStr: `${(sup.x_max - sup.x_min).toFixed(1)} × ${(sup.y_max - sup.y_min).toFixed(1)}mm · Z ${Number(sup.z_bottom).toFixed(1)} to ${Number(sup.z_top).toFixed(1)}mm`,
+        });
+        if (this.hoveredFixture?.id === hitId) {
+          this._drawWireBox3D(
+            ctx,
+            project,
+            sup.x_min, sup.x_max, sup.y_min, sup.y_max, sup.z_bottom, sup.z_top,
+            isDark ? 'rgba(148, 163, 184, 0.92)' : 'rgba(51, 65, 85, 0.92)'
+          );
+        }
       }
     }
 
-    // 3. Strap Clamp & Toe Clamp labels (and 2D boxes ONLY in non-WebGL fallback)
+    // 3. Strap Clamp & Toe Clamp hit-targets (hover-only labels; 2D boxes ONLY in non-WebGL fallback)
     if (this.showFixtures && Array.isArray(M.clamps)) {
-      for (const cl of M.clamps) {
+      for (let i = 0; i < M.clamps.length; i++) {
+        const cl = M.clamps[i];
         const inactive = (cl.installed_at_segment != null && fxCount < cl.installed_at_segment) || (cl.released_at_segment != null && fxCount >= cl.released_at_segment);
-        if (!useWebGL && !inactive) {
+        if (inactive) continue;
+        const clZMin = zMax + 0.05;
+        if (!useWebGL) {
           this._drawBox3D(
             ctx,
             project,
             cl.x_min, cl.x_max, cl.y_min, cl.y_max,
-            zMax + 0.05, cl.z_top,
+            clZMin, cl.z_top,
             'rgba(251, 146, 60, 0.28)',
             '#fb923c'
           );
         }
-        if (!inactive) {
-          const lblPt = project((cl.x_min + cl.x_max) * 0.5, (cl.y_min + cl.y_max) * 0.5, cl.z_top + 2);
-          ctx.save();
-          ctx.fillStyle = '#fb923c';
-          ctx.font = '600 10px monospace';
-          ctx.fillText(cl.name, lblPt[0] - 24, lblPt[1] - 4);
-          ctx.restore();
+        const isStud = Boolean(cl.is_stud) || /_stud$/i.test(String(cl.name || ''));
+        const hitId = `clamp:${i}:${cl.name || ''}`;
+        this._pushFixtureHitBox(project, [cl.x_min, cl.x_max, cl.y_min, cl.y_max, clZMin, cl.z_top], {
+          id: hitId,
+          name: cl.name || (isStud ? 'Clamp Stud' : 'Strap Clamp'),
+          kindLabel: isStud ? 'CLAMP STUD' : 'STRAP CLAMP',
+          color: '#fb923c',
+          boundsStr: `${(cl.x_max - cl.x_min).toFixed(1)} × ${(cl.y_max - cl.y_min).toFixed(1)}mm · Top Z ${Number(cl.z_top).toFixed(1)}mm`,
+        });
+        if (this.hoveredFixture?.id === hitId) {
+          this._drawWireBox3D(
+            ctx,
+            project,
+            cl.x_min, cl.x_max, cl.y_min, cl.y_max, clZMin, cl.z_top,
+            '#fb923c'
+          );
         }
       }
     }
 
     if (this.showFixtures && Array.isArray(M.toe_clamps)) {
-      for (const tc of M.toe_clamps) {
+      for (let i = 0; i < M.toe_clamps.length; i++) {
+        const tc = M.toe_clamps[i];
         const inactive = (tc.installed_at_segment != null && fxCount < tc.installed_at_segment) || (tc.released_at_segment != null && fxCount >= tc.released_at_segment);
         if (inactive) continue;
         if (!useWebGL) {
@@ -13608,12 +13687,22 @@ export class ClearNCVisualizer {
             '#f59e0b'
           );
         }
-        const lblPt = project((tc.x_min + tc.x_max) * 0.5, (tc.y_min + tc.y_max) * 0.5, tc.z_top + 2);
-        ctx.save();
-        ctx.fillStyle = '#f59e0b';
-        ctx.font = '600 10px monospace';
-        ctx.fillText(tc.name || 'Toe Clamp', lblPt[0] - 26, lblPt[1] - 4);
-        ctx.restore();
+        const hitId = `toe:${i}:${tc.name || 'Toe Clamp'}`;
+        this._pushFixtureHitBox(project, [tc.x_min, tc.x_max, tc.y_min, tc.y_max, zMin, tc.z_top], {
+          id: hitId,
+          name: tc.name || 'Toe Clamp',
+          kindLabel: 'TOE CLAMP',
+          color: '#f59e0b',
+          boundsStr: `${(tc.x_max - tc.x_min).toFixed(1)} × ${(tc.y_max - tc.y_min).toFixed(1)}mm · Top Z ${Number(tc.z_top).toFixed(1)}mm`,
+        });
+        if (this.hoveredFixture?.id === hitId) {
+          this._drawWireBox3D(
+            ctx,
+            project,
+            tc.x_min, tc.x_max, tc.y_min, tc.y_max, zMin, tc.z_top,
+            '#f59e0b'
+          );
+        }
       }
     }
 
@@ -16161,6 +16250,89 @@ export class ClearNCVisualizer {
     const stageH = this.stageEl?.clientHeight || 400;
     const ttW = this.diagTooltipEl.offsetWidth || 250;
     const ttH = this.diagTooltipEl.offsetHeight || 96;
+    let left = mx + 16;
+    let top = my + 14;
+    if (left + ttW > stageW - 10) left = Math.max(10, mx - ttW - 16);
+    if (top + ttH > stageH - 10) top = Math.max(10, my - ttH - 14);
+    this.diagTooltipEl.style.left = `${Math.round(left)}px`;
+    this.diagTooltipEl.style.top = `${Math.round(top)}px`;
+  }
+
+  _pushFixtureHitBox(project, [x0, x1, y0, y1, z0, z1], meta) {
+    if (![x0, x1, y0, y1, z0, z1].every(Number.isFinite)) return;
+    const corners = [
+      project(x0, y0, z0),
+      project(x1, y0, z0),
+      project(x1, y1, z0),
+      project(x0, y1, z0),
+      project(x0, y0, z1),
+      project(x1, y0, z1),
+      project(x1, y1, z1),
+      project(x0, y1, z1),
+    ];
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    let minDepth = Infinity;
+    for (const c of corners) {
+      if (!c || !Number.isFinite(c[0]) || !Number.isFinite(c[1])) continue;
+      if (c[0] < minX) minX = c[0];
+      if (c[0] > maxX) maxX = c[0];
+      if (c[1] < minY) minY = c[1];
+      if (c[1] > maxY) maxY = c[1];
+      if (Number.isFinite(c[2]) && c[2] < minDepth) minDepth = c[2];
+    }
+    if (!Number.isFinite(minX) || !Number.isFinite(maxX)) return;
+    const area = Math.max(1, (maxX - minX) * (maxY - minY));
+    this._hitFixtureBoxes.push({ ...meta, minX, maxX, minY, maxY, minDepth, area });
+  }
+
+  _hitTestFixture(mx, my, pad = 4) {
+    if (!this.showFixtures || !Array.isArray(this._hitFixtureBoxes) || this._hitFixtureBoxes.length === 0) {
+      return null;
+    }
+    let best = null;
+    for (const fx of this._hitFixtureBoxes) {
+      if (mx < fx.minX - pad || mx > fx.maxX + pad || my < fx.minY - pad || my > fx.maxY + pad) {
+        continue;
+      }
+      if (!best) {
+        best = fx;
+        continue;
+      }
+      const depthDiff = fx.minDepth - best.minDepth;
+      if (depthDiff < -12) {
+        best = fx;
+      } else if (Math.abs(depthDiff) <= 12 && fx.area < best.area) {
+        best = fx;
+      }
+    }
+    return best;
+  }
+
+  _showFixtureTooltip(fx, mx, my) {
+    if (!this.diagTooltipEl || !fx) return;
+    const esc = (s) =>
+      String(s ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+    const color = fx.color || '#94a3b8';
+    this.diagTooltipEl.className = 'viz-diag-tooltip is-profile';
+    this.diagTooltipEl.style.borderLeftColor = color;
+    this.diagTooltipEl.innerHTML = `
+      <div class="viz-diag-tt-head">
+        <span class="viz-diag-tt-code" style="color:${color}">${esc(fx.name)}</span>
+        <span class="viz-diag-tt-coord">${esc(fx.kindLabel || 'FIXTURE')}</span>
+      </div>
+      ${fx.boundsStr ? `<div class="viz-diag-tt-ctx">${esc(fx.boundsStr)}</div>` : ''}
+    `;
+    this.diagTooltipEl.style.display = 'block';
+    const stageW = this.stageEl?.clientWidth || 600;
+    const stageH = this.stageEl?.clientHeight || 400;
+    const ttW = this.diagTooltipEl.offsetWidth || 220;
+    const ttH = this.diagTooltipEl.offsetHeight || 56;
     let left = mx + 16;
     let top = my + 14;
     if (left + ttW > stageW - 10) left = Math.max(10, mx - ttW - 16);
