@@ -33,16 +33,15 @@ fn canonical_gcode(gc: &CompiledGcode) -> String {
 #[test]
 fn all_nine_legacy_controllers_match_exact_golden_gcode_bytes() {
     let cases: &[(&str, &str, u64, usize)] = &[
-        // Updated in v0.27.1 after Universal Controller-Aware G-Code Sanitizer & CNC-GC12 gate
-        // (identical line counts 934/938/949; zero motion/code changes; strictly sanitized comments:
-        // pure 7-bit ASCII, zero nested parens, zero forbidden ISO symbols & | [ ] >, <= 72 chars).
-        ("sensor_bracket_mill3.cnc", "mitsubishi_m80", 0x7a5f604e844996ac, 934),
-        ("sensor_bracket_mill3.cnc", "fanuc_mill", 0xc4b79aea359185f2, 938),
-        ("sensor_bracket_mill3.cnc", "mazak_matrix_nexus2", 0x5ab702bf3bf2bf83, 949),
-        // Updated in v0.27.1 after CNC-GC12 sanitizer (identical line counts 629/630/479;
-        // removes | and [ ] brackets from 5-axis ISO comments & normalizes ° -> DEG).
+        // Updated after PR #85 rigid-tap fix: omit illegal `Q0.` on G84 when peck == 0
+        // (identical line counts 934/938/949; zero motion/code changes outside dropping `Q0.`).
+        ("sensor_bracket_mill3.cnc", "mitsubishi_m80", 0xff5475c385ce8f20, 934),
+        ("sensor_bracket_mill3.cnc", "fanuc_mill", 0x2fa06864646023ce, 938),
+        ("sensor_bracket_mill3.cnc", "mazak_matrix_nexus2", 0x704a79ac314ed287, 949),
+        // Updated after PR #85 rigid-tap fix: `mitsubishi_m80_5axis` emits native Mitsubishi
+        // `G84 ... ,R1 S.. ,S..` instead of 6 legacy Fanuc `M29` lines (630 -> 624 lines).
         ("manifold_5sided_mill5.cnc", "fanuc_5axis", 0x16be741460d765a7, 629),
-        ("manifold_5sided_mill5.cnc", "mitsubishi_m80_5axis", 0x09a90c97c7754cae, 630),
+        ("manifold_5sided_mill5.cnc", "mitsubishi_m80_5axis", 0x0cb198a6c399f34e, 624),
         ("manifold_5sided_mill5.cnc", "siemens_840d", 0x026bd3cd6f3b4b21, 479),
         // Updated in v0.27.1 after CNC-GC12 sanitizer (identical line counts 239/239;
         // sanitizes & -> AND in step comments).
