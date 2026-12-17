@@ -347,6 +347,16 @@ fn extract_meta(op: &ExpandedOp, prog: &ExpandedProgram) -> OpMeta {
             hole_pts.insert(((px * 100.0).round() as i64, (py * 100.0).round() as i64));
         }
     }
+    // Preserve `spot_drill -> drill -> slot` ordering for auto-injected slot entry pilots (#84).
+    if op.kind == "slot" {
+        if let Some(EvalVal::Tuple(xy)) = op.fields.get("_entry_pilot_xy") {
+            if xy.len() >= 2 {
+                if let (Some(qx), Some(qy)) = (xy[0].as_qty(), xy[1].as_qty()) {
+                    hole_pts.insert(((qx.value * 100.0).round() as i64, (qy.value * 100.0).round() as i64));
+                }
+            }
+        }
+    }
 
     let mut contours = HashSet::new();
     for key in ["contour", "boundary"] {

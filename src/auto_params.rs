@@ -825,6 +825,8 @@ pub fn apply_milling_auto_params(
                     } else {
                         let vc_kind = if kind == "pocket" && is_indexable_fm {
                             "face_mill"
+                        } else if is_helical_bore {
+                            "profile_inside"
                         } else {
                             kind.as_str()
                         };
@@ -1001,8 +1003,13 @@ pub fn apply_milling_auto_params(
                         tokens.push(format!("F{chosen_vf_mm_min:.0}"));
                     }
                 } else {
+                    let fz_kind = if is_helical_bore {
+                        "profile_inside"
+                    } else {
+                        kind.as_str()
+                    };
                     let bounds = turning_geom::milling_chip_load_bounds(
-                        &material, &kind, tool_type, tdia,
+                        &material, fz_kind, tool_type, tdia,
                     );
                     fz_min = bounds.opt_min;
                     fz_max = bounds.opt_max;
@@ -1084,6 +1091,8 @@ pub fn apply_milling_auto_params(
                 } else if uses_step_down && !op.fields.contains_key("step_down") {
                     let ap_kind = if kind == "pocket" && is_indexable_fm {
                         "face_mill"
+                    } else if is_helical_bore {
+                        "profile_inside"
                     } else {
                         kind.as_str()
                     };
@@ -1268,6 +1277,24 @@ pub fn apply_milling_auto_params(
                         } else {
                             base
                         }
+                    } else if is_helical_bore {
+                        // Helical bore axial pitch per 360-deg turn: keep ramp angle safe while staying in window.
+                        let bore_d = q_val(
+                            op.fields.get("dia"),
+                            &[Dimension::Length, Dimension::Diameter],
+                        )
+                        .unwrap_or(tdia * 1.5);
+                        let orbit_r = ((bore_d - tdia) * 0.5).max(0.25);
+                        let has_pilot = q_val(
+                            op.fields.get("pilot_dia"),
+                            &[Dimension::Length, Dimension::Diameter],
+                        )
+                        .is_some_and(|pd| pd >= bore_d * 0.40);
+                        let max_ramp_deg = if has_pilot { 5.0_f64 } else { 3.0_f64 };
+                        let ramp_pitch_cap =
+                            (2.0 * PI * orbit_r * max_ramp_deg.to_radians().tan()).max(ap_min);
+                        let cap = ap_max.min(ramp_pitch_cap).min((tdia * 0.35).max(ap_min));
+                        lerp(ap_min.min(cap), cap, 0.65)
                     } else {
                         // General pocket / profile / slot
                         let mut base = lerp(ap_min, ap_max, 0.50);
@@ -1563,6 +1590,38 @@ pub fn apply_milling_auto_params(
                             reason: "safe linear ramp for narrow pocket clearance".into(),
                         });
                         tokens.push(format!("RAMP{ramp_deg:.0}D"));
+                    }
+                }
+
+                // Record auto-injected open-air entry pilot drill on narrow closed `slot` (#84)
+                if kind == "slot" {
+                    if let Some(ptool) = op.fields.get("_entry_pilot_tool").and_then(EvalVal::as_str) {
+                        let pdia = q_val(
+                            op.fields.get("_entry_pilot_dia"),
+                            &[Dimension::Length, Dimension::Diameter],
+                        )
+                        .unwrap_or(0.0);
+                        let pguard = op
+                            .fields
+                            .get("_entry_pilot_guard")
+                            .and_then(EvalVal::as_str)
+                            .unwrap_or("wall-cleared open-air entry pilot");
+                        let xy_str = match op.fields.get("_entry_pilot_xy") {
+                            Some(EvalVal::Tuple(v)) if v.len() >= 2 => {
+                                let x = v[0].as_qty().map(|q| q.value).unwrap_or(0.0);
+                                let y = v[1].as_qty().map(|q| q.value).unwrap_or(0.0);
+                                format!("({x:.1}mm, {y:.1}mm)")
+                            }
+                            _ => "slot entry".into(),
+                        };
+                        fields_log.push(AutoDerivedField {
+                            field: "entry".into(),
+                            value: format!("pilot_drill({ptool} Ø{pdia:.1}mm at {xy_str})"),
+                            reason: format!(
+                                "auto open-air entry pilot for narrow closed slot ({pguard})"
+                            ),
+                        });
+                        tokens.push(format!("PILOT_D{}", fmt_trim(pdia)));
                     }
                 }
 

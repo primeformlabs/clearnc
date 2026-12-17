@@ -2753,13 +2753,25 @@ const MULTI_TOOL_ROLE_LABELS = {
   finish_pass: 'Finish Pass',
   finish: 'Finish',
   semi_finish: 'Semi-Finish',
+  spot_drill: 'Spot Drill',
+  pilot_drill: 'Pilot Drill',
+  entry_pilot: 'Entry Pilot',
+  helical_bore: 'Helical Bore',
+  slot_mill: 'Slot Mill',
 };
 
 const MULTI_TOOL_TYPE_LABELS = {
   face_mill: 'Face Mill',
   flat_end_mill: 'Flat End Mill',
+  roughing_end_mill: 'Roughing End Mill',
+  bull_nose_end_mill: 'Bull-Nose End Mill',
   bull_end_mill: 'Bull End Mill',
   ball_end_mill: 'Ball End Mill',
+  twist_drill: 'Twist Drill',
+  u_drill: 'Indexable U-Drill',
+  indexable_drill: 'Indexable Drill',
+  spot_drill: 'Spot Drill',
+  center_drill: 'Center Drill',
 };
 
 function toTitleLabel(raw, fallback = '') {

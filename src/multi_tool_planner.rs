@@ -152,10 +152,64 @@ pub fn is_compatible_multi_tool_type(ttype: &str) -> bool {
     is_compatible_face_cutter_type(ttype) || is_compatible_endmill_type(ttype)
 }
 
-/// Returns `true` when `op` is a `pocket`, `level_rough`, or `profile_outside` carrying a multi-tool `tools` field.
+/// Returns `true` when `ttype` is a solid endmill supported by helical bore / circle_mill ops.
+pub fn is_compatible_bore_endmill_type(ttype: &str) -> bool {
+    matches!(
+        ttype.trim().to_ascii_lowercase().as_str(),
+        "flat_end_mill" | "bull_nose_end_mill" | "bullnose_end_mill"
+    )
+}
+
+/// Returns `true` when `ttype` is a pilot drill (`twist_drill`, `u_drill`, `indexable_drill`).
+pub fn is_compatible_pilot_drill_type(ttype: &str) -> bool {
+    matches!(
+        ttype.trim().to_ascii_lowercase().as_str(),
+        "twist_drill" | "u_drill" | "indexable_drill"
+    )
+}
+
+/// Returns `true` when `ttype` is a spot or center drill (`spot_drill`, `center_drill`).
+pub fn is_compatible_spot_drill_type(ttype: &str) -> bool {
+    matches!(
+        ttype.trim().to_ascii_lowercase().as_str(),
+        "spot_drill" | "center_drill"
+    )
+}
+
+/// Returns `true` when `op` explicitly requests `entry: auto`.
+pub fn is_entry_auto(op: &ExpandedOp) -> bool {
+    match op.fields.get("entry") {
+        Some(EvalVal::Ident(s) | EvalVal::Str(s)) => s.trim().eq_ignore_ascii_case("auto"),
+        _ => false,
+    }
+}
+
+/// Returns `true` when `op` explicitly requests a non-auto entry mode (`ramp`, `helix`, `plunge`).
+fn has_explicit_slot_entry_override(op: &ExpandedOp) -> bool {
+    match op.fields.get("entry") {
+        Some(EvalVal::Ident(s) | EvalVal::Str(s)) => {
+            let low = s.trim().to_ascii_lowercase();
+            matches!(low.as_str(), "ramp" | "helix" | "plunge")
+        }
+        Some(EvalVal::Call { name, .. }) => {
+            let low = name.trim().to_ascii_lowercase();
+            matches!(low.as_str(), "ramp" | "helix" | "plunge")
+        }
+        _ => false,
+    }
+}
+
+/// Returns `true` when `op` is a multi-tool intent op (`pocket`, `level_rough`, `profile_outside`,
+/// `bore`, `circle_mill`, `slot` with `tools: ...`, or `slot` with `entry: auto`).
 pub fn is_multi_tool_op(op: &ExpandedOp) -> bool {
-    matches!(op.kind.as_str(), "pocket" | "level_rough" | "profile_outside")
-        && op.fields.contains_key("tools")
+    if matches!(
+        op.kind.as_str(),
+        "pocket" | "level_rough" | "profile_outside" | "bore" | "circle_mill" | "slot"
+    ) && op.fields.contains_key("tools")
+    {
+        return true;
+    }
+    op.kind == "slot" && is_entry_auto(op)
 }
 
 // ============================================================================
@@ -189,6 +243,7 @@ pub fn plan_multi_tool_ops(
     for setup_idx in 0..setup_count {
         let setup_snap = &prog_snap.setups[setup_idx];
         let step_count = prog.setups[setup_idx].steps.len();
+        let mut prior_holes: Vec<PriorHoleRecord> = Vec::new();
 
         for step_idx in 0..step_count {
             let orig_ops = std::mem::take(&mut prog.setups[setup_idx].steps[step_idx].ops);
@@ -198,7 +253,70 @@ pub fn plan_multi_tool_ops(
             while idx_in_step < orig_ops.len() {
                 let op = &orig_ops[idx_in_step];
                 if !is_multi_tool_op(op) {
+                    record_prior_holes(&prog_snap, op, &mut prior_holes);
                     new_ops.push(op.clone());
+                    idx_in_step += 1;
+                    continue;
+                }
+
+                // ClearNC #83: Automatic drill-then-enlarge for `bore` / `circle_mill`
+                if matches!(op.kind.as_str(), "bore" | "circle_mill") {
+                    seq_counter += 1;
+                    match plan_multi_tool_bore(
+                        &prog_snap,
+                        setup_snap,
+                        op,
+                        machine,
+                        &prior_holes,
+                        report,
+                    ) {
+                        Some((expanded_sub_ops, summary)) => {
+                            for sop in &expanded_sub_ops {
+                                record_prior_holes(&prog_snap, sop, &mut prior_holes);
+                            }
+                            new_ops.extend(expanded_sub_ops);
+                            summaries.push(summary);
+                        }
+                        None => {
+                            let mut failed_op = op.clone();
+                            failed_op
+                                .fields
+                                .insert("_mt_invalid".into(), EvalVal::Bool(true));
+                            new_ops.push(failed_op);
+                        }
+                    }
+                    idx_in_step += 1;
+                    continue;
+                }
+
+                // ClearNC #84: Automatic open-air entry pilot drills for narrow closed `slot`
+                if op.kind == "slot" {
+                    seq_counter += 1;
+                    match plan_slot_entry_or_multi_tool(
+                        &prog_snap,
+                        setup_snap,
+                        op,
+                        machine,
+                        &prior_holes,
+                        report,
+                    ) {
+                        Some((expanded_sub_ops, summary_opt)) => {
+                            for sop in &expanded_sub_ops {
+                                record_prior_holes(&prog_snap, sop, &mut prior_holes);
+                            }
+                            new_ops.extend(expanded_sub_ops);
+                            if let Some(summary) = summary_opt {
+                                summaries.push(summary);
+                            }
+                        }
+                        None => {
+                            let mut failed_op = op.clone();
+                            failed_op
+                                .fields
+                                .insert("_mt_invalid".into(), EvalVal::Bool(true));
+                            new_ops.push(failed_op);
+                        }
+                    }
                     idx_in_step += 1;
                     continue;
                 }
@@ -3589,4 +3707,2572 @@ fn r3(v: f64) -> f64 {
 #[allow(dead_code)]
 pub(crate) fn validate_open_sides_field(op: &ExpandedOp) -> Result<OpenSidesSpec, String> {
     parse_open_sides(op.fields.get("open_sides"))
+}
+
+// ============================================================================
+// ClearNC #83 & #84: Automatic Drill-then-Enlarge (Bores) & Entry Pilot (Slots)
+// ============================================================================
+
+/// Minimum bore depth (mm) required to consider automatic drill-then-enlarge (#83).
+const BORE_MIN_PILOT_DEPTH_MM: f64 = 5.0;
+/// Strict blind flat-bottom tip clearance above `z_bottom` (mm): >= 0.20mm guaranteed.
+const BLIND_FLAT_BOTTOM_TIP_GUARD_MM: f64 = 0.25;
+/// Narrow closed slot ratio threshold (`tool_dia > 0.70 * slot_width`) for #84.
+const NARROW_SLOT_TOOL_RATIO: f64 = 0.70;
+/// Minimum pilot wall clearance per side (mm) for narrow closed slot entry pilot (#84).
+const SLOT_PILOT_WALL_CLEAR_PER_SIDE_MM: f64 = 0.25;
+
+#[derive(Debug, Clone)]
+struct PriorHoleRecord {
+    x: f64,
+    y: f64,
+    dia_mm: f64,
+    z_bot: f64,
+    is_spot: bool,
+}
+
+fn record_prior_holes(
+    prog: &ExpandedProgram,
+    op: &ExpandedOp,
+    out: &mut Vec<PriorHoleRecord>,
+) {
+    if !matches!(
+        op.kind.as_str(),
+        "spot_drill" | "center_drill" | "drill" | "bore" | "circle_mill"
+    ) {
+        return;
+    }
+    let pts = crate::validator::resolve_op_points(op, prog);
+    if pts.is_empty() {
+        return;
+    }
+    let is_spot = matches!(op.kind.as_str(), "spot_drill" | "center_drill");
+    let tool = op
+        .fields
+        .get("tool")
+        .and_then(EvalVal::as_str)
+        .and_then(|tn| prog.tools.get(tn));
+    let tool_dia = tool
+        .and_then(|t| q_mm(t.get("dia")))
+        .unwrap_or(0.0);
+    let hole_dia = if matches!(op.kind.as_str(), "bore" | "circle_mill") {
+        q_mm(op.fields.get("dia")).unwrap_or(tool_dia)
+    } else {
+        tool_dia
+    };
+    let z_top = q_mm(op.fields.get("z_top")).unwrap_or(0.0) + op.transform.dz;
+    let z_bot = q_mm(op.fields.get("z_bottom"))
+        .map(|zb| zb + op.transform.dz)
+        .or_else(|| q_mm(op.fields.get("depth")).map(|d| z_top - d.abs()))
+        .unwrap_or(z_top);
+    for (x, y) in pts {
+        out.push(PriorHoleRecord {
+            x,
+            y,
+            dia_mm: hole_dia,
+            z_bot,
+            is_spot,
+        });
+    }
+}
+
+/// Returns the smallest coaxial prior pilot diameter covering ALL `pts` down near `z_bottom`.
+fn existing_coaxial_pilot_dia(
+    prior_holes: &[PriorHoleRecord],
+    pts: &[(f64, f64)],
+    min_dia_mm: f64,
+    z_top_world: f64,
+    z_bot_world: f64,
+) -> Option<f64> {
+    if pts.is_empty() {
+        return None;
+    }
+    let depth = (z_top_world - z_bot_world).abs().max(0.1);
+    let mut min_covering: Option<f64> = None;
+    for &(px, py) in pts {
+        let best_at_pt = prior_holes
+            .iter()
+            .filter(|h| {
+                !h.is_spot
+                    && (h.x - px).hypot(h.y - py) <= 0.25
+                    && h.dia_mm >= min_dia_mm - 1e-4
+                    && (z_top_world - h.z_bot) >= (depth * 0.55).max(3.0)
+            })
+            .map(|h| h.dia_mm)
+            .reduce(f64::max)?;
+        min_covering = Some(min_covering.map_or(best_at_pt, |cur| cur.min(best_at_pt)));
+    }
+    min_covering
+}
+
+fn all_pts_already_spotted(prior_holes: &[PriorHoleRecord], pts: &[(f64, f64)]) -> bool {
+    !pts.is_empty()
+        && pts.iter().all(|&(px, py)| {
+            prior_holes
+                .iter()
+                .any(|h| h.is_spot && (h.x - px).hypot(h.y - py) <= 0.25)
+        })
+}
+
+struct DrillClearanceContext {
+    stock_bot_z: Option<f64>,
+    parallels_top_z: Option<f64>,
+    hard_max_tip_z: Option<f64>,
+    under_supports: Vec<crate::workholding_stages::UnderSupportBox>,
+    multistage_cfg: Option<crate::workholding_stages::StageConfig>,
+    op_stage_filter: Option<crate::workholding_stages::OpStageFilter>,
+}
+
+impl DrillClearanceContext {
+    fn from_setup(prog: &ExpandedProgram, setup: &ExpandedSetup, op: &ExpandedOp) -> Self {
+        let part_thickness = q_mm(setup.workholding.get("part_thickness"));
+        let stock_h_opt = part_thickness.or_else(|| {
+            if let Some(EvalVal::Tuple(v)) = prog.stock.get("size") {
+                v.get(2).and_then(EvalVal::as_qty).map(|q| q.value)
+            } else {
+                q_mm(prog.stock.get("length"))
+            }
+        });
+        let stock_bot_z = stock_h_opt.filter(|&h| h > 0.5).map(|h| -h);
+        let parallels_top_z = q_mm(setup.workholding.get("parallels_top_z"));
+        let hard_max_tip_z = q_mm(op.fields.get("max_drill_tip_z"))
+            .or_else(|| q_mm(setup.safety.get("max_drill_tip_z")));
+        let under_supports = crate::workholding_stages::extract_under_supports(prog, setup);
+        let multistage_cfg = crate::workholding_stages::extract_stage_config_for_setup(setup);
+        let op_stage_filter = multistage_cfg
+            .as_ref()
+            .map(|cfg| crate::workholding_stages::parse_op_stage_filter(op, cfg).0);
+        Self {
+            stock_bot_z,
+            parallels_top_z,
+            hard_max_tip_z,
+            under_supports,
+            multistage_cfg,
+            op_stage_filter,
+        }
+    }
+
+    fn is_through(&self, z_bottom_world: f64) -> bool {
+        self.stock_bot_z
+            .is_some_and(|sbz| z_bottom_world <= sbz + 0.05)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct GuardedPilotDepth {
+    /// Local depth below `z_top` programmed with `depth_ref: tip`.
+    pilot_depth_mm: f64,
+    /// World Z of the drill point tip (`z_top_world - pilot_depth_mm`).
+    tip_z_world: f64,
+    /// World Z of the full-diameter cylindrical shoulder (`tip_z_world + cone_mm`).
+    full_dia_z_world: f64,
+    /// Exact volume removed per single hole (mm³).
+    volume_mm3_per_hole: f64,
+    /// True when an active under-support box overlapped at least one drill coordinate in XY.
+    hit_under_support: bool,
+    /// Guard summary tag for machinist transparency.
+    guard_note: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_guarded_pilot_depth(
+    d_pilot: f64,
+    tip_angle_deg: f64,
+    is_udrill: bool,
+    pts: &[(f64, f64)],
+    z_top_world: f64,
+    z_bottom_world: f64,
+    clearance: &DrillClearanceContext,
+) -> Result<GuardedPilotDepth, String> {
+    let is_through = clearance.is_through(z_bottom_world);
+    let cone_mm = if is_udrill {
+        0.0
+    } else {
+        turning_geom::drill_point_cone_mm(d_pilot, tip_angle_deg)
+    };
+
+    // Accumulate all hard Z floors (highest = most restrictive safe Z floor).
+    let mut hard_floor_z = f64::NEG_INFINITY;
+    let mut hard_floor_reason: Option<String> = None;
+
+    if let Some(lim) = clearance.hard_max_tip_z {
+        if lim > hard_floor_z {
+            hard_floor_z = lim;
+            hard_floor_reason = Some(format!("max_drill_tip_z Z={lim:.2}mm"));
+        }
+    }
+
+    // Check active modeled under-supports (parallels / risers / blocks / jacks) for XY overlap.
+    let mut hit_under_support = false;
+    let dr_r = d_pilot * 0.5 + 0.10;
+    for sup in &clearance.under_supports {
+        if let (Some(ref sname), Some(ref cfg), Some(ref flt)) = (
+            &sup.stage_name,
+            &clearance.multistage_cfg,
+            &clearance.op_stage_filter,
+        ) {
+            let active = cfg.stages.iter().enumerate().any(|(i, st)| {
+                st.name.trim().eq_ignore_ascii_case(sname.trim())
+                    && flt.allowed.get(i).copied().unwrap_or(true)
+            });
+            if !active {
+                continue;
+            }
+        }
+        let hits_xy = pts.iter().any(|&(px, py)| {
+            let sdx = if px < sup.x_min {
+                sup.x_min - px
+            } else if px > sup.x_max {
+                px - sup.x_max
+            } else {
+                0.0
+            };
+            let sdy = if py < sup.y_min {
+                sup.y_min - py
+            } else if py > sup.y_max {
+                py - sup.y_max
+            } else {
+                0.0
+            };
+            sdx.hypot(sdy) <= dr_r
+        });
+        if hits_xy {
+            hit_under_support = true;
+            let sup_floor = sup.z_top + 0.25;
+            if sup_floor > hard_floor_z {
+                hard_floor_z = sup_floor;
+                hard_floor_reason = Some(format!(
+                    "under-support '{}' top Z={:.2}mm (+0.25mm clearance)",
+                    sup.name, sup.z_top
+                ));
+            }
+        }
+    }
+
+    // If `parallels_top_z` is declared without explicit XY parallel boxes, avoid punching through
+    // parallels whenever the target feature itself stops at or above `parallels_top_z`.
+    if clearance.under_supports.is_empty() {
+        if let Some(ptz) = clearance.parallels_top_z {
+            if z_bottom_world >= ptz - 0.05 {
+                let p_floor = ptz + 0.05;
+                if p_floor > hard_floor_z {
+                    hard_floor_z = p_floor;
+                    hard_floor_reason = Some(format!("parallels_top_z Z={ptz:.2}mm"));
+                }
+            }
+        }
+    }
+
+    // For through-holes whose programmed `z_bottom` stops flush at stock bottom (and no explicit
+    // `max_drill_tip_z` grants deeper clearance), keep drill tip >= stock_bot_z so no unplanned
+    // breakthrough pokes below the workpiece into fixture/table.
+    if is_through {
+        if let Some(sbz) = clearance.stock_bot_z {
+            if z_bottom_world >= sbz - 0.05 && clearance.hard_max_tip_z.is_none() {
+                if sbz > hard_floor_z {
+                    hard_floor_z = sbz;
+                    hard_floor_reason = Some(format!("stock bottom Z={sbz:.2}mm"));
+                }
+            }
+        }
+    }
+
+    let (tip_z_world, guard_note) = if !is_through {
+        // Blind flat-bottom guard: drill tip MUST stop strictly >= 0.20mm above `z_bottom`!
+        let blind_floor = z_bottom_world + BLIND_FLAT_BOTTOM_TIP_GUARD_MM;
+        let tip_z = r3(blind_floor.max(hard_floor_z));
+        let note = if hard_floor_z > blind_floor + 1e-4 {
+            format!(
+                "tip guarded at Z={tip_z:.2}mm by {}",
+                hard_floor_reason.as_deref().unwrap_or("clearance floor")
+            )
+        } else {
+            format!(
+                "blind flat-bottom guard: tip stops {:.2}mm above Z={:.2}mm (cone={cone_mm:.2}mm)",
+                tip_z - z_bottom_world,
+                z_bottom_world
+            )
+        };
+        (tip_z, note)
+    } else {
+        // Through-hole: target clean full-dia breakthrough capped conservatively & clamped by all guards.
+        let want_tip = if is_udrill {
+            z_bottom_world
+        } else {
+            (z_bottom_world - cone_mm).max(z_bottom_world - 2.5)
+        };
+        let tip_z = r3(want_tip.max(hard_floor_z));
+        let note = if hard_floor_z > want_tip + 1e-4 {
+            format!(
+                "through-hole guard: tip clamped at Z={tip_z:.2}mm ({})",
+                hard_floor_reason.as_deref().unwrap_or("clearance limit")
+            )
+        } else {
+            format!("through-hole pilot tip Z={tip_z:.2}mm (cone={cone_mm:.2}mm)")
+        };
+        (tip_z, note)
+    };
+
+    let pilot_depth_mm = r3(z_top_world - tip_z_world);
+    if pilot_depth_mm < 3.0 - 1e-4 {
+        return Err(format!(
+            "guarded pilot depth {:.2}mm < 3.0mm minimum ({})",
+            pilot_depth_mm.max(0.0),
+            guard_note
+        ));
+    }
+    if !is_udrill && pilot_depth_mm <= cone_mm + 0.80 {
+        return Err(format!(
+            "point cone ({cone_mm:.2}mm) leaves insufficient cylindrical pilot depth ({:.2}mm) above guard",
+            (pilot_depth_mm - cone_mm).max(0.0)
+        ));
+    }
+
+    let r = d_pilot * 0.5;
+    let cyl_len = (pilot_depth_mm - cone_mm).max(0.0);
+    let cone_vol = if cone_mm > 1e-4 {
+        let h_c = pilot_depth_mm.min(cone_mm);
+        let r_c = r * (h_c / cone_mm);
+        (PI * r_c * r_c * h_c) / 3.0
+    } else {
+        0.0
+    };
+    let volume_mm3_per_hole = PI * r * r * cyl_len + cone_vol;
+
+    Ok(GuardedPilotDepth {
+        pilot_depth_mm,
+        tip_z_world,
+        full_dia_z_world: r3(tip_z_world + cone_mm),
+        volume_mm3_per_hole,
+        hit_under_support,
+        guard_note,
+    })
+}
+
+#[derive(Debug, Clone)]
+struct DrillCandidate {
+    name: String,
+    tool_type: String,
+    dia_mm: f64,
+    flute_len_mm: f64,
+    reach_mm: f64,
+    tip_angle_deg: f64,
+    is_udrill: bool,
+    substrate: String,
+    decl_order: usize,
+    raw: HashMap<String, EvalVal>,
+}
+
+fn build_drill_candidate(
+    name: &str,
+    tmap: &HashMap<String, EvalVal>,
+    decl_order: usize,
+) -> DrillCandidate {
+    let tool_type = tmap
+        .get("type")
+        .and_then(EvalVal::as_str)
+        .unwrap_or("twist_drill")
+        .to_string();
+    let is_udrill = process_health::is_udrill_type(&tool_type);
+    let dia_mm = q_mm(tmap.get("dia")).unwrap_or(6.0).max(0.5);
+    let flute_len_mm = q_mm(tmap.get("flute_len"))
+        .unwrap_or_else(|| if is_udrill { dia_mm * 3.5 } else { dia_mm * 4.5 });
+    let reach_mm = q_mm(tmap.get("reach"))
+        .or_else(|| q_mm(tmap.get("max_reach")))
+        .unwrap_or(flute_len_mm * 1.15);
+    let tip_angle_deg = if is_udrill {
+        180.0
+    } else {
+        q_angle_deg(tmap.get("angle")).unwrap_or(118.0)
+    };
+    let substrate = process_health::tool_substrate_class(tmap).to_string();
+    DrillCandidate {
+        name: name.to_string(),
+        tool_type,
+        dia_mm,
+        flute_len_mm,
+        reach_mm,
+        tip_angle_deg,
+        is_udrill,
+        substrate,
+        decl_order,
+        raw: tmap.clone(),
+    }
+}
+
+fn check_drill_envelope_and_reach(
+    drill: &DrillCandidate,
+    pilot_depth_mm: f64,
+    op: &ExpandedOp,
+    machine: Option<&MachineProfile>,
+    ctx: &PhysicsContext,
+) -> Result<(), String> {
+    if drill.flute_len_mm + 1e-4 < pilot_depth_mm {
+        return Err(format!(
+            "flute_len {:.1}mm < pilot depth {:.1}mm",
+            drill.flute_len_mm, pilot_depth_mm
+        ));
+    }
+    if drill.reach_mm + 1e-4 < pilot_depth_mm {
+        return Err(format!(
+            "reach {:.1}mm < pilot depth {:.1}mm",
+            drill.reach_mm, pilot_depth_mm
+        ));
+    }
+    let ld = pilot_depth_mm / drill.dia_mm.max(0.5);
+    if drill.is_udrill {
+        if ld > 5.0 + 1e-4 {
+            return Err(format!(
+                "U-drill depth {:.1}mm ({ld:.1}×D) exceeds 5.0×D limit",
+                pilot_depth_mm
+            ));
+        }
+        let op_cool = op
+            .fields
+            .get("coolant")
+            .and_then(EvalVal::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let tool_cool = drill
+            .raw
+            .get("coolant_type")
+            .and_then(EvalVal::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if matches!(op_cool.as_str(), "off" | "dry" | "mist" | "air")
+            || matches!(tool_cool.as_str(), "dry" | "air" | "mist")
+        {
+            return Err("U-drill requires flood or through-spindle coolant (cannot run dry/mist/air)".into());
+        }
+        let machine_supports_tsc = machine.map_or(true, |m| m.options.tsc_on_mcode.is_some());
+        let has_tsc = process_health::is_tsc_coolant(op, Some(&drill.raw))
+            || (op_cool.is_empty()
+                && machine_supports_tsc
+                && !matches!(tool_cool.as_str(), "external" | "flood" | "mql" | "mist" | "air" | "dry"));
+        if ld > 2.0 + 1e-4 && !has_tsc {
+            return Err(format!(
+                "U-drill depth {ld:.1}×D > 2.0×D requires through-spindle coolant"
+            ));
+        }
+    } else {
+        // Reject uncoated plain HSS in titanium/superalloy/hardened steel.
+        let mat_low = ctx.material.to_ascii_lowercase();
+        let is_ti_or_super = mat_low.contains("ti")
+            || mat_low.contains("inconel")
+            || mat_low.contains("hastelloy")
+            || ctx.mech_name.contains("Titanium");
+        if is_ti_or_super && matches!(drill.substrate.as_str(), "hss" | "hss_oxide") {
+            return Err(format!(
+                "uncoated {} drill unsuitable for {}",
+                drill.substrate, ctx.mech_name
+            ));
+        }
+        if ld > 10.0 {
+            return Err(format!("twist drill depth {ld:.1}×D exceeds 10×D limit"));
+        }
+    }
+    Ok(())
+}
+
+fn drill_substrate_rank(d: &DrillCandidate) -> u8 {
+    if d.is_udrill {
+        4
+    } else {
+        match d.substrate.as_str() {
+            "coated_carbide" | "carbide" => 3,
+            "hss_co" => 2,
+            "hss_oxide" => 1,
+            _ => 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct SelectedSpotDrill {
+    name: String,
+    tool_type: String,
+    dia_mm: f64,
+    spot_depth_mm: f64,
+    est_time_s: f64,
+    reason: String,
+}
+
+/// Choose a safe owned `spot_drill` / `center_drill` when required for `drill` (NEVER for U-drills!).
+#[allow(clippy::too_many_arguments)]
+fn maybe_select_spot_drill(
+    prog: &ExpandedProgram,
+    preferred_names: &[String],
+    drill: &DrillCandidate,
+    pilot_depth_mm: f64,
+    n_holes: usize,
+    pts: &[(f64, f64)],
+    prior_holes: &[PriorHoleRecord],
+    ctx: &PhysicsContext,
+) -> Option<SelectedSpotDrill> {
+    // Hard invariant: NEVER spot-drill before an indexable U-drill!
+    if drill.is_udrill {
+        return None;
+    }
+    if all_pts_already_spotted(prior_holes, pts) {
+        return None;
+    }
+    let ld = pilot_depth_mm / drill.dia_mm.max(0.5);
+    let needs_spot = ctx.work_hardening
+        || ctx.kc11 >= 1800.0
+        || drill.tip_angle_deg <= 125.0
+        || ld >= 2.0
+        || drill.dia_mm >= 6.0;
+    if !needs_spot {
+        return None;
+    }
+
+    // Build candidate spot list: preferred (from `tools: [...]`) first, then declared tool crib.
+    let mut ordered_names: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for n in preferred_names.iter().chain(prog.tools_declared.iter()) {
+        if seen.insert(n.clone()) {
+            ordered_names.push(n.clone());
+        }
+    }
+
+    let mut best: Option<(u8, f64, SelectedSpotDrill)> = None;
+    for tname in ordered_names {
+        let Some(tmap) = prog.tools.get(&tname) else {
+            continue;
+        };
+        let ttype = tmap.get("type").and_then(EvalVal::as_str).unwrap_or("");
+        if !is_compatible_spot_drill_type(ttype) {
+            continue;
+        }
+        let spot_dia = q_mm(tmap.get("dia")).unwrap_or(10.0).max(1.0);
+        let default_ang = if ttype == "center_drill" { 60.0 } else { 90.0 };
+        let spot_angle = q_angle_deg(tmap.get("angle")).unwrap_or(default_ang);
+
+        // Work-hardening angle guard (avoids CNC-M14 `spot_angle_sharper_than_drill`)!
+        if ctx.work_hardening && spot_angle < drill.tip_angle_deg - 1.0 {
+            continue;
+        }
+        // Compute safe spot depth so resulting spot diameter stays strictly below `drill.dia_mm - 0.15`.
+        let half_tan = (spot_angle.to_radians() * 0.5).tan().max(0.1);
+        let max_safe_spot_dia = (drill.dia_mm - 0.25).min(spot_dia * 0.90);
+        if max_safe_spot_dia < 1.0 {
+            continue;
+        }
+        let target_spot_dia = (drill.dia_mm * 0.65).min(max_safe_spot_dia).max(1.0);
+        let max_dep_from_dia = ((drill.dia_mm - 0.15) * 0.5) / half_tan;
+        let spot_flute = q_mm(tmap.get("flute_len")).unwrap_or(spot_dia * 1.5);
+        let max_dep = max_dep_from_dia
+            .min(spot_flute * 0.75)
+            .min((pilot_depth_mm - 0.5).max(0.5));
+        let spot_depth = r2(((target_spot_dia * 0.5) / half_tan).clamp(0.4, max_dep.max(0.4)));
+        let actual_spot_dia = (2.0 * spot_depth * half_tan).min(spot_dia);
+        if actual_spot_dia >= drill.dia_mm - 0.08 {
+            continue;
+        }
+
+        let est_t = estimate_spot_time_s(tmap, spot_dia, spot_depth, n_holes, ctx);
+        let type_pref: u8 = if ttype == "spot_drill" { 2 } else { 1 };
+        let cand_sel = SelectedSpotDrill {
+            name: tname.clone(),
+            tool_type: ttype.to_string(),
+            dia_mm: r2(spot_dia),
+            spot_depth_mm: spot_depth,
+            est_time_s: est_t,
+            reason: format!(
+                "Auto spot-drill ({spot_angle:.0}°, depth {spot_depth:.2}mm -> Ø{actual_spot_dia:.1}mm cone) for Ø{:.1}mm {} pilot accuracy",
+                drill.dia_mm, drill.name
+            ),
+        };
+        let better = match &best {
+            None => true,
+            Some((bt, bd, _)) => type_pref > *bt || (type_pref == *bt && (spot_dia - drill.dia_mm).abs() < (*bd - drill.dia_mm).abs()),
+        };
+        if better {
+            best = Some((type_pref, spot_dia, cand_sel));
+        }
+    }
+
+    best.map(|(_, _, sel)| sel)
+}
+
+fn estimate_spot_time_s(
+    tmap: &HashMap<String, EvalVal>,
+    spot_dia: f64,
+    spot_depth: f64,
+    n_holes: usize,
+    ctx: &PhysicsContext,
+) -> f64 {
+    let (vc_min, vc_max) =
+        process_health::mill_vc_window_for(&ctx.material, "spot_drill", Some(tmap), ctx.is_tsc_op);
+    let vc = (vc_min + vc_max) * 0.5;
+    let rpm = ((1000.0 * vc) / (PI * spot_dia.max(1.0))).clamp(300.0, ctx.max_rpm);
+    let fpr = (spot_dia * 0.015).clamp(0.04, 0.12);
+    let feed = (rpm * fpr).clamp(40.0, 1200.0);
+    let per_hole = ((spot_depth + 2.0) / feed) * 60.0 + 1.2;
+    (per_hole * (n_holes.max(1) as f64)).max(1.5)
+}
+
+fn estimate_pilot_drill_time_s(
+    drill: &DrillCandidate,
+    pilot_depth_mm: f64,
+    n_holes: usize,
+    ctx: &PhysicsContext,
+) -> f64 {
+    let is_tsc = ctx.is_tsc_op
+        || matches!(
+            drill.raw.get("coolant_type").and_then(EvalVal::as_str),
+            Some("tsc" | "through_spindle")
+        );
+    let ld = pilot_depth_mm / drill.dia_mm.max(0.5);
+    let (vc_min, vc_max) = if drill.is_udrill {
+        process_health::udrill_vc_window_for(&ctx.material, ld)
+    } else {
+        process_health::mill_vc_window_for(&ctx.material, "drill", Some(&drill.raw), is_tsc)
+    };
+    let vc = (vc_min + vc_max) * 0.5;
+    let rpm = ((1000.0 * vc) / (PI * drill.dia_mm.max(0.5))).clamp(150.0, ctx.max_rpm);
+    let (fpr_min, fpr_max) = if drill.is_udrill {
+        process_health::udrill_fpr_window_for(&ctx.material, drill.dia_mm, ld)
+    } else {
+        let b = turning_geom::milling_chip_load_bounds_for_envelope(
+            &ctx.env,
+            "drill",
+            &drill.tool_type,
+            drill.dia_mm,
+        );
+        (b.opt_min * 2.0, b.opt_max * 2.0)
+    };
+    let fpr = ((fpr_min + fpr_max) * 0.5).max(0.03);
+    let feed = (rpm * fpr).clamp(30.0, 2500.0);
+    let peck_overhead = if drill.is_udrill {
+        1.05
+    } else if ld > 1.5 {
+        1.0 + 0.14 * ld.min(6.0)
+    } else {
+        1.10
+    };
+    let per_hole = ((pilot_depth_mm + 2.5) / feed) * 60.0 * peck_overhead + 1.4;
+    (per_hole * (n_holes.max(1) as f64)).max(1.5)
+}
+
+/// Estimate helical bore cycle time (seconds) for `n_holes` with optional `pilot_dia_mm` and `finish`.
+#[allow(clippy::too_many_arguments)]
+fn estimate_helical_bore_time_s(
+    em: &CandidateTool,
+    bore_dia: f64,
+    depth_mm: f64,
+    pilot_dia_mm: Option<f64>,
+    want_finish: bool,
+    leave_wall: f64,
+    n_holes: usize,
+    ctx: &PhysicsContext,
+) -> f64 {
+    let (vc_min, vc_max) = process_health::mill_vc_window_for(
+        &ctx.material,
+        "profile_inside",
+        Some(&em.raw),
+        ctx.is_tsc_op,
+    );
+    let vc = vc_min + (vc_max - vc_min) * 0.50;
+    let rpm = ((1000.0 * vc) / (PI * em.dia_mm.max(0.5))).clamp(200.0, ctx.max_rpm);
+    let fz_bounds = turning_geom::milling_chip_load_bounds_for_envelope(
+        &ctx.env,
+        "profile_inside",
+        &em.tool_type,
+        em.dia_mm,
+    );
+    let fz = (fz_bounds.opt_min + (fz_bounds.opt_max - fz_bounds.opt_min) * 0.45).max(0.01);
+    let base_feed = (rpm * em.flutes * fz).clamp(50.0, 4000.0);
+
+    let r_tool = em.dia_mm * 0.5;
+    let r_pilot = pilot_dia_mm.unwrap_or(0.0) * 0.5;
+    let step_over = (em.dia_mm * 0.35).max(0.25);
+    let r_rough_target = (((bore_dia - 2.0 * leave_wall) - em.dia_mm) * 0.5).max(0.05);
+    let r_finish = ((bore_dia - em.dia_mm) * 0.5).max(0.05);
+
+    // Match `emit_helical_bore_op` ring structure accurately.
+    let mut rough_radii: Vec<f64> = Vec::new();
+    let needs_inner_rings = (r_rough_target > r_tool + 0.05
+        && r_pilot < r_rough_target - r_tool + 0.05)
+        || ((r_rough_target + r_tool) - r_pilot > step_over * 1.35
+            && r_rough_target > step_over + 0.05);
+    if needs_inner_rings {
+        let r_pilot_orbit = (r_pilot - r_tool).max(0.0);
+        let mut r_cur = if r_pilot > r_tool + 0.1 {
+            (r_pilot_orbit + step_over).min(r_rough_target)
+        } else {
+            (r_tool * 0.45).min(r_rough_target)
+        };
+        while r_cur < r_rough_target - 0.05 && rough_radii.len() < 24 {
+            rough_radii.push(r_cur);
+            r_cur += step_over;
+        }
+    }
+    rough_radii.push(r_rough_target);
+
+    // Without a pilot, helical interpolation cuts full slotting center-out (gentle ramp angle <= 3°
+    // and reduced helical feed); with a pilot, center core is cleared so feed & pitch are much higher.
+    let (max_ramp_deg, feed_scale) = if r_pilot >= (bore_dia * 0.45) * 0.5 {
+        (5.5_f64, 0.90)
+    } else {
+        (2.5_f64, 0.65)
+    };
+    let ramp_tan = max_ramp_deg.to_radians().tan();
+    let rough_feed = (base_feed * feed_scale).max(40.0);
+
+    let mut per_hole_s = 0.0;
+    for r_orb in &rough_radii {
+        let circ = 2.0 * PI * r_orb.max(0.15);
+        let pitch_cap = (circ * ramp_tan).clamp(0.25, (em.dia_mm * 0.28).max(0.5));
+        let n_turns = (depth_mm / pitch_cap).ceil().max(1.0) + 1.0; // +1 flat bottom cleanup
+        let path_len = circ * n_turns + r_orb * 4.0;
+        per_hole_s += (path_len / rough_feed) * 60.0 + 1.2;
+    }
+    if want_finish && leave_wall > 1e-4 {
+        let circ = 2.0 * PI * r_finish;
+        let fin_sd = depth_mm.min((em.dia_mm * 1.0).max(2.0));
+        let n_turns = (depth_mm / fin_sd).ceil().max(1.0) + 1.0;
+        per_hole_s += ((circ * n_turns + r_finish * 4.0) / base_feed) * 60.0 + 1.0;
+    }
+    (per_hole_s * (n_holes.max(1) as f64)).max(1.5)
+}
+
+/// ClearNC #83: Multi-tool automatic drill-then-enlarge planner for `bore` / `circle_mill`.
+#[allow(clippy::too_many_arguments)]
+fn plan_multi_tool_bore(
+    prog: &ExpandedProgram,
+    setup: &ExpandedSetup,
+    op: &ExpandedOp,
+    machine: Option<&MachineProfile>,
+    prior_holes: &[PriorHoleRecord],
+    report: &mut ValidationReport,
+) -> Option<(Vec<ExpandedOp>, MultiToolPlanSummary)> {
+    let s_title = setup.title.as_str();
+    let st_title = op.step_title.as_str();
+    let mut had_error = false;
+
+    // 1. Reject ambiguous `tool` + `tools`
+    if op.fields.contains_key("tool") {
+        report.add_error(
+            "CNC-M15",
+            "multi_tool_ambiguous_tool_field",
+            format!(
+                "Operation '{}' specifies both 'tool' and 'tools' — use either a single 'tool' or a multi-tool 'tools' pool, not both.",
+                op.kind
+            ),
+            Some(op.span),
+            Some(s_title),
+            Some(st_title),
+            Some("Remove 'tool:' when using multi-tool 'tools: [...]' or 'tools: auto'."),
+        );
+        had_error = true;
+    }
+
+    // 2. Validate `optimize`
+    let policy = match op.fields.get("optimize") {
+        None => MultiToolPolicy::Balanced,
+        Some(v) => match v.as_str().and_then(MultiToolPolicy::parse) {
+            Some(p) => p,
+            None => {
+                report.add_error(
+                    "CNC-VAL",
+                    "invalid_multi_tool_optimize",
+                    format!(
+                        "Operation '{}' field 'optimize' must be one of: balanced, fastest, tool_life.",
+                        op.kind
+                    ),
+                    Some(op.span),
+                    Some(s_title),
+                    Some(st_title),
+                    Some("Use `optimize: balanced` (default), `optimize: fastest`, or `optimize: tool_life`."),
+                );
+                had_error = true;
+                MultiToolPolicy::Balanced
+            }
+        },
+    };
+
+    // 3. Validate `finish`
+    let want_finish = match op.fields.get("finish") {
+        None => false,
+        Some(EvalVal::Bool(b)) => *b,
+        Some(_) => {
+            report.add_error(
+                "CNC-VAL",
+                "invalid_multi_tool_finish",
+                format!("Operation '{}' field 'finish' must be a boolean (true or false).", op.kind),
+                Some(op.span),
+                Some(s_title),
+                Some(st_title),
+                Some("Use `finish: true` or `finish: false`."),
+            );
+            had_error = true;
+            false
+        }
+    };
+
+    // 4. Validate `dia` and `at` points
+    let bore_dia_opt = q_mm(op.fields.get("dia")).filter(|&d| d > 0.5);
+    if bore_dia_opt.is_none() {
+        report.add_error(
+            "CNC-M15",
+            "multi_tool_missing_bore_dia",
+            format!("Multi-tool '{}' requires a positive 'dia' target bore diameter.", op.kind),
+            Some(op.span),
+            Some(s_title),
+            Some(st_title),
+            Some("Specify target bore diameter, e.g. `dia: 20mm`."),
+        );
+        had_error = true;
+    }
+    let pts = crate::validator::resolve_op_points(op, prog);
+    if pts.is_empty() {
+        report.add_error(
+            "CNC-U13",
+            "empty_points",
+            format!("Multi-tool '{}' requires at least one hole coordinate in 'at'.", op.kind),
+            Some(op.span),
+            Some(s_title),
+            Some(st_title),
+            Some("Provide `at: [(x, y)]` or a named points block."),
+        );
+        had_error = true;
+    }
+
+    // 5. Parse & validate `tools` pool (`auto` or `[t1, t2, ...]`)
+    let mut endmill_names: Vec<String> = Vec::new();
+    let mut drill_names: Vec<String> = Vec::new();
+    let mut explicit_spot_names: Vec<String> = Vec::new();
+    let mut is_auto_pool = false;
+
+    match op.fields.get("tools") {
+        Some(v) if v.as_str().is_some_and(|s| s.eq_ignore_ascii_case("auto")) => {
+            is_auto_pool = true;
+            for tname in &prog.tools_declared {
+                if let Some(tmap) = prog.tools.get(tname) {
+                    let ttype = tmap.get("type").and_then(EvalVal::as_str).unwrap_or("");
+                    if is_compatible_bore_endmill_type(ttype) {
+                        endmill_names.push(tname.clone());
+                    } else if is_compatible_pilot_drill_type(ttype) {
+                        drill_names.push(tname.clone());
+                    } else if is_compatible_spot_drill_type(ttype) {
+                        explicit_spot_names.push(tname.clone());
+                    }
+                }
+            }
+            if endmill_names.is_empty() {
+                report.add_error(
+                    "CNC-M15",
+                    "multi_tool_no_compatible_tools",
+                    format!(
+                        "Operation '{}' uses 'tools: auto', but no compatible flat or bull-nose endmill (flat_end_mill, bull_nose_end_mill) is declared in 'tools'.",
+                        op.kind
+                    ),
+                    Some(op.span),
+                    Some(s_title),
+                    Some(st_title),
+                    Some("Declare at least one flat_end_mill or bull_nose_end_mill smaller than bore 'dia'."),
+                );
+                had_error = true;
+            }
+        }
+        Some(EvalVal::List(items)) => {
+            if items.is_empty() {
+                report.add_error(
+                    "CNC-M15",
+                    "multi_tool_empty_pool",
+                    format!("Operation '{}' field 'tools' cannot be an empty list.", op.kind),
+                    Some(op.span),
+                    Some(s_title),
+                    Some(st_title),
+                    Some("Provide tool names (e.g. `tools: [drill_12, em_10]`) or `tools: auto`."),
+                );
+                had_error = true;
+            }
+            let mut seen: HashSet<String> = HashSet::new();
+            for item in items {
+                let Some(tname) = item.as_str() else {
+                    report.add_error(
+                        "CNC-M15",
+                        "multi_tool_invalid_entry",
+                        format!("Operation '{}' field 'tools' entries must be tool identifiers.", op.kind),
+                        Some(op.span),
+                        Some(s_title),
+                        Some(st_title),
+                        None,
+                    );
+                    had_error = true;
+                    continue;
+                };
+                if !seen.insert(tname.to_string()) {
+                    continue;
+                }
+                let Some(tmap) = prog.tools.get(tname) else {
+                    report.add_error(
+                        "CNC-U10",
+                        "unknown_tool",
+                        format!("Tool '{tname}' referenced in '{}' tools list is not declared in 'tools'.", op.kind),
+                        Some(op.span),
+                        Some(s_title),
+                        Some(st_title),
+                        None,
+                    );
+                    had_error = true;
+                    continue;
+                };
+                let ttype = tmap.get("type").and_then(EvalVal::as_str).unwrap_or("");
+                if is_compatible_bore_endmill_type(ttype) {
+                    endmill_names.push(tname.to_string());
+                } else if is_compatible_pilot_drill_type(ttype) {
+                    drill_names.push(tname.to_string());
+                } else if is_compatible_spot_drill_type(ttype) {
+                    explicit_spot_names.push(tname.to_string());
+                } else {
+                    report.add_error(
+                        "CNC-M15",
+                        "multi_tool_incompatible_cutter",
+                        format!(
+                            "Tool '{tname}' (type '{ttype}') is not compatible with multi-tool '{}' (allowed: flat_end_mill, bull_nose_end_mill, twist_drill, u_drill, indexable_drill, spot_drill, center_drill).",
+                            op.kind
+                        ),
+                        Some(op.span),
+                        Some(s_title),
+                        Some(st_title),
+                        None,
+                    );
+                    had_error = true;
+                }
+            }
+            if !had_error && endmill_names.is_empty() {
+                report.add_error(
+                    "CNC-M15",
+                    "multi_tool_no_compatible_tools",
+                    format!(
+                        "Operation '{}' multi-tool pool must include at least one flat_end_mill or bull_nose_end_mill to finish the bore diameter.",
+                        op.kind
+                    ),
+                    Some(op.span),
+                    Some(s_title),
+                    Some(st_title),
+                    Some("Include a flat_end_mill or bull_nose_end_mill smaller than 'dia' in `tools: [...]`."),
+                );
+                had_error = true;
+            }
+        }
+        _ => {
+            report.add_error(
+                "CNC-M15",
+                "multi_tool_invalid_tools_field",
+                format!("Operation '{}' field 'tools' must be a list of tool names or `auto`.", op.kind),
+                Some(op.span),
+                Some(s_title),
+                Some(st_title),
+                None,
+            );
+            had_error = true;
+        }
+    }
+
+    if had_error {
+        return None;
+    }
+
+    let bore_dia = bore_dia_opt?;
+    let z_top_local = q_mm(op.fields.get("z_top")).unwrap_or(0.0);
+    let z_bottom_local = q_mm(op.fields.get("z_bottom"))
+        .or_else(|| q_mm(op.fields.get("depth")).map(|d| z_top_local - d.abs()))
+        .unwrap_or(z_top_local - 10.0);
+    let z_top_world = z_top_local + op.transform.dz;
+    let z_bottom_world = z_bottom_local + op.transform.dz;
+    let full_depth_mm = (z_top_local - z_bottom_local).abs().max(0.1);
+    let n_holes = pts.len().max(1);
+
+    let phys_ctx = PhysicsContext::new(prog, setup, op, machine);
+    let clearance = DrillClearanceContext::from_setup(prog, setup, op);
+    let is_through = clearance.is_through(z_bottom_world);
+
+    let decl_order_map: HashMap<&str, usize> = prog
+        .tools_declared
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.as_str(), i))
+        .collect();
+
+    // 6. Build & filter candidate endmills for helical bore enlargement
+    let mut skipped: Vec<MultiToolSkipEntry> = Vec::new();
+    let mut eligible_endmills: Vec<CandidateTool> = Vec::new();
+
+    for name in &endmill_names {
+        let tmap = &prog.tools[name];
+        let tool_type = tmap
+            .get("type")
+            .and_then(EvalVal::as_str)
+            .unwrap_or("flat_end_mill")
+            .to_string();
+        let dia_mm = q_mm(tmap.get("dia")).unwrap_or(10.0).max(0.5);
+        let flutes = q_count(tmap.get("flutes")).unwrap_or(4.0).max(1.0);
+        let flute_len_mm = q_mm(tmap.get("flute_len")).unwrap_or(dia_mm * 2.5);
+        let reach_mm = q_mm(tmap.get("reach"))
+            .or_else(|| q_mm(tmap.get("max_reach")))
+            .unwrap_or(flute_len_mm * 1.15);
+        let holder_dia_mm = q_mm(tmap.get("holder_dia")).unwrap_or(dia_mm);
+        let center_cutting = tmap
+            .get("center_cutting")
+            .and_then(EvalVal::as_bool)
+            .unwrap_or(true);
+
+        if dia_mm >= bore_dia - 0.15 {
+            skipped.push(MultiToolSkipEntry {
+                tool: name.clone(),
+                tool_type,
+                dia_mm: r2(dia_mm),
+                reason: format!("Ø{dia_mm:.1}mm >= Ø{bore_dia:.1}mm bore (needs radial helical clearance)"),
+            });
+            continue;
+        }
+        if reach_mm + 1e-4 < full_depth_mm {
+            skipped.push(MultiToolSkipEntry {
+                tool: name.clone(),
+                tool_type,
+                dia_mm: r2(dia_mm),
+                reason: format!("reach {reach_mm:.1}mm < bore depth {full_depth_mm:.1}mm"),
+            });
+            continue;
+        }
+
+        eligible_endmills.push(CandidateTool {
+            name: name.clone(),
+            tool_type,
+            dia_mm,
+            radius_mm: dia_mm * 0.5,
+            flutes,
+            flute_len_mm,
+            reach_mm,
+            holder_dia_mm,
+            center_cutting,
+            is_face_mill: false,
+            decl_order: *decl_order_map.get(name.as_str()).unwrap_or(&999),
+            raw: tmap.clone(),
+        });
+    }
+
+    if eligible_endmills.is_empty() {
+        report.add_error(
+            "CNC-M15",
+            "multi_tool_no_eligible_endmill",
+            format!(
+                "No eligible flat/bull-nose endmill can helically bore Ø{bore_dia:.1}mm × {full_depth_mm:.1}mm deep (need dia < {:.1}mm and reach >= {full_depth_mm:.1}mm).",
+                bore_dia - 0.15
+            ),
+            Some(op.span),
+            Some(s_title),
+            Some(st_title),
+            Some("Add a smaller or longer-reach flat_end_mill / bull_nose_end_mill to `tools`."),
+        );
+        return None;
+    }
+
+    // Prefer largest stiff endmill <= 0.80 * bore_dia (good chip room + helical lead arc);
+    // prefer flat_end_mill for blind flat-bottom bores and sufficient flute_len.
+    eligible_endmills.sort_by(|a, b| {
+        let a_good_ratio = a.dia_mm <= bore_dia * 0.82;
+        let b_good_ratio = b.dia_mm <= bore_dia * 0.82;
+        let a_flat = !is_through && a.tool_type == "flat_end_mill";
+        let b_flat = !is_through && b.tool_type == "flat_end_mill";
+        let a_flute_ok = a.flute_len_mm + 1e-4 >= full_depth_mm;
+        let b_flute_ok = b.flute_len_mm + 1e-4 >= full_depth_mm;
+        b_good_ratio
+            .cmp(&a_good_ratio)
+            .then_with(|| b_flat.cmp(&a_flat))
+            .then_with(|| b_flute_ok.cmp(&a_flute_ok))
+            .then_with(|| b.dia_mm.total_cmp(&a.dia_mm))
+            .then_with(|| a.decl_order.cmp(&b.decl_order))
+    });
+    let chosen_em = eligible_endmills[0].clone();
+    for other in eligible_endmills.iter().skip(1) {
+        skipped.push(MultiToolSkipEntry {
+            tool: other.name.clone(),
+            tool_type: other.tool_type.clone(),
+            dia_mm: r2(other.dia_mm),
+            reason: format!(
+                "Superseded by stiffer Ø{:.1}mm '{}' for Ø{bore_dia:.1}mm helical bore",
+                chosen_em.dia_mm, chosen_em.name
+            ),
+        });
+    }
+
+    // Determine finish-pass allowance when `finish: true` (and radial room allows).
+    let user_leave_wall = q_mm(op.fields.get("leave_wall")).unwrap_or(0.0).max(0.0);
+    let user_finish_pass = op
+        .fields
+        .get("finish_pass")
+        .and_then(EvalVal::as_bool)
+        .unwrap_or(false);
+    let radial_room = (bore_dia - chosen_em.dia_mm) * 0.5;
+    let (emit_finish_pass, eff_leave_wall) = if want_finish || user_finish_pass {
+        if radial_room >= 0.25 {
+            let lw = if user_leave_wall >= 0.05 {
+                user_leave_wall.min((radial_room - 0.10).max(0.05))
+            } else {
+                (0.15_f64).min((radial_room - 0.10).max(0.05))
+            };
+            (true, r3(lw))
+        } else {
+            (false, user_leave_wall)
+        }
+    } else {
+        (false, user_leave_wall)
+    };
+
+    // 7. Check if pilot drilling is applicable (depth >= 5mm & no prior coaxial pilot)
+    let pilot_min_dia = 3.0_f64.max(0.45 * bore_dia);
+    let pilot_max_dia = bore_dia - 0.5;
+    let explicit_pilot_dia = q_mm(op.fields.get("pilot_dia")).filter(|&d| d > 0.5);
+    let prior_pilot_dia = existing_coaxial_pilot_dia(
+        prior_holes,
+        &pts,
+        pilot_min_dia,
+        z_top_world,
+        z_bottom_world,
+    );
+    let existing_pilot = explicit_pilot_dia.or(prior_pilot_dia);
+
+    let single_bore_time_s = estimate_helical_bore_time_s(
+        &chosen_em,
+        bore_dia,
+        full_depth_mm,
+        existing_pilot,
+        emit_finish_pass,
+        eff_leave_wall,
+        n_holes,
+        &phys_ctx,
+    );
+
+    let mut chosen_pilot: Option<(DrillCandidate, GuardedPilotDepth, Option<SelectedSpotDrill>, f64, f64)> = None;
+
+    if full_depth_mm < BORE_MIN_PILOT_DEPTH_MM - 1e-6 {
+        for dname in &drill_names {
+            let d = build_drill_candidate(dname, &prog.tools[dname], *decl_order_map.get(dname.as_str()).unwrap_or(&999));
+            skipped.push(MultiToolSkipEntry {
+                tool: d.name,
+                tool_type: d.tool_type,
+                dia_mm: r2(d.dia_mm),
+                reason: format!(
+                    "Bore depth {full_depth_mm:.1}mm < {BORE_MIN_PILOT_DEPTH_MM:.0}mm pilot threshold — direct helical bore is faster"
+                ),
+            });
+        }
+    } else if let Some(prev_d) = existing_pilot {
+        for dname in &drill_names {
+            let d = build_drill_candidate(dname, &prog.tools[dname], *decl_order_map.get(dname.as_str()).unwrap_or(&999));
+            skipped.push(MultiToolSkipEntry {
+                tool: d.name,
+                tool_type: d.tool_type,
+                dia_mm: r2(d.dia_mm),
+                reason: format!(
+                    "Prior coaxial Ø{prev_d:.1}mm pilot already covers bore center"
+                ),
+            });
+        }
+    } else if pilot_max_dia >= pilot_min_dia - 1e-6 {
+        // Evaluate all candidate pilot drills in `[max(3.0, 0.45*D), D - 0.5]`.
+        let mut eligible_drills: Vec<(DrillCandidate, GuardedPilotDepth)> = Vec::new();
+        for dname in &drill_names {
+            let d = build_drill_candidate(
+                dname,
+                &prog.tools[dname],
+                *decl_order_map.get(dname.as_str()).unwrap_or(&999),
+            );
+            if d.dia_mm < pilot_min_dia - 1e-6 || d.dia_mm > pilot_max_dia + 1e-6 {
+                skipped.push(MultiToolSkipEntry {
+                    tool: d.name,
+                    tool_type: d.tool_type,
+                    dia_mm: r2(d.dia_mm),
+                    reason: format!(
+                        "Ø{:.1}mm outside safe pilot window ({pilot_min_dia:.1}–{pilot_max_dia:.1}mm for Ø{bore_dia:.1}mm bore)",
+                        d.dia_mm
+                    ),
+                });
+                continue;
+            }
+            let guarded = match compute_guarded_pilot_depth(
+                d.dia_mm,
+                d.tip_angle_deg,
+                d.is_udrill,
+                &pts,
+                z_top_world,
+                z_bottom_world,
+                &clearance,
+            ) {
+                Ok(g) => g,
+                Err(why) => {
+                    skipped.push(MultiToolSkipEntry {
+                        tool: d.name,
+                        tool_type: d.tool_type,
+                        dia_mm: r2(d.dia_mm),
+                        reason: why,
+                    });
+                    continue;
+                }
+            };
+            if let Err(why) = check_drill_envelope_and_reach(&d, guarded.pilot_depth_mm, op, machine, &phys_ctx) {
+                skipped.push(MultiToolSkipEntry {
+                    tool: d.name,
+                    tool_type: d.tool_type,
+                    dia_mm: r2(d.dia_mm),
+                    reason: why,
+                });
+                continue;
+            }
+            eligible_drills.push((d, guarded));
+        }
+
+        // Pick largest safe owned drill (tie-break by U-drill / carbide rank, then decl order).
+        eligible_drills.sort_by(|(a, _), (b, _)| {
+            b.dia_mm
+                .total_cmp(&a.dia_mm)
+                .then_with(|| drill_substrate_rank(b).cmp(&drill_substrate_rank(a)))
+                .then_with(|| a.decl_order.cmp(&b.decl_order))
+        });
+
+        if let Some((best_drill, best_guard)) = eligible_drills.first().cloned() {
+            for (other, _) in eligible_drills.iter().skip(1) {
+                skipped.push(MultiToolSkipEntry {
+                    tool: other.name.clone(),
+                    tool_type: other.tool_type.clone(),
+                    dia_mm: r2(other.dia_mm),
+                    reason: format!(
+                        "Smaller than selected Ø{:.1}mm '{}' pilot drill",
+                        best_drill.dia_mm, best_drill.name
+                    ),
+                });
+            }
+
+            let spot_opt = maybe_select_spot_drill(
+                prog,
+                &explicit_spot_names,
+                &best_drill,
+                best_guard.pilot_depth_mm,
+                n_holes,
+                &pts,
+                prior_holes,
+                &phys_ctx,
+            );
+            let drill_time_s =
+                estimate_pilot_drill_time_s(&best_drill, best_guard.pilot_depth_mm, n_holes, &phys_ctx);
+            let bore_enlarge_time_s = estimate_helical_bore_time_s(
+                &chosen_em,
+                bore_dia,
+                full_depth_mm,
+                Some(best_drill.dia_mm),
+                emit_finish_pass,
+                eff_leave_wall,
+                n_holes,
+                &phys_ctx,
+            );
+            let spot_time_and_tc = spot_opt
+                .as_ref()
+                .map_or(0.0, |s| s.est_time_s + TOOL_CHANGE_PENALTY_S);
+            let plan_a_total_s =
+                spot_time_and_tc + drill_time_s + TOOL_CHANGE_PENALTY_S + bore_enlarge_time_s;
+
+            let effective_baseline_s = match policy {
+                MultiToolPolicy::Fastest | MultiToolPolicy::Balanced => single_bore_time_s,
+                MultiToolPolicy::ToolLife => single_bore_time_s * 1.35,
+            };
+
+            if plan_a_total_s < effective_baseline_s - 0.1 {
+                chosen_pilot = Some((
+                    best_drill,
+                    best_guard,
+                    spot_opt,
+                    drill_time_s,
+                    bore_enlarge_time_s,
+                ));
+            } else {
+                let tc_total = TOOL_CHANGE_PENALTY_S
+                    + if spot_opt.is_some() { TOOL_CHANGE_PENALTY_S } else { 0.0 };
+                let cut_saved = (single_bore_time_s - (bore_enlarge_time_s + drill_time_s)).max(0.0);
+                skipped.push(MultiToolSkipEntry {
+                    tool: best_drill.name,
+                    tool_type: best_drill.tool_type,
+                    dia_mm: r2(best_drill.dia_mm),
+                    reason: format!(
+                        "Cutting time savings ({cut_saved:.1}s) do not beat {tc_total:.0}s tool-change penalty (policy: {})",
+                        policy.as_str()
+                    ),
+                });
+            }
+        }
+    }
+
+    // 8. Emit concrete first-class ClearNC sub-ops & MultiToolPlanSummary
+    let bore_vol_per_hole_mm3 = PI * (bore_dia * 0.5).powi(2) * full_depth_mm;
+    let total_vol_mm3 = (bore_vol_per_hole_mm3 * (n_holes as f64)).max(1.0);
+    let total_volume_cm3 = total_vol_mm3 / 1000.0;
+
+    let mut sub_ops: Vec<ExpandedOp> = Vec::new();
+    let mut dispatched: Vec<MultiToolDispatchEntry> = Vec::new();
+
+    let (final_pilot_dia, final_bore_time_s, total_time_s, blind_pilot_meta) =
+        if let Some((drill, guard, spot_opt, drill_time_s, bore_enlarge_time_s)) = chosen_pilot {
+            let mut tc_penalty = TOOL_CHANGE_PENALTY_S;
+
+            // 8a. Optional `spot_drill` (never for U-drills!)
+            if let Some(spot) = spot_opt {
+                tc_penalty += TOOL_CHANGE_PENALTY_S;
+                let mut sp_op = build_derived_hole_subop(op, "spot_drill", &spot.name);
+                sp_op.fields.insert(
+                    "z_top".into(),
+                    EvalVal::Qty(Quantity::mm(r3(z_top_local))),
+                );
+                sp_op.fields.insert(
+                    "depth".into(),
+                    EvalVal::Qty(Quantity::mm(r3(spot.spot_depth_mm))),
+                );
+                sub_ops.push(sp_op);
+                dispatched.push(MultiToolDispatchEntry {
+                    tool: spot.name,
+                    tool_type: spot.tool_type,
+                    dia_mm: spot.dia_mm,
+                    role: "spot_drill".into(),
+                    volume_pct: 0.0,
+                    est_time_s: r1(spot.est_time_s),
+                    reason: spot.reason,
+                });
+            }
+
+            // 8b. Pilot `drill` with `depth_ref: tip` and exact guarded depth
+            let mut dr_op = build_derived_hole_subop(op, "drill", &drill.name);
+            dr_op.fields.insert(
+                "z_top".into(),
+                EvalVal::Qty(Quantity::mm(r3(z_top_local))),
+            );
+            dr_op.fields.insert(
+                "depth".into(),
+                EvalVal::Qty(Quantity::mm(r3(guard.pilot_depth_mm))),
+            );
+            dr_op
+                .fields
+                .insert("depth_ref".into(), EvalVal::Ident("tip".into()));
+            if let Some(mdz) = op.fields.get("max_drill_tip_z") {
+                dr_op.fields.insert("max_drill_tip_z".into(), mdz.clone());
+            }
+            // For U-drills, omit inherited flood coolant if user didn't explicitly set coolant,
+            // letting `auto_params` pick `through_spindle` when machine supports TSC.
+            if drill.is_udrill && !op.fields.contains_key("coolant") {
+                dr_op.fields.remove("coolant");
+            }
+            sub_ops.push(dr_op);
+
+            let pilot_vol_pct = r1(
+                ((guard.volume_mm3_per_hole * (n_holes as f64)) / total_vol_mm3 * 100.0)
+                    .clamp(1.0, 95.0),
+            );
+            dispatched.push(MultiToolDispatchEntry {
+                tool: drill.name.clone(),
+                tool_type: drill.tool_type.clone(),
+                dia_mm: r2(drill.dia_mm),
+                role: "pilot_drill".into(),
+                volume_pct: pilot_vol_pct,
+                est_time_s: r1(drill_time_s),
+                reason: format!(
+                    "Pilot drill Ø{:.1}mm × {:.2}mm ({})",
+                    drill.dia_mm, guard.pilot_depth_mm, guard.guard_note
+                ),
+            });
+
+            let spot_t = dispatched
+                .iter()
+                .filter(|d| d.role == "spot_drill")
+                .map(|d| d.est_time_s)
+                .sum::<f64>();
+            let blind_meta = if !is_through {
+                Some((guard.tip_z_world - op.transform.dz, guard.full_dia_z_world - op.transform.dz))
+            } else {
+                None
+            };
+            (
+                Some(drill.dia_mm),
+                bore_enlarge_time_s,
+                spot_t + drill_time_s + bore_enlarge_time_s + tc_penalty,
+                blind_meta,
+            )
+        } else {
+            (existing_pilot, single_bore_time_s, single_bore_time_s, None)
+        };
+
+    // 8c. Helical `bore` / `circle_mill` op
+    let mut bore_op = clone_clean_base_op(op, &op.kind);
+    bore_op.fields.remove("max_drill_tip_z");
+    bore_op
+        .fields
+        .insert("tool".into(), EvalVal::Ident(chosen_em.name.clone()));
+    if let Some(pdia) = final_pilot_dia {
+        bore_op
+            .fields
+            .insert("pilot_dia".into(), EvalVal::Qty(Quantity::mm(r3(pdia))));
+    }
+    if let Some((tip_z_loc, full_dia_z_loc)) = blind_pilot_meta {
+        bore_op
+            .fields
+            .insert("_pilot_tip_z".into(), EvalVal::Qty(Quantity::mm(r3(tip_z_loc))));
+        bore_op.fields.insert(
+            "_pilot_full_dia_z".into(),
+            EvalVal::Qty(Quantity::mm(r3(full_dia_z_loc))),
+        );
+    }
+    if emit_finish_pass {
+        bore_op.fields.insert(
+            "leave_wall".into(),
+            EvalVal::Qty(Quantity::mm(eff_leave_wall)),
+        );
+        bore_op
+            .fields
+            .insert("finish_pass".into(), EvalVal::Bool(true));
+        if !bore_op.fields.contains_key("comp_mode") {
+            bore_op
+                .fields
+                .insert("comp_mode".into(), EvalVal::Ident("wear".into()));
+        }
+    }
+    // Strip stale cutting params if `tools: auto` / multi-tool selected a different tool, unless user explicitly set them.
+    if is_auto_pool {
+        // Keep user-specified `step_down`, `step_over`, `speed`, `feed`, `finish_feed`, `lead_in`, `comp_mode`, `spring_pass`
+    }
+    sub_ops.push(bore_op);
+
+    let pilot_pct: f64 = dispatched
+        .iter()
+        .filter(|d| d.role == "pilot_drill")
+        .map(|d| d.volume_pct)
+        .sum();
+    let bore_pct = r1((100.0 - pilot_pct).max(0.0));
+    let mut bore_reason = match final_pilot_dia {
+        Some(pd) => format!(
+            "Helical enlarge Ø{pd:.1}mm -> Ø{bore_dia:.1}mm × {full_depth_mm:.1}mm"
+        ),
+        None => format!("Direct helical bore Ø{bore_dia:.1}mm × {full_depth_mm:.1}mm"),
+    };
+    if !is_through && final_pilot_dia.is_some() {
+        bore_reason.push_str(" + flat-bottom floor cleanup");
+    }
+    if emit_finish_pass {
+        bore_reason.push_str(&format!(
+            " + finish pass (leave_wall: {eff_leave_wall:.2}mm)"
+        ));
+    }
+    dispatched.push(MultiToolDispatchEntry {
+        tool: chosen_em.name.clone(),
+        tool_type: chosen_em.tool_type.clone(),
+        dia_mm: r2(chosen_em.dia_mm),
+        role: "helical_bore".into(),
+        volume_pct: bore_pct,
+        est_time_s: r1(final_bore_time_s),
+        reason: bore_reason,
+    });
+
+    let est_total_time_s = r1(total_time_s);
+    let est_single_tool_time_s = r1(single_bore_time_s.max(est_total_time_s));
+    let time_saved_s = r1((est_single_tool_time_s - est_total_time_s).max(0.0));
+    let boundary_label = if n_holes > 1 {
+        format!("{n_holes}× Ø{bore_dia:.1}mm {}", op.kind)
+    } else {
+        format!("Ø{bore_dia:.1}mm {}", op.kind)
+    };
+
+    let summary = MultiToolPlanSummary {
+        source_line: op.span.line,
+        setup_name: setup.title.clone(),
+        step_title: op.step_title.clone(),
+        boundary: boundary_label,
+        policy: policy.as_str().to_string(),
+        depth_mm: r2(full_depth_mm),
+        total_volume_cm3: r2(total_volume_cm3),
+        dispatched,
+        skipped,
+        est_total_time_s,
+        est_single_tool_time_s,
+        time_saved_s,
+    };
+
+    Some((sub_ops, summary))
+}
+
+fn build_derived_hole_subop(src: &ExpandedOp, kind: &str, tool_name: &str) -> ExpandedOp {
+    let mut fields = HashMap::new();
+    fields.insert("tool".into(), EvalVal::Ident(tool_name.to_string()));
+    if let Some(at) = src.fields.get("at") {
+        fields.insert("at".into(), at.clone());
+    }
+    for k in ["coolant", "order", "stages", "skip_stages"] {
+        if let Some(v) = src.fields.get(k) {
+            fields.insert(k.into(), v.clone());
+        }
+    }
+    ExpandedOp {
+        kind: kind.to_string(),
+        fields,
+        span: src.span,
+        transform: src.transform.clone(),
+        setup_title: src.setup_title.clone(),
+        step_index: src.step_index,
+        step_title: src.step_title.clone(),
+        op_index: src.op_index,
+        macro_trace: src.macro_trace.clone(),
+        work_plane: src.work_plane.clone(),
+    }
+}
+
+// ============================================================================
+// ClearNC #84: Automatic Open-Air Entry Pilot Drills for Narrow Closed Slots
+// ============================================================================
+
+#[derive(Debug, Clone)]
+struct SlotGeomInfo {
+    label: String,
+    slot_width_mm: f64,
+    slot_length_mm: f64,
+    has_open_edge: bool,
+    /// Ordered candidate world-XY entry points: `[start, midpoint, end]`.
+    candidate_entries: Vec<(f64, f64)>,
+    /// Optional contour reference for exact signed-distance wall clearance verification.
+    contour_name: Option<String>,
+}
+
+fn pt_touches_open_stock_edge(
+    pt: (f64, f64),
+    half_w: f64,
+    sb: StockBox2D,
+    jaw_blocks_y: bool,
+) -> bool {
+    let tol = OPEN_FACE_TOL_MM;
+    let open_x = (pt.0 - half_w) <= sb.x_min + tol || (pt.0 + half_w) >= sb.x_max - tol;
+    let open_y = !jaw_blocks_y
+        && ((pt.1 - half_w) <= sb.y_min + tol || (pt.1 + half_w) >= sb.y_max - tol);
+    open_x || open_y
+}
+
+fn resolve_slot_geom_info(
+    prog: &ExpandedProgram,
+    setup: &ExpandedSetup,
+    op: &ExpandedOp,
+    fallback_width_opt: Option<f64>,
+    z_bottom_world: f64,
+) -> Option<SlotGeomInfo> {
+    let stock_box = resolve_setup_stock_box_2d(prog, setup, None);
+    let jaw_top_z = q_mm(setup.workholding.get("jaw_top_z"));
+    let jaw_blocks_y = jaw_top_z.is_some_and(|jtz| z_bottom_world <= jtz + 0.5);
+
+    // Form A: `path: line from (x1, y1) to (x2, y2)`
+    if let Some(EvalVal::LinePath { start, end }) = op.fields.get("path") {
+        let p1 = op.transform.apply_xy(start.0, start.1);
+        let p2 = op.transform.apply_xy(end.0, end.1);
+        let (a, b) = if op.transform.is_reflected() {
+            (p2, p1)
+        } else {
+            (p1, p2)
+        };
+        let slot_w = q_mm(op.fields.get("width")).or(fallback_width_opt)?;
+        let slot_len = (b.0 - a.0).hypot(b.1 - a.1);
+        let mid = (0.5 * (a.0 + b.0), 0.5 * (a.1 + b.1));
+        let half_w = slot_w * 0.5;
+        let has_open_edge = stock_box.is_some_and(|sb| {
+            pt_touches_open_stock_edge(a, half_w, sb, jaw_blocks_y)
+                || pt_touches_open_stock_edge(b, half_w, sb, jaw_blocks_y)
+        });
+        let mut cands = vec![a];
+        if slot_len > 0.5 {
+            cands.push(mid);
+            cands.push(b);
+        }
+        return Some(SlotGeomInfo {
+            label: format!("slot W{slot_w:.1}mm × L{slot_len:.1}mm"),
+            slot_width_mm: slot_w,
+            slot_length_mm: slot_len,
+            has_open_edge,
+            candidate_entries: cands,
+            contour_name: None,
+        });
+    }
+
+    // Form B: named contour (`path` / `contour` / `boundary`)
+    let cname = op
+        .fields
+        .get("path")
+        .or_else(|| op.fields.get("contour"))
+        .or_else(|| op.fields.get("boundary"))
+        .and_then(EvalVal::as_str)?;
+    let cont = prog.contours.get(cname)?;
+
+    // B1: Obround slot contour (`polygon` carrying `from`, `to`, `width`)
+    if let Some((p1_loc, p2_loc, width)) = cont.items.iter().find_map(|it| {
+        if matches!(it.kind.as_str(), "polygon" | "slot") {
+            let p1 = tuple_xy(it.fields.get("from"))?;
+            let p2 = tuple_xy(it.fields.get("to"))?;
+            let w = q_mm(it.fields.get("width"))?;
+            Some((p1, p2, w))
+        } else {
+            None
+        }
+    }) {
+        let p1 = op.transform.apply_xy(p1_loc.0, p1_loc.1);
+        let p2 = op.transform.apply_xy(p2_loc.0, p2_loc.1);
+        let (a, b) = if op.transform.is_reflected() {
+            (p2, p1)
+        } else {
+            (p1, p2)
+        };
+        let slot_len = (b.0 - a.0).hypot(b.1 - a.1);
+        let mid = (0.5 * (a.0 + b.0), 0.5 * (a.1 + b.1));
+        let half_w = width * 0.5;
+        let has_open_edge = stock_box.is_some_and(|sb| {
+            pt_touches_open_stock_edge(a, half_w, sb, jaw_blocks_y)
+                || pt_touches_open_stock_edge(b, half_w, sb, jaw_blocks_y)
+        });
+        let mut cands = vec![a];
+        if slot_len > 0.5 {
+            cands.push(mid);
+            cands.push(b);
+        }
+        return Some(SlotGeomInfo {
+            label: cname.to_string(),
+            slot_width_mm: width,
+            slot_length_mm: slot_len,
+            has_open_edge,
+            candidate_entries: cands,
+            contour_name: Some(cname.to_string()),
+        });
+    }
+
+    // B2: Rectangular contour
+    if cont.items.len() == 1 && cont.items[0].kind == "rect" {
+        let it = &cont.items[0];
+        let (cx, cy) = tuple_xy(it.fields.get("center")).unwrap_or((0.0, 0.0));
+        let (w, h) = tuple_xy(it.fields.get("size"))?;
+        let ang_deg = q_angle_deg(it.fields.get("angle")).unwrap_or(0.0);
+        let (sa, ca) = ang_deg.to_radians().sin_cos();
+        let to_world = |lx: f64, ly: f64| -> (f64, f64) {
+            let rx = cx + (lx - cx) * ca - (ly - cy) * sa;
+            let ry = cy + (lx - cx) * sa + (ly - cy) * ca;
+            op.transform.apply_xy(rx, ry)
+        };
+        let slot_w = w.min(h);
+        let slot_len = (w.max(h) - slot_w).max(0.0);
+        let half_span = (w.max(h) * 0.5 - slot_w * 0.5).max(0.0);
+        let (a, mid, b) = if w >= h {
+            (
+                to_world(cx - half_span, cy),
+                to_world(cx, cy),
+                to_world(cx + half_span, cy),
+            )
+        } else {
+            (
+                to_world(cx, cy - half_span),
+                to_world(cx, cy),
+                to_world(cx, cy + half_span),
+            )
+        };
+        let open_edges = stock_box
+            .map(|sb| {
+                let mut oe = resolve_open_pocket_edges(op, cont, &op.transform, sb, slot_w, 0.0);
+                if jaw_blocks_y {
+                    oe.pos_y = false;
+                    oe.neg_y = false;
+                }
+                oe
+            })
+            .unwrap_or_default();
+        let mut cands = vec![a];
+        if half_span > 0.5 {
+            cands.push(mid);
+            cands.push(b);
+        }
+        return Some(SlotGeomInfo {
+            label: cname.to_string(),
+            slot_width_mm: slot_w,
+            slot_length_mm: slot_len,
+            has_open_edge: open_edges.any(),
+            candidate_entries: cands,
+            contour_name: Some(cname.to_string()),
+        });
+    }
+
+    // B3: General closed polygon contour
+    let world_pts = high_res_contour_world_pts(cont, &op.transform)?;
+    let (x0, x1, y0, y1) = polygon_bounds(&world_pts)?;
+    let dx = (x1 - x0).abs();
+    let dy = (y1 - y0).abs();
+    let slot_w = dx.min(dy);
+    let slot_len = (dx.max(dy) - slot_w).max(0.0);
+    let mid = (0.5 * (x0 + x1), 0.5 * (y0 + y1));
+    let open_edges = stock_box
+        .map(|sb| {
+            let mut oe = resolve_open_pocket_edges(op, cont, &op.transform, sb, slot_w, 0.0);
+            if jaw_blocks_y {
+                oe.pos_y = false;
+                oe.neg_y = false;
+            }
+            oe
+        })
+        .unwrap_or_default();
+    Some(SlotGeomInfo {
+        label: cname.to_string(),
+        slot_width_mm: slot_w,
+        slot_length_mm: slot_len,
+        has_open_edge: open_edges.any(),
+        candidate_entries: vec![mid],
+        contour_name: Some(cname.to_string()),
+    })
+}
+
+/// Verify entry point `pt` has strict wall clearance `>= d_pilot/2 + leave_wall + 0.25mm` inside slot.
+fn slot_entry_point_clears_walls(
+    prog: &ExpandedProgram,
+    op: &ExpandedOp,
+    geom: &SlotGeomInfo,
+    pt: (f64, f64),
+    d_pilot: f64,
+    leave_wall: f64,
+) -> bool {
+    let req_sd = d_pilot * 0.5 + leave_wall + SLOT_PILOT_WALL_CLEAR_PER_SIDE_MM - 1e-4;
+    if let Some(ref cname) = geom.contour_name {
+        if let Some(cont) = prog.contours.get(cname) {
+            if let Some(sd) = crate::gouge_verify::signed_dist_contour(pt, cont, &op.transform) {
+                return sd >= req_sd;
+            }
+        }
+    }
+    geom.slot_width_mm * 0.5 >= req_sd
+}
+
+/// Estimate closed-slot ramped-entry vs pilot-plunge-entry cutting times (seconds).
+#[allow(clippy::too_many_arguments)]
+fn estimate_slot_ramp_vs_pilot_s(
+    em: &CandidateTool,
+    slot_len: f64,
+    depth_mm: f64,
+    ctx: &PhysicsContext,
+) -> (f64, f64) {
+    let (vc_min, vc_max) =
+        process_health::mill_vc_window_for(&ctx.material, "slot", Some(&em.raw), ctx.is_tsc_op);
+    let vc = (vc_min + vc_max) * 0.5;
+    let rpm = ((1000.0 * vc) / (PI * em.dia_mm.max(0.5))).clamp(200.0, ctx.max_rpm);
+    let fz_bounds = turning_geom::milling_chip_load_bounds_for_envelope(
+        &ctx.env,
+        "slot",
+        &em.tool_type,
+        em.dia_mm,
+    );
+    let fz = (fz_bounds.opt_min + (fz_bounds.opt_max - fz_bounds.opt_min) * 0.45).max(0.008);
+    let slot_feed = (rpm * em.flutes * fz).clamp(40.0, 3500.0);
+
+    let (_, mut ap_max) = process_health::mill_ap_window_for(&ctx.material, "slot", em.dia_mm);
+    let full_slot_cap = if ctx.work_hardening {
+        (em.dia_mm * 0.30).max(0.8)
+    } else if ctx.mech_name.contains("Steel") || ctx.mech_name.contains("Iron") {
+        (em.dia_mm * 0.55).max(1.5)
+    } else {
+        (em.dia_mm * 0.90).max(2.0)
+    };
+    ap_max = ap_max.min(full_slot_cap).min(em.flute_len_mm * 0.85).max(0.4);
+    let n_z = (depth_mm / ap_max).ceil().max(1.0);
+
+    // With pre-drilled pilot hole: plunge directly into open pilot + straight cut at full slot feed.
+    let plunge_feed = (slot_feed * 0.60).max(60.0);
+    let cut_len = slot_len.max(em.dia_mm);
+    let t_pilot_slot = n_z * ((ap_max / plunge_feed) * 60.0 + (cut_len / slot_feed) * 60.0 + 0.6);
+
+    // Without pilot hole: closed narrow slot must zigzag ramp at <= 2.5°-3.0° at reduced ramp feed.
+    let ramp_deg = if ctx.work_hardening { 2.0_f64 } else { 3.0_f64 };
+    let ramp_dist_total = depth_mm / ramp_deg.to_radians().tan();
+    let ramp_feed = (slot_feed * 0.50).max(30.0);
+    let extra_floor_pass = (cut_len / slot_feed) * 60.0;
+    let ramp_reversals = (ramp_dist_total / cut_len.max(2.0)).ceil();
+    let t_ramp_slot = (ramp_dist_total / ramp_feed) * 60.0 + extra_floor_pass + ramp_reversals * 0.8;
+
+    (t_ramp_slot.max(t_pilot_slot), t_pilot_slot)
+}
+
+/// ClearNC #84: Automatic open-air entry pilot drill planner for narrow closed `slot` ops
+/// (activated by `entry: auto` on explicit-tool `slot`, OR `tools: auto` / `tools: [...]` on `slot`).
+#[allow(clippy::too_many_arguments)]
+fn plan_slot_entry_or_multi_tool(
+    prog: &ExpandedProgram,
+    setup: &ExpandedSetup,
+    op: &ExpandedOp,
+    machine: Option<&MachineProfile>,
+    prior_holes: &[PriorHoleRecord],
+    report: &mut ValidationReport,
+) -> Option<(Vec<ExpandedOp>, Option<MultiToolPlanSummary>)> {
+    let s_title = setup.title.as_str();
+    let st_title = op.step_title.as_str();
+    let uses_tools_pool = op.fields.contains_key("tools");
+    let mut had_error = false;
+
+    // 1. Validate `tool` vs `tools`
+    if uses_tools_pool && op.fields.contains_key("tool") {
+        report.add_error(
+            "CNC-M15",
+            "multi_tool_ambiguous_tool_field",
+            "Operation 'slot' specifies both 'tool' and 'tools' — use either a single 'tool' or a multi-tool 'tools' pool, not both.",
+            Some(op.span),
+            Some(s_title),
+            Some(st_title),
+            Some("Remove 'tool:' when using multi-tool 'tools: [...]' or 'tools: auto'."),
+        );
+        had_error = true;
+    }
+
+    // 2. Validate `optimize`
+    let policy = match op.fields.get("optimize") {
+        None => MultiToolPolicy::Balanced,
+        Some(v) => match v.as_str().and_then(MultiToolPolicy::parse) {
+            Some(p) => p,
+            None => {
+                report.add_error(
+                    "CNC-VAL",
+                    "invalid_multi_tool_optimize",
+                    "Operation 'slot' field 'optimize' must be one of: balanced, fastest, tool_life.",
+                    Some(op.span),
+                    Some(s_title),
+                    Some(st_title),
+                    Some("Use `optimize: balanced` (default), `optimize: fastest`, or `optimize: tool_life`."),
+                );
+                had_error = true;
+                MultiToolPolicy::Balanced
+            }
+        },
+    };
+
+    // 3. Gather candidate endmills and drills
+    let mut endmill_names: Vec<String> = Vec::new();
+    let mut drill_names: Vec<String> = Vec::new();
+    let mut explicit_spot_names: Vec<String> = Vec::new();
+
+    if uses_tools_pool {
+        match op.fields.get("tools") {
+            Some(v) if v.as_str().is_some_and(|s| s.eq_ignore_ascii_case("auto")) => {
+                for tname in &prog.tools_declared {
+                    if let Some(tmap) = prog.tools.get(tname) {
+                        let ttype = tmap.get("type").and_then(EvalVal::as_str).unwrap_or("");
+                        if is_compatible_endmill_type(ttype) {
+                            endmill_names.push(tname.clone());
+                        } else if is_compatible_pilot_drill_type(ttype) {
+                            drill_names.push(tname.clone());
+                        } else if is_compatible_spot_drill_type(ttype) {
+                            explicit_spot_names.push(tname.clone());
+                        }
+                    }
+                }
+                if endmill_names.is_empty() {
+                    report.add_error(
+                        "CNC-M15",
+                        "multi_tool_no_compatible_tools",
+                        "Operation 'slot' uses 'tools: auto', but no compatible endmill is declared in 'tools'.",
+                        Some(op.span),
+                        Some(s_title),
+                        Some(st_title),
+                        Some("Declare at least one flat_end_mill / bull_nose_end_mill / roughing_end_mill."),
+                    );
+                    had_error = true;
+                }
+            }
+            Some(EvalVal::List(items)) => {
+                if items.is_empty() {
+                    report.add_error(
+                        "CNC-M15",
+                        "multi_tool_empty_pool",
+                        "Operation 'slot' field 'tools' cannot be an empty list.",
+                        Some(op.span),
+                        Some(s_title),
+                        Some(st_title),
+                        None,
+                    );
+                    had_error = true;
+                }
+                let mut seen: HashSet<String> = HashSet::new();
+                for item in items {
+                    let Some(tname) = item.as_str() else {
+                        report.add_error(
+                            "CNC-M15",
+                            "multi_tool_invalid_entry",
+                            "Operation 'slot' field 'tools' entries must be tool identifiers.",
+                            Some(op.span),
+                            Some(s_title),
+                            Some(st_title),
+                            None,
+                        );
+                        had_error = true;
+                        continue;
+                    };
+                    if !seen.insert(tname.to_string()) {
+                        continue;
+                    }
+                    let Some(tmap) = prog.tools.get(tname) else {
+                        report.add_error(
+                            "CNC-U10",
+                            "unknown_tool",
+                            format!("Tool '{tname}' referenced in 'slot' tools list is not declared in 'tools'."),
+                            Some(op.span),
+                            Some(s_title),
+                            Some(st_title),
+                            None,
+                        );
+                        had_error = true;
+                        continue;
+                    };
+                    let ttype = tmap.get("type").and_then(EvalVal::as_str).unwrap_or("");
+                    if is_compatible_endmill_type(ttype) {
+                        endmill_names.push(tname.to_string());
+                    } else if is_compatible_pilot_drill_type(ttype) {
+                        drill_names.push(tname.to_string());
+                    } else if is_compatible_spot_drill_type(ttype) {
+                        explicit_spot_names.push(tname.to_string());
+                    } else {
+                        report.add_error(
+                            "CNC-M15",
+                            "multi_tool_incompatible_cutter",
+                            format!(
+                                "Tool '{tname}' (type '{ttype}') is not compatible with multi-tool 'slot' (allowed: flat_end_mill, roughing_end_mill, bull_nose_end_mill, twist_drill, u_drill, indexable_drill, spot_drill, center_drill)."
+                            ),
+                            Some(op.span),
+                            Some(s_title),
+                            Some(st_title),
+                            None,
+                        );
+                        had_error = true;
+                    }
+                }
+                if !had_error && endmill_names.is_empty() {
+                    report.add_error(
+                        "CNC-M15",
+                        "multi_tool_no_compatible_tools",
+                        "Operation 'slot' multi-tool pool must include at least one solid endmill.",
+                        Some(op.span),
+                        Some(s_title),
+                        Some(st_title),
+                        None,
+                    );
+                    had_error = true;
+                }
+            }
+            _ => {
+                report.add_error(
+                    "CNC-M15",
+                    "multi_tool_invalid_tools_field",
+                    "Operation 'slot' field 'tools' must be a list of tool names or `auto`.",
+                    Some(op.span),
+                    Some(s_title),
+                    Some(st_title),
+                    None,
+                );
+                had_error = true;
+            }
+        }
+    } else {
+        // Explicit `tool: <name>` with `entry: auto`: search entire declared crib for safe owned drills!
+        let Some(tname) = op.fields.get("tool").and_then(EvalVal::as_str) else {
+            // Let standard validator report missing tool.
+            let mut passthrough = op.clone();
+            passthrough.fields.remove("entry");
+            return Some((vec![passthrough], None));
+        };
+        if !prog.tools.contains_key(tname) {
+            // Let standard validator report unknown tool cleanly.
+            return Some((vec![op.clone()], None));
+        }
+        endmill_names.push(tname.to_string());
+        for dname in &prog.tools_declared {
+            if let Some(tmap) = prog.tools.get(dname) {
+                let ttype = tmap.get("type").and_then(EvalVal::as_str).unwrap_or("");
+                if is_compatible_pilot_drill_type(ttype) {
+                    drill_names.push(dname.clone());
+                } else if is_compatible_spot_drill_type(ttype) {
+                    explicit_spot_names.push(dname.clone());
+                }
+            }
+        }
+    }
+
+    if had_error {
+        return None;
+    }
+
+    let z_top_local = q_mm(op.fields.get("z_top")).unwrap_or(0.0);
+    let z_bottom_local = q_mm(op.fields.get("z_bottom"))
+        .or_else(|| q_mm(op.fields.get("depth")).map(|d| z_top_local - d.abs()))
+        .unwrap_or(z_top_local - 6.0);
+    let z_top_world = z_top_local + op.transform.dz;
+    let z_bottom_world = z_bottom_local + op.transform.dz;
+    let full_depth_mm = (z_top_local - z_bottom_local).abs().max(0.1);
+    let leave_wall = q_mm(op.fields.get("leave_wall")).unwrap_or(0.0).max(0.0);
+
+    let decl_order_map: HashMap<&str, usize> = prog
+        .tools_declared
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.as_str(), i))
+        .collect();
+
+    let build_em = |name: &str| -> CandidateTool {
+        let tmap = &prog.tools[name];
+        let tool_type = tmap
+            .get("type")
+            .and_then(EvalVal::as_str)
+            .unwrap_or("flat_end_mill")
+            .to_string();
+        let dia_mm = q_mm(tmap.get("dia")).unwrap_or(6.0).max(0.5);
+        let flutes = q_count(tmap.get("flutes")).unwrap_or(4.0).max(1.0);
+        let flute_len_mm = q_mm(tmap.get("flute_len")).unwrap_or(dia_mm * 2.5);
+        let reach_mm = q_mm(tmap.get("reach"))
+            .or_else(|| q_mm(tmap.get("max_reach")))
+            .unwrap_or(flute_len_mm * 1.15);
+        let holder_dia_mm = q_mm(tmap.get("holder_dia")).unwrap_or(dia_mm);
+        let center_cutting = tmap
+            .get("center_cutting")
+            .and_then(EvalVal::as_bool)
+            .unwrap_or(true);
+        CandidateTool {
+            name: name.to_string(),
+            tool_type,
+            dia_mm,
+            radius_mm: dia_mm * 0.5,
+            flutes,
+            flute_len_mm,
+            reach_mm,
+            holder_dia_mm,
+            center_cutting,
+            is_face_mill: false,
+            decl_order: *decl_order_map.get(name).unwrap_or(&999),
+            raw: tmap.clone(),
+        }
+    };
+
+    // For explicit-tool `slot`, fallback slot width is the endmill's diameter when `path: line` omits `width`.
+    let explicit_em_dia = (!uses_tools_pool)
+        .then(|| build_em(&endmill_names[0]).dia_mm);
+
+    let Some(geom) = resolve_slot_geom_info(prog, setup, op, explicit_em_dia, z_bottom_world) else {
+        if uses_tools_pool {
+            report.add_error(
+                "CNC-M15",
+                "multi_tool_missing_slot_width",
+                "Multi-tool 'slot' requires either a named 'contour' or 'path: line ...' with explicit 'width:'.",
+                Some(op.span),
+                Some(s_title),
+                Some(st_title),
+                Some("Add `width: <mm>` or reference a named obround/rect slot contour."),
+            );
+            return None;
+        }
+        let mut passthrough = op.clone();
+        passthrough.fields.remove("entry");
+        return Some((vec![passthrough], None));
+    };
+
+    let eff_slot_width = (geom.slot_width_mm - 2.0 * leave_wall).max(0.1);
+    let phys_ctx = PhysicsContext::new(prog, setup, op, machine);
+    let clearance = DrillClearanceContext::from_setup(prog, setup, op);
+    let is_through = clearance.is_through(z_bottom_world);
+
+    // 4. Select slot endmill (if `tools:` pool) or use explicit `tool:`
+    let mut skipped: Vec<MultiToolSkipEntry> = Vec::new();
+    let chosen_em = if uses_tools_pool {
+        let mut eligible_ems: Vec<CandidateTool> = Vec::new();
+        for ename in &endmill_names {
+            let em = build_em(ename);
+            if em.dia_mm > eff_slot_width + 1e-4 {
+                skipped.push(MultiToolSkipEntry {
+                    tool: em.name,
+                    tool_type: em.tool_type,
+                    dia_mm: r2(em.dia_mm),
+                    reason: format!(
+                        "Ø{:.1}mm exceeds effective slot width {eff_slot_width:.1}mm",
+                        em.dia_mm
+                    ),
+                });
+                continue;
+            }
+            if em.reach_mm + 1e-4 < full_depth_mm {
+                skipped.push(MultiToolSkipEntry {
+                    tool: em.name,
+                    tool_type: em.tool_type,
+                    dia_mm: r2(em.dia_mm),
+                    reason: format!(
+                        "reach {:.1}mm < slot depth {full_depth_mm:.1}mm",
+                        em.reach_mm
+                    ),
+                });
+                continue;
+            }
+            eligible_ems.push(em);
+        }
+        if eligible_ems.is_empty() {
+            report.add_error(
+                "CNC-M15",
+                "multi_tool_no_eligible_endmill",
+                format!(
+                    "No eligible endmill fits slot '{}' (effective width {eff_slot_width:.1}mm, depth {full_depth_mm:.1}mm).",
+                    geom.label
+                ),
+                Some(op.span),
+                Some(s_title),
+                Some(st_title),
+                Some("Declare an endmill with dia <= slot width and reach >= slot depth."),
+            );
+            return None;
+        }
+        eligible_ems.sort_by(|a, b| {
+            let a_flat = !is_through && a.tool_type == "flat_end_mill";
+            let b_flat = !is_through && b.tool_type == "flat_end_mill";
+            let a_flute_ok = a.flute_len_mm + 1e-4 >= full_depth_mm;
+            let b_flute_ok = b.flute_len_mm + 1e-4 >= full_depth_mm;
+            b_flat
+                .cmp(&a_flat)
+                .then_with(|| b_flute_ok.cmp(&a_flute_ok))
+                .then_with(|| b.dia_mm.total_cmp(&a.dia_mm))
+                .then_with(|| a.decl_order.cmp(&b.decl_order))
+        });
+        let best = eligible_ems[0].clone();
+        for other in eligible_ems.iter().skip(1) {
+            skipped.push(MultiToolSkipEntry {
+                tool: other.name.clone(),
+                tool_type: other.tool_type.clone(),
+                dia_mm: r2(other.dia_mm),
+                reason: format!(
+                    "Superseded by Ø{:.1}mm '{}' for slot '{}'",
+                    best.dia_mm, best.name, geom.label
+                ),
+            });
+        }
+        best
+    } else {
+        build_em(&endmill_names[0])
+    };
+
+    // 5. Evaluate eligibility for automatic open-air entry pilot drill (#84)
+    let explicit_entry_override = has_explicit_slot_entry_override(op);
+    let is_narrow_slot = chosen_em.dia_mm > NARROW_SLOT_TOOL_RATIO * geom.slot_width_mm + 1e-6;
+    let pilot_min_dia = 0.50 * chosen_em.dia_mm;
+    let pilot_max_dia = eff_slot_width - 2.0 * SLOT_PILOT_WALL_CLEAR_PER_SIDE_MM;
+
+    let (t_ramp_slot_s, t_pilot_slot_s) =
+        estimate_slot_ramp_vs_pilot_s(&chosen_em, geom.slot_length_mm, full_depth_mm, &phys_ctx);
+
+    let mut chosen_pilot: Option<(
+        DrillCandidate,
+        (f64, f64),
+        GuardedPilotDepth,
+        Option<SelectedSpotDrill>,
+        f64,
+    )> = None;
+
+    let skip_all_reason: Option<String> = if explicit_entry_override {
+        Some("User specified explicit slot entry strategy — pilot drill not injected".into())
+    } else if geom.has_open_edge {
+        Some("Slot has an open stock edge — horizontal open-air entry available without pilot drill".into())
+    } else if !is_narrow_slot {
+        Some(format!(
+            "Slot width {:.1}mm allows direct ramped/helical entry (Ø{:.1}mm <= 70% of width)",
+            geom.slot_width_mm, chosen_em.dia_mm
+        ))
+    } else if pilot_max_dia < pilot_min_dia - 1e-6 {
+        Some(format!(
+            "No valid pilot window (min {pilot_min_dia:.1}mm > max {pilot_max_dia:.1}mm with 0.25mm wall clearance/side)"
+        ))
+    } else {
+        None
+    };
+
+    if let Some(reason) = skip_all_reason {
+        if uses_tools_pool {
+            for dname in &drill_names {
+                let d = build_drill_candidate(
+                    dname,
+                    &prog.tools[dname],
+                    *decl_order_map.get(dname.as_str()).unwrap_or(&999),
+                );
+                skipped.push(MultiToolSkipEntry {
+                    tool: d.name,
+                    tool_type: d.tool_type,
+                    dia_mm: r2(d.dia_mm),
+                    reason: reason.clone(),
+                });
+            }
+        }
+    } else {
+        // Check if any candidate entry point already has a prior coaxial pilot drill.
+        let already_piloted = geom.candidate_entries.iter().any(|&pt| {
+            existing_coaxial_pilot_dia(
+                prior_holes,
+                &[pt],
+                pilot_min_dia,
+                z_top_world,
+                z_bottom_world,
+            )
+            .is_some()
+        });
+
+        if !already_piloted {
+            let mut eligible_drills: Vec<(DrillCandidate, (f64, f64), GuardedPilotDepth)> = Vec::new();
+            for dname in &drill_names {
+                let d = build_drill_candidate(
+                    dname,
+                    &prog.tools[dname],
+                    *decl_order_map.get(dname.as_str()).unwrap_or(&999),
+                );
+                if d.dia_mm < pilot_min_dia - 1e-6 || d.dia_mm > pilot_max_dia + 1e-6 {
+                    skipped.push(MultiToolSkipEntry {
+                        tool: d.name,
+                        tool_type: d.tool_type,
+                        dia_mm: r2(d.dia_mm),
+                        reason: format!(
+                            "Ø{:.1}mm outside safe slot entry pilot window ({pilot_min_dia:.1}–{pilot_max_dia:.1}mm)",
+                            d.dia_mm
+                        ),
+                    });
+                    continue;
+                }
+
+                // Pick best centerline entry point (prefer start point, fall back to midpoint/end
+                // if blocked by under-supports or tight geometry) with full wall clearance >= 0.25mm/side.
+                let mut best_pt_guard: Option<((f64, f64), GuardedPilotDepth, usize)> = None;
+                let mut last_err = String::from("no slot entry point clears walls by >= 0.25mm per side");
+                for (pt_rank, &pt) in geom.candidate_entries.iter().enumerate() {
+                    if !slot_entry_point_clears_walls(prog, op, &geom, pt, d.dia_mm, leave_wall) {
+                        continue;
+                    }
+                    match compute_guarded_pilot_depth(
+                        d.dia_mm,
+                        d.tip_angle_deg,
+                        d.is_udrill,
+                        &[pt],
+                        z_top_world,
+                        z_bottom_world,
+                        &clearance,
+                    ) {
+                        Ok(g) => {
+                            let better = match &best_pt_guard {
+                                None => true,
+                                Some((_, prev_g, prev_rank)) => {
+                                    // Always prefer an entry point completely clear of under-supports!
+                                    (!g.hit_under_support && prev_g.hit_under_support)
+                                        || (g.hit_under_support == prev_g.hit_under_support
+                                            && (g.pilot_depth_mm > prev_g.pilot_depth_mm + 0.20
+                                                || ((g.pilot_depth_mm - prev_g.pilot_depth_mm).abs() <= 0.20
+                                                    && pt_rank < *prev_rank)))
+                                }
+                            };
+                            if better {
+                                best_pt_guard = Some((pt, g, pt_rank));
+                            }
+                        }
+                        Err(why) => {
+                            last_err = why;
+                        }
+                    }
+                }
+
+                let Some((entry_pt, guarded, _)) = best_pt_guard else {
+                    skipped.push(MultiToolSkipEntry {
+                        tool: d.name,
+                        tool_type: d.tool_type,
+                        dia_mm: r2(d.dia_mm),
+                        reason: last_err,
+                    });
+                    continue;
+                };
+
+                if let Err(why) =
+                    check_drill_envelope_and_reach(&d, guarded.pilot_depth_mm, op, machine, &phys_ctx)
+                {
+                    skipped.push(MultiToolSkipEntry {
+                        tool: d.name,
+                        tool_type: d.tool_type,
+                        dia_mm: r2(d.dia_mm),
+                        reason: why,
+                    });
+                    continue;
+                }
+                eligible_drills.push((d, entry_pt, guarded));
+            }
+
+            eligible_drills.sort_by(|(a, _, _), (b, _, _)| {
+                b.dia_mm
+                    .total_cmp(&a.dia_mm)
+                    .then_with(|| drill_substrate_rank(b).cmp(&drill_substrate_rank(a)))
+                    .then_with(|| a.decl_order.cmp(&b.decl_order))
+            });
+
+            if let Some((best_drill, best_pt, best_guard)) = eligible_drills.first().cloned() {
+                for (other, _, _) in eligible_drills.iter().skip(1) {
+                    skipped.push(MultiToolSkipEntry {
+                        tool: other.name.clone(),
+                        tool_type: other.tool_type.clone(),
+                        dia_mm: r2(other.dia_mm),
+                        reason: format!(
+                            "Smaller than selected Ø{:.1}mm '{}' entry pilot drill",
+                            best_drill.dia_mm, best_drill.name
+                        ),
+                    });
+                }
+
+                let spot_opt = maybe_select_spot_drill(
+                    prog,
+                    &explicit_spot_names,
+                    &best_drill,
+                    best_guard.pilot_depth_mm,
+                    1,
+                    &[best_pt],
+                    prior_holes,
+                    &phys_ctx,
+                );
+                let drill_time_s = estimate_pilot_drill_time_s(
+                    &best_drill,
+                    best_guard.pilot_depth_mm,
+                    1,
+                    &phys_ctx,
+                );
+                let spot_time_and_tc = spot_opt
+                    .as_ref()
+                    .map_or(0.0, |s| s.est_time_s + TOOL_CHANGE_PENALTY_S);
+                let plan_a_total_s =
+                    spot_time_and_tc + drill_time_s + TOOL_CHANGE_PENALTY_S + t_pilot_slot_s;
+
+                let is_tough_material = phys_ctx.work_hardening
+                    || phys_ctx.mech_name.contains("Steel")
+                    || phys_ctx.mech_name.contains("Iron")
+                    || phys_ctx.mech_name.contains("Titanium");
+                let high_risk_narrow_ramp = (is_tough_material
+                    && full_depth_mm >= chosen_em.dia_mm * 1.25)
+                    || full_depth_mm >= chosen_em.dia_mm * 1.8
+                    || (geom.slot_length_mm <= chosen_em.dia_mm * 2.0
+                        && full_depth_mm >= chosen_em.dia_mm * 0.9);
+                let deep_enough = full_depth_mm >= 3.5;
+
+                let should_dispatch_pilot = deep_enough
+                    && match policy {
+                        MultiToolPolicy::Fastest => plan_a_total_s < t_ramp_slot_s - 0.1,
+                        MultiToolPolicy::Balanced => {
+                            plan_a_total_s < t_ramp_slot_s - 0.1 || high_risk_narrow_ramp
+                        }
+                        MultiToolPolicy::ToolLife => {
+                            plan_a_total_s < t_ramp_slot_s * 1.35
+                                || full_depth_mm >= chosen_em.dia_mm * 0.75
+                        }
+                    };
+
+                if should_dispatch_pilot {
+                    chosen_pilot = Some((best_drill, best_pt, best_guard, spot_opt, drill_time_s));
+                } else {
+                    let tc_total = TOOL_CHANGE_PENALTY_S
+                        + if spot_opt.is_some() { TOOL_CHANGE_PENALTY_S } else { 0.0 };
+                    skipped.push(MultiToolSkipEntry {
+                        tool: best_drill.name,
+                        tool_type: best_drill.tool_type,
+                        dia_mm: r2(best_drill.dia_mm),
+                        reason: format!(
+                            "Shallow closed slot ({full_depth_mm:.1}mm) — ramp entry beats {tc_total:.0}s tool-change penalty (policy: {})",
+                            policy.as_str()
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    // 6. Emit sub-ops and MultiToolPlanSummary
+    let slot_area_mm2 =
+        geom.slot_length_mm * geom.slot_width_mm + PI * (geom.slot_width_mm * 0.5).powi(2);
+    let total_vol_mm3 = (slot_area_mm2 * full_depth_mm).max(1.0);
+    let total_volume_cm3 = total_vol_mm3 / 1000.0;
+
+    let mut sub_ops: Vec<ExpandedOp> = Vec::new();
+    let mut dispatched: Vec<MultiToolDispatchEntry> = Vec::new();
+    let mut slot_op = clone_clean_base_op(op, "slot");
+    slot_op.fields.remove("max_drill_tip_z");
+    slot_op
+        .fields
+        .insert("tool".into(), EvalVal::Ident(chosen_em.name.clone()));
+    // Strip `entry: auto` so downstream compiler/validator sees clean entry state
+    if is_entry_auto(&slot_op) {
+        slot_op.fields.remove("entry");
+    }
+
+    let (slot_time_s, total_time_s) =
+        if let Some((drill, entry_pt, guard, spot_opt, drill_time_s)) = chosen_pilot {
+            let mut tc_penalty = TOOL_CHANGE_PENALTY_S;
+            let world_at_val = EvalVal::List(vec![EvalVal::Tuple(vec![
+                EvalVal::Qty(Quantity::mm(r3(entry_pt.0))),
+                EvalVal::Qty(Quantity::mm(r3(entry_pt.1))),
+            ])]);
+            let entry_tf = Transform2D {
+                dz: op.transform.dz,
+                label: op.transform.label.clone(),
+                ..Transform2D::default()
+            };
+
+            if let Some(spot) = spot_opt {
+                tc_penalty += TOOL_CHANGE_PENALTY_S;
+                let mut sp_op = build_derived_hole_subop(op, "spot_drill", &spot.name);
+                sp_op.transform = entry_tf.clone();
+                sp_op.fields.insert("at".into(), world_at_val.clone());
+                sp_op
+                    .fields
+                    .insert("z_top".into(), EvalVal::Qty(Quantity::mm(r3(z_top_local))));
+                sp_op.fields.insert(
+                    "depth".into(),
+                    EvalVal::Qty(Quantity::mm(r3(spot.spot_depth_mm))),
+                );
+                sub_ops.push(sp_op);
+                dispatched.push(MultiToolDispatchEntry {
+                    tool: spot.name,
+                    tool_type: spot.tool_type,
+                    dia_mm: spot.dia_mm,
+                    role: "spot_drill".into(),
+                    volume_pct: 0.0,
+                    est_time_s: r1(spot.est_time_s),
+                    reason: spot.reason,
+                });
+            }
+
+            let mut dr_op = build_derived_hole_subop(op, "drill", &drill.name);
+            dr_op.transform = entry_tf;
+            dr_op.fields.insert("at".into(), world_at_val);
+            dr_op
+                .fields
+                .insert("z_top".into(), EvalVal::Qty(Quantity::mm(r3(z_top_local))));
+            dr_op.fields.insert(
+                "depth".into(),
+                EvalVal::Qty(Quantity::mm(r3(guard.pilot_depth_mm))),
+            );
+            dr_op
+                .fields
+                .insert("depth_ref".into(), EvalVal::Ident("tip".into()));
+            if let Some(mdz) = op.fields.get("max_drill_tip_z") {
+                dr_op.fields.insert("max_drill_tip_z".into(), mdz.clone());
+            }
+            if drill.is_udrill && !op.fields.contains_key("coolant") {
+                dr_op.fields.remove("coolant");
+            }
+            sub_ops.push(dr_op);
+
+            // Attach internal entry-pilot metadata onto `slot_op` for optimizer, validator,
+            // auto_params transparency, and open-air plunge compiler integration.
+            slot_op.fields.insert(
+                "_entry_pilot_xy".into(),
+                EvalVal::Tuple(vec![
+                    EvalVal::Qty(Quantity::mm(r3(entry_pt.0))),
+                    EvalVal::Qty(Quantity::mm(r3(entry_pt.1))),
+                ]),
+            );
+            slot_op.fields.insert(
+                "_entry_pilot_dia".into(),
+                EvalVal::Qty(Quantity::mm(r3(drill.dia_mm))),
+            );
+            slot_op.fields.insert(
+                "_entry_pilot_tip_z".into(),
+                EvalVal::Qty(Quantity::mm(r3(guard.tip_z_world - op.transform.dz))),
+            );
+            slot_op.fields.insert(
+                "_entry_pilot_full_dia_z".into(),
+                EvalVal::Qty(Quantity::mm(r3(guard.full_dia_z_world - op.transform.dz))),
+            );
+            slot_op
+                .fields
+                .insert("_entry_pilot_tool".into(), EvalVal::Str(drill.name.clone()));
+            slot_op.fields.insert(
+                "_entry_pilot_guard".into(),
+                EvalVal::Str(guard.guard_note.clone()),
+            );
+
+            let pilot_vol_pct = r1((guard.volume_mm3_per_hole / total_vol_mm3 * 100.0).clamp(1.0, 85.0));
+            dispatched.push(MultiToolDispatchEntry {
+                tool: drill.name.clone(),
+                tool_type: drill.tool_type.clone(),
+                dia_mm: r2(drill.dia_mm),
+                role: "entry_pilot".into(),
+                volume_pct: pilot_vol_pct,
+                est_time_s: r1(drill_time_s),
+                reason: format!(
+                    "Open-air entry pilot Ø{:.1}mm at ({:.1}, {:.1}) × {:.2}mm ({})",
+                    drill.dia_mm, entry_pt.0, entry_pt.1, guard.pilot_depth_mm, guard.guard_note
+                ),
+            });
+
+            let spot_t: f64 = dispatched
+                .iter()
+                .filter(|d| d.role == "spot_drill")
+                .map(|d| d.est_time_s)
+                .sum();
+            (
+                t_pilot_slot_s,
+                spot_t + drill_time_s + t_pilot_slot_s + tc_penalty,
+            )
+        } else {
+            (t_ramp_slot_s, t_ramp_slot_s)
+        };
+
+    let has_entry_pilot = slot_op.fields.contains_key("_entry_pilot_xy");
+    sub_ops.push(slot_op);
+
+    let pilot_pct: f64 = dispatched
+        .iter()
+        .filter(|d| d.role == "entry_pilot")
+        .map(|d| d.volume_pct)
+        .sum();
+    let slot_pct = r1((100.0 - pilot_pct).max(0.0));
+    let slot_reason = if has_entry_pilot {
+        format!(
+            "Plunge into cleared entry pilot and mill narrow closed slot '{}' (W{:.1}mm × {full_depth_mm:.1}mm)",
+            geom.label, geom.slot_width_mm
+        )
+    } else if geom.has_open_edge {
+        format!(
+            "Open-edge horizontal entry slot '{}' (W{:.1}mm × {full_depth_mm:.1}mm)",
+            geom.label, geom.slot_width_mm
+        )
+    } else {
+        format!(
+            "Ramped entry slot '{}' (W{:.1}mm × {full_depth_mm:.1}mm)",
+            geom.label, geom.slot_width_mm
+        )
+    };
+    dispatched.push(MultiToolDispatchEntry {
+        tool: chosen_em.name.clone(),
+        tool_type: chosen_em.tool_type.clone(),
+        dia_mm: r2(chosen_em.dia_mm),
+        role: "slot_mill".into(),
+        volume_pct: slot_pct,
+        est_time_s: r1(slot_time_s),
+        reason: slot_reason,
+    });
+
+    // Emit MultiToolPlanSummary whenever `tools:` was used OR an entry pilot was injected
+    // (or drills were considered & skipped under `entry: auto`).
+    let emit_summary = uses_tools_pool || has_entry_pilot || !skipped.is_empty();
+    let summary_opt = if emit_summary {
+        let est_total_time_s = r1(total_time_s);
+        let est_single_tool_time_s = r1(t_ramp_slot_s.max(est_total_time_s));
+        let time_saved_s = r1((est_single_tool_time_s - est_total_time_s).max(0.0));
+        Some(MultiToolPlanSummary {
+            source_line: op.span.line,
+            setup_name: setup.title.clone(),
+            step_title: op.step_title.clone(),
+            boundary: geom.label,
+            policy: policy.as_str().to_string(),
+            depth_mm: r2(full_depth_mm),
+            total_volume_cm3: r2(total_volume_cm3),
+            dispatched,
+            skipped,
+            est_total_time_s,
+            est_single_tool_time_s,
+            time_saved_s,
+        })
+    } else {
+        None
+    };
+
+    Some((sub_ops, summary_opt))
 }

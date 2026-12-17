@@ -151,7 +151,7 @@ pub(crate) fn resolve_slot_ramp_mode(
     step_down: f64,
 ) -> SlotRampMode {
     let dz = z_top - z_bot;
-    if dz <= 1e-6 {
+    if dz <= 1e-6 || op.fields.contains_key("_entry_pilot_xy") {
         return SlotRampMode {
             continuous: false,
             max_ramp_deg: DEFAULT_SLOT_MAX_RAMP_DEG,

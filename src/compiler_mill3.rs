@@ -8321,10 +8321,83 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                                     )
                                                 }
                                                 EntryStrategy::Plunge => {
-                                                    moves.push(Move { kind: "rapid".into(), x: Some(opt_path.start.0), y: Some(opt_path.start.1), ..base.clone() });
-                                                    moves.push(Move { kind: "rapid".into(), z: Some(crate::cycle_opt::live_z_approach(z_cur, z_top, clearance_z, hop_z)), ..base.clone() });
-                                                    moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
-                                                    opt_path
+                                                    if op.kind == "slot" {
+                                                        if let Some((px, py)) = tuple_xy(op.fields.get("_entry_pilot_xy")) {
+                                                            let is_closed_slot = crate::profile_opt::is_closed_path(&opt_path);
+                                                            let aligned_path = if is_closed_slot {
+                                                                rotate_closed_path_nearest_to(&opt_path, (px, py))
+                                                            } else if opt_path.segs.len() == 1 {
+                                                                let ep = opt_path.end();
+                                                                if (ep.0 - px).hypot(ep.1 - py) < (opt_path.start.0 - px).hypot(opt_path.start.1 - py) - 0.1 {
+                                                                    opt_path.reversed()
+                                                                } else {
+                                                                    opt_path.clone()
+                                                                }
+                                                            } else {
+                                                                opt_path.clone()
+                                                            };
+                                                            let is_cc = tool
+                                                                .get("center_cutting")
+                                                                .and_then(EvalVal::as_bool)
+                                                                .unwrap_or(true);
+                                                            let pilot_full_z = q_opt(op.fields.get("_entry_pilot_full_dia_z"))
+                                                                .map(|z| z + op.transform.dz)
+                                                                .unwrap_or(z_bot);
+                                                            let pilot_dia_here = q_opt(op.fields.get("_entry_pilot_dia")).unwrap_or(0.0);
+                                                            // A non-center-cutting endmill can plunge straight down while
+                                                            // strictly inside the full-diameter cleared pilot zone (`z_next >= pilot_full_z`);
+                                                            // below the blind drill cone, ramp gently along the slot floor instead!
+                                                            let can_plunge_in_pilot = is_cc
+                                                                || (z_next >= pilot_full_z - 0.05 && pilot_dia_here >= tdia - 0.1);
+                                                            if can_plunge_in_pilot {
+                                                                moves.push(Move { kind: "rapid".into(), x: Some(px), y: Some(py), ..base.clone() });
+                                                                moves.push(Move { kind: "rapid".into(), z: Some(crate::cycle_opt::live_z_approach(z_cur, z_top, clearance_z, hop_z)), ..base.clone() });
+                                                                moves.push(Move {
+                                                                    kind: "linear".into(),
+                                                                    z: Some(z_next),
+                                                                    feed: Some(plunge_feed),
+                                                                    feed_mode: Some("mm_min".into()),
+                                                                    meta: json!({ "pilot_entry_plunge": true }),
+                                                                    ..base.clone()
+                                                                });
+                                                                if (aligned_path.start.0 - px).hypot(aligned_path.start.1 - py) > 1e-4 {
+                                                                    moves.push(Move {
+                                                                        kind: "linear".into(),
+                                                                        x: Some(aligned_path.start.0),
+                                                                        y: Some(aligned_path.start.1),
+                                                                        z: Some(z_next),
+                                                                        feed: Some(feed),
+                                                                        feed_mode: Some("mm_min".into()),
+                                                                        meta: json!({ "pilot_entry_engage": true }),
+                                                                        ..base.clone()
+                                                                    });
+                                                                }
+                                                                aligned_path
+                                                            } else {
+                                                                emit_path_ramp_entry(
+                                                                    &mut moves,
+                                                                    &base,
+                                                                    &aligned_path,
+                                                                    z_cur,
+                                                                    z_next,
+                                                                    clearance_z,
+                                                                    3.0,
+                                                                    plunge_feed,
+                                                                    feed,
+                                                                )
+                                                            }
+                                                        } else {
+                                                            moves.push(Move { kind: "rapid".into(), x: Some(opt_path.start.0), y: Some(opt_path.start.1), ..base.clone() });
+                                                            moves.push(Move { kind: "rapid".into(), z: Some(crate::cycle_opt::live_z_approach(z_cur, z_top, clearance_z, hop_z)), ..base.clone() });
+                                                            moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
+                                                            opt_path
+                                                        }
+                                                    } else {
+                                                        moves.push(Move { kind: "rapid".into(), x: Some(opt_path.start.0), y: Some(opt_path.start.1), ..base.clone() });
+                                                        moves.push(Move { kind: "rapid".into(), z: Some(crate::cycle_opt::live_z_approach(z_cur, z_top, clearance_z, hop_z)), ..base.clone() });
+                                                        moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
+                                                        opt_path
+                                                    }
                                                 }
                                             };
                                             emit_contour_path_moves_scaled(
@@ -12455,6 +12528,36 @@ fn build_rect_contour(
 /// Rotate a closed contour path to the midpoint of a straight segment whose outward lead-in/out
 /// probe zone clears all obstacles (`pt_ok`). Prefers the longest straight edge whose full lead
 /// footprint passes `pt_ok`, falling back cleanly to `rotate_to_longest_straight_midpoint`.
+fn rotate_closed_path_nearest_to(path: &ContourPath2D, target: (f64, f64)) -> ContourPath2D {
+    if !crate::profile_opt::is_closed_path(path) || path.segs.is_empty() {
+        return path.clone();
+    }
+    let n = path.segs.len();
+    let mut best_idx = 0usize;
+    let mut best_d = (path.start.0 - target.0).hypot(path.start.1 - target.1);
+    let mut best_pt = path.start;
+    let mut cur = path.start;
+    for (idx, seg) in path.segs.iter().enumerate() {
+        let d = (cur.0 - target.0).hypot(cur.1 - target.1);
+        if d < best_d {
+            best_d = d;
+            best_idx = idx;
+            best_pt = cur;
+        }
+        cur = seg.end();
+    }
+    if best_idx == 0 {
+        return path.clone();
+    }
+    let mut new_segs = Vec::with_capacity(n);
+    new_segs.extend_from_slice(&path.segs[best_idx..]);
+    new_segs.extend_from_slice(&path.segs[..best_idx]);
+    ContourPath2D {
+        start: best_pt,
+        segs: new_segs,
+    }
+}
+
 fn rotate_closed_path_avoiding_obstacles(
     path: &ContourPath2D,
     crc_code: &str,
@@ -16639,7 +16742,8 @@ fn emit_helical_bore_op(
     let r_tool = bg.tool_dia * 0.5;
     let z_start = r3(bg.z_top);
     let z_end = r3(bg.z_bottom);
-    let dz_total = (z_start - z_end).max(0.0);
+    let blind_pilot_full_dia_z = q_opt(op.fields.get("_pilot_full_dia_z"))
+        .map(|z| r3((z + op.transform.dz + 0.5).min(z_start).max(z_end)));
 
     moves.push(Move {
         kind: "rapid".into(),
@@ -16662,8 +16766,8 @@ fn emit_helical_bore_op(
         let r_pilot = bg.pilot_dia.or(inferred_pilot).unwrap_or(0.0) * 0.5;
 
         // Build ordered radial helical passes for this bore:
-        // (orbit_r, step_down, feed, rpm_opt, comp_mode, do_spring, is_final)
-        let mut radial_passes: Vec<(f64, f64, f64, Option<f64>, MillCompMode, bool, bool)> =
+        // (orbit_r, pass_z_start, step_down, feed, rpm_opt, comp_mode, do_spring, is_final)
+        let mut radial_passes: Vec<(f64, f64, f64, f64, Option<f64>, MillCompMode, bool, bool)> =
             Vec::new();
 
         let do_separate_finish = bg.finish_pass && bg.leave_wall > 1e-4;
@@ -16694,10 +16798,40 @@ fn emit_helical_bore_op(
             rough_radii.push(r_rough_target);
         }
 
+        // For blind flat-bottom bores with a tip-guarded pilot drill whose outer roughing ring
+        // does not sweep the bore center (`rough_radii[0] > r_tool`), add inner floor-cleanup
+        // helical pass(es) starting from the pilot's full-diameter shoulder Z down to `z_end`
+        // so the drill cone and 0.25mm floor allowance are milled 100% flat with zero center stub.
+        let mut blind_center_floor_radii: Vec<(f64, f64)> = Vec::new();
+        if let Some(z_cone_top) = blind_pilot_full_dia_z {
+            if let Some(&first_r) = rough_radii.first() {
+                if first_r > r_tool + 0.05 && z_cone_top > z_end + 0.05 {
+                    let mut r_in = (r_tool * 0.45).min(first_r - 0.1).max(0.1);
+                    while r_in < first_r - 0.05 && blind_center_floor_radii.len() < 12 {
+                        blind_center_floor_radii.push((r_in, z_cone_top));
+                        r_in += step_over_mm;
+                    }
+                }
+            }
+        }
+
         if do_separate_finish {
             for r_orb in rough_radii {
                 radial_passes.push((
                     r_orb,
+                    z_start,
+                    bg.step_down,
+                    rough_feed,
+                    resolved_rpm,
+                    MillCompMode::Cam,
+                    false,
+                    false,
+                ));
+            }
+            for (r_in, z_in) in blind_center_floor_radii {
+                radial_passes.push((
+                    r_in,
+                    z_in,
                     bg.step_down,
                     rough_feed,
                     resolved_rpm,
@@ -16708,6 +16842,7 @@ fn emit_helical_bore_op(
             }
             radial_passes.push((
                 bg.orbit_r_finish,
+                z_start,
                 bg.finish_step_down,
                 finish_feed,
                 finish_rpm,
@@ -16716,11 +16851,24 @@ fn emit_helical_bore_op(
                 true,
             ));
         } else {
+            for (r_in, z_in) in blind_center_floor_radii {
+                radial_passes.push((
+                    r_in,
+                    z_in,
+                    bg.step_down,
+                    rough_feed,
+                    resolved_rpm,
+                    MillCompMode::Cam,
+                    false,
+                    false,
+                ));
+            }
             let n_r = rough_radii.len();
             for (idx, r_orb) in rough_radii.into_iter().enumerate() {
                 let is_last_r = idx + 1 == n_r;
                 radial_passes.push((
                     r_orb,
+                    z_start,
                     bg.step_down,
                     rough_feed,
                     resolved_rpm,
@@ -16746,9 +16894,10 @@ fn emit_helical_bore_op(
             });
         }
 
-        for (pass_idx, &(raw_r_orb, pass_sd, pass_feed, pass_rpm, pass_cm, do_spring, is_final)) in
+        for (pass_idx, &(raw_r_orb, pass_z_start, pass_sd, pass_feed, pass_rpm, pass_cm, do_spring, is_final)) in
             radial_passes.iter().enumerate()
         {
+            let pass_dz_total = (pass_z_start - z_end).max(0.0);
             if let Some(rpm) = pass_rpm {
                 if last_spindle_rpm.is_none_or(|prev| (prev - rpm).abs() > 0.5) {
                     moves.push(Move {
@@ -16825,7 +16974,7 @@ fn emit_helical_bore_op(
                     kind: "linear".into(),
                     x: Some(p_arc_start.0),
                     y: Some(p_arc_start.1),
-                    z: Some(z_start),
+                    z: Some(pass_z_start),
                     feed: Some(descend_feed),
                     feed_mode: Some("mm_min".into()),
                     meta: json!({
@@ -16839,7 +16988,7 @@ fn emit_helical_bore_op(
                     kind: "linear".into(),
                     x: Some(cx),
                     y: Some(cy),
-                    z: Some(z_start),
+                    z: Some(pass_z_start),
                     feed: Some(descend_feed),
                     feed_mode: Some("mm_min".into()),
                     ..base.clone()
@@ -16851,7 +17000,7 @@ fn emit_helical_bore_op(
                         kind: "linear".into(),
                         x: Some(p_arc_start.0),
                         y: Some(pre_y),
-                        z: Some(z_start),
+                        z: Some(pass_z_start),
                         feed: Some(approach_feed),
                         feed_mode: Some("mm_min".into()),
                         ..base.clone()
@@ -16860,7 +17009,7 @@ fn emit_helical_bore_op(
                         kind: "linear".into(),
                         x: Some(p_arc_start.0),
                         y: Some(p_arc_start.1),
-                        z: Some(z_start),
+                        z: Some(pass_z_start),
                         feed: Some(lead_feed),
                         feed_mode: Some("mm_min".into()),
                         meta: json!({
@@ -16875,7 +17024,7 @@ fn emit_helical_bore_op(
                         kind: "linear".into(),
                         x: Some(p_arc_start.0),
                         y: Some(p_arc_start.1),
-                        z: Some(z_start),
+                        z: Some(pass_z_start),
                         feed: Some(lead_feed),
                         feed_mode: Some("mm_min".into()),
                         ..base.clone()
@@ -16897,7 +17046,7 @@ fn emit_helical_bore_op(
                 kind: arc_kind.into(),
                 x: Some(p_engage.0),
                 y: Some(p_engage.1),
-                z: Some(z_start),
+                z: Some(pass_z_start),
                 i: Some(r3(acx - p_arc_start.0)),
                 j: Some(0.0),
                 feed: Some(lead_feed),
@@ -16906,13 +17055,13 @@ fn emit_helical_bore_op(
                 ..base.clone()
             });
 
-            // 3. Helical turns from z_start down to z_end
-            let n_turns = ((dz_total / pass_sd.max(0.05)).ceil() as usize).max(1);
+            // 3. Helical turns from pass_z_start down to z_end
+            let n_turns = ((pass_dz_total / pass_sd.max(0.05)).ceil() as usize).max(1);
             for t in 1..=n_turns {
                 let z_t = if t == n_turns {
                     z_end
                 } else {
-                    r3(z_start - dz_total * (t as f64 / n_turns as f64))
+                    r3(pass_z_start - pass_dz_total * (t as f64 / n_turns as f64))
                 };
                 let mut hmeta = json!({
                     "force_xy": true,

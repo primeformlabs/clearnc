@@ -179,7 +179,8 @@ pub(crate) fn allowed_op_keys(kind: &str) -> Option<&'static [&'static str]> {
             "stages", "skip_stages",
         ]),
         "bore" | "circle_mill" => Some(&[
-            "tool", "at", "dia", "z_top", "z_bottom", "depth",
+            "tool", "tools", "optimize", "finish", "max_drill_tip_z",
+            "at", "dia", "z_top", "z_bottom", "depth",
             "step_down", "step_over", "pilot_dia", "leave_wall",
             "finish_pass", "finish_feed", "finish_step_down", "finish_speed",
             "lead_in", "lead_out", "comp_mode", "entry", "helix_ramp", "spring_pass",
@@ -234,7 +235,8 @@ pub(crate) fn allowed_op_keys(kind: &str) -> Option<&'static [&'static str]> {
             "stages", "skip_stages",
         ]),
         "slot" => Some(&[
-            "tool", "path", "contour", "boundary", "width", "leave_wall", "z_top", "z_bottom",
+            "tool", "tools", "optimize", "max_drill_tip_z",
+            "path", "contour", "boundary", "width", "leave_wall", "z_top", "z_bottom",
             "depth", "step_down", "entry", "speed", "feed", "coolant", "datum_tag", "datum_tags",
             "stages", "skip_stages",
         ]),
@@ -12631,7 +12633,13 @@ fn validate_mill3(
                     let has_open_sides = op.kind == "pocket"
                         && (op.fields.contains_key("open_sides")
                             || crate::adaptive_mill::is_geom_open_pocket(prog, setup, op, tdia_cc));
-                    if !cc && entry_kind == "plunge" && !has_open_sides {
+                    let has_entry_pilot = op.kind == "slot"
+                        && q_val(
+                            op.fields.get("_entry_pilot_dia"),
+                            &[Dimension::Length, Dimension::Diameter],
+                        )
+                        .is_some_and(|pd| pd >= 0.50 * tdia_cc - 1e-4);
+                    if !cc && entry_kind == "plunge" && !has_open_sides && !has_entry_pilot {
                         report.add_error(
                             "CNC-M01",
                             "mill_non_center_plunge",
