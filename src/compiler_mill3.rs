@@ -8602,7 +8602,9 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                 _ => ("drill", tool_angle_opt.unwrap_or(118.0)),
                             };
                             let hole_dia = if op.kind == "tap" {
-                                tool.get("spec")
+                                op.fields
+                                    .get("spec")
+                                    .or_else(|| tool.get("spec"))
                                     .and_then(EvalVal::as_str)
                                     .and_then(parse_iso_metric)
                                     .map(|(d, _)| d)
@@ -8655,7 +8657,12 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                 0.0
                             };
                             let (ckind, use_feed, pitch_opt) = if op.kind == "tap" {
-                                let spec = tool.get("spec").and_then(EvalVal::as_str).unwrap_or("M6x1.0");
+                                let spec = op
+                                    .fields
+                                    .get("spec")
+                                    .or_else(|| tool.get("spec"))
+                                    .and_then(EvalVal::as_str)
+                                    .unwrap_or("M6x1.0");
                                 let pitch = parse_iso_metric(spec).map(|(_, p)| p).unwrap_or(1.0);
                                 ("cycle_tap", (rpm * pitch * 100.0).round() / 100.0, Some(pitch))
                             } else if peck > 0.0 {
@@ -18450,7 +18457,9 @@ fn resolve_mill3_rpm(op: &ExpandedOp, tool: &HashMap<String, EvalVal>) -> Option
     if sp.dimension == Dimension::SurfaceSpeed {
         let dia = q_opt(tool.get("dia"))
             .or_else(|| {
-                tool.get("spec")
+                op.fields
+                    .get("spec")
+                    .or_else(|| tool.get("spec"))
                     .and_then(EvalVal::as_str)
                     .and_then(parse_iso_metric)
                     .map(|(d, _)| d)

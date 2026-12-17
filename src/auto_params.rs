@@ -1975,7 +1975,8 @@ pub fn apply_turning_auto_params(
                 let wants_auto_secondary = match kind.as_str() {
                     "face" | "back_face" => !has_speed || !has_feed || !has_doc || !has_from_z,
                     "turn_rough" | "bore_rough" => !has_speed || !has_feed || !has_doc,
-                    "thread" | "tap" => !has_speed,
+                    "thread" => !has_speed,
+                    "tap" => !has_speed || !has_feed,
                     "part_transfer" => {
                         !has_speed || !has_feed || !op.fields.contains_key("sync_rpm")
                     }

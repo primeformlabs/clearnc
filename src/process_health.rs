@@ -1104,9 +1104,14 @@ fn evaluate_lathe_op(
     let ref_dia = match kind {
         "center_drill" => (tool_dia * 1.9).max(2.0),
         "drill" | "ream" => tool_dia.max(1.0),
-        "tap" => parse_thread_spec(tool.and_then(|t| t.get("spec")).and_then(EvalVal::as_str))
-            .map(|(d, _)| d)
-            .unwrap_or(tool_dia.max(6.0)),
+        "tap" => parse_thread_spec(
+            op.fields
+                .get("spec")
+                .or_else(|| tool.and_then(|t| t.get("spec")))
+                .and_then(EvalVal::as_str),
+        )
+        .map(|(d, _)| d)
+        .unwrap_or(tool_dia.max(6.0)),
         "thread" => parse_thread_spec(op.fields.get("spec").and_then(EvalVal::as_str))
             .map(|(d, _)| d)
             .unwrap_or(ctx.stock_dia),
@@ -1401,36 +1406,60 @@ fn evaluate_lathe_op(
     }
 
     // Coupled Physics: Power, Force, MRR, Beam Deflection
-    let power_vc = if matches!(kind, "drill" | "center_drill") {
-        actual_vc * 0.5
+    let (power_kw, mrr_cm3_min, cutting_force_n) = if kind == "tap" {
+        let tap_spec = op
+            .fields
+            .get("spec")
+            .or_else(|| tool.and_then(|t| t.get("spec")))
+            .and_then(EvalVal::as_str);
+        let tap_pitch = parse_thread_spec(tap_spec)
+            .map(|(_, p)| p)
+            .unwrap_or_else(|| fpr.max(0.25));
+        let (p, mrr) = turning_geom::estimate_tapping_power_and_mrr(
+            mech.specific_cutting_force_n_mm2,
+            ref_dia,
+            tap_pitch,
+            actual_rpm,
+            0.80,
+        );
+        let f_cut = if actual_vc > 0.5 {
+            (p * 0.80 * 60_000.0) / actual_vc
+        } else {
+            0.0
+        };
+        (p, mrr, f_cut)
     } else {
-        actual_vc
+        let power_vc = if matches!(kind, "drill" | "center_drill") {
+            actual_vc * 0.5
+        } else {
+            actual_vc
+        };
+        let p = turning_geom::estimate_turning_power_kw(
+            mech.specific_cutting_force_n_mm2,
+            eff_doc_mm,
+            fpr,
+            power_vc,
+            0.80,
+        );
+        let f_cut = if is_udrill && kind == "drill" {
+            // U-drill net tangential cutting force (~0.5 * kc * R * fn) + axial thrust (~0.45 * kc * R * fn)
+            0.50 * mech.specific_cutting_force_n_mm2 * eff_doc_mm * fpr
+        } else {
+            mech.specific_cutting_force_n_mm2 * eff_doc_mm * fpr
+        };
+        let mrr = if matches!(kind, "drill" | "center_drill" | "ream") {
+            (PI * tool_dia * tool_dia * 0.25) * (fpr * actual_rpm) / 1000.0
+        } else {
+            eff_doc_mm * fpr * actual_vc
+        };
+        (p, mrr, f_cut)
     };
-    let power_kw = turning_geom::estimate_turning_power_kw(
-        mech.specific_cutting_force_n_mm2,
-        eff_doc_mm,
-        fpr,
-        power_vc,
-        0.80,
-    );
     let power_load_pct = (power_kw / machine_power_kw.max(0.5)) * 100.0;
     let (avail_power_kw, avail_torque_nm) = spindle_curve.available_at_rpm(actual_rpm);
     let req_torque_nm = 9549.3 * power_kw / actual_rpm.max(1.0);
     let torque_load_pct = (req_torque_nm / avail_torque_nm.max(0.5)) * 100.0;
     let torque_status = torque_load_band(torque_load_pct);
     let spindle_load_pct = power_load_pct.max(torque_load_pct);
-    let cutting_force_n = if is_udrill && kind == "drill" {
-        // U-drill net tangential cutting force (~0.5 * kc * R * fn) + axial thrust (~0.45 * kc * R * fn)
-        0.50 * mech.specific_cutting_force_n_mm2 * eff_doc_mm * fpr
-    } else {
-        mech.specific_cutting_force_n_mm2 * eff_doc_mm * fpr
-    };
-
-    let mrr_cm3_min = if matches!(kind, "drill" | "center_drill" | "ream" | "tap") {
-        (PI * tool_dia * tool_dia * 0.25) * (fpr * actual_rpm) / 1000.0
-    } else {
-        eff_doc_mm * fpr * actual_vc
-    };
 
     let deflection_um = if is_udrill && matches!(kind, "drill" | "bore_rough" | "bore_finish") {
         // Alloy-steel U-drill body Euler-Bernoulli cantilever deflection (`d_core ≈ 0.78*D`, `E = 210 GPa`)
@@ -1695,8 +1724,13 @@ fn evaluate_milling_op(
     let tdia = tool
         .and_then(|t| q_val(t.get("dia"), &[Dimension::Diameter, Dimension::Length]))
         .or_else(|| {
-            parse_thread_spec(tool.and_then(|t| t.get("spec")).and_then(EvalVal::as_str))
-                .map(|(d, _)| d)
+            parse_thread_spec(
+                op.fields
+                    .get("spec")
+                    .or_else(|| tool.and_then(|t| t.get("spec")))
+                    .and_then(EvalVal::as_str),
+            )
+            .map(|(d, _)| d)
         })
         .unwrap_or(10.0)
         .max(0.5);
@@ -1921,7 +1955,11 @@ fn evaluate_milling_op(
         feed_note,
         feed_secondary,
     ) = if is_pitch_locked {
-        let spec = tool.and_then(|t| t.get("spec")).and_then(EvalVal::as_str);
+        let spec = op
+            .fields
+            .get("spec")
+            .or_else(|| tool.and_then(|t| t.get("spec")))
+            .and_then(EvalVal::as_str);
         let pitch = parse_thread_spec(spec).map(|(_, p)| p).unwrap_or(1.0);
         let vf = pitch * actual_rpm;
         (
@@ -2551,7 +2589,23 @@ fn evaluate_milling_op(
     }
 
     // Coupled Physics: Milling Spindle Power, Force, MRR, Endmill Cantilever Deflection
-    let (power_kw, mrr_cm3_min) = if is_hole_op || is_pitch_locked {
+    let (power_kw, mrr_cm3_min) = if is_pitch_locked {
+        let tap_spec = op
+            .fields
+            .get("spec")
+            .or_else(|| tool.and_then(|t| t.get("spec")))
+            .and_then(EvalVal::as_str);
+        let tap_pitch = parse_thread_spec(tap_spec)
+            .map(|(_, p)| p)
+            .unwrap_or_else(|| (vf_mm_min / actual_rpm.max(1.0)).max(0.25));
+        turning_geom::estimate_tapping_power_and_mrr(
+            mech.specific_cutting_force_n_mm2,
+            tdia,
+            tap_pitch,
+            actual_rpm,
+            0.80,
+        )
+    } else if is_hole_op {
         let fpr = vf_mm_min / actual_rpm.max(1.0);
         let p = turning_geom::estimate_turning_power_kw(
             mech.specific_cutting_force_n_mm2,
