@@ -3,7 +3,7 @@
   "version": "0.27.9",
   "tag": "v0.27.9",
   "engine_version": "0.27.9",
-  "wasm_sha256": "806b9bcfd464027760151608cdf5ed335c0d8e9a03fb62f3432c30625e78b981",
+  "wasm_sha256": "088a8cc1574daa7bae711ce32af8439938284a9cb2c04811903e0305cdd61aa4",
   "cache_control": "public, max-age=31536000, immutable",
   "entry": {
     "visualizer": "./clearnc-visualizer.js?v=0.27.9",
@@ -13,8 +13,8 @@
   },
   "files": {
     "clearnc.wasm": {
-      "bytes": 10182516,
-      "sha256": "806b9bcfd464027760151608cdf5ed335c0d8e9a03fb62f3432c30625e78b981"
+      "bytes": 10182555,
+      "sha256": "088a8cc1574daa7bae711ce32af8439938284a9cb2c04811903e0305cdd61aa4"
     },
     "clearnc-wasm.js": {
       "bytes": 41913,
