@@ -2603,6 +2603,10 @@ const VIZ_MOBILE_CSS = `
 .viz-root[data-viz-mode="customer"] [data-cam="side"] {
   display: none !important;
 }
+.viz-root[data-viz-mode="customer"].viz-cust-step-active [data-el="step-match-wrap"],
+.viz-root[data-viz-mode="customer"].viz-cust-step-active [data-el="hud-legend"] {
+  display: flex !important;
+}
 .viz-root[data-viz-mode="customer"] .viz-topbar {
   position: relative;
   z-index: 30;
@@ -2642,6 +2646,16 @@ const VIZ_MOBILE_CSS = `
 .viz-btn.viz-cust-icon-btn[data-cust-toggle="alerts"].active {
   background: #dc2626;
   border-color: #dc2626;
+  color: #ffffff;
+}
+.viz-btn.viz-cust-icon-btn[data-cust-toggle="stepdiff"].active {
+  background: #059669;
+  border-color: #059669;
+  color: #ffffff;
+}
+.viz-btn.viz-cust-icon-btn[data-cust-toggle="targetcad"].active {
+  background: #0891b2;
+  border-color: #0891b2;
   color: #ffffff;
 }
 .viz-btn.viz-cust-icon-btn[data-tip]::after {
@@ -4034,6 +4048,12 @@ export class ClearNCVisualizer {
               <button type="button" class="viz-btn viz-cust-icon-btn" data-cust-toggle="toolpaths" aria-pressed="false" aria-label="Toggle toolpath lines" data-tip="Show toolpaths">
                 <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 12.5h11l-9-4.5h9l-9-4.5h9"/><circle cx="2.5" cy="12.5" r="1.2" fill="currentColor" stroke="none"/><circle cx="13.5" cy="3.5" r="1.2" fill="currentColor" stroke="none"/></svg>
               </button>
+              <button type="button" class="viz-btn viz-cust-icon-btn" data-cust-toggle="targetcad" aria-pressed="false" aria-label="Toggle STEP overlay" data-tip="Show STEP overlay" style="display:none;">
+                <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2L13.5 5v6L8 14 2.5 11V5L8 2z"/><path d="M8 8v6M8 8l5.5-3M8 8L2.5 5" opacity="0.65"/></svg>
+              </button>
+              <button type="button" class="viz-btn viz-cust-icon-btn" data-cust-toggle="stepdiff" aria-pressed="false" aria-label="Toggle 3D STEP diff" data-tip="Show 3D STEP diff" style="display:none;">
+                <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 1.8L13.8 5 8 8.2 2.2 5 8 1.8z"/><path d="M2.2 8.2L8 11.4l5.8-3.2"/><path d="M2.2 11.3L8 14.5l5.8-3.2"/></svg>
+              </button>
             </span>
           </div>
           <div class="viz-topbar-group">
@@ -5308,6 +5328,23 @@ export class ClearNCVisualizer {
           this.setShowToolpaths(!this.showToolpaths);
           this._syncCustomerToggleChrome();
           return;
+        } else if (key === 'targetcad') {
+          this.showTargetCad = !this.showTargetCad;
+          if (this.showTargetCad) this.showStepDiff = false;
+          this._glOverlayKey = '';
+          this._syncStepOverlayChrome();
+        } else if (key === 'stepdiff') {
+          this.showStepDiff = !this.showStepDiff;
+          if (this.showStepDiff) this.showTargetCad = false;
+          this._glOverlayKey = '';
+          this._glMeshKey = '';
+          if (this.showStepDiff) {
+            this._recomputeStepDeviation();
+            if (this._exactClient && this._exactSessionId > 0) {
+              this._requestExactStepDeviation({ force: true });
+            }
+          }
+          this._syncStepOverlayChrome();
         }
         this._syncCustomerToggleChrome();
         this.render();
@@ -7455,6 +7492,7 @@ export class ClearNCVisualizer {
     this._syncLegend();
     this._syncMobileLayersBadge();
     this._renderStepMatchHud();
+    this._syncCustomerToggleChrome();
   }
 
   _syncLegend() {
@@ -8251,12 +8289,19 @@ export class ClearNCVisualizer {
     const wrap = this.hostEl?.querySelector('[data-el="viz-cust-toggles"]');
     if (!wrap) return;
     const hasAlerts = ((this.simulation?.collisions?.length || 0) > 0) || ((this.gouges?.length || 0) > 0);
+    const hasMesh = Boolean(this.targetCadMesh && (this.targetCadMesh.positions_f32_b64 || this.targetCadMesh.pos_f32_b64 || this.targetCadMesh.triangles));
+    const hasDev = Boolean(hasMesh && (this.stepDeviation?.available || (this._exactClient && this._exactSessionId > 0)));
+    if (this.rootEl) {
+      this.rootEl.classList.toggle('viz-cust-step-active', Boolean((hasMesh && this.showTargetCad) || (hasDev && this.showStepDiff)));
+    }
     const states = {
       datums: { on: Boolean(this.showDatums), show: true, onTip: 'Hide datum labels', offTip: 'Show datum labels' },
       alerts: { on: Boolean(this.showCollisionLabels), show: hasAlerts, onTip: 'Hide collision labels', offTip: 'Show collision labels' },
       stock: { on: Boolean(this.showStockGhost), show: true, onTip: 'Hide stock outline', offTip: 'Show stock outline' },
       fixtures: { on: Boolean(this.showFixtures), show: true, onTip: 'Hide fixtures', offTip: 'Show fixtures' },
       toolpaths: { on: Boolean(this.showToolpaths), show: true, onTip: 'Hide toolpaths', offTip: 'Show toolpaths' },
+      targetcad: { on: Boolean(this.showTargetCad), show: hasMesh, onTip: 'Hide STEP overlay', offTip: 'Show STEP overlay' },
+      stepdiff: { on: Boolean(this.showStepDiff), show: hasDev, onTip: 'Hide 3D STEP diff', offTip: 'Show 3D STEP diff' },
     };
     wrap.querySelectorAll('[data-cust-toggle]').forEach((btn) => {
       const cfg = states[btn.dataset.custToggle];
