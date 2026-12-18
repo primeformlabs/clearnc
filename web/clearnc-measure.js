@@ -15,7 +15,7 @@ import {
   resolveUnderSupports,
   filterActiveUnderSupports,
   buildUnderSupportsCacheKey,
-} from './clearnc-cad.js?v=0.27.8';
+} from './clearnc-cad.js?v=0.27.9';
 
 const EPS = 1e-7;
 const TRI_CHUNK_SIZE = 64;

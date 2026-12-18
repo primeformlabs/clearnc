@@ -763,3 +763,143 @@ setup "Op 2 - Reclamp still using stock_top Z0 (z_top: -3mm)" (axis: +Z) {
     assert!(vm_st2.is_initial_solid_at(35.0, 25.0, -4.5), "Op 2 stock_top: Z=-4.5mm (below faced face) must be solid!");
     assert!(!vm_st2.is_solid_at(0.0, 0.0, -6.5), "Op 2 stock_top: pocket cavity at Z=-6.5mm must be carved void!");
 }
+
+#[test]
+fn flipped_op2_carries_op1_blind_holes_open_boss_pocket_and_stock_top_z_alignment() {
+    // Regression test for housing-style parts where Op 1 uses `z_zero: stock_top` and faces 0 -> -2mm:
+    // - Open-sided 4-side pocket around a Ø50 central boss must emit `open_sides` and `tool_rad == Some(0.0)`
+    // - Flipped Op 2 (`-Z`, stock_h=80 -> part_h=78) must map Op 1 Z via `z_flip_sum = -80` (NOT `-78`),
+    //   so Op 1's `profile_outside` (`-2..-74`) lands at `[-78, -6]` with zero fake 2mm bottom flange
+    // - Op 1 blind holes (central Ø47 bore, 4x Ø9.5 counterbores, 4x Ø5 drills) MUST carry into
+    //   Op 2's `cad.inherited_blind_holes` at exact flipped XY & Z depths
+    // - Op 3 flip back to `+Z` flips Op 1's underside blind holes back onto Op 3's top face
+    let src = r#"
+clearnc v1
+
+program "Flipped_BlindHoles_And_OpenBoss" {
+  flavor:   mill_3axis
+  units:    metric
+  material: "6061-T6" (95 HB)
+  author:   engineer
+}
+
+stock { form: block, size: (109mm, 109mm, 80mm) }
+
+tools {
+  tool fm63 { pocket: 1, type: face_mill,     dia: 63mm, flutes: 5, flute_len: 6mm,  reach: 80mm }
+  tool em63 { pocket: 2, type: flat_end_mill, dia: 63mm, flutes: 4, flute_len: 15mm, reach: 80mm, neck_dia: 62mm, center_cutting: true }
+  tool dr5  { pocket: 3, type: twist_drill,   dia: 5mm,  flutes: 2, flute_len: 52mm, reach: 60mm, max_depth: 52mm, angle: 118deg }
+  tool em25 { pocket: 4, type: flat_end_mill, dia: 25mm, flutes: 4, flute_len: 55mm, reach: 55mm, center_cutting: true }
+  tool em32 { pocket: 5, type: flat_end_mill, dia: 32mm, flutes: 4, flute_len: 15mm, reach: 96mm, shank_dia: 32mm, neck_dia: 31mm, center_cutting: true }
+  tool em6  { pocket: 6, type: flat_end_mill, dia: 6mm,  flutes: 4, flute_len: 17mm, reach: 17mm, center_cutting: true }
+  tool dr55 { pocket: 7, type: twist_drill,   dia: 5.5mm, flutes: 2, flute_len: 85mm, reach: 105mm, max_depth: 85mm, angle: 135deg }
+}
+
+contour center_pocket { rect center: (0mm, 0mm), size: (105mm, 105mm) }
+contour island_1      { circle center: (0mm, 0mm), dia: 50mm }
+contour outer_profile { rect center: (0mm, 0mm), size: (105mm, 105mm), corner_rad: 4mm }
+
+points corner_pts (mirror: [x, y]) { (45mm, 45mm) }
+points inner_pts  (mirror: [x, y]) { (24.75mm, 24.75mm) }
+
+safety { retract_z: 36mm, clearance_z: 5mm, cut_direction: climb }
+
+setup "Op 1 (+Z)" (axis: +Z) {
+  workholding { type: vise, jaw_top_z: -76mm }
+  datum { work_offset: "G54", x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+
+  step "Face top (-2mm)" {
+    face_mill { tool: fm63, from_z: 0mm, to_z: -2mm, step_down: 2mm, step_over: 65%, speed: 3000 rpm, feed: 1000 mm/min, coolant: flood }
+  }
+  step "Open boss pocket (-2 -> -5mm)" {
+    pocket {
+      tool: em63,
+      boundary: center_pocket,
+      z_top: -2mm,
+      z_bottom: -5mm,
+      open_sides: ["-x", "+x", "-y", "+y"],
+      islands: [island_1],
+      speed: 3000 rpm,
+      feed: 1200 mm/min,
+      coolant: flood
+    }
+  }
+  step "Drill 4x D5 blind" {
+    drill { tool: dr5, at: inner_pts, z_top: 0mm, depth: 21.5mm, peck: 5mm, speed: 3500 rpm, feed: 350 mm/min, coolant: flood }
+  }
+  step "Counterbore 4x D9.5" {
+    bore { tool: em6, at: corner_pts, dia: 9.5mm, z_top: -2mm, depth: 9.5mm, speed: 5000 rpm, feed: 500 mm/min, coolant: flood }
+  }
+  step "Center bore D47" {
+    bore { tool: em25, at: [(0mm, 0mm)], dia: 47mm, z_top: -2mm, depth: 53.15mm, speed: 3500 rpm, feed: 700 mm/min, coolant: flood }
+  }
+  step "Outer profile (-2 -> -74mm)" {
+    profile_outside { tool: em32, contour: outer_profile, z_top: -2mm, z_bottom: -74mm, step_down: 12mm, speed: 3000 rpm, feed: 900 mm/min, coolant: flood }
+  }
+}
+
+setup "Op 2 (-Z)" (axis: -Z) {
+  workholding { type: vise, jaw_top_z: -52mm, from_setup: 1, flip: "flip_front_to_back" }
+  datum { work_offset: "G55", x_zero: stock_center, y_zero: stock_center, z_zero: finished_top_face }
+
+  step "Face carrier (-4mm)" {
+    face_mill { tool: fm63, from_z: 0mm, to_z: -4mm, step_down: 2mm, step_over: 65%, speed: 3000 rpm, feed: 1000 mm/min, coolant: flood }
+  }
+  step "Drill 4x D5.5 breakthrough" {
+    drill { tool: dr55, at: corner_pts, z_top: 0mm, depth: 69.64mm, peck: 8mm, speed: 3500 rpm, feed: 350 mm/min, coolant: flood }
+  }
+  step "Stepped bore D86" {
+    bore { tool: em25, at: [(0mm, 0mm)], dia: 86mm, z_top: -4mm, depth: 18mm, speed: 3500 rpm, feed: 700 mm/min, coolant: flood }
+  }
+  step "Stepped bore D49.5 breakthrough" {
+    bore { tool: em25, at: [(0mm, 0mm)], dia: 49.5mm, z_top: -4mm, depth: 20.85mm, speed: 3500 rpm, feed: 700 mm/min, coolant: flood }
+  }
+  step "Outer profile (-4 -> -6.5mm)" {
+    profile_outside { tool: em25, contour: outer_profile, z_top: -4mm, z_bottom: -6.5mm, step_down: 2.5mm, speed: 3500 rpm, feed: 800 mm/min, coolant: flood }
+  }
+}
+"#;
+
+    let res = compile_program_full(src, Some("mitsubishi_m80"), None, None, Some(false), Some("standard"));
+    assert!(res.ok, "flipped blind-hole carryover failed:\n{}", res.validation.format_human());
+    let sim = res.simulation.as_ref().expect("sim present");
+    assert!(sim.ok && sim.collision_count == 0, "expected 0 collisions: {:?}", sim.collisions);
+
+    // Op 1 open-sided pocket must emit open_sides and zero tool_rad corner rounding
+    let cad1 = sim.setups[0].mill.as_ref().and_then(|m| m.cad.as_ref()).expect("Op 1 cad");
+    let pkt1 = cad1.events.iter().find_map(|e| match e {
+        clearnc::simulate::CadMillEvent::Pocket { tool_rad, open_sides, .. } => Some((tool_rad, open_sides)),
+        _ => None,
+    }).expect("Op 1 pocket CAD event");
+    assert_eq!(*pkt1.0, Some(0.0), "4-side open pocket must set tool_rad=0 so corners stay crisp");
+    assert_eq!(pkt1.1.len(), 4, "4-side open pocket must carry all 4 open_sides");
+
+    // Op 2 exact Z-flip alignment & underside blind hole carryover
+    let cad2 = sim.setups[1].mill.as_ref().and_then(|m| m.cad.as_ref()).expect("Op 2 cad");
+    assert!(!cad2.inherited_same_side);
+    assert_eq!(cad2.inherited_z_split, Some(-6.0), "Op 1 -74mm profile must flip to Z=-6.0 (not -4.0)");
+    assert_eq!(cad2.inherited_outers.len(), 1);
+    assert!((cad2.inherited_outers[0].z_bottom - (-78.0)).abs() < 0.05, "Op 1 outer z_bottom must land at -78.0 (zero fake 2mm flange)");
+    assert!((cad2.inherited_outers[0].z_top - (-6.0)).abs() < 0.05, "Op 1 outer z_top must land at -6.0");
+
+    assert_eq!(cad2.inherited_bottom_pockets.len(), 1);
+    assert_eq!(cad2.inherited_bottom_pockets[0].open_sides.len(), 4);
+    assert!((cad2.inherited_bottom_pockets[0].z_bottom - (-78.0)).abs() < 0.05);
+    assert!((cad2.inherited_bottom_pockets[0].z_top - (-75.0)).abs() < 0.05);
+
+    assert_eq!(
+        cad2.inherited_blind_holes.len(),
+        9,
+        "Op 2 must inherit all 9 Op 1 blind holes (1x D47, 4x D9.5, 4x D5), got {:?}",
+        cad2.inherited_blind_holes
+    );
+    let center = cad2.inherited_blind_holes.iter().find(|h| h.x.abs() < 0.1 && h.y.abs() < 0.1).expect("center D47 bore");
+    assert!((center.dia - 47.0).abs() < 0.05);
+    assert!((center.z_top - (-24.85)).abs() < 0.05);
+    assert!((center.depth - 53.15).abs() < 0.05);
+
+    let corner_cnt = cad2.inherited_blind_holes.iter().filter(|h| (h.dia - 9.5).abs() < 0.05 && (h.z_top - (-68.5)).abs() < 0.05).count();
+    assert_eq!(corner_cnt, 4, "expected 4x D9.5 corner counterbores reaching z_top=-68.5");
+    let drill_cnt = cad2.inherited_blind_holes.iter().filter(|h| (h.dia - 5.0).abs() < 0.05 && (h.z_top - (-58.5)).abs() < 0.05).count();
+    assert_eq!(drill_cnt, 4, "expected 4x D5 blind drills reaching z_top=-58.5");
+}

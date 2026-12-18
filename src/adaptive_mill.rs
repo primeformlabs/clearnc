@@ -3947,6 +3947,21 @@ fn compile_open_pocket_levels(
         }
 
         if let Some(cb) = cad_boundary {
+            let mut open_sides_list: Vec<&str> = Vec::with_capacity(4);
+            if eff_open.neg_x {
+                open_sides_list.push("-x");
+            }
+            if eff_open.pos_x {
+                open_sides_list.push("+x");
+            }
+            if eff_open.neg_y {
+                open_sides_list.push("-y");
+            }
+            if eff_open.pos_y {
+                open_sides_list.push("+y");
+            }
+            let all_open = eff_open.neg_x && eff_open.pos_x && eff_open.neg_y && eff_open.pos_y;
+            let cad_tool_rad = if all_open { 0.0 } else { r2(tr) };
             attach_cad_to_last_cut(
                 moves,
                 json!({
@@ -3957,7 +3972,8 @@ fn compile_open_pocket_levels(
                     "z_bottom": r2(z_next),
                     "wall_alw": r2(leave_w),
                     "floor_alw": r2(leave_f),
-                    "tool_rad": r2(tr),
+                    "tool_rad": cad_tool_rad,
+                    "open_sides": open_sides_list,
                 }),
             );
         }

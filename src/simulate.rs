@@ -707,6 +707,8 @@ pub enum CadMillEvent {
         floor_alw: f64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tool_rad: Option<f64>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        open_sides: Vec<String>,
     },
     OuterProfile {
         at_segment: usize,
@@ -748,6 +750,8 @@ pub struct CadInheritedPocket {
     pub islands: Vec<CadContour2D>,
     pub z_bottom: f64,
     pub z_top: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_sides: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -771,6 +775,8 @@ pub struct CadInheritedBlindHole {
     pub dia: f64,
     pub z_top: f64,
     pub depth: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tip_angle_deg: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1538,15 +1544,27 @@ impl FinishedLatheSetupState {
 }
 
 #[derive(Debug, Clone)]
+struct FinishedMillHole {
+    x: f64,
+    y: f64,
+    dia: f64,
+    z_top: f64,
+    depth: f64,
+    z_bottom: f64,
+    is_through: bool,
+    on_bottom: bool,
+    tip_angle_deg: f64,
+}
+
+#[derive(Debug, Clone)]
 struct FinishedMillSetupGeom {
     outer: Option<CadContour2D>,
     outer_z_bottom: Option<f64>,
     /// All distinct outer_profile contours carried/cut in this setup: `(contour, z_top, z_bottom)`.
     outers: Vec<(CadContour2D, f64, f64)>,
-    /// `(boundary, islands, z_top, z_bottom, on_bottom)`
-    pockets: Vec<(CadContour2D, Vec<CadContour2D>, f64, f64, bool)>,
-    /// `(x, y, dia, depth, z_bottom, is_through)`
-    holes: Vec<(f64, f64, f64, f64, f64, bool)>,
+    /// `(boundary, islands, z_top, z_bottom, on_bottom, open_sides)`
+    pockets: Vec<(CadContour2D, Vec<CadContour2D>, f64, f64, bool, Vec<String>)>,
+    holes: Vec<FinishedMillHole>,
     removed_top_alw: f64,
     orientation: String,
     rot: crate::motion::Mat3i,
@@ -3521,6 +3539,13 @@ fn simulate_mill_setup(
         let part_h = q_val(exp_setup.datum.get("part_thickness"), &[Dimension::Length])
             .or_else(|| parallels_top_z.filter(|&z| z < 0.0).map(f64::abs))
             .unwrap_or_else(|| stock_min[2].abs().max(1.0));
+        // Exact 180° Z-flip mapping: Op 1's finished top face (`pg.stock_max[2] - pg.removed_top_alw`)
+        // lands on Op 2's underside (`-part_h`), so `z_op2 = z_flip_sum - z_op1`.
+        // When Op 1 finished at Z = 0 (`finished_top_face`), `z_flip_sum == -part_h`.
+        // When Op 1 faced from Z = 0 to Z = -2 (`stock_top`), `z_flip_sum == -part_h - 2.0`.
+        let op1_finished_top_z = pg.stock_max[2] - pg.removed_top_alw;
+        let z_flip_sum = -part_h + op1_finished_top_z;
+        let op1_through_z = op1_finished_top_z - part_h;
         let inh_outer = pg
             .outer
             .as_ref()
@@ -3529,9 +3554,9 @@ fn simulate_mill_setup(
             .outers
             .iter()
             .filter_map(|(c, oz_top, oz_bot)| {
-                let z_bot2 = r2((-part_h - *oz_top).clamp(-part_h, 0.0));
-                let z_top2 = r2((-part_h - *oz_bot).clamp(-part_h, 0.0));
-                if z_top2 <= z_bot2 + 0.01 && *oz_bot > -part_h + 0.1 {
+                let z_bot2 = r2((z_flip_sum - *oz_top).clamp(-part_h, 0.0));
+                let z_top2 = r2((z_flip_sum - *oz_bot).clamp(-part_h, 0.0));
+                if z_top2 <= z_bot2 + 0.01 && *oz_bot > op1_through_z + 0.1 {
                     return None;
                 }
                 let final_z_top = if z_top2 <= z_bot2 + 0.01 { 0.0 } else { z_top2 };
@@ -3544,13 +3569,14 @@ fn simulate_mill_setup(
             .collect();
         let inh_z_split = inh_outer.as_ref().map(|_| {
             if let Some(oz) = pg.outer_z_bottom {
-                r2((-part_h - oz).clamp(-part_h, 0.0))
+                r2((z_flip_sum - oz).clamp(-part_h, 0.0))
             } else {
                 0.0
             }
         });
         let mut bottom_pockets = Vec::new();
         let mut through_holes: Vec<CadInheritedHole> = Vec::new();
+        let mut blind_holes: Vec<CadInheritedBlindHole> = Vec::new();
         let mut through_pockets: Vec<CadInheritedPocket> = Vec::new();
         let mut flipped_to_top_events: Vec<CadMillEvent> = Vec::new();
 
@@ -3559,8 +3585,9 @@ fn simulate_mill_setup(
         let mut voxel_through_cavities: Vec<(CadContour2D, Vec<CadContour2D>, f64)> = Vec::new();
         let mut voxel_through_holes: Vec<(f64, f64, f64, f64)> = Vec::new(); // (fx, fy, r, op2_cavity_top_z)
 
-        for (bnd, isls, z_top, z_bot, on_bottom) in &pg.pockets {
+        for (bnd, isls, z_top, z_bot, on_bottom, open_sides) in &pg.pockets {
             let depth = (z_top - z_bot).max(0.0);
+            let flipped_open = flip_open_sides(open_sides, flip_mode);
             if *on_bottom {
                 // Pocket sat on prev setup's underside -> flipping 180° brings it onto THIS setup's TOP face!
                 if depth > 0.1 {
@@ -3570,8 +3597,8 @@ fn simulate_mill_setup(
                         .iter()
                         .map(|i| flip_cad_contour_shifted(i, pg.datum_shift, flip_mode, datum_shift))
                         .collect();
-                    let top_z_new = r2((-part_h - *z_bot).clamp(-part_h, 0.0));
-                    let bot_z_new = r2((-part_h - *z_top).clamp(-part_h, 0.0));
+                    let top_z_new = r2((z_flip_sum - *z_bot).clamp(-part_h, 0.0));
+                    let bot_z_new = r2((z_flip_sum - *z_top).clamp(-part_h, 0.0));
                     if top_z_new > bot_z_new + 0.05 {
                         flipped_to_top_events.push(CadMillEvent::Pocket {
                             at_segment: 0,
@@ -3582,14 +3609,15 @@ fn simulate_mill_setup(
                             wall_alw: 0.0,
                             floor_alw: 0.0,
                             tool_rad: None,
+                            open_sides: flipped_open,
                         });
                     }
                 }
                 continue;
             }
-            let is_through = depth >= part_h - 0.1 || *z_bot <= -part_h + 0.1;
+            let is_through = depth >= part_h - 0.1 || *z_bot <= op1_through_z + 0.1;
             if is_through {
-                let z_cav = (-part_h - *z_bot).max(0.0);
+                let z_cav = (z_flip_sum - *z_bot).max(0.0);
                 let flipped_bnd = flip_cad_contour_shifted(bnd, pg.datum_shift, flip_mode, datum_shift);
                 let flipped_isls: Vec<CadContour2D> = isls
                     .iter()
@@ -3611,47 +3639,98 @@ fn simulate_mill_setup(
                 through_pockets.push(CadInheritedPocket {
                     boundary: flipped_bnd,
                     islands: flipped_isls,
-                    z_bottom: r2((-part_h - *z_top).clamp(-part_h, 0.0)),
+                    z_bottom: r2((z_flip_sum - *z_top).clamp(-part_h, 0.0)),
                     z_top: 0.0,
+                    open_sides: flipped_open,
                 });
             } else if depth > 0.1 {
-                bottom_pockets.push(CadInheritedPocket {
-                    boundary: flip_cad_contour_shifted(bnd, pg.datum_shift, flip_mode, datum_shift),
-                    islands: isls
-                        .iter()
-                        .map(|i| flip_cad_contour_shifted(i, pg.datum_shift, flip_mode, datum_shift))
-                        .collect(),
-                    z_bottom: r2(-part_h),
-                    z_top: r2(-part_h + depth),
-                });
+                let zb2 = r2((z_flip_sum - *z_top).clamp(-part_h, 0.0));
+                let zt2 = r2((z_flip_sum - *z_bot).clamp(-part_h, 0.0));
+                if zt2 > zb2 + 0.05 {
+                    bottom_pockets.push(CadInheritedPocket {
+                        boundary: flip_cad_contour_shifted(bnd, pg.datum_shift, flip_mode, datum_shift),
+                        islands: isls
+                            .iter()
+                            .map(|i| flip_cad_contour_shifted(i, pg.datum_shift, flip_mode, datum_shift))
+                            .collect(),
+                        z_bottom: zb2,
+                        z_top: zt2,
+                        open_sides: flipped_open,
+                    });
+                }
             }
         }
-        for &(hx, hy, dia, depth, z_bot, was_through) in &pg.holes {
-            if was_through || depth >= part_h - 0.1 || z_bot <= -part_h + 0.1 {
-                let (fx, fy) = flip_xy_shifted(hx, hy, pg.datum_shift, flip_mode, datum_shift);
-                let z_cav = (-part_h - z_bot).max(0.0);
-                voxel_through_holes.push((fx, fy, dia * 0.5, z_cav));
+        for h in &pg.holes {
+            let (fx, fy) = flip_xy_shifted(h.x, h.y, pg.datum_shift, flip_mode, datum_shift);
+            if h.on_bottom {
+                // Hole sat on prev setup's underside -> flipping 180° brings it onto THIS setup's TOP face!
+                let top_z_new = r2((z_flip_sum - h.z_bottom).clamp(-part_h, 0.0));
+                let bot_z_new = r2((z_flip_sum - h.z_top).clamp(-part_h, 0.0));
+                let eff_dep = r2(top_z_new - bot_z_new);
+                if eff_dep > 0.05 {
+                    flipped_to_top_events.push(CadMillEvent::Hole {
+                        at_segment: 0,
+                        x: r2(fx),
+                        y: r2(fy),
+                        z_top: top_z_new,
+                        depth: eff_dep,
+                        dia: r2(h.dia),
+                        hole_kind: if h.tip_angle_deg < 175.0 {
+                            "drill".to_string()
+                        } else {
+                            "bore".to_string()
+                        },
+                        tip_angle_deg: r2(h.tip_angle_deg),
+                    });
+                }
+                continue;
+            }
+            if h.is_through || h.depth >= part_h - 0.1 || h.z_bottom <= op1_through_z + 0.1 {
+                let z_cav = (z_flip_sum - h.z_bottom).max(0.0);
+                voxel_through_holes.push((fx, fy, h.dia * 0.5, z_cav));
                 let dup = through_holes
                     .iter()
-                    .any(|h| (h.x - fx).abs() < 0.2 && (h.y - fy).abs() < 0.2);
+                    .any(|th| (th.x - fx).abs() < 0.2 && (th.y - fy).abs() < 0.2);
                 if !dup {
                     through_holes.push(CadInheritedHole {
                         x: r2(fx),
                         y: r2(fy),
-                        dia: r2(dia),
+                        dia: r2(h.dia),
                     });
+                }
+            } else if h.depth > 0.05 {
+                let zb2 = r2((z_flip_sum - h.z_top).clamp(-part_h, 0.0));
+                let zt2 = r2((z_flip_sum - h.z_bottom).clamp(-part_h, 0.0));
+                let eff_dep = r2(zt2 - zb2);
+                if eff_dep > 0.05 {
+                    let dup = blind_holes.iter().any(|bh| {
+                        (bh.x - fx).abs() < 0.2
+                            && (bh.y - fy).abs() < 0.2
+                            && (bh.dia - h.dia).abs() < 0.1
+                            && (bh.z_top - zt2).abs() < 0.1
+                    });
+                    if !dup {
+                        blind_holes.push(CadInheritedBlindHole {
+                            x: r2(fx),
+                            y: r2(fy),
+                            dia: r2(h.dia),
+                            z_top: zt2,
+                            depth: eff_dep,
+                            tip_angle_deg: Some(r2(h.tip_angle_deg)),
+                        });
+                    }
                 }
             }
         }
 
         // Build per-cell breakthrough height threshold for Op 2 Voxel: High carryover.
-        // Works for BOTH full-depth (oz <= -part_h) AND partial-depth (oz > -part_h) Op 1
-        // `profile_outside` cuts so detached lower corner scrap up to `oz_cav = -part_h - oz`
+        // Works for BOTH full-depth (oz <= op1_through_z) AND partial-depth (oz > op1_through_z) Op 1
+        // `profile_outside` cuts so detached lower corner scrap up to `oz_cav = z_flip_sum - oz`
         // is always cleaned while keeping any unprofiled upper shoulder above `oz_cav` intact!
         let outer_breakthrough = inh_outer.as_ref().and_then(|c| {
             let oz = pg.outer_z_bottom?;
-            if oz < -0.05 {
-                let oz_cav = -part_h - oz;
+            if oz < op1_finished_top_z - 0.05 {
+                let oz_cav = z_flip_sum - oz;
                 if oz_cav > stock_min[2] + 0.05 {
                     Some((c, oz_cav))
                 } else {
@@ -3707,7 +3786,7 @@ fn simulate_mill_setup(
             false,
             bottom_pockets,
             through_holes,
-            Vec::new(),
+            blind_holes,
             through_pockets,
             flipped_to_top_events,
             bt,
@@ -3744,7 +3823,7 @@ fn simulate_mill_setup(
         let mut through_holes: Vec<CadInheritedHole> = Vec::new();
         let mut blind_holes: Vec<CadInheritedBlindHole> = Vec::new();
 
-        for (bnd, isls, z_top, z_bot, on_bottom) in &pg.pockets {
+        for (bnd, isls, z_top, z_bot, on_bottom, open_sides) in &pg.pockets {
             let depth = (z_top - z_bot).max(0.0);
             if depth <= 0.1 {
                 continue;
@@ -3754,6 +3833,7 @@ fn simulate_mill_setup(
                 .iter()
                 .map(|i| flip_cad_contour_shifted(i, pg.datum_shift, flip_mode, datum_shift))
                 .collect();
+            let xform_open = flip_open_sides(open_sides, flip_mode);
             let zb2 = r2((z_bot + z_offset).clamp(stock_min[2], stock_max[2]));
             let zt2 = r2((z_top + z_offset).clamp(stock_min[2], stock_max[2]));
             let is_through = !on_bottom && (depth >= part_h - 0.1 || *z_bot <= pg.stock_min[2] + 0.1);
@@ -3774,6 +3854,7 @@ fn simulate_mill_setup(
                     islands: xform_isls,
                     z_bottom: zb2,
                     z_top: zt2,
+                    open_sides: xform_open,
                 });
             } else {
                 blind_pockets.push(CadInheritedPocket {
@@ -3781,37 +3862,42 @@ fn simulate_mill_setup(
                     islands: xform_isls,
                     z_bottom: zb2,
                     z_top: zt2,
+                    open_sides: xform_open,
                 });
             }
         }
-        for &(hx, hy, dia, depth, z_bot, was_through) in &pg.holes {
-            if depth <= 0.05 {
+        for h in &pg.holes {
+            if h.depth <= 0.05 {
                 continue;
             }
-            let (fx, fy) = flip_xy_shifted(hx, hy, pg.datum_shift, flip_mode, datum_shift);
-            let is_through = was_through || depth >= part_h - 0.1 || z_bot <= pg.stock_min[2] + 0.1;
+            let (fx, fy) = flip_xy_shifted(h.x, h.y, pg.datum_shift, flip_mode, datum_shift);
+            let is_through = h.is_through || h.depth >= part_h - 0.1 || h.z_bottom <= pg.stock_min[2] + 0.1;
             if is_through {
                 let dup = through_holes
                     .iter()
-                    .any(|h| (h.x - fx).abs() < 0.2 && (h.y - fy).abs() < 0.2);
+                    .any(|th| (th.x - fx).abs() < 0.2 && (th.y - fy).abs() < 0.2);
                 if !dup {
                     through_holes.push(CadInheritedHole {
                         x: r2(fx),
                         y: r2(fy),
-                        dia: r2(dia),
+                        dia: r2(h.dia),
                     });
                 }
-            } else {
-                let dup = blind_holes
-                    .iter()
-                    .any(|h| (h.x - fx).abs() < 0.2 && (h.y - fy).abs() < 0.2);
+            } else if !h.on_bottom {
+                let zt2 = r2((h.z_top + z_offset).clamp(stock_min[2], stock_max[2]));
+                let dup = blind_holes.iter().any(|bh| {
+                    (bh.x - fx).abs() < 0.2
+                        && (bh.y - fy).abs() < 0.2
+                        && (bh.dia - h.dia).abs() < 0.1
+                });
                 if !dup {
                     blind_holes.push(CadInheritedBlindHole {
                         x: r2(fx),
                         y: r2(fy),
-                        dia: r2(dia),
-                        z_top: r2((z_bot + depth + z_offset).clamp(stock_min[2], stock_max[2])),
-                        depth: r2(depth),
+                        dia: r2(h.dia),
+                        z_top: zt2,
+                        depth: r2(h.depth),
+                        tip_angle_deg: Some(r2(h.tip_angle_deg)),
                     });
                 }
             }
@@ -7042,6 +7128,33 @@ fn flip_xy_shifted(x: f64, y: f64, src_shift: [f64; 2], flip: &str, dst_shift: [
     (fx + dst_shift[0], fy + dst_shift[1])
 }
 
+fn flip_open_sides(sides: &[String], flip: &str) -> Vec<String> {
+    sides
+        .iter()
+        .map(|s| {
+            let (nx, ny) = match s.as_str() {
+                "-x" => (-1.0, 0.0),
+                "+x" => (1.0, 0.0),
+                "-y" => (0.0, -1.0),
+                "+y" => (0.0, 1.0),
+                _ => return s.clone(),
+            };
+            let (fx, fy) = flip_xy(nx, ny, flip);
+            if fx.abs() > fy.abs() {
+                if fx < 0.0 {
+                    "-x".to_string()
+                } else {
+                    "+x".to_string()
+                }
+            } else if fy < 0.0 {
+                "-y".to_string()
+            } else {
+                "+y".to_string()
+            }
+        })
+        .collect()
+}
+
 fn flip_cad_contour_shifted(
     c: &CadContour2D,
     src_shift: [f64; 2],
@@ -8375,59 +8488,76 @@ fn summarize_finished_mill_geom(
 
     // Preserve pocket insertion order while deduplicating by (boundary JSON, on_bottom)
     let mut pocket_order: Vec<(String, bool)> = Vec::new();
-    let mut pocket_map: HashMap<(String, bool), (CadContour2D, Vec<CadContour2D>, f64, f64, bool)> =
+    let mut pocket_map: HashMap<(String, bool), (CadContour2D, Vec<CadContour2D>, f64, f64, bool, Vec<String>)> =
         HashMap::new();
-    let mut upsert_pocket =
-        |boundary: &CadContour2D, islands: &[CadContour2D], z_top: f64, z_bottom: f64, on_bottom: bool| {
-            let key = (serde_json::to_string(boundary).unwrap_or_default(), on_bottom);
-            if let Some(entry) = pocket_map.get_mut(&key) {
-                entry.2 = entry.2.max(z_top);
-                entry.3 = entry.3.min(z_bottom);
-                if !islands.is_empty() {
-                    entry.1 = islands.to_vec();
-                }
-            } else {
-                pocket_order.push(key.clone());
-                pocket_map.insert(
-                    key,
-                    (boundary.clone(), islands.to_vec(), z_top, z_bottom, on_bottom),
-                );
+    let mut upsert_pocket = |boundary: &CadContour2D,
+                             islands: &[CadContour2D],
+                             z_top: f64,
+                             z_bottom: f64,
+                             on_bottom: bool,
+                             open_sides: &[String]| {
+        let key = (serde_json::to_string(boundary).unwrap_or_default(), on_bottom);
+        if let Some(entry) = pocket_map.get_mut(&key) {
+            entry.2 = entry.2.max(z_top);
+            entry.3 = entry.3.min(z_bottom);
+            if !islands.is_empty() {
+                entry.1 = islands.to_vec();
             }
-        };
+            if !open_sides.is_empty() {
+                entry.5 = open_sides.to_vec();
+            }
+        } else {
+            pocket_order.push(key.clone());
+            pocket_map.insert(
+                key,
+                (
+                    boundary.clone(),
+                    islands.to_vec(),
+                    z_top,
+                    z_bottom,
+                    on_bottom,
+                    open_sides.to_vec(),
+                ),
+            );
+        }
+    };
     for tp in inherited_through_pockets {
-        upsert_pocket(&tp.boundary, &tp.islands, final_top_z, stock_min[2], false);
+        upsert_pocket(&tp.boundary, &tp.islands, final_top_z, stock_min[2], false, &tp.open_sides);
     }
     for bp in inherited_bottom_pockets {
         let on_bottom = !inherited_same_side
             || (bp.z_bottom <= stock_min[2] + 0.1 && bp.z_top < final_top_z - 0.5);
-        upsert_pocket(&bp.boundary, &bp.islands, bp.z_top, bp.z_bottom, on_bottom);
+        upsert_pocket(&bp.boundary, &bp.islands, bp.z_top, bp.z_bottom, on_bottom, &bp.open_sides);
     }
 
-    let mut hole_map: HashMap<(i64, i64), (f64, f64, f64, f64, f64, bool)> = HashMap::new();
+    let mut raw_holes: Vec<FinishedMillHole> = Vec::new();
     let full_depth = (final_top_z - stock_min[2]).max(1.0);
     for th in inherited_through_holes {
-        let key = ((th.x * 100.0).round() as i64, (th.y * 100.0).round() as i64);
-        hole_map
-            .entry(key)
-            .and_modify(|e| {
-                e.2 = e.2.max(th.dia);
-                e.3 = e.3.max(full_depth);
-                e.4 = e.4.min(stock_min[2]);
-                e.5 = true;
-            })
-            .or_insert((th.x, th.y, th.dia, full_depth, stock_min[2], true));
+        raw_holes.push(FinishedMillHole {
+            x: th.x,
+            y: th.y,
+            dia: th.dia,
+            z_top: final_top_z,
+            depth: full_depth,
+            z_bottom: stock_min[2],
+            is_through: true,
+            on_bottom: false,
+            tip_angle_deg: 180.0,
+        });
     }
     for bh in inherited_blind_holes {
         let z_bot = bh.z_top - bh.depth;
-        let key = ((bh.x * 100.0).round() as i64, (bh.y * 100.0).round() as i64);
-        hole_map
-            .entry(key)
-            .and_modify(|e| {
-                e.2 = e.2.max(bh.dia);
-                e.3 = e.3.max(bh.depth);
-                e.4 = e.4.min(z_bot);
-            })
-            .or_insert((bh.x, bh.y, bh.dia, bh.depth, z_bot, false));
+        raw_holes.push(FinishedMillHole {
+            x: bh.x,
+            y: bh.y,
+            dia: bh.dia,
+            z_top: bh.z_top,
+            depth: bh.depth,
+            z_bottom: z_bot,
+            is_through: false,
+            on_bottom: !inherited_same_side,
+            tip_angle_deg: bh.tip_angle_deg.unwrap_or(180.0),
+        });
     }
 
     for ev in events {
@@ -8445,9 +8575,10 @@ fn summarize_finished_mill_geom(
                 islands,
                 z_top,
                 z_bottom,
+                open_sides,
                 ..
             } => {
-                upsert_pocket(boundary, islands, *z_top, *z_bottom, false);
+                upsert_pocket(boundary, islands, *z_top, *z_bottom, false, open_sides);
             }
             CadMillEvent::Hole {
                 x,
@@ -8456,24 +8587,67 @@ fn summarize_finished_mill_geom(
                 depth,
                 dia,
                 hole_kind,
+                tip_angle_deg,
                 ..
             } => {
                 if matches!(hole_kind.as_str(), "drill" | "bore" | "ream" | "tap" | "thread_mill") {
                     let z_bot = *z_top - *depth;
-                    let key = ((x * 100.0).round() as i64, (y * 100.0).round() as i64);
-                    hole_map
-                        .entry(key)
-                        .and_modify(|e| {
-                            e.2 = e.2.max(*dia);
-                            e.3 = e.3.max(*depth);
-                            e.4 = e.4.min(z_bot);
-                        })
-                        .or_insert((*x, *y, *dia, *depth, z_bot, false));
+                    raw_holes.push(FinishedMillHole {
+                        x: *x,
+                        y: *y,
+                        dia: *dia,
+                        z_top: *z_top,
+                        depth: *depth,
+                        z_bottom: z_bot,
+                        is_through: false,
+                        on_bottom: false,
+                        tip_angle_deg: *tip_angle_deg,
+                    });
                 }
             }
             _ => {}
         }
     }
+
+    // Deduplicate coaxial holes on the same side while preserving distinct stepped diameters
+    // (e.g. wider counterbore + narrower deeper shaft) and pruning strictly enveloped steps.
+    let mut holes: Vec<FinishedMillHole> = Vec::new();
+    for h in raw_holes {
+        if let Some(existing) = holes.iter_mut().find(|e| {
+            (e.x - h.x).abs() < 0.15
+                && (e.y - h.y).abs() < 0.15
+                && e.on_bottom == h.on_bottom
+                && (e.dia - h.dia).abs() < 0.1
+        }) {
+            existing.dia = existing.dia.max(h.dia);
+            existing.z_top = existing.z_top.max(h.z_top);
+            existing.z_bottom = existing.z_bottom.min(h.z_bottom);
+            existing.depth = (existing.z_top - existing.z_bottom).max(existing.depth.max(h.depth));
+            existing.is_through = existing.is_through || h.is_through;
+            if h.tip_angle_deg > existing.tip_angle_deg {
+                existing.tip_angle_deg = h.tip_angle_deg;
+            }
+        } else {
+            holes.push(h);
+        }
+    }
+    let snapshot = holes.clone();
+    holes.retain(|h| {
+        !snapshot.iter().any(|o| {
+            !std::ptr::eq(h, o)
+                && (o.x - h.x).abs() < 0.15
+                && (o.y - h.y).abs() < 0.15
+                && o.on_bottom == h.on_bottom
+                && o.dia > h.dia + 0.05
+                && o.z_top >= h.z_top - 0.05
+                && o.z_bottom <= h.z_bottom + 0.05
+        })
+    });
+    holes.sort_by(|a, b| {
+        a.x.total_cmp(&b.x)
+            .then_with(|| a.y.total_cmp(&b.y))
+            .then_with(|| b.dia.total_cmp(&a.dia))
+    });
 
     let outers: Vec<(CadContour2D, f64, f64)> = outer_order
         .into_iter()
@@ -8495,8 +8669,6 @@ fn summarize_finished_mill_geom(
         .into_iter()
         .filter_map(|k| pocket_map.remove(&k))
         .collect();
-    let mut holes: Vec<(f64, f64, f64, f64, f64, bool)> = hole_map.into_values().collect();
-    holes.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
 
     // When replaying raw G-code (`events` empty), derive faced top Z directly from the
     // simulated heightfield so 180° flip carryover matches compiler simulation 1:1.

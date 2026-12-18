@@ -587,4 +587,59 @@ test('Per-tier edge_break stays on matched contour and same-side facing trims bl
   assertClose(info.horizontalFaceStats(-2, +1).area, 1600 - Math.PI * 25, 3.0, 'top boss area minus deep hole');
 });
 
+// ---------------------------------------------------------------------------
+// 10. Flipped Op 2 underside blind holes, open boss pocket, stepped bore & breakthrough
+// ---------------------------------------------------------------------------
+test('Flipped Op 2 renders underside blind holes in island & shoulder plus opposing stepped breakthrough', () => {
+  const stockMin = [-54.5, -54.5, -78];
+  const stockMax = [54.5, 54.5, 0];
+  const outer = { shape: 'rect', cx: 0, cy: 0, w: 105, h: 105, corner_rad: 4 };
+  const cad = {
+    stock_form: 'block',
+    stock_min: stockMin,
+    stock_max: stockMax,
+    inherited_z_split: -6,
+    inherited_outer: outer,
+    inherited_outers: [{ contour: outer, z_bottom: -78, z_top: -6 }],
+    inherited_bottom_pockets: [
+      {
+        boundary: { shape: 'rect', cx: 0, cy: 0, w: 105, h: 105, corner_rad: 0 },
+        islands: [{ shape: 'circle', cx: 0, cy: 0, dia: 50 }],
+        open_sides: ['-x', '+x', '-y', '+y'],
+        z_bottom: -78,
+        z_top: -75,
+      },
+    ],
+    inherited_blind_holes: [
+      { x: 0, y: 0, dia: 47, z_top: -24.85, depth: 53.15, tip_angle_deg: 180 },
+      { x: 45, y: 45, dia: 9.5, z_top: -68.5, depth: 9.5, tip_angle_deg: 180 },
+      { x: 24.75, y: 24.75, dia: 5, z_top: -58.5, depth: 19.5, tip_angle_deg: 118 },
+    ],
+    events: [
+      { kind: 'face', at_segment: 2, z_new: -4 },
+      { kind: 'hole', at_segment: 4, x: 45, y: 45, z_top: 0, depth: 69.64, dia: 5.5, hole_kind: 'drill', tip_angle_deg: 135 },
+      { kind: 'hole', at_segment: 6, x: 0, y: 0, z_top: -4, depth: 18, dia: 86, hole_kind: 'bore', tip_angle_deg: 180 },
+      { kind: 'hole', at_segment: 8, x: 0, y: 0, z_top: -4, depth: 20.85, dia: 49.5, hole_kind: 'bore', tip_angle_deg: 180 },
+      { kind: 'outer_profile', at_segment: 10, contour: outer, z_top: -4, z_bottom: -6.5, wall_alw: 0 },
+    ],
+  };
+
+  const state = evaluateCadMillState(cad, makeM(stockMin, stockMax), 20);
+  assert.ok(state.fullOpenBottomPocket, '4-side open underside boss pocket must be recognized as fullOpenBottomPocket');
+  assert.equal(state.inheritedBottomHoles.length, 3, 'all 3 underside blind holes must be classified');
+  const centerTop = state.holeMeshList.find((h) => h.x === 0 && h.y === 0);
+  assert.equal(centerTop.tiers.length, 2, 'Op 2 center bore must preserve 2 stepped tiers (D86 -> D49.5)');
+
+  const info = inspectMesh(buildCadMillMesh(cad, makeM(stockMin, stockMax), 20));
+  // Underside boss rim at z=-78 has D47 bore punched out: pi*(25^2 - 23.5^2) ~= 228.5 mm^2
+  assertClose(info.horizontalFaceStats(-78, -1).area, Math.PI * (25 * 25 - 23.5 * 23.5), 10.0, 'underside boss rim minus D47 bore');
+  // Op 2 D49.5 meets Op 1 D47 at z=-24.85: annular upward step pi*(24.75^2 - 23.5^2) ~= 189.5 mm^2, zero downward cap!
+  assertClose(info.horizontalFaceStats(-24.85, +1).area, Math.PI * (24.75 * 24.75 - 23.5 * 23.5), 10.0, 'D49.5 -> D47 breakthrough step');
+  assertClose(info.horizontalFaceStats(-24.85, -1).area, 0, 0.5, 'no opaque downward cap at D47/D49.5 breakthrough');
+  // Op 2 D5.5 drill breaks into Op 1 D9.5 counterbore at z=-68.5: annular downward seat pi*(4.75^2 - 2.75^2) ~= 47.1 mm^2
+  assertClose(info.horizontalFaceStats(-68.5, -1).area, Math.PI * (4.75 * 4.75 - 2.75 * 2.75), 3.0, 'D9.5 -> D5.5 counterbore seat');
+  // Op 2 D86 -> D49.5 step at z=-22: pi*(43^2 - 24.75^2) ~= 3884 mm^2
+  assertClose(info.horizontalFaceStats(-22, +1).area, Math.PI * (43 * 43 - 24.75 * 24.75), 40.0, 'D86 -> D49.5 step shelf');
+});
+
 console.log(`\nAll ${passed} CAD carryover tests passed!`);

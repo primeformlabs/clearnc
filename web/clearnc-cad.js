@@ -1107,8 +1107,21 @@ function getEdgeColor(theme) {
   return theme === 'light' ? [0.12, 0.17, 0.24] : [0.10, 0.15, 0.22];
 }
 
-function withEffectivePocketCornerRad(boundary, toolRad) {
+function isAllFourSidesOpen(openSides) {
+  if (!Array.isArray(openSides) || openSides.length < 4) return false;
+  const s = new Set(openSides.map((x) => String(x).toLowerCase()));
+  return s.has('-x') && s.has('+x') && s.has('-y') && s.has('+y');
+}
+
+function loopCoveredByLoop2D(innerLoop, outerLoop, tol = 0.05) {
+  if (!Array.isArray(innerLoop) || innerLoop.length < 3) return false;
+  if (!Array.isArray(outerLoop) || outerLoop.length < 3) return false;
+  return innerLoop.every((pt) => pointInPolygonOrOnEdge2D(pt[0], pt[1], outerLoop, tol));
+}
+
+function withEffectivePocketCornerRad(boundary, toolRad, openSides) {
   if (!boundary || boundary.shape !== 'rect') return boundary;
+  if (isAllFourSidesOpen(openSides)) return boundary;
   const tr = Math.max(0, Number(toolRad) || 0);
   const rawCr = Math.max(0, Number(boundary.corner_rad) || 0);
   const maxR = Math.max(0, Math.min(boundary.w || 0, boundary.h || 0) * 0.5 - 0.01);
@@ -1151,6 +1164,7 @@ export function evaluateCadMillState(cad, M, fullCount) {
     if (!ip || !ip.boundary) return;
     const sig = contourSignature(ip.boundary);
     const zFloor = typeof ip.z_bottom === 'number' ? ip.z_bottom : zMin;
+    const openSides = Array.isArray(ip.open_sides) ? ip.open_sides : [];
     let pkt = pocketsMap.get(sig);
     if (!pkt) {
       pkt = {
@@ -1158,6 +1172,7 @@ export function evaluateCadMillState(cad, M, fullCount) {
         wallAlw: 0,
         zFloor,
         toolRad: 0,
+        openSides,
         islands: new Map(),
         edgeBreak: 0,
       };
@@ -1165,6 +1180,7 @@ export function evaluateCadMillState(cad, M, fullCount) {
     } else {
       pkt.zFloor = Math.min(pkt.zFloor, zFloor);
       pkt.wallAlw = 0;
+      if (openSides.length > pkt.openSides.length) pkt.openSides = openSides;
     }
     if (Array.isArray(ip.islands)) {
       for (const isl of ip.islands) {
@@ -1184,14 +1200,24 @@ export function evaluateCadMillState(cad, M, fullCount) {
     for (const bp of cad.inherited_bottom_pockets) seedTopDownInheritedPocket(bp);
   }
 
-  // Seed same-side inherited blind holes (top-down from z_top by depth)
-  if (Array.isArray(cad.inherited_blind_holes)) {
+  // Seed same-side inherited blind holes (top-down from z_top by depth).
+  // Flipped underside blind holes (!isSameSide) are classified separately onto the underside.
+  if (isSameSide && Array.isArray(cad.inherited_blind_holes)) {
     for (const ih of cad.inherited_blind_holes) {
       if (!ih || !(ih.dia > 0.2) || !(ih.depth > 0.05)) continue;
       const hx = ih.x || 0;
       const hy = ih.y || 0;
       const key = `${Math.round(hx * 20) / 20},${Math.round(hy * 20) / 20}`;
       const fixedBotZ = typeof ih.z_top === 'number' ? ih.z_top - ih.depth : null;
+      const tipAng = ih.tip_angle_deg || 118;
+      const stepRec = {
+        dia: ih.dia,
+        depth: ih.depth,
+        zTop: typeof ih.z_top === 'number' ? ih.z_top : null,
+        tipAngle: tipAng,
+        isTapped: Boolean(ih.is_tapped),
+        fixedBotZ,
+      };
       const existing = holesMap.get(key);
       if (!existing) {
         holesMap.set(key, {
@@ -1203,11 +1229,13 @@ export function evaluateCadMillState(cad, M, fullCount) {
           spotAngle: 90,
           cylDia: ih.dia,
           cylDepth: ih.depth,
-          tipAngle: ih.tip_angle_deg || 118,
+          tipAngle: tipAng,
           isTapped: Boolean(ih.is_tapped),
           fixedBotZ,
+          cylSteps: [stepRec],
         });
       } else {
+        existing.cylSteps.push(stepRec);
         if (ih.dia > existing.cylDia) existing.cylDia = ih.dia;
         if (ih.depth > existing.cylDepth) existing.cylDepth = ih.depth;
         if (fixedBotZ != null) {
@@ -1239,6 +1267,7 @@ export function evaluateCadMillState(cad, M, fullCount) {
       const wallAlw = Math.max(0, ev.wall_alw || 0);
       const floorAlw = Math.max(0, ev.floor_alw || 0);
       const toolRad = Math.max(0, Number(ev.tool_rad) || 0);
+      const openSides = Array.isArray(ev.open_sides) ? ev.open_sides : [];
       const effFloor = (typeof ev.z_bottom === 'number' ? ev.z_bottom : zTop - 5) + floorAlw;
       let pkt = pocketsMap.get(sig);
       if (!pkt) {
@@ -1247,6 +1276,7 @@ export function evaluateCadMillState(cad, M, fullCount) {
           wallAlw,
           zFloor: effFloor,
           toolRad,
+          openSides,
           islands: new Map(),
           edgeBreak: 0,
         };
@@ -1256,6 +1286,9 @@ export function evaluateCadMillState(cad, M, fullCount) {
         pkt.wallAlw = Math.min(pkt.wallAlw, wallAlw);
         if (toolRad > 0) {
           pkt.toolRad = pkt.toolRad > 0 ? Math.min(pkt.toolRad, toolRad) : toolRad;
+        }
+        if (openSides.length > pkt.openSides.length) {
+          pkt.openSides = openSides;
         }
       }
       if (Array.isArray(ev.islands)) {
@@ -1329,6 +1362,7 @@ export function evaluateCadMillState(cad, M, fullCount) {
           tipAngle: 118,
           isTapped: false,
           fixedBotZ: null,
+          cylSteps: [],
         };
         holesMap.set(key, h);
       }
@@ -1345,13 +1379,23 @@ export function evaluateCadMillState(cad, M, fullCount) {
           h.spotAngle = ang;
         }
       } else {
+        const stepTipAngle = ev.tip_angle_deg || (kind === 'drill' ? 118 : 180);
+        const stepTapped = kind === 'tap';
+        h.cylSteps.push({
+          dia: d,
+          depth: dep,
+          zTop: typeof ev.z_top === 'number' ? ev.z_top : null,
+          tipAngle: stepTipAngle,
+          isTapped: stepTapped,
+          fixedBotZ: null,
+        });
         if (d > h.cylDia) h.cylDia = d;
         if (dep > h.cylDepth) {
           h.cylDepth = dep;
-          h.tipAngle = ev.tip_angle_deg || (kind === 'drill' ? 118 : 180);
+          h.tipAngle = stepTipAngle;
           h.fixedBotZ = null;
         }
-        if (kind === 'tap') h.isTapped = true;
+        if (stepTapped) h.isTapped = true;
       }
     }
   }
@@ -1586,11 +1630,13 @@ export function evaluateCadMillState(cad, M, fullCount) {
     return null;
   };
 
-  // Build pocket entries (supporting through-pockets, nested/concentric pockets, stepped shoulders, and physical end-mill corner radii!)
+  // Build pocket entries (supporting through-pockets, nested/concentric pockets, stepped shoulders,
+  // all-sides-open boss pockets, and physical end-mill corner radii!)
   const pocketEntries = [];
   for (const pkt of pocketsMap.values()) {
-    const effBoundary = withEffectivePocketCornerRad(pkt.boundary, pkt.toolRad);
-    const pktLoop = tessellateContour2D(effBoundary, -pkt.wallAlw, { arcSegs: 14, circleSegs: 56 });
+    const isAllOpen = isAllFourSidesOpen(pkt.openSides);
+    const effBoundary = withEffectivePocketCornerRad(pkt.boundary, pkt.toolRad, pkt.openSides);
+    let pktLoop = tessellateContour2D(effBoundary, -pkt.wallAlw, { arcSegs: 14, circleSegs: 56 });
     if (pktLoop.length < 3) continue;
 
     let sx0 = 0, sy0 = 0;
@@ -1622,8 +1668,16 @@ export function evaluateCadMillState(cad, M, fullCount) {
     const isThroughPkt = pkt.zFloor <= exitZ + 0.05;
     const zFloor = isThroughPkt ? exitZ : clamp(pkt.zFloor, exitZ + 0.05, hostZ - 0.05);
 
+    const isFullOpenTop =
+      !isThroughPkt &&
+      hostBandIdx === outerBands.length - 1 &&
+      (isAllOpen || loopCoveredByLoop2D(hostBand.loop, pktLoop, 0.05));
+    if (isFullOpenTop) {
+      pktLoop = hostBand.loop;
+    }
+
     const area = Math.abs(polygonSignedArea(pktLoop));
-    const effInCh = pkt.edgeBreak > 0.02 ? Math.min(pkt.edgeBreak, (hostZ - zFloor) * 0.45) : 0;
+    const effInCh = !isFullOpenTop && pkt.edgeBreak > 0.02 ? Math.min(pkt.edgeBreak, (hostZ - zFloor) * 0.45) : 0;
     const pktTopRimLoop = effInCh > 0
       ? tessellateContour2D(effBoundary, -pkt.wallAlw + effInCh, { arcSegs: 14, circleSegs: 56 })
       : pktLoop;
@@ -1637,6 +1691,7 @@ export function evaluateCadMillState(cad, M, fullCount) {
       sig: contourSignature(pkt.boundary),
       zFloor,
       isThrough: isThroughPkt,
+      isFullOpenTop,
       hostZ,
       hostBandIdx,
       exitBandIdx,
@@ -1682,8 +1737,15 @@ export function evaluateCadMillState(cad, M, fullCount) {
   }
 
   const topLevelPockets = [];
+  let fullOpenTopPocket = null;
   for (const pe of pocketEntries) {
     if (!pe.isTopLevel) continue;
+    if (pe.isFullOpenTop) {
+      if (!fullOpenTopPocket || pe.zFloor < fullOpenTopPocket.zFloor) {
+        fullOpenTopPocket = pe;
+      }
+      continue;
+    }
     if (pe.hostBandIdx === outerBands.length - 1) {
       topLevelPockets.push(pe);
     } else {
@@ -1695,6 +1757,54 @@ export function evaluateCadMillState(cad, M, fullCount) {
   const topFaceHoles = [];
   const bottomCutouts = [];
   const holeMeshList = [];
+
+  // Classify Op 1 inherited bottom pockets FIRST (flipped onto underside zMin when NOT same-side!)
+  // so bottom-opening heights and full-open underside pockets are known before holes are classified.
+  const inheritedBottomPockets = [];
+  let fullOpenBottomPocket = null;
+  const rawBottomPkts =
+    !isSameSide && Array.isArray(cad.inherited_bottom_pockets) ? cad.inherited_bottom_pockets : [];
+  for (const bp of rawBottomPkts) {
+    if (!bp || !bp.boundary) continue;
+    let bpLoop = tessellateContour2D(bp.boundary, 0, { arcSegs: 14, circleSegs: 48 });
+    if (bpLoop.length < 3) continue;
+    let sx = 0, sy = 0;
+    for (const pt of bpLoop) { sx += pt[0]; sy += pt[1]; }
+    const cPt = [sx / bpLoop.length, sy / bpLoop.length];
+    const probe = pointInPolygon2D(cPt[0], cPt[1], bpLoop) ? cPt : bpLoop[0];
+    const botHit = findOuterBandBottomAt(probe[0], probe[1]);
+    const bpZBot = botHit ? botHit.band.zBot : zMin;
+    const zCeil = clamp(typeof bp.z_top === 'number' ? bp.z_top : bpZBot + 5, bpZBot + 0.1, zTop - 0.1);
+    const bpIslands = (Array.isArray(bp.islands) ? bp.islands : [])
+      .map((ic) => tessellateContour2D(ic, 0, { arcSegs: 14, circleSegs: 48 }))
+      .filter((l) => l.length >= 3)
+      .map((loop) => ({ loop, bottomHoles: [] }));
+
+    const isAllOpenBot = isAllFourSidesOpen(bp.open_sides);
+    const isFullOpenBottom =
+      (!botHit || botHit.bandIdx === 0) &&
+      zCeil < outerBands[0].zTop - 0.05 &&
+      (isAllOpenBot || loopCoveredByLoop2D(outerBands[0].loop, bpLoop, 0.05));
+    if (isFullOpenBottom) {
+      bpLoop = outerBands[0].loop;
+    } else if (!botHit || botHit.bandIdx === 0) {
+      bottomCutouts.push(bpLoop);
+    } else {
+      botHit.band.overhangHoles.push(bpLoop);
+    }
+    const bpEntry = {
+      loop: bpLoop,
+      zBot: bpZBot,
+      zCeil,
+      isFullOpenBottom,
+      islands: bpIslands,
+      ceilHoles: [],
+    };
+    inheritedBottomPockets.push(bpEntry);
+    if (isFullOpenBottom && (!fullOpenBottomPocket || zCeil > fullOpenBottomPocket.zCeil)) {
+      fullOpenBottomPocket = bpEntry;
+    }
+  }
 
   // Helper to locate the deepest horizontal surface covering (px, py)
   const findTopHostAt = (px, py) => {
@@ -1720,6 +1830,24 @@ export function evaluateCadMillState(cad, M, fullCount) {
     return { hostZ: bandHit.band.zTop, targetHoleList: bandHit.band.shoulderHoles, insideThrough: false };
   };
 
+  // Helper to locate the bottom opening surface covering (px, py)
+  const findBottomHostAt = (px, py) => {
+    for (const bp of inheritedBottomPockets) {
+      if (!pointInPolygonOrOnEdge2D(px, py, bp.loop, 1e-3)) continue;
+      const hitIsl = bp.islands.find((isl) => pointInPolygon2D(px, py, isl.loop));
+      if (hitIsl) {
+        return { zOpen: bp.zBot, targetHoleList: hitIsl.bottomHoles };
+      }
+      return { zOpen: bp.zCeil, targetHoleList: bp.ceilHoles };
+    }
+    const botHit = findOuterBandBottomAt(px, py);
+    if (!botHit) return null;
+    return {
+      zOpen: botHit.band.zBot,
+      targetHoleList: botHit.bandIdx === 0 ? bottomCutouts : botHit.band.overhangHoles,
+    };
+  };
+
   for (const pe of pocketEntries) {
     if (pe.isThrough) {
       if (pe.exitBandIdx === 0) {
@@ -1731,23 +1859,63 @@ export function evaluateCadMillState(cad, M, fullCount) {
   }
 
   for (const h of holesMap.values()) {
-    const rCyl = h.cylDia > 0 ? h.cylDia * 0.5 : 0;
-    const rSpot = h.spotDia > 0 ? h.spotDia * 0.5 : 0;
-    const rRim = Math.max(rCyl, rSpot, 0.5);
-    if (rRim <= 0.1) continue;
-
     const { hostZ, targetHoleList, insideThrough } = findTopHostAt(h.x, h.y);
     if (insideThrough || !targetHoleList) continue;
 
-    let cylDepth = h.cylDepth;
-    if (h.fixedBotZ != null) {
-      if (hostZ <= h.fixedBotZ + 0.05) continue; // Faced away
-      cylDepth = Math.max(0.1, hostZ - h.fixedBotZ);
+    const botSurface = findBottomHostAt(h.x, h.y);
+    const exitZ = botSurface ? botSurface.zOpen : zMin;
+
+    // Build stepped coaxial tiers from hostZ downward (e.g. Ø86 counterbore + Ø49.5 deeper bore)
+    const rawSteps = Array.isArray(h.cylSteps) && h.cylSteps.length > 0
+      ? h.cylSteps
+      : h.cylDia > 0
+        ? [{ dia: h.cylDia, depth: h.cylDepth, zTop: null, tipAngle: h.tipAngle, isTapped: h.isTapped, fixedBotZ: h.fixedBotZ }]
+        : [];
+    const resolvedSteps = [];
+    for (const st of rawSteps) {
+      if (!(st.dia > 0.1)) continue;
+      let stepBotZ;
+      if (st.fixedBotZ != null) {
+        stepBotZ = st.fixedBotZ;
+      } else if (typeof st.zTop === 'number' && st.zTop > hostZ + 0.05) {
+        stepBotZ = st.zTop - st.depth;
+      } else {
+        stepBotZ = hostZ - st.depth;
+      }
+      if (hostZ <= stepBotZ + 0.05) continue; // Faced away
+      resolvedSteps.push({
+        r: st.dia * 0.5,
+        zBot: stepBotZ,
+        tipAngle: st.tipAngle || 180,
+        isTapped: Boolean(st.isTapped),
+      });
+    }
+    resolvedSteps.sort((a, b) => (b.r - a.r) || (a.zBot - b.zBot));
+
+    const tiers = [];
+    let curZ = hostZ;
+    for (const st of resolvedSteps) {
+      if (st.zBot >= curZ - 0.05) continue; // Enveloped by wider deeper tier
+      const clampedBot = Math.max(exitZ, st.zBot);
+      const isTierThrough = st.zBot <= exitZ + 0.05;
+      tiers.push({
+        r: st.r,
+        zTop: curZ,
+        zBot: isTierThrough ? exitZ : clampedBot,
+        tipAngle: st.tipAngle,
+        isTapped: st.isTapped,
+        openBottom: isTierThrough,
+        floorCutouts: [],
+        loop: tessellateContour2D({ shape: 'circle', cx: h.x, cy: h.y, dia: st.r * 2 }, 0, { circleSegs: 36 }),
+      });
+      curZ = isTierThrough ? exitZ : clampedBot;
+      if (isTierThrough) break;
     }
 
-    const botHit = findOuterBandBottomAt(h.x, h.y);
-    const exitBandIdx = botHit ? botHit.bandIdx : 0;
-    const exitZ = botHit ? botHit.band.zBot : zMin;
+    const rCyl = tiers.length > 0 ? tiers[0].r : 0;
+    const rSpot = h.spotDia > 0 ? h.spotDia * 0.5 : 0;
+    const rRim = Math.max(rCyl, rSpot, 0);
+    if (rRim <= 0.1) continue;
 
     const rimLoop = tessellateContour2D(
       { shape: 'circle', cx: h.x, cy: h.y, dia: rRim * 2 },
@@ -1756,20 +1924,10 @@ export function evaluateCadMillState(cad, M, fullCount) {
     );
     targetHoleList.push(rimLoop);
 
-    const effDepth = Math.max(cylDepth, h.spotDepth);
-    const holeBotZ = hostZ - effDepth;
-    const isThrough = rCyl > 0.1 && holeBotZ <= exitZ + 0.05;
-    if (isThrough) {
-      const botLoop = tessellateContour2D(
-        { shape: 'circle', cx: h.x, cy: h.y, dia: rCyl * 2 },
-        0,
-        { circleSegs: 36 }
-      );
-      if (exitBandIdx === 0) {
-        bottomCutouts.push(botLoop);
-      } else {
-        outerBands[exitBandIdx].overhangHoles.push(botLoop);
-      }
+    const lastTier = tiers.length > 0 ? tiers[tiers.length - 1] : null;
+    const isThrough = Boolean(lastTier && lastTier.openBottom);
+    if (isThrough && botSurface && botSurface.targetHoleList) {
+      botSurface.targetHoleList.push(lastTier.loop);
     }
 
     holeMeshList.push({
@@ -1782,43 +1940,12 @@ export function evaluateCadMillState(cad, M, fullCount) {
       rSpot,
       spotDepth: h.spotDepth,
       spotAngle: h.spotAngle,
-      cylDepth,
-      tipAngle: h.tipAngle,
-      isTapped: h.isTapped,
+      cylDepth: lastTier ? Math.max(0.1, hostZ - lastTier.zBot) : h.cylDepth,
+      tipAngle: lastTier ? lastTier.tipAngle : h.tipAngle,
+      isTapped: lastTier ? lastTier.isTapped : h.isTapped,
       isThrough,
       rimLoop,
-    });
-  }
-
-  // Classify Op 1 inherited bottom pockets (flipped onto underside zMin when NOT same-side!)
-  const inheritedBottomPockets = [];
-  const rawBottomPkts =
-    !isSameSide && Array.isArray(cad.inherited_bottom_pockets) ? cad.inherited_bottom_pockets : [];
-  for (const bp of rawBottomPkts) {
-    if (!bp || !bp.boundary) continue;
-    const bpLoop = tessellateContour2D(bp.boundary, 0, { arcSegs: 14, circleSegs: 48 });
-    if (bpLoop.length < 3) continue;
-    let sx = 0, sy = 0;
-    for (const pt of bpLoop) { sx += pt[0]; sy += pt[1]; }
-    const cPt = [sx / bpLoop.length, sy / bpLoop.length];
-    const probe = pointInPolygon2D(cPt[0], cPt[1], bpLoop) ? cPt : bpLoop[0];
-    const botHit = findOuterBandBottomAt(probe[0], probe[1]);
-    const bpZBot = botHit ? botHit.band.zBot : zMin;
-    const zCeil = clamp(typeof bp.z_top === 'number' ? bp.z_top : bpZBot + 5, bpZBot + 0.1, zTop - 0.1);
-    const bpIslands = (Array.isArray(bp.islands) ? bp.islands : [])
-      .map((ic) => tessellateContour2D(ic, 0, { arcSegs: 14, circleSegs: 48 }))
-      .filter((l) => l.length >= 3);
-    if (!botHit || botHit.bandIdx === 0) {
-      bottomCutouts.push(bpLoop);
-    } else {
-      botHit.band.overhangHoles.push(bpLoop);
-    }
-    inheritedBottomPockets.push({
-      loop: bpLoop,
-      zBot: bpZBot,
-      zCeil,
-      islands: bpIslands,
-      ceilHoles: [],
+      tiers,
     });
   }
 
@@ -1848,22 +1975,11 @@ export function evaluateCadMillState(cad, M, fullCount) {
     const cyP = sy / tpLoop.length;
     const probe = pointInPolygon2D(cxP, cyP, tpLoop) ? [cxP, cyP] : tpLoop[0];
 
-    // Bottom opening: either through an inherited bottom pocket ceiling or lowest outer band at probe
-    let zBotStart = zMin;
-    const hitBotPkt = inheritedBottomPockets.find((bp) => pointInPolygon2D(probe[0], probe[1], bp.loop));
-    if (hitBotPkt) {
-      zBotStart = hitBotPkt.zCeil;
-      hitBotPkt.ceilHoles.push(tpLoop);
-    } else {
-      const botHit = findOuterBandBottomAt(probe[0], probe[1]);
-      if (!botHit) continue;
-      zBotStart = botHit.band.zBot;
-      if (botHit.bandIdx === 0) {
-        bottomCutouts.push(tpLoop);
-      } else {
-        botHit.band.overhangHoles.push(tpLoop);
-      }
-    }
+    // Bottom opening: either through an inherited bottom pocket (island or ceiling) or lowest outer band at probe
+    const botHost = findBottomHostAt(probe[0], probe[1]);
+    if (!botHost) continue;
+    const zBotStart = botHost.zOpen;
+    botHost.targetHoleList.push(tpLoop);
 
     const tpIslands = (Array.isArray(tp.islands) ? tp.islands : [])
       .map((ic) => tessellateContour2D(ic, 0, { arcSegs: 14, circleSegs: 48 }))
@@ -1915,27 +2031,115 @@ export function evaluateCadMillState(cad, M, fullCount) {
 
     const thLoop = tessellateContour2D({ shape: 'circle', cx: tx, cy: ty, dia: th.dia }, 0, { circleSegs: 44 });
 
-    let zBotStart = zMin;
-    const hitBotPkt = inheritedBottomPockets.find((bp) => pointInPolygon2D(tx, ty, bp.loop));
-    if (hitBotPkt) {
-      zBotStart = hitBotPkt.zCeil;
-      hitBotPkt.ceilHoles.push(thLoop);
-    } else {
-      const botHit = findOuterBandBottomAt(tx, ty);
-      if (!botHit) continue;
-      zBotStart = botHit.band.zBot;
-      if (botHit.bandIdx === 0) {
-        bottomCutouts.push(thLoop);
-      } else {
-        botHit.band.overhangHoles.push(thLoop);
-      }
-    }
+    const botHost = findBottomHostAt(tx, ty);
+    if (!botHost) continue;
+    const zBotStart = botHost.zOpen;
+    botHost.targetHoleList.push(thLoop);
 
     const { hostZ, targetHoleList, insideThrough } = findTopHostAt(tx, ty);
     if (insideThrough) continue;
 
     if (targetHoleList) targetHoleList.push(thLoop);
     inheritedThroughMeshList.push({ loop: thLoop, zBot: zBotStart, zTop: hostZ, capped: false });
+  }
+
+  // Classify Op 1 flipped underside blind holes (!isSameSide && cad.inherited_blind_holes)
+  // including cutouts on bottom-pocket islands, bottom-pocket ceilings, and clean junctions
+  // where opposing Op 2 top-down bores/drills meet or break through!
+  const inheritedBottomHoles = [];
+  if (!isSameSide && Array.isArray(cad.inherited_blind_holes) && cad.inherited_blind_holes.length > 0) {
+    const botHoleGroups = new Map();
+    for (const ih of cad.inherited_blind_holes) {
+      if (!ih || !(ih.dia > 0.2) || !(ih.depth > 0.05)) continue;
+      const hx = ih.x || 0;
+      const hy = ih.y || 0;
+      const gKey = `${Math.round(hx * 10) / 10},${Math.round(hy * 10) / 10}`;
+      let grp = botHoleGroups.get(gKey);
+      if (!grp) {
+        grp = { x: hx, y: hy, steps: [] };
+        botHoleGroups.set(gKey, grp);
+      }
+      grp.steps.push(ih);
+    }
+
+    for (const grp of botHoleGroups.values()) {
+      const { x: hx, y: hy } = grp;
+      const maxDia = grp.steps.reduce((m, s) => Math.max(m, s.dia || 0), 0);
+      const dupThrough = inheritedThroughMeshList.some(
+        (ith) => ith.loop.length > 0 && pointInPolygon2D(hx, hy, ith.loop)
+      );
+      if (dupThrough) continue;
+      const inThroughPkt = inheritedThroughPockets.some(
+        (itp) => !itp.capped && pointInPolygon2D(hx, hy, itp.loop)
+      );
+      if (inThroughPkt) continue;
+
+      const botHost = findBottomHostAt(hx, hy);
+      if (!botHost) continue;
+      const zOpen = botHost.zOpen;
+
+      const sortedSteps = [...grp.steps].sort((a, b) => (b.dia - a.dia) || ((b.z_top || 0) - (a.z_top || 0)));
+      const tiers = [];
+      let curZ = zOpen;
+      for (const st of sortedSteps) {
+        const stTop = clamp(typeof st.z_top === 'number' ? st.z_top : zOpen + st.depth, zMin, zTop);
+        if (stTop <= curZ + 0.05) continue;
+        tiers.push({
+          r: st.dia * 0.5,
+          zBot: curZ,
+          zTop: stTop,
+          tipAngle: st.tip_angle_deg || 180,
+          capped: true,
+          ceilCutouts: [],
+          loop: tessellateContour2D({ shape: 'circle', cx: hx, cy: hy, dia: st.dia }, 0, { circleSegs: 40 }),
+        });
+        curZ = stTop;
+      }
+      if (tiers.length === 0) continue;
+
+      // Punch the widest opening tier into the underside host face (island bottom, bottom-pocket ceiling, or zMin)
+      botHost.targetHoleList.push(tiers[0].loop);
+
+      // Check breakthrough with opposing coaxial Op 2 top-down hole/bore or faced top surface
+      const lastTier = tiers[tiers.length - 1];
+      const oppHole = holeMeshList.find(
+        (hm) => Math.hypot(hm.x - hx, hm.y - hy) <= 0.25 && Array.isArray(hm.tiers) && hm.tiers.length > 0
+      );
+      if (oppHole) {
+        const topLast = oppHole.tiers[oppHole.tiers.length - 1];
+        if (!topLast.openBottom && topLast.zBot <= lastTier.zTop + 0.15) {
+          if (topLast.r > lastTier.r + 0.05) {
+            // Wider Op 2 bore (e.g. Ø49.5) meets narrower Op 1 underside bore (e.g. Ø47)
+            const zMeet = clamp(topLast.zBot, lastTier.zBot + 0.05, lastTier.zTop);
+            lastTier.zTop = zMeet;
+            lastTier.capped = false;
+            topLast.floorCutouts.push(lastTier.loop);
+          } else if (lastTier.r > topLast.r + 0.05) {
+            // Narrower Op 2 drill (e.g. Ø5.5) breaks into wider Op 1 underside counterbore (e.g. Ø9.5)
+            const zMeet = clamp(lastTier.zTop, topLast.zBot, topLast.zTop - 0.05);
+            topLast.zBot = zMeet;
+            topLast.openBottom = true;
+            lastTier.ceilCutouts.push(topLast.loop);
+          } else {
+            // Equal diameter meeting head-on
+            const zMeet = clamp(Math.min(topLast.zTop - 0.05, lastTier.zTop), lastTier.zBot + 0.05, topLast.zTop - 0.05);
+            topLast.zBot = zMeet;
+            topLast.openBottom = true;
+            lastTier.zTop = zMeet;
+            lastTier.capped = false;
+          }
+        }
+      } else {
+        const { hostZ, targetHoleList, insideThrough } = findTopHostAt(hx, hy);
+        if (!insideThrough && lastTier.zTop >= hostZ - 0.05) {
+          lastTier.zTop = hostZ;
+          lastTier.capped = false;
+          if (targetHoleList) targetHoleList.push(lastTier.loop);
+        }
+      }
+
+      inheritedBottomHoles.push({ x: hx, y: hy, maxDia, zOpen, tiers });
+    }
   }
 
   return {
@@ -1957,10 +2161,13 @@ export function evaluateCadMillState(cad, M, fullCount) {
     outerTopRimLoop,
     pocketEntries,
     topLevelPockets,
+    fullOpenTopPocket,
+    fullOpenBottomPocket,
     topFaceHoles,
     bottomCutouts,
     holeMeshList,
     inheritedBottomPockets,
+    inheritedBottomHoles,
     inheritedThroughPockets,
     inheritedThroughMeshList,
   };
@@ -1988,10 +2195,13 @@ export function buildCadMillMesh(cad, M, fullCount, theme = 'dark') {
     outerTopRimLoop,
     pocketEntries,
     topLevelPockets,
+    fullOpenTopPocket,
+    fullOpenBottomPocket,
     topFaceHoles,
     bottomCutouts,
     holeMeshList,
     inheritedBottomPockets,
+    inheritedBottomHoles,
     inheritedThroughPockets,
     inheritedThroughMeshList,
   } = state;
@@ -2011,22 +2221,30 @@ export function buildCadMillMesh(cad, M, fullCount, theme = 'dark') {
   const topColor = wasFaced ? COL_FACED_TOP : COL_RAW_TOP;
 
   // 2. Emit Top Face (z = zTop) minus top-level pockets & top-face holes
-  const topHoles = [...topLevelPockets.map((pe) => pe.topRimLoop), ...topFaceHoles];
-  mb.addHorizontalDifferenceFace(outerTopRimLoop, topHoles, zTop, true, topColor);
-  mb.addEdgeLoop2D(outerTopRimLoop, zTop);
+  //    (skipped when an all-sides-open pocket removed the full outer top face down to its floor!)
+  if (!fullOpenTopPocket) {
+    const topHoles = [...topLevelPockets.map((pe) => pe.topRimLoop), ...topFaceHoles];
+    mb.addHorizontalDifferenceFace(outerTopRimLoop, topHoles, zTop, true, topColor);
+    mb.addEdgeLoop2D(outerTopRimLoop, zTop);
+  }
 
   // 3. Multi-Tier Outer Chamfer Ribbons, Exterior Vertical Walls & Step/Overhang Shoulders
   for (let bIdx = 0; bIdx < outerBands.length; bIdx++) {
     const b = outerBands[bIdx];
-    const wallTopZ = b.zTop - b.effCh;
-    if (b.effCh > 0) {
-      mb.addChamferRibbon(b.loop, wallTopZ, b.topRimLoop, b.zTop, true, COL_CHAMFER);
+    const isBottomBand = bIdx === 0;
+    const isTopBand = bIdx === outerBands.length - 1;
+    const effBotZ = isBottomBand && fullOpenBottomPocket ? fullOpenBottomPocket.zCeil : b.zBot;
+    const effTopZ = isTopBand && fullOpenTopPocket ? fullOpenTopPocket.zFloor : b.zTop;
+    if (effTopZ <= effBotZ + 0.02) continue;
+    const wallTopZ = effTopZ - b.effCh;
+    if (b.effCh > 0 && wallTopZ > effBotZ + 0.02) {
+      mb.addChamferRibbon(b.loop, wallTopZ, b.topRimLoop, effTopZ, true, COL_CHAMFER);
       mb.addEdgeLoop2D(b.loop, wallTopZ);
     }
-    mb.addExtrudedWall(b.loop, b.zBot, wallTopZ, true, b.isMachined ? COL_WALL : COL_SKIRT, !b.isMachined);
-    mb.addEdgeLoop2D(b.loop, b.zBot);
+    mb.addExtrudedWall(b.loop, effBotZ, wallTopZ, true, b.isMachined ? COL_WALL : COL_SKIRT, !b.isMachined);
+    mb.addEdgeLoop2D(b.loop, effBotZ);
     if (bIdx < outerBands.length - 1) {
-      mb.addEdgeLoop2D(b.effCh > 0 ? b.topRimLoop : b.loop, b.zTop);
+      mb.addEdgeLoop2D(b.effCh > 0 ? b.topRimLoop : b.loop, effTopZ);
     }
   }
 
@@ -2041,20 +2259,24 @@ export function buildCadMillMesh(cad, M, fullCount, theme = 'dark') {
     mb.addHorizontalDifferenceFace(hi.loop, [loTopLoop, ...hi.overhangHoles], zStep, false, COL_TAB_TOP);
   }
 
-  // 4. Bottom Face at z = zMin (bottommost band minus bottom cutouts)
-  const bottomOuterLoop = outerBands[0].loop;
-  mb.addHorizontalDifferenceFace(bottomOuterLoop, bottomCutouts, zMin, false, COL_BOTTOM);
-  mb.addEdgeLoop2D(bottomOuterLoop, zMin);
+  // 4. Bottom Face at z = zMin (bottommost band minus bottom cutouts; skipped when fullOpenBottomPocket emits zCeil)
+  if (!fullOpenBottomPocket) {
+    const bottomOuterLoop = outerBands[0].loop;
+    mb.addHorizontalDifferenceFace(bottomOuterLoop, bottomCutouts, zMin, false, COL_BOTTOM);
+    mb.addEdgeLoop2D(bottomOuterLoop, zMin);
+  }
 
   // 5. Top & Nested Pockets, Inner Chamfer Ribbons, Floors, and Islands
   for (const pe of pocketEntries) {
     const pTopZ = pe.hostZ;
-    mb.addEdgeLoop2D(pe.topRimLoop, pTopZ);
-    if (pe.effInCh > 0) {
-      mb.addChamferRibbon(pe.loop, pTopZ - pe.effInCh, pe.topRimLoop, pTopZ, false, COL_CHAMFER);
-      mb.addEdgeLoop2D(pe.loop, pTopZ - pe.effInCh);
+    if (!pe.isFullOpenTop) {
+      mb.addEdgeLoop2D(pe.topRimLoop, pTopZ);
+      if (pe.effInCh > 0) {
+        mb.addChamferRibbon(pe.loop, pTopZ - pe.effInCh, pe.topRimLoop, pTopZ, false, COL_CHAMFER);
+        mb.addEdgeLoop2D(pe.loop, pTopZ - pe.effInCh);
+      }
+      mb.addExtrudedWall(pe.loop, pe.zFloor, pTopZ - pe.effInCh, false, COL_WALL, false);
     }
-    mb.addExtrudedWall(pe.loop, pe.zFloor, pTopZ - pe.effInCh, false, COL_WALL, false);
     mb.addEdgeLoop2D(pe.loop, pe.zFloor);
 
     // Emit pocket floor only if NOT a through-pocket
@@ -2080,17 +2302,25 @@ export function buildCadMillMesh(cad, M, fullCount, theme = 'dark') {
   // 5b. Inherited Bottom Pockets (Op 1 flipped pockets visible on underside of Op 2!)
   for (const bp of inheritedBottomPockets) {
     const bpZBot = typeof bp.zBot === 'number' ? bp.zBot : zMin;
-    mb.addEdgeLoop2D(bp.loop, bpZBot);
-    mb.addExtrudedWall(bp.loop, bpZBot, bp.zCeil, false, COL_WALL, false);
+    if (!bp.isFullOpenBottom) {
+      mb.addEdgeLoop2D(bp.loop, bpZBot);
+      mb.addExtrudedWall(bp.loop, bpZBot, bp.zCeil, false, COL_WALL, false);
+    }
     mb.addEdgeLoop2D(bp.loop, bp.zCeil);
-    const ceilCutouts = [...bp.islands, ...bp.ceilHoles];
+    const ceilCutouts = [...bp.islands.map((isl) => isl.loop), ...bp.ceilHoles];
     // Underside pocket ceiling faces DOWNWARD (-Z)
-    mb.addHorizontalFace(bp.loop, ceilCutouts, bp.zCeil, false, COL_POCKET_FLOOR);
-    for (const islLoop of bp.islands) {
-      mb.addExtrudedWall(islLoop, bpZBot, bp.zCeil, true, COL_BOSS_WALL, false);
-      mb.addHorizontalFace(islLoop, [], bpZBot, false, COL_BOTTOM);
-      mb.addEdgeLoop2D(islLoop, bpZBot);
-      mb.addEdgeLoop2D(islLoop, bp.zCeil);
+    mb.addHorizontalFace(
+      bp.loop,
+      ceilCutouts,
+      bp.zCeil,
+      false,
+      bp.isFullOpenBottom ? COL_BOTTOM : COL_POCKET_FLOOR
+    );
+    for (const isl of bp.islands) {
+      mb.addExtrudedWall(isl.loop, bpZBot, bp.zCeil, true, COL_BOSS_WALL, false);
+      mb.addHorizontalFace(isl.loop, isl.bottomHoles, bpZBot, false, COL_BOTTOM);
+      mb.addEdgeLoop2D(isl.loop, bpZBot);
+      mb.addEdgeLoop2D(isl.loop, bp.zCeil);
     }
   }
 
@@ -2129,7 +2359,36 @@ export function buildCadMillMesh(cad, M, fullCount, theme = 'dark') {
     }
   }
 
-  // 6. Composite Holes (optional 90-deg spot/countersink cone + smooth bore wall + 118-deg tip / through)
+  // 5e. Inherited Underside Blind Holes (Op 1 flipped blind holes/counterbores/stepped bores on Op 2 underside!)
+  for (const ibh of inheritedBottomHoles) {
+    const segs = 40;
+    for (let tIdx = 0; tIdx < ibh.tiers.length; tIdx++) {
+      const t = ibh.tiers[tIdx];
+      const isLast = tIdx === ibh.tiers.length - 1;
+      if (t.zTop <= t.zBot + 0.02) continue;
+
+      mb.addEdgeLoop2D(t.loop, t.zBot);
+      if (isLast && t.capped && t.ceilCutouts.length === 0 && t.tipAngle < 175) {
+        const tipH = t.r / Math.tan(((t.tipAngle * 0.5) * Math.PI) / 180);
+        const wallTopZ = clamp(t.zTop - tipH, t.zBot + 0.02, t.zTop);
+        if (wallTopZ > t.zBot + 0.02) {
+          mb.addExtrudedWall(t.loop, t.zBot, wallTopZ, false, COL_HOLE_WALL, false);
+        }
+        addUpsideDownConicalHoleCeiling(mb, ibh.x, ibh.y, t.r, wallTopZ, t.zTop, segs, COL_HOLE_WALL);
+      } else {
+        mb.addExtrudedWall(t.loop, t.zBot, t.zTop, false, COL_HOLE_WALL, false);
+        mb.addEdgeLoop2D(t.loop, t.zTop);
+        if (!isLast) {
+          const nextT = ibh.tiers[tIdx + 1];
+          mb.addHorizontalFace(t.loop, [nextT.loop], t.zTop, false, COL_HOLE_WALL);
+        } else if (t.capped) {
+          mb.addHorizontalFace(t.loop, t.ceilCutouts, t.zTop, false, COL_HOLE_WALL);
+        }
+      }
+    }
+  }
+
+  // 6. Composite Holes (optional 90-deg spot/countersink cone + stepped coaxial bore walls + 118-deg tip / through)
   for (const hm of holeMeshList) {
     const segs = 36;
     const wallCol = hm.isTapped ? COL_TAP_WALL : COL_HOLE_WALL;
@@ -2158,36 +2417,71 @@ export function buildCadMillMesh(cad, M, fullCount, theme = 'dark') {
       }
     }
 
-    // Smooth cylindrical bore wall
-    if (hm.rCyl > 0.05) {
-      const cylLoop = tessellateContour2D({ shape: 'circle', cx: hm.x, cy: hm.y, dia: hm.rCyl * 2 }, 0, { circleSegs: segs });
-      const targetBot = hm.hostZ - hm.cylDepth;
+    // Smooth cylindrical bore wall(s) — supports stepped coaxial bores (e.g. Ø86 -> Ø49.5)
+    if (Array.isArray(hm.tiers) && hm.tiers.length > 0) {
       const holeExitZ = typeof hm.zBot === 'number' ? hm.zBot : zMin;
+      for (let tIdx = 0; tIdx < hm.tiers.length; tIdx++) {
+        const t = hm.tiers[tIdx];
+        const isLast = tIdx === hm.tiers.length - 1;
+        const tWallCol = t.isTapped ? COL_TAP_WALL : wallCol;
+        const tTopZ = tIdx === 0 ? cylTopZ : t.zTop;
+        if (tTopZ <= t.zBot + 0.02) continue;
 
-      if (hm.isThrough) {
-        mb.addExtrudedWall(cylLoop, holeExitZ, cylTopZ, false, wallCol, false);
-        mb.addEdgeLoop2D(cylLoop, holeExitZ);
-      } else {
-        const hasConeTip = hm.tipAngle < 175;
-        const tipH = hasConeTip
-          ? hm.rCyl / Math.tan(((hm.tipAngle * 0.5) * Math.PI) / 180)
-          : 0;
-        const wallBotZ = clamp(targetBot + tipH, holeExitZ + 0.05, cylTopZ);
-        if (cylTopZ > wallBotZ + 0.02) {
-          mb.addExtrudedWall(cylLoop, wallBotZ, cylTopZ, false, wallCol, false);
-        }
-        if (hasConeTip) {
-          const tipZ = clamp(targetBot, holeExitZ + 0.02, wallBotZ);
-          addConicalHoleBottom(mb, hm.x, hm.y, hm.rCyl, wallBotZ, tipZ, segs, wallCol);
+        if (!isLast) {
+          const nextT = hm.tiers[tIdx + 1];
+          mb.addExtrudedWall(t.loop, t.zBot, tTopZ, false, tWallCol, false);
+          mb.addEdgeLoop2D(t.loop, t.zBot);
+          mb.addHorizontalFace(t.loop, [nextT.loop, ...t.floorCutouts], t.zBot, true, tWallCol);
+          mb.addEdgeLoop2D(nextT.loop, t.zBot);
+        } else if (t.openBottom) {
+          mb.addExtrudedWall(t.loop, t.zBot, tTopZ, false, tWallCol, false);
+          mb.addEdgeLoop2D(t.loop, t.zBot);
         } else {
-          mb.addHorizontalFace(cylLoop, [], wallBotZ, true, wallCol);
-          mb.addEdgeLoop2D(cylLoop, wallBotZ);
+          const hasConeTip = t.tipAngle < 175 && t.floorCutouts.length === 0;
+          const tipH = hasConeTip
+            ? t.r / Math.tan(((t.tipAngle * 0.5) * Math.PI) / 180)
+            : 0;
+          const wallBotZ = clamp(t.zBot + tipH, holeExitZ + 0.05, tTopZ);
+          if (tTopZ > wallBotZ + 0.02) {
+            mb.addExtrudedWall(t.loop, wallBotZ, tTopZ, false, tWallCol, false);
+          }
+          if (hasConeTip) {
+            const tipZ = clamp(t.zBot, holeExitZ + 0.02, wallBotZ);
+            addConicalHoleBottom(mb, hm.x, hm.y, t.r, wallBotZ, tipZ, segs, tWallCol);
+          } else {
+            mb.addHorizontalFace(t.loop, t.floorCutouts, wallBotZ, true, tWallCol);
+            mb.addEdgeLoop2D(t.loop, wallBotZ);
+          }
         }
       }
     }
   }
 
   return mb.finish();
+}
+
+function addUpsideDownConicalHoleCeiling(mb, cx, cy, rad, zWallTop, zTip, segs, col) {
+  const dz = Math.max(0.05, zTip - zWallTop);
+  const slant = Math.hypot(rad, dz);
+  const nr = dz / slant;
+  const nz = -rad / slant;
+
+  for (let i = 0; i < segs; i++) {
+    const a0 = (i / segs) * Math.PI * 2;
+    const a1 = ((i + 1) / segs) * Math.PI * 2;
+    const c0 = Math.cos(a0), s0 = Math.sin(a0);
+    const c1 = Math.cos(a1), s1 = Math.sin(a1);
+    const am = (a0 + a1) * 0.5;
+    const cm = Math.cos(am), sm = Math.sin(am);
+
+    // Inward-facing upside-down conical triangle (normal points downward & inward)
+    mb.addTri(
+      cx + c1 * rad, cy + s1 * rad, zWallTop, -c1 * nr, -s1 * nr, nz,
+      cx + c0 * rad, cy + s0 * rad, zWallTop, -c0 * nr, -s0 * nr, nz,
+      cx, cy, zTip, -cm * nr, -sm * nr, nz,
+      col
+    );
+  }
 }
 
 function addConicalHoleBottom(mb, cx, cy, rad, zTop, zTip, segs, col) {
