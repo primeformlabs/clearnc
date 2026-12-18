@@ -920,8 +920,8 @@ fn build_mill3_envelope(
         }
         let local_stock_z = crate::motion::setup_stock_dims(exp, setup, None).map(|(_, _, lz)| lz);
         let declared_vise_floor = eval_qty_mm(setup.workholding.get("parallels_top_z"))
-            .or_else(|| eval_qty_mm(setup.workholding.get("jaw_top_z")))
-            .or_else(|| local_stock_z.map(|lz| -lz));
+            .or_else(|| local_stock_z.map(|lz| -lz))
+            .or_else(|| eval_qty_mm(setup.workholding.get("jaw_top_z")));
         if let Some(vf) = declared_vise_floor {
             vise_z = vise_z.min(vf);
         }
