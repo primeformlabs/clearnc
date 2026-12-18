@@ -5417,6 +5417,7 @@ fn od_dia_range_on_z(
 fn validate_pocket_islands_clearance(
     op: &ExpandedOp,
     prog: &ExpandedProgram,
+    setup: Option<&ExpandedSetup>,
     tool_name: &str,
     tool: &HashMap<String, EvalVal>,
     s_title: &str,
@@ -5486,22 +5487,92 @@ fn validate_pocket_islands_clearance(
         return;
     }
 
-    // Grid check: verify at least one tool-center point exists inside pocket and outside all islands
-    let n = 28usize;
-    let dx = (px1 - px0) / (n as f64);
-    let dy = (py1 - py0) / (n as f64);
+    // Grid check: verify at least one tool-center point exists inside pocket and outside all islands.
+    // For open-sided pockets (`open_sides: auto | [...]`), the cutter may legally overhang open
+    // stock edges while still clearing all closed walls and every declared island.
+    let open_info = if op.kind == "pocket" {
+        setup
+            .and_then(|su| crate::adaptive_mill::resolve_setup_stock_box_2d(prog, su, None))
+            .map(|st| {
+                let open = crate::adaptive_mill::resolve_open_pocket_edges(
+                    op,
+                    pcont,
+                    &op.transform,
+                    st,
+                    tdia,
+                    lw,
+                );
+                (st, open)
+            })
+            .filter(|(_, open)| open.any())
+    } else {
+        None
+    };
+
     let mut found_fit = false;
-    'outer: for ix in 1..n {
-        let x = px0 + (ix as f64) * dx;
-        for iy in 1..n {
-            let y = py0 + (iy as f64) * dy;
-            if point_to_polygon_signed_dist(x, y, &ppoly) <= -req
-                && island_polys
-                    .iter()
-                    .all(|(_, ip)| point_to_polygon_signed_dist(x, y, ip) >= req)
-            {
-                found_fit = true;
-                break 'outer;
+    if let Some((st, open)) = open_info {
+        let wppoly: Vec<(f64, f64)> = ppoly
+            .iter()
+            .map(|&(x, y)| op.transform.apply_xy(x, y))
+            .collect();
+        let wislands: Vec<Vec<(f64, f64)>> = island_polys
+            .iter()
+            .map(|(_, ip)| {
+                ip.iter()
+                    .map(|&(x, y)| op.transform.apply_xy(x, y))
+                    .collect()
+            })
+            .collect();
+        if let Some((wx0, wx1, wy0, wy1)) = polygon_bounds(&wppoly) {
+            let over = tdia * 0.5 + lw + 1.0;
+            let sx0 = if open.neg_x { wx0 - over } else { wx0 };
+            let sx1 = if open.pos_x { wx1 + over } else { wx1 };
+            let sy0 = if open.neg_y { wy0 - over } else { wy0 };
+            let sy1 = if open.pos_y { wy1 + over } else { wy1 };
+            let n = 36usize;
+            let dx = (sx1 - sx0) / (n as f64);
+            let dy = (sy1 - sy0) / (n as f64);
+            'open_outer: for ix in 1..n {
+                let x = sx0 + (ix as f64) * dx;
+                for iy in 1..n {
+                    let y = sy0 + (iy as f64) * dy;
+                    let clears_closed = crate::adaptive_mill::open_pocket_signed_dist(
+                        (x, y),
+                        pcont,
+                        &op.transform,
+                        st,
+                        open,
+                        tdia,
+                    )
+                    .is_some_and(|d| d >= req);
+                    if clears_closed
+                        && point_to_polygon_signed_dist(x, y, &wppoly) <= tdia * 0.5 - 0.05
+                        && wislands
+                            .iter()
+                            .all(|wip| point_to_polygon_signed_dist(x, y, wip) >= req)
+                    {
+                        found_fit = true;
+                        break 'open_outer;
+                    }
+                }
+            }
+        }
+    } else {
+        let n = 28usize;
+        let dx = (px1 - px0) / (n as f64);
+        let dy = (py1 - py0) / (n as f64);
+        'outer: for ix in 1..n {
+            let x = px0 + (ix as f64) * dx;
+            for iy in 1..n {
+                let y = py0 + (iy as f64) * dy;
+                if point_to_polygon_signed_dist(x, y, &ppoly) <= -req
+                    && island_polys
+                        .iter()
+                        .all(|(_, ip)| point_to_polygon_signed_dist(x, y, ip) >= req)
+                {
+                    found_fit = true;
+                    break 'outer;
+                }
             }
         }
     }
@@ -12893,7 +12964,7 @@ fn validate_mill3(
                         }
                     }
                     // Bug #20: Reject islands larger than pocket or leaving zero cutter room
-                    validate_pocket_islands_clearance(op, prog, tool_name, tool, s_title, st_title, report);
+                    validate_pocket_islands_clearance(op, prog, Some(setup), tool_name, tool, s_title, st_title, report);
                 }
 
                 if matches!(
@@ -15274,7 +15345,7 @@ fn validate_mill5(
                     }
                 }
                 if matches!(op.kind.as_str(), "pocket" | "rest_pocket") {
-                    validate_pocket_islands_clearance(op, prog, tool_name, tool, s_title, st_title, report);
+                    validate_pocket_islands_clearance(op, prog, None, tool_name, tool, s_title, st_title, report);
                 }
                 if op.kind == "slot" {
                     validate_slot_cutter_fit(op, prog, tool_name, tool, s_title, st_title, report);
@@ -16663,7 +16734,7 @@ fn validate_millturn(
                         }
                     }
                     "pocket" | "rest_pocket" => {
-                        validate_pocket_islands_clearance(op, prog, tool_name, tool, s_title, st_title, report);
+                        validate_pocket_islands_clearance(op, prog, None, tool_name, tool, s_title, st_title, report);
                     }
                     "slot" => {
                         validate_slot_cutter_fit(op, prog, tool_name, tool, s_title, st_title, report);

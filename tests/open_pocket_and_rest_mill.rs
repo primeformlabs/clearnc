@@ -833,3 +833,87 @@ setup "Op 1" (axis: +Z) {
         bad_prev_rep.diagnostics
     );
 }
+
+#[test]
+fn open_pocket_with_central_boss_island_allows_overhanging_cutter_and_rejects_closed() {
+    // 109x109mm stock with a Ø50mm central boss (29.5mm gap from boss to stock edge).
+    // A Ø63mm cutter legally clears around the boss when `open_sides: auto` allows overhanging
+    // the open stock perimeter, while a closed pocket without open edges must still fail CNC-M10.
+    let open_src = r#"clearnc v1
+program "Open_Stock_Around_Central_Boss" {
+  flavor:   mill_3axis
+  units:    metric
+  material: "AL6061"
+}
+stock { form: block, size: (109mm, 109mm, 40mm) }
+tools {
+  tool em_63 { pocket: 1, type: flat_end_mill, dia: 63mm, flutes: 4, flute_len: 15mm, reach: 90mm, center_cutting: true }
+}
+contour stock_bound { rect center: (0mm, 0mm), size: (109mm, 109mm) }
+contour boss { circle center: (0mm, 0mm), dia: 50mm }
+setup "Op 1" (axis: +Z) {
+  workholding { type: vise, grip_z: 10mm, jaw_top_z: -30mm }
+  datum { work_offset: "G54", x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+  safety { retract_z: 30mm, clearance_z: 5mm, cut_direction: climb }
+  step "Rough around central boss" {
+    pocket {
+      tool: em_63,
+      boundary: stock_bound,
+      islands: [boss],
+      open_sides: auto,
+      z_top: 0mm,
+      z_bottom: -3mm
+    }
+  }
+}
+"#;
+    let res = compile_verify_and_certify(open_src, "mitsubishi_m80", "high");
+    // Boss top remains untouched at Z=0mm; surrounding shoulder is machined to Z=-3mm.
+    assert!(
+        sample_heightfield(&res, 0.0, 0.0).abs() <= 0.1,
+        "central boss must remain untouched at Z=0mm"
+    );
+    assert!(
+        sample_heightfield(&res, 45.0, 45.0) <= -2.8,
+        "corner shoulder outside boss must be machined to Z=-3mm"
+    );
+
+    // Closed pocket inside larger stock (no open sides): Ø63mm cutter does NOT fit in 29.5mm gap -> CNC-M10!
+    let closed_src = r#"clearnc v1
+program "Closed_Pocket_Around_Central_Boss" {
+  flavor:   mill_3axis
+  units:    metric
+  material: "AL6061"
+}
+stock { form: block, size: (160mm, 160mm, 40mm) }
+tools {
+  tool em_63 { pocket: 1, type: flat_end_mill, dia: 63mm, flutes: 4, flute_len: 15mm, reach: 90mm, center_cutting: true }
+}
+contour inner_pocket { rect center: (0mm, 0mm), size: (109mm, 109mm) }
+contour boss { circle center: (0mm, 0mm), dia: 50mm }
+setup "Op 1" (axis: +Z) {
+  workholding { type: vise, grip_z: 10mm, jaw_top_z: -30mm }
+  datum { work_offset: "G54", x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+  safety { retract_z: 30mm, clearance_z: 5mm, cut_direction: climb }
+  step "Closed pocket around central boss" {
+    pocket {
+      tool: em_63,
+      boundary: inner_pocket,
+      islands: [boss],
+      z_top: 0mm,
+      z_bottom: -3mm
+    }
+  }
+}
+"#;
+    let (closed_rep, _) = validate_source(closed_src);
+    assert!(
+        !closed_rep.ok()
+            && closed_rep
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CNC-M10" && d.rule == "mill_pocket_island_no_clearance"),
+        "closed pocket around island must still reject overhanging Ø63mm cutter with CNC-M10, got: {:?}",
+        closed_rep.diagnostics
+    );
+}
