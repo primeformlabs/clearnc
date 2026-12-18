@@ -645,9 +645,47 @@ impl CsgSolid {
 
     /// Triangulate, extract sharp CAD crease edges, and encode to compact Base64 binary `Mill5CadMesh`.
     pub fn to_cad_mesh(&self) -> Mill5CadMesh {
+        self.to_cad_mesh_inner(false)
+    }
+
+    /// Triangulate with crease-preserving smooth vertex normals (averaging incident normals where
+    /// `tag` matches and `dot(n1, n2) >= CREASE_COS_THRESHOLD`), so curved revolved cylinders,
+    /// cones, and bores shade smoothly while 90° shoulders and milled keyway walls stay razor crisp.
+    pub fn to_cad_mesh_smooth(&self) -> Mill5CadMesh {
+        self.to_cad_mesh_inner(true)
+    }
+
+    /// Transform canonical centered Op 1 solid into setup-local coordinates and encode smoothly.
+    pub fn to_setup_cad_mesh(&self, frame: &crate::volumetric_mill3::SetupFrame3D) -> Mill5CadMesh {
+        let origin = frame.canon_to_local([0.0, 0.0, 0.0]);
+        let u = v_sub(frame.canon_to_local([1.0, 0.0, 0.0]), origin);
+        let v = v_sub(frame.canon_to_local([0.0, 1.0, 0.0]), origin);
+        let w = v_sub(frame.canon_to_local([0.0, 0.0, 1.0]), origin);
+        let mut local = self.clone();
+        local.transform(origin, u, v, w);
+        local.to_cad_mesh_smooth()
+    }
+
+    fn to_cad_mesh_inner(&self, smooth_normals: bool) -> Mill5CadMesh {
         let mut pos_bytes: Vec<u8> = Vec::with_capacity(self.polys.len() * 48);
         let mut norm_bytes: Vec<u8> = Vec::with_capacity(self.polys.len() * 48);
         let mut tag_bytes: Vec<u8> = Vec::with_capacity(self.polys.len() * 2);
+
+        // Optional crease-preserving vertex normal map: VertKey -> Vec<(normal, tag)>
+        let mut vert_normals: HashMap<VertKey, Vec<([f64; 3], u8)>> = if smooth_normals {
+            let mut vn: HashMap<VertKey, Vec<([f64; 3], u8)>> = HashMap::with_capacity(self.polys.len() * 2);
+            for poly in &self.polys {
+                if poly.vertices.len() < 3 {
+                    continue;
+                }
+                for &pt in &poly.vertices {
+                    vn.entry(vert_key(pt)).or_default().push((poly.normal, poly.tag));
+                }
+            }
+            vn
+        } else {
+            HashMap::new()
+        };
 
         let mut edge_map: HashMap<(VertKey, VertKey), Vec<EdgeIncident>> = HashMap::new();
         let mut tri_count = 0usize;
@@ -700,14 +738,37 @@ impl CsgSolid {
                     pos_bytes.extend_from_slice(&(pt[0] as f32).to_le_bytes());
                     pos_bytes.extend_from_slice(&(pt[1] as f32).to_le_bytes());
                     pos_bytes.extend_from_slice(&(pt[2] as f32).to_le_bytes());
-                    norm_bytes.extend_from_slice(&nf[0].to_le_bytes());
-                    norm_bytes.extend_from_slice(&nf[1].to_le_bytes());
-                    norm_bytes.extend_from_slice(&nf[2].to_le_bytes());
+                    let vnf = if smooth_normals {
+                        if let Some(list) = vert_normals.get(&vert_key(pt)) {
+                            let mut sum = [0.0f64; 3];
+                            for &(mn, mtag) in list {
+                                if mtag == poly.tag && v_dot(n, mn) >= CREASE_COS_THRESHOLD {
+                                    sum[0] += mn[0];
+                                    sum[1] += mn[1];
+                                    sum[2] += mn[2];
+                                }
+                            }
+                            let len = v_len(sum);
+                            if len > 1e-9 {
+                                [(sum[0] / len) as f32, (sum[1] / len) as f32, (sum[2] / len) as f32]
+                            } else {
+                                nf
+                            }
+                        } else {
+                            nf
+                        }
+                    } else {
+                        nf
+                    };
+                    norm_bytes.extend_from_slice(&vnf[0].to_le_bytes());
+                    norm_bytes.extend_from_slice(&vnf[1].to_le_bytes());
+                    norm_bytes.extend_from_slice(&vnf[2].to_le_bytes());
                 }
                 tag_bytes.push(poly.tag);
                 tri_count += 1;
             }
         }
+        let _ = &mut vert_normals;
 
         // Extract sharp CAD crease edges (dihedral < 0.92 OR tag boundary) + T-junction handling
         let mut crease_edges: Vec<([f64; 3], [f64; 3])> = Vec::new();
@@ -842,6 +903,467 @@ struct EdgeIncident {
 // ============================================================================
 // EXACT 3D STOCK PRIMITIVE BUILDERS
 // ============================================================================
+
+/// Simplify a dense uniform axial profile `(u_bins, r_bins)` into a minimal watertight 2D
+/// `(u, r)` polyline that preserves crisp vertical shoulders, grooves, and tapers while
+/// collapsing flat cylindrical runs so BSP CSG stays ultra-fast and artifact-free.
+fn simplify_revolved_profile(u_bins: &[f64], r_bins: &[f64], length_mm: f64) -> Vec<(f64, f64)> {
+    let n = u_bins.len().min(r_bins.len());
+    if n == 0 || !length_mm.is_finite() || length_mm <= 1e-3 {
+        return Vec::new();
+    }
+    if n == 1 {
+        let r = r_bins[0].max(0.0);
+        return vec![(0.0, r), (length_mm, r)];
+    }
+
+    // Step 1: Convert bin samples into exact polyline vertices, snapping sharp single-bin jumps
+    // (`|dr| > 0.04 mm` across one bin) into crisp vertical shoulders at the bin midpoint.
+    let mut raw: Vec<(f64, f64)> = Vec::with_capacity(n + 16);
+    raw.push((0.0, r_bins[0].max(0.0)));
+    for i in 0..(n - 1) {
+        let u0 = u_bins[i].clamp(0.0, length_mm);
+        let u1 = u_bins[i + 1].clamp(0.0, length_mm);
+        let r0 = r_bins[i].max(0.0);
+        let r1 = r_bins[i + 1].max(0.0);
+        let dr = (r1 - r0).abs();
+        let du = (u1 - u0).abs();
+        // A steep jump (> 65° slope or step > 0.12 mm across one bin) represents a lathe shoulder
+        // or groove wall; split vertically at the bin midpoint so shoulders are crisp 90° faces.
+        if dr > 0.08 && (du <= 1e-6 || dr / du > 2.2) {
+            let um = 0.5 * (u0 + u1);
+            raw.push((um, r0));
+            raw.push((um, r1));
+        } else {
+            raw.push((u1, r1));
+        }
+    }
+    let last_r = r_bins[n - 1].max(0.0);
+    if raw.last().map(|p| (length_mm - p.0).abs()).unwrap_or(0.0) > 1e-4 {
+        raw.push((length_mm, last_r));
+    }
+
+    // Step 2: Collapse collinear / flat-run runs (tolerance 0.02 mm perpendicular deviation)
+    // while keeping every vertical shoulder corner exact.
+    fn dp_simplify(pts: &[(f64, f64)], tol: f64, out: &mut Vec<(f64, f64)>) {
+        if pts.len() <= 2 {
+            out.extend_from_slice(pts);
+            return;
+        }
+        let a = pts[0];
+        let b = pts[pts.len() - 1];
+        let du = b.0 - a.0;
+        let dr = b.1 - a.1;
+        let len = du.hypot(dr);
+        let mut max_d = -1.0f64;
+        let mut max_i = 0usize;
+        for (i, &p) in pts.iter().enumerate().take(pts.len() - 1).skip(1) {
+            let d = if len > 1e-9 {
+                ((p.0 - a.0) * dr - (p.1 - a.1) * du).abs() / len
+            } else {
+                (p.0 - a.0).hypot(p.1 - a.1)
+            };
+            if d > max_d {
+                max_d = d;
+                max_i = i;
+            }
+        }
+        if max_d > tol {
+            let mut left = Vec::new();
+            let mut right = Vec::new();
+            dp_simplify(&pts[..=max_i], tol, &mut left);
+            dp_simplify(&pts[max_i..], tol, &mut right);
+            out.extend_from_slice(&left);
+            out.extend_from_slice(&right[1..]);
+        } else {
+            out.push(a);
+            out.push(b);
+        }
+    }
+
+    // Split around exact vertical shoulders so DP never rounds off a 90° step corner.
+    let mut simplified: Vec<(f64, f64)> = Vec::with_capacity(32);
+    let mut seg_start = 0usize;
+    for i in 1..raw.len() {
+        let is_vert = (raw[i].0 - raw[i - 1].0).abs() <= 1e-5 && (raw[i].1 - raw[i - 1].1).abs() > 0.02;
+        if is_vert {
+            let mut chunk = Vec::new();
+            dp_simplify(&raw[seg_start..i], 0.02, &mut chunk);
+            for p in chunk {
+                if simplified.last().map_or(true, |q| (q.0 - p.0).abs() > 1e-5 || (q.1 - p.1).abs() > 1e-5) {
+                    simplified.push(p);
+                }
+            }
+            simplified.push(raw[i]);
+            seg_start = i;
+        }
+    }
+    let mut tail = Vec::new();
+    dp_simplify(&raw[seg_start..], 0.02, &mut tail);
+    for p in tail {
+        if simplified.last().map_or(true, |q| (q.0 - p.0).abs() > 1e-5 || (q.1 - p.1).abs() > 1e-5) {
+            simplified.push(p);
+        }
+    }
+    simplified
+}
+
+/// Build an exact watertight smooth revolved 3D `CsgSolid` from a `RevolvedBlankSpec` (stepped
+/// cylinders, tapers, grooves, chamfers, and optional inner through/blind bores) in canonical
+/// centered Op 1 coordinates (`[-length_mm/2 .. +length_mm/2]` along `spec.axis`).
+pub fn revolved_blank_solid(
+    spec: &crate::turning_geom::RevolvedBlankSpec,
+    segs: usize,
+    tag: u8,
+) -> CsgSolid {
+    let n_seg = segs.clamp(16, 72);
+    let len = spec.length_mm;
+    if !len.is_finite() || len <= 1e-3 || spec.u_bins.is_empty() || spec.od_r.is_empty() {
+        return CsgSolid::from_polys(Vec::new());
+    }
+    let od_pts = simplify_revolved_profile(&spec.u_bins, &spec.od_r, len);
+    if od_pts.len() < 2 {
+        return CsgSolid::from_polys(Vec::new());
+    }
+
+    // Right-handed orthonormal basis (e1, e2, eu) with e1 × e2 = eu matching `VolumetricBlock3D::new_revolved`.
+    let (e1, e2, eu) = match spec.axis {
+        'y' => ([0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+        'z' => ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
+        _ => ([0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]),
+    };
+    let half_l = len * 0.5;
+    let cos_sin: Vec<(f64, f64)> = (0..n_seg)
+        .map(|k| {
+            let a = TAU * (k as f64) / (n_seg as f64);
+            (a.cos(), a.sin())
+        })
+        .collect();
+    let pt = |u: f64, r: f64, k: usize| -> [f64; 3] {
+        let (c, s) = cos_sin[k % n_seg];
+        let ax = u - half_l;
+        [
+            ax * eu[0] + r * (c * e1[0] + s * e2[0]),
+            ax * eu[1] + r * (c * e1[1] + s * e2[1]),
+            ax * eu[2] + r * (c * e1[2] + s * e2[2]),
+        ]
+    };
+
+    // Trim leading/trailing zero-radius air bins if any
+    let first_nz = od_pts.iter().position(|p| p.1 > 0.05).unwrap_or(0);
+    let last_nz = od_pts.iter().rposition(|p| p.1 > 0.05).unwrap_or(od_pts.len() - 1);
+    if last_nz <= first_nz {
+        return CsgSolid::from_polys(Vec::new());
+    }
+    let od = &od_pts[first_nz..=last_nz];
+    let u_start = od[0].0;
+    let u_end = od[od.len() - 1].0;
+    if u_end <= u_start + 1e-4 {
+        return CsgSolid::from_polys(Vec::new());
+    }
+
+    let mut polys: Vec<CsgPoly> = Vec::with_capacity(od.len() * n_seg + 4);
+
+    // Outer revolved surface (cylindrical, conical, and vertical shoulder annuli)
+    for w in od.windows(2) {
+        let (u0, r0) = w[0];
+        let (u1, r1) = w[1];
+        let du = (u1 - u0).abs();
+        let dr = (r1 - r0).abs();
+        if du < 1e-5 && dr < 1e-4 {
+            continue;
+        }
+        if r0 <= 1e-4 && r1 <= 1e-4 {
+            continue;
+        }
+        for k in 0..n_seg {
+            let kn = (k + 1) % n_seg;
+            if r0 <= 1e-4 {
+                if let Some(p) = CsgPoly::new(vec![pt(u0, 0.0, k), pt(u1, r1, kn), pt(u1, r1, k)], tag) {
+                    polys.push(p);
+                }
+            } else if r1 <= 1e-4 {
+                if let Some(p) = CsgPoly::new(vec![pt(u0, r0, k), pt(u0, r0, kn), pt(u1, 0.0, k)], tag) {
+                    polys.push(p);
+                }
+            } else if let Some(p) = CsgPoly::new(
+                vec![pt(u0, r0, k), pt(u0, r0, kn), pt(u1, r1, kn), pt(u1, r1, k)],
+                tag,
+            ) {
+                polys.push(p);
+            }
+        }
+    }
+
+    // Start cap at u_start (normal -eu) and end cap at u_end (normal +eu)
+    let r_start = od[0].1;
+    if r_start > 1e-4 {
+        let cap: Vec<[f64; 3]> = (0..n_seg).rev().map(|k| pt(u_start, r_start, k)).collect();
+        if let Some(p) = CsgPoly::new(cap, tag) {
+            polys.push(p);
+        }
+    }
+    let r_end = od[od.len() - 1].1;
+    if r_end > 1e-4 {
+        let cap: Vec<[f64; 3]> = (0..n_seg).map(|k| pt(u_end, r_end, k)).collect();
+        if let Some(p) = CsgPoly::new(cap, tag) {
+            polys.push(p);
+        }
+    }
+
+    let mut solid = CsgSolid::from_polys(polys);
+
+    // Optional inner bore subtraction (through-bores, stepped bores, and blind centre bores).
+    let max_id = spec.id_r.iter().copied().fold(0.0f64, f64::max);
+    if max_id > 0.1 && spec.id_r.len() == spec.u_bins.len() {
+        let id_pts = simplify_revolved_profile(&spec.u_bins, &spec.id_r, len);
+        // Extract contiguous positive-radius bore intervals and subtract each cleanly via CSG.
+        let mut idx = 0usize;
+        while idx < id_pts.len() {
+            if id_pts[idx].1 <= 0.05 {
+                idx += 1;
+                continue;
+            }
+            let start = idx;
+            while idx < id_pts.len() && id_pts[idx].1 > 0.05 {
+                idx += 1;
+            }
+            let seg = &id_pts[start..idx];
+            if seg.len() >= 2 {
+                let b_u0 = if seg[0].0 <= u_start + 0.25 { seg[0].0 - 1.5 } else { seg[0].0 };
+                let b_u1 = if seg[seg.len() - 1].0 >= u_end - 0.25 {
+                    seg[seg.len() - 1].0 + 1.5
+                } else {
+                    seg[seg.len() - 1].0
+                };
+                if b_u1 > b_u0 + 0.05 {
+                    let mut b_pts = seg.to_vec();
+                    b_pts[0].0 = b_u0;
+                    let last = b_pts.len() - 1;
+                    b_pts[last].0 = b_u1;
+                    let mut b_polys: Vec<CsgPoly> = Vec::with_capacity(b_pts.len() * n_seg + 4);
+                    for w in b_pts.windows(2) {
+                        let (bu0, br0) = w[0];
+                        let (bu1, br1) = w[1];
+                        if (bu1 - bu0).abs() < 1e-5 && (br1 - br0).abs() < 1e-4 {
+                            continue;
+                        }
+                        for k in 0..n_seg {
+                            let kn = (k + 1) % n_seg;
+                            if let Some(p) = CsgPoly::new(
+                                vec![pt(bu0, br0, k), pt(bu0, br0, kn), pt(bu1, br1, kn), pt(bu1, br1, k)],
+                                tag,
+                            ) {
+                                b_polys.push(p);
+                            }
+                        }
+                    }
+                    let cap0: Vec<[f64; 3]> = (0..n_seg).rev().map(|k| pt(b_u0, b_pts[0].1, k)).collect();
+                    if let Some(p) = CsgPoly::new(cap0, tag) {
+                        b_polys.push(p);
+                    }
+                    let cap1: Vec<[f64; 3]> = (0..n_seg).map(|k| pt(b_u1, b_pts[last].1, k)).collect();
+                    if let Some(p) = CsgPoly::new(cap1, tag) {
+                        b_polys.push(p);
+                    }
+                    let bore_solid = CsgSolid::from_polys(b_polys);
+                    if !bore_solid.is_empty() {
+                        solid = solid.subtract(&bore_solid);
+                    }
+                }
+            }
+        }
+    }
+
+    solid
+}
+
+/// Coalesce progressive Z-level CAD events within a single 3-axis milling step so repeated
+/// identical contours (`Pocket`, `FlatCut`, `Face`) are subtracted once at their deepest Z-level,
+/// preventing coplanar BSP wall seams and keeping CSG blazing fast in WASM.
+pub fn coalesce_mill3_step_cad_events(
+    events: &[crate::simulate::CadMillEvent],
+) -> Vec<crate::simulate::CadMillEvent> {
+    use crate::simulate::CadMillEvent;
+    let mut out: Vec<CadMillEvent> = Vec::with_capacity(events.len());
+    for ev in events {
+        match ev {
+            CadMillEvent::Face { z_new, .. } => {
+                if let Some(CadMillEvent::Face { z_new: prev_z, .. }) = out.last_mut() {
+                    *prev_z = prev_z.min(*z_new);
+                    continue;
+                }
+                out.push(ev.clone());
+            }
+            CadMillEvent::Pocket {
+                boundary,
+                islands,
+                z_top,
+                z_bottom,
+                wall_alw,
+                floor_alw,
+                ..
+            } => {
+                if let Some(CadMillEvent::Pocket {
+                    boundary: pb,
+                    islands: pi,
+                    z_top: ptop,
+                    z_bottom: pbot,
+                    wall_alw: pwa,
+                    floor_alw: pfa,
+                    ..
+                }) = out.iter_mut().rev().find(|e| matches!(e, CadMillEvent::Pocket { .. }))
+                {
+                    if pb == boundary
+                        && pi == islands
+                        && (*pwa - *wall_alw).abs() < 1e-4
+                        && (*pfa - *floor_alw).abs() < 1e-4
+                    {
+                        *ptop = ptop.max(*z_top);
+                        *pbot = pbot.min(*z_bottom);
+                        continue;
+                    }
+                }
+                out.push(ev.clone());
+            }
+            CadMillEvent::FlatCut {
+                x_min,
+                x_max,
+                y_plane,
+                z_top,
+                z_bottom,
+                ..
+            } => {
+                if let Some(CadMillEvent::FlatCut {
+                    x_min: px0,
+                    x_max: px1,
+                    y_plane: py,
+                    z_top: ptop,
+                    z_bottom: pbot,
+                    ..
+                }) = out.iter_mut().rev().find(|e| matches!(e, CadMillEvent::FlatCut { .. }))
+                {
+                    if (*px0 - *x_min).abs() < 0.05
+                        && (*px1 - *x_max).abs() < 0.05
+                        && (*py - *y_plane).abs() < 0.05
+                    {
+                        *ptop = ptop.max(*z_top);
+                        *pbot = pbot.min(*z_bottom);
+                        continue;
+                    }
+                }
+                out.push(ev.clone());
+            }
+            _ => out.push(ev.clone()),
+        }
+    }
+    out
+}
+
+/// Subtract a 3-axis milling `CadMillEvent` (in setup-local coordinates) from a canonical centered
+/// Op 1 `CsgSolid` using `SetupFrame3D`, extending air clearance above `local_stock_top_z` so
+/// vertical milling cuts cleanly break through curved cylindrical tops with zero roof slivers.
+pub fn apply_mill3_cad_event(
+    solid: &CsgSolid,
+    frame: &crate::volumetric_mill3::SetupFrame3D,
+    ev: &crate::simulate::CadMillEvent,
+    local_stock_top_z: f64,
+) -> CsgSolid {
+    use crate::simulate::CadMillEvent;
+    let origin = frame.local_to_canon([0.0, 0.0, 0.0]);
+    let plane_u = v_sub(frame.local_to_canon([1.0, 0.0, 0.0]), origin);
+    let plane_v = v_sub(frame.local_to_canon([0.0, 1.0, 0.0]), origin);
+    let plane_w = v_sub(frame.local_to_canon([0.0, 0.0, 1.0]), origin);
+
+    let event = match ev {
+        CadMillEvent::Face { z_new, .. } => Cad5FeatureEvent::Face { z_new: *z_new },
+        CadMillEvent::Pocket {
+            boundary,
+            islands,
+            z_top,
+            z_bottom,
+            wall_alw,
+            floor_alw,
+            ..
+        } => Cad5FeatureEvent::Pocket {
+            boundary: boundary.clone(),
+            islands: islands.clone(),
+            z_top: z_top.max(local_stock_top_z),
+            z_bottom: *z_bottom,
+            wall_alw: *wall_alw,
+            floor_alw: *floor_alw,
+        },
+        CadMillEvent::OuterProfile {
+            contour,
+            z_top,
+            z_bottom,
+            wall_alw,
+            ..
+        } => Cad5FeatureEvent::OuterProfile {
+            contour: contour.clone(),
+            z_top: z_top.max(local_stock_top_z),
+            z_bottom: *z_bottom,
+            wall_alw: *wall_alw,
+        },
+        CadMillEvent::Hole {
+            x,
+            y,
+            z_top,
+            depth,
+            dia,
+            hole_kind,
+            tip_angle_deg,
+            ..
+        } => {
+            let lifted_top = z_top.max(local_stock_top_z);
+            let extra = (lifted_top - *z_top).max(0.0);
+            Cad5FeatureEvent::Hole {
+                x: *x,
+                y: *y,
+                z_top: lifted_top,
+                depth: *depth + extra,
+                dia: *dia,
+                hole_kind: hole_kind.clone(),
+                tip_angle_deg: *tip_angle_deg,
+            }
+        }
+        CadMillEvent::EdgeBreak {
+            contour,
+            side,
+            z_face,
+            size,
+            ..
+        } => Cad5FeatureEvent::EdgeBreak {
+            contour: contour.clone(),
+            side: side.clone(),
+            z_face: *z_face,
+            size: *size,
+        },
+        CadMillEvent::FlatCut {
+            x_min,
+            x_max,
+            y_plane,
+            z_top,
+            z_bottom,
+            ..
+        } => Cad5FeatureEvent::FlatCut {
+            x_min: *x_min,
+            x_max: *x_max,
+            y_plane: *y_plane,
+            z_top: z_top.max(local_stock_top_z),
+            z_bottom: *z_bottom,
+        },
+    };
+
+    let cad5 = Cad5Event {
+        origin,
+        plane_u,
+        plane_v,
+        plane_w,
+        event,
+    };
+    apply_cad5_event(solid, &cad5)
+}
 
 pub fn box_solid(min: [f64; 3], max: [f64; 3], tag: u8) -> CsgSolid {
     let [x0, y0, z0] = min;

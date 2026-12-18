@@ -1680,6 +1680,18 @@ pub fn simulate_program_with_upstream_revolved(
         } else {
             None
         };
+    // Exact smooth revolved 3D CSG solid maintained alongside `vol_block` for Turn -> Mill
+    // handoffs so cylindrical surfaces, stepped shoulders, bores, and milled keyways/flats/holes
+    // keep full smooth visual fidelity instead of rasterizing into coarse voxel cubes.
+    let mut revolved_csg: Option<crate::cad_csg3d::CsgSolid> =
+        if prog.flavor == "mill_3axis" && vol_block.is_some() {
+            active_revolved.as_ref().and_then(|rev| {
+                let s = crate::cad_csg3d::revolved_blank_solid(rev, 48, crate::cad_csg3d::TAG_STOCK);
+                (!s.is_empty()).then_some(s)
+            })
+        } else {
+            None
+        };
     // Track how much facing allowance has been removed from each canonical block face:
     // [0:+X, 1:-X, 2:+Y, 3:-Y, 4:+Z, 5:-Z]
     let mut faced_by_face = [0.0f64; 6];
@@ -1728,6 +1740,7 @@ pub fn simulate_program_with_upstream_revolved(
                 has_side_setup,
                 active_revolved.as_ref(),
                 vol_block.as_mut(),
+                revolved_csg.as_mut(),
                 &mut faced_by_face,
                 &mut all_collisions,
             );
@@ -3428,6 +3441,7 @@ fn simulate_mill_setup(
     has_side_setup: bool,
     active_revolved: Option<&crate::turning_geom::RevolvedBlankSpec>,
     mut vol_block: Option<&mut crate::volumetric_mill3::VolumetricBlock3D>,
+    mut revolved_csg: Option<&mut crate::cad_csg3d::CsgSolid>,
     faced_by_face: &mut [f64; 6],
     all_collisions: &mut Vec<SimCollision>,
 ) -> (SetupSimulation, FinishedMillSetupGeom) {
@@ -4179,8 +4193,48 @@ fn simulate_mill_setup(
     let mut vol_step_meshes: Vec<crate::cad_csg3d::Mill5CadStepMesh> = Vec::new();
     let mut vol_dirty = false;
     let mut vol_outer_anchors: Vec<[f64; 3]> = Vec::new();
+    let mut pending_csg_events: Vec<CadMillEvent> = Vec::new();
+    let mut step_vol_carved = false;
+    let mut step_had_cad_event = false;
+    let mut csg_unhandled = false;
+    let flush_revolved_csg = |csg_opt: &mut Option<&mut crate::cad_csg3d::CsgSolid>,
+                              frame: &crate::volumetric_mill3::SetupFrame3D,
+                              pending: &mut Vec<CadMillEvent>,
+                              carved_any: &mut bool,
+                              had_ev: &mut bool,
+                              unhandled: &mut bool,
+                              local_top_z: f64| {
+        if *carved_any && !*had_ev {
+            *unhandled = true;
+        }
+        *carved_any = false;
+        *had_ev = false;
+        if *unhandled || pending.is_empty() {
+            pending.clear();
+            return;
+        }
+        if let Some(csg) = csg_opt.as_deref_mut() {
+            let coalesced = crate::cad_csg3d::coalesce_mill3_step_cad_events(pending);
+            for ev in &coalesced {
+                let next = crate::cad_csg3d::apply_mill3_cad_event(csg, frame, ev, local_top_z);
+                if next.is_empty() {
+                    *unhandled = true;
+                    break;
+                }
+                *csg = next;
+            }
+        }
+        pending.clear();
+    };
     if let (Some(vb), Some(frame)) = (vol_block.as_deref(), vol_frame) {
-        vol_initial_mesh = Some(vb.extract_greedy_mesh(&frame));
+        vol_initial_mesh = Some(if !csg_unhandled {
+            revolved_csg
+                .as_deref()
+                .map(|csg| csg.to_setup_cad_mesh(&frame))
+                .unwrap_or_else(|| vb.extract_greedy_mesh(&frame))
+        } else {
+            vb.extract_greedy_mesh(&frame)
+        });
         vol_initial_grid = Some(vb.snapshot_query(frame));
         if sm.index >= 2 && (has_side_setup || is_side_rot) {
             // Project the exact cumulative 3D solid from ALL earlier setups onto this setup's
@@ -4469,7 +4523,23 @@ fn simulate_mill_setup(
                         vb.prune_disconnected_scrap(&frame, &vol_outer_anchors);
                         vol_dirty = false;
                     }
-                    vol_initial_mesh = Some(vb.extract_greedy_mesh(&frame));
+                    flush_revolved_csg(
+                        &mut revolved_csg,
+                        &frame,
+                        &mut pending_csg_events,
+                        &mut step_vol_carved,
+                        &mut step_had_cad_event,
+                        &mut csg_unhandled,
+                        stock_max[2],
+                    );
+                    vol_initial_mesh = Some(if !csg_unhandled {
+                        revolved_csg
+                            .as_deref()
+                            .map(|csg| csg.to_setup_cad_mesh(&frame))
+                            .unwrap_or_else(|| vb.extract_greedy_mesh(&frame))
+                    } else {
+                        vb.extract_greedy_mesh(&frame)
+                    });
                     vol_initial_grid = Some(vb.snapshot_query(frame));
                 }
                 let re_audit = run_initial_workholding_audit(
@@ -4574,11 +4644,28 @@ fn simulate_mill_setup(
                             }
                             vol_dirty = false;
                         }
+                        flush_revolved_csg(
+                            &mut revolved_csg,
+                            &frame,
+                            &mut pending_csg_events,
+                            &mut step_vol_carved,
+                            &mut step_had_cad_event,
+                            &mut csg_unhandled,
+                            stock_max[2],
+                        );
+                        let step_mesh = if !csg_unhandled {
+                            revolved_csg
+                                .as_deref()
+                                .map(|csg| csg.to_setup_cad_mesh(&frame))
+                                .unwrap_or_else(|| vb.extract_greedy_mesh(&frame))
+                        } else {
+                            vb.extract_greedy_mesh(&frame)
+                        };
                         vol_step_meshes.push(crate::cad_csg3d::Mill5CadStepMesh {
                             step_index: prev_idx,
                             step_title: prev_title.clone(),
                             after_segment: after_seg,
-                            mesh: vb.extract_greedy_mesh(&frame),
+                            mesh: step_mesh,
                         });
                     }
                 }
@@ -5728,6 +5815,7 @@ fn simulate_mill_setup(
                         vol_cut_tag,
                     );
                     vol_dirty = true;
+                    step_vol_carved = true;
                 }
             } else if matches!(mv.kind.as_str(), "arc_cw" | "arc_ccw") && (mv.i.is_some() || mv.j.is_some() || mv.r.is_some()) {
                 let cw = mv.kind == "arc_cw";
@@ -5827,6 +5915,9 @@ fn simulate_mill_setup(
                             vol_cut_tag,
                         );
                         vol_dirty = true;
+                        if sub_ap > 0.05 {
+                            step_vol_carved = true;
+                        }
                     }
                     px = nx_p;
                     py = ny_p;
@@ -5885,6 +5976,9 @@ fn simulate_mill_setup(
                         vol_cut_tag,
                     );
                     vol_dirty = true;
+                    if move_peak_ap > 0.05 {
+                        step_vol_carved = true;
+                    }
                 }
                 if has_breakthrough {
                     apply_breakthrough_bbox(
@@ -6179,6 +6273,10 @@ fn simulate_mill_setup(
                         }
                     }
                 }
+                if revolved_csg.is_some() {
+                    step_had_cad_event = true;
+                    pending_csg_events.push(ev.clone());
+                }
                 cad_events.push(ev);
             }
         }
@@ -6251,7 +6349,23 @@ fn simulate_mill_setup(
                 vb.prune_disconnected_scrap(&frame, &vol_outer_anchors);
                 vol_dirty = false;
             }
-            vol_initial_mesh = Some(vb.extract_greedy_mesh(&frame));
+            flush_revolved_csg(
+                &mut revolved_csg,
+                &frame,
+                &mut pending_csg_events,
+                &mut step_vol_carved,
+                &mut step_had_cad_event,
+                &mut csg_unhandled,
+                stock_max[2],
+            );
+            vol_initial_mesh = Some(if !csg_unhandled {
+                revolved_csg
+                    .as_deref()
+                    .map(|csg| csg.to_setup_cad_mesh(&frame))
+                    .unwrap_or_else(|| vb.extract_greedy_mesh(&frame))
+            } else {
+                vb.extract_greedy_mesh(&frame)
+            });
             vol_initial_grid = Some(vb.snapshot_query(frame));
         }
         let re_audit = run_initial_workholding_audit(
@@ -6321,7 +6435,23 @@ fn simulate_mill_setup(
                 vb.prune_disconnected_scrap(&frame, &vol_outer_anchors);
             }
         }
-        let final_mesh = vb.extract_greedy_mesh(&frame);
+        flush_revolved_csg(
+            &mut revolved_csg,
+            &frame,
+            &mut pending_csg_events,
+            &mut step_vol_carved,
+            &mut step_had_cad_event,
+            &mut csg_unhandled,
+            stock_max[2],
+        );
+        let final_mesh = if !csg_unhandled {
+            revolved_csg
+                .as_deref()
+                .map(|csg| csg.to_setup_cad_mesh(&frame))
+                .unwrap_or_else(|| vb.extract_greedy_mesh(&frame))
+        } else {
+            vb.extract_greedy_mesh(&frame)
+        };
         let final_grid = vb.snapshot_query(frame);
         Some(crate::volumetric_mill3::MillVolumetricMesh {
             nx: vb.dims[frame.canon_axis[0]],

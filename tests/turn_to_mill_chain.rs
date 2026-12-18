@@ -518,9 +518,62 @@ fn chained_turn_to_mill_handoff_matches_and_detects_mismatches() {
         .as_ref()
         .expect("Op 2 mill");
     assert_eq!(op2_mill.cad.as_ref().map(|c| c.stock_form.as_str()), Some("revolved"));
+    let vm = op2_mill
+        .volumetric_mesh
+        .as_ref()
+        .expect("Chained Op 2 must render true 3D volumetric shaft mesh");
     assert!(
-        op2_mill.volumetric_mesh.as_ref().is_some_and(|v| v.final_mesh.tri_count > 100),
+        vm.final_mesh.tri_count > 100,
         "Chained Op 2 must render true 3D volumetric shaft mesh"
+    );
+    // Verify smooth exact revolved cylindrical solid (NOT axis-aligned voxel cubes!):
+    // decode norm_f32_b64 and tag_u8_b64 and confirm diagonal cylindrical normals + machined cuts.
+    let decode_b64 = |b64: &str| -> Vec<u8> {
+        const LUT: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut rev = [255u8; 256];
+        for (i, &c) in LUT.iter().enumerate() {
+            rev[c as usize] = i as u8;
+        }
+        let mut out = Vec::with_capacity(b64.len() * 3 / 4);
+        let bytes: Vec<u8> = b64.bytes().filter(|&b| b != b'\n' && b != b'\r' && b != b' ').collect();
+        for chunk in bytes.chunks(4) {
+            if chunk.len() < 2 {
+                break;
+            }
+            let a = rev[chunk[0] as usize] as u32;
+            let b = rev[chunk[1] as usize] as u32;
+            out.push(((a << 2) | (b >> 4)) as u8);
+            if chunk.len() > 2 && chunk[2] != b'=' {
+                let c = rev[chunk[2] as usize] as u32;
+                out.push((((b & 0xf) << 4) | (c >> 2)) as u8);
+                if chunk.len() > 3 && chunk[3] != b'=' {
+                    let d = rev[chunk[3] as usize] as u32;
+                    out.push((((c & 0x3) << 6) | d) as u8);
+                }
+            }
+        }
+        out
+    };
+    let norm_bytes = decode_b64(&vm.final_mesh.norm_f32_b64);
+    let smooth_cyl_verts = norm_bytes
+        .chunks_exact(12)
+        .filter(|c| {
+            let ny = f32::from_le_bytes([c[4], c[5], c[6], c[7]]);
+            let nz = f32::from_le_bytes([c[8], c[9], c[10], c[11]]);
+            ny.abs() > 0.25 && nz.abs() > 0.25
+        })
+        .count();
+    assert!(
+        smooth_cyl_verts > 100,
+        "Turn -> Mill revolved shaft must use smooth cylindrical normals (not blocky voxel cubes), got {smooth_cyl_verts} smooth radial vertices (tris={})",
+        vm.final_mesh.tri_count
+    );
+    let tag_bytes = decode_b64(&vm.final_mesh.tag_u8_b64);
+    let stock_tris = tag_bytes.iter().filter(|&&t| t == 0).count();
+    let cut_tris = tag_bytes.iter().filter(|&&t| t != 0).count();
+    assert!(
+        stock_tris > 100 && cut_tris > 10,
+        "Turn -> Mill smooth solid must preserve turned stock ({stock_tris}) and milled cut surfaces ({cut_tris})"
     );
 
     // 2. Deliberate diameter mismatch (Op 2 expects Ø46mm, Op 1 produced Ø38mm) MUST be caught
