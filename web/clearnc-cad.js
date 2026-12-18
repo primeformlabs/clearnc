@@ -2949,7 +2949,7 @@ export function evalLatheThreadGrooveFactor(th, z) {
   return groove * env * progress;
 }
 
-export function buildLathe3DCutawayMesh(L, od, id, theme = 'dark', stepDiff = null, activeThreads = [], showFixtures = true) {
+export function buildLathe3DCutawayMesh(L, od, id, theme = 'dark', stepDiff = null, activeThreads = [], showFixtures = true, activeKnurls = []) {
   const ec = getEdgeColor(theme);
   const mb = new MeshBuilder(ec);
   const zBins = L.z_bins || [];
@@ -2958,6 +2958,8 @@ export function buildLathe3DCutawayMesh(L, od, id, theme = 'dark', stepDiff = nu
 
   const COL_OD = [0.78, 0.83, 0.88];
   const COL_THREAD_OD = [0.64, 0.72, 0.82];
+  const COL_KNURL_A = [0.68, 0.72, 0.78];
+  const COL_KNURL_B = [0.50, 0.56, 0.64];
   const COL_ID = [0.54, 0.64, 0.74];
   const COL_THREAD_ID = [0.46, 0.57, 0.70];
   const COL_END = [0.70, 0.76, 0.82];
@@ -2965,6 +2967,10 @@ export function buildLathe3DCutawayMesh(L, od, id, theme = 'dark', stepDiff = nu
   const COL_UNCUT = [0.98, 0.34, 0.22];
   const COL_UNCUT_CUT = [0.98, 0.30, 0.18];
   const COL_OVERCUT = [0.96, 0.14, 0.22];
+
+  const validKnurls = (Array.isArray(activeKnurls) ? activeKnurls : []).filter(
+    (kn) => kn && kn.side !== 'face' && Math.abs((kn.z_start_mm ?? 0) - (kn.z_end_mm ?? 0)) > 0.2
+  );
 
   const validThreads = (Array.isArray(activeThreads) ? activeThreads : []).filter(
     (th) => th && (th.pitch_mm || 0) >= 0.2 && Math.abs((th.z_start_mm ?? 0) - (th.z_end_mm ?? 0)) > 0.2
@@ -3105,11 +3111,11 @@ export function buildLathe3DCutawayMesh(L, od, id, theme = 'dark', stepDiff = nu
       }
     }
 
-    // Splice exact ISO 60° V-groove tooth nodes inside geometric thread zones (up to 60 pitches)
+    // Splice exact V-groove tooth nodes inside geometric thread zones (up to 60 pitches) and knurl bands
     const runZMin = zBins[rStart];
     const runZMax = zBins[rEnd];
+    const extraZ = [];
     if (geomThreads.length > 0) {
-      const extraZ = [];
       for (const th of geomThreads) {
         const zLo = Math.max(runZMin, Math.min(th.z_start_mm, th.z_end_mm));
         const zHi = Math.min(runZMax, Math.max(th.z_start_mm, th.z_end_mm));
@@ -3125,27 +3131,44 @@ export function buildLathe3DCutawayMesh(L, od, id, theme = 'dark', stepDiff = nu
           }
         }
       }
-      if (extraZ.length > 0) {
-        for (const zt of extraZ) {
-          nodes.push({
-            z: zt,
-            od: sampleLatheArrayAtZ(zBins, od, zt),
-            id: sampleLatheArrayAtZ(zBins, id, zt),
-            binIdx: nearestLatheBin(zBins, zt),
-            isOdTh: false,
-            isIdTh: false,
-          });
+    }
+    if (validKnurls.length > 0) {
+      for (const kn of validKnurls) {
+        const zLo = Math.max(runZMin, Math.min(kn.z_start_mm, kn.z_end_mm));
+        const zHi = Math.min(runZMax, Math.max(kn.z_start_mm, kn.z_end_mm));
+        if (zHi <= zLo + 0.1) continue;
+        const kStep = Math.max(0.8, Math.min(2.0, (kn.pitch_mm || 0.8) * 1.5));
+        extraZ.push(zLo, zHi);
+        for (let zk = zLo + kStep; zk < zHi - 0.1; zk += kStep) {
+          extraZ.push(zk);
         }
-        nodes.sort((a, b) => a.z - b.z);
       }
+    }
+    if (extraZ.length > 0) {
+      for (const zt of extraZ) {
+        nodes.push({
+          z: zt,
+          od: sampleLatheArrayAtZ(zBins, od, zt),
+          id: sampleLatheArrayAtZ(zBins, id, zt),
+          binIdx: nearestLatheBin(zBins, zt),
+          isOdTh: false,
+          isIdTh: false,
+          knurlPattern: null,
+        });
+      }
+      nodes.sort((a, b) => a.z - b.z);
+    }
+    if (geomThreads.length > 0) {
       for (const nd of nodes) {
         for (const th of geomThreads) {
           const zLo = Math.min(th.z_start_mm, th.z_end_mm);
           const zHi = Math.max(th.z_start_mm, th.z_end_mm);
           if (nd.z < zLo - 1e-4 || nd.z > zHi + 1e-4) continue;
           const g = evalLatheThreadGrooveFactor(th, nd.z);
-          const majorR = (th.major_dia_mm || 20) * 0.5;
-          const minorR = (th.minor_dia_mm || (majorR * 2 - 1.5)) * 0.5;
+          const taperFrac = zHi > zLo ? (nd.z - zLo) / (zHi - zLo) : 0;
+          const rTaper = (th.taper_mm || 0) * taperFrac;
+          const majorR = Math.max(0.5, (th.major_dia_mm || 20) * 0.5 + rTaper);
+          const minorR = Math.max(0.2, (th.minor_dia_mm || (majorR * 2 - 1.5)) * 0.5 + rTaper);
           if (th.side === 'id') {
             if (nd.id > 0.05 && nd.id <= majorR + 0.1) {
               nd.isIdTh = true;
@@ -3156,6 +3179,17 @@ export function buildLathe3DCutawayMesh(L, od, id, theme = 'dark', stepDiff = nu
             nd.isOdTh = true;
             const crestR = Math.min(nd.od, majorR);
             nd.od = Math.max(nd.id + 0.05, Math.min(nd.od, crestR - g * Math.max(0, crestR - minorR)));
+          }
+        }
+      }
+    }
+    if (validKnurls.length > 0) {
+      for (const nd of nodes) {
+        for (const kn of validKnurls) {
+          const zLo = Math.min(kn.z_start_mm, kn.z_end_mm);
+          const zHi = Math.max(kn.z_start_mm, kn.z_end_mm);
+          if (nd.z >= zLo - 1e-3 && nd.z <= zHi + 1e-3) {
+            nd.knurlPattern = kn.pattern || 'diamond';
           }
         }
       }
@@ -3172,6 +3206,7 @@ export function buildLathe3DCutawayMesh(L, od, id, theme = 'dark', stepDiff = nu
       const ir0 = n0.id, ir1 = n1.id;
       const segOdThread = n0.isOdTh && n1.isOdTh;
       const segIdThread = n0.isIdTh && n1.isIdTh;
+      const segKnurlPat = n0.knurlPattern && n1.knurlPattern ? n0.knurlPattern : null;
 
       const odSt = stepDiff ? spanStatus(stepDiff.odStatus, i0, i1) : 0;
       const idSt = stepDiff ? spanStatus(stepDiff.idStatus, i0, i1) : 0;
@@ -3190,6 +3225,11 @@ export function buildLathe3DCutawayMesh(L, od, id, theme = 'dark', stepDiff = nu
       for (let s = 0; s < slices; s++) {
         const [, c0, s0] = angles[s];
         const [, c1, s1] = angles[s + 1];
+        const quadOdCol = (odSt === 0 && segKnurlPat)
+          ? (segKnurlPat === 'straight'
+            ? (s % 2 === 0 ? COL_KNURL_A : COL_KNURL_B)
+            : ((k + s) % 2 === 0 ? COL_KNURL_A : COL_KNURL_B))
+          : odSkinCol;
         if (useHexOd) {
           const r00 = clampOd(r0, s);
           const r01 = clampOd(r0, s + 1);
@@ -3200,13 +3240,13 @@ export function buildLathe3DCutawayMesh(L, od, id, theme = 'dark', stepDiff = nu
             x0, c0 * r00, s0 * r00,
             x1, c1 * r11, s1 * r11,
             x1, c0 * r10, s0 * r10,
-            odSkinCol
+            quadOdCol
           );
           addFlatTri(
             x0, c0 * r00, s0 * r00,
             x0, c1 * r01, s1 * r01,
             x1, c1 * r11, s1 * r11,
-            odSkinCol
+            quadOdCol
           );
         } else {
           // Outward CCW around +X: (+T) x (+X) = +R
@@ -3214,13 +3254,13 @@ export function buildLathe3DCutawayMesh(L, od, id, theme = 'dark', stepDiff = nu
             x0, c0 * r0, s0 * r0, nx, c0 * nr, s0 * nr,
             x1, c1 * r1, s1 * r1, nx, c1 * nr, s1 * nr,
             x1, c0 * r1, s0 * r1, nx, c0 * nr, s0 * nr,
-            odSkinCol
+            quadOdCol
           );
           mb.addTri(
             x0, c0 * r0, s0 * r0, nx, c0 * nr, s0 * nr,
             x0, c1 * r0, s1 * r0, nx, c1 * nr, s1 * nr,
             x1, c1 * r1, s1 * r1, nx, c1 * nr, s1 * nr,
-            odSkinCol
+            quadOdCol
           );
         }
 

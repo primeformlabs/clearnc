@@ -362,12 +362,84 @@ impl Parser {
         let mut segments = Vec::new();
         while self.match_kind(TokenKind::RBrace).is_none() {
             let seg_tok = self.expect(TokenKind::Ident)?;
-            if !matches!(seg_tok.value.as_str(), "start" | "line" | "arc") {
+            if !matches!(
+                seg_tok.value.as_str(),
+                "start" | "line" | "arc" | "spline" | "curve" | "ellipse"
+            ) {
                 return Err(ParseError {
-                    message: format!("Expected 'start', 'line', or 'arc' in profile, got '{}'", seg_tok.value),
+                    message: format!(
+                        "Expected 'start', 'line', 'arc', 'spline', 'curve', or 'ellipse' in profile, got '{}'",
+                        seg_tok.value
+                    ),
                     span: seg_tok.span,
                 });
             }
+
+            if matches!(seg_tok.value.as_str(), "spline" | "curve") {
+                // `spline points: [(dia 20mm, z -5mm), ...], tol: 0.005mm`
+                // or `spline [(dia 20mm, -5mm), ...] tol 0.005mm`
+                if self.match_ident("points").is_some() {
+                    self.match_kind(TokenKind::Colon);
+                }
+                let list_span = self.peek(0).span;
+                self.expect(TokenKind::LBracket)?;
+                let mut pts_exprs = Vec::new();
+                while self.match_kind(TokenKind::RBracket).is_none() {
+                    let t_span = self.peek(0).span;
+                    self.expect(TokenKind::LParen)?;
+                    let d_expr = self.parse_expr()?;
+                    self.expect(TokenKind::Comma)?;
+                    self.match_ident("z");
+                    let z_expr = self.parse_expr()?;
+                    self.expect(TokenKind::RParen)?;
+                    pts_exprs.push(Expr::Tuple(vec![d_expr, z_expr], t_span));
+                    if self.match_kind(TokenKind::Comma).is_none() {
+                        self.expect(TokenKind::RBracket)?;
+                        break;
+                    }
+                }
+                let mut tol = None;
+                loop {
+                    if self.match_kind(TokenKind::Comma).is_some() {
+                        continue;
+                    }
+                    if self.peek(0).kind == TokenKind::Ident
+                        && matches!(self.peek(0).value.as_str(), "tol" | "tolerance")
+                    {
+                        self.advance();
+                        self.match_kind(TokenKind::Colon);
+                        tol = Some(self.parse_expr()?);
+                    } else {
+                        break;
+                    }
+                }
+                self.match_kind(TokenKind::Semi);
+                let (end_dia, end_z) = match pts_exprs.last() {
+                    Some(Expr::Tuple(items, _)) if items.len() == 2 => {
+                        (items[0].clone(), items[1].clone())
+                    }
+                    _ => (
+                        Expr::Quantity(Quantity::new(0.0, Dimension::Diameter), seg_tok.span),
+                        Expr::Quantity(Quantity::new(0.0, Dimension::Length), seg_tok.span),
+                    ),
+                };
+                segments.push(ProfileSegment {
+                    kind: seg_tok.value,
+                    dia: end_dia,
+                    z: end_z,
+                    radius: None,
+                    chamfer: None,
+                    fillet: None,
+                    direction: None,
+                    points: Some(Expr::List(pts_exprs, list_span)),
+                    tol,
+                    rx: None,
+                    rz: None,
+                    span: seg_tok.span,
+                });
+                continue;
+            }
+
             self.match_ident("to");
             let dia = self.parse_expr()?;
             self.expect(TokenKind::Comma)?;
@@ -377,6 +449,9 @@ impl Parser {
             let mut chamfer = None;
             let mut fillet = None;
             let mut direction = None;
+            let mut tol = None;
+            let mut rx = None;
+            let mut rz = None;
 
             loop {
                 if self.match_kind(TokenKind::Comma).is_some() {
@@ -388,14 +463,31 @@ impl Parser {
                 match self.peek(0).value.as_str() {
                     "chamfer" => {
                         self.advance();
+                        self.match_kind(TokenKind::Colon);
                         chamfer = Some(self.parse_expr()?);
                     }
                     "fillet" => {
                         self.advance();
+                        self.match_kind(TokenKind::Colon);
                         fillet = Some(self.parse_expr()?);
                     }
                     "rad" => {
                         radius = Some(self.parse_expr()?);
+                    }
+                    "rx" => {
+                        self.advance();
+                        self.match_kind(TokenKind::Colon);
+                        rx = Some(self.parse_expr()?);
+                    }
+                    "rz" => {
+                        self.advance();
+                        self.match_kind(TokenKind::Colon);
+                        rz = Some(self.parse_expr()?);
+                    }
+                    "tol" | "tolerance" => {
+                        self.advance();
+                        self.match_kind(TokenKind::Colon);
+                        tol = Some(self.parse_expr()?);
                     }
                     "cw" | "ccw" => {
                         direction = Some(self.advance().value);
@@ -412,6 +504,10 @@ impl Parser {
                 chamfer,
                 fillet,
                 direction,
+                points: None,
+                tol,
+                rx,
+                rz,
                 span: seg_tok.span,
             });
         }

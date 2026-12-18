@@ -2083,10 +2083,15 @@ pub fn tilted_bbox_machine_span(
 pub struct TurningStockSpec {
     /// True when `stock { form: hex_bar, ... }` is declared.
     pub is_hex_bar: bool,
+    /// True when `stock { form: round_blank | plate_blank | disc, ... }` is declared
+    /// (a short circular blank cut from plate/sawing rather than continuous bar stock).
+    pub is_round_blank: bool,
+    /// True when `stock { form: tube, ... }` is declared (hollow bar / pipe blank).
+    pub is_tube: bool,
     /// Flat-to-flat width (`AF`) in mm for `hex_bar`; equals `envelope_dia_mm` for round stock.
     pub across_flats_mm: f64,
     /// Circumscribed rotating outer envelope diameter (`AC`) in mm:
-    /// `(2 / sqrt(3)) * AF` for `hex_bar`, or `dia`/`od` for round bar / tube.
+    /// `(2 / sqrt(3)) * AF` for `hex_bar`, or `dia`/`od` for round bar / tube / blank.
     pub envelope_dia_mm: f64,
     /// Bending-stiffness equivalent round diameter (`D_eq`) in mm having the same area moment
     /// of inertia as a regular hexagon: `D_eq = AF * (20 * sqrt(3) / (9 * pi))^(1/4) ≈ 1.0521 * AF`.
@@ -2094,6 +2099,27 @@ pub struct TurningStockSpec {
     pub stiffness_eq_dia_mm: f64,
     /// True if an explicit positive size (`across_flats`, `across_corners`, `dia`, or `od`) was declared.
     pub has_explicit_size: bool,
+}
+
+impl TurningStockSpec {
+    /// Canonical ClearNC stock form label for turning simulation and setup cards.
+    pub fn canonical_form_str(&self) -> &'static str {
+        if self.is_hex_bar {
+            "hex_bar"
+        } else if self.is_round_blank {
+            "round_blank"
+        } else if self.is_tube {
+            "tube"
+        } else {
+            "round_bar"
+        }
+    }
+}
+
+/// True when `form` denotes a plate-cut circular blank / disc (`round_blank`, `plate_blank`, `disc`).
+#[inline]
+pub fn is_round_blank_form(form: &str) -> bool {
+    matches!(form, "round_blank" | "plate_blank" | "disc" | "flange_blank")
 }
 
 /// Exact circumscribed across-corners diameter (`AC`) from across-flats (`AF`) for a regular hexagon.
@@ -2138,14 +2164,16 @@ fn stock_len_or_dia(v: Option<&EvalVal>) -> Option<f64> {
     }
 }
 
-/// Resolve raw turning/mill-turn stock geometry (supporting `round_bar`, `tube`, and `hex_bar`)
-/// into a single source of truth for clearances, roughing start, beam stiffness, and simulation.
+/// Resolve raw turning/mill-turn stock geometry (supporting `round_bar`, `round_blank`/`disc`/`plate_blank`,
+/// `tube`, and `hex_bar`) into a single source of truth for clearances, roughing start, beam stiffness, and simulation.
 pub fn resolve_turning_stock(
     stock: &HashMap<String, EvalVal>,
     default_dia: f64,
 ) -> TurningStockSpec {
     let form = stock.get("form").and_then(EvalVal::as_str).unwrap_or("");
     let is_hex_bar = form == "hex_bar";
+    let is_round_blank = is_round_blank_form(form);
+    let is_tube = form == "tube";
     let af = stock_len_or_dia(stock.get("across_flats")).filter(|&v| v > 0.0);
     let ac = stock_len_or_dia(stock.get("across_corners")).filter(|&v| v > 0.0);
     let dia = stock_len_or_dia(stock.get("dia"))
@@ -2157,6 +2185,8 @@ pub fn resolve_turning_stock(
             let env = hex_across_corners_from_af(af_mm);
             TurningStockSpec {
                 is_hex_bar: true,
+                is_round_blank: false,
+                is_tube: false,
                 across_flats_mm: af_mm,
                 envelope_dia_mm: env,
                 stiffness_eq_dia_mm: hex_stiffness_eq_dia_from_af(af_mm),
@@ -2166,6 +2196,8 @@ pub fn resolve_turning_stock(
             let af_mm = hex_across_flats_from_ac(ac_mm);
             TurningStockSpec {
                 is_hex_bar: true,
+                is_round_blank: false,
+                is_tube: false,
                 across_flats_mm: af_mm,
                 envelope_dia_mm: ac_mm,
                 stiffness_eq_dia_mm: hex_stiffness_eq_dia_from_af(af_mm),
@@ -2175,6 +2207,8 @@ pub fn resolve_turning_stock(
             let af_mm = hex_across_flats_from_ac(default_dia);
             TurningStockSpec {
                 is_hex_bar: true,
+                is_round_blank: false,
+                is_tube: false,
                 across_flats_mm: af_mm,
                 envelope_dia_mm: default_dia,
                 stiffness_eq_dia_mm: hex_stiffness_eq_dia_from_af(af_mm),
@@ -2184,6 +2218,8 @@ pub fn resolve_turning_stock(
     } else if let Some(d) = dia {
         TurningStockSpec {
             is_hex_bar: false,
+            is_round_blank,
+            is_tube,
             across_flats_mm: d,
             envelope_dia_mm: d,
             stiffness_eq_dia_mm: d,
@@ -2192,12 +2228,1181 @@ pub fn resolve_turning_stock(
     } else {
         TurningStockSpec {
             is_hex_bar: false,
+            is_round_blank,
+            is_tube,
             across_flats_mm: default_dia,
             envelope_dia_mm: default_dia,
             stiffness_eq_dia_mm: default_dia,
             has_explicit_size: false,
         }
     }
+}
+
+// ============================================================================
+// Multi-Standard Turning Thread Geometry (ISO Metric, UN, BSP/G/R, NPT, Tr, Acme, LH, Custom)
+// ============================================================================
+
+/// Standard thread profile family supported on lathe & mill-turn threading cycles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadForm {
+    /// ISO 68-1 / ISO 261 metric 60° thread (`M24x1.5`, `M20x2.5-LH`).
+    IsoMetric,
+    /// ASME B1.1 Unified 60° inch thread (`1/4-20 UNC`, `#10-32 UNF`, `1/2-28 UNEF`).
+    Unified,
+    /// ISO 228-1 Whitworth 55° parallel pipe thread (`G1/2`, `BSPP 1/2`, `1/2-14 BSP`).
+    BspParallel,
+    /// ISO 7-1 Whitworth 55° tapered 1:16 pipe thread (`R1/2`, `Rc1/2`, `1/2 BSPT`).
+    BspTaper,
+    /// ASME B1.20.1 60° tapered 1:16 American pipe thread (`1/2-14 NPT`, `3/4 NPTF`).
+    Npt,
+    /// ISO 2901 / DIN 103 30° trapezoidal power thread (`Tr20x4`, `Tr32x6-LH`).
+    Trapezoidal,
+    /// ASME B1.5 29° Acme power thread (`1/2-10 ACME`, `3/4-6 ACME-LH`).
+    Acme,
+    /// Explicit geometric custom / worm / buttress thread (`major_dia` + `pitch` + optional overrides).
+    Custom,
+}
+
+impl ThreadForm {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::IsoMetric => "iso_metric",
+            Self::Unified => "unified",
+            Self::BspParallel => "bsp_parallel",
+            Self::BspTaper => "bsp_taper",
+            Self::Npt => "npt",
+            Self::Trapezoidal => "trapezoidal",
+            Self::Acme => "acme",
+            Self::Custom => "custom",
+        }
+    }
+}
+
+/// Thread helix handedness (`right` or `left`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadHand {
+    #[default]
+    Right,
+    Left,
+}
+
+impl ThreadHand {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "right" | "rh" => Ok(Self::Right),
+            "left" | "lh" => Ok(Self::Left),
+            other => Err(format!(
+                "Invalid thread hand '{}'. Expected 'right'/'rh' or 'left'/'lh'.",
+                other
+            )),
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Right => "right",
+            Self::Left => "left",
+        }
+    }
+}
+
+/// Resolved single-point lathe/mill-turn thread specification in millimeters.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ThreadSpec {
+    pub label: String,
+    pub form: ThreadForm,
+    pub hand: ThreadHand,
+    pub major_dia_mm: f64,
+    pub pitch_mm: f64,
+    /// Optional explicit radial thread depth (mm), overriding the standard form formula.
+    pub custom_depth_mm: Option<f64>,
+    /// Included thread form angle in degrees (60° ISO/UN/NPT, 55° BSP, 30° Tr, 29° Acme).
+    pub flank_angle_deg: f64,
+    /// Radial taper per mm axial length (0.0 for straight; 1/32 = 0.03125 for 1:16 diametral pipe taper).
+    pub taper_ratio: f64,
+}
+
+impl ThreadSpec {
+    /// Standard radial thread depth in mm for external (`is_id = false`) or internal (`is_id = true`) cutting.
+    pub fn thread_depth_mm(&self, is_id: bool) -> f64 {
+        if let Some(d) = self.custom_depth_mm {
+            return d.max(0.05);
+        }
+        let p = self.pitch_mm;
+        match self.form {
+            ThreadForm::IsoMetric | ThreadForm::Unified => {
+                if is_id { 0.5413 * p } else { 0.6134 * p }
+            }
+            ThreadForm::BspParallel | ThreadForm::BspTaper => 0.6403 * p,
+            ThreadForm::Npt => 0.80 * p,
+            ThreadForm::Trapezoidal => {
+                let ac = if p <= 5.0 {
+                    0.25
+                } else if p <= 12.0 {
+                    0.5
+                } else {
+                    1.0
+                };
+                0.5 * p + ac
+            }
+            ThreadForm::Acme => {
+                let clr = if p <= 2.54 { 0.127 } else { 0.254 };
+                0.5 * p + clr
+            }
+            ThreadForm::Custom => {
+                if is_id { 0.5413 * p } else { 0.6134 * p }
+            }
+        }
+    }
+
+    /// Standard minor diameter (mm) for external or internal thread.
+    pub fn minor_dia_mm(&self, is_id: bool) -> f64 {
+        (self.major_dia_mm - 2.0 * self.thread_depth_mm(is_id)).max(0.1)
+    }
+
+    /// Acceptable pre-bored minor diameter band `(major, min_bore, max_bore)` for internal threads.
+    pub fn id_minor_band_mm(&self) -> (f64, f64, f64) {
+        let d = self.major_dia_mm;
+        let p = self.pitch_mm;
+        if self.form == ThreadForm::IsoMetric && self.custom_depth_mm.is_none() {
+            let d1 = d - 1.082532 * p;
+            let td1 = (0.25 * p.powf(0.7)).max(0.15);
+            return (d, d1 - 0.05, d1 + td1 + 0.05);
+        }
+        let d1 = self.minor_dia_mm(true);
+        let td1 = (0.35 * p.powf(0.7)).max(0.25);
+        // Tapered pipe threads (NPT/BSPT) are bored at the small end of the taper before threading.
+        let taper_pad = if self.taper_ratio > 0.0 { 1.5 * p } else { 0.15 };
+        (d, (d1 - taper_pad).max(0.1), d1 + td1 + 0.25)
+    }
+
+    /// Default tolerance class label for setup cards and viewer badges.
+    pub fn default_class(&self, is_id: bool) -> &'static str {
+        match self.form {
+            ThreadForm::IsoMetric => if is_id { "6H" } else { "6g" },
+            ThreadForm::Unified => if is_id { "2B" } else { "2A" },
+            ThreadForm::BspParallel => if is_id { "G" } else { "A" },
+            ThreadForm::BspTaper => if is_id { "Rc" } else { "R" },
+            ThreadForm::Npt => "NPT",
+            ThreadForm::Trapezoidal => if is_id { "7H" } else { "7e" },
+            ThreadForm::Acme => "2G",
+            ThreadForm::Custom => "custom",
+        }
+    }
+
+    /// Default CNC G76 included infeed angle (integer degrees clamped to Fanuc/Okuma bounds).
+    pub fn default_infeed_angle_deg(&self) -> i64 {
+        (self.flank_angle_deg.round() as i64).clamp(0, 80)
+    }
+
+    /// Compute signed Fanuc/Syntec/Haas radial taper `R` (mm) over an axial stroke `stroke_len_mm`
+    /// when `taper_ratio > 0.0` (1:16 pipe threads). Negative for OD (grows toward chuck),
+    /// positive for ID (narrows toward chuck) when cutting in `-Z`; flips sign when cutting `+Z`.
+    pub fn default_radial_taper_mm(&self, stroke_len_mm: f64, is_id: bool, cut_dir: f64) -> f64 {
+        if self.taper_ratio <= 0.0 {
+            return 0.0;
+        }
+        let mag = stroke_len_mm.abs() * self.taper_ratio;
+        let base_sign = if is_id { 1.0 } else { -1.0 };
+        let dir_sign = if cut_dir < 0.0 { 1.0 } else { -1.0 };
+        ((mag * base_sign * dir_sign) * 1000.0).round() / 1000.0
+    }
+}
+
+/// Strip optional trailing handedness (`-LH`, ` LH`, `(LH)`, `-RH`, ` RH`) from a thread spec string.
+fn extract_thread_hand(raw: &str) -> (String, ThreadHand) {
+    let mut s = raw.trim().to_string();
+    let mut hand = ThreadHand::Right;
+    loop {
+        let up = s.to_ascii_uppercase();
+        if up.ends_with("(LH)") {
+            hand = ThreadHand::Left;
+            s = s[..s.len() - 4].trim_end_matches([' ', '-']).to_string();
+        } else if up.ends_with("(RH)") {
+            s = s[..s.len() - 4].trim_end_matches([' ', '-']).to_string();
+        } else if up.ends_with("-LH") || up.ends_with(" LH") {
+            hand = ThreadHand::Left;
+            s = s[..s.len() - 3].trim_end_matches([' ', '-']).to_string();
+        } else if up.ends_with("-RH") || up.ends_with(" RH") {
+            s = s[..s.len() - 3].trim_end_matches([' ', '-']).to_string();
+        } else {
+            break;
+        }
+    }
+    (s, hand)
+}
+
+/// Strip trailing standard tolerance class tokens such as `-6g`, `-6H`, `-2A`, `-2B`, `-3A`, `-7e`, `-2G`.
+fn strip_thread_class_suffix(s: &str) -> &str {
+    let trimmed = s.trim();
+    if let Some((head, tail)) = trimmed.rsplit_once('-') {
+        let t = tail.trim();
+        let is_class = !t.is_empty()
+            && t.len() <= 4
+            && t.chars().next().is_some_and(|c| c.is_ascii_digit())
+            && t.chars().any(|c| c.is_ascii_alphabetic())
+            && t.chars().all(|c| c.is_ascii_alphanumeric());
+        if is_class {
+            return head.trim();
+        }
+    }
+    trimmed
+}
+
+/// Parse an inch nominal size like `"#10"`, `"10"`, `"1/4"`, `"3/8"`, `"1-1/2"`, `"1.25"`, `"2"`.
+fn parse_inch_nominal(raw: &str, allow_screw_number: bool) -> Option<f64> {
+    let s = raw.trim().trim_end_matches('"').trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(num_str) = s.strip_prefix('#') {
+        let n = num_str.parse::<i32>().ok()?;
+        if !(0..=12).contains(&n) {
+            return None;
+        }
+        return Some(0.060 + 0.013 * (n as f64));
+    }
+    // Compound fraction like "1-1/4" or "1 1/2"
+    if let Some((whole_s, frac_s)) = s.split_once('-').or_else(|| s.split_once(' ')) {
+        if let Some((num_s, den_s)) = frac_s.trim().split_once('/') {
+            let whole = whole_s.trim().parse::<f64>().ok()?;
+            let num = num_s.trim().parse::<f64>().ok()?;
+            let den = den_s.trim().parse::<f64>().ok()?;
+            if whole >= 0.0 && num > 0.0 && den > 0.0 {
+                return Some(whole + num / den);
+            }
+        }
+    }
+    if let Some((num_s, den_s)) = s.split_once('/') {
+        let num = num_s.trim().parse::<f64>().ok()?;
+        let den = den_s.trim().parse::<f64>().ok()?;
+        if num > 0.0 && den > 0.0 {
+            return Some(num / den);
+        }
+        return None;
+    }
+    let v = s.parse::<f64>().ok()?;
+    if v <= 0.0 {
+        return None;
+    }
+    if allow_screw_number && v >= 2.0 && v <= 12.0 && (v - v.round()).abs() < 1e-6 && !s.contains('.') {
+        return Some(0.060 + 0.013 * v);
+    }
+    Some(v)
+}
+
+/// Normalize pipe trade size strings such as `"1/2"`, `"1-1/4"`, `"1 1/4"`, `"1"`, `"3/4"`.
+fn normalize_pipe_trade_size(raw: &str) -> String {
+    let s = raw.trim().trim_end_matches('"').trim();
+    // Collapse whitespace between whole and fraction into '-'
+    let parts: Vec<&str> = s.split_whitespace().collect();
+    if parts.len() == 2 && parts[1].contains('/') {
+        format!("{}-{}", parts[0], parts[1])
+    } else {
+        s.to_string()
+    }
+}
+
+/// ISO 228-1 / ISO 7-1 BSP (G / R / Rp / Rc) major diameter (mm) and TPI lookup by nominal pipe size.
+fn bsp_pipe_lookup(trade: &str) -> Option<(f64, f64)> {
+    match normalize_pipe_trade_size(trade).as_str() {
+        "1/16" => Some((7.723, 28.0)),
+        "1/8" => Some((9.728, 28.0)),
+        "1/4" => Some((13.157, 19.0)),
+        "3/8" => Some((16.662, 19.0)),
+        "1/2" => Some((20.955, 14.0)),
+        "5/8" => Some((22.911, 14.0)),
+        "3/4" => Some((26.441, 14.0)),
+        "7/8" => Some((30.201, 14.0)),
+        "1" => Some((33.249, 11.0)),
+        "1-1/8" => Some((37.897, 11.0)),
+        "1-1/4" => Some((41.910, 11.0)),
+        "1-1/2" => Some((47.803, 11.0)),
+        "1-3/4" => Some((53.746, 11.0)),
+        "2" => Some((59.614, 11.0)),
+        "2-1/4" => Some((65.710, 11.0)),
+        "2-1/2" => Some((75.184, 11.0)),
+        "2-3/4" => Some((81.534, 11.0)),
+        "3" => Some((87.884, 11.0)),
+        "3-1/2" => Some((100.330, 11.0)),
+        "4" => Some((113.030, 11.0)),
+        _ => None,
+    }
+}
+
+/// ASME B1.20.1 NPT / NPTF nominal outer diameter (mm) and TPI lookup by pipe trade size.
+fn npt_pipe_lookup(trade: &str) -> Option<(f64, f64)> {
+    match normalize_pipe_trade_size(trade).as_str() {
+        "1/16" => Some((7.938, 27.0)),
+        "1/8" => Some((10.287, 27.0)),
+        "1/4" => Some((13.716, 18.0)),
+        "3/8" => Some((17.145, 18.0)),
+        "1/2" => Some((21.336, 14.0)),
+        "3/4" => Some((26.670, 14.0)),
+        "1" => Some((33.401, 11.5)),
+        "1-1/4" => Some((42.164, 11.5)),
+        "1-1/2" => Some((48.260, 11.5)),
+        "2" => Some((60.325, 11.5)),
+        "2-1/2" => Some((73.025, 8.0)),
+        "3" => Some((88.900, 8.0)),
+        "3-1/2" => Some((101.600, 8.0)),
+        "4" => Some((114.300, 8.0)),
+        _ => None,
+    }
+}
+
+/// Parse a multi-standard lathe/mill-turn thread specification string into exact millimeter geometry.
+///
+/// Supported standards:
+/// - **ISO Metric** (60°): `"M24x1.5"`, `"M20x2.5-LH"`, `"M16x1.5-6g"`
+/// - **Trapezoidal** (30°): `"Tr20x4"`, `"Tr32x6-LH"`, `"TR24x5-7e"`
+/// - **BSP Parallel** (55°): `"G1/2"`, `"Rp3/4"`, `"1/2 BSP"`, `"1/2-14 BSPP"`, `"BSPP 1/4"`
+/// - **BSP Taper 1:16** (55°): `"R1/2"`, `"Rc3/4"`, `"1/2 BSPT"`, `"1/2-14 BSPT"`, `"BSPT 3/8"`
+/// - **NPT / NPTF 1:16** (60°): `"1/2-14 NPT"`, `"3/4 NPT"`, `"NPT 1/4"`, `"1/2-14 NPTF"`
+/// - **Acme** (29°): `"1/2-10 ACME"`, `"3/4-6 ACME-2G"`, `"ACME 1-5 LH"`, `"ACME 20x4"`
+/// - **Unified Inch** (60°): `"1/4-20 UNC"`, `"#10-32 UNF"`, `"3/4-16 UNF-2A"`, `"1-1/2-12 UNF-LH"`, `"5/8-11"`
+pub fn parse_thread_spec(raw: &str) -> Option<ThreadSpec> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (without_hand, hand) = extract_thread_hand(trimmed);
+    let clean = strip_thread_class_suffix(&without_hand);
+    let up = clean.to_ascii_uppercase();
+
+    // 1. Trapezoidal: Tr<D>x<P> (e.g. "Tr20x4", "TR32x6")
+    if let Some(rest) = up.strip_prefix("TR") {
+        let rest = rest.trim_start();
+        if let Some((d_s, p_s)) = rest.split_once('X').or_else(|| rest.split_once('*')) {
+            let d = d_s.trim().parse::<f64>().ok()?;
+            let p = p_s.trim().split_whitespace().next()?.parse::<f64>().ok()?;
+            if d > 0.0 && p > 0.0 {
+                return Some(ThreadSpec {
+                    label: trimmed.to_string(),
+                    form: ThreadForm::Trapezoidal,
+                    hand,
+                    major_dia_mm: d,
+                    pitch_mm: p,
+                    custom_depth_mm: None,
+                    flank_angle_deg: 30.0,
+                    taper_ratio: 0.0,
+                });
+            }
+        }
+    }
+
+    // 2. ISO Metric: M<D>x<P> (e.g. "M24x1.5", "M20x2.5-LH")
+    if let Some(rest) = up.strip_prefix('M') {
+        if let Some((d_s, p_s)) = rest.split_once('X') {
+            let p_tok = p_s.trim().split([' ', '-']).next().unwrap_or("");
+            if let (Ok(d), Ok(p)) = (d_s.trim().parse::<f64>(), p_tok.parse::<f64>()) {
+                if d > 0.0 && p > 0.0 {
+                    return Some(ThreadSpec {
+                        label: trimmed.to_string(),
+                        form: ThreadForm::IsoMetric,
+                        hand,
+                        major_dia_mm: d,
+                        pitch_mm: p,
+                        custom_depth_mm: None,
+                        flank_angle_deg: 60.0,
+                        taper_ratio: 0.0,
+                    });
+                }
+            }
+        }
+    }
+
+    // 3. NPT / NPTF tapered pipe threads (60°, 1:16 taper)
+    if up.contains("NPT") {
+        let stripped = up
+            .replace("NPTF", "")
+            .replace("NPT", "")
+            .trim()
+            .to_string();
+        // Either "<trade>-<tpi>" (e.g. "1/2-14", "1-1/4-11.5") or "<trade>" (e.g. "1/2")
+        if let Some((major_mm, std_tpi)) = npt_pipe_lookup(&stripped) {
+            return Some(ThreadSpec {
+                label: trimmed.to_string(),
+                form: ThreadForm::Npt,
+                hand,
+                major_dia_mm: major_mm,
+                pitch_mm: 25.4 / std_tpi,
+                custom_depth_mm: None,
+                flank_angle_deg: 60.0,
+                taper_ratio: 1.0 / 32.0,
+            });
+        }
+        if let Some((trade_part, tpi_part)) = stripped.rsplit_once('-') {
+            if let Ok(tpi) = tpi_part.trim().parse::<f64>() {
+                if tpi > 0.0 {
+                    if let Some((major_mm, _)) = npt_pipe_lookup(trade_part) {
+                        return Some(ThreadSpec {
+                            label: trimmed.to_string(),
+                            form: ThreadForm::Npt,
+                            hand,
+                            major_dia_mm: major_mm,
+                            pitch_mm: 25.4 / tpi,
+                            custom_depth_mm: None,
+                            flank_angle_deg: 60.0,
+                            taper_ratio: 1.0 / 32.0,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. BSP Taper (R / Rc / BSPT, 55°, 1:16 taper) and BSP Parallel (G / Rp / BSPP / BSP, 55°)
+    let bsp_match: Option<(ThreadForm, String)> = if up.contains("BSPT") {
+        Some((ThreadForm::BspTaper, up.replace("BSPT", "").trim().to_string()))
+    } else if up.contains("BSPP") {
+        Some((ThreadForm::BspParallel, up.replace("BSPP", "").trim().to_string()))
+    } else if up.contains("BSP") {
+        Some((ThreadForm::BspParallel, up.replace("BSP", "").trim().to_string()))
+    } else if let Some(rest) = up.strip_prefix("RC") {
+        Some((ThreadForm::BspTaper, rest.trim().to_string()))
+    } else if let Some(rest) = up.strip_prefix("RP") {
+        Some((ThreadForm::BspParallel, rest.trim().to_string()))
+    } else if let Some(rest) = up.strip_prefix('R') {
+        if rest.trim_start().chars().next().is_some_and(|c| c.is_ascii_digit()) {
+            Some((ThreadForm::BspTaper, rest.trim().to_string()))
+        } else {
+            None
+        }
+    } else if let Some(rest) = up.strip_prefix('G') {
+        if rest.trim_start().chars().next().is_some_and(|c| c.is_ascii_digit()) {
+            Some((ThreadForm::BspParallel, rest.trim().to_string()))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if let Some((form, body)) = bsp_match {
+        let taper_ratio = if form == ThreadForm::BspTaper { 1.0 / 32.0 } else { 0.0 };
+        if let Some((major_mm, std_tpi)) = bsp_pipe_lookup(&body) {
+            return Some(ThreadSpec {
+                label: trimmed.to_string(),
+                form,
+                hand,
+                major_dia_mm: major_mm,
+                pitch_mm: 25.4 / std_tpi,
+                custom_depth_mm: None,
+                flank_angle_deg: 55.0,
+                taper_ratio,
+            });
+        }
+        if let Some((trade_part, tpi_part)) = body.rsplit_once('-') {
+            if let Ok(tpi) = tpi_part.trim().parse::<f64>() {
+                if tpi > 0.0 {
+                    if let Some((major_mm, _)) = bsp_pipe_lookup(trade_part) {
+                        return Some(ThreadSpec {
+                            label: trimmed.to_string(),
+                            form,
+                            hand,
+                            major_dia_mm: major_mm,
+                            pitch_mm: 25.4 / tpi,
+                            custom_depth_mm: None,
+                            flank_angle_deg: 55.0,
+                            taper_ratio,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Acme (29°): e.g. "1/2-10 ACME", "ACME 3/4-6", "ACME 20x4"
+    if up.contains("ACME") {
+        let body = up.replace("ACME", "").trim().to_string();
+        if let Some((d_s, p_s)) = body.split_once('X') {
+            if let (Ok(d), Ok(p)) = (d_s.trim().parse::<f64>(), p_s.trim().parse::<f64>()) {
+                if d > 0.0 && p > 0.0 {
+                    return Some(ThreadSpec {
+                        label: trimmed.to_string(),
+                        form: ThreadForm::Acme,
+                        hand,
+                        major_dia_mm: d,
+                        pitch_mm: p,
+                        custom_depth_mm: None,
+                        flank_angle_deg: 29.0,
+                        taper_ratio: 0.0,
+                    });
+                }
+            }
+        }
+        if let Some((dia_part, tpi_part)) = body.rsplit_once('-') {
+            if let (Some(dia_in), Ok(tpi)) = (
+                parse_inch_nominal(dia_part, false),
+                tpi_part.trim().parse::<f64>(),
+            ) {
+                if dia_in > 0.0 && tpi > 0.0 {
+                    return Some(ThreadSpec {
+                        label: trimmed.to_string(),
+                        form: ThreadForm::Acme,
+                        hand,
+                        major_dia_mm: dia_in * 25.4,
+                        pitch_mm: 25.4 / tpi,
+                        custom_depth_mm: None,
+                        flank_angle_deg: 29.0,
+                        taper_ratio: 0.0,
+                    });
+                }
+            }
+        }
+    }
+
+    // 6. Unified Imperial (UNC / UNF / UNEF / UN / bare "<size>-<tpi>"): 60°
+    let un_body = up
+        .replace("UNEF", "")
+        .replace("UNC", "")
+        .replace("UNF", "")
+        .replace("UNS", "")
+        .replace("UNJ", "")
+        .replace("UN", "");
+    let un_body = un_body.trim();
+    if let Some((dia_part, tpi_part)) = un_body.rsplit_once('-') {
+        let tpi_tok = tpi_part.trim().split_whitespace().next().unwrap_or("");
+        if let (Some(dia_in), Ok(tpi)) = (
+            parse_inch_nominal(dia_part, true),
+            tpi_tok.parse::<f64>(),
+        ) {
+            if dia_in > 0.0 && tpi >= 2.0 && tpi <= 100.0 {
+                return Some(ThreadSpec {
+                    label: trimmed.to_string(),
+                    form: ThreadForm::Unified,
+                    hand,
+                    major_dia_mm: dia_in * 25.4,
+                    pitch_mm: 25.4 / tpi,
+                    custom_depth_mm: None,
+                    flank_angle_deg: 60.0,
+                    taper_ratio: 0.0,
+                });
+            }
+        }
+    }
+
+    None
+}
+
+/// Resolve a lathe / mill-turn `thread` operation's full geometry from `spec` and/or explicit
+/// geometric fields (`major_dia`, `pitch`, `minor_dia`, `thread_depth`, `flank_angle`, `hand`, `taper`).
+///
+/// Supports every standard form parsed by [`parse_thread_spec`] AND arbitrary custom / worm / buttress
+/// threads when explicit `major_dia` and `pitch` are given.
+pub fn resolve_lathe_thread_spec(fields: &HashMap<String, EvalVal>) -> Option<ThreadSpec> {
+    let spec_str = fields.get("spec").and_then(EvalVal::as_str);
+    let explicit_hand = fields
+        .get("hand")
+        .and_then(EvalVal::as_str)
+        .and_then(|h| ThreadHand::parse(h).ok());
+    let explicit_major = stock_len_or_dia(fields.get("major_dia"))
+        .filter(|&v| v > 0.0);
+    let explicit_pitch = fields
+        .get("pitch")
+        .and_then(EvalVal::as_qty)
+        .filter(|q| q.value > 0.0 && matches!(q.dimension, crate::units::Dimension::Length | crate::units::Dimension::FeedPerRev))
+        .map(|q| q.value);
+    let explicit_minor = stock_len_or_dia(fields.get("minor_dia"))
+        .filter(|&v| v > 0.0);
+    let explicit_depth = stock_len_or_dia(fields.get("thread_depth"))
+        .filter(|&v| v > 0.0);
+    let explicit_flank = fields
+        .get("flank_angle")
+        .or_else(|| fields.get("infeed_angle"))
+        .or_else(|| fields.get("angle"))
+        .and_then(EvalVal::as_qty)
+        .map(|q| q.value)
+        .filter(|&v| v >= 0.0 && v <= 80.0);
+
+    let mut resolved = if let Some(s) = spec_str {
+        if let Some(parsed) = parse_thread_spec(s) {
+            parsed
+        } else if let (Some(major), Some(pitch)) = (explicit_major, explicit_pitch) {
+            ThreadSpec {
+                label: s.trim().to_string(),
+                form: ThreadForm::Custom,
+                hand: extract_thread_hand(s).1,
+                major_dia_mm: major,
+                pitch_mm: pitch,
+                custom_depth_mm: None,
+                flank_angle_deg: explicit_flank.unwrap_or(60.0),
+                taper_ratio: 0.0,
+            }
+        } else {
+            return None;
+        }
+    } else if let (Some(major), Some(pitch)) = (explicit_major, explicit_pitch) {
+        ThreadSpec {
+            label: format!("Custom Ø{major:.2}x{pitch:.3}"),
+            form: ThreadForm::Custom,
+            hand: ThreadHand::Right,
+            major_dia_mm: major,
+            pitch_mm: pitch,
+            custom_depth_mm: None,
+            flank_angle_deg: explicit_flank.unwrap_or(60.0),
+            taper_ratio: 0.0,
+        }
+    } else {
+        return None;
+    };
+
+    if let Some(h) = explicit_hand {
+        resolved.hand = h;
+    }
+    if let Some(m) = explicit_major {
+        resolved.major_dia_mm = m;
+    }
+    if let Some(p) = explicit_pitch {
+        resolved.pitch_mm = p;
+    }
+    if let Some(d) = explicit_depth {
+        resolved.custom_depth_mm = Some(d);
+    } else if let Some(min_d) = explicit_minor {
+        if min_d < resolved.major_dia_mm {
+            resolved.custom_depth_mm = Some((resolved.major_dia_mm - min_d) * 0.5);
+        }
+    }
+    if let Some(fa) = explicit_flank {
+        resolved.flank_angle_deg = fa;
+    }
+
+    Some(resolved)
+}
+
+// ============================================================================
+// Stepped Revolved Blank Stock (Turn -> Mill Stock Handoff & Standalone VMC)
+// ============================================================================
+
+/// True when a `stock { form: ... }` declares a stepped revolved blank for downstream milling.
+#[inline]
+pub fn is_revolved_stock_form(form: &str) -> bool {
+    matches!(
+        form,
+        "revolved" | "revolved_blank" | "turned_blank" | "stepped_cylinder" | "stepped_bar"
+    )
+}
+
+/// Exact single-point axial mismatch reported when cross-checking upstream turned output
+/// against a downstream milling program's declared revolved blank.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StockMismatchPoint {
+    pub axial_mm: f64,
+    pub upstream_od_mm: f64,
+    pub expected_od_mm: f64,
+    pub upstream_id_mm: f64,
+    pub expected_id_mm: f64,
+    pub od_diff_mm: f64,
+    pub id_diff_mm: f64,
+}
+
+/// Result of cross-checking upstream finished lathe stock against downstream expected milling stock.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StockHandoffCheck {
+    pub source_stage_id: String,
+    pub target_stage_id: String,
+    pub source_program: String,
+    pub target_program: String,
+    pub checked: bool,
+    pub matched: bool,
+    pub tolerance_mm: f64,
+    pub upstream_length_mm: f64,
+    pub expected_length_mm: Option<f64>,
+    pub length_deviation_mm: f64,
+    pub max_od_deviation_mm: f64,
+    pub max_id_deviation_mm: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mismatches: Vec<StockMismatchPoint>,
+}
+
+/// Canonical stepped revolved workpiece blank (Turn -> Mill handoff or standalone VMC stock).
+///
+/// Axial coordinate `u` spans `[0.0, length_mm]` from the `-axis` end (`z_min_mm`) to the
+/// `+axis` end (`z_max_mm`). `od_bins` and `id_bins` hold uniform radial samples `(r_mm)` at
+/// `n = od_bins.len()` stations across `[0.0, length_mm]`, preserving sharp vertical shoulders,
+/// grooves, tapers, and circular arcs with sub-millimeter accuracy.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RevolvedBlankSpec {
+    /// Symmetry axis in canonical Op 1 milling frame: `'x'`, `'y'`, or `'z'`.
+    pub axis: char,
+    /// Original lathe axial minimum Z (mm).
+    pub z_min_mm: f64,
+    /// Original lathe axial maximum Z (mm).
+    pub z_max_mm: f64,
+    /// Total axial length `z_max_mm - z_min_mm` (mm).
+    pub length_mm: f64,
+    /// Maximum outer diameter across the entire revolved profile (mm).
+    pub max_od_mm: f64,
+    /// Uniform axial stations in `[0.0, length_mm]`.
+    pub u_bins: Vec<f64>,
+    /// Outer radius (mm) at each station in `u_bins`.
+    pub od_r: Vec<f64>,
+    /// Inner bore radius (mm) at each station in `u_bins` (`0.0` where solid).
+    pub id_r: Vec<f64>,
+    /// Optional upstream turning program name for traceability.
+    pub from_program: Option<String>,
+}
+
+impl RevolvedBlankSpec {
+    /// Axis-aligned bounding box `(sx, sy, sz)` in canonical Op 1 milling coordinates.
+    pub fn bounding_box_dims(&self) -> (f64, f64, f64) {
+        let l = self.length_mm.max(1.0);
+        let d = self.max_od_mm.max(1.0);
+        match self.axis {
+            'y' => (d, l, d),
+            'z' => (d, d, l),
+            _ => (l, d, d),
+        }
+    }
+
+    /// Flip the revolved blank end-for-end along its symmetry axis (`u -> length_mm - u`).
+    pub fn flipped_axial(&self) -> Self {
+        let mut od_r = self.od_r.clone();
+        let mut id_r = self.id_r.clone();
+        od_r.reverse();
+        id_r.reverse();
+        Self {
+            axis: self.axis,
+            z_min_mm: self.z_min_mm,
+            z_max_mm: self.z_max_mm,
+            length_mm: self.length_mm,
+            max_od_mm: self.max_od_mm,
+            u_bins: self.u_bins.clone(),
+            od_r,
+            id_r,
+            from_program: self.from_program.clone(),
+        }
+    }
+
+    /// Re-orient the revolved blank onto a target symmetry axis (`'x'`, `'y'`, or `'z'`).
+    pub fn with_axis(&self, axis: char) -> Self {
+        let mut out = self.clone();
+        out.axis = match axis.to_ascii_lowercase() {
+            'y' => 'y',
+            'z' => 'z',
+            _ => 'x',
+        };
+        out
+    }
+
+    /// Sample `(od_r_mm, id_r_mm)` at axial coordinate `u in [0.0, length_mm]`.
+    /// Returns `(0.0, 0.0)` outside `[0.0, length_mm]`.
+    pub fn radii_at_u(&self, u: f64) -> (f64, f64) {
+        let n = self.u_bins.len();
+        if n == 0 || u < -1e-4 || u > self.length_mm + 1e-4 {
+            return (0.0, 0.0);
+        }
+        if n == 1 {
+            return (self.od_r[0], self.id_r[0]);
+        }
+        let u_clamped = u.clamp(0.0, self.length_mm);
+        let step = self.length_mm / ((n - 1) as f64);
+        if step <= 1e-9 {
+            return (self.od_r[0], self.id_r[0]);
+        }
+        let f = (u_clamped / step).clamp(0.0, (n - 1) as f64);
+        let i0 = (f.floor() as usize).min(n - 1);
+        let i1 = (i0 + 1).min(n - 1);
+        let t = f - (i0 as f64);
+        // Preserve sharp vertical steps cleanly (if jump > 2*step, snap at midpoint instead of smearing).
+        let od = if (self.od_r[i1] - self.od_r[i0]).abs() > step * 2.5 {
+            if t < 0.5 { self.od_r[i0] } else { self.od_r[i1] }
+        } else {
+            self.od_r[i0] + (self.od_r[i1] - self.od_r[i0]) * t
+        };
+        let id = if (self.id_r[i1] - self.id_r[i0]).abs() > step * 2.5 {
+            if t < 0.5 { self.id_r[i0] } else { self.id_r[i1] }
+        } else {
+            self.id_r[i0] + (self.id_r[i1] - self.id_r[i0]) * t
+        };
+        (od.max(0.0), id.max(0.0).min(od.max(0.0)))
+    }
+
+    /// Build a `RevolvedBlankSpec` directly from a finished lathe simulation's binned `(z_bins, od_r, id_r)`,
+    /// automatically trimming empty air bins (e.g. beyond parting kerf or chuck stub).
+    pub fn from_lathe_bins(
+        z_bins: &[f64],
+        od_r: &[f64],
+        id_r: &[f64],
+        axis: char,
+        from_program: Option<String>,
+    ) -> Option<Self> {
+        let n = z_bins.len().min(od_r.len()).min(id_r.len());
+        if n < 2 {
+            return None;
+        }
+        // Find contiguous solid span (take the frontmost solid piece if parted off so we hand off the finished part,
+        // not the leftover chuck bar stub!).
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        let mut run_start: Option<usize> = None;
+        for i in 0..n {
+            let solid = od_r[i] - id_r[i] > 0.05 && od_r[i] > 0.1;
+            if solid && run_start.is_none() {
+                run_start = Some(i);
+            } else if !solid {
+                if let Some(s) = run_start.take() {
+                    runs.push((s, i - 1));
+                }
+            }
+        }
+        if let Some(s) = run_start {
+            runs.push((s, n - 1));
+        }
+        let (i_lo, i_hi) = *runs.last()?;
+        if i_hi <= i_lo {
+            return None;
+        }
+        // Each lathe Z bin represents a cell centered at `z_bins[i]` of width `dz`, so the true
+        // physical solid span extends half a bin past the outermost solid bin centers.
+        let dz = if n >= 2 {
+            ((z_bins[n - 1] - z_bins[0]).abs() / ((n - 1) as f64)).max(0.0)
+        } else {
+            0.0
+        };
+        let z_min_mm = z_bins[i_lo] - 0.5 * dz;
+        let z_max_mm = z_bins[i_hi] + 0.5 * dz;
+        let length_mm = (z_max_mm - z_min_mm).abs();
+        if length_mm < 0.5 {
+            return None;
+        }
+
+        // Resample onto a clean uniform grid (0.25mm nominal spacing, 64..600 bins)
+        let out_n = ((length_mm / 0.25).ceil() as usize).clamp(64, 600);
+        let mut u_bins = Vec::with_capacity(out_n);
+        let mut out_od = Vec::with_capacity(out_n);
+        let mut out_id = Vec::with_capacity(out_n);
+        let mut max_r = 0.0f64;
+
+        let src_z = &z_bins[i_lo..=i_hi];
+        let src_od = &od_r[i_lo..=i_hi];
+        let src_id = &id_r[i_lo..=i_hi];
+        let src_len = src_z.len();
+
+        for k in 0..out_n {
+            let u = length_mm * (k as f64) / ((out_n - 1) as f64);
+            let z = z_min_mm + u;
+            // Binary search in monotonically increasing src_z
+            let pos = src_z.partition_point(|&zv| zv < z);
+            let (od_val, id_val) = if pos == 0 {
+                (src_od[0], src_id[0])
+            } else if pos >= src_len {
+                (src_od[src_len - 1], src_id[src_len - 1])
+            } else {
+                let z0 = src_z[pos - 1];
+                let z1 = src_z[pos];
+                let t = if (z1 - z0).abs() > 1e-9 {
+                    ((z - z0) / (z1 - z0)).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let o = src_od[pos - 1] + (src_od[pos] - src_od[pos - 1]) * t;
+                let idv = src_id[pos - 1] + (src_id[pos] - src_id[pos - 1]) * t;
+                (o, idv)
+            };
+            max_r = max_r.max(od_val);
+            u_bins.push(u);
+            out_od.push(od_val.max(0.0));
+            out_id.push(id_val.max(0.0).min(od_val.max(0.0)));
+        }
+        if max_r < 0.2 {
+            return None;
+        }
+        Some(Self {
+            axis: match axis.to_ascii_lowercase() {
+                'y' => 'y',
+                'z' => 'z',
+                _ => 'x',
+            },
+            z_min_mm,
+            z_max_mm,
+            length_mm,
+            max_od_mm: max_r * 2.0,
+            u_bins,
+            od_r: out_od,
+            id_r: out_id,
+            from_program,
+        })
+    }
+
+    /// Build a `RevolvedBlankSpec` from a ClearNC OD `EvaluatedProfile` and optional ID `EvaluatedProfile`
+    /// (plus optional constant `pre_bore_mm`).
+    pub fn from_profiles(
+        od_prof: &crate::expander::EvaluatedProfile,
+        id_prof: Option<&crate::expander::EvaluatedProfile>,
+        pre_bore_mm: f64,
+        axis: char,
+        from_program: Option<String>,
+    ) -> Option<Self> {
+        let od_poly = crate::lathe_path::polyline(&crate::lathe_path::explicit(od_prof));
+        if od_poly.len() < 2 {
+            return None;
+        }
+        let mut z_min = f64::INFINITY;
+        let mut z_max = f64::NEG_INFINITY;
+        let mut max_r = 0.0f64;
+        for p in &od_poly {
+            z_min = z_min.min(p.z);
+            z_max = z_max.max(p.z);
+            max_r = max_r.max(p.r);
+        }
+        let length_mm = z_max - z_min;
+        if !length_mm.is_finite() || length_mm < 0.5 || max_r < 0.2 {
+            return None;
+        }
+
+        let id_poly = id_prof
+            .map(|ip| crate::lathe_path::polyline(&crate::lathe_path::explicit(ip)))
+            .unwrap_or_default();
+
+        // Sample outer radius envelope at axial Z across all non-vertical segments of `poly`
+        let sample_envelope = |poly: &[crate::lathe_path::P], z: f64, take_max: bool| -> Option<f64> {
+            let mut best: Option<f64> = None;
+            for w in poly.windows(2) {
+                let (a, b) = (w[0], w[1]);
+                let za = a.z.min(b.z);
+                let zb = a.z.max(b.z);
+                if z < za - 1e-4 || z > zb + 1e-4 {
+                    continue;
+                }
+                let r_here = if (b.z - a.z).abs() < 1e-6 {
+                    if take_max { a.r.max(b.r) } else { a.r.min(b.r) }
+                } else {
+                    let t = ((z - a.z) / (b.z - a.z)).clamp(0.0, 1.0);
+                    a.r + (b.r - a.r) * t
+                };
+                best = Some(match best {
+                    None => r_here,
+                    Some(prev) => if take_max { prev.max(r_here) } else { prev.min(r_here) },
+                });
+            }
+            best
+        };
+
+        let out_n = ((length_mm / 0.25).ceil() as usize).clamp(64, 600);
+        let mut u_bins = Vec::with_capacity(out_n);
+        let mut out_od = Vec::with_capacity(out_n);
+        let mut out_id = Vec::with_capacity(out_n);
+        let const_bore_r = (pre_bore_mm * 0.5).max(0.0);
+
+        for k in 0..out_n {
+            let u = length_mm * (k as f64) / ((out_n - 1) as f64);
+            let z = z_min + u;
+            // For OD profiles, grooves/steps drop inward; taking the minimum positive non-zero radius
+            // on non-vertical segments handles front/back face lines cleanly while preserving recessed grooves.
+            let mut od_r = 0.0f64;
+            let mut has_nonvert = false;
+            let mut min_nonvert = f64::INFINITY;
+            for w in od_poly.windows(2) {
+                let (a, b) = (w[0], w[1]);
+                if (b.z - a.z).abs() < 1e-5 {
+                    continue;
+                }
+                let za = a.z.min(b.z);
+                let zb = a.z.max(b.z);
+                if z >= za - 1e-4 && z <= zb + 1e-4 {
+                    let t = ((z - a.z) / (b.z - a.z)).clamp(0.0, 1.0);
+                    let r_here = a.r + (b.r - a.r) * t;
+                    has_nonvert = true;
+                    min_nonvert = min_nonvert.min(r_here);
+                }
+            }
+            if has_nonvert && min_nonvert.is_finite() {
+                od_r = min_nonvert.max(0.0);
+            } else if let Some(r_any) = sample_envelope(&od_poly, z, true) {
+                od_r = r_any.max(0.0);
+            }
+
+            let id_r = if id_poly.len() >= 2 {
+                let mut max_id = const_bore_r;
+                for w in id_poly.windows(2) {
+                    let (a, b) = (w[0], w[1]);
+                    if (b.z - a.z).abs() < 1e-5 {
+                        continue;
+                    }
+                    let za = a.z.min(b.z);
+                    let zb = a.z.max(b.z);
+                    if z >= za - 1e-4 && z <= zb + 1e-4 {
+                        let t = ((z - a.z) / (b.z - a.z)).clamp(0.0, 1.0);
+                        max_id = max_id.max(a.r + (b.r - a.r) * t);
+                    }
+                }
+                max_id.min(od_r)
+            } else {
+                const_bore_r.min(od_r)
+            };
+
+            u_bins.push(u);
+            out_od.push(od_r);
+            out_id.push(id_r.max(0.0));
+        }
+
+        Some(Self {
+            axis: match axis.to_ascii_lowercase() {
+                'y' => 'y',
+                'z' => 'z',
+                _ => 'x',
+            },
+            z_min_mm: z_min,
+            z_max_mm: z_max,
+            length_mm,
+            max_od_mm: max_r * 2.0,
+            u_bins,
+            od_r: out_od,
+            id_r: out_id,
+            from_program,
+        })
+    }
+
+    /// Cross-check this upstream finished blank against an expected downstream blank (`expected`)
+    /// within `tolerance_mm` (comparing both straight and axially-flipped alignments if needed,
+    /// using the exact alignment specified).
+    pub fn compare_with(
+        &self,
+        expected: &RevolvedBlankSpec,
+        source_stage_id: &str,
+        target_stage_id: &str,
+        source_program: &str,
+        target_program: &str,
+        tolerance_mm: f64,
+    ) -> StockHandoffCheck {
+        let tol = tolerance_mm.max(0.02);
+        let len_dev = (self.length_mm - expected.length_mm).abs();
+        let cmp_len = self.length_mm.min(expected.length_mm);
+        let samples = 48usize;
+        let mut max_od_dev = 0.0f64;
+        let mut max_id_dev = 0.0f64;
+        let mut mismatches: Vec<StockMismatchPoint> = Vec::new();
+        // Skip extreme end-face shoulder transition tolerance (0.5mm inset at ends)
+        let inset = (cmp_len * 0.02).min(0.5);
+        // Allow small axial quantization slop around vertical 90° shoulders (e.g. lathe bin width)
+        // so matching stepped profiles don't false-alarm on sub-millimeter bin edges while real
+        // diameter errors or shifted shoulders are still caught accurately.
+        let axial_slop = tol.max(0.55);
+        for k in 0..=samples {
+            let u = inset + ((cmp_len - 2.0 * inset).max(0.0)) * (k as f64) / (samples as f64);
+            let (up_od_r, up_id_r) = self.radii_at_u(u);
+            let (ex_od_r, ex_id_r) = expected.radii_at_u(u);
+            let mut od_diff = (up_od_r - ex_od_r).abs() * 2.0;
+            let mut id_diff = (up_id_r - ex_id_r).abs() * 2.0;
+            if od_diff > tol || id_diff > tol {
+                for &du in &[-axial_slop, -0.5 * axial_slop, 0.5 * axial_slop, axial_slop] {
+                    let u_probe = (u + du).clamp(0.0, expected.length_mm);
+                    let (p_od_r, p_id_r) = expected.radii_at_u(u_probe);
+                    od_diff = od_diff.min((up_od_r - p_od_r).abs() * 2.0);
+                    id_diff = id_diff.min((up_id_r - p_id_r).abs() * 2.0);
+                }
+            }
+            max_od_dev = max_od_dev.max(od_diff);
+            max_id_dev = max_id_dev.max(id_diff);
+            if (od_diff > tol || id_diff > tol) && mismatches.len() < 12 {
+                mismatches.push(StockMismatchPoint {
+                    axial_mm: (u * 100.0).round() / 100.0,
+                    upstream_od_mm: (up_od_r * 200.0).round() / 100.0,
+                    expected_od_mm: (ex_od_r * 200.0).round() / 100.0,
+                    upstream_id_mm: (up_id_r * 200.0).round() / 100.0,
+                    expected_id_mm: (ex_id_r * 200.0).round() / 100.0,
+                    od_diff_mm: (od_diff * 100.0).round() / 100.0,
+                    id_diff_mm: (id_diff * 100.0).round() / 100.0,
+                });
+            }
+        }
+        let mut warnings = Vec::new();
+        if len_dev > tol {
+            warnings.push(format!(
+                "Turned blank length ({:.2}mm) differs from downstream expected blank length ({:.2}mm) by {:.2}mm (tol {:.2}mm).",
+                self.length_mm, expected.length_mm, len_dev, tol
+            ));
+        }
+        if max_od_dev > tol {
+            warnings.push(format!(
+                "Turned OD deviates from downstream expected revolved blank by up to {:.2}mm (tol {:.2}mm).",
+                max_od_dev, tol
+            ));
+        }
+        if max_id_dev > tol {
+            warnings.push(format!(
+                "Turned ID bore deviates from downstream expected revolved blank by up to {:.2}mm (tol {:.2}mm).",
+                max_id_dev, tol
+            ));
+        }
+        let matched = len_dev <= tol && max_od_dev <= tol && max_id_dev <= tol;
+        StockHandoffCheck {
+            source_stage_id: source_stage_id.to_string(),
+            target_stage_id: target_stage_id.to_string(),
+            source_program: source_program.to_string(),
+            target_program: target_program.to_string(),
+            checked: true,
+            matched,
+            tolerance_mm: tol,
+            upstream_length_mm: (self.length_mm * 100.0).round() / 100.0,
+            expected_length_mm: Some((expected.length_mm * 100.0).round() / 100.0),
+            length_deviation_mm: (len_dev * 100.0).round() / 100.0,
+            max_od_deviation_mm: (max_od_dev * 100.0).round() / 100.0,
+            max_id_deviation_mm: (max_id_dev * 100.0).round() / 100.0,
+            warnings,
+            mismatches,
+        }
+    }
+}
+
+/// Extract a declared stepped revolved blank from `prog.stock` + `prog.profiles` if present.
+pub fn extract_revolved_stock(prog: &crate::expander::ExpandedProgram) -> Option<RevolvedBlankSpec> {
+    let form = prog.stock.get("form").and_then(EvalVal::as_str).unwrap_or("");
+    let prof_name = prog
+        .stock
+        .get("profile")
+        .or_else(|| prog.stock.get("od_profile"))
+        .and_then(EvalVal::as_str);
+    if !is_revolved_stock_form(form) && prof_name.is_none() {
+        return None;
+    }
+    let pname = prof_name?;
+    let od_prof = prog.profiles.get(pname)?;
+    let bore_prof = prog
+        .stock
+        .get("bore_profile")
+        .or_else(|| prog.stock.get("id_profile"))
+        .and_then(EvalVal::as_str)
+        .and_then(|bn| prog.profiles.get(bn));
+    let pre_bore = stock_len_or_dia(
+        prog.stock
+            .get("pre_bore")
+            .or_else(|| prog.stock.get("id"))
+            .or_else(|| prog.stock.get("bore")),
+    )
+    .unwrap_or(0.0);
+    let axis = prog
+        .stock
+        .get("axis")
+        .and_then(EvalVal::as_str)
+        .and_then(|s| s.trim().chars().next())
+        .map(|c| c.to_ascii_lowercase())
+        .or_else(|| {
+            prog.stock
+                .get("orientation")
+                .and_then(EvalVal::as_str)
+                .map(|o| {
+                    if o.contains("_y") {
+                        'y'
+                    } else if o.contains("_z") {
+                        'z'
+                    } else {
+                        'x'
+                    }
+                })
+        })
+        .unwrap_or('x');
+    let from_program = prog
+        .stock
+        .get("from_program")
+        .and_then(EvalVal::as_str)
+        .map(str::to_string);
+    RevolvedBlankSpec::from_profiles(od_prof, bore_prof, pre_bore, axis, from_program)
 }
 
 // ============================================================================

@@ -247,23 +247,69 @@ fn build_stock_summary(prog: &ExpandedProgram) -> StockSetupSummary {
         }
     }
     let od = eval_mm(prog.stock.get("od").or_else(|| prog.stock.get("dia"))).map(r3);
-    let id = eval_mm(prog.stock.get("id").or_else(|| prog.stock.get("bore_dia"))).map(r3);
-    let len = eval_mm(prog.stock.get("length").or_else(|| prog.stock.get("len"))).map(r3);
+    let id = eval_mm(
+        prog.stock
+            .get("id")
+            .or_else(|| prog.stock.get("pre_bore"))
+            .or_else(|| prog.stock.get("bore_dia"))
+            .or_else(|| prog.stock.get("bore")),
+    )
+    .map(r3);
+    let len = eval_mm(
+        prog.stock
+            .get("length")
+            .or_else(|| prog.stock.get("thickness"))
+            .or_else(|| prog.stock.get("stick_out"))
+            .or_else(|| prog.stock.get("len")),
+    )
+    .map(r3);
 
+    let is_blank = crate::turning_geom::is_round_blank_form(&form);
+    if let Some(rev) = crate::turning_geom::extract_revolved_stock(prog) {
+        let from_note = rev
+            .from_program
+            .as_deref()
+            .map(|fp| format!(" (from {fp})"))
+            .unwrap_or_default();
+        let (sx_r, sy_r, sz_r) = rev.bounding_box_dims();
+        return StockSetupSummary {
+            form: "revolved".to_string(),
+            size_x_mm: Some(r3(sx_r)),
+            size_y_mm: Some(r3(sy_r)),
+            size_z_mm: Some(r3(sz_r)),
+            od_mm: Some(r3(rev.max_od_mm)),
+            id_mm: id,
+            length_mm: Some(r3(rev.length_mm)),
+            summary: format!(
+                "revolved stepped blank (axis {}) max OD {:.1} mm x L {:.1} mm{}",
+                rev.axis.to_ascii_uppercase(),
+                rev.max_od_mm,
+                rev.length_mm,
+                from_note
+            ),
+        };
+    }
+    let form_lbl = if is_blank {
+        format!("{form} (cut disc blank)")
+    } else {
+        form.clone()
+    };
     let summary = match (sx, sy, sz, od, id, len) {
         (Some(x), Some(y), Some(z), _, _, _) => {
-            format!("{form} {x:.1} x {y:.1} x {z:.1} mm")
+            format!("{form_lbl} {x:.1} x {y:.1} x {z:.1} mm")
         }
         (_, _, _, Some(d), Some(bi), Some(l)) if bi > 0.0 => {
-            format!("{form} OD {d:.1} mm x ID {bi:.1} mm x L {l:.1} mm")
+            let dim_lbl = if is_blank { "T" } else { "L" };
+            format!("{form_lbl} OD {d:.1} mm x ID {bi:.1} mm x {dim_lbl} {l:.1} mm")
         }
         (_, _, _, Some(d), _, Some(l)) => {
-            format!("{form} OD {d:.1} mm x L {l:.1} mm")
+            let dim_lbl = if is_blank { "T" } else { "L" };
+            format!("{form_lbl} OD {d:.1} mm x {dim_lbl} {l:.1} mm")
         }
         (_, _, _, Some(d), _, None) => {
-            format!("{form} OD {d:.1} mm")
+            format!("{form_lbl} OD {d:.1} mm")
         }
-        _ => form.clone(),
+        _ => form_lbl,
     };
 
     StockSetupSummary {

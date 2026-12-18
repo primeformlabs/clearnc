@@ -3010,13 +3010,16 @@ fn expand_expected_lathe_events(
                     } else {
                         ThreadCycleMode::G92
                     };
+                    let taper = mv.meta["taper_mm"].as_f64().unwrap_or(0.0);
                     if is_okuma {
                         let total_rad_depth = mv.meta["pass_depths_mm"]
                             .as_array()
                             .and_then(|arr| arr.last())
                             .and_then(|v| v.as_f64())
                             .unwrap_or(0.6134 * pitch);
-                        let okuma_final_dia = major - 2.0 * total_rad_depth;
+                        let okuma_final_dia = mv.meta["final_dia_mm"]
+                            .as_f64()
+                            .unwrap_or(major - 2.0 * total_rad_depth);
                         out.push(LatheReplayEvent::ThreadPass {
                             line: mv.source_line,
                             dia: okuma_final_dia,
@@ -3058,9 +3061,14 @@ fn expand_expected_lathe_events(
                                             });
                                         }
                                     }
+                                    let start_pass_dia = if taper.abs() > 1e-6 {
+                                        (pass_dia + 2.0 * taper).max(0.2)
+                                    } else {
+                                        pass_dia
+                                    };
                                     out.push(LatheReplayEvent::Rapid {
                                         line: mv.source_line,
-                                        dia: pass_dia,
+                                        dia: start_pass_dia,
                                         z: zp,
                                     });
                                     out.push(LatheReplayEvent::ThreadPass {

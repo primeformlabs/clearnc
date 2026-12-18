@@ -558,6 +558,28 @@ pub struct LatheThreadZone {
     pub thread_depth_mm: f64,
     pub chamfer_tenths: i64,
     pub tip_offset_mm: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub form: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hand: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taper_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flank_angle_deg: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LatheKnurlZone {
+    pub step_index: usize,
+    pub after_segment: usize,
+    pub pattern: String,
+    pub side: String,
+    pub z_start_mm: f64,
+    pub z_end_mm: f64,
+    pub dia_mm: f64,
+    pub pitch_mm: f64,
+    pub depth_mm: f64,
+    pub mode: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -594,6 +616,8 @@ pub struct LatheSimData {
     pub step_snapshots: Vec<LatheStepSnapshot>,
     #[serde(default)]
     pub threads: Vec<LatheThreadZone>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub knurls: Vec<LatheKnurlZone>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1551,12 +1575,29 @@ pub fn simulate_program_with_lathe_context(
     controller: Option<&str>,
     lathe_post: Option<&crate::motion::LathePostOptions>,
 ) -> SimulationResult {
+    simulate_program_with_upstream_revolved(prog, plan, res, controller, lathe_post, None)
+}
+
+/// Simulate a compiled program with an optional upstream stepped revolved blank (`Turn -> Mill`
+/// stock handoff). When `upstream_revolved` is `Some`, a downstream `mill_3axis` program starts
+/// its 3D volumetric carving and heightfield directly from that exact turned workpiece.
+pub fn simulate_program_with_upstream_revolved(
+    prog: &ExpandedProgram,
+    plan: &MotionPlan,
+    res: SimResolution,
+    controller: Option<&str>,
+    lathe_post: Option<&crate::motion::LathePostOptions>,
+    upstream_revolved: Option<&crate::turning_geom::RevolvedBlankSpec>,
+) -> SimulationResult {
     let tools = build_tool_info(prog);
     let mut all_collisions = Vec::new();
     let mut setups = Vec::new();
     let mut finished_mill: HashMap<usize, FinishedMillSetupGeom> = HashMap::new();
     let mut published_mill_datums: HashMap<String, PublishedDatumGeom> = HashMap::new();
     let mut finished_lathe: HashMap<usize, (usize, FinishedLatheSetupState)> = HashMap::new();
+    let active_revolved: Option<crate::turning_geom::RevolvedBlankSpec> = upstream_revolved
+        .cloned()
+        .or_else(|| crate::turning_geom::extract_revolved_stock(prog));
     let lathe_machine = if prog.flavor == "lathe" {
         let ctrl_id = controller.unwrap_or("syntec_22ta");
         crate::machines::resolve_machine_for_flavor(ctrl_id, "lathe").ok()
@@ -1604,7 +1645,11 @@ pub fn simulate_program_with_lathe_context(
         && !has_same_side_reclamp
         && !is_poly_stock;
     let mut vol_block: Option<crate::volumetric_mill3::VolumetricBlock3D> =
-        if prog.flavor == "mill_3axis"
+        if prog.flavor == "mill_3axis" && active_revolved.is_some() {
+            active_revolved
+                .as_ref()
+                .and_then(|rev| crate::volumetric_mill3::VolumetricBlock3D::new_revolved(rev, res))
+        } else if prog.flavor == "mill_3axis"
             && (has_tslot_undercut || (plan.setups.len() >= 2 && !is_pure_two_sided_z_flip))
         {
             let is_cyl_x = prog
@@ -1681,6 +1726,7 @@ pub fn simulate_program_with_lathe_context(
                 &published_mill_datums,
                 resolved_ori,
                 has_side_setup,
+                active_revolved.as_ref(),
                 vol_block.as_mut(),
                 &mut faced_by_face,
                 &mut all_collisions,
@@ -1800,8 +1846,11 @@ pub(crate) fn build_tool_info(prog: &ExpandedProgram) -> BTreeMap<String, SimToo
             .or_else(|| {
                 tf.get("spec")
                     .and_then(EvalVal::as_str)
-                    .and_then(crate::validator::parse_iso_metric)
-                    .map(|(d, _)| d)
+                    .and_then(|s| {
+                        crate::validator::parse_iso_metric(s)
+                            .map(|(d, _)| d)
+                            .or_else(|| crate::turning_geom::parse_thread_spec(s).map(|t| t.major_dia_mm))
+                    })
             })
             .map(r2);
         let flute_len_mm = q_val(tf.get("flute_len"), &[Dimension::Length]).map(r2);
@@ -1919,7 +1968,10 @@ fn simulate_lathe_setup(
     let stick_out = q_val(prog.stock.get("stick_out"), &[Dimension::Length])
         .or_else(|| {
             q_val(
-                prog.stock.get("length").or_else(|| prog.stock.get("len")),
+                prog.stock
+                    .get("length")
+                    .or_else(|| prog.stock.get("thickness"))
+                    .or_else(|| prog.stock.get("len")),
                 &[Dimension::Length],
             )
         })
@@ -1927,13 +1979,20 @@ fn simulate_lathe_setup(
     let jaw_face_z = q_val(exp_setup.workholding.get("jaw_face_z"), &[Dimension::Length]);
     let declared_grip_len = q_val(exp_setup.workholding.get("grip_len"), &[Dimension::Length]);
     let jaw_margin = q_val(exp_setup.safety.get("jaw_margin"), &[Dimension::Length]).unwrap_or(2.0);
+    let is_between_centers = exp_setup
+        .workholding
+        .get("chuck")
+        .or_else(|| exp_setup.workholding.get("type"))
+        .and_then(EvalVal::as_str)
+        == Some("between_centers");
     let tailstock_initial_active = exp_setup
         .workholding
         .get("tailstock_active")
         .and_then(EvalVal::as_bool)
-        .unwrap_or(false);
+        .unwrap_or(is_between_centers);
     let mut tailstock_active = tailstock_initial_active;
-    let mut tailstock_center_z = q_val(exp_setup.workholding.get("tailstock_center_z"), &[Dimension::Length]);
+    let mut tailstock_center_z = q_val(exp_setup.workholding.get("tailstock_center_z"), &[Dimension::Length])
+        .or_else(|| if tailstock_initial_active { Some(8.0) } else { None });
     let default_lathe_post = crate::motion::LathePostOptions::default();
     let eff_lathe_post = lathe_post.unwrap_or(&default_lathe_post);
     let z_zero_mode = crate::validator::resolve_lathe_z_zero(exp_setup);
@@ -2215,6 +2274,7 @@ fn simulate_lathe_setup(
     let mut segments: Vec<SimSegment> = Vec::new();
     let mut step_snapshots: Vec<LatheStepSnapshot> = Vec::new();
     let mut threads: Vec<LatheThreadZone> = Vec::new();
+    let mut knurls: Vec<LatheKnurlZone> = Vec::new();
     let mut tailstock_events: Vec<TailstockSimEvent> = Vec::new();
     let mut seen_collisions: HashSet<(usize, usize, String)> = HashSet::new();
 
@@ -2591,7 +2651,8 @@ fn simulate_lathe_setup(
             let tip_off = mv.meta["tip_offset_mm"]
                 .as_f64()
                 .unwrap_or_else(|| if side == "id" { (2.0 * pitch).max(2.0) } else { (1.5 * pitch).max(1.5) });
-            next_z - tip_off
+            let z_start_m = mv.meta["z_start_mm"].as_f64().unwrap_or(next_z);
+            z_start_m.min(next_z) - tip_off
         } else {
             next_z
         };
@@ -2848,6 +2909,24 @@ fn simulate_lathe_setup(
                             }
                         }
                     }
+                    "knurl" => {
+                        if let Some(kz) = mv.meta.get("knurl_zone") {
+                            let zs = kz["z_start_mm"].as_f64().unwrap_or(cur_z);
+                            let ze = kz["z_end_mm"].as_f64().unwrap_or(next_z);
+                            knurls.push(LatheKnurlZone {
+                                step_index: mv.step_index,
+                                after_segment: seg_idx,
+                                pattern: kz["pattern"].as_str().unwrap_or("diamond").to_string(),
+                                side: kz["side"].as_str().unwrap_or("od").to_string(),
+                                z_start_mm: r2(zs.max(ze)),
+                                z_end_mm: r2(zs.min(ze)),
+                                dia_mm: r2(kz["dia_mm"].as_f64().unwrap_or(next_dia)),
+                                pitch_mm: r2(kz["pitch_mm"].as_f64().unwrap_or(0.8)),
+                                depth_mm: r2(kz["depth_mm"].as_f64().unwrap_or(0.35)),
+                                mode: kz["mode"].as_str().unwrap_or("form").to_string(),
+                            });
+                        }
+                    }
                     "bore_rough" | "bore_finish" => {
                         let za = cur_z.min(next_z);
                         let zb = cur_z.max(next_z);
@@ -2989,22 +3068,28 @@ fn simulate_lathe_setup(
                     .as_str()
                     .unwrap_or(if side == "id" { "6H" } else { "6g" })
                     .to_string();
+                let form_str = mv.meta["form"].as_str().map(str::to_string);
+                let hand_str = mv.meta["hand"].as_str().map(str::to_string);
+                let taper_mm = mv.meta["taper_mm"].as_f64().filter(|v| v.abs() > 1e-6);
+                let flank_angle_deg = mv.meta["flank_angle_deg"].as_f64();
                 let major_r = major / 2.0;
                 let minor_r = minor / 2.0;
+                let cut_toward_chuck = z_e <= raw_z_s;
 
-                // Check tailstock clearance at actual synchronized lead-in Z (z_start + run_in)
+                // Check tailstock clearance at actual synchronized lead-in Z
+                let frontmost_z = lead_z.max(z_e);
                 if tailstock_active {
                     if let Some(tz) = tailstock_center_z {
-                        if lead_z >= tz - 0.05 {
+                        if frontmost_z >= tz - 0.05 {
                             push_collision(
                                 "CNC-SIM02",
                                 "workholding_collision",
                                 format!(
                                     "Threading lead-in Z={:.2}mm (with run-in before Z={:.2}mm) collides with active tailstock at Z={:.2}mm.",
-                                    lead_z, raw_z_s, tz
+                                    frontmost_z, raw_z_s, tz
                                 ),
                                 major,
-                                lead_z,
+                                frontmost_z,
                             );
                         }
                     }
@@ -3024,9 +3109,9 @@ fn simulate_lathe_setup(
                 }
                 let shoulder_ref_r = major_r.max(blank_od_r);
 
-                // Check leading tip allowance ahead of z_end (`[z_end - tip_offset .. z_end]`)
-                // for OD shoulder / insufficient relief groove or ID blind-bore bottom collision
-                if tip_offset > 0.05 {
+                // Check leading tip allowance ahead of the chuck-side thread end (`[z_end - tip_offset .. z_end]`)
+                // when cutting toward the chuck (`z_e <= raw_z_s`).
+                if tip_offset > 0.05 && cut_toward_chuck {
                     let tip_z_lo = z_e - tip_offset + 0.05;
                     let tip_z_hi = z_e - bin_size.max(0.25);
                     if tip_z_lo <= tip_z_hi {
@@ -3133,6 +3218,10 @@ fn simulate_lathe_setup(
                     thread_depth_mm: r2(tdepth),
                     chamfer_tenths,
                     tip_offset_mm: r2(tip_offset),
+                    form: form_str,
+                    hand: hand_str,
+                    taper_mm: taper_mm.map(r2),
+                    flank_angle_deg: flank_angle_deg.map(r2),
                 });
             }
             _ => {}
@@ -3263,6 +3352,10 @@ fn simulate_lathe_setup(
                 resolution: res.as_str().into(),
                 stock_form: if stock_spec.is_hex_bar {
                     Some("hex_bar".to_string())
+                } else if stock_spec.is_round_blank {
+                    Some("round_blank".to_string())
+                } else if stock_spec.is_tube {
+                    Some("tube".to_string())
                 } else {
                     None
                 },
@@ -3296,6 +3389,7 @@ fn simulate_lathe_setup(
                 final_id_r: id_r.iter().map(|&v| r2(v)).collect(),
                 step_snapshots,
                 threads,
+                knurls,
             }),
             mill: None,
             mill5: None,
@@ -3332,6 +3426,7 @@ fn simulate_mill_setup(
     published_datums: &HashMap<String, PublishedDatumGeom>,
     resolved_ori: Option<&crate::motion::ResolvedSetupOrientation>,
     has_side_setup: bool,
+    active_revolved: Option<&crate::turning_geom::RevolvedBlankSpec>,
     mut vol_block: Option<&mut crate::volumetric_mill3::VolumetricBlock3D>,
     faced_by_face: &mut [f64; 6],
     all_collisions: &mut Vec<SimCollision>,
@@ -3372,8 +3467,15 @@ fn simulate_mill_setup(
 
     let datum_frame = crate::datum_frame::resolve_mill3_xy_datum(prog, exp_setup);
     let datum_shift = [datum_frame.shift_x, datum_frame.shift_y];
-    let (stock_min, stock_max, raw_stock_center) =
-        infer_mill_stock_box(prog, exp_setup, sm, prev_geom, Some(setup_rot), faced_by_face);
+    let (stock_min, stock_max, raw_stock_center) = infer_mill_stock_box(
+        prog,
+        exp_setup,
+        sm,
+        prev_geom,
+        Some(setup_rot),
+        faced_by_face,
+        active_revolved,
+    );
     let sx = (stock_max[0] - stock_min[0]).max(1.0);
     let sy = (stock_max[1] - stock_min[1]).max(1.0);
     let (nx, ny) = res.mill_grid_dims(sx, sy);
@@ -3898,6 +4000,68 @@ fn simulate_mill_setup(
                 if !heights[i].is_finite() || !bottom_z[i].is_finite() || heights[i] <= bottom_z[i] + 0.04 {
                     heights[i] = stock_min[2];
                     bottom_z[i] = stock_min[2];
+                }
+            }
+        }
+    } else if let Some(rev) = active_revolved {
+        // Stepped revolved blank (Turn -> Mill): initialize dual-heightfield [bottom_z, heights]
+        // from the exact outer cylindrical profile so air-cut, vise/V-block, and collision checks
+        // reflect the real stepped turned shaft diameters.
+        let z_mid = 0.5 * (stock_min[2] + stock_max[2]);
+        let x_mid = 0.5 * (stock_min[0] + stock_max[0]);
+        let y_mid = 0.5 * (stock_min[1] + stock_max[1]);
+        for iy in 0..ny {
+            let cy = stock_min[1] + (iy as f64 + 0.5) * dy;
+            let row = iy * nx;
+            for ix in 0..nx {
+                let cx = stock_min[0] + (ix as f64 + 0.5) * dx;
+                let idx = row + ix;
+                match rev.axis {
+                    'y' => {
+                        let u = cy - stock_min[1];
+                        let (od_r, _) = rev.radii_at_u(u);
+                        let dx_c = (cx - x_mid).abs();
+                        if od_r <= 0.05 || dx_c >= od_r {
+                            heights[idx] = stock_min[2];
+                            bottom_z[idx] = stock_min[2];
+                        } else {
+                            let dz = (od_r * od_r - dx_c * dx_c).max(0.0).sqrt();
+                            heights[idx] = (z_mid + dz).clamp(stock_min[2], stock_max[2]);
+                            bottom_z[idx] = (z_mid - dz).clamp(stock_min[2], stock_max[2]);
+                        }
+                    }
+                    'z' => {
+                        let r_xy = (cx - x_mid).hypot(cy - y_mid);
+                        let mut z_lo = f64::INFINITY;
+                        let mut z_hi = f64::NEG_INFINITY;
+                        for (k, &u) in rev.u_bins.iter().enumerate() {
+                            if r_xy <= rev.od_r[k] && (rev.id_r[k] <= 0.05 || r_xy >= rev.id_r[k]) {
+                                let z_val = stock_min[2] + u;
+                                z_lo = z_lo.min(z_val);
+                                z_hi = z_hi.max(z_val);
+                            }
+                        }
+                        if z_hi > z_lo + 0.04 {
+                            heights[idx] = z_hi.clamp(stock_min[2], stock_max[2]);
+                            bottom_z[idx] = z_lo.clamp(stock_min[2], stock_max[2]);
+                        } else {
+                            heights[idx] = stock_min[2];
+                            bottom_z[idx] = stock_min[2];
+                        }
+                    }
+                    _ => {
+                        let u = cx - stock_min[0];
+                        let (od_r, _) = rev.radii_at_u(u);
+                        let dy_c = (cy - y_mid).abs();
+                        if od_r <= 0.05 || dy_c >= od_r {
+                            heights[idx] = stock_min[2];
+                            bottom_z[idx] = stock_min[2];
+                        } else {
+                            let dz = (od_r * od_r - dy_c * dy_c).max(0.0).sqrt();
+                            heights[idx] = (z_mid + dz).clamp(stock_min[2], stock_max[2]);
+                            bottom_z[idx] = (z_mid - dz).clamp(stock_min[2], stock_max[2]);
+                        }
+                    }
                 }
             }
         }
@@ -6188,13 +6352,30 @@ fn simulate_mill_setup(
         .get("orientation")
         .and_then(EvalVal::as_str)
         .is_some_and(|o| o == "spindle_axis_along_x");
-    let (cad_stock_form, cad_stock_dia) = if is_cyl_x {
+    let mut inherited_outer = inherited_outer;
+    let stock_poly_for_cad = if active_revolved.is_none() {
+        extract_stock_polygon(prog)
+    } else {
+        None
+    };
+    let (cad_stock_form, cad_stock_dia) = if let Some(rev) = active_revolved {
+        ("revolved".to_string(), Some(r2(rev.max_od_mm)))
+    } else if is_cyl_x {
         let dia = q_val(
             exp_setup.workholding.get("clamp_on_dia"),
             &[Dimension::Length, Dimension::Diameter],
         )
         .unwrap_or_else(|| (stock_max[1] - stock_min[1]).abs());
         ("cylinder_x".to_string(), Some(r2(dia)))
+    } else if let Some(ref spoly) = stock_poly_for_cad {
+        if inherited_outer.is_none() && spoly.len() >= 3 {
+            let pts: Vec<[f64; 2]> = spoly
+                .iter()
+                .map(|&(px, py)| [r2(px + datum_shift[0]), r2(py + datum_shift[1])])
+                .collect();
+            inherited_outer = Some(CadContour2D::Polygon { pts });
+        }
+        ("polygon".to_string(), None)
     } else {
         ("block".to_string(), None)
     };
@@ -8655,6 +8836,7 @@ fn infer_mill_stock_box(
     prev_geom: Option<&FinishedMillSetupGeom>,
     setup_rot: Option<crate::motion::Mat3i>,
     faced_by_face: &[f64; 6],
+    active_revolved: Option<&crate::turning_geom::RevolvedBlankSpec>,
 ) -> ([f64; 3], [f64; 3], [f64; 3]) {
     let mut face_top: Option<f64> = q_val(exp_setup.workholding.get("_ms_max_initial_stock_z"), &[Dimension::Length])
         .filter(|&z| z > 0.0);
@@ -8683,7 +8865,14 @@ fn infer_mill_stock_box(
         }
     }
 
-    if let Some((sx, sy, sz)) = crate::motion::setup_stock_dims(prog, exp_setup, setup_rot) {
+    let resolved_dims = crate::motion::setup_stock_dims(prog, exp_setup, setup_rot).or_else(|| {
+        active_revolved.map(|rev| {
+            let rot = setup_rot
+                .unwrap_or_else(|| crate::motion::default_rotation_for_axis(&exp_setup.orientation));
+            crate::motion::setup_local_extents(rot, rev.bounding_box_dims())
+        })
+    });
+    if let Some((sx, sy, sz)) = resolved_dims {
         let z_top = face_top.or(op_z_top).unwrap_or(0.0).max(0.0);
         let rot = setup_rot
             .unwrap_or_else(|| crate::motion::default_rotation_for_axis(&exp_setup.orientation));
@@ -9774,6 +9963,15 @@ fn audit_vise_jaw_grip_contact(
 
 fn extract_stock_polygon(prog: &ExpandedProgram) -> Option<Vec<(f64, f64)>> {
     let form = prog.stock.get("form").and_then(EvalVal::as_str).unwrap_or("");
+    if let Some(cname) = prog.stock.get("contour").and_then(EvalVal::as_str) {
+        if let Some(c) = prog.contours.get(cname) {
+            if let Some(pts) = crate::geom2d::contour_to_polygon(c) {
+                if pts.len() >= 3 {
+                    return Some(pts);
+                }
+            }
+        }
+    }
     if form != "polygon" && !prog.stock.contains_key("points") && !prog.stock.contains_key("vertices") {
         return None;
     }

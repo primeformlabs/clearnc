@@ -707,6 +707,8 @@ fn has_block_or_poly_stock(prog: &ExpandedProgram) -> bool {
     matches!(prog.stock.get("size"), Some(EvalVal::Tuple(t)) if t.len() >= 2)
         || prog.stock.contains_key("points")
         || prog.stock.contains_key("vertices")
+        || prog.stock.contains_key("contour")
+        || crate::turning_geom::extract_revolved_stock(prog).is_some()
 }
 
 /// Extract `(canon_axis, canon_sign)` from a signed-permutation rotation matrix `rot`
@@ -745,6 +747,30 @@ fn raw_canonical_stock_bounds(prog: &ExpandedProgram) -> Option<([f64; 3], [f64;
                 [-sx * 0.5, -sy * 0.5, -sz * 0.5],
                 [sx * 0.5, sy * 0.5, sz * 0.5],
             ));
+        }
+    }
+    if let Some(rev) = crate::turning_geom::extract_revolved_stock(prog) {
+        let (sx, sy, sz) = rev.bounding_box_dims();
+        return Some((
+            [-sx * 0.5, -sy * 0.5, -sz * 0.5],
+            [sx * 0.5, sy * 0.5, sz * 0.5],
+        ));
+    }
+    if let Some(cname) = prog.stock.get("contour").and_then(EvalVal::as_str) {
+        if let Some(c) = prog.contours.get(cname) {
+            if let Some(pts) = crate::geom2d::contour_to_polygon(c) {
+                if let Some((x0, x1, y0, y1)) = polygon_bounds(&pts) {
+                    let sz = eval_mm(
+                        prog.stock
+                            .get("thickness")
+                            .or_else(|| prog.stock.get("height")),
+                    )
+                    .unwrap_or(25.0)
+                    .abs()
+                    .max(1.0);
+                    return Some(([x0, y0, -sz * 0.5], [x1, y1, sz * 0.5]));
+                }
+            }
         }
     }
     if let Some(poly_raw) = prog

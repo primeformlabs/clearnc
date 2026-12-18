@@ -16,7 +16,7 @@ use crate::units::Dimension;
 
 const LATHE_OPS: &[&str] = &[
     "face", "turn_rough", "turn_finish", "bore_rough", "bore_finish",
-    "groove", "thread", "center_drill", "drill", "ream", "tap",
+    "groove", "thread", "knurl", "center_drill", "drill", "ream", "tap",
     "corner_break", "part_off", "tailstock", "dwell", "raw_toolpath",
     "locate_datum", "bar_stop", "check_tool",
 ];
@@ -40,7 +40,7 @@ const MILL5_OPS: &[&str] = &[
 
 const MILLTURN_TURN_OPS: &[&str] = &[
     "face", "back_face", "turn_rough", "turn_finish", "bore_rough", "bore_finish",
-    "groove", "thread", "corner_break", "part_off",
+    "groove", "thread", "knurl", "corner_break", "part_off",
 ];
 
 const MILLTURN_MILL_OPS: &[&str] = &[
@@ -54,7 +54,7 @@ const MILLTURN_HOLE_OPS: &[&str] = &[
 ];
 
 const KNOWN_TOOL_TYPES: &[&str] = &[
-    "od_turn", "id_bore", "od_groove", "id_groove", "face_groove", "od_thread", "id_thread", "part_off",
+    "od_turn", "id_bore", "od_groove", "id_groove", "face_groove", "od_thread", "id_thread", "knurl", "part_off",
     "face_mill", "shell_mill", "fly_cutter",
     "flat_end_mill", "roughing_end_mill", "ball_end_mill", "bull_nose_end_mill", "bullnose_end_mill", "chamfer_mill",
     "engraver", "t_slot_cutter", "keyseat_cutter",
@@ -81,7 +81,8 @@ const STOCK_ALLOWED_KEYS: &[&str] = &[
     "length", "height", "thickness", "axis",
     "dovetail_height", "dovetail_angle", "allowance", "allowance_face", "allowance_top",
     "stick_out", "pre_bore", "bore", "from_program", "orientation", "part_length",
-    "top_z", "points", "vertices", "bulges", "pre_machined",
+    "top_z", "points", "vertices", "bulges", "contour", "profile", "od_profile",
+    "bore_profile", "id_profile", "pre_machined",
 ];
 
 const MACHINE_ALLOWED_KEYS: &[&str] = &[
@@ -100,7 +101,7 @@ const TOOL_ALLOWED_KEYS: &[&str] = &[
     "shank_dia", "neck_dia", "holder_dia", "holder_len", "holder_stages", "gauge_len", "center_cutting",
     "max_depth", "max_dia", "min_bore", "max_step_over", "spec", "lead_threads", "pitch", "teeth",
     "angle", "approach", "lead_angle", "tip_rad", "nose_rad", "corner_rad", "corner_radius", "lead_chamfer", "nose_comp", "tip_direction", "width",
-    "hand", "insert", "mounting", "form", "pitch_range", "tip_offset",
+    "hand", "insert", "mounting", "form", "pattern", "mode", "wheel_dia", "pitch_range", "tip_offset",
     "max_feed", "max_doc", "max_fz", "vc_min", "vc_max", "wiper", "high_feed",
     "material", "coolant_type",
     "ref_edge", "depth_ref", "comp_mode", "second_offset", "sub_spindle_offset", "length_ref",
@@ -144,9 +145,14 @@ pub(crate) fn allowed_op_keys(kind: &str) -> Option<&'static [&'static str]> {
             "edge_chamfer", "speed", "feed", "coolant",
         ]),
         "thread" => Some(&[
-            "tool", "side", "spec", "class", "z_start", "z_end", "run_in", "infeed", "infeed_angle",
+            "tool", "side", "spec", "class", "hand", "major_dia", "minor_dia", "pitch",
+            "thread_depth", "flank_angle", "z_start", "z_end", "run_in", "infeed", "infeed_angle",
             "angle", "first_pass", "min_pass", "spring_passes", "cycle", "chamfer", "finish_allowance",
             "taper", "speed", "coolant",
+        ]),
+        "knurl" => Some(&[
+            "tool", "side", "pattern", "mode", "pitch", "depth", "dia", "z_start", "z_end",
+            "dwell", "speed", "feed", "coolant",
         ]),
         "corner_break" => Some(&[
             "tool", "side", "at_dia", "dia", "at_z", "kind", "size", "speed", "feed", "coolant",
@@ -309,6 +315,7 @@ fn allowed_tool_types_for_op(op_kind: &str, op: &ExpandedOp) -> Option<&'static 
                 _ => Some(&["od_thread", "id_thread"]),
             }
         }
+        "knurl" => Some(&["knurl"]),
         "part_off" => Some(&["part_off"]),
         "corner_break" => Some(&["od_turn", "id_bore"]),
         "center_drill" => Some(&["center_drill", "spot_drill"]),
@@ -1303,8 +1310,10 @@ pub(crate) fn lathe_front_face_z(prog: &ExpandedProgram, setup: &ExpandedSetup) 
     if max_prof_z > 1e-3 {
         return max_prof_z;
     }
-    // 4. Fallback to stick_out or 50mm
+    // 4. Fallback to stick_out / length / thickness or 50mm
     q_val(prog.stock.get("stick_out"), &[Dimension::Length])
+        .or_else(|| q_val(prog.stock.get("length"), &[Dimension::Length]))
+        .or_else(|| q_val(prog.stock.get("thickness"), &[Dimension::Length]))
         .filter(|&v| v > 1e-3)
         .unwrap_or(50.0)
 }
@@ -1938,6 +1947,8 @@ pub(crate) fn lathe_flip_length_fallback(
         }
     }
     q_val(prog.stock.get("stick_out"), &[Dimension::Length])
+        .or_else(|| q_val(prog.stock.get("length"), &[Dimension::Length]))
+        .or_else(|| q_val(prog.stock.get("thickness"), &[Dimension::Length]))
         .filter(|&v| v > 1e-3)
         .map(|v| (v - op2_face_alw).max(0.5))
 }
@@ -4288,17 +4299,17 @@ fn validate_common_op(
                 .or_else(|| tool.get("spec"))
                 .and_then(EvalVal::as_str)
                 .unwrap_or("");
-            if parse_iso_metric(spec).is_none() {
+            if parse_iso_metric(spec).is_none() && turning_geom::parse_thread_spec(spec).is_none() {
                 report.add_error(
                     "CNC-U14",
                     "invalid_tap_spec",
                     format!(
-                        "Tap operation using tool '{tool_name}' requires a valid ISO metric thread spec (e.g. spec: \"M8x1.25\"), got '{spec}'."
+                        "Tap operation using tool '{tool_name}' requires a valid thread spec (e.g. \"M8x1.25\", \"1/4-20 UNC\", \"G1/2\", \"1/2-14 NPT\"), got '{spec}'."
                     ),
                     Some(op.span),
                     Some(s_title),
                     Some(st_title),
-                    Some("Declare `spec: \"M<dia>x<pitch>\"` on the rigid_tap tool."),
+                    Some("Declare a valid thread `spec` on the rigid_tap tool (ISO metric, UN, BSP, NPT, Tr, or Acme)."),
                 );
             }
         }
@@ -4307,18 +4318,31 @@ fn validate_common_op(
     match op.kind.as_str() {
         "thread" => {
             let spec = op.fields.get("spec").and_then(EvalVal::as_str).unwrap_or("");
-            if parse_iso_metric(spec).is_none() {
+            if turning_geom::resolve_lathe_thread_spec(&op.fields).is_none() {
                 report.add_error(
                     "CNC-L05",
                     "invalid_thread_spec",
                     format!(
-                        "Thread operation requires a valid ISO metric 'spec' (e.g. \"M24x1.5\"), got '{spec}'."
+                        "Thread operation requires a valid thread 'spec' (e.g. \"M24x1.5\", \"1/2-13 UNC\", \"G1/2\", \"1/2-14 NPT\", \"Tr20x4\", \"M20x1.5-LH\") or explicit 'major_dia' + 'pitch', got '{spec}'."
                     ),
                     Some(op.span),
                     Some(s_title),
                     Some(st_title),
-                    Some("Provide an explicit ISO thread designation such as `spec: \"M24x1.5\"`."),
+                    Some("Provide a standard thread `spec` (ISO metric, UN, BSP, NPT, Tr, Acme, optional -LH) or explicit `major_dia` and `pitch`."),
                 );
+            }
+            if let Some(h_raw) = op.fields.get("hand").and_then(EvalVal::as_str) {
+                if turning_geom::ThreadHand::parse(h_raw).is_err() {
+                    report.add_error(
+                        "CNC-L05",
+                        "invalid_thread_hand",
+                        format!("Unknown thread hand '{h_raw}'. Expected 'right'/'rh' or 'left'/'lh'."),
+                        Some(op.span),
+                        Some(s_title),
+                        Some(st_title),
+                        Some("Use `hand: right` or `hand: left`."),
+                    );
+                }
             }
             for req in ["z_start", "z_end", "speed"] {
                 if !op.fields.contains_key(req) {
@@ -4334,11 +4358,65 @@ fn validate_common_op(
                 }
             }
             if let Some(inf) = op.fields.get("infeed").and_then(EvalVal::as_str) {
-                if !matches!(inf, "flank_29deg" | "radial" | "alternating") {
+                if !matches!(inf, "flank_29deg" | "flank_60deg" | "flank" | "modified_flank" | "radial" | "alternating") {
                     report.add_error(
                         "CNC-L05",
                         "invalid_thread_infeed",
-                        format!("Unknown thread infeed '{inf}'. Expected 'flank_29deg', 'radial', or 'alternating'."),
+                        format!("Unknown thread infeed '{inf}'. Expected 'flank_29deg', 'flank', 'modified_flank', 'radial', or 'alternating'."),
+                        Some(op.span),
+                        Some(s_title),
+                        Some(st_title),
+                        None,
+                    );
+                }
+            }
+        }
+        "knurl" => {
+            for req in ["z_start", "z_end", "speed"] {
+                if !op.fields.contains_key(req) {
+                    report.add_error(
+                        "CNC-U14",
+                        "missing_required_parameter",
+                        format!("Operation 'knurl' requires explicit parameter '{req}'."),
+                        Some(op.span),
+                        Some(s_title),
+                        Some(st_title),
+                        None,
+                    );
+                }
+            }
+            if let Some(pat) = op.fields.get("pattern").and_then(EvalVal::as_str) {
+                if !matches!(pat, "diamond" | "straight" | "diagonal") {
+                    report.add_error(
+                        "CNC-L05",
+                        "invalid_knurl_pattern",
+                        format!("Unknown knurl pattern '{pat}'. Expected 'diamond', 'straight', or 'diagonal'."),
+                        Some(op.span),
+                        Some(s_title),
+                        Some(st_title),
+                        None,
+                    );
+                }
+            }
+            if let Some(md) = op.fields.get("mode").and_then(EvalVal::as_str) {
+                if !matches!(md, "form" | "cut") {
+                    report.add_error(
+                        "CNC-L05",
+                        "invalid_knurl_mode",
+                        format!("Unknown knurl mode '{md}'. Expected 'form' or 'cut'."),
+                        Some(op.span),
+                        Some(s_title),
+                        Some(st_title),
+                        None,
+                    );
+                }
+            }
+            if let Some(sd) = op.fields.get("side").and_then(EvalVal::as_str) {
+                if !matches!(sd, "od" | "face") {
+                    report.add_error(
+                        "CNC-L05",
+                        "invalid_knurl_side",
+                        format!("Unknown knurl side '{sd}'. Expected 'od' or 'face'."),
                         Some(op.span),
                         Some(s_title),
                         Some(st_title),
@@ -4538,7 +4616,10 @@ fn validate_tap_feed_vs_pitch(
         .or_else(|| tool.get("spec"))
         .and_then(EvalVal::as_str)
         .unwrap_or("");
-    let Some((_, pitch)) = parse_iso_metric(spec) else {
+    let Some(pitch) = parse_iso_metric(spec)
+        .map(|(_, p)| p)
+        .or_else(|| turning_geom::parse_thread_spec(spec).map(|t| t.pitch_mm))
+    else {
         return;
     };
     let Some(fqty) = op.fields.get("feed").and_then(EvalVal::as_qty) else {
@@ -6893,6 +6974,24 @@ fn validate_mill5_tilted_travel_envelope(
                     .unwrap_or(60.0);
                 (od, od, len)
             }
+            "revolved" | "revolved_blank" | "turned_blank" | "stepped_cylinder" | "stepped_bar" => {
+                turning_geom::extract_revolved_stock(prog)
+                    .map(|r| r.bounding_box_dims())
+                    .unwrap_or((100.0, 40.0, 40.0))
+            }
+            "round_blank" | "plate_blank" | "disc" | "flange_blank" => {
+                let dia = q_val(
+                    prog.stock.get("dia").or_else(|| prog.stock.get("od")),
+                    &[Dimension::Length, Dimension::Diameter],
+                )
+                .unwrap_or(80.0);
+                let thick = q_val(prog.stock.get("thickness"), &[Dimension::Length])
+                    .or_else(|| q_val(prog.stock.get("length"), &[Dimension::Length]))
+                    .or_else(|| q_val(prog.stock.get("stick_out"), &[Dimension::Length]))
+                    .or_else(|| q_val(prog.stock.get("height"), &[Dimension::Length]))
+                    .unwrap_or(25.0);
+                (dia, dia, thick)
+            }
             "cylinder" => {
                 let dia = q_val(prog.stock.get("dia"), &[Dimension::Length, Dimension::Diameter]).unwrap_or(80.0);
                 let h = q_val(prog.stock.get("height"), &[Dimension::Length])
@@ -7258,6 +7357,7 @@ fn validate_lathe(
                         })
                         .or_else(|| q_val(prog.stock.get("stick_out"), &[Dimension::Length]))
                         .or_else(|| q_val(prog.stock.get("length"), &[Dimension::Length]))
+                        .or_else(|| q_val(prog.stock.get("thickness"), &[Dimension::Length]))
                         .unwrap_or(80.0);
                     let setup_face_alw = lathe_setup_face_allowance(setup);
                     Some((prev_so - (po_z.abs() + kerf + setup_face_alw)).max(5.0))
@@ -7285,6 +7385,7 @@ fn validate_lathe(
         let stock_stick_out = carried_stick_out
             .or_else(|| q_val(prog.stock.get("stick_out"), &[Dimension::Length]))
             .or_else(|| q_val(prog.stock.get("length"), &[Dimension::Length]))
+            .or_else(|| q_val(prog.stock.get("thickness"), &[Dimension::Length]))
             .or_else(|| jaw_face_z.map(f64::abs));
         let eff_jaw_z = if is_back_datum {
             jaw_face_z.unwrap_or(0.0)
@@ -7355,8 +7456,19 @@ fn validate_lathe(
                 );
             }
         }
-        let mut tailstock_active = setup.workholding.get("tailstock_active").and_then(EvalVal::as_bool).unwrap_or(false);
-        let mut tailstock_z = q_val(setup.workholding.get("tailstock_center_z"), &[Dimension::Length]);
+        let is_between_centers = setup
+            .workholding
+            .get("chuck")
+            .or_else(|| setup.workholding.get("type"))
+            .and_then(EvalVal::as_str)
+            == Some("between_centers");
+        let mut tailstock_active = setup
+            .workholding
+            .get("tailstock_active")
+            .and_then(EvalVal::as_bool)
+            .unwrap_or(is_between_centers);
+        let mut tailstock_z = q_val(setup.workholding.get("tailstock_center_z"), &[Dimension::Length])
+            .or_else(|| if is_between_centers { Some(8.0) } else { None });
         let mut center_drilled = match setup.workholding.get("tailstock_pre_centered") {
             Some(v) => match v.as_bool() {
                 Some(b) => b,
@@ -8721,7 +8833,11 @@ fn validate_lathe(
                                 "od"
                             },
                         );
-                        if let Some((major_dia, pitch)) = parse_iso_metric(spec) {
+                        let resolved_thread = turning_geom::resolve_lathe_thread_spec(&op.fields);
+                        if let Some(ref tspec) = resolved_thread {
+                            let major_dia = tspec.major_dia_mm;
+                            let pitch = tspec.pitch_mm;
+                            let spec_lbl = if spec.is_empty() { tspec.label.as_str() } else { spec };
                             // Bug #12: Validate thread pitch against threading insert pitch_range
                             if let Some(EvalVal::Range(a, b)) = tool.get("pitch_range") {
                                 if let (Some(pa), Some(pb)) = (
@@ -8734,7 +8850,7 @@ fn validate_lathe(
                                             "CNC-L05",
                                             "lathe_thread_pitch_range",
                                             format!(
-                                                "Thread '{spec}' pitch ({pitch:.3}mm) is outside tool '{tool_name}' pitch_range ({p_lo:.3}mm..{p_hi:.3}mm)."
+                                                "Thread '{spec_lbl}' pitch ({pitch:.3}mm) is outside tool '{tool_name}' pitch_range ({p_lo:.3}mm..{p_hi:.3}mm)."
                                             ),
                                             Some(op.span),
                                             Some(s_title),
@@ -8748,28 +8864,33 @@ fn validate_lathe(
                             if let (Some(zs), Some(ze)) = (z_start, z_end) {
                                 let z_lo = zs.min(ze);
                                 let z_hi = zs.max(ze);
+                                let taper_dia_pad = if tspec.taper_ratio > 0.0 {
+                                    (z_hi - z_lo) * tspec.taper_ratio * 2.0 + 0.5
+                                } else {
+                                    0.0
+                                };
                                 if thread_side == "od" {
                                     if let Some((min_od, max_od)) =
                                         od_dia_range_on_z(turned_od_profile, z_lo, z_hi, stock_dia)
                                     {
-                                        if max_od > major_dia + 1.0 {
+                                        if max_od > major_dia + 1.0 + taper_dia_pad {
                                             report.add_error(
                                                 "CNC-L05",
                                                 "lathe_thread_diameter_mismatch",
                                                 format!(
-                                                    "OD thread '{spec}' (major Ø{major_dia:.2}mm) does not match workpiece OD (up to Ø{max_od:.2}mm across Z={z_lo:.1}..{z_hi:.1}mm) — threading tool would crash into larger diameter/shoulder."
+                                                    "OD thread '{spec_lbl}' (major Ø{major_dia:.2}mm) does not match workpiece OD (up to Ø{max_od:.2}mm across Z={z_lo:.1}..{z_hi:.1}mm) — threading tool would crash into larger diameter/shoulder."
                                                 ),
                                                 Some(op.span),
                                                 Some(s_title),
                                                 Some(st_title),
                                                 Some("Match thread `spec` to the turned diameter and keep `z_end` clear of larger shoulders."),
                                             );
-                                        } else if max_od < major_dia - 0.5 * pitch - 0.5 {
+                                        } else if max_od < major_dia - 0.5 * pitch - 0.5 - taper_dia_pad {
                                             report.add_error(
                                                 "CNC-L05",
                                                 "lathe_thread_diameter_mismatch",
                                                 format!(
-                                                    "OD thread '{spec}' (major Ø{major_dia:.2}mm) exceeds workpiece diameter (Ø{max_od:.2}mm across Z={z_lo:.1}..{z_hi:.1}mm)."
+                                                    "OD thread '{spec_lbl}' (major Ø{major_dia:.2}mm) exceeds workpiece diameter (Ø{max_od:.2}mm across Z={z_lo:.1}..{z_hi:.1}mm)."
                                                 ),
                                                 Some(op.span),
                                                 Some(s_title),
@@ -8803,20 +8924,21 @@ fn validate_lathe(
                                             "CNC-L05",
                                             "lathe_id_thread_requires_bore",
                                             format!(
-                                                "ID thread '{spec}' requires a pre-drilled/bored hole across Z={z_lo:.1}..{z_hi:.1}mm."
+                                                "ID thread '{spec_lbl}' requires a pre-drilled/bored hole across Z={z_lo:.1}..{z_hi:.1}mm."
                                             ),
                                             Some(op.span),
                                             Some(s_title),
                                             Some(st_title),
                                             None,
                                         );
-                                    } else if let Some((_, d1_min, d1_max)) = iso_metric_minor_band(spec) {
+                                    } else {
+                                        let (_, d1_min, d1_max) = tspec.id_minor_band_mm();
                                         if avail_bore < d1_min - 0.5 || avail_bore > major_dia - 0.25 * pitch {
                                             report.add_error(
                                                 "CNC-L05",
                                                 "lathe_thread_diameter_mismatch",
                                                 format!(
-                                                    "ID thread '{spec}' has bore Ø{avail_bore:.2}mm incompatible with minor-diameter band ({d1_min:.2}..{d1_max:.2}mm)."
+                                                    "ID thread '{spec_lbl}' has bore Ø{avail_bore:.2}mm incompatible with minor-diameter band ({d1_min:.2}..{d1_max:.2}mm)."
                                                 ),
                                                 Some(op.span),
                                                 Some(s_title),
@@ -8828,7 +8950,7 @@ fn validate_lathe(
                                 }
                             }
                         }
-                        let parsed_pitch = parse_iso_metric(spec).map(|(_, p)| p).unwrap_or(1.5);
+                        let parsed_pitch = resolved_thread.as_ref().map(|t| t.pitch_mm).unwrap_or(1.5);
                         let run_in = q_val(op.fields.get("run_in"), &[Dimension::Length])
                             .unwrap_or(2.0 * parsed_pitch)
                             .max(parsed_pitch);
@@ -8840,14 +8962,15 @@ fn validate_lathe(
                         let tip_offset = q_val(tool.get("tip_offset"), &[Dimension::Length])
                             .unwrap_or(default_tip_offset)
                             .max(0.0);
-                        if let (Some(jfz), Some(ze)) = (eff_jaw_face_z_opt, z_end) {
-                            let eff_end = ze - tip_offset;
+                        if let (Some(jfz), Some(zs), Some(ze)) = (eff_jaw_face_z_opt, z_start, z_end) {
+                            let min_cut_z = if ze < zs { ze } else { zs - run_in };
+                            let eff_end = min_cut_z - tip_offset;
                             if eff_end <= jfz + jaw_margin {
                                 report.add_error(
                                     "CNC-L05",
                                     "lathe_thread_clearance",
                                     format!(
-                                        "Thread end Z={ze}mm (effective leading edge Z={eff_end:.2}mm with {tip_offset:.2}mm tip_offset) leaves insufficient clearance before chuck jaws (Z={jfz}mm +{jaw_margin}mm margin)."
+                                        "Thread end Z={min_cut_z}mm (effective leading edge Z={eff_end:.2}mm with {tip_offset:.2}mm tip_offset) leaves insufficient clearance before chuck jaws (Z={jfz}mm +{jaw_margin}mm margin)."
                                     ),
                                     Some(op.span),
                                     Some(s_title),
@@ -8867,8 +8990,8 @@ fn validate_lathe(
                                     Some(st_title),
                                     Some("Retract the tailstock before internal threading."),
                                 );
-                            } else if let (Some(tz), Some(zs)) = (tailstock_z, z_start) {
-                                let lead_z = zs + run_in;
+                            } else if let (Some(tz), Some(zs), Some(ze)) = (tailstock_z, z_start, z_end) {
+                                let lead_z = if ze < zs { zs + run_in } else { ze };
                                 if lead_z >= tz {
                                     report.add_error(
                                         "CNC-L03",
@@ -8882,6 +9005,28 @@ fn validate_lathe(
                                         Some("Reduce run_in or retract tailstock before threading near the front face."),
                                     );
                                 }
+                            }
+                        }
+                    }
+                    "knurl" => {
+                        let z_start = q_val(op.fields.get("z_start"), &[Dimension::Length]);
+                        let z_end = q_val(op.fields.get("z_end"), &[Dimension::Length]);
+                        let wheel_w = q_val(tool.get("width"), &[Dimension::Length]).unwrap_or(8.0);
+                        if let (Some(jfz), Some(zs), Some(ze)) = (eff_jaw_face_z_opt, z_start, z_end) {
+                            let min_z = zs.min(ze) - wheel_w * 0.5;
+                            if min_z <= jfz + jaw_margin {
+                                report.add_error(
+                                    "CNC-L05",
+                                    "lathe_knurl_clearance",
+                                    format!(
+                                        "Knurl zone Z={:.2}..{:.2}mm (effective edge Z={:.2}mm) leaves insufficient clearance before chuck jaws (Z={:.2}mm +{:.1}mm margin).",
+                                        zs, ze, min_z, jfz, jaw_margin
+                                    ),
+                                    Some(op.span),
+                                    Some(s_title),
+                                    Some(st_title),
+                                    Some("Move the knurl zone away from the chuck jaws or increase stick-out."),
+                                );
                             }
                         }
                     }
@@ -9701,7 +9846,8 @@ enum StockFootprint2D {
 }
 
 impl StockFootprint2D {
-    fn from_stock(stock: &HashMap<String, EvalVal>, stock_dims: Option<(f64, f64, f64)>) -> Self {
+    fn from_program(prog: &ExpandedProgram, stock_dims: Option<(f64, f64, f64)>) -> Self {
+        let stock = &prog.stock;
         if let Some((sx, sy, _)) = stock_dims {
             if sx > 1e-4 && sy > 1e-4 {
                 return Self::Rect {
@@ -9714,7 +9860,7 @@ impl StockFootprint2D {
         }
         let form = stock.get("form").and_then(EvalVal::as_str).unwrap_or("");
         match form {
-            "round_bar" | "cylinder" | "tube" => {
+            "round_bar" | "round_blank" | "plate_blank" | "disc" | "flange_blank" | "cylinder" | "tube" => {
                 if let Some(d) = q_val(stock.get("dia"), &[Dimension::Length, Dimension::Diameter])
                     .or_else(|| q_val(stock.get("od"), &[Dimension::Length, Dimension::Diameter]))
                 {
@@ -9726,8 +9872,17 @@ impl StockFootprint2D {
             "polygon" => {
                 let raw_pts = stock.get("points").or_else(|| stock.get("vertices"));
                 let verts = parse_eval_vertices(raw_pts, stock.get("bulges"));
-                if verts.len() >= 3 {
-                    let mut pts = tessellate_loop(&verts, DEFAULT_ARC_SEGS);
+                let mut pts = if verts.len() >= 3 {
+                    tessellate_loop(&verts, DEFAULT_ARC_SEGS)
+                } else if let Some(cname) = stock.get("contour").and_then(EvalVal::as_str) {
+                    prog.contours
+                        .get(cname)
+                        .and_then(crate::geom2d::contour_to_polygon)
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                if pts.len() >= 3 {
                     if polygon_signed_area(&pts) < 0.0 {
                         pts.reverse();
                     }
@@ -10101,9 +10256,9 @@ struct ClearedStockSurface {
 }
 
 impl ClearedStockSurface {
-    fn new(stock: &HashMap<String, EvalVal>, stock_dims: Option<(f64, f64, f64)>) -> Self {
+    fn new(prog: &ExpandedProgram, stock_dims: Option<(f64, f64, f64)>) -> Self {
         Self {
-            footprint: StockFootprint2D::from_stock(stock, stock_dims),
+            footprint: StockFootprint2D::from_program(prog, stock_dims),
             regions: Vec::new(),
             min_cleared_z: 0.0,
         }
@@ -11195,7 +11350,7 @@ fn validate_mill3(
         let mut cur_left_depth = 0.0f64;
         let mut cur_right_depth = 0.0f64;
         let mut cur_removed_top_alw = 0.0f64;
-        let mut cleared_stock = ClearedStockSurface::new(&prog.stock, stock_dims);
+        let mut cleared_stock = ClearedStockSurface::new(prog, stock_dims);
 
         for step in &setup.steps {
             let st_title = step.title.as_str();
@@ -13991,6 +14146,124 @@ fn validate_stock_forms(prog: &ExpandedProgram, report: &mut ValidationReport) {
                 );
             }
         }
+        "revolved" | "revolved_blank" | "turned_blank" | "stepped_cylinder" | "stepped_bar" => {
+            let prof_name = prog
+                .stock
+                .get("profile")
+                .or_else(|| prog.stock.get("od_profile"))
+                .and_then(EvalVal::as_str);
+            match prof_name {
+                None => {
+                    report.add_error(
+                        "CNC-U14",
+                        "invalid_revolved_stock",
+                        "Revolved blank stock requires `profile: <name>` (or `od_profile: <name>`) referencing a declared OD profile.",
+                        None,
+                        None,
+                        None,
+                        Some("Declare a `profile shaft_od (side: od) { ... }` block and reference it with `stock { form: revolved, axis: x, profile: shaft_od }`."),
+                    );
+                }
+                Some(pn) if !prog.profiles.contains_key(pn) => {
+                    report.add_error(
+                        "CNC-U14",
+                        "unknown_revolved_stock_profile",
+                        format!("Revolved stock references unknown profile '{pn}'."),
+                        None,
+                        None,
+                        None,
+                        Some("Declare `profile {pn} (side: od) { ... }` in the program."),
+                    );
+                }
+                Some(pn) => {
+                    if let Some(bn) = prog
+                        .stock
+                        .get("bore_profile")
+                        .or_else(|| prog.stock.get("id_profile"))
+                        .and_then(EvalVal::as_str)
+                    {
+                        if !prog.profiles.contains_key(bn) {
+                            report.add_error(
+                                "CNC-U14",
+                                "unknown_revolved_stock_profile",
+                                format!("Revolved stock references unknown bore_profile '{bn}'."),
+                                None,
+                                None,
+                                None,
+                                None,
+                            );
+                        }
+                    }
+                    if turning_geom::extract_revolved_stock(prog).is_none() {
+                        report.add_error(
+                            "CNC-U14",
+                            "invalid_revolved_stock",
+                            format!("Revolved stock profile '{pn}' has degenerate or zero axial length / diameter."),
+                            None,
+                            None,
+                            None,
+                            None,
+                        );
+                    }
+                }
+            }
+            if let Some(ax) = prog.stock.get("axis").and_then(EvalVal::as_str) {
+                if !matches!(ax.to_ascii_lowercase().as_str(), "x" | "y" | "z") {
+                    report.add_error(
+                        "CNC-U14",
+                        "invalid_revolved_stock_axis",
+                        format!("Invalid revolved stock axis '{ax}'. Expected 'x', 'y', or 'z'."),
+                        None,
+                        None,
+                        None,
+                        None,
+                    );
+                }
+            }
+        }
+        "round_blank" | "plate_blank" | "disc" | "flange_blank" => {
+            let od = q_val(
+                prog.stock.get("dia").or_else(|| prog.stock.get("od")),
+                &[Dimension::Length, Dimension::Diameter],
+            )
+            .unwrap_or(0.0);
+            let id = q_val(
+                prog.stock
+                    .get("id")
+                    .or_else(|| prog.stock.get("pre_bore"))
+                    .or_else(|| prog.stock.get("bore")),
+                &[Dimension::Length, Dimension::Diameter],
+            )
+            .unwrap_or(0.0);
+            let thick = q_val(prog.stock.get("thickness"), &[Dimension::Length])
+                .or_else(|| q_val(prog.stock.get("length"), &[Dimension::Length]))
+                .or_else(|| q_val(prog.stock.get("stick_out"), &[Dimension::Length]))
+                .or_else(|| q_val(prog.stock.get("height"), &[Dimension::Length]))
+                .or_else(|| q_val(prog.stock.get("len"), &[Dimension::Length]))
+                .unwrap_or(0.0);
+            if od <= 0.0 || thick <= 0.0 {
+                report.add_error(
+                    "CNC-5X04",
+                    "invalid_round_blank_stock",
+                    format!("Round blank / disc stock requires positive `dia`/`od` and `thickness`/`length`/`stick_out` (got dia={od:.2}mm, thickness={thick:.2}mm)."),
+                    None,
+                    None,
+                    None,
+                    Some("Specify e.g. `stock { form: round_blank, dia: 140mm, thickness: 25mm }`."),
+                );
+            }
+            if id < 0.0 || (od > 0.0 && id >= od) {
+                report.add_error(
+                    "CNC-5X04",
+                    "invalid_round_blank_stock",
+                    format!("Round blank / disc stock optional bore/id ({id:.2}mm) must be >= 0 and strictly smaller than outer diameter ({od:.2}mm)."),
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+            }
+        }
         "cylinder" => {
             let dia = q_val(prog.stock.get("dia"), &[Dimension::Length, Dimension::Diameter]).unwrap_or(0.0);
             let h = q_val(prog.stock.get("height"), &[Dimension::Length])
@@ -14277,6 +14550,25 @@ fn validate_mill5(
                     .or_else(|| q_val(prog.stock.get("height"), &[Dimension::Length]))
                     .unwrap_or(60.0);
                 (od * 0.5).hypot(len)
+            }
+            "revolved" | "revolved_blank" | "turned_blank" | "stepped_cylinder" | "stepped_bar" => {
+                let (sx, sy, sz) = turning_geom::extract_revolved_stock(prog)
+                    .map(|r| r.bounding_box_dims())
+                    .unwrap_or((100.0, 40.0, 40.0));
+                ((sx * 0.5).powi(2) + (sy * 0.5).powi(2) + sz.powi(2)).sqrt()
+            }
+            "round_blank" | "plate_blank" | "disc" | "flange_blank" => {
+                let dia = q_val(
+                    prog.stock.get("dia").or_else(|| prog.stock.get("od")),
+                    &[Dimension::Length, Dimension::Diameter],
+                )
+                .unwrap_or(80.0);
+                let thick = q_val(prog.stock.get("thickness"), &[Dimension::Length])
+                    .or_else(|| q_val(prog.stock.get("length"), &[Dimension::Length]))
+                    .or_else(|| q_val(prog.stock.get("stick_out"), &[Dimension::Length]))
+                    .or_else(|| q_val(prog.stock.get("height"), &[Dimension::Length]))
+                    .unwrap_or(25.0);
+                (dia * 0.5).hypot(thick)
             }
             "cylinder" => {
                 let dia = q_val(prog.stock.get("dia"), &[Dimension::Length, Dimension::Diameter]).unwrap_or(80.0);
@@ -16185,7 +16477,10 @@ fn validate_millturn(
                         let thread_side = op.fields.get("side").and_then(EvalVal::as_str).unwrap_or(
                             if ttype == "id_thread" { "id" } else { "od" },
                         );
-                        if let Some((major_dia, pitch)) = parse_iso_metric(spec) {
+                        if let Some(tspec) = turning_geom::resolve_lathe_thread_spec(&op.fields) {
+                            let major_dia = tspec.major_dia_mm;
+                            let pitch = tspec.pitch_mm;
+                            let spec_lbl = if spec.is_empty() { tspec.label.as_str() } else { spec };
                             if let Some(EvalVal::Range(a, b)) = tool.get("pitch_range") {
                                 if let (Some(pa), Some(pb)) = (
                                     q_val(Some(a), &[Dimension::Length]),
@@ -16197,7 +16492,7 @@ fn validate_millturn(
                                             "CNC-L05",
                                             "lathe_thread_pitch_range",
                                             format!(
-                                                "Thread '{spec}' pitch ({pitch:.3}mm) is outside tool '{tool_name}' pitch_range ({p_lo:.3}mm..{p_hi:.3}mm)."
+                                                "Thread '{spec_lbl}' pitch ({pitch:.3}mm) is outside tool '{tool_name}' pitch_range ({p_lo:.3}mm..{p_hi:.3}mm)."
                                             ),
                                             Some(op.span),
                                             Some(s_title),
@@ -16210,16 +16505,21 @@ fn validate_millturn(
                             if let (Some(zs), Some(ze)) = (z_start, z_end) {
                                 let z_lo = zs.min(ze);
                                 let z_hi = zs.max(ze);
+                                let taper_dia_pad = if tspec.taper_ratio > 0.0 {
+                                    (z_hi - z_lo) * tspec.taper_ratio * 2.0 + 0.5
+                                } else {
+                                    0.0
+                                };
                                 if thread_side == "od" {
                                     if let Some((_, max_od)) =
                                         od_dia_range_on_z(turned_od_profile, z_lo, z_hi, stock_dia)
                                     {
-                                        if max_od > major_dia + 1.0 {
+                                        if max_od > major_dia + 1.0 + taper_dia_pad {
                                             report.add_error(
                                                 "CNC-L05",
                                                 "lathe_thread_diameter_mismatch",
                                                 format!(
-                                                    "OD thread '{spec}' (major Ø{major_dia:.2}mm) does not match workpiece OD (up to Ø{max_od:.2}mm across Z={z_lo:.1}..{z_hi:.1}mm)."
+                                                    "OD thread '{spec_lbl}' (major Ø{major_dia:.2}mm) does not match workpiece OD (up to Ø{max_od:.2}mm across Z={z_lo:.1}..{z_hi:.1}mm)."
                                                 ),
                                                 Some(op.span),
                                                 Some(s_title),
@@ -16232,13 +16532,14 @@ fn validate_millturn(
                             }
                         }
                         if !transferred_to_sub {
-                            if let (Some(ze), Some(jfz)) = (z_end, jaw_face_z) {
-                                if ze <= jfz + jaw_margin {
+                            if let (Some(zs), Some(ze), Some(jfz)) = (z_start, z_end, jaw_face_z) {
+                                let min_z = zs.min(ze);
+                                if min_z <= jfz + jaw_margin {
                                     report.add_error(
                                         "CNC-MT03",
                                         "millturn_chuck_collision",
                                         format!(
-                                            "Thread end Z={ze:.2}mm violates main chuck jaw face Z={jfz:.2}mm."
+                                            "Thread end Z={min_z:.2}mm violates main chuck jaw face Z={jfz:.2}mm."
                                         ),
                                         Some(op.span),
                                         Some(s_title),

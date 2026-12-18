@@ -13,7 +13,7 @@
 //! imaginary tip (tip direction 3) sits `nose_r` below and behind the nose centre: the tip path is
 //! the centre path shifted by (-nose_r, -nose_r).
 
-use crate::expander::EvaluatedProfile;
+use crate::expander::{EvaluatedProfile, EvaluatedProfileSeg};
 
 const EPS: f64 = 1e-9;
 
@@ -229,12 +229,23 @@ pub fn nose_compensated(segs: &[Seg], nose_r: f64) -> Option<(P, Vec<Move2>)> {
             let turn = prev.tangent_at(prev.b).cross(cur.tangent_at(cur.a));
             if prev.b.sub(cur.a).len() < 1e-7 {
                 cur.a = prev.b;
+            } else if prev.b.sub(cur.a).len() < 5e-3 && turn.abs() < 5e-3 {
+                // Nearly tangent arc-to-arc / curve-segment join: blend at midpoint to avoid
+                // ill-conditioned parallel-tangent intersection failures.
+                let mid = prev.b.add(cur.a).mul(0.5);
+                path.last_mut().unwrap().b = mid;
+                cur.a = mid;
             } else if turn > 0.0 {
                 // Convex: the nose rolls round the corner.
                 path.push(Seg { a: prev.b, b: cur.a, arc: Some((v, nose_r, false)) });
             } else {
                 // Concave: the two offsets cross; both end there.
-                let x = intersect(&prev, &cur, prev.b.add(cur.a).mul(0.5))?;
+                let mid = prev.b.add(cur.a).mul(0.5);
+                let x = match intersect(&prev, &cur, mid) {
+                    Some(pt) => pt,
+                    None if prev.b.sub(cur.a).len() < 0.02 => mid,
+                    None => return None,
+                };
                 path.last_mut().unwrap().b = x;
                 cur.a = x;
             }
@@ -347,6 +358,307 @@ pub fn bore_reach(path: &[P], r: f64) -> Option<f64> {
         }
     }
     ((reach - eff_mouth.z).abs() > 0.05).then_some(reach)
+}
+
+// ============================================================================
+// Freeform Turning Curve Fitting (Splines, Ellipses, Sampled Curves -> Arcs/Lines)
+// ============================================================================
+
+/// Distance from point `p` to line segment `a..b`.
+fn point_to_seg_dist(p: P, a: P, b: P) -> f64 {
+    let ab = b.sub(a);
+    let len2 = ab.dot(ab);
+    if len2 < 1e-18 {
+        return p.sub(a).len();
+    }
+    let t = (p.sub(a).dot(ab) / len2).clamp(0.0, 1.0);
+    p.sub(a.add(ab.mul(t))).len()
+}
+
+/// Circumcircle `(center, radius)` through three non-collinear points `a, b, c`.
+fn circumcircle(a: P, b: P, c: P) -> Option<(P, f64)> {
+    let ax = a.z;
+    let ay = a.r;
+    let bx = b.z;
+    let by = b.r;
+    let cx = c.z;
+    let cy = c.r;
+    let d = 2.0 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by));
+    if d.abs() < 1e-10 {
+        return None;
+    }
+    let a2 = ax * ax + ay * ay;
+    let b2 = bx * bx + by * by;
+    let c2 = cx * cx + cy * cy;
+    let uz = (a2 * (by - cy) + b2 * (cy - ay) + c2 * (ay - by)) / d;
+    let ur = (a2 * (cx - bx) + b2 * (ax - cx) + c2 * (bx - ax)) / d;
+    let ctr = P { z: uz, r: ur };
+    let rad = ctr.sub(a).len();
+    if rad.is_finite() && rad > 0.1 {
+        Some((ctr, rad))
+    } else {
+        None
+    }
+}
+
+/// Verify that minor arc `(a -> b, rad, cw)` approximates every point in `pts[1..len-1]`
+/// within `tol_mm` and sweeps monotonically without exceeding 155°.
+fn verify_minor_arc_fit(pts: &[P], rad: f64, cw: bool, tol_mm: f64) -> bool {
+    if pts.len() < 3 || rad < 0.25 || rad > 2500.0 {
+        return false;
+    }
+    let a = pts[0];
+    let b = *pts.last().unwrap();
+    let Some(c) = arc_centre(a, b, rad, cw) else {
+        return false;
+    };
+    let a0 = (a.r - c.r).atan2(a.z - c.z);
+    let a1 = (b.r - c.r).atan2(b.z - c.z);
+    let tau = std::f64::consts::TAU;
+    let sweep = if cw {
+        (a0 - a1).rem_euclid(tau)
+    } else {
+        (a1 - a0).rem_euclid(tau)
+    };
+    if sweep <= 1e-4 || sweep > 155.0_f64.to_radians() {
+        return false;
+    }
+    let mut prev_u = 0.0_f64;
+    for &p in &pts[1..pts.len() - 1] {
+        let d_rad = (p.sub(c).len() - rad).abs();
+        if d_rad > tol_mm {
+            return false;
+        }
+        let ap = (p.r - c.r).atan2(p.z - c.z);
+        let prog = if cw {
+            (a0 - ap).rem_euclid(tau)
+        } else {
+            (ap - a0).rem_euclid(tau)
+        };
+        if prog > sweep + 0.05 || prog + 0.02 < prev_u {
+            return false;
+        }
+        prev_u = prog;
+    }
+    true
+}
+
+/// Check if straight line `pts[0] -> pts[last]` fits all interior points within `tol_mm`.
+fn verify_line_fit(pts: &[P], tol_mm: f64) -> bool {
+    if pts.len() < 2 {
+        return true;
+    }
+    let a = pts[0];
+    let b = *pts.last().unwrap();
+    pts[1..pts.len() - 1]
+        .iter()
+        .all(|&p| point_to_seg_dist(p, a, b) <= tol_mm)
+}
+
+/// Fit an ordered sequence of `(z_mm, r_mm)` curve points into compact, tolerance-guaranteed
+/// ClearNC `EvaluatedProfileSeg`s (`arc` G02/G03 and `line` G01) within `tol_mm`.
+///
+/// The first point `pts[0]` is assumed to be the current profile cursor; emitted segments
+/// start from `pts[0]` and end exactly at `pts.last()`.
+pub fn fit_curve_to_profile_segs(raw_pts: &[P], tol_mm: f64) -> Vec<EvaluatedProfileSeg> {
+    let tol = tol_mm.clamp(0.001, 0.5);
+    // Deduplicate near-identical consecutive samples.
+    let mut pts: Vec<P> = Vec::with_capacity(raw_pts.len());
+    for &p in raw_pts {
+        if pts.last().is_none_or(|prev| p.sub(*prev).len() > 1e-5) {
+            pts.push(p);
+        }
+    }
+    if pts.len() < 2 {
+        return Vec::new();
+    }
+
+    let mut out: Vec<EvaluatedProfileSeg> = Vec::new();
+    let mut i = 0usize;
+    let n = pts.len();
+    while i + 1 < n {
+        // 1. Find longest straight line span within `tol`.
+        let mut best_line_j = i + 1;
+        for j in (i + 2)..n {
+            if verify_line_fit(&pts[i..=j], tol) {
+                best_line_j = j;
+            } else {
+                break;
+            }
+        }
+
+        // 2. Find longest valid circular arc span within `tol`.
+        let mut best_arc: Option<(usize, f64, bool)> = None;
+        for j in (i + 2)..n {
+            let mid = (i + j) / 2;
+            let Some((c, rad)) = circumcircle(pts[i], pts[mid], pts[j]) else {
+                continue;
+            };
+            let cw = pts[j].sub(pts[i]).cross(c.sub(pts[i])) < 0.0;
+            // Round radius to 0.001mm so post-processed R word matches verification exactly.
+            let rad_r = (rad * 1000.0).round() / 1000.0;
+            if verify_minor_arc_fit(&pts[i..=j], rad_r, cw, tol) {
+                best_arc = Some((j, rad_r, cw));
+            } else if best_arc.is_some() && j > best_arc.unwrap().0 + 3 {
+                break;
+            }
+        }
+
+        // Prefer arc when it spans strictly further than a straight line (smooth G02/G03).
+        if let Some((aj, rad, cw)) = best_arc {
+            if aj > best_line_j {
+                let end = pts[aj];
+                out.push(EvaluatedProfileSeg {
+                    kind: "arc".into(),
+                    dia_mm: (end.r * 2.0 * 10000.0).round() / 10000.0,
+                    z_mm: (end.z * 10000.0).round() / 10000.0,
+                    radius_mm: Some(rad),
+                    chamfer_mm: None,
+                    fillet_mm: None,
+                    direction: Some(if cw { "cw".into() } else { "ccw".into() }),
+                });
+                i = aj;
+                continue;
+            }
+        }
+
+        let end = pts[best_line_j];
+        out.push(EvaluatedProfileSeg {
+            kind: "line".into(),
+            dia_mm: (end.r * 2.0 * 10000.0).round() / 10000.0,
+            z_mm: (end.z * 10000.0).round() / 10000.0,
+            radius_mm: None,
+            chamfer_mm: None,
+            fillet_mm: None,
+            direction: None,
+        });
+        i = best_line_j;
+    }
+    out
+}
+
+/// Evaluate one centripetal Catmull-Rom spline span between `p1` and `p2` at parameter `u in [0, 1]`.
+fn catmull_rom_centripetal(p0: P, p1: P, p2: P, p3: P, u: f64) -> P {
+    let alpha = 0.5_f64;
+    let dt = |a: P, b: P| a.sub(b).len().max(1e-6).powf(alpha);
+    let t0 = 0.0;
+    let t1 = t0 + dt(p0, p1);
+    let t2 = t1 + dt(p1, p2);
+    let t3 = t2 + dt(p2, p3);
+    let t = t1 + u * (t2 - t1);
+
+    let lerp = |a: P, b: P, ta: f64, tb: f64| -> P {
+        let den = (tb - ta).max(1e-9);
+        a.mul((tb - t) / den).add(b.mul((t - ta) / den))
+    };
+    let a1 = lerp(p0, p1, t0, t1);
+    let a2 = lerp(p1, p2, t1, t2);
+    let a3 = lerp(p2, p3, t2, t3);
+    let b1 = lerp(a1, a2, t0, t2);
+    let b2 = lerp(a2, a3, t1, t3);
+    lerp(b1, b2, t1, t2)
+}
+
+/// Adaptively sample a centripetal Catmull-Rom spline through `waypoints` until the midpoint
+/// sagitta error of every sub-chord is within `tol_mm * 0.25`.
+pub fn sample_catmull_rom_zr(waypoints: &[P], tol_mm: f64) -> Vec<P> {
+    let mut clean: Vec<P> = Vec::with_capacity(waypoints.len());
+    for &p in waypoints {
+        if clean.last().is_none_or(|prev| p.sub(*prev).len() > 1e-6) {
+            clean.push(p);
+        }
+    }
+    if clean.len() <= 2 {
+        return clean;
+    }
+    let sub_tol = (tol_mm * 0.25).clamp(0.0005, 0.1);
+    let n = clean.len();
+    let mut out = vec![clean[0]];
+    for s in 0..(n - 1) {
+        let p1 = clean[s];
+        let p2 = clean[s + 1];
+        // Mirror virtual end points at boundary spans so endpoint tangents stay smooth and natural.
+        let p0 = if s == 0 {
+            p1.add(p1.sub(p2))
+        } else {
+            clean[s - 1]
+        };
+        let p3 = if s + 2 >= n {
+            p2.add(p2.sub(p1))
+        } else {
+            clean[s + 2]
+        };
+
+        // Adaptive stack subdivision on parameter interval [u0, u1].
+        let mut stack: Vec<(f64, f64, P, P, usize)> = vec![(0.0, 1.0, p1, p2, 0)];
+        let mut span_pts: Vec<(f64, P)> = Vec::new();
+        while let Some((u0, u1, a, b, depth)) = stack.pop() {
+            let um = 0.5 * (u0 + u1);
+            let pm = catmull_rom_centripetal(p0, p1, p2, p3, um);
+            let err = point_to_seg_dist(pm, a, b);
+            if (err > sub_tol || depth < 2) && depth < 10 {
+                stack.push((um, u1, pm, b, depth + 1));
+                stack.push((u0, um, a, pm, depth + 1));
+            } else {
+                span_pts.push((um, pm));
+                span_pts.push((u1, b));
+            }
+        }
+        span_pts.sort_by(|x, y| x.0.total_cmp(&y.0));
+        for (_, pt) in span_pts {
+            if out.last().is_none_or(|prev| pt.sub(*prev).len() > 1e-5) {
+                out.push(pt);
+            }
+        }
+    }
+    out
+}
+
+/// Sample an axis-aligned minor elliptical arc from `p0` to `p1` with radial semi-axis `rx`
+/// and axial semi-axis `rz`, clockwise if `cw` (in the `(z, r)` plane where G02 is CW).
+pub fn sample_ellipse_zr(p0: P, p1: P, mut rx: f64, mut rz: f64, cw: bool, tol_mm: f64) -> Option<Vec<P>> {
+    if rx <= 1e-6 || rz <= 1e-6 || p0.sub(p1).len() <= 1e-6 {
+        return None;
+    }
+    // Transform into normalized circle space: u = z / rz, v = r / rx
+    let dz = (p1.z - p0.z) * 0.5;
+    let dr = (p1.r - p0.r) * 0.5;
+    let lambda = (dz * dz) / (rz * rz) + (dr * dr) / (rx * rx);
+    if lambda > 1.0 {
+        let scale = lambda.sqrt();
+        rx *= scale;
+        rz *= scale;
+    }
+    let uz = (p0.z - p1.z) * 0.5 / rz;
+    let ur = (p0.r - p1.r) * 0.5 / rx;
+    let q = ((1.0 - (uz * uz + ur * ur)).max(0.0) / (uz * uz + ur * ur).max(1e-12)).sqrt();
+    // Pick center side matching minor CW/CCW arc in (z, r) coordinates.
+    let sign = if cw { -1.0 } else { 1.0 };
+    let cz = 0.5 * (p0.z + p1.z) + sign * q * (rz * ur);
+    let cr = 0.5 * (p0.r + p1.r) - sign * q * (rx * uz);
+
+    let a0 = ((p0.r - cr) / rx).atan2((p0.z - cz) / rz);
+    let a1 = ((p1.r - cr) / rx).atan2((p1.z - cz) / rz);
+    let tau = std::f64::consts::TAU;
+    let sweep = if cw {
+        -(a0 - a1).rem_euclid(tau)
+    } else {
+        (a1 - a0).rem_euclid(tau)
+    };
+    let max_r = rx.max(rz);
+    let step_angle = (2.0 * (1.0 - (tol_mm * 0.25 / max_r).min(0.5)).acos()).clamp(0.01, 0.15);
+    let n = ((sweep.abs() / step_angle).ceil() as usize).clamp(8, 256);
+    let mut out = Vec::with_capacity(n + 1);
+    out.push(p0);
+    for k in 1..n {
+        let th = a0 + sweep * (k as f64) / (n as f64);
+        out.push(P {
+            z: cz + rz * th.cos(),
+            r: (cr + rx * th.sin()).max(0.0),
+        });
+    }
+    out.push(p1);
+    Some(out)
 }
 
 #[cfg(test)]

@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::certify::{certify_program, CertifyExecOptions, CertifyRequest};
+use crate::chain::{compile_and_simulate_chain, ChainRequest};
 use crate::diagnostics::ValidationReport;
 use crate::exact_session::{ExactSessionOptions, ExactSimSession};
 use crate::expander::EvalVal;
@@ -261,6 +262,13 @@ pub fn certify_json(input: &[u8]) -> Result<Vec<u8>, String> {
     serde_json::to_vec(&report).map_err(|e| format!("Certify serialization failed: {e}"))
 }
 
+pub fn compile_chain_json(input: &[u8]) -> Result<Vec<u8>, String> {
+    let req: ChainRequest =
+        serde_json::from_slice(input).map_err(|e| format!("Invalid chain JSON: {e}"))?;
+    let res = compile_and_simulate_chain(&req);
+    serde_json::to_vec(&res).map_err(|e| format!("Chain serialization failed: {e}"))
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct ExactSessionReq {
     source: String,
@@ -393,6 +401,16 @@ mod abi {
             unsafe { std::slice::from_raw_parts(ptr, len) }
         };
         finish(certify_json(slice))
+    }
+
+    #[no_mangle]
+    pub extern "C" fn clearnc_compile_chain(ptr: *const u8, len: usize) -> i32 {
+        let slice = if ptr.is_null() || len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(ptr, len) }
+        };
+        finish(compile_chain_json(slice))
     }
 
     // ------------------------------------------------------------------------

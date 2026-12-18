@@ -593,6 +593,35 @@ self.addEventListener('message', async (event) => {
       return;
     }
 
+    if (type === 'compileChain') {
+      const t0 = performance.now();
+      const ex = await ensureExports(msg.wasmUrl);
+      if (typeof ex.clearnc_compile_chain !== 'function') {
+        self.postMessage({ type: 'result', id, unsupported: true, elapsedMs: performance.now() - t0 });
+        return;
+      }
+      const bytes = callJsonExport(ex, 'clearnc_compile_chain', msg.payload || {});
+      const transferSet = new Set();
+      const parsed = bytes && bytes.byteLength > 0 ? JSON.parse(textDecoder.decode(bytes)) : null;
+      if (parsed && Array.isArray(parsed.stages)) {
+        for (let i = 0; i < parsed.stages.length; i++) {
+          const st = parsed.stages[i];
+          if (st?.simulation) {
+            decodeSimulationHeightfields(st.simulation, transferSet);
+          }
+          if (st?.gcode_verification?.gcode_simulation) {
+            decodeSimulationHeightfields(st.gcode_verification.gcode_simulation, transferSet);
+          }
+        }
+      }
+      const transfers = Array.from(transferSet);
+      self.postMessage(
+        { type: 'result', id, data: parsed, decodedInWorker: true, elapsedMs: performance.now() - t0 },
+        transfers
+      );
+      return;
+    }
+
     if (type === 'compileFull') {
       const t0 = performance.now();
       const payload = normalizeCompilePayload(msg.payload || {});

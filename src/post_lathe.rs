@@ -953,12 +953,22 @@ fn emit_lathe_move_iso(
                                 } else {
                                     major - 2.0 * dv
                                 };
-                                lines.push(format!(
-                                    "G92 X{} Z{} F{}",
-                                    fmt_num(pass_dia),
-                                    fmt_num(z_end),
-                                    fmt_num(pitch)
-                                ));
+                                if taper.abs() > 1e-6 {
+                                    lines.push(format!(
+                                        "G92 X{} Z{} R{} F{}",
+                                        fmt_num(pass_dia),
+                                        fmt_num(z_end),
+                                        fmt_num(taper),
+                                        fmt_num(pitch)
+                                    ));
+                                } else {
+                                    lines.push(format!(
+                                        "G92 X{} Z{} F{}",
+                                        fmt_num(pass_dia),
+                                        fmt_num(z_end),
+                                        fmt_num(pitch)
+                                    ));
+                                }
                             }
                         }
                     }
@@ -1338,6 +1348,7 @@ fn emit_lathe_move_haas(
             let pitch = mv.meta["pitch_mm"].as_f64().unwrap_or(1.5);
             let z_start = mv.meta["z_start_mm"].as_f64().unwrap_or(2.0);
             let z_end = mv.meta["z_end_mm"].as_f64().unwrap_or(-20.0);
+            let taper = mv.meta["taper_mm"].as_f64().unwrap_or(0.0);
             let pass_z_starts: Vec<f64> = mv.meta["pass_z_starts_mm"]
                 .as_array()
                 .map(|a| a.iter().filter_map(|v| v.as_f64()).collect())
@@ -1358,12 +1369,22 @@ fn emit_lathe_move_haas(
                         } else {
                             major - 2.0 * dv
                         };
-                        lines.push(format!(
-                            "G92 X{} Z{} F{}",
-                            fmt_num(pass_dia),
-                            fmt_num(z_end),
-                            fmt_num(pitch)
-                        ));
+                        if taper.abs() > 1e-6 {
+                            lines.push(format!(
+                                "G92 X{} Z{} R{} F{}",
+                                fmt_num(pass_dia),
+                                fmt_num(z_end),
+                                fmt_num(taper),
+                                fmt_num(pitch)
+                            ));
+                        } else {
+                            lines.push(format!(
+                                "G92 X{} Z{} F{}",
+                                fmt_num(pass_dia),
+                                fmt_num(z_end),
+                                fmt_num(pitch)
+                            ));
+                        }
                     }
                 }
             }
@@ -1698,6 +1719,7 @@ fn emit_lathe_move_siemens(
             let pitch = mv.meta["pitch_mm"].as_f64().unwrap_or(1.5);
             let z_end = mv.meta["z_end_mm"].as_f64().unwrap_or(-20.0);
             let z_start = mv.meta["z_start_mm"].as_f64().or(st_state.cur_z).unwrap_or(2.0);
+            let taper = mv.meta["taper_mm"].as_f64().unwrap_or(0.0);
             let clear_dia = st_state.cur_dia.unwrap_or(major + 4.0).max(major + 2.0);
             let pass_z_starts: Vec<f64> = mv.meta["pass_z_starts_mm"]
                 .as_array()
@@ -1717,8 +1739,14 @@ fn emit_lathe_move_siemens(
                         } else {
                             major - 2.0 * dv
                         };
-                        lines.push(format!("G00 X{}", fmt_num(pass_dia)));
-                        lines.push(format!("G33 Z{} K{}", fmt_num(z_end), fmt_num(pitch)));
+                        if taper.abs() > 1e-6 {
+                            let start_pass_dia = (pass_dia + 2.0 * taper).max(0.2);
+                            lines.push(format!("G00 X{}", fmt_num(start_pass_dia)));
+                            lines.push(format!("G33 X{} Z{} K{}", fmt_num(pass_dia), fmt_num(z_end), fmt_num(pitch)));
+                        } else {
+                            lines.push(format!("G00 X{}", fmt_num(pass_dia)));
+                            lines.push(format!("G33 Z{} K{}", fmt_num(z_end), fmt_num(pitch)));
+                        }
                         lines.push(format!("G00 X{}", fmt_num(clear_dia)));
                         lines.push(format!("G00 Z{}", fmt_num(z_start)));
                         cur_tz = z_start;
@@ -2021,6 +2049,7 @@ fn emit_lathe_move_okuma(
             let major = mv.meta["major_dia_mm"].as_f64().unwrap_or(20.0);
             let pitch = mv.meta["pitch_mm"].as_f64().unwrap_or(1.5);
             let z_end = mv.meta["z_end_mm"].as_f64().unwrap_or(-20.0);
+            let taper = mv.meta["taper_mm"].as_f64().unwrap_or(0.0);
             let infeed_angle = mv.meta["infeed_angle_deg"].as_i64().unwrap_or(60).clamp(0, 80);
             let infeed_mode = mv.meta["infeed"].as_str().unwrap_or("flank_29deg");
             let infeed_m = match infeed_mode {
@@ -2034,19 +2063,34 @@ fn emit_lathe_move_okuma(
                 .unwrap_or_default();
             let total_rad_depth = depths.last().copied().unwrap_or(0.6134 * pitch);
             let first_rad_cut = depths.first().copied().unwrap_or(0.25).min(total_rad_depth);
-            let final_dia = major - 2.0 * total_rad_depth;
+            let final_dia = mv.meta["final_dia_mm"]
+                .as_f64()
+                .unwrap_or(major - 2.0 * total_rad_depth);
             let h_dia = (2.0 * total_rad_depth).max(0.1);
             let d_dia = (2.0 * first_rad_cut).max(0.05);
             let u_allow = 0.05f64.min(h_dia * 0.2);
-            lines.push(format!(
-                "G71 X{} Z{} B{infeed_angle}. D{} U{} H{} F{} {infeed_m} M73",
-                fmt_num(final_dia),
-                fmt_num(z_end),
-                fmt_num(d_dia),
-                fmt_num(u_allow),
-                fmt_num(h_dia),
-                fmt_num(pitch),
-            ));
+            if taper.abs() > 1e-6 {
+                lines.push(format!(
+                    "G71 X{} Z{} I{} B{infeed_angle}. D{} U{} H{} F{} {infeed_m} M73",
+                    fmt_num(final_dia),
+                    fmt_num(z_end),
+                    fmt_num(taper),
+                    fmt_num(d_dia),
+                    fmt_num(u_allow),
+                    fmt_num(h_dia),
+                    fmt_num(pitch),
+                ));
+            } else {
+                lines.push(format!(
+                    "G71 X{} Z{} B{infeed_angle}. D{} U{} H{} F{} {infeed_m} M73",
+                    fmt_num(final_dia),
+                    fmt_num(z_end),
+                    fmt_num(d_dia),
+                    fmt_num(u_allow),
+                    fmt_num(h_dia),
+                    fmt_num(pitch),
+                ));
+            }
             modal.reset();
         }
         _ => {}

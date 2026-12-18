@@ -1309,8 +1309,9 @@ pub fn simulate_millturn_setup(
 
     let stick_out = q_val(prog.stock.get("stick_out"), &[Dimension::Length])
         .or_else(|| q_val(prog.stock.get("length"), &[Dimension::Length]))
+        .or_else(|| q_val(prog.stock.get("thickness"), &[Dimension::Length]))
         .unwrap_or(95.0)
-        .max(20.0);
+        .max(5.0);
 
     let jaw_face_z = q_val(exp_setup.workholding.get("jaw_face_z"), &[Dimension::Length])
         .unwrap_or(-stick_out);

@@ -112,6 +112,16 @@ pub fn format_program(ast: &ProgramAst) -> String {
     for p in &ast.profiles {
         out.push_str(&format!("\nprofile {} (side: {}) {{\n", p.name, p.side));
         for seg in &p.segments {
+            if matches!(seg.kind.as_str(), "spline" | "curve") {
+                if let Some(ref pts) = seg.points {
+                    out.push_str(&format!("  {} points: {}", seg.kind, fmt_expr(pts)));
+                    if let Some(ref tol) = seg.tol {
+                        out.push_str(&format!(", tol: {}", fmt_expr(tol)));
+                    }
+                    out.push('\n');
+                    continue;
+                }
+            }
             out.push_str(&format!(
                 "  {} {}, z {}",
                 seg.kind,
@@ -121,8 +131,17 @@ pub fn format_program(ast: &ProgramAst) -> String {
             if let Some(ref r) = seg.radius {
                 out.push_str(&format!(", {}", fmt_expr(r)));
             }
+            if let Some(ref rx) = seg.rx {
+                out.push_str(&format!(", rx {}", fmt_expr(rx)));
+            }
+            if let Some(ref rz) = seg.rz {
+                out.push_str(&format!(", rz {}", fmt_expr(rz)));
+            }
             if let Some(ref d) = seg.direction {
                 out.push_str(&format!(" {d}"));
+            }
+            if let Some(ref tol) = seg.tol {
+                out.push_str(&format!(", tol {}", fmt_expr(tol)));
             }
             if let Some(ref ch) = seg.chamfer {
                 out.push_str(&format!(" chamfer {}", fmt_expr(ch)));

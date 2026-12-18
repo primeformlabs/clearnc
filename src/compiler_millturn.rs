@@ -33,7 +33,7 @@ use crate::turning_geom::{
 };
 use crate::units::Dimension;
 use crate::validator::{
-    drill_point_cone_height_mm, od_dia_at_z, parse_c_phase_sync, parse_iso_metric,
+    drill_point_cone_height_mm, od_dia_at_z, parse_c_phase_sync,
     parse_seat_mode, program_uses_millturn_referencing, resolve_explicit_depth_ref,
     resolve_lathe_comp_mode, resolve_mill_comp_mode, resolve_ref_edge, LatheCompMode,
     LatheDepthRef, MillCompMode, MillTurnCZero, PartTransferCPhaseSync, PartTransferSeatMode,
@@ -125,7 +125,7 @@ fn is_simple_monotonic_stepped_od(prof: &EvaluatedProfile) -> bool {
 fn is_turning_op(op: &ExpandedOp) -> bool {
     match op.kind.as_str() {
         "face" | "back_face" | "turn_rough" | "turn_finish" | "bore_rough" | "bore_finish"
-        | "groove" | "thread" | "corner_break" | "part_off" => true,
+        | "groove" | "thread" | "knurl" | "corner_break" | "part_off" => true,
         "center_drill" | "drill" | "ream" | "tap" => {
             op.work_plane.is_none() && op.fields.get("at").is_none()
         }
@@ -1939,22 +1939,27 @@ pub fn compile_millturn_with_options(
                             }
                         }
                         "thread" => {
-                            let Some(spec) = op.fields.get("spec").and_then(EvalVal::as_str) else {
+                            let Some(tspec) = crate::turning_geom::resolve_lathe_thread_spec(&op.fields) else {
                                 cur_global = [si_dia * 0.5, 0.0, safe_z_here];
                                 continue;
                             };
-                            let Some((major, pitch)) = parse_iso_metric(spec) else {
-                                cur_global = [si_dia * 0.5, 0.0, safe_z_here];
-                                continue;
-                            };
+                            let spec = op
+                                .fields
+                                .get("spec")
+                                .and_then(EvalVal::as_str)
+                                .unwrap_or(tspec.label.as_str());
+                            let major = tspec.major_dia_mm;
+                            let pitch = tspec.pitch_mm;
                             let Some(z_end) = op.fields.get("z_end").and_then(EvalVal::as_qty).map(|q| q.value) else {
                                 cur_global = [si_dia * 0.5, 0.0, safe_z_here];
                                 continue;
                             };
                             let side = op.fields.get("side").and_then(EvalVal::as_str).unwrap_or("od");
-                            let tdepth = if side == "id" { 0.5413 * pitch } else { 0.6134 * pitch };
-                            let minor = major - 2.0 * tdepth;
+                            let is_id = side == "id";
+                            let tdepth = tspec.thread_depth_mm(is_id);
+                            let minor = (major - 2.0 * tdepth).max(0.1);
                             let z_start = q_or(op.fields.get("z_start"), 0.0);
+                            let cut_dir = if z_end < z_start { -1.0 } else { 1.0 };
                             let first_pass = q_or(op.fields.get("first_pass"), 0.25).max(0.05);
                             let min_pass = q_or(op.fields.get("min_pass"), 0.05).max(0.02);
                             let spring = q_or(op.fields.get("spring_passes"), 2.0) as usize;
@@ -1964,14 +1969,15 @@ pub fn compile_millturn_with_options(
                                 .fields
                                 .get("infeed_angle")
                                 .or_else(|| op.fields.get("angle"))
+                                .or_else(|| op.fields.get("flank_angle"))
                                 .and_then(EvalVal::as_qty)
                                 .map(|q| q.value.round() as i64)
                                 .unwrap_or_else(|| match infeed_opt {
                                     Some("radial") => 0,
-                                    Some("flank_29deg") | Some("flank_60deg") | Some("alternating") => 60,
-                                    _ => 60,
+                                    _ => tspec.default_infeed_angle_deg(),
                                 });
                             let mut depths: Vec<f64> = Vec::new();
+                            let max_cut_passes = ((tdepth / min_pass).ceil() as usize + 2).clamp(40, 1000);
                             let mut n = 1usize;
                             loop {
                                 let mut d = (first_pass * (n as f64).sqrt()).min(tdepth);
@@ -1981,7 +1987,7 @@ pub fn compile_millturn_with_options(
                                     }
                                 }
                                 depths.push((d * 1000.0).round() / 1000.0);
-                                if d >= tdepth - 1e-6 || n > 40 {
+                                if d >= tdepth - 1e-6 || n >= max_cut_passes {
                                     break;
                                 }
                                 n += 1;
@@ -1989,14 +1995,29 @@ pub fn compile_millturn_with_options(
                             for _ in 0..spring {
                                 depths.push((tdepth * 1000.0).round() / 1000.0);
                             }
-                            let lead_z = z_start + 2.0 * pitch;
-                            let pass_z_starts = crate::compiler_lathe::thread_pass_z_starts(
+                            let run_in = q_or(op.fields.get("run_in"), 2.0 * pitch).max(pitch);
+                            let lead_z = z_start - cut_dir * run_in;
+                            let taper = if op.fields.contains_key("taper") {
+                                q_or(op.fields.get("taper"), 0.0)
+                            } else {
+                                tspec.default_radial_taper_mm((z_end - lead_z).abs(), is_id, cut_dir)
+                            };
+                            let half_flank_deg = if infeed_angle == 60 {
+                                29.5
+                            } else if infeed_angle > 2 {
+                                (infeed_angle as f64) * 0.5 - 0.5
+                            } else {
+                                0.0
+                            };
+                            let pass_z_starts = crate::compiler_lathe::thread_pass_z_starts_ext(
                                 lead_z,
                                 &depths,
                                 infeed_mode,
                                 spring,
+                                half_flank_deg,
+                                cut_dir,
                             );
-                            let (start_dia, final_dia) = if side == "id" {
+                            let (start_dia, final_dia) = if is_id {
                                 ((minor - 2.0 * clr_r).max(1.0), major)
                             } else {
                                 (major + 2.0 * clr_r, minor)
@@ -2011,10 +2032,14 @@ pub fn compile_millturn_with_options(
                                 Some("mm_rev".into()),
                                 json!({
                                     "spec": spec,
+                                    "form": tspec.form.as_str(),
+                                    "hand": tspec.hand.as_str(),
+                                    "flank_angle_deg": tspec.flank_angle_deg,
                                     "side": side,
                                     "major_dia_mm": major,
                                     "minor_dia_mm": minor,
                                     "final_dia_mm": final_dia,
+                                    "thread_depth_mm": (tdepth * 1000.0).round() / 1000.0,
                                     "pitch_mm": pitch,
                                     "z_start_mm": lead_z,
                                     "z_end_mm": z_end,
@@ -2024,9 +2049,10 @@ pub fn compile_millturn_with_options(
                                     "pass_z_starts_mm": pass_z_starts,
                                     "infeed": infeed_mode,
                                     "infeed_angle_deg": infeed_angle,
+                                    "taper_mm": taper,
                                 }),
                             ));
-                            moves.push(make_turn_mv("rapid", Some(start_dia), Some(lead_z + clr_z), None, None, None, json!({})));
+                            moves.push(make_turn_mv("rapid", Some(start_dia), Some(lead_z.max(z_end) + clr_z), None, None, None, json!({})));
                         }
                         "center_drill" | "drill" | "ream" | "tap" => {
                             let Some(depth) = op.fields.get("depth").and_then(EvalVal::as_qty).map(|q| q.value) else {
@@ -2106,6 +2132,78 @@ pub fn compile_millturn_with_options(
                                 dmeta,
                             ));
                             moves.push(make_turn_mv("rapid", Some(0.0), Some(z_entry), None, None, None, json!({})));
+                        }
+                        "knurl" => {
+                            let z_start = q_or(op.fields.get("z_start"), 0.0);
+                            let z_end = q_or(op.fields.get("z_end"), z_start - 10.0);
+                            let side = op.fields.get("side").and_then(EvalVal::as_str).unwrap_or("od");
+                            let pattern = op
+                                .fields
+                                .get("pattern")
+                                .or_else(|| cur_tool_fields.get("pattern"))
+                                .and_then(EvalVal::as_str)
+                                .unwrap_or("diamond");
+                            let mode = op
+                                .fields
+                                .get("mode")
+                                .or_else(|| cur_tool_fields.get("mode"))
+                                .and_then(EvalVal::as_str)
+                                .unwrap_or("form");
+                            let pitch = q_or(
+                                op.fields.get("pitch").or_else(|| cur_tool_fields.get("pitch")),
+                                0.8,
+                            )
+                            .max(0.2);
+                            let wheel_w = q_or(cur_tool_fields.get("width"), 8.0).max(1.0);
+                            let default_depth = if mode == "cut" { 0.50 * pitch } else { 0.45 * pitch };
+                            let depth = q_or(op.fields.get("depth"), default_depth).clamp(0.05, 3.0);
+                            let knurl_feed = if op.fields.contains_key("feed") { feed } else { 0.15 };
+                            let knurl_fmode = if op.fields.contains_key("feed") { fmode.clone() } else { "mm_rev".to_string() };
+                            let mid_z = 0.5 * (z_start + z_end);
+                            let blank_dia = op
+                                .fields
+                                .get("dia")
+                                .and_then(EvalVal::as_qty)
+                                .map(|q| q.value)
+                                .unwrap_or_else(|| od_dia_at_z(turned_od_profile, Some(mid_z), stock_dia))
+                                .max(2.0);
+                            let start_dia = (blank_dia + 2.0 * clr_r).max(stock_dia + 2.0 * clr_r);
+                            let target_dia = (blank_dia - 2.0 * depth).max(1.0);
+                            let axial_span = (z_end - z_start).abs();
+                            let kz_meta = json!({
+                                "knurl_zone": {
+                                    "pattern": pattern,
+                                    "mode": mode,
+                                    "side": side,
+                                    "z_start_mm": z_start,
+                                    "z_end_mm": z_end,
+                                    "dia_mm": blank_dia,
+                                    "pitch_mm": pitch,
+                                    "depth_mm": depth,
+                                }
+                            });
+                            moves.push(make_turn_mv("rapid", Some(start_dia), Some(z_start), None, None, None, json!({})));
+                            moves.push(make_turn_mv(
+                                "linear",
+                                Some(target_dia),
+                                Some(z_start),
+                                None,
+                                Some((knurl_feed * 0.5).max(0.03)),
+                                Some(knurl_fmode.clone()),
+                                if axial_span <= wheel_w + 0.1 { kz_meta.clone() } else { json!({}) },
+                            ));
+                            if axial_span > wheel_w + 0.1 {
+                                moves.push(make_turn_mv(
+                                    "linear",
+                                    Some(target_dia),
+                                    Some(z_end),
+                                    None,
+                                    Some(knurl_feed),
+                                    Some(knurl_fmode.clone()),
+                                    kz_meta,
+                                ));
+                            }
+                            moves.push(make_turn_mv("rapid", Some(start_dia), Some(z_end), None, None, None, json!({})));
                         }
                         "corner_break" => {
                             let Some(corner_dia) = op

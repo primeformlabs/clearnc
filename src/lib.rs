@@ -9,6 +9,7 @@ pub mod auto_params;
 pub mod builder;
 pub mod cad_csg3d;
 pub mod certify;
+pub mod chain;
 pub mod compiler_lathe;
 pub mod compiler_mill3;
 pub mod compiler_mill5;
@@ -620,6 +621,30 @@ fn macro_free_pickup(
 #[allow(clippy::too_many_arguments)]
 fn compile_expanded(
     expanded: ExpandedProgram,
+    report: ValidationReport,
+    auto_derived_ops: Vec<AutoDerivedOp>,
+    auto_defaults_audit: Option<AutoDefaultsAudit>,
+    multi_tool_plans: Vec<MultiToolPlanSummary>,
+    options: &CompileOptions,
+    has_probe: Option<bool>,
+    pickup_mode: Option<&str>,
+) -> CompileResult {
+    compile_expanded_with_upstream(
+        expanded,
+        report,
+        auto_derived_ops,
+        auto_defaults_audit,
+        multi_tool_plans,
+        options,
+        has_probe,
+        pickup_mode,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compile_expanded_with_upstream(
+    expanded: ExpandedProgram,
     mut report: ValidationReport,
     auto_derived_ops: Vec<AutoDerivedOp>,
     auto_defaults_audit: Option<AutoDefaultsAudit>,
@@ -627,6 +652,7 @@ fn compile_expanded(
     options: &CompileOptions,
     has_probe: Option<bool>,
     pickup_mode: Option<&str>,
+    upstream_revolved: Option<&turning_geom::RevolvedBlankSpec>,
 ) -> CompileResult {
     let sim_res = SimResolution::from_opt(options.resolution.as_deref());
     let controller = options
@@ -661,12 +687,13 @@ fn compile_expanded(
             let sim = if optimized.setups.is_empty() {
                 None
             } else {
-                let s = simulate::simulate_program_with_lathe_context(
+                let s = simulate::simulate_program_with_upstream_revolved(
                     &optimized,
                     &plan,
                     sim_res,
                     Some(ctrl),
                     Some(&options.lathe_post),
+                    upstream_revolved,
                 );
                 s.append_diagnostics(&mut report);
                 Some(s)
@@ -851,12 +878,13 @@ fn compile_expanded(
             let sim = if optimized.setups.is_empty() {
                 None
             } else {
-                let s = simulate::simulate_program_with_lathe_context(
+                let s = simulate::simulate_program_with_upstream_revolved(
                     &optimized,
                     &plan,
                     sim_res,
                     Some(ctrl),
                     Some(&options.lathe_post),
+                    upstream_revolved,
                 );
                 s.append_diagnostics(&mut report);
                 Some(s)
@@ -1020,12 +1048,13 @@ fn compile_expanded(
             let sim = if optimized.setups.is_empty() {
                 None
             } else {
-                let s = simulate::simulate_program_with_lathe_context(
+                let s = simulate::simulate_program_with_upstream_revolved(
                     &optimized,
                     &plan,
                     sim_res,
                     Some(ctrl),
                     Some(&options.lathe_post),
+                    upstream_revolved,
                 );
                 s.append_diagnostics(&mut report);
                 Some(s)
@@ -1187,12 +1216,13 @@ fn compile_expanded(
             let sim = if optimized.setups.is_empty() {
                 None
             } else {
-                let s = simulate::simulate_program_with_lathe_context(
+                let s = simulate::simulate_program_with_upstream_revolved(
                     &optimized,
                     &plan,
                     sim_res,
                     Some(ctrl),
                     Some(&options.lathe_post),
+                    upstream_revolved,
                 );
                 s.append_diagnostics(&mut report);
                 Some(s)

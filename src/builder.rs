@@ -344,6 +344,26 @@ impl ProgramBuilder {
         self
     }
 
+    pub fn stock_round_blank(&mut self, dia: f64, thickness: f64, pre_bore: Option<f64>) -> &mut Self {
+        self.ast.stock.push(("form".into(), expr::ident("round_blank")));
+        self.ast.stock.push(("dia".into(), expr::mm(dia)));
+        self.ast.stock.push(("thickness".into(), expr::mm(thickness)));
+        if let Some(pb) = pre_bore {
+            if pb > 0.0 {
+                self.ast.stock.push(("pre_bore".into(), expr::mm(pb)));
+            }
+        }
+        self
+    }
+
+    pub fn stock_tube(&mut self, od: f64, id: f64, stick_out: f64) -> &mut Self {
+        self.ast.stock.push(("form".into(), expr::ident("tube")));
+        self.ast.stock.push(("od".into(), expr::mm(od)));
+        self.ast.stock.push(("id".into(), expr::mm(id)));
+        self.ast.stock.push(("stick_out".into(), expr::mm(stick_out)));
+        self
+    }
+
     pub fn tool<F>(&mut self, name: impl Into<String>, tool_type: impl Into<String>, f: F) -> &mut Self
     where
         F: FnOnce(&mut ToolBuilder),
@@ -597,6 +617,10 @@ impl ProfileBuilder {
             chamfer: None,
             fillet: None,
             direction: None,
+            points: None,
+            tol: None,
+            rx: None,
+            rz: None,
             span: ZERO_SPAN,
         });
         self
@@ -611,6 +635,10 @@ impl ProfileBuilder {
             chamfer: None,
             fillet: None,
             direction: None,
+            points: None,
+            tol: None,
+            rx: None,
+            rz: None,
             span: ZERO_SPAN,
         });
         self
@@ -625,6 +653,10 @@ impl ProfileBuilder {
             chamfer: Some(expr::mm(chamfer_mm)),
             fillet: None,
             direction: None,
+            points: None,
+            tol: None,
+            rx: None,
+            rz: None,
             span: ZERO_SPAN,
         });
         self
@@ -639,6 +671,10 @@ impl ProfileBuilder {
             chamfer: None,
             fillet: Some(expr::rad(fillet_rad)),
             direction: None,
+            points: None,
+            tol: None,
+            rx: None,
+            rz: None,
             span: ZERO_SPAN,
         });
         self
@@ -653,6 +689,82 @@ impl ProfileBuilder {
             chamfer: None,
             fillet: None,
             direction: Some(direction.to_string()),
+            points: None,
+            tol: None,
+            rx: None,
+            rz: None,
+            span: ZERO_SPAN,
+        });
+        self
+    }
+
+    pub fn spline(&mut self, waypoints_dia_z: &[(f64, f64)], tol_mm: Option<f64>) -> &mut Self {
+        let pts: Vec<Expr> = waypoints_dia_z
+            .iter()
+            .map(|&(d, z)| Expr::Tuple(vec![expr::dia(d), expr::mm(z)], ZERO_SPAN))
+            .collect();
+        let (ed, ez) = waypoints_dia_z.last().copied().unwrap_or((0.0, 0.0));
+        self.segments.push(ProfileSegment {
+            kind: "spline".into(),
+            dia: expr::dia(ed),
+            z: expr::mm(ez),
+            radius: None,
+            chamfer: None,
+            fillet: None,
+            direction: None,
+            points: Some(Expr::List(pts, ZERO_SPAN)),
+            tol: tol_mm.map(expr::mm),
+            rx: None,
+            rz: None,
+            span: ZERO_SPAN,
+        });
+        self
+    }
+
+    pub fn curve(&mut self, samples_dia_z: &[(f64, f64)], tol_mm: Option<f64>) -> &mut Self {
+        let pts: Vec<Expr> = samples_dia_z
+            .iter()
+            .map(|&(d, z)| Expr::Tuple(vec![expr::dia(d), expr::mm(z)], ZERO_SPAN))
+            .collect();
+        let (ed, ez) = samples_dia_z.last().copied().unwrap_or((0.0, 0.0));
+        self.segments.push(ProfileSegment {
+            kind: "curve".into(),
+            dia: expr::dia(ed),
+            z: expr::mm(ez),
+            radius: None,
+            chamfer: None,
+            fillet: None,
+            direction: None,
+            points: Some(Expr::List(pts, ZERO_SPAN)),
+            tol: tol_mm.map(expr::mm),
+            rx: None,
+            rz: None,
+            span: ZERO_SPAN,
+        });
+        self
+    }
+
+    pub fn ellipse(
+        &mut self,
+        dia_mm: f64,
+        z_mm: f64,
+        rx_mm: f64,
+        rz_mm: f64,
+        direction: &str,
+        tol_mm: Option<f64>,
+    ) -> &mut Self {
+        self.segments.push(ProfileSegment {
+            kind: "ellipse".into(),
+            dia: expr::dia(dia_mm),
+            z: expr::mm(z_mm),
+            radius: None,
+            chamfer: None,
+            fillet: None,
+            direction: Some(direction.to_string()),
+            points: None,
+            tol: tol_mm.map(expr::mm),
+            rx: Some(expr::mm(rx_mm)),
+            rz: Some(expr::mm(rz_mm)),
             span: ZERO_SPAN,
         });
         self

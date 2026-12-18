@@ -128,18 +128,26 @@ jobs:
         run: |
           cargo build --target wasm32-unknown-unknown --release --lib
           cp target/wasm32-unknown-unknown/release/clearnc.wasm web/clearnc.wasm
+          node scripts/build_embed_bundle.mjs
+          node scripts/test_embed_viewer.mjs
           node scripts/ci_web_verify.mjs --bundle-examples
           node --test deploy/node-team/test/node-team.test.mjs deploy/cloudflare-team/test/team-backend.test.mjs
           STAGE="clearnc-${{ steps.meta.outputs.tag }}-web-wasm"
           mkdir -p "$STAGE"
           cp web/clearnc.wasm web/examples.json "$STAGE/"
           tar -czf "${STAGE}.tar.gz" "$STAGE"
+          EMBED_DIR="dist/embed/${{ steps.meta.outputs.tag }}"
+          if [ -d "$EMBED_DIR" ]; then
+            tar -czf "clearnc-${{ steps.meta.outputs.tag }}-embed-viewer.tar.gz" -C "dist/embed" "${{ steps.meta.outputs.tag }}"
+          fi
 
       - name: Upload WASM bundle
         uses: actions/upload-artifact@v4
         with:
           name: dist-web-wasm
-          path: clearnc-${{ steps.meta.outputs.tag }}-web-wasm.tar.gz
+          path: |
+            clearnc-${{ steps.meta.outputs.tag }}-web-wasm.tar.gz
+            clearnc-${{ steps.meta.outputs.tag }}-embed-viewer.tar.gz
 
       - name: Setup Pages
         uses: actions/configure-pages@v5

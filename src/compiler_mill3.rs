@@ -325,7 +325,7 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
     initial_deepest_cut_z: f64,
 ) -> MotionPlan {
     let uses_phase3_ref = program_uses_mill_referencing(prog);
-    let stock_dims = stock_xyz(&prog.stock);
+    let stock_dims = stock_xyz(prog);
     let mut tools_used = Vec::new();
     let mut setups = Vec::new();
     let mut published_datum_xy: HashMap<String, (crate::motion::Mat3i, f64, f64)> = HashMap::new();
@@ -18477,7 +18477,8 @@ fn mill_feed(op: &ExpandedOp, tool: &HashMap<String, EvalVal>) -> f64 {
     600.0
 }
 
-fn stock_xyz(stock: &HashMap<String, EvalVal>) -> (f64, f64, f64) {
+fn stock_xyz(prog: &ExpandedProgram) -> (f64, f64, f64) {
+    let stock = &prog.stock;
     if let Some(EvalVal::Tuple(t)) = stock.get("size") {
         if t.len() == 3 {
             return (
@@ -18486,6 +18487,9 @@ fn stock_xyz(stock: &HashMap<String, EvalVal>) -> (f64, f64, f64) {
                 t[2].as_qty().map(|q| q.value).unwrap_or(25.0),
             );
         }
+    }
+    if let Some(rev) = crate::turning_geom::extract_revolved_stock(prog) {
+        return rev.bounding_box_dims();
     }
     if let Some(EvalVal::List(_)) = stock.get("points").or_else(|| stock.get("vertices")) {
         let verts = crate::geom2d::parse_eval_vertices(
@@ -18497,6 +18501,32 @@ fn stock_xyz(stock: &HashMap<String, EvalVal>) -> (f64, f64, f64) {
             let sz = q_or(stock.get("thickness").or_else(|| stock.get("height")), 25.0);
             return ((x1 - x0).max(1.0), (y1 - y0).max(1.0), sz);
         }
+    }
+    if let Some(cname) = stock.get("contour").and_then(EvalVal::as_str) {
+        if let Some(cont) = prog.contours.get(cname) {
+            if let Some(poly) = crate::geom2d::contour_to_polygon(cont) {
+                if let Some((x0, x1, y0, y1)) = polygon_bounds(&poly) {
+                    let sz = q_or(stock.get("thickness").or_else(|| stock.get("height")), 25.0);
+                    return ((x1 - x0).max(1.0), (y1 - y0).max(1.0), sz);
+                }
+            }
+        }
+    }
+    if let Some(dia) = stock
+        .get("dia")
+        .or_else(|| stock.get("od"))
+        .and_then(EvalVal::as_qty)
+        .map(|q| q.value)
+        .filter(|&d| d > 0.0)
+    {
+        let h = q_or(
+            stock
+                .get("height")
+                .or_else(|| stock.get("length"))
+                .or_else(|| stock.get("thickness")),
+            25.0,
+        );
+        return (dia, dia, h);
     }
     (100.0, 100.0, 25.0)
 }

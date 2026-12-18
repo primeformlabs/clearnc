@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.27.5" />
+  <link rel="stylesheet" href="./landing.css?v=0.27.6" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.27.5</span>
+        <span class="brand-tag">v0.27.6</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.27.5
+            Release Notes &middot; ClearNC v0.27.6
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -83,7 +83,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 78 of 78 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 79 of 79 releases</span>
         </div>
       </div>
     </section>
@@ -125,8 +125,40 @@
           </article>
           -->
 
-          <!-- ===== v0.27.5 (LATEST): Automatic Drill-then-Enlarge for Bores (#83) & Entry Pilot Drills for Narrow Closed Slots (#84) ===== -->
-          <article id="v0.27.5" class="release-entry latest" data-categories="language gcode sim">
+          <!-- ===== v0.27.6 (LATEST): Multi-Standard Threading, Revolved Stock Turn-to-Mill Chaining & Unified Sequential Viewer ===== -->
+          <article id="v0.27.6" class="release-entry latest" data-categories="language gcode sim">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.27.6" target="_blank" rel="noopener noreferrer">v0.27.6</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 18, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-language">Lathe &amp; Threads</span>
+                <span class="release-tag tag-sim">Turn &rarr; Mill Chain</span>
+                <span class="release-tag tag-gcode">Embed Viewer</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Full Lathe Coverage, Turn &rarr; Mill Stock Handoff &amp; Unified Embed Viewer</span>
+                  <h2>Multi-Standard Lathe Threading &amp; Knurling, Stepped Revolved Milling Blanks, Multi-Program Chaining &amp; Unified Sequential Viewer</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge added">Added</span><span><strong>Multi-Standard &amp; Left-Hand Lathe Threading:</strong> Expanded lathe &amp; mill-turn threading beyond ISO metric right-hand to support UN/UNC/UNF/UNEF, BSPP/BSPT, tapered NPT/NPTF, Trapezoidal (<code>Tr</code>), Acme, custom/worm geometry, and left-hand (<code>-LH</code> / <code>hand: left</code>) threads across validation, all 4 lathe post-processors, G-code verification, and 2D/3D cutaway simulation.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Plate-Cut Round Blanks, Freeform Curved Turning Profiles &amp; Knurling:</strong> Added <code>round_blank</code>/<code>plate_blank</code>/<code>disc</code> stock forms, <code>spline</code>/<code>curve</code>/<code>ellipse</code> turning profile primitives lowered to tangent arcs/segments for stable TNRC, and lathe/mill-turn <code>knurl</code> operations with 2D crosshatch &amp; 3D textured band visualization.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Stepped Revolved Blank Stock &amp; Laser-Cut Plate Blanks for 3-Axis Milling:</strong> 3-axis milling programs can now declare self-contained stepped revolved blanks (<code>form: revolved</code> along X/Y/Z with OD profile, optional bore profile, and upstream <code>from_program</code> traceability) initialized directly into true 3D volumetric simulation and WebGL rendering from Setup 1, alongside 2D contour-referenced cut-plate blanks for Laser &rarr; Milling.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Multi-Program Turn &rarr; Mill Chaining &amp; Stock Consistency Verification:</strong> Added chained multi-program compilation &amp; simulation (Rust API + <code>clearnc_compile_chain</code> WASM export + off-main-thread JS <code>compileChain</code>) that extracts Op 1&rsquo;s exact finished turned solid, aligns it into Op 2&rsquo;s VMC fixture orientation, cross-checks against Op 2&rsquo;s standalone expected blank, and flags diameter/bore/length mismatches with <code>CNC-CHAIN01</code>.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Embedded Customer Mode, Clean Teardown &amp; Unified Sequential Multi-Stage Viewer:</strong> Added idempotent <code>destroy()</code>/<code>dispose()</code> lifecycle cleanup (rAF, observers, listeners, WebGL context release), Customer/Minimal display mode, configurable default lathe view (<code>3d_cutaway</code> or <code>2d</code>), visual live-center tailstock rendering, unified multi-stage sequential playback (<code>setStages</code> / <code>setStage</code>) transitioning seamlessly from Turning to Milling, and a version-synced immutable embed bundle packager.</span></li>
+                <li><span class="change-badge verified">Verified</span><span>Full Rust test suite (195 unit tests + all integration suites across 55 machines, lathe integration gaps, and Turn &rarr; Mill chaining), embed viewer lifecycle &amp; multi-stage tests, and <code>v0.27.6</code> zero-import WASM + Studio web verification (0 errors, 0 crashes, 0 gouges).</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html">Open ClearNC Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.27.5: Automatic Drill-then-Enlarge for Bores (#83) & Entry Pilot Drills for Narrow Closed Slots (#84) ===== -->
+          <article id="v0.27.5" class="release-entry" data-categories="language gcode sim">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.27.5" target="_blank" rel="noopener noreferrer">v0.27.5</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 17, 2026</span>
@@ -139,7 +171,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; Automatic Drilling Strategies (#83 &amp; #84)</span>
+                  <span class="release-kicker">Automatic Drilling Strategies (#83 &amp; #84)</span>
                   <h2>Automatic Drill-then-Enlarge for Helical Bores &amp; Open-Air Entry Pilot Drills for Narrow Closed Slots</h2>
                 </div>
               </div>
@@ -3078,7 +3110,7 @@
           <span class="brand">
             <span>ClearNC</span>
           </span>
-          <span>v0.27.5 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
+          <span>v0.27.6 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
         </div>
 
         <div class="footer-links">
@@ -3093,6 +3125,6 @@
     </div>
   </footer>
 
-  <script src="./landing.js?v=0.27.5"></script>
+  <script src="./landing.js?v=0.27.6"></script>
 </body>
 </html>

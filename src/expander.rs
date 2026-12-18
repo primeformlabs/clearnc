@@ -322,10 +322,10 @@ impl Expander {
 
         let mut profiles = HashMap::new();
         for p in &ast.profiles {
-            let mut segs = Vec::new();
+            let mut segs: Vec<EvaluatedProfileSeg> = Vec::new();
             for s in &p.segments {
-                match self.eval_profile_seg(&p.name, s) {
-                    Ok(es) => segs.push(es),
+                match self.eval_profile_seg_into(&p.name, s, &mut segs) {
+                    Ok(()) => {}
                     Err(e) => report.add_error(e.code, e.rule, e.msg, Some(e.span), None, None, None),
                 }
             }
@@ -578,6 +578,179 @@ impl Expander {
         };
         crate::workholding_stages::resolve_edge_clamps_in_program(&mut prog, report);
         prog
+    }
+
+    fn eval_profile_seg_into(
+        &self,
+        pname: &str,
+        seg: &ProfileSegment,
+        out: &mut Vec<EvaluatedProfileSeg>,
+    ) -> Result<(), EvalErr> {
+        let tol_mm = match &seg.tol {
+            Some(t) => as_length_mm(&self.eval_expr(t, &self.global_env)?, seg.span)?
+                .clamp(0.001, 0.5),
+            None => 0.005,
+        };
+
+        if matches!(seg.kind.as_str(), "spline" | "curve") {
+            let Some(ref pts_expr) = seg.points else {
+                return Err(EvalErr {
+                    code: "CNC-U14",
+                    rule: "invalid_profile_curve",
+                    msg: format!("Profile '{}' '{}' segment requires a points list [(dia ..., z ...), ...]", pname, seg.kind),
+                    span: seg.span,
+                });
+            };
+            let ev = self.eval_expr(pts_expr, &self.global_env)?;
+            let EvalVal::List(items) = ev else {
+                return Err(EvalErr {
+                    code: "CNC-U14",
+                    rule: "invalid_profile_curve",
+                    msg: format!("Profile '{}' '{}' points must evaluate to a list of (dia, z) tuples", pname, seg.kind),
+                    span: seg.span,
+                });
+            };
+            let mut raw_pts: Vec<crate::lathe_path::P> = Vec::with_capacity(items.len() + 1);
+            if let Some(prev) = out.last() {
+                raw_pts.push(crate::lathe_path::P {
+                    z: prev.z_mm,
+                    r: prev.dia_mm * 0.5,
+                });
+            }
+            for item in items {
+                let EvalVal::Tuple(pair) = item else {
+                    return Err(EvalErr {
+                        code: "CNC-U14",
+                        rule: "invalid_profile_curve",
+                        msg: format!("Profile '{}' '{}' point must be a (dia, z) tuple", pname, seg.kind),
+                        span: seg.span,
+                    });
+                };
+                if pair.len() != 2 {
+                    return Err(EvalErr {
+                        code: "CNC-U14",
+                        rule: "invalid_profile_curve",
+                        msg: format!("Profile '{}' '{}' point tuple must have 2 elements (dia, z)", pname, seg.kind),
+                        span: seg.span,
+                    });
+                }
+                let dia_mm = match pair[0].as_qty() {
+                    Some(q) if matches!(q.dimension, Dimension::Diameter | Dimension::Length) => q.value,
+                    _ => {
+                        return Err(EvalErr {
+                            code: "CNC-L09",
+                            rule: "lathe_explicit_diameter",
+                            msg: format!("Profile '{pname}' curve point diameter must be in mm (e.g. dia 24mm)"),
+                            span: seg.span,
+                        });
+                    }
+                };
+                let z_mm = match pair[1].as_qty() {
+                    Some(q) if q.dimension == Dimension::Length => q.value,
+                    _ => {
+                        return Err(EvalErr {
+                            code: "CNC-U01",
+                            rule: "unit_mismatch",
+                            msg: format!("Profile '{pname}' curve point z coordinate must be in mm"),
+                            span: seg.span,
+                        });
+                    }
+                };
+                let pt = crate::lathe_path::P { z: z_mm, r: dia_mm * 0.5 };
+                if raw_pts.last().is_none_or(|p| (p.z - pt.z).hypot(p.r - pt.r) > 1e-6) {
+                    raw_pts.push(pt);
+                }
+            }
+            if raw_pts.len() < 2 {
+                return Err(EvalErr {
+                    code: "CNC-U14",
+                    rule: "invalid_profile_curve",
+                    msg: format!("Profile '{}' '{}' requires at least 2 distinct (dia, z) points", pname, seg.kind),
+                    span: seg.span,
+                });
+            }
+            // If this is the very first segment in the profile, emit a `start` vertex at raw_pts[0].
+            if out.is_empty() {
+                out.push(EvaluatedProfileSeg {
+                    kind: "start".into(),
+                    dia_mm: raw_pts[0].r * 2.0,
+                    z_mm: raw_pts[0].z,
+                    radius_mm: None,
+                    chamfer_mm: None,
+                    fillet_mm: None,
+                    direction: None,
+                });
+            }
+            let sampled = if seg.kind == "spline" {
+                crate::lathe_path::sample_catmull_rom_zr(&raw_pts, tol_mm)
+            } else {
+                raw_pts
+            };
+            let fitted = crate::lathe_path::fit_curve_to_profile_segs(&sampled, tol_mm);
+            out.extend(fitted);
+            return Ok(());
+        }
+
+        if seg.kind == "ellipse" {
+            let Some(prev) = out.last() else {
+                return Err(EvalErr {
+                    code: "CNC-U14",
+                    rule: "invalid_profile_curve",
+                    msg: format!("Profile '{pname}' ellipse segment must follow a start/line/arc segment"),
+                    span: seg.span,
+                });
+            };
+            let dv = self.eval_expr(&seg.dia, &self.global_env)?;
+            let dia_mm = match dv.as_qty() {
+                Some(q) if q.dimension == Dimension::Diameter => q.value,
+                _ => {
+                    return Err(EvalErr {
+                        code: "CNC-L09",
+                        rule: "lathe_explicit_diameter",
+                        msg: format!("Profile '{pname}' ellipse requires explicit 'dia ... mm' target"),
+                        span: seg.span,
+                    });
+                }
+            };
+            let zv = self.eval_expr(&seg.z, &self.global_env)?;
+            let z_mm = match zv.as_qty() {
+                Some(q) if q.dimension == Dimension::Length => q.value,
+                _ => {
+                    return Err(EvalErr {
+                        code: "CNC-U01",
+                        rule: "unit_mismatch",
+                        msg: format!("Profile '{pname}' ellipse z coordinate must be in mm"),
+                        span: seg.span,
+                    });
+                }
+            };
+            let rx_mm = match &seg.rx {
+                Some(e) => as_radius_mm(&self.eval_expr(e, &self.global_env)?, seg.span)?,
+                None => ((dia_mm * 0.5 - prev.dia_mm * 0.5).abs()).max(1.0),
+            };
+            let rz_mm = match &seg.rz {
+                Some(e) => as_radius_mm(&self.eval_expr(e, &self.global_env)?, seg.span)?,
+                None => (z_mm - prev.z_mm).abs().max(1.0),
+            };
+            let cw = seg.direction.as_deref() != Some("ccw");
+            let p0 = crate::lathe_path::P { z: prev.z_mm, r: prev.dia_mm * 0.5 };
+            let p1 = crate::lathe_path::P { z: z_mm, r: dia_mm * 0.5 };
+            let Some(sampled) = crate::lathe_path::sample_ellipse_zr(p0, p1, rx_mm, rz_mm, cw, tol_mm) else {
+                return Err(EvalErr {
+                    code: "CNC-U14",
+                    rule: "invalid_profile_curve",
+                    msg: format!("Profile '{pname}' ellipse has degenerate endpoints or semi-axes"),
+                    span: seg.span,
+                });
+            };
+            let fitted = crate::lathe_path::fit_curve_to_profile_segs(&sampled, tol_mm);
+            out.extend(fitted);
+            return Ok(());
+        }
+
+        let es = self.eval_profile_seg(pname, seg)?;
+        out.push(es);
+        Ok(())
     }
 
     fn eval_profile_seg(&self, pname: &str, seg: &ProfileSegment) -> Result<EvaluatedProfileSeg, EvalErr> {

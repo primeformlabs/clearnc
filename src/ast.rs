@@ -67,6 +67,10 @@ pub struct ProfileSegment {
     pub chamfer: Option<Expr>,
     pub fillet: Option<Expr>,
     pub direction: Option<String>,
+    pub points: Option<Expr>,
+    pub tol: Option<Expr>,
+    pub rx: Option<Expr>,
+    pub rz: Option<Expr>,
     pub span: SourceSpan,
 }
 

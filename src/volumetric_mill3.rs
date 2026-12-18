@@ -416,6 +416,101 @@ impl VolumetricBlock3D {
         Some(vb)
     }
 
+    /// Initialize a 3D volumetric billet from a stepped revolved blank (`RevolvedBlankSpec`),
+    /// supporting arbitrary outer diameter profiles (steps, shoulders, tapers, grooves, arcs)
+    /// and optional inner bore profiles along canonical Op 1 axis `x`, `y`, or `z`.
+    /// Voxels outside `od_r(u)` or inside `id_r(u)` start empty with `TAG_STOCK`.
+    pub fn new_revolved(
+        spec: &crate::turning_geom::RevolvedBlankSpec,
+        res: SimResolution,
+    ) -> Option<Self> {
+        let (raw_w, raw_y, raw_h) = spec.bounding_box_dims();
+        if !raw_w.is_finite()
+            || !raw_y.is_finite()
+            || !raw_h.is_finite()
+            || raw_w <= 1e-3
+            || raw_y <= 1e-3
+            || raw_h <= 1e-3
+        {
+            return None;
+        }
+        let mut vb = Self::new(raw_w, raw_y, raw_h, res);
+        let nx = vb.dims[0];
+        let ny = vb.dims[1];
+        let nz = vb.dims[2];
+        let dv_x = vb.cell_size[0];
+        let dv_y = vb.cell_size[1];
+        let dv_z = vb.cell_size[2];
+        let hx = raw_w * 0.5;
+        let hy = raw_y * 0.5;
+        let hz = raw_h * 0.5;
+
+        match spec.axis {
+            'y' => {
+                for iy in 0..ny {
+                    let u = (iy as f64 + 0.5) * dv_y;
+                    let (od_r, id_r) = spec.radii_at_u(u);
+                    let od2 = od_r * od_r;
+                    let id2 = id_r * id_r;
+                    let has_bore = id_r > 0.05;
+                    for iz in 0..nz {
+                        let pz = -hz + (iz as f64 + 0.5) * dv_z;
+                        let pz2 = pz * pz;
+                        for ix in 0..nx {
+                            let px = -hx + (ix as f64 + 0.5) * dv_x;
+                            let r2 = px * px + pz2;
+                            if od_r <= 0.05 || r2 > od2 || (has_bore && r2 < id2) {
+                                vb.clear_voxel(ix, iy, iz, TAG_STOCK);
+                            }
+                        }
+                    }
+                }
+            }
+            'z' => {
+                for iz in 0..nz {
+                    let u = (iz as f64 + 0.5) * dv_z;
+                    let (od_r, id_r) = spec.radii_at_u(u);
+                    let od2 = od_r * od_r;
+                    let id2 = id_r * id_r;
+                    let has_bore = id_r > 0.05;
+                    for iy in 0..ny {
+                        let py = -hy + (iy as f64 + 0.5) * dv_y;
+                        let py2 = py * py;
+                        for ix in 0..nx {
+                            let px = -hx + (ix as f64 + 0.5) * dv_x;
+                            let r2 = px * px + py2;
+                            if od_r <= 0.05 || r2 > od2 || (has_bore && r2 < id2) {
+                                vb.clear_voxel(ix, iy, iz, TAG_STOCK);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {
+                // Default: axis == 'x' (spindle axis along X, standard VMC shaft / V-block setup)
+                for ix in 0..nx {
+                    let u = (ix as f64 + 0.5) * dv_x;
+                    let (od_r, id_r) = spec.radii_at_u(u);
+                    let od2 = od_r * od_r;
+                    let id2 = id_r * id_r;
+                    let has_bore = id_r > 0.05;
+                    for iz in 0..nz {
+                        let pz = -hz + (iz as f64 + 0.5) * dv_z;
+                        let pz2 = pz * pz;
+                        for iy in 0..ny {
+                            let py = -hy + (iy as f64 + 0.5) * dv_y;
+                            let r2 = py * py + pz2;
+                            if od_r <= 0.05 || r2 > od2 || (has_bore && r2 < id2) {
+                                vb.clear_voxel(ix, iy, iz, TAG_STOCK);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Some(vb)
+    }
+
     /// Count of remaining solid voxels in this volumetric block.
     pub fn solid_voxel_count(&self) -> usize {
         self.occ.iter().map(|b| b.count_ones() as usize).sum()

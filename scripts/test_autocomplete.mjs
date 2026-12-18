@@ -772,7 +772,7 @@ test('ClearNCEditor folded earlier block + inline autocomplete later in file use
 });
 
 /* =========================================================================
- * DATUM X_ZERO / Y_ZERO / CORNER / PRE_MACHINED AUTOCOMPLETE (v0.27.5)
+ * DATUM X_ZERO / Y_ZERO / CORNER / PRE_MACHINED AUTOCOMPLETE (v0.27.6)
  * ========================================================================= */
 
 test('datum x_zero suggests stock_left/stock_right/part_left/part_right and excludes Y edges', () => {

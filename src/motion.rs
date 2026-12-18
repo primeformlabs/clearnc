@@ -929,17 +929,20 @@ pub fn setup_stock_dims(
     setup: &crate::expander::ExpandedSetup,
     setup_rot: Option<Mat3i>,
 ) -> Option<(f64, f64, f64)> {
-    let crate::expander::EvalVal::Tuple(t) = prog.stock.get("size")? else {
+    let raw = if let Some(crate::expander::EvalVal::Tuple(t)) = prog.stock.get("size") {
+        if t.len() != 3 {
+            return None;
+        }
+        (
+            t[0].as_qty()?.value,
+            t[1].as_qty()?.value,
+            t[2].as_qty()?.value,
+        )
+    } else if let Some(rev) = crate::turning_geom::extract_revolved_stock(prog) {
+        rev.bounding_box_dims()
+    } else {
         return None;
     };
-    if t.len() != 3 {
-        return None;
-    }
-    let raw = (
-        t[0].as_qty()?.value,
-        t[1].as_qty()?.value,
-        t[2].as_qty()?.value,
-    );
     let rot = setup_rot.unwrap_or_else(|| {
         resolve_setup_orientations(&prog.setups)
             .into_iter()

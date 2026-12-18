@@ -11,6 +11,8 @@
  * breaking changes to any exported function.
  */
 
+export const CLEARNC_WASM_VERSION = '0.27.6';
+
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder('utf-8');
 const assetQuery = new URL(import.meta.url).search;
@@ -850,6 +852,28 @@ export async function certify(req) {
     return null;
   }
   return callDirectJsonExport('clearnc_certify', req);
+}
+
+/**
+ * Compile and simulate an ordered multi-program manufacturing chain (e.g. Op 1 Lathe → Op 2 VMC Mill),
+ * handing off exact finished turned stock into downstream 3-axis milling and cross-checking
+ * standalone revolved stock declarations.
+ */
+export async function compileChain(req) {
+  await initWasm();
+  if (activeMode === 'worker' && compilerWorker) {
+    const res = await sendWorkerRpc('compileChain', req);
+    if (res?.unsupported) {
+      throw new Error('Loaded clearnc.wasm does not export clearnc_compile_chain');
+    }
+    if (res?.decodedInWorker) return res.data;
+    return decodeJsonBuffer(res.rawBuffer);
+  }
+  const ex = await initDirectWasm();
+  if (typeof ex.clearnc_compile_chain !== 'function') {
+    throw new Error('Loaded clearnc.wasm does not export clearnc_compile_chain');
+  }
+  return callDirectJsonExport('clearnc_compile_chain', req);
 }
 
 export async function formatProgram(source, opts = {}) {

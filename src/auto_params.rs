@@ -2769,18 +2769,22 @@ pub fn apply_turning_auto_params(
 
                 // Single-point `thread` pass schedule (`infeed`, `first_pass`, `min_pass`, `finish_allowance`, `spring_passes`, `run_in`)
                 if kind == "thread" && wants_auto_secondary {
-                    let pitch = op
-                        .fields
-                        .get("spec")
-                        .and_then(EvalVal::as_str)
-                        .and_then(parse_iso_metric_pitch)
+                    let resolved_th = crate::turning_geom::resolve_lathe_thread_spec(&op.fields);
+                    let pitch = resolved_th
+                        .as_ref()
+                        .map(|t| t.pitch_mm)
+                        .or_else(|| {
+                            op.fields
+                                .get("spec")
+                                .and_then(EvalVal::as_str)
+                                .and_then(parse_iso_metric_pitch)
+                        })
                         .unwrap_or(1.5)
                         .max(0.4);
-                    let tdepth = if is_id_op {
-                        0.5413 * pitch
-                    } else {
-                        0.6134 * pitch
-                    };
+                    let tdepth = resolved_th
+                        .as_ref()
+                        .map(|t| t.thread_depth_mm(is_id_op))
+                        .unwrap_or_else(|| if is_id_op { 0.5413 * pitch } else { 0.6134 * pitch });
 
                     if !op.fields.contains_key("infeed") {
                         op.fields
@@ -3161,12 +3165,18 @@ fn resolve_tool_dia(tool: &HashMap<String, EvalVal>, op: &ExpandedOp) -> f64 {
 }
 
 fn parse_iso_metric_dia(spec: &str) -> Option<f64> {
+    if let Some(t) = crate::turning_geom::parse_thread_spec(spec) {
+        return Some(t.major_dia_mm);
+    }
     let up = spec.trim().to_ascii_uppercase();
     let rest = up.strip_prefix('M')?;
     rest.split(['X', '*']).next()?.trim().parse::<f64>().ok()
 }
 
 fn parse_iso_metric_pitch(spec: &str) -> Option<f64> {
+    if let Some(t) = crate::turning_geom::parse_thread_spec(spec) {
+        return Some(t.pitch_mm);
+    }
     let up = spec.trim().to_ascii_uppercase();
     let rest = up.strip_prefix('M')?;
     let mut parts = rest.split(['X', '*']);

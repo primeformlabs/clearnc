@@ -7,6 +7,8 @@
  * - Transparent 2D overlay canvas for wireframes, toggleable toolpaths, cutter & 3D crash markers
  */
 
+export const CLEARNC_VIEWER_VERSION = '0.27.6';
+
 import {
   buildCadMillMesh,
   evaluateCadMillState,
@@ -22,7 +24,7 @@ import {
   buildUnderSupportsCacheKey,
   inferActiveStageName,
   underSupportStageMatches,
-} from './clearnc-cad.js?v=0.27.5';
+} from './clearnc-cad.js?v=0.27.6';
 
 export {
   buildFixtureSolidAndEdgeMesh,
@@ -39,7 +41,7 @@ import {
   parseExactStepDeviationSummary,
   computeStepDeviationAnalysis,
   transformCadMeshForSetup,
-} from './clearnc-step-preview.js?v=0.27.5';
+} from './clearnc-step-preview.js?v=0.27.6';
 import {
   drawMillingTool3D,
   drawLatheTool2D,
@@ -47,8 +49,8 @@ import {
   buildMillingToolWebGLMesh,
   buildLatheToolWebGLMesh,
   isCenterlineLatheTool,
-} from './clearnc-tools-viz.js?v=0.27.5';
-import { MeasureController } from './clearnc-measure.js?v=0.27.5';
+} from './clearnc-tools-viz.js?v=0.27.6';
+import { MeasureController } from './clearnc-measure.js?v=0.27.6';
 
 /* ===== FROZEN EXACT FRAME BINARY PROTOCOL (v0.27.0 — MAGIC "CNCE") ===== */
 
@@ -2536,6 +2538,71 @@ const VIZ_MOBILE_CSS = `
 .viz-canvas {
   touch-action: none;
 }
+.viz-stages-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.viz-stage-arrow {
+  opacity: 0.45;
+  font-size: 11px;
+  user-select: none;
+  padding: 0 1px;
+}
+.viz-stage-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.viz-stage-idx {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  background: rgba(148, 163, 184, 0.22);
+}
+.viz-stage-btn.active .viz-stage-idx {
+  background: rgba(255, 255, 255, 0.25);
+}
+/* Customer / Minimal embedded display mode — clean customer-facing controls only */
+.viz-root[data-viz-mode="customer"] [data-el="sim-source"],
+.viz-root[data-viz-mode="customer"] [data-el="orient-part-btn"],
+.viz-root[data-viz-mode="customer"] [data-el="mill5-view"],
+.viz-root[data-viz-mode="customer"] [data-el="tp-scope"],
+.viz-root[data-viz-mode="customer"] [data-toggle="toolpaths"],
+.viz-root[data-viz-mode="customer"] [data-toggle="rapids"],
+.viz-root[data-viz-mode="customer"] [data-toggle="fixtures"],
+.viz-root[data-viz-mode="customer"] [data-toggle="stock"],
+.viz-root[data-viz-mode="customer"] [data-toggle="datums"],
+.viz-root[data-viz-mode="customer"] [data-toggle="measure"],
+.viz-root[data-viz-mode="customer"] [data-toggle="profiles"],
+.viz-root[data-viz-mode="customer"] [data-toggle="targetcad"],
+.viz-root[data-viz-mode="customer"] [data-toggle="stepdiff"],
+.viz-root[data-viz-mode="customer"] [data-toggle="diagnostics"],
+.viz-root[data-viz-mode="customer"] [data-toggle="autopause"],
+.viz-root[data-viz-mode="customer"] [data-el="cp-panel"],
+.viz-root[data-viz-mode="customer"] [data-el="crash-pill"],
+.viz-root[data-viz-mode="customer"] [data-el="gouge-pill"],
+.viz-root[data-viz-mode="customer"] [data-el="diag-tooltip"],
+.viz-root[data-viz-mode="customer"] [data-el="compare-bar"],
+.viz-root[data-viz-mode="customer"] [data-el="cnc-modals"],
+.viz-root[data-viz-mode="customer"] [data-el="handoff-card"],
+.viz-root[data-viz-mode="customer"] [data-el="step-match-wrap"],
+.viz-root[data-viz-mode="customer"] [data-el="profile-legend"],
+.viz-root[data-viz-mode="customer"] [data-el="hud-gcode"],
+.viz-root[data-viz-mode="customer"] [data-el="hud-coords"],
+.viz-root[data-viz-mode="customer"] [data-el="hud-legend"],
+.viz-root[data-viz-mode="customer"] [data-el="m-engine-chip"],
+.viz-root[data-viz-mode="customer"] [data-cam="top"],
+.viz-root[data-viz-mode="customer"] [data-cam="front"],
+.viz-root[data-viz-mode="customer"] [data-cam="side"] {
+  display: none !important;
+}
 .viz-m-topbar,
 .viz-m-sheet-backdrop,
 .viz-m-sheet-hdr,
@@ -3509,15 +3576,17 @@ export function selectMill3RenderEngine({
     Array.isArray(vm?.step_meshes) &&
     vm.step_meshes.some((sm) => (sm?.after_segment ?? -1) === fullCount)
   );
-  // Multi-setup 3D volumetric carryover: whenever a carryover setup (Op 2+) has a true 3D
-  // volumetric mesh (`initial_mesh` / `step_meshes` / `final_mesh`), keep `useVolumetric3D = true`
-  // during BOTH live playback AND scrubbing/paused, and in BOTH CAD Solid and Voxel modes.
-  // Falling back to the 2.5D heightfield collapses each (x, y) column into [bottom_z, heights],
-  // filling in and hiding carried-over side-wall profiles, slots, pockets, cross-holes, and L-cavities.
+  // Multi-setup 3D volumetric carryover & stepped revolved blank stock (Turn → Mill):
+  // whenever a carryover setup (Op 2+) OR a 3-axis milling setup starting from a stepped
+  // revolved blank has a true 3D volumetric mesh (`initial_mesh` / `step_meshes` / `final_mesh`),
+  // keep `useVolumetric3D = true` during BOTH live playback AND scrubbing/paused, and in BOTH
+  // CAD Solid and Voxel modes. Falling back to the 2.5D heightfield collapses each (x, y) column
+  // into [bottom_z, heights], hiding turned shoulders, grooves, bores, and carried-over side cuts.
+  const isRevolvedStock = Boolean(M?.cad?.stock_form === 'revolved');
   const useVolumetric3D = Boolean(
     useWebGL &&
     hasVolumetricMesh &&
-    isCarryoverSetup &&
+    (isCarryoverSetup || isRevolvedStock) &&
     !activeMillDiff &&
     !activeCompareHeatmap
   );
@@ -3572,10 +3641,28 @@ export function selectMill3RenderEngine({
   };
 }
 
+function normalizeLatheViewOption(val) {
+  const s = String(val ?? '').trim().toLowerCase();
+  if (s === '3d' || s === '3d_cutaway' || s === '3d-cutaway' || s === 'cutaway') return '3d';
+  if (s === '2d' || s === '2d_section' || s === '2d-section' || s === 'section') return '2d';
+  return '2d';
+}
+
+function normalizeDisplayModeOption(options = {}) {
+  if (options.customerMode === true) return 'customer';
+  const raw = String(options.mode ?? options.displayMode ?? 'full').trim().toLowerCase();
+  return (raw === 'customer' || raw === 'minimal') ? 'customer' : 'full';
+}
+
 export class ClearNCVisualizer {
   constructor(hostEl, options = {}) {
     this.hostEl = hostEl;
+    this._destroyed = false;
+    this._disposingGl = false;
+    this.displayMode = normalizeDisplayModeOption(options);
+    this.customerMode = this.displayMode === 'customer';
     this.onStepActive = options.onStepActive || (() => {});
+    this.onStageActive = options.onStageActive || (() => {});
     this.onCollisionClick = options.onCollisionClick || (() => {});
     this.onGougeClick = options.onGougeClick || (() => {});
     this.onDiagnosticClick = options.onDiagnosticClick || (() => {});
@@ -3628,7 +3715,7 @@ export class ClearNCVisualizer {
     this.gouges = [];
     this.focusedGouge = null;
     this.diagnostics = [];
-    this.showDiagnostics = true;
+    this.showDiagnostics = !this.customerMode;
     this.focusedDiagnostic = null;
     this.hoveredDiagnostic = null;
     this.theme = options.theme || 'dark';
@@ -3636,8 +3723,14 @@ export class ClearNCVisualizer {
     this.renderMode = 'cad'; // 'cad' | 'voxel_high' | 'voxel_ultra'
     this.mill5Mode = 'cad';  // 'cad' | 'voxel_standard' | 'voxel_high' | 'voxel_ultra'
     this.mill5View = 'machine'; // 'machine' | 'part'
-    this.latheView = '2d';   // '2d' | '3d'
+    this.latheView = normalizeLatheViewOption(
+      options.defaultLatheView ?? options.latheView ?? options.initialView ?? '2d'
+    );   // '2d' | '3d'
+    this._defaultLatheView = this.latheView;
     this.setupIdx = 0;
+    this.stages = [];
+    this.stageIdx = 0;
+    this._inStageSwitch = false;
 
     // Playback state
     this.playing = false;
@@ -3820,7 +3913,7 @@ export class ClearNCVisualizer {
   _buildDom() {
     this.hostEl.innerHTML = `
       <style data-el="viz-mobile-styles">${VIZ_MOBILE_CSS}</style>
-      <div class="viz-root" data-mobile="${this._mobileMode ? 'true' : 'false'}" data-viz-theme="${this.theme}" data-mobile-drawer="closed" data-mobile-sheet="none">
+      <div class="viz-root" data-viz-mode="${this.displayMode}" data-mobile="${this._mobileMode ? 'true' : 'false'}" data-viz-theme="${this.theme}" data-mobile-drawer="closed" data-mobile-sheet="none">
         <div class="viz-m-sheet-backdrop" data-el="viz-m-backdrop"></div>
         <div class="viz-topbar">
           <div class="viz-m-sheet-hdr">
@@ -3830,6 +3923,7 @@ export class ClearNCVisualizer {
               <button type="button" class="viz-m-sheet-close" data-m-act="close-drawer" aria-label="Close 3D Controls &amp; Layers">&times;</button>
             </div>
           </div>
+          <div class="viz-topbar-group viz-stages-group" data-el="viz-stages" style="display:none;"></div>
           <div class="viz-topbar-group" data-el="viz-setups"></div>
           <div class="viz-topbar-group">
             <div class="viz-seg viz-source-seg" data-el="sim-source" role="group" aria-label="Simulation Source" style="display:none;">
@@ -3852,8 +3946,8 @@ export class ClearNCVisualizer {
               <button type="button" class="viz-btn" data-m5view="part" title="Part-Fixed View: keep workpiece upright while cutter orbits around part">Part View</button>
             </div>
             <div class="viz-seg" data-el="lathe-view" role="group" aria-label="Lathe View Mode" style="display:none;">
-              <button type="button" class="viz-btn active" data-lview="2d">2D Section</button>
-              <button type="button" class="viz-btn" data-lview="3d">3D Cutaway</button>
+              <button type="button" class="viz-btn ${this.latheView === '2d' ? 'active' : ''}" data-lview="2d">2D Section</button>
+              <button type="button" class="viz-btn ${this.latheView === '3d' ? 'active' : ''}" data-lview="3d">3D Cutaway</button>
             </div>
             <button type="button" class="viz-btn" data-toggle="toolpaths" aria-pressed="false" title="Show or hide toolpath lines to inspect the pure machined solid">Toolpaths</button>
             <button type="button" class="viz-btn" data-toggle="rapids" aria-pressed="false" title="Toggle amber rapid moves">Rapids</button>
@@ -4069,8 +4163,8 @@ export class ClearNCVisualizer {
                 <button type="button" class="viz-m-seg-btn compact" data-m-a-m5view="part">Part View</button>
               </div>
               <div class="viz-m-seg-row" data-el="m-a-lathe-view" style="display:none;">
-                <button type="button" class="viz-m-seg-btn active" data-m-a-lview="2d"><span>2D Profile</span><small>Section</small></button>
-                <button type="button" class="viz-m-seg-btn" data-m-a-lview="3d"><span>3D Lathe</span><small>Cutaway</small></button>
+                <button type="button" class="viz-m-seg-btn ${this.latheView === '2d' ? 'active' : ''}" data-m-a-lview="2d"><span>2D Profile</span><small>Section</small></button>
+                <button type="button" class="viz-m-seg-btn ${this.latheView === '3d' ? 'active' : ''}" data-m-a-lview="3d"><span>3D Lathe</span><small>Cutaway</small></button>
               </div>
             </div>
 
@@ -4207,6 +4301,7 @@ export class ClearNCVisualizer {
     this.mCCompareSecEl = q('[data-el="m-c-compare-sec"]');
     this.mCCompareEl = q('[data-el="m-c-compare"]');
     this._activeSheetCNcMeta = null;
+    this.stagesEl = q('[data-el="viz-stages"]');
     this.setupsEl = q('[data-el="viz-setups"]');
     this.simSourceEl = q('[data-el="sim-source"]');
     this.camerasEl = q('[data-el="viz-cameras"]');
@@ -4271,9 +4366,11 @@ export class ClearNCVisualizer {
   }
 
   _initWebGL() {
+    if (this._destroyed) return;
     if (this.glCanvas && !this._glContextListenersBound) {
       this._glContextListenersBound = true;
-      this.glCanvas.addEventListener('webglcontextlost', (e) => {
+      this._onGlContextLost = (e) => {
+        if (this._disposingGl || this._destroyed) return;
         e.preventDefault();
         this.gl = null;
         this._glProg = null;
@@ -4292,8 +4389,9 @@ export class ClearNCVisualizer {
         this._activeMillEngine = null;
         this._updateChrome();
         this.render();
-      });
-      this.glCanvas.addEventListener('webglcontextrestored', () => {
+      };
+      this._onGlContextRestored = () => {
+        if (this._disposingGl || this._destroyed) return;
         this._initWebGL();
         this._glTileBaseKey = '';
         this._glUseTiles = false;
@@ -4307,7 +4405,9 @@ export class ClearNCVisualizer {
         this._activeMillEngine = null;
         this._updateChrome();
         this.render();
-      });
+      };
+      this.glCanvas.addEventListener('webglcontextlost', this._onGlContextLost);
+      this.glCanvas.addEventListener('webglcontextrestored', this._onGlContextRestored);
     }
     try {
       const attrs = { antialias: true, alpha: true, depth: true, preserveDrawingBuffer: true };
@@ -4450,8 +4550,64 @@ export class ClearNCVisualizer {
     return id;
   }
 
-  destroy() {
+  /**
+   * Switch display mode between `'customer'` / `'minimal'` and `'full'`.
+   */
+  setDisplayMode(mode) {
+    if (this._destroyed) return;
+    this.displayMode = normalizeDisplayModeOption({ mode });
+    this.customerMode = this.displayMode === 'customer';
+    if (this.rootEl) {
+      this.rootEl.dataset.vizMode = this.displayMode;
+    }
+    if (this.customerMode) {
+      this.autoPause = false;
+      this.showDiagnostics = false;
+      this.showFixtures = true;
+      if (this.cpPanelEl) this.cpPanelEl.style.display = 'none';
+      if (this.crashPillEl) this.crashPillEl.style.display = 'none';
+      if (this.gougePillEl) this.gougePillEl.style.display = 'none';
+    }
+    this._updateChrome();
+    this.render();
+  }
+
+  /**
+   * Programmatically switch lathe viewport between `'2d'` (`'2d_section'`) and `'3d'` (`'3d_cutaway'`).
+   */
+  setLatheView(view) {
+    if (this._destroyed) return;
+    const next = normalizeLatheViewOption(view);
+    if (next === this.latheView) return;
+    this.latheView = next;
+    this._glMeshKey = '';
+    this.latheViewEl?.querySelectorAll('[data-lview]').forEach((b) => {
+      b.classList.toggle('active', b.dataset.lview === this.latheView);
+    });
+    this.mALatheViewEl?.querySelectorAll('[data-m-a-lview]').forEach((b) => {
+      b.classList.toggle('active', b.dataset.mALview === this.latheView);
+    });
+    if (next === '3d') {
+      this.yaw = -0.62;
+      this.pitch = 0.42;
+      this.millZoom = 1.0;
+      this.millPanX = 0;
+      this.millPanY = 0;
+    }
+    this._updateChrome();
+    this.render();
+  }
+
+  /**
+   * Cleanly tear down the visualizer: stop rAF loop, disconnect observers, remove all
+   * global/canvas event listeners, release WebGL buffers/programs/context, and clear DOM.
+   */
+  destroy({ keepDom = false } = {}) {
+    if (this._destroyed) return;
+    this._destroyed = true;
+    this.playing = false;
     this.clearExactSession({ free: true });
+
     if (this._rafId) {
       cancelAnimationFrame(this._rafId);
       this._rafId = null;
@@ -4462,6 +4618,45 @@ export class ClearNCVisualizer {
       } catch (_e) { /* ignore */ }
       this._resizeObserver = null;
     }
+    if (this._measure) {
+      try {
+        this._measure.destroy();
+      } catch (_e) { /* ignore */ }
+      this._measure = null;
+    }
+
+    if (typeof window !== 'undefined') {
+      if (this._onWindowMouseMove) {
+        window.removeEventListener('mousemove', this._onWindowMouseMove);
+        this._onWindowMouseMove = null;
+      }
+      if (this._onWindowMouseUp) {
+        window.removeEventListener('mouseup', this._onWindowMouseUp);
+        this._onWindowMouseUp = null;
+      }
+      if (this._onJobBadgeUpdate) {
+        window.removeEventListener('clearnc-job-badge-update', this._onJobBadgeUpdate);
+        this._onJobBadgeUpdate = null;
+      }
+      if (this._onCloseVizSheets) {
+        window.removeEventListener('clearnc-close-viz-sheets', this._onCloseVizSheets);
+        this._onCloseVizSheets = null;
+      }
+    }
+
+    if (this.glCanvas && this._glContextListenersBound) {
+      if (this._onGlContextLost) {
+        this.glCanvas.removeEventListener('webglcontextlost', this._onGlContextLost);
+        this._onGlContextLost = null;
+      }
+      if (this._onGlContextRestored) {
+        this.glCanvas.removeEventListener('webglcontextrestored', this._onGlContextRestored);
+        this._onGlContextRestored = null;
+      }
+      this._glContextListenersBound = false;
+    }
+
+    this._disposingGl = true;
     this._disposeGlTileVbos();
     const gl = this.gl;
     if (gl && !(typeof gl.isContextLost === 'function' && gl.isContextLost())) {
@@ -4484,7 +4679,28 @@ export class ClearNCVisualizer {
           } catch (_e) { /* ignore */ }
         }
       }
+      for (const prog of [this._glProg, this._glLineProg]) {
+        if (prog) {
+          try {
+            const shaders = gl.getAttachedShaders?.(prog) || [];
+            for (const sh of shaders) {
+              try { gl.detachShader(prog, sh); } catch (_e) { /* ignore */ }
+              try { gl.deleteShader(sh); } catch (_e) { /* ignore */ }
+            }
+            gl.deleteProgram(prog);
+          } catch (_e) { /* ignore */ }
+        }
+      }
+      try {
+        const loseExt = gl.getExtension('WEBGL_lose_context');
+        if (loseExt && typeof loseExt.loseContext === 'function') {
+          loseExt.loseContext();
+        }
+      } catch (_e) { /* ignore */ }
     }
+    this.gl = null;
+    this._glProg = null;
+    this._glLineProg = null;
     this._glVbo = null;
     this._glEdgeVbo = null;
     this._glFixtureVbo = null;
@@ -4496,6 +4712,19 @@ export class ClearNCVisualizer {
     this._glToolVbo = null;
     this._glToolEdgeVbo = null;
     this._resetMillCarveState();
+    this.simulation = null;
+    this.planSimulation = null;
+    this.gcodeSimulation = null;
+    this._gcodeLinesCache?.clear?.();
+    this._ncModalsCache?.clear?.();
+    if (!keepDom && this.hostEl) {
+      this.hostEl.innerHTML = '';
+    }
+  }
+
+  /** Alias for `destroy()` for frameworks expecting `dispose()`. */
+  dispose(opts) {
+    this.destroy(opts);
   }
 
   _bindEvents() {
@@ -5332,8 +5561,8 @@ export class ClearNCVisualizer {
 
     this.canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 
-    window.addEventListener('mousemove', (e) => {
-      if (!this._dragging) return;
+    this._onWindowMouseMove = (e) => {
+      if (this._destroyed || !this._dragging) return;
       const dx = e.clientX - this._dragLastX;
       const dy = e.clientY - this._dragLastY;
       if (Math.hypot(e.clientX - this._dragStartX, e.clientY - this._dragStartY) >= 4) {
@@ -5354,9 +5583,11 @@ export class ClearNCVisualizer {
         this.pitch = clamp(this.pitch + dy * 0.008, -1.54, 1.54);
       }
       this.render();
-    });
+    };
+    window.addEventListener('mousemove', this._onWindowMouseMove);
 
-    window.addEventListener('mouseup', (e) => {
+    this._onWindowMouseUp = (e) => {
+      if (this._destroyed) return;
       const wasClick = this._dragging && !this._dragMoved;
       const clickBtn = this._dragButton ?? e.button;
       this._dragging = false;
@@ -5379,7 +5610,8 @@ export class ClearNCVisualizer {
           this.onProfileClick(profHit.profile);
         }
       }
-    });
+    };
+    window.addEventListener('mouseup', this._onWindowMouseUp);
 
     this.canvas.addEventListener('wheel', (e) => {
       e.preventDefault();
@@ -7337,6 +7569,10 @@ export class ClearNCVisualizer {
       gcodeText = null,
     } = {}
   ) {
+    if (!this._inStageSwitch) {
+      this.stages = [];
+      this.stageIdx = 0;
+    }
     if (!preserveExactSession) {
       if (this._exactSessionId > 0 || this._exactFrame || this._exactStepDevFrame || this._exactInflight) {
         this.clearExactSession({ free: true });
@@ -7444,6 +7680,127 @@ export class ClearNCVisualizer {
     this._updateChrome();
     this._notifyCurrentStep();
     this.resize();
+  }
+
+  /**
+   * Load an ordered multi-stage manufacturing route (e.g. Stage 1: CNC Turning → Stage 2: CNC Milling)
+   * into a single unified sequential viewer instance. Accepts either a `ChainResult` object returned
+   * by `compileChain(...)` or an array of stage descriptors `{ id, title, flavor, simulation, ... }`.
+   */
+  setStages(stagesOrChain, { initialStage = 0, playPos = undefined, autoPlay = false } = {}) {
+    const rawList = Array.isArray(stagesOrChain)
+      ? stagesOrChain
+      : Array.isArray(stagesOrChain?.stages)
+        ? stagesOrChain.stages
+        : [];
+    const normalized = [];
+    for (let i = 0; i < rawList.length; i++) {
+      const s = rawList[i];
+      if (!s || !s.simulation || !Array.isArray(s.simulation.setups) || s.simulation.setups.length === 0) {
+        continue;
+      }
+      const flavor = s.flavor || s.simulation.flavor || null;
+      const defaultTitle =
+        flavor === 'lathe'
+          ? 'CNC Turning'
+          : flavor === 'mill_3axis'
+            ? 'CNC Milling'
+            : flavor === 'mill_5axis'
+              ? '5-Axis Milling'
+              : flavor === 'mill_turn'
+                ? 'Mill-Turn'
+                : `Stage ${normalized.length + 1}`;
+      normalized.push({
+        id: s.id || `stage_${normalized.length + 1}`,
+        title: s.title || s.program_name || defaultTitle,
+        flavor,
+        simulation: s.simulation,
+        gcodeSimulation: s.gcodeSimulation || s.gcode_verification?.gcode_simulation || null,
+        gcodeVerification: s.gcodeVerification || s.gcode_verification || null,
+        diagnostics: s.diagnostics || s.validation?.diagnostics || null,
+        gouges: s.gouges || null,
+        defaultLatheView: s.defaultLatheView || null,
+        handoffCheck: s.handoffCheck || s.handoff_check || null,
+      });
+    }
+
+    this.stages = normalized;
+    if (normalized.length === 0) {
+      this.stageIdx = 0;
+      this.setSimulation(null);
+      return;
+    }
+
+    const targetIdx = clamp(Math.floor(Number(initialStage) || 0), 0, normalized.length - 1);
+    this.setStage(targetIdx, { playPos, keepPlaying: Boolean(autoPlay) });
+  }
+
+  /**
+   * Jump directly to a specific process stage in the loaded multi-stage route.
+   */
+  setStage(index, { playPos = undefined, keepPlaying = false } = {}) {
+    if (!Array.isArray(this.stages) || this.stages.length === 0) return;
+    const nextIdx = clamp(Math.floor(Number(index) || 0), 0, this.stages.length - 1);
+    const stage = this.stages[nextIdx];
+    if (!stage) return;
+
+    this.stageIdx = nextIdx;
+    this.setupIdx = 0;
+    if (stage.flavor === 'lathe') {
+      const wantLatheView = normalizeLatheViewOption(stage.defaultLatheView ?? this._defaultLatheView);
+      this.latheView = wantLatheView;
+    }
+
+    this._inStageSwitch = true;
+    try {
+      this.setSimulation(stage.simulation, {
+        preservePosition: false,
+        preserveResolution: true,
+        gouges: stage.gouges,
+        diagnostics: stage.diagnostics,
+        gcodeSimulation: stage.gcodeSimulation,
+        gcodeVerification: stage.gcodeVerification,
+      });
+    } finally {
+      this._inStageSwitch = false;
+    }
+
+    const setup = this._activeSetup();
+    const total = setup?.segments?.length || 0;
+    if (typeof playPos === 'number' && Number.isFinite(playPos)) {
+      this.playPos = clamp(playPos, 0, total);
+    } else if (keepPlaying) {
+      this.playPos = 0;
+    }
+    if (this.scrubberEl) {
+      this.scrubberEl.max = String(Math.max(1, total));
+      this.scrubberEl.value = String(Math.floor(this.playPos));
+    }
+
+    if (keepPlaying && total > 0) {
+      this.playing = true;
+      this._lastTs = performance.now();
+      this._syncPlayBtnLabel();
+    } else {
+      this.pause({ silent: true });
+    }
+
+    this._updateChrome();
+    this._notifyCurrentStep();
+    this.onStageActive({
+      index: this.stageIdx,
+      stage,
+      total: this.stages.length,
+    });
+    this.render();
+  }
+
+  getStages() {
+    return this.stages.slice();
+  }
+
+  getActiveStageIndex() {
+    return this.stageIdx;
   }
 
   _setGcodeTextSource(gcodeText) {
@@ -8178,6 +8535,10 @@ export class ClearNCVisualizer {
       if (total === 0) return;
       if (this.playPos >= total - 0.01) {
         const atLastSetup = this.setupIdx >= setups.length - 1;
+        if (atLastSetup && this.stages.length > 1 && this.stageIdx >= this.stages.length - 1) {
+          this.setStage(0, { playPos: 0, keepPlaying: true });
+          return;
+        }
         if (atLastSetup && setups.length > 1) {
           this.setupIdx = 0;
           this._carveCacheKey = '';
@@ -8339,7 +8700,7 @@ export class ClearNCVisualizer {
 
   _syncCheckpointPanel() {
     if (!this.cpPanelEl) return;
-    if (!this.autoPause) {
+    if (this.customerMode || !this.autoPause) {
       this.cpPanelEl.style.display = 'none';
       this._activeCheckpointSegIdx = -1;
       this._pendingNextSetupIdx = -1;
@@ -8516,10 +8877,24 @@ export class ClearNCVisualizer {
     const cur = Math.round(this.playPos);
     if (delta > 0) {
       const nxt = stepEnds.find((p) => p > cur);
-      this.playPos = nxt !== undefined ? nxt : segs.length;
+      if (nxt !== undefined) {
+        this.playPos = nxt;
+      } else if (this.stages.length > 1 && this.stageIdx + 1 < this.stages.length) {
+        this.setStage(this.stageIdx + 1, { playPos: 0, keepPlaying: false });
+        return;
+      } else {
+        this.playPos = segs.length;
+      }
     } else {
       const prevs = stepEnds.filter((p) => p < cur);
-      this.playPos = prevs.length > 0 ? prevs[prevs.length - 1] : 0;
+      if (prevs.length > 0) {
+        this.playPos = prevs[prevs.length - 1];
+      } else if (this.stages.length > 1 && this.stageIdx > 0) {
+        this.setStage(this.stageIdx - 1, { keepPlaying: false });
+        return;
+      } else {
+        this.playPos = 0;
+      }
     }
     // If stepping right onto a tailstock event or manual checkpoint segment, nudge +0.01 so activeIdx & panel sync cleanly
     const landIdx = Math.floor(this.playPos);
@@ -8540,6 +8915,7 @@ export class ClearNCVisualizer {
   }
 
   resize() {
+    if (this._destroyed || !this.stageEl) return;
     const rect = this.stageEl.getBoundingClientRect();
     if (rect.width < 10 || rect.height < 10) return;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -8565,6 +8941,10 @@ export class ClearNCVisualizer {
 
   _startPulseLoop() {
     const tick = (ts) => {
+      if (this._destroyed) {
+        this._rafId = null;
+        return;
+      }
       const rawFrameMs = this._lastTs ? Math.min(100, Math.max(0, ts - this._lastTs)) : 16.67;
       const dt = this._lastTs ? Math.min(0.1, rawFrameMs / 1000) : 0.016;
       this._lastTs = ts;
@@ -8636,6 +9016,9 @@ export class ClearNCVisualizer {
                 this.playPos = 0;
                 this._updateChrome();
               }
+            } else if (this.stages.length > 1 && this.stageIdx + 1 < this.stages.length) {
+              // Seamlessly transition to the next process stage (e.g. Turning → Milling) and keep playing!
+              this.setStage(this.stageIdx + 1, { playPos: 0, keepPlaying: true });
             } else {
               this.playPos = total;
               this.pause({ silent: true });
@@ -8772,7 +9155,11 @@ export class ClearNCVisualizer {
     this._syncProfilesChrome();
     this._syncLegend();
 
-    if (this._mobileMode) {
+    if (this.customerMode) {
+      this.hudHintEl.textContent = is3D
+        ? 'Drag to orbit · Shift+Drag to pan · Scroll to zoom'
+        : 'Drag to pan · Scroll to zoom';
+    } else if (this._mobileMode) {
       this.hudHintEl.textContent = this.showMeasure
         ? (is3D
             ? 'Measure ON · Tap 2 points · 1-finger orbit · Pinch zoom'
@@ -8812,7 +9199,38 @@ export class ClearNCVisualizer {
       this.mExtraModalsBtnEl.textContent = this.showCncModals ? 'CNC Modals: ON' : 'CNC Modals';
     }
 
+    if (this.stagesEl) {
+      if (this.stages.length > 1) {
+        const escStage = (s) =>
+          String(s ?? '')
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;');
+        this.stagesEl.style.display = 'inline-flex';
+        this.stagesEl.innerHTML = this.stages
+          .map((st, idx) => {
+            const active = idx === this.stageIdx ? 'active' : '';
+            const arrow = idx > 0 ? '<span class="viz-stage-arrow" aria-hidden="true">&#8594;</span>' : '';
+            return `${arrow}<button type="button" class="viz-btn viz-stage-btn ${active}" data-viz-stage="${idx}"><span class="viz-stage-idx">${idx + 1}</span><span>${escStage(st.title)}</span></button>`;
+          })
+          .join('');
+        this.stagesEl.querySelectorAll('[data-viz-stage]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const target = Number(btn.dataset.vizStage);
+            if (Number.isFinite(target) && target !== this.stageIdx) {
+              this.setStage(target, { keepPlaying: false });
+            }
+          });
+        });
+      } else {
+        this.stagesEl.style.display = 'none';
+        this.stagesEl.innerHTML = '';
+      }
+    }
+
     if (sim && sim.setups && sim.setups.length > 0) {
+      const hideSingleOpTab = this.stages.length > 1 && sim.setups.length === 1;
+      this.setupsEl.style.display = hideSingleOpTab ? 'none' : '';
       this.setupsEl.innerHTML = sim.setups
         .map((s, idx) => {
           const active = idx === this.setupIdx ? 'active' : '';
@@ -8911,7 +9329,7 @@ export class ClearNCVisualizer {
       this.scrubberMarksEl.innerHTML = '';
     }
 
-    const colls = sim?.collisions || [];
+    const colls = this.customerMode ? [] : (sim?.collisions || []);
     if (colls.length > 0) {
       this.crashPillEl.style.display = 'inline-flex';
       this.crashPillEl.textContent = `⚠ ${colls.length} CRASH${colls.length === 1 ? '' : 'ES'} DETECTED — Jump`;
@@ -8920,7 +9338,7 @@ export class ClearNCVisualizer {
     }
     this._syncDiagnosticToggle();
 
-    const gouges = this.gouges || [];
+    const gouges = this.customerMode ? [] : (this.gouges || []);
     if (this.gougePillEl) {
       if (gouges.length > 0) {
         const worst = Math.max(...gouges.map((g) => Number(g.depth_mm) || 0));
@@ -10014,6 +10432,7 @@ export class ClearNCVisualizer {
   /* ===== MASTER RENDER ===== */
 
   render() {
+    if (this._destroyed || !this.stageEl || !this.ctx) return;
     const ctx = this.ctx;
     const rect = this.stageEl.getBoundingClientRect();
     const W = rect.width;
@@ -10251,10 +10670,26 @@ export class ClearNCVisualizer {
     return out;
   }
 
+  _getActiveLatheKnurls(setup, fullCount, playPos) {
+    const L = setup.lathe;
+    const raw = Array.isArray(L?.knurls) ? L.knurls : [];
+    if (raw.length === 0) return [];
+    const total = (setup.segments || []).length;
+    const atEnd = fullCount >= total || playPos >= total;
+    const out = [];
+    for (const kn of raw) {
+      const segIdx = kn.after_segment ?? 0;
+      if (atEnd || fullCount >= segIdx) {
+        out.push(kn);
+      }
+    }
+    return out;
+  }
+
   /**
    * Compute dynamic frame-accurate tailstock state from `tailstock_initial_active` + `tailstock_events`
-   * at fractional playback position `playPos`. NEVER relies on the stale end-of-setup `tailstock_active`
-   * boolean whenever timeline fields are present.
+   * at fractional playback position `playPos`. Falls back cleanly to static `tailstock_active` when
+   * no timeline events exist.
    */
   _getLatheTailstockState(setup, playPos, od, id) {
     const L = setup?.lathe;
@@ -10263,10 +10698,10 @@ export class ClearNCVisualizer {
     const hasTimeline = Array.isArray(L.tailstock_events) || typeof L.tailstock_initial_active === 'boolean';
     const events = Array.isArray(L.tailstock_events) ? L.tailstock_events : [];
 
-    // Fallback for legacy JSON without tailstock_events
+    // Fallback for static or legacy JSON with tailstock_active and no timeline events
     if (!hasTimeline) {
-      if (!L.tailstock_active || L.tailstock_center_z_mm == null) return null;
-    } else if (!L.tailstock_initial_active && events.length === 0) {
+      if (!L.tailstock_active && L.tailstock_center_z_mm == null) return null;
+    } else if (!L.tailstock_initial_active && !L.tailstock_active && events.length === 0) {
       return null;
     }
 
@@ -10340,7 +10775,9 @@ export class ClearNCVisualizer {
     const frac = playPos - fullCount;
     const fxCount = this._effectiveFixtureCount(setup, fullCount);
 
-    let engaged = hasTimeline ? Boolean(L.tailstock_initial_active) : Boolean(L.tailstock_active);
+    let engaged = (hasTimeline && (events.length > 0 || L.tailstock_initial_active))
+      ? Boolean(L.tailstock_initial_active)
+      : Boolean(L.tailstock_active);
     let state = engaged ? 'engaged' : 'retracted';
     let geom = computeSeatGeom(centerZ);
     let retractedTipZ = Math.max(retractedBaseZ, geom.seatedTipZ + 38);
@@ -11014,7 +11451,8 @@ export class ClearNCVisualizer {
         if (zHi <= zLo + 0.2) continue;
         const majorR = (th.major_dia_mm || 20) * 0.5;
         const minorR = (th.minor_dia_mm || (majorR * 2 - 1.5)) * 0.5;
-        const refR = th.side === 'id' ? majorR : minorR;
+        const refR0 = th.side === 'id' ? majorR : minorR;
+        const refR1 = Math.max(0.2, refR0 + (th.taper_mm || 0));
         const x1 = toX(zLo);
         const x2 = toX(zHi);
 
@@ -11023,18 +11461,20 @@ export class ClearNCVisualizer {
         ctx.lineWidth = 1.1;
         ctx.setLineDash([4, 3]);
         ctx.beginPath();
-        ctx.moveTo(x1, toY(refR));
-        ctx.lineTo(x2, toY(refR));
-        ctx.moveTo(x1, toY(-refR));
-        ctx.lineTo(x2, toY(-refR));
+        ctx.moveTo(x1, toY(refR0));
+        ctx.lineTo(x2, toY(refR1));
+        ctx.moveTo(x1, toY(-refR0));
+        ctx.lineTo(x2, toY(-refR1));
         ctx.stroke();
         ctx.setLineDash([]);
 
-        const label = `${th.spec}${th.class ? `-${th.class}` : ''} (${(th.side || 'od').toUpperCase()})`;
+        const hasLhInSpec = /lh/i.test(th.spec || '');
+        const lhSuffix = (th.hand === 'left' && !hasLhInSpec) ? ' LH' : '';
+        const label = `${th.spec}${lhSuffix}${th.class ? `-${th.class}` : ''} (${(th.side || 'od').toUpperCase()})`;
         ctx.font = '600 10.5px monospace';
         const tw = ctx.measureText(label).width;
         const mx = (x1 + x2) * 0.5;
-        const labelY = th.side === 'id' ? toY(0) - 4 : toY(majorR) - 10;
+        const labelY = th.side === 'id' ? toY(0) - 4 : toY(Math.max(majorR, majorR + (th.taper_mm || 0))) - 10;
         ctx.fillStyle = isDark ? 'rgba(15, 23, 42, 0.84)' : 'rgba(255, 255, 255, 0.90)';
         ctx.strokeStyle = isDark ? 'rgba(56, 189, 248, 0.65)' : 'rgba(2, 132, 199, 0.65)';
         ctx.lineWidth = 1;
@@ -11045,6 +11485,65 @@ export class ClearNCVisualizer {
         ctx.fillStyle = isDark ? '#38bdf8' : '#0369a1';
         ctx.textAlign = 'center';
         ctx.fillText(label, mx, labelY);
+        ctx.restore();
+      }
+
+      // 3c. Knurl grip band drafting crosshatch + callout badge
+      const activeKnurls = this._getActiveLatheKnurls(setup, fullCount, this.playPos);
+      for (const kn of activeKnurls) {
+        const zLo = Math.min(kn.z_start_mm, kn.z_end_mm);
+        const zHi = Math.max(kn.z_start_mm, kn.z_end_mm);
+        if (zHi <= zLo + 0.2) continue;
+        const knR = (kn.dia_mm || L.stock_dia_mm || 30) * 0.5;
+        const bandH = Math.max(4, Math.min(10, (kn.depth_mm || 0.35) * scale * 2.5));
+        const x1 = toX(zLo);
+        const x2 = toX(zHi);
+        const w = Math.max(2, x2 - x1);
+        const pat = kn.pattern || 'diamond';
+        ctx.save();
+        ctx.strokeStyle = isDark ? 'rgba(226, 232, 240, 0.62)' : 'rgba(30, 41, 59, 0.58)';
+        ctx.lineWidth = 1;
+        for (const sign of [1, -1]) {
+          const yOuter = toY(sign * knR);
+          const yTop = sign > 0 ? yOuter : yOuter - bandH;
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(x1, yTop, w, bandH);
+          ctx.clip();
+          const step = Math.max(4, Math.min(8, (kn.pitch_mm || 0.8) * scale * 1.4));
+          ctx.beginPath();
+          if (pat === 'straight') {
+            for (let hx = x1; hx <= x2; hx += step) {
+              ctx.moveTo(hx, yTop);
+              ctx.lineTo(hx, yTop + bandH);
+            }
+          } else {
+            for (let hx = x1 - bandH; hx <= x2 + bandH; hx += step) {
+              ctx.moveTo(hx, yTop);
+              ctx.lineTo(hx + bandH, yTop + bandH);
+              if (pat === 'diamond') {
+                ctx.moveTo(hx + bandH, yTop);
+                ctx.lineTo(hx, yTop + bandH);
+              }
+            }
+          }
+          ctx.stroke();
+          ctx.restore();
+        }
+        const kLbl = `KNURL ${pat.toUpperCase()} P${Number(kn.pitch_mm || 0.8).toFixed(1)}`;
+        ctx.font = '600 10px monospace';
+        const kw = ctx.measureText(kLbl).width;
+        const kmx = (x1 + x2) * 0.5;
+        const kLabelY = toY(knR) - 10;
+        ctx.fillStyle = isDark ? 'rgba(15, 23, 42, 0.84)' : 'rgba(255, 255, 255, 0.90)';
+        ctx.strokeStyle = isDark ? 'rgba(148, 163, 184, 0.65)' : 'rgba(71, 85, 105, 0.65)';
+        ctx.beginPath();
+        ctx.roundRect(kmx - kw * 0.5 - 5, kLabelY - 11, kw + 10, 15, 3);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = isDark ? '#e2e8f0' : '#1e293b';
+        ctx.textAlign = 'center';
+        ctx.fillText(kLbl, kmx, kLabelY);
         ctx.restore();
       }
 
@@ -12199,10 +12698,12 @@ export class ClearNCVisualizer {
           ? this.stepDeviation.latheDiff
           : null;
       const activeThreads = this._getActiveLatheThreads(setup, fullCount, this.playPos);
+      const activeKnurls = this._getActiveLatheKnurls(setup, fullCount, this.playPos);
       const thSig = activeThreads.map((t) => `${t.after_segment}:${t.depthFraction}`).join(',');
-      const meshKey = `lathe3d:${this.simSource}:${this.setupIdx}:${fullCount}:${this.theme}:${this.showFixtures ? 1 : 0}:${L.z_bins?.length || 0}:${L.stock_form || ''}:${L.stock_across_flats_mm || 0}:${activeStepDiff ? 1 : 0}:${this.stepDeviation?.matchPct ?? -1}:${this.stepDeviation?.overcutPct ?? -1}:${thSig}`;
+      const knSig = activeKnurls.map((k) => `${k.after_segment}:${k.pattern}`).join(',');
+      const meshKey = `lathe3d:${this.simSource}:${this.setupIdx}:${fullCount}:${this.theme}:${this.showFixtures ? 1 : 0}:${L.z_bins?.length || 0}:${L.stock_form || ''}:${L.stock_across_flats_mm || 0}:${activeStepDiff ? 1 : 0}:${this.stepDeviation?.matchPct ?? -1}:${this.stepDeviation?.overcutPct ?? -1}:${thSig}:${knSig}`;
       if (this._glMeshKey !== meshKey) {
-        const built = buildLathe3DCutawayMesh(L, od, id, this.theme, activeStepDiff, activeThreads, this.showFixtures);
+        const built = buildLathe3DCutawayMesh(L, od, id, this.theme, activeStepDiff, activeThreads, this.showFixtures, activeKnurls);
         const gl = this.gl;
         gl.bindBuffer(gl.ARRAY_BUFFER, this._glVbo);
         gl.bufferData(gl.ARRAY_BUFFER, built.triData, gl.STATIC_DRAW);
@@ -13389,7 +13890,11 @@ export class ClearNCVisualizer {
     });
 
     // Synchronize the calm physical readout badge
-    const exactM3 = !activeCompareHeatmap ? this._getActiveExactRenderFrame(this.setupIdx) : null;
+    const isRevolvedStock = Boolean(M?.cad?.stock_form === 'revolved');
+    const exactM3 =
+      !activeCompareHeatmap && !(useVolumetric3D && isRevolvedStock)
+        ? this._getActiveExactRenderFrame(this.setupIdx)
+        : null;
     const useExactM3 = Boolean(useWebGL && this.gl && exactM3 && exactM3.frame.triCount > 0);
     const effectiveEngine = useExactM3 ? 'exact_3d' : actualMillEngine;
     if (this._activeMillEngine !== effectiveEngine) {
