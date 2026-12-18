@@ -2603,6 +2603,84 @@ const VIZ_MOBILE_CSS = `
 .viz-root[data-viz-mode="customer"] [data-cam="side"] {
   display: none !important;
 }
+.viz-root[data-viz-mode="customer"] .viz-topbar {
+  position: relative;
+  z-index: 30;
+}
+.viz-cust-toggles {
+  display: none;
+  align-items: center;
+  gap: 4px;
+  margin-left: 2px;
+}
+.viz-root[data-viz-mode="customer"] .viz-cust-toggles {
+  display: inline-flex;
+}
+.viz-cust-sep {
+  width: 1px;
+  height: 15px;
+  background: var(--border-strong);
+  margin: 0 3px;
+  opacity: 0.7;
+  flex-shrink: 0;
+}
+.viz-btn.viz-cust-icon-btn {
+  position: relative;
+  width: 26px;
+  height: 25px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.viz-btn.viz-cust-icon-btn svg {
+  width: 14px;
+  height: 14px;
+  display: block;
+  pointer-events: none;
+}
+.viz-btn.viz-cust-icon-btn[data-cust-toggle="alerts"].active {
+  background: #dc2626;
+  border-color: #dc2626;
+  color: #ffffff;
+}
+.viz-btn.viz-cust-icon-btn[data-tip]::after {
+  content: attr(data-tip);
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 50%;
+  transform: translateX(-50%) translateY(-2px);
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: #0f172a;
+  color: #f8fafc;
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.25;
+  white-space: nowrap;
+  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.25);
+  pointer-events: none;
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity 0.12s ease, transform 0.12s ease;
+  z-index: 80;
+}
+.viz-btn.viz-cust-icon-btn[data-tip]:last-child::after {
+  left: auto;
+  right: 0;
+  transform: translateY(-2px);
+}
+.viz-btn.viz-cust-icon-btn[data-tip]:hover::after,
+.viz-btn.viz-cust-icon-btn[data-tip]:focus-visible::after {
+  opacity: 1;
+  visibility: visible;
+  transform: translateX(-50%) translateY(0);
+}
+.viz-btn.viz-cust-icon-btn[data-tip]:last-child:hover::after,
+.viz-btn.viz-cust-icon-btn[data-tip]:last-child:focus-visible::after {
+  transform: translateY(0);
+}
 .viz-m-topbar,
 .viz-m-sheet-backdrop,
 .viz-m-sheet-hdr,
@@ -3758,6 +3836,7 @@ export class ClearNCVisualizer {
     this.showFixtures = true;
     this.showStockGhost = true;
     this.showDatums = true;
+    this.showCollisionLabels = true;
     this.showMeasure = false;
     this.showProfiles = true;
     this._focusedRefAxis = null;
@@ -3938,6 +4017,24 @@ export class ClearNCVisualizer {
             <button type="button" class="viz-btn" data-cam="front" title="Front XZ view">Front</button>
             <button type="button" class="viz-btn" data-cam="side" title="Side YZ view">Side</button>
             <button type="button" class="viz-btn" data-cam="fit" title="Reset camera">Reset</button>
+            <span class="viz-cust-toggles" data-el="viz-cust-toggles" role="group" aria-label="Display layers">
+              <span class="viz-cust-sep" aria-hidden="true"></span>
+              <button type="button" class="viz-btn viz-cust-icon-btn active" data-cust-toggle="datums" aria-pressed="true" aria-label="Toggle datum labels" data-tip="Hide datum labels">
+                <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="4.5"/><path d="M8 1.5v2.2M8 12.3v2.2M1.5 8h2.2M12.3 8h2.2"/><circle cx="8" cy="8" r="1" fill="currentColor" stroke="none"/></svg>
+              </button>
+              <button type="button" class="viz-btn viz-cust-icon-btn active" data-cust-toggle="alerts" aria-pressed="true" aria-label="Toggle collision labels" data-tip="Hide collision labels" style="display:none;">
+                <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7.13 2.5a1 1 0 0 1 1.74 0l5.15 9a1 1 0 0 1-.87 1.5H2.85a1 1 0 0 1-.87-1.5l5.15-9z"/><path d="M8 6.2v3"/><circle cx="8" cy="11.2" r="0.65" fill="currentColor" stroke="none"/></svg>
+              </button>
+              <button type="button" class="viz-btn viz-cust-icon-btn active" data-cust-toggle="stock" aria-pressed="true" aria-label="Toggle raw stock outline" data-tip="Hide stock outline">
+                <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 1.8L13.5 4.9v6.2L8 14.2 2.5 11.1V4.9L8 1.8z" stroke-dasharray="2.4 1.6"/><path d="M8 8v6.2M8 8l5.5-3.1M8 8L2.5 4.9" opacity="0.65"/></svg>
+              </button>
+              <button type="button" class="viz-btn viz-cust-icon-btn active" data-cust-toggle="fixtures" aria-pressed="true" aria-label="Toggle workholding fixtures" data-tip="Hide fixtures">
+                <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.5h3v7h-3zM10.5 4.5h3v7h-3z"/><path d="M5.5 8h5"/><path d="M2 13h12"/></svg>
+              </button>
+              <button type="button" class="viz-btn viz-cust-icon-btn" data-cust-toggle="toolpaths" aria-pressed="false" aria-label="Toggle toolpath lines" data-tip="Show toolpaths">
+                <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 12.5h11l-9-4.5h9l-9-4.5h9"/><circle cx="2.5" cy="12.5" r="1.2" fill="currentColor" stroke="none"/><circle cx="13.5" cy="3.5" r="1.2" fill="currentColor" stroke="none"/></svg>
+              </button>
+            </span>
           </div>
           <div class="viz-topbar-group">
             <button type="button" class="viz-btn viz-orient-btn" data-el="orient-part-btn" style="display:none;" title="Visually orient workpiece in vise and update setup axis &amp; flip">&#x21bb; Orient Part</button>
@@ -5185,6 +5282,36 @@ export class ClearNCVisualizer {
 
     this.camerasEl.querySelectorAll('[data-cam]').forEach((btn) => {
       btn.addEventListener('click', () => this.setCameraPreset(btn.dataset.cam));
+    });
+
+    this.hostEl.querySelectorAll('[data-cust-toggle]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const key = btn.dataset.custToggle;
+        if (key === 'datums') {
+          this.showDatums = !this.showDatums;
+          if (!this.showDatums) this._focusedRefAxis = null;
+          this.datumsToggleBtnEl?.classList.toggle('active', this.showDatums);
+        } else if (key === 'alerts') {
+          this.showCollisionLabels = !this.showCollisionLabels;
+        } else if (key === 'stock') {
+          this.showStockGhost = !this.showStockGhost;
+          this.hostEl.querySelector('[data-toggle="stock"]')?.classList.toggle('active', this.showStockGhost);
+        } else if (key === 'fixtures') {
+          this.showFixtures = !this.showFixtures;
+          if (!this.showFixtures && this.hoveredFixture) {
+            this.hoveredFixture = null;
+            this._hideDiagTooltip();
+          }
+          this.hostEl.querySelector('[data-toggle="fixtures"]')?.classList.toggle('active', this.showFixtures);
+          this._syncLegend();
+        } else if (key === 'toolpaths') {
+          this.setShowToolpaths(!this.showToolpaths);
+          this._syncCustomerToggleChrome();
+          return;
+        }
+        this._syncCustomerToggleChrome();
+        this.render();
+      });
     });
 
     this.tpScopeEl?.querySelectorAll('[data-action="tp-scope"]').forEach((btn) => {
@@ -7628,6 +7755,7 @@ export class ClearNCVisualizer {
     }
     this._hideDiagTooltip();
     this._syncDiagnosticToggle();
+    this._syncCustomerToggleChrome();
     this._resetMillCarveState();
     this._glMeshKey = '';
     this._glFixtureKey = '';
@@ -8112,10 +8240,32 @@ export class ClearNCVisualizer {
   setShowToolpaths(enabled, { silent = false } = {}) {
     this.showToolpaths = Boolean(enabled);
     this._syncToolpathScopeChrome();
+    this._syncCustomerToggleChrome();
     this._syncLegend();
     this._syncMobileLayersBadge();
     if (this._mobileActiveSheet === 'sheetA') this._syncMobileSheetA();
     if (!silent) this.render();
+  }
+
+  _syncCustomerToggleChrome() {
+    const wrap = this.hostEl?.querySelector('[data-el="viz-cust-toggles"]');
+    if (!wrap) return;
+    const hasAlerts = ((this.simulation?.collisions?.length || 0) > 0) || ((this.gouges?.length || 0) > 0);
+    const states = {
+      datums: { on: Boolean(this.showDatums), show: true, onTip: 'Hide datum labels', offTip: 'Show datum labels' },
+      alerts: { on: Boolean(this.showCollisionLabels), show: hasAlerts, onTip: 'Hide collision labels', offTip: 'Show collision labels' },
+      stock: { on: Boolean(this.showStockGhost), show: true, onTip: 'Hide stock outline', offTip: 'Show stock outline' },
+      fixtures: { on: Boolean(this.showFixtures), show: true, onTip: 'Hide fixtures', offTip: 'Show fixtures' },
+      toolpaths: { on: Boolean(this.showToolpaths), show: true, onTip: 'Hide toolpaths', offTip: 'Show toolpaths' },
+    };
+    wrap.querySelectorAll('[data-cust-toggle]').forEach((btn) => {
+      const cfg = states[btn.dataset.custToggle];
+      if (!cfg) return;
+      btn.style.display = cfg.show ? '' : 'none';
+      btn.classList.toggle('active', cfg.on);
+      btn.setAttribute('aria-pressed', cfg.on ? 'true' : 'false');
+      btn.setAttribute('data-tip', cfg.on ? cfg.onTip : cfg.offTip);
+    });
   }
 
   setShowRapids(enabled, { silent = false } = {}) {
@@ -8447,6 +8597,7 @@ export class ClearNCVisualizer {
     }
     this._invalidateExactFrameForSetupSwitch();
     this._syncDiagnosticToggle();
+    this._syncCustomerToggleChrome();
     this._updateChrome();
     this.render();
   }
@@ -9337,6 +9488,7 @@ export class ClearNCVisualizer {
       this.crashPillEl.style.display = 'none';
     }
     this._syncDiagnosticToggle();
+    this._syncCustomerToggleChrome();
 
     const gouges = this.customerMode ? [] : (this.gouges || []);
     if (this.gougePillEl) {
@@ -11816,22 +11968,24 @@ export class ClearNCVisualizer {
     }
 
     // 7. Pulsing Red Crash Callouts
-    const setupColls = (this.simulation.collisions || []).filter(
-      (c) => c.setup_index === setup.setup_index
-    );
-    for (const c of setupColls) {
-      const cr = c.dia != null ? Math.abs(c.dia * 0.5) : Math.abs(c.x || 0);
-      const cz = c.z || 0;
-      this._drawCrashMarker(ctx, W, H, toX(cz), toY(cr), c, isDark);
-    }
+    if (this.showCollisionLabels) {
+      const setupColls = (this.simulation.collisions || []).filter(
+        (c) => c.setup_index === setup.setup_index
+      );
+      for (const c of setupColls) {
+        const cr = c.dia != null ? Math.abs(c.dia * 0.5) : Math.abs(c.x || 0);
+        const cz = c.z || 0;
+        this._drawCrashMarker(ctx, W, H, toX(cz), toY(cr), c, isDark);
+      }
 
-    // 7b. Pulsing Magenta Finished-Part Gouge Callouts
-    const setupGouges = (this.gouges || []).filter(
-      (g) => g.setup_index === setup.setup_index
-    );
-    for (const g of setupGouges) {
-      const pos = g.position_xyz || [0, 0, 0];
-      this._drawGougeMarker(ctx, W, H, toX(pos[2] || 0), toY(Math.abs(pos[0] || 0)), g, isDark);
+      // 7b. Pulsing Magenta Finished-Part Gouge Callouts
+      const setupGouges = (this.gouges || []).filter(
+        (g) => g.setup_index === setup.setup_index
+      );
+      for (const g of setupGouges) {
+        const pos = g.position_xyz || [0, 0, 0];
+        this._drawGougeMarker(ctx, W, H, toX(pos[2] || 0), toY(Math.abs(pos[0] || 0)), g, isDark);
+      }
     }
 
     // 7b1. Pulsing Divergence Markers in Compare mode
@@ -12949,24 +13103,26 @@ export class ClearNCVisualizer {
       this._drawLathe3DReferencingOverlays(ctx, project, setup, L, isDark);
     }
 
-    const setupColls = (this.simulation.collisions || []).filter(
-      (c) => c.setup_index === setup.setup_index
-    );
-    for (const c of setupColls) {
-      const cr = c.dia != null ? Math.abs(c.dia * 0.5) : Math.abs(c.x || 0);
-      const czCoord = c.z || 0;
-      const p = project(czCoord, 0, cr);
-      this._drawCrashMarker(ctx, W, H, p[0], p[1], c, isDark);
-    }
+    if (this.showCollisionLabels) {
+      const setupColls = (this.simulation.collisions || []).filter(
+        (c) => c.setup_index === setup.setup_index
+      );
+      for (const c of setupColls) {
+        const cr = c.dia != null ? Math.abs(c.dia * 0.5) : Math.abs(c.x || 0);
+        const czCoord = c.z || 0;
+        const p = project(czCoord, 0, cr);
+        this._drawCrashMarker(ctx, W, H, p[0], p[1], c, isDark);
+      }
 
-    // Pulsing magenta 3D finished-part gouge markers
-    const setupGouges = (this.gouges || []).filter(
-      (g) => g.setup_index === setup.setup_index
-    );
-    for (const g of setupGouges) {
-      const pos = g.position_xyz || [0, 0, 0];
-      const p = project(pos[2] || 0, 0, Math.abs(pos[0] || 0));
-      this._drawGougeMarker(ctx, W, H, p[0], p[1], g, isDark);
+      // Pulsing magenta 3D finished-part gouge markers
+      const setupGouges = (this.gouges || []).filter(
+        (g) => g.setup_index === setup.setup_index
+      );
+      for (const g of setupGouges) {
+        const pos = g.position_xyz || [0, 0, 0];
+        const p = project(pos[2] || 0, 0, Math.abs(pos[0] || 0));
+        this._drawGougeMarker(ctx, W, H, p[0], p[1], g, isDark);
+      }
     }
 
     // Pulsing 3D Divergence markers in Compare mode
@@ -13652,22 +13808,24 @@ export class ClearNCVisualizer {
     }
 
     // 6. Pulsing Red 3D Crash Markers (rotates with workpiece!)
-    const setupColls = (this.simulation.collisions || []).filter(
-      (c) => c.setup_index === setup.setup_index
-    );
-    for (const c of setupColls) {
-      const p = projectPart(c.x || 0, c.y || 0, c.z || 0);
-      this._drawCrashMarker(ctx, W, H, p[0], p[1], c, isDark);
-    }
+    if (this.showCollisionLabels) {
+      const setupColls = (this.simulation.collisions || []).filter(
+        (c) => c.setup_index === setup.setup_index
+      );
+      for (const c of setupColls) {
+        const p = projectPart(c.x || 0, c.y || 0, c.z || 0);
+        this._drawCrashMarker(ctx, W, H, p[0], p[1], c, isDark);
+      }
 
-    // 6b. Pulsing Magenta 3D Finished-Part Gouge Markers (rotates with workpiece!)
-    const setupGouges = (this.gouges || []).filter(
-      (g) => g.setup_index === setup.setup_index
-    );
-    for (const g of setupGouges) {
-      const pos = g.position_xyz || [0, 0, 0];
-      const p = projectPart(pos[0] || 0, pos[1] || 0, pos[2] || 0);
-      this._drawGougeMarker(ctx, W, H, p[0], p[1], g, isDark);
+      // 6b. Pulsing Magenta 3D Finished-Part Gouge Markers (rotates with workpiece!)
+      const setupGouges = (this.gouges || []).filter(
+        (g) => g.setup_index === setup.setup_index
+      );
+      for (const g of setupGouges) {
+        const pos = g.position_xyz || [0, 0, 0];
+        const p = projectPart(pos[0] || 0, pos[1] || 0, pos[2] || 0);
+        this._drawGougeMarker(ctx, W, H, p[0], p[1], g, isDark);
+      }
     }
 
     // 6b1. Pulsing 3D Divergence Markers in Compare mode (rotates with workpiece!)
@@ -14370,22 +14528,24 @@ export class ClearNCVisualizer {
     this._drawMillDatumOverlays(ctx, project, M, fxCount, isDark, setup, fullCount);
 
     // 7. Pulsing Red 3D Crash Markers
-    const setupColls = (this.simulation.collisions || []).filter(
-      (c) => c.setup_index === setup.setup_index
-    );
-    for (const c of setupColls) {
-      const p = project(c.x || 0, c.y || 0, c.z || 0);
-      this._drawCrashMarker(ctx, W, H, p[0], p[1], c, isDark);
-    }
+    if (this.showCollisionLabels) {
+      const setupColls = (this.simulation.collisions || []).filter(
+        (c) => c.setup_index === setup.setup_index
+      );
+      for (const c of setupColls) {
+        const p = project(c.x || 0, c.y || 0, c.z || 0);
+        this._drawCrashMarker(ctx, W, H, p[0], p[1], c, isDark);
+      }
 
-    // 7b. Pulsing Magenta 3D Finished-Part Gouge Markers
-    const setupGouges = (this.gouges || []).filter(
-      (g) => g.setup_index === setup.setup_index
-    );
-    for (const g of setupGouges) {
-      const pos = g.position_xyz || [0, 0, 0];
-      const p = project(pos[0] || 0, pos[1] || 0, pos[2] || 0);
-      this._drawGougeMarker(ctx, W, H, p[0], p[1], g, isDark);
+      // 7b. Pulsing Magenta 3D Finished-Part Gouge Markers
+      const setupGouges = (this.gouges || []).filter(
+        (g) => g.setup_index === setup.setup_index
+      );
+      for (const g of setupGouges) {
+        const pos = g.position_xyz || [0, 0, 0];
+        const p = project(pos[0] || 0, pos[1] || 0, pos[2] || 0);
+        this._drawGougeMarker(ctx, W, H, p[0], p[1], g, isDark);
+      }
     }
 
     // 7b1. Pulsing 3D Divergence Markers in Compare mode
