@@ -6143,7 +6143,7 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                             Some(EvalVal::LinePath { start, end }) => {
                                 let p1 = op.transform.apply_xy(start.0, start.1);
                                 let p2 = op.transform.apply_xy(end.0, end.1);
-                                if op.kind == "slot" && !is_cyl_stock {
+                                if op.kind == "slot" {
                                     let slot_w = q_opt(op.fields.get("width")).unwrap_or(tdia).max(tdia);
                                     slot_cad_boundary = Some(obround_capsule_cad_json(p1, p2, slot_w));
                                 }
@@ -6169,9 +6169,17 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                 let mut rings: Vec<(ContourPath2D, bool)> = Vec::new();
                                 if let Some(c) = cont {
                                     if op.kind == "slot" {
-                                        if !is_cyl_stock {
-                                            slot_cad_boundary = contour_to_cad_json(c, &op.transform);
-                                        }
+                                        slot_cad_boundary = if slot_contour_geom(c).is_some() {
+                                            contour_to_cad_json(c, &op.transform)
+                                        } else {
+                                            let poly = contour_polyline(c, 0.0, &op.transform, true, "climb");
+                                            if poly.len() == 2 {
+                                                let slot_w = q_opt(op.fields.get("width")).unwrap_or(tdia).max(tdia);
+                                                Some(obround_capsule_cad_json(poly[0], poly[1], slot_w))
+                                            } else {
+                                                contour_to_cad_json(c, &op.transform)
+                                            }
+                                        };
                                         let slot_inset = if contour_is_pre_offset(c) { 0.0 } else { tr + leave_w };
                                         if let Some((p1, p2, r_half)) = slot_contour_geom(c) {
                                             if slot_inset <= r_half + 1e-6 {
@@ -6909,7 +6917,7 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                     }
                                     return None;
                                 }
-                                if op.kind == "slot" && !is_cyl_stock {
+                                if op.kind == "slot" {
                                     let cj = slot_cad_boundary.as_ref()?;
                                     return Some(json!({
                                         "kind": "pocket",

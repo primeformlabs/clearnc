@@ -4194,37 +4194,50 @@ fn simulate_mill_setup(
     let mut vol_dirty = false;
     let mut vol_outer_anchors: Vec<[f64; 3]> = Vec::new();
     let mut pending_csg_events: Vec<CadMillEvent> = Vec::new();
+    let mut pending_csg_cuts: Vec<crate::cad_csg3d::Mill3SweptCut> = Vec::new();
     let mut step_vol_carved = false;
     let mut step_had_cad_event = false;
     let mut csg_unhandled = false;
     let flush_revolved_csg = |csg_opt: &mut Option<&mut crate::cad_csg3d::CsgSolid>,
                               frame: &crate::volumetric_mill3::SetupFrame3D,
                               pending: &mut Vec<CadMillEvent>,
+                              pending_cuts: &mut Vec<crate::cad_csg3d::Mill3SweptCut>,
                               carved_any: &mut bool,
                               had_ev: &mut bool,
                               unhandled: &mut bool,
                               local_top_z: f64| {
-        if *carved_any && !*had_ev {
-            *unhandled = true;
-        }
+        let had_events = *had_ev && !pending.is_empty();
+        let did_carve = *carved_any;
         *carved_any = false;
         *had_ev = false;
-        if *unhandled || pending.is_empty() {
+        if *unhandled {
             pending.clear();
+            pending_cuts.clear();
             return;
         }
         if let Some(csg) = csg_opt.as_deref_mut() {
-            let coalesced = crate::cad_csg3d::coalesce_mill3_step_cad_events(pending);
-            for ev in &coalesced {
-                let next = crate::cad_csg3d::apply_mill3_cad_event(csg, frame, ev, local_top_z);
-                if next.is_empty() {
-                    *unhandled = true;
-                    break;
+            if had_events {
+                let coalesced = crate::cad_csg3d::coalesce_mill3_step_cad_events(pending);
+                for ev in &coalesced {
+                    let next = crate::cad_csg3d::apply_mill3_cad_event(csg, frame, ev, local_top_z);
+                    if next.is_empty() {
+                        *unhandled = true;
+                        break;
+                    }
+                    *csg = next;
                 }
-                *csg = next;
+            } else if did_carve {
+                if let Some(next) =
+                    crate::cad_csg3d::apply_mill3_swept_cuts(csg, frame, pending_cuts, local_top_z)
+                {
+                    *csg = next;
+                } else {
+                    *unhandled = true;
+                }
             }
         }
         pending.clear();
+        pending_cuts.clear();
     };
     if let (Some(vb), Some(frame)) = (vol_block.as_deref(), vol_frame) {
         vol_initial_mesh = Some(if !csg_unhandled {
@@ -4527,6 +4540,7 @@ fn simulate_mill_setup(
                         &mut revolved_csg,
                         &frame,
                         &mut pending_csg_events,
+                        &mut pending_csg_cuts,
                         &mut step_vol_carved,
                         &mut step_had_cad_event,
                         &mut csg_unhandled,
@@ -4648,6 +4662,7 @@ fn simulate_mill_setup(
                             &mut revolved_csg,
                             &frame,
                             &mut pending_csg_events,
+                            &mut pending_csg_cuts,
                             &mut step_vol_carved,
                             &mut step_had_cad_event,
                             &mut csg_unhandled,
@@ -5816,6 +5831,15 @@ fn simulate_mill_setup(
                     );
                     vol_dirty = true;
                     step_vol_carved = true;
+                    if revolved_csg.is_some() {
+                        pending_csg_cuts.push(crate::cad_csg3d::Mill3SweptCut {
+                            from_xy: [next_x, next_y],
+                            to_xy: [next_x, next_y],
+                            z_bottom: next_z,
+                            tool_r,
+                            tag: vol_cut_tag,
+                        });
+                    }
                 }
             } else if matches!(mv.kind.as_str(), "arc_cw" | "arc_ccw") && (mv.i.is_some() || mv.j.is_some() || mv.r.is_some()) {
                 let cw = mv.kind == "arc_cw";
@@ -5917,6 +5941,15 @@ fn simulate_mill_setup(
                         vol_dirty = true;
                         if sub_ap > 0.05 {
                             step_vol_carved = true;
+                            if revolved_csg.is_some() {
+                                pending_csg_cuts.push(crate::cad_csg3d::Mill3SweptCut {
+                                    from_xy: [px, py],
+                                    to_xy: [nx_p, ny_p],
+                                    z_bottom: pz.min(nz_p),
+                                    tool_r,
+                                    tag: vol_cut_tag,
+                                });
+                            }
                         }
                     }
                     px = nx_p;
@@ -5978,6 +6011,15 @@ fn simulate_mill_setup(
                     vol_dirty = true;
                     if move_peak_ap > 0.05 {
                         step_vol_carved = true;
+                        if revolved_csg.is_some() {
+                            pending_csg_cuts.push(crate::cad_csg3d::Mill3SweptCut {
+                                from_xy: [cur_x, cur_y],
+                                to_xy: [next_x, next_y],
+                                z_bottom: cur_z.min(next_z),
+                                tool_r,
+                                tag: vol_cut_tag,
+                            });
+                        }
                     }
                 }
                 if has_breakthrough {
@@ -6353,6 +6395,7 @@ fn simulate_mill_setup(
                 &mut revolved_csg,
                 &frame,
                 &mut pending_csg_events,
+                &mut pending_csg_cuts,
                 &mut step_vol_carved,
                 &mut step_had_cad_event,
                 &mut csg_unhandled,
@@ -6439,6 +6482,7 @@ fn simulate_mill_setup(
             &mut revolved_csg,
             &frame,
             &mut pending_csg_events,
+            &mut pending_csg_cuts,
             &mut step_vol_carved,
             &mut step_had_cad_event,
             &mut csg_unhandled,

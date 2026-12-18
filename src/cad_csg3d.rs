@@ -1365,6 +1365,240 @@ pub fn apply_mill3_cad_event(
     apply_cad5_event(solid, &cad5)
 }
 
+/// Swept 3-axis cutting pass recorded when a milling step carves into a revolved blank
+/// without emitting an analytical `CadMillEvent` (e.g. `raw_toolpath`, `sampled_surface`,
+/// `level_rough`, `t_slot`, or partial-side profiles).
+#[derive(Debug, Clone, Copy)]
+pub struct Mill3SweptCut {
+    pub from_xy: [f64; 2],
+    pub to_xy: [f64; 2],
+    pub z_bottom: f64,
+    pub tool_r: f64,
+    pub tag: u8,
+}
+
+fn dist_pt_to_seg_2d(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let len_sq = dx * dx + dy * dy;
+    if len_sq < 1e-10 {
+        return (p[0] - a[0]).hypot(p[1] - a[1]);
+    }
+    let t = (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len_sq).clamp(0.0, 1.0);
+    let qx = a[0] + dx * t;
+    let qy = a[1] + dy * t;
+    (p[0] - qx).hypot(p[1] - qy)
+}
+
+fn obround_capsule_ccw_pts(a: [f64; 2], b: [f64; 2], r: f64, half_segs: usize) -> Vec<[f64; 2]> {
+    let r = r.max(0.15);
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let len = dx.hypot(dy);
+    if len < 0.05 {
+        let segs = (half_segs * 2).max(12);
+        return (0..segs)
+            .map(|i| {
+                let ang = TAU * (i as f64) / (segs as f64);
+                [a[0] + r * ang.cos(), a[1] + r * ang.sin()]
+            })
+            .collect();
+    }
+    let ang = dy.atan2(dx);
+    let half_segs = half_segs.max(4);
+    let mut pts: Vec<[f64; 2]> = Vec::with_capacity(2 * (half_segs + 1));
+    let mut push_pt = |x: f64, y: f64| {
+        if let Some(&prev) = pts.last() {
+            if (prev[0] - x).hypot(prev[1] - y) < 1e-4 {
+                return;
+            }
+        }
+        pts.push([x, y]);
+    };
+    for k in 0..=half_segs {
+        let theta = (ang - std::f64::consts::FRAC_PI_2)
+            + std::f64::consts::PI * (k as f64) / (half_segs as f64);
+        push_pt(b[0] + r * theta.cos(), b[1] + r * theta.sin());
+    }
+    for k in 0..=half_segs {
+        let theta = (ang + std::f64::consts::FRAC_PI_2)
+            + std::f64::consts::PI * (k as f64) / (half_segs as f64);
+        push_pt(a[0] + r * theta.cos(), a[1] + r * theta.sin());
+    }
+    if pts.len() >= 2 {
+        let first = pts[0];
+        let last = *pts.last().unwrap();
+        if (first[0] - last[0]).hypot(first[1] - last[1]) < 1e-4 {
+            pts.pop();
+        }
+    }
+    pts
+}
+
+/// Coalesce repeated Z-stepdown, bidirectional zigzag, collinear, and redundant plunge cuts
+/// into a minimal list of full-depth swept XY capsules.
+pub fn coalesce_mill3_swept_cuts(cuts: &[Mill3SweptCut]) -> Vec<Mill3SweptCut> {
+    let q = |v: f64| -> i64 { (v * 50.0).round() as i64 };
+    let mut map: HashMap<(i64, i64, i64, i64, i64, u8), Mill3SweptCut> = HashMap::new();
+    let mut order: Vec<(i64, i64, i64, i64, i64, u8)> = Vec::new();
+
+    for &c in cuts {
+        if !c.z_bottom.is_finite() || !c.tool_r.is_finite() || c.tool_r < 0.05 {
+            continue;
+        }
+        let qa = (q(c.from_xy[0]), q(c.from_xy[1]));
+        let qb = (q(c.to_xy[0]), q(c.to_xy[1]));
+        let (p0, p1, k0, k1) = if qa <= qb {
+            (c.from_xy, c.to_xy, qa, qb)
+        } else {
+            (c.to_xy, c.from_xy, qb, qa)
+        };
+        let key = (k0.0, k0.1, k1.0, k1.1, q(c.tool_r), c.tag);
+        if let Some(existing) = map.get_mut(&key) {
+            existing.z_bottom = existing.z_bottom.min(c.z_bottom);
+        } else {
+            order.push(key);
+            map.insert(
+                key,
+                Mill3SweptCut {
+                    from_xy: p0,
+                    to_xy: p1,
+                    z_bottom: c.z_bottom,
+                    tool_r: c.tool_r,
+                    tag: c.tag,
+                },
+            );
+        }
+    }
+
+    let mut segs: Vec<Mill3SweptCut> = Vec::new();
+    let mut disks: Vec<Mill3SweptCut> = Vec::new();
+    for key in order {
+        if let Some(c) = map.remove(&key) {
+            let len = (c.to_xy[0] - c.from_xy[0]).hypot(c.to_xy[1] - c.from_xy[1]);
+            if len < 0.05 {
+                disks.push(c);
+            } else {
+                segs.push(c);
+            }
+        }
+    }
+
+    // Merge collinear touching or overlapping segments sharing tool radius, tag, and depth.
+    let mut merged = true;
+    while merged {
+        merged = false;
+        'outer: for i in 0..segs.len() {
+            let a = segs[i];
+            let dx1 = a.to_xy[0] - a.from_xy[0];
+            let dy1 = a.to_xy[1] - a.from_xy[1];
+            let len1 = dx1.hypot(dy1);
+            if len1 < 1e-4 {
+                continue;
+            }
+            let ux = dx1 / len1;
+            let uy = dy1 / len1;
+            for j in (i + 1)..segs.len() {
+                let b = segs[j];
+                if a.tag != b.tag
+                    || (a.tool_r - b.tool_r).abs() > 0.02
+                    || (a.z_bottom - b.z_bottom).abs() > 0.05
+                {
+                    continue;
+                }
+                let dx2 = b.to_xy[0] - b.from_xy[0];
+                let dy2 = b.to_xy[1] - b.from_xy[1];
+                let len2 = dx2.hypot(dy2);
+                if len2 < 1e-4 {
+                    continue;
+                }
+                let cross_dir = ((dx1 * dy2 - dy1 * dx2) / (len1 * len2)).abs();
+                if cross_dir > 1e-3 {
+                    continue;
+                }
+                let perp_b0 = ((b.from_xy[0] - a.from_xy[0]) * uy
+                    - (b.from_xy[1] - a.from_xy[1]) * ux)
+                    .abs();
+                let perp_b1 = ((b.to_xy[0] - a.from_xy[0]) * uy
+                    - (b.to_xy[1] - a.from_xy[1]) * ux)
+                    .abs();
+                if perp_b0 > 0.03 || perp_b1 > 0.03 {
+                    continue;
+                }
+                let t0 = (b.from_xy[0] - a.from_xy[0]) * ux + (b.from_xy[1] - a.from_xy[1]) * uy;
+                let t1 = (b.to_xy[0] - a.from_xy[0]) * ux + (b.to_xy[1] - a.from_xy[1]) * uy;
+                let b_lo = t0.min(t1);
+                let b_hi = t0.max(t1);
+                if b_lo <= len1 + 0.05 && b_hi >= -0.05 {
+                    let lo = 0.0_f64.min(b_lo);
+                    let hi = len1.max(b_hi);
+                    segs[i].from_xy = [a.from_xy[0] + ux * lo, a.from_xy[1] + uy * lo];
+                    segs[i].to_xy = [a.from_xy[0] + ux * hi, a.from_xy[1] + uy * hi];
+                    segs[i].z_bottom = a.z_bottom.min(b.z_bottom);
+                    segs.remove(j);
+                    merged = true;
+                    break 'outer;
+                }
+            }
+        }
+    }
+
+    // Drop plunge disks already fully contained inside a swept line capsule at equal or deeper Z.
+    let mut out = segs;
+    for d in disks {
+        let covered = out.iter().any(|s| {
+            s.z_bottom <= d.z_bottom + 0.05
+                && s.tool_r >= d.tool_r - 0.05
+                && dist_pt_to_seg_2d(d.from_xy, s.from_xy, s.to_xy)
+                    <= (s.tool_r - d.tool_r).max(0.0) + 0.05
+        });
+        if !covered {
+            out.push(d);
+        }
+    }
+    out
+}
+
+/// Subtract coalesced swept 3-axis cutting passes from a revolved `CsgSolid` so operations
+/// without analytical `CadMillEvent`s (such as `raw_toolpath`, `sampled_surface`, `level_rough`,
+/// or partial-side profiles) preserve smooth turned cylinders instead of falling back to voxels.
+pub fn apply_mill3_swept_cuts(
+    solid: &CsgSolid,
+    frame: &crate::volumetric_mill3::SetupFrame3D,
+    cuts: &[Mill3SweptCut],
+    local_stock_top_z: f64,
+) -> Option<CsgSolid> {
+    const MAX_SWEPT_PRISMS_PER_STEP: usize = 64;
+    let coalesced = coalesce_mill3_swept_cuts(cuts);
+    if coalesced.is_empty() || coalesced.len() > MAX_SWEPT_PRISMS_PER_STEP {
+        return None;
+    }
+
+    let origin = frame.local_to_canon([0.0, 0.0, 0.0]);
+    let plane_u = v_sub(frame.local_to_canon([1.0, 0.0, 0.0]), origin);
+    let plane_v = v_sub(frame.local_to_canon([0.0, 1.0, 0.0]), origin);
+    let plane_w = v_sub(frame.local_to_canon([0.0, 0.0, 1.0]), origin);
+    let z_air = local_stock_top_z + 2.5;
+
+    let mut cur = solid.clone();
+    for c in &coalesced {
+        if z_air <= c.z_bottom + 1e-3 {
+            continue;
+        }
+        let pts = obround_capsule_ccw_pts(c.from_xy, c.to_xy, c.tool_r, 8);
+        let mut prism = extrude_ccw_prism(&pts, c.z_bottom, z_air, c.tag);
+        if prism.is_empty() {
+            continue;
+        }
+        prism.transform(origin, plane_u, plane_v, plane_w);
+        cur = cur.subtract(&prism);
+        if cur.is_empty() {
+            return None;
+        }
+    }
+    Some(cur)
+}
+
 pub fn box_solid(min: [f64; 3], max: [f64; 3], tag: u8) -> CsgSolid {
     let [x0, y0, z0] = min;
     let [x1, y1, z1] = max;

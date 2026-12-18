@@ -646,3 +646,293 @@ fn chained_turn_to_mill_handoff_matches_and_detects_mismatches() {
     assert_eq!(resp_val["handoff_ok"], true);
     assert_eq!(resp_val["stages"].as_array().unwrap().len(), 2);
 }
+
+#[test]
+fn turn_to_mill_raw_toolpath_and_cyl_slot_keep_smooth_csg_mesh() {
+    let decode_b64 = |s: &str| -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut rev = [0u8; 256];
+        for (i, &c) in b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+            .iter()
+            .enumerate()
+        {
+            rev[c as usize] = i as u8;
+        }
+        let bytes: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+        for chunk in bytes.chunks(4) {
+            if chunk.len() < 2 {
+                break;
+            }
+            let a = rev[chunk[0] as usize] as u32;
+            let b = rev[chunk[1] as usize] as u32;
+            out.push(((a << 2) | (b >> 4)) as u8);
+            if chunk.len() > 2 && chunk[2] != b'=' {
+                let c = rev[chunk[2] as usize] as u32;
+                out.push((((b & 0xf) << 4) | (c >> 2)) as u8);
+                if chunk.len() > 3 && chunk[3] != b'=' {
+                    let d = rev[chunk[3] as usize] as u32;
+                    out.push((((c & 0x3) << 6) | d) as u8);
+                }
+            }
+        }
+        out
+    };
+
+    let assert_smooth_cut_mesh = |label: &str, m: &clearnc::cad_csg3d::Mill5CadMesh| {
+        let norm_bytes = decode_b64(&m.norm_f32_b64);
+        let smooth_cyl_verts = norm_bytes
+            .chunks_exact(12)
+            .filter(|c| {
+                let ny = f32::from_le_bytes([c[4], c[5], c[6], c[7]]);
+                let nz = f32::from_le_bytes([c[8], c[9], c[10], c[11]]);
+                ny.abs() > 0.25 && nz.abs() > 0.25
+            })
+            .count();
+        assert!(
+            smooth_cyl_verts > 100,
+            "{label}: expected smooth cylindrical normals (not voxel fallback), got {smooth_cyl_verts} (tris={})",
+            m.tri_count
+        );
+        let tag_bytes = decode_b64(&m.tag_u8_b64);
+        let stock_tris = tag_bytes.iter().filter(|&&t| t == 0).count();
+        let cut_tris = tag_bytes.iter().filter(|&&t| t != 0).count();
+        assert!(
+            stock_tris > 100 && cut_tris > 10,
+            "{label}: expected both turned stock ({stock_tris}) and milled cut surfaces ({cut_tris})"
+        );
+    };
+
+    // Case A: Raw toolpath / sampled surface keyway slots (no analytical cad_event emitted)
+    let raw_mill_src = r#"clearnc v1
+program "Op2_Shaft_Raw_Keyways" {
+  flavor: mill_3axis
+  units: metric
+  material: "6061-T6 Aluminum"
+}
+
+stock {
+  size: (65mm, 38mm, 38mm)
+}
+
+tools {
+  tool em6 { type: flat_end_mill, dia: 6mm, flutes: 4, flute_len: 18mm, reach: 30mm, center_cutting: true }
+}
+
+setup "Op 2 - Mill Keyways" (axis: +Z) {
+  workholding {
+    type: vise
+    grip_z: 10mm
+  }
+  datum {
+    x_zero: stock_center
+    y_zero: stock_center
+    z_zero: stock_top
+  }
+  safety {
+    retract_z: 30mm
+    clearance_z: 2mm
+    cut_direction: climb
+  }
+  step "S1 - Mill 6mm keyway slot" {
+    raw_toolpath {
+      tool: em6
+      z_top: 0mm
+      z_bottom: -3.5mm
+      speed: 3200 rpm
+      feed: 400 mm/min
+      coolant: flood
+      moves: [
+        rapid(x: -24mm, y: 0mm, z: 30mm),
+        rapid(x: -24mm, y: 0mm, z: 2mm),
+        linear(x: -24mm, y: 0mm, z: -1.5mm, f: 150),
+        linear(x: -6mm, y: 0mm, z: -1.5mm, f: 400),
+        linear(x: -6mm, y: 0mm, z: -3.5mm, f: 150),
+        linear(x: -24mm, y: 0mm, z: -3.5mm, f: 400),
+        rapid(x: -24mm, y: 0mm, z: 30mm)
+      ]
+    }
+  }
+  step "S2 - Mill 8mm keyway slot (2 parallel passes)" {
+    raw_toolpath {
+      tool: em6
+      z_top: 0mm
+      z_bottom: -4.0mm
+      speed: 3200 rpm
+      feed: 400 mm/min
+      coolant: flood
+      moves: [
+        rapid(x: 4mm, y: -1mm, z: 30mm),
+        rapid(x: 4mm, y: -1mm, z: 2mm),
+        linear(x: 4mm, y: -1mm, z: -2.0mm, f: 150),
+        linear(x: 24mm, y: -1mm, z: -2.0mm, f: 400),
+        linear(x: 24mm, y: 1mm, z: -2.0mm, f: 400),
+        linear(x: 4mm, y: 1mm, z: -2.0mm, f: 400),
+        linear(x: 4mm, y: -1mm, z: -4.0mm, f: 150),
+        linear(x: 24mm, y: -1mm, z: -4.0mm, f: 400),
+        linear(x: 24mm, y: 1mm, z: -4.0mm, f: 400),
+        linear(x: 4mm, y: 1mm, z: -4.0mm, f: 400),
+        rapid(x: 4mm, y: 1mm, z: 30mm)
+      ]
+    }
+  }
+}
+"#;
+
+    let chain_raw = compile_and_simulate_chain(&ChainRequest {
+        stages: vec![
+            ChainStageInput {
+                id: Some("op1_turn".into()),
+                title: Some("CNC Turning".into()),
+                source: OP1_LATHE_SHAFT_SRC.to_string(),
+                controller: Some("syntec_22ta".into()),
+                program_number: Some(5001),
+                optimize_tool_changes: Some(false),
+                has_probe: None,
+                pickup_mode: None,
+                handoff: None,
+            },
+            ChainStageInput {
+                id: Some("op2_mill_raw".into()),
+                title: Some("CNC Milling".into()),
+                source: raw_mill_src.to_string(),
+                controller: Some("mitsubishi_m80".into()),
+                program_number: Some(1002),
+                optimize_tool_changes: Some(false),
+                has_probe: None,
+                pickup_mode: None,
+                handoff: Some(ChainHandoffOptions {
+                    axis: Some("x".into()),
+                    flip_axial: Some(false),
+                    match_tolerance_mm: Some(0.35),
+                    use_upstream_stock: Some(true),
+                }),
+            },
+        ],
+        resolution: Some("standard".into()),
+    });
+    assert!(chain_raw.ok, "raw_toolpath chain failed: {:?}", chain_raw.stages[1].validation);
+    let vm_raw = chain_raw.stages[1]
+        .simulation
+        .as_ref()
+        .unwrap()
+        .setups[0]
+        .mill
+        .as_ref()
+        .unwrap()
+        .volumetric_mesh
+        .as_ref()
+        .expect("raw_toolpath volumetric_mesh");
+    assert!(!vm_raw.step_meshes.is_empty(), "expected step_meshes for S1");
+    assert_smooth_cut_mesh("raw_toolpath step 1", &vm_raw.step_meshes[0].mesh);
+    assert_smooth_cut_mesh("raw_toolpath final", &vm_raw.final_mesh);
+
+    // Case B: Native `slot` operation on cylindrical/spindle_axis_along_x stock
+    let cyl_slot_src = r#"clearnc v1
+program "Op2_Shaft_Cyl_Slot" {
+  flavor: mill_3axis
+  units: metric
+  material: "6061-T6 Aluminum"
+}
+
+profile expected_od (side: od) {
+  start dia 0mm,  z 0mm
+  line  dia 24mm, z 0mm
+  line  dia 24mm, z -25mm
+  line  dia 38mm, z -25mm
+  line  dia 38mm, z -65mm
+  line  dia 0mm,  z -65mm
+}
+
+stock {
+  form: revolved
+  axis: x
+  orientation: spindle_axis_along_x
+  profile: expected_od
+  from_program: "Op1_Stepped_Shaft_Lathe"
+}
+
+tools {
+  tool em6 { type: flat_end_mill, dia: 6mm, flutes: 4, flute_len: 18mm, reach: 30mm, center_cutting: true }
+}
+
+setup "Op 2 - Native Slot on Turned Shaft" (axis: +Z) {
+  workholding {
+    type: vise
+    grip_z: 10mm
+  }
+  datum {
+    x_zero: stock_center
+    y_zero: stock_center
+    z_zero: stock_top
+  }
+  safety {
+    retract_z: 30mm
+    clearance_z: 2mm
+    cut_direction: climb
+  }
+  step "S1 - Mill 6mm keyway slot" {
+    slot {
+      tool: em6
+      path: line from (-22mm, 0mm) to (-4mm, 0mm)
+      width: 6mm
+      z_top: 0mm
+      z_bottom: -3.5mm
+      step_down: 1.5mm
+      speed: 3200 rpm
+      feed: 400 mm/min
+      coolant: flood
+    }
+  }
+}
+"#;
+
+    let chain_slot = compile_and_simulate_chain(&ChainRequest {
+        stages: vec![
+            ChainStageInput {
+                id: Some("op1_turn".into()),
+                title: Some("CNC Turning".into()),
+                source: OP1_LATHE_SHAFT_SRC.to_string(),
+                controller: Some("syntec_22ta".into()),
+                program_number: Some(5001),
+                optimize_tool_changes: Some(false),
+                has_probe: None,
+                pickup_mode: None,
+                handoff: None,
+            },
+            ChainStageInput {
+                id: Some("op2_mill_slot".into()),
+                title: Some("CNC Milling".into()),
+                source: cyl_slot_src.to_string(),
+                controller: Some("mitsubishi_m80".into()),
+                program_number: Some(1003),
+                optimize_tool_changes: Some(false),
+                has_probe: None,
+                pickup_mode: None,
+                handoff: Some(ChainHandoffOptions {
+                    axis: Some("x".into()),
+                    flip_axial: Some(false),
+                    match_tolerance_mm: Some(0.35),
+                    use_upstream_stock: Some(true),
+                }),
+            },
+        ],
+        resolution: Some("standard".into()),
+    });
+    assert!(chain_slot.ok, "cyl_slot chain failed: {:?}", chain_slot.stages[1].validation);
+    let m_slot = chain_slot.stages[1]
+        .simulation
+        .as_ref()
+        .unwrap()
+        .setups[0]
+        .mill
+        .as_ref()
+        .unwrap();
+    let cad_slot = m_slot.cad.as_ref().expect("cyl_slot cad model");
+    assert!(
+        cad_slot.events.iter().any(|e| matches!(e, clearnc::simulate::CadMillEvent::Pocket { .. })),
+        "slot on cylindrical stock must emit Pocket CAD event (not FlatCut or None), got {:?}",
+        cad_slot.events
+    );
+    let vm_slot = m_slot.volumetric_mesh.as_ref().expect("cyl_slot volumetric_mesh");
+    assert_smooth_cut_mesh("cyl_slot final", &vm_slot.final_mesh);
+}
