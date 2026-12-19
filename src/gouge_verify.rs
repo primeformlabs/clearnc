@@ -907,6 +907,9 @@ fn verify_milling_setup_gouges(
 
     // Track worst gouge per (step_index, op_kind, rule) so diagnostics are crisp & deduplicated
     let mut worst_map: BTreeMap<(usize, String, &'static str), WorstGouge> = BTreeMap::new();
+    // Track explicit-move cutting steps (`sampled_surface` / `raw_toolpath`) that bypass
+    // contour-based CNC-GC06 gouge checks so we never silently claim full gouge coverage (Issue #70).
+    let mut unchecked_explicit_ops: BTreeMap<(usize, String, usize), usize> = BTreeMap::new();
 
     let is_local_plane_flavor = matches!(prog.flavor.as_str(), "mill_5axis" | "mill_turn");
     let (datum_shift_x, datum_shift_y) = if !is_local_plane_flavor {
@@ -949,6 +952,11 @@ fn verify_milling_setup_gouges(
 
         let is_cut = matches!(mv.kind.as_str(), "linear" | "arc_cw" | "arc_ccw");
         let is_controller_crc = mv.meta.get("comp_mode").and_then(|v| v.as_str()) == Some("controller");
+        if is_cut && matches!(mv.op_kind.as_str(), "sampled_surface" | "raw_toolpath") {
+            *unchecked_explicit_ops
+                .entry((mv.step_index, mv.op_kind.clone(), mv.source_line))
+                .or_insert(0) += 1;
+        }
         let checkable_op = matches!(
             mv.op_kind.as_str(),
             "pocket" | "rest_pocket" | "profile_inside" | "profile_outside"
@@ -1062,6 +1070,26 @@ fn verify_milling_setup_gouges(
             hint: Some(wg.hint),
             setup_index: Some(wg.setup_index),
             source_line: Some(wg.source_line),
+        });
+    }
+
+    for ((step_idx, op_kind, source_line), cut_count) in unchecked_explicit_ops {
+        issues.push(GcodeVerifyIssue {
+            code: "CNC-GC06".into(),
+            severity: Severity::Warning,
+            rule: "unchecked_explicit_toolpath".into(),
+            program_key: program_key.to_string(),
+            gcode_line: 0,
+            message: format!(
+                "Step {} contains {} cutting move(s) via '{}' that bypass contour-based CNC-GC06 finished-part gouge checking.",
+                step_idx, cut_count, op_kind
+            ),
+            hint: Some(
+                "Use native ClearNC ops (pocket, profile_outside, profile_inside, bore) for full CNC-GC06 gouge proof, or inspect in 3D STEP Compare."
+                    .into(),
+            ),
+            setup_index: Some(sm.index),
+            source_line: (source_line > 0).then_some(source_line),
         });
     }
 }
@@ -3999,5 +4027,55 @@ mod tests {
         let (i_cw, j_cw) = arc_ij_from_radius((0.0, 1.0), (1.0, 0.0), false, 1.0).unwrap();
         assert!(i_cw.abs() < 1e-9);
         assert!((j_cw - (-1.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn issue70_sampled_surface_reports_unchecked_explicit_toolpath_warning() {
+        let src = r#"
+clearnc v1
+program "ISSUE70_UNCHECKED_EXPLICIT" {
+  flavor:   mill_3axis
+  units:    metric
+  material: "6061-T6"
+}
+stock { form: block, size: (100mm, 80mm, 20mm) }
+tools {
+  tool em_10 { pocket: 1, type: flat_end_mill, dia: 10mm, flutes: 3, flute_len: 25mm, reach: 32mm, center_cutting: true, comp_mode: cam, material: coated_carbide }
+}
+contour outer { rect center: (0mm, 0mm), size: (80mm, 60mm), corner_rad: 10mm }
+setup "Op 1 - Explicit" (axis: +Z) {
+  workholding { type: vise, jaw_top_z: -12mm }
+  datum { work_offset: "G54", x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+  safety { retract_z: 30mm, clearance_z: 3mm, cut_direction: climb }
+  step "Explicit sampled_surface pass" {
+    sampled_surface {
+      tool: em_10
+      z_top: 0mm
+      z_bottom: -4mm
+      speed: 6000 rpm
+      feed: 800 mm/min
+      coolant: flood
+      moves: [
+        rapid(x: -60mm, y: 0mm, z: 30mm),
+        rapid(x: -60mm, y: 0mm, z: 3mm),
+        line(x: -60mm, y: 0mm, z: -4mm, feed: 320 mm/min),
+        line(x: 60mm, y: 0mm, z: -4mm, feed: 800 mm/min),
+        rapid(x: 60mm, y: 0mm, z: 30mm)
+      ]
+    }
+  }
+}
+"#;
+        let res = crate::compile_program(src, None, None, None);
+        assert!(res.ok, "explicit sampled_surface warning must not fail compile: {:?}", res.validation);
+        let gv = res.gcode_verification.expect("expected gcode_verification");
+        assert!(
+            gv.issues.iter().any(|i| i.code == "CNC-GC06"
+                && i.severity == Severity::Warning
+                && i.rule == "unchecked_explicit_toolpath"
+                && i.message.contains("sampled_surface")),
+            "expected CNC-GC06 unchecked_explicit_toolpath warning, got: {:?}",
+            gv.issues
+        );
     }
 }

@@ -1489,8 +1489,9 @@ export class ClearNCStudioElement extends HTMLElement {
     if (this.workspace?.isInitialized) {
       this.workspace.setActiveTab(null).catch(() => {});
     }
+    this._activeFileOwnerKey = `ex:${ex.id}`;
     if (this.exampleSelectEl) this.exampleSelectEl.value = ex.id;
-    this.visualizer?.setTargetCadMesh?.(null);
+    this.visualizer?.setTargetCadMesh?.(null, { ownerKey: this._activeFileOwnerKey, deferDeviation: Boolean(compile) });
     this.setSource(ex.source, { compile, keepHistory });
     this._restoreViewState(`ex:${ex.id}`);
     this._renderEditorTabs();
@@ -3697,6 +3698,13 @@ export class ClearNCStudioElement extends HTMLElement {
       },
       onStepDeviationChange: (dev) => {
         if (this._lastStepSummary) {
+          if (
+            this._lastStepSummary.ownerKey &&
+            this._activeFileOwnerKey &&
+            this._lastStepSummary.ownerKey !== this._activeFileOwnerKey
+          ) {
+            return;
+          }
           this._lastStepSummary.deviation = dev?.available ? dev : null;
           this._renderStepSummaryBanner();
         }
@@ -5370,6 +5378,7 @@ export class ClearNCStudioElement extends HTMLElement {
           gcodeCompare: gv?.compare || null,
           gcodeVerification: gv,
           gcodeText: this.lastCompile?.gcode || null,
+          ownerKey: this._activeFileOwnerKey || null,
         });
         if (this._pendingVisualizerJump) {
           const pending = this._pendingVisualizerJump;
@@ -7571,8 +7580,12 @@ export class ClearNCStudioElement extends HTMLElement {
     this._activeExampleId = null;
     this._exampleDirty = false;
     this._saveState = 'saved';
+    this._activeFileOwnerKey = `file:${id}`;
     if (this.exampleSelectEl) this.exampleSelectEl.value = '';
-    this.visualizer?.setTargetCadMesh?.(this._stepCadMeshes.get(id) || null);
+    this.visualizer?.setTargetCadMesh?.(this._stepCadMeshes.get(id) || null, {
+      ownerKey: this._activeFileOwnerKey,
+      deferDeviation: Boolean(compile),
+    });
 
     // Restore per-file target machine cleanly (tool_order & datum pickup are controlled by ClearNC source / Setup presets)
     this._controller = file.controller || '';
@@ -8546,7 +8559,12 @@ export class ClearNCStudioElement extends HTMLElement {
     }
 
     const dims = response.cad_mesh?.dimensions_mm || null;
+    const ownerKey =
+      this._teamMode && this._teamUser
+        ? `team:${rec.scope || 'personal'}:${rec.id}`
+        : `file:${rec.id}`;
     this._lastStepSummary = {
+      ownerKey,
       fileName: fileName || `${partBase}.step`,
       programName: rec.name,
       processFamily: response.process_family || rec.flavor,
@@ -8556,6 +8574,7 @@ export class ClearNCStudioElement extends HTMLElement {
       elapsedMs: elapsedMs || 0,
       hasCadOverlay: Boolean(response.cad_mesh && (response.cad_mesh.positions_f32_b64 || response.cad_mesh.pos_f32_b64)),
       dimensions: dims,
+      deviation: null,
       warnings: Array.isArray(response.warnings) ? response.warnings : [],
       errors: Array.isArray(response.errors) ? response.errors : [],
     };
@@ -11216,7 +11235,11 @@ export class ClearNCStudioElement extends HTMLElement {
     this._openTeamTab(fullFile.scope, fullFile.id);
     this._saveTeamLastFile(fullFile.scope, fullFile.id);
 
-    this.visualizer?.setTargetCadMesh?.(this._stepCadMeshes.get(fullFile.id) || null);
+    this._activeFileOwnerKey = `team:${fullFile.scope}:${fullFile.id}`;
+    this.visualizer?.setTargetCadMesh?.(this._stepCadMeshes.get(fullFile.id) || null, {
+      ownerKey: this._activeFileOwnerKey,
+      deferDeviation: true,
+    });
     this.setSource(this._teamSavedSource, { compile: true });
     this._restoreViewState(`team:${fullFile.scope}:${fullFile.id}`);
     this._renderTeamConflictBanner();

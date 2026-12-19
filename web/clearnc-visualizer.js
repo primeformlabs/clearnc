@@ -7414,8 +7414,10 @@ export class ClearNCVisualizer {
     }
   }
 
-  setTargetCadMesh(cadMesh, { resetToggles = true } = {}) {
+  setTargetCadMesh(cadMesh, { resetToggles = true, ownerKey = null, deferDeviation = false } = {}) {
     this.targetCadMesh = cadMesh || null;
+    this._targetCadMeshOwnerKey = ownerKey || null;
+    this.stepDeviation = null;
     if (resetToggles) {
       // Always start with pure ClearNC output visible; user explicitly enables STEP Overlay or STEP Diff
       this.showTargetCad = false;
@@ -7429,9 +7431,19 @@ export class ClearNCVisualizer {
     this._glOverlayKey = '';
     this._glOverlayVertexCount = 0;
     this._glOverlayEdgeCount = 0;
-    this._recomputeStepDeviation();
+    const ownerMismatch = Boolean(
+      this._targetCadMeshOwnerKey && this._simulationOwnerKey !== this._targetCadMeshOwnerKey
+    );
+    if (deferDeviation || ownerMismatch) {
+      this._renderStepMatchHud();
+      try {
+        this.onStepDeviationChange(null);
+      } catch (_e) { /* ignore */ }
+    } else {
+      this._recomputeStepDeviation();
+    }
     this._syncStepOverlayChrome();
-    if (this.showStepDiff && this.targetCadMesh && this._exactClient && this._exactSessionId > 0) {
+    if (!deferDeviation && !ownerMismatch && this.showStepDiff && this.targetCadMesh && this._exactClient && this._exactSessionId > 0) {
       this._requestExactStepDeviation({ force: true });
     }
     this.render();
@@ -7439,7 +7451,10 @@ export class ClearNCVisualizer {
 
   _recomputeStepDeviation() {
     const hasMesh = Boolean(this.targetCadMesh && (this.targetCadMesh.positions_f32_b64 || this.targetCadMesh.pos_f32_b64 || this.targetCadMesh.triangles));
-    if (!hasMesh || !this.simulation) {
+    const ownerMismatch = Boolean(
+      this._targetCadMeshOwnerKey && this._simulationOwnerKey !== this._targetCadMeshOwnerKey
+    );
+    if (!hasMesh || !this.simulation || ownerMismatch) {
       this.stepDeviation = null;
     } else if (this._exactClient && this._exactSessionId > 0 && this.showStepDiff) {
       this._requestExactStepDeviation({ force: true });
@@ -7732,8 +7747,10 @@ export class ClearNCVisualizer {
       gcodeCompare = null,
       gcodeVerification = null,
       gcodeText = null,
+      ownerKey = null,
     } = {}
   ) {
+    this._simulationOwnerKey = ownerKey || null;
     if (!this._inStageSwitch) {
       this.stages = [];
       this.stageIdx = 0;
