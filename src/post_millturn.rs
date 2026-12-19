@@ -1,4 +1,4 @@
-﻿//! Mazak INTEGREX i-200ST (Matrix 2 — Single-Channel EIA/ISO Multi-Tasking Mill-Turn)
+//! Mazak INTEGREX i-200ST (Matrix 2 — Single-Channel EIA/ISO Multi-Tasking Mill-Turn)
 //! post-processor + exact step-to-G-code SourceMap.
 //!
 //! Emits full shop-floor ISO modal output with authentic Mazak Matrix 2 codes:
@@ -15,7 +15,7 @@ use crate::gcode_sanitize::{
     sanitize_comment_body, sanitize_lines_in_place, truncate_comment_body, wrap_comment_lines,
 };
 use crate::machines::ControllerDialect;
-use crate::motion::{MotionPlan, SourceMap, TraceEntry};
+use crate::motion::{MillTurnPostOptions, MotionPlan, SourceMap, TraceEntry};
 
 fn fmt_num(v: f64) -> String {
     let r = (v * 1000.0).round() / 1000.0;
@@ -208,19 +208,251 @@ impl MtModalState {
     }
 }
 
+fn fmt_prove_banner_line(is_siemens: bool) -> String {
+    const BANNER: &str =
+        "=== FIRST-ARTICLE PROVING MODE: M01 ACTIVE, CHECK DTG BEFORE Z APPROACH ===";
+    if is_siemens {
+        format!("; {BANNER}")
+    } else {
+        format!("({BANNER})")
+    }
+}
+
+fn fmt_prove_z_check_comment(is_siemens: bool, z_target_mm: f64) -> String {
+    let msg = format!(
+        "PROVE CHECK: Z-APPROACH TO Z{:+.3} - VERIFY DTG & RAPID OVERRIDE 25%",
+        z_target_mm
+    );
+    if is_siemens {
+        format!("; {msg}")
+    } else {
+        format!("({msg})")
+    }
+}
+
+fn fmt_mt_comment(is_siemens: bool, body: &str) -> String {
+    let clean = ref_comment(body);
+    if is_siemens {
+        format!("; {clean}")
+    } else {
+        format!("({clean})")
+    }
+}
+
+fn compute_setup_max_rpm(
+    setup: &crate::motion::SetupMotion,
+    machine: &crate::machines::MachineProfile,
+) -> i64 {
+    let cap = machine.kinematics.max_spindle_rpm.max(1) as i64;
+    let plan_max = setup
+        .moves
+        .iter()
+        .filter_map(|m| m.max_rpm)
+        .map(|r| r.round() as i64)
+        .find(|&r| r > 0)
+        .unwrap_or(3000);
+    plan_max.clamp(1, cap)
+}
+
+fn next_step_has_tool_change_or_transfer(moves: &[crate::motion::Move], idx: usize) -> bool {
+    let Some(cur) = moves.get(idx) else {
+        return false;
+    };
+    for m in &moves[idx + 1..] {
+        if m.step_index != cur.step_index || m.step_title != cur.step_title {
+            break;
+        }
+        match m.kind.as_str() {
+            "tool_change" | "part_transfer" => return true,
+            "coolant" | "rapid" => continue,
+            "spindle" if m.spindle_dir.as_deref() == Some("stop") => continue,
+            _ => break,
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_millturn_safe_restart_header(
+    lines: &mut Vec<String>,
+    n_block: &mut u32,
+    step_index: usize,
+    step_title: &str,
+    transition_tag: Option<&str>,
+    tool_label: Option<&str>,
+    in_mill_mode: bool,
+    active_spindle: &str,
+    work_offset: &str,
+    max_rpm: i64,
+    machine: &crate::machines::MachineProfile,
+) {
+    let n = *n_block;
+    *n_block += 100;
+    let is_siemens = machine.dialect == crate::machines::ControllerDialect::Siemens840d;
+    let is_okuma = machine.dialect == crate::machines::ControllerDialect::OkumaOsp;
+
+    let step_lbl_raw = if step_index > 0 {
+        format!("STEP {step_index} {}", comment(step_title))
+    } else if !step_title.trim().is_empty() {
+        comment(step_title)
+    } else {
+        "RESUME".to_string()
+    };
+    let step_lbl: String = if step_lbl_raw.len() > 44 {
+        step_lbl_raw[..44].trim_end().to_string()
+    } else {
+        step_lbl_raw
+    };
+    let mut desc = format!("SAFE RESTART N{n} - {step_lbl}");
+    if let Some(tag) = transition_tag {
+        desc.push_str(&format!(" - {tag}"));
+    }
+    if let Some(tl) = tool_label {
+        desc.push_str(&format!(" - TOOL {tl}"));
+    }
+    lines.push(fmt_mt_comment(is_siemens, &desc));
+
+    let c_unclamp = machine
+        .options
+        .c_axis_unclamp_mcode
+        .as_deref()
+        .or(machine.options.rotary_unclamp_mcode.as_deref());
+
+    if is_siemens {
+        if in_mill_mode {
+            lines.push(format!("N{n} G17 G40 G80 G90 G94"));
+            lines.push("CYCLE800()".into());
+            lines.push("M05".into());
+            lines.push("SPOS=0".into());
+            lines.push("DIAMOF".into());
+        } else {
+            lines.push(format!("N{n} G18 G40 G80 G97 G95 G90"));
+            lines.push("CYCLE800()".into());
+            lines.push("M05".into());
+            lines.push(if active_spindle == "sub" {
+                "SETMS(2)".into()
+            } else {
+                "SETMS(1)".into()
+            });
+            lines.push("DIAMON".into());
+        }
+        lines.push(work_offset.to_string());
+        lines.push(format!("LIMS={max_rpm}"));
+        lines.push("SUPA G00 Z0. D0".into());
+        lines.push("M01".into());
+    } else if is_okuma {
+        if in_mill_mode {
+            lines.push(format!("N{n} G17 G40 G80 G90 G94"));
+            lines.push("G53".into());
+            lines.push("M12".into());
+            if let Some(m) = c_unclamp {
+                lines.push(m.to_string());
+            }
+            lines.push("M05".into());
+            lines.push("M110".into());
+        } else {
+            lines.push(format!("N{n} G18 G40 G80 G97 G95 G90"));
+            lines.push("G53".into());
+            lines.push("M12".into());
+            if let Some(m) = c_unclamp {
+                lines.push(m.to_string());
+            }
+            lines.push("M109".into());
+            lines.push("M05".into());
+        }
+        lines.push("G30 P1".into());
+        lines.push(if active_spindle == "sub" {
+            "G141".into()
+        } else {
+            "G140".into()
+        });
+        lines.push(work_offset.to_string());
+        lines.push(format!("G50 S{max_rpm}"));
+        lines.push("M01".into());
+    } else {
+        if in_mill_mode {
+            lines.push(format!("N{n} G17 G21 G40 G49 G69 G80 G90 G94"));
+            lines.push("M205".into());
+            if let Some(m) = c_unclamp {
+                lines.push(m.to_string());
+            }
+            lines.push(if active_spindle == "sub" {
+                "M305".into()
+            } else {
+                "M05".into()
+            });
+            lines.push("M200".into());
+        } else {
+            lines.push(format!("N{n} G18 G21 G40 G69 G80 G97 G99 G90"));
+            lines.push("M205".into());
+            if let Some(m) = c_unclamp {
+                lines.push(m.to_string());
+            }
+            lines.push("M202".into());
+            lines.push(if active_spindle == "sub" {
+                "M305".into()
+            } else {
+                "M05".into()
+            });
+        }
+        lines.push(work_offset.to_string());
+        lines.push(format!("G50 S{max_rpm}"));
+        lines.push("G91 G28 X0. Z0.".into());
+        lines.push("G90".into());
+        lines.push("M01".into());
+    }
+}
+
+fn take_pending_restart_tag(
+    pending_mode_restart: &mut Option<&'static str>,
+    pending_handoff_restart: &mut bool,
+) -> Option<&'static str> {
+    match (pending_mode_restart.take(), *pending_handoff_restart) {
+        (Some(m), true) => {
+            *pending_handoff_restart = false;
+            Some(m)
+        }
+        (Some(m), false) => Some(m),
+        (None, true) => {
+            *pending_handoff_restart = false;
+            Some("SUB-SPINDLE HANDOFF")
+        }
+        (None, false) => None,
+    }
+}
+
 pub fn post_millturn(
     plan: &MotionPlan,
     controller: &str,
     tooling_map: Option<&HashMap<String, usize>>,
     program_number: u32,
 ) -> Result<(BTreeMap<String, String>, SourceMap), String> {
+    post_millturn_with_options(
+        plan,
+        controller,
+        tooling_map,
+        program_number,
+        &MillTurnPostOptions::default(),
+    )
+}
+
+/// Post-process a mill-turn `MotionPlan` with explicit `MillTurnPostOptions` (`prove_mode`,
+/// `safe_restart`) across all supported mill-turn controller dialects.
+pub fn post_millturn_with_options(
+    plan: &MotionPlan,
+    controller: &str,
+    tooling_map: Option<&HashMap<String, usize>>,
+    program_number: u32,
+    opts: &MillTurnPostOptions,
+) -> Result<(BTreeMap<String, String>, SourceMap), String> {
     let machine = crate::machines::resolve_machine_for_flavor(controller, "mill_turn")?;
-    Ok(post_millturn_for_machine(
+    Ok(post_millturn_for_machine_with_options(
         plan,
         &machine,
         controller,
         tooling_map,
         program_number,
+        opts,
     ))
 }
 
@@ -233,6 +465,26 @@ pub fn post_millturn_for_machine(
     tooling_map: Option<&HashMap<String, usize>>,
     program_number: u32,
 ) -> (BTreeMap<String, String>, SourceMap) {
+    post_millturn_for_machine_with_options(
+        plan,
+        machine,
+        controller,
+        tooling_map,
+        program_number,
+        &MillTurnPostOptions::default(),
+    )
+}
+
+/// Post-process a mill-turn `MotionPlan` for an explicit `MachineProfile` with
+/// `MillTurnPostOptions` (`prove_mode`, `safe_restart`).
+pub fn post_millturn_for_machine_with_options(
+    plan: &MotionPlan,
+    machine: &crate::machines::MachineProfile,
+    controller: &str,
+    tooling_map: Option<&HashMap<String, usize>>,
+    program_number: u32,
+    opts: &MillTurnPostOptions,
+) -> (BTreeMap<String, String>, SourceMap) {
     let pocket_map: HashMap<String, usize> = plan.resolve_pocket_map(tooling_map);
 
     if machine.dialect == crate::machines::ControllerDialect::OkumaOsp {
@@ -242,6 +494,7 @@ pub fn post_millturn_for_machine(
             controller,
             &pocket_map,
             program_number,
+            opts,
         );
     }
     if machine.dialect == crate::machines::ControllerDialect::Siemens840d {
@@ -250,9 +503,12 @@ pub fn post_millturn_for_machine(
             machine,
             controller,
             &pocket_map,
+            opts,
         );
     }
 
+    let emit_safe_restart = opts.safe_restart || opts.prove_mode;
+    let machine_max_rpm = machine.kinematics.max_spindle_rpm.max(1) as i64;
     let mut out_files = BTreeMap::new();
     let mut entries = Vec::new();
 
@@ -276,6 +532,9 @@ pub fn post_millturn_for_machine(
             comment(&machine.header_label()),
             comment(&plan.material)
         ));
+        if opts.prove_mode {
+            lines.push(fmt_prove_banner_line(false));
+        }
         for hook in &machine.hooks.program_header_lines {
             lines.push(hook.clone());
         }
@@ -293,10 +552,17 @@ pub fn post_millturn_for_machine(
         let mut active_sub_wo = "G55".to_string();
         let mut needs_retract_after_transfer = false;
         let mut modal = MtModalState::default();
+        let mut next_restart_n = 100u32;
+        let mut has_active_tool = false;
+        let mut cur_max_rpm = compute_setup_max_rpm(setup, machine);
+        let mut pending_mode_restart: Option<&'static str> = None;
+        let mut pending_handoff_restart = false;
+        let mut just_restarted_for_transfer = false;
+        let mut need_prove_z_check = false;
 
         let mut cur_step: Option<(usize, String, usize, usize, Vec<String>)> = None;
 
-        for mv in &setup.moves {
+        for (mv_idx, mv) in setup.moves.iter().enumerate() {
             if mv.op_kind != "setup_end" {
                 let same = cur_step
                     .as_ref()
@@ -341,8 +607,62 @@ pub fn post_millturn_for_machine(
                 lines.push(format!("(AUTO: {})", comment(&body)));
             }
 
+            if let Some(mx) = mv.max_rpm {
+                cur_max_rpm = (mx.round() as i64).clamp(1, machine_max_rpm);
+            }
+            if !matches!(
+                mv.kind.as_str(),
+                "tool_change" | "part_transfer" | "coolant" | "rapid" | "spindle"
+            ) {
+                just_restarted_for_transfer = false;
+            }
+
+            if emit_safe_restart
+                && (pending_mode_restart.is_some() || pending_handoff_restart)
+                && !matches!(
+                    mv.kind.as_str(),
+                    "tool_change"
+                        | "part_transfer"
+                        | "coolant"
+                        | "rapid"
+                        | "work_plane_off"
+                        | "pause"
+                        | "operator_stop"
+                        | "optional_stop"
+                        | "setup_end"
+                        | "mode_mill"
+                        | "mode_turn"
+                )
+            {
+                let cur_wo = if active_spindle == "sub" {
+                    active_sub_wo.as_str()
+                } else {
+                    wo.as_str()
+                };
+                let tag = take_pending_restart_tag(&mut pending_mode_restart, &mut pending_handoff_restart);
+                emit_millturn_safe_restart_header(
+                    &mut lines,
+                    &mut next_restart_n,
+                    mv.step_index,
+                    &mv.step_title,
+                    tag,
+                    None,
+                    in_mill_mode,
+                    active_spindle,
+                    cur_wo,
+                    cur_max_rpm,
+                    machine,
+                );
+                h_active = false;
+                modal.reset();
+                if opts.prove_mode {
+                    need_prove_z_check = true;
+                }
+            }
+
             match mv.kind.as_str() {
                 "mode_turn" => {
+                    let was_mill = in_mill_mode;
                     if twp_active {
                         lines.push("G69 (CANCEL TILTED WORK PLANE)".into());
                         twp_active = false;
@@ -359,13 +679,52 @@ pub fn post_millturn_for_machine(
                     lines.push("M202 (MAZAK TURNING MODE)".into());
                     lines.push("G18 G99".into());
                     in_mill_mode = false;
+                    just_restarted_for_transfer = false;
                     modal.turn_feed_mode = MtTurnFeedMode::PerRev;
                     modal.reset();
+                    if emit_safe_restart && (was_mill || pending_handoff_restart) {
+                        let tag = if pending_handoff_restart {
+                            pending_handoff_restart = false;
+                            if was_mill {
+                                "SUB-SPINDLE HANDOFF | MILL -> TURN"
+                            } else {
+                                "SUB-SPINDLE HANDOFF"
+                            }
+                        } else {
+                            "MILL -> TURN"
+                        };
+                        if next_step_has_tool_change_or_transfer(&setup.moves, mv_idx) {
+                            pending_mode_restart = Some(tag);
+                        } else {
+                            let cur_wo = if active_spindle == "sub" {
+                                active_sub_wo.as_str()
+                            } else {
+                                wo.as_str()
+                            };
+                            emit_millturn_safe_restart_header(
+                                &mut lines,
+                                &mut next_restart_n,
+                                mv.step_index,
+                                &mv.step_title,
+                                Some(tag),
+                                None,
+                                false,
+                                active_spindle,
+                                cur_wo,
+                                cur_max_rpm,
+                                machine,
+                            );
+                            if opts.prove_mode {
+                                need_prove_z_check = true;
+                            }
+                        }
+                    }
                 }
                 "mode_mill" => {
                     if !in_mill_mode {
                         modal.restore_turn_per_rev(&mut lines, "G99");
                     }
+                    let was_mill = in_mill_mode;
                     active_spindle = mv.meta["spindle"].as_str().unwrap_or(active_spindle);
                     let stop_turn = if active_spindle == "sub" { "M305" } else { "M05" };
                     lines.push(format!("{stop_turn} (STOP TURNING SPINDLE)"));
@@ -373,7 +732,41 @@ pub fn post_millturn_for_machine(
                     lines.push("G17 G94".into());
                     in_mill_mode = true;
                     h_active = false;
+                    just_restarted_for_transfer = false;
                     modal.reset();
+                    if emit_safe_restart && (!was_mill || has_active_tool || pending_handoff_restart) {
+                        let tag = if pending_handoff_restart {
+                            pending_handoff_restart = false;
+                            "SUB-SPINDLE HANDOFF | TURN -> MILL"
+                        } else {
+                            "TURN -> MILL"
+                        };
+                        if next_step_has_tool_change_or_transfer(&setup.moves, mv_idx) {
+                            pending_mode_restart = Some(tag);
+                        } else {
+                            let cur_wo = if active_spindle == "sub" {
+                                active_sub_wo.as_str()
+                            } else {
+                                wo.as_str()
+                            };
+                            emit_millturn_safe_restart_header(
+                                &mut lines,
+                                &mut next_restart_n,
+                                mv.step_index,
+                                &mv.step_title,
+                                Some(tag),
+                                None,
+                                true,
+                                active_spindle,
+                                cur_wo,
+                                cur_max_rpm,
+                                machine,
+                            );
+                            if opts.prove_mode {
+                                need_prove_z_check = true;
+                            }
+                        }
+                    }
                 }
                 "tool_change" => {
                     if !in_mill_mode {
@@ -386,13 +779,53 @@ pub fn post_millturn_for_machine(
                     let tn = mv.tool_name.as_deref().unwrap_or("TOOL");
                     let pk = pocket_map.get(tn).copied().unwrap_or(1);
                     active_pocket = pk;
+                    if emit_safe_restart {
+                        if in_mill_mode && h_active {
+                            lines.push("G49".into());
+                            h_active = false;
+                        }
+                        let cur_wo = if active_spindle == "sub" {
+                            active_sub_wo.as_str()
+                        } else {
+                            wo.as_str()
+                        };
+                        let tool_lbl = if in_mill_mode {
+                            format!("T{pk:02} {}", comment(tn))
+                        } else if let Some(so) = mv.meta["active_offset"].as_u64() {
+                            format!("T{pk:02}{:02} {}", so as usize, comment(tn))
+                        } else {
+                            format!("T{pk:02}{pk:02} {}", comment(tn))
+                        };
+                        let tag = take_pending_restart_tag(&mut pending_mode_restart, &mut pending_handoff_restart);
+                        emit_millturn_safe_restart_header(
+                            &mut lines,
+                            &mut next_restart_n,
+                            mv.step_index,
+                            &mv.step_title,
+                            tag,
+                            Some(&tool_lbl),
+                            in_mill_mode,
+                            active_spindle,
+                            cur_wo,
+                            cur_max_rpm,
+                            machine,
+                        );
+                        needs_retract_after_transfer = false;
+                        just_restarted_for_transfer = true;
+                    }
+                    has_active_tool = true;
+                    if opts.prove_mode {
+                        need_prove_z_check = true;
+                    }
                     if in_mill_mode {
                         if h_active {
                             lines.push("G49".into());
                             h_active = false;
                         }
-                        lines.push("G91 G28 X0. Z0.".into());
-                        lines.push("G90".into());
+                        if !emit_safe_restart {
+                            lines.push("G91 G28 X0. Z0.".into());
+                            lines.push("G90".into());
+                        }
                         lines.push(format!("T{pk:02} M06 ({})", comment(tn)));
                         lines.push(if active_spindle == "sub" { active_sub_wo.clone() } else { wo.clone() });
                     } else if let Some(so) = mv.meta["active_offset"].as_u64() {
@@ -509,6 +942,34 @@ pub fn post_millturn_for_machine(
                     let c_phase_on = mv.meta["c_phase_sync"].as_bool().unwrap_or(false);
                     let seat_mode = mv.meta["seat_mode"].as_str().unwrap_or("grip_len");
 
+                    if emit_safe_restart {
+                        if !just_restarted_for_transfer {
+                            let cur_wo = if active_spindle == "sub" {
+                                active_sub_wo.as_str()
+                            } else {
+                                wo.as_str()
+                            };
+                            let tag = pending_mode_restart.take().unwrap_or("SUB-SPINDLE HANDOFF");
+                            let tl = mv.tool_name.as_deref().map(comment);
+                            emit_millturn_safe_restart_header(
+                                &mut lines,
+                                &mut next_restart_n,
+                                mv.step_index,
+                                &mv.step_title,
+                                Some(tag),
+                                tl.as_deref(),
+                                false,
+                                active_spindle,
+                                cur_wo,
+                                cur_max_rpm,
+                                machine,
+                            );
+                        } else if opts.prove_mode {
+                            lines.push("M01 (OPTIONAL STOP - SUB-SPINDLE HANDOFF)".into());
+                        }
+                    }
+                    just_restarted_for_transfer = false;
+
                     lines.push("(AUTOMATED SUB-SPINDLE HANDOFF: OP 1 TO OP 2)".into());
                     lines.push("M307 (SUB-SPINDLE CHUCK OPEN)".into());
                     lines.push(format!("G97 S{sync_rpm} M03"));
@@ -531,6 +992,10 @@ pub fn post_millturn_for_machine(
                     lines.push(format!("G50 S{max_r}"));
                     lines.push(format!("G96 S{vc} M03"));
                     lines.push(if cool == "through_spindle" { "M51".into() } else { "M08".into() });
+                    if opts.prove_mode && need_prove_z_check {
+                        lines.push(fmt_prove_z_check_comment(false, at_z));
+                        need_prove_z_check = false;
+                    }
                     lines.push(format!("G00 X{} Z{}", fmt_num(start_dia), fmt_num(at_z)));
                     modal.ensure_turn_feed_mode(&mut lines, mv.feed_mode.as_deref(), "G98", "G99");
                     lines.push(format!("G01 X0. F{} (SYNCHRONIZED PART-OFF)", fmt_num(feed)));
@@ -544,6 +1009,7 @@ pub fn post_millturn_for_machine(
                     active_spindle = "sub";
                     active_sub_wo = sub_wo.to_string();
                     needs_retract_after_transfer = true;
+                    pending_handoff_restart = true;
                     modal.reset();
                 }
                 "pause" | "operator_stop" => {
@@ -656,6 +1122,15 @@ pub fn post_millturn_for_machine(
                             if modal.z.as_deref() != Some(s.as_str()) { axis_words.push(format!("Z{s}")); }
                         }
                         if !axis_words.is_empty() {
+                            if opts.prove_mode && need_prove_z_check {
+                                if let Some(z_val) = pz {
+                                    let prev_z = modal.z.as_deref().and_then(|s| s.parse::<f64>().ok());
+                                    if prev_z.is_some_and(|pz_prev| z_val < pz_prev - 1e-4) {
+                                        lines.push(fmt_prove_z_check_comment(false, z_val));
+                                        need_prove_z_check = false;
+                                    }
+                                }
+                            }
                             let mut w = Vec::new();
                             if modal.g_mode != Some(0) {
                                 w.push("G00".to_string());
@@ -678,6 +1153,12 @@ pub fn post_millturn_for_machine(
                             if modal.z.as_deref() != Some(s.as_str()) { axis_words.push(format!("Z{s}")); }
                         }
                         if !axis_words.is_empty() {
+                            if opts.prove_mode && need_prove_z_check && has_active_tool {
+                                if let Some(z_val) = mv.z {
+                                    lines.push(fmt_prove_z_check_comment(false, z_val));
+                                    need_prove_z_check = false;
+                                }
+                            }
                             let mut w = Vec::new();
                             if modal.g_mode != Some(0) {
                                 w.push("G00".to_string());
@@ -691,11 +1172,13 @@ pub fn post_millturn_for_machine(
                     }
                 }
                 "linear" => {
+                    just_restarted_for_transfer = false;
                     if in_mill_mode {
                         let crc = mv.meta.get("crc").and_then(|v| v.as_str()).filter(|s| matches!(*s, "G41" | "G42" | "G40"));
+                        let pz_val = mv.meta["local_z"].as_f64().or(mv.z);
                         let fx = mv.meta["local_x"].as_f64().or(mv.x).map(fmt_num);
                         let fy = mv.meta["local_y"].as_f64().or(mv.y).map(fmt_num);
-                        let fz = mv.meta["local_z"].as_f64().or(mv.z).map(fmt_num);
+                        let fz = pz_val.map(fmt_num);
                         let mut axis_words = Vec::new();
                         if let Some(ref s) = fx {
                             if modal.x.as_deref() != Some(s.as_str()) { axis_words.push(format!("X{s}")); }
@@ -707,6 +1190,15 @@ pub fn post_millturn_for_machine(
                             if modal.z.as_deref() != Some(s.as_str()) { axis_words.push(format!("Z{s}")); }
                         }
                         if crc.is_some() || !axis_words.is_empty() {
+                            if opts.prove_mode && need_prove_z_check {
+                                if let Some(z_val) = pz_val {
+                                    let prev_z = modal.z.as_deref().and_then(|s| s.parse::<f64>().ok());
+                                    if prev_z.is_none_or(|pz_prev| z_val < pz_prev - 1e-4) {
+                                        lines.push(fmt_prove_z_check_comment(false, z_val));
+                                        need_prove_z_check = false;
+                                    }
+                                }
+                            }
                             let mut w = Vec::new();
                             if let Some(code) = crc {
                                 w.push(code.to_string());
@@ -826,6 +1318,7 @@ pub fn post_millturn_for_machine(
                     lines.push(w.join(" "));
                 }
                 "cycle_drill" | "cycle_peck" | "cycle_tap" => {
+                    just_restarted_for_transfer = false;
                     if in_mill_mode {
                         let px = mv.meta["local_x"].as_f64().or(mv.x).unwrap_or(0.0);
                         let py = mv.meta["local_y"].as_f64().or(mv.y).unwrap_or(0.0);
@@ -835,6 +1328,10 @@ pub fn post_millturn_for_machine(
                             lines.push(format!("G00 X{} Y{}", fmt_num(px), fmt_num(py)));
                             lines.push(format!("G43 H{active_pocket:02} Z{}", fmt_num(r_pl + 10.0)));
                             h_active = true;
+                        }
+                        if opts.prove_mode && need_prove_z_check {
+                            lines.push(fmt_prove_z_check_comment(false, r_pl));
+                            need_prove_z_check = false;
                         }
                         let feed = mv.feed.unwrap_or(300.0);
                         match mv.kind.as_str() {
@@ -866,6 +1363,10 @@ pub fn post_millturn_for_machine(
                         let peck = mv.meta["peck_mm"].as_f64().unwrap_or(0.0);
                         let retract = mv.meta["retract_z_mm"].as_f64().unwrap_or(2.0);
                         let fword = mv.feed.map(|f| format!(" F{}", fmt_num(f))).unwrap_or_default();
+                        if opts.prove_mode && need_prove_z_check {
+                            lines.push(fmt_prove_z_check_comment(false, z_target));
+                            need_prove_z_check = false;
+                        }
                         if mv.kind == "cycle_tap" {
                             modal.restore_turn_per_rev(&mut lines, "G99");
                             lines.push(format!("G84 Z{}{}", fmt_num(z_target), fword));
@@ -888,6 +1389,7 @@ pub fn post_millturn_for_machine(
                     }
                 }
                 "cycle_thread" => {
+                    just_restarted_for_transfer = false;
                     modal.restore_turn_per_rev(&mut lines, "G99");
                     let major = mv.meta["major_dia_mm"].as_f64().unwrap_or(24.0);
                     let minor = mv.meta["minor_dia_mm"].as_f64().unwrap_or(major - 1.84);
@@ -895,6 +1397,10 @@ pub fn post_millturn_for_machine(
                     let pitch = mv.meta["pitch_mm"].as_f64().unwrap_or(1.5);
                     let z_start = mv.meta["z_start_mm"].as_f64().unwrap_or(2.0);
                     let z_end = mv.meta["z_end_mm"].as_f64().unwrap_or(-20.0);
+                    if opts.prove_mode && need_prove_z_check {
+                        lines.push(fmt_prove_z_check_comment(false, z_start));
+                        need_prove_z_check = false;
+                    }
                     let pass_z_starts: Vec<f64> = mv.meta["pass_z_starts_mm"]
                         .as_array()
                         .map(|a| a.iter().filter_map(|v| v.as_f64()).collect())
@@ -1038,7 +1544,10 @@ fn post_millturn_okuma_osp(
     controller: &str,
     pocket_map: &HashMap<String, usize>,
     program_number: u32,
+    opts: &MillTurnPostOptions,
 ) -> (BTreeMap<String, String>, SourceMap) {
+    let emit_safe_restart = opts.safe_restart || opts.prove_mode;
+    let machine_max_rpm = machine.kinematics.max_spindle_rpm.max(1) as i64;
     let mut out_files = BTreeMap::new();
     let mut entries = Vec::new();
 
@@ -1058,6 +1567,9 @@ fn post_millturn_okuma_osp(
             comment(&machine.header_label()),
             comment(&plan.material)
         ));
+        if opts.prove_mode {
+            lines.push(fmt_prove_banner_line(false));
+        }
         for hook in &machine.hooks.program_header_lines {
             lines.push(hook.clone());
         }
@@ -1080,10 +1592,17 @@ fn post_millturn_okuma_osp(
         let mut active_spindle_g = 140i32;
         let mut active_sub_h = 2u32;
         let mut modal = MtModalState::default();
+        let mut next_restart_n = 100u32;
+        let mut has_active_tool = false;
+        let mut cur_max_rpm = compute_setup_max_rpm(setup, machine);
+        let mut pending_mode_restart: Option<&'static str> = None;
+        let mut pending_handoff_restart = false;
+        let mut just_restarted_for_transfer = false;
+        let mut need_prove_z_check = false;
 
         let mut cur_step: Option<(usize, String, usize, usize, Vec<String>)> = None;
 
-        for mv in &setup.moves {
+        for (mv_idx, mv) in setup.moves.iter().enumerate() {
             if mv.op_kind != "setup_end" {
                 let same = cur_step
                     .as_ref()
@@ -1128,8 +1647,61 @@ fn post_millturn_okuma_osp(
                 lines.push(format!("(AUTO: {})", comment(&body)));
             }
 
+            if let Some(mx) = mv.max_rpm {
+                cur_max_rpm = (mx.round() as i64).clamp(1, machine_max_rpm);
+            }
+            if !matches!(
+                mv.kind.as_str(),
+                "tool_change" | "part_transfer" | "coolant" | "rapid" | "spindle"
+            ) {
+                just_restarted_for_transfer = false;
+            }
+            if emit_safe_restart
+                && (pending_mode_restart.is_some() || pending_handoff_restart)
+                && !matches!(
+                    mv.kind.as_str(),
+                    "tool_change"
+                        | "part_transfer"
+                        | "coolant"
+                        | "rapid"
+                        | "work_plane_off"
+                        | "pause"
+                        | "operator_stop"
+                        | "optional_stop"
+                        | "setup_end"
+                        | "mode_mill"
+                        | "mode_turn"
+                )
+            {
+                let h_wcs = if active_spindle == "sub" { active_sub_h } else { wo_h };
+                let cur_wo = format!("G15 H{h_wcs}");
+                let tag = take_pending_restart_tag(&mut pending_mode_restart, &mut pending_handoff_restart);
+                emit_millturn_safe_restart_header(
+                    &mut lines,
+                    &mut next_restart_n,
+                    mv.step_index,
+                    &mv.step_title,
+                    tag,
+                    None,
+                    in_mill_mode,
+                    active_spindle,
+                    &cur_wo,
+                    cur_max_rpm,
+                    machine,
+                );
+                h_active = false;
+                c_axis_clamped = false;
+                c_axis_engaged = in_mill_mode;
+                g71_ret_plane = None;
+                modal.reset();
+                if opts.prove_mode {
+                    need_prove_z_check = true;
+                }
+            }
+
             match mv.kind.as_str() {
                 "mode_turn" => {
+                    let was_mill = in_mill_mode;
                     if twp_active {
                         lines.push("CALL OO88 (CANCEL 3D COORDINATE CONVERSION)".into());
                         twp_active = false;
@@ -1166,11 +1738,46 @@ fn post_millturn_okuma_osp(
                     g71_ret_plane = None;
                     modal.turn_feed_mode = MtTurnFeedMode::PerRev;
                     modal.reset();
+                    if emit_safe_restart && (was_mill || pending_handoff_restart) {
+                        let tag = if pending_handoff_restart {
+                            pending_handoff_restart = false;
+                            if was_mill {
+                                "SUB-SPINDLE HANDOFF | MILL -> TURN"
+                            } else {
+                                "SUB-SPINDLE HANDOFF"
+                            }
+                        } else {
+                            "MILL -> TURN"
+                        };
+                        if next_step_has_tool_change_or_transfer(&setup.moves, mv_idx) {
+                            pending_mode_restart = Some(tag);
+                        } else {
+                            let h_wcs = if active_spindle == "sub" { active_sub_h } else { wo_h };
+                            let cur_wo = format!("G15 H{h_wcs}");
+                            emit_millturn_safe_restart_header(
+                                &mut lines,
+                                &mut next_restart_n,
+                                mv.step_index,
+                                &mv.step_title,
+                                Some(tag),
+                                None,
+                                false,
+                                active_spindle,
+                                &cur_wo,
+                                cur_max_rpm,
+                                machine,
+                            );
+                            if opts.prove_mode {
+                                need_prove_z_check = true;
+                            }
+                        }
+                    }
                 }
                 "mode_mill" => {
                     if !in_mill_mode {
                         modal.restore_turn_per_rev(&mut lines, "G95");
                     }
+                    let was_mill = in_mill_mode;
                     active_spindle = mv.meta["spindle"].as_str().unwrap_or(active_spindle);
                     lines.push("M05 (STOP TURNING SPINDLE)".into());
                     lines.push("M110 (ENGAGE C-AXIS MILLING MODE)".into());
@@ -1180,6 +1787,37 @@ fn post_millturn_okuma_osp(
                     h_active = false;
                     g71_ret_plane = None;
                     modal.reset();
+                    if emit_safe_restart && (!was_mill || has_active_tool || pending_handoff_restart) {
+                        let tag = if pending_handoff_restart {
+                            pending_handoff_restart = false;
+                            "SUB-SPINDLE HANDOFF | TURN -> MILL"
+                        } else {
+                            "TURN -> MILL"
+                        };
+                        if next_step_has_tool_change_or_transfer(&setup.moves, mv_idx) {
+                            pending_mode_restart = Some(tag);
+                        } else {
+                            let h_wcs = if active_spindle == "sub" { active_sub_h } else { wo_h };
+                            let cur_wo = format!("G15 H{h_wcs}");
+                            emit_millturn_safe_restart_header(
+                                &mut lines,
+                                &mut next_restart_n,
+                                mv.step_index,
+                                &mv.step_title,
+                                Some(tag),
+                                None,
+                                true,
+                                active_spindle,
+                                &cur_wo,
+                                cur_max_rpm,
+                                machine,
+                            );
+                            c_axis_clamped = false;
+                            if opts.prove_mode {
+                                need_prove_z_check = true;
+                            }
+                        }
+                    }
                 }
                 "tool_change" => {
                     if !in_mill_mode {
@@ -1199,8 +1837,42 @@ fn post_millturn_okuma_osp(
                     let tn = mv.tool_name.as_deref().unwrap_or("TOOL");
                     let pk = pocket_map.get(tn).copied().unwrap_or(1);
                     active_pocket = pk;
+                    if emit_safe_restart {
+                        let h_wcs = if active_spindle == "sub" { active_sub_h } else { wo_h };
+                        let cur_wo = format!("G15 H{h_wcs}");
+                        let tool_lbl = if in_mill_mode {
+                            format!("T{pk:02} {}", comment(tn))
+                        } else if let Some(so) = mv.meta["active_offset"].as_u64() {
+                            format!("T{:02}{pk:02}{:02} {}", so as usize, so as usize, comment(tn))
+                        } else {
+                            format!("T{pk:02}{pk:02}{pk:02} {}", comment(tn))
+                        };
+                        let tag = take_pending_restart_tag(&mut pending_mode_restart, &mut pending_handoff_restart);
+                        emit_millturn_safe_restart_header(
+                            &mut lines,
+                            &mut next_restart_n,
+                            mv.step_index,
+                            &mv.step_title,
+                            tag,
+                            Some(&tool_lbl),
+                            in_mill_mode,
+                            active_spindle,
+                            &cur_wo,
+                            cur_max_rpm,
+                            machine,
+                        );
+                        c_axis_clamped = false;
+                        c_axis_engaged = in_mill_mode;
+                        just_restarted_for_transfer = true;
+                    }
+                    has_active_tool = true;
+                    if opts.prove_mode {
+                        need_prove_z_check = true;
+                    }
                     if in_mill_mode {
-                        lines.push("G30 P1 (SAFE TOOL CHANGE HOME)".into());
+                        if !emit_safe_restart {
+                            lines.push("G30 P1 (SAFE TOOL CHANGE HOME)".into());
+                        }
                         lines.push(format!("T{pk:02} M06 ({})", comment(tn)));
                         let h_wcs = if active_spindle == "sub" { active_sub_h } else { wo_h };
                         lines.push(format!("G15 H{h_wcs}"));
@@ -1322,6 +1994,31 @@ fn post_millturn_okuma_osp(
                     let c_phase_on = mv.meta["c_phase_sync"].as_bool().unwrap_or(false);
                     let seat_mode = mv.meta["seat_mode"].as_str().unwrap_or("grip_len");
 
+                    if emit_safe_restart {
+                        if !just_restarted_for_transfer {
+                            let h_wcs = if active_spindle == "sub" { active_sub_h } else { wo_h };
+                            let cur_wo = format!("G15 H{h_wcs}");
+                            let tag = pending_mode_restart.take().unwrap_or("SUB-SPINDLE HANDOFF");
+                            let tl = mv.tool_name.as_deref().map(comment);
+                            emit_millturn_safe_restart_header(
+                                &mut lines,
+                                &mut next_restart_n,
+                                mv.step_index,
+                                &mv.step_title,
+                                Some(tag),
+                                tl.as_deref(),
+                                false,
+                                active_spindle,
+                                &cur_wo,
+                                cur_max_rpm,
+                                machine,
+                            );
+                        } else if opts.prove_mode {
+                            lines.push("M01 (OPTIONAL STOP - SUB-SPINDLE HANDOFF)".into());
+                        }
+                    }
+                    just_restarted_for_transfer = false;
+
                     lines.push("(AUTOMATED SUB-SPINDLE HANDOFF: OP 1 G140 -> OP 2 G141)".into());
                     lines.push("M249 (SUB-SPINDLE CHUCK OPEN)".into());
                     lines.push(format!("G97 S{sync_rpm} M03"));
@@ -1349,6 +2046,10 @@ fn post_millturn_okuma_osp(
                     } else {
                         "M08".into()
                     });
+                    if opts.prove_mode && need_prove_z_check {
+                        lines.push(fmt_prove_z_check_comment(false, at_z));
+                        need_prove_z_check = false;
+                    }
                     lines.push(format!("G00 X{} Z{}", fmt_num(start_dia), fmt_num(at_z)));
                     modal.ensure_turn_feed_mode(&mut lines, mv.feed_mode.as_deref(), "G94", "G95");
                     lines.push(format!("G01 X0. F{} (SYNCHRONIZED PART-OFF)", fmt_num(feed)));
@@ -1364,6 +2065,7 @@ fn post_millturn_okuma_osp(
                     active_spindle = "sub";
                     active_spindle_g = 141;
                     active_sub_h = sub_h;
+                    pending_handoff_restart = true;
                     modal.reset();
                 }
                 "pause" | "operator_stop" => {
@@ -1479,6 +2181,15 @@ fn post_millturn_okuma_osp(
                             if modal.z.as_deref() != Some(s.as_str()) { axis_words.push(format!("Z{s}")); }
                         }
                         if !axis_words.is_empty() {
+                            if opts.prove_mode && need_prove_z_check {
+                                if let Some(z_val) = pz {
+                                    let prev_z = modal.z.as_deref().and_then(|s| s.parse::<f64>().ok());
+                                    if prev_z.is_some_and(|pz_prev| z_val < pz_prev - 1e-4) {
+                                        lines.push(fmt_prove_z_check_comment(false, z_val));
+                                        need_prove_z_check = false;
+                                    }
+                                }
+                            }
                             let mut w = Vec::new();
                             if modal.g_mode != Some(0) {
                                 w.push("G00".to_string());
@@ -1501,6 +2212,12 @@ fn post_millturn_okuma_osp(
                             if modal.z.as_deref() != Some(s.as_str()) { axis_words.push(format!("Z{s}")); }
                         }
                         if !axis_words.is_empty() {
+                            if opts.prove_mode && need_prove_z_check && has_active_tool {
+                                if let Some(z_val) = mv.z {
+                                    lines.push(fmt_prove_z_check_comment(false, z_val));
+                                    need_prove_z_check = false;
+                                }
+                            }
                             let mut w = Vec::new();
                             if modal.g_mode != Some(0) {
                                 w.push("G00".to_string());
@@ -1516,9 +2233,10 @@ fn post_millturn_okuma_osp(
                 "linear" => {
                     if in_mill_mode {
                         let crc = mv.meta.get("crc").and_then(|v| v.as_str()).filter(|s| matches!(*s, "G41" | "G42" | "G40"));
+                        let pz_val = mv.meta["local_z"].as_f64().or(mv.z);
                         let fx = mv.meta["local_x"].as_f64().or(mv.x).map(fmt_num);
                         let fy = mv.meta["local_y"].as_f64().or(mv.y).map(fmt_num);
-                        let fz = mv.meta["local_z"].as_f64().or(mv.z).map(fmt_num);
+                        let fz = pz_val.map(fmt_num);
                         let mut axis_words = Vec::new();
                         if let Some(ref s) = fx {
                             if modal.x.as_deref() != Some(s.as_str()) { axis_words.push(format!("X{s}")); }
@@ -1530,6 +2248,15 @@ fn post_millturn_okuma_osp(
                             if modal.z.as_deref() != Some(s.as_str()) { axis_words.push(format!("Z{s}")); }
                         }
                         if crc.is_some() || !axis_words.is_empty() {
+                            if opts.prove_mode && need_prove_z_check {
+                                if let Some(z_val) = pz_val {
+                                    let prev_z = modal.z.as_deref().and_then(|s| s.parse::<f64>().ok());
+                                    if prev_z.is_none_or(|pz_prev| z_val < pz_prev - 1e-4) {
+                                        lines.push(fmt_prove_z_check_comment(false, z_val));
+                                        need_prove_z_check = false;
+                                    }
+                                }
+                            }
                             let mut w = Vec::new();
                             if let Some(code) = crc {
                                 w.push(code.to_string());
@@ -1664,6 +2391,10 @@ fn post_millturn_okuma_osp(
                             lines.push(format!("G71 Z{} (OKUMA RETURN PLANE)", fmt_num(ret_z)));
                             g71_ret_plane = Some(ret_z);
                         }
+                        if opts.prove_mode && need_prove_z_check {
+                            lines.push(fmt_prove_z_check_comment(false, r_pl));
+                            need_prove_z_check = false;
+                        }
                         let feed = mv.feed.unwrap_or(300.0);
                         match mv.kind.as_str() {
                             "cycle_drill" => lines.push(format!(
@@ -1690,6 +2421,10 @@ fn post_millturn_okuma_osp(
                         let peck = mv.meta["peck_mm"].as_f64().unwrap_or(0.0);
                         let retract = mv.meta["retract_z_mm"].as_f64().unwrap_or(2.0);
                         let fword = mv.feed.map(|f| format!(" F{}", fmt_num(f))).unwrap_or_default();
+                        if opts.prove_mode && need_prove_z_check {
+                            lines.push(fmt_prove_z_check_comment(false, z_target));
+                            need_prove_z_check = false;
+                        }
                         if mv.kind == "cycle_tap" {
                             modal.restore_turn_per_rev(&mut lines, "G95");
                             lines.push(format!("G284 Z{}{}", fmt_num(z_target), fword));
@@ -1716,6 +2451,11 @@ fn post_millturn_okuma_osp(
                     let major = mv.meta["major_dia_mm"].as_f64().unwrap_or(24.0);
                     let pitch = mv.meta["pitch_mm"].as_f64().unwrap_or(1.5);
                     let z_end = mv.meta["z_end_mm"].as_f64().unwrap_or(-20.0);
+                    let z_start = mv.meta["z_start_mm"].as_f64().unwrap_or(2.0);
+                    if opts.prove_mode && need_prove_z_check {
+                        lines.push(fmt_prove_z_check_comment(false, z_start));
+                        need_prove_z_check = false;
+                    }
                     let infeed_angle = mv.meta["infeed_angle_deg"].as_i64().unwrap_or(60).clamp(0, 80);
                     let infeed_mode = mv.meta["infeed"].as_str().unwrap_or("flank_29deg");
                     let infeed_m = match infeed_mode {
@@ -1848,7 +2588,10 @@ fn post_millturn_siemens_840d(
     machine: &crate::machines::MachineProfile,
     controller: &str,
     pocket_map: &HashMap<String, usize>,
+    opts: &MillTurnPostOptions,
 ) -> (BTreeMap<String, String>, SourceMap) {
+    let emit_safe_restart = opts.safe_restart || opts.prove_mode;
+    let machine_max_rpm = machine.kinematics.max_spindle_rpm.max(1) as i64;
     let mut out_files = BTreeMap::new();
     let mut entries = Vec::new();
     let ident = siemens_mt_prog_ident(&plan.program_name);
@@ -1867,6 +2610,9 @@ fn post_millturn_siemens_840d(
             comment(&machine.header_label()),
             comment(&plan.material)
         ));
+        if opts.prove_mode {
+            lines.push(fmt_prove_banner_line(true));
+        }
         lines.push("G21 G40 G80 G90".into());
         lines.push("DIAMON".into());
         lines.push("CYCLE800() ; CANCEL SWIVEL WORK PLANE".into());
@@ -1879,9 +2625,17 @@ fn post_millturn_siemens_840d(
         let mut active_spindle = "main";
         let mut active_sub_wo = "G55".to_string();
         let mut modal = MtModalState::default();
+        let mut next_restart_n = 100u32;
+        let mut has_active_tool = false;
+        let mut cur_max_rpm = compute_setup_max_rpm(setup, machine);
+        let mut pending_mode_restart: Option<&'static str> = None;
+        let mut pending_handoff_restart = false;
+        let mut just_restarted_for_transfer = false;
+        let mut need_prove_z_check = false;
+        let mut last_z_mm: Option<f64> = None;
         let mut cur_step: Option<(usize, String, usize, usize, Vec<String>)> = None;
 
-        for mv in &setup.moves {
+        for (mv_idx, mv) in setup.moves.iter().enumerate() {
             if mv.op_kind != "setup_end" {
                 let same = cur_step
                     .as_ref()
@@ -1920,8 +2674,61 @@ fn post_millturn_siemens_840d(
                 lines.push(format!("; AUTO: {}", comment(&body)));
             }
 
+            if let Some(mx) = mv.max_rpm {
+                cur_max_rpm = (mx.round() as i64).clamp(1, machine_max_rpm);
+            }
+            if !matches!(
+                mv.kind.as_str(),
+                "tool_change" | "part_transfer" | "coolant" | "rapid" | "spindle"
+            ) {
+                just_restarted_for_transfer = false;
+            }
+            if emit_safe_restart
+                && (pending_mode_restart.is_some() || pending_handoff_restart)
+                && !matches!(
+                    mv.kind.as_str(),
+                    "tool_change"
+                        | "part_transfer"
+                        | "coolant"
+                        | "rapid"
+                        | "work_plane_off"
+                        | "pause"
+                        | "operator_stop"
+                        | "optional_stop"
+                        | "setup_end"
+                        | "mode_mill"
+                        | "mode_turn"
+                )
+            {
+                let cur_wo = if active_spindle == "sub" {
+                    active_sub_wo.as_str()
+                } else {
+                    wo.as_str()
+                };
+                let tag = take_pending_restart_tag(&mut pending_mode_restart, &mut pending_handoff_restart);
+                emit_millturn_safe_restart_header(
+                    &mut lines,
+                    &mut next_restart_n,
+                    mv.step_index,
+                    &mv.step_title,
+                    tag,
+                    None,
+                    in_mill_mode,
+                    active_spindle,
+                    cur_wo,
+                    cur_max_rpm,
+                    machine,
+                );
+                last_z_mm = None;
+                modal.reset();
+                if opts.prove_mode {
+                    need_prove_z_check = true;
+                }
+            }
+
             match mv.kind.as_str() {
                 "mode_turn" => {
+                    let was_mill = in_mill_mode;
                     if twp_active {
                         lines.push("CYCLE800()".into());
                         twp_active = false;
@@ -1935,20 +2742,93 @@ fn post_millturn_siemens_840d(
                     lines.push("DIAMON".into());
                     lines.push("G18 G95".into());
                     in_mill_mode = false;
+                    last_z_mm = None;
                     modal.turn_feed_mode = MtTurnFeedMode::PerRev;
                     modal.reset();
+                    if emit_safe_restart && (was_mill || pending_handoff_restart) {
+                        let tag = if pending_handoff_restart {
+                            pending_handoff_restart = false;
+                            if was_mill {
+                                "SUB-SPINDLE HANDOFF | MILL -> TURN"
+                            } else {
+                                "SUB-SPINDLE HANDOFF"
+                            }
+                        } else {
+                            "MILL -> TURN"
+                        };
+                        if next_step_has_tool_change_or_transfer(&setup.moves, mv_idx) {
+                            pending_mode_restart = Some(tag);
+                        } else {
+                            let cur_wo = if active_spindle == "sub" {
+                                active_sub_wo.as_str()
+                            } else {
+                                wo.as_str()
+                            };
+                            emit_millturn_safe_restart_header(
+                                &mut lines,
+                                &mut next_restart_n,
+                                mv.step_index,
+                                &mv.step_title,
+                                Some(tag),
+                                None,
+                                false,
+                                active_spindle,
+                                cur_wo,
+                                cur_max_rpm,
+                                machine,
+                            );
+                            if opts.prove_mode {
+                                need_prove_z_check = true;
+                            }
+                        }
+                    }
                 }
                 "mode_mill" => {
                     if !in_mill_mode {
                         modal.restore_turn_per_rev(&mut lines, "G95");
                     }
+                    let was_mill = in_mill_mode;
                     active_spindle = mv.meta["spindle"].as_str().unwrap_or(active_spindle);
                     lines.push("M05".into());
                     lines.push("SPOS=0 ; ENGAGE C-AXIS MILLING MODE".into());
                     lines.push("DIAMOF".into());
                     lines.push("G17 G94".into());
                     in_mill_mode = true;
+                    last_z_mm = None;
                     modal.reset();
+                    if emit_safe_restart && (!was_mill || has_active_tool || pending_handoff_restart) {
+                        let tag = if pending_handoff_restart {
+                            pending_handoff_restart = false;
+                            "SUB-SPINDLE HANDOFF | TURN -> MILL"
+                        } else {
+                            "TURN -> MILL"
+                        };
+                        if next_step_has_tool_change_or_transfer(&setup.moves, mv_idx) {
+                            pending_mode_restart = Some(tag);
+                        } else {
+                            let cur_wo = if active_spindle == "sub" {
+                                active_sub_wo.as_str()
+                            } else {
+                                wo.as_str()
+                            };
+                            emit_millturn_safe_restart_header(
+                                &mut lines,
+                                &mut next_restart_n,
+                                mv.step_index,
+                                &mv.step_title,
+                                Some(tag),
+                                None,
+                                true,
+                                active_spindle,
+                                cur_wo,
+                                cur_max_rpm,
+                                machine,
+                            );
+                            if opts.prove_mode {
+                                need_prove_z_check = true;
+                            }
+                        }
+                    }
                 }
                 "tool_change" => {
                     if !in_mill_mode {
@@ -1962,6 +2842,34 @@ fn post_millturn_siemens_840d(
                     let pk = pocket_map.get(tn).copied().unwrap_or(1);
                     active_pocket = pk;
                     let d_edge = mv.meta["active_offset"].as_u64().unwrap_or(1);
+                    if emit_safe_restart {
+                        let cur_wo = if active_spindle == "sub" {
+                            active_sub_wo.as_str()
+                        } else {
+                            wo.as_str()
+                        };
+                        let tool_lbl = format!("T{pk} D{d_edge} {}", comment(tn));
+                        let tag = take_pending_restart_tag(&mut pending_mode_restart, &mut pending_handoff_restart);
+                        emit_millturn_safe_restart_header(
+                            &mut lines,
+                            &mut next_restart_n,
+                            mv.step_index,
+                            &mv.step_title,
+                            tag,
+                            Some(&tool_lbl),
+                            in_mill_mode,
+                            active_spindle,
+                            cur_wo,
+                            cur_max_rpm,
+                            machine,
+                        );
+                        just_restarted_for_transfer = true;
+                    }
+                    has_active_tool = true;
+                    last_z_mm = None;
+                    if opts.prove_mode {
+                        need_prove_z_check = true;
+                    }
                     lines.push(format!("T{pk} M06 ; {}", comment(tn)));
                     lines.push(format!("D{d_edge}"));
                     if let Some(b_deg) = mv.meta["b_axis_flip_deg"].as_f64() {
@@ -2041,6 +2949,35 @@ fn post_millturn_siemens_840d(
                     let c_phase_on = mv.meta["c_phase_sync"].as_bool().unwrap_or(false);
                     let seat_mode = mv.meta["seat_mode"].as_str().unwrap_or("grip_len");
 
+                    if emit_safe_restart {
+                        if !just_restarted_for_transfer {
+                            let cur_wo = if active_spindle == "sub" {
+                                active_sub_wo.as_str()
+                            } else {
+                                wo.as_str()
+                            };
+                            let tag = pending_mode_restart.take().unwrap_or("SUB-SPINDLE HANDOFF");
+                            let tl = mv.tool_name.as_deref().map(comment);
+                            emit_millturn_safe_restart_header(
+                                &mut lines,
+                                &mut next_restart_n,
+                                mv.step_index,
+                                &mv.step_title,
+                                Some(tag),
+                                tl.as_deref(),
+                                false,
+                                active_spindle,
+                                cur_wo,
+                                cur_max_rpm,
+                                machine,
+                            );
+                        } else if opts.prove_mode {
+                            lines.push("M01 ; OPTIONAL STOP - SUB-SPINDLE HANDOFF".into());
+                        }
+                    }
+                    just_restarted_for_transfer = false;
+                    last_z_mm = None;
+
                     lines.push("; AUTOMATED SUB-SPINDLE HANDOFF: OP 1 -> OP 2".into());
                     lines.push(format!("G97 S1={sync_rpm} M1=3"));
                     if c_phase_on {
@@ -2059,6 +2996,10 @@ fn post_millturn_siemens_840d(
                     lines.push(format!("LIMS={max_r}"));
                     lines.push(format!("G96 S{vc} M03"));
                     lines.push("M08".into());
+                    if opts.prove_mode && need_prove_z_check {
+                        lines.push(fmt_prove_z_check_comment(true, at_z));
+                        need_prove_z_check = false;
+                    }
                     lines.push(format!("G00 X{} Z{}", fmt_num(start_dia), fmt_num(at_z)));
                     lines.push(format!("G01 X0. F{} ; SYNCHRONIZED PART-OFF", fmt_num(feed)));
                     lines.push(format!("G00 X{}", fmt_num(start_dia)));
@@ -2068,6 +3009,7 @@ fn post_millturn_siemens_840d(
                     lines.push(format!("{sub_wo} ; SWITCH TO SUB-SPINDLE OP 2 WORK OFFSET"));
                     active_spindle = "sub";
                     active_sub_wo = sub_wo.to_string();
+                    pending_handoff_restart = true;
                     modal.reset();
                 }
                 "pause" | "operator_stop" => {
@@ -2125,20 +3067,41 @@ fn post_millturn_siemens_840d(
                     modal.reset();
                 }
                 "rapid" => {
+                    let z_val_opt = if in_mill_mode {
+                        mv.meta["local_z"].as_f64().or(mv.z)
+                    } else {
+                        mv.z
+                    };
                     let (fx, fy, fz) = if in_mill_mode {
                         (
                             mv.meta["local_x"].as_f64().or(mv.x).map(fmt_num),
                             mv.meta["local_y"].as_f64().or(mv.y).map(fmt_num),
-                            mv.meta["local_z"].as_f64().or(mv.z).map(fmt_num),
+                            z_val_opt.map(fmt_num),
                         )
                     } else {
-                        (mv.dia.map(fmt_num), None, mv.z.map(fmt_num))
+                        (mv.dia.map(fmt_num), None, z_val_opt.map(fmt_num))
                     };
                     let mut w = vec!["G00".to_string()];
                     if let Some(s) = fx { w.push(format!("X{s}")); }
                     if let Some(s) = fy { w.push(format!("Y{s}")); }
                     if let Some(s) = fz { w.push(format!("Z{s}")); }
                     if w.len() > 1 {
+                        if opts.prove_mode && need_prove_z_check {
+                            if let Some(zv) = z_val_opt {
+                                if in_mill_mode {
+                                    if last_z_mm.is_some_and(|pz_prev| zv < pz_prev - 1e-4) {
+                                        lines.push(fmt_prove_z_check_comment(true, zv));
+                                        need_prove_z_check = false;
+                                    }
+                                } else if has_active_tool {
+                                    lines.push(fmt_prove_z_check_comment(true, zv));
+                                    need_prove_z_check = false;
+                                }
+                            }
+                        }
+                        if let Some(zv) = z_val_opt {
+                            last_z_mm = Some(zv);
+                        }
                         lines.push(w.join(" "));
                     }
                 }
@@ -2151,14 +3114,19 @@ fn post_millturn_siemens_840d(
                     } else {
                         mv.meta.get("tnrc").and_then(|v| v.as_str()).filter(|s| matches!(*s, "G41" | "G42" | "G40"))
                     };
+                    let z_val_opt = if in_mill_mode {
+                        mv.meta["local_z"].as_f64().or(mv.z)
+                    } else {
+                        mv.z
+                    };
                     let (fx, fy, fz) = if in_mill_mode {
                         (
                             mv.meta["local_x"].as_f64().or(mv.x).map(fmt_num),
                             mv.meta["local_y"].as_f64().or(mv.y).map(fmt_num),
-                            mv.meta["local_z"].as_f64().or(mv.z).map(fmt_num),
+                            z_val_opt.map(fmt_num),
                         )
                     } else {
-                        (mv.dia.map(fmt_num), None, mv.z.map(fmt_num))
+                        (mv.dia.map(fmt_num), None, z_val_opt.map(fmt_num))
                     };
                     let mut w = Vec::new();
                     if let Some(code) = comp { w.push(code.to_string()); }
@@ -2168,6 +3136,17 @@ fn post_millturn_siemens_840d(
                     if let Some(s) = fz { w.push(format!("Z{s}")); }
                     if let Some(f) = mv.feed { w.push(format!("F{}", fmt_num(f))); }
                     if w.len() > 1 {
+                        if opts.prove_mode && need_prove_z_check {
+                            if let Some(zv) = z_val_opt {
+                                if !in_mill_mode || last_z_mm.is_none_or(|pz_prev| zv < pz_prev - 1e-4) {
+                                    lines.push(fmt_prove_z_check_comment(true, zv));
+                                    need_prove_z_check = false;
+                                }
+                            }
+                        }
+                        if let Some(zv) = z_val_opt {
+                            last_z_mm = Some(zv);
+                        }
                         lines.push(w.join(" "));
                     }
                 }
@@ -2189,6 +3168,15 @@ fn post_millturn_siemens_840d(
                 }
                 "cycle_drill" | "cycle_peck" | "cycle_tap" => {
                     let z_target = mv.z.unwrap_or(-15.0);
+                    if opts.prove_mode && need_prove_z_check {
+                        let check_z = if in_mill_mode {
+                            mv.meta["r_plane_mm"].as_f64().unwrap_or(z_target)
+                        } else {
+                            z_target
+                        };
+                        lines.push(fmt_prove_z_check_comment(true, check_z));
+                        need_prove_z_check = false;
+                    }
                     let fword = mv.feed.map(|f| format!(" F{}", fmt_num(f))).unwrap_or_default();
                     lines.push(format!("G01 Z{}{}", fmt_num(z_target), fword));
                 }

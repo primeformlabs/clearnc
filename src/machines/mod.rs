@@ -313,8 +313,13 @@ pub struct MachineKinematics {
     pub rapid_xyz_m_min: Option<[f64; 3]>,
 }
 
+fn default_certification() -> CertificationTier {
+    CertificationTier::SpecVerified
+}
+
 /// Declarative controller option flags and M/G-code mappings (Layer 3).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct MachineOptions {
     pub emit_g52_reset: bool,
     pub prestage_next_tool: bool,
@@ -388,6 +393,21 @@ pub struct MachineOptions {
     /// Optional peak/30-min rated spindle torque (N·m) in the constant-torque zone (`rpm <= base_rpm`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_torque_nm: Option<f64>,
+    /// Optional structured high-speed machining / look-ahead mode (e.g., `"G05.1 Q1"`, `"G05 P10000"`, `"CYCLE832"`, `"G187 P2"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub high_speed_mode: Option<String>,
+    /// Optional structured rigid-tapping mode identifier (e.g., `"fanuc_m29"`, `"mitsubishi_comma_r1"`, `"haas_direct_g84"`, `"siemens_cycle84"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rigid_tap_mode: Option<String>,
+    /// Optional through-spindle coolant (TSC) pump pressure rating in bar (e.g., `20.0`, `70.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tsc_bar: Option<f64>,
+    /// Optional probing macro dialect (e.g., `"renishaw_inspection_plus"`, `"blum"`, `"siemens_cycle977"`, `"okuma_touch_setter"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_macro_dialect: Option<String>,
+    /// Optional bar feeder / bar-puller actuation M-code for lathe/mill-turn (e.g., `"M51"`, `"M68"`, `"M20"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bar_feeder_mcode: Option<String>,
 }
 
 impl Default for MachineOptions {
@@ -422,6 +442,11 @@ impl Default for MachineOptions {
             spindle_power_kw: None,
             base_rpm: None,
             max_torque_nm: None,
+            high_speed_mode: None,
+            rigid_tap_mode: None,
+            tsc_bar: None,
+            probe_macro_dialect: None,
+            bar_feeder_mcode: None,
         }
     }
 }
@@ -441,19 +466,26 @@ pub struct CustomMachineHooks {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MachineProfile {
     pub id: String,
+    #[serde(default)]
     pub name: String,
     pub manufacturer: String,
     pub model: String,
+    #[serde(default)]
     pub controller_display: String,
     pub flavor: String,
+    #[serde(default)]
     pub default: bool,
     pub dialect: ControllerDialect,
     #[serde(default = "default_file_extension")]
     pub file_extension: String,
+    #[serde(default = "default_certification")]
     pub certification: CertificationTier,
+    #[serde(default)]
     pub certification_label: String,
+    #[serde(default)]
     pub summary: String,
     pub kinematics: MachineKinematics,
+    #[serde(default)]
     pub options: MachineOptions,
     #[serde(default)]
     pub hooks: CustomMachineHooks,
@@ -570,6 +602,110 @@ impl MachineProfile {
     }
 }
 
+static CUSTOM_MACHINES: std::sync::OnceLock<std::sync::RwLock<Vec<MachineProfile>>> =
+    std::sync::OnceLock::new();
+
+fn custom_machine_store() -> &'static std::sync::RwLock<Vec<MachineProfile>> {
+    CUSTOM_MACHINES.get_or_init(|| std::sync::RwLock::new(Vec::new()))
+}
+
+/// Normalize optional derived metadata fields on a deserialized `MachineProfile`.
+fn normalize_loaded_machine_profile(profile: &mut MachineProfile) {
+    if profile.name.trim().is_empty() && !profile.model.trim().is_empty() {
+        profile.name = format!("{} {}", profile.manufacturer.trim(), profile.model.trim())
+            .trim()
+            .to_string();
+    }
+    if profile.controller_display.trim().is_empty() {
+        profile.controller_display = profile.dialect.display_name().into();
+    }
+    if profile.file_extension.trim().is_empty() {
+        profile.file_extension = profile.dialect.file_extension().into();
+    }
+    if profile.certification_label.trim().is_empty() {
+        profile.certification_label = profile.certification.label().into();
+    }
+}
+
+/// Parse and validate a custom shop `MachineProfile` from a JSON string.
+pub fn load_machine_from_json(json: &str) -> Result<MachineProfile, String> {
+    let mut profile: MachineProfile = serde_json::from_str(json)
+        .map_err(|e| format!("Failed to parse custom machine profile JSON: {e}"))?;
+    normalize_loaded_machine_profile(&mut profile);
+    validate_machine_profile(&profile).map_err(|errs| errs.join("; "))?;
+    Ok(profile)
+}
+
+/// Register (or update) a validated custom shop `MachineProfile` in the process-wide registry.
+pub fn register_custom_machine(mut profile: MachineProfile) -> Result<(), String> {
+    normalize_loaded_machine_profile(&mut profile);
+    validate_machine_profile(&profile).map_err(|errs| errs.join("; "))?;
+    let mut guard = custom_machine_store()
+        .write()
+        .map_err(|_| "Custom machine registry lock poisoned".to_string())?;
+    if let Some(existing) = guard
+        .iter_mut()
+        .find(|m| m.id == profile.id || m.id.eq_ignore_ascii_case(&profile.id))
+    {
+        *existing = profile;
+    } else {
+        guard.push(profile);
+    }
+    Ok(())
+}
+
+/// Convenience helper: parse, validate, and register a custom shop machine profile from JSON.
+pub fn register_custom_machine_from_json(json: &str) -> Result<MachineProfile, String> {
+    let profile = load_machine_from_json(json)?;
+    register_custom_machine(profile.clone())?;
+    Ok(profile)
+}
+
+/// Return all currently registered custom shop machine profiles.
+pub fn custom_machines() -> Vec<MachineProfile> {
+    custom_machine_store()
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
+
+/// Resolve a machine profile by ID across both built-in machines and registered custom profiles.
+pub fn resolve_machine_with_custom(id: &str) -> Option<MachineProfile> {
+    if let Some(m) = resolve_machine(id) {
+        return Some(m);
+    }
+    custom_machine_store().read().ok().and_then(|guard| {
+        guard
+            .iter()
+            .find(|m| m.id == id || m.id.eq_ignore_ascii_case(id))
+            .cloned()
+    })
+}
+
+/// Resolve a machine profile restricted to a specific machining flavor, checking both built-in
+/// and registered custom profiles.
+pub fn resolve_machine_for_flavor_with_custom(
+    id: &str,
+    flavor: &str,
+) -> Result<MachineProfile, String> {
+    match resolve_machine_with_custom(id) {
+        Some(m) if m.flavor == flavor => Ok(m),
+        Some(m) => Err(format!(
+            "Machine '{}' belongs to flavor '{}', not '{}'.",
+            m.id, m.flavor, flavor
+        )),
+        None => {
+            let valid: Vec<String> = machines_for_flavor(flavor).into_iter().map(|m| m.id).collect();
+            Err(format!(
+                "Unsupported {} machine/controller '{}'. Supported: {}",
+                flavor,
+                id,
+                valid.join(", ")
+            ))
+        }
+    }
+}
+
 /// Return the canonical declarative machine catalog aggregated across all flavor modules.
 pub fn builtin_machines() -> Vec<MachineProfile> {
     let mut all = Vec::with_capacity(64);
@@ -588,23 +724,9 @@ pub fn resolve_machine(id: &str) -> Option<MachineProfile> {
 }
 
 /// Resolve a machine profile restricted to a specific machining flavor.
+/// Checks built-in profiles and registered custom shop machine profiles.
 pub fn resolve_machine_for_flavor(id: &str, flavor: &str) -> Result<MachineProfile, String> {
-    match resolve_machine(id) {
-        Some(m) if m.flavor == flavor => Ok(m),
-        Some(m) => Err(format!(
-            "Machine '{}' belongs to flavor '{}', not '{}'.",
-            m.id, m.flavor, flavor
-        )),
-        None => {
-            let valid: Vec<String> = machines_for_flavor(flavor).into_iter().map(|m| m.id).collect();
-            Err(format!(
-                "Unsupported {} machine/controller '{}'. Supported: {}",
-                flavor,
-                id,
-                valid.join(", ")
-            ))
-        }
-    }
+    resolve_machine_for_flavor_with_custom(id, flavor)
 }
 
 /// Return all machines belonging to a machining flavor.
@@ -722,6 +844,14 @@ pub fn validate_machine_profile(p: &MachineProfile) -> Result<(), Vec<String>> {
         if !tq.is_finite() || tq <= 0.0 {
             errs.push(format!(
                 "machine '{}' max_torque_nm ({tq}) must be strictly positive",
+                p.id
+            ));
+        }
+    }
+    if let Some(bar) = p.options.tsc_bar {
+        if !bar.is_finite() || bar <= 0.0 || bar > 1000.0 {
+            errs.push(format!(
+                "machine '{}' tsc_bar ({bar}) must be within (0, 1000] bar",
                 p.id
             ));
         }

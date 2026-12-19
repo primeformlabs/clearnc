@@ -201,7 +201,7 @@ pub fn compile_json(input: &[u8]) -> Result<Vec<u8>, String> {
     if let Some(sr) = req.safe_restart_blocks {
         mill3_post.safe_restart_blocks = sr;
     }
-    let opts = CompileOptions {
+    let mut opts = CompileOptions {
         controller: req
             .controller
             .as_deref()
@@ -214,8 +214,20 @@ pub fn compile_json(input: &[u8]) -> Result<Vec<u8>, String> {
         resolution: req.resolution,
         mill3_post,
         lathe_post: req.lathe_post.unwrap_or_default(),
+        mill5_post: Default::default(),
+        millturn_post: Default::default(),
         tool_setup: req.tool_setup.unwrap_or_default(),
     };
+    if let Some(p) = req.prove_mode {
+        opts.lathe_post.prove_mode = p;
+        opts.mill5_post.prove_mode = p;
+        opts.millturn_post.prove_mode = p;
+    }
+    if let Some(sr) = req.safe_restart_blocks {
+        opts.lathe_post.safe_restart = sr;
+        opts.mill5_post.safe_restart = sr;
+        opts.millturn_post.safe_restart = sr;
+    }
     let res = compile_program_with_config_and_pickup(
         &req.source,
         &opts,

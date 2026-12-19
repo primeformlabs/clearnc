@@ -2422,7 +2422,7 @@ impl ExactSimSession {
             .map(str::to_string);
 
         if mode == "gcode" {
-            let compile_opts = CompileOptions {
+            let mut compile_opts = CompileOptions {
                 controller,
                 tooling_map: tmap,
                 program_number: opts.program_number,
@@ -2430,8 +2430,22 @@ impl ExactSimSession {
                 resolution: Some("standard".into()),
                 mill3_post,
                 lathe_post: opts.lathe_post.clone().unwrap_or_default(),
+                mill5_post: Default::default(),
+                millturn_post: Default::default(),
                 tool_setup: opts.tool_setup.clone().unwrap_or_default(),
             };
+            if let Some(p) = opts.prove_mode {
+                compile_opts.mill3_post.prove_mode = p;
+                compile_opts.lathe_post.prove_mode = p;
+                compile_opts.mill5_post.prove_mode = p;
+                compile_opts.millturn_post.prove_mode = p;
+            }
+            if let Some(sr) = opts.safe_restart_blocks {
+                compile_opts.mill3_post.safe_restart_blocks = sr;
+                compile_opts.lathe_post.safe_restart = sr;
+                compile_opts.mill5_post.safe_restart = sr;
+                compile_opts.millturn_post.safe_restart = sr;
+            }
             let (_, expanded_opt) =
                 crate::validate_source_for_controller(source, compile_opts.controller.as_deref());
             let expanded = expanded_opt.ok_or_else(|| "Syntax error parsing ClearNC source".to_string())?;
@@ -2490,7 +2504,7 @@ impl ExactSimSession {
             opts.pickup_mode.as_deref(),
             opts.has_probe,
         );
-        let machine = controller.as_deref().and_then(crate::machines::resolve_machine);
+        let machine = controller.as_deref().and_then(crate::machines::resolve_machine_with_custom);
 
         let mut plan = match optimized.flavor.as_str() {
             "lathe" => {

@@ -16,6 +16,8 @@
 //!   - `CNC-SIM01`: Rapid (`G00`) collision into uncut bar stock / 3D workpiece
 //!   - `CNC-SIM02`: Tool / stepped holder collision with Main Chuck jaws or Sub-Spindle Chuck jaws
 //!   - `CNC-SIM03`: Boring bar min_bore/max_reach, groove depth, or milling shank/holder vs stock
+//!   - `CNC-SIM04`: Illegal axial plunge into uncut 3D stock by a non-center-cutting live-milling tool
+//!   - `CNC-SIM05`: Unplanned cutting engagement spike (`actual_ae * actual_ap > 1.6x` planned, live milling)
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::TAU;
@@ -30,8 +32,9 @@ use crate::simulate::{
     SetupSimulation, SimCollision, SimModalTracker, SimResolution, SimSegment, SimToolInfo, SimulationResult,
 };
 use crate::simulate_mill5::{
-    encode_voxels_bitpacked_b64, Mill5FixtureInfo, Mill5SimData, Mill5StepSnapshot,
-    Mill5WorkPlaneInfo,
+    build_planned_engagement_maps, encode_voxels_bitpacked_b64, evaluate_sim04_illegal_plunge,
+    evaluate_sim05_engagement_spike, CarveStats3D, Mill5FixtureInfo, Mill5SimData,
+    Mill5StepSnapshot, Mill5WorkPlaneInfo,
 };
 use crate::units::Dimension;
 
@@ -609,7 +612,8 @@ impl MtVoxelGrid {
         tool_r: f64,
         flute_len: f64,
         tip_shape: TipShapeMt,
-    ) {
+    ) -> CarveStats3D {
+        let mut stats = CarveStats3D::default();
         let eff_r = tool_r + 0.06;
         let eff_r2 = eff_r * eff_r;
         let top0 = v_add(p0, v_scale(u, flute_len));
@@ -625,7 +629,7 @@ impl MtVoxelGrid {
             p0[2].max(p1[2]).max(top0[2]).max(top1[2]) + eff_r,
         ];
         let Some(([ix0, iy0, iz0], [ix1, iy1, iz1])) = self.clamp_aabb(bmin, bmax) else {
-            return;
+            return stats;
         };
 
         let mv_vec = v_sub(p1, p0);
@@ -637,6 +641,29 @@ impl MtVoxelGrid {
         let p_lo = if v_ax < 0.0 { p1 } else { p0 };
         let extra_h = v_ax.abs();
         let inv_v_perp_len2 = if pure_axial { 0.0 } else { 1.0 / v_perp_len2 };
+        let is_axial_plunge = v_ax < -0.15 && v_perp_len2 < 0.05 * 0.05;
+        let cell_u = u[0].abs() * self.dx + u[1].abs() * self.dy + u[2].abs() * self.dz;
+        let voxel_vol = self.dx * self.dy * self.dz;
+        let core_r2 = (0.35 * tool_r).max(0.65 * self.cell_max).powi(2);
+
+        if is_axial_plunge {
+            let ray_step = (self.cell_max * 0.4).clamp(0.2, 0.7);
+            let n_ray = ((extra_h / ray_step).ceil() as usize).clamp(1, 32);
+            for k in 0..=n_ray {
+                let h_t = extra_h * (k as f64) / (n_ray as f64);
+                if self.is_point_occupied(v_add(p1, v_scale(u, h_t))) {
+                    stats.center_cell_solid = true;
+                    break;
+                }
+            }
+        }
+
+        let lat = if pure_axial {
+            [0.0, 0.0, 0.0]
+        } else {
+            let fwd = v_scale(v_perp, inv_v_perp_len2.sqrt());
+            v_cross(u, fwd)
+        };
 
         for iz in iz0..=iz1 {
             let cz = self.stock_min[2] + (iz as f64 + 0.5) * self.dz;
@@ -662,6 +689,20 @@ impl MtVoxelGrid {
                             let r = r2.sqrt().min(tool_r);
                             if h >= tip_shape.h_at_radius(r) - h_eps {
                                 self.clear_idx(idx);
+                                stats.cells_cut += 1;
+                                stats.removed_vol_mm3 += voxel_vol;
+                                if is_axial_plunge && h >= -h_eps && h <= extra_h + 0.5 * cell_u {
+                                    let overcut = (h + 0.5 * cell_u).min(extra_h);
+                                    if overcut > 0.10 {
+                                        stats.plunge_solid_cells += 1;
+                                        if overcut > stats.max_plunge_overcut_mm {
+                                            stats.max_plunge_overcut_mm = overcut;
+                                        }
+                                        if r2 <= core_r2 {
+                                            stats.plunge_core_solid_cells += 1;
+                                        }
+                                    }
+                                }
                             }
                         }
                     } else {
@@ -690,11 +731,48 @@ impl MtVoxelGrid {
                         let r_min = r_min2.sqrt().min(tool_r);
                         if h_hi >= tip_shape.h_at_radius(r_min) - h_eps {
                             self.clear_idx(idx);
+                            stats.cells_cut += 1;
+                            stats.removed_vol_mm3 += voxel_vol;
+                            let cell_ap = (w_u - t_star * v_ax).max(0.0);
+                            if cell_ap > stats.max_ap_mm {
+                                stats.max_ap_mm = cell_ap;
+                            }
+                            if cell_ap > 0.15 {
+                                let perp = v_dot(d_perp, lat);
+                                if !stats.has_perp {
+                                    stats.min_perp_mm = perp;
+                                    stats.max_perp_mm = perp;
+                                    stats.has_perp = true;
+                                } else {
+                                    if perp < stats.min_perp_mm {
+                                        stats.min_perp_mm = perp;
+                                    }
+                                    if perp > stats.max_perp_mm {
+                                        stats.max_perp_mm = perp;
+                                    }
+                                }
+                            }
+                            if is_axial_plunge {
+                                let h_end = v_dot(v_sub(q, p1), u);
+                                if h_end >= -h_eps && h_end <= extra_h + 0.5 * cell_u {
+                                    let overcut = (h_end + 0.5 * cell_u).min(extra_h);
+                                    if overcut > 0.10 {
+                                        stats.plunge_solid_cells += 1;
+                                        if overcut > stats.max_plunge_overcut_mm {
+                                            stats.max_plunge_overcut_mm = overcut;
+                                        }
+                                        if r_min2 <= core_r2 {
+                                            stats.plunge_core_solid_cells += 1;
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
         }
+        stats
     }
 
     fn carve_5axis_segment(
@@ -704,24 +782,24 @@ impl MtVoxelGrid {
         p1: [f64; 3],
         u1: [f64; 3],
         tool: ToolAssemblyMt,
-    ) {
+    ) -> CarveStats3D {
         let dot_u = v_dot(u0, u1).clamp(-1.0, 1.0);
         if dot_u > 0.9999 {
-            self.carve_fixed_axis_segment(p0, p1, u1, tool.radius, tool.flute_len, tool.tip_shape);
-            return;
+            return self.carve_fixed_axis_segment(p0, p1, u1, tool.radius, tool.flute_len, tool.tip_shape);
         }
         let dist = v_len(v_sub(p1, p0));
         let angle_deg = dot_u.acos().to_degrees();
         let n_dist = (dist / (self.cell_max * 0.75).max(0.5)).ceil() as usize;
         let n_ang = (angle_deg / 3.0).ceil() as usize;
         let subs = n_dist.max(n_ang).clamp(2, 32);
+        let mut total = CarveStats3D::default();
         let mut prev_p = p0;
         for k in 1..=subs {
             let t = (k as f64) / (subs as f64);
             let t_mid = (k as f64 - 0.5) / (subs as f64);
             let next_p = v_lerp(p0, p1, t);
             let u_mid = v_norm(v_lerp(u0, u1, t_mid));
-            self.carve_fixed_axis_segment(
+            let sub = self.carve_fixed_axis_segment(
                 prev_p,
                 next_p,
                 u_mid,
@@ -729,8 +807,10 @@ impl MtVoxelGrid {
                 tool.flute_len,
                 tool.tip_shape,
             );
+            total.merge(&sub);
             prev_p = next_p;
         }
+        total
     }
 
     fn disk_hits_stock(&self, c: [f64; 3], u: [f64; 3], rad: f64) -> Option<[f64; 3]> {
@@ -1447,6 +1527,9 @@ pub fn simulate_millturn_setup(
     let mut cur_work_plane: Option<String> = None;
     let mut cur_tool: Option<String> = None;
     let mut pending_plane_index = false;
+    let mut in_rtcp = false;
+    let (planned_eng_by_line, planned_eng_by_step_op) =
+        build_planned_engagement_maps(prog, exp_setup);
 
     let mut work_planes: Vec<Mill5WorkPlaneInfo> = Vec::new();
     let mut seen_planes: HashSet<String> = HashSet::new();
@@ -1523,6 +1606,7 @@ pub fn simulate_millturn_setup(
                     [1.0, 0.0, 0.0]
                 };
                 pending_plane_index = true;
+                in_rtcp = false;
                 continue;
             }
             "mode_mill" => {
@@ -1563,6 +1647,7 @@ pub fn simulate_millturn_setup(
                 cur_axis = axis;
                 cur_work_plane = Some(wp_name.clone());
                 pending_plane_index = true;
+                in_rtcp = false;
                 record_work_plane(
                     &mut work_planes,
                     &mut seen_planes,
@@ -1580,10 +1665,17 @@ pub fn simulate_millturn_setup(
                 cur_axis = [0.0, 0.0, 1.0];
                 cur_rotary = [0.0, 0.0, 0.0];
                 pending_plane_index = true;
+                in_rtcp = false;
                 continue;
             }
-            "rtcp_on" | "rtcp_off" => {
+            "rtcp_on" => {
                 pending_plane_index = true;
+                in_rtcp = true;
+                continue;
+            }
+            "rtcp_off" => {
+                pending_plane_index = true;
+                in_rtcp = false;
                 continue;
             }
             _ => {}
@@ -2474,14 +2566,70 @@ pub fn simulate_millturn_setup(
                 }
             }
 
-            // 4. 3D Volumetric carving + 3D Boolean CSG subtraction
+            // 4. 3D Volumetric carving + Inline Cutting Physics (SIM04/05) + 3D Boolean CSG subtraction
             if is_cutting {
+                let mut move_carve_stats = CarveStats3D::default();
+                let mut move_peak_ae = 0.0f64;
+                let mut move_peak_ap = 0.0f64;
+                let mut peak_ae_ap = 0.0f64;
                 for (ci, &(c0, c1)) in chords.iter().enumerate() {
                     let frac0 = (ci as f64) / (chords.len() as f64);
                     let frac1 = ((ci + 1) as f64) / (chords.len() as f64);
                     let u0 = v_norm(v_lerp(from_axis, next_axis, frac0));
                     let u1 = v_norm(v_lerp(from_axis, next_axis, frac1));
-                    grid.carve_5axis_segment(c0, u0, c1, u1, tool);
+                    let sub_st = grid.carve_5axis_segment(c0, u0, c1, u1, tool);
+                    let sub_ae = sub_st.actual_ae_mm(tool.radius);
+                    let sub_ap = sub_st.max_ap_mm;
+                    let sub_prod = sub_ae * sub_ap;
+                    if sub_prod > peak_ae_ap {
+                        peak_ae_ap = sub_prod;
+                        move_peak_ae = sub_ae;
+                        move_peak_ap = sub_ap;
+                    }
+                    move_carve_stats.merge(&sub_st);
+                }
+
+                let is_indexed_live_mill = !in_rtcp
+                    && mv.op_kind != "sampled_5axis"
+                    && !mv.meta["rtcp"].as_bool().unwrap_or(false)
+                    && v_dot(from_axis, next_axis) > 0.9999
+                    && (next_rotary[0] - cur_rotary[0]).abs() < 0.05
+                    && (next_rotary[1] - cur_rotary[1]).abs() < 0.05
+                    && (next_rotary[2] - cur_rotary[2]).abs() < 0.05;
+
+                if is_indexed_live_mill {
+                    let tf_opt = cur_tool.as_deref().and_then(|n| prog.tools.get(n));
+                    if let Some(msg) = evaluate_sim04_illegal_plunge(
+                        mv,
+                        cur_pos,
+                        next_pos,
+                        next_axis,
+                        cur_tool.as_deref(),
+                        tf_opt,
+                        &move_carve_stats,
+                    ) {
+                        push_collision("CNC-SIM04", "illegal_axial_plunge", msg, next_pos, None);
+                    }
+                    if let Some(msg) = evaluate_sim05_engagement_spike(
+                        mv,
+                        cur_pos,
+                        next_pos,
+                        next_axis,
+                        cur_tool.as_deref(),
+                        &move_carve_stats,
+                        move_peak_ae,
+                        move_peak_ap,
+                        &planned_eng_by_line,
+                        &planned_eng_by_step_op,
+                    ) {
+                        push_collision(
+                            "CNC-SIM05",
+                            "unplanned_engagement_spike",
+                            msg,
+                            next_pos,
+                            None,
+                        );
+                    }
                 }
             }
 

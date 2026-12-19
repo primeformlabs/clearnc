@@ -16,13 +16,29 @@ use clearnc::{compile_program_full, simulate_source_full, validate_source_for_co
 fn print_usage() {
     eprintln!(
         "Usage:\n\
-         \x20 clearnc <validate|compile|certify|inspect|trace|simulate> <file.cnc> [--controller|--machine NAME] [--certifier PATH] [--line N] [--strict] [--prove] [--safe-restart] [--setup-card] [--tool-setup] [--resolution standard|high|ultra] [--json]\n\
+         \x20 clearnc <validate|compile|certify|inspect|trace|simulate> <file.cnc> [--controller|--machine NAME] [--machine-file FILE] [--certifier PATH] [--line N] [--strict] [--prove] [--safe-restart] [--setup-card] [--tool-setup] [--resolution standard|high|ultra] [--json]\n\
          \x20 clearnc verify-nc <file.nc> --controller <id> --tools <tools.json> --stock <stock.json> [--fixtures <fixtures.json>] [--work-offsets <offsets.json>] [--flavor mill_3axis|lathe] [--resolution standard|high|ultra] [--json]\n\
          \x20 clearnc setup-card <file.cnc> [--format md|json|text] [--machine|--controller NAME] [--prove] [--safe-restart]\n\
          \x20 clearnc schema\n\
          \x20 clearnc examples-json [--examples-dir examples]\n\
          \x20 clearnc serve [--port 4710] [--web-dir web] [--examples-dir examples] [--host 127.0.0.1]"
     );
+}
+
+/// Apply the shared proving/safe-restart flags to every flavor's post-processor options.
+fn apply_post_flags(
+    opts: &mut clearnc::motion::CompileOptions,
+    prove_mode: bool,
+    safe_restart: bool,
+) {
+    opts.mill3_post.prove_mode = prove_mode;
+    opts.mill3_post.safe_restart_blocks = safe_restart;
+    opts.lathe_post.prove_mode = prove_mode;
+    opts.lathe_post.safe_restart = safe_restart;
+    opts.mill5_post.prove_mode = prove_mode;
+    opts.mill5_post.safe_restart = safe_restart;
+    opts.millturn_post.prove_mode = prove_mode;
+    opts.millturn_post.safe_restart = safe_restart;
 }
 
 fn run_certify(
@@ -209,6 +225,7 @@ fn main() -> ExitCode {
     let mut fixtures_json_path: Option<&str> = None;
     let mut work_offsets_json_path: Option<&str> = None;
     let mut flavor_opt: Option<&str> = None;
+    let mut machine_file: Option<&str> = None;
     let mut i = 1;
     while i < args.len() {
         if (args[i] == "--controller" || args[i] == "--machine") && i + 1 < args.len() {
@@ -228,6 +245,9 @@ fn main() -> ExitCode {
             i += 2;
         } else if args[i] == "--flavor" && i + 1 < args.len() {
             flavor_opt = Some(args[i + 1].as_str());
+            i += 2;
+        } else if args[i] == "--machine-file" && i + 1 < args.len() {
+            machine_file = Some(args[i + 1].as_str());
             i += 2;
         } else if args[i] == "--format" && i + 1 < args.len() {
             output_format = Some(args[i + 1].as_str());
@@ -349,6 +369,25 @@ fn main() -> ExitCode {
         }
     };
 
+    let mut custom_machine_id: Option<String> = None;
+    if let Some(path) = machine_file {
+        let json = match fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("Failed to read machine profile {path}: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        match clearnc::machines::register_custom_machine_from_json(&json) {
+            Ok(profile) => custom_machine_id = Some(profile.id),
+            Err(e) => {
+                eprintln!("Invalid machine profile {path}: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    let controller = controller.or(custom_machine_id.as_deref());
+
     match cmd {
         "validate" => {
             // Same machine-aware checks `compile --controller` runs (spindle, travel, dialect limits).
@@ -434,10 +473,9 @@ fn main() -> ExitCode {
                 opts.mill3_post.only_stage = only_stage.clone();
                 opts.mill3_post.resume_from_stage = resume_from_stage.clone();
                 opts.mill3_post.optional_stop_on_tool_change = optional_stop;
-                opts.mill3_post.safe_restart_blocks = safe_restart_blocks;
-                opts.mill3_post.prove_mode = prove_mode;
                 opts.mill3_post.stage_overrides = stage_overrides.clone();
                 opts.tool_setup.include_all_tools = include_all_tool_setup;
+                apply_post_flags(&mut opts, prove_mode, safe_restart_blocks);
                 clearnc::compile_program_with_config_and_pickup(&source, &opts, None, None)
             } else {
                 compile_program_full(&source, controller, None, None, optimize_override, resolution)
@@ -479,9 +517,8 @@ fn main() -> ExitCode {
             opts.mill3_post.only_stage = only_stage.clone();
             opts.mill3_post.resume_from_stage = resume_from_stage.clone();
             opts.mill3_post.optional_stop_on_tool_change = optional_stop;
-            opts.mill3_post.safe_restart_blocks = safe_restart_blocks;
-            opts.mill3_post.prove_mode = prove_mode;
             opts.mill3_post.stage_overrides = stage_overrides.clone();
+            apply_post_flags(&mut opts, prove_mode, safe_restart_blocks);
             let res = clearnc::compile_program_with_config_and_pickup(&source, &opts, None, None);
             let Some(card) = res.setup_card else {
                 eprintln!("{}", res.validation.format_human());
@@ -548,10 +585,9 @@ fn main() -> ExitCode {
                 opts.mill3_post.only_stage = only_stage.clone();
                 opts.mill3_post.resume_from_stage = resume_from_stage.clone();
                 opts.mill3_post.optional_stop_on_tool_change = optional_stop;
-                opts.mill3_post.safe_restart_blocks = safe_restart_blocks;
-                opts.mill3_post.prove_mode = prove_mode;
                 opts.mill3_post.stage_overrides = stage_overrides.clone();
                 opts.tool_setup.include_all_tools = include_all_tool_setup;
+                apply_post_flags(&mut opts, prove_mode, safe_restart_blocks);
                 clearnc::compile_program_with_config_and_pickup(&source, &opts, None, None)
             } else {
                 compile_program_full(&source, controller, None, None, optimize_override, resolution)

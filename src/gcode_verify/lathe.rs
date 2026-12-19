@@ -437,7 +437,7 @@ fn replay_and_verify_lathe_items(
         .collect::<Vec<_>>()
         .join("\n");
 
-    let machine_opt = crate::machines::resolve_machine(controller);
+    let machine_opt = crate::machines::resolve_machine_with_custom(controller);
     let (engage_m, retract_m): (Option<i32>, Option<i32>) = {
         let (ec, rc) = if let Some(ref m) = machine_opt {
             crate::post_lathe::resolve_tailstock_mcodes(m, opts)
@@ -508,6 +508,11 @@ fn replay_and_verify_lathe_items(
     let mut siemens_mcall_tap_depth: Option<f64> = None;
     let mut pending_g74_r: Option<f64> = None;
     let mut g33_retract_z: Option<f64> = None;
+    // Self-contained prove/safe-restart headers add a redundant safe-index rapid and an
+    // M01 optional stop that are not part of the motion plan. Keep the modal state and
+    // movement (so the simulator stays accurate) but do not feed them into plan-equivalence
+    // event matching.
+    let mut in_safe_restart_header = false;
 
     let first_setup_idx = expected_setups.first().map(|s| s.index).unwrap_or(1);
     let mut cur_setup_idx = first_setup_idx;
@@ -526,6 +531,10 @@ fn replay_and_verify_lathe_items(
         let line_no = item.line_no;
         let raw = item.raw.as_str();
         let pl = &item.pl;
+
+        if raw.contains("SAFE RESTART N") {
+            in_safe_restart_header = true;
+        }
 
         if is_okuma && pl.is_okuma_header {
             saw_okuma_header = true;
@@ -1058,6 +1067,10 @@ fn replay_and_verify_lathe_items(
 
         // Optional stop M01 (manual check_tool / operator inspection)
         if pl.has_m(1) {
+            if in_safe_restart_header {
+                in_safe_restart_header = false;
+                continue;
+            }
             events.push(LatheReplayEvent::Pause { line: line_no });
             continue;
         }
@@ -2533,23 +2546,25 @@ fn replay_and_verify_lathe_items(
                 }
             }
 
-            match mode {
-                0 => events.push(LatheReplayEvent::Rapid { line: line_no, dia: next_dia, z: next_z }),
-                1 => events.push(LatheReplayEvent::Linear {
-                    line: line_no,
-                    dia: next_dia,
-                    z: next_z,
-                    feed_mode: active_feed_mode,
-                }),
-                2 | 3 => events.push(LatheReplayEvent::Arc {
-                    line: line_no,
-                    cw: mode == 2,
-                    dia: next_dia,
-                    z: next_z,
-                    r: arc_radius,
-                    feed_mode: active_feed_mode,
-                }),
-                _ => {}
+            if !in_safe_restart_header {
+                match mode {
+                    0 => events.push(LatheReplayEvent::Rapid { line: line_no, dia: next_dia, z: next_z }),
+                    1 => events.push(LatheReplayEvent::Linear {
+                        line: line_no,
+                        dia: next_dia,
+                        z: next_z,
+                        feed_mode: active_feed_mode,
+                    }),
+                    2 | 3 => events.push(LatheReplayEvent::Arc {
+                        line: line_no,
+                        cw: mode == 2,
+                        dia: next_dia,
+                        z: next_z,
+                        r: arc_radius,
+                        feed_mode: active_feed_mode,
+                    }),
+                    _ => {}
+                }
             }
 
             let tool_type = active_tool_name

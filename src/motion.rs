@@ -224,6 +224,14 @@ pub struct LathePostOptions {
     /// Emit `G28 U0.` / `G28 W0.` before tool changes and program end (Syntec/Fanuc shop convention).
     #[serde(default)]
     pub use_g28_home: bool,
+    /// First-article proving mode (`--prove`): proving banner, `M01` optional stops at every tool /
+    /// stage boundary, safe-restart headers, and Z/X approach distance-to-go (`DTG`) check comments.
+    #[serde(default)]
+    pub prove_mode: bool,
+    /// Emit self-contained `N`-numbered safe-restart headers (full modal reset, work offset,
+    /// `G50 S<max>`, safe index, tool/spindle restore) at every tool and stage boundary.
+    #[serde(default)]
+    pub safe_restart: bool,
 }
 
 fn default_tailstock_engage() -> String {
@@ -241,8 +249,34 @@ impl Default for LathePostOptions {
             tailstock_retract_code: default_tailstock_retract(),
             split_setups: false,
             use_g28_home: false,
+            prove_mode: false,
+            safe_restart: false,
         }
     }
+}
+
+/// Production post-processor options for 5-axis milling (`fanuc_5axis`, `siemens_5axis`, ...).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Mill5PostOptions {
+    /// First-article proving mode (`--prove`): banner, `M01` at every tool change, safe-restart
+    /// headers and `DTG` approach checks.
+    pub prove_mode: bool,
+    /// Emit self-contained `N`-numbered safe-restart headers (`G49` / `TRAFOOF` / `G69` cancel,
+    /// rotary safe home, `M01`) at every tool boundary.
+    pub safe_restart: bool,
+}
+
+/// Production post-processor options for mill-turn (`mazak_integrex_*`, `okuma_multus_*`, ...).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MillTurnPostOptions {
+    /// First-article proving mode (`--prove`): banner, `M01` at every tool change, safe-restart
+    /// headers and `DTG` approach checks.
+    pub prove_mode: bool,
+    /// Emit self-contained `N`-numbered safe-restart headers at turning / live-milling mode
+    /// transitions and tool boundaries.
+    pub safe_restart: bool,
 }
 
 /// Companion One-Time Tool Setup G-code generation options (`tool_setup_gcode`).
@@ -275,6 +309,10 @@ pub struct CompileOptions {
     pub mill3_post: Mill3PostOptions,
     #[serde(default)]
     pub lathe_post: LathePostOptions,
+    #[serde(default)]
+    pub mill5_post: Mill5PostOptions,
+    #[serde(default)]
+    pub millturn_post: MillTurnPostOptions,
     #[serde(default)]
     pub tool_setup: ToolSetupOptions,
 }

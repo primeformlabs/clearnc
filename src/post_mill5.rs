@@ -326,6 +326,140 @@ impl Mill5ModalState {
     }
 }
 
+fn fmt_mill5_prove_banner(is_siemens: bool) -> String {
+    const BANNER: &str =
+        "=== FIRST-ARTICLE PROVING MODE: M01 ACTIVE, CHECK DTG BEFORE Z APPROACH ===";
+    if is_siemens {
+        format!("; {BANNER}")
+    } else {
+        format!("({BANNER})")
+    }
+}
+
+fn fmt_mill5_prove_z_check(is_siemens: bool, z_target_mm: f64) -> String {
+    let msg = format!(
+        "PROVE CHECK: Z-APPROACH TO Z{:+.3} - VERIFY DTG & RAPID OVERRIDE 25%",
+        z_target_mm
+    );
+    if is_siemens {
+        format!("; {msg}")
+    } else {
+        format!("({msg})")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_mill5_safe_restart_header(
+    lines: &mut Vec<String>,
+    n_block: &mut u32,
+    step_index: usize,
+    step_title: &str,
+    tool_name: &str,
+    pk: usize,
+    wo: &str,
+    wcs_h: u32,
+    is_siemens: bool,
+    is_haas: bool,
+    is_okuma: bool,
+    is_m80: bool,
+    is_trunnion_bc: bool,
+    unclamp_b: &str,
+    clamp_b: &str,
+    unclamp_c: Option<&str>,
+    clamp_c: Option<&str>,
+) {
+    let n = *n_block;
+    *n_block += 100;
+    let step_lbl_raw = if step_index > 0 {
+        format!("STEP {step_index} {}", comment(step_title))
+    } else if !step_title.trim().is_empty() {
+        comment(step_title)
+    } else {
+        "RESUME".to_string()
+    };
+    let step_lbl: String = if step_lbl_raw.len() > 44 {
+        step_lbl_raw[..44].trim_end().to_string()
+    } else {
+        step_lbl_raw
+    };
+    let tool_lbl = if is_siemens || is_okuma {
+        format!("T{pk} {}", comment(tool_name))
+    } else {
+        format!("T{pk:02} {}", comment(tool_name))
+    };
+    let banner = format!("SAFE RESTART N{n} - {step_lbl} - TOOL {tool_lbl}");
+    if is_siemens {
+        lines.push(format!("; {banner}"));
+        lines.push(format!("N{n} G17 G40 G90 G71 G94"));
+        lines.push(wo.to_string());
+        lines.push("TRAFOOF".into());
+        lines.push("CYCLE800()".into());
+        lines.push("M05".into());
+        lines.push("SUPA G00 Z0. D0".into());
+        if is_trunnion_bc {
+            lines.push("G00 B0. C0.".into());
+        } else {
+            lines.push("G00 A0. C0.".into());
+        }
+        lines.push(format!("M01 ; OPTIONAL STOP - SAFE RESTART N{n}"));
+    } else if is_haas {
+        lines.push(format!("({banner})"));
+        lines.push(format!("N{n} G17 G21 G40 G49 G80 G90 G94"));
+        lines.push("G255 (CANCEL HAAS DWO)".into());
+        lines.push(wo.to_string());
+        lines.push("M05".into());
+        lines.push("G53 G00 Z0.".into());
+        lines.push(format!("{unclamp_b} (UNCLAMP B-AXIS BRAKE)"));
+        if let Some(uc) = unclamp_c {
+            lines.push(format!("{uc} (UNCLAMP C-AXIS BRAKE)"));
+        }
+        if is_trunnion_bc {
+            lines.push("G00 B0. C0.".into());
+        } else {
+            lines.push("G00 A0. C0.".into());
+        }
+        lines.push(format!("{clamp_b} (CLAMP B-AXIS BRAKE)"));
+        if let Some(cc) = clamp_c {
+            lines.push(format!("{cc} (CLAMP C-AXIS BRAKE)"));
+        }
+        lines.push(format!("M01 (OPTIONAL STOP - SAFE RESTART N{n})"));
+    } else if is_okuma {
+        lines.push(format!("({banner})"));
+        lines.push(format!("N{n} G17 G40 G80 G90 G94"));
+        lines.push(format!("G15 H{wcs_h}"));
+        lines.push("G170 (CANCEL OKUMA 5-AXIS TCP)".into());
+        lines.push("G53 (CANCEL TOOL LENGTH OFFSET)".into());
+        lines.push("CALL OO88 (CANCEL 3D COORDINATE CONVERSION)".into());
+        lines.push("M05".into());
+        lines.push("G30 P1".into());
+        if is_trunnion_bc {
+            lines.push("G00 B0. C0.".into());
+        } else {
+            lines.push("G00 A0. C0.".into());
+        }
+        lines.push(format!("M01 (OPTIONAL STOP - SAFE RESTART N{n})"));
+    } else {
+        lines.push(format!("({banner})"));
+        lines.push(format!("N{n} G17 G21 G40 G49 G80 G90 G94"));
+        lines.push("G69 (CANCEL TILTED WORK PLANE)".into());
+        if is_m80 {
+            lines.push("G52 X0. Y0. Z0.".into());
+        }
+        lines.push(wo.to_string());
+        lines.push("M05".into());
+        lines.push("G91 G28 Z0.".into());
+        lines.push("G90".into());
+        lines.push(format!("{unclamp_b} (UNCLAMP ROTARY BRAKES)"));
+        if is_trunnion_bc {
+            lines.push("G00 B0. C0.".into());
+        } else {
+            lines.push("G00 A0. C0.".into());
+        }
+        lines.push(format!("{clamp_b} (CLAMP ROTARY BRAKES)"));
+        lines.push(format!("M01 (OPTIONAL STOP - SAFE RESTART N{n})"));
+    }
+}
+
 pub fn post_mill5(
     plan: &MotionPlan,
     controller: &str,
@@ -341,6 +475,22 @@ pub fn post_mill5_with_tooling_map(
     controller: &str,
     tooling_map: Option<&ToolingMap>,
     program_number: u32,
+) -> Result<(BTreeMap<String, String>, SourceMap), String> {
+    post_mill5_with_options(
+        plan,
+        controller,
+        tooling_map,
+        program_number,
+        &crate::motion::Mill5PostOptions::default(),
+    )
+}
+
+pub fn post_mill5_with_options(
+    plan: &MotionPlan,
+    controller: &str,
+    tooling_map: Option<&ToolingMap>,
+    program_number: u32,
+    opts: &crate::motion::Mill5PostOptions,
 ) -> Result<(BTreeMap<String, String>, SourceMap), String> {
     let machine = crate::machines::resolve_machine_for_flavor(controller, "mill_5axis")?;
     let is_siemens = machine.dialect == ControllerDialect::Siemens840d;
@@ -373,6 +523,8 @@ pub fn post_mill5_with_tooling_map(
         .map(|(t, slot)| (t.clone(), slot.tool_number))
         .collect();
 
+    let emit_safe_restart = opts.safe_restart || opts.prove_mode;
+
     let mut out_files = BTreeMap::new();
     let mut entries = Vec::new();
 
@@ -388,7 +540,10 @@ pub fn post_mill5_with_tooling_map(
 
         if is_siemens {
             lines.push(format!("; CLEARNC 5-AXIS {} - {}", comment(&plan.program_name), comment(&setup.title)));
-            lines.push(format!("; CONTROLLER: {} / MATERIAL: {}", comment(&machine.header_label()), comment(&plan.material)));
+            lines.push(format!("; CONTROLLER: {} | MATERIAL: {}", comment(&machine.header_label()), comment(&plan.material)));
+            if opts.prove_mode {
+                lines.push(fmt_mill5_prove_banner(true));
+            }
             for note in &setup.datum_comments {
                 lines.extend(wrap_comment_lines(note, machine.dialect));
             }
@@ -411,6 +566,9 @@ pub fn post_mill5_with_tooling_map(
                 comment(&machine.header_label()),
                 comment(&plan.material)
             ));
+            if opts.prove_mode {
+                lines.push(fmt_mill5_prove_banner(false));
+            }
             for note in &setup.datum_comments {
                 lines.extend(wrap_comment_lines(note, machine.dialect));
             }
@@ -435,6 +593,9 @@ pub fn post_mill5_with_tooling_map(
                 comment(&machine.header_label()),
                 comment(&plan.material)
             ));
+            if opts.prove_mode {
+                lines.push(fmt_mill5_prove_banner(false));
+            }
             for note in &setup.datum_comments {
                 lines.extend(wrap_comment_lines(note, machine.dialect));
             }
@@ -461,6 +622,9 @@ pub fn post_mill5_with_tooling_map(
                 comment(&machine.header_label()),
                 comment(&plan.material)
             ));
+            if opts.prove_mode {
+                lines.push(fmt_mill5_prove_banner(false));
+            }
             for note in &setup.datum_comments {
                 lines.extend(wrap_comment_lines(note, machine.dialect));
             }
@@ -493,6 +657,8 @@ pub fn post_mill5_with_tooling_map(
         let mut rtcp_prev_c: Option<f64> = None;
         let mut rtcp_c_lim: [f64; 2] = machine.kinematics.c_limits_deg.unwrap_or([-360.0, 360.0]);
         let mut modal = Mill5ModalState::default();
+        let mut next_restart_n: u32 = 100;
+        let mut need_prove_z_check = false;
 
         let mut cur_step_idx: Option<usize> = None;
         let mut cur_step_title = String::new();
@@ -615,7 +781,32 @@ pub fn post_mill5_with_tooling_map(
                         active_xform = ActivePlaneTransform::identity();
                     }
                     if is_siemens {
-                        lines.push("SUPA G00 Z0. D0".into());
+                        if emit_safe_restart {
+                            emit_mill5_safe_restart_header(
+                                &mut lines,
+                                &mut next_restart_n,
+                                mv.step_index,
+                                &mv.step_title,
+                                tn,
+                                pk,
+                                &wo,
+                                wcs_h,
+                                true,
+                                false,
+                                false,
+                                is_m80,
+                                is_trunnion_bc,
+                                unclamp_b,
+                                clamp_b,
+                                unclamp_c,
+                                clamp_c,
+                            );
+                            spindle_running = false;
+                            cur_c_deg = Some(0.0);
+                            rtcp_prev_c = None;
+                        } else {
+                            lines.push("SUPA G00 Z0. D0".into());
+                        }
                         lines.push(format!("T{pk} M06 ; {}", comment(tn)));
                         lines.push("D1".into());
                         h_active = true;
@@ -630,10 +821,35 @@ pub fn post_mill5_with_tooling_map(
                             }
                             tsc_active = false;
                         }
+                        if emit_safe_restart {
+                            emit_mill5_safe_restart_header(
+                                &mut lines,
+                                &mut next_restart_n,
+                                mv.step_index,
+                                &mv.step_title,
+                                tn,
+                                pk,
+                                &wo,
+                                wcs_h,
+                                false,
+                                true,
+                                false,
+                                is_m80,
+                                is_trunnion_bc,
+                                unclamp_b,
+                                clamp_b,
+                                unclamp_c,
+                                clamp_c,
+                            );
+                            cur_c_deg = Some(0.0);
+                            rtcp_prev_c = None;
+                        }
                         for hook in &machine.hooks.tool_change_prefix_lines {
                             lines.push(hook.clone());
                         }
-                        lines.push("G53 G00 Z0.".into());
+                        if !emit_safe_restart {
+                            lines.push("G53 G00 Z0.".into());
+                        }
                         lines.push(format!("T{pk:02} M06 ({})", comment(tn)));
                         spindle_running = false;
                         if prestage_next {
@@ -653,10 +869,36 @@ pub fn post_mill5_with_tooling_map(
                             lines.push("G53 (CANCEL TOOL LENGTH OFFSET)".into());
                             h_active = false;
                         }
+                        if emit_safe_restart {
+                            emit_mill5_safe_restart_header(
+                                &mut lines,
+                                &mut next_restart_n,
+                                mv.step_index,
+                                &mv.step_title,
+                                tn,
+                                pk,
+                                &wo,
+                                wcs_h,
+                                false,
+                                false,
+                                true,
+                                is_m80,
+                                is_trunnion_bc,
+                                unclamp_b,
+                                clamp_b,
+                                unclamp_c,
+                                clamp_c,
+                            );
+                            spindle_running = false;
+                            cur_c_deg = Some(0.0);
+                            rtcp_prev_c = None;
+                        }
                         for hook in &machine.hooks.tool_change_prefix_lines {
                             lines.push(hook.clone());
                         }
-                        lines.push("G30 P1".into());
+                        if !emit_safe_restart {
+                            lines.push("G30 P1".into());
+                        }
                         lines.push(format!("T{pk} M06 ({})", comment(tn)));
                         if prestage_next {
                             if let Some(next_pk) = setup.moves[mv_idx + 1..]
@@ -675,11 +917,37 @@ pub fn post_mill5_with_tooling_map(
                             lines.push("G49".into());
                             h_active = false;
                         }
+                        if emit_safe_restart {
+                            emit_mill5_safe_restart_header(
+                                &mut lines,
+                                &mut next_restart_n,
+                                mv.step_index,
+                                &mv.step_title,
+                                tn,
+                                pk,
+                                &wo,
+                                wcs_h,
+                                false,
+                                false,
+                                false,
+                                is_m80,
+                                is_trunnion_bc,
+                                unclamp_b,
+                                clamp_b,
+                                unclamp_c,
+                                clamp_c,
+                            );
+                            spindle_running = false;
+                            cur_c_deg = Some(0.0);
+                            rtcp_prev_c = None;
+                        }
                         for hook in &machine.hooks.tool_change_prefix_lines {
                             lines.push(hook.clone());
                         }
-                        lines.push("G91 G28 Z0.".into());
-                        lines.push("G90".into());
+                        if !emit_safe_restart {
+                            lines.push("G91 G28 Z0.".into());
+                            lines.push("G90".into());
+                        }
                         lines.push(format!("T{pk:02} M06 ({})", comment(tn)));
                         if prestage_next {
                             if let Some(next_pk) = setup.moves[mv_idx + 1..]
@@ -693,6 +961,9 @@ pub fn post_mill5_with_tooling_map(
                             }
                         }
                         lines.push(wo.clone());
+                    }
+                    if opts.prove_mode {
+                        need_prove_z_check = true;
                     }
                     modal.reset();
                 }
@@ -1181,15 +1452,25 @@ pub fn post_mill5_with_tooling_map(
                             if let Some(ref s) = fy { w.push(format!("Y{s}")); }
                             if w.len() > 1 {
                                 lines.push(w.join(" "));
+                                if opts.prove_mode && need_prove_z_check {
+                                    lines.push(fmt_mill5_prove_z_check(false, z));
+                                    need_prove_z_check = false;
+                                }
                                 if is_okuma {
                                     lines.push(format!("G56 H{active_pocket} Z{fz}"));
                                 } else {
                                     lines.push(format!("G43 H{active_pocket:02} Z{fz}"));
                                 }
-                            } else if is_okuma {
-                                lines.push(format!("G00 G56 H{active_pocket} Z{fz}"));
                             } else {
-                                lines.push(format!("G00 G43 H{active_pocket:02} Z{fz}"));
+                                if opts.prove_mode && need_prove_z_check {
+                                    lines.push(fmt_mill5_prove_z_check(false, z));
+                                    need_prove_z_check = false;
+                                }
+                                if is_okuma {
+                                    lines.push(format!("G00 G56 H{active_pocket} Z{fz}"));
+                                } else {
+                                    lines.push(format!("G00 G43 H{active_pocket:02} Z{fz}"));
+                                }
                             }
                             modal.g_mode = Some(0);
                             if let Some(s) = fx { modal.x = Some(s); }
@@ -1197,6 +1478,12 @@ pub fn post_mill5_with_tooling_map(
                             modal.z = Some(fz);
                             h_active = true;
                             continue;
+                        }
+                    }
+                    if opts.prove_mode && need_prove_z_check {
+                        if let Some(z) = pz {
+                            lines.push(fmt_mill5_prove_z_check(is_siemens, z));
+                            need_prove_z_check = false;
                         }
                     }
                     let fx = px.map(fmt_num);
@@ -1305,6 +1592,12 @@ pub fn post_mill5_with_tooling_map(
                         let raw_z = mv.meta["local_z"].as_f64().or(mv.z);
                         active_xform.map_xyz(raw_x, raw_y, raw_z)
                     };
+                    if opts.prove_mode && need_prove_z_check {
+                        if let Some(z) = pz {
+                            lines.push(fmt_mill5_prove_z_check(is_siemens, z));
+                            need_prove_z_check = false;
+                        }
+                    }
                     let fx = px.map(fmt_num);
                     let fy = py.map(fmt_num);
                     let fz = pz.map(fmt_num);
@@ -1495,12 +1788,19 @@ pub fn post_mill5_with_tooling_map(
                     let r_pl = mv.meta["r_plane_mm"].as_f64().unwrap_or(2.0) + active_xform.dz;
                     if !is_siemens && !h_active {
                         lines.push(format!("G00 X{} Y{}", fmt_num(px), fmt_num(py)));
+                        if opts.prove_mode && need_prove_z_check {
+                            lines.push(fmt_mill5_prove_z_check(false, r_pl + 10.0));
+                            need_prove_z_check = false;
+                        }
                         if is_okuma {
                             lines.push(format!("G56 H{active_pocket} Z{}", fmt_num(r_pl + 10.0)));
                         } else {
                             lines.push(format!("G43 H{active_pocket:02} Z{}", fmt_num(r_pl + 10.0)));
                         }
                         h_active = true;
+                    } else if opts.prove_mode && need_prove_z_check {
+                        lines.push(fmt_mill5_prove_z_check(is_siemens, r_pl + 10.0));
+                        need_prove_z_check = false;
                     }
                     if is_siemens && machine.options.emit_siemens_native_cycles {
                         // Native SINUMERIK: position over the hole, then call CYCLE81/83/84 once there.

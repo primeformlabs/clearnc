@@ -193,6 +193,10 @@ struct CompileRequest {
     #[serde(default)]
     lathe_post: Option<LathePostOptions>,
     #[serde(default)]
+    prove_mode: Option<bool>,
+    #[serde(default)]
+    safe_restart_blocks: Option<bool>,
+    #[serde(default)]
     has_probe: Option<bool>,
     #[serde(default)]
     pickup_mode: Option<String>,
@@ -358,7 +362,7 @@ pub fn handle_http_request(req: &HttpRequest, cfg: &ServerConfig) -> HttpRespons
             let tmap = body_req
                 .tool_offsets
                 .or_else(|| body_req.tooling_map.as_ref().map(tooling_map_from_pockets));
-            let opts = CompileOptions {
+            let mut opts = CompileOptions {
                 controller: body_req
                     .controller
                     .as_deref()
@@ -371,8 +375,22 @@ pub fn handle_http_request(req: &HttpRequest, cfg: &ServerConfig) -> HttpRespons
                 resolution: body_req.resolution,
                 mill3_post: body_req.mill3_post.unwrap_or_default(),
                 lathe_post: body_req.lathe_post.unwrap_or_default(),
+                mill5_post: Default::default(),
+                millturn_post: Default::default(),
                 tool_setup: body_req.tool_setup.unwrap_or_default(),
             };
+            if let Some(p) = body_req.prove_mode {
+                opts.mill3_post.prove_mode = p;
+                opts.lathe_post.prove_mode = p;
+                opts.mill5_post.prove_mode = p;
+                opts.millturn_post.prove_mode = p;
+            }
+            if let Some(sr) = body_req.safe_restart_blocks {
+                opts.mill3_post.safe_restart_blocks = sr;
+                opts.lathe_post.safe_restart = sr;
+                opts.mill5_post.safe_restart = sr;
+                opts.millturn_post.safe_restart = sr;
+            }
             let result = compile_program_with_config_and_pickup(
                 &body_req.source,
                 &opts,

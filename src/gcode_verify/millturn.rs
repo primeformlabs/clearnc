@@ -30,7 +30,7 @@ pub fn verify_millturn_gcode(
     tooling_map: Option<&HashMap<String, usize>>,
     resolution: SimResolution,
 ) -> GcodeVerificationReport {
-    let machine_opt = crate::machines::resolve_machine(controller);
+    let machine_opt = crate::machines::resolve_machine_with_custom(controller);
     let is_okuma = machine_opt
         .as_ref()
         .is_some_and(|m| m.dialect == crate::machines::ControllerDialect::OkumaOsp);

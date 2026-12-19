@@ -171,6 +171,231 @@ fn is_hpc_coolant(c: &str) -> bool {
     )
 }
 
+fn fmt_lathe_prove_banner(siemens: bool) -> String {
+    const BANNER: &str =
+        "=== FIRST-ARTICLE PROVING MODE: M01 ACTIVE, CHECK DTG BEFORE APPROACH ===";
+    if siemens {
+        format!("; {BANNER}")
+    } else {
+        format!("({BANNER})")
+    }
+}
+
+fn fmt_lathe_prove_approach_comment(siemens: bool, dia: Option<f64>, z: Option<f64>) -> String {
+    let mut coords = Vec::new();
+    if let Some(d) = dia {
+        coords.push(format!("X{}", fmt_num(d)));
+    }
+    if let Some(zv) = z {
+        coords.push(format!("Z{}", fmt_num(zv)));
+    }
+    let target = if coords.is_empty() {
+        "PART".to_string()
+    } else {
+        coords.join(" ")
+    };
+    let msg = format!(
+        "PROVE CHECK: APPROACH TO {target} - VERIFY DTG & RAPID OVERRIDE 25%"
+    );
+    if siemens {
+        format!("; {msg}")
+    } else {
+        format!("({msg})")
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LatheDialectKind {
+    Iso,
+    Haas,
+    Siemens,
+    Okuma,
+}
+
+struct LatheSafeRestartCtx {
+    enabled: bool,
+    prove_mode: bool,
+    next_n: u32,
+    pending_stage_boundary: bool,
+    has_active_tool: bool,
+    need_prove_approach: bool,
+    safe_index: Option<(f64, f64)>,
+    max_rpm: i64,
+    work_offset: String,
+    g52_z: Option<f64>,
+}
+
+impl LatheSafeRestartCtx {
+    fn for_setup(
+        setup: &crate::motion::SetupMotion,
+        machine: &MachineProfile,
+        opts: &LathePostOptions,
+        stage_boundary: bool,
+    ) -> Self {
+        let mut safe_index = None;
+        for (idx, mv) in setup.moves.iter().enumerate() {
+            if mv.kind == "tool_change" {
+                if let Some(prev) = setup.moves[..idx]
+                    .iter()
+                    .rev()
+                    .find(|m| m.kind == "rapid" && m.dia.is_some() && m.z.is_some())
+                {
+                    safe_index = Some((prev.dia.unwrap(), prev.z.unwrap()));
+                    break;
+                }
+            }
+        }
+        if safe_index.is_none() {
+            safe_index = setup
+                .moves
+                .iter()
+                .find(|m| m.kind == "rapid" && m.dia.is_some() && m.z.is_some())
+                .map(|m| (m.dia.unwrap(), m.z.unwrap()));
+        }
+        let mach_max = machine.kinematics.max_spindle_rpm.max(1) as f64;
+        let max_rpm = setup
+            .moves
+            .iter()
+            .filter_map(|m| m.max_rpm)
+            .fold(None::<f64>, |acc, v| Some(acc.map_or(v, |a| a.max(v))))
+            .unwrap_or(mach_max)
+            .min(mach_max)
+            .max(1.0)
+            .round() as i64;
+        let wo = if setup.work_offset.trim().is_empty() {
+            "G54".to_string()
+        } else {
+            setup.work_offset.clone()
+        };
+        let g52_z = setup.g52_shift.and_then(|[_, _, sz]| {
+            if sz.abs() > 1e-6 {
+                Some(sz)
+            } else {
+                None
+            }
+        });
+        Self {
+            enabled: opts.safe_restart || opts.prove_mode,
+            prove_mode: opts.prove_mode,
+            next_n: 100,
+            pending_stage_boundary: stage_boundary,
+            has_active_tool: false,
+            need_prove_approach: false,
+            safe_index,
+            max_rpm,
+            work_offset: wo,
+            g52_z,
+        }
+    }
+
+    fn emit_header(
+        &mut self,
+        lines: &mut Vec<String>,
+        dialect: LatheDialectKind,
+        mv: &Move,
+        slot: ToolSlot,
+        tn: &str,
+        use_g28_home: bool,
+    ) {
+        let n = self.next_n;
+        self.next_n += 100;
+        let stage_tag = if self.pending_stage_boundary {
+            "STAGE BOUNDARY - "
+        } else {
+            ""
+        };
+        self.pending_stage_boundary = false;
+        let st = slot.tool_number;
+        let off = slot.h_offset();
+        let step_lbl_raw = if mv.step_index > 0 {
+            format!("STEP {} {}", mv.step_index, comment(&mv.step_title))
+        } else if !mv.step_title.trim().is_empty() {
+            comment(&mv.step_title)
+        } else {
+            "RESUME".to_string()
+        };
+        let step_lbl: String = if step_lbl_raw.len() > 44 {
+            step_lbl_raw[..44].trim_end().to_string()
+        } else {
+            step_lbl_raw
+        };
+        let tool_lbl = match dialect {
+            LatheDialectKind::Siemens => format!("T{st} {}", comment(tn)),
+            LatheDialectKind::Okuma => format!("T{off:02}{st:02}{off:02} {}", comment(tn)),
+            LatheDialectKind::Iso | LatheDialectKind::Haas => {
+                format!("T{st:02}{off:02} {}", comment(tn))
+            }
+        };
+        let banner = format!("SAFE RESTART N{n} - {stage_tag}{step_lbl} - TOOL {tool_lbl}");
+        if dialect == LatheDialectKind::Siemens {
+            lines.push(format!("; {}", ref_comment(&banner)));
+        } else {
+            lines.push(format!("({})", ref_comment(&banner)));
+        }
+
+        match dialect {
+            LatheDialectKind::Iso => {
+                lines.push(format!("N{n} G18 G21 G40 G80 G97 G99 {}", self.work_offset));
+                if let Some(sz) = self.g52_z {
+                    lines.push(format!("G52 Z{sz:.3}"));
+                }
+                lines.push(format!("G50 S{}", self.max_rpm));
+                lines.push("M05".into());
+                if use_g28_home {
+                    lines.push("G28 U0.".into());
+                    lines.push("G28 W0.".into());
+                } else if let Some((sd, sz)) = self.safe_index {
+                    lines.push(format!("G00 X{} Z{}", fmt_num(sd), fmt_num(sz)));
+                }
+                lines.push(format!("M01 (OPTIONAL STOP - SAFE RESTART N{n})"));
+            }
+            LatheDialectKind::Haas => {
+                lines.push(format!("N{n} G18 G21 G40 G80 G97 G99 {}", self.work_offset));
+                if let Some(sz) = self.g52_z {
+                    lines.push(format!("G52 Z{sz:.3}"));
+                }
+                lines.push(format!("G50 S{}", self.max_rpm));
+                lines.push("M05".into());
+                lines.push("G53 G00 X0.".into());
+                lines.push("G53 G00 Z0.".into());
+                lines.push(format!("M01 (OPTIONAL STOP - SAFE RESTART N{n})"));
+            }
+            LatheDialectKind::Siemens => {
+                lines.push(format!("N{n} G18 G40 G90 G71 G95 G97 DIAMON"));
+                lines.push(self.work_offset.clone());
+                if let Some(sz) = self.g52_z {
+                    lines.push(format!("TRANS Z{sz:.3}"));
+                }
+                lines.push(format!("LIMS={}", self.max_rpm));
+                lines.push("M05".into());
+                lines.push("SUPA G00 X300. Z300. D0".into());
+                lines.push(format!("M01 ; OPTIONAL STOP - SAFE RESTART N{n}"));
+            }
+            LatheDialectKind::Okuma => {
+                lines.push(format!("N{n} G18 G40 G90 G95 G97 G140"));
+                lines.push(format!("G50 S{}", self.max_rpm));
+                lines.push("M05".into());
+                if let Some((sd, sz)) = self.safe_index {
+                    lines.push(format!("G00 X{} Z{}", fmt_num(sd), fmt_num(sz)));
+                }
+                lines.push(format!("M01 (OPTIONAL STOP - SAFE RESTART N{n})"));
+            }
+        }
+    }
+
+    fn maybe_emit_prove_approach(
+        &mut self,
+        lines: &mut Vec<String>,
+        mv: &Move,
+        siemens: bool,
+    ) {
+        if self.prove_mode && self.need_prove_approach {
+            lines.push(fmt_lathe_prove_approach_comment(siemens, mv.dia, mv.z));
+            self.need_prove_approach = false;
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 enum LatheFeedMode {
     #[default]
@@ -395,6 +620,9 @@ pub fn post_lathe_setups(
             setup.index
         ));
         lines.push(format!("(GENERATED BY CLEARNC V1 - CONTROLLER: {})", machine.header_label()));
+        if opts.prove_mode {
+            lines.push(fmt_lathe_prove_banner(false));
+        }
         for hook in &machine.hooks.program_header_lines {
             lines.push(hook.clone());
         }
@@ -416,6 +644,7 @@ pub fn post_lathe_setups(
 
         let mut cur_step: Option<(usize, String, usize, usize, Vec<String>)> = None;
         let mut modal = LatheModalState::default();
+        let mut sr_ctx = LatheSafeRestartCtx::for_setup(setup, &machine, opts, false);
         for mv in &setup.moves {
             if mv.op_kind != "setup_end" {
                 let same = cur_step
@@ -453,7 +682,7 @@ pub fn post_lathe_setups(
                 let body = auto_note.strip_prefix("AUTO: ").unwrap_or(auto_note).replace('%', "PCT");
                 lines.push(format!("(AUTO: {})", comment(&body)));
             }
-            emit_lathe_move_iso(&mut lines, mv, &slot_map, &mut modal, &machine, opts);
+            emit_lathe_move_iso(&mut lines, mv, &slot_map, &mut modal, &machine, opts, &mut sr_ctx);
         }
         if let Some((si, st, src_ln, start_ln, tools)) = cur_step.take() {
             entries.push(TraceEntry {
@@ -537,6 +766,9 @@ fn post_lathe_iso(
     lines.push("%".into());
     lines.push(format!("O{program_number:04} ({})", comment(&plan.program_name)));
     lines.push(format!("(GENERATED BY CLEARNC V1 - CONTROLLER: {})", machine.header_label()));
+    if opts.prove_mode {
+        lines.push(fmt_lathe_prove_banner(false));
+    }
     for hook in &machine.hooks.program_header_lines {
         lines.push(hook.clone());
     }
@@ -545,6 +777,7 @@ fn post_lathe_iso(
     }
     lines.push("G21 G40 G99 G18".into());
 
+    let mut next_n = 100u32;
     for (s_pos, setup) in plan.setups.iter().enumerate() {
         lines.push(String::new());
         if s_pos > 0 {
@@ -565,6 +798,8 @@ fn post_lathe_iso(
 
         let mut cur_step: Option<(usize, String, usize, usize, Vec<String>)> = None;
         let mut modal = LatheModalState::default();
+        let mut sr_ctx = LatheSafeRestartCtx::for_setup(setup, machine, opts, s_pos > 0);
+        sr_ctx.next_n = next_n;
 
         for mv in &setup.moves {
             if mv.op_kind != "setup_end" {
@@ -603,7 +838,7 @@ fn post_lathe_iso(
                 let body = auto_note.strip_prefix("AUTO: ").unwrap_or(auto_note).replace('%', "PCT");
                 lines.push(format!("(AUTO: {})", comment(&body)));
             }
-            emit_lathe_move_iso(&mut lines, mv, slot_map, &mut modal, machine, opts);
+            emit_lathe_move_iso(&mut lines, mv, slot_map, &mut modal, machine, opts, &mut sr_ctx);
         }
 
         if let Some((si, st, src_ln, start_ln, tools)) = cur_step.take() {
@@ -624,6 +859,7 @@ fn post_lathe_iso(
             }
         }
         modal.restore_per_rev(&mut lines, "G99");
+        next_n = sr_ctx.next_n;
     }
 
     if opts.use_g28_home {
@@ -740,21 +976,29 @@ fn emit_lathe_move_iso(
     modal: &mut LatheModalState,
     machine: &MachineProfile,
     opts: &LathePostOptions,
+    sr_ctx: &mut LatheSafeRestartCtx,
 ) {
     let dialect = machine.dialect;
     match mv.kind.as_str() {
         "tool_change" => {
             modal.restore_per_rev(lines, "G99");
-            if opts.use_g28_home {
+            let tn = mv.tool_name.as_deref().unwrap_or("TOOL");
+            let slot = slot_map.get(tn).copied().unwrap_or_else(|| ToolSlot::simple(1));
+            if sr_ctx.enabled {
+                sr_ctx.emit_header(lines, LatheDialectKind::Iso, mv, slot, tn, opts.use_g28_home);
+                modal.reset();
+            } else if opts.use_g28_home {
                 lines.push("G28 U0.".into());
                 lines.push("G28 W0.".into());
             }
-            let tn = mv.tool_name.as_deref().unwrap_or("TOOL");
-            let slot = slot_map.get(tn).copied().unwrap_or_else(|| ToolSlot::simple(1));
             let st = slot.tool_number;
             let off = slot.h_offset();
             lines.push(format!("T{st:02}{off:02} ({})", comment(tn)));
             modal.reset();
+            sr_ctx.has_active_tool = true;
+            if sr_ctx.prove_mode {
+                sr_ctx.need_prove_approach = true;
+            }
         }
         "spindle" => {
             if mv.spindle_dir.as_deref() == Some("stop") {
@@ -787,6 +1031,7 @@ fn emit_lathe_move_iso(
             let reason = mv.meta["reason"].as_str().unwrap_or("OPERATOR ACTION");
             lines.push(format!("M00 ({})", ref_comment(reason)));
             modal.reset();
+            sr_ctx.pending_stage_boundary = true;
         }
         "optional_stop" => {
             modal.restore_per_rev(lines, "G99");
@@ -840,11 +1085,14 @@ fn emit_lathe_move_iso(
         }
         "tailstock" => {
             emit_tailstock_move(lines, mv, machine, modal, opts, "G99", false);
+            sr_ctx.pending_stage_boundary = true;
         }
         "rapid" => {
+            sr_ctx.maybe_emit_prove_approach(lines, mv, false);
             emit_modal_rapid(lines, mv, modal);
         }
         "linear" => {
+            sr_ctx.maybe_emit_prove_approach(lines, mv, false);
             modal.ensure_feed_mode(lines, mv.feed_mode.as_deref(), "G98", "G99");
             emit_modal_linear(lines, mv, modal);
         }
@@ -995,6 +1243,9 @@ fn post_lathe_haas(
     lines.push("%".into());
     lines.push(format!("O{program_number:05} ({})", comment(&plan.program_name)));
     lines.push(format!("(GENERATED BY CLEARNC V1 - CONTROLLER: {})", machine.header_label()));
+    if opts.prove_mode {
+        lines.push(fmt_lathe_prove_banner(false));
+    }
     for hook in &machine.hooks.program_header_lines {
         lines.push(hook.clone());
     }
@@ -1005,6 +1256,7 @@ fn post_lathe_haas(
     let tsc_off = machine.options.tsc_off_mcode.as_deref().unwrap_or("M89");
     let max_machine_rpm = machine.kinematics.max_spindle_rpm as f64;
 
+    let mut next_n = 100u32;
     for (s_pos, setup) in plan.setups.iter().enumerate() {
         lines.push(String::new());
         if s_pos > 0 {
@@ -1021,6 +1273,8 @@ fn post_lathe_haas(
 
         let mut cur_step: Option<(usize, String, usize, usize, Vec<String>)> = None;
         let mut modal = LatheModalState::default();
+        let mut sr_ctx = LatheSafeRestartCtx::for_setup(setup, machine, opts, s_pos > 0);
+        sr_ctx.next_n = next_n;
 
         for (mv_idx, mv) in setup.moves.iter().enumerate() {
             if mv.op_kind != "setup_end" {
@@ -1073,6 +1327,7 @@ fn post_lathe_haas(
                 tsc_off,
                 max_machine_rpm,
                 opts,
+                &mut sr_ctx,
             );
         }
 
@@ -1094,6 +1349,7 @@ fn post_lathe_haas(
             }
         }
         modal.restore_per_rev(&mut lines, "G99");
+        next_n = sr_ctx.next_n;
     }
 
     if haas.tsc_active {
@@ -1131,6 +1387,7 @@ fn emit_lathe_move_haas(
     tsc_off: &str,
     max_machine_rpm: f64,
     opts: &LathePostOptions,
+    sr_ctx: &mut LatheSafeRestartCtx,
 ) {
     match mv.kind.as_str() {
         "tool_change" => {
@@ -1141,15 +1398,24 @@ fn emit_lathe_move_haas(
                 haas.spindle_running = false;
             }
             haas.needs_spindle_restart = false;
+            let tn = mv.tool_name.as_deref().unwrap_or("TOOL");
+            let slot = station_map.get(tn).copied().unwrap_or_else(|| ToolSlot::simple(1));
+            if sr_ctx.enabled {
+                sr_ctx.emit_header(lines, LatheDialectKind::Haas, mv, slot, tn, false);
+                haas.spindle_running = false;
+                modal.reset();
+            }
             for hook in &machine.hooks.tool_change_prefix_lines {
                 lines.push(hook.clone());
             }
-            let tn = mv.tool_name.as_deref().unwrap_or("TOOL");
-            let slot = station_map.get(tn).copied().unwrap_or_else(|| ToolSlot::simple(1));
             let st = slot.tool_number;
             let off = slot.h_offset();
             lines.push(format!("T{st:02}{off:02} ({})", comment(tn)));
             modal.reset();
+            sr_ctx.has_active_tool = true;
+            if sr_ctx.prove_mode {
+                sr_ctx.need_prove_approach = true;
+            }
         }
         "spindle" => {
             if mv.spindle_dir.as_deref() == Some("stop") {
@@ -1250,6 +1516,7 @@ fn emit_lathe_move_haas(
             let reason = mv.meta["reason"].as_str().unwrap_or("OPERATOR ACTION");
             lines.push(format!("M00 ({})", ref_comment(reason)));
             modal.reset();
+            sr_ctx.pending_stage_boundary = true;
         }
         "optional_stop" => {
             modal.restore_per_rev(lines, "G99");
@@ -1289,11 +1556,14 @@ fn emit_lathe_move_haas(
         }
         "tailstock" => {
             emit_tailstock_move(lines, mv, machine, modal, opts, "G99", false);
+            sr_ctx.pending_stage_boundary = true;
         }
         "rapid" => {
+            sr_ctx.maybe_emit_prove_approach(lines, mv, false);
             emit_modal_rapid(lines, mv, modal);
         }
         "linear" => {
+            sr_ctx.maybe_emit_prove_approach(lines, mv, false);
             if mv.meta["bar_stop"].as_bool() != Some(true) {
                 haas.ensure_spindle_before_cut(lines);
             }
@@ -1410,12 +1680,16 @@ fn post_lathe_siemens(
         "; GENERATED BY CLEARNC V1 - CONTROLLER: {}",
         machine.header_label()
     ));
+    if opts.prove_mode {
+        lines.push(fmt_lathe_prove_banner(true));
+    }
     for hook in &machine.hooks.program_header_lines {
         lines.push(hook.clone());
     }
     lines.push("G18 G40 G90 G71 G95 DIAMON".into());
 
     let max_machine_rpm = machine.kinematics.max_spindle_rpm as f64;
+    let mut next_n = 100u32;
 
     for (s_pos, setup) in plan.setups.iter().enumerate() {
         lines.push(String::new());
@@ -1434,6 +1708,8 @@ fn post_lathe_siemens(
         let mut cur_step: Option<(usize, String, usize, usize, Vec<String>)> = None;
         let mut modal = LatheModalState::default();
         let mut st_state = SiemensLatheState::default();
+        let mut sr_ctx = LatheSafeRestartCtx::for_setup(setup, machine, opts, s_pos > 0);
+        sr_ctx.next_n = next_n;
 
         for mv in &setup.moves {
             if mv.op_kind != "setup_end" {
@@ -1481,6 +1757,7 @@ fn post_lathe_siemens(
                 &mut st_state,
                 max_machine_rpm,
                 opts,
+                &mut sr_ctx,
             );
         }
 
@@ -1502,6 +1779,7 @@ fn post_lathe_siemens(
             }
         }
         modal.restore_per_rev(&mut lines, "G95");
+        next_n = sr_ctx.next_n;
     }
 
     lines.push("SUPA G00 X300. Z300. D0".into());
@@ -1531,18 +1809,27 @@ fn emit_lathe_move_siemens(
     st_state: &mut SiemensLatheState,
     max_machine_rpm: f64,
     opts: &LathePostOptions,
+    sr_ctx: &mut LatheSafeRestartCtx,
 ) {
     match mv.kind.as_str() {
         "tool_change" => {
             modal.restore_per_rev(lines, "G95");
+            let tn = mv.tool_name.as_deref().unwrap_or("TOOL");
+            let slot = station_map.get(tn).copied().unwrap_or_else(|| ToolSlot::simple(1));
+            if sr_ctx.enabled {
+                sr_ctx.emit_header(lines, LatheDialectKind::Siemens, mv, slot, tn, false);
+                modal.reset();
+            }
             for hook in &machine.hooks.tool_change_prefix_lines {
                 lines.push(hook.clone());
             }
-            let tn = mv.tool_name.as_deref().unwrap_or("TOOL");
-            let slot = station_map.get(tn).copied().unwrap_or_else(|| ToolSlot::simple(1));
             let st = slot.tool_number;
             lines.push(format!("T{st} D1 ; {}", comment(tn)));
             modal.reset();
+            sr_ctx.has_active_tool = true;
+            if sr_ctx.prove_mode {
+                sr_ctx.need_prove_approach = true;
+            }
         }
         "spindle" => {
             if mv.spindle_dir.as_deref() == Some("stop") {
@@ -1582,6 +1869,7 @@ fn emit_lathe_move_siemens(
             let reason = mv.meta["reason"].as_str().unwrap_or("OPERATOR ACTION");
             lines.push(format!("M00 ; {}", ref_comment(reason)));
             modal.reset();
+            sr_ctx.pending_stage_boundary = true;
         }
         "optional_stop" => {
             modal.restore_per_rev(lines, "G95");
@@ -1623,8 +1911,10 @@ fn emit_lathe_move_siemens(
         }
         "tailstock" => {
             emit_tailstock_move(lines, mv, machine, modal, opts, "G95", true);
+            sr_ctx.pending_stage_boundary = true;
         }
         "rapid" => {
+            sr_ctx.maybe_emit_prove_approach(lines, mv, true);
             if let Some(d) = mv.dia {
                 st_state.cur_dia = Some(d);
             }
@@ -1634,6 +1924,7 @@ fn emit_lathe_move_siemens(
             emit_modal_rapid(lines, mv, modal);
         }
         "linear" => {
+            sr_ctx.maybe_emit_prove_approach(lines, mv, true);
             modal.ensure_feed_mode(lines, mv.feed_mode.as_deref(), "G94", "G95");
             if let Some(d) = mv.dia {
                 st_state.cur_dia = Some(d);
@@ -1782,6 +2073,9 @@ fn post_lathe_okuma(
         "(GENERATED BY CLEARNC V1 - CONTROLLER: {})",
         machine.header_label()
     ));
+    if opts.prove_mode {
+        lines.push(fmt_lathe_prove_banner(false));
+    }
     for hook in &machine.hooks.program_header_lines {
         lines.push(hook.clone());
     }
@@ -1789,6 +2083,7 @@ fn post_lathe_okuma(
     lines.push("G18 G40 G90 G95".into());
 
     let max_machine_rpm = machine.kinematics.max_spindle_rpm as f64;
+    let mut next_n = 100u32;
 
     for (s_pos, setup) in plan.setups.iter().enumerate() {
         lines.push(String::new());
@@ -1807,6 +2102,8 @@ fn post_lathe_okuma(
 
         let mut cur_step: Option<(usize, String, usize, usize, Vec<String>)> = None;
         let mut modal = LatheModalState::default();
+        let mut sr_ctx = LatheSafeRestartCtx::for_setup(setup, machine, opts, s_pos > 0);
+        sr_ctx.next_n = next_n;
 
         for mv in &setup.moves {
             if mv.op_kind != "setup_end" {
@@ -1853,6 +2150,7 @@ fn post_lathe_okuma(
                 &mut modal,
                 max_machine_rpm,
                 opts,
+                &mut sr_ctx,
             );
         }
 
@@ -1869,6 +2167,7 @@ fn post_lathe_okuma(
             });
         }
         modal.restore_per_rev(&mut lines, "G95");
+        next_n = sr_ctx.next_n;
     }
 
     for hook in &machine.hooks.program_footer_lines {
@@ -1895,20 +2194,29 @@ fn emit_lathe_move_okuma(
     modal: &mut LatheModalState,
     max_machine_rpm: f64,
     opts: &LathePostOptions,
+    sr_ctx: &mut LatheSafeRestartCtx,
 ) {
     match mv.kind.as_str() {
         "tool_change" => {
             modal.restore_per_rev(lines, "G95");
+            let tn = mv.tool_name.as_deref().unwrap_or("TOOL");
+            let slot = station_map.get(tn).copied().unwrap_or_else(|| ToolSlot::simple(1));
+            if sr_ctx.enabled {
+                sr_ctx.emit_header(lines, LatheDialectKind::Okuma, mv, slot, tn, false);
+                modal.reset();
+            }
             for hook in &machine.hooks.tool_change_prefix_lines {
                 lines.push(hook.clone());
             }
-            let tn = mv.tool_name.as_deref().unwrap_or("TOOL");
-            let slot = station_map.get(tn).copied().unwrap_or_else(|| ToolSlot::simple(1));
             let st = slot.tool_number;
             let off = slot.h_offset();
             // Native 6-digit Okuma OSP-L tool word: T<TNRC><Station><Offset>
             lines.push(format!("T{off:02}{st:02}{off:02} ({})", comment(tn)));
             modal.reset();
+            sr_ctx.has_active_tool = true;
+            if sr_ctx.prove_mode {
+                sr_ctx.need_prove_approach = true;
+            }
         }
         "spindle" => {
             if mv.spindle_dir.as_deref() == Some("stop") {
@@ -1946,6 +2254,7 @@ fn emit_lathe_move_okuma(
             let reason = mv.meta["reason"].as_str().unwrap_or("OPERATOR ACTION");
             lines.push(format!("M00 ({})", ref_comment(reason)));
             modal.reset();
+            sr_ctx.pending_stage_boundary = true;
         }
         "optional_stop" => {
             modal.restore_per_rev(lines, "G95");
@@ -1984,11 +2293,14 @@ fn emit_lathe_move_okuma(
         }
         "tailstock" => {
             emit_tailstock_move(lines, mv, machine, modal, opts, "G95", false);
+            sr_ctx.pending_stage_boundary = true;
         }
         "rapid" => {
+            sr_ctx.maybe_emit_prove_approach(lines, mv, false);
             emit_modal_rapid(lines, mv, modal);
         }
         "linear" => {
+            sr_ctx.maybe_emit_prove_approach(lines, mv, false);
             modal.ensure_feed_mode(lines, mv.feed_mode.as_deref(), "G94", "G95");
             emit_modal_linear(lines, mv, modal);
         }
