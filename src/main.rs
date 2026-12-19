@@ -17,6 +17,7 @@ fn print_usage() {
     eprintln!(
         "Usage:\n\
          \x20 clearnc <validate|compile|certify|inspect|trace|simulate> <file.cnc> [--controller|--machine NAME] [--certifier PATH] [--line N] [--strict] [--prove] [--safe-restart] [--setup-card] [--tool-setup] [--resolution standard|high|ultra] [--json]\n\
+         \x20 clearnc verify-nc <file.nc> --controller <id> --tools <tools.json> --stock <stock.json> [--fixtures <fixtures.json>] [--work-offsets <offsets.json>] [--flavor mill_3axis|lathe] [--resolution standard|high|ultra] [--json]\n\
          \x20 clearnc setup-card <file.cnc> [--format md|json|text] [--machine|--controller NAME] [--prove] [--safe-restart]\n\
          \x20 clearnc schema\n\
          \x20 clearnc examples-json [--examples-dir examples]\n\
@@ -203,10 +204,30 @@ fn main() -> ExitCode {
     let mut emit_setup_card = false;
     let mut include_all_tool_setup = false;
     let mut output_format: Option<&str> = None;
+    let mut tools_json_path: Option<&str> = None;
+    let mut stock_json_path: Option<&str> = None;
+    let mut fixtures_json_path: Option<&str> = None;
+    let mut work_offsets_json_path: Option<&str> = None;
+    let mut flavor_opt: Option<&str> = None;
     let mut i = 1;
     while i < args.len() {
         if (args[i] == "--controller" || args[i] == "--machine") && i + 1 < args.len() {
             controller = Some(args[i + 1].as_str());
+            i += 2;
+        } else if args[i] == "--tools" && i + 1 < args.len() {
+            tools_json_path = Some(args[i + 1].as_str());
+            i += 2;
+        } else if args[i] == "--stock" && i + 1 < args.len() {
+            stock_json_path = Some(args[i + 1].as_str());
+            i += 2;
+        } else if args[i] == "--fixtures" && i + 1 < args.len() {
+            fixtures_json_path = Some(args[i + 1].as_str());
+            i += 2;
+        } else if args[i] == "--work-offsets" && i + 1 < args.len() {
+            work_offsets_json_path = Some(args[i + 1].as_str());
+            i += 2;
+        } else if args[i] == "--flavor" && i + 1 < args.len() {
+            flavor_opt = Some(args[i + 1].as_str());
             i += 2;
         } else if args[i] == "--format" && i + 1 < args.len() {
             output_format = Some(args[i + 1].as_str());
@@ -617,6 +638,134 @@ fn main() -> ExitCode {
                 ExitCode::SUCCESS
             } else {
                 eprintln!("No step mapped for G-code line {ln}");
+                ExitCode::FAILURE
+            }
+        }
+        "verify-nc" => {
+            use clearnc::gcode_verify::{
+                verify_external_nc, ExternalFixtureSpec, ExternalNcVerifyRequest,
+                ExternalStockSpec, ExternalToolOffset,
+            };
+            let tools: Vec<ExternalToolOffset> = if let Some(tp) = tools_json_path {
+                let raw = match fs::read_to_string(tp) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("Failed to read --tools {tp}: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                if let Ok(vec) = serde_json::from_str::<Vec<ExternalToolOffset>>(&raw) {
+                    vec
+                } else {
+                    #[derive(serde::Deserialize)]
+                    struct ToolsWrap {
+                        tools: Vec<ExternalToolOffset>,
+                    }
+                    match serde_json::from_str::<ToolsWrap>(&raw) {
+                        Ok(w) => w.tools,
+                        Err(e) => {
+                            eprintln!("Invalid --tools JSON in {tp}: {e}");
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                }
+            } else {
+                Vec::new()
+            };
+            let stock: ExternalStockSpec = if let Some(sp) = stock_json_path {
+                let raw = match fs::read_to_string(sp) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("Failed to read --stock {sp}: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                match serde_json::from_str(&raw) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("Invalid --stock JSON in {sp}: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                ExternalStockSpec::default()
+            };
+            let fixtures: Option<ExternalFixtureSpec> = if let Some(fp) = fixtures_json_path {
+                let raw = match fs::read_to_string(fp) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("Failed to read --fixtures {fp}: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                match serde_json::from_str(&raw) {
+                    Ok(f) => Some(f),
+                    Err(e) => {
+                        eprintln!("Invalid --fixtures JSON in {fp}: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                None
+            };
+            let work_offsets = if let Some(wp) = work_offsets_json_path {
+                let raw = match fs::read_to_string(wp) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("Failed to read --work-offsets {wp}: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                match serde_json::from_str(&raw) {
+                    Ok(w) => Some(w),
+                    Err(e) => {
+                        eprintln!("Invalid --work-offsets JSON in {wp}: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                None
+            };
+            let req = ExternalNcVerifyRequest {
+                gcode: source,
+                controller: controller.unwrap_or("fanuc_mill").to_string(),
+                flavor: flavor_opt.unwrap_or("").to_string(),
+                stock,
+                tools,
+                fixtures,
+                work_offsets,
+                resolution: resolution.map(str::to_string),
+                initial_vars: None,
+                max_emu_steps: None,
+            };
+            let report = verify_external_nc(&req);
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into())
+                );
+            } else {
+                println!(
+                    "NC Verify: {} ({}, {}) — {} emulated block(s), {} move(s), {} error(s), {} warning(s), {} collision(s)",
+                    if report.ok { "PASS" } else { "FAIL" },
+                    report.controller,
+                    report.flavor,
+                    report.emulated_blocks,
+                    report.replayed_moves,
+                    report.error_count,
+                    report.warning_count,
+                    report.sim_collisions_total
+                );
+                for iss in &report.issues {
+                    println!("  [{}] L{}: {}", iss.code, iss.gcode_line, iss.message);
+                    if let Some(ref h) = iss.hint {
+                        println!("    hint: {h}");
+                    }
+                }
+            }
+            if report.ok {
+                ExitCode::SUCCESS
+            } else {
                 ExitCode::FAILURE
             }
         }

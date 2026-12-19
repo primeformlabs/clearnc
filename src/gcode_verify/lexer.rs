@@ -357,10 +357,32 @@ pub fn parse_gcode_line_with_syntax(
         return pl;
     }
 
-    // Macro B variable assignment (`#101=...`, `#3006=1`) or conditional (`IF [...] THEN ...`)
-    if code_trim.starts_with('#')
-        || code_trim.to_ascii_uppercase().starts_with("IF ")
-        || code_trim.to_ascii_uppercase().starts_with("IF[")
+    // Macro B variable assignment (`#101=...`, `#3006=1`), conditional (`IF [...] ...`),
+    // or loop/jump (`WHILE [...] DO k`, `END k`, `GOTO n`), optionally preceded by `N<seq>`.
+    let macro_head = {
+        let mut s = code_trim;
+        let b = s.as_bytes();
+        if !b.is_empty() && (b[0] == b'N' || b[0] == b'n') {
+            let mut k = 1usize;
+            while k < b.len() && b[k].is_ascii_digit() {
+                k += 1;
+            }
+            if k > 1 && (k == b.len() || b[k].is_ascii_whitespace()) {
+                s = s[k..].trim_start();
+            }
+        }
+        s
+    };
+    let macro_up = macro_head.to_ascii_uppercase();
+    if macro_head.starts_with('#')
+        || macro_up.starts_with("IF ")
+        || macro_up.starts_with("IF[")
+        || macro_up.starts_with("WHILE ")
+        || macro_up.starts_with("WHILE[")
+        || macro_up.starts_with("GOTO ")
+        || (macro_up.starts_with("GOTO") && macro_up[4..].bytes().all(|b| b.is_ascii_digit()) && macro_up.len() > 4)
+        || macro_up.starts_with("END ")
+        || (macro_up.starts_with("END") && macro_up[3..].bytes().all(|b| b.is_ascii_digit()) && macro_up.len() > 3)
     {
         pl.is_macro_b = true;
         return pl;
@@ -557,27 +579,83 @@ pub fn parse_gcode_line_with_syntax(
             }
         }
 
-        // Allow Macro B variable reference on an address word (e.g., `X#101`, `R#189`)
-        if idx < bytes.len() && bytes[idx] == b'#' {
-            idx += 1;
-            let var_start = idx;
-            while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+        // Allow Macro B variable/expression reference on an address word (`X#101`, `X-#101`, `X[#101+5.]`, `X-[#101]`)
+        let has_signed_macro = idx + 1 < bytes.len()
+            && (bytes[idx] == b'-' || bytes[idx] == b'+')
+            && (bytes[idx + 1] == b'#' || bytes[idx + 1] == b'[');
+        if idx < bytes.len() && (bytes[idx] == b'#' || bytes[idx] == b'[' || has_signed_macro) {
+            if has_signed_macro {
                 idx += 1;
             }
-            if idx == var_start {
-                issues.push(GcodeVerifyIssue {
-                    code: "CNC-GC01".into(),
-                    severity: Severity::Error,
-                    rule: "gcode_syntax_error".into(),
-                    program_key: program_key.into(),
-                    gcode_line: line_no,
-                    message: format!("Malformed Macro B variable reference on '{letter}#'."),
-                    hint: None,
-                    setup_index,
-                    source_line: None,
-                });
-            } else {
-                pl.has_macro_ref = true;
+            if bytes[idx] == b'#' {
+                idx += 1;
+                if idx < bytes.len() && bytes[idx] == b'[' {
+                    let mut depth = 0i32;
+                    while idx < bytes.len() {
+                        if bytes[idx] == b'[' {
+                            depth += 1;
+                        } else if bytes[idx] == b']' {
+                            depth -= 1;
+                            if depth == 0 {
+                                idx += 1;
+                                break;
+                            }
+                        }
+                        idx += 1;
+                    }
+                    pl.has_macro_ref = true;
+                } else {
+                    let var_start = idx;
+                    while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+                        idx += 1;
+                    }
+                    if idx == var_start {
+                        issues.push(GcodeVerifyIssue {
+                            code: "CNC-GC01".into(),
+                            severity: Severity::Error,
+                            rule: "gcode_syntax_error".into(),
+                            program_key: program_key.into(),
+                            gcode_line: line_no,
+                            message: format!("Malformed Macro B variable reference on '{letter}#'."),
+                            hint: None,
+                            setup_index,
+                            source_line: None,
+                        });
+                    } else {
+                        pl.has_macro_ref = true;
+                    }
+                }
+            } else if bytes[idx] == b'[' {
+                let mut depth = 0i32;
+                let mut closed = false;
+                while idx < bytes.len() {
+                    if bytes[idx] == b'[' {
+                        depth += 1;
+                    } else if bytes[idx] == b']' {
+                        depth -= 1;
+                        if depth == 0 {
+                            idx += 1;
+                            closed = true;
+                            break;
+                        }
+                    }
+                    idx += 1;
+                }
+                if !closed {
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC01".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_syntax_error".into(),
+                        program_key: program_key.into(),
+                        gcode_line: line_no,
+                        message: format!("Unclosed Macro B bracket expression '[' on '{letter}'."),
+                        hint: None,
+                        setup_index,
+                        source_line: None,
+                    });
+                } else {
+                    pl.has_macro_ref = true;
+                }
             }
             continue;
         }

@@ -15,8 +15,10 @@ use crate::simulate::{simulate_program_with_resolution, SimResolution, Simulatio
 use crate::units::Dimension;
 use crate::CompiledGcode;
 
+use super::control_emu::EmulatedBlock;
+use super::external::ControllerOffsetTable;
 use super::fast_sim::{try_build_fast_gcode_simulation, ReplayFastPathFlags};
-use super::lexer::{parse_gcode_line_with_syntax, DialectSyntax};
+use super::lexer::{parse_gcode_line_with_syntax, DialectSyntax, ParsedLine};
 use super::{
     build_compare_summary, build_slot_map, count_plan_cutting_moves, finalize_report, fmt_modal,
     is_cutting_seg_kind, parse_setup_key, parse_soft_jaw_key, parse_step_comment,
@@ -727,6 +729,54 @@ pub(crate) fn verify_mill_gcode_with_plan_sim(
     )
 }
 
+struct MillParsedItem {
+    line_no: usize,
+    raw: String,
+    pl: ParsedLine,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn replay_and_verify_mill_blocks(
+    program_key: &str,
+    blocks: &[EmulatedBlock],
+    total_source_lines: usize,
+    controller: &str,
+    setup_idx: usize,
+    prog: &ExpandedProgram,
+    exp_setup: Option<&ExpandedSetup>,
+    expected_setup: Option<&SetupMotion>,
+    slot_map: &HashMap<String, ToolSlot>,
+    all_tool_names: &[String],
+    opts: &Mill3PostOptions,
+    offset_table: Option<&ControllerOffsetTable>,
+    is_external: bool,
+) -> (GcodeProgramSummary, Vec<GcodeVerifyIssue>, Vec<GcodeDivergence>, SetupMotion) {
+    let items: Vec<MillParsedItem> = blocks
+        .iter()
+        .map(|b| MillParsedItem {
+            line_no: b.source_gcode_line,
+            raw: b.rendered_line.clone(),
+            pl: b.parsed.clone(),
+        })
+        .collect();
+    let (summary, issues, divs, sm, _flags) = replay_and_verify_mill_items(
+        program_key,
+        &items,
+        total_source_lines.max(1),
+        controller,
+        setup_idx,
+        prog,
+        exp_setup,
+        expected_setup,
+        slot_map,
+        all_tool_names,
+        opts,
+        offset_table,
+        is_external,
+    );
+    (summary, issues, divs, sm)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn replay_and_verify_mill_setup(
     program_key: &str,
@@ -747,8 +797,90 @@ fn replay_and_verify_mill_setup(
     ReplayFastPathFlags,
 ) {
     let mut issues: Vec<GcodeVerifyIssue> = Vec::new();
-    let mut divergences: Vec<GcodeDivergence> = Vec::new();
+    let machine_profile = crate::machines::resolve_machine(controller);
+    let dialect = machine_profile
+        .as_ref()
+        .map(|m| m.dialect)
+        .unwrap_or(ControllerDialect::MitsubishiM80);
+    let syntax = DialectSyntax::from_dialect(dialect);
     let lines: Vec<&str> = nc_text.lines().collect();
+    let items: Vec<MillParsedItem> = lines
+        .iter()
+        .enumerate()
+        .map(|(idx0, raw)| {
+            let line_no = idx0 + 1;
+            let pl = parse_gcode_line_with_syntax(
+                line_no,
+                raw,
+                program_key,
+                Some(setup_idx),
+                syntax,
+                &mut issues,
+            );
+            MillParsedItem {
+                line_no,
+                raw: (*raw).to_string(),
+                pl,
+            }
+        })
+        .collect();
+    let (summary, mut replay_issues, divs, sm, flags) = replay_and_verify_mill_items(
+        program_key,
+        &items,
+        lines.len(),
+        controller,
+        setup_idx,
+        prog,
+        exp_setup,
+        expected_setup,
+        slot_map,
+        all_tool_names,
+        opts,
+        None,
+        false,
+    );
+    issues.append(&mut replay_issues);
+    let mut summary = summary;
+    summary.modal_errors = issues
+        .iter()
+        .filter(|i| i.severity == Severity::Error && i.code != "CNC-GC04")
+        .count();
+    summary.ok = summary.modal_errors == 0 && summary.equivalence_errors == 0;
+    (summary, issues, divs, sm, flags)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn replay_and_verify_mill_items(
+    program_key: &str,
+    items: &[MillParsedItem],
+    total_source_lines: usize,
+    controller: &str,
+    setup_idx: usize,
+    prog: &ExpandedProgram,
+    exp_setup: Option<&ExpandedSetup>,
+    expected_setup: Option<&SetupMotion>,
+    slot_map: &HashMap<String, ToolSlot>,
+    all_tool_names: &[String],
+    opts: &Mill3PostOptions,
+    offset_table: Option<&ControllerOffsetTable>,
+    is_external: bool,
+) -> (
+    GcodeProgramSummary,
+    Vec<GcodeVerifyIssue>,
+    Vec<GcodeDivergence>,
+    SetupMotion,
+    ReplayFastPathFlags,
+) {
+    let mut issues: Vec<GcodeVerifyIssue> = Vec::new();
+    let mut divergences: Vec<GcodeDivergence> = Vec::new();
+    // Reconstruct the raw program text for the controller-compliance audit. The parsed
+    // items retain their original source lines, so line numbers stay aligned whether we
+    // came from a compiler-emitted program or an externally emulated one.
+    let nc_text = items
+        .iter()
+        .map(|it| it.raw.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
 
     let expected_m00_moves: Vec<&Move> = expected_setup
         .map(|s| {
@@ -813,8 +945,8 @@ fn replay_and_verify_mill_setup(
     let mut saw_siemens_header = false;
     let mut saw_okuma_header = false;
     let mut saw_m30 = false;
-    let mut plane_g17 = false;
-    let mut abs_g90 = false;
+    let mut plane_g17 = is_external;
+    let mut abs_g90 = is_external;
     let mut initial_work_offset: Option<String> = None;
     let mut active_work_offset: Option<String> = None;
     let mut observed_work_offsets: Vec<String> = Vec::new();
@@ -843,6 +975,7 @@ fn replay_and_verify_mill_setup(
     let mut okuma_g71_z: Option<f64> = None;
     let mut okuma_m53_active = false;
     let mut z_at_home = false;
+    let mut any_non_home_z = false;
 
     // G41/G42/G40 + D cutter-radius compensation replay state
     let mut crc_side: i8 = 0; // 0 = G40, +1 = G41 (left), -1 = G42 (right)
@@ -863,7 +996,7 @@ fn replay_and_verify_mill_setup(
     let is_brother = dialect == ControllerDialect::BrotherSpeedio;
     let is_okuma = dialect == ControllerDialect::OkumaOsp;
     // Okuma OSP defaults to machine parameter mm (G21 is optional on OSP-P300M/P500)
-    let mut metric_g21 = is_okuma;
+    let mut metric_g21 = is_okuma || is_external;
     let smoothing_lbl = match dialect {
         ControllerDialect::MazakEia => "G05 P2",
         ControllerDialect::Siemens840d => "CYCLE832",
@@ -872,11 +1005,11 @@ fn replay_and_verify_mill_setup(
         ControllerDialect::OkumaOsp => "G131 Super-NURBS",
         _ => "G05 / G05.1",
     };
-    let syntax = DialectSyntax::from_dialect(dialect);
-    let require_g52_cancel = machine_profile
-        .as_ref()
-        .map(|m| m.options.emit_g52_reset)
-        .unwrap_or(controller == "mitsubishi_m80");
+    let require_g52_cancel = !is_external
+        && machine_profile
+            .as_ref()
+            .map(|m| m.options.emit_g52_reset)
+            .unwrap_or(controller == "mitsubishi_m80");
     let tap_style = machine_profile
         .as_ref()
         .map(|m| m.options.rigid_tap_style)
@@ -898,16 +1031,10 @@ fn replay_and_verify_mill_setup(
     let mut events: Vec<MillReplayEvent> = Vec::new();
     let mut sim_moves: Vec<Move> = Vec::new();
 
-    for (idx0, raw) in lines.iter().enumerate() {
-        let line_no = idx0 + 1;
-        let pl = parse_gcode_line_with_syntax(
-            line_no,
-            raw,
-            program_key,
-            Some(setup_idx),
-            syntax,
-            &mut issues,
-        );
+    for item in items {
+        let line_no = item.line_no;
+        let raw = item.raw.as_str();
+        let pl = &item.pl;
 
         if let Some((si, st)) = parse_step_comment(&pl.comments) {
             cur_step_index = si;
@@ -1266,7 +1393,7 @@ fn replay_and_verify_mill_setup(
                     source_line: None,
                 });
             }
-            if active_g52.iter().any(|&v| v.abs() > 1e-4) {
+            if !is_external && active_g52.iter().any(|&v| v.abs() > 1e-4) {
                 issues.push(GcodeVerifyIssue {
                     code: "CNC-GC02".into(),
                     severity: Severity::Error,
@@ -1295,7 +1422,7 @@ fn replay_and_verify_mill_setup(
             if spindle_on {
                 issues.push(GcodeVerifyIssue {
                     code: "CNC-GC02".into(),
-                    severity: Severity::Error,
+                    severity: if is_external { Severity::Warning } else { Severity::Error },
                     rule: "gcode_unsafe_modal_state".into(),
                     program_key: program_key.into(),
                     gcode_line: line_no,
@@ -1857,6 +1984,7 @@ fn replay_and_verify_mill_setup(
                     cur_y = ny;
                     cur_z = nz;
                     z_at_home = false;
+                    any_non_home_z = true;
                     events.push(MillReplayEvent::ProbeMove {
                         line: line_no,
                         x: nx,
@@ -1984,6 +2112,21 @@ fn replay_and_verify_mill_setup(
             if !is_siemens && !is_okuma {
                 if let Some(h) = pl.h.filter(|&v| v > 0) {
                     h_active = true;
+                    if let Some(tbl) = offset_table {
+                        if !tbl.h_lengths_mm.is_empty() && !tbl.h_lengths_mm.contains_key(&(h as usize)) {
+                            issues.push(GcodeVerifyIssue {
+                                code: "CNC-GC02".into(),
+                                severity: Severity::Error,
+                                rule: "gcode_missing_tool_offset".into(),
+                                program_key: program_key.into(),
+                                gcode_line: line_no,
+                                message: format!("G43 H{h:02} length offset is not defined in controller offset table."),
+                                hint: Some("Add a matching H offset entry in the external tool table.".into()),
+                                setup_index: Some(setup_idx),
+                                source_line: None,
+                            });
+                        }
+                    }
                     if let Some(MillReplayEvent::ToolChange { h: ev_h, .. }) = events
                         .iter_mut()
                         .rev()
@@ -1993,7 +2136,7 @@ fn replay_and_verify_mill_setup(
                             *ev_h = Some(h as usize);
                         }
                     }
-                    if pl.z.is_none() {
+                    if pl.z.is_none() && (!is_external || dialect == ControllerDialect::MitsubishiM80) {
                         issues.push(GcodeVerifyIssue {
                             code: "CNC-GC02".into(),
                             severity: Severity::Error,
@@ -2079,7 +2222,9 @@ fn replay_and_verify_mill_setup(
                 } else {
                     h_active = false;
                 }
-                active_tool_name = resolve_tool_name_slot(t_num, &pl.comments, slot_map, all_tool_names);
+                active_tool_name = offset_table
+                    .and_then(|tbl| tbl.t_tool_names.get(&t_num).cloned())
+                    .or_else(|| resolve_tool_name_slot(t_num, &pl.comments, slot_map, all_tool_names));
                 events.push(MillReplayEvent::ToolChange {
                     line: line_no,
                     t: t_num,
@@ -2148,6 +2293,19 @@ fn replay_and_verify_mill_setup(
 
         // M06 tool change
         if pl.has_m(6) {
+            if probe_active {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_unsafe_modal_state".into(),
+                    program_key: program_key.into(),
+                    gcode_line: line_no,
+                    message: "Tool change M06 issued while touch probe remained active (missing G65 P9833).".into(),
+                    hint: Some("Switch off probe with G65 P9833 before M06 tool change.".into()),
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            }
             if g68_active {
                 issues.push(GcodeVerifyIssue {
                     code: "CNC-GC02".into(),
@@ -2188,7 +2346,9 @@ fn replay_and_verify_mill_setup(
                     source_line: None,
                 });
             }
-            if !z_at_home {
+            let allow_initial_external_atc =
+                is_external && active_tool_t.is_none() && !any_non_home_z;
+            if !z_at_home && !allow_initial_external_atc {
                 let retract_hint = if is_siemens {
                     "SUPA G00 Z0. D0"
                 } else if is_okuma {
@@ -2242,7 +2402,9 @@ fn replay_and_verify_mill_setup(
                         }
                     }
                 }
-                active_tool_name = resolve_tool_name_slot(t_num, &pl.comments, slot_map, all_tool_names);
+                active_tool_name = offset_table
+                    .and_then(|tbl| tbl.t_tool_names.get(&t_num).cloned())
+                    .or_else(|| resolve_tool_name_slot(t_num, &pl.comments, slot_map, all_tool_names));
                 events.push(MillReplayEvent::ToolChange {
                     line: line_no,
                     t: t_num,
@@ -3405,6 +3567,23 @@ fn replay_and_verify_mill_setup(
 
             if pl.z.is_some() {
                 z_at_home = false;
+                any_non_home_z = true;
+            }
+
+            if mode == 0 && probe_active && pl.z.is_some() && next_z < cur_z - 1e-4 {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "probe_unprotected_rapid_plunge".into(),
+                    program_key: program_key.into(),
+                    gcode_line: line_no,
+                    message: format!(
+                        "Unprotected G00 rapid Z plunge ({cur_z:.3} -> {next_z:.3}mm) while touch probe is active!"
+                    ),
+                    hint: Some("Use G65 P9810 protected positioning or switch probe off (G65 P9833) first.".into()),
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
             }
 
             if mode != 0 {
@@ -3616,7 +3795,29 @@ fn replay_and_verify_mill_setup(
                 }
 
                 let resolve_crc_radius = |d_reg: Option<usize>| -> f64 {
-                    // 1. Explicit REF header annotation (`WEAR ... START D=0.000` vs `CTRL ... SET R=...`)
+                    if d_reg == Some(0) {
+                        return 0.0;
+                    }
+                    // 1. Explicit external ControllerOffsetTable FIRST (decoupled from REF comments)
+                    if let Some(tbl) = offset_table {
+                        if let Some(d_num) = d_reg {
+                            if let Some(&r_ext) = tbl.d_radii_mm.get(&d_num) {
+                                return r_ext.max(0.0);
+                            }
+                        }
+                        if let Some(tn) = active_tool_name.as_deref() {
+                            if let Some(r_ext) = tbl
+                                .t_tool_names
+                                .iter()
+                                .find(|(_, n)| n.eq_ignore_ascii_case(tn))
+                                .and_then(|(t_num, _)| tbl.d_radii_mm.get(t_num).copied())
+                            {
+                                return r_ext.max(0.0);
+                            }
+                        }
+                        return tool_r.max(0.0);
+                    }
+                    // 2. Fallback to ClearNC REF header annotation when no external table is provided
                     if let Some(d_num) = d_reg {
                         if let Some(&r_ref) = ref_d_offsets.get(&d_num) {
                             return r_ref;
@@ -3692,6 +3893,21 @@ fn replay_and_verify_mill_setup(
 
                 match line_crc_cmd {
                     Some(new_side) if new_side != 0 => {
+                        if let (Some(tbl), Some(d_num)) = (offset_table, crc_d_reg) {
+                            if d_num > 0 && !tbl.d_radii_mm.is_empty() && !tbl.d_radii_mm.contains_key(&d_num) {
+                                issues.push(GcodeVerifyIssue {
+                                    code: "CNC-GC02".into(),
+                                    severity: Severity::Error,
+                                    rule: "gcode_missing_tool_offset".into(),
+                                    program_key: program_key.into(),
+                                    gcode_line: line_no,
+                                    message: format!("G41/G42 D{d_num:02} diameter offset is not defined in controller offset table."),
+                                    hint: Some("Add a matching D offset entry in the external tool table.".into()),
+                                    setup_index: Some(setup_idx),
+                                    source_line: None,
+                                });
+                            }
+                        }
                         if crc_side != 0 && crc_side != new_side {
                             flush_crc_span(&mut crc_span, &mut sim_moves);
                         }
@@ -3743,64 +3959,95 @@ fn replay_and_verify_mill_setup(
 
     flush_crc_span(&mut crc_span, &mut sim_moves);
 
-    if is_siemens {
-        if !saw_siemens_header && !saw_o {
+    if !is_external {
+        if is_siemens {
+            if !saw_siemens_header && !saw_o {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC01".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_syntax_error".into(),
+                    program_key: program_key.into(),
+                    gcode_line: 1,
+                    message: "Siemens SINUMERIK program is missing a '%_N_..._MPF' or ';' header.".into(),
+                    hint: None,
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            }
+        } else if is_okuma {
+            if !saw_okuma_header && !saw_o {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC01".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_syntax_error".into(),
+                    program_key: program_key.into(),
+                    gcode_line: 1,
+                    message: "Okuma OSP program is missing a '$<NAME>.MIN%' or O<number> header.".into(),
+                    hint: None,
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            }
+        } else if !saw_o {
             issues.push(GcodeVerifyIssue {
                 code: "CNC-GC01".into(),
                 severity: Severity::Error,
                 rule: "gcode_syntax_error".into(),
                 program_key: program_key.into(),
                 gcode_line: 1,
-                message: "Siemens SINUMERIK program is missing a '%_N_..._MPF' or ';' header.".into(),
+                message: "G-code program is missing an O<number> program header.".into(),
                 hint: None,
                 setup_index: Some(setup_idx),
                 source_line: None,
             });
         }
-    } else if is_okuma {
-        if !saw_okuma_header && !saw_o {
-            issues.push(GcodeVerifyIssue {
-                code: "CNC-GC01".into(),
-                severity: Severity::Error,
-                rule: "gcode_syntax_error".into(),
-                program_key: program_key.into(),
-                gcode_line: 1,
-                message: "Okuma OSP program is missing a '$<NAME>.MIN%' or O<number> header.".into(),
-                hint: None,
-                setup_index: Some(setup_idx),
-                source_line: None,
-            });
-        }
-    } else if !saw_o {
-        issues.push(GcodeVerifyIssue {
-            code: "CNC-GC01".into(),
-            severity: Severity::Error,
-            rule: "gcode_syntax_error".into(),
-            program_key: program_key.into(),
-            gcode_line: 1,
-            message: "G-code program is missing an O<number> program header.".into(),
-            hint: None,
-            setup_index: Some(setup_idx),
-            source_line: None,
-        });
     }
     if !saw_m30 {
         let end_code = if is_okuma { "M02" } else { "M30" };
-        issues.push(GcodeVerifyIssue {
-            code: "CNC-GC01".into(),
-            severity: Severity::Error,
-            rule: "gcode_syntax_error".into(),
-            program_key: program_key.into(),
-            gcode_line: lines.len().max(1),
-            message: format!("G-code program is missing an {end_code} program-end block."),
-            hint: None,
-            setup_index: Some(setup_idx),
-            source_line: None,
-        });
+        if is_external {
+            if probe_active {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_unsafe_modal_state".into(),
+                    program_key: program_key.into(),
+                    gcode_line: total_source_lines.max(1),
+                    message: "Program ended while touch probe remained active (missing G65 P9833).".into(),
+                    hint: Some("Switch off probe with G65 P9833 before program end.".into()),
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            }
+            if g68_active {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_unsafe_modal_state".into(),
+                    program_key: program_key.into(),
+                    gcode_line: total_source_lines.max(1),
+                    message: "Active G68 coordinate rotation was not cancelled with G69 before program end.".into(),
+                    hint: Some("Cancel G68 rotation with G69 before program end.".into()),
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            }
+        } else {
+            issues.push(GcodeVerifyIssue {
+                code: "CNC-GC01".into(),
+                severity: Severity::Error,
+                rule: "gcode_syntax_error".into(),
+                program_key: program_key.into(),
+                gcode_line: total_source_lines.max(1),
+                message: format!("G-code program is missing an {end_code} program-end block."),
+                hint: None,
+                setup_index: Some(setup_idx),
+                source_line: None,
+            });
+        }
     }
 
     super::append_controller_compliance_issues(
-        nc_text,
+        &nc_text,
         dialect,
         program_key,
         Some(setup_idx),
@@ -3925,7 +4172,7 @@ fn replay_and_verify_mill_setup(
         kind: "mill_setup".into(),
         setup_index: Some(setup_idx),
         ok: modal_errors == 0 && equivalence_errors == 0,
-        total_lines: lines.len(),
+        total_lines: total_source_lines,
         replayed_moves: events.len(),
         modal_errors,
         equivalence_errors,
