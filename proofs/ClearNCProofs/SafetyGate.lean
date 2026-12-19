@@ -991,6 +991,7 @@ structure Block where
   siemensCycleDepth : Option Micron := none
   transOn           : Bool := false
   transOff          : Bool := false
+  isStageSwap       : Bool := false
   unknownCmds       : List String := []
   deriving Repr, DecidableEq
 
@@ -2227,10 +2228,38 @@ structure Mill3Config where
   plungeMarginZ : Micron := 500      -- Minimum air gap above uncut/cleared Z on vertical Z rapids (um)
   stockTopZ     : Micron             -- Initial uncut stock top Z (um, typically 0)
   viseJawTopZ   : Micron             -- Global vise/table keep-out Z ceiling (rapids must stay > viseJawTopZ)
-  keepOuts      : List KeepOutBox := []
-  holderRad     : Micron := 0        -- Stepped tool-holder radius (um; 0 = disabled)
-  fluteLen      : Micron := 0        -- Flute/neck clearance length below holder (um; 0 = disabled)
+  keepOuts       : List KeepOutBox := []
+  stageKeepOuts  : List (List KeepOutBox) := [] -- Per-stage active keep-out boxes (indexed by `stageIdx`)
+  baseClearanceZ : Option Micron := none        -- Optional lowered clearance plane after final stage faces down to `stockTopZ`
+  holderRad      : Micron := 0                  -- Stepped tool-holder radius (um; 0 = disabled)
+  fluteLen       : Micron := 0                  -- Flute/neck clearance length below holder (um; 0 = disabled)
   deriving Repr, DecidableEq
+
+/-- Active 3D keep-out boxes for the current workholding `stageIdx`:
+    combines global `cfg.keepOuts` with the active stage's keep-outs `cfg.stageKeepOuts[stageIdx]?`.
+    When `cfg.stageKeepOuts = []` (legacy single-stage `--keep-out`), reduces identically to `cfg.keepOuts`. -/
+def Mill3Config.activeKeepOuts (cfg : Mill3Config) (stageIdx : Nat) : List KeepOutBox :=
+  cfg.keepOuts ++ (cfg.stageKeepOuts[stageIdx]?.getD [])
+
+@[simp]
+theorem Mill3Config.activeKeepOuts_of_nil (cfg : Mill3Config) (stageIdx : Nat)
+    (h : cfg.stageKeepOuts = []) :
+    cfg.activeKeepOuts stageIdx = cfg.keepOuts := by
+  unfold Mill3Config.activeKeepOuts
+  rw [h]
+  simp
+
+/-- Active lateral rapid clearance plane for the current workholding stage:
+    when `cfg.baseClearanceZ = some baseZ`, lowers from raised `cfg.clearanceZ` to `baseZ`
+    once the final workholding stage has cut down to `≤ cfg.stockTopZ`. -/
+def Mill3Config.activeClearanceZ (cfg : Mill3Config) (stageIdx : Nat) (stageDeepestCutZ : Micron) : Micron :=
+  match cfg.baseClearanceZ with
+  | some baseZ =>
+    if decide (stageIdx + 1 ≥ cfg.stageKeepOuts.length) && decide (stageDeepestCutZ ≤ cfg.stockTopZ) then
+      baseZ
+    else
+      cfg.clearanceZ
+  | none => cfg.clearanceZ
 
 /-- Default Mitsubishi M80 3-axis VMC profile matching `src/machines/mill3.rs`. -/
 def defaultMill3Config : Mill3Config := {
@@ -2269,6 +2298,8 @@ structure Mill3State where
   curY             : Micron
   curZ             : Micron
   deepestCutZ      : Micron        -- Deepest Z already machined (initialized to stockTopZ)
+  stageIdx         : Nat := 0      -- Active workholding stage index (advances on M00 clamp-swap boundaries)
+  stageDeepestCutZ : Micron := 0   -- Deepest Z machined within the current workholding stage
   hasEnded         : Bool
   deriving Repr, DecidableEq
 
@@ -2297,6 +2328,8 @@ def Mill3State.initial (cfg : Mill3Config) : Mill3State := {
   curY             := 0
   curZ             := cfg.retractZ
   deepestCutZ      := cfg.stockTopZ
+  stageIdx         := 0
+  stageDeepestCutZ := cfg.retractZ
   hasEnded         := false
 }
 
@@ -2426,6 +2459,9 @@ def stepMill3 (cfg : Mill3Config) (st : Mill3State) (b : Block) : Mill3State :=
     else
       (st.siemensMcallKind, st.siemensMcallZ)
   let motionMode0 := effectiveMotionMode st.motionMode b
+  let stageSwapNow := b.hasM 0 && b.isStageSwap && decide (st.stageIdx + 1 < cfg.stageKeepOuts.length)
+  let stageIdx' := if stageSwapNow then st.stageIdx + 1 else st.stageIdx
+  let stageDeepestBase := if stageSwapNow then cfg.retractZ else st.stageDeepestCutZ
 
   if isMill3EndBlock b then
     { st with
@@ -2435,6 +2471,7 @@ def stepMill3 (cfg : Mill3Config) (st : Mill3State) (b : Block) : Mill3State :=
       g68Active := g68Active', transActive := transActive', workOffset := workOffset',
       inCannedCycle := inCanned', cannedKind := cannedKind',
       siemensMcallKind := siemensMcallKind', siemensMcallZ := siemensMcallZ',
+      stageIdx := stageIdx', stageDeepestCutZ := stageDeepestBase,
       hasEnded := true }
   else if isMill3HomeBlock b then
     let zHome' := if b.z.isSome || b.hasG 30 || b.supa then true else st.zAtHome
@@ -2446,6 +2483,7 @@ def stepMill3 (cfg : Mill3Config) (st : Mill3State) (b : Block) : Mill3State :=
       g68Active := g68Active', transActive := transActive', workOffset := workOffset',
       inCannedCycle := inCanned', cannedKind := cannedKind',
       siemensMcallKind := siemensMcallKind', siemensMcallZ := siemensMcallZ',
+      stageIdx := stageIdx', stageDeepestCutZ := stageDeepestBase,
       zAtHome := zHome', curZ := curZ' }
   else if b.hasM 6 then
     { st with
@@ -2454,7 +2492,8 @@ def stepMill3 (cfg : Mill3Config) (st : Mill3State) (b : Block) : Mill3State :=
       smoothingActive := smoothingActive', spindleOn := spindleOn', tlcActive := false,
       g68Active := g68Active', transActive := transActive', workOffset := workOffset',
       inCannedCycle := inCanned', cannedKind := cannedKind',
-      siemensMcallKind := siemensMcallKind', siemensMcallZ := siemensMcallZ' }
+      siemensMcallKind := siemensMcallKind', siemensMcallZ := siemensMcallZ',
+      stageIdx := stageIdx', stageDeepestCutZ := stageDeepestBase }
   else if isMill3CannedStart b then
     let (tx, ty, tz) := mill3TargetXYZ st absMode' b
     let retZ := if b.hasG 98 then st.curZ else b.r.getD st.curZ
@@ -2469,7 +2508,8 @@ def stepMill3 (cfg : Mill3Config) (st : Mill3State) (b : Block) : Mill3State :=
       siemensMcallKind := siemensMcallKind', siemensMcallZ := siemensMcallZ',
       drilledHoles := holes',
       zAtHome := false, curX := tx, curY := ty, curZ := retZ,
-      deepestCutZ := min st.deepestCutZ tz }
+      deepestCutZ := min st.deepestCutZ tz,
+      stageIdx := stageIdx', stageDeepestCutZ := min stageDeepestBase tz }
   else if isMill3CannedCont st b then
     let (tx, ty, _) := mill3TargetXYZ st absMode' b
     let holes' := if st.cannedKind == .drill then st.drilledHoles ++ [(tx, ty, st.cannedZ)] else st.drilledHoles
@@ -2482,13 +2522,17 @@ def stepMill3 (cfg : Mill3Config) (st : Mill3State) (b : Block) : Mill3State :=
       siemensMcallKind := siemensMcallKind', siemensMcallZ := siemensMcallZ',
       drilledHoles := holes',
       zAtHome := false, curX := tx, curY := ty, curZ := st.cannedRetractZ,
-      deepestCutZ := min st.deepestCutZ st.cannedZ }
+      deepestCutZ := min st.deepestCutZ st.cannedZ,
+      stageIdx := stageIdx', stageDeepestCutZ := min stageDeepestBase st.cannedZ }
   else if isMill3StdMotion st b then
     let (nx, ny, nz) := mill3TargetXYZ st absMode' b
     let zHome' := if b.z.isSome then false else st.zAtHome
     let deepest' :=
       if (effectiveMotionMode st.motionMode b).isCut then min st.deepestCutZ nz
       else st.deepestCutZ
+    let stageDeepest' :=
+      if (effectiveMotionMode st.motionMode b).isCut then min stageDeepestBase nz
+      else stageDeepestBase
     let holes' :=
       if st.siemensMcallKind == .drill && isMill3SiemensMcallHole b then
         st.drilledHoles ++ [(nx, ny, st.siemensMcallZ)]
@@ -2501,7 +2545,8 @@ def stepMill3 (cfg : Mill3Config) (st : Mill3State) (b : Block) : Mill3State :=
       inCannedCycle := inCanned', cannedKind := cannedKind',
       siemensMcallKind := siemensMcallKind', siemensMcallZ := siemensMcallZ',
       drilledHoles := holes',
-      zAtHome := zHome', curX := nx, curY := ny, curZ := nz, deepestCutZ := deepest' }
+      zAtHome := zHome', curX := nx, curY := ny, curZ := nz, deepestCutZ := deepest',
+      stageIdx := stageIdx', stageDeepestCutZ := stageDeepest' }
   else
     let (tx, ty, _) := mill3TargetXYZ st absMode' b
     let holes' :=
@@ -2517,7 +2562,8 @@ def stepMill3 (cfg : Mill3Config) (st : Mill3State) (b : Block) : Mill3State :=
       g68Active := g68Active', transActive := transActive', workOffset := workOffset',
       inCannedCycle := inCanned', cannedKind := cannedKind',
       siemensMcallKind := siemensMcallKind', siemensMcallZ := siemensMcallZ',
-      drilledHoles := holes' }
+      drilledHoles := holes',
+      stageIdx := stageIdx', stageDeepestCutZ := stageDeepestBase }
 
 /-- Single step record in a 3-axis mill execution trace. -/
 structure Mill3StepRecord where
@@ -2546,13 +2592,15 @@ def execMill3State (cfg : Mill3Config) (st : Mill3State) : List Block → Mill3S
     traverses laterally in XY below `clearanceZ`, or plunges vertically below `deepestCutZ + plungeMarginZ`. -/
 def Mill3SafeRapid (cfg : Mill3Config) (rec : Mill3StepRecord) : Prop :=
   isMill3RapidMotion rec.pre rec.blk = true →
+    let activeBoxes := cfg.activeKeepOuts rec.pre.stageIdx
+    let activeClrZ := cfg.activeClearanceZ rec.pre.stageIdx rec.pre.stageDeepestCutZ
     rec.post.curZ > cfg.viseJawTopZ ∧
     (∀ t : Rat, 0 ≤ t → t ≤ 1 → (cfg.viseJawTopZ : Rat) < segCoord rec.pre.curZ rec.post.curZ t) ∧
-    outsideAllKeepOuts cfg.keepOuts rec.post.curX rec.post.curY rec.post.curZ ∧
-    segmentClearsAllKeepOuts cfg.keepOuts
+    outsideAllKeepOuts activeBoxes rec.post.curX rec.post.curY rec.post.curZ ∧
+    segmentClearsAllKeepOuts activeBoxes
       rec.pre.curX rec.pre.curY rec.pre.curZ rec.post.curX rec.post.curY rec.post.curZ ∧
     ((rec.post.curX ≠ rec.pre.curX ∨ rec.post.curY ≠ rec.pre.curY) →
-      rec.pre.curZ ≥ cfg.clearanceZ ∧ rec.post.curZ ≥ cfg.clearanceZ) ∧
+      rec.pre.curZ ≥ activeClrZ ∧ rec.post.curZ ≥ activeClrZ) ∧
     (rec.post.curZ < rec.pre.curZ →
       rec.post.curZ ≥ rec.pre.deepestCutZ + cfg.plungeMarginZ)
 
@@ -2612,7 +2660,7 @@ def Mill3ArcSafe (cfg : Mill3Config) (rec : Mill3StepRecord) : Prop :=
     let jOff := rec.blk.j.getD 0
     ArcConsistentProp rec.pre.curX rec.pre.curY nx ny iOff jOff arcConsistencyTol ∧
     (nz = rec.pre.curZ → DegenerateArcSafeProp rec.pre.curX rec.pre.curY nx ny iOff jOff) ∧
-    arcClearsAllKeepOuts cfg.keepOuts rec.pre.curX rec.pre.curY rec.pre.curZ nx ny nz iOff jOff
+    arcClearsAllKeepOuts (cfg.activeKeepOuts rec.pre.stageIdx) rec.pre.curX rec.pre.curY rec.pre.curZ nx ny nz iOff jOff
 
 /-- Invariant 8 (Mill3 — Cutter Comp `G41`/`G42` & Rigid Tapping / Smoothing Exclusion):
     1. Cutter comp (`G40`/`G41`/`G42`) is never activated or cancelled on a circular arc (`G02`/`G03`).
@@ -2632,13 +2680,14 @@ def Mill3CompAndTapSafe (rec : Mill3StepRecord) : Prop :=
     the cylindrical holder tier `[tipZ + fluteLen, +∞)` of radius `holderRad` clears every keep-out box. -/
 def Mill3HolderSafe (cfg : Mill3Config) (rec : Mill3StepRecord) : Prop :=
   cfg.holderRad > 0 → cfg.fluteLen > 0 →
+    let activeBoxes := cfg.activeKeepOuts rec.pre.stageIdx
     (isMill3StdMotion rec.pre rec.blk = true →
-      holderClearsAllKeepOuts cfg.keepOuts rec.post.curX rec.post.curY rec.post.curZ cfg.holderRad cfg.fluteLen) ∧
+      holderClearsAllKeepOuts activeBoxes rec.post.curX rec.post.curY rec.post.curZ cfg.holderRad cfg.fluteLen) ∧
     (isMill3CannedStart rec.blk = true →
       let (tx, ty, tz) := mill3TargetXYZ rec.pre rec.post.absMode rec.blk
-      holderClearsAllKeepOuts cfg.keepOuts tx ty tz cfg.holderRad cfg.fluteLen) ∧
+      holderClearsAllKeepOuts activeBoxes tx ty tz cfg.holderRad cfg.fluteLen) ∧
     (isMill3CannedCont rec.pre rec.blk = true →
-      holderClearsAllKeepOuts cfg.keepOuts rec.post.curX rec.post.curY rec.pre.cannedZ cfg.holderRad cfg.fluteLen)
+      holderClearsAllKeepOuts activeBoxes rec.post.curX rec.post.curY rec.pre.cannedZ cfg.holderRad cfg.fluteLen)
 
 /-- Invariant 10 (Mill3 — Per-Dialect Isolation, Siemens `TRANS` Cancellation & Tap-Before-Drill):
     1. Every block contains ZERO foreign-dialect commands for `cfg.dialect`.
@@ -2740,30 +2789,31 @@ def guardMill3Arc (cfg : Mill3Config) (st st' : Mill3State) (b : Block) : Except
       (!(nz == st.curZ) || !degenerateArcIntB st.curX st.curY nx ny iOff jOff)
       { lineNo := b.lineNo, kind := .degenerateFullCircleArc,
         detail := s!"Degenerate near-zero-chord non-helical G02/G03 arc ({st.curX},{st.curY}) -> ({nx},{ny}) with I={iOff}, J={jOff} risks unintended 360-deg full-circle gouge." }
-    match findArcKeepOutCollision cfg.keepOuts st.curX st.curY st.curZ nx ny nz iOff jOff with
+    match findArcKeepOutCollision (cfg.activeKeepOuts st.stageIdx) st.curX st.curY st.curZ nx ny nz iOff jOff with
     | some boxName =>
       .error { lineNo := b.lineNo, kind := .arcIntoKeepOut boxName,
                detail := s!"Swept arc G02/G03 from ({st.curX}um,{st.curY}um,{st.curZ}um) to ({nx}um,{ny}um,{nz}um) intersects keep-out box '{boxName}'." }
     | none => pure ()
 
 /-- Helper: check one position against stepped tool-holder keep-out boxes when `cond` holds. -/
-def guardMill3HolderWhen (cond : Bool) (cfg : Mill3Config) (lineNo : Nat)
+def guardMill3HolderWhen (cond : Bool) (boxes : List KeepOutBox) (holderRad fluteLen : Micron) (lineNo : Nat)
     (tx ty tipZ : Micron) (ctx : String) : Except SafetyViolation Unit :=
   if cond then
-    match findHolderKeepOutCollision cfg.keepOuts tx ty tipZ cfg.holderRad cfg.fluteLen with
+    match findHolderKeepOutCollision boxes tx ty tipZ holderRad fluteLen with
     | some boxName =>
       .error { lineNo := lineNo, kind := .holderIntoKeepOut boxName,
-               detail := s!"Tool holder (R={cfg.holderRad}um above flute_len={cfg.fluteLen}um) at {ctx} ({tx}um,{ty}um,{tipZ}um) clips keep-out box '{boxName}'." }
+               detail := s!"Tool holder (R={holderRad}um above flute_len={fluteLen}um) at {ctx} ({tx}um,{ty}um,{tipZ}um) clips keep-out box '{boxName}'." }
     | none => .ok ()
   else .ok ()
 
 /-- Guard: Stepped tool-assembly cylindrical holder keep-out clearance (active when `holderRad > 0 && fluteLen > 0`). -/
 def guardMill3Holder (cfg : Mill3Config) (st st' : Mill3State) (b : Block) : Except SafetyViolation Unit :=
   if decide (cfg.holderRad > 0) && decide (cfg.fluteLen > 0) then
+    let activeBoxes := cfg.activeKeepOuts st.stageIdx
     let (tx, ty, tz) := mill3TargetXYZ st st'.absMode b
-    guardMill3HolderWhen (isMill3StdMotion st b) cfg b.lineNo st'.curX st'.curY st'.curZ "motion" >>= fun _ =>
-    guardMill3HolderWhen (isMill3CannedStart b) cfg b.lineNo tx ty tz "canned cycle" >>= fun _ =>
-    guardMill3HolderWhen (isMill3CannedCont st b) cfg b.lineNo st'.curX st'.curY st.cannedZ "modal hole"
+    guardMill3HolderWhen (isMill3StdMotion st b) activeBoxes cfg.holderRad cfg.fluteLen b.lineNo st'.curX st'.curY st'.curZ "motion" >>= fun _ =>
+    guardMill3HolderWhen (isMill3CannedStart b) activeBoxes cfg.holderRad cfg.fluteLen b.lineNo tx ty tz "canned cycle" >>= fun _ =>
+    guardMill3HolderWhen (isMill3CannedCont st b) activeBoxes cfg.holderRad cfg.fluteLen b.lineNo st'.curX st'.curY st.cannedZ "modal hole"
   else .ok ()
 
 /-- Validate one 3-axis milling block against every safety rule sequentially. -/
@@ -2857,16 +2907,17 @@ def checkMill3Block (cfg : Mill3Config) (st : Mill3State) (b : Block) : Except S
       (decide (st.curZ > cfg.viseJawTopZ) && decide (st'.curZ > cfg.viseJawTopZ))
       { lineNo := b.lineNo, kind := .rapidIntoViseFloor,
         detail := s!"Rapid G00 segment Z={st.curZ}->{st'.curZ}um enters vise/table keep-out floor (Z <= {cfg.viseJawTopZ}um)." }
-    match findSegmentKeepOutCollision cfg.keepOuts st.curX st.curY st.curZ st'.curX st'.curY st'.curZ with
+    match findSegmentKeepOutCollision (cfg.activeKeepOuts st.stageIdx) st.curX st.curY st.curZ st'.curX st'.curY st'.curZ with
     | some boxName =>
       .error { lineNo := b.lineNo, kind := .rapidIntoKeepOut boxName,
                detail := s!"Rapid G00 3D segment ({st.curX}um, {st.curY}um, {st.curZ}um) -> ({st'.curX}um, {st'.curY}um, {st'.curZ}um) intersects keep-out box '{boxName}'." }
     | none =>
       let lateralMove := (st'.curX != st.curX) || (st'.curY != st.curY)
+      let activeClrZ := cfg.activeClearanceZ st.stageIdx st.stageDeepestCutZ
       requireBool
-        (!lateralMove || (decide (st.curZ ≥ cfg.clearanceZ) && decide (st'.curZ ≥ cfg.clearanceZ)))
+        (!lateralMove || (decide (st.curZ ≥ activeClrZ) && decide (st'.curZ ≥ activeClrZ)))
         { lineNo := b.lineNo, kind := .rapidLateralBelowClearance,
-          detail := s!"Lateral rapid G00 XY traverse below clearance plane Z={cfg.clearanceZ}um (Z={st.curZ}->{st'.curZ}um)." }
+          detail := s!"Lateral rapid G00 XY traverse below clearance plane Z={activeClrZ}um (Z={st.curZ}->{st'.curZ}um)." }
       requireBool
         (!decide (st'.curZ < st.curZ) || decide (st'.curZ ≥ st.deepestCutZ + cfg.plungeMarginZ))
         { lineNo := b.lineNo, kind := .rapidPlungeIntoStock,
@@ -2924,7 +2975,7 @@ private theorem guardMill3Arc_sound {cfg : Mill3Config} {st st' : Mill3State} {b
   simp only [harc, ↓reduceIte] at hok
   obtain ⟨hcons, hok⟩ := bind_requireBool_ok hok
   obtain ⟨hdeg, hok⟩ := bind_requireBool_ok hok
-  cases hko : findArcKeepOutCollision cfg.keepOuts st.curX st.curY st.curZ
+  cases hko : findArcKeepOutCollision (cfg.activeKeepOuts st.stageIdx) st.curX st.curY st.curZ
                 (mill3TargetXYZ st st'.absMode b).1 (mill3TargetXYZ st st'.absMode b).2.1
                 (mill3TargetXYZ st st'.absMode b).2.2 (b.i.getD 0) (b.j.getD 0) with
   | some _ => rw [hko] at hok; cases hok
@@ -2980,14 +3031,15 @@ private theorem guardMill3Pr26_31_sound {cfg : Mill3Config} {st st' : Mill3State
     simp only [hc, Bool.not_true, Bool.false_or] at ht4
     exact (hasPriorDrilledHoleB_eq_true_iff _ _ _ _).mp ht4
 
-private theorem guardMill3HolderWhen_sound {cond : Bool} {cfg : Mill3Config} {lineNo : Nat}
+private theorem guardMill3HolderWhen_sound {cond : Bool} {boxes : List KeepOutBox}
+    {holderRad fluteLen : Micron} {lineNo : Nat}
     {tx ty tipZ : Micron} {ctx : String}
-    (hok : guardMill3HolderWhen cond cfg lineNo tx ty tipZ ctx = .ok ())
+    (hok : guardMill3HolderWhen cond boxes holderRad fluteLen lineNo tx ty tipZ ctx = .ok ())
     (hc : cond = true) :
-    holderClearsAllKeepOuts cfg.keepOuts tx ty tipZ cfg.holderRad cfg.fluteLen := by
+    holderClearsAllKeepOuts boxes tx ty tipZ holderRad fluteLen := by
   unfold guardMill3HolderWhen at hok
   simp only [hc, ↓reduceIte] at hok
-  cases hko : findHolderKeepOutCollision cfg.keepOuts tx ty tipZ cfg.holderRad cfg.fluteLen with
+  cases hko : findHolderKeepOutCollision boxes tx ty tipZ holderRad fluteLen with
   | some _ => rw [hko] at hok; cases hok
   | none => exact findHolderKeepOutCollision_eq_none_implies_clears _ _ _ _ _ _ hko
 
@@ -3037,9 +3089,10 @@ private theorem checkMill3Block_extract {cfg : Mill3Config} {st st' : Mill3State
     (!isMill3CutMotion st b || st'.spindleOn) = true ∧
     (isMill3RapidMotion st b = true →
       (decide (st.curZ > cfg.viseJawTopZ) && decide (st'.curZ > cfg.viseJawTopZ)) = true ∧
-      findSegmentKeepOutCollision cfg.keepOuts st.curX st.curY st.curZ st'.curX st'.curY st'.curZ = none ∧
+      findSegmentKeepOutCollision (cfg.activeKeepOuts st.stageIdx) st.curX st.curY st.curZ st'.curX st'.curY st'.curZ = none ∧
       (!((st'.curX != st.curX) || (st'.curY != st.curY)) ||
-        (decide (st.curZ ≥ cfg.clearanceZ) && decide (st'.curZ ≥ cfg.clearanceZ))) = true ∧
+        (decide (st.curZ ≥ cfg.activeClearanceZ st.stageIdx st.stageDeepestCutZ) &&
+         decide (st'.curZ ≥ cfg.activeClearanceZ st.stageIdx st.stageDeepestCutZ))) = true ∧
       (!decide (st'.curZ < st.curZ) || decide (st'.curZ ≥ st.deepestCutZ + cfg.plungeMarginZ)) = true) := by
   unfold checkMill3Block at hok
   obtain ⟨hdial, hok⟩ := bind_unit_ok hok
@@ -3071,7 +3124,7 @@ private theorem checkMill3Block_extract {cfg : Mill3Config} {st st' : Mill3State
   by_cases hrap : isMill3RapidMotion st b = true
   · simp only [hrap, ↓reduceIte] at hok
     obtain ⟨hr1, hok⟩ := bind_requireBool_ok hok
-    cases hko : findSegmentKeepOutCollision cfg.keepOuts st.curX st.curY st.curZ
+    cases hko : findSegmentKeepOutCollision (cfg.activeKeepOuts st.stageIdx) st.curX st.curY st.curZ
                   (stepMill3 cfg st b).curX (stepMill3 cfg st b).curY (stepMill3 cfg st b).curZ with
     | some _ => rw [hko] at hok; cases hok
     | none =>
@@ -3111,7 +3164,7 @@ private theorem checkMill3Block_step_sound {cfg : Mill3Config} {st st' : Mill3St
     obtain ⟨hv, hko, hlat, hplunge⟩ := hrap hr
     simp only [Bool.and_eq_true, decide_eq_true_eq] at hv
     have hsegClr := findSegmentKeepOutCollision_eq_none_implies_clears _ _ _ _ _ _ _ hko
-    have hendOut : outsideAllKeepOuts cfg.keepOuts st'.curX st'.curY st'.curZ :=
+    have hendOut : outsideAllKeepOuts (cfg.activeKeepOuts st.stageIdx) st'.curX st'.curY st'.curZ :=
       fun box hb => (box.segmentClears_implies_endpoints_outside _ _ _ _ _ _ (hsegClr box hb)).2
     refine ⟨hv.2, segment_clears_z_gt_of_endpoints st.curZ st'.curZ cfg.viseJawTopZ hv.1 hv.2,
             hendOut, hsegClr, ?_, ?_⟩
@@ -3305,6 +3358,110 @@ theorem mill3_soundness_pr26_31_guards (cfg : Mill3Config) (prog : List Block) (
   fun rec hmem =>
     let hm := (mill3_soundness_master cfg prog n h).1 rec hmem
     ⟨hm.2.2.2.2.2.2.2.2.2, hm.2.2.2.2.2.2.1⟩
+
+/-- Exact stage-index transition lemma for `stepMill3`: `stageIdx` advances by `+1` iff
+    the block is an `M00` clamp-swap boundary (`isStageSwap = true`) and a next stage exists. -/
+theorem stepMill3_stageIdx_eq (cfg : Mill3Config) (st : Mill3State) (b : Block) :
+    (stepMill3 cfg st b).stageIdx =
+      if (b.hasM 0 && b.isStageSwap && decide (st.stageIdx + 1 < cfg.stageKeepOuts.length)) then
+        st.stageIdx + 1
+      else st.stageIdx := by
+  unfold stepMill3
+  dsimp only
+  cases h1 : isMill3EndBlock b
+  · simp only [Bool.false_eq_true, ↓reduceIte]
+    cases h2 : isMill3HomeBlock b
+    · simp only [Bool.false_eq_true, ↓reduceIte]
+      cases h3 : b.hasM 6
+      · simp only [Bool.false_eq_true, ↓reduceIte]
+        cases h4 : isMill3CannedStart b
+        · simp only [Bool.false_eq_true, ↓reduceIte]
+          cases h5 : isMill3CannedCont st b
+          · simp only [Bool.false_eq_true, ↓reduceIte]
+            cases h6 : isMill3StdMotion st b <;> simp
+          · simp
+        · simp
+      · simp
+    · simp
+  · simp
+
+private theorem execMill3Trace_stageIdx_prop (cfg : Mill3Config) (prog : List Block) (st : Mill3State)
+    (hbnd : cfg.stageKeepOuts = [] ∨ st.stageIdx < cfg.stageKeepOuts.length) :
+    ∀ rec ∈ execMill3Trace cfg st prog,
+      rec.post.stageIdx =
+        (if (rec.blk.hasM 0 && rec.blk.isStageSwap && decide (rec.pre.stageIdx + 1 < cfg.stageKeepOuts.length))
+         then rec.pre.stageIdx + 1 else rec.pre.stageIdx) ∧
+      rec.pre.stageIdx ≤ rec.post.stageIdx ∧
+      (cfg.stageKeepOuts = [] ∨ rec.pre.stageIdx < cfg.stageKeepOuts.length) ∧
+      (cfg.stageKeepOuts = [] ∨ rec.post.stageIdx < cfg.stageKeepOuts.length) := by
+  induction prog generalizing st with
+  | nil => intro _ hm; cases hm
+  | cons b bs ih =>
+    intro rec hmem
+    have hstep : (stepMill3 cfg st b).stageIdx =
+        (if (b.hasM 0 && b.isStageSwap && decide (st.stageIdx + 1 < cfg.stageKeepOuts.length))
+         then st.stageIdx + 1 else st.stageIdx) := stepMill3_stageIdx_eq cfg st b
+    have hmono : st.stageIdx ≤ (stepMill3 cfg st b).stageIdx := by
+      rw [hstep]
+      split <;> omega
+    have hbnd' : cfg.stageKeepOuts = [] ∨ (stepMill3 cfg st b).stageIdx < cfg.stageKeepOuts.length := by
+      rcases hbnd with hnil | hlt
+      · exact Or.inl hnil
+      · right
+        rw [hstep]
+        split
+        · rename_i hcond
+          simp only [Bool.and_eq_true, decide_eq_true_eq] at hcond
+          exact hcond.2
+        · exact hlt
+    simp only [execMill3Trace, List.mem_cons] at hmem
+    rcases hmem with rfl | htail
+    · exact ⟨hstep, hmono, hbnd, hbnd'⟩
+    · exact ih (stepMill3 cfg st b) hbnd' rec htail
+
+/-- **Soundness Theorem M11 (`mill3_stage_index_monotonic`)**:
+    In ANY 3-axis VMC trace starting from `Mill3State.initial cfg`, the workholding `stageIdx`
+    is monotonically non-decreasing, advances by `+1` exclusively on `M00` clamp-swap boundaries,
+    and remains strictly within bounds (`< cfg.stageKeepOuts.length`) whenever multi-stage keep-outs
+    are configured. -/
+theorem mill3_stage_index_monotonic (cfg : Mill3Config) (prog : List Block) :
+    ∀ rec ∈ execMill3Trace cfg (Mill3State.initial cfg) prog,
+      rec.post.stageIdx =
+        (if (rec.blk.hasM 0 && rec.blk.isStageSwap && decide (rec.pre.stageIdx + 1 < cfg.stageKeepOuts.length))
+         then rec.pre.stageIdx + 1 else rec.pre.stageIdx) ∧
+      rec.pre.stageIdx ≤ rec.post.stageIdx ∧
+      (cfg.stageKeepOuts = [] ∨ rec.pre.stageIdx < cfg.stageKeepOuts.length) ∧
+      (cfg.stageKeepOuts = [] ∨ rec.post.stageIdx < cfg.stageKeepOuts.length) := by
+  have hbnd0 : cfg.stageKeepOuts = [] ∨ (Mill3State.initial cfg).stageIdx < cfg.stageKeepOuts.length := by
+    cases hst : cfg.stageKeepOuts with
+    | nil => exact Or.inl rfl
+    | cons _ _ =>
+      right
+      simp [Mill3State.initial]
+  exact execMill3Trace_stageIdx_prop cfg prog (Mill3State.initial cfg) hbnd0
+
+/-- **Soundness Theorem M12 (`mill3_soundness_multistage_keepouts`)**:
+    For EVERY multi-stage 3-axis VMC configuration `cfg` and EVERY G-code program `prog`,
+    whenever `checkMill3Program cfg prog = .accept n`:
+    1. Every `G00` rapid segment clears EVERY active keep-out box in `cfg.activeKeepOuts rec.pre.stageIdx`
+       at every intermediate point `t ∈ [0, 1]` and at both endpoints.
+    2. Every `G17` I/J arc clears EVERY active keep-out box in `cfg.activeKeepOuts rec.pre.stageIdx`.
+    3. When `holderRad > 0 ∧ fluteLen > 0`, the cylindrical tool holder clears EVERY active keep-out box
+       in `cfg.activeKeepOuts rec.pre.stageIdx`.
+    4. Stage transitions occur monotonically and exclusively at `M00` clamp-swap boundaries, staying
+       strictly in-bounds for non-empty `cfg.stageKeepOuts`. -/
+theorem mill3_soundness_multistage_keepouts (cfg : Mill3Config) (prog : List Block) (n : Nat)
+    (h : checkMill3Program cfg prog = .accept n) :
+    ∀ rec ∈ execMill3Trace cfg (Mill3State.initial cfg) prog,
+      Mill3SafeRapid cfg rec ∧
+      Mill3ArcSafe cfg rec ∧
+      Mill3HolderSafe cfg rec ∧
+      rec.pre.stageIdx ≤ rec.post.stageIdx ∧
+      (cfg.stageKeepOuts = [] ∨ rec.pre.stageIdx < cfg.stageKeepOuts.length) := by
+  intro rec hmem
+  have hm := (mill3_soundness_master cfg prog n h).1 rec hmem
+  have hst := mill3_stage_index_monotonic cfg prog rec hmem
+  exact ⟨hm.1, hm.2.2.2.2.2.2.1, hm.2.2.2.2.2.2.2.2.1, hst.2.1, hst.2.2.1⟩
 
 /-! ## 6. Non-Vacuity & Crash-Rejection Witness Theorems (Kernel-Verified) -/
 
@@ -4011,6 +4168,85 @@ def crashLatheTapWithoutPilot : List Block := [
 theorem lathe_rejects_tap_without_prior_drill :
     ∃ v, checkLatheProgram defaultLatheConfig crashLatheTapWithoutPilot = .reject v ∧
          v.kind = .tapWithoutPriorDrill ∧ v.lineNo = 7 := by
+  refine ⟨_, rfl, rfl, rfl⟩
+
+/-- Two-stage workholding fixture config:
+    - Stage 0 (`1A`): `stage1a_clamp` at `X ∈ [-100, -70]mm, Y ∈ [-20, 20]mm, Z ∈ [0, 18]mm`
+    - Stage 1 (`1B`): `stage1b_clamp` at `X ∈ [-20, 20]mm, Y ∈ [-70, -50]mm, Z ∈ [0, 18]mm` -/
+def mill3MultiStageConfig : Mill3Config := {
+  defaultMill3Config with
+  stageKeepOuts := [
+    [ { name := "stage1a_clamp", xMin := -100000, xMax := -70000,
+        yMin := -20000, yMax := 20000, zMin := 0, zMax := 18000 } ],
+    [ { name := "stage1b_clamp", xMin := -20000, xMax := 20000,
+        yMin := -70000, yMax := -50000, zMin := 0, zMax := 18000 } ]
+  ]
+}
+
+/-- **Multi-Stage Safe Swap Witness**: Stage 0 cuts clear of `stage1a_clamp`, executes `M00`
+    (`isStageSwap := true`), then Stage 1 rapids cleanly through the REMOVED `stage1a_clamp`
+    zone `(-85mm, 0, 10mm)` while clearing the newly installed `stage1b_clamp` — ACCEPTED! -/
+def safeMill3MultiStageSwapWitness : List Block := [
+  { lineNo := 1,  gCodes := [21, 17, 40, 49, 80, 90, 94] },
+  { lineNo := 2,  gCodes := [0], z := some 35000 },
+  { lineNo := 3,  gCodes := [0], x := some 0, y := some 0 },
+  { lineNo := 4,  gCodes := [0], z := some 10000 },
+  { lineNo := 5,  gCodes := [0], z := some 35000 },
+  { lineNo := 6,  mCodes := [0], isStageSwap := true },
+  { lineNo := 7,  gCodes := [0], x := some (-85000), y := some 0 },
+  { lineNo := 8,  gCodes := [0], z := some 10000 },
+  { lineNo := 9,  gCodes := [0], z := some 35000 },
+  { lineNo := 10, mCodes := [30] }
+]
+
+theorem mill3_accepts_multistage_swap_clears_removed_clamp_witness :
+    checkMill3Program mill3MultiStageConfig safeMill3MultiStageSwapWitness = .accept 10 := by
+  decide
+
+/-- **Multi-Stage Crash Witness 1**: Stage 0 rapid descends into active `stage1a_clamp` — REJECTED! -/
+def crashMill3Stage0Clamp : List Block := [
+  { lineNo := 1, gCodes := [21, 17, 40, 49, 80, 90, 94] },
+  { lineNo := 2, gCodes := [0], z := some 35000 },
+  { lineNo := 3, gCodes := [0], x := some (-85000), y := some 0 },
+  { lineNo := 4, gCodes := [0], z := some 10000 },
+  { lineNo := 5, mCodes := [30] }
+]
+
+theorem mill3_rejects_stage0_rapid_into_stage0_clamp :
+    ∃ v, checkMill3Program mill3MultiStageConfig crashMill3Stage0Clamp = .reject v ∧
+         v.kind = .rapidIntoKeepOut "stage1a_clamp" ∧ v.lineNo = 4 := by
+  refine ⟨_, rfl, rfl, rfl⟩
+
+/-- **Multi-Stage Crash Witness 2**: After `M00` swap, Stage 1 rapid descends into newly installed
+    `stage1b_clamp` at `(0mm, -60mm, 10mm)` — REJECTED! -/
+def crashMill3Stage1Clamp : List Block := [
+  { lineNo := 1, gCodes := [21, 17, 40, 49, 80, 90, 94] },
+  { lineNo := 2, gCodes := [0], z := some 35000 },
+  { lineNo := 3, mCodes := [0], isStageSwap := true },
+  { lineNo := 4, gCodes := [0], x := some 0, y := some (-60000) },
+  { lineNo := 5, gCodes := [0], z := some 10000 },
+  { lineNo := 6, mCodes := [30] }
+]
+
+theorem mill3_rejects_stage1_rapid_into_stage1_clamp :
+    ∃ v, checkMill3Program mill3MultiStageConfig crashMill3Stage1Clamp = .reject v ∧
+         v.kind = .rapidIntoKeepOut "stage1b_clamp" ∧ v.lineNo = 5 := by
+  refine ⟨_, rfl, rfl, rfl⟩
+
+/-- **Multi-Stage Non-Swap M00 Witness**: A non-swap `M00` (`isStageSwap := false`, e.g. datum
+    confirmation pause) does NOT release Stage 0 clamps — rapid into `stage1a_clamp` is REJECTED! -/
+def crashMill3NonSwapM00Stage0Clamp : List Block := [
+  { lineNo := 1, gCodes := [21, 17, 40, 49, 80, 90, 94] },
+  { lineNo := 2, gCodes := [0], z := some 35000 },
+  { lineNo := 3, mCodes := [0], isStageSwap := false },
+  { lineNo := 4, gCodes := [0], x := some (-85000), y := some 0 },
+  { lineNo := 5, gCodes := [0], z := some 10000 },
+  { lineNo := 6, mCodes := [30] }
+]
+
+theorem mill3_non_swap_m00_preserves_stage0_clamps :
+    ∃ v, checkMill3Program mill3MultiStageConfig crashMill3NonSwapM00Stage0Clamp = .reject v ∧
+         v.kind = .rapidIntoKeepOut "stage1a_clamp" ∧ v.lineNo = 5 := by
   refine ⟨_, rfl, rfl, rfl⟩
 
 end ClearNCProofs.SafetyGate

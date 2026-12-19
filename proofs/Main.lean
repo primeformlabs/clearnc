@@ -1,10 +1,12 @@
 import ClearNCProofs.SafetyGate
 import ClearNCProofs.SafetyGateMill5
 import ClearNCProofs.SafetyGateMillTurn
+import ClearNCProofs.ToolSetupSafety
 
 open ClearNCProofs.SafetyGate
 open ClearNCProofs.SafetyGateMill5
 open ClearNCProofs.SafetyGateMillTurn
+open ClearNCProofs.ToolSetupSafety
 
 /-! ## Exact Fixed-Point Micron / Millidegree & Multi-Dialect G-Code Parser (100% Total, Zero `partial`) -/
 
@@ -169,6 +171,7 @@ structure RichBlock where
   siemensCycleDepth : Option Micron := none
   transOn           : Bool := false
   transOff          : Bool := false
+  isStageSwap       : Bool := false
   unknownCmds       : List String := []
   deriving Repr, DecidableEq
 
@@ -199,6 +202,7 @@ def RichBlock.toLatheMill3 (rb : RichBlock) : Block :=
     siemensCycleDepth := rb.siemensCycleDepth
     transOn := rb.transOn
     transOff := rb.transOff
+    isStageSwap := rb.isStageSwap
     unknownCmds := rb.unknownCmds }
 
 def RichBlock.toMill5 (rb : RichBlock) : Mill5Block :=
@@ -459,7 +463,12 @@ def parseGcodeLine (lineNo : Nat) (raw : String) : RichBlock :=
       parseWordsFuel (chars.length + 1) chars { lineNo := lineNo, supa := true }
     else
       let chars := cleaned.toList
-      parseWordsFuel (chars.length + 1) chars { lineNo := lineNo }
+      let parsed := parseWordsFuel (chars.length + 1) chars { lineNo := lineNo }
+      let rawUpper := raw.toUpper
+      let stageSwap :=
+        parsed.mCodes.contains 0 &&
+        ((rawUpper.splitOn "CLAMP").length > 1 || (rawUpper.splitOn "STAGE").length > 1)
+      { parsed with isStageSwap := stageSwap }
 
 /-- Section of G-code (supports both single programs and `=== setup_N ===` multi-setup streams). -/
 structure ProgramSection where
@@ -497,13 +506,29 @@ inductive VerifyMode where
   deriving Repr, DecidableEq
 
 structure CliConfig where
-  mode        : VerifyMode := .mill3
-  filePath    : Option String := none
-  latheCfg    : LatheConfig := defaultLatheConfig
-  mill3Cfg    : Mill3Config := defaultMill3Config
-  mill5Cfg    : Mill5Config := defaultMill5Config
-  millTurnCfg : MillTurnConfig := defaultMillTurnConfig
-  showHelp    : Bool := false
+  mode            : VerifyMode := .mill3
+  verifyToolSetup : Bool := false
+  filePath        : Option String := none
+  latheCfg        : LatheConfig := defaultLatheConfig
+  mill3Cfg        : Mill3Config := defaultMill3Config
+  mill5Cfg        : Mill5Config := defaultMill5Config
+  millTurnCfg     : MillTurnConfig := defaultMillTurnConfig
+  toolSetupCfg    : ToolSetupConfig := { enforceSlotParity := false }
+  showHelp        : Bool := false
+
+/-- Parse a tool slot specification `"station"` or `"station:offset"` for `--tool-slot`. -/
+def parseToolSlotArg (spec : String) : Option ToolSetupSlot :=
+  match spec.splitOn ":" with
+  | [stStr] =>
+    match parseIntVal stStr with
+    | some st => if st > 0 then some { toolNumber := st.toNat, hOffset := st.toNat, dOffset := st.toNat } else none
+    | none    => none
+  | [stStr, offStr] =>
+    match parseIntVal stStr, parseIntVal offStr with
+    | some st, some off =>
+      if st > 0 && off ≥ 0 then some { toolNumber := st.toNat, hOffset := off.toNat, dOffset := off.toNat } else none
+    | _, _ => none
+  | _ => none
 
 /-- Parse a keep-out specification `"name:xmin,xmax,ymin,ymax,zmin,zmax"` (values in mm). -/
 def parseKeepOutArg (spec : String) : Option KeepOutBox :=
@@ -520,45 +545,149 @@ def parseKeepOutArg (spec : String) : Option KeepOutBox :=
     | _ => none
   | _ => none
 
+/-- Parse 5- or 6-coordinate keep-out bounds (`xmin,xmax,ymin,ymax,ztop` or `xmin,xmax,ymin,ymax,zmin,zmax`). -/
+def parseKeepOutCoords (name coordsStr : String) : Option KeepOutBox :=
+  match coordsStr.splitOn "," with
+  | [sx1, sx2, sy1, sy2, sz1, sz2] =>
+    match parseMicrons sx1, parseMicrons sx2,
+          parseMicrons sy1, parseMicrons sy2,
+          parseMicrons sz1, parseMicrons sz2 with
+    | some x1, some x2, some y1, some y2, some z1, some z2 =>
+      some { name := name, xMin := x1, xMax := x2, yMin := y1, yMax := y2, zMin := z1, zMax := z2 }
+    | _, _, _, _, _, _ => none
+  | [sx1, sx2, sy1, sy2, szTop] =>
+    match parseMicrons sx1, parseMicrons sx2,
+          parseMicrons sy1, parseMicrons sy2,
+          parseMicrons szTop with
+    | some x1, some x2, some y1, some y2, some z2 =>
+      some { name := name, xMin := x1, xMax := x2, yMin := y1, yMax := y2, zMin := 0, zMax := z2 }
+    | _, _, _, _, _ => none
+  | _ => none
+
+/-- Parse a stage-scoped keep-out specification:
+    - `<stageIdx>:<name>:<xmin>,<xmax>,<ymin>,<ymax>,<zmin>,<zmax>`
+    - `<stageIdx>:<name>:<xmin>,<xmax>,<ymin>,<ymax>,<ztop>` (with `zmin = 0`)
+    - `<stageIdx>:<xmin>,<xmax>,<ymin>,<ymax>,<ztop>` (with auto-name and `zmin = 0`) -/
+def parseStageKeepOutArg (spec : String) : Option (Nat × KeepOutBox) :=
+  match spec.splitOn ":" with
+  | [idxStr, name, coordsStr] =>
+    match parseIntVal idxStr with
+    | some idx =>
+      if idx ≥ 0 then
+        (parseKeepOutCoords name coordsStr).map (fun box => (idx.toNat, box))
+      else none
+    | none => none
+  | [idxStr, coordsStr] =>
+    match parseIntVal idxStr with
+    | some idx =>
+      if idx ≥ 0 then
+        let stIdx := idx.toNat
+        (parseKeepOutCoords s!"stage_{stIdx}_clamp" coordsStr).map (fun box => (stIdx, box))
+      else none
+    | none => none
+  | _ => none
+
+/-- Pad `stages` with empty keep-out lists so `stages.length >= n`. -/
+def ensureStageCount (stages : List (List KeepOutBox)) (n : Nat) : List (List KeepOutBox) :=
+  if stages.length ≥ n then stages
+  else stages ++ List.replicate (n - stages.length) []
+
+/-- Append `box` to slot `idx` of `stages` (expanding with empty slots as needed). -/
+def addStageKeepOut (stages : List (List KeepOutBox)) (idx : Nat) (box : KeepOutBox) :
+    List (List KeepOutBox) :=
+  let padded := ensureStageCount stages (idx + 1)
+  let rec updateAt (k : Nat) : List (List KeepOutBox) → List (List KeepOutBox)
+    | [] => []
+    | xs :: rest =>
+      match k with
+      | 0      => (xs ++ [box]) :: rest
+      | k' + 1 => xs :: updateAt k' rest
+  updateAt idx padded
+
 def parseArgsLoop (cfg : CliConfig) : List String → Except String CliConfig
   | [] => .ok cfg
   | "--help" :: _ | "-h" :: _ => .ok { cfg with showHelp := true }
-  | "--mode" :: "lathe" :: rest => parseArgsLoop { cfg with mode := .lathe } rest
-  | "--mode" :: "mill3" :: rest => parseArgsLoop { cfg with mode := .mill3 } rest
-  | "--mode" :: "mill5" :: rest => parseArgsLoop { cfg with mode := .mill5 } rest
-  | "--mode" :: "millturn" :: rest => parseArgsLoop { cfg with mode := .millturn } rest
+  | "--verify-tool-setup" :: rest =>
+    parseArgsLoop { cfg with verifyToolSetup := true } rest
+  | "--tool-slot" :: spec :: rest =>
+    match parseToolSlotArg spec with
+    | some sl =>
+      parseArgsLoop
+        { cfg with
+          toolSetupCfg :=
+            { cfg.toolSetupCfg with
+              enforceSlotParity := true
+              allowedSlots := cfg.toolSetupCfg.allowedSlots ++ [sl] } }
+        rest
+    | none => .error s!"Invalid --tool-slot '{spec}' (expected '<station>' or '<station>:<offset>')."
+  | "--mode" :: "lathe" :: rest =>
+    parseArgsLoop
+      { cfg with
+        mode := .lathe
+        toolSetupCfg := { cfg.toolSetupCfg with isLatheLike := true, isMillTurn := false } }
+      rest
+  | "--mode" :: "mill3" :: rest =>
+    parseArgsLoop
+      { cfg with
+        mode := .mill3
+        toolSetupCfg := { cfg.toolSetupCfg with isLatheLike := false, isMillTurn := false } }
+      rest
+  | "--mode" :: "mill5" :: rest =>
+    parseArgsLoop
+      { cfg with
+        mode := .mill5
+        toolSetupCfg := { cfg.toolSetupCfg with isLatheLike := false, isMillTurn := false } }
+      rest
+  | "--mode" :: "millturn" :: rest =>
+    parseArgsLoop
+      { cfg with
+        mode := .millturn
+        toolSetupCfg := { cfg.toolSetupCfg with isLatheLike := true, isMillTurn := true } }
+      rest
   | "--mode" :: other :: _ => .error s!"Unsupported mode '{other}' (expected 'lathe', 'mill3', 'mill5', or 'millturn')."
   | "--dialect" :: d :: rest =>
     match d.toLower with
     | "iso" | "iso_generic" | "generic" =>
-      parseArgsLoop { cfg with mill3Cfg := { cfg.mill3Cfg with dialect := .isoGeneric } } rest
+      parseArgsLoop
+        { cfg with
+          mill3Cfg := { cfg.mill3Cfg with dialect := .isoGeneric }
+          toolSetupCfg := { cfg.toolSetupCfg with dialect := .isoGeneric } }
+        rest
     | "fanuc" | "fanuc_iso" | "mitsubishi" | "mitsubishi_m80" =>
       parseArgsLoop
         { cfg with
           mill3Cfg := { cfg.mill3Cfg with dialect := .fanucIso }
-          mill5Cfg := { cfg.mill5Cfg with dialect := .fanucIso } }
+          mill5Cfg := { cfg.mill5Cfg with dialect := .fanucIso }
+          toolSetupCfg := { cfg.toolSetupCfg with dialect := .fanucIso } }
         rest
     | "haas" | "haas_ngc" =>
       parseArgsLoop
         { cfg with
           mill3Cfg := { cfg.mill3Cfg with dialect := .haasNgc }
-          mill5Cfg := { cfg.mill5Cfg with dialect := .haasNgc } }
+          mill5Cfg := { cfg.mill5Cfg with dialect := .haasNgc }
+          toolSetupCfg := { cfg.toolSetupCfg with dialect := .haasNgc } }
         rest
     | "siemens" | "siemens_840d" | "siemens_828d" =>
       parseArgsLoop
         { cfg with
           mill3Cfg := { cfg.mill3Cfg with dialect := .siemens840d }
-          mill5Cfg := { cfg.mill5Cfg with dialect := .siemens840d } }
+          mill5Cfg := { cfg.mill5Cfg with dialect := .siemens840d }
+          toolSetupCfg := { cfg.toolSetupCfg with dialect := .siemens840d } }
         rest
     | "okuma" | "okuma_osp" =>
       parseArgsLoop
         { cfg with
           mill3Cfg := { cfg.mill3Cfg with dialect := .okumaOsp }
           mill5Cfg := { cfg.mill5Cfg with dialect := .okumaOsp }
-          millTurnCfg := { cfg.millTurnCfg with dialect := .okumaMultus } }
+          millTurnCfg := { cfg.millTurnCfg with dialect := .okumaMultus }
+          toolSetupCfg := { cfg.toolSetupCfg with dialect := .okumaOsp } }
         rest
     | "mazak" | "mazak_eia" | "integrex" =>
-      parseArgsLoop { cfg with millTurnCfg := { cfg.millTurnCfg with dialect := .mazakIntegrex } } rest
+      parseArgsLoop
+        { cfg with
+          millTurnCfg := { cfg.millTurnCfg with dialect := .mazakIntegrex }
+          toolSetupCfg := { cfg.toolSetupCfg with dialect := .mazakEia } }
+        rest
     | other => .error s!"Unsupported --dialect '{other}'."
   | "--forbid-a" :: rest =>
     parseArgsLoop { cfg with mill5Cfg := { cfg.mill5Cfg with allowA := false } } rest
@@ -586,7 +715,8 @@ def parseArgsLoop (cfg : CliConfig) : List String → Except String CliConfig
       parseArgsLoop
         { cfg with
           latheCfg := { cfg.latheCfg with stockOdDia := d }
-          millTurnCfg := { cfg.millTurnCfg with stockOdDia := d } }
+          millTurnCfg := { cfg.millTurnCfg with stockOdDia := d }
+          toolSetupCfg := { cfg.toolSetupCfg with stockDia := d } }
         rest
     | none => .error s!"Invalid --stock-dia value '{v}'."
   | "--stock-front-z" :: v :: rest =>
@@ -627,7 +757,8 @@ def parseArgsLoop (cfg : CliConfig) : List String → Except String CliConfig
       parseArgsLoop
         { cfg with
           latheCfg := { cfg.latheCfg with maxMachineRpm := r }
-          millTurnCfg := { cfg.millTurnCfg with maxMachineRpm := r } }
+          millTurnCfg := { cfg.millTurnCfg with maxMachineRpm := r }
+          toolSetupCfg := { cfg.toolSetupCfg with machineMaxRpm := r } }
         rest
     | none => .error s!"Invalid --max-rpm value '{v}'."
   | "--retract-z" :: v :: rest =>
@@ -648,6 +779,13 @@ def parseArgsLoop (cfg : CliConfig) : List String → Except String CliConfig
           mill5Cfg := { cfg.mill5Cfg with clearanceZ := z } }
         rest
     | none => .error s!"Invalid --clearance-z value '{v}'."
+  | "--base-clearance-z" :: v :: rest =>
+    match parseMicrons v with
+    | some z =>
+      parseArgsLoop
+        { cfg with mill3Cfg := { cfg.mill3Cfg with baseClearanceZ := some z } }
+        rest
+    | none => .error s!"Invalid --base-clearance-z value '{v}'."
   | "--safe-rotary-z" :: v :: rest =>
     match parseMicrons v with
     | some z =>
@@ -766,6 +904,27 @@ def parseArgsLoop (cfg : CliConfig) : List String → Except String CliConfig
           millTurnCfg := { cfg.millTurnCfg with keepOuts := cfg.millTurnCfg.keepOuts ++ [box] } }
         rest
     | none => .error s!"Invalid --keep-out spec '{spec}' (expected name:xmin,xmax,ymin,ymax,zmin,zmax)."
+  | "--stage-count" :: v :: rest =>
+    match parseIntVal v with
+    | some n =>
+      if n ≥ 0 then
+        parseArgsLoop
+          { cfg with
+            mill3Cfg := { cfg.mill3Cfg with
+              stageKeepOuts := ensureStageCount cfg.mill3Cfg.stageKeepOuts n.toNat } }
+          rest
+      else
+        .error s!"Invalid --stage-count value '{v}' (expected non-negative integer)."
+    | none => .error s!"Invalid --stage-count value '{v}'."
+  | "--stage-keep-out" :: spec :: rest =>
+    match parseStageKeepOutArg spec with
+    | some (stIdx, box) =>
+      parseArgsLoop
+        { cfg with
+          mill3Cfg := { cfg.mill3Cfg with
+            stageKeepOuts := addStageKeepOut cfg.mill3Cfg.stageKeepOuts stIdx box } }
+        rest
+    | none => .error s!"Invalid --stage-keep-out spec '{spec}' (expected <stageIdx>:[name:]xmin,xmax,ymin,ymax,[zmin,]zmax)."
   | "-" :: rest => parseArgsLoop { cfg with filePath := none } rest
   | arg :: rest =>
     if arg.startsWith "--" then
@@ -883,6 +1042,144 @@ def fmtMillTurnViolationKind : MillTurnViolationKind → String
   | .degenerateFullCircleArc           => "DEGENERATE_FULL_CIRCLE_ARC"
   | .tapWithoutPriorDrill              => "TAP_WITHOUT_PRIOR_DRILL"
 
+def fmtToolSetupViolationKind : ToolSetupViolationKind → String
+  | .siemensParentheses    => "TOOL_SETUP_SIEMENS_PARENTHESES"
+  | .unrecognizedCommand c => s!"TOOL_SETUP_UNRECOGNIZED_COMMAND({c})"
+  | .forbiddenG96Css       => "TOOL_SETUP_FORBIDDEN_G96_CSS"
+  | .mazakG28W0            => "TOOL_SETUP_MAZAK_G28_W0"
+  | .rpmExceedsCeiling     => "TOOL_SETUP_RPM_EXCEEDS_CEILING"
+  | .unbalancedG91         => "TOOL_SETUP_UNBALANCED_G91"
+  | .forbiddenG00Rapid     => "TOOL_SETUP_FORBIDDEN_G00_RAPID"
+  | .absoluteG01Move       => "TOOL_SETUP_ABSOLUTE_G01_MOVE"
+  | .feedModeSpindleOn     => "TOOL_SETUP_FEED_MODE_SPINDLE_ON"
+  | .feedModeSpindleOff    => "TOOL_SETUP_FEED_MODE_SPINDLE_OFF"
+  | .spindleOnAtM00        => "TOOL_SETUP_SPINDLE_ON_AT_M00"
+  | .spindleOnAtToolChange => "TOOL_SETUP_SPINDLE_ON_AT_TOOL_CHANGE"
+  | .toolSlotMismatch      => "TOOL_SETUP_TOOL_SLOT_MISMATCH"
+  | .spindleOnAtProgramEnd => "TOOL_SETUP_SPINDLE_ON_AT_PROGRAM_END"
+  | .missingProgramEnd     => "TOOL_SETUP_MISSING_PROGRAM_END"
+
+def fmtToolSetupDialect : ToolSetupDialect → String
+  | .isoGeneric  => "ISO Generic"
+  | .fanucIso    => "Fanuc / Mitsubishi ISO"
+  | .haasNgc     => "Haas NGC"
+  | .siemens840d => "Siemens SINUMERIK 840D / 828D"
+  | .okumaOsp    => "Okuma OSP"
+  | .mazakEia    => "Mazak EIA"
+
+def skipSpacesChars : List Char → List Char
+  | [] => []
+  | c :: cs => if c.isWhitespace then skipSpacesChars cs else c :: cs
+
+def takeUntilCloseParen : List Char → Option (List Char × List Char)
+  | [] => none
+  | ')' :: cs => some ([], cs)
+  | c :: cs =>
+    match takeUntilCloseParen cs with
+    | some (inner, rest) => some (c :: inner, rest)
+    | none => none
+
+def scanSiemensIcAcFuel : Nat → List Char → List Char → Bool → Bool → Bool → Bool →
+    (List Char × Bool × Bool × Bool)
+  | 0, cs, acc, _, hasIc, hasAc, err => (acc.reverse ++ cs, hasIc, hasAc, err)
+  | _, [], acc, _, hasIc, hasAc, err => (acc.reverse, hasIc, hasAc, err)
+  | fuel + 1, c :: cs, acc, prevIdent, hasIc, hasAc, err =>
+    let cu := c.toUpper
+    let isAxis := cu == 'X' || cu == 'Y' || cu == 'Z'
+    let curIdent := c.isAlpha || c.isDigit || c == '_'
+    if isAxis && !prevIdent then
+      match skipSpacesChars cs with
+      | '=' :: rest1 =>
+        match skipSpacesChars rest1 with
+        | a :: b :: rest2 =>
+          let au := a.toUpper
+          let bu := b.toUpper
+          let isIc := au == 'I' && bu == 'C'
+          let isAc := au == 'A' && bu == 'C'
+          if isIc || isAc then
+            match skipSpacesChars rest2 with
+            | '(' :: rest3 =>
+              match takeUntilCloseParen rest3 with
+              | some (innerChars, afterParen) =>
+                let innerStr := (String.ofList innerChars).trimAscii.toString
+                let numOk := (parseMicrons innerStr).isSome
+                scanSiemensIcAcFuel fuel afterParen (' ' :: acc) false
+                  (hasIc || isIc) (hasAc || isAc) (err || !numOk)
+              | none =>
+                (acc.reverse, hasIc, hasAc, true)
+            | _ =>
+              scanSiemensIcAcFuel fuel cs (c :: acc) curIdent hasIc hasAc err
+          else
+            scanSiemensIcAcFuel fuel cs (c :: acc) curIdent hasIc hasAc err
+        | _ =>
+          scanSiemensIcAcFuel fuel cs (c :: acc) curIdent hasIc hasAc err
+      | _ =>
+        scanSiemensIcAcFuel fuel cs (c :: acc) curIdent hasIc hasAc err
+    else
+      scanSiemensIcAcFuel fuel cs (c :: acc) curIdent hasIc hasAc err
+
+def extractLimsFromLine (s : String) : Option Rpm × String :=
+  let toks := s.splitOn " "
+  let rec go (acc : List String) (limsOpt : Option Rpm) : List String → Option Rpm × String
+    | [] => (limsOpt, String.intercalate " " acc.reverse)
+    | tok :: rest =>
+      let tu := tok.trimAscii.toString.toUpper
+      if tu.startsWith "LIMS=" then
+        let valStr := ((tok.trimAscii.toString).drop 5).toString
+        go acc (parseIntVal valStr) rest
+      else
+        go (tok :: acc) limsOpt rest
+  go [] none toks
+
+def parseToolSetupLine (isSiemens : Bool) (lineNo : Nat) (raw : String) : ToolSetupBlock :=
+  let semiClean := stripSemicolonComment raw
+  let (limsOpt, noLims) := extractLimsFromLine semiClean
+  let (sanitizedChars, hasIc, hasAc, parenErr) :=
+    if isSiemens then
+      let cs := noLims.toList
+      scanSiemensIcAcFuel (cs.length + 1) cs [] false false false false
+    else
+      (noLims.toList, false, false, false)
+  let sanitizedStr := String.ofList sanitizedChars
+  let semiUpper := sanitizedStr.trimAscii.toString.toUpper
+  let allowedSiemensParenCall :=
+    semiUpper.startsWith "MSG(" || semiUpper.startsWith "TRAORI(" ||
+    semiUpper.startsWith "CYCLE" || semiUpper.startsWith "MCALL CYCLE"
+  let hasParenComment :=
+    isSiemens && !allowedSiemensParenCall &&
+    sanitizedChars.any (fun c => c == '(' || c == ')')
+  let rb := parseGcodeLine lineNo sanitizedStr
+  { lineNo            := lineNo
+    gCodes            := rb.gCodes
+    mCodes            := rb.mCodes
+    x                 := rb.x
+    y                 := rb.y
+    z                 := rb.z
+    u                 := rb.u
+    w                 := rb.w
+    s                 := rb.s
+    lims              := limsOpt
+    t                 := rb.t
+    h                 := rb.h
+    supa              := rb.supa
+    siemensIcAxes     := hasIc
+    siemensAcAxes     := hasAc
+    hasParenComment   := hasParenComment
+    hasParenSyntaxErr := parenErr
+    unknownCmds       := rb.unknownCmds }
+
+def parseToolSetupBlocks (isSiemens : Bool) (text : String) : List ToolSetupBlock :=
+  let rawLines := text.splitOn "\n"
+  let rec go (lineNo : Nat) (acc : List ToolSetupBlock) : List String → List ToolSetupBlock
+    | [] => acc.reverse
+    | raw :: rest =>
+      let trimmed := raw.trimAscii.toString
+      if trimmed.startsWith "===" && trimmed.endsWith "===" && trimmed.length > 6 then
+        go (lineNo + 1) acc rest
+      else
+        go (lineNo + 1) (parseToolSetupLine isSiemens lineNo raw :: acc) rest
+  go 1 [] rawLines
+
 def fmtMill3Dialect : Mill3Dialect → String
   | .isoGeneric  => "ISO Generic (Mitsubishi M80 / Fanuc ISO)"
   | .fanucIso    => "Fanuc / Mitsubishi ISO"
@@ -934,6 +1231,11 @@ def printUsage : IO Unit := do
   IO.println ""
   IO.println "Shared options:"
   IO.println "  --keep-out <name:xmin,xmax,ymin,ymax,zmin,zmax>   Add 3D keep-out box (mm)"
+  IO.println "  --stage-count <N>                                 Declare N workholding stages for mill3"
+  IO.println "  --stage-keep-out <idx:[name:]x1,x2,y1,y2,[z1,]z2> Add stage-scoped 3D keep-out box for mill3 (mm)"
+  IO.println "  --base-clearance-z <mm>                           Lowered clearance Z after final stage faces stockTopZ"
+  IO.println "  --verify-tool-setup                               Verify Companion Tool Setup NC invariants"
+  IO.println "  --tool-slot <station[:offset]>                    Add expected ToolSlot for --verify-tool-setup"
 
 /-- Decode UTF-16LE bytes (skipping 2-byte BOM) into a String (total structural recursion). -/
 def decodeUtf16LeFuel : Nat → ByteArray → Nat → List Char → List Char
@@ -993,6 +1295,35 @@ def main (args : List String) : IO UInt32 := do
     | some path => readGcodeFile path
     | none      => readStdinAll
 
+  if cfg.verifyToolSetup then
+    let blocks := parseToolSetupBlocks cfg.toolSetupCfg.isSiemens content
+    let violations := checkToolSetup cfg.toolSetupCfg blocks
+    if !violations.isEmpty then
+      for v in violations do
+        printRejection s!"tool-setup ({fmtToolSetupDialect cfg.toolSetupCfg.dialect})" "tool_setup"
+          v.lineNo (fmtToolSetupViolationKind v.kind) v.detail
+      return 1
+    IO.println "======================================================================"
+    IO.println "CERTIFIED SAFE — PROOF-CARRYING G-CODE CERTIFICATE (LEAN 4)"
+    IO.println "======================================================================"
+    IO.println s!"Mode:             tool-setup ({fmtToolSetupDialect cfg.toolSetupCfg.dialect})"
+    IO.println s!"Blocks Verified:  {blocks.length} NC blocks verified"
+    IO.println s!"Safety Envelope:  max_rpm={cfg.toolSetupCfg.effectiveMaxRpm}, lathe_like={cfg.toolSetupCfg.isLatheLike}, mill_turn={cfg.toolSetupCfg.isMillTurn}, slot_parity={cfg.toolSetupCfg.enforceSlotParity}"
+    IO.println "Proven Theorems (ClearNCProofs.ToolSetupSafety, zero sorry, standard axioms):"
+    IO.println "  [PROVED] checkToolSetup_sound              : Empty violation list implies all 10 invariants hold on every trace step"
+    IO.println "  [PROVED] toolSetup_sound_no_css_g96        : Zero G96/G961 constant surface speed anywhere in program"
+    IO.println "  [PROVED] toolSetup_sound_no_workpiece_g00  : Zero workpiece G00 rapids (machine-home retracts only)"
+    IO.println "  [PROVED] toolSetup_sound_incremental_g01   : Zero absolute X/Y/Z G01 moves (incremental U/W, IC(..), or G91..G90 only)"
+    IO.println "  [PROVED] toolSetup_sound_spindle_stopped   : Spindle stopped (M05) before every M00, tool change, and M30/M02"
+    IO.println "  [PROVED] toolSetup_sound_feed_mode_interlock: G98/G94 before spindle-off G01; G99/G95 before spindle-on G01"
+    IO.println "  [PROVED] toolSetup_sound_rpm_ceiling       : Every S and LIMS= obeys <= min(1200, machine_max_rpm)"
+    IO.println "  [PROVED] toolSetup_sound_balanced_g91      : Modal G91 never leaked across safe home, M00, tool change, or M30/M02"
+    IO.println "  [PROVED] toolSetup_sound_dialect_syntax    : Clean dialect syntax (zero Siemens parens) and valid M30/M02 end"
+    IO.println "  [PROVED] toolSetup_sound_tool_slot_parity  : Tool calls match resolved production ToolSlot station/offset"
+    IO.println "  [PROVED] toolSetup_sound_no_mazak_g28_w0   : Zero G28 W0. on Mazak Integrex Mill-Turn"
+    IO.println "======================================================================"
+    return 0
+
   let sections := parseSections content
   let mut totalBlocks : Nat := 0
   let mut failed : Bool := false
@@ -1046,7 +1377,7 @@ def main (args : List String) : IO UInt32 := do
   | .mill3 =>
     IO.println s!"Mode:             mill3 ({fmtMill3Dialect cfg.mill3Cfg.dialect})"
     IO.println s!"Sections Checked: {sections.length} ({totalBlocks} NC blocks verified)"
-    IO.println s!"Safety Envelope:  retract_z={cfg.mill3Cfg.retractZ}um, clearance_z={cfg.mill3Cfg.clearanceZ}um, vise_z={cfg.mill3Cfg.viseJawTopZ}um, keep_outs={cfg.mill3Cfg.keepOuts.length}"
+    IO.println s!"Safety Envelope:  retract_z={cfg.mill3Cfg.retractZ}um, clearance_z={cfg.mill3Cfg.clearanceZ}um, vise_z={cfg.mill3Cfg.viseJawTopZ}um, keep_outs={cfg.mill3Cfg.keepOuts.length}, stages={cfg.mill3Cfg.stageKeepOuts.length}"
     IO.println "Proven Theorems (ClearNCProofs.SafetyGate, zero sorry, standard axioms):"
     IO.println "  [PROVED] mill3_soundness_rapid_safety           : Entire 3D G00 rapid segment clears vise/clamps mid-flight & clearance"
     IO.println "  [PROVED] mill3_soundness_no_g68_leak_tool_change: G68 coordinate rotation never leaked across M06; Z home enforced"
@@ -1058,6 +1389,7 @@ def main (args : List String) : IO UInt32 := do
     IO.println "  [PROVED] mill3_soundness_comp_and_tap_safety    : Cutter comp avoids arcs/leaks; rigid tapping excludes smoothing & comp"
     IO.println "  [PROVED] mill3_soundness_holder_clearance       : Stepped tool-holder tier clears all configured 3D keep-out boxes"
     IO.println "  [PROVED] mill3_soundness_pr26_31_guards         : Dialect isolation, TRANS cancel, tap-before-drill & degenerate-arc safety"
+    IO.println "  [PROVED] mill3_soundness_multistage_keepouts    : Per-stage M00 clamp-swap keep-out clearance & monotonic stage tracking"
   | .mill5 =>
     IO.println s!"Mode:             mill5 ({fmtMill5Dialect cfg.mill5Cfg.dialect})"
     IO.println s!"Sections Checked: {sections.length} ({totalBlocks} NC blocks verified)"
