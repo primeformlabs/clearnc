@@ -29,6 +29,7 @@ pub mod geom2d;
 pub mod gouge_verify;
 pub mod hole_opt;
 pub mod inprocess_probe;
+pub mod ipw25d;
 pub mod lathe_opt;
 pub mod lathe_path;
 pub mod lexer;
@@ -52,6 +53,7 @@ pub mod schema;
 #[cfg(all(feature = "serve", not(target_arch = "wasm32")))]
 pub mod serve;
 pub mod setup_card;
+pub mod setup_opt;
 pub mod simulate;
 pub mod simulate_mill5;
 pub mod simulate_millturn;
@@ -928,7 +930,7 @@ pub(crate) fn compile_expanded_with_upstream(
             ) {
                 Ok((nc_map, smap)) => {
                     let gcode = CompiledGcode::Setups(nc_map);
-                    let mut gc_verify = gcode_verify::verify_compiled_gcode_with_options(
+                    let mut gc_verify = gcode_verify::verify_compiled_gcode_with_plan_sim(
                         &optimized,
                         &plan,
                         &gcode,
@@ -937,6 +939,7 @@ pub(crate) fn compile_expanded_with_upstream(
                         &options.mill3_post,
                         &options.lathe_post,
                         sim_res,
+                        sim.as_ref(),
                     );
                     let tool_setup_gcode = post_tool_setup::generate_tool_setup_gcode(
                         &optimized,
@@ -1097,7 +1100,7 @@ pub(crate) fn compile_expanded_with_upstream(
             ) {
                 Ok((nc_map, smap)) => {
                     let gcode = CompiledGcode::Setups(nc_map);
-                    let mut gc_verify = gcode_verify::verify_compiled_gcode_with_options(
+                    let mut gc_verify = gcode_verify::verify_compiled_gcode_with_plan_sim(
                         &optimized,
                         &plan,
                         &gcode,
@@ -1106,6 +1109,7 @@ pub(crate) fn compile_expanded_with_upstream(
                         &options.mill3_post,
                         &options.lathe_post,
                         sim_res,
+                        sim.as_ref(),
                     );
                     let tool_setup_gcode = post_tool_setup::generate_tool_setup_gcode(
                         &optimized,
@@ -1265,7 +1269,7 @@ pub(crate) fn compile_expanded_with_upstream(
             ) {
                 Ok((nc_map, smap)) => {
                     let gcode = CompiledGcode::Setups(nc_map);
-                    let mut gc_verify = gcode_verify::verify_compiled_gcode_with_options(
+                    let mut gc_verify = gcode_verify::verify_compiled_gcode_with_plan_sim(
                         &optimized,
                         &plan,
                         &gcode,
@@ -1274,6 +1278,7 @@ pub(crate) fn compile_expanded_with_upstream(
                         &options.mill3_post,
                         &options.lathe_post,
                         sim_res,
+                        sim.as_ref(),
                     );
                     let tool_setup_gcode = post_tool_setup::generate_tool_setup_gcode(
                         &optimized,

@@ -406,7 +406,7 @@ impl SimModalTracker {
     }
 }
 
-fn compute_mill3_arc_geom(
+pub(crate) fn compute_mill3_arc_geom(
     mv: &Move,
     cur_x: f64,
     cur_y: f64,
