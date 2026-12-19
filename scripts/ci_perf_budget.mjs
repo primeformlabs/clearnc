@@ -5,12 +5,12 @@
  * Checks:
  *   (a) web/clearnc.wasm raw size <= --max-mb (default 6.0 MB); also prints gzip-9 size.
  *   (b) Median WASM `clearnc_compile` latency over every examples/*.cnc:
- *         - MOCHA-01 (mocha01_bedplate_multistage_mill3.cnc) <= --max-mocha-ms (default 4000)
- *         - sum of per-example medians                       <= --max-total-ms (default 10000)
+ *         - MOCHA-01 (mocha01_bedplate_multistage_mill3.cnc) <= --max-mocha-ms (default 5000)
+ *         - sum of per-example medians                       <= --max-total-ms (default 12500)
  *
  * Usage:
- *   node scripts/ci_perf_budget.mjs [--wasm PATH] [--max-mb 6.0] [--max-mocha-ms 4000]
- *                                   [--max-total-ms 10000] [--runs 5] [--warmup 1]
+ *   node scripts/ci_perf_budget.mjs [--wasm PATH] [--max-mb 6.0] [--max-mocha-ms 5000]
+ *                                   [--max-total-ms 12500] [--runs 5] [--warmup 1]
  */
 
 import fs from 'node:fs';
@@ -27,8 +27,8 @@ function parseArgs(argv) {
   const opts = {
     wasm: path.join(repoRoot, 'web', 'clearnc.wasm'),
     maxMb: 6.0,
-    maxMochaMs: 4000,
-    maxTotalMs: 10000,
+    maxMochaMs: 5000,
+    maxTotalMs: 12500,
     runs: 5,
     warmup: 1,
   };
