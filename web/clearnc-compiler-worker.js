@@ -593,6 +593,45 @@ self.addEventListener('message', async (event) => {
       return;
     }
 
+    if (type === 'verifyNc') {
+      const t0 = performance.now();
+      const ex = await ensureExports(msg.wasmUrl);
+      if (typeof ex.clearnc_verify_nc !== 'function') {
+        self.postMessage({ type: 'result', id, unsupported: true, elapsedMs: performance.now() - t0 });
+        return;
+      }
+      const bytes = callJsonExport(ex, 'clearnc_verify_nc', msg.payload || {});
+      const transferSet = new Set();
+      const parsed = bytes && bytes.byteLength > 0 ? JSON.parse(textDecoder.decode(bytes)) : null;
+      if (parsed?.gcode_simulation) {
+        decodeSimulationHeightfields(parsed.gcode_simulation, transferSet);
+      }
+      if (parsed?.verification?.gcode_simulation) {
+        decodeSimulationHeightfields(parsed.verification.gcode_simulation, transferSet);
+      }
+      const transfers = Array.from(transferSet);
+      self.postMessage(
+        { type: 'result', id, data: parsed, decodedInWorker: true, elapsedMs: performance.now() - t0 },
+        transfers
+      );
+      return;
+    }
+
+    if (type === 'registerCustomMachine') {
+      const t0 = performance.now();
+      const ex = await ensureExports(msg.wasmUrl);
+      if (typeof ex.clearnc_register_custom_machine !== 'function') {
+        self.postMessage({ type: 'result', id, unsupported: true, elapsedMs: performance.now() - t0 });
+        return;
+      }
+      const bytes = callJsonExport(ex, 'clearnc_register_custom_machine', msg.payload || {});
+      self.postMessage(
+        { type: 'result', id, rawBuffer: bytes.buffer, elapsedMs: performance.now() - t0 },
+        [bytes.buffer]
+      );
+      return;
+    }
+
     if (type === 'compileChain') {
       const t0 = performance.now();
       const ex = await ensureExports(msg.wasmUrl);

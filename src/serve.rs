@@ -432,6 +432,32 @@ pub fn handle_http_request(req: &HttpRequest, cfg: &ServerConfig) -> HttpRespons
             let report = certify_program(&body_req, &CertifyExecOptions::default());
             HttpResponse::json(200, "OK", &report)
         }
+        ("POST", "/api/verify-nc") => {
+            let body_req: crate::gcode_verify::ExternalNcVerifyRequest =
+                match serde_json::from_slice(&req.body) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        return HttpResponse::error(
+                            400,
+                            "Bad Request",
+                            format!("Invalid JSON body: {e}"),
+                        );
+                    }
+                };
+            let report = crate::gcode_verify::verify_external_nc(&body_req);
+            HttpResponse::json(200, "OK", &report)
+        }
+        ("POST", "/api/machines/custom") => {
+            match crate::wasm::register_custom_machine_json(&req.body) {
+                Ok(bytes) => HttpResponse {
+                    status: 200,
+                    reason: "OK",
+                    content_type: "application/json; charset=utf-8",
+                    body: bytes,
+                },
+                Err(e) => HttpResponse::error(400, "Bad Request", e),
+            }
+        }
         ("GET", p) if p.starts_with("/api/") => {
             HttpResponse::error(404, "Not Found", format!("Unknown API endpoint '{p}'"))
         }
@@ -969,6 +995,58 @@ mod tests {
         // 3. Invalid JSON -> 400
         let bad_req = handle_http_request(&make_req("POST", "/api/certify", b"{bad"), &cfg);
         assert_eq!(bad_req.status, 400);
+
+        let _ = fs::remove_dir_all(&web_dir);
+    }
+
+    #[test]
+    fn api_verify_nc_and_custom_machine_endpoints() {
+        let web_dir = make_temp_web_dir();
+        let cfg = test_config(web_dir.clone());
+
+        // 1. POST /api/verify-nc valid mill3 NC
+        let vnc_body = serde_json::to_vec(&serde_json::json!({
+            "gcode": "O2001\nG90 G21 G17\nT01 M06\nS6000 M03\nG00 G43 H01 Z25.\nG00 X0. Y0.\nG01 Z-2. F400.\nG01 X20. F800.\nG00 Z25.\nM05\nG91 G28 Z0.\nG90\nM30\n",
+            "controller": "fanuc_mill",
+            "flavor": "mill_3axis",
+            "stock": { "form": "block", "size": [100.0, 80.0, 20.0] },
+            "tools": [{ "t": 1, "h": 1, "d": 1, "tool_type": "flat_end_mill", "dia_mm": 10.0, "flute_len_mm": 22.0, "reach_mm": 35.0, "center_cutting": true }]
+        }))
+        .unwrap();
+        let vnc_res = handle_http_request(&make_req("POST", "/api/verify-nc", &vnc_body), &cfg);
+        assert_eq!(vnc_res.status, 200);
+        let vnc_json: serde_json::Value = serde_json::from_slice(&vnc_res.body).unwrap();
+        assert_eq!(vnc_json["ok"], true, "verify-nc failed: {vnc_json}");
+        assert_eq!(vnc_json["sim_collisions_total"], 0);
+
+        let vnc_bad = handle_http_request(&make_req("POST", "/api/verify-nc", b"{bad"), &cfg);
+        assert_eq!(vnc_bad.status, 400);
+
+        // 2. POST /api/machines/custom registers a custom machine visible in /api/schema
+        let mut prof = crate::machines::resolve_machine("haas_vf2ss").unwrap();
+        prof.id = "custom_http_vf2_test".into();
+        prof.name = "Custom HTTP VF-2".into();
+        prof.default = false;
+        let cm_body = serde_json::to_vec(&prof).unwrap();
+        let cm_res =
+            handle_http_request(&make_req("POST", "/api/machines/custom", &cm_body), &cfg);
+        assert_eq!(cm_res.status, 200);
+        let cm_json: serde_json::Value = serde_json::from_slice(&cm_res.body).unwrap();
+        assert_eq!(cm_json["ok"], true);
+        assert_eq!(cm_json["registered"][0]["id"], "custom_http_vf2_test");
+
+        let schema_res = handle_http_request(&make_req("GET", "/api/schema", b""), &cfg);
+        assert_eq!(schema_res.status, 200);
+        let schema_json: serde_json::Value = serde_json::from_slice(&schema_res.body).unwrap();
+        assert!(schema_json["controllers"]["mill_3axis"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["id"] == "custom_http_vf2_test"));
+
+        let cm_bad =
+            handle_http_request(&make_req("POST", "/api/machines/custom", b"{bad"), &cfg);
+        assert_eq!(cm_bad.status, 400);
 
         let _ = fs::remove_dir_all(&web_dir);
     }

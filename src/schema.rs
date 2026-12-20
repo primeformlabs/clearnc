@@ -177,7 +177,12 @@ fn op(
 }
 
 pub fn build_schema() -> ClearncSchema {
-    let machines = crate::machines::builtin_machines();
+    let mut machines = crate::machines::builtin_machines();
+    for cm in crate::machines::custom_machines() {
+        if !machines.iter().any(|m| m.id.eq_ignore_ascii_case(&cm.id)) {
+            machines.push(cm);
+        }
+    }
     let mut controllers: BTreeMap<String, Vec<ControllerSchema>> = BTreeMap::new();
     for m in &machines {
         controllers.entry(m.flavor.clone()).or_default().push(ControllerSchema {

@@ -745,11 +745,15 @@ function enqueueCoalescedCompile(type, payload) {
 
 /* ===== PUBLIC RPC EXPORTS ===== */
 
-export async function getSchema() {
+let _cachedSchema = null;
+
+export async function getSchema({ forceRefresh = false } = {}) {
+  if (!forceRefresh && _cachedSchema) return _cachedSchema;
   await initWasm();
   if (activeMode === 'worker' && compilerWorker) {
     const res = await sendWorkerRpc('schema');
-    return decodeJsonBuffer(res.rawBuffer);
+    _cachedSchema = decodeJsonBuffer(res.rawBuffer);
+    return _cachedSchema;
   }
   const ex = await initDirectWasm();
   const status = ex.clearnc_schema() | 0;
@@ -757,11 +761,12 @@ export async function getSchema() {
   if (status !== 0 && result && result.error) {
     throw new Error(result.error);
   }
+  _cachedSchema = result;
   return result;
 }
 
-export async function listMachines() {
-  const schema = await getSchema();
+export async function listMachines(opts = undefined) {
+  const schema = await getSchema(opts);
   return Array.isArray(schema?.machines) ? schema.machines : [];
 }
 
@@ -874,6 +879,78 @@ export async function compileChain(req) {
     throw new Error('Loaded clearnc.wasm does not export clearnc_compile_chain');
   }
   return callDirectJsonExport('clearnc_compile_chain', req);
+}
+
+/**
+ * Verify an arbitrary external G-code program (`.nc`/`.tap`/`.mpf`) via
+ * `POST /api/verify-nc` when running under `clearnc serve`, or `clearnc_verify_nc` in WASM.
+ */
+export async function verifyNc(req) {
+  if (hasClearncHttpServer()) {
+    const resp = await fetch(new URL('/api/verify-nc', window.location.origin), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(req ?? {}),
+    });
+    const data = await resp.json().catch(() => null);
+    if (!resp.ok) {
+      throw new Error(data?.error || `HTTP ${resp.status} verifying external NC`);
+    }
+    return data;
+  }
+  await initWasm();
+  if (activeMode === 'worker' && compilerWorker) {
+    const res = await sendWorkerRpc('verifyNc', req);
+    if (res?.unsupported) {
+      throw new Error('Loaded clearnc.wasm does not export clearnc_verify_nc (rebuild WASM or run under clearnc serve).');
+    }
+    if (res?.decodedInWorker) return res.data;
+    return decodeJsonBuffer(res.rawBuffer);
+  }
+  const ex = await initDirectWasm();
+  if (typeof ex.clearnc_verify_nc !== 'function') {
+    throw new Error('Loaded clearnc.wasm does not export clearnc_verify_nc (rebuild WASM or run under clearnc serve).');
+  }
+  return callDirectJsonExport('clearnc_verify_nc', req);
+}
+
+/**
+ * Register one or more custom shop `MachineProfile` JSON objects via
+ * `POST /api/machines/custom` when running under `clearnc serve`, or
+ * `clearnc_register_custom_machine` in WASM. Automatically invalidates cached schema/machines.
+ */
+export async function registerCustomMachine(profile) {
+  const payload = profile ?? {};
+  let result;
+  if (hasClearncHttpServer()) {
+    const resp = await fetch(new URL('/api/machines/custom', window.location.origin), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await resp.json().catch(() => null);
+    if (!resp.ok) {
+      throw new Error(data?.error || `HTTP ${resp.status} registering custom machine`);
+    }
+    result = data;
+  } else {
+    await initWasm();
+    if (activeMode === 'worker' && compilerWorker) {
+      const res = await sendWorkerRpc('registerCustomMachine', payload);
+      if (res?.unsupported) {
+        throw new Error('Loaded clearnc.wasm does not export clearnc_register_custom_machine (rebuild WASM or run under clearnc serve).');
+      }
+      result = decodeJsonBuffer(res.rawBuffer);
+    } else {
+      const ex = await initDirectWasm();
+      if (typeof ex.clearnc_register_custom_machine !== 'function') {
+        throw new Error('Loaded clearnc.wasm does not export clearnc_register_custom_machine (rebuild WASM or run under clearnc serve).');
+      }
+      result = await callDirectJsonExport('clearnc_register_custom_machine', payload);
+    }
+  }
+  _cachedSchema = null;
+  return result;
 }
 
 export async function formatProgram(source, opts = {}) {
@@ -1287,6 +1364,8 @@ export const ClearNCWasmClient = {
   compileFull,
   simulate,
   certify,
+  verifyNc,
+  registerCustomMachine,
   formatProgram,
   createExactSession,
   evalExactFrame,
