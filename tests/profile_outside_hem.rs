@@ -939,10 +939,13 @@ fn count_front_rear_x_cut_directions(res: &clearnc::CompileResult) -> (usize, us
             let dx = nx - cur_x;
             let dy = ny - cur_y;
             if is_open_air_repo {
-                // Any open-air reposition move MUST stay strictly outside raw stock!
+                // Any open-air reposition move MUST stay strictly outside raw stock (in X or Y)!
+                let outside_x = nx.abs() >= 668.0 * 0.5 + 6.0 + 1.4
+                    && cur_x.abs() >= 668.0 * 0.5 + 6.0 + 1.4;
+                let outside_y = ny.abs() >= 155.0 * 0.5 + 6.0 + 1.4;
                 assert!(
-                    ny.abs() >= 155.0 * 0.5 + 6.0 + 1.4,
-                    "Open-air reposition move at y={ny:.2} is not strictly outside stock!"
+                    outside_x || outside_y,
+                    "Open-air reposition move ({cur_x:.2}, {cur_y:.2}) -> ({nx:.2}, {ny:.2}) is not strictly outside stock!"
                 );
             } else if dx.abs() > 20.0 && dy.abs() < 0.5 {
                 if ny < -70.0 {

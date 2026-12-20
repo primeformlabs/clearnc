@@ -313,6 +313,8 @@ pub struct Mill3DatumFrame {
     pub part_bounds: Option<[f64; 4]>,
     /// Per-edge finished walls resolved from prior setups' machined 3D planes / outer profiles.
     pub resolved_part_edges: ResolvedPartEdges,
+    /// Optional single-setup finished-wall contour name declared via `datum { part_ref: ... }`.
+    pub part_ref: Option<String>,
     pub pickup_mode: DatumPickupMode,
     /// Visual margin in mm (`0.0` unless `pickup: rough_visual`).
     pub visual_margin_mm: f64,
@@ -329,6 +331,7 @@ impl Default for Mill3DatumFrame {
             raw_stock_bounds: [-50.0, 50.0, -50.0, 50.0],
             part_bounds: None,
             resolved_part_edges: ResolvedPartEdges::default(),
+            part_ref: None,
             pickup_mode: DatumPickupMode::Standard,
             visual_margin_mm: 0.0,
         }
@@ -480,6 +483,49 @@ impl Mill3DatumFrame {
         let mut out = Vec::new();
         if let Some(instr) = self.operator_pickup_instruction(work_offset) {
             out.push(instr);
+        }
+        if let Some(ref ref_name) = self.part_ref {
+            let mut offsets = Vec::new();
+            match self.x_zero {
+                XZeroKind::PartLeft => {
+                    if let Some(x) = self.resolved_part_edges.x_min {
+                        let d = x - self.raw_stock_bounds[0];
+                        let dir = if d >= 0.0 { "inside" } else { "outside" };
+                        offsets.push(format!("{:.2}mm {dir} raw -X", d.abs()));
+                    }
+                }
+                XZeroKind::PartRight => {
+                    if let Some(x) = self.resolved_part_edges.x_max {
+                        let d = self.raw_stock_bounds[1] - x;
+                        let dir = if d >= 0.0 { "inside" } else { "outside" };
+                        offsets.push(format!("{:.2}mm {dir} raw +X", d.abs()));
+                    }
+                }
+                _ => {}
+            }
+            match self.y_zero {
+                YZeroKind::PartFront => {
+                    if let Some(y) = self.resolved_part_edges.y_min {
+                        let d = y - self.raw_stock_bounds[2];
+                        let dir = if d >= 0.0 { "inside" } else { "outside" };
+                        offsets.push(format!("{:.2}mm {dir} raw -Y", d.abs()));
+                    }
+                }
+                YZeroKind::PartRear => {
+                    if let Some(y) = self.resolved_part_edges.y_max {
+                        let d = self.raw_stock_bounds[3] - y;
+                        let dir = if d >= 0.0 { "inside" } else { "outside" };
+                        offsets.push(format!("{:.2}mm {dir} raw +Y", d.abs()));
+                    }
+                }
+                _ => {}
+            }
+            if !offsets.is_empty() {
+                out.push(format!(
+                    "FINISHED-WALL DATUM REF (part_ref={ref_name}): {work_offset} origin is {}.",
+                    offsets.join(", ")
+                ));
+            }
         }
         if self.is_rough_visual() {
             out.push(format!(
@@ -1468,8 +1514,51 @@ pub fn resolve_mill3_xy_datum(
     let raw_stock_bounds = wp_bounds.raw_stock;
     let (mut resolved_part_edges, prior_face_milled) =
         infer_prior_machined_part_edges_with_flags(prog, setup);
-    let part_bounds = infer_setup_part_xy_bounds(prog, setup, &wp_bounds);
+    let mut part_bounds = infer_setup_part_xy_bounds(prog, setup, &wp_bounds);
     let local_pre_machined = resolve_local_pre_machined_xy(prog, setup);
+
+    // Optional single-setup finished-wall contour reference (`datum { part_ref: <contour> }`).
+    // Populates only unresolved `resolved_part_edges` so prior setup machined planes always win.
+    let (part_ref, part_ref_bounds): (Option<String>, Option<[f64; 4]>) = match setup
+        .datum
+        .get("part_ref")
+        .and_then(|v| match v {
+            EvalVal::Ident(s) | EvalVal::Str(s) => Some(s.as_str()),
+            _ => None,
+        }) {
+        Some(ref_name) => {
+            let bounds = prog
+                .contours
+                .get(ref_name)
+                .and_then(contour_to_polygon)
+                .and_then(|pts| polygon_bounds(&pts))
+                .map(|(x0, x1, y0, y1)| [x0, x1, y0, y1]);
+            if bounds.is_some() {
+                (Some(ref_name.to_string()), bounds)
+            } else {
+                (None, None)
+            }
+        }
+        None => (None, None),
+    };
+    if let Some(rb) = part_ref_bounds {
+        if resolved_part_edges.x_min.is_none() {
+            resolved_part_edges.x_min = Some(rb[0]);
+        }
+        if resolved_part_edges.x_max.is_none() {
+            resolved_part_edges.x_max = Some(rb[1]);
+        }
+        if resolved_part_edges.y_min.is_none() {
+            resolved_part_edges.y_min = Some(rb[2]);
+        }
+        if resolved_part_edges.y_max.is_none() {
+            resolved_part_edges.y_max = Some(rb[3]);
+        }
+        if part_bounds.is_none() {
+            part_bounds = Some(rb);
+        }
+    }
+    let has_part_ref = part_ref_bounds.is_some();
 
     // Apply declared `pre_machined` faces for any edge NOT already resolved from an earlier setup:
     // - If `part_bounds` exists (e.g. finished outer profile wall in this setup while ends are still raw),
@@ -1500,19 +1589,23 @@ pub fn resolve_mill3_xy_datum(
                 (wp_bounds.reduced_from_prior && resolved_part_edges.x_min.is_some())
                     || prior_face_milled[0]
                     || local_pre_machined[0]
+                    || has_part_ref
             } else {
                 (wp_bounds.reduced_from_prior && resolved_part_edges.x_max.is_some())
                     || prior_face_milled[1]
                     || local_pre_machined[1]
+                    || has_part_ref
             };
             let use_part_y = if is_front {
                 (wp_bounds.reduced_from_prior && resolved_part_edges.y_min.is_some())
                     || prior_face_milled[2]
                     || local_pre_machined[2]
+                    || has_part_ref
             } else {
                 (wp_bounds.reduced_from_prior && resolved_part_edges.y_max.is_some())
                     || prior_face_milled[3]
                     || local_pre_machined[3]
+                    || has_part_ref
             };
             x_zero = match (is_left, use_part_x) {
                 (true, true) => XZeroKind::PartLeft,
@@ -1576,6 +1669,7 @@ pub fn resolve_mill3_xy_datum(
         raw_stock_bounds,
         part_bounds,
         resolved_part_edges,
+        part_ref,
         pickup_mode,
         visual_margin_mm,
     }

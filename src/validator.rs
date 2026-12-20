@@ -123,7 +123,7 @@ const WORKHOLDING_ALLOWED_KEYS: &[&str] = &[
 const DATUM_ALLOWED_KEYS: &[&str] = &[
     "work_offset", "work_offsets", "station_order", "xy_from_datum", "part_thickness", "x_zero",
     "y_zero", "z_zero", "z0", "z_shift", "c_zero", "origin", "shift", "g52_shift", "notes",
-    "instructions", "anchor", "corner", "pickup", "visual_margin", "pre_machined",
+    "instructions", "anchor", "corner", "pickup", "visual_margin", "pre_machined", "part_ref",
 ];
 
 const SAFETY_ALLOWED_KEYS: &[&str] = &[
@@ -9553,6 +9553,57 @@ fn check_xy_datum(
             .flat_map(|st| &st.ops)
             .any(|op| matches!(op.kind.as_str(), "datum_pickup" | "locate_datum"));
 
+    // Validate `datum.part_ref` if declared (single-setup finished-wall contour reference).
+    let mut invalid_part_ref = false;
+    if let Some(part_ref_val) = setup.datum.get("part_ref") {
+        if !is_mill3 {
+            invalid_part_ref = true;
+            report.add_error(
+                "CNC-M15",
+                "xy_datum_not_supported",
+                format!(
+                    "Datum part_ref is only supported on mill_3axis block stock, not {}.",
+                    prog.flavor
+                ),
+                Some(setup.span),
+                Some(setup.title.as_str()),
+                None,
+                Some("Remove `part_ref` or use `x_zero: stock_center, y_zero: stock_center` on non-mill_3axis programs."),
+            );
+        } else {
+            match part_ref_val {
+                EvalVal::Ident(name) | EvalVal::Str(name) => {
+                    if !prog.contours.contains_key(name.as_str()) {
+                        invalid_part_ref = true;
+                        report.add_error(
+                            "CNC-M15",
+                            "missing_datum_part_ref",
+                            format!(
+                                "Datum part_ref contour '{name}' does not exist in program contours."
+                            ),
+                            Some(setup.span),
+                            Some(setup.title.as_str()),
+                            None,
+                            Some("Declare the referenced contour in the program (e.g. `contour outer_rect { rect { ... } }`) and match its name in `datum { part_ref: outer_rect }`."),
+                        );
+                    }
+                }
+                _ => {
+                    invalid_part_ref = true;
+                    report.add_error(
+                        "CNC-M15",
+                        "invalid_datum_part_ref",
+                        "Datum part_ref must be a contour identifier or string name.".to_string(),
+                        Some(setup.span),
+                        Some(setup.title.as_str()),
+                        None,
+                        Some("Example: `datum { work_offset: \"G54\", corner: front_left, part_ref: outer_rect, z_zero: stock_top }`."),
+                    );
+                }
+            }
+        }
+    }
+
     // Validate `datum.pre_machined` if declared
     if let Some(pm_val) = setup.datum.get("pre_machined") {
         if let Err(bad_tokens) = crate::datum_frame::parse_pre_machined_val(pm_val) {
@@ -9674,33 +9725,36 @@ fn check_xy_datum(
 
     // Reject unresolved `part_left`/`part_right`/`part_front`/`part_rear` datum edges
     // instead of silently falling back to raw stock bounds (Issue #57).
-    for unres in crate::datum_frame::unresolved_part_datum_edges(prog, setup) {
-        let raw_alt = match unres.edge {
-            "part_left" => "stock_left",
-            "part_right" => "stock_right",
-            "part_front" => "stock_front",
-            "part_rear" => "stock_rear",
-            _ => "stock_center",
-        };
-        let hint = format!(
-            "Machine the {} face in an earlier setup (full-face `face_mill` or `profile_outside`), \
-             declare `pre_machined: [...]` on `stock` (or `datum`) if that face was already machined in an earlier separate program, \
-             or use `{}: {}` / `{}: stock_center` if touching off raw stock.",
-            unres.canonical_face, unres.field, raw_alt, unres.field
-        );
-        report.add_error(
-            "CNC-M15",
-            "unresolved_part_datum_edge",
-            format!(
-                "Datum {}: {} cannot be resolved because no prior setup machined the corresponding canonical {} face. \
-                 ClearNC will not silently fall back to raw stock bounds.",
-                unres.field, unres.edge, unres.canonical_face
-            ),
-            Some(setup.span),
-            Some(setup.title.as_str()),
-            None,
-            Some(hint.as_str()),
-        );
+    if !invalid_part_ref {
+        for unres in crate::datum_frame::unresolved_part_datum_edges(prog, setup) {
+            let raw_alt = match unres.edge {
+                "part_left" => "stock_left",
+                "part_right" => "stock_right",
+                "part_front" => "stock_front",
+                "part_rear" => "stock_rear",
+                _ => "stock_center",
+            };
+            let hint = format!(
+                "Machine the {} face in an earlier setup (full-face `face_mill` or `profile_outside`), \
+                 declare `pre_machined: [...]` on `stock` (or `datum`) if that face was already machined in an earlier separate program, \
+                 specify `part_ref: <contour>` for single-setup finished-wall datum referencing, \
+                 or use `{}: {}` / `{}: stock_center` if touching off raw stock.",
+                unres.canonical_face, unres.field, raw_alt, unres.field
+            );
+            report.add_error(
+                "CNC-M15",
+                "unresolved_part_datum_edge",
+                format!(
+                    "Datum {}: {} cannot be resolved because no prior setup machined the corresponding canonical {} face. \
+                     ClearNC will not silently fall back to raw stock bounds.",
+                    unres.field, unres.edge, unres.canonical_face
+                ),
+                Some(setup.span),
+                Some(setup.title.as_str()),
+                None,
+                Some(hint.as_str()),
+            );
+        }
     }
 
     // Rough Visual Setup Mode: verify stock allowance on all 4 sides exceeds `visual_margin + 2.0mm`.
