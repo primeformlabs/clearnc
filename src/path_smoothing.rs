@@ -34,6 +34,13 @@ use crate::units::Dimension;
 pub const MIN_ARC_FIT_SEGMENTS: usize = 4;
 /// Maximum allowed vertex radial deviation from the fitted circle (mm).
 pub const MAX_ARC_FIT_RADIAL_DEV_MM: f64 = 0.005;
+/// Maximum allowed chord-midpoint sagitta deviation from the fitted circle (mm),
+/// preventing giant circles from bowing across long straight segments (`CNC-GC06`)
+/// while still permitting legitimate coarse circular arc tessellations.
+pub const MAX_ARC_FIT_SAGITTA_MM: f64 = 0.15;
+/// Maximum chord length ratio (`max_len / min_len`) before tight sagitta enforcement
+/// rejects straight-wall + tiny-fillet chains.
+const MAX_NONUNIFORM_CHORD_RATIO: f64 = 3.0;
 /// Maximum allowed start/end radius mismatch (mm), strictly tighter than Lean 4's 0.050mm gate.
 pub const MAX_ARC_END_RAD_ERR_MM: f64 = 0.002;
 /// Minimum arc sweep angle (degrees) for chord-to-arc compression.
@@ -624,12 +631,36 @@ fn try_fit_arc_to_points(
         return ArcFitOutcome::Invalid;
     }
 
-    // Check tight radial deviation at every vertex.
+    // Check tight radial deviation at every vertex AND chord-midpoint sagitta bounds,
+    // so a long straight wall segment + small corner fillet chords can never be fit with a
+    // bowing arc whose sagitta gouges the straight wall (`CNC-GC06`), while still permitting
+    // uniformly tessellated circular arcs (e.g. 9° chords on R=20mm, sagitta ≈ 0.062mm).
     for &(px, py) in pts {
         let err = ((px - cx).hypot(py - cy) - r).abs();
         if err > MAX_ARC_FIT_RADIAL_DEV_MM {
             return ArcFitOutcome::Invalid;
         }
+    }
+    let mut min_seg_len = f64::INFINITY;
+    let mut max_seg_len = 0.0_f64;
+    let mut max_sagitta = 0.0_f64;
+    for win in pts.windows(2) {
+        let seg_len = (win[1].0 - win[0].0).hypot(win[1].1 - win[0].1);
+        min_seg_len = min_seg_len.min(seg_len);
+        max_seg_len = max_seg_len.max(seg_len);
+        let mx = 0.5 * (win[0].0 + win[1].0);
+        let my = 0.5 * (win[0].1 + win[1].1);
+        let sagitta = ((mx - cx).hypot(my - cy) - r).abs();
+        max_sagitta = max_sagitta.max(sagitta);
+        if sagitta > MAX_ARC_FIT_SAGITTA_MM {
+            return ArcFitOutcome::Invalid;
+        }
+    }
+    if min_seg_len > 1e-6
+        && (max_seg_len / min_seg_len) > MAX_NONUNIFORM_CHORD_RATIO
+        && max_sagitta > SAFE_GOUGE_MARGIN_MM
+    {
+        return ArcFitOutcome::Invalid;
     }
 
     // Check monotonic angular progression, consistent winding, and per-segment smoothness.
@@ -1892,5 +1923,27 @@ setup "Op 1" (axis: +Z) {
         assert_eq!(bfirst.finish_overlaps_added, 1, "planar finish bore should get 1 overlap");
         let bsecond = optimize_mill3_plan(&mut bplan, &bopt);
         assert_eq!(bsecond.finish_overlaps_added, 0, "second pass should be idempotent for overlaps");
+    }
+
+    #[test]
+    fn arc_fit_rejects_long_straight_wall_plus_tiny_fillet_sagitta_gouge() {
+        // Reproduces CNC-GC06 on a 92.1 mm straight pocket wall followed by tiny R0.2 mm
+        // offset-fillet chords: vertices alone lie within 0.01 mm of a giant R≈429 mm circle,
+        // but the segment midpoint sagitta bows 2.47 mm into the straight wall.
+        let pts = [
+            (92.0, -220.9),
+            (92.0, -128.8),
+            (91.99, -128.7),
+            (91.95, -128.62),
+            (91.88, -128.56),
+        ];
+        let mv = make_xy_linear(92.0, -220.9, -5.0, 800.0);
+        assert!(
+            matches!(
+                try_fit_arc_to_points(&pts, -5.0, &[], &mv, None, None),
+                ArcFitOutcome::Invalid
+            ),
+            "must reject giant arc whose midpoint sagitta bows into straight wall"
+        );
     }
 }
