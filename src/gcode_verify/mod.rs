@@ -41,11 +41,14 @@ pub use external::{
     ExternalNcVerifyReport, ExternalNcVerifyRequest, ExternalStockSpec, ExternalToolOffset,
 };
 pub use lathe::{verify_lathe_gcode, verify_lathe_gcode_with_options};
+use lathe::verify_lathe_gcode_with_plan_sim;
 pub use lexer::DialectSyntax;
 pub use mill3::{verify_mill_gcode, verify_mill_gcode_with_options};
 use mill3::verify_mill_gcode_with_plan_sim;
 pub use mill5::verify_mill5_gcode;
+use mill5::verify_mill5_gcode_with_plan_sim;
 pub use millturn::verify_millturn_gcode;
+use millturn::verify_millturn_gcode_with_plan_sim;
 pub use tool_setup::{verify_tool_setup_gcode, verify_tool_setup_gcode_with_tooling};
 
 pub(crate) const POS_TOL_MM: f64 = 0.015;
@@ -1052,9 +1055,25 @@ pub(crate) fn verify_compiled_gcode_with_plan_sim(
             resolution,
             plan_sim,
         ),
-        "mill_5axis" => verify_mill5_gcode(prog, plan, gcode, controller, pocket_map.as_ref(), resolution),
-        "mill_turn" => verify_millturn_gcode(prog, plan, gcode, controller, pocket_map.as_ref(), resolution),
-        "lathe" => verify_lathe_gcode_with_options(
+        "mill_5axis" => verify_mill5_gcode_with_plan_sim(
+            prog,
+            plan,
+            gcode,
+            controller,
+            pocket_map.as_ref(),
+            resolution,
+            plan_sim,
+        ),
+        "mill_turn" => verify_millturn_gcode_with_plan_sim(
+            prog,
+            plan,
+            gcode,
+            controller,
+            pocket_map.as_ref(),
+            resolution,
+            plan_sim,
+        ),
+        "lathe" => verify_lathe_gcode_with_plan_sim(
             prog,
             plan,
             gcode,
@@ -1062,6 +1081,7 @@ pub(crate) fn verify_compiled_gcode_with_plan_sim(
             tooling_map,
             lathe_opts,
             resolution,
+            plan_sim,
         ),
         _ => GcodeVerificationReport {
             ok: true,

@@ -19,7 +19,7 @@ use crate::motion::{
     tooling_map_from_pockets, LathePostOptions, MotionPlan, Move, SetupMotion, ThreadCycleMode,
     ToolSlot, ToolingMap,
 };
-use crate::simulate::{simulate_program_with_lathe_context, SimResolution};
+use crate::simulate::{simulate_program_with_lathe_context, SimResolution, SimulationResult};
 use crate::units::Dimension;
 use crate::CompiledGcode;
 
@@ -112,6 +112,29 @@ pub fn verify_lathe_gcode_with_options(
     tooling_map: Option<&ToolingMap>,
     opts: &LathePostOptions,
     resolution: SimResolution,
+) -> GcodeVerificationReport {
+    verify_lathe_gcode_with_plan_sim(
+        prog,
+        plan,
+        gcode,
+        controller,
+        tooling_map,
+        opts,
+        resolution,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_lathe_gcode_with_plan_sim(
+    prog: &ExpandedProgram,
+    plan: &MotionPlan,
+    gcode: &CompiledGcode,
+    controller: &str,
+    tooling_map: Option<&ToolingMap>,
+    opts: &LathePostOptions,
+    resolution: SimResolution,
+    plan_sim: Option<&SimulationResult>,
 ) -> GcodeVerificationReport {
     let slot_map = build_slot_map(plan, tooling_map);
     let all_tool_names: Vec<String> = prog.tools.keys().cloned().collect();
@@ -206,13 +229,31 @@ pub fn verify_lathe_gcode_with_options(
     };
 
     let gcode_sim = if !replayed_plan.setups.is_empty() && !prog.setups.is_empty() {
-        let mut sim = simulate_program_with_lathe_context(
-            prog,
-            &replayed_plan,
-            resolution,
-            Some(controller),
-            Some(opts),
-        );
+        let mut sim = plan_sim
+            .and_then(|ps| {
+                super::fast_sim::try_build_fast_lathe_gcode_simulation(
+                    prog,
+                    plan,
+                    &replayed_plan,
+                    ps,
+                    gcode,
+                    resolution,
+                    &prog_summaries,
+                    &all_issues,
+                    &all_divergences,
+                    global_max_dev,
+                    false,
+                )
+            })
+            .unwrap_or_else(|| {
+                simulate_program_with_lathe_context(
+                    prog,
+                    &replayed_plan,
+                    resolution,
+                    Some(controller),
+                    Some(opts),
+                )
+            });
         prepare_gcode_simulation(&mut sim, gcode, &setup_key_by_idx);
         let mut gc_cuts_by_key: HashMap<String, usize> = HashMap::new();
         for s in &sim.setups {
