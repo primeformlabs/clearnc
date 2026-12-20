@@ -382,6 +382,8 @@ pub struct SetupMotion {
     pub flipped: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setup_pause: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engagement_opt: Option<crate::setup_opt::EngagementModulationStats>,
     pub moves: Vec<Move>,
 }
 

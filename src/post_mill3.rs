@@ -3140,6 +3140,7 @@ mod tests {
                 soft_jaw: None,
                 flipped: setup_index == 2,
                 setup_pause: None,
+                engagement_opt: None,
                 moves,
             }],
         }

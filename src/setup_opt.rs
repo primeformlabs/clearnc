@@ -25,8 +25,10 @@ const RCT_MAX_AE_FRAC: f64 = 0.35;
 /// Minimum `ae / tool_dia` ratio required to treat a move as engaged (not open air).
 const MIN_ENGAGED_AE_FRAC: f64 = 0.02;
 
+use serde::{Deserialize, Serialize};
+
 /// Telemetry returned by [`modulate_engagement_feeds`].
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EngagementModulationStats {
     pub cutting_moves_evaluated: usize,
     pub moves_decelerated: usize,
@@ -46,6 +48,21 @@ impl Default for EngagementModulationStats {
             max_feed_scale: 1.0,
             peak_engagement_mm: 0.0,
         }
+    }
+}
+
+impl EngagementModulationStats {
+    /// Merge per-op or per-setup modulation statistics into `self`.
+    pub fn accumulate(&mut self, other: &EngagementModulationStats) {
+        if other.cutting_moves_evaluated == 0 {
+            return;
+        }
+        self.cutting_moves_evaluated += other.cutting_moves_evaluated;
+        self.moves_decelerated += other.moves_decelerated;
+        self.moves_boosted_rct += other.moves_boosted_rct;
+        self.min_feed_scale = self.min_feed_scale.min(other.min_feed_scale);
+        self.max_feed_scale = self.max_feed_scale.max(other.max_feed_scale);
+        self.peak_engagement_mm = self.peak_engagement_mm.max(other.peak_engagement_mm);
     }
 }
 

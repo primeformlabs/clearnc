@@ -2852,6 +2852,7 @@ fn replay_and_verify_lathe_items(
             soft_jaw: None,
             flipped: exp.flipped,
             setup_pause: exp.setup_pause.clone(),
+            engagement_opt: None,
             moves: mvs,
         });
     }
@@ -2876,6 +2877,7 @@ fn replay_and_verify_lathe_items(
             soft_jaw: None,
             flipped: false,
             setup_pause: None,
+            engagement_opt: None,
             moves: mvs,
         });
     }

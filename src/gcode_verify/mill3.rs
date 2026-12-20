@@ -4224,6 +4224,7 @@ fn replay_and_verify_mill_items(
         soft_jaw: None,
         flipped: false,
         setup_pause: None,
+        engagement_opt: None,
         moves: sim_moves,
     };
 
@@ -4302,6 +4303,7 @@ fn verify_single_soft_jaw_program(
             g52_shift: None,
             datum_comments: Vec::new(),
             soft_jaw: None,
+            engagement_opt: None,
             moves,
         }
     });

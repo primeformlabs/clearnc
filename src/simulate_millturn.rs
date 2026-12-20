@@ -3123,6 +3123,7 @@ mod tests {
             soft_jaw: None,
             flipped: false,
             setup_pause: None,
+            engagement_opt: None,
             moves,
         };
         let mut cols = Vec::new();
@@ -3189,6 +3190,7 @@ mod tests {
             soft_jaw: None,
             flipped: false,
             setup_pause: None,
+            engagement_opt: None,
             moves,
         };
         let mut cols = Vec::new();

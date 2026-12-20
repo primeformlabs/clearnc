@@ -2159,6 +2159,7 @@ pub fn verify_mill5_gcode(
             soft_jaw: None,
             flipped: false,
             setup_pause: None,
+            engagement_opt: None,
             moves: sim_moves,
         });
 

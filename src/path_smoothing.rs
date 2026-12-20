@@ -1727,6 +1727,7 @@ mod tests {
                 soft_jaw: None,
                 flipped: false,
                 setup_pause: None,
+                engagement_opt: None,
                 moves,
             }],
         }

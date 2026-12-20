@@ -2370,6 +2370,7 @@ pub fn verify_millturn_gcode(
             soft_jaw: None,
             flipped: false,
             setup_pause: None,
+            engagement_opt: None,
             moves: sim_moves,
         });
 

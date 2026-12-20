@@ -138,6 +138,7 @@ fn faceted_circle_chain_compresses_to_exact_arcs_and_certifies() {
             soft_jaw: None,
             flipped: false,
             setup_pause: None,
+            engagement_opt: None,
             moves,
         }],
     };

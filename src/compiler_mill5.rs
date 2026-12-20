@@ -1804,6 +1804,7 @@ pub fn compile_mill5_with_pickup_mode(
             soft_jaw: None,
             flipped: false,
             setup_pause: None,
+            engagement_opt: None,
             moves,
         });
     }
