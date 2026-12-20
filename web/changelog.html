@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.27.9" />
+  <link rel="stylesheet" href="./landing.css?v=0.28.0" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.27.9</span>
+        <span class="brand-tag">v0.28.0</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.27.9
+            Release Notes &middot; ClearNC v0.28.0
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -83,7 +83,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 79 of 79 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 80 of 80 releases</span>
         </div>
       </div>
     </section>
@@ -125,8 +125,41 @@
           </article>
           -->
 
-          <!-- ===== v0.27.6 (LATEST): Multi-Standard Threading, Revolved Stock Turn-to-Mill Chaining & Unified Sequential Viewer ===== -->
-          <article id="v0.27.6" class="release-entry latest" data-categories="language gcode sim">
+          <!-- ===== v0.28.0 (LATEST): External NC Verification, Full Flavor Parity, Unified IPW, Lean 4 Multi-Stage Proofs, -43% WASM & Tapping Physics ===== -->
+          <article id="v0.28.0" class="release-entry latest" data-categories="5axis language gcode sim">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.28.0" target="_blank" rel="noopener noreferrer">v0.28.0</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 20, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-gcode">Verify-NC &amp; Macros</span>
+                <span class="release-tag tag-5axis">4-Flavor Parity</span>
+                <span class="release-tag tag-sim">Unified IPW &amp; -43% WASM</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Major Milestone Release &middot; External NC Verification, 4-Flavor Parity, Lean 4 Proofs &amp; -43% Browser Engine</span>
+                  <h2>Standalone External G-Code Verifier &amp; Macro-B Emulator, Full Lathe/5-Axis/Mill-Turn Parity, Unified 2.5D IPW, Lean 4 Multi-Stage Proofs, Accurate Tapping Physics &amp; -43% WASM</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge added">Added</span><span><strong>Standalone External G-Code Verification &amp; Deterministic Macro-B Control Emulator (#79):</strong> Verify arbitrary third-party CAM or hand-written <code>.nc</code> programs via <code>clearnc verify-nc</code> (CLI &amp; WASM) with bounded Macro-B expressions/loops, inline <code>Oxxxx</code>/<code>M98</code>/<code>M99</code> subprograms, dynamic <code>G10 L2</code>/<code>L20</code> offsets, <code>G68</code>/<code>G69</code> coordinate rotation, and Renishaw probing state checks.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Full Flavor Parity Across Lathe, 5-Axis &amp; Mill-Turn (#80):</strong> Adds <code>--prove</code> and <code>--safe-restart</code> across all 4 flavors, native rich operator setup cards (chuck/tailstock, rotary limits, sub-spindle handoff), custom JSON machine profiles (<code>--machine-file</code>), and inline illegal-plunge (<code>CNC-SIM04</code>) &amp; engagement-spike (<code>CNC-SIM05</code>) checks across Lathe, 5-Axis, and Mill-Turn.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Unified Live 2.5D IPW, Opt-In Engagement Feed Control &amp; Zero-Redundancy Verify Fast-Path (#82):</strong> Consolidates 3-axis cleared-stock tracking into one compact in-process workpiece model, adds opt-in corner deceleration and bounded radial chip-thinning feed modulation, and skips duplicate voxel rasterization when replayed G-code matches the verified motion plan identically.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Lean 4 Formal Proofs for Tool Setup &amp; Multi-Stage Clamp Swaps (#81):</strong> Formally proves all 10 companion tool-setup safety invariants and multi-stage clamp-swap keep-out transitions with zero <code>sorry</code> and standard axioms only, wired end-to-end into native and WASM certification.</span></li>
+                <li><span class="change-badge improved">Improved</span><span><strong>Accurate Rigid-Tapping Torque/MRR Physics &amp; Multi-Dialect Controller Output (#85):</strong> Replaces solid-drill power math with exact ISO 60&deg; thread-groove geometry across all thread standards (metric, UN, BSP/NPT, Tr, Acme, LH), drops illegal <code>Q0.</code> on 3-axis <code>G84</code>, aligns 5-axis tapping dialects (Mitsubishi <code>,R1</code>, Brother <code>G77</code>, Siemens <code>CYCLE84</code>, Haas, Okuma), fixes Siemens mill-turn rigid tapping, and strictly pitch-locks lathe/mill-turn centerline taps.</span></li>
+                <li><span class="change-badge improved">Improved</span><span><strong>-43% Smaller WebAssembly Engine, Cloudflare Team Backend Parity &amp; Studio Hardening (#74, #77, #78):</strong> Shrinks the browser WASM bundle to ~5.5 MB raw (~1.8 MB gzip) with CI size/latency gates, brings the Cloudflare Workers team backend to 100% parity with Node v2 (shared protocol, 4-tier RBAC, folders, trash, locks, cribs), fixes stale cross-part STEP deviation banners, eliminates GitHub Pages 404 probes, and warns explicitly on unchecked raw/sampled toolpaths.</span></li>
+                <li><span class="change-badge verified">Verified</span><span>All Rust unit &amp; integration suites across 55 machines, 42/42 Lean 4 formal proof jobs, 65/65 Node &amp; Cloudflare team parity tests, embed viewer &amp; multi-stage playback tests, and <code>v0.28.0</code> WASM Studio &amp; perf-budget gates passed.</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html">Open ClearNC Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.27.6: Multi-Standard Threading, Revolved Stock Turn-to-Mill Chaining & Unified Sequential Viewer ===== -->
+          <article id="v0.27.6" class="release-entry" data-categories="language gcode sim">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.27.6" target="_blank" rel="noopener noreferrer">v0.27.6</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 18, 2026</span>
@@ -139,7 +172,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; Full Lathe Coverage, Turn &rarr; Mill Stock Handoff &amp; Unified Embed Viewer</span>
+                  <span class="release-kicker">Full Lathe Coverage, Turn &rarr; Mill Stock Handoff &amp; Unified Embed Viewer</span>
                   <h2>Multi-Standard Lathe Threading &amp; Knurling, Stepped Revolved Milling Blanks, Multi-Program Chaining &amp; Unified Sequential Viewer</h2>
                 </div>
               </div>
@@ -3110,7 +3143,7 @@
           <span class="brand">
             <span>ClearNC</span>
           </span>
-          <span>v0.27.9 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
+          <span>v0.28.0 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
         </div>
 
         <div class="footer-links">
@@ -3125,6 +3158,6 @@
     </div>
   </footer>
 
-  <script src="./landing.js?v=0.27.9"></script>
+  <script src="./landing.js?v=0.28.0"></script>
 </body>
 </html>

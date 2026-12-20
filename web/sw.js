@@ -8,7 +8,7 @@
  *   Keep `CLEARNC_CACHE_VERSION` in lockstep with `Cargo.toml` and `?v=...` query strings.
  */
 
-const CLEARNC_CACHE_VERSION = '0.27.9';
+const CLEARNC_CACHE_VERSION = '0.28.0';
 const CACHE_PREFIX = 'clearnc-studio-v';
 const CACHE_NAME = `${CACHE_PREFIX}${CLEARNC_CACHE_VERSION}`;
 

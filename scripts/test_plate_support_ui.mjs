@@ -133,7 +133,7 @@ test('FALLBACK_SCHEMA exposes workholding.risers, workholding.parallels, and wor
 test('normalizeSchema merges workholding.risers and workholding.parallels when remote schema omits them', () => {
   const olderRemote = {
     version: 'v1',
-    engine_version: '0.27.6',
+    engine_version: '0.28.0',
     blocks: [
       {
         name: 'workholding',

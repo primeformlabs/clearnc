@@ -6,7 +6,7 @@
 
 Minimal runtime dependencies (`serde`, `serde_json`, plus the pure-Rust `i_overlay`, `i_triangle` and `robust` geometry crates for the Exact 3D kernel; no C/C++ or system libraries) — compiles both to a native CLI/HTTP server and to a standalone zero-import WebAssembly (`wasm32-unknown-unknown`) studio.
 
-## Flavors (v0.27.9)
+## Flavors (v0.28.0)
 
 ClearNC ships **four production flavors**, all compiled, simulated, G-code-verified and formally certified:
 
