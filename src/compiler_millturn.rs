@@ -1165,6 +1165,7 @@ pub fn compile_millturn_with_options(
                     }
 
                     // Spindle & coolant
+                    let mut op_spindle_rpm: Option<f64> = None;
                     if let Some(sp) = op.fields.get("speed").and_then(EvalVal::as_qty) {
                         let sdir = prog
                             .tools
@@ -1184,7 +1185,29 @@ pub fn compile_millturn_with_options(
                                     })
                             })
                             .unwrap_or("cw");
-                        if sp.dimension == Dimension::SurfaceSpeed {
+                        if op.kind == "tap" && sp.dimension == Dimension::SurfaceSpeed {
+                            let major_dia = op
+                                .fields
+                                .get("spec")
+                                .or_else(|| cur_tool_fields.get("spec"))
+                                .and_then(EvalVal::as_str)
+                                .and_then(crate::turning_geom::parse_thread_spec)
+                                .map(|t| t.major_dia_mm)
+                                .unwrap_or_else(|| q_or(cur_tool_fields.get("dia"), 10.0))
+                                .max(0.5);
+                            let resolved_rpm = ((1000.0 * sp.value) / (std::f64::consts::PI * major_dia))
+                                .clamp(1.0, max_rpm)
+                                .round();
+                            op_spindle_rpm = Some(resolved_rpm);
+                            moves.push(Move {
+                                kind: "spindle".into(),
+                                spindle_rpm: Some(resolved_rpm),
+                                spindle_dir: Some(sdir.into()),
+                                tool_name: Some(tool_name.clone()),
+                                meta: json!({ "spindle": active_spindle, "mt_mode": "turn" }),
+                                ..base.clone()
+                            });
+                        } else if sp.dimension == Dimension::SurfaceSpeed {
                             moves.push(Move {
                                 kind: "spindle".into(),
                                 surface_speed_m_min: Some(sp.value),
@@ -1195,6 +1218,7 @@ pub fn compile_millturn_with_options(
                                 ..base.clone()
                             });
                         } else if sp.dimension == Dimension::SpindleSpeed {
+                            op_spindle_rpm = Some(sp.value);
                             moves.push(Move {
                                 kind: "spindle".into(),
                                 spindle_rpm: Some(sp.value),
@@ -2101,36 +2125,64 @@ pub fn compile_millturn_with_options(
                             } else {
                                 0.0
                             };
-                            let ckind = if op.kind == "tap" {
-                                "cycle_tap"
-                            } else if peck > 0.0 {
-                                "cycle_peck"
-                            } else {
-                                "cycle_drill"
-                            };
-                            let (z_entry, z_target) = if active_spindle == "sub" {
+                            let (z_start_val, z_entry, z_target) = if active_spindle == "sub" {
                                 let zs = q_or(op.fields.get("z_start"), rear_face_z);
-                                (zs - clr_z, zs + prog_depth)
+                                (zs, zs - clr_z, zs + prog_depth)
                             } else {
                                 let zs = q_or(op.fields.get("z_start"), 0.0);
-                                (zs + clr_z, zs - prog_depth)
+                                (zs, zs + clr_z, zs - prog_depth)
                             };
-                            let mut dmeta = json!({ "depth_mm": prog_depth, "peck_mm": peck, "retract_z_mm": z_entry });
+                            let mut dmeta = json!({
+                                "depth_mm": prog_depth,
+                                "peck_mm": peck,
+                                "retract_z_mm": z_entry,
+                                "z_start_mm": z_start_val,
+                                "z_bottom_mm": z_target
+                            });
+                            let (ckind, cycle_feed, cycle_fmode) = if op.kind == "tap" {
+                                let spec = op
+                                    .fields
+                                    .get("spec")
+                                    .or_else(|| cur_tool_fields.get("spec"))
+                                    .and_then(EvalVal::as_str)
+                                    .unwrap_or("");
+                                let pitch = crate::turning_geom::parse_thread_spec(spec)
+                                    .map(|t| t.pitch_mm)
+                                    .unwrap_or_else(|| {
+                                        if fmode == "mm_rev" {
+                                            feed
+                                        } else if let Some(rpm) = op_spindle_rpm.filter(|&r| r > 1.0) {
+                                            (feed / rpm * 1000.0).round() / 1000.0
+                                        } else {
+                                            1.0
+                                        }
+                                    });
+                                dmeta["pitch_mm"] = json!(pitch);
+                                ("cycle_tap", pitch, "mm_rev".to_string())
+                            } else if peck > 0.0 {
+                                ("cycle_peck", feed, fmode.clone())
+                            } else {
+                                ("cycle_drill", feed, fmode.clone())
+                            };
                             if let Some(dref) = explicit_dref {
                                 dmeta["depth_ref"] = json!(dref.as_str());
                                 dmeta["full_dia_depth_mm"] = json!(depth);
                                 dmeta["tip_cone_mm"] = json!((tip_h * 1000.0).round() / 1000.0);
                             }
                             moves.push(make_turn_mv("rapid", Some(0.0), Some(z_entry), None, None, None, json!({})));
-                            moves.push(make_turn_mv(
+                            let mut tap_or_drill_mv = make_turn_mv(
                                 ckind,
                                 Some(0.0),
                                 Some(z_target),
                                 None,
-                                Some(feed),
-                                Some(fmode.clone()),
+                                Some(cycle_feed),
+                                Some(cycle_fmode),
                                 dmeta,
-                            ));
+                            );
+                            if op.kind == "tap" {
+                                tap_or_drill_mv.spindle_rpm = op_spindle_rpm;
+                            }
+                            moves.push(tap_or_drill_mv);
                             moves.push(make_turn_mv("rapid", Some(0.0), Some(z_entry), None, None, None, json!({})));
                         }
                         "knurl" => {

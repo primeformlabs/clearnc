@@ -16,7 +16,7 @@ use crate::motion::{MotionPlan, Move, SetupMotion, SoftJawSpec};
 pub use crate::setup_opt;
 use crate::units::Dimension;
 use crate::validator::{
-    drill_point_cone_height_mm, parse_iso_metric, program_uses_mill_referencing,
+    drill_point_cone_height_mm, program_uses_mill_referencing,
     resolve_explicit_depth_ref, resolve_length_ref, resolve_mill_comp_mode, resolve_op_points,
     LatheDepthRef, MillCompMode, MillLengthRef,
 };
@@ -8528,10 +8528,12 @@ fn compile_mill3_inner(
                                 _ => ("drill", tool_angle_opt.unwrap_or(118.0)),
                             };
                             let hole_dia = if op.kind == "tap" {
-                                tool.get("spec")
+                                op.fields
+                                    .get("spec")
+                                    .or_else(|| tool.get("spec"))
                                     .and_then(EvalVal::as_str)
-                                    .and_then(parse_iso_metric)
-                                    .map(|(d, _)| d)
+                                    .and_then(crate::turning_geom::parse_thread_spec)
+                                    .map(|t| t.major_dia_mm)
                                     .unwrap_or_else(|| q_or(tool.get("dia"), 6.0))
                             } else {
                                 q_or(tool.get("dia"), 6.0)
@@ -8581,8 +8583,15 @@ fn compile_mill3_inner(
                                 0.0
                             };
                             let (ckind, use_feed, pitch_opt) = if op.kind == "tap" {
-                                let spec = tool.get("spec").and_then(EvalVal::as_str).unwrap_or("M6x1.0");
-                                let pitch = parse_iso_metric(spec).map(|(_, p)| p).unwrap_or(1.0);
+                                let spec = op
+                                    .fields
+                                    .get("spec")
+                                    .or_else(|| tool.get("spec"))
+                                    .and_then(EvalVal::as_str)
+                                    .unwrap_or("M6x1.0");
+                                let pitch = crate::turning_geom::parse_thread_spec(spec)
+                                    .map(|t| t.pitch_mm)
+                                    .unwrap_or(1.0);
                                 ("cycle_tap", (rpm * pitch * 100.0).round() / 100.0, Some(pitch))
                             } else if peck > 0.0 {
                                 ("cycle_peck", feed, None)
@@ -18305,10 +18314,12 @@ fn resolve_mill3_rpm(op: &ExpandedOp, tool: &HashMap<String, EvalVal>) -> Option
     if sp.dimension == Dimension::SurfaceSpeed {
         let dia = q_opt(tool.get("dia"))
             .or_else(|| {
-                tool.get("spec")
+                op.fields
+                    .get("spec")
+                    .or_else(|| tool.get("spec"))
                     .and_then(EvalVal::as_str)
-                    .and_then(parse_iso_metric)
-                    .map(|(d, _)| d)
+                    .and_then(crate::turning_geom::parse_thread_spec)
+                    .map(|t| t.major_dia_mm)
             })
             .unwrap_or(10.0)
             .max(0.5);

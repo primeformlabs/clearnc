@@ -1,4 +1,4 @@
-use clearnc::machines::{machines_for_flavor, ControllerDialect};
+use clearnc::machines::{machines_for_flavor, ControllerDialect, RigidTapStyle};
 use clearnc::{compile_program_full, CompiledGcode};
 
 fn flatten_nc(gc: &CompiledGcode) -> String {
@@ -86,8 +86,23 @@ fn issue18_bug1_all_15_mill5_controllers_match_rigid_tap_rpm_never_hardcoded_s60
                         m.id
                     );
                 }
+                _ if m.options.rigid_tap_style == RigidTapStyle::MitsubishiCommaR1 => {
+                    // Mitsubishi M80 native rigid tap: `G99 G84 ... F<pitch> ,R1 S<rpm> ,S<rpm>`
+                    let want_sync = format!(",R1 S{expected_rpm} ,S{expected_rpm}");
+                    assert!(
+                        nc.contains(&want_sync),
+                        "{} ({label}) missing {want_sync}",
+                        m.id
+                    );
+                    assert!(
+                        nc.contains(&format!("S{expected_rpm} M03"))
+                            && nc.contains("G99 G84 "),
+                        "{} ({label}) missing S{expected_rpm} + G84",
+                        m.id
+                    );
+                }
                 _ => {
-                    // Fanuc / Mitsubishi / Mazak / Makino / Matsuura / DN Solutions
+                    // Fanuc / Mazak / Makino / Matsuura / DN Solutions
                     let want_m29 = format!("M29 S{expected_rpm}");
                     assert!(
                         nc.contains(&want_m29),
@@ -149,6 +164,13 @@ fn issue18_bug4_mill5_tap_with_surface_speed_m_per_min_synchronizes_spindle_and_
             }
             ControllerDialect::OkumaOsp => {
                 assert!(nc.contains("G284 ") && nc.contains("F497.5"), "{}: expected G284 F497.5", m.id);
+            }
+            _ if m.options.rigid_tap_style == RigidTapStyle::MitsubishiCommaR1 => {
+                assert!(
+                    nc.contains("F1.25 ,R1 S398 ,S398"),
+                    "{}: expected native Mitsubishi F1.25 ,R1 S398 ,S398",
+                    m.id
+                );
             }
             _ => {
                 assert!(

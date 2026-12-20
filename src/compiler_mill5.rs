@@ -181,11 +181,7 @@ fn op_tool_name(op: &ExpandedOp) -> Option<String> {
 }
 
 fn parse_iso_metric_dia(spec: &str) -> Option<f64> {
-    let s = spec.trim();
-    let rest = s.strip_prefix('M').or_else(|| s.strip_prefix('m'))?;
-    let dia_part = rest.split(['x', 'X']).next()?;
-    let d = dia_part.trim().parse::<f64>().ok()?;
-    (d > 0.0).then_some(d)
+    crate::turning_geom::parse_thread_spec(spec).map(|t| t.major_dia_mm)
 }
 
 pub(crate) fn op_spindle_rpm(prog: &ExpandedProgram, op: &ExpandedOp, tool_name: &str) -> f64 {
@@ -200,7 +196,9 @@ pub(crate) fn op_spindle_rpm(prog: &ExpandedProgram, op: &ExpandedOp, tool_name:
                 .and_then(EvalVal::as_qty)
                 .map(|q| q.value)
                 .or_else(|| {
-                    tool.and_then(|t| t.get("spec"))
+                    op.fields
+                        .get("spec")
+                        .or_else(|| tool.and_then(|t| t.get("spec")))
                         .and_then(EvalVal::as_str)
                         .and_then(parse_iso_metric_dia)
                 })

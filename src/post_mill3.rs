@@ -2867,32 +2867,34 @@ pub fn post_mill3_with_options(
                         .unwrap_or_else(|| mv.feed.unwrap_or(rpm as f64) / (rpm.max(1) as f64));
                     lines.push(format!("G00 Z{}", fmt_num(r_plane)));
                     lines.push("G94".into());
+                    let q_word = if peck > 0.0 {
+                        format!(" Q{}", fmt_num(peck))
+                    } else {
+                        String::new()
+                    };
                     match rigid_tap_style {
                         RigidTapStyle::FanucM29 => {
                             lines.push(format!("M29 S{rpm}"));
                             lines.push(format!(
-                                "G99 G84 Z{} R{} Q{} F{}",
+                                "G99 G84 Z{} R{}{q_word} F{}",
                                 fmt_num(mv.z.unwrap_or(-10.0)),
                                 fmt_num(r_plane),
-                                fmt_num(peck),
                                 fmt_num(mv.feed.unwrap_or((rpm as f64) * pitch))
                             ));
                         }
                         RigidTapStyle::HaasDirectG84 => {
                             lines.push(format!(
-                                "G99 G84 Z{} R{} Q{} F{}",
+                                "G99 G84 Z{} R{}{q_word} F{}",
                                 fmt_num(mv.z.unwrap_or(-10.0)),
                                 fmt_num(r_plane),
-                                fmt_num(peck),
                                 fmt_num(mv.feed.unwrap_or((rpm as f64) * pitch))
                             ));
                         }
                         RigidTapStyle::MitsubishiCommaR1 => {
                             lines.push(format!(
-                                "G99 G84 Z{} R{} Q{} F{} ,R1 S{rpm} ,S{rpm}",
+                                "G99 G84 Z{} R{}{q_word} F{} ,R1 S{rpm} ,S{rpm}",
                                 fmt_num(mv.z.unwrap_or(-10.0)),
                                 fmt_num(r_plane),
-                                fmt_num(peck),
                                 fmt_num(pitch)
                             ));
                         }

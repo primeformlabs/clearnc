@@ -1121,6 +1121,11 @@ fn emit_lathe_move_iso(
             let depth = mv.meta["depth_mm"].as_f64().unwrap_or(10.0);
             let z_bottom = mv.meta["z_bottom_mm"].as_f64().unwrap_or(-depth);
             let fword = mv.feed.map(|f| format!(" F{}", fmt_num(f))).unwrap_or_default();
+            if machine.options.rigid_tap_style == crate::machines::RigidTapStyle::FanucM29 {
+                if let Some(rpm) = mv.spindle_rpm.filter(|&r| r > 0.0) {
+                    lines.push(format!("M29 S{}", rpm.round() as i64));
+                }
+            }
             lines.push(format!("G84 Z{}{}", fmt_num(z_bottom), fword));
             lines.push("G80".into());
             modal.reset();

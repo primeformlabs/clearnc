@@ -13540,7 +13540,12 @@ fn validate_mill3(
                             };
                             if op.kind == "tap" {
                                 validate_tap_feed_vs_pitch(op, tool, "CNC-M02", s_title, st_title, report);
-                                let spec = tool.get("spec").and_then(EvalVal::as_str).unwrap_or("");
+                                let spec = op
+                                    .fields
+                                    .get("spec")
+                                    .or_else(|| tool.get("spec"))
+                                    .and_then(EvalVal::as_str)
+                                    .unwrap_or("");
                                 if let Some((_, p_min, p_max)) = iso_metric_minor_band(spec) {
                                     if pilot_dia < p_min || pilot_dia > p_max {
                                         report.add_error(
@@ -15427,9 +15432,15 @@ fn validate_mill5(
                     }
                 } else if op.kind == "tap" {
                     validate_tap_feed_vs_pitch(op, tool, "CNC-M02", s_title, st_title, report);
-                    let spec = tool.get("spec").and_then(EvalVal::as_str).unwrap_or("");
-                    let lead = tool.get("lead_threads").and_then(EvalVal::as_qty).map(|q| q.value).unwrap_or(2.0);
+                    let spec = op
+                        .fields
+                        .get("spec")
+                        .or_else(|| tool.get("spec"))
+                        .and_then(EvalVal::as_str)
+                        .unwrap_or("");
+                    let lead = tool.get("lead_threads").and_then(EvalVal::as_qty).map(|q| q.value).unwrap_or(2.5);
                     let pitch = parse_iso_metric(spec).map(|(_, p)| p).unwrap_or(1.0);
+                    let is_through = op.fields.get("through").and_then(EvalVal::as_bool).unwrap_or(false);
                     for (x, y) in resolve_op_points(op, prog) {
                         let key = (wp_key.clone(), (x * 100.0).round() as i64, (y * 100.0).round() as i64);
                         match drilled_holes.get(&key) {
@@ -15443,8 +15454,21 @@ fn validate_mill5(
                                 None,
                             ),
                             Some(&(ddia, ddepth, dangle)) => {
+                                if let Some((_, p_min, p_max)) = iso_metric_minor_band(spec) {
+                                    if ddia < p_min || ddia > p_max {
+                                        report.add_error(
+                                            "CNC-M02",
+                                            "mill_tap_pilot_band",
+                                            format!("Tap '{spec}' at ({x:.2}mm, {y:.2}mm) on plane '{wp_key}' has pilot Ø{ddia:.2}mm outside ISO minor-diameter band ({p_min:.2}..{p_max:.2}mm)."),
+                                            Some(op.span),
+                                            Some(s_title),
+                                            Some(st_title),
+                                            None,
+                                        );
+                                    }
+                                }
                                 let req = cut_depth + lead * pitch;
-                                if ddepth + 0.01 < req {
+                                if !is_through && ddepth + 0.01 < req {
                                     report.add_error(
                                         "CNC-M03",
                                         "mill_tap_blind_clearance",
@@ -16743,9 +16767,15 @@ fn validate_millturn(
                         validate_tap_feed_vs_pitch(op, tool, "CNC-M02", s_title, st_title, report);
                         let wp_key = op.work_plane.as_ref().map(|w| w.name.clone()).unwrap_or_default();
                         let depth = q_val(op.fields.get("depth"), &[Dimension::Length]).unwrap_or(10.0);
-                        let spec = tool.get("spec").and_then(EvalVal::as_str).unwrap_or("");
-                        let lead = tool.get("lead_threads").and_then(EvalVal::as_qty).map(|q| q.value).unwrap_or(2.0);
+                        let spec = op
+                            .fields
+                            .get("spec")
+                            .or_else(|| tool.get("spec"))
+                            .and_then(EvalVal::as_str)
+                            .unwrap_or("");
+                        let lead = tool.get("lead_threads").and_then(EvalVal::as_qty).map(|q| q.value).unwrap_or(2.5);
                         let pitch = parse_iso_metric(spec).map(|(_, p)| p).unwrap_or(1.0);
+                        let is_through = op.fields.get("through").and_then(EvalVal::as_bool).unwrap_or(false);
                         for (x, y) in resolve_op_points(op, prog) {
                             let key = (wp_key.clone(), (x * 100.0).round() as i64, (y * 100.0).round() as i64);
                             match drilled_holes.get(&key) {
@@ -16759,8 +16789,21 @@ fn validate_millturn(
                                     None,
                                 ),
                                 Some(&(ddia, ddepth, dangle)) => {
+                                    if let Some((_, p_min, p_max)) = iso_metric_minor_band(spec) {
+                                        if ddia < p_min || ddia > p_max {
+                                            report.add_error(
+                                                "CNC-M02",
+                                                "mill_tap_pilot_band",
+                                                format!("Tap '{spec}' at ({x:.2}mm, {y:.2}mm) on plane '{wp_key}' has pilot Ø{ddia:.2}mm outside ISO minor-diameter band ({p_min:.2}..{p_max:.2}mm)."),
+                                                Some(op.span),
+                                                Some(s_title),
+                                                Some(st_title),
+                                                None,
+                                            );
+                                        }
+                                    }
                                     let req = depth + lead * pitch;
-                                    if ddepth + 0.01 < req {
+                                    if !is_through && ddepth + 0.01 < req {
                                         report.add_error(
                                             "CNC-M03",
                                             "mill_tap_blind_clearance",
@@ -16807,20 +16850,37 @@ fn validate_millturn(
                                 Some(st_title),
                                 None,
                             );
-                        } else if let Some((ddia, ddepth, dangle)) = last_centerline_drill {
-                            check_tap_blind_bottoming(
-                                op,
-                                tool,
-                                ddia,
-                                ddepth,
-                                dangle,
-                                tap_depth,
-                                "CNC-L14",
-                                "on mill-turn centerline",
-                                s_title,
-                                st_title,
-                                report,
-                            );
+                        } else {
+                            if let Some((_, p_min, p_max)) = iso_metric_minor_band(spec) {
+                                if current_bore_dia < p_min || current_bore_dia > p_max {
+                                    report.add_error(
+                                        "CNC-L08",
+                                        "lathe_tap_pilot_band",
+                                        format!(
+                                            "Centerline tap '{spec}' has pilot bore Ø{current_bore_dia:.2}mm outside ISO minor-diameter band ({p_min:.2}..{p_max:.2}mm)."
+                                        ),
+                                        Some(op.span),
+                                        Some(s_title),
+                                        Some(st_title),
+                                        None,
+                                    );
+                                }
+                            }
+                            if let Some((ddia, ddepth, dangle)) = last_centerline_drill {
+                                check_tap_blind_bottoming(
+                                    op,
+                                    tool,
+                                    ddia,
+                                    ddepth,
+                                    dangle,
+                                    tap_depth,
+                                    "CNC-L14",
+                                    "on mill-turn centerline",
+                                    s_title,
+                                    st_title,
+                                    report,
+                                );
+                            }
                         }
                     }
                     _ => {}
