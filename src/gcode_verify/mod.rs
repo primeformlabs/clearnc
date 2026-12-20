@@ -149,6 +149,8 @@ pub struct GcodeVerificationReport {
     pub sim_collisions_total: usize,
     #[serde(default)]
     pub part_gouges_total: usize,
+    #[serde(default)]
+    pub unchecked_explicit_steps: usize,
     pub programs: Vec<GcodeProgramSummary>,
     pub issues: Vec<GcodeVerifyIssue>,
     #[serde(default)]
@@ -988,6 +990,7 @@ pub(crate) fn finalize_report(
         warning_count,
         sim_collisions_total,
         part_gouges_total: 0,
+        unchecked_explicit_steps: 0,
         programs,
         issues,
         gouges: Vec::new(),
@@ -1074,6 +1077,7 @@ pub(crate) fn verify_compiled_gcode_with_plan_sim(
             warning_count: 0,
             sim_collisions_total: 0,
             part_gouges_total: 0,
+            unchecked_explicit_steps: 0,
             programs: Vec::new(),
             issues: Vec::new(),
             gouges: Vec::new(),
@@ -1095,6 +1099,11 @@ pub(crate) fn verify_compiled_gcode_with_plan_sim(
         report.part_gouges_total = gouge_findings.len();
         report.gouges = gouge_findings;
         report.issues.extend(gouge_issues);
+        report.unchecked_explicit_steps = report
+            .issues
+            .iter()
+            .filter(|i| i.rule == "unchecked_explicit_toolpath" && i.severity == Severity::Warning)
+            .count();
         report.error_count = report.issues.iter().filter(|i| i.severity == Severity::Error).count();
         report.warning_count = report.issues.iter().filter(|i| i.severity == Severity::Warning).count();
         report.ok = report.error_count == 0 && report.programs.iter().all(|p| p.ok);

@@ -271,7 +271,8 @@ pub(crate) fn allowed_op_keys(kind: &str) -> Option<&'static [&'static str]> {
             "stages", "skip_stages",
         ]),
         "sampled_surface" | "raw_toolpath" => Some(&[
-            "tool", "boundary", "moves", "retract_z", "z_top", "z_bottom", "speed", "feed", "coolant",
+            "tool", "boundary", "contour", "side", "islands", "leave_wall", "leave_floor",
+            "moves", "retract_z", "z_top", "z_bottom", "speed", "feed", "coolant",
             "stages", "skip_stages",
         ]),
         "sampled_5axis" => Some(&[
@@ -11990,6 +11991,40 @@ fn validate_mill3(
                     );
                 }
                 if matches!(op.kind.as_str(), "sampled_surface" | "raw_toolpath") {
+                    if let Some(side_val) = op.fields.get("side") {
+                        match side_val.as_str() {
+                            Some("inside" | "outside") => {}
+                            other => {
+                                let bad = other.unwrap_or("<non-ident>");
+                                report.add_error(
+                                    "CNC-U12",
+                                    "invalid_explicit_toolpath_side",
+                                    format!(
+                                        "Operation '{}' side '{bad}' is not recognized. Expected 'inside' or 'outside'.",
+                                        op.kind
+                                    ),
+                                    Some(op.span),
+                                    Some(s_title),
+                                    Some(st_title),
+                                    Some("Use `side: inside` or `side: outside` alongside `contour` or `boundary`."),
+                                );
+                            }
+                        }
+                    }
+                    for k in ["leave_wall", "leave_floor"] {
+                        if let Some(v) = op.fields.get(k) {
+                            check_qty_unit_and_sign(
+                                v,
+                                &[Dimension::Length],
+                                SignRule::NonNeg,
+                                &format!("{}.{k}", op.kind),
+                                Some(op.span),
+                                Some(s_title),
+                                Some(st_title),
+                                report,
+                            );
+                        }
+                    }
                     if let Some(op_rz) = q_val(op.fields.get("retract_z"), &[Dimension::Length]) {
                         for (cname, czone) in &active_clamps {
                             if op_rz <= czone.z_top() {

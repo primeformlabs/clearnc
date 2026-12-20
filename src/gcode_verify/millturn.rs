@@ -2457,6 +2457,7 @@ pub fn verify_millturn_gcode(
         warning_count,
         sim_collisions_total,
         part_gouges_total: 0,
+        unchecked_explicit_steps: 0,
         programs,
         issues,
         gouges: Vec::new(),
