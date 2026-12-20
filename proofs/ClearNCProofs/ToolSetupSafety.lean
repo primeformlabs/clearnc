@@ -93,7 +93,7 @@ theorem effectiveMaxRpm_le_machineMaxRpm (cfg : ToolSetupConfig)
     cfg.effectiveMaxRpm ≤ cfg.machineMaxRpm := by
   unfold ToolSetupConfig.effectiveMaxRpm
   dsimp only
-  rw [if_pos hpos]
+  rw [ite_eq_left hpos]
   exact Int.min_le_right _ _
 
 /-- Okuma safe-home minimum X diameter (in microns), matching `is_valid_okuma_safe_home` in `tool_setup.rs`. -/
@@ -216,7 +216,7 @@ theorem slotMatchesB_eq_true_iff (slots : List ToolSetupSlot) (isLatheLike isSie
           cases hb : (station == 0) with
           | false => rfl
           | true => exact absurd (beq_iff_eq.mp hb) hst
-        simp only [hdecF, Bool.false_or, hstB, ↓reduceIte]
+        simp only [hdecF, Bool.false_or, hstB]
         cases offsetOpt with
         | some off =>
           dsimp only

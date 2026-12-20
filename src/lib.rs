@@ -83,9 +83,10 @@ pub use builder::{
     ToolBuilder,
 };
 pub use certify::{
-    certify_program, format_human_certificate, invariants_for_flavor, CertificationFailure,
+    certify_program, certify_tool_setup_nc, check_tool_setup_wasm, format_human_certificate,
+    invariants_for_flavor, tool_setup_dialect_cli, tool_setup_invariant, CertificationFailure,
     CertificationReport, CertifyExecOptions, CertifyRequest, ContextLine, GcodeOverride,
-    VerifiedInvariant, ENGINE_LEAN4, ENGINE_WASM,
+    ToolSetupCertConfig, ToolSetupSlotSpec, VerifiedInvariant, ENGINE_LEAN4, ENGINE_WASM,
 };
 pub use diagnostics::{Diagnostic, Severity, SourceSpan, ValidationReport};
 pub use expander::ExpandedProgram;

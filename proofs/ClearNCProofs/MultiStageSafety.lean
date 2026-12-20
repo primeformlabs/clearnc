@@ -334,7 +334,7 @@ def UnderSupportOp.containsPoint (op : UnderSupportOp) (x y z : Rat) : Prop :=
           (radR * (z - ((op.effectiveTipZ : Int) : Rat))) * (radR * (z - ((op.effectiveTipZ : Int) : Rat)))) ∨
       (((op.zProgrammed : Int) : Rat) ≤ z ∧ r2 ≤ radR * radR)
 
-private theorem rat_sq_le_of_mul_le {a b : Rat} (ha : 0 ≤ a) (hb : 0 ≤ b) (hab : a ≤ b) :
+private theorem rat_sq_le_of_mul_le {a b : Rat} (ha : 0 ≤ a) (_hb : 0 ≤ b) (hab : a ≤ b) :
     a * a ≤ b * b := by
   have h1 : 0 ≤ b - a := by grind
   have h2 : 0 ≤ b + a := by grind
@@ -398,12 +398,12 @@ theorem UnderSupportOp.containsPoint_implies_cylinder (op : UnderSupportOp)
     unfold Micron at *
     by_cases hh0 : h ≤ 0
     · have hhzero : h = 0 := by omega
-      rw [if_pos hh0] at hpt
+      rw [ite_eq_left hh0] at hpt
       rw [hradEq] at hpt
       rw [hradEq]
       exact hpt
     · have hhpos : 0 < h := by omega
-      rw [if_neg hh0] at hpt
+      rw [ite_eq_right hh0] at hpt
       have htipDef : op.effectiveTipZ = op.zProgrammed - h := by
         unfold UnderSupportOp.effectiveTipZ UnderSupportOp.coneHeight
         rw [hk]
@@ -470,8 +470,8 @@ theorem underSupports_sound (supports : List KeepOutBox) (ops : List UnderSuppor
     · have hop := h.1
       unfold checkOpAgainstSupports at hop
       by_cases hbad : (decide (o.rad < 0) || decide (o.coneHeight < 0)) = true
-      · rw [if_pos hbad] at hop; cases hop
-      · rw [if_neg hbad] at hop
+      · rw [ite_eq_left hbad] at hop; cases hop
+      · rw [ite_eq_right hbad] at hop
         simp only [Bool.or_eq_true, decide_eq_true_eq, not_or] at hbad
         unfold Micron at *
         have hrad : 0 ≤ o.rad := Int.not_lt.mp hbad.1
@@ -607,33 +607,33 @@ private theorem stepMill5_retract_transition (cfg : Mill5Config) (r : Mill5StepR
   unfold Mill5SafeRetract at hpost
   dsimp only at hpost
   by_cases h1 : r.block.isMachineCoordMove cfg.dialect = true
-  · rw [if_pos h1] at hpost
+  · rw [ite_eq_left h1] at hpost
     by_cases h1z : r.block.isZHomeRetract cfg.dialect = true
     · exact Or.inl h1z
-    · rw [if_neg h1z] at hpost
+    · rw [ite_eq_right h1z] at hpost
       rcases hpost with hzHome | hzGe
       · rw [hpreHome] at hzHome; cases hzHome
       · exfalso; exact (Int.not_lt.mpr hzGe) hpreZ
-  · rw [if_neg h1] at hpost
+  · rw [ite_eq_right h1] at hpost
     by_cases h2 : (r.block.hasM 6 || r.block.isProgramEnd cfg.dialect || r.block.transOn || r.block.transOff ||
         r.block.siemensMcallDrill || r.block.siemensMcallTap || r.block.siemensMcallOff) = true
-    · rw [if_pos h2] at hpost
+    · rw [ite_eq_left h2] at hpost
       rcases hpost with hzHome | hzGe
       · rw [hpreHome] at hzHome; cases hzHome
       · exfalso; exact (Int.not_lt.mpr hzGe) hpreZ
-    · rw [if_neg h2] at hpost
+    · rw [ite_eq_right h2] at hpost
       by_cases h3 : r.block.isTwpOn = true
       · exact absurd (hsafe.1 h3).1 hpre
-      · rw [if_neg h3] at hpost
+      · rw [ite_eq_right h3] at hpost
         by_cases h4 : r.block.isTwpOff = true
-        · rw [if_pos h4] at hpost
+        · rw [ite_eq_left h4] at hpost
           rcases hpost with hzHome | hzGe
           · rw [hpreHome] at hzHome; cases hzHome
           · exfalso; exact (Int.not_lt.mpr hzGe) hpreZ
-        · rw [if_neg h4] at hpost
+        · rw [ite_eq_right h4] at hpost
           by_cases h5 : (r.block.isCannedCycle ||
               (r.pre.cannedActive && !r.block.hasG 80 && r.block.hasLateralAxis)) = true
-          · rw [if_pos h5] at hpost
+          · rw [ite_eq_left h5] at hpost
             rcases hpost with hzHome | hzGe
             · cases hzHome
             · cases hr : r.block.r with
@@ -643,15 +643,15 @@ private theorem stepMill5_retract_transition (cfg : Mill5Config) (r : Mill5StepR
               | some rv =>
                 rw [hr, option_getD_some] at hzGe
                 exact Or.inr (Or.inr ⟨rv, hr, hzGe⟩)
-          · rw [if_neg h5] at hpost
+          · rw [ite_eq_right h5] at hpost
             by_cases h6 : r.block.siemensCycle = true
-            · rw [if_pos h6] at hpost
+            · rw [ite_eq_left h6] at hpost
               rcases hpost with hzHome | hzGe
               · cases hzHome
               · exfalso; exact (Int.not_lt.mpr hzGe) hpreZ
-            · rw [if_neg h6] at hpost
+            · rw [ite_eq_right h6] at hpost
               by_cases h7 : (r.block.hasLinearAxis || r.block.hasRotaryAxis) = true
-              · rw [if_pos h7] at hpost
+              · rw [ite_eq_left h7] at hpost
                 rcases hpost with hzHome | hzGe
                 · cases hbz : r.block.z.isSome <;> simp [hbz, hpreHome] at hzHome
                 · cases hz : r.block.z with
@@ -661,7 +661,7 @@ private theorem stepMill5_retract_transition (cfg : Mill5Config) (r : Mill5StepR
                   | some zv =>
                     rw [hz, option_getD_some] at hzGe
                     exact Or.inr (Or.inl ⟨zv, hz, hzGe⟩)
-              · rw [if_neg h7] at hpost
+              · rw [ite_eq_right h7] at hpost
                 rcases hpost with hzHome | hzGe
                 · rw [hpreHome] at hzHome; cases hzHome
                 · exfalso; exact (Int.not_lt.mpr hzGe) hpreZ
@@ -741,26 +741,26 @@ theorem fiveAxis_retract_before_reorient_ordering
       if h : idx < tr.length then mill5SafeRetractB cfg tr[idx].pre else false
     have hfi1 : f (i + 1) = false := by
       dsimp only [f]
-      rw [dif_pos hi1Len]
+      rw [dite_eq_left hi1Len]
       cases hb : mill5SafeRetractB cfg tr[i + 1].pre with
       | false => rfl
       | true => exact absurd ((mill5SafeRetractB_eq_true_iff cfg tr[i + 1].pre).mp hb) hnotSafeI1
     have hfj : f j = true := by
       dsimp only [f]
-      rw [dif_pos hj]
+      rw [dite_eq_left hj]
       exact (mill5SafeRetractB_eq_true_iff cfg tr[j].pre).mpr hjRetract
     have ⟨k, hik, hkj, hfk, hfk1⟩ := exists_bool_transition f (i + 1) j hi1LtJ hfi1 hfj
     have hkLen : k < tr.length := by omega
     have hk1Len : k + 1 < tr.length := by omega
     have hkPreNot : ¬ Mill5SafeRetract cfg tr[k].pre := by
       dsimp only [f] at hfk
-      rw [dif_pos hkLen] at hfk
+      rw [dite_eq_left hkLen] at hfk
       intro hs
       have hbt := (mill5SafeRetractB_eq_true_iff cfg tr[k].pre).mpr hs
       rw [hbt] at hfk; cases hfk
     have hkPost : Mill5SafeRetract cfg tr[k].post := by
       dsimp only [f] at hfk1
-      rw [dif_pos hk1Len] at hfk1
+      rw [dite_eq_left hk1Len] at hfk1
       have hsucc := execMill5Trace_pre_succ cfg initMill5State prog k hk1Len
       rw [← hsucc]
       exact (mill5SafeRetractB_eq_true_iff cfg tr[k + 1].pre).mp hfk1

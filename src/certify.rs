@@ -110,6 +110,8 @@ pub struct CertificationReport {
     pub failures: Vec<CertificationFailure>,
     pub cli_repro_cmd: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_setup_certified: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
 }
 
@@ -1629,6 +1631,12 @@ fn parse_lean4_blocks_checked(stdout: &str, fallback_lines: usize) -> usize {
                     if let Ok(n) = tok.parse::<usize>() {
                         return n;
                     }
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("Blocks Verified:") {
+            if let Some(tok) = rest.split_whitespace().next() {
+                if let Ok(n) = tok.parse::<usize>() {
+                    return n;
                 }
             }
         }
@@ -5152,6 +5160,727 @@ fn check_millturn_wasm(env: &MillTurnEnvelope, gcode: &str) -> Result<usize, Gat
 
 /* ===== PUBLIC UNIFIED CERTIFICATION DISPATCHER ===== */
 
+/* ===== COMPANION TOOL SETUP CERTIFICATION (LEAN 4 + 1:1 WASM PARITY) ===== */
+
+pub const TOOL_SETUP_MAX_RPM: i64 = 1200;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolSetupSlotSpec {
+    pub tool_number: usize,
+    pub h_offset: usize,
+    pub d_offset: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct ToolSetupCertConfig {
+    /// Dialect slug matching `clearnc-certify --dialect`:
+    /// `"iso" | "fanuc" | "haas" | "siemens" | "okuma" | "mazak"`.
+    pub dialect: String,
+    /// `true` for `lathe` and `mill_turn`.
+    pub is_lathe_like: bool,
+    /// `true` only for `mill_turn`.
+    pub is_mill_turn: bool,
+    /// Machine maximum spindle RPM (0 falls back to `TOOL_SETUP_MAX_RPM`).
+    pub machine_max_rpm: i64,
+    /// Turning bar stock OD diameter in microns (used for Okuma safe-home checks).
+    pub stock_dia_um: i64,
+    /// Machine X travel in microns (used for Okuma safe-home checks; 0 = default).
+    pub x_travel_um: i64,
+    /// When non-empty, enforces Invariant 9 (`ToolSlot` parity).
+    pub allowed_slots: Vec<ToolSetupSlotSpec>,
+}
+
+impl ToolSetupCertConfig {
+    pub fn effective_max_rpm(&self) -> i64 {
+        let mr = if self.machine_max_rpm > 0 {
+            self.machine_max_rpm
+        } else {
+            TOOL_SETUP_MAX_RPM
+        };
+        TOOL_SETUP_MAX_RPM.min(mr)
+    }
+
+    pub fn is_siemens(&self) -> bool {
+        matches!(
+            self.dialect.to_ascii_lowercase().as_str(),
+            "siemens" | "siemens_840d" | "siemens_828d"
+        )
+    }
+
+    pub fn is_okuma(&self) -> bool {
+        matches!(
+            self.dialect.to_ascii_lowercase().as_str(),
+            "okuma" | "okuma_osp"
+        )
+    }
+
+    pub fn is_mazak_mill_turn(&self) -> bool {
+        matches!(
+            self.dialect.to_ascii_lowercase().as_str(),
+            "mazak" | "mazak_eia" | "integrex"
+        ) && self.is_mill_turn
+    }
+
+    fn okuma_min_safe_x_um(&self) -> i64 {
+        let base = (self.stock_dia_um + 30_000).max(150_000);
+        if self.x_travel_um > 0 {
+            base.min((self.x_travel_um - 10_000).max(self.stock_dia_um + 10_000))
+        } else {
+            base
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn mode_cli_str(&self) -> &'static str {
+        if self.is_mill_turn {
+            "millturn"
+        } else if self.is_lathe_like {
+            "lathe"
+        } else {
+            "mill3"
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn to_cli_args(&self) -> Vec<String> {
+        let mut args = vec![
+            "--verify-tool-setup".into(),
+            "--mode".into(),
+            self.mode_cli_str().into(),
+            "--dialect".into(),
+            self.dialect.clone(),
+            "--max-rpm".into(),
+            self.machine_max_rpm.to_string(),
+        ];
+        if self.stock_dia_um > 0 {
+            args.push("--stock-dia".into());
+            args.push(fmt_um_mm(self.stock_dia_um));
+        }
+        for sl in &self.allowed_slots {
+            if sl.h_offset == sl.d_offset {
+                if sl.h_offset == sl.tool_number {
+                    args.push("--tool-slot".into());
+                    args.push(sl.tool_number.to_string());
+                } else {
+                    args.push("--tool-slot".into());
+                    args.push(format!("{}:{}", sl.tool_number, sl.h_offset));
+                }
+            } else {
+                args.push("--tool-slot".into());
+                args.push(format!("{}:{}", sl.tool_number, sl.h_offset));
+                args.push("--tool-slot".into());
+                args.push(format!("{}:{}", sl.tool_number, sl.d_offset));
+            }
+        }
+        args
+    }
+}
+
+pub fn tool_setup_dialect_cli(dialect: ControllerDialect) -> &'static str {
+    match dialect {
+        ControllerDialect::Siemens840d => "siemens",
+        ControllerDialect::HaasNgc => "haas",
+        ControllerDialect::OkumaOsp => "okuma",
+        ControllerDialect::MazakEia => "mazak",
+        ControllerDialect::FanucIso
+        | ControllerDialect::MitsubishiM80
+        | ControllerDialect::BrotherSpeedio
+        | ControllerDialect::SyntecMill
+        | ControllerDialect::SyntecTurn => "fanuc",
+    }
+}
+
+pub fn tool_setup_invariant() -> VerifiedInvariant {
+    VerifiedInvariant {
+        theorem: "checkToolSetup_sound".into(),
+        module: "ClearNCProofs.ToolSetupSafety".into(),
+        summary: "Companion Tool Setup NC satisfies all 10 hard safety invariants: no G96/G961, no workpiece G00, incremental-only G01, M05 before M00/tool-change/M30, feed-mode interlock, RPM <= min(1200, max_rpm), balanced G91, clean dialect syntax, ToolSlot parity, and no Mazak G28 W0.".into(),
+    }
+}
+
+fn ts_skip_spaces(s: &str) -> &str {
+    s.trim_start_matches(|c: char| c.is_ascii_whitespace())
+}
+
+fn ts_scan_siemens_ic_ac(input: &str) -> (String, bool, bool, bool) {
+    let mut out = String::with_capacity(input.len());
+    let mut has_ic = false;
+    let mut has_ac = false;
+    let mut err = false;
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    let mut prev_ident = false;
+
+    while i < bytes.len() {
+        let ch = bytes[i] as char;
+        let cu = ch.to_ascii_uppercase();
+        let is_axis = matches!(cu, 'X' | 'Y' | 'Z');
+        let cur_ident = ch.is_ascii_alphanumeric() || ch == '_';
+        if is_axis && !prev_ident {
+            let rest1 = ts_skip_spaces(&input[i + 1..]);
+            if let Some(after_eq) = rest1.strip_prefix('=') {
+                let rest2 = ts_skip_spaces(after_eq);
+                if rest2.len() >= 2 {
+                    let kw = &rest2[..2];
+                    let is_ic = kw.eq_ignore_ascii_case("IC");
+                    let is_ac = kw.eq_ignore_ascii_case("AC");
+                    if is_ic || is_ac {
+                        let rest3 = ts_skip_spaces(&rest2[2..]);
+                        if let Some(after_lp) = rest3.strip_prefix('(') {
+                            if let Some(close_idx) = after_lp.find(')') {
+                                let inner = after_lp[..close_idx].trim();
+                                if parse_scaled_3(inner).is_none() {
+                                    err = true;
+                                }
+                                has_ic |= is_ic;
+                                has_ac |= is_ac;
+                                out.push(' ');
+                                let consumed_from_i =
+                                    input.len() - i - (after_lp.len() - close_idx - 1);
+                                i += consumed_from_i;
+                                prev_ident = false;
+                                continue;
+                            } else {
+                                return (out, has_ic, has_ac, true);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out.push(ch);
+        prev_ident = cur_ident;
+        i += 1;
+    }
+    (out, has_ic, has_ac, err)
+}
+
+fn ts_extract_lims(s: &str) -> (Option<i64>, String) {
+    let mut lims = None;
+    let mut kept = Vec::new();
+    for tok in s.split(' ') {
+        let trim = tok.trim();
+        let tu = trim.to_ascii_uppercase();
+        if tu.starts_with("LIMS=") {
+            lims = parse_int_word(&trim[5..]);
+        } else {
+            kept.push(tok);
+        }
+    }
+    (lims, kept.join(" "))
+}
+
+fn ts_decode_lathe_tool_word(t_raw: i64) -> (usize, usize) {
+    if t_raw <= 0 {
+        (0, 0)
+    } else {
+        let t = t_raw as usize;
+        if t >= 10_000 {
+            ((t / 100) % 100, t % 100)
+        } else if t >= 100 {
+            (t / 100, t % 100)
+        } else {
+            (t, t)
+        }
+    }
+}
+
+fn ts_slot_matches(
+    slots: &[ToolSetupSlotSpec],
+    is_lathe_like: bool,
+    is_siemens: bool,
+    blk: &ParsedBlock,
+    t_raw: i64,
+) -> bool {
+    let is_macro = blk.has_g(65);
+    let direct_station = !is_lathe_like || is_siemens || blk.has_m(6) || blk.has_g(100) || is_macro;
+    let (station, offset_opt): (usize, Option<usize>) = if direct_station {
+        let st = if t_raw >= 0 { t_raw as usize } else { 0 };
+        let off = if is_macro {
+            blk.h.map(|hv| if hv >= 0 { hv as usize } else { 0 })
+        } else {
+            None
+        };
+        (st, off)
+    } else {
+        let (st, off) = ts_decode_lathe_tool_word(t_raw);
+        (st, if off == 0 { None } else { Some(off) })
+    };
+    if t_raw <= 0 || station == 0 {
+        return false;
+    }
+    match offset_opt {
+        Some(off) => slots
+            .iter()
+            .any(|sl| sl.tool_number == station && (sl.h_offset == off || sl.d_offset == off)),
+        None => slots.iter().any(|sl| sl.tool_number == station),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TsFeedMode {
+    PerMin,
+    PerRev,
+}
+
+/// 1:1 Rust/WASM implementation of `ClearNCProofs.ToolSetupSafety.checkToolSetup` (all 10 invariants).
+pub fn check_tool_setup_wasm(
+    cfg: &ToolSetupCertConfig,
+    gcode: &str,
+) -> Result<usize, Vec<CertificationFailure>> {
+    let is_siemens = cfg.is_siemens();
+    let is_okuma = cfg.is_okuma();
+    let is_lathe_like = cfg.is_lathe_like;
+    let is_mazak_mt = cfg.is_mazak_mill_turn();
+    let max_rpm = cfg.effective_max_rpm();
+    let enforce_slot_parity = !cfg.allowed_slots.is_empty();
+
+    let mut spindle_on = false;
+    let mut feed_mode: Option<TsFeedMode> = None;
+    let mut in_g91 = false;
+    let mut motion_mode: Option<i64> = None;
+    let mut saw_m30 = false;
+    let mut saw_m02 = false;
+    let mut blocks_checked = 0usize;
+    let mut last_line_no = 1usize;
+    let mut failures: Vec<CertificationFailure> = Vec::new();
+
+    let mut push_fail = |line_no: usize, code: &str, message: String| {
+        let (gcode_line, context) = build_context(gcode, line_no);
+        failures.push(CertificationFailure {
+            setup: "tool_setup".into(),
+            line: line_no,
+            code: code.into(),
+            message,
+            gcode_line,
+            context,
+        });
+    };
+
+    for (idx0, raw) in gcode.lines().enumerate() {
+        let line_no = idx0 + 1;
+        let trimmed = raw.trim();
+        if trimmed.starts_with("===") && trimmed.ends_with("===") && trimmed.len() > 6 {
+            continue;
+        }
+        last_line_no = line_no;
+        blocks_checked += 1;
+
+        let semi_clean = raw.split(';').next().unwrap_or("").trim();
+        let (lims_opt, no_lims) = ts_extract_lims(semi_clean);
+        let (sanitized, has_ic, has_ac, paren_err) = if is_siemens {
+            ts_scan_siemens_ic_ac(&no_lims)
+        } else {
+            (no_lims, false, false, false)
+        };
+        let semi_upper = sanitized.trim().to_ascii_uppercase();
+        let allowed_siemens_paren = semi_upper.starts_with("MSG(")
+            || semi_upper.starts_with("TRAORI(")
+            || semi_upper.starts_with("CYCLE")
+            || semi_upper.starts_with("MCALL CYCLE");
+        let has_paren_comment = is_siemens
+            && !allowed_siemens_paren
+            && sanitized.chars().any(|c| c == '(' || c == ')');
+
+        let mut blk_vec = parse_gcode_blocks(&sanitized);
+        let blk = blk_vec.pop().unwrap_or_default();
+
+        // Invariant 8a: unknown commands & Siemens parentheses
+        if let Some(bad) = blk.unknown_cmds.first() {
+            push_fail(
+                line_no,
+                &format!("TOOL_SETUP_UNRECOGNIZED_COMMAND({bad})"),
+                format!("Unrecognized or invalid NC token '{bad}' in Tool Setup block."),
+            );
+        }
+        if is_siemens && (has_paren_comment || paren_err) {
+            push_fail(
+                line_no,
+                "TOOL_SETUP_SIEMENS_PARENTHESES",
+                "Parentheses '(' / ')' are forbidden in Siemens SINUMERIK Tool Setup programs; use ';' comments only.".into(),
+            );
+        }
+
+        // Invariant 1: Zero G96 / G961 CSS
+        if blk.has_g(96) || blk.has_g(961) {
+            push_fail(
+                line_no,
+                "TOOL_SETUP_FORBIDDEN_G96_CSS",
+                "Constant surface speed (G96/G961) is forbidden in a Tool Setup program; use fixed RPM (G97) only.".into(),
+            );
+        }
+
+        // Invariant 10: No G28 W0. on Mazak Integrex Mill-Turn
+        if is_mazak_mt && blk.has_g(28) && blk.w.is_some() {
+            push_fail(
+                line_no,
+                "TOOL_SETUP_MAZAK_G28_W0",
+                "G28 W0. is forbidden on Mazak Integrex Mill-Turn (W is the sub-spindle axis, not incremental Z).".into(),
+            );
+        }
+
+        // Invariant 6: RPM ceiling on S and LIMS=
+        if let Some(sv) = blk.s {
+            if sv > max_rpm {
+                push_fail(
+                    line_no,
+                    "TOOL_SETUP_RPM_EXCEEDS_CEILING",
+                    format!("Programmed spindle speed S{sv} exceeds Tool Setup safety ceiling ({max_rpm} RPM)."),
+                );
+            }
+        }
+        if let Some(lv) = lims_opt {
+            if lv > max_rpm {
+                push_fail(
+                    line_no,
+                    "TOOL_SETUP_RPM_EXCEEDS_CEILING",
+                    format!("Programmed Siemens LIMS={lv} exceeds Tool Setup safety ceiling ({max_rpm} RPM)."),
+                );
+            }
+        }
+
+        // Modal G-code updates for this block
+        let mut line_explicit_motion: Option<i64> = None;
+        let mut line_has_g91 = false;
+        for &g in &blk.g_codes {
+            match g {
+                0 | 1 | 2 | 3 => {
+                    motion_mode = Some(g);
+                    line_explicit_motion = Some(g);
+                }
+                90 => in_g91 = false,
+                91 => {
+                    in_g91 = true;
+                    line_has_g91 = true;
+                }
+                94 => feed_mode = Some(TsFeedMode::PerMin),
+                95 => feed_mode = Some(TsFeedMode::PerRev),
+                98 if !is_siemens && !is_okuma && is_lathe_like => {
+                    feed_mode = Some(TsFeedMode::PerMin);
+                }
+                99 if !is_siemens && !is_okuma && is_lathe_like => {
+                    feed_mode = Some(TsFeedMode::PerRev);
+                }
+                _ => {}
+            }
+        }
+
+        let starts_spindle = blk.has_m(3) || blk.has_m(4);
+        let stops_spindle = blk.has_m(5);
+        let sp_after_stop = if stops_spindle && !starts_spindle {
+            false
+        } else {
+            spindle_on
+        };
+        let eff_spindle = sp_after_stop || starts_spindle;
+
+        let has_axis_word = blk.x.is_some()
+            || blk.y.is_some()
+            || blk.z.is_some()
+            || blk.u.is_some()
+            || blk.w.is_some();
+        let has_any_axis = has_axis_word || has_ic || has_ac;
+
+        let okuma_home = if is_okuma
+            && is_lathe_like
+            && !in_g91
+            && !sp_after_stop
+            && blk.u.is_none()
+            && blk.w.is_none()
+        {
+            match (blk.x, blk.z) {
+                (Some(xv), Some(zv)) => xv >= cfg.okuma_min_safe_x_um() && zv >= 100_000,
+                _ => false,
+            }
+        } else {
+            false
+        };
+
+        let safe_home = (is_siemens && blk.supa)
+            || (blk.has_g(53) && (blk.has_g(0) || has_axis_word))
+            || blk.has_g(28)
+            || blk.has_g(30)
+            || (motion_mode == Some(0) && okuma_home);
+
+        let is_g00 = !safe_home
+            && (line_explicit_motion == Some(0) || (motion_mode == Some(0) && has_any_axis));
+        let is_g01 = !safe_home
+            && (line_explicit_motion == Some(1) || (motion_mode == Some(1) && has_any_axis));
+
+        // Invariant 7a: Balanced G91 at safe-home retract
+        if safe_home && in_g91 && !(blk.has_g(28) && line_has_g91) {
+            push_fail(
+                line_no,
+                "TOOL_SETUP_UNBALANCED_G91",
+                "Modal G91 is still active at safe-home retract; restore G90 before retracting to machine home.".into(),
+            );
+        }
+
+        // Invariant 2: Zero workpiece G00 rapids
+        if is_g00 {
+            push_fail(
+                line_no,
+                "TOOL_SETUP_FORBIDDEN_G00_RAPID",
+                "Workpiece rapid move (G00) is forbidden in a Tool Setup program; only machine-home retracts are permitted.".into(),
+            );
+        }
+
+        // Invariant 3: Incremental-only G01
+        if is_g01
+            && has_any_axis
+            && (has_ac || (!in_g91 && (blk.x.is_some() || blk.y.is_some() || blk.z.is_some())))
+        {
+            push_fail(
+                line_no,
+                "TOOL_SETUP_ABSOLUTE_G01_MOVE",
+                "Absolute X/Y/Z G01 move is forbidden in a Tool Setup program; use U/W, Siemens IC(..), or G91..G90.".into(),
+            );
+        }
+
+        // Invariant 5: Feed mode interlock
+        if is_g01 && has_any_axis && eff_spindle && feed_mode != Some(TsFeedMode::PerRev) {
+            push_fail(
+                line_no,
+                "TOOL_SETUP_FEED_MODE_SPINDLE_ON",
+                "Spindle-on G01 move requires feed-per-revolution mode (G99/G95) to be active.".into(),
+            );
+        }
+        if is_g01 && has_any_axis && !eff_spindle && feed_mode != Some(TsFeedMode::PerMin) {
+            push_fail(
+                line_no,
+                "TOOL_SETUP_FEED_MODE_SPINDLE_OFF",
+                "Spindle-off G01 move requires feed-per-minute mode (G98/G94) to be active.".into(),
+            );
+        }
+
+        // Invariant 4a & 7b: M00 operator pause
+        if blk.has_m(0) {
+            if eff_spindle {
+                push_fail(
+                    line_no,
+                    "TOOL_SETUP_SPINDLE_ON_AT_M00",
+                    "Spindle is still running at M00 operator pause; emit M05 before every M00.".into(),
+                );
+            }
+            if in_g91 {
+                push_fail(
+                    line_no,
+                    "TOOL_SETUP_UNBALANCED_G91",
+                    "Modal G91 is still active at M00 pause; restore G90 before M00.".into(),
+                );
+            }
+        }
+
+        // Invariant 4b, 7c, and 9: Tool change / turret index
+        let is_tool_change = (!blk.has_g(65) && blk.t.is_some()) || blk.has_m(6) || blk.has_g(100);
+        if is_tool_change {
+            if eff_spindle {
+                push_fail(
+                    line_no,
+                    "TOOL_SETUP_SPINDLE_ON_AT_TOOL_CHANGE",
+                    "Spindle is still running at tool change/index; emit M05 before indexing or changing tools.".into(),
+                );
+            }
+            if in_g91 {
+                push_fail(
+                    line_no,
+                    "TOOL_SETUP_UNBALANCED_G91",
+                    "Modal G91 is still active at tool change; restore G90 before selecting the tool.".into(),
+                );
+            }
+        }
+        if enforce_slot_parity {
+            if let Some(t_raw) = blk.t {
+                if !ts_slot_matches(&cfg.allowed_slots, is_lathe_like, is_siemens, &blk, t_raw) {
+                    push_fail(
+                        line_no,
+                        "TOOL_SETUP_TOOL_SLOT_MISMATCH",
+                        format!(
+                            "Tool call T{t_raw} does not match any resolved ToolSlot in the production program."
+                        ),
+                    );
+                }
+            }
+        }
+
+        spindle_on = if starts_spindle { true } else { sp_after_stop };
+        saw_m30 |= blk.has_m(30);
+        saw_m02 |= blk.has_m(2);
+
+        // Invariant 4c & 7d: Program end
+        if blk.has_m(30) || blk.has_m(2) {
+            if spindle_on {
+                push_fail(
+                    line_no,
+                    "TOOL_SETUP_SPINDLE_ON_AT_PROGRAM_END",
+                    "Spindle is still running at program end (M30/M02); emit M05 before ending.".into(),
+                );
+            }
+            if in_g91 {
+                push_fail(
+                    line_no,
+                    "TOOL_SETUP_UNBALANCED_G91",
+                    "Modal G91 is still active at program end (M30/M02); restore G90 before ending.".into(),
+                );
+            }
+        }
+    }
+
+    if in_g91 {
+        push_fail(
+            last_line_no,
+            "TOOL_SETUP_UNBALANCED_G91",
+            "Modal G91 was never cancelled with G90 before end of Tool Setup program.".into(),
+        );
+    }
+    if !saw_m30 && !saw_m02 {
+        push_fail(
+            last_line_no,
+            "TOOL_SETUP_MISSING_PROGRAM_END",
+            "Tool Setup program is missing a valid program end (M30 or M02).".into(),
+        );
+    }
+
+    if failures.is_empty() {
+        Ok(blocks_checked)
+    } else {
+        Err(failures)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn invoke_lean4_tool_setup_raw(
+    certifier: &Path,
+    extra_args: &[String],
+    gcode: &str,
+) -> Result<(bool, String, String), String> {
+    let mut child = Command::new(certifier)
+        .args(extra_args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Failed to launch '{}': {e}", certifier.display()))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(gcode.as_bytes())
+            .map_err(|e| format!("Failed to write tool setup G-code to certifier stdin: {e}"))?;
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("Failed waiting for certifier: {e}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    Ok((output.status.success(), stdout, stderr))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_lean4_tool_setup_failures(
+    stdout: &str,
+    stderr: &str,
+    gcode: &str,
+) -> Vec<CertificationFailure> {
+    let mut failures = Vec::new();
+    let mut line_no = 1usize;
+    let mut code: Option<String> = None;
+    let mut detail = String::new();
+
+    let flush = |failures: &mut Vec<CertificationFailure>,
+                 line_no: &mut usize,
+                 code: &mut Option<String>,
+                 detail: &mut String| {
+        if let Some(c) = code.take() {
+            let msg = if detail.is_empty() {
+                "Formal Tool Setup safety gate rejected the G-code program.".to_string()
+            } else {
+                std::mem::take(detail)
+            };
+            let (gcode_line, context) = build_context(gcode, *line_no);
+            failures.push(CertificationFailure {
+                setup: "tool_setup".into(),
+                line: *line_no,
+                code: c,
+                message: msg,
+                gcode_line,
+                context,
+            });
+            *line_no = 1;
+        }
+    };
+
+    for raw in stdout.lines() {
+        let trim = raw.trim();
+        if let Some(v) = trim.strip_prefix("Line:") {
+            if code.is_some() {
+                flush(&mut failures, &mut line_no, &mut code, &mut detail);
+            }
+            if let Ok(n) = v.trim().parse::<usize>() {
+                line_no = n;
+            }
+        } else if let Some(v) = trim.strip_prefix("Violation:") {
+            code = Some(v.trim().to_string());
+        } else if let Some(v) = trim.strip_prefix("Detail:") {
+            detail = v.trim().to_string();
+        }
+    }
+    flush(&mut failures, &mut line_no, &mut code, &mut detail);
+
+    if failures.is_empty() {
+        failures.push(parse_lean4_failure("tool_setup", stdout, stderr, gcode));
+    }
+    failures
+}
+
+/// Certify a Companion Tool Setup NC program using native Lean 4 `clearnc-certify --verify-tool-setup`
+/// when available, falling back to `check_tool_setup_wasm` (1:1 Lean 4 semantics).
+pub fn certify_tool_setup_nc(
+    gcode: &str,
+    cfg: &ToolSetupCertConfig,
+    exec_opts: &CertifyExecOptions,
+) -> Result<usize, Vec<CertificationFailure>> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let lean_bin = if exec_opts.force_wasm_engine {
+            None
+        } else {
+            resolve_certifier_bin(exec_opts.explicit_certifier_bin.as_deref())
+        };
+        if let Some(ref bin_path) = lean_bin {
+            let args = cfg.to_cli_args();
+            return match invoke_lean4_tool_setup_raw(bin_path, &args, gcode) {
+                Ok((true, stdout, _)) => {
+                    Ok(parse_lean4_blocks_checked(&stdout, gcode.lines().count()))
+                }
+                Ok((false, stdout, stderr)) => {
+                    Err(parse_lean4_tool_setup_failures(&stdout, &stderr, gcode))
+                }
+                Err(e) => Err(vec![CertificationFailure {
+                    setup: "tool_setup".into(),
+                    line: 1,
+                    code: "CERTIFIER_EXEC_ERROR".into(),
+                    message: e,
+                    gcode_line: String::new(),
+                    context: Vec::new(),
+                }]),
+            };
+        }
+        if exec_opts.require_lean4_binary {
+            return Err(vec![CertificationFailure {
+                setup: "tool_setup".into(),
+                line: 1,
+                code: "CERTIFIER_BINARY_MISSING".into(),
+                message: "Could not locate the Lean 4 `clearnc-certify` binary.".into(),
+                gcode_line: String::new(),
+                context: Vec::new(),
+            }]);
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = exec_opts;
+
+    check_tool_setup_wasm(cfg, gcode)
+}
+
 fn format_cli_repro(controller: &str) -> String {
     if controller.is_empty() {
         "clearnc certify <program.cnc>".to_string()
@@ -5251,6 +5980,7 @@ pub fn certify_program(req: &CertifyRequest, exec_opts: &CertifyExecOptions) -> 
                 context: Vec::new(),
             }],
             cli_repro_cmd: format_cli_repro(ctrl_trimmed.as_deref().unwrap_or("")),
+            tool_setup_certified: None,
             note: fallback_note,
         };
     }
@@ -5305,6 +6035,7 @@ pub fn certify_program(req: &CertifyRequest, exec_opts: &CertifyExecOptions) -> 
                 context: src_ctx,
             }],
             cli_repro_cmd,
+            tool_setup_certified: None,
             note: fallback_note,
         };
     }
@@ -5325,6 +6056,7 @@ pub fn certify_program(req: &CertifyRequest, exec_opts: &CertifyExecOptions) -> 
             invariants_verified: Vec::new(),
             failures: Vec::new(),
             cli_repro_cmd,
+            tool_setup_certified: None,
             note: Some(format!(
                 "Formal certification supports 'lathe', 'mill_3axis', 'mill_5axis', and 'mill_turn' programs (got '{flavor}')."
             )),
@@ -5355,6 +6087,7 @@ pub fn certify_program(req: &CertifyRequest, exec_opts: &CertifyExecOptions) -> 
                 context: Vec::new(),
             }],
             cli_repro_cmd,
+            tool_setup_certified: None,
             note: fallback_note,
         };
     };
@@ -5401,6 +6134,7 @@ pub fn certify_program(req: &CertifyRequest, exec_opts: &CertifyExecOptions) -> 
                 context: Vec::new(),
             }],
             cli_repro_cmd,
+            tool_setup_certified: None,
             note: fallback_note,
         };
     }
@@ -5557,12 +6291,82 @@ pub fn certify_program(req: &CertifyRequest, exec_opts: &CertifyExecOptions) -> 
         }
     }
 
+    // Certify Companion Tool Setup NC (`res.tool_setup_gcode`) when generated by the compiler.
+    let mut tool_setup_certified: Option<bool> = None;
+    if req.gcode_override.is_none() {
+        if let Some(ref ts_nc) = res.tool_setup_gcode {
+            let is_lathe_like = matches!(flavor.as_str(), "lathe" | "mill_turn");
+            let is_mill_turn = flavor == "mill_turn";
+            let machine_max_rpm = machine_opt
+                .as_ref()
+                .map(|m| m.kinematics.max_spindle_rpm as i64)
+                .unwrap_or(4000);
+            let stock_dia_um = if is_lathe_like {
+                mm_to_um(crate::turning_geom::resolve_turning_stock(&exp.stock, 50.0).envelope_dia_mm)
+            } else {
+                0
+            };
+            let x_travel_um = machine_opt
+                .as_ref()
+                .map(|m| mm_to_um(m.kinematics.x_travel_mm))
+                .unwrap_or(0);
+            let allowed_slots = res
+                .motion_plan
+                .as_ref()
+                .map(|plan| {
+                    let slot_map = plan.resolve_tool_slot_map(opts.tooling_map.as_ref());
+                    let iter_slots: Vec<_> = if !plan.tools_used.is_empty() {
+                        plan.tools_used
+                            .iter()
+                            .filter_map(|t| slot_map.get(t).copied())
+                            .collect()
+                    } else {
+                        slot_map.values().copied().collect()
+                    };
+                    iter_slots
+                        .into_iter()
+                        .map(|sl| ToolSetupSlotSpec {
+                            tool_number: sl.tool_number,
+                            h_offset: sl.h_offset(),
+                            d_offset: sl.d_offset(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let ts_cfg = ToolSetupCertConfig {
+                dialect: tool_setup_dialect_cli(compliance_dialect).into(),
+                is_lathe_like,
+                is_mill_turn,
+                machine_max_rpm,
+                stock_dia_um,
+                x_travel_um,
+                allowed_slots,
+            };
+            match certify_tool_setup_nc(ts_nc, &ts_cfg, exec_opts) {
+                Ok(ts_blocks) => {
+                    tool_setup_certified = Some(true);
+                    total_blocks += ts_blocks;
+                }
+                Err(ts_failures) => {
+                    tool_setup_certified = Some(false);
+                    failures.extend(ts_failures);
+                }
+            }
+        }
+    }
+
     let ok = failures.is_empty();
-    let invariants_verified = if ok {
+    let mut invariants_verified = if ok {
         invariants_for_flavor(&flavor)
     } else {
         Vec::new()
     };
+    if ok && tool_setup_certified == Some(true) {
+        let ts_inv = tool_setup_invariant();
+        if !invariants_verified.iter().any(|inv| inv.theorem == ts_inv.theorem) {
+            invariants_verified.push(ts_inv);
+        }
+    }
 
     CertificationReport {
         ok,
@@ -5579,6 +6383,7 @@ pub fn certify_program(req: &CertifyRequest, exec_opts: &CertifyExecOptions) -> 
         invariants_verified,
         failures,
         cli_repro_cmd,
+        tool_setup_certified,
         note: fallback_note,
     }
 }
