@@ -22,7 +22,7 @@ use crate::CompiledGcode;
 
 use super::control_emu::{emulate_program, ControlEmuOptions, DEFAULT_MAX_EMU_STEPS};
 use super::{
-    finalize_report, is_cutting_seg_kind, lathe, mill3, prepare_gcode_simulation,
+    finalize_report, is_cutting_seg_kind, lathe, mill3, mill5, millturn, prepare_gcode_simulation,
     GcodeProgramSummary, GcodeVerificationReport, GcodeVerifyIssue,
 };
 
@@ -286,16 +286,26 @@ fn normalize_external_flavor(flavor: &str, controller: &str) -> String {
     if f == "lathe" || f == "turning" {
         return "lathe".into();
     }
+    if f == "mill_5axis" || f == "5axis" || f == "mill5" || f == "5x" {
+        return "mill_5axis".into();
+    }
+    if f == "mill_turn" || f == "millturn" || f == "multitasking" {
+        return "mill_turn".into();
+    }
     if f == "mill_3axis" || f == "mill" || f == "mill3" {
         return "mill_3axis".into();
     }
     if let Some(m) = crate::machines::resolve_machine(controller) {
-        if m.flavor == "lathe" {
-            return "lathe".into();
+        if matches!(m.flavor.as_str(), "lathe" | "mill_5axis" | "mill_turn") {
+            return m.flavor.clone();
         }
     }
     let c_up = controller.to_ascii_lowercase();
-    if c_up.contains("lathe")
+    if c_up.contains("integrex") || c_up.contains("multus") || c_up.contains("ntx") || c_up.contains("millturn") || c_up.contains("mill_turn") {
+        "mill_turn".into()
+    } else if c_up.contains("5axis") || c_up.contains("mill5") || c_up.contains("dmu") || c_up.contains("hermle") || c_up.contains("mu5000") || c_up.contains("umc") {
+        "mill_5axis".into()
+    } else if c_up.contains("lathe")
         || c_up.contains("syntec_22ta")
         || c_up.contains("st20")
         || c_up.contains("lb3000")
@@ -306,6 +316,13 @@ fn normalize_external_flavor(flavor: &str, controller: &str) -> String {
     }
 }
 
+fn qty_deg(v: f64) -> EvalVal {
+    EvalVal::Qty(Quantity {
+        value: v,
+        dimension: Dimension::Angle,
+    })
+}
+
 fn build_synthetic_expanded_program(
     req: &ExternalNcVerifyRequest,
     flavor: &str,
@@ -313,8 +330,11 @@ fn build_synthetic_expanded_program(
 ) -> (ExpandedProgram, ToolingMap) {
     let mut stock = HashMap::new();
     let is_lathe = flavor == "lathe";
+    let is_mill_turn = flavor == "mill_turn";
+    let is_mill5 = flavor == "mill_5axis";
+    let is_round_stock = is_lathe || is_mill_turn;
 
-    if is_lathe {
+    if is_round_stock {
         let dia = req.stock.dia_mm.or(req.stock.od).unwrap_or(50.0).max(1.0);
         let stick_out = req
             .stock
@@ -439,7 +459,11 @@ fn build_synthetic_expanded_program(
         let mut tf = HashMap::new();
         tf.insert(
             "type".into(),
-            EvalVal::Str(if is_lathe { "od_rough".into() } else { "flat_end_mill".into() }),
+            EvalVal::Str(if is_round_stock {
+                "od_turn".into()
+            } else {
+                "flat_end_mill".into()
+            }),
         );
         tf.insert("dia".into(), qty_len(10.0));
         tools.insert("T01".into(), tf);
@@ -452,15 +476,35 @@ fn build_synthetic_expanded_program(
     let mut workholding = HashMap::new();
     let mut datum = HashMap::new();
     let mut safety = HashMap::new();
+    let mut machine = HashMap::new();
 
-    if is_lathe {
+    if is_mill5 {
+        machine.insert("a_limits".into(), EvalVal::Range(Box::new(qty_deg(-120.0)), Box::new(qty_deg(120.0))));
+        machine.insert("b_limits".into(), EvalVal::Range(Box::new(qty_deg(-120.0)), Box::new(qty_deg(120.0))));
+        machine.insert("c_limits".into(), EvalVal::Range(Box::new(qty_deg(-360.0)), Box::new(qty_deg(360.0))));
+        machine.insert("clearance_sphere_rad".into(), qty_len(140.0));
+    } else if is_mill_turn {
+        machine.insert("kinematics".into(), EvalVal::Str("integrex_mill_turn_bc".into()));
+        machine.insert("b_limits".into(), EvalVal::Range(Box::new(qty_deg(-30.0)), Box::new(qty_deg(210.0))));
+        machine.insert("c_limits".into(), EvalVal::Range(Box::new(qty_deg(-360.0)), Box::new(qty_deg(360.0))));
+        machine.insert("has_sub_spindle".into(), EvalVal::Bool(true));
+        machine.insert("clearance_sphere_rad".into(), qty_len(180.0));
+    }
+
+    if is_round_stock {
         let stick_out = req
             .stock
             .stick_out_mm
             .or(req.stock.length_mm)
             .unwrap_or(80.0);
         let dia = req.stock.dia_mm.or(req.stock.od).unwrap_or(50.0);
-        workholding.insert("type".into(), EvalVal::Str("chuck".into()));
+        workholding.insert(
+            if is_mill_turn { "main_chuck".into() } else { "type".into() },
+            EvalVal::Str(if is_mill_turn { "hard_3jaw".into() } else { "chuck".into() }),
+        );
+        if is_mill_turn {
+            workholding.insert("type".into(), EvalVal::Str("chuck".into()));
+        }
         if let Some(fx) = &req.fixtures {
             if let Some(jfz) = fx.jaw_face_z_mm {
                 workholding.insert("jaw_face_z".into(), qty_len(jfz));
@@ -469,6 +513,8 @@ fn build_synthetic_expanded_program(
             }
             if let Some(gl) = fx.grip_len_mm {
                 workholding.insert("grip_len".into(), qty_len(gl));
+            } else if is_mill_turn {
+                workholding.insert("grip_len".into(), qty_len(25.0));
             }
             if let Some(jm) = fx.jaw_margin_mm {
                 safety.insert("jaw_margin".into(), qty_len(jm));
@@ -478,14 +524,23 @@ fn build_synthetic_expanded_program(
             }
         } else {
             workholding.insert("jaw_face_z".into(), qty_len(-stick_out));
+            if is_mill_turn {
+                workholding.insert("grip_len".into(), qty_len(25.0));
+            }
         }
         let fz = req.stock.front_face_z_mm.unwrap_or(0.0);
+        datum.insert("work_offset".into(), EvalVal::Str("G54".into()));
         datum.insert("z_zero".into(), EvalVal::Str("stock_front".into()));
         datum.insert("z0".into(), qty_len(fz));
         safety.insert(
             "safe_index".into(),
             EvalVal::Tuple(vec![qty_len(dia + 80.0), qty_len(50.0)]),
         );
+        if is_mill_turn {
+            safety.insert("retract_z".into(), qty_len(25.0));
+            safety.insert("clearance_rad".into(), qty_len(2.0));
+            safety.insert("clearance_z".into(), qty_len(2.0));
+        }
     } else {
         if let Some(z_top) = req.stock.z_top_mm {
             if z_top > 0.0 {
@@ -586,7 +641,7 @@ fn build_synthetic_expanded_program(
         author: "external".into(),
         tool_order: None,
         params: HashMap::new(),
-        machine: HashMap::new(),
+        machine,
         stock,
         tools,
         tools_declared,
@@ -608,16 +663,15 @@ pub fn verify_external_nc(req: &ExternalNcVerifyRequest) -> ExternalNcVerifyRepo
     };
     let flavor = normalize_external_flavor(&req.flavor, &controller);
     let is_lathe = flavor == "lathe";
+    let is_mill5 = flavor == "mill_5axis";
+    let is_mill_turn = flavor == "mill_turn";
     let res = SimResolution::from_opt(req.resolution.as_deref());
 
     let machine_profile = crate::machines::resolve_machine(&controller);
-    let dialect = machine_profile.as_ref().map(|m| m.dialect).unwrap_or(
-        if is_lathe {
-            ControllerDialect::FanucIso
-        } else {
-            ControllerDialect::FanucIso
-        },
-    );
+    let dialect = machine_profile
+        .as_ref()
+        .map(|m| m.dialect)
+        .unwrap_or(ControllerDialect::FanucIso);
 
     let offset_table = ControllerOffsetTable::from_external_tools(&req.tools);
     let (prog, tooling_map) = build_synthetic_expanded_program(req, &flavor, &offset_table);
@@ -627,7 +681,7 @@ pub fn verify_external_nc(req: &ExternalNcVerifyRequest) -> ExternalNcVerifyRepo
         program_key: "external_nc".into(),
         setup_index: Some(1),
         dialect,
-        is_lathe,
+        is_lathe: is_lathe || is_mill_turn,
         max_steps: req.max_emu_steps.unwrap_or(DEFAULT_MAX_EMU_STEPS),
         max_call_depth: super::control_emu::MAX_SUBPROGRAM_DEPTH,
         retract_z_mm: 25.0,
@@ -641,6 +695,85 @@ pub fn verify_external_nc(req: &ExternalNcVerifyRequest) -> ExternalNcVerifyRepo
     let mut all_issues = emu_res.issues.clone();
     let lines_parsed = req.gcode.lines().count();
     let emulated_blocks = emu_res.blocks.len();
+
+    // Standalone 5-axis and mill-turn verification delegates to the full
+    // flavor-specific replay, modal-safety, rotary-limit, and 3D simulation verifiers
+    // with an empty MotionPlan (skipping CNC-GC04 plan diff while keeping every NC check).
+    if is_mill5 || is_mill_turn {
+        let pocket_map: HashMap<String, usize> = tooling_map
+            .iter()
+            .map(|(name, slot)| (name.clone(), slot.tool_number))
+            .collect();
+        let empty_plan = MotionPlan {
+            program_name: "external_nc".into(),
+            flavor: flavor.clone(),
+            material: prog.material.clone(),
+            tools_used: prog.tools_declared.clone(),
+            tools_declared: prog.tools_declared.clone(),
+            tool_declared_slots: prog.tool_declared_slots.clone(),
+            setups: Vec::new(),
+        };
+        let compiled_gcode = CompiledGcode::Single(emu_res.resolved_gcode.clone());
+        let mut rep = if is_mill5 {
+            mill5::verify_mill5_gcode(
+                &prog,
+                &empty_plan,
+                &compiled_gcode,
+                &controller,
+                Some(&pocket_map),
+                res,
+            )
+        } else {
+            millturn::verify_millturn_gcode(
+                &prog,
+                &empty_plan,
+                &compiled_gcode,
+                &controller,
+                Some(&pocket_map),
+                res,
+            )
+        };
+        all_issues.append(&mut rep.issues);
+        let err_count = all_issues
+            .iter()
+            .filter(|i| i.severity == Severity::Error)
+            .count();
+        let warn_count = all_issues
+            .iter()
+            .filter(|i| i.severity == Severity::Warning)
+            .count();
+        let sim_collisions = rep
+            .gcode_simulation
+            .as_ref()
+            .map(|s| s.collisions.clone())
+            .unwrap_or_default();
+        let sim_warnings = Vec::new();
+        let total_replayed_moves = rep.total_replayed_moves;
+        rep.issues = all_issues.clone();
+        rep.error_count = err_count;
+        rep.warning_count = warn_count;
+        rep.ok = err_count == 0;
+        let gcode_sim = rep.gcode_simulation.clone();
+        return ExternalNcVerifyReport {
+            ok: err_count == 0,
+            controller,
+            flavor,
+            lines_parsed,
+            emulated_blocks,
+            emu_steps: emu_res.steps_executed,
+            replayed_moves: total_replayed_moves,
+            error_count: err_count,
+            warning_count: warn_count,
+            sim_collisions_total: sim_collisions.len(),
+            issues: all_issues,
+            sim_collisions,
+            sim_warnings,
+            gcode_simulation: gcode_sim,
+            verification: Some(rep),
+            final_work_offsets: emu_res.work_offsets,
+            final_vars: emu_res.final_vars,
+        };
+    }
 
     let mut prog_summaries: Vec<GcodeProgramSummary> = Vec::new();
     let mut replayed_setups = Vec::new();
