@@ -359,12 +359,15 @@ pub(crate) fn r3(v: f64) -> f64 {
 }
 
 pub(crate) fn fmt_modal(v: f64) -> String {
-    let r = (v * 1000.0).round() / 1000.0;
-    if r == 0.0 {
-        return "0.".into();
+    // Match `post_mill3::fmt_num` (Rust half-to-even `format!("{v:.3}")`) so `.xxx5` boundaries
+    // never desync modal suppression between post-processor output and verifier replay (`CNC-GC04`).
+    let raw = format!("{v:.3}");
+    let trimmed = raw.trim_end_matches('0');
+    if trimmed.is_empty() || trimmed == "0." || trimmed == "-0." {
+        "0.".into()
+    } else {
+        trimmed.to_string()
     }
-    let s = format!("{r:.3}");
-    s.trim_end_matches('0').to_string()
 }
 
 pub(crate) fn parse_setup_key(key: &str) -> Option<usize> {
@@ -1502,5 +1505,16 @@ mod tests {
             ls.segments.iter().all(|s| s.retract_mode.is_none()),
             "Lathe segments must not confuse G98/G99 feed mode with mill drill retract_mode"
         );
+    }
+
+    #[test]
+    fn fmt_modal_matches_half_to_even_post_formatting() {
+        // Half-to-even ties at .xxx5 must match `post_mill3::fmt_num` (`format!("{v:.3}")`)
+        // so modal coordinate suppression never desyncs (`CNC-GC04`).
+        assert_eq!(fmt_modal(1.0005), format!("{:.3}", 1.0005_f64).trim_end_matches('0'));
+        assert_eq!(fmt_modal(1.0025), "1.002");
+        assert_eq!(fmt_modal(1.0035), "1.004");
+        assert_eq!(fmt_modal(-0.0001), "0.");
+        assert_eq!(fmt_modal(25.0), "25.");
     }
 }

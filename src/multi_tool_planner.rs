@@ -4730,12 +4730,32 @@ fn plan_multi_tool_bore(
             });
             continue;
         }
+        let neck_dia_mm = q_mm(tmap.get("neck_dia"));
+        let shank_dia_mm = q_mm(tmap.get("shank_dia"));
+        let has_neck_relief = neck_dia_mm.is_some_and(|nd| nd <= dia_mm - 0.1)
+            || shank_dia_mm.is_some_and(|sd| sd <= dia_mm - 0.1);
+        let eff_cut_depth_mm = if has_neck_relief {
+            reach_mm
+        } else {
+            flute_len_mm.min(reach_mm)
+        };
         if reach_mm + 1e-4 < full_depth_mm {
             skipped.push(MultiToolSkipEntry {
                 tool: name.clone(),
                 tool_type,
                 dia_mm: r2(dia_mm),
                 reason: format!("reach {reach_mm:.1}mm < bore depth {full_depth_mm:.1}mm"),
+            });
+            continue;
+        }
+        if eff_cut_depth_mm + 1e-4 < full_depth_mm {
+            skipped.push(MultiToolSkipEntry {
+                tool: name.clone(),
+                tool_type,
+                dia_mm: r2(dia_mm),
+                reason: format!(
+                    "non-relieved flute_len {flute_len_mm:.1}mm < bore depth {full_depth_mm:.1}mm (would rub shank / CNC-SIM03)"
+                ),
             });
             continue;
         }
@@ -6275,4 +6295,62 @@ fn plan_slot_entry_or_multi_tool(
     };
 
     Some((sub_ops, summary_opt))
+}
+
+#[cfg(test)]
+mod bore_flute_tests {
+    use crate::compile_program_with_pickup_mode;
+
+    #[test]
+    fn bore_auto_skips_short_flute_unrelieved_endmill() {
+        let src = r#"clearnc v1
+program "Bore_Flute_Guard" {
+  flavor: mill_3axis
+  units: metric
+  material: "6061-T6"
+}
+stock { form: block, size: (100mm, 100mm, 45mm) }
+tools {
+  tool em12_short { type: flat_end_mill, dia: 12mm, flutes: 4, flute_len: 20mm, reach: 50mm, shank_dia: 12mm, center_cutting: true }
+  tool em10_long { type: flat_end_mill, dia: 10mm, flutes: 4, flute_len: 42mm, reach: 50mm, shank_dia: 10mm, center_cutting: true }
+}
+setup "Op 1" (axis: +Z) {
+  workholding { type: vise, grip_z: 8mm, jaw_top_z: -37mm }
+  datum { x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+  safety { retract_z: 25mm, clearance_z: 2mm, cut_direction: climb }
+  step "Deep Bore" {
+    bore {
+      tools: auto
+      at: [(0mm, 0mm)]
+      dia: 20mm
+      z_top: 0mm
+      z_bottom: -35mm
+      coolant: flood
+    }
+  }
+}
+"#;
+        let res = compile_program_with_pickup_mode(
+            src,
+            Some("haas_vf2ss"),
+            None,
+            None,
+            Some(true),
+            Some("standard"),
+            None,
+            None,
+        );
+        assert!(res.ok, "{}", res.validation.format_human());
+        let plan = res.motion_plan.expect("motion_plan");
+        assert!(
+            plan.tools_used.iter().any(|t| t == "em10_long"),
+            "expected em10_long to be selected, got {:?}",
+            plan.tools_used
+        );
+        assert!(
+            !plan.tools_used.iter().any(|t| t == "em12_short"),
+            "short-flute unrelieved em12_short must not be picked for 35mm bore, got {:?}",
+            plan.tools_used
+        );
+    }
 }
