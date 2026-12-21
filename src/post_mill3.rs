@@ -675,6 +675,7 @@ pub fn post_mill3_with_options(
     let emit_siemens_native = is_siemens && machine.options.emit_siemens_native_cycles;
     let emit_safe_restart = opts.safe_restart_blocks || opts.prove_mode;
     let emit_optional_stop = opts.optional_stop_on_tool_change || opts.prove_mode;
+    let emit_tape_percent = machine.dialect.resolve_include_tape_percent(opts.include_tape_percent);
     let safe_home_style = if is_siemens {
         SafeHomeStyle::SiemensSupaZ0
     } else if is_okuma {
@@ -797,7 +798,9 @@ pub fn post_mill3_with_options(
             lines.push("G130 (ENSURE SUPER-NURBS OFF)".into());
             lines.push("G53 (CANCEL TOOL LENGTH OFFSET)".into());
         } else if is_brother {
-            lines.push("%".into());
+            if emit_tape_percent {
+                lines.push("%".into());
+            }
             lines.push(format!(
                 "O{:04} ({} S{})",
                 program_number + (setup.index as u32) - 1,
@@ -834,7 +837,9 @@ pub fn post_mill3_with_options(
                 lines.push(format!("G52 X{} Y{} Z{}", fmt_num(sx), fmt_num(sy), fmt_num(sz)));
             }
         } else {
-            lines.push("%".into());
+            if emit_tape_percent {
+                lines.push("%".into());
+            }
             lines.push(format!(
                 "O{:04} ({} S{})",
                 program_number + (setup.index as u32) - 1,
@@ -871,6 +876,7 @@ pub fn post_mill3_with_options(
                         controller,
                         machine.dialect,
                         &slot_map,
+                        emit_tape_percent,
                     );
                     setup_nc.insert(format!("setup_{}_soft_jaws", setup.index), sj_nc);
                 }
@@ -2998,7 +3004,7 @@ pub fn post_mill3_with_options(
             lines.push("%".into());
         } else {
             lines.push("M30".into());
-            if !is_siemens {
+            if !is_siemens && emit_tape_percent {
                 lines.push("%".into());
             }
         }
@@ -3034,6 +3040,7 @@ fn emit_soft_jaw_subprogram(
     controller: &str,
     dialect: ControllerDialect,
     slot_map: &HashMap<String, ToolSlot>,
+    emit_tape_percent: bool,
 ) -> String {
     let tname = sj.tool_name.as_deref().unwrap_or("SOFT_JAW_EM");
     let slot = slot_map
@@ -3045,7 +3052,9 @@ fn emit_soft_jaw_subprogram(
     let plunge_feed = (sj.feed_mm_min * 0.4).max(100.0);
 
     let mut lines: Vec<String> = Vec::new();
-    lines.push("%".into());
+    if emit_tape_percent {
+        lines.push("%".into());
+    }
     lines.push(format!(
         "O{prog_num:04} (SOFT JAW POCKET SETUP {setup_index} - {})",
         comment(&sj.contour_name)
@@ -3109,7 +3118,9 @@ fn emit_soft_jaw_subprogram(
         lines.push("G52 X0. Y0. Z0.".into());
     }
     lines.push("M30".into());
-    lines.push("%".into());
+    if emit_tape_percent {
+        lines.push("%".into());
+    }
     sanitize_lines_in_place(&mut lines, dialect);
     format!("{}\n", lines.join("\n"))
 }

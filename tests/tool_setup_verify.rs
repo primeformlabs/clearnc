@@ -986,6 +986,7 @@ fn end_to_end_compile_with_options_verifies_tool_setup_across_all_dialects() {
         opts.tool_setup = ToolSetupOptions {
             include_all_tools: true,
             tool_referenced_overrides: HashMap::new(),
+            ..Default::default()
         };
         let res = compile_program_with_config(src, &opts);
         assert!(

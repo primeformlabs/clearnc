@@ -1177,6 +1177,7 @@ setup "Op 1" {
     opts.tool_setup = ToolSetupOptions {
         include_all_tools: true,
         tool_referenced_overrides: ov,
+        ..Default::default()
     };
     let res_c = compile_program_with_config(src, &opts);
     assert!(res_c.ok);
@@ -1192,6 +1193,7 @@ setup "Op 1" {
     opts.tool_setup = ToolSetupOptions {
         include_all_tools: true,
         tool_referenced_overrides: skip_all,
+        ..Default::default()
     };
     let res_d = compile_program_with_config(src, &opts);
     assert!(res_d.ok);
@@ -1206,6 +1208,7 @@ setup "Op 1" {
         tool_setup: ToolSetupOptions {
             include_all_tools: true,
             tool_referenced_overrides: HashMap::new(),
+            ..Default::default()
         },
         ..Default::default()
     };
@@ -1232,6 +1235,7 @@ setup "Op 1" {
         tool_setup: ToolSetupOptions {
             include_all_tools: true,
             tool_referenced_overrides: HashMap::new(),
+            ..Default::default()
         },
         ..Default::default()
     };
@@ -1251,6 +1255,7 @@ setup "Op 1" {
             tool_setup: ToolSetupOptions {
                 include_all_tools: true,
                 tool_referenced_overrides: HashMap::new(),
+                ..Default::default()
             },
             ..Default::default()
         },

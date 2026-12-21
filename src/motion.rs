@@ -167,6 +167,10 @@ pub struct Mill3PostOptions {
     /// Optional per-stage recovery overrides (skip facing/ops, pre-machined `already_at_z`, uneven `from_z`).
     #[serde(default)]
     pub stage_overrides: Vec<StageRecoveryOverride>,
+    /// Override whether leading/trailing `%` tape-framing lines are emitted (`None` = dialect default:
+    /// `false` on Mitsubishi M80/M80V memory `.NC` to prevent `P36` EOR alarm, `true` on Fanuc/Haas/Mazak/Brother).
+    #[serde(default)]
+    pub include_tape_percent: Option<bool>,
 }
 
 fn default_true() -> bool {
@@ -189,6 +193,7 @@ impl Default for Mill3PostOptions {
             only_stage: None,
             resume_from_stage: None,
             stage_overrides: Vec::new(),
+            include_tape_percent: None,
         }
     }
 }
@@ -265,6 +270,8 @@ pub struct Mill5PostOptions {
     /// Emit self-contained `N`-numbered safe-restart headers (`G49` / `TRAFOOF` / `G69` cancel,
     /// rotary safe home, `M01`) at every tool boundary.
     pub safe_restart: bool,
+    /// Override whether leading/trailing `%` tape-framing lines are emitted (`None` = dialect default).
+    pub include_tape_percent: Option<bool>,
 }
 
 /// Production post-processor options for mill-turn (`mazak_integrex_*`, `okuma_multus_*`, ...).
@@ -290,6 +297,9 @@ pub struct ToolSetupOptions {
     /// `true` = already touched off (skip in setup program), `false` = force inclusion.
     #[serde(default)]
     pub tool_referenced_overrides: HashMap<String, bool>,
+    /// Override whether leading/trailing `%` tape-framing lines are emitted (`None` = dialect default).
+    #[serde(default)]
+    pub include_tape_percent: Option<bool>,
 }
 
 /// Unified compile configuration for `compile_program_with_config` and `compile_ast`.
