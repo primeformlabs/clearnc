@@ -69,6 +69,7 @@ fn mill5_safe_restart_and_prove_mode_emit_valid_nc_across_dialects() {
         let prove_opts = Mill5PostOptions {
             prove_mode: true,
             safe_restart: false,
+            ..Default::default()
         };
         let (nc_map, _) =
             post_mill5_with_options(&plan, ctrl, None, 5001, &prove_opts).expect("prove post");
@@ -121,6 +122,7 @@ fn mill5_safe_restart_and_prove_mode_emit_valid_nc_across_dialects() {
         let sr_opts = Mill5PostOptions {
             safe_restart: true,
             prove_mode: false,
+            ..Default::default()
         };
         let (sr_map, _) =
             post_mill5_with_options(&plan, ctrl, None, 5001, &sr_opts).expect("safe_restart post");
