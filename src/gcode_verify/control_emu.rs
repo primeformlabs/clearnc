@@ -110,6 +110,8 @@ pub struct ControlEmuResult {
     pub issues: Vec<GcodeVerifyIssue>,
     pub steps_executed: usize,
     pub final_vars: HashMap<u32, f64>,
+    pub r_vars: HashMap<u32, f64>,
+    pub v_vars: HashMap<u32, f64>,
     pub work_offsets: HashMap<String, [f64; 3]>,
     pub probe_events: Vec<ProbeEmuEvent>,
     pub operator_pauses: Vec<(usize, f64, String)>,
@@ -119,6 +121,7 @@ pub struct ControlEmuResult {
 struct RawLineRec {
     orig_line_no: usize,
     label_n: Option<u32>,
+    str_label: Option<String>,
     code: String,
     comments: Vec<String>,
     raw: String,
@@ -132,22 +135,41 @@ struct RawLineRec {
 struct Section {
     #[allow(dead_code)]
     o_num: Option<u32>,
+    #[allow(dead_code)]
+    o_name: Option<String>,
     lines: Vec<RawLineRec>,
     n_labels: HashMap<u32, usize>,
+    str_labels: HashMap<String, usize>,
     while_to_end: HashMap<usize, usize>,
     end_to_while: HashMap<usize, usize>,
+    if_to_else: HashMap<usize, usize>,
+    if_to_endif: HashMap<usize, usize>,
+    else_to_endif: HashMap<usize, usize>,
+    s_while_to_endwhile: HashMap<usize, usize>,
+    endwhile_to_s_while: HashMap<usize, usize>,
+    until_to_repeat: HashMap<usize, usize>,
 }
 
 #[derive(Debug, Clone)]
 enum ExprTok {
     Num(f64),
     Hash,
+    RVar(u32),
+    VVar(u32),
     LBracket,
     RBracket,
+    LParen,
+    RParen,
     Plus,
     Minus,
     Star,
     Slash,
+    EqEq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
     Ident(String),
 }
 
@@ -193,6 +215,14 @@ fn tokenize_expr(s: &str) -> Result<Vec<ExprTok>, String> {
                 out.push(ExprTok::RBracket);
                 i += 1;
             }
+            b'(' => {
+                out.push(ExprTok::LParen);
+                i += 1;
+            }
+            b')' => {
+                out.push(ExprTok::RParen);
+                i += 1;
+            }
             b'+' => {
                 out.push(ExprTok::Plus);
                 i += 1;
@@ -209,6 +239,39 @@ fn tokenize_expr(s: &str) -> Result<Vec<ExprTok>, String> {
                 out.push(ExprTok::Slash);
                 i += 1;
             }
+            b'=' => {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'=' {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                out.push(ExprTok::EqEq);
+            }
+            b'<' => {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'>' {
+                    out.push(ExprTok::Ne);
+                    i += 2;
+                } else if i + 1 < bytes.len() && bytes[i + 1] == b'=' {
+                    out.push(ExprTok::Le);
+                    i += 2;
+                } else {
+                    out.push(ExprTok::Lt);
+                    i += 1;
+                }
+            }
+            b'>' => {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'=' {
+                    out.push(ExprTok::Ge);
+                    i += 2;
+                } else {
+                    out.push(ExprTok::Gt);
+                    i += 1;
+                }
+            }
+            b'!' if i + 1 < bytes.len() && bytes[i + 1] == b'=' => {
+                out.push(ExprTok::Ne);
+                i += 2;
+            }
             b'0'..=b'9' | b'.' => {
                 let start = i;
                 while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
@@ -219,15 +282,39 @@ fn tokenize_expr(s: &str) -> Result<Vec<ExprTok>, String> {
                     .map_err(|_| format!("Invalid numeric literal '{}'", &s[start..i]))?;
                 out.push(ExprTok::Num(val));
             }
-            b'A'..=b'Z' | b'a'..=b'z' => {
+            b'A'..=b'Z' | b'a'..=b'z' | b'_' => {
                 let start = i;
-                while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                while i < bytes.len() && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
                     i += 1;
                 }
-                out.push(ExprTok::Ident(s[start..i].to_ascii_uppercase()));
+                let ident = s[start..i].to_ascii_uppercase();
+                // Recognize Siemens R<n> and Okuma V<n>/VC<n> when immediately followed by digits.
+                if (ident == "R" || ident == "V" || ident == "VC")
+                    && i < bytes.len()
+                    && bytes[i].is_ascii_digit()
+                {
+                    let dstart = i;
+                    while i < bytes.len() && bytes[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                    if i == bytes.len() || !bytes[i].is_ascii_alphabetic() {
+                        let idx: u32 = s[dstart..i]
+                            .parse()
+                            .map_err(|_| format!("Invalid variable index in '{}'", &s[start..i]))?;
+                        if ident == "R" {
+                            out.push(ExprTok::RVar(idx));
+                        } else {
+                            out.push(ExprTok::VVar(idx));
+                        }
+                        continue;
+                    } else {
+                        i = dstart;
+                    }
+                }
+                out.push(ExprTok::Ident(ident));
             }
             other => {
-                return Err(format!("Unexpected character '{}' in Macro-B expression", other as char));
+                return Err(format!("Unexpected character '{}' in macro expression", other as char));
             }
         }
     }
@@ -237,7 +324,10 @@ fn tokenize_expr(s: &str) -> Result<Vec<ExprTok>, String> {
 #[derive(Debug, Clone)]
 struct EvalContext {
     locals: Vec<HashMap<u32, f64>>,
+    okuma_locals: Vec<HashMap<String, f64>>,
     common_vars: HashMap<u32, f64>,
+    r_vars: HashMap<u32, f64>,
+    v_vars: HashMap<u32, f64>,
     assigned_vars: HashSet<u32>,
     prog_xyz: [f64; 3],
     phys_xyz: [f64; 3],
@@ -291,7 +381,10 @@ impl EvalContext {
 
         Self {
             locals: vec![HashMap::new()],
+            okuma_locals: Vec::new(),
             common_vars,
+            r_vars: HashMap::new(),
+            v_vars: HashMap::new(),
             assigned_vars,
             prog_xyz: [0.0, 0.0, opts.retract_z_mm],
             phys_xyz: [0.0, 0.0, opts.retract_z_mm],
@@ -369,6 +462,27 @@ impl EvalContext {
         }
     }
 
+    fn read_r(&self, idx: u32) -> f64 {
+        self.r_vars.get(&idx).copied().unwrap_or(0.0)
+    }
+
+    fn write_r(&mut self, idx: u32, val: f64) {
+        self.r_vars.insert(idx, val);
+    }
+
+    fn read_v(&self, idx: u32) -> f64 {
+        self.v_vars.get(&idx).copied().unwrap_or(0.0)
+    }
+
+    fn write_v(&mut self, idx: u32, val: f64) {
+        self.v_vars.insert(idx, val);
+    }
+
+    fn read_okuma_local(&self, name: &str) -> Option<f64> {
+        let up = name.to_ascii_uppercase();
+        self.okuma_locals.last().and_then(|m| m.get(&up).copied())
+    }
+
     fn active_wo_offset(&self) -> [f64; 3] {
         self.work_offsets
             .get(&self.active_wcs)
@@ -432,14 +546,28 @@ fn parse_logic(p: &mut ExprParser<'_>, ctx: &EvalContext) -> Result<f64, String>
 
 fn parse_cmp(p: &mut ExprParser<'_>, ctx: &EvalContext) -> Result<f64, String> {
     let mut lhs = parse_add(p, ctx)?;
-    while let Some(ExprTok::Ident(kw)) = p.peek() {
-        let op = match kw.as_str() {
-            "EQ" | "NE" | "GT" | "GE" | "LT" | "LE" => kw.clone(),
+    loop {
+        let op = match p.peek() {
+            Some(ExprTok::EqEq) => "EQ",
+            Some(ExprTok::Ne) => "NE",
+            Some(ExprTok::Gt) => "GT",
+            Some(ExprTok::Ge) => "GE",
+            Some(ExprTok::Lt) => "LT",
+            Some(ExprTok::Le) => "LE",
+            Some(ExprTok::Ident(kw)) => match kw.as_str() {
+                "EQ" => "EQ",
+                "NE" => "NE",
+                "GT" => "GT",
+                "GE" => "GE",
+                "LT" => "LT",
+                "LE" => "LE",
+                _ => break,
+            },
             _ => break,
         };
         p.next();
         let rhs = parse_add(p, ctx)?;
-        let res = match op.as_str() {
+        let res = match op {
             "EQ" => (lhs - rhs).abs() < 1e-9,
             "NE" => (lhs - rhs).abs() >= 1e-9,
             "GT" => lhs > rhs + 1e-9,
@@ -511,7 +639,27 @@ fn parse_unary(p: &mut ExprParser<'_>, ctx: &EvalContext) -> Result<f64, String>
             p.next();
             Ok(-parse_unary(p, ctx)?)
         }
+        Some(ExprTok::Ident(kw)) if kw == "NOT" => {
+            p.next();
+            let v = parse_unary(p, ctx)?;
+            Ok(if v.abs() < 1e-9 { 1.0 } else { 0.0 })
+        }
         _ => parse_primary(p, ctx),
+    }
+}
+
+fn parse_grouped(p: &mut ExprParser<'_>, ctx: &EvalContext) -> Result<f64, String> {
+    match p.peek() {
+        Some(ExprTok::LBracket) => parse_bracketed(p, ctx),
+        Some(ExprTok::LParen) => {
+            p.next();
+            let v = parse_logic(p, ctx)?;
+            match p.next() {
+                Some(ExprTok::RParen) => Ok(v),
+                _ => Err("Unclosed '(' in macro expression".into()),
+            }
+        }
+        _ => Err("Expected '[' or '(' in macro expression".into()),
     }
 }
 
@@ -533,7 +681,16 @@ fn parse_primary(p: &mut ExprParser<'_>, ctx: &EvalContext) -> Result<f64, Strin
             p.next();
             Ok(v)
         }
+        Some(ExprTok::RVar(idx)) => {
+            p.next();
+            Ok(ctx.read_r(idx))
+        }
+        Some(ExprTok::VVar(idx)) => {
+            p.next();
+            Ok(ctx.read_v(idx))
+        }
         Some(ExprTok::LBracket) => parse_bracketed(p, ctx),
+        Some(ExprTok::LParen) => parse_grouped(p, ctx),
         Some(ExprTok::Hash) => {
             p.next();
             let var_num = match p.peek().cloned() {
@@ -549,7 +706,20 @@ fn parse_primary(p: &mut ExprParser<'_>, ctx: &EvalContext) -> Result<f64, Strin
         }
         Some(ExprTok::Ident(fn_name)) => {
             p.next();
-            let arg = parse_bracketed(p, ctx)?;
+            if fn_name == "R" && matches!(p.peek(), Some(ExprTok::LBracket)) {
+                let idx = parse_bracketed(p, ctx)?.round().max(0.0) as u32;
+                return Ok(ctx.read_r(idx));
+            }
+            if (fn_name == "V" || fn_name == "VC") && matches!(p.peek(), Some(ExprTok::LBracket)) {
+                let idx = parse_bracketed(p, ctx)?.round().max(0.0) as u32;
+                return Ok(ctx.read_v(idx));
+            }
+            if !matches!(p.peek(), Some(ExprTok::LBracket | ExprTok::LParen)) {
+                if let Some(lv) = ctx.read_okuma_local(&fn_name) {
+                    return Ok(lv);
+                }
+            }
+            let arg = parse_grouped(p, ctx)?;
             match fn_name.as_str() {
                 "ABS" => Ok(arg.abs()),
                 "SQRT" => {
@@ -576,12 +746,12 @@ fn parse_primary(p: &mut ExprParser<'_>, ctx: &EvalContext) -> Result<f64, Strin
                     }
                 }
                 "ROUND" => Ok(arg.round()),
-                "FIX" => Ok(arg.trunc()),
+                "FIX" | "TRUNC" => Ok(arg.trunc()),
                 "FUP" => Ok(if arg >= 0.0 { arg.ceil() } else { arg.floor() }),
-                other => Err(format!("Unsupported Macro-B function '{other}'")),
+                other => Err(format!("Unsupported macro function '{other}'")),
             }
         }
-        other => Err(format!("Unexpected token '{other:?}' in Macro-B expression")),
+        other => Err(format!("Unexpected token '{other:?}' in macro expression")),
     }
 }
 
@@ -622,6 +792,7 @@ fn strip_comments_and_extract_label(raw: &str) -> RawLineRec {
     let mut rec = RawLineRec {
         orig_line_no: 0,
         label_n: None,
+        str_label: None,
         code: String::new(),
         comments: Vec::new(),
         raw: raw.to_string(),
@@ -688,7 +859,7 @@ fn strip_comments_and_extract_label(raw: &str) -> RawLineRec {
     }
 
     let mut clean = code.trim().to_string();
-    // Extract leading N<num> sequence number if present
+    // Extract leading N<num>[:] sequence number if present
     let cbytes = clean.as_bytes();
     if !cbytes.is_empty() && (cbytes[0] == b'N' || cbytes[0] == b'n') {
         let mut idx = 1usize;
@@ -698,7 +869,27 @@ fn strip_comments_and_extract_label(raw: &str) -> RawLineRec {
         if idx > 1 && (idx == cbytes.len() || !cbytes[idx].is_ascii_alphabetic()) {
             if let Ok(nval) = clean[1..idx].parse::<u32>() {
                 rec.label_n = Some(nval);
-                clean = clean[idx..].trim_start().to_string();
+                let mut rest = &clean[idx..];
+                if let Some(after_colon) = rest.strip_prefix(':') {
+                    rest = after_colon;
+                }
+                clean = rest.trim_start().to_string();
+            }
+        }
+    }
+
+    // Extract Siemens <LABEL>: target if present (e.g. `LOOP_START:` or `SKIP1: G01 X10.`)
+    if rec.str_label.is_none() {
+        let cb = clean.as_bytes();
+        if !cb.is_empty() && (cb[0].is_ascii_alphabetic() || cb[0] == b'_') {
+            let mut idx = 1usize;
+            while idx < cb.len() && (cb[idx].is_ascii_alphanumeric() || cb[idx] == b'_') {
+                idx += 1;
+            }
+            if idx < cb.len() && cb[idx] == b':' {
+                let lbl = clean[..idx].to_ascii_uppercase();
+                rec.str_label = Some(lbl);
+                clean = clean[idx + 1..].trim_start().to_string();
             }
         }
     }
@@ -707,13 +898,38 @@ fn strip_comments_and_extract_label(raw: &str) -> RawLineRec {
     rec
 }
 
+fn parse_o_header(code: &str, allow_alnum: bool) -> Option<(Option<u32>, String)> {
+    let up = code.trim().to_ascii_uppercase();
+    let rest = up.strip_prefix('O')?;
+    if rest.is_empty() {
+        return None;
+    }
+    if rest.bytes().all(|b| b.is_ascii_digit()) {
+        let n = rest.parse::<u32>().ok()?;
+        return Some((Some(n), up));
+    }
+    if allow_alnum
+        && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && rest.len() <= 16
+        && !matches!(
+            up.as_str(),
+            "OR" | "OFF" | "ON" | "ORIGIN" | "OK"
+        )
+    {
+        return Some((None, up));
+    }
+    None
+}
+
 fn parse_sections(
     nc_text: &str,
     external_subs: &HashMap<u32, String>,
+    dialect: ControllerDialect,
     program_key: &str,
     setup_idx: Option<usize>,
     issues: &mut Vec<GcodeVerifyIssue>,
-) -> (Vec<Section>, HashMap<u32, usize>) {
+) -> (Vec<Section>, HashMap<u32, usize>, HashMap<String, usize>) {
+    let allow_alnum_o = dialect == ControllerDialect::OkumaOsp;
     let mut raw_records = Vec::new();
     for (idx0, raw) in nc_text.lines().enumerate() {
         let mut r = strip_comments_and_extract_label(raw);
@@ -723,39 +939,55 @@ fn parse_sections(
 
     let mut sections: Vec<Section> = Vec::new();
     let mut sub_map: HashMap<u32, usize> = HashMap::new();
+    let mut str_sub_map: HashMap<String, usize> = HashMap::new();
 
     let mut cur_o: Option<u32> = None;
+    let mut cur_o_name: Option<String> = None;
     let mut cur_lines: Vec<RawLineRec> = Vec::new();
 
     for r in raw_records {
-        let up = r.code.trim().to_ascii_uppercase();
-        if let Some(rest) = up.strip_prefix('O') {
-            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-            let tail = rest[digits.len()..].trim();
-            if !digits.is_empty() && tail.is_empty() {
-                if let Ok(o_num) = digits.parse::<u32>() {
-                    if !cur_lines.is_empty() || cur_o.is_some() {
-                        let s_idx = sections.len();
-                        if let Some(prev_o) = cur_o {
-                            sub_map.entry(prev_o).or_insert(s_idx);
-                        }
-                        sections.push(build_section(cur_o, cur_lines, program_key, setup_idx, issues));
-                        cur_lines = Vec::new();
-                    }
-                    cur_o = Some(o_num);
-                    cur_lines.push(r);
-                    continue;
+        if let Some((o_num, o_name)) = parse_o_header(&r.code, allow_alnum_o) {
+            if !cur_lines.is_empty() || cur_o.is_some() || cur_o_name.is_some() {
+                let s_idx = sections.len();
+                if let Some(prev_o) = cur_o {
+                    sub_map.entry(prev_o).or_insert(s_idx);
                 }
+                if let Some(ref prev_name) = cur_o_name {
+                    str_sub_map.entry(prev_name.clone()).or_insert(s_idx);
+                }
+                sections.push(build_section(
+                    cur_o,
+                    cur_o_name.take(),
+                    cur_lines,
+                    program_key,
+                    setup_idx,
+                    issues,
+                ));
+                cur_lines = Vec::new();
             }
+            cur_o = o_num;
+            cur_o_name = Some(o_name);
+            cur_lines.push(r);
+            continue;
         }
         cur_lines.push(r);
     }
-    if !cur_lines.is_empty() || cur_o.is_some() {
+    if !cur_lines.is_empty() || cur_o.is_some() || cur_o_name.is_some() {
         let s_idx = sections.len();
         if let Some(prev_o) = cur_o {
             sub_map.entry(prev_o).or_insert(s_idx);
         }
-        sections.push(build_section(cur_o, cur_lines, program_key, setup_idx, issues));
+        if let Some(ref prev_name) = cur_o_name {
+            str_sub_map.entry(prev_name.clone()).or_insert(s_idx);
+        }
+        sections.push(build_section(
+            cur_o,
+            cur_o_name,
+            cur_lines,
+            program_key,
+            setup_idx,
+            issues,
+        ));
     }
 
     // Add external subprograms not already defined inline
@@ -774,11 +1006,19 @@ fn parse_sections(
             }
             let s_idx = sections.len();
             sub_map.insert(o_num, s_idx);
-            sections.push(build_section(Some(o_num), sub_lines, program_key, setup_idx, issues));
+            str_sub_map.entry(format!("O{o_num}")).or_insert(s_idx);
+            sections.push(build_section(
+                Some(o_num),
+                Some(format!("O{o_num}")),
+                sub_lines,
+                program_key,
+                setup_idx,
+                issues,
+            ));
         }
     }
 
-    (sections, sub_map)
+    (sections, sub_map, str_sub_map)
 }
 
 fn parse_while_header(code: &str) -> Option<(&str, u32)> {
@@ -822,25 +1062,174 @@ fn parse_end_stmt(code: &str) -> Option<u32> {
     rest.parse::<u32>().ok()
 }
 
+fn parse_siemens_while_header(code: &str) -> Option<&str> {
+    let trimmed = code.trim();
+    if parse_while_header(trimmed).is_some() {
+        return None;
+    }
+    let up = trimmed.to_ascii_uppercase();
+    if up.starts_with("WHILE") {
+        let rest = &trimmed[5..];
+        if rest.starts_with(|c: char| c.is_ascii_whitespace() || c == '(' || c == '[') {
+            let cond = rest.trim();
+            if !cond.is_empty() {
+                return Some(cond);
+            }
+        }
+    }
+    None
+}
+
+fn parse_siemens_endwhile(code: &str) -> bool {
+    code.trim().eq_ignore_ascii_case("ENDWHILE")
+}
+
+fn parse_siemens_repeat(code: &str) -> bool {
+    code.trim().eq_ignore_ascii_case("REPEAT")
+}
+
+fn parse_siemens_until(code: &str) -> Option<&str> {
+    let trimmed = code.trim();
+    let up = trimmed.to_ascii_uppercase();
+    if up.starts_with("UNTIL") {
+        let rest = &trimmed[5..];
+        if rest.starts_with(|c: char| c.is_ascii_whitespace() || c == '(' || c == '[') {
+            let cond = rest.trim();
+            if !cond.is_empty() {
+                return Some(cond);
+            }
+        }
+    }
+    None
+}
+
+enum SiemensIf<'a> {
+    Block { cond: &'a str },
+    Goto { cond: &'a str, forward: Option<bool>, label: String },
+}
+
+fn parse_siemens_goto_stmt(code: &str) -> Option<(Option<bool>, String)> {
+    let trimmed = code.trim();
+    let up = trimmed.to_ascii_uppercase();
+    let (forward, rest) = if let Some(r) = up.strip_prefix("GOTOF") {
+        if r.starts_with(|c: char| c.is_ascii_whitespace()) {
+            (Some(true), r.trim())
+        } else {
+            return None;
+        }
+    } else if let Some(r) = up.strip_prefix("GOTOB") {
+        if r.starts_with(|c: char| c.is_ascii_whitespace()) {
+            (Some(false), r.trim())
+        } else {
+            return None;
+        }
+    } else {
+        return None;
+    };
+    let lbl = rest.trim();
+    if lbl.is_empty() || !lbl.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return None;
+    }
+    Some((forward, lbl.to_string()))
+}
+
+fn parse_siemens_if(code: &str) -> Option<SiemensIf<'_>> {
+    let trimmed = code.trim();
+    if parse_if_stmt(trimmed).is_some() {
+        return None;
+    }
+    let up = trimmed.to_ascii_uppercase();
+    if !up.starts_with("IF") {
+        return None;
+    }
+    let after = trimmed[2..].trim_start();
+    let rest_after_if = if after.is_empty()
+        || !trimmed[2..].starts_with(|c: char| c.is_ascii_whitespace() || c == '(' || c == '[')
+    {
+        return None;
+    } else {
+        after
+    };
+    // Skip Siemens system variable conditions (`$`, `_OVR`) handled elsewhere
+    let up_after = rest_after_if.to_ascii_uppercase();
+    if let Some(pos_goto) = up_after.find(" GOTOF ").or_else(|| up_after.find(" GOTOB ")) {
+        let cond = rest_after_if[..pos_goto].trim();
+        let goto_part = rest_after_if[pos_goto..].trim();
+        if let Some((forward, label)) = parse_siemens_goto_stmt(goto_part) {
+            return Some(SiemensIf::Goto {
+                cond,
+                forward,
+                label,
+            });
+        }
+    }
+    Some(SiemensIf::Block {
+        cond: rest_after_if.trim(),
+    })
+}
+
+fn parse_okuma_call(code: &str) -> Option<(String, Vec<(String, String)>)> {
+    let trimmed = code.trim();
+    let up = trimmed.to_ascii_uppercase();
+    let rest = up.strip_prefix("CALL")?;
+    if !rest.starts_with(|c: char| c.is_ascii_whitespace()) {
+        return None;
+    }
+    let orig_rest = trimmed[4..].trim();
+    let mut parts = orig_rest.split_whitespace();
+    let target = parts.next()?.to_ascii_uppercase();
+    if !target.starts_with('O') || target.len() < 2 {
+        return None;
+    }
+    let mut args = Vec::new();
+    for tok in parts {
+        if let Some((k, v)) = tok.split_once('=') {
+            let key = k.trim().to_ascii_uppercase();
+            let val = v.trim().to_string();
+            if !key.is_empty() && !val.is_empty() {
+                args.push((key, val));
+            }
+        }
+    }
+    Some((target, args))
+}
+
 fn build_section(
     o_num: Option<u32>,
+    o_name: Option<String>,
     lines: Vec<RawLineRec>,
     program_key: &str,
     setup_idx: Option<usize>,
     issues: &mut Vec<GcodeVerifyIssue>,
 ) -> Section {
     let mut n_labels = HashMap::new();
+    let mut str_labels = HashMap::new();
     let mut while_to_end = HashMap::new();
     let mut end_to_while = HashMap::new();
+    let mut if_to_else = HashMap::new();
+    let mut if_to_endif = HashMap::new();
+    let mut else_to_endif = HashMap::new();
+    let mut s_while_to_endwhile = HashMap::new();
+    let mut endwhile_to_s_while = HashMap::new();
+    let mut until_to_repeat = HashMap::new();
+
     let mut loop_stack: Vec<(usize, u32, usize)> = Vec::new();
+    let mut s_if_stack: Vec<(usize, Option<usize>, usize)> = Vec::new();
+    let mut s_while_stack: Vec<(usize, usize)> = Vec::new();
+    let mut s_repeat_stack: Vec<(usize, usize)> = Vec::new();
 
     for (pc, r) in lines.iter().enumerate() {
         if let Some(n) = r.label_n {
             n_labels.entry(n).or_insert(pc);
         }
-        if let Some((_, do_k)) = parse_while_header(&r.code) {
+        if let Some(ref lbl) = r.str_label {
+            str_labels.entry(lbl.clone()).or_insert(pc);
+        }
+        let code_t = r.code.trim();
+        let code_up = code_t.to_ascii_uppercase();
+        if let Some((_, do_k)) = parse_while_header(code_t) {
             loop_stack.push((pc, do_k, r.orig_line_no));
-        } else if let Some(end_k) = parse_end_stmt(&r.code) {
+        } else if let Some(end_k) = parse_end_stmt(code_t) {
             if let Some((w_pc, w_k, _w_line)) = loop_stack.pop() {
                 if w_k != end_k {
                     issues.push(GcodeVerifyIssue {
@@ -870,6 +1259,65 @@ fn build_section(
                     source_line: None,
                 });
             }
+        } else if parse_siemens_while_header(code_t).is_some() {
+            s_while_stack.push((pc, r.orig_line_no));
+        } else if parse_siemens_endwhile(code_t) {
+            if let Some((w_pc, _)) = s_while_stack.pop() {
+                s_while_to_endwhile.insert(w_pc, pc);
+                endwhile_to_s_while.insert(pc, w_pc);
+            } else {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "macro_loop_mismatch".into(),
+                    program_key: program_key.into(),
+                    gcode_line: r.orig_line_no,
+                    message: "Unmatched Siemens ENDWHILE with no preceding WHILE.".into(),
+                    hint: None,
+                    setup_index: setup_idx,
+                    source_line: None,
+                });
+            }
+        } else if parse_siemens_repeat(code_t) {
+            s_repeat_stack.push((pc, r.orig_line_no));
+        } else if parse_siemens_until(code_t).is_some() {
+            if let Some((rep_pc, _)) = s_repeat_stack.pop() {
+                until_to_repeat.insert(pc, rep_pc);
+            } else {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "macro_loop_mismatch".into(),
+                    program_key: program_key.into(),
+                    gcode_line: r.orig_line_no,
+                    message: "Unmatched Siemens UNTIL with no preceding REPEAT.".into(),
+                    hint: None,
+                    setup_index: setup_idx,
+                    source_line: None,
+                });
+            }
+        } else if code_up == "ELSE" {
+            if let Some(top) = s_if_stack.last_mut() {
+                top.1 = Some(pc);
+                if_to_else.insert(top.0, pc);
+            }
+        } else if code_up == "ENDIF" {
+            if let Some((if_pc, else_pc_opt, _)) = s_if_stack.pop() {
+                if_to_endif.insert(if_pc, pc);
+                if let Some(epc) = else_pc_opt {
+                    else_to_endif.insert(epc, pc);
+                }
+            }
+        } else if !code_up.contains('$') && !code_up.contains("_OVR") {
+            if let Some(SiemensIf::Block { .. }) = parse_siemens_if(code_t) {
+                // Only treat as structured IF block when a matching ENDIF exists later in this section
+                if lines[pc + 1..]
+                    .iter()
+                    .any(|lr| lr.code.trim().eq_ignore_ascii_case("ENDIF"))
+                {
+                    s_if_stack.push((pc, None, r.orig_line_no));
+                }
+            }
         }
     }
 
@@ -886,13 +1334,47 @@ fn build_section(
             source_line: None,
         });
     }
+    for (_w_pc, w_line) in s_while_stack {
+        issues.push(GcodeVerifyIssue {
+            code: "CNC-GC02".into(),
+            severity: Severity::Error,
+            rule: "macro_loop_mismatch".into(),
+            program_key: program_key.into(),
+            gcode_line: w_line,
+            message: "Unclosed Siemens WHILE loop (missing ENDWHILE).".into(),
+            hint: Some("Close the loop with ENDWHILE.".into()),
+            setup_index: setup_idx,
+            source_line: None,
+        });
+    }
+    for (_r_pc, r_line) in s_repeat_stack {
+        issues.push(GcodeVerifyIssue {
+            code: "CNC-GC02".into(),
+            severity: Severity::Error,
+            rule: "macro_loop_mismatch".into(),
+            program_key: program_key.into(),
+            gcode_line: r_line,
+            message: "Unclosed Siemens REPEAT loop (missing UNTIL).".into(),
+            hint: Some("Close the loop with UNTIL <cond>.".into()),
+            setup_index: setup_idx,
+            source_line: None,
+        });
+    }
 
     Section {
         o_num,
+        o_name,
         lines,
         n_labels,
+        str_labels,
         while_to_end,
         end_to_while,
+        if_to_else,
+        if_to_endif,
+        else_to_endif,
+        s_while_to_endwhile,
+        endwhile_to_s_while,
+        until_to_repeat,
     }
 }
 
@@ -942,7 +1424,86 @@ fn parse_if_stmt(code: &str) -> Option<IfBranch<'_>> {
             stmt: rest[offset..].trim(),
         });
     }
+    // Okuma OSP shorthand: `IF [cond] N<seq>` without explicit GOTO
+    if let Some(n_rest) = rest_up.strip_prefix('N') {
+        if !n_rest.is_empty() && n_rest.bytes().all(|b| b.is_ascii_digit()) {
+            let n = n_rest.parse::<u32>().ok()?;
+            return Some(IfBranch::Goto { cond, target_n: n });
+        }
+    }
     None
+}
+
+enum AssignTarget<'a> {
+    MacroB(&'a str),
+    SiemensR(&'a str),
+    OkumaV(&'a str),
+}
+
+fn parse_named_assignment(code: &str) -> Option<(AssignTarget<'_>, &str)> {
+    let trimmed = code.trim();
+    if trimmed.starts_with('#') {
+        let (lhs, rhs) = parse_assignment(trimmed)?;
+        return Some((AssignTarget::MacroB(lhs), rhs));
+    }
+    // Check `R<n> = ...`, `R[<expr>] = ...`, `V<n> = ...`, `VC<n> = ...`, `V[<expr>] = ...`, `VC[<expr>] = ...`
+    let mut depth = 0i32;
+    let mut eq_pos = None;
+    for (i, ch) in trimmed.char_indices() {
+        match ch {
+            '[' | '(' => depth += 1,
+            ']' | ')' => depth -= 1,
+            '=' if depth == 0 => {
+                // Reject `==` comparisons
+                if trimmed[i + 1..].starts_with('=') {
+                    return None;
+                }
+                eq_pos = Some(i);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let eq = eq_pos?;
+    let lhs = trimmed[..eq].trim();
+    let rhs = trimmed[eq + 1..].trim();
+    if lhs.is_empty() || rhs.is_empty() {
+        return None;
+    }
+    let lhs_up = lhs.to_ascii_uppercase();
+    if let Some(rest) = lhs_up.strip_prefix('R') {
+        if (!rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+            || rest.starts_with('[')
+        {
+            return Some((AssignTarget::SiemensR(&lhs[1..]), rhs));
+        }
+    }
+    if let Some(rest) = lhs_up.strip_prefix("VC") {
+        if (!rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+            || rest.starts_with('[')
+        {
+            return Some((AssignTarget::OkumaV(&lhs[2..]), rhs));
+        }
+    }
+    if let Some(rest) = lhs_up.strip_prefix('V') {
+        if (!rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+            || rest.starts_with('[')
+        {
+            return Some((AssignTarget::OkumaV(&lhs[1..]), rhs));
+        }
+    }
+    None
+}
+
+fn eval_indexed_var(suffix: &str, ctx: &EvalContext) -> Result<u32, String> {
+    let t = suffix.trim();
+    if t.starts_with('[') {
+        let v = eval_expr_str(t, ctx)?;
+        Ok(v.round().max(0.0) as u32)
+    } else {
+        t.parse::<u32>()
+            .map_err(|_| format!("Invalid variable index '{suffix}'"))
+    }
 }
 
 fn parse_goto_stmt(code: &str) -> Option<u32> {
@@ -988,8 +1549,41 @@ fn eval_lhs_var_num(lhs: &str, ctx: &EvalContext) -> Result<u32, String> {
     }
 }
 
-/// Evaluate all NC address words on a block (resolving `#var` and `[expr]` values) into a
-/// concrete `ParsedLine` and resolved numeric word list.
+fn block_needs_expr_eval(code: &str, allow_named_eq: bool) -> bool {
+    if code.contains('#') || code.contains('[') {
+        return true;
+    }
+    if !allow_named_eq || !code.contains('=') {
+        return false;
+    }
+    let trimmed = code.trim_start();
+    let up = trimmed.to_ascii_uppercase();
+    if up.starts_with("CYCLE") || up.starts_with("TRAORI") || up.starts_with('$') {
+        return false;
+    }
+    // Trigger on `AXIS=<anything>` for axis/feed/spindle words (including plain `Z=25.`),
+    // while leaving Siemens literal parameters (`CR=5.`, `LIMS=3000`, etc.) to the lexer.
+    for tok in trimmed.split_whitespace() {
+        if let Some((lhs, rhs)) = tok.split_once('=') {
+            let l_up = lhs.trim().to_ascii_uppercase();
+            let r = rhs.trim();
+            if r.is_empty() {
+                continue;
+            }
+            if matches!(
+                l_up.as_str(),
+                "X" | "Y" | "Z" | "U" | "W" | "A" | "B" | "C" | "I" | "J" | "K" | "F" | "S" | "P" | "Q"
+            ) || r.parse::<f64>().is_err()
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Evaluate all NC address words on a block (resolving `#var`, `[expr]`, and Siemens/Okuma `=expr` values)
+/// into a concrete `ParsedLine` and resolved numeric word list.
 fn eval_nc_words(
     code: &str,
     line_no: usize,
@@ -999,13 +1593,17 @@ fn eval_nc_words(
     ctx: &EvalContext,
     issues: &mut Vec<GcodeVerifyIssue>,
 ) -> (ParsedLine, Vec<(bool, char, f64, String)>) {
-    // Fast path: if no `#` and no `[` in `code`, use `lexer::parse_gcode_line_with_syntax` directly.
-    if !code.contains('#') && !code.contains('[') {
+    let allow_named_eq = matches!(
+        syntax,
+        DialectSyntax::SiemensSinumerik | DialectSyntax::OkumaOsp
+    );
+    // Fast path: if no macro/expression tokens exist, use `lexer::parse_gcode_line_with_syntax` directly.
+    if !block_needs_expr_eval(code, allow_named_eq) {
         let pl = parse_gcode_line_with_syntax(line_no, code, program_key, setup_idx, syntax, issues);
         return (pl, Vec::new());
     }
 
-    // Resolve `#...` and `[...]` expressions on each address word into plain numbers
+    // Resolve `#...`, `[...]`, and `=<expr>` expressions on each address word into plain numbers
     let mut resolved = String::with_capacity(code.len() + 16);
     let mut words_out: Vec<(bool, char, f64, String)> = Vec::new();
     let bytes = code.as_bytes();
@@ -1039,9 +1637,15 @@ fn eval_nc_words(
         }
         let letter = (bytes[i] as char).to_ascii_uppercase();
         i += 1;
+        // Handle Siemens/Okuma `AXIS=<expr>` (e.g. `X=R1`, `Z=-R2*2`, `X=V1+2.5`, `F=R3`)
+        let eq_prefix = allow_named_eq && i < bytes.len() && bytes[i] == b'=';
+        if eq_prefix {
+            i += 1;
+        }
         let val_start = i;
         // Consume expression / number / #var for this word
         let mut bracket_depth = 0i32;
+        let mut paren_depth = 0i32;
         while i < bytes.len() {
             let b = bytes[i];
             if b == b'[' {
@@ -1050,7 +1654,18 @@ fn eval_nc_words(
             } else if b == b']' {
                 bracket_depth -= 1;
                 i += 1;
-            } else if bracket_depth > 0 {
+            } else if b == b'(' {
+                paren_depth += 1;
+                i += 1;
+            } else if b == b')' {
+                paren_depth -= 1;
+                i += 1;
+            } else if bracket_depth > 0 || paren_depth > 0 {
+                i += 1;
+            } else if eq_prefix {
+                if b.is_ascii_whitespace() || b == b',' {
+                    break;
+                }
                 i += 1;
             } else if b.is_ascii_whitespace() || b == b',' || b.is_ascii_alphabetic() {
                 break;
@@ -1059,7 +1674,7 @@ fn eval_nc_words(
             }
         }
         let raw_val = code[val_start..i].trim();
-        let val = if raw_val.contains('#') || raw_val.contains('[') {
+        let val = if eq_prefix || raw_val.contains('#') || raw_val.contains('[') {
             match eval_expr_str(raw_val, ctx) {
                 Ok(v) => v,
                 Err(err) => {
@@ -1069,7 +1684,7 @@ fn eval_nc_words(
                         rule: "macro_eval_error".into(),
                         program_key: program_key.into(),
                         gcode_line: line_no,
-                        message: format!("Macro-B expression error on '{letter}{raw_val}': {err}"),
+                        message: format!("Macro expression error on '{letter}{raw_val}': {err}"),
                         hint: None,
                         setup_index: setup_idx,
                         source_line: None,
@@ -1118,8 +1733,13 @@ fn format_resolved_block(
 ) -> String {
     // If no coordinate transformation or G91 resolution was needed and no macro vars were used,
     // keep clean resolved string.
+    let has_named_eval = orig_code.contains('=')
+        && !orig_code.trim_start().to_ascii_uppercase().starts_with("CYCLE")
+        && !orig_code.trim_start().to_ascii_uppercase().starts_with("TRAORI")
+        && !orig_code.trim_start().starts_with('$');
     if !orig_code.contains('#')
         && !orig_code.contains('[')
+        && !has_named_eval
         && phys_x.is_none()
         && phys_y.is_none()
         && phys_z.is_none()
@@ -1177,6 +1797,21 @@ fn format_resolved_block(
     if let Some(z) = phys_z.or(pl.z) {
         parts.push(format!("Z{}", fmt_modal(z)));
     }
+    if let Some(u) = pl.u {
+        parts.push(format!("U{}", fmt_modal(u)));
+    }
+    if let Some(w) = pl.w {
+        parts.push(format!("W{}", fmt_modal(w)));
+    }
+    if let Some(a) = pl.a {
+        parts.push(format!("A{}", fmt_modal(a)));
+    }
+    if let Some(b) = pl.b {
+        parts.push(format!("B{}", fmt_modal(b)));
+    }
+    if let Some(c) = pl.c {
+        parts.push(format!("C{}", fmt_modal(c)));
+    }
     if let Some(iv) = rot_i.or(pl.i) {
         parts.push(format!("I{}", fmt_modal(iv)));
     }
@@ -1216,6 +1851,7 @@ struct CallFrame {
     target_sec: usize,
     remaining_loops: u32,
     pushed_local_scope: bool,
+    pushed_okuma_scope: bool,
 }
 
 pub fn emulate_program(nc_text: &str, opts: &ControlEmuOptions) -> ControlEmuResult {
@@ -1225,9 +1861,10 @@ pub fn emulate_program(nc_text: &str, opts: &ControlEmuOptions) -> ControlEmuRes
     let is_okuma = opts.dialect == ControllerDialect::OkumaOsp;
     let is_brother = opts.dialect == ControllerDialect::BrotherSpeedio;
 
-    let (sections, sub_map) = parse_sections(
+    let (sections, sub_map, str_sub_map) = parse_sections(
         nc_text,
         &opts.external_subprograms,
+        opts.dialect,
         &opts.program_key,
         opts.setup_index,
         &mut issues,
@@ -1241,6 +1878,8 @@ pub fn emulate_program(nc_text: &str, opts: &ControlEmuOptions) -> ControlEmuRes
             issues,
             steps_executed: 0,
             final_vars: HashMap::new(),
+            r_vars: HashMap::new(),
+            v_vars: HashMap::new(),
             work_offsets: opts.initial_work_offsets.clone(),
             probe_events: Vec::new(),
             operator_pauses: Vec::new(),
@@ -1271,6 +1910,9 @@ pub fn emulate_program(nc_text: &str, opts: &ControlEmuOptions) -> ControlEmuRes
                     let frame = call_stack.pop().expect("call stack non-empty");
                     if frame.pushed_local_scope && ctx.locals.len() > 1 {
                         ctx.locals.pop();
+                    }
+                    if frame.pushed_okuma_scope && !ctx.okuma_locals.is_empty() {
+                        ctx.okuma_locals.pop();
                     }
                     cur_sec = frame.return_sec;
                     pc = frame.return_pc;
@@ -1354,43 +1996,292 @@ pub fn emulate_program(nc_text: &str, opts: &ControlEmuOptions) -> ControlEmuRes
 
         let code_up = rec.code.trim().to_ascii_uppercase();
 
-        // Program section header O<nnnn>
-        if let Some(rest) = code_up.strip_prefix('O') {
-            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-            if !digits.is_empty() && rest[digits.len()..].trim().is_empty() {
-                let pl = parse_gcode_line_with_syntax(
-                    line_no,
-                    &rec.raw,
-                    &opts.program_key,
-                    opts.setup_index,
-                    syntax,
-                    &mut issues,
-                );
-                blocks.push(EmulatedBlock {
-                    source_gcode_line: line_no,
-                    rendered_line: rec.raw.trim().to_string(),
-                    parsed: pl,
-                    comments: rec.comments.clone(),
-                    is_machine_coords: false,
-                    probe_active: ctx.probe_active,
-                    active_work_offset: ctx.active_wcs.clone(),
-                    g52_shift: ctx.g52,
-                    g68_angle_deg: ctx.g68.as_ref().map(|g| g.angle_deg),
-                    call_depth: call_stack.len(),
-                });
-                pc += 1;
-                continue;
-            }
+        // Program section header O<nnnn> (or Okuma O<alnum>)
+        if parse_o_header(&rec.code, is_okuma).is_some() {
+            let pl = parse_gcode_line_with_syntax(
+                line_no,
+                &rec.raw,
+                &opts.program_key,
+                opts.setup_index,
+                syntax,
+                &mut issues,
+            );
+            blocks.push(EmulatedBlock {
+                source_gcode_line: line_no,
+                rendered_line: rec.raw.trim().to_string(),
+                parsed: pl,
+                comments: rec.comments.clone(),
+                is_machine_coords: false,
+                probe_active: ctx.probe_active,
+                active_work_offset: ctx.active_wcs.clone(),
+                g52_shift: ctx.g52,
+                g68_angle_deg: ctx.g68.as_ref().map(|g| g.angle_deg),
+                call_depth: call_stack.len(),
+            });
+            pc += 1;
+            continue;
         }
 
-        // Siemens native `$TC_DP12` / `IF ABS(_OVR[16])...` lines
+        // Siemens native `$TC_DP12` / system-var `IF ABS(_OVR[16])...` lines
         if is_siemens
             && (rec.code.trim_start().starts_with('$')
-                || code_up.starts_with("IF ")
-                || code_up.starts_with("IF("))
+                || ((code_up.starts_with("IF ") || code_up.starts_with("IF("))
+                    && (code_up.contains('$') || code_up.contains("_OVR"))))
         {
             pc += 1;
             continue;
+        }
+
+        // Siemens structured control flow: WHILE/ENDWHILE, REPEAT/UNTIL, IF/ELSE/ENDIF, GOTOF/GOTOB
+        if is_siemens {
+            if let Some(cond_str) = parse_siemens_while_header(&rec.code) {
+                match eval_bool_expr(cond_str, &ctx) {
+                    Ok(true) => pc += 1,
+                    Ok(false) => {
+                        if let Some(&end_pc) = sec.s_while_to_endwhile.get(&pc) {
+                            pc = end_pc + 1;
+                        } else {
+                            halted = true;
+                        }
+                    }
+                    Err(err) => {
+                        issues.push(GcodeVerifyIssue {
+                            code: "CNC-GC02".into(),
+                            severity: Severity::Error,
+                            rule: "macro_eval_error".into(),
+                            program_key: opts.program_key.clone(),
+                            gcode_line: line_no,
+                            message: format!("Siemens WHILE condition error: {err}"),
+                            hint: None,
+                            setup_index: opts.setup_index,
+                            source_line: None,
+                        });
+                        halted = true;
+                    }
+                }
+                continue;
+            }
+            if parse_siemens_endwhile(&rec.code) {
+                if let Some(&w_pc) = sec.endwhile_to_s_while.get(&pc) {
+                    pc = w_pc;
+                } else {
+                    halted = true;
+                }
+                continue;
+            }
+            if parse_siemens_repeat(&rec.code) {
+                pc += 1;
+                continue;
+            }
+            if let Some(cond_str) = parse_siemens_until(&rec.code) {
+                match eval_bool_expr(cond_str, &ctx) {
+                    Ok(true) => pc += 1,
+                    Ok(false) => {
+                        if let Some(&rep_pc) = sec.until_to_repeat.get(&pc) {
+                            pc = rep_pc + 1;
+                        } else {
+                            halted = true;
+                        }
+                    }
+                    Err(err) => {
+                        issues.push(GcodeVerifyIssue {
+                            code: "CNC-GC02".into(),
+                            severity: Severity::Error,
+                            rule: "macro_eval_error".into(),
+                            program_key: opts.program_key.clone(),
+                            gcode_line: line_no,
+                            message: format!("Siemens UNTIL condition error: {err}"),
+                            hint: None,
+                            setup_index: opts.setup_index,
+                            source_line: None,
+                        });
+                        halted = true;
+                    }
+                }
+                continue;
+            }
+            if code_up == "ELSE" {
+                if let Some(&end_pc) = sec.else_to_endif.get(&pc) {
+                    pc = end_pc + 1;
+                } else {
+                    pc += 1;
+                }
+                continue;
+            }
+            if code_up == "ENDIF" {
+                pc += 1;
+                continue;
+            }
+            if let Some((forward, lbl)) = parse_siemens_goto_stmt(&rec.code) {
+                let target_pc = resolve_siemens_label(sec, pc, forward, &lbl);
+                if let Some(tpc) = target_pc {
+                    pc = tpc;
+                } else {
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC02".into(),
+                        severity: Severity::Error,
+                        rule: "macro_goto_missing_label".into(),
+                        program_key: opts.program_key.clone(),
+                        gcode_line: line_no,
+                        message: format!("Siemens GOTO target label '{lbl}' was not found."),
+                        hint: None,
+                        setup_index: opts.setup_index,
+                        source_line: None,
+                    });
+                    halted = true;
+                }
+                continue;
+            }
+            if let Some(sif) = parse_siemens_if(&rec.code) {
+                match sif {
+                    SiemensIf::Goto {
+                        cond,
+                        forward,
+                        label,
+                    } => {
+                        match eval_bool_expr(cond, &ctx) {
+                            Ok(true) => {
+                                if let Some(tpc) = resolve_siemens_label(sec, pc, forward, &label) {
+                                    pc = tpc;
+                                } else {
+                                    issues.push(GcodeVerifyIssue {
+                                        code: "CNC-GC02".into(),
+                                        severity: Severity::Error,
+                                        rule: "macro_goto_missing_label".into(),
+                                        program_key: opts.program_key.clone(),
+                                        gcode_line: line_no,
+                                        message: format!(
+                                            "Siemens IF ... GOTO target label '{label}' was not found."
+                                        ),
+                                        hint: None,
+                                        setup_index: opts.setup_index,
+                                        source_line: None,
+                                    });
+                                    halted = true;
+                                }
+                            }
+                            Ok(false) => pc += 1,
+                            Err(err) => {
+                                issues.push(GcodeVerifyIssue {
+                                    code: "CNC-GC02".into(),
+                                    severity: Severity::Error,
+                                    rule: "macro_eval_error".into(),
+                                    program_key: opts.program_key.clone(),
+                                    gcode_line: line_no,
+                                    message: format!("Siemens IF condition error: {err}"),
+                                    hint: None,
+                                    setup_index: opts.setup_index,
+                                    source_line: None,
+                                });
+                                halted = true;
+                            }
+                        }
+                        continue;
+                    }
+                    SiemensIf::Block { cond } => {
+                        if let Some(&endif_pc) = sec.if_to_endif.get(&pc) {
+                            match eval_bool_expr(cond, &ctx) {
+                                Ok(true) => pc += 1,
+                                Ok(false) => {
+                                    if let Some(&else_pc) = sec.if_to_else.get(&pc) {
+                                        pc = else_pc + 1;
+                                    } else {
+                                        pc = endif_pc + 1;
+                                    }
+                                }
+                                Err(err) => {
+                                    issues.push(GcodeVerifyIssue {
+                                        code: "CNC-GC02".into(),
+                                        severity: Severity::Error,
+                                        rule: "macro_eval_error".into(),
+                                        program_key: opts.program_key.clone(),
+                                        gcode_line: line_no,
+                                        message: format!("Siemens IF condition error: {err}"),
+                                        hint: None,
+                                        setup_index: opts.setup_index,
+                                        source_line: None,
+                                    });
+                                    halted = true;
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Okuma OSP subprogram CALL O<subname> [args...] and RTS return
+        if is_okuma {
+            if let Some((target_name, args)) = parse_okuma_call(&rec.code) {
+                if let Some(&target_sec) = str_sub_map.get(&target_name) {
+                    if call_stack.len() >= opts.max_call_depth {
+                        issues.push(GcodeVerifyIssue {
+                            code: "CNC-GC02".into(),
+                            severity: Severity::Error,
+                            rule: "subprogram_stack_overflow".into(),
+                            program_key: opts.program_key.clone(),
+                            gcode_line: line_no,
+                            message: format!(
+                                "Okuma CALL stack depth exceeded maximum ({}) calling {target_name}.",
+                                opts.max_call_depth
+                            ),
+                            hint: Some("Check for recursive CALL without RTS return.".into()),
+                            setup_index: opts.setup_index,
+                            source_line: None,
+                        });
+                        halted = true;
+                        continue;
+                    }
+                    let mut scope = HashMap::new();
+                    for (k, expr) in args {
+                        if let Ok(v) = eval_expr_str(&expr, &ctx) {
+                            scope.insert(k, v);
+                        }
+                    }
+                    ctx.okuma_locals.push(scope);
+                    call_stack.push(CallFrame {
+                        return_sec: cur_sec,
+                        return_pc: pc + 1,
+                        target_sec,
+                        remaining_loops: 1,
+                        pushed_local_scope: false,
+                        pushed_okuma_scope: true,
+                    });
+                    cur_sec = target_sec;
+                    pc = 0;
+                    continue;
+                } else {
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC02".into(),
+                        severity: Severity::Error,
+                        rule: "subprogram_not_found".into(),
+                        program_key: opts.program_key.clone(),
+                        gcode_line: line_no,
+                        message: format!("Okuma subprogram {target_name} called by CALL was not found."),
+                        hint: Some(format!("Include {target_name} ... RTS in the NC file.")),
+                        setup_index: opts.setup_index,
+                        source_line: None,
+                    });
+                    pc += 1;
+                    continue;
+                }
+            }
+            if code_up == "RTS" {
+                if let Some(frame) = call_stack.pop() {
+                    if frame.pushed_local_scope && ctx.locals.len() > 1 {
+                        ctx.locals.pop();
+                    }
+                    if frame.pushed_okuma_scope && !ctx.okuma_locals.is_empty() {
+                        ctx.okuma_locals.pop();
+                    }
+                    cur_sec = frame.return_sec;
+                    pc = frame.return_pc;
+                    continue;
+                } else {
+                    break;
+                }
+            }
         }
 
         // 1. WHILE [...] DO <k>
@@ -1557,73 +2448,169 @@ pub fn emulate_program(nc_text: &str, opts: &ControlEmuOptions) -> ControlEmuRes
 
         let exec_code = inline_stmt_override.as_deref().unwrap_or(&rec.code);
 
-        // 5. Variable assignment (`#100 = ...`, `#3000 = ...`, `#3006 = ...`)
-        if let Some((lhs, rhs)) = parse_assignment(exec_code) {
-            let lhs_num = match eval_lhs_var_num(lhs, &ctx) {
-                Ok(n) => n,
-                Err(err) => {
-                    issues.push(GcodeVerifyIssue {
-                        code: "CNC-GC02".into(),
-                        severity: Severity::Error,
-                        rule: "macro_eval_error".into(),
-                        program_key: opts.program_key.clone(),
-                        gcode_line: line_no,
-                        message: err,
-                        hint: None,
-                        setup_index: opts.setup_index,
-                        source_line: None,
-                    });
-                    halted = true;
+        // 5. Variable assignment (`#100 = ...`, `#3000 = ...`, `R1 = ...`, `V1 = ...`, `VC1 = ...`)
+        if let Some((target, rhs)) = parse_named_assignment(exec_code) {
+            match target {
+                AssignTarget::MacroB(lhs) => {
+                    let lhs_num = match eval_lhs_var_num(lhs, &ctx) {
+                        Ok(n) => n,
+                        Err(err) => {
+                            issues.push(GcodeVerifyIssue {
+                                code: "CNC-GC02".into(),
+                                severity: Severity::Error,
+                                rule: "macro_eval_error".into(),
+                                program_key: opts.program_key.clone(),
+                                gcode_line: line_no,
+                                message: err,
+                                hint: None,
+                                setup_index: opts.setup_index,
+                                source_line: None,
+                            });
+                            halted = true;
+                            continue;
+                        }
+                    };
+                    let val = match eval_expr_str(rhs, &ctx) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            issues.push(GcodeVerifyIssue {
+                                code: "CNC-GC02".into(),
+                                severity: Severity::Error,
+                                rule: "macro_eval_error".into(),
+                                program_key: opts.program_key.clone(),
+                                gcode_line: line_no,
+                                message: format!("Assignment '#{lhs_num}={rhs}' failed: {err}"),
+                                hint: None,
+                                setup_index: opts.setup_index,
+                                source_line: None,
+                            });
+                            halted = true;
+                            continue;
+                        }
+                    };
+                    if lhs_num == 3000 {
+                        if !opts.clearnc_compile_verify_mode {
+                            let msg = rec.comments.first().cloned().unwrap_or_default();
+                            issues.push(GcodeVerifyIssue {
+                                code: "CNC-GC02".into(),
+                                severity: Severity::Error,
+                                rule: "macro_programmable_alarm".into(),
+                                program_key: opts.program_key.clone(),
+                                gcode_line: line_no,
+                                message: if msg.is_empty() {
+                                    format!(
+                                        "Programmable Macro-B alarm #3000={} triggered.",
+                                        val.round() as i64
+                                    )
+                                } else {
+                                    format!(
+                                        "Programmable Macro-B alarm #3000={} ({msg}) triggered.",
+                                        val.round() as i64
+                                    )
+                                },
+                                hint: Some(
+                                    "Resolve the condition that triggered #3000 alarm.".into(),
+                                ),
+                                setup_index: opts.setup_index,
+                                source_line: None,
+                            });
+                            halted = true;
+                            continue;
+                        }
+                    } else if lhs_num == 3006 {
+                        let msg = rec.comments.first().cloned().unwrap_or_default();
+                        ctx.operator_pauses.push((line_no, val, msg));
+                    } else {
+                        ctx.write_var(lhs_num, val);
+                    }
+                    pc += 1;
                     continue;
                 }
-            };
-            let val = match eval_expr_str(rhs, &ctx) {
-                Ok(v) => v,
-                Err(err) => {
-                    issues.push(GcodeVerifyIssue {
-                        code: "CNC-GC02".into(),
-                        severity: Severity::Error,
-                        rule: "macro_eval_error".into(),
-                        program_key: opts.program_key.clone(),
-                        gcode_line: line_no,
-                        message: format!("Assignment '#{lhs_num}={rhs}' failed: {err}"),
-                        hint: None,
-                        setup_index: opts.setup_index,
-                        source_line: None,
-                    });
-                    halted = true;
-                    continue;
+                AssignTarget::SiemensR(suffix) => {
+                    if is_siemens {
+                        let idx = match eval_indexed_var(suffix, &ctx) {
+                            Ok(n) => n,
+                            Err(err) => {
+                                issues.push(GcodeVerifyIssue {
+                                    code: "CNC-GC02".into(),
+                                    severity: Severity::Error,
+                                    rule: "macro_eval_error".into(),
+                                    program_key: opts.program_key.clone(),
+                                    gcode_line: line_no,
+                                    message: err,
+                                    hint: None,
+                                    setup_index: opts.setup_index,
+                                    source_line: None,
+                                });
+                                halted = true;
+                                continue;
+                            }
+                        };
+                        match eval_expr_str(rhs, &ctx) {
+                            Ok(v) => ctx.write_r(idx, v),
+                            Err(err) => {
+                                issues.push(GcodeVerifyIssue {
+                                    code: "CNC-GC02".into(),
+                                    severity: Severity::Error,
+                                    rule: "macro_eval_error".into(),
+                                    program_key: opts.program_key.clone(),
+                                    gcode_line: line_no,
+                                    message: format!("Siemens assignment 'R{idx}={rhs}' failed: {err}"),
+                                    hint: None,
+                                    setup_index: opts.setup_index,
+                                    source_line: None,
+                                });
+                                halted = true;
+                                continue;
+                            }
+                        }
+                        pc += 1;
+                        continue;
+                    }
                 }
-            };
-            if lhs_num == 3000 {
-                if !opts.clearnc_compile_verify_mode {
-                    let msg = rec.comments.first().cloned().unwrap_or_default();
-                    issues.push(GcodeVerifyIssue {
-                        code: "CNC-GC02".into(),
-                        severity: Severity::Error,
-                        rule: "macro_programmable_alarm".into(),
-                        program_key: opts.program_key.clone(),
-                        gcode_line: line_no,
-                        message: if msg.is_empty() {
-                            format!("Programmable Macro-B alarm #3000={} triggered.", val.round() as i64)
-                        } else {
-                            format!("Programmable Macro-B alarm #3000={} ({msg}) triggered.", val.round() as i64)
-                        },
-                        hint: Some("Resolve the condition that triggered #3000 alarm.".into()),
-                        setup_index: opts.setup_index,
-                        source_line: None,
-                    });
-                    halted = true;
-                    continue;
+                AssignTarget::OkumaV(suffix) => {
+                    if is_okuma {
+                        let idx = match eval_indexed_var(suffix, &ctx) {
+                            Ok(n) => n,
+                            Err(err) => {
+                                issues.push(GcodeVerifyIssue {
+                                    code: "CNC-GC02".into(),
+                                    severity: Severity::Error,
+                                    rule: "macro_eval_error".into(),
+                                    program_key: opts.program_key.clone(),
+                                    gcode_line: line_no,
+                                    message: err,
+                                    hint: None,
+                                    setup_index: opts.setup_index,
+                                    source_line: None,
+                                });
+                                halted = true;
+                                continue;
+                            }
+                        };
+                        match eval_expr_str(rhs, &ctx) {
+                            Ok(v) => ctx.write_v(idx, v),
+                            Err(err) => {
+                                issues.push(GcodeVerifyIssue {
+                                    code: "CNC-GC02".into(),
+                                    severity: Severity::Error,
+                                    rule: "macro_eval_error".into(),
+                                    program_key: opts.program_key.clone(),
+                                    gcode_line: line_no,
+                                    message: format!("Okuma assignment 'V{idx}={rhs}' failed: {err}"),
+                                    hint: None,
+                                    setup_index: opts.setup_index,
+                                    source_line: None,
+                                });
+                                halted = true;
+                                continue;
+                            }
+                        }
+                        pc += 1;
+                        continue;
+                    }
                 }
-            } else if lhs_num == 3006 {
-                let msg = rec.comments.first().cloned().unwrap_or_default();
-                ctx.operator_pauses.push((line_no, val, msg));
-            } else {
-                ctx.write_var(lhs_num, val);
             }
-            pc += 1;
-            continue;
         }
 
         // 6. Standard / Macro-substituted NC Block
@@ -1689,6 +2676,7 @@ pub fn emulate_program(nc_text: &str, opts: &ControlEmuOptions) -> ControlEmuRes
                     target_sec,
                     remaining_loops: loops,
                     pushed_local_scope: false,
+                    pushed_okuma_scope: false,
                 });
                 cur_sec = target_sec;
                 pc = 0;
@@ -2172,6 +3160,7 @@ pub fn emulate_program(nc_text: &str, opts: &ControlEmuOptions) -> ControlEmuRes
                     target_sec,
                     remaining_loops: loops,
                     pushed_local_scope: true,
+                    pushed_okuma_scope: false,
                 });
                 cur_sec = target_sec;
                 pc = 0;
@@ -2407,7 +3396,7 @@ pub fn emulate_program(nc_text: &str, opts: &ControlEmuOptions) -> ControlEmuRes
         }
 
         // Non-motion block (G90/G91, G43, G17, etc.)
-        let rendered = if exec_code.contains('#') || exec_code.contains('[') {
+        let rendered = if block_needs_expr_eval(exec_code, is_siemens || is_okuma) {
             format_resolved_block(exec_code, &pl, &rec.comments, None, None, None, None, None, None, false)
         } else {
             exec_code.trim().to_string()
@@ -2453,9 +3442,56 @@ pub fn emulate_program(nc_text: &str, opts: &ControlEmuOptions) -> ControlEmuRes
         issues,
         steps_executed: steps,
         final_vars,
+        r_vars: ctx.r_vars,
+        v_vars: ctx.v_vars,
         work_offsets: ctx.work_offsets,
         probe_events: ctx.probe_events,
         operator_pauses: ctx.operator_pauses,
+    }
+}
+
+fn resolve_siemens_label(
+    sec: &Section,
+    cur_pc: usize,
+    forward: Option<bool>,
+    label: &str,
+) -> Option<usize> {
+    let lbl_up = label.to_ascii_uppercase();
+    let n_opt = lbl_up
+        .strip_prefix('N')
+        .and_then(|s| if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) { s.parse::<u32>().ok() } else { None });
+    match forward {
+        Some(true) => {
+            for idx in (cur_pc + 1)..sec.lines.len() {
+                if sec.lines[idx]
+                    .str_label
+                    .as_deref()
+                    .is_some_and(|s| s == lbl_up)
+                    || (n_opt.is_some() && sec.lines[idx].label_n == n_opt)
+                {
+                    return Some(idx);
+                }
+            }
+            None
+        }
+        Some(false) => {
+            for idx in (0..cur_pc).rev() {
+                if sec.lines[idx]
+                    .str_label
+                    .as_deref()
+                    .is_some_and(|s| s == lbl_up)
+                    || (n_opt.is_some() && sec.lines[idx].label_n == n_opt)
+                {
+                    return Some(idx);
+                }
+            }
+            None
+        }
+        None => sec
+            .str_labels
+            .get(&lbl_up)
+            .copied()
+            .or_else(|| n_opt.and_then(|n| sec.n_labels.get(&n).copied())),
     }
 }
 
