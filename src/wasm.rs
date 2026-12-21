@@ -288,6 +288,47 @@ pub fn verify_nc_json(input: &[u8]) -> Result<Vec<u8>, String> {
     serde_json::to_vec(&report).map_err(|e| format!("Verify-NC serialization failed: {e}"))
 }
 
+/// Register one or more custom shop `MachineProfile` entries from JSON.
+/// Accepts a single `MachineProfile` object, `{ "profile": { ... } }`, or an array of profiles.
+pub fn register_custom_machine_json(input: &[u8]) -> Result<Vec<u8>, String> {
+    let val: serde_json::Value = serde_json::from_slice(input)
+        .map_err(|e| format!("Invalid custom machine JSON: {e}"))?;
+    let profiles: Vec<serde_json::Value> = if let Some(arr) = val.as_array() {
+        arr.clone()
+    } else if let Some(inner) = val.get("profile") {
+        if let Some(arr) = inner.as_array() {
+            arr.clone()
+        } else {
+            vec![inner.clone()]
+        }
+    } else {
+        vec![val]
+    };
+    if profiles.is_empty() {
+        return Err("Custom machine payload contained no profiles.".into());
+    }
+    let mut registered = Vec::with_capacity(profiles.len());
+    for pval in profiles {
+        let pstr = serde_json::to_string(&pval)
+            .map_err(|e| format!("Failed to serialize machine profile: {e}"))?;
+        let prof = crate::machines::register_custom_machine_from_json(&pstr)?;
+        registered.push(serde_json::json!({
+            "id": prof.id,
+            "name": prof.name,
+            "flavor": prof.flavor,
+            "dialect": prof.dialect.as_str(),
+        }));
+    }
+    let total_machines =
+        crate::machines::builtin_machines().len() + crate::machines::custom_machines().len();
+    serde_json::to_vec(&serde_json::json!({
+        "ok": true,
+        "registered": registered,
+        "total_machines": total_machines,
+    }))
+    .map_err(|e| format!("Custom machine response serialization failed: {e}"))
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct ExactSessionReq {
     source: String,
@@ -440,6 +481,16 @@ mod abi {
             unsafe { std::slice::from_raw_parts(ptr, len) }
         };
         finish(verify_nc_json(slice))
+    }
+
+    #[no_mangle]
+    pub extern "C" fn clearnc_register_custom_machine(ptr: *const u8, len: usize) -> i32 {
+        let slice = if ptr.is_null() || len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(ptr, len) }
+        };
+        finish(register_custom_machine_json(slice))
     }
 
     // ------------------------------------------------------------------------
@@ -656,5 +707,44 @@ mod tests {
             serde_json::from_slice(&verify_nc_json(&vnc_req).unwrap()).unwrap();
         assert_eq!(vnc_val["ok"], true, "verify_nc_json failed: {vnc_val}");
         assert_eq!(vnc_val["sim_collisions_total"], 0);
+    }
+
+    #[test]
+    fn register_custom_machine_appears_in_schema_and_compiles() {
+        let mut base_profile = crate::machines::resolve_machine("mitsubishi_m80").unwrap();
+        base_profile.id = "custom_wasm_vmc_9000".into();
+        base_profile.name = "Custom WASM Test VMC-9000".into();
+        base_profile.default = false;
+        let payload = serde_json::to_vec(&serde_json::json!({ "profile": base_profile })).unwrap();
+
+        let reg_bytes = register_custom_machine_json(&payload).unwrap();
+        let reg_val: serde_json::Value = serde_json::from_slice(&reg_bytes).unwrap();
+        assert_eq!(reg_val["ok"], true);
+        assert_eq!(reg_val["registered"][0]["id"], "custom_wasm_vmc_9000");
+        assert!(
+            reg_val["total_machines"].as_u64().unwrap()
+                > crate::machines::builtin_machines().len() as u64
+                || crate::machines::custom_machines().iter().any(|m| m.id == "custom_wasm_vmc_9000")
+        );
+
+        let schema_val: serde_json::Value = serde_json::from_slice(&schema_json().unwrap()).unwrap();
+        let mill_ctrls = schema_val["controllers"]["mill_3axis"].as_array().unwrap();
+        assert!(
+            mill_ctrls.iter().any(|c| c["id"] == "custom_wasm_vmc_9000"),
+            "custom machine must appear in schema controllers"
+        );
+
+        let src = std::fs::read_to_string(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/sensor_bracket_mill3.cnc"),
+        )
+        .unwrap();
+        let c_req = serde_json::to_vec(&serde_json::json!({
+            "source": src,
+            "controller": "custom_wasm_vmc_9000",
+        }))
+        .unwrap();
+        let c_val: serde_json::Value = serde_json::from_slice(&compile_json(&c_req).unwrap()).unwrap();
+        assert_eq!(c_val["ok"], true, "compile with custom machine failed: {c_val}");
+        assert_eq!(c_val["controller"], "custom_wasm_vmc_9000");
     }
 }

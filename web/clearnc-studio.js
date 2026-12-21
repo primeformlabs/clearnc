@@ -1255,10 +1255,58 @@ export class ClearNCStudioElement extends HTMLElement {
     this._syncOptionalStopToggle();
     this.compileNow();
   }
+  get proveMode() {
+    return Boolean(this._proveMode);
+  }
+  set proveMode(val) {
+    const next = Boolean(val);
+    if (next === Boolean(this._proveMode)) return;
+    this._proveMode = next;
+    this._syncPostModeToggles();
+    this.compileNow();
+  }
+  get safeRestartBlocks() {
+    return this._safeRestartBlocks !== null ? Boolean(this._safeRestartBlocks) : Boolean(this._proveMode);
+  }
+  set safeRestartBlocks(val) {
+    const next = Boolean(val);
+    if (next === this.safeRestartBlocks && this._safeRestartBlocks !== null) return;
+    this._safeRestartBlocks = next;
+    this._syncPostModeToggles();
+    this.compileNow();
+  }
+  _buildPostModeFields() {
+    const out = {};
+    if (this._proveMode !== null && this._proveMode !== undefined) {
+      out.prove_mode = Boolean(this._proveMode);
+    }
+    if (this._safeRestartBlocks !== null && this._safeRestartBlocks !== undefined) {
+      out.safe_restart_blocks = Boolean(this._safeRestartBlocks);
+    }
+    return out;
+  }
+  _syncPostModeToggles() {
+    const proveOn = Boolean(this._proveMode);
+    const srOn = this._safeRestartBlocks !== null ? Boolean(this._safeRestartBlocks) : proveOn;
+    if (this.proveModeBtnEl) {
+      this.proveModeBtnEl.classList.toggle('active', proveOn);
+      this.proveModeBtnEl.setAttribute('aria-pressed', proveOn ? 'true' : 'false');
+    }
+    if (this.safeRestartBtnEl) {
+      this.safeRestartBtnEl.classList.toggle('active', srOn);
+      this.safeRestartBtnEl.setAttribute('aria-pressed', srOn ? 'true' : 'false');
+    }
+  }
   _buildMill3PostOptions() {
     const opts = {};
     if (this._optionalStopOnToolChange) {
       opts.optional_stop_on_tool_change = true;
+    }
+    if (this._proveMode !== null && this._proveMode !== undefined) {
+      opts.prove_mode = Boolean(this._proveMode);
+    }
+    if (this._safeRestartBlocks !== null && this._safeRestartBlocks !== undefined) {
+      opts.safe_restart_blocks = Boolean(this._safeRestartBlocks);
     }
     if (this._stageExportFilter && this._stageExportFilter !== 'all') {
       if (this._stageExportFilter.startsWith('only:')) {
@@ -1507,6 +1555,7 @@ export class ClearNCStudioElement extends HTMLElement {
     const effectiveToolSetup = toolSetup || this._buildToolSetupOptions(source);
     const effectivePickupMode = this._getEffectivePickupMode(source);
 
+    const postModeFields = this._buildPostModeFields();
     if (this._backend === 'wasm') {
       const fullRes = await ClearNCWasm.compileFull({
         source,
@@ -1517,6 +1566,7 @@ export class ClearNCStudioElement extends HTMLElement {
         resolution,
         pickup_mode: effectivePickupMode,
         has_probe: effectivePickupMode === 'probe',
+        ...postModeFields,
         ...(mill3Post ? { mill3_post: mill3Post } : {}),
       });
       if (fullRes?.superseded || seq !== this._compileSeq) {
@@ -1548,6 +1598,7 @@ export class ClearNCStudioElement extends HTMLElement {
           resolution,
           pickup_mode: effectivePickupMode,
           has_probe: effectivePickupMode === 'probe',
+          ...postModeFields,
           ...(mill3Post ? { mill3_post: mill3Post } : {}),
         }),
       }),
@@ -1744,6 +1795,7 @@ export class ClearNCStudioElement extends HTMLElement {
         resolution,
         pickup_mode: effectivePickupMode,
         has_probe: effectivePickupMode === 'probe',
+        ...this._buildPostModeFields(),
         ...(mill3Post ? { mill3_post: mill3Post } : {}),
       });
     }
@@ -1762,11 +1814,18 @@ export class ClearNCStudioElement extends HTMLElement {
     const proveModeRaw =
       this._proveMode ??
       mill3Post?.prove_mode ??
-      compJson?.setup_card?.prove_mode;
+      compJson?.setup_card?.prove_mode ??
+      compJson?.lathe_post?.prove_mode ??
+      compJson?.mill5_post?.prove_mode ??
+      compJson?.millturn_post?.prove_mode;
     const safeRestartRaw =
       this._safeRestartBlocks ??
       mill3Post?.safe_restart_blocks ??
-      compJson?.setup_card?.safe_restart_blocks;
+      compJson?.setup_card?.safe_restart_blocks ??
+      compJson?.setup_card?.safe_restart ??
+      compJson?.lathe_post?.safe_restart ??
+      compJson?.mill5_post?.safe_restart ??
+      compJson?.millturn_post?.safe_restart;
     const proveMode = Boolean(proveModeRaw);
     const safeRestartBlocks =
       safeRestartRaw !== undefined && safeRestartRaw !== null
@@ -2078,14 +2137,21 @@ export class ClearNCStudioElement extends HTMLElement {
                 <div class="machine-preview-notice" data-el="machine-preview-notice" style="display:none;"></div>
                 <div class="machine-popover-list" data-el="machine-popover-list" role="listbox"></div>
                 <div class="machine-popover-foot">
-                  <span><kbd class="kbd">&uarr;</kbd><kbd class="kbd">&darr;</kbd> navigate</span>
-                  <span><kbd class="kbd">Enter</kbd> select</span>
-                  <span><kbd class="kbd">Esc</kbd> close</span>
+                  <div class="machine-popover-hints">
+                    <span><kbd class="kbd">&uarr;</kbd><kbd class="kbd">&darr;</kbd> navigate</span>
+                    <span><kbd class="kbd">Enter</kbd> select</span>
+                    <span><kbd class="kbd">Esc</kbd> close</span>
+                  </div>
+                  <div class="machine-popover-custom-actions">
+                    <button type="button" class="machine-custom-btn" data-action="import-custom-machine" title="Import custom shop MachineProfile (.json)">+ Import Machine (.json)</button>
+                    <button type="button" class="machine-custom-clear" data-action="clear-custom-machines" data-el="clear-custom-machines-btn" style="display:none;" title="Remove all imported custom machines">Clear</button>
+                  </div>
                 </div>
               </div>
             </div>
 
             <button type="button" class="btn btn-ide" data-action="open-tools-setup" title="Manage Tool Crib (T/H/D offsets), Material/Stock/Workholding &amp; STEP Provider">Tools &amp; Setup</button>
+            <button type="button" class="btn btn-ide" data-action="open-verify-nc" title="Verify external .nc/.tap/.mpf G-code against stock and tool offsets">Verify NC</button>
           </div>
 
           <div class="toolbar-group toolbar-group-right">
@@ -2446,7 +2512,9 @@ export class ClearNCStudioElement extends HTMLElement {
                   </div>
                   <div class="gcode-toolbar" data-el="gcode-toolbar">
                     <div class="setup-switcher" data-el="setup-switcher"></div>
-                    <div style="display:flex;gap:6px;">
+                    <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+                      <button type="button" class="btn gcode-post-toggle" data-action="toggle-prove-mode" aria-pressed="false" title="First-Article Prove-Out mode (all 4 flavors: mill_3axis, lathe, mill_5axis, mill_turn)">Prove-Out</button>
+                      <button type="button" class="btn gcode-post-toggle" data-action="toggle-safe-restart" aria-pressed="false" title="Emit safe mid-program restart headers on every tool/op block (all 4 flavors)">Safe Restart</button>
                       <button type="button" class="btn" data-action="copy-gcode">Copy</button>
                       <button type="button" class="btn" data-action="download-gcode">Download .nc</button>
                     </div>
@@ -2657,6 +2725,73 @@ export class ClearNCStudioElement extends HTMLElement {
         <input type="file" accept=".cnc,.step,.stp,text/plain" multiple data-el="import-cnc-input" style="display:none;" />
         <input type="file" accept=".step,.stp" data-el="import-step-input" style="display:none;" />
         <input type="file" accept=".json,application/json" data-el="restore-json-input" style="display:none;" />
+        <input type="file" accept=".json,application/json" data-el="import-custom-machine-input" style="display:none;" />
+        <input type="file" accept=".nc,.tap,.mpf,.txt,.cnc,text/plain" data-el="verify-nc-file-input" style="display:none;" />
+
+        <div class="verify-nc-backdrop" data-el="verify-nc-modal" role="dialog" aria-modal="true" aria-label="Verify External NC Program" hidden>
+          <div class="verify-nc-modal">
+            <div class="verify-nc-head">
+              <h3>Verify External G-Code (.nc / .tap / .mpf)</h3>
+              <button type="button" class="btn btn-icon" data-action="close-verify-nc" aria-label="Close Verify NC modal">&times;</button>
+            </div>
+            <div class="verify-nc-body">
+              <div class="verify-nc-actions">
+                <span style="font-size:12px;color:var(--text-secondary);">Paste raw NC code or upload a file to replay modal checks, Macro-B/G68/M98 emulation, and 3D stock collision checks.</span>
+                <button type="button" class="btn" data-action="verify-nc-upload">Upload .nc / .tap / .mpf</button>
+              </div>
+              <textarea class="verify-nc-textarea" data-el="verify-nc-gcode" placeholder="O2001&#10;G90 G21 G17&#10;T01 M06&#10;S6000 M03&#10;G00 G43 H01 Z25.&#10;..."></textarea>
+              <div class="verify-nc-grid">
+                <label class="verify-nc-field">
+                  <span>Controller</span>
+                  <select data-el="verify-nc-controller"></select>
+                </label>
+                <label class="verify-nc-field">
+                  <span>Flavor</span>
+                  <select data-el="verify-nc-flavor">
+                    <option value="mill_3axis">mill_3axis</option>
+                    <option value="lathe">lathe</option>
+                  </select>
+                </label>
+                <label class="verify-nc-field">
+                  <span>Stock Form</span>
+                  <select data-el="verify-nc-stock-form">
+                    <option value="block">block (X/Y/Z)</option>
+                    <option value="round_bar">round_bar (Dia/Len)</option>
+                  </select>
+                </label>
+                <label class="verify-nc-field" data-el="verify-nc-block-x-wrap">
+                  <span>Stock X (mm)</span>
+                  <input type="number" step="0.1" data-el="verify-nc-stock-x" value="100" />
+                </label>
+                <label class="verify-nc-field" data-el="verify-nc-block-y-wrap">
+                  <span>Stock Y (mm)</span>
+                  <input type="number" step="0.1" data-el="verify-nc-stock-y" value="80" />
+                </label>
+                <label class="verify-nc-field" data-el="verify-nc-block-z-wrap">
+                  <span>Stock Z (mm)</span>
+                  <input type="number" step="0.1" data-el="verify-nc-stock-z" value="20" />
+                </label>
+                <label class="verify-nc-field" data-el="verify-nc-bar-dia-wrap" style="display:none;">
+                  <span>Bar Dia (mm)</span>
+                  <input type="number" step="0.1" data-el="verify-nc-bar-dia" value="50" />
+                </label>
+                <label class="verify-nc-field" data-el="verify-nc-bar-len-wrap" style="display:none;">
+                  <span>Bar Len (mm)</span>
+                  <input type="number" step="0.1" data-el="verify-nc-bar-len" value="100" />
+                </label>
+              </div>
+              <label class="verify-nc-field">
+                <span>Tools JSON (optional)</span>
+                <textarea class="verify-nc-textarea is-compact" data-el="verify-nc-tools">[{"t":1,"h":1,"d":1,"tool_type":"flat_end_mill","dia_mm":10,"flute_len_mm":22,"reach_mm":35,"center_cutting":true}]</textarea>
+              </label>
+              <div class="verify-nc-actions">
+                <button type="button" class="btn btn-primary" data-action="run-verify-nc">Run Verify NC</button>
+                <button type="button" class="btn" data-action="verify-nc-load-viz" data-el="verify-nc-load-viz-btn" style="display:none;">Load in 3D Visualizer</button>
+              </div>
+              <div data-el="verify-nc-output"></div>
+            </div>
+          </div>
+        </div>
 
         <div class="team-auth-gate" data-el="team-auth-gate" role="dialog" aria-modal="true" aria-label="Sign in to ClearNC Team Workspace"></div>
 
@@ -2740,6 +2875,25 @@ export class ClearNCStudioElement extends HTMLElement {
     this.machinePopoverListEl = q('[data-el="machine-popover-list"]');
     this.downloadGcodeBtnEl = q('[data-action="download-gcode"]');
     this.optStopBtnEl = q('[data-action="toggle-opt-stop"]');
+    this.proveModeBtnEl = q('[data-action="toggle-prove-mode"]');
+    this.safeRestartBtnEl = q('[data-action="toggle-safe-restart"]');
+    this.importCustomMachineInputEl = q('[data-el="import-custom-machine-input"]');
+    this.clearCustomMachinesBtnEl = q('[data-el="clear-custom-machines-btn"]');
+    this.verifyNcModalEl = q('[data-el="verify-nc-modal"]');
+    this.verifyNcFileInputEl = q('[data-el="verify-nc-file-input"]');
+    this.verifyNcGcodeEl = q('[data-el="verify-nc-gcode"]');
+    this.verifyNcControllerEl = q('[data-el="verify-nc-controller"]');
+    this.verifyNcFlavorEl = q('[data-el="verify-nc-flavor"]');
+    this.verifyNcStockFormEl = q('[data-el="verify-nc-stock-form"]');
+    this.verifyNcStockXEl = q('[data-el="verify-nc-stock-x"]');
+    this.verifyNcStockYEl = q('[data-el="verify-nc-stock-y"]');
+    this.verifyNcStockZEl = q('[data-el="verify-nc-stock-z"]');
+    this.verifyNcBarDiaEl = q('[data-el="verify-nc-bar-dia"]');
+    this.verifyNcBarLenEl = q('[data-el="verify-nc-bar-len"]');
+    this.verifyNcToolsEl = q('[data-el="verify-nc-tools"]');
+    this.verifyNcOutputEl = q('[data-el="verify-nc-output"]');
+    this.verifyNcLoadVizBtnEl = q('[data-el="verify-nc-load-viz-btn"]');
+    this._lastVerifyNcReport = null;
     this.stageControlsEl = q('[data-el="stage-controls"]');
     this.stageExportSelectEl = q('[data-el="stage-export"]');
     this.stageRecoveryWrapEl = q('[data-el="stage-recovery-wrap"]');
@@ -2883,6 +3037,55 @@ export class ClearNCStudioElement extends HTMLElement {
     });
     sr.querySelector('[data-action="open-tools-setup"]')?.addEventListener('click', () => {
       this._openToolsAndSetupModal('crib');
+    });
+    sr.querySelector('[data-action="open-verify-nc"]')?.addEventListener('click', () => {
+      this._openVerifyNcModal();
+    });
+    sr.querySelector('[data-action="close-verify-nc"]')?.addEventListener('click', () => {
+      this._closeVerifyNcModal();
+    });
+    this.verifyNcModalEl?.addEventListener('click', (e) => {
+      if (e.target === this.verifyNcModalEl) this._closeVerifyNcModal();
+    });
+    sr.querySelector('[data-action="verify-nc-upload"]')?.addEventListener('click', () => {
+      if (this.verifyNcFileInputEl) {
+        this.verifyNcFileInputEl.value = '';
+        this.verifyNcFileInputEl.click();
+      }
+    });
+    this.verifyNcFileInputEl?.addEventListener('change', async () => {
+      const f = this.verifyNcFileInputEl.files?.[0];
+      if (!f || !this.verifyNcGcodeEl) return;
+      this.verifyNcGcodeEl.value = await f.text();
+    });
+    this.verifyNcStockFormEl?.addEventListener('change', () => this._syncVerifyNcStockInputs());
+    this.verifyNcFlavorEl?.addEventListener('change', () => {
+      if (this.verifyNcFlavorEl.value === 'lathe' && this.verifyNcStockFormEl) {
+        this.verifyNcStockFormEl.value = 'round_bar';
+        this._syncVerifyNcStockInputs();
+      } else if (this.verifyNcFlavorEl.value === 'mill_3axis' && this.verifyNcStockFormEl) {
+        this.verifyNcStockFormEl.value = 'block';
+        this._syncVerifyNcStockInputs();
+      }
+    });
+    sr.querySelector('[data-action="run-verify-nc"]')?.addEventListener('click', () => {
+      this._runVerifyNcFromModal();
+    });
+    this.verifyNcLoadVizBtnEl?.addEventListener('click', () => {
+      this._loadVerifyNcSimInVisualizer();
+    });
+    sr.querySelector('[data-action="import-custom-machine"]')?.addEventListener('click', () => {
+      if (this.importCustomMachineInputEl) {
+        this.importCustomMachineInputEl.value = '';
+        this.importCustomMachineInputEl.click();
+      }
+    });
+    this.importCustomMachineInputEl?.addEventListener('change', async () => {
+      const f = this.importCustomMachineInputEl.files?.[0];
+      if (f) await this._importCustomMachineFile(f);
+    });
+    this.clearCustomMachinesBtnEl?.addEventListener('click', () => {
+      this._clearSavedCustomMachines();
     });
     sr.querySelectorAll('[data-action="ws-import-step"]').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -3275,6 +3478,15 @@ export class ClearNCStudioElement extends HTMLElement {
       this.optionalStopOnToolChange = !this._optionalStopOnToolChange;
     });
     this._syncOptionalStopToggle();
+
+    // First-Article Prove-Out & Safe Restart block toggles (all 4 flavors)
+    this.proveModeBtnEl?.addEventListener('click', () => {
+      this.proveMode = !this.proveMode;
+    });
+    this.safeRestartBtnEl?.addEventListener('click', () => {
+      this.safeRestartBlocks = !this.safeRestartBlocks;
+    });
+    this._syncPostModeToggles();
 
     // Multi-stage single-stage export / resume-from-stage selector
     this.stageExportSelectEl?.addEventListener('change', () => {
@@ -4231,6 +4443,7 @@ export class ClearNCStudioElement extends HTMLElement {
       resolution: 'fast',
       pickup_mode: effectivePickupMode,
       has_probe: effectivePickupMode === 'probe',
+      ...this._buildPostModeFields(),
       ...(mill3Post ? { mill3_post: mill3Post } : {}),
     };
 
@@ -4594,6 +4807,8 @@ export class ClearNCStudioElement extends HTMLElement {
       const ok = await tryWasm();
       if (!ok) await tryHttp();
     }
+
+    await this._restoreSavedCustomMachines();
 
     await wsInitPromise;
     const teamConfig = await teamConfigPromise;
@@ -8724,6 +8939,7 @@ export class ClearNCStudioElement extends HTMLElement {
       resolution: this._resolution,
       pickup_mode: effectivePickupMode,
       has_probe: effectivePickupMode === 'probe',
+      ...this._buildPostModeFields(),
       ...(mill3Post ? { mill3_post: mill3Post } : {}),
       gcode_override: gcodeOverride ?? null,
     });
@@ -15257,6 +15473,276 @@ export class ClearNCStudioElement extends HTMLElement {
     try {
       localStorage.setItem('clearnc-studio-theme', theme);
     } catch (_e) { /* storage disabled */ }
+  }
+
+  /* ===== CUSTOM MACHINE PROFILES (localStorage: clearnc.customMachines.v1) ===== */
+
+  _readSavedCustomMachines() {
+    try {
+      const raw = localStorage.getItem('clearnc.customMachines.v1');
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed.filter((m) => m && typeof m === 'object' && m.id) : [];
+    } catch (_e) {
+      return [];
+    }
+  }
+
+  _writeSavedCustomMachines(list) {
+    try {
+      if (!Array.isArray(list) || list.length === 0) {
+        localStorage.removeItem('clearnc.customMachines.v1');
+      } else {
+        localStorage.setItem('clearnc.customMachines.v1', JSON.stringify(list));
+      }
+    } catch (_e) { /* storage disabled */ }
+    this._syncCustomMachineClearBtn();
+  }
+
+  _syncCustomMachineClearBtn() {
+    if (!this.clearCustomMachinesBtnEl) return;
+    const saved = this._readSavedCustomMachines();
+    this.clearCustomMachinesBtnEl.style.display = saved.length > 0 ? '' : 'none';
+    if (saved.length > 0) {
+      this.clearCustomMachinesBtnEl.textContent = `Clear (${saved.length})`;
+    }
+  }
+
+  _mergeCustomMachinesIntoSchema(profiles) {
+    if (!this.schema || !Array.isArray(profiles) || profiles.length === 0) return;
+    if (!Array.isArray(this.schema.machines)) this.schema.machines = [];
+    if (!this.schema.controllers || typeof this.schema.controllers !== 'object') {
+      this.schema.controllers = {};
+    }
+    for (const p of profiles) {
+      if (!p || !p.id) continue;
+      const idx = this.schema.machines.findIndex((m) => String(m.id).toLowerCase() === String(p.id).toLowerCase());
+      const entry = { ...p, _isCustom: true };
+      if (idx >= 0) this.schema.machines[idx] = entry;
+      else this.schema.machines.push(entry);
+      const fl = p.flavor || 'mill_3axis';
+      if (!Array.isArray(this.schema.controllers[fl])) this.schema.controllers[fl] = [];
+      if (!this.schema.controllers[fl].some((c) => String(c.id).toLowerCase() === String(p.id).toLowerCase())) {
+        this.schema.controllers[fl].push({ id: p.id, name: p.name || p.id, default: false });
+      }
+    }
+  }
+
+  async _restoreSavedCustomMachines() {
+    const saved = this._readSavedCustomMachines();
+    this._syncCustomMachineClearBtn();
+    if (saved.length === 0) return;
+    try {
+      await ClearNCWasm.registerCustomMachine(saved);
+      if (this._backend === 'wasm') {
+        const refreshed = await ClearNCWasm.getSchema({ forceRefresh: true }).catch(() => null);
+        if (refreshed) {
+          this.schema = normalizeSchema(refreshed);
+          this.editor?.setSchema?.(this.schema);
+        }
+      }
+    } catch (_err) {
+      // Gracefully keep profiles visible client-side if loaded WASM predates clearnc_register_custom_machine
+    }
+    this._mergeCustomMachinesIntoSchema(saved);
+    this._syncControllerDropdown();
+  }
+
+  async _importCustomMachineFile(file) {
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      const incoming = Array.isArray(parsed)
+        ? parsed
+        : parsed && Array.isArray(parsed.profile)
+          ? parsed.profile
+          : parsed && parsed.profile && typeof parsed.profile === 'object'
+            ? [parsed.profile]
+            : [parsed];
+      const valid = incoming.filter((p) => p && typeof p === 'object' && p.id);
+      if (valid.length === 0) {
+        throw new Error('JSON must contain a valid MachineProfile with an "id" field.');
+      }
+
+      let wasmRegistered = false;
+      try {
+        await ClearNCWasm.registerCustomMachine(valid);
+        wasmRegistered = true;
+      } catch (regErr) {
+        this._showToast?.(`Saved locally (runtime registration unavailable: ${regErr.message})`, { kind: 'warn' });
+      }
+
+      const existing = this._readSavedCustomMachines();
+      for (const p of valid) {
+        const idx = existing.findIndex((m) => String(m.id).toLowerCase() === String(p.id).toLowerCase());
+        if (idx >= 0) existing[idx] = p;
+        else existing.push(p);
+      }
+      this._writeSavedCustomMachines(existing);
+
+      if (wasmRegistered && this._backend === 'wasm') {
+        const refreshed = await ClearNCWasm.getSchema({ forceRefresh: true }).catch(() => null);
+        if (refreshed) {
+          this.schema = normalizeSchema(refreshed);
+          this.editor?.setSchema?.(this.schema);
+        }
+      }
+      this._mergeCustomMachinesIntoSchema(existing);
+      const first = valid[0];
+      if (first.flavor && first.flavor === (this.programCtx.flavor || 'mill_3axis')) {
+        this._controller = first.id;
+      }
+      this._syncControllerDropdown();
+      if (wasmRegistered) {
+        this._showToast?.(`Imported ${valid.length} custom machine(s): ${first.name || first.id}`, { kind: 'ok' });
+      }
+      if (this._controller === first.id) {
+        this.compileNow();
+      }
+    } catch (err) {
+      this._showToast?.(`Custom machine import failed: ${err?.message || err}`, { kind: 'error' });
+    }
+  }
+
+  _clearSavedCustomMachines() {
+    this._writeSavedCustomMachines([]);
+    this._showToast?.('Cleared saved custom machines. Reload to reset built-in runtime registry.', { kind: 'ok' });
+    this._syncControllerDropdown();
+  }
+
+  /* ===== EXTERNAL G-CODE VERIFIER MODAL ("VERIFY NC") ===== */
+
+  _openVerifyNcModal() {
+    if (!this.verifyNcModalEl) return;
+    if (this.verifyNcControllerEl) {
+      const machines = Array.isArray(this.schema?.machines) ? this.schema.machines : [];
+      const curCtrl = this._getEffectiveController();
+      this.verifyNcControllerEl.innerHTML = machines
+        .map((m) => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.name || m.id)} (${escapeHtml(m.flavor)})</option>`)
+        .join('');
+      if (curCtrl && machines.some((m) => m.id === curCtrl)) {
+        this.verifyNcControllerEl.value = curCtrl;
+      }
+    }
+    this._syncVerifyNcStockInputs();
+    this.verifyNcModalEl.hidden = false;
+    this.verifyNcGcodeEl?.focus();
+  }
+
+  _closeVerifyNcModal() {
+    if (this.verifyNcModalEl) this.verifyNcModalEl.hidden = true;
+  }
+
+  _syncVerifyNcStockInputs() {
+    const form = this.verifyNcStockFormEl?.value || 'block';
+    const isBar = form === 'round_bar';
+    const q = (sel) => this.shadowRoot?.querySelector(sel);
+    const show = (sel, on) => {
+      const el = q(sel);
+      if (el) el.style.display = on ? '' : 'none';
+    };
+    show('[data-el="verify-nc-block-x-wrap"]', !isBar);
+    show('[data-el="verify-nc-block-y-wrap"]', !isBar);
+    show('[data-el="verify-nc-block-z-wrap"]', !isBar);
+    show('[data-el="verify-nc-bar-dia-wrap"]', isBar);
+    show('[data-el="verify-nc-bar-len-wrap"]', isBar);
+  }
+
+  async _runVerifyNcFromModal() {
+    if (!this.verifyNcOutputEl) return;
+    const gcode = this.verifyNcGcodeEl?.value || '';
+    if (!gcode.trim()) {
+      this.verifyNcOutputEl.innerHTML = '<div class="verify-nc-error">Paste or upload G-code before running Verify NC.</div>';
+      return;
+    }
+    const controller = this.verifyNcControllerEl?.value || this._getEffectiveController() || 'fanuc_mill';
+    const flavor = this.verifyNcFlavorEl?.value || 'mill_3axis';
+    const stockForm = this.verifyNcStockFormEl?.value || 'block';
+    const stock = stockForm === 'round_bar'
+      ? {
+          form: 'round_bar',
+          dia: Number(this.verifyNcBarDiaEl?.value) || 50,
+          len: Number(this.verifyNcBarLenEl?.value) || 100,
+        }
+      : {
+          form: 'block',
+          size: [
+            Number(this.verifyNcStockXEl?.value) || 100,
+            Number(this.verifyNcStockYEl?.value) || 80,
+            Number(this.verifyNcStockZEl?.value) || 20,
+          ],
+        };
+
+    let tools = [];
+    const rawTools = (this.verifyNcToolsEl?.value || '').trim();
+    if (rawTools) {
+      try {
+        const parsed = JSON.parse(rawTools);
+        if (!Array.isArray(parsed)) throw new Error('Tools JSON must be an array.');
+        tools = parsed;
+      } catch (err) {
+        this.verifyNcOutputEl.innerHTML = `<div class="verify-nc-error">Invalid Tools JSON: ${escapeHtml(err.message)}</div>`;
+        return;
+      }
+    }
+
+    this.verifyNcOutputEl.innerHTML = '<div class="verify-nc-stat">Running Verify NC…</div>';
+    if (this.verifyNcLoadVizBtnEl) this.verifyNcLoadVizBtnEl.style.display = 'none';
+    this._lastVerifyNcReport = null;
+
+    try {
+      const report = await ClearNCWasm.verifyNc({ gcode, controller, flavor, stock, tools });
+      this._lastVerifyNcReport = report;
+      const ok = Boolean(report?.ok);
+      const issues = Array.isArray(report?.issues) ? report.issues : [];
+      const sim = report?.gcode_simulation || report?.verification?.gcode_simulation || null;
+      if (this.verifyNcLoadVizBtnEl) {
+        this.verifyNcLoadVizBtnEl.style.display = sim ? '' : 'none';
+      }
+      const rows = issues
+        .map((it) => `<tr>
+          <td><code>${escapeHtml(it.code || '')}</code></td>
+          <td>${escapeHtml(String(it.gcode_line ?? it.line ?? '—'))}</td>
+          <td>${escapeHtml(it.message || '')}</td>
+          <td>${escapeHtml(it.hint || '')}</td>
+        </tr>`)
+        .join('');
+      this.verifyNcOutputEl.innerHTML = `
+        <div class="verify-nc-result">
+          <div class="verify-nc-result-head">
+            <span class="verify-nc-badge ${ok ? 'is-pass' : 'is-fail'}">${ok ? 'PASS' : 'FAIL'}</span>
+            <div class="verify-nc-stats">
+              <span class="verify-nc-stat">Replayed Moves: <strong>${escapeHtml(String(report?.replayed_moves ?? 0))}</strong></span>
+              <span class="verify-nc-stat">Modal Errors: <strong>${escapeHtml(String(report?.error_count ?? 0))}</strong></span>
+              <span class="verify-nc-stat">Sim Collisions: <strong>${escapeHtml(String(report?.sim_collisions_total ?? 0))}</strong></span>
+              <span class="verify-nc-stat">Emu Trace Steps: <strong>${escapeHtml(String(report?.emu_steps ?? report?.emulated_blocks ?? 0))}</strong></span>
+            </div>
+          </div>
+          ${issues.length > 0 ? `
+            <div class="verify-nc-table-wrap">
+              <table class="verify-nc-table">
+                <thead><tr><th>Code</th><th>Line</th><th>Message</th><th>Hint</th></tr></thead>
+                <tbody>${rows}</tbody>
+              </table>
+            </div>` : '<div style="font-size:12px;color:var(--green);">No modal, syntax, or simulation issues reported.</div>'}
+        </div>`;
+    } catch (err) {
+      this.verifyNcOutputEl.innerHTML = `<div class="verify-nc-error">${escapeHtml(err?.message || String(err))}</div>`;
+    }
+  }
+
+  _loadVerifyNcSimInVisualizer() {
+    const rep = this._lastVerifyNcReport;
+    const sim = rep?.gcode_simulation || rep?.verification?.gcode_simulation || null;
+    if (!sim || !this.visualizer?.setSimulation) return;
+    this._closeVerifyNcModal();
+    if (typeof this.setTab === 'function') this.setTab('visualize');
+    else if (typeof this._activateTab === 'function') this._activateTab('visualize');
+    this.visualizer.setSimulation(sim, {
+      flavor: rep.flavor || sim.flavor || 'mill_3axis',
+      source: 'verify-nc',
+    });
+    this._showToast?.('Loaded Verify NC replay in 3D Visualizer.', { kind: 'ok' });
   }
 }
 
