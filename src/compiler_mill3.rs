@@ -6180,10 +6180,11 @@ fn compile_mill3_inner(
                                                 min_y = min_y.min(py);
                                                 max_y = max_y.max(py);
                                             }
-                                            let stock_min_x = -sx * 0.5;
-                                            let stock_max_x = sx * 0.5;
-                                            let stock_min_y = -sy * 0.5;
-                                            let stock_max_y = sy * 0.5;
+                                            let eff_vm = visual_margin_mm.max(0.0);
+                                            let stock_min_x = -sx * 0.5 - eff_vm;
+                                            let stock_max_x = sx * 0.5 + eff_vm;
+                                            let stock_min_y = -sy * 0.5 - eff_vm;
+                                            let stock_max_y = sy * 0.5 + eff_vm;
                                             let y_lo = min_y.min(stock_min_y) - tr - 3.0;
                                             let y_hi = max_y.max(stock_max_y) + tr + 3.0;
                                             let x_lo = min_x.min(stock_min_x) - tr - 3.0;
@@ -6202,14 +6203,38 @@ fn compile_mill3_inner(
                                                             }
                                                         })
                                                 })
-                                                .unwrap_or_else(|| (tdia * 0.65).max(1.0));
-                                            let trigger_over = if prof_hem_cfg.is_some()
-                                                || op.fields.contains_key("step_over")
-                                            {
-                                                step_r * 1.10
-                                            } else {
-                                                tdia * 0.75
-                                            };
+                                                .unwrap_or_else(|| {
+                                                    default_outer_profile_step_over_mm(
+                                                        &prog.material,
+                                                        tool,
+                                                        tr,
+                                                    )
+                                                    .max(0.25)
+                                                });
+                                            let trigger_over = step_r * 1.10;
+                                            let cname_str = contour_name.unwrap_or("");
+                                            let ms_stage_mode = op
+                                                .fields
+                                                .get("_ms_stage_mode")
+                                                .and_then(EvalVal::as_str);
+                                            let ms_stage_idx = op
+                                                .fields
+                                                .get("_ms_stage_index")
+                                                .and_then(EvalVal::as_qty)
+                                                .map(|q| q.value.round() as usize);
+                                            let ms_emit_cad_here = op
+                                                .fields
+                                                .get("_ms_emit_cad")
+                                                .and_then(EvalVal::as_bool)
+                                                .unwrap_or(true);
+                                            let is_stage_filtered = op.fields.contains_key("stages")
+                                                || op.fields.contains_key("skip_stages")
+                                                || op.fields.contains_key("_step_stages")
+                                                || op.fields.contains_key("_step_skip_stages");
+                                            let record_global_side = ms_stage_idx.is_none()
+                                                || (ms_stage_mode == Some("split")
+                                                    && ms_emit_cad_here
+                                                    && !is_stage_filtered);
                                             let fin_off = if contour_is_pre_offset(c) { 0.0 } else { offset };
                                             let cam_fin_off = if contour_is_pre_offset(c) { 0.0 } else { tr + leave_w };
                                             let flip_dir = (eff_cut_dir == "conventional") ^ op.transform.is_reflected();
@@ -6403,25 +6428,57 @@ fn compile_mill3_inner(
                                                 };
 
                                                 for run in &runs {
+                                                    let side_name = |s: usize| -> &'static str {
+                                                        match s {
+                                                            0 => "front",
+                                                            1 => "left",
+                                                            2 => "rear",
+                                                            _ => "right",
+                                                        }
+                                                    };
                                                     let mut over = 0.0f64;
+                                                    let mut all_sides_prev = true;
+                                                    let mut max_prev_rem = 0.0f64;
                                                     for &s in run {
-                                                        let side_over = match s {
+                                                        let raw_side_over = match s {
                                                             0 => (min_y - leave_w) - stock_min_y,
                                                             1 => (min_x - leave_w) - stock_min_x,
                                                             2 => stock_max_y - (max_y + leave_w),
                                                             _ => stock_max_x - (max_x + leave_w),
                                                         };
+                                                        let prev_lw = ipw.min_outer_profile_side_cleared_lw(
+                                                            cname_str,
+                                                            side_name(s),
+                                                            ms_stage_idx,
+                                                            z_top,
+                                                            z_bot,
+                                                        );
+                                                        let side_over = match prev_lw {
+                                                            Some(plw) => {
+                                                                let rem = (plw - leave_w).max(0.0);
+                                                                max_prev_rem = max_prev_rem.max(rem);
+                                                                raw_side_over.min(rem)
+                                                            }
+                                                            None => {
+                                                                all_sides_prev = false;
+                                                                raw_side_over
+                                                            }
+                                                        };
                                                         over = over.max(side_over);
                                                     }
                                                     // Also include corner protrusion so square raw stock corners peel smoothly
-                                                    let dx_c = ((stock_max_x - w_cx) - (hx0 - cr0))
-                                                        .max((w_cx - stock_min_x) - (hx0 - cr0))
-                                                        .max(0.0);
-                                                    let dy_c = ((stock_max_y - w_cy) - (hy0 - cr0))
-                                                        .max((w_cy - stock_min_y) - (hy0 - cr0))
-                                                        .max(0.0);
-                                                    let corner_over = (dx_c.hypot(dy_c) - (cr0 + leave_w)).max(0.0);
-                                                    over = over.max(corner_over);
+                                                    if !all_sides_prev {
+                                                        let dx_c = ((stock_max_x - w_cx) - (hx0 - cr0))
+                                                            .max((w_cx - stock_min_x) - (hx0 - cr0))
+                                                            .max(0.0);
+                                                        let dy_c = ((stock_max_y - w_cy) - (hy0 - cr0))
+                                                            .max((w_cy - stock_min_y) - (hy0 - cr0))
+                                                            .max(0.0);
+                                                        let corner_over = (dx_c.hypot(dy_c) - (cr0 + leave_w)).max(0.0);
+                                                        over = over.max(corner_over);
+                                                    } else {
+                                                        over = over.min(max_prev_rem);
+                                                    }
 
                                                     if !contour_is_pre_offset(c) && over > trigger_over {
                                                         let mut offs = Vec::new();
@@ -6437,6 +6494,21 @@ fn compile_mill3_inner(
                                                     }
                                                     let fin_ext = prof_comp_mode != MillCompMode::Controller;
                                                     rings.push((build_rounded_run(run, fin_off, fin_ext), true));
+                                                    if !cname_str.is_empty() && !contour_is_pre_offset(c) {
+                                                        for &s in run {
+                                                            let sn = side_name(s);
+                                                            if let Some(si) = ms_stage_idx {
+                                                                ipw.record_outer_profile_side_cleared(
+                                                                    cname_str, sn, Some(si), leave_w, z_top, z_bot,
+                                                                );
+                                                            }
+                                                            if record_global_side {
+                                                                ipw.record_outer_profile_side_cleared(
+                                                                    cname_str, sn, None, leave_w, z_top, z_bot,
+                                                                );
+                                                            }
+                                                        }
+                                                    }
                                                 }
                                             } else {
                                                 let make_seg = |a: (f64, f64), b: (f64, f64)| -> ContourPath2D {
@@ -6460,9 +6532,20 @@ fn compile_mill3_inner(
                                                         "rear" => stock_max_y - (max_y + leave_w),
                                                         _ => 0.0,
                                                     };
+                                                    let prev_side_lw = ipw.min_outer_profile_side_cleared_lw(
+                                                        cname_str,
+                                                        side,
+                                                        ms_stage_idx,
+                                                        z_top,
+                                                        z_bot,
+                                                    );
+                                                    let eff_raw_over = match prev_side_lw {
+                                                        Some(plw) => raw_over.min((plw - leave_w).max(0.0)),
+                                                        None => raw_over,
+                                                    };
                                                     // Issue #46 Item #2: Honor explicit `radial_stock` (and avoid bogus air pre-passes!)
                                                     let over = explicit_rad_stock
-                                                        .map_or(raw_over, |rs| raw_over.min(rs));
+                                                        .map_or(eff_raw_over, |rs| eff_raw_over.min(rs));
                                                     if !contour_is_pre_offset(c) && over > trigger_over {
                                                         let mut offs = Vec::new();
                                                         let mut off = cam_fin_off + step_r;
@@ -6490,6 +6573,18 @@ fn compile_mill3_inner(
                                                         _ => continue,
                                                     };
                                                     rings.push((fin_path, true));
+                                                    if !cname_str.is_empty() && !contour_is_pre_offset(c) {
+                                                        if let Some(si) = ms_stage_idx {
+                                                            ipw.record_outer_profile_side_cleared(
+                                                                cname_str, side, Some(si), leave_w, z_top, z_bot,
+                                                            );
+                                                        }
+                                                        if record_global_side {
+                                                            ipw.record_outer_profile_side_cleared(
+                                                                cname_str, side, None, leave_w, z_top, z_bot,
+                                                            );
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
@@ -17230,24 +17325,11 @@ fn compute_balanced_z_levels(z_top: f64, z_bot: f64, step_down: f64, force_equal
     levels
 }
 
-#[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
-fn outer_stock_rough_passes(
-    cont: &EvaluatedContour,
-    sx: f64,
-    sy: f64,
-    is_cyl_stock: bool,
-    visual_margin_mm: f64,
-    tr: f64,
-    leave_w: f64,
-    prev_cleared_lw: Option<f64>,
-    op_step_over_mm: Option<f64>,
-    is_hem_mode: bool,
-    transform: &Transform2D,
-    cut_dir: &str,
+fn default_outer_profile_step_over_mm(
     material: &str,
     tool: &HashMap<String, EvalVal>,
-) -> Vec<ContourPath2D> {
+    tr: f64,
+) -> f64 {
     let tdia = tr * 2.0;
     let mech = crate::turning_geom::material_mechanics(material);
     let mat_lower = mech.name.to_ascii_lowercase();
@@ -17268,10 +17350,30 @@ fn outer_stock_rough_passes(
                 (q.value / tdia.max(0.5)).clamp(0.10, 0.80)
             }
         });
+    (tdia * tool_ae_frac.map_or(default_ae_frac, |tf| tf.min(default_ae_frac))).max(0.5)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn outer_stock_rough_passes(
+    cont: &EvaluatedContour,
+    sx: f64,
+    sy: f64,
+    is_cyl_stock: bool,
+    visual_margin_mm: f64,
+    tr: f64,
+    leave_w: f64,
+    prev_cleared_lw: Option<f64>,
+    op_step_over_mm: Option<f64>,
+    is_hem_mode: bool,
+    transform: &Transform2D,
+    cut_dir: &str,
+    material: &str,
+    tool: &HashMap<String, EvalVal>,
+) -> Vec<ContourPath2D> {
     let max_ae = if let Some(ae) = op_step_over_mm {
         ae.max(0.25)
     } else {
-        (tdia * tool_ae_frac.map_or(default_ae_frac, |tf| tf.min(default_ae_frac))).max(0.5)
+        default_outer_profile_step_over_mm(material, tool, tr)
     };
     let final_off = tr + leave_w;
 

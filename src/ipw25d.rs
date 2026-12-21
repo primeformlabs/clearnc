@@ -212,6 +212,7 @@ pub struct LiveIpw25D {
 
     // Unified analytical cleared-region ledger
     outer_profile_cleared: HashMap<(String, Option<usize>), Vec<(f64, f64, f64)>>,
+    outer_profile_side_cleared: HashMap<(String, String, Option<usize>), Vec<(f64, f64, f64)>>,
     stage_pocket_cleared_segs: HashMap<(String, [i64; 7], usize), Vec<StagePocketClearedZone>>,
     trimmed_face_rim: Option<((f64, f64, f64, f64), f64)>,
     rest_stock: RestStock2D,
@@ -307,6 +308,7 @@ impl LiveIpw25D {
             min_z_bottom,
             heights: vec![init_q; nx * ny],
             outer_profile_cleared: HashMap::new(),
+            outer_profile_side_cleared: HashMap::new(),
             stage_pocket_cleared_segs: HashMap::new(),
             trimmed_face_rim: None,
             rest_stock: RestStock2D::new(),
@@ -330,6 +332,7 @@ impl LiveIpw25D {
             min_z_bottom: self.min_z_bottom,
             heights: self.heights.clone(),
             outer_profile_cleared: HashMap::new(),
+            outer_profile_side_cleared: HashMap::new(),
             stage_pocket_cleared_segs: HashMap::new(),
             trimmed_face_rim: self.trimmed_face_rim,
             rest_stock: RestStock2D::new(),
@@ -875,6 +878,23 @@ impl LiveIpw25D {
             .push((leave_w, z_top, z_bot));
     }
 
+    /// Record a completed partial-side `profile_outside` pass `(leave_w, z_top, z_bot)` for
+    /// `(contour, side, stage)` where `side` is `"front"`, `"left"`, `"rear"`, or `"right"`.
+    pub fn record_outer_profile_side_cleared(
+        &mut self,
+        contour: &str,
+        side: &str,
+        stage: Option<usize>,
+        leave_w: f64,
+        z_top: f64,
+        z_bot: f64,
+    ) {
+        self.outer_profile_side_cleared
+            .entry((contour.to_string(), side.to_string(), stage))
+            .or_default()
+            .push((leave_w, z_top, z_bot));
+    }
+
     /// Exact check whether prior `profile_outside` clearing on `contour` (globally or in `stage`)
     /// already cleared the trimmed face rim down from `rim_z_top` to `z_bot`.
     pub fn outer_profile_cleared_covers_rim(
@@ -919,6 +939,54 @@ impl LiveIpw25D {
                 combined.extend_from_slice(h);
             }
         }
+        Self::min_lw_covering_z(&combined, z_top, z_bot)
+    }
+
+    /// Compute the minimum `leave_wall` already cleared across the full Z interval `[z_bot, z_top]`
+    /// on `side` (`"front"`, `"left"`, `"rear"`, `"right"`) of `contour`, consulting both per-side
+    /// records and full-perimeter `outer_profile_cleared` records.
+    pub fn min_outer_profile_side_cleared_lw(
+        &self,
+        contour: &str,
+        side: &str,
+        stage: Option<usize>,
+        z_top: f64,
+        z_bot: f64,
+    ) -> Option<f64> {
+        if contour.is_empty() {
+            return None;
+        }
+        let mut combined: Vec<(f64, f64, f64)> = Vec::new();
+        if let Some(h) = self.outer_profile_cleared.get(&(contour.to_string(), None)) {
+            combined.extend_from_slice(h);
+        }
+        if let Some(si) = stage {
+            if let Some(h) = self.outer_profile_cleared.get(&(contour.to_string(), Some(si))) {
+                combined.extend_from_slice(h);
+            }
+        }
+        if let Some(h) = self
+            .outer_profile_side_cleared
+            .get(&(contour.to_string(), side.to_string(), None))
+        {
+            combined.extend_from_slice(h);
+        }
+        if let Some(si) = stage {
+            if let Some(h) = self
+                .outer_profile_side_cleared
+                .get(&(contour.to_string(), side.to_string(), Some(si)))
+            {
+                combined.extend_from_slice(h);
+            }
+        }
+        Self::min_lw_covering_z(&combined, z_top, z_bot)
+    }
+
+    fn min_lw_covering_z(
+        combined: &[(f64, f64, f64)],
+        z_top: f64,
+        z_bot: f64,
+    ) -> Option<f64> {
         if combined.is_empty() {
             return None;
         }

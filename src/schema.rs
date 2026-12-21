@@ -1552,6 +1552,7 @@ pub fn build_schema() -> ClearncSchema {
                 p("pickup", "ident", false, Some("edge_finder"), "rough_visual", "Datum pickup mode: standard edge_finder/probe, or rough_visual for fast eyeballed Op 1 corner setup on generous raw stock", &["edge_finder", "probe", "rough_visual"]),
                 p("visual_margin", "mm", false, Some("3.0mm"), "3.0mm", "Visual corner pickup tolerance margin (mm) when pickup: rough_visual — verified against stock allowance and added to clamp clearance & outer roughing approach", &[]),
                 p("pre_machined", "bool | ident | ident[]", false, None, "[left, front]", "Optional setup-local override declaring already-machined faces in local setup axes (true/all, xy/sides, or list: left, right, front, rear, top, bottom)", &["all", "[left, front]", "xy", "left", "right", "front", "rear", "top", "bottom"]),
+                p("part_ref", "ident", false, None, "outer_rect", "Single-setup finished-wall contour reference (mill_3axis): resolves part_left/part_right/part_front/part_rear (and corner: ...) to this contour's XY bounds in stock-center space and emits raw-to-finished pickup offsets in the G-code header", &[]),
             ],
         ),
         op(
