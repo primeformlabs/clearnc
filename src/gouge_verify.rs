@@ -530,6 +530,32 @@ fn xy_tuple(v: Option<&EvalVal>) -> Option<(f64, f64)> {
 /// - Positive (`> 0`): strictly INSIDE the contour
 /// - Negative (`< 0`): strictly OUTSIDE the contour
 /// - `0`: on the contour boundary
+/// Signed distance to an inside-milled contour (`pocket`, `rest_pocket`, or `profile_inside`),
+/// accounting for open stock edges on pocket boundaries so open-air entry/sweep moves do not
+/// falsely lose to a closed `profile_inside` op sharing the same boundary in a step.
+fn inside_contour_wall_signed_dist(
+    prog: &ExpandedProgram,
+    setup_idx: usize,
+    op: &ExpandedOp,
+    pt: (f64, f64),
+    cont: &EvaluatedContour,
+    tool_r: f64,
+) -> Option<f64> {
+    if matches!(op.kind.as_str(), "pocket" | "rest_pocket") {
+        if let Some(st) = prog.setups.iter().find(|s| s.index == setup_idx) {
+            return crate::adaptive_mill::pocket_wall_signed_dist(
+                prog,
+                st,
+                op,
+                pt,
+                cont,
+                tool_r * 2.0,
+            );
+        }
+    }
+    signed_dist_contour(pt, cont, &op.transform)
+}
+
 pub fn signed_dist_contour(
     world_pt: (f64, f64),
     cont: &EvaluatedContour,
@@ -610,6 +636,13 @@ pub fn signed_dist_contour(
             _ => continue,
         };
         best = Some(best.map_or(sd, |b| b.max(sd)));
+    }
+    if best.is_none() {
+        if let Some(poly) = crate::geom2d::contour_to_polygon(cont) {
+            if poly.len() >= 3 {
+                return Some(signed_dist_polygon((lx, ly), &poly));
+            }
+        }
     }
     best
 }
@@ -2802,7 +2835,7 @@ fn replay_mill3_gcode_gouges(
                                                 .get(fname)
                                                 .and_then(EvalVal::as_str)
                                                 .and_then(|n| prog.contours.get(n))
-                                                .and_then(|c| signed_dist_contour((sx, sy), c, &o.transform))
+                                                .and_then(|c| inside_contour_wall_signed_dist(prog, setup_idx, o, (sx, sy), c, tool_r))
                                                 .unwrap_or(f64::NEG_INFINITY)
                                         };
                                         get_sd(a).total_cmp(&get_sd(b))
@@ -2811,15 +2844,7 @@ fn replay_mill3_gcode_gouges(
                                     let fname = if op.kind == "profile_inside" { "contour" } else { "boundary" };
                                     if let Some(bname) = op.fields.get(fname).and_then(EvalVal::as_str) {
                                         if let Some(bcont) = prog.contours.get(bname) {
-                                            let sd_opt = if matches!(op.kind.as_str(), "pocket" | "rest_pocket") {
-                                                if let Some(st) = prog.setups.iter().find(|s| s.index == setup_idx) {
-                                                    crate::adaptive_mill::pocket_wall_signed_dist(prog, st, op, (sx, sy), bcont, tool_r * 2.0)
-                                                } else {
-                                                    signed_dist_contour((sx, sy), bcont, &op.transform)
-                                                }
-                                            } else {
-                                                signed_dist_contour((sx, sy), bcont, &op.transform)
-                                            };
+                                            let sd_opt = inside_contour_wall_signed_dist(prog, setup_idx, op, (sx, sy), bcont, tool_r);
                                             if let Some(sd) = sd_opt {
                                                 let gouge = req_clear - sd;
                                                 if gouge > GOUGE_TOL_MM {
@@ -3622,7 +3647,7 @@ fn replay_tilted_milling_gcode_gouges(
                                                     .get(fname)
                                                     .and_then(EvalVal::as_str)
                                                     .and_then(|n| prog.contours.get(n))
-                                                    .and_then(|c| signed_dist_contour((sx, sy), c, &o.transform))
+                                                    .and_then(|c| inside_contour_wall_signed_dist(prog, setup_idx, o, (sx, sy), c, tool_r))
                                                     .unwrap_or(f64::NEG_INFINITY)
                                             };
                                             get_sd(a).total_cmp(&get_sd(b))
@@ -3631,15 +3656,7 @@ fn replay_tilted_milling_gcode_gouges(
                                         let fname = if op.kind == "profile_inside" { "contour" } else { "boundary" };
                                         if let Some(bname) = op.fields.get(fname).and_then(EvalVal::as_str) {
                                             if let Some(bcont) = prog.contours.get(bname) {
-                                                let sd_opt = if matches!(op.kind.as_str(), "pocket" | "rest_pocket") {
-                                                    if let Some(st) = prog.setups.iter().find(|s| s.index == setup_idx) {
-                                                        crate::adaptive_mill::pocket_wall_signed_dist(prog, st, op, (sx, sy), bcont, tool_r * 2.0)
-                                                    } else {
-                                                        signed_dist_contour((sx, sy), bcont, &op.transform)
-                                                    }
-                                                } else {
-                                                    signed_dist_contour((sx, sy), bcont, &op.transform)
-                                                };
+                                                let sd_opt = inside_contour_wall_signed_dist(prog, setup_idx, op, (sx, sy), bcont, tool_r);
                                                 if let Some(sd) = sd_opt {
                                                     let gouge = req_clear - sd;
                                                     if gouge > GOUGE_TOL_MM {
