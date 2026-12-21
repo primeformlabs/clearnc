@@ -67,6 +67,8 @@ struct CompileReq {
     #[serde(default)]
     safe_restart_blocks: Option<bool>,
     #[serde(default)]
+    include_tape_percent: Option<bool>,
+    #[serde(default)]
     tool_setup: Option<ToolSetupOptions>,
 }
 
@@ -201,6 +203,9 @@ pub fn compile_json(input: &[u8]) -> Result<Vec<u8>, String> {
     if let Some(sr) = req.safe_restart_blocks {
         mill3_post.safe_restart_blocks = sr;
     }
+    if req.include_tape_percent.is_some() {
+        mill3_post.include_tape_percent = req.include_tape_percent;
+    }
     let mut opts = CompileOptions {
         controller: req
             .controller
@@ -227,6 +232,13 @@ pub fn compile_json(input: &[u8]) -> Result<Vec<u8>, String> {
         opts.lathe_post.safe_restart = sr;
         opts.mill5_post.safe_restart = sr;
         opts.millturn_post.safe_restart = sr;
+    }
+    let eff_tape_pct = req
+        .include_tape_percent
+        .or(opts.mill3_post.include_tape_percent);
+    if eff_tape_pct.is_some() {
+        opts.mill5_post.include_tape_percent = eff_tape_pct;
+        opts.tool_setup.include_tape_percent = eff_tape_pct;
     }
     let res = compile_program_with_config_and_pickup(
         &req.source,

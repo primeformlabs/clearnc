@@ -61,6 +61,23 @@ impl ControllerDialect {
         }
     }
 
+    /// Whether this controller dialect expects leading/trailing `%` tape framing by default.
+    ///
+    /// Mitsubishi M80/M80V memory `.NC` programs (`M01:\PRG2\USER\`) treat `%` as End-Of-Record (EOR),
+    /// so a leading `%` line raises `P36` ("EOR has been read during tape and memory mode").
+    /// Siemens SINUMERIK (`%_N_..._MPF`) and Okuma OSP (`$...MIN%`) use their own headers.
+    pub fn default_include_tape_percent(&self) -> bool {
+        !matches!(
+            self,
+            Self::MitsubishiM80 | Self::Siemens840d | Self::OkumaOsp
+        )
+    }
+
+    /// Resolve whether `%` tape framing should be emitted given an optional explicit override.
+    pub fn resolve_include_tape_percent(&self, override_opt: Option<bool>) -> bool {
+        override_opt.unwrap_or_else(|| self.default_include_tape_percent())
+    }
+
     pub fn display_name(&self) -> &'static str {
         match self {
             Self::MitsubishiM80 => "Mitsubishi M80 ISO",

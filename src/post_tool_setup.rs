@@ -944,6 +944,7 @@ pub fn generate_tool_setup_gcode(
         }
     };
 
+    let emit_tape_percent = dialect.resolve_include_tape_percent(tool_setup.include_tape_percent);
     let mut lines: Vec<String> = Vec::new();
 
     // 1. Dialect-native program header
@@ -993,7 +994,9 @@ pub fn generate_tool_setup_gcode(
             }
         }
         ControllerDialect::HaasNgc => {
-            lines.push("%".into());
+            if emit_tape_percent {
+                lines.push("%".into());
+            }
             lines.push(format!(
                 "O{setup_num:05} ({} TOOL SETUP)",
                 sanitize_comment(&prog.name)
@@ -1019,7 +1022,9 @@ pub fn generate_tool_setup_gcode(
             }
         }
         _ => {
-            lines.push("%".into());
+            if emit_tape_percent {
+                lines.push("%".into());
+            }
             lines.push(format!(
                 "O{setup_num:04} ({} TOOL SETUP)",
                 sanitize_comment(&prog.name)
@@ -2396,7 +2401,9 @@ pub fn generate_tool_setup_gcode(
         }
         _ => {
             lines.push("M30".into());
-            lines.push("%".into());
+            if emit_tape_percent {
+                lines.push("%".into());
+            }
         }
     }
 

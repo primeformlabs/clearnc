@@ -524,6 +524,7 @@ pub fn post_mill5_with_options(
         .collect();
 
     let emit_safe_restart = opts.safe_restart || opts.prove_mode;
+    let emit_tape_percent = machine.dialect.resolve_include_tape_percent(opts.include_tape_percent);
 
     let mut out_files = BTreeMap::new();
     let mut entries = Vec::new();
@@ -555,7 +556,9 @@ pub fn post_mill5_with_options(
             lines.push("TRAFOOF".into());
             lines.push("CYCLE800()".into());
         } else if is_haas {
-            lines.push("%".into());
+            if emit_tape_percent {
+                lines.push("%".into());
+            }
             lines.push(format!(
                 "O{prog_no:05} ({} - {})",
                 comment(&plan.program_name),
@@ -611,7 +614,9 @@ pub fn post_mill5_with_options(
             lines.push("CALL OO88 (CANCEL 3D COORDINATE CONVERSION)".into());
             lines.push("G30 P1".into());
         } else {
-            lines.push("%".into());
+            if emit_tape_percent {
+                lines.push("%".into());
+            }
             lines.push(format!(
                 "O{prog_no:04} ({} - {})",
                 comment(&plan.program_name),
@@ -2234,7 +2239,9 @@ pub fn post_mill5_with_options(
                 lines.push(hook.clone());
             }
             lines.push("M30".into());
-            lines.push("%".into());
+            if emit_tape_percent {
+                lines.push("%".into());
+            }
         } else if is_okuma {
             lines.push("M05".into());
             lines.push("G53 (CANCEL TOOL LENGTH OFFSET)".into());
@@ -2267,7 +2274,9 @@ pub fn post_mill5_with_options(
                 lines.push(hook.clone());
             }
             lines.push("M30".into());
-            lines.push("%".into());
+            if emit_tape_percent {
+                lines.push("%".into());
+            }
         }
 
         sanitize_lines_in_place(&mut lines, machine.dialect);

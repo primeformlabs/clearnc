@@ -922,6 +922,7 @@ export class ClearNCStudioElement extends HTMLElement {
     this._lastExactSessionReq = null;
     this._proveMode = null;
     this._safeRestartBlocks = null;
+    this._includeTapePercent = null;
     this._preserveVizResOnNextFlush = false;
     this._compileState = 'idle'; // 'idle' | 'pending' | 'compiling'
     this._statusText = 'Ready';
@@ -1275,6 +1276,31 @@ export class ClearNCStudioElement extends HTMLElement {
     this._syncPostModeToggles();
     this.compileNow();
   }
+  _defaultIncludeTapePercent() {
+    const m = this._getActiveMachineProfile?.();
+    const dialect = String(m?.dialect || this._controller || '').toLowerCase();
+    if (!dialect) return false;
+    if (
+      dialect.includes('mitsubishi') ||
+      dialect.includes('m80') ||
+      dialect.includes('siemens') ||
+      dialect.includes('okuma')
+    ) {
+      return false;
+    }
+    return true;
+  }
+  get includeTapePercent() {
+    return this._includeTapePercent !== null
+      ? Boolean(this._includeTapePercent)
+      : this._defaultIncludeTapePercent();
+  }
+  set includeTapePercent(val) {
+    const next = Boolean(val);
+    this._includeTapePercent = next === this._defaultIncludeTapePercent() ? null : next;
+    this._syncPostModeToggles();
+    this.compileNow();
+  }
   _buildPostModeFields() {
     const out = {};
     if (this._proveMode !== null && this._proveMode !== undefined) {
@@ -1283,11 +1309,22 @@ export class ClearNCStudioElement extends HTMLElement {
     if (this._safeRestartBlocks !== null && this._safeRestartBlocks !== undefined) {
       out.safe_restart_blocks = Boolean(this._safeRestartBlocks);
     }
+    if (this._includeTapePercent !== null && this._includeTapePercent !== undefined) {
+      out.include_tape_percent = Boolean(this._includeTapePercent);
+    }
     return out;
   }
   _syncPostModeToggles() {
     const proveOn = Boolean(this._proveMode);
     const srOn = this._safeRestartBlocks !== null ? Boolean(this._safeRestartBlocks) : proveOn;
+    const tapeOn = this.includeTapePercent;
+    const flavor = this.programCtx?.flavor || 'mill_3axis';
+    const m = this._getActiveMachineProfile?.();
+    const dialect = String(m?.dialect || this._controller || '').toLowerCase();
+    const tapeApplicable =
+      (flavor === 'mill_3axis' || flavor === 'mill_5axis') &&
+      !dialect.includes('siemens') &&
+      !dialect.includes('okuma');
     if (this.proveModeBtnEl) {
       this.proveModeBtnEl.classList.toggle('active', proveOn);
       this.proveModeBtnEl.setAttribute('aria-pressed', proveOn ? 'true' : 'false');
@@ -1295,6 +1332,11 @@ export class ClearNCStudioElement extends HTMLElement {
     if (this.safeRestartBtnEl) {
       this.safeRestartBtnEl.classList.toggle('active', srOn);
       this.safeRestartBtnEl.setAttribute('aria-pressed', srOn ? 'true' : 'false');
+    }
+    if (this.tapePercentBtnEl) {
+      this.tapePercentBtnEl.hidden = !tapeApplicable;
+      this.tapePercentBtnEl.classList.toggle('active', tapeOn);
+      this.tapePercentBtnEl.setAttribute('aria-pressed', tapeOn ? 'true' : 'false');
     }
   }
   _buildMill3PostOptions() {
@@ -1307,6 +1349,9 @@ export class ClearNCStudioElement extends HTMLElement {
     }
     if (this._safeRestartBlocks !== null && this._safeRestartBlocks !== undefined) {
       opts.safe_restart_blocks = Boolean(this._safeRestartBlocks);
+    }
+    if (this._includeTapePercent !== null && this._includeTapePercent !== undefined) {
+      opts.include_tape_percent = Boolean(this._includeTapePercent);
     }
     if (this._stageExportFilter && this._stageExportFilter !== 'all') {
       if (this._stageExportFilter.startsWith('only:')) {
@@ -2515,6 +2560,7 @@ export class ClearNCStudioElement extends HTMLElement {
                     <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
                       <button type="button" class="btn gcode-post-toggle" data-action="toggle-prove-mode" aria-pressed="false" title="First-Article Prove-Out mode (all 4 flavors: mill_3axis, lathe, mill_5axis, mill_turn)">Prove-Out</button>
                       <button type="button" class="btn gcode-post-toggle" data-action="toggle-safe-restart" aria-pressed="false" title="Emit safe mid-program restart headers on every tool/op block (all 4 flavors)">Safe Restart</button>
+                      <button type="button" class="btn gcode-post-toggle" data-action="toggle-tape-percent" aria-pressed="false" title="Wrap G-code with % tape framing (OFF by default on Mitsubishi M80/M80V memory .NC to prevent P36 EOR alarm; enable only for RS-232 serial transfer)">Tape %</button>
                       <button type="button" class="btn" data-action="copy-gcode">Copy</button>
                       <button type="button" class="btn" data-action="download-gcode">Download .nc</button>
                     </div>
@@ -2879,6 +2925,7 @@ export class ClearNCStudioElement extends HTMLElement {
     this.optStopBtnEl = q('[data-action="toggle-opt-stop"]');
     this.proveModeBtnEl = q('[data-action="toggle-prove-mode"]');
     this.safeRestartBtnEl = q('[data-action="toggle-safe-restart"]');
+    this.tapePercentBtnEl = q('[data-action="toggle-tape-percent"]');
     this.importCustomMachineInputEl = q('[data-el="import-custom-machine-input"]');
     this.clearCustomMachinesBtnEl = q('[data-el="clear-custom-machines-btn"]');
     this.verifyNcModalEl = q('[data-el="verify-nc-modal"]');
@@ -3488,6 +3535,9 @@ export class ClearNCStudioElement extends HTMLElement {
     });
     this.safeRestartBtnEl?.addEventListener('click', () => {
       this.safeRestartBlocks = !this.safeRestartBlocks;
+    });
+    this.tapePercentBtnEl?.addEventListener('click', () => {
+      this.includeTapePercent = !this.includeTapePercent;
     });
     this._syncPostModeToggles();
 
@@ -5255,6 +5305,7 @@ export class ClearNCStudioElement extends HTMLElement {
       this._controller = id;
       this.controllerSelectEl.value = id;
       this._renderMachinePickerButton();
+      this._syncPostModeToggles?.();
       this._setMachinePickerOpen(false);
       this._persistActiveFileMeta();
       this.compileNow();
