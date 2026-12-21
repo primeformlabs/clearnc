@@ -1,24 +1,24 @@
 {
   "name": "clearnc-embed-viewer",
-  "version": "0.29.0",
-  "tag": "v0.29.0",
-  "engine_version": "0.29.0",
-  "wasm_sha256": "cb869b0900a844672d76c8149749cb0874ab6bcc94334c9534cf7cc6d43d1351",
+  "version": "0.29.1",
+  "tag": "v0.29.1",
+  "engine_version": "0.29.1",
+  "wasm_sha256": "73ab31610f9fd74d8131b202310e924261501e18b3a0b064a1566ee40a0a98f6",
   "cache_control": "public, max-age=31536000, immutable",
   "entry": {
-    "visualizer": "./clearnc-visualizer.js?v=0.29.0",
-    "wasm": "./clearnc-wasm.js?v=0.29.0",
-    "worker": "./clearnc-compiler-worker.js?v=0.29.0",
-    "styles": "./clearnc-styles.js?v=0.29.0"
+    "visualizer": "./clearnc-visualizer.js?v=0.29.1",
+    "wasm": "./clearnc-wasm.js?v=0.29.1",
+    "worker": "./clearnc-compiler-worker.js?v=0.29.1",
+    "styles": "./clearnc-styles.js?v=0.29.1"
   },
   "files": {
     "clearnc.wasm": {
-      "bytes": 7307007,
-      "sha256": "cb869b0900a844672d76c8149749cb0874ab6bcc94334c9534cf7cc6d43d1351"
+      "bytes": 7309183,
+      "sha256": "73ab31610f9fd74d8131b202310e924261501e18b3a0b064a1566ee40a0a98f6"
     },
     "clearnc-wasm.js": {
       "bytes": 45082,
-      "sha256": "0b97f6ee7975a4e29293f5ae3eb43f48ccc9106cd89cf5f0b57aa3faca09c6e7"
+      "sha256": "1d99417a52a7a9c959fcddfbb0d78c5b7427a76e8e41a23769b56dcb64bb1471"
     },
     "clearnc-compiler-worker.js": {
       "bytes": 27716,
@@ -26,7 +26,7 @@
     },
     "clearnc-visualizer.js": {
       "bytes": 715758,
-      "sha256": "0dcdb9d8dabb0bff665bfe0d165c6d28af6f60f4f84b3b311507a8a14a553688"
+      "sha256": "434140c97d15d898dbbcc18fcd2e5b31fb7f948cdbb15348f443272f3fcbca87"
     },
     "clearnc-cad.js": {
       "bytes": 162537,
@@ -42,7 +42,7 @@
     },
     "clearnc-measure.js": {
       "bytes": 183931,
-      "sha256": "113c81791ace035f80925fa7d09c429f9c826ee4cb9f7d054c2e1d587c18a3b3"
+      "sha256": "718bbf8e632bb70ea5b544a6d3a3fc85f40ff93f00a00931674a026ea3376a66"
     },
     "clearnc-styles.js": {
       "bytes": 353477,

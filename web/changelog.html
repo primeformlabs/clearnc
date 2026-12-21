@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.29.0" />
+  <link rel="stylesheet" href="./landing.css?v=0.29.1" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.29.0</span>
+        <span class="brand-tag">v0.29.1</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.29.0
+            Release Notes &middot; ClearNC v0.29.1
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -83,7 +83,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 81 of 81 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 82 of 82 releases</span>
         </div>
       </div>
     </section>
@@ -125,8 +125,37 @@
           </article>
           -->
 
-          <!-- ===== v0.29.0 (LATEST): Full 4-Flavor Studio & External NC Verification, Explicit Toolpath Gouge Checks, Lean 4 Tool-Setup Certification, Fast-Path All-Flavor Sim & Lathe Chuck-Grip Audit ===== -->
-          <article id="v0.29.0" class="release-entry latest" data-categories="5axis language gcode sim">
+          <!-- ===== v0.29.1 (LATEST): Mitsubishi M80 % Tape-Wrapper Fix + Tape % Toggle & Full Path/Polygon Pocket Clearing ===== -->
+          <article id="v0.29.1" class="release-entry latest" data-categories="5axis language gcode sim">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.29.1" target="_blank" rel="noopener noreferrer">v0.29.1</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 21, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-gcode">M80 &amp; Tape %</span>
+                <span class="release-tag tag-language">Adaptive Pockets</span>
+                <span class="release-tag tag-5axis">3X &amp; 5X Parity</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Patch Release &middot; Shop-Floor Controller Compatibility &amp; Adaptive Pocket Correctness</span>
+                  <h2>Mitsubishi M80 P36 EOR Fix with Opt-In <code>Tape %</code> Toggle &amp; Full Interior Clearing for Path/Polygon Pockets</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge improved">Improved</span><span><strong>Mitsubishi M80/M80V <code>P36</code> EOR Prevention &amp; Opt-In <code>Tape %</code> Toggle (#94):</strong> Omits leading/trailing <code>%</code> tape-framing lines by default on Mitsubishi M80/M80V (starting directly at <code>Oxxxx</code> and ending at <code>M30</code>) across 3-axis milling, 5-axis milling, soft-jaw subprograms, and tool-setup programs so memory-mode <code>.NC</code> loads no longer trigger <code>P36</code> alarms. Fanuc, Haas, Mazak, Syntec, and Brother remain unchanged, and ClearNC Studio adds a smart-defaulted <strong>Tape %</strong> toggle for legacy RS-232 serial transfers.</span></li>
+                <li><span class="change-badge improved">Improved</span><span><strong>Full Interior Clearing for Path &amp; Polyline Pockets (#95):</strong> Adds polygon fallback geometry evaluation for <code>start</code>/<code>line</code>/<code>arc</code> and polyline contours so adaptive roughing generates complete interior peel passes instead of perimeter-only wall cleanup. Also resolves open-pocket vs. shared-boundary <code>profile_inside</code> tie-breaking across both 3-axis and 5-axis replay so valid air-entry moves never trigger false closed-wall gouge errors.</span></li>
+                <li><span class="change-badge verified">Verified</span><span>All 207 Rust core tests, M80 tape-percent &amp; golden controller regression tests, path/polygon pocket clearing &amp; adaptive clearing suites, controller compliance, embed viewer, Studio web checks across 55 machines, and 65/65 Node + Cloudflare team tests passed on <code>v0.29.1</code>.</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html">Open ClearNC Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.29.0: Full 4-Flavor Studio & External NC Verification, Explicit Toolpath Gouge Checks, Lean 4 Tool-Setup Certification, Fast-Path All-Flavor Sim & Lathe Chuck-Grip Audit ===== -->
+          <article id="v0.29.0" class="release-entry" data-categories="5axis language gcode sim">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.29.0" target="_blank" rel="noopener noreferrer">v0.29.0</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 21, 2026</span>
@@ -3177,7 +3206,7 @@
           <span class="brand">
             <span>ClearNC</span>
           </span>
-          <span>v0.29.0 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
+          <span>v0.29.1 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
         </div>
 
         <div class="footer-links">
@@ -3192,6 +3221,6 @@
     </div>
   </footer>
 
-  <script src="./landing.js?v=0.29.0"></script>
+  <script src="./landing.js?v=0.29.1"></script>
 </body>
 </html>
