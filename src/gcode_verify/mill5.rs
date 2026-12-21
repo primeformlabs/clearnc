@@ -2171,6 +2171,7 @@ pub(crate) fn verify_mill5_gcode_with_plan_sim(
             soft_jaw: None,
             flipped: false,
             setup_pause: None,
+            engagement_opt: None,
             moves: sim_moves,
         });
 

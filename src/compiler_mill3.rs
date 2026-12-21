@@ -498,6 +498,7 @@ fn compile_mill3_inner(
         }
 
         let mut moves = Vec::new();
+        let mut setup_engagement_stats = setup_opt::EngagementModulationStats::default();
         let mut active_tool: Option<String> = None;
         let mut at_z_home = true;
         let mut last_spindle_rpm: Option<f64> = None;
@@ -8973,7 +8974,7 @@ fn compile_mill3_inner(
                             .unwrap_or(true);
                         let max_feed = q_opt(op.fields.get("max_feed"))
                             .unwrap_or_else(|| (feed * 1.5).max(feed));
-                        let _stats = setup_opt::modulate_engagement_feeds(
+                        let stats = setup_opt::modulate_engagement_feeds(
                             &mut moves[op_moves_start..],
                             &ipw,
                             op_tdia,
@@ -8981,6 +8982,7 @@ fn compile_mill3_inner(
                             max_feed,
                             allow_rct,
                         );
+                        setup_engagement_stats.accumulate(&stats);
                     }
                 }
 
@@ -9484,6 +9486,8 @@ fn compile_mill3_inner(
             soft_jaw,
             flipped: false,
             setup_pause: None,
+            engagement_opt: (setup_engagement_stats.cutting_moves_evaluated > 0)
+                .then_some(setup_engagement_stats),
             moves,
         });
         if capture_ipw {

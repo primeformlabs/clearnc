@@ -190,6 +190,12 @@ pub struct ProcessHealthReport {
     /// Proactive cumulative tool-life / cut-distance advisories for work-hardening & abrasive alloys.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_life_advisories: Vec<ToolLifeAdvisory>,
+    /// Aggregated IPW engagement feed modulation telemetry when `engagement_feed_opt` ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engagement_opt: Option<crate::setup_opt::EngagementModulationStats>,
+    /// Concise human-readable summary note when `engagement_opt` is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engagement_opt_summary: Option<String>,
 }
 
 /// Real constant-torque / constant-power spindle output envelope.
@@ -977,6 +983,27 @@ pub fn evaluate_process_health(
 
     let tool_life_advisories = compute_tool_life_advisories(prog, fam, plan, &ops);
 
+    let mut engagement_agg = crate::setup_opt::EngagementModulationStats::default();
+    if let Some(p) = plan {
+        for s in &p.setups {
+            if let Some(ref eo) = s.engagement_opt {
+                engagement_agg.accumulate(eo);
+            }
+        }
+    }
+    let engagement_opt = (engagement_agg.cutting_moves_evaluated > 0).then_some(engagement_agg);
+    let engagement_opt_summary = engagement_opt.as_ref().map(|eo| {
+        format!(
+            "Engagement feed modulation: {} moves evaluated ({} decelerated, {} RCT-boosted, scale {:.2}x-{:.2}x, peak ae {:.2}mm)",
+            eo.cutting_moves_evaluated,
+            eo.moves_decelerated,
+            eo.moves_boosted_rct,
+            eo.min_feed_scale,
+            eo.max_feed_scale,
+            eo.peak_engagement_mm
+        )
+    });
+
     ProcessHealthReport {
         flavor: prog.flavor.clone(),
         material_input: prog.material.clone(),
@@ -994,6 +1021,8 @@ pub fn evaluate_process_health(
         peak_deflection_um: round1(peak_deflection_um),
         ops,
         tool_life_advisories,
+        engagement_opt,
+        engagement_opt_summary,
     }
 }
 

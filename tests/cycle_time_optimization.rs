@@ -67,6 +67,7 @@ fn cycle_time_estimator_computes_true_360_circle_and_helical_arc_lengths() {
             soft_jaw: None,
             flipped: false,
             setup_pause: None,
+            engagement_opt: None,
             moves: vec![
                 Move {
                     kind: "rapid".into(),

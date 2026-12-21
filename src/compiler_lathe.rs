@@ -2571,6 +2571,7 @@ pub fn compile_lathe_with_options(
             soft_jaw: None,
             flipped,
             setup_pause,
+            engagement_opt: None,
             moves,
         });
     }

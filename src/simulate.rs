@@ -1107,11 +1107,13 @@ impl SimulationResult {
     /// as Warning diagnostics into a ValidationReport.
     pub fn append_diagnostics(&self, report: &mut ValidationReport) {
         for c in &self.collisions {
+            let is_chuck_grip = c.kind == "zero_chuck_grip";
             let rule = match c.code.as_str() {
                 "CNC-SIM01" => "sim_rapid_into_stock",
                 "CNC-SIM02" => "sim_workholding_collision",
                 "CNC-SIM03" => "sim_shank_or_clearance_collision",
                 "CNC-SIM04" => "sim_illegal_axial_plunge",
+                "CNC-SIM06" if is_chuck_grip => "sim_zero_chuck_grip",
                 "CNC-SIM06" => "sim_zero_vise_grip",
                 "CNC-SIM07" => "sim_workpiece_split_in_vise",
                 "CNC-SIM09" => "sim_unsupported_parallel",
@@ -1122,6 +1124,7 @@ impl SimulationResult {
                 "CNC-SIM02" => Some("Increase jaw/clamp clearance or insert a clamp_swap step before entering this zone."),
                 "CNC-SIM03" => Some("Use a longer-flute/longer-reach tool, slimmer holder stage, pre-drill pilot bore, or add roughing passes."),
                 "CNC-SIM04" => Some("Use a center-cutting end mill, helical/ramped entry, pre-drilled pilot hole, or plunge in open air outside the stock."),
+                "CNC-SIM06" if is_chuck_grip => Some("Adjust jaw_face_z or grip_len so the chuck jaws clamp solid stock or carried-over part stub."),
                 "CNC-SIM06" => Some("Raise jaw_top_z to grip solid stock, use lower parallels, or adjust prior setup cuts so both vise jaws clamp real solid walls."),
                 "CNC-SIM07" => Some("Mill excess stock down to chips before reaching the vise jaw clamping zone, leave a continuous solid web between both jaws, or re-order setups."),
                 "CNC-SIM09" => Some("Adjust parallels_top_z, re-order prior underside cuts, or use custom stepped parallels/fixture supports so both parallels rest under real solid workpiece metal."),
@@ -1151,15 +1154,21 @@ impl SimulationResult {
                     parse_vise_grip_metrics(&c.message);
                 let z_lo = ((c.z - jaw_height_mm) * 100.0).round() / 100.0;
                 let z_hi = (c.z * 100.0).round() / 100.0;
+                let kind_name = if is_chuck_grip { "chuck_grip" } else { "vise_grip" };
+                let label = if is_chuck_grip {
+                    "CNC-SIM06 · 0.0mm chuck grip".to_string()
+                } else {
+                    "CNC-SIM06 · 0.0mm vise grip".to_string()
+                };
                 report.attach_last_location(DiagnosticLocation {
                     setup_index: (c.setup_index > 0).then_some(c.setup_index),
                     x: c.x,
                     y: c.y,
                     z: c.z,
                     dia: None,
-                    kind: Some("vise_grip".into()),
-                    overlay_kind: Some("vise_grip".into()),
-                    short_label: Some("CNC-SIM06 · 0.0mm vise grip".to_string()),
+                    kind: Some(kind_name.into()),
+                    overlay_kind: Some(kind_name.into()),
+                    short_label: Some(label),
                     z_span: Some([z_lo, z_hi]),
                     jaw_height_mm: Some(jaw_height_mm),
                     solid_grip_mm: Some(solid_grip_mm),
@@ -1169,14 +1178,17 @@ impl SimulationResult {
             }
         }
         for w in self.all_warnings() {
+            let is_chuck_grip_w = w.kind == "insufficient_chuck_grip";
             let rule = match w.code.as_str() {
                 "CNC-SIM05" => "sim_unplanned_engagement_spike",
+                "CNC-SIM06" if is_chuck_grip_w => "sim_insufficient_chuck_grip",
                 "CNC-SIM06" => "sim_insufficient_vise_grip",
                 "CNC-SIM08" => "sim_loose_scrap_slug",
                 _ => "sim_warning",
             };
             let hint = match w.code.as_str() {
                 "CNC-SIM05" => Some("Check for skipped roughing passes, unfaced stock steps, missing pilot holes, or stage-seam ridges before this cut."),
+                "CNC-SIM06" if is_chuck_grip_w => Some("Increase grip_len, shift jaw_face_z onto full-diameter stock, or keep OD/part-off cuts clear of the chuck jaw grip zone."),
                 "CNC-SIM06" => {
                     if w.kind == "off_center_vise_grip" {
                         Some("Place a matching parallel/spacer block of equal thickness at the opposite end of the vise jaws to prevent movable-jaw racking.")
@@ -1216,8 +1228,13 @@ impl SimulationResult {
                         parse_vise_grip_metrics(&w.message);
                     let z_lo = ((w.z - jaw_height_mm) * 100.0).round() / 100.0;
                     let z_hi = (w.z * 100.0).round() / 100.0;
+                    let kind_name = if is_chuck_grip_w { "chuck_grip" } else { "vise_grip" };
                     let short_label = if w.kind == "off_center_vise_grip" {
                         "CNC-SIM06 · Off-center vise grip (add spacer block)".to_string()
+                    } else if is_chuck_grip_w {
+                        format!(
+                            "CNC-SIM06 · Low chuck grip (~{solid_grip_mm:.1}mm / {jaw_height_mm:.1}mm, {contact_pct:.0}%)"
+                        )
                     } else if jaw_height_mm > 0.05 {
                         format!(
                             "CNC-SIM06 · Low vise grip (~{solid_grip_mm:.1}mm / {jaw_height_mm:.1}mm, {contact_pct:.0}%)"
@@ -1231,8 +1248,8 @@ impl SimulationResult {
                         y: w.y,
                         z: w.z,
                         dia: None,
-                        kind: Some("vise_grip".into()),
-                        overlay_kind: Some("vise_grip".into()),
+                        kind: Some(kind_name.into()),
+                        overlay_kind: Some(kind_name.into()),
                         short_label: Some(short_label),
                         z_span: Some([z_lo, z_hi]),
                         jaw_height_mm: Some(jaw_height_mm),
@@ -3461,6 +3478,143 @@ fn simulate_lathe_setup(
                 od_r: od_r.iter().map(|&v| r2(v)).collect(),
                 id_r: id_r.iter().map(|&v| r2(v)).collect(),
             });
+        }
+    }
+
+    // Lathe chuck-jaw grip-contact safety audit (`CNC-SIM06`):
+    // Evaluates actual radial solid contact inside `[jaw_face_z - grip_len, jaw_face_z]`
+    // at setup start and after turning/part-off cuts when chuck jaws are explicitly modeled.
+    if !is_between_centers && grip_len > 0.0 {
+        if let Some(jfz) = jaw_face_z.or(if wp_mode == crate::validator::LatheWorkpieceMode::Parted
+            && eff_prev_lathe.is_some()
+        {
+            eff_jaw_face_z_opt
+        } else {
+            None
+        }) {
+            let z_grip_hi = jfz;
+            let z_grip_lo = jfz - grip_len;
+            let measure_grip = |profile: &[f64], ref_od_r: Option<f64>| -> (f64, f64) {
+                let mut solid_len = 0.0f64;
+                let mut max_r = 0.0f64;
+                for (i, &r_val) in profile.iter().enumerate() {
+                    let b_lo = z_bins[i] - 0.5 * bin_size;
+                    let b_hi = z_bins[i] + 0.5 * bin_size;
+                    let overlap = (b_hi.min(z_grip_hi) - b_lo.max(z_grip_lo)).max(0.0);
+                    if overlap <= 1e-6 {
+                        continue;
+                    }
+                    let has_contact = match ref_od_r {
+                        Some(rr) => r_val > 0.1 && r_val >= rr - 0.5,
+                        None => r_val > 0.1,
+                    };
+                    if has_contact {
+                        solid_len += overlap;
+                        max_r = max_r.max(r_val);
+                    }
+                }
+                (solid_len, max_r)
+            };
+
+            let (init_solid_len, init_max_r) = measure_grip(&initial_od_r, None);
+            let check_od_ref = (init_max_r > 0.1).then_some(init_max_r);
+            let (init_contact_len, _) = measure_grip(&initial_od_r, check_od_ref);
+            let (final_contact_len, _) = measure_grip(&od_r, check_od_ref);
+            let active_declared = declared_grip_len.unwrap_or(grip_len).max(grip_len);
+            let eff_len_init = init_contact_len.min(init_solid_len);
+            let init_pct = if grip_len > 1e-6 {
+                (eff_len_init / grip_len * 100.0).clamp(0.0, 100.0)
+            } else {
+                0.0
+            };
+            let final_pct = if grip_len > 1e-6 {
+                (final_contact_len / grip_len * 100.0).clamp(0.0, 100.0)
+            } else {
+                0.0
+            };
+            let setup_line = exp_setup.span.line.max(1);
+
+            if init_solid_len <= 0.1 {
+                all_collisions.push(SimCollision {
+                    code: "CNC-SIM06".into(),
+                    kind: "zero_chuck_grip".into(),
+                    setup_index: sm.index,
+                    setup_title: sm.title.clone(),
+                    step_index: 0,
+                    step_title: "Setup workholding".into(),
+                    tool_name: None,
+                    source_line: setup_line,
+                    move_index: 0,
+                    x: 0.0,
+                    y: 0.0,
+                    z: r2(jfz),
+                    dia: None,
+                    message: format!(
+                        "Chuck jaws clamp air (~0.0mm / {grip_len:.1}mm, 0% contact) across Z[{z_grip_lo:.1}, {z_grip_hi:.1}]mm: no solid stock or carried-over part stub lies inside the chuck grip zone."
+                    ),
+                });
+            } else if init_contact_len >= 5.0 && final_contact_len <= 0.1 {
+                all_collisions.push(SimCollision {
+                    code: "CNC-SIM06".into(),
+                    kind: "zero_chuck_grip".into(),
+                    setup_index: sm.index,
+                    setup_title: sm.title.clone(),
+                    step_index: 0,
+                    step_title: "Setup workholding".into(),
+                    tool_name: None,
+                    source_line: setup_line,
+                    move_index: segments.len().saturating_sub(1),
+                    x: 0.0,
+                    y: 0.0,
+                    z: r2(jfz),
+                    dia: Some(r2(init_max_r * 2.0)),
+                    message: format!(
+                        "Turning or part-off eroded the entire active chuck grip (~0.0mm / {grip_len:.1}mm, 0% contact) across Z[{z_grip_lo:.1}, {z_grip_hi:.1}]mm."
+                    ),
+                });
+            } else if eff_len_init < 5.0
+                || (active_declared >= 5.0 && eff_len_init < 0.40 * active_declared)
+            {
+                warnings.push(SimCollision {
+                    code: "CNC-SIM06".into(),
+                    kind: "insufficient_chuck_grip".into(),
+                    setup_index: sm.index,
+                    setup_title: sm.title.clone(),
+                    step_index: 0,
+                    step_title: "Setup workholding".into(),
+                    tool_name: None,
+                    source_line: setup_line,
+                    move_index: 0,
+                    x: 0.0,
+                    y: 0.0,
+                    z: r2(jfz),
+                    dia: (init_max_r > 0.1).then_some(r2(init_max_r * 2.0)),
+                    message: format!(
+                        "Low chuck jaw grip (~{eff_len_init:.1}mm / {grip_len:.1}mm, {init_pct:.0}% contact) across Z[{z_grip_lo:.1}, {z_grip_hi:.1}]mm."
+                    ),
+                });
+            } else if final_contact_len < 5.0
+                || (active_declared >= 5.0 && final_contact_len < 0.40 * active_declared)
+            {
+                warnings.push(SimCollision {
+                    code: "CNC-SIM06".into(),
+                    kind: "insufficient_chuck_grip".into(),
+                    setup_index: sm.index,
+                    setup_title: sm.title.clone(),
+                    step_index: 0,
+                    step_title: "Setup workholding".into(),
+                    tool_name: None,
+                    source_line: setup_line,
+                    move_index: segments.len().saturating_sub(1),
+                    x: 0.0,
+                    y: 0.0,
+                    z: r2(jfz),
+                    dia: (init_max_r > 0.1).then_some(r2(init_max_r * 2.0)),
+                    message: format!(
+                        "Turning/part-off reduced chuck jaw contact (~{final_contact_len:.1}mm / {grip_len:.1}mm, {final_pct:.0}% contact) across Z[{z_grip_lo:.1}, {z_grip_hi:.1}]mm."
+                    ),
+                });
+            }
         }
     }
 

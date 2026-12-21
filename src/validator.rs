@@ -127,7 +127,7 @@ const DATUM_ALLOWED_KEYS: &[&str] = &[
 ];
 
 const SAFETY_ALLOWED_KEYS: &[&str] = &[
-    "retract_z", "clearance_z", "cut_direction", "safe_index", "max_spindle",
+    "retract_z", "clearance_z", "cut_direction", "safe_index", "max_spindle", "engagement_feed_opt",
     "clearance_rad", "clearance_sphere_rad", "jaw_margin", "tool_order",
     "optional_stop", "max_drill_tip_z", "datum_pickup",
 ];
@@ -210,20 +210,20 @@ pub(crate) fn allowed_op_keys(kind: &str) -> Option<&'static [&'static str]> {
         ]),
         "pocket" => Some(&[
             "tool", "tools", "optimize", "finish", "boundary", "boundaries", "contour", "contours", "order", "islands", "z_top", "z_bottom", "depth",
-            "step_down", "equal_z_steps", "step_over", "strategy", "open_sides", "micro_lift", "max_engagement", "chip_thinning",
+            "step_down", "equal_z_steps", "step_over", "strategy", "open_sides", "micro_lift", "max_engagement", "chip_thinning", "engagement_feed_opt",
             "entry", "leave_wall", "leave_floor", "plunge_feed",
             "comp_mode", "verify_size", "in_process_probe", "speed", "feed", "coolant", "datum_tag", "datum_tags",
             "stages", "skip_stages",
         ]),
         "rest_pocket" => Some(&[
             "tool", "from_tool", "prev_tool", "prev_tool_dia", "boundary", "boundaries", "contour", "contours", "order", "islands", "z_top", "z_bottom", "depth",
-            "step_down", "equal_z_steps", "step_over", "entry", "leave_wall", "leave_floor",
+            "step_down", "equal_z_steps", "step_over", "entry", "leave_wall", "leave_floor", "engagement_feed_opt",
             "speed", "feed", "coolant", "datum_tag", "datum_tags",
             "stages", "skip_stages",
         ]),
         "profile_outside" => Some(&[
             "tool", "tools", "optimize", "finish", "contour", "contours", "order", "path", "sides", "corner_rad", "z_top", "z_bottom", "depth", "step_down", "equal_z_steps", "step_over",
-            "strategy", "chip_thinning",
+            "strategy", "chip_thinning", "engagement_feed_opt",
             "radial_stock", "climb_only", "pattern",
             "leave_wall", "leave_floor", "lead_in", "lead_out", "finish_allowance",
             "entry", "helix_ramp",
@@ -233,7 +233,7 @@ pub(crate) fn allowed_op_keys(kind: &str) -> Option<&'static [&'static str]> {
         "profile_inside" => Some(&[
             "tool", "contour", "contours", "order", "path", "from_tool", "prev_tool", "prev_tool_dia",
             "z_top", "z_bottom", "depth", "step_down", "equal_z_steps", "step_over",
-            "strategy", "chip_thinning",
+            "strategy", "chip_thinning", "engagement_feed_opt",
             "climb_only", "pattern",
             "leave_wall", "leave_floor", "lead_in", "lead_out", "finish_allowance",
             "entry", "helix_ramp",
@@ -243,7 +243,7 @@ pub(crate) fn allowed_op_keys(kind: &str) -> Option<&'static [&'static str]> {
         "slot" => Some(&[
             "tool", "tools", "optimize", "max_drill_tip_z",
             "path", "contour", "boundary", "width", "leave_wall", "z_top", "z_bottom",
-            "depth", "step_down", "entry", "speed", "feed", "coolant", "datum_tag", "datum_tags",
+            "depth", "step_down", "entry", "speed", "feed", "coolant", "datum_tag", "datum_tags", "engagement_feed_opt",
             "stages", "skip_stages",
         ]),
         "t_slot" => Some(&[
