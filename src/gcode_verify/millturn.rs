@@ -7,7 +7,7 @@ use serde_json::json;
 use crate::diagnostics::Severity;
 use crate::expander::{EvalVal, ExpandedProgram};
 use crate::motion::{MotionPlan, Move, SetupMotion};
-use crate::simulate::{simulate_program_with_resolution, SimResolution};
+use crate::simulate::{simulate_program_with_resolution, SimResolution, SimulationResult};
 use crate::CompiledGcode;
 
 use super::lexer::{
@@ -29,6 +29,18 @@ pub fn verify_millturn_gcode(
     controller: &str,
     tooling_map: Option<&HashMap<String, usize>>,
     resolution: SimResolution,
+) -> GcodeVerificationReport {
+    verify_millturn_gcode_with_plan_sim(prog, plan, gcode, controller, tooling_map, resolution, None)
+}
+
+pub(crate) fn verify_millturn_gcode_with_plan_sim(
+    prog: &ExpandedProgram,
+    plan: &MotionPlan,
+    gcode: &CompiledGcode,
+    controller: &str,
+    tooling_map: Option<&HashMap<String, usize>>,
+    resolution: SimResolution,
+    plan_sim: Option<&SimulationResult>,
 ) -> GcodeVerificationReport {
     let machine_opt = crate::machines::resolve_machine_with_custom(controller);
     let is_okuma = machine_opt
@@ -2401,7 +2413,24 @@ pub fn verify_millturn_gcode(
         tool_declared_slots: plan.tool_declared_slots.clone(),
         setups: replayed_setups,
     };
-    let mut gc_sim = simulate_program_with_resolution(prog, &replay_plan, resolution);
+    let mut gc_sim = plan_sim
+        .and_then(|ps| {
+            super::fast_sim::try_build_fast_millturn_gcode_simulation(
+                prog,
+                plan,
+                &replay_plan,
+                ps,
+                gcode,
+                resolution,
+                &programs,
+                &issues,
+                &all_divergences,
+                global_max_dev,
+                false,
+                false,
+            )
+        })
+        .unwrap_or_else(|| simulate_program_with_resolution(prog, &replay_plan, resolution));
     prepare_gcode_simulation(&mut gc_sim, gcode, &setup_key_by_idx);
     for s in &gc_sim.setups {
         let gc_cuts = s.segments.iter().filter(|seg| is_cutting_seg_kind(&seg.kind)).count();

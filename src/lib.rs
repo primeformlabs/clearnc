@@ -755,7 +755,7 @@ pub(crate) fn compile_expanded_with_upstream(
             };
             match post_res {
                 Ok((gcode, smap)) => {
-                    let mut gc_verify = gcode_verify::verify_compiled_gcode_with_options(
+                    let mut gc_verify = gcode_verify::verify_compiled_gcode_with_plan_sim(
                         &optimized,
                         &plan,
                         &gcode,
@@ -764,6 +764,7 @@ pub(crate) fn compile_expanded_with_upstream(
                         &options.mill3_post,
                         &options.lathe_post,
                         sim_res,
+                        sim.as_ref(),
                     );
                     let tool_setup_gcode = post_tool_setup::generate_tool_setup_gcode(
                         &optimized,

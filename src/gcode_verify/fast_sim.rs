@@ -675,6 +675,418 @@ pub(super) fn try_build_fast_gcode_simulation(
     })
 }
 
+/// Strictly scan emitted G-code for any non-comment `G41`/`G42` (TNRC/CRC) or planar `G68`
+/// rotation (NOT `G68.2` TWP) or `G52` local shift so fast-paths conservatively fall back to full
+/// independent re-simulation whenever compensation or coordinate rotation is active.
+fn gcode_has_crc_or_g68_or_g52(gcode: &crate::CompiledGcode) -> bool {
+    let check_text = |text: &str| -> bool {
+        for raw in text.lines() {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with('(')
+                || trimmed.starts_with(';')
+                || trimmed.starts_with('%')
+            {
+                continue;
+            }
+            // Strip trailing inline comments before inspecting G-codes
+            let code = trimmed
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .split('(')
+                .next()
+                .unwrap_or("");
+            for tok in code.split_whitespace() {
+                let up = tok.to_ascii_uppercase();
+                if up == "G41" || up == "G42" || up == "G68" || up == "G52" {
+                    return true;
+                }
+                if let Some(rest) = up.strip_prefix("G41.") {
+                    if !rest.is_empty() {
+                        return true;
+                    }
+                }
+                if let Some(rest) = up.strip_prefix("G42.") {
+                    if !rest.is_empty() {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    };
+    match gcode {
+        crate::CompiledGcode::Single(s) => check_text(s),
+        crate::CompiledGcode::Setups(map) => map.values().any(|s| check_text(s)),
+    }
+}
+
+#[inline]
+fn opt_f64_within(a: Option<f64>, b: Option<f64>, tol: f64) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => x.is_finite() && y.is_finite() && (x - y).abs() <= tol,
+        _ => false,
+    }
+}
+
+#[inline]
+fn opt_deg_within(a: Option<f64>, b: Option<f64>, tol: f64) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => {
+            if !x.is_finite() || !y.is_finite() {
+                return false;
+            }
+            let diff = (x - y).abs() % 360.0;
+            diff <= tol || (360.0 - diff) <= tol
+        }
+        _ => false,
+    }
+}
+
+/// Filter a `SetupMotion` down to the moves that produce `SimSegment` entries.
+fn is_sim_segment_move(mv: &crate::motion::Move) -> bool {
+    matches!(
+        mv.kind.as_str(),
+        "rapid"
+            | "linear"
+            | "arc_cw"
+            | "arc_ccw"
+            | "cycle_drill"
+            | "cycle_peck"
+            | "cycle_bore"
+            | "cycle_ream"
+            | "cycle_tap"
+            | "cycle_thread"
+            | "cycle_groove"
+            | "cycle_face"
+            | "cycle_turn"
+            | "cycle_part"
+            | "pause"
+            | "probe"
+    )
+}
+
+/// Strictly verify two `SetupMotion` streams match move-for-move within `1e-3 mm` (`1e-3 deg`
+/// for rotary axes A/B/C and tool-axis vector components I/J/K). If any move differs, or if
+/// canned-cycle expansion changed move count, return `None` to trigger full independent re-sim.
+fn match_moves_strict_and_stamp_lines(
+    plan_sm: &SetupMotion,
+    replayed_sm: &SetupMotion,
+    plan_sim_setup: &SetupSimulation,
+    check_rotary: bool,
+    check_mode: bool,
+) -> Option<SetupSimulation> {
+    if plan_sm.index != replayed_sm.index || plan_sim_setup.setup_index != replayed_sm.index {
+        return None;
+    }
+
+    let p_moves: Vec<&crate::motion::Move> =
+        plan_sm.moves.iter().filter(|m| is_sim_segment_move(m)).collect();
+    let r_moves: Vec<&crate::motion::Move> = replayed_sm
+        .moves
+        .iter()
+        .filter(|m| is_sim_segment_move(m))
+        .collect();
+
+    if p_moves.is_empty() || p_moves.len() != r_moves.len() {
+        return None;
+    }
+
+    // Independently verify every single move in full f64 precision.
+    for (pm, rm) in p_moves.iter().zip(r_moves.iter()) {
+        if pm.meta["already_done"].as_bool() == Some(true)
+            || rm.meta["already_done"].as_bool() == Some(true)
+        {
+            return None;
+        }
+        if pm.kind != rm.kind {
+            return None;
+        }
+        if pm.tool_name.is_some() && rm.tool_name.is_some() && pm.tool_name != rm.tool_name {
+            return None;
+        }
+        if !opt_f64_within(pm.x, rm.x, FAST_PATH_TOL_MM)
+            || !opt_f64_within(pm.y, rm.y, FAST_PATH_TOL_MM)
+            || !opt_f64_within(pm.z, rm.z, FAST_PATH_TOL_MM)
+            || !opt_f64_within(pm.dia, rm.dia, FAST_PATH_TOL_MM)
+            || !opt_f64_within(pm.i, rm.i, FAST_PATH_TOL_MM)
+            || !opt_f64_within(pm.j, rm.j, FAST_PATH_TOL_MM)
+            || !opt_f64_within(pm.r, rm.r, FAST_PATH_TOL_MM)
+            || !opt_f64_within(pm.meta["k"].as_f64(), rm.meta["k"].as_f64(), FAST_PATH_TOL_MM)
+        {
+            return None;
+        }
+        if check_rotary
+            && (!opt_deg_within(pm.a, rm.a, FAST_PATH_TOL_MM)
+                || !opt_deg_within(pm.b, rm.b, FAST_PATH_TOL_MM)
+                || !opt_deg_within(pm.c, rm.c, FAST_PATH_TOL_MM)
+                || !opt_f64_within(pm.tx, rm.tx, FAST_PATH_TOL_MM)
+                || !opt_f64_within(pm.ty, rm.ty, FAST_PATH_TOL_MM)
+                || !opt_f64_within(pm.tz, rm.tz, FAST_PATH_TOL_MM))
+        {
+            return None;
+        }
+        if check_mode && pm.meta["mode"].as_str() != rm.meta["mode"].as_str() {
+            return None;
+        }
+    }
+
+    // Require 1:1 segment count with plan_sim_setup so every SimSegment gets its exact gcode_line
+    // with zero approximation and identical segment counts / step snapshots.
+    if plan_sim_setup.segments.len() != r_moves.len() {
+        return None;
+    }
+
+    let mut out = plan_sim_setup.clone();
+    for (seg, rm) in out.segments.iter_mut().zip(r_moves.iter()) {
+        seg.gcode_line = rm.gcode_line;
+    }
+    Some(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_common_fast_path_gates(
+    prog: &ExpandedProgram,
+    plan: &MotionPlan,
+    replayed_plan: &MotionPlan,
+    plan_sim: &SimulationResult,
+    gcode: &crate::CompiledGcode,
+    prog_summaries: &[GcodeProgramSummary],
+    all_issues: &[GcodeVerifyIssue],
+    all_divergences: &[GcodeDivergence],
+    raw_max_dev_mm: f64,
+    used_nonzero_crc: bool,
+    used_g68: bool,
+) -> bool {
+    if !plan_sim.ok
+        || plan_sim.collision_count > 0
+        || !plan_sim.collisions.is_empty()
+        || used_nonzero_crc
+        || used_g68
+        || raw_max_dev_mm > FAST_PATH_TOL_MM
+        || gcode_has_crc_or_g68_or_g52(gcode)
+    {
+        return false;
+    }
+    if all_issues.iter().any(|i| i.severity == Severity::Error) || !all_divergences.is_empty() {
+        return false;
+    }
+    if plan.setups.is_empty()
+        || plan.setups.len() != replayed_plan.setups.len()
+        || plan_sim.setups.len() != replayed_plan.setups.len()
+        || prog.setups.len() != replayed_plan.setups.len()
+    {
+        return false;
+    }
+    for ps in prog_summaries {
+        if !ps.ok || !ps.matched || ps.equivalence_errors > 0 || ps.max_deviation_mm > FAST_PATH_TOL_MM
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Zero-redundancy fast-path builder for Lathe replays.
+/// Reuses `plan_sim`'s axisymmetric `LatheSimData` profile & snapshots when every replayed move
+/// matches `plan` strictly within `1e-3 mm` with zero TNRC/G68 shifts and zero errors/collisions.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_build_fast_lathe_gcode_simulation(
+    prog: &ExpandedProgram,
+    plan: &MotionPlan,
+    replayed_plan: &MotionPlan,
+    plan_sim: &SimulationResult,
+    gcode: &crate::CompiledGcode,
+    resolution: SimResolution,
+    prog_summaries: &[GcodeProgramSummary],
+    all_issues: &[GcodeVerifyIssue],
+    all_divergences: &[GcodeDivergence],
+    raw_max_dev_mm: f64,
+    used_nonzero_crc: bool,
+) -> Option<SimulationResult> {
+    if !plan_sim.setups.iter().all(|s| {
+        s.lathe
+            .as_ref()
+            .is_some_and(|l| l.resolution == resolution.as_str())
+    }) {
+        return None;
+    }
+    if !check_common_fast_path_gates(
+        prog,
+        plan,
+        replayed_plan,
+        plan_sim,
+        gcode,
+        prog_summaries,
+        all_issues,
+        all_divergences,
+        raw_max_dev_mm,
+        used_nonzero_crc,
+        false,
+    ) {
+        return None;
+    }
+    let mut fast_setups = Vec::with_capacity(replayed_plan.setups.len());
+    for replayed_sm in &replayed_plan.setups {
+        let plan_sm = plan.setups.iter().find(|s| s.index == replayed_sm.index)?;
+        let plan_sim_setup = plan_sim
+            .setups
+            .iter()
+            .find(|s| s.setup_index == replayed_sm.index)?;
+        fast_setups.push(match_moves_strict_and_stamp_lines(
+            plan_sm,
+            replayed_sm,
+            plan_sim_setup,
+            false,
+            false,
+        )?);
+    }
+    Some(SimulationResult {
+        ok: true,
+        flavor: plan_sim.flavor.clone(),
+        collision_count: 0,
+        collisions: Vec::new(),
+        setups: fast_setups,
+        under_supports: plan_sim.under_supports.clone(),
+    })
+}
+
+/// Zero-redundancy fast-path builder for 5-Axis (`mill_5axis`) replays.
+/// Reuses `plan_sim`'s 3D voxel `Mill5SimData` & snapshots when every replayed move matches `plan`
+/// strictly within `1e-3 mm` / `1e-3 deg` (A/B/C & tool axis) with zero CRC/G68 shifts.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_build_fast_mill5_gcode_simulation(
+    prog: &ExpandedProgram,
+    plan: &MotionPlan,
+    replayed_plan: &MotionPlan,
+    plan_sim: &SimulationResult,
+    gcode: &crate::CompiledGcode,
+    resolution: SimResolution,
+    prog_summaries: &[GcodeProgramSummary],
+    all_issues: &[GcodeVerifyIssue],
+    all_divergences: &[GcodeDivergence],
+    raw_max_dev_mm: f64,
+    used_nonzero_crc: bool,
+    used_g68: bool,
+) -> Option<SimulationResult> {
+    if !plan_sim.setups.iter().all(|s| {
+        s.mill5
+            .as_ref()
+            .is_some_and(|m| m.resolution == resolution.as_str())
+    }) {
+        return None;
+    }
+    if !check_common_fast_path_gates(
+        prog,
+        plan,
+        replayed_plan,
+        plan_sim,
+        gcode,
+        prog_summaries,
+        all_issues,
+        all_divergences,
+        raw_max_dev_mm,
+        used_nonzero_crc,
+        used_g68,
+    ) {
+        return None;
+    }
+    let mut fast_setups = Vec::with_capacity(replayed_plan.setups.len());
+    for replayed_sm in &replayed_plan.setups {
+        let plan_sm = plan.setups.iter().find(|s| s.index == replayed_sm.index)?;
+        let plan_sim_setup = plan_sim
+            .setups
+            .iter()
+            .find(|s| s.setup_index == replayed_sm.index)?;
+        fast_setups.push(match_moves_strict_and_stamp_lines(
+            plan_sm,
+            replayed_sm,
+            plan_sim_setup,
+            true,
+            false,
+        )?);
+    }
+    Some(SimulationResult {
+        ok: true,
+        flavor: plan_sim.flavor.clone(),
+        collision_count: 0,
+        collisions: Vec::new(),
+        setups: fast_setups,
+        under_supports: plan_sim.under_supports.clone(),
+    })
+}
+
+/// Zero-redundancy fast-path builder for Mill-Turn (`mill_turn`) replays.
+/// Reuses `plan_sim`'s 3D voxel `Mill5SimData` / `LatheSimData` & snapshots when every replayed
+/// move matches `plan` strictly within `1e-3 mm` / `1e-3 deg` (B/C & tool axis) and identical mode.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_build_fast_millturn_gcode_simulation(
+    prog: &ExpandedProgram,
+    plan: &MotionPlan,
+    replayed_plan: &MotionPlan,
+    plan_sim: &SimulationResult,
+    gcode: &crate::CompiledGcode,
+    resolution: SimResolution,
+    prog_summaries: &[GcodeProgramSummary],
+    all_issues: &[GcodeVerifyIssue],
+    all_divergences: &[GcodeDivergence],
+    raw_max_dev_mm: f64,
+    used_nonzero_crc: bool,
+    used_g68: bool,
+) -> Option<SimulationResult> {
+    if !plan_sim.setups.iter().all(|s| {
+        s.mill5
+            .as_ref()
+            .is_some_and(|m| m.resolution == resolution.as_str())
+            || s.lathe
+                .as_ref()
+                .is_some_and(|l| l.resolution == resolution.as_str())
+    }) {
+        return None;
+    }
+    if !check_common_fast_path_gates(
+        prog,
+        plan,
+        replayed_plan,
+        plan_sim,
+        gcode,
+        prog_summaries,
+        all_issues,
+        all_divergences,
+        raw_max_dev_mm,
+        used_nonzero_crc,
+        used_g68,
+    ) {
+        return None;
+    }
+    let mut fast_setups = Vec::with_capacity(replayed_plan.setups.len());
+    for replayed_sm in &replayed_plan.setups {
+        let plan_sm = plan.setups.iter().find(|s| s.index == replayed_sm.index)?;
+        let plan_sim_setup = plan_sim
+            .setups
+            .iter()
+            .find(|s| s.setup_index == replayed_sm.index)?;
+        fast_setups.push(match_moves_strict_and_stamp_lines(
+            plan_sm,
+            replayed_sm,
+            plan_sim_setup,
+            true,
+            true,
+        )?);
+    }
+    Some(SimulationResult {
+        ok: true,
+        flavor: plan_sim.flavor.clone(),
+        collision_count: 0,
+        collisions: Vec::new(),
+        setups: fast_setups,
+        under_supports: plan_sim.under_supports.clone(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Instant;
