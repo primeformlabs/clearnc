@@ -707,6 +707,38 @@ fn signed_dist_polygon(p: (f64, f64), poly: &[(f64, f64)]) -> f64 {
 // SAMPLE MOVES (LINES EVERY <=0.5mm, ARCS EVERY <=2°) & G-CODE LINE LOOKUP
 // ============================================================================
 
+fn resolve_arc_ij(
+    from: (f64, f64),
+    to: (f64, f64),
+    kind: &str,
+    i_off: Option<f64>,
+    j_off: Option<f64>,
+    r_opt: Option<f64>,
+) -> (Option<f64>, Option<f64>) {
+    if i_off.is_some() || j_off.is_some() {
+        return (i_off, j_off);
+    }
+    if let (Some(r_val), true) = (r_opt, matches!(kind, "arc_cw" | "arc_ccw")) {
+        let dx = to.0 - from.0;
+        let dy = to.1 - from.1;
+        let d = dx.hypot(dy);
+        let r_abs = r_val.abs();
+        if d > 1e-6 && r_abs >= d * 0.5 - 1e-6 {
+            let h = (r_abs * r_abs - 0.25 * d * d).max(0.0).sqrt();
+            let mx = (from.0 + to.0) * 0.5;
+            let my = (from.1 + to.1) * 0.5;
+            let nx = -dy / d;
+            let ny = dx / d;
+            let ccw = kind == "arc_ccw";
+            let sign = if ccw ^ (r_val < 0.0) { 1.0 } else { -1.0 };
+            let cx = mx + sign * h * nx;
+            let cy = my + sign * h * ny;
+            return (Some(cx - from.0), Some(cy - from.1));
+        }
+    }
+    (i_off, j_off)
+}
+
 fn sample_mill_move_2d(
     from: (f64, f64, f64),
     to: (f64, f64, f64),
@@ -952,15 +984,77 @@ fn verify_milling_setup_gouges(
 
         let is_cut = matches!(mv.kind.as_str(), "linear" | "arc_cw" | "arc_ccw");
         let is_controller_crc = mv.meta.get("comp_mode").and_then(|v| v.as_str()) == Some("controller");
-        if is_cut && matches!(mv.op_kind.as_str(), "sampled_surface" | "raw_toolpath") {
-            *unchecked_explicit_ops
-                .entry((mv.step_index, mv.op_kind.clone(), mv.source_line))
-                .or_insert(0) += 1;
-        }
+        let is_explicit_op = matches!(mv.op_kind.as_str(), "sampled_surface" | "raw_toolpath");
         let checkable_op = matches!(
             mv.op_kind.as_str(),
             "pocket" | "rest_pocket" | "profile_inside" | "profile_outside"
         );
+
+        if is_cut && is_explicit_op && (!is_local_plane_flavor || has_local) {
+            let key = (mv.step_index, mv.op_kind.clone(), mv.source_line);
+            let ops_slice = op_lookup.get(&key).map(Vec::as_slice).unwrap_or(&[]);
+            let has_target_geom = ops_slice.iter().any(|op| {
+                op.fields
+                    .get("contour")
+                    .or_else(|| op.fields.get("boundary"))
+                    .and_then(EvalVal::as_str)
+                    .is_some_and(|n| prog.contours.contains_key(n))
+            });
+            if !has_target_geom {
+                *unchecked_explicit_ops
+                    .entry((mv.step_index, mv.op_kind.clone(), mv.source_line))
+                    .or_insert(0) += 1;
+            }
+            if !ops_slice.is_empty() && !is_controller_crc {
+                let tool_r = cur_tool
+                    .as_deref()
+                    .and_then(|n| prog.tools.get(n))
+                    .and_then(|tf| q_val(tf.get("dia"), &[Dimension::Length, Dimension::Diameter]))
+                    .map(|d| d * 0.5)
+                    .unwrap_or(0.0);
+                let (from_p, to_p, i_off, j_off) = if has_local {
+                    (
+                        prev_l,
+                        (next_lx, next_ly, next_lz),
+                        mv.meta.get("local_i").and_then(|v| v.as_f64()),
+                        mv.meta.get("local_j").and_then(|v| v.as_f64()),
+                    )
+                } else {
+                    (
+                        (prev_g.0 - datum_shift_x, prev_g.1 - datum_shift_y, prev_g.2),
+                        (next_x - datum_shift_x, next_y - datum_shift_y, next_z),
+                        mv.i,
+                        mv.j,
+                    )
+                };
+                let (eff_i, eff_j) = resolve_arc_ij(
+                    (from_p.0, from_p.1),
+                    (to_p.0, to_p.1),
+                    &mv.kind,
+                    i_off,
+                    j_off,
+                    mv.r,
+                );
+                let xy_dist = (to_p.0 - from_p.0).hypot(to_p.1 - from_p.1);
+                let pure_up_retract = xy_dist < 1e-3 && to_p.2 > from_p.2 + 1e-4;
+                if !pure_up_retract {
+                    let samples = sample_mill_move_2d(from_p, to_p, &mv.kind, eff_i, eff_j);
+                    check_explicit_toolpath_samples(
+                        prog,
+                        ops_slice,
+                        mv,
+                        sm.index,
+                        tool_r,
+                        &samples,
+                        prev_g,
+                        (next_x, next_y, next_z),
+                        program_key,
+                        nc_text,
+                        &mut worst_map,
+                    );
+                }
+            }
+        }
 
         if is_cut && checkable_op && !is_controller_crc && (!is_local_plane_flavor || has_local) {
             let key = (mv.step_index, mv.op_kind.clone(), mv.source_line);
@@ -1091,6 +1185,215 @@ fn verify_milling_setup_gouges(
             setup_index: Some(sm.index),
             source_line: (source_line > 0).then_some(source_line),
         });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_explicit_toolpath_samples(
+    prog: &ExpandedProgram,
+    ops: &[&ExpandedOp],
+    mv: &Move,
+    setup_idx: usize,
+    tool_r: f64,
+    samples: &[(f64, f64, f64)],
+    from_g: (f64, f64, f64),
+    to_g: (f64, f64, f64),
+    program_key: &str,
+    nc_text: &str,
+    worst_map: &mut BTreeMap<(usize, String, &'static str), WorstGouge>,
+) {
+    let n_s = samples.len().max(1);
+    let mut record = |rule: &'static str, depth: f64, pt_l: (f64, f64, f64), sample_idx: usize, msg: String, hint: String| {
+        if depth <= GOUGE_TOL_MM {
+            return;
+        }
+        let k = (mv.step_index, mv.op_kind.clone(), rule);
+        let replace = worst_map.get(&k).is_none_or(|cur| depth > cur.depth_mm);
+        if replace {
+            let frac = if n_s > 1 { (sample_idx as f64) / ((n_s - 1) as f64) } else { 1.0 };
+            let gx = from_g.0 + (to_g.0 - from_g.0) * frac;
+            let gy = from_g.1 + (to_g.1 - from_g.1) * frac;
+            let gz = from_g.2 + (to_g.2 - from_g.2) * frac;
+            let gc_line = find_gcode_line_in_step(nc_text, mv.step_index, ("X", to_g.0), ("Y", to_g.1));
+            worst_map.insert(
+                k,
+                WorstGouge {
+                    depth_mm: depth,
+                    rule,
+                    message: msg,
+                    hint,
+                    setup_index: setup_idx,
+                    source_line: mv.source_line,
+                    gcode_line: gc_line,
+                    program_key: program_key.into(),
+                    position_xyz: [
+                        (gx * 1000.0).round() / 1000.0,
+                        (gy * 1000.0).round() / 1000.0,
+                        (gz * 1000.0).round() / 1000.0,
+                    ],
+                },
+            );
+            let _ = pt_l;
+        }
+    };
+
+    for (s_idx, &(sx, sy, sz)) in samples.iter().enumerate() {
+        let ball_shift = mv
+            .meta
+            .get("ball_center_shift_mm")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let phys_sz = sz - ball_shift;
+
+        for op in ops {
+            let z_top_opt = q_val(op.fields.get("z_top"), &[Dimension::Length])
+                .map(|zt| zt + op.transform.dz);
+            let z_bottom_opt = q_val(op.fields.get("z_bottom"), &[Dimension::Length])
+                .map(|zb| zb + op.transform.dz)
+                .or_else(|| {
+                    let zt = z_top_opt.unwrap_or(op.transform.dz);
+                    q_val(op.fields.get("depth"), &[Dimension::Length]).map(|d| zt - d.abs())
+                });
+            let leave_wall = q_val(op.fields.get("leave_wall"), &[Dimension::Length]).unwrap_or(0.0);
+            let leave_floor = q_val(op.fields.get("leave_floor"), &[Dimension::Length]).unwrap_or(0.0);
+
+            // Floor overcut check (runs even when contour/boundary is omitted!)
+            if let Some(z_bottom) = z_bottom_opt {
+                let min_z_allowed = z_bottom + leave_floor;
+                if phys_sz < min_z_allowed - GOUGE_TOL_MM {
+                    let gouge = min_z_allowed - phys_sz;
+                    record(
+                        "part_gouge_floor",
+                        gouge,
+                        (sx, sy, phys_sz),
+                        s_idx,
+                        format!(
+                            "Part gouge: {} cut {:.3}mm below declared floor (Z{:.3} < min allowed Z{:.3}) at ({:.2}, {:.2}).",
+                            mv.op_kind, gouge, phys_sz, min_z_allowed, sx, sy
+                        ),
+                        format!(
+                            "Keep {} cutting moves at or above z_bottom + leave_floor (Z{:.3}).",
+                            mv.op_kind, min_z_allowed
+                        ),
+                    );
+                }
+            }
+
+            // Determine protected target contour/boundary (if declared).
+            let contour_field = op.fields.get("contour").and_then(EvalVal::as_str);
+            let boundary_field = op.fields.get("boundary").and_then(EvalVal::as_str);
+            let (target_name, default_side, is_boundary) = if let Some(cn) = contour_field {
+                (Some(cn), "outside", false)
+            } else if let Some(bn) = boundary_field {
+                (Some(bn), "inside", true)
+            } else {
+                (None, "outside", false)
+            };
+            let Some(tname) = target_name else {
+                continue;
+            };
+            let Some(tcont) = prog.contours.get(tname) else {
+                continue;
+            };
+
+            // Only check wall/island encroachment when cutting below z_top (or below Z0 if z_top omitted).
+            let check_z_hi = z_top_opt
+                .unwrap_or_else(|| z_bottom_opt.map_or(0.0, |zb| zb.max(0.0) + 0.02));
+            if phys_sz >= check_z_hi - 0.01 {
+                continue;
+            }
+            if tool_r <= 1e-6 {
+                continue;
+            }
+
+            let req_clear = tool_r + leave_wall;
+            let side = op
+                .fields
+                .get("side")
+                .and_then(EvalVal::as_str)
+                .unwrap_or(default_side);
+
+            if let Some(sd) = signed_dist_contour((sx, sy), tcont, &op.transform) {
+                if side == "outside" {
+                    let gouge = sd + req_clear;
+                    if gouge > GOUGE_TOL_MM {
+                        record(
+                            "part_gouge_profile_outside",
+                            gouge,
+                            (sx, sy, sz),
+                            s_idx,
+                            format!(
+                                "Part gouge: {} cut {:.3}mm into protected contour '{}' at ({:.2}, {:.2}, Z{:.2}) (required clearance {:.2}mm).",
+                                mv.op_kind, gouge, tname, sx, sy, sz, req_clear
+                            ),
+                            format!(
+                                "Cutter center must stay >= {:.2}mm outside contour '{}' (tool radius + leave_wall).",
+                                req_clear, tname
+                            ),
+                        );
+                    }
+                } else {
+                    let gouge = req_clear - sd;
+                    if gouge > GOUGE_TOL_MM {
+                        let rule = if is_boundary {
+                            "part_gouge_pocket_wall"
+                        } else {
+                            "part_gouge_profile_inside"
+                        };
+                        record(
+                            rule,
+                            gouge,
+                            (sx, sy, sz),
+                            s_idx,
+                            format!(
+                                "Part gouge: {} encroached {:.3}mm past protected {} '{}' at ({:.2}, {:.2}, Z{:.2}) (required clearance {:.2}mm, actual {:.2}mm).",
+                                mv.op_kind,
+                                gouge,
+                                if is_boundary { "boundary" } else { "contour" },
+                                tname,
+                                sx,
+                                sy,
+                                sz,
+                                req_clear,
+                                sd
+                            ),
+                            format!(
+                                "Cutter center must stay >= {:.2}mm inside '{}' (tool radius + leave_wall).",
+                                req_clear, tname
+                            ),
+                        );
+                    }
+                }
+            }
+
+            if let Some(EvalVal::List(isl_list)) = op.fields.get("islands") {
+                for item in isl_list {
+                    if let Some(iname) = item.as_str() {
+                        if let Some(icont) = prog.contours.get(iname) {
+                            if let Some(sd) = signed_dist_contour((sx, sy), icont, &op.transform) {
+                                let gouge = sd + req_clear;
+                                if gouge > GOUGE_TOL_MM {
+                                    record(
+                                        "part_gouge_island",
+                                        gouge,
+                                        (sx, sy, sz),
+                                        s_idx,
+                                        format!(
+                                            "Part gouge: {} cut {:.3}mm into island '{}' at ({:.2}, {:.2}, Z{:.2}) (required clearance {:.2}mm).",
+                                            mv.op_kind, gouge, iname, sx, sy, sz, req_clear
+                                        ),
+                                        format!(
+                                            "Cutter center must stay >= {:.2}mm outside island '{}'.",
+                                            req_clear, iname
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
