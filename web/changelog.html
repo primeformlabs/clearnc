@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.28.0" />
+  <link rel="stylesheet" href="./landing.css?v=0.29.0" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.28.0</span>
+        <span class="brand-tag">v0.29.0</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.28.0
+            Release Notes &middot; ClearNC v0.29.0
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -83,7 +83,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 80 of 80 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 81 of 81 releases</span>
         </div>
       </div>
     </section>
@@ -125,8 +125,42 @@
           </article>
           -->
 
-          <!-- ===== v0.28.0 (LATEST): External NC Verification, Full Flavor Parity, Unified IPW, Lean 4 Multi-Stage Proofs, -43% WASM & Tapping Physics ===== -->
-          <article id="v0.28.0" class="release-entry latest" data-categories="5axis language gcode sim">
+          <!-- ===== v0.29.0 (LATEST): Full 4-Flavor Studio & External NC Verification, Explicit Toolpath Gouge Checks, Lean 4 Tool-Setup Certification, Fast-Path All-Flavor Sim & Lathe Chuck-Grip Audit ===== -->
+          <article id="v0.29.0" class="release-entry latest" data-categories="5axis language gcode sim">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.29.0" target="_blank" rel="noopener noreferrer">v0.29.0</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 21, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-gcode">Verify-NC &amp; Gouge</span>
+                <span class="release-tag tag-5axis">5-Axis &amp; Mill-Turn</span>
+                <span class="release-tag tag-sim">Lean 4 &amp; Fast Sim</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Major Milestone Release &middot; 4-Flavor Studio Wiring, Siemens/Okuma Macros, Explicit Gouge Checks &amp; Lean 4 Tool-Setup Proofs</span>
+                  <h2>ClearNC Studio 4-Flavor Verification &amp; Custom Machines, Siemens/Okuma Macro Emulation, Explicit Toolpath Gouge Guard, Part-Reference Datums, Lean 4 Tool-Setup Certification, Fast-Path 4-Flavor Sim &amp; Lathe Chuck-Grip Physics</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge added">Added</span><span><strong>ClearNC Studio Verify External NC Modal, Custom Machine JSON Import &amp; 4-Flavor Prove / Safe-Restart (#90):</strong> Adds a first-class <em>Verify External NC</em> workflow in ClearNC Studio supporting all four flavors (3-Axis Mill, Lathe, 5-Axis Mill, and Mill-Turn) with file drop/paste, machine &amp; stock selection, and rich diagnostic/macro summary cards, alongside browser Custom Machine Profile JSON import and Studio-wide <code>--prove</code> &amp; <code>--safe-restart</code> support across Lathe, 5-Axis, and Mill-Turn.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Siemens 840D &amp; Okuma OSP Macro Emulation + 5-Axis &amp; Mill-Turn External NC Verification (#91):</strong> Extends standalone external G-code verification to <code>mill_5axis</code> and <code>mill_turn</code> programs and adds deterministic bounded emulation for Siemens <code>R0..R999</code> / <code>IF..ELSE..ENDIF</code> / <code>WHILE..ENDWHILE</code> / <code>REPEAT..UNTIL</code> / <code>GOTOF</code> / <code>GOTOB</code> and Okuma <code>V1..V200</code> / <code>IF [...] Nxxxx</code> / <code>CALL Oxxxx</code> / <code>RTS</code> control macros.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Explicit &amp; Sampled Toolpath Gouge Verification (#87):</strong> Enforces closed-loop <code>CNC-GC06</code> gouge checks across explicit <code>toolpath</code> and <code>surface_finish</code> motions against optional <code>protect</code> / <code>protect_islands</code> / <code>floor_z</code> geometry annotations, flagging swapped corner arcs, wall violations, and floor over-cuts instead of silently skipping verification.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Exact <code>datum.part_ref</code> Positioning &amp; Material-Aware Partial-Side Profiling (#86):</strong> Allows 3-axis setups to anchor part geometry directly to pre-machined datum faces via <code>datum.part_ref</code> while preventing unsafe raw-edge references, and upgrades partial-side <code>profile_outside</code> to skip air-roughing on cleared faces with material-aware radial engagement defaults.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Lean 4 Formal Tool-Setup Certification &amp; Zero-Warning Proof Suite (#89):</strong> Wires the Lean 4 formal tool-setup safety proof checker end-to-end into native &amp; WASM certification across all four flavors, adds full multi-flavor parity tests, and clears every remaining Lean compiler warning across the formal proof suite.</span></li>
+                <li><span class="change-badge improved">Improved</span><span><strong>Zero-Redundancy Fast-Path Verification Across All 4 Flavors (#92):</strong> Extends canonical-motion hash fast-path verification to Lathe, 5-Axis, and Mill-Turn so clean ClearNC-emitted programs skip redundant re-simulation while any tampered G-code still triggers full crash detection.</span></li>
+                <li><span class="change-badge improved">Improved</span><span><strong>Lathe Chuck-Jaw Grip Audit (<code>CNC-SIM06</code>) &amp; Engagement Modulation Telemetry (#93):</strong> Detects Op 2 air-clamping and dangerously short chuck grip lengths on turning programs, and surfaces opt-in corner-deceleration &amp; radial chip-thinning modulation statistics directly in compile reports.</span></li>
+                <li><span class="change-badge verified">Verified</span><span>All 207 Rust core tests, 8 targeted integration suites across 55 machines, 42/42 zero-warning Lean 4 formal proof jobs (native &amp; WASM parity), 65/65 Node &amp; Cloudflare team parity tests, embed viewer &amp; Studio web checks passed on <code>v0.29.0</code>.</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html">Open ClearNC Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.28.0: External NC Verification, Full Flavor Parity, Unified IPW, Lean 4 Multi-Stage Proofs, -43% WASM & Tapping Physics ===== -->
+          <article id="v0.28.0" class="release-entry" data-categories="5axis language gcode sim">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.28.0" target="_blank" rel="noopener noreferrer">v0.28.0</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 20, 2026</span>
@@ -3143,7 +3177,7 @@
           <span class="brand">
             <span>ClearNC</span>
           </span>
-          <span>v0.28.0 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
+          <span>v0.29.0 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
         </div>
 
         <div class="footer-links">
@@ -3158,6 +3192,6 @@
     </div>
   </footer>
 
-  <script src="./landing.js?v=0.28.0"></script>
+  <script src="./landing.js?v=0.29.0"></script>
 </body>
 </html>

@@ -1,32 +1,32 @@
 {
   "name": "clearnc-embed-viewer",
-  "version": "0.28.0",
-  "tag": "v0.28.0",
-  "engine_version": "0.28.0",
-  "wasm_sha256": "81474933630e13d0aafdace3b8c30abb8d20575faf77ef3208aacf7ffe83353e",
+  "version": "0.29.0",
+  "tag": "v0.29.0",
+  "engine_version": "0.29.0",
+  "wasm_sha256": "cb869b0900a844672d76c8149749cb0874ab6bcc94334c9534cf7cc6d43d1351",
   "cache_control": "public, max-age=31536000, immutable",
   "entry": {
-    "visualizer": "./clearnc-visualizer.js?v=0.28.0",
-    "wasm": "./clearnc-wasm.js?v=0.28.0",
-    "worker": "./clearnc-compiler-worker.js?v=0.28.0",
-    "styles": "./clearnc-styles.js?v=0.28.0"
+    "visualizer": "./clearnc-visualizer.js?v=0.29.0",
+    "wasm": "./clearnc-wasm.js?v=0.29.0",
+    "worker": "./clearnc-compiler-worker.js?v=0.29.0",
+    "styles": "./clearnc-styles.js?v=0.29.0"
   },
   "files": {
     "clearnc.wasm": {
-      "bytes": 7159791,
-      "sha256": "81474933630e13d0aafdace3b8c30abb8d20575faf77ef3208aacf7ffe83353e"
+      "bytes": 7307007,
+      "sha256": "cb869b0900a844672d76c8149749cb0874ab6bcc94334c9534cf7cc6d43d1351"
     },
     "clearnc-wasm.js": {
-      "bytes": 41913,
-      "sha256": "6a4e328aa1104ccdcc06080867740ae050c1b1b1ff16b8463623176f85ccd316"
+      "bytes": 45082,
+      "sha256": "0b97f6ee7975a4e29293f5ae3eb43f48ccc9106cd89cf5f0b57aa3faca09c6e7"
     },
     "clearnc-compiler-worker.js": {
-      "bytes": 26071,
-      "sha256": "be8a989066190959745567ff45e9ca67d98a647a82879feb1535cff303272507"
+      "bytes": 27716,
+      "sha256": "7a97955a43e86f797b60a8916661198c0c18f034444348e57c6ebabd97360e4c"
     },
     "clearnc-visualizer.js": {
       "bytes": 715758,
-      "sha256": "6cd796d3ede3e5aad179169a435bdab8c350e553a4a6ce8e220335f501b36db2"
+      "sha256": "0dcdb9d8dabb0bff665bfe0d165c6d28af6f60f4f84b3b311507a8a14a553688"
     },
     "clearnc-cad.js": {
       "bytes": 162537,
@@ -42,11 +42,11 @@
     },
     "clearnc-measure.js": {
       "bytes": 183931,
-      "sha256": "eb9e13887d1e9122276c667957ac4ca330f6ea8a6f3be834d3073ab4f304c955"
+      "sha256": "113c81791ace035f80925fa7d09c429f9c826ee4cb9f7d054c2e1d587c18a3b3"
     },
     "clearnc-styles.js": {
-      "bytes": 348524,
-      "sha256": "210fb58957b763bda0e62d27e8112307012307b0d917edf47628794dd126a011"
+      "bytes": 353477,
+      "sha256": "070910f9ad33d486b72df6940ea671c0adae30ce86f63abba1955223225e3945"
     }
   }
 }
