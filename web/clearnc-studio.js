@@ -2749,7 +2749,9 @@ export class ClearNCStudioElement extends HTMLElement {
                   <span>Flavor</span>
                   <select data-el="verify-nc-flavor">
                     <option value="mill_3axis">mill_3axis</option>
+                    <option value="mill_5axis">mill_5axis</option>
                     <option value="lathe">lathe</option>
+                    <option value="mill_turn">mill_turn</option>
                   </select>
                 </label>
                 <label class="verify-nc-field">
@@ -3060,10 +3062,11 @@ export class ClearNCStudioElement extends HTMLElement {
     });
     this.verifyNcStockFormEl?.addEventListener('change', () => this._syncVerifyNcStockInputs());
     this.verifyNcFlavorEl?.addEventListener('change', () => {
-      if (this.verifyNcFlavorEl.value === 'lathe' && this.verifyNcStockFormEl) {
+      const fl = this.verifyNcFlavorEl.value;
+      if ((fl === 'lathe' || fl === 'mill_turn') && this.verifyNcStockFormEl) {
         this.verifyNcStockFormEl.value = 'round_bar';
         this._syncVerifyNcStockInputs();
-      } else if (this.verifyNcFlavorEl.value === 'mill_3axis' && this.verifyNcStockFormEl) {
+      } else if ((fl === 'mill_3axis' || fl === 'mill_5axis') && this.verifyNcStockFormEl) {
         this.verifyNcStockFormEl.value = 'block';
         this._syncVerifyNcStockInputs();
       }
@@ -15622,6 +15625,14 @@ export class ClearNCStudioElement extends HTMLElement {
         .join('');
       if (curCtrl && machines.some((m) => m.id === curCtrl)) {
         this.verifyNcControllerEl.value = curCtrl;
+        const matched = machines.find((m) => m.id === curCtrl);
+        if (matched?.flavor && this.verifyNcFlavorEl) {
+          this.verifyNcFlavorEl.value = matched.flavor;
+          if (this.verifyNcStockFormEl) {
+            this.verifyNcStockFormEl.value =
+              matched.flavor === 'lathe' || matched.flavor === 'mill_turn' ? 'round_bar' : 'block';
+          }
+        }
       }
     }
     this._syncVerifyNcStockInputs();
