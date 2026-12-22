@@ -671,6 +671,8 @@ pub fn post_mill3_with_options(
     let prestage_next = machine_prestage || opts.prestage_next_tool;
     let tsc_on = machine.options.tsc_on_mcode.as_deref();
     let tsc_off = machine.options.tsc_off_mcode.as_deref();
+    let air_on = machine.options.air_on_mcode.as_deref();
+    let air_off = machine.options.air_off_mcode.as_deref();
     let rigid_tap_style = machine.options.rigid_tap_style;
     let emit_siemens_native = is_siemens && machine.options.emit_siemens_native_cycles;
     let emit_safe_restart = opts.safe_restart_blocks || opts.prove_mode;
@@ -925,11 +927,13 @@ pub fn post_mill3_with_options(
         let mut last_coolant_mode: Option<&'static str> = None;
         let mut tsc_active = false;
         let mut flood_active = false;
+        let mut air_active = false;
+        let mut mist_active = false;
         let mut tsc_pre_emitted = false;
         let mut spindle_running = false;
         let mut spindle_needs_restart = false;
         let mut pending_g43_h: Option<usize> = None;
-        let mut pending_flood_after_g43 = false;
+        let mut pending_coolant_after_g43: Option<&'static str> = None;
         let mut skip_next_xy_rapid = false;
         let mut emitted_skipped_steps: Vec<(usize, String)> = Vec::new();
 
@@ -1051,6 +1055,9 @@ pub fn post_mill3_with_options(
                 }
                 let was_flood = flood_active;
                 let was_tsc = tsc_active;
+                let was_air = air_active;
+                let was_mist = mist_active;
+                let mut emitted_m09 = false;
                 if tsc_active {
                     if let Some(off_m) = tsc_off {
                         if off_m != "M09" {
@@ -1061,15 +1068,34 @@ pub fn post_mill3_with_options(
                             ));
                         } else {
                             lines.push("M09".into());
+                            emitted_m09 = true;
                         }
                     } else {
                         lines.push("M09".into());
+                        emitted_m09 = true;
                     }
                     tsc_active = false;
                 }
-                if flood_active {
-                    lines.push("M09".into());
+                if air_active {
+                    if let Some(off_m) = air_off {
+                        if off_m != "M09" {
+                            lines.push(fmt_inline_comment(is_siemens, off_m, "AIR BLAST OFF"));
+                        } else if !emitted_m09 {
+                            lines.push("M09".into());
+                            emitted_m09 = true;
+                        }
+                    } else if !emitted_m09 {
+                        lines.push("M09".into());
+                        emitted_m09 = true;
+                    }
+                    air_active = false;
+                }
+                if flood_active || mist_active {
+                    if !emitted_m09 {
+                        lines.push("M09".into());
+                    }
                     flood_active = false;
+                    mist_active = false;
                 }
                 let (has_z_rapid, has_spindle, has_coolant) =
                     step_restart_lookahead(&setup.moves, mv_idx, &modal);
@@ -1129,9 +1155,27 @@ pub fn post_mill3_with_options(
                             ));
                             tsc_active = true;
                         }
+                    } else if was_air || last_coolant_mode == Some("air") {
+                        if pending_g43_reapply_h.is_some() {
+                            pending_coolant_after_g43 = Some("air");
+                        } else {
+                            lines.push(fmt_inline_comment(
+                                is_siemens,
+                                air_on.unwrap_or("M07"),
+                                "AIR BLAST ON",
+                            ));
+                            air_active = true;
+                        }
+                    } else if was_mist || last_coolant_mode == Some("mist") {
+                        if pending_g43_reapply_h.is_some() {
+                            pending_coolant_after_g43 = Some("mist");
+                        } else {
+                            lines.push(fmt_inline_comment(is_siemens, "M07", "MIST COOLANT ON"));
+                            mist_active = true;
+                        }
                     } else if was_flood || last_coolant_mode == Some("flood") {
                         if pending_g43_reapply_h.is_some() {
-                            pending_flood_after_g43 = true;
+                            pending_coolant_after_g43 = Some("flood");
                         } else {
                             lines.push("M08".into());
                             flood_active = true;
@@ -1326,6 +1370,7 @@ pub fn post_mill3_with_options(
                     if let Some(prev_sm) = active_smoothing.take() {
                         lines.push(prev_sm.off_cmd);
                     }
+                    let mut emitted_m09 = false;
                     if tsc_active {
                         if let Some(off_m) = tsc_off {
                             if off_m != "M09" {
@@ -1336,18 +1381,37 @@ pub fn post_mill3_with_options(
                                 ));
                             } else {
                                 lines.push("M09".into());
+                                emitted_m09 = true;
                             }
                         } else {
                             lines.push("M09".into());
+                            emitted_m09 = true;
                         }
                         tsc_active = false;
                         if is_haas {
                             spindle_running = false;
                         }
                     }
-                    if flood_active {
-                        lines.push("M09".into());
+                    if air_active {
+                        if let Some(off_m) = air_off {
+                            if off_m != "M09" {
+                                lines.push(fmt_inline_comment(is_siemens, off_m, "AIR BLAST OFF"));
+                            } else if !emitted_m09 {
+                                lines.push("M09".into());
+                                emitted_m09 = true;
+                            }
+                        } else if !emitted_m09 {
+                            lines.push("M09".into());
+                            emitted_m09 = true;
+                        }
+                        air_active = false;
+                    }
+                    if flood_active || mist_active {
+                        if !emitted_m09 {
+                            lines.push("M09".into());
+                        }
                         flood_active = false;
+                        mist_active = false;
                     }
                     if spindle_running {
                         lines.push("M05".into());
@@ -1421,7 +1485,7 @@ pub fn post_mill3_with_options(
                     }
                     pending_g43_h = None;
                     pending_g43_reapply_h = None;
-                    pending_flood_after_g43 = false;
+                    pending_coolant_after_g43 = None;
                     active_tool_name = tn.to_string();
                     if opts.prove_mode {
                         need_prove_z_check = true;
@@ -1505,6 +1569,8 @@ pub fn post_mill3_with_options(
                     let c = mv.coolant.as_deref().unwrap_or("flood");
                     match c {
                         "off" => {
+                            pending_coolant_after_g43 = None;
+                            let mut emitted_m09 = false;
                             if tsc_active {
                                 tsc_active = false;
                                 if let Some(off_m) = tsc_off {
@@ -1518,25 +1584,63 @@ pub fn post_mill3_with_options(
                                             spindle_running = false;
                                             spindle_needs_restart = true;
                                         }
-                                        if flood_active {
-                                            lines.push("M09".into());
-                                            flood_active = false;
-                                        }
                                     } else {
                                         lines.push("M09".into());
-                                        flood_active = false;
+                                        emitted_m09 = true;
                                     }
                                 } else {
                                     lines.push("M09".into());
-                                    flood_active = false;
+                                    emitted_m09 = true;
                                 }
-                            } else if flood_active {
-                                lines.push("M09".into());
+                            }
+                            if air_active {
+                                air_active = false;
+                                if let Some(off_m) = air_off {
+                                    if off_m != "M09" {
+                                        lines.push(fmt_inline_comment(
+                                            is_siemens,
+                                            off_m,
+                                            "AIR BLAST OFF",
+                                        ));
+                                    } else if !emitted_m09 {
+                                        lines.push("M09".into());
+                                        emitted_m09 = true;
+                                    }
+                                } else if !emitted_m09 {
+                                    lines.push("M09".into());
+                                    emitted_m09 = true;
+                                }
+                            }
+                            if flood_active || mist_active {
+                                if !emitted_m09 {
+                                    lines.push("M09".into());
+                                }
                                 flood_active = false;
+                                mist_active = false;
                             }
                         }
                         "through_spindle" | "tsc" if tsc_on.is_some() => {
                             last_coolant_mode = Some("tsc");
+                            if air_active {
+                                air_active = false;
+                                if let Some(off_m) = air_off {
+                                    if off_m != "M09" {
+                                        lines.push(fmt_inline_comment(
+                                            is_siemens,
+                                            off_m,
+                                            "AIR BLAST OFF",
+                                        ));
+                                    } else {
+                                        lines.push("M09".into());
+                                    }
+                                } else {
+                                    lines.push("M09".into());
+                                }
+                            }
+                            if mist_active {
+                                lines.push("M09".into());
+                                mist_active = false;
+                            }
                             if tsc_pre_emitted {
                                 tsc_pre_emitted = false;
                             } else {
@@ -1552,10 +1656,114 @@ pub fn post_mill3_with_options(
                                 }
                             }
                         }
+                        "air" => {
+                            last_coolant_mode = Some("air");
+                            if tsc_active {
+                                tsc_active = false;
+                                if let Some(off_m) = tsc_off {
+                                    if off_m != "M09" {
+                                        lines.push(fmt_inline_comment(
+                                            is_siemens,
+                                            off_m,
+                                            "THROUGH-SPINDLE COOLANT OFF",
+                                        ));
+                                        if is_haas && spindle_running {
+                                            spindle_running = false;
+                                            spindle_needs_restart = true;
+                                        }
+                                    } else {
+                                        lines.push("M09".into());
+                                    }
+                                } else {
+                                    lines.push("M09".into());
+                                }
+                            }
+                            if flood_active || mist_active {
+                                lines.push("M09".into());
+                                flood_active = false;
+                                mist_active = false;
+                            }
+                            if pending_g43_h.is_some() || pending_g43_reapply_h.is_some() {
+                                pending_coolant_after_g43 = Some("air");
+                            } else {
+                                lines.push(fmt_inline_comment(
+                                    is_siemens,
+                                    air_on.unwrap_or("M07"),
+                                    "AIR BLAST ON",
+                                ));
+                                air_active = true;
+                            }
+                        }
+                        "mist" => {
+                            last_coolant_mode = Some("mist");
+                            if tsc_active {
+                                tsc_active = false;
+                                if let Some(off_m) = tsc_off {
+                                    if off_m != "M09" {
+                                        lines.push(fmt_inline_comment(
+                                            is_siemens,
+                                            off_m,
+                                            "THROUGH-SPINDLE COOLANT OFF",
+                                        ));
+                                        if is_haas && spindle_running {
+                                            spindle_running = false;
+                                            spindle_needs_restart = true;
+                                        }
+                                    } else {
+                                        lines.push("M09".into());
+                                    }
+                                } else {
+                                    lines.push("M09".into());
+                                }
+                            }
+                            if air_active {
+                                air_active = false;
+                                if let Some(off_m) = air_off {
+                                    if off_m != "M09" {
+                                        lines.push(fmt_inline_comment(
+                                            is_siemens,
+                                            off_m,
+                                            "AIR BLAST OFF",
+                                        ));
+                                    } else {
+                                        lines.push("M09".into());
+                                    }
+                                } else {
+                                    lines.push("M09".into());
+                                }
+                            }
+                            if flood_active {
+                                lines.push("M09".into());
+                                flood_active = false;
+                            }
+                            if pending_g43_h.is_some() || pending_g43_reapply_h.is_some() {
+                                pending_coolant_after_g43 = Some("mist");
+                            } else {
+                                lines.push(fmt_inline_comment(
+                                    is_siemens,
+                                    "M07",
+                                    "MIST COOLANT ON",
+                                ));
+                                mist_active = true;
+                            }
+                        }
                         _ => {
                             last_coolant_mode = Some("flood");
+                            if air_active {
+                                air_active = false;
+                                if let Some(off_m) = air_off {
+                                    if off_m != "M09" {
+                                        lines.push(fmt_inline_comment(
+                                            is_siemens,
+                                            off_m,
+                                            "AIR BLAST OFF",
+                                        ));
+                                    }
+                                }
+                            }
+                            mist_active = false;
                             if pending_g43_h.is_some() || pending_g43_reapply_h.is_some() {
-                                pending_flood_after_g43 = true;
+                                pending_coolant_after_g43 = Some("flood");
                             } else {
                                 lines.push("M08".into());
                                 flood_active = true;
@@ -1571,6 +1779,7 @@ pub fn post_mill3_with_options(
                     if let Some(prev_sm) = active_smoothing.take() {
                         lines.push(prev_sm.off_cmd);
                     }
+                    let mut emitted_m09 = false;
                     if tsc_active {
                         if let Some(off_m) = tsc_off {
                             if off_m != "M09" {
@@ -1581,18 +1790,37 @@ pub fn post_mill3_with_options(
                                 ));
                             } else {
                                 lines.push("M09".into());
+                                emitted_m09 = true;
                             }
                         } else {
                             lines.push("M09".into());
+                            emitted_m09 = true;
                         }
                         tsc_active = false;
                         if is_haas {
                             spindle_running = false;
                         }
                     }
-                    if flood_active {
-                        lines.push("M09".into());
+                    if air_active {
+                        if let Some(off_m) = air_off {
+                            if off_m != "M09" {
+                                lines.push(fmt_inline_comment(is_siemens, off_m, "AIR BLAST OFF"));
+                            } else if !emitted_m09 {
+                                lines.push("M09".into());
+                                emitted_m09 = true;
+                            }
+                        } else if !emitted_m09 {
+                            lines.push("M09".into());
+                            emitted_m09 = true;
+                        }
+                        air_active = false;
+                    }
+                    if flood_active || mist_active {
+                        if !emitted_m09 {
+                            lines.push("M09".into());
+                        }
                         flood_active = false;
+                        mist_active = false;
                     }
                     if spindle_running {
                         lines.push("M05".into());
@@ -2388,10 +2616,29 @@ pub fn post_mill3_with_options(
                                     lines.push(format!("G00 G43 H{h:02} Z{fz}"));
                                     modal.z = Some(fz);
                                     pending_g43_h = None;
-                                    if pending_flood_after_g43 {
-                                        lines.push("M08".into());
-                                        flood_active = true;
-                                        pending_flood_after_g43 = false;
+                                    if let Some(pending_c) = pending_coolant_after_g43.take() {
+                                        match pending_c {
+                                            "air" => {
+                                                lines.push(fmt_inline_comment(
+                                                    is_siemens,
+                                                    air_on.unwrap_or("M07"),
+                                                    "AIR BLAST ON",
+                                                ));
+                                                air_active = true;
+                                            }
+                                            "mist" => {
+                                                lines.push(fmt_inline_comment(
+                                                    is_siemens,
+                                                    "M07",
+                                                    "MIST COOLANT ON",
+                                                ));
+                                                mist_active = true;
+                                            }
+                                            _ => {
+                                                lines.push("M08".into());
+                                                flood_active = true;
+                                            }
+                                        }
                                     }
                                     skip_next_xy_rapid = true;
                                     continue;
@@ -2402,10 +2649,29 @@ pub fn post_mill3_with_options(
                             modal.g_mode = Some(0);
                             modal.z = Some(fz);
                             pending_g43_h = None;
-                            if pending_flood_after_g43 {
-                                lines.push("M08".into());
-                                flood_active = true;
-                                pending_flood_after_g43 = false;
+                            if let Some(pending_c) = pending_coolant_after_g43.take() {
+                                match pending_c {
+                                    "air" => {
+                                        lines.push(fmt_inline_comment(
+                                            is_siemens,
+                                            air_on.unwrap_or("M07"),
+                                            "AIR BLAST ON",
+                                        ));
+                                        air_active = true;
+                                    }
+                                    "mist" => {
+                                        lines.push(fmt_inline_comment(
+                                            is_siemens,
+                                            "M07",
+                                            "MIST COOLANT ON",
+                                        ));
+                                        mist_active = true;
+                                    }
+                                    _ => {
+                                        lines.push("M08".into());
+                                        flood_active = true;
+                                    }
+                                }
                             }
                             continue;
                         } else if mv.z.is_some() {
@@ -2426,10 +2692,29 @@ pub fn post_mill3_with_options(
                             modal.z = Some(fz);
                             lines.push(w.join(" "));
                             pending_g43_h = None;
-                            if pending_flood_after_g43 {
-                                lines.push("M08".into());
-                                flood_active = true;
-                                pending_flood_after_g43 = false;
+                            if let Some(pending_c) = pending_coolant_after_g43.take() {
+                                match pending_c {
+                                    "air" => {
+                                        lines.push(fmt_inline_comment(
+                                            is_siemens,
+                                            air_on.unwrap_or("M07"),
+                                            "AIR BLAST ON",
+                                        ));
+                                        air_active = true;
+                                    }
+                                    "mist" => {
+                                        lines.push(fmt_inline_comment(
+                                            is_siemens,
+                                            "M07",
+                                            "MIST COOLANT ON",
+                                        ));
+                                        mist_active = true;
+                                    }
+                                    _ => {
+                                        lines.push("M08".into());
+                                        flood_active = true;
+                                    }
+                                }
                             }
                             continue;
                         }
@@ -2468,10 +2753,29 @@ pub fn post_mill3_with_options(
                                 modal.z = Some(fz);
                                 lines.push(w.join(" "));
                                 pending_g43_reapply_h = None;
-                                if pending_flood_after_g43 {
-                                    lines.push("M08".into());
-                                    flood_active = true;
-                                    pending_flood_after_g43 = false;
+                                if let Some(pending_c) = pending_coolant_after_g43.take() {
+                                    match pending_c {
+                                        "air" => {
+                                            lines.push(fmt_inline_comment(
+                                                is_siemens,
+                                                air_on.unwrap_or("M07"),
+                                                "AIR BLAST ON",
+                                            ));
+                                            air_active = true;
+                                        }
+                                        "mist" => {
+                                            lines.push(fmt_inline_comment(
+                                                is_siemens,
+                                                "M07",
+                                                "MIST COOLANT ON",
+                                            ));
+                                            mist_active = true;
+                                        }
+                                        _ => {
+                                            lines.push("M08".into());
+                                            flood_active = true;
+                                        }
+                                    }
                                 }
                                 continue;
                             }
@@ -2975,6 +3279,17 @@ pub fn post_mill3_with_options(
                         off_m,
                         "THROUGH-SPINDLE COOLANT OFF",
                     ));
+                } else {
+                    lines.push("M09".into());
+                }
+            } else {
+                lines.push("M09".into());
+            }
+        }
+        if air_active {
+            if let Some(off_m) = air_off {
+                if off_m != "M09" {
+                    lines.push(fmt_inline_comment(is_siemens, off_m, "AIR BLAST OFF"));
                 } else {
                     lines.push("M09".into());
                 }

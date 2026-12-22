@@ -50,13 +50,17 @@ pub(crate) fn verify_mill5_gcode_with_plan_sim(
     let prefer_bc = machine_profile
         .as_ref()
         .is_some_and(|m| matches!(m.kinematics.archetype.as_str(), "trunnion_bc" | "head_table_bc"));
+    let is_trunnion_ab = machine_profile
+        .as_ref()
+        .is_some_and(|m| m.kinematics.archetype == "trunnion_ab");
     let has_c_brake = machine_profile
         .as_ref()
         .is_some_and(|m| m.options.c_axis_clamp_mcode.is_some());
-    // Gate machine-profile rotary limits strictly behind `trunnion_bc || remap_rotary_to_limits`
+    // Gate machine-profile rotary limits strictly behind `trunnion_bc || trunnion_ab || remap_rotary_to_limits`
     // so legacy `trunnion_ac` machines continue using `eval_machine_range(prog, ...)`.
     let use_machine_rot_limits = machine_profile.as_ref().is_some_and(|m| {
-        m.kinematics.archetype == "trunnion_bc" || m.options.remap_rotary_to_limits
+        matches!(m.kinematics.archetype.as_str(), "trunnion_bc" | "trunnion_ab")
+            || m.options.remap_rotary_to_limits
     });
 
     let pocket_map = build_pocket_map(plan, tooling_map);
@@ -66,7 +70,9 @@ pub(crate) fn verify_mill5_gcode_with_plan_sim(
         (
             k.a_limits_deg.map(|[lo, hi]| (lo, hi)).unwrap_or((0.0, 0.0)),
             k.b_limits_deg.map(|[lo, hi]| (lo, hi)).unwrap_or((0.0, 0.0)),
-            k.c_limits_deg.map(|[lo, hi]| (lo, hi)).unwrap_or((-360.0, 360.0)),
+            k.c_limits_deg
+                .map(|[lo, hi]| (lo, hi))
+                .unwrap_or(if is_trunnion_ab { (0.0, 0.0) } else { (-360.0, 360.0) }),
         )
     } else {
         (
@@ -139,6 +145,7 @@ pub(crate) fn verify_mill5_gcode_with_plan_sim(
         let mut g91_active = false;
         let mut crc_active = false;
         let mut g187_active = false;
+        let mut haas_air_active = false;
         let mut fanuc_smooth_active = false;
         let mut okuma_nurbs_active = false;
         let mut okuma_wcs_active = false;
@@ -316,6 +323,12 @@ pub(crate) fn verify_mill5_gcode_with_plan_sim(
                 spindle_on = false;
                 reported_spindle_stop = false;
             }
+            if is_haas && has_g_code(&codes, "M83") {
+                haas_air_active = true;
+            }
+            if is_haas && has_g_code(&codes, "M84") {
+                haas_air_active = false;
+            }
 
             // Track rotary brake clamp/unclamp M-codes
             if has_g_code(&codes, "M11") {
@@ -333,6 +346,39 @@ pub(crate) fn verify_mill5_gcode_with_plan_sim(
 
             // Track Haas G187 smoothing & Fanuc/Syntec G05.1 / G05 smoothing
             if has_g_code(&codes, "G187") {
+                if let Some(&p_val) = words.get(&'P') {
+                    let p_int = p_val.round() as i32;
+                    if !matches!(p_int, 1 | 2 | 3) || (p_val - p_int as f64).abs() > 1e-4 {
+                        modal_errors += 1;
+                        issues.push(GcodeVerifyIssue {
+                            code: "CNC-GC02".into(),
+                            severity: Severity::Error,
+                            rule: "gcode_haas_g187_invalid_p".into(),
+                            program_key: prog_key.clone(),
+                            gcode_line: ln,
+                            message: format!("Haas G187 smoothing P{p_val} is invalid (must be P1 rough, P2 medium, or P3 finish)."),
+                            hint: Some("Use G187 P1 (rough), G187 P2 (medium), G187 P3 (finish), or bare G187 (reset).".into()),
+                            setup_index: Some(setup_idx),
+                            source_line: None,
+                        });
+                    }
+                }
+                if let Some(&e_val) = words.get(&'E') {
+                    if e_val <= 0.0 {
+                        modal_errors += 1;
+                        issues.push(GcodeVerifyIssue {
+                            code: "CNC-GC02".into(),
+                            severity: Severity::Error,
+                            rule: "gcode_haas_g187_invalid_e".into(),
+                            program_key: prog_key.clone(),
+                            gcode_line: ln,
+                            message: "Haas G187 E corner-rounding tolerance must be strictly positive.".into(),
+                            hint: Some("Specify a positive tolerance such as E0.01 or omit E.".into()),
+                            setup_index: Some(setup_idx),
+                            source_line: None,
+                        });
+                    }
+                }
                 if words.contains_key(&'P') || words.contains_key(&'E') {
                     g187_active = true;
                 } else {
@@ -780,6 +826,20 @@ pub(crate) fn verify_mill5_gcode_with_plan_sim(
                         source_line: None,
                     });
                 }
+                if is_haas && haas_air_active {
+                    modal_errors += 1;
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC02".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_haas_air_active".into(),
+                        program_key: prog_key.clone(),
+                        gcode_line: ln,
+                        message: "Tool change (M06) commanded while Haas M83 Auto Air Gun is still active (missing M84).".into(),
+                        hint: Some("Emit M84 to shut off Haas Auto Air Gun before M06.".into()),
+                        setup_index: Some(setup_idx),
+                        source_line: None,
+                    });
+                }
                 if is_haas && g187_active {
                     modal_errors += 1;
                     issues.push(GcodeVerifyIssue {
@@ -869,6 +929,20 @@ pub(crate) fn verify_mill5_gcode_with_plan_sim(
             // Program end modal safety checks (M30, or M02 on Okuma OSP)
             if has_g_code(&codes, "M30") || (is_okuma && has_g_code(&codes, "M02")) {
                 saw_m30 = true;
+                if is_haas && haas_air_active {
+                    modal_errors += 1;
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC02".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_haas_air_active".into(),
+                        program_key: prog_key.clone(),
+                        gcode_line: ln,
+                        message: "Program ended (M30) while Haas M83 Auto Air Gun was still active (missing M84).".into(),
+                        hint: Some("Emit M84 to shut off Haas Auto Air Gun before M30.".into()),
+                        setup_index: Some(setup_idx),
+                        source_line: None,
+                    });
+                }
                 if twp_active {
                     modal_errors += 1;
                     issues.push(GcodeVerifyIssue {
@@ -1017,7 +1091,12 @@ pub(crate) fn verify_mill5_gcode_with_plan_sim(
                 check_rot_limits(ln, cur_rot[0], cur_rot[1], cur_rot[2], &mut modal_errors, &mut issues);
                 twp_active = true;
                 twp_origin = [0.0, 0.0, 0.0];
-                twp_basis = crate::compiler_mill5::work_plane_basis(cur_rot[0], cur_rot[1], cur_rot[2]);
+                let (eff_a, eff_b, eff_c) = if is_trunnion_ab {
+                    (cur_rot[0], 0.0, cur_rot[1])
+                } else {
+                    (cur_rot[0], cur_rot[1], cur_rot[2])
+                };
+                twp_basis = crate::compiler_mill5::work_plane_basis(eff_a, eff_b, eff_c);
                 cur_axis = twp_basis.2;
                 cur_local = [0.0, 0.0, safe_home_z];
                 sim_moves.push(Move {
@@ -1025,17 +1104,17 @@ pub(crate) fn verify_mill5_gcode_with_plan_sim(
                     x: Some(0.0),
                     y: Some(0.0),
                     z: Some(0.0),
-                    a: Some(cur_rot[0]),
-                    b: Some(cur_rot[1]),
-                    c: Some(cur_rot[2]),
+                    a: Some(eff_a),
+                    b: Some(eff_b),
+                    c: Some(eff_c),
                     tx: Some(cur_axis[0]),
                     ty: Some(cur_axis[1]),
                     tz: Some(cur_axis[2]),
                     meta: json!({
                         "origin": [0.0, 0.0, 0.0],
-                        "tilt_a_deg": cur_rot[0],
-                        "tilt_b_deg": cur_rot[1],
-                        "rotate_c_deg": cur_rot[2],
+                        "tilt_a_deg": eff_a,
+                        "tilt_b_deg": eff_b,
+                        "rotate_c_deg": eff_c,
                         "axis": cur_axis,
                     }),
                     source_line: ln,
@@ -1682,9 +1761,12 @@ pub(crate) fn verify_mill5_gcode_with_plan_sim(
                         source_line: None,
                     });
                 }
-                let ab_cmd = words.contains_key(&'A') || words.contains_key(&'B');
-                let c_cmd = words.contains_key(&'C');
-                if (ab_cmd && b_brake_clamped) || (c_cmd && c_brake_clamped) {
+                let (primary_cmd, secondary_cmd) = if is_trunnion_ab {
+                    (words.contains_key(&'A'), words.contains_key(&'B'))
+                } else {
+                    (words.contains_key(&'A') || words.contains_key(&'B'), words.contains_key(&'C'))
+                };
+                if (primary_cmd && b_brake_clamped) || (secondary_cmd && c_brake_clamped) {
                     modal_errors += 1;
                     issues.push(GcodeVerifyIssue {
                         code: "CNC-GC02".into(),
@@ -1693,7 +1775,11 @@ pub(crate) fn verify_mill5_gcode_with_plan_sim(
                         program_key: prog_key.clone(),
                         gcode_line: ln,
                         message: "Rotary axis motion commanded while Haas rotary brake (M10/M12) is clamped.".into(),
-                        hint: Some("Unclamp rotary brakes with M11 (B-axis) and M13 (C-axis) before indexing.".into()),
+                        hint: Some(if is_trunnion_ab {
+                            "Unclamp rotary brakes with M11 (A-axis) and M13 (B-axis) before indexing.".into()
+                        } else {
+                            "Unclamp rotary brakes with M11 (B-axis) and M13 (C-axis) before indexing.".into()
+                        }),
                         setup_index: Some(setup_idx),
                         source_line: None,
                     });
@@ -1734,7 +1820,11 @@ pub(crate) fn verify_mill5_gcode_with_plan_sim(
                 let nc = *words.get(&'C').unwrap_or(&cur_rot[2]);
                 check_rot_limits(ln, na, nb, nc, &mut modal_errors, &mut issues);
                 cur_rot = [na, nb, nc];
-                cur_axis = crate::compiler_mill5::work_plane_basis(na, nb, nc).2;
+                cur_axis = if is_trunnion_ab {
+                    crate::compiler_mill5::work_plane_basis(na, 0.0, nb).2
+                } else {
+                    crate::compiler_mill5::work_plane_basis(na, nb, nc).2
+                };
             }
 
             let g = if rtcp_active {
@@ -2340,7 +2430,7 @@ mod tests {
     #[test]
     fn all_wave1_mill5_machines_validate_and_pass_manifold_impeller_and_rib() {
         let machines = mill5_machines();
-        assert_eq!(machines.len(), 15, "Expected 6 legacy + 8 Wave 1 + 1 Wave 2 = 15 5-axis machines");
+        assert_eq!(machines.len(), 18, "Expected 6 legacy + 8 Wave 1 + 1 Wave 2 + 3 Haas NGC 5-axis = 18 5-axis machines");
 
         let manifold_src = load_example("manifold_5sided_mill5.cnc");
         let impeller_src = load_example("impeller_hub_tube_mill5.cnc");
@@ -2903,4 +2993,51 @@ mod tests {
             rep_twp_rtcp.issues
         );
     }
+
+    #[test]
+    fn defect_haas_5axis_air_m83_leak_and_invalid_g187_rejected() {
+        // 1. M83 (Auto Air Gun ON) left active at M30 without M84
+        let rep_air_m30 = verify_mutated("manifold_5sided_mill5.cnc", "haas_umc750ss", |nc| {
+            nc.replacen("M08", "M83 (AIR BLAST ON)", 1)
+        });
+        assert!(!rep_air_m30.ok, "M83 left active at M06/M30 must be rejected");
+        assert!(
+            rep_air_m30
+                .issues
+                .iter()
+                .any(|i| i.code == "CNC-GC02" && i.rule == "gcode_haas_air_active"),
+            "expected gcode_haas_air_active, got: {:?}",
+            rep_air_m30.issues
+        );
+
+        // 2. Invalid Haas G187 P9 smoothing mode
+        let rep_bad_p = verify_mutated("manifold_5sided_mill5.cnc", "haas_umc750ss", |nc| {
+            assert!(nc.contains("G187 P2"), "haas_umc750ss manifold must emit G187 P2");
+            nc.replacen("G187 P2", "G187 P9", 1)
+        });
+        assert!(!rep_bad_p.ok, "G187 P9 must be rejected");
+        assert!(
+            rep_bad_p
+                .issues
+                .iter()
+                .any(|i| i.code == "CNC-GC02" && i.rule == "gcode_haas_g187_invalid_p"),
+            "expected gcode_haas_g187_invalid_p, got: {:?}",
+            rep_bad_p.issues
+        );
+
+        // 3. Invalid Haas G187 E0.0 non-positive tolerance
+        let rep_bad_e = verify_mutated("manifold_5sided_mill5.cnc", "haas_umc750ss", |nc| {
+            nc.replacen("G187 P2", "G187 P2 E0.", 1)
+        });
+        assert!(!rep_bad_e.ok, "G187 P2 E0. must be rejected");
+        assert!(
+            rep_bad_e
+                .issues
+                .iter()
+                .any(|i| i.code == "CNC-GC02" && i.rule == "gcode_haas_g187_invalid_e"),
+            "expected gcode_haas_g187_invalid_e, got: {:?}",
+            rep_bad_e.issues
+        );
+    }
 }
+

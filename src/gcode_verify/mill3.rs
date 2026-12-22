@@ -1024,6 +1024,7 @@ fn replay_and_verify_mill_items(
     let mut cur_x = 0.0f64;
     let mut cur_y = 0.0f64;
     let mut cur_z = retract_z;
+    let mut haas_air_active = false;
 
     let mut cur_step_index = 1usize;
     let mut cur_step_title = String::from("G-code Replay");
@@ -1312,6 +1313,7 @@ fn replay_and_verify_mill_items(
             tsc_stopped_spindle = None;
         }
         // Haas NGC TSC spindle interlock: BOTH M88 and M89 stop the spindle!
+        // Haas NGC Auto Air Gun: M83 on / M84 off (does NOT stop spindle, must cancel before M06/M30).
         if is_haas {
             if pl.has_m(88) {
                 spindle_on = false;
@@ -1321,6 +1323,12 @@ fn replay_and_verify_mill_items(
                 spindle_on = false;
                 tsc_stopped_spindle = Some(89);
             }
+            if pl.has_m(83) {
+                haas_air_active = true;
+            }
+            if pl.has_m(84) {
+                haas_air_active = false;
+            }
         }
 
         let is_prog_end = pl.has_m(30) || (is_okuma && pl.has_m(2));
@@ -1328,6 +1336,19 @@ fn replay_and_verify_mill_items(
             flush_crc_span(&mut crc_span, &mut sim_moves);
             crc_side = 0;
             saw_m30 = true;
+            if is_haas && haas_air_active {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_haas_air_active".into(),
+                    program_key: program_key.into(),
+                    gcode_line: line_no,
+                    message: "Program ended (M30) while Haas M83 Auto Air Gun was still active (missing M84).".into(),
+                    hint: Some("Emit M84 to shut off Haas Auto Air Gun before M30.".into()),
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            }
             if in_canned_cycle {
                 issues.push(GcodeVerifyIssue {
                     code: "CNC-GC02".into(),
@@ -2332,6 +2353,19 @@ fn replay_and_verify_mill_items(
                     source_line: None,
                 });
                 active_siemens_mcall = None;
+            }
+            if is_haas && haas_air_active {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_haas_air_active".into(),
+                    program_key: program_key.into(),
+                    gcode_line: line_no,
+                    message: "Tool change M06 issued while Haas M83 Auto Air Gun is still active (missing M84).".into(),
+                    hint: Some("Emit M84 to shut off Haas Auto Air Gun before M06.".into()),
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
             }
             if g05_active {
                 issues.push(GcodeVerifyIssue {
@@ -6006,4 +6040,136 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn defect_haas_air_blast_m83_left_active_at_tool_change_and_m30_rejected() {
+        let src = r#"
+clearnc v1
+
+program "Haas_Air_Blast_Defect" {
+  flavor:   mill_3axis
+  units:    metric
+  material: "6061-T6"
+  author:   test
 }
+
+stock {
+  form: block
+  size: (80mm, 60mm, 20mm)
+}
+
+tools {
+  tool em_10 { type: flat_end_mill, dia: 10mm, flutes: 3, flute_len: 20mm, reach: 32mm, center_cutting: true }
+  tool em_6  { type: flat_end_mill, dia: 6mm,  flutes: 3, flute_len: 16mm, reach: 30mm, center_cutting: true }
+}
+
+contour pkt1 {
+  rect center: (0mm, 0mm), size: (34mm, 22mm), corner_rad: 4mm
+}
+
+contour pkt2 {
+  circle center: (0mm, 0mm), dia: 14mm
+}
+
+setup "Op 1 - Air Blast" (axis: +Z) {
+  workholding {
+    type:      vise
+    grip_z:    5mm
+    jaw_top_z: -15mm
+  }
+  datum {
+    x_zero: stock_center
+    y_zero: stock_center
+    z_zero: finished_top_face
+  }
+  safety {
+    retract_z:     25mm
+    clearance_z:   2mm
+    cut_direction: climb
+  }
+  step "Pocket 1 air" {
+    pocket {
+      tool:      em_10
+      boundary:  pkt1
+      z_top:     0mm
+      z_bottom:  -3mm
+      step_down: 3mm
+      speed:     9000 rpm
+      feed:      1200 mm/min
+      coolant:   air
+    }
+  }
+  step "Pocket 2 air" {
+    pocket {
+      tool:      em_6
+      boundary:  pkt2
+      z_top:     -3mm
+      z_bottom:  -6mm
+      step_down: 3mm
+      speed:     10000 rpm
+      feed:      1000 mm/min
+      coolant:   air
+    }
+  }
+}
+"#;
+        let (vrep, exp_opt) = crate::validate_source(src);
+        assert!(vrep.ok(), "validation failed: {}", vrep.format_human());
+        let exp = exp_opt.unwrap();
+        let (opt_prog, _) = crate::optimizer::optimize_program(&exp, Some(true));
+        let plan = crate::compiler_mill3::compile_mill3(&opt_prog);
+        let (nc_map, _) = crate::post_mill3::post_mill3(&plan, "haas_vf2", None, 1001).unwrap();
+        let s1 = nc_map.get("setup_1").expect("setup_1");
+        assert!(s1.contains("M83 (AIR BLAST ON)") && s1.contains("M84 (AIR BLAST OFF)"));
+
+        let clean = verify_mill_gcode(
+            &opt_prog,
+            &plan,
+            &CompiledGcode::Setups(nc_map.clone()),
+            "haas_vf2",
+            None,
+            SimResolution::Standard,
+        );
+        assert!(clean.ok, "clean Haas air blast program failed: {:?}", clean.issues);
+
+        // Defect 1: strip first M84 before T02 M06 tool change
+        let mut leaked_tc = nc_map.clone();
+        leaked_tc.insert("setup_1".into(), s1.replacen("M84 (AIR BLAST OFF)\n", "", 1));
+        let rep_tc = verify_mill_gcode(
+            &opt_prog,
+            &plan,
+            &CompiledGcode::Setups(leaked_tc),
+            "haas_vf2",
+            None,
+            SimResolution::Standard,
+        );
+        assert!(!rep_tc.ok, "M83 left active across M06 must be rejected");
+        assert!(
+            rep_tc.issues.iter().any(|i| i.code == "CNC-GC02" && i.rule == "gcode_haas_air_active"),
+            "expected gcode_haas_air_active on M06, got: {:?}",
+            rep_tc.issues
+        );
+
+        // Defect 2: strip ALL M84 so M83 is still active at M30
+        let mut leaked_m30 = nc_map.clone();
+        leaked_m30.insert("setup_1".into(), s1.replace("M84 (AIR BLAST OFF)\n", ""));
+        let rep_m30 = verify_mill_gcode(
+            &opt_prog,
+            &plan,
+            &CompiledGcode::Setups(leaked_m30),
+            "haas_vf2",
+            None,
+            SimResolution::Standard,
+        );
+        assert!(!rep_m30.ok, "M83 left active at M30 must be rejected");
+        assert!(
+            rep_m30
+                .issues
+                .iter()
+                .any(|i| i.code == "CNC-GC02" && i.rule == "gcode_haas_air_active" && i.message.contains("M30")),
+            "expected gcode_haas_air_active on M30, got: {:?}",
+            rep_m30.issues
+        );
+    }
+}
+

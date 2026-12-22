@@ -1110,8 +1110,13 @@ pub(crate) fn verify_compiled_gcode_with_plan_sim(
     };
 
     // Run Finished-Part Gouge Verification (`CNC-GC06`) across all supported flavors.
-    let (gouge_issues, gouge_findings) =
-        crate::gouge_verify::verify_finished_part_gouges(prog, plan, gcode, pocket_map.as_ref());
+    let (gouge_issues, gouge_findings) = crate::gouge_verify::verify_finished_part_gouges_for_controller(
+        prog,
+        plan,
+        gcode,
+        pocket_map.as_ref(),
+        Some(controller),
+    );
     if !gouge_findings.is_empty() || !gouge_issues.is_empty() {
         for f in &gouge_findings {
             if let Some(ps) = report.programs.iter_mut().find(|p| p.program_key == f.program_key) {

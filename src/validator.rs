@@ -14675,11 +14675,11 @@ fn validate_mill5(
         .get("kinematics")
         .and_then(EvalVal::as_str)
         .unwrap_or("trunnion_ac");
-    if !matches!(kin, "trunnion_ac" | "trunnion_bc" | "head_table_bc") {
+    if !matches!(kin, "trunnion_ac" | "trunnion_bc" | "trunnion_ab" | "head_table_bc") {
         report.add_error(
             "CNC-5X01",
             "invalid_kinematics",
-            format!("Unknown 5-axis kinematics '{kin}'. Expected 'trunnion_ac', 'trunnion_bc', or 'head_table_bc'."),
+            format!("Unknown 5-axis kinematics '{kin}'. Expected 'trunnion_ac', 'trunnion_bc', 'trunnion_ab', or 'head_table_bc'."),
             None,
             None,
             None,

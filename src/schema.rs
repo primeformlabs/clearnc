@@ -1218,7 +1218,7 @@ pub fn build_schema() -> ClearncSchema {
                 p("chuck_dia", "mm", false, Some("210mm"), "210mm", "Lathe chuck outside diameter", &[]),
                 p("spindle_power_kw", "count", false, Some("11"), "11", "Continuous spindle motor power rating in kW", &[]),
                 p("has_sub_spindle", "bool", false, Some("false"), "false", "Whether lathe/mill-turn machine has an opposing sub-spindle", &["false", "true"]),
-                p("kinematics", "enum", false, Some("trunnion_ac"), "trunnion_ac", "5-Axis / mill-turn rotary architecture", &["trunnion_ac", "trunnion_bc", "head_table_bc", "integrex_mill_turn_bc"]),
+                p("kinematics", "enum", false, Some("trunnion_ac"), "trunnion_ac", "5-Axis / mill-turn rotary architecture", &["trunnion_ac", "trunnion_bc", "trunnion_ab", "head_table_bc", "integrex_mill_turn_bc"]),
                 p("a_limits", "range_deg", false, Some("-120deg..120deg"), "-120deg..120deg", "Allowed A-axis tilt range in degrees", &[]),
                 p("b_limits", "range_deg", false, Some("-30deg..30deg"), "-30deg..30deg", "Allowed B-axis tilt range in degrees", &[]),
                 p("c_limits", "range_deg", false, Some("-360deg..360deg"), "-360deg..360deg", "Allowed C-axis rotary range in degrees", &[]),

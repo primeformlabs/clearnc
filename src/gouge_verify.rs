@@ -58,17 +58,52 @@ pub fn verify_finished_part_gouges(
     gcode: &CompiledGcode,
     tooling_map: Option<&HashMap<String, usize>>,
 ) -> (Vec<GcodeVerifyIssue>, Vec<PartGougeFinding>) {
+    verify_finished_part_gouges_for_controller(prog, plan, gcode, tooling_map, None)
+}
+
+/// Controller-aware entry point for finished-part gouge verification (resolves `trunnion_ab` A/B rotary roles).
+pub fn verify_finished_part_gouges_for_controller(
+    prog: &ExpandedProgram,
+    plan: &MotionPlan,
+    gcode: &CompiledGcode,
+    tooling_map: Option<&HashMap<String, usize>>,
+    controller: Option<&str>,
+) -> (Vec<GcodeVerifyIssue>, Vec<PartGougeFinding>) {
+    let is_trunnion_ab = controller
+        .and_then(crate::machines::resolve_machine_with_custom)
+        .is_some_and(|m| m.kinematics.archetype == "trunnion_ab")
+        || prog
+            .machine
+            .get("kinematics")
+            .and_then(EvalVal::as_str)
+            .is_some_and(|k| k == "trunnion_ab");
     let mut issues = Vec::new();
     let mut findings = Vec::new();
     match prog.flavor.as_str() {
         "mill_3axis" | "mill_5axis" => {
-            verify_milling_gouges(prog, plan, gcode, tooling_map, &mut issues, &mut findings);
+            verify_milling_gouges(
+                prog,
+                plan,
+                gcode,
+                tooling_map,
+                is_trunnion_ab,
+                &mut issues,
+                &mut findings,
+            );
         }
         "lathe" => {
             verify_lathe_gouges(prog, plan, gcode, tooling_map, &mut issues, &mut findings);
         }
         "mill_turn" => {
-            verify_milling_gouges(prog, plan, gcode, tooling_map, &mut issues, &mut findings);
+            verify_milling_gouges(
+                prog,
+                plan,
+                gcode,
+                tooling_map,
+                is_trunnion_ab,
+                &mut issues,
+                &mut findings,
+            );
             verify_lathe_gouges(prog, plan, gcode, tooling_map, &mut issues, &mut findings);
         }
         _ => {}
@@ -926,6 +961,7 @@ fn verify_milling_gouges(
     plan: &MotionPlan,
     gcode: &CompiledGcode,
     tooling_map: Option<&HashMap<String, usize>>,
+    is_trunnion_ab: bool,
     issues: &mut Vec<GcodeVerifyIssue>,
     findings: &mut Vec<PartGougeFinding>,
 ) {
@@ -942,6 +978,7 @@ fn verify_milling_gouges(
             &tool_lookup,
             &prog_key,
             nc_text,
+            is_trunnion_ab,
             issues,
             findings,
         );
@@ -956,6 +993,7 @@ fn verify_milling_setup_gouges(
     tool_lookup: &HashMap<usize, String>,
     program_key: &str,
     nc_text: &str,
+    is_trunnion_ab: bool,
     issues: &mut Vec<GcodeVerifyIssue>,
     findings: &mut Vec<PartGougeFinding>,
 ) {
@@ -1169,6 +1207,7 @@ fn verify_milling_setup_gouges(
                 program_key,
                 nc_text,
                 prog.flavor == "mill_turn",
+                is_trunnion_ab,
                 &mut worst_map,
             ),
             _ => {}
@@ -3151,6 +3190,7 @@ fn replay_tilted_milling_gcode_gouges(
     program_key: &str,
     nc_text: &str,
     require_m200_mode: bool,
+    is_trunnion_ab: bool,
     worst_map: &mut BTreeMap<(usize, String, &'static str), WorstGouge>,
 ) {
     let mut step_index: usize = 0;
@@ -3388,7 +3428,11 @@ fn replay_tilted_milling_gcode_gouges(
             }
         }
         if activate_dwo {
-            active_plane = ActiveGcodePlane::from_dwo(cur_a, cur_b, cur_c);
+            active_plane = if is_trunnion_ab {
+                ActiveGcodePlane::from_dwo(cur_a, 0.0, cur_b)
+            } else {
+                ActiveGcodePlane::from_dwo(cur_a, cur_b, cur_c)
+            };
             motion_mode = 0;
             continue;
         }
