@@ -7642,6 +7642,14 @@ fn eval_contour_to_cad(cont: &crate::expander::EvaluatedContour) -> Option<CadCo
             });
         }
     }
+    // Canonical fallback for slot, polygon, polyline, and start/line/arc path contours
+    if let Some(poly) = crate::geom2d::contour_to_polygon(cont) {
+        if poly.len() >= 3 {
+            return Some(CadContour2D::Polygon {
+                pts: poly.into_iter().map(|(x, y)| [r2(x), r2(y)]).collect(),
+            });
+        }
+    }
     None
 }
 
