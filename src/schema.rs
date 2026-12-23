@@ -1748,9 +1748,9 @@ mod tests {
         assert!(json["operations"].as_array().unwrap().len() >= 30);
         assert!(json["blocks"].as_array().unwrap().len() >= 19);
         assert!(json["controllers"]["lathe"].as_array().unwrap().len() == 12);
-        assert!(json["controllers"]["mill_3axis"].as_array().unwrap().len() == 25);
-        assert!(json["controllers"]["mill_5axis"].as_array().unwrap().len() == 15);
+        assert!(json["controllers"]["mill_3axis"].as_array().unwrap().len() == 26);
+        assert!(json["controllers"]["mill_5axis"].as_array().unwrap().len() == 18);
         assert!(json["controllers"]["mill_turn"].as_array().unwrap().len() == 3);
-        assert_eq!(json["machines"].as_array().unwrap().len(), 55);
+        assert_eq!(json["machines"].as_array().unwrap().len(), 59);
     }
 }
