@@ -1,0 +1,1018 @@
+/// Programmatic Typed AST Builder for ClearNC v1/v2.
+///
+/// Enables CAM planners to construct valid `clearnc_core.ast.ProgramAst` trees directly in memory
+/// and render canonical human-readable `.cnc` source via `ProgramBuilder.to_source`, or pass the
+/// built `ProgramAst` directly to `clearnc_core.expander.expand_program`.
+namespace clearnc_core.builder
+
+priv fn zero_span() -> clearnc_core.diagnostics.SourceSpan {
+    clearnc_core.diagnostics.SourceSpan { line: 0, column: 0 }
+}
+
+// ============================================================================
+// Typed Expression Constructors
+// ============================================================================
+
+pub fn expr_mm(v: f64) -> clearnc_core.ast.Expr {
+    .Quantity { value: clearnc_core.units.Quantity.mm(v), span: zero_span() }
+}
+
+pub fn expr_dia(v: f64) -> clearnc_core.ast.Expr {
+    .Quantity { value: clearnc_core.units.Quantity.dia(v), span: zero_span() }
+}
+
+pub fn expr_rad(v: f64) -> clearnc_core.ast.Expr {
+    .Quantity { value: clearnc_core.units.Quantity.rad(v), span: zero_span() }
+}
+
+pub fn expr_deg(v: f64) -> clearnc_core.ast.Expr {
+    .Quantity { value: clearnc_core.units.Quantity.deg(v), span: zero_span() }
+}
+
+pub fn expr_rpm(v: f64) -> clearnc_core.ast.Expr {
+    .Quantity { value: clearnc_core.units.Quantity.rpm(v), span: zero_span() }
+}
+
+pub fn expr_m_min(v: f64) -> clearnc_core.ast.Expr {
+    .Quantity { value: clearnc_core.units.Quantity.surface_speed(v), span: zero_span() }
+}
+
+pub fn expr_mm_min(v: f64) -> clearnc_core.ast.Expr {
+    .Quantity { value: clearnc_core.units.Quantity.mm_min(v), span: zero_span() }
+}
+
+pub fn expr_mm_rev(v: f64) -> clearnc_core.ast.Expr {
+    .Quantity { value: clearnc_core.units.Quantity.mm_rev(v), span: zero_span() }
+}
+
+pub fn expr_mm_tooth(v: f64) -> clearnc_core.ast.Expr {
+    .Quantity { value: clearnc_core.units.Quantity.mm_tooth(v), span: zero_span() }
+}
+
+pub fn expr_pct(v: f64) -> clearnc_core.ast.Expr {
+    .Quantity { value: clearnc_core.units.Quantity.percent(v), span: zero_span() }
+}
+
+pub fn expr_count(v: f64) -> clearnc_core.ast.Expr {
+    .Quantity { value: clearnc_core.units.Quantity.count(v), span: zero_span() }
+}
+
+pub fn expr_str(s: str) -> clearnc_core.ast.Expr {
+    .Str { value: s.clone(), span: zero_span() }
+}
+
+pub fn expr_ident(s: str) -> clearnc_core.ast.Expr {
+    .Ident { name: s.clone(), span: zero_span() }
+}
+
+pub fn expr_bool(b: bool) -> clearnc_core.ast.Expr {
+    .Bool { value: b, span: zero_span() }
+}
+
+pub fn expr_xy(x: f64, y: f64) -> clearnc_core.ast.Expr {
+    .Tuple { items: [expr_mm(x), expr_mm(y)], span: zero_span() }
+}
+
+pub fn expr_xyz(x: f64, y: f64, z: f64) -> clearnc_core.ast.Expr {
+    .Tuple { items: [expr_mm(x), expr_mm(y), expr_mm(z)], span: zero_span() }
+}
+
+pub fn expr_dia_z(d: f64, z: f64) -> clearnc_core.ast.Expr {
+    .Tuple { items: [expr_dia(d), expr_mm(z)], span: zero_span() }
+}
+
+pub fn expr_list(move items: Vec<clearnc_core.ast.Expr>) -> clearnc_core.ast.Expr {
+    .List { items, span: zero_span() }
+}
+
+pub fn expr_tuple(move items: Vec<clearnc_core.ast.Expr>) -> clearnc_core.ast.Expr {
+    .Tuple { items, span: zero_span() }
+}
+
+pub fn expr_range(move start: clearnc_core.ast.Expr, move end: clearnc_core.ast.Expr) -> clearnc_core.ast.Expr {
+    .Range { start: Box.new(move start), end: Box.new(move end), span: zero_span() }
+}
+
+pub fn expr_call(
+    name: str,
+    move args: Vec<clearnc_core.ast.Expr>,
+    move kwargs: Vec<clearnc_core.ast.KeyExpr>,
+) -> clearnc_core.ast.Expr {
+    .Call { name: name.clone(), args, kwargs, span: zero_span() }
+}
+
+pub fn expr_line_path(x0: f64, y0: f64, x1: f64, y1: f64) -> clearnc_core.ast.Expr {
+    .LinePath {
+        start: Box.new(expr_xy(x0, y0)),
+        end: Box.new(expr_xy(x1, y1)),
+        span: zero_span(),
+    }
+}
+
+pub fn expr_helix(dia_mm: f64, ramp_deg: f64) -> clearnc_core.ast.Expr {
+    expr_call(
+        "helix",
+        [],
+        [
+            clearnc_core.ast.KeyExpr { key: "dia", value: expr_mm(dia_mm) },
+            clearnc_core.ast.KeyExpr { key: "ramp", value: expr_deg(ramp_deg) },
+        ],
+    )
+}
+
+pub fn expr_ramp(angle_deg: f64) -> clearnc_core.ast.Expr {
+    expr_call(
+        "ramp",
+        [],
+        [clearnc_core.ast.KeyExpr { key: "angle", value: expr_deg(angle_deg) }],
+    )
+}
+
+pub fn expr_lead_arc(rad_mm: f64) -> clearnc_core.ast.Expr {
+    expr_call(
+        "arc",
+        [],
+        [clearnc_core.ast.KeyExpr { key: "rad", value: expr_mm(rad_mm) }],
+    )
+}
+
+pub fn expr_clamp_box(
+    name: str,
+    cx: f64,
+    cy: f64,
+    sx: f64,
+    sy: f64,
+    z_top: f64,
+) -> clearnc_core.ast.Expr {
+    expr_call(
+        "clamp",
+        [],
+        [
+            clearnc_core.ast.KeyExpr { key: "name", value: expr_str(name) },
+            clearnc_core.ast.KeyExpr { key: "center", value: expr_xy(cx, cy) },
+            clearnc_core.ast.KeyExpr { key: "size", value: expr_xy(sx, sy) },
+            clearnc_core.ast.KeyExpr { key: "z_top", value: expr_mm(z_top) },
+        ],
+    )
+}
+
+priv fn vertices_to_expr_list(vertices: [clearnc_core.ir.PolyVertex]) -> clearnc_core.ast.Expr {
+    let items: Vec<clearnc_core.ast.Expr> = []
+    for v in vertices {
+        if v.bulge.abs() > 1e-6 {
+            items.push(expr_tuple([expr_mm(v.x), expr_mm(v.y), expr_count(v.bulge)]))
+        } else {
+            items.push(expr_xy(v.x, v.y))
+        }
+    }
+    expr_list(move items)
+}
+
+pub fn expr_clamp_polygon(
+    name: str,
+    vertices: [clearnc_core.ir.PolyVertex],
+    z_top: f64,
+) -> clearnc_core.ast.Expr {
+    expr_call(
+        "clamp",
+        [],
+        [
+            clearnc_core.ast.KeyExpr { key: "name", value: expr_str(name) },
+            clearnc_core.ast.KeyExpr { key: "polygon", value: vertices_to_expr_list(vertices) },
+            clearnc_core.ast.KeyExpr { key: "z_top", value: expr_mm(z_top) },
+        ],
+    )
+}
+
+// ============================================================================
+// RawMove for `sampled_surface` / `raw_toolpath`
+// ============================================================================
+
+/// Strongly-typed verbatim move for `sampled_surface` / `raw_toolpath` blocks.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(tag: "kind", rename_all: "snake_case")
+pub enum RawMove {
+    Rapid { x: Option<f64> = .None, y: Option<f64> = .None, z: Option<f64> = .None },
+    Linear {
+        x: Option<f64> = .None,
+        y: Option<f64> = .None,
+        z: Option<f64> = .None,
+        feed: Option<f64> = .None,
+    },
+    ArcCw {
+        x: f64,
+        y: f64,
+        z: Option<f64> = .None,
+        i: Option<f64> = .None,
+        j: Option<f64> = .None,
+        r: Option<f64> = .None,
+        feed: Option<f64> = .None,
+    },
+    ArcCcw {
+        x: f64,
+        y: f64,
+        z: Option<f64> = .None,
+        i: Option<f64> = .None,
+        j: Option<f64> = .None,
+        r: Option<f64> = .None,
+        feed: Option<f64> = .None,
+    },
+    Dwell { seconds: f64 },
+}
+
+pub fn RawMove.to_expr(m: RawMove) -> clearnc_core.ast.Expr {
+    match m {
+        .Rapid { x, y, z } => {
+            let kw: Vec<clearnc_core.ast.KeyExpr> = []
+            if x is .Some(v) { kw.push(clearnc_core.ast.KeyExpr { key: "x", value: expr_mm(v) }) }
+            if y is .Some(v) { kw.push(clearnc_core.ast.KeyExpr { key: "y", value: expr_mm(v) }) }
+            if z is .Some(v) { kw.push(clearnc_core.ast.KeyExpr { key: "z", value: expr_mm(v) }) }
+            expr_call("rapid", [], move kw)
+        }
+        .Linear { x, y, z, feed } => {
+            let kw: Vec<clearnc_core.ast.KeyExpr> = []
+            if x is .Some(v) { kw.push(clearnc_core.ast.KeyExpr { key: "x", value: expr_mm(v) }) }
+            if y is .Some(v) { kw.push(clearnc_core.ast.KeyExpr { key: "y", value: expr_mm(v) }) }
+            if z is .Some(v) { kw.push(clearnc_core.ast.KeyExpr { key: "z", value: expr_mm(v) }) }
+            if feed is .Some(f) { kw.push(clearnc_core.ast.KeyExpr { key: "feed", value: expr_mm_min(f) }) }
+            expr_call("line", [], move kw)
+        }
+        .ArcCw { x, y, z, i, j, r, feed } => {
+            let kw: Vec<clearnc_core.ast.KeyExpr> = [
+                clearnc_core.ast.KeyExpr { key: "x", value: expr_mm(x) },
+                clearnc_core.ast.KeyExpr { key: "y", value: expr_mm(y) },
+            ]
+            if z is .Some(v) { kw.push(clearnc_core.ast.KeyExpr { key: "z", value: expr_mm(v) }) }
+            if i is .Some(v) { kw.push(clearnc_core.ast.KeyExpr { key: "i", value: expr_mm(v) }) }
+            if j is .Some(v) { kw.push(clearnc_core.ast.KeyExpr { key: "j", value: expr_mm(v) }) }
+            if r is .Some(v) { kw.push(clearnc_core.ast.KeyExpr { key: "r", value: expr_mm(v) }) }
+            if feed is .Some(f) { kw.push(clearnc_core.ast.KeyExpr { key: "feed", value: expr_mm_min(f) }) }
+            expr_call("arc_cw", [], move kw)
+        }
+        .ArcCcw { x, y, z, i, j, r, feed } => {
+            let kw: Vec<clearnc_core.ast.KeyExpr> = [
+                clearnc_core.ast.KeyExpr { key: "x", value: expr_mm(x) },
+                clearnc_core.ast.KeyExpr { key: "y", value: expr_mm(y) },
+            ]
+            if z is .Some(v) { kw.push(clearnc_core.ast.KeyExpr { key: "z", value: expr_mm(v) }) }
+            if i is .Some(v) { kw.push(clearnc_core.ast.KeyExpr { key: "i", value: expr_mm(v) }) }
+            if j is .Some(v) { kw.push(clearnc_core.ast.KeyExpr { key: "j", value: expr_mm(v) }) }
+            if r is .Some(v) { kw.push(clearnc_core.ast.KeyExpr { key: "r", value: expr_mm(v) }) }
+            if feed is .Some(f) { kw.push(clearnc_core.ast.KeyExpr { key: "feed", value: expr_mm_min(f) }) }
+            expr_call("arc_ccw", [], move kw)
+        }
+        .Dwell { seconds } => {
+            expr_call(
+                "dwell",
+                [],
+                [clearnc_core.ast.KeyExpr { key: "seconds", value: expr_count(seconds) }],
+            )
+        }
+    }
+}
+
+// ============================================================================
+// Transform Spec Helpers
+// ============================================================================
+
+pub fn transform_mirror_x() -> clearnc_core.ast.TransformSpec {
+    clearnc_core.ast.TransformSpec { name: "mirror_x", span: zero_span() }
+}
+
+pub fn transform_mirror_y() -> clearnc_core.ast.TransformSpec {
+    clearnc_core.ast.TransformSpec { name: "mirror_y", span: zero_span() }
+}
+
+pub fn transform_rotate(angle_deg: f64, cx: f64, cy: f64) -> clearnc_core.ast.TransformSpec {
+    clearnc_core.ast.TransformSpec {
+        name: "rotate",
+        kwargs: [
+            clearnc_core.ast.KeyExpr { key: "angle", value: expr_deg(angle_deg) },
+            clearnc_core.ast.KeyExpr { key: "around", value: expr_xy(cx, cy) },
+        ],
+        span: zero_span(),
+    }
+}
+
+pub fn transform_grid(
+    ox: f64,
+    oy: f64,
+    nx: i64,
+    ny: i64,
+    dx: f64,
+    dy: f64,
+) -> clearnc_core.ast.TransformSpec {
+    clearnc_core.ast.TransformSpec {
+        name: "grid",
+        kwargs: [
+            clearnc_core.ast.KeyExpr { key: "origin", value: expr_xy(ox, oy) },
+            clearnc_core.ast.KeyExpr { key: "nx", value: expr_count(nx.to_f64()) },
+            clearnc_core.ast.KeyExpr { key: "ny", value: expr_count(ny.to_f64()) },
+            clearnc_core.ast.KeyExpr { key: "dx", value: expr_mm(dx) },
+            clearnc_core.ast.KeyExpr { key: "dy", value: expr_mm(dy) },
+        ],
+        span: zero_span(),
+    }
+}
+
+pub fn transform_bolt_circle(
+    cx: f64,
+    cy: f64,
+    dia: f64,
+    count: i64,
+    start_angle_deg: f64,
+) -> clearnc_core.ast.TransformSpec {
+    clearnc_core.ast.TransformSpec {
+        name: "bolt_circle",
+        kwargs: [
+            clearnc_core.ast.KeyExpr { key: "center", value: expr_xy(cx, cy) },
+            clearnc_core.ast.KeyExpr { key: "dia", value: expr_mm(dia) },
+            clearnc_core.ast.KeyExpr { key: "count", value: expr_count(count.to_f64()) },
+            clearnc_core.ast.KeyExpr { key: "start_angle", value: expr_deg(start_angle_deg) },
+        ],
+        span: zero_span(),
+    }
+}
+
+// ============================================================================
+// Scoped Sub-Builders (`ToolBuilder`, `ProfileBuilder`, `OpBuilder`, `StepBuilder`, `SetupBuilder`)
+// ============================================================================
+
+/// Builder for a single `tool <name> { ... }` declaration.
+pub struct ToolBuilder {
+    pub fields: Vec<clearnc_core.ast.KeyExpr>,
+}
+
+pub fn ToolBuilder.field(mut b: ToolBuilder, key: str, move val: clearnc_core.ast.Expr) {
+    b.fields.push(clearnc_core.ast.KeyExpr { key: key.clone(), value: val })
+}
+
+pub fn ToolBuilder.dia(mut b: ToolBuilder, mm: f64) { b.field("dia", expr_mm(mm)) }
+pub fn ToolBuilder.flutes(mut b: ToolBuilder, n: u64) { b.field("flutes", expr_count(n.to_f64())) }
+pub fn ToolBuilder.flute_len(mut b: ToolBuilder, mm: f64) { b.field("flute_len", expr_mm(mm)) }
+pub fn ToolBuilder.reach(mut b: ToolBuilder, mm: f64) { b.field("reach", expr_mm(mm)) }
+pub fn ToolBuilder.max_depth(mut b: ToolBuilder, mm: f64) { b.field("max_depth", expr_mm(mm)) }
+pub fn ToolBuilder.max_reach(mut b: ToolBuilder, mm: f64) { b.field("max_reach", expr_mm(mm)) }
+pub fn ToolBuilder.min_bore(mut b: ToolBuilder, mm: f64) { b.field("min_bore", expr_mm(mm)) }
+pub fn ToolBuilder.width(mut b: ToolBuilder, mm: f64) { b.field("width", expr_mm(mm)) }
+pub fn ToolBuilder.max_dia(mut b: ToolBuilder, mm: f64) { b.field("max_dia", expr_mm(mm)) }
+pub fn ToolBuilder.center_cutting(mut b: ToolBuilder, cc: bool) { b.field("center_cutting", expr_bool(cc)) }
+pub fn ToolBuilder.nose_rad(mut b: ToolBuilder, mm: f64) { b.field("nose_rad", expr_mm(mm)) }
+pub fn ToolBuilder.tip_direction(mut b: ToolBuilder, dir: i64) { b.field("tip_direction", expr_count(dir.to_f64())) }
+pub fn ToolBuilder.nose_comp(mut b: ToolBuilder, enabled: bool) { b.field("nose_comp", expr_bool(enabled)) }
+pub fn ToolBuilder.insert(mut b: ToolBuilder, code: str) { b.field("insert", expr_str(code)) }
+pub fn ToolBuilder.spec(mut b: ToolBuilder, spec: str) { b.field("spec", expr_str(spec)) }
+pub fn ToolBuilder.lead_threads(mut b: ToolBuilder, n: f64) { b.field("lead_threads", expr_count(n)) }
+pub fn ToolBuilder.hand(mut b: ToolBuilder, h: str) { b.field("hand", expr_ident(h)) }
+
+/// Builder for a lathe `profile <name> (side: ...) { ... }` declaration.
+pub struct ProfileBuilder {
+    pub segments: Vec<clearnc_core.ast.ProfileSegment>,
+}
+
+pub fn ProfileBuilder.start(mut b: ProfileBuilder, dia_mm: f64, z_mm: f64) {
+    b.segments.push(clearnc_core.ast.ProfileSegment {
+        kind: "start",
+        dia: expr_dia(dia_mm),
+        z: expr_mm(z_mm),
+        span: zero_span(),
+    })
+}
+
+pub fn ProfileBuilder.line(mut b: ProfileBuilder, dia_mm: f64, z_mm: f64) {
+    b.segments.push(clearnc_core.ast.ProfileSegment {
+        kind: "line",
+        dia: expr_dia(dia_mm),
+        z: expr_mm(z_mm),
+        span: zero_span(),
+    })
+}
+
+pub fn ProfileBuilder.line_chamfer(mut b: ProfileBuilder, dia_mm: f64, z_mm: f64, chamfer_mm: f64) {
+    b.segments.push(clearnc_core.ast.ProfileSegment {
+        kind: "line",
+        dia: expr_dia(dia_mm),
+        z: expr_mm(z_mm),
+        chamfer: .Some(expr_mm(chamfer_mm)),
+        span: zero_span(),
+    })
+}
+
+pub fn ProfileBuilder.line_fillet(mut b: ProfileBuilder, dia_mm: f64, z_mm: f64, fillet_rad: f64) {
+    b.segments.push(clearnc_core.ast.ProfileSegment {
+        kind: "line",
+        dia: expr_dia(dia_mm),
+        z: expr_mm(z_mm),
+        fillet: .Some(expr_rad(fillet_rad)),
+        span: zero_span(),
+    })
+}
+
+pub fn ProfileBuilder.arc(mut b: ProfileBuilder, dia_mm: f64, z_mm: f64, rad_mm: f64, direction: str) {
+    b.segments.push(clearnc_core.ast.ProfileSegment {
+        kind: "arc",
+        dia: expr_dia(dia_mm),
+        z: expr_mm(z_mm),
+        radius: .Some(expr_rad(rad_mm)),
+        direction: .Some(direction.clone()),
+        span: zero_span(),
+    })
+}
+
+pub fn ProfileBuilder.spline(mut b: ProfileBuilder, waypoints_dia_z: [(f64, f64)], tol_mm: Option<f64>) {
+    let pts: Vec<clearnc_core.ast.Expr> = []
+    for pt in waypoints_dia_z {
+        pts.push(expr_dia_z(pt.0, pt.1))
+    }
+    let last: (f64, f64) = if waypoints_dia_z.len() > 0 {
+        waypoints_dia_z[waypoints_dia_z.len() - 1]
+    } else {
+        (0.0, 0.0)
+    }
+    let tol_expr: Option<clearnc_core.ast.Expr> = match tol_mm {
+        .Some(t) => .Some(expr_mm(t)),
+        .None => .None,
+    }
+    b.segments.push(clearnc_core.ast.ProfileSegment {
+        kind: "spline",
+        dia: expr_dia(last.0),
+        z: expr_mm(last.1),
+        points: .Some(expr_list(move pts)),
+        tol: tol_expr,
+        span: zero_span(),
+    })
+}
+
+pub fn ProfileBuilder.curve(mut b: ProfileBuilder, samples_dia_z: [(f64, f64)], tol_mm: Option<f64>) {
+    let pts: Vec<clearnc_core.ast.Expr> = []
+    for pt in samples_dia_z {
+        pts.push(expr_dia_z(pt.0, pt.1))
+    }
+    let last: (f64, f64) = if samples_dia_z.len() > 0 {
+        samples_dia_z[samples_dia_z.len() - 1]
+    } else {
+        (0.0, 0.0)
+    }
+    let tol_expr: Option<clearnc_core.ast.Expr> = match tol_mm {
+        .Some(t) => .Some(expr_mm(t)),
+        .None => .None,
+    }
+    b.segments.push(clearnc_core.ast.ProfileSegment {
+        kind: "curve",
+        dia: expr_dia(last.0),
+        z: expr_mm(last.1),
+        points: .Some(expr_list(move pts)),
+        tol: tol_expr,
+        span: zero_span(),
+    })
+}
+
+pub fn ProfileBuilder.ellipse(
+    mut b: ProfileBuilder,
+    dia_mm: f64,
+    z_mm: f64,
+    rx_mm: f64,
+    rz_mm: f64,
+    direction: str,
+    tol_mm: Option<f64>,
+) {
+    let tol_expr: Option<clearnc_core.ast.Expr> = match tol_mm {
+        .Some(t) => .Some(expr_mm(t)),
+        .None => .None,
+    }
+    b.segments.push(clearnc_core.ast.ProfileSegment {
+        kind: "ellipse",
+        dia: expr_dia(dia_mm),
+        z: expr_mm(z_mm),
+        direction: .Some(direction.clone()),
+        tol: tol_expr,
+        rx: .Some(expr_mm(rx_mm)),
+        rz: .Some(expr_mm(rz_mm)),
+        span: zero_span(),
+    })
+}
+
+/// Builder for an individual operation block (`pocket { ... }`, `drill { ... }`, etc.).
+pub struct OpBuilder {
+    pub fields: Vec<clearnc_core.ast.KeyExpr>,
+}
+
+pub fn OpBuilder.field(mut b: OpBuilder, k: str, move v: clearnc_core.ast.Expr) {
+    b.fields.push(clearnc_core.ast.KeyExpr { key: k.clone(), value: v })
+}
+
+pub fn OpBuilder.tool(mut b: OpBuilder, name: str) { b.field("tool", expr_ident(name)) }
+pub fn OpBuilder.speed_rpm(mut b: OpBuilder, rpm: f64) { b.field("speed", expr_rpm(rpm)) }
+pub fn OpBuilder.speed_css(mut b: OpBuilder, m_min: f64) { b.field("speed", expr_m_min(m_min)) }
+pub fn OpBuilder.feed_mm_min(mut b: OpBuilder, f: f64) { b.field("feed", expr_mm_min(f)) }
+pub fn OpBuilder.feed_mm_rev(mut b: OpBuilder, f: f64) { b.field("feed", expr_mm_rev(f)) }
+pub fn OpBuilder.coolant(mut b: OpBuilder, mode: str) { b.field("coolant", expr_ident(mode)) }
+pub fn OpBuilder.z_top(mut b: OpBuilder, z: f64) { b.field("z_top", expr_mm(z)) }
+pub fn OpBuilder.z_bottom(mut b: OpBuilder, z: f64) { b.field("z_bottom", expr_mm(z)) }
+pub fn OpBuilder.step_down(mut b: OpBuilder, sd: f64) { b.field("step_down", expr_mm(sd)) }
+pub fn OpBuilder.step_over_pct(mut b: OpBuilder, pct: f64) { b.field("step_over", expr_pct(pct)) }
+pub fn OpBuilder.boundary(mut b: OpBuilder, contour: str) { b.field("boundary", expr_ident(contour)) }
+pub fn OpBuilder.contour(mut b: OpBuilder, contour: str) { b.field("contour", expr_ident(contour)) }
+pub fn OpBuilder.profile(mut b: OpBuilder, prof: str) { b.field("profile", expr_ident(prof)) }
+pub fn OpBuilder.depth(mut b: OpBuilder, d: f64) { b.field("depth", expr_mm(d)) }
+pub fn OpBuilder.peck(mut b: OpBuilder, p: f64) { b.field("peck", expr_mm(p)) }
+pub fn OpBuilder.retract_z(mut b: OpBuilder, z: f64) { b.field("retract_z", expr_mm(z)) }
+
+pub fn OpBuilder.islands(mut b: OpBuilder, names: [str]) {
+    let items: Vec<clearnc_core.ast.Expr> = []
+    for n in names {
+        items.push(expr_ident(n))
+    }
+    b.field("islands", expr_list(move items))
+}
+
+pub fn OpBuilder.at_points(mut b: OpBuilder, pts: [(f64, f64)]) {
+    let items: Vec<clearnc_core.ast.Expr> = []
+    for pt in pts {
+        items.push(expr_xy(pt.0, pt.1))
+    }
+    b.field("at", expr_list(move items))
+}
+
+/// Builder for statements inside a `step` or `macro` or `apply` block.
+pub struct StepBuilder {
+    pub body: Vec<clearnc_core.ast.Stmt>,
+}
+
+pub fn StepBuilder.stmt(mut b: StepBuilder, move s: clearnc_core.ast.Stmt) {
+    b.body.push(move s)
+}
+
+pub fn StepBuilder.op(mut b: StepBuilder, kind: str, f: (mut OpBuilder) -> ()) {
+    let ob = OpBuilder { fields: [] }
+    f(mut ob)
+    b.body.push(.Op { kind: kind.clone(), fields: ob.fields, span: zero_span() })
+}
+
+pub fn StepBuilder.sampled_surface(
+    mut b: StepBuilder,
+    tool: str,
+    moves: [RawMove],
+    f: (mut OpBuilder) -> (),
+) {
+    let ob = OpBuilder {
+        fields: [clearnc_core.ast.KeyExpr { key: "tool", value: expr_ident(tool) }],
+    }
+    f(mut ob)
+    let move_exprs: Vec<clearnc_core.ast.Expr> = []
+    for mv in moves {
+        move_exprs.push(mv.to_expr())
+    }
+    ob.field("moves", expr_list(move move_exprs))
+    b.body.push(.Op { kind: "sampled_surface", fields: ob.fields, span: zero_span() })
+}
+
+pub fn StepBuilder.apply(
+    mut b: StepBuilder,
+    move transforms: Vec<clearnc_core.ast.TransformSpec>,
+    f: (mut StepBuilder) -> (),
+) {
+    let inner = StepBuilder { body: [] }
+    f(mut inner)
+    b.body.push(.Apply { transforms, body: inner.body, span: zero_span() })
+}
+
+pub fn StepBuilder.macro_call(
+    mut b: StepBuilder,
+    name: str,
+    move args: Vec<clearnc_core.ast.Expr>,
+    move kwargs: Vec<clearnc_core.ast.KeyExpr>,
+) {
+    b.body.push(.MacroCall { name: name.clone(), args, kwargs, span: zero_span() })
+}
+
+/// Builder for a `setup "<title>" { ... }` block.
+pub struct SetupBuilder {
+    pub workholding: Vec<clearnc_core.ast.KeyExpr> = [],
+    pub datum: Vec<clearnc_core.ast.KeyExpr> = [],
+    pub safety: Vec<clearnc_core.ast.KeyExpr> = [],
+    pub defaults: Vec<clearnc_core.ast.KeyExpr> = [],
+    pub steps: Vec<clearnc_core.ast.StepDecl> = [],
+}
+
+pub fn SetupBuilder.workholding_field(mut b: SetupBuilder, k: str, move v: clearnc_core.ast.Expr) {
+    b.workholding.push(clearnc_core.ast.KeyExpr { key: k.clone(), value: v })
+}
+
+pub fn SetupBuilder.workholding_vise(mut b: SetupBuilder, jaw_top_z: f64, parallels_top_z: Option<f64>) {
+    b.workholding_field("type", expr_ident("vise"))
+    b.workholding_field("jaw_top_z", expr_mm(jaw_top_z))
+    if parallels_top_z is .Some(p) {
+        b.workholding_field("parallels_top_z", expr_mm(p))
+    }
+}
+
+pub fn SetupBuilder.workholding_strap_clamps(mut b: SetupBuilder, move clamps: Vec<clearnc_core.ast.Expr>) {
+    b.workholding_field("type", expr_ident("strap_clamps"))
+    b.workholding_field("keep_out", expr_list(move clamps))
+}
+
+pub fn SetupBuilder.workholding_soft_jaws(
+    mut b: SetupBuilder,
+    pocket_shape: str,
+    pocket_depth: f64,
+    tool_name: Option<str>,
+) {
+    b.workholding_field("type", expr_ident("soft_jaws"))
+    b.workholding_field("pocket_shape", expr_ident(pocket_shape))
+    b.workholding_field("pocket_depth", expr_mm(pocket_depth))
+    if tool_name is .Some(t) {
+        b.workholding_field("soft_jaw_tool", expr_ident(t))
+    }
+}
+
+pub fn SetupBuilder.workholding_chuck(
+    mut b: SetupBuilder,
+    chuck: str,
+    grip_len: f64,
+    jaw_face_z: f64,
+    tailstock_active: bool,
+    tailstock_center_z: Option<f64>,
+) {
+    b.workholding_field("chuck", expr_ident(chuck))
+    b.workholding_field("grip_len", expr_mm(grip_len))
+    b.workholding_field("jaw_face_z", expr_mm(jaw_face_z))
+    if tailstock_active {
+        b.workholding_field("tailstock_active", expr_bool(true))
+    }
+    if tailstock_center_z is .Some(tz) {
+        b.workholding_field("tailstock_center_z", expr_mm(tz))
+    }
+}
+
+pub fn SetupBuilder.datum_field(mut b: SetupBuilder, k: str, move v: clearnc_core.ast.Expr) {
+    b.datum.push(clearnc_core.ast.KeyExpr { key: k.clone(), value: v })
+}
+
+pub fn SetupBuilder.datum_mill(mut b: SetupBuilder, x_zero: str, y_zero: str, z_zero: str) {
+    b.datum_field("x_zero", expr_ident(x_zero))
+    b.datum_field("y_zero", expr_ident(y_zero))
+    b.datum_field("z_zero", expr_ident(z_zero))
+}
+
+pub fn SetupBuilder.datum_lathe(mut b: SetupBuilder, z_zero: str) {
+    b.datum_field("z_zero", expr_ident(z_zero))
+}
+
+pub fn SetupBuilder.datum_work_offset(mut b: SetupBuilder, offset: str) {
+    b.datum_field("work_offset", expr_str(offset))
+}
+
+pub fn SetupBuilder.datum_work_offsets(mut b: SetupBuilder, offsets: [str]) {
+    let items: Vec<clearnc_core.ast.Expr> = []
+    for s in offsets {
+        items.push(expr_str(s))
+    }
+    b.datum_field("work_offsets", expr_list(move items))
+}
+
+pub fn SetupBuilder.datum_station_order(mut b: SetupBuilder, order: str) {
+    b.datum_field("station_order", expr_ident(order))
+}
+
+pub fn SetupBuilder.datum_g52_shift(mut b: SetupBuilder, x: f64, y: f64, z: f64) {
+    b.datum_field("g52_shift", expr_xyz(x, y, z))
+}
+
+pub fn SetupBuilder.datum_instructions(mut b: SetupBuilder, lines: [str]) {
+    let items: Vec<clearnc_core.ast.Expr> = []
+    for s in lines {
+        items.push(expr_str(s))
+    }
+    b.datum_field("instructions", expr_list(move items))
+}
+
+pub fn SetupBuilder.safety_field(mut b: SetupBuilder, k: str, move v: clearnc_core.ast.Expr) {
+    b.safety.push(clearnc_core.ast.KeyExpr { key: k.clone(), value: v })
+}
+
+pub fn SetupBuilder.safety_mill(
+    mut b: SetupBuilder,
+    retract_z: f64,
+    clearance_z: f64,
+    cut_direction: str,
+) {
+    b.safety_field("retract_z", expr_mm(retract_z))
+    b.safety_field("clearance_z", expr_mm(clearance_z))
+    b.safety_field("cut_direction", expr_ident(cut_direction))
+}
+
+pub fn SetupBuilder.safety_lathe(
+    mut b: SetupBuilder,
+    safe_index_dia: f64,
+    safe_index_z: f64,
+    clearance_rad: f64,
+    clearance_z: f64,
+    max_spindle_rpm: f64,
+) {
+    b.safety_field("safe_index", expr_dia_z(safe_index_dia, safe_index_z))
+    b.safety_field("clearance_rad", expr_mm(clearance_rad))
+    b.safety_field("clearance_z", expr_mm(clearance_z))
+    b.safety_field("max_spindle", expr_rpm(max_spindle_rpm))
+}
+
+pub fn SetupBuilder.step(
+    mut b: SetupBuilder,
+    title: str,
+    order: Option<str>,
+    f: (mut StepBuilder) -> (),
+) {
+    let sb = StepBuilder { body: [] }
+    f(mut sb)
+    b.steps.push(clearnc_core.ast.StepDecl {
+        title: title.clone(),
+        order: order.clone(),
+        body: sb.body,
+        span: zero_span(),
+    })
+}
+
+// ============================================================================
+// Top-Level `ProgramBuilder`
+// ============================================================================
+
+/// Top-level programmatic builder for constructing a complete ClearNC `ProgramAst`.
+pub struct ProgramBuilder {
+    priv ast: clearnc_core.ast.ProgramAst,
+}
+
+pub fn ProgramBuilder.new(name: str, flavor: str, material: str) -> ProgramBuilder {
+    ProgramBuilder {
+        ast: clearnc_core.ast.ProgramAst {
+            spec_version: "v1",
+            name: name.clone(),
+            flavor: flavor.clone(),
+            units: "metric",
+            material: material.clone(),
+            author: "auto_cam",
+            span: zero_span(),
+        },
+    }
+}
+
+pub fn ProgramBuilder.spec_version(mut b: ProgramBuilder, v: str) {
+    b.ast.spec_version = v.clone()
+}
+
+pub fn ProgramBuilder.hardness_hb(mut b: ProgramBuilder, hb: f64) {
+    b.ast.hardness_hb = .Some(hb)
+}
+
+pub fn ProgramBuilder.author(mut b: ProgramBuilder, author: str) {
+    b.ast.author = author.clone()
+}
+
+pub fn ProgramBuilder.tool_order(mut b: ProgramBuilder, order: str) {
+    b.ast.tool_order = .Some(order.clone())
+}
+
+pub fn ProgramBuilder.param(mut b: ProgramBuilder, name: str, move value: clearnc_core.ast.Expr) {
+    b.ast.params.push(clearnc_core.ast.KeyExpr { key: name.clone(), value })
+}
+
+pub fn ProgramBuilder.assert_expr(
+    mut b: ProgramBuilder,
+    move condition: clearnc_core.ast.Expr,
+    message: str,
+) {
+    b.ast.asserts.push(clearnc_core.ast.AssertStmt {
+        condition,
+        message: message.clone(),
+        span: zero_span(),
+    })
+}
+
+pub fn ProgramBuilder.stock_field(mut b: ProgramBuilder, key: str, move val: clearnc_core.ast.Expr) {
+    b.ast.stock.push(clearnc_core.ast.KeyExpr { key: key.clone(), value: val })
+}
+
+pub fn ProgramBuilder.stock_block(mut b: ProgramBuilder, sx: f64, sy: f64, sz: f64) {
+    b.stock_field("form", expr_ident("block"))
+    b.stock_field("size", expr_xyz(sx, sy, sz))
+}
+
+pub fn ProgramBuilder.stock_polygon(
+    mut b: ProgramBuilder,
+    vertices: [clearnc_core.ir.PolyVertex],
+    thickness: f64,
+) {
+    b.stock_field("form", expr_ident("polygon"))
+    b.stock_field("points", vertices_to_expr_list(vertices))
+    b.stock_field("thickness", expr_mm(thickness))
+}
+
+pub fn ProgramBuilder.stock_round_bar(
+    mut b: ProgramBuilder,
+    dia: f64,
+    stick_out: f64,
+    pre_bore: Option<f64>,
+) {
+    b.stock_field("form", expr_ident("round_bar"))
+    b.stock_field("dia", expr_mm(dia))
+    b.stock_field("stick_out", expr_mm(stick_out))
+    if pre_bore is .Some(pb) {
+        if pb > 0.0 {
+            b.stock_field("pre_bore", expr_mm(pb))
+        }
+    }
+}
+
+pub fn ProgramBuilder.stock_hex_bar(mut b: ProgramBuilder, across_flats: f64, stick_out: f64) {
+    b.stock_field("form", expr_ident("hex_bar"))
+    b.stock_field("across_flats", expr_mm(across_flats))
+    b.stock_field("stick_out", expr_mm(stick_out))
+}
+
+pub fn ProgramBuilder.stock_round_blank(
+    mut b: ProgramBuilder,
+    dia: f64,
+    thickness: f64,
+    pre_bore: Option<f64>,
+) {
+    b.stock_field("form", expr_ident("round_blank"))
+    b.stock_field("dia", expr_mm(dia))
+    b.stock_field("thickness", expr_mm(thickness))
+    if pre_bore is .Some(pb) {
+        if pb > 0.0 {
+            b.stock_field("pre_bore", expr_mm(pb))
+        }
+    }
+}
+
+pub fn ProgramBuilder.stock_tube(mut b: ProgramBuilder, od: f64, id: f64, stick_out: f64) {
+    b.stock_field("form", expr_ident("tube"))
+    b.stock_field("od", expr_mm(od))
+    b.stock_field("id", expr_mm(id))
+    b.stock_field("stick_out", expr_mm(stick_out))
+}
+
+pub fn ProgramBuilder.tool(
+    mut b: ProgramBuilder,
+    name: str,
+    tool_type: str,
+    f: (mut ToolBuilder) -> (),
+) {
+    let tb = ToolBuilder {
+        fields: [clearnc_core.ast.KeyExpr { key: "type", value: expr_ident(tool_type) }],
+    }
+    f(mut tb)
+    b.ast.tools.push(clearnc_core.ast.ToolDecl {
+        name: name.clone(),
+        fields: tb.fields,
+        span: zero_span(),
+    })
+}
+
+pub fn ProgramBuilder.profile(
+    mut b: ProgramBuilder,
+    name: str,
+    side: str,
+    f: (mut ProfileBuilder) -> (),
+) {
+    let pb = ProfileBuilder { segments: [] }
+    f(mut pb)
+    b.ast.profiles.push(clearnc_core.ast.ProfileDecl {
+        name: name.clone(),
+        side: side.clone(),
+        segments: pb.segments,
+        span: zero_span(),
+    })
+}
+
+pub fn ProgramBuilder.contour_rect(
+    mut b: ProgramBuilder,
+    name: str,
+    cx: f64,
+    cy: f64,
+    w: f64,
+    h: f64,
+    corner_rad: Option<f64>,
+) {
+    let fields: Vec<clearnc_core.ast.KeyExpr> = [
+        clearnc_core.ast.KeyExpr { key: "center", value: expr_xy(cx, cy) },
+        clearnc_core.ast.KeyExpr { key: "size", value: expr_xy(w, h) },
+    ]
+    if corner_rad is .Some(cr) {
+        if cr > 0.0 {
+            fields.push(clearnc_core.ast.KeyExpr { key: "corner_rad", value: expr_mm(cr) })
+        }
+    }
+    b.ast.contours.push(clearnc_core.ast.ContourDecl {
+        name: name.clone(),
+        items: [clearnc_core.ast.ContourItem { kind: "rect", fields, span: zero_span() }],
+        span: zero_span(),
+    })
+}
+
+pub fn ProgramBuilder.contour_circle(
+    mut b: ProgramBuilder,
+    name: str,
+    cx: f64,
+    cy: f64,
+    dia: f64,
+) {
+    b.ast.contours.push(clearnc_core.ast.ContourDecl {
+        name: name.clone(),
+        items: [
+            clearnc_core.ast.ContourItem {
+                kind: "circle",
+                fields: [
+                    clearnc_core.ast.KeyExpr { key: "center", value: expr_xy(cx, cy) },
+                    clearnc_core.ast.KeyExpr { key: "dia", value: expr_mm(dia) },
+                ],
+                span: zero_span(),
+            },
+        ],
+        span: zero_span(),
+    })
+}
+
+pub fn ProgramBuilder.contour_polyline(
+    mut b: ProgramBuilder,
+    name: str,
+    vertices: [clearnc_core.ir.PolyVertex],
+    pre_offset: bool,
+) {
+    let fields: Vec<clearnc_core.ast.KeyExpr> = [
+        clearnc_core.ast.KeyExpr { key: "points", value: vertices_to_expr_list(vertices) },
+    ]
+    if pre_offset {
+        fields.push(clearnc_core.ast.KeyExpr { key: "pre_offset", value: expr_bool(true) })
+    }
+    b.ast.contours.push(clearnc_core.ast.ContourDecl {
+        name: name.clone(),
+        items: [clearnc_core.ast.ContourItem { kind: "polygon", fields, span: zero_span() }],
+        span: zero_span(),
+    })
+}
+
+pub fn ProgramBuilder.contour_polygon(mut b: ProgramBuilder, name: str, vertices: [(f64, f64)]) {
+    let pverts: Vec<clearnc_core.ir.PolyVertex> = []
+    for pt in vertices {
+        pverts.push(clearnc_core.ir.PolyVertex.new(pt.0, pt.1))
+    }
+    b.contour_polyline(name, pverts.view_of(), false)
+}
+
+pub fn ProgramBuilder.points(mut b: ProgramBuilder, name: str, pts: [(f64, f64)]) {
+    let items: Vec<clearnc_core.ast.Expr> = []
+    for pt in pts {
+        items.push(expr_xy(pt.0, pt.1))
+    }
+    b.ast.points.push(clearnc_core.ast.PointsDecl {
+        name: name.clone(),
+        points: items,
+        span: zero_span(),
+    })
+}
+
+pub fn ProgramBuilder.macro_decl(
+    mut b: ProgramBuilder,
+    name: str,
+    move params: Vec<str>,
+    f: (mut StepBuilder) -> (),
+) {
+    let sb = StepBuilder { body: [] }
+    f(mut sb)
+    b.ast.macros.push(clearnc_core.ast.MacroDecl {
+        name: name.clone(),
+        params,
+        body: sb.body,
+        span: zero_span(),
+    })
+}
+
+pub fn ProgramBuilder.setup(
+    mut b: ProgramBuilder,
+    title: str,
+    orientation: Option<str>,
+    f: (mut SetupBuilder) -> (),
+) {
+    let sb = SetupBuilder {}
+    f(mut sb)
+    b.ast.setups.push(clearnc_core.ast.SetupDecl {
+        title: title.clone(),
+        orientation: orientation.clone(),
+        workholding: sb.workholding,
+        datum: sb.datum,
+        safety: sb.safety,
+        defaults: sb.defaults,
+        steps: sb.steps,
+        span: zero_span(),
+    })
+}
+
+/// Consume the builder and return the constructed `ProgramAst`.
+pub fn ProgramBuilder.build(move b: ProgramBuilder) -> clearnc_core.ast.ProgramAst {
+    b.ast
+}
+
+/// Render canonical ClearNC `.cnc` source text without consuming the builder.
+pub fn ProgramBuilder.to_source(b: ProgramBuilder) -> str {
+    clearnc_core.pretty.format_program(b.ast)
+}

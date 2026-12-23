@@ -1,0 +1,123 @@
+/// Tests for `clearnc_core.builder` (programmatic fluent AST builder -> pretty -> parse round-trip).
+namespace clearnc_core.builder
+
+test "ProgramBuilder builds valid mill_3axis program that parses and expands cleanly" {
+    let pb = ProgramBuilder.new("Builder_Mill3_Demo", "mill_3axis", "6061-T6")
+    pb.hardness_hb(95.0)
+    pb.author("clearnc_blood")
+    pb.param("pocket_depth", expr_mm(-8.0))
+    pb.assert_expr(
+        .Binary {
+            op: "<",
+            left: Box.new(expr_ident("pocket_depth")),
+            right: Box.new(expr_mm(0.0)),
+            span: clearnc_core.diagnostics.SourceSpan {},
+        },
+        "Pocket depth must be negative",
+    )
+    pb.stock_block(120.0, 80.0, 20.0)
+    pb.tool("em_10", "flat_end_mill") { tb =>
+        tb.dia(10.0)
+        tb.flutes(3)
+        tb.flute_len(25.0)
+        tb.reach(35.0)
+        tb.center_cutting(true)
+    }
+    pb.contour_rect("cavity", 0.0, 0.0, 60.0, 40.0, .Some(6.0))
+    pb.contour_circle("boss", 0.0, 0.0, 14.0)
+    pb.points("holes", [(-40.0, -25.0), (40.0, 25.0)])
+
+    pb.setup("Op 1 - Top", .Some("+Z")) { sb =>
+        sb.workholding_vise(-12.0, .Some(-18.0))
+        sb.datum_mill("center", "center", "top")
+        sb.datum_work_offset("G54")
+        sb.safety_mill(25.0, 2.0, "climb")
+        sb.step("Pocket & Bolt Circle", .None) { st =>
+            st.op("pocket") { ob =>
+                ob.tool("em_10")
+                ob.boundary("cavity")
+                ob.islands(["boss"])
+                ob.z_top(0.0)
+                ob.field("z_bottom", expr_ident("pocket_depth"))
+                ob.step_down(4.0)
+                ob.step_over_pct(45.0)
+                ob.field("entry", expr_helix(6.0, 2.0))
+                ob.speed_rpm(6000.0)
+                ob.feed_mm_min(1200.0)
+                ob.coolant("air")
+            }
+            st.apply([transform_bolt_circle(0.0, 0.0, 50.0, 4, 45.0)]) { inner =>
+                inner.op("drill") { ob =>
+                    ob.tool("em_10")
+                    ob.at_points([(0.0, 0.0)])
+                    ob.depth(10.0)
+                    ob.peck(3.0)
+                    ob.speed_rpm(3000.0)
+                    ob.feed_mm_min(300.0)
+                    ob.coolant("mist")
+                }
+            }
+        }
+    }
+
+    let src = pb.to_source()
+    assert src.contains("program \"Builder_Mill3_Demo\"")
+    assert src.contains("material: \"6061-T6\" (95 HB)")
+    assert src.contains("entry: helix(dia: 6mm, ramp: 2deg)")
+    assert src.contains("apply bolt_circle(center: (0mm, 0mm), dia: 50mm, count: 4, start_angle: 45deg)")
+
+    let reparsed = clearnc_core.parser.parse(src)?
+    assert reparsed.name == "Builder_Mill3_Demo"
+    assert reparsed.tools.len() == 1
+    assert reparsed.contours.len() == 2
+    assert reparsed.setups.len() == 1
+
+    let built = pb.build()
+    assert built.name == "Builder_Mill3_Demo"
+    assert clearnc_core.pretty.format_program(built) == src
+}
+
+test "ProgramBuilder supports lathe profiles, strap clamps, and sampled_surface RawMoves" {
+    let pb = ProgramBuilder.new("Lathe_And_Surface", "lathe", "4140")
+    pb.stock_round_bar(40.0, 90.0, .Some(10.0))
+    pb.profile("od_shaft", "od") { pr =>
+        pr.start(20.0, 0.0)
+        pr.line_chamfer(20.0, -15.0, 1.0)
+        pr.line_fillet(30.0, -35.0, 2.0)
+        pr.arc(36.0, -45.0, 5.0, "cw")
+    }
+    pb.setup("Op 1 - Main", .None) { sb =>
+        sb.workholding_chuck("hard_3jaw", 25.0, -70.0, true, .Some(0.0))
+        sb.datum_lathe("front_face")
+        sb.safety_lathe(60.0, 20.0, 2.0, 2.0, 3000.0)
+        sb.step("Sampled Pass", .Some("strict")) { st =>
+            let raw_moves: Vec<RawMove> = [
+                .Rapid { x: .Some(0.0), y: .Some(0.0), z: .Some(25.0) },
+                .Linear { x: .Some(10.0), y: .Some(0.0), z: .Some(-1.0), feed: .Some(600.0) },
+                .ArcCw { x: 15.0, y: 5.0, i: .Some(0.0), j: .Some(5.0) },
+                .Dwell { seconds: 0.5 },
+            ]
+            st.sampled_surface("od_finish", raw_moves.view_of()) { ob =>
+                ob.speed_css(180.0)
+                ob.coolant("flood")
+            }
+        }
+    }
+
+    let src = pb.to_source()
+    assert src.contains("profile od_shaft (side: od)")
+    assert src.contains("sampled_surface {")
+    assert src.contains("rapid(x: 0mm, y: 0mm, z: 25mm)")
+    assert src.contains("arc_cw(x: 15mm, y: 5mm, i: 0mm, j: 5mm)")
+    assert src.contains("dwell(seconds: 0.5)")
+
+    let reparsed = clearnc_core.parser.parse(src)?
+    assert reparsed.profiles.len() == 1
+    assert reparsed.setups.len() == 1
+
+    // Verify strap clamp & polygon expressions
+    let cbox = expr_clamp_box("C1", -50.0, 0.0, 20.0, 30.0, 12.0)
+    assert clearnc_core.pretty.fmt_expr(cbox) == "clamp(name: \"C1\", center: (-50mm, 0mm), size: (20mm, 30mm), z_top: 12mm)"
+    let lp = expr_line_path(-30.0, 15.0, -56.0, 15.0)
+    assert clearnc_core.pretty.fmt_expr(lp) == "line from (-30mm, 15mm) to (-56mm, 15mm)"
+}

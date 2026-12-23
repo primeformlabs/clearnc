@@ -1,0 +1,567 @@
+namespace clearnc_core.engrave_tslot
+
+priv fn qty_mm(v: f64) -> clearnc_core.ir.EvalVal {
+    .Qty(clearnc_core.units.Quantity.mm(v))
+}
+
+priv fn qty_deg(v: f64) -> clearnc_core.ir.EvalVal {
+    .Qty(clearnc_core.units.Quantity.deg(v))
+}
+
+priv fn qty_cnt(v: f64) -> clearnc_core.ir.EvalVal {
+    .Qty(clearnc_core.units.Quantity.count(v))
+}
+
+priv fn qty_feed(v: f64) -> clearnc_core.ir.EvalVal {
+    .Qty(clearnc_core.units.Quantity.mm_min(v))
+}
+
+priv fn xy_val(x: f64, y: f64) -> clearnc_core.ir.EvalVal {
+    .Tuple([qty_mm(x), qty_mm(y)])
+}
+
+priv fn make_engraver_tool() -> Map<str, clearnc_core.ir.EvalVal> {
+    let m: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    m.insert("type", .Ident("engraver"))
+    m.insert("dia", qty_mm(6.0))
+    m.insert("angle", qty_deg(60.0))
+    m.insert("reach", qty_mm(25.0))
+    m
+}
+
+priv fn make_tslot_tool() -> Map<str, clearnc_core.ir.EvalVal> {
+    let m: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    m.insert("type", .Ident("t_slot_cutter"))
+    m.insert("dia", qty_mm(18.0))
+    m.insert("cut_width", qty_mm(8.0))
+    m.insert("neck_dia", qty_mm(10.0))
+    m.insert("reach", qty_mm(32.0))
+    m
+}
+
+priv fn make_block_prog(sx: f64, sy: f64, sz: f64) -> clearnc_core.ir.ExpandedProgram {
+    let prog = clearnc_core.ir.ExpandedProgram.empty()
+    prog.stock.insert("size", .Tuple([qty_mm(sx), qty_mm(sy), qty_mm(sz)]))
+    prog.setups.push(clearnc_core.ir.ExpandedSetup {
+        index: 1,
+        title: "Op 1",
+        orientation: "+Z",
+    })
+    prog
+}
+
+priv fn has_diag(
+    rep: clearnc_core.diagnostics.ValidationReport,
+    sev: clearnc_core.diagnostics.Severity,
+    rule: str,
+) -> bool {
+    for d in rep.diagnostics {
+        if d.severity == sev && d.rule == rule {
+            return true
+        }
+    }
+    false
+}
+
+// ============================================================================
+// FEATURE A: ENGRAVE TESTS
+// ============================================================================
+
+test "parse_engrave_spec resolves defaults, z_top fallback, and named points" {
+    let prog = clearnc_core.ir.ExpandedProgram.empty()
+    prog.points.insert("tag_pt", [(15.0, -8.0)])
+
+    let op = clearnc_core.ir.ExpandedOp { kind: "engrave" }
+    op.fields.insert("text", .Str("REV C"))
+    op.fields.insert("height", qty_mm(6.0))
+    op.fields.insert("depth", qty_mm(0.25))
+    op.fields.insert("at", .Ident("tag_pt"))
+    op.fields.insert("z_top", qty_mm(-2.0))
+    op.fields.insert("align", .Ident("CENTER"))
+    op.fields.insert("angle", qty_deg(15.0))
+    op.fields.insert("spacing", qty_cnt(1.1))
+
+    let .Some(spec) = parse_engrave_spec(op, prog) else {
+        assert false
+        return
+    }
+    assert spec.text == "REV C"
+    assert spec.at == (15.0, -8.0)
+    assert (spec.height_mm - 6.0).abs() < 1e-9
+    assert (spec.depth_mm - 0.25).abs() < 1e-9
+    assert (spec.z_face - (-2.0)).abs() < 1e-9
+    assert (spec.angle_deg - 15.0).abs() < 1e-9
+    assert spec.align == "center"
+    assert (spec.spacing - 1.1).abs() < 1e-9
+
+    // Missing text -> None
+    let bad = clearnc_core.ir.ExpandedOp { kind: "engrave" }
+    bad.fields.insert("height", qty_mm(6.0))
+    bad.fields.insert("depth", qty_mm(0.25))
+    assert parse_engrave_spec(bad, prog).is_none()
+}
+
+test "engrave_strokes_world applies Transform2D translation and 90deg rotation" {
+    let prog = clearnc_core.ir.ExpandedProgram.empty()
+    let op = clearnc_core.ir.ExpandedOp {
+        kind: "engrave",
+        // 90deg CCW rotation + translation (70, 50): (x, y) -> (-y + 70, x + 50)
+        transform: clearnc_core.ir.Transform2D {
+            a: 0.0,
+            b: -1.0,
+            tx: 70.0,
+            c: 1.0,
+            d: 0.0,
+            ty: 50.0,
+        },
+    }
+    op.fields.insert("text", .Str("A1"))
+    op.fields.insert("at", xy_val(10.0, 0.0))
+    op.fields.insert("height", qty_mm(5.0))
+    op.fields.insert("depth", qty_mm(0.25))
+    op.fields.insert("align", .Ident("center"))
+
+    let .Some((spec, lay)) = engrave_strokes_world(op, prog) else {
+        assert false
+        return
+    }
+    assert spec.text == "A1"
+    assert !lay.strokes.is_empty()
+    // Anchor (10, 0) transforms to (70, 60)
+    let cx = 0.5 * (lay.bounds.0 + lay.bounds.1)
+    let cy = 0.5 * (lay.bounds.2 + lay.bounds.3)
+    assert (cx - 70.0).abs() < 1.0
+    assert (cy - 60.0).abs() < 1.0
+}
+
+test "engrave_effective_dia_mm handles engraver, spot_drill, and ball_end_mill" {
+    let op = clearnc_core.ir.ExpandedOp { kind: "engrave" }
+    op.fields.insert("depth", qty_mm(0.5))
+
+    let eng = make_engraver_tool()
+    let d_eng = engrave_effective_dia_mm(op, eng)
+    // tip_d(0.2) + 2 * 0.5 * tan(30deg) ~= 0.77735
+    assert (d_eng - 0.77735).abs() < 0.01
+
+    let spot: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    spot.insert("type", .Ident("spot_drill"))
+    spot.insert("dia", qty_mm(6.0))
+    spot.insert("angle", qty_deg(90.0))
+    let d_spot = engrave_effective_dia_mm(op, spot)
+    // tip_d(0.2) + 2 * 0.5 * tan(45deg) = 1.2
+    assert (d_spot - 1.2).abs() < 1e-6
+
+    let ball: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    ball.insert("type", .Ident("ball_end_mill"))
+    ball.insert("dia", qty_mm(4.0))
+    let d_ball = engrave_effective_dia_mm(op, ball)
+    // r=2, d=0.5 => 2 * sqrt(0.5 * 3.5) = 2 * sqrt(1.75) ~= 2.64575
+    assert (d_ball - 2.64575).abs() < 0.01
+}
+
+test "validate_engrave_op passes clean op and reports all error and warning rules" {
+    let prog = clearnc_core.ir.ExpandedProgram.empty()
+    let tool = make_engraver_tool()
+
+    // 1. Clean op -> 0 errors, 0 warnings
+    let ok_op = clearnc_core.ir.ExpandedOp { kind: "engrave" }
+    ok_op.fields.insert("text", .Str("MOCHA-01 REV C"))
+    ok_op.fields.insert("at", xy_val(0.0, 0.0))
+    ok_op.fields.insert("height", qty_mm(6.0))
+    ok_op.fields.insert("depth", qty_mm(0.25))
+    ok_op.fields.insert("align", .Ident("center"))
+    ok_op.fields.insert("spacing", qty_cnt(1.0))
+    ok_op.fields.insert("angle", qty_deg(15.0))
+    let ok_rep = clearnc_core.diagnostics.ValidationReport.new()
+    validate_engrave_op(ok_op, prog, "engrave_v", tool, "Op 1", "Step 1", mut ok_rep)
+    assert ok_rep.ok()
+    assert ok_rep.warning_count() == 0
+
+    // 2. Empty text + invalid height/depth/at/align/spacing/angle
+    let bad_op = clearnc_core.ir.ExpandedOp { kind: "engrave" }
+    bad_op.fields.insert("text", .Str("   "))
+    bad_op.fields.insert("height", qty_mm(0.0))
+    bad_op.fields.insert("depth", qty_mm(-0.1))
+    bad_op.fields.insert("at", .Str("missing_pt"))
+    bad_op.fields.insert("align", .Str("justify"))
+    bad_op.fields.insert("spacing", qty_cnt(9.0))
+    bad_op.fields.insert("angle", qty_mm(45.0))
+    let bad_rep = clearnc_core.diagnostics.ValidationReport.new()
+    validate_engrave_op(bad_op, prog, "engrave_v", tool, "Op 1", "Step 1", mut bad_rep)
+    assert !bad_rep.ok()
+    assert has_diag(bad_rep, .Error, "engrave_empty_text")
+    assert has_diag(bad_rep, .Error, "engrave_invalid_height")
+    assert has_diag(bad_rep, .Error, "engrave_invalid_depth")
+    assert has_diag(bad_rep, .Error, "engrave_invalid_at")
+    assert has_diag(bad_rep, .Error, "engrave_invalid_align")
+    assert has_diag(bad_rep, .Error, "engrave_invalid_spacing")
+    assert has_diag(bad_rep, .Error, "unit_mismatch")
+
+    // 3. Warnings: unsupported chars, small height, deep engraving + reach error
+    let warn_op = clearnc_core.ir.ExpandedOp { kind: "engrave" }
+    warn_op.fields.insert("text", .Str("REV@1"))
+    warn_op.fields.insert("height", qty_mm(0.5))
+    warn_op.fields.insert("depth", qty_mm(30.0))
+    let warn_rep = clearnc_core.diagnostics.ValidationReport.new()
+    validate_engrave_op(warn_op, prog, "engrave_v", tool, "Op 1", "Step 1", mut warn_rep)
+    assert has_diag(warn_rep, .Warning, "engrave_unsupported_chars")
+    assert has_diag(warn_rep, .Warning, "engrave_very_small_height")
+    assert has_diag(warn_rep, .Warning, "engrave_unusually_deep")
+    assert has_diag(warn_rep, .Error, "mill_depth_exceeds_reach")
+}
+
+test "compile_engrave_op emits comment, plunge, stroke G01s, lifts, and recessed positioning" {
+    let prog = clearnc_core.ir.ExpandedProgram.empty()
+    let base = clearnc_core.ir.Move { op_kind: "engrave", setup_title: "Op 1", step_index: 1 }
+
+    // Top-face engraving (z_face = 0, clearance_z = 2 => rapid between strokes)
+    let op_top = clearnc_core.ir.ExpandedOp { kind: "engrave" }
+    op_top.fields.insert("text", .Str("HI"))
+    op_top.fields.insert("at", xy_val(0.0, 0.0))
+    op_top.fields.insert("height", qty_mm(6.0))
+    op_top.fields.insert("depth", qty_mm(0.25))
+    op_top.fields.insert("z_face", qty_mm(0.0))
+    let moves_top: Vec<clearnc_core.ir.Move> = []
+    compile_engrave_op(mut moves_top, base, op_top, prog, 25.0, 2.0, 250.0)
+    assert !moves_top.is_empty()
+    assert moves_top[0].kind == "comment"
+    assert moves_top[0].meta.extra_str.get_view("text").is_some()
+    assert moves_top[moves_top.len() - 1].kind == "rapid"
+    assert moves_top[moves_top.len() - 1].z == .Some(25.0)
+    let plunge_count: u64 = 0
+    let stroke_xy_count: u64 = 0
+    let rapid_hop_count: u64 = 0
+    for i in 1..moves_top.len() {
+        let mv = moves_top[i]
+        if mv.kind == "linear" && mv.z == .Some(-0.25) {
+            plunge_count += 1
+        }
+        if mv.kind == "linear" && mv.x.is_some() && mv.y.is_some() {
+            stroke_xy_count += 1
+        }
+        if i > 2 && mv.kind == "rapid" && mv.x.is_some() && mv.y.is_some() {
+            rapid_hop_count += 1
+        }
+    }
+    assert plunge_count == 6 // H (3 strokes) + I (3 strokes)
+    assert stroke_xy_count >= 6
+    assert rapid_hop_count == 5
+
+    // Recessed pocket engraving (z_face = -10, clearance_z = 2 => linear pos_feed between strokes)
+    let op_rec = clearnc_core.ir.ExpandedOp { kind: "engrave" }
+    op_rec.fields.insert("text", .Str("HI"))
+    op_rec.fields.insert("at", xy_val(0.0, 0.0))
+    op_rec.fields.insert("height", qty_mm(6.0))
+    op_rec.fields.insert("depth", qty_mm(0.20))
+    op_rec.fields.insert("z_face", qty_mm(-10.0))
+    let moves_rec: Vec<clearnc_core.ir.Move> = []
+    compile_engrave_op(mut moves_rec, base, op_rec, prog, 25.0, 2.0, 250.0)
+    let fast_linear_hops: u64 = 0
+    for mv in moves_rec {
+        if mv.kind == "linear" && mv.x.is_some() && mv.y.is_some() && mv.feed == .Some(1200.0) {
+            fast_linear_hops += 1
+        }
+    }
+    assert fast_linear_hops == 5
+}
+
+// ============================================================================
+// FEATURE B: T-SLOT TESTS
+// ============================================================================
+
+test "resolve_tslot_tool_dims supports explicit fields and thickness/shank fallbacks" {
+    let explicit = make_tslot_tool()
+    let .Some(td1) = resolve_tslot_tool_dims(explicit) else {
+        assert false
+        return
+    }
+    assert (td1.dia - 18.0).abs() < 1e-9
+    assert (td1.cut_width - 8.0).abs() < 1e-9
+    assert (td1.neck_dia - 10.0).abs() < 1e-9
+    assert td1.reach == .Some(32.0)
+
+    let keyseat: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    keyseat.insert("dia", qty_mm(20.0))
+    keyseat.insert("thickness", qty_mm(6.0))
+    keyseat.insert("shank_dia", qty_mm(12.0))
+    keyseat.insert("max_depth", qty_mm(30.0))
+    let .Some(td2) = resolve_tslot_tool_dims(keyseat) else {
+        assert false
+        return
+    }
+    assert (td2.cut_width - 6.0).abs() < 1e-9
+    assert (td2.neck_dia - 12.0).abs() < 1e-9
+    assert td2.reach == .Some(30.0)
+
+    let empty_tool: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    assert resolve_tslot_tool_dims(empty_tool).is_none()
+}
+
+test "parse_tslot_entry and parse_tslot_spec support Call entry, center+length, and Transform2D" {
+    let prog = clearnc_core.ir.ExpandedProgram.empty()
+    let tool = make_tslot_tool()
+
+    let kwargs: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    kwargs.insert("at", xy_val(-30.0, 0.0))
+    kwargs.insert("dia", qty_mm(20.0))
+
+    let op = clearnc_core.ir.ExpandedOp {
+        kind: "t_slot",
+        transform: clearnc_core.ir.Transform2D { tx: 10.0, ty: 5.0 },
+    }
+    op.fields.insert("center", xy_val(0.0, 0.0))
+    op.fields.insert("length", qty_mm(60.0))
+    op.fields.insert("angle", qty_deg(0.0))
+    op.fields.insert("z_top", qty_mm(0.0))
+    op.fields.insert("depth", qty_mm(14.0))
+    op.fields.insert("neck_width", qty_mm(12.0))
+    op.fields.insert("entry", .Call { name: "pre_bore", args: [], kwargs })
+
+    let .Some(spec) = parse_tslot_spec(op, prog, .Some(tool)) else {
+        assert false
+        return
+    }
+    assert (spec.from.0 - (-20.0)).abs() < 1e-6 && (spec.from.1 - 5.0).abs() < 1e-6
+    assert (spec.to.0 - 40.0).abs() < 1e-6 && (spec.to.1 - 5.0).abs() < 1e-6
+    assert (spec.z_bottom - (-14.0)).abs() < 1e-9
+    assert (spec.slot_width - 18.0).abs() < 1e-9 // defaulted to tool dia
+    match spec.entry {
+        .PreBore { at, dia } => {
+            assert at == .Some((-20.0, 5.0))
+            assert dia == .Some(20.0)
+        }
+        _ => assert false,
+    }
+}
+
+test "stock_xy_bounds_for_setup resolves +Z block, side-face +X rotation, and round stock" {
+    let prog = make_block_prog(160.0, 100.0, 25.0)
+    let s2 = clearnc_core.ir.ExpandedSetup {
+        index: 2,
+        title: "Op 2 Right Side",
+        orientation: "+X",
+    }
+    s2.workholding.insert("flip", .Ident("stand_right_up"))
+    prog.setups.push(move s2)
+
+    let b1 = stock_xy_bounds_for_setup(prog, prog.setups[0])
+    assert b1 == .Some((-80.0, 80.0, -50.0, 50.0))
+
+    // stand_right_up maps Op1 Z (25mm) -> setup X, Op1 Y (100mm) -> setup Y
+    let b2 = stock_xy_bounds_for_setup(prog, prog.setups[1])
+    assert b2 == .Some((-12.5, 12.5, -50.0, 50.0))
+
+    let cyl = clearnc_core.ir.ExpandedProgram.empty()
+    cyl.stock.insert("dia", qty_mm(80.0))
+    cyl.stock.insert("length", qty_mm(40.0))
+    cyl.setups.push(clearnc_core.ir.ExpandedSetup { index: 1, title: "Op 1", orientation: "+Z" })
+    assert stock_xy_bounds_for_setup(cyl, cyl.setups[0]) == .Some((-40.0, 40.0, -40.0, 40.0))
+}
+
+test "validate_tslot_op passes open_edge and pre_bore (explicit and prior circular_pocket)" {
+    let prog = make_block_prog(160.0, 100.0, 25.0)
+    let tool = make_tslot_tool()
+    let no_holes: Map<(i64, i64), (f64, f64, f64)> = Map.new()
+    let no_pockets: Map<(i64, i64), (f64, f64)> = Map.new()
+
+    // 1. Clean open_edge through-slot
+    let op_open = clearnc_core.ir.ExpandedOp { kind: "t_slot" }
+    op_open.fields.insert("from", xy_val(-80.0, 0.0))
+    op_open.fields.insert("to", xy_val(80.0, 0.0))
+    op_open.fields.insert("z_top", qty_mm(0.0))
+    op_open.fields.insert("z_bottom", qty_mm(-14.0))
+    op_open.fields.insert("slot_width", qty_mm(20.0))
+    op_open.fields.insert("neck_width", qty_mm(12.5))
+    op_open.fields.insert("entry", .Ident("open_edge"))
+    let rep_open = clearnc_core.diagnostics.ValidationReport.new()
+    validate_tslot_op(
+        op_open, prog, prog.setups[0], "tslot_18", tool,
+        no_holes, no_pockets, "Op 1", "T-Slot", mut rep_open,
+    )
+    assert rep_open.ok()
+    assert rep_open.warning_count() == 0
+
+    // 2. Clean pre_bore matched against prior circular_pocket at (-40, 0) dia 20mm depth 14mm
+    let pockets: Map<(i64, i64), (f64, f64)> = Map.new()
+    pockets.insert((-4000, 0), (20.0, 14.0))
+    let op_pre = clearnc_core.ir.ExpandedOp { kind: "t_slot" }
+    op_pre.fields.insert("from", xy_val(-40.0, 0.0))
+    op_pre.fields.insert("to", xy_val(40.0, 0.0))
+    op_pre.fields.insert("z_top", qty_mm(0.0))
+    op_pre.fields.insert("z_bottom", qty_mm(-14.0))
+    op_pre.fields.insert("slot_width", qty_mm(18.0))
+    op_pre.fields.insert("neck_width", qty_mm(12.0))
+    op_pre.fields.insert("entry", .Ident("pre_bore"))
+    op_pre.fields.insert("entry_at", xy_val(-40.0, 0.0))
+    let rep_pre = clearnc_core.diagnostics.ValidationReport.new()
+    validate_tslot_op(
+        op_pre, prog, prog.setups[0], "tslot_18", tool,
+        no_holes, pockets, "Op 1", "T-Slot", mut rep_pre,
+    )
+    assert rep_pre.ok()
+}
+
+test "validate_tslot_op catches plunge, geometry, neck, depth, open_edge, and pre_bore errors" {
+    let prog = make_block_prog(160.0, 100.0, 25.0)
+    let tool = make_tslot_tool()
+    let no_holes: Map<(i64, i64), (f64, f64, f64)> = Map.new()
+    let no_pockets: Map<(i64, i64), (f64, f64)> = Map.new()
+
+    // 1. Missing entry (vertical plunge forbidden) + narrow slot + neck interference + thin lip
+    let op1 = clearnc_core.ir.ExpandedOp { kind: "t_slot" }
+    op1.fields.insert("from", xy_val(-80.0, 0.0))
+    op1.fields.insert("to", xy_val(80.0, 0.0))
+    op1.fields.insert("z_top", qty_mm(0.0))
+    op1.fields.insert("z_bottom", qty_mm(-8.2))
+    op1.fields.insert("slot_width", qty_mm(16.0))
+    op1.fields.insert("neck_width", qty_mm(10.05))
+    let rep1 = clearnc_core.diagnostics.ValidationReport.new()
+    validate_tslot_op(
+        op1, prog, prog.setups[0], "tslot_18", tool,
+        no_holes, no_pockets, "Op 1", "T-Slot", mut rep1,
+    )
+    assert has_diag(rep1, .Error, "tslot_cutter_too_wide")
+    assert has_diag(rep1, .Error, "tslot_neck_interference")
+    assert has_diag(rep1, .Warning, "tslot_thin_upper_lip")
+    assert has_diag(rep1, .Error, "tslot_vertical_plunge_forbidden")
+
+    // 2. open_edge entirely inside stock + insufficient head depth
+    let op2 = clearnc_core.ir.ExpandedOp { kind: "t_slot" }
+    op2.fields.insert("from", xy_val(-30.0, 0.0))
+    op2.fields.insert("to", xy_val(30.0, 0.0))
+    op2.fields.insert("z_top", qty_mm(0.0))
+    op2.fields.insert("z_bottom", qty_mm(-5.0))
+    op2.fields.insert("slot_width", qty_mm(18.0))
+    op2.fields.insert("neck_width", qty_mm(12.0))
+    op2.fields.insert("entry", .Ident("open_edge"))
+    let rep2 = clearnc_core.diagnostics.ValidationReport.new()
+    validate_tslot_op(
+        op2, prog, prog.setups[0], "tslot_18", tool,
+        no_holes, no_pockets, "Op 1", "T-Slot", mut rep2,
+    )
+    assert has_diag(rep2, .Error, "tslot_insufficient_head_depth")
+    assert has_diag(rep2, .Error, "tslot_open_edge_inside_stock")
+
+    // 3. pre_bore off centerline and too small
+    let op3 = clearnc_core.ir.ExpandedOp { kind: "t_slot" }
+    op3.fields.insert("from", xy_val(-40.0, 0.0))
+    op3.fields.insert("to", xy_val(40.0, 0.0))
+    op3.fields.insert("z_top", qty_mm(0.0))
+    op3.fields.insert("z_bottom", qty_mm(-14.0))
+    op3.fields.insert("slot_width", qty_mm(18.0))
+    op3.fields.insert("neck_width", qty_mm(12.0))
+    op3.fields.insert("entry", .Ident("pre_bore"))
+    op3.fields.insert("entry_at", xy_val(0.0, 25.0))
+    op3.fields.insert("entry_dia", qty_mm(18.1))
+    let rep3 = clearnc_core.diagnostics.ValidationReport.new()
+    validate_tslot_op(
+        op3, prog, prog.setups[0], "tslot_18", tool,
+        no_holes, no_pockets, "Op 1", "T-Slot", mut rep3,
+    )
+    assert has_diag(rep3, .Error, "tslot_entry_off_centerline")
+    assert has_diag(rep3, .Error, "tslot_pre_bore_too_small")
+
+    // 4. Unsupported entry mode
+    let op4 = clearnc_core.ir.ExpandedOp { kind: "t_slot" }
+    op4.fields.insert("from", xy_val(-80.0, 0.0))
+    op4.fields.insert("to", xy_val(80.0, 0.0))
+    op4.fields.insert("z_top", qty_mm(0.0))
+    op4.fields.insert("z_bottom", qty_mm(-14.0))
+    op4.fields.insert("slot_width", qty_mm(18.0))
+    op4.fields.insert("neck_width", qty_mm(12.0))
+    op4.fields.insert("entry", .Ident("plunge"))
+    let rep4 = clearnc_core.diagnostics.ValidationReport.new()
+    validate_tslot_op(
+        op4, prog, prog.setups[0], "tslot_18", tool,
+        no_holes, no_pockets, "Op 1", "T-Slot", mut rep4,
+    )
+    assert has_diag(rep4, .Error, "tslot_vertical_plunge_forbidden")
+}
+
+test "tslot_sample_points_world samples evenly along transformed centerline" {
+    let prog = clearnc_core.ir.ExpandedProgram.empty()
+    let tool = make_tslot_tool()
+    let op = clearnc_core.ir.ExpandedOp {
+        kind: "t_slot",
+        transform: clearnc_core.ir.Transform2D { tx: 5.0, ty: -2.0 },
+    }
+    op.fields.insert("from", xy_val(0.0, 0.0))
+    op.fields.insert("to", xy_val(50.0, 0.0))
+    op.fields.insert("z_bottom", qty_mm(-12.0))
+    let pts = tslot_sample_points_world(op, prog, .Some(tool))
+    assert pts.len() == 11 // 50 / 5 = 10 steps => 11 points
+    assert (pts[0].0 - 5.0).abs() < 1e-6 && (pts[0].1 - (-2.0)).abs() < 1e-6
+    assert (pts[10].0 - 55.0).abs() < 1e-6 && (pts[10].1 - (-2.0)).abs() < 1e-6
+}
+
+test "compile_tslot_op generates open_edge through/blind and pre_bore toolpaths" {
+    let prog = make_block_prog(160.0, 100.0, 25.0)
+    let tool = make_tslot_tool()
+    let base = clearnc_core.ir.Move { op_kind: "t_slot", setup_title: "Op 1", step_index: 2 }
+
+    // 1. Open-edge through-slot with widening pass (slot_width 20 > dia 18 => half_extra = 1.0)
+    let op_thru = clearnc_core.ir.ExpandedOp { kind: "t_slot" }
+    op_thru.fields.insert("from", xy_val(-80.0, 0.0))
+    op_thru.fields.insert("to", xy_val(80.0, 0.0))
+    op_thru.fields.insert("z_top", qty_mm(0.0))
+    op_thru.fields.insert("z_bottom", qty_mm(-14.0))
+    op_thru.fields.insert("slot_width", qty_mm(20.0))
+    op_thru.fields.insert("neck_width", qty_mm(12.5))
+    op_thru.fields.insert("entry", .Ident("open_edge"))
+    let moves_thru: Vec<clearnc_core.ir.Move> = []
+    compile_tslot_op(mut moves_thru, base, op_thru, prog, prog.setups[0], tool, 30.0, 2.0, 180.0)
+    assert moves_thru.len() >= 11
+    assert moves_thru[0].kind == "comment"
+    // Approach past -80 - (9 + 3) = -92
+    assert moves_thru[1].kind == "rapid"
+    assert moves_thru[1].x == .Some(-92.0)
+    assert moves_thru[1].y == .Some(0.0)
+    assert moves_thru[2].kind == "rapid" && moves_thru[2].z == .Some(2.0)
+    assert moves_thru[3].kind == "linear" && moves_thru[3].z == .Some(-14.0)
+    assert moves_thru[4].kind == "linear" && moves_thru[4].x == .Some(92.0)
+    // Climb widening passes offset Y by -1.0 and +1.0
+    assert moves_thru[5].y == .Some(-1.0)
+    assert moves_thru[7].y == .Some(1.0)
+    assert moves_thru[moves_thru.len() - 1].kind == "rapid"
+    assert moves_thru[moves_thru.len() - 1].z == .Some(30.0)
+
+    // 2. Open-edge blind slot where ONLY `to` (80, 0) is open -> enters from +92, cuts to 0, returns to +92
+    let op_blind = clearnc_core.ir.ExpandedOp { kind: "t_slot" }
+    op_blind.fields.insert("from", xy_val(0.0, 0.0))
+    op_blind.fields.insert("to", xy_val(80.0, 0.0))
+    op_blind.fields.insert("z_top", qty_mm(0.0))
+    op_blind.fields.insert("z_bottom", qty_mm(-14.0))
+    op_blind.fields.insert("slot_width", qty_mm(18.0))
+    op_blind.fields.insert("neck_width", qty_mm(12.0))
+    op_blind.fields.insert("entry", .Ident("open_edge"))
+    let moves_blind: Vec<clearnc_core.ir.Move> = []
+    compile_tslot_op(mut moves_blind, base, op_blind, prog, prog.setups[0], tool, 30.0, 2.0, 180.0)
+    assert moves_blind[1].x == .Some(92.0)
+    assert moves_blind[4].x == .Some(0.0)
+    // Must return horizontally to open-air X=92 before retracting
+    assert moves_blind[5].kind == "linear" && moves_blind[5].x == .Some(92.0)
+    assert moves_blind[6].kind == "rapid" && moves_blind[6].z == .Some(30.0)
+
+    // 3. Pre-bore closed-end slot with explicit plunge_feed
+    let op_pb = clearnc_core.ir.ExpandedOp { kind: "t_slot" }
+    op_pb.fields.insert("from", xy_val(-40.0, 0.0))
+    op_pb.fields.insert("to", xy_val(40.0, 0.0))
+    op_pb.fields.insert("z_top", qty_mm(0.0))
+    op_pb.fields.insert("z_bottom", qty_mm(-14.0))
+    op_pb.fields.insert("slot_width", qty_mm(18.0))
+    op_pb.fields.insert("neck_width", qty_mm(12.0))
+    op_pb.fields.insert("entry", .Ident("pre_bore"))
+    op_pb.fields.insert("entry_at", xy_val(-40.0, 0.0))
+    op_pb.fields.insert("entry_dia", qty_mm(20.0))
+    op_pb.fields.insert("plunge_feed", qty_feed(200.0))
+    let moves_pb: Vec<clearnc_core.ir.Move> = []
+    compile_tslot_op(mut moves_pb, base, op_pb, prog, prog.setups[0], tool, 30.0, 2.0, 180.0)
+    assert moves_pb[0].kind == "comment"
+    assert moves_pb[1].kind == "rapid" && moves_pb[1].x == .Some(-40.0)
+    assert moves_pb[3].kind == "linear" && moves_pb[3].z == .Some(-14.0) && moves_pb[3].feed == .Some(200.0)
+    assert moves_pb[4].kind == "linear" && moves_pb[4].x == .Some(40.0)
+    // Returns to entry_pt (-40, 0), feeds straight up to z_approach (2.0), then rapids to 30.0
+    assert moves_pb[5].kind == "linear" && moves_pb[5].x == .Some(-40.0)
+    assert moves_pb[6].kind == "linear" && moves_pb[6].z == .Some(2.0) && moves_pb[6].feed == .Some(200.0)
+    assert moves_pb[7].kind == "rapid" && moves_pb[7].z == .Some(30.0)
+}

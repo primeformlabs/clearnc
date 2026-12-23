@@ -1,0 +1,513 @@
+/// Compile-time static safety validator for Multi-Tasking Mill-Turn (`clearnc_core.validator_millturn`).
+///
+/// Enforces ClearNC mill-turn safety rules `CNC-MT01..MT16` plus machine limits:
+/// - `CNC-MT01`: Valid mill-turn kinematics (`integrex_mill_turn_bc`, `mill_turn_bc`, `trunnion_ac_turn`)
+///   and B/C rotary axis limits on every `work_plane`
+/// - `CNC-MT02`: CSS (`m/min`) requires `safety.max_spindle`; `thread` requires fixed RPM
+/// - `CNC-MT03`: Main chuck (`jaw_face_z + jaw_margin`) and sub-spindle chuck collision checks
+/// - `CNC-MT04`: Tool/mode match (milling ops need live rotary tools; turning ops need turning tools)
+/// - `CNC-MT05`: `part_transfer` requires `has_sub_spindle: true`, `sub_spindle != false`, positive
+///   `sub_grip_len`, valid `sync_rpm`, and declared `part_off_tool`
+/// - `CNC-MT06`: Live-tool / drill `reach`, `flute_len`, and `max_depth` limits
+/// - `CNC-MT12`: `locate_datum` requires `touch_probe` tool
+/// - `CNC-MT15`: Warning when a B-axis mounted tool on a tilted `work_plane` omits `gauge_len`
+namespace clearnc_core.validator_millturn
+
+priv fn field_qty(
+    fields: Map<str, clearnc_core.ir.EvalVal>,
+    key: str,
+) -> Option<clearnc_core.units.Quantity> {
+    let .Some(v) = fields.get_view(key) else { return .None }
+    v.as_qty()
+}
+
+priv fn field_f64(fields: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<f64> {
+    let .Some(v) = fields.get_view(key) else { return .None }
+    v.as_f64()
+}
+
+priv fn field_str(fields: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<str> {
+    let .Some(v) = fields.get_view(key) else { return .None }
+    v.as_str()
+}
+
+priv fn field_bool(fields: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<bool> {
+    let .Some(v) = fields.get_view(key) else { return .None }
+    v.as_bool()
+}
+
+priv fn range_bounds(v: clearnc_core.ir.EvalVal) -> Option<(f64, f64)> {
+    match v {
+        .Range { start, end } => {
+            let .Some(s) = start.view().as_f64() else { return .None }
+            let .Some(e) = end.view().as_f64() else { return .None }
+            .Some((s, e))
+        }
+        _ => .None,
+    }
+}
+
+priv fn machine_axis_limit(
+    machine: Map<str, clearnc_core.ir.EvalVal>,
+    key: str,
+) -> Option<(f64, f64)> {
+    let .Some(v) = machine.get_view(key) else { return .None }
+    range_bounds(v)
+}
+
+priv fn is_valid_millturn_kinematics(kin: str) -> bool {
+    match kin {
+        "integrex_mill_turn_bc" | "mill_turn_bc" | "trunnion_ac_turn" => true,
+        _ => false,
+    }
+}
+
+priv fn is_turning_op(kind: str) -> bool {
+    match kind {
+        "face" | "back_face" | "turn_rough" | "turn_finish" | "bore_rough" | "bore_finish"
+        | "groove" | "thread" | "part_off" | "corner_break" => true,
+        _ => false,
+    }
+}
+
+priv fn is_milling_op(kind: str) -> bool {
+    match kind {
+        "face_mill" | "pocket" | "rest_pocket" | "profile_outside" | "profile_inside"
+        | "slot" | "edge_break" | "chamfer" | "thread_mill" | "engrave" | "t_slot" => true,
+        _ => false,
+    }
+}
+
+priv fn is_turning_tool_type(tt: str) -> bool {
+    match tt {
+        "od_turn" | "id_bore" | "od_groove" | "id_groove" | "od_thread"
+        | "id_thread" | "part_off" | "boring_bar" => true,
+        _ => false,
+    }
+}
+
+priv fn is_milling_tool_type(tt: str) -> bool {
+    match tt {
+        "face_mill" | "flat_end_mill" | "ball_end_mill" | "bull_end_mill"
+        | "roughing_end_mill" | "chamfer_mill" | "thread_mill"
+        | "engraving_mill" | "t_slot_cutter" => true,
+        _ => false,
+    }
+}
+
+priv fn profile_min_z(prof: clearnc_core.ir.EvaluatedProfile) -> Option<f64> {
+    if prof.segments.is_empty() { return .None }
+    let min_z = std.f64.INFINITY
+    for seg in prof.segments {
+        if seg.z_mm < min_z { min_z = seg.z_mm }
+    }
+    .Some(min_z)
+}
+
+/// Validates a `flavor: mill_turn` expanded program against all ClearNC mill-turn safety rules
+/// (`CNC-MT01..MT16`) and optional machine limits (`CNC-MC01`/`CNC-MC02`).
+pub fn validate_millturn_program(
+    prog: clearnc_core.ir.ExpandedProgram,
+    limits: Option<clearnc_core.validator.MachineLimits>,
+    mut report: clearnc_core.diagnostics.ValidationReport,
+) {
+    // CNC-MT01: validate mill-turn kinematics archetype.
+    let kinematics = field_str(prog.machine, "kinematics") ?? "integrex_mill_turn_bc"
+    if !is_valid_millturn_kinematics(kinematics) {
+        report.add_error(
+            "CNC-MT01",
+            "invalid_millturn_kinematics",
+            "Unsupported mill_turn kinematics '${kinematics}'. Expected 'integrex_mill_turn_bc' or 'mill_turn_bc'.",
+            .None,
+            .None,
+            .None,
+            .Some("Set `kinematics: integrex_mill_turn_bc` in the `machine` block."),
+        )
+    }
+
+    let b_lim = machine_axis_limit(prog.machine, "b_limits")
+    let c_lim = machine_axis_limit(prog.machine, "c_limits")
+    let machine_has_sub = field_bool(prog.machine, "has_sub_spindle") ?? true
+
+    for setup in prog.setups {
+        let s_title = setup.title
+        let max_spindle = field_f64(setup.safety, "max_spindle")
+        let jaw_margin = field_f64(setup.safety, "jaw_margin") ?? 2.0
+        let jaw_face_z = field_f64(setup.workholding, "jaw_face_z")
+        let sub_jaw_face_z = field_f64(setup.workholding, "sub_jaw_face_z")
+        let wh_has_sub = field_bool(setup.workholding, "sub_spindle") ?? machine_has_sub
+
+        let checked_planes: Set<str> = Set.new()
+        let on_sub_spindle = false
+
+        for step in setup.steps {
+            let st_title = step.title
+            for op in step.ops {
+                let kind = op.kind
+
+                // Check B/C rotary limits on work_plane (`CNC-MT01`).
+                if op.work_plane is .Some(wp) {
+                    let wp_key = "${wp.name}:${wp.tilt_b_deg}:${wp.rotate_c_deg}"
+                    if checked_planes.insert(move wp_key) {
+                        if b_lim is .Some(lim) {
+                            if wp.tilt_b_deg < lim.0 - 1e-4 || wp.tilt_b_deg > lim.1 + 1e-4 {
+                                report.add_error(
+                                    "CNC-MT01",
+                                    "millturn_rotary_limit_exceeded",
+                                    "Work plane '${wp.name}' tilt_b (${wp.tilt_b_deg}deg) exceeds machine b_limits (${lim.0}..${lim.1}deg).",
+                                    .Some(wp.span),
+                                    .Some(s_title.clone()),
+                                    .Some(st_title.clone()),
+                                    .None,
+                                )
+                            }
+                        }
+                        if c_lim is .Some(lim) {
+                            if wp.rotate_c_deg < lim.0 - 1e-4 || wp.rotate_c_deg > lim.1 + 1e-4 {
+                                report.add_error(
+                                    "CNC-MT01",
+                                    "millturn_rotary_limit_exceeded",
+                                    "Work plane '${wp.name}' rotate_c (${wp.rotate_c_deg}deg) exceeds machine c_limits (${lim.0}..${lim.1}deg).",
+                                    .Some(wp.span),
+                                    .Some(s_title.clone()),
+                                    .Some(st_title.clone()),
+                                    .None,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if kind == "dwell" || kind == "optional_stop" {
+                    continue
+                }
+
+                // CNC-MT12: locate_datum requires touch_probe tool.
+                if kind == "locate_datum" || kind == "probe" {
+                    if field_str(op.fields, "tool") is .Some(tname) {
+                        if prog.tools.get_view(tname) is .Some(tdef) {
+                            let tt = field_str(tdef.fields, "type") ?? ""
+                            if tt != "touch_probe" {
+                                report.add_error(
+                                    "CNC-MT12",
+                                    "millturn_locate_datum_probe_tool",
+                                    "Mill-turn '${kind}' requires a 'touch_probe' tool, got '${tt}'.",
+                                    .Some(op.span),
+                                    .Some(s_title.clone()),
+                                    .Some(st_title.clone()),
+                                    .None,
+                                )
+                            }
+                        }
+                    }
+                    continue
+                }
+
+                // CNC-MT05: part_transfer synchronized sub-spindle handoff checks.
+                if kind == "part_transfer" {
+                    if !machine_has_sub || !wh_has_sub {
+                        report.add_error(
+                            "CNC-MT05",
+                            "millturn_transfer_requires_sub_spindle",
+                            "Operation 'part_transfer' requires `has_sub_spindle: true` and `sub_spindle: true`.",
+                            .Some(op.span),
+                            .Some(s_title.clone()),
+                            .Some(st_title.clone()),
+                            .Some("Enable `has_sub_spindle: true` on `machine` and `sub_spindle: true` in `workholding`."),
+                        )
+                    }
+                    let grip = field_f64(op.fields, "sub_grip_len") ?? 0.0
+                    if grip <= 0.0 {
+                        report.add_error(
+                            "CNC-MT05",
+                            "millturn_transfer_invalid_grip",
+                            "Operation 'part_transfer' sub_grip_len (${grip}mm) must be > 0mm.",
+                            .Some(op.span),
+                            .Some(s_title.clone()),
+                            .Some(st_title.clone()),
+                            .Some("Specify positive `sub_grip_len` (e.g. `15mm`)."),
+                        )
+                    }
+                    let sync_rpm = field_f64(op.fields, "sync_rpm") ?? 0.0
+                    if sync_rpm <= 0.0 {
+                        report.add_error(
+                            "CNC-MT05",
+                            "millturn_transfer_invalid_sync_rpm",
+                            "Operation 'part_transfer' sync_rpm (${sync_rpm} rpm) must be > 0 rpm.",
+                            .Some(op.span),
+                            .Some(s_title.clone()),
+                            .Some(st_title.clone()),
+                            .None,
+                        )
+                    } else if max_spindle is .Some(ms) {
+                        if sync_rpm > ms + 1e-4 {
+                            report.add_error(
+                                "CNC-MT05",
+                                "millturn_transfer_invalid_sync_rpm",
+                                "Operation 'part_transfer' sync_rpm (${sync_rpm} rpm) exceeds max_spindle (${ms} rpm).",
+                                .Some(op.span),
+                                .Some(s_title.clone()),
+                                .Some(st_title.clone()),
+                                .None,
+                            )
+                        }
+                    }
+                    if field_str(op.fields, "part_off_tool") is .Some(ptname) {
+                        match prog.tools.get_view(ptname) {
+                            .None => {
+                                report.add_error(
+                                    "CNC-MT05",
+                                    "millturn_transfer_unknown_part_off_tool",
+                                    "Operation 'part_transfer' references undeclared part_off_tool '${ptname}'.",
+                                    .Some(op.span),
+                                    .Some(s_title.clone()),
+                                    .Some(st_title.clone()),
+                                    .None,
+                                )
+                            }
+                            .Some(ptdef) => {
+                                let ptt = field_str(ptdef.fields, "type") ?? ""
+                                if ptt != "part_off" {
+                                    report.add_error(
+                                        "CNC-MT05",
+                                        "millturn_transfer_unknown_part_off_tool",
+                                        "Operation 'part_transfer' part_off_tool '${ptname}' must have type 'part_off', got '${ptt}'.",
+                                        .Some(op.span),
+                                        .Some(s_title.clone()),
+                                        .Some(st_title.clone()),
+                                        .None,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    if field_f64(op.fields, "at_z") is .Some(pz) {
+                        if jaw_face_z is .Some(jfz) {
+                            if pz <= jfz + jaw_margin - 1e-4 {
+                                report.add_error(
+                                    "CNC-MT03",
+                                    "millturn_chuck_collision",
+                                    "Part-transfer cutoff at Z=${pz}mm violates main chuck jaw clearance.",
+                                    .Some(op.span),
+                                    .Some(s_title.clone()),
+                                    .Some(st_title.clone()),
+                                    .None,
+                                )
+                            }
+                        }
+                    }
+                    on_sub_spindle = true
+                    continue
+                }
+
+                // Resolve required tool (`CNC-U10` / `CNC-U14`).
+                let .Some(tool_name) = field_str(op.fields, "tool") else {
+                    report.add_error(
+                        "CNC-U14",
+                        "missing_required_parameter",
+                        "Mill-turn operation '${kind}' is missing required 'tool'.",
+                        .Some(op.span),
+                        .Some(s_title.clone()),
+                        .Some(st_title.clone()),
+                        .None,
+                    )
+                    continue
+                }
+                let .Some(tdef) = prog.tools.get_view(tool_name) else {
+                    report.add_error(
+                        "CNC-U10",
+                        "unknown_tool",
+                        "Mill-turn operation '${kind}' references undeclared tool '${tool_name}'.",
+                        .Some(op.span),
+                        .Some(s_title.clone()),
+                        .Some(st_title.clone()),
+                        .None,
+                    )
+                    continue
+                }
+                let tool_type = field_str(tdef.fields, "type") ?? ""
+
+                // CNC-MT04: tool/mode mismatch check (milling ops need live tools; turning ops need turning tools).
+                if is_milling_op(kind) && is_turning_tool_type(tool_type) {
+                    report.add_error(
+                        "CNC-MT04",
+                        "millturn_tool_mode_mismatch",
+                        "Milling operation '${kind}' cannot run with static turning tool '${tool_name}' (type '${tool_type}').",
+                        .Some(op.span),
+                        .Some(s_title.clone()),
+                        .Some(st_title.clone()),
+                        .Some("Select a live rotary milling tool (`flat_end_mill`, `ball_end_mill`, etc.)."),
+                    )
+                }
+                if is_turning_op(kind) && is_milling_tool_type(tool_type) {
+                    report.add_error(
+                        "CNC-MT04",
+                        "millturn_tool_mode_mismatch",
+                        "Turning operation '${kind}' cannot run with rotary milling tool '${tool_name}' (type '${tool_type}').",
+                        .Some(op.span),
+                        .Some(s_title.clone()),
+                        .Some(st_title.clone()),
+                        .None,
+                    )
+                }
+
+                // CNC-MT15: B-axis tool on tilted work_plane without gauge_len warning.
+                if op.work_plane.is_some() {
+                    if field_str(tdef.fields, "mounting") is .Some(mnt) {
+                        if mnt == "b_axis" && !tdef.fields.contains("gauge_len") {
+                            report.add_warning(
+                                "CNC-MT15",
+                                "millturn_b_axis_missing_gauge_len",
+                                "B-axis tool '${tool_name}' on tilted work_plane omits `gauge_len`.",
+                                .Some(op.span),
+                                .Some(s_title.clone()),
+                                .Some(st_title.clone()),
+                                .None,
+                            )
+                        }
+                    }
+                }
+
+                // CNC-MT02 & CNC-MC01: CSS clamp, thread fixed RPM, machine RPM cap.
+                if field_qty(op.fields, "speed") is .Some(sq) {
+                    if sq.dimension == .SurfaceSpeed {
+                        if kind == "thread" {
+                            report.add_error(
+                                "CNC-MT02",
+                                "millturn_thread_requires_rpm",
+                                "Mill-turn 'thread' cannot use CSS (${sq.format()}); must use fixed RPM (G97).",
+                                .Some(op.span),
+                                .Some(s_title.clone()),
+                                .Some(st_title.clone()),
+                                .None,
+                            )
+                        } else {
+                            let has_clamp = match max_spindle {
+                                .Some(ms) => ms > 0.0,
+                                .None => false,
+                            }
+                            if !has_clamp {
+                                report.add_error(
+                                    "CNC-MT02",
+                                    "millturn_css_max_rpm",
+                                    "Mill-turn '${kind}' uses CSS (${sq.format()}) without 'max_spindle' in safety.",
+                                    .Some(op.span),
+                                    .Some(s_title.clone()),
+                                    .Some(st_title.clone()),
+                                    .Some("Add `max_spindle: <N> rpm` to setup `safety`."),
+                                )
+                            }
+                        }
+                    } else if sq.dimension == .SpindleSpeed {
+                        if limits is .Some(lim) {
+                            if sq.value > lim.max_spindle_rpm + 1e-6 {
+                                report.add_error(
+                                    "CNC-MC01",
+                                    "machine_spindle_rpm_exceeded",
+                                    "Mill-turn '${kind}' commands ${sq.value} rpm, exceeding machine max_spindle_rpm (${lim.max_spindle_rpm} rpm).",
+                                    .Some(op.span),
+                                    .Some(s_title.clone()),
+                                    .Some(st_title.clone()),
+                                    .None,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // CNC-MT03: main chuck / sub-spindle chuck collision on turning profiles & grooves.
+                if kind == "turn_rough" || kind == "turn_finish" || kind == "bore_rough" || kind == "bore_finish" {
+                    if field_str(op.fields, "profile") is .Some(pname) {
+                        if prog.profiles.get_view(pname) is .Some(prof) {
+                            if profile_min_z(prof) is .Some(min_z) {
+                                if !on_sub_spindle {
+                                    if jaw_face_z is .Some(jfz) {
+                                        if min_z <= jfz + jaw_margin - 1e-4 {
+                                            report.add_error(
+                                                "CNC-MT03",
+                                                "millturn_chuck_collision",
+                                                "Mill-turn '${kind}' on '${pname}' reaches Z=${min_z}mm inside main chuck jaw zone (jaw_face_z=${jfz}mm + margin=${jaw_margin}mm).",
+                                                .Some(op.span),
+                                                .Some(s_title.clone()),
+                                                .Some(st_title.clone()),
+                                                .None,
+                                            )
+                                        }
+                                    }
+                                } else if sub_jaw_face_z is .Some(sjfz) {
+                                    if min_z >= sjfz - jaw_margin + 1e-4 {
+                                        report.add_error(
+                                            "CNC-MT03",
+                                            "millturn_sub_chuck_collision",
+                                            "Sub-spindle '${kind}' on '${pname}' reaches Z=${min_z}mm inside sub-chuck jaw zone.",
+                                            .Some(op.span),
+                                            .Some(s_title.clone()),
+                                            .Some(st_title.clone()),
+                                            .None,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // CNC-MT06: live-tool / drill depth vs reach, flute_len, max_depth.
+                if is_milling_op(kind) || kind == "drill" || kind == "spot_drill" || kind == "tap" {
+                    let z_top = field_f64(op.fields, "z_top") ?? 0.0
+                    let z_bottom = if field_f64(op.fields, "z_bottom") is .Some(zb) {
+                        zb
+                    } else if field_f64(op.fields, "depth") is .Some(dep) {
+                        z_top - dep
+                    } else {
+                        z_top
+                    }
+                    let cut_depth = z_top - z_bottom
+                    if cut_depth > 0.0 {
+                        if field_f64(tdef.fields, "reach") is .Some(reach) {
+                            if cut_depth > reach + 1e-6 {
+                                report.add_error(
+                                    "CNC-MT06",
+                                    "millturn_tool_reach",
+                                    "Mill-turn '${kind}' depth (${cut_depth}mm) exceeds tool '${tool_name}' reach (${reach}mm).",
+                                    .Some(op.span),
+                                    .Some(s_title.clone()),
+                                    .Some(st_title.clone()),
+                                    .None,
+                                )
+                            }
+                        }
+                        if field_f64(tdef.fields, "max_depth") is .Some(md) {
+                            if cut_depth > md + 1e-6 {
+                                report.add_error(
+                                    "CNC-MT06",
+                                    "millturn_tool_max_depth",
+                                    "Mill-turn '${kind}' depth (${cut_depth}mm) exceeds tool '${tool_name}' max_depth (${md}mm).",
+                                    .Some(op.span),
+                                    .Some(s_title.clone()),
+                                    .Some(st_title.clone()),
+                                    .None,
+                                )
+                            }
+                        }
+                        if is_milling_op(kind) {
+                            if field_f64(tdef.fields, "flute_len") is .Some(fl) {
+                                if cut_depth > fl + 1e-6 {
+                                    report.add_error(
+                                        "CNC-MT06",
+                                        "millturn_flute_length",
+                                        "Mill-turn '${kind}' depth (${cut_depth}mm) exceeds tool '${tool_name}' flute_len (${fl}mm).",
+                                        .Some(op.span),
+                                        .Some(s_title.clone()),
+                                        .Some(st_title.clone()),
+                                        .None,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

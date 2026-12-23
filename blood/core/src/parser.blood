@@ -1,0 +1,1291 @@
+/// Recursive-descent parser for ClearNC v1.
+namespace clearnc_core.parser
+
+/// Parse error raised on malformed ClearNC v1 syntax or reserved v2 keywords.
+@derive(Eq, Show)
+pub struct ParseError {
+    pub message: str,
+    pub span: clearnc_core.diagnostics.SourceSpan,
+}
+
+priv struct Parser {
+    tokens: Vec<clearnc_core.lexer.Token>,
+    pos: u64 = 0,
+}
+
+priv fn is_reserved_5axis(kw: str) -> bool {
+    kw == "swarf"
+}
+
+priv fn ascii_upper(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn peek_tok(p: Parser, offset: u64) -> view clearnc_core.lexer.Token {
+    let last = p.tokens.len() - 1
+    let idx = if p.pos + offset < last { p.pos + offset } else { last }
+    p.tokens[idx]
+}
+
+priv fn advance_tok(mut p: Parser) -> clearnc_core.lexer.Token {
+    let tok = p.tokens[p.pos].clone()
+    if tok.kind != .Eof {
+        p.pos += 1
+    }
+    tok
+}
+
+priv fn match_kind(mut p: Parser, kind: clearnc_core.lexer.TokenKind) -> Option<clearnc_core.lexer.Token> {
+    if peek_tok(p, 0).kind == kind {
+        .Some(advance_tok(mut p))
+    } else {
+        .None
+    }
+}
+
+priv fn match_ident(mut p: Parser, val: str) -> Option<clearnc_core.lexer.Token> {
+    let t = peek_tok(p, 0)
+    if t.kind == .Ident && t.value == val {
+        .Some(advance_tok(mut p))
+    } else {
+        .None
+    }
+}
+
+priv fn expect_kind(mut p: Parser, kind: clearnc_core.lexer.TokenKind) -> clearnc_core.lexer.Token fails { ParseError } {
+    let t = peek_tok(p, 0)
+    if t.kind == kind {
+        advance_tok(mut p)
+    } else {
+        fail ParseError {
+            message: "Expected ${kind}, got '${t.value}'",
+            span: t.span,
+        }
+    }
+}
+
+priv fn expect_ident(mut p: Parser, val: str) -> clearnc_core.lexer.Token fails { ParseError } {
+    let t = peek_tok(p, 0)
+    if t.kind == .Ident && t.value == val {
+        advance_tok(mut p)
+    } else {
+        fail ParseError {
+            message: "Expected '${val}', got '${t.value}'",
+            span: t.span,
+        }
+    }
+}
+
+priv fn expect_str_or_ident(mut p: Parser) -> str fails { ParseError } {
+    let t = peek_tok(p, 0)
+    if t.kind is .Str | .Ident {
+        advance_tok(mut p).value
+    } else {
+        fail ParseError {
+            message: "Expected string or identifier, got '${t.value}'",
+            span: t.span,
+        }
+    }
+}
+
+/// Parses ClearNC v1 source text into a `ProgramAst`.
+pub fn parse(source: str) -> clearnc_core.ast.ProgramAst fails { ParseError } {
+    let tokens = try { clearnc_core.lexer.tokenize(source)? } catch {
+        clearnc_core.lexer.LexError { message, span } => fail ParseError { message, span }
+    }
+    let p = Parser { tokens: move tokens, pos: 0 }
+    parse_program(mut p)?
+}
+
+priv fn parse_program(mut p: Parser) -> clearnc_core.ast.ProgramAst fails { ParseError } {
+    let spec_version: str = "v1"
+    if match_ident(mut p, "clearnc").is_some() {
+        spec_version = expect_kind(mut p, .Ident)?.value
+    }
+
+    let prog_tok = expect_ident(mut p, "program")?
+    let name = expect_kind(mut p, .Str)?.value
+    let _ = expect_kind(mut p, .LBrace)?
+
+    let flavor: str = ""
+    let units: str = "metric"
+    let material: str = ""
+    let hardness_hb: Option<f64> = .None
+    let author: str = "auto_cam"
+    let tool_order: Option<str> = .None
+
+    while match_kind(mut p, .RBrace).is_none() {
+        let k = expect_kind(mut p, .Ident)?
+        let _ = expect_kind(mut p, .Colon)?
+        match k.value {
+            "flavor" => flavor = expect_kind(mut p, .Ident)?.value,
+            "units" => units = expect_kind(mut p, .Ident)?.value,
+            "material" => {
+                material = expect_kind(mut p, .Str)?.value
+                if match_kind(mut p, .LParen).is_some() {
+                    let val_str = expect_kind(mut p, .Number)?.value
+                    let unit_tok = expect_kind(mut p, .Ident)?
+                    let upper = ascii_upper(unit_tok.value)
+                    match upper {
+                        "HB" => {
+                            hardness_hb = try { .Some(std.num.parse_f64(val_str)?) } catch {
+                                std.Malformed { .. } => .None
+                            }
+                        }
+                        "HRC" | "HRB" | "HV" => {}
+                        "SHORE" => {
+                            if peek_tok(p, 0).kind == .Ident {
+                                let su = ascii_upper(peek_tok(p, 0).value)
+                                if su == "A" || su == "D" || su == "OO" {
+                                    let _ = advance_tok(mut p)
+                                }
+                            }
+                        }
+                        _ => fail ParseError {
+                            message: "Unknown material hardness scale '${unit_tok.value}', expected HB, HRC, HRB, HV, or Shore D/A",
+                            span: unit_tok.span,
+                        },
+                    }
+                    let _ = expect_kind(mut p, .RParen)?
+                }
+            }
+            "author" => author = expect_str_or_ident(mut p)?,
+            "tool_order" => tool_order = .Some(expect_kind(mut p, .Ident)?.value),
+            "part_number" | "revision" => {
+                let _ = expect_str_or_ident(mut p)?
+            }
+            "notes" => {
+                let _ = expect_kind(mut p, .Str)?
+            }
+            other => fail ParseError {
+                message: "Unknown program header field '${other}'",
+                span: k.span,
+            },
+        }
+        let _ = match_kind(mut p, .Comma)
+    }
+
+    let params: Vec<clearnc_core.ast.KeyExpr> = []
+    let asserts: Vec<clearnc_core.ast.AssertStmt> = []
+    let coords: Vec<clearnc_core.ast.KeyExpr> = []
+    let safety: Vec<clearnc_core.ast.KeyExpr> = []
+    let defaults: Vec<clearnc_core.ast.KeyExpr> = []
+    let machine: Vec<clearnc_core.ast.KeyExpr> = []
+    let stock: Vec<clearnc_core.ast.KeyExpr> = []
+    let tools: Vec<clearnc_core.ast.ToolDecl> = []
+    let profiles: Vec<clearnc_core.ast.ProfileDecl> = []
+    let contours: Vec<clearnc_core.ast.ContourDecl> = []
+    let points: Vec<clearnc_core.ast.PointsDecl> = []
+    let macros: Vec<clearnc_core.ast.MacroDecl> = []
+    let setups: Vec<clearnc_core.ast.SetupDecl> = []
+
+    while peek_tok(p, 0).kind != .Eof {
+        let tok = peek_tok(p, 0).to_owned()
+        if tok.kind != .Ident {
+            fail ParseError {
+                message: "Expected top-level declaration, got '${tok.value}'",
+                span: tok.span,
+            }
+        }
+        if is_reserved_5axis(tok.value) {
+            fail ParseError {
+                message: "'${tok.value}' is reserved for ClearNC v2 (mill_5axis) and is not supported in v1",
+                span: tok.span,
+            }
+        }
+        match tok.value {
+            "params" => parse_params(mut p, mut params)?,
+            "assert" => asserts.push(parse_assert(mut p)?),
+            "coords" => {
+                let _ = advance_tok(mut p)
+                coords.append_move(parse_field_block(mut p)?)
+            }
+            "safety" => {
+                let _ = advance_tok(mut p)
+                safety.append_move(parse_field_block(mut p)?)
+            }
+            "defaults" => {
+                let _ = advance_tok(mut p)
+                defaults.append_move(parse_field_block(mut p)?)
+            }
+            "machine" => {
+                let _ = advance_tok(mut p)
+                machine.append_move(parse_field_block(mut p)?)
+            }
+            "stock" => {
+                let _ = advance_tok(mut p)
+                stock.append_move(parse_field_block(mut p)?)
+            }
+            "tools" => parse_tools(mut p, mut tools)?,
+            "profile" => profiles.push(parse_profile(mut p)?),
+            "contour" => contours.push(parse_contour(mut p)?),
+            "points" => points.push(parse_points(mut p)?),
+            "macro" => macros.push(parse_macro(mut p)?),
+            "setup" => setups.push(parse_setup(mut p)?),
+            other => fail ParseError {
+                message: "Unknown top-level block '${other}'",
+                span: tok.span,
+            },
+        }
+    }
+
+    clearnc_core.ast.ProgramAst {
+        spec_version,
+        name,
+        flavor,
+        units,
+        material,
+        hardness_hb,
+        author,
+        tool_order,
+        params,
+        asserts,
+        coords,
+        safety,
+        defaults,
+        machine,
+        stock,
+        tools,
+        profiles,
+        contours,
+        points,
+        macros,
+        setups,
+        span: prog_tok.span,
+    }
+}
+
+priv fn parse_params(mut p: Parser, mut out: Vec<clearnc_core.ast.KeyExpr>) fails { ParseError } {
+    let _ = expect_ident(mut p, "params")?
+    let _ = expect_kind(mut p, .LBrace)?
+    while match_kind(mut p, .RBrace).is_none() {
+        let name = expect_kind(mut p, .Ident)?.value
+        let _ = expect_kind(mut p, .Eq)?
+        let expr = parse_expr(mut p)?
+        out.push(clearnc_core.ast.KeyExpr { key: name, value: move expr })
+        let _ = match_kind(mut p, .Comma)
+        let _ = match_kind(mut p, .Semi)
+    }
+}
+
+priv fn parse_assert(mut p: Parser) -> clearnc_core.ast.AssertStmt fails { ParseError } {
+    let tok = expect_ident(mut p, "assert")?
+    let condition = parse_expr(mut p)?
+    let message = if match_kind(mut p, .Colon).is_some() {
+        expect_kind(mut p, .Str)?.value
+    } else {
+        "Assertion failed"
+    }
+    let _ = match_kind(mut p, .Semi)
+    clearnc_core.ast.AssertStmt { condition, message, span: tok.span }
+}
+
+priv fn parse_field_block(mut p: Parser) -> Vec<clearnc_core.ast.KeyExpr> fails { ParseError } {
+    let _ = expect_kind(mut p, .LBrace)?
+    let fields: Vec<clearnc_core.ast.KeyExpr> = []
+    while match_kind(mut p, .RBrace).is_none() {
+        let key = expect_kind(mut p, .Ident)?.value
+        let _ = expect_kind(mut p, .Colon)?
+        let val = parse_expr(mut p)?
+        fields.push(clearnc_core.ast.KeyExpr { key, value: move val })
+        let _ = match_kind(mut p, .Comma)
+        let _ = match_kind(mut p, .Semi)
+    }
+    fields
+}
+
+priv fn parse_tools(mut p: Parser, mut out: Vec<clearnc_core.ast.ToolDecl>) fails { ParseError } {
+    let _ = expect_ident(mut p, "tools")?
+    let _ = expect_kind(mut p, .LBrace)?
+    let start_idx = out.len()
+    let default_referenced: Option<clearnc_core.ast.Expr> = .None
+
+    while match_kind(mut p, .RBrace).is_none() {
+        if peek_tok(p, 0).kind == .Ident
+            && peek_tok(p, 0).value == "referenced"
+            && peek_tok(p, 1).kind == .Colon
+        {
+            let _ = advance_tok(mut p)
+            let _ = expect_kind(mut p, .Colon)?
+            default_referenced = .Some(parse_expr(mut p)?)
+            let _ = match_kind(mut p, .Comma)
+            let _ = match_kind(mut p, .Semi)
+            continue
+        }
+        let t = expect_ident(mut p, "tool")?
+        let name = expect_kind(mut p, .Ident)?.value
+        for existing in out {
+            if existing.name == name {
+                fail ParseError {
+                    message: "Duplicate tool declaration '${name}'",
+                    span: t.span,
+                }
+            }
+        }
+        let fields = parse_field_block(mut p)?
+        out.push(clearnc_core.ast.ToolDecl { name, fields, span: t.span })
+    }
+
+    if default_referenced is .Some(def_ref) {
+        for idx in start_idx..out.len() {
+            let has_ref = for kv in out[idx].fields {
+                if kv.key == "referenced" { break true }
+            } else {
+                false
+            }
+            if !has_ref {
+                out[idx].fields.push(clearnc_core.ast.KeyExpr {
+                    key: "referenced",
+                    value: def_ref.clone(),
+                })
+            }
+        }
+    }
+}
+
+priv fn parse_profile(mut p: Parser) -> clearnc_core.ast.ProfileDecl fails { ParseError } {
+    let pt = expect_ident(mut p, "profile")?
+    let name = expect_kind(mut p, .Ident)?.value
+    let side: str = "od"
+    if match_kind(mut p, .LParen).is_some() {
+        let _ = expect_ident(mut p, "side")?
+        let _ = expect_kind(mut p, .Colon)?
+        side = expect_kind(mut p, .Ident)?.value
+        let _ = expect_kind(mut p, .RParen)?
+    }
+    let _ = expect_kind(mut p, .LBrace)?
+    let segments: Vec<clearnc_core.ast.ProfileSegment> = []
+
+    while match_kind(mut p, .RBrace).is_none() {
+        let seg_tok = expect_kind(mut p, .Ident)?
+        let valid_seg = match seg_tok.value {
+            "start" | "line" | "arc" | "spline" | "curve" | "ellipse" => true,
+            _ => false,
+        }
+        if !valid_seg {
+            fail ParseError {
+                message: "Expected 'start', 'line', 'arc', 'spline', 'curve', or 'ellipse' in profile, got '${seg_tok.value}'",
+                span: seg_tok.span,
+            }
+        }
+
+        if seg_tok.value == "spline" || seg_tok.value == "curve" {
+            if match_ident(mut p, "points").is_some() {
+                let _ = match_kind(mut p, .Colon)
+            }
+            let list_span = peek_tok(p, 0).span
+            let _ = expect_kind(mut p, .LBracket)?
+            let pts_exprs: Vec<clearnc_core.ast.Expr> = []
+            while match_kind(mut p, .RBracket).is_none() {
+                let t_span = peek_tok(p, 0).span
+                let _ = expect_kind(mut p, .LParen)?
+                let d_expr = parse_expr(mut p)?
+                let _ = expect_kind(mut p, .Comma)?
+                let _ = match_ident(mut p, "z")
+                let z_expr = parse_expr(mut p)?
+                let _ = expect_kind(mut p, .RParen)?
+                pts_exprs.push(.Tuple { items: [move d_expr, move z_expr], span: t_span })
+                if match_kind(mut p, .Comma).is_none() {
+                    let _ = expect_kind(mut p, .RBracket)?
+                    break
+                }
+            }
+            let tol: Option<clearnc_core.ast.Expr> = .None
+            loop {
+                if match_kind(mut p, .Comma).is_some() { continue }
+                if peek_tok(p, 0).kind == .Ident && (peek_tok(p, 0).value == "tol" || peek_tok(p, 0).value == "tolerance") {
+                    let _ = advance_tok(mut p)
+                    let _ = match_kind(mut p, .Colon)
+                    tol = .Some(parse_expr(mut p)?)
+                } else {
+                    break
+                }
+            }
+            let _ = match_kind(mut p, .Semi)
+            let end_dia: clearnc_core.ast.Expr = .Quantity {
+                value: clearnc_core.units.Quantity.dia(0.0),
+                span: seg_tok.span,
+            }
+            let end_z: clearnc_core.ast.Expr = .Quantity {
+                value: clearnc_core.units.Quantity.mm(0.0),
+                span: seg_tok.span,
+            }
+            if pts_exprs.len() > 0 {
+                if pts_exprs[pts_exprs.len() - 1] is .Tuple { items, .. } {
+                    if items.len() == 2 {
+                        end_dia = items[0].clone()
+                        end_z = items[1].clone()
+                    }
+                }
+            }
+            segments.push(clearnc_core.ast.ProfileSegment {
+                kind: seg_tok.value,
+                dia: move end_dia,
+                z: move end_z,
+                points: .Some(.List { items: move pts_exprs, span: list_span }),
+                tol,
+                span: seg_tok.span,
+            })
+            continue
+        }
+
+        let _ = match_ident(mut p, "to")
+        let dia = parse_expr(mut p)?
+        let _ = expect_kind(mut p, .Comma)?
+        let _ = expect_ident(mut p, "z")?
+        let z = parse_expr(mut p)?
+        let radius: Option<clearnc_core.ast.Expr> = .None
+        let chamfer: Option<clearnc_core.ast.Expr> = .None
+        let fillet: Option<clearnc_core.ast.Expr> = .None
+        let direction: Option<str> = .None
+        let tol: Option<clearnc_core.ast.Expr> = .None
+        let rx: Option<clearnc_core.ast.Expr> = .None
+        let rz: Option<clearnc_core.ast.Expr> = .None
+
+        loop {
+            if match_kind(mut p, .Comma).is_some() { continue }
+            if peek_tok(p, 0).kind != .Ident { break }
+            match peek_tok(p, 0).value {
+                "chamfer" => {
+                    let _ = advance_tok(mut p)
+                    let _ = match_kind(mut p, .Colon)
+                    chamfer = .Some(parse_expr(mut p)?)
+                }
+                "fillet" => {
+                    let _ = advance_tok(mut p)
+                    let _ = match_kind(mut p, .Colon)
+                    fillet = .Some(parse_expr(mut p)?)
+                }
+                "rad" => {
+                    radius = .Some(parse_expr(mut p)?)
+                }
+                "rx" => {
+                    let _ = advance_tok(mut p)
+                    let _ = match_kind(mut p, .Colon)
+                    rx = .Some(parse_expr(mut p)?)
+                }
+                "rz" => {
+                    let _ = advance_tok(mut p)
+                    let _ = match_kind(mut p, .Colon)
+                    rz = .Some(parse_expr(mut p)?)
+                }
+                "tol" | "tolerance" => {
+                    let _ = advance_tok(mut p)
+                    let _ = match_kind(mut p, .Colon)
+                    tol = .Some(parse_expr(mut p)?)
+                }
+                "cw" | "ccw" => {
+                    direction = .Some(advance_tok(mut p).value)
+                }
+                _ => break,
+            }
+        }
+        let _ = match_kind(mut p, .Semi)
+        segments.push(clearnc_core.ast.ProfileSegment {
+            kind: seg_tok.value,
+            dia,
+            z,
+            radius,
+            chamfer,
+            fillet,
+            direction,
+            tol,
+            rx,
+            rz,
+            span: seg_tok.span,
+        })
+    }
+
+    clearnc_core.ast.ProfileDecl { name, side, segments, span: pt.span }
+}
+
+priv fn parse_contour(mut p: Parser) -> clearnc_core.ast.ContourDecl fails { ParseError } {
+    let c = expect_ident(mut p, "contour")?
+    let name = expect_kind(mut p, .Ident)?.value
+    let mirror: Option<clearnc_core.ast.Expr> = .None
+    let coords: Option<str> = .None
+
+    if match_kind(mut p, .LParen).is_some() {
+        while match_kind(mut p, .RParen).is_none() {
+            let mk = expect_kind(mut p, .Ident)?
+            let _ = expect_kind(mut p, .Colon)?
+            match mk.value {
+                "mirror" => mirror = .Some(parse_expr(mut p)?),
+                "coords" => coords = .Some(expect_str_or_ident(mut p)?),
+                other => fail ParseError {
+                    message: "Unknown contour modifier '${other}'",
+                    span: mk.span,
+                },
+            }
+            let _ = match_kind(mut p, .Comma)
+        }
+    }
+
+    let _ = expect_kind(mut p, .LBrace)?
+    let items: Vec<clearnc_core.ast.ContourItem> = []
+    while match_kind(mut p, .RBrace).is_none() {
+        if peek_tok(p, 0).kind == .Ident && peek_tok(p, 1).kind == .Colon {
+            let mk = advance_tok(mut p)
+            let _ = advance_tok(mut p)
+            match mk.value {
+                "mirror" => mirror = .Some(parse_expr(mut p)?),
+                "coords" => coords = .Some(expect_str_or_ident(mut p)?),
+                other => fail ParseError {
+                    message: "Unknown contour directive '${other}'",
+                    span: mk.span,
+                },
+            }
+            let _ = match_kind(mut p, .Comma)
+            let _ = match_kind(mut p, .Semi)
+            continue
+        }
+        let k_tok = expect_kind(mut p, .Ident)?
+        let fields: Vec<clearnc_core.ast.KeyExpr> = []
+        match k_tok.value {
+            "rect" | "circle" | "slot" | "hex" | "polygon" | "polyline" => {
+                while peek_tok(p, 0).kind == .Ident && peek_tok(p, 1).kind == .Colon {
+                    let fk = advance_tok(mut p).value
+                    let _ = advance_tok(mut p)
+                    fields.push(clearnc_core.ast.KeyExpr { key: fk, value: parse_expr(mut p)? })
+                    let _ = match_kind(mut p, .Comma)
+                }
+            }
+            "start" | "line" | "arc" => {
+                let _ = match_ident(mut p, "to")
+                fields.push(clearnc_core.ast.KeyExpr { key: "point", value: parse_expr(mut p)? })
+                loop {
+                    if match_kind(mut p, .Comma).is_some() { continue }
+                    if peek_tok(p, 0).kind != .Ident { break }
+                    match peek_tok(p, 0).value {
+                        "rad" => {
+                            if peek_tok(p, 1).kind == .Colon {
+                                let _ = advance_tok(mut p)
+                                let _ = advance_tok(mut p)
+                            }
+                            fields.push(clearnc_core.ast.KeyExpr { key: "rad", value: parse_expr(mut p)? })
+                        }
+                        "fillet" => {
+                            let _ = advance_tok(mut p)
+                            let _ = match_kind(mut p, .Colon)
+                            fields.push(clearnc_core.ast.KeyExpr { key: "fillet", value: parse_expr(mut p)? })
+                        }
+                        "chamfer" => {
+                            let _ = advance_tok(mut p)
+                            let _ = match_kind(mut p, .Colon)
+                            fields.push(clearnc_core.ast.KeyExpr { key: "chamfer", value: parse_expr(mut p)? })
+                        }
+                        "bulge" => {
+                            let _ = advance_tok(mut p)
+                            let _ = match_kind(mut p, .Colon)
+                            fields.push(clearnc_core.ast.KeyExpr { key: "bulge", value: parse_expr(mut p)? })
+                        }
+                        "cw" | "ccw" => {
+                            let dir = advance_tok(mut p)
+                            fields.push(clearnc_core.ast.KeyExpr {
+                                key: "direction",
+                                value: .Ident { name: dir.value, span: dir.span },
+                            })
+                        }
+                        _ => break,
+                    }
+                }
+            }
+            other => fail ParseError {
+                message: "Unknown contour item '${other}'",
+                span: k_tok.span,
+            },
+        }
+        let _ = match_kind(mut p, .Semi)
+        items.push(clearnc_core.ast.ContourItem { kind: k_tok.value, fields, span: k_tok.span })
+    }
+
+    clearnc_core.ast.ContourDecl { name, mirror, coords, items, span: c.span }
+}
+
+priv fn parse_points(mut p: Parser) -> clearnc_core.ast.PointsDecl fails { ParseError } {
+    let tok = expect_ident(mut p, "points")?
+    let name = expect_kind(mut p, .Ident)?.value
+    let mirror: Option<clearnc_core.ast.Expr> = .None
+    let coords: Option<str> = .None
+
+    if match_kind(mut p, .LParen).is_some() {
+        while match_kind(mut p, .RParen).is_none() {
+            let mk = expect_kind(mut p, .Ident)?
+            let _ = expect_kind(mut p, .Colon)?
+            match mk.value {
+                "mirror" => mirror = .Some(parse_expr(mut p)?),
+                "coords" => coords = .Some(expect_str_or_ident(mut p)?),
+                other => fail ParseError {
+                    message: "Unknown points modifier '${other}'",
+                    span: mk.span,
+                },
+            }
+            let _ = match_kind(mut p, .Comma)
+        }
+    }
+
+    let _ = expect_kind(mut p, .LBrace)?
+    let pts: Vec<clearnc_core.ast.Expr> = []
+    while match_kind(mut p, .RBrace).is_none() {
+        if peek_tok(p, 0).kind == .Ident && peek_tok(p, 1).kind == .Colon {
+            let mk = advance_tok(mut p)
+            let _ = advance_tok(mut p)
+            match mk.value {
+                "mirror" => mirror = .Some(parse_expr(mut p)?),
+                "coords" => coords = .Some(expect_str_or_ident(mut p)?),
+                other => fail ParseError {
+                    message: "Unknown points directive '${other}'",
+                    span: mk.span,
+                },
+            }
+            let _ = match_kind(mut p, .Comma)
+            let _ = match_kind(mut p, .Semi)
+            continue
+        }
+        pts.push(parse_expr(mut p)?)
+        let _ = match_kind(mut p, .Comma)
+        let _ = match_kind(mut p, .Semi)
+    }
+
+    clearnc_core.ast.PointsDecl { name, mirror, coords, points: pts, span: tok.span }
+}
+
+priv fn parse_macro(mut p: Parser) -> clearnc_core.ast.MacroDecl fails { ParseError } {
+    let tok = expect_ident(mut p, "macro")?
+    let name = expect_kind(mut p, .Ident)?.value
+    let _ = expect_kind(mut p, .LParen)?
+    let params: Vec<str> = []
+    while match_kind(mut p, .RParen).is_none() {
+        let pt = expect_kind(mut p, .Ident)?
+        params.push(pt.value)
+        let _ = match_kind(mut p, .Comma)
+    }
+    let body = parse_stmt_block(mut p)?
+    clearnc_core.ast.MacroDecl { name, params, body, span: tok.span }
+}
+
+priv fn parse_step_decl(mut p: Parser, span: clearnc_core.diagnostics.SourceSpan) -> clearnc_core.ast.StepDecl fails { ParseError } {
+    let st_title = expect_kind(mut p, .Str)?.value
+    let st_order: Option<str> = .None
+    let st_stages: Option<clearnc_core.ast.Expr> = .None
+    let st_skip_stages: Option<clearnc_core.ast.Expr> = .None
+    let st_already_done: Option<clearnc_core.ast.Expr> = .None
+
+    if match_kind(mut p, .LParen).is_some() {
+        while match_kind(mut p, .RParen).is_none() {
+            let opt_tok = expect_kind(mut p, .Ident)?
+            let _ = expect_kind(mut p, .Colon)?
+            match opt_tok.value {
+                "order" => st_order = .Some(expect_kind(mut p, .Ident)?.value),
+                "stages" => st_stages = .Some(parse_expr(mut p)?),
+                "skip_stages" => st_skip_stages = .Some(parse_expr(mut p)?),
+                "already_done" | "skip" => st_already_done = .Some(parse_expr(mut p)?),
+                other => fail ParseError {
+                    message: "Unknown step option '${other}'; expected 'order', 'stages', 'skip_stages', 'already_done', or 'skip'",
+                    span: opt_tok.span,
+                },
+            }
+            let _ = match_kind(mut p, .Comma)
+        }
+    }
+    let body = parse_stmt_block(mut p)?
+    clearnc_core.ast.StepDecl {
+        title: st_title,
+        order: st_order,
+        stages: st_stages,
+        skip_stages: st_skip_stages,
+        already_done: st_already_done,
+        body,
+        span,
+    }
+}
+
+priv fn parse_setup(mut p: Parser) -> clearnc_core.ast.SetupDecl fails { ParseError } {
+    let tok = expect_ident(mut p, "setup")?
+    let title = expect_kind(mut p, .Str)?.value
+    let orientation: Option<str> = .None
+
+    if match_kind(mut p, .LParen).is_some() {
+        let _ = expect_ident(mut p, "axis")?
+        let _ = expect_kind(mut p, .Colon)?
+        let sign: str = if peek_tok(p, 0).kind is .Plus | .Minus {
+            advance_tok(mut p).value
+        } else {
+            ""
+        }
+        let axis = expect_kind(mut p, .Ident)?.value
+        orientation = .Some("${sign}${axis}")
+        let _ = expect_kind(mut p, .RParen)?
+    }
+
+    let _ = expect_kind(mut p, .LBrace)?
+    let workholding: Vec<clearnc_core.ast.KeyExpr> = []
+    let datum: Vec<clearnc_core.ast.KeyExpr> = []
+    let safety: Vec<clearnc_core.ast.KeyExpr> = []
+    let defaults: Vec<clearnc_core.ast.KeyExpr> = []
+    let steps: Vec<clearnc_core.ast.StepDecl> = []
+
+    while match_kind(mut p, .RBrace).is_none() {
+        let sec = expect_kind(mut p, .Ident)?
+        if is_reserved_5axis(sec.value) {
+            fail ParseError {
+                message: "'${sec.value}' is reserved for ClearNC v2 (mill_5axis) and is not supported in v1",
+                span: sec.span,
+            }
+        }
+        match sec.value {
+            "workholding" => workholding.append_move(parse_field_block(mut p)?),
+            "datum" => datum.append_move(parse_field_block(mut p)?),
+            "safety" => safety.append_move(parse_field_block(mut p)?),
+            "defaults" => defaults.append_move(parse_field_block(mut p)?),
+            "step" => steps.push(parse_step_decl(mut p, sec.span)?),
+            "work_plane" => {
+                let wp_name: str = if peek_tok(p, 0).kind == .Str {
+                    advance_tok(mut p).value
+                } else {
+                    ""
+                }
+                let wp_fields: Vec<clearnc_core.ast.KeyExpr> = []
+                if match_kind(mut p, .LParen).is_some() {
+                    while match_kind(mut p, .RParen).is_none() {
+                        let fk = expect_kind(mut p, .Ident)?.value
+                        let _ = expect_kind(mut p, .Colon)?
+                        wp_fields.push(clearnc_core.ast.KeyExpr { key: fk, value: parse_expr(mut p)? })
+                        let _ = match_kind(mut p, .Comma)
+                    }
+                }
+                if peek_tok(p, 0).kind == .LBrace {
+                    let _ = expect_kind(mut p, .LBrace)?
+                    let bare_stmts: Vec<clearnc_core.ast.Stmt> = []
+                    while match_kind(mut p, .RBrace).is_none() {
+                        if peek_tok(p, 0).kind == .Ident && peek_tok(p, 0).value == "step" {
+                            if !bare_stmts.is_empty() {
+                                let wt = if wp_name.is_empty() { "Work Plane" } else { wp_name.clone() }
+                                let moved_stmts = std.mem.take(mut bare_stmts)
+                                steps.push(clearnc_core.ast.StepDecl {
+                                    title: wt.clone(),
+                                    body: [
+                                        .WorkPlane {
+                                            name: wt,
+                                            fields: wp_fields.clone(),
+                                            body: move moved_stmts,
+                                            span: sec.span,
+                                        },
+                                    ],
+                                    span: sec.span,
+                                })
+                            }
+                            let st_tok = advance_tok(mut p)
+                            let st_decl = parse_step_decl(mut p, st_tok.span)?
+                            let st_body = st_decl.body
+                            steps.push(clearnc_core.ast.StepDecl {
+                                title: st_decl.title,
+                                order: st_decl.order,
+                                stages: st_decl.stages,
+                                skip_stages: st_decl.skip_stages,
+                                already_done: st_decl.already_done,
+                                body: [
+                                    .WorkPlane {
+                                        name: wp_name.clone(),
+                                        fields: wp_fields.clone(),
+                                        body: move st_body,
+                                        span: sec.span,
+                                    },
+                                ],
+                                span: st_tok.span,
+                            })
+                        } else {
+                            bare_stmts.push(parse_stmt(mut p)?)
+                        }
+                    }
+                    if !bare_stmts.is_empty() {
+                        let wt = if wp_name.is_empty() { "Work Plane" } else { wp_name.clone() }
+                        steps.push(clearnc_core.ast.StepDecl {
+                            title: wt.clone(),
+                            body: [
+                                .WorkPlane {
+                                    name: wt,
+                                    fields: move wp_fields,
+                                    body: move bare_stmts,
+                                    span: sec.span,
+                                },
+                            ],
+                            span: sec.span,
+                        })
+                    }
+                } else {
+                    let _ = match_kind(mut p, .Semi)
+                }
+            }
+            other => fail ParseError {
+                message: "Unknown setup section '${other}'",
+                span: sec.span,
+            },
+        }
+    }
+
+    clearnc_core.ast.SetupDecl {
+        title,
+        orientation,
+        workholding,
+        datum,
+        safety,
+        defaults,
+        steps,
+        span: tok.span,
+    }
+}
+
+priv fn parse_stmt_block(mut p: Parser) -> Vec<clearnc_core.ast.Stmt> fails { ParseError } {
+    let _ = expect_kind(mut p, .LBrace)?
+    let stmts: Vec<clearnc_core.ast.Stmt> = []
+    while match_kind(mut p, .RBrace).is_none() {
+        stmts.push(parse_stmt(mut p)?)
+    }
+    stmts
+}
+
+priv fn parse_stmt(mut p: Parser) -> clearnc_core.ast.Stmt fails { ParseError } {
+    let tok = peek_tok(p, 0).to_owned()
+    if tok.kind != .Ident {
+        fail ParseError {
+            message: "Expected statement, got '${tok.value}'",
+            span: tok.span,
+        }
+    }
+    if is_reserved_5axis(tok.value) {
+        fail ParseError {
+            message: "'${tok.value}' is reserved for ClearNC v2 (mill_5axis) and is not supported in v1",
+            span: tok.span,
+        }
+    }
+
+    match tok.value {
+        "assert" => .Assert { stmt: parse_assert(mut p)? },
+        "repeat" => {
+            let _ = advance_tok(mut p)
+            let count = parse_expr(mut p)?
+            let _ = match_ident(mut p, "times")
+            let var_name: Option<str> = if match_ident(mut p, "as").is_some() {
+                .Some(expect_kind(mut p, .Ident)?.value)
+            } else {
+                .None
+            }
+            let body = parse_stmt_block(mut p)?
+            .Repeat { count, var_name, body, span: tok.span }
+        }
+        "defaults" => {
+            let _ = advance_tok(mut p)
+            let fields = parse_field_block(mut p)?
+            .Defaults { fields, span: tok.span }
+        }
+        "for" => {
+            let _ = advance_tok(mut p)
+            let var_name = expect_kind(mut p, .Ident)?.value
+            let _ = expect_ident(mut p, "in")?
+            let first = parse_expr(mut p)?
+            match move first {
+                .Range { start, end, .. } => {
+                    let step: Option<clearnc_core.ast.Expr> = if match_ident(mut p, "step").is_some() {
+                        .Some(parse_expr(mut p)?)
+                    } else {
+                        .None
+                    }
+                    let body = parse_stmt_block(mut p)?
+                    .For {
+                        var_name,
+                        start: start.take(),
+                        end: end.take(),
+                        step,
+                        body,
+                        span: tok.span,
+                    }
+                }
+                other => {
+                    if match_kind(mut p, .DotDot).is_some() || match_ident(mut p, "to").is_some() {
+                        let end = parse_expr(mut p)?
+                        let step: Option<clearnc_core.ast.Expr> = if match_ident(mut p, "step").is_some() {
+                            .Some(parse_expr(mut p)?)
+                        } else {
+                            .None
+                        }
+                        let body = parse_stmt_block(mut p)?
+                        .For { var_name, start: move other, end, step, body, span: tok.span }
+                    } else if peek_tok(p, 0).kind == .LBrace {
+                        let body = parse_stmt_block(mut p)?
+                        .ForIn { var_name, iterable: move other, body, span: tok.span }
+                    } else {
+                        fail ParseError {
+                            message: "Expected '..', 'to', or '{' after 'for' iterable",
+                            span: peek_tok(p, 0).span,
+                        }
+                    }
+                }
+            }
+        }
+        "apply" => {
+            let _ = advance_tok(mut p)
+            let transforms: Vec<clearnc_core.ast.TransformSpec> = []
+            loop {
+                let t_tok = expect_kind(mut p, .Ident)?
+                let args: Vec<clearnc_core.ast.Expr> = []
+                let kwargs: Vec<clearnc_core.ast.KeyExpr> = []
+                if match_kind(mut p, .LParen).is_some() {
+                    while match_kind(mut p, .RParen).is_none() {
+                        if peek_tok(p, 0).kind == .Ident && peek_tok(p, 1).kind == .Colon {
+                            let k = advance_tok(mut p).value
+                            let _ = advance_tok(mut p)
+                            kwargs.push(clearnc_core.ast.KeyExpr { key: k, value: parse_expr(mut p)? })
+                        } else {
+                            args.push(parse_expr(mut p)?)
+                        }
+                        let _ = match_kind(mut p, .Comma)
+                    }
+                }
+                transforms.push(clearnc_core.ast.TransformSpec {
+                    name: t_tok.value,
+                    args,
+                    kwargs,
+                    span: t_tok.span,
+                })
+                if match_kind(mut p, .Comma).is_none() { break }
+            }
+            let body = parse_stmt_block(mut p)?
+            .Apply { transforms, body, span: tok.span }
+        }
+        "work_plane" => {
+            let _ = advance_tok(mut p)
+            let name: str = if peek_tok(p, 0).kind == .Str {
+                advance_tok(mut p).value
+            } else {
+                ""
+            }
+            let fields: Vec<clearnc_core.ast.KeyExpr> = []
+            if match_kind(mut p, .LParen).is_some() {
+                while match_kind(mut p, .RParen).is_none() {
+                    let fk = expect_kind(mut p, .Ident)?.value
+                    let _ = expect_kind(mut p, .Colon)?
+                    fields.push(clearnc_core.ast.KeyExpr { key: fk, value: parse_expr(mut p)? })
+                    let _ = match_kind(mut p, .Comma)
+                }
+            }
+            let body = parse_stmt_block(mut p)?
+            .WorkPlane { name, fields, body, span: tok.span }
+        }
+        _ => {
+            if peek_tok(p, 1).kind == .LBrace {
+                let op_tok = advance_tok(mut p)
+                let fields = parse_field_block(mut p)?
+                .Op { kind: op_tok.value, fields, span: op_tok.span }
+            } else if peek_tok(p, 1).kind == .LParen {
+                let m_tok = advance_tok(mut p)
+                let _ = advance_tok(mut p)
+                let args: Vec<clearnc_core.ast.Expr> = []
+                let kwargs: Vec<clearnc_core.ast.KeyExpr> = []
+                while match_kind(mut p, .RParen).is_none() {
+                    if peek_tok(p, 0).kind == .Ident && peek_tok(p, 1).kind == .Colon {
+                        let k = advance_tok(mut p).value
+                        let _ = advance_tok(mut p)
+                        kwargs.push(clearnc_core.ast.KeyExpr { key: k, value: parse_expr(mut p)? })
+                    } else {
+                        args.push(parse_expr(mut p)?)
+                    }
+                    let _ = match_kind(mut p, .Comma)
+                }
+                let _ = match_kind(mut p, .Semi)
+                .MacroCall { name: m_tok.value, args, kwargs, span: m_tok.span }
+            } else {
+                fail ParseError {
+                    message: "Unexpected statement starting with '${tok.value}'",
+                    span: tok.span,
+                }
+            }
+        }
+    }
+}
+
+priv fn parse_expr(mut p: Parser) -> clearnc_core.ast.Expr fails { ParseError } {
+    parse_comparison(mut p)?
+}
+
+priv fn parse_comparison(mut p: Parser) -> clearnc_core.ast.Expr fails { ParseError } {
+    let left = parse_range(mut p)?
+    while peek_tok(p, 0).kind is .Gte | .Lte | .Gt | .Lt | .EqEq | .Neq {
+        let op = advance_tok(mut p)
+        let right = parse_range(mut p)?
+        left = .Binary {
+            op: op.value,
+            left: Box.new(move left),
+            right: Box.new(move right),
+            span: op.span,
+        }
+    }
+    left
+}
+
+priv fn parse_range(mut p: Parser) -> clearnc_core.ast.Expr fails { ParseError } {
+    let left = parse_additive(mut p)?
+    if match_kind(mut p, .DotDot).is_some() {
+        let sp = left.span()
+        let right = parse_additive(mut p)?
+        return .Range {
+            start: Box.new(move left),
+            end: Box.new(move right),
+            span: sp,
+        }
+    }
+    left
+}
+
+priv fn parse_additive(mut p: Parser) -> clearnc_core.ast.Expr fails { ParseError } {
+    let left = parse_multiplicative(mut p)?
+    while peek_tok(p, 0).kind is .Plus | .Minus {
+        let op = advance_tok(mut p)
+        let right = parse_multiplicative(mut p)?
+        left = .Binary {
+            op: op.value,
+            left: Box.new(move left),
+            right: Box.new(move right),
+            span: op.span,
+        }
+    }
+    left
+}
+
+priv fn parse_multiplicative(mut p: Parser) -> clearnc_core.ast.Expr fails { ParseError } {
+    let left = parse_unary(mut p)?
+    while peek_tok(p, 0).kind is .Star | .Slash {
+        let op = advance_tok(mut p)
+        let right = parse_unary(mut p)?
+        left = .Binary {
+            op: op.value,
+            left: Box.new(move left),
+            right: Box.new(move right),
+            span: op.span,
+        }
+    }
+    left
+}
+
+priv fn parse_unary(mut p: Parser) -> clearnc_core.ast.Expr fails { ParseError } {
+    if peek_tok(p, 0).kind is .Minus | .Plus {
+        let op = advance_tok(mut p)
+        let operand = parse_unary(mut p)?
+        let op_byte: u8 = if op.kind == .Minus { '-' } else { '+' }
+        return .Unary { op: op_byte, operand: Box.new(move operand), span: op.span }
+    }
+    parse_primary(mut p)?
+}
+
+priv fn parse_primary(mut p: Parser) -> clearnc_core.ast.Expr fails { ParseError } {
+    let tok = peek_tok(p, 0).to_owned()
+
+    // Prefix `dia <expr>` or `rad <expr>`
+    if tok.kind == .Ident
+        && (tok.value == "dia" || tok.value == "rad")
+        && peek_tok(p, 1).kind is .Number | .Ident | .LParen | .Minus
+    {
+        let prefix = advance_tok(mut p)
+        let inner = parse_primary(mut p)?
+        let dim: clearnc_core.units.Dimension = if prefix.value == "dia" { .Diameter } else { .Radius }
+        if inner is .Quantity { value: q, .. } {
+            if !(q.dimension is .Length | .Count) {
+                fail ParseError {
+                    message: "'${prefix.value}' expects a mm value, got ${q.format()}",
+                    span: prefix.span,
+                }
+            }
+            return .Quantity {
+                value: clearnc_core.units.Quantity.new(q.value, dim),
+                span: prefix.span,
+            }
+        }
+        let fn_name = if dim == .Diameter { "__dia__" } else { "__rad__" }
+        return .Call {
+            name: fn_name,
+            args: [move inner],
+            kwargs: [],
+            span: prefix.span,
+        }
+    }
+
+    // Inline `line from (...) to (...)`
+    if tok.kind == .Ident
+        && tok.value == "line"
+        && peek_tok(p, 1).kind == .Ident
+        && peek_tok(p, 1).value == "from"
+    {
+        let l_tok = advance_tok(mut p)
+        let _ = advance_tok(mut p)
+        let start = parse_expr(mut p)?
+        let _ = expect_ident(mut p, "to")?
+        let end = parse_expr(mut p)?
+        return .LinePath {
+            start: Box.new(move start),
+            end: Box.new(move end),
+            span: l_tok.span,
+        }
+    }
+
+    if tok.kind == .Number {
+        let nt = advance_tok(mut p)
+        let val = try { std.num.parse_f64(nt.value)? } catch {
+            std.Malformed { .. } => fail ParseError {
+                message: "Invalid number '${nt.value}'",
+                span: nt.span,
+            }
+        }
+        let dim = parse_unit_suffix(mut p)
+        return .Quantity {
+            value: clearnc_core.units.Quantity.new(val, dim),
+            span: nt.span,
+        }
+    }
+
+    if tok.kind == .Str {
+        let st = advance_tok(mut p)
+        return .Str { value: st.value, span: st.span }
+    }
+
+    if tok.kind == .LBrace {
+        let lb = advance_tok(mut p)
+        let kwargs: Vec<clearnc_core.ast.KeyExpr> = []
+        while match_kind(mut p, .RBrace).is_none() {
+            let k = expect_kind(mut p, .Ident)?.value
+            let _ = expect_kind(mut p, .Colon)?
+            let v = parse_expr(mut p)?
+            kwargs.push(clearnc_core.ast.KeyExpr { key: k, value: move v })
+            let _ = match_kind(mut p, .Comma)
+        }
+        return .Call { name: "__record__", args: [], kwargs, span: lb.span }
+    }
+
+    if tok.kind == .LBracket {
+        let lb = advance_tok(mut p)
+        let items: Vec<clearnc_core.ast.Expr> = []
+        while match_kind(mut p, .RBracket).is_none() {
+            items.push(parse_expr(mut p)?)
+            let _ = match_kind(mut p, .Comma)
+        }
+        return .List { items, span: lb.span }
+    }
+
+    if tok.kind == .LParen {
+        let lp = advance_tok(mut p)
+        let first = parse_tuple_element(mut p)?
+        if match_kind(mut p, .Comma).is_some() {
+            let items: Vec<clearnc_core.ast.Expr> = [move first]
+            while match_kind(mut p, .RParen).is_none() {
+                items.push(parse_tuple_element(mut p)?)
+                let _ = match_kind(mut p, .Comma)
+            }
+            return .Tuple { items, span: lp.span }
+        }
+        let _ = expect_kind(mut p, .RParen)?
+        return first
+    }
+
+    if tok.kind == .Ident {
+        let id = advance_tok(mut p)
+        if id.value == "true" { return .Bool { value: true, span: id.span } }
+        if id.value == "false" { return .Bool { value: false, span: id.span } }
+        if match_kind(mut p, .LParen).is_some() {
+            let args: Vec<clearnc_core.ast.Expr> = []
+            let kwargs: Vec<clearnc_core.ast.KeyExpr> = []
+            while match_kind(mut p, .RParen).is_none() {
+                if peek_tok(p, 0).kind == .Ident && peek_tok(p, 1).kind == .Colon {
+                    let k = advance_tok(mut p).value
+                    let _ = advance_tok(mut p)
+                    kwargs.push(clearnc_core.ast.KeyExpr { key: k, value: parse_expr(mut p)? })
+                } else {
+                    args.push(parse_expr(mut p)?)
+                }
+                let _ = match_kind(mut p, .Comma)
+            }
+            return .Call { name: id.value, args, kwargs, span: id.span }
+        }
+        return .Ident { name: id.value, span: id.span }
+    }
+
+    fail ParseError {
+        message: "Unexpected token '${tok.value}' in expression",
+        span: tok.span,
+    }
+}
+
+priv fn parse_tuple_element(mut p: Parser) -> clearnc_core.ast.Expr fails { ParseError } {
+    if peek_tok(p, 0).kind == .Ident
+        && peek_tok(p, 0).value == "z"
+        && peek_tok(p, 1).kind is .Number | .Minus | .Plus | .Ident | .LParen
+    {
+        let _ = advance_tok(mut p)
+        return parse_expr(mut p)?
+    }
+    parse_expr(mut p)?
+}
+
+priv fn parse_unit_suffix(mut p: Parser) -> clearnc_core.units.Dimension {
+    if match_kind(mut p, .Percent).is_some() {
+        return .Percent
+    }
+    if peek_tok(p, 0).kind != .Ident {
+        return .Count
+    }
+    match peek_tok(p, 0).value {
+        "mm" => {
+            let _ = advance_tok(mut p)
+            if peek_tok(p, 0).kind == .Slash && peek_tok(p, 1).kind == .Ident {
+                match peek_tok(p, 1).value {
+                    "rev" => {
+                        let _ = advance_tok(mut p)
+                        let _ = advance_tok(mut p)
+                        return .FeedPerRev
+                    }
+                    "min" => {
+                        let _ = advance_tok(mut p)
+                        let _ = advance_tok(mut p)
+                        return .FeedPerMin
+                    }
+                    "tooth" => {
+                        let _ = advance_tok(mut p)
+                        let _ = advance_tok(mut p)
+                        return .FeedPerTooth
+                    }
+                    _ => {}
+                }
+            }
+            .Length
+        }
+        "m" => {
+            if peek_tok(p, 1).kind == .Slash
+                && peek_tok(p, 2).kind == .Ident
+                && peek_tok(p, 2).value == "min"
+            {
+                let _ = advance_tok(mut p)
+                let _ = advance_tok(mut p)
+                let _ = advance_tok(mut p)
+                .SurfaceSpeed
+            } else {
+                .Count
+            }
+        }
+        "rpm" => {
+            let _ = advance_tok(mut p)
+            .SpindleSpeed
+        }
+        "deg" => {
+            let _ = advance_tok(mut p)
+            .Angle
+        }
+        _ => .Count,
+    }
+}

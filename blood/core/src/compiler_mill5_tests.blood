@@ -1,0 +1,697 @@
+/// Unit and integration tests for `clearnc_core.compiler_mill5`.
+namespace clearnc_core.compiler_mill5
+
+priv const MANIFOLD_5SIDED_CNC: str = """
+clearnc v1
+
+program "Hydraulic_Manifold_5Axis" {
+  flavor:   mill_5axis
+  units:    metric
+  material: "6061-T6" (95 HB)
+  author:   engineer
+}
+
+machine {
+  kinematics:           trunnion_ac
+  a_limits:             -120deg..120deg
+  b_limits:             -30deg..30deg
+  c_limits:             -360deg..360deg
+  clearance_sphere_rad: 130mm
+}
+
+stock {
+  form:            dovetail_block
+  size:            (90mm, 76mm, 62mm)
+  dovetail_height: 10mm
+  dovetail_angle:  45deg
+}
+
+tools {
+  tool em12   { type: flat_end_mill, dia: 12mm, flutes: 3, flute_len: 26mm, reach: 45mm, shank_dia: 12mm, holder_dia: 38mm, holder_len: 45mm, gauge_len: 95mm, center_cutting: true }
+  tool em8    { type: flat_end_mill, dia: 8mm,  flutes: 3, flute_len: 20mm, reach: 38mm, shank_dia: 8mm,  holder_dia: 32mm, holder_len: 42mm, gauge_len: 88mm, center_cutting: true }
+  tool spot8  { type: spot_drill,    dia: 8mm,  flute_len: 16mm, reach: 34mm, shank_dia: 8mm, holder_dia: 32mm, holder_len: 40mm }
+  tool d6_8   { type: twist_drill,   dia: 6.8mm, flute_len: 35mm, reach: 48mm, max_depth: 40mm, shank_dia: 6.8mm, holder_dia: 32mm, holder_len: 42mm }
+  tool tap_m8 { type: rigid_tap,     spec: "M8x1.25", lead_threads: 2.5, flute_len: 24mm, reach: 38mm, max_depth: 26mm, holder_dia: 32mm, holder_len: 42mm }
+  tool ch6    { type: chamfer_mill,  dia: 6mm,  flute_len: 12mm, reach: 30mm, shank_dia: 6mm, holder_dia: 28mm, holder_len: 40mm }
+}
+
+contour top_cavity {
+  rect center: (0mm, 0mm), size: (54mm, 42mm), corner_rad: 8mm
+}
+
+contour hex_seat {
+  hex center: (0mm, 0mm), flat_to_flat: 24mm
+}
+
+contour front_port {
+  circle center: (0mm, 0mm), dia: 24mm
+}
+
+contour side_gallery {
+  slot center: (0mm, 0mm), length: 34mm, width: 12mm, angle: 0deg
+}
+
+contour angled_port {
+  circle center: (0mm, 0mm), dia: 20mm
+}
+
+points top_mount_holes {
+  (-34mm, -26mm), (34mm, -26mm), (34mm, 26mm), (-34mm, 26mm)
+}
+
+points front_flange_holes {
+  (-24mm, 0mm), (24mm, 0mm)
+}
+
+setup "Single Setup - 5-Sided Manifold" (axis: +Z) {
+  workholding {
+    type:       dovetail_vise
+    grip_z:     -52mm
+    vise_top_z: -52mm
+  }
+  datum {
+    work_offset: "G54"
+    x_zero:      stock_center
+    y_zero:      stock_center
+    z_zero:      stock_top
+  }
+  safety {
+    retract_z:            30mm
+    clearance_z:          2mm
+    clearance_sphere_rad: 130mm
+    cut_direction:        climb
+  }
+
+  step "Top Face (+Z): Valve Cavity, Hex Seat & M8 Mount Holes" {
+    pocket {
+      tool:      em12
+      boundary:  top_cavity
+      z_top:     0mm
+      z_bottom:  -8mm
+      step_down: 4mm
+      entry:     helix
+      speed:     9000 rpm
+      feed:      1400 mm/min
+      coolant:   flood
+    }
+    pocket {
+      tool:      em8
+      boundary:  hex_seat
+      z_top:     -8mm
+      z_bottom:  -14mm
+      step_down: 3mm
+      entry:     helix
+      speed:     10000 rpm
+      feed:      1100 mm/min
+      coolant:   flood
+    }
+    edge_break {
+      tool:    ch6
+      contour: top_cavity
+      side:    inside
+      z_face:  0mm
+      size:    0.8mm
+      speed:   10000 rpm
+      feed:    900 mm/min
+      coolant: flood
+    }
+    spot_drill { tool: spot8,  at: top_mount_holes, z_top: 0mm, depth: 2.5mm, speed: 5000 rpm, feed: 350 mm/min, coolant: flood }
+    drill      { tool: d6_8,   at: top_mount_holes, z_top: 0mm, depth: 16mm, peck: 5mm, speed: 4200 rpm, feed: 420 mm/min, coolant: flood }
+    tap        { tool: tap_m8, at: top_mount_holes, z_top: 0mm, depth: 11mm, speed: 700 rpm, coolant: flood }
+  }
+
+  step "Front Face (-Y, A=90): Main Supply Port & M8 Flange Bolts" {
+    work_plane "Front Port (-Y)" (tilt_a: 90deg, rotate_c: 0deg, origin: (0mm, -38mm, -24mm)) {
+      pocket {
+        tool:      em8
+        boundary:  front_port
+        z_top:     0mm
+        z_bottom:  -7mm
+        step_down: 3.5mm
+        entry:     helix
+        speed:     10000 rpm
+        feed:      1100 mm/min
+        coolant:   flood
+      }
+      drill { tool: d6_8, at: [(0mm, 0mm)], z_top: 0mm, depth: 25mm, peck: 5mm, speed: 4200 rpm, feed: 420 mm/min, coolant: flood }
+      spot_drill { tool: spot8,  at: front_flange_holes, z_top: 0mm,  depth: 2.5mm, speed: 5000 rpm, feed: 350 mm/min, coolant: flood }
+      drill      { tool: d6_8,   at: front_flange_holes, z_top: 0mm,  depth: 16mm, peck: 5mm, speed: 4200 rpm, feed: 420 mm/min, coolant: flood }
+      tap        { tool: tap_m8, at: front_flange_holes, z_top: 0mm,  depth: 11mm, speed: 700 rpm, coolant: flood }
+    }
+  }
+
+  step "Right Face (+X, A=90, C=90): Fluid Gallery Slot & Cross-Port" {
+    work_plane "Right Face (+X)" (tilt_a: 90deg, rotate_c: 90deg, origin: (45mm, 0mm, -24mm)) {
+      pocket {
+        tool:      em8
+        boundary:  side_gallery
+        z_top:     0mm
+        z_bottom:  -7mm
+        step_down: 3.5mm
+        entry:     helix
+        speed:     10000 rpm
+        feed:      1100 mm/min
+        coolant:   flood
+      }
+      drill { tool: d6_8, at: [(0mm, 0mm)], z_top: 0mm, depth: 24mm, peck: 5mm, speed: 4200 rpm, feed: 420 mm/min, coolant: flood }
+    }
+  }
+
+  step "Left Face (-X, A=90, C=-90): Return Gallery Slot & Cross-Port" {
+    work_plane "Left Face (-X)" (tilt_a: 90deg, rotate_c: -90deg, origin: (-45mm, 0mm, -24mm)) {
+      pocket {
+        tool:      em8
+        boundary:  side_gallery
+        z_top:     0mm
+        z_bottom:  -7mm
+        step_down: 3.5mm
+        entry:     helix
+        speed:     10000 rpm
+        feed:      1100 mm/min
+        coolant:   flood
+      }
+      drill { tool: d6_8, at: [(0mm, 0mm)], z_top: 0mm, depth: 24mm, peck: 5mm, speed: 4200 rpm, feed: 420 mm/min, coolant: flood }
+    }
+  }
+
+  step "Angled 35 Relief Port (A=-35, C=0): Tilted Bleed Seat" {
+    work_plane "Back 35deg Relief" (tilt_a: -35deg, rotate_c: 0deg, origin: (0mm, 38mm, 0mm)) {
+      pocket {
+        tool:      em8
+        boundary:  angled_port
+        z_top:     0mm
+        z_bottom:  -10mm
+        step_down: 5mm
+        entry:     helix
+        speed:     10000 rpm
+        feed:      1050 mm/min
+        coolant:   flood
+      }
+      drill { tool: d6_8, at: [(0mm, 0mm)], z_top: 0mm, depth: 22mm, peck: 5mm, speed: 4200 rpm, feed: 400 mm/min, coolant: flood }
+    }
+  }
+}
+"""
+
+priv const IMPELLER_HUB_CNC: str = """
+clearnc v1
+
+program "Impeller_Hub_Tube_5Axis" {
+  flavor:   mill_5axis
+  units:    metric
+  material: "7075-T6" (150 HB)
+  author:   engineer
+}
+
+machine {
+  kinematics:           trunnion_ac
+  a_limits:             -110deg..110deg
+  b_limits:             -30deg..30deg
+  c_limits:             -360deg..360deg
+  clearance_sphere_rad: 135mm
+}
+
+stock {
+  form:   tube
+  od:     92mm
+  id:     46mm
+  length: 64mm
+  axis:   z
+}
+
+tools {
+  tool em8   { type: flat_end_mill, dia: 8mm, flutes: 3, flute_len: 20mm, reach: 38mm, shank_dia: 8mm, holder_dia: 32mm, holder_len: 42mm, gauge_len: 90mm, center_cutting: true }
+  tool bm8   { type: ball_end_mill, dia: 8mm, flutes: 2, flute_len: 18mm, reach: 40mm, shank_dia: 8mm, holder_dia: 32mm, holder_len: 42mm, gauge_len: 92mm, center_cutting: true }
+  tool d6    { type: twist_drill,   dia: 6mm, flute_len: 32mm, reach: 44mm, max_depth: 34mm, shank_dia: 6mm, holder_dia: 30mm, holder_len: 40mm }
+}
+
+contour radial_window {
+  rect center: (0mm, 0mm), size: (22mm, 16mm), corner_rad: 4mm
+}
+
+setup "Op 1 - Tube Hub 3+2 & Simultaneous 5-Axis" (axis: +Z) {
+  workholding {
+    type:       five_axis_vise
+    grip_z:     -54mm
+    vise_top_z: -54mm
+  }
+  datum {
+    work_offset: "G54"
+    x_zero:      stock_center
+    y_zero:      stock_center
+    z_zero:      stock_top
+  }
+  safety {
+    retract_z:            30mm
+    clearance_z:          2mm
+    clearance_sphere_rad: 135mm
+    cut_direction:        climb
+  }
+
+  step "Top Flange (+Z): 6-Hole Bolt Circle" {
+    apply bolt_circle(center: (0mm, 0mm), dia: 69mm, count: 6, start_angle: 0deg) {
+      drill {
+        tool:    d6
+        at:      [(0mm, 0mm)]
+        z_top:   0mm
+        depth:   14mm
+        peck:    5mm
+        speed:   4800 rpm
+        feed:    450 mm/min
+        coolant: flood
+      }
+    }
+  }
+
+  step "Radial Window 1 (A=90, C=0): Pocket & Through-Wall Port" {
+    work_plane "Radial C0" (tilt_a: 90deg, rotate_c: 0deg, origin: (0mm, -46mm, -26mm)) {
+      pocket {
+        tool:      em8
+        boundary:  radial_window
+        z_top:     0mm
+        z_bottom:  -7mm
+        step_down: 3.5mm
+        entry:     helix
+        speed:     10500 rpm
+        feed:      1150 mm/min
+        coolant:   flood
+      }
+      drill { tool: d6, at: [(0mm, 0mm)], z_top: 0mm, depth: 22mm, peck: 5mm, speed: 4800 rpm, feed: 450 mm/min, coolant: flood }
+    }
+  }
+
+  step "Radial Window 2 (A=90, C=120): Pocket & Through-Wall Port" {
+    work_plane "Radial C120" (tilt_a: 90deg, rotate_c: 120deg, origin: (39.84mm, 23mm, -26mm)) {
+      pocket {
+        tool:      em8
+        boundary:  radial_window
+        z_top:     0mm
+        z_bottom:  -7mm
+        step_down: 3.5mm
+        entry:     helix
+        speed:     10500 rpm
+        feed:      1150 mm/min
+        coolant:   flood
+      }
+      drill { tool: d6, at: [(0mm, 0mm)], z_top: 0mm, depth: 22mm, peck: 5mm, speed: 4800 rpm, feed: 450 mm/min, coolant: flood }
+    }
+  }
+
+  step "Radial Window 3 (A=90, C=240): Pocket & Through-Wall Port" {
+    work_plane "Radial C240" (tilt_a: 90deg, rotate_c: 240deg, origin: (-39.84mm, 23mm, -26mm)) {
+      pocket {
+        tool:      em8
+        boundary:  radial_window
+        z_top:     0mm
+        z_bottom:  -7mm
+        step_down: 3.5mm
+        entry:     helix
+        speed:     10500 rpm
+        feed:      1150 mm/min
+        coolant:   flood
+      }
+      drill { tool: d6, at: [(0mm, 0mm)], z_top: 0mm, depth: 22mm, peck: 5mm, speed: 4800 rpm, feed: 450 mm/min, coolant: flood }
+    }
+  }
+
+  step "Simultaneous 5-Axis Upper Shroud Blend (RTCP G43.4 + G93)" {
+    sampled_5axis {
+      tool:      bm8
+      rtcp:      true
+      feed_mode: inverse_time
+      speed:     12000 rpm
+      feed:      900 mm/min
+      coolant:   flood
+      moves: [
+        rapid(x: 0mm,     y: -52mm,   z: 18mm,  a: 35deg, c: 0deg),
+        line (x: 0mm,     y: -44mm,   z: -2mm,  a: 35deg, c: 0deg,   feed: 600 mm/min),
+        line (x: 22mm,    y: -38.1mm, z: -2.5mm,a: 35deg, c: 30deg,  feed: 900 mm/min),
+        line (x: 38.1mm,  y: -22mm,   z: -3mm,  a: 35deg, c: 60deg,  feed: 900 mm/min),
+        line (x: 44mm,    y: 0mm,     z: -3mm,  a: 35deg, c: 90deg,  feed: 900 mm/min),
+        line (x: 38.1mm,  y: 22mm,    z: -2.5mm,a: 35deg, c: 120deg, feed: 900 mm/min),
+        line (x: 22mm,    y: 38.1mm,  z: -2mm,  a: 35deg, c: 150deg, feed: 900 mm/min),
+        line (x: 0mm,     y: 44mm,    z: -2mm,  a: 35deg, c: 180deg, feed: 900 mm/min),
+        line (x: -22mm,   y: 38.1mm,  z: -2.5mm,a: 35deg, c: 210deg, feed: 900 mm/min),
+        line (x: -38.1mm, y: 22mm,    z: -3mm,  a: 35deg, c: 240deg, feed: 900 mm/min),
+        line (x: -44mm,   y: 0mm,     z: -3mm,  a: 35deg, c: 270deg, feed: 900 mm/min),
+        line (x: -38.1mm, y: -22mm,   z: -2.5mm,a: 35deg, c: 300deg, feed: 900 mm/min),
+        line (x: -22mm,   y: -38.1mm, z: -2mm,  a: 35deg, c: 330deg, feed: 900 mm/min),
+        line (x: 0mm,     y: -44mm,   z: -2mm,  a: 35deg, c: 360deg, feed: 900 mm/min)
+      ]
+    }
+  }
+}
+"""
+
+priv const AEROSPACE_RIB_CNC: str = """
+clearnc v1
+
+program "Aerospace_Rib_HeadTable_BC" {
+  flavor:   mill_5axis
+  units:    metric
+  material: "7075-T6" (150 HB)
+  author:   engineer
+}
+
+machine {
+  kinematics:           head_table_bc
+  a_limits:             -15deg..15deg
+  b_limits:             -110deg..110deg
+  c_limits:             -360deg..360deg
+  clearance_sphere_rad: 145mm
+}
+
+stock {
+  form: block
+  size: (116mm, 84mm, 54mm)
+}
+
+tools {
+  tool em12   { type: flat_end_mill, dia: 12mm, flutes: 3, flute_len: 26mm, reach: 44mm, shank_dia: 12mm, holder_dia: 38mm, holder_len: 46mm, gauge_len: 96mm, center_cutting: true }
+  tool em8    { type: flat_end_mill, dia: 8mm,  flutes: 3, flute_len: 20mm, reach: 38mm, shank_dia: 8mm,  holder_dia: 32mm, holder_len: 42mm, gauge_len: 90mm, center_cutting: true }
+  tool spot8  { type: spot_drill,    dia: 8mm,  flute_len: 16mm, reach: 34mm, shank_dia: 8mm, holder_dia: 32mm, holder_len: 40mm }
+  tool d5     { type: twist_drill,   dia: 5mm,  flute_len: 32mm, reach: 44mm, max_depth: 36mm, shank_dia: 5mm, holder_dia: 30mm, holder_len: 42mm }
+  tool tap_m6 { type: rigid_tap,     spec: "M6x1.0", lead_threads: 2.5, flute_len: 22mm, reach: 36mm, max_depth: 24mm, holder_dia: 30mm, holder_len: 42mm }
+}
+
+contour top_web_left {
+  rect from: (-46mm, -28mm), to: (-6mm, 28mm), corner_rad: 6mm
+}
+
+contour top_web_right {
+  rect from: (6mm, -28mm), to: (46mm, 28mm), corner_rad: 6mm
+}
+
+contour flange_pad {
+  rect center: (0mm, 0mm), size: (18mm, 48mm), corner_rad: 5mm
+}
+
+contour clevis_seat {
+  circle center: (0mm, 0mm), dia: 22mm
+}
+
+points rib_holes {
+  (0mm, -20mm), (0mm, 20mm)
+}
+
+points flange_bolts {
+  (0mm, -15mm), (0mm, 15mm)
+}
+
+setup "Op 1 - Head-Table B/C Structural Rib" (axis: +Z) {
+  workholding {
+    type:         zero_point_chuck
+    grip_z:       -54mm
+    vise_top_z:   -54mm
+    riser_height: 44mm
+  }
+  datum {
+    work_offset: "G54"
+    x_zero:      stock_center
+    y_zero:      stock_center
+    z_zero:      stock_top
+  }
+  safety {
+    retract_z:            32mm
+    clearance_z:          2mm
+    clearance_sphere_rad: 145mm
+    cut_direction:        climb
+  }
+
+  step "Top Web (+Z, B=0, C=0): Lightening Pockets & Rib M6 Holes" {
+    pocket {
+      tool:      em12
+      boundary:  top_web_left
+      z_top:     0mm
+      z_bottom:  -10mm
+      step_down: 5mm
+      entry:     helix
+      speed:     9500 rpm
+      feed:      1450 mm/min
+      coolant:   flood
+    }
+    pocket {
+      tool:      em12
+      boundary:  top_web_right
+      z_top:     0mm
+      z_bottom:  -10mm
+      step_down: 5mm
+      entry:     helix
+      speed:     9500 rpm
+      feed:      1450 mm/min
+      coolant:   flood
+    }
+    spot_drill { tool: spot8,  at: rib_holes, z_top: 0mm, depth: 2.0mm, speed: 5200 rpm, feed: 360 mm/min, coolant: flood }
+    drill      { tool: d5,     at: rib_holes, z_top: 0mm, depth: 15mm, peck: 5mm, speed: 4800 rpm, feed: 450 mm/min, coolant: flood }
+    tap        { tool: tap_m6, at: rib_holes, z_top: 0mm, depth: 10mm, speed: 800 rpm, coolant: flood }
+  }
+
+  step "Right Wing Flange (B=45, C=0): 45 Pad & M6 Mounts" {
+    work_plane "Right 45deg Flange" (tilt_b: 45deg, rotate_c: 0deg, origin: (58mm, 0mm, 0mm)) {
+      pocket {
+        tool:      em8
+        boundary:  flange_pad
+        z_top:     0mm
+        z_bottom:  -8mm
+        step_down: 4mm
+        entry:     helix
+        speed:     10500 rpm
+        feed:      1150 mm/min
+        coolant:   flood
+      }
+      spot_drill { tool: spot8,  at: flange_bolts, z_top: 0mm, depth: 2.0mm, speed: 5200 rpm, feed: 360 mm/min, coolant: flood }
+      drill      { tool: d5,     at: flange_bolts, z_top: 0mm, depth: 18mm, peck: 5mm, speed: 4800 rpm, feed: 450 mm/min, coolant: flood }
+      tap        { tool: tap_m6, at: flange_bolts, z_top: 0mm, depth: 13mm, speed: 800 rpm, coolant: flood }
+    }
+  }
+
+  step "Left Wing Flange (B=45, C=180): Symmetric 45 Pad & M6 Mounts" {
+    work_plane "Left 45deg Flange" (tilt_b: 45deg, rotate_c: 180deg, origin: (-58mm, 0mm, 0mm)) {
+      pocket {
+        tool:      em8
+        boundary:  flange_pad
+        z_top:     0mm
+        z_bottom:  -8mm
+        step_down: 4mm
+        entry:     helix
+        speed:     10500 rpm
+        feed:      1150 mm/min
+        coolant:   flood
+      }
+      spot_drill { tool: spot8,  at: flange_bolts, z_top: 0mm, depth: 2.0mm, speed: 5200 rpm, feed: 360 mm/min, coolant: flood }
+      drill      { tool: d5,     at: flange_bolts, z_top: 0mm, depth: 18mm, peck: 5mm, speed: 4800 rpm, feed: 450 mm/min, coolant: flood }
+      tap        { tool: tap_m6, at: flange_bolts, z_top: 0mm, depth: 13mm, speed: 800 rpm, coolant: flood }
+    }
+  }
+
+  step "Rear Actuator Clevis (B=30, C=90): 30 Seat & Feed Bore" {
+    work_plane "Rear 30deg Clevis" (tilt_b: 30deg, rotate_c: 90deg, origin: (0mm, 42mm, 0mm)) {
+      pocket {
+        tool:      em8
+        boundary:  clevis_seat
+        z_top:     0mm
+        z_bottom:  -8mm
+        step_down: 4mm
+        entry:     helix
+        speed:     10500 rpm
+        feed:      1100 mm/min
+        coolant:   flood
+      }
+      drill { tool: d5, at: [(0mm, 0mm)], z_top: 0mm, depth: 20mm, peck: 5mm, speed: 4800 rpm, feed: 450 mm/min, coolant: flood }
+    }
+  }
+
+  step "Front Actuator Clevis (B=30, C=-90): 30 Seat & Feed Bore" {
+    work_plane "Front 30deg Clevis" (tilt_b: 30deg, rotate_c: -90deg, origin: (0mm, -42mm, 0mm)) {
+      pocket {
+        tool:      em8
+        boundary:  clevis_seat
+        z_top:     0mm
+        z_bottom:  -8mm
+        step_down: 4mm
+        entry:     helix
+        speed:     10500 rpm
+        feed:      1100 mm/min
+        coolant:   flood
+      }
+      drill { tool: d5, at: [(0mm, 0mm)], z_top: 0mm, depth: 20mm, peck: 5mm, speed: 4800 rpm, feed: 450 mm/min, coolant: flood }
+    }
+  }
+}
+"""
+
+priv fn expand_src(src: str) -> clearnc_core.ir.ExpandedProgram {
+    let (prog_opt, report) = clearnc_core.expander.parse_and_expand(src)
+    assert report.ok()
+    let .Some(prog) = prog_opt else {
+        assert false
+        return clearnc_core.ir.ExpandedProgram.empty()
+    }
+    prog
+}
+
+test "g68_2_euler_zxz and basis_from_euler_zxz round-trip exactly" {
+    let cases: Vec<(f64, f64, f64)> = [
+        (90.0, 0.0, 0.0),
+        (90.0, 0.0, 90.0),
+        (90.0, 0.0, -90.0),
+        (-35.0, 0.0, 0.0),
+        (0.0, 45.0, 0.0),
+        (0.0, 45.0, 180.0),
+        (0.0, 30.0, -90.0),
+        (25.0, 15.0, 40.0),
+    ]
+    for tc in cases {
+        let (a, b, c) = tc
+        let (u0, v0, w0) = work_plane_basis(a, b, c)
+        let (ei, ej, ek) = g68_2_euler_zxz(a, b, c)
+        let (u1, v1, w1) = basis_from_euler_zxz(ei, ej, ek)
+        for k in 0u64..3u64 {
+            assert (u0[k] - u1[k]).abs() < 1e-6
+            assert (v0[k] - v1[k]).abs() < 1e-6
+            assert (w0[k] - w1[k]).abs() < 1e-6
+        }
+        let (ra, rb, rc) = abc_from_euler_zxz(ei, ej, ek)
+        let (u2, v2, w2) = work_plane_basis(ra, rb, rc)
+        for k in 0u64..3u64 {
+            assert (u0[k] - u2[k]).abs() < 1e-6
+            assert (v0[k] - v2[k]).abs() < 1e-6
+            assert (w0[k] - w2[k]).abs() < 1e-6
+        }
+    }
+}
+
+test "compute_wp_cancel_retract moves strictly along +w with zero lateral drift" {
+    let orig: [f64; 3] = [0.0, -38.0, -24.0]
+    let (u, v, w) = work_plane_basis(90.0, 0.0, 0.0)
+    // Current global point at local (12, -5, 2)
+    let cur: [f64; 3] = [
+        orig[0] + 12.0 * u[0] - 5.0 * v[0] + 2.0 * w[0],
+        orig[1] + 12.0 * u[1] - 5.0 * v[1] + 2.0 * w[1],
+        orig[2] + 12.0 * u[2] - 5.0 * v[2] + 2.0 * w[2],
+    ]
+    let ret = compute_wp_cancel_retract(orig, 90.0, 0.0, 0.0, cur, 30.0)
+    let .Some((safe_pt, lx, ly, lz, delta)) = ret else {
+        assert false
+        return
+    }
+    assert (lx - 12.0).abs() < 1e-3
+    assert (ly - (-5.0)).abs() < 1e-3
+    assert (lz - 30.0).abs() < 1e-3
+    assert (delta - 28.0).abs() < 1e-3
+    // Already retracted -> None
+    let none_ret = compute_wp_cancel_retract(orig, 90.0, 0.0, 0.0, safe_pt, 30.0)
+    assert none_ret.is_none()
+}
+
+test "compile_mill5 manifold_5sided enforces TWP pairing and zero tool change under active TWP" {
+    let prog = expand_src(MANIFOLD_5SIDED_CNC)
+    let plan = compile_mill5(prog)
+    assert plan.setups.len() == 1
+    assert plan.tools_used.len() == 6
+
+    let wp_active = false
+    let wp_on_count: u64 = 0
+    let wp_off_count: u64 = 0
+    let tap_count: u64 = 0
+    for mv in plan.setups[0].moves {
+        if mv.kind == "work_plane_on" {
+            assert !wp_active
+            wp_active = true
+            wp_on_count += 1
+        } else if mv.kind == "work_plane_off" {
+            assert wp_active
+            wp_active = false
+            wp_off_count += 1
+        } else if mv.kind == "tool_change" {
+            // Safety invariant: NEVER change tools while TWP is active!
+            assert !wp_active
+        } else if mv.kind == "cycle_tap" {
+            tap_count += 1
+            assert mv.spindle_rpm is .Some(rpm) && (rpm - 700.0).abs() < 1e-3
+            assert mv.feed is .Some(f) && (f - 875.0).abs() < 1e-2
+        }
+    }
+    assert !wp_active
+    assert wp_on_count >= 4
+    assert wp_on_count == wp_off_count
+    assert tap_count == 6
+}
+
+test "compile_mill5 synchronizes surface speed m/min tapping RPM and feed" {
+    let src_vc = MANIFOLD_5SIDED_CNC.replace("speed: 700 rpm", "speed: 10 m/min")
+    let prog = expand_src(src_vc)
+    let plan = compile_mill5(prog)
+    let tap_seen: u64 = 0
+    for mv in plan.setups[0].moves {
+        if mv.kind == "cycle_tap" {
+            tap_seen += 1
+            // M8x1.25 at 10 m/min -> round(10000 / (pi*8)) = 398 rpm, feed = 398 * 1.25 = 497.5
+            assert mv.spindle_rpm is .Some(rpm) && (rpm - 398.0).abs() < 1e-3
+            assert mv.feed is .Some(f) && (f - 497.5).abs() < 1e-2
+        }
+    }
+    assert tap_seen == 6
+}
+
+test "compile_mill5 impeller_hub emits 3+2 radial work planes and simultaneous RTCP with G93 FRN" {
+    let prog = expand_src(IMPELLER_HUB_CNC)
+    let plan = compile_mill5(prog)
+    assert plan.setups.len() == 1
+    assert plan.tools_used.len() == 3
+
+    let rtcp_on_cnt: u64 = 0
+    let rtcp_off_cnt: u64 = 0
+    let rtcp_active = false
+    let rtcp_frn_cnt: u64 = 0
+    let wp_on_cnt: u64 = 0
+    for mv in plan.setups[0].moves {
+        if mv.kind == "work_plane_on" {
+            wp_on_cnt += 1
+        } else if mv.kind == "rtcp_on" {
+            assert !rtcp_active
+            rtcp_active = true
+            rtcp_on_cnt += 1
+        } else if mv.kind == "rtcp_off" {
+            assert rtcp_active
+            rtcp_active = false
+            rtcp_off_cnt += 1
+        } else if rtcp_active && mv.kind == "linear" {
+            if mv.meta.extra_num.get_view("frn") is .Some(frn) {
+                assert frn.to_owned() > 0.0
+                rtcp_frn_cnt += 1
+            }
+        }
+    }
+    assert !rtcp_active
+    assert wp_on_cnt >= 3
+    assert rtcp_on_cnt == 1
+    assert rtcp_off_cnt == 1
+    assert rtcp_frn_cnt == 13
+}
+
+test "compile_mill5 aerospace_rib_head_table compiles B-tilt planes and short-links top web pockets" {
+    let prog = expand_src(AEROSPACE_RIB_CNC)
+    let unverified = compile_mill5_unverified(prog)
+    let plan = unverified.plan_view()
+    assert plan.setups.len() == 1
+
+    let saw_b45 = false
+    let saw_b30 = false
+    let saw_short_link = false
+    for mv in plan.setups[0].moves {
+        if mv.kind == "work_plane_on" {
+            if mv.b is .Some(bv) {
+                if (bv - 45.0).abs() < 1e-3 { saw_b45 = true }
+                if (bv - 30.0).abs() < 1e-3 { saw_b30 = true }
+            }
+        }
+        if mv.meta.extra_bool.get_view("in_plane_short_link") is .Some(flag) {
+            if flag.to_owned() { saw_short_link = true }
+        }
+    }
+    assert saw_b45
+    assert saw_b30
+    assert saw_short_link
+    clearnc_core.ir.UnverifiedPlan.discard(move unverified)
+}

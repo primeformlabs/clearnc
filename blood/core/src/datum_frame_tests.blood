@@ -1,0 +1,675 @@
+namespace clearnc_core.datum_frame
+
+priv fn expand_src(src: str) -> clearnc_core.ir.ExpandedProgram {
+    let (prog_opt, _) = clearnc_core.expander.parse_and_expand(src)
+    let .Some(prog) = prog_opt else {
+        assert false
+        return clearnc_core.ir.ExpandedProgram.empty()
+    }
+    prog
+}
+
+priv fn approx(a: f64, b: f64, eps: f64) -> bool {
+    (a - b).abs() < eps
+}
+
+// ============================================================================
+// 1. All 4 core tests ported from `src/datum_frame.rs`
+// ============================================================================
+
+test "sideflip 3d face_mill planes project across all 6 orientations" {
+    let src = r#"
+clearnc v1
+program "SixFaceProj" {
+  flavor: mill_3axis
+  units: metric
+  material: "6061-T6" (95 HB)
+  author: engineer
+}
+stock { form: block, size: (120mm, 100mm, 80mm) }
+tools {
+  tool fm50 { pocket: 1, type: face_mill, dia: 50mm, flutes: 5, flute_len: 10mm, reach: 40mm }
+}
+setup "Op1 +Z" (axis: +Z) {
+  workholding { type: vise, jaw_top_z: -60mm }
+  datum { work_offset: "G54", x_zero: stock_center, y_zero: stock_center, z_zero: finished_top_face }
+  safety { retract_z: 25mm, clearance_z: 2mm, cut_direction: climb }
+  step "Face +Z" {
+    face_mill { tool: fm50, from_z: 2.0mm, to_z: 0mm, step_down: 1.0mm, step_over: 65%, speed: 3000 rpm, feed: 900 mm/min, coolant: flood }
+  }
+}
+setup "Op2 +Y" (axis: +Y) {
+  workholding { type: vise, from_setup: 1, flip: "stand_back_up", jaw_top_z: -80mm }
+  datum { work_offset: "G55", x_zero: stock_center, y_zero: part_front, z_zero: finished_top_face }
+  safety { retract_z: 25mm, clearance_z: 2mm, cut_direction: climb }
+  step "Face +Y" {
+    face_mill { tool: fm50, from_z: 3.0mm, to_z: 0mm, step_down: 1.5mm, step_over: 65%, speed: 3000 rpm, feed: 900 mm/min, coolant: flood }
+  }
+}
+setup "Op3 -Z" (axis: -Z) {
+  workholding { type: vise, from_setup: 1, flip: "flip_front_to_back", jaw_top_z: -60mm }
+  datum { work_offset: "G56", x_zero: stock_center, y_zero: part_front, z_zero: stock_top }
+  safety { retract_z: 25mm, clearance_z: 2mm, cut_direction: climb }
+  step "Face -Z" {
+    face_mill { tool: fm50, from_z: 0mm, to_z: -1.5mm, step_down: 1.5mm, step_over: 65%, speed: 3000 rpm, feed: 900 mm/min, coolant: flood }
+  }
+}
+setup "Op4 -Y" (axis: -Y) {
+  workholding { type: vise, from_setup: 1, flip: "stand_front_up", jaw_top_z: -80mm }
+  datum { work_offset: "G57", x_zero: stock_center, y_zero: part_rear, z_zero: finished_top_face }
+  safety { retract_z: 25mm, clearance_z: 2mm, cut_direction: climb }
+  step "Face -Y Rough+Finish" {
+    face_mill { tool: fm50, from_z: 2.5mm, to_z: 0.3mm, step_down: 1.1mm, step_over: 65%, speed: 3000 rpm, feed: 900 mm/min, coolant: flood }
+    face_mill { tool: fm50, from_z: 0.3mm, to_z: 0mm, step_down: 0.3mm, step_over: 65%, speed: 3000 rpm, feed: 900 mm/min, coolant: flood }
+  }
+}
+setup "Op5 -X" (axis: -X) {
+  workholding { type: vise, from_setup: 1, flip: "stand_left_up", jaw_top_z: -95mm }
+  datum { work_offset: "G58", x_zero: part_right, y_zero: part_rear, z_zero: finished_top_face }
+  safety { retract_z: 25mm, clearance_z: 2mm, cut_direction: climb }
+  step "Face -X" {
+    face_mill { tool: fm50, from_z: 1.0mm, to_z: 0mm, step_down: 1.0mm, step_over: 65%, speed: 3000 rpm, feed: 900 mm/min, coolant: flood }
+  }
+}
+setup "Op6 +X" (axis: +X) {
+  workholding { type: vise, from_setup: 5, flip: "flip_left_to_right", jaw_top_z: -95mm }
+  datum { work_offset: "G59", x_zero: part_left, y_zero: part_rear, z_zero: finished_top_face }
+  safety { retract_z: 25mm, clearance_z: 2mm, cut_direction: climb }
+  step "Face +X" {
+    face_mill { tool: fm50, from_z: 1.0mm, to_z: 0mm, step_down: 1.0mm, step_over: 65%, speed: 3000 rpm, feed: 900 mm/min, coolant: flood }
+  }
+}
+"#
+    let prog = expand_src(src)
+
+    // Op 2 (+Y, stand_back_up): local Y = -canon Z, so +Z (+38.0) -> part_front = -38.0
+    let f2 = resolve_mill3_xy_datum(prog, prog.setups[1])
+    assert unresolved_part_datum_edges(prog, prog.setups[1]).is_empty()
+    assert f2.resolved_part_edges.x_min.is_none()
+    assert f2.resolved_part_edges.x_max.is_none()
+    assert approx(f2.resolved_part_edges.y_min ?? 0.0, -38.0, 1e-6)
+    assert f2.resolved_part_edges.y_max.is_none()
+    assert approx(f2.shift_y, 38.0, 1e-6)
+
+    // Op 3 (-Z, flip_front_to_back): local Y = -canon Y, so +Y (+47.0) -> part_front = -47.0
+    let f3 = resolve_mill3_xy_datum(prog, prog.setups[2])
+    assert unresolved_part_datum_edges(prog, prog.setups[2]).is_empty()
+    assert approx(f3.resolved_part_edges.y_min ?? 0.0, -47.0, 1e-6)
+    assert approx(f3.shift_y, 47.0, 1e-6)
+
+    // Op 4 (-Y, stand_front_up): local Y = +canon Z, so -Z (-38.5) -> y_min = -38.5, +Z (+38.0) -> y_max = +38.0
+    let f4 = resolve_mill3_xy_datum(prog, prog.setups[3])
+    assert unresolved_part_datum_edges(prog, prog.setups[3]).is_empty()
+    assert approx(f4.resolved_part_edges.y_min ?? 0.0, -38.5, 1e-6)
+    assert approx(f4.resolved_part_edges.y_max ?? 0.0, 38.0, 1e-6)
+    assert approx(f4.shift_y, -38.0, 1e-6)
+
+    // Op 5 (-X, stand_left_up): local X = +canon Z ([-38.5, +38.0]), local Y = +canon Y ([-47.5, +47.0])
+    let f5 = resolve_mill3_xy_datum(prog, prog.setups[4])
+    assert unresolved_part_datum_edges(prog, prog.setups[4]).is_empty()
+    assert approx(f5.resolved_part_edges.x_min ?? 0.0, -38.5, 1e-6)
+    assert approx(f5.resolved_part_edges.x_max ?? 0.0, 38.0, 1e-6)
+    assert approx(f5.resolved_part_edges.y_min ?? 0.0, -47.5, 1e-6)
+    assert approx(f5.resolved_part_edges.y_max ?? 0.0, 47.0, 1e-6)
+    assert approx(f5.shift_x, -38.0, 1e-6)
+    assert approx(f5.shift_y, -47.0, 1e-6)
+
+    // Op 6 (+X, from_setup: 5, flip_left_to_right == stand_right_up):
+    let f6 = resolve_mill3_xy_datum(prog, prog.setups[5])
+    assert unresolved_part_datum_edges(prog, prog.setups[5]).is_empty()
+    assert approx(f6.resolved_part_edges.x_min ?? 0.0, -38.0, 1e-6)
+    assert approx(f6.resolved_part_edges.x_max ?? 0.0, 38.5, 1e-6)
+    assert approx(f6.resolved_part_edges.y_min ?? 0.0, -47.5, 1e-6)
+    assert approx(f6.resolved_part_edges.y_max ?? 0.0, 47.0, 1e-6)
+    assert approx(f6.shift_x, 38.0, 1e-6)
+    assert approx(f6.shift_y, -47.0, 1e-6)
+}
+
+test "partial edge resolution and selective face_mill pad rejected" {
+    let src = r#"
+clearnc v1
+program "PartialPadCheck" {
+  flavor: mill_3axis
+  units: metric
+  material: "6061-T6" (95 HB)
+  author: engineer
+}
+stock { form: block, size: (120mm, 100mm, 80mm) }
+tools {
+  tool fm50 { pocket: 1, type: face_mill, dia: 50mm, flutes: 5, flute_len: 10mm, reach: 40mm }
+  tool em10 { pocket: 2, type: flat_end_mill, dia: 10mm, flutes: 4, flute_len: 25mm, reach: 40mm, center_cutting: true }
+}
+contour small_pad { rect center: (0mm, 0mm), size: (30mm, 30mm) }
+contour outer_box { rect center: (0mm, 0mm), size: (110mm, 90mm) }
+setup "Op1 +Z" (axis: +Z) {
+  workholding { type: vise, jaw_top_z: -60mm }
+  datum { work_offset: "G54", x_zero: stock_center, y_zero: stock_center, z_zero: finished_top_face }
+  safety { retract_z: 25mm, clearance_z: 2mm, cut_direction: climb }
+  step "Partial Pad Face + Left Wall" {
+    face_mill { tool: fm50, boundary: small_pad, from_z: 2.0mm, to_z: 0mm, step_down: 1.0mm, step_over: 65%, speed: 3000 rpm, feed: 900 mm/min, coolant: flood }
+    profile_outside { tool: em10, contour: outer_box, sides: left, z_top: 0mm, z_bottom: -10mm, step_down: 5mm, speed: 5000 rpm, feed: 800 mm/min, coolant: flood }
+  }
+}
+setup "Op2 +Y" (axis: +Y) {
+  workholding { type: vise, from_setup: 1, flip: "stand_back_up", jaw_top_z: -80mm }
+  datum { work_offset: "G55", x_zero: part_left, y_zero: part_front, z_zero: stock_top }
+  safety { retract_z: 25mm, clearance_z: 2mm, cut_direction: climb }
+  step "Check" {
+    face_mill { tool: fm50, from_z: 1.0mm, to_z: 0mm, step_down: 1.0mm, step_over: 65%, speed: 3000 rpm, feed: 900 mm/min, coolant: flood }
+  }
+}
+"#
+    let prog = expand_src(src)
+    let f2 = resolve_mill3_xy_datum(prog, prog.setups[1])
+    assert approx(f2.resolved_part_edges.x_min ?? 0.0, -55.0, 1e-6)
+    assert f2.resolved_part_edges.x_max.is_none()
+    assert f2.resolved_part_edges.y_min.is_none()
+    assert f2.resolved_part_edges.y_max.is_none()
+    assert f2.has_unresolved_part_edge()
+
+    let unres = unresolved_part_datum_edges(prog, prog.setups[1])
+    assert unres.len() == 1
+    assert unres[0].field == "y_zero"
+    assert unres[0].edge == "part_front"
+    assert unres[0].canonical_face == "+Z (TOP)"
+}
+
+test "pre_machined token parser accepts aliases and rejects bogus" {
+    let all_bool = parse_pre_machined_val(.Bool(true))
+    assert all_bool == .Ok(PreMachinedFaces.all())
+
+    let none_bool = parse_pre_machined_val(.Bool(false))
+    assert none_bool is .Ok(nf) && !nf.any()
+
+    let all_str = parse_pre_machined_val(.Ident("ALL"))
+    assert all_str == .Ok(PreMachinedFaces.all())
+
+    let sides = parse_pre_machined_val(.Ident("xy"))
+    assert sides is .Ok(sf) && sf.min == [true, true, false] && sf.max == [true, true, false]
+
+    let aliases = parse_pre_machined_val(.List([
+        .Str("-X"),
+        .Str("y_min"),
+        .Ident("Back"),
+        .Str("+z"),
+    ]))
+    assert aliases is .Ok(af) && af.min == [true, true, false] && af.max == [false, true, true]
+
+    let err = parse_pre_machined_val(.List([
+        .Ident("left"),
+        .Ident("bogus"),
+    ]))
+    assert err == .Err(["bogus"])
+}
+
+test "pre_machined stock projects through 3d flips and preserves prior cuts" {
+    let src = r#"
+clearnc v1
+program "PreMachinedFlip" {
+  flavor: mill_3axis
+  units: metric
+  material: "6061-T6" (95 HB)
+  author: engineer
+}
+stock { form: block, size: (120mm, 100mm, 80mm), pre_machined: [left, rear, top] }
+tools {
+  tool fm50 { pocket: 1, type: face_mill, dia: 50mm, flutes: 5, flute_len: 10mm, reach: 40mm }
+}
+setup "Op1 +Z" (axis: +Z) {
+  workholding { type: vise, jaw_top_z: -60mm }
+  datum { work_offset: "G54", x_zero: part_left, y_zero: part_rear, z_zero: finished_top_face }
+  safety { retract_z: 25mm, clearance_z: 2mm, cut_direction: climb }
+  step "Face +Z" {
+    face_mill { tool: fm50, from_z: 2.0mm, to_z: 0mm, step_down: 1.0mm, step_over: 65%, speed: 3000 rpm, feed: 900 mm/min, coolant: flood }
+  }
+}
+setup "Op2 -Z" (axis: -Z) {
+  workholding { type: vise, from_setup: 1, flip: "flip_front_to_back", jaw_top_z: -60mm }
+  datum { work_offset: "G55", x_zero: part_left, y_zero: part_front, z_zero: stock_top }
+  safety { retract_z: 25mm, clearance_z: 2mm, cut_direction: climb }
+  step "Face -Z" {
+    face_mill { tool: fm50, from_z: 0mm, to_z: -1.0mm, step_down: 1.0mm, step_over: 65%, speed: 3000 rpm, feed: 900 mm/min, coolant: flood }
+  }
+}
+setup "Op3 +Y" (axis: +Y) {
+  workholding { type: vise, from_setup: 1, flip: "stand_back_up", jaw_top_z: -80mm }
+  datum { work_offset: "G56", x_zero: part_left, y_zero: part_front, z_zero: stock_top }
+  safety { retract_z: 25mm, clearance_z: 2mm, cut_direction: climb }
+  step "Face +Y" {
+    face_mill { tool: fm50, from_z: 1.0mm, to_z: 0mm, step_down: 1.0mm, step_over: 65%, speed: 3000 rpm, feed: 900 mm/min, coolant: flood }
+  }
+}
+"#
+    let prog = expand_src(src)
+
+    let f1 = resolve_mill3_xy_datum(prog, prog.setups[0])
+    assert unresolved_part_datum_edges(prog, prog.setups[0]).is_empty()
+    assert approx(f1.resolved_part_edges.x_min ?? 0.0, -60.0, 1e-6)
+    assert f1.resolved_part_edges.x_max.is_none()
+    assert f1.resolved_part_edges.y_min.is_none()
+    assert approx(f1.resolved_part_edges.y_max ?? 0.0, 50.0, 1e-6)
+
+    let f2 = resolve_mill3_xy_datum(prog, prog.setups[1])
+    assert unresolved_part_datum_edges(prog, prog.setups[1]).is_empty()
+    assert approx(f2.resolved_part_edges.x_min ?? 0.0, -60.0, 1e-6)
+    assert approx(f2.resolved_part_edges.y_min ?? 0.0, -50.0, 1e-6)
+    assert f2.resolved_part_edges.y_max.is_none()
+
+    let f3 = resolve_mill3_xy_datum(prog, prog.setups[2])
+    assert unresolved_part_datum_edges(prog, prog.setups[2]).is_empty()
+    assert approx(f3.resolved_part_edges.x_min ?? 0.0, -60.0, 1e-6)
+    assert approx(f3.resolved_part_edges.y_min ?? 0.0, -38.0, 1e-6)
+}
+
+// ============================================================================
+// 2. 3D Setup Orientation Helpers
+// ============================================================================
+
+test "3d setup orientation matrix algebra, flips, and face mapping" {
+    assert normalize_flip_mode("180deg_about_x") == .Some("flip_front_to_back")
+    assert normalize_flip_mode("180deg_about_y") == .Some("flip_left_to_right")
+    assert normalize_flip_mode("-90deg_about_y") == .Some("stand_right_up")
+    assert normalize_flip_mode("+90deg_about_x") == .Some("stand_back_up")
+    assert normalize_flip_mode("bogus_flip").is_none()
+    assert is_flip_about_y("flip_180_y")
+    assert !is_flip_about_y("flip_front_to_back")
+
+    assert normalize_orient_mode("right_up") == .Some("+x_up")
+    assert orient_to_axis("rear_up") == .Some("+Y")
+    assert is_side_axis("+X") && is_side_axis("-Y") && !is_side_axis("+Z")
+    assert is_opposite_axis("+Z", "-Z") && !is_opposite_axis("+Z", "+Y")
+    assert is_same_axis("+X", "x")
+
+    // Orthogonal check: R * R^T == I for all 10 canonical flips
+    for i in 0..10 {
+        let r = flip_rotation_matrix(CANONICAL_FLIP_MODES[i])
+        let rt = mat3i_transpose(r)
+        assert mat3i_mul(r, rt) == MAT3I_IDENTITY
+    }
+
+    // 2D flip & inverse round-trip
+    let p = transform_xy_for_flip(12.0, -5.0, "turn_90_cw")
+    let inv = inverse_transform_xy_for_flip(p.0, p.1, "turn_90_cw")
+    assert approx(inv.0, 12.0, 1e-9) && approx(inv.1, -5.0, 1e-9)
+
+    // stand_right_up puts +X up: extents of (120, 100, 80) -> local (80, 100, 120)
+    let r_right = flip_rotation_matrix("stand_right_up")
+    assert mat3i_up_axis_label(r_right) == "+X"
+    let ext = setup_local_extents(r_right, (120.0, 100.0, 80.0))
+    assert approx(ext.0, 80.0, 1e-9) && approx(ext.1, 100.0, 1e-9) && approx(ext.2, 120.0, 1e-9)
+
+    let fm = SetupFaceMapping.from_rot(r_right)
+    assert fm.up == "+X" && fm.down == "-X" && fm.fixed_jaw == "+Y" && fm.right == "-Z"
+    assert SetupFaceMapping.face_name(fm.up) == "+X (RIGHT)"
+
+    let v_out = mat3i_apply_i8(r_right, [0, 0, 1])
+    assert v_out == [1, 0, 0]
+    assert find_flip_between(MAT3I_IDENTITY, "-Z") == "flip_front_to_back"
+    assert find_flip_between(MAT3I_IDENTITY, "+X") == "stand_right_up"
+}
+
+// ============================================================================
+// 3. Corner Shorthands, Shift Moves, Rough Visual Mode
+// ============================================================================
+
+test "corner shorthand, machine shift, part_ref, and rough visual mode" {
+    assert parse_corner_shorthand("front_left") == .Some(("front_left", true, true))
+    assert parse_corner_shorthand("bottom_left") == .Some(("front_left", true, true))
+    assert parse_corner_shorthand("top_right") == .Some(("rear_right", false, false))
+    assert parse_corner_shorthand("invalid").is_none()
+
+    let src = r#"
+clearnc v1
+program "CornerAndVisual" {
+  flavor: mill_3axis
+  units: metric
+  material: "6061-T6" (95 HB)
+  author: engineer
+}
+stock { form: block, size: (100mm, 80mm, 20mm) }
+tools {
+  tool em10 { pocket: 1, type: flat_end_mill, dia: 10mm, flutes: 3, flute_len: 25mm, reach: 40mm, center_cutting: true }
+}
+contour part_outline { rect center: (0mm, 0mm), size: (84mm, 64mm) }
+setup "Op1 Corner Rough Visual" (axis: +Z) {
+  workholding { type: vise, jaw_top_z: -14mm }
+  datum { work_offset: "G54", corner: front_left, pickup: rough_visual, visual_margin: 4.0mm, z_zero: stock_top }
+  safety { retract_z: 25mm, clearance_z: 2mm, cut_direction: climb }
+  step "Profile" {
+    profile_outside { tool: em10, contour: part_outline, z_top: 0mm, z_bottom: -10mm, step_down: 5mm, speed: 6000 rpm, feed: 1000 mm/min, coolant: flood }
+  }
+}
+setup "Op2 PartRef Rear Left" (axis: +Z) {
+  workholding { type: vise, jaw_top_z: -14mm }
+  datum { work_offset: "G55", corner: rear_left, part_ref: part_outline, z_zero: stock_top }
+  safety { retract_z: 25mm, clearance_z: 2mm, cut_direction: climb }
+  step "Profile" {
+    profile_outside { tool: em10, contour: part_outline, z_top: 0mm, z_bottom: -10mm, step_down: 5mm, speed: 6000 rpm, feed: 1000 mm/min, coolant: flood }
+  }
+}
+"#
+    let prog = expand_src(src)
+
+    // Op 1: front_left on 100x80 stock -> shift = (+50, +40), rough visual margin = 4.0mm
+    let f1 = resolve_mill3_xy_datum(prog, prog.setups[0])
+    assert f1.is_shifted()
+    assert f1.is_corner()
+    assert f1.is_rough_visual()
+    assert f1.uses_raw_stock_edge()
+    assert approx(f1.shift_x, 50.0, 1e-6)
+    assert approx(f1.shift_y, 40.0, 1e-6)
+    assert approx(rough_visual_margin_mm(prog.setups[0]), 4.0, 1e-6)
+    assert f1.short_corner_label() == "Front-Left"
+    assert f1.corner_description() == "front-left raw corner"
+
+    let (mx, my) = f1.to_machine_xy(-50.0, -40.0)
+    assert approx(mx, 0.0, 1e-6) && approx(my, 0.0, 1e-6)
+    let (ix, iy) = f1.to_internal_xy(mx, my)
+    assert approx(ix, -50.0, 1e-6) && approx(iy, -40.0, 1e-6)
+
+    let comments = f1.header_comments("G54")
+    assert comments.len() == 2
+    assert comments[0].contains("ROUGH VISUAL CORNER PICKUP")
+    assert comments[1].contains("ROUGH VISUAL SAFETY MARGIN")
+
+    // Test shift_move_in_place on Move + extra_num datum markers
+    let mv = clearnc_core.ir.Move { kind: "linear", x: .Some(-10.0), y: .Some(-20.0) }
+    mv.meta.extra_num.insert("datum_x", -10.0)
+    mv.meta.extra_num.insert("datum_y", -20.0)
+    f1.shift_move_in_place(mut mv)
+    assert approx(mv.x ?? 0.0, 40.0, 1e-6)
+    assert approx(mv.y ?? 0.0, 20.0, 1e-6)
+    assert approx(mv.meta.extra_num.lookup("datum_x") ?? 0.0, 40.0, 1e-6)
+
+    // Stock side allowances: 100x80 stock vs 84x64 part -> 8mm on all 4 sides
+    let alw = setup_stock_side_allowances(prog, prog.setups[0])
+    assert alw is .Some(a)
+        && approx(a[0], 8.0, 1e-6)
+        && approx(a[1], 8.0, 1e-6)
+        && approx(a[2], 8.0, 1e-6)
+        && approx(a[3], 8.0, 1e-6)
+
+    // Op 2: rear_left with part_ref -> x_zero = PartLeft (-42), y_zero = PartRear (+32)
+    let f2 = resolve_mill3_xy_datum(prog, prog.setups[1])
+    assert f2.x_zero == .PartLeft
+    assert f2.y_zero == .PartRear
+    assert f2.uses_part_wall()
+    assert approx(f2.shift_x, 42.0, 1e-6)
+    assert approx(f2.shift_y, -32.0, 1e-6)
+    let c2 = f2.header_comments("G55")
+    assert c2.len() == 2
+    assert c2[1].contains("FINISHED-WALL DATUM REF (part_ref=part_outline)")
+}
+
+// ============================================================================
+// 4. Multi-Vise Work Offsets & Okuma G15 H<n> Mapping
+// ============================================================================
+
+test "multi-vise work offsets, station order, and Okuma G15 H mapping" {
+    assert normalize_work_offset("g54") == .Some("G54")
+    assert normalize_work_offset(" G59 ") == .Some("G59")
+    assert normalize_work_offset("g54.1 p12") == .Some("G54.1 P12")
+    assert normalize_work_offset("G54.1 P300") == .Some("G54.1 P300")
+    assert normalize_work_offset("G54.1 P0").is_none()
+    assert normalize_work_offset("G54.1 P301").is_none()
+    assert normalize_work_offset("G60").is_none()
+
+    // Okuma G15 H<n> round-trip
+    assert okuma_wcs_from_iso("G54") == "G15 H1"
+    assert okuma_wcs_from_iso("G59") == "G15 H6"
+    assert okuma_wcs_from_iso("G54.1 P1") == "G15 H7"
+    assert okuma_wcs_from_iso("G54.1 P14") == "G15 H20"
+    assert okuma_wcs_from_iso("G15 H9") == "G15 H9"
+    assert iso_wcs_from_okuma_h(1) == "G54"
+    assert iso_wcs_from_okuma_h(6) == "G59"
+    assert iso_wcs_from_okuma_h(7) == "G54.1 P1"
+    assert iso_wcs_from_okuma_h(20) == "G54.1 P14"
+    assert iso_wcs_from_okuma_h(250) == "G15 H250"
+
+    let stp = clearnc_core.ir.ExpandedSetup { index: 1, title: "MultiVise" }
+    stp.datum.insert("work_offsets", .List([.Str("g54"), .Str("G55"), .Str("G54.1 P1"), .Str("G55")]))
+    stp.datum.insert("station_order", .Ident("by_station"))
+
+    let wos = resolve_setup_work_offsets(stp)
+    assert wos.len() == 3
+    assert wos[0] == "G54" && wos[1] == "G55" && wos[2] == "G54.1 P1"
+    assert parse_station_order(stp) == .Ok(.Some(.ByStation))
+    assert resolve_station_order(stp) == .ByStation
+    assert resolve_station_order(stp).as_str() == "by_station"
+}
+
+// ============================================================================
+// 5. Two-Hole G68 & Edge-Angle G68 Pickup in All 3 Modes (Probe / GuidedMacro / Manual)
+// ============================================================================
+
+test "two-hole G68 coordinate rotation pickup in probe, guided_macro, and manual modes" {
+    let src = r#"
+clearnc v1
+program "CurvedArmTwoHoleTest" {
+  flavor: mill_3axis
+  units: metric
+  material: "6061-T6" (95 HB)
+  author: engineer
+}
+stock { form: block, size: (166mm, 62mm, 19.5mm) }
+tools {
+  tool finish_6 { pocket: 1, type: flat_end_mill, dia: 6mm, flutes: 3, flute_len: 24mm, reach: 36mm, center_cutting: true }
+  tool probe_3d { pocket: 2, type: touch_probe, tip_dia: 6mm, reach: 60mm, probe_protocol: renishaw, approach_feed: 2500 mm/min, measure_feed: 450 mm/min }
+}
+contour hole_a { circle center: (-48mm, 0mm), dia: 16mm }
+contour hole_b { circle center: (48mm, 0mm), dia: 16mm }
+setup "Op 1" (axis: +Z) {
+  workholding { type: vise, jaw_top_z: -19mm }
+  datum { work_offset: "G54", x_zero: stock_center, y_zero: stock_center, z_zero: part_top }
+  safety { retract_z: 35mm, clearance_z: 2mm, cut_direction: climb }
+  step "Datum Holes" {
+    profile_inside { tool: finish_6, contour: hole_a, datum_tag: "D_HOLE_A", z_top: 0mm, z_bottom: -18mm, step_down: 9mm, speed: 10000 rpm, feed: 1000 mm/min, coolant: flood }
+    profile_inside { tool: finish_6, contour: hole_b, datum_tag: "D_HOLE_B", z_top: 0mm, z_bottom: -18mm, step_down: 9mm, speed: 10000 rpm, feed: 1000 mm/min, coolant: flood }
+  }
+}
+setup "Op 2 Two-Hole G68" (axis: -Z) {
+  workholding { type: strap_clamps, from_setup: 1, flip: "180deg_about_x" }
+  datum { work_offset: "G55", x_zero: datum_bore, y_zero: datum_bore, z_zero: stock_top }
+  safety { retract_z: 35mm, clearance_z: 2mm, cut_direction: climb }
+  step "Locate G55" {
+    locate_datum {
+      work_offset: "G55"
+      seed: operator_seed(feature: "D_HOLE_A", note: "Jog ruby probe over Hole A")
+      xy: two_holes(datum_a: "D_HOLE_A", datum_b: "D_HOLE_B", origin: midpoint, dia_a: 16mm, dia_b: 16mm, tol: 0.05mm)
+      rotation: two_bores(datum_a: "D_HOLE_A", datum_b: "D_HOLE_B")
+      z: surface(at: (0mm, 0mm), expected_z: 0mm, tol: 0.3mm)
+      probe_tool: probe_3d
+      manual_method: dial_indicator_two_holes
+      manual_note: "Indicate Hole A and Hole B"
+    }
+  }
+}
+"#
+    let prog = expand_src(src)
+    assert first_touch_probe_tool(prog) == .Some("probe_3d")
+
+    let pspec = TouchProbeSpec.from_program(prog, "probe_3d")
+    assert approx(pspec.stylus_dia_mm, 6.0, 1e-6)
+    assert pspec.probe_protocol == "renishaw"
+    assert pspec.approach_feed_explicit
+    assert pspec.summary_note().contains("Touch probe 'probe_3d'")
+    assert pspec.summary_note().contains("protocol renishaw")
+
+    assert PickupMode.resolve(.Some("auto"), .None) == .Auto
+    assert PickupMode.resolve(.Some("guided"), .None) == .GuidedMacro
+    assert PickupMode.resolve(.None, .Some(true)) == .Probe
+    assert PickupMode.resolve(.None, .Some(false)) == .Manual
+
+    let setup2 = prog.setups[1]
+    let op = setup2.steps[0].ops[0]
+    let published = collect_published_datum_xy(prog, setup2.index)
+
+    // Mode 1: Probe mode (Renishaw two_hole_a + two_hole_b + protected + visual + Z + off)
+    let spec_probe = parse_two_hole_g68_spec(prog, setup2, op, .Probe, published)
+    assert spec_probe.is_two_feature
+    assert spec_probe.g68_active
+    assert approx(spec_probe.nominal_span_mm, 96.0, 1e-4)
+    assert approx(spec_probe.hole_a_xy.0, -48.0, 1e-4)
+    assert approx(spec_probe.hole_b_xy.0, 48.0, 1e-4)
+
+    let (probe_moves, g68_after_probe) = compile_two_hole_g68_pickup(prog, setup2, op, spec_probe, false)
+    assert g68_after_probe
+    let saw_pause = false
+    let saw_tc = false
+    let saw_two_a = false
+    let saw_two_b = false
+    let saw_protected = false
+    let saw_visual = false
+    let saw_surface_z = false
+    let saw_off = false
+    for mv in probe_moves {
+        if mv.kind == "pause" {
+            saw_pause = true
+            assert mv.meta.mode == .Some("probe")
+            assert mv.meta.g68_active
+            assert mv.meta.action == .Some("operator_seed")
+        }
+        if mv.kind == "tool_change" && mv.tool_name == .Some("probe_3d") { saw_tc = true }
+        if mv.kind == "probe" {
+            if mv.meta.probe_cycle == .Some("two_hole_a") {
+                saw_two_a = true
+                assert approx(mv.feed ?? 0.0, 450.0, 1e-4)
+            }
+            if mv.meta.probe_cycle == .Some("two_hole_b") {
+                saw_two_b = true
+                assert approx(mv.meta.extra_num.lookup("nominal_span_mm") ?? 0.0, 96.0, 1e-4)
+            }
+            if mv.meta.probe_cycle == .Some("protected") {
+                saw_protected = true
+                assert approx(mv.feed ?? 0.0, 2500.0, 1e-4)
+            }
+            if mv.meta.probe_cycle == .Some("visual") { saw_visual = true }
+            if mv.meta.probe_cycle == .Some("surface_z") { saw_surface_z = true }
+            if mv.meta.probe_cycle == .Some("off") { saw_off = true }
+        }
+    }
+    assert saw_pause && saw_tc && saw_two_a && saw_two_b && saw_protected && saw_visual && saw_surface_z && saw_off
+
+    // Mode 2: GuidedMacro mode (Custom Macro B #101..#106, ATAN, G10 L2, G68/G69)
+    let spec_guided = parse_two_hole_g68_spec(prog, setup2, op, .GuidedMacro, published)
+    assert spec_guided.pickup_mode == .GuidedMacro
+    assert spec_guided.g68_active
+    let (guided_moves, g68_after_guided) = compile_two_hole_g68_pickup(prog, setup2, op, spec_guided, true)
+    assert g68_after_guided
+    assert guided_moves.len() == 2
+    assert guided_moves[0].kind == "g69_cancel"
+    let gm = guided_moves[1]
+    assert gm.kind == "pause"
+    assert gm.meta.mode == .Some("guided_macro")
+    assert gm.meta.action == .Some("guided_macro_capture")
+    assert gm.meta.g68_active
+    let macro_b = match gm.meta.extra_str.get_view("macro_b") {
+        .Some(s) => s.to_owned(),
+        .None => "",
+    }
+    assert macro_b.contains("G69")
+    assert macro_b.contains("#101=")
+    assert macro_b.contains("#102=")
+    assert macro_b.contains("#103=#5023")
+    assert macro_b.contains("#104=#5021")
+    assert macro_b.contains("#105=#5022")
+    assert macro_b.contains("#106=ATAN")
+    assert macro_b.contains("G10 L2 P2 X#101 Y#102 Z#103")
+    assert macro_b.contains("G68 X0. Y0. R#189")
+
+    // Mode 3: Manual mode
+    let spec_manual = parse_two_hole_g68_spec(prog, setup2, op, .Manual, published)
+    assert spec_manual.pickup_mode == .Manual
+    assert !spec_manual.g68_active
+    let (manual_moves, g68_after_manual) = compile_two_hole_g68_pickup(prog, setup2, op, spec_manual, false)
+    assert !g68_after_manual
+    assert manual_moves.len() == 1
+    assert manual_moves[0].kind == "pause"
+    assert manual_moves[0].meta.mode == .Some("manual")
+    assert !manual_moves[0].meta.g68_active
+    assert manual_moves[0].meta.checklist.len() == 4
+}
+
+test "edge_two_point G68 coordinate rotation pickup in probe, guided_macro, and manual modes" {
+    let src = r#"
+clearnc v1
+program "LargePlateEdgeG68Test" {
+  flavor: mill_3axis
+  units: metric
+  material: "6061-T6" (95 HB)
+  author: engineer
+}
+stock { form: block, size: (260mm, 160mm, 18mm) }
+tools {
+  tool finish_8 { pocket: 1, type: flat_end_mill, dia: 8mm, flutes: 3, flute_len: 24mm, reach: 38mm, center_cutting: true }
+  tool probe_3d { pocket: 2, type: touch_probe, tip_dia: 6mm, reach: 60mm }
+}
+contour center_bore { circle center: (0mm, 0mm), dia: 40mm }
+setup "Op 1" (axis: +Z) {
+  workholding { type: strap_clamps }
+  datum { work_offset: "G54", x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+  safety { retract_z: 35mm, clearance_z: 2mm, cut_direction: climb }
+  step "Bore & Rear Wall" {
+    profile_inside { tool: finish_8, contour: center_bore, datum_tag: "D_CENTER_BORE", z_top: 0mm, z_bottom: -18mm, step_down: 9mm, speed: 9500 rpm, feed: 1200 mm/min, coolant: flood }
+    profile_outside { tool: finish_8, path: line from (-90mm, 80mm) to (90mm, 80mm), datum_tag: "D_REAR_WALL", z_top: 0mm, z_bottom: -18mm, step_down: 6mm, speed: 9000 rpm, feed: 1300 mm/min, coolant: flood }
+  }
+}
+setup "Op 2" (axis: -Z) {
+  workholding { type: strap_clamps, from_setup: 1, flip: "180deg_about_x" }
+  datum { work_offset: "G55", x_zero: datum_bore, y_zero: datum_bore, z_zero: stock_top }
+  safety { retract_z: 35mm, clearance_z: 2mm, cut_direction: climb }
+  step "Locate Bore + Edge" {
+    locate_datum {
+      work_offset: "G55"
+      xy: bore(datum: "D_CENTER_BORE", dia: 40mm, tol: 0.05mm)
+      rotation: edge_two_point(datum: "D_REAR_WALL", span: 160mm)
+      z: surface(at: (45mm, 45mm), expected_z: 0mm, tol: 0.3mm)
+      probe_tool: probe_3d
+      manual_method: dial_indicator_bore_and_edge_tram
+    }
+  }
+}
+"#
+    let prog = expand_src(src)
+    let setup2 = prog.setups[1]
+    let op = setup2.steps[0].ops[0]
+    let published = collect_published_datum_xy(prog, setup2.index)
+
+    // Probe mode: bore + edge_angle + surface_z
+    let sp_probe = parse_two_hole_g68_spec(prog, setup2, op, .Probe, published)
+    assert !sp_probe.is_two_feature
+    assert sp_probe.g68_active
+    assert approx(sp_probe.edge_y_mm, -80.0, 1e-4)
+    assert approx(sp_probe.edge_span_mm, 160.0, 1e-4)
+    let (pm, g68_p) = compile_edge_angle_g68_pickup(prog, setup2, op, sp_probe, false)
+    assert g68_p
+    let saw_edge_angle = false
+    let saw_bore = false
+    for mv in pm {
+        if mv.meta.probe_cycle == .Some("edge_angle") {
+            saw_edge_angle = true
+            assert approx(mv.meta.extra_num.lookup("span_half_mm") ?? 0.0, 80.0, 1e-4)
+        }
+        if mv.meta.probe_cycle == .Some("bore") { saw_bore = true }
+    }
+    assert saw_edge_angle && saw_bore
+
+    // GuidedMacro mode
+    let sp_guided = parse_two_hole_g68_spec(prog, setup2, op, .GuidedMacro, published)
+    let (gm, g68_g) = compile_edge_angle_g68_pickup(prog, setup2, op, sp_guided, false)
+    assert g68_g
+    assert gm.len() == 1
+    assert gm[0].meta.g68_active
+    let mb = match gm[0].meta.extra_str.get_view("macro_b") {
+        .Some(s) => s.to_owned(),
+        .None => "",
+    }
+    assert mb.contains("G68 X0. Y0. R#189") && mb.contains("ATAN")
+
+    // Manual mode
+    let sp_man = parse_two_hole_g68_spec(prog, setup2, op, .Manual, published)
+    let (mm, g68_m) = compile_edge_angle_g68_pickup(prog, setup2, op, sp_man, false)
+    assert !g68_m
+    assert mm.len() == 1
+    assert mm[0].meta.checklist[1].contains("Tram D_REAR_WALL")
+}

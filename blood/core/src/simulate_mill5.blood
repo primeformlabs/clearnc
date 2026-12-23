@@ -1,0 +1,1831 @@
+/// Pure-Blood 3D Volumetric 5-Axis Material-Removal & Tool/Holder/Fixture Crash Simulator.
+///
+/// - Proportional isotropic 3D bit-packed voxel occupancy grid per setup
+///   (`Standard`: max axis 44, `High`: max axis 60, `Ultra`: max axis 76).
+/// - Supports all 5-axis stock forms: `block`, `cylinder`, `tube`, `dovetail_block`, `near_net_shape`.
+/// - Analytical 3D oriented-tool capsule/cylinder sweep with true tip shapes (flat, 118° drill,
+///   90° spot/chamfer cone, center drill, hemispherical ball end mill) across arbitrary 3+2 tilted
+///   work planes and simultaneous 5-axis RTCP toolpaths.
+/// - Collision & physics rules:
+///   - `CNC-SIM01`: Rapid (`G00`) collision into uncut 3D stock (skipping pure `+tool_axis` retracts)
+///   - `CNC-SIM02`: Cutter, shank, or stepped tool-holder collision with 5-axis fixture/riser/trunnion
+///   - `CNC-SIM03`: Non-cutting shank or stepped tool-holder collision into uncut 3D stock
+///   - `CNC-SIM04`: Illegal axial plunge into uncut 3D stock by a non-center-cutting tool
+///   - `CNC-SIM05`: Unplanned cutting engagement spike (`actual_ae * actual_ap > 1.6x` planned)
+namespace clearnc_core.simulate_mill5
+
+/// 5-axis work-plane metadata recorded for 3D visualization and replay.
+@derive(Eq, Show, std.Json)
+pub struct Mill5WorkPlaneInfo {
+    pub index: u64,
+    pub name: str,
+    pub tilt_a_deg: f64 = 0.0,
+    pub tilt_b_deg: f64 = 0.0,
+    pub rotate_c_deg: f64 = 0.0,
+    pub origin: clearnc_core.ir.Point3 = clearnc_core.ir.Point3 {},
+    pub axis: clearnc_core.ir.Point3 = clearnc_core.ir.Point3 { x: 0.0, y: 0.0, z: 1.0 },
+}
+
+/// 5-axis fixture / vise / riser / trunnion collision envelope.
+@derive(Eq, Show, std.Json)
+pub struct Mill5FixtureInfo {
+    pub fixture_type: str = "five_axis_vise",
+    pub base_z_mm: f64 = -80.0,
+    pub top_z_mm: f64 = -50.0,
+    pub size_xy: clearnc_core.geom2d.Vec2 = clearnc_core.geom2d.Vec2 { x: 100.0, y: 100.0 },
+    pub trunnion_dia_mm: f64 = 200.0,
+    pub clearance_sphere_rad_mm: f64 = 120.0,
+}
+
+/// Bit-packed 3D voxel snapshot captured after each step.
+@derive(Eq, Show, std.Json)
+pub struct Mill5StepSnapshot {
+    pub step_index: u64,
+    pub step_title: str,
+    pub after_segment: u64,
+    pub voxels_b64: str,
+}
+
+/// Serializable 5-axis volumetric simulation payload.
+@derive(Eq, Show, std.Json)
+pub struct Mill5SimData {
+    pub resolution: str = "high",
+    pub stock_form: str = "block",
+    @std.Json(omit_empty: true)
+    pub stock_across_flats_mm: Option<f64> = .None,
+    pub stock_min: clearnc_core.ir.Point3 = clearnc_core.ir.Point3 { x: -40.0, y: -40.0, z: -50.0 },
+    pub stock_max: clearnc_core.ir.Point3 = clearnc_core.ir.Point3 { x: 40.0, y: 40.0, z: 0.0 },
+    pub nx: u64 = 0,
+    pub ny: u64 = 0,
+    pub nz: u64 = 0,
+    pub initial_voxels_b64: str = "",
+    pub final_voxels_b64: str = "",
+    pub initial_solid_voxels: u64 = 0,
+    pub final_solid_voxels: u64 = 0,
+    pub removed_volume_mm3: f64 = 0.0,
+    pub kinematics: str = "trunnion_ac",
+    pub fixture: Mill5FixtureInfo = Mill5FixtureInfo {},
+    pub work_planes: Vec<Mill5WorkPlaneInfo> = [],
+    pub step_snapshots: Vec<Mill5StepSnapshot> = [],
+}
+
+/// One 5-axis collision or physics warning emitted by `simulate_mill5`.
+@derive(Eq, Show, std.Json)
+pub struct Mill5Collision {
+    pub code: str,
+    pub kind: str,
+    pub message: str,
+    pub setup_index: u64,
+    pub setup_title: str,
+    pub step_index: u64,
+    pub step_title: str,
+    pub move_index: u64,
+    pub source_line: u64,
+    @std.Json(omit_empty: true)
+    pub tool_name: Option<str> = .None,
+    pub x: f64 = 0.0,
+    pub y: f64 = 0.0,
+    pub z: f64 = 0.0,
+}
+
+/// One simulated 5-axis motion segment for playback and auditing.
+@derive(Eq, Show, std.Json)
+pub struct Mill5Segment {
+    pub index: u64,
+    pub kind: str,
+    pub setup_index: u64,
+    pub step_index: u64,
+    pub step_title: str,
+    pub op_kind: str,
+    @std.Json(omit_empty: true)
+    pub tool_name: Option<str> = .None,
+    pub source_line: u64 = 0,
+    @std.Json(omit_empty: true)
+    pub gcode_line: Option<u64> = .None,
+    pub from: clearnc_core.ir.Point3 = clearnc_core.ir.Point3 {},
+    pub to: clearnc_core.ir.Point3 = clearnc_core.ir.Point3 {},
+    pub collision: bool = false,
+    pub from_tool_axis: clearnc_core.ir.Point3 = clearnc_core.ir.Point3 { x: 0.0, y: 0.0, z: 1.0 },
+    pub tool_axis: clearnc_core.ir.Point3 = clearnc_core.ir.Point3 { x: 0.0, y: 0.0, z: 1.0 },
+    pub rotary_deg: clearnc_core.ir.Point3 = clearnc_core.ir.Point3 {},
+    @std.Json(omit_empty: true)
+    pub work_plane: Option<str> = .None,
+}
+
+priv fn max_u64(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+priv fn min_u64(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+priv fn clamp_u64(x: u64, lo: u64, hi: u64) -> u64 { min_u64(max_u64(x, lo), hi) }
+priv fn max_i64(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+priv fn min_i64(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+priv fn or_opt_f64(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    match a { .Some(v) => .Some(v), .None => b }
+}
+priv fn or_opt_str(a: Option<str>, b: Option<str>) -> Option<str> {
+    match a { .Some(v) => .Some(v.clone()), .None => b.clone() }
+}
+priv fn pt3(a: [f64; 3]) -> clearnc_core.ir.Point3 {
+    clearnc_core.ir.Point3.new(a[0], a[1], a[2])
+}
+
+/// Complete simulation output for one 5-axis setup.
+@derive(Eq, Show, std.Json)
+pub struct Mill5SetupResult {
+    pub setup_index: u64,
+    pub title: str,
+    pub orientation: str,
+    pub collisions: Vec<Mill5Collision> = [],
+    pub warnings: Vec<Mill5Collision> = [],
+    pub segments: Vec<Mill5Segment> = [],
+    pub data: Mill5SimData = Mill5SimData {},
+}
+
+/// Encodes bit-packed 3D voxel bytes as standard Base64.
+pub fn encode_voxels_bitpacked_b64(bits: [u8]) -> str {
+    clearnc_core.volumetric_mill3.encode_base64(bits)
+}
+
+/// Decodes Base64 bit-packed 3D voxel bytes.
+pub fn decode_voxels_bitpacked_b64(b64: str) -> Vec<u8> {
+    clearnc_core.volumetric_mill3.decode_base64(b64)
+}
+
+/// Builds an orthonormal right-handed work-plane basis `(u, v, w)` for ClearNC `(A, B, C)` degrees:
+/// `R = Rz(C) * Ry(B) * Rx(A)`.
+pub fn work_plane_basis_5x(
+    tilt_a_deg: f64,
+    tilt_b_deg: f64,
+    rotate_c_deg: f64,
+) -> ([f64; 3], [f64; 3], [f64; 3]) {
+    let d2r = std.f64.PI / 180.0
+    let a = tilt_a_deg * d2r
+    let b = tilt_b_deg * d2r
+    let c = rotate_c_deg * d2r
+    let sa = a.sin()
+    let ca = a.cos()
+    let sb = b.sin()
+    let cb = b.cos()
+    let sc = c.sin()
+    let cc = c.cos()
+
+    let u = rot_abc(1.0, 0.0, 0.0, sa, ca, sb, cb, sc, cc)
+    let v = rot_abc(0.0, 1.0, 0.0, sa, ca, sb, cb, sc, cc)
+    let w = rot_abc(0.0, 0.0, 1.0, sa, ca, sb, cb, sc, cc)
+    (u, v, w)
+}
+
+priv fn rot_abc(
+    lx: f64,
+    ly: f64,
+    lz: f64,
+    sa: f64,
+    ca: f64,
+    sb: f64,
+    cb: f64,
+    sc: f64,
+    cc: f64,
+) -> [f64; 3] {
+    let x1 = lx
+    let y1 = ly * ca - lz * sa
+    let z1 = ly * sa + lz * ca
+    let x2 = x1 * cb + z1 * sb
+    let y2 = y1
+    let z2 = -x1 * sb + z1 * cb
+    let gx = x2 * cc - y2 * sc
+    let gy = x2 * sc + y2 * cc
+    let gz = z2
+    [clean_zero(gx), clean_zero(gy), clean_zero(gz)]
+}
+
+/// Builds an orthonormal basis `(u, v, w)` from `G68.2 I J K` Z-X-Z Euler angles:
+/// `R = Rz(I) * Rx(J) * Rz(K)`.
+pub fn basis_from_euler_zxz(
+    i_deg: f64,
+    j_deg: f64,
+    k_deg: f64,
+) -> ([f64; 3], [f64; 3], [f64; 3]) {
+    let d2r = std.f64.PI / 180.0
+    let si = (i_deg * d2r).sin()
+    let ci = (i_deg * d2r).cos()
+    let sj = (j_deg * d2r).sin()
+    let cj = (j_deg * d2r).cos()
+    let sk = (k_deg * d2r).sin()
+    let ck = (k_deg * d2r).cos()
+    let u: [f64; 3] = [
+        clean_zero(ci * ck - si * cj * sk),
+        clean_zero(si * ck + ci * cj * sk),
+        clean_zero(sj * sk),
+    ]
+    let v: [f64; 3] = [
+        clean_zero(-ci * sk - si * cj * ck),
+        clean_zero(-si * sk + ci * cj * ck),
+        clean_zero(sj * ck),
+    ]
+    let w: [f64; 3] = [
+        clean_zero(si * sj),
+        clean_zero(-ci * sj),
+        clean_zero(cj),
+    ]
+    (u, v, w)
+}
+
+priv fn clean_zero(v: f64) -> f64 {
+    if v.abs() < 1e-12 { 0.0 } else { v }
+}
+
+priv fn r2(v: f64) -> f64 {
+    let x = (v * 100.0).round() / 100.0
+    if x == 0.0 { 0.0 } else { x }
+}
+
+priv fn r4(v: f64) -> f64 {
+    let x = (v * 10000.0).round() / 10000.0
+    if x == 0.0 { 0.0 } else { x }
+}
+
+pub fn v3_add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+pub fn v3_sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+pub fn v3_scale(a: [f64; 3], s: f64) -> [f64; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+pub fn v3_dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+pub fn v3_cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+pub fn v3_len(a: [f64; 3]) -> f64 {
+    v3_dot(a, a).sqrt()
+}
+
+pub fn v3_norm(a: [f64; 3]) -> [f64; 3] {
+    let l = v3_len(a)
+    if l > 1e-12 {
+        [a[0] / l, a[1] / l, a[2] / l]
+    } else {
+        [0.0, 0.0, 1.0]
+    }
+}
+
+pub fn v3_lerp(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] {
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+    ]
+}
+
+/// Builds an orthonormal pair `(bx, by)` perpendicular to unit vector `n`.
+pub fn ortho_basis(n: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+    let ref_v: [f64; 3] = if n[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] }
+    let u = v3_norm(v3_cross(ref_v, n))
+    let v = v3_cross(n, u)
+    (u, v)
+}
+
+/// Full 5-axis tool + shank + stepped holder assembly envelope.
+@derive(Eq, Show)
+pub struct ToolAssembly5 {
+    pub radius: f64,
+    pub shank_radius: f64,
+    pub flute_len: f64,
+    pub reach: f64,
+    pub holder_radius: f64,
+    pub holder_len: f64,
+    pub tip_shape: clearnc_core.volumetric_mill3.TipShape,
+}
+
+priv fn map_f64(m: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<f64> {
+    let .Some(v) = m.get_view(key) else { return .None }
+    v.as_f64()
+}
+
+priv fn map_str(m: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<str> {
+    let .Some(v) = m.get_view(key) else { return .None }
+    v.as_str()
+}
+
+pub fn ToolAssembly5.from_tool_def(tdef_opt: Option<clearnc_core.ir.ToolDef>) -> ToolAssembly5 {
+    let dia = match tdef_opt {
+        .Some(td) => {
+            let d_opt = or_opt_f64(or_opt_f64(map_f64(td.fields, "dia"), map_f64(td.fields, "stylus_dia")), map_f64(td.fields, "tip_dia"))
+            (d_opt ?? 10.0).max(1.0)
+        }
+        .None => 10.0,
+    }
+    let radius = dia * 0.5
+    let shank_dia = match tdef_opt {
+        .Some(td) => (map_f64(td.fields, "shank_dia") ?? dia).max(1.0),
+        .None => dia,
+    }
+    let flute_len = match tdef_opt {
+        .Some(td) => (map_f64(td.fields, "flute_len") ?? (dia * 2.5).clamp(14.0, 45.0)).max(2.0),
+        .None => (dia * 2.5).clamp(14.0, 45.0),
+    }
+    let holder_len = match tdef_opt {
+        .Some(td) => (map_f64(td.fields, "holder_len") ?? 45.0).max(10.0),
+        .None => 45.0,
+    }
+    let reach = match tdef_opt {
+        .Some(td) => {
+            let r = or_opt_f64(or_opt_f64(map_f64(td.fields, "reach"), map_f64(td.fields, "max_depth")), map_f64(td.fields, "max_reach"))
+            match r {
+                .Some(rv) => rv.max(flute_len),
+                .None => match map_f64(td.fields, "gauge_len") {
+                    .Some(g) => (g - holder_len).max(flute_len + 4.0),
+                    .None => (flute_len + 14.0).max(28.0),
+                },
+            }
+        }
+        .None => (flute_len + 14.0).max(28.0),
+    }
+    let holder_dia = match tdef_opt {
+        .Some(td) => (map_f64(td.fields, "holder_dia") ?? (dia * 2.8).clamp(32.0, 56.0)).max(shank_dia),
+        .None => (dia * 2.8).clamp(32.0, 56.0).max(shank_dia),
+    }
+    let tip_shape: clearnc_core.volumetric_mill3.TipShape = match tdef_opt {
+        .Some(td) => clearnc_core.volumetric_mill3.TipShape.from_tool_fields(.Some(td.fields.clone()), radius),
+        .None => .Flat,
+    }
+    ToolAssembly5 {
+        radius,
+        shank_radius: shank_dia * 0.5,
+        flute_len,
+        reach,
+        holder_radius: holder_dia * 0.5,
+        holder_len,
+        tip_shape,
+    }
+}
+
+/// Per-segment 3D voxel removal and cutting engagement statistics (`CNC-SIM04` & `CNC-SIM05`).
+@derive(Default, Eq, Show)
+pub struct CarveStats3D {
+    pub cells_cut: u64 = 0,
+    pub removed_vol_mm3: f64 = 0.0,
+    pub max_ap_mm: f64 = 0.0,
+    pub min_perp_mm: f64 = 0.0,
+    pub max_perp_mm: f64 = 0.0,
+    pub has_perp: bool = false,
+    pub plunge_solid_cells: u64 = 0,
+    pub plunge_core_solid_cells: u64 = 0,
+    pub center_cell_solid: bool = false,
+    pub max_plunge_overcut_mm: f64 = 0.0,
+}
+
+pub fn CarveStats3D.actual_ae_mm(s: CarveStats3D, tool_r: f64) -> f64 {
+    if s.has_perp {
+        (s.max_perp_mm - s.min_perp_mm).clamp(0.0, 2.0 * tool_r)
+    } else {
+        0.0
+    }
+}
+
+pub fn CarveStats3D.merge(mut s: CarveStats3D, other: CarveStats3D) {
+    s.cells_cut += other.cells_cut
+    s.removed_vol_mm3 += other.removed_vol_mm3
+    if other.max_ap_mm > s.max_ap_mm { s.max_ap_mm = other.max_ap_mm }
+    if other.has_perp {
+        if !s.has_perp {
+            s.min_perp_mm = other.min_perp_mm
+            s.max_perp_mm = other.max_perp_mm
+            s.has_perp = true
+        } else {
+            if other.min_perp_mm < s.min_perp_mm { s.min_perp_mm = other.min_perp_mm }
+            if other.max_perp_mm > s.max_perp_mm { s.max_perp_mm = other.max_perp_mm }
+        }
+    }
+    s.plunge_solid_cells += other.plunge_solid_cells
+    s.plunge_core_solid_cells += other.plunge_core_solid_cells
+    if other.center_cell_solid { s.center_cell_solid = true }
+    if other.max_plunge_overcut_mm > s.max_plunge_overcut_mm {
+        s.max_plunge_overcut_mm = other.max_plunge_overcut_mm
+    }
+}
+
+/// Planned radial/axial engagement envelope extracted from expanded operations.
+@derive(Copy, Eq, Show)
+pub struct PlannedEngagement {
+    pub ae_mm: f64,
+    pub ap_mm: f64,
+    pub allows_opening_slot: bool,
+}
+
+/// Extracts planned `(ae_mm, ap_mm)` lookup maps keyed by `"<step>:<line>"` and `"<step>:<op_kind>"`.
+pub fn build_planned_engagement_maps(
+    prog: clearnc_core.ir.ExpandedProgram,
+    exp_setup: clearnc_core.ir.ExpandedSetup,
+) -> (Map<str, PlannedEngagement>, Map<str, PlannedEngagement>) {
+    let by_line: Map<str, PlannedEngagement> = Map.new()
+    let by_step_op: Map<str, PlannedEngagement> = Map.new()
+
+    for st in exp_setup.steps {
+        for op in st.ops {
+            let is_mill_eng = match op.kind {
+                "face_mill" | "pocket" | "rest_pocket" | "profile_outside"
+                | "profile_inside" | "adaptive" | "level_rough" | "flat" => true,
+                _ => false,
+            }
+            if !is_mill_eng { continue }
+
+            let tname = map_str(op.fields, "tool") ?? ""
+            let tdia = if prog.tools.get_view(tname) is .Some(td) {
+                (map_f64(td.fields, "dia") ?? 10.0).max(1.0)
+            } else {
+                10.0
+            }
+
+            let ap_mm = match map_f64(op.fields, "step_down") {
+                .Some(sd) => sd.max(0.1),
+                .None => if op.kind == "face_mill" {
+                    let fz = map_f64(op.fields, "from_z") ?? 1.0
+                    let tz = map_f64(op.fields, "to_z") ?? 0.0
+                    (fz - tz).abs().clamp(0.1, 2.0)
+                } else {
+                    let zt = map_f64(op.fields, "z_top") ?? 0.0
+                    let zb_opt: Option<f64> = match map_f64(op.fields, "z_bottom") {
+                        .Some(zb) => .Some(zb),
+                        .None => match map_f64(op.fields, "depth") {
+                            .Some(d) => .Some(zt - d.abs()),
+                            .None => .None,
+                        },
+                    }
+                    match zb_opt {
+                        .Some(zb) => (zt - zb).abs().max(0.1),
+                        .None => (tdia * 0.25).clamp(0.5, 4.0),
+                    }
+                },
+            }
+
+            let ae_mm = if op.fields.get_view("step_over") is .Some(so_v) {
+                if so_v.as_qty() is .Some(q) {
+                    if q.dimension == .Percent {
+                        (tdia * q.value / 100.0).clamp(0.2, tdia)
+                    } else if q.dimension == .Length {
+                        q.value.clamp(0.2, tdia)
+                    } else if q.value > tdia && q.value <= 100.0 {
+                        (tdia * q.value / 100.0).clamp(0.2, tdia)
+                    } else {
+                        q.value.clamp(0.2, tdia)
+                    }
+                } else {
+                    tdia * 0.55
+                }
+            } else {
+                match op.kind {
+                    "face_mill" => {
+                        let max_so_pct = if prog.tools.get_view(tname) is .Some(td) {
+                            (map_f64(td.fields, "max_step_over") ?? 75.0).clamp(25.0, 95.0)
+                        } else {
+                            75.0
+                        }
+                        tdia * (max_so_pct / 100.0)
+                    }
+                    "pocket" | "level_rough" => tdia * 0.55,
+                    "rest_pocket" | "adaptive" => tdia * 0.45,
+                    _ => tdia,
+                }
+            }
+
+            let allows_opening_slot = match op.kind {
+                "pocket" | "rest_pocket" | "level_rough" | "adaptive" | "face_mill" => true,
+                _ => false,
+            }
+
+            let eng = PlannedEngagement {
+                ae_mm: ae_mm.max(0.25),
+                ap_mm: ap_mm.max(0.15),
+                allows_opening_slot,
+            }
+            by_line.insert("${st.index}:${op.span.line}", eng)
+            let skey = "${st.index}:${op.kind}"
+            if !by_step_op.contains(skey) {
+                by_step_op.insert(skey, eng)
+            }
+        }
+    }
+
+    (by_line, by_step_op)
+}
+
+/// Evaluates `CNC-SIM04` (illegal vertical axial plunge into uncut solid stock by a non-center-cutting tool).
+pub fn evaluate_sim04_illegal_plunge(
+    mv: clearnc_core.ir.Move,
+    cur_pos: [f64; 3],
+    next_pos: [f64; 3],
+    axis: [f64; 3],
+    tool_name: Option<str>,
+    tool_def: Option<clearnc_core.ir.ToolDef>,
+    stats: CarveStats3D,
+) -> Option<str> {
+    if mv.kind != "linear" || mv.meta.already_done {
+        return .None
+    }
+    match mv.op_kind {
+        "drill" | "peck_drill" | "spot_drill" | "center_drill"
+        | "tap" | "ream" | "bore" | "countersink" | "engrave" => return .None,
+        _ => {}
+    }
+
+    let delta = v3_sub(next_pos, cur_pos)
+    let v_ax = v3_dot(delta, axis)
+    let v_perp = v3_sub(delta, v3_scale(axis, v_ax))
+    let perp_d2 = v3_dot(v_perp, v_perp)
+    if perp_d2 >= 0.05 * 0.05 || v_ax >= -0.15 {
+        return .None
+    }
+
+    let tool_type_str = match tool_def {
+        .Some(td) => map_str(td.fields, "type") ?? "",
+        .None => "",
+    }
+    let explicit_cc: Option<bool> = match tool_def {
+        .Some(td) => if td.fields.get_view("center_cutting") is .Some(v) { v.as_bool() } else { .None },
+        .None => .None,
+    }
+    let is_drill_like = match tool_type_str {
+        "twist_drill" | "u_drill" | "indexable_drill" | "spot_drill" | "center_drill"
+        | "rigid_tap" | "tap" | "reamer" | "boring_bar" | "countersink" | "engraver" => true,
+        _ => false,
+    }
+    let is_non_cc = !is_drill_like && match explicit_cc {
+        .Some(false) => true,
+        .Some(true) => false,
+        .None => match tool_type_str {
+            "face_mill" | "t_slot_cutter" | "keyseat_cutter" | "t_slot" | "chamfer_mill" => true,
+            _ => false,
+        },
+    }
+    if !is_non_cc { return .None }
+
+    let min_plunge_depth = if tool_type_str == "chamfer_mill" { 0.50 } else { 0.15 }
+    let requires_core_solid = match tool_type_str {
+        "face_mill" | "t_slot_cutter" | "keyseat_cutter" | "t_slot" => false,
+        _ => true,
+    }
+    let min_vol = if tool_type_str == "chamfer_mill" { 1.0 } else { 0.05 }
+    let is_edge_break = mv.op_kind == "edge_break" && tool_type_str == "chamfer_mill"
+    let core_ok = if tool_type_str == "chamfer_mill" {
+        stats.center_cell_solid
+    } else {
+        !requires_core_solid || stats.plunge_core_solid_cells > 0
+    }
+
+    if !is_edge_break
+        && core_ok
+        && stats.plunge_solid_cells > 0
+        && stats.removed_vol_mm3 > min_vol
+        && stats.max_plunge_overcut_mm > min_plunge_depth
+    {
+        let tlabel = if tool_type_str.is_empty() { "tool" } else { tool_type_str }
+        let tname = tool_name ?? "tool"
+        let depth_s = std.text.fmt_f64_fixed(stats.max_plunge_overcut_mm, 2)
+        let vol_s = std.text.fmt_f64_fixed(stats.removed_vol_mm3, 1)
+        let xs = std.text.fmt_f64_fixed(next_pos[0], 1)
+        let ys = std.text.fmt_f64_fixed(next_pos[1], 1)
+        let zs = std.text.fmt_f64_fixed(next_pos[2], 2)
+        .Some("Illegal vertical axial plunge into uncut solid stock: non-center-cutting ${tlabel} '${tname}' plunged ${depth_s}mm into solid material (removed ${vol_s}mm^3) at (${xs}, ${ys}, ${zs})mm.")
+    } else {
+        .None
+    }
+}
+
+/// Evaluates `CNC-SIM05` (unplanned cutting engagement spike `> 1.6x` planned) for an indexed 3+2 planar cut.
+pub fn evaluate_sim05_engagement_spike(
+    mv: clearnc_core.ir.Move,
+    cur_pos: [f64; 3],
+    next_pos: [f64; 3],
+    axis: [f64; 3],
+    tool_name: Option<str>,
+    stats: CarveStats3D,
+    move_peak_ae: f64,
+    move_peak_ap: f64,
+    planned_eng_by_line: Map<str, PlannedEngagement>,
+    planned_eng_by_step_op: Map<str, PlannedEngagement>,
+) -> Option<str> {
+    let is_cut = mv.kind == "linear" || mv.kind == "arc_cw" || mv.kind == "arc_ccw"
+    if !is_cut || mv.meta.already_done || stats.cells_cut < 3 {
+        return .None
+    }
+    match mv.op_kind {
+        "slot" | "t_slot" | "drill" | "peck_drill" | "spot_drill" | "center_drill"
+        | "tap" | "ream" | "bore" | "countersink" | "edge_break" | "engrave" | "thread_mill" => return .None,
+        _ => {}
+    }
+
+    let delta = v3_sub(next_pos, cur_pos)
+    let v_ax = v3_dot(delta, axis)
+    if v_ax.abs() > 0.05 { return .None }
+    let perp_len = v3_len(v3_sub(delta, v3_scale(axis, v_ax)))
+    let is_arc_mv = mv.kind == "arc_cw" || mv.kind == "arc_ccw"
+    if !is_arc_mv && perp_len <= 0.5 { return .None }
+
+    let lkey = "${mv.step_index}:${mv.source_line}"
+    let skey = "${mv.step_index}:${mv.op_kind}"
+    let planned_opt: Option<PlannedEngagement> = if planned_eng_by_line.get_view(lkey) is .Some(p) {
+        .Some(PlannedEngagement { ae_mm: p.ae_mm, ap_mm: p.ap_mm, allows_opening_slot: p.allows_opening_slot })
+    } else if planned_eng_by_step_op.get_view(skey) is .Some(p) {
+        .Some(PlannedEngagement { ae_mm: p.ae_mm, ap_mm: p.ap_mm, allows_opening_slot: p.allows_opening_slot })
+    } else {
+        .None
+    }
+    let .Some(planned) = planned_opt else { return .None }
+
+    let actual_ap = move_peak_ap.max(stats.max_ap_mm)
+    let actual_ae = move_peak_ae
+    let planned_area = (planned.ae_mm * planned.ap_mm).max(0.1)
+    let actual_area = actual_ae * actual_ap
+    let is_nominal_opening_slot = planned.allows_opening_slot && actual_ap <= planned.ap_mm * 1.20 + 0.15
+
+    if !is_nominal_opening_slot && actual_ap > 0.35 && actual_ae > 0.5 && actual_area > 1.6 * planned_area {
+        let ratio = actual_area / planned_area
+        let tname = tool_name ?? "tool"
+        let rs = std.text.fmt_f64_fixed(ratio, 2)
+        let aes = std.text.fmt_f64_fixed(actual_ae, 2)
+        let aps = std.text.fmt_f64_fixed(actual_ap, 2)
+        let aas = std.text.fmt_f64_fixed(actual_area, 2)
+        let paes = std.text.fmt_f64_fixed(planned.ae_mm, 2)
+        let paps = std.text.fmt_f64_fixed(planned.ap_mm, 2)
+        let pas = std.text.fmt_f64_fixed(planned_area, 2)
+        let xs = std.text.fmt_f64_fixed(next_pos[0], 1)
+        let ys = std.text.fmt_f64_fixed(next_pos[1], 1)
+        let zs = std.text.fmt_f64_fixed(next_pos[2], 2)
+        .Some("Unplanned cutting engagement spike (${rs}x planned): '${tname}' saw actual ae=${aes}mm x ap=${aps}mm (${aas}mm^2) vs planned ae=${paes}mm x ap=${paps}mm (${pas}mm^2) at (${xs}, ${ys}, ${zs})mm.")
+    } else {
+        .None
+    }
+}
+
+/// Bit-packed 3D voxel grid for 5-axis material removal and collision queries.
+@derive(Eq, Show)
+pub struct VoxelGrid5 {
+    pub stock_min: [f64; 3],
+    pub stock_max: [f64; 3],
+    pub nx: u64,
+    pub ny: u64,
+    pub nz: u64,
+    pub dx: f64,
+    pub dy: f64,
+    pub dz: f64,
+    pub inv_dx: f64,
+    pub inv_dy: f64,
+    pub inv_dz: f64,
+    pub cell_max: f64,
+    pub bits: Vec<u8>,
+}
+
+priv fn div_ceil_u64(a: u64, b: u64) -> u64 {
+    if a == 0 { 0 } else { (a + b - 1) / b }
+}
+
+/// Creates a proportional isotropic 3D voxel grid for `"standard"` (44), `"high"` (60), or `"ultra"` (76).
+pub fn VoxelGrid5.new(stock_min: [f64; 3], stock_max: [f64; 3], resolution: str) -> VoxelGrid5 {
+    let max_n: u64 = match resolution {
+        "standard" | "low" | "fast" => 44,
+        "ultra" | "max" => 76,
+        _ => 60,
+    }
+    VoxelGrid5.new_with_max_axis(stock_min, stock_max, max_n)
+}
+
+pub fn VoxelGrid5.new_with_max_axis(
+    stock_min: [f64; 3],
+    stock_max: [f64; 3],
+    max_axis: u64,
+) -> VoxelGrid5 {
+    let cap = max_u64(max_axis, 8)
+    let sx = (stock_max[0] - stock_min[0]).max(1.0)
+    let sy = (stock_max[1] - stock_min[1]).max(1.0)
+    let sz = (stock_max[2] - stock_min[2]).max(1.0)
+    let max_span = sx.max(sy).max(sz)
+    let target_cell = max_span / cap.to_f64()
+
+    let nx = clamp_u64((sx / target_cell).round().to_u64(), 8, cap)
+    let ny = clamp_u64((sy / target_cell).round().to_u64(), 8, cap)
+    let nz = clamp_u64((sz / target_cell).round().to_u64(), 8, cap)
+
+    let dx = sx / nx.to_f64()
+    let dy = sy / ny.to_f64()
+    let dz = sz / nz.to_f64()
+    let total = nx * ny * nz
+    let nbytes = div_ceil_u64(total, 8)
+    let bits: Vec<u8> = Vec.with_capacity(nbytes)
+    for _ in 0..nbytes { bits.push(0u8) }
+
+    VoxelGrid5 {
+        stock_min,
+        stock_max,
+        nx,
+        ny,
+        nz,
+        dx,
+        dy,
+        dz,
+        inv_dx: 1.0 / dx,
+        inv_dy: 1.0 / dy,
+        inv_dz: 1.0 / dz,
+        cell_max: dx.max(dy).max(dz),
+        bits,
+    }
+}
+
+pub fn VoxelGrid5.idx(g: VoxelGrid5, ix: u64, iy: u64, iz: u64) -> u64 {
+    (iz * g.ny + iy) * g.nx + ix
+}
+
+pub fn VoxelGrid5.get_idx(g: VoxelGrid5, idx: u64) -> bool {
+    (g.bits[idx >> 3] & (1u8 << (idx & 7).to_u8())) != 0
+}
+
+pub fn VoxelGrid5.set_idx(mut g: VoxelGrid5, idx: u64) {
+    g.bits[idx >> 3] = g.bits[idx >> 3] | (1u8 << (idx & 7).to_u8())
+}
+
+pub fn VoxelGrid5.clear_idx(mut g: VoxelGrid5, idx: u64) {
+    g.bits[idx >> 3] = g.bits[idx >> 3] & (~(1u8 << (idx & 7).to_u8()))
+}
+
+pub fn VoxelGrid5.solid_count(g: VoxelGrid5) -> u64 {
+    let total: u64 = 0
+    for b in g.bits {
+        total += std.u8.popcount(b).to_u64()
+    }
+    total
+}
+
+pub fn VoxelGrid5.voxel_volume_mm3(g: VoxelGrid5) -> f64 {
+    g.dx * g.dy * g.dz
+}
+
+pub fn VoxelGrid5.is_point_occupied(g: VoxelGrid5, p: [f64; 3]) -> bool {
+    if p[0] < g.stock_min[0] || p[0] >= g.stock_max[0]
+        || p[1] < g.stock_min[1] || p[1] >= g.stock_max[1]
+        || p[2] < g.stock_min[2] || p[2] >= g.stock_max[2]
+    {
+        return false
+    }
+    let ix = ((p[0] - g.stock_min[0]) * g.inv_dx).floor().to_i64()
+    let iy = ((p[1] - g.stock_min[1]) * g.inv_dy).floor().to_i64()
+    let iz = ((p[2] - g.stock_min[2]) * g.inv_dz).floor().to_i64()
+    if ix < 0 || iy < 0 || iz < 0
+        || ix >= g.nx.to_i64()
+        || iy >= g.ny.to_i64()
+        || iz >= g.nz.to_i64()
+    {
+        return false
+    }
+    g.get_idx(g.idx(ix.to_u64(), iy.to_u64(), iz.to_u64()))
+}
+
+pub fn VoxelGrid5.encode_b64(g: VoxelGrid5) -> str {
+    encode_voxels_bitpacked_b64(g.bits.view_of())
+}
+
+priv fn vg5_clamp_aabb(
+    g: VoxelGrid5,
+    bmin: [f64; 3],
+    bmax: [f64; 3],
+) -> Option<([u64; 3], [u64; 3])> {
+    if bmax[0] < g.stock_min[0] || bmin[0] > g.stock_max[0]
+        || bmax[1] < g.stock_min[1] || bmin[1] > g.stock_max[1]
+        || bmax[2] < g.stock_min[2] || bmin[2] > g.stock_max[2]
+    {
+        return .None
+    }
+    let ix0 = max_i64(((bmin[0] - g.stock_min[0]) * g.inv_dx).floor().to_i64(), 0)
+    let ix1 = min_i64(((bmax[0] - g.stock_min[0]) * g.inv_dx).ceil().to_i64(), g.nx.to_i64() - 1)
+    let iy0 = max_i64(((bmin[1] - g.stock_min[1]) * g.inv_dy).floor().to_i64(), 0)
+    let iy1 = min_i64(((bmax[1] - g.stock_min[1]) * g.inv_dy).ceil().to_i64(), g.ny.to_i64() - 1)
+    let iz0 = max_i64(((bmin[2] - g.stock_min[2]) * g.inv_dz).floor().to_i64(), 0)
+    let iz1 = min_i64(((bmax[2] - g.stock_min[2]) * g.inv_dz).ceil().to_i64(), g.nz.to_i64() - 1)
+    if ix1 < ix0 || iy1 < iy0 || iz1 < iz0 { return .None }
+    .Some(([ix0.to_u64(), iy0.to_u64(), iz0.to_u64()], [ix1.to_u64(), iy1.to_u64(), iz1.to_u64()]))
+}
+
+/// Analytical 3D oriented-cylinder sweep with fixed unit tool axis `u`.
+pub fn VoxelGrid5.carve_fixed_axis_segment(
+    mut g: VoxelGrid5,
+    p0: [f64; 3],
+    p1: [f64; 3],
+    u: [f64; 3],
+    tool_r: f64,
+    flute_len: f64,
+    tip_shape: clearnc_core.volumetric_mill3.TipShape,
+) -> CarveStats3D {
+    let stats = CarveStats3D {}
+    let eff_r = tool_r + 0.06
+    let eff_r2 = eff_r * eff_r
+    let top0 = v3_add(p0, v3_scale(u, flute_len))
+    let top1 = v3_add(p1, v3_scale(u, flute_len))
+
+    let bmin: [f64; 3] = [
+        p0[0].min(p1[0]).min(top0[0]).min(top1[0]) - eff_r,
+        p0[1].min(p1[1]).min(top0[1]).min(top1[1]) - eff_r,
+        p0[2].min(p1[2]).min(top0[2]).min(top1[2]) - eff_r,
+    ]
+    let bmax: [f64; 3] = [
+        p0[0].max(p1[0]).max(top0[0]).max(top1[0]) + eff_r,
+        p0[1].max(p1[1]).max(top0[1]).max(top1[1]) + eff_r,
+        p0[2].max(p1[2]).max(top0[2]).max(top1[2]) + eff_r,
+    ]
+    let .Some((lo, hi)) = vg5_clamp_aabb(g, bmin, bmax) else { return stats }
+
+    let mv_vec = v3_sub(p1, p0)
+    let v_ax = v3_dot(mv_vec, u)
+    let v_perp = v3_sub(mv_vec, v3_scale(u, v_ax))
+    let v_perp_len2 = v3_dot(v_perp, v_perp)
+
+    let h_eps = 0.06
+    let pure_axial = v_perp_len2 < 1e-8
+    let p_lo = if v_ax < 0.0 { p1 } else { p0 }
+    let extra_h = v_ax.abs()
+    let inv_v_perp_len2 = if pure_axial { 0.0 } else { 1.0 / v_perp_len2 }
+    let is_axial_plunge = v_ax < -0.15 && v_perp_len2 < 0.05 * 0.05
+    let cell_u = u[0].abs() * g.dx + u[1].abs() * g.dy + u[2].abs() * g.dz
+    let voxel_vol = g.dx * g.dy * g.dz
+    let core_r = (0.35 * tool_r).max(0.65 * g.cell_max)
+    let core_r2 = core_r * core_r
+
+    if is_axial_plunge {
+        let ray_step = (g.cell_max * 0.4).clamp(0.2, 0.7)
+        let n_ray = clamp_u64((extra_h / ray_step).ceil().to_u64(), 1, 32)
+        for k in 0..=n_ray {
+            let h_t = extra_h * k.to_f64() / n_ray.to_f64()
+            if g.is_point_occupied(v3_add(p1, v3_scale(u, h_t))) {
+                stats.center_cell_solid = true
+                break
+            }
+        }
+    }
+
+    let lat: [f64; 3] = if pure_axial {
+        [0.0, 0.0, 0.0]
+    } else {
+        let fwd = v3_scale(v_perp, inv_v_perp_len2.sqrt())
+        v3_cross(u, fwd)
+    }
+
+    for iz in lo[2]..=hi[2] {
+        let cz = g.stock_min[2] + (iz.to_f64() + 0.5) * g.dz
+        let z_off = iz * g.ny * g.nx
+        for iy in lo[1]..=hi[1] {
+            let cy = g.stock_min[1] + (iy.to_f64() + 0.5) * g.dy
+            let yz_off = z_off + iy * g.nx
+            for ix in lo[0]..=hi[0] {
+                let idx = yz_off + ix
+                if !g.get_idx(idx) { continue }
+                let cx = g.stock_min[0] + (ix.to_f64() + 0.5) * g.dx
+                let q: [f64; 3] = [cx, cy, cz]
+
+                if pure_axial {
+                    let d = v3_sub(q, p_lo)
+                    let h = v3_dot(d, u)
+                    if h > flute_len + extra_h + h_eps || h < -h_eps { continue }
+                    let r2 = (v3_dot(d, d) - h * h).max(0.0)
+                    if r2 <= eff_r2 {
+                        let r = r2.sqrt().min(tool_r)
+                        if h >= tip_shape.h_at_radius(r) - h_eps {
+                            g.clear_idx(idx)
+                            stats.cells_cut += 1
+                            stats.removed_vol_mm3 += voxel_vol
+                            if is_axial_plunge && h >= -h_eps && h <= extra_h + 0.5 * cell_u {
+                                let overcut = (h + 0.5 * cell_u).min(extra_h)
+                                if overcut > 0.10 {
+                                    stats.plunge_solid_cells += 1
+                                    if overcut > stats.max_plunge_overcut_mm {
+                                        stats.max_plunge_overcut_mm = overcut
+                                    }
+                                    if r2 <= core_r2 {
+                                        stats.plunge_core_solid_cells += 1
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let w = v3_sub(q, p0)
+                    let w_u = v3_dot(w, u)
+                    let w_perp = v3_sub(w, v3_scale(u, w_u))
+                    let t_star = (v3_dot(w_perp, v_perp) * inv_v_perp_len2).clamp(0.0, 1.0)
+                    let d_perp = v3_sub(w_perp, v3_scale(v_perp, t_star))
+                    let r_min2 = v3_dot(d_perp, d_perp)
+                    if r_min2 > eff_r2 { continue }
+                    let (h_lo, h_hi) = if v_ax.abs() < 1e-6 {
+                        (w_u, w_u)
+                    } else {
+                        let half_dt = ((eff_r2 - r_min2).max(0.0) * inv_v_perp_len2).sqrt()
+                        let ta = (t_star - half_dt).clamp(0.0, 1.0)
+                        let tb = (t_star + half_dt).clamp(0.0, 1.0)
+                        let ha = w_u - ta * v_ax
+                        let hb = w_u - tb * v_ax
+                        (ha.min(hb), ha.max(hb))
+                    }
+                    if h_lo > flute_len + h_eps { continue }
+                    let r_min = r_min2.sqrt().min(tool_r)
+                    if h_hi >= tip_shape.h_at_radius(r_min) - h_eps {
+                        g.clear_idx(idx)
+                        stats.cells_cut += 1
+                        stats.removed_vol_mm3 += voxel_vol
+                        let cell_ap = (w_u - t_star * v_ax).max(0.0)
+                        if cell_ap > stats.max_ap_mm { stats.max_ap_mm = cell_ap }
+                        if cell_ap > 0.15 {
+                            let perp = v3_dot(d_perp, lat)
+                            if !stats.has_perp {
+                                stats.min_perp_mm = perp
+                                stats.max_perp_mm = perp
+                                stats.has_perp = true
+                            } else {
+                                if perp < stats.min_perp_mm { stats.min_perp_mm = perp }
+                                if perp > stats.max_perp_mm { stats.max_perp_mm = perp }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    stats
+}
+
+/// Sweeps a simultaneous 5-axis segment `(p0, u0) -> (p1, u1)` with adaptive sub-stepping.
+pub fn VoxelGrid5.carve_5axis_segment(
+    mut g: VoxelGrid5,
+    p0: [f64; 3],
+    p1: [f64; 3],
+    u0: [f64; 3],
+    u1: [f64; 3],
+    tool: ToolAssembly5,
+) -> CarveStats3D {
+    let dot_u = v3_dot(u0, u1).clamp(-1.0, 1.0)
+    if dot_u > 0.9998 {
+        return g.carve_fixed_axis_segment(p0, p1, u1, tool.radius, tool.flute_len, tool.tip_shape)
+    }
+    let ang = dot_u.acos()
+    let dist = v3_len(v3_sub(p1, p0))
+    let n_dist = (dist / (g.cell_max * 0.8).max(1.0)).ceil().to_u64()
+    let n_ang = (ang / 0.04).ceil().to_u64()
+    let subs = clamp_u64(max_u64(n_dist, n_ang), 2, 32)
+    let total = CarveStats3D {}
+    let prev_p = p0
+    for k in 1..=subs {
+        let t = k.to_f64() / subs.to_f64()
+        let t_mid = (k.to_f64() - 0.5) / subs.to_f64()
+        let next_p = v3_lerp(p0, p1, t)
+        let u_mid = v3_norm(v3_lerp(u0, u1, t_mid))
+        let sub = g.carve_fixed_axis_segment(prev_p, next_p, u_mid, tool.radius, tool.flute_len, tool.tip_shape)
+        total.merge(sub)
+        prev_p = next_p
+    }
+    total
+}
+
+/// Checks if an oriented disk at center `c`, normal `u`, radius `rad` hits any occupied 3D stock voxel.
+pub fn VoxelGrid5.disk_hits_stock(
+    g: VoxelGrid5,
+    c: [f64; 3],
+    u: [f64; 3],
+    rad: f64,
+) -> Option<[f64; 3]> {
+    if c[0] + rad < g.stock_min[0] || c[0] - rad > g.stock_max[0]
+        || c[1] + rad < g.stock_min[1] || c[1] - rad > g.stock_max[1]
+        || c[2] + rad < g.stock_min[2] || c[2] - rad > g.stock_max[2]
+    {
+        return .None
+    }
+    if g.is_point_occupied(c) { return .Some(c) }
+    if rad <= 0.15 { return .None }
+    let (bx, by) = ortho_basis(u)
+    let ring: [(f64, f64); 8] = [
+        (1.0, 0.0),
+        (0.70710678, 0.70710678),
+        (0.0, 1.0),
+        (-0.70710678, 0.70710678),
+        (-1.0, 0.0),
+        (-0.70710678, -0.70710678),
+        (0.0, -1.0),
+        (0.70710678, -0.70710678),
+    ]
+    for cs in ring {
+        let off = v3_add(v3_scale(bx, cs.0 * rad), v3_scale(by, cs.1 * rad))
+        let pt = v3_add(c, off)
+        if g.is_point_occupied(pt) { return .Some(pt) }
+    }
+    if rad > g.cell_max * 1.6 {
+        let mid_r = rad * 0.5
+        let inner: [(f64, f64); 4] = [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)]
+        for cs in inner {
+            let off = v3_add(v3_scale(bx, cs.0 * mid_r), v3_scale(by, cs.1 * mid_r))
+            let pt = v3_add(c, off)
+            if g.is_point_occupied(pt) { return .Some(pt) }
+        }
+    }
+    .None
+}
+
+/// Checks if an oriented cylinder segment (`h in [h_start..=h_end]` along `u` from `tip`)
+/// with radius `rad` hits any occupied 3D stock voxel.
+pub fn VoxelGrid5.cylinder_hits_stock(
+    g: VoxelGrid5,
+    tip: [f64; 3],
+    u: [f64; 3],
+    h_start: f64,
+    h_end: f64,
+    rad: f64,
+) -> Option<[f64; 3]> {
+    if h_end < h_start { return .None }
+    let p_a = v3_add(tip, v3_scale(u, h_start))
+    let p_b = v3_add(tip, v3_scale(u, h_end))
+    if p_a[0].max(p_b[0]) + rad < g.stock_min[0]
+        || p_a[0].min(p_b[0]) - rad > g.stock_max[0]
+        || p_a[1].max(p_b[1]) + rad < g.stock_min[1]
+        || p_a[1].min(p_b[1]) - rad > g.stock_max[1]
+        || p_a[2].max(p_b[2]) + rad < g.stock_min[2]
+        || p_a[2].min(p_b[2]) - rad > g.stock_max[2]
+    {
+        return .None
+    }
+    let span = h_end - h_start
+    let step = (g.cell_max * 0.9).clamp(0.8, 3.0)
+    let n = clamp_u64((span / step).ceil().to_u64(), 1, 32)
+    for i in 0..=n {
+        let h = h_start + span * i.to_f64() / n.to_f64()
+        let c = v3_add(tip, v3_scale(u, h))
+        if g.disk_hits_stock(c, u, rad) is .Some(hit) {
+            return .Some(hit)
+        }
+    }
+    .None
+}
+
+priv struct StockSpec5 {
+    form: str,
+    stock_min: [f64; 3],
+    stock_max: [f64; 3],
+    axis: u8,
+    od: f64,
+    id: f64,
+    dovetail_height: f64,
+    dovetail_angle_deg: f64,
+    dovetail_neck_half_y: f64,
+    is_cylindrical: bool,
+}
+
+priv fn infer_stock_spec5(
+    prog: clearnc_core.ir.ExpandedProgram,
+    exp_setup: clearnc_core.ir.ExpandedSetup,
+    sm: clearnc_core.ir.SetupMotion,
+) -> StockSpec5 {
+    let raw_form = map_str(prog.stock, "form") ?? ""
+    let form = match raw_form {
+        "tube" | "pipe" | "hollow_cylinder" => "tube",
+        "cylinder" | "round" | "rod" => "cylinder",
+        "dovetail_block" | "dovetail" => "dovetail_block",
+        "near_net_shape" | "near_net" | "from_program" | "casting" | "forging" => "near_net_shape",
+        "block" | "bar" | "plate" => "block",
+        _ => if prog.stock.contains("od") && prog.stock.contains("id") {
+            "tube"
+        } else if prog.stock.contains("dovetail_height") {
+            "dovetail_block"
+        } else if prog.stock.contains("dia") {
+            "cylinder"
+        } else {
+            "block"
+        },
+    }
+
+    let axis_str = map_str(prog.stock, "axis") ?? "z"
+    let axis: u8 = if axis_str == "x" || axis_str == "X" {
+        'x'
+    } else if axis_str == "y" || axis_str == "Y" {
+        'y'
+    } else {
+        'z'
+    }
+
+    let allowance = (map_f64(prog.stock, "allowance") ?? 0.0).max(0.0)
+    let z_top = map_f64(prog.stock, "top_z") ?? map_f64(prog.stock, "allowance_top") ?? 0.0
+    for st in exp_setup.steps {
+        for op in st.ops {
+            if op.kind == "face_mill" {
+                let is_tilted = if op.work_plane is .Some(wp) {
+                    wp.tilt_a_deg.abs() > 0.1 || wp.tilt_b_deg.abs() > 0.1 || wp.origin_mm.z.abs() > 0.1
+                } else {
+                    false
+                }
+                if !is_tilted {
+                    if map_f64(op.fields, "from_z") is .Some(fz) {
+                        if fz > z_top && fz <= 20.0 { z_top = fz }
+                    }
+                }
+            }
+        }
+    }
+
+    let z_zero_str = map_str(exp_setup.datum, "z_zero") ?? ""
+    let z_zero_bottom = z_zero_str == "bottom_of_part" || z_zero_str == "bottom_of_stock" || z_zero_str == "table"
+
+    let size_opt: Option<[f64; 3]> = if prog.stock.get_view("size") is .Some(.Tuple(items)) && items.len() == 3 {
+        let sx = (items[0].as_f64() ?? 80.0).max(1.0)
+        let sy = (items[1].as_f64() ?? 80.0).max(1.0)
+        let sz = (items[2].as_f64() ?? 50.0).max(1.0)
+        .Some([sx, sy, sz])
+    } else {
+        .None
+    }
+
+    let od_opt = or_opt_f64(map_f64(prog.stock, "od"), map_f64(prog.stock, "dia"))
+    let id_val = (or_opt_f64(or_opt_f64(map_f64(prog.stock, "id"), map_f64(prog.stock, "bore")), map_f64(prog.stock, "pre_bore")) ?? 0.0).max(0.0)
+    let len_opt = or_opt_f64(map_f64(prog.stock, "length"), map_f64(prog.stock, "height"))
+    let is_cyl = form == "cylinder" || form == "tube" || (form == "near_net_shape" && od_opt.is_some() && size_opt.is_none())
+
+    if is_cyl {
+        let base_od = (od_opt ?? 80.0).max(2.0)
+        let od = base_od + 2.0 * allowance
+        let r = od * 0.5
+        let len = (len_opt ?? 60.0).max(2.0) + (if form == "near_net_shape" { allowance } else { 0.0 })
+        let id = if form == "tube" || id_val > 0.0 {
+            (id_val - 2.0 * allowance).clamp(0.0, (od - 1.0).max(0.0))
+        } else {
+            0.0
+        }
+        let (smin, smax): ([f64; 3], [f64; 3]) = if axis == 'x' {
+            let (zmin, zmax): (f64, f64) = if z_zero_bottom { (0.0, 2.0 * r) } else { (z_top - 2.0 * r, z_top) }
+            ([-len * 0.5, -r, zmin], [len * 0.5, r, zmax])
+        } else if axis == 'y' {
+            let (zmin, zmax): (f64, f64) = if z_zero_bottom { (0.0, 2.0 * r) } else { (z_top - 2.0 * r, z_top) }
+            ([-r, -len * 0.5, zmin], [r, len * 0.5, zmax])
+        } else {
+            let (zmin, zmax): (f64, f64) = if z_zero_bottom { (0.0, len) } else { (z_top - len, z_top) }
+            ([-r, -r, zmin], [r, r, zmax])
+        }
+        return StockSpec5 {
+            form,
+            stock_min: smin,
+            stock_max: smax,
+            axis,
+            od,
+            id,
+            dovetail_height: 0.0,
+            dovetail_angle_deg: 45.0,
+            dovetail_neck_half_y: r,
+            is_cylindrical: true,
+        }
+    }
+
+    let (sx, sy, sz): (f64, f64, f64) = match size_opt {
+        .Some(sz3) => (sz3[0] + 2.0 * allowance, sz3[1] + 2.0 * allowance, sz3[2] + allowance),
+        .None => {
+            let mn0 = std.f64.INFINITY
+            let mn1 = std.f64.INFINITY
+            let mn2 = std.f64.INFINITY
+            let mx0 = std.f64.NEG_INFINITY
+            let mx1 = std.f64.NEG_INFINITY
+            for mv in sm.moves {
+                if mv.kind == "linear" || mv.kind == "arc_cw" || mv.kind == "arc_ccw"
+                    || mv.kind == "cycle_drill" || mv.kind == "cycle_peck" || mv.kind == "cycle_tap"
+                {
+                    if mv.x is .Some(x) {
+                        if x < mn0 { mn0 = x }
+                        if x > mx0 { mx0 = x }
+                    }
+                    if mv.y is .Some(y) {
+                        if y < mn1 { mn1 = y }
+                        if y > mx1 { mx1 = y }
+                    }
+                    if mv.z is .Some(z) {
+                        if z < mn2 { mn2 = z }
+                    }
+                }
+            }
+            if mn0.is_finite() {
+                (((mx0 - mn0) + 20.0).max(40.0), ((mx1 - mn1) + 20.0).max(40.0), ((z_top - mn2) + 10.0).max(30.0))
+            } else {
+                (80.0, 80.0, 50.0)
+            }
+        }
+    }
+
+    let (z_min, z_max): (f64, f64) = if z_zero_bottom { (0.0, sz) } else { (z_top - sz, z_top) }
+    let dovetail_height = if form == "dovetail_block" {
+        (map_f64(prog.stock, "dovetail_height") ?? (sz * 0.14).clamp(4.0, 10.0)).clamp(2.0, (sz * 0.45).max(2.0))
+    } else {
+        0.0
+    }
+    let dovetail_angle_deg = (map_f64(prog.stock, "dovetail_angle") ?? 45.0).clamp(25.0, 75.0)
+    let dovetail_inset = (sy * 0.16).clamp(4.0, (sy * 0.25).max(4.0))
+    let dovetail_neck_half_y = (sy * 0.5 - dovetail_inset).max(sy * 0.22)
+
+    StockSpec5 {
+        form,
+        stock_min: [-sx * 0.5, -sy * 0.5, z_min],
+        stock_max: [sx * 0.5, sy * 0.5, z_max],
+        axis,
+        od: sx.max(sy),
+        id: 0.0,
+        dovetail_height,
+        dovetail_angle_deg,
+        dovetail_neck_half_y,
+        is_cylindrical: false,
+    }
+}
+
+priv fn fill_initial_stock5(mut grid: VoxelGrid5, spec: StockSpec5) {
+    let r_out = spec.od * 0.5
+    let r_out2 = r_out * r_out + 1e-6
+    let r_in = spec.id * 0.5
+    let r_in2 = r_in * r_in
+    let has_bore = spec.id > 0.1
+    let z_mid = 0.5 * (spec.stock_min[2] + spec.stock_max[2])
+    let dt_tan = (spec.dovetail_angle_deg * std.f64.PI / 180.0).tan().max(0.2)
+
+    for iz in 0..grid.nz {
+        let cz = grid.stock_min[2] + (iz.to_f64() + 0.5) * grid.dz
+        let z_off = iz * grid.ny * grid.nx
+        for iy in 0..grid.ny {
+            let cy = grid.stock_min[1] + (iy.to_f64() + 0.5) * grid.dy
+            let yz_off = z_off + iy * grid.nx
+            for ix in 0..grid.nx {
+                let cx = grid.stock_min[0] + (ix.to_f64() + 0.5) * grid.dx
+                let solid = if spec.is_cylindrical {
+                    let r2 = if spec.axis == 'x' {
+                        let dz = cz - z_mid
+                        cy * cy + dz * dz
+                    } else if spec.axis == 'y' {
+                        let dz = cz - z_mid
+                        cx * cx + dz * dz
+                    } else {
+                        cx * cx + cy * cy
+                    }
+                    r2 <= r_out2 && (!has_bore || r2 >= r_in2)
+                } else if spec.form == "dovetail_block" && cz < spec.stock_min[2] + spec.dovetail_height {
+                    let h_from_bot = (cz - spec.stock_min[2]).max(0.0)
+                    let max_half_y = spec.dovetail_neck_half_y + (spec.dovetail_height - h_from_bot) / dt_tan
+                    cy.abs() <= max_half_y
+                } else {
+                    true
+                }
+                if solid {
+                    grid.set_idx(yz_off + ix)
+                }
+            }
+        }
+    }
+}
+
+priv fn build_fixture_info5(
+    prog: clearnc_core.ir.ExpandedProgram,
+    exp_setup: clearnc_core.ir.ExpandedSetup,
+    spec: StockSpec5,
+) -> (str, Mill5FixtureInfo) {
+    let kinematics = map_str(prog.machine, "kinematics") ?? "trunnion_ac"
+    let ftype = map_str(exp_setup.workholding, "type") ?? "five_axis_vise"
+    let grip_z = (map_f64(exp_setup.workholding, "grip_z") ?? 6.0).max(0.0)
+    let top_z = or_opt_f64(map_f64(exp_setup.workholding, "jaw_top_z"), map_f64(exp_setup.workholding, "fixture_top_z"))
+        ?? (spec.stock_min[2] + grip_z.min(12.0))
+    let riser_h = (map_f64(exp_setup.workholding, "riser_height") ?? 45.0).max(15.0)
+    let base_z = spec.stock_min[2] - riser_h
+    let sx = (spec.stock_max[0] - spec.stock_min[0]).max(40.0)
+    let sy = (spec.stock_max[1] - spec.stock_min[1]).max(40.0)
+    let trunnion_dia = (map_f64(prog.machine, "table_dia") ?? (sx.max(sy) * 2.2).clamp(160.0, 500.0))
+    let clr_r = (map_f64(exp_setup.safety, "clearance_sphere") ?? (sx.max(sy) * 0.9 + 50.0)).max(60.0)
+    let fix = Mill5FixtureInfo {
+        fixture_type: ftype,
+        base_z_mm: base_z,
+        top_z_mm: top_z,
+        size_xy: clearnc_core.geom2d.Vec2.new(sx * 1.15, sy * 1.15),
+        trunnion_dia_mm: trunnion_dia,
+        clearance_sphere_rad_mm: clr_r,
+    }
+    (kinematics, fix)
+}
+
+/// Tests whether a tool assembly (cutter, shank, stepped holder) at `(tip, u)` collides with the 5-axis fixture/riser/trunnion.
+pub fn tool_hits_fixture5(
+    tip: [f64; 3],
+    u: [f64; 3],
+    tool: ToolAssembly5,
+    fixture: Mill5FixtureInfo,
+    stock_min: [f64; 3],
+) -> Option<(str, [f64; 3])> {
+    let hx = fixture.size_xy.x * 0.5
+    let hy = fixture.size_xy.y * 0.5
+    let trun_r = fixture.trunnion_dia_mm * 0.5
+    let vise_top = fixture.top_z_mm.min(stock_min[2] - 0.5)
+    let riser_top = stock_min[2] - 0.5
+
+    // Sample cutter (0..flute_len), shank (flute_len..reach), and holder (reach..reach+holder_len)
+    let total_len = tool.reach + tool.holder_len
+    let n_steps: u64 = 16
+    for i in 0..=n_steps {
+        let h = total_len * i.to_f64() / n_steps.to_f64()
+        let p = v3_add(tip, v3_scale(u, h))
+        let (part, rad) = if h <= tool.flute_len {
+            ("cutter", tool.radius)
+        } else if h <= tool.reach {
+            ("shank", tool.shank_radius)
+        } else {
+            ("holder", tool.holder_radius)
+        }
+        // Check riser / vise body directly below stock_min[2]
+        if p[2] - rad < riser_top && p[2] + rad > fixture.base_z_mm {
+            if p[0].abs() < hx + rad - 0.5 && p[1].abs() < hy + rad - 0.5 {
+                if p[2] < vise_top || (p[2] < riser_top && h > 1.0) {
+                    return .Some((part, p))
+                }
+            }
+        }
+        // Check trunnion platter below fixture base_z
+        if p[2] - rad < fixture.base_z_mm && p[0].hypot(p[1]) < trun_r + rad {
+            return .Some((part, p))
+        }
+    }
+    .None
+}
+
+priv fn point_outside_margin(p: [f64; 3], smin: [f64; 3], smax: [f64; 3], margin: f64) -> bool {
+    p[0] < smin[0] - margin || p[0] > smax[0] + margin
+        || p[1] < smin[1] - margin || p[1] > smax[1] + margin
+        || p[2] < smin[2] - margin || p[2] > smax[2] + margin
+}
+
+/// Simulates a single 5-axis setup with full bit-packed 3D voxel material removal and crash detection.
+pub fn simulate_mill5_setup(
+    prog: clearnc_core.ir.ExpandedProgram,
+    exp_setup: clearnc_core.ir.ExpandedSetup,
+    sm: clearnc_core.ir.SetupMotion,
+    resolution: str,
+) -> Mill5SetupResult {
+    let spec = infer_stock_spec5(prog, exp_setup, sm)
+    let (kinematics, fixture) = build_fixture_info5(prog, exp_setup, spec)
+
+    let grid = VoxelGrid5.new(spec.stock_min, spec.stock_max, resolution)
+    fill_initial_stock5(mut grid, spec)
+    let initial_solid = grid.solid_count()
+    let initial_voxels_b64 = grid.encode_b64()
+
+    let retract_z = (map_f64(exp_setup.safety, "retract_z") ?? (spec.stock_max[2] + 40.0).max(fixture.clearance_sphere_rad_mm * 0.85))
+    let cur_pos: [f64; 3] = [0.0, 0.0, retract_z.max(spec.stock_max[2] + 20.0)]
+    let cur_axis: [f64; 3] = [0.0, 0.0, 1.0]
+    let cur_rotary: [f64; 3] = [0.0, 0.0, 0.0]
+    let cur_work_plane: Option<str> = .None
+    let cur_tool: Option<str> = .None
+    let pending_plane_index = false
+    let (planned_by_line, planned_by_step_op) = build_planned_engagement_maps(prog, exp_setup)
+
+    let work_planes: Vec<Mill5WorkPlaneInfo> = []
+    let seen_planes: Set<str> = Set.new()
+    let segments: Vec<Mill5Segment> = []
+    let step_snapshots: Vec<Mill5StepSnapshot> = []
+    let collisions: Vec<Mill5Collision> = []
+    let warnings: Vec<Mill5Collision> = []
+    let seen_collisions: Set<str> = Set.new()
+    let seen_warnings: Set<str> = Set.new()
+    let has_last_step = false
+    let last_step_idx: u64 = 0
+    let last_step_title: str = ""
+
+    for mv in sm.moves {
+        match mv.kind {
+            "tool_change" => {
+                cur_tool = mv.tool_name.clone()
+                continue
+            }
+            "spindle" | "coolant" | "g69_cancel" => continue,
+            "work_plane_on" | "work_plane" => {
+                let wp_name = mv.work_plane.clone() ?? "Plane ${work_planes.len() + 1}"
+                let a = mv.a ?? 0.0
+                let b = mv.b ?? 0.0
+                let c = mv.c ?? 0.0
+                let axis = if mv.tx.is_some() || mv.ty.is_some() || mv.tz.is_some() {
+                    v3_norm([mv.tx ?? 0.0, mv.ty ?? 0.0, mv.tz ?? 1.0])
+                } else {
+                    let (_, _, w) = work_plane_basis_5x(a, b, c)
+                    w
+                }
+                cur_rotary = [a, b, c]
+                cur_axis = axis
+                cur_work_plane = .Some(wp_name.clone())
+                pending_plane_index = true
+                if seen_planes.insert(wp_name.clone()) {
+                    work_planes.push(Mill5WorkPlaneInfo {
+                        index: work_planes.len() + 1,
+                        name: wp_name,
+                        tilt_a_deg: r2(a),
+                        tilt_b_deg: r2(b),
+                        rotate_c_deg: r2(c),
+                        origin: pt3([0.0, 0.0, 0.0]),
+                        axis: pt3([r4(axis[0]), r4(axis[1]), r4(axis[2])]),
+                    })
+                }
+                continue
+            }
+            "work_plane_off" | "work_plane_cancel" => {
+                cur_work_plane = .None
+                cur_axis = [0.0, 0.0, 1.0]
+                cur_rotary = [0.0, 0.0, 0.0]
+                pending_plane_index = true
+                continue
+            }
+            "rtcp_on" => {
+                cur_work_plane = match mv.work_plane {
+                    .Some(wp) => .Some(wp.clone()),
+                    .None => .Some("RTCP 5-Axis"),
+                }
+                if mv.tx.is_some() || mv.ty.is_some() || mv.tz.is_some() {
+                    cur_axis = v3_norm([mv.tx ?? 0.0, mv.ty ?? 0.0, mv.tz ?? 1.0])
+                }
+                cur_rotary = [mv.a ?? cur_rotary[0], mv.b ?? cur_rotary[1], mv.c ?? cur_rotary[2]]
+                pending_plane_index = true
+                continue
+            }
+            "rtcp_off" => {
+                cur_work_plane = .None
+                pending_plane_index = true
+                continue
+            }
+            _ => {}
+        }
+
+        if mv.op_kind != "setup_end" {
+            if has_last_step && last_step_idx != mv.step_index {
+                let after_seg = if segments.len() > 0 { segments.len() - 1 } else { 0 }
+                step_snapshots.push(Mill5StepSnapshot {
+                    step_index: last_step_idx,
+                    step_title: last_step_title.clone(),
+                    after_segment: after_seg,
+                    voxels_b64: grid.encode_b64(),
+                })
+            }
+            has_last_step = true
+            last_step_idx = mv.step_index
+            last_step_title = mv.step_title.clone()
+        }
+
+        let seg_kind = match mv.kind {
+            "rapid" => "rapid",
+            "linear" => "cut",
+            "arc_cw" => "arc_cw",
+            "arc_ccw" => "arc_ccw",
+            "cycle_drill" | "cycle_peck" | "cycle_tap" => "drill",
+            "probe" => "probe",
+            _ => continue,
+        }
+
+        let seg_idx = segments.len()
+        let from_axis = cur_axis
+        let next_axis = if mv.tx.is_some() || mv.ty.is_some() || mv.tz.is_some() {
+            v3_norm([mv.tx ?? 0.0, mv.ty ?? 0.0, mv.tz ?? 1.0])
+        } else {
+            cur_axis
+        }
+        let next_rotary: [f64; 3] = [mv.a ?? cur_rotary[0], mv.b ?? cur_rotary[1], mv.c ?? cur_rotary[2]]
+        let next_pos: [f64; 3] = [mv.x ?? cur_pos[0], mv.y ?? cur_pos[1], mv.z ?? cur_pos[2]]
+
+        let tdef_opt: Option<clearnc_core.ir.ToolDef> = match cur_tool {
+            .Some(tn) => prog.tools.get_cloned(tn),
+            .None => .None,
+        }
+        let tool = ToolAssembly5.from_tool_def(tdef_opt)
+
+        if mv.kind == "probe" {
+            segments.push(Mill5Segment {
+                index: seg_idx,
+                kind: "probe",
+                setup_index: sm.index,
+                step_index: mv.step_index,
+                step_title: mv.step_title.clone(),
+                op_kind: mv.op_kind.clone(),
+                tool_name: cur_tool.clone(),
+                source_line: mv.source_line,
+                gcode_line: mv.gcode_line,
+                from: pt3([r2(cur_pos[0]), r2(cur_pos[1]), r2(cur_pos[2])]),
+                to: pt3([r2(next_pos[0]), r2(next_pos[1]), r2(next_pos[2])]),
+                collision: false,
+                from_tool_axis: pt3([r4(from_axis[0]), r4(from_axis[1]), r4(from_axis[2])]),
+                tool_axis: pt3([r4(next_axis[0]), r4(next_axis[1]), r4(next_axis[2])]),
+                rotary_deg: pt3([r2(next_rotary[0]), r2(next_rotary[1]), r2(next_rotary[2])]),
+                work_plane: or_opt_str(mv.work_plane, cur_work_plane),
+            })
+            cur_pos = next_pos
+            cur_axis = next_axis
+            cur_rotary = next_rotary
+            continue
+        }
+
+        let seg_hit = false
+        let is_drill = mv.kind == "cycle_drill" || mv.kind == "cycle_peck" || mv.kind == "cycle_tap"
+        let is_cutting = mv.kind == "linear" || mv.kind == "arc_cw" || mv.kind == "arc_ccw" || is_drill
+        let drill_entry_pt: [f64; 3] = if is_drill {
+            let depth = (mv.meta.depth_mm ?? 10.0).abs()
+            v3_add(next_pos, v3_scale(next_axis, depth + 2.0))
+        } else {
+            cur_pos
+        }
+
+        let rapid_inset = (grid.cell_max * 0.55).max(0.45)
+        let holder_inset = (grid.cell_max * 0.50).max(0.40)
+        let shank_margin = (grid.cell_max * 0.65).max(0.50)
+
+        let is_clearance_index = mv.kind == "rapid"
+            && pending_plane_index
+            && point_outside_margin(cur_pos, spec.stock_min, spec.stock_max, 4.0)
+            && point_outside_margin(next_pos, spec.stock_min, spec.stock_max, 4.0)
+        pending_plane_index = false
+
+        // 1. Rapid into uncut 3D stock (CNC-SIM01)
+        if mv.kind == "rapid" {
+            let mv_vec = v3_sub(next_pos, cur_pos)
+            let dist = v3_len(mv_vec)
+            let pure_axis_retract = dist > 1e-5
+                && (v3_dot(mv_vec, next_axis) / dist > 0.94 || v3_dot(mv_vec, from_axis) / dist > 0.94)
+            if !pure_axis_retract && !is_clearance_index && dist > 1e-5 {
+                let check_r = (tool.radius - rapid_inset).max(0.2)
+                let steps = clamp_u64((dist / (grid.cell_max * 0.8).max(1.0)).ceil().to_u64(), 1, 80)
+                for s in 1..=steps {
+                    let t = s.to_f64() / steps.to_f64()
+                    let p = v3_lerp(cur_pos, next_pos, t)
+                    let u = v3_norm(v3_lerp(from_axis, next_axis, t))
+                    if grid.cylinder_hits_stock(p, u, rapid_inset.min(tool.flute_len * 0.5), tool.flute_len, check_r) is .Some(hit) {
+                        seg_hit = true
+                        let ckey = "${mv.step_index}:${mv.source_line}:CNC-SIM01"
+                        if seen_collisions.insert(ckey) {
+                            let tn = cur_tool ?? "tool"
+                            let hx = std.text.fmt_f64_fixed(hit[0], 1)
+                            let hy = std.text.fmt_f64_fixed(hit[1], 1)
+                            let hz = std.text.fmt_f64_fixed(hit[2], 1)
+                            collisions.push(Mill5Collision {
+                                code: "CNC-SIM01",
+                                kind: "rapid_into_stock",
+                                message: "5-axis rapid G00 with '${tn}' collides with uncut 3D stock at (${hx}, ${hy}, ${hz})mm.",
+                                setup_index: sm.index,
+                                setup_title: sm.title.clone(),
+                                step_index: mv.step_index,
+                                step_title: mv.step_title.clone(),
+                                move_index: seg_idx,
+                                source_line: mv.source_line,
+                                tool_name: cur_tool.clone(),
+                                x: r2(hit[0]),
+                                y: r2(hit[1]),
+                                z: r2(hit[2]),
+                            })
+                        }
+                        break
+                    }
+                }
+            }
+        } else if is_drill {
+            let check_r = (tool.radius - rapid_inset).max(0.2)
+            if grid.disk_hits_stock(drill_entry_pt, next_axis, check_r) is .Some(hit) {
+                seg_hit = true
+                let ckey = "${mv.step_index}:${mv.source_line}:CNC-SIM01"
+                if seen_collisions.insert(ckey) {
+                    let tn = cur_tool ?? "tool"
+                    let hx = std.text.fmt_f64_fixed(hit[0], 1)
+                    let hy = std.text.fmt_f64_fixed(hit[1], 1)
+                    let hz = std.text.fmt_f64_fixed(hit[2], 1)
+                    collisions.push(Mill5Collision {
+                        code: "CNC-SIM01",
+                        kind: "rapid_into_stock",
+                        message: "5-axis drill R-plane entry with '${tn}' rapids into uncut 3D stock at (${hx}, ${hy}, ${hz})mm.",
+                        setup_index: sm.index,
+                        setup_title: sm.title.clone(),
+                        step_index: mv.step_index,
+                        step_title: mv.step_title.clone(),
+                        move_index: seg_idx,
+                        source_line: mv.source_line,
+                        tool_name: cur_tool.clone(),
+                        x: r2(hit[0]),
+                        y: r2(hit[1]),
+                        z: r2(hit[2]),
+                    })
+                }
+            }
+        }
+
+        // 2. Fixture / riser / trunnion collision (CNC-SIM02)
+        let f_from = if is_drill { drill_entry_pt } else { cur_pos }
+        let f_dist = v3_len(v3_sub(next_pos, f_from))
+        let f_steps = if is_clearance_index { 1u64 } else { clamp_u64((f_dist / 3.0).ceil().to_u64(), 1, 32) }
+        let start_s: u64 = if is_clearance_index { 1 } else { 0 }
+        for s in start_s..=f_steps {
+            let t = s.to_f64() / f_steps.to_f64()
+            let p = v3_lerp(f_from, next_pos, t)
+            let u = v3_norm(v3_lerp(from_axis, next_axis, t))
+            if tool_hits_fixture5(p, u, tool, fixture, spec.stock_min) is .Some((part, hit)) {
+                seg_hit = true
+                let ckey = "${mv.step_index}:${mv.source_line}:CNC-SIM02"
+                if seen_collisions.insert(ckey) {
+                    let tn = cur_tool ?? "tool"
+                    let hx = std.text.fmt_f64_fixed(hit[0], 1)
+                    let hy = std.text.fmt_f64_fixed(hit[1], 1)
+                    let hz = std.text.fmt_f64_fixed(hit[2], 1)
+                    collisions.push(Mill5Collision {
+                        code: "CNC-SIM02",
+                        kind: "fixture_collision",
+                        message: "5-axis ${part} of '${tn}' collides with ${fixture.fixture_type} fixture/trunnion at (${hx}, ${hy}, ${hz})mm.",
+                        setup_index: sm.index,
+                        setup_title: sm.title.clone(),
+                        step_index: mv.step_index,
+                        step_title: mv.step_title.clone(),
+                        move_index: seg_idx,
+                        source_line: mv.source_line,
+                        tool_name: cur_tool.clone(),
+                        x: r2(hit[0]),
+                        y: r2(hit[1]),
+                        z: r2(hit[2]),
+                    })
+                }
+                break
+            }
+        }
+
+        // 3. Carve 3D voxels & check engagement/plunge (CNC-SIM04 / CNC-SIM05)
+        if is_cutting {
+            let stats = if is_drill {
+                grid.carve_fixed_axis_segment(drill_entry_pt, next_pos, next_axis, tool.radius, tool.flute_len, tool.tip_shape)
+            } else {
+                grid.carve_5axis_segment(cur_pos, next_pos, from_axis, next_axis, tool)
+            }
+            if !is_drill {
+                if evaluate_sim04_illegal_plunge(mv, cur_pos, next_pos, next_axis, cur_tool, tdef_opt, stats) is .Some(msg) {
+                    seg_hit = true
+                    let ckey = "${mv.step_index}:${mv.source_line}:CNC-SIM04"
+                    if seen_collisions.insert(ckey) {
+                        collisions.push(Mill5Collision {
+                            code: "CNC-SIM04",
+                            kind: "illegal_axial_plunge",
+                            message: msg,
+                            setup_index: sm.index,
+                            setup_title: sm.title.clone(),
+                            step_index: mv.step_index,
+                            step_title: mv.step_title.clone(),
+                            move_index: seg_idx,
+                            source_line: mv.source_line,
+                            tool_name: cur_tool.clone(),
+                            x: r2(next_pos[0]),
+                            y: r2(next_pos[1]),
+                            z: r2(next_pos[2]),
+                        })
+                    }
+                }
+                let actual_ae = stats.actual_ae_mm(tool.radius)
+                if evaluate_sim05_engagement_spike(
+                    mv,
+                    cur_pos,
+                    next_pos,
+                    next_axis,
+                    cur_tool,
+                    stats,
+                    actual_ae,
+                    stats.max_ap_mm,
+                    planned_by_line,
+                    planned_by_step_op,
+                ) is .Some(msg) {
+                    let wkey = "${mv.step_index}:${mv.source_line}:CNC-SIM05"
+                    if seen_warnings.insert(wkey) {
+                        warnings.push(Mill5Collision {
+                            code: "CNC-SIM05",
+                            kind: "unplanned_engagement_spike",
+                            message: msg,
+                            setup_index: sm.index,
+                            setup_title: sm.title.clone(),
+                            step_index: mv.step_index,
+                            step_title: mv.step_title.clone(),
+                            move_index: seg_idx,
+                            source_line: mv.source_line,
+                            tool_name: cur_tool.clone(),
+                            x: r2(next_pos[0]),
+                            y: r2(next_pos[1]),
+                            z: r2(next_pos[2]),
+                        })
+                    }
+                }
+            }
+
+            // 4. Non-cutting shank & stepped holder collision into remaining 3D stock (CNC-SIM03)
+            let sh_start = tool.flute_len + shank_margin
+            let sh_end = tool.reach
+            let hld_start = tool.reach + 0.5
+            let hld_end = tool.reach + tool.holder_len
+            let sh_rad = (tool.shank_radius - holder_inset).max(0.25)
+            let hld_rad = (tool.holder_radius - holder_inset).max(0.5)
+            let check_pts: [[f64; 3]; 2] = [v3_lerp(f_from, next_pos, 0.5), next_pos]
+            for cp in check_pts {
+                let hit_opt: Option<[f64; 3]> = if sh_end > sh_start {
+                    grid.cylinder_hits_stock(cp, next_axis, sh_start, sh_end, sh_rad)
+                } else {
+                    .None
+                }
+                let (part_lbl, hit_pt): (str, Option<[f64; 3]>) = match hit_opt {
+                    .Some(h) => ("non-cutting shank", .Some(h)),
+                    .None => match grid.cylinder_hits_stock(cp, next_axis, hld_start, hld_end, hld_rad) {
+                        .Some(h) => ("tool holder", .Some(h)),
+                        .None => ("", .None),
+                    },
+                }
+                if hit_pt is .Some(hit) {
+                    seg_hit = true
+                    let ckey = "${mv.step_index}:${mv.source_line}:CNC-SIM03"
+                    if seen_collisions.insert(ckey) {
+                        let tn = cur_tool ?? "tool"
+                        let hx = std.text.fmt_f64_fixed(hit[0], 1)
+                        let hy = std.text.fmt_f64_fixed(hit[1], 1)
+                        let hz = std.text.fmt_f64_fixed(hit[2], 1)
+                        collisions.push(Mill5Collision {
+                            code: "CNC-SIM03",
+                            kind: "holder_stock_collision",
+                            message: "5-axis ${part_lbl} of '${tn}' collides with uncut 3D stock at (${hx}, ${hy}, ${hz})mm.",
+                            setup_index: sm.index,
+                            setup_title: sm.title.clone(),
+                            step_index: mv.step_index,
+                            step_title: mv.step_title.clone(),
+                            move_index: seg_idx,
+                            source_line: mv.source_line,
+                            tool_name: cur_tool.clone(),
+                            x: r2(hit[0]),
+                            y: r2(hit[1]),
+                            z: r2(hit[2]),
+                        })
+                    }
+                    break
+                }
+            }
+        }
+
+        segments.push(Mill5Segment {
+            index: seg_idx,
+            kind: seg_kind,
+            setup_index: sm.index,
+            step_index: mv.step_index,
+            step_title: mv.step_title.clone(),
+            op_kind: mv.op_kind.clone(),
+            tool_name: cur_tool.clone(),
+            source_line: mv.source_line,
+            gcode_line: mv.gcode_line,
+            from: pt3([r2(cur_pos[0]), r2(cur_pos[1]), r2(cur_pos[2])]),
+            to: pt3([r2(next_pos[0]), r2(next_pos[1]), r2(next_pos[2])]),
+            collision: seg_hit,
+            from_tool_axis: pt3([r4(from_axis[0]), r4(from_axis[1]), r4(from_axis[2])]),
+            tool_axis: pt3([r4(next_axis[0]), r4(next_axis[1]), r4(next_axis[2])]),
+            rotary_deg: pt3([r2(next_rotary[0]), r2(next_rotary[1]), r2(next_rotary[2])]),
+            work_plane: or_opt_str(mv.work_plane, cur_work_plane),
+        })
+
+        cur_pos = next_pos
+        cur_axis = next_axis
+        cur_rotary = next_rotary
+    }
+
+    if has_last_step {
+        let after_seg = if segments.len() > 0 { segments.len() - 1 } else { 0 }
+        step_snapshots.push(Mill5StepSnapshot {
+            step_index: last_step_idx,
+            step_title: last_step_title,
+            after_segment: after_seg,
+            voxels_b64: grid.encode_b64(),
+        })
+    }
+
+    let final_solid = grid.solid_count()
+    let removed_voxels = if initial_solid > final_solid { initial_solid - final_solid } else { 0 }
+    let removed_vol = removed_voxels.to_f64() * grid.voxel_volume_mm3()
+
+    Mill5SetupResult {
+        setup_index: sm.index,
+        title: sm.title.clone(),
+        orientation: sm.orientation.clone(),
+        collisions,
+        warnings,
+        segments,
+        data: Mill5SimData {
+            resolution: resolution.clone(),
+            stock_form: spec.form,
+            stock_min: pt3(spec.stock_min),
+            stock_max: pt3(spec.stock_max),
+            nx: grid.nx,
+            ny: grid.ny,
+            nz: grid.nz,
+            initial_voxels_b64,
+            final_voxels_b64: grid.encode_b64(),
+            initial_solid_voxels: initial_solid,
+            final_solid_voxels: final_solid,
+            removed_volume_mm3: r2(removed_vol),
+            kinematics,
+            fixture,
+            work_planes,
+            step_snapshots,
+        },
+    }
+}

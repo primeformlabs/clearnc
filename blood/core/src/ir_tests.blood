@@ -1,0 +1,114 @@
+namespace clearnc_core.ir
+
+test "transform2d reflection and composition" {
+    let mirror_y = Transform2D { a: 1.0, b: 0.0, tx: 0.0, c: 0.0, d: -1.0, ty: 0.0, dz: 0.0, label: "mirror_y" }
+    let shift = Transform2D { a: 1.0, b: 0.0, tx: 10.0, c: 0.0, d: 1.0, ty: 5.0, dz: -2.0, label: "shift" }
+    assert mirror_y.is_reflected()
+    assert !shift.is_reflected()
+
+    let comp = shift.compose(mirror_y)
+    assert comp.is_reflected()
+    assert comp.label == "shift+mirror_y"
+    let (x, y) = comp.apply_xy(3.0, 4.0)
+    assert (x - 13.0).abs() < 1e-9 && (y - 1.0).abs() < 1e-9
+    assert (comp.dz - (-2.0)).abs() < 1e-9
+}
+
+test "resolve_tool_slot_map enforces 3-tier precedence without collisions" {
+    let declared_slots: Map<str, ToolSlot> = Map.new()
+    declared_slots.insert("tap_m6", ToolSlot.new(2, .Some(12), .Some(22)))
+
+    let plan = MotionPlan {
+        program_name: "plate",
+        flavor: "mill_3axis",
+        material: "6061_t6",
+        tools_declared: ["face", "drill_5", "tap_m6"],
+        tools_used: ["face", "drill_5", "tap_m6"],
+        tool_declared_slots: move declared_slots,
+        setups: [],
+    }
+
+    let ext: Map<str, ToolSlot> = Map.new()
+    // Attempting to assign external pocket 2 (already explicitly claimed by tap_m6) must be ignored.
+    ext.insert("face", ToolSlot.simple(2))
+    ext.insert("drill_5", ToolSlot.simple(7))
+
+    let slots = plan.resolve_tool_slot_map(.Some(move ext))
+    assert slots.get("tap_m6")?.tool_number == 2
+    assert slots.get("tap_m6")?.h_offset() == 12
+    assert slots.get("tap_m6")?.d_offset() == 22
+    assert slots.get("drill_5")?.tool_number == 7
+    assert slots.get("face")?.tool_number == 1
+}
+
+test "cycle time estimation and source map lookup" {
+    let plan = MotionPlan {
+        program_name: "demo",
+        flavor: "mill_3axis",
+        material: "6061_t6",
+        setups: [
+            SetupMotion {
+                index: 1,
+                title: "Setup 1",
+                moves: [
+                    Move { kind: "tool_change", tool_name: .Some("em10") },
+                    Move { kind: "spindle", spindle_rpm: .Some(6000.0) },
+                    Move { kind: "linear", x: .Some(100.0), y: .Some(0.0), z: .Some(0.0), feed: .Some(600.0) },
+                ],
+            },
+        ],
+    }
+    // 5s tool change + 100mm at 600mm/min (10s) = 15.0s
+    let secs = plan.estimate_cycle_seconds(10000.0, 5.0)
+    assert (secs - 15.0).abs() < 1e-6
+
+    let sm = SourceMap {
+        program_name: "demo",
+        controller: "mitsubishi_m80",
+        entries: [
+            TraceEntry {
+                setup_index: 1,
+                setup_title: "Setup 1",
+                step_index: 1,
+                step_title: "Profile",
+                source_line: 42,
+                gcode_start_line: 10,
+                gcode_end_line: 25,
+                tools: ["em10"],
+            },
+        ],
+    }
+    assert sm.step_for_gcode_line(18).is_some()
+    assert sm.step_for_gcode_line(99).is_none()
+
+    let encoded = std.json.encode(plan)
+    let decoded = std.json.decode<MotionPlan>(encoded)?
+    assert decoded == plan
+}
+
+test "linear UnverifiedPlan enforces verification before minting VerifiedGCode" {
+    let ok_plan = UnverifiedPlan.wrap(MotionPlan { program_name: "safe", flavor: "mill_3axis" })
+    assert ok_plan.plan_view().program_name == "safe"
+    let verified = ok_plan.into_verified(
+        "fanuc_mill",
+        "G90 G17 G21\nM30\n",
+        SourceMap { program_name: "safe", controller: "fanuc_mill" },
+        clearnc_core.diagnostics.ValidationReport.new(),
+    )?
+    assert verified.controller() == "fanuc_mill"
+    assert verified.gcode().contains("M30")
+
+    let bad_plan = UnverifiedPlan.wrap(MotionPlan { program_name: "unsafe", flavor: "mill_3axis" })
+    let bad_report = clearnc_core.diagnostics.ValidationReport.new()
+    bad_report.add_error("CNC-GC01", "spindle_off", "Cut with spindle off", .None, .None, .None, .None)
+    let rejected = try {
+        let _ = bad_plan.into_verified("fanuc_mill", "G01 X10\n", SourceMap {}, move bad_report)?
+        false
+    } catch {
+        VerificationFailed { report, .. } => !report.ok() && report.error_count() == 1
+    }
+    assert rejected
+
+    let dropped = UnverifiedPlan.wrap(MotionPlan { program_name: "scratch" })
+    dropped.discard()
+}

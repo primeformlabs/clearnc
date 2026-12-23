@@ -1,0 +1,47 @@
+namespace clearnc_core.cad_csg3d
+
+test "CsgSolid BSP subtract, union, intersect, and tube_solid conserve exact volumes" {
+    // 20x20x10 box (4000) minus 10x10x5 notch (500) = 3500 mm^3
+    let a = box_solid(Vec3.new(0.0, 0.0, 0.0), Vec3.new(20.0, 20.0, 10.0), 0u8)
+    let b = box_solid(Vec3.new(10.0, 10.0, 5.0), Vec3.new(25.0, 25.0, 15.0), 1u8)
+    assert (a.volume_mm3() - 4000.0).abs() < 1e-3
+
+    let diff = a.subtract(b)
+    assert (diff.volume_mm3() - 3500.0).abs() < 1.0
+
+    let inter = a.intersect(b)
+    assert (inter.volume_mm3() - 500.0).abs() < 1.0
+
+    let uni = a.union(b)
+    assert (uni.volume_mm3() - 5750.0).abs() < 2.0
+
+    let tube = tube_solid(Vec3.new(0.0, 0.0, 0.0), Vec3.new(0.0, 0.0, 1.0), 10.0, 5.0, 20.0, 32, 0u8)
+    let exp_tube = std.f64.PI * (100.0 - 25.0) * 20.0
+    assert (tube.volume_mm3() - exp_tube).abs() < 40.0
+}
+
+test "apply_cad5_event, coalesce_mill3_swept_cuts, and to_cad_mesh" {
+    let stock = box_solid(Vec3.new(-20.0, -20.0, -10.0), Vec3.new(20.0, 20.0, 0.0), 0u8)
+    let ev = Cad5Event {
+        setup_index: 1,
+        step_index: 1,
+        feature: .HoleCut {
+            center: Vec3.new(0.0, 0.0, 0.0),
+            axis: Vec3.new(0.0, 0.0, 1.0),
+            radius: 5.0,
+            depth: 10.0,
+            tag: 2u8,
+        },
+    }
+    let drilled = apply_cad5_event(stock, ev)
+    let exp_hole = 40.0 * 40.0 * 10.0 - std.f64.PI * 25.0 * 10.0
+    assert (drilled.volume_mm3() - exp_hole).abs() < 50.0
+
+    let mesh = drilled.to_cad_mesh()
+    assert mesh.indices.len() > 36 && !mesh.crease_edges_mm.is_empty()
+
+    let c1 = Mill3SweptCut { x0: 0.0, y0: 0.0, x1: 10.0, y1: 0.0, z_bot: -2.0, z_top: 0.0, radius: 3.0 }
+    let c2 = Mill3SweptCut { x0: 10.0, y0: 0.0, x1: 25.0, y1: 0.0, z_bot: -2.0, z_top: 0.0, radius: 3.0 }
+    let coalesced = coalesce_mill3_swept_cuts([c1, c2])
+    assert coalesced.len() == 1 && (coalesced[0].x1 - 25.0).abs() < 1e-6
+}

@@ -1,0 +1,94 @@
+namespace clearnc_core.gcode_verify_millturn
+
+priv fn nc_map(nc: str) -> Map<str, str> {
+    let m: Map<str, str> = Map.new()
+    m.insert("setup_1", nc.clone())
+    m
+}
+
+priv fn has_rule(rep: clearnc_core.diagnostics.ValidationReport, code: str, rule: str) -> bool {
+    for d in rep.diagnostics {
+        if d.code == code && d.rule == rule { return true }
+    }
+    false
+}
+
+test "valid Mazak Integrex and Okuma MULTUS mill-turn programs pass cleanly" {
+    let empty_plan = clearnc_core.ir.MotionPlan { program_name: "mt_shaft", flavor: "mill_turn" }
+
+    // Mazak Integrex: M202 turn -> M05 -> M200 mill -> M203 -> G68.2 -> cut -> G69 -> M205 -> M202 -> M511 sub handoff -> M30
+    let mazak_nc = std.text.join(
+        [
+            "%",
+            "O6001 (MAZAK INTEGREX)",
+            "G21 G40 G99",
+            "G28 U0. W0.",
+            "M202",
+            "G50 S3000",
+            "G96 S200 M03",
+            "G01 X40. Z-30. F0.2",
+            "M05",
+            "G28 U0. W0.",
+            "M200",
+            "G68.2 X0. Y0. Z0. I0. J90. K0.",
+            "M203 S4000",
+            "G94",
+            "G01 X10. Y5. Z-2. F400.",
+            "M205",
+            "G28 U0. W0.",
+            "G69",
+            "M202",
+            "M511",
+            "G28 U0. W0.",
+            "M30",
+            "%",
+        ],
+        "\n",
+    )
+    assert verify_millturn_gcode(empty_plan, nc_map(mazak_nc), VerifyMillTurnConfig.mazak_integrex()).ok()
+
+    // Okuma MULTUS: G140 main -> turn -> M05 -> M110 C-axis -> CALL OO88 -> M13 live -> cut -> M12 -> CALL OO88 -> M109 -> G141 sub -> M02
+    let okuma_nc = std.text.join(
+        [
+            "$$MULTUS.MIN%",
+            "G140",
+            "G50 S3500",
+            "G96 S220 M03",
+            "G01 X45. Z-20. F0.25",
+            "M05",
+            "G30 P1",
+            "M110",
+            "CALL OO88 PX=0. PY=0. PZ=0. PA=0. PB=90. PC=0.",
+            "M13 S4500",
+            "G01 X12. Y0. Z-3. F350.",
+            "M12",
+            "G30 P1",
+            "CALL OO88",
+            "M109",
+            "G141",
+            "G30 P1",
+            "M02",
+        ],
+        "\n",
+    )
+    assert verify_millturn_gcode(empty_plan, nc_map(okuma_nc), VerifyMillTurnConfig.okuma_multus()).ok()
+}
+
+test "defect injection: Mazak M200/M03 mode conflict, Okuma G141 with active CALL OO88, and B-limit" {
+    let empty_plan = clearnc_core.ir.MotionPlan { program_name: "bad_mt", flavor: "mill_turn" }
+
+    // Starting turning spindle M03 while Mazak M200 milling mode is active
+    let mode_conflict = "%\nO6010\nM200\nS1000 M03\nG01 X10. Z-5. F200.\nM05\nG28 U0. W0.\nM30\n%\n"
+    let r_mc = verify_millturn_gcode(empty_plan, nc_map(mode_conflict), VerifyMillTurnConfig.mazak_integrex())
+    assert !r_mc.ok() && has_rule(r_mc, "CNC-GC02", "gcode_mode_conflict")
+
+    // Okuma G141 sub-spindle switch while CALL OO88 is still active (uncancelled)
+    let okuma_bad = "$$BAD.MIN%\nG140\nM110\nCALL OO88 PX=0. PB=45.\nG141\nG30 P1\nM02\n"
+    let r_ok = verify_millturn_gcode(empty_plan, nc_map(okuma_bad), VerifyMillTurnConfig.okuma_multus())
+    assert !r_ok.ok() && has_rule(r_ok, "CNC-GC02", "gcode_unsafe_modal_state")
+
+    // Out-of-bounds B angle
+    let bad_b = "%\nO6011\nG00 B250.\nG28 U0. W0.\nM30\n%\n"
+    let r_b = verify_millturn_gcode(empty_plan, nc_map(bad_b), VerifyMillTurnConfig.mazak_integrex())
+    assert !r_b.ok() && has_rule(r_b, "CNC-GC03", "gcode_rotary_limit")
+}

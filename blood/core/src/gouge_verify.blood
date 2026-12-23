@@ -1,0 +1,1666 @@
+/// Finished-Part Gouge Verifier (`CNC-GC06`) across all 4 ClearNC flavors.
+///
+/// Independently verifies that every feed-rate cutting move (`G01`/`G02`/`G03`) in the
+/// compiled & replayed NC program stays mathematically clear of declared finished part geometry:
+/// - `mill_3axis`: `pocket` / `rest_pocket` (outer wall, island bosses, floor depth),
+///   `profile_inside`, `profile_outside`, arcs (`I`/`J`/`R`/`CR=`), `G68` planar rotation.
+/// - `mill_5axis`: tilted work plane replay across Fanuc/Mitsubishi/Mazak `G68.2`, Haas NGC DWO
+///   `G254`/`G255` (including `trunnion_ab` A/B rotary role mapping), Siemens SINUMERIK
+///   `CYCLE800(...)` (`_MODE` multi-axis Euler decode), and Okuma OSP `CALL OO88`.
+/// - `lathe`: OD turning envelope (`turn_rough`/`turn_finish` with insert nose-radius compensation)
+///   and ID boring envelope (`bore_rough`/`bore_finish`, catching stepped-bore over-boring).
+/// - `mill_turn`: combined live-milling (`M200`/`M202` or Okuma `M110`/`M109`) + turning/boring
+///   gouge verification.
+namespace clearnc_core.gouge_verify
+
+/// Tolerance absorbing 3-decimal G-code coordinate rounding (`0.001 mm`) and small arc chords,
+/// while deterministically catching every real geometric gouge (`>= 0.03 mm`).
+pub const GOUGE_TOL_MM: f64 = 0.025
+
+/// Structured verification issue emitted for a finished-part gouge (`CNC-GC06`).
+@derive(Eq, Show, std.Json)
+pub struct GougeVerifyIssue {
+    pub code: str = "CNC-GC06",
+    pub severity: clearnc_core.diagnostics.Severity = .Error,
+    pub rule: str = "",
+    pub message: str = "",
+    pub hint: str = "",
+    pub setup_index: u64 = 0,
+    pub source_line: u64 = 0,
+    pub gcode_line: u64 = 0,
+    pub program_key: str = "",
+}
+
+/// 3D geometric marker for a detected finished-part gouge.
+@derive(Eq, Show, std.Json)
+pub struct PartGougeFinding {
+    pub setup_index: u64 = 0,
+    pub source_line: u64 = 0,
+    pub gcode_line: u64 = 0,
+    pub program_key: str = "",
+    pub rule: str = "",
+    pub depth_mm: f64 = 0.0,
+    pub position_xyz: clearnc_core.ir.Point3 = clearnc_core.ir.Point3 {},
+    pub message: str = "",
+}
+
+/// Combined result of finished-part gouge verification.
+@derive(Default, Eq, Show, std.Json)
+pub struct GougeVerifyResult {
+    pub ok: bool = true,
+    pub issues: Vec<GougeVerifyIssue> = [],
+    pub findings: Vec<PartGougeFinding> = [],
+}
+
+priv fn max_u64(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+priv fn min_u64(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+priv fn clamp_u64(x: u64, lo: u64, hi: u64) -> u64 { min_u64(max_u64(x, lo), hi) }
+priv fn or_opt_u64(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match a { .Some(v) => .Some(v), .None => b }
+}
+priv fn or_opt_str(a: Option<str>, b: Option<str>) -> Option<str> {
+    match a { .Some(v) => .Some(v.clone()), .None => b.clone() }
+}
+
+/// Appends all `CNC-GC06` gouge issues to a `ValidationReport`.
+pub fn GougeVerifyResult.append_diagnostics(
+    res: GougeVerifyResult,
+    mut report: clearnc_core.diagnostics.ValidationReport,
+) {
+    for iss in res.issues {
+        let span: Option<clearnc_core.diagnostics.SourceSpan> = if iss.source_line > 0 {
+            .Some(clearnc_core.diagnostics.SourceSpan.new(iss.source_line, 1))
+        } else {
+            .None
+        }
+        report.add_error(
+            iss.code,
+            iss.rule,
+            iss.message,
+            span,
+            .Some(iss.program_key.clone()),
+            .None,
+            if iss.hint.is_empty() { .None } else { .Some(iss.hint.clone()) },
+        )
+        let si: Option<u64> = if iss.setup_index > 0 { .Some(iss.setup_index) } else { .None }
+        report.attach_last_hierarchy(si, .None, .None)
+    }
+}
+
+/// Decoded Siemens `CYCLE800(...)` tilted work plane (origin + orthonormal basis `(u, v, w)`).
+@derive(Eq, Show)
+pub struct Cycle800Plane {
+    pub origin: [f64; 3],
+    pub u: [f64; 3],
+    pub v: [f64; 3],
+    pub w: [f64; 3],
+}
+
+/// Decoded Okuma OSP `CALL OO88` tilted work plane parameters.
+@derive(Copy, Eq, Show)
+pub struct OkumaOo88Args {
+    pub origin: [f64; 3],
+    pub pa_deg: f64,
+    pub pb_deg: f64,
+    pub pc_deg: f64,
+    pub ph: Option<i64>,
+}
+
+priv fn ascii_upper_byte(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+}
+
+priv fn to_upper_ascii(s: str) -> str {
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bs.len())
+    for b in bs {
+        out.push_byte(ascii_upper_byte(b))
+    }
+    out.into_str_lossy()
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b)
+}
+
+priv fn is_ascii_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn parse_f64_opt(s: str) -> Option<f64> {
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    try {
+        .Some(std.num.parse_f64(t)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+}
+
+priv fn parse_u64_opt(s: str) -> Option<u64> {
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    try {
+        .Some(std.num.parse_u64(t)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None
+    }
+}
+
+/// Parses Okuma OSP `CALL OO88 PX=.. PY=.. PZ=.. PH=.. PA=.. PB=.. PC=..` arguments.
+/// Returns `.None` on bare `CALL OO88` (cancellation) or non-OO88 lines.
+pub fn parse_okuma_oo88_args(line: str) -> Option<OkumaOo88Args> {
+    let bs: [u8] = line
+    let cleaned = std.bytes.Bytes.with_capacity(bs.len())
+    let in_paren = false
+    for b in bs {
+        if b == ';' { break }
+        if b == '(' {
+            in_paren = true
+            continue
+        }
+        if b == ')' {
+            in_paren = false
+            continue
+        }
+        if !in_paren { cleaned.push_byte(b) }
+    }
+    let clean_str = cleaned.into_str_lossy()
+    let raw_toks = clean_str.trim().split(" ")
+    let toks: Vec<str> = []
+    for t in raw_toks {
+        let tr = t.trim()
+        if !tr.is_empty() { toks.push(tr) }
+    }
+    if toks.len() < 3 { return .None }
+    if to_upper_ascii(toks[0]) != "CALL" || to_upper_ascii(toks[1]) != "OO88" {
+        return .None
+    }
+    let px: f64 = 0.0
+    let py: f64 = 0.0
+    let pz: f64 = 0.0
+    let pa: f64 = 0.0
+    let pb: f64 = 0.0
+    let pc: f64 = 0.0
+    let ph: Option<i64> = .None
+    let saw_any = false
+    for i in 2..toks.len() {
+        let tok = toks[i]
+        let eq_pos: Option<u64> = try {
+            .Some(tok.find("=")?)
+        } catch {
+            NotFound { .. } => .None
+        }
+        if eq_pos is .Some(ep) {
+            let k_view: view str = tok[..ep]
+            let v_view: view str = tok[(ep + 1)..]
+            if parse_f64_opt(v_view.to_owned()) is .Some(val) {
+                match to_upper_ascii(k_view.to_owned()) {
+                    "PX" => { px = val; saw_any = true }
+                    "PY" => { py = val; saw_any = true }
+                    "PZ" => { pz = val; saw_any = true }
+                    "PA" => { pa = val; saw_any = true }
+                    "PB" => { pb = val; saw_any = true }
+                    "PC" => { pc = val; saw_any = true }
+                    "PH" => { ph = .Some(val.round().to_i64()); saw_any = true }
+                    _ => {}
+                }
+            }
+        }
+    }
+    if saw_any {
+        .Some(OkumaOo88Args { origin: [px, py, pz], pa_deg: pa, pb_deg: pb, pc_deg: pc, ph })
+    } else {
+        .None
+    }
+}
+
+/// Parses Siemens SINUMERIK `CYCLE800(...)` tilted work-plane arguments, decoding the
+/// 6-bit `_MODE` axis-rotation order bitfield (`1=X`, `2=Y`, `3=Z`).
+/// Returns `.None` on cancellation (`CYCLE800()` or fewer than 10 args).
+pub fn parse_cycle800_args(line: str) -> Option<Cycle800Plane> {
+    let upper = to_upper_ascii(line)
+    let pos_opt: Option<u64> = try {
+        .Some(upper.find("CYCLE800(")?)
+    } catch {
+        NotFound { .. } => .None
+    }
+    let .Some(pos) = pos_opt else { return .None }
+    let start = pos + 9
+    let bs: [u8] = line
+    let end = start
+    let depth: i64 = 1
+    while end < bs.len() {
+        if bs[end] == '(' {
+            depth += 1
+        } else if bs[end] == ')' {
+            depth -= 1
+            if depth == 0 { break }
+        }
+        end += 1
+    }
+    if end <= start { return .None }
+    let arg_view: view str = line[start..end]
+    let parts = arg_view.to_owned().split(",")
+    if parts.len() < 10 { return .None }
+    let .Some(mode_f) = parse_f64_opt(parts[3]) else { return .None }
+    let mode = mode_f.round().to_i64()
+    let .Some(ox) = parse_f64_opt(parts[4]) else { return .None }
+    let .Some(oy) = parse_f64_opt(parts[5]) else { return .None }
+    let .Some(oz) = parse_f64_opt(parts[6]) else { return .None }
+    let .Some(a0) = parse_f64_opt(parts[7]) else { return .None }
+    let .Some(a1) = parse_f64_opt(parts[8]) else { return .None }
+    let .Some(a2) = parse_f64_opt(parts[9]) else { return .None }
+    if (mode >> 6) != 0 { return .None }
+
+    let r: [[f64; 3]; 3] = [
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+    ]
+    let angles: [f64; 3] = [a0, a1, a2]
+    let d2r = std.f64.PI / 180.0
+    for k in 0..3u64 {
+        let rad = angles[k] * d2r
+        let s = rad.sin()
+        let c = rad.cos()
+        let ax_code = (mode >> (2 * k.to_i64())) & 3
+        let step: [[f64; 3]; 3] = match ax_code {
+            1 => [[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]],
+            2 => [[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]],
+            3 => [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]],
+            _ => return .None,
+        }
+        let next: [[f64; 3]; 3] = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
+        for i in 0..3u64 {
+            for j in 0..3u64 {
+                next[i][j] = r[i][0] * step[0][j] + r[i][1] * step[1][j] + r[i][2] * step[2][j]
+            }
+        }
+        r = next
+    }
+    .Some(Cycle800Plane {
+        origin: [ox, oy, oz],
+        u: [r[0][0], r[1][0], r[2][0]],
+        v: [r[0][1], r[1][1], r[2][1]],
+        w: [r[0][2], r[1][2], r[2][2]],
+    })
+}
+
+/// Active tilted work-plane coordinate frame for 5-axis / mill-turn G-code replay.
+@derive(Eq, Show)
+pub struct ActiveGcodePlane {
+    pub origin: [f64; 3],
+    pub u: [f64; 3],
+    pub v: [f64; 3],
+    pub w: [f64; 3],
+    pub is_identity: bool,
+}
+
+pub fn ActiveGcodePlane.identity() -> ActiveGcodePlane {
+    ActiveGcodePlane {
+        origin: [0.0, 0.0, 0.0],
+        u: [1.0, 0.0, 0.0],
+        v: [0.0, 1.0, 0.0],
+        w: [0.0, 0.0, 1.0],
+        is_identity: true,
+    }
+}
+
+pub fn ActiveGcodePlane.from_g68_2(origin: [f64; 3], i_deg: f64, j_deg: f64, k_deg: f64) -> ActiveGcodePlane {
+    let (u, v, w) = clearnc_core.simulate_mill5.basis_from_euler_zxz(i_deg, j_deg, k_deg)
+    ActiveGcodePlane { origin, u, v, w, is_identity: false }
+}
+
+pub fn ActiveGcodePlane.from_dwo(a_deg: f64, b_deg: f64, c_deg: f64) -> ActiveGcodePlane {
+    let (u, v, w) = clearnc_core.simulate_mill5.work_plane_basis_5x(a_deg, b_deg, c_deg)
+    ActiveGcodePlane { origin: [0.0, 0.0, 0.0], u, v, w, is_identity: false }
+}
+
+pub fn ActiveGcodePlane.from_oo88(args: OkumaOo88Args) -> ActiveGcodePlane {
+    let (u, v, w) = clearnc_core.simulate_mill5.work_plane_basis_5x(args.pa_deg, args.pb_deg, args.pc_deg)
+    ActiveGcodePlane { origin: args.origin, u, v, w, is_identity: false }
+}
+
+pub fn ActiveGcodePlane.from_cycle800(c: Cycle800Plane) -> ActiveGcodePlane {
+    ActiveGcodePlane { origin: c.origin, u: c.u, v: c.v, w: c.w, is_identity: false }
+}
+
+pub fn ActiveGcodePlane.to_global(p: ActiveGcodePlane, lx: f64, ly: f64, lz: f64) -> [f64; 3] {
+    [
+        p.origin[0] + lx * p.u[0] + ly * p.v[0] + lz * p.w[0],
+        p.origin[1] + lx * p.u[1] + ly * p.v[1] + lz * p.w[1],
+        p.origin[2] + lx * p.u[2] + ly * p.v[2] + lz * p.w[2],
+    ]
+}
+
+pub fn ActiveGcodePlane.from_global(p: ActiveGcodePlane, g: [f64; 3]) -> [f64; 3] {
+    let dx = g[0] - p.origin[0]
+    let dy = g[1] - p.origin[1]
+    let dz = g[2] - p.origin[2]
+    [
+        dx * p.u[0] + dy * p.u[1] + dz * p.u[2],
+        dx * p.v[0] + dy * p.v[1] + dz * p.v[2],
+        dx * p.w[0] + dy * p.w[1] + dz * p.w[2],
+    ]
+}
+
+/// Exact signed distance from `(px, py)` to a declared ClearNC `EvaluatedContour` (transformed by `tr`).
+/// Negative strictly inside the contour, `0` on boundary, positive outside.
+pub fn signed_dist_contour(
+    px: f64,
+    py: f64,
+    contour: clearnc_core.ir.EvaluatedContour,
+    tr: clearnc_core.ir.Transform2D,
+) -> Option<f64> {
+    // Fast analytical path for single-item unreflected rect or circle with simple translation
+    let is_simple_trans = (tr.a - 1.0).abs() < 1e-9 && tr.b.abs() < 1e-9
+        && tr.c.abs() < 1e-9 && (tr.d - 1.0).abs() < 1e-9
+    if is_simple_trans && contour.items.len() == 1 {
+        let item = contour.items[0]
+        if item.kind == "circle" {
+            let (cx, cy) = if item.fields.get_view("center") is .Some(v) { v.as_xy() ?? (0.0f64, 0.0f64) } else { (0.0f64, 0.0f64) }
+            let dia = if item.fields.get_view("dia") is .Some(v) { v.as_f64() ?? 0.0 } else { 0.0 }
+            if dia > 0.0 {
+                return .Some((px - (cx + tr.tx)).hypot(py - (cy + tr.ty)) - dia * 0.5)
+            }
+        } else if item.kind == "rect" {
+            let (cx, cy) = if item.fields.get_view("center") is .Some(v) { v.as_xy() ?? (0.0f64, 0.0f64) } else { (0.0f64, 0.0f64) }
+            let (w, h) = if item.fields.get_view("size") is .Some(v) { v.as_xy() ?? (0.0f64, 0.0f64) } else { (0.0f64, 0.0f64) }
+            let cr = if item.fields.get_view("corner_rad") is .Some(v) { v.as_f64() ?? 0.0 } else { 0.0 }
+            if w > 0.0 && h > 0.0 {
+                let hw = w * 0.5
+                let hh = h * 0.5
+                let eff_cr = cr.clamp(0.0, hw.min(hh))
+                let qx = (px - (cx + tr.tx)).abs() - (hw - eff_cr)
+                let qy = (py - (cy + tr.ty)).abs() - (hh - eff_cr)
+                let out_d = qx.max(0.0).hypot(qy.max(0.0))
+                let in_d = qx.max(qy).min(0.0)
+                return .Some(out_d + in_d - eff_cr)
+            }
+        }
+    }
+
+    // General polygon fallback via Layer-0 `geom2d.contour_to_polygon`
+    let .Some(poly) = clearnc_core.geom2d.contour_to_polygon(contour) else { return .None }
+    if poly.len() < 3 { return .None }
+    let transformed: Vec<clearnc_core.geom2d.Vec2> = Vec.with_capacity(poly.len())
+    for pt in poly {
+        let (tx, ty) = tr.apply_xy(pt.x, pt.y)
+        transformed.push(clearnc_core.geom2d.Vec2.new(tx, ty))
+    }
+    let sd = clearnc_core.geom2d.point_to_polygon_signed_dist(
+        clearnc_core.geom2d.Vec2.new(px, py),
+        transformed.view_of(),
+    )
+    // geom2d.point_to_polygon_signed_dist returns positive inside, negative outside -> negate to match ClearNC gouge convention (negative inside)
+    .Some(-sd)
+}
+
+// ============================================================================
+// MULTI-DIALECT G-CODE LINE PARSER FOR GOUGE REPLAY
+// ============================================================================
+
+priv struct ParsedGougeLine {
+    words: Vec<(u8, f64)>,
+    g_sub_codes: Vec<(i64, i64)>,
+    siemens_keywords: Vec<str>,
+    cycle_calls: Vec<str>,
+    cr: Option<f64>,
+    named_tool: Option<str>,
+    has_okuma_call: bool,
+}
+
+priv fn parsed_line_is_empty(p: ParsedGougeLine) -> bool {
+    p.words.is_empty()
+        && p.g_sub_codes.is_empty()
+        && p.siemens_keywords.is_empty()
+        && p.cycle_calls.is_empty()
+        && p.cr.is_none()
+        && p.named_tool.is_none()
+        && !p.has_okuma_call
+}
+
+priv fn has_kw(p: ParsedGougeLine, kw: str) -> bool {
+    for k in p.siemens_keywords {
+        if k == kw { return true }
+    }
+    false
+}
+
+priv fn has_cycle(p: ParsedGougeLine, name: str) -> bool {
+    for c in p.cycle_calls {
+        if c == name { return true }
+    }
+    false
+}
+
+priv fn parse_comment_number(line: str, prefix: str) -> Option<u64> {
+    let upper = to_upper_ascii(line)
+    let pos_opt: Option<u64> = try {
+        .Some(upper.find(prefix)?)
+    } catch {
+        NotFound { .. } => .None
+    }
+    let .Some(pos) = pos_opt else { return .None }
+    let start = pos + prefix.len()
+    let bs: [u8] = upper
+    let end = start
+    while end < bs.len() && is_ascii_digit(bs[end]) {
+        end += 1
+    }
+    if end == start { return .None }
+    let num_view: view str = upper[start..end]
+    parse_u64_opt(num_view.to_owned())
+}
+
+priv fn parse_step_comment(line: str) -> Option<u64> {
+    or_opt_u64(
+        or_opt_u64(parse_comment_number(line, "(STEP "), parse_comment_number(line, "; STEP ")),
+        parse_comment_number(line, ";STEP "),
+    )
+}
+
+priv fn decode_lathe_tool_station(raw_t: u64) -> u64 {
+    if raw_t >= 10000 {
+        (raw_t / 100) % 100
+    } else if raw_t >= 100 {
+        raw_t / 100
+    } else {
+        raw_t
+    }
+}
+
+priv fn parse_gouge_line(raw: str) -> ParsedGougeLine {
+    let out = ParsedGougeLine {
+        words: [],
+        g_sub_codes: [],
+        siemens_keywords: [],
+        cycle_calls: [],
+        cr: .None,
+        named_tool: .None,
+        has_okuma_call: false,
+    }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return out }
+    let first = trimmed.byte(0)
+    if first == '%' || first == '$' || first == '#' { return out }
+    let upper_trim = to_upper_ascii(trimmed)
+    if upper_trim.starts_with("IF ") || upper_trim.starts_with("IF[") { return out }
+
+    // Strip comments while extracting Siemens CYCLExxx(...) / TRAORI(...) calls
+    let bs: [u8] = trimmed
+    let code_b = std.bytes.Bytes.with_capacity(bs.len())
+    let i: u64 = 0
+    let in_quote = false
+    while i < bs.len() {
+        let ch = bs[i]
+        if in_quote {
+            code_b.push_byte(ch)
+            if ch == '"' { in_quote = false }
+            i += 1
+            continue
+        }
+        if ch == '"' {
+            in_quote = true
+            code_b.push_byte(ch)
+            i += 1
+            continue
+        }
+        if ch == ';' { break }
+        if ch == '(' {
+            // Check if trailing identifier in code_b is CYCLExxx or TRAORI
+            let cur_s = code_b.view_of()
+            let end_idx = cur_s.len()
+            while end_idx > 0 && is_ascii_space(cur_s[end_idx - 1]) { end_idx -= 1 }
+            let start_idx = end_idx
+            while start_idx > 0 && (is_ascii_alnum(cur_s[start_idx - 1]) || cur_s[start_idx - 1] == '_') {
+                start_idx -= 1
+            }
+            let ident_b = std.bytes.Bytes.with_capacity(end_idx - start_idx)
+            for k in start_idx..end_idx {
+                ident_b.push_byte(ascii_upper_byte(cur_s[k]))
+            }
+            let ident = ident_b.into_str_lossy()
+            let is_call = ident == "TRAORI" || (ident.starts_with("CYCLE") && ident.len() > 5)
+            if is_call {
+                code_b.truncate(start_idx)
+                out.cycle_calls.push(ident)
+                let depth: i64 = 1
+                i += 1
+                while i < bs.len() && depth > 0 {
+                    if bs[i] == '(' {
+                        depth += 1
+                    } else if bs[i] == ')' {
+                        depth -= 1
+                    }
+                    i += 1
+                }
+                code_b.push_byte(' ')
+            } else {
+                i += 1
+                while i < bs.len() && bs[i] != ')' { i += 1 }
+                if i < bs.len() { i += 1 }
+                code_b.push_byte(' ')
+            }
+            continue
+        }
+        code_b.push_byte(ch)
+        i += 1
+    }
+
+    let code = code_b.into_str_lossy().trim()
+    if code.is_empty() { return out }
+    let code_upper = to_upper_ascii(code)
+    if code_upper == "CALL" || code_upper.starts_with("CALL ") {
+        out.has_okuma_call = true
+        return out
+    }
+    if code_upper.starts_with("O") && !code_upper.contains(" ") {
+        return out
+    }
+
+    let cb: [u8] = code
+    let p: u64 = 0
+    while p < cb.len() {
+        if is_ascii_space(cb[p]) {
+            p += 1
+            continue
+        }
+        // Skip Mitsubishi comma-prefixed words (,R1, ,S800)
+        if cb[p] == ',' {
+            p += 1
+            if p < cb.len() && is_ascii_alpha(cb[p]) { p += 1 }
+            if p < cb.len() && (cb[p] == '+' || cb[p] == '-') { p += 1 }
+            while p < cb.len() && (is_ascii_digit(cb[p]) || cb[p] == '.') { p += 1 }
+            continue
+        }
+        if !is_ascii_alpha(cb[p]) {
+            p += 1
+            continue
+        }
+        let a_end = p
+        while a_end < cb.len() && is_ascii_alpha(cb[a_end]) { a_end += 1 }
+        let alen = a_end - p
+        if alen >= 2 {
+            let id_v: view str = code[p..a_end]
+            let ident = to_upper_ascii(id_v.to_owned())
+            if a_end < cb.len() && cb[a_end] == '=' && ident == "CR" {
+                let ns = a_end + 1
+                let ne = ns
+                if ne < cb.len() && (cb[ne] == '+' || cb[ne] == '-') { ne += 1 }
+                while ne < cb.len() && (is_ascii_digit(cb[ne]) || cb[ne] == '.') { ne += 1 }
+                let nv: view str = code[ns..ne]
+                out.cr = parse_f64_opt(nv.to_owned())
+                p = ne
+                continue
+            }
+            if ident == "SUPA" || ident == "DIAMON" || ident == "DIAMOF" || ident == "MCALL" || ident == "TRAFOOF" {
+                out.siemens_keywords.push(ident)
+            }
+            p = a_end
+            continue
+        }
+
+        let letter = ascii_upper_byte(cb[p])
+        p += 1
+        // Siemens quoted tool name: T="ENDMILL_10"
+        if letter == 'T' && p < cb.len() && cb[p] == '=' {
+            p += 1
+            if p < cb.len() && cb[p] == '"' {
+                p += 1
+                let qs = p
+                while p < cb.len() && cb[p] != '"' { p += 1 }
+                let qv: view str = code[qs..p]
+                out.named_tool = .Some(qv.to_owned())
+                if p < cb.len() { p += 1 }
+                continue
+            }
+        }
+        let ns = p
+        if p < cb.len() && (cb[p] == '+' || cb[p] == '-') { p += 1 }
+        let has_dot = false
+        let dot_pos: u64 = 0
+        let has_digit = false
+        while p < cb.len() && (is_ascii_digit(cb[p]) || cb[p] == '.') {
+            if cb[p] == '.' {
+                has_dot = true
+                dot_pos = p
+            } else {
+                has_digit = true
+            }
+            p += 1
+        }
+        if !has_digit { continue }
+        let nv: view str = code[ns..p]
+        let nstr = nv.to_owned()
+        if letter == 'G' && has_dot && dot_pos + 1 < p {
+            let maj_v: view str = code[ns..dot_pos]
+            let min_v: view str = code[(dot_pos + 1)..p]
+            if parse_u64_opt(maj_v.to_owned()) is .Some(maj) {
+                if parse_u64_opt(min_v.to_owned()) is .Some(min) {
+                    out.g_sub_codes.push((maj.to_i64(), min.to_i64()))
+                    continue
+                }
+            }
+        }
+        if parse_f64_opt(nstr) is .Some(val) {
+            out.words.push((letter, val))
+        }
+    }
+    out
+}
+
+priv fn arc_ij_from_radius(
+    from: (f64, f64),
+    to: (f64, f64),
+    ccw: bool,
+    r_val: f64,
+) -> Option<(f64, f64)> {
+    let dx = to.0 - from.0
+    let dy = to.1 - from.1
+    let chord = dx.hypot(dy)
+    if chord < 1e-6 { return .None }
+    let rad = r_val.abs().max(chord * 0.5)
+    let h = (rad * rad - 0.25 * chord * chord).max(0.0).sqrt()
+    let nx = -dy / chord
+    let ny = dx / chord
+    let mx = 0.5 * (from.0 + to.0)
+    let my = 0.5 * (from.1 + to.1)
+    let sign = if (ccw && r_val >= 0.0) || (!ccw && r_val < 0.0) { 1.0 } else { -1.0 }
+    let cx = mx + sign * nx * h
+    let cy = my + sign * ny * h
+    .Some((cx - from.0, cy - from.1))
+}
+
+priv fn sample_xy_segment(
+    x0: f64,
+    y0: f64,
+    z0: f64,
+    x1: f64,
+    y1: f64,
+    z1: f64,
+    motion_mode: i64,
+    i_w: Option<f64>,
+    j_w: Option<f64>,
+    r_w: Option<f64>,
+) -> Vec<[f64; 3]> {
+    let pts: Vec<[f64; 3]> = []
+    if motion_mode == 2 || motion_mode == 3 {
+        let ccw = motion_mode == 3
+        let ij_opt: Option<(f64, f64)> = if i_w.is_some() || j_w.is_some() {
+            .Some((i_w ?? 0.0, j_w ?? 0.0))
+        } else if r_w is .Some(rv) {
+            arc_ij_from_radius((x0, y0), (x1, y1), ccw, rv)
+        } else {
+            .None
+        }
+        if ij_opt is .Some((iv, jv)) {
+            let cx = x0 + iv
+            let cy = y0 + jv
+            let rad = iv.hypot(jv)
+            if rad > 1e-5 {
+                let a0 = (y0 - cy).atan2(x0 - cx)
+                let a1 = (y1 - cy).atan2(x1 - cx)
+                let sweep = a1 - a0
+                if (x1 - x0).hypot(y1 - y0) < 1e-4 {
+                    sweep = if ccw { std.f64.TAU } else { -std.f64.TAU }
+                } else if ccw {
+                    while sweep <= 1e-6 { sweep += std.f64.TAU }
+                } else {
+                    while sweep >= -1e-6 { sweep -= std.f64.TAU }
+                }
+                let n = clamp_u64((sweep.abs() * rad / 0.5).ceil().to_u64(), 8, 64)
+                for k in 0..=n {
+                    let t = k.to_f64() / n.to_f64()
+                    let ang = a0 + sweep * t
+                    pts.push([cx + rad * ang.cos(), cy + rad * ang.sin(), z0 + (z1 - z0) * t])
+                }
+                return pts
+            }
+        }
+    }
+    let dist = (x1 - x0).hypot(y1 - y0).hypot(z1 - z0)
+    let n = clamp_u64((dist / 1.0).ceil().to_u64(), 2, 48)
+    for k in 0..=n {
+        let t = k.to_f64() / n.to_f64()
+        pts.push([x0 + (x1 - x0) * t, y0 + (y1 - y0) * t, z0 + (z1 - z0) * t])
+    }
+    pts
+}
+
+priv fn map_f64(m: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<f64> {
+    let .Some(v) = m.get_view(key) else { return .None }
+    v.as_f64()
+}
+
+priv fn map_str(m: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<str> {
+    let .Some(v) = m.get_view(key) else { return .None }
+    v.as_str()
+}
+
+priv fn build_tool_lookup(
+    plan: clearnc_core.ir.MotionPlan,
+    tooling_map: Option<Map<str, u64>>,
+) -> Map<u64, str> {
+    let slot_opt: Option<Map<str, clearnc_core.ir.ToolSlot>> = match tooling_map {
+        .Some(tm) => {
+            let sm: Map<str, clearnc_core.ir.ToolSlot> = Map.new()
+            tm.for_each { k, v => sm.insert(k.clone(), clearnc_core.ir.ToolSlot.simple(v)) }
+            .Some(sm)
+        }
+        .None => .None,
+    }
+    let resolved = plan.resolve_tool_slot_map(slot_opt)
+    let out: Map<u64, str> = Map.new()
+    resolved.for_each { name, slot =>
+        out.insert(slot.tool_number, name.clone())
+    }
+    out
+}
+
+priv fn resolve_named_tool(
+    prog: clearnc_core.ir.ExpandedProgram,
+    tool_lookup: Map<u64, str>,
+    name: str,
+) -> Option<str> {
+    if prog.tools.contains(name) { return .Some(name.clone()) }
+    let upper_n = to_upper_ascii(name)
+    let found: Option<str> = .None
+    prog.tools.for_each { k, _ =>
+        if found.is_none() && to_upper_ascii(k) == upper_n {
+            found = .Some(k.clone())
+        }
+    }
+    if found.is_some() { return found }
+    let stripped = if upper_trim_starts_t(upper_n) {
+        let tail: view str = upper_n[1..]
+        tail.to_owned()
+    } else {
+        upper_n
+    }
+    if parse_u64_opt(stripped) is .Some(num) {
+        return tool_lookup.get_cloned(num)
+    }
+    .None
+}
+
+priv fn upper_trim_starts_t(s: str) -> bool {
+    s.len() > 1 && s.byte(0) == 'T'
+}
+
+priv fn record_worst_gouge(
+    mut worst_map: Map<str, PartGougeFinding>,
+    setup_idx: u64,
+    program_key: str,
+    rule: str,
+    depth_mm: f64,
+    source_line: u64,
+    gcode_line: u64,
+    pos: [f64; 3],
+    msg: str,
+) {
+    let key = "${setup_idx}:${program_key}:${rule}"
+    let replace = match worst_map.get_view(key) {
+        .Some(prev) => depth_mm > prev.depth_mm,
+        .None => true,
+    }
+    if replace {
+        worst_map.insert(key, PartGougeFinding {
+            setup_index: setup_idx,
+            source_line,
+            gcode_line,
+            program_key: program_key.clone(),
+            rule: rule.clone(),
+            depth_mm: (depth_mm * 1000.0).round() / 1000.0,
+            position_xyz: clearnc_core.ir.Point3.new(
+                (pos[0] * 1000.0).round() / 1000.0,
+                (pos[1] * 1000.0).round() / 1000.0,
+                (pos[2] * 1000.0).round() / 1000.0,
+            ),
+            message: msg.clone(),
+        })
+    }
+}
+
+priv fn op_uses_controller_crc(op: clearnc_core.ir.ExpandedOp) -> bool {
+    if map_str(op.fields, "comp_mode") is .Some(cm) {
+        return cm == "controller" || cm == "wear"
+    }
+    false
+}
+
+priv fn check_milling_point_against_ops(
+    prog: clearnc_core.ir.ExpandedProgram,
+    ops: [clearnc_core.ir.ExpandedOp],
+    px: f64,
+    py: f64,
+    pz: f64,
+    tool_r: f64,
+    setup_idx: u64,
+    program_key: str,
+    gcode_line: u64,
+    global_pos: [f64; 3],
+    mut worst_map: Map<str, PartGougeFinding>,
+) {
+    for op in ops {
+        if op_uses_controller_crc(op) { continue }
+        let leave_wall = (map_f64(op.fields, "leave_wall") ?? 0.0).max(0.0)
+        let leave_floor = (map_f64(op.fields, "leave_floor") ?? 0.0).max(0.0)
+        let z_top = (map_f64(op.fields, "z_top") ?? 0.0) + op.transform.dz
+        let z_bot_opt: Option<f64> = match map_f64(op.fields, "z_bottom") {
+            .Some(zb) => .Some(zb + op.transform.dz),
+            .None => match map_f64(op.fields, "depth") {
+                .Some(d) => .Some(z_top - d.abs()),
+                .None => .None,
+            },
+        }
+        // Only check cuts actually below z_top
+        if pz > z_top + 0.5 { continue }
+
+        if op.kind == "pocket" || op.kind == "rest_pocket" || op.kind == "profile_inside" {
+            // 1. Floor gouge check
+            if z_bot_opt is .Some(z_bot) {
+                let floor_lim = z_bot + leave_floor
+                let floor_gouge = floor_lim - pz
+                if floor_gouge > GOUGE_TOL_MM {
+                    let gs = std.text.fmt_f64_fixed(floor_gouge, 3)
+                    let ls = std.text.fmt_f64_fixed(floor_lim, 3)
+                    let zs = std.text.fmt_f64_fixed(pz, 3)
+                    record_worst_gouge(
+                        mut worst_map,
+                        setup_idx,
+                        program_key,
+                        "mill_floor_gouge",
+                        floor_gouge,
+                        op.span.line,
+                        gcode_line,
+                        global_pos,
+                        "Finished-part floor gouge of ${gs}mm on G-code line ${gcode_line} (${op.kind} cut Z=${zs}mm below floor limit Z=${ls}mm).",
+                    )
+                }
+            }
+            // 2. Outer wall gouge check
+            let cname = or_opt_str(map_str(op.fields, "boundary"), map_str(op.fields, "contour")) ?? ""
+            if prog.contours.get_view(cname) is .Some(ctr) {
+                if signed_dist_contour(px, py, ctr.clone(), op.transform) is .Some(sd) {
+                    let wall_gouge = sd + tool_r + leave_wall
+                    if wall_gouge > GOUGE_TOL_MM {
+                        let gs = std.text.fmt_f64_fixed(wall_gouge, 3)
+                        record_worst_gouge(
+                            mut worst_map,
+                            setup_idx,
+                            program_key,
+                            "mill_pocket_wall_gouge",
+                            wall_gouge,
+                            op.span.line,
+                            gcode_line,
+                            global_pos,
+                            "Finished-part wall gouge of ${gs}mm into contour '${cname}' on G-code line ${gcode_line} (${op.kind}).",
+                        )
+                    }
+                }
+            }
+            // 3. Island boss gouge check
+            if op.fields.get_view("islands") is .Some(.List(isl_items)) {
+                for isl in isl_items {
+                    if isl.as_str() is .Some(iname) {
+                        if prog.contours.get_view(iname) is .Some(ictr) {
+                            if signed_dist_contour(px, py, ictr.clone(), op.transform) is .Some(sd_i) {
+                                let boss_gouge = -sd_i + tool_r + leave_wall
+                                if boss_gouge > GOUGE_TOL_MM {
+                                    let gs = std.text.fmt_f64_fixed(boss_gouge, 3)
+                                    record_worst_gouge(
+                                        mut worst_map,
+                                        setup_idx,
+                                        program_key,
+                                        "mill_island_gouge",
+                                        boss_gouge,
+                                        op.span.line,
+                                        gcode_line,
+                                        global_pos,
+                                        "Finished-part island gouge of ${gs}mm into boss '${iname}' on G-code line ${gcode_line}.",
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if op.kind == "profile_outside" {
+            let cname = or_opt_str(map_str(op.fields, "contour"), map_str(op.fields, "boundary")) ?? ""
+            if prog.contours.get_view(cname) is .Some(ctr) {
+                if signed_dist_contour(px, py, ctr.clone(), op.transform) is .Some(sd) {
+                    let wall_gouge = -sd + tool_r + leave_wall
+                    if wall_gouge > GOUGE_TOL_MM {
+                        let gs = std.text.fmt_f64_fixed(wall_gouge, 3)
+                        record_worst_gouge(
+                            mut worst_map,
+                            setup_idx,
+                            program_key,
+                            "mill_outer_profile_gouge",
+                            wall_gouge,
+                            op.span.line,
+                            gcode_line,
+                            global_pos,
+                            "Finished-part outer profile gouge of ${gs}mm into '${cname}' on G-code line ${gcode_line}.",
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn replay_milling_gcode(
+    prog: clearnc_core.ir.ExpandedProgram,
+    exp_setup: clearnc_core.ir.ExpandedSetup,
+    setup_idx: u64,
+    tool_lookup: Map<u64, str>,
+    program_key: str,
+    nc_text: str,
+    require_mill_mode: bool,
+    is_trunnion_ab: bool,
+    mut worst_map: Map<str, PartGougeFinding>,
+) {
+    let step_index: u64 = 0
+    let cur_tool: Option<str> = .None
+    let staged_tool: Option<str> = .None
+    let motion_mode: i64 = 0
+    let abs_mode = true
+    let mcall_active = false
+    let rtcp_active = false
+    let in_mill_mode = !require_mill_mode
+    let active_plane = ActiveGcodePlane.identity()
+    let g68_angle_rad: f64 = 0.0
+    let g68_cx: f64 = 0.0
+    let g68_cy: f64 = 0.0
+    let g68_active = false
+    let cur_a: f64 = 0.0
+    let cur_b: f64 = 0.0
+    let cur_c: f64 = 0.0
+    let cur_x: f64 = 0.0
+    let cur_y: f64 = 0.0
+    let cur_z: f64 = 30.0
+
+    let lines = nc_text.lines()
+    for line_idx in 0..lines.len() {
+        let gcode_line = line_idx + 1
+        let raw_line = lines[line_idx]
+        if parse_step_comment(raw_line) is .Some(st) {
+            step_index = st
+        }
+        let parsed = parse_gouge_line(raw_line)
+        if parsed_line_is_empty(parsed) { continue }
+
+        let has_supa = has_kw(parsed, "SUPA")
+        let has_mcall = has_kw(parsed, "MCALL")
+        let has_trafoof = has_kw(parsed, "TRAFOOF")
+        let has_diam = has_kw(parsed, "DIAMON") || has_kw(parsed, "DIAMOF")
+        if has_trafoof { rtcp_active = false }
+
+        let skip_line = has_supa || has_trafoof || has_diam || parsed.has_okuma_call
+
+        // Okuma OSP `CALL OO88` tilted work plane activation / cancel
+        if parsed.has_okuma_call {
+            if parse_okuma_oo88_args(raw_line) is .Some(oo88) {
+                active_plane = ActiveGcodePlane.from_oo88(oo88)
+                motion_mode = 0
+            } else if to_upper_ascii(raw_line).contains("OO88") {
+                active_plane = ActiveGcodePlane.identity()
+                motion_mode = 0
+            }
+            continue
+        }
+
+        // Siemens `CYCLE800` tilted work plane activation / cancel
+        if has_cycle(parsed, "CYCLE800") {
+            match parse_cycle800_args(raw_line) {
+                .Some(c800) => active_plane = ActiveGcodePlane.from_cycle800(c800),
+                .None => active_plane = ActiveGcodePlane.identity(),
+            }
+            motion_mode = 0
+            skip_line = true
+        }
+        if has_cycle(parsed, "TRAORI") {
+            rtcp_active = true
+            skip_line = true
+        } else if !parsed.cycle_calls.is_empty() {
+            if has_mcall {
+                mcall_active = true
+                motion_mode = 81
+            }
+            skip_line = true
+        } else if has_mcall {
+            mcall_active = false
+            motion_mode = 80
+            skip_line = true
+        }
+
+        let is_g68_2 = false
+        for sub in parsed.g_sub_codes {
+            if sub.0 == 68 && sub.1 == 2 {
+                is_g68_2 = true
+                skip_line = true
+            } else if (sub.0 == 43 && sub.1 == 4) || (sub.0 == 43 && sub.1 == 5) {
+                rtcp_active = true
+                skip_line = true
+            } else if (sub.0 == 5 && sub.1 == 1) || (sub.0 == 53 && sub.1 == 1) {
+                skip_line = true
+            } else if (sub.0 == 33 && sub.1 == 1) || (sub.0 == 84 && sub.1 == 2) {
+                motion_mode = 84
+                skip_line = true
+            }
+        }
+
+        if in_mill_mode {
+            if parsed.named_tool is .Some(nt) {
+                if resolve_named_tool(prog, tool_lookup, nt) is .Some(rt) {
+                    staged_tool = .Some(rt)
+                }
+            }
+        }
+
+        let has_m06 = false
+        let has_d_pos = false
+        let activate_dwo = false
+        let cancel_twp = false
+        let activate_g68_2d = false
+        let x_w: Option<f64> = .None
+        let y_w: Option<f64> = .None
+        let z_w: Option<f64> = .None
+        let a_w: Option<f64> = .None
+        let b_w: Option<f64> = .None
+        let c_w: Option<f64> = .None
+        let i_w: Option<f64> = .None
+        let j_w: Option<f64> = .None
+        let k_w: Option<f64> = .None
+        let r_w: Option<f64> = parsed.cr
+
+        for w in parsed.words {
+            let letter = w.0
+            let val = w.1
+            match letter {
+                'G' => {
+                    let g = val.round().to_i64()
+                    match g {
+                        0 | 1 | 2 | 3 => motion_mode = g,
+                        4 | 5 | 10 | 15 | 28 | 30 | 33 | 53 | 65 | 70 | 71 | 130 | 131 | 140 | 141 | 187 => skip_line = true,
+                        49 => rtcp_active = false,
+                        68 => { activate_g68_2d = true; skip_line = true }
+                        69 | 255 => { cancel_twp = true; g68_active = false; skip_line = true }
+                        169 | 234 => { rtcp_active = true; skip_line = true }
+                        170 => { rtcp_active = false; skip_line = true }
+                        254 => { activate_dwo = true; skip_line = true }
+                        74 | 77 | 78 | 81 | 82 | 83 | 84 | 85 | 86 | 87 | 88 | 89 | 274 | 284 => motion_mode = g,
+                        80 => motion_mode = 80,
+                        90 => abs_mode = true,
+                        91 => abs_mode = false,
+                        100 => { has_m06 = true; motion_mode = 0 }
+                        _ => {}
+                    }
+                }
+                'M' => {
+                    let m = val.round().to_i64()
+                    if m == 6 {
+                        has_m06 = true
+                    } else if m == 29 || m == 298 || m == 299 {
+                        skip_line = true
+                    } else if require_mill_mode && (m == 200 || m == 110) {
+                        in_mill_mode = true
+                        motion_mode = 0
+                        skip_line = true
+                    } else if require_mill_mode && (m == 202 || m == 109) {
+                        in_mill_mode = false
+                        motion_mode = 0
+                        active_plane = ActiveGcodePlane.identity()
+                        skip_line = true
+                    }
+                }
+                'T' => {
+                    if in_mill_mode {
+                        let tnum = val.round().max(0.0).to_u64()
+                        if tool_lookup.get_cloned(tnum) is .Some(tname) {
+                            staged_tool = .Some(tname)
+                        }
+                    }
+                }
+                'D' => { if val > 0.0 { has_d_pos = true } }
+                'X' => x_w = .Some(val),
+                'Y' => y_w = .Some(val),
+                'Z' => z_w = .Some(val),
+                'A' => a_w = .Some(val),
+                'B' => b_w = .Some(val),
+                'C' => c_w = .Some(val),
+                'I' => i_w = .Some(val),
+                'J' => j_w = .Some(val),
+                'K' => k_w = .Some(val),
+                'R' => r_w = .Some(val),
+                _ => {}
+            }
+        }
+
+        if in_mill_mode && (has_m06 || (cur_tool.is_none() && has_d_pos)) {
+            if staged_tool is .Some(st) {
+                cur_tool = .Some(st.clone())
+            }
+        }
+
+        if is_g68_2 {
+            active_plane = ActiveGcodePlane.from_g68_2(
+                [x_w ?? 0.0, y_w ?? 0.0, z_w ?? 0.0],
+                i_w ?? 0.0,
+                j_w ?? 0.0,
+                k_w ?? 0.0,
+            )
+            motion_mode = 0
+            continue
+        }
+        if activate_g68_2d {
+            g68_cx = x_w ?? 0.0
+            g68_cy = y_w ?? 0.0
+            g68_angle_rad = (r_w ?? 0.0) * std.f64.PI / 180.0
+            g68_active = true
+            continue
+        }
+        if !skip_line {
+            if a_w is .Some(a) { cur_a = a }
+            if b_w is .Some(b) { cur_b = b }
+            if c_w is .Some(c) { cur_c = c }
+        }
+        if activate_dwo {
+            active_plane = if is_trunnion_ab {
+                ActiveGcodePlane.from_dwo(cur_a, 0.0, cur_b)
+            } else {
+                ActiveGcodePlane.from_dwo(cur_a, cur_b, cur_c)
+            }
+            motion_mode = 0
+            continue
+        }
+        if cancel_twp {
+            active_plane = ActiveGcodePlane.identity()
+            motion_mode = 0
+            continue
+        }
+
+        if !in_mill_mode || skip_line || rtcp_active || (x_w.is_none() && y_w.is_none() && z_w.is_none()) {
+            continue
+        }
+
+        let next_x = match x_w {
+            .Some(v) => if abs_mode { v } else { cur_x + v },
+            .None => cur_x,
+        }
+        let next_y = match y_w {
+            .Some(v) => if abs_mode { v } else { cur_y + v },
+            .None => cur_y,
+        }
+        let next_z = match z_w {
+            .Some(v) => if abs_mode { v } else { cur_z + v },
+            .None => cur_z,
+        }
+
+        let has_rot = a_w.is_some() || b_w.is_some() || c_w.is_some()
+        let is_cut = !mcall_active && !has_rot && (motion_mode >= 1 && motion_mode <= 3)
+
+        if is_cut {
+            // Collect candidate ops from active step (or all steps if no step comment)
+            let matched_ops: Vec<clearnc_core.ir.ExpandedOp> = []
+            for st in exp_setup.steps {
+                if step_index > 0 && st.index != step_index { continue }
+                for op in st.ops {
+                    let tool_ok = match cur_tool {
+                        .Some(ct) => match map_str(op.fields, "tool") {
+                            .Some(ot) => ot == ct,
+                            .None => true,
+                        },
+                        .None => true,
+                    }
+                    if !tool_ok { continue }
+                    // For 5-axis tilted planes, filter ops whose work_plane matches active_plane
+                    if !active_plane.is_identity {
+                        if op.work_plane is .Some(wp) {
+                            let (_, _, w_op) = clearnc_core.simulate_mill5.work_plane_basis_5x(
+                                wp.tilt_a_deg, wp.tilt_b_deg, wp.rotate_c_deg,
+                            )
+                            let align = clearnc_core.simulate_mill5.v3_dot(w_op, active_plane.w)
+                            if align < 0.99 { continue }
+                        }
+                    }
+                    matched_ops.push(op.clone())
+                }
+            }
+
+            if !matched_ops.is_empty() {
+                let tool_r = match cur_tool {
+                    .Some(tn) => if prog.tools.get_view(tn) is .Some(td) {
+                        (map_f64(td.fields, "dia") ?? 10.0) * 0.5
+                    } else {
+                        5.0
+                    },
+                    .None => 5.0,
+                }
+                let samples = sample_xy_segment(cur_x, cur_y, cur_z, next_x, next_y, next_z, motion_mode, i_w, j_w, r_w)
+                for pt in samples {
+                    let (eval_x, eval_y) = if g68_active {
+                        let dx = pt[0] - g68_cx
+                        let dy = pt[1] - g68_cy
+                        let ca = g68_angle_rad.cos()
+                        let sa = g68_angle_rad.sin()
+                        (g68_cx + dx * ca - dy * sa, g68_cy + dx * sa + dy * ca)
+                    } else {
+                        (pt[0], pt[1])
+                    }
+                    let gpos = if active_plane.is_identity {
+                        [eval_x, eval_y, pt[2]]
+                    } else {
+                        active_plane.to_global(eval_x, eval_y, pt[2])
+                    }
+                    // For tilted ops with an explicit work_plane origin, transform global point into op's declared plane!
+                    for op in matched_ops {
+                        let (ox, oy, oz) = if op.work_plane is .Some(wp) {
+                            let (ou, ov, ow) = clearnc_core.simulate_mill5.work_plane_basis_5x(
+                                wp.tilt_a_deg, wp.tilt_b_deg, wp.rotate_c_deg,
+                            )
+                            let op_plane = ActiveGcodePlane {
+                                origin: [wp.origin_mm.x, wp.origin_mm.y, wp.origin_mm.z],
+                                u: ou,
+                                v: ov,
+                                w: ow,
+                                is_identity: false,
+                            }
+                            let lp = op_plane.from_global(gpos)
+                            (lp[0], lp[1], lp[2])
+                        } else {
+                            (eval_x, eval_y, pt[2])
+                        }
+                        let one_op: Vec<clearnc_core.ir.ExpandedOp> = [op.clone()]
+                        check_milling_point_against_ops(
+                            prog,
+                            one_op.view_of(),
+                            ox,
+                            oy,
+                            oz,
+                            tool_r,
+                            setup_idx,
+                            program_key,
+                            gcode_line,
+                            gpos,
+                            mut worst_map,
+                        )
+                    }
+                }
+            }
+        }
+
+        cur_x = next_x
+        cur_y = next_y
+        cur_z = next_z
+    }
+}
+
+/// Evaluates the finished radius `r(z)` of an `EvaluatedProfile` at axial coordinate `z`, if covered.
+priv fn eval_lathe_profile_r_at_z(prof: clearnc_core.ir.EvaluatedProfile, z: f64) -> Option<f64> {
+    let n = prof.segments.len()
+    if n < 2 { return .None }
+    let best: Option<f64> = .None
+    let is_od = prof.side == "od"
+    for i in 0..(n - 1) {
+        let a = prof.segments[i]
+        let b = prof.segments[i + 1]
+        let za = a.z_mm.min(b.z_mm)
+        let zb = a.z_mm.max(b.z_mm)
+        if z < za - 0.05 || z > zb + 0.05 { continue }
+        let ra = a.dia_mm * 0.5
+        let rb = b.dia_mm * 0.5
+        let dz = b.z_mm - a.z_mm
+        let r_z = if dz.abs() > 1e-6 {
+            let t = ((z - a.z_mm) / dz).clamp(0.0, 1.0)
+            ra + (rb - ra) * t
+        } else {
+            if is_od { ra.min(rb) } else { ra.max(rb) }
+        }
+        best = match best {
+            .Some(prev) => .Some(if is_od { prev.min(r_z) } else { prev.max(r_z) }),
+            .None => .Some(r_z),
+        }
+    }
+    best
+}
+
+priv fn replay_lathe_gcode(
+    prog: clearnc_core.ir.ExpandedProgram,
+    exp_setup: clearnc_core.ir.ExpandedSetup,
+    setup_idx: u64,
+    tool_lookup: Map<u64, str>,
+    program_key: str,
+    nc_text: str,
+    is_mill_turn: bool,
+    mut worst_map: Map<str, PartGougeFinding>,
+) {
+    let step_index: u64 = 0
+    let cur_tool: Option<str> = .None
+    let motion_mode: i64 = 0
+    let abs_mode = true
+    let diam_mode = true
+    let in_mill_mode = false
+    let cur_r: f64 = 100.0
+    let cur_z: f64 = 50.0
+
+    let lines = nc_text.lines()
+    for line_idx in 0..lines.len() {
+        let gcode_line = line_idx + 1
+        let raw_line = lines[line_idx]
+        if parse_step_comment(raw_line) is .Some(st) {
+            step_index = st
+        }
+        let parsed = parse_gouge_line(raw_line)
+        if parsed_line_is_empty(parsed) { continue }
+
+        if has_kw(parsed, "DIAMON") { diam_mode = true }
+        if has_kw(parsed, "DIAMOF") { diam_mode = false }
+        if parsed.has_okuma_call || has_kw(parsed, "SUPA") { continue }
+
+        let skip_line = false
+        let x_w: Option<f64> = .None
+        let z_w: Option<f64> = .None
+        let r_w: Option<f64> = parsed.cr
+
+        for w in parsed.words {
+            let letter = w.0
+            let val = w.1
+            match letter {
+                'G' => {
+                    let g = val.round().to_i64()
+                    match g {
+                        0 | 1 | 2 | 3 => motion_mode = g,
+                        7 => diam_mode = true,
+                        8 => diam_mode = false,
+                        4 | 28 | 30 | 50 | 53 | 70 | 71 | 72 | 76 | 92 => skip_line = true,
+                        90 => abs_mode = true,
+                        91 => abs_mode = false,
+                        _ => {}
+                    }
+                }
+                'M' => {
+                    let m = val.round().to_i64()
+                    if is_mill_turn && (m == 200 || m == 110) {
+                        in_mill_mode = true
+                        skip_line = true
+                    } else if is_mill_turn && (m == 202 || m == 109) {
+                        in_mill_mode = false
+                        motion_mode = 0
+                        skip_line = true
+                    }
+                }
+                'T' => {
+                    if !in_mill_mode {
+                        let raw_t = val.round().max(0.0).to_u64()
+                        let stn = decode_lathe_tool_station(raw_t)
+                        if tool_lookup.get_cloned(stn) is .Some(tn) {
+                            cur_tool = .Some(tn)
+                        }
+                    }
+                }
+                'X' => x_w = .Some(val),
+                'Z' => z_w = .Some(val),
+                'R' => r_w = .Some(val),
+                _ => {}
+            }
+        }
+        if in_mill_mode || skip_line || (x_w.is_none() && z_w.is_none()) { continue }
+
+        let next_r = match x_w {
+            .Some(xv) => {
+                let dr = if diam_mode { xv * 0.5 } else { xv }
+                if abs_mode { dr.abs() } else { (cur_r + dr).abs() }
+            }
+            .None => cur_r,
+        }
+        let next_z = match z_w {
+            .Some(zv) => if abs_mode { zv } else { cur_z + zv },
+            .None => cur_z,
+        }
+
+        let is_cut = motion_mode >= 1 && motion_mode <= 3
+        if is_cut {
+            // Find matching turning / boring ops in active step
+            for st in exp_setup.steps {
+                if step_index > 0 && st.index != step_index { continue }
+                for op in st.ops {
+                    let is_od_op = op.kind == "turn_rough" || op.kind == "turn_finish"
+                    let is_id_op = op.kind == "bore_rough" || op.kind == "bore_finish"
+                    if !is_od_op && !is_id_op { continue }
+                    if cur_tool is .Some(ct) {
+                        if map_str(op.fields, "tool") is .Some(ot) {
+                            if ot != ct { continue }
+                        }
+                    }
+                    let pname = map_str(op.fields, "profile") ?? ""
+                    let .Some(prof) = prog.profiles.get_view(pname) else { continue }
+                    let leave_x = (map_f64(op.fields, "leave_x") ?? 0.0).max(0.0)
+                    let nose_r = match cur_tool {
+                        .Some(tn) => if prog.tools.get_view(tn) is .Some(td) {
+                            (map_f64(td.fields, "nose_rad") ?? 0.0).max(0.0)
+                        } else {
+                            0.0
+                        },
+                        .None => 0.0,
+                    }
+
+                    let dist = (next_r - cur_r).hypot(next_z - cur_z)
+                    let n_samp = clamp_u64((dist / 0.5).ceil().to_u64(), 2, 48)
+                    let is_arc = motion_mode == 2 || motion_mode == 3
+                    let arc_r = (r_w ?? 0.0).abs()
+                    for k in 0..=n_samp {
+                        let t = k.to_f64() / n_samp.to_f64()
+                        let zs = cur_z + (next_z - cur_z) * t
+                        let rs = if is_arc && arc_r > 1e-4 {
+                            clearnc_core.simulate_millturn.eval_lathe_arc_radius_at_z(
+                                zs, cur_r, cur_z, next_r, next_z, arc_r, motion_mode == 2,
+                            )
+                        } else {
+                            cur_r + (next_r - cur_r) * t
+                        }
+                        if eval_lathe_profile_r_at_z(prof.clone(), zs) is .Some(prof_r) {
+                            if is_od_op {
+                                // OD gouge: cutting smaller radius than finished OD profile + allowance
+                                // (small nose_r allowance absorbed when transitioning concave corners)
+                                let min_r = (prof_r + leave_x - nose_r * 0.05).max(0.0)
+                                let gouge = min_r - rs
+                                if gouge > GOUGE_TOL_MM {
+                                    let gs = std.text.fmt_f64_fixed(gouge, 3)
+                                    let xs = std.text.fmt_f64_fixed(rs * 2.0, 3)
+                                    let ps = std.text.fmt_f64_fixed(min_r * 2.0, 3)
+                                    let zstr = std.text.fmt_f64_fixed(zs, 2)
+                                    record_worst_gouge(
+                                        mut worst_map,
+                                        setup_idx,
+                                        program_key,
+                                        "lathe_od_profile_gouge",
+                                        gouge,
+                                        op.span.line,
+                                        gcode_line,
+                                        [rs, 0.0, zs],
+                                        "Lathe OD profile gouge of ${gs}mm on G-code line ${gcode_line} at Z=${zstr}mm (cut dia ${xs}mm < target ${ps}mm for '${pname}').",
+                                    )
+                                }
+                            } else {
+                                // ID bore gouge: cutting larger radius than finished ID bore profile
+                                let max_r = (prof_r - leave_x).max(0.0)
+                                let gouge = rs - max_r
+                                if gouge > GOUGE_TOL_MM {
+                                    let gs = std.text.fmt_f64_fixed(gouge, 3)
+                                    let xs = std.text.fmt_f64_fixed(rs * 2.0, 3)
+                                    let ps = std.text.fmt_f64_fixed(max_r * 2.0, 3)
+                                    let zstr = std.text.fmt_f64_fixed(zs, 2)
+                                    record_worst_gouge(
+                                        mut worst_map,
+                                        setup_idx,
+                                        program_key,
+                                        "lathe_id_bore_gouge",
+                                        gouge,
+                                        op.span.line,
+                                        gcode_line,
+                                        [rs, 0.0, zs],
+                                        "Lathe ID bore over-cut gouge of ${gs}mm on G-code line ${gcode_line} at Z=${zstr}mm (cut dia ${xs}mm > target ${ps}mm for '${pname}').",
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        cur_r = next_r
+        cur_z = next_z
+    }
+}
+
+priv fn controller_is_trunnion_ab(
+    prog: clearnc_core.ir.ExpandedProgram,
+    controller: Option<str>,
+) -> bool {
+    if map_str(prog.machine, "kinematics") is .Some(k) {
+        if k == "trunnion_ab" { return true }
+    }
+    if controller is .Some(ctrl) {
+        if clearnc_core.machines.resolve_builtin_machine(ctrl) is .Some(m) {
+            if m.kinematics.archetype == "trunnion_ab" { return true }
+        }
+        let u = to_upper_ascii(ctrl)
+        if u.contains("TRUNNION_AB") || u.contains("HAAS_UMC_AB") { return true }
+    }
+    false
+}
+
+/// Verifies all finished-part gouge invariants (`CNC-GC06`) across all 4 flavors.
+pub fn verify_finished_part_gouges(
+    prog: clearnc_core.ir.ExpandedProgram,
+    plan: clearnc_core.ir.MotionPlan,
+    setup_nc: Map<str, str>,
+    tooling_map: Option<Map<str, u64>>,
+) -> GougeVerifyResult {
+    verify_finished_part_gouges_for_controller(prog, plan, setup_nc, tooling_map, .None)
+}
+
+/// Controller-aware entry point for finished-part gouge verification (`CNC-GC06`),
+/// resolving `trunnion_ab` A/B rotary axis mapping for Haas DWO (`G254`/`G255`).
+pub fn verify_finished_part_gouges_for_controller(
+    prog: clearnc_core.ir.ExpandedProgram,
+    plan: clearnc_core.ir.MotionPlan,
+    setup_nc: Map<str, str>,
+    tooling_map: Option<Map<str, u64>>,
+    controller: Option<str>,
+) -> GougeVerifyResult {
+    let is_trunnion_ab = controller_is_trunnion_ab(prog, controller)
+    let tool_lookup = build_tool_lookup(plan, tooling_map)
+    let worst_map: Map<str, PartGougeFinding> = Map.new()
+
+    // Pair each setup_nc program with its corresponding ExpandedSetup
+    let keys = setup_nc.keys_view()
+    for ki in 0..keys.len() {
+        let pkey = keys[ki]
+        let .Some(nc_text) = setup_nc.get_view(pkey) else { continue }
+        let setup_idx = ki + 1
+        let exp_setup = if ki < prog.setups.len() {
+            prog.setups[ki]
+        } else if !prog.setups.is_empty() {
+            prog.setups[0]
+        } else {
+            continue
+        }
+
+        match prog.flavor {
+            "mill_3axis" | "mill_5axis" => {
+                replay_milling_gcode(
+                    prog,
+                    exp_setup,
+                    setup_idx,
+                    tool_lookup,
+                    pkey,
+                    nc_text,
+                    false,
+                    is_trunnion_ab,
+                    mut worst_map,
+                )
+            }
+            "lathe" => {
+                replay_lathe_gcode(
+                    prog,
+                    exp_setup,
+                    setup_idx,
+                    tool_lookup,
+                    pkey,
+                    nc_text,
+                    false,
+                    mut worst_map,
+                )
+            }
+            "mill_turn" => {
+                replay_milling_gcode(
+                    prog,
+                    exp_setup,
+                    setup_idx,
+                    tool_lookup,
+                    pkey,
+                    nc_text,
+                    true,
+                    is_trunnion_ab,
+                    mut worst_map,
+                )
+                replay_lathe_gcode(
+                    prog,
+                    exp_setup,
+                    setup_idx,
+                    tool_lookup,
+                    pkey,
+                    nc_text,
+                    true,
+                    mut worst_map,
+                )
+            }
+            _ => {}
+        }
+    }
+
+    let issues: Vec<GougeVerifyIssue> = []
+    let findings: Vec<PartGougeFinding> = []
+    worst_map.for_each { _, f =>
+        let hint = match f.rule {
+            "mill_floor_gouge" => "Verify z_bottom, leave_floor, and tool length offset (G43 H) do not plunge past the finished floor.",
+            "mill_island_gouge" => "Check island contour offset, tool radius compensation, and lead-in clearance around the boss.",
+            "mill_pocket_wall_gouge" | "mill_outer_profile_gouge" => "Check tool diameter, leave_wall allowance, and tilted work-plane origin/angles (G68.2 / CYCLE800 / G254 / OO88).",
+            "lathe_od_profile_gouge" => "Verify OD turning profile X coordinates, leave_x, and tool nose radius compensation.",
+            "lathe_id_bore_gouge" => "Verify stepped ID bore diameters so roughing/finishing passes do not over-bore smaller steps.",
+            _ => "Inspect G-code coordinates against finished part geometry.",
+        }
+        issues.push(GougeVerifyIssue {
+            code: "CNC-GC06",
+            severity: .Error,
+            rule: f.rule.clone(),
+            message: f.message.clone(),
+            hint,
+            setup_index: f.setup_index,
+            source_line: f.source_line,
+            gcode_line: f.gcode_line,
+            program_key: f.program_key.clone(),
+        })
+        findings.push(f.clone())
+    }
+
+    GougeVerifyResult {
+        ok: issues.is_empty(),
+        issues,
+        findings,
+    }
+}

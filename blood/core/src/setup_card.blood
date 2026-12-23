@@ -1,0 +1,600 @@
+/// Shop-floor Pre-Flight Setup Card generator for ClearNC (`clearnc_core.setup_card`).
+///
+/// Builds a deterministic, machine- and setup-aware operator packet (`SetupCard`) from an
+/// `ExpandedProgram` and `MotionPlan`, serializable to pretty JSON via `std.json` and renderable
+/// to shop-floor Markdown or plain text. Depends strictly on Layer 0 (`ir`, `units`, `diagnostics`).
+namespace clearnc_core.setup_card
+
+pub const STICKOUT_CLEARANCE_MM: f64 = 5.0
+
+/// One entry in the Setup Card tool crib table (`T`, `H`, `D`, geometry, reach, and cutting limits).
+@derive(Default, Eq, Show, std.Json)
+pub struct SetupCardTool {
+    pub tool_number: u64 = 0,
+    pub h_offset: u64 = 0,
+    pub d_offset: u64 = 0,
+    pub name: str = "",
+    pub tool_type: str = "",
+    @std.Json(omit_empty: true)
+    pub dia_mm: Option<f64> = .None,
+    @std.Json(omit_empty: true)
+    pub flute_len_mm: Option<f64> = .None,
+    @std.Json(omit_empty: true)
+    pub reach_mm: Option<f64> = .None,
+    @std.Json(omit_empty: true)
+    pub min_stickout_mm: Option<f64> = .None,
+    @std.Json(omit_empty: true)
+    pub deepest_z_mm: Option<f64> = .None,
+    @std.Json(omit_empty: true)
+    pub max_rpm: Option<f64> = .None,
+    @std.Json(omit_empty: true)
+    pub max_feed_mm_min: Option<f64> = .None,
+}
+
+/// One operator `M00` pause / `clamp_swap` instruction checkpoint inside a setup.
+@derive(Default, Eq, Show, std.Json)
+pub struct SetupCardPause {
+    pub step_index: u64 = 0,
+    pub step_title: str = "",
+    pub reason: str = "",
+    @std.Json(omit_empty: true)
+    pub install_clamps: Vec<str> = [],
+    @std.Json(omit_empty: true)
+    pub release_clamps: Vec<str> = [],
+    @std.Json(omit_empty: true)
+    pub checklist: Vec<str> = [],
+}
+
+/// Per-setup workholding, datum, WCS, safety-plane, cycle-time, and pause summary.
+@derive(Default, Eq, Show, std.Json)
+pub struct SetupCardSetup {
+    pub setup_index: u64 = 0,
+    pub title: str = "",
+    pub orientation: str = "+Z",
+    pub work_offset: str = "G54",
+    pub workholding_type: str = "unspecified",
+    pub datum_x: str = "stock_center",
+    pub datum_y: str = "stock_center",
+    pub datum_z: str = "stock_top",
+    pub retract_z_mm: f64 = 25.0,
+    pub clearance_z_mm: f64 = 2.0,
+    pub estimated_cycle_seconds: f64 = 0.0,
+    pub step_count: u64 = 0,
+    @std.Json(omit_empty: true)
+    pub pauses: Vec<SetupCardPause> = [],
+}
+
+/// Complete shop-floor pre-flight Setup Card packet for a ClearNC program.
+@derive(Default, Eq, Show, std.Json)
+pub struct SetupCard {
+    pub program_name: str = "",
+    pub flavor: str = "",
+    pub material: str = "",
+    pub units: str = "metric",
+    pub controller: str = "",
+    pub machine_name: str = "",
+    pub estimated_cycle_seconds: f64 = 0.0,
+    pub tool_changes: u64 = 0,
+    pub stock_form: str = "block",
+    @std.Json(omit_empty: true)
+    pub stock_size_x_mm: Option<f64> = .None,
+    @std.Json(omit_empty: true)
+    pub stock_size_y_mm: Option<f64> = .None,
+    @std.Json(omit_empty: true)
+    pub stock_size_z_mm: Option<f64> = .None,
+    pub stock_summary: str = "",
+    pub tools: Vec<SetupCardTool> = [],
+    pub setups: Vec<SetupCardSetup> = [],
+}
+
+priv fn eval_str(fields: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<str> {
+    let .Some(v) = fields.get_view(key) else { return .None }
+    match v {
+        .Str(s) => .Some(s.clone()),
+        .Ident(s) => .Some(s.clone()),
+        .Call { name, args, kwargs: _ } => {
+            if args.len() > 0 {
+                if args[0].as_str() is .Some(arg0) {
+                    return .Some("${name}(${arg0})")
+                }
+            }
+            .Some(name.clone())
+        }
+        _ => .None,
+    }
+}
+
+priv fn eval_f64(fields: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<f64> {
+    let .Some(v) = fields.get_view(key) else { return .None }
+    v.as_f64()
+}
+
+priv fn eval_str_list(fields: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(v) = fields.get_view(key) else { return out }
+    match v {
+        .List(items) => {
+            for it in items {
+                if it.as_str() is .Some(s) {
+                    out.push(move s)
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn fmt_fixed(v: f64, decimals: u64) -> str {
+    std.text.fmt_f64_fixed(v, decimals)
+}
+
+priv fn fmt_opt_mm(v: Option<f64>, decimals: u64) -> str {
+    match v {
+        .Some(x) => "${fmt_fixed(x, decimals)} mm",
+        .None => "-",
+    }
+}
+
+priv fn fmt_t_code(n: u64) -> str {
+    if n < 10 { "T0${n}" } else { "T${n}" }
+}
+
+priv fn fmt_h_code(n: u64) -> str {
+    if n < 10 { "H0${n}" } else { "H${n}" }
+}
+
+priv fn fmt_d_code(n: u64) -> str {
+    if n < 10 { "D0${n}" } else { "D${n}" }
+}
+
+priv fn estimate_single_setup_seconds(setup: clearnc_core.ir.SetupMotion) -> f64 {
+    let single_plan = clearnc_core.ir.MotionPlan {
+        program_name: "",
+        flavor: "",
+        material: "",
+        setups: [setup.clone()],
+    }
+    single_plan.estimate_cycle_seconds(15000.0, 6.0)
+}
+
+priv fn count_plan_tool_changes(plan: clearnc_core.ir.MotionPlan) -> u64 {
+    let count: u64 = 0
+    for su in plan.setups {
+        let active: Option<str> = .None
+        for mv in su.moves {
+            if mv.kind == "tool_change" {
+                if mv.tool_name is .Some(tn) {
+                    let same = match active {
+                        .Some(cur) => cur == tn,
+                        .None => false,
+                    }
+                    if !same {
+                        count += 1
+                        active = .Some(tn.clone())
+                    }
+                } else {
+                    count += 1
+                }
+            }
+        }
+    }
+    count
+}
+
+priv fn extract_stock_info(
+    prog: clearnc_core.ir.ExpandedProgram,
+) -> (str, Option<f64>, Option<f64>, Option<f64>, str) {
+    let form = eval_str(prog.stock, "form") ?? (
+        if prog.stock.contains("from_program") { "from_program" } else { "block" }
+    )
+    if prog.stock.get_view("size") is .Some(sz) {
+        match sz {
+            .Tuple(items) => {
+                if items.len() >= 3 {
+                    let sx = items[0].as_f64()
+                    let sy = items[1].as_f64()
+                    let szv = items[2].as_f64()
+                    if sx is .Some(x) {
+                        if sy is .Some(y) {
+                            if szv is .Some(z) {
+                                let summ = "${form} ${fmt_fixed(x, 1)} x ${fmt_fixed(y, 1)} x ${fmt_fixed(z, 1)} mm"
+                                return (form, .Some(x), .Some(y), .Some(z), summ)
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if eval_str(prog.stock, "from_program") is .Some(fp) {
+        let orient = eval_str(prog.stock, "orientation") ?? "default"
+        return (form, .None, .None, .None, "carryover from ${fp} (${orient})")
+    }
+    if eval_f64(prog.stock, "dia") is .Some(dia) {
+        let len_opt: Option<f64> = match eval_f64(prog.stock, "stick_out") {
+            .Some(v) => .Some(v),
+            .None => eval_f64(prog.stock, "length"),
+        }
+        let summ = match len_opt {
+            .Some(l) => "${form} DIA ${fmt_fixed(dia, 1)} x ${fmt_fixed(l, 1)} mm",
+            .None => "${form} DIA ${fmt_fixed(dia, 1)} mm",
+        }
+        return (form, .Some(dia), .Some(dia), len_opt, summ)
+    }
+    (form.clone(), .None, .None, .None, form)
+}
+
+priv fn build_tool_table(
+    prog: clearnc_core.ir.ExpandedProgram,
+    plan: clearnc_core.ir.MotionPlan,
+) -> Vec<SetupCardTool> {
+    let slots = plan.resolve_tool_slot_map(.None)
+    let deepest_z_by_tool: Map<str, f64> = Map.new()
+    let max_rpm_by_tool: Map<str, f64> = Map.new()
+    let max_feed_by_tool: Map<str, f64> = Map.new()
+
+    // Collect observed cutting depth, max RPM, and max feed from MotionPlan moves.
+    for su in plan.setups {
+        let cur_tool: Option<str> = .None
+        for mv in su.moves {
+            if mv.tool_name is .Some(tn) {
+                cur_tool = .Some(tn.clone())
+            }
+            let .Some(tn) = cur_tool else { continue }
+            if mv.spindle_rpm is .Some(rpm) {
+                let prev = max_rpm_by_tool.lookup(tn) ?? 0.0
+                if rpm > prev {
+                    max_rpm_by_tool.insert(tn.clone(), rpm)
+                }
+            }
+            if mv.feed is .Some(f) {
+                let prev = max_feed_by_tool.lookup(tn) ?? 0.0
+                if f > prev {
+                    max_feed_by_tool.insert(tn.clone(), f)
+                }
+            }
+            let is_cut = mv.kind == "linear"
+                || mv.kind == "arc_cw"
+                || mv.kind == "arc_ccw"
+                || mv.kind == "cycle_drill"
+                || mv.kind == "cycle_peck"
+                || mv.kind == "cycle_tap"
+            if is_cut {
+                let z_cand: Option<f64> = match mv.meta.z_bottom_mm {
+                    .Some(zb) => .Some(zb),
+                    .None => mv.z,
+                }
+                if z_cand is .Some(zv) {
+                    let prev_z = deepest_z_by_tool.lookup(tn) ?? std.f64.INFINITY
+                    if zv < prev_z {
+                        deepest_z_by_tool.insert(tn.clone(), zv)
+                    }
+                }
+            }
+        }
+    }
+
+    // Gather ordered unique tool names from tools_declared, plan.tools_used, and prog.tools.
+    let names: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for t in prog.tools_declared {
+        if seen.insert(t.clone()) {
+            names.push(t.clone())
+        }
+    }
+    for t in plan.tools_used {
+        if seen.insert(t.clone()) {
+            names.push(t.clone())
+        }
+    }
+    prog.tools.for_each { t, _ =>
+        if seen.insert(t.clone()) {
+            names.push(t.clone())
+        }
+    }
+
+    let tools: Vec<SetupCardTool> = []
+    let fallback_num: u64 = 1
+    for tname in names {
+        let slot = match slots.get_view(tname) {
+            .Some(s) => clearnc_core.ir.ToolSlot {
+                tool_number: s.tool_number,
+                length_offset_number: s.length_offset_number,
+                diameter_offset_number: s.diameter_offset_number,
+            },
+            .None => {
+                let n = fallback_num
+                fallback_num += 1
+                clearnc_core.ir.ToolSlot.simple(n)
+            }
+        }
+        let ttype: str = ""
+        let dia_mm: Option<f64> = .None
+        let flute_len_mm: Option<f64> = .None
+        let reach_mm: Option<f64> = .None
+        if prog.tools.get_view(tname) is .Some(tdef) {
+            ttype = eval_str(tdef.fields, "type") ?? ""
+            dia_mm = eval_f64(tdef.fields, "dia")
+            flute_len_mm = eval_f64(tdef.fields, "flute_len")
+            reach_mm = eval_f64(tdef.fields, "reach")
+        }
+        let deepest_z = deepest_z_by_tool.lookup(tname)
+        let min_stickout: Option<f64> = match deepest_z {
+            .Some(z) => {
+                let cut_d = if z < 0.0 { -z } else { 0.0 }
+                if cut_d > 0.0 { .Some(cut_d + STICKOUT_CLEARANCE_MM) } else { reach_mm }
+            }
+            .None => reach_mm,
+        }
+        let max_rpm = max_rpm_by_tool.lookup(tname)
+        let max_feed = max_feed_by_tool.lookup(tname)
+        tools.push(SetupCardTool {
+            tool_number: slot.tool_number,
+            h_offset: slot.h_offset(),
+            d_offset: slot.d_offset(),
+            name: tname.clone(),
+            tool_type: ttype,
+            dia_mm,
+            flute_len_mm,
+            reach_mm,
+            min_stickout_mm: min_stickout,
+            deepest_z_mm: deepest_z,
+            max_rpm,
+            max_feed_mm_min: max_feed,
+        })
+    }
+
+    tools.sort_by { a, b => a.tool_number.cmp(b.tool_number) }
+    tools
+}
+
+priv fn collect_setup_pauses(
+    exp_setup: clearnc_core.ir.ExpandedSetup,
+    plan_setup: Option<clearnc_core.ir.SetupMotion>,
+) -> Vec<SetupCardPause> {
+    let pauses: Vec<SetupCardPause> = []
+    if plan_setup is .Some(ps) {
+        for mv in ps.moves {
+            if mv.kind == "pause" {
+                let reason: str = match mv.meta.reason {
+                    .Some(r) => r.clone(),
+                    .None => "Operator pause (M00)",
+                }
+                pauses.push(SetupCardPause {
+                    step_index: mv.step_index,
+                    step_title: mv.step_title.clone(),
+                    reason,
+                    install_clamps: mv.meta.install_clamps.clone(),
+                    release_clamps: mv.meta.remove_clamps.clone(),
+                    checklist: mv.meta.checklist.clone(),
+                })
+            }
+        }
+    }
+    // If the MotionPlan did not include pause moves yet, extract directly from `clamp_swap` ops.
+    if pauses.is_empty() {
+        for st in exp_setup.steps {
+            for op in st.ops {
+                if op.kind == "clamp_swap" || op.kind == "reclamp" {
+                    let reason = eval_str(op.fields, "pause_reason") ?? "Operator clamp swap (M00)"
+                    let rel = eval_str_list(op.fields, "release_clamps")
+                    let inst = eval_str_list(op.fields, "install_clamps")
+                    pauses.push(SetupCardPause {
+                        step_index: st.index,
+                        step_title: st.title.clone(),
+                        reason,
+                        install_clamps: move inst,
+                        release_clamps: move rel,
+                        checklist: [],
+                    })
+                }
+            }
+        }
+    }
+    pauses
+}
+
+/// Builds a structured shop-floor Pre-Flight `SetupCard` from an expanded program and motion plan.
+pub fn build_setup_card(
+    prog: clearnc_core.ir.ExpandedProgram,
+    plan: clearnc_core.ir.MotionPlan,
+    controller: str,
+    machine_name: str,
+) -> SetupCard {
+    let total_cycle_s = plan.estimate_cycle_seconds(15000.0, 6.0)
+    let total_tc = count_plan_tool_changes(plan)
+    let (stock_form, sx, sy, sz, stock_summary) = extract_stock_info(prog)
+    let tools = build_tool_table(prog, plan)
+
+    let setups: Vec<SetupCardSetup> = []
+    for i in 0..prog.setups.len() {
+        let su = prog.setups[i]
+        let plan_su: Option<clearnc_core.ir.SetupMotion> = if i < plan.setups.len() {
+            .Some(plan.setups[i].clone())
+        } else {
+            .None
+        }
+        let wcs = match eval_str(su.datum, "work_offset") {
+            .Some(wo) => wo,
+            .None => match plan_su {
+                .Some(ps) => ps.work_offset.clone(),
+                .None => "G54",
+            },
+        }
+        let wh_type = eval_str(su.workholding, "type") ?? "unspecified"
+        let dx = eval_str(su.datum, "x_zero") ?? "stock_center"
+        let dy = eval_str(su.datum, "y_zero") ?? "stock_center"
+        let dz = eval_str(su.datum, "z_zero") ?? "stock_top"
+        let retract_z = eval_f64(su.safety, "retract_z") ?? 25.0
+        let clearance_z = eval_f64(su.safety, "clearance_z") ?? 2.0
+        let su_cycle = match plan_su {
+            .Some(ps) => estimate_single_setup_seconds(ps),
+            .None => 0.0,
+        }
+        let pauses = collect_setup_pauses(su, plan_su)
+
+        setups.push(SetupCardSetup {
+            setup_index: su.index,
+            title: su.title.clone(),
+            orientation: su.orientation.clone(),
+            work_offset: wcs,
+            workholding_type: wh_type,
+            datum_x: dx,
+            datum_y: dy,
+            datum_z: dz,
+            retract_z_mm: retract_z,
+            clearance_z_mm: clearance_z,
+            estimated_cycle_seconds: su_cycle,
+            step_count: su.steps.len(),
+            pauses,
+        })
+    }
+
+    let pname = if !prog.name.is_empty() {
+        prog.name.clone()
+    } else {
+        plan.program_name.clone()
+    }
+    let flavor = if !prog.flavor.is_empty() {
+        prog.flavor.clone()
+    } else {
+        plan.flavor.clone()
+    }
+    let material = if !prog.material.is_empty() {
+        prog.material.clone()
+    } else {
+        plan.material.clone()
+    }
+    let mname = if machine_name.is_empty() {
+        controller.clone()
+    } else {
+        machine_name.clone()
+    }
+
+    SetupCard {
+        program_name: pname,
+        flavor,
+        material,
+        units: prog.units.clone(),
+        controller: controller.clone(),
+        machine_name: mname,
+        estimated_cycle_seconds: total_cycle_s,
+        tool_changes: total_tc,
+        stock_form,
+        stock_size_x_mm: sx,
+        stock_size_y_mm: sy,
+        stock_size_z_mm: sz,
+        stock_summary,
+        tools,
+        setups,
+    }
+}
+
+/// Renders a `SetupCard` as clean, deterministic shop-floor Markdown.
+pub fn render_setup_card_markdown(card: SetupCard) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("# ClearNC Setup Card: ${card.program_name}\n\n")
+    b.push_str("- **Flavor:** ${card.flavor}\n")
+    b.push_str("- **Material:** ${card.material}\n")
+    b.push_str("- **Units:** ${card.units}\n")
+    b.push_str("- **Machine / Controller:** ${card.machine_name} (`${card.controller}`)\n")
+    b.push_str("- **Stock:** ${card.stock_summary}\n")
+    b.push_str("- **Estimated Cycle Time:** ${fmt_fixed(card.estimated_cycle_seconds, 1)} s\n")
+    b.push_str("- **Tool Changes:** ${card.tool_changes}\n\n")
+
+    b.push_str("## Tool Crib\n\n")
+    b.push_str("| T | H | D | Tool | Type | Dia | Flute Len | Reach | Min Stickout |\n")
+    b.push_str("|---|---|---|---|---|---|---|---|---|\n")
+    for t in card.tools {
+        let tc = fmt_t_code(t.tool_number)
+        let hc = fmt_h_code(t.h_offset)
+        let dc = fmt_d_code(t.d_offset)
+        let dia_s = fmt_opt_mm(t.dia_mm, 2)
+        let fl_s = fmt_opt_mm(t.flute_len_mm, 1)
+        let rch_s = fmt_opt_mm(t.reach_mm, 1)
+        let stk_s = fmt_opt_mm(t.min_stickout_mm, 1)
+        b.push_str("| ${tc} | ${hc} | ${dc} | `${t.name}` | ${t.tool_type} | ${dia_s} | ${fl_s} | ${rch_s} | ${stk_s} |\n")
+    }
+    b.push_str("\n")
+
+    b.push_str("## Setups\n\n")
+    for su in card.setups {
+        b.push_str("### Setup ${su.setup_index}: ${su.title} (Axis ${su.orientation})\n\n")
+        b.push_str("- **Work Offset:** `${su.work_offset}`\n")
+        b.push_str("- **Workholding:** ${su.workholding_type}\n")
+        b.push_str("- **Datum:** X=`${su.datum_x}`, Y=`${su.datum_y}`, Z=`${su.datum_z}`\n")
+        b.push_str("- **Safety Planes:** retract Z=${fmt_fixed(su.retract_z_mm, 1)} mm, clearance Z=${fmt_fixed(su.clearance_z_mm, 1)} mm\n")
+        b.push_str("- **Steps:** ${su.step_count} | **Cycle Time:** ${fmt_fixed(su.estimated_cycle_seconds, 1)} s\n")
+        if !su.pauses.is_empty() {
+            b.push_str("- **Operator Pauses (M00 / Clamp Swap):**\n")
+            for p in su.pauses {
+                b.push_str("  - Step ${p.step_index} (${p.step_title}): ${p.reason}\n")
+                if !p.release_clamps.is_empty() {
+                    let rel_s = std.text.join(p.release_clamps, ", ")
+                    b.push_str("    - Release clamps: ${rel_s}\n")
+                }
+                if !p.install_clamps.is_empty() {
+                    let inst_s = std.text.join(p.install_clamps, ", ")
+                    b.push_str("    - Install clamps: ${inst_s}\n")
+                }
+            }
+        }
+        b.push_str("\n")
+    }
+    b.to_str() ?? ""
+}
+
+/// Renders a `SetupCard` as plain text suitable for terminal display or CNC shop tickets.
+pub fn render_setup_card_text(card: SetupCard) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("CLEARNC SETUP CARD: ${card.program_name}\n")
+    b.push_str("========================================\n")
+    b.push_str("Flavor      : ${card.flavor}\n")
+    b.push_str("Material    : ${card.material}\n")
+    b.push_str("Units       : ${card.units}\n")
+    b.push_str("Machine     : ${card.machine_name} (${card.controller})\n")
+    b.push_str("Stock       : ${card.stock_summary}\n")
+    b.push_str("Cycle Time  : ${fmt_fixed(card.estimated_cycle_seconds, 1)} s\n")
+    b.push_str("Tool Changes: ${card.tool_changes}\n\n")
+
+    b.push_str("TOOLS:\n")
+    for t in card.tools {
+        let tc = fmt_t_code(t.tool_number)
+        let hc = fmt_h_code(t.h_offset)
+        let dc = fmt_d_code(t.d_offset)
+        let dia_s = fmt_opt_mm(t.dia_mm, 2)
+        let rch_s = fmt_opt_mm(t.reach_mm, 1)
+        b.push_str("  ${tc} ${hc} ${dc}  ${t.name} (${t.tool_type})  dia=${dia_s}  reach=${rch_s}\n")
+    }
+    b.push_str("\n")
+
+    b.push_str("SETUPS:\n")
+    for su in card.setups {
+        b.push_str("  [Setup ${su.setup_index}] ${su.title} (${su.orientation}, ${su.work_offset})\n")
+        b.push_str("    Workholding: ${su.workholding_type}\n")
+        b.push_str("    Datum      : X=${su.datum_x}, Y=${su.datum_y}, Z=${su.datum_z}\n")
+        b.push_str("    Safety     : retract_z=${fmt_fixed(su.retract_z_mm, 1)}mm, clearance_z=${fmt_fixed(su.clearance_z_mm, 1)}mm\n")
+        b.push_str("    Cycle Time : ${fmt_fixed(su.estimated_cycle_seconds, 1)} s (${su.step_count} steps)\n")
+        for p in su.pauses {
+            b.push_str("    M00 PAUSE  : [Step ${p.step_index} ${p.step_title}] ${p.reason}\n")
+            if !p.release_clamps.is_empty() {
+                let rel_s = std.text.join(p.release_clamps, ", ")
+                b.push_str("      Release  : ${rel_s}\n")
+            }
+            if !p.install_clamps.is_empty() {
+                let inst_s = std.text.join(p.install_clamps, ", ")
+                b.push_str("      Install  : ${inst_s}\n")
+            }
+        }
+    }
+    b.to_str() ?? ""
+}
+
+/// Renders a `SetupCard` as pretty-printed JSON using Blood's native `std.json`.
+pub fn render_setup_card_json(card: SetupCard) -> str {
+    let buf = std.bytes.Bytes.new()
+    std.json.encode_pretty_into(card, std.json.PrettyOptions { indent: 2 }, mut buf)
+    buf.to_str() ?? std.json.encode(card)
+}

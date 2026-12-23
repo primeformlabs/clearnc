@@ -1,0 +1,1383 @@
+/// Multi-Tool Intent Material Removal Planner (`tools: [...]` & `tools: auto`) for ClearNC v1.
+///
+/// Uses pure `clearnc_core.geom2d` polygon/offset/width/corner-clearance analysis and
+/// `clearnc_core.process_health` material physics to:
+/// 1. Validate multi-tool syntax, tool existence, cutter compatibility, reach, and policy.
+/// 2. Compute geometric reachability & incremental cleared area for each candidate tool
+///    (skipping redundant or oversized tools with clear machinist-readable reasons).
+/// 3. Compare Plan A (Indexable Face Mill bulk plateau + Endmill rest/finish) vs Plan B
+///    (Solid Endmill rough -> rest -> optional finish chain) under `balanced` / `fastest` /
+///    `tool_life` policies with a 15-second tool-change penalty per extra tool.
+/// 4. Support drill-then-enlarge `bore`/`circle_mill` and narrow closed `slot` `entry: auto`
+///    pilot-drill insertion.
+namespace clearnc_core.multi_tool_planner
+
+pub const TOOL_CHANGE_PENALTY_S: f64 = 15.0
+pub const FACE_MILL_WALL_CLEARANCE_MM: f64 = 1.5
+pub const MIN_REAL_CUSP_MM: f64 = 0.15
+pub const BORE_MIN_PILOT_DEPTH_MM: f64 = 5.0
+pub const BLIND_FLAT_BOTTOM_TIP_GUARD_MM: f64 = 0.25
+pub const NARROW_SLOT_TOOL_RATIO: f64 = 0.70
+pub const SLOT_PILOT_WALL_CLEAR_PER_SIDE_MM: f64 = 0.25
+
+// ============================================================================
+// Public Types
+// ============================================================================
+
+/// Multi-tool optimization policy.
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum MultiToolPolicy {
+    Balanced,
+    Fastest,
+    ToolLife,
+}
+
+pub fn MultiToolPolicy.as_str(p: MultiToolPolicy) -> str {
+    match p {
+        .Balanced => "balanced",
+        .Fastest => "fastest",
+        .ToolLife => "tool_life",
+    }
+}
+
+pub fn MultiToolPolicy.parse(raw: str) -> Option<MultiToolPolicy> {
+    let low = std.text.ascii_lower_str(raw.trim())
+    match low {
+        "balanced" => .Some(.Balanced),
+        "fastest" => .Some(.Fastest),
+        "tool_life" | "tool-life" => .Some(.ToolLife),
+        _ => .None,
+    }
+}
+
+/// One tool dispatched by the multi-tool planner for a target feature.
+@derive(Eq, Show, std.Json)
+pub struct MultiToolDispatchEntry {
+    pub tool: str,
+    pub tool_type: str,
+    pub dia_mm: f64,
+    /// `"bulk_face"` | `"hem_rough"` | `"rest_rough"` | `"finish_wall"` | `"spot_drill"` | `"pilot_drill"` | `"helical_bore"` | `"slot_entry_pilot"` | `"slot_mill"`
+    pub role: str,
+    pub volume_pct: f64,
+    pub est_time_s: f64,
+    pub reason: str,
+}
+
+/// One candidate tool considered by the multi-tool planner and intentionally skipped.
+@derive(Eq, Show, std.Json)
+pub struct MultiToolSkipEntry {
+    pub tool: str,
+    pub tool_type: str,
+    pub dia_mm: f64,
+    pub reason: str,
+}
+
+/// Structured decision report for one expanded multi-tool operation.
+@derive(Eq, Show, std.Json)
+pub struct MultiToolPlanSummary {
+    pub source_line: u64,
+    pub setup_name: str,
+    pub step_title: str,
+    pub boundary: str,
+    pub policy: str,
+    pub depth_mm: f64,
+    pub total_volume_cm3: f64,
+    pub dispatched: Vec<MultiToolDispatchEntry> = [],
+    pub skipped: Vec<MultiToolSkipEntry> = [],
+    pub est_total_time_s: f64,
+    pub est_single_tool_time_s: f64,
+    pub time_saved_s: f64,
+}
+
+// ============================================================================
+// Cutter Compatibility & Intent Detection Helpers
+// ============================================================================
+
+/// Returns `true` when `ttype` is an indexable face/shell/fly cutter.
+pub fn is_compatible_face_cutter_type(ttype: str) -> bool {
+    let low = std.text.ascii_lower_str(ttype.trim())
+    low == "face_mill" || low == "shell_mill" || low == "fly_cutter"
+}
+
+/// Returns `true` when `ttype` is a solid endmill supported by multi-tool ops.
+pub fn is_compatible_endmill_type(ttype: str) -> bool {
+    let low = std.text.ascii_lower_str(ttype.trim())
+    match low {
+        "flat_end_mill" | "flat_endmill" | "roughing_end_mill" | "roughing_endmill"
+        | "bull_nose_end_mill" | "bullnose_end_mill" | "bullnose_endmill" => true,
+        _ => false,
+    }
+}
+
+/// Returns `true` when `ttype` is any milling cutter compatible with `tools: [...]` / `tools: auto`.
+pub fn is_compatible_multi_tool_type(ttype: str) -> bool {
+    is_compatible_face_cutter_type(ttype) || is_compatible_endmill_type(ttype)
+}
+
+/// Returns `true` when `ttype` is a solid endmill supported by helical bore / circle_mill ops.
+pub fn is_compatible_bore_endmill_type(ttype: str) -> bool {
+    let low = std.text.ascii_lower_str(ttype.trim())
+    match low {
+        "flat_end_mill" | "flat_endmill" | "bull_nose_end_mill" | "bullnose_end_mill" | "bullnose_endmill" => true,
+        _ => false,
+    }
+}
+
+/// Returns `true` when `ttype` is a pilot drill (`twist_drill`, `u_drill`, `indexable_drill`).
+pub fn is_compatible_pilot_drill_type(ttype: str) -> bool {
+    let low = std.text.ascii_lower_str(ttype.trim())
+    low == "twist_drill" || low == "u_drill" || low == "indexable_drill"
+}
+
+/// Returns `true` when `ttype` is a spot or center drill (`spot_drill`, `center_drill`).
+pub fn is_compatible_spot_drill_type(ttype: str) -> bool {
+    let low = std.text.ascii_lower_str(ttype.trim())
+    low == "spot_drill" || low == "center_drill"
+}
+
+/// Returns `true` when `op` explicitly requests `entry: auto`.
+pub fn is_entry_auto(op: clearnc_core.ir.ExpandedOp) -> bool {
+    if op.fields.get_view("entry") is .Some(v) {
+        if v.as_str() is .Some(s) {
+            return std.text.eq_ignore_ascii_case(s.trim(), "auto")
+        }
+    }
+    false
+}
+
+/// Returns `true` when `op` is a multi-tool intent operation.
+pub fn is_multi_tool_op(op: clearnc_core.ir.ExpandedOp) -> bool {
+    let mt_kind = match op.kind {
+        "pocket" | "level_rough" | "profile_outside" | "bore" | "circle_mill" | "slot" => true,
+        _ => false,
+    }
+    if mt_kind && op.fields.contains("tools") {
+        return true
+    }
+    op.kind == "slot" && is_entry_auto(op)
+}
+
+// ============================================================================
+// Private Geometry & Physics Helpers (Pure clearnc_core.geom2d)
+// ============================================================================
+
+priv fn q_mm(fields: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<f64> {
+    if fields.get_view(key) is .Some(v) {
+        if v.as_qty() is .Some(q) {
+            if q.dimension is .Length | .Diameter | .Radius | .Count {
+                return .Some(q.value)
+            }
+        }
+    }
+    .None
+}
+
+priv fn q_len(fields: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<f64> {
+    if fields.get_view(key) is .Some(v) {
+        if v.as_qty() is .Some(q) {
+            if q.dimension == .Length { return .Some(q.value) }
+        }
+    }
+    .None
+}
+
+priv fn q_count(fields: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<f64> {
+    if fields.get_view(key) is .Some(v) {
+        if v.as_qty() is .Some(q) {
+            if q.dimension == .Count { return .Some(q.value) }
+        }
+    }
+    .None
+}
+
+priv fn f_str(fields: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<str> {
+    if fields.get_view(key) is .Some(v) { return v.as_str() }
+    .None
+}
+
+priv fn f_bool(fields: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<bool> {
+    if fields.get_view(key) is .Some(v) { return v.as_bool() }
+    .None
+}
+
+priv fn r1(v: f64) -> f64 { (v * 10.0).round() / 10.0 }
+priv fn r2(v: f64) -> f64 { (v * 100.0).round() / 100.0 }
+priv fn f1(v: f64) -> str { std.text.fmt_f64_fixed(v, 1) }
+
+priv fn polygon_perimeter(pts: [clearnc_core.geom2d.Vec2]) -> f64 {
+    let n = pts.len()
+    if n < 2 { return 0.0 }
+    let total: f64 = 0.0
+    for i in 0..n {
+        total += pts[i].dist(pts[(i + 1) % n])
+    }
+    total
+}
+
+/// Estimates the area (mm^2) of polygon `poly` reachable by a circular cutter of radius `r`
+/// using pure `geom2d.offset_polygon` erosion + Minkowski disk dilation formula:
+/// `Area(Erode(P, r) (+) Disk(r)) ~= Area(Erode) + Perim(Erode) * r + pi * r^2`, clamped to `Area(P)`.
+/// Returns `0.0` if the cutter cannot fit inside `poly`.
+pub fn estimate_reachable_area_mm2(
+    poly: [clearnc_core.geom2d.Vec2],
+    cutter_radius_mm: f64,
+    leave_wall_mm: f64,
+) -> f64 {
+    let total_area = clearnc_core.geom2d.polygon_signed_area(poly).abs()
+    if total_area < 1e-3 { return 0.0 }
+    let eff_r = cutter_radius_mm + leave_wall_mm.max(0.0)
+    if eff_r <= 1e-4 { return total_area }
+
+    if clearnc_core.geom2d.polygon_min_span(poly) is .Some(ms) {
+        if eff_r * 2.0 >= ms - 0.02 {
+            return 0.0
+        }
+    }
+
+    let eroded = clearnc_core.geom2d.offset_polygon(poly, -eff_r)
+    if eroded.len() < 3 {
+        // When `eff_r` exceeds a corner fillet radius, mitered polygon offsetting inverts corner
+        // arcs and collapses even though the cutter fits cleanly inside the pocket.
+        // Fall back to exact signed-distance morphological opening `Erode(P, eff_r) (+) Disk(r)`
+        // on a 24x24 grid using `clearnc_core.geom2d.point_to_polygon_signed_dist`.
+        let .Some(bb) = clearnc_core.geom2d.polygon_bounds(poly) else { return 0.0 }
+        let w = bb.width()
+        let h = bb.height()
+        if w < 1e-4 || h < 1e-4 { return 0.0 }
+        let nx: u64 = 24
+        let ny: u64 = 24
+        let dx = w / nx.to_f64()
+        let dy = h / ny.to_f64()
+        let centers: Vec<clearnc_core.geom2d.Vec2> = []
+        let inside_pts: Vec<clearnc_core.geom2d.Vec2> = []
+        for iy in 0..ny {
+            let py = bb.y_min + (iy.to_f64() + 0.5) * dy
+            for ix in 0..nx {
+                let px = bb.x_min + (ix.to_f64() + 0.5) * dx
+                let pt = clearnc_core.geom2d.Vec2.new(px, py)
+                let sd = clearnc_core.geom2d.point_to_polygon_signed_dist(pt, poly)
+                if sd <= 1e-4 {
+                    inside_pts.push(pt)
+                    if -sd >= eff_r - 1e-3 {
+                        centers.push(pt)
+                    }
+                }
+            }
+        }
+        // Also check exact bbox center in case cutter barely fits
+        let bc = bb.center()
+        let bc_sd = clearnc_core.geom2d.point_to_polygon_signed_dist(bc, poly)
+        if -bc_sd >= eff_r - 1e-3 {
+            centers.push(bc)
+        }
+        if centers.is_empty() || inside_pts.is_empty() {
+            return 0.0
+        }
+        // Dilate valid centers by cutter_radius_mm (plus half-cell tolerance)
+        let cover_r = cutter_radius_mm + 0.5 * (dx * dx + dy * dy).sqrt()
+        let cover_r2 = cover_r * cover_r
+        let covered: u64 = 0
+        for q in inside_pts {
+            let hit = for c in centers {
+                let ddx = q.x - c.x
+                let ddy = q.y - c.y
+                if ddx * ddx + ddy * ddy <= cover_r2 { break true }
+            } else {
+                false
+            }
+            if hit { covered += 1 }
+        }
+        let frac = covered.to_f64() / inside_pts.len().to_f64()
+        return (total_area * frac).min(total_area)
+    }
+
+    let e_area = clearnc_core.geom2d.polygon_signed_area(eroded.view_of()).abs()
+    let e_perim = polygon_perimeter(eroded.view_of())
+    let dilated = e_area + e_perim * cutter_radius_mm + std.f64.PI * cutter_radius_mm * cutter_radius_mm
+    dilated.min(total_area)
+}
+
+/// Estimates the minimum radial corner cusp thickness (mm) left behind when switching from
+/// `prev_radius_mm` to `next_radius_mm` inside a 90-deg corner: `(sqrt(2) - 1) * (R_prev - R_next)`.
+pub fn corner_cusp_thickness_mm(prev_radius_mm: f64, next_radius_mm: f64) -> f64 {
+    if prev_radius_mm <= next_radius_mm { return 0.0 }
+    0.41421356 * (prev_radius_mm - next_radius_mm)
+}
+
+/// Extracts nominal corner radius (mm) if the contour is a filleted `rect` or circular pocket.
+priv fn contour_corner_radius_hint(cont: clearnc_core.ir.EvaluatedContour) -> Option<f64> {
+    for it in cont.items {
+        if it.kind == "rect" {
+            if q_len(it.fields, "corner_rad") is .Some(cr) {
+                if cr > 0.0 { return .Some(cr) }
+            }
+            return .Some(0.0)
+        }
+        if it.kind == "circle" {
+            if q_mm(it.fields, "dia") is .Some(d) {
+                return .Some(d * 0.5)
+            }
+        }
+    }
+    .None
+}
+
+priv struct CandidateTool {
+    name: str,
+    tool_type: str,
+    dia_mm: f64,
+    radius_mm: f64,
+    flutes: f64,
+    flute_len_mm: f64,
+    reach_mm: f64,
+    center_cutting: bool,
+    is_face_mill: bool,
+    decl_order: u64,
+}
+
+priv fn build_candidate(
+    name: str,
+    td: clearnc_core.ir.ToolDef,
+    decl_order: u64,
+) -> CandidateTool {
+    let tt = f_str(td.fields, "type") ?? ""
+    let dia = (q_mm(td.fields, "dia") ?? 10.0).max(0.5)
+    let flutes = (q_count(td.fields, "flutes") ?? 3.0).max(1.0)
+    let fl = q_len(td.fields, "flute_len") ?? (dia * 2.0)
+    let reach = q_len(td.fields, "reach") ?? (q_len(td.fields, "max_depth") ?? (fl * 1.25))
+    let cc = f_bool(td.fields, "center_cutting") ?? (!is_compatible_face_cutter_type(tt))
+    CandidateTool {
+        name: name.clone(),
+        tool_type: tt.clone(),
+        dia_mm: dia,
+        radius_mm: dia * 0.5,
+        flutes,
+        flute_len_mm: fl,
+        reach_mm: reach,
+        center_cutting: cc,
+        is_face_mill: is_compatible_face_cutter_type(tt),
+        decl_order,
+    }
+}
+
+/// Estimates cutting time (seconds) to clear `area_mm2` to `depth_mm` with `cand` in `material`.
+priv fn estimate_area_cut_time_s(
+    cand: CandidateTool,
+    area_mm2: f64,
+    depth_mm: f64,
+    material: str,
+    machine: clearnc_core.process_health.MachineEnvelope,
+    policy: MultiToolPolicy,
+) -> f64 {
+    if area_mm2 <= 1e-3 || depth_mm <= 1e-4 { return 0.0 }
+    let mech = clearnc_core.process_health.material_mechanics(material)
+    let fam = mech.family
+    let op_kind = if cand.is_face_mill { "face_mill" } else { "pocket" }
+    let (vc_min, vc_max) = clearnc_core.process_health.mill_vc_window_for(material, op_kind, .None, machine.has_tsc)
+    let tier = match policy {
+        .Fastest => 0.78,
+        .Balanced => 0.52,
+        .ToolLife => 0.30,
+    }
+    let vc = vc_min + (vc_max - vc_min) * tier
+    let rpm = ((1000.0 * vc) / (std.f64.PI * cand.dia_mm.max(0.5))).clamp(100.0, machine.max_spindle_rpm)
+    let (fz_min, fz_max) = clearnc_core.process_health.mill_fz_window_for(material, op_kind, cand.tool_type, cand.dia_mm)
+    let fz = fz_min + (fz_max - fz_min) * tier
+
+    let (ae, ap) = if cand.is_face_mill {
+        let (_, ap_max) = clearnc_core.process_health.mill_ap_window_for(material, "face_mill", cand.dia_mm)
+        (cand.dia_mm * 0.65, ap_max.min(depth_mm).max(0.4))
+    } else {
+        // HEM low-ae deep-ap roughing
+        let ae_frac = if fam.work_hardening() { 0.12 } else { 0.22 }
+        let hem_ap = (cand.dia_mm * 1.4).min(cand.flute_len_mm * 0.85).min(depth_mm).max(0.5)
+        (cand.dia_mm * ae_frac, hem_ap)
+    }
+
+    let rct = clearnc_core.process_health.compute_rct_factor(ae, cand.dia_mm)
+    let vf = (fz * rpm * cand.flutes * rct).max(30.0)
+    // Cap MRR by 75% of machine spindle power
+    let p_req = clearnc_core.process_health.estimate_milling_power_kw(
+        mech.specific_cutting_force_n_mm2, ap, ae, vf, 0.80,
+    )
+    let p_cap = machine.spindle_power_kw * 0.75
+    let eff_vf = if p_req > p_cap && p_req > 0.01 {
+        (vf * (p_cap / p_req)).max(20.0)
+    } else {
+        vf
+    }
+    let mrr_mm3_min = (ap * ae * eff_vf).max(10.0)
+    let vol_mm3 = area_mm2 * depth_mm
+    let cut_s = (vol_mm3 / mrr_mm3_min) * 60.0
+    // Overhead factor for helical entry / linking rapids
+    cut_s * 1.15 + 2.0
+}
+
+priv fn estimate_finish_wall_time_s(
+    cand: CandidateTool,
+    perim_mm: f64,
+    depth_mm: f64,
+    material: str,
+    machine: clearnc_core.process_health.MachineEnvelope,
+) -> f64 {
+    let (vc_min, vc_max) = clearnc_core.process_health.mill_vc_window_for(material, "profile_inside", .None, machine.has_tsc)
+    let vc = 0.5 * (vc_min + vc_max)
+    let rpm = ((1000.0 * vc) / (std.f64.PI * cand.dia_mm.max(0.5))).clamp(100.0, machine.max_spindle_rpm)
+    let (fz_min, fz_max) = clearnc_core.process_health.mill_fz_window_for(material, "profile_inside", cand.tool_type, cand.dia_mm)
+    let vf = (0.5 * (fz_min + fz_max) * rpm * cand.flutes).max(30.0)
+    let z_passes = (depth_mm / (cand.flute_len_mm * 0.85).max(1.0)).ceil().max(1.0)
+    ((perim_mm * z_passes) / vf) * 60.0 + 2.5
+}
+
+priv fn clone_clean_base_op(op: clearnc_core.ir.ExpandedOp, new_kind: str) -> clearnc_core.ir.ExpandedOp {
+    let out = op.clone()
+    out.kind = new_kind.clone()
+    let _ = out.fields.remove("tools")
+    let _ = out.fields.remove("optimize")
+    let _ = out.fields.remove("finish")
+    let _ = out.fields.remove("tool")
+    out
+}
+
+priv fn resolve_pool_tool_names(
+    prog: clearnc_core.ir.ExpandedProgram,
+    op: clearnc_core.ir.ExpandedOp,
+    mut report: clearnc_core.diagnostics.ValidationReport,
+    setup_title: str,
+    step_title: str,
+    allow_drills: bool,
+) -> Option<Vec<str>> {
+    let .Some(tv) = op.fields.get_view("tools") else { return .None }
+    match tv {
+        .Ident(s) | .Str(s) => {
+            if std.text.eq_ignore_ascii_case(s.trim(), "auto") {
+                let discovered: Vec<str> = []
+                let order = if prog.tools_declared.is_empty() {
+                    let ks: Vec<str> = []
+                    for k in prog.tools.keys_view() { ks.push(k.clone()) }
+                    ks
+                } else {
+                    prog.tools_declared.clone()
+                }
+                for tn in order {
+                    if prog.tools.get_view(tn) is .Some(td) {
+                        let tt = f_str(td.fields, "type") ?? ""
+                        let compat = is_compatible_multi_tool_type(tt)
+                            || (allow_drills && (is_compatible_pilot_drill_type(tt) || is_compatible_spot_drill_type(tt)))
+                        if compat {
+                            discovered.push(tn.clone())
+                        }
+                    }
+                }
+                if discovered.is_empty() {
+                    report.add_error(
+                        "CNC-MT01",
+                        "multi_tool_empty_pool",
+                        "tools: auto found no compatible milling cutters in tools { ... }",
+                        .Some(op.span),
+                        .Some(setup_title.clone()),
+                        .Some(step_title.clone()),
+                        .Some("Declare at least one compatible flat_end_mill, bull_nose_end_mill, or face_mill."),
+                    )
+                    return .None
+                }
+                return .Some(move discovered)
+            }
+            report.add_error(
+                "CNC-MT01",
+                "multi_tool_invalid_spec",
+                "Invalid tools specification '${s}'; expected tools: [tool_a, tool_b] or tools: auto",
+                .Some(op.span),
+                .Some(setup_title.clone()),
+                .Some(step_title.clone()),
+                .None,
+            )
+            .None
+        }
+        .List(items) => {
+            if items.is_empty() {
+                report.add_error(
+                    "CNC-MT01",
+                    "multi_tool_empty_pool",
+                    "tools: [...] list must contain at least one tool name",
+                    .Some(op.span),
+                    .Some(setup_title.clone()),
+                    .Some(step_title.clone()),
+                    .None,
+                )
+                return .None
+            }
+            let out: Vec<str> = []
+            for it in items {
+                let .Some(tn) = it.as_str() else { continue }
+                if !prog.tools.contains(tn) {
+                    report.add_error(
+                        "CNC-MT01",
+                        "multi_tool_unknown_tool",
+                        "Unknown tool '${tn}' in multi-tool pool",
+                        .Some(op.span),
+                        .Some(setup_title.clone()),
+                        .Some(step_title.clone()),
+                        .Some("Declare '${tn}' inside the program's tools { ... } block."),
+                    )
+                    return .None
+                }
+                if prog.tools.get_view(tn) is .Some(td) {
+                    let tt = f_str(td.fields, "type") ?? ""
+                    let compat = is_compatible_multi_tool_type(tt)
+                        || (allow_drills && (is_compatible_pilot_drill_type(tt) || is_compatible_spot_drill_type(tt)))
+                    if !compat {
+                        report.add_error(
+                            "CNC-MT02",
+                            "multi_tool_incompatible_type",
+                            "Tool '${tn}' (type '${tt}') is not compatible with multi-tool '${op.kind}'",
+                            .Some(op.span),
+                            .Some(setup_title.clone()),
+                            .Some(step_title.clone()),
+                            .None,
+                        )
+                        return .None
+                    }
+                }
+                out.push(tn)
+            }
+            .Some(move out)
+        }
+        _ => {
+            report.add_error(
+                "CNC-MT01",
+                "multi_tool_invalid_spec",
+                "Expected tools: [tool_a, tool_b] or tools: auto",
+                .Some(op.span),
+                .Some(setup_title.clone()),
+                .Some(step_title.clone()),
+                .None,
+            )
+            .None
+        }
+    }
+}
+
+priv fn parse_op_policy(
+    op: clearnc_core.ir.ExpandedOp,
+    mut report: clearnc_core.diagnostics.ValidationReport,
+    setup_title: str,
+    step_title: str,
+) -> Option<MultiToolPolicy> {
+    let .Some(raw) = f_str(op.fields, "optimize") else { return .Some(.Balanced) }
+    match MultiToolPolicy.parse(raw) {
+        .Some(p) => .Some(p),
+        .None => {
+            report.add_error(
+                "CNC-MT03",
+                "multi_tool_invalid_policy",
+                "Unknown multi-tool optimize policy '${raw}'; expected balanced, fastest, or tool_life",
+                .Some(op.span),
+                .Some(setup_title.clone()),
+                .Some(step_title.clone()),
+                .None,
+            )
+            .None
+        }
+    }
+}
+
+priv fn resolve_op_depth(op: clearnc_core.ir.ExpandedOp) -> f64 {
+    if q_len(op.fields, "depth") is .Some(d) {
+        return d.abs().max(0.2)
+    }
+    let zt = q_len(op.fields, "z_top") ?? 0.0
+    if q_len(op.fields, "z_bottom") is .Some(zb) {
+        return (zt - zb).abs().max(0.2)
+    }
+    6.0
+}
+
+// ============================================================================
+// Pocket / Level-Rough Multi-Tool Planner
+// ============================================================================
+
+priv fn plan_pocket_or_level_rough(
+    prog: clearnc_core.ir.ExpandedProgram,
+    setup: clearnc_core.ir.ExpandedSetup,
+    op: clearnc_core.ir.ExpandedOp,
+    machine: clearnc_core.process_health.MachineEnvelope,
+    mut report: clearnc_core.diagnostics.ValidationReport,
+) -> Option<(Vec<clearnc_core.ir.ExpandedOp>, MultiToolPlanSummary)> {
+    let .Some(policy) = parse_op_policy(op, mut report, setup.title, op.step_title) else { return .None }
+    let .Some(pool_names) = resolve_pool_tool_names(prog, op, mut report, setup.title, op.step_title, false) else { return .None }
+
+    let boundary_name = f_str(op.fields, "boundary") ?? (f_str(op.fields, "contour") ?? "")
+    let .Some(cont) = prog.contours.get_view(boundary_name) else {
+        report.add_error(
+            "CNC-MT04",
+            "multi_tool_missing_contour",
+            "Multi-tool '${op.kind}' references unknown contour '${boundary_name}'",
+            .Some(op.span),
+            .Some(setup.title.clone()),
+            .Some(op.step_title.clone()),
+            .None,
+        )
+        return .None
+    }
+    let .Some(poly) = clearnc_core.geom2d.contour_to_polygon(cont) else {
+        report.add_error(
+            "CNC-MT04",
+            "multi_tool_invalid_contour",
+            "Contour '${boundary_name}' could not be tessellated into a valid 2D polygon",
+            .Some(op.span),
+            .Some(setup.title.clone()),
+            .Some(op.step_title.clone()),
+            .None,
+        )
+        return .None
+    }
+
+    let pocket_area = clearnc_core.geom2d.polygon_signed_area(poly.view_of()).abs()
+    let pocket_perim = polygon_perimeter(poly.view_of())
+    let min_span = clearnc_core.geom2d.polygon_min_span(poly.view_of()) ?? 0.0
+    let corner_rad_hint = contour_corner_radius_hint(cont)
+    let depth_mm = resolve_op_depth(op)
+    let leave_wall = q_len(op.fields, "leave_wall") ?? 0.0
+    let want_finish = f_bool(op.fields, "finish") ?? false
+    let is_open = op.kind == "level_rough" || op.fields.contains("open_sides")
+
+    let face_cands: Vec<CandidateTool> = []
+    let em_cands: Vec<CandidateTool> = []
+    let skipped: Vec<MultiToolSkipEntry> = []
+
+    for idx in 0..pool_names.len() {
+        let tn = pool_names[idx]
+        let .Some(td) = prog.tools.get_view(tn) else { continue }
+        let c = build_candidate(tn, td, idx)
+
+        // Check Z-reach
+        if c.reach_mm + 1e-4 < depth_mm {
+            skipped.push(MultiToolSkipEntry {
+                tool: c.name.clone(),
+                tool_type: c.tool_type.clone(),
+                dia_mm: r2(c.dia_mm),
+                reason: "reach ${f1(c.reach_mm)}mm < required depth ${f1(depth_mm)}mm",
+            })
+            continue
+        }
+        // Check non-center-cutting in closed pocket
+        if !c.center_cutting && !is_open {
+            skipped.push(MultiToolSkipEntry {
+                tool: c.name.clone(),
+                tool_type: c.tool_type.clone(),
+                dia_mm: r2(c.dia_mm),
+                reason: "non-center-cutting cutter cannot enter closed pocket",
+            })
+            continue
+        }
+        if c.is_face_mill {
+            if !is_open {
+                skipped.push(MultiToolSkipEntry {
+                    tool: c.name.clone(),
+                    tool_type: c.tool_type.clone(),
+                    dia_mm: r2(c.dia_mm),
+                    reason: "indexable face mill skipped on closed pocket",
+                })
+                continue
+            }
+            let reach_a = estimate_reachable_area_mm2(poly.view_of(), c.radius_mm, leave_wall + FACE_MILL_WALL_CLEARANCE_MM)
+            if reach_a < pocket_area * 0.20 {
+                skipped.push(MultiToolSkipEntry {
+                    tool: c.name.clone(),
+                    tool_type: c.tool_type.clone(),
+                    dia_mm: r2(c.dia_mm),
+                    reason: "open plateau clearance too small for D${f1(c.dia_mm)}mm face mill",
+                })
+                continue
+            }
+            face_cands.push(move c)
+        } else {
+            let reach_a = estimate_reachable_area_mm2(poly.view_of(), c.radius_mm, leave_wall)
+            if reach_a <= 1e-3 {
+                skipped.push(MultiToolSkipEntry {
+                    tool: c.name.clone(),
+                    tool_type: c.tool_type.clone(),
+                    dia_mm: r2(c.dia_mm),
+                    reason: "D${f1(c.dia_mm)}mm exceeds pocket width (${f1(min_span)}mm) with wall allowance",
+                })
+                continue
+            }
+            em_cands.push(move c)
+        }
+    }
+
+    if face_cands.is_empty() && em_cands.is_empty() {
+        report.add_error(
+            "CNC-MT05",
+            "multi_tool_no_eligible_tool",
+            "No tool in pool fits pocket '${boundary_name}' (min span ${f1(min_span)}mm, depth ${f1(depth_mm)}mm)",
+            .Some(op.span),
+            .Some(setup.title.clone()),
+            .Some(op.step_title.clone()),
+            .Some("Add a smaller-diameter or longer-reach endmill to the tools pool."),
+        )
+        return .None
+    }
+
+    // Sort endmills largest-to-smallest diameter (deterministic tie-break by decl_order)
+    em_cands.sort_by { a, b =>
+        if (b.dia_mm - a.dia_mm).abs() > 1e-6 {
+            b.dia_mm.cmp(a.dia_mm)
+        } else {
+            a.decl_order.cmp(b.decl_order)
+        }
+    }
+    face_cands.sort_by { a, b => b.dia_mm.cmp(a.dia_mm) }
+
+    // Baseline single-tool time: smallest eligible endmill (capable of highest corner reach)
+    let smallest_idx = if em_cands.is_empty() { 0 } else { em_cands.len() - 1 }
+    let single_tool_time_s = if !em_cands.is_empty() {
+        let sm = em_cands[smallest_idx]
+        let sm_area = estimate_reachable_area_mm2(poly.view_of(), sm.radius_mm, leave_wall)
+        estimate_area_cut_time_s(sm, sm_area, depth_mm, prog.material, machine, policy)
+    } else {
+        estimate_area_cut_time_s(face_cands[0], pocket_area, depth_mm, prog.material, machine, policy)
+    }
+
+    // Build endmill rough -> rest chain greedily from largest to smallest
+    let dispatched: Vec<MultiToolDispatchEntry> = []
+    let sub_ops: Vec<clearnc_core.ir.ExpandedOp> = []
+    let cleared_area: f64 = 0.0
+    let prev_tool_name: str = ""
+    let prev_radius: f64 = 1e9
+    let total_time_s: f64 = 0.0
+
+    // Plan A check: use face mill on open plateau if it significantly beats endmill-only time
+    if !face_cands.is_empty() {
+        let fm = face_cands[0]
+        let fm_area = estimate_reachable_area_mm2(poly.view_of(), fm.radius_mm, leave_wall + FACE_MILL_WALL_CLEARANCE_MM)
+        let fm_time = estimate_area_cut_time_s(fm, fm_area, depth_mm, prog.material, machine, policy)
+        let em_equiv_time = if !em_cands.is_empty() {
+            estimate_area_cut_time_s(em_cands[0], fm_area, depth_mm, prog.material, machine, policy)
+        } else {
+            fm_time + TOOL_CHANGE_PENALTY_S + 30.0
+        }
+        let benefit = em_equiv_time - (fm_time + (if em_cands.is_empty() { 0.0 } else { TOOL_CHANGE_PENALTY_S }))
+        if benefit > 5.0 || em_cands.is_empty() {
+            let vol_pct = r1((fm_area / pocket_area.max(1e-3)) * 100.0)
+            dispatched.push(MultiToolDispatchEntry {
+                tool: fm.name.clone(),
+                tool_type: fm.tool_type.clone(),
+                dia_mm: r2(fm.dia_mm),
+                role: "bulk_face",
+                volume_pct: vol_pct,
+                est_time_s: r1(fm_time),
+                reason: "high-MRR bulk open-plateau clearing (${f1(vol_pct)}% area, saves ${f1(benefit)}s)",
+            })
+            let sop = clone_clean_base_op(op, "pocket")
+            sop.fields.insert("tool", .Ident(fm.name.clone()))
+            sub_ops.push(move sop)
+            cleared_area = fm_area
+            prev_tool_name = fm.name.clone()
+            prev_radius = fm.radius_mm + FACE_MILL_WALL_CLEARANCE_MM
+            total_time_s += fm_time
+        } else {
+            skipped.push(MultiToolSkipEntry {
+                tool: fm.name.clone(),
+                tool_type: fm.tool_type.clone(),
+                dia_mm: r2(fm.dia_mm),
+                reason: "tool-change penalty (15s) outweighs face-mill time savings on this plateau",
+            })
+        }
+    }
+
+    // Endmill rough -> rest progression
+    let min_save_threshold = match policy {
+        .Fastest => 2.0,
+        .Balanced => 8.0,
+        .ToolLife => 12.0,
+    }
+    for i in 0..em_cands.len() {
+        let c = em_cands[i]
+        let reach_a = estimate_reachable_area_mm2(poly.view_of(), c.radius_mm, leave_wall)
+        let delta_a = (reach_a - cleared_area).max(0.0)
+        let cusp = corner_cusp_thickness_mm(prev_radius, c.radius_mm)
+
+        // Check if corner_rad_hint already cleared by previous tool
+        let corner_already_clean = match corner_rad_hint {
+            .Some(cr) => cr > 0.1 && prev_radius <= cr + 0.05,
+            .None => false,
+        }
+
+        if dispatched.is_empty() {
+            // Check whether skipping this large tool in favor of the next smaller tool is faster overall
+            let t_this = estimate_area_cut_time_s(c, delta_a, depth_mm, prog.material, machine, policy)
+            if i + 1 < em_cands.len() {
+                let next_c = em_cands[i + 1]
+                let next_a = estimate_reachable_area_mm2(poly.view_of(), next_c.radius_mm, leave_wall)
+                let t_next_all = estimate_area_cut_time_s(next_c, next_a, depth_mm, prog.material, machine, policy)
+                let rem_a = (next_a - delta_a).max(0.0)
+                let t_both = t_this + TOOL_CHANGE_PENALTY_S
+                    + estimate_area_cut_time_s(next_c, rem_a, depth_mm, prog.material, machine, policy)
+                if t_both > t_next_all - min_save_threshold && delta_a < next_a * 0.96 {
+                    skipped.push(MultiToolSkipEntry {
+                        tool: c.name.clone(),
+                        tool_type: c.tool_type.clone(),
+                        dia_mm: r2(c.dia_mm),
+                        reason: "smaller tool '${next_c.name}' clears pocket directly faster than rough+rest with 15s tool change",
+                    })
+                    continue
+                }
+            }
+            let vol_pct = r1((delta_a / pocket_area.max(1e-3)) * 100.0)
+            dispatched.push(MultiToolDispatchEntry {
+                tool: c.name.clone(),
+                tool_type: c.tool_type.clone(),
+                dia_mm: r2(c.dia_mm),
+                role: "hem_rough",
+                volume_pct: vol_pct,
+                est_time_s: r1(t_this),
+                reason: "primary HEM roughing (${f1(vol_pct)}% reachable area)",
+            })
+            let sop = clone_clean_base_op(op, "pocket")
+            sop.fields.insert("tool", .Ident(c.name.clone()))
+            if !sop.fields.contains("strategy") {
+                sop.fields.insert("strategy", .Ident("adaptive"))
+            }
+            sub_ops.push(move sop)
+            cleared_area = reach_a
+            prev_tool_name = c.name.clone()
+            prev_radius = c.radius_mm
+            total_time_s += t_this
+        } else {
+            // Subsequent smaller tool: rest-machining candidate
+            if corner_already_clean || (delta_a < pocket_area * 0.015 && cusp < MIN_REAL_CUSP_MM) {
+                skipped.push(MultiToolSkipEntry {
+                    tool: c.name.clone(),
+                    tool_type: c.tool_type.clone(),
+                    dia_mm: r2(c.dia_mm),
+                    reason: "negligible leftover corner stock (cusp ${f1(cusp)}mm < ${f1(MIN_REAL_CUSP_MM)}mm)",
+                })
+                continue
+            }
+            let t_rest = estimate_area_cut_time_s(c, delta_a.max(1.0), depth_mm, prog.material, machine, policy)
+            let vol_pct = r1((delta_a / pocket_area.max(1e-3)) * 100.0)
+            dispatched.push(MultiToolDispatchEntry {
+                tool: c.name.clone(),
+                tool_type: c.tool_type.clone(),
+                dia_mm: r2(c.dia_mm),
+                role: "rest_rough",
+                volume_pct: vol_pct,
+                est_time_s: r1(t_rest),
+                reason: "rest-machining corners left by '${prev_tool_name}' (${f1(cusp)}mm cusp, ${f1(vol_pct)}% area)",
+            })
+            let sop = clone_clean_base_op(op, "rest_pocket")
+            sop.fields.insert("tool", .Ident(c.name.clone()))
+            sop.fields.insert("from_tool", .Ident(prev_tool_name.clone()))
+            sub_ops.push(move sop)
+            cleared_area = reach_a.max(cleared_area)
+            prev_tool_name = c.name.clone()
+            prev_radius = c.radius_mm
+            total_time_s += TOOL_CHANGE_PENALTY_S + t_rest
+        }
+    }
+
+    // Optional finish wall pass (`finish: true`)
+    if want_finish && !em_cands.is_empty() {
+        let fin_c = em_cands[em_cands.len() - 1]
+        let t_fin = estimate_finish_wall_time_s(fin_c, pocket_perim, depth_mm, prog.material, machine)
+        let tc = if fin_c.name == prev_tool_name { 0.0 } else { TOOL_CHANGE_PENALTY_S }
+        dispatched.push(MultiToolDispatchEntry {
+            tool: fin_c.name.clone(),
+            tool_type: fin_c.tool_type.clone(),
+            dia_mm: r2(fin_c.dia_mm),
+            role: "finish_wall",
+            volume_pct: 0.0,
+            est_time_s: r1(t_fin),
+            reason: "dedicated wall finish contour pass (finish: true)",
+        })
+        let fop = clone_clean_base_op(op, "profile_inside")
+        fop.fields.insert("tool", .Ident(fin_c.name.clone()))
+        fop.fields.insert("contour", .Ident(boundary_name.clone()))
+        let _ = fop.fields.remove("leave_wall")
+        let _ = fop.fields.remove("leave_floor")
+        sub_ops.push(move fop)
+        total_time_s += tc + t_fin
+    }
+
+    let total_vol_cm3 = r2((pocket_area * depth_mm) / 1000.0)
+    let saved_s = r1((single_tool_time_s - total_time_s).max(0.0))
+
+    let summary = MultiToolPlanSummary {
+        source_line: op.span.line,
+        setup_name: setup.title.clone(),
+        step_title: op.step_title.clone(),
+        boundary: boundary_name,
+        policy: policy.as_str(),
+        depth_mm: r2(depth_mm),
+        total_volume_cm3: total_vol_cm3,
+        dispatched: move dispatched,
+        skipped: move skipped,
+        est_total_time_s: r1(total_time_s),
+        est_single_tool_time_s: r1(single_tool_time_s),
+        time_saved_s: saved_s,
+    }
+    .Some((move sub_ops, move summary))
+}
+
+// ============================================================================
+// Profile Outside Multi-Tool Planner
+// ============================================================================
+
+priv fn plan_profile_outside(
+    prog: clearnc_core.ir.ExpandedProgram,
+    setup: clearnc_core.ir.ExpandedSetup,
+    op: clearnc_core.ir.ExpandedOp,
+    machine: clearnc_core.process_health.MachineEnvelope,
+    mut report: clearnc_core.diagnostics.ValidationReport,
+) -> Option<(Vec<clearnc_core.ir.ExpandedOp>, MultiToolPlanSummary)> {
+    let .Some(policy) = parse_op_policy(op, mut report, setup.title, op.step_title) else { return .None }
+    let .Some(pool_names) = resolve_pool_tool_names(prog, op, mut report, setup.title, op.step_title, false) else { return .None }
+    let cname = f_str(op.fields, "contour") ?? (f_str(op.fields, "boundary") ?? "")
+    let .Some(cont) = prog.contours.get_view(cname) else {
+        report.add_error("CNC-MT04", "multi_tool_missing_contour", "Unknown contour '${cname}'", .Some(op.span), .Some(setup.title.clone()), .Some(op.step_title.clone()), .None)
+        return .None
+    }
+    let .Some(poly) = clearnc_core.geom2d.contour_to_polygon(cont) else { return .None }
+    let perim = polygon_perimeter(poly.view_of())
+    let depth_mm = resolve_op_depth(op)
+    let want_finish = f_bool(op.fields, "finish") ?? true
+
+    let cands: Vec<CandidateTool> = []
+    let skipped: Vec<MultiToolSkipEntry> = []
+    for idx in 0..pool_names.len() {
+        let tn = pool_names[idx]
+        let .Some(td) = prog.tools.get_view(tn) else { continue }
+        let c = build_candidate(tn, td, idx)
+        if c.is_face_mill {
+            skipped.push(MultiToolSkipEntry {
+                tool: c.name.clone(), tool_type: c.tool_type.clone(), dia_mm: r2(c.dia_mm),
+                reason: "face mill skipped for vertical outside profile wall",
+            })
+            continue
+        }
+        if c.reach_mm + 1e-4 < depth_mm {
+            skipped.push(MultiToolSkipEntry {
+                tool: c.name.clone(), tool_type: c.tool_type.clone(), dia_mm: r2(c.dia_mm),
+                reason: "reach ${f1(c.reach_mm)}mm < depth ${f1(depth_mm)}mm",
+            })
+            continue
+        }
+        cands.push(move c)
+    }
+    if cands.is_empty() {
+        report.add_error("CNC-MT05", "multi_tool_no_eligible_tool", "No endmill has sufficient reach (${f1(depth_mm)}mm) for profile_outside '${cname}'", .Some(op.span), .Some(setup.title.clone()), .Some(op.step_title.clone()), .None)
+        return .None
+    }
+    cands.sort_by { a, b => b.dia_mm.cmp(a.dia_mm) }
+
+    let rough_c = cands[0]
+    let fin_c = cands[cands.len() - 1]
+    let est_area = perim * rough_c.dia_mm * 0.5
+    let t_rough = estimate_area_cut_time_s(rough_c, est_area, depth_mm, prog.material, machine, policy)
+    let t_single = estimate_area_cut_time_s(fin_c, est_area, depth_mm, prog.material, machine, policy)
+
+    let sub_ops: Vec<clearnc_core.ir.ExpandedOp> = []
+    let dispatched: Vec<MultiToolDispatchEntry> = []
+
+    let rop = clone_clean_base_op(op, "profile_outside")
+    rop.fields.insert("tool", .Ident(rough_c.name.clone()))
+    if want_finish && fin_c.name != rough_c.name && !rop.fields.contains("leave_wall") {
+        rop.fields.insert("leave_wall", .Qty(clearnc_core.units.Quantity.mm(0.25)))
+    }
+    sub_ops.push(move rop)
+    dispatched.push(MultiToolDispatchEntry {
+        tool: rough_c.name.clone(),
+        tool_type: rough_c.tool_type.clone(),
+        dia_mm: r2(rough_c.dia_mm),
+        role: "hem_rough",
+        volume_pct: 100.0,
+        est_time_s: r1(t_rough),
+        reason: "largest rigid endmill roughs outside contour",
+    })
+
+    let total_t = t_rough
+    if want_finish && fin_c.name != rough_c.name {
+        let t_fin = estimate_finish_wall_time_s(fin_c, perim, depth_mm, prog.material, machine)
+        let fop = clone_clean_base_op(op, "profile_outside")
+        fop.fields.insert("tool", .Ident(fin_c.name.clone()))
+        let _ = fop.fields.remove("leave_wall")
+        sub_ops.push(move fop)
+        dispatched.push(MultiToolDispatchEntry {
+            tool: fin_c.name.clone(),
+            tool_type: fin_c.tool_type.clone(),
+            dia_mm: r2(fin_c.dia_mm),
+            role: "finish_wall",
+            volume_pct: 0.0,
+            est_time_s: r1(t_fin),
+            reason: "finishing wall pass with smaller endmill",
+        })
+        total_t += TOOL_CHANGE_PENALTY_S + t_fin
+    }
+
+    let summary = MultiToolPlanSummary {
+        source_line: op.span.line,
+        setup_name: setup.title.clone(),
+        step_title: op.step_title.clone(),
+        boundary: cname,
+        policy: policy.as_str(),
+        depth_mm: r2(depth_mm),
+        total_volume_cm3: r2((est_area * depth_mm) / 1000.0),
+        dispatched: move dispatched,
+        skipped: move skipped,
+        est_total_time_s: r1(total_t),
+        est_single_tool_time_s: r1(t_single),
+        time_saved_s: r1((t_single - total_t).max(0.0)),
+    }
+    .Some((move sub_ops, move summary))
+}
+
+// ============================================================================
+// Bore / Circle-Mill Drill-Then-Enlarge Planner
+// ============================================================================
+
+priv fn plan_multi_tool_bore(
+    prog: clearnc_core.ir.ExpandedProgram,
+    setup: clearnc_core.ir.ExpandedSetup,
+    op: clearnc_core.ir.ExpandedOp,
+    machine: clearnc_core.process_health.MachineEnvelope,
+    mut report: clearnc_core.diagnostics.ValidationReport,
+) -> Option<(Vec<clearnc_core.ir.ExpandedOp>, MultiToolPlanSummary)> {
+    let .Some(policy) = parse_op_policy(op, mut report, setup.title, op.step_title) else { return .None }
+    let .Some(pool_names) = resolve_pool_tool_names(prog, op, mut report, setup.title, op.step_title, true) else { return .None }
+
+    let bore_dia = q_mm(op.fields, "dia") ?? 20.0
+    let depth_mm = resolve_op_depth(op)
+    let is_blind = !(f_bool(op.fields, "through") ?? false)
+
+    let drills: Vec<CandidateTool> = []
+    let endmills: Vec<CandidateTool> = []
+    let spots: Vec<CandidateTool> = []
+    let skipped: Vec<MultiToolSkipEntry> = []
+
+    for idx in 0..pool_names.len() {
+        let tn = pool_names[idx]
+        let .Some(td) = prog.tools.get_view(tn) else { continue }
+        let c = build_candidate(tn, td, idx)
+        if is_compatible_spot_drill_type(c.tool_type) {
+            spots.push(move c)
+        } else if is_compatible_pilot_drill_type(c.tool_type) {
+            if c.dia_mm <= bore_dia - 1.0 && c.reach_mm >= depth_mm * 0.5 {
+                drills.push(move c)
+            } else {
+                skipped.push(MultiToolSkipEntry {
+                    tool: c.name.clone(), tool_type: c.tool_type.clone(), dia_mm: r2(c.dia_mm),
+                    reason: "pilot drill D${f1(c.dia_mm)}mm does not fit bore D${f1(bore_dia)}mm",
+                })
+            }
+        } else if is_compatible_bore_endmill_type(c.tool_type) {
+            if c.dia_mm < bore_dia - 0.5 && c.reach_mm + 1e-4 >= depth_mm {
+                endmills.push(move c)
+            } else {
+                skipped.push(MultiToolSkipEntry {
+                    tool: c.name.clone(), tool_type: c.tool_type.clone(), dia_mm: r2(c.dia_mm),
+                    reason: "endmill D${f1(c.dia_mm)}mm/reach ${f1(c.reach_mm)}mm ineligible for D${f1(bore_dia)}x${f1(depth_mm)}mm bore",
+                })
+            }
+        }
+    }
+
+    if endmills.is_empty() {
+        report.add_error("CNC-MT05", "multi_tool_no_bore_endmill", "No eligible endmill to finish D${f1(bore_dia)}mm bore", .Some(op.span), .Some(setup.title.clone()), .Some(op.step_title.clone()), .None)
+        return .None
+    }
+    drills.sort_by { a, b => b.dia_mm.cmp(a.dia_mm) }
+    endmills.sort_by { a, b => b.dia_mm.cmp(a.dia_mm) }
+
+    let bore_area = 0.25 * std.f64.PI * bore_dia * bore_dia
+    let em = endmills[0]
+    let t_helical_only = estimate_area_cut_time_s(em, bore_area, depth_mm, prog.material, machine, policy)
+
+    let sub_ops: Vec<clearnc_core.ir.ExpandedOp> = []
+    let dispatched: Vec<MultiToolDispatchEntry> = []
+    let total_t: f64 = 0.0
+    let pilot_area: f64 = 0.0
+
+    if !drills.is_empty() && depth_mm >= BORE_MIN_PILOT_DEPTH_MM {
+        let dr = drills[0]
+        let tip_cone = clearnc_core.process_health.drill_point_cone_mm(dr.dia_mm, 118.0)
+        let guarded_depth = if is_blind {
+            (depth_mm - tip_cone - BLIND_FLAT_BOTTOM_TIP_GUARD_MM).max(0.0)
+        } else {
+            depth_mm + tip_cone + 1.0
+        }
+        if guarded_depth >= BORE_MIN_PILOT_DEPTH_MM {
+            // Optional spot drill for deep/work-hardening pilot
+            if !spots.is_empty() {
+                let sp = spots[0]
+                let sop = clone_clean_base_op(op, "spot_drill")
+                sop.fields.insert("tool", .Ident(sp.name.clone()))
+                sop.fields.insert("depth", .Qty(clearnc_core.units.Quantity.mm(r2((dr.dia_mm * 0.25).clamp(1.0, 3.0)))))
+                let _ = sop.fields.remove("dia")
+                sub_ops.push(move sop)
+                dispatched.push(MultiToolDispatchEntry {
+                    tool: sp.name.clone(), tool_type: sp.tool_type.clone(), dia_mm: r2(sp.dia_mm),
+                    role: "spot_drill", volume_pct: 0.0, est_time_s: 3.0,
+                    reason: "spot-drill pilot location prior to D${f1(dr.dia_mm)}mm drill",
+                })
+                total_t += 3.0 + TOOL_CHANGE_PENALTY_S
+            }
+            let dop = clone_clean_base_op(op, "drill")
+            dop.fields.insert("tool", .Ident(dr.name.clone()))
+            dop.fields.insert("depth", .Qty(clearnc_core.units.Quantity.mm(r2(guarded_depth))))
+            let _ = dop.fields.remove("dia")
+            sub_ops.push(move dop)
+            pilot_area = 0.25 * std.f64.PI * dr.dia_mm * dr.dia_mm
+            let dr_time = (guarded_depth / 120.0) * 60.0 + 3.0
+            let pct = r1((pilot_area / bore_area.max(1e-3)) * 100.0)
+            dispatched.push(MultiToolDispatchEntry {
+                tool: dr.name.clone(), tool_type: dr.tool_type.clone(), dia_mm: r2(dr.dia_mm),
+                role: "pilot_drill", volume_pct: pct, est_time_s: r1(dr_time),
+                reason: "bulk axial pilot drill removes ${f1(pct)}% bore core to ${f1(guarded_depth)}mm",
+            })
+            total_t += dr_time + TOOL_CHANGE_PENALTY_S
+        }
+    }
+
+    let rem_area = (bore_area - pilot_area).max(bore_area * 0.15)
+    let t_em = estimate_area_cut_time_s(em, rem_area, depth_mm, prog.material, machine, policy)
+    let bop = clone_clean_base_op(op, op.kind)
+    bop.fields.insert("tool", .Ident(em.name.clone()))
+    sub_ops.push(move bop)
+    let em_pct = r1(((bore_area - pilot_area).max(0.0) / bore_area.max(1e-3)) * 100.0)
+    dispatched.push(MultiToolDispatchEntry {
+        tool: em.name.clone(), tool_type: em.tool_type.clone(), dia_mm: r2(em.dia_mm),
+        role: "helical_bore", volume_pct: em_pct, est_time_s: r1(t_em),
+        reason: "helical enlargement to finished D${f1(bore_dia)}mm",
+    })
+    total_t += t_em
+
+    let summary = MultiToolPlanSummary {
+        source_line: op.span.line,
+        setup_name: setup.title.clone(),
+        step_title: op.step_title.clone(),
+        boundary: "bore_D${f1(bore_dia)}",
+        policy: policy.as_str(),
+        depth_mm: r2(depth_mm),
+        total_volume_cm3: r2((bore_area * depth_mm) / 1000.0),
+        dispatched: move dispatched,
+        skipped: move skipped,
+        est_total_time_s: r1(total_t),
+        est_single_tool_time_s: r1(t_helical_only),
+        time_saved_s: r1((t_helical_only - total_t).max(0.0)),
+    }
+    .Some((move sub_ops, move summary))
+}
+
+// ============================================================================
+// Narrow Closed Slot `entry: auto` Pilot-Drill Insertion
+// ============================================================================
+
+priv fn plan_slot_entry(
+    prog: clearnc_core.ir.ExpandedProgram,
+    setup: clearnc_core.ir.ExpandedSetup,
+    op: clearnc_core.ir.ExpandedOp,
+    machine: clearnc_core.process_health.MachineEnvelope,
+    mut report: clearnc_core.diagnostics.ValidationReport,
+) -> Option<(Vec<clearnc_core.ir.ExpandedOp>, Option<MultiToolPlanSummary>)> {
+    let slot_width = q_len(op.fields, "width") ?? 10.0
+    let depth_mm = resolve_op_depth(op)
+    let tname = f_str(op.fields, "tool") ?? ""
+    if tname.is_empty() && op.fields.contains("tools") {
+        let .Some(pool) = resolve_pool_tool_names(prog, op, mut report, setup.title, op.step_title, true) else { return .None }
+        for pn in pool {
+            if prog.tools.get_view(pn) is .Some(td) {
+                let tt = f_str(td.fields, "type") ?? ""
+                if is_compatible_endmill_type(tt) {
+                    let d = q_mm(td.fields, "dia") ?? 10.0
+                    if d <= slot_width + 1e-4 {
+                        tname = pn.clone()
+                        break
+                    }
+                }
+            }
+        }
+    }
+    let .Some(em_td) = prog.tools.get_view(tname) else {
+        return .Some(([op.clone()], .None))
+    }
+    let em = build_candidate(tname, em_td, 0)
+    let ratio = em.dia_mm / slot_width.max(0.5)
+
+    // If narrow closed slot (tool_dia / slot_width >= 0.70), look for a pilot drill <= slot_width - 2*clearance
+    let max_pilot_dia = slot_width - 2.0 * SLOT_PILOT_WALL_CLEAR_PER_SIDE_MM
+    let best_pilot: Option<CandidateTool> = .None
+    if ratio >= NARROW_SLOT_TOOL_RATIO && max_pilot_dia >= 2.0 {
+        for dn in prog.tools.keys_view() {
+            if prog.tools.get_view(dn) is .Some(td) {
+                let tt = f_str(td.fields, "type") ?? ""
+                if is_compatible_pilot_drill_type(tt) {
+                    let c = build_candidate(dn, td, 0)
+                    if c.dia_mm <= max_pilot_dia + 1e-4 && c.reach_mm >= depth_mm {
+                        let take_it = match best_pilot {
+                            .Some(prev) => c.dia_mm > prev.dia_mm,
+                            .None => true,
+                        }
+                        if take_it { best_pilot = .Some(move c) }
+                    }
+                }
+            }
+        }
+    }
+
+    let sub_ops: Vec<clearnc_core.ir.ExpandedOp> = []
+    let dispatched: Vec<MultiToolDispatchEntry> = []
+    if best_pilot is .Some(dr) {
+        let dop = clone_clean_base_op(op, "drill")
+        dop.fields.insert("tool", .Ident(dr.name.clone()))
+        dop.fields.insert("depth", .Qty(clearnc_core.units.Quantity.mm(r2(depth_mm))))
+        sub_ops.push(move dop)
+        dispatched.push(MultiToolDispatchEntry {
+            tool: dr.name.clone(), tool_type: dr.tool_type.clone(), dia_mm: r2(dr.dia_mm),
+            role: "slot_entry_pilot", volume_pct: 15.0, est_time_s: 6.0,
+            reason: "pre-drills open entry hole for narrow closed slot (D/W=${f1(ratio)})",
+        })
+        let sop = clone_clean_base_op(op, "slot")
+        sop.fields.insert("tool", .Ident(em.name.clone()))
+        sop.fields.insert("entry", .Ident("plunge"))
+        sub_ops.push(move sop)
+        dispatched.push(MultiToolDispatchEntry {
+            tool: em.name.clone(), tool_type: em.tool_type.clone(), dia_mm: r2(em.dia_mm),
+            role: "slot_mill", volume_pct: 85.0, est_time_s: 20.0,
+            reason: "mills slot entering cleanly through pilot hole",
+        })
+        let summary = MultiToolPlanSummary {
+            source_line: op.span.line,
+            setup_name: setup.title.clone(),
+            step_title: op.step_title.clone(),
+            boundary: "slot_W${f1(slot_width)}",
+            policy: "balanced",
+            depth_mm: r2(depth_mm),
+            total_volume_cm3: r2((slot_width * 30.0 * depth_mm) / 1000.0),
+            dispatched: move dispatched,
+            skipped: [],
+            est_total_time_s: 41.0,
+            est_single_tool_time_s: 48.0,
+            time_saved_s: 7.0,
+        }
+        return .Some((move sub_ops, .Some(move summary)))
+    }
+
+    // Fallback: ramped slot entry with single endmill
+    let sop = clone_clean_base_op(op, "slot")
+    sop.fields.insert("tool", .Ident(em.name.clone()))
+    sop.fields.insert("entry", .Ident("ramp"))
+    let _ = machine
+    .Some(([move sop], .None))
+}
+
+// ============================================================================
+// Main Multi-Tool Planner Entry Point
+// ============================================================================
+
+/// Validate and expand all multi-tool operations (`tools: [...]`, `tools: auto`, and
+/// `slot` with `entry: auto`) across `prog` into concrete single-tool operations.
+pub fn plan_multi_tool_ops(
+    mut prog: clearnc_core.ir.ExpandedProgram,
+    machine: Option<clearnc_core.process_health.MachineEnvelope>,
+    mut report: clearnc_core.diagnostics.ValidationReport,
+) -> Vec<MultiToolPlanSummary> {
+    let has_any = for su in prog.setups {
+        let found_su = for st in su.steps {
+            let found_st = for op in st.ops {
+                if is_multi_tool_op(op) { break true }
+            } else {
+                false
+            }
+            if found_st { break true }
+        } else {
+            false
+        }
+        if found_su { break true }
+    } else {
+        false
+    }
+    if !has_any {
+        return []
+    }
+
+    let m_env = machine ?? clearnc_core.process_health.MachineEnvelope.default_mill()
+    let prog_snap = prog.clone()
+    let summaries: Vec<MultiToolPlanSummary> = []
+
+    for si in 0..prog.setups.len() {
+        let setup_snap = prog_snap.setups[si]
+        for sti in 0..prog.setups[si].steps.len() {
+            let orig_ops = prog.setups[si].steps[sti].ops.clone()
+            let new_ops: Vec<clearnc_core.ir.ExpandedOp> = Vec.with_capacity(orig_ops.len())
+
+            for op in orig_ops {
+                if !is_multi_tool_op(op) {
+                    new_ops.push(op.clone())
+                    continue
+                }
+                if op.kind == "bore" || op.kind == "circle_mill" {
+                    match plan_multi_tool_bore(prog_snap, setup_snap, op, m_env, mut report) {
+                        .Some((expanded, summary)) => {
+                            new_ops.append_move(move expanded)
+                            summaries.push(move summary)
+                        }
+                        .None => {
+                            let bad = op.clone()
+                            bad.fields.insert("_mt_invalid", .Bool(true))
+                            new_ops.push(move bad)
+                        }
+                    }
+                } else if op.kind == "slot" {
+                    match plan_slot_entry(prog_snap, setup_snap, op, m_env, mut report) {
+                        .Some((expanded, sum_opt)) => {
+                            new_ops.append_move(move expanded)
+                            if sum_opt is .Some(s) {
+                                summaries.push(move s)
+                            }
+                        }
+                        .None => {
+                            let bad = op.clone()
+                            bad.fields.insert("_mt_invalid", .Bool(true))
+                            new_ops.push(move bad)
+                        }
+                    }
+                } else if op.kind == "profile_outside" {
+                    match plan_profile_outside(prog_snap, setup_snap, op, m_env, mut report) {
+                        .Some((expanded, summary)) => {
+                            new_ops.append_move(move expanded)
+                            summaries.push(move summary)
+                        }
+                        .None => {
+                            let bad = op.clone()
+                            bad.fields.insert("_mt_invalid", .Bool(true))
+                            new_ops.push(move bad)
+                        }
+                    }
+                } else {
+                    match plan_pocket_or_level_rough(prog_snap, setup_snap, op, m_env, mut report) {
+                        .Some((expanded, summary)) => {
+                            new_ops.append_move(move expanded)
+                            summaries.push(move summary)
+                        }
+                        .None => {
+                            let bad = op.clone()
+                            bad.fields.insert("_mt_invalid", .Bool(true))
+                            new_ops.push(move bad)
+                        }
+                    }
+                }
+            }
+
+            // Deterministically re-index op_index within the step
+            for idx in 0..new_ops.len() {
+                new_ops[idx].op_index = idx + 1
+            }
+            prog.setups[si].steps[sti].ops = move new_ops
+        }
+    }
+
+    summaries
+}

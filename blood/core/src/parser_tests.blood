@@ -1,0 +1,64 @@
+namespace clearnc_core.parser
+
+test "parse header, hardness scales, units, precedence, and contours" {
+    let src = """
+clearnc v1
+program "Unit_Test" {
+  flavor: mill_3axis
+  units: metric
+  material: "6061-T6" (95 HB)
+  author: engineer
+  tool_order: batched
+}
+params {
+  a = 10mm + 2mm * 3
+  b = dia 42mm
+  c = rad 5mm
+  f1 = 500 mm/min
+  f2 = 0.2 mm/rev
+  f3 = 0.05 mm/tooth
+  vc = 120 m/min
+  rpm = 4000 rpm
+  ang = 45deg
+  pct = 65%
+}
+contour hx {
+  hex center: (0mm, 0mm), flat_to_flat: 20mm, angle: 30deg
+}
+contour sl {
+  slot from: (-10mm, 0mm), to: (10mm, 0mm), width: 8mm
+}
+"""
+    let ast = parse(src)?
+    assert ast.spec_version == "v1"
+    assert ast.name == "Unit_Test"
+    assert ast.flavor == "mill_3axis"
+    assert ast.hardness_hb == .Some(95.0)
+    assert ast.tool_order == .Some("batched")
+    assert ast.params.len() == 10
+    assert ast.contours.len() == 2
+    assert ast.contours[0].items[0].kind == "hex"
+    assert ast.contours[1].items[0].kind == "slot"
+
+    // Check precedence: `10mm + 2mm * 3` parses as Binary("+", 10mm, Binary("*", 2mm, 3))
+    let first_expr = ast.params[0].value
+    assert first_expr is .Binary { op: "+", .. }
+}
+
+test "parse rejects reserved swarf keyword and duplicate tools" {
+    let swarf_err = try {
+        let _ = parse("clearnc v1\nprogram \"X\" { flavor: mill_3axis }\nswarf { }\n")?
+        false
+    } catch {
+        ParseError { message, .. } => message.contains("reserved")
+    }
+    assert swarf_err
+
+    let dup_tool = try {
+        let _ = parse("clearnc v1\nprogram \"X\" { flavor: mill_3axis }\ntools {\n tool t1 { dia: 10mm }\n tool t1 { dia: 12mm }\n}\n")?
+        false
+    } catch {
+        ParseError { message, .. } => message.contains("Duplicate tool")
+    }
+    assert dup_tool
+}

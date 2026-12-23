@@ -1,0 +1,71 @@
+namespace clearnc_cli
+
+priv const ALL_19_EXAMPLES: [str; 19] = [
+    "aerospace_rib_head_table_mill5.cnc",
+    "bearing_plate_two_sided_mill3.cnc",
+    "clamp_swap_plate_mill3.cnc",
+    "curved_arm_two_hole_g68_mill3.cnc",
+    "curved_link_dowel_pins_mill3.cnc",
+    "drive_hub_integrex_i200st.cnc",
+    "drive_shaft_lathe.cnc",
+    "drive_shaft_op2_flats.cnc",
+    "hb401_threaded_body_id_lathe.cnc",
+    "impeller_hub_tube_mill5.cnc",
+    "intent_only_manifold_mill3.cnc",
+    "intent_only_shaft_lathe.cnc",
+    "large_plate_strap_g68_mill3.cnc",
+    "l_bracket_complex_mill3.cnc",
+    "manifold_5sided_mill5.cnc",
+    "manifold_flush_wall_mill3.cnc",
+    "mocha01_bedplate_multistage_mill3.cnc",
+    "sensor_bracket_mill3.cnc",
+    "tailstock_shaft_lathe.cnc",
+]
+
+test "all 19 real ClearNC examples parse and expand with zero errors" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        let base = if std.sys.Fs.exists("../examples/sensor_bracket_mill3.cnc") ?? false {
+            "../examples"
+        } else {
+            "examples"
+        }
+        let failures: Vec<str> = []
+        for name in ALL_19_EXAMPLES {
+            let path = "${base}/${name}"
+            let src = std.sys.Fs.read_text(path)?
+            let (prog_opt, rep) = clearnc_core.expander.parse_and_expand(src)
+            if !rep.ok() || prog_opt.is_none() {
+                failures.push("${name}: ${rep.format_human()}")
+            } else if prog_opt is .Some(prog) {
+                if prog.setups.is_empty() {
+                    failures.push("${name}: expanded 0 setups")
+                }
+            }
+        }
+        if !failures.is_empty() {
+            let msg = std.text.join(failures, "\n---\n")
+            std.sys.Stdio.eprintln("FAILED EXAMPLES:\n${msg}")
+        }
+        assert failures.is_empty()
+
+        // Verify #75 aliases specifically on manifold_5sided_mill5.cnc
+        let m5_src = std.sys.Fs.read_text("${base}/manifold_5sided_mill5.cnc")?
+        let (m5_opt, m5_rep) = clearnc_core.expander.parse_and_expand(m5_src)
+        assert m5_rep.ok()
+        let .Some(m5) = m5_opt else { assert false; return }
+
+        let hex_c = m5.contours.get("hex_seat")?
+        let .Some(hex_pts) = clearnc_core.geom2d.contour_to_polygon(hex_c) else { assert false; return }
+        assert hex_pts.len() == 6
+        let .Some(hb) = clearnc_core.geom2d.polygon_bounds(hex_pts.view_of()) else { assert false; return }
+        // Flat-to-flat across Y is exactly 24mm (circumradius = 24/sqrt(3) -> Y = +-12mm)
+        assert ((hb.y_max - hb.y_min) - 24.0).abs() < 1e-4
+
+        let port_c = m5.contours.get("front_port")?
+        let .Some(port_pts) = clearnc_core.geom2d.contour_to_polygon(port_c) else { assert false; return }
+        let .Some(pb) = clearnc_core.geom2d.polygon_bounds(port_pts.view_of()) else { assert false; return }
+        // rad: 12mm -> dia 24mm (not fallback 20mm!)
+        assert ((pb.x_max - pb.x_min) - 24.0).abs() < 1e-2
+        assert ((pb.y_max - pb.y_min) - 24.0).abs() < 1e-2
+    }
+}

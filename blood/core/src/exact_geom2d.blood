@@ -1,0 +1,934 @@
+/// Pure-Blood 1 um integer-exact 2D polygon boolean operations and triangulation.
+/// Replaces Rust `i_overlay` + `i_triangle` with zero FFI using `clearnc_core.robust_pred`.
+namespace clearnc_core.exact_geom2d
+
+pub const UM_PER_MM: f64 = 1000.0
+pub const DEFAULT_CHORD_TOL_MM: f64 = 0.005
+
+/// Exact 1 um integer 2D coordinate (`1 mm == 1000 um`).
+@derive(Copy, Default, Eq, Hash, Show, std.Json)
+pub struct IntPt {
+    pub x: i64 = 0,
+    pub y: i64 = 0,
+}
+
+pub fn IntPt.new(x: i64, y: i64) -> IntPt {
+    IntPt { x, y }
+}
+
+/// Axis-aligned 2D integer bounding box in microns.
+@derive(Copy, Eq, Show, std.Json)
+pub struct IntBBox {
+    pub x_min: i64,
+    pub x_max: i64,
+    pub y_min: i64,
+    pub y_max: i64,
+}
+
+pub fn IntBBox.overlaps(a: IntBBox, b: IntBBox) -> bool {
+    !(a.x_max < b.x_min || b.x_max < a.x_min || a.y_max < b.y_min || b.y_max < a.y_min)
+}
+
+/// One connected 2D shape: `rings[0]` is the CCW outer boundary; `rings[1..]` are CW holes.
+@derive(Default, Eq, Show, std.Json)
+pub struct IntShape {
+    pub rings: Vec<Vec<IntPt>> = [],
+}
+
+/// A general 2D multi-polygon region (collection of disjoint `IntShape`s).
+@derive(Default, Eq, Show, std.Json)
+pub struct IntRegion {
+    pub shapes: Vec<IntShape> = [],
+}
+
+pub fn IntRegion.empty() -> IntRegion {
+    IntRegion { shapes: [] }
+}
+
+pub fn IntRegion.is_empty(r: IntRegion) -> bool {
+    r.shapes.is_empty()
+}
+
+/// 2D boolean operation kind.
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Bool2DOp {
+    Union,
+    Difference,
+    Intersection,
+    Xor,
+}
+
+/// Indexed 2D triangulation (CCW triangles referencing `points`).
+@derive(Default, Eq, Show, std.Json)
+pub struct Triangulation2D {
+    pub points: Vec<IntPt> = [],
+    pub indices: Vec<u64> = [],
+}
+
+pub fn mm_to_um(v_mm: f64) -> i64 {
+    (v_mm * UM_PER_MM).round().to_i64()
+}
+
+pub fn um_to_mm(v_um: i64) -> f64 {
+    v_um.to_f64() / UM_PER_MM
+}
+
+pub fn pt_mm(x_mm: f64, y_mm: f64) -> IntPt {
+    IntPt { x: mm_to_um(x_mm), y: mm_to_um(y_mm) }
+}
+
+pub fn pt_to_mm(p: IntPt) -> (f64, f64) {
+    (um_to_mm(p.x), um_to_mm(p.y))
+}
+
+/// Exact 2D orientation sign `(b - a) x (c - a)` via `robust_pred.orient2d_sign`.
+pub fn orient_int(a: IntPt, b: IntPt, c: IntPt) -> i8 {
+    clearnc_core.robust_pred.orient2d_sign(
+        clearnc_core.robust_pred.Pt2.new(a.x.to_f64(), a.y.to_f64()),
+        clearnc_core.robust_pred.Pt2.new(b.x.to_f64(), b.y.to_f64()),
+        clearnc_core.robust_pred.Pt2.new(c.x.to_f64(), c.y.to_f64()),
+    )
+}
+
+/// Exact `2 * signed_area` in um^2 (positive for CCW, negative for CW).
+pub fn contour_signed_area2_um2(path: [IntPt]) -> i64 {
+    let n = path.len()
+    if n < 3 { return 0 }
+    let sum: i64 = 0
+    for i in 0..n {
+        let a = path[i]
+        let b = path[(i + 1) % n]
+        sum += a.x * b.y - b.x * a.y
+    }
+    sum
+}
+
+/// Total signed area of an `IntRegion` in mm^2 (outer CCW + holes CW).
+pub fn region_area_mm2(reg: IntRegion) -> f64 {
+    let sum_um2: f64 = 0.0
+    for shape in reg.shapes {
+        for ring in shape.rings {
+            let n = ring.len()
+            if n < 3 { continue }
+            for i in 0..n {
+                let a = ring[i]
+                let b = ring[(i + 1) % n]
+                sum_um2 += a.x.to_f64() * b.y.to_f64() - b.x.to_f64() * a.y.to_f64()
+            }
+        }
+    }
+    0.5 * sum_um2 / (UM_PER_MM * UM_PER_MM)
+}
+
+/// Removes consecutive duplicate vertices including wrap-around duplicates.
+pub fn dedup_int_contour(mut path: Vec<IntPt>) {
+    if path.is_empty() { return }
+    let out: Vec<IntPt> = Vec.with_capacity(path.len())
+    for p in path {
+        if out.is_empty() || out[out.len() - 1] != p {
+            out.push(p)
+        }
+    }
+    while out.len() > 1 && out[0] == out[out.len() - 1] {
+        out.truncate(out.len() - 1)
+    }
+    path = move out
+}
+
+/// Removes strictly collinear intermediate vertices from a closed integer contour.
+pub fn remove_collinear_int_contour(mut path: Vec<IntPt>) {
+    dedup_int_contour(mut path)
+    if path.len() < 3 { return }
+    let changed = true
+    while changed && path.len() >= 3 {
+        changed = false
+        let n = path.len()
+        let out: Vec<IntPt> = Vec.with_capacity(n)
+        for i in 0..n {
+            let prev = path[(i + n - 1) % n]
+            let curr = path[i]
+            let next = path[(i + 1) % n]
+            if orient_int(prev, curr, next) == 0i8 {
+                changed = true
+            } else {
+                out.push(curr)
+            }
+        }
+        path = move out
+    }
+}
+
+pub fn ensure_ccw(mut path: Vec<IntPt>) {
+    if contour_signed_area2_um2(path.view_of()) < 0 {
+        path.reverse()
+    }
+}
+
+pub fn ensure_cw(mut path: Vec<IntPt>) {
+    if contour_signed_area2_um2(path.view_of()) > 0 {
+        path.reverse()
+    }
+}
+
+pub fn rect_contour(x0: f64, y0: f64, x1: f64, y1: f64) -> Vec<IntPt> {
+    let lx = x0.min(x1)
+    let hx = x0.max(x1)
+    let ly = y0.min(y1)
+    let hy = y0.max(y1)
+    let p: Vec<IntPt> = [pt_mm(lx, ly), pt_mm(hx, ly), pt_mm(hx, hy), pt_mm(lx, hy)]
+    dedup_int_contour(mut p)
+    ensure_ccw(mut p)
+    p
+}
+
+pub fn rect_region(x0: f64, y0: f64, x1: f64, y1: f64) -> IntRegion {
+    let c = rect_contour(x0, y0, x1, y1)
+    if c.len() < 3 { return IntRegion.empty() }
+    IntRegion { shapes: [IntShape { rings: [move c] }] }
+}
+
+pub fn contour_from_mm(pts: [(f64, f64)]) -> Vec<IntPt> {
+    let out: Vec<IntPt> = Vec.with_capacity(pts.len())
+    for p in pts { out.push(pt_mm(p.0, p.1)) }
+    remove_collinear_int_contour(mut out)
+    out
+}
+
+pub fn region_from_contour(move contour: Vec<IntPt>) -> IntRegion {
+    remove_collinear_int_contour(mut contour)
+    if contour.len() < 3 { return IntRegion.empty() }
+    ensure_ccw(mut contour)
+    if contour_signed_area2_um2(contour.view_of()) == 0 { return IntRegion.empty() }
+    IntRegion { shapes: [IntShape { rings: [move contour] }] }
+}
+
+pub fn circle_segments(radius_mm: f64, chord_tol_mm: f64) -> u64 {
+    let r = radius_mm.abs()
+    if r <= 1e-6 { return 8 }
+    let tol = chord_tol_mm.clamp(0.0005, 0.5)
+    if tol >= r { return 12 }
+    let cos_v = (1.0 - tol / r).clamp(-1.0, 1.0)
+    let dtheta = 2.0 * cos_v.acos()
+    if dtheta <= 1e-6 { return 128 }
+    let n = (std.f64.TAU / dtheta).ceil().to_u64()
+    if n < 16 { 16 } else if n > 128 { 128 } else { n }
+}
+
+pub fn arc_segments(radius_mm: f64, sweep_rad: f64, chord_tol_mm: f64) -> u64 {
+    let full = circle_segments(radius_mm, chord_tol_mm)
+    let raw = (full.to_f64() * (sweep_rad.abs() / std.f64.TAU)).ceil().to_u64()
+    if raw < 2 { 2 } else if raw > 128 { 128 } else { raw }
+}
+
+pub fn circle_contour(cx_mm: f64, cy_mm: f64, radius_mm: f64, segs: u64) -> Vec<IntPt> {
+    let n = if segs < 8 { 8 } else { segs }
+    let r = radius_mm.abs()
+    let out: Vec<IntPt> = Vec.with_capacity(n)
+    for k in 0..n {
+        let ang = std.f64.TAU * k.to_f64() / n.to_f64()
+        out.push(pt_mm(cx_mm + r * ang.cos(), cy_mm + r * ang.sin()))
+    }
+    dedup_int_contour(mut out)
+    ensure_ccw(mut out)
+    out
+}
+
+pub fn circle_region(cx_mm: f64, cy_mm: f64, radius_mm: f64, segs: u64) -> IntRegion {
+    region_from_contour(circle_contour(cx_mm, cy_mm, radius_mm, segs))
+}
+
+/// Builds a CCW capsule (swept disk of radius `radius_mm` from `(x0, y0)` to `(x1, y1)`).
+pub fn capsule_contour(x0: f64, y0: f64, x1: f64, y1: f64, radius_mm: f64, arc_segs: u64) -> Vec<IntPt> {
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let dist = (dx * dx + dy * dy).sqrt()
+    let segs = if arc_segs < 6 { 6 } else { arc_segs }
+    if dist < 1e-6 {
+        return circle_contour(x0, y0, radius_mm, segs * 2)
+    }
+    let ang = dy.atan2(dx)
+    let r = radius_mm.abs()
+    let out: Vec<IntPt> = Vec.with_capacity(2 * (segs + 1))
+    for k in 0..=segs {
+        let a = (ang - std.f64.HALF_PI) + std.f64.PI * k.to_f64() / segs.to_f64()
+        out.push(pt_mm(x1 + r * a.cos(), y1 + r * a.sin()))
+    }
+    for k in 0..=segs {
+        let a = (ang + std.f64.HALF_PI) + std.f64.PI * k.to_f64() / segs.to_f64()
+        out.push(pt_mm(x0 + r * a.cos(), y0 + r * a.sin()))
+    }
+    remove_collinear_int_contour(mut out)
+    ensure_ccw(mut out)
+    out
+}
+
+pub fn contour_bbox(path: [IntPt]) -> Option<IntBBox> {
+    if path.is_empty() { return .None }
+    let x0 = path[0].x
+    let x1 = path[0].x
+    let y0 = path[0].y
+    let y1 = path[0].y
+    for p in path {
+        if p.x < x0 { x0 = p.x }
+        if p.x > x1 { x1 = p.x }
+        if p.y < y0 { y0 = p.y }
+        if p.y > y1 { y1 = p.y }
+    }
+    .Some(IntBBox { x_min: x0, x_max: x1, y_min: y0, y_max: y1 })
+}
+
+pub fn region_bbox(reg: IntRegion) -> Option<IntBBox> {
+    let acc: Option<IntBBox> = .None
+    for sh in reg.shapes {
+        for ring in sh.rings {
+            if contour_bbox(ring.view_of()) is .Some(b) {
+                acc = match acc {
+                    .None => .Some(b),
+                    .Some(cur) => .Some(IntBBox {
+                        x_min: if b.x_min < cur.x_min { b.x_min } else { cur.x_min },
+                        x_max: if b.x_max > cur.x_max { b.x_max } else { cur.x_max },
+                        y_min: if b.y_min < cur.y_min { b.y_min } else { cur.y_min },
+                        y_max: if b.y_max > cur.y_max { b.y_max } else { cur.y_max },
+                    }),
+                }
+            }
+        }
+    }
+    acc
+}
+
+priv fn point_on_int_segment(pt: IntPt, a: IntPt, b: IntPt) -> bool {
+    if orient_int(a, b, pt) != 0i8 { return false }
+    let lx = if a.x < b.x { a.x } else { b.x }
+    let hx = if a.x > b.x { a.x } else { b.x }
+    let ly = if a.y < b.y { a.y } else { b.y }
+    let hy = if a.y > b.y { a.y } else { b.y }
+    pt.x >= lx && pt.x <= hx && pt.y >= ly && pt.y <= hy
+}
+
+/// Exact point-in-contour test (returns `true` for interior OR boundary).
+pub fn point_in_contour(pt: IntPt, path: [IntPt]) -> bool {
+    let n = path.len()
+    if n < 3 { return false }
+    let winding: i64 = 0
+    for i in 0..n {
+        let a = path[i]
+        let b = path[(i + 1) % n]
+        if point_on_int_segment(pt, a, b) { return true }
+        if a.y <= pt.y {
+            if b.y > pt.y && orient_int(a, b, pt) > 0i8 { winding += 1 }
+        } else if b.y <= pt.y && orient_int(a, b, pt) < 0i8 {
+            winding -= 1
+        }
+    }
+    winding != 0
+}
+
+/// Exact strictly-inside contour test (`false` on boundary).
+pub fn point_strictly_in_contour(pt: IntPt, path: [IntPt]) -> bool {
+    let n = path.len()
+    if n < 3 { return false }
+    let winding: i64 = 0
+    for i in 0..n {
+        let a = path[i]
+        let b = path[(i + 1) % n]
+        if point_on_int_segment(pt, a, b) { return false }
+        if a.y <= pt.y {
+            if b.y > pt.y && orient_int(a, b, pt) > 0i8 { winding += 1 }
+        } else if b.y <= pt.y && orient_int(a, b, pt) < 0i8 {
+            winding -= 1
+        }
+    }
+    winding != 0
+}
+
+/// Exact point-in-region test (inside some shape's outer boundary and not strictly inside any hole).
+pub fn point_in_region(pt: IntPt, reg: IntRegion) -> bool {
+    for sh in reg.shapes {
+        if sh.rings.is_empty() { continue }
+        if !point_in_contour(pt, sh.rings[0].view_of()) { continue }
+        let in_hole = for h_idx in 1..sh.rings.len() {
+            if point_strictly_in_contour(pt, sh.rings[h_idx].view_of()) { break true }
+        } else {
+            false
+        }
+        if !in_hole { return true }
+    }
+    false
+}
+
+priv fn pt_f64_in_contour_winding(px: f64, py: f64, path: [IntPt]) -> i64 {
+    let n = path.len()
+    if n < 3 { return 0 }
+    let q = clearnc_core.robust_pred.Pt2.new(px, py)
+    let winding: i64 = 0
+    for i in 0..n {
+        let a = path[i]
+        let b = path[(i + 1) % n]
+        let ay = a.y.to_f64()
+        let by = b.y.to_f64()
+        if ay <= py {
+            if by > py {
+                let s = clearnc_core.robust_pred.orient2d_sign(
+                    clearnc_core.robust_pred.Pt2.new(a.x.to_f64(), ay),
+                    clearnc_core.robust_pred.Pt2.new(b.x.to_f64(), by),
+                    q,
+                )
+                if s > 0i8 { winding += 1 }
+            }
+        } else if by <= py {
+            let s = clearnc_core.robust_pred.orient2d_sign(
+                clearnc_core.robust_pred.Pt2.new(a.x.to_f64(), ay),
+                clearnc_core.robust_pred.Pt2.new(b.x.to_f64(), by),
+                q,
+            )
+            if s < 0i8 { winding -= 1 }
+        }
+    }
+    winding
+}
+
+priv fn pt_f64_in_region(px: f64, py: f64, reg: IntRegion) -> bool {
+    let total_w: i64 = 0
+    for sh in reg.shapes {
+        for ring in sh.rings {
+            total_w += pt_f64_in_contour_winding(px, py, ring.view_of())
+        }
+    }
+    total_w != 0
+}
+
+/// Transforms an `IntRegion` by a 2D affine matrix `[[a, b, tx_mm], [c, d, ty_mm]]`,
+/// preserving CCW outer / CW hole winding even under reflections.
+pub fn transform_region_int(
+    reg: IntRegion,
+    a: f64,
+    b: f64,
+    tx_mm: f64,
+    c: f64,
+    d: f64,
+    ty_mm: f64,
+) -> IntRegion {
+    let reflected = (a * d - b * c) < 0.0
+    let out: Vec<IntShape> = Vec.with_capacity(reg.shapes.len())
+    for sh in reg.shapes {
+        let new_rings: Vec<Vec<IntPt>> = Vec.with_capacity(sh.rings.len())
+        for r_idx in 0..sh.rings.len() {
+            let ring = sh.rings[r_idx]
+            let nr: Vec<IntPt> = Vec.with_capacity(ring.len())
+            for p in ring {
+                let xm = um_to_mm(p.x)
+                let ym = um_to_mm(p.y)
+                nr.push(pt_mm(a * xm + b * ym + tx_mm, c * xm + d * ym + ty_mm))
+            }
+            if reflected { nr.reverse() }
+            remove_collinear_int_contour(mut nr)
+            if nr.len() >= 3 {
+                if r_idx == 0 { ensure_ccw(mut nr) } else { ensure_cw(mut nr) }
+                new_rings.push(move nr)
+            }
+        }
+        if !new_rings.is_empty() { out.push(IntShape { rings: move new_rings }) }
+    }
+    IntRegion { shapes: move out }
+}
+
+// ============================================================================
+// Pure-Blood 2D Planar-Arrangement Polygon Boolean Engine (Union/Diff/Intersect/Xor)
+// ============================================================================
+
+@derive(Copy, Eq, Hash)
+priv struct DirEdge {
+    u: IntPt,
+    v: IntPt,
+}
+
+priv fn collect_region_edges(reg: IntRegion, mut out: Vec<DirEdge>) {
+    for sh in reg.shapes {
+        for ring in sh.rings {
+            let n = ring.len()
+            if n < 3 { continue }
+            for i in 0..n {
+                let u = ring[i]
+                let v = ring[(i + 1) % n]
+                if u != v {
+                    out.push(DirEdge { u, v })
+                }
+            }
+        }
+    }
+}
+
+priv fn seg_bbox(e: DirEdge) -> IntBBox {
+    IntBBox {
+        x_min: if e.u.x < e.v.x { e.u.x } else { e.v.x },
+        x_max: if e.u.x > e.v.x { e.u.x } else { e.v.x },
+        y_min: if e.u.y < e.v.y { e.u.y } else { e.v.y },
+        y_max: if e.u.y > e.v.y { e.u.y } else { e.v.y },
+    }
+}
+
+priv fn seg_intersection_pt(e1: DirEdge, e2: DirEdge) -> Option<IntPt> {
+    if !seg_bbox(e1).overlaps(seg_bbox(e2)) { return .None }
+    let r_x = (e1.v.x - e1.u.x).to_f64()
+    let r_y = (e1.v.y - e1.u.y).to_f64()
+    let s_x = (e2.v.x - e2.u.x).to_f64()
+    let s_y = (e2.v.y - e2.u.y).to_f64()
+    let denom = r_x * s_y - r_y * s_x
+    if denom.abs() < 1e-9 { return .None }
+    let qp_x = (e2.u.x - e1.u.x).to_f64()
+    let qp_y = (e2.u.y - e1.u.y).to_f64()
+    let t = (qp_x * s_y - qp_y * s_x) / denom
+    let u = (qp_x * r_y - qp_y * r_x) / denom
+    if t >= -1e-9 && t <= 1.0 + 1e-9 && u >= -1e-9 && u <= 1.0 + 1e-9 {
+        let tc = t.clamp(0.0, 1.0)
+        let ix = (e1.u.x.to_f64() + tc * r_x).round().to_i64()
+        let iy = (e1.u.y.to_f64() + tc * r_y).round().to_i64()
+        .Some(IntPt.new(ix, iy))
+    } else {
+        .None
+    }
+}
+
+priv fn eval_bool_op(op: Bool2DOp, in_s: bool, in_c: bool) -> bool {
+    match op {
+        .Union => in_s || in_c,
+        .Difference => in_s && !in_c,
+        .Intersection => in_s && in_c,
+        .Xor => in_s != in_c,
+    }
+}
+
+priv fn split_all_edges(edges: [DirEdge]) -> Vec<DirEdge> {
+    let n = edges.len()
+    let bboxes: Vec<IntBBox> = Vec.with_capacity(n)
+    for e in edges { bboxes.push(seg_bbox(e)) }
+
+    let out: Vec<DirEdge> = Vec.with_capacity(n * 2)
+    for i in 0..n {
+        let e = edges[i]
+        let dx = (e.v.x - e.u.x).to_f64()
+        let dy = (e.v.y - e.u.y).to_f64()
+        let len2 = dx * dx + dy * dy
+        if len2 < 1e-9 { continue }
+
+        let splits: Vec<(f64, IntPt)> = [(0.0, e.u), (1.0, e.v)]
+        for j in 0..n {
+            if i == j || !bboxes[i].overlaps(bboxes[j]) { continue }
+            let o = edges[j]
+            if seg_intersection_pt(e, o) is .Some(ip) {
+                if ip != e.u && ip != e.v {
+                    let t = ((ip.x - e.u.x).to_f64() * dx + (ip.y - e.u.y).to_f64() * dy) / len2
+                    if t > 1e-9 && t < 1.0 - 1e-9 {
+                        splits.push((t, ip))
+                    }
+                }
+            }
+            if o.u != e.u && o.u != e.v && point_on_int_segment(o.u, e.u, e.v) {
+                let t = ((o.u.x - e.u.x).to_f64() * dx + (o.u.y - e.u.y).to_f64() * dy) / len2
+                splits.push((t, o.u))
+            }
+            if o.v != e.u && o.v != e.v && point_on_int_segment(o.v, e.u, e.v) {
+                let t = ((o.v.x - e.u.x).to_f64() * dx + (o.v.y - e.u.y).to_f64() * dy) / len2
+                splits.push((t, o.v))
+            }
+        }
+
+        for a_i in 1..splits.len() {
+            let key = splits[a_i]
+            let b_i = a_i
+            while b_i > 0 && splits[b_i - 1].0 > key.0 {
+                splits[b_i] = splits[b_i - 1]
+                b_i -= 1
+            }
+            splits[b_i] = key
+        }
+        for k in 0..(splits.len() - 1) {
+            let p0 = splits[k].1
+            let p1 = splits[k + 1].1
+            if p0 != p1 {
+                out.push(DirEdge { u: p0, v: p1 })
+            }
+        }
+    }
+    out
+}
+
+priv fn trace_directed_cycles(edges: [DirEdge]) -> Vec<Vec<IntPt>> {
+    let n = edges.len()
+    if n < 3 { return [] }
+    let adj: Map<IntPt, Vec<u64>> = Map.new()
+    for i in 0..n {
+        let u = edges[i].u
+        if adj.lookup(u) is .Some(lst) {
+            lst.push(i)
+            adj.insert(u, move lst)
+        } else {
+            adj.insert(u, [i])
+        }
+    }
+
+    let used: Vec<bool> = Vec.filled(n, false)
+    let loops: Vec<Vec<IntPt>> = []
+
+    for start_i in 0..n {
+        if used[start_i] { continue }
+        let cur_idx = start_i
+        let start_pt = edges[start_i].u
+        let ring: Vec<IntPt> = []
+        let guard: u64 = 0
+        while guard <= n + 2 {
+            guard += 1
+            if used[cur_idx] { break }
+            used[cur_idx] = true
+            let ce = edges[cur_idx]
+            ring.push(ce.u)
+            let nxt_pt = ce.v
+            if nxt_pt == start_pt { break }
+
+            let .Some(cands) = adj.get_view(nxt_pt) else { break }
+            let in_ang = (ce.u.y - ce.v.y).to_f64().atan2((ce.u.x - ce.v.x).to_f64())
+            let best_idx: Option<u64> = .None
+            let best_turn = 100.0
+            for ci in 0..cands.len() {
+                let ei = cands[ci]
+                if used[ei] { continue }
+                let ne = edges[ei]
+                let out_ang = (ne.v.y - ne.u.y).to_f64().atan2((ne.v.x - ne.u.x).to_f64())
+                let diff = in_ang - out_ang
+                while diff <= 0.0 { diff += std.f64.TAU }
+                while diff > std.f64.TAU { diff -= std.f64.TAU }
+                if diff < best_turn {
+                    best_turn = diff
+                    best_idx = .Some(ei)
+                }
+            }
+            let .Some(bi) = best_idx else { break }
+            cur_idx = bi
+        }
+        remove_collinear_int_contour(mut ring)
+        if ring.len() >= 3 && contour_signed_area2_um2(ring.view_of()) != 0 {
+            loops.push(move ring)
+        }
+    }
+    loops
+}
+
+priv fn assemble_region(move loops: Vec<Vec<IntPt>>) -> IntRegion {
+    let outers: Vec<Vec<IntPt>> = []
+    let holes: Vec<Vec<IntPt>> = []
+    for lp in loops {
+        let a2 = contour_signed_area2_um2(lp.view_of())
+        if a2 > 0 {
+            outers.push(lp.clone())
+        } else if a2 < 0 {
+            holes.push(lp.clone())
+        }
+    }
+    let shapes: Vec<IntShape> = Vec.with_capacity(outers.len())
+    for o in outers {
+        shapes.push(IntShape { rings: [o.clone()] })
+    }
+    for h in holes {
+        if h.is_empty() { continue }
+        let probe = h[0]
+        let best_sh: Option<u64> = .None
+        let best_area: i64 = std.i64.MAX
+        for si in 0..shapes.len() {
+            let outer = shapes[si].rings[0]
+            if point_in_contour(probe, outer.view_of()) {
+                let a = contour_signed_area2_um2(outer.view_of())
+                if a < best_area {
+                    best_area = a
+                    best_sh = .Some(si)
+                }
+            }
+        }
+        if best_sh is .Some(si) {
+            shapes[si].rings.push(h.clone())
+        }
+    }
+    IntRegion { shapes: move shapes }
+}
+
+/// Runs a pure-Blood 1 um integer-exact 2D polygon boolean operation (`Union`, `Difference`, `Intersection`, `Xor`).
+pub fn region_boolean(subject: IntRegion, clip: IntRegion, op: Bool2DOp) -> IntRegion {
+    if subject.is_empty() {
+        return match op {
+            .Union | .Xor => clip.clone(),
+            .Difference | .Intersection => IntRegion.empty(),
+        }
+    }
+    if clip.is_empty() {
+        return match op {
+            .Union | .Difference | .Xor => subject.clone(),
+            .Intersection => IntRegion.empty(),
+        }
+    }
+
+    if region_bbox(subject) is .Some(bs) {
+        if region_bbox(clip) is .Some(bc) {
+            if !bs.overlaps(bc) {
+                return match op {
+                    .Union | .Xor => {
+                        let out = subject.clone()
+                        for sh in clip.shapes { out.shapes.push(sh.clone()) }
+                        out
+                    }
+                    .Difference => subject.clone(),
+                    .Intersection => IntRegion.empty(),
+                }
+            }
+        }
+    }
+
+    let raw_edges: Vec<DirEdge> = []
+    collect_region_edges(subject, mut raw_edges)
+    collect_region_edges(clip, mut raw_edges)
+    let split_edges = split_all_edges(raw_edges.view_of())
+
+    let kept: Vec<DirEdge> = []
+    let seen: Set<DirEdge> = Set.new()
+    for e in split_edges {
+        let dx = (e.v.x - e.u.x).to_f64()
+        let dy = (e.v.y - e.u.y).to_f64()
+        let len = (dx * dx + dy * dy).sqrt()
+        if len < 1e-6 { continue }
+        let mx = 0.5 * (e.u.x + e.v.x).to_f64()
+        let my = 0.5 * (e.u.y + e.v.y).to_f64()
+        let eps = 0.05
+        let nx = (-dy / len) * eps
+        let ny = (dx / len) * eps
+
+        let in_s_l = pt_f64_in_region(mx + nx, my + ny, subject)
+        let in_c_l = pt_f64_in_region(mx + nx, my + ny, clip)
+        let in_s_r = pt_f64_in_region(mx - nx, my - ny, subject)
+        let in_c_r = pt_f64_in_region(mx - nx, my - ny, clip)
+
+        let keep_l = eval_bool_op(op, in_s_l, in_c_l)
+        let keep_r = eval_bool_op(op, in_s_r, in_c_r)
+
+        if keep_l && !keep_r {
+            if seen.insert(e) { kept.push(e) }
+        } else if !keep_l && keep_r {
+            let rev = DirEdge { u: e.v, v: e.u }
+            if seen.insert(rev) { kept.push(rev) }
+        }
+    }
+
+    let cycles = trace_directed_cycles(kept.view_of())
+    assemble_region(move cycles)
+}
+
+pub fn region_union(a: IntRegion, b: IntRegion) -> IntRegion {
+    region_boolean(a, b, .Union)
+}
+
+pub fn region_difference(a: IntRegion, b: IntRegion) -> IntRegion {
+    region_boolean(a, b, .Difference)
+}
+
+pub fn region_intersection(a: IntRegion, b: IntRegion) -> IntRegion {
+    region_boolean(a, b, .Intersection)
+}
+
+/// Offsets a 2D `IntRegion` by `offset_mm` (> 0 expands outward, < 0 shrinks inward).
+pub fn offset_region_mm(reg: IntRegion, offset_mm: f64) -> IntRegion {
+    let out = IntRegion.empty()
+    for sh in reg.shapes {
+        if sh.rings.is_empty() { continue }
+        let outer_v: Vec<clearnc_core.geom2d.Vec2> = Vec.with_capacity(sh.rings[0].len())
+        for p in sh.rings[0] { outer_v.push(clearnc_core.geom2d.Vec2.new(um_to_mm(p.x), um_to_mm(p.y))) }
+        let off_o = clearnc_core.geom2d.offset_polygon(outer_v.view_of(), offset_mm)
+        if off_o.len() < 3 { continue }
+        let new_o: Vec<IntPt> = Vec.with_capacity(off_o.len())
+        for v in off_o { new_o.push(pt_mm(v.x, v.y)) }
+        remove_collinear_int_contour(mut new_o)
+        ensure_ccw(mut new_o)
+        if new_o.len() < 3 { continue }
+        let cur_reg = IntRegion { shapes: [IntShape { rings: [move new_o] }] }
+        for h_idx in 1..sh.rings.len() {
+            let hv: Vec<clearnc_core.geom2d.Vec2> = Vec.with_capacity(sh.rings[h_idx].len())
+            for p in sh.rings[h_idx] { hv.push(clearnc_core.geom2d.Vec2.new(um_to_mm(p.x), um_to_mm(p.y))) }
+            let off_h = clearnc_core.geom2d.offset_polygon(hv.view_of(), -offset_mm)
+            if off_h.len() >= 3 {
+                let hp: Vec<IntPt> = Vec.with_capacity(off_h.len())
+                for v in off_h { hp.push(pt_mm(v.x, v.y)) }
+                let hreg = region_from_contour(move hp)
+                cur_reg = region_difference(cur_reg, hreg)
+            }
+        }
+        out = region_union(out, cur_reg)
+    }
+    out
+}
+
+// ============================================================================
+// Pure-Blood Ear-Clipping Triangulation with Exact Hole Bridging
+// ============================================================================
+
+priv fn pt_in_tri_int(p: IntPt, a: IntPt, b: IntPt, c: IntPt) -> bool {
+    let o1 = orient_int(a, b, p)
+    let o2 = orient_int(b, c, p)
+    let o3 = orient_int(c, a, p)
+    o1 >= 0i8 && o2 >= 0i8 && o3 >= 0i8
+}
+
+priv fn bridge_hole_into_outer(outer: [IntPt], hole: [IntPt]) -> Vec<IntPt> {
+    if hole.is_empty() {
+        let copy: Vec<IntPt> = Vec.with_capacity(outer.len())
+        for p in outer { copy.push(p) }
+        return copy
+    }
+    let h_max_i: u64 = 0
+    for i in 1..hole.len() {
+        if hole[i].x > hole[h_max_i].x || (hole[i].x == hole[h_max_i].x && hole[i].y > hole[h_max_i].y) {
+            h_max_i = i
+        }
+    }
+    let m = hole[h_max_i]
+
+    let best_o: u64 = 0
+    let best_d2 = std.f64.INFINITY
+    for oi in 0..outer.len() {
+        let ov = outer[oi]
+        let dx = (ov.x - m.x).to_f64()
+        let dy = (ov.y - m.y).to_f64()
+        let d2 = dx * dx + dy * dy
+        let mp = clearnc_core.robust_pred.Pt2.new(m.x.to_f64(), m.y.to_f64())
+        let op = clearnc_core.robust_pred.Pt2.new(ov.x.to_f64(), ov.y.to_f64())
+        let blocked = for k in 0..outer.len() {
+            let a = outer[k]
+            let b = outer[(k + 1) % outer.len()]
+            if a == ov || b == ov { continue }
+            if clearnc_core.robust_pred.segments_properly_intersect_2d(
+                mp, op,
+                clearnc_core.robust_pred.Pt2.new(a.x.to_f64(), a.y.to_f64()),
+                clearnc_core.robust_pred.Pt2.new(b.x.to_f64(), b.y.to_f64()),
+            ) { break true }
+        } else {
+            false
+        }
+        if !blocked && d2 < best_d2 {
+            best_d2 = d2
+            best_o = oi
+        }
+    }
+
+    let merged: Vec<IntPt> = Vec.with_capacity(outer.len() + hole.len() + 2)
+    for i in 0..=best_o { merged.push(outer[i]) }
+    for k in 0..hole.len() { merged.push(hole[(h_max_i + k) % hole.len()]) }
+    merged.push(hole[h_max_i])
+    merged.push(outer[best_o])
+    for i in (best_o + 1)..outer.len() { merged.push(outer[i]) }
+    merged
+}
+
+/// Triangulates a single `IntShape` (CCW outer + optional CW holes) into CCW indexed triangles.
+pub fn triangulate_shape(shape: IntShape) -> Triangulation2D {
+    if shape.rings.is_empty() || shape.rings[0].len() < 3 {
+        return Triangulation2D {}
+    }
+    let poly: Vec<IntPt> = Vec.with_capacity(shape.rings[0].len())
+    for p in shape.rings[0] { poly.push(p) }
+    ensure_ccw(mut poly)
+
+    if shape.rings.len() > 1 {
+        let hole_order: Vec<(i64, u64)> = []
+        for hi in 1..shape.rings.len() {
+            let mx: i64 = std.i64.MIN
+            for p in shape.rings[hi] { if p.x > mx { mx = p.x } }
+            hole_order.push((mx, hi))
+        }
+        for i in 1..hole_order.len() {
+            let key = hole_order[i]
+            let j = i
+            while j > 0 && hole_order[j - 1].0 < key.0 {
+                hole_order[j] = hole_order[j - 1]
+                j -= 1
+            }
+            hole_order[j] = key
+        }
+        for pair in hole_order {
+            let h: Vec<IntPt> = Vec.with_capacity(shape.rings[pair.1].len())
+            for p in shape.rings[pair.1] { h.push(p) }
+            ensure_cw(mut h)
+            poly = bridge_hole_into_outer(poly.view_of(), h.view_of())
+        }
+    }
+
+    let points: Vec<IntPt> = poly.clone()
+    let ring_idx: Vec<u64> = Vec.with_capacity(points.len())
+    for i in 0..points.len() { ring_idx.push(i) }
+    let indices: Vec<u64> = []
+
+    let guard: u64 = 0
+    let max_iters = points.len() * points.len() + 16
+    while ring_idx.len() > 3 && guard < max_iters {
+        guard += 1
+        let m = ring_idx.len()
+        let clipped = for i in 0..m {
+            let ia = ring_idx[(i + m - 1) % m]
+            let ib = ring_idx[i]
+            let ic = ring_idx[(i + 1) % m]
+            let a = points[ia]
+            let b = points[ib]
+            let c = points[ic]
+            if orient_int(a, b, c) <= 0i8 { continue }
+            let contains_other = for j in 0..m {
+                let ij = ring_idx[j]
+                if ij == ia || ij == ib || ij == ic { continue }
+                let pj = points[ij]
+                if pj == a || pj == b || pj == c { continue }
+                if pt_in_tri_int(pj, a, b, c) { break true }
+            } else {
+                false
+            }
+            if !contains_other {
+                indices.push(ia)
+                indices.push(ib)
+                indices.push(ic)
+                let _ = ring_idx.remove(i) ?? 0
+                break true
+            }
+        } else {
+            false
+        }
+        if !clipped {
+            let removed = for i in 0..m {
+                let ia = ring_idx[(i + m - 1) % m]
+                let ib = ring_idx[i]
+                let ic = ring_idx[(i + 1) % m]
+                if orient_int(points[ia], points[ib], points[ic]) == 0i8 {
+                    let _ = ring_idx.remove(i) ?? 0
+                    break true
+                }
+            } else {
+                false
+            }
+            if !removed { break }
+        }
+    }
+    if ring_idx.len() == 3 {
+        if orient_int(points[ring_idx[0]], points[ring_idx[1]], points[ring_idx[2]]) > 0i8 {
+            indices.push(ring_idx[0])
+            indices.push(ring_idx[1])
+            indices.push(ring_idx[2])
+        }
+    }
+    Triangulation2D { points, indices }
+}
+
+/// Triangulates an entire multi-shape `IntRegion` into one combined `Triangulation2D`.
+pub fn triangulate_region(reg: IntRegion) -> Triangulation2D {
+    let points: Vec<IntPt> = []
+    let indices: Vec<u64> = []
+    for sh in reg.shapes {
+        let base = points.len()
+        let t = triangulate_shape(sh)
+        for p in t.points { points.push(p) }
+        for idx in t.indices { indices.push(base + idx) }
+    }
+    Triangulation2D { points, indices }
+}

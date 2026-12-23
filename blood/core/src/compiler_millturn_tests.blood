@@ -1,0 +1,446 @@
+namespace clearnc_core.compiler_millturn
+
+priv fn drive_hub_source() -> str {
+    """
+    clearnc v1
+
+    program "Drive_Hub_INTEGREX_i200ST" {
+      flavor:   mill_turn
+      units:    metric
+      material: "4140 Alloy Steel" (28 HRC)
+      author:   engineer
+    }
+
+    machine {
+      kinematics:           integrex_mill_turn_bc
+      b_limits:             -30deg..210deg
+      c_limits:             -360deg..360deg
+      has_sub_spindle:      true
+      clearance_sphere_rad: 150mm
+    }
+
+    stock {
+      form:      round_bar
+      dia:       50mm
+      stick_out: 105mm
+    }
+
+    tools {
+      tool od_rough  { type: od_turn,       insert: "CNMG120408", nose_rad: 0.8mm, hand: right }
+      tool od_finish { type: od_turn,       insert: "DNMG150404", nose_rad: 0.4mm, hand: right }
+      tool od_groove { type: od_groove,     width: 3mm, max_depth: 10mm }
+      tool od_thread { type: od_thread,     form: "ISO_60" }
+      tool cutoff    { type: part_off,      width: 3mm, max_dia: 60mm }
+      tool em10      { type: flat_end_mill, dia: 10mm, flutes: 4, flute_len: 22mm, reach: 38mm, holder_dia: 32mm, holder_len: 42mm, center_cutting: true }
+      tool d6        { type: twist_drill,   dia: 6mm, flute_len: 30mm, reach: 45mm, max_depth: 35mm, holder_dia: 28mm, holder_len: 38mm }
+      tool d5        { type: twist_drill,   dia: 5mm, flute_len: 25mm, reach: 38mm, max_depth: 28mm, holder_dia: 26mm, holder_len: 36mm }
+      tool d16       { type: twist_drill,   dia: 16mm, flute_len: 45mm, reach: 55mm, max_depth: 45mm }
+      tool bore14    { type: id_bore,       min_bore: 14mm, max_reach: 35mm }
+    }
+
+    profile hub_od (side: od) {
+      start dia 0mm,  z 0mm
+      line  dia 24mm, z 0mm,    chamfer 1.5mm
+      line  dia 24mm, z -24mm
+      line  dia 36mm, z -24mm,  fillet 2mm
+      line  dia 36mm, z -52mm
+      line  dia 46mm, z -52mm,  chamfer 1.5mm
+      line  dia 46mm, z -82mm
+    }
+
+    profile rear_bore (side: id) {
+      start dia 22mm, z -79mm
+      line  dia 22mm, z -63mm
+    }
+
+    contour wrench_flat {
+      rect center: (0mm, 0mm), size: (14mm, 38mm), corner_rad: 2mm
+    }
+
+    setup "Single-Channel Multi-Tasking (Op 1 Main + Op 2 Sub-Spindle)" {
+      workholding {
+        main_chuck:     hard_3jaw
+        grip_len:       25mm
+        jaw_face_z:     -95mm
+        sub_spindle:    true
+        sub_jaw_face_z: 120mm
+      }
+
+      datum { work_offset: G54 }
+
+      safety {
+        safe_index:    (dia 150mm, z 50mm)
+        clearance_rad: 2mm
+        clearance_z:   2mm
+        retract_z:     25mm
+        max_spindle:   3000 rpm
+        jaw_margin:    3mm
+        cut_direction: climb
+      }
+
+      step "Face Front Datum" {
+        face {
+          tool:    od_rough
+          from_z:  1.5mm
+          to_z:    0mm
+          doc:     0.75mm
+          speed:   180 m/min
+          feed:    0.22 mm/rev
+          coolant: flood
+        }
+      }
+
+      step "Rough Turn Stepped Hub OD" {
+        turn_rough {
+          tool:      od_rough
+          profile:   hub_od
+          doc:       2mm
+          leave_dia: 0.5mm
+          leave_z:   0.15mm
+          speed:     180 m/min
+          feed:      0.26 mm/rev
+          coolant:   flood
+        }
+      }
+
+      step "Finish Turn OD with Chamfers & Fillet" {
+        turn_finish {
+          tool:    od_finish
+          profile: hub_od
+          speed:   220 m/min
+          feed:    0.12 mm/rev
+          coolant: flood
+        }
+      }
+
+      step "Cut Thread Relief & O-Ring Seal Groove" {
+        groove {
+          tool:    od_groove
+          z_start: -21mm
+          width:   3mm
+          to_dia:  dia 20.5mm
+          peck:    1.5mm
+          speed:   110 m/min
+          feed:    0.08 mm/rev
+          coolant: flood
+        }
+        groove {
+          tool:    od_groove
+          z_start: -46mm
+          width:   3mm
+          to_dia:  dia 31mm
+          peck:    1.5mm
+          speed:   110 m/min
+          feed:    0.08 mm/rev
+          coolant: flood
+        }
+      }
+
+      step "Cut M24x1.5 Drive Thread" {
+        thread {
+          tool:          od_thread
+          side:          od
+          spec:          "M24x1.5"
+          z_start:       -1.5mm
+          z_end:         -20mm
+          first_pass:    0.25mm
+          min_pass:      0.06mm
+          spring_passes: 2
+          speed:         900 rpm
+          coolant:       flood
+        }
+      }
+
+      step "B90 Radial Wrench Flats (C0 & C180)" {
+        work_plane "Wrench_Flat_C0" (tilt_b: 90deg, rotate_c: 0deg, origin: (23mm, 0mm, -65mm)) {
+          pocket {
+            tool:      em10
+            boundary:  wrench_flat
+            z_top:     0mm
+            z_bottom:  -3mm
+            step_down: 1.5mm
+            step_over: 55%
+            speed:     4200 rpm
+            feed:      750 mm/min
+            coolant:   flood
+          }
+        }
+        work_plane "Wrench_Flat_C180" (tilt_b: 90deg, rotate_c: 180deg, origin: (-23mm, 0mm, -65mm)) {
+          pocket {
+            tool:      em10
+            boundary:  wrench_flat
+            z_top:     0mm
+            z_bottom:  -3mm
+            step_down: 1.5mm
+            step_over: 55%
+            speed:     4200 rpm
+            feed:      750 mm/min
+            coolant:   flood
+          }
+        }
+      }
+
+      step "B90 Radial Oil Port (C90)" {
+        work_plane "Radial_Oil_Port" (tilt_b: 90deg, rotate_c: 90deg, origin: (0mm, 18mm, -36mm)) {
+          drill {
+            tool:    d6
+            at:      [(0mm, 0mm)]
+            z_top:   0mm
+            depth:   15mm
+            peck:    4mm
+            speed:   3600 rpm
+            feed:    320 mm/min
+            coolant: through_spindle
+          }
+        }
+      }
+
+      step "B45 Angled Grease Port (C270)" {
+        work_plane "Angled_Grease_Port_45" (tilt_b: 45deg, rotate_c: 270deg, origin: (0mm, -23mm, -56mm)) {
+          drill {
+            tool:    d5
+            at:      [(0mm, 0mm)]
+            z_top:   0mm
+            depth:   14mm
+            peck:    3.5mm
+            speed:   4000 rpm
+            feed:    280 mm/min
+            coolant: through_spindle
+          }
+        }
+      }
+
+      step "B0 Front-Face 4x Bolt Circle" {
+        work_plane "Front_Face_BCD" (tilt_b: 0deg, rotate_c: 0deg, origin: (0mm, 0mm, 0mm)) {
+          drill {
+            tool:    d5
+            at:      [(8mm, 0mm), (0mm, 8mm), (-8mm, 0mm), (0mm, -8mm)]
+            z_top:   0mm
+            depth:   12mm
+            peck:    4mm
+            speed:   4000 rpm
+            feed:    300 mm/min
+            coolant: through_spindle
+          }
+        }
+      }
+
+      step "Automated Sub-Spindle Handoff & Part-Off" {
+        part_transfer {
+          sub_grip_len:  20mm
+          sync_rpm:      800 rpm
+          part_off_tool: cutoff
+          at_z:          -80mm
+          speed:         110 m/min
+          feed:          0.08 mm/rev
+          coolant:       flood
+        }
+      }
+
+      step "Op 2 Sub-Spindle Back-Face & Rear Bearing Bore" {
+        back_face {
+          tool:    od_finish
+          from_z:  -80mm
+          to_z:    -79mm
+          doc:     1mm
+          speed:   200 m/min
+          feed:    0.14 mm/rev
+          coolant: flood
+        }
+        drill {
+          tool:    d16
+          depth:   18mm
+          peck:    5mm
+          speed:   1100 rpm
+          feed:    0.16 mm/rev
+          coolant: through_spindle
+        }
+        bore_finish {
+          tool:    bore14
+          profile: rear_bore
+          speed:   140 m/min
+          feed:    0.12 mm/rev
+          coolant: flood
+        }
+      }
+    }
+    """
+}
+
+test "integrex work_plane_basis orthonormal cardinal orientations" {
+    let (_, _, w0) = integrex_work_plane_basis(0.0, 0.0)
+    assert (w0.x).abs() < 1e-9 && (w0.y).abs() < 1e-9 && (w0.z - 1.0).abs() < 1e-9
+
+    let (_, _, w90) = integrex_work_plane_basis(90.0, 0.0)
+    assert (w90.x - 1.0).abs() < 1e-9 && (w90.y).abs() < 1e-9 && (w90.z).abs() < 1e-9
+
+    let (_, _, w90c90) = integrex_work_plane_basis(90.0, 90.0)
+    assert (w90c90.x).abs() < 1e-9 && (w90c90.y - 1.0).abs() < 1e-9 && (w90c90.z).abs() < 1e-9
+
+    let (_, _, w180) = integrex_work_plane_basis(180.0, 0.0)
+    assert (w180.x).abs() < 1e-9 && (w180.y).abs() < 1e-9 && (w180.z + 1.0).abs() < 1e-9
+}
+
+test "g68_2_euler_zxz matches BC plane formula (C+90, B, -90)" {
+    let (i1, j1, k1) = g68_2_euler_zxz(0.0, 90.0, 0.0)
+    assert (i1 - 90.0).abs() < 1e-9 && (j1 - 90.0).abs() < 1e-9 && (k1 + 90.0).abs() < 1e-9
+
+    let (i2, j2, k2) = g68_2_euler_zxz(0.0, 45.0, 270.0)
+    assert (i2 - 360.0).abs() < 1e-9 && (j2 - 45.0).abs() < 1e-9 && (k2 + 90.0).abs() < 1e-9
+
+    let (i3, j3, k3) = g68_2_euler_zxz(0.0, 0.0, 0.0)
+    assert i3.abs() < 1e-9 && j3.abs() < 1e-9 && k3.abs() < 1e-9
+}
+
+test "required_spindle_dir and parse_thread_spec physics" {
+    assert required_spindle_dir(.Left, .RearSlant, .Inverted) == "cw"
+    assert required_spindle_dir(.Left, .RearSlant, .Upright) == "ccw"
+    assert required_spindle_dir(.Left, .FrontFlat, .Upright) == "cw"
+    assert required_spindle_dir(.Right, .RearSlant, .Inverted) == "ccw"
+
+    let .Some(m24) = parse_thread_spec("M24x1.5") else { assert false; return }
+    assert (m24.major_dia_mm - 24.0).abs() < 1e-6
+    assert (m24.pitch_mm - 1.5).abs() < 1e-6
+    assert m24.hand == "right"
+
+    let .Some(tr20) = parse_thread_spec("Tr20x4-LH") else { assert false; return }
+    assert tr20.form == "trapezoidal"
+    assert tr20.hand == "left"
+    assert (tr20.pitch_mm - 4.0).abs() < 1e-6
+}
+
+test "compile_millturn lowers full drive_hub_integrex_i200st program" {
+    let (prog_opt, rep) = clearnc_core.expander.parse_and_expand(drive_hub_source())
+    assert rep.ok()
+    let .Some(prog) = prog_opt else { assert false; return }
+
+    let plan = compile_millturn(prog)
+    assert plan.program_name == "Drive_Hub_INTEGREX_i200ST"
+    assert plan.flavor == "mill_turn"
+    assert plan.setups.len() == 1
+    assert plan.tools_used.len() == 10
+
+    let moves = plan.setups[0].moves.view_of()
+    let mode_turn_count: u64 = 0
+    let mode_mill_count: u64 = 0
+    let wp_on_count: u64 = 0
+    let wp_off_count: u64 = 0
+    let transfer_count: u64 = 0
+    let thread_count: u64 = 0
+    let arc_count: u64 = 0
+    let sub_moves: u64 = 0
+
+    for mv in moves {
+        if mv.kind == "mode_turn" { mode_turn_count += 1 }
+        if mv.kind == "mode_mill" { mode_mill_count += 1 }
+        if mv.kind == "work_plane_on" { wp_on_count += 1 }
+        if mv.kind == "work_plane_off" { wp_off_count += 1 }
+        if mv.kind == "part_transfer" { transfer_count += 1 }
+        if mv.kind == "cycle_thread" { thread_count += 1 }
+        if mv.kind == "arc_cw" || mv.kind == "arc_ccw" { arc_count += 1 }
+        if mv.meta.extra_str.get_view("spindle") is .Some(sp) && sp == "sub" {
+            sub_moves += 1
+        }
+    }
+
+    assert mode_turn_count >= 2
+    assert mode_mill_count >= 1
+    assert wp_on_count == 5
+    assert wp_off_count == 5
+    assert transfer_count == 1
+    assert thread_count == 1
+    assert arc_count >= 1
+    assert sub_moves >= 5
+    assert plan.estimate_cycle_seconds(15000.0, 5.0) > 10.0
+}
+
+test "compile_millturn_unverified wraps linear UnverifiedPlan cleanly" {
+    let (prog_opt, rep) = clearnc_core.expander.parse_and_expand(drive_hub_source())
+    assert rep.ok()
+    let .Some(prog) = prog_opt else { assert false; return }
+
+    let unverified = compile_millturn_unverified(prog)
+    let viewed = unverified.plan_view()
+    assert viewed.setups.len() == 1
+    assert viewed.tools_used.len() == 10
+    clearnc_core.ir.UnverifiedPlan.discard(move unverified)
+}
+
+test "millturn referencing ops bar_stop locate_datum check_tool and auto c_phase_sync" {
+    let src = """
+    clearnc v1
+    program "Ref_Sync_Test" {
+      flavor: mill_turn
+      units: metric
+      material: "4140"
+    }
+    stock { form: round_bar, dia: 40mm, stick_out: 80mm }
+    tools {
+      tool stop1  { type: bar_stop }
+      tool probe1 { type: touch_probe, dia: 4mm }
+      tool od1    { type: od_turn, nose_rad: 0.4mm, hand: right, comp_mode: controller }
+      tool cut1   { type: part_off, width: 3mm, ref_edge: rear_edge }
+      tool em6    { type: flat_end_mill, dia: 6mm, flutes: 4 }
+    }
+    contour cflat { rect center: (0mm, 0mm), size: (8mm, 12mm) }
+    setup "Ref Setup" {
+      datum { work_offset: G54, z_zero: front_face, c_zero: keyway }
+      safety { safe_index: (dia 120mm, z 40mm), clearance_rad: 2mm, clearance_z: 2mm, retract_z: 20mm, max_spindle: 3000 rpm }
+      step "Bar Stop & Locate" {
+        bar_stop { tool: stop1, z: 0mm, dia: 0mm }
+        locate_datum { work_offset: G54, z: front_face(expected_z: 0mm, tol: 0.3mm) }
+        check_tool { tool: od1, mode: breakage, tol: 0.1mm }
+      }
+      step "Transfer With Op2 Milling" {
+        part_transfer {
+          part_off_tool: cut1
+          at_z: -50mm
+          sub_grip_len: 15mm
+          sync_rpm: 600 rpm
+          c_phase_sync: auto
+          seat_mode: shoulder_seat
+          sub_work_offset: G56
+          speed: 100 m/min
+          feed: 0.08 mm/rev
+        }
+      }
+      step "Op2 Mill" {
+        work_plane "Back_Flat" (tilt_b: 180deg, rotate_c: 0deg, origin: (0mm, 0mm, -50mm)) {
+          pocket { tool: em6, boundary: cflat, z_top: 0mm, z_bottom: -2mm, step_down: 2mm, step_over: 50%, speed: 4000 rpm, feed: 500 mm/min }
+        }
+      }
+    }
+    """
+    let (prog_opt, rep) = clearnc_core.expander.parse_and_expand(src)
+    assert rep.ok()
+    let .Some(prog) = prog_opt else { assert false; return }
+
+    let plan = compile_millturn_with_options(prog, .Probe)
+    assert plan.setups.len() == 1
+    assert plan.setups[0].datum_comments.len() == 2
+
+    let found_pause = false
+    let found_probe_z = false
+    let found_check = false
+    let found_transfer_sync = false
+    let found_rear_shift = false
+    for mv in plan.setups[0].moves {
+        if mv.kind == "pause" { found_pause = true }
+        if mv.kind == "probe_datum_z" { found_probe_z = true }
+        if mv.kind == "check_tool" { found_check = true }
+        if mv.kind == "part_transfer" {
+            if mv.meta.extra_bool.get_view("c_phase_sync") is .Some(on) && on.to_owned() {
+                found_transfer_sync = true
+            }
+            // rear_edge shifts at_z (-50) by -blade_width (-3) -> -53
+            if mv.meta.extra_num.get_view("at_z_mm") is .Some(az) && (az + 53.0).abs() < 1e-4 {
+                found_rear_shift = true
+            }
+        }
+    }
+    assert found_pause
+    assert found_probe_z
+    assert found_check
+    assert found_transfer_sync
+    assert found_rear_shift
+}

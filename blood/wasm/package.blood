@@ -1,0 +1,14 @@
+/// Zero-dependency WebAssembly (`wasm32-unknown-unknown`) Studio JSON ABI for ClearNC.
+Package {
+    name: "clearnc_wasm"
+    version: "0.1.0"
+    src: "src"
+    deps: [
+        Dep { name: "clearnc_core" }
+    ]
+    caps: []
+    test_caps: []
+    ffi: Ffi {
+        symbols: ["clearnc_*"]
+    }
+}

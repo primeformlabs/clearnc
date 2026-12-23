@@ -1,0 +1,545 @@
+/// Shortest-Path Hole Ordering (Nearest-Neighbor + 2-Opt TSP) & Smart Clamp/Boss-Aware
+/// Low-Plane Hopping (`G99` vs `G98`) for 3-Axis Milling.
+namespace clearnc_core.hole_opt
+
+pub const HOLE_HOP_XY_MARGIN_MM: f64 = 2.0
+pub const HOLE_HOP_Z_MARGIN_MM: f64 = 0.5
+pub const HOLE_HOP_CLAMP_SKIM_BUFFER_MM: f64 = 1.5
+
+/// A 2.5D obstacle (strap/toe/polygon clamp or raised boss/island) in setup XY coordinates.
+@derive(Eq, Show)
+pub struct HoleObstacle {
+    pub name: str,
+    pub x_min: f64,
+    pub x_max: f64,
+    pub y_min: f64,
+    pub y_max: f64,
+    pub z_top: f64,
+    pub is_clamp: bool,
+    pub polygon: Vec<clearnc_core.geom2d.Vec2> = [],
+}
+
+/// Canned-cycle return plane mode chosen for a hole.
+@derive(Copy, Eq, Hash, Show)
+pub enum HoleReturnMode {
+    LowPlaneG99,
+    HighRetractG98,
+}
+
+pub fn HoleReturnMode.as_gcode(m: HoleReturnMode) -> str {
+    match m {
+        .LowPlaneG99 => "G99",
+        .HighRetractG98 => "G98",
+    }
+}
+
+/// Per-hole link plan produced by `plan_hole_hops`.
+@derive(Copy, Eq, Show)
+pub struct HoleHopPlan {
+    pub return_mode: HoleReturnMode,
+    pub emit_retract_after: bool,
+    pub next_hop_obstructed: bool,
+}
+
+/// Setup-scoped obstacle & stock-top tracker for `G99` vs `G98` hole linking.
+@derive(Default, Eq, Show)
+pub struct HoleClearanceContext {
+    pub obstacles: Vec<HoleObstacle> = [],
+    pub active_clamps: Set<str> = Set.new(),
+    pub jaw_top_z: Option<f64> = .None,
+    pub stock_top_z: f64 = 0.0,
+    pub clamp_clearance_mm: f64 = HOLE_HOP_XY_MARGIN_MM,
+}
+
+priv fn q_opt(fields: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<f64> {
+    if fields.get_view(key) is .Some(v) {
+        return v.as_f64()
+    }
+    .None
+}
+
+priv fn str_opt(fields: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<str> {
+    if fields.get_view(key) is .Some(v) {
+        return v.as_str()
+    }
+    .None
+}
+
+priv fn xy_opt(fields: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<(f64, f64)> {
+    if fields.get_view(key) is .Some(v) {
+        return v.as_xy()
+    }
+    .None
+}
+
+/// Builds initial obstacle context from setup workholding clamps, vise jaws, pocket islands,
+/// raised bosses, and initial stock top Z.
+pub fn HoleClearanceContext.from_setup(
+    prog: clearnc_core.ir.ExpandedProgram,
+    setup: clearnc_core.ir.ExpandedSetup,
+) -> HoleClearanceContext {
+    let obstacles: Vec<HoleObstacle> = []
+    let active_clamps: Set<str> = Set.new()
+    let stock_top_z: f64 = 0.0
+
+    for st in setup.steps {
+        for op in st.ops {
+            if op.kind == "face_mill" {
+                if q_opt(op.fields, "from_z") is .Some(fz) {
+                    if fz > stock_top_z { stock_top_z = fz }
+                }
+            }
+        }
+    }
+
+    // 1. Workholding clamps (`keep_out: [clamp(...), polygon_clamp(...)]`).
+    if setup.workholding.get_view("keep_out") is .Some(kov) {
+        if kov is .List(items) {
+            for it in items {
+                if it is .Call { name, args: _, kwargs } {
+                    if name != "clamp" && name != "polygon_clamp" { continue }
+                    let cname = str_opt(kwargs, "name") ?? "clamp"
+                    let z_top = q_opt(kwargs, "z_top") ?? 16.0
+                    if xy_opt(kwargs, "center") is .Some(c) {
+                        if xy_opt(kwargs, "size") is .Some(sz) {
+                            let sx = sz.0.abs()
+                            let sy = sz.1.abs()
+                            let _ = active_clamps.insert(cname.clone())
+                            obstacles.push(HoleObstacle {
+                                name: cname,
+                                x_min: c.0 - sx * 0.5,
+                                x_max: c.0 + sx * 0.5,
+                                y_min: c.1 - sy * 0.5,
+                                y_max: c.1 + sy * 0.5,
+                                z_top,
+                                is_clamp: true,
+                                polygon: [],
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let jaw_top_z = q_opt(setup.workholding, "jaw_top_z")
+
+    // 2. Raised pocket islands and raised bosses.
+    for st in setup.steps {
+        for op in st.ops {
+            if op.kind == "pocket" || op.kind == "rest_pocket" {
+                let pz_top = q_opt(op.fields, "z_top") ?? 0.0
+                if op.fields.get_view("islands") is .Some(iv) {
+                    if iv is .List(isl_list) {
+                        for item in isl_list {
+                            if item.as_str() is .Some(iname) {
+                                if prog.contours.get_view(iname) is .Some(cont) {
+                                    if clearnc_core.geom2d.contour_to_polygon(cont) is .Some(pts) {
+                                        if clearnc_core.geom2d.polygon_bounds(pts.view_of()) is .Some(b) {
+                                            obstacles.push(HoleObstacle {
+                                                name: "island:${iname}",
+                                                x_min: b.x_min,
+                                                x_max: b.x_max,
+                                                y_min: b.y_min,
+                                                y_max: b.y_max,
+                                                z_top: pz_top,
+                                                is_clamp: false,
+                                                polygon: pts,
+                                            })
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let clamp_clearance_mm = (q_opt(setup.workholding, "clamp_clearance") ?? HOLE_HOP_XY_MARGIN_MM).max(HOLE_HOP_XY_MARGIN_MM)
+    HoleClearanceContext {
+        obstacles,
+        active_clamps,
+        jaw_top_z,
+        stock_top_z,
+        clamp_clearance_mm,
+    }
+}
+
+pub fn HoleClearanceContext.on_face_mill(mut ctx: HoleClearanceContext, to_z: f64) {
+    if to_z < ctx.stock_top_z {
+        ctx.stock_top_z = to_z
+    }
+}
+
+pub fn HoleClearanceContext.on_clamp_swap(mut ctx: HoleClearanceContext, release_names: [str]) {
+    for rn in release_names {
+        let _ = ctx.active_clamps.remove(rn)
+    }
+}
+
+/// Builds obstacle context at `(target_step_index, target_op_idx)` replaying prior
+/// `face_mill` and `clamp_swap` ops.
+pub fn HoleClearanceContext.for_setup_at(
+    prog: clearnc_core.ir.ExpandedProgram,
+    setup: clearnc_core.ir.ExpandedSetup,
+    target_step_index: u64,
+    target_op_idx: u64,
+) -> HoleClearanceContext {
+    let ctx = HoleClearanceContext.from_setup(prog, setup)
+    for st in setup.steps {
+        for idx in 0..st.ops.len() {
+            if st.index == target_step_index && idx >= target_op_idx {
+                return ctx
+            }
+            let op = st.ops[idx]
+            if op.kind == "face_mill" {
+                let to_z = q_opt(op.fields, "to_z") ?? 0.0
+                ctx.on_face_mill(to_z)
+            } else if op.kind == "clamp_swap" {
+                let rels: Vec<str> = []
+                if op.fields.get_view("release_clamps") is .Some(rv) {
+                    if rv is .List(items) {
+                        for it in items {
+                            if it.as_str() is .Some(s) { rels.push(s) }
+                        }
+                    }
+                }
+                ctx.on_clamp_swap(rels.view_of())
+            }
+        }
+    }
+    ctx
+}
+
+priv fn segment_intersects_aabb(
+    ax: f64,
+    ay: f64,
+    bx: f64,
+    by: f64,
+    x0: f64,
+    x1: f64,
+    y0: f64,
+    y1: f64,
+) -> bool {
+    let dx = bx - ax
+    let dy = by - ay
+    let t_min: f64 = 0.0
+    let t_max: f64 = 1.0
+
+    if dx.abs() < 1e-12 {
+        if ax < x0 || ax > x1 { return false }
+    } else {
+        let tx0 = (x0 - ax) / dx
+        let tx1 = (x1 - ax) / dx
+        let lo = tx0.min(tx1)
+        let hi = tx0.max(tx1)
+        if lo > t_min { t_min = lo }
+        if hi < t_max { t_max = hi }
+        if t_min > t_max { return false }
+    }
+
+    if dy.abs() < 1e-12 {
+        if ay < y0 || ay > y1 { return false }
+    } else {
+        let ty0 = (y0 - ay) / dy
+        let ty1 = (y1 - ay) / dy
+        let lo = ty0.min(ty1)
+        let hi = ty0.max(ty1)
+        if lo > t_min { t_min = lo }
+        if hi < t_max { t_max = hi }
+        if t_min > t_max { return false }
+    }
+    t_min <= t_max
+}
+
+/// Returns `true` if a low-plane (`G99`) rapid hop from `a` to `b` at `r_plane` strictly
+/// clears all active clamps, vise jaws, raised bosses/islands, uncut stock, and `clearance_z`.
+pub fn HoleClearanceContext.is_hop_unobstructed(
+    ctx: HoleClearanceContext,
+    ax: f64,
+    ay: f64,
+    bx: f64,
+    by: f64,
+    r_plane: f64,
+    retract_z: f64,
+    clearance_z: f64,
+    tool_radius: f64,
+) -> bool {
+    // Lean 4 RAPID_LATERAL_BELOW_CLEARANCE invariant: never lateral rapid below clearance_z!
+    if r_plane < clearance_z - 1e-6 || r_plane > retract_z + 1e-6 {
+        return false
+    }
+    // Must clear unfaced stock top by HOLE_HOP_Z_MARGIN_MM.
+    if r_plane < ctx.stock_top_z + HOLE_HOP_Z_MARGIN_MM - 1e-6 {
+        return false
+    }
+    if ctx.jaw_top_z is .Some(jtz) {
+        if r_plane < jtz + HOLE_HOP_Z_MARGIN_MM - 1e-6 {
+            return false
+        }
+    }
+    for obs in ctx.obstacles {
+        if obs.is_clamp && !ctx.active_clamps.contains(obs.name) {
+            continue
+        }
+        if r_plane >= obs.z_top + HOLE_HOP_Z_MARGIN_MM - 1e-6 {
+            continue
+        }
+        let pad = if obs.is_clamp {
+            tool_radius + ctx.clamp_clearance_mm + HOLE_HOP_CLAMP_SKIM_BUFFER_MM
+        } else {
+            tool_radius + HOLE_HOP_XY_MARGIN_MM
+        }
+        if segment_intersects_aabb(
+            ax,
+            ay,
+            bx,
+            by,
+            obs.x_min - pad,
+            obs.x_max + pad,
+            obs.y_min - pad,
+            obs.y_max + pad,
+        ) {
+            return false
+        }
+    }
+    true
+}
+
+/// Plans `G99` (low-plane) vs `G98` (high-retract) per hole along `pts`.
+pub fn plan_hole_hops(
+    pts: [(f64, f64)],
+    is_tap: bool,
+    ctx: HoleClearanceContext,
+    r_plane: f64,
+    retract_z: f64,
+    clearance_z: f64,
+    tool_radius: f64,
+) -> Vec<HoleHopPlan> {
+    let n = pts.len()
+    let out: Vec<HoleHopPlan> = Vec.with_capacity(n)
+    if n == 0 { return out }
+
+    let hop_clear: Vec<bool> = Vec.with_capacity(if n > 1 { n - 1 } else { 0 })
+    if n > 1 {
+        for i in 0..(n - 1) {
+            hop_clear.push(ctx.is_hop_unobstructed(
+                pts[i].0,
+                pts[i].1,
+                pts[i + 1].0,
+                pts[i + 1].1,
+                r_plane,
+                retract_z,
+                clearance_z,
+                tool_radius,
+            ))
+        }
+    }
+
+    for i in 0..n {
+        let has_next = i + 1 < n
+        let clear_next = has_next && hop_clear[i]
+        if is_tap {
+            if has_next && clear_next {
+                out.push(HoleHopPlan {
+                    return_mode: .LowPlaneG99,
+                    emit_retract_after: false,
+                    next_hop_obstructed: false,
+                })
+            } else if has_next {
+                out.push(HoleHopPlan {
+                    return_mode: .HighRetractG98,
+                    emit_retract_after: true,
+                    next_hop_obstructed: true,
+                })
+            } else {
+                out.push(HoleHopPlan {
+                    return_mode: .HighRetractG98,
+                    emit_retract_after: false,
+                    next_hop_obstructed: false,
+                })
+            }
+        } else if has_next && clear_next {
+            out.push(HoleHopPlan {
+                return_mode: .LowPlaneG99,
+                emit_retract_after: false,
+                next_hop_obstructed: false,
+            })
+        } else if has_next {
+            out.push(HoleHopPlan {
+                return_mode: .HighRetractG98,
+                emit_retract_after: true,
+                next_hop_obstructed: true,
+            })
+        } else {
+            out.push(HoleHopPlan {
+                return_mode: .HighRetractG98,
+                emit_retract_after: false,
+                next_hop_obstructed: false,
+            })
+        }
+    }
+    out
+}
+
+priv fn dist_sq(a: (f64, f64), b: (f64, f64)) -> f64 {
+    let dx = b.0 - a.0
+    let dy = b.1 - a.1
+    dx * dx + dy * dy
+}
+
+/// Deterministic Nearest-Neighbor + Open-Path 2-Opt TSP hole ordering (`>= 3` holes).
+/// Preserves exact input order when `strict` is `true` or `pts.len() < 3`.
+pub fn optimize_hole_order(
+    pts: [(f64, f64)],
+    prior_xy: Option<(f64, f64)>,
+    strict: bool,
+) -> Vec<(f64, f64)> {
+    let n = pts.len()
+    let raw: Vec<(f64, f64)> = Vec.with_capacity(n)
+    for i in 0..n {
+        raw.push(pts[i])
+    }
+    if strict || n < 3 {
+        return raw
+    }
+
+    // 1. Start at hole closest to prior_xy if known, else index 0.
+    let start_idx: u64 = 0
+    if prior_xy is .Some(p0) {
+        let best_d2 = dist_sq(p0, pts[0])
+        for i in 1..n {
+            let d2 = dist_sq(p0, pts[i])
+            if d2 + 1e-9 < best_d2 {
+                best_d2 = d2
+                start_idx = i
+            }
+        }
+    }
+
+    // 2. Nearest-Neighbor tour.
+    let visited: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n {
+        visited.push(false)
+    }
+    let order: Vec<u64> = Vec.with_capacity(n)
+    order.push(start_idx)
+    visited[start_idx] = true
+
+    for _ in 1..n {
+        let cur = pts[order[order.len() - 1]]
+        let best_j: Option<u64> = .None
+        let best_d2 = std.f64.INFINITY
+        for j in 0..n {
+            if visited[j] { continue }
+            let d2 = dist_sq(cur, pts[j])
+            if d2 + 1e-9 < best_d2 {
+                best_d2 = d2
+                best_j = .Some(j)
+            }
+        }
+        let .Some(bj) = best_j else { break }
+        visited[bj] = true
+        order.push(bj)
+    }
+
+    // 3. Deterministic open-path 2-Opt refinement.
+    if n <= 500 && order.len() == n {
+        let pass: u64 = 0
+        while pass < 100 {
+            let improved = false
+            for i in 0..(n - 2) {
+                let a = pts[order[i]]
+                let b = pts[order[i + 1]]
+                let dab = a.0.hypot(0.0)
+                let _ = dab
+                let ab = (b.0 - a.0).hypot(b.1 - a.1)
+                for k in (i + 2)..n {
+                    let c = pts[order[k]]
+                    let delta = if k + 1 < n {
+                        let d = pts[order[k + 1]]
+                        let cd = (d.0 - c.0).hypot(d.1 - c.1)
+                        let ac = (c.0 - a.0).hypot(c.1 - a.1)
+                        let bd = (d.0 - b.0).hypot(d.1 - b.1)
+                        (ac + bd) - (ab + cd)
+                    } else {
+                        let ac = (c.0 - a.0).hypot(c.1 - a.1)
+                        ac - ab
+                    }
+                    if delta < -1e-6 {
+                        // Reverse slice order[(i+1)..=k].
+                        let lo = i + 1
+                        let hi = k
+                        while lo < hi {
+                            let tmp = order[lo]
+                            order[lo] = order[hi]
+                            order[hi] = tmp
+                            lo += 1
+                            hi -= 1
+                        }
+                        improved = true
+                        break
+                    }
+                }
+                if improved { break }
+            }
+            if !improved { break }
+            pass += 1
+        }
+    }
+
+    let out: Vec<(f64, f64)> = Vec.with_capacity(order.len())
+    for idx in order {
+        out.push(pts[idx])
+    }
+    out
+}
+
+/// Returns `true` if program/setup/step/op requests strict hole ordering.
+pub fn is_hole_order_strict(
+    prog: clearnc_core.ir.ExpandedProgram,
+    setup: clearnc_core.ir.ExpandedSetup,
+    step: clearnc_core.ir.ExpandedStep,
+    op: clearnc_core.ir.ExpandedOp,
+) -> bool {
+    if prog.tool_order is .Some(to) {
+        if to == "strict" { return true }
+    }
+    if str_opt(setup.safety, "tool_order") is .Some(to) {
+        if to == "strict" { return true }
+    }
+    if step.order is .Some(so) {
+        if so == "strict" { return true }
+    }
+    if str_opt(op.fields, "order") is .Some(oo) {
+        if oo == "strict" { return true }
+    }
+    false
+}
+
+/// Returns the most recent XY position since the last `tool_change` move (if any).
+pub fn last_tool_xy_since_change(moves: [clearnc_core.ir.Move]) -> Option<(f64, f64)> {
+    let lx: Option<f64> = .None
+    let ly: Option<f64> = .None
+    let k = moves.len()
+    while k > 0 {
+        k -= 1
+        let mv = moves[k]
+        if mv.kind == "tool_change" { break }
+        if lx.is_none() {
+            if mv.x is .Some(x) { lx = .Some(x) }
+        }
+        if ly.is_none() {
+            if mv.y is .Some(y) { ly = .Some(y) }
+        }
+        if lx.is_some() && ly.is_some() { break }
+    }
+    if lx is .Some(x) {
+        if ly is .Some(y) {
+            return .Some((x, y))
+        }
+    }
+    .None
+}

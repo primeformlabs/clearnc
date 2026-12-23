@@ -1,0 +1,2245 @@
+/// Independent 1:1 exact-integer micron (`i64` um, 1 mm = 1000 um) Mill3 Fail-Closed Safety Gate.
+/// Mirrors `src/certify.rs` and `proofs/ClearNCProofs/SafetyGate.lean` using Blood's always-on
+/// checked integer arithmetic (in both `--dev` and `--release`) and its own self-contained block parser.
+namespace clearnc_core.certify
+
+pub const UM_PER_MM: i64 = 1000
+pub const ARC_CONSISTENCY_TOL_UM: i64 = 50
+
+/// Converts millimeters (`f64`) to exact integer microns (`i64`).
+pub fn mm_to_um(mm: f64) -> i64 {
+    (mm * 1000.0).round().to_i64()
+}
+
+/// Controller dialect for per-dialect command isolation in the fail-closed gate.
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Mill3DialectKind {
+    IsoGeneric,
+    FanucIso,
+    HaasNgc,
+    Siemens840d,
+    MitsubishiM80,
+    OkumaOsp,
+}
+
+/// Machine axis travel envelope in exact microns (`i64`).
+@derive(Copy, Eq, Show, std.Json)
+pub struct TravelBoundsUm {
+    pub x_min: i64,
+    pub x_max: i64,
+    pub y_min: i64,
+    pub y_max: i64,
+    pub z_min: i64,
+    pub z_max: i64,
+}
+
+pub fn TravelBoundsUm.default_vmc() -> TravelBoundsUm {
+    TravelBoundsUm {
+        x_min: -500_000,
+        x_max: 500_000,
+        y_min: -300_000,
+        y_max: 300_000,
+        z_min: -250_000,
+        z_max: 250_000,
+    }
+}
+
+pub fn TravelBoundsUm.contains(b: TravelBoundsUm, x: i64, y: i64, z: i64) -> bool {
+    x >= b.x_min && x <= b.x_max
+        && y >= b.y_min && y <= b.y_max
+        && z >= b.z_min && z <= b.z_max
+}
+
+/// Axis-aligned 3D keep-out box (strap clamp, vise jaw, fixture) in exact microns (`i64`).
+@derive(Eq, Show, std.Json)
+pub struct KeepOutBoxUm {
+    pub name: str,
+    pub x_min: i64,
+    pub x_max: i64,
+    pub y_min: i64,
+    pub y_max: i64,
+    pub z_min: i64,
+    pub z_max: i64,
+}
+
+pub fn KeepOutBoxUm.from_center_size_mm(
+    name: str,
+    cx_mm: f64,
+    cy_mm: f64,
+    w_mm: f64,
+    h_mm: f64,
+    z_min_mm: f64,
+    z_top_mm: f64,
+) -> KeepOutBoxUm {
+    let hx = w_mm * 0.5
+    let hy = h_mm * 0.5
+    KeepOutBoxUm {
+        name: name.clone(),
+        x_min: mm_to_um(cx_mm - hx),
+        x_max: mm_to_um(cx_mm + hx),
+        y_min: mm_to_um(cy_mm - hy),
+        y_max: mm_to_um(cy_mm + hy),
+        z_min: mm_to_um(z_min_mm),
+        z_max: mm_to_um(z_top_mm),
+    }
+}
+
+pub fn KeepOutBoxUm.contains_point(b: KeepOutBoxUm, x: i64, y: i64, z: i64) -> bool {
+    b.x_min <= x && x <= b.x_max
+        && b.y_min <= y && y <= b.y_max
+        && b.z_min <= z && z <= b.z_max
+}
+
+priv fn clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn min_i64(a: i64, b: i64) -> i64 {
+    if a < b { a } else { b }
+}
+
+priv fn max_i64(a: i64, b: i64) -> i64 {
+    if a > b { a } else { b }
+}
+
+/// Checked `a * b <= c * d` using `checked_mul` (fails closed as `true` on extreme overflow).
+priv fn mul_le_checked(a: i64, b: i64, c: i64, d: i64) -> bool {
+    try {
+        let lhs = a.checked_mul(b)?
+        let rhs = c.checked_mul(d)?
+        lhs <= rhs
+    } catch {
+        std.Overflow {} => true
+    }
+}
+
+priv fn axis_slab_int(p0: i64, p1: i64, b_min: i64, b_max: i64) -> Option<(i64, i64, i64)> {
+    if p1 == p0 {
+        if b_min <= p0 && p0 <= b_max {
+            .Some((0, 1, 1))
+        } else {
+            .None
+        }
+    } else if p1 > p0 {
+        let d = p1 - p0
+        let lo = max_i64(0, b_min - p0)
+        let hi = min_i64(d, b_max - p0)
+        if lo <= hi { .Some((lo, hi, d)) } else { .None }
+    } else {
+        let d = p0 - p1
+        let lo = max_i64(0, p0 - b_max)
+        let hi = min_i64(d, p0 - b_min)
+        if lo <= hi { .Some((lo, hi, d)) } else { .None }
+    }
+}
+
+/// Exact integer 3D Liang-Barsky slab test for swept segment `(x0,y0,z0) -> (x1,y1,z1)` vs `b`.
+pub fn KeepOutBoxUm.segment_intersects(
+    b: KeepOutBoxUm,
+    x0: i64,
+    y0: i64,
+    z0: i64,
+    x1: i64,
+    y1: i64,
+    z1: i64,
+) -> bool {
+    let .Some((ax0, ax1, ad)) = axis_slab_int(x0, x1, b.x_min, b.x_max) else { return false }
+    let .Some((by0, by1, bd)) = axis_slab_int(y0, y1, b.y_min, b.y_max) else { return false }
+    let .Some((cz0, cz1, cd)) = axis_slab_int(z0, z1, b.z_min, b.z_max) else { return false }
+    mul_le_checked(ax0, bd, by1, ad)
+        && mul_le_checked(by0, ad, ax1, bd)
+        && mul_le_checked(ax0, cd, cz1, ad)
+        && mul_le_checked(cz0, ad, ax1, cd)
+        && mul_le_checked(by0, cd, cz1, bd)
+        && mul_le_checked(cz0, bd, by1, cd)
+}
+
+/// Conservative exact-integer check whether an XY arc (circle centered at `(x0+i_off, y0+j_off)`)
+/// sweeping from `z0` to `z1` intersects `b`.
+pub fn KeepOutBoxUm.arc_intersects(
+    b: KeepOutBoxUm,
+    x0: i64,
+    y0: i64,
+    z0: i64,
+    z1: i64,
+    i_off: i64,
+    j_off: i64,
+) -> bool {
+    if !(b.x_min <= b.x_max && b.y_min <= b.y_max && b.z_min <= b.z_max) { return false }
+    let z_lo = min_i64(z0, z1)
+    let z_hi = max_i64(z0, z1)
+    if z_hi < b.z_min || b.z_max < z_lo { return false }
+    try {
+        let cx = x0.checked_add(i_off)?
+        let cy = y0.checked_add(j_off)?
+        let r_sq = i_off.checked_mul(i_off)?.checked_add(j_off.checked_mul(j_off)?)?
+        let px = clamp_i64(cx, b.x_min, b.x_max)
+        let py = clamp_i64(cy, b.y_min, b.y_max)
+        let cdx = px.checked_sub(cx)?
+        let cdy = py.checked_sub(cy)?
+        let closest_sq = cdx.checked_mul(cdx)?.checked_add(cdy.checked_mul(cdy)?)?
+        let dx_min = b.x_min.checked_sub(cx)?
+        let dx_max = b.x_max.checked_sub(cx)?
+        let dy_min = b.y_min.checked_sub(cy)?
+        let dy_max = b.y_max.checked_sub(cy)?
+        let far_x = max_i64(dx_min.checked_mul(dx_min)?, dx_max.checked_mul(dx_max)?)
+        let far_y = max_i64(dy_min.checked_mul(dy_min)?, dy_max.checked_mul(dy_max)?)
+        let far_sq = far_x.checked_add(far_y)?
+        closest_sq <= r_sq && r_sq <= far_sq
+    } catch {
+        std.Overflow {} => true
+    }
+}
+
+/// Exact-integer check whether tool holder cylinder `(radius = holder_rad_um, z >= tip_z + flute_len_um)`
+/// clips keep-out box `b`.
+pub fn KeepOutBoxUm.holder_intersects(
+    b: KeepOutBoxUm,
+    tx: i64,
+    ty: i64,
+    tip_z: i64,
+    holder_rad_um: i64,
+    flute_len_um: i64,
+) -> bool {
+    if holder_rad_um <= 0 || flute_len_um <= 0 { return false }
+    let holder_z_bot = tip_z + flute_len_um
+    if b.z_max < holder_z_bot { return false }
+    try {
+        let px = clamp_i64(tx, b.x_min, b.x_max)
+        let py = clamp_i64(ty, b.y_min, b.y_max)
+        let dx = px.checked_sub(tx)?
+        let dy = py.checked_sub(ty)?
+        let d_sq = dx.checked_mul(dx)?.checked_add(dy.checked_mul(dy)?)?
+        let r_sq = holder_rad_um.checked_mul(holder_rad_um)?
+        d_sq < r_sq
+    } catch {
+        std.Overflow {} => true
+    }
+}
+
+/// Exact-integer Mill3 safety envelope passed to `verify_mill3_safety_gate`.
+@derive(Eq, Show, std.Json)
+pub struct Mill3SafetyEnv {
+    pub dialect: Mill3DialectKind = .IsoGeneric,
+    pub bounds: TravelBoundsUm = TravelBoundsUm {
+        x_min: -500_000,
+        x_max: 500_000,
+        y_min: -300_000,
+        y_max: 300_000,
+        z_min: -250_000,
+        z_max: 250_000,
+    },
+    pub retract_z_um: i64 = 30_000,
+    pub clearance_z_um: i64 = 2_000,
+    pub plunge_margin_z_um: i64 = 500,
+    pub vise_z_um: i64 = -25_000,
+    pub holder_rad_um: i64 = 0,
+    pub flute_len_um: i64 = 0,
+    pub keep_outs: Vec<KeepOutBoxUm> = [],
+    pub stage_keep_outs: Vec<Vec<KeepOutBoxUm>> = [],
+}
+
+/// Fail-closed safety gate rejection with 1-based NC line number, machine code, and explanation.
+@derive(Eq, Show, std.Json)
+pub struct GateReject {
+    pub line: u64,
+    pub code: str,
+    pub message: str,
+}
+
+/// Result of running the fail-closed exact-integer Mill3 safety gate.
+@derive(Eq, Show, std.Json)
+pub struct CertifyVerdict {
+    pub certified: bool,
+    pub blocks_checked: u64,
+    @std.Json(omit_empty: true)
+    pub rejection: Option<GateReject> = .None,
+}
+
+// ============================================================================
+// Fail-Closed Command Whitelists (exact match to SafetyGate.lean & certify.rs)
+// ============================================================================
+
+pub const ALLOWED_LATHE_G: [i64; 43] = [
+    0, 1, 2, 3, 4, 10, 15, 18, 20, 21, 28, 32, 33, 40, 41, 42, 50, 52, 53, 54, 55, 56, 57, 58, 59,
+    65, 70, 71, 74, 76, 80, 84, 90, 91, 92, 94, 95, 96, 97, 98, 99, 140, 141,
+]
+pub const ALLOWED_LATHE_G_SUB: [(i64, i64); 1] = [(54, 1)]
+pub const ALLOWED_LATHE_M: [i64; 25] = [
+    0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 21, 22, 29, 30, 31, 32, 33, 50, 51, 55, 56, 73, 88, 89,
+]
+
+pub const ALLOWED_MILL3_G: [i64; 54] = [
+    0, 1, 2, 3, 4, 5, 10, 15, 17, 18, 19, 20, 21, 28, 30, 31, 40, 41, 42, 43, 49, 52, 53, 54, 55,
+    56, 57, 58, 59, 64, 65, 68, 69, 70, 71, 73, 74, 77, 80, 81, 82, 83, 84, 90, 91, 94, 95, 98, 99,
+    130, 131, 187, 274, 284,
+]
+
+pub const ALLOWED_MILL3_G_SUB: [(i64, i64); 3] = [(5, 1), (38, 2), (54, 1)]
+
+/// Includes `83, 84` for Haas Auto Air Gun (M83 on / M84 off), `88, 89` for TSC, and `298, 299` for Brother.
+pub const ALLOWED_MILL3_M: [i64; 22] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 19, 29, 30, 50, 51, 53, 83, 84, 88, 89, 298, 299,
+]
+
+pub const ALLOWED_MILL5_G: [i64; 58] = [
+    0, 1, 2, 3, 4, 5, 10, 15, 17, 18, 19, 20, 21, 28, 30, 31, 40, 41, 42, 43, 49, 52, 53, 54,
+    55, 56, 57, 58, 59, 64, 65, 68, 69, 71, 73, 74, 80, 81, 82, 83, 84, 90, 91, 93, 94, 95, 98,
+    99, 130, 131, 169, 170, 187, 234, 254, 255, 274, 284,
+]
+pub const ALLOWED_MILL5_G_SUB: [(i64, i64); 7] = [
+    (5, 1), (38, 2), (43, 4), (43, 5), (53, 1), (54, 1), (68, 2),
+]
+pub const ALLOWED_MILL5_M: [i64; 34] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 19, 29, 30, 50, 51, 53, 73, 80, 83, 84, 88, 89,
+    146, 147, 150, 151, 248, 249, 298, 299,
+]
+
+pub const ALLOWED_MILLTURN_G: [i64; 63] = [
+    0, 1, 2, 3, 4, 10, 15, 17, 18, 19, 20, 21, 22, 28, 30, 32, 33, 40, 41, 42, 43, 49, 50, 52, 53,
+    54, 55, 56, 57, 58, 59, 65, 68, 69, 70, 71, 73, 74, 76, 77, 80, 81, 82, 83, 84, 90, 91, 92, 94,
+    95, 96, 97, 98, 99, 100, 112, 113, 130, 131, 140, 141, 274, 284,
+]
+pub const ALLOWED_MILLTURN_G_SUB: [(i64, i64); 5] = [
+    (12, 1), (13, 1), (53, 1), (54, 1), (68, 2),
+]
+pub const ALLOWED_MILLTURN_M: [i64; 56] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 19, 21, 22, 29, 30, 31, 32, 33, 50, 51, 53,
+    73, 84, 88, 89, 91, 109, 110, 146, 147, 150, 151, 189, 200, 202, 203, 204, 205, 207, 210, 212,
+    248, 249, 303, 304, 305, 306, 307, 510, 511, 513,
+]
+
+pub const ALLOWED_PROBE_MACRO_P: [i64; 16] = [
+    9810, 9811, 9812, 9814, 9815, 9816, 9817, 9818, 9821, 9822, 9823, 9832, 9833, 9843, 9858, 9995,
+]
+
+// ============================================================================
+// Self-Contained Independent Exact-Integer Block Parser
+// ============================================================================
+
+priv struct ParsedBlock {
+    line_no: u64 = 0,
+    g_codes: Vec<i64> = [],
+    g_sub_codes: Vec<(i64, i64)> = [],
+    m_codes: Vec<i64> = [],
+    unknown_cmds: Vec<str> = [],
+    x: Option<i64> = .None,
+    y: Option<i64> = .None,
+    z: Option<i64> = .None,
+    u: Option<i64> = .None,
+    w: Option<i64> = .None,
+    a: Option<i64> = .None,
+    b: Option<i64> = .None,
+    c: Option<i64> = .None,
+    s: Option<i64> = .None,
+    f: Option<i64> = .None,
+    t: Option<i64> = .None,
+    h: Option<i64> = .None,
+    d: Option<i64> = .None,
+    r: Option<i64> = .None,
+    p: Option<i64> = .None,
+    q: Option<i64> = .None,
+    i: Option<i64> = .None,
+    j: Option<i64> = .None,
+    k: Option<i64> = .None,
+    e: Option<i64> = .None,
+    lims_rpm: Option<i64> = .None,
+    supa: bool = false,
+    trans_on: bool = false,
+    trans_off: bool = false,
+    cycle800_on: bool = false,
+    cycle800_off: bool = false,
+    traori_on: bool = false,
+    trafoof: bool = false,
+    oo88_on: bool = false,
+    oo88_off: bool = false,
+    cycle832_on: bool = false,
+    cycle832_off: bool = false,
+    siemens_cycle: bool = false,
+}
+
+priv fn blk_has_g(b: ParsedBlock, code: i64) -> bool {
+    for g in b.g_codes {
+        if g == code { return true }
+    }
+    false
+}
+
+priv fn blk_has_g_sub(b: ParsedBlock, maj: i64, mn: i64) -> bool {
+    for gs in b.g_sub_codes {
+        if gs.0 == maj && gs.1 == mn { return true }
+    }
+    false
+}
+
+priv fn blk_has_m(b: ParsedBlock, code: i64) -> bool {
+    for m in b.m_codes {
+        if m == code { return true }
+    }
+    false
+}
+
+priv fn blk_has_xyz(b: ParsedBlock) -> bool {
+    b.x.is_some() || b.y.is_some() || b.z.is_some()
+}
+
+priv fn blk_has_ij(b: ParsedBlock) -> bool {
+    b.i.is_some() || b.j.is_some()
+}
+
+priv fn blk_has_motion_g(b: ParsedBlock) -> bool {
+    blk_has_g(b, 0) || blk_has_g(b, 1) || blk_has_g(b, 2) || blk_has_g(b, 3)
+}
+
+priv fn blk_has_comp_g(b: ParsedBlock) -> bool {
+    blk_has_g(b, 40) || blk_has_g(b, 41) || blk_has_g(b, 42)
+}
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+priv fn is_alpha(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+priv fn to_upper_byte(b: u8) -> u8 { if b >= 'a' && b <= 'z' { b - 32u8 } else { b } }
+
+priv fn ascii_upper(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() { out.push_byte(to_upper_byte(s.byte(i))) }
+    out.to_str() ?? s.clone()
+}
+
+priv fn slice_str(s: str, a: u64, b: u64) -> str {
+    let v: view str = s[a..b]
+    v.to_owned()
+}
+
+priv fn strip_comments(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let depth: u64 = 0
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        if c == ';' && depth == 0 { break }
+        if c == '(' {
+            depth += 1
+        } else if c == ')' {
+            if depth > 0 { depth -= 1 }
+        } else if depth == 0 {
+            out.push_byte(c)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn strip_semicolon(raw: str) -> str {
+    for i in 0..raw.len() {
+        if raw.byte(i) == ';' {
+            return slice_str(raw, 0, i).trim()
+        }
+    }
+    raw.trim()
+}
+
+/// Parses an integer word (optional leading `+/-`, integer part before optional `.`).
+priv fn parse_int_word(s: str) -> Option<i64> {
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    let i: u64 = 0
+    let neg = false
+    if t.byte(0) == '-' {
+        neg = true
+        i = 1
+    } else if t.byte(0) == '+' {
+        i = 1
+    }
+    let val: i64 = 0
+    let has_dig = false
+    while i < t.len() && is_digit(t.byte(i)) {
+        has_dig = true
+        let d = (t.byte(i) - '0').to_i64()
+        val = try { val.checked_mul(10)?.checked_add(d)? } catch { std.Overflow {} => return .None }
+        i += 1
+    }
+    if !has_dig { return .None }
+    .Some(if neg { -val } else { val })
+}
+
+/// Parses a decimal number directly into exact integer microns (scaled by 1000, half-away-from-zero
+/// rounding on 4th decimal digit) with zero floating-point intermediate!
+priv fn parse_scaled_3(s: str) -> Option<i64> {
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    let i: u64 = 0
+    let neg = false
+    if t.byte(0) == '-' {
+        neg = true
+        i = 1
+    } else if t.byte(0) == '+' {
+        i = 1
+    }
+    let whole: i64 = 0
+    let has_any = false
+    while i < t.len() && is_digit(t.byte(i)) {
+        has_any = true
+        let d = (t.byte(i) - '0').to_i64()
+        whole = try { whole.checked_mul(10)?.checked_add(d)? } catch { std.Overflow {} => return .None }
+        i += 1
+    }
+    let frac: i64 = 0
+    let round_up = false
+    if i < t.len() && t.byte(i) == '.' {
+        i += 1
+        let f_digits: u64 = 0
+        while i < t.len() && is_digit(t.byte(i)) {
+            has_any = true
+            let d = (t.byte(i) - '0').to_i64()
+            if f_digits < 3 {
+                frac = frac * 10 + d
+            } else if f_digits == 3 && d >= 5 {
+                round_up = true
+            }
+            f_digits += 1
+            i += 1
+        }
+        while f_digits < 3 {
+            frac = frac * 10
+            f_digits += 1
+        }
+    }
+    if !has_any { return .None }
+    let mag = try {
+        let base = whole.checked_mul(1000)?.checked_add(frac)?
+        if round_up { base.checked_add(1)? } else { base }
+    } catch {
+        std.Overflow {} => return .None
+    }
+    .Some(if neg { -mag } else { mag })
+}
+
+priv fn parse_g_code_word(s: str) -> Option<(i64, Option<i64>)> {
+    let dot_idx: Option<u64> = for i in 0..s.len() {
+        if s.byte(i) == '.' { break .Some(i) }
+    } else {
+        .None
+    }
+    match dot_idx {
+        .None => {
+            let .Some(maj) = parse_int_word(s) else { return .None }
+            .Some((maj, .None))
+        }
+        .Some(di) => {
+            let .Some(maj) = parse_int_word(slice_str(s, 0, di)) else { return .None }
+            let rest = slice_str(s, di + 1, s.len())
+            if rest.is_empty() {
+                .Some((maj, .None))
+            } else {
+                let .Some(mn) = parse_int_word(rest) else { return .None }
+                .Some((maj, .Some(mn)))
+            }
+        }
+    }
+}
+
+priv fn is_iso_program_header(upper: str) -> bool {
+    if upper.len() < 2 || upper.byte(0) != 'O' || !is_digit(upper.byte(1)) { return false }
+    for i in 2..upper.len() {
+        let b = upper.byte(i)
+        if !is_digit(b) && b != ' ' && b != '\t' { return false }
+    }
+    true
+}
+
+priv fn parse_words_into(text: str, mut blk: ParsedBlock) {
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let c = text.byte(i)
+        if c == ' ' || c == '\t' || c == '\r' {
+            i += 1
+            continue
+        }
+        // Mitsubishi comma extensions `,R1`, `,S1200`
+        if c == ',' {
+            i += 1
+            if i < n { i += 1 }
+            while i < n && (is_digit(text.byte(i)) || text.byte(i) == '.' || text.byte(i) == '-' || text.byte(i) == '+') {
+                i += 1
+            }
+            continue
+        }
+        if is_alpha(c) {
+            let letter = to_upper_byte(c)
+            let id_start = i
+            i += 1
+            if i < n && text.byte(i) == '#' {
+                i += 1
+                while i < n && is_digit(text.byte(i)) { i += 1 }
+                continue
+            }
+            if i < n && (is_alpha(text.byte(i)) || text.byte(i) == '_') {
+                while i < n && (is_alpha(text.byte(i)) || is_digit(text.byte(i)) || text.byte(i) == '_') {
+                    i += 1
+                }
+                let word_u = ascii_upper(slice_str(text, id_start, i))
+                if word_u == "DIAMON" || word_u == "DIAMOF" || word_u == "MCALL" {
+                    continue
+                }
+                if (word_u == "LIMS" || word_u == "CR") && i < n && text.byte(i) == '=' {
+                    i += 1
+                    let vs = i
+                    if i < n && (text.byte(i) == '-' || text.byte(i) == '+') { i += 1 }
+                    while i < n && (is_digit(text.byte(i)) || text.byte(i) == '.') { i += 1 }
+                    if word_u == "LIMS" && i > vs {
+                        blk.lims_rpm = parse_int_word(slice_str(text, vs, i))
+                    }
+                    continue
+                }
+                blk.unknown_cmds.push(slice_str(text, id_start, i))
+                continue
+            }
+            let num_start = i
+            if i < n && (text.byte(i) == '-' || text.byte(i) == '+') { i += 1 }
+            while i < n && is_digit(text.byte(i)) { i += 1 }
+            if i < n && text.byte(i) == '.' {
+                i += 1
+                while i < n && is_digit(text.byte(i)) { i += 1 }
+            }
+            if i > num_start {
+                let num_str = slice_str(text, num_start, i)
+                match letter {
+                    'G' => {
+                        if parse_g_code_word(num_str) is .Some((maj, mn_opt)) {
+                            match mn_opt {
+                                .Some(mn) => blk.g_sub_codes.push((maj, mn)),
+                                .None => blk.g_codes.push(maj),
+                            }
+                        } else {
+                            blk.unknown_cmds.push("G${num_str}")
+                        }
+                    }
+                    'M' => {
+                        if parse_int_word(num_str) is .Some(m) {
+                            blk.m_codes.push(m)
+                        } else {
+                            blk.unknown_cmds.push("M${num_str}")
+                        }
+                    }
+                    'X' => blk.x = parse_scaled_3(num_str),
+                    'Y' => blk.y = parse_scaled_3(num_str),
+                    'Z' => blk.z = parse_scaled_3(num_str),
+                    'U' => blk.u = parse_scaled_3(num_str),
+                    'W' => blk.w = parse_scaled_3(num_str),
+                    'A' => blk.a = parse_scaled_3(num_str),
+                    'B' => blk.b = parse_scaled_3(num_str),
+                    'C' => blk.c = parse_scaled_3(num_str),
+                    'S' => blk.s = parse_int_word(num_str),
+                    'F' => blk.f = parse_scaled_3(num_str),
+                    'T' => blk.t = parse_int_word(num_str),
+                    'H' => blk.h = parse_int_word(num_str),
+                    'D' => blk.d = parse_int_word(num_str),
+                    'R' => blk.r = parse_scaled_3(num_str),
+                    'P' => blk.p = parse_int_word(num_str),
+                    'Q' => blk.q = parse_scaled_3(num_str),
+                    'I' => blk.i = parse_scaled_3(num_str),
+                    'J' => blk.j = parse_scaled_3(num_str),
+                    'K' => blk.k = parse_scaled_3(num_str),
+                    'E' => blk.e = parse_scaled_3(num_str),
+                    'N' | 'L' => {}
+                    _ => blk.unknown_cmds.push(slice_str(text, id_start, i)),
+                }
+            } else {
+                blk.unknown_cmds.push(slice_str(text, id_start, i))
+            }
+        } else {
+            i += 1
+        }
+    }
+}
+
+priv fn parse_gcode_blocks(gcode: str) -> Vec<ParsedBlock> {
+    let lines = gcode.lines()
+    let blocks: Vec<ParsedBlock> = Vec.with_capacity(lines.len())
+    for idx in 0..lines.len() {
+        let raw = lines[idx]
+        let blk = ParsedBlock { line_no: idx + 1 }
+        let semi_clean = strip_semicolon(raw)
+        let semi_upper = ascii_upper(semi_clean)
+
+        if semi_upper.starts_with("MSG(") {
+            blocks.push(move blk)
+            continue
+        }
+        if semi_upper == "TRANS" {
+            blk.trans_off = true
+            blocks.push(move blk)
+            continue
+        }
+        if semi_upper.starts_with("TRANS ") {
+            let rest = slice_str(semi_clean, 5, semi_clean.len()).trim()
+            if rest.is_empty() {
+                blk.trans_off = true
+            } else {
+                blk.trans_on = true
+                parse_words_into(rest, mut blk)
+            }
+            blocks.push(move blk)
+            continue
+        }
+        if semi_upper.starts_with("TRAFOOF") {
+            blk.trafoof = true
+            blocks.push(move blk)
+            continue
+        }
+        if semi_upper.starts_with("TRAORI") {
+            blk.traori_on = true
+            blocks.push(move blk)
+            continue
+        }
+        if semi_upper.starts_with("CYCLE800") {
+            if semi_upper.contains("()") {
+                blk.cycle800_off = true
+            } else {
+                blk.cycle800_on = true
+            }
+            blocks.push(move blk)
+            continue
+        }
+        if semi_upper.starts_with("CYCLE832(") {
+            if semi_upper.contains("()") || semi_upper.contains("_OFF") {
+                blk.cycle832_off = true
+            } else {
+                blk.cycle832_on = true
+            }
+            blocks.push(move blk)
+            continue
+        }
+        if semi_upper.starts_with("CYCLE81(")
+            || semi_upper.starts_with("CYCLE82(")
+            || semi_upper.starts_with("CYCLE83(")
+            || semi_upper.starts_with("CYCLE84(")
+            || semi_upper.starts_with("MCALL CYCLE81(")
+            || semi_upper.starts_with("MCALL CYCLE82(")
+            || semi_upper.starts_with("MCALL CYCLE83(")
+            || semi_upper.starts_with("MCALL CYCLE84(")
+        {
+            blk.siemens_cycle = true
+            blocks.push(move blk)
+            continue
+        }
+        if semi_upper.starts_with("CYCLE") {
+            blk.unknown_cmds.push(semi_clean.clone())
+            blocks.push(move blk)
+            continue
+        }
+
+        let cleaned = strip_comments(semi_clean).trim()
+        let upper = ascii_upper(cleaned)
+        if cleaned.is_empty()
+            || cleaned == "%"
+            || upper.starts_with("%_N_")
+            || cleaned.starts_with("$")
+            || cleaned.starts_with("#")
+            || upper.starts_with("IF ")
+            || upper.starts_with("IF[")
+            || is_iso_program_header(upper)
+            || upper.starts_with("T=\"")
+        {
+            blocks.push(move blk)
+            continue
+        }
+        if upper.starts_with("CALL OO88") {
+            let rest = slice_str(cleaned, 9, cleaned.len()).trim()
+            if rest.is_empty() { blk.oo88_off = true } else { blk.oo88_on = true }
+            blocks.push(move blk)
+            continue
+        }
+        if upper.starts_with("CALL ") {
+            blk.unknown_cmds.push(cleaned)
+            blocks.push(move blk)
+            continue
+        }
+        if upper.starts_with("SUPA") {
+            blk.supa = true
+            let rest = slice_str(cleaned, 4, cleaned.len()).trim()
+            parse_words_into(rest, mut blk)
+            blocks.push(move blk)
+            continue
+        }
+        parse_words_into(cleaned, mut blk)
+        blocks.push(move blk)
+    }
+    blocks
+}
+
+// ============================================================================
+// Whitelist, Dialect Isolation & Geometric Predicates
+// ============================================================================
+
+priv fn contains_i64(xs: [i64], target: i64) -> bool {
+    for x in xs {
+        if x == target { return true }
+    }
+    false
+}
+
+priv fn contains_pair(xs: [(i64, i64)], a: i64, b: i64) -> bool {
+    for p in xs {
+        if p.0 == a && p.1 == b { return true }
+    }
+    false
+}
+
+priv fn find_forbidden_dialect_cmd(d: Mill3DialectKind, b: ParsedBlock) -> Option<str> {
+    match d {
+        .IsoGeneric => .None,
+        .Siemens840d => {
+            if b.oo88_on || b.oo88_off { return .Some("CALL OO88") }
+            if blk_has_g_sub(b, 43, 4) { return .Some("G43.4") }
+            if blk_has_g_sub(b, 43, 5) { return .Some("G43.5") }
+            if blk_has_g_sub(b, 68, 2) { return .Some("G68.2") }
+            let bad: [i64; 7] = [234, 254, 255, 187, 169, 170, 43]
+            for g in b.g_codes {
+                if contains_i64(bad, g) { return .Some("G${g}") }
+            }
+            .None
+        }
+        .HaasNgc => {
+            if b.cycle800_on || b.cycle800_off { return .Some("CYCLE800") }
+            if b.traori_on { return .Some("TRAORI") }
+            if b.trafoof { return .Some("TRAFOOF") }
+            if b.supa { return .Some("SUPA") }
+            if b.oo88_on || b.oo88_off { return .Some("CALL OO88") }
+            let bad: [i64; 4] = [169, 170, 130, 131]
+            for g in b.g_codes {
+                if contains_i64(bad, g) { return .Some("G${g}") }
+            }
+            .None
+        }
+        .FanucIso | .MitsubishiM80 => {
+            if b.cycle800_on || b.cycle800_off { return .Some("CYCLE800") }
+            if b.traori_on { return .Some("TRAORI") }
+            if b.trafoof { return .Some("TRAFOOF") }
+            if b.supa { return .Some("SUPA") }
+            if b.oo88_on || b.oo88_off { return .Some("CALL OO88") }
+            let bad: [i64; 8] = [234, 254, 255, 187, 169, 170, 130, 131]
+            for g in b.g_codes {
+                if contains_i64(bad, g) { return .Some("G${g}") }
+            }
+            .None
+        }
+        .OkumaOsp => {
+            if b.cycle800_on || b.cycle800_off { return .Some("CYCLE800") }
+            if b.traori_on { return .Some("TRAORI") }
+            if b.trafoof { return .Some("TRAFOOF") }
+            if b.supa { return .Some("SUPA") }
+            let bad: [i64; 4] = [187, 234, 254, 255]
+            for g in b.g_codes {
+                if contains_i64(bad, g) { return .Some("G${g}") }
+            }
+            .None
+        }
+    }
+}
+
+priv fn find_disallowed_command(b: ParsedBlock) -> Option<str> {
+    if b.unknown_cmds.len() > 0 {
+        return .Some(b.unknown_cmds[0].clone())
+    }
+    for g in b.g_codes {
+        if !contains_i64(ALLOWED_MILL3_G, g) {
+            return .Some("G${g}")
+        }
+    }
+    for gs in b.g_sub_codes {
+        if !contains_pair(ALLOWED_MILL3_G_SUB, gs.0, gs.1) {
+            return .Some("G${gs.0}.${gs.1}")
+        }
+    }
+    for m in b.m_codes {
+        if !contains_i64(ALLOWED_MILL3_M, m) {
+            return .Some("M${m}")
+        }
+    }
+    if blk_has_g(b, 65) {
+        match b.p {
+            .Some(p) => {
+                if !contains_i64(ALLOWED_PROBE_MACRO_P, p) {
+                    return .Some("G65 P${p}")
+                }
+            }
+            .None => return .Some("G65 (missing P)"),
+        }
+    }
+    .None
+}
+
+priv fn arc_consistent_int(
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
+    i_off: i64,
+    j_off: i64,
+    tol: i64,
+) -> bool {
+    try {
+        let r_start_sq = i_off.checked_mul(i_off)?.checked_add(j_off.checked_mul(j_off)?)?
+        if r_start_sq <= 0 { return false }
+        let dx_end = x1.checked_sub(x0.checked_add(i_off)?)?
+        let dy_end = y1.checked_sub(y0.checked_add(j_off)?)?
+        let r_end_sq = dx_end.checked_mul(dx_end)?.checked_add(dy_end.checked_mul(dy_end)?)?
+        let diff = if r_start_sq >= r_end_sq { r_start_sq - r_end_sq } else { r_end_sq - r_start_sq }
+        let tol_sq = tol.checked_mul(tol)?
+        if diff <= tol_sq { return true }
+        let min_sq = min_i64(r_start_sq, r_end_sq)
+        let lhs = diff.checked_sub(tol_sq)?
+        // (diff - tol^2)^2 <= 4 * tol^2 * min_sq
+        let lhs_sq = lhs.checked_mul(lhs)?
+        let rhs = tol_sq.checked_mul(4)?.checked_mul(min_sq)?
+        lhs_sq <= rhs
+    } catch {
+        std.Overflow {} => false
+    }
+}
+
+priv fn degenerate_arc_int(x0: i64, y0: i64, x1: i64, y1: i64, i_off: i64, j_off: i64) -> bool {
+    try {
+        let dx = x1.checked_sub(x0)?
+        let dy = y1.checked_sub(y0)?
+        let chord_sq = dx.checked_mul(dx)?.checked_add(dy.checked_mul(dy)?)?
+        let r_sq = i_off.checked_mul(i_off)?.checked_add(j_off.checked_mul(j_off)?)?
+        chord_sq > 0 && chord_sq <= 400 && r_sq >= 10_000
+    } catch {
+        std.Overflow {} => true
+    }
+}
+
+priv fn has_prior_drilled_hole(holes: [(i64, i64, i64)], tx: i64, ty: i64, tz: i64) -> bool {
+    for h in holes {
+        let dx = (h.0 - tx).abs()
+        let dy = (h.1 - ty).abs()
+        if dx <= 500 && dy <= 500 && (!(h.2 < 0 && tz < 0) || h.2 <= tz + 500) {
+            return true
+        }
+    }
+    false
+}
+
+@derive(Copy, Eq)
+priv enum MotionMode {
+    None,
+    Rapid,
+    Linear,
+    ArcCw,
+    ArcCcw,
+}
+
+@derive(Copy, Eq)
+priv enum PlaneMode {
+    None,
+    G17XY,
+    G18XZ,
+    G19YZ,
+}
+
+@derive(Copy, Eq)
+priv enum CompMode {
+    OffG40,
+    LeftG41,
+    RightG42,
+}
+
+@derive(Copy, Eq)
+priv enum CannedKind {
+    None,
+    Drill,
+    Tap,
+}
+
+priv fn last_motion_mode(gs: [i64]) -> Option<MotionMode> {
+    let out: Option<MotionMode> = .None
+    for g in gs {
+        match g {
+            0 => out = .Some(.Rapid),
+            1 => out = .Some(.Linear),
+            2 => out = .Some(.ArcCw),
+            3 => out = .Some(.ArcCcw),
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn last_plane_mode(gs: [i64]) -> Option<PlaneMode> {
+    let out: Option<PlaneMode> = .None
+    for g in gs {
+        match g {
+            17 => out = .Some(.G17XY),
+            18 => out = .Some(.G18XZ),
+            19 => out = .Some(.G19YZ),
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn last_comp_mode(gs: [i64]) -> Option<CompMode> {
+    let out: Option<CompMode> = .None
+    for g in gs {
+        match g {
+            40 => out = .Some(.OffG40),
+            41 => out = .Some(.LeftG41),
+            42 => out = .Some(.RightG42),
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn update_smoothing(prev: bool, b: ParsedBlock) -> bool {
+    if b.cycle832_off { return false }
+    if b.cycle832_on { return true }
+    if blk_has_g(b, 187) {
+        return match b.p {
+            .Some(pv) => pv > 0,
+            .None => false,
+        }
+    }
+    if blk_has_g_sub(b, 5, 1) {
+        return match b.q {
+            .Some(qv) => qv > 0,
+            .None => false,
+        }
+    }
+    prev
+}
+
+priv fn reject_gate(line: u64, code: str, message: str, checked: u64) -> CertifyVerdict {
+    CertifyVerdict {
+        certified: false,
+        blocks_checked: checked,
+        rejection: .Some(GateReject { line, code: code.clone(), message: message.clone() }),
+    }
+}
+
+priv fn find_seg_keepout(boxes: [KeepOutBoxUm], x0: i64, y0: i64, z0: i64, x1: i64, y1: i64, z1: i64) -> Option<str> {
+    for ko in boxes {
+        if ko.segment_intersects(x0, y0, z0, x1, y1, z1) {
+            return .Some(ko.name.clone())
+        }
+    }
+    .None
+}
+
+priv fn find_arc_keepout(boxes: [KeepOutBoxUm], x0: i64, y0: i64, z0: i64, z1: i64, i_off: i64, j_off: i64) -> Option<str> {
+    for ko in boxes {
+        if ko.arc_intersects(x0, y0, z0, z1, i_off, j_off) {
+            return .Some(ko.name.clone())
+        }
+    }
+    .None
+}
+
+priv fn find_holder_keepout(
+    boxes: [KeepOutBoxUm],
+    tx: i64,
+    ty: i64,
+    tip_z: i64,
+    holder_rad_um: i64,
+    flute_len_um: i64,
+) -> Option<str> {
+    for ko in boxes {
+        if ko.holder_intersects(tx, ty, tip_z, holder_rad_um, flute_len_um) {
+            return .Some(ko.name.clone())
+        }
+    }
+    .None
+}
+
+/// Runs the exact-integer micron Mill3 Fail-Closed Safety Gate over emitted G-code.
+pub fn verify_mill3_safety_gate(gcode: str, env: Mill3SafetyEnv) -> CertifyVerdict {
+    let raw_lines = gcode.lines()
+    let blocks = parse_gcode_blocks(gcode)
+
+    let metric_g21 = env.dialect == .OkumaOsp
+    let is_abs = false
+    let plane_mode: PlaneMode = .None
+    let comp_mode: CompMode = .OffG40
+    let motion: MotionMode = .None
+    let spindle_on = false
+    let spindle_rpm: i64 = 0
+    let tlc_active = false
+    let smoothing_active = false
+    let g68_active = false
+    let trans_active = false
+    let canned_active = false
+    let canned_kind: CannedKind = .None
+    let canned_z: i64 = 0
+    let canned_retract_z: i64 = env.retract_z_um
+    let drilled_holes: Vec<(i64, i64, i64)> = []
+    let z_at_home = false
+    let cur_x: i64 = 0
+    let cur_y: i64 = 0
+    let cur_z: i64 = env.retract_z_um
+    let deepest_cut_z: i64 = 0
+    let ended = false
+    let stage_idx: u64 = 0
+    let checked: u64 = 0
+
+    for b in blocks {
+        checked += 1
+
+        // 0a. Per-dialect isolation
+        if find_forbidden_dialect_cmd(env.dialect, b) is .Some(bad_cmd) {
+            return reject_gate(
+                b.line_no,
+                "DIALECT_COMMAND_FORBIDDEN(${bad_cmd})",
+                "Command '${bad_cmd}' is forbidden in the configured Mill3 controller dialect.",
+                checked,
+            )
+        }
+
+        // 0b. Fail-closed whitelist
+        if find_disallowed_command(b) is .Some(bad_cmd) {
+            return reject_gate(
+                b.line_no,
+                "UNRECOGNIZED_COMMAND(${bad_cmd})",
+                "Fail-closed gatekeeper rejected unrecognized/unverified 3-axis command '${bad_cmd}'.",
+                checked,
+            )
+        }
+
+        // Modal updates
+        let next_metric = if blk_has_g(b, 20) {
+            false
+        } else if blk_has_g(b, 21) || blk_has_g(b, 71) {
+            true
+        } else {
+            metric_g21
+        }
+        let next_abs = if blk_has_g(b, 91) {
+            false
+        } else if blk_has_g(b, 90) {
+            true
+        } else {
+            is_abs
+        }
+        let next_plane = last_plane_mode(b.g_codes.view_of()) ?? plane_mode
+        let next_comp = last_comp_mode(b.g_codes.view_of()) ?? comp_mode
+        let next_smoothing = update_smoothing(smoothing_active, b)
+        let next_g68 = if blk_has_g(b, 69) {
+            false
+        } else if blk_has_g(b, 68) {
+            true
+        } else {
+            g68_active
+        }
+        let next_trans = if b.trans_off {
+            false
+        } else if b.trans_on {
+            true
+        } else {
+            trans_active
+        }
+        let next_rpm = match b.s {
+            .Some(sv) => sv,
+            .None => spindle_rpm,
+        }
+        let next_spindle = if blk_has_m(b, 5) {
+            false
+        } else if blk_has_m(b, 3) || blk_has_m(b, 4) || blk_has_m(b, 29) {
+            true
+        } else {
+            spindle_on
+        }
+        let next_tlc_base = if blk_has_m(b, 6) || blk_has_g(b, 49) || (b.supa && b.d == .Some(0)) {
+            false
+        } else if (blk_has_g(b, 43) && (b.h ?? 0) > 0) || blk_has_g(b, 56) || (env.dialect == .Siemens840d && (b.d ?? 0) > 0) {
+            true
+        } else {
+            tlc_active
+        }
+
+        // Multi-stage clamp swap advancement on M00 (CLAMP / STAGE)
+        if blk_has_m(b, 0) && !env.stage_keep_outs.is_empty() && b.line_no > 0 && b.line_no <= raw_lines.len() {
+            let line_u = ascii_upper(raw_lines[b.line_no - 1])
+            if (line_u.contains("CLAMP") || line_u.contains("STAGE"))
+                && stage_idx + 1 < env.stage_keep_outs.len()
+            {
+                stage_idx += 1
+            }
+        }
+
+        let is_end = blk_has_m(b, 30) || blk_has_m(b, 2)
+        let is_home = blk_has_g(b, 28) || blk_has_g(b, 53) || blk_has_g(b, 30) || b.supa
+        let is_non_motion = is_end
+            || is_home
+            || blk_has_g(b, 4)
+            || blk_has_g(b, 5)
+            || blk_has_g(b, 10)
+            || (blk_has_g(b, 43) && !blk_has_xyz(b))
+            || blk_has_g(b, 52)
+            || blk_has_g(b, 65)
+            || blk_has_g(b, 68)
+            || blk_has_g(b, 69)
+            || blk_has_m(b, 0)
+            || blk_has_m(b, 1)
+            || blk_has_m(b, 6)
+            || b.trans_on
+            || b.trans_off
+            || b.cycle800_on
+            || b.cycle800_off
+            || b.traori_on
+            || b.trafoof
+            || b.oo88_on
+            || b.oo88_off
+
+        let is_drill_start = !is_non_motion && (blk_has_g(b, 81) || blk_has_g(b, 82) || blk_has_g(b, 83) || blk_has_g(b, 73))
+        let is_tap_start = !is_non_motion && (blk_has_g(b, 84) || blk_has_g(b, 74) || blk_has_g(b, 284) || blk_has_g(b, 274))
+        let is_canned_start = is_drill_start || is_tap_start
+        let is_canned_cont = !is_non_motion
+            && !is_canned_start
+            && !blk_has_g(b, 80)
+            && !blk_has_motion_g(b)
+            && canned_active
+            && blk_has_xyz(b)
+        let next_canned_base = if blk_has_g(b, 80) || blk_has_m(b, 6) {
+            false
+        } else if is_canned_start {
+            true
+        } else {
+            canned_active
+        }
+        let next_canned_kind: CannedKind = if blk_has_g(b, 80) || blk_has_m(b, 6) {
+            .None
+        } else if is_drill_start {
+            .Drill
+        } else if is_tap_start {
+            .Tap
+        } else {
+            canned_kind
+        }
+
+        let eff_motion = last_motion_mode(b.g_codes.view_of()) ?? motion
+        let is_std_motion = !is_non_motion
+            && !is_canned_start
+            && !is_canned_cont
+            && blk_has_xyz(b)
+            && eff_motion is .Rapid | .Linear | .ArcCw | .ArcCcw
+        let is_rapid = is_std_motion && eff_motion == .Rapid
+        let is_cut = is_std_motion && eff_motion is .Linear | .ArcCw | .ArcCcw
+        let is_arc_ij = !is_non_motion
+            && !is_canned_start
+            && !is_canned_cont
+            && eff_motion is .ArcCw | .ArcCcw
+            && next_plane == .G17XY
+            && blk_has_ij(b)
+        let is_arc_for_comp = blk_has_g(b, 2)
+            || blk_has_g(b, 3)
+            || (eff_motion is .ArcCw | .ArcCcw && (blk_has_xyz(b) || blk_has_ij(b)))
+
+        let tx = if next_abs { b.x ?? cur_x } else { cur_x + (b.x ?? 0) }
+        let ty = if next_abs { b.y ?? cur_y } else { cur_y + (b.y ?? 0) }
+        let tz = if next_abs { b.z ?? cur_z } else { cur_z + (b.z ?? 0) }
+
+        let post_motion = eff_motion
+        let post_tlc = next_tlc_base
+        let post_canned = next_canned_base
+        let post_canned_z = canned_z
+        let post_canned_ret_z = canned_retract_z
+        let post_z_home = z_at_home
+        let post_x = cur_x
+        let post_y = cur_y
+        let post_z = cur_z
+        let post_deepest = deepest_cut_z
+        let post_ended = ended
+
+        if is_end {
+            post_ended = true
+        } else if is_home {
+            if b.z.is_some() || blk_has_g(b, 30) || b.supa {
+                post_z_home = true
+                post_z = env.retract_z_um
+            }
+        } else if blk_has_m(b, 6) {
+            post_motion = .None
+            post_tlc = false
+        } else if is_canned_start {
+            let ret_z = if blk_has_g(b, 98) { cur_z } else { b.r ?? cur_z }
+            post_canned = true
+            post_canned_z = tz
+            post_canned_ret_z = ret_z
+            post_z_home = false
+            post_x = tx
+            post_y = ty
+            post_z = ret_z
+            post_deepest = min_i64(deepest_cut_z, tz)
+        } else if is_canned_cont {
+            post_canned = true
+            post_z_home = false
+            post_x = tx
+            post_y = ty
+            post_z = canned_retract_z
+            post_deepest = min_i64(deepest_cut_z, canned_z)
+        } else if is_std_motion {
+            if b.z.is_some() { post_z_home = false }
+            post_x = tx
+            post_y = ty
+            post_z = tz
+            if is_cut { post_deepest = min_i64(deepest_cut_z, tz) }
+        }
+
+        // Cutter comp & tapping conflicts
+        if blk_has_comp_g(b) && is_arc_for_comp {
+            return reject_gate(
+                b.line_no,
+                "COMP_ON_ARC_MOVE",
+                "Cutter compensation G40/G41/G42 cannot be activated or cancelled on a circular arc (G02/G03).",
+                checked,
+            )
+        }
+        if blk_has_m(b, 6) && (comp_mode != .OffG40 || next_comp != .OffG40) {
+            return reject_gate(
+                b.line_no,
+                "COMP_ACTIVE_AT_TOOL_CHANGE_OR_END",
+                "Cutter compensation G41/G42 still active at tool change M06.",
+                checked,
+            )
+        }
+        if is_end && next_comp != .OffG40 {
+            return reject_gate(
+                b.line_no,
+                "COMP_ACTIVE_AT_TOOL_CHANGE_OR_END",
+                "Cutter compensation G41/G42 still active at program end.",
+                checked,
+            )
+        }
+        if is_tap_start && (smoothing_active || next_smoothing || comp_mode != .OffG40 || next_comp != .OffG40) {
+            return reject_gate(
+                b.line_no,
+                "TAPPING_MODAL_CONFLICT",
+                "Rigid tapping commanded while high-speed smoothing or G41/G42 cutter comp is active.",
+                checked,
+            )
+        }
+        if is_tap_start && !has_prior_drilled_hole(drilled_holes.view_of(), tx, ty, tz) {
+            return reject_gate(
+                b.line_no,
+                "TAP_WITHOUT_PRIOR_DRILL",
+                "Rigid tapping cycle at (${tx}um, ${ty}um, Z=${tz}um) has no matching prior drilled hole within 0.5mm.",
+                checked,
+            )
+        }
+        if is_canned_cont && canned_kind == .Tap && !has_prior_drilled_hole(drilled_holes.view_of(), tx, ty, canned_z) {
+            return reject_gate(
+                b.line_no,
+                "TAP_WITHOUT_PRIOR_DRILL",
+                "Modal tapping hole at (${tx}um, ${ty}um, Z=${canned_z}um) has no matching prior drilled hole within 0.5mm.",
+                checked,
+            )
+        }
+
+        // Active keep-out boxes for current stage
+        let active_kos: [KeepOutBoxUm] = if stage_idx < env.stage_keep_outs.len() {
+            env.stage_keep_outs[stage_idx].view_of()
+        } else {
+            env.keep_outs.view_of()
+        }
+
+        // Arc consistency & keep-out collision
+        if is_arc_ij {
+            let i_off = b.i ?? 0
+            let j_off = b.j ?? 0
+            if !arc_consistent_int(cur_x, cur_y, tx, ty, i_off, j_off, ARC_CONSISTENCY_TOL_UM) {
+                return reject_gate(
+                    b.line_no,
+                    "ARC_GEOMETRY_INCONSISTENT",
+                    "Arc G02/G03 geometry inconsistent: exceeds ${ARC_CONSISTENCY_TOL_UM}um radial tolerance.",
+                    checked,
+                )
+            }
+            if tz == cur_z && degenerate_arc_int(cur_x, cur_y, tx, ty, i_off, j_off) {
+                return reject_gate(
+                    b.line_no,
+                    "DEGENERATE_FULL_CIRCLE_ARC",
+                    "Degenerate near-zero-chord non-helical G02/G03 arc risks unintended 360-deg gouge.",
+                    checked,
+                )
+            }
+            if find_arc_keepout(active_kos, cur_x, cur_y, cur_z, tz, i_off, j_off) is .Some(ko) {
+                return reject_gate(
+                    b.line_no,
+                    "ARC_INTO_KEEPOUT_BOX(${ko})",
+                    "Swept arc G02/G03 intersects keep-out box '${ko}'.",
+                    checked,
+                )
+            }
+        }
+
+        // Tool holder clearance
+        if env.holder_rad_um > 0 && env.flute_len_um > 0 {
+            if is_std_motion {
+                if find_holder_keepout(active_kos, post_x, post_y, post_z, env.holder_rad_um, env.flute_len_um) is .Some(ko) {
+                    return reject_gate(b.line_no, "HOLDER_INTO_KEEPOUT_BOX(${ko})", "Tool holder clips keep-out box '${ko}'.", checked)
+                }
+            }
+            if is_canned_start {
+                if find_holder_keepout(active_kos, tx, ty, tz, env.holder_rad_um, env.flute_len_um) is .Some(ko) {
+                    return reject_gate(b.line_no, "HOLDER_INTO_KEEPOUT_BOX(${ko})", "Tool holder clips keep-out box '${ko}' in canned cycle.", checked)
+                }
+            }
+            if is_canned_cont {
+                if find_holder_keepout(active_kos, post_x, post_y, canned_z, env.holder_rad_um, env.flute_len_um) is .Some(ko) {
+                    return reject_gate(b.line_no, "HOLDER_INTO_KEEPOUT_BOX(${ko})", "Tool holder clips keep-out box '${ko}' in modal hole.", checked)
+                }
+            }
+        }
+
+        // 1. Tool change M06 safety
+        if blk_has_m(b, 6) {
+            if g68_active || next_g68 {
+                return reject_gate(b.line_no, "G68_ROTATION_LEAKED_ACROSS_M06", "Coordinate rotation G68 active during tool change M06.", checked)
+            }
+            if next_spindle {
+                return reject_gate(b.line_no, "SPINDLE_RUNNING_AT_TOOL_CHANGE", "Spindle must be stopped with M05 before tool change M06.", checked)
+            }
+            if !z_at_home {
+                return reject_gate(b.line_no, "TOOL_CHANGE_WITHOUT_Z_HOME", "Tool change M06 commanded without preceding safe Z home retract.", checked)
+            }
+            if trans_active || next_trans {
+                return reject_gate(b.line_no, "TRANS_ACTIVE_AT_TOOL_CHANGE_OR_END", "Siemens TRANS active at M06.", checked)
+            }
+        }
+
+        // 2. Program end safety (M30 / M02)
+        if is_end {
+            if next_g68 {
+                return reject_gate(b.line_no, "G68_ROTATION_ACTIVE_AT_M30", "Active G68 rotation not cancelled with G69 before program end.", checked)
+            }
+            if next_spindle {
+                return reject_gate(b.line_no, "SPINDLE_RUNNING_AT_PROGRAM_END", "Spindle not stopped with M05 before program end.", checked)
+            }
+            if post_canned {
+                return reject_gate(b.line_no, "CANNED_CYCLE_ACTIVE_AT_END", "Canned cycle not cancelled with G80 before program end.", checked)
+            }
+            if trans_active || next_trans {
+                return reject_gate(b.line_no, "TRANS_ACTIVE_AT_TOOL_CHANGE_OR_END", "Siemens TRANS active at program end.", checked)
+            }
+        }
+
+        // 3. Canned cycle safety
+        if is_canned_start || is_canned_cont {
+            if !next_metric {
+                return reject_gate(b.line_no, "MISSING_METRIC_G21", "Canned cycle executed without active metric G21 mode.", checked)
+            }
+            if next_plane != .G17XY {
+                return reject_gate(b.line_no, "MISSING_PLANE_G17", "Canned cycle executed without active XY plane G17.", checked)
+            }
+            if !next_abs {
+                return reject_gate(b.line_no, "MOTION_IN_INCREMENTAL_G91", "Canned cycle executed in incremental G91 mode.", checked)
+            }
+            if !post_tlc {
+                return reject_gate(b.line_no, "CUTTING_WITHOUT_G43_TLC", "Canned cycle executed without active G43 H.. tool length compensation.", checked)
+            }
+            if !next_spindle || next_rpm <= 0 {
+                return reject_gate(b.line_no, "CUTTING_WITH_SPINDLE_STOPPED", "Canned cycle executed while spindle is stopped or S <= 0.", checked)
+            }
+        }
+        if is_canned_start && (!env.bounds.contains(tx, ty, tz) || !env.bounds.contains(post_x, post_y, post_z)) {
+            return reject_gate(b.line_no, "AXIS_TRAVEL_LIMIT_EXCEEDED", "Canned cycle target (${tx}um, ${ty}um, ${tz}um) exceeds VMC axis travel limits.", checked)
+        }
+        if is_canned_cont && (!env.bounds.contains(post_x, post_y, canned_z) || !env.bounds.contains(post_x, post_y, post_z)) {
+            return reject_gate(b.line_no, "AXIS_TRAVEL_LIMIT_EXCEEDED", "Modal canned hole target (${post_x}um, ${post_y}um, ${canned_z}um) exceeds VMC axis travel limits.", checked)
+        }
+
+        // 4. Standard motion (G00 / G01 / G02 / G03)
+        if is_std_motion {
+            if !next_abs {
+                return reject_gate(b.line_no, "MOTION_IN_INCREMENTAL_G91", "Motion executed in incremental G91 mode (restore G90 after G28).", checked)
+            }
+            if !env.bounds.contains(post_x, post_y, post_z) {
+                return reject_gate(b.line_no, "AXIS_TRAVEL_LIMIT_EXCEEDED", "Motion target (${post_x}um, ${post_y}um, ${post_z}um) exceeds VMC axis travel limits.", checked)
+            }
+            if is_cut {
+                if !next_metric {
+                    return reject_gate(b.line_no, "MISSING_METRIC_G21", "Cutting move executed without active metric G21 mode.", checked)
+                }
+                if next_plane != .G17XY {
+                    return reject_gate(b.line_no, "MISSING_PLANE_G17", "Cutting move executed without active XY plane G17.", checked)
+                }
+                if !post_tlc {
+                    return reject_gate(b.line_no, "CUTTING_WITHOUT_G43_TLC", "Cutting move executed without active G43 H.. tool length compensation.", checked)
+                }
+                if !next_spindle || next_rpm <= 0 {
+                    return reject_gate(b.line_no, "CUTTING_WITH_SPINDLE_STOPPED", "Cutting move executed while spindle is stopped or S <= 0.", checked)
+                }
+            }
+        }
+
+        // 5. Swept-path 3D rapid G00 safety
+        if is_rapid {
+            let pure_up_retract = post_x == cur_x && post_y == cur_y && post_z > cur_z
+            if !pure_up_retract && (cur_z <= env.vise_z_um || post_z <= env.vise_z_um) {
+                return reject_gate(
+                    b.line_no,
+                    "RAPID_INTO_VISE_FLOOR",
+                    "Rapid G00 segment Z=${cur_z}->${post_z}um enters vise/table keep-out floor (Z <= ${env.vise_z_um}um).",
+                    checked,
+                )
+            }
+            if find_seg_keepout(active_kos, cur_x, cur_y, cur_z, post_x, post_y, post_z) is .Some(ko) {
+                return reject_gate(
+                    b.line_no,
+                    "RAPID_INTO_KEEPOUT_BOX(${ko})",
+                    "Rapid G00 3D segment (${cur_x}um, ${cur_y}um, ${cur_z}um) -> (${post_x}um, ${post_y}um, ${post_z}um) intersects keep-out box '${ko}'.",
+                    checked,
+                )
+            }
+            let lateral_move = post_x != cur_x || post_y != cur_y
+            if lateral_move && (cur_z < env.clearance_z_um || post_z < env.clearance_z_um) {
+                return reject_gate(
+                    b.line_no,
+                    "RAPID_LATERAL_BELOW_CLEARANCE",
+                    "Lateral rapid G00 XY traverse below clearance plane Z=${env.clearance_z_um}um (Z=${cur_z}->${post_z}um).",
+                    checked,
+                )
+            }
+            if post_z < cur_z && post_z < deepest_cut_z + env.plunge_margin_z_um {
+                return reject_gate(
+                    b.line_no,
+                    "RAPID_PLUNGE_INTO_UNCUT_STOCK",
+                    "Rapid G00 plunges to Z=${post_z}um below cleared depth + margin (${deepest_cut_z + env.plunge_margin_z_um}um).",
+                    checked,
+                )
+            }
+        }
+
+        // Record drilled holes for tap-before-drill verification
+        if !is_end && !is_home && !blk_has_m(b, 6) {
+            if is_drill_start {
+                drilled_holes.push((tx, ty, tz))
+            } else if is_canned_cont && canned_kind == .Drill {
+                drilled_holes.push((tx, ty, canned_z))
+            }
+        }
+
+        // Commit post-step state
+        metric_g21 = next_metric
+        is_abs = next_abs
+        plane_mode = next_plane
+        comp_mode = next_comp
+        motion = post_motion
+        spindle_on = next_spindle
+        spindle_rpm = next_rpm
+        tlc_active = post_tlc
+        smoothing_active = next_smoothing
+        g68_active = next_g68
+        trans_active = next_trans
+        canned_active = post_canned
+        canned_kind = next_canned_kind
+        canned_z = post_canned_z
+        canned_retract_z = post_canned_ret_z
+        z_at_home = post_z_home
+        cur_x = post_x
+        cur_y = post_y
+        cur_z = post_z
+        deepest_cut_z = post_deepest
+        ended = post_ended
+    }
+
+    if !ended {
+        return reject_gate(
+            blocks.len(),
+            "MISSING_PROGRAM_END",
+            "Program did not terminate with M30 or M02.",
+            checked,
+        )
+    }
+
+    CertifyVerdict { certified: true, blocks_checked: checked, rejection: .None }
+}
+
+/// Runs `verify_mill3_safety_gate` and converts any rejection into a `ValidationReport` error (`CNC-CERT01`).
+pub fn certify_mill3_to_report(gcode: str, env: Mill3SafetyEnv) -> clearnc_core.diagnostics.ValidationReport {
+    let report = clearnc_core.diagnostics.ValidationReport.new()
+    let verdict = verify_mill3_safety_gate(gcode, env)
+    if verdict.rejection is .Some(rej) {
+        report.add_error(
+            "CNC-CERT01",
+            rej.code,
+            rej.message,
+            .Some(clearnc_core.diagnostics.SourceSpan.new(rej.line, 1)),
+            .None,
+            .None,
+            .None,
+        )
+    }
+    report
+}
+
+// ============================================================================
+// Shared Whitelist Helper for Lathe, Mill5, and MillTurn
+// ============================================================================
+
+priv fn find_disallowed_in(
+    allowed_g: [i64],
+    allowed_g_sub: [(i64, i64)],
+    allowed_m: [i64],
+    b: ParsedBlock,
+) -> Option<str> {
+    if b.unknown_cmds.len() > 0 {
+        return .Some(b.unknown_cmds[0].clone())
+    }
+    for g in b.g_codes {
+        if !contains_i64(allowed_g, g) { return .Some("G${g}") }
+    }
+    for gs in b.g_sub_codes {
+        if !contains_pair(allowed_g_sub, gs.0, gs.1) { return .Some("G${gs.0}.${gs.1}") }
+    }
+    for m in b.m_codes {
+        if !contains_i64(allowed_m, m) { return .Some("M${m}") }
+    }
+    if blk_has_g(b, 65) {
+        match b.p {
+            .Some(p) => {
+                if !contains_i64(ALLOWED_PROBE_MACRO_P, p) { return .Some("G65 P${p}") }
+            }
+            .None => return .Some("G65 (missing P)"),
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// 2-Axis Lathe Exact-Integer Fail-Closed Safety Gate (`SafetyGate.lean`)
+// ============================================================================
+
+/// Exact-integer safety envelope for 2-axis CNC lathes (X in diameter um, Z in um).
+@derive(Copy, Eq, Show, std.Json)
+pub struct LatheSafetyEnv {
+    pub max_rpm: i64 = 4500,
+    pub safe_x_um: i64 = 120_000,
+    pub safe_z_um: i64 = 50_000,
+    pub chuck_z_um: i64 = -120_000,
+}
+
+priv fn lathe_block_work_offset(b: ParsedBlock) -> Option<i64> {
+    for g in b.g_codes {
+        if g >= 54 && g <= 59 { return .Some(g) }
+    }
+    .None
+}
+
+/// Runs the exact-integer micron 2-axis Lathe Fail-Closed Safety Gate.
+pub fn verify_lathe_safety_gate(gcode: str, env: LatheSafetyEnv) -> CertifyVerdict {
+    let blocks = parse_gcode_blocks(gcode)
+    let motion: MotionMode = .None
+    let css_active = false
+    let spindle_running = false
+    let g50_clamped = false
+    let g50_rpm: i64 = 0
+    let tnrc: CompMode = .OffG40
+    let cur_x = env.safe_x_um
+    let cur_z = env.safe_z_um
+    let at_home = true
+    let ended = false
+    let has_center_pilot = false
+    let active_wo: Option<i64> = .None
+    let has_cut_in_setup = false
+    let saw_m00_since_cut = false
+    let checked: u64 = 0
+
+    for b in blocks {
+        checked += 1
+        if find_disallowed_in(ALLOWED_LATHE_G, ALLOWED_LATHE_G_SUB, ALLOWED_LATHE_M, b) is .Some(bad_cmd) {
+            return reject_gate(
+                b.line_no,
+                "UNRECOGNIZED_COMMAND(${bad_cmd})",
+                "Fail-closed gatekeeper rejected unrecognized/unverified lathe command '${bad_cmd}'.",
+                checked,
+            )
+        }
+
+        let is_end = blk_has_m(b, 30) || blk_has_m(b, 2)
+        let is_home = blk_has_g(b, 28) || blk_has_g(b, 53) || blk_has_g(b, 30) || b.supa
+        let is_non_motion = is_end
+            || is_home
+            || blk_has_g(b, 4)
+            || blk_has_g(b, 52)
+            || blk_has_g(b, 65)
+            || blk_has_g(b, 10)
+            || blk_has_m(b, 0)
+            || blk_has_m(b, 1)
+            || b.t.is_some()
+            || b.trans_on
+            || b.trans_off
+        let is_thread = !is_non_motion && (blk_has_g(b, 92) || blk_has_g(b, 76) || blk_has_g(b, 32) || blk_has_g(b, 33))
+        let is_peck_g74 = !is_non_motion && blk_has_g(b, 74) && b.z.is_some()
+        let is_tap_g84 = !is_non_motion && blk_has_g(b, 84)
+        let motion_mode0 = last_motion_mode(b.g_codes.view_of()) ?? motion
+        let is_std_motion = !is_non_motion
+            && !blk_has_g(b, 92)
+            && !blk_has_g(b, 76)
+            && !blk_has_g(b, 74)
+            && !blk_has_g(b, 84)
+            && blk_has_xyz(b)
+            && motion_mode0 is .Rapid | .Linear | .ArcCw | .ArcCcw
+
+        let blk_wo = lathe_block_work_offset(b)
+        let wo_switch = match (active_wo, blk_wo) {
+            (.Some(old_w), .Some(new_w)) => old_w != new_w,
+            _ => false,
+        }
+        let is_cut_now = (is_std_motion && motion_mode0 is .Linear | .ArcCw | .ArcCcw)
+            || is_peck_g74
+            || is_tap_g84
+            || is_thread
+
+        if wo_switch && has_cut_in_setup && !(saw_m00_since_cut || blk_has_m(b, 0)) {
+            return reject_gate(
+                b.line_no,
+                "MISSING_SETUP_FLIP_STOP",
+                "Multi-setup lathe work offset switched after cutting without intervening M00 flip stop.",
+                checked,
+            )
+        }
+        if is_tap_g84 && !has_center_pilot {
+            return reject_gate(
+                b.line_no,
+                "TAP_WITHOUT_PRIOR_DRILL",
+                "Lathe centerline tapping cycle G84 commanded without prior drilled centerline pilot hole.",
+                checked,
+            )
+        }
+
+        if wo_switch {
+            has_center_pilot = false
+            has_cut_in_setup = is_cut_now
+            saw_m00_since_cut = false
+        } else {
+            has_cut_in_setup = has_cut_in_setup || is_cut_now
+            if is_cut_now {
+                saw_m00_since_cut = false
+            } else if blk_has_m(b, 0) {
+                saw_m00_since_cut = true
+            }
+        }
+        if blk_wo.is_some() { active_wo = blk_wo }
+
+        if b.lims_rpm is .Some(rpm) {
+            if rpm > 0 && rpm <= env.max_rpm {
+                g50_clamped = true
+                g50_rpm = rpm
+            } else {
+                return reject_gate(
+                    b.line_no,
+                    "INVALID_G50_MAX_RPM",
+                    "LIMS=${rpm} is outside valid machine RPM range (1..${env.max_rpm}).",
+                    checked,
+                )
+            }
+        }
+        if blk_has_g(b, 50) {
+            match b.s {
+                .Some(rpm) => {
+                    if rpm > 0 && rpm <= env.max_rpm {
+                        g50_clamped = true
+                        g50_rpm = rpm
+                    } else {
+                        return reject_gate(
+                            b.line_no,
+                            "INVALID_G50_MAX_RPM",
+                            "G50 S${rpm} is outside valid machine RPM range (1..${env.max_rpm}).",
+                            checked,
+                        )
+                    }
+                }
+                .None => {
+                    return reject_gate(b.line_no, "INVALID_G50_MAX_RPM", "G50 block is missing positive S<max_rpm>.", checked)
+                }
+            }
+        }
+        if blk_has_g(b, 96) {
+            if !g50_clamped || g50_rpm <= 0 || g50_rpm > env.max_rpm {
+                return reject_gate(
+                    b.line_no,
+                    "CSS_G96_WITHOUT_G50_CLAMP",
+                    "Constant surface speed G96 activated without prior valid G50 S<max_rpm> clamp.",
+                    checked,
+                )
+            }
+            css_active = true
+        } else if blk_has_g(b, 97) {
+            css_active = false
+        }
+
+        if (is_thread || is_tap_g84) && css_active {
+            return reject_gate(
+                b.line_no,
+                "SYNC_THREADING_IN_CSS_G96",
+                "Synchronized threading/tapping cycle commanded in G96 CSS mode instead of G97 constant RPM.",
+                checked,
+            )
+        }
+
+        if b.t.is_some() && !blk_has_g(b, 65) {
+            let safe_env = at_home || cur_x >= env.safe_x_um || cur_z >= env.safe_z_um
+            if !safe_env {
+                return reject_gate(
+                    b.line_no,
+                    "UNSAFE_TURRET_INDEX_ENVELOPE",
+                    "Turret tool change T commanded inside unsafe envelope (X=${cur_x}um, Z=${cur_z}um).",
+                    checked,
+                )
+            }
+            if tnrc != .OffG40 {
+                return reject_gate(b.line_no, "TNRC_ACTIVE_AT_TOOL_CHANGE_OR_END", "Turret index while G41/G42 TNRC active.", checked)
+            }
+        }
+
+        if is_end {
+            if tnrc != .OffG40 {
+                return reject_gate(b.line_no, "TNRC_ACTIVE_AT_TOOL_CHANGE_OR_END", "Program ended with G41/G42 TNRC active.", checked)
+            }
+            if spindle_running {
+                return reject_gate(b.line_no, "SPINDLE_RUNNING_AT_PROGRAM_END", "Program ended with lathe spindle still running.", checked)
+            }
+            ended = true
+        }
+
+        if blk_has_m(b, 5) {
+            spindle_running = false
+        } else if blk_has_m(b, 3) || blk_has_m(b, 4) {
+            spindle_running = true
+        }
+        tnrc = last_comp_mode(b.g_codes.view_of()) ?? tnrc
+
+        if is_home {
+            at_home = true
+            if b.u.is_some() || b.x.is_some() { cur_x = env.safe_x_um }
+            if b.w.is_some() || b.z.is_some() { cur_z = env.safe_z_um }
+        } else if is_std_motion || is_peck_g74 || is_thread || is_tap_g84 {
+            let nx = b.x ?? cur_x
+            let nz = b.z ?? cur_z
+            if nz < env.chuck_z_um {
+                return reject_gate(
+                    b.line_no,
+                    "CHUCK_COLLISION",
+                    "Lathe motion Z=${nz}um violates chuck jaw keep-out (Z < ${env.chuck_z_um}um).",
+                    checked,
+                )
+            }
+            if is_cut_now && !spindle_running {
+                return reject_gate(b.line_no, "CUTTING_WITH_SPINDLE_STOPPED", "Lathe cut commanded while spindle is stopped.", checked)
+            }
+            if (is_peck_g74 || (is_std_motion && motion_mode0 == .Linear)) && nx.abs() <= 500 && nz < -500 {
+                has_center_pilot = true
+            }
+            at_home = false
+            cur_x = nx
+            cur_z = nz
+        }
+        motion = motion_mode0
+    }
+
+    if !ended {
+        return reject_gate(blocks.len(), "MISSING_PROGRAM_END", "Lathe program did not terminate with M30 or M02.", checked)
+    }
+    CertifyVerdict { certified: true, blocks_checked: checked, rejection: .None }
+}
+
+// ============================================================================
+// 5-Axis Mill Exact-Integer Fail-Closed Safety Gate (`SafetyGateMill5.lean`)
+// ============================================================================
+
+/// 5-axis controller dialect for per-dialect isolation in `verify_mill5_safety_gate`.
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Mill5DialectKind {
+    IsoGeneric,
+    FanucIso,
+    HaasNgc,
+    Siemens840d,
+    OkumaOsp,
+}
+
+/// Rotary axis bounds in exact millidegrees (`1 deg = 1000 mdeg`).
+@derive(Copy, Eq, Show, std.Json)
+pub struct RotaryBoundsMdeg {
+    pub a_min: i64 = -120_000,
+    pub a_max: i64 = 120_000,
+    pub b_min: i64 = -120_000,
+    pub b_max: i64 = 120_000,
+    pub c_min: i64 = -360_000_000,
+    pub c_max: i64 = 360_000_000,
+}
+
+pub fn RotaryBoundsMdeg.contains(r: RotaryBoundsMdeg, a: i64, b: i64, c: i64) -> bool {
+    a >= r.a_min && a <= r.a_max
+        && b >= r.b_min && b <= r.b_max
+        && c >= r.c_min && c <= r.c_max
+}
+
+/// Exact-integer safety envelope for 5-axis milling (`trunnion_ac`, `trunnion_bc`, `trunnion_ab`, `head_table_bc`).
+@derive(Copy, Eq, Show, std.Json)
+pub struct Mill5SafetyEnv {
+    pub dialect: Mill5DialectKind = .IsoGeneric,
+    pub rot_bounds: RotaryBoundsMdeg = RotaryBoundsMdeg {},
+    pub safe_rotary_z_um: i64 = 25_000,
+    pub allow_a: bool = true,
+    pub allow_b: bool = true,
+    pub allow_c: bool = true,
+}
+
+/// Preset 5-axis safety envelope for Haas VF + TR160-2 (`trunnion_ab`: A + B axes, C axis forbidden!).
+pub fn Mill5SafetyEnv.haas_trunnion_ab() -> Mill5SafetyEnv {
+    Mill5SafetyEnv {
+        dialect: .HaasNgc,
+        rot_bounds: RotaryBoundsMdeg {
+            a_min: -120_000,
+            a_max: 120_000,
+            b_min: -360_000_000,
+            b_max: 360_000_000,
+            c_min: 0,
+            c_max: 0,
+        },
+        safe_rotary_z_um: 25_000,
+        allow_a: true,
+        allow_b: true,
+        allow_c: false,
+    }
+}
+
+priv fn blk_is_twp_on_m5(b: ParsedBlock) -> bool {
+    blk_has_g_sub(b, 68, 2) || blk_has_g(b, 254) || b.cycle800_on || b.oo88_on
+}
+
+priv fn blk_is_twp_off_m5(b: ParsedBlock) -> bool {
+    blk_has_g(b, 69) || blk_has_g(b, 255) || b.cycle800_off || b.oo88_off
+}
+
+priv fn blk_is_rtcp_on_m5(b: ParsedBlock) -> bool {
+    blk_has_g_sub(b, 43, 4) || blk_has_g_sub(b, 43, 5) || blk_has_g(b, 234) || b.traori_on || blk_has_g(b, 169)
+}
+
+priv fn blk_is_rtcp_off_m5(b: ParsedBlock) -> bool {
+    blk_has_g(b, 49) || b.trafoof || blk_has_g(b, 170)
+}
+
+/// Runs the exact-integer micron/millidegree 5-Axis Mill Fail-Closed Safety Gate.
+pub fn verify_mill5_safety_gate(gcode: str, env: Mill5SafetyEnv) -> CertifyVerdict {
+    let blocks = parse_gcode_blocks(gcode)
+    let spindle_on = false
+    let haas_air_on = false
+    let twp_active = false
+    let rtcp_active = false
+    let g93_active = false
+    let canned_active = false
+    let z_at_home = false
+    let cur_z: i64 = env.safe_rotary_z_um
+    let cur_a: i64 = 0
+    let cur_b: i64 = 0
+    let cur_c: i64 = 0
+    let ended = false
+    let checked: u64 = 0
+
+    for b in blocks {
+        checked += 1
+        if find_disallowed_in(ALLOWED_MILL5_G, ALLOWED_MILL5_G_SUB, ALLOWED_MILL5_M, b) is .Some(bad_cmd) {
+            return reject_gate(
+                b.line_no,
+                "UNRECOGNIZED_COMMAND(${bad_cmd})",
+                "Fail-closed gatekeeper rejected unrecognized/unverified 5-axis command '${bad_cmd}'.",
+                checked,
+            )
+        }
+
+        // Active rotary-axis kinematic mask (e.g., forbids C on trunnion_ab!)
+        if !b.cycle800_on && !b.oo88_on {
+            if !env.allow_a && b.a.is_some() {
+                return reject_gate(b.line_no, "FORBIDDEN_ROTARY_AXIS(A)", "Rotary axis word 'A' forbidden by machine kinematics.", checked)
+            }
+            if !env.allow_b && b.b.is_some() {
+                return reject_gate(b.line_no, "FORBIDDEN_ROTARY_AXIS(B)", "Rotary axis word 'B' forbidden by machine kinematics.", checked)
+            }
+            if !env.allow_c && b.c.is_some() {
+                return reject_gate(b.line_no, "FORBIDDEN_ROTARY_AXIS(C)", "Rotary axis word 'C' forbidden by machine kinematics (e.g. trunnion_ab).", checked)
+            }
+        }
+
+        let is_prog_end = blk_has_m(b, 30) || (env.dialect == .OkumaOsp && blk_has_m(b, 2))
+        let is_home = blk_has_g(b, 28)
+            || (env.dialect != .OkumaOsp && blk_has_g(b, 53))
+            || b.supa
+            || (env.dialect == .OkumaOsp && blk_has_g(b, 30))
+        let is_z_home = (blk_has_g(b, 28) && b.z.is_some())
+            || (env.dialect != .OkumaOsp && blk_has_g(b, 53) && b.z.is_some())
+            || (b.supa && b.z.is_some())
+            || (env.dialect == .OkumaOsp && blk_has_g(b, 30))
+        let na = b.a ?? cur_a
+        let nb = b.b ?? cur_b
+        let nc = b.c ?? cur_c
+        let safe_retract = z_at_home || cur_z >= env.safe_rotary_z_um
+
+        // Haas G254 DWO guards
+        if env.dialect == .HaasNgc && twp_active {
+            if blk_has_g(b, 53) || blk_has_g(b, 28) || blk_has_g(b, 52) {
+                return reject_gate(
+                    b.line_no,
+                    "HAAS_MACHINE_MOVE_DURING_G254_DWO",
+                    "Haas NGC forbids G53/G28/G52 machine-coordinate moves while G254 DWO is active.",
+                    checked,
+                )
+            }
+            if blk_is_rtcp_on_m5(b) {
+                return reject_gate(b.line_no, "TWP_RTCP_CONFLICT", "Haas G234 TCPC cannot activate while G254 DWO is active.", checked)
+            }
+        }
+
+        if blk_is_twp_on_m5(b) {
+            if !safe_retract {
+                return reject_gate(b.line_no, "ROTARY_INDEX_WITHOUT_SAFE_RETRACT", "Tilted work plane activated without safe Z retract.", checked)
+            }
+            if rtcp_active {
+                return reject_gate(b.line_no, "TWP_RTCP_CONFLICT", "Tilted work plane cannot activate while RTCP/TCPC is active.", checked)
+            }
+            if !env.rot_bounds.contains(na, nb, nc) {
+                return reject_gate(b.line_no, "ROTARY_AXIS_LIMIT_EXCEEDED", "Rotary angles exceed machine rotary limits.", checked)
+            }
+        }
+        if blk_is_rtcp_on_m5(b) && twp_active {
+            return reject_gate(b.line_no, "TWP_RTCP_CONFLICT", "5-axis RTCP/TCPC cannot activate while tilted work plane is active.", checked)
+        }
+        if !is_home && !blk_is_twp_on_m5(b) && !blk_is_twp_off_m5(b) && (b.a.is_some() || b.b.is_some() || b.c.is_some()) {
+            if !env.rot_bounds.contains(na, nb, nc) {
+                return reject_gate(b.line_no, "ROTARY_AXIS_LIMIT_EXCEEDED", "Rotary motion exceeds machine rotary limits.", checked)
+            }
+            if !rtcp_active && !safe_retract {
+                return reject_gate(b.line_no, "ROTARY_INDEX_WITHOUT_SAFE_RETRACT", "Rotary axis index without safe Z retract clearance.", checked)
+            }
+        }
+
+        if blk_has_m(b, 6) {
+            if twp_active { return reject_gate(b.line_no, "TWP_ACTIVE_AT_TOOL_CHANGE", "Tool change M06 while TWP active.", checked) }
+            if rtcp_active { return reject_gate(b.line_no, "RTCP_ACTIVE_AT_TOOL_CHANGE", "Tool change M06 while RTCP active.", checked) }
+            if g93_active { return reject_gate(b.line_no, "G93_ACTIVE_AT_TOOL_CHANGE", "Tool change M06 while G93 active.", checked) }
+            if canned_active { return reject_gate(b.line_no, "CANNED_CYCLE_ACTIVE_AT_M06", "Tool change M06 while canned cycle active.", checked) }
+            if haas_air_on { return reject_gate(b.line_no, "HAAS_AIR_ACTIVE_AT_M06_OR_END", "Haas M83 air blast active at M06 (missing M84).", checked) }
+            if spindle_on { return reject_gate(b.line_no, "SPINDLE_RUNNING_AT_TOOL_CHANGE", "Spindle running at M06 (missing M05).", checked) }
+            if !z_at_home { return reject_gate(b.line_no, "TOOL_CHANGE_WITHOUT_Z_HOME", "Tool change M06 without safe Z home.", checked) }
+        }
+
+        if is_prog_end {
+            if twp_active { return reject_gate(b.line_no, "TWP_ACTIVE_AT_PROGRAM_END", "Program ended while TWP active.", checked) }
+            if rtcp_active { return reject_gate(b.line_no, "RTCP_ACTIVE_AT_PROGRAM_END", "Program ended while RTCP active.", checked) }
+            if g93_active { return reject_gate(b.line_no, "G93_ACTIVE_AT_PROGRAM_END", "Program ended while G93 active.", checked) }
+            if canned_active { return reject_gate(b.line_no, "CANNED_CYCLE_ACTIVE_AT_END", "Program ended while canned cycle active.", checked) }
+            if haas_air_on { return reject_gate(b.line_no, "HAAS_AIR_ACTIVE_AT_M06_OR_END", "Haas M83 air blast active at program end (missing M84).", checked) }
+            if spindle_on { return reject_gate(b.line_no, "SPINDLE_RUNNING_AT_PROGRAM_END", "Spindle still running at program end.", checked) }
+            ended = true
+        }
+
+        // State transitions
+        if blk_has_m(b, 5) { spindle_on = false } else if blk_has_m(b, 3) || blk_has_m(b, 4) { spindle_on = true }
+        if blk_has_m(b, 84) { haas_air_on = false } else if blk_has_m(b, 83) { haas_air_on = true }
+        if blk_is_twp_off_m5(b) { twp_active = false } else if blk_is_twp_on_m5(b) { twp_active = true }
+        if blk_is_rtcp_off_m5(b) { rtcp_active = false } else if blk_is_rtcp_on_m5(b) { rtcp_active = true }
+        if blk_has_g(b, 94) { g93_active = false } else if blk_has_g(b, 93) { g93_active = true }
+        if blk_has_g(b, 80) || blk_has_m(b, 6) {
+            canned_active = false
+        } else if blk_has_g(b, 81) || blk_has_g(b, 82) || blk_has_g(b, 83) || blk_has_g(b, 84) || blk_has_g(b, 73) || blk_has_g(b, 74) || blk_has_g(b, 284) {
+            canned_active = true
+        }
+        if is_z_home {
+            z_at_home = true
+            cur_z = env.safe_rotary_z_um
+        } else if b.z is .Some(zv) && !is_home {
+            z_at_home = false
+            cur_z = zv
+        }
+        cur_a = na
+        cur_b = nb
+        cur_c = nc
+    }
+
+    if !ended {
+        return reject_gate(blocks.len(), "MISSING_PROGRAM_END", "5-axis program did not terminate with M30 or M02.", checked)
+    }
+    CertifyVerdict { certified: true, blocks_checked: checked, rejection: .None }
+}
+
+// ============================================================================
+// Mill-Turn Exact-Integer Fail-Closed Safety Gate (`SafetyGateMillTurn.lean`)
+// ============================================================================
+
+/// Mill-turn controller dialect.
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum MillTurnDialectKind {
+    MazakIntegrex,
+    OkumaMultus,
+}
+
+/// Exact-integer safety envelope for mill-turn machines.
+@derive(Copy, Eq, Show, std.Json)
+pub struct MillTurnSafetyEnv {
+    pub dialect: MillTurnDialectKind = .MazakIntegrex,
+    pub max_rpm: i64 = 5000,
+    pub safe_x_um: i64 = 120_000,
+    pub safe_z_um: i64 = 50_000,
+    pub sub_safe_z_um: i64 = -50_000,
+}
+
+/// Runs the exact-integer micron Mill-Turn Fail-Closed Safety Gate.
+pub fn verify_millturn_safety_gate(gcode: str, env: MillTurnSafetyEnv) -> CertifyVerdict {
+    let blocks = parse_gcode_blocks(gcode)
+    let in_caxis_mill = false
+    let turn_spindle_on = false
+    let live_spindle_on = false
+    let css_active = false
+    let g50_clamped = false
+    let g50_rpm: i64 = 0
+    let twp_active = false
+    let polar_active = false
+    let tnrc: CompMode = .OffG40
+    let at_safe_home = true
+    let cur_x: i64 = 150_000
+    let cur_z: i64 = 50_000
+    let ended = false
+    let checked: u64 = 0
+
+    for b in blocks {
+        checked += 1
+        if find_disallowed_in(ALLOWED_MILLTURN_G, ALLOWED_MILLTURN_G_SUB, ALLOWED_MILLTURN_M, b) is .Some(bad_cmd) {
+            return reject_gate(
+                b.line_no,
+                "UNRECOGNIZED_COMMAND(${bad_cmd})",
+                "Fail-closed gatekeeper rejected unrecognized/unverified mill-turn command '${bad_cmd}'.",
+                checked,
+            )
+        }
+
+        let enter_mill = match env.dialect {
+            .MazakIntegrex => blk_has_m(b, 200),
+            .OkumaMultus => blk_has_m(b, 110),
+        }
+        let enter_turn = match env.dialect {
+            .MazakIntegrex => blk_has_m(b, 202),
+            .OkumaMultus => blk_has_m(b, 109),
+        }
+        let turn_start = blk_has_m(b, 3) || blk_has_m(b, 4) || blk_has_m(b, 303) || blk_has_m(b, 304)
+        let turn_stop = blk_has_m(b, 5) || blk_has_m(b, 305)
+        let live_start = match env.dialect {
+            .MazakIntegrex => blk_has_m(b, 203) || blk_has_m(b, 204),
+            .OkumaMultus => blk_has_m(b, 13) || blk_has_m(b, 14),
+        }
+        let live_stop = match env.dialect {
+            .MazakIntegrex => blk_has_m(b, 205),
+            .OkumaMultus => blk_has_m(b, 12),
+        }
+        let twp_on = blk_has_g_sub(b, 68, 2) || b.oo88_on
+        let twp_off = blk_has_g(b, 69) || b.oo88_off
+        let polar_on = blk_has_g_sub(b, 12, 1)
+        let polar_off = blk_has_g_sub(b, 13, 1)
+        let is_home = blk_has_g(b, 28) || (env.dialect != .OkumaMultus && blk_has_g(b, 53)) || (env.dialect == .OkumaMultus && blk_has_g(b, 30))
+        let is_prog_end = blk_has_m(b, 30) || (env.dialect == .OkumaMultus && blk_has_m(b, 2))
+        let is_turret_call = b.t.is_some() && !blk_has_m(b, 6) && !blk_has_g(b, 65)
+        let is_thread = blk_has_g(b, 92) || blk_has_g(b, 76) || (env.dialect == .OkumaMultus && blk_has_g(b, 71) && b.h.is_some())
+
+        let next_caxis = if enter_mill { true } else if enter_turn { false } else { in_caxis_mill }
+
+        // 1. Mode & spindle mutex
+        if enter_mill && turn_spindle_on {
+            return reject_gate(b.line_no, "ENTER_CAXIS_WITH_TURN_SPINDLE_RUNNING", "Cannot engage C-axis milling while turning spindle is running.", checked)
+        }
+        if enter_turn {
+            if live_spindle_on {
+                return reject_gate(b.line_no, "ENTER_TURN_WITH_LIVE_SPINDLE_RUNNING", "Cannot switch to turning mode while live spindle is running.", checked)
+            }
+            if twp_active || polar_active {
+                return reject_gate(b.line_no, "ENTER_TURN_WITH_TWP_OR_POLAR_ACTIVE", "Cannot switch to turning mode while TWP or polar mode is active.", checked)
+            }
+        }
+        if turn_start && (next_caxis || live_spindle_on) {
+            return reject_gate(b.line_no, "TURN_SPINDLE_IN_CAXIS_MILL_MODE", "Turning spindle commanded in C-axis mill mode or while live spindle running.", checked)
+        }
+        if live_start && (!next_caxis || turn_spindle_on) {
+            return reject_gate(b.line_no, "LIVE_SPINDLE_IN_TURNING_MODE", "Live spindle commanded in turning mode or while turning spindle running.", checked)
+        }
+        if (twp_on || polar_on) && !next_caxis {
+            return reject_gate(b.line_no, "TWP_OR_POLAR_IN_TURNING_MODE", "TWP or polar interpolation commanded while in turning mode.", checked)
+        }
+
+        // 2. G50 & G96 CSS
+        if blk_has_g(b, 50) {
+            match b.s {
+                .Some(rpm) => {
+                    if rpm > 0 && rpm <= env.max_rpm {
+                        g50_clamped = true
+                        g50_rpm = rpm
+                    } else {
+                        return reject_gate(b.line_no, "INVALID_G50_MAX_RPM", "G50 S${rpm} outside valid RPM range.", checked)
+                    }
+                }
+                .None => return reject_gate(b.line_no, "INVALID_G50_MAX_RPM", "G50 missing S<max_rpm>.", checked),
+            }
+        }
+        if blk_has_g(b, 96) {
+            if next_caxis {
+                return reject_gate(b.line_no, "CSS_G96_IN_CAXIS_MILL_MODE", "G96 CSS is forbidden in C-axis live-tool milling mode.", checked)
+            }
+            if !g50_clamped || g50_rpm <= 0 || g50_rpm > env.max_rpm {
+                return reject_gate(b.line_no, "CSS_G96_WITHOUT_G50_CLAMP", "G96 CSS activated without prior valid G50 clamp.", checked)
+            }
+            css_active = true
+        } else if blk_has_g(b, 97) {
+            css_active = false
+        }
+        if is_thread && css_active {
+            return reject_gate(b.line_no, "SYNC_THREADING_IN_CSS_G96", "Synchronized threading in G96 CSS mode instead of G97.", checked)
+        }
+
+        // 3. Tool change & program end
+        if is_turret_call {
+            let safe_env = at_safe_home || cur_x >= env.safe_x_um || cur_z >= env.safe_z_um
+            if !safe_env {
+                return reject_gate(b.line_no, "UNSAFE_TURRET_INDEX_ENVELOPE", "Turret index inside unsafe envelope.", checked)
+            }
+            if tnrc != .OffG40 {
+                return reject_gate(b.line_no, "TNRC_ACTIVE_AT_TOOL_CHANGE", "Turret index while G41/G42 TNRC active.", checked)
+            }
+            if twp_active {
+                return reject_gate(b.line_no, "TWP_ACTIVE_AT_TOOL_CHANGE", "Turret index while tilted work plane active.", checked)
+            }
+        }
+        if is_prog_end {
+            if turn_spindle_on || live_spindle_on {
+                return reject_gate(b.line_no, "SPINDLE_RUNNING_AT_PROGRAM_END", "Spindle still running at program end.", checked)
+            }
+            if twp_active {
+                return reject_gate(b.line_no, "TWP_ACTIVE_AT_PROGRAM_END", "Tilted work plane active at program end.", checked)
+            }
+            ended = true
+        }
+
+        // Commit state
+        in_caxis_mill = next_caxis
+        if turn_stop { turn_spindle_on = false } else if turn_start { turn_spindle_on = true }
+        if live_stop { live_spindle_on = false } else if live_start { live_spindle_on = true }
+        if twp_off { twp_active = false } else if twp_on { twp_active = true }
+        if polar_off { polar_active = false } else if polar_on { polar_active = true }
+        tnrc = last_comp_mode(b.g_codes.view_of()) ?? tnrc
+        if is_home {
+            at_safe_home = true
+            cur_x = env.safe_x_um
+            cur_z = env.safe_z_um
+        } else if blk_has_xyz(b) {
+            at_safe_home = false
+            cur_x = b.x ?? cur_x
+            cur_z = b.z ?? cur_z
+        }
+    }
+
+    if !ended {
+        return reject_gate(blocks.len(), "MISSING_PROGRAM_END", "Mill-turn program did not terminate with M30 or M02.", checked)
+    }
+    CertifyVerdict { certified: true, blocks_checked: checked, rejection: .None }
+}
+

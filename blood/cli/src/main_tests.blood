@@ -1,0 +1,57 @@
+namespace clearnc_cli
+
+priv fn sample_program() -> str {
+    """
+clearnc v1
+program "Cli_Demo" {
+  flavor:   mill_3axis
+  units:    metric
+  material: "6061-T6" (95 HB)
+  author:   engineer
+}
+stock { form: block, size: (100mm, 80mm, 20mm) }
+tools {
+  tool em10 { type: flat_end_mill, dia: 10mm, flutes: 3, flute_len: 25mm, reach: 35mm, center_cutting: true }
+}
+setup "Op 1" (axis: +Z) {
+  workholding { type: vise, grip_z: 5mm, jaw_top_z: -15mm }
+  datum { x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+  safety { retract_z: 30mm, clearance_z: 2mm, cut_direction: climb }
+  step "Face" {
+    face_mill {
+      tool: em10, from_z: 1mm, to_z: 0mm, step_down: 1mm, step_over: 60%,
+      speed: 5000 rpm, feed: 1000 mm/min, coolant: flood
+    }
+  }
+}
+"""
+}
+
+test "version banner identifies clearnc-blood 0.2.0" {
+    assert version_banner().contains("clearnc-blood")
+}
+
+test "cli validate, compile, simulate, certify, inspect, trace, setup-card, verify-nc, schema, examples-json, machines via MemFs" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, clearnc_core.machines.BuiltinMachines } {
+        std.sys.Fs.make_dir_all("/examples")?
+        std.sys.write_text("/examples/demo.cnc", sample_program())?
+
+        assert run_cli(["validate", "/examples/demo.cnc", "--controller", "mitsubishi_m80"]) == 0
+        assert run_cli(["compile", "/examples/demo.cnc", "--controller", "haas_vf2ss", "--out", "/out"]) == 0
+        assert std.sys.Fs.exists("/out/setup_1.nc")?
+        let nc = std.sys.Fs.read_text("/out/setup_1.nc")?
+        assert nc.contains("M30")
+
+        assert run_cli(["simulate", "/examples/demo.cnc", "--resolution", "low", "--json"]) == 0
+        assert run_cli(["certify", "/examples/demo.cnc", "--controller", "fanuc_mill"]) == 0
+        assert run_cli(["certify", "--gcode", "/out/setup_1.nc", "--controller", "haas_vf2ss"]) == 0
+        assert run_cli(["inspect", "/examples/demo.cnc", "--controller", "haas_vf2ss", "--json"]) == 0
+        assert run_cli(["trace", "/examples/demo.cnc", "--controller", "haas_vf2ss", "--json"]) == 0
+        assert run_cli(["setup-card", "/examples/demo.cnc", "--controller", "mitsubishi_m80", "--format", "json"]) == 0
+        assert run_cli(["verify-nc", "/out/setup_1.nc", "--controller", "haas_vf2ss", "--json"]) == 0
+        assert run_cli(["schema", "--json"]) == 0
+        assert run_cli(["examples-json", "--examples-dir", "/examples"]) == 0
+        assert run_cli(["machines", "--json"]) == 0
+        assert run_cli(["machines", "--flavor", "mill_5axis"]) == 0
+    }
+}

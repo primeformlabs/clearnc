@@ -1,0 +1,172 @@
+namespace clearnc_core.post_tool_setup
+
+priv fn sample_mill3_prog_and_plan() -> (clearnc_core.ir.ExpandedProgram, clearnc_core.ir.MotionPlan) {
+    let src = """
+    clearnc v1
+    program "Bracket_Mill" {
+      flavor: mill_3axis
+      units: metric
+      material: "6061-T6 Aluminum"
+    }
+    stock { form: block, size: (100mm, 80mm, 25mm) }
+    tools {
+      tool em10 { type: flat_end_mill, dia: 10mm, flutes: 3, flute_len: 25mm, reach: 35mm, referenced: false }
+      tool d6   { type: twist_drill, dia: 6mm, flute_len: 30mm, reach: 40mm, referenced: true }
+    }
+    setup "Op1" {
+      datum { work_offset: G54, z_zero: stock_top }
+      safety { retract_z: 25mm, clearance_z: 2mm }
+      step "Drill" {
+        drill { tool: d6, at: [(20mm, 20mm)], z_top: 0mm, depth: 10mm, speed: 3000 rpm, feed: 300 mm/min }
+      }
+      step "Slot" {
+        slot { tool: em10, from: (10mm, 40mm), to: (60mm, 40mm), width: 10mm, z_top: 0mm, z_bottom: -5mm, step_down: 5mm, speed: 6000 rpm, feed: 800 mm/min }
+      }
+    }
+    """
+    let (po, _) = clearnc_core.expander.parse_and_expand(src)
+    let .Some(prog) = po else { return (clearnc_core.ir.ExpandedProgram.empty(), clearnc_core.ir.MotionPlan {}) }
+    let plan = clearnc_core.compiler_mill3.compile_mill3(prog)
+    (prog, plan)
+}
+
+priv fn sample_lathe_prog_and_plan() -> (clearnc_core.ir.ExpandedProgram, clearnc_core.ir.MotionPlan) {
+    let src = """
+    clearnc v1
+    program "Shaft_Lathe" {
+      flavor: lathe
+      units: metric
+      material: "4140 Alloy Steel"
+    }
+    stock { form: round_bar, dia: 50mm, stick_out: 80mm }
+    tools {
+      tool od_r { type: od_turn, nose_rad: 0.8mm, hand: right }
+      tool bore { type: id_bore, min_bore: 16mm, max_reach: 40mm, hand: right }
+      tool grv  { type: od_groove, width: 3mm }
+    }
+    profile shaft (side: od) {
+      start dia 0mm, z 0mm
+      line dia 30mm, z 0mm
+      line dia 30mm, z -40mm
+    }
+    setup "Op1" {
+      workholding { main_chuck: hard_3jaw, jaw_face_z: -70mm }
+      datum { work_offset: G54 }
+      safety { safe_index: (dia 120mm, z 40mm), clearance_rad: 2mm, clearance_z: 2mm, max_spindle: 2500 rpm, jaw_margin: 3mm }
+      step "Turn" {
+        face { tool: od_r, from_z: 1mm, to_z: 0mm, doc: 1mm, speed: 150 m/min, feed: 0.2 mm/rev }
+        turn_rough { tool: od_r, profile: shaft, doc: 2mm, leave_dia: 0.5mm, leave_z: 0.1mm, speed: 150 m/min, feed: 0.25 mm/rev }
+        groove { tool: grv, z_start: -20mm, width: 3mm, to_dia: dia 24mm, peck: 1.5mm, speed: 100 m/min, feed: 0.08 mm/rev }
+        bore_finish { tool: bore, profile: shaft, speed: 120 m/min, feed: 0.1 mm/rev }
+      }
+    }
+    """
+    let (po, _) = clearnc_core.expander.parse_and_expand(src)
+    let .Some(prog) = po else { return (clearnc_core.ir.ExpandedProgram.empty(), clearnc_core.ir.MotionPlan {}) }
+    let plan = clearnc_core.compiler_millturn.compile_millturn(prog)
+    (prog, plan)
+}
+
+test "is_tool_referenced enforces strict 4-level precedence" {
+    let (prog, plan) = sample_mill3_prog_and_plan()
+    let def_opts = clearnc_core.ir.ToolSetupOptions {}
+    // em10 has referenced: false in source; d6 has referenced: true
+    assert !is_tool_referenced(prog, "em10", def_opts)
+    assert is_tool_referenced(prog, "d6", def_opts)
+
+    // Override beats source
+    let ov_opts = clearnc_core.ir.ToolSetupOptions {}
+    ov_opts.tool_referenced_overrides.insert("em10", true)
+    ov_opts.tool_referenced_overrides.insert("d6", false)
+    assert is_tool_referenced(prog, "em10", ov_opts)
+    assert !is_tool_referenced(prog, "d6", ov_opts)
+
+    // When all tools overridden to referenced: true, returns .None
+    let all_ref = clearnc_core.ir.ToolSetupOptions {}
+    all_ref.tool_referenced_overrides.insert("em10", true)
+    all_ref.tool_referenced_overrides.insert("d6", true)
+    assert generate_tool_setup_gcode(prog, plan, "mitsubishi_m80", .None, 1000u32, .Manual, all_ref).is_none()
+}
+
+test "mill3 tool setup across Mitsubishi M80, Haas NGC, Brother Speedio, and Siemens 840D" {
+    let (prog, plan) = sample_mill3_prog_and_plan()
+    let opts = clearnc_core.ir.ToolSetupOptions {}
+
+    // Mitsubishi M80: no leading % by default, only em10 included
+    let .Some(m80) = generate_tool_setup_gcode(prog, plan, "mitsubishi_m80", .None, 1000u32, .Manual, opts) else { assert false; return }
+    assert !m80.starts_with("%")
+    assert m80.contains("O2000")
+    assert m80.contains("EM10")
+    assert !m80.contains("T2 M06")
+    assert clearnc_core.sanitize.audit_gcode_controller_compliance(m80, .MitsubishiM80).is_empty()
+
+    // Haas NGC: 5-digit O02000 with % tape
+    let .Some(haas) = generate_tool_setup_gcode(prog, plan, "haas_vf2", .None, 1000u32, .Probe, opts) else { assert false; return }
+    assert haas.starts_with("%")
+    assert haas.contains("O02000")
+    assert haas.contains("G65 P9858")
+    assert clearnc_core.sanitize.audit_gcode_controller_compliance(haas, .HaasNgc).is_empty()
+
+    // Brother Speedio: G100 T..
+    let .Some(bro) = generate_tool_setup_gcode(prog, plan, "brother_s700x2", .None, 1000u32, .Manual, opts) else { assert false; return }
+    assert bro.contains("G100 T1")
+    assert clearnc_core.sanitize.audit_gcode_controller_compliance(bro, .BrotherSpeedio).is_empty()
+
+    // Siemens 840D: %_N_..._TOOL_SETUP_MPF and CYCLE971 in probe mode
+    let .Some(siem) = generate_tool_setup_gcode(prog, plan, "siemens_840d_mill", .None, 1000u32, .Probe, opts) else { assert false; return }
+    assert siem.starts_with("%_N_BRACKET_MILL_TOOL_SETUP_MPF")
+    assert siem.contains("CYCLE971(")
+    assert clearnc_core.sanitize.audit_gcode_controller_compliance(siem, .Siemens840d).is_empty()
+}
+
+test "lathe semi-auto skim-cut tool setup across Syntec, Okuma OSP, Siemens 840D, and Haas ATP probe" {
+    let (prog, plan) = sample_lathe_prog_and_plan()
+    let opts = clearnc_core.ir.ToolSetupOptions { include_all_tools: true }
+
+    // Syntec Turn: incremental U/W auto skim + T0100 offset cancel
+    let .Some(syn) = generate_tool_setup_gcode(prog, plan, "syntec_22ta", .None, 1000u32, .Manual, opts) else { assert false; return }
+    assert syn.contains("SEMI-AUTO SKIM-CUT")
+    assert syn.contains("T0100")
+    assert syn.contains("G01 U")
+    assert syn.contains("G97 S")
+    assert clearnc_core.sanitize.audit_gcode_controller_compliance(syn, .SyntecTurn).is_empty()
+
+    // Okuma OSP: OTOOL, T000100, G91/G90 incremental, M02
+    let .Some(oku) = generate_tool_setup_gcode(prog, plan, "okuma_lb3000", .None, 1000u32, .Manual, opts) else { assert false; return }
+    assert oku.starts_with("OTOOL")
+    assert oku.contains("T000100")
+    assert oku.contains("G91")
+    assert oku.contains("G90")
+    assert oku.contains("M02")
+    assert clearnc_core.sanitize.audit_gcode_controller_compliance(oku, .OkumaOsp).is_empty()
+
+    // Siemens 840D Lathe: T1 D0, X=IC, Z=IC
+    let .Some(siem) = generate_tool_setup_gcode(prog, plan, "siemens_840d_lathe", .None, 1000u32, .Manual, opts) else { assert false; return }
+    assert siem.contains("T1 D0")
+    assert siem.contains("X=IC(")
+    assert siem.contains("Z=IC(")
+    assert clearnc_core.sanitize.audit_gcode_controller_compliance(siem, .Siemens840d).is_empty()
+
+    // Haas ST-20 Probe mode: M104 / M105 ATP arm
+    let .Some(haas) = generate_tool_setup_gcode(prog, plan, "haas_st20", .None, 1000u32, .Probe, opts) else { assert false; return }
+    assert haas.contains("M104")
+    assert haas.contains("M105")
+    assert clearnc_core.sanitize.audit_gcode_controller_compliance(haas, .HaasNgc).is_empty()
+}
+
+test "millturn tool setup emits safe Mazak INTEGREX and Okuma MULTUS programs" {
+    let (prog, plan) = sample_lathe_prog_and_plan()
+    prog.flavor = "mill_turn"
+    plan.flavor = "mill_turn"
+    let opts = clearnc_core.ir.ToolSetupOptions { include_all_tools: true }
+
+    let .Some(mzk) = generate_tool_setup_gcode(prog, plan, "mazak_integrex_i200st", .None, 6001u32, .Manual, opts) else { assert false; return }
+    assert mzk.contains("G91 G28 X0. Z0.")
+    assert !mzk.contains("G28 W0.")
+    assert clearnc_core.sanitize.audit_gcode_controller_compliance(mzk, .MazakEia).is_empty()
+
+    let .Some(mul) = generate_tool_setup_gcode(prog, plan, "okuma_multus_u3000", .None, 7001u32, .Probe, opts) else { assert false; return }
+    assert mul.contains("CALL OO30")
+    assert mul.contains("G30 P1")
+    assert clearnc_core.sanitize.audit_gcode_controller_compliance(mul, .OkumaOsp).is_empty()
+}

@@ -1,0 +1,187 @@
+/// Unit tests for `clearnc_core.lathe_path`: corner chamfer/fillet expansion,
+/// nose-radius compensation, bore pass planning, and curve/spline/ellipse fitting.
+namespace clearnc_core.lathe_path
+
+priv fn mk_seg(kind: str, dia: f64, z: f64) -> clearnc_core.ir.EvaluatedProfileSeg {
+    clearnc_core.ir.EvaluatedProfileSeg {
+        kind: kind.clone(),
+        dia_mm: dia,
+        z_mm: z,
+        radius_mm: .None,
+        chamfer_mm: .None,
+        fillet_mm: .None,
+        direction: .None,
+    }
+}
+
+priv fn mk_prof(move segments: Vec<clearnc_core.ir.EvaluatedProfileSeg>) -> clearnc_core.ir.EvaluatedProfile {
+    clearnc_core.ir.EvaluatedProfile {
+        name: "p",
+        side: "od",
+        segments,
+        span: clearnc_core.diagnostics.SourceSpan {},
+    }
+}
+
+priv fn counterbore_path() -> Vec<P> {
+    let floor_corner = mk_seg("line", 22.0, -10.0)
+    floor_corner.fillet_mm = .Some(1.0)
+    let p = mk_prof([
+        mk_seg("start", 22.0, 0.0),
+        floor_corner,
+        mk_seg("line", 18.0, -10.0),
+        mk_seg("line", 18.0, -32.0),
+        mk_seg("line", 14.0, -32.0),
+    ])
+    let e = explicit(p)
+    polyline(e.view_of())
+}
+
+test "faces and cylinders are unchanged by nose compensation" {
+    let p = mk_prof([
+        mk_seg("start", 0.0, 0.0),
+        mk_seg("line", 20.0, 0.0),
+        mk_seg("line", 20.0, -30.0),
+    ])
+    let e = explicit(p)
+    let .Some(res) = nose_compensated(e.view_of(), 0.4) else {
+        assert false
+        return
+    }
+    let start = res.0
+    let moves = res.1
+    assert start.z.abs() < 1e-9 && (start.r + 0.4).abs() < 1e-9
+    let last = moves[moves.len() - 1].to
+    assert (last.r - 10.0).abs() < 1e-9 && (last.z + 30.4).abs() < 1e-9
+    let face_end = moves[0].to
+    assert face_end.z.abs() < 1e-9 && (face_end.r - 9.6).abs() < 1e-9
+}
+
+test "chamfer modifier is cut and tip path is offset off it" {
+    let corner = mk_seg("line", 20.0, 0.0)
+    corner.chamfer_mm = .Some(1.0)
+    let p = mk_prof([
+        mk_seg("start", 0.0, 0.0),
+        corner,
+        mk_seg("line", 20.0, -30.0),
+    ])
+    let e = explicit(p)
+    assert e.len() == 3
+    assert (e[1].a.r - 9.0).abs() < 1e-9 && (e[1].b.z + 1.0).abs() < 1e-9
+    let nr = 0.4
+    let .Some(res) = nose_compensated(e.view_of(), nr) else {
+        assert false
+        return
+    }
+    let moves = res.1
+    let found = false
+    let chamfer_tip = P {}
+    for m in moves {
+        if m.to.z < -0.01 && m.to.z > -1.0 {
+            chamfer_tip = m.to
+            found = true
+            break
+        }
+    }
+    assert found
+    let sqrt2: f64 = 2.0f64.sqrt()
+    let dist = (chamfer_tip.z + chamfer_tip.r - 9.0) / sqrt2
+    assert (dist + (sqrt2 - 1.0) * nr).abs() < 1e-6
+}
+
+test "fillet modifier becomes a tangent arc" {
+    let corner = mk_seg("line", 12.0, -20.0)
+    corner.fillet_mm = .Some(0.5)
+    let p = mk_prof([
+        mk_seg("start", 12.0, 0.0),
+        corner,
+        mk_seg("line", 16.0, -20.0),
+    ])
+    let e = explicit(p)
+    let .Some(arc) = e[1].arc else {
+        assert false
+        return
+    }
+    assert (arc.radius - 0.5).abs() < 1e-9 && arc.cw
+    assert (arc.center.z + 19.5).abs() < 1e-9 && (arc.center.r - 6.5).abs() < 1e-9
+}
+
+test "boring pass stops where bore steps down" {
+    let path = counterbore_path()
+    let .Some(r1) = bore_reach(path.view_of(), 17.7 / 2.0 + 0.15) else {
+        assert false
+        return
+    }
+    assert (r1 + 32.0).abs() < 1e-9
+    let .Some(r2) = bore_reach(path.view_of(), 19.7 / 2.0 + 0.15) else {
+        assert false
+        return
+    }
+    assert (r2 + 10.0).abs() < 1e-9
+    let .Some(r3) = bore_reach(path.view_of(), 21.7 / 2.0 + 0.15) else {
+        assert false
+        return
+    }
+    assert (r3 + 9.0).abs() < 1e-9
+    assert bore_reach(path.view_of(), 11.5).is_none()
+
+    let with_lead: Vec<P> = [P { z: 0.0, r: 7.0 }]
+    for pt in path {
+        with_lead.push(pt)
+    }
+    let .Some(r4) = bore_reach(with_lead.view_of(), 19.7 / 2.0 + 0.15) else {
+        assert false
+        return
+    }
+    assert (r4 + 10.0).abs() < 1e-9
+}
+
+test "rough boring takes a pass at each diameter of the bore" {
+    let path = counterbore_path()
+    let passes = bore_pass_diameters(path.view_of(), 14.0, 21.7, 1.0, 0.3)
+    assert passes.len() == 4
+    assert (passes[0] - 16.0).abs() < 1e-9
+    assert (passes[1] - 17.7).abs() < 1e-9
+    assert (passes[2] - 19.7).abs() < 1e-9
+    assert (passes[3] - 21.7).abs() < 1e-9
+
+    let plain = mk_prof([
+        mk_seg("start", 18.0, 0.0),
+        mk_seg("line", 18.0, -32.0),
+        mk_seg("line", 14.0, -32.0),
+    ])
+    let pe = explicit(plain)
+    let pp = polyline(pe.view_of())
+    let plain_passes = bore_pass_diameters(pp.view_of(), 14.0, 17.7, 1.0, 0.3)
+    assert plain_passes.len() == 2
+    assert (plain_passes[0] - 16.0).abs() < 1e-9
+    assert (plain_passes[1] - 17.7).abs() < 1e-9
+}
+
+test "curve fitting converts sampled quarter arc and spline into compact segments" {
+    // Sample a quarter-circle arc of radius 10 around (0, 0) from (0, 10) to (-10, 0)
+    let pts: Vec<P> = []
+    for k in 0..=20 {
+        let th = std.f64.HALF_PI + std.f64.HALF_PI * k.to_f64() / 20.0
+        pts.push(P { z: 10.0 * th.cos(), r: 10.0 * th.sin() })
+    }
+    let segs = fit_curve_to_profile_segs(pts.view_of(), 0.01)
+    assert segs.len() == 1
+    assert segs[0].kind == "arc"
+    let .Some(rad) = segs[0].radius_mm else {
+        assert false
+        return
+    }
+    assert (rad - 10.0).abs() < 0.02
+
+    let wps: Vec<P> = [
+        P { z: 0.0, r: 10.0 },
+        P { z: -10.0, r: 14.0 },
+        P { z: -20.0, r: 16.0 },
+        P { z: -30.0, r: 20.0 },
+    ]
+    let spline = sample_catmull_rom_zr(wps.view_of(), 0.02)
+    assert spline.len() > 4
+    let ell_opt = sample_ellipse_zr(P { z: 0.0, r: 10.0 }, P { z: -15.0, r: 20.0 }, 10.0, 15.0, true, 0.02)
+    assert ell_opt.is_some()
+}

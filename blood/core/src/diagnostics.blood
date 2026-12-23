@@ -1,0 +1,334 @@
+/// Structured diagnostics and validation reports for ClearNC v1.
+namespace clearnc_core.diagnostics
+
+/// Diagnostic severity level (`error`, `warning`, `info`).
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Severity {
+    Error,
+    Warning,
+    Info,
+}
+
+/// 1-based line and column location in ClearNC source.
+@derive(Copy, Eq, Hash, Default, Show, std.Json)
+pub struct SourceSpan {
+    pub line: u64 = 0,
+    pub column: u64 = 0,
+}
+
+pub fn SourceSpan.new(line: u64, column: u64) -> SourceSpan {
+    SourceSpan { line, column }
+}
+
+/// Geometric clearance angle callout rendered on a lathe insert clash overlay.
+@derive(Eq, Show, std.Json)
+pub struct DiagnosticAngleCue {
+    pub origin_rz: Vec<f64>,
+    pub edge_end_rz: Vec<f64>,
+    pub ref_end_rz: Vec<f64>,
+    pub clearance_deg: f64,
+    pub wall_deg: f64,
+    pub overlap_mm: f64,
+    pub label: str,
+}
+
+/// Optional 2D/3D spatial anchor + overlay geometry for visualizing a diagnostic on the workpiece.
+@derive(Default, Eq, Show, std.Json)
+pub struct DiagnosticLocation {
+    @std.Json(omit_empty: true)
+    pub setup_index: Option<u64> = .None,
+    pub x: f64 = 0.0,
+    pub y: f64 = 0.0,
+    pub z: f64 = 0.0,
+    @std.Json(omit_empty: true)
+    pub dia: Option<f64> = .None,
+    @std.Json(omit_empty: true)
+    pub kind: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub overlay_kind: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub short_label: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub wedge_rz: Option<Vec<Vec<f64>>> = .None,
+    @std.Json(omit_empty: true)
+    pub profile_rz: Option<Vec<Vec<f64>>> = .None,
+    @std.Json(omit_empty: true)
+    pub angle_cue: Option<DiagnosticAngleCue> = .None,
+    @std.Json(omit_empty: true)
+    pub radius_mm: Option<f64> = .None,
+    @std.Json(omit_empty: true)
+    pub z_span: Option<Vec<f64>> = .None,
+    @std.Json(omit_empty: true)
+    pub jaw_height_mm: Option<f64> = .None,
+    @std.Json(omit_empty: true)
+    pub solid_grip_mm: Option<f64> = .None,
+    @std.Json(omit_empty: true)
+    pub contact_pct: Option<f64> = .None,
+}
+
+/// Classifies a `Severity.Warning` diagnostic into `"high"` or `"advisory"`.
+pub fn classify_warning_risk_tier(code: str, rule: str) -> str {
+    match rule {
+        "mill_vise_shallow_grip_overhang"
+        | "mill_spindle_overload"
+        | "mill_coupled_load_excessive"
+        | "mill_chatter_deflection"
+        | "lathe_insufficient_chuck_grip"
+        | "lathe_chatter_deflection_risk"
+        | "lathe_tailstock_unretracted"
+        | "tap_tight_bottom_clearance"
+        | "mill_shank_rubbing_warning"
+        | "mill_non_jaw_side_parallels_clearance"
+        | "sim_insufficient_vise_grip"
+        | "sim_unplanned_engagement_spike"
+        | "clamp_over_unsupported_air"
+        | "workpiece_overhang_chatter"
+        | "mill_sibling_boss_clearance" => return "high",
+        _ => {}
+    }
+    match code {
+        "CNC-SIM01" | "CNC-SIM02" | "CNC-SIM03" | "CNC-SIM04" | "CNC-SIM05" | "CNC-SIM06"
+        | "CNC-M03" | "CNC-M04" | "CNC-M05" | "CNC-M07" | "CNC-M09" | "CNC-M11" | "CNC-M12"
+        | "CNC-M21" | "CNC-M22"
+        | "CNC-L11" | "CNC-L12" | "CNC-L13" | "CNC-L14" | "CNC-L15" | "CNC-L16" | "CNC-L22"
+        | "CNC-5X03" | "CNC-5X05" | "CNC-5X07" | "CNC-5X09" | "CNC-5X11" | "CNC-5X12" => "high",
+        _ => "advisory",
+    }
+}
+
+/// One structured validation, compilation, simulation, or verification diagnostic.
+@derive(Eq, Show, std.Json)
+pub struct Diagnostic {
+    pub code: str,
+    pub severity: Severity,
+    pub rule: str,
+    pub message: str,
+    pub span: Option<SourceSpan> = .None,
+    pub setup: Option<str> = .None,
+    pub step: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub setup_index: Option<u64> = .None,
+    @std.Json(omit_empty: true)
+    pub step_index: Option<u64> = .None,
+    @std.Json(omit_empty: true)
+    pub stage_name: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub risk_tier: Option<str> = .None,
+    pub hint: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub location: Option<DiagnosticLocation> = .None,
+}
+
+pub fn Diagnostic.format_human(d: Diagnostic) -> str {
+    let loc = match d.span {
+        .Some(s) => "line ${s.line}:${s.column}",
+        .None => "global",
+    }
+    let ctx = match (d.setup, d.step) {
+        (.Some(su), .Some(st)) => " [${su} -> ${st}]",
+        (.Some(su), .None) => " [${su}]",
+        (.None, .Some(st)) => " [${st}]",
+        (.None, .None) => "",
+    }
+    let sev = match d.severity {
+        .Error => "ERROR",
+        .Warning => "WARNING",
+        .Info => "INFO",
+    }
+    let out: str = "[${sev} ${d.code}] (${loc})${ctx}: ${d.message}"
+    if d.hint is .Some(h) {
+        out.push("\n  Hint: ${h}")
+    }
+    out
+}
+
+/// Collection of diagnostics produced by parsing, expansion, validation, or verification.
+@derive(Default, Eq, Show, std.Json)
+pub struct ValidationReport {
+    pub diagnostics: Vec<Diagnostic> = [],
+}
+
+pub fn ValidationReport.new() -> ValidationReport {
+    ValidationReport { diagnostics: [] }
+}
+
+pub fn ValidationReport.ok(r: ValidationReport) -> bool {
+    for d in r.diagnostics {
+        if d.severity == .Error { return false }
+    }
+    true
+}
+
+pub fn ValidationReport.error_count(r: ValidationReport) -> u64 {
+    let count: u64 = 0
+    for d in r.diagnostics {
+        if d.severity == .Error { count += 1 }
+    }
+    count
+}
+
+pub fn ValidationReport.warning_count(r: ValidationReport) -> u64 {
+    let count: u64 = 0
+    for d in r.diagnostics {
+        if d.severity == .Warning { count += 1 }
+    }
+    count
+}
+
+pub fn ValidationReport.info_count(r: ValidationReport) -> u64 {
+    let count: u64 = 0
+    for d in r.diagnostics {
+        if d.severity == .Info { count += 1 }
+    }
+    count
+}
+
+priv fn span_line(span: Option<SourceSpan>) -> Option<u64> {
+    match span {
+        .Some(s) => .Some(s.line),
+        .None => .None,
+    }
+}
+
+priv fn has_duplicate(
+    diags: [Diagnostic],
+    severity: Severity,
+    code: str,
+    rule: str,
+    message: str,
+    line: Option<u64>,
+    setup: Option<str>,
+) -> bool {
+    for d in diags {
+        if d.severity == severity
+            && d.code == code
+            && d.rule == rule
+            && d.message == message
+            && span_line(d.span) == line
+            && d.setup == setup
+        {
+            return true
+        }
+    }
+    false
+}
+
+pub fn ValidationReport.add_error(
+    mut r: ValidationReport,
+    code: str,
+    rule: str,
+    message: str,
+    span: Option<SourceSpan>,
+    setup: Option<str>,
+    step: Option<str>,
+    hint: Option<str>,
+) {
+    r.diagnostics.push(Diagnostic {
+        code: code.clone(),
+        severity: .Error,
+        rule: rule.clone(),
+        message: message.clone(),
+        span,
+        setup: setup.clone(),
+        step: step.clone(),
+        hint: hint.clone(),
+    })
+}
+
+pub fn ValidationReport.add_warning(
+    mut r: ValidationReport,
+    code: str,
+    rule: str,
+    message: str,
+    span: Option<SourceSpan>,
+    setup: Option<str>,
+    step: Option<str>,
+    hint: Option<str>,
+) {
+    if has_duplicate(r.diagnostics.view_of(), .Warning, code, rule, message, span_line(span), setup) {
+        return
+    }
+    let tier = classify_warning_risk_tier(code, rule)
+    r.diagnostics.push(Diagnostic {
+        code: code.clone(),
+        severity: .Warning,
+        rule: rule.clone(),
+        message: message.clone(),
+        span,
+        setup: setup.clone(),
+        step: step.clone(),
+        risk_tier: .Some(tier),
+        hint: hint.clone(),
+    })
+}
+
+pub fn ValidationReport.add_info(
+    mut r: ValidationReport,
+    code: str,
+    rule: str,
+    message: str,
+    span: Option<SourceSpan>,
+    setup: Option<str>,
+    step: Option<str>,
+    hint: Option<str>,
+) {
+    if has_duplicate(r.diagnostics.view_of(), .Info, code, rule, message, span_line(span), setup) {
+        return
+    }
+    r.diagnostics.push(Diagnostic {
+        code: code.clone(),
+        severity: .Info,
+        rule: rule.clone(),
+        message: message.clone(),
+        span,
+        setup: setup.clone(),
+        step: step.clone(),
+        hint: hint.clone(),
+    })
+}
+
+/// Attaches a 2D/3D spatial anchor to the most recently added diagnostic.
+pub fn ValidationReport.attach_last_location(mut r: ValidationReport, move loc: DiagnosticLocation) {
+    let n = r.diagnostics.len()
+    if n > 0 {
+        r.diagnostics[n - 1].location = .Some(move loc)
+    }
+}
+
+/// Attaches 1-based setup/step indices and optional stage name to the most recently added diagnostic.
+pub fn ValidationReport.attach_last_hierarchy(
+    mut r: ValidationReport,
+    setup_index: Option<u64>,
+    step_index: Option<u64>,
+    stage_name: Option<str>,
+) {
+    let n = r.diagnostics.len()
+    if n > 0 {
+        if setup_index is .Some(si) {
+            r.diagnostics[n - 1].setup_index = .Some(si)
+        }
+        if step_index is .Some(sti) {
+            r.diagnostics[n - 1].step_index = .Some(sti)
+        }
+        if stage_name is .Some(sn) {
+            r.diagnostics[n - 1].stage_name = .Some(sn.clone())
+        }
+    }
+}
+
+pub fn ValidationReport.format_human(r: ValidationReport) -> str {
+    if r.diagnostics.is_empty() {
+        return "OK: ClearNC validation passed with 0 errors and 0 warnings."
+    }
+    let header = if r.ok() {
+        "PASS (${r.warning_count()} warning(s))"
+    } else {
+        "FAILED (${r.error_count()} error(s), ${r.warning_count()} warning(s))"
+    }
+    let lines: Vec<str> = [header]
+    for d in r.diagnostics {
+        lines.push(d.format_human())
+    }
+    std.text.join(lines, "\n")
+}

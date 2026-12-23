@@ -1,0 +1,591 @@
+/// True 2D Stock-Aware Rest Machining Engine (`RestStock2D`).
+/// Tracks the exact 2D swept-circle union of material removed by prior milling
+/// operations per Z-interval, infers `from_tool` automatically, and clips rest
+/// passes against remaining uncut stock to eliminate air-cutting.
+namespace clearnc_core.rest_stock2d
+
+pub const Z_COVER_TOL_MM: f64 = 0.01
+pub const DEFAULT_SKIN_TOL_MM: f64 = 0.04
+
+/// A 2D path segment (line or circular arc) in setup coordinates.
+@derive(Copy, Eq, Show)
+pub enum RestSeg2D {
+    Line { to_x: f64, to_y: f64 },
+    Arc { to_x: f64, to_y: f64, cx: f64, cy: f64, ccw: bool },
+}
+
+/// A 2D open or closed toolpath curve in setup coordinates.
+@derive(Eq, Show)
+pub struct RestPath2D {
+    pub start_x: f64,
+    pub start_y: f64,
+    pub segs: Vec<RestSeg2D> = [],
+}
+
+/// Computes `(radius, start_angle_rad, signed_sweep_rad)` for an XY arc.
+pub fn arc_angles(
+    fx: f64,
+    fy: f64,
+    cx: f64,
+    cy: f64,
+    tx: f64,
+    ty: f64,
+    ccw: bool,
+) -> (f64, f64, f64) {
+    let r = (fx - cx).hypot(fy - cy)
+    let a0 = (fy - cy).atan2(fx - cx)
+    let a1 = (ty - cy).atan2(tx - cx)
+    let sweep = if ccw {
+        let d = (a1 - a0).rem_euclid(std.f64.TAU)
+        if d.abs() < 1e-9 && (fx - tx).hypot(fy - ty) < 1e-4 { std.f64.TAU } else { d }
+    } else {
+        let d = -((a0 - a1).rem_euclid(std.f64.TAU))
+        if d.abs() < 1e-9 && (fx - tx).hypot(fy - ty) < 1e-4 { -std.f64.TAU } else { d }
+    }
+    (r, a0, sweep)
+}
+
+pub fn RestSeg2D.end_xy(s: RestSeg2D) -> (f64, f64) {
+    match s {
+        .Line { to_x, to_y } => (to_x, to_y),
+        .Arc { to_x, to_y, cx: _, cy: _, ccw: _ } => (to_x, to_y),
+    }
+}
+
+pub fn RestSeg2D.length(s: RestSeg2D, fx: f64, fy: f64) -> f64 {
+    match s {
+        .Line { to_x, to_y } => (to_x - fx).hypot(to_y - fy),
+        .Arc { to_x, to_y, cx, cy, ccw } => {
+            let (r, _, sw) = arc_angles(fx, fy, cx, cy, to_x, to_y, ccw)
+            r * sw.abs()
+        }
+    }
+}
+
+pub fn RestSeg2D.point_at(s: RestSeg2D, fx: f64, fy: f64, t_raw: f64) -> (f64, f64) {
+    let t = t_raw.clamp(0.0, 1.0)
+    match s {
+        .Line { to_x, to_y } => (fx + (to_x - fx) * t, fy + (to_y - fy) * t),
+        .Arc { to_x, to_y, cx, cy, ccw } => {
+            let (r, a0, sw) = arc_angles(fx, fy, cx, cy, to_x, to_y, ccw)
+            let a = a0 + sw * t
+            (cx + r * a.cos(), cy + r * a.sin())
+        }
+    }
+}
+
+pub fn RestPath2D.end_xy(p: RestPath2D) -> (f64, f64) {
+    let n = p.segs.len()
+    if n == 0 { (p.start_x, p.start_y) } else { p.segs[n - 1].end_xy() }
+}
+
+pub fn RestPath2D.is_closed(p: RestPath2D) -> bool {
+    if p.segs.is_empty() { return false }
+    let ep = p.end_xy()
+    (ep.0 - p.start_x).hypot(ep.1 - p.start_y) < 1e-3
+}
+
+pub fn RestPath2D.total_length(p: RestPath2D) -> f64 {
+    let cx = p.start_x
+    let cy = p.start_y
+    let total: f64 = 0.0
+    for s in p.segs {
+        total += s.length(cx, cy)
+        let ep = s.end_xy()
+        cx = ep.0
+        cy = ep.1
+    }
+    total
+}
+
+pub fn RestPath2D.bbox(p: RestPath2D) -> (f64, f64, f64, f64) {
+    let x0 = p.start_x
+    let x1 = p.start_x
+    let y0 = p.start_y
+    let y1 = p.start_y
+    let cx = p.start_x
+    let cy = p.start_y
+    for s in p.segs {
+        match s {
+            .Line { to_x, to_y } => {
+                if to_x < x0 { x0 = to_x }
+                if to_x > x1 { x1 = to_x }
+                if to_y < y0 { y0 = to_y }
+                if to_y > y1 { y1 = to_y }
+                cx = to_x
+                cy = to_y
+            }
+            .Arc { to_x, to_y, cx: acx, cy: acy, ccw } => {
+                let (r, _, _) = arc_angles(cx, cy, acx, acy, to_x, to_y, ccw)
+                if acx - r < x0 { x0 = acx - r }
+                if acx + r > x1 { x1 = acx + r }
+                if acy - r < y0 { y0 = acy - r }
+                if acy + r > y1 { y1 = acy + r }
+                cx = to_x
+                cy = to_y
+            }
+        }
+    }
+    (x0, x1, y0, y1)
+}
+
+/// An exact 2D swept-circle primitive cleared by a prior cutting move.
+@derive(Copy, Eq, Show)
+pub enum ClearedShape {
+    Disk { cx: f64, cy: f64, r: f64 },
+    Capsule { ax: f64, ay: f64, bx: f64, by: f64, r: f64 },
+    ArcCapsule { cx: f64, cy: f64, r_arc: f64, a0: f64, sweep: f64, r: f64 },
+}
+
+priv fn point_seg_dist(qx: f64, qy: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+    let dx = bx - ax
+    let dy = by - ay
+    let l2 = dx * dx + dy * dy
+    if l2 <= 1e-12 {
+        return (qx - ax).hypot(qy - ay)
+    }
+    let t = (((qx - ax) * dx + (qy - ay) * dy) / l2).clamp(0.0, 1.0)
+    (qx - (ax + t * dx)).hypot(qy - (ay + t * dy))
+}
+
+priv fn point_arc_dist(
+    qx: f64,
+    qy: f64,
+    cx: f64,
+    cy: f64,
+    r_arc: f64,
+    a0: f64,
+    sweep: f64,
+) -> f64 {
+    let ang = (qy - cy).atan2(qx - cx)
+    let on_arc = if sweep.abs() >= std.f64.TAU - 1e-5 {
+        true
+    } else if sweep >= 0.0 {
+        (ang - a0).rem_euclid(std.f64.TAU) <= sweep + 1e-6
+    } else {
+        (a0 - ang).rem_euclid(std.f64.TAU) <= -sweep + 1e-6
+    }
+    if on_arc {
+        ((qx - cx).hypot(qy - cy) - r_arc).abs()
+    } else {
+        let p0x = cx + r_arc * a0.cos()
+        let p0y = cy + r_arc * a0.sin()
+        let a1 = a0 + sweep
+        let p1x = cx + r_arc * a1.cos()
+        let p1y = cy + r_arc * a1.sin()
+        (qx - p0x).hypot(qy - p0y).min((qx - p1x).hypot(qy - p1y))
+    }
+}
+
+pub fn ClearedShape.bbox(s: ClearedShape) -> (f64, f64, f64, f64) {
+    match s {
+        .Disk { cx, cy, r } => (cx - r, cx + r, cy - r, cy + r),
+        .Capsule { ax, ay, bx, by, r } => (
+            ax.min(bx) - r,
+            ax.max(bx) + r,
+            ay.min(by) - r,
+            ay.max(by) + r,
+        ),
+        .ArcCapsule { cx, cy, r_arc, a0: _, sweep: _, r } => {
+            let ext = r_arc + r
+            (cx - ext, cx + ext, cy - ext, cy + ext)
+        }
+    }
+}
+
+/// Signed distance inside the cleared primitive (`> 0` inside air, `< 0` outside in uncut stock).
+pub fn ClearedShape.cleared_margin(s: ClearedShape, qx: f64, qy: f64) -> f64 {
+    match s {
+        .Disk { cx, cy, r } => r - (qx - cx).hypot(qy - cy),
+        .Capsule { ax, ay, bx, by, r } => r - point_seg_dist(qx, qy, ax, ay, bx, by),
+        .ArcCapsule { cx, cy, r_arc, a0, sweep, r } => {
+            r - point_arc_dist(qx, qy, cx, cy, r_arc, a0, sweep)
+        }
+    }
+}
+
+/// A cleared 2D region valid over `[z_bottom, z_top]`.
+@derive(Eq, Show)
+pub struct ClearedRecord {
+    pub shape: ClearedShape,
+    pub z_top: f64,
+    pub z_bottom: f64,
+    pub x_min: f64,
+    pub x_max: f64,
+    pub y_min: f64,
+    pub y_max: f64,
+}
+
+pub fn ClearedRecord.new(shape: ClearedShape, z_top: f64, z_bottom: f64) -> ClearedRecord {
+    let b = shape.bbox()
+    ClearedRecord {
+        shape,
+        z_top: z_top.max(z_bottom),
+        z_bottom: z_bottom.min(z_top),
+        x_min: b.0,
+        x_max: b.1,
+        y_min: b.2,
+        y_max: b.3,
+    }
+}
+
+/// Quantized 2D affine transform signature for matching prior roughing operations.
+@derive(Copy, Eq, Show)
+pub struct TransformSig {
+    pub a: i64,
+    pub b: i64,
+    pub c: i64,
+    pub d: i64,
+    pub tx: i64,
+    pub ty: i64,
+}
+
+pub fn transform_signature(tf: clearnc_core.ir.Transform2D) -> TransformSig {
+    TransformSig {
+        a: (tf.a * 1000.0).round().to_i64(),
+        b: (tf.b * 1000.0).round().to_i64(),
+        c: (tf.c * 1000.0).round().to_i64(),
+        d: (tf.d * 1000.0).round().to_i64(),
+        tx: (tf.tx * 1000.0).round().to_i64(),
+        ty: (tf.ty * 1000.0).round().to_i64(),
+    }
+}
+
+/// Metadata for a prior roughing / clearing operation recorded in the setup.
+@derive(Eq, Show)
+pub struct PriorRoughOp {
+    pub op_kind: str,
+    pub boundary: str,
+    pub tool_name: str,
+    pub tool_dia: f64,
+    pub z_top: f64,
+    pub z_bottom: f64,
+    pub leave_wall: f64,
+    pub transform_sig: TransformSig,
+}
+
+/// Filtered subset of cleared records active at a single Z slice.
+@derive(Eq, Show)
+pub struct RestSlice2D {
+    pub records: Vec<ClearedRecord> = [],
+}
+
+pub fn RestSlice2D.is_empty(s: RestSlice2D) -> bool {
+    s.records.is_empty()
+}
+
+/// Maximum cleared margin of point `(qx, qy)` across all records in this Z slice.
+/// Returns `> 0` if inside cleared air, `< 0` if in uncut stock.
+pub fn RestSlice2D.max_cleared_margin(s: RestSlice2D, qx: f64, qy: f64) -> f64 {
+    let best = std.f64.NEG_INFINITY
+    for rec in s.records {
+        if qx < rec.x_min - 50.0 || qx > rec.x_max + 50.0 || qy < rec.y_min - 50.0 || qy > rec.y_max + 50.0 {
+            continue
+        }
+        let m = rec.shape.cleared_margin(qx, qy)
+        if m > best { best = m }
+    }
+    best
+}
+
+/// Estimates uncut stock depth (mm) touched by a disk of radius `cutter_r` centered at `(cx, cy)`.
+/// Returns `0.0` when the entire cutter disk lies strictly inside previously cleared air
+/// (within `skin_tol` mm).
+pub fn RestSlice2D.uncut_stock_at_cutter(
+    s: RestSlice2D,
+    cx: f64,
+    cy: f64,
+    cutter_r: f64,
+    skin_tol: f64,
+) -> f64 {
+    if s.records.is_empty() {
+        return cutter_r * 2.0
+    }
+    // Fast path: if center has cleared margin >= cutter_r - skin_tol, entire disk is inside one record!
+    let center_m = s.max_cleared_margin(cx, cy)
+    if center_m >= cutter_r - skin_tol {
+        return 0.0
+    }
+    // Sample 16 perimeter points + center to detect remaining uncut stock accurately.
+    let max_uncut: f64 = if center_m < -skin_tol { -center_m } else { 0.0 }
+    for k in 0..16u64 {
+        let a = std.f64.TAU * k.to_f64() / 16.0
+        let px = cx + cutter_r * a.cos()
+        let py = cy + cutter_r * a.sin()
+        let pm = s.max_cleared_margin(px, py)
+        if pm < -skin_tol {
+            let depth = -pm
+            if depth > max_uncut { max_uncut = depth }
+        }
+    }
+    max_uncut
+}
+
+/// Per-setup 2D Remaining-Stock Tracker (`RestStock2D`).
+@derive(Default, Eq, Show)
+pub struct RestStock2D {
+    pub records: Vec<ClearedRecord> = [],
+    pub prior_roughs: Vec<PriorRoughOp> = [],
+}
+
+pub fn RestStock2D.new() -> RestStock2D {
+    RestStock2D {}
+}
+
+pub fn RestStock2D.has_records_near(
+    rs: RestStock2D,
+    x_min: f64,
+    x_max: f64,
+    y_min: f64,
+    y_max: f64,
+    pad: f64,
+) -> bool {
+    for rec in rs.records {
+        if rec.x_max >= x_min - pad
+            && rec.x_min <= x_max + pad
+            && rec.y_max >= y_min - pad
+            && rec.y_min <= y_max + pad
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Extracts all cleared records overlapping `z_eval` and `bbox` padded by `pad`.
+pub fn RestStock2D.slice_at_z(
+    rs: RestStock2D,
+    z_eval: f64,
+    x_min: f64,
+    x_max: f64,
+    y_min: f64,
+    y_max: f64,
+    pad: f64,
+) -> RestSlice2D {
+    let out: Vec<ClearedRecord> = []
+    for rec in rs.records {
+        if rec.z_bottom <= z_eval + Z_COVER_TOL_MM && rec.z_top >= z_eval - Z_COVER_TOL_MM {
+            if rec.x_max >= x_min - pad
+                && rec.x_min <= x_max + pad
+                && rec.y_max >= y_min - pad
+                && rec.y_min <= y_max + pad
+            {
+                out.push(rec.clone())
+            }
+        }
+    }
+    RestSlice2D { records: out }
+}
+
+/// Infers the most recent larger prior roughing tool on `boundary` matching `sig`.
+pub fn RestStock2D.infer_from_tool(
+    rs: RestStock2D,
+    boundary: str,
+    cur_tool_dia: f64,
+    sig: TransformSig,
+) -> Option<PriorRoughOp> {
+    let k = rs.prior_roughs.len()
+    while k > 0 {
+        k -= 1
+        let pr = rs.prior_roughs[k]
+        if pr.boundary == boundary && pr.transform_sig == sig && pr.tool_dia > cur_tool_dia + 0.05 {
+            return .Some(pr.clone())
+        }
+    }
+    .None
+}
+
+priv fn eval_qty_or(fields: Map<str, clearnc_core.ir.EvalVal>, key: str, fallback: f64) -> f64 {
+    if fields.get_view(key) is .Some(v) {
+        if v.as_f64() is .Some(x) { return x }
+    }
+    fallback
+}
+
+priv fn eval_str_opt(fields: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<str> {
+    if fields.get_view(key) is .Some(v) {
+        return v.as_str()
+    }
+    .None
+}
+
+/// Records swept-circle cleared regions from an operation's emitted moves.
+pub fn RestStock2D.record_op_moves(
+    mut rs: RestStock2D,
+    op: clearnc_core.ir.ExpandedOp,
+    tool_name: str,
+    tool_dia: f64,
+    op_moves: [clearnc_core.ir.Move],
+    init_x: f64,
+    init_y: f64,
+    init_z: f64,
+) {
+    if tool_dia <= 1e-4 { return }
+    // Conical spot_drill / countersink ops do not clear a full-diameter flat cavity.
+    if op.kind == "spot_drill" || op.kind == "countersink" || op.kind == "tap" { return }
+    let r = tool_dia * 0.5
+    let op_z_top = eval_qty_or(op.fields, "z_top", 0.0) + op.transform.dz
+
+    let is_pocket_like = op.kind == "pocket"
+        || op.kind == "rest_pocket"
+        || op.kind == "profile_inside"
+        || op.kind == "slot"
+        || op.kind == "level_rough"
+    if is_pocket_like {
+        let bname_opt: Option<str> = match eval_str_opt(op.fields, "boundary") {
+            .Some(n) => .Some(n),
+            .None => eval_str_opt(op.fields, "contour"),
+        }
+        if bname_opt is .Some(bname) {
+            let z_bot = eval_qty_or(op.fields, "z_bottom", op_z_top - eval_qty_or(op.fields, "depth", 10.0).abs())
+            let leave_w = eval_qty_or(op.fields, "leave_wall", 0.0).max(0.0)
+            rs.prior_roughs.push(PriorRoughOp {
+                op_kind: op.kind.clone(),
+                boundary: bname,
+                tool_name: tool_name.clone(),
+                tool_dia,
+                z_top: op_z_top,
+                z_bottom: z_bot,
+                leave_wall: leave_w,
+                transform_sig: transform_signature(op.transform),
+            })
+        }
+    }
+
+    let cur_x = init_x
+    let cur_y = init_y
+    let cur_z = init_z
+    for mv in op_moves {
+        let nx = mv.x ?? cur_x
+        let ny = mv.y ?? cur_y
+        let nz = mv.z ?? cur_z
+        match mv.kind {
+            "linear" => {
+                let xy_len = (nx - cur_x).hypot(ny - cur_y)
+                let z_hi = op_z_top.max(cur_z).max(nz)
+                let z_lo = cur_z.min(nz)
+                if z_lo < op_z_top + 0.05 {
+                    if xy_len > 1e-4 {
+                        rs.records.push(ClearedRecord.new(
+                            .Capsule { ax: cur_x, ay: cur_y, bx: nx, by: ny, r },
+                            z_hi,
+                            cur_z.max(nz).min(op_z_top),
+                        ))
+                    } else {
+                        rs.records.push(ClearedRecord.new(
+                            .Disk { cx: nx, cy: ny, r },
+                            z_hi,
+                            nz,
+                        ))
+                    }
+                }
+            }
+            "arc_cw" | "arc_ccw" => {
+                let ccw = mv.kind == "arc_ccw"
+                let acx = cur_x + (mv.i ?? 0.0)
+                let acy = cur_y + (mv.j ?? 0.0)
+                let (r_arc, a0, sw) = arc_angles(cur_x, cur_y, acx, acy, nx, ny, ccw)
+                if r_arc > 1e-5 {
+                    let z_hi = op_z_top.max(cur_z).max(nz)
+                    let z_bot_arc = cur_z.max(nz)
+                    if z_bot_arc < op_z_top + 0.05 {
+                        rs.records.push(ClearedRecord.new(
+                            .ArcCapsule { cx: acx, cy: acy, r_arc, a0, sweep: sw, r },
+                            z_hi,
+                            z_bot_arc,
+                        ))
+                    }
+                }
+            }
+            "cycle_drill" | "cycle_peck" | "cycle_bore" | "cycle_ream" => {
+                if mv.z is .Some(zb) {
+                    let z_hi = mv.meta.r_plane_mm ?? op_z_top
+                    rs.records.push(ClearedRecord.new(
+                        .Disk { cx: nx, cy: ny, r },
+                        z_hi,
+                        zb,
+                    ))
+                }
+            }
+            _ => {}
+        }
+        cur_x = nx
+        cur_y = ny
+        cur_z = nz
+    }
+}
+
+/// Clips a `RestPath2D` against `slice`, returning only sub-paths where the cutter
+/// of radius `cutter_r` encounters uncut stock (`> skin_tol` mm) — eliminating air cuts.
+pub fn clip_path_to_uncut(
+    path: RestPath2D,
+    slice: RestSlice2D,
+    cutter_r: f64,
+    skin_tol: f64,
+    sample_step_mm: f64,
+) -> Vec<RestPath2D> {
+    if path.segs.is_empty() { return [] }
+    if slice.is_empty() { return [path.clone()] }
+
+    let step = sample_step_mm.clamp(0.25, 4.0)
+    let out: Vec<RestPath2D> = []
+    let cur_x = path.start_x
+    let cur_y = path.start_y
+
+    let building = false
+    let active_start_x: f64 = 0.0
+    let active_start_y: f64 = 0.0
+    let active_segs: Vec<RestSeg2D> = []
+
+    for seg in path.segs {
+        let len = seg.length(cur_x, cur_y)
+        let raw_n = (len / step).ceil().to_u64()
+        let n_sub = if raw_n < 1 { 1 } else if raw_n > 64 { 64 } else { raw_n }
+        for k in 0..n_sub {
+            let t0 = k.to_f64() / n_sub.to_f64()
+            let t1 = (k + 1).to_f64() / n_sub.to_f64()
+            let tm = 0.5 * (t0 + t1)
+            let p0 = seg.point_at(cur_x, cur_y, t0)
+            let pm = seg.point_at(cur_x, cur_y, tm)
+            let p1 = seg.point_at(cur_x, cur_y, t1)
+            let engaged = slice.uncut_stock_at_cutter(pm.0, pm.1, cutter_r, skin_tol) > 0.0
+            if engaged {
+                if !building {
+                    active_start_x = p0.0
+                    active_start_y = p0.1
+                    active_segs = []
+                    building = true
+                }
+                match seg {
+                    .Line { to_x: _, to_y: _ } => {
+                        active_segs.push(.Line { to_x: p1.0, to_y: p1.1 })
+                    }
+                    .Arc { to_x: _, to_y: _, cx, cy, ccw } => {
+                        active_segs.push(.Arc { to_x: p1.0, to_y: p1.1, cx, cy, ccw })
+                    }
+                }
+            } else if building {
+                if !active_segs.is_empty() {
+                    out.push(RestPath2D {
+                        start_x: active_start_x,
+                        start_y: active_start_y,
+                        segs: active_segs,
+                    })
+                    active_segs = []
+                }
+                building = false
+            }
+        }
+        let ep = seg.end_xy()
+        cur_x = ep.0
+        cur_y = ep.1
+    }
+    if building && !active_segs.is_empty() {
+        out.push(RestPath2D {
+            start_x: active_start_x,
+            start_y: active_start_y,
+            segs: active_segs,
+        })
+    }
+    out
+}

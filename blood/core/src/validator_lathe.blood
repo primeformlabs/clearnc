@@ -1,0 +1,1173 @@
+/// Compile-time static safety validator for 2-Axis CNC Lathes (`clearnc_core.validator_lathe`).
+///
+/// Enforces ClearNC lathe safety rules `CNC-L01..L30` plus machine spindle/travel limits:
+/// - `CNC-L01`: Constant Surface Speed (`m/min`) requires `safety.max_spindle` (`G50 S..`)
+/// - `CNC-L02`: Safe tool-index position clears stock OD & front face
+/// - `CNC-L03`: Chuck jaw collision (`jaw_face_z + jaw_margin`) and live tailstock collision
+/// - `CNC-L04`: Boring bar fit (`min_bore`, pilot hole/pre-bore required), reach (`max_reach`), bore < OD
+/// - `CNC-L05`: Threading requires fixed RPM (never CSS), valid metric spec, pitch range, ID bore
+/// - `CNC-L06`: `part_off` must be last op, clears chuck jaws, within `tool.max_dia`
+/// - `CNC-L07`: Grooving width >= blade width, depth <= `max_depth`, OD groove > 0 dia
+/// - `CNC-L08`: Axial ops (`drill`/`center_drill`/`tap`/`ream`) fixed RPM, dia < OD, depth <= `max_depth`, tap pilot
+/// - `CNC-L09`: Profile side (`od`/`id`) matches operation (`turn_*` vs `bore_*`), OD doesn't break through bore
+/// - `CNC-L11`: Tailstock engage requires prior `center_drill`, balanced engage/retract
+/// - `CNC-L12`: Slender shaft L/D overhang deflection warning/error without tailstock
+/// - `CNC-L13`: Insufficient chuck `grip_len` and hex bar workholding compatibility
+/// - `CNC-L15`/`CNC-L16`/`CNC-L17`: Tool/op type compatibility, insert DOC/feed sanity
+/// - `CNC-L22`/`CNC-L25`/`CNC-L27`/`CNC-L30`: Workholding kind, ref_edge, comp_mode, locate_datum probe
+namespace clearnc_core.validator_lathe
+
+/// Parses ISO metric thread specification like `"M24x1.5"`, `"M20x1.5-6g"`, or `"M16x2.0"`
+/// into `(major_dia_mm, pitch_mm)`.
+pub fn parse_lathe_thread_spec(spec: str) -> Option<(f64, f64)> {
+    let trimmed = spec.trim()
+    if trimmed.len() < 4 { return .None }
+    let b0 = trimmed.byte(0)
+    if b0 != 'M' && b0 != 'm' { return .None }
+    let x_pos_opt: Option<u64> = for i in 1..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == 'x' || b == 'X' {
+            break .Some(i)
+        }
+    } else {
+        .None
+    }
+    let .Some(x_pos) = x_pos_opt else { return .None }
+    if x_pos <= 1 || x_pos + 1 >= trimmed.len() { return .None }
+    let end_pitch = for i in (x_pos + 1)..trimmed.len() {
+        let b = trimmed.byte(i)
+        let is_num = (b >= '0' && b <= '9') || b == '.'
+        if !is_num { break i }
+    } else {
+        trimmed.len()
+    }
+    if end_pitch <= x_pos + 1 { return .None }
+    let dia_s: view str = trimmed[1..x_pos]
+    let pitch_s: view str = trimmed[(x_pos + 1)..end_pitch]
+    let .Some(dia) = (try std.num.parse_f64(dia_s.to_owned())).ok() else { return .None }
+    let .Some(pitch) = (try std.num.parse_f64(pitch_s.to_owned())).ok() else { return .None }
+    if dia <= 0.0 || pitch <= 0.0 { return .None }
+    .Some((dia, pitch))
+}
+
+/// Parses standard ISO 1832 turning insert designations (e.g. `"CNMG120408"`, `"VNMG160404"`)
+/// into `(included_angle_deg, inscribed_circle_mm)`.
+pub fn parse_iso_insert_ic_mm(code: str) -> Option<(f64, f64)> {
+    let t = code.trim()
+    if t.len() < 6 { return .None }
+    let shape = t.byte(0)
+    let angle_deg: f64 = match shape {
+        'C' | 'c' => 80.0,
+        'D' | 'd' => 55.0,
+        'V' | 'v' => 35.0,
+        'W' | 'w' => 80.0,
+        'T' | 't' => 60.0,
+        'S' | 's' => 90.0,
+        'R' | 'r' => 180.0,
+        _ => return .None,
+    }
+    let sz_s: view str = t[4..6]
+    let .Some(sz_code) = (try std.num.parse_u64(sz_s.to_owned())).ok() else { return .None }
+    let ic_mm: f64 = match shape {
+        'C' | 'c' => if sz_code == 9 { 9.525 } else if sz_code == 12 { 12.7 } else if sz_code == 16 { 15.875 } else { sz_code.to_f64() },
+        'D' | 'd' => if sz_code == 11 { 9.525 } else if sz_code == 15 { 12.7 } else { sz_code.to_f64() * 0.82 },
+        'V' | 'v' => if sz_code == 11 { 6.35 } else if sz_code == 16 { 9.525 } else { sz_code.to_f64() * 0.58 },
+        'W' | 'w' => if sz_code == 6 { 9.525 } else if sz_code == 8 { 12.7 } else { sz_code.to_f64() * 1.5 },
+        'T' | 't' => if sz_code == 11 { 6.35 } else if sz_code == 16 { 9.525 } else if sz_code == 22 { 12.7 } else { sz_code.to_f64() * 0.58 },
+        _ => sz_code.to_f64(),
+    }
+    if ic_mm <= 0.0 { return .None }
+    .Some((angle_deg, ic_mm))
+}
+
+priv fn field_qty(
+    fields: Map<str, clearnc_core.ir.EvalVal>,
+    key: str,
+) -> Option<clearnc_core.units.Quantity> {
+    let .Some(v) = fields.get_view(key) else { return .None }
+    v.as_qty()
+}
+
+priv fn field_f64(fields: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<f64> {
+    let .Some(v) = fields.get_view(key) else { return .None }
+    v.as_f64()
+}
+
+priv fn field_str(fields: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<str> {
+    let .Some(v) = fields.get_view(key) else { return .None }
+    v.as_str()
+}
+
+priv fn field_bool(fields: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<bool> {
+    let .Some(v) = fields.get_view(key) else { return .None }
+    v.as_bool()
+}
+
+priv fn is_lathe_op(kind: str) -> bool {
+    match kind {
+        "face" | "back_face" | "turn_rough" | "turn_finish" | "bore_rough" | "bore_finish"
+        | "groove" | "thread" | "part_off" | "center_drill" | "drill" | "ream" | "tap"
+        | "knurl" | "corner_break" | "tailstock" | "bar_stop" | "dwell" | "optional_stop"
+        | "locate_datum" | "check_tool" | "probe" => true,
+        _ => false,
+    }
+}
+
+priv fn is_mill_only_op(kind: str) -> bool {
+    match kind {
+        "face_mill" | "pocket" | "rest_pocket" | "profile_outside" | "profile_inside"
+        | "slot" | "clamp_swap" | "edge_break" | "t_slot" | "engrave"
+        | "sampled_5axis" | "level_rough" | "surface_finish" => true,
+        _ => false,
+    }
+}
+
+priv fn is_known_chuck(s: str) -> bool {
+    match s {
+        "hard_3jaw" | "soft_3jaw" | "3jaw" | "collet" | "round_collet" | "hex_collet"
+        | "4jaw" | "independent_4jaw" | "mandrel" | "between_centers" | "faceplate" => true,
+        _ => false,
+    }
+}
+
+priv fn profile_z_and_dia_bounds(
+    prof: clearnc_core.ir.EvaluatedProfile,
+) -> Option<(f64, f64, f64, f64)> {
+    if prof.segments.is_empty() { return .None }
+    let min_z = std.f64.INFINITY
+    let max_z = std.f64.NEG_INFINITY
+    let min_dia = std.f64.INFINITY
+    let max_dia = std.f64.NEG_INFINITY
+    for seg in prof.segments {
+        if seg.z_mm < min_z { min_z = seg.z_mm }
+        if seg.z_mm > max_z { max_z = seg.z_mm }
+        if seg.dia_mm < min_dia { min_dia = seg.dia_mm }
+        if seg.dia_mm > max_dia { max_dia = seg.dia_mm }
+    }
+    .Some((min_z, max_z, min_dia, max_dia))
+}
+
+/// Evaluates the local outer diameter (mm) of a turned OD profile at axial coordinate `z_mm`,
+/// matching Rust `validator::od_dia_at_z`. Falls back to `fallback` when no prior OD profile
+/// covers `z_mm`.
+pub fn od_dia_at_z(
+    prof: Option<clearnc_core.ir.EvaluatedProfile>,
+    z_mm: Option<f64>,
+    fallback: f64,
+) -> f64 {
+    let .Some(p) = prof else { return fallback }
+    let .Some(z) = z_mm else { return fallback }
+    let n = p.segments.len()
+    if n < 2 { return fallback }
+    let best: Option<f64> = .None
+    for i in 0..(n - 1) {
+        let prev = p.segments[i]
+        let curr = p.segments[i + 1]
+        let z_hi = prev.z_mm.max(curr.z_mm)
+        let z_lo = prev.z_mm.min(curr.z_mm)
+        if z >= z_lo - 1e-6 && z <= z_hi + 1e-6 {
+            let d = if (prev.z_mm - curr.z_mm).abs() > 1e-6 {
+                let t = ((z - prev.z_mm) / (curr.z_mm - prev.z_mm)).clamp(0.0, 1.0)
+                prev.dia_mm + t * (curr.dia_mm - prev.dia_mm)
+            } else {
+                prev.dia_mm.max(curr.dia_mm)
+            }
+            best = match best {
+                .Some(b) => .Some(b.max(d)),
+                .None => .Some(d),
+            }
+        }
+    }
+    best ?? fallback
+}
+
+priv fn range_bounds(v: clearnc_core.ir.EvalVal) -> Option<(f64, f64)> {
+    match v {
+        .Range { start, end } => {
+            let .Some(s) = start.view().as_f64() else { return .None }
+            let .Some(e) = end.view().as_f64() else { return .None }
+            .Some((s, e))
+        }
+        _ => .None,
+    }
+}
+
+priv fn stock_lathe_od_and_stickout(prog: clearnc_core.ir.ExpandedProgram) -> (f64, f64, f64, str) {
+    let form = field_str(prog.stock, "form") ?? "round_bar"
+    let od = field_f64(prog.stock, "dia")
+        ?? (field_f64(prog.stock, "od")
+        ?? (field_f64(prog.stock, "across_flats") ?? 40.0))
+    let stick_out = field_f64(prog.stock, "stick_out")
+        ?? (field_f64(prog.stock, "length") ?? 80.0)
+    let pre_bore = field_f64(prog.stock, "pre_bore")
+        ?? (field_f64(prog.stock, "id") ?? (field_f64(prog.stock, "bore") ?? 0.0))
+    (od, stick_out, pre_bore, form)
+}
+
+/// Validates a `flavor: lathe` expanded program against all ClearNC lathe safety rules
+/// (`CNC-L01..L30`) and optional machine limits (`CNC-MC01`/`CNC-MC02`).
+pub fn validate_lathe_program(
+    prog: clearnc_core.ir.ExpandedProgram,
+    limits: Option<clearnc_core.validator.MachineLimits>,
+    mut report: clearnc_core.diagnostics.ValidationReport,
+) {
+    let (stock_od, stock_stick_out, stock_pre_bore, stock_form) = stock_lathe_od_and_stickout(prog)
+
+    // Stock sanity checks.
+    if stock_od <= 0.0 {
+        report.add_error(
+            "CNC-U03",
+            "non_positive_value",
+            "Lathe stock diameter must be > 0, got ${stock_od}mm.",
+            .None,
+            .None,
+            .None,
+            .None,
+        )
+    }
+    if stock_pre_bore < 0.0 || (stock_pre_bore > 0.0 && stock_pre_bore >= stock_od) {
+        report.add_error(
+            "CNC-L04",
+            "lathe_bore_exceeds_od",
+            "Lathe stock pre-bore/ID (${stock_pre_bore}mm) must be smaller than OD (${stock_od}mm).",
+            .None,
+            .None,
+            .None,
+            .None,
+        )
+    }
+    if limits is .Some(lim) {
+        if stock_stick_out > lim.travel_z_mm + 1e-3 {
+            report.add_error(
+                "CNC-MC02",
+                "machine_travel_exceeded",
+                "Lathe stock stick_out (${stock_stick_out}mm) exceeds machine Z travel (${lim.travel_z_mm}mm).",
+                .None,
+                .None,
+                .None,
+                .None,
+            )
+        }
+    }
+
+    for setup in prog.setups {
+        let s_title = setup.title
+        let max_spindle = field_f64(setup.safety, "max_spindle")
+        let jaw_margin = field_f64(setup.safety, "jaw_margin") ?? 2.0
+        let jaw_face_z = field_f64(setup.workholding, "jaw_face_z")
+        let grip_len = field_f64(setup.workholding, "grip_len")
+
+        // Validate chuck type & hex-bar compatibility (`CNC-L22`, `CNC-L13`).
+        let chuck_opt = field_str(setup.workholding, "chuck")
+        if chuck_opt is .Some(ch) {
+            if !is_known_chuck(ch) {
+                report.add_error(
+                    "CNC-L22",
+                    "invalid_workholding_workpiece",
+                    "Unknown lathe chuck type '${ch}' in setup '${s_title}'.",
+                    .Some(setup.span),
+                    .Some(s_title.clone()),
+                    .None,
+                    .None,
+                )
+            }
+            if stock_form == "hex_bar" {
+                if ch == "4jaw" || ch == "independent_4jaw" {
+                    report.add_warning(
+                        "CNC-L13",
+                        "hex_bar_four_jaw_chuck",
+                        "Gripping hex_bar stock in a 4-jaw chuck is asymmetric; prefer 3-jaw chuck or hex collet.",
+                        .Some(setup.span),
+                        .Some(s_title.clone()),
+                        .None,
+                        .None,
+                    )
+                } else if ch == "round_collet" || ch == "collet" {
+                    report.add_warning(
+                        "CNC-L13",
+                        "hex_bar_round_collet",
+                        "Gripping hex_bar in a round collet yields point contact only; use a hex_collet or 3-jaw chuck.",
+                        .Some(setup.span),
+                        .Some(s_title.clone()),
+                        .None,
+                        .None,
+                    )
+                }
+            }
+        }
+
+        // CNC-L13: chuck grip length sanity.
+        if grip_len is .Some(gl) {
+            if gl < 6.0 {
+                report.add_error(
+                    "CNC-L13",
+                    "lathe_insufficient_chuck_grip",
+                    "Setup '${s_title}' chuck grip_len (${gl}mm) is dangerously shallow (< 6mm).",
+                    .Some(setup.span),
+                    .Some(s_title.clone()),
+                    .None,
+                    .Some("Increase `grip_len` to at least 12mm (or >= 0.5x bar diameter)."),
+                )
+            } else if gl < 12.0 {
+                report.add_warning(
+                    "CNC-L13",
+                    "lathe_insufficient_chuck_grip",
+                    "Setup '${s_title}' chuck grip_len (${gl}mm) is short (< 12mm).",
+                    .Some(setup.span),
+                    .Some(s_title.clone()),
+                    .None,
+                    .None,
+                )
+            }
+        }
+
+        // CNC-L02: validate safe_index clears stock OD and Z >= 0.
+        if setup.safety.get_view("safe_index") is .Some(si) {
+            if si.as_xy() is .Some(pt) {
+                if pt.0 <= stock_od + 1e-3 {
+                    report.add_error(
+                        "CNC-L02",
+                        "lathe_safe_index",
+                        "Setup '${s_title}' safe_index diameter (${pt.0}mm) must clear stock OD (${stock_od}mm).",
+                        .Some(setup.span),
+                        .Some(s_title.clone()),
+                        .None,
+                        .Some("Increase safe_index diameter above stock OD + 20mm."),
+                    )
+                }
+                if pt.1 < 0.0 {
+                    report.add_error(
+                        "CNC-L02",
+                        "lathe_safe_index",
+                        "Setup '${s_title}' safe_index Z (${pt.1}mm) must be >= 0mm (clear of part front face).",
+                        .Some(setup.span),
+                        .Some(s_title.clone()),
+                        .None,
+                        .None,
+                    )
+                }
+            }
+        }
+
+        // Check machine RPM ceiling on safety.max_spindle (`CNC-MC01`).
+        if limits is .Some(lim) {
+            if max_spindle is .Some(ms) {
+                if ms > lim.max_spindle_rpm + 1e-6 {
+                    report.add_error(
+                        "CNC-MC01",
+                        "machine_spindle_rpm_exceeded",
+                        "Setup '${s_title}' max_spindle (${ms} rpm) exceeds machine max_spindle_rpm (${lim.max_spindle_rpm} rpm).",
+                        .Some(setup.span),
+                        .Some(s_title.clone()),
+                        .None,
+                        .None,
+                    )
+                }
+            }
+        }
+
+        // Check if setup uses tailstock anywhere for L/D overhang check (`CNC-L12`).
+        let setup_uses_tailstock = false
+        for st in setup.steps {
+            for op in st.ops {
+                if op.kind == "tailstock" {
+                    setup_uses_tailstock = true
+                }
+            }
+        }
+        if stock_od > 0.0 && !setup_uses_tailstock {
+            let l_over_d = stock_stick_out / stock_od
+            if l_over_d > 5.0 {
+                report.add_error(
+                    "CNC-L12",
+                    "lathe_severe_overhang_deflection",
+                    "Setup '${s_title}' bar overhang L/D = ${l_over_d} (> 5.0) without tailstock support risks severe chatter/ejection.",
+                    .Some(setup.span),
+                    .Some(s_title.clone()),
+                    .None,
+                    .Some("Add `center_drill` + `tailstock { action: engage }` or reduce bar `stick_out`."),
+                )
+            } else if l_over_d > 3.5 {
+                report.add_warning(
+                    "CNC-L12",
+                    "lathe_chatter_deflection_risk",
+                    "Setup '${s_title}' bar overhang L/D = ${l_over_d} (> 3.5) without tailstock support may chatter.",
+                    .Some(setup.span),
+                    .Some(s_title.clone()),
+                    .None,
+                    .None,
+                )
+            }
+        }
+
+        let parted_off = false
+        let tailstock_active = false
+        let has_center_drill = field_bool(setup.workholding, "pre_centered") ?? false
+        let max_pilot_dia: f64 = stock_pre_bore
+        let max_bore_dia: f64 = stock_pre_bore
+        let turned_od_profile: Option<clearnc_core.ir.EvaluatedProfile> = .None
+
+        for step in setup.steps {
+            let st_title = step.title
+            for op in step.ops {
+                let kind = op.kind
+
+                // CNC-U09 / CNC-U00: op validity.
+                if is_mill_only_op(kind) {
+                    report.add_error(
+                        "CNC-U09",
+                        "flavor_operation_mismatch",
+                        "Operation '${kind}' is not valid in 'lathe' flavor.",
+                        .Some(op.span),
+                        .Some(s_title.clone()),
+                        .Some(st_title.clone()),
+                        .None,
+                    )
+                    continue
+                }
+                if !is_lathe_op(kind) {
+                    report.add_error(
+                        "CNC-U00",
+                        "unknown_operation",
+                        "Unknown lathe operation '${kind}'.",
+                        .Some(op.span),
+                        .Some(s_title.clone()),
+                        .Some(st_title.clone()),
+                        .None,
+                    )
+                    continue
+                }
+
+                // CNC-L06: no cutting operations after part_off in the same setup.
+                if parted_off && kind != "dwell" && kind != "optional_stop" && kind != "tailstock" && kind != "bar_stop" {
+                    report.add_error(
+                        "CNC-L06",
+                        "lathe_part_off_last",
+                        "Operation '${kind}' runs after 'part_off' in setup '${s_title}'; workpiece is already detached.",
+                        .Some(op.span),
+                        .Some(s_title.clone()),
+                        .Some(st_title.clone()),
+                        .Some("Move '${kind}' before `part_off` or into a second setup."),
+                    )
+                }
+
+                // Handle tailstock state transitions (`CNC-L11`).
+                if kind == "tailstock" {
+                    let act = field_str(op.fields, "action") ?? ""
+                    if act == "engage" {
+                        if tailstock_active {
+                            report.add_warning(
+                                "CNC-L11",
+                                "lathe_tailstock_already_active",
+                                "Tailstock is already engaged.",
+                                .Some(op.span),
+                                .Some(s_title.clone()),
+                                .Some(st_title.clone()),
+                                .None,
+                            )
+                        }
+                        if !has_center_drill {
+                            report.add_error(
+                                "CNC-L11",
+                                "lathe_tailstock_requires_center_drill",
+                                "Tailstock engage requires a prior `center_drill` (or `pre_centered: true`) to seat the live center.",
+                                .Some(op.span),
+                                .Some(s_title.clone()),
+                                .Some(st_title.clone()),
+                                .Some("Add a `center_drill` step before `tailstock { action: engage }`."),
+                            )
+                        }
+                        tailstock_active = true
+                    } else if act == "retract" {
+                        if !tailstock_active {
+                            report.add_warning(
+                                "CNC-L11",
+                                "lathe_tailstock_not_active",
+                                "Tailstock retract called while tailstock is not engaged.",
+                                .Some(op.span),
+                                .Some(s_title.clone()),
+                                .Some(st_title.clone()),
+                                .None,
+                            )
+                        }
+                        tailstock_active = false
+                    } else {
+                        report.add_error(
+                            "CNC-U00",
+                            "invalid_tailstock_action",
+                            "Unknown tailstock action '${act}'. Expected 'engage' or 'retract'.",
+                            .Some(op.span),
+                            .Some(s_title.clone()),
+                            .Some(st_title.clone()),
+                            .None,
+                        )
+                    }
+                    continue
+                }
+
+                // Handle non-cutting sync ops.
+                if kind == "dwell" || kind == "optional_stop" || kind == "bar_stop" || kind == "check_tool" {
+                    continue
+                }
+
+                if kind == "locate_datum" || kind == "probe" {
+                    if field_str(op.fields, "tool") is .Some(tname) {
+                        if prog.tools.get_view(tname) is .Some(tdef) {
+                            let tt = field_str(tdef.fields, "type") ?? ""
+                            if tt != "touch_probe" {
+                                report.add_error(
+                                    "CNC-L30",
+                                    "lathe_locate_datum_probe_tool",
+                                    "Operation '${kind}' requires a 'touch_probe' tool, got '${tt}'.",
+                                    .Some(op.span),
+                                    .Some(s_title.clone()),
+                                    .Some(st_title.clone()),
+                                    .None,
+                                )
+                            }
+                        }
+                    }
+                    continue
+                }
+
+                // Resolve required tool (`CNC-U10` / `CNC-U14`).
+                let .Some(tool_name) = field_str(op.fields, "tool") else {
+                    report.add_error(
+                        "CNC-U14",
+                        "missing_required_parameter",
+                        "Lathe operation '${kind}' is missing required 'tool' parameter.",
+                        .Some(op.span),
+                        .Some(s_title.clone()),
+                        .Some(st_title.clone()),
+                        .None,
+                    )
+                    continue
+                }
+                let .Some(tdef) = prog.tools.get_view(tool_name) else {
+                    report.add_error(
+                        "CNC-U10",
+                        "unknown_tool",
+                        "Lathe operation '${kind}' references undeclared tool '${tool_name}'.",
+                        .Some(op.span),
+                        .Some(s_title.clone()),
+                        .Some(st_title.clone()),
+                        .None,
+                    )
+                    continue
+                }
+                let tool_type = field_str(tdef.fields, "type") ?? ""
+
+                // Optional positive numeric checks (allows intent-only omission of speed/feed/doc!).
+                let pos_keys: [str; 5] = ["doc", "depth", "width", "speed", "feed"]
+                for pk in pos_keys {
+                    if field_f64(op.fields, pk) is .Some(v) {
+                        if v <= 0.0 {
+                            report.add_error(
+                                "CNC-U03",
+                                "non_positive_value",
+                                "Lathe operation '${kind}' field '${pk}' must be > 0, got ${v}.",
+                                .Some(op.span),
+                                .Some(s_title.clone()),
+                                .Some(st_title.clone()),
+                                .None,
+                            )
+                        }
+                    }
+                }
+
+                // Validate optional comp_mode (`CNC-L27`).
+                if field_str(op.fields, "comp_mode") is .Some(cm) {
+                    if cm != "computer" && cm != "controller" && cm != "none" && cm != "wear" {
+                        report.add_error(
+                            "CNC-L27",
+                            "invalid_comp_mode",
+                            "Invalid comp_mode '${cm}' on lathe op '${kind}'.",
+                            .Some(op.span),
+                            .Some(s_title.clone()),
+                            .Some(st_title.clone()),
+                            .None,
+                        )
+                    }
+                }
+
+                // CNC-L01: CSS (`SurfaceSpeed`, m/min) requires `safety.max_spindle > 0`.
+                if field_qty(op.fields, "speed") is .Some(sq) {
+                    if sq.dimension == .SurfaceSpeed {
+                        let has_clamp = match max_spindle {
+                            .Some(ms) => ms > 0.0,
+                            .None => false,
+                        }
+                        if !has_clamp {
+                            report.add_error(
+                                "CNC-L01",
+                                "lathe_css_max_rpm",
+                                "Operation '${kind}' uses Constant Surface Speed (${sq.format()}) without 'max_spindle' in safety.",
+                                .Some(op.span),
+                                .Some(s_title.clone()),
+                                .Some(st_title.clone()),
+                                .Some("Add `max_spindle: <N> rpm` to the setup `safety` block (G50 clamp)."),
+                            )
+                        }
+                    } else if sq.dimension == .SpindleSpeed {
+                        if limits is .Some(lim) {
+                            if sq.value > lim.max_spindle_rpm + 1e-6 {
+                                report.add_error(
+                                    "CNC-MC01",
+                                    "machine_spindle_rpm_exceeded",
+                                    "Lathe operation '${kind}' commands ${sq.value} rpm, exceeding machine max_spindle_rpm (${lim.max_spindle_rpm} rpm).",
+                                    .Some(op.span),
+                                    .Some(s_title.clone()),
+                                    .Some(st_title.clone()),
+                                    .None,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // CNC-L16 / CNC-L17: lathe feed & insert DOC sanity.
+                if field_qty(op.fields, "feed") is .Some(fq) {
+                    if fq.dimension == .FeedPerRev {
+                        if fq.value > 1.5 {
+                            report.add_error(
+                                "CNC-L16",
+                                "lathe_tool_max_feed_exceeded",
+                                "Lathe operation '${kind}' feed (${fq.value} mm/rev) is physically excessive.",
+                                .Some(op.span),
+                                .Some(s_title.clone()),
+                                .Some(st_title.clone()),
+                                .None,
+                            )
+                        } else if fq.value > 0.65 && kind != "thread" {
+                            report.add_warning(
+                                "CNC-L17",
+                                "lathe_aggressive_feed_warning",
+                                "Lathe operation '${kind}' feed (${fq.value} mm/rev) is aggressive.",
+                                .Some(op.span),
+                                .Some(s_title.clone()),
+                                .Some(st_title.clone()),
+                                .None,
+                            )
+                        }
+                    }
+                }
+                if field_f64(op.fields, "doc") is .Some(doc_mm) {
+                    if field_str(tdef.fields, "insert") is .Some(ins_code) {
+                        if parse_iso_insert_ic_mm(ins_code) is .Some(ins) {
+                            let max_edge_doc = ins.1 * 0.75
+                            if doc_mm > max_edge_doc + 1e-4 {
+                                report.add_error(
+                                    "CNC-L16",
+                                    "lathe_insert_doc_exceeds_edge",
+                                    "Lathe operation '${kind}' doc (${doc_mm}mm) exceeds insert '${ins_code}' usable edge (${max_edge_doc}mm).",
+                                    .Some(op.span),
+                                    .Some(s_title.clone()),
+                                    .Some(st_title.clone()),
+                                    .None,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // CNC-L03: Tailstock collision with axial/centerline ops.
+                if tailstock_active {
+                    let hits_tailstock = kind == "center_drill"
+                        || kind == "drill"
+                        || kind == "ream"
+                        || kind == "tap"
+                        || kind == "bore_rough"
+                        || kind == "bore_finish"
+                        || kind == "part_off"
+                        || kind == "face"
+                    if hits_tailstock {
+                        report.add_error(
+                            "CNC-L03",
+                            "lathe_tailstock_collision",
+                            "Operation '${kind}' collides with engaged tailstock live center.",
+                            .Some(op.span),
+                            .Some(s_title.clone()),
+                            .Some(st_title.clone()),
+                            .Some("Add `tailstock { action: retract }` before '${kind}'."),
+                        )
+                    }
+                }
+
+                // Op-specific rules:
+                if kind == "turn_rough" || kind == "turn_finish" {
+                    if tool_type == "id_bore" || tool_type == "twist_drill" || tool_type == "part_off" {
+                        report.add_error(
+                            "CNC-L15",
+                            "lathe_insert_geometry_collision",
+                            "Turning operation '${kind}' cannot use tool '${tool_name}' of type '${tool_type}'.",
+                            .Some(op.span),
+                            .Some(s_title.clone()),
+                            .Some(st_title.clone()),
+                            .None,
+                        )
+                    }
+                    let .Some(pname) = field_str(op.fields, "profile") else {
+                        report.add_error(
+                            "CNC-U14",
+                            "missing_required_parameter",
+                            "Operation '${kind}' requires 'profile'.",
+                            .Some(op.span),
+                            .Some(s_title.clone()),
+                            .Some(st_title.clone()),
+                            .None,
+                        )
+                        continue
+                    }
+                    let .Some(prof) = prog.profiles.get_view(pname) else {
+                        report.add_error(
+                            "CNC-U11",
+                            "unknown_profile",
+                            "Operation '${kind}' references undeclared profile '${pname}'.",
+                            .Some(op.span),
+                            .Some(s_title.clone()),
+                            .Some(st_title.clone()),
+                            .None,
+                        )
+                        continue
+                    }
+                    if prof.side != "od" {
+                        report.add_error(
+                            "CNC-L09",
+                            "lathe_profile_side",
+                            "OD operation '${kind}' references non-OD profile '${pname}' (side: ${prof.side}).",
+                            .Some(op.span),
+                            .Some(s_title.clone()),
+                            .Some(st_title.clone()),
+                            .None,
+                        )
+                    }
+                    if profile_z_and_dia_bounds(prof) is .Some(b) {
+                        let min_z = b.0
+                        let min_d = b.2
+                        if jaw_face_z is .Some(jfz) {
+                            if min_z <= jfz + jaw_margin - 1e-4 {
+                                report.add_error(
+                                    "CNC-L03",
+                                    "lathe_chuck_collision",
+                                    "Operation '${kind}' on '${pname}' reaches Z=${min_z}mm inside chuck jaw safety zone (jaw_face_z=${jfz}mm + margin=${jaw_margin}mm).",
+                                    .Some(op.span),
+                                    .Some(s_title.clone()),
+                                    .Some(st_title.clone()),
+                                    .Some("Keep profile Z > ${jfz + jaw_margin}mm or increase stick_out."),
+                                )
+                            }
+                        }
+                        if max_bore_dia > 0.0 && min_d > 0.0 && min_d <= max_bore_dia + 1e-4 {
+                            report.add_error(
+                                "CNC-L09",
+                                "lathe_od_breaks_through_bore",
+                                "OD turn '${pname}' (min dia ${min_d}mm) breaks through existing bore (${max_bore_dia}mm).",
+                                .Some(op.span),
+                                .Some(s_title.clone()),
+                                .Some(st_title.clone()),
+                                .None,
+                            )
+                        }
+                    }
+                    if prof.side == "od" {
+                        turned_od_profile = .Some(prof.to_owned())
+                    }
+                } else if kind == "bore_rough" || kind == "bore_finish" {
+                    if tool_type == "od_turn" || tool_type == "part_off" {
+                        report.add_error(
+                            "CNC-L15",
+                            "lathe_insert_geometry_collision",
+                            "Boring operation '${kind}' cannot use tool '${tool_name}' of type '${tool_type}'.",
+                            .Some(op.span),
+                            .Some(s_title.clone()),
+                            .Some(st_title.clone()),
+                            .None,
+                        )
+                    }
+                    let min_bore = field_f64(tdef.fields, "min_bore") ?? 0.0
+                    if max_pilot_dia <= 0.0 || (min_bore > 0.0 && max_pilot_dia + 1e-4 < min_bore) {
+                        report.add_error(
+                            "CNC-L04",
+                            "lathe_boring_bar_fit",
+                            "Boring operation '${kind}' with '${tool_name}' (min_bore ${min_bore}mm) requires a prior drill/pre-bore >= ${min_bore}mm (current pilot: ${max_pilot_dia}mm).",
+                            .Some(op.span),
+                            .Some(s_title.clone()),
+                            .Some(st_title.clone()),
+                            .Some("Add a `drill` step with diameter >= ${min_bore}mm before boring."),
+                        )
+                    }
+                    let .Some(pname) = field_str(op.fields, "profile") else {
+                        report.add_error(
+                            "CNC-U14",
+                            "missing_required_parameter",
+                            "Operation '${kind}' requires 'profile'.",
+                            .Some(op.span),
+                            .Some(s_title.clone()),
+                            .Some(st_title.clone()),
+                            .None,
+                        )
+                        continue
+                    }
+                    let .Some(prof) = prog.profiles.get_view(pname) else {
+                        report.add_error(
+                            "CNC-U11",
+                            "unknown_profile",
+                            "Operation '${kind}' references undeclared profile '${pname}'.",
+                            .Some(op.span),
+                            .Some(s_title.clone()),
+                            .Some(st_title.clone()),
+                            .None,
+                        )
+                        continue
+                    }
+                    if prof.side != "id" {
+                        report.add_error(
+                            "CNC-L09",
+                            "lathe_profile_side",
+                            "ID operation '${kind}' references non-ID profile '${pname}' (side: ${prof.side}).",
+                            .Some(op.span),
+                            .Some(s_title.clone()),
+                            .Some(st_title.clone()),
+                            .None,
+                        )
+                    }
+                    if profile_z_and_dia_bounds(prof) is .Some(b) {
+                        let min_z = b.0
+                        let max_d = b.3
+                        let reach = field_f64(tdef.fields, "max_reach") ?? (field_f64(tdef.fields, "reach") ?? 9999.0)
+                        let bore_depth = if min_z < 0.0 { -min_z } else { 0.0 }
+                        if bore_depth > reach + 1e-4 {
+                            report.add_error(
+                                "CNC-L04",
+                                "lathe_boring_bar_reach",
+                                "Boring operation '${kind}' depth (${bore_depth}mm) exceeds tool '${tool_name}' max_reach (${reach}mm).",
+                                .Some(op.span),
+                                .Some(s_title.clone()),
+                                .Some(st_title.clone()),
+                                .None,
+                            )
+                        }
+                        if max_d >= stock_od - 1e-4 {
+                            report.add_error(
+                                "CNC-L04",
+                                "lathe_bore_exceeds_od",
+                                "Bore profile '${pname}' max diameter (${max_d}mm) meets or exceeds stock OD (${stock_od}mm).",
+                                .Some(op.span),
+                                .Some(s_title.clone()),
+                                .Some(st_title.clone()),
+                                .None,
+                            )
+                        }
+                        if jaw_face_z is .Some(jfz) {
+                            if min_z <= jfz + jaw_margin - 1e-4 {
+                                report.add_error(
+                                    "CNC-L03",
+                                    "lathe_chuck_collision",
+                                    "Bore '${pname}' reaches Z=${min_z}mm inside chuck jaw safety zone.",
+                                    .Some(op.span),
+                                    .Some(s_title.clone()),
+                                    .Some(st_title.clone()),
+                                    .None,
+                                )
+                            }
+                        }
+                        if max_d > max_bore_dia { max_bore_dia = max_d }
+                        if max_d > max_pilot_dia { max_pilot_dia = max_d }
+                    }
+                } else if kind == "thread" {
+                    // CNC-L05: thread requires fixed RPM (never CSS).
+                    if field_qty(op.fields, "speed") is .Some(sq) {
+                        if sq.dimension == .SurfaceSpeed {
+                            report.add_error(
+                                "CNC-L05",
+                                "lathe_thread_fixed_rpm",
+                                "Thread operation cannot use Constant Surface Speed (${sq.format()}); must use fixed RPM (G97).",
+                                .Some(op.span),
+                                .Some(s_title.clone()),
+                                .Some(st_title.clone()),
+                                .Some("Specify `speed: <N> rpm` for synchronized lathe threading."),
+                            )
+                        }
+                    }
+                    let side = field_str(op.fields, "side") ?? "od"
+                    if side == "id" && max_bore_dia <= 0.0 {
+                        report.add_error(
+                            "CNC-L05",
+                            "lathe_id_thread_requires_bore",
+                            "ID threading requires a prior drilled/bored hole.",
+                            .Some(op.span),
+                            .Some(s_title.clone()),
+                            .Some(st_title.clone()),
+                            .None,
+                        )
+                    }
+                    if field_str(op.fields, "spec") is .Some(sp) {
+                        match parse_lathe_thread_spec(sp) {
+                            .None => {
+                                report.add_error(
+                                    "CNC-L05",
+                                    "invalid_thread_spec",
+                                    "Invalid lathe thread spec '${sp}'. Expected metric format like 'M24x1.5'.",
+                                    .Some(op.span),
+                                    .Some(s_title.clone()),
+                                    .Some(st_title.clone()),
+                                    .None,
+                                )
+                            }
+                            .Some(ts) => {
+                                let pitch = ts.1
+                                if tdef.fields.get_view("pitch_range") is .Some(pr) {
+                                    if range_bounds(pr) is .Some(rb) {
+                                        if pitch < rb.0 - 1e-4 || pitch > rb.1 + 1e-4 {
+                                            report.add_error(
+                                                "CNC-L05",
+                                                "lathe_thread_pitch_range",
+                                                "Thread pitch (${pitch}mm) is outside tool '${tool_name}' pitch_range (${rb.0}..${rb.1}mm).",
+                                                .Some(op.span),
+                                                .Some(s_title.clone()),
+                                                .Some(st_title.clone()),
+                                                .None,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if field_f64(op.fields, "z_start") is .Some(zs) {
+                        if field_f64(op.fields, "z_end") is .Some(ze) {
+                            if (zs - ze).abs() < 1e-4 {
+                                report.add_error(
+                                    "CNC-L05",
+                                    "invalid_z_bounds",
+                                    "Thread z_start (${zs}mm) and z_end (${ze}mm) must define a non-zero length.",
+                                    .Some(op.span),
+                                    .Some(s_title.clone()),
+                                    .Some(st_title.clone()),
+                                    .None,
+                                )
+                            }
+                            if jaw_face_z is .Some(jfz) {
+                                let deepest = zs.min(ze)
+                                if deepest <= jfz + jaw_margin - 1e-4 {
+                                    report.add_error(
+                                        "CNC-L03",
+                                        "lathe_chuck_collision",
+                                        "Thread end Z=${deepest}mm collides with chuck jaw safety zone.",
+                                        .Some(op.span),
+                                        .Some(s_title.clone()),
+                                        .Some(st_title.clone()),
+                                        .None,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                } else if kind == "groove" {
+                    let blade_w = field_f64(tdef.fields, "width") ?? 0.0
+                    if field_f64(op.fields, "width") is .Some(gw) {
+                        if blade_w > 0.0 && gw + 1e-4 < blade_w {
+                            report.add_error(
+                                "CNC-L07",
+                                "lathe_groove_width",
+                                "Groove width (${gw}mm) is narrower than grooving tool '${tool_name}' width (${blade_w}mm).",
+                                .Some(op.span),
+                                .Some(s_title.clone()),
+                                .Some(st_title.clone()),
+                                .None,
+                            )
+                        }
+                    }
+                    let side = field_str(op.fields, "side") ?? (if tool_type == "id_groove" { "id" } else { "od" })
+                    let groove_z_opt: Option<f64> = match field_f64(op.fields, "z_start") {
+                        .Some(z) => .Some(z),
+                        .None => field_f64(op.fields, "at_z"),
+                    }
+                    let local_od = od_dia_at_z(turned_od_profile, groove_z_opt, stock_od)
+                    if field_f64(op.fields, "to_dia") is .Some(td) {
+                        if side == "od" && td <= 0.0 {
+                            report.add_error(
+                                "CNC-L07",
+                                "lathe_groove_crosses_centerline",
+                                "OD groove to_dia (${td}mm) must be > 0mm (use `part_off` to cut to centerline).",
+                                .Some(op.span),
+                                .Some(s_title.clone()),
+                                .Some(st_title.clone()),
+                                .None,
+                            )
+                        }
+                        if side == "od" && max_bore_dia > 0.0 && td <= max_bore_dia + 1e-4 {
+                            report.add_error(
+                                "CNC-L09",
+                                "lathe_od_groove_breaks_through_bore",
+                                "OD groove to_dia (${td}mm) breaks through existing bore (${max_bore_dia}mm).",
+                                .Some(op.span),
+                                .Some(s_title.clone()),
+                                .Some(st_title.clone()),
+                                .None,
+                            )
+                        }
+                        if side == "id" && td >= local_od - 1e-4 {
+                            report.add_error(
+                                "CNC-L09",
+                                "lathe_id_groove_breaks_through_od",
+                                "ID groove to_dia (${td}mm) breaks through local OD (${local_od}mm).",
+                                .Some(op.span),
+                                .Some(s_title.clone()),
+                                .Some(st_title.clone()),
+                                .None,
+                            )
+                        }
+                        let start_d = field_f64(op.fields, "from_dia") ?? (if side == "id" { max_bore_dia } else { local_od })
+                        if side == "od" && td >= start_d - 1e-6 {
+                            report.add_error(
+                                "CNC-L07",
+                                "lathe_groove_invalid_diameter",
+                                "OD groove target diameter (${td}mm) must be strictly smaller than local OD (${start_d}mm).",
+                                .Some(op.span),
+                                .Some(s_title.clone()),
+                                .Some(st_title.clone()),
+                                .Some("Set `to_dia` below the local outer diameter for an OD groove (or use `side: id`)."),
+                            )
+                        } else if field_f64(tdef.fields, "max_depth") is .Some(md) {
+                            let rad_depth = if side == "id" {
+                                (td - start_d).max(0.0) * 0.5
+                            } else {
+                                (start_d - td).max(0.0) * 0.5
+                            }
+                            if rad_depth > md + 1e-4 {
+                                report.add_error(
+                                    "CNC-L07",
+                                    "lathe_groove_depth",
+                                    "Groove radial depth (${rad_depth}mm from local ${start_d}mm to ${td}mm) exceeds tool '${tool_name}' max_depth (${md}mm).",
+                                    .Some(op.span),
+                                    .Some(s_title.clone()),
+                                    .Some(st_title.clone()),
+                                    .None,
+                                )
+                            }
+                        }
+                    }
+                    if field_f64(op.fields, "z_start") is .Some(gz) {
+                        if jaw_face_z is .Some(jfz) {
+                            let gw = field_f64(op.fields, "width") ?? blade_w
+                            if gz - gw <= jfz + jaw_margin - 1e-4 {
+                                report.add_error(
+                                    "CNC-L03",
+                                    "lathe_chuck_collision",
+                                    "Groove at Z=${gz}mm collides with chuck jaw safety zone.",
+                                    .Some(op.span),
+                                    .Some(s_title.clone()),
+                                    .Some(st_title.clone()),
+                                    .None,
+                                )
+                            }
+                        }
+                    }
+                } else if kind == "part_off" {
+                    let blade_w = field_f64(tdef.fields, "width") ?? 3.0
+                    if field_f64(tdef.fields, "max_dia") is .Some(mdia) {
+                        if stock_od > mdia + 1e-4 {
+                            report.add_error(
+                                "CNC-L06",
+                                "lathe_part_off_reach",
+                                "Stock OD (${stock_od}mm) exceeds part_off blade '${tool_name}' max_dia (${mdia}mm).",
+                                .Some(op.span),
+                                .Some(s_title.clone()),
+                                .Some(st_title.clone()),
+                                .None,
+                            )
+                        }
+                    }
+                    if field_f64(op.fields, "at_z") is .Some(pz) {
+                        if jaw_face_z is .Some(jfz) {
+                            if pz - blade_w <= jfz + jaw_margin - 1e-4 {
+                                report.add_error(
+                                    "CNC-L06",
+                                    "lathe_part_off_jaw_clearance",
+                                    "Part-off at Z=${pz}mm (blade width ${blade_w}mm) violates chuck jaw clearance (jaw_face_z=${jfz}mm + margin=${jaw_margin}mm).",
+                                    .Some(op.span),
+                                    .Some(s_title.clone()),
+                                    .Some(st_title.clone()),
+                                    .None,
+                                )
+                            }
+                        }
+                    }
+                    parted_off = true
+                } else if kind == "center_drill" || kind == "drill" || kind == "ream" || kind == "tap" {
+                    if field_qty(op.fields, "speed") is .Some(sq) {
+                        if sq.dimension == .SurfaceSpeed {
+                            report.add_error(
+                                "CNC-L08",
+                                "lathe_axial_fixed_rpm",
+                                "Axial operation '${kind}' cannot use CSS (${sq.format()}); must use fixed RPM.",
+                                .Some(op.span),
+                                .Some(s_title.clone()),
+                                .Some(st_title.clone()),
+                                .None,
+                            )
+                        }
+                    }
+                    let tdia = field_f64(tdef.fields, "dia") ?? 0.0
+                    if kind == "drill" && tdia >= stock_od - 1e-4 {
+                        report.add_error(
+                            "CNC-L08",
+                            "lathe_drill_exceeds_od",
+                            "Drill diameter (${tdia}mm) meets or exceeds stock OD (${stock_od}mm).",
+                            .Some(op.span),
+                            .Some(s_title.clone()),
+                            .Some(st_title.clone()),
+                            .None,
+                        )
+                    }
+                    if field_f64(op.fields, "depth") is .Some(dep) {
+                        if field_f64(tdef.fields, "max_depth") is .Some(md) {
+                            if dep > md + 1e-4 {
+                                report.add_error(
+                                    "CNC-L08",
+                                    "tool_depth_exceeded",
+                                    "Axial operation '${kind}' depth (${dep}mm) exceeds tool '${tool_name}' max_depth (${md}mm).",
+                                    .Some(op.span),
+                                    .Some(s_title.clone()),
+                                    .Some(st_title.clone()),
+                                    .None,
+                                )
+                            }
+                        }
+                    }
+                    if kind == "tap" && max_pilot_dia <= 0.0 {
+                        report.add_error(
+                            "CNC-L08",
+                            "lathe_tap_requires_pilot",
+                            "Lathe tap operation requires a prior drilled pilot hole.",
+                            .Some(op.span),
+                            .Some(s_title.clone()),
+                            .Some(st_title.clone()),
+                            .None,
+                        )
+                    }
+                    if kind == "center_drill" {
+                        has_center_drill = true
+                    }
+                    if kind == "drill" || kind == "ream" {
+                        if tdia > max_pilot_dia { max_pilot_dia = tdia }
+                        if tdia > max_bore_dia { max_bore_dia = tdia }
+                    }
+                }
+            }
+        }
+
+        if tailstock_active {
+            report.add_warning(
+                "CNC-L11",
+                "lathe_tailstock_unretracted",
+                "Setup '${s_title}' ends with tailstock live center still engaged; add `tailstock { action: retract }`.",
+                .Some(setup.span),
+                .Some(s_title.clone()),
+                .None,
+                .None,
+            )
+        }
+    }
+}

@@ -1,0 +1,44 @@
+namespace clearnc_core.exact_bool3d
+
+test "ExactSolid3D box/cylinder manifold check, BVH build, and setup transforms" {
+    let bx = ExactSolid3D.from_box_mm(0.0, 20.0, 0.0, 10.0, 0.0, 5.0, 0u8)
+    let rep = bx.check_manifold()
+    assert rep.is_manifold_watertight
+    assert (rep.signed_volume_mm3 - 1000.0).abs() < 1e-3
+
+    let bvh = TriBvh.build(bx.tris.view_of())
+    assert !bvh.nodes.is_empty() && bvh.tri_order.len() == 12
+    assert bx.point_inside(pt_mm_to_um(10.0, 5.0, 2.5))
+    assert !bx.point_inside(pt_mm_to_um(25.0, 5.0, 2.5))
+
+    let cyl = ExactSolid3D.from_cylinder_mm(0.0, 0.0, 10.0, 0.0, 20.0, 48, 1u8)
+    let crep = cyl.check_manifold()
+    assert crep.is_manifold_watertight
+    assert (crep.signed_volume_mm3 - std.f64.PI * 100.0 * 20.0).abs() < 25.0
+
+    let flipped = bx.transform(.FlipAboutX { z_shift_um: 5_000 })
+    assert (flipped.volume_mm3() - 1000.0).abs() < 1e-3
+}
+
+test "ExactSolid3D boolean Difference, Intersection, Union, and feature extraction" {
+    // 20x20x10 box (vol 4000) minus 10x10x5 corner notch [10,20]x[10,20]x[5,10] (vol 500) = 3500 mm^3
+    let a = ExactSolid3D.from_box_mm(0.0, 20.0, 0.0, 20.0, 0.0, 10.0, 0u8)
+    let b = ExactSolid3D.from_box_mm(10.0, 25.0, 10.0, 25.0, 5.0, 15.0, 1u8)
+
+    let (diff, st_d) = ExactSolid3D.boolean_op(a, b, .Difference)
+    assert st_d.output_tris > 12
+    assert (diff.volume_mm3() - 3500.0).abs() < 5.0
+
+    let (inter, _) = ExactSolid3D.boolean_op(a, b, .Intersection)
+    assert (inter.volume_mm3() - 500.0).abs() < 5.0
+
+    let (uni, _) = ExactSolid3D.boolean_op(a, b, .Union)
+    // Union of 4000 + 15*15*10 (2250) - 500 = 5750 mm^3
+    assert (uni.volume_mm3() - 5750.0).abs() < 10.0
+
+    // Box has 12 sharp 90-deg crease edges
+    let feat = extract_features(a, 30.0)
+    assert feat.crease_edges.len() == 12
+    let rmesh = to_render_mesh(a, 30.0)
+    assert rmesh.indices.len() == 36 && rmesh.crease_positions_mm.len() == 12 * 6
+}

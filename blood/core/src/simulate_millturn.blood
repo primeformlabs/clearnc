@@ -1,0 +1,1202 @@
+/// Pure-Blood Unified 3D Volumetric + Axisymmetric/3+2 Mill-Turn Crash Simulator.
+///
+/// Horizontal-Z spindle coordinate convention (Mazak INTEGREX i-200ST / B-C mill-turn):
+/// - `Z = 0` at finished front face (`-Z` toward Main Chuck, `+Z` toward Sub-Spindle)
+/// - `+X` radial UP toward upper B-axis swivel head; `+Y` right-handed cross axis
+/// - `B = 0°` axial toward Main Chuck (`w = [0, 0, +1]`), `B = 90°` radial onto OD (`w = [+1, 0, 0]`),
+///   `B = 45°` angled port, `B = 180°` back-working toward Sub-Spindle (`w = [0, 0, -1]`)
+/// - Unified 3D bit-packed voxel grid (`Standard`: 48, `High`: 64, `Ultra`: 80) carved by BOTH
+///   axisymmetric turning operations (OD, face, chamfer, fillet, groove, thread, bore, drill,
+///   part-off, sub-spindle) AND 3+2 B/C live-milling operations (flats, pockets, slots, cross-holes,
+///   angled ports, bolt circles).
+/// - Collision & physics rules: `CNC-SIM01`..`CNC-SIM05`.
+namespace clearnc_core.simulate_millturn
+
+/// Regular hexagon outer radius at polar angle `theta_rad` given half across-flats `flat_r`.
+pub fn hex_radius_at_angle(theta_rad: f64, flat_r: f64) -> f64 {
+    let sector = std.f64.PI / 3.0
+    let a = theta_rad.rem_euclid(sector) - (sector * 0.5)
+    flat_r / a.cos().max(0.5)
+}
+
+/// Evaluates exact circular arc radius `r(z)` for a lathe `arc_cw`/`arc_ccw` fillet between `(r0, z0)` and `(r1, z1)`.
+pub fn eval_lathe_arc_radius_at_z(
+    z: f64,
+    r0: f64,
+    z0: f64,
+    r1: f64,
+    z1: f64,
+    arc_rad: f64,
+    is_cw: bool,
+) -> f64 {
+    let dz = z1 - z0
+    let dr = r1 - r0
+    let chord = dz.hypot(dr)
+    if chord < 1e-6 || arc_rad < chord * 0.5 - 1e-4 {
+        let t = if dz.abs() > 1e-6 { ((z - z0) / dz).clamp(0.0, 1.0) } else { 0.5 }
+        return (r0 + dr * t).max(0.0)
+    }
+    let rad = arc_rad.max(chord * 0.5)
+    let mx = 0.5 * (z0 + z1)
+    let my = 0.5 * (r0 + r1)
+    let half_c = 0.5 * chord
+    let h = (rad * rad - half_c * half_c).max(0.0).sqrt()
+    let nx = -dr / chord
+    let ny = dz / chord
+    let sign = if is_cw { -1.0 } else { 1.0 }
+    let cz = mx + sign * h * nx
+    let cr = my + sign * h * ny
+    let d = (z - cz).abs()
+    if d >= rad {
+        let t = if dz.abs() > 1e-6 { ((z - z0) / dz).clamp(0.0, 1.0) } else { 0.5 }
+        return (r0 + dr * t).max(0.0)
+    }
+    let root = (rad * rad - d * d).max(0.0).sqrt()
+    let cand1 = cr + root
+    let cand2 = cr - root
+    let mid_r = 0.5 * (r0 + r1)
+    if (cand1 - mid_r).abs() <= (cand2 - mid_r).abs() {
+        cand1.max(0.0)
+    } else {
+        cand2.max(0.0)
+    }
+}
+
+/// Simplified radial vertex along a revolved turning profile.
+@derive(Copy, Eq, Show, std.Json)
+pub struct RevolvedProfileVertex {
+    pub z_mm: f64,
+    pub r_mm: f64,
+    pub tag: u8,
+}
+
+/// Watertight revolved solid summary generated from an axisymmetric turning profile.
+@derive(Default, Eq, Show, std.Json)
+pub struct RevolvedSolidSummary {
+    pub segs: u64 = 0,
+    pub is_hex: bool = false,
+    pub quad_count: u64 = 0,
+    pub volume_mm3: f64 = 0.0,
+    pub od_vertices: Vec<RevolvedProfileVertex> = [],
+    pub id_vertices: Vec<RevolvedProfileVertex> = [],
+}
+
+priv fn emit_simplified_run(
+    mut out: Vec<RevolvedProfileVertex>,
+    z_bins: [f64],
+    radii: [f64],
+    a: u64,
+    b: u64,
+    tag: u8,
+) {
+    if b <= a + 1 { return }
+    let za = z_bins[a]
+    let ra = radii[a]
+    let zb = z_bins[b]
+    let rb = radii[b]
+    let dz = (zb - za).max(1e-6)
+    let max_err: f64 = 0.0
+    let best_k: u64 = a
+    for k in (a + 1)..b {
+        let t = (z_bins[k] - za) / dz
+        let interp = ra + (rb - ra) * t
+        let err = (radii[k] - interp).abs()
+        if err > max_err {
+            max_err = err
+            best_k = k
+        }
+    }
+    if max_err > 0.04 {
+        emit_simplified_run(mut out, z_bins, radii, a, best_k, tag)
+        out.push(RevolvedProfileVertex { z_mm: z_bins[best_k], r_mm: radii[best_k], tag })
+        emit_simplified_run(mut out, z_bins, radii, best_k, b, tag)
+    }
+}
+
+priv fn simplify_radial_profile(
+    z_bins: [f64],
+    radii: [f64],
+    machined: [bool],
+    bin_size: f64,
+    i0: u64,
+    i1: u64,
+    machined_tag: u8,
+) -> Vec<RevolvedProfileVertex> {
+    if i0 > i1 || i1 >= z_bins.len() { return [] }
+    let z_left = z_bins[i0] - 0.5 * bin_size
+    let z_right = z_bins[i1] + 0.5 * bin_size
+    let raw: Vec<RevolvedProfileVertex> = []
+    let t0 = if machined[i0] { machined_tag } else { clearnc_core.volumetric_mill3.TAG_STOCK }
+    raw.push(RevolvedProfileVertex { z_mm: z_left, r_mm: radii[i0], tag: t0 })
+    let seg_start = i0
+
+    for i in (i0 + 1)..=i1 {
+        let prev_r = radii[i - 1]
+        let cur_r = radii[i]
+        let step_jump = (cur_r - prev_r).abs() > 0.14
+        let tag_change = machined[i] != machined[i - 1]
+        if step_jump || tag_change {
+            let z_mid = 0.5 * (z_bins[i - 1] + z_bins[i])
+            let seg_tag = if machined[seg_start] { machined_tag } else { clearnc_core.volumetric_mill3.TAG_STOCK }
+            emit_simplified_run(mut raw, z_bins, radii, seg_start, i - 1, seg_tag)
+            let prev_tag = if machined[i - 1] { machined_tag } else { clearnc_core.volumetric_mill3.TAG_STOCK }
+            let next_tag = if step_jump {
+                machined_tag
+            } else if machined[i] {
+                machined_tag
+            } else {
+                clearnc_core.volumetric_mill3.TAG_STOCK
+            }
+            raw.push(RevolvedProfileVertex { z_mm: z_mid, r_mm: prev_r, tag: prev_tag })
+            raw.push(RevolvedProfileVertex { z_mm: z_mid, r_mm: cur_r, tag: next_tag })
+            seg_start = i
+        }
+    }
+    let last_seg_tag = if machined[seg_start] { machined_tag } else { clearnc_core.volumetric_mill3.TAG_STOCK }
+    emit_simplified_run(mut raw, z_bins, radii, seg_start, i1, last_seg_tag)
+    let end_tag = if machined[i1] { machined_tag } else { clearnc_core.volumetric_mill3.TAG_STOCK }
+    raw.push(RevolvedProfileVertex { z_mm: z_right, r_mm: radii[i1], tag: end_tag })
+
+    let clean: Vec<RevolvedProfileVertex> = Vec.with_capacity(raw.len())
+    for pt in raw {
+        let cn = clean.len()
+        if cn > 0 {
+            let last = clean[cn - 1]
+            if (pt.z_mm - last.z_mm).abs() < 1e-4 && (pt.r_mm - last.r_mm).abs() < 1e-4 {
+                continue
+            }
+        }
+        clean.push(pt)
+    }
+    clean
+}
+
+/// Revolves an axisymmetric turning profile `(od_r, id_r)` into a watertight solid summary.
+pub fn revolve_profile_solid(
+    z_bins: [f64],
+    od_r: [f64],
+    id_r: [f64],
+    od_machined: [bool],
+    id_machined: [bool],
+    bin_size: f64,
+    segs: u64,
+) -> RevolvedSolidSummary {
+    revolve_profile_solid_with_hex(z_bins, od_r, id_r, od_machined, id_machined, bin_size, segs, .None)
+}
+
+priv fn max_u64(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+priv fn min_u64(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+priv fn clamp_u64(x: u64, lo: u64, hi: u64) -> u64 { min_u64(max_u64(x, lo), hi) }
+priv fn max_i64(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+priv fn min_i64(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+priv fn or_opt_f64(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    match a { .Some(v) => .Some(v), .None => b }
+}
+priv fn or_opt_bool(a: Option<bool>, b: Option<bool>) -> Option<bool> {
+    match a { .Some(v) => .Some(v), .None => b }
+}
+priv fn or_opt_str(a: Option<str>, b: Option<str>) -> Option<str> {
+    match a { .Some(v) => .Some(v.clone()), .None => b.clone() }
+}
+priv fn pt3(a: [f64; 3]) -> clearnc_core.ir.Point3 {
+    clearnc_core.ir.Point3.new(a[0], a[1], a[2])
+}
+
+/// Revolves a turning profile `(od_r, id_r)` into a solid summary, optionally clamped by a
+/// regular hexagon bar boundary `hex_flat_r = across_flats / 2`.
+pub fn revolve_profile_solid_with_hex(
+    z_bins: [f64],
+    od_r: [f64],
+    id_r: [f64],
+    od_machined: [bool],
+    id_machined: [bool],
+    bin_size: f64,
+    segs: u64,
+    hex_flat_r: Option<f64>,
+) -> RevolvedSolidSummary {
+    let n = z_bins.len()
+    if n == 0 { return RevolvedSolidSummary {} }
+
+    let found_first = false
+    let i0: u64 = 0
+    let i1: u64 = 0
+    for i in 0..n {
+        if od_r[i] > id_r[i] + 0.05 {
+            if !found_first {
+                i0 = i
+                found_first = true
+            }
+            i1 = i
+        }
+    }
+    if !found_first || i0 > i1 { return RevolvedSolidSummary {} }
+
+    let eff_segs = if hex_flat_r.is_some() {
+        let base = max_u64(segs, 36)
+        ((base + 5) / 6) * 6
+    } else {
+        max_u64(segs, 16)
+    }
+
+    let od_pts = simplify_radial_profile(z_bins, od_r, od_machined, bin_size, i0, i1, clearnc_core.volumetric_mill3.TAG_MACHINED)
+    let id_pts = simplify_radial_profile(z_bins, id_r, id_machined, bin_size, i0, i1, clearnc_core.volumetric_mill3.TAG_HOLE)
+    if od_pts.len() < 2 { return RevolvedSolidSummary {} }
+
+    let vol: f64 = 0.0
+    for i in i0..=i1 {
+        let ro = od_r[i].max(0.0)
+        let ri = id_r[i].max(0.0).min(ro)
+        let outer_area = match hex_flat_r {
+            .Some(rf) => {
+                // Clamp circular cross-section by regular hexagon area (`2 * sqrt(3) * rf^2`)
+                let hex_area = 2.0 * 3.0f64.sqrt() * rf * rf
+                (std.f64.PI * ro * ro).min(hex_area)
+            }
+            .None => std.f64.PI * ro * ro,
+        }
+        let inner_area = std.f64.PI * ri * ri
+        vol += (outer_area - inner_area).max(0.0) * bin_size
+    }
+
+    let od_seg_cnt = if od_pts.len() > 1 { od_pts.len() - 1 } else { 0 }
+    let id_seg_cnt = if id_pts.len() > 1 { id_pts.len() - 1 } else { 0 }
+    let quad_count = (od_seg_cnt + id_seg_cnt + 2) * eff_segs
+
+    RevolvedSolidSummary {
+        segs: eff_segs,
+        is_hex: hex_flat_r.is_some(),
+        quad_count,
+        volume_mm3: (vol * 100.0).round() / 100.0,
+        od_vertices: od_pts,
+        id_vertices: id_pts,
+    }
+}
+
+/// Unified horizontal-Z 3D voxel grid for mill-turn (`Standard`: 48, `High`: 64, `Ultra`: 80).
+@derive(Eq, Show)
+pub struct MtVoxelGrid {
+    pub grid: clearnc_core.simulate_mill5.VoxelGrid5,
+}
+
+pub fn MtVoxelGrid.new(stock_min: [f64; 3], stock_max: [f64; 3], resolution: str) -> MtVoxelGrid {
+    let max_n: u64 = match resolution {
+        "standard" | "low" | "fast" => 48,
+        "ultra" | "max" => 80,
+        _ => 64,
+    }
+    MtVoxelGrid {
+        grid: clearnc_core.simulate_mill5.VoxelGrid5.new_with_max_axis(stock_min, stock_max, max_n),
+    }
+}
+
+/// Fills the initial horizontal-Z bar/tube/hex stock.
+pub fn MtVoxelGrid.fill_horizontal_bar(
+    mut mt: MtVoxelGrid,
+    r_out: f64,
+    r_in: f64,
+    hex_flat_r: Option<f64>,
+) {
+    let ro2 = r_out * r_out + 1e-6
+    let ri2 = if r_in > 0.05 { (r_in * r_in - 1e-6).max(0.0) } else { 0.0 }
+    for iz in 0..mt.grid.nz {
+        let z_off = iz * mt.grid.ny * mt.grid.nx
+        for iy in 0..mt.grid.ny {
+            let cy = mt.grid.stock_min[1] + (iy.to_f64() + 0.5) * mt.grid.dy
+            let yz_off = z_off + iy * mt.grid.nx
+            for ix in 0..mt.grid.nx {
+                let cx = mt.grid.stock_min[0] + (ix.to_f64() + 0.5) * mt.grid.dx
+                let r2 = cx * cx + cy * cy
+                let inside_outer = match hex_flat_r {
+                    .Some(rf) => {
+                        let r = r2.sqrt()
+                        let rh = hex_radius_at_angle(cy.atan2(cx), rf)
+                        r <= r_out.min(rh) + 1e-4
+                    }
+                    .None => r2 <= ro2,
+                }
+                if inside_outer && (r_in <= 0.05 || r2 >= ri2) {
+                    mt.grid.set_idx(yz_off + ix)
+                }
+            }
+        }
+    }
+}
+
+/// Axisymmetric OD linear turning carve between `(r0, z0)` and `(r1, z1)`.
+pub fn MtVoxelGrid.carve_turn_od_linear(
+    mut mt: MtVoxelGrid,
+    r0: f64,
+    z0: f64,
+    r1: f64,
+    z1: f64,
+) {
+    let za = z0.min(z1)
+    let zb = z0.max(z1)
+    let dz_span = z1 - z0
+    let iz0 = max_i64(((za - 0.05 - mt.grid.stock_min[2]) * mt.grid.inv_dz).floor().to_i64(), 0)
+    let iz1 = min_i64(((zb + 0.05 - mt.grid.stock_min[2]) * mt.grid.inv_dz).ceil().to_i64(), mt.grid.nz.to_i64() - 1)
+    if iz1 < iz0 { return }
+    for iz_i in iz0..=iz1 {
+        let iz = iz_i.to_u64()
+        let cz = mt.grid.stock_min[2] + (iz.to_f64() + 0.5) * mt.grid.dz
+        if cz < za - 0.05 || cz > zb + 0.05 { continue }
+        let r_at_z = if dz_span.abs() > 1e-6 {
+            let t = ((cz - z0) / dz_span).clamp(0.0, 1.0)
+            r0 + (r1 - r0) * t
+        } else {
+            r0.min(r1)
+        }
+        let r_lim = (r_at_z - 0.02).max(0.0)
+        let r_lim2 = r_lim * r_lim
+        let z_off = iz * mt.grid.ny * mt.grid.nx
+        for iy in 0..mt.grid.ny {
+            let cy = mt.grid.stock_min[1] + (iy.to_f64() + 0.5) * mt.grid.dy
+            let yz_off = z_off + iy * mt.grid.nx
+            for ix in 0..mt.grid.nx {
+                let idx = yz_off + ix
+                if !mt.grid.get_idx(idx) { continue }
+                let cx = mt.grid.stock_min[0] + (ix.to_f64() + 0.5) * mt.grid.dx
+                if cx * cx + cy * cy > r_lim2 {
+                    mt.grid.clear_idx(idx)
+                }
+            }
+        }
+    }
+}
+
+/// Axisymmetric ID boring/drilling linear carve between `(r0, z0)` and `(r1, z1)`.
+pub fn MtVoxelGrid.carve_turn_id_linear(
+    mut mt: MtVoxelGrid,
+    r0: f64,
+    z0: f64,
+    r1: f64,
+    z1: f64,
+) {
+    let za = z0.min(z1)
+    let zb = z0.max(z1)
+    let dz_span = z1 - z0
+    let iz0 = max_i64(((za - 0.05 - mt.grid.stock_min[2]) * mt.grid.inv_dz).floor().to_i64(), 0)
+    let iz1 = min_i64(((zb + 0.05 - mt.grid.stock_min[2]) * mt.grid.inv_dz).ceil().to_i64(), mt.grid.nz.to_i64() - 1)
+    if iz1 < iz0 { return }
+    for iz_i in iz0..=iz1 {
+        let iz = iz_i.to_u64()
+        let cz = mt.grid.stock_min[2] + (iz.to_f64() + 0.5) * mt.grid.dz
+        if cz < za - 0.05 || cz > zb + 0.05 { continue }
+        let r_at_z = if dz_span.abs() > 1e-6 {
+            let t = ((cz - z0) / dz_span).clamp(0.0, 1.0)
+            r0 + (r1 - r0) * t
+        } else {
+            r0.max(r1)
+        }
+        let r_lim = (r_at_z + 0.05).max(0.0)
+        let r_lim2 = r_lim * r_lim
+        let z_off = iz * mt.grid.ny * mt.grid.nx
+        for iy in 0..mt.grid.ny {
+            let cy = mt.grid.stock_min[1] + (iy.to_f64() + 0.5) * mt.grid.dy
+            let yz_off = z_off + iy * mt.grid.nx
+            for ix in 0..mt.grid.nx {
+                let idx = yz_off + ix
+                if !mt.grid.get_idx(idx) { continue }
+                let cx = mt.grid.stock_min[0] + (ix.to_f64() + 0.5) * mt.grid.dx
+                if cx * cx + cy * cy <= r_lim2 {
+                    mt.grid.clear_idx(idx)
+                }
+            }
+        }
+    }
+}
+
+/// Clears all voxels beyond a facing / parting Z plane (`clear_above == true` clears `z > z_cut`).
+pub fn MtVoxelGrid.clear_beyond_z(mut mt: MtVoxelGrid, z_cut: f64, clear_above: bool) {
+    for iz in 0..mt.grid.nz {
+        let cz = mt.grid.stock_min[2] + (iz.to_f64() + 0.5) * mt.grid.dz
+        let hit = if clear_above { cz > z_cut + 0.05 } else { cz < z_cut - 0.05 }
+        if !hit { continue }
+        let z_off = iz * mt.grid.ny * mt.grid.nx
+        for iy in 0..mt.grid.ny {
+            let yz_off = z_off + iy * mt.grid.nx
+            for ix in 0..mt.grid.nx {
+                mt.grid.clear_idx(yz_off + ix)
+            }
+        }
+    }
+}
+
+/// Complete simulation result for one mill-turn setup.
+@derive(Eq, Show, std.Json)
+pub struct MillTurnSetupResult {
+    pub setup_index: u64,
+    pub title: str,
+    pub orientation: str,
+    pub collisions: Vec<clearnc_core.simulate_mill5.Mill5Collision> = [],
+    pub warnings: Vec<clearnc_core.simulate_mill5.Mill5Collision> = [],
+    pub segments: Vec<clearnc_core.simulate_mill5.Mill5Segment> = [],
+    pub data: clearnc_core.simulate_mill5.Mill5SimData = clearnc_core.simulate_mill5.Mill5SimData {},
+    pub revolved_solid: RevolvedSolidSummary = RevolvedSolidSummary {},
+}
+
+/// Complete simulation result across all mill-turn setups.
+@derive(Eq, Show, std.Json)
+pub struct MillTurnSimResult {
+    pub ok: bool,
+    pub flavor: str,
+    pub collision_count: u64,
+    pub collisions: Vec<clearnc_core.simulate_mill5.Mill5Collision> = [],
+    pub warnings: Vec<clearnc_core.simulate_mill5.Mill5Collision> = [],
+    pub setups: Vec<MillTurnSetupResult> = [],
+}
+
+priv fn map_f64(m: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<f64> {
+    let .Some(v) = m.get_view(key) else { return .None }
+    v.as_f64()
+}
+
+priv fn map_str(m: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<str> {
+    let .Some(v) = m.get_view(key) else { return .None }
+    v.as_str()
+}
+
+priv fn map_bool(m: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<bool> {
+    let .Some(v) = m.get_view(key) else { return .None }
+    v.as_bool()
+}
+
+priv fn r2(v: f64) -> f64 {
+    let x = (v * 100.0).round() / 100.0
+    if x == 0.0 { 0.0 } else { x }
+}
+
+priv fn r4(v: f64) -> f64 {
+    let x = (v * 10000.0).round() / 10000.0
+    if x == 0.0 { 0.0 } else { x }
+}
+
+/// Simulates a single mill-turn setup (unified axisymmetric turning + 3+2 B/C live milling).
+pub fn simulate_millturn_setup(
+    prog: clearnc_core.ir.ExpandedProgram,
+    exp_setup: clearnc_core.ir.ExpandedSetup,
+    sm: clearnc_core.ir.SetupMotion,
+    resolution: str,
+) -> MillTurnSetupResult {
+    let raw_form = map_str(prog.stock, "form") ?? "bar"
+    let is_hex = raw_form == "hex_bar" || raw_form == "hex" || prog.stock.contains("across_flats")
+    let af_mm = or_opt_f64(or_opt_f64(map_f64(prog.stock, "across_flats"), map_f64(prog.stock, "dia")), map_f64(prog.stock, "od")) ?? 60.0
+    let stock_dia = if is_hex {
+        (af_mm * 2.0 / 3.0f64.sqrt()).max(4.0)
+    } else {
+        (or_opt_f64(map_f64(prog.stock, "dia"), map_f64(prog.stock, "od")) ?? 60.0).max(4.0)
+    }
+    let stock_r = stock_dia * 0.5
+    let hex_flat_r: Option<f64> = if is_hex { .Some(af_mm * 0.5) } else { .None }
+    let pre_bore = (or_opt_f64(map_f64(prog.stock, "pre_bore"), map_f64(prog.stock, "id")) ?? 0.0).clamp(0.0, (af_mm - 2.0).max(0.0))
+    let pre_bore_r = pre_bore * 0.5
+    let stock_form = if is_hex {
+        "mill_turn_hex_bar"
+    } else if raw_form == "tube" || pre_bore > 0.1 {
+        "mill_turn_tube"
+    } else {
+        "mill_turn_bar"
+    }
+
+    let stick_out = (or_opt_f64(or_opt_f64(map_f64(prog.stock, "stick_out"), map_f64(prog.stock, "length")), map_f64(prog.stock, "thickness")) ?? 95.0).max(5.0)
+    let jaw_face_z = map_f64(exp_setup.workholding, "jaw_face_z") ?? (-stick_out)
+    let grip_len = (map_f64(exp_setup.workholding, "grip_len") ?? 25.0).max(5.0)
+    let jaw_margin = (map_f64(exp_setup.safety, "jaw_margin") ?? 2.0).max(0.0)
+
+    let z_max = (map_f64(prog.stock, "allowance_face") ?? 0.0).max(0.0)
+    for st in exp_setup.steps {
+        for op in st.ops {
+            if op.kind == "face" {
+                if map_f64(op.fields, "from_z") is .Some(fz) {
+                    if fz > z_max && fz <= 25.0 { z_max = fz }
+                }
+            }
+        }
+    }
+    let z_min = (jaw_face_z - grip_len).min(-20.0)
+
+    let has_part_transfer = for mv in sm.moves {
+        if mv.kind == "part_transfer" { break true }
+    } else {
+        false
+    }
+    let has_sub = or_opt_bool(map_bool(exp_setup.workholding, "sub_spindle"), map_bool(prog.machine, "has_sub_spindle"))
+        ?? (exp_setup.workholding.contains("sub_jaw_face_z") || has_part_transfer)
+    let sub_jaw_face_z = map_f64(exp_setup.workholding, "sub_jaw_face_z") ?? (z_max + 95.0)
+    let chuck_dia = or_opt_f64(map_f64(exp_setup.workholding, "chuck_dia"), map_f64(prog.machine, "chuck_dia"))
+        ?? (stock_dia * 2.4).clamp(140.0, 220.0)
+    let chuck_r = chuck_dia * 0.5
+    let clearance_sphere_rad = or_opt_f64(map_f64(prog.machine, "clearance_sphere_rad"), map_f64(exp_setup.safety, "clearance_sphere_rad"))
+        ?? 150.0
+
+    let stock_min: [f64; 3] = [-stock_r, -stock_r, z_min]
+    let stock_max: [f64; 3] = [stock_r, stock_r, z_max]
+
+    // 1. Axisymmetric turning bins
+    let span_z = (z_max - z_min).max(10.0)
+    let bin_size = if span_z / 0.25 > 800.0 {
+        ((span_z / 800.0) * 100.0).ceil() / 100.0
+    } else {
+        0.25
+    }
+    let n_bins = max_u64((span_z / bin_size).ceil().to_u64(), 16)
+    let z_bins: Vec<f64> = Vec.with_capacity(n_bins)
+    let od_r: Vec<f64> = Vec.with_capacity(n_bins)
+    let id_r: Vec<f64> = Vec.with_capacity(n_bins)
+    let od_machined: Vec<bool> = Vec.with_capacity(n_bins)
+    let id_machined: Vec<bool> = Vec.with_capacity(n_bins)
+    for i in 0..n_bins {
+        z_bins.push(z_min + (i.to_f64() + 0.5) * bin_size)
+        od_r.push(stock_r)
+        id_r.push(pre_bore_r)
+        od_machined.push(false)
+        id_machined.push(false)
+    }
+
+    // 2. Unified 3D horizontal-Z voxel grid
+    let mt = MtVoxelGrid.new(stock_min, stock_max, resolution)
+    mt.fill_horizontal_bar(stock_r, pre_bore_r, hex_flat_r)
+    let initial_solid = mt.grid.solid_count()
+    let initial_voxels_b64 = mt.grid.encode_b64()
+
+    let si_dia = stock_dia + 80.0
+    let si_z = 40.0
+    let cur_mode: str = "turn"
+    let cur_spindle: str = "main"
+    let cur_pos: [f64; 3] = [si_dia * 0.5, 0.0, si_z]
+    let cur_axis: [f64; 3] = [1.0, 0.0, 0.0]
+    let cur_rotary: [f64; 3] = [0.0, 90.0, 0.0]
+    let cur_work_plane: Option<str> = .None
+    let cur_tool: Option<str> = .None
+    let (planned_by_line, planned_by_step_op) = clearnc_core.simulate_mill5.build_planned_engagement_maps(prog, exp_setup)
+
+    let work_planes: Vec<clearnc_core.simulate_mill5.Mill5WorkPlaneInfo> = []
+    let seen_planes: Set<str> = Set.new()
+    let segments: Vec<clearnc_core.simulate_mill5.Mill5Segment> = []
+    let step_snapshots: Vec<clearnc_core.simulate_mill5.Mill5StepSnapshot> = []
+    let collisions: Vec<clearnc_core.simulate_mill5.Mill5Collision> = []
+    let warnings: Vec<clearnc_core.simulate_mill5.Mill5Collision> = []
+    let seen_collisions: Set<str> = Set.new()
+    let seen_warnings: Set<str> = Set.new()
+    let has_last_step = false
+    let last_step_idx: u64 = 0
+    let last_step_title: str = ""
+
+    for mv in sm.moves {
+        if mv.meta.extra_str.get_view("spindle") is .Some(sp) {
+            if sp == "main" || sp == "sub" { cur_spindle = sp.to_owned() }
+        }
+        if mv.meta.extra_str.get_view("mt_mode") is .Some(mm) {
+            if mm == "turn" || mm == "mill" { cur_mode = mm.to_owned() }
+        }
+
+        match mv.kind {
+            "tool_change" => {
+                cur_tool = mv.tool_name.clone()
+                continue
+            }
+            "spindle" | "coolant" | "g69_cancel" => continue,
+            "mode_turn" => {
+                cur_mode = "turn"
+                cur_work_plane = .None
+                cur_rotary = [0.0, if cur_spindle == "sub" { 180.0 } else { 90.0 }, 0.0]
+                cur_axis = if cur_spindle == "sub" { [0.0, 0.0, -1.0] } else { [1.0, 0.0, 0.0] }
+                continue
+            }
+            "mode_mill" => {
+                cur_mode = "mill"
+                cur_pos = [si_dia * 0.5, 0.0, si_z]
+                continue
+            }
+            "part_transfer" => {
+                cur_spindle = "sub"
+                continue
+            }
+            "work_plane_on" | "work_plane" => {
+                cur_mode = "mill"
+                let wp_name = mv.work_plane.clone() ?? "Plane ${work_planes.len() + 1}"
+                let a = mv.a ?? 0.0
+                let b = mv.b ?? 0.0
+                let c = mv.c ?? 0.0
+                let axis = if mv.tx.is_some() || mv.ty.is_some() || mv.tz.is_some() {
+                    clearnc_core.simulate_mill5.v3_norm([mv.tx ?? 0.0, mv.ty ?? 0.0, mv.tz ?? 1.0])
+                } else {
+                    let (_, _, w) = clearnc_core.simulate_mill5.work_plane_basis_5x(a, b, c)
+                    w
+                }
+                cur_rotary = [a, b, c]
+                cur_axis = axis
+                cur_work_plane = .Some(wp_name.clone())
+                if seen_planes.insert(wp_name.clone()) {
+                    work_planes.push(clearnc_core.simulate_mill5.Mill5WorkPlaneInfo {
+                        index: work_planes.len() + 1,
+                        name: wp_name,
+                        tilt_a_deg: r2(a),
+                        tilt_b_deg: r2(b),
+                        rotate_c_deg: r2(c),
+                        origin: pt3([0.0, 0.0, 0.0]),
+                        axis: pt3([r4(axis[0]), r4(axis[1]), r4(axis[2])]),
+                    })
+                }
+                continue
+            }
+            "work_plane_off" | "work_plane_cancel" => {
+                cur_work_plane = .None
+                continue
+            }
+            _ => {}
+        }
+
+        if mv.op_kind != "setup_end" {
+            if has_last_step && last_step_idx != mv.step_index {
+                let after_seg = if segments.len() > 0 { segments.len() - 1 } else { 0 }
+                step_snapshots.push(clearnc_core.simulate_mill5.Mill5StepSnapshot {
+                    step_index: last_step_idx,
+                    step_title: last_step_title.clone(),
+                    after_segment: after_seg,
+                    voxels_b64: mt.grid.encode_b64(),
+                })
+            }
+            has_last_step = true
+            last_step_idx = mv.step_index
+            last_step_title = mv.step_title.clone()
+        }
+
+        let seg_kind = match mv.kind {
+            "rapid" => "rapid",
+            "linear" => "cut",
+            "arc_cw" => "arc_cw",
+            "arc_ccw" => "arc_ccw",
+            "cycle_drill" | "cycle_peck" | "cycle_tap" => "drill",
+            _ => continue,
+        }
+
+        let seg_idx = segments.len()
+        let from_axis = cur_axis
+        let next_axis = if mv.tx.is_some() || mv.ty.is_some() || mv.tz.is_some() {
+            clearnc_core.simulate_mill5.v3_norm([mv.tx ?? 0.0, mv.ty ?? 0.0, mv.tz ?? 1.0])
+        } else {
+            cur_axis
+        }
+        let next_rotary: [f64; 3] = [mv.a ?? cur_rotary[0], mv.b ?? cur_rotary[1], mv.c ?? cur_rotary[2]]
+
+        let next_x = match mv.dia {
+            .Some(d) => d * 0.5,
+            .None => mv.x ?? cur_pos[0],
+        }
+        let next_y = mv.y ?? cur_pos[1]
+        let next_z = mv.z ?? cur_pos[2]
+        let next_pos: [f64; 3] = [next_x, next_y, next_z]
+
+        let tdef_opt: Option<clearnc_core.ir.ToolDef> = match cur_tool {
+            .Some(tn) => prog.tools.get_cloned(tn),
+            .None => .None,
+        }
+        let tool_type = match tdef_opt {
+            .Some(td) => map_str(td.fields, "type") ?? "",
+            .None => "",
+        }
+        let seg_hit = false
+
+        // 1. Main & sub-spindle chuck jaw collision check (CNC-SIM02)
+        let min_z_mv = cur_pos[2].min(next_pos[2])
+        let max_z_mv = cur_pos[2].max(next_pos[2])
+        let min_r_mv = cur_pos[0].hypot(cur_pos[1]).min(next_pos[0].hypot(next_pos[1]))
+        if cur_spindle == "main" && min_z_mv < jaw_face_z + jaw_margin - 0.05 && min_r_mv < chuck_r + 1.0 {
+            seg_hit = true
+            let ckey = "${mv.step_index}:${mv.source_line}:CNC-SIM02"
+            if seen_collisions.insert(ckey) {
+                let tn = cur_tool ?? "tool"
+                let zs = std.text.fmt_f64_fixed(min_z_mv, 2)
+                let js = std.text.fmt_f64_fixed(jaw_face_z + jaw_margin, 2)
+                collisions.push(clearnc_core.simulate_mill5.Mill5Collision {
+                    code: "CNC-SIM02",
+                    kind: "chuck_jaw_collision",
+                    message: "Mill-turn tool '${tn}' breaches main chuck jaw envelope (Z=${zs}mm < safe Z=${js}mm).",
+                    setup_index: sm.index,
+                    setup_title: sm.title.clone(),
+                    step_index: mv.step_index,
+                    step_title: mv.step_title.clone(),
+                    move_index: seg_idx,
+                    source_line: mv.source_line,
+                    tool_name: cur_tool.clone(),
+                    x: r2(next_pos[0]),
+                    y: r2(next_pos[1]),
+                    z: r2(min_z_mv),
+                })
+            }
+        }
+        if has_sub && cur_spindle == "main" && max_z_mv > sub_jaw_face_z - jaw_margin + 0.05 && min_r_mv < chuck_r + 1.0 {
+            seg_hit = true
+            let ckey = "${mv.step_index}:${mv.source_line}:CNC-SIM02-SUB"
+            if seen_collisions.insert(ckey) {
+                let tn = cur_tool ?? "tool"
+                let zs = std.text.fmt_f64_fixed(max_z_mv, 2)
+                let sjs = std.text.fmt_f64_fixed(sub_jaw_face_z - jaw_margin, 2)
+                collisions.push(clearnc_core.simulate_mill5.Mill5Collision {
+                    code: "CNC-SIM02",
+                    kind: "sub_chuck_jaw_collision",
+                    message: "Mill-turn tool '${tn}' breaches sub-spindle chuck jaw envelope (Z=${zs}mm > safe Z=${sjs}mm).",
+                    setup_index: sm.index,
+                    setup_title: sm.title.clone(),
+                    step_index: mv.step_index,
+                    step_title: mv.step_title.clone(),
+                    move_index: seg_idx,
+                    source_line: mv.source_line,
+                    tool_name: cur_tool.clone(),
+                    x: r2(next_pos[0]),
+                    y: r2(next_pos[1]),
+                    z: r2(max_z_mv),
+                })
+            }
+        }
+
+        if cur_mode == "turn" {
+            let r0 = cur_pos[0].abs()
+            let z0 = cur_pos[2]
+            let r1 = next_pos[0].abs()
+            let z1 = next_pos[2]
+            let is_boring = tool_type == "boring_bar" || mv.op_kind == "bore_rough" || mv.op_kind == "bore_finish"
+            let is_drilling = mv.kind == "cycle_drill" || mv.kind == "cycle_peck" || mv.op_kind == "drill" || mv.op_kind == "center_drill" || tool_type == "twist_drill" || tool_type == "u_drill"
+            let is_facing = mv.op_kind == "face"
+            let is_part_off = mv.op_kind == "part_off"
+
+            // Boring bar min_bore / max_reach check (CNC-SIM03)
+            if is_boring && mv.kind != "rapid" {
+                if tdef_opt is .Some(td) {
+                    if map_f64(td.fields, "min_bore") is .Some(mb) {
+                        if r1 * 2.0 + 0.05 < mb && z1 < z_max - 0.5 {
+                            seg_hit = true
+                            let ckey = "${mv.step_index}:${mv.source_line}:CNC-SIM03"
+                            if seen_collisions.insert(ckey) {
+                                let tn = cur_tool ?? "boring_bar"
+                                let ds = std.text.fmt_f64_fixed(r1 * 2.0, 2)
+                                let mbs = std.text.fmt_f64_fixed(mb, 2)
+                                collisions.push(clearnc_core.simulate_mill5.Mill5Collision {
+                                    code: "CNC-SIM03",
+                                    kind: "boring_bar_clearance",
+                                    message: "Boring bar '${tn}' enters bore dia ${ds}mm smaller than min_bore ${mbs}mm.",
+                                    setup_index: sm.index,
+                                    setup_title: sm.title.clone(),
+                                    step_index: mv.step_index,
+                                    step_title: mv.step_title.clone(),
+                                    move_index: seg_idx,
+                                    source_line: mv.source_line,
+                                    tool_name: cur_tool.clone(),
+                                    x: r2(next_pos[0]),
+                                    y: 0.0,
+                                    z: r2(z1),
+                                })
+                            }
+                        }
+                    }
+                    if map_f64(td.fields, "max_reach") is .Some(mr) {
+                        let depth_in = (z_max - z1).max(0.0)
+                        if depth_in > mr + 0.2 {
+                            seg_hit = true
+                            let ckey = "${mv.step_index}:${mv.source_line}:CNC-SIM03-REACH"
+                            if seen_collisions.insert(ckey) {
+                                let tn = cur_tool ?? "boring_bar"
+                                let ds = std.text.fmt_f64_fixed(depth_in, 2)
+                                let mrs = std.text.fmt_f64_fixed(mr, 2)
+                                collisions.push(clearnc_core.simulate_mill5.Mill5Collision {
+                                    code: "CNC-SIM03",
+                                    kind: "boring_bar_reach",
+                                    message: "Boring bar '${tn}' depth ${ds}mm exceeds max_reach ${mrs}mm.",
+                                    setup_index: sm.index,
+                                    setup_title: sm.title.clone(),
+                                    step_index: mv.step_index,
+                                    step_title: mv.step_title.clone(),
+                                    move_index: seg_idx,
+                                    source_line: mv.source_line,
+                                    tool_name: cur_tool.clone(),
+                                    x: r2(next_pos[0]),
+                                    y: 0.0,
+                                    z: r2(z1),
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+
+            if mv.kind == "rapid" {
+                // Rapid into uncut bar stock (CNC-SIM01)
+                let dist = (r1 - r0).hypot(z1 - z0)
+                let steps = clamp_u64((dist / 0.5).ceil().to_u64(), 1, 64)
+                for s in 1..=steps {
+                    let t = s.to_f64() / steps.to_f64()
+                    let rs = r0 + (r1 - r0) * t
+                    let zs = z0 + (z1 - z0) * t
+                    if zs >= z_min && zs <= z_max {
+                        let bi = ((zs - z_min) / bin_size).floor().to_i64()
+                        if bi >= 0 && bi < n_bins.to_i64() {
+                            let idx = bi.to_u64()
+                            if od_r[idx] > id_r[idx] + 0.1 && rs < od_r[idx] - 0.45 && rs > id_r[idx] + 0.45 {
+                                seg_hit = true
+                                let ckey = "${mv.step_index}:${mv.source_line}:CNC-SIM01"
+                                if seen_collisions.insert(ckey) {
+                                    let tn = cur_tool ?? "tool"
+                                    let ds = std.text.fmt_f64_fixed(rs * 2.0, 2)
+                                    let zstr = std.text.fmt_f64_fixed(zs, 2)
+                                    collisions.push(clearnc_core.simulate_mill5.Mill5Collision {
+                                        code: "CNC-SIM01",
+                                        kind: "rapid_into_stock",
+                                        message: "Mill-turn rapid G00 with '${tn}' collides with uncut bar stock at X=${ds}mm Z=${zstr}mm.",
+                                        setup_index: sm.index,
+                                        setup_title: sm.title.clone(),
+                                        step_index: mv.step_index,
+                                        step_title: mv.step_title.clone(),
+                                        move_index: seg_idx,
+                                        source_line: mv.source_line,
+                                        tool_name: cur_tool.clone(),
+                                        x: r2(rs),
+                                        y: 0.0,
+                                        z: r2(zs),
+                                    })
+                                }
+                                break
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Turning material removal on both 1D bins and 3D voxel grid
+                if is_facing && (z1 - z0).abs() < 0.1 && r1 < 1.0 {
+                    for i in 0..n_bins {
+                        if z_bins[i] > z1 + 0.05 {
+                            od_r[i] = 0.0
+                            id_r[i] = 0.0
+                            od_machined[i] = true
+                        }
+                    }
+                    mt.clear_beyond_z(z1, true)
+                } else if is_part_off && r1 <= 0.5 {
+                    let kerf = match tdef_opt {
+                        .Some(td) => (map_f64(td.fields, "width") ?? 3.0).max(1.0),
+                        .None => 3.0,
+                    }
+                    for i in 0..n_bins {
+                        if z_bins[i] >= z1 - kerf && z_bins[i] <= z1 + 0.1 {
+                            od_r[i] = 0.0
+                            id_r[i] = 0.0
+                            od_machined[i] = true
+                        }
+                    }
+                    mt.carve_turn_od_linear(0.0, z1 - kerf, 0.0, z1 + 0.1)
+                } else if is_drilling {
+                    let drill_r = match tdef_opt {
+                        .Some(td) => (map_f64(td.fields, "dia") ?? 10.0) * 0.5,
+                        .None => 5.0,
+                    }
+                    let za = z0.min(z1)
+                    let zb = z0.max(z1)
+                    for i in 0..n_bins {
+                        if z_bins[i] >= za - 0.05 && z_bins[i] <= zb + 0.05 {
+                            if drill_r > id_r[i] {
+                                id_r[i] = drill_r.min(od_r[i])
+                                id_machined[i] = true
+                            }
+                        }
+                    }
+                    mt.carve_turn_id_linear(drill_r, za, drill_r, zb)
+                } else if is_boring {
+                    let za = z0.min(z1)
+                    let zb = z0.max(z1)
+                    let dz_span = z1 - z0
+                    for i in 0..n_bins {
+                        let cz = z_bins[i]
+                        if cz >= za - 0.05 && cz <= zb + 0.05 {
+                            let r_at_z = if dz_span.abs() > 1e-6 {
+                                let t = ((cz - z0) / dz_span).clamp(0.0, 1.0)
+                                r0 + (r1 - r0) * t
+                            } else {
+                                r0.max(r1)
+                            }
+                            if r_at_z > id_r[i] {
+                                id_r[i] = r_at_z.min(od_r[i])
+                                id_machined[i] = true
+                            }
+                        }
+                    }
+                    mt.carve_turn_id_linear(r0, z0, r1, z1)
+                } else {
+                    // OD turning / grooving / threading / chamfering
+                    let za = z0.min(z1)
+                    let zb = z0.max(z1)
+                    let dz_span = z1 - z0
+                    let is_arc = mv.kind == "arc_cw" || mv.kind == "arc_ccw"
+                    let arc_r = (mv.r ?? 0.0).abs()
+                    for i in 0..n_bins {
+                        let cz = z_bins[i]
+                        if cz >= za - 0.05 && cz <= zb + 0.05 {
+                            let r_at_z = if is_arc && arc_r > 1e-4 {
+                                eval_lathe_arc_radius_at_z(cz, r0, z0, r1, z1, arc_r, mv.kind == "arc_cw")
+                            } else if dz_span.abs() > 1e-6 {
+                                let t = ((cz - z0) / dz_span).clamp(0.0, 1.0)
+                                r0 + (r1 - r0) * t
+                            } else {
+                                r0.min(r1)
+                            }
+                            if r_at_z < od_r[i] {
+                                od_r[i] = r_at_z.max(id_r[i])
+                                od_machined[i] = true
+                            }
+                        }
+                    }
+                    mt.carve_turn_od_linear(r0, z0, r1, z1)
+                }
+            }
+        } else {
+            // Live-milling 3+2 B/C mode on the unified 3D voxel grid
+            let tool = clearnc_core.simulate_mill5.ToolAssembly5.from_tool_def(tdef_opt)
+            let rapid_inset = (mt.grid.cell_max * 0.55).max(0.45)
+            let holder_inset = (mt.grid.cell_max * 0.50).max(0.40)
+
+            if mv.kind == "rapid" {
+                let mv_vec = clearnc_core.simulate_mill5.v3_sub(next_pos, cur_pos)
+                let dist = clearnc_core.simulate_mill5.v3_len(mv_vec)
+                let pure_retract = dist > 1e-5
+                    && (clearnc_core.simulate_mill5.v3_dot(mv_vec, next_axis) / dist > 0.94
+                        || clearnc_core.simulate_mill5.v3_dot(mv_vec, from_axis) / dist > 0.94)
+                if !pure_retract && dist > 1e-5 {
+                    let check_r = (tool.radius - rapid_inset).max(0.2)
+                    let steps = clamp_u64((dist / (mt.grid.cell_max * 0.8).max(1.0)).ceil().to_u64(), 1, 64)
+                    for s in 1..=steps {
+                        let t = s.to_f64() / steps.to_f64()
+                        let p = clearnc_core.simulate_mill5.v3_lerp(cur_pos, next_pos, t)
+                        let u = clearnc_core.simulate_mill5.v3_norm(clearnc_core.simulate_mill5.v3_lerp(from_axis, next_axis, t))
+                        if mt.grid.cylinder_hits_stock(p, u, rapid_inset.min(tool.flute_len * 0.5), tool.flute_len, check_r) is .Some(hit) {
+                            seg_hit = true
+                            let ckey = "${mv.step_index}:${mv.source_line}:CNC-SIM01"
+                            if seen_collisions.insert(ckey) {
+                                let tn = cur_tool ?? "live_tool"
+                                let hx = std.text.fmt_f64_fixed(hit[0], 1)
+                                let hy = std.text.fmt_f64_fixed(hit[1], 1)
+                                let hz = std.text.fmt_f64_fixed(hit[2], 1)
+                                collisions.push(clearnc_core.simulate_mill5.Mill5Collision {
+                                    code: "CNC-SIM01",
+                                    kind: "rapid_into_stock",
+                                    message: "Mill-turn live-tool rapid G00 with '${tn}' collides with uncut 3D workpiece at (${hx}, ${hy}, ${hz})mm.",
+                                    setup_index: sm.index,
+                                    setup_title: sm.title.clone(),
+                                    step_index: mv.step_index,
+                                    step_title: mv.step_title.clone(),
+                                    move_index: seg_idx,
+                                    source_line: mv.source_line,
+                                    tool_name: cur_tool.clone(),
+                                    x: r2(hit[0]),
+                                    y: r2(hit[1]),
+                                    z: r2(hit[2]),
+                                })
+                            }
+                            break
+                        }
+                    }
+                }
+            } else {
+                let stats = mt.grid.carve_5axis_segment(cur_pos, next_pos, from_axis, next_axis, tool)
+                if clearnc_core.simulate_mill5.evaluate_sim04_illegal_plunge(
+                    mv,
+                    cur_pos,
+                    next_pos,
+                    next_axis,
+                    cur_tool,
+                    tdef_opt,
+                    stats,
+                ) is .Some(msg) {
+                    seg_hit = true
+                    let ckey = "${mv.step_index}:${mv.source_line}:CNC-SIM04"
+                    if seen_collisions.insert(ckey) {
+                        collisions.push(clearnc_core.simulate_mill5.Mill5Collision {
+                            code: "CNC-SIM04",
+                            kind: "illegal_axial_plunge",
+                            message: msg,
+                            setup_index: sm.index,
+                            setup_title: sm.title.clone(),
+                            step_index: mv.step_index,
+                            step_title: mv.step_title.clone(),
+                            move_index: seg_idx,
+                            source_line: mv.source_line,
+                            tool_name: cur_tool.clone(),
+                            x: r2(next_pos[0]),
+                            y: r2(next_pos[1]),
+                            z: r2(next_pos[2]),
+                        })
+                    }
+                }
+                let actual_ae = stats.actual_ae_mm(tool.radius)
+                if clearnc_core.simulate_mill5.evaluate_sim05_engagement_spike(
+                    mv,
+                    cur_pos,
+                    next_pos,
+                    next_axis,
+                    cur_tool,
+                    stats,
+                    actual_ae,
+                    stats.max_ap_mm,
+                    planned_by_line,
+                    planned_by_step_op,
+                ) is .Some(msg) {
+                    let wkey = "${mv.step_index}:${mv.source_line}:CNC-SIM05"
+                    if seen_warnings.insert(wkey) {
+                        warnings.push(clearnc_core.simulate_mill5.Mill5Collision {
+                            code: "CNC-SIM05",
+                            kind: "unplanned_engagement_spike",
+                            message: msg,
+                            setup_index: sm.index,
+                            setup_title: sm.title.clone(),
+                            step_index: mv.step_index,
+                            step_title: mv.step_title.clone(),
+                            move_index: seg_idx,
+                            source_line: mv.source_line,
+                            tool_name: cur_tool.clone(),
+                            x: r2(next_pos[0]),
+                            y: r2(next_pos[1]),
+                            z: r2(next_pos[2]),
+                        })
+                    }
+                }
+                // Live-mill holder vs uncut workpiece (CNC-SIM03)
+                let hld_rad = (tool.holder_radius - holder_inset).max(0.5)
+                if mt.grid.cylinder_hits_stock(next_pos, next_axis, tool.reach + 0.5, tool.reach + tool.holder_len, hld_rad) is .Some(hit) {
+                    seg_hit = true
+                    let ckey = "${mv.step_index}:${mv.source_line}:CNC-SIM03"
+                    if seen_collisions.insert(ckey) {
+                        let tn = cur_tool ?? "live_tool"
+                        let hx = std.text.fmt_f64_fixed(hit[0], 1)
+                        let hy = std.text.fmt_f64_fixed(hit[1], 1)
+                        let hz = std.text.fmt_f64_fixed(hit[2], 1)
+                        collisions.push(clearnc_core.simulate_mill5.Mill5Collision {
+                            code: "CNC-SIM03",
+                            kind: "holder_stock_collision",
+                            message: "Mill-turn live tool holder of '${tn}' collides with uncut workpiece at (${hx}, ${hy}, ${hz})mm.",
+                            setup_index: sm.index,
+                            setup_title: sm.title.clone(),
+                            step_index: mv.step_index,
+                            step_title: mv.step_title.clone(),
+                            move_index: seg_idx,
+                            source_line: mv.source_line,
+                            tool_name: cur_tool.clone(),
+                            x: r2(hit[0]),
+                            y: r2(hit[1]),
+                            z: r2(hit[2]),
+                        })
+                    }
+                }
+            }
+        }
+
+        segments.push(clearnc_core.simulate_mill5.Mill5Segment {
+            index: seg_idx,
+            kind: seg_kind,
+            setup_index: sm.index,
+            step_index: mv.step_index,
+            step_title: mv.step_title.clone(),
+            op_kind: mv.op_kind.clone(),
+            tool_name: cur_tool.clone(),
+            source_line: mv.source_line,
+            gcode_line: mv.gcode_line,
+            from: pt3([r2(cur_pos[0]), r2(cur_pos[1]), r2(cur_pos[2])]),
+            to: pt3([r2(next_pos[0]), r2(next_pos[1]), r2(next_pos[2])]),
+            collision: seg_hit,
+            from_tool_axis: pt3([r4(from_axis[0]), r4(from_axis[1]), r4(from_axis[2])]),
+            tool_axis: pt3([r4(next_axis[0]), r4(next_axis[1]), r4(next_axis[2])]),
+            rotary_deg: pt3([r2(next_rotary[0]), r2(next_rotary[1]), r2(next_rotary[2])]),
+            work_plane: or_opt_str(mv.work_plane, cur_work_plane),
+        })
+
+        cur_pos = next_pos
+        cur_axis = next_axis
+        cur_rotary = next_rotary
+    }
+
+    if has_last_step {
+        let after_seg = if segments.len() > 0 { segments.len() - 1 } else { 0 }
+        step_snapshots.push(clearnc_core.simulate_mill5.Mill5StepSnapshot {
+            step_index: last_step_idx,
+            step_title: last_step_title,
+            after_segment: after_seg,
+            voxels_b64: mt.grid.encode_b64(),
+        })
+    }
+
+    let final_solid = mt.grid.solid_count()
+    let removed_voxels = if initial_solid > final_solid { initial_solid - final_solid } else { 0 }
+    let removed_vol = removed_voxels.to_f64() * mt.grid.voxel_volume_mm3()
+    let revolved_solid = revolve_profile_solid_with_hex(
+        z_bins.view_of(),
+        od_r.view_of(),
+        id_r.view_of(),
+        od_machined.view_of(),
+        id_machined.view_of(),
+        bin_size,
+        if hex_flat_r.is_some() { 36 } else { 32 },
+        hex_flat_r,
+    )
+
+    let fixture = clearnc_core.simulate_mill5.Mill5FixtureInfo {
+        fixture_type: "main_3jaw_chuck",
+        base_z_mm: z_min,
+        top_z_mm: jaw_face_z,
+        size_xy: clearnc_core.geom2d.Vec2.new(chuck_dia, chuck_dia),
+        trunnion_dia_mm: chuck_dia,
+        clearance_sphere_rad_mm: clearance_sphere_rad,
+    }
+
+    MillTurnSetupResult {
+        setup_index: sm.index,
+        title: sm.title.clone(),
+        orientation: sm.orientation.clone(),
+        collisions,
+        warnings,
+        segments,
+        data: clearnc_core.simulate_mill5.Mill5SimData {
+            resolution: resolution.clone(),
+            stock_form,
+            stock_across_flats_mm: if is_hex { .Some(af_mm) } else { .None },
+            stock_min: pt3(stock_min),
+            stock_max: pt3(stock_max),
+            nx: mt.grid.nx,
+            ny: mt.grid.ny,
+            nz: mt.grid.nz,
+            initial_voxels_b64,
+            final_voxels_b64: mt.grid.encode_b64(),
+            initial_solid_voxels: initial_solid,
+            final_solid_voxels: final_solid,
+            removed_volume_mm3: r2(removed_vol),
+            kinematics: map_str(prog.machine, "kinematics") ?? "integrex_mill_turn_bc",
+            fixture,
+            work_planes,
+            step_snapshots,
+        },
+        revolved_solid,
+    }
+}
+
+/// Simulates an entire mill-turn `MotionPlan`.
+pub fn simulate_millturn(
+    prog: clearnc_core.ir.ExpandedProgram,
+    plan: clearnc_core.ir.MotionPlan,
+    resolution: str,
+) -> MillTurnSimResult {
+    let all_collisions: Vec<clearnc_core.simulate_mill5.Mill5Collision> = []
+    let all_warnings: Vec<clearnc_core.simulate_mill5.Mill5Collision> = []
+    let setups: Vec<MillTurnSetupResult> = []
+    for idx in 0..plan.setups.len() {
+        if idx >= prog.setups.len() { continue }
+        let s = simulate_millturn_setup(prog, prog.setups[idx], plan.setups[idx], resolution)
+        for c in s.collisions { all_collisions.push(c.clone()) }
+        for w in s.warnings { all_warnings.push(w.clone()) }
+        setups.push(s)
+    }
+    let cnt = all_collisions.len()
+    MillTurnSimResult {
+        ok: cnt == 0,
+        flavor: prog.flavor.clone(),
+        collision_count: cnt,
+        collisions: all_collisions,
+        warnings: all_warnings,
+        setups,
+    }
+}

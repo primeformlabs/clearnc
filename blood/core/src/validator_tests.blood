@@ -1,0 +1,520 @@
+/// Unit tests for `clearnc_core.validator`.
+namespace clearnc_core.validator
+
+priv fn has_code(rep: clearnc_core.diagnostics.ValidationReport, code: str) -> bool {
+    for d in rep.diagnostics {
+        if d.code == code { return true }
+    }
+    false
+}
+
+priv fn has_rule(rep: clearnc_core.diagnostics.ValidationReport, code: str, rule: str) -> bool {
+    for d in rep.diagnostics {
+        if d.code == code && d.rule == rule { return true }
+    }
+    false
+}
+
+priv fn qty_mm(v: f64) -> clearnc_core.ir.EvalVal {
+    .Qty(clearnc_core.units.Quantity.mm(v))
+}
+
+priv fn qty_rpm(v: f64) -> clearnc_core.ir.EvalVal {
+    .Qty(clearnc_core.units.Quantity.rpm(v))
+}
+
+priv fn qty_feed(v: f64) -> clearnc_core.ir.EvalVal {
+    .Qty(clearnc_core.units.Quantity.mm_min(v))
+}
+
+priv fn qty_pct(v: f64) -> clearnc_core.ir.EvalVal {
+    .Qty(clearnc_core.units.Quantity.percent(v))
+}
+
+priv fn xy_val(x: f64, y: f64) -> clearnc_core.ir.EvalVal {
+    .Tuple([qty_mm(x), qty_mm(y)])
+}
+
+priv fn rect_contour(name: str, cx: f64, cy: f64, w: f64, h: f64) -> clearnc_core.ir.EvaluatedContour {
+    let fields: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    fields.insert("center", xy_val(cx, cy))
+    fields.insert("size", xy_val(w, h))
+    clearnc_core.ir.EvaluatedContour {
+        name: name.clone(),
+        items: [clearnc_core.ir.EvaluatedContourItem { kind: "rect", fields }],
+    }
+}
+
+priv fn circle_contour(name: str, cx: f64, cy: f64, dia: f64) -> clearnc_core.ir.EvaluatedContour {
+    let fields: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    fields.insert("center", xy_val(cx, cy))
+    fields.insert("dia", qty_mm(dia))
+    clearnc_core.ir.EvaluatedContour {
+        name: name.clone(),
+        items: [clearnc_core.ir.EvaluatedContourItem { kind: "circle", fields }],
+    }
+}
+
+priv fn make_clamp_val(
+    name: str,
+    cx: f64,
+    cy: f64,
+    w: f64,
+    h: f64,
+    z_top: f64,
+) -> clearnc_core.ir.EvalVal {
+    let kw: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    kw.insert("name", .Str(name.clone()))
+    kw.insert("center", xy_val(cx, cy))
+    kw.insert("size", xy_val(w, h))
+    kw.insert("z_top", qty_mm(z_top))
+    .Call { name: "clamp", args: [], kwargs: kw }
+}
+
+priv fn make_base_mill3_program() -> clearnc_core.ir.ExpandedProgram {
+    let prog = clearnc_core.ir.ExpandedProgram.empty()
+    prog.name = "TestMill3"
+    prog.flavor = "mill_3axis"
+    prog.units = "metric"
+    prog.stock.insert("form", .Ident("block"))
+    prog.stock.insert("size", .Tuple([qty_mm(200.0), qty_mm(120.0), qty_mm(20.0)]))
+
+    let em12_f: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    em12_f.insert("type", .Ident("flat_end_mill"))
+    em12_f.insert("dia", qty_mm(12.0))
+    em12_f.insert("flutes", .Qty(clearnc_core.units.Quantity.count(4.0)))
+    em12_f.insert("flute_len", qty_mm(25.0))
+    em12_f.insert("reach", qty_mm(40.0))
+    em12_f.insert("center_cutting", .Bool(false))
+    prog.tools.insert("em12", clearnc_core.ir.ToolDef { name: "em12", fields: em12_f })
+
+    let em6_f: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    em6_f.insert("type", .Ident("flat_end_mill"))
+    em6_f.insert("dia", qty_mm(6.0))
+    em6_f.insert("flutes", .Qty(clearnc_core.units.Quantity.count(3.0)))
+    em6_f.insert("flute_len", qty_mm(24.0))
+    em6_f.insert("reach", qty_mm(30.0))
+    em6_f.insert("center_cutting", .Bool(true))
+    prog.tools.insert("em6", clearnc_core.ir.ToolDef { name: "em6", fields: em6_f })
+
+    let d5_f: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    d5_f.insert("type", .Ident("twist_drill"))
+    d5_f.insert("dia", qty_mm(5.0))
+    d5_f.insert("max_depth", qty_mm(30.0))
+    prog.tools.insert("d5", clearnc_core.ir.ToolDef { name: "d5", fields: d5_f })
+
+    let tap6_f: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    tap6_f.insert("type", .Ident("rigid_tap"))
+    tap6_f.insert("spec", .Str("M6x1.0"))
+    tap6_f.insert("lead_threads", .Qty(clearnc_core.units.Quantity.count(2.5)))
+    tap6_f.insert("max_depth", qty_mm(20.0))
+    prog.tools.insert("tap6", clearnc_core.ir.ToolDef { name: "tap6", fields: tap6_f })
+
+    let face50_f: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    face50_f.insert("type", .Ident("face_mill"))
+    face50_f.insert("dia", qty_mm(50.0))
+    face50_f.insert("flutes", .Qty(clearnc_core.units.Quantity.count(5.0)))
+    face50_f.insert("reach", qty_mm(40.0))
+    face50_f.insert("max_step_over", qty_pct(75.0))
+    prog.tools.insert("face50", clearnc_core.ir.ToolDef { name: "face50", fields: face50_f })
+
+    prog.contours.insert("pkt", rect_contour("pkt", 0.0, 0.0, 60.0, 40.0))
+    prog.contours.insert("boss", circle_contour("boss", 0.0, 0.0, 20.0))
+    prog.contours.insert("big_boss", rect_contour("big_boss", 0.0, 0.0, 54.0, 34.0))
+    prog
+}
+
+priv fn make_standard_setup(ops: Vec<clearnc_core.ir.ExpandedOp>) -> clearnc_core.ir.ExpandedSetup {
+    let datum: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    datum.insert("x_zero", .Ident("stock_center"))
+    datum.insert("y_zero", .Ident("stock_center"))
+    datum.insert("z_zero", .Ident("stock_top"))
+
+    let safety: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    safety.insert("retract_z", qty_mm(30.0))
+    safety.insert("clearance_z", qty_mm(2.0))
+    safety.insert("cut_direction", .Ident("climb"))
+
+    clearnc_core.ir.ExpandedSetup {
+        index: 1,
+        title: "Op 1",
+        datum,
+        safety,
+        steps: [clearnc_core.ir.ExpandedStep { index: 1, title: "S1", ops: ops.clone() }],
+    }
+}
+
+test "parse_tap_spec parses standard ISO metric thread specs" {
+    assert parse_tap_spec("M6x1.0") == .Some((6.0, 1.0))
+    assert parse_tap_spec("M8x1.25") == .Some((8.0, 1.25))
+    assert parse_tap_spec("m10X1.5") == .Some((10.0, 1.5))
+    assert parse_tap_spec("UNC 1/4-20") == .None
+    assert parse_tap_spec("M6") == .None
+    assert parse_tap_spec("M0x1.0") == .None
+}
+
+test "universal checks reject bad flavor, non-metric units, and empty setups" {
+    let p1 = clearnc_core.ir.ExpandedProgram.empty()
+    p1.flavor = "laser"
+    p1.units = "metric"
+    let r1 = validate_expanded(p1, .None)
+    assert !r1.ok()
+    assert has_rule(r1, "CNC-U00", "invalid_flavor")
+
+    let p2 = clearnc_core.ir.ExpandedProgram.empty()
+    p2.flavor = "mill_3axis"
+    p2.units = "imperial"
+    let r2 = validate_expanded(p2, .None)
+    assert !r2.ok()
+    assert has_rule(r2, "CNC-U01", "units_metric_only")
+    assert has_rule(r2, "CNC-U02", "no_setups")
+}
+
+test "machine limits catch 10000 rpm on haas_vf2 and pass on haas_vf2ss" {
+    let prog = make_base_mill3_program()
+    let f: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    f.insert("tool", .Ident("em6"))
+    f.insert("boundary", .Ident("pkt"))
+    f.insert("z_top", qty_mm(0.0))
+    f.insert("z_bottom", qty_mm(-6.0))
+    f.insert("step_down", qty_mm(3.0))
+    f.insert("speed", qty_rpm(10000.0))
+    f.insert("feed", qty_feed(1200.0))
+    prog.setups.push(make_standard_setup([clearnc_core.ir.ExpandedOp { kind: "pocket", fields: f }]))
+
+    let vf2 = MachineLimits.new(8100.0, 762.0, 406.0, 508.0)
+    let vf2ss = MachineLimits.new(12000.0, 762.0, 406.0, 508.0)
+
+    let rep_vf2 = validate_expanded(prog, .Some(vf2))
+    assert !rep_vf2.ok()
+    assert has_rule(rep_vf2, "CNC-MC01", "machine_spindle_rpm_exceeded")
+
+    let rep_vf2ss = validate_expanded(prog, .Some(vf2ss))
+    assert rep_vf2ss.ok()
+}
+
+test "machine travel envelope rejects oversized stock" {
+    let prog = make_base_mill3_program()
+    prog.stock.insert("size", .Tuple([qty_mm(900.0), qty_mm(120.0), qty_mm(20.0)]))
+    prog.setups.push(make_standard_setup([]))
+
+    let vf2 = MachineLimits.new(8100.0, 762.0, 406.0, 508.0)
+    let rep = validate_expanded(prog, .Some(vf2))
+    assert !rep.ok()
+    assert has_rule(rep, "CNC-MC02", "machine_travel_exceeded")
+}
+
+test "CNC-M01 blocks non-center-cutting plunge unless helix entry is provided" {
+    let prog = make_base_mill3_program()
+    let f1: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    f1.insert("tool", .Ident("em12"))
+    f1.insert("boundary", .Ident("pkt"))
+    f1.insert("z_top", qty_mm(0.0))
+    f1.insert("z_bottom", qty_mm(-6.0))
+    f1.insert("step_down", qty_mm(3.0))
+    f1.insert("speed", qty_rpm(6000.0))
+    f1.insert("feed", qty_feed(900.0))
+    prog.setups.push(make_standard_setup([clearnc_core.ir.ExpandedOp { kind: "pocket", fields: f1 }]))
+
+    let rep1 = validate_expanded(prog, .None)
+    assert !rep1.ok()
+    assert has_rule(rep1, "CNC-M01", "mill_non_center_plunge")
+
+    // Adding entry: helix(...) satisfies CNC-M01.
+    let prog2 = make_base_mill3_program()
+    let f2: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    f2.insert("tool", .Ident("em12"))
+    f2.insert("boundary", .Ident("pkt"))
+    f2.insert("z_top", qty_mm(0.0))
+    f2.insert("z_bottom", qty_mm(-6.0))
+    f2.insert("step_down", qty_mm(3.0))
+    f2.insert("entry", .Call { name: "helix", args: [], kwargs: Map.new() })
+    f2.insert("speed", qty_rpm(6000.0))
+    f2.insert("feed", qty_feed(900.0))
+    prog2.setups.push(make_standard_setup([clearnc_core.ir.ExpandedOp { kind: "pocket", fields: f2 }]))
+
+    let rep2 = validate_expanded(prog2, .None)
+    assert rep2.ok()
+}
+
+test "CNC-M02 and CNC-M03 enforce tap pilot hole and blind tap lead clearance" {
+    let prog = make_base_mill3_program()
+
+    // Hole 1: tap with no pilot -> CNC-M02
+    let tap_no_pilot: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    tap_no_pilot.insert("tool", .Ident("tap6"))
+    tap_no_pilot.insert("at", .List([xy_val(10.0, 10.0)]))
+    tap_no_pilot.insert("z_top", qty_mm(0.0))
+    tap_no_pilot.insert("depth", qty_mm(10.0))
+    tap_no_pilot.insert("speed", qty_rpm(800.0))
+
+    // Hole 2: pilot drilled only 11mm for 10mm M6x1.0 tap (needs +2.5mm) -> CNC-M03
+    let drill_short: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    drill_short.insert("tool", .Ident("d5"))
+    drill_short.insert("at", .List([xy_val(0.0, 0.0)]))
+    drill_short.insert("z_top", qty_mm(0.0))
+    drill_short.insert("depth", qty_mm(11.0))
+    drill_short.insert("speed", qty_rpm(4000.0))
+    drill_short.insert("feed", qty_feed(400.0))
+
+    let tap_short: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    tap_short.insert("tool", .Ident("tap6"))
+    tap_short.insert("at", .List([xy_val(0.0, 0.0)]))
+    tap_short.insert("z_top", qty_mm(0.0))
+    tap_short.insert("depth", qty_mm(10.0))
+    tap_short.insert("speed", qty_rpm(800.0))
+
+    let ops: Vec<clearnc_core.ir.ExpandedOp> = [
+        clearnc_core.ir.ExpandedOp { kind: "tap", fields: tap_no_pilot },
+        clearnc_core.ir.ExpandedOp { kind: "drill", fields: drill_short },
+        clearnc_core.ir.ExpandedOp { kind: "tap", fields: tap_short },
+    ]
+    prog.setups.push(make_standard_setup(ops))
+
+    let rep = validate_expanded(prog, .None)
+    assert !rep.ok()
+    assert has_rule(rep, "CNC-M02", "mill_tap_requires_pilot")
+    assert has_rule(rep, "CNC-M03", "mill_tap_blind_clearance")
+}
+
+test "CNC-M06 and CNC-M07 enforce clamp keep-out, retract clearance, and clamp_swap release" {
+    let prog = make_base_mill3_program()
+    let wh: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    wh.insert("type", .Ident("strap_clamps"))
+    wh.insert("keep_out", .List([
+        make_clamp_val("left_strap", -85.0, 0.0, 30.0, 40.0, 18.0),
+        make_clamp_val("right_strap", 85.0, 0.0, 30.0, 40.0, 18.0),
+    ]))
+
+    // Drill inside left_strap BEFORE release -> CNC-M06.
+    let d_hit: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    d_hit.insert("tool", .Ident("d5"))
+    d_hit.insert("at", .List([xy_val(-85.0, 0.0)]))
+    d_hit.insert("z_top", qty_mm(0.0))
+    d_hit.insert("depth", qty_mm(12.0))
+    d_hit.insert("speed", qty_rpm(2000.0))
+    d_hit.insert("feed", qty_feed(200.0))
+
+    let su = make_standard_setup([clearnc_core.ir.ExpandedOp { kind: "drill", fields: d_hit }])
+    su.workholding = wh.clone()
+    su.safety.insert("retract_z", qty_mm(15.0)) // Below clamp z_top=18mm -> CNC-M07
+    prog.setups.push(move su)
+
+    let rep = validate_expanded(prog, .None)
+    assert !rep.ok()
+    assert has_rule(rep, "CNC-M06", "mill_clamp_collision")
+    assert has_rule(rep, "CNC-M07", "mill_retract_below_clamp")
+
+    // Now mirror clamp_swap_plate_mill3.cnc: retract_z=35mm, drill at (-85, 0) AFTER clamp_swap release -> PASS!
+    let prog2 = make_base_mill3_program()
+    let swap_f: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    swap_f.insert("release_clamps", .List([.Str("left_strap"), .Str("right_strap")]))
+    swap_f.insert("pause_reason", .Str("Move strap clamps inward"))
+
+    let d_after: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    d_after.insert("tool", .Ident("d5"))
+    d_after.insert("at", .List([xy_val(-85.0, 0.0), xy_val(85.0, 0.0)]))
+    d_after.insert("z_top", qty_mm(0.0))
+    d_after.insert("depth", qty_mm(16.0))
+    d_after.insert("speed", qty_rpm(2000.0))
+    d_after.insert("feed", qty_feed(200.0))
+
+    let su2 = make_standard_setup([
+        clearnc_core.ir.ExpandedOp { kind: "clamp_swap", fields: swap_f },
+        clearnc_core.ir.ExpandedOp { kind: "drill", fields: d_after },
+    ])
+    su2.workholding = wh
+    su2.safety.insert("retract_z", qty_mm(35.0))
+    prog2.setups.push(move su2)
+
+    let rep2 = validate_expanded(prog2, .None)
+    assert rep2.ok()
+}
+
+test "CNC-M05, CNC-M09, CNC-M10, CNC-M11, and CNC-M15 catch geometry and setup violations" {
+    let prog = make_base_mill3_program()
+
+    // Face mill stepover 85% > max_step_over 75% -> CNC-M09
+    let fm: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    fm.insert("tool", .Ident("face50"))
+    fm.insert("from_z", qty_mm(2.0))
+    fm.insert("to_z", qty_mm(0.0))
+    fm.insert("step_down", qty_mm(1.0))
+    fm.insert("step_over", qty_pct(85.0))
+    fm.insert("speed", qty_rpm(3000.0))
+    fm.insert("feed", qty_feed(1200.0))
+
+    // Pocket with narrow gap between pkt (40mm H) and big_boss (34mm dia -> 3mm gap) for em6 (6mm dia) -> CNC-M10
+    // Also z_bottom = -35mm exceeds em6 reach 30mm & flute_len 24mm -> CNC-M05
+    let pkt: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    pkt.insert("tool", .Ident("em6"))
+    pkt.insert("boundary", .Ident("pkt"))
+    pkt.insert("islands", .List([.Ident("big_boss")]))
+    pkt.insert("z_top", qty_mm(0.0))
+    pkt.insert("z_bottom", qty_mm(-35.0))
+    pkt.insert("step_down", qty_mm(3.0))
+    pkt.insert("speed", qty_rpm(8000.0))
+    pkt.insert("feed", qty_feed(1000.0))
+
+    let su = make_standard_setup([
+        clearnc_core.ir.ExpandedOp { kind: "face_mill", fields: fm },
+        clearnc_core.ir.ExpandedOp { kind: "pocket", fields: pkt },
+    ])
+    su.datum.insert("x_zero", .Ident("left_edge")) // CNC-M15 on block stock
+    prog.setups.push(move su)
+
+    // Setup 2 with empty datum -> CNC-M11
+    let su_nodatum = clearnc_core.ir.ExpandedSetup { index: 2, title: "NoDatum" }
+    prog.setups.push(move su_nodatum)
+
+    let rep = validate_expanded(prog, .None)
+    assert !rep.ok()
+    assert has_code(rep, "CNC-M05")
+    assert has_rule(rep, "CNC-M09", "mill_face_step_over")
+    assert has_rule(rep, "CNC-M10", "mill_pocket_island_no_clearance")
+    assert has_rule(rep, "CNC-M11", "mill_datum_required")
+    assert has_rule(rep, "CNC-M15", "xy_datum_not_supported")
+}
+
+test "intent-only manifold with rest_pocket auto from_tool, verify_size, and thread_mill validates cleanly" {
+    let src = """
+        clearnc v1
+        program "IntentManifold" { flavor: mill_3axis, units: metric, material: "SUS304", author: engineer }
+        stock { form: block, size: (140mm, 100mm, 22mm) }
+        tools {
+          tool probe3d  { type: touch_probe, tip_dia: 6mm, reach: 50mm }
+          tool face_63  { type: face_mill, dia: 63mm, flutes: 5, reach: 40mm }
+          tool em_10    { type: flat_end_mill, dia: 10mm, flutes: 4, flute_len: 22mm, reach: 26mm, center_cutting: true }
+          tool em_4     { type: flat_end_mill, dia: 4mm, flutes: 4, flute_len: 12mm, reach: 14mm, center_cutting: true }
+          tool em_6_fin { type: flat_end_mill, dia: 6mm, flutes: 4, flute_len: 14mm, reach: 16mm, center_cutting: true }
+          tool drill_85 { type: twist_drill, dia: 8.5mm, max_depth: 25mm }
+          tool tm_m10   { type: thread_mill, dia: 7.5mm, flutes: 3, flute_len: 16mm, reach: 20mm }
+        }
+        contour main_cavity { rect center: (-18mm, 0mm), size: (64mm, 50mm), corner_rad: 3.5mm }
+        contour finish_bore { circle center: (36mm, 18mm), dia: 24mm }
+        setup "Op1" (axis: +Z) {
+          workholding { type: vise, grip_z: 8mm, jaw_top_z: -14mm }
+          datum { work_offset: "G54", x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+          safety { retract_z: 30mm, clearance_z: 3mm, cut_direction: climb }
+          step "Face" { face_mill { tool: face_63, to_z: -0.5mm } }
+          step "RoughAndRest" {
+            pocket { tool: em_10, boundary: main_cavity, depth: 6mm, strategy: adaptive, leave_wall: 0.25mm }
+            rest_pocket { tool: em_4, boundary: main_cavity }
+          }
+          step "FinishBore" {
+            pocket { tool: em_10, boundary: finish_bore, depth: 6mm, strategy: adaptive }
+            profile_inside { tool: em_6_fin, contour: finish_bore, verify_size: 0.015mm }
+          }
+          step "ThreadMill" {
+            drill { tool: drill_85, at: [(36mm, -20mm)], depth: 11.5mm }
+            thread_mill { tool: tm_m10, at: [(36mm, -20mm)], spec: "M10x1.5", depth: 9mm }
+          }
+        }
+    """
+    let (exp_opt, exp_rep) = clearnc_core.expander.parse_and_expand(src)
+    assert exp_rep.ok()
+    let .Some(exp) = exp_opt else { assert false; return }
+    let rep = validate_expanded(exp, .None)
+    assert rep.ok()
+}
+
+test "verify_size without touch_probe, G68 missing contour, engrave empty text, and bad t_slot are rejected" {
+    let src = """
+        clearnc v1
+        program "ExtraMill3Checks" { flavor: mill_3axis, units: metric, material: "6061", author: engineer }
+        stock { form: block, size: (100mm, 80mm, 20mm) }
+        tools {
+          tool em6  { type: flat_end_mill, dia: 6mm, flutes: 3, flute_len: 18mm, reach: 30mm, center_cutting: true }
+          tool eng  { type: engraving_mill, dia: 3mm, reach: 20mm }
+          tool ts   { type: t_slot_cutter, dia: 12mm, neck_dia: 14mm, cutter_thickness: 4mm, reach: 30mm }
+          tool tm   { type: thread_mill, dia: 9.5mm, flutes: 3, flute_len: 15mm, reach: 20mm }
+        }
+        contour bore1 { circle center: (0mm, 0mm), dia: 20mm }
+        setup "S1" {
+          datum {
+            x_zero: stock_center, y_zero: stock_center, z_zero: stock_top,
+            pickup_mode: probe,
+            rotation: two_hole(hole_a: bore1, hole_b: missing_hole)
+          }
+          safety { retract_z: 25mm, clearance_z: 2mm }
+          step "Checks" {
+            profile_inside { tool: em6, contour: bore1, z_top: 0mm, z_bottom: -5mm, verify_size: 0.02mm }
+            engrave { tool: eng, text: "", depth: 0.3mm }
+            t_slot { tool: ts, z_top: -4mm, z_bottom: -8mm }
+            thread_mill { tool: tm, at: [(20mm, 0mm)], spec: "M10x1.5", depth: 8mm }
+          }
+        }
+    """
+    let (exp_opt, _) = clearnc_core.expander.parse_and_expand(src)
+    let .Some(exp) = exp_opt else { assert false; return }
+    let rep = validate_expanded(exp, .None)
+    assert !rep.ok()
+    assert has_rule(rep, "CNC-U10", "probe_pickup_requires_touch_probe")
+    assert has_rule(rep, "CNC-M10", "missing_datum_reference")
+    assert has_rule(rep, "CNC-U14", "missing_required_parameter")
+    assert has_rule(rep, "CNC-U03", "invalid_tslot_cutter_geometry")
+    assert has_rule(rep, "CNC-M10", "mill_thread_mill_oversize")
+    assert has_rule(rep, "CNC-M02", "mill_tap_requires_pilot")
+}
+
+test "off-center tight boss (l_bracket) and multi-stage workholding (mocha01) validate cleanly" {
+    // 1. Off-center tight boss inside lower_pocket: 7mm gap on right side, wide open on left side.
+    let l_bracket_src = """
+        clearnc v1
+        program "OffCenterTightBoss" { flavor: mill_3axis, units: metric, material: "6061-T6", author: engineer }
+        stock { form: block, size: (140mm, 100mm, 25mm) }
+        tools {
+          tool rough_10 { type: flat_end_mill, dia: 10mm, flutes: 3, flute_len: 26mm, reach: 42mm, center_cutting: true }
+          tool finish_6 { type: flat_end_mill, dia: 6mm,  flutes: 3, flute_len: 22mm, reach: 32mm, center_cutting: true }
+        }
+        contour lower_pocket { rect center: (10mm, -15mm), size: (70mm, 34mm), corner_rad: 5mm }
+        contour tight_boss   { circle center: (30mm, -15mm), dia: 16mm }
+        setup "Op1" (axis: +Z) {
+          datum { x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+          safety { retract_z: 30mm, clearance_z: 2mm, cut_direction: climb }
+          step "TightBossPocket" {
+            pocket { tool: rough_10, boundary: lower_pocket, islands: [tight_boss], z_top: 0mm, z_bottom: -10mm, step_down: 3.5mm, leave_wall: 0.25mm, speed: 7800 rpm, feed: 1700 mm/min }
+            profile_inside { tool: finish_6, contour: lower_pocket, z_top: 0mm, z_bottom: -10mm, step_down: 5mm, speed: 9500 rpm, feed: 1200 mm/min }
+            profile_outside { tool: finish_6, contour: tight_boss, z_top: 0mm, z_bottom: -10mm, step_down: 5mm, speed: 9500 rpm, feed: 1200 mm/min }
+          }
+        }
+    """
+    let (exp1_opt, exp1_rep) = clearnc_core.expander.parse_and_expand(l_bracket_src)
+    assert exp1_rep.ok()
+    let .Some(exp1) = exp1_opt else { assert false; return }
+    let rep1 = validate_expanded(exp1, .None)
+    assert rep1.ok()
+
+    // 2. Multi-stage workholding setup with outer_profile spanning end strap clamps.
+    let ms_src = """
+        clearnc v1
+        program "MultiStageBedplate" { flavor: mill_3axis, units: metric, material: "6061-T6", author: engineer }
+        stock { form: block, size: (660mm, 200mm, 24mm) }
+        tools {
+          tool rough_12 { type: flat_end_mill, dia: 12mm, flutes: 4, flute_len: 28mm, reach: 45mm, center_cutting: true }
+        }
+        contour outer_profile { rect center: (0mm, 0mm), size: (650mm, 190mm), corner_rad: 6mm }
+        setup "Op1" (axis: +Z) {
+          workholding {
+            type: strap_clamps,
+            keep_out: [clamp(name: "op1_end", center: (325mm, 0mm), size: (100mm, 44mm), z_top: 16mm)],
+            stages: [
+              stage(name: "Stage1A", keep_out: [clamp(name: "op1_end", center: (325mm, 0mm), size: (100mm, 44mm), z_top: 16mm)]),
+              stage(name: "Stage1B", keep_out: [clamp(name: "op1_edge", center: (215mm, 82mm), size: (40mm, 68mm), z_top: 16mm)])
+            ]
+          }
+          datum { x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+          safety { retract_z: 35mm, clearance_z: 2mm, cut_direction: climb }
+          step "OuterProfile" {
+            profile_outside { tool: rough_12, contour: outer_profile, z_top: 0mm, z_bottom: -11.5mm, step_down: 4mm, speed: 2000 rpm, feed: 380 mm/min }
+          }
+        }
+    """
+    let (exp2_opt, exp2_rep) = clearnc_core.expander.parse_and_expand(ms_src)
+    assert exp2_rep.ok()
+    let .Some(exp2) = exp2_opt else { assert false; return }
+    let rep2 = validate_expanded(exp2, .None)
+    assert rep2.ok()
+}
+
+

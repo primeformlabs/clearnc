@@ -1,0 +1,2117 @@
+/// Closed-Loop In-Process Probing & Adaptive Tool-Wear Compensation for ClearNC 3-axis milling.
+///
+/// Supports two zero-breakage invocation forms:
+/// 1. Inline on finish operations (`profile_inside`, `profile_outside`, `pocket`):
+///    `verify_size: { tol: 0.015mm, max_adjust: 0.05mm, recut: true }`
+///    or `in_process_probe: true` / `in_process_probe: { ... }`
+/// 2. Explicit declarative `probe_adjust` operation:
+///    `probe_adjust { contour: left_slot, tool: em_6, z_depth: -4mm, tol: 0.015mm, max_adjust: 0.05mm, recut: true }`
+///
+/// Emits dual-mode shop-floor G-code matching ClearNC's `PickupMode`:
+/// - **Probe mode** (Renishaw Inspection Plus on Fanuc / Mitsubishi M80 / Haas / Mazak / Syntec /
+///   Brother, `CYCLE977` + `_OVR` + `$TC_DP12` on Siemens 828D/840D, `CALL OO10` + `VTOFD` on
+///   Okuma OSP-M) with strict `max_adjust` safety alarm clamping and optional conditional spring recut.
+/// - **Manual / Guided mode** (non-probed machines): structured `M00` operator gauge-check stop
+///   with exact nominal target, tolerance band, `D`-offset register, sign guidance, and optional
+///   post-adjustment spring pass — zero broken macro calls.
+namespace clearnc_core.inprocess_probe
+
+pub const DEFAULT_TOL_MM: f64 = 0.015
+pub const DEFAULT_MIN_MAX_ADJUST_MM: f64 = 0.05
+
+/// Allowed subkeys inside inline `verify_size: { ... }` or `in_process_probe: { ... }`.
+pub const INLINE_PROBE_KEYS: [str; 9] = [
+    "tol",
+    "max_adjust",
+    "recut",
+    "z_depth",
+    "probe_tool",
+    "axis",
+    "feature",
+    "nominal",
+    "manual_note",
+]
+
+/// Allowed fields on the explicit `probe_adjust` operation.
+pub const PROBE_ADJUST_KEYS: [str; 12] = [
+    "contour",
+    "boundary",
+    "tool",
+    "probe_tool",
+    "feature",
+    "axis",
+    "z_depth",
+    "tol",
+    "max_adjust",
+    "recut",
+    "nominal",
+    "manual_note",
+]
+
+/// Classification of the probed feature geometry.
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ProbeFeatureKind {
+    Bore,
+    Boss,
+    Pocket,
+    Slot,
+    Web,
+}
+
+pub fn ProbeFeatureKind.parse(s: str) -> Option<ProbeFeatureKind> {
+    match std.text.ascii_lower_str(s) {
+        "bore" | "hole" => .Some(.Bore),
+        "boss" | "spigot" | "cylinder" => .Some(.Boss),
+        "pocket" => .Some(.Pocket),
+        "slot" | "groove" => .Some(.Slot),
+        "web" | "island" | "rib" => .Some(.Web),
+        _ => .None,
+    }
+}
+
+pub fn ProbeFeatureKind.as_str(k: ProbeFeatureKind) -> str {
+    match k {
+        .Bore => "bore",
+        .Boss => "boss",
+        .Pocket => "pocket",
+        .Slot => "slot",
+        .Web => "web",
+    }
+}
+
+/// True when cutting inside a cavity (undersize -> decrease D radius wear to cut larger).
+pub fn ProbeFeatureKind.is_internal(k: ProbeFeatureKind) -> bool {
+    k is .Bore | .Pocket | .Slot
+}
+
+/// Renishaw Inspection Plus macro P-number (`P9814` Bore/Boss, `P9812` Pocket/Web).
+pub fn ProbeFeatureKind.renishaw_p_code(k: ProbeFeatureKind) -> i64 {
+    match k {
+        .Bore | .Boss => 9814,
+        .Pocket | .Slot | .Web => 9812,
+    }
+}
+
+/// Siemens SINUMERIK `CYCLE977` `_MVAR` variant code.
+pub fn ProbeFeatureKind.siemens_mvar(k: ProbeFeatureKind) -> i64 {
+    match k {
+        .Bore => 101,
+        .Boss => 102,
+        .Pocket | .Slot => 103,
+        .Web => 104,
+    }
+}
+
+/// Okuma OSP-M `CALL OO10` `PMOD` code.
+pub fn ProbeFeatureKind.okuma_pmod(k: ProbeFeatureKind, axis: ProbeAxis) -> i64 {
+    match k {
+        .Bore => 1,
+        .Boss => 2,
+        .Pocket | .Slot => match axis {
+            .Y => 4,
+            _ => 3,
+        },
+        .Web => match axis {
+            .Y => 6,
+            _ => 5,
+        },
+    }
+}
+
+/// Measured dimension axis for Renishaw / Siemens / Okuma cycles.
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ProbeAxis {
+    Diameter,
+    X,
+    Y,
+}
+
+pub fn ProbeAxis.as_str(a: ProbeAxis) -> str {
+    match a {
+        .Diameter => "d",
+        .X => "x",
+        .Y => "y",
+    }
+}
+
+pub fn ProbeAxis.parse_str(s: str) -> ProbeAxis {
+    match std.text.ascii_lower_str(s) {
+        "x" => .X,
+        "y" => .Y,
+        _ => .Diameter,
+    }
+}
+
+/// Parsed inline `verify_size` / `in_process_probe` configuration attached to a milling op.
+@derive(Default, Eq, Show, std.Json)
+pub struct InlineProbeConfig {
+    pub tol_mm: f64 = DEFAULT_TOL_MM,
+    pub max_adjust_mm: f64 = DEFAULT_MIN_MAX_ADJUST_MM,
+    pub recut: bool = true,
+    pub z_depth_mm: Option<f64> = .None,
+    pub probe_tool: Option<str> = .None,
+    pub axis: Option<str> = .None,
+    pub feature: Option<str> = .None,
+    pub nominal_mm: Option<f64> = .None,
+    pub manual_note: Option<str> = .None,
+}
+
+/// Geometric measurement target derived from a ClearNC contour.
+@derive(Eq, Show)
+pub struct MeasuredFeature {
+    pub contour_name: str,
+    pub feature: ProbeFeatureKind,
+    pub axis: ProbeAxis,
+    pub center_xy: (f64, f64),
+    pub nominal_mm: f64,
+    pub width_x_mm: f64,
+    pub width_y_mm: f64,
+}
+
+/// Snapshot of the last finish cut performed on a named contour in the current setup,
+/// enabling explicit `probe_adjust { contour: ..., recut: true }` to replay the exact
+/// verified finish spring pass with `G41`/`G42` wear compensation.
+@derive(Eq, Show, std.Json)
+pub struct ContourCutSnapshot {
+    pub contour_name: str,
+    pub tool_name: str,
+    pub is_internal: bool,
+    pub z_top_mm: f64,
+    pub z_bottom_mm: f64,
+    pub rpm: Option<f64> = .None,
+    pub coolant: Option<str> = .None,
+    pub spring_pass_moves: Vec<clearnc_core.ir.Move> = [],
+}
+
+/// Mutable compiler state passed from `compile_mill3` into this module.
+@derive(Default, Eq, Show)
+pub struct ProbeCompileCtx {
+    pub moves: Vec<clearnc_core.ir.Move> = [],
+    pub tools_used: Vec<str> = [],
+    pub active_tool: Option<str> = .None,
+    pub last_spindle_rpm: Option<f64> = .None,
+    pub last_coolant: Option<str> = .None,
+    pub at_z_home: bool = true,
+    pub retract_z: f64 = 25.0,
+    pub clearance_z: f64 = 2.0,
+    pub has_probe: bool = false,
+    pub setup_uses_g68: bool = false,
+    pub loop_counter: u64 = 0,
+    pub snapshots: Map<str, ContourCutSnapshot> = Map.new(),
+}
+
+priv fn fmt_f2(v: f64) -> str {
+    std.text.fmt_f64_fixed_ties_even(v, 2)
+}
+
+priv fn fmt_f3(v: f64) -> str {
+    std.text.fmt_f64_fixed_ties_even(v, 3)
+}
+
+priv fn fmt_f4(v: f64) -> str {
+    std.text.fmt_f64_fixed_ties_even(v, 4)
+}
+
+priv fn fmt_u64_pad2(n: u64) -> str {
+    if n < 10 {
+        "0${n}"
+    } else {
+        "${n}"
+    }
+}
+
+priv fn eval_len_val(v: clearnc_core.ir.EvalVal) -> Option<f64> {
+    let .Some(q) = v.as_qty() else { return .None }
+    if q.dimension is .Length | .Diameter | .Radius {
+        .Some(q.value)
+    } else {
+        .None
+    }
+}
+
+priv fn eval_len_field(fields: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<f64> {
+    let .Some(v) = fields.get_view(key) else { return .None }
+    eval_len_val(v)
+}
+
+priv fn str_field(fields: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<str> {
+    let .Some(v) = fields.get_view(key) else { return .None }
+    v.as_str()
+}
+
+priv fn contour_name_of_op(op: clearnc_core.ir.ExpandedOp) -> Option<str> {
+    if str_field(op.fields, "contour") is .Some(c) {
+        return .Some(c)
+    }
+    str_field(op.fields, "boundary")
+}
+
+priv fn tuple_xy_val(v: clearnc_core.ir.EvalVal) -> Option<(f64, f64)> {
+    v.as_xy()
+}
+
+priv fn tuple_xy_field(fields: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<(f64, f64)> {
+    let .Some(v) = fields.get_view(key) else { return .None }
+    v.as_xy()
+}
+
+priv fn extract_poly_xy(fields: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Vec<(f64, f64)> {
+    let pts: Vec<(f64, f64)> = []
+    let .Some(raw) = fields.get_view(key) else { return pts }
+    let .List(items) = raw else { return pts }
+    for it in items {
+        match it {
+            .Tuple(_) => {
+                if it.as_xy() is .Some(pt) {
+                    pts.push(pt)
+                }
+            }
+            .Call { name, args, kwargs } => {
+                if name == "vertex" || name == "pt" {
+                    let arg_xy: Option<(f64, f64)> = if args.len() > 0 {
+                        tuple_xy_val(args[0])
+                    } else {
+                        .None
+                    }
+                    if arg_xy is .Some(pt) {
+                        pts.push(pt)
+                    } else {
+                        let x_opt: Option<f64> = match kwargs.get_view("x") {
+                            .Some(xv) => xv.as_f64(),
+                            .None => .None,
+                        }
+                        let y_opt: Option<f64> = match kwargs.get_view("y") {
+                            .Some(yv) => yv.as_f64(),
+                            .None => .None,
+                        }
+                        match (x_opt, y_opt) {
+                            (.Some(x), .Some(y)) => pts.push((x, y)),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    pts
+}
+
+priv fn key_in_inline_probe_keys(k: str) -> bool {
+    for allowed in INLINE_PROBE_KEYS {
+        if k == allowed {
+            return true
+        }
+    }
+    false
+}
+
+priv fn join_inline_keys() -> str {
+    let items: Vec<str> = []
+    for k in INLINE_PROBE_KEYS {
+        items.push(k.clone())
+    }
+    std.text.join(items, ", ")
+}
+
+/// Returns `true` when an op specifies a truthy `verify_size` or `in_process_probe` field.
+pub fn has_inline_probe(op: clearnc_core.ir.ExpandedOp) -> bool {
+    let raw_opt: Option<clearnc_core.ir.EvalVal> = match op.fields.get_cloned("verify_size") {
+        .Some(v) => .Some(v),
+        .None => op.fields.get_cloned("in_process_probe"),
+    }
+    let .Some(raw) = raw_opt else { return false }
+    match raw {
+        .Bool(b) => b,
+        .Qty(q) => q.dimension == .Length,
+        .Call { .. } => true,
+        _ => false,
+    }
+}
+
+/// Parse inline `verify_size` / `in_process_probe` field from an op.
+/// Returns `.None` when omitted or explicitly `false`.
+pub fn extract_inline_probe_config(
+    op: clearnc_core.ir.ExpandedOp,
+) -> Option<Result<InlineProbeConfig, str>> {
+    let pair_opt: Option<(str, clearnc_core.ir.EvalVal)> = match op.fields.get_cloned("verify_size") {
+        .Some(v) => .Some(("verify_size", v)),
+        .None => match op.fields.get_cloned("in_process_probe") {
+            .Some(v) => .Some(("in_process_probe", v)),
+            .None => .None,
+        },
+    }
+    let .Some((field_name, raw)) = pair_opt else { return .None }
+
+    match raw {
+        .Bool(false) => .None,
+        .Bool(true) => .Some(.Ok(InlineProbeConfig {})),
+        .Qty(q) if q.dimension == .Length => {
+            let tol_mm = q.value
+            let max_adjust_mm = (tol_mm * 3.0).max(DEFAULT_MIN_MAX_ADJUST_MM)
+            .Some(.Ok(InlineProbeConfig { tol_mm, max_adjust_mm }))
+        }
+        .Call { args, kwargs, .. } => {
+            if !args.is_empty() {
+                return .Some(.Err(
+                    "'${field_name}' does not accept positional arguments; use named keys such as '{ tol: 0.015mm, max_adjust: 0.05mm, recut: true }'.",
+                ))
+            }
+            for k in kwargs.keys_view() {
+                if !key_in_inline_probe_keys(k) {
+                    return .Some(.Err(
+                        "Unknown key '${k}' in '${field_name}'. Allowed keys: ${join_inline_keys()}.",
+                    ))
+                }
+            }
+            let tol_mm: f64 = match kwargs.get_view("tol") {
+                .Some(v) => match eval_len_val(v) {
+                    .Some(x) => x,
+                    .None => return .Some(.Err(
+                        "'${field_name}.tol' must be a length quantity (e.g. 0.015mm).",
+                    )),
+                },
+                .None => DEFAULT_TOL_MM,
+            }
+            let max_adjust_mm: f64 = match kwargs.get_view("max_adjust") {
+                .Some(v) => match eval_len_val(v) {
+                    .Some(x) => x,
+                    .None => return .Some(.Err(
+                        "'${field_name}.max_adjust' must be a length quantity (e.g. 0.05mm).",
+                    )),
+                },
+                .None => (tol_mm * 3.0).max(DEFAULT_MIN_MAX_ADJUST_MM),
+            }
+            let recut: bool = match kwargs.get_view("recut") {
+                .Some(v) => match v.as_bool() {
+                    .Some(b) => b,
+                    .None => return .Some(.Err(
+                        "'${field_name}.recut' must be a boolean (true or false).",
+                    )),
+                },
+                .None => true,
+            }
+            let z_depth_mm: Option<f64> = match kwargs.get_view("z_depth") {
+                .Some(v) => match eval_len_val(v) {
+                    .Some(x) => .Some(x),
+                    .None => return .Some(.Err(
+                        "'${field_name}.z_depth' must be a length quantity (e.g. -4mm).",
+                    )),
+                },
+                .None => .None,
+            }
+            let nominal_mm: Option<f64> = match kwargs.get_view("nominal") {
+                .Some(v) => match eval_len_val(v) {
+                    .Some(x) => .Some(x),
+                    .None => return .Some(.Err(
+                        "'${field_name}.nominal' must be a length or diameter quantity.",
+                    )),
+                },
+                .None => .None,
+            }
+            let probe_tool = str_field(kwargs, "probe_tool")
+            let axis = str_field(kwargs, "axis")
+            let feature = str_field(kwargs, "feature")
+            let manual_note = str_field(kwargs, "manual_note")
+            .Some(.Ok(InlineProbeConfig {
+                tol_mm,
+                max_adjust_mm,
+                recut,
+                z_depth_mm,
+                probe_tool,
+                axis,
+                feature,
+                nominal_mm,
+                manual_note,
+            }))
+        }
+        _ => .Some(.Err(
+            "'${field_name}' must be a boolean (`true`/`false`), a length tolerance (`0.015mm`), or a record (`{ tol: 0.015mm, max_adjust: 0.05mm, recut: true }`).",
+        )),
+    }
+}
+
+/// Find the first declared spindle touch probe in `tools { ... }`, honoring declaration order.
+pub fn find_default_probe_tool(prog: clearnc_core.ir.ExpandedProgram) -> Option<str> {
+    for name in prog.tools_declared {
+        if prog.tools.get_view(name) is .Some(tdef) {
+            if str_field(tdef.fields, "type") is .Some(tt) {
+                if tt == "touch_probe" || tt == "probe" {
+                    return .Some(name.clone())
+                }
+            }
+        }
+    }
+    for name in prog.tools.keys_view() {
+        if prog.tools.get_view(name) is .Some(tdef) {
+            if str_field(tdef.fields, "type") is .Some(tt) {
+                if tt == "touch_probe" || tt == "probe" {
+                    return .Some(name.clone())
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Infer measurable feature type, axis, center, and nominal dimension from a ClearNC contour.
+pub fn infer_feature_from_contour(
+    contour: clearnc_core.ir.EvaluatedContour,
+    transform: clearnc_core.ir.Transform2D,
+    default_internal: bool,
+    feature_override: Option<str>,
+    axis_override: Option<str>,
+    nominal_override: Option<f64>,
+) -> Option<MeasuredFeature> {
+    let explicit_feature: Option<ProbeFeatureKind> = match feature_override {
+        .Some(s) => {
+            if std.text.ascii_lower_str(s) == "auto" {
+                .None
+            } else {
+                ProbeFeatureKind.parse(s)
+            }
+        }
+        .None => .None,
+    }
+
+    let axis_override_lower: Option<str> = match axis_override {
+        .Some(s) => .Some(std.text.ascii_lower_str(s)),
+        .None => .None,
+    }
+
+    for it in contour.items {
+        if it.kind == "circle" {
+            let (cx, cy) = tuple_xy_field(it.fields, "center") ?? (0.0, 0.0)
+            let center_xy = transform.apply_xy(cx, cy)
+            let dia_opt: Option<f64> = match eval_len_field(it.fields, "dia") {
+                .Some(d) => .Some(d),
+                .None => match eval_len_field(it.fields, "rad") {
+                    .Some(r) => .Some(r * 2.0),
+                    .None => .None,
+                },
+            }
+            let .Some(dia_raw) = dia_opt else { return .None }
+            let dia = dia_raw.abs()
+            let feature = explicit_feature ?? if default_internal { .Bore } else { .Boss }
+            let nominal_mm = (nominal_override ?? dia).abs()
+            return .Some(MeasuredFeature {
+                contour_name: contour.name.clone(),
+                feature,
+                axis: .Diameter,
+                center_xy,
+                nominal_mm,
+                width_x_mm: dia,
+                width_y_mm: dia,
+            })
+        }
+        if it.kind == "rect" {
+            let (cx, cy) = tuple_xy_field(it.fields, "center") ?? (0.0, 0.0)
+            let .Some((w_raw, h_raw)) = tuple_xy_field(it.fields, "size") else { return .None }
+            let hw = w_raw.abs() * 0.5
+            let hh = h_raw.abs() * 0.5
+            let corners: [(f64, f64); 4] = [
+                transform.apply_xy(cx - hw, cy - hh),
+                transform.apply_xy(cx + hw, cy - hh),
+                transform.apply_xy(cx + hw, cy + hh),
+                transform.apply_xy(cx - hw, cy + hh),
+            ]
+            let min_x = std.f64.INFINITY
+            let max_x = -std.f64.INFINITY
+            let min_y = std.f64.INFINITY
+            let max_y = -std.f64.INFINITY
+            for p in corners {
+                if p.0 < min_x { min_x = p.0 }
+                if p.0 > max_x { max_x = p.0 }
+                if p.1 < min_y { min_y = p.1 }
+                if p.1 > max_y { max_y = p.1 }
+            }
+            let wx = (max_x - min_x).abs()
+            let wy = (max_y - min_y).abs()
+            let center_xy = ((min_x + max_x) * 0.5, (min_y + max_y) * 0.5)
+
+            let aspect = wx.max(wy) / wx.min(wy).max(1e-6)
+            let feature = explicit_feature ?? if default_internal {
+                if aspect >= 1.5 { .Slot } else { .Pocket }
+            } else {
+                .Web
+            }
+
+            let axis: ProbeAxis = match axis_override_lower {
+                .Some("x") => .X,
+                .Some("y") => .Y,
+                _ => if wy < wx { .Y } else { .X },
+            }
+            let nom_auto = match axis {
+                .Y => wy,
+                _ => wx,
+            }
+            return .Some(MeasuredFeature {
+                contour_name: contour.name.clone(),
+                feature,
+                axis,
+                center_xy,
+                nominal_mm: (nominal_override ?? nom_auto).abs(),
+                width_x_mm: wx,
+                width_y_mm: wy,
+            })
+        }
+        if it.kind == "polygon" {
+            let raw_pts = extract_poly_xy(it.fields, "points")
+            if raw_pts.len() >= 3 {
+                let min_x = std.f64.INFINITY
+                let max_x = -std.f64.INFINITY
+                let min_y = std.f64.INFINITY
+                let max_y = -std.f64.INFINITY
+                for rp in raw_pts {
+                    let p = transform.apply_xy(rp.0, rp.1)
+                    if p.0 < min_x { min_x = p.0 }
+                    if p.0 > max_x { max_x = p.0 }
+                    if p.1 < min_y { min_y = p.1 }
+                    if p.1 > max_y { max_y = p.1 }
+                }
+                let wx = (max_x - min_x).abs()
+                let wy = (max_y - min_y).abs()
+                let center_xy = ((min_x + max_x) * 0.5, (min_y + max_y) * 0.5)
+                let aspect = wx.max(wy) / wx.min(wy).max(1e-6)
+                let feature = explicit_feature ?? if default_internal {
+                    if aspect >= 1.5 { .Slot } else { .Pocket }
+                } else {
+                    .Web
+                }
+                let axis: ProbeAxis = match axis_override_lower {
+                    .Some("x") => .X,
+                    .Some("y") => .Y,
+                    _ => if wy < wx { .Y } else { .X },
+                }
+                let nom_auto = match axis {
+                    .Y => wy,
+                    _ => wx,
+                }
+                return .Some(MeasuredFeature {
+                    contour_name: contour.name.clone(),
+                    feature,
+                    axis,
+                    center_xy,
+                    nominal_mm: (nominal_override ?? nom_auto).abs(),
+                    width_x_mm: wx,
+                    width_y_mm: wy,
+                })
+            }
+        }
+    }
+    .None
+}
+
+/// Pick a safe automatic probe Z depth between `z_top` and `z_bottom` (strictly above floor & vise).
+pub fn auto_probe_z_depth(z_top: f64, z_bottom: f64, jaw_top_z: Option<f64>) -> f64 {
+    let depth = (z_top - z_bottom).max(0.5)
+    let mid = z_top - depth * 0.5
+    let z = mid.min(z_top - 0.5).max(z_bottom + 0.5)
+    if z > z_top - 0.25 {
+        z = (z_top + z_bottom) * 0.5
+    }
+    if jaw_top_z is .Some(jtz) {
+        if z <= jtz + 0.5 && z_top > jtz + 1.0 {
+            z = (jtz + 1.0).min(z_top - 0.5)
+        }
+    }
+    (z * 1000.0).round() / 1000.0
+}
+
+// ---------------------------------------------------------------------------
+// Static Validation (`CNC-M17`)
+// ---------------------------------------------------------------------------
+
+/// Validate inline `verify_size` / `in_process_probe` on `profile_inside`, `profile_outside`, or `pocket`.
+pub fn validate_inline_probe_on_op(
+    op: clearnc_core.ir.ExpandedOp,
+    prog: clearnc_core.ir.ExpandedProgram,
+    tool_name: str,
+    tool: Map<str, clearnc_core.ir.EvalVal>,
+    z_top: f64,
+    z_bottom: f64,
+    jaw_top_z: Option<f64>,
+    parallels_top_z: Option<f64>,
+    s_title: str,
+    st_title: str,
+    mut report: clearnc_core.diagnostics.ValidationReport,
+) {
+    let .Some(parsed) = extract_inline_probe_config(op) else { return }
+    let cfg = match parsed {
+        .Ok(c) => c,
+        .Err(msg) => {
+            report.add_error(
+                "CNC-M17",
+                "invalid_inprocess_probe_config",
+                msg,
+                .Some(op.span),
+                .Some(s_title.clone()),
+                .Some(st_title.clone()),
+                .Some("Use `verify_size: { tol: 0.015mm, max_adjust: 0.05mm, recut: true }` or `in_process_probe: true`."),
+            )
+            return
+        }
+    }
+
+    let comp_mode = clearnc_core.thread_mill.resolve_mill_comp_mode(op, tool)
+    if comp_mode == .Cam {
+        report.add_error(
+            "CNC-M17",
+            "probe_adjust_requires_crc_comp_mode",
+            "Operation '${op.kind}' enables in-process probing/wear adjustment for tool '${tool_name}', but effective comp_mode is 'cam' (no G41/G42 D-offset active).",
+            .Some(op.span),
+            .Some(s_title.clone()),
+            .Some(st_title.clone()),
+            .Some("Set `comp_mode: wear` (or `comp_mode: controller`) on this operation or tool so the controller D-register can compensate size error."),
+        )
+    }
+
+    let .Some(cname) = contour_name_of_op(op) else {
+        report.add_error(
+            "CNC-M17",
+            "probe_adjust_missing_contour",
+            "Operation '${op.kind}' enables in-process probing, which requires a named 'contour' or 'boundary' to derive nominal feature size.",
+            .Some(op.span),
+            .Some(s_title.clone()),
+            .Some(st_title.clone()),
+            .None,
+        )
+        return
+    }
+
+    let z_depth = cfg.z_depth_mm ?? auto_probe_z_depth(z_top, z_bottom, jaw_top_z)
+
+    validate_common_probe_params(
+        op.span,
+        prog,
+        cname,
+        cfg.tol_mm,
+        cfg.max_adjust_mm,
+        z_depth,
+        cfg.probe_tool,
+        cfg.feature,
+        cfg.axis,
+        cfg.nominal_mm,
+        jaw_top_z,
+        parallels_top_z,
+        s_title,
+        st_title,
+        mut report,
+    )
+}
+
+/// Validate explicit `probe_adjust { contour: ..., tool: ..., z_depth: ..., tol: ..., max_adjust: ..., recut: ... }`.
+pub fn validate_probe_adjust_op(
+    op: clearnc_core.ir.ExpandedOp,
+    prog: clearnc_core.ir.ExpandedProgram,
+    setup: clearnc_core.ir.ExpandedSetup,
+    jaw_top_z: Option<f64>,
+    parallels_top_z: Option<f64>,
+    s_title: str,
+    st_title: str,
+    mut report: clearnc_core.diagnostics.ValidationReport,
+) {
+    // 1. Validate tool exists
+    let tool_name = str_field(op.fields, "tool") ?? ""
+    let .Some(tdef) = prog.tools.get_view(tool_name) else {
+        report.add_error(
+            "CNC-U10",
+            "unknown_tool",
+            "Tool '${tool_name}' referenced by 'probe_adjust' is not declared in 'tools'.",
+            .Some(op.span),
+            .Some(s_title.clone()),
+            .Some(st_title.clone()),
+            .None,
+        )
+        return
+    }
+    let tool = tdef.fields.clone()
+
+    // 2. Validate contour/boundary exists
+    let cname = contour_name_of_op(op) ?? ""
+    if cname.is_empty() || !prog.contours.contains(cname) {
+        report.add_error(
+            "CNC-M17",
+            "probe_adjust_missing_contour",
+            "probe_adjust references unknown contour '${cname}'. Declare it under top-level `contour ${cname} { ... }`.",
+            .Some(op.span),
+            .Some(s_title.clone()),
+            .Some(st_title.clone()),
+            .None,
+        )
+        return
+    }
+
+    // 3. Validate cutting tool uses comp_mode: wear or controller (either on tool or on prior cut of this contour)
+    let tool_comp: clearnc_core.thread_mill.MillCompMode =
+        match clearnc_core.thread_mill.parse_mill_comp_mode(tool.get_cloned("comp_mode")) {
+            .Ok(.Some(m)) => m,
+            _ => .Cam,
+        }
+    let prior_cut_uses_crc: bool = match find_prior_cut_comp_mode(setup, op, cname, tool_name, tool) {
+        .Some(cm) => cm != .Cam,
+        .None => false,
+    }
+    if tool_comp == .Cam && !prior_cut_uses_crc {
+        report.add_error(
+            "CNC-M17",
+            "probe_adjust_requires_crc_comp_mode",
+            "probe_adjust targets tool '${tool_name}' on contour '${cname}', but neither the tool nor the prior finish pass enables cutter radius compensation (comp_mode is 'cam', so no G41/G42 D-offset is active).",
+            .Some(op.span),
+            .Some(s_title.clone()),
+            .Some(st_title.clone()),
+            .Some("Set `comp_mode: wear` (or `comp_mode: controller`) on the tool or finish operation before running `probe_adjust`."),
+        )
+    }
+
+    // 4. Parse tol, max_adjust, z_depth, recut, probe_tool, feature, axis, nominal
+    let tol_mm: f64 = match op.fields.get_view("tol") {
+        .Some(v) => match eval_len_val(v.clone()) {
+            .Some(x) => x,
+            .None => {
+                report.add_error(
+                    "CNC-M17",
+                    "probe_adjust_invalid_tol",
+                    "probe_adjust.tol must be a positive length quantity (e.g. 0.015mm).",
+                    .Some(op.span),
+                    .Some(s_title.clone()),
+                    .Some(st_title.clone()),
+                    .None,
+                )
+                DEFAULT_TOL_MM
+            }
+        },
+        .None => DEFAULT_TOL_MM,
+    }
+    let max_adjust_mm: f64 = match op.fields.get_view("max_adjust") {
+        .Some(v) => match eval_len_val(v.clone()) {
+            .Some(x) => x,
+            .None => {
+                report.add_error(
+                    "CNC-M17",
+                    "probe_adjust_invalid_max_adjust",
+                    "probe_adjust.max_adjust must be a positive length quantity >= tol (e.g. 0.05mm).",
+                    .Some(op.span),
+                    .Some(s_title.clone()),
+                    .Some(st_title.clone()),
+                    .None,
+                )
+                (tol_mm * 3.0).max(DEFAULT_MIN_MAX_ADJUST_MM)
+            }
+        },
+        .None => (tol_mm * 3.0).max(DEFAULT_MIN_MAX_ADJUST_MM),
+    }
+    let z_depth_mm: f64 = match op.fields.get_view("z_depth") {
+        .Some(v) => match eval_len_val(v.clone()) {
+            .Some(x) => x,
+            .None => {
+                report.add_error(
+                    "CNC-M17",
+                    "probe_adjust_invalid_z_depth",
+                    "probe_adjust.z_depth must be a length quantity (e.g. -4mm).",
+                    .Some(op.span),
+                    .Some(s_title.clone()),
+                    .Some(st_title.clone()),
+                    .None,
+                )
+                -3.0
+            }
+        },
+        .None => match find_prior_cut_z_bounds(setup, op, cname) {
+            .Some((zt, zb)) => auto_probe_z_depth(zt, zb, jaw_top_z),
+            .None => -3.0,
+        },
+    }
+    if op.fields.get_view("recut") is .Some(rv) {
+        if rv.as_bool().is_none() {
+            report.add_error(
+                "CNC-M17",
+                "invalid_inprocess_probe_config",
+                "probe_adjust.recut must be a boolean (true or false).",
+                .Some(op.span),
+                .Some(s_title.clone()),
+                .Some(st_title.clone()),
+                .None,
+            )
+        }
+    }
+    let nominal_mm: Option<f64> = match op.fields.get_view("nominal") {
+        .Some(v) => match eval_len_val(v.clone()) {
+            .Some(x) => .Some(x),
+            .None => {
+                report.add_error(
+                    "CNC-M17",
+                    "invalid_inprocess_probe_config",
+                    "probe_adjust.nominal must be a positive length or diameter quantity.",
+                    .Some(op.span),
+                    .Some(s_title.clone()),
+                    .Some(st_title.clone()),
+                    .None,
+                )
+                .None
+            }
+        },
+        .None => .None,
+    }
+
+    validate_common_probe_params(
+        op.span,
+        prog,
+        cname,
+        tol_mm,
+        max_adjust_mm,
+        z_depth_mm,
+        str_field(op.fields, "probe_tool"),
+        str_field(op.fields, "feature"),
+        str_field(op.fields, "axis"),
+        nominal_mm,
+        jaw_top_z,
+        parallels_top_z,
+        s_title,
+        st_title,
+        mut report,
+    )
+}
+
+priv fn validate_common_probe_params(
+    span: clearnc_core.diagnostics.SourceSpan,
+    prog: clearnc_core.ir.ExpandedProgram,
+    contour_name: str,
+    tol_mm: f64,
+    max_adjust_mm: f64,
+    z_depth_mm: f64,
+    probe_tool: Option<str>,
+    feature: Option<str>,
+    axis: Option<str>,
+    nominal_mm: Option<f64>,
+    jaw_top_z: Option<f64>,
+    parallels_top_z: Option<f64>,
+    s_title: str,
+    st_title: str,
+    mut report: clearnc_core.diagnostics.ValidationReport,
+) {
+    if tol_mm <= 0.0 {
+        report.add_error(
+            "CNC-M17",
+            "probe_adjust_invalid_tol",
+            "In-process probe tolerance must be strictly positive (got ${fmt_f4(tol_mm)}mm).",
+            .Some(span),
+            .Some(s_title.clone()),
+            .Some(st_title.clone()),
+            .Some("Set `tol` to a positive value such as `0.015mm`."),
+        )
+    }
+    if max_adjust_mm <= 0.0 || max_adjust_mm + 1e-9 < tol_mm {
+        report.add_error(
+            "CNC-M17",
+            "probe_adjust_max_adjust_lt_tol",
+            "In-process probe max_adjust (${fmt_f4(max_adjust_mm)}mm) must be positive and >= tol (${fmt_f4(tol_mm)}mm).",
+            .Some(span),
+            .Some(s_title.clone()),
+            .Some(st_title.clone()),
+            .Some("Set `max_adjust` >= `tol` (typically 3x-5x tol, e.g. `max_adjust: 0.05mm`)."),
+        )
+    }
+    if nominal_mm is .Some(nom) {
+        if nom <= 0.0 {
+            report.add_error(
+                "CNC-M17",
+                "invalid_inprocess_probe_config",
+                "In-process probe nominal dimension must be strictly positive (got ${fmt_f3(nom)}mm).",
+                .Some(span),
+                .Some(s_title.clone()),
+                .Some(st_title.clone()),
+                .None,
+            )
+        }
+    }
+    if feature is .Some(fstr) {
+        if std.text.ascii_lower_str(fstr) != "auto" && ProbeFeatureKind.parse(fstr).is_none() {
+            report.add_error(
+                "CNC-M17",
+                "invalid_inprocess_probe_config",
+                "Unknown probe feature '${fstr}'. Expected 'auto', 'bore', 'boss', 'pocket', 'slot', or 'web'.",
+                .Some(span),
+                .Some(s_title.clone()),
+                .Some(st_title.clone()),
+                .None,
+            )
+        }
+    }
+    if axis is .Some(astr) {
+        let low = std.text.ascii_lower_str(astr)
+        if low != "auto" && low != "x" && low != "y" {
+            report.add_error(
+                "CNC-M17",
+                "invalid_inprocess_probe_config",
+                "Unknown probe axis '${astr}'. Expected 'auto', 'x', or 'y'.",
+                .Some(span),
+                .Some(s_title.clone()),
+                .Some(st_title.clone()),
+                .None,
+            )
+        }
+    }
+    if probe_tool is .Some(pt) {
+        match prog.tools.get_view(pt) {
+            .None => {
+                report.add_error(
+                    "CNC-U10",
+                    "unknown_tool",
+                    "Touch probe tool '${pt}' referenced by in-process probe is not declared in 'tools'.",
+                    .Some(span),
+                    .Some(s_title.clone()),
+                    .Some(st_title.clone()),
+                    .None,
+                )
+            }
+            .Some(tdef) => {
+                let tt = str_field(tdef.fields, "type") ?? ""
+                if tt != "touch_probe" && tt != "probe" {
+                    report.add_error(
+                        "CNC-M17",
+                        "probe_adjust_invalid_probe_tool",
+                        "probe_tool '${pt}' has type '${tt}', expected 'touch_probe'.",
+                        .Some(span),
+                        .Some(s_title.clone()),
+                        .Some(st_title.clone()),
+                        .Some("Declare a `type: touch_probe` tool in `tools { ... }`."),
+                    )
+                }
+            }
+        }
+    }
+
+    // Validate contour geometry is measurable
+    if prog.contours.get_view(contour_name) is .Some(cont) {
+        if infer_feature_from_contour(
+            cont,
+            clearnc_core.ir.Transform2D.identity(),
+            true,
+            feature,
+            axis,
+            nominal_mm,
+        ).is_none() {
+            report.add_error(
+                "CNC-M17",
+                "probe_adjust_unmeasurable_contour",
+                "Contour '${contour_name}' does not contain a measurable circle, rect, or polygon for in-process probing.",
+                .Some(span),
+                .Some(s_title.clone()),
+                .Some(st_title.clone()),
+                .None,
+            )
+        }
+    }
+
+    // Validate probe z_depth stays safely above vise jaws & parallels
+    if jaw_top_z is .Some(jtz) {
+        if z_depth_mm <= jtz + 0.5 {
+            report.add_error(
+                "CNC-M17",
+                "probe_adjust_below_vise_jaw",
+                "In-process probe z_depth (${fmt_f2(z_depth_mm)}mm) violates vise jaw clearance (jaw_top_z=${fmt_f2(jtz)}mm; requires > ${fmt_f2(jtz + 0.5)}mm).",
+                .Some(span),
+                .Some(s_title.clone()),
+                .Some(st_title.clone()),
+                .Some("Raise `z_depth` above `jaw_top_z + 0.5mm` so the probe stylus clears the vise jaws."),
+            )
+        }
+    }
+    if parallels_top_z is .Some(ptz) {
+        if z_depth_mm <= ptz + 0.5 {
+            report.add_error(
+                "CNC-M17",
+                "probe_adjust_below_parallels",
+                "In-process probe z_depth (${fmt_f2(z_depth_mm)}mm) violates vise parallels clearance (parallels_top_z=${fmt_f2(ptz)}mm; requires > ${fmt_f2(ptz + 0.5)}mm).",
+                .Some(span),
+                .Some(s_title.clone()),
+                .Some(st_title.clone()),
+                .Some("Raise `z_depth` above `parallels_top_z + 0.5mm` so the probe stylus clears the parallels."),
+            )
+        }
+    }
+}
+
+priv fn find_prior_cut_comp_mode(
+    setup: clearnc_core.ir.ExpandedSetup,
+    probe_op: clearnc_core.ir.ExpandedOp,
+    contour_name: str,
+    tool_name: str,
+    tool: Map<str, clearnc_core.ir.EvalVal>,
+) -> Option<clearnc_core.thread_mill.MillCompMode> {
+    let found: Option<clearnc_core.thread_mill.MillCompMode> = .None
+    for st in setup.steps {
+        for op in st.ops {
+            if op.op_index >= probe_op.op_index {
+                return found
+            }
+            if op.kind != "profile_inside" && op.kind != "profile_outside" && op.kind != "pocket" {
+                continue
+            }
+            let c = contour_name_of_op(op)
+            let t = str_field(op.fields, "tool")
+            if c == .Some(contour_name.clone()) && t == .Some(tool_name.clone()) {
+                found = .Some(clearnc_core.thread_mill.resolve_mill_comp_mode(op, tool))
+            }
+        }
+    }
+    found
+}
+
+priv fn find_prior_cut_z_bounds(
+    setup: clearnc_core.ir.ExpandedSetup,
+    probe_op: clearnc_core.ir.ExpandedOp,
+    contour_name: str,
+) -> Option<(f64, f64)> {
+    let found: Option<(f64, f64)> = .None
+    for st in setup.steps {
+        for op in st.ops {
+            if op.op_index >= probe_op.op_index {
+                return found
+            }
+            if contour_name_of_op(op) == .Some(contour_name.clone()) {
+                let zt = eval_len_field(op.fields, "z_top") ?? 0.0
+                let zb: f64 = match eval_len_field(op.fields, "z_bottom") {
+                    .Some(v) => v,
+                    .None => match eval_len_field(op.fields, "depth") {
+                        .Some(d) => zt - d.abs(),
+                        .None => -5.0,
+                    },
+                }
+                found = .Some((zt, zb))
+            }
+        }
+    }
+    found
+}
+
+// ---------------------------------------------------------------------------
+// Compiler Integration (Spring-Pass Capture & Closed-Loop Move Lowering)
+// ---------------------------------------------------------------------------
+
+priv fn clone_base_move(base: clearnc_core.ir.Move, kind: str) -> clearnc_core.ir.Move {
+    let mv = base.clone()
+    mv.kind = kind.clone()
+    mv.x = .None
+    mv.y = .None
+    mv.z = .None
+    mv.i = .None
+    mv.j = .None
+    mv.r = .None
+    mv.feed = .None
+    mv.feed_mode = .None
+    mv.spindle_rpm = .None
+    mv.spindle_dir = .None
+    mv.coolant = .None
+    mv.meta = clearnc_core.ir.MoveMeta {}
+    mv
+}
+
+/// Extract the final CRC (`G41`/`G42` .. `G40`) finish wall pass from an operation's emitted moves
+/// and wrap it with clean rapid XY -> clearance Z -> plunge Z -> finish -> retract moves
+/// so it can be replayed safely as a conditional spring pass after tool change / wear adjustment.
+pub fn extract_final_finish_spring_pass(
+    op_moves: [clearnc_core.ir.Move],
+    base: clearnc_core.ir.Move,
+    z_top: f64,
+    retract_z: f64,
+    clearance_z: f64,
+    plunge_feed: f64,
+) -> Vec<clearnc_core.ir.Move> {
+    let crc_on_idx: Option<u64> = .None
+    for i in 0..op_moves.len() {
+        if op_moves[i].meta.crc is .Some(c) {
+            if c == "G41" || c == "G42" {
+                crc_on_idx = .Some(i)
+            }
+        }
+    }
+    let .Some(on_i) = crc_on_idx else { return [] }
+
+    let crc_off_idx: Option<u64> = .None
+    for i in (on_i + 1)..op_moves.len() {
+        if op_moves[i].meta.crc is .Some(c) {
+            if c == "G40" {
+                crc_off_idx = .Some(i)
+                break
+            }
+        }
+    }
+    let .Some(off_i) = crc_off_idx else { return [] }
+
+    // Track XY/Z position right before `on_i` so we approach the exact lead-in start point.
+    let sx: f64 = 0.0
+    let sy: f64 = 0.0
+    let sz: f64 = z_top
+    for i in 0..on_i {
+        let mv = op_moves[i]
+        if mv.x is .Some(x) { sx = x }
+        if mv.y is .Some(y) { sy = y }
+        if mv.z is .Some(z) { sz = z }
+    }
+    let cut_z = op_moves[on_i].z ?? sz
+    let safe_clr_z = (z_top + clearance_z).max(cut_z + clearance_z)
+
+    let out: Vec<clearnc_core.ir.Move> = Vec.with_capacity((off_i - on_i) + 6)
+    let m_xy = clone_base_move(base, "rapid")
+    m_xy.x = .Some(sx)
+    m_xy.y = .Some(sy)
+    m_xy.op_kind = "probe_adjust_recut"
+    out.push(move m_xy)
+
+    let m_clr = clone_base_move(base, "rapid")
+    m_clr.z = .Some(safe_clr_z)
+    m_clr.op_kind = "probe_adjust_recut"
+    out.push(move m_clr)
+
+    let m_plunge = clone_base_move(base, "linear")
+    m_plunge.z = .Some(cut_z)
+    m_plunge.feed = .Some(plunge_feed.max(50.0))
+    m_plunge.feed_mode = .Some("mm_min")
+    m_plunge.op_kind = "probe_adjust_recut"
+    out.push(move m_plunge)
+
+    for i in on_i..=off_i {
+        let cloned = op_moves[i].clone()
+        cloned.op_kind = "probe_adjust_recut"
+        let _ = cloned.meta.extra_str.remove("cad")
+        let _ = cloned.meta.extra_str.remove("cad_event_kind")
+        cloned.meta.extra_bool.insert("spring_recut", true)
+        out.push(move cloned)
+    }
+
+    let m_ret = clone_base_move(base, "rapid")
+    m_ret.z = .Some(retract_z)
+    m_ret.op_kind = "probe_adjust_recut"
+    out.push(move m_ret)
+
+    out
+}
+
+/// Capture a `ContourCutSnapshot` after compiling a `profile_inside`, `profile_outside`, or `pocket`.
+pub fn capture_contour_cut_snapshot(
+    op: clearnc_core.ir.ExpandedOp,
+    op_moves: [clearnc_core.ir.Move],
+    base: clearnc_core.ir.Move,
+    tool_name: str,
+    rpm: Option<f64>,
+    coolant: Option<str>,
+    retract_z: f64,
+    clearance_z: f64,
+    plunge_feed: f64,
+) -> Option<ContourCutSnapshot> {
+    if op.kind != "profile_inside" && op.kind != "profile_outside" && op.kind != "pocket" {
+        return .None
+    }
+    let .Some(cname) = contour_name_of_op(op) else { return .None }
+    let z_top = eval_len_field(op.fields, "z_top") ?? 0.0
+    let z_bottom: f64 = match eval_len_field(op.fields, "z_bottom") {
+        .Some(v) => v,
+        .None => match eval_len_field(op.fields, "depth") {
+            .Some(d) => z_top - d.abs(),
+            .None => -5.0,
+        },
+    }
+    let is_internal = op.kind != "profile_outside"
+    let spring_pass_moves = extract_final_finish_spring_pass(
+        op_moves,
+        base,
+        z_top,
+        retract_z,
+        clearance_z,
+        plunge_feed,
+    )
+    .Some(ContourCutSnapshot {
+        contour_name: cname,
+        tool_name: tool_name.clone(),
+        is_internal,
+        z_top_mm: z_top,
+        z_bottom_mm: z_bottom,
+        rpm,
+        coolant: coolant.clone(),
+        spring_pass_moves,
+    })
+}
+
+/// Compile inline `verify_size` / `in_process_probe` immediately after a finish op completes.
+pub fn maybe_compile_inline_probe(
+    prog: clearnc_core.ir.ExpandedProgram,
+    setup: clearnc_core.ir.ExpandedSetup,
+    op: clearnc_core.ir.ExpandedOp,
+    snapshot: Option<ContourCutSnapshot>,
+    base: clearnc_core.ir.Move,
+    mut ctx: ProbeCompileCtx,
+) {
+    let .Some(.Ok(cfg)) = extract_inline_probe_config(op) else { return }
+    let .Some(snap) = snapshot else { return }
+    let .Some(contour) = prog.contours.get_view(snap.contour_name) else { return }
+    let .Some(feat) = infer_feature_from_contour(
+        contour.clone(),
+        op.transform,
+        snap.is_internal,
+        cfg.feature,
+        cfg.axis,
+        cfg.nominal_mm,
+    ) else { return }
+
+    let jaw_top_z = eval_len_field(setup.workholding, "jaw_top_z")
+    let z_depth = cfg.z_depth_mm ?? auto_probe_z_depth(snap.z_top_mm, snap.z_bottom_mm, jaw_top_z)
+    let probe_tool: Option<str> = match cfg.probe_tool {
+        .Some(pt) => .Some(pt),
+        .None => find_default_probe_tool(prog),
+    }
+
+    let probe_base = base.clone()
+    probe_base.op_kind = "probe_adjust"
+
+    emit_closed_loop_moves(
+        feat,
+        snap.tool_name,
+        probe_tool,
+        snap.z_top_mm,
+        z_depth,
+        cfg.tol_mm,
+        cfg.max_adjust_mm,
+        cfg.recut,
+        cfg.manual_note,
+        snap.rpm,
+        snap.coolant,
+        snap.spring_pass_moves.view_of(),
+        probe_base,
+        mut ctx,
+    )
+}
+
+/// Compile an explicit declarative `probe_adjust { ... }` operation.
+pub fn compile_probe_adjust_op(
+    prog: clearnc_core.ir.ExpandedProgram,
+    setup: clearnc_core.ir.ExpandedSetup,
+    op: clearnc_core.ir.ExpandedOp,
+    base: clearnc_core.ir.Move,
+    mut ctx: ProbeCompileCtx,
+) {
+    let cname = contour_name_of_op(op) ?? ""
+    let cut_tool = str_field(op.fields, "tool") ?? ""
+    let .Some(contour) = prog.contours.get_view(cname) else { return }
+    let snap_opt: Option<ContourCutSnapshot> = ctx.snapshots.get_cloned(cname)
+    let default_internal: bool = match snap_opt {
+        .Some(s) => s.is_internal,
+        .None => true,
+    }
+    let feature_ov = str_field(op.fields, "feature")
+    let axis_ov = str_field(op.fields, "axis")
+    let nominal_ov = eval_len_field(op.fields, "nominal")
+    let .Some(feat) = infer_feature_from_contour(
+        contour.clone(),
+        op.transform,
+        default_internal,
+        feature_ov,
+        axis_ov,
+        nominal_ov,
+    ) else { return }
+
+    let tol_mm = eval_len_field(op.fields, "tol") ?? DEFAULT_TOL_MM
+    let max_adjust_mm = eval_len_field(op.fields, "max_adjust")
+        ?? (tol_mm * 3.0).max(DEFAULT_MIN_MAX_ADJUST_MM)
+    let recut: bool = match op.fields.get_view("recut") {
+        .Some(v) => v.as_bool() ?? true,
+        .None => true,
+    }
+    let jaw_top_z = eval_len_field(setup.workholding, "jaw_top_z")
+    let z_top: f64 = match snap_opt {
+        .Some(s) => s.z_top_mm,
+        .None => 0.0,
+    }
+    let z_bot: f64 = match snap_opt {
+        .Some(s) => s.z_bottom_mm,
+        .None => -6.0,
+    }
+    let z_depth = eval_len_field(op.fields, "z_depth")
+        ?? auto_probe_z_depth(z_top, z_bot, jaw_top_z)
+    let probe_tool: Option<str> = match str_field(op.fields, "probe_tool") {
+        .Some(pt) => .Some(pt),
+        .None => find_default_probe_tool(prog),
+    }
+    let manual_note = str_field(op.fields, "manual_note")
+
+    if !cut_tool.is_empty() && !ctx.tools_used.contains(cut_tool) {
+        ctx.tools_used.push(cut_tool.clone())
+    }
+
+    let spring_moves: Vec<clearnc_core.ir.Move> = []
+    if snap_opt is .Some(s) {
+        for m in s.spring_pass_moves {
+            let m2 = m.clone()
+            if !cut_tool.is_empty() {
+                m2.tool_name = .Some(cut_tool.clone())
+            }
+            m2.source_line = base.source_line
+            spring_moves.push(move m2)
+        }
+    }
+
+    let rpm_from_snap: Option<f64> = match snap_opt {
+        .Some(s) => s.rpm,
+        .None => .None,
+    }
+    let rpm: Option<f64> = match rpm_from_snap {
+        .Some(r) => .Some(r),
+        .None => match prog.tools.get_view(cut_tool) {
+            .Some(tdef) => match tdef.fields.get_view("speed") {
+                .Some(sv) => sv.as_f64(),
+                .None => .None,
+            },
+            .None => .None,
+        },
+    }
+    let coolant: Option<str> = match snap_opt {
+        .Some(s) => s.coolant.clone(),
+        .None => .None,
+    }
+
+    emit_closed_loop_moves(
+        feat,
+        cut_tool,
+        probe_tool,
+        z_top,
+        z_depth,
+        tol_mm,
+        max_adjust_mm,
+        recut,
+        manual_note,
+        rpm,
+        coolant,
+        spring_moves.view_of(),
+        base,
+        mut ctx,
+    )
+}
+
+priv fn emit_closed_loop_moves(
+    feat: MeasuredFeature,
+    cut_tool: str,
+    probe_tool: Option<str>,
+    z_top: f64,
+    z_depth: f64,
+    tol_mm: f64,
+    max_adjust_mm: f64,
+    recut: bool,
+    manual_note: Option<str>,
+    rpm: Option<f64>,
+    coolant: Option<str>,
+    spring_pass_moves: [clearnc_core.ir.Move],
+    base: clearnc_core.ir.Move,
+    mut ctx: ProbeCompileCtx,
+) {
+    let use_probe = ctx.has_probe && probe_tool.is_some()
+    let do_recut = recut && spring_pass_moves.len() > 0
+    let z_safe = z_top + ctx.clearance_z
+
+    ctx.loop_counter += 1
+    let end_label: u64 = 9000 + ctx.loop_counter * 10
+
+    // 1. Safely retract, stop coolant & spindle before probing or manual gauging
+    if !ctx.at_z_home {
+        if ctx.last_coolant.is_some() {
+            let m_c = clone_base_move(base, "coolant")
+            m_c.coolant = .Some("off")
+            ctx.moves.push(move m_c)
+        }
+        let m_r = clone_base_move(base, "rapid")
+        m_r.z = .Some(ctx.retract_z)
+        ctx.moves.push(move m_r)
+        if ctx.last_spindle_rpm.is_some() {
+            let m_s = clone_base_move(base, "spindle")
+            m_s.spindle_dir = .Some("stop")
+            ctx.moves.push(move m_s)
+        }
+    } else if ctx.last_spindle_rpm.is_some() {
+        let m_s = clone_base_move(base, "spindle")
+        m_s.spindle_dir = .Some("stop")
+        ctx.moves.push(move m_s)
+    }
+    ctx.last_spindle_rpm = .None
+    ctx.last_coolant = .None
+
+    if use_probe {
+        let ptool = probe_tool ?? ""
+        if !ctx.tools_used.contains(ptool) {
+            ctx.tools_used.push(ptool.clone())
+        }
+        if ctx.active_tool != .Some(ptool.clone()) {
+            if ctx.setup_uses_g68 {
+                ctx.moves.push(clone_base_move(base, "g69_cancel"))
+            }
+            let tc_meta = clearnc_core.ir.MoveMeta {}
+            tc_meta.extra_bool.insert("probe_tool", true)
+            tc_meta.extra_bool.insert("inprocess_probe", true)
+            let m_tc = clone_base_move(base, "tool_change")
+            m_tc.tool_name = .Some(ptool.clone())
+            m_tc.meta = move tc_meta
+            ctx.moves.push(move m_tc)
+            if ctx.setup_uses_g68 {
+                ctx.moves.push(clone_base_move(base, "g68_restore"))
+            }
+            ctx.active_tool = .Some(ptool.clone())
+        }
+
+        // Probe measurement + macro error calc + max_adjust alarm + wear offset update + skip branch
+        let p_meta = clearnc_core.ir.MoveMeta {
+            mode: .Some("probe"),
+            contour: .Some(feat.contour_name.clone()),
+            retract_z_mm: .Some(ctx.retract_z),
+        }
+        p_meta.extra_str.insert("feature", feat.feature.as_str())
+        p_meta.extra_bool.insert("internal", feat.feature.is_internal())
+        p_meta.extra_str.insert("axis", feat.axis.as_str())
+        p_meta.extra_str.insert("cut_tool", cut_tool.clone())
+        p_meta.extra_num.insert("nominal_mm", feat.nominal_mm)
+        p_meta.extra_num.insert("tol_mm", tol_mm)
+        p_meta.extra_num.insert("max_adjust_mm", max_adjust_mm)
+        p_meta.extra_num.insert("z_top_mm", z_top)
+        p_meta.extra_num.insert("z_depth_mm", z_depth)
+        p_meta.extra_num.insert("z_safe_mm", z_safe)
+        p_meta.extra_bool.insert("recut", do_recut)
+        p_meta.extra_num.insert("end_label", end_label.to_f64())
+
+        let m_p = clone_base_move(base, "inprocess_probe")
+        m_p.tool_name = .Some(ptool.clone())
+        m_p.x = .Some(feat.center_xy.0)
+        m_p.y = .Some(feat.center_xy.1)
+        m_p.z = .Some(z_depth)
+        m_p.meta = move p_meta
+        ctx.moves.push(move m_p)
+        ctx.at_z_home = true
+
+        // Conditional spring re-cut inside the branch before N{end_label}
+        if do_recut && !cut_tool.is_empty() {
+            if ctx.setup_uses_g68 {
+                ctx.moves.push(clone_base_move(base, "g69_cancel"))
+            }
+            let r_tc_meta = clearnc_core.ir.MoveMeta {}
+            r_tc_meta.extra_bool.insert("inprocess_recut", true)
+            let m_rtc = clone_base_move(base, "tool_change")
+            m_rtc.tool_name = .Some(cut_tool.clone())
+            m_rtc.meta = move r_tc_meta
+            ctx.moves.push(move m_rtc)
+            if ctx.setup_uses_g68 {
+                ctx.moves.push(clone_base_move(base, "g68_restore"))
+            }
+            let use_rpm = rpm ?? 6000.0
+            let m_sp = clone_base_move(base, "spindle")
+            m_sp.tool_name = .Some(cut_tool.clone())
+            m_sp.spindle_rpm = .Some(use_rpm)
+            m_sp.spindle_dir = .Some("cw")
+            ctx.moves.push(move m_sp)
+            if coolant is .Some(c) {
+                let m_cl = clone_base_move(base, "coolant")
+                m_cl.tool_name = .Some(cut_tool.clone())
+                m_cl.coolant = .Some(c.clone())
+                ctx.moves.push(move m_cl)
+            }
+            for sm in spring_pass_moves {
+                ctx.moves.push(sm.clone())
+            }
+            if coolant.is_some() {
+                let m_coff = clone_base_move(base, "coolant")
+                m_coff.tool_name = .Some(cut_tool.clone())
+                m_coff.coolant = .Some("off")
+                ctx.moves.push(move m_coff)
+            }
+            let m_rr = clone_base_move(base, "rapid")
+            m_rr.tool_name = .Some(cut_tool.clone())
+            m_rr.z = .Some(ctx.retract_z)
+            ctx.moves.push(move m_rr)
+            let m_stop = clone_base_move(base, "spindle")
+            m_stop.tool_name = .Some(cut_tool.clone())
+            m_stop.spindle_dir = .Some("stop")
+            ctx.moves.push(move m_stop)
+        }
+
+        let end_meta = clearnc_core.ir.MoveMeta {
+            mode: .Some("probe"),
+            contour: .Some(feat.contour_name.clone()),
+        }
+        end_meta.extra_num.insert("end_label", end_label.to_f64())
+        end_meta.extra_bool.insert("recut", do_recut)
+        let m_end = clone_base_move(base, "inprocess_probe_end")
+        m_end.meta = move end_meta
+        ctx.moves.push(move m_end)
+
+        // Both branches converge at N{end_label} with spindle OFF, coolant OFF, Z at safe home,
+        // but potentially different active tools (probe vs cutter). Reset `active_tool = .None`
+        // so any subsequent operation always issues an explicit safe tool change!
+        ctx.active_tool = .None
+        ctx.last_spindle_rpm = .None
+        ctx.last_coolant = .None
+        ctx.at_z_home = true
+    } else {
+        // Manual / Guided shop mode: structured M00 gauge-check stop + optional post-adjust spring pass
+        let m_meta = clearnc_core.ir.MoveMeta {
+            mode: .Some("manual"),
+            contour: .Some(feat.contour_name.clone()),
+            retract_z_mm: .Some(ctx.retract_z),
+        }
+        m_meta.extra_str.insert("feature", feat.feature.as_str())
+        m_meta.extra_bool.insert("internal", feat.feature.is_internal())
+        m_meta.extra_str.insert("axis", feat.axis.as_str())
+        m_meta.extra_str.insert("cut_tool", cut_tool.clone())
+        m_meta.extra_num.insert("nominal_mm", feat.nominal_mm)
+        m_meta.extra_num.insert("tol_mm", tol_mm)
+        m_meta.extra_num.insert("max_adjust_mm", max_adjust_mm)
+        m_meta.extra_num.insert("z_top_mm", z_top)
+        m_meta.extra_num.insert("z_depth_mm", z_depth)
+        m_meta.extra_num.insert("z_safe_mm", z_safe)
+        m_meta.extra_bool.insert("recut", do_recut)
+        let note_str: str = match manual_note {
+            .Some(n) => n.clone(),
+            .None => "",
+        }
+        m_meta.extra_str.insert("manual_note", note_str)
+
+        let m_p = clone_base_move(base, "inprocess_probe")
+        m_p.tool_name = .Some(cut_tool.clone())
+        m_p.x = .Some(feat.center_xy.0)
+        m_p.y = .Some(feat.center_xy.1)
+        m_p.z = .Some(z_depth)
+        m_p.meta = move m_meta
+        ctx.moves.push(move m_p)
+        ctx.at_z_home = false
+
+        if do_recut && !cut_tool.is_empty() {
+            if ctx.active_tool != .Some(cut_tool.clone()) {
+                if ctx.setup_uses_g68 {
+                    ctx.moves.push(clone_base_move(base, "g69_cancel"))
+                }
+                let r_tc_meta = clearnc_core.ir.MoveMeta {}
+                r_tc_meta.extra_bool.insert("inprocess_recut", true)
+                let m_rtc = clone_base_move(base, "tool_change")
+                m_rtc.tool_name = .Some(cut_tool.clone())
+                m_rtc.meta = move r_tc_meta
+                ctx.moves.push(move m_rtc)
+                if ctx.setup_uses_g68 {
+                    ctx.moves.push(clone_base_move(base, "g68_restore"))
+                }
+                ctx.active_tool = .Some(cut_tool.clone())
+            }
+            let use_rpm = rpm ?? 6000.0
+            let m_sp = clone_base_move(base, "spindle")
+            m_sp.tool_name = .Some(cut_tool.clone())
+            m_sp.spindle_rpm = .Some(use_rpm)
+            m_sp.spindle_dir = .Some("cw")
+            ctx.moves.push(move m_sp)
+            ctx.last_spindle_rpm = .Some(use_rpm)
+            if coolant is .Some(c) {
+                let m_cl = clone_base_move(base, "coolant")
+                m_cl.tool_name = .Some(cut_tool.clone())
+                m_cl.coolant = .Some(c.clone())
+                ctx.moves.push(move m_cl)
+                ctx.last_coolant = .Some(c.clone())
+            }
+            for sm in spring_pass_moves {
+                ctx.moves.push(sm.clone())
+            }
+            ctx.at_z_home = false
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Multi-Dialect Post-Processor Emitters
+// ---------------------------------------------------------------------------
+
+priv fn fmt_num(v: f64) -> str {
+    let clean = if v.abs() < 1e-9 { 0.0 } else { v }
+    let raw = std.text.fmt_f64_fixed_ties_even(clean, 3)
+    let end: u64 = raw.len()
+    while end > 0 && raw.byte(end - 1) == '0' {
+        end -= 1
+    }
+    if end == 0 {
+        return "0."
+    }
+    let trimmed: view str = raw[0..end]
+    if trimmed == "0." || trimmed == "-0." {
+        return "0."
+    }
+    trimmed.to_owned()
+}
+
+priv fn fmt_comment(is_siemens: bool, text: str) -> str {
+    if is_siemens {
+        "; ${text}"
+    } else {
+        let safe = text.replace("(", "[").replace(")", "]")
+        "(${safe})"
+    }
+}
+
+priv fn fmt_inline(is_siemens: bool, code: str, comment: str) -> str {
+    if comment.is_empty() {
+        code.clone()
+    } else if is_siemens {
+        "${code} ; ${comment}"
+    } else {
+        let safe = comment.replace("(", "[").replace(")", "]")
+        "${code} (${safe})"
+    }
+}
+
+priv fn emit_safe_home_lines(
+    mut lines: Vec<str>,
+    style: clearnc_core.machines.SafeHomeStyle,
+    is_siemens: bool,
+) {
+    if is_siemens {
+        lines.push("SUPA G00 Z0. D0")
+    } else {
+        match style {
+            .G91G28Z0 => {
+                lines.push("G91 G28 Z0.")
+                lines.push("G90")
+            }
+            .HaasG53Z0 => {
+                lines.push("G53 G00 Z0.")
+            }
+            .OkumaG30P1 => {
+                lines.push("G30 P1")
+            }
+            .SiemensSupaZ0 => {
+                lines.push("SUPA G00 Z0. D0")
+            }
+            .HeidenhainM91 => {
+                lines.push("L Z+0 R0 FMAX M91")
+            }
+        }
+    }
+}
+
+priv fn meta_str_or(meta: clearnc_core.ir.MoveMeta, key: str, fallback: str) -> str {
+    match meta.extra_str.get_view(key) {
+        .Some(v) => v.to_owned(),
+        .None => fallback.clone(),
+    }
+}
+
+priv fn meta_num_opt(meta: clearnc_core.ir.MoveMeta, key: str) -> Option<f64> {
+    meta.extra_num.get_cloned(key)
+}
+
+priv fn meta_bool_opt(meta: clearnc_core.ir.MoveMeta, key: str) -> Option<bool> {
+    meta.extra_bool.get_cloned(key)
+}
+
+/// Post-processor modal state updated by `emit_inprocess_probe_gcode` and `emit_inprocess_probe_end_gcode`.
+@derive(Copy, Default, Eq, Show)
+pub struct ProbeEmitState {
+    pub has_active_tool: bool = false,
+    pub pending_g43_h: Option<u64> = .None,
+    pub z_at_home: bool = false,
+}
+
+/// Emit dialect-native G-code for an `"inprocess_probe"` move (both Probe and Manual modes).
+/// Updates `state.pending_g43_h` and `state.z_at_home` to maintain exact modal state in `post_mill3`.
+pub fn emit_inprocess_probe_gcode(
+    mv: clearnc_core.ir.Move,
+    dialect: clearnc_core.machines.ControllerDialect,
+    safe_home_style: clearnc_core.machines.SafeHomeStyle,
+    slot_map: Map<str, clearnc_core.ir.ToolSlot>,
+    active_slot: clearnc_core.ir.ToolSlot,
+    mut state: ProbeEmitState,
+    mut lines: Vec<str>,
+) {
+    let is_siemens = dialect == .Siemens840d
+    let is_okuma = dialect == .OkumaOsp
+
+    let mode = mv.meta.mode ?? meta_str_or(mv.meta, "mode", "manual")
+    let feat_str = meta_str_or(mv.meta, "feature", "bore")
+    let feat = ProbeFeatureKind.parse(feat_str) ?? .Bore
+    let is_internal = meta_bool_opt(mv.meta, "internal") ?? feat.is_internal()
+    let axis = ProbeAxis.parse_str(meta_str_or(mv.meta, "axis", "d"))
+    let contour = mv.meta.contour ?? meta_str_or(mv.meta, "contour", "FEATURE")
+    let cut_tool = meta_str_or(mv.meta, "cut_tool", "TOOL")
+    let nom = meta_num_opt(mv.meta, "nominal_mm") ?? 20.0
+    let tol = meta_num_opt(mv.meta, "tol_mm") ?? DEFAULT_TOL_MM
+    let max_adj = meta_num_opt(mv.meta, "max_adjust_mm") ?? DEFAULT_MIN_MAX_ADJUST_MM
+    let z_depth = meta_num_opt(mv.meta, "z_depth_mm") ?? (mv.z ?? -4.0)
+    let z_safe = meta_num_opt(mv.meta, "z_safe_mm") ?? 2.0
+    let retract_z = mv.meta.retract_z_mm ?? (meta_num_opt(mv.meta, "retract_z_mm") ?? 25.0)
+    let recut = meta_bool_opt(mv.meta, "recut") ?? false
+    let end_label: u64 = match meta_num_opt(mv.meta, "end_label") {
+        .Some(v) => v.round().to_u64(),
+        .None => 9010,
+    }
+    let cx = mv.x ?? 0.0
+    let cy = mv.y ?? 0.0
+
+    let cut_slot: clearnc_core.ir.ToolSlot = match slot_map.get_view(cut_tool) {
+        .Some(s) => clearnc_core.ir.ToolSlot {
+            tool_number: s.tool_number,
+            length_offset_number: s.length_offset_number,
+            diameter_offset_number: s.diameter_offset_number,
+        },
+        .None => active_slot,
+    }
+    let cut_t = cut_slot.tool_number
+    let cut_d = cut_slot.d_offset()
+
+    if mode != "probe" {
+        // ---- MANUAL / GUIDED SHOP MODE (no spindle probe) ----
+        let lo = nom - tol
+        let hi = nom + tol
+        let reg_lbl = if is_siemens {
+            "T${cut_t} D1"
+        } else {
+            "D${fmt_u64_pad2(cut_d)}"
+        }
+        let feat_upper = std.text.ascii_upper_str(feat.as_str())
+        let cont_upper = std.text.ascii_upper_str(contour)
+        let tool_upper = std.text.ascii_upper_str(cut_tool)
+
+        lines.push(fmt_comment(
+            is_siemens,
+            "=== IN-PROCESS GAUGE CHECK: ${feat_upper} '${cont_upper}' AT Z=${fmt_num(z_depth)}MM ===",
+        ))
+        lines.push(fmt_comment(
+            is_siemens,
+            "NOMINAL: ${fmt_f3(nom)}MM | TOL: +/-${fmt_f3(tol)}MM [${fmt_f3(lo)}MM..${fmt_f3(hi)}MM] | MAX ADJUST: +/-${fmt_f3(max_adj)}MM",
+        ))
+        lines.push(fmt_comment(
+            is_siemens,
+            "ADJUST TOOL '${tool_upper}' WEAR OFFSET REGISTER: ${reg_lbl}",
+        ))
+        if is_internal {
+            lines.push(fmt_comment(
+                is_siemens,
+                "SIGN GUIDE INTERNAL: +0.020MM UNDERSIZE -> ADJUST ${reg_lbl} BY -0.010MM",
+            ))
+            lines.push(fmt_comment(
+                is_siemens,
+                "SIGN GUIDE INTERNAL: +0.020MM OVERSIZE -> ADJUST ${reg_lbl} BY +0.010MM NEXT PART",
+            ))
+        } else {
+            lines.push(fmt_comment(
+                is_siemens,
+                "SIGN GUIDE EXTERNAL: +0.020MM OVERSIZE -> ADJUST ${reg_lbl} BY -0.010MM",
+            ))
+            lines.push(fmt_comment(
+                is_siemens,
+                "SIGN GUIDE EXTERNAL: +0.020MM UNDERSIZE -> ADJUST ${reg_lbl} BY +0.010MM NEXT PART",
+            ))
+        }
+        lines.push(fmt_comment(
+            is_siemens,
+            "SAFETY CLAMP: IF ERROR > +/-${fmt_f3(max_adj)}MM DO NOT ADJUST - STOP & INSPECT '${tool_upper}'",
+        ))
+        if recut {
+            lines.push(fmt_comment(
+                is_siemens,
+                "PRESS CYCLE START TO RUN FINISH SPRING PASS WITH UPDATED ${reg_lbl}",
+            ))
+        }
+        if mv.meta.extra_str.get_view("manual_note") is .Some(note_raw) {
+            let trimmed_note = note_raw.trim()
+            if !trimmed_note.is_empty() {
+                lines.push(fmt_comment(is_siemens, trimmed_note))
+            }
+        }
+
+        if !state.z_at_home || (is_siemens && state.has_active_tool) {
+            emit_safe_home_lines(mut lines, safe_home_style, is_siemens)
+        }
+        lines.push(fmt_inline(
+            is_siemens,
+            "M00",
+            "GAUGE CHECK ${feat_upper} ${cont_upper}: NOM ${fmt_f3(nom)}MM +/-${fmt_f3(tol)}MM -> ${reg_lbl}",
+        ))
+        if is_siemens && state.has_active_tool {
+            lines.push("D1")
+        }
+        state.z_at_home = false
+        return
+    }
+
+    // ---- AUTOMATED SPINDLE PROBE MODE ----
+    let feat_upper = std.text.ascii_upper_str(feat.as_str())
+    let cont_upper = std.text.ascii_upper_str(contour)
+    lines.push(fmt_comment(
+        is_siemens,
+        "IN-PROCESS PROBE: ${feat_upper} '${cont_upper}' NOM=${fmt_f3(nom)}MM TOL=+/-${fmt_f3(tol)}MM MAX_ADJUST=${fmt_f3(max_adj)}MM",
+    ))
+
+    if is_siemens {
+        // Siemens SINUMERIK 828D / 840D: CYCLE977 + _OVR[16] + SETAL + $TC_DP12
+        let mvar = feat.siemens_mvar()
+        let sta1: i64 = if axis == .Y { 90 } else { 0 }
+        let sign_op = if is_internal { "+" } else { "-" }
+        lines.push("G00 X${fmt_num(cx)} Y${fmt_num(cy)}")
+        if is_internal {
+            lines.push(fmt_inline(
+                true,
+                "G00 Z${fmt_num(z_depth)}",
+                "POSITION AT INTERNAL PROBE DEPTH",
+            ))
+            lines.push(fmt_inline(
+                true,
+                "CYCLE977(${mvar},0,1,${fmt_num(nom)},10.,${fmt_num(max_adj)},${sta1},0,0,0,0,1)",
+                "MEASURE ${feat_upper} NOM=${fmt_f3(nom)}MM AT Z=${fmt_num(z_depth)}MM",
+            ))
+        } else {
+            let infeed_id = z_depth - z_safe
+            lines.push(fmt_inline(
+                true,
+                "G00 Z${fmt_num(z_safe)}",
+                "POSITION ABOVE EXTERNAL FEATURE",
+            ))
+            lines.push(fmt_inline(
+                true,
+                "CYCLE977(${mvar},0,1,${fmt_num(nom)},10.,${fmt_num(max_adj)},${sta1},${fmt_num(infeed_id)},0,0,0,1)",
+                "MEASURE ${feat_upper} NOM=${fmt_f3(nom)}MM Z=${fmt_num(z_depth)}MM INFEED=${fmt_num(infeed_id)}",
+            ))
+        }
+        lines.push("G00 Z${fmt_num(retract_z)}")
+        emit_safe_home_lines(mut lines, safe_home_style, true)
+        state.z_at_home = true
+        lines.push(fmt_inline(
+            true,
+            "IF ABS(_OVR[16])>${fmt_num(max_adj)} SETAL(65001)",
+            "ALARM: SIZE ERROR EXCEEDS MAX_ADJUST ${fmt_f3(max_adj)}MM",
+        ))
+        lines.push(fmt_inline(
+            true,
+            "IF ABS(_OVR[16])<=${fmt_num(tol)} GOTOF N${end_label}",
+            "IN TOLERANCE +/-${fmt_f3(tol)}MM - SKIP WEAR ADJUST",
+        ))
+        lines.push(fmt_inline(
+            true,
+            "$$TC_DP12[${cut_t},1]=$$TC_DP12[${cut_t},1]${sign_op}(_OVR[16]/2.)",
+            "UPDATE T${cut_t} D1 RADIUS WEAR OFFSET",
+        ))
+        if recut {
+            if is_internal {
+                lines.push(fmt_inline(
+                    true,
+                    "IF _OVR[16]>${fmt_num(tol)} GOTOF N${end_label}",
+                    "OVERSIZE INTERNAL - SKIP SPRING RECUT",
+                ))
+            } else {
+                lines.push(fmt_inline(
+                    true,
+                    "IF _OVR[16]<-${fmt_num(tol)} GOTOF N${end_label}",
+                    "UNDERSIZE EXTERNAL - SKIP SPRING RECUT",
+                ))
+            }
+        }
+    } else if is_okuma {
+        // Okuma OSP-M: G56 H.. + CALL OO10 + VTOFD[d] + VUACM/VDOUT alarm halt
+        if state.pending_g43_h is .Some(h) {
+            state.pending_g43_h = .None
+            lines.push("G00 G56 H${fmt_u64_pad2(h)} Z${fmt_num(retract_z)}")
+        }
+        let pmod = feat.okuma_pmod(axis)
+        let sign_op = if is_internal { "+" } else { "-" }
+        let ok_label = end_label + 1
+        lines.push("G00 X${fmt_num(cx)} Y${fmt_num(cy)}")
+        lines.push("G00 Z${fmt_num(z_safe)}")
+        lines.push(fmt_inline(
+            false,
+            "CALL OO10 PMOD=${pmod} PDI=${fmt_num(nom)} PZ=${fmt_num(z_depth)}",
+            "IN-PROCESS ${feat_upper} PROBE",
+        ))
+        lines.push("G00 Z${fmt_num(retract_z)}")
+        emit_safe_home_lines(mut lines, safe_home_style, false)
+        state.z_at_home = true
+        lines.push(fmt_inline(
+            false,
+            "IF [ABS[VSZOD-${fmt_num(nom)}] LE ${fmt_num(max_adj)}] N${ok_label}",
+            "WITHIN MAX_ADJUST +/-${fmt_f3(max_adj)}MM",
+        ))
+        lines.push(fmt_inline(
+            false,
+            "IF [ABS[VSZOD-${fmt_num(nom)}] GT ${fmt_num(max_adj)}] VUACM[1]='SIZE ERR EXCEEDS MAX_ADJUST'",
+            "LOAD ALARM MSG +/-${fmt_f3(max_adj)}MM",
+        ))
+        lines.push(fmt_inline(
+            false,
+            "IF [ABS[VSZOD-${fmt_num(nom)}] GT ${fmt_num(max_adj)}] VDOUT[992]=1",
+            "RAISE USER ALARM B - HALT MACHINE",
+        ))
+        lines.push("N${ok_label}")
+        lines.push(fmt_inline(
+            false,
+            "IF [ABS[VSZOD-${fmt_num(nom)}] LE ${fmt_num(tol)}] N${end_label}",
+            "IN TOLERANCE +/-${fmt_f3(tol)}MM - SKIP WEAR ADJUST",
+        ))
+        lines.push(fmt_inline(
+            false,
+            "IF [ABS[VSZOD-${fmt_num(nom)}] GT ${fmt_num(tol)}] VTOFD[${cut_d}]=VTOFD[${cut_d}]${sign_op}[[VSZOD-${fmt_num(nom)}]/2.]",
+            "UPDATE D${fmt_u64_pad2(cut_d)} RADIUS WEAR OFFSET",
+        ))
+        if recut {
+            if is_internal {
+                lines.push(fmt_inline(
+                    false,
+                    "IF [[VSZOD-${fmt_num(nom)}] GT ${fmt_num(tol)}] N${end_label}",
+                    "OVERSIZE INTERNAL - SKIP SPRING RECUT",
+                ))
+            } else {
+                lines.push(fmt_inline(
+                    false,
+                    "IF [[VSZOD-${fmt_num(nom)}] LT -${fmt_num(tol)}] N${end_label}",
+                    "UNDERSIZE EXTERNAL - SKIP SPRING RECUT",
+                ))
+            }
+        }
+    } else {
+        // Fanuc / Mitsubishi M80 / Haas / Mazak / Syntec / Brother (Renishaw Inspection Plus)
+        if state.pending_g43_h is .Some(h) {
+            state.pending_g43_h = .None
+            lines.push("G00 G43 H${fmt_u64_pad2(h)} Z${fmt_num(retract_z)}")
+        }
+        lines.push(fmt_inline(false, "G65 P9832", "RENISHAW PROBE ON"))
+        lines.push(fmt_inline(
+            false,
+            "G65 P9810 X${fmt_num(cx)} Y${fmt_num(cy)} F3000.",
+            "PROTECTED POSITION TO FEATURE CENTER",
+        ))
+
+        if is_internal {
+            lines.push(fmt_inline(
+                false,
+                "G65 P9810 Z${fmt_num(z_depth)} F1500.",
+                "PROTECTED DESCENT TO PROBE DEPTH",
+            ))
+            match feat {
+                .Bore => {
+                    lines.push(fmt_inline(
+                        false,
+                        "G65 P9814 D${fmt_num(nom)}",
+                        "IN-PROCESS BORE PROBE D=${fmt_f3(nom)}MM",
+                    ))
+                }
+                .Pocket | .Slot => {
+                    let word = if axis == .Y { "Y" } else { "X" }
+                    lines.push(fmt_inline(
+                        false,
+                        "G65 P9812 ${word}${fmt_num(nom)}",
+                        "IN-PROCESS ${feat_upper} PROBE ${word}=${fmt_f3(nom)}MM",
+                    ))
+                }
+                _ => {}
+            }
+        } else {
+            lines.push(fmt_inline(
+                false,
+                "G65 P9810 Z${fmt_num(z_safe)} F1500.",
+                "PROTECTED POSITION ABOVE EXTERNAL FEATURE",
+            ))
+            match feat {
+                .Boss => {
+                    lines.push(fmt_inline(
+                        false,
+                        "G65 P9814 D${fmt_num(nom)} Z${fmt_num(z_depth)}",
+                        "IN-PROCESS BOSS PROBE D=${fmt_f3(nom)}MM Z=${fmt_num(z_depth)}MM",
+                    ))
+                }
+                .Web => {
+                    let word = if axis == .Y { "Y" } else { "X" }
+                    lines.push(fmt_inline(
+                        false,
+                        "G65 P9812 ${word}${fmt_num(nom)} Z${fmt_num(z_depth)}",
+                        "IN-PROCESS WEB PROBE ${word}=${fmt_f3(nom)}MM Z=${fmt_num(z_depth)}MM",
+                    ))
+                }
+                _ => {}
+            }
+        }
+
+        lines.push(fmt_inline(
+            false,
+            "G65 P9810 Z${fmt_num(retract_z)} F3000.",
+            "PROTECTED RETRACT",
+        ))
+        lines.push(fmt_inline(false, "G65 P9833", "RENISHAW PROBE OFF"))
+        lines.push("G00 Z${fmt_num(retract_z)}")
+        emit_safe_home_lines(mut lines, safe_home_style, false)
+        state.z_at_home = true
+
+        // Closed-loop Macro B size error calculation, strict max_adjust safety clamp, wear D update,
+        // and conditional skip jump to N{end_label}.
+        lines.push(fmt_inline(
+            false,
+            "#188=[#138-${fmt_num(nom)}]",
+            "SIZE ERROR = MEASURED #138 - NOMINAL ${fmt_f3(nom)}MM",
+        ))
+        lines.push(fmt_inline(
+            false,
+            "IF [ABS[#188] GT ${fmt_num(max_adj)}] THEN #3000=101",
+            "ALARM: SIZE ERROR EXCEEDS MAX_ADJUST ${fmt_f3(max_adj)}MM",
+        ))
+        lines.push(fmt_inline(
+            false,
+            "IF [ABS[#188] LE ${fmt_num(tol)}] GOTO ${end_label}",
+            "IN TOLERANCE +/-${fmt_f3(tol)}MM - SKIP WEAR ADJUST",
+        ))
+        let delta_expr = if is_internal { "#102=[#188/2.]" } else { "#102=[-#188/2.]" }
+        lines.push(fmt_inline(
+            false,
+            delta_expr,
+            "RADIUS WEAR DELTA FOR ${feat_upper} -> D${fmt_u64_pad2(cut_d)}",
+        ))
+        lines.push(fmt_inline(
+            false,
+            "G91 G10 L13 P${cut_d} R#102",
+            "UPDATE D${fmt_u64_pad2(cut_d)} RADIUS WEAR OFFSET",
+        ))
+        lines.push("G90")
+
+        if recut {
+            if is_internal {
+                lines.push(fmt_inline(
+                    false,
+                    "IF [#188 GT ${fmt_num(tol)}] GOTO ${end_label}",
+                    "OVERSIZE INTERNAL - SKIP SPRING RECUT",
+                ))
+            } else {
+                lines.push(fmt_inline(
+                    false,
+                    "IF [#188 LT -${fmt_num(tol)}] GOTO ${end_label}",
+                    "UNDERSIZE EXTERNAL - SKIP SPRING RECUT",
+                ))
+            }
+        }
+    }
+}
+
+/// Emit closing target label `N{end_label}` (with safe Z home if the spring pass ran).
+pub fn emit_inprocess_probe_end_gcode(
+    mv: clearnc_core.ir.Move,
+    dialect: clearnc_core.machines.ControllerDialect,
+    safe_home_style: clearnc_core.machines.SafeHomeStyle,
+    mut state: ProbeEmitState,
+    mut lines: Vec<str>,
+) {
+    let is_siemens = dialect == .Siemens840d
+    let end_label: u64 = match meta_num_opt(mv.meta, "end_label") {
+        .Some(v) => v.round().to_u64(),
+        .None => 9010,
+    }
+    let recut = meta_bool_opt(mv.meta, "recut") ?? false
+    let contour = mv.meta.contour ?? meta_str_or(mv.meta, "contour", "FEATURE")
+
+    if recut && !state.z_at_home {
+        emit_safe_home_lines(mut lines, safe_home_style, is_siemens)
+        state.z_at_home = true
+    }
+    lines.push(fmt_inline(
+        is_siemens,
+        "N${end_label}",
+        "END IN-PROCESS PROBE LOOP '${std.text.ascii_upper_str(contour)}'",
+    ))
+    if is_siemens && state.has_active_tool {
+        lines.push("D1")
+    }
+}

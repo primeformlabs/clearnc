@@ -1,0 +1,2708 @@
+/// 3-Axis Milling Post-Processor + exact 1-based step-to-G-code `SourceMap`.
+///
+/// Supports Mitsubishi M80, FANUC ISO, Haas NGC (with M88/M89 TSC spindle-interlock tracking,
+/// M83/M84 air blast, G187 P1/P2/P3 smoothing, and G53/G28 safe home), Mazak EIA, Syntec 21MA,
+/// Siemens SINUMERIK 828D/840D sl, Brother Speedio, and Okuma OSP.
+namespace clearnc_core.post_mill3
+
+/// Failure returned when post-processing cannot resolve the requested machine/controller.
+@derive(Eq, Show, std.Json)
+pub struct PostError {
+    pub message: str,
+}
+
+/// High-speed contour smoothing intensity level.
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum SmoothingMode {
+    Rough,
+    Finish,
+    Fine,
+}
+
+/// Resolved dialect-native smoothing engagement/cancellation commands.
+@derive(Eq, Show, std.Json)
+pub struct SmoothingCommands {
+    pub mode: SmoothingMode,
+    pub on_cmd: str,
+    pub off_cmd: str,
+}
+
+/// Format a CNC coordinate/feed/parameter number to up to 3 decimal places, trimming trailing
+/// zeros while preserving the decimal point (`10.0 -> "10."`, `1.25 -> "1.25"`, `-0.0 -> "0."`).
+pub fn fmt_num(v: f64) -> str {
+    let raw = std.text.fmt_f64_fixed_ties_even(v, 3)
+    let end: u64 = raw.len()
+    while end > 0 && raw.byte(end - 1) == '0' {
+        end -= 1
+    }
+    if end == 0 {
+        return "0."
+    }
+    let trimmed: view str = raw[0..end]
+    if trimmed == "0." || trimmed == "-0." {
+        return "0."
+    }
+    trimmed.to_owned()
+}
+
+priv fn fmt_opt_num(v: Option<f64>) -> Option<str> {
+    match v {
+        .Some(x) => .Some(fmt_num(x)),
+        .None => .None,
+    }
+}
+
+priv fn opt_str_or(opt: Option<str>, fallback: str) -> str {
+    match opt {
+        .Some(s) => s.clone(),
+        .None => fallback.clone(),
+    }
+}
+
+/// Format an unsigned integer zero-padded to at least 2 digits (`1 -> "01"`, `12 -> "12"`).
+pub fn fmt_u64_pad2(n: u64) -> str {
+    if n < 10 {
+        "0${n}"
+    } else {
+        "${n}"
+    }
+}
+
+/// Format an unsigned integer zero-padded to at least 4 digits (`5 -> "0005"`, `1001 -> "1001"`).
+pub fn fmt_u64_pad4(n: u64) -> str {
+    if n < 10 {
+        "000${n}"
+    } else if n < 100 {
+        "00${n}"
+    } else if n < 1000 {
+        "0${n}"
+    } else {
+        "${n}"
+    }
+}
+
+/// Build dialect-native smoothing ON/OFF commands for a requested `SmoothingMode`.
+pub fn dialect_smoothing_commands(
+    machine: clearnc_core.machines.MachineProfile,
+    mode: SmoothingMode,
+) -> SmoothingCommands {
+    let custom_on = machine.options.smoothing_on.clone()
+    let custom_off = machine.options.smoothing_off.clone()
+
+    match machine.dialect {
+        .HaasNgc => {
+            let off = custom_off ?? "G187 (RESET HAAS SMOOTHING)"
+            let on = match mode {
+                .Rough => "G187 P1 (HAAS SMOOTHING ROUGH)",
+                .Finish => custom_on ?? "G187 P2 (HAAS SMOOTHING MEDIUM)",
+                .Fine => "G187 P3 (HAAS SMOOTHING FINISH)",
+            }
+            SmoothingCommands { mode, on_cmd: on, off_cmd: off }
+        }
+        .Siemens840d => {
+            let off = custom_off ?? "CYCLE832()"
+            let on = match mode {
+                .Rough => "CYCLE832(0.05, _ROUGH, 1)",
+                .Finish | .Fine => custom_on ?? "CYCLE832(0.01, _FINISH, 1)",
+            }
+            SmoothingCommands { mode, on_cmd: on, off_cmd: off }
+        }
+        .MazakEia => SmoothingCommands {
+            mode,
+            on_cmd: custom_on ?? "G05 P2 (MAZAK HIGH-SPEED SMOOTHING ON)",
+            off_cmd: custom_off ?? "G05 P0 (CANCEL HIGH-SPEED SMOOTHING)",
+        },
+        .OkumaOsp => {
+            let off = custom_off ?? "G130 (CANCEL OKUMA SUPER-NURBS)"
+            let on = match mode {
+                .Rough => "G131 F5000. E0.05 J1 (OKUMA SUPER-NURBS ROUGH)",
+                .Finish | .Fine => custom_on ?? "G131 F5000. E0.01 J1 (OKUMA SUPER-NURBS ON)",
+            }
+            SmoothingCommands { mode, on_cmd: on, off_cmd: off }
+        }
+        .BrotherSpeedio => SmoothingCommands {
+            mode,
+            on_cmd: custom_on ?? "M298 L2 (BROTHER HIGH-ACCURACY MODE ON)",
+            off_cmd: custom_off ?? "M299 (CANCEL BROTHER HIGH-ACCURACY MODE)",
+        },
+        _ => SmoothingCommands {
+            mode,
+            on_cmd: custom_on ?? "G05.1 Q1 (AICC HIGH-SPEED SMOOTHING ON)",
+            off_cmd: custom_off ?? "G05.1 Q0 (CANCEL AICC HIGH-SPEED SMOOTHING)",
+        },
+    }
+}
+
+/// Resolve the desired controller smoothing mode and commands for a cutting move.
+///
+/// Precision hole-finishing (`bore`, `ream`, `circle_mill`), `thread_mill`, `face_mill`,
+/// `edge_break`, and all drilling/tapping/probing operations return `.None` so active smoothing
+/// is cancelled cleanly before cutting.
+pub fn desired_smoothing_for_move(
+    mv: clearnc_core.ir.Move,
+    machine: clearnc_core.machines.MachineProfile,
+) -> Option<SmoothingCommands> {
+    let is_adaptive_rough: bool = match mv.meta.extra_bool.get_view("adaptive_rough") {
+        .Some(v) => v.to_owned(),
+        .None => false,
+    }
+    match mv.op_kind {
+        "bore"
+        | "circle_mill"
+        | "ream"
+        | "thread_mill"
+        | "spot_drill"
+        | "drill"
+        | "countersink"
+        | "tap"
+        | "face_mill"
+        | "edge_break"
+        | "engrave"
+        | "t_slot"
+        | "probe"
+        | "inprocess_probe"
+        | "check_tool" => return .None,
+        _ => {}
+    }
+
+    if machine.options.smoothing_on.is_none() || machine.options.smoothing_off.is_none() {
+        return .None
+    }
+
+    if is_adaptive_rough || mv.op_kind == "level_rough" {
+        return .Some(dialect_smoothing_commands(machine, .Rough))
+    }
+    if mv.op_kind == "sampled_5axis" {
+        return .Some(dialect_smoothing_commands(machine, .Fine))
+    }
+    if mv.op_kind == "surface_finish" {
+        return .Some(dialect_smoothing_commands(machine, .Finish))
+    }
+    match mv.op_kind {
+        "profile_outside" | "profile_inside" | "pocket" | "rest_pocket" | "slot" => {
+            match (machine.options.smoothing_on, machine.options.smoothing_off) {
+                (.Some(on_cmd), .Some(off_cmd)) => .Some(SmoothingCommands {
+                    mode: .Finish,
+                    on_cmd: on_cmd.clone(),
+                    off_cmd: off_cmd.clone(),
+                }),
+                _ => .None,
+            }
+        }
+        _ => .None,
+    }
+}
+
+// ============================================================================
+// Internal helpers
+// ============================================================================
+
+priv fn comment_dialect(is_siemens: bool) -> clearnc_core.machines.ControllerDialect {
+    if is_siemens {
+        .Siemens840d
+    } else {
+        .MitsubishiM80
+    }
+}
+
+priv fn comment_text(text: str) -> str {
+    let clean = clearnc_core.sanitize.sanitize_comment_body(text, .MitsubishiM80)
+    if clean.is_empty() {
+        "CLEARNC"
+    } else {
+        clearnc_core.sanitize.truncate_comment_body(clean, 70)
+    }
+}
+
+priv fn fmt_comment_line(is_siemens: bool, text: str) -> str {
+    clearnc_core.sanitize.format_comment_line(text, comment_dialect(is_siemens))
+}
+
+priv fn fmt_inline_comment(is_siemens: bool, code: str, text: str) -> str {
+    clearnc_core.sanitize.format_inline_comment(code, text, comment_dialect(is_siemens))
+}
+
+priv fn fmt_wrapped_checklist_lines(is_siemens: bool, text: str, max_len: u64) -> Vec<str> {
+    clearnc_core.sanitize.wrap_comment_lines_with_options(
+        text,
+        comment_dialect(is_siemens),
+        "  ",
+        .Some(max_len),
+    )
+}
+
+priv fn emit_datum_note_lines(mut lines: Vec<str>, is_siemens: bool, note: str) {
+    let dialect = comment_dialect(is_siemens)
+    let wrapped = clearnc_core.sanitize.wrap_comment_lines_with_indent(note, dialect, "  ")
+    if wrapped.is_empty() {
+        lines.push(fmt_comment_line(is_siemens, note))
+    } else {
+        lines.append_move(move wrapped)
+    }
+}
+
+priv fn sanitize_siemens_prog_name(text: str) -> str {
+    let up = std.text.ascii_upper_str(text)
+    let out = std.bytes.Bytes.new()
+    let last_us = false
+    for i in 0..up.len() {
+        let b = up.byte(i)
+        if std.text.is_ascii_alnum(b) {
+            out.push_byte(b)
+            last_us = false
+        } else if !last_us && out.len() > 0 {
+            out.push_byte('_')
+            last_us = true
+        }
+        if out.len() >= 24 {
+            break
+        }
+    }
+    while out.len() > 0 {
+        let ov = out.view_of()
+        if ov[ov.len() - 1] == '_' {
+            out.truncate(ov.len() - 1)
+        } else {
+            break
+        }
+    }
+    let s = out.to_str() ?? ""
+    if s.is_empty() { "CLEARNC" } else { s }
+}
+
+priv fn okuma_wcs_from_iso(wo: str) -> str {
+    let up = std.text.ascii_upper_str(wo.trim())
+    if up.starts_with("G15") {
+        return up
+    }
+    match up {
+        "G54" => "G15 H1",
+        "G55" => "G15 H2",
+        "G56" => "G15 H3",
+        "G57" => "G15 H4",
+        "G58" => "G15 H5",
+        "G59" => "G15 H6",
+        _ => {
+            if up.starts_with("G54.1 P") && up.len() > 7 {
+                let p_view: view str = up[7..]
+                let p_val = (try std.num.parse_u64(p_view)).ok() ?? 1
+                let h_num = 6 + p_val
+                "G15 H${h_num}"
+            } else {
+                "G15 H1"
+            }
+        }
+    }
+}
+
+priv fn emit_safe_home(
+    mut lines: Vec<str>,
+    style: clearnc_core.machines.SafeHomeStyle,
+    cancel_siemens_d0: bool,
+) {
+    match style {
+        .G91G28Z0 => {
+            lines.push("G91 G28 Z0.")
+            lines.push("G90")
+        }
+        .HaasG53Z0 => {
+            lines.push("G53 G00 Z0.")
+        }
+        .SiemensSupaZ0 => {
+            if cancel_siemens_d0 {
+                lines.push("SUPA G00 Z0. D0")
+            } else {
+                lines.push("SUPA G00 Z0.")
+            }
+        }
+        .OkumaG30P1 => {
+            lines.push("G30 P1")
+        }
+        .HeidenhainM91 => {
+            lines.push("L Z+0 R0 FMAX M91")
+        }
+    }
+}
+
+priv fn format_dwell(dialect: clearnc_core.machines.ControllerDialect, seconds: f64) -> str {
+    match dialect {
+        .MitsubishiM80 | .Siemens840d => "G04 X${fmt_num(seconds)}",
+        _ => {
+            let ms = (seconds * 1000.0).round().to_i64()
+            "G04 P${ms}"
+        }
+    }
+}
+
+priv fn format_cycle_dwell_p(dialect: clearnc_core.machines.ControllerDialect, seconds: f64) -> str {
+    match dialect {
+        .HaasNgc | .OkumaOsp => "P${fmt_num(seconds)}",
+        _ => {
+            let ms = (seconds * 1000.0).round().to_i64()
+            "P${ms}"
+        }
+    }
+}
+
+priv fn peck_iso_gcode(mv: clearnc_core.ir.Move) -> str {
+    if mv.meta.cycle_code is .Some(cc) {
+        if cc == "G73" {
+            return "G73"
+        }
+    }
+    if mv.meta.peck_mode is .Some(pm) {
+        if std.text.eq_ignore_ascii_case(pm.trim(), "chip_break") {
+            return "G73"
+        }
+    }
+    "G83"
+}
+
+priv fn peck_siemens_vari(mv: clearnc_core.ir.Move) -> u64 {
+    if peck_iso_gcode(mv) == "G73" { 0 } else { 1 }
+}
+
+priv fn build_iso_drill_cycle_sig(
+    mv: clearnc_core.ir.Move,
+    is_okuma: bool,
+    dialect: clearnc_core.machines.ControllerDialect,
+) -> Option<str> {
+    let .Some(z_bot) = mv.z else { return .None }
+    let r_plane = mv.meta.r_plane_mm ?? 2.0
+    let retract_z = mv.meta.retract_z_mm ?? r_plane
+    let use_g99 = match mv.meta.return_plane {
+        .Some(rp) => rp == "G99",
+        .None => false,
+    }
+    let ret_code = if use_g99 { "G99" } else { "G98" }
+    let f = mv.feed ?? 300.0
+    let pfx = if is_okuma { "OK" } else { "ISO" }
+    match mv.kind {
+        "cycle_drill" => {
+            let p = match mv.meta.dwell_seconds {
+                .Some(d) if d > 0.0 => format_cycle_dwell_p(dialect, d),
+                _ => "",
+            }
+            .Some("${pfx}:${ret_code}:G81:Z${fmt_num(z_bot)}:R${fmt_num(r_plane)}:RET${fmt_num(retract_z)}:P${p}:F${fmt_num(f)}")
+        }
+        "cycle_peck" => {
+            let peck = (mv.meta.peck_mm ?? 3.0).max(0.5)
+            let peck_gcode = peck_iso_gcode(mv)
+            .Some("${pfx}:${ret_code}:${peck_gcode}:Z${fmt_num(z_bot)}:R${fmt_num(r_plane)}:RET${fmt_num(retract_z)}:Q${fmt_num(peck)}:F${fmt_num(f)}")
+        }
+        _ => .None,
+    }
+}
+
+priv fn build_siemens_mcall(
+    mv: clearnc_core.ir.Move,
+    active_rpm: i64,
+) -> Option<(str, Option<f64>, f64)> {
+    let z_bot = mv.z ?? -10.0
+    let r_plane = mv.meta.r_plane_mm ?? 2.0
+    let rtp = if mv.meta.next_hop_obstructed {
+        (mv.meta.retract_z_mm ?? r_plane).max(r_plane)
+    } else {
+        r_plane
+    }
+    let z_top = match mv.meta.depth_mm {
+        .Some(d) => z_bot + d,
+        .None => 0.0,
+    }
+    let sdis = (r_plane - z_top).max(0.5)
+    match mv.kind {
+        "cycle_drill" => {
+            let f = mv.feed ?? 300.0
+            let cmd = "MCALL CYCLE81(${fmt_num(rtp)}, ${fmt_num(z_top)}, ${fmt_num(sdis)}, ${fmt_num(z_bot)}, )"
+            .Some((cmd, .Some(f), rtp))
+        }
+        "cycle_peck" => {
+            let f = mv.feed ?? 300.0
+            let peck = (mv.meta.peck_mm ?? 3.0).max(0.5)
+            let vari = peck_siemens_vari(mv)
+            let cmd = "MCALL CYCLE83(${fmt_num(rtp)}, ${fmt_num(z_top)}, ${fmt_num(sdis)}, ${fmt_num(z_bot)}, , , ${fmt_num(peck)}, 0., 0., 0., 1., ${vari})"
+            .Some((cmd, .Some(f), rtp))
+        }
+        "cycle_tap" => {
+            let rpm = match mv.spindle_rpm {
+                .Some(r) => r.round().to_i64(),
+                .None => active_rpm,
+            }
+            let rpm_pos: i64 = if rpm > 1 { rpm } else { 1 }
+            let pitch = match mv.meta.pitch_mm {
+                .Some(p) => p,
+                .None => (mv.feed ?? rpm_pos.to_f64()) / rpm_pos.to_f64(),
+            }
+            let cmd = "MCALL CYCLE84(${fmt_num(rtp)}, ${fmt_num(z_top)}, ${fmt_num(sdis)}, ${fmt_num(z_bot)}, , 0., 3, , ${fmt_num(pitch)}, 0., ${rpm}., ${rpm}.)"
+            .Some((cmd, .None, rtp))
+        }
+        _ => .None,
+    }
+}
+
+priv fn fmt_prove_z_check_comment(is_siemens: bool, z_target_mm: f64) -> str {
+    let sign = if z_target_mm >= 0.0 { "+" } else { "" }
+    let z_s = std.text.fmt_f64_fixed_ties_even(z_target_mm, 3)
+    let msg = "PROVE CHECK: Z-APPROACH TO Z${sign}${z_s} - VERIFY DTG, 25PCT RAPID"
+    if is_siemens { "; ${msg}" } else { "(${msg})" }
+}
+
+priv fn fmt_prove_banner_line(is_siemens: bool) -> str {
+    let banner = "FIRST-ARTICLE PROVING MODE: M01 ACTIVE, CHECK DTG BEFORE Z APPROACH"
+    if is_siemens { "; ${banner}" } else { "(${banner})" }
+}
+
+priv struct Mill3ModalState {
+    g_mode: Option<u8> = .None,
+    x: Option<str> = .None,
+    y: Option<str> = .None,
+    z: Option<str> = .None,
+    f: Option<str> = .None,
+}
+
+priv fn reset_modal(mut m: Mill3ModalState) {
+    m.g_mode = .None
+    m.x = .None
+    m.y = .None
+    m.z = .None
+    m.f = .None
+}
+
+priv struct ActiveStepTrace {
+    step_index: u64,
+    step_title: str,
+    source_line: u64,
+    gcode_start_line: u64,
+    tools: Vec<str>,
+}
+
+priv struct PostState {
+    active_rpm: i64 = 800,
+    modal: Mill3ModalState = Mill3ModalState {},
+    active_smoothing: Option<SmoothingCommands> = .None,
+    active_mcall: Option<str> = .None,
+    mcall_consumed_next_cycle: bool = false,
+    active_iso_cycle: Option<(str, f64)> = .None,
+    iso_cycle_consumed_next: bool = false,
+    z_at_home: bool = false,
+    has_active_tool: bool = false,
+    active_slot: clearnc_core.ir.ToolSlot = clearnc_core.ir.ToolSlot.simple(1),
+    active_tool_name: str = "",
+    current_work_offset: str = "G54",
+    next_restart_n: u64 = 100,
+    pending_stage_boundary_restart: bool = false,
+    pending_g43_reapply_h: Option<u64> = .None,
+    need_prove_z_check: bool = false,
+    last_coolant_mode: Option<str> = .None,
+    tsc_active: bool = false,
+    flood_active: bool = false,
+    air_active: bool = false,
+    mist_active: bool = false,
+    tsc_pre_emitted: bool = false,
+    spindle_running: bool = false,
+    spindle_needs_restart: bool = false,
+    pending_g43_h: Option<u64> = .None,
+    pending_coolant_after_g43: Option<str> = .None,
+    skip_next_xy_rapid: bool = false,
+}
+
+priv fn cancel_all_coolant(
+    mut lines: Vec<str>,
+    mut st: PostState,
+    is_siemens: bool,
+    is_haas: bool,
+    tsc_off: Option<str>,
+    air_off: Option<str>,
+    set_restart_on_haas_tsc: bool,
+) {
+    let emitted_m09 = false
+    if st.tsc_active {
+        st.tsc_active = false
+        match tsc_off {
+            .Some(off_m) if off_m != "M09" => {
+                lines.push(fmt_inline_comment(is_siemens, off_m, "THROUGH-SPINDLE COOLANT OFF"))
+                if is_haas && st.spindle_running {
+                    st.spindle_running = false
+                    if set_restart_on_haas_tsc {
+                        st.spindle_needs_restart = true
+                    }
+                }
+            }
+            _ => {
+                lines.push("M09")
+                emitted_m09 = true
+            }
+        }
+    }
+    if st.air_active {
+        st.air_active = false
+        match air_off {
+            .Some(off_m) if off_m != "M09" => {
+                lines.push(fmt_inline_comment(is_siemens, off_m, "AIR BLAST OFF"))
+            }
+            _ => {
+                if !emitted_m09 {
+                    lines.push("M09")
+                    emitted_m09 = true
+                }
+            }
+        }
+    }
+    if st.flood_active || st.mist_active {
+        if !emitted_m09 {
+            lines.push("M09")
+        }
+        st.flood_active = false
+        st.mist_active = false
+    }
+}
+
+priv fn flush_pending_coolant(
+    mut lines: Vec<str>,
+    mut st: PostState,
+    is_siemens: bool,
+    air_on: Option<str>,
+) {
+    let pending_opt = st.pending_coolant_after_g43.clone()
+    st.pending_coolant_after_g43 = .None
+    if pending_opt is .Some(pending_c) {
+        match pending_c {
+            "air" => {
+                let code = opt_str_or(air_on, "M07")
+                lines.push(fmt_inline_comment(is_siemens, code, "AIR BLAST ON"))
+                st.air_active = true
+            }
+            "mist" => {
+                lines.push(fmt_inline_comment(is_siemens, "M07", "MIST COOLANT ON"))
+                st.mist_active = true
+            }
+            _ => {
+                lines.push("M08")
+                st.flood_active = true
+            }
+        }
+    }
+}
+
+priv fn apply_desired_smoothing(
+    mut lines: Vec<str>,
+    mut st: PostState,
+    mv: clearnc_core.ir.Move,
+    machine: clearnc_core.machines.MachineProfile,
+) {
+    let desired = desired_smoothing_for_move(mv, machine)
+    match desired {
+        .None => {
+            cancel_smoothing(mut lines, mut st)
+        }
+        .Some(cmd) => {
+            let need_emit = match st.active_smoothing {
+                .None => true,
+                .Some(cur) => cur.on_cmd != cmd.on_cmd,
+            }
+            if need_emit {
+                lines.push(cmd.on_cmd.clone())
+                st.active_smoothing = .Some(cmd)
+            }
+        }
+    }
+}
+
+priv fn cancel_smoothing(mut lines: Vec<str>, mut st: PostState) {
+    let off_opt: Option<str> = match st.active_smoothing {
+        .Some(prev) => .Some(prev.off_cmd.clone()),
+        .None => .None,
+    }
+    if off_opt is .Some(off_cmd) {
+        lines.push(off_cmd)
+        st.active_smoothing = .None
+    }
+}
+
+priv fn step_starts_with_tool_change(moves: [clearnc_core.ir.Move], start_idx: u64) -> bool {
+    if start_idx >= moves.len() {
+        return false
+    }
+    let first_si = moves[start_idx].step_index
+    let first_st = moves[start_idx].step_title
+    for i in start_idx..moves.len() {
+        let m = moves[i]
+        if m.meta.already_done {
+            continue
+        }
+        if m.step_index != first_si || m.step_title != first_st {
+            break
+        }
+        if m.kind == "tool_change" {
+            return true
+        }
+        match m.kind {
+            "linear"
+            | "arc_cw"
+            | "arc_ccw"
+            | "cycle_drill"
+            | "cycle_peck"
+            | "cycle_tap"
+            | "probe"
+            | "pause"
+            | "inprocess_probe" => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn step_has_cutting_moves(moves: [clearnc_core.ir.Move], start_idx: u64) -> bool {
+    if start_idx >= moves.len() {
+        return false
+    }
+    let first_si = moves[start_idx].step_index
+    let first_st = moves[start_idx].step_title
+    for i in start_idx..moves.len() {
+        let m = moves[i]
+        if m.meta.already_done {
+            continue
+        }
+        if m.step_index != first_si || m.step_title != first_st {
+            break
+        }
+        match m.kind {
+            "linear" | "arc_cw" | "arc_ccw" | "cycle_drill" | "cycle_peck" | "cycle_tap" => {
+                return true
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn step_restart_lookahead(
+    moves: [clearnc_core.ir.Move],
+    start_idx: u64,
+    modal: Mill3ModalState,
+) -> (bool, bool, bool) {
+    if start_idx >= moves.len() {
+        return (false, false, false)
+    }
+    let first_si = moves[start_idx].step_index
+    let first_st = moves[start_idx].step_title
+    let has_emitted_z_rapid = false
+    let has_spindle = false
+    let has_coolant = false
+    for i in start_idx..moves.len() {
+        let m = moves[i]
+        if m.step_index != first_si || m.step_title != first_st {
+            break
+        }
+        match m.kind {
+            "tool_change"
+            | "pause"
+            | "probe"
+            | "inprocess_probe"
+            | "linear"
+            | "arc_cw"
+            | "arc_ccw"
+            | "cycle_drill"
+            | "cycle_peck"
+            | "cycle_tap" => break,
+            "spindle" => {
+                let is_stop = match m.spindle_dir {
+                    .Some(d) => d == "stop",
+                    .None => false,
+                }
+                if !is_stop && m.spindle_rpm.is_some() {
+                    has_spindle = true
+                }
+            }
+            "coolant" => {
+                let is_off = match m.coolant {
+                    .Some(c) => c == "off",
+                    .None => false,
+                }
+                if !is_off {
+                    has_coolant = true
+                }
+            }
+            "rapid" => {
+                if m.z is .Some(z) {
+                    let fz = fmt_num(z)
+                    let x_chg = match m.x {
+                        .Some(x) => modal.x != .Some(fmt_num(x)),
+                        .None => false,
+                    }
+                    let y_chg = match m.y {
+                        .Some(y) => modal.y != .Some(fmt_num(y)),
+                        .None => false,
+                    }
+                    let z_chg = modal.z != .Some(fz)
+                    if x_chg || y_chg || z_chg {
+                        has_emitted_z_rapid = true
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (has_emitted_z_rapid, has_spindle, has_coolant)
+}
+
+priv fn emit_safe_restart_header(
+    mut lines: Vec<str>,
+    mut n_block: u64,
+    step_index: u64,
+    step_title: str,
+    stage_boundary: bool,
+    tool_name: str,
+    slot: clearnc_core.ir.ToolSlot,
+    tool_already_loaded: bool,
+    current_work_offset: str,
+    g52_shift: Option<clearnc_core.ir.Point3>,
+    cancels_g52: bool,
+    include_g49_cancel: bool,
+    is_siemens: bool,
+    is_okuma: bool,
+    is_brother: bool,
+    safe_home_style: clearnc_core.machines.SafeHomeStyle,
+) {
+    let n = n_block
+    n_block += 100
+
+    let stage_tag = if stage_boundary { "STAGE BOUNDARY - " } else { "" }
+    let step_lbl_raw = if step_index > 0 {
+        "STEP ${step_index} ${comment_text(step_title)}"
+    } else if !step_title.trim().is_empty() {
+        comment_text(step_title)
+    } else {
+        "RESUME"
+    }
+    let step_lbl = if step_lbl_raw.len() > 48 {
+        let cut: view str = step_lbl_raw[0..48]
+        cut.trim()
+    } else {
+        step_lbl_raw
+    }
+    let tool_lbl = if is_siemens {
+        "T${slot.tool_number} ${comment_text(tool_name)}"
+    } else {
+        "T${fmt_u64_pad2(slot.tool_number)} ${comment_text(tool_name)}"
+    }
+    let loaded_lbl = if tool_already_loaded { " - IN SPINDLE" } else { "" }
+    lines.push(fmt_comment_line(
+        is_siemens,
+        "SAFE RESTART N${n} - ${stage_tag}${step_lbl} - TOOL ${tool_lbl}${loaded_lbl}",
+    ))
+
+    if is_siemens {
+        lines.push("N${n} G17 G40 G90 G71 G94 G64")
+        lines.push(current_work_offset.clone())
+        lines.push("M05")
+        emit_safe_home(mut lines, safe_home_style, true)
+    } else if is_okuma {
+        lines.push("N${n} G17 G40 G80 G90 G94")
+        lines.push(okuma_wcs_from_iso(current_work_offset))
+        lines.push("G53")
+        lines.push("M05")
+        emit_safe_home(mut lines, safe_home_style, true)
+    } else if is_brother {
+        if include_g49_cancel {
+            lines.push("N${n} G00 G17 G21 G40 G49 G80 G90 G94")
+        } else {
+            lines.push("N${n} G00 G17 G21 G40 G80 G90 G94")
+        }
+        if cancels_g52 && g52_shift.is_none() {
+            lines.push("G52 X0. Y0. Z0.")
+        }
+        lines.push(current_work_offset.clone())
+        if g52_shift is .Some(pt) {
+            lines.push("G52 X${fmt_num(pt.x)} Y${fmt_num(pt.y)} Z${fmt_num(pt.z)}")
+        }
+        lines.push("M05")
+        emit_safe_home(mut lines, safe_home_style, true)
+    } else {
+        if include_g49_cancel {
+            lines.push("N${n} G17 G21 G40 G49 G80 G90 G94")
+        } else {
+            lines.push("N${n} G17 G21 G40 G80 G90 G94")
+        }
+        if cancels_g52 && g52_shift.is_none() {
+            lines.push("G52 X0. Y0. Z0.")
+        }
+        lines.push(current_work_offset.clone())
+        if g52_shift is .Some(pt) {
+            lines.push("G52 X${fmt_num(pt.x)} Y${fmt_num(pt.y)} Z${fmt_num(pt.z)}")
+        }
+        lines.push("M05")
+        emit_safe_home(mut lines, safe_home_style, true)
+    }
+}
+
+priv fn lookup_setup_work_offset(
+    opts: clearnc_core.ir.Mill3PostOptions,
+    setup_idx: u64,
+    fallback: str,
+) -> str {
+    let k1 = "${setup_idx}"
+    if opts.work_offsets.get_view(k1) is .Some(v) {
+        return v.to_owned()
+    }
+    let k2 = "setup_${setup_idx}"
+    if opts.work_offsets.get_view(k2) is .Some(v) {
+        return v.to_owned()
+    }
+    fallback.clone()
+}
+
+priv fn lookup_setup_g52(
+    opts: clearnc_core.ir.Mill3PostOptions,
+    setup_idx: u64,
+    fallback: Option<clearnc_core.ir.Point3>,
+) -> Option<clearnc_core.ir.Point3> {
+    let k1 = "${setup_idx}"
+    if opts.g52_shifts.get_view(k1) is .Some(pt) {
+        return .Some(clearnc_core.ir.Point3 { x: pt.x, y: pt.y, z: pt.z })
+    }
+    let k2 = "setup_${setup_idx}"
+    if opts.g52_shifts.get_view(k2) is .Some(pt) {
+        return .Some(clearnc_core.ir.Point3 { x: pt.x, y: pt.y, z: pt.z })
+    }
+    fallback
+}
+
+priv fn collect_datum_notes(
+    setup: clearnc_core.ir.SetupMotion,
+    opts: clearnc_core.ir.Mill3PostOptions,
+) -> Vec<str> {
+    let notes: Vec<str> = []
+    for n in setup.datum_comments {
+        notes.push(n.clone())
+    }
+    let k1 = "${setup.index}"
+    if opts.datum_comments.get_view(k1) is .Some(extra) {
+        for n in extra.view_of() {
+            notes.push(n.clone())
+        }
+    } else {
+        let k2 = "setup_${setup.index}"
+        if opts.datum_comments.get_view(k2) is .Some(extra) {
+            for n in extra.view_of() {
+                notes.push(n.clone())
+            }
+        }
+    }
+    notes
+}
+
+priv fn lookup_slot(
+    slot_map: Map<str, clearnc_core.ir.ToolSlot>,
+    tool_name: str,
+    fallback: clearnc_core.ir.ToolSlot,
+) -> clearnc_core.ir.ToolSlot {
+    match slot_map.get_view(tool_name) {
+        .Some(s) => clearnc_core.ir.ToolSlot {
+            tool_number: s.tool_number,
+            length_offset_number: s.length_offset_number,
+            diameter_offset_number: s.diameter_offset_number,
+        },
+        .None => fallback,
+    }
+}
+
+priv fn emit_soft_jaw_subprogram(
+    sj: clearnc_core.ir.SoftJawSpec,
+    prog_num: u64,
+    setup_index: u64,
+    work_offset: str,
+    controller: str,
+    dialect: clearnc_core.machines.ControllerDialect,
+    slot_map: Map<str, clearnc_core.ir.ToolSlot>,
+    emit_tape_percent: bool,
+) -> str {
+    let tname = opt_str_or(sj.tool_name, "SOFT_JAW_EM")
+    let slot = lookup_slot(slot_map, tname, clearnc_core.ir.ToolSlot.simple(1))
+    let t_num = slot.tool_number
+    let h_num = slot.h_offset()
+    let plunge_feed = (sj.feed_mm_min * 0.4).max(100.0)
+
+    let lines: Vec<str> = []
+    if emit_tape_percent {
+        lines.push("%")
+    }
+    lines.push("O${fmt_u64_pad4(prog_num)} (SOFT JAW POCKET SETUP ${setup_index} - ${comment_text(sj.contour_name)})")
+    lines.push("(GENERATED BY CLEARNC V1 - SOFT JAW SUB-PROGRAM - ${std.text.ascii_upper_str(controller)})")
+    lines.push("G21 G17 G40 G49 G80 G90 G94")
+    if dialect == .MitsubishiM80 {
+        lines.push("G52 X0. Y0. Z0.")
+    }
+    lines.push(work_offset.clone())
+    lines.push("G91 G28 Z0.")
+    lines.push("G90")
+    lines.push("T${fmt_u64_pad2(t_num)} M06 (${comment_text(tname)})")
+    lines.push("S${sj.spindle_rpm.round().to_i64()} M03")
+
+    if !sj.pocket_points.is_empty() {
+        let z_cur: f64 = 0.0
+        let z_bot = -sj.pocket_depth_mm.abs()
+        let step_down = sj.step_down_mm.max(0.2)
+        let first_pass = true
+        while z_cur > z_bot + 1e-6 {
+            let z_next = (z_cur - step_down).max(z_bot)
+            let p0 = sj.pocket_points[0]
+            if first_pass {
+                lines.push("G00 X${fmt_num(p0.x)} Y${fmt_num(p0.y)}")
+                lines.push("G00 G43 H${fmt_u64_pad2(h_num)} Z${fmt_num(sj.retract_z_mm)}")
+                lines.push("M08")
+                first_pass = false
+            }
+            lines.push("G00 Z${fmt_num(z_cur + sj.clearance_z_mm)}")
+            lines.push("G01 Z${fmt_num(z_next)} F${fmt_num(plunge_feed)}")
+            for idx in 1..sj.pocket_points.len() {
+                let pt = sj.pocket_points[idx]
+                lines.push("G01 X${fmt_num(pt.x)} Y${fmt_num(pt.y)} Z${fmt_num(z_next)} F${fmt_num(sj.feed_mm_min)}")
+            }
+            lines.push("G01 X${fmt_num(p0.x)} Y${fmt_num(p0.y)} Z${fmt_num(z_next)} F${fmt_num(sj.feed_mm_min)}")
+            lines.push("G00 Z${fmt_num(sj.retract_z_mm)}")
+            z_cur = z_next
+        }
+    }
+
+    lines.push("M09")
+    lines.push("G91 G28 Z0.")
+    lines.push("G90")
+    lines.push("M05")
+    if dialect == .MitsubishiM80 {
+        lines.push("G52 X0. Y0. Z0.")
+    }
+    lines.push("M30")
+    if emit_tape_percent {
+        lines.push("%")
+    }
+    clearnc_core.sanitize.sanitize_lines_in_place(mut lines, dialect)
+    "${std.text.join(lines, "\n")}\n"
+}
+
+priv fn emit_mill_tool_referencing_summary(
+    mut lines: Vec<str>,
+    setup: clearnc_core.ir.SetupMotion,
+    slot_map: Map<str, clearnc_core.ir.ToolSlot>,
+    is_siemens: bool,
+) {
+    let has_ref = for m in setup.moves {
+        if m.kind == "tool_change" {
+            if m.meta.extra_bool.get_view("ref_summary") is .Some(v) {
+                if v.to_owned() {
+                    break true
+                }
+            }
+        }
+    } else {
+        false
+    }
+    if !has_ref {
+        return
+    }
+    let seen: Vec<str> = []
+    let dialect = comment_dialect(is_siemens)
+    let limits = clearnc_core.sanitize.ControllerGcodeLimits.for_dialect(dialect)
+    let max_inner = if limits.max_comment_line_len > 2 {
+        limits.max_comment_line_len - 2
+    } else {
+        1
+    }
+
+    for mv in setup.moves {
+        if mv.kind != "tool_change" || mv.meta.already_done {
+            continue
+        }
+        let .Some(tn) = mv.tool_name else { continue }
+        if seen.contains(tn) {
+            continue
+        }
+        seen.push(tn.clone())
+        let slot = lookup_slot(slot_map, tn, clearnc_core.ir.ToolSlot.simple(1))
+        let pk = slot.tool_number
+        let h_num = slot.h_offset()
+        let d_num = slot.d_offset()
+        let reg = if is_siemens {
+            "T${pk} D1"
+        } else {
+            "T${fmt_u64_pad2(pk)} H${fmt_u64_pad2(h_num)} D${fmt_u64_pad2(d_num)}"
+        }
+        let parts: Vec<str> = []
+        let lref = match mv.meta.extra_str.get_view("length_ref") {
+            .Some(v) => v.to_owned(),
+            .None => "tip",
+        }
+        if lref == "ball_center" {
+            parts.push("LENGTH REF: BALL CENTER +R")
+            parts.push("TOUCH OFF AT BALL CENTER +R")
+        } else {
+            parts.push("LENGTH REF: TIP")
+        }
+        if mv.meta.extra_num.get_view("gauge_len_mm") is .Some(gl) {
+            if gl > 0.0 {
+                parts.push("GAUGE LEN: ${std.text.fmt_f64_fixed_ties_even(gl, 1)}MM")
+            }
+        }
+        if mv.meta.extra_str.get_view("depth_ref") is .Some(dref) {
+            let lbl = if dref == "full_dia" { "FULL DIA DEPTH" } else { "TIP DEPTH" }
+            parts.push("DEPTH REF: ${lbl}")
+        }
+        let cm = opt_str_or(mv.meta.comp_mode, "cam")
+        let crc = opt_str_or(mv.meta.crc, "G41")
+        let dia = mv.meta.dia_mm ?? 0.0
+        let ttype = opt_str_or(mv.meta.tool_type, "")
+        let is_milling_tool = match ttype {
+            "flat_end_mill"
+            | "ball_end_mill"
+            | "bull_nose_end_mill"
+            | "chamfer_mill"
+            | "engraver"
+            | "t_slot_cutter"
+            | "keyseat_cutter"
+            | "face_mill"
+            | "thread_mill" => true,
+            _ => false,
+        }
+        if is_milling_tool || cm != "cam" {
+            let comp_lbl = match cm {
+                "wear" => if is_siemens {
+                    "WEAR ${crc}: START D WEAR=0.000"
+                } else {
+                    "WEAR ${crc} D${fmt_u64_pad2(d_num)}: START D=0.000"
+                },
+                "controller" => {
+                    let r = dia * 0.5
+                    let rs = std.text.fmt_f64_fixed_ties_even(r, 2)
+                    if is_siemens {
+                        "CTRL ${crc}: SET R=${rs}"
+                    } else {
+                        "CTRL ${crc} D${fmt_u64_pad2(d_num)}: SET R=${rs}"
+                    }
+                }
+                _ => "CAM G40",
+            }
+            parts.push(comp_lbl)
+        }
+
+        let cur = "REF ${reg} ${std.text.ascii_upper_str(tn)}: "
+        let first_part = true
+        for part in parts {
+            let clean_part = clearnc_core.sanitize.sanitize_comment_body(part, dialect)
+            if clean_part.is_empty() {
+                continue
+            }
+            let sep = if first_part { "" } else { " / " }
+            if cur.len() + sep.len() + clean_part.len() <= max_inner {
+                cur.push(sep)
+                cur.push(clean_part)
+                first_part = false
+            } else {
+                if !first_part {
+                    lines.push(fmt_comment_line(is_siemens, cur))
+                    cur = "  ${clean_part}"
+                } else {
+                    let combined = "${cur}${clean_part}"
+                    let wrapped = clearnc_core.sanitize.wrap_comment_lines_with_indent(
+                        combined,
+                        dialect,
+                        "  ",
+                    )
+                    lines.append_move(move wrapped)
+                    cur = ""
+                }
+                first_part = false
+            }
+        }
+        if !cur.trim().is_empty() {
+            let wrapped = clearnc_core.sanitize.wrap_comment_lines_with_indent(cur, dialect, "  ")
+            lines.append_move(move wrapped)
+        }
+    }
+}
+
+priv fn find_next_prestage_tool(
+    moves: [clearnc_core.ir.Move],
+    after_idx: u64,
+    slot_map: Map<str, clearnc_core.ir.ToolSlot>,
+    cur_pk: u64,
+) -> Option<u64> {
+    for i in after_idx..moves.len() {
+        let m = moves[i]
+        if m.kind == "tool_change" && !m.meta.already_done {
+            if m.tool_name is .Some(n) {
+                if slot_map.get_view(n) is .Some(s) {
+                    if s.tool_number != cur_pk {
+                        return .Some(s.tool_number)
+                    }
+                    return .None
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn has_skipped_step(list: [(u64, str)], si: u64, st: str) -> bool {
+    for item in list {
+        if item.0 == si && item.1 == st {
+            return true
+        }
+    }
+    false
+}
+
+priv fn header_homes_z(header_lines: [str]) -> bool {
+    for h in header_lines {
+        let up = std.text.ascii_upper_str(h)
+        if (up.contains("G28") && up.contains("Z"))
+            || (up.contains("G53") && up.contains("Z"))
+            || (up.contains("SUPA") && up.contains("Z"))
+            || up.contains("G30 P1")
+        {
+            return true
+        }
+    }
+    false
+}
+
+// ============================================================================
+// Core 3-Axis Mill Post-Processor
+// ============================================================================
+
+/// Pure 3-axis milling post-processor taking an already-resolved `MachineProfile`.
+/// Emits sanitized, controller-compliant G-code per setup (`"setup_1"`, `"setup_2"`, ...)
+/// and an exact 1-based `SourceMap`.
+pub fn post_mill3_with_machine(
+    plan: clearnc_core.ir.MotionPlan,
+    machine: clearnc_core.machines.MachineProfile,
+    tooling_map: Option<Map<str, clearnc_core.ir.ToolSlot>>,
+    program_number: u32,
+    opts: clearnc_core.ir.Mill3PostOptions,
+) -> (Map<str, str>, clearnc_core.ir.SourceMap) {
+    let is_siemens = machine.dialect == .Siemens840d
+    let is_haas = machine.dialect == .HaasNgc
+    let is_brother = machine.dialect == .BrotherSpeedio
+    let is_okuma = machine.dialect == .OkumaOsp
+    let emit_g52 = machine.options.emit_g52_reset
+    let machine_prestage = machine.options.prestage_next_tool
+    let prestage_next = machine_prestage || opts.prestage_next_tool
+    let tsc_on = machine.options.tsc_on_mcode
+    let tsc_off = machine.options.tsc_off_mcode
+    let air_on = machine.options.air_on_mcode
+    let air_off = machine.options.air_off_mcode
+    let rigid_tap_style = machine.options.rigid_tap_style
+    let emit_siemens_native = is_siemens && machine.options.emit_siemens_native_cycles
+    let emit_safe_restart = opts.safe_restart_blocks || opts.prove_mode
+    let emit_optional_stop = opts.optional_stop_on_tool_change || opts.prove_mode
+    let emit_tape_percent = machine.dialect.resolve_include_tape_percent(opts.include_tape_percent)
+    let safe_home_style: clearnc_core.machines.SafeHomeStyle = if is_siemens {
+        .SiemensSupaZ0
+    } else if is_okuma {
+        .OkumaG30P1
+    } else {
+        machine.options.safe_home_style
+    }
+
+    let slot_map = plan.resolve_tool_slot_map(tooling_map)
+    let setup_nc: Map<str, str> = Map.new()
+    let entries: Vec<clearnc_core.ir.TraceEntry> = []
+
+    for setup in plan.setups {
+        let work_offset = lookup_setup_work_offset(opts, setup.index, setup.work_offset)
+        let g52_shift = lookup_setup_g52(opts, setup.index, setup.g52_shift)
+        let cancels_g52 = emit_g52 || (!is_siemens && !is_okuma && g52_shift.is_some())
+        let flip_arcs = opts.flip_arcs_on_neg_z && setup.orientation.trim() == "-Z"
+        let datum_notes = collect_datum_notes(setup, opts)
+
+        let lines: Vec<str> = []
+        let prog_num_u64 = program_number.to_u64() + setup.index - 1
+        let prog_comment = comment_text(plan.program_name)
+        let title_comment = comment_text(setup.title)
+
+        // ---- Program Header ----
+        if is_siemens {
+            lines.push("%_N_${sanitize_siemens_prog_name(plan.program_name)}_S${setup.index}_MPF")
+            lines.push("; GENERATED BY CLEARNC V1 - CONTROLLER: ${machine.header_label()}")
+            lines.push("; SETUP ${setup.index}: ${title_comment} AXIS ${setup.orientation}")
+            if opts.prove_mode {
+                lines.push(fmt_prove_banner_line(true))
+            }
+            for note in datum_notes {
+                emit_datum_note_lines(mut lines, true, note)
+            }
+            emit_mill_tool_referencing_summary(mut lines, setup, slot_map, true)
+            for hook in machine.hooks.program_header_lines {
+                lines.push(hook.clone())
+            }
+            lines.push("G17 G40 G90 G71 G94 G64")
+            lines.push(work_offset.clone())
+            if g52_shift is .Some(pt) {
+                lines.push("TRANS X${fmt_num(pt.x)} Y${fmt_num(pt.y)} Z${fmt_num(pt.z)} ; LOCAL WORK SHIFT")
+            }
+            lines.push("CYCLE832() ; ENSURE HSC SMOOTHING OFF")
+        } else if is_okuma {
+            lines.push("$$${sanitize_siemens_prog_name(plan.program_name)}_S${setup.index}.MIN%")
+            lines.push("O${fmt_u64_pad4(prog_num_u64)} (${prog_comment} S${setup.index})")
+            lines.push("(GENERATED BY CLEARNC V1 - CONTROLLER: ${machine.header_label()})")
+            lines.push("(SETUP ${setup.index}: ${title_comment} AXIS ${setup.orientation})")
+            if opts.prove_mode {
+                lines.push(fmt_prove_banner_line(false))
+            }
+            for note in datum_notes {
+                emit_datum_note_lines(mut lines, false, note)
+            }
+            emit_mill_tool_referencing_summary(mut lines, setup, slot_map, false)
+            for hook in machine.hooks.program_header_lines {
+                lines.push(hook.clone())
+            }
+            lines.push("G17 G40 G80 G90 G94")
+            lines.push("${okuma_wcs_from_iso(work_offset)} (OKUMA WORK COORDINATE SYSTEM)")
+            lines.push("G130 (ENSURE SUPER-NURBS OFF)")
+            lines.push("G53 (CANCEL TOOL LENGTH OFFSET)")
+        } else if is_brother {
+            if emit_tape_percent {
+                lines.push("%")
+            }
+            lines.push("O${fmt_u64_pad4(prog_num_u64)} (${prog_comment} S${setup.index})")
+            lines.push("(GENERATED BY CLEARNC V1 - CONTROLLER: ${machine.header_label()})")
+            lines.push("(SETUP ${setup.index}: ${title_comment} AXIS ${setup.orientation})")
+            if opts.prove_mode {
+                lines.push(fmt_prove_banner_line(false))
+            }
+            for note in datum_notes {
+                emit_datum_note_lines(mut lines, false, note)
+            }
+            emit_mill_tool_referencing_summary(mut lines, setup, slot_map, false)
+            for hook in machine.hooks.program_header_lines {
+                lines.push(hook.clone())
+            }
+            lines.push("G00 G17 G21 G40 G49 G80 G90 G94")
+            lines.push("M298 L0 (ENSURE BROTHER HIGH-ACCURACY MODE OFF)")
+            if cancels_g52 {
+                lines.push("G52 X0. Y0. Z0.")
+            }
+            lines.push(work_offset.clone())
+            if g52_shift is .Some(pt) {
+                lines.push("G52 X${fmt_num(pt.x)} Y${fmt_num(pt.y)} Z${fmt_num(pt.z)}")
+            }
+        } else {
+            if emit_tape_percent {
+                lines.push("%")
+            }
+            lines.push("O${fmt_u64_pad4(prog_num_u64)} (${prog_comment} S${setup.index})")
+            lines.push("(GENERATED BY CLEARNC V1 - CONTROLLER: ${machine.header_label()})")
+            lines.push("(SETUP ${setup.index}: ${title_comment} AXIS ${setup.orientation})")
+            if opts.prove_mode {
+                lines.push(fmt_prove_banner_line(false))
+            }
+            for note in datum_notes {
+                emit_datum_note_lines(mut lines, false, note)
+            }
+            emit_mill_tool_referencing_summary(mut lines, setup, slot_map, false)
+            if opts.emit_soft_jaw_subprograms {
+                if setup.soft_jaw is .Some(sj) {
+                    let sj_prog_num = program_number.to_u64() + 100 + setup.index - 1
+                    lines.push("(SOFT JAW SUB-PROGRAM: O${fmt_u64_pad4(sj_prog_num)} CONTOUR ${comment_text(sj.contour_name)})")
+                    let sj_nc = emit_soft_jaw_subprogram(
+                        sj,
+                        sj_prog_num,
+                        setup.index,
+                        work_offset,
+                        machine.id,
+                        machine.dialect,
+                        slot_map,
+                        emit_tape_percent,
+                    )
+                    setup_nc.insert("setup_${setup.index}_soft_jaws", sj_nc)
+                }
+            }
+            for hook in machine.hooks.program_header_lines {
+                lines.push(hook.clone())
+            }
+            lines.push("G21 G17 G40 G49 G80 G90 G94")
+            if cancels_g52 {
+                lines.push("G52 X0. Y0. Z0.")
+            }
+            lines.push(work_offset.clone())
+            if g52_shift is .Some(pt) {
+                lines.push("G52 X${fmt_num(pt.x)} Y${fmt_num(pt.y)} Z${fmt_num(pt.z)}")
+            }
+        }
+
+        let cur_step: Option<ActiveStepTrace> = .None
+        let st = PostState {
+            z_at_home: header_homes_z(machine.hooks.program_header_lines.view_of()),
+            current_work_offset: work_offset.clone(),
+        }
+        let emitted_skipped_steps: Vec<(u64, str)> = []
+
+        // ---- Main Move Loop ----
+        for mv_idx in 0..setup.moves.len() {
+            let mv = setup.moves[mv_idx]
+            if mv.meta.already_done {
+                if !has_skipped_step(emitted_skipped_steps.view_of(), mv.step_index, mv.step_title) {
+                    emitted_skipped_steps.push((mv.step_index, mv.step_title.clone()))
+                    let skip_msg = "SKIPPED - ALREADY DONE: STEP ${mv.step_index} - ${comment_text(mv.step_title)}"
+                    lines.push(fmt_comment_line(is_siemens, skip_msg))
+                }
+                continue
+            }
+
+            let entered_new_cutting_step = false
+            if mv.op_kind != "setup_end" && mv.kind != "work_offset_switch" {
+                let same_step = match cur_step {
+                    .Some(cs) => cs.step_index == mv.step_index && cs.step_title == mv.step_title,
+                    .None => false,
+                }
+                if !same_step {
+                    if st.active_mcall.is_some() {
+                        lines.push("MCALL")
+                        st.active_mcall = .None
+                        reset_modal(mut st.modal)
+                    }
+                    if st.active_iso_cycle.is_some() {
+                        lines.push("G80")
+                        st.active_iso_cycle = .None
+                        reset_modal(mut st.modal)
+                    }
+                    if cur_step is .Some(prev_step) {
+                        entries.push(clearnc_core.ir.TraceEntry {
+                            setup_index: setup.index,
+                            setup_title: setup.title.clone(),
+                            step_index: prev_step.step_index,
+                            step_title: prev_step.step_title.clone(),
+                            source_line: prev_step.source_line,
+                            gcode_start_line: prev_step.gcode_start_line,
+                            gcode_end_line: lines.len(),
+                            tools: prev_step.tools.clone(),
+                        })
+                        cur_step = .None
+                    }
+                    if mv.step_index == 0 || mv.meta.setup_pre_cut_pause {
+                        let header = if mv.step_title.trim().is_empty() {
+                            "SETUP ${setup.index} PRE-CUT CHECKLIST"
+                        } else {
+                            let ctitle = comment_text(mv.step_title)
+                            let pfx = "SETUP ${setup.index}"
+                            if ctitle.starts_with(pfx) {
+                                ctitle
+                            } else {
+                                "SETUP ${setup.index} - ${ctitle}"
+                            }
+                        }
+                        lines.push(fmt_comment_line(is_siemens, header))
+                    } else {
+                        if is_siemens {
+                            lines.push("; STEP ${mv.step_index}: ${comment_text(mv.step_title)}")
+                        } else {
+                            lines.push("(STEP ${mv.step_index}: ${comment_text(mv.step_title)})")
+                        }
+                        if step_has_cutting_moves(setup.moves.view_of(), mv_idx) {
+                            entered_new_cutting_step = true
+                            if opts.prove_mode {
+                                st.need_prove_z_check = true
+                            }
+                        }
+                    }
+                    cur_step = .Some(ActiveStepTrace {
+                        step_index: mv.step_index,
+                        step_title: mv.step_title.clone(),
+                        source_line: mv.source_line,
+                        gcode_start_line: lines.len(),
+                        tools: [],
+                    })
+                }
+            }
+
+            if mv.tool_name is .Some(tn) {
+                if cur_step is .Some(cs) {
+                    if !cs.tools.contains(tn) {
+                        let next_tools = cs.tools.clone()
+                        next_tools.push(tn.clone())
+                        cur_step = .Some(ActiveStepTrace {
+                            step_index: cs.step_index,
+                            step_title: cs.step_title.clone(),
+                            source_line: cs.source_line,
+                            gcode_start_line: cs.gcode_start_line,
+                            tools: next_tools,
+                        })
+                    }
+                }
+            }
+
+            if st.skip_next_xy_rapid {
+                st.skip_next_xy_rapid = false
+                continue
+            }
+
+            // Same-tool N-block safe-restart header at major step / stage boundaries
+            let is_non_cut_ctrl = match mv.kind {
+                "pause"
+                | "optional_stop"
+                | "check_tool"
+                | "work_offset_switch"
+                | "g69_cancel"
+                | "g68_restore"
+                | "tool_change" => true,
+                _ => false,
+            }
+            let trigger_same_tool_restart = emit_safe_restart
+                && st.has_active_tool
+                && st.active_mcall.is_none()
+                && st.active_iso_cycle.is_none()
+                && (entered_new_cutting_step
+                    || (st.pending_stage_boundary_restart && !is_non_cut_ctrl))
+                && !step_starts_with_tool_change(setup.moves.view_of(), mv_idx)
+                && step_has_cutting_moves(setup.moves.view_of(), mv_idx)
+
+            if trigger_same_tool_restart {
+                cancel_smoothing(mut lines, mut st)
+                let was_flood = st.flood_active
+                let was_tsc = st.tsc_active
+                let was_air = st.air_active
+                let was_mist = st.mist_active
+                cancel_all_coolant(mut lines, mut st, is_siemens, is_haas, tsc_off, air_off, false)
+                let (has_z_rapid, has_spindle, has_coolant) =
+                    step_restart_lookahead(setup.moves.view_of(), mv_idx, st.modal)
+                let include_g49 = has_z_rapid && !is_siemens && !is_okuma
+                let stage_tag = st.pending_stage_boundary_restart
+                st.pending_stage_boundary_restart = false
+                let tn = if st.active_tool_name.is_empty() {
+                    opt_str_or(mv.tool_name, "TOOL")
+                } else {
+                    st.active_tool_name.clone()
+                }
+                emit_safe_restart_header(
+                    mut lines,
+                    mut st.next_restart_n,
+                    mv.step_index,
+                    mv.step_title,
+                    stage_tag,
+                    tn,
+                    st.active_slot,
+                    true,
+                    st.current_work_offset,
+                    g52_shift,
+                    cancels_g52,
+                    include_g49,
+                    is_siemens,
+                    is_okuma,
+                    is_brother,
+                    safe_home_style,
+                )
+                st.z_at_home = true
+                st.spindle_running = false
+                st.spindle_needs_restart = false
+
+                if is_siemens {
+                    lines.push("D1")
+                } else if is_okuma {
+                    lines.push("G56 H${fmt_u64_pad2(st.active_slot.h_offset())}")
+                } else if include_g49 {
+                    st.pending_g43_reapply_h = .Some(st.active_slot.h_offset())
+                }
+
+                if !has_spindle {
+                    if is_haas && tsc_on == .Some("M88") && was_tsc && !has_coolant {
+                        lines.push("M88 (THROUGH-SPINDLE COOLANT ON)")
+                        st.tsc_active = true
+                    }
+                    lines.push("S${st.active_rpm} M03")
+                    st.spindle_running = true
+                }
+                if !has_coolant {
+                    if was_tsc && !st.tsc_active {
+                        if tsc_on is .Some(on_m) {
+                            lines.push(fmt_inline_comment(
+                                is_siemens,
+                                on_m,
+                                "THROUGH-SPINDLE COOLANT ON",
+                            ))
+                            st.tsc_active = true
+                        }
+                    } else if was_air || st.last_coolant_mode == .Some("air") {
+                        if st.pending_g43_reapply_h.is_some() {
+                            st.pending_coolant_after_g43 = .Some("air")
+                        } else {
+                            let code = opt_str_or(air_on, "M07")
+                            lines.push(fmt_inline_comment(is_siemens, code, "AIR BLAST ON"))
+                            st.air_active = true
+                        }
+                    } else if was_mist || st.last_coolant_mode == .Some("mist") {
+                        if st.pending_g43_reapply_h.is_some() {
+                            st.pending_coolant_after_g43 = .Some("mist")
+                        } else {
+                            lines.push(fmt_inline_comment(is_siemens, "M07", "MIST COOLANT ON"))
+                            st.mist_active = true
+                        }
+                    } else if was_flood || st.last_coolant_mode == .Some("flood") {
+                        if st.pending_g43_reapply_h.is_some() {
+                            st.pending_coolant_after_g43 = .Some("flood")
+                        } else {
+                            lines.push("M08")
+                            st.flood_active = true
+                        }
+                    }
+                }
+                st.modal.g_mode = .None
+                st.modal.f = .None
+                if opts.prove_mode {
+                    st.need_prove_z_check = true
+                }
+            }
+
+            // Consume paired Siemens MCALL hole cycle
+            if st.mcall_consumed_next_cycle
+                && (mv.kind == "cycle_drill" || mv.kind == "cycle_peck" || mv.kind == "cycle_tap")
+            {
+                st.mcall_consumed_next_cycle = false
+                let r_plane = mv.meta.r_plane_mm ?? 2.0
+                let rtp = if mv.meta.next_hop_obstructed {
+                    (mv.meta.retract_z_mm ?? r_plane).max(r_plane)
+                } else {
+                    r_plane
+                }
+                st.modal.z = .Some(fmt_num(rtp))
+                st.z_at_home = false
+                continue
+            }
+            st.mcall_consumed_next_cycle = false
+
+            // Consume paired ISO modal G81/G82/G83 hole cycle
+            if st.iso_cycle_consumed_next
+                && (mv.kind == "cycle_drill" || mv.kind == "cycle_peck")
+            {
+                st.iso_cycle_consumed_next = false
+                st.z_at_home = false
+                continue
+            }
+            st.iso_cycle_consumed_next = false
+
+            // ISO modal canned drilling/peck cycle continuation (X.. Y.. inside active G98/G99 G81/G82/G83)
+            if !emit_siemens_native
+                && st.active_iso_cycle.is_some()
+                && mv.kind == "rapid"
+                && mv.z.is_none()
+                && (mv.x.is_some() || mv.y.is_some())
+                && mv_idx + 1 < setup.moves.len()
+            {
+                let next_mv = setup.moves[mv_idx + 1]
+                if next_mv.step_index == mv.step_index
+                    && next_mv.step_title == mv.step_title
+                    && (next_mv.kind == "cycle_drill" || next_mv.kind == "cycle_peck")
+                {
+                    if st.active_iso_cycle is .Some((cur_sig, ret_z)) {
+                        let next_sig = build_iso_drill_cycle_sig(next_mv, is_okuma, machine.dialect)
+                        if next_sig == .Some(cur_sig.clone()) {
+                            let w: Vec<str> = []
+                            if mv.x is .Some(x) {
+                                let sx = fmt_num(x)
+                                w.push("X${sx}")
+                                st.modal.x = .Some(sx)
+                            }
+                            if mv.y is .Some(y) {
+                                let sy = fmt_num(y)
+                                w.push("Y${sy}")
+                                st.modal.y = .Some(sy)
+                            }
+                            if !w.is_empty() {
+                                lines.push(std.text.join(w, " "))
+                            }
+                            st.modal.z = .Some(fmt_num(ret_z))
+                            st.iso_cycle_consumed_next = true
+                            st.z_at_home = false
+                            continue
+                        }
+                    }
+                }
+            }
+
+            // Close active ISO canned cycle before non-matching moves
+            if st.active_iso_cycle.is_some() {
+                lines.push("G80")
+                st.active_iso_cycle = .None
+                reset_modal(mut st.modal)
+            }
+
+            if mv.meta.extra_str.get_view("auto_params_summary") is .Some(auto_note) {
+                let raw_body: str = if auto_note.starts_with("AUTO: ") {
+                    let tail: view str = auto_note[6..]
+                    tail.to_owned()
+                } else {
+                    auto_note.to_owned()
+                }
+                let body = raw_body.replace("%", "PCT")
+                if is_siemens {
+                    lines.push("; AUTO: ${comment_text(body)}")
+                } else {
+                    lines.push("(AUTO: ${comment_text(body)})")
+                }
+            }
+
+            // Siemens native MCALL hole grouping
+            if emit_siemens_native
+                && mv.kind == "rapid"
+                && mv.z.is_none()
+                && (mv.x.is_some() || mv.y.is_some())
+                && mv_idx + 1 < setup.moves.len()
+            {
+                let next_mv = setup.moves[mv_idx + 1]
+                if next_mv.step_index == mv.step_index
+                    && next_mv.step_title == mv.step_title
+                    && (next_mv.kind == "cycle_drill"
+                        || next_mv.kind == "cycle_peck"
+                        || next_mv.kind == "cycle_tap")
+                {
+                    if build_siemens_mcall(next_mv, st.active_rpm) is .Some((cycle_sig, req_feed, r_plane)) {
+                        let freshly_armed = st.active_mcall != .Some(cycle_sig.clone())
+                        if freshly_armed {
+                            if st.active_mcall.is_some() {
+                                lines.push("MCALL")
+                                reset_modal(mut st.modal)
+                            }
+                            cancel_smoothing(mut lines, mut st)
+                            if opts.prove_mode && st.need_prove_z_check {
+                                lines.push(fmt_prove_z_check_comment(is_siemens, r_plane))
+                                st.need_prove_z_check = false
+                            }
+                            if req_feed is .Some(f) {
+                                let fs = fmt_num(f)
+                                lines.push("F${fs}")
+                                st.modal.f = .Some(fs)
+                            }
+                            lines.push(cycle_sig.clone())
+                            st.active_mcall = .Some(cycle_sig)
+                        }
+                        let w: Vec<str> = []
+                        if freshly_armed || st.modal.g_mode != .Some(0) {
+                            w.push("G00")
+                            st.modal.g_mode = .Some(0)
+                        }
+                        if mv.x is .Some(x) {
+                            let sx = fmt_num(x)
+                            w.push("X${sx}")
+                            st.modal.x = .Some(sx)
+                        }
+                        if mv.y is .Some(y) {
+                            let sy = fmt_num(y)
+                            w.push("Y${sy}")
+                            st.modal.y = .Some(sy)
+                        }
+                        lines.push(std.text.join(w, " "))
+                        st.modal.z = .Some(fmt_num(r_plane))
+                        st.mcall_consumed_next_cycle = true
+                        continue
+                    }
+                }
+            }
+
+            // Close active Siemens MCALL before non-hole moves
+            if st.active_mcall.is_some() {
+                lines.push("MCALL")
+                st.active_mcall = .None
+                reset_modal(mut st.modal)
+            }
+
+            // ---- Dispatch by Move.kind ----
+            match mv.kind {
+                "work_offset_switch" => {
+                    cancel_smoothing(mut lines, mut st)
+                    let target_wo = match mv.work_offset {
+                        .Some(wo) => wo.clone(),
+                        .None => match mv.meta.extra_str.get_view("work_offset") {
+                            .Some(wo) => wo.to_owned(),
+                            .None => work_offset.clone(),
+                        },
+                    }
+                    st.current_work_offset = target_wo.clone()
+                    let wcs_code = if is_okuma {
+                        okuma_wcs_from_iso(target_wo)
+                    } else {
+                        target_wo
+                    }
+                    let st_idx_opt = mv.meta.extra_num.get_view("station_index")
+                    let st_cnt_opt = mv.meta.extra_num.get_view("station_count")
+                    match (st_idx_opt, st_cnt_opt) {
+                        (.Some(idx), .Some(cnt)) => {
+                            let note = "STATION ${idx.round().to_u64()}/${cnt.round().to_u64()}"
+                            lines.push(fmt_inline_comment(is_siemens, wcs_code, note))
+                        }
+                        _ => lines.push(wcs_code),
+                    }
+                    reset_modal(mut st.modal)
+                }
+                "tool_change" => {
+                    cancel_smoothing(mut lines, mut st)
+                    cancel_all_coolant(mut lines, mut st, is_siemens, is_haas, tsc_off, air_off, false)
+                    if st.spindle_running {
+                        lines.push("M05")
+                        st.spindle_running = false
+                    }
+                    st.spindle_needs_restart = false
+                    let tn = opt_str_or(mv.tool_name, "TOOL")
+                    let slot = lookup_slot(slot_map, tn, clearnc_core.ir.ToolSlot.simple(1))
+                    st.active_slot = slot
+                    let pk = slot.tool_number
+                    let h_num = slot.h_offset()
+                    let d_num = slot.d_offset()
+                    for hook in machine.hooks.tool_change_prefix_lines {
+                        lines.push(hook.clone())
+                    }
+                    if is_okuma && st.has_active_tool {
+                        lines.push("G53")
+                    }
+                    if !st.z_at_home || is_siemens {
+                        emit_safe_home(mut lines, safe_home_style, true)
+                        st.z_at_home = true
+                    }
+                    let prev_was_stop = if mv_idx > 0 {
+                        let pk_prev = setup.moves[mv_idx - 1].kind
+                        if opts.prove_mode {
+                            pk_prev == "optional_stop" || pk_prev == "pause" || pk_prev == "clamp_swap"
+                        } else {
+                            pk_prev == "optional_stop"
+                                || pk_prev == "pause"
+                                || pk_prev == "clamp_swap"
+                                || pk_prev == "check_tool"
+                        }
+                    } else {
+                        false
+                    }
+                    if st.has_active_tool && emit_optional_stop && !prev_was_stop {
+                        lines.push(fmt_inline_comment(
+                            is_siemens,
+                            "M01",
+                            "OPTIONAL STOP BEFORE ${std.text.ascii_upper_str(tn)}",
+                        ))
+                    }
+                    if emit_safe_restart {
+                        let stage_tag = st.pending_stage_boundary_restart
+                        st.pending_stage_boundary_restart = false
+                        emit_safe_restart_header(
+                            mut lines,
+                            mut st.next_restart_n,
+                            mv.step_index,
+                            mv.step_title,
+                            stage_tag,
+                            tn,
+                            slot,
+                            false,
+                            st.current_work_offset,
+                            g52_shift,
+                            cancels_g52,
+                            true,
+                            is_siemens,
+                            is_okuma,
+                            is_brother,
+                            safe_home_style,
+                        )
+                        st.z_at_home = true
+                        st.spindle_running = false
+                    }
+                    st.pending_g43_h = .None
+                    st.pending_g43_reapply_h = .None
+                    st.pending_coolant_after_g43 = .None
+                    st.active_tool_name = tn.clone()
+                    if opts.prove_mode {
+                        st.need_prove_z_check = true
+                    }
+                    if is_siemens {
+                        lines.push("T${pk} M6 ; ${comment_text(tn)}")
+                        lines.push("D1")
+                    } else if is_okuma {
+                        lines.push("T${fmt_u64_pad2(pk)} M06 (${comment_text(tn)})")
+                        lines.push("G56 H${fmt_u64_pad2(h_num)}")
+                    } else if is_brother {
+                        lines.push("M06 T${fmt_u64_pad2(pk)} (${comment_text(tn)})")
+                        st.pending_g43_h = .Some(h_num)
+                    } else {
+                        if opts.emit_diameter_offset_comment && d_num != pk {
+                            lines.push("T${fmt_u64_pad2(pk)} M06 (${comment_text(tn)} D${fmt_u64_pad2(d_num)})")
+                        } else {
+                            lines.push("T${fmt_u64_pad2(pk)} M06 (${comment_text(tn)})")
+                        }
+                        st.pending_g43_h = .Some(h_num)
+                    }
+                    st.has_active_tool = true
+                    if prestage_next {
+                        if find_next_prestage_tool(setup.moves.view_of(), mv_idx + 1, slot_map, pk) is .Some(next_pk) {
+                            if is_siemens {
+                                lines.push("T${next_pk} ; PRE-STAGE NEXT ${machine.kinematics.taper} TOOL")
+                            } else if machine_prestage {
+                                lines.push("T${fmt_u64_pad2(next_pk)} (PRE-STAGE NEXT ${machine.kinematics.taper} TOOL)")
+                            } else {
+                                lines.push("T${fmt_u64_pad2(next_pk)}")
+                            }
+                        }
+                    }
+                    reset_modal(mut st.modal)
+                }
+                "spindle" => {
+                    let is_stop = match mv.spindle_dir {
+                        .Some(d) => d == "stop",
+                        .None => false,
+                    }
+                    if is_stop {
+                        if st.spindle_running {
+                            lines.push("M05")
+                            st.spindle_running = false
+                        }
+                        st.spindle_needs_restart = false
+                    } else if mv.spindle_rpm is .Some(rpm) {
+                        st.active_rpm = rpm.round().to_i64()
+                        // Haas NGC TSC spindle interlock: M88 stops the spindle, so emit M88 BEFORE S.. M03.
+                        if is_haas && tsc_on == .Some("M88") && !st.tsc_active && mv_idx + 1 < setup.moves.len() {
+                            let nm = setup.moves[mv_idx + 1]
+                            let next_is_tsc = nm.kind == "coolant"
+                                && (nm.coolant == .Some("through_spindle") || nm.coolant == .Some("tsc"))
+                            if next_is_tsc {
+                                lines.push("M88 (THROUGH-SPINDLE COOLANT ON)")
+                                st.tsc_active = true
+                                st.tsc_pre_emitted = true
+                            }
+                        }
+                        lines.push("S${st.active_rpm} M03")
+                        st.spindle_running = true
+                        st.spindle_needs_restart = false
+                    }
+                }
+                "coolant" => {
+                    let c = opt_str_or(mv.coolant, "flood")
+                    match c {
+                        "off" => {
+                            st.pending_coolant_after_g43 = .None
+                            cancel_all_coolant(
+                                mut lines,
+                                mut st,
+                                is_siemens,
+                                is_haas,
+                                tsc_off,
+                                air_off,
+                                true,
+                            )
+                        }
+                        "through_spindle" | "tsc" if tsc_on.is_some() => {
+                            st.last_coolant_mode = .Some("tsc")
+                            if st.air_active {
+                                st.air_active = false
+                                match air_off {
+                                    .Some(off_m) if off_m != "M09" => {
+                                        lines.push(fmt_inline_comment(is_siemens, off_m, "AIR BLAST OFF"))
+                                    }
+                                    _ => lines.push("M09"),
+                                }
+                            }
+                            if st.mist_active {
+                                lines.push("M09")
+                                st.mist_active = false
+                            }
+                            if st.tsc_pre_emitted {
+                                st.tsc_pre_emitted = false
+                            } else if tsc_on is .Some(on_m) {
+                                lines.push(fmt_inline_comment(
+                                    is_siemens,
+                                    on_m,
+                                    "THROUGH-SPINDLE COOLANT ON",
+                                ))
+                                st.tsc_active = true
+                                if is_haas && on_m == "M88" && st.spindle_running {
+                                    st.spindle_running = false
+                                    st.spindle_needs_restart = true
+                                }
+                            }
+                        }
+                        "air" => {
+                            st.last_coolant_mode = .Some("air")
+                            if st.tsc_active {
+                                st.tsc_active = false
+                                match tsc_off {
+                                    .Some(off_m) if off_m != "M09" => {
+                                        lines.push(fmt_inline_comment(
+                                            is_siemens,
+                                            off_m,
+                                            "THROUGH-SPINDLE COOLANT OFF",
+                                        ))
+                                        if is_haas && st.spindle_running {
+                                            st.spindle_running = false
+                                            st.spindle_needs_restart = true
+                                        }
+                                    }
+                                    _ => lines.push("M09"),
+                                }
+                            }
+                            if st.flood_active || st.mist_active {
+                                lines.push("M09")
+                                st.flood_active = false
+                                st.mist_active = false
+                            }
+                            if st.pending_g43_h.is_some() || st.pending_g43_reapply_h.is_some() {
+                                st.pending_coolant_after_g43 = .Some("air")
+                            } else {
+                                let code = opt_str_or(air_on, "M07")
+                                lines.push(fmt_inline_comment(is_siemens, code, "AIR BLAST ON"))
+                                st.air_active = true
+                            }
+                        }
+                        "mist" => {
+                            st.last_coolant_mode = .Some("mist")
+                            if st.tsc_active {
+                                st.tsc_active = false
+                                match tsc_off {
+                                    .Some(off_m) if off_m != "M09" => {
+                                        lines.push(fmt_inline_comment(
+                                            is_siemens,
+                                            off_m,
+                                            "THROUGH-SPINDLE COOLANT OFF",
+                                        ))
+                                        if is_haas && st.spindle_running {
+                                            st.spindle_running = false
+                                            st.spindle_needs_restart = true
+                                        }
+                                    }
+                                    _ => lines.push("M09"),
+                                }
+                            }
+                            if st.air_active {
+                                st.air_active = false
+                                match air_off {
+                                    .Some(off_m) if off_m != "M09" => {
+                                        lines.push(fmt_inline_comment(is_siemens, off_m, "AIR BLAST OFF"))
+                                    }
+                                    _ => lines.push("M09"),
+                                }
+                            }
+                            if st.flood_active {
+                                lines.push("M09")
+                                st.flood_active = false
+                            }
+                            if st.pending_g43_h.is_some() || st.pending_g43_reapply_h.is_some() {
+                                st.pending_coolant_after_g43 = .Some("mist")
+                            } else {
+                                lines.push(fmt_inline_comment(is_siemens, "M07", "MIST COOLANT ON"))
+                                st.mist_active = true
+                            }
+                        }
+                        _ => {
+                            st.last_coolant_mode = .Some("flood")
+                            if st.air_active {
+                                st.air_active = false
+                                if air_off is .Some(off_m) {
+                                    if off_m != "M09" {
+                                        lines.push(fmt_inline_comment(is_siemens, off_m, "AIR BLAST OFF"))
+                                    }
+                                }
+                            }
+                            st.mist_active = false
+                            if st.pending_g43_h.is_some() || st.pending_g43_reapply_h.is_some() {
+                                st.pending_coolant_after_g43 = .Some("flood")
+                            } else {
+                                lines.push("M08")
+                                st.flood_active = true
+                            }
+                        }
+                    }
+                }
+                "dwell" => {
+                    let secs = (mv.meta.seconds ?? 0.5).max(0.0)
+                    lines.push(format_dwell(machine.dialect, secs))
+                }
+                "pause" => {
+                    cancel_smoothing(mut lines, mut st)
+                    cancel_all_coolant(mut lines, mut st, is_siemens, is_haas, tsc_off, air_off, false)
+                    if st.spindle_running {
+                        lines.push("M05")
+                        st.spindle_running = false
+                    }
+                    st.spindle_needs_restart = false
+                    for item in mv.meta.checklist {
+                        let wrapped = fmt_wrapped_checklist_lines(is_siemens, item, 68)
+                        lines.append_move(move wrapped)
+                    }
+                    let reason = opt_str_or(mv.meta.reason, "OPERATOR ACTION")
+                    if !st.z_at_home || (is_siemens && st.has_active_tool) {
+                        emit_safe_home(mut lines, safe_home_style, is_siemens)
+                    }
+                    lines.push(fmt_inline_comment(is_siemens, "M00", reason))
+                    if is_siemens && st.has_active_tool {
+                        lines.push("D1")
+                    }
+                    // Operator may jog Z during manual M00 pause; Z is no longer guaranteed at home.
+                    st.z_at_home = false
+                    reset_modal(mut st.modal)
+                    let is_clamp_swap_pause = mv.op_kind == "clamp_swap"
+                        || mv.meta.checkpoint == .Some("clamp_swap")
+                    if is_clamp_swap_pause && emit_safe_restart {
+                        st.pending_stage_boundary_restart = true
+                    }
+                    if opts.prove_mode {
+                        st.need_prove_z_check = true
+                    }
+                }
+                "optional_stop" => {
+                    cancel_smoothing(mut lines, mut st)
+                    let reason = opt_str_or(mv.meta.reason, "OPERATOR TOOL CHECK")
+                    if !st.z_at_home || is_siemens {
+                        emit_safe_home(mut lines, safe_home_style, is_siemens)
+                        st.z_at_home = true
+                    }
+                    lines.push(fmt_inline_comment(is_siemens, "M01", reason))
+                    if is_siemens && st.has_active_tool {
+                        lines.push("D1")
+                    }
+                    reset_modal(mut st.modal)
+                }
+                "g69_cancel" => {
+                    lines.push(fmt_inline_comment(is_siemens, "G69", "CANCEL COORD ROTATION"))
+                    reset_modal(mut st.modal)
+                }
+                "g68_restore" => {
+                    lines.push(fmt_inline_comment(is_siemens, "G68 X0. Y0. R#189", "RESTORE COORD ROTATION"))
+                    reset_modal(mut st.modal)
+                }
+                "rapid" => {
+                    if mv.z.is_some() {
+                        st.z_at_home = false
+                    }
+                    if st.pending_g43_h is .Some(h) {
+                        if mv.z is .Some(z_val) {
+                            if mv.x.is_none() && mv.y.is_none() && mv_idx + 1 < setup.moves.len() {
+                                let next_mv = setup.moves[mv_idx + 1]
+                                if next_mv.kind == "rapid"
+                                    && next_mv.z.is_none()
+                                    && (next_mv.x.is_some() || next_mv.y.is_some())
+                                    && next_mv.step_index == mv.step_index
+                                    && next_mv.step_title == mv.step_title
+                                {
+                                    let xy_w: Vec<str> = ["G00"]
+                                    if next_mv.x is .Some(nx) {
+                                        let s = fmt_num(nx)
+                                        xy_w.push("X${s}")
+                                        st.modal.x = .Some(s)
+                                    }
+                                    if next_mv.y is .Some(ny) {
+                                        let s = fmt_num(ny)
+                                        xy_w.push("Y${s}")
+                                        st.modal.y = .Some(s)
+                                    }
+                                    st.modal.g_mode = .Some(0)
+                                    lines.push(std.text.join(xy_w, " "))
+
+                                    let fz = fmt_num(z_val)
+                                    lines.push("G00 G43 H${fmt_u64_pad2(h)} Z${fz}")
+                                    st.modal.g_mode = .None
+                                    st.modal.z = .Some(fz)
+                                    st.pending_g43_h = .None
+                                    flush_pending_coolant(mut lines, mut st, is_siemens, air_on)
+                                    st.skip_next_xy_rapid = true
+                                    continue
+                                }
+                            }
+                            if mv.x.is_none() && mv.y.is_none() {
+                                let fz = fmt_num(z_val)
+                                lines.push("G00 G43 H${fmt_u64_pad2(h)} Z${fz}")
+                                st.modal.g_mode = .None
+                                st.modal.z = .Some(fz)
+                                st.pending_g43_h = .None
+                                flush_pending_coolant(mut lines, mut st, is_siemens, air_on)
+                                continue
+                            } else {
+                                let fz = fmt_num(z_val)
+                                let w: Vec<str> = ["G00", "G43", "H${fmt_u64_pad2(h)}"]
+                                if mv.x is .Some(xv) {
+                                    let s = fmt_num(xv)
+                                    w.push("X${s}")
+                                    st.modal.x = .Some(s)
+                                }
+                                if mv.y is .Some(yv) {
+                                    let s = fmt_num(yv)
+                                    w.push("Y${s}")
+                                    st.modal.y = .Some(s)
+                                }
+                                w.push("Z${fz}")
+                                st.modal.g_mode = .None
+                                st.modal.z = .Some(fz)
+                                lines.push(std.text.join(w, " "))
+                                st.pending_g43_h = .None
+                                flush_pending_coolant(mut lines, mut st, is_siemens, air_on)
+                                continue
+                            }
+                        }
+                    }
+
+                    if st.pending_g43_reapply_h is .Some(h) {
+                        if mv.z is .Some(z_val) {
+                            let fz = fmt_num(z_val)
+                            let axis_words: Vec<str> = []
+                            let fx = fmt_opt_num(mv.x)
+                            let fy = fmt_opt_num(mv.y)
+                            if fx is .Some(sx) {
+                                if st.modal.x != .Some(sx.clone()) {
+                                    axis_words.push("X${sx}")
+                                }
+                            }
+                            if fy is .Some(sy) {
+                                if st.modal.y != .Some(sy.clone()) {
+                                    axis_words.push("Y${sy}")
+                                }
+                            }
+                            let z_changed = st.modal.z != .Some(fz.clone())
+                            if z_changed || !axis_words.is_empty() {
+                                if opts.prove_mode && st.need_prove_z_check {
+                                    if st.modal.z is .Some(pzs) {
+                                        if (try std.num.parse_f64(pzs)).ok() is .Some(pz) {
+                                            if z_val < pz - 1e-4 {
+                                                lines.push(fmt_prove_z_check_comment(is_siemens, z_val))
+                                                st.need_prove_z_check = false
+                                            }
+                                        }
+                                    }
+                                }
+                                let w: Vec<str> = ["G00", "G43", "H${fmt_u64_pad2(h)}"]
+                                w.append_move(move axis_words)
+                                w.push("Z${fz}")
+                                st.modal.g_mode = .None
+                                if fx is .Some(sx) { st.modal.x = .Some(sx) }
+                                if fy is .Some(sy) { st.modal.y = .Some(sy) }
+                                st.modal.z = .Some(fz)
+                                lines.push(std.text.join(w, " "))
+                                st.pending_g43_reapply_h = .None
+                                flush_pending_coolant(mut lines, mut st, is_siemens, air_on)
+                                continue
+                            }
+                        }
+                    }
+
+                    let fx = fmt_opt_num(mv.x)
+                    let fy = fmt_opt_num(mv.y)
+                    let fz = fmt_opt_num(mv.z)
+                    let axis_words: Vec<str> = []
+                    if fx is .Some(sx) {
+                        if st.modal.x != .Some(sx.clone()) {
+                            axis_words.push("X${sx}")
+                        }
+                    }
+                    if fy is .Some(sy) {
+                        if st.modal.y != .Some(sy.clone()) {
+                            axis_words.push("Y${sy}")
+                        }
+                    }
+                    if fz is .Some(sz) {
+                        if st.modal.z != .Some(sz.clone()) {
+                            axis_words.push("Z${sz}")
+                        }
+                    }
+                    if !axis_words.is_empty() {
+                        if opts.prove_mode && st.need_prove_z_check {
+                            if mv.z is .Some(z_val) {
+                                if st.modal.z is .Some(pzs) {
+                                    if (try std.num.parse_f64(pzs)).ok() is .Some(pz) {
+                                        if z_val < pz - 1e-4 {
+                                            lines.push(fmt_prove_z_check_comment(is_siemens, z_val))
+                                            st.need_prove_z_check = false
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let w: Vec<str> = []
+                        if st.modal.g_mode != .Some(0) {
+                            w.push("G00")
+                            st.modal.g_mode = .Some(0)
+                        }
+                        w.append_move(move axis_words)
+                        if fx is .Some(sx) { st.modal.x = .Some(sx) }
+                        if fy is .Some(sy) { st.modal.y = .Some(sy) }
+                        if fz is .Some(sz) { st.modal.z = .Some(sz) }
+                        lines.push(std.text.join(w, " "))
+                    }
+                }
+                "linear" => {
+                    st.z_at_home = false
+                    if is_haas && st.spindle_needs_restart && !st.spindle_running {
+                        lines.push("S${st.active_rpm} M03")
+                        st.spindle_running = true
+                        st.spindle_needs_restart = false
+                    }
+                    apply_desired_smoothing(mut lines, mut st, mv, machine)
+                    let crc_cmd = mv.meta.crc
+                    let force_crc_xy = crc_cmd.is_some()
+                    let fx = fmt_opt_num(mv.x)
+                    let fy = fmt_opt_num(mv.y)
+                    let fz = fmt_opt_num(mv.z)
+                    let axis_words: Vec<str> = []
+                    if fx is .Some(sx) {
+                        if force_crc_xy || st.modal.x != .Some(sx.clone()) {
+                            axis_words.push("X${sx}")
+                        }
+                    }
+                    if fy is .Some(sy) {
+                        if force_crc_xy || st.modal.y != .Some(sy.clone()) {
+                            axis_words.push("Y${sy}")
+                        }
+                    }
+                    if fz is .Some(sz) {
+                        if st.modal.z != .Some(sz.clone()) {
+                            axis_words.push("Z${sz}")
+                        }
+                    }
+                    if !axis_words.is_empty() || crc_cmd.is_some() {
+                        if opts.prove_mode && st.need_prove_z_check {
+                            if mv.z is .Some(z_val) {
+                                lines.push(fmt_prove_z_check_comment(is_siemens, z_val))
+                                st.need_prove_z_check = false
+                            }
+                        }
+                        let w: Vec<str> = []
+                        if crc_cmd.is_some() || st.modal.g_mode != .Some(1) {
+                            w.push("G01")
+                            st.modal.g_mode = .Some(1)
+                        }
+                        if crc_cmd is .Some(crc) {
+                            w.push(crc.clone())
+                            if (crc == "G41" || crc == "G42") && !is_siemens {
+                                let d_slot = match mv.tool_name {
+                                    .Some(tn) => lookup_slot(slot_map, tn, st.active_slot),
+                                    .None => st.active_slot,
+                                }
+                                w.push("D${fmt_u64_pad2(d_slot.d_offset())}")
+                            }
+                        }
+                        w.append_move(move axis_words)
+                        if mv.feed is .Some(f) {
+                            let fs = fmt_num(f)
+                            if crc_cmd.is_some() || st.modal.f != .Some(fs.clone()) {
+                                w.push("F${fs}")
+                                st.modal.f = .Some(fs)
+                            }
+                        }
+                        if fx is .Some(sx) { st.modal.x = .Some(sx) }
+                        if fy is .Some(sy) { st.modal.y = .Some(sy) }
+                        if fz is .Some(sz) { st.modal.z = .Some(sz) }
+                        lines.push(std.text.join(w, " "))
+                    }
+                }
+                "arc_cw" | "arc_ccw" => {
+                    st.z_at_home = false
+                    if is_haas && st.spindle_needs_restart && !st.spindle_running {
+                        lines.push("S${st.active_rpm} M03")
+                        st.spindle_running = true
+                        st.spindle_needs_restart = false
+                    }
+                    apply_desired_smoothing(mut lines, mut st, mv, machine)
+                    let raw_cw = mv.kind == "arc_cw"
+                    let is_cw = if flip_arcs { !raw_cw } else { raw_cw }
+                    let code_num: u8 = if is_cw { 2 } else { 3 }
+                    let code = if is_cw { "G02" } else { "G03" }
+                    let w: Vec<str> = [code]
+                    let fx = fmt_opt_num(mv.x)
+                    let fy = fmt_opt_num(mv.y)
+                    let fz = fmt_opt_num(mv.z)
+                    let x_changed = match fx {
+                        .Some(s) => st.modal.x != .Some(s.clone()),
+                        .None => false,
+                    }
+                    let y_changed = match fy {
+                        .Some(s) => st.modal.y != .Some(s.clone()),
+                        .None => false,
+                    }
+                    let z_changed = match fz {
+                        .Some(s) => st.modal.z != .Some(s.clone()),
+                        .None => false,
+                    }
+                    let force_xy = !x_changed && !y_changed && (!z_changed || mv.meta.force_xy)
+                    if fx is .Some(s) {
+                        if x_changed || force_xy {
+                            w.push("X${s}")
+                        }
+                        st.modal.x = .Some(s)
+                    }
+                    if fy is .Some(s) {
+                        if y_changed || force_xy {
+                            w.push("Y${s}")
+                        }
+                        st.modal.y = .Some(s)
+                    }
+                    if fz is .Some(s) {
+                        if z_changed {
+                            w.push("Z${s}")
+                        }
+                        st.modal.z = .Some(s)
+                    }
+                    if mv.i is .Some(iv) { w.push("I${fmt_num(iv)}") }
+                    if mv.j is .Some(jv) { w.push("J${fmt_num(jv)}") }
+                    if mv.r is .Some(rv) { w.push("R${fmt_num(rv)}") }
+                    if mv.feed is .Some(f) {
+                        let fs = fmt_num(f)
+                        if st.modal.f != .Some(fs.clone()) {
+                            w.push("F${fs}")
+                            st.modal.f = .Some(fs)
+                        }
+                    }
+                    st.modal.g_mode = .Some(code_num)
+                    lines.push(std.text.join(w, " "))
+                }
+                "cycle_drill" => {
+                    if is_haas && st.spindle_needs_restart && !st.spindle_running {
+                        lines.push("S${st.active_rpm} M03")
+                        st.spindle_running = true
+                        st.spindle_needs_restart = false
+                    }
+                    cancel_smoothing(mut lines, mut st)
+                    if opts.prove_mode && st.need_prove_z_check {
+                        let r_plane = mv.meta.r_plane_mm ?? 2.0
+                        lines.push(fmt_prove_z_check_comment(is_siemens, r_plane))
+                        st.need_prove_z_check = false
+                    }
+                    if emit_siemens_native {
+                        if build_siemens_mcall(mv, st.active_rpm) is .Some((cycle_sig, req_feed, r_plane)) {
+                            if req_feed is .Some(f) {
+                                lines.push("F${fmt_num(f)}")
+                            }
+                            lines.push(cycle_sig)
+                            let gx = match mv.x {
+                                .Some(x) => fmt_num(x),
+                                .None => opt_str_or(st.modal.x, "0."),
+                            }
+                            let gy = match mv.y {
+                                .Some(y) => fmt_num(y),
+                                .None => opt_str_or(st.modal.y, "0."),
+                            }
+                            lines.push("G00 X${gx} Y${gy}")
+                            lines.push("MCALL")
+                            reset_modal(mut st.modal)
+                            st.modal.z = .Some(fmt_num(r_plane))
+                            st.z_at_home = false
+                            continue
+                        }
+                    }
+                    let r_plane = mv.meta.r_plane_mm ?? 2.0
+                    let retract_z = mv.meta.retract_z_mm ?? r_plane
+                    let use_g99 = mv.meta.return_plane == .Some("G99")
+                    let cycle_ret_z = if use_g99 { r_plane } else { retract_z }
+                    let ret_gcode = if use_g99 { "G99" } else { "G98" }
+                    let z_bot = mv.z ?? -5.0
+                    let f = mv.feed ?? 300.0
+                    let dwell_opt: Option<f64> = match mv.meta.dwell_seconds {
+                        .Some(d) if d > 0.0 => .Some(d),
+                        _ => .None,
+                    }
+                    let gx = match mv.x {
+                        .Some(x) => fmt_num(x),
+                        .None => opt_str_or(st.modal.x, "0."),
+                    }
+                    let gy = match mv.y {
+                        .Some(y) => fmt_num(y),
+                        .None => opt_str_or(st.modal.y, "0."),
+                    }
+                    if build_iso_drill_cycle_sig(mv, is_okuma, machine.dialect) is .Some(sig) {
+                        let gcode = if dwell_opt.is_some() { "G82" } else { "G81" }
+                        let p_str = match dwell_opt {
+                            .Some(d) => " ${format_cycle_dwell_p(machine.dialect, d)}",
+                            .None => "",
+                        }
+                        if is_okuma {
+                            lines.push("G71 Z${fmt_num(cycle_ret_z)}")
+                            lines.push("${gcode} X${gx} Y${gy} Z${fmt_num(z_bot)} R${fmt_num(r_plane)}${p_str} F${fmt_num(f)} M53")
+                        } else {
+                            lines.push("${ret_gcode} ${gcode} X${gx} Y${gy} Z${fmt_num(z_bot)} R${fmt_num(r_plane)}${p_str} F${fmt_num(f)}")
+                        }
+                        st.active_iso_cycle = .Some((sig, cycle_ret_z))
+                        st.modal.x = .Some(gx)
+                        st.modal.y = .Some(gy)
+                        st.modal.z = .Some(fmt_num(cycle_ret_z))
+                        st.modal.f = .Some(fmt_num(f))
+                        st.z_at_home = false
+                    } else {
+                        lines.push("G00 Z${fmt_num(r_plane)}")
+                        lines.push("G01 Z${fmt_num(z_bot)} F${fmt_num(f)}")
+                        if dwell_opt is .Some(dw) {
+                            lines.push(format_dwell(machine.dialect, dw))
+                        }
+                        lines.push("G00 Z${fmt_num(r_plane)}")
+                        reset_modal(mut st.modal)
+                        st.z_at_home = false
+                    }
+                }
+                "cycle_peck" => {
+                    if is_haas && st.spindle_needs_restart && !st.spindle_running {
+                        lines.push("S${st.active_rpm} M03")
+                        st.spindle_running = true
+                        st.spindle_needs_restart = false
+                    }
+                    cancel_smoothing(mut lines, mut st)
+                    if opts.prove_mode && st.need_prove_z_check {
+                        let r_plane = mv.meta.r_plane_mm ?? 2.0
+                        lines.push(fmt_prove_z_check_comment(is_siemens, r_plane))
+                        st.need_prove_z_check = false
+                    }
+                    if emit_siemens_native {
+                        if build_siemens_mcall(mv, st.active_rpm) is .Some((cycle_sig, req_feed, r_plane)) {
+                            if req_feed is .Some(f) {
+                                lines.push("F${fmt_num(f)}")
+                            }
+                            lines.push(cycle_sig)
+                            let gx = match mv.x {
+                                .Some(x) => fmt_num(x),
+                                .None => opt_str_or(st.modal.x, "0."),
+                            }
+                            let gy = match mv.y {
+                                .Some(y) => fmt_num(y),
+                                .None => opt_str_or(st.modal.y, "0."),
+                            }
+                            lines.push("G00 X${gx} Y${gy}")
+                            lines.push("MCALL")
+                            reset_modal(mut st.modal)
+                            st.modal.z = .Some(fmt_num(r_plane))
+                            st.z_at_home = false
+                            continue
+                        }
+                    }
+                    let r_plane = mv.meta.r_plane_mm ?? 2.0
+                    let retract_z = mv.meta.retract_z_mm ?? r_plane
+                    let use_g99 = mv.meta.return_plane == .Some("G99")
+                    let cycle_ret_z = if use_g99 { r_plane } else { retract_z }
+                    let ret_gcode = if use_g99 { "G99" } else { "G98" }
+                    let z_bot = mv.z ?? -10.0
+                    let peck = (mv.meta.peck_mm ?? 3.0).max(0.5)
+                    let f = mv.feed ?? 300.0
+                    let gx = match mv.x {
+                        .Some(x) => fmt_num(x),
+                        .None => opt_str_or(st.modal.x, "0."),
+                    }
+                    let gy = match mv.y {
+                        .Some(y) => fmt_num(y),
+                        .None => opt_str_or(st.modal.y, "0."),
+                    }
+                    let peck_gcode = peck_iso_gcode(mv)
+                    if build_iso_drill_cycle_sig(mv, is_okuma, machine.dialect) is .Some(sig) {
+                        if is_okuma {
+                            lines.push("G71 Z${fmt_num(cycle_ret_z)}")
+                            lines.push("${peck_gcode} X${gx} Y${gy} Z${fmt_num(z_bot)} R${fmt_num(r_plane)} Q${fmt_num(peck)} F${fmt_num(f)} M53")
+                        } else {
+                            lines.push("${ret_gcode} ${peck_gcode} X${gx} Y${gy} Z${fmt_num(z_bot)} R${fmt_num(r_plane)} Q${fmt_num(peck)} F${fmt_num(f)}")
+                        }
+                        st.active_iso_cycle = .Some((sig, cycle_ret_z))
+                        st.modal.x = .Some(gx)
+                        st.modal.y = .Some(gy)
+                        st.modal.z = .Some(fmt_num(cycle_ret_z))
+                        st.modal.f = .Some(fmt_num(f))
+                        st.z_at_home = false
+                    } else {
+                        let z_top_cut: f64 = match mv.meta.extra_num.get_view("z_top_mm") {
+                            .Some(v) => v.to_owned(),
+                            .None => r_plane,
+                        }
+                        lines.push("G00 Z${fmt_num(r_plane)}")
+                        let z_cur = z_top_cut
+                        let first_peck = true
+                        while z_cur > z_bot + 1e-6 {
+                            let z_next = (z_cur - peck).max(z_bot)
+                            if first_peck {
+                                lines.push("G01 Z${fmt_num(z_next)} F${fmt_num(f)}")
+                                first_peck = false
+                            } else {
+                                lines.push("G00 Z${fmt_num((z_cur + 0.5).min(r_plane))}")
+                                lines.push("G01 Z${fmt_num(z_next)}")
+                            }
+                            lines.push("G00 Z${fmt_num(r_plane)}")
+                            z_cur = z_next
+                        }
+                        reset_modal(mut st.modal)
+                        st.z_at_home = false
+                    }
+                }
+                "cycle_tap" => {
+                    st.z_at_home = false
+                    if is_haas && st.spindle_needs_restart && !st.spindle_running {
+                        lines.push("S${st.active_rpm} M03")
+                        st.spindle_running = true
+                        st.spindle_needs_restart = false
+                    }
+                    cancel_smoothing(mut lines, mut st)
+                    if opts.prove_mode && st.need_prove_z_check {
+                        let r_plane = mv.meta.r_plane_mm ?? 2.0
+                        lines.push(fmt_prove_z_check_comment(is_siemens, r_plane))
+                        st.need_prove_z_check = false
+                    }
+                    if emit_siemens_native || rigid_tap_style == .SiemensCycle84 {
+                        if build_siemens_mcall(mv, st.active_rpm) is .Some((cycle_sig, _, r_plane)) {
+                            lines.push(cycle_sig)
+                            let gx = match mv.x {
+                                .Some(x) => fmt_num(x),
+                                .None => opt_str_or(st.modal.x, "0."),
+                            }
+                            let gy = match mv.y {
+                                .Some(y) => fmt_num(y),
+                                .None => opt_str_or(st.modal.y, "0."),
+                            }
+                            lines.push("G00 X${gx} Y${gy}")
+                            lines.push("MCALL")
+                            reset_modal(mut st.modal)
+                            st.modal.z = .Some(fmt_num(r_plane))
+                            continue
+                        }
+                    }
+                    let r_plane = mv.meta.r_plane_mm ?? 2.0
+                    let peck = mv.meta.peck_mm ?? 0.0
+                    let rpm = match mv.spindle_rpm {
+                        .Some(r) => r.round().to_i64(),
+                        .None => st.active_rpm,
+                    }
+                    let rpm_pos: i64 = if rpm > 1 { rpm } else { 1 }
+                    let pitch = match mv.meta.pitch_mm {
+                        .Some(p) => p,
+                        .None => (mv.feed ?? rpm_pos.to_f64()) / rpm_pos.to_f64(),
+                    }
+                    let z_bot = mv.z ?? -10.0
+                    let tap_feed = mv.feed ?? (rpm.to_f64() * pitch)
+                    lines.push("G00 Z${fmt_num(r_plane)}")
+                    lines.push("G94")
+                    let q_word = if peck > 0.0 { " Q${fmt_num(peck)}" } else { "" }
+                    match rigid_tap_style {
+                        .FanucM29 => {
+                            lines.push("M29 S${rpm}")
+                            lines.push("G99 G84 Z${fmt_num(z_bot)} R${fmt_num(r_plane)}${q_word} F${fmt_num(tap_feed)}")
+                        }
+                        .HaasDirectG84 => {
+                            lines.push("G99 G84 Z${fmt_num(z_bot)} R${fmt_num(r_plane)}${q_word} F${fmt_num(tap_feed)}")
+                        }
+                        .MitsubishiCommaR1 => {
+                            lines.push("G99 G84 Z${fmt_num(z_bot)} R${fmt_num(r_plane)}${q_word} F${fmt_num(pitch)} ,R1 S${rpm} ,S${rpm}")
+                        }
+                        .SiemensCycle84 => {
+                            lines.push("MCALL CYCLE84(${fmt_num(r_plane)}, 0., 2., ${fmt_num(z_bot)}, , 0., 3, , ${fmt_num(pitch)}, 0., ${rpm}., ${rpm}.)")
+                            lines.push("MCALL")
+                        }
+                        .BrotherG77 => {
+                            lines.push("G99 G77 Z${fmt_num(z_bot)} R${fmt_num(r_plane)} I${fmt_num(pitch)}${q_word} S${rpm}")
+                        }
+                        .OkumaG284 => {
+                            lines.push("G71 Z${fmt_num(r_plane)}")
+                            lines.push("G284 Z${fmt_num(z_bot)} R${fmt_num(r_plane)} F${fmt_num(tap_feed)} M53")
+                        }
+                    }
+                    lines.push("G80")
+                    reset_modal(mut st.modal)
+                }
+                _ => {}
+            }
+        }
+
+        // ---- Close trailing modal cycles & SourceMap entry ----
+        if st.active_mcall.is_some() {
+            lines.push("MCALL")
+        }
+        if st.active_iso_cycle.is_some() {
+            lines.push("G80")
+        }
+        if cur_step is .Some(prev_step) {
+            entries.push(clearnc_core.ir.TraceEntry {
+                setup_index: setup.index,
+                setup_title: setup.title.clone(),
+                step_index: prev_step.step_index,
+                step_title: prev_step.step_title.clone(),
+                source_line: prev_step.source_line,
+                gcode_start_line: prev_step.gcode_start_line,
+                gcode_end_line: lines.len(),
+                tools: prev_step.tools.clone(),
+            })
+        }
+
+        // ---- Program Footer ----
+        cancel_smoothing(mut lines, mut st)
+        cancel_all_coolant(mut lines, mut st, is_siemens, is_haas, tsc_off, air_off, false)
+        if st.spindle_running {
+            lines.push("M05")
+            st.spindle_running = false
+        }
+        if is_okuma {
+            lines.push("G53")
+        } else if is_brother {
+            lines.push("G49")
+        }
+        if !st.z_at_home || is_siemens {
+            emit_safe_home(mut lines, safe_home_style, true)
+        }
+        if cancels_g52 {
+            lines.push("G52 X0. Y0. Z0.")
+        }
+        if is_siemens && g52_shift.is_some() {
+            lines.push("TRANS ; CANCEL LOCAL WORK SHIFT")
+        }
+        for hook in machine.hooks.program_footer_lines {
+            lines.push(hook.clone())
+        }
+        if is_okuma {
+            lines.push("M02")
+            lines.push("%")
+        } else {
+            lines.push("M30")
+            if !is_siemens && emit_tape_percent {
+                lines.push("%")
+            }
+        }
+
+        clearnc_core.sanitize.sanitize_lines_in_place(mut lines, machine.dialect)
+        setup_nc.insert("setup_${setup.index}", "${std.text.join(lines, "\n")}\n")
+    }
+
+    (
+        setup_nc,
+        clearnc_core.ir.SourceMap {
+            program_name: plan.program_name.clone(),
+            controller: machine.id.clone(),
+            entries,
+        },
+    )
+}
+
+/// 3-axis milling post-processor resolving the machine via Blood's `MachineRegistry` service.
+pub fn post_mill3_registry(
+    plan: clearnc_core.ir.MotionPlan,
+    controller: str,
+    tooling_map: Option<Map<str, clearnc_core.ir.ToolSlot>>,
+    program_number: u32,
+    opts: clearnc_core.ir.Mill3PostOptions,
+) -> (Map<str, str>, clearnc_core.ir.SourceMap)
+needs { clearnc_core.machines.MachineRegistry }
+fails { PostError } {
+    let machine = try {
+        clearnc_core.machines.MachineRegistry.resolve_for_flavor(controller, "mill_3axis")?
+    } catch {
+        clearnc_core.machines.MachineError { message } => fail PostError { message }
+    }
+    post_mill3_with_machine(plan, machine, tooling_map, program_number, opts)
+}
+
+/// Production 3-axis milling post-processor with full `Mill3PostOptions` (built-in catalog).
+pub fn post_mill3_with_options(
+    plan: clearnc_core.ir.MotionPlan,
+    controller: str,
+    tooling_map: Option<Map<str, clearnc_core.ir.ToolSlot>>,
+    program_number: u32,
+    opts: clearnc_core.ir.Mill3PostOptions,
+) -> (Map<str, str>, clearnc_core.ir.SourceMap) fails { PostError } {
+    let machine = try {
+        clearnc_core.machines.resolve_builtin_for_flavor(controller, "mill_3axis")?
+    } catch {
+        clearnc_core.machines.MachineError { message } => fail PostError { message }
+    }
+    post_mill3_with_machine(plan, machine, tooling_map, program_number, opts)
+}
+
+/// Default 3-axis milling post-processor (v1 signature with default `Mill3PostOptions`).
+pub fn post_mill3(
+    plan: clearnc_core.ir.MotionPlan,
+    controller: str,
+    tooling_map: Option<Map<str, clearnc_core.ir.ToolSlot>>,
+    program_number: u32,
+) -> (Map<str, str>, clearnc_core.ir.SourceMap) fails { PostError } {
+    post_mill3_with_options(
+        plan,
+        controller,
+        tooling_map,
+        program_number,
+        clearnc_core.ir.Mill3PostOptions {},
+    )?
+}

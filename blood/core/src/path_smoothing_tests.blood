@@ -1,0 +1,86 @@
+/// Unit tests for post-lowering mill3 path smoothing, arc fitting, corner modulation/rolling,
+/// and overlap-free finish transitions (`clearnc_core.path_smoothing`).
+namespace clearnc_core.path_smoothing
+
+test "fit_arcs_in_plan compresses coplanar circular polyline into exact arc_ccw" {
+    let moves: Vec<clearnc_core.ir.Move> = []
+    let r = 20.0
+    let z = -5.0
+    moves.push(clearnc_core.ir.Move { kind: "rapid", x: .Some(r), y: .Some(0.0), z: .Some(2.0), op_kind: "pocket" })
+    moves.push(clearnc_core.ir.Move { kind: "linear", z: .Some(z), feed: .Some(400.0), op_kind: "pocket" })
+    // 12-segment 90-degree CCW quarter circle from (20, 0) to (0, 20) around (0, 0).
+    for k in 1..=12u64 {
+        let a = std.f64.HALF_PI * k.to_f64() / 12.0
+        moves.push(clearnc_core.ir.Move {
+            kind: "linear",
+            x: .Some((r * a.cos() * 1000.0).round() / 1000.0),
+            y: .Some((r * a.sin() * 1000.0).round() / 1000.0),
+            z: .Some(z),
+            feed: .Some(1200.0),
+            feed_mode: .Some("mm_min"),
+            op_kind: "pocket",
+        })
+    }
+    let plan = clearnc_core.ir.MotionPlan {
+        program_name: "ArcFitTest",
+        flavor: "mill_3axis",
+        setups: [clearnc_core.ir.SetupMotion { index: 1, title: "S1", moves }],
+    }
+    let (arcs, compressed) = fit_arcs_in_plan(mut plan, .None)
+    assert arcs >= 1
+    assert compressed >= 10
+    let saw_arc = false
+    for mv in plan.setups[0].moves {
+        if mv.kind == "arc_ccw" {
+            saw_arc = true
+            assert mv.i.is_some() && mv.j.is_some()
+        }
+    }
+    assert saw_arc
+}
+
+test "smooth_corners_in_plan decelerates sharp 90-degree roughing corners and roll_sharp_roughing_corners fillets" {
+    let moves: Vec<clearnc_core.ir.Move> = [
+        clearnc_core.ir.Move { kind: "rapid", x: .Some(0.0), y: .Some(0.0), z: .Some(2.0), op_kind: "pocket" },
+        clearnc_core.ir.Move { kind: "linear", z: .Some(-5.0), feed: .Some(400.0), op_kind: "pocket" },
+        clearnc_core.ir.Move { kind: "linear", x: .Some(30.0), y: .Some(0.0), z: .Some(-5.0), feed: .Some(1500.0), op_kind: "pocket" },
+        clearnc_core.ir.Move { kind: "linear", x: .Some(30.0), y: .Some(30.0), z: .Some(-5.0), feed: .Some(1500.0), op_kind: "pocket" },
+    ]
+    let plan = clearnc_core.ir.MotionPlan {
+        program_name: "CornerTest",
+        flavor: "mill_3axis",
+        setups: [clearnc_core.ir.SetupMotion { index: 1, title: "S1", moves }],
+    }
+    let mod_count = smooth_corners_in_plan(mut plan)
+    assert mod_count == 1
+    // Feed on second leg decelerated smoothly below 1500 mm/min.
+    assert (plan.setups[0].moves[3].feed ?? 1500.0) < 1500.0
+
+    let rolled = roll_sharp_roughing_corners(mut plan, 0.4)
+    assert rolled == 1
+    let saw_fillet = false
+    for mv in plan.setups[0].moves {
+        if mv.kind == "arc_ccw" { saw_fillet = true }
+    }
+    assert saw_fillet
+}
+
+test "add_finish_overlap inserts tangent overlap before arc_lead_out" {
+    let out_meta = clearnc_core.ir.MoveMeta {}
+    out_meta.extra_bool.insert("arc_lead_out", true)
+    let moves: Vec<clearnc_core.ir.Move> = [
+        clearnc_core.ir.Move { kind: "linear", x: .Some(0.0), y: .Some(0.0), z: .Some(-5.0), feed: .Some(1000.0), op_kind: "profile_outside" },
+        clearnc_core.ir.Move { kind: "linear", x: .Some(20.0), y: .Some(0.0), z: .Some(-5.0), feed: .Some(1000.0), op_kind: "profile_outside" },
+        clearnc_core.ir.Move { kind: "arc_ccw", x: .Some(23.0), y: .Some(3.0), z: .Some(-5.0), i: .Some(0.0), j: .Some(3.0), feed: .Some(1000.0), meta: out_meta, op_kind: "profile_outside" },
+    ]
+    let plan = clearnc_core.ir.MotionPlan {
+        program_name: "OverlapTest",
+        flavor: "mill_3axis",
+        setups: [clearnc_core.ir.SetupMotion { index: 1, title: "S1", moves }],
+    }
+    let added = add_finish_overlap(mut plan)
+    assert added == 1
+    assert plan.setups[0].moves.len() == 4
+    // Overlap extends to X = 20.75 before rolling off!
+    assert ((plan.setups[0].moves[2].x ?? 0.0) - 20.75).abs() < 1e-2
+}

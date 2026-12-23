@@ -1,0 +1,49 @@
+namespace clearnc_core.exact_session
+
+test "ExactSimSession steps through MotionPlan, removes material, and round-trips CNCF binary frame" {
+    let plan = clearnc_core.ir.MotionPlan {
+        program_name: "slot_demo",
+        flavor: "mill_3axis",
+        setups: [
+            clearnc_core.ir.SetupMotion {
+                index: 1,
+                title: "Op 1",
+                moves: [
+                    clearnc_core.ir.Move { kind: "rapid", x: .Some(-15.0), y: .Some(0.0), z: .Some(5.0) },
+                    clearnc_core.ir.Move { kind: "linear", x: .Some(-15.0), y: .Some(0.0), z: .Some(-5.0), feed: .Some(300.0) },
+                    clearnc_core.ir.Move { kind: "linear", x: .Some(15.0), y: .Some(0.0), z: .Some(-5.0), feed: .Some(600.0) },
+                    clearnc_core.ir.Move { kind: "cycle_drill", x: .Some(0.0), y: .Some(18.0), z: .Some(-10.0) },
+                ],
+            },
+        ],
+    }
+
+    let sess = ExactSimSession.from_block_and_plan(
+        -40.0, 40.0, -30.0, 30.0, -15.0, 0.0,
+        plan,
+        ExactSessionOptions { default_tool_rad_mm: 4.0, stock_z_top_mm: 0.0, compute_integrity: true },
+    )
+    let v0 = sess.current_volume_mm3()
+    assert (v0 - 72000.0).abs() < 1.0
+
+    sess.run_to_end()
+    assert sess.cursor == 4
+    assert sess.removed_volume_mm3() > 1500.0
+
+    let frame = sess.current_frame()
+    assert frame.move_index == 4 && frame.indices.len() > 36
+
+    let bytes = encode_exact_frame_binary(frame)
+    let decoded = parse_exact_frame_binary(bytes.view_of())?
+    assert decoded.move_index == 4
+    assert decoded.indices.len() == frame.indices.len()
+    assert (decoded.features.volume_mm3 - frame.features.volume_mm3).abs() < 0.05
+
+    let bad_magic = try { let _ = parse_exact_frame_binary([0u8, 1u8, 2u8, 3u8])?; false } catch {
+        FrameDecodeError { .. } => true
+    }
+    assert bad_magic
+
+    let col = tag_color_rgb(1u8)
+    assert col.b > col.r
+}

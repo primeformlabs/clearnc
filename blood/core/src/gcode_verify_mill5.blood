@@ -1,0 +1,921 @@
+/// Independent 5-Axis Milling G-Code Verifier (`clearnc_core.gcode_verify_mill5`).
+///
+/// Pure-Blood (`caps: []`), compiles independently of `machines.blood` and `post_mill5`.
+/// Supports:
+/// - Kinematic archetypes: `trunnion_ac`, `trunnion_bc`, `trunnion_ab` (A/B without C), `head_table_bc`
+/// - 3+2 Tilted Work Planes: ISO `G68.2`/`G53.1`/`G69`, Haas `G254`/`G255`, Siemens `CYCLE800`, Okuma `CALL OO88`
+/// - Simultaneous 5-axis RTCP: ISO `G43.4`/`G49`, Haas `G234`/`G49`, Siemens `TRAORI`/`TRAFOOF`, Okuma `G169`
+/// - Haas brakes (`M10`/`M11`, `M12`/`M13`), Haas air gun (`M83`/`M84` -> `gcode_haas_air_active`),
+///   Haas `G187` `P`/`E` validation, Siemens `CYCLE81..84`/`MCALL`, pure rotary index without safe Z retract.
+namespace clearnc_core.gcode_verify_mill5
+
+pub const MILL5_COMPARE_TOL_MM: f64 = 0.05
+
+/// Lightweight controller + kinematic config for independent 5-axis verification.
+@derive(Eq, Show)
+pub struct VerifyMill5Config {
+    pub dialect: str,
+    /// `"trunnion_ac" | "trunnion_bc" | "trunnion_ab" | "head_table_bc"`.
+    pub kinematics: str,
+    pub allow_leading_percent: bool,
+    pub is_haas: bool,
+    pub is_siemens: bool,
+    pub is_okuma: bool,
+    pub a_min_deg: f64,
+    pub a_max_deg: f64,
+    pub b_min_deg: f64,
+    pub b_max_deg: f64,
+    pub c_min_deg: f64,
+    pub c_max_deg: f64,
+}
+
+pub fn VerifyMill5Config.fanuc_trunnion_ac() -> VerifyMill5Config {
+    VerifyMill5Config {
+        dialect: "fanuc_mill5",
+        kinematics: "trunnion_ac",
+        allow_leading_percent: true,
+        is_haas: false,
+        is_siemens: false,
+        is_okuma: false,
+        a_min_deg: -120.0,
+        a_max_deg: 120.0,
+        b_min_deg: 0.0,
+        b_max_deg: 0.0,
+        c_min_deg: -360.0,
+        c_max_deg: 360.0,
+    }
+}
+
+pub fn VerifyMill5Config.haas_umc750_bc() -> VerifyMill5Config {
+    VerifyMill5Config {
+        dialect: "haas_umc750",
+        kinematics: "trunnion_bc",
+        allow_leading_percent: true,
+        is_haas: true,
+        is_siemens: false,
+        is_okuma: false,
+        a_min_deg: 0.0,
+        a_max_deg: 0.0,
+        b_min_deg: -35.0,
+        b_max_deg: 120.0,
+        c_min_deg: -360.0,
+        c_max_deg: 360.0,
+    }
+}
+
+pub fn VerifyMill5Config.haas_trunnion_ab() -> VerifyMill5Config {
+    VerifyMill5Config {
+        dialect: "haas_tr160_ab",
+        kinematics: "trunnion_ab",
+        allow_leading_percent: true,
+        is_haas: true,
+        is_siemens: false,
+        is_okuma: false,
+        a_min_deg: -120.0,
+        a_max_deg: 120.0,
+        b_min_deg: -360.0,
+        b_max_deg: 360.0,
+        c_min_deg: 0.0,
+        c_max_deg: 0.0,
+    }
+}
+
+pub fn VerifyMill5Config.siemens_840d_bc() -> VerifyMill5Config {
+    VerifyMill5Config {
+        dialect: "siemens_840d_mill5",
+        kinematics: "trunnion_bc",
+        allow_leading_percent: false,
+        is_haas: false,
+        is_siemens: true,
+        is_okuma: false,
+        a_min_deg: 0.0,
+        a_max_deg: 0.0,
+        b_min_deg: -120.0,
+        b_max_deg: 120.0,
+        c_min_deg: -360.0,
+        c_max_deg: 360.0,
+    }
+}
+
+pub fn VerifyMill5Config.okuma_mu5000_ac() -> VerifyMill5Config {
+    VerifyMill5Config {
+        dialect: "okuma_mu5000",
+        kinematics: "trunnion_ac",
+        allow_leading_percent: false,
+        is_haas: false,
+        is_siemens: false,
+        is_okuma: true,
+        a_min_deg: -120.0,
+        a_max_deg: 30.0,
+        b_min_deg: 0.0,
+        b_max_deg: 0.0,
+        c_min_deg: -360.0,
+        c_max_deg: 360.0,
+    }
+}
+
+pub fn VerifyMill5Config.head_table_bc() -> VerifyMill5Config {
+    VerifyMill5Config {
+        dialect: "head_table_bc",
+        kinematics: "head_table_bc",
+        allow_leading_percent: true,
+        is_haas: false,
+        is_siemens: false,
+        is_okuma: false,
+        a_min_deg: 0.0,
+        a_max_deg: 0.0,
+        b_min_deg: -110.0,
+        b_max_deg: 110.0,
+        c_min_deg: -360.0,
+        c_max_deg: 360.0,
+    }
+}
+
+pub fn VerifyMill5Config.for_controller(controller: str) -> VerifyMill5Config {
+    match controller {
+        "haas_umc750" | "haas_umc500" | "haas_umc750ss" | "haas_umc500ss" => VerifyMill5Config {
+            dialect: controller.clone(),
+            kinematics: "trunnion_bc",
+            allow_leading_percent: true,
+            is_haas: true,
+            is_siemens: false,
+            is_okuma: false,
+            a_min_deg: 0.0,
+            a_max_deg: 0.0,
+            b_min_deg: -35.0,
+            b_max_deg: 120.0,
+            c_min_deg: -360.0,
+            c_max_deg: 360.0,
+        },
+        "haas_tr160_ab" | "haas_vf2_tr160" | "haas_vf_tr160_2" => VerifyMill5Config {
+            dialect: controller.clone(),
+            kinematics: "trunnion_ab",
+            allow_leading_percent: true,
+            is_haas: true,
+            is_siemens: false,
+            is_okuma: false,
+            a_min_deg: -120.0,
+            a_max_deg: 120.0,
+            b_min_deg: -360.0,
+            b_max_deg: 360.0,
+            c_min_deg: 0.0,
+            c_max_deg: 0.0,
+        },
+        "dn_solutions_dvf5000" => VerifyMill5Config {
+            dialect: "dn_solutions_dvf5000",
+            kinematics: "trunnion_bc",
+            allow_leading_percent: true,
+            is_haas: false,
+            is_siemens: false,
+            is_okuma: false,
+            a_min_deg: 0.0,
+            a_max_deg: 0.0,
+            b_min_deg: -30.0,
+            b_max_deg: 110.0,
+            c_min_deg: -360.0,
+            c_max_deg: 360.0,
+        },
+        "makino_d200z" => VerifyMill5Config {
+            dialect: "makino_d200z",
+            kinematics: "trunnion_bc",
+            allow_leading_percent: true,
+            is_haas: false,
+            is_siemens: false,
+            is_okuma: false,
+            a_min_deg: 0.0,
+            a_max_deg: 0.0,
+            b_min_deg: 0.0,
+            b_max_deg: 180.0,
+            c_min_deg: -360.0,
+            c_max_deg: 360.0,
+        },
+        "siemens_840d_mill5" | "dmg_mori_dmu50" => VerifyMill5Config.siemens_840d_bc(),
+        "siemens_840d" => VerifyMill5Config {
+            dialect: "siemens_840d",
+            kinematics: "trunnion_ac",
+            allow_leading_percent: false,
+            is_haas: false,
+            is_siemens: true,
+            is_okuma: false,
+            a_min_deg: -120.0,
+            a_max_deg: 120.0,
+            b_min_deg: 0.0,
+            b_max_deg: 0.0,
+            c_min_deg: -360.0,
+            c_max_deg: 360.0,
+        },
+        "dmg_mori_dmu50_siemens" => VerifyMill5Config {
+            dialect: "dmg_mori_dmu50_siemens",
+            kinematics: "trunnion_ac",
+            allow_leading_percent: false,
+            is_haas: false,
+            is_siemens: true,
+            is_okuma: false,
+            a_min_deg: -35.0,
+            a_max_deg: 110.0,
+            b_min_deg: 0.0,
+            b_max_deg: 0.0,
+            c_min_deg: -360.0,
+            c_max_deg: 360.0,
+        },
+        "dmg_mori_dmu65_monoblock" => VerifyMill5Config {
+            dialect: "dmg_mori_dmu65_monoblock",
+            kinematics: "trunnion_ac",
+            allow_leading_percent: false,
+            is_haas: false,
+            is_siemens: true,
+            is_okuma: false,
+            a_min_deg: -120.0,
+            a_max_deg: 120.0,
+            b_min_deg: 0.0,
+            b_max_deg: 0.0,
+            c_min_deg: -360.0,
+            c_max_deg: 360.0,
+        },
+        "hermle_c250" => VerifyMill5Config {
+            dialect: "hermle_c250",
+            kinematics: "trunnion_ac",
+            allow_leading_percent: false,
+            is_haas: false,
+            is_siemens: true,
+            is_okuma: false,
+            a_min_deg: -115.0,
+            a_max_deg: 115.0,
+            b_min_deg: 0.0,
+            b_max_deg: 0.0,
+            c_min_deg: -360.0,
+            c_max_deg: 360.0,
+        },
+        "hermle_c400" => VerifyMill5Config {
+            dialect: "hermle_c400",
+            kinematics: "trunnion_ac",
+            allow_leading_percent: false,
+            is_haas: false,
+            is_siemens: true,
+            is_okuma: false,
+            a_min_deg: -139.0,
+            a_max_deg: 91.0,
+            b_min_deg: 0.0,
+            b_max_deg: 0.0,
+            c_min_deg: -360.0,
+            c_max_deg: 360.0,
+        },
+        "okuma_mu5000" | "okuma_mu5000v" | "okuma_mu4000v" => VerifyMill5Config {
+            dialect: controller.clone(),
+            kinematics: "trunnion_ac",
+            allow_leading_percent: false,
+            is_haas: false,
+            is_siemens: false,
+            is_okuma: true,
+            a_min_deg: -120.0,
+            a_max_deg: 90.0,
+            b_min_deg: 0.0,
+            b_max_deg: 0.0,
+            c_min_deg: -360.0,
+            c_max_deg: 360.0,
+        },
+        "mitsubishi_m80_5axis" => VerifyMill5Config {
+            dialect: "mitsubishi_m80_5axis",
+            kinematics: "trunnion_ac",
+            allow_leading_percent: false,
+            is_haas: false,
+            is_siemens: false,
+            is_okuma: false,
+            a_min_deg: -120.0,
+            a_max_deg: 120.0,
+            b_min_deg: 0.0,
+            b_max_deg: 0.0,
+            c_min_deg: -360.0,
+            c_max_deg: 360.0,
+        },
+        "matsuura_mx520" => VerifyMill5Config {
+            dialect: "matsuura_mx520",
+            kinematics: "trunnion_ac",
+            allow_leading_percent: true,
+            is_haas: false,
+            is_siemens: false,
+            is_okuma: false,
+            a_min_deg: -125.0,
+            a_max_deg: 10.0,
+            b_min_deg: 0.0,
+            b_max_deg: 0.0,
+            c_min_deg: -360.0,
+            c_max_deg: 360.0,
+        },
+        "head_table_bc" | "aerospace_rib" => VerifyMill5Config.head_table_bc(),
+        _ => VerifyMill5Config.fanuc_trunnion_ac(),
+    }
+}
+
+priv fn add_m5_err(
+    mut report: clearnc_core.diagnostics.ValidationReport,
+    code: str,
+    rule: str,
+    program_key: str,
+    line_no: u64,
+    message: str,
+    hint: Option<str>,
+    setup_idx: Option<u64>,
+) {
+    let setup_lbl = "${program_key} (NC L${line_no})"
+    let span: Option<clearnc_core.diagnostics.SourceSpan> = if line_no > 0 {
+        .Some(clearnc_core.diagnostics.SourceSpan.new(line_no, 1))
+    } else {
+        .None
+    }
+    report.add_error(code, rule, "[${program_key} L${line_no}] ${message}", span, .Some(setup_lbl), .None, hint)
+    if setup_idx is .Some(si) {
+        report.attach_last_hierarchy(.Some(si), .None, .None)
+    }
+}
+
+priv fn fmt2(v: f64) -> str {
+    let c = if v.abs() < 0.005 { 0.0 } else { v }
+    std.text.fmt_f64_fixed(c, 2)
+}
+
+priv fn upper_ascii(s: view str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        buf.push_byte(if b >= 'a' && b <= 'z' { b - ('a' - 'A') } else { b })
+    }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+priv fn parse_setup_key(key: str) -> Option<u64> {
+    if !key.starts_with("setup_") { return .None }
+    let tail: view str = key[6..]
+    try { .Some(std.num.parse_u64(tail)?) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn find_setup_pos(plan: clearnc_core.ir.MotionPlan, idx: u64) -> Option<u64> {
+    for i in 0..plan.setups.len() {
+        if plan.setups[i].index == idx { return .Some(i) }
+    }
+    .None
+}
+
+priv fn check_rotary_kinematics_and_limits(
+    mut report: clearnc_core.diagnostics.ValidationReport,
+    program_key: str,
+    setup_idx: Option<u64>,
+    line_no: u64,
+    a_opt: Option<f64>,
+    b_opt: Option<f64>,
+    c_opt: Option<f64>,
+    cfg: VerifyMill5Config,
+) {
+    if cfg.kinematics == "trunnion_ab" && c_opt.is_some() {
+        add_m5_err(
+            mut report,
+            "CNC-GC03",
+            "gcode_invalid_rotary_axis",
+            program_key,
+            line_no,
+            "C-axis word emitted on 'trunnion_ab' 5-axis machine (only A and B rotary axes exist).",
+            .Some("Emit A/B rotary moves on trunnion_ab kinematics; remove C words."),
+            setup_idx,
+        )
+    }
+    if cfg.kinematics == "trunnion_ac" && b_opt.is_some() {
+        add_m5_err(
+            mut report,
+            "CNC-GC03",
+            "gcode_invalid_rotary_axis",
+            program_key,
+            line_no,
+            "B-axis word emitted on 'trunnion_ac' 5-axis machine (only A and C rotary axes exist).",
+            .None,
+            setup_idx,
+        )
+    }
+    if (cfg.kinematics == "trunnion_bc" || cfg.kinematics == "head_table_bc") && a_opt.is_some() {
+        add_m5_err(
+            mut report,
+            "CNC-GC03",
+            "gcode_invalid_rotary_axis",
+            program_key,
+            line_no,
+            "A-axis word emitted on '${cfg.kinematics}' 5-axis machine (only B and C rotary axes exist).",
+            .None,
+            setup_idx,
+        )
+    }
+
+    if a_opt is .Some(av) {
+        if av < cfg.a_min_deg - 0.01 || av > cfg.a_max_deg + 0.01 {
+            add_m5_err(
+                mut report,
+                "CNC-GC03",
+                "gcode_rotary_limit",
+                program_key,
+                line_no,
+                "Rotary angle A=${fmt2(av)}deg exceeds machine limits (${fmt2(cfg.a_min_deg)}..${fmt2(cfg.a_max_deg)}deg).",
+                .None,
+                setup_idx,
+            )
+        }
+    }
+    if b_opt is .Some(bv) {
+        if bv < cfg.b_min_deg - 0.01 || bv > cfg.b_max_deg + 0.01 {
+            add_m5_err(
+                mut report,
+                "CNC-GC03",
+                "gcode_rotary_limit",
+                program_key,
+                line_no,
+                "Rotary angle B=${fmt2(bv)}deg exceeds machine limits (${fmt2(cfg.b_min_deg)}..${fmt2(cfg.b_max_deg)}deg).",
+                .None,
+                setup_idx,
+            )
+        }
+    }
+    if c_opt is .Some(cv) {
+        if cv < cfg.c_min_deg - 0.01 || cv > cfg.c_max_deg + 0.01 {
+            add_m5_err(
+                mut report,
+                "CNC-GC03",
+                "gcode_rotary_limit",
+                program_key,
+                line_no,
+                "Rotary angle C=${fmt2(cv)}deg exceeds machine limits (${fmt2(cfg.c_min_deg)}..${fmt2(cfg.c_max_deg)}deg).",
+                .None,
+                setup_idx,
+            )
+        }
+    }
+}
+
+priv fn check_mill5_stop_clean(
+    mut report: clearnc_core.diagnostics.ValidationReport,
+    program_key: str,
+    setup_idx: Option<u64>,
+    line_no: u64,
+    label: str,
+    spindle_on: bool,
+    twp_active: bool,
+    rtcp_active: bool,
+    g187_active: bool,
+    haas_air_active: bool,
+    in_canned: bool,
+    z_at_home: bool,
+) {
+    if spindle_on {
+        add_m5_err(mut report, "CNC-GC02", "gcode_unsafe_modal_state", program_key, line_no, "${label} issued while spindle is running (missing M05).", .None, setup_idx)
+    }
+    if twp_active {
+        add_m5_err(mut report, "CNC-GC02", "gcode_unsafe_modal_state", program_key, line_no, "${label} issued while 3+2 tilted work plane (G68.2/G254/CYCLE800/OO88) is still active.", .Some("Cancel TWP (G69 / G255 / CYCLE800() / CALL OO88) before ${label}."), setup_idx)
+    }
+    if rtcp_active {
+        add_m5_err(mut report, "CNC-GC02", "gcode_unsafe_modal_state", program_key, line_no, "${label} issued while 5-axis RTCP/TCPC (G43.4/G234/TRAORI/G169) is still active.", .Some("Cancel RTCP (G49 / TRAFOOF) before ${label}."), setup_idx)
+    }
+    if g187_active {
+        add_m5_err(mut report, "CNC-GC02", "gcode_unsafe_modal_state", program_key, line_no, "${label} issued while Haas G187 smoothing is still active.", .Some("Cancel smoothing with bare G187 before ${label}."), setup_idx)
+    }
+    if haas_air_active {
+        add_m5_err(mut report, "CNC-GC02", "gcode_haas_air_active", program_key, line_no, "${label} issued while Haas M83 Auto Air Gun is still active (missing M84).", .Some("Emit M84 before ${label}."), setup_idx)
+    }
+    if in_canned {
+        add_m5_err(mut report, "CNC-GC02", "gcode_unsafe_modal_state", program_key, line_no, "${label} issued while canned cycle (G81-G84 / MCALL) is still active.", .None, setup_idx)
+    }
+    if !z_at_home {
+        add_m5_err(mut report, "CNC-GC02", "gcode_unsafe_modal_state", program_key, line_no, "${label} issued without safe Z-home retract.", .None, setup_idx)
+    }
+}
+
+priv fn verify_single_mill5_setup(
+    mut report: clearnc_core.diagnostics.ValidationReport,
+    program_key: str,
+    nc_text: str,
+    plan: clearnc_core.ir.MotionPlan,
+    setup_pos_opt: Option<u64>,
+    setup_idx: Option<u64>,
+    cfg: VerifyMill5Config,
+) {
+    let raw_lines = nc_text.lines()
+    let total_lines = raw_lines.len()
+
+    let saw_header = false
+    let saw_end = false
+    let metric_ok = cfg.is_okuma
+    let twp_active = false
+    let rtcp_active = false
+    let h_active = false
+    let active_tool: u64 = 0
+    let spindle_on = false
+    let active_s: f64 = 0.0
+    let feed: Option<f64> = .None
+    let z_at_home = true
+    let g187_active = false
+    let haas_air_active = false
+    let in_canned = false
+    let brake4_clamped = false
+    let brake5_clamped = false
+    let motion_mode: Option<i64> = .None
+
+    let cur_x: f64 = 0.0
+    let cur_y: f64 = 0.0
+    let cur_z: f64 = 30.0
+    let cut_pts: Vec<(u64, f64, f64, f64, bool)> = []
+
+    for i in 0..total_lines {
+        let line_no = i + 1
+        let raw = raw_lines[i]
+        let trimmed = raw.trim()
+        if trimmed.is_empty() { continue }
+        if trimmed == "%" {
+            if !cfg.allow_leading_percent && !(cfg.is_okuma && saw_end) {
+                add_m5_err(mut report, "CNC-GC01", "gcode_syntax_error", program_key, line_no, "Tape delimiter '%' is forbidden on ${cfg.dialect}.", .None, setup_idx)
+            }
+            continue
+        }
+
+        let up = upper_ascii(trimmed)
+        // Strip inline semicolon comment for keyword checks
+        let semi_pos: Option<u64> = try { .Some(up.find(";")?) } catch { std.NotFound { .. } => .None }
+        let up_code: view str = match semi_pos {
+            .Some(sc) => up[0..sc],
+            .None => up,
+        }
+        let up_trim = up_code.trim()
+
+        if cfg.is_siemens && up.starts_with("%_N_") {
+            saw_header = true
+            continue
+        }
+        if cfg.is_okuma && trimmed.starts_with("$") && up.ends_with(".MIN%") {
+            saw_header = true
+            continue
+        }
+        if cfg.is_siemens && trimmed.starts_with(";") {
+            if line_no <= 3 { saw_header = true }
+            continue
+        }
+        if up_trim.is_empty() { continue }
+
+        // Siemens 5-axis native blocks: SUPA, TRAORI, TRAFOOF, CYCLE800, MCALL CYCLE81..84
+        if cfg.is_siemens {
+            if up_trim.starts_with("SUPA") {
+                z_at_home = true
+                if up_trim.contains("D0") { h_active = false }
+                continue
+            }
+            if up_trim.starts_with("TRAORI") {
+                if twp_active {
+                    add_m5_err(mut report, "CNC-GC02", "gcode_unsafe_modal_state", program_key, line_no, "Siemens TRAORI activated while CYCLE800 tilted work plane is still active.", .None, setup_idx)
+                }
+                rtcp_active = true
+                h_active = true
+                continue
+            }
+            if up_trim == "TRAFOOF" {
+                rtcp_active = false
+                continue
+            }
+            if up_trim.starts_with("CYCLE800(") {
+                if up_trim == "CYCLE800()" || up_trim.starts_with("CYCLE800(0") {
+                    twp_active = false
+                } else {
+                    if !z_at_home {
+                        add_m5_err(mut report, "CNC-GC02", "gcode_rotary_index_without_retract", program_key, line_no, "Siemens CYCLE800 TWP rotation invoked without prior safe Z retract (SUPA G00 Z0.).", .None, setup_idx)
+                    }
+                    twp_active = true
+                }
+                continue
+            }
+            if up_trim.starts_with("CYCLE832(") {
+                continue
+            }
+            if up_trim.starts_with("CYCLE81(") || up_trim.starts_with("CYCLE82(") || up_trim.starts_with("CYCLE83(") || up_trim.starts_with("CYCLE84(") {
+                if !spindle_on || active_s <= 0.0 || !h_active {
+                    add_m5_err(mut report, "CNC-GC02", "gcode_unsafe_modal_state", program_key, line_no, "Siemens drilling/tapping cycle executed without active tool offset D1 and running spindle.", .None, setup_idx)
+                }
+                continue
+            }
+            if up_trim.starts_with("MCALL") {
+                if up_trim == "MCALL" {
+                    in_canned = false
+                } else if up_trim.contains("CYCLE81") || up_trim.contains("CYCLE82") || up_trim.contains("CYCLE83") || up_trim.contains("CYCLE84") {
+                    if !spindle_on || active_s <= 0.0 || !h_active {
+                        add_m5_err(mut report, "CNC-GC02", "gcode_unsafe_modal_state", program_key, line_no, "Siemens MCALL drilling/tapping cycle executed without active tool offset D1 and running spindle.", .None, setup_idx)
+                    }
+                    in_canned = true
+                }
+                continue
+            }
+        }
+
+        // Okuma 5-axis native CALL OO88 (3D Coordinate Conversion TWP on / cancel — strip trailing '(...)' comment)
+        if cfg.is_okuma && up_trim.starts_with("CALL OO88") {
+            let paren_pos: Option<u64> = try { .Some(up_trim.find("(")?) } catch { std.NotFound { .. } => .None }
+            let oo_clean = match paren_pos {
+                .Some(pp) => up_trim[0..pp].trim(),
+                .None => up_trim,
+            }
+            if oo_clean == "CALL OO88" {
+                twp_active = false
+            } else {
+                if !z_at_home {
+                    add_m5_err(mut report, "CNC-GC02", "gcode_rotary_index_without_retract", program_key, line_no, "Okuma CALL OO88 3D coordinate conversion invoked without prior safe Z retract.", .None, setup_idx)
+                }
+                twp_active = true
+            }
+            continue
+        }
+
+        let lexed = clearnc_core.gcode_lexer.lex_gcode_line(line_no, raw)
+        for err in lexed.errors {
+            add_m5_err(mut report, "CNC-GC01", err.rule, program_key, line_no, err.message, err.hint, setup_idx)
+        }
+        let pl = lexed.parsed
+        if pl.is_blank || pl.is_macro_b { continue }
+        if pl.program_number.is_some() { saw_header = true }
+        if !pl.has_any_code() { continue }
+
+        if pl.s is .Some(sv) { active_s = sv }
+        if pl.f is .Some(fv) { feed = .Some(fv) }
+
+        if !cfg.is_siemens && pl.has_g(21) { metric_ok = true }
+        if cfg.is_siemens && pl.has_g(71) { metric_ok = true }
+
+        // Spindle & Haas M83/M84 air gun & Haas M10-M13 rotary brakes
+        if pl.has_m(3) || pl.has_m(4) { spindle_on = true }
+        if pl.has_m(5) {
+            spindle_on = false
+            active_s = 0.0
+        }
+        if pl.has_m(83) { haas_air_active = true }
+        if pl.has_m(84) { haas_air_active = false }
+        if cfg.is_haas {
+            if pl.has_m(10) { brake4_clamped = true }
+            if pl.has_m(11) { brake4_clamped = false }
+            if pl.has_m(12) { brake5_clamped = true }
+            if pl.has_m(13) { brake5_clamped = false }
+        }
+
+        // Program end (M30 or Okuma M02)
+        if pl.has_m(30) || (cfg.is_okuma && pl.has_m(2)) {
+            saw_end = true
+            check_mill5_stop_clean(mut report, program_key, setup_idx, line_no, "Program end (M30)", spindle_on, twp_active, rtcp_active, g187_active, haas_air_active, in_canned, z_at_home)
+            continue
+        }
+
+        // Safe Z home (G28 / G53 / Okuma G30)
+        if pl.has_g(28) || pl.has_g(53) || (cfg.is_okuma && pl.has_g(30)) {
+            if pl.z.is_some() || (cfg.is_okuma && pl.has_g(30)) {
+                z_at_home = true
+            }
+            continue
+        }
+
+        // Haas G187 smoothing (validate P in 1..=3 and E > 0)
+        if pl.has_g(187) {
+            if pl.p is .Some(pv) {
+                let pi = pv.round().to_i64()
+                if pi < 1 || pi > 3 {
+                    add_m5_err(mut report, "CNC-GC02", "gcode_unsafe_modal_state", program_key, line_no, "Haas G187 P${pi} is invalid (expected P1, P2, or P3).", .None, setup_idx)
+                }
+                g187_active = true
+            } else {
+                g187_active = false
+            }
+            if pl.e is .Some(ev) {
+                if ev <= 0.0 {
+                    add_m5_err(mut report, "CNC-GC02", "gcode_unsafe_modal_state", program_key, line_no, "Haas G187 E tolerance must be strictly positive (> 0).", .None, setup_idx)
+                }
+            }
+            continue
+        }
+
+        // 3+2 Tilted Work Planes: ISO G68.2 / G53.1 / G69; Haas G254 / G255
+        if pl.has_g_sub(68, 2) || pl.has_g(254) {
+            if rtcp_active {
+                add_m5_err(mut report, "CNC-GC02", "gcode_unsafe_modal_state", program_key, line_no, "3+2 TWP (G68.2/G254) activated while 5-axis RTCP is still active (missing G49).", .None, setup_idx)
+            }
+            twp_active = true
+            continue
+        }
+        if pl.has_g_sub(53, 1) {
+            if !z_at_home {
+                add_m5_err(mut report, "CNC-GC02", "gcode_rotary_index_without_retract", program_key, line_no, "G53.1 rotary orientation executed without prior safe Z retract.", .None, setup_idx)
+            }
+            continue
+        }
+        if pl.has_g(69) || pl.has_g(255) {
+            twp_active = false
+            continue
+        }
+
+        // Simultaneous 5-axis RTCP: ISO G43.4, Haas G234, Okuma G169, cancel G49/G170
+        if pl.has_g_sub(43, 4) || pl.has_g(234) || (cfg.is_okuma && pl.has_g(169)) {
+            if twp_active {
+                add_m5_err(mut report, "CNC-GC02", "gcode_unsafe_modal_state", program_key, line_no, "5-axis RTCP (G43.4/G234/G169) activated while 3+2 TWP is still active (missing G69/G255).", .None, setup_idx)
+            }
+            rtcp_active = true
+            h_active = true
+            if pl.z.is_some() { z_at_home = false }
+            check_rotary_kinematics_and_limits(mut report, program_key, setup_idx, line_no, pl.a, pl.b, pl.c, cfg)
+            continue
+        }
+        if pl.has_g(49) || (cfg.is_okuma && pl.has_g(170)) {
+            rtcp_active = false
+            if pl.has_g(49) { h_active = false }
+            continue
+        }
+        if cfg.is_okuma && (pl.has_g(130) || pl.has_g(131)) {
+            continue
+        }
+        if pl.has_g(43) || (cfg.is_okuma && pl.has_g(56)) {
+            h_active = true
+            if pl.z.is_some() { z_at_home = false }
+            if !pl.has_axis_word() { continue }
+        }
+        if cfg.is_siemens && pl.d is .Some(dv) {
+            let di = dv.round().to_i64()
+            h_active = di > 0
+        }
+
+        // M06 tool change
+        if pl.has_m(6) {
+            check_mill5_stop_clean(mut report, program_key, setup_idx, line_no, "Tool change (M06)", spindle_on, twp_active, rtcp_active, g187_active, haas_air_active, in_canned, z_at_home)
+            active_tool = match pl.t { .Some(tv) => if tv > 0 { tv.to_u64() } else { active_tool }, .None => active_tool }
+            if active_tool == 0 { active_tool = 1 }
+            h_active = false
+            motion_mode = .None
+            continue
+        }
+
+        // M00 pause
+        if pl.has_m(0) {
+            check_mill5_stop_clean(mut report, program_key, setup_idx, line_no, "Program pause (M00)", spindle_on, twp_active, rtcp_active, g187_active, haas_air_active, in_canned, z_at_home)
+            continue
+        }
+
+        // Canned cycles G80 / G81..G84
+        if pl.has_g(80) {
+            in_canned = false
+            motion_mode = .Some(80)
+            continue
+        }
+        if pl.has_g(81) || pl.has_g(82) || pl.has_g(83) || pl.has_g(84) {
+            in_canned = true
+            if g187_active {
+                add_m5_err(mut report, "CNC-GC02", "gcode_unsafe_modal_state", program_key, line_no, "5-axis canned cycle executed while Haas G187 smoothing is active.", .None, setup_idx)
+            }
+            if !metric_ok || !h_active || !spindle_on || active_s <= 0.0 {
+                add_m5_err(mut report, "CNC-GC02", "gcode_unsafe_modal_state", program_key, line_no, "5-axis canned cycle missing G21/G43/spindle prerequisites.", .None, setup_idx)
+            }
+            z_at_home = false
+            continue
+        }
+
+        // Rotary checks on motion lines
+        let has_rot = pl.a.is_some() || pl.b.is_some() || pl.c.is_some()
+        if has_rot {
+            check_rotary_kinematics_and_limits(mut report, program_key, setup_idx, line_no, pl.a, pl.b, pl.c, cfg)
+            if cfg.is_haas {
+                let moving_4th = if cfg.kinematics == "trunnion_bc" { pl.b.is_some() } else { pl.a.is_some() }
+                let moving_5th = if cfg.kinematics == "trunnion_ab" { pl.b.is_some() } else { pl.c.is_some() }
+                if moving_4th && brake4_clamped {
+                    add_m5_err(mut report, "CNC-GC02", "gcode_rotary_brake_clamped", program_key, line_no, "4th-axis rotary motion commanded while Haas M10 brake is clamped (emit M11 first).", .None, setup_idx)
+                }
+                if moving_5th && brake5_clamped {
+                    add_m5_err(mut report, "CNC-GC02", "gcode_rotary_brake_clamped", program_key, line_no, "5th-axis rotary motion commanded while Haas M12 brake is clamped (emit M13 first).", .None, setup_idx)
+                }
+            }
+            if !rtcp_active && !z_at_home {
+                add_m5_err(
+                    mut report,
+                    "CNC-GC02",
+                    "gcode_rotary_index_without_retract",
+                    program_key,
+                    line_no,
+                    "Pure rotary index (A/B/C) commanded outside RTCP without prior safe Z retract!",
+                    .Some("Retract Z to safe clearance/home (G53 G00 Z0. / G91 G28 Z0.) before indexing rotary axes."),
+                    setup_idx,
+                )
+            }
+        }
+
+        // Standard motion G00/G01/G02/G03
+        for g in pl.g_codes {
+            if g == 0 || g == 1 || g == 2 || g == 3 {
+                motion_mode = .Some(g)
+            }
+        }
+        let is_motion_g = pl.has_g(0) || pl.has_g(1) || pl.has_g(2) || pl.has_g(3)
+        if pl.has_axis_word() && (is_motion_g || motion_mode.is_some()) {
+            let mode = motion_mode ?? 0
+            let nx = pl.x ?? cur_x
+            let ny = pl.y ?? cur_y
+            let nz = pl.z ?? cur_z
+            if pl.z.is_some() { z_at_home = false }
+
+            if mode == 1 || mode == 2 || mode == 3 {
+                if !metric_ok {
+                    add_m5_err(mut report, "CNC-GC02", "gcode_unsafe_modal_state", program_key, line_no, "5-axis cutting move G0${mode} executed without metric mode.", .None, setup_idx)
+                }
+                if !h_active && !rtcp_active {
+                    add_m5_err(mut report, "CNC-GC02", "gcode_missing_tool_offset", program_key, line_no, "5-axis cutting move G0${mode} executed without active G43/G43.4/G234/TRAORI tool offset.", .None, setup_idx)
+                }
+                if !spindle_on || active_s <= 0.0 {
+                    add_m5_err(mut report, "CNC-GC02", "gcode_unsafe_modal_state", program_key, line_no, "5-axis cutting move G0${mode} executed while spindle is stopped or S <= 0.", .None, setup_idx)
+                }
+                if (feed ?? 0.0) <= 0.0 {
+                    add_m5_err(mut report, "CNC-GC02", "gcode_unsafe_modal_state", program_key, line_no, "5-axis cutting move G0${mode} has missing or zero feedrate F.", .None, setup_idx)
+                }
+                cut_pts.push((line_no, nx, ny, nz, twp_active))
+            }
+            cur_x = nx
+            cur_y = ny
+            cur_z = nz
+        }
+    }
+
+    if !saw_header {
+        add_m5_err(mut report, "CNC-GC01", "gcode_syntax_error", program_key, 1, "5-axis G-code program is missing a program header.", .None, setup_idx)
+    }
+    if !saw_end {
+        let end_ln: u64 = if total_lines == 0 { 1 } else { total_lines }
+        add_m5_err(mut report, "CNC-GC01", "gcode_syntax_error", program_key, end_ln, "5-axis G-code program is missing an M30/M02 program-end block.", .None, setup_idx)
+    }
+
+    // Motion equivalence (CNC-GC04) against MotionPlan on non-TWP workpiece-frame cutting moves
+    if setup_pos_opt is .Some(pos) {
+        let exp = plan.setups[pos]
+        let exp_pts: Vec<(f64, f64, f64)> = []
+        let ex: f64 = 0.0
+        let ey: f64 = 0.0
+        let ez: f64 = 30.0
+        for mv in exp.moves {
+            let lx = match mv.meta.extra_num.get_view("local_x") {
+                .Some(v) => v.to_owned(),
+                .None => mv.x ?? ex,
+            }
+            let ly = match mv.meta.extra_num.get_view("local_y") {
+                .Some(v) => v.to_owned(),
+                .None => mv.y ?? ey,
+            }
+            let lz = match mv.meta.extra_num.get_view("local_z") {
+                .Some(v) => v.to_owned(),
+                .None => mv.z ?? ez,
+            }
+            if mv.kind == "rapid" {
+                ex = lx
+                ey = ly
+                ez = lz
+            } else if mv.kind == "linear" || mv.kind == "arc_cw" || mv.kind == "arc_ccw" {
+                ex = lx
+                ey = ly
+                ez = lz
+                exp_pts.push((ex, ey, ez))
+            }
+        }
+        if !exp_pts.is_empty() {
+            let n = if exp_pts.len() < cut_pts.len() { exp_pts.len() } else { cut_pts.len() }
+            for k in 0..n {
+                let (px, py, pz) = exp_pts[k]
+                let (ln, ax, ay, az, in_twp) = cut_pts[k]
+                if in_twp { continue }
+                let dev = ((px - ax) * (px - ax) + (py - ay) * (py - ay) + (pz - az) * (pz - az)).sqrt()
+                if dev > MILL5_COMPARE_TOL_MM {
+                    add_m5_err(mut report, "CNC-GC04", "gcode_motion_mismatch", program_key, ln, "5-axis cutting move #${k + 1} diverged by ${fmt2(dev)}mm.", .None, setup_idx)
+                    break
+                }
+            }
+        }
+    }
+}
+
+/// Verifies emitted 5-axis milling G-code across all setups.
+pub fn verify_mill5_gcode(
+    plan: clearnc_core.ir.MotionPlan,
+    setup_nc: Map<str, str>,
+    cfg: VerifyMill5Config,
+) -> clearnc_core.diagnostics.ValidationReport {
+    let report = clearnc_core.diagnostics.ValidationReport.new()
+    for setup in plan.setups {
+        let key = "setup_${setup.index}"
+        if !setup_nc.contains(key) {
+            add_m5_err(mut report, "CNC-GC01", "gcode_syntax_error", key, 1, "Missing emitted 5-axis G-code for ${key}.", .None, .Some(setup.index))
+        }
+    }
+    let keys: Vec<str> = []
+    for k in setup_nc.keys_view() { keys.push(k.clone()) }
+    keys.sort()
+    for key in keys {
+        if setup_nc.get_view(key) is .Some(nc_text) {
+            let parsed_idx = parse_setup_key(key)
+            let setup_pos_opt: Option<u64> = match parsed_idx {
+                .Some(si) => find_setup_pos(plan, si),
+                .None => .None,
+            }
+            verify_single_mill5_setup(mut report, key, nc_text, plan, setup_pos_opt, parsed_idx, cfg)
+        }
+    }
+    report
+}

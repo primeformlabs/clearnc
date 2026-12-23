@@ -1,0 +1,367 @@
+/// 3-Axis Mill Cycle-Time Optimization Helpers:
+/// 1. Live-Z Rapid-to-Feed Approach over already-cleared XY space (`live_z_approach`,
+///    `live_z_drill_r_plane`, `cleared_floor_under_disk`, `cleared_drill_surface_z`),
+///    preserving Lean 4 `plungeMarginZ = 0.5mm`.
+/// 2. Smart Deep-Hole Peck Selection (`G73` chip-break vs `G83` full-retract /
+///    Siemens `CYCLE83` `_VARI=0` vs `_VARI=1`).
+/// 3. Dynamic Controller Smoothing (`SmoothingMode.Rough`/`Finish`/`Fine` for
+///    Haas `G187 P1/P2/P3`, Fanuc/M80 `G05.1 Q1/Q0`, Siemens `CYCLE832`, etc.).
+namespace clearnc_core.cycle_opt
+
+/// Maximum vertical air-gap (mm) above `z_cur` before switching from rapid to feed over cleared space.
+pub const LIVE_Z_APPROACH_GAP_MM: f64 = 1.5
+
+/// Minimum vertical safety gap (mm) above `z_cur` matching Lean 4 `plungeMarginZ = 500um`.
+pub const LIVE_Z_MIN_GAP_MM: f64 = 0.5
+
+/// Maximum `depth / dia` aspect ratio eligible for automatic chip-breaking (`G73`).
+pub const CHIP_BREAK_MAX_DEPTH_RATIO: f64 = 4.0
+
+priv fn round4(v: f64) -> f64 {
+    (v * 10000.0).round() / 10000.0
+}
+
+// ============================================================================
+// 1. Live-Z Rapid-to-Feed Approach
+// ============================================================================
+
+/// Vertical rapid-to-feed air gap over already-cleared XY space: `min(clearance_z, 1.5mm)`,
+/// floored at `min(clearance_z, 0.5mm)` so Lean 4 `plungeMarginZ` is always satisfied.
+pub fn live_z_gap(clearance_z: f64) -> f64 {
+    let c = clearance_z.max(0.0)
+    c.min(LIVE_Z_APPROACH_GAP_MM).max(c.min(LIVE_Z_MIN_GAP_MM))
+}
+
+/// Computes the live-Z vertical rapid-to-feed approach height above `z_cur`.
+pub fn live_z_approach(z_cur: f64, z_top: f64, clearance_z: f64, upper_bound_z: f64) -> f64 {
+    let over_cleared = z_cur < z_top - 1e-4 || z_cur < -1e-4
+    let gap = if over_cleared { live_z_gap(clearance_z) } else { clearance_z }
+    round4((z_cur + gap).min(upper_bound_z))
+}
+
+/// Computes the live-Z approach height when XY is already known cleared down to `z_cur`.
+pub fn live_z_cleared_approach(z_cur: f64, clearance_z: f64, upper_bound_z: f64) -> f64 {
+    round4((z_cur + live_z_gap(clearance_z)).min(upper_bound_z))
+}
+
+/// Computes the live-Z drill R-plane height for a hole starting at `eff_z_top`.
+pub fn live_z_drill_r_plane(eff_z_top: f64, clearance_z: f64) -> f64 {
+    if eff_z_top < -1e-4 {
+        round4(eff_z_top + live_z_gap(clearance_z))
+    } else {
+        round4(eff_z_top + clearance_z)
+    }
+}
+
+/// Conservatively queries `rest_stock` to find the deepest Z floor `< z_top - 0.5mm`
+/// where the entire padded disk `(cx, cy, radius + 0.35mm)` is already cleared.
+pub fn cleared_floor_under_disk(
+    rest_stock: clearnc_core.rest_stock2d.RestStock2D,
+    cx: f64,
+    cy: f64,
+    radius: f64,
+    z_top: f64,
+) -> Option<f64> {
+    if rest_stock.records.is_empty() || radius <= 0.05 { return .None }
+    let probe_r = radius + 0.35
+    let cand_zs: Vec<f64> = []
+    for rec in rest_stock.records {
+        if rec.z_bottom >= z_top - 0.5 || rec.z_top < z_top - 0.05 { continue }
+        if cx + probe_r < rec.x_min || cx - probe_r > rec.x_max { continue }
+        if cy + probe_r < rec.y_min || cy - probe_r > rec.y_max { continue }
+        let dup = for z in cand_zs {
+            if (z - rec.z_bottom).abs() < 0.02 { break true }
+        } else {
+            false
+        }
+        if !dup {
+            cand_zs.push(rec.z_bottom)
+        }
+    }
+    if cand_zs.is_empty() { return .None }
+    cand_zs.sort()
+    for z_cand in cand_zs {
+        let z_mid = 0.5 * (z_top + z_cand)
+        let sl_bot = rest_stock.slice_at_z(z_cand, cx - probe_r, cx + probe_r, cy - probe_r, cy + probe_r, 1.0)
+        if sl_bot.is_empty() || sl_bot.uncut_stock_at_cutter(cx, cy, probe_r, 0.04) > 0.0 {
+            continue
+        }
+        let sl_mid = rest_stock.slice_at_z(z_mid, cx - probe_r, cx + probe_r, cy - probe_r, cy + probe_r, 1.0)
+        if sl_mid.is_empty() || sl_mid.uncut_stock_at_cutter(cx, cy, probe_r, 0.04) > 0.0 {
+            continue
+        }
+        return .Some(z_cand)
+    }
+    .None
+}
+
+/// Resolves an effective live-Z surface top for a drilling op when every hole in `pts`
+/// lies inside an already-cleared cavity below `z_top` and above `z_bot`.
+pub fn cleared_drill_surface_z(
+    rest_stock: clearnc_core.rest_stock2d.RestStock2D,
+    pts: [(f64, f64)],
+    hole_dia: f64,
+    z_top: f64,
+    z_bot: f64,
+) -> Option<f64> {
+    if rest_stock.records.is_empty() || pts.is_empty() || hole_dia <= 0.1 { return .None }
+    let hole_r = hole_dia * 0.5
+    let shallowest = std.f64.NEG_INFINITY
+    for pt in pts {
+        let .Some(floor) = cleared_floor_under_disk(rest_stock, pt.0, pt.1, hole_r, z_top) else {
+            return .None
+        }
+        if floor <= z_bot + 0.5 { return .None }
+        if floor > shallowest { shallowest = floor }
+    }
+    if shallowest.is_finite() && shallowest < z_top - 0.5 && shallowest > z_bot + 0.5 {
+        .Some(round4(shallowest))
+    } else {
+        .None
+    }
+}
+
+// ============================================================================
+// 2. Smart Deep-Hole Peck Selection (`G73` vs `G83` / `CYCLE83`)
+// ============================================================================
+
+/// Drilling peck retraction mode.
+@derive(Copy, Eq, Hash, Show)
+pub enum PeckMode {
+    ChipBreak,
+    FullRetract,
+}
+
+pub fn PeckMode.as_str(m: PeckMode) -> str {
+    match m {
+        .ChipBreak => "chip_break",
+        .FullRetract => "full_retract",
+    }
+}
+
+pub fn PeckMode.iso_gcode(m: PeckMode) -> str {
+    match m {
+        .ChipBreak => "G73",
+        .FullRetract => "G83",
+    }
+}
+
+pub fn PeckMode.siemens_cycle83_vari(m: PeckMode) -> u8 {
+    match m {
+        .ChipBreak => 0,
+        .FullRetract => 1,
+    }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch >= 'A' && ch <= 'Z' {
+            b.push_byte(ch + 32)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn parse_peck_mode_str(s: str) -> Option<PeckMode> {
+    match ascii_lower(s.trim()) {
+        "chip_break" => .Some(.ChipBreak),
+        "full_retract" => .Some(.FullRetract),
+        _ => .None,
+    }
+}
+
+pub fn parse_peck_mode_val(val: Option<view clearnc_core.ir.EvalVal>) -> Option<PeckMode> {
+    let .Some(v) = val else { return .None }
+    let .Some(s) = v.as_str() else { return .None }
+    parse_peck_mode_str(s)
+}
+
+/// Returns `true` for gummy, stringy, or work-hardening materials requiring full-retract
+/// chip evacuation (`G83` / `CYCLE83` `_VARI=1`).
+pub fn is_gummy_or_work_hardening_material(material: str) -> bool {
+    let m = ascii_lower(material)
+    m.contains("inconel")
+        || m.contains("monel")
+        || m.contains("hastelloy")
+        || m.contains("waspaloy")
+        || m.contains("nimonic")
+        || m.contains("sus")
+        || m.contains("304")
+        || m.contains("316")
+        || m.contains("17-4")
+        || m.contains("stainless")
+        || m.contains("ss304")
+        || m.contains("ss316")
+        || m.contains("303")
+        || m.contains("410")
+        || m.contains("420")
+        || m.contains("ti-6al-4v")
+        || m.contains("ti6al4v")
+        || m.contains("ti-6")
+        || m.contains("titanium")
+        || m.contains("grade 5")
+        || m.contains("6061")
+        || m.contains("7075")
+        || m.contains("2024")
+        || m.contains("5052")
+        || m.contains("alum")
+        || m.contains("al6061")
+        || m.contains("al7075")
+        || m.contains("copper")
+        || m.contains("c110")
+        || m.contains("acetal")
+        || m.contains("delrin")
+        || m.contains("pom")
+        || m.contains("nylon")
+        || m.contains("peek")
+        || m.contains("uhmw")
+        || m.contains("ptfe")
+        || m.contains("teflon")
+        || m.contains("acrylic")
+        || m.contains("polycarbonate")
+        || m.contains("plastic")
+}
+
+/// Automatically selects `G73` chip-break vs `G83` full-retract peck mode.
+pub fn resolve_peck_mode(
+    explicit: Option<PeckMode>,
+    material: str,
+    depth_mm: f64,
+    drill_dia_mm: f64,
+) -> PeckMode {
+    if explicit is .Some(m) { return m }
+    let dia = drill_dia_mm.max(0.1)
+    let ratio = depth_mm.abs() / dia
+    if ratio > CHIP_BREAK_MAX_DEPTH_RATIO + 1e-6 || is_gummy_or_work_hardening_material(material) {
+        .FullRetract
+    } else {
+        .ChipBreak
+    }
+}
+
+/// Reads the resolved `PeckMode` stored in a `cycle_peck` move's metadata.
+pub fn peck_mode_from_move(mv: clearnc_core.ir.Move) -> PeckMode {
+    if mv.meta.peck_mode is .Some(pm) {
+        if parse_peck_mode_str(pm) is .Some(m) { return m }
+    }
+    .FullRetract
+}
+
+// ============================================================================
+// 3. Dynamic Controller Smoothing (`G187 P1/P2/P3`, `G05.1`, `CYCLE832`, etc.)
+// ============================================================================
+
+/// High-speed contour smoothing intensity level.
+@derive(Copy, Eq, Hash, Show)
+pub enum SmoothingMode {
+    Rough,
+    Finish,
+    Fine,
+}
+
+/// Resolved dialect-native smoothing engagement/cancellation commands.
+@derive(Eq, Show)
+pub struct SmoothingCommands {
+    pub mode: SmoothingMode,
+    pub on_cmd: str,
+    pub off_cmd: str,
+}
+
+/// Builds dialect-native smoothing ON/OFF commands for a requested `SmoothingMode`.
+pub fn dialect_smoothing_commands(
+    machine: clearnc_core.machines.MachineProfile,
+    mode: SmoothingMode,
+) -> SmoothingCommands {
+    let custom_on = machine.options.smoothing_on.clone()
+    let custom_off = machine.options.smoothing_off.clone()
+    match machine.dialect {
+        .HaasNgc => {
+            let off = custom_off ?? "G187 (RESET HAAS SMOOTHING)"
+            let on = match mode {
+                .Rough => "G187 P1 (HAAS SMOOTHING ROUGH)",
+                .Finish => custom_on ?? "G187 P2 (HAAS SMOOTHING MEDIUM)",
+                .Fine => "G187 P3 (HAAS SMOOTHING FINISH)",
+            }
+            SmoothingCommands { mode, on_cmd: on, off_cmd: off }
+        }
+        .Siemens840d => {
+            let off = custom_off ?? "CYCLE832()"
+            let on = match mode {
+                .Rough => "CYCLE832(0.05, _ROUGH, 1)",
+                .Finish | .Fine => custom_on ?? "CYCLE832(0.01, _FINISH, 1)",
+            }
+            SmoothingCommands { mode, on_cmd: on, off_cmd: off }
+        }
+        .MazakEia => SmoothingCommands {
+            mode,
+            on_cmd: custom_on ?? "G05 P2 (MAZAK HIGH-SPEED SMOOTHING ON)",
+            off_cmd: custom_off ?? "G05 P0 (CANCEL HIGH-SPEED SMOOTHING)",
+        },
+        .OkumaOsp => {
+            let off = custom_off ?? "G130 (CANCEL OKUMA SUPER-NURBS)"
+            let on = match mode {
+                .Rough => "G131 F5000. E0.05 J1 (OKUMA SUPER-NURBS ROUGH)",
+                .Finish | .Fine => custom_on ?? "G131 F5000. E0.01 J1 (OKUMA SUPER-NURBS ON)",
+            }
+            SmoothingCommands { mode, on_cmd: on, off_cmd: off }
+        }
+        .BrotherSpeedio => SmoothingCommands {
+            mode,
+            on_cmd: custom_on ?? "M298 L2 (BROTHER HIGH-ACCURACY MODE ON)",
+            off_cmd: custom_off ?? "M299 (CANCEL BROTHER HIGH-ACCURACY MODE)",
+        },
+        _ => SmoothingCommands {
+            mode,
+            on_cmd: custom_on ?? "G05.1 Q1 (AICC HIGH-SPEED SMOOTHING ON)",
+            off_cmd: custom_off ?? "G05.1 Q0 (CANCEL AICC HIGH-SPEED SMOOTHING)",
+        },
+    }
+}
+
+/// Resolves desired controller smoothing mode & ON/OFF commands for a cutting move.
+/// Returns `.None` for precision hole ops (`bore`, `ream`, `drill`, `tap`), `face_mill`,
+/// `edge_break`, and machines without configured smoothing support.
+pub fn desired_smoothing_for_move(
+    mv: clearnc_core.ir.Move,
+    machine: clearnc_core.machines.MachineProfile,
+) -> Option<SmoothingCommands> {
+    let op = mv.op_kind
+    match op {
+        "bore" | "circle_mill" | "ream" | "thread_mill" | "spot_drill" | "drill"
+        | "countersink" | "tap" | "face_mill" | "edge_break" | "chamfer" | "back_chamfer"
+        | "engrave" | "t_slot" | "probe" | "inprocess_probe" | "check_tool" => return .None,
+        _ => {}
+    }
+    if machine.options.smoothing_on.is_none() || machine.options.smoothing_off.is_none() {
+        return .None
+    }
+    let is_adaptive_rough = mv.meta.extra_bool.lookup("adaptive_rough") ?? false
+    if is_adaptive_rough || op == "level_rough" {
+        return .Some(dialect_smoothing_commands(machine, .Rough))
+    }
+    if op == "sampled_5axis" {
+        return .Some(dialect_smoothing_commands(machine, .Fine))
+    }
+    if op == "surface_finish" {
+        return .Some(dialect_smoothing_commands(machine, .Finish))
+    }
+    match op {
+        "profile_outside" | "profile_inside" | "pocket" | "rest_pocket" | "slot" => {
+            if machine.options.smoothing_on is .Some(on_s) {
+                if machine.options.smoothing_off is .Some(off_s) {
+                    return .Some(SmoothingCommands {
+                        mode: .Finish,
+                        on_cmd: on_s.clone(),
+                        off_cmd: off_s.clone(),
+                    })
+                }
+            }
+        }
+        _ => {}
+    }
+    .None
+}

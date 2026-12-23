@@ -1,0 +1,93 @@
+namespace clearnc_core.control_emu
+
+test "eval_macro_expr handles arithmetic, comparisons, trig in degrees, and indirect vars" {
+    let vars: Map<u64, f64> = Map.new()
+    vars.insert(100, 10.0)
+    vars.insert(101, 4.0)
+    vars.insert(102, 100.0)
+
+    let a = eval_macro_expr("[#100 + #101 * 2.5]", vars)?
+    assert (a - 20.0).abs() < 1e-9
+
+    let b = eval_macro_expr("SQRT[#101] + ABS[-3.5]", vars)?
+    assert (b - 5.5).abs() < 1e-9
+
+    let trig = eval_macro_expr("SIN[30.] + COS[60.]", vars)?
+    assert (trig - 1.0).abs() < 1e-6
+
+    let indir = eval_macro_expr("#[#102]", vars)?
+    assert (indir - 10.0).abs() < 1e-9
+
+    let cmp = eval_macro_expr("[#100 GT #101] AND [#101 LE 4.]", vars)?
+    assert (cmp - 1.0).abs() < 1e-9
+}
+
+test "emulate_program unrolls WHILE loop, IF/THEN, GOTO, and inline #var substitution" {
+    let nc = std.text.join(
+        [
+            "O1001",
+            "G21 G17 G90 G54",
+            "#100 = 0.",
+            "#101 = -2.",
+            "WHILE [#100 LT 3.] DO1",
+            "  #102 = [#100 * 10.]",
+            "  G01 X#102 Y5. Z#101 F400.",
+            "  #100 = [#100 + 1.]",
+            "END1",
+            "IF [#100 EQ 3.] THEN #103 = 99.",
+            "IF [#103 NE 99.] GOTO 900",
+            "G00 Z25.",
+            "M30",
+            "N900 #3000 = 1 (SHOULD NOT REACH)",
+        ],
+        "\n",
+    )
+    let res = emulate_program(nc, ControlEmuOptions {})
+    assert res.ok
+    assert res.resolved_gcode.contains("G01 X0. Y5. Z-2. F400.")
+    assert res.resolved_gcode.contains("G01 X10. Y5. Z-2. F400.")
+    assert res.resolved_gcode.contains("G01 X20. Y5. Z-2. F400.")
+    assert res.final_vars.get(103)? == 99.0
+}
+
+test "emulate_program executes M98 L-repeat and G65 parameterized macro calls with local scope" {
+    let nc = std.text.join(
+        [
+            "O1000",
+            "#100 = 0.",
+            "M98 P9001 L2",
+            "G65 P9002 X15. Y25. Z-5.",
+            "M30",
+            "O9001",
+            "#100 = [#100 + 10.]",
+            "G01 X#100 F300.",
+            "M99",
+            "O9002",
+            "G00 X#24 Y#25",
+            "G01 Z#26 F200.",
+            "M99",
+        ],
+        "\n",
+    )
+    let res = emulate_program(nc, ControlEmuOptions {})
+    assert res.ok
+    assert res.resolved_gcode.contains("G01 X10. F300.")
+    assert res.resolved_gcode.contains("G01 X20. F300.")
+    assert res.resolved_gcode.contains("G00 X15. Y25.")
+    assert res.resolved_gcode.contains("G01 Z-5. F200.")
+    assert res.final_vars.get(100)? == 20.0
+}
+
+test "emulate_program fails closed on infinite WHILE loop, #3000 alarm, and missing subprogram" {
+    let inf_nc = "O1001\n#100 = 1.\nWHILE [#100 EQ 1.] DO1\nG01 X1.\nEND1\nM30\n"
+    let r_inf = emulate_program(inf_nc, ControlEmuOptions { max_steps: 50 })
+    assert !r_inf.ok
+
+    let alarm_nc = "O1001\n#3000 = 101\nM30\n"
+    let r_alarm = emulate_program(alarm_nc, ControlEmuOptions {})
+    assert !r_alarm.ok
+
+    let missing_sub = "O1001\nM98 P9999\nM30\n"
+    let r_sub = emulate_program(missing_sub, ControlEmuOptions {})
+    assert !r_sub.ok
+}

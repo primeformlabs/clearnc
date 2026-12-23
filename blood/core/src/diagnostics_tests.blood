@@ -1,0 +1,73 @@
+namespace clearnc_core.diagnostics
+
+test "validation report counts, dedups warnings, and classifies risk tiers" {
+    let report = ValidationReport.new()
+    assert report.ok()
+    assert report.format_human().contains("0 errors and 0 warnings")
+
+    let span = SourceSpan.new(14, 5)
+    report.add_warning(
+        "CNC-M03",
+        "mill_clamp_clearance",
+        "Tool passes close to strap clamp",
+        .Some(span),
+        .Some("Setup 1"),
+        .Some("Face Mill"),
+        .Some("Increase safe Z"),
+    )
+    // Duplicate warning on same line & setup must deduplicate.
+    report.add_warning(
+        "CNC-M03",
+        "mill_clamp_clearance",
+        "Tool passes close to strap clamp",
+        .Some(span),
+        .Some("Setup 1"),
+        .Some("Face Mill"),
+        .Some("Increase safe Z"),
+    )
+    assert report.ok()
+    assert report.warning_count() == 1
+    assert report.diagnostics[0].risk_tier == .Some("high")
+
+    report.add_warning(
+        "CNC-M15",
+        "advisory_finish",
+        "Consider spring pass",
+        .None,
+        .None,
+        .None,
+        .None,
+    )
+    assert report.warning_count() == 2
+    assert report.diagnostics[1].risk_tier == .Some("advisory")
+
+    report.add_error(
+        "CNC-M01",
+        "missing_tool",
+        "Undefined tool 'em10'",
+        .Some(SourceSpan.new(22, 9)),
+        .Some("Setup 1"),
+        .Some("Pocket"),
+        .None,
+    )
+    assert !report.ok()
+    assert report.error_count() == 1
+
+    let human = report.format_human()
+    assert human.contains("FAILED (1 error(s), 2 warning(s))")
+    assert human.contains("[ERROR CNC-M01] (line 22:9) [Setup 1 -> Pocket]: Undefined tool 'em10'")
+    assert human.contains("Hint: Increase safe Z")
+}
+
+test "validation report json round-trip" {
+    let report = ValidationReport.new()
+    report.add_error("CNC-P01", "parse_error", "Unexpected token", .Some(SourceSpan.new(3, 1)), .None, .None, .None)
+    report.attach_last_hierarchy(.Some(1), .Some(2), .Some("1A"))
+    report.attach_last_location(DiagnosticLocation { x: 10.0, y: 20.0, z: -5.0, kind: .Some("pin") })
+
+    let encoded = std.json.encode(report)
+    assert encoded.contains("\"severity\":\"error\"")
+    assert encoded.contains("\"stage_name\":\"1A\"")
+    let decoded = std.json.decode<ValidationReport>(encoded)?
+    assert decoded == report
+}

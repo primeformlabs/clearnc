@@ -1,0 +1,52 @@
+/// Tests for `clearnc_core.pretty` (AST pretty-printing & parse round-trip fidelity).
+namespace clearnc_core.pretty
+
+test "fmt_qty and fmt_str produce canonical ClearNC syntax" {
+    assert fmt_qty(clearnc_core.units.Quantity.mm(12.0)) == "12mm"
+    assert fmt_qty(clearnc_core.units.Quantity.mm(12.25)) == "12.25mm"
+    assert fmt_qty(clearnc_core.units.Quantity.dia(24.5)) == "dia 24.5mm"
+    assert fmt_qty(clearnc_core.units.Quantity.rad(3.0)) == "rad 3mm"
+    assert fmt_qty(clearnc_core.units.Quantity.deg(45.0)) == "45deg"
+    assert fmt_qty(clearnc_core.units.Quantity.rpm(6000.0)) == "6000 rpm"
+    assert fmt_qty(clearnc_core.units.Quantity.surface_speed(180.0)) == "180 m/min"
+    assert fmt_qty(clearnc_core.units.Quantity.mm_min(1200.0)) == "1200 mm/min"
+    assert fmt_qty(clearnc_core.units.Quantity.mm_rev(0.25)) == "0.25 mm/rev"
+    assert fmt_qty(clearnc_core.units.Quantity.mm_tooth(0.05)) == "0.05 mm/tooth"
+    assert fmt_qty(clearnc_core.units.Quantity.percent(50.0)) == "50%"
+    assert fmt_qty(clearnc_core.units.Quantity.count(4.0)) == "4"
+    assert fmt_qty(clearnc_core.units.Quantity.mm(-0.0)) == "0mm"
+
+    assert fmt_str("Hello \"ClearNC\"\nLine2") == "\"Hello \\\"ClearNC\\\"\\nLine2\""
+}
+
+test "format_program round-trips cleanly through parser.parse" {
+    let src = "clearnc v1\nprogram \"Pretty_Roundtrip\" {\n  flavor: mill_3axis\n  units: metric\n  material: \"6061-T6\" (95 HB)\n  author: auto_cam\n}\nparams {\n  w = 80mm\n  h = 50mm\n}\nassert w > 10mm : \"Width must exceed 10mm\"\nstock {\n  form: block\n  size: (100mm, 60mm, 20mm)\n}\ntools {\n  tool em_10 { type: flat_end_mill, dia: 10mm, flutes: 3, flute_len: 25mm, reach: 35mm, center_cutting: true }\n}\ncontour main_pocket {\n  rect center: (0mm, 0mm), size: (w, h), corner_rad: 6mm\n}\nsetup \"Op 1 - Top\" (axis: +Z) {\n  workholding {\n    type: vise\n    jaw_top_z: -12mm\n  }\n  datum {\n    x_zero: center\n    y_zero: center\n    z_zero: top\n    work_offset: \"G54\"\n  }\n  safety {\n    retract_z: 25mm\n    clearance_z: 2mm\n    cut_direction: climb\n  }\n  step \"Rough Pocket\" {\n    apply mirror_x {\n      pocket {\n        tool: em_10\n        boundary: main_pocket\n        z_top: 0mm\n        z_bottom: -8mm\n        step_down: 4mm\n        step_over: 50%\n        speed: 6000 rpm\n        feed: 1200 mm/min\n        coolant: air\n      }\n    }\n  }\n}\n"
+
+    let ast1 = clearnc_core.parser.parse(src)?
+    let formatted1 = format_program(ast1)
+    assert formatted1.contains("clearnc v1")
+    assert formatted1.contains("material: \"6061-T6\" (95 HB)")
+    assert formatted1.contains("apply mirror_x {")
+    assert formatted1.contains("coolant: air")
+
+    // Second round-trip must be idempotent!
+    let ast2 = clearnc_core.parser.parse(formatted1)?
+    let formatted2 = format_program(ast2)
+    assert formatted1 == formatted2
+}
+
+test "format_program handles lathe profiles, macros, loops, and work_plane" {
+    let src = "clearnc v1\nprogram \"Lathe_And_5X\" {\n  flavor: lathe\n  units: metric\n  material: \"4140\"\n  author: engineer\n}\nprofile od_main (side: od) {\n  start dia 20mm, z 0mm\n  line dia 20mm, z -15mm chamfer 1mm\n  arc dia 30mm, z -25mm, rad 5mm cw\n}\nmacro drill_pass(d) {\n  for z in -2mm..-6mm step -2mm {\n    dwell { seconds: 0.5 }\n  }\n}\nsetup \"Op 1\" {\n  step \"Run\" {\n    repeat 2 times as i {\n      drill_pass(5mm)\n    }\n    work_plane \"Face_A\" (tilt_a: 30deg, rotate_c: 90deg) {\n      dwell { seconds: 1 }\n    }\n  }\n}\n"
+
+    let ast1 = clearnc_core.parser.parse(src)?
+    let formatted1 = format_program(ast1)
+    assert formatted1.contains("profile od_main (side: od)")
+    assert formatted1.contains("chamfer 1mm")
+    assert formatted1.contains("macro drill_pass(d)")
+    assert formatted1.contains("repeat 2 times as i")
+    assert formatted1.contains("work_plane \"Face_A\"")
+
+    let ast2 = clearnc_core.parser.parse(formatted1)?
+    let formatted2 = format_program(ast2)
+    assert formatted1 == formatted2
+}

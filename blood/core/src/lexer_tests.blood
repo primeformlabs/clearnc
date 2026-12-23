@@ -1,0 +1,52 @@
+namespace clearnc_core.lexer
+
+test "tokenize strips UTF-8 BOM and skips line and block comments" {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(0xEFu8)
+    b.push_byte(0xBBu8)
+    b.push_byte(0xBFu8)
+    b.push_str("clearnc v1 // line comment\n/* multi\nline */ program \"Demo\"")
+    let src = b.to_str()?
+    let toks = tokenize(src)?
+    assert toks.len() == 5
+    assert toks[0].kind == .Ident && toks[0].value == "clearnc"
+    assert toks[0].span.line == 1 && toks[0].span.column == 1
+    assert toks[1].kind == .Ident && toks[1].value == "v1"
+    assert toks[2].kind == .Ident && toks[2].value == "program"
+    assert toks[2].span.line == 3
+    assert toks[3].kind == .Str && toks[3].value == "Demo"
+    assert toks[4].kind == .Eof
+}
+
+test "tokenize handles numbers, ranges, strings, and operators" {
+    let src = "0..10 1.5..20.5 >= <= == != \"a\\nb\\t\\\"\\\\\""
+    let toks = tokenize(src)?
+    assert toks[0].kind == .Number && toks[0].value == "0"
+    assert toks[1].kind == .DotDot && toks[1].value == ".."
+    assert toks[2].kind == .Number && toks[2].value == "10"
+    assert toks[3].kind == .Number && toks[3].value == "1.5"
+    assert toks[4].kind == .DotDot
+    assert toks[5].kind == .Number && toks[5].value == "20.5"
+    assert toks[6].kind == .Gte
+    assert toks[7].kind == .Lte
+    assert toks[8].kind == .EqEq
+    assert toks[9].kind == .Neq
+    assert toks[10].kind == .Str && toks[10].value == "a\nb\t\"\\"
+}
+
+test "tokenize reports unterminated comment, unterminated string, and bad char" {
+    let bad_comment = try { let _ = tokenize("/* unclosed")?; false } catch {
+        LexError { message, .. } => message.contains("Unterminated block comment")
+    }
+    assert bad_comment
+
+    let bad_str = try { let _ = tokenize("\"unclosed\n")?; false } catch {
+        LexError { message, .. } => message.contains("Unterminated string")
+    }
+    assert bad_str
+
+    let bad_ch = try { let _ = tokenize("@")?; false } catch {
+        LexError { message, .. } => message.contains("Unexpected character")
+    }
+    assert bad_ch
+}

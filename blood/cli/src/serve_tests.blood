@@ -1,0 +1,203 @@
+/// Deterministic `MemFs` unit tests for `clearnc_cli.serve` (HTTP/1.1 Studio router, API routes,
+/// CORS framing, and path-traversal security).
+namespace clearnc_cli.serve
+
+priv fn demo_mill3_source() -> str {
+    """
+clearnc v1
+program "Serve_Demo" {
+  flavor:   mill_3axis
+  units:    metric
+  material: "6061-T6" (95 HB)
+  author:   engineer
+}
+stock { form: block, size: (100mm, 80mm, 20mm) }
+tools {
+  tool em10 { type: flat_end_mill, dia: 10mm, flutes: 3, flute_len: 25mm, reach: 35mm, center_cutting: true }
+}
+setup "Op 1" (axis: +Z) {
+  workholding { type: vise, grip_z: 5mm, jaw_top_z: -15mm }
+  datum { x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+  safety { retract_z: 30mm, clearance_z: 2mm, cut_direction: climb }
+  step "Face" {
+    face_mill {
+      tool: em10, from_z: 1mm, to_z: 0mm, step_down: 1mm, step_over: 60%,
+      speed: 5000 rpm, feed: 1000 mm/min, coolant: flood
+    }
+  }
+}
+"""
+}
+
+priv fn test_dirs() -> ServerDirs {
+    ServerDirs { web_dir: "/web", examples_dir: "/examples" }
+}
+
+priv fn dispatch(
+    method: str,
+    path: str,
+    body: str,
+) -> HttpResponse
+needs { std.sys.Fs, clearnc_core.machines.MachineRegistry } {
+    handle_http_request(
+        HttpRequest { method: method.clone(), path: path.clone(), body: body.clone() },
+        test_dirs(),
+    )
+}
+
+test "HTTP wire framing, percent decoding, and OPTIONS CORS preflight" {
+    assert percent_decode("/app%20v1/index.html") == "/app v1/index.html"
+    assert percent_decode("/%2e%2e/secret.txt") == "/../secret.txt"
+
+    let parsed_opt = parse_http_request(
+        "POST /api/validate HTTP/1.1\r\nHost: localhost\r\nContent-Length: 13\r\n\r\n{\"source\":\"\"}",
+    )
+    let .Some((method, path, body)) = parsed_opt else {
+        assert false
+        return
+    }
+    assert method == "POST"
+    assert path == "/api/validate"
+    assert body == "{\"source\":\"\"}"
+
+    provide { std.sys.MemFs, clearnc_core.machines.BuiltinMachines } {
+        let opt = dispatch("OPTIONS", "/api/compile", "")
+        assert opt.status == 204
+        let wire = opt.to_wire_bytes().to_str() ?? ""
+        assert wire.starts_with("HTTP/1.1 204 No Content\r\n")
+        assert wire.contains("Access-Control-Allow-Origin: *")
+        assert wire.contains("X-ClearNC-Server: 1")
+    }
+}
+
+test "GET /api/health, /api/schema, /api/machines, and /api/examples via MemFs" {
+    provide { std.sys.MemFs, clearnc_core.machines.BuiltinMachines } {
+        std.sys.Fs.make_dir_all("/examples")?
+        std.sys.write_text("/examples/demo_mill3.cnc", demo_mill3_source())?
+        std.sys.write_text("/examples/readme.txt", "ignore non-cnc files")?
+
+        let health = dispatch("GET", "/api/health", "")
+        assert health.status == 200
+        assert health.body.contains("\"ok\":true")
+        assert health.body.contains("clearnc-blood")
+
+        let schema = dispatch("GET", "/api/schema", "")
+        assert schema.status == 200
+        assert schema.body.contains("\"spec_version\":\"v1\"")
+        assert schema.body.contains("\"trunnion_ab\"")
+
+        let machines = dispatch("GET", "/api/machines", "")
+        assert machines.status == 200
+        assert machines.body.contains("\"mitsubishi_m80\"")
+        assert machines.body.contains("\"haas_vf_tr160_2\"")
+
+        let examples = dispatch("GET", "/api/examples", "")
+        assert examples.status == 200
+        assert examples.body.contains("\"id\":\"demo_mill3\"")
+        assert examples.body.contains("\"name\":\"Serve_Demo\"")
+        assert examples.body.contains("\"flavor\":\"mill_3axis\"")
+        assert !examples.body.contains("readme.txt")
+    }
+}
+
+test "POST /api/validate, /api/compile, /api/simulate, /api/certify, /api/verify-nc, and /api/setup-card" {
+    provide { std.sys.MemFs, clearnc_core.machines.BuiltinMachines } {
+        let req_body = std.json.encode(CompileApiRequest {
+            source: demo_mill3_source(),
+            controller: .Some("mitsubishi_m80"),
+            optimize_tool_changes: true,
+        })
+
+        let val = dispatch("POST", "/api/validate", req_body)
+        assert val.status == 200
+        assert val.body.contains("\"ok\":true")
+        assert val.body.contains("\"program_name\":\"Serve_Demo\"")
+
+        let comp = dispatch("POST", "/api/compile", req_body)
+        assert comp.status == 200
+        assert comp.body.contains("\"ok\":true")
+        assert comp.body.contains("\"controller\":\"mitsubishi_m80\"")
+        assert comp.body.contains("G52 X0. Y0. Z0.")
+
+        let sim = dispatch("POST", "/api/simulate", req_body)
+        assert sim.status == 200
+        assert sim.body.contains("\"ok\":true")
+
+        let cert_src = dispatch("POST", "/api/certify", req_body)
+        assert cert_src.status == 200
+        assert cert_src.body.contains("\"ok\":true")
+        assert cert_src.body.contains("\"certified\":true")
+
+        // Raw G-code /api/certify and /api/verify-nc
+        let raw_nc = "O1001 (RAW)\nG21 G17 G40 G49 G80 G90 G94\nG52 X0. Y0. Z0.\nG54\nG91 G28 Z0.\nG90\nT01 M06\nS3000 M03\nG00 X0. Y0.\nG00 G43 H01 Z25.\nM08\nG00 Z2.\nG01 Z-1. F500.\nG00 Z25.\nM09\nM05\nG91 G28 Z0.\nG90\nG52 X0. Y0. Z0.\nM30\n"
+        let raw_cert_req = std.json.encode(CertifyApiRequest {
+            gcode: .Some(raw_nc.clone()),
+            controller: .Some("mitsubishi_m80"),
+        })
+        let cert_raw = dispatch("POST", "/api/certify", raw_cert_req)
+        assert cert_raw.status == 200
+        assert cert_raw.body.contains("\"certified\":true")
+
+        let vnc_req = std.json.encode(clearnc_core.gcode_verify_external.ExternalNcVerifyRequest {
+            gcode: raw_nc,
+            controller: "mitsubishi_m80",
+            flavor: "mill_3axis",
+        })
+        let vnc = dispatch("POST", "/api/verify-nc", vnc_req)
+        assert vnc.status == 200
+        assert vnc.body.contains("\"ok\":true")
+
+        // Setup card in json and markdown formats
+        let sc_md_req = std.json.encode(SetupCardApiRequest {
+            source: demo_mill3_source(),
+            controller: .Some("haas_vf2ss"),
+            format: "md",
+        })
+        let sc_md = dispatch("POST", "/api/setup-card", sc_md_req)
+        assert sc_md.status == 200
+        assert sc_md.content_type.starts_with("text/markdown")
+        assert sc_md.body.contains("Serve_Demo")
+
+        // Invalid JSON -> 400, unknown API -> 404, unsupported method -> 405
+        assert dispatch("POST", "/api/compile", "{bad json").status == 400
+        assert dispatch("GET", "/api/does_not_exist", "").status == 404
+        assert dispatch("DELETE", "/api/health", "").status == 405
+    }
+}
+
+test "static file serving and path-traversal protection via MemFs" {
+    provide { std.sys.MemFs, clearnc_core.machines.BuiltinMachines } {
+        std.sys.Fs.make_dir_all("/web/assets")?
+        std.sys.write_text("/web/index.html", "<html>ClearNC Blood Studio</html>")?
+        std.sys.write_text("/web/assets/app.js", "console.log('clearnc');")?
+        std.sys.write_text("/secret.txt", "TOP_SECRET")?
+
+        let root = dispatch("GET", "/", "")
+        assert root.status == 200
+        assert root.content_type == "text/html; charset=utf-8"
+        assert root.body.contains("ClearNC Blood Studio")
+
+        let js = dispatch("GET", "/assets/app.js?v=123", "")
+        assert js.status == 200
+        assert js.content_type == "application/javascript; charset=utf-8"
+        assert js.body.contains("clearnc")
+
+        let missing = dispatch("GET", "/missing.css", "")
+        assert missing.status == 404
+
+        // Path traversal attacks must all be blocked with 403 Forbidden!
+        let t1 = dispatch("GET", "/../secret.txt", "")
+        assert t1.status == 403
+        assert !t1.body.contains("TOP_SECRET")
+
+        let t2 = dispatch("GET", "/%2e%2e/secret.txt", "")
+        assert t2.status == 403
+        assert !t2.body.contains("TOP_SECRET")
+
+        let t3 = dispatch("GET", "/assets/../../secret.txt", "")
+        assert t3.status == 403
+
+        let t4 = dispatch("GET", "/..\\secret.txt", "")
+        assert t4.status == 403
+    }
+}
