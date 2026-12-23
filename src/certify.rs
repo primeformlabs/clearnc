@@ -1147,19 +1147,24 @@ fn build_mill5_envelope(
         let aa = !((arch == "trunnion_bc" || arch == "head_table_bc")
             && m.kinematics.a_limits_deg.is_none());
         let ab = !(arch == "trunnion_ac" && m.kinematics.b_limits_deg.is_none());
-        (aa, ab, true)
+        let ac = !(arch == "trunnion_ab" && m.kinematics.c_limits_deg.is_none());
+        (aa, ab, ac)
     } else {
         (true, true, true)
     };
+    let is_trunnion_ab = machine.is_some_and(|m| m.kinematics.archetype == "trunnion_ab");
     let use_machine_rot_limits = machine.is_some_and(|m| {
-        m.kinematics.archetype == "trunnion_bc" || m.options.remap_rotary_to_limits
+        matches!(m.kinematics.archetype.as_str(), "trunnion_bc" | "trunnion_ab")
+            || m.options.remap_rotary_to_limits
     });
     let (a_lim, b_lim, c_lim) = if use_machine_rot_limits {
         let k = &machine.unwrap().kinematics;
         (
             k.a_limits_deg.map(|[lo, hi]| (lo, hi)).unwrap_or((0.0, 0.0)),
             k.b_limits_deg.map(|[lo, hi]| (lo, hi)).unwrap_or((0.0, 0.0)),
-            k.c_limits_deg.map(|[lo, hi]| (lo, hi)).unwrap_or((-360.0, 360.0)),
+            k.c_limits_deg
+                .map(|[lo, hi]| (lo, hi))
+                .unwrap_or(if is_trunnion_ab { (0.0, 0.0) } else { (-360.0, 360.0) }),
         )
     } else {
         (
@@ -2219,7 +2224,7 @@ const ALLOWED_MILL3_G: &[i64] = &[
 ];
 const ALLOWED_MILL3_G_SUB: &[(i64, i64)] = &[(5, 1), (38, 2), (54, 1)];
 const ALLOWED_MILL3_M: &[i64] = &[
-    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 19, 29, 30, 50, 51, 53, 88, 89,
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 19, 29, 30, 50, 51, 53, 83, 84, 88, 89,
 ];
 
 const ALLOWED_MILL5_G: &[i64] = &[
@@ -2231,8 +2236,8 @@ const ALLOWED_MILL5_G_SUB: &[(i64, i64)] = &[
     (5, 1), (38, 2), (43, 4), (43, 5), (53, 1), (54, 1), (68, 2),
 ];
 const ALLOWED_MILL5_M: &[i64] = &[
-    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 19, 29, 30, 50, 51, 53, 73, 80, 84, 88, 89, 146,
-    147, 150, 151, 248, 249, 298, 299,
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 19, 29, 30, 50, 51, 53, 73, 80, 83, 84, 88, 89,
+    146, 147, 150, 151, 248, 249, 298, 299,
 ];
 
 const ALLOWED_MILLTURN_G: &[i64] = &[

@@ -189,7 +189,7 @@ def allowedMill5GSub : List (Int × Int) :=
 
 /-- Fail-closed whitelist of recognized 5-axis milling M-codes (excludes `M98`/`M99` subprograms). -/
 def allowedMill5M : List Int :=
-  [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 19, 29, 30, 50, 51, 53, 73, 80, 84, 88, 89,
+  [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 19, 29, 30, 50, 51, 53, 73, 80, 83, 84, 88, 89,
    146, 147, 150, 151, 248, 249, 298, 299]
 
 def Mill5Block.hasG (b : Mill5Block) (code : Int) : Bool :=

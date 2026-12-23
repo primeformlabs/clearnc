@@ -895,3 +895,254 @@ setup "Op 1 - Slot Live-Z & Probe Cancel" (axis: +Z) {
     }
 }
 
+#[test]
+fn haas_and_iso_air_and_mist_coolant_with_lean4_certification() {
+    let src = r#"
+clearnc v1
+
+program "Air_And_Mist_Coolant_Check" {
+  flavor:   mill_3axis
+  units:    metric
+  material: "6061-T6"
+  author:   test
+}
+
+stock {
+  form: block
+  size: (100mm, 70mm, 25mm)
+}
+
+tools {
+  tool em_10 { type: flat_end_mill, dia: 10mm, flutes: 3, flute_len: 22mm, reach: 36mm, center_cutting: true }
+  tool em_6  { type: flat_end_mill, dia: 6mm,  flutes: 3, flute_len: 18mm, reach: 34mm, center_cutting: true }
+}
+
+contour pkt_outer {
+  rect center: (0mm, 0mm), size: (50mm, 34mm), corner_rad: 6mm
+}
+
+contour pkt_inner {
+  circle center: (0mm, 0mm), dia: 16mm
+}
+
+setup "Op 1 - Air, Mist, and Flood Coolant" (axis: +Z) {
+  workholding {
+    type:      vise
+    grip_z:    5mm
+    jaw_top_z: -20mm
+  }
+
+  datum {
+    x_zero: stock_center
+    y_zero: stock_center
+    z_zero: finished_top_face
+  }
+
+  safety {
+    retract_z:     30mm
+    clearance_z:   2mm
+    cut_direction: climb
+  }
+
+  step "Rough pocket with air blast" {
+    pocket {
+      tool:      em_10
+      boundary:  pkt_outer
+      z_top:     0mm
+      z_bottom:  -4mm
+      step_down: 4mm
+      step_over: 50%
+      speed:     9000 rpm
+      feed:      1500 mm/min
+      coolant:   air
+    }
+  }
+
+  step "Finish inner pocket with mist coolant" {
+    pocket {
+      tool:      em_6
+      boundary:  pkt_inner
+      z_top:     -4mm
+      z_bottom:  -8mm
+      step_down: 4mm
+      step_over: 45%
+      speed:     10000 rpm
+      feed:      1100 mm/min
+      coolant:   mist
+    }
+  }
+
+  step "Finish deeper pocket with flood coolant" {
+    pocket {
+      tool:      em_6
+      boundary:  pkt_inner
+      z_top:     -8mm
+      z_bottom:  -11mm
+      step_down: 3mm
+      step_over: 45%
+      speed:     10000 rpm
+      feed:      1000 mm/min
+      coolant:   flood
+    }
+  }
+}
+"#;
+
+    for haas_ctrl in ["haas_vf2", "haas_vf2ss"] {
+        let res = compile_program_full(src, Some(haas_ctrl), None, None, Some(true), Some("standard"));
+        assert!(res.ok, "{haas_ctrl} compile failed:\n{}", res.validation.format_human());
+        let gcv = res.gcode_verification.as_ref().unwrap();
+        assert!(gcv.ok && gcv.sim_collisions_total == 0, "{haas_ctrl} gcode_verify failed: {:?}", gcv.issues);
+
+        let nc = extract_setup1(res.gcode.as_ref().unwrap());
+        assert!(nc.contains("M83 (AIR BLAST ON)"), "{haas_ctrl} must emit M83 for coolant: air:\n{nc}");
+        assert!(nc.contains("M84 (AIR BLAST OFF)"), "{haas_ctrl} must emit M84 to cancel air blast:\n{nc}");
+        assert!(nc.contains("M07 (MIST COOLANT ON)"), "{haas_ctrl} must emit M07 for coolant: mist:\n{nc}");
+        assert!(nc.contains("M08"), "{haas_ctrl} must emit M08 for flood step:\n{nc}");
+
+        // Ensure M08 is NOT emitted before M84 (air blast step)
+        let before_m84 = nc.split("M84 (AIR BLAST OFF)").next().unwrap_or("");
+        assert!(!before_m84.contains("M08"), "{haas_ctrl} must not emit M08 during coolant: air step:\n{before_m84}");
+
+        assert_lean4_certified(src, haas_ctrl, None);
+    }
+
+    // Standard ISO / Fanuc controller without dedicated air M-codes falls back to M07/M09
+    let res_fanuc = compile_program_full(src, Some("fanuc_mill"), None, None, Some(true), Some("standard"));
+    assert!(res_fanuc.ok, "fanuc_mill compile failed:\n{}", res_fanuc.validation.format_human());
+    let gcv_f = res_fanuc.gcode_verification.as_ref().unwrap();
+    assert!(gcv_f.ok && gcv_f.sim_collisions_total == 0, "fanuc_mill gcode_verify failed: {:?}", gcv_f.issues);
+    let nc_f = extract_setup1(res_fanuc.gcode.as_ref().unwrap());
+    assert!(nc_f.contains("M07 (AIR BLAST ON)"), "fanuc_mill must emit ISO M07 for coolant: air:\n{nc_f}");
+    assert!(nc_f.contains("M07 (MIST COOLANT ON)"), "fanuc_mill must emit ISO M07 for coolant: mist:\n{nc_f}");
+    assert!(!nc_f.contains("M83") && !nc_f.contains("M84"), "fanuc_mill must not emit Haas M83/M84:\n{nc_f}");
+    assert_lean4_certified(src, "fanuc_mill", None);
+}
+
+#[test]
+fn haas_5axis_dynamic_g187_p1_p2_p3_and_air_coolant_with_lean4_certification() {
+    let src = r#"
+clearnc v1
+
+program "Haas_5Axis_G187_And_Air" {
+  flavor:   mill_5axis
+  units:    metric
+  material: "7075-T6"
+  author:   test
+}
+
+machine {
+  kinematics:           trunnion_bc
+  a_limits:             -110deg..110deg
+  b_limits:             -35deg..120deg
+  c_limits:             -360deg..360deg
+  clearance_sphere_rad: 135mm
+}
+
+stock {
+  form: block
+  size: (90mm, 70mm, 45mm)
+}
+
+tools {
+  tool em8 { type: flat_end_mill, dia: 8mm, flutes: 3, flute_len: 20mm, reach: 38mm, shank_dia: 8mm, holder_dia: 32mm, holder_len: 42mm, gauge_len: 90mm, center_cutting: true }
+  tool bm8 { type: ball_end_mill, dia: 8mm, flutes: 2, flute_len: 18mm, reach: 40mm, shank_dia: 8mm, holder_dia: 32mm, holder_len: 42mm, gauge_len: 92mm, center_cutting: true }
+}
+
+contour pkt_rough {
+  rect center: (0mm, 0mm), size: (36mm, 24mm), corner_rad: 5mm
+}
+
+contour pkt_finish {
+  circle center: (0mm, 0mm), dia: 18mm
+}
+
+setup "Op 1 - 5-Axis Dynamic G187 & Air Blast" (axis: +Z) {
+  workholding {
+    type:       five_axis_vise
+    grip_z:     -38mm
+    vise_top_z: -38mm
+  }
+
+  datum {
+    work_offset: "G54"
+    x_zero:      stock_center
+    y_zero:      stock_center
+    z_zero:      stock_top
+  }
+
+  safety {
+    retract_z:            30mm
+    clearance_z:          2mm
+    clearance_sphere_rad: 135mm
+    cut_direction:        climb
+  }
+
+  step "Adaptive rough pocket with air blast (G187 P1 + M83)" {
+    pocket {
+      tool:           em8
+      boundary:       pkt_rough
+      strategy:       adaptive
+      max_engagement: 20%
+      z_top:          0mm
+      z_bottom:       -4mm
+      step_down:      4mm
+      entry:          helix(dia: 6mm, ramp: 3deg)
+      speed:          11000 rpm
+      feed:           1800 mm/min
+      coolant:        air
+    }
+  }
+
+  step "Standard 2D pocket with mist coolant (G187 P2 + M07)" {
+    pocket {
+      tool:      em8
+      boundary:  pkt_finish
+      z_top:     -4mm
+      z_bottom:  -8mm
+      step_down: 4mm
+      entry:     helix
+      speed:     11000 rpm
+      feed:      1200 mm/min
+      coolant:   mist
+    }
+  }
+
+  step "Simultaneous 5-axis RTCP finish pass (G187 P3 + M83)" {
+    sampled_5axis {
+      tool:      bm8
+      rtcp:      true
+      feed_mode: inverse_time
+      speed:     12000 rpm
+      feed:      900 mm/min
+      coolant:   air
+      moves: [
+        rapid(x: -15mm, y: 0mm, z: 18mm, b: 10deg, c: 0deg),
+        line (x: -15mm, y: 0mm, z: -1mm, b: 10deg, c: 0deg,  feed: 600 mm/min),
+        line (x:   0mm, y: 0mm, z: -1mm, b: 15deg, c: 15deg, feed: 900 mm/min),
+        line (x:  15mm, y: 0mm, z: -1mm, b: 10deg, c: 30deg, feed: 900 mm/min)
+      ]
+    }
+  }
+}
+"#;
+
+    let res = compile_program_full(src, Some("haas_umc750ss"), None, None, Some(true), Some("standard"));
+    assert!(res.ok, "haas_umc750ss compile failed:\n{}", res.validation.format_human());
+    let gcv = res.gcode_verification.as_ref().unwrap();
+    assert!(gcv.ok && gcv.sim_collisions_total == 0, "haas_umc750ss gcode_verify failed: {:?}", gcv.issues);
+
+    let nc = extract_setup1(res.gcode.as_ref().unwrap());
+    assert!(nc.contains("G187 P1"), "haas_umc750ss must emit G187 P1 for adaptive rough:\n{nc}");
+    assert!(nc.contains("G187 P2"), "haas_umc750ss must emit G187 P2 for 2D pocket:\n{nc}");
+    assert!(nc.contains("G187 P3"), "haas_umc750ss must emit G187 P3 for simultaneous sampled_5axis:\n{nc}");
+    assert!(nc.contains("G187 (RESET HAAS SMOOTHING)"), "haas_umc750ss must cancel G187 cleanly:\n{nc}");
+    assert!(nc.contains("M83 (AIR BLAST ON)"), "haas_umc750ss must emit M83 for coolant: air:\n{nc}");
+    assert!(nc.contains("M84 (AIR BLAST OFF)"), "haas_umc750ss must emit M84 to cancel air blast:\n{nc}");
+    assert!(nc.contains("M07 (MIST COOLANT ON)"), "haas_umc750ss must emit M07 for coolant: mist:\n{nc}");
+    assert!(!nc.contains("M08"), "haas_umc750ss program without flood must not emit M08:\n{nc}");
+
+    assert_lean4_certified(src, "haas_umc750ss", None);
+}
+
+

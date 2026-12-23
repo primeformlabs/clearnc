@@ -19,6 +19,7 @@ pub const KNOWN_ARCHETYPES: &[&str] = &[
     "vmc_3axis",
     "trunnion_ac",
     "trunnion_bc",
+    "trunnion_ab",
     "head_table_bc",
     "lathe_2axis",
     "integrex_mill_turn_bc",
@@ -352,6 +353,10 @@ pub struct MachineOptions {
     pub tsc_on_mcode: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tsc_off_mcode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub air_on_mcode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub air_off_mcode: Option<String>,
     pub rigid_tap_style: RigidTapStyle,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rotary_unclamp_mcode: Option<String>,
@@ -437,6 +442,8 @@ impl Default for MachineOptions {
             smoothing_off: None,
             tsc_on_mcode: None,
             tsc_off_mcode: None,
+            air_on_mcode: None,
+            air_off_mcode: None,
             rigid_tap_style: RigidTapStyle::FanucM29,
             rotary_unclamp_mcode: None,
             rotary_clamp_mcode: None,
@@ -801,6 +808,12 @@ pub fn validate_machine_profile(p: &MachineProfile) -> Result<(), Vec<String>> {
             p.id
         ));
     }
+    if p.options.air_on_mcode.is_some() != p.options.air_off_mcode.is_some() {
+        errs.push(format!(
+            "machine '{}' must pair air_on_mcode and air_off_mcode together for safe cancellation",
+            p.id
+        ));
+    }
     if p.options.rotary_unclamp_mcode.is_some() != p.options.rotary_clamp_mcode.is_some() {
         errs.push(format!(
             "machine '{}' must pair rotary_unclamp_mcode and rotary_clamp_mcode together",
@@ -911,6 +924,14 @@ pub fn validate_machine_profile(p: &MachineProfile) -> Result<(), Vec<String>> {
                 if p.kinematics.b_limits_deg.is_none() || p.kinematics.c_limits_deg.is_none() {
                     errs.push(format!(
                         "machine '{}' ({}) must declare both b_limits_deg and c_limits_deg",
+                        p.id, p.kinematics.archetype
+                    ));
+                }
+            }
+            "trunnion_ab" => {
+                if p.kinematics.a_limits_deg.is_none() || p.kinematics.b_limits_deg.is_none() {
+                    errs.push(format!(
+                        "machine '{}' ({}) must declare both a_limits_deg and b_limits_deg",
                         p.id, p.kinematics.archetype
                     ));
                 }

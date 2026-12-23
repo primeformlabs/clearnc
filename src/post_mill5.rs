@@ -92,7 +92,11 @@ fn best_c_in_limits(c_raw: f64, prev_c: Option<f64>, c_lim: [f64; 2]) -> f64 {
 }
 
 fn effective_c_limits(mv: &crate::motion::Move, machine: &MachineProfile) -> [f64; 2] {
-    let mach_lim = machine.kinematics.c_limits_deg.unwrap_or([-360.0, 360.0]);
+    let mach_lim = if machine.kinematics.archetype == "trunnion_ab" {
+        machine.kinematics.b_limits_deg.unwrap_or([-360.0, 360.0])
+    } else {
+        machine.kinematics.c_limits_deg.unwrap_or([-360.0, 360.0])
+    };
     if let Some(arr) = mv.meta["c_limits_deg"].as_array() {
         if arr.len() == 2 {
             if let (Some(lo), Some(hi)) = (arr[0].as_f64(), arr[1].as_f64()) {
@@ -121,7 +125,7 @@ pub(crate) struct SolvedRotaryPlane {
 /// along with the exact in-plane rotation `(cos_t, sin_t)` preserving global geometry to `< 1e-12 mm`.
 ///
 /// **Golden Lock Contract:** Callers MUST gate this strictly behind
-/// `machine.kinematics.archetype == "trunnion_bc" || machine.options.remap_rotary_to_limits`
+/// `machine.kinematics.archetype == "trunnion_bc" || machine.kinematics.archetype == "trunnion_ab" || machine.options.remap_rotary_to_limits`
 /// so legacy `trunnion_ac` machines remain 100% byte-for-byte identical.
 #[cfg(test)]
 pub(crate) fn solve_rotary_for_machine(
@@ -131,7 +135,11 @@ pub(crate) fn solve_rotary_for_machine(
     c_deg: f64,
     prev_c: Option<f64>,
 ) -> SolvedRotaryPlane {
-    let c_lim = machine.kinematics.c_limits_deg.unwrap_or([-360.0, 360.0]);
+    let c_lim = if machine.kinematics.archetype == "trunnion_ab" {
+        machine.kinematics.b_limits_deg.unwrap_or([-360.0, 360.0])
+    } else {
+        machine.kinematics.c_limits_deg.unwrap_or([-360.0, 360.0])
+    };
     solve_rotary_for_machine_with_c_limits(machine, a_deg, b_deg, c_deg, prev_c, c_lim)
 }
 
@@ -363,11 +371,24 @@ fn emit_mill5_safe_restart_header(
     is_okuma: bool,
     is_m80: bool,
     is_trunnion_bc: bool,
+    is_trunnion_ab: bool,
     unclamp_b: &str,
     clamp_b: &str,
     unclamp_c: Option<&str>,
     clamp_c: Option<&str>,
 ) {
+    let rot_zero = if is_trunnion_bc {
+        "G00 B0. C0."
+    } else if is_trunnion_ab {
+        "G00 A0. B0."
+    } else {
+        "G00 A0. C0."
+    };
+    let (haas_ax1, haas_ax2) = if is_trunnion_ab {
+        ("A-AXIS", "B-AXIS")
+    } else {
+        ("B-AXIS", "C-AXIS")
+    };
     let n = *n_block;
     *n_block += 100;
     let step_lbl_raw = if step_index > 0 {
@@ -396,11 +417,7 @@ fn emit_mill5_safe_restart_header(
         lines.push("CYCLE800()".into());
         lines.push("M05".into());
         lines.push("SUPA G00 Z0. D0".into());
-        if is_trunnion_bc {
-            lines.push("G00 B0. C0.".into());
-        } else {
-            lines.push("G00 A0. C0.".into());
-        }
+        lines.push(rot_zero.into());
         lines.push(format!("M01 ; OPTIONAL STOP - SAFE RESTART N{n}"));
     } else if is_haas {
         lines.push(format!("({banner})"));
@@ -409,18 +426,14 @@ fn emit_mill5_safe_restart_header(
         lines.push(wo.to_string());
         lines.push("M05".into());
         lines.push("G53 G00 Z0.".into());
-        lines.push(format!("{unclamp_b} (UNCLAMP B-AXIS BRAKE)"));
+        lines.push(format!("{unclamp_b} (UNCLAMP {haas_ax1} BRAKE)"));
         if let Some(uc) = unclamp_c {
-            lines.push(format!("{uc} (UNCLAMP C-AXIS BRAKE)"));
+            lines.push(format!("{uc} (UNCLAMP {haas_ax2} BRAKE)"));
         }
-        if is_trunnion_bc {
-            lines.push("G00 B0. C0.".into());
-        } else {
-            lines.push("G00 A0. C0.".into());
-        }
-        lines.push(format!("{clamp_b} (CLAMP B-AXIS BRAKE)"));
+        lines.push(rot_zero.into());
+        lines.push(format!("{clamp_b} (CLAMP {haas_ax1} BRAKE)"));
         if let Some(cc) = clamp_c {
-            lines.push(format!("{cc} (CLAMP C-AXIS BRAKE)"));
+            lines.push(format!("{cc} (CLAMP {haas_ax2} BRAKE)"));
         }
         lines.push(format!("M01 (OPTIONAL STOP - SAFE RESTART N{n})"));
     } else if is_okuma {
@@ -432,11 +445,7 @@ fn emit_mill5_safe_restart_header(
         lines.push("CALL OO88 (CANCEL 3D COORDINATE CONVERSION)".into());
         lines.push("M05".into());
         lines.push("G30 P1".into());
-        if is_trunnion_bc {
-            lines.push("G00 B0. C0.".into());
-        } else {
-            lines.push("G00 A0. C0.".into());
-        }
+        lines.push(rot_zero.into());
         lines.push(format!("M01 (OPTIONAL STOP - SAFE RESTART N{n})"));
     } else {
         lines.push(format!("({banner})"));
@@ -450,11 +459,7 @@ fn emit_mill5_safe_restart_header(
         lines.push("G91 G28 Z0.".into());
         lines.push("G90".into());
         lines.push(format!("{unclamp_b} (UNCLAMP ROTARY BRAKES)"));
-        if is_trunnion_bc {
-            lines.push("G00 B0. C0.".into());
-        } else {
-            lines.push("G00 A0. C0.".into());
-        }
+        lines.push(rot_zero.into());
         lines.push(format!("{clamp_b} (CLAMP ROTARY BRAKES)"));
         lines.push(format!("M01 (OPTIONAL STOP - SAFE RESTART N{n})"));
     }
@@ -498,11 +503,24 @@ pub fn post_mill5_with_options(
     let is_okuma = machine.dialect == ControllerDialect::OkumaOsp;
     let is_m80 = machine.options.emit_g52_reset;
     let is_trunnion_bc = machine.kinematics.archetype == "trunnion_bc";
-    let use_rotary_solver = is_trunnion_bc || machine.options.remap_rotary_to_limits;
-    let smooth_on = machine.options.smoothing_on.as_deref();
-    let smooth_off = machine.options.smoothing_off.as_deref();
+    let is_trunnion_ab = machine.kinematics.archetype == "trunnion_ab";
+    let use_rotary_solver = is_trunnion_bc || is_trunnion_ab || machine.options.remap_rotary_to_limits;
+    let rot_zero_cmd = if is_trunnion_bc {
+        "G00 B0. C0."
+    } else if is_trunnion_ab {
+        "G00 A0. B0."
+    } else {
+        "G00 A0. C0."
+    };
+    let (haas_ax1, haas_ax2) = if is_trunnion_ab {
+        ("A-AXIS", "B-AXIS")
+    } else {
+        ("B-AXIS", "C-AXIS")
+    };
     let tsc_on = machine.options.tsc_on_mcode.as_deref();
     let tsc_off = machine.options.tsc_off_mcode.as_deref();
+    let air_on = machine.options.air_on_mcode.as_deref();
+    let air_off = machine.options.air_off_mcode.as_deref();
     let prestage_next = machine.options.prestage_next_tool;
     let unclamp_b = machine
         .options
@@ -652,8 +670,10 @@ pub fn post_mill5_with_options(
         let mut rtcp_active = false;
         let mut g93_active = false;
         let mut canned_active = false;
-        let mut smoothing_active = false;
+        let mut smoothing_active: Option<crate::cycle_opt::SmoothingCommands> = None;
         let mut tsc_active = false;
+        let mut air_active = false;
+        let mut mist_active = false;
         let mut active_rpm: i64 = 6000;
         let mut active_spindle_dir: &'static str = "M03";
         let mut spindle_running = false;
@@ -693,14 +713,35 @@ pub fn post_mill5_with_options(
             }
         };
 
-        let cancel_smoothing = |lines: &mut Vec<String>, smoothing_active: &mut bool| {
-            if *smoothing_active {
-                if let Some(off) = smooth_off {
-                    lines.push(off.into());
+        let cancel_smoothing =
+            |lines: &mut Vec<String>,
+             smoothing_active: &mut Option<crate::cycle_opt::SmoothingCommands>| {
+                if let Some(prev_sm) = smoothing_active.take() {
+                    lines.push(prev_sm.off_cmd);
                 }
-                *smoothing_active = false;
-            }
-        };
+            };
+        let sync_smoothing =
+            |lines: &mut Vec<String>,
+             smoothing_active: &mut Option<crate::cycle_opt::SmoothingCommands>,
+             mv: &crate::motion::Move| {
+                let desired_sm = crate::cycle_opt::desired_smoothing_for_move(mv, &machine);
+                match (&*smoothing_active, desired_sm) {
+                    (Some(_), None) => {
+                        if let Some(prev_sm) = smoothing_active.take() {
+                            lines.push(prev_sm.off_cmd);
+                        }
+                    }
+                    (None, Some(cmd)) => {
+                        lines.push(cmd.on_cmd.clone());
+                        *smoothing_active = Some(cmd);
+                    }
+                    (Some(cur), Some(cmd)) if cur.on_cmd != cmd.on_cmd => {
+                        lines.push(cmd.on_cmd.clone());
+                        *smoothing_active = Some(cmd);
+                    }
+                    _ => {}
+                }
+            };
 
         for (mv_idx, mv) in setup.moves.iter().enumerate() {
             if cur_step_idx != Some(mv.step_index) {
@@ -786,6 +827,15 @@ pub fn post_mill5_with_options(
                         active_xform = ActivePlaneTransform::identity();
                     }
                     if is_siemens {
+                        if air_active {
+                            if let Some(off) = air_off {
+                                if off != "M09" {
+                                    lines.push(format!("{off} ; AIR BLAST OFF"));
+                                }
+                            }
+                            air_active = false;
+                        }
+                        mist_active = false;
                         if emit_safe_restart {
                             emit_mill5_safe_restart_header(
                                 &mut lines,
@@ -801,6 +851,7 @@ pub fn post_mill5_with_options(
                                 false,
                                 is_m80,
                                 is_trunnion_bc,
+                                is_trunnion_ab,
                                 unclamp_b,
                                 clamp_b,
                                 unclamp_c,
@@ -826,6 +877,15 @@ pub fn post_mill5_with_options(
                             }
                             tsc_active = false;
                         }
+                        if air_active {
+                            if let Some(off) = air_off {
+                                if off != "M09" {
+                                    lines.push(format!("{off} (AIR BLAST OFF)"));
+                                }
+                            }
+                            air_active = false;
+                        }
+                        mist_active = false;
                         if emit_safe_restart {
                             emit_mill5_safe_restart_header(
                                 &mut lines,
@@ -841,6 +901,7 @@ pub fn post_mill5_with_options(
                                 false,
                                 is_m80,
                                 is_trunnion_bc,
+                                is_trunnion_ab,
                                 unclamp_b,
                                 clamp_b,
                                 unclamp_c,
@@ -874,6 +935,15 @@ pub fn post_mill5_with_options(
                             lines.push("G53 (CANCEL TOOL LENGTH OFFSET)".into());
                             h_active = false;
                         }
+                        if air_active {
+                            if let Some(off) = air_off {
+                                if off != "M09" {
+                                    lines.push(format!("{off} (AIR BLAST OFF)"));
+                                }
+                            }
+                            air_active = false;
+                        }
+                        mist_active = false;
                         if emit_safe_restart {
                             emit_mill5_safe_restart_header(
                                 &mut lines,
@@ -889,6 +959,7 @@ pub fn post_mill5_with_options(
                                 true,
                                 is_m80,
                                 is_trunnion_bc,
+                                is_trunnion_ab,
                                 unclamp_b,
                                 clamp_b,
                                 unclamp_c,
@@ -922,6 +993,15 @@ pub fn post_mill5_with_options(
                             lines.push("G49".into());
                             h_active = false;
                         }
+                        if air_active {
+                            if let Some(off) = air_off {
+                                if off != "M09" {
+                                    lines.push(format!("{off} (AIR BLAST OFF)"));
+                                }
+                            }
+                            air_active = false;
+                        }
+                        mist_active = false;
                         if emit_safe_restart {
                             emit_mill5_safe_restart_header(
                                 &mut lines,
@@ -937,6 +1017,7 @@ pub fn post_mill5_with_options(
                                 false,
                                 is_m80,
                                 is_trunnion_bc,
+                                is_trunnion_ab,
                                 unclamp_b,
                                 clamp_b,
                                 unclamp_c,
@@ -999,6 +1080,7 @@ pub fn post_mill5_with_options(
                     let c = mv.coolant.as_deref().unwrap_or("flood");
                     if c == "off" {
                         lines.push("M09".into());
+                        mist_active = false;
                         if tsc_active {
                             if let Some(off) = tsc_off {
                                 if off != "M09" {
@@ -1010,10 +1092,34 @@ pub fn post_mill5_with_options(
                             }
                             tsc_active = false;
                         }
+                        if air_active {
+                            if let Some(off) = air_off {
+                                if off != "M09" {
+                                    lines.push(format!("{off} (AIR BLAST OFF)"));
+                                }
+                            }
+                            air_active = false;
+                        }
                     } else if is_okuma && c == "tsc_low" {
                         lines.push("M50 (THROUGH-SPINDLE COOLANT LOW ON)".into());
                         tsc_active = true;
                     } else if matches!(c, "through_spindle" | "tsc") && tsc_on.is_some() {
+                        if air_active {
+                            if let Some(off) = air_off {
+                                if off != "M09" {
+                                    lines.push(format!("{off} (AIR BLAST OFF)"));
+                                } else {
+                                    lines.push("M09".into());
+                                }
+                            } else {
+                                lines.push("M09".into());
+                            }
+                            air_active = false;
+                        }
+                        if mist_active {
+                            lines.push("M09".into());
+                            mist_active = false;
+                        }
                         let on_code = tsc_on.unwrap();
                         lines.push(format!("{on_code} (THROUGH-SPINDLE COOLANT ON)"));
                         tsc_active = true;
@@ -1022,6 +1128,67 @@ pub fn post_mill5_with_options(
                             lines.push(format!("S{active_rpm} {active_spindle_dir}"));
                             spindle_running = true;
                         }
+                    } else if c == "air" {
+                        if tsc_active {
+                            if let Some(off) = tsc_off {
+                                if off != "M09" {
+                                    lines.push(format!("{off} (THROUGH-SPINDLE COOLANT OFF)"));
+                                    if is_haas && off == "M89" {
+                                        spindle_running = false;
+                                    }
+                                } else {
+                                    lines.push("M09".into());
+                                }
+                            } else {
+                                lines.push("M09".into());
+                            }
+                            tsc_active = false;
+                        }
+                        if mist_active {
+                            lines.push("M09".into());
+                            mist_active = false;
+                        }
+                        let on_code = air_on.unwrap_or("M07");
+                        if is_siemens {
+                            lines.push(format!("{on_code} ; AIR BLAST ON"));
+                        } else {
+                            lines.push(format!("{on_code} (AIR BLAST ON)"));
+                        }
+                        air_active = true;
+                    } else if c == "mist" {
+                        if tsc_active {
+                            if let Some(off) = tsc_off {
+                                if off != "M09" {
+                                    lines.push(format!("{off} (THROUGH-SPINDLE COOLANT OFF)"));
+                                    if is_haas && off == "M89" {
+                                        spindle_running = false;
+                                    }
+                                } else {
+                                    lines.push("M09".into());
+                                }
+                            } else {
+                                lines.push("M09".into());
+                            }
+                            tsc_active = false;
+                        }
+                        if air_active {
+                            if let Some(off) = air_off {
+                                if off != "M09" {
+                                    lines.push(format!("{off} (AIR BLAST OFF)"));
+                                } else {
+                                    lines.push("M09".into());
+                                }
+                            } else {
+                                lines.push("M09".into());
+                            }
+                            air_active = false;
+                        }
+                        if is_siemens {
+                            lines.push("M07 ; MIST COOLANT ON".into());
+                        } else {
+                            lines.push("M07 (MIST COOLANT ON)".into());
+                        }
+                        mist_active = true;
                     } else {
                         if tsc_active {
                             if let Some(off) = tsc_off {
@@ -1034,6 +1201,15 @@ pub fn post_mill5_with_options(
                             }
                             tsc_active = false;
                         }
+                        if air_active {
+                            if let Some(off) = air_off {
+                                if off != "M09" {
+                                    lines.push(format!("{off} (AIR BLAST OFF)"));
+                                }
+                            }
+                            air_active = false;
+                        }
+                        mist_active = false;
                         lines.push("M08".into());
                     }
                 }
@@ -1111,9 +1287,9 @@ pub fn post_mill5_with_options(
                             lines.push("G255 (CANCEL HAAS DWO)".into());
                         }
                         lines.push("G53 G00 Z0.".into());
-                        lines.push(format!("{unclamp_b} (UNCLAMP B-AXIS BRAKE)"));
+                        lines.push(format!("{unclamp_b} (UNCLAMP {haas_ax1} BRAKE)"));
                         if let Some(uc) = unclamp_c {
-                            lines.push(format!("{uc} (UNCLAMP C-AXIS BRAKE)"));
+                            lines.push(format!("{uc} (UNCLAMP {haas_ax2} BRAKE)"));
                         }
                         if is_trunnion_bc {
                             lines.push(format!(
@@ -1125,6 +1301,18 @@ pub fn post_mill5_with_options(
                             lines.push(format!(
                                 "G00 G90 {wo} B{} C{}",
                                 fmt_num(b_m),
+                                fmt_num(c_m)
+                            ));
+                        } else if is_trunnion_ab {
+                            lines.push(format!(
+                                "(WORK PLANE: {} A={} B={})",
+                                comment(wname),
+                                fmt_num(a_m),
+                                fmt_num(c_m)
+                            ));
+                            lines.push(format!(
+                                "G00 G90 {wo} A{} B{}",
+                                fmt_num(a_m),
                                 fmt_num(c_m)
                             ));
                         } else {
@@ -1140,9 +1328,9 @@ pub fn post_mill5_with_options(
                                 fmt_num(c_m)
                             ));
                         }
-                        lines.push(format!("{clamp_b} (CLAMP B-AXIS BRAKE)"));
+                        lines.push(format!("{clamp_b} (CLAMP {haas_ax1} BRAKE)"));
                         if let Some(cc) = clamp_c {
-                            lines.push(format!("{cc} (CLAMP C-AXIS BRAKE)"));
+                            lines.push(format!("{cc} (CLAMP {haas_ax2} BRAKE)"));
                         }
                         lines.push("G254 (ENABLE HAAS DWO)".into());
                         let orig = [ox, oy, oz];
@@ -1269,18 +1457,14 @@ pub fn post_mill5_with_options(
                             lines.push("G255 (CANCEL HAAS DWO)".into());
                             lines.push("G53 G00 Z0.".into());
                             if !next_is_wp_on {
-                                lines.push(format!("{unclamp_b} (UNCLAMP B-AXIS BRAKE)"));
+                                lines.push(format!("{unclamp_b} (UNCLAMP {haas_ax1} BRAKE)"));
                                 if let Some(uc) = unclamp_c {
-                                    lines.push(format!("{uc} (UNCLAMP C-AXIS BRAKE)"));
+                                    lines.push(format!("{uc} (UNCLAMP {haas_ax2} BRAKE)"));
                                 }
-                                if is_trunnion_bc {
-                                    lines.push("G00 B0. C0.".into());
-                                } else {
-                                    lines.push("G00 A0. C0.".into());
-                                }
-                                lines.push(format!("{clamp_b} (CLAMP B-AXIS BRAKE)"));
+                                lines.push(rot_zero_cmd.into());
+                                lines.push(format!("{clamp_b} (CLAMP {haas_ax1} BRAKE)"));
                                 if let Some(cc) = clamp_c {
-                                    lines.push(format!("{cc} (CLAMP C-AXIS BRAKE)"));
+                                    lines.push(format!("{cc} (CLAMP {haas_ax2} BRAKE)"));
                                 }
                                 cur_c_deg = Some(0.0);
                             }
@@ -1292,11 +1476,7 @@ pub fn post_mill5_with_options(
                             lines.push("G30 P1".into());
                             lines.push("CALL OO88 (CANCEL 3D COORDINATE CONVERSION)".into());
                             if !next_is_wp_on {
-                                if is_trunnion_bc {
-                                    lines.push("G00 B0. C0.".into());
-                                } else {
-                                    lines.push("G00 A0. C0.".into());
-                                }
+                                lines.push(rot_zero_cmd.into());
                                 cur_c_deg = Some(0.0);
                             }
                         } else {
@@ -1307,11 +1487,7 @@ pub fn post_mill5_with_options(
                             } else {
                                 lines.push(unclamp_b.into());
                                 lines.push("G69 (CANCEL TILTED WORK PLANE)".into());
-                                if is_trunnion_bc {
-                                    lines.push("G00 B0. C0.".into());
-                                } else {
-                                    lines.push("G00 A0. C0.".into()); // A/C trunnion: there is no B axis to home
-                                }
+                                lines.push(rot_zero_cmd.into());
                                 lines.push(clamp_b.into());
                                 cur_c_deg = Some(0.0);
                             }
@@ -1346,15 +1522,11 @@ pub fn post_mill5_with_options(
                             twp_active = false;
                         }
                         lines.push("G53 G00 Z0.".into());
-                        lines.push(format!("{unclamp_b} (UNCLAMP B-AXIS FOR TCPC)"));
+                        lines.push(format!("{unclamp_b} (UNCLAMP {haas_ax1} FOR TCPC)"));
                         if let Some(uc) = unclamp_c {
-                            lines.push(format!("{uc} (UNCLAMP C-AXIS FOR TCPC)"));
+                            lines.push(format!("{uc} (UNCLAMP {haas_ax2} FOR TCPC)"));
                         }
-                        if is_trunnion_bc {
-                            lines.push("G00 B0. C0.".into());
-                        } else {
-                            lines.push("G00 A0. C0.".into());
-                        }
+                        lines.push(rot_zero_cmd.into());
                         lines.push(format!("G234 H{active_pocket:02} (ENABLE HAAS TCPC)"));
                         h_active = true;
                     } else if is_okuma {
@@ -1366,11 +1538,7 @@ pub fn post_mill5_with_options(
                             twp_active = false;
                         }
                         lines.push("G30 P1".into());
-                        if is_trunnion_bc {
-                            lines.push("G00 B0. C0.".into());
-                        } else {
-                            lines.push("G00 A0. C0.".into());
-                        }
+                        lines.push(rot_zero_cmd.into());
                         lines.push(format!("G169 H{active_pocket} (ENABLE OKUMA 5-AXIS TCP)"));
                         h_active = true;
                     } else {
@@ -1400,35 +1568,23 @@ pub fn post_mill5_with_options(
                         } else if is_haas {
                             lines.push("G49 (CANCEL HAAS TCPC)".into());
                             lines.push("G53 G00 Z0.".into());
-                            if is_trunnion_bc {
-                                lines.push("G00 B0. C0.".into());
-                            } else {
-                                lines.push("G00 A0. C0.".into());
-                            }
-                            lines.push(format!("{clamp_b} (CLAMP B-AXIS BRAKE)"));
+                            lines.push(rot_zero_cmd.into());
+                            lines.push(format!("{clamp_b} (CLAMP {haas_ax1} BRAKE)"));
                             if let Some(cc) = clamp_c {
-                                lines.push(format!("{cc} (CLAMP C-AXIS BRAKE)"));
+                                lines.push(format!("{cc} (CLAMP {haas_ax2} BRAKE)"));
                             }
                             h_active = false;
                         } else if is_okuma {
                             lines.push("G170 (CANCEL OKUMA 5-AXIS TCP)".into());
                             lines.push("G53 (CANCEL TOOL LENGTH OFFSET)".into());
                             lines.push("G30 P1".into());
-                            if is_trunnion_bc {
-                                lines.push("G00 B0. C0.".into());
-                            } else {
-                                lines.push("G00 A0. C0.".into());
-                            }
+                            lines.push(rot_zero_cmd.into());
                             h_active = false;
                         } else {
                             lines.push("G49 (CANCEL 5-AXIS RTCP)".into());
                             lines.push("G91 G28 Z0.".into());
                             lines.push("G90".into());
-                            if is_trunnion_bc {
-                                lines.push("G00 B0. C0.".into());
-                            } else {
-                                lines.push("G00 A0. C0.".into()); // A/C trunnion: there is no B axis to home
-                            }
+                            lines.push(rot_zero_cmd.into());
                             lines.push(format!("{clamp_b} (CLAMP ROTARY BRAKES)"));
                             h_active = false;
                         }
@@ -1507,6 +1663,8 @@ pub fn post_mill5_with_options(
                             rtcp_prev_c = Some(solved.c_deg);
                             if is_trunnion_bc {
                                 (None, Some(fmt_num(solved.b_deg)), Some(fmt_num(solved.c_deg)))
+                            } else if is_trunnion_ab {
+                                (Some(fmt_num(solved.a_deg)), Some(fmt_num(solved.c_deg)), None)
                             } else {
                                 (Some(fmt_num(solved.a_deg)), None, Some(fmt_num(solved.c_deg)))
                             }
@@ -1570,25 +1728,7 @@ pub fn post_mill5_with_options(
                         lines.push(format!("S{active_rpm} {active_spindle_dir}"));
                         spindle_running = true;
                     }
-                    if let Some(on) = smooth_on {
-                        if !smoothing_active
-                            && matches!(
-                                mv.op_kind.as_str(),
-                                "profile_outside"
-                                    | "profile_inside"
-                                    | "pocket"
-                                    | "rest_pocket"
-                                    | "surface_finish"
-                                    | "sampled_5axis"
-                                    | "edge_break"
-                                    | "slot"
-                                    | "level_rough"
-                            )
-                        {
-                            lines.push(on.into());
-                            smoothing_active = true;
-                        }
-                    }
+                    sync_smoothing(&mut lines, &mut smoothing_active, mv);
                     let (px, py, pz) = if rtcp_active {
                         (mv.x, mv.y, mv.z)
                     } else {
@@ -1619,6 +1759,8 @@ pub fn post_mill5_with_options(
                             rtcp_prev_c = Some(solved.c_deg);
                             if is_trunnion_bc {
                                 (None, Some(fmt_num(solved.b_deg)), Some(fmt_num(solved.c_deg)))
+                            } else if is_trunnion_ab {
+                                (Some(fmt_num(solved.a_deg)), Some(fmt_num(solved.c_deg)), None)
                             } else {
                                 (Some(fmt_num(solved.a_deg)), None, Some(fmt_num(solved.c_deg)))
                             }
@@ -1711,24 +1853,7 @@ pub fn post_mill5_with_options(
                         lines.push(format!("S{active_rpm} {active_spindle_dir}"));
                         spindle_running = true;
                     }
-                    if let Some(on) = smooth_on {
-                        if !smoothing_active
-                            && matches!(
-                                mv.op_kind.as_str(),
-                                "profile_outside"
-                                    | "profile_inside"
-                                    | "pocket"
-                                    | "rest_pocket"
-                                    | "surface_finish"
-                                    | "edge_break"
-                                    | "slot"
-                                    | "level_rough"
-                            )
-                        {
-                            lines.push(on.into());
-                            smoothing_active = true;
-                        }
-                    }
+                    sync_smoothing(&mut lines, &mut smoothing_active, mv);
                     let code_num = if mv.kind == "arc_cw" { 2u8 } else { 3u8 };
                     let g = if code_num == 2 { "G02" } else { "G03" };
                     let raw_x = mv.meta["local_x"].as_f64().or(mv.x);
@@ -2035,6 +2160,18 @@ pub fn post_mill5_with_options(
                 }
                 "pause" => {
                     cancel_smoothing(&mut lines, &mut smoothing_active);
+                    if air_active {
+                        if let Some(off) = air_off {
+                            if off != "M09" {
+                                lines.push(if is_siemens {
+                                    format!("{off} ; AIR BLAST OFF")
+                                } else {
+                                    format!("{off} (AIR BLAST OFF)")
+                                });
+                            }
+                        }
+                        air_active = false;
+                    }
                     let reason = mv.meta["reason"].as_str().unwrap_or("OPERATOR VERIFICATION");
                     if is_siemens {
                         lines.push(format!("M00 ; {}", comment(reason)));
@@ -2216,23 +2353,26 @@ pub fn post_mill5_with_options(
                 lines.push(format!("{off} (THROUGH-SPINDLE COOLANT OFF)"));
             }
         }
+        if air_active {
+            if let Some(off) = air_off {
+                if off != "M09" {
+                    lines.push(format!("{off} (AIR BLAST OFF)"));
+                }
+            }
+        }
         if is_haas {
             lines.push("G49".into());
             lines.push("G255 (CANCEL HAAS DWO)".into());
             lines.push("M05".into());
             lines.push("G53 G00 Z0.".into());
-            lines.push(format!("{unclamp_b} (UNCLAMP B-AXIS BRAKE)"));
+            lines.push(format!("{unclamp_b} (UNCLAMP {haas_ax1} BRAKE)"));
             if let Some(uc) = unclamp_c {
-                lines.push(format!("{uc} (UNCLAMP C-AXIS BRAKE)"));
+                lines.push(format!("{uc} (UNCLAMP {haas_ax2} BRAKE)"));
             }
-            if is_trunnion_bc {
-                lines.push("G00 B0. C0.".into());
-            } else {
-                lines.push("G00 A0. C0.".into());
-            }
-            lines.push(format!("{clamp_b} (CLAMP B-AXIS BRAKE)"));
+            lines.push(rot_zero_cmd.into());
+            lines.push(format!("{clamp_b} (CLAMP {haas_ax1} BRAKE)"));
             if let Some(cc) = clamp_c {
-                lines.push(format!("{cc} (CLAMP C-AXIS BRAKE)"));
+                lines.push(format!("{cc} (CLAMP {haas_ax2} BRAKE)"));
             }
             lines.push("G53 G00 Y0.".into());
             for hook in &machine.hooks.program_footer_lines {
@@ -2246,11 +2386,7 @@ pub fn post_mill5_with_options(
             lines.push("M05".into());
             lines.push("G53 (CANCEL TOOL LENGTH OFFSET)".into());
             lines.push("G30 P1".into());
-            if is_trunnion_bc {
-                lines.push("G00 B0. C0.".into());
-            } else {
-                lines.push("G00 A0. C0.".into());
-            }
+            lines.push(rot_zero_cmd.into());
             for hook in &machine.hooks.program_footer_lines {
                 lines.push(hook.clone());
             }
@@ -2301,6 +2437,9 @@ mod tests {
     #[test]
     fn solve_rotary_trunnion_bc_and_asymmetric_ac_preserve_global_geometry() {
         let umc750 = resolve_machine("haas_umc750").expect("haas_umc750 registered");
+        let umc750ss = resolve_machine("haas_umc750ss").expect("haas_umc750ss registered");
+        let umc500ss = resolve_machine("haas_umc500ss").expect("haas_umc500ss registered");
+        let tr160_2 = resolve_machine("haas_vf_tr160_2").expect("haas_vf_tr160_2 registered");
         let d200z = resolve_machine("makino_d200z").expect("makino_d200z registered");
         let mx520 = resolve_machine("matsuura_mx520").expect("matsuura_mx520 registered");
 
@@ -2312,7 +2451,8 @@ mod tests {
             (0.0, 45.0, 180.0, [-58.0, 0.0, 0.0]),
         ];
 
-        for machine in [&umc750, &d200z, &mx520] {
+        for machine in [&umc750, &umc750ss, &umc500ss, &tr160_2, &d200z, &mx520] {
+            let is_ab = machine.kinematics.archetype == "trunnion_ab";
             for &(a, b, c, orig) in &planes {
                 let (u_wp, v_wp, w_wp) = work_plane_basis(a, b, c);
                 let solved = solve_rotary_for_machine(machine, a, b, c, None);
@@ -2333,13 +2473,20 @@ mod tests {
                 } else {
                     assert!(solved.a_deg.abs() < 1e-4, "{} A={}", machine.id, solved.a_deg);
                 }
-                if let Some([lo, hi]) = machine.kinematics.b_limits_deg {
-                    assert!(solved.b_deg >= lo - 1e-4 && solved.b_deg <= hi + 1e-4, "{} B={}", machine.id, solved.b_deg);
+                if is_ab {
+                    // For trunnion_ab, solved.c_deg is posted as B (platter rotation about Z)
+                    assert!(solved.b_deg.abs() < 1e-4, "{} internal B-tilt={}", machine.id, solved.b_deg);
+                    let [lo, hi] = machine.kinematics.b_limits_deg.expect("trunnion_ab b_limits_deg");
+                    assert!(solved.c_deg >= lo - 1e-4 && solved.c_deg <= hi + 1e-4, "{} B(platter)={}", machine.id, solved.c_deg);
                 } else {
-                    assert!(solved.b_deg.abs() < 1e-4, "{} B={}", machine.id, solved.b_deg);
-                }
-                if let Some([lo, hi]) = machine.kinematics.c_limits_deg {
-                    assert!(solved.c_deg >= lo - 1e-4 && solved.c_deg <= hi + 1e-4, "{} C={}", machine.id, solved.c_deg);
+                    if let Some([lo, hi]) = machine.kinematics.b_limits_deg {
+                        assert!(solved.b_deg >= lo - 1e-4 && solved.b_deg <= hi + 1e-4, "{} B={}", machine.id, solved.b_deg);
+                    } else {
+                        assert!(solved.b_deg.abs() < 1e-4, "{} B={}", machine.id, solved.b_deg);
+                    }
+                    if let Some([lo, hi]) = machine.kinematics.c_limits_deg {
+                        assert!(solved.c_deg >= lo - 1e-4 && solved.c_deg <= hi + 1e-4, "{} C={}", machine.id, solved.c_deg);
+                    }
                 }
 
                 // Exact 3D point equivalence (both standard origin and Haas baked-origin DWO)

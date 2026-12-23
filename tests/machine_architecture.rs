@@ -1,6 +1,6 @@
 //! Layer 2, 3 & 4 Machine Architecture verification suite:
-//! - Validates structural invariants of all 55 declarative MachineProfile definitions
-//!   across 17 OEMs, 9 controller dialects, and 4 flavors (25 mill_3axis, 15 mill_5axis, 12 lathe, 3 mill_turn)
+//! - Validates structural invariants of all 59 declarative MachineProfile definitions
+//!   across 17 OEMs, 9 controller dialects, and 4 flavors (26 mill_3axis, 18 mill_5axis, 12 lathe, 3 mill_turn)
 //! - Compiles, simulates, and independently post-G-code + gouge verifies EVERY single registered machine
 //! - Verifies controller-native idioms across all 9 dialects (Haas 3x/5x/lathe, Siemens 3x/5x/lathe,
 //!   Okuma OSP 3x/5x/lathe/mill-turn, Brother Speedio, FANUC ISO, Mitsubishi M80, Mazak EIA, Syntec 21MA/22TA)
@@ -21,11 +21,11 @@ fn flatten_gcode(gc: &CompiledGcode) -> String {
 #[test]
 fn all_builtin_machine_profiles_pass_declarative_validation() {
     let machines = builtin_machines();
-    assert_eq!(machines.len(), 55, "Expected 55 verified built-in machines");
+    assert_eq!(machines.len(), 59, "Expected 59 verified built-in machines");
 
     let count_flavor = |fl: &str| machines.iter().filter(|m| m.flavor == fl).count();
-    assert_eq!(count_flavor("mill_3axis"), 25, "Expected 25 mill_3axis machines");
-    assert_eq!(count_flavor("mill_5axis"), 15, "Expected 15 mill_5axis machines");
+    assert_eq!(count_flavor("mill_3axis"), 26, "Expected 26 mill_3axis machines");
+    assert_eq!(count_flavor("mill_5axis"), 18, "Expected 18 mill_5axis machines");
     assert_eq!(count_flavor("lathe"), 12, "Expected 12 lathe machines");
     assert_eq!(count_flavor("mill_turn"), 3, "Expected 3 mill_turn machines");
 
@@ -42,6 +42,17 @@ fn all_builtin_machine_profiles_pass_declarative_validation() {
     // Wrong flavor must be rejected cleanly
     assert!(resolve_machine_for_flavor("haas_vf2ss", "lathe").is_err());
     assert!(resolve_machine_for_flavor("unknown_machine_xyz", "mill_3axis").is_err());
+
+    // Unpaired air_on_mcode without air_off_mcode must fail declarative validation
+    let mut bad_air = resolve_machine_for_flavor("haas_vf2", "mill_3axis").unwrap();
+    assert_eq!(bad_air.options.air_on_mcode.as_deref(), Some("M83"));
+    assert_eq!(bad_air.options.air_off_mcode.as_deref(), Some("M84"));
+    bad_air.options.air_off_mcode = None;
+    let errs = validate_machine_profile(&bad_air).expect_err("unpaired air_on_mcode must fail");
+    assert!(
+        errs.iter().any(|e| e.contains("air_on_mcode") && e.contains("air_off_mcode")),
+        "expected paired air M-code error, got: {errs:?}"
+    );
 }
 
 #[test]
@@ -85,11 +96,15 @@ fn all_registered_machines_compile_simulate_and_verify_with_zero_crashes() {
         let nc = flatten_gcode(res.gcode.as_ref().expect("gcode missing"));
         // Verify machine-native idioms are actually emitted (no lowest-common-denominator flattening!)
         match m.id.as_str() {
-            "haas_vf2ss" | "haas_vf4ss" => {
+            "haas_vf2" | "haas_vf2ss" | "haas_vf4ss" => {
                 assert!(nc.contains("G187 P2"), "{} must emit G187 P2 smoothing", m.id);
                 assert!(nc.contains("G187 (RESET HAAS SMOOTHING)"), "{} must cancel G187", m.id);
                 assert!(nc.contains("G99 G84"), "{} must emit native G84 rigid tap", m.id);
                 assert!(!nc.contains("M29 "), "{} must NOT emit Fanuc M29 before G84", m.id);
+                if m.id == "haas_vf2" {
+                    assert!(nc.contains("G53 G00 Z0."), "haas_vf2 must emit Haas G53 Z0 home");
+                    assert!(!nc.contains("PRE-STAGE NEXT"), "standard haas_vf2 carousel ATC must NOT pre-stage next tool");
+                }
             }
             "siemens_828d_mill" | "dmg_mori_cmx600v_siemens" => {
                 assert!(nc.contains("G71"), "{} must emit Siemens G71 metric", m.id);
@@ -107,10 +122,30 @@ fn all_registered_machines_compile_simulate_and_verify_with_zero_crashes() {
                 assert!(nc.contains("G05.1 Q0"), "{} must cancel G05.1 Q0 smoothing", m.id);
                 assert!(nc.contains("M29 S"), "{} must emit M29 rigid tap sync", m.id);
             }
-            "haas_umc750" | "haas_umc500" => {
+            "haas_umc750" | "haas_umc500" | "haas_umc750ss" | "haas_umc500ss" => {
                 assert!(nc.contains("G254"), "{} must emit Haas G254 DWO", m.id);
                 assert!(nc.contains("G255"), "{} must cancel Haas G255 DWO", m.id);
+                assert!(nc.contains("G187 P2"), "{} must emit Haas G187 P2 smoothing", m.id);
+                assert!(nc.contains("G187 (RESET HAAS SMOOTHING)"), "{} must cancel Haas G187", m.id);
                 assert!(!nc.contains("G52 "), "{} must NOT nest G52 under G254", m.id);
+            }
+            "haas_vf_tr160_2" => {
+                assert_eq!(m.kinematics.archetype, "trunnion_ab");
+                assert!(nc.contains("G254"), "haas_vf_tr160_2 must emit Haas G254 DWO");
+                assert!(nc.contains("G255"), "haas_vf_tr160_2 must cancel Haas G255 DWO");
+                assert!(nc.contains("G187 P2"), "haas_vf_tr160_2 must emit Haas G187 P2 smoothing");
+                assert!(nc.contains("G187 (RESET HAAS SMOOTHING)"), "haas_vf_tr160_2 must cancel Haas G187");
+                assert!(!nc.contains("G52 "), "haas_vf_tr160_2 must NOT nest G52 under G254");
+                assert!(nc.contains("G00 A0. B0."), "haas_vf_tr160_2 must unwind A/B axes (not C)");
+                assert!(nc.contains("M11 (UNCLAMP A-AXIS BRAKE)"), "haas_vf_tr160_2 must unclamp A-axis brake");
+                assert!(nc.contains("M13 (UNCLAMP B-AXIS BRAKE)"), "haas_vf_tr160_2 must unclamp B-axis brake");
+                for line in nc.lines() {
+                    let code = line.split('(').next().unwrap_or("");
+                    assert!(
+                        !code.contains(" C"),
+                        "haas_vf_tr160_2 (trunnion_ab) must NEVER emit C-axis word: {line}"
+                    );
+                }
             }
             "dmg_mori_dmu50_siemens" | "dmg_mori_dmu65_monoblock" | "hermle_c250" | "hermle_c400" => {
                 assert!(nc.contains("CYCLE800("), "{} must emit Siemens CYCLE800", m.id);

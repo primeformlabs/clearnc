@@ -1087,7 +1087,7 @@ def allowedMill3GSub : List (Int × Int) :=
 
 /-- Fail-closed whitelist of recognized 3-axis VMC M-codes (excludes `M98`/`M99` unverified subprograms). -/
 def allowedMill3M : List Int :=
-  [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 19, 29, 30, 50, 51, 53, 88, 89]
+  [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 19, 29, 30, 50, 51, 53, 83, 84, 88, 89]
 
 /-- Mathematical predicate: every command, G-code, fractional G-subcode, M-code, and `G65` macro
     in a block belongs strictly to the explicitly verified whitelist (fail-closed gatekeeper). -/

@@ -340,8 +340,10 @@ pub fn peck_mode_from_move(mv: &Move) -> PeckMode {
 pub enum SmoothingMode {
     /// Aggressive roughing smoothing for adaptive/HEM pockets and 3D `level_rough`.
     Rough,
-    /// Precision finishing smoothing for 3D `surface_finish` and profile/pocket finishing.
+    /// Medium/finishing smoothing for 3D `surface_finish` and profile/pocket finishing.
     Finish,
+    /// Tight-tolerance finishing smoothing for simultaneous 5-axis `sampled_5axis` (Haas `G187 P3`).
+    Fine,
 }
 
 /// Resolved dialect-native smoothing engagement/cancellation commands.
@@ -358,9 +360,11 @@ pub struct SmoothingCommands {
 /// - Adaptive/HEM roughing (`mv.meta["adaptive_rough"] == true`) and 3D `level_rough`:
 ///   ALWAYS engage roughing smoothing (`G05.1 Q1` on Fanuc/Mitsubishi/Syntec, `G187 P1` on Haas,
 ///   `CYCLE832(0.05, _ROUGH, 1)` on Siemens, `G05 P2` on Mazak, `G131` on Okuma, `M298 L2` on Brother).
+/// - Simultaneous 5-axis `sampled_5axis`:
+///   engage fine finishing smoothing (`G187 P3` on Haas NGC, precision finish on other dialects).
 /// - 3D `surface_finish`:
 ///   ALWAYS engage finishing smoothing (`G05.1 Q1`, `G187 P2`, `CYCLE832(0.01, _FINISH, 1)`, etc.).
-/// - Classic 2D `profile_outside` / `profile_inside` / `pocket` / `rest_pocket`:
+/// - Classic 2D `profile_outside` / `profile_inside` / `pocket` / `rest_pocket` / `slot`:
 ///   engage the machine profile's configured `smoothing_on` / `smoothing_off` when present
 ///   (preserving exact behavior on machines with configured smoothing and avoiding unsolicited
 ///   smoothing on legacy profiles with `smoothing_on: None`).
@@ -407,13 +411,17 @@ pub fn desired_smoothing_for_move(
         return Some(dialect_smoothing_commands(machine, SmoothingMode::Rough));
     }
 
+    if op == "sampled_5axis" {
+        return Some(dialect_smoothing_commands(machine, SmoothingMode::Fine));
+    }
+
     if op == "surface_finish" {
         return Some(dialect_smoothing_commands(machine, SmoothingMode::Finish));
     }
 
     if matches!(
         op,
-        "profile_outside" | "profile_inside" | "pocket" | "rest_pocket"
+        "profile_outside" | "profile_inside" | "pocket" | "rest_pocket" | "slot"
     ) {
         if let (Some(on), Some(off)) = (
             machine.options.smoothing_on.as_deref(),
@@ -448,6 +456,7 @@ pub fn dialect_smoothing_commands(
                 SmoothingMode::Finish => custom_on
                     .unwrap_or("G187 P2 (HAAS SMOOTHING MEDIUM)")
                     .to_string(),
+                SmoothingMode::Fine => "G187 P3 (HAAS SMOOTHING FINISH)".to_string(),
             };
             SmoothingCommands {
                 mode,
@@ -459,7 +468,7 @@ pub fn dialect_smoothing_commands(
             let off = custom_off.unwrap_or("CYCLE832()").to_string();
             let on = match mode {
                 SmoothingMode::Rough => "CYCLE832(0.05, _ROUGH, 1)".to_string(),
-                SmoothingMode::Finish => custom_on
+                SmoothingMode::Finish | SmoothingMode::Fine => custom_on
                     .unwrap_or("CYCLE832(0.01, _FINISH, 1)")
                     .to_string(),
             };
@@ -484,7 +493,7 @@ pub fn dialect_smoothing_commands(
                 .to_string();
             let on = match mode {
                 SmoothingMode::Rough => "G131 F5000. E0.05 J1 (OKUMA SUPER-NURBS ROUGH)".to_string(),
-                SmoothingMode::Finish => custom_on
+                SmoothingMode::Finish | SmoothingMode::Fine => custom_on
                     .unwrap_or("G131 F5000. E0.01 J1 (OKUMA SUPER-NURBS ON)")
                     .to_string(),
             };
@@ -645,6 +654,17 @@ mod tests {
         assert_eq!(
             desired_smoothing_for_move(&surf_fin_mv, &siemens).unwrap().on_cmd,
             "CYCLE832(0.01, _FINISH, 1)"
+        );
+
+        let haas_umc = resolve_machine("haas_umc750ss").unwrap();
+        let sim5_mv = Move {
+            kind: "linear".into(),
+            op_kind: "sampled_5axis".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            desired_smoothing_for_move(&sim5_mv, &haas_umc).unwrap().on_cmd,
+            "G187 P3 (HAAS SMOOTHING FINISH)"
         );
 
         // Precision finish bores, reaming, thread milling never get smoothing

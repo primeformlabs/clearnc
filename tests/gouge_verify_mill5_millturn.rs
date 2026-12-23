@@ -227,6 +227,34 @@ fn mill5_haas_dwo_g254_and_trunnion_bc_fanuc_catch_tilted_gouges() {
         "dn_solutions_dvf5000: expected wall gouge at L{ln_dvf}, got: {:?}",
         rep_dvf.gouges
     );
+
+    // 3. Haas VF + TR160-2 (G254 DWO with trunnion_ab A-tilt / B-platter mapping)
+    let (rep_tr_wall, ln_tr_wall) = tamper_and_verify(src, "haas_vf_tr160_2", |nc| {
+        replace_first_after(nc, "FRONT PORT", "G01 X8.", "G01 X11.")
+    });
+    assert!(
+        !rep_tr_wall.ok
+            && rep_tr_wall
+                .gouges
+                .iter()
+                .any(|f| f.rule == "part_gouge_pocket_wall" && f.gcode_line == ln_tr_wall && f.depth_mm >= 2.8),
+        "haas_vf_tr160_2: expected wall gouge at L{ln_tr_wall}, got: {:?}",
+        rep_tr_wall.gouges
+    );
+
+    // Omitting M13 (B-axis platter brake unclamp) before indexing B on trunnion_ab must be caught
+    let (rep_tr_brake, _) = tamper_and_verify(src, "haas_vf_tr160_2", |nc| {
+        replace_first_after(nc, "FRONT PORT", "M13 (UNCLAMP B-AXIS BRAKE)", "(MISSING M13)")
+    });
+    assert!(
+        !rep_tr_brake.ok
+            && rep_tr_brake
+                .issues
+                .iter()
+                .any(|i| i.code == "CNC-GC02" && i.rule == "gcode_haas_rotary_brake_clamped"),
+        "haas_vf_tr160_2: expected gcode_haas_rotary_brake_clamped when M13 removed, got: {:?}",
+        rep_tr_brake.issues
+    );
 }
 
 #[test]
