@@ -410,6 +410,10 @@ pub struct MachineOptions {
     /// Optional peak/30-min rated spindle torque (N·m) in the constant-torque zone (`rpm <= base_rpm`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_torque_nm: Option<f64>,
+    /// Optional upper RPM knee of the constant-power zone (`base_rpm..=const_power_max_rpm`),
+    /// above which field-weakening voltage limits cause power roll-off (`P(N) = P_rated * (N_cp / N)`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub const_power_max_rpm: Option<f64>,
     /// Optional structured high-speed machining / look-ahead mode (e.g., `"G05.1 Q1"`, `"G05 P10000"`, `"CYCLE832"`, `"G187 P2"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub high_speed_mode: Option<String>,
@@ -459,6 +463,7 @@ impl Default for MachineOptions {
             spindle_power_kw: None,
             base_rpm: None,
             max_torque_nm: None,
+            const_power_max_rpm: None,
             high_speed_mode: None,
             rigid_tap_mode: None,
             tsc_bar: None,
@@ -598,10 +603,22 @@ impl MachineProfile {
         9549.3 * self.rated_spindle_power_kw() / self.spindle_base_rpm().max(100.0)
     }
 
-    /// Available spindle `(power_kw, torque_nm)` at a programmed `rpm` along the
-    /// constant-torque / constant-power spindle envelope:
-    /// - `rpm <= base_rpm`: `avail_torque_nm = max_torque_nm`, `avail_power_kw = avail_torque_nm * rpm / 9549.3`
-    /// - `rpm > base_rpm`:  `avail_power_kw = max_power_kw`, `avail_torque_nm = 9549.3 * max_power_kw / rpm`
+    /// Optional upper RPM knee separating the constant-power zone (`base_rpm..=const_power_max_rpm`)
+    /// from the high-speed field-weakening power-droop zone (`rpm > const_power_max_rpm`).
+    pub fn spindle_const_power_max_rpm(&self) -> Option<f64> {
+        self.options
+            .const_power_max_rpm
+            .filter(|rpm| rpm.is_finite() && *rpm > 50.0)
+    }
+
+    /// Available spindle `(power_kw, torque_nm)` at a programmed `rpm` along the 3-zone
+    /// constant-torque / constant-power / field-weakening spindle envelope:
+    /// - Zone 1 (`rpm <= base_rpm`, constant torque):
+    ///   `avail_torque_nm = max_torque_nm`, `avail_power_kw = min(max_power_kw, avail_torque_nm * rpm / 9549.3)`
+    /// - Zone 2 (`base_rpm < rpm <= const_power_max_rpm`, constant power):
+    ///   `avail_power_kw = max_power_kw`, `avail_torque_nm = 9549.3 * max_power_kw / rpm`
+    /// - Zone 3 (`rpm > const_power_max_rpm`, field-weakening power roll-off):
+    ///   `avail_power_kw = max_power_kw * (const_power_max_rpm / rpm)`, `avail_torque_nm = 9549.3 * avail_power_kw / rpm`
     pub fn available_spindle_envelope(&self, rpm: f64) -> (f64, f64) {
         let max_kw = self.rated_spindle_power_kw();
         let base_rpm = self.spindle_base_rpm();
@@ -610,6 +627,13 @@ impl MachineProfile {
         if r <= base_rpm {
             let avail_tq = max_tq;
             let avail_kw = (avail_tq * r / 9549.3).min(max_kw);
+            (avail_kw, avail_tq)
+        } else if let Some(cp_rpm) = self
+            .spindle_const_power_max_rpm()
+            .filter(|&cp| cp >= base_rpm && r > cp)
+        {
+            let avail_kw = max_kw * (cp_rpm / r);
+            let avail_tq = 9549.3 * avail_kw / r;
             (avail_kw, avail_tq)
         } else {
             let avail_kw = max_kw;
@@ -865,6 +889,21 @@ pub fn validate_machine_profile(p: &MachineProfile) -> Result<(), Vec<String>> {
             ));
         }
     }
+    if let Some(cprpm) = p.options.const_power_max_rpm {
+        if !cprpm.is_finite() || cprpm <= 0.0 {
+            errs.push(format!(
+                "machine '{}' const_power_max_rpm ({cprpm}) must be strictly positive",
+                p.id
+            ));
+        } else if let Some(brpm) = p.options.base_rpm.filter(|b| b.is_finite() && *b > 0.0) {
+            if cprpm < brpm {
+                errs.push(format!(
+                    "machine '{}' const_power_max_rpm ({cprpm}) must be >= base_rpm ({brpm})",
+                    p.id
+                ));
+            }
+        }
+    }
     if let Some(bar) = p.options.tsc_bar {
         if !bar.is_finite() || bar <= 0.0 || bar > 1000.0 {
             errs.push(format!(
@@ -1086,5 +1125,39 @@ mod tests {
             ),
             "cw"
         );
+    }
+
+    #[test]
+    fn vm11_mitsubishi_m80_sj_v15_01zt_three_zone_spindle_envelope() {
+        let vm11 = resolve_machine("mitsubishi_m80").expect("mitsubishi_m80");
+        assert_eq!(vm11.kinematics.x_travel_mm, 1018.0);
+        assert_eq!(vm11.kinematics.y_travel_mm, 602.0);
+        assert_eq!(vm11.kinematics.z_travel_mm, 612.0);
+        assert_eq!(vm11.kinematics.max_spindle_rpm, 8000);
+        assert_eq!(vm11.kinematics.tool_capacity, Some(24));
+        assert_eq!(vm11.kinematics.rapid_xyz_m_min, Some([30.0, 30.0, 24.0]));
+        assert_eq!(vm11.options.spindle_power_kw, Some(11.0));
+        assert_eq!(vm11.options.base_rpm, Some(1500.0));
+        assert_eq!(vm11.options.max_torque_nm, Some(70.0));
+        assert_eq!(vm11.options.const_power_max_rpm, Some(4500.0));
+
+        // Zone 1 (0..=1500 RPM): constant S1 continuous torque = 70.0 N·m (e.g. S480 -> ~3.52 kW)
+        let (p_480, t_480) = vm11.available_spindle_envelope(480.0);
+        assert!((t_480 - 70.0).abs() < 1e-6);
+        assert!((p_480 - 3.5186).abs() < 0.01, "expected ~3.52 kW at 480 RPM, got {p_480}");
+
+        // Zone 2 (1500..=4500 RPM): constant S1 continuous power = 11.0 kW (e.g. S2200 -> ~47.75 N·m)
+        let (p_2200, t_2200) = vm11.available_spindle_envelope(2200.0);
+        assert!((p_2200 - 11.0).abs() < 1e-6);
+        assert!((t_2200 - 47.7465).abs() < 0.02, "expected ~47.75 N·m at 2200 RPM, got {t_2200}");
+
+        // Zone 3 (4500..=8000 RPM): field-weakening power droop P(N) = 11.0 * (4500 / N)
+        let (p_6000, t_6000) = vm11.available_spindle_envelope(6000.0);
+        assert!((p_6000 - 8.25).abs() < 1e-6, "expected 8.25 kW at 6000 RPM, got {p_6000}");
+        assert!((t_6000 - 13.1303).abs() < 0.02);
+
+        let (p_8000, t_8000) = vm11.available_spindle_envelope(8000.0);
+        assert!((p_8000 - 6.1875).abs() < 1e-6, "expected 6.1875 kW at 8000 RPM, got {p_8000}");
+        assert!((t_8000 - 7.3858).abs() < 0.02);
     }
 }

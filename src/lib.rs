@@ -14,6 +14,7 @@ pub mod compiler_lathe;
 pub mod compiler_mill3;
 pub mod compiler_mill5;
 pub mod compiler_millturn;
+pub mod cutting_physics;
 pub mod cycle_opt;
 pub mod datum_frame;
 pub mod diagnostics;
