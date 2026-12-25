@@ -563,11 +563,13 @@ pub fn simulate_millturn_setup(
     let si_z = 40.0
     let cur_mode: str = "turn"
     let cur_spindle: str = "main"
+    let part_back_z: f64 = z_min
     let cur_pos: [f64; 3] = [si_dia * 0.5, 0.0, si_z]
     let cur_axis: [f64; 3] = [1.0, 0.0, 0.0]
     let cur_rotary: [f64; 3] = [0.0, 90.0, 0.0]
     let cur_work_plane: Option<str> = .None
     let cur_tool: Option<str> = .None
+    let pending_plane_index = false
     let (planned_by_line, planned_by_step_op) = clearnc_core.simulate_mill5.build_planned_engagement_maps(prog, exp_setup)
 
     let work_planes: Vec<clearnc_core.simulate_mill5.Mill5WorkPlaneInfo> = []
@@ -593,6 +595,8 @@ pub fn simulate_millturn_setup(
         match mv.kind {
             "tool_change" => {
                 cur_tool = mv.tool_name.clone()
+                let safe_z = if cur_spindle == "sub" { part_back_z - 40.0 } else { si_z }
+                cur_pos = [si_dia * 0.5, 0.0, safe_z]
                 continue
             }
             "spindle" | "coolant" | "g69_cancel" => continue,
@@ -601,15 +605,29 @@ pub fn simulate_millturn_setup(
                 cur_work_plane = .None
                 cur_rotary = [0.0, if cur_spindle == "sub" { 180.0 } else { 90.0 }, 0.0]
                 cur_axis = if cur_spindle == "sub" { [0.0, 0.0, -1.0] } else { [1.0, 0.0, 0.0] }
+                pending_plane_index = true
                 continue
             }
             "mode_mill" => {
                 cur_mode = "mill"
                 cur_pos = [si_dia * 0.5, 0.0, si_z]
+                pending_plane_index = true
                 continue
             }
             "part_transfer" => {
                 cur_spindle = "sub"
+                if mv.z is .Some(atz) {
+                    part_back_z = atz
+                    for i in 0..n_bins {
+                        if z_bins[i] < atz - 0.05 {
+                            od_r[i] = 0.0
+                            id_r[i] = 0.0
+                            od_machined[i] = true
+                        }
+                    }
+                    mt.clear_beyond_z(atz, false)
+                }
+                pending_plane_index = true
                 continue
             }
             "work_plane_on" | "work_plane" => {
@@ -627,6 +645,7 @@ pub fn simulate_millturn_setup(
                 cur_rotary = [a, b, c]
                 cur_axis = axis
                 cur_work_plane = .Some(wp_name.clone())
+                pending_plane_index = true
                 if seen_planes.insert(wp_name.clone()) {
                     work_planes.push(clearnc_core.simulate_mill5.Mill5WorkPlaneInfo {
                         index: work_planes.len() + 1,
@@ -642,6 +661,7 @@ pub fn simulate_millturn_setup(
             }
             "work_plane_off" | "work_plane_cancel" => {
                 cur_work_plane = .None
+                pending_plane_index = true
                 continue
             }
             _ => {}
@@ -765,33 +785,44 @@ pub fn simulate_millturn_setup(
             if is_boring && mv.kind != "rapid" {
                 if tdef_opt is .Some(td) {
                     if map_f64(td.fields, "min_bore") is .Some(mb) {
-                        if r1 * 2.0 + 0.05 < mb && z1 < z_max - 0.5 {
-                            seg_hit = true
-                            let ckey = "${mv.step_index}:${mv.source_line}:CNC-SIM03"
-                            if seen_collisions.insert(ckey) {
-                                let tn = cur_tool ?? "boring_bar"
-                                let ds = std.text.fmt_f64_fixed(r1 * 2.0, 2)
-                                let mbs = std.text.fmt_f64_fixed(mb, 2)
-                                collisions.push(clearnc_core.simulate_mill5.Mill5Collision {
-                                    code: "CNC-SIM03",
-                                    kind: "boring_bar_clearance",
-                                    message: "Boring bar '${tn}' enters bore dia ${ds}mm smaller than min_bore ${mbs}mm.",
-                                    setup_index: sm.index,
-                                    setup_title: sm.title.clone(),
-                                    step_index: mv.step_index,
-                                    step_title: mv.step_title.clone(),
-                                    move_index: seg_idx,
-                                    source_line: mv.source_line,
-                                    tool_name: cur_tool.clone(),
-                                    x: r2(next_pos[0]),
-                                    y: 0.0,
-                                    z: r2(z1),
-                                })
+                        let check_z = z1.min(z0)
+                        if check_z >= z_min && check_z <= z_max - 0.5 && r1 >= r0 - 0.05 {
+                            let bi_c = ((check_z - z_min) / bin_size).floor().to_i64()
+                            if bi_c >= 0 && bi_c < n_bins.to_i64() {
+                                let idx_c = bi_c.to_u64()
+                                if od_r[idx_c] > 0.05 && id_r[idx_c] * 2.0 < mb - 0.1 {
+                                    seg_hit = true
+                                    let ckey = "${mv.step_index}:${mv.source_line}:CNC-SIM03"
+                                    if seen_collisions.insert(ckey) {
+                                        let tn = cur_tool ?? "boring_bar"
+                                        let ds = std.text.fmt_f64_fixed(id_r[idx_c] * 2.0, 2)
+                                        let mbs = std.text.fmt_f64_fixed(mb, 2)
+                                        collisions.push(clearnc_core.simulate_mill5.Mill5Collision {
+                                            code: "CNC-SIM03",
+                                            kind: "boring_bar_clearance",
+                                            message: "Boring bar '${tn}' enters bore dia ${ds}mm smaller than min_bore ${mbs}mm.",
+                                            setup_index: sm.index,
+                                            setup_title: sm.title.clone(),
+                                            step_index: mv.step_index,
+                                            step_title: mv.step_title.clone(),
+                                            move_index: seg_idx,
+                                            source_line: mv.source_line,
+                                            tool_name: cur_tool.clone(),
+                                            x: r2(next_pos[0]),
+                                            y: 0.0,
+                                            z: r2(z1),
+                                        })
+                                    }
+                                }
                             }
                         }
                     }
                     if map_f64(td.fields, "max_reach") is .Some(mr) {
-                        let depth_in = (z_max - z1).max(0.0)
+                        let depth_in = if mv.op_kind.starts_with("sub_") || mv.step_title.contains("Sub-Spindle") || mv.step_title.contains("Back-Face") {
+                            (z1 - part_back_z).max(0.0)
+                        } else {
+                            (z_max - z1).max(0.0)
+                        }
                         if depth_in > mr + 0.2 {
                             seg_hit = true
                             let ckey = "${mv.step_index}:${mv.source_line}:CNC-SIM03-REACH"
@@ -820,7 +851,27 @@ pub fn simulate_millturn_setup(
                 }
             }
 
+            let skip_turn_rapid_idx = pending_plane_index
+                && (cur_pos[0] < stock_min[0] - 1.5
+                    || cur_pos[0] > stock_max[0] + 1.5
+                    || cur_pos[1] < stock_min[1] - 1.5
+                    || cur_pos[1] > stock_max[1] + 1.5
+                    || cur_pos[2] < stock_min[2] - 1.5
+                    || cur_pos[2] > stock_max[2] + 1.5)
+                && (next_pos[0] < stock_min[0] - 4.0
+                    || next_pos[0] > stock_max[0] + 4.0
+                    || next_pos[1] < stock_min[1] - 4.0
+                    || next_pos[1] > stock_max[1] + 4.0
+                    || next_pos[2] < stock_min[2] - 4.0
+                    || next_pos[2] > stock_max[2] + 4.0)
+            pending_plane_index = false
             if mv.kind == "rapid" {
+                let is_rad_retract = (
+                    (z1 - z0).abs() < 0.05 && r1 > r0 && (mv.op_kind == "groove" || mv.op_kind == "part_off" || mv.op_kind == "turn_rough" || mv.op_kind == "turn_finish")
+                ) || (mv.op_kind == "face" && z1 >= z0 - 0.01 && r1 > r0)
+                || (mv.op_kind == "back_face" && z1 <= z0 + 0.01 && r1 > r0)
+                || (cur_spindle == "sub" && (z1 - part_back_z).abs() < 2.0 && r1 <= 2.0 && mv.op_kind == "drill")
+                if !is_rad_retract && !skip_turn_rapid_idx {
                 // Rapid into uncut bar stock (CNC-SIM01)
                 let dist = (r1 - r0).hypot(z1 - z0)
                 let steps = clamp_u64((dist / 0.5).ceil().to_u64(), 1, 64)
@@ -859,6 +910,7 @@ pub fn simulate_millturn_setup(
                             }
                         }
                     }
+                }
                 }
             } else {
                 // Turning material removal on both 1D bins and 3D voxel grid
@@ -953,13 +1005,35 @@ pub fn simulate_millturn_setup(
             let rapid_inset = (mt.grid.cell_max * 0.55).max(0.45)
             let holder_inset = (mt.grid.cell_max * 0.50).max(0.40)
 
+            let cur_out = cur_pos[0] < stock_min[0] - 1.5
+                || cur_pos[0] > stock_max[0] + 1.5
+                || cur_pos[1] < stock_min[1] - 1.5
+                || cur_pos[1] > stock_max[1] + 1.5
+                || cur_pos[2] < stock_min[2] - 1.5
+                || cur_pos[2] > stock_max[2] + 1.5
+            let next_out = next_pos[0] < stock_min[0] - 4.0
+                || next_pos[0] > stock_max[0] + 4.0
+                || next_pos[1] < stock_min[1] - 4.0
+                || next_pos[1] > stock_max[1] + 4.0
+                || next_pos[2] < stock_min[2] - 4.0
+                || next_pos[2] > stock_max[2] + 4.0
+            let meta_clr_idx = match mv.meta.extra_bool.get_view("clearance_index") {
+                .Some(b) => b.to_owned(),
+                .None => false,
+            }
+            let is_clearance_index_arc = mv.kind == "rapid"
+                && (pending_plane_index || meta_clr_idx)
+                && cur_out
+                && next_out
+            pending_plane_index = false
+
             if mv.kind == "rapid" {
                 let mv_vec = clearnc_core.simulate_mill5.v3_sub(next_pos, cur_pos)
                 let dist = clearnc_core.simulate_mill5.v3_len(mv_vec)
                 let pure_retract = dist > 1e-5
                     && (clearnc_core.simulate_mill5.v3_dot(mv_vec, next_axis) / dist > 0.94
                         || clearnc_core.simulate_mill5.v3_dot(mv_vec, from_axis) / dist > 0.94)
-                if !pure_retract && dist > 1e-5 {
+                if !pure_retract && !is_clearance_index_arc && dist > 1e-5 {
                     let check_r = (tool.radius - rapid_inset).max(0.2)
                     let steps = clamp_u64((dist / (mt.grid.cell_max * 0.8).max(1.0)).ceil().to_u64(), 1, 64)
                     for s in 1..=steps {
@@ -1106,7 +1180,13 @@ pub fn simulate_millturn_setup(
             work_plane: or_opt_str(mv.work_plane, cur_work_plane),
         })
 
-        cur_pos = next_pos
+        let is_drill_cycle = cur_mode != "turn" && (mv.kind == "cycle_drill" || mv.kind == "cycle_peck" || mv.kind == "cycle_tap")
+        cur_pos = if is_drill_cycle {
+            let depth = (mv.meta.depth_mm ?? 10.0).abs()
+            clearnc_core.simulate_mill5.v3_add(next_pos, clearnc_core.simulate_mill5.v3_scale(next_axis, depth + 2.0))
+        } else {
+            next_pos
+        }
         cur_axis = next_axis
         cur_rotary = next_rotary
     }

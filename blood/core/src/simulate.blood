@@ -928,34 +928,43 @@ priv fn simulate_lathe_setup(
             }
         }
 
-        // 3. Boring bar clearance / reach check (CNC-SIM03)
+        // 3. Boring bar clearance / reach check (CNC-SIM03) — matches Rust `src/simulate.rs`
+        // Check pre-drilled bore diameter (`id_r[bi] * 2.0 < mb - 0.1`) rather than bar pull-away retract.
         let is_boring = tool_type == "boring_bar" || mv.op_kind == "bore_rough" || mv.op_kind == "bore_finish"
         if is_boring && mv.kind != "rapid" {
             if tdef_opt is .Some(td) {
                 if map_f64(td.fields, "min_bore") is .Some(mb) {
-                    if next_r * 2.0 + 0.05 < mb && next_z < z_max - 0.5 {
-                        seg_hit = true
-                        let ckey = "${mv.step_index}:${mv.source_line}:CNC-SIM03-BORE"
-                        if seen_collisions.insert(ckey) {
-                            let tn = cur_tool ?? "boring_bar"
-                            let ds = std.text.fmt_f64_fixed(next_r * 2.0, 2)
-                            let mbs = std.text.fmt_f64_fixed(mb, 2)
-                            all_collisions.push(SimCollision {
-                                code: "CNC-SIM03",
-                                kind: "boring_bar_clearance",
-                                message: "Boring bar '${tn}' enters bore diameter ${ds}mm smaller than min_bore ${mbs}mm.",
-                                setup_index: sm.index,
-                                setup_title: sm.title.clone(),
-                                step_index: mv.step_index,
-                                step_title: mv.step_title.clone(),
-                                move_index: seg_idx,
-                                source_line: mv.source_line,
-                                tool_name: cur_tool.clone(),
-                                x: r2(next_r),
-                                y: 0.0,
-                                z: r2(next_z),
-                                dia: .Some(r2(next_r * 2.0)),
-                            })
+                    let check_z = next_z.min(cur_z)
+                    if check_z >= z_min && check_z <= z_max - 0.5 && next_r >= cur_r - 0.05 {
+                        let bi_c = ((check_z - z_min) / bin_size).floor().to_i64()
+                        if bi_c >= 0 && bi_c < n_bins.to_i64() {
+                            let idx_c = bi_c.to_u64()
+                            let rvc = bins.view_of()
+                            if rvc.od_r[idx_c] > 0.05 && rvc.id_r[idx_c] * 2.0 < mb - 0.1 {
+                                seg_hit = true
+                                let ckey = "${mv.step_index}:${mv.source_line}:CNC-SIM03-BORE"
+                                if seen_collisions.insert(ckey) {
+                                    let tn = cur_tool ?? "boring_bar"
+                                    let ds = std.text.fmt_f64_fixed(rvc.id_r[idx_c] * 2.0, 2)
+                                    let mbs = std.text.fmt_f64_fixed(mb, 2)
+                                    all_collisions.push(SimCollision {
+                                        code: "CNC-SIM03",
+                                        kind: "boring_bar_clearance",
+                                        message: "Boring bar '${tn}' enters bore diameter ${ds}mm smaller than min_bore ${mbs}mm.",
+                                        setup_index: sm.index,
+                                        setup_title: sm.title.clone(),
+                                        step_index: mv.step_index,
+                                        step_title: mv.step_title.clone(),
+                                        move_index: seg_idx,
+                                        source_line: mv.source_line,
+                                        tool_name: cur_tool.clone(),
+                                        x: r2(next_r),
+                                        y: 0.0,
+                                        z: r2(next_z),
+                                        dia: .Some(r2(rvc.id_r[idx_c] * 2.0)),
+                                    })
+                                }
+                            }
                         }
                     }
                 }
@@ -992,6 +1001,12 @@ priv fn simulate_lathe_setup(
 
         // 4. Rapid into uncut stock (CNC-SIM01) OR Axisymmetric material removal
         if mv.kind == "rapid" {
+            let is_od_rad_retract = (
+                (next_z - cur_z).abs() < 0.05
+                && next_r > cur_r
+                && (mv.op_kind == "groove" || mv.op_kind == "part_off" || mv.op_kind == "turn_rough" || mv.op_kind == "turn_finish")
+            ) || (mv.op_kind == "face" && next_z >= cur_z - 0.01 && next_r > cur_r)
+            if !is_od_rad_retract {
             let rv = bins.view_of()
             let dist = (next_r - cur_r).hypot(next_z - cur_z)
             let steps = clamp_u64((dist / (bin_size * 1.5).max(0.3)).ceil().to_u64(), 1, 96)
@@ -1034,6 +1049,7 @@ priv fn simulate_lathe_setup(
                         }
                     }
                 }
+            }
             }
         } else {
             let bv = bins.view_of_mut()
@@ -1567,8 +1583,9 @@ priv fn simulate_mill_setup(
         active: has_vise,
     }
 
-    // Initial vise grip check (CNC-SIM06)
-    if has_vise && eff_jaw_top <= stock_min[2] + 0.1 {
+    // Initial vise grip check (CNC-SIM06) — matches Rust `src/simulate.rs` line 5167
+    // (only audited on re-clamped flip setups `sm.index >= 2` where prior setups may have removed grip stock).
+    if has_vise && sm.index >= 2 && eff_jaw_top <= stock_min[2] + 0.1 {
         all_collisions.push(SimCollision {
             code: "CNC-SIM06",
             kind: "zero_vise_grip",
@@ -1761,7 +1778,8 @@ priv fn simulate_mill_setup(
 
         // 2. Rapid into uncut stock (CNC-SIM01) OR Material removal + SIM03/04/05
         if mv.kind == "rapid" {
-            let check_r = (tool_r - 0.35).max(0.2)
+            let cell_diag = dx.hypot(dy)
+            let check_r = (tool_r - cell_diag.max(0.75)).max(0.0)
             if rapid_hits_heightfield(cells, nx, ny, stock_min, dx, dy, cur_x, cur_y, cur_z, nx_p, ny_p, nz_p, check_r) is .Some(hp) {
                 seg_hit = true
                 let ckey = "${mv.step_index}:${mv.source_line}:CNC-SIM01"
@@ -1974,7 +1992,8 @@ priv fn simulate_mill_setup(
 
     // Audit 3D connected-component vise split (CNC-SIM07) & loose scrap slugs (CNC-SIM08) when volumetric active
     let vol_mesh_out: Option<clearnc_core.volumetric_mill3.MillVolumetricMesh> = if has_vol {
-        let jaw_opt: Option<clearnc_core.volumetric_mill3.ViseJawClampSpec> = if has_vise {
+        let jaw_engaged = has_vise && eff_jaw_top > stock_min[2] + 0.5
+        let jaw_opt: Option<clearnc_core.volumetric_mill3.ViseJawClampSpec> = if jaw_engaged {
             .Some(clearnc_core.volumetric_mill3.ViseJawClampSpec {
                 front_jaw_y: stock_min[1],
                 rear_jaw_y: stock_max[1],
@@ -1987,7 +2006,7 @@ priv fn simulate_mill_setup(
             .None
         }
         let (_, split_audit) = vol_block.audit_and_prune_disconnected_scrap(frame, [], jaw_opt, true)
-        if has_vise && !split_audit.load_path_intact {
+        if jaw_engaged && !split_audit.load_path_intact && split_audit.component_count > 1 {
             all_collisions.push(SimCollision {
                 code: "CNC-SIM07",
                 kind: "workpiece_split_in_vise",

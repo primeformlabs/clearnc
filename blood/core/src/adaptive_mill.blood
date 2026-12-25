@@ -214,6 +214,12 @@ pub fn try_compile_adaptive_or_open_pocket(
     if !use_open_entry && !use_adaptive {
         return false
     }
+    // The bounding-box slicer only preserves exact wall clearance for pure `rect` contours
+    // without islands (non-rect / circular / polygon / island pockets use concentric offset).
+    let is_rect_only = cont.items.len() == 1 && cont.items[0].kind == "rect"
+    if !is_rect_only || has_islands {
+        return false
+    }
 
     let .Some(local_poly) = clearnc_core.geom2d.contour_to_polygon(cont) else { return false }
     let world_pts: Vec<clearnc_core.geom2d.Vec2> = Vec.with_capacity(local_poly.len())

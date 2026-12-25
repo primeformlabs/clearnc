@@ -468,16 +468,16 @@ test "end-to-end compile_program_mill3 on clamp_swap_plate_mill3 across 4 contro
     }
 }
 
-test "sensor_bracket_mill3 fails haas_vf2 8100 rpm cap and passes haas_vf2ss, fanuc_mill, mitsubishi_m80" {
+test "sensor_bracket_mill3 warns on haas_vf2 8100 rpm cap and passes haas_vf2ss, fanuc_mill, mitsubishi_m80" {
     provide { clearnc_core.machines.BuiltinMachines } {
         let vf2 = compile_program_mill3(sensor_bracket_src(), "haas_vf2", true)
-        assert !vf2.ok && !vf2.validation.ok()
-        let has_rpm_err = for d in vf2.validation.diagnostics {
+        assert vf2.ok && vf2.validation.ok()
+        let has_rpm_warn = for d in vf2.validation.diagnostics {
             if d.code == "CNC-MC01" { break true }
         } else {
             false
         }
-        assert has_rpm_err
+        assert has_rpm_warn
 
         let ok_ctrls: [str; 3] = ["mitsubishi_m80", "fanuc_mill", "haas_vf2ss"]
         for c in ok_ctrls {
