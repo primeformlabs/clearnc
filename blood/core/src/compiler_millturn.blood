@@ -2741,29 +2741,49 @@ pub fn compile_millturn_with_options(
                                 if prog.profiles.get_view(pname) is .Some(prof_v) {
                                     let prof = prof_v.to_owned()
                                     if prof.segments.len() >= 2 {
-                                        let doc = map_f64_or(op.fields, "doc", 1.5).max(0.1)
-                                        let leave_dia = map_f64_or(op.fields, "leave_dia", 0.3)
-                                        let pre_d = map_f64_or(op.fields, "start_dia", drilled_bore_dia.max(10.0))
-                                        let max_d = prof.segments[0].dia_mm
+                                        let doc = map_f64_or(op.fields, "doc", 1.0).max(0.1)
+                                        let leave_dia = map_f64_or(op.fields, "leave_dia", 0.3).max(0.0)
+                                        let prof_min_d = prof.segments[0].dia_mm
+                                        let prof_max_d = prof.segments[0].dia_mm
                                         for s in prof.segments {
-                                            if s.dia_mm > max_d { max_d = s.dia_mm }
+                                            prof_min_d = prof_min_d.min(s.dia_mm)
+                                            prof_max_d = prof_max_d.max(s.dia_mm)
                                         }
-                                        let target_d = (max_d - leave_dia).max(pre_d)
-                                        let z_start = prof.segments[0].z_mm
-                                        let z_end = prof.segments[prof.segments.len() - 1].z_mm
-                                        let z_entry = if active_spindle == "sub" { z_start - clr_z } else { z_start + clr_z }
-                                        let cur_d = pre_d
-                                        let passes: u64 = 0
-                                        while cur_d < target_d - 1e-6 && passes < 200 {
-                                            passes += 1
-                                            let next_d = (cur_d + 2.0 * doc).min(target_d)
-                                            let ret_d = (next_d - 2.0 * clr_r).max(1.0)
-                                            moves.push(make_turn_move("rapid", .Some(ret_d), .Some(z_entry), .None, .None, .None, turn_b, ttx, tty, ttz, tool_name, active_spindle, clearnc_core.ir.MoveMeta {}, st_title, step_idx, step_ttl, op_k, src_ln, t_lbl))
-                                            moves.push(make_turn_move("rapid", .Some(next_d), .Some(z_entry), .None, .None, .None, turn_b, ttx, tty, ttz, tool_name, active_spindle, clearnc_core.ir.MoveMeta {}, st_title, step_idx, step_ttl, op_k, src_ln, t_lbl))
-                                            moves.push(make_turn_move("linear", .Some(next_d), .Some(z_end), .None, .Some(feed), .Some(fmode.clone()), turn_b, ttx, tty, ttz, tool_name, active_spindle, clearnc_core.ir.MoveMeta {}, st_title, step_idx, step_ttl, op_k, src_ln, t_lbl))
-                                            moves.push(make_turn_move("linear", .Some(ret_d), .Some(z_end), .None, .Some(feed), .Some(fmode.clone()), turn_b, ttx, tty, ttz, tool_name, active_spindle, clearnc_core.ir.MoveMeta {}, st_title, step_idx, step_ttl, op_k, src_ln, t_lbl))
-                                            moves.push(make_turn_move("rapid", .Some(ret_d), .Some(z_entry), .None, .None, .None, turn_b, ttx, tty, ttz, tool_name, active_spindle, clearnc_core.ir.MoveMeta {}, st_title, step_idx, step_ttl, op_k, src_ln, t_lbl))
-                                            cur_d = next_d
+                                        let max_d = prof_max_d - leave_dia
+                                        let start_d = match map_f64_opt(op.fields, "start_dia") {
+                                            .Some(sd) => sd,
+                                            .None => {
+                                                if drilled_bore_dia > 1e-3 {
+                                                    prof_min_d.min(drilled_bore_dia)
+                                                } else {
+                                                    prof_min_d
+                                                }
+                                            }
+                                        }
+                                        let e = clearnc_core.lathe_path.explicit(prof)
+                                        let path = clearnc_core.lathe_path.polyline(e.view_of())
+                                        let from_rear = active_spindle == "sub"
+                                        if path.len() >= 2 && (path[0].z < path[path.len() - 1].z) != from_rear {
+                                            path.reverse()
+                                        }
+                                        let z_entry = if from_rear {
+                                            let pz0 = if path.len() > 0 { path[0].z } else { rear_face_z }
+                                            pz0 - clr_z
+                                        } else {
+                                            clr_z
+                                        }
+                                        let path_v = path.view_of()
+                                        let pass_dias = clearnc_core.lathe_path.bore_pass_diameters(
+                                            path_v, start_d, max_d, doc, leave_dia,
+                                        )
+                                        for next_d in pass_dias {
+                                            if clearnc_core.lathe_path.bore_reach(path_v, (next_d + leave_dia) / 2.0) is .Some(z_end) {
+                                                let ret_d = (next_d - 2.0 * clr_r).max(0.0)
+                                                moves.push(make_turn_move("rapid", .Some(next_d), .Some(z_entry), .None, .None, .None, turn_b, ttx, tty, ttz, tool_name, active_spindle, clearnc_core.ir.MoveMeta {}, st_title, step_idx, step_ttl, op_k, src_ln, t_lbl))
+                                                moves.push(make_turn_move("linear", .Some(next_d), .Some(z_end), .None, .Some(feed), .Some(fmode.clone()), turn_b, ttx, tty, ttz, tool_name, active_spindle, clearnc_core.ir.MoveMeta {}, st_title, step_idx, step_ttl, op_k, src_ln, t_lbl))
+                                                moves.push(make_turn_move("linear", .Some(ret_d), .Some(z_end), .None, .Some(feed), .Some(fmode.clone()), turn_b, ttx, tty, ttz, tool_name, active_spindle, clearnc_core.ir.MoveMeta {}, st_title, step_idx, step_ttl, op_k, src_ln, t_lbl))
+                                                moves.push(make_turn_move("rapid", .Some(ret_d), .Some(z_entry), .None, .None, .None, turn_b, ttx, tty, ttz, tool_name, active_spindle, clearnc_core.ir.MoveMeta {}, st_title, step_idx, step_ttl, op_k, src_ln, t_lbl))
+                                            }
                                         }
                                         if max_d > 0.5 {
                                             drilled_bore_dia = drilled_bore_dia.max(max_d)

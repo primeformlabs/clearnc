@@ -1783,7 +1783,7 @@ pub fn simulate_mill5_setup(
             work_plane: or_opt_str(mv.work_plane, cur_work_plane),
         })
 
-        cur_pos = next_pos
+        cur_pos = if is_drill { drill_entry_pt } else { next_pos }
         cur_axis = next_axis
         cur_rotary = next_rotary
     }

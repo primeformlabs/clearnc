@@ -1098,6 +1098,52 @@ priv fn upper_ascii_mill3(s: view str) -> str {
     std.text.from_utf8_lossy(buf.view_of())
 }
 
+priv struct SiemensMcall {
+    kind: str,
+    rtp: f64,
+    z_bot: f64,
+    peck: f64,
+}
+
+priv fn parse_siemens_mcall(up_trim: str) -> Option<SiemensMcall> {
+    let rest_opt: Option<str> = if up_trim.starts_with("MCALL CYCLE81(") {
+        .Some("drill")
+    } else if up_trim.starts_with("MCALL CYCLE82(") {
+        .Some("drill")
+    } else if up_trim.starts_with("MCALL CYCLE83(") {
+        .Some("peck")
+    } else if up_trim.starts_with("MCALL CYCLE84(") {
+        .Some("tap")
+    } else if up_trim.starts_with("CYCLE81(") {
+        .Some("drill")
+    } else if up_trim.starts_with("CYCLE82(") {
+        .Some("drill")
+    } else if up_trim.starts_with("CYCLE83(") {
+        .Some("peck")
+    } else if up_trim.starts_with("CYCLE84(") {
+        .Some("tap")
+    } else {
+        .None
+    }
+    let .Some(kind) = rest_opt else { return .None }
+    let lpar: Option<u64> = try { .Some(up_trim.find("(")?) } catch { std.NotFound { .. } => .None }
+    let rpar: Option<u64> = try { .Some(up_trim.find(")")?) } catch { std.NotFound { .. } => .None }
+    let .Some(lp) = lpar else { return .None }
+    let .Some(rp) = rpar else { return .None }
+    if rp <= lp + 1 { return .None }
+    let inside: view str = up_trim[(lp + 1)..rp]
+    let parts = inside.to_owned().split(",")
+    if parts.len() < 4 { return .None }
+    let rtp: f64 = try { std.num.parse_f64(parts[0].trim())? } catch { std.Malformed { .. } => 2.0 }
+    let z_bot: f64 = try { std.num.parse_f64(parts[3].trim())? } catch { std.Malformed { .. } => 0.0 }
+    let peck: f64 = if kind == "peck" && parts.len() >= 7 {
+        try { std.num.parse_f64(parts[6].trim())? } catch { std.Malformed { .. } => 3.0 }
+    } else {
+        3.0
+    }
+    .Some(SiemensMcall { kind, rtp, z_bot, peck: peck.max(0.5) })
+}
+
 priv fn verify_single_setup(
     mut report: clearnc_core.diagnostics.ValidationReport,
     program_key: str,
@@ -1148,6 +1194,7 @@ priv fn verify_single_setup(
     let canned_return_g99 = false
     let active_drill_cycle: Option<ActiveDrillCycle> = .None
     let active_tap_cycle: Option<ActiveTapCycle> = .None
+    let siemens_mcall: Option<SiemensMcall> = .None
     let motion_mode: Option<i64> = .None
     let require_explicit_motion = false
     let feed: Option<f64> = .None
@@ -1193,7 +1240,13 @@ priv fn verify_single_setup(
                 continue
             }
             if up_trim.starts_with("CYCLE81(") || up_trim.starts_with("CYCLE82(") || up_trim.starts_with("CYCLE83(") || up_trim.starts_with("CYCLE84(") || up_trim.starts_with("MCALL") {
-                if up_trim == "MCALL" { in_canned_cycle = false }
+                if up_trim == "MCALL" {
+                    in_canned_cycle = false
+                    siemens_mcall = .None
+                } else if parse_siemens_mcall(up_trim) is .Some(mc) {
+                    in_canned_cycle = true
+                    siemens_mcall = .Some(mc)
+                }
                 continue
             }
         }
@@ -1476,7 +1529,7 @@ priv fn verify_single_setup(
             if initial_work_offset.is_none() {
                 initial_work_offset = .Some(new_wo.clone())
             } else if active_work_offset != .Some(new_wo.clone()) {
-                if in_canned_cycle {
+                if in_canned_cycle && !(cfg.is_siemens && siemens_mcall.is_some()) {
                     add_gc_error(
                         mut report,
                         "CNC-GC02",
@@ -1534,13 +1587,19 @@ priv fn verify_single_setup(
             smoothing_active = false
             continue
         }
+        // Okuma G71 Z<plane> sets the M53 return-level plane (not a rapid move)
+        if cfg.is_okuma && pl.has_g(71) && pl.x.is_none() && pl.y.is_none() {
+            continue
+        }
 
         // Siemens standalone D<n> tool length offset activation
         if cfg.is_siemens && pl.d.is_some() && !pl.has_g(41) && !pl.has_g(42) {
             let di = (pl.d ?? 0.0).round().to_i64()
             if di > 0 {
                 h_active = true
-                backfill_last_tool_h(mut events, di.to_u64())
+                // On Siemens SINUMERIK, D1 is the default cutting edge on the active tool T<n>.
+                let eff_h: u64 = if di == 1 { active_tool_t ?? di.to_u64() } else { di.to_u64() }
+                backfill_last_tool_h(mut events, eff_h)
             } else {
                 h_active = false
             }
@@ -1917,8 +1976,8 @@ priv fn verify_single_setup(
             }
         }
 
-        // Rigid tapping cycle (G84)
-        if pl.has_g(84) {
+        // Rigid tapping cycle (G84, Brother Speedio G77, or Okuma OSP G284)
+        if pl.has_g(84) || (cfg.is_brother && pl.has_g(77)) || (cfg.is_okuma && pl.has_g(284)) {
             in_canned_cycle = true
             active_drill_cycle = .None
             require_explicit_motion = false
@@ -2104,7 +2163,7 @@ priv fn verify_single_setup(
                 require_explicit_motion = false
             }
 
-            if in_canned_cycle {
+            if in_canned_cycle && !(cfg.is_siemens && siemens_mcall.is_some() && mode == 0) {
                 add_gc_error(
                     mut report,
                     "CNC-GC02",
@@ -2177,6 +2236,23 @@ priv fn verify_single_setup(
             }
 
             if mode == 0 {
+                if cfg.is_siemens && siemens_mcall is .Some(mc) && (pl.x.is_some() || pl.y.is_some()) {
+                    if (next_x - cur_x).hypot(next_y - cur_y) > 1e-4 {
+                        events.push(.Rapid { line: line_no, x: next_x, y: next_y, z: cur_z })
+                    }
+                    if mc.kind == "tap" {
+                        events.push(.Rapid { line: line_no, x: next_x, y: next_y, z: mc.rtp })
+                        events.push(.Tap { line: line_no, x: next_x, y: next_y, z: mc.z_bot, r: mc.rtp })
+                    } else if mc.kind == "peck" {
+                        replay_drill_hole_events(mut events, line_no, 83, next_x, next_y, mc.z_bot, mc.rtp, mc.peck)
+                    } else {
+                        replay_drill_hole_events(mut events, line_no, 81, next_x, next_y, mc.z_bot, mc.rtp, 0.0)
+                    }
+                    cur_x = next_x
+                    cur_y = next_y
+                    cur_z = mc.rtp
+                    continue
+                }
                 events.push(.Rapid { line: line_no, x: next_x, y: next_y, z: next_z })
             } else if mode == 1 {
                 events.push(.Linear { line: line_no, x: next_x, y: next_y, z: next_z })
@@ -2322,14 +2398,16 @@ priv fn verify_single_setup(
 }
 
 /// Verifies emitted 3-axis milling G-code across all setups against modal safety invariants
-/// (`CNC-GC01`, `CNC-GC02`, `CNC-GC03`) and 1:1 `MotionPlan` motion equivalence (`CNC-GC04`).
-pub fn verify_mill3_gcode(
+/// (`CNC-GC01`, `CNC-GC02`, `CNC-GC03`) and 1:1 `MotionPlan` motion equivalence (`CNC-GC04`),
+/// honoring optional decoupled `tooling_map` (`T`/`H`/`D`) overrides.
+pub fn verify_mill3_gcode_with_tooling(
     plan: clearnc_core.ir.MotionPlan,
     setup_nc: Map<str, str>,
+    tooling_map: Option<Map<str, clearnc_core.ir.ToolSlot>>,
     cfg: VerifyControllerConfig,
 ) -> clearnc_core.diagnostics.ValidationReport {
     let report = clearnc_core.diagnostics.ValidationReport.new()
-    let slot_map = plan.resolve_tool_slot_map(.None)
+    let slot_map = plan.resolve_tool_slot_map(tooling_map)
 
     // Ensure every planned setup has a corresponding NC program.
     for setup in plan.setups {
@@ -2379,6 +2457,14 @@ pub fn verify_mill3_gcode(
     report
 }
 
+pub fn verify_mill3_gcode(
+    plan: clearnc_core.ir.MotionPlan,
+    setup_nc: Map<str, str>,
+    cfg: VerifyControllerConfig,
+) -> clearnc_core.diagnostics.ValidationReport {
+    verify_mill3_gcode_with_tooling(plan, setup_nc, .None, cfg)
+}
+
 priv fn join_setup_nc(plan: clearnc_core.ir.MotionPlan, setup_nc: Map<str, str>) -> str {
     let seen: Set<str> = Set.new()
     let parts: Vec<str> = []
@@ -2407,6 +2493,19 @@ priv fn join_setup_nc(plan: clearnc_core.ir.MotionPlan, setup_nc: Map<str, str>)
 /// Consumes the sealed `linear struct UnverifiedPlan` token, verifies every emitted setup NC
 /// program against `MotionPlan` and controller safety invariants, and mints a sealed
 /// `VerifiedGCode` iff verification passes with zero errors; otherwise fails `VerificationFailed`.
+pub fn certify_mill3_plan_with_tooling(
+    move unverified: clearnc_core.ir.UnverifiedPlan,
+    controller: str,
+    setup_nc: Map<str, str>,
+    source_map: clearnc_core.ir.SourceMap,
+    tooling_map: Option<Map<str, clearnc_core.ir.ToolSlot>>,
+    cfg: VerifyControllerConfig,
+) -> clearnc_core.ir.VerifiedGCode fails { clearnc_core.ir.VerificationFailed } {
+    let report = verify_mill3_gcode_with_tooling(unverified.plan_view(), setup_nc, tooling_map, cfg)
+    let combined_nc = join_setup_nc(unverified.plan_view(), setup_nc)
+    unverified.into_verified(controller, combined_nc, source_map.clone(), move report)?
+}
+
 pub fn certify_mill3_plan(
     move unverified: clearnc_core.ir.UnverifiedPlan,
     controller: str,
@@ -2414,7 +2513,5 @@ pub fn certify_mill3_plan(
     source_map: clearnc_core.ir.SourceMap,
     cfg: VerifyControllerConfig,
 ) -> clearnc_core.ir.VerifiedGCode fails { clearnc_core.ir.VerificationFailed } {
-    let report = verify_mill3_gcode(unverified.plan_view(), setup_nc, cfg)
-    let combined_nc = join_setup_nc(unverified.plan_view(), setup_nc)
-    unverified.into_verified(controller, combined_nc, source_map.clone(), move report)?
+    certify_mill3_plan_with_tooling(move unverified, controller, setup_nc, source_map, .None, cfg)?
 }

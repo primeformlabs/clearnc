@@ -368,13 +368,28 @@ pub fn signed_dist_contour(
         let item = contour.items[0]
         if item.kind == "circle" {
             let (cx, cy) = if item.fields.get_view("center") is .Some(v) { v.as_xy() ?? (0.0f64, 0.0f64) } else { (0.0f64, 0.0f64) }
-            let dia = if item.fields.get_view("dia") is .Some(v) { v.as_f64() ?? 0.0 } else { 0.0 }
-            if dia > 0.0 {
-                return .Some((px - (cx + tr.tx)).hypot(py - (cy + tr.ty)) - dia * 0.5)
+            let rad: f64 = if item.fields.get_view("dia") is .Some(v) {
+                (v.as_f64() ?? 0.0) * 0.5
+            } else if item.fields.get_view("rad") is .Some(v) {
+                v.as_f64() ?? 0.0
+            } else if item.fields.get_view("radius") is .Some(v) {
+                v.as_f64() ?? 0.0
+            } else {
+                0.0
+            }
+            if rad > 0.0 {
+                return .Some((px - (cx + tr.tx)).hypot(py - (cy + tr.ty)) - rad)
             }
         } else if item.kind == "rect" {
-            let (cx, cy) = if item.fields.get_view("center") is .Some(v) { v.as_xy() ?? (0.0f64, 0.0f64) } else { (0.0f64, 0.0f64) }
-            let (w, h) = if item.fields.get_view("size") is .Some(v) { v.as_xy() ?? (0.0f64, 0.0f64) } else { (0.0f64, 0.0f64) }
+            let (cx, cy, w, h) = if item.fields.get_view("from") is .Some(fv) && item.fields.get_view("to") is .Some(tv) {
+                let (x0, y0) = fv.as_xy() ?? (0.0f64, 0.0f64)
+                let (x1, y1) = tv.as_xy() ?? (0.0f64, 0.0f64)
+                ((x0 + x1) * 0.5, (y0 + y1) * 0.5, (x1 - x0).abs(), (y1 - y0).abs())
+            } else {
+                let (c0, c1) = if item.fields.get_view("center") is .Some(v) { v.as_xy() ?? (0.0f64, 0.0f64) } else { (0.0f64, 0.0f64) }
+                let (s0, s1) = if item.fields.get_view("size") is .Some(v) { v.as_xy() ?? (0.0f64, 0.0f64) } else { (0.0f64, 0.0f64) }
+                (c0, c1, s0, s1)
+            }
             let cr = if item.fields.get_view("corner_rad") is .Some(v) { v.as_f64() ?? 0.0 } else { 0.0 }
             if w > 0.0 && h > 0.0 {
                 let hw = w * 0.5
@@ -385,6 +400,39 @@ pub fn signed_dist_contour(
                 let out_d = qx.max(0.0).hypot(qy.max(0.0))
                 let in_d = qx.max(qy).min(0.0)
                 return .Some(out_d + in_d - eff_cr)
+            }
+        } else if item.kind == "slot" || (item.kind == "polygon" && item.fields.get_view("width").is_some() && item.fields.get_view("from").is_some() && item.fields.get_view("to").is_some()) {
+            let w = if item.fields.get_view("width") is .Some(v) { v.as_f64() ?? 0.0 } else { 0.0 }
+            if w > 0.0 {
+                let (x0, y0, x1, y1) = if item.fields.get_view("from") is .Some(fv) && item.fields.get_view("to") is .Some(tv) {
+                    let (ax, ay) = fv.as_xy() ?? (0.0f64, 0.0f64)
+                    let (bx, by) = tv.as_xy() ?? (0.0f64, 0.0f64)
+                    (ax, ay, bx, by)
+                } else {
+                    let (cx, cy) = if item.fields.get_view("center") is .Some(v) { v.as_xy() ?? (0.0f64, 0.0f64) } else { (0.0f64, 0.0f64) }
+                    let len = if item.fields.get_view("length") is .Some(v) { v.as_f64() ?? w } else { w }
+                    let ang = if item.fields.get_view("angle") is .Some(v) { v.as_f64() ?? 0.0 } else { 0.0 }
+                    let half = ((len - w) * 0.5).max(0.0)
+                    let rad = ang * std.f64.PI / 180.0
+                    let dx = rad.cos() * half
+                    let dy = rad.sin() * half
+                    (cx - dx, cy - dy, cx + dx, cy + dy)
+                }
+                let p0x = x0 + tr.tx
+                let p0y = y0 + tr.ty
+                let p1x = x1 + tr.tx
+                let p1y = y1 + tr.ty
+                let sx = p1x - p0x
+                let sy = p1y - p0y
+                let slen2 = sx * sx + sy * sy
+                let t = if slen2 > 1e-12 {
+                    (((px - p0x) * sx + (py - p0y) * sy) / slen2).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                }
+                let proj_x = p0x + t * sx
+                let proj_y = p0y + t * sy
+                return .Some((px - proj_x).hypot(py - proj_y) - w * 0.5)
             }
         }
     }
@@ -401,8 +449,8 @@ pub fn signed_dist_contour(
         clearnc_core.geom2d.Vec2.new(px, py),
         transformed.view_of(),
     )
-    // geom2d.point_to_polygon_signed_dist returns positive inside, negative outside -> negate to match ClearNC gouge convention (negative inside)
-    .Some(-sd)
+    // `geom2d.point_to_polygon_signed_dist` returns negative inside, positive outside (matches ClearNC gouge convention).
+    .Some(sd)
 }
 
 // ============================================================================
@@ -833,7 +881,7 @@ priv fn record_worst_gouge(
 
 priv fn op_uses_controller_crc(op: clearnc_core.ir.ExpandedOp) -> bool {
     if map_str(op.fields, "comp_mode") is .Some(cm) {
-        return cm == "controller" || cm == "wear"
+        return cm == "controller"
     }
     false
 }
@@ -851,71 +899,151 @@ priv fn check_milling_point_against_ops(
     global_pos: [f64; 3],
     mut worst_map: Map<str, PartGougeFinding>,
 ) {
-    for op in ops {
+    // Match Rust `src/gouge_verify.rs`: group ops by category, compute conservative
+    // `min_leave_wall` / `min_z_allowed` across matching ops on this `(step, tool)`,
+    // and select the single best-matching contour op instead of cross-checking distinct pockets.
+    let inside_count: u64 = 0
+    let min_inside_leave_wall: f64 = 1e9
+    let min_inside_z_allowed: f64 = 1e9
+    let max_inside_z_top: f64 = -1e9
+    let best_in_idx: Option<u64> = .None
+    let best_in_sd: f64 = -1e9
+    let best_in_cname: str = ""
+
+    let outside_count: u64 = 0
+    let min_outside_leave_wall: f64 = 1e9
+    let best_out_idx: Option<u64> = .None
+    let best_out_sd: f64 = -1e9
+    let best_out_cname: str = ""
+
+    for oi in 0..ops.len() {
+        let op = ops[oi]
         if op_uses_controller_crc(op) { continue }
-        let leave_wall = (map_f64(op.fields, "leave_wall") ?? 0.0).max(0.0)
-        let leave_floor = (map_f64(op.fields, "leave_floor") ?? 0.0).max(0.0)
-        let z_top = (map_f64(op.fields, "z_top") ?? 0.0) + op.transform.dz
-        let z_bot_opt: Option<f64> = match map_f64(op.fields, "z_bottom") {
-            .Some(zb) => .Some(zb + op.transform.dz),
+        let lw = (map_f64(op.fields, "leave_wall") ?? 0.0).max(0.0)
+        let lf = (map_f64(op.fields, "leave_floor") ?? 0.0).max(0.0)
+        let zt = (map_f64(op.fields, "z_top") ?? 0.0) + op.transform.dz
+        let zb = match map_f64(op.fields, "z_bottom") {
+            .Some(v) => v + op.transform.dz,
             .None => match map_f64(op.fields, "depth") {
-                .Some(d) => .Some(z_top - d.abs()),
-                .None => .None,
+                .Some(d) => zt - d.abs(),
+                .None => zt - 5.0,
             },
         }
-        // Only check cuts actually below z_top
-        if pz > z_top + 0.5 { continue }
-
         if op.kind == "pocket" || op.kind == "rest_pocket" || op.kind == "profile_inside" {
-            // 1. Floor gouge check
-            if z_bot_opt is .Some(z_bot) {
-                let floor_lim = z_bot + leave_floor
-                let floor_gouge = floor_lim - pz
-                if floor_gouge > GOUGE_TOL_MM {
-                    let gs = std.text.fmt_f64_fixed(floor_gouge, 3)
-                    let ls = std.text.fmt_f64_fixed(floor_lim, 3)
-                    let zs = std.text.fmt_f64_fixed(pz, 3)
-                    record_worst_gouge(
-                        mut worst_map,
-                        setup_idx,
-                        program_key,
-                        "mill_floor_gouge",
-                        floor_gouge,
-                        op.span.line,
-                        gcode_line,
-                        global_pos,
-                        "Finished-part floor gouge of ${gs}mm on G-code line ${gcode_line} (${op.kind} cut Z=${zs}mm below floor limit Z=${ls}mm).",
-                    )
-                }
-            }
-            // 2. Outer wall gouge check
+            inside_count += 1
+            if lw < min_inside_leave_wall { min_inside_leave_wall = lw }
+            if zb + lf < min_inside_z_allowed { min_inside_z_allowed = zb + lf }
+            if zt > max_inside_z_top { max_inside_z_top = zt }
             let cname = or_opt_str(map_str(op.fields, "boundary"), map_str(op.fields, "contour")) ?? ""
             if prog.contours.get_view(cname) is .Some(ctr) {
-                if signed_dist_contour(px, py, ctr.clone(), op.transform) is .Some(sd) {
-                    let wall_gouge = sd + tool_r + leave_wall
-                    if wall_gouge > GOUGE_TOL_MM {
-                        let gs = std.text.fmt_f64_fixed(wall_gouge, 3)
-                        record_worst_gouge(
-                            mut worst_map,
-                            setup_idx,
-                            program_key,
-                            "mill_pocket_wall_gouge",
-                            wall_gouge,
-                            op.span.line,
-                            gcode_line,
-                            global_pos,
-                            "Finished-part wall gouge of ${gs}mm into contour '${cname}' on G-code line ${gcode_line} (${op.kind}).",
-                        )
+                let sd_opt: Option<f64> = if (op.kind == "pocket" || op.kind == "rest_pocket") {
+                    let eff_pt_opt: Option<(f64, f64)> = match clearnc_core.adaptive_mill.resolve_setup_stock_box_2d(prog) {
+                        .Some(stock) => {
+                            let edges = clearnc_core.adaptive_mill.resolve_open_pocket_edges(ctr.clone(), op.transform, stock)
+                            if edges.any() {
+                                if clearnc_core.geom2d.contour_to_polygon(ctr.clone()) is .Some(lp) {
+                                    if clearnc_core.geom2d.polygon_bounds(lp.view_of()) is .Some(lb) {
+                                        let cx = px
+                                        let cy = py
+                                        let wmin_x = lb.x_min + op.transform.tx
+                                        let wmax_x = lb.x_max + op.transform.tx
+                                        let wmin_y = lb.y_min + op.transform.ty
+                                        let wmax_y = lb.y_max + op.transform.ty
+                                        let margin = tool_r + 1.0
+                                        if edges.neg_x && cx < wmin_x + margin { cx = (wmin_x + margin).min(0.5 * (wmin_x + wmax_x)) }
+                                        if edges.pos_x && cx > wmax_x - margin { cx = (wmax_x - margin).max(0.5 * (wmin_x + wmax_x)) }
+                                        if edges.neg_y && cy < wmin_y + margin { cy = (wmin_y + margin).min(0.5 * (wmin_y + wmax_y)) }
+                                        if edges.pos_y && cy > wmax_y - margin { cy = (wmax_y - margin).max(0.5 * (wmin_y + wmax_y)) }
+                                        .Some((cx, cy))
+                                    } else {
+                                        .None
+                                    }
+                                } else {
+                                    .None
+                                }
+                            } else {
+                                .None
+                            }
+                        }
+                        .None => .None,
+                    }
+                    let (qx, qy) = eff_pt_opt ?? (px, py)
+                    signed_dist_contour(qx, qy, ctr.clone(), op.transform)
+                } else {
+                    signed_dist_contour(px, py, ctr.clone(), op.transform)
+                }
+                if sd_opt is .Some(sd) {
+                    // For inside contours, `sd` is negative inside, positive outside.
+                    // The closest/containing contour has the smallest `sd`!
+                    if best_in_idx.is_none() || sd < best_in_sd {
+                        best_in_idx = .Some(oi)
+                        best_in_sd = sd
+                        best_in_cname = cname
                     }
                 }
             }
-            // 3. Island boss gouge check
+        } else if op.kind == "profile_outside" {
+            outside_count += 1
+            if lw < min_outside_leave_wall { min_outside_leave_wall = lw }
+            let cname = or_opt_str(map_str(op.fields, "contour"), map_str(op.fields, "boundary")) ?? ""
+            if prog.contours.get_view(cname) is .Some(ctr) {
+                if signed_dist_contour(px, py, ctr.clone(), op.transform) is .Some(sd) {
+                    // For outside contours, `sd` is positive outside, negative inside.
+                    // The closest outside contour has the smallest `sd.abs()`, preferring outside (`sd >= 0`).
+                    if best_out_idx.is_none() || sd > best_out_sd {
+                        best_out_idx = .Some(oi)
+                        best_out_sd = sd
+                        best_out_cname = cname
+                    }
+                }
+            }
+        }
+    }
+
+    // 1. Inside ops: check conservative floor + best-matching outer wall + its islands
+    if inside_count > 0 && pz <= max_inside_z_top + 0.5 {
+        if pz < min_inside_z_allowed - GOUGE_TOL_MM {
+            let floor_gouge = min_inside_z_allowed - pz
+            let gs = std.text.fmt_f64_fixed(floor_gouge, 3)
+            let ls = std.text.fmt_f64_fixed(min_inside_z_allowed, 3)
+            let zs = std.text.fmt_f64_fixed(pz, 3)
+            let first_op = ops[best_in_idx ?? 0]
+            record_worst_gouge(
+                mut worst_map,
+                setup_idx,
+                program_key,
+                "mill_floor_gouge",
+                floor_gouge,
+                first_op.span.line,
+                gcode_line,
+                global_pos,
+                "Finished-part floor gouge of ${gs}mm on G-code line ${gcode_line} (${first_op.kind} cut Z=${zs}mm below floor limit Z=${ls}mm).",
+            )
+        }
+        if best_in_idx is .Some(bi) {
+            let op = ops[bi]
+            // Only flag wall/island gouge if cut is within a reasonable neighborhood of this contour
+            let wall_gouge = best_in_sd + tool_r + min_inside_leave_wall
+            if wall_gouge > GOUGE_TOL_MM && best_in_sd < tool_r + 12.0 {
+                let gs = std.text.fmt_f64_fixed(wall_gouge, 3)
+                record_worst_gouge(
+                    mut worst_map,
+                    setup_idx,
+                    program_key,
+                    "mill_pocket_wall_gouge",
+                    wall_gouge,
+                    op.span.line,
+                    gcode_line,
+                    global_pos,
+                    "Finished-part wall gouge of ${gs}mm into contour '${best_in_cname}' on G-code line ${gcode_line} (${op.kind}).",
+                )
+            }
             if op.fields.get_view("islands") is .Some(.List(isl_items)) {
                 for isl in isl_items {
                     if isl.as_str() is .Some(iname) {
                         if prog.contours.get_view(iname) is .Some(ictr) {
                             if signed_dist_contour(px, py, ictr.clone(), op.transform) is .Some(sd_i) {
-                                let boss_gouge = -sd_i + tool_r + leave_wall
+                                let boss_gouge = -sd_i + tool_r + min_inside_leave_wall
                                 if boss_gouge > GOUGE_TOL_MM {
                                     let gs = std.text.fmt_f64_fixed(boss_gouge, 3)
                                     record_worst_gouge(
@@ -935,25 +1063,29 @@ priv fn check_milling_point_against_ops(
                     }
                 }
             }
-        } else if op.kind == "profile_outside" {
-            let cname = or_opt_str(map_str(op.fields, "contour"), map_str(op.fields, "boundary")) ?? ""
-            if prog.contours.get_view(cname) is .Some(ctr) {
-                if signed_dist_contour(px, py, ctr.clone(), op.transform) is .Some(sd) {
-                    let wall_gouge = -sd + tool_r + leave_wall
-                    if wall_gouge > GOUGE_TOL_MM {
-                        let gs = std.text.fmt_f64_fixed(wall_gouge, 3)
-                        record_worst_gouge(
-                            mut worst_map,
-                            setup_idx,
-                            program_key,
-                            "mill_outer_profile_gouge",
-                            wall_gouge,
-                            op.span.line,
-                            gcode_line,
-                            global_pos,
-                            "Finished-part outer profile gouge of ${gs}mm into '${cname}' on G-code line ${gcode_line}.",
-                        )
-                    }
+        }
+    }
+
+    // 2. Outside ops: check best-matching outer profile (skip if point belongs strictly inside an inside op)
+    if outside_count > 0 && !(inside_count > 0 && best_in_sd < 0.0) {
+        if best_out_idx is .Some(bo) {
+            let op = ops[bo]
+            let zt = (map_f64(op.fields, "z_top") ?? 0.0) + op.transform.dz
+            if pz <= zt + 0.5 {
+                let wall_gouge = -best_out_sd + tool_r + min_outside_leave_wall
+                if wall_gouge > GOUGE_TOL_MM && -best_out_sd < tool_r + 12.0 {
+                    let gs = std.text.fmt_f64_fixed(wall_gouge, 3)
+                    record_worst_gouge(
+                        mut worst_map,
+                        setup_idx,
+                        program_key,
+                        "mill_outer_profile_gouge",
+                        wall_gouge,
+                        op.span.line,
+                        gcode_line,
+                        global_pos,
+                        "Finished-part outer profile gouge of ${gs}mm into '${best_out_cname}' on G-code line ${gcode_line}.",
+                    )
                 }
             }
         }
@@ -1264,39 +1396,37 @@ priv fn replay_milling_gcode(
                     } else {
                         active_plane.to_global(eval_x, eval_y, pt[2])
                     }
-                    // For tilted ops with an explicit work_plane origin, transform global point into op's declared plane!
-                    for op in matched_ops {
-                        let (ox, oy, oz) = if op.work_plane is .Some(wp) {
-                            let (ou, ov, ow) = clearnc_core.simulate_mill5.work_plane_basis_5x(
-                                wp.tilt_a_deg, wp.tilt_b_deg, wp.rotate_c_deg,
-                            )
-                            let op_plane = ActiveGcodePlane {
-                                origin: [wp.origin_mm.x, wp.origin_mm.y, wp.origin_mm.z],
-                                u: ou,
-                                v: ov,
-                                w: ow,
-                                is_identity: false,
-                            }
-                            let lp = op_plane.from_global(gpos)
-                            (lp[0], lp[1], lp[2])
-                        } else {
-                            (eval_x, eval_y, pt[2])
-                        }
-                        let one_op: Vec<clearnc_core.ir.ExpandedOp> = [op.clone()]
-                        check_milling_point_against_ops(
-                            prog,
-                            one_op.view_of(),
-                            ox,
-                            oy,
-                            oz,
-                            tool_r,
-                            setup_idx,
-                            program_key,
-                            gcode_line,
-                            gpos,
-                            mut worst_map,
+                    // Evaluate against ALL matching ops in `(step, tool, work_plane)` together
+                    // so `min_leave_wall` and best-matching contour selection mirror Rust `src/gouge_verify.rs`.
+                    let (ox, oy, oz) = if matched_ops[0].work_plane is .Some(wp) {
+                        let (ou, ov, ow) = clearnc_core.simulate_mill5.work_plane_basis_5x(
+                            wp.tilt_a_deg, wp.tilt_b_deg, wp.rotate_c_deg,
                         )
+                        let op_plane = ActiveGcodePlane {
+                            origin: [wp.origin_mm.x, wp.origin_mm.y, wp.origin_mm.z],
+                            u: ou,
+                            v: ov,
+                            w: ow,
+                            is_identity: false,
+                        }
+                        let lp = op_plane.from_global(gpos)
+                        (lp[0], lp[1], lp[2])
+                    } else {
+                        (eval_x, eval_y, pt[2])
                     }
+                    check_milling_point_against_ops(
+                        prog,
+                        matched_ops.view_of(),
+                        ox,
+                        oy,
+                        oz,
+                        tool_r,
+                        setup_idx,
+                        program_key,
+                        gcode_line,
+                        gpos,
+                        mut worst_map,
+                    )
                 }
             }
         }
@@ -1307,23 +1437,60 @@ priv fn replay_milling_gcode(
     }
 }
 
-/// Evaluates the finished radius `r(z)` of an `EvaluatedProfile` at axial coordinate `z`, if covered.
+/// Evaluates the finished radius `r(z)` of an `EvaluatedProfile` at axial coordinate `z`,
+/// expanding corner `chamfer_mm` and `fillet_mm` breaks so legitimate chamfer/fillet cuts are
+/// not falsely reported as gouges.
 priv fn eval_lathe_profile_r_at_z(prof: clearnc_core.ir.EvaluatedProfile, z: f64) -> Option<f64> {
     let n = prof.segments.len()
     if n < 2 { return .None }
+    let pts_r: Vec<f64> = []
+    let pts_z: Vec<f64> = []
+    for i in 0..n {
+        let seg = prof.segments[i]
+        let r = seg.dia_mm * 0.5
+        let sz = seg.z_mm
+        let cb: f64 = match seg.chamfer_mm {
+            .Some(c) if c > 1e-4 => c,
+            _ => match seg.fillet_mm {
+                .Some(f) if f > 1e-4 => f,
+                _ => 0.0,
+            },
+        }
+        if cb > 1e-4 && i > 0 && i + 1 < n {
+            let pr = prof.segments[i - 1].dia_mm * 0.5
+            let pz = prof.segments[i - 1].z_mm
+            let nr = prof.segments[i + 1].dia_mm * 0.5
+            let nz = prof.segments[i + 1].z_mm
+            let d1 = (r - pr).hypot(sz - pz)
+            let d2 = (nr - r).hypot(nz - sz)
+            let c_eff = cb.min(d1 * 0.49).min(d2 * 0.49)
+            if c_eff > 1e-4 {
+                pts_r.push(r + (pr - r) * (c_eff / d1))
+                pts_z.push(sz + (pz - sz) * (c_eff / d1))
+                pts_r.push(r + (nr - r) * (c_eff / d2))
+                pts_z.push(sz + (nz - sz) * (c_eff / d2))
+                continue
+            }
+        }
+        pts_r.push(r)
+        pts_z.push(sz)
+    }
+
+    let m = pts_r.len()
+    if m < 2 { return .None }
     let best: Option<f64> = .None
     let is_od = prof.side == "od"
-    for i in 0..(n - 1) {
-        let a = prof.segments[i]
-        let b = prof.segments[i + 1]
-        let za = a.z_mm.min(b.z_mm)
-        let zb = a.z_mm.max(b.z_mm)
+    for i in 0..(m - 1) {
+        let ra = pts_r[i]
+        let za_raw = pts_z[i]
+        let rb = pts_r[i + 1]
+        let zb_raw = pts_z[i + 1]
+        let za = za_raw.min(zb_raw)
+        let zb = za_raw.max(zb_raw)
         if z < za - 0.05 || z > zb + 0.05 { continue }
-        let ra = a.dia_mm * 0.5
-        let rb = b.dia_mm * 0.5
-        let dz = b.z_mm - a.z_mm
+        let dz = zb_raw - za_raw
         let r_z = if dz.abs() > 1e-6 {
-            let t = ((z - a.z_mm) / dz).clamp(0.0, 1.0)
+            let t = ((z - za_raw) / dz).clamp(0.0, 1.0)
             ra + (rb - ra) * t
         } else {
             if is_od { ra.min(rb) } else { ra.max(rb) }
@@ -1432,6 +1599,33 @@ priv fn replay_lathe_gcode(
 
         let is_cut = motion_mode >= 1 && motion_mode <= 3
         if is_cut {
+            // Compute conservative `min_leave` across all turning/boring ops sharing `(step, tool, profile)`
+            // so a finish pass (leave_dia=0) isn't falsely flagged against a roughing pass (leave_dia>0).
+            let min_leave_by_key: Map<str, f64> = Map.new()
+            for st in exp_setup.steps {
+                if step_index > 0 && st.index != step_index { continue }
+                for op in st.ops {
+                    let is_od_op = op.kind == "turn_rough" || op.kind == "turn_finish"
+                    let is_id_op = op.kind == "bore_rough" || op.kind == "bore_finish"
+                    if !is_od_op && !is_id_op { continue }
+                    if cur_tool is .Some(ct) {
+                        if map_str(op.fields, "tool") is .Some(ot) {
+                            if ot != ct { continue }
+                        }
+                    }
+                    let pname = map_str(op.fields, "profile") ?? ""
+                    let lv = match map_f64(op.fields, "leave_dia") {
+                        .Some(ld) => (ld * 0.5).max(0.0),
+                        .None => (map_f64(op.fields, "leave_x") ?? 0.0).max(0.0),
+                    }
+                    let lkey = if is_od_op { "od:${pname}" } else { "id:${pname}" }
+                    let prev_lv = min_leave_by_key.lookup(lkey) ?? 1e9
+                    if lv < prev_lv {
+                        min_leave_by_key.insert(lkey, lv)
+                    }
+                }
+            }
+
             // Find matching turning / boring ops in active step
             for st in exp_setup.steps {
                 if step_index > 0 && st.index != step_index { continue }
@@ -1446,7 +1640,8 @@ priv fn replay_lathe_gcode(
                     }
                     let pname = map_str(op.fields, "profile") ?? ""
                     let .Some(prof) = prog.profiles.get_view(pname) else { continue }
-                    let leave_x = (map_f64(op.fields, "leave_x") ?? 0.0).max(0.0)
+                    let lkey = if is_od_op { "od:${pname}" } else { "id:${pname}" }
+                    let leave_x = min_leave_by_key.lookup(lkey) ?? 0.0
                     let nose_r = match cur_tool {
                         .Some(tn) => if prog.tools.get_view(tn) is .Some(td) {
                             (map_f64(td.fields, "nose_rad") ?? 0.0).max(0.0)
@@ -1472,9 +1667,8 @@ priv fn replay_lathe_gcode(
                         }
                         if eval_lathe_profile_r_at_z(prof.clone(), zs) is .Some(prof_r) {
                             if is_od_op {
-                                // OD gouge: cutting smaller radius than finished OD profile + allowance
-                                // (small nose_r allowance absorbed when transitioning concave corners)
-                                let min_r = (prof_r + leave_x - nose_r * 0.05).max(0.0)
+                                // OD gouge: account for insert nose radius TNRC tangent offset at chamfers/fillets
+                                let min_r = (prof_r + leave_x - nose_r).max(0.0)
                                 let gouge = min_r - rs
                                 if gouge > GOUGE_TOL_MM {
                                     let gs = std.text.fmt_f64_fixed(gouge, 3)
@@ -1494,8 +1688,8 @@ priv fn replay_lathe_gcode(
                                     )
                                 }
                             } else {
-                                // ID bore gouge: cutting larger radius than finished ID bore profile
-                                let max_r = (prof_r - leave_x).max(0.0)
+                                // ID bore gouge: account for insert nose radius TNRC tangent offset at chamfers/fillets
+                                let max_r = (prof_r - leave_x + nose_r).max(0.0)
                                 let gouge = rs - max_r
                                 if gouge > GOUGE_TOL_MM {
                                     let gs = std.text.fmt_f64_fixed(gouge, 3)

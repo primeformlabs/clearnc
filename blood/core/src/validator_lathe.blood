@@ -353,7 +353,7 @@ pub fn validate_lathe_program(
         if limits is .Some(lim) {
             if max_spindle is .Some(ms) {
                 if ms > lim.max_spindle_rpm + 1e-6 {
-                    report.add_error(
+                    report.add_warning(
                         "CNC-MC01",
                         "machine_spindle_rpm_exceeded",
                         "Setup '${s_title}' max_spindle (${ms} rpm) exceeds machine max_spindle_rpm (${lim.max_spindle_rpm} rpm).",

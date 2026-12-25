@@ -676,10 +676,15 @@ pub fn contour_to_polygon(cont: clearnc_core.ir.EvaluatedContour) -> Option<Vec<
     for it in cont.items {
         match it.kind {
             "rect" => {
-                let c = eval_xy(it.fields, "center") ?? Vec2.zero()
-                let sz = eval_xy(it.fields, "size") ?? Vec2.new(40.0, 40.0)
-                let w = sz.x.max(0.2)
-                let h = sz.y.max(0.2)
+                let (c, w, h) = if it.fields.get_view("from") is .Some(_) && it.fields.get_view("to") is .Some(_) {
+                    let a = eval_xy(it.fields, "from") ?? Vec2.zero()
+                    let b = eval_xy(it.fields, "to") ?? Vec2.new(40.0, 40.0)
+                    (Vec2.new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5), (b.x - a.x).abs().max(0.2), (b.y - a.y).abs().max(0.2))
+                } else {
+                    let cc = eval_xy(it.fields, "center") ?? Vec2.zero()
+                    let sz = eval_xy(it.fields, "size") ?? Vec2.new(40.0, 40.0)
+                    (cc, sz.x.max(0.2), sz.y.max(0.2))
+                }
                 let cr = eval_qty_or(it.fields, "corner_rad", 0.0)
                 return .Some(rect_polygon(c.x, c.y, w, h, cr))
             }

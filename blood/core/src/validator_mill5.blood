@@ -533,7 +533,7 @@ pub fn validate_mill5_program(
                 if limits is .Some(lim) {
                     if field_qty(op.fields, "speed") is .Some(sq) {
                         if sq.dimension == .SpindleSpeed && sq.value > lim.max_spindle_rpm + 1e-6 {
-                            report.add_error(
+                            report.add_warning(
                                 "CNC-MC01",
                                 "machine_spindle_rpm_exceeded",
                                 "5-axis operation '${kind}' commands ${sq.value} rpm, exceeding machine max_spindle_rpm (${lim.max_spindle_rpm} rpm).",

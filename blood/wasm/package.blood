@@ -10,5 +10,8 @@ Package {
     test_caps: []
     ffi: Ffi {
         symbols: ["clearnc_*"]
+        common: Link {
+            c_sources: ["src/studio_abi_shim.c"]
+        }
     }
 }

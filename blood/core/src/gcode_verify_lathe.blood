@@ -772,9 +772,17 @@ priv fn verify_single_lathe_setup(
         let cx: f64 = 100.0
         let cz: f64 = 50.0
         for mv in exp.moves {
-            if mv.kind == "linear" || mv.kind == "arc_cw" || mv.kind == "arc_ccw" {
+            if mv.kind == "rapid" {
                 cx = mv.dia ?? (match mv.x { .Some(xv) => xv * 2.0, .None => cx })
                 cz = mv.z ?? cz
+            } else if mv.kind == "linear" || mv.kind == "arc_cw" || mv.kind == "arc_ccw" {
+                cx = mv.dia ?? (match mv.x { .Some(xv) => xv * 2.0, .None => cx })
+                cz = mv.z ?? cz
+                exp_pts.push((cx, cz))
+            } else if (mv.kind == "cycle_drill" || mv.kind == "cycle_peck") && (mv.meta.peck_mm ?? 0.0) <= 0.0 {
+                let depth = mv.meta.depth_mm ?? 10.0
+                let z_bottom = mv.meta.z_bottom_mm ?? -depth
+                cz = z_bottom
                 exp_pts.push((cx, cz))
             }
         }

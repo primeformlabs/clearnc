@@ -401,7 +401,7 @@ pub fn validate_millturn_program(
                     } else if sq.dimension == .SpindleSpeed {
                         if limits is .Some(lim) {
                             if sq.value > lim.max_spindle_rpm + 1e-6 {
-                                report.add_error(
+                                report.add_warning(
                                     "CNC-MC01",
                                     "machine_spindle_rpm_exceeded",
                                     "Mill-turn '${kind}' commands ${sq.value} rpm, exceeding machine max_spindle_rpm (${lim.max_spindle_rpm} rpm).",

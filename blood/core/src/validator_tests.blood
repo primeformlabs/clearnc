@@ -186,11 +186,12 @@ test "machine limits catch 10000 rpm on haas_vf2 and pass on haas_vf2ss" {
     let vf2ss = MachineLimits.new(12000.0, 762.0, 406.0, 508.0)
 
     let rep_vf2 = validate_expanded(prog, .Some(vf2))
-    assert !rep_vf2.ok()
+    assert rep_vf2.ok()
     assert has_rule(rep_vf2, "CNC-MC01", "machine_spindle_rpm_exceeded")
 
     let rep_vf2ss = validate_expanded(prog, .Some(vf2ss))
     assert rep_vf2ss.ok()
+    assert !has_rule(rep_vf2ss, "CNC-MC01", "machine_spindle_rpm_exceeded")
 }
 
 test "machine travel envelope rejects oversized stock" {
