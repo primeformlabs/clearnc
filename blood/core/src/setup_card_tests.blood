@@ -1,0 +1,225 @@
+/// Unit tests for `clearnc_core.setup_card`.
+namespace clearnc_core.setup_card
+
+priv fn qty_mm(v: f64) -> clearnc_core.ir.EvalVal {
+    .Qty(clearnc_core.units.Quantity.mm(v))
+}
+
+priv fn make_clamp_swap_fixture() -> (clearnc_core.ir.ExpandedProgram, clearnc_core.ir.MotionPlan) {
+    let prog = clearnc_core.ir.ExpandedProgram.empty()
+    prog.name = "Fixture_Plate_ClampSwap"
+    prog.flavor = "mill_3axis"
+    prog.material = "Mild Steel"
+    prog.units = "metric"
+    prog.stock.insert("form", .Ident("block"))
+    prog.stock.insert("size", .Tuple([qty_mm(200.0), qty_mm(120.0), qty_mm(20.0)]))
+
+    let d_f: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    d_f.insert("type", .Ident("twist_drill"))
+    d_f.insert("dia", qty_mm(6.8))
+    d_f.insert("reach", qty_mm(40.0))
+    prog.tools.insert("drill_68", clearnc_core.ir.ToolDef { name: "drill_68", fields: d_f })
+
+    let t_f: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    t_f.insert("type", .Ident("rigid_tap"))
+    t_f.insert("dia", qty_mm(8.0))
+    t_f.insert("reach", qty_mm(25.0))
+    t_f.insert("flute_len", qty_mm(18.0))
+    prog.tools.insert("tap_m8", clearnc_core.ir.ToolDef { name: "tap_m8", fields: t_f })
+    prog.tools_declared = ["drill_68", "tap_m8"]
+
+    let wh: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    wh.insert("type", .Ident("strap_clamps"))
+
+    let datum: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    datum.insert("work_offset", .Str("G54"))
+    datum.insert("x_zero", .Ident("stock_center"))
+    datum.insert("y_zero", .Ident("stock_center"))
+    datum.insert("z_zero", .Ident("stock_top"))
+
+    let safety: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    safety.insert("retract_z", qty_mm(35.0))
+    safety.insert("clearance_z", qty_mm(2.0))
+
+    let swap_f: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    swap_f.insert("release_clamps", .List([.Str("left_strap"), .Str("right_strap")]))
+    swap_f.insert("pause_reason", .Str("Move strap clamps to center tapped holes"))
+
+    prog.setups.push(clearnc_core.ir.ExpandedSetup {
+        index: 1,
+        title: "Op 1 - Strap Setup",
+        orientation: "+Z",
+        workholding: wh,
+        datum,
+        safety,
+        steps: [
+            clearnc_core.ir.ExpandedStep { index: 1, title: "Drill & Tap Inner", ops: [] },
+            clearnc_core.ir.ExpandedStep {
+                index: 2,
+                title: "Swap Clamps",
+                ops: [clearnc_core.ir.ExpandedOp { kind: "clamp_swap", fields: swap_f }],
+            },
+            clearnc_core.ir.ExpandedStep { index: 3, title: "Drill Outer", ops: [] },
+        ],
+    })
+
+    let moves: Vec<clearnc_core.ir.Move> = [
+        clearnc_core.ir.Move { kind: "tool_change", tool_name: .Some("drill_68"), step_index: 1 },
+        clearnc_core.ir.Move { kind: "spindle", spindle_rpm: .Some(1400.0), step_index: 1 },
+        clearnc_core.ir.Move {
+            kind: "cycle_peck",
+            x: .Some(-40.0),
+            y: .Some(-25.0),
+            z: .Some(-18.0),
+            feed: .Some(140.0),
+            step_index: 1,
+            meta: clearnc_core.ir.MoveMeta {
+                r_plane_mm: .Some(2.0),
+                z_bottom_mm: .Some(-18.0),
+                peck_mm: .Some(4.0),
+                retract_z_mm: .Some(35.0),
+            },
+        },
+        clearnc_core.ir.Move { kind: "tool_change", tool_name: .Some("tap_m8"), step_index: 1 },
+        clearnc_core.ir.Move { kind: "spindle", spindle_rpm: .Some(450.0), step_index: 1 },
+        clearnc_core.ir.Move {
+            kind: "cycle_tap",
+            x: .Some(-40.0),
+            y: .Some(-25.0),
+            z: .Some(-12.0),
+            feed: .Some(562.5),
+            step_index: 1,
+            meta: clearnc_core.ir.MoveMeta {
+                r_plane_mm: .Some(2.0),
+                z_bottom_mm: .Some(-12.0),
+                pitch_mm: .Some(1.25),
+            },
+        },
+        clearnc_core.ir.Move {
+            kind: "pause",
+            step_index: 2,
+            step_title: "Swap Clamps",
+            meta: clearnc_core.ir.MoveMeta {
+                reason: .Some("Move strap clamps to center tapped holes"),
+                remove_clamps: ["left_strap", "right_strap"],
+            },
+        },
+        clearnc_core.ir.Move { kind: "tool_change", tool_name: .Some("drill_68"), step_index: 3 },
+    ]
+
+    let plan = clearnc_core.ir.MotionPlan {
+        program_name: "Fixture_Plate_ClampSwap",
+        flavor: "mill_3axis",
+        material: "Mild Steel",
+        tools_used: ["drill_68", "tap_m8"],
+        tools_declared: ["drill_68", "tap_m8"],
+        setups: [
+            clearnc_core.ir.SetupMotion {
+                index: 1,
+                title: "Op 1 - Strap Setup",
+                orientation: "+Z",
+                work_offset: "G54",
+                moves,
+            },
+        ],
+    }
+
+    (prog, plan)
+}
+
+test "build_setup_card captures metadata, stock, T/H/D tool table, and M00 clamp_swap pauses" {
+    let (prog, plan) = make_clamp_swap_fixture()
+    let card = build_setup_card(prog, plan, "haas_vf2", "Haas VF-2 (NGC)")
+
+    assert card.program_name == "Fixture_Plate_ClampSwap"
+    assert card.material == "Mild Steel"
+    assert card.controller == "haas_vf2"
+    assert card.machine_name == "Haas VF-2 (NGC)"
+    assert card.stock_size_x_mm == .Some(200.0)
+    assert card.stock_size_y_mm == .Some(120.0)
+    assert card.stock_size_z_mm == .Some(20.0)
+    assert card.tool_changes == 3
+    assert card.estimated_cycle_seconds > 0.0
+
+    assert card.tools.len() == 2
+    assert card.tools[0].tool_number == 1
+    assert card.tools[0].h_offset == 1
+    assert card.tools[0].d_offset == 1
+    assert card.tools[0].name == "drill_68"
+    assert card.tools[0].deepest_z_mm == .Some(-18.0)
+    assert card.tools[0].min_stickout_mm == .Some(23.0)
+    assert card.tools[0].max_rpm == .Some(1400.0)
+
+    assert card.tools[1].tool_number == 2
+    assert card.tools[1].name == "tap_m8"
+    assert card.tools[1].deepest_z_mm == .Some(-12.0)
+
+    assert card.setups.len() == 1
+    assert card.setups[0].work_offset == "G54"
+    assert card.setups[0].workholding_type == "strap_clamps"
+    assert card.setups[0].retract_z_mm == 35.0
+    assert card.setups[0].pauses.len() == 1
+    assert card.setups[0].pauses[0].reason == "Move strap clamps to center tapped holes"
+    assert card.setups[0].pauses[0].release_clamps.len() == 2
+}
+
+test "setup card renders deterministically to Markdown, plain text, and round-trip JSON" {
+    let (prog, plan) = make_clamp_swap_fixture()
+    let card = build_setup_card(prog, plan, "mitsubishi_m80", "Mitsubishi M80")
+
+    let md = render_setup_card_markdown(card)
+    assert md.contains("# ClearNC Setup Card: Fixture_Plate_ClampSwap")
+    assert md.contains("| T01 | H01 | D01 | `drill_68` |")
+    assert md.contains("Move strap clamps to center tapped holes")
+    assert md.contains("left_strap, right_strap")
+
+    let txt = render_setup_card_text(card)
+    assert txt.contains("CLEARNC SETUP CARD: Fixture_Plate_ClampSwap")
+    assert txt.contains("T01 H01 D01  drill_68")
+    assert txt.contains("M00 PAUSE")
+
+    let js = render_setup_card_json(card)
+    assert js.contains("\"program_name\": \"Fixture_Plate_ClampSwap\"")
+    assert js.contains("\"controller\": \"mitsubishi_m80\"")
+
+    let decoded = std.json.decode<SetupCard>(js)?
+    assert decoded == card
+}
+
+test "build_setup_card handles carryover stock and decoupled T/H/D offsets" {
+    let prog = clearnc_core.ir.ExpandedProgram.empty()
+    prog.name = "Drive_Shaft_Op2_Flats"
+    prog.flavor = "mill_3axis"
+    prog.material = "EN8"
+    prog.units = "metric"
+    prog.stock.insert("from_program", .Str("Drive_Shaft_Op1"))
+    prog.stock.insert("orientation", .Ident("spindle_axis_along_x"))
+
+    let m_f: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    m_f.insert("type", .Ident("flat_end_mill"))
+    m_f.insert("dia", qty_mm(10.0))
+    m_f.insert("reach", qty_mm(45.0))
+    prog.tools.insert("mill_10", clearnc_core.ir.ToolDef { name: "mill_10", fields: m_f })
+    prog.tools_declared = ["mill_10"]
+
+    let slots: Map<str, clearnc_core.ir.ToolSlot> = Map.new()
+    slots.insert("mill_10", clearnc_core.ir.ToolSlot.new(5, .Some(15), .Some(25)))
+
+    let plan = clearnc_core.ir.MotionPlan {
+        program_name: "Drive_Shaft_Op2_Flats",
+        flavor: "mill_3axis",
+        material: "EN8",
+        tools_used: ["mill_10"],
+        tools_declared: ["mill_10"],
+        tool_declared_slots: slots,
+        setups: [],
+    }
+
+    let card = build_setup_card(prog, plan, "fanuc_mill", "Fanuc ISO Mill")
+    assert card.stock_form == "from_program"
+    assert card.stock_summary.contains("Drive_Shaft_Op1")
+    assert card.tools.len() == 1
+    assert card.tools[0].tool_number == 5
+    assert card.tools[0].h_offset == 15
+    assert card.tools[0].d_offset == 25
+}

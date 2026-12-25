@@ -1,0 +1,232 @@
+/// Tests for unified lathe & mill simulator (`clearnc_core.simulate`).
+namespace clearnc_core.simulate
+
+priv fn qty(v: f64) -> clearnc_core.ir.EvalVal {
+    clearnc_core.ir.EvalVal.Qty { value: clearnc_core.units.Quantity.mm(v) }
+}
+
+test "sim_resolution grid dimensions and heightfield base64 roundtrip" {
+    assert SimResolution.from_opt(.Some("standard")) == .Standard
+    assert SimResolution.from_opt(.Some("ultra")) == .Ultra
+    assert SimResolution.from_opt(.None) == .High
+
+    let (nx_sq, ny_sq) = SimResolution.Standard.mill_grid_dims(100.0, 100.0)
+    assert nx_sq == 128 && ny_sq == 128
+    let (nx_long, ny_long) = SimResolution.Standard.mill_grid_dims(400.0, 100.0)
+    assert nx_long > ny_long && nx_long <= 320
+
+    let hs: Vec<f64> = [0.0, -5.25, -12.80, 1.50, -0.01]
+    let b64 = encode_heights_b64(hs.view_of())
+    let back = decode_heights_b64(b64)
+    assert back.len() == hs.len()
+    for i in 0..hs.len() {
+        assert (back[i] - hs[i]).abs() < 0.015
+    }
+}
+
+test "soa heightfield and lathe bin columns maintain contiguous values" {
+    let hcells = MillHeightCell.SoA.with_capacity(4)
+    hcells.push(MillHeightCell { top_z: 0.0, bottom_z: -20.0 })
+    hcells.push(MillHeightCell { top_z: -5.0, bottom_z: -20.0 })
+    assert hcells.len() == 2
+    let hv = hcells.view_of()
+    assert hv.top_z[1] == -5.0 && hv.bottom_z[0] == -20.0
+
+    let lbins = LatheAxialBin.SoA.with_capacity(4)
+    lbins.push(LatheAxialBin { z_mm: -10.0, od_r: 25.0, id_r: 5.0 })
+    let lv = lbins.view_of()
+    assert lv.od_r[0] == 25.0 && lv.id_r[0] == 5.0
+}
+
+test "lathe simulation tracks OD/ID removal, thread zones, and chuck/tailstock/rapid crashes" {
+    let prog = clearnc_core.ir.ExpandedProgram.empty()
+    prog.name = "shaft_test"
+    prog.flavor = "lathe"
+    prog.stock.insert("dia", qty(50.0))
+    prog.stock.insert("stick_out", qty(80.0))
+    prog.stock.insert("allowance_face", qty(1.0))
+
+    let od_f: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    od_f.insert("type", .Str("od_turn"))
+    prog.tools.insert("od_t", clearnc_core.ir.ToolDef { name: "od_t", fields: od_f })
+
+    let setup = clearnc_core.ir.ExpandedSetup { index: 1, title: "Lathe Op 1" }
+    setup.workholding.insert("jaw_face_z", qty(-70.0))
+    setup.workholding.insert("grip_len", qty(20.0))
+    setup.workholding.insert("tailstock", .Bool(true))
+    setup.workholding.insert("tailstock_z", qty(0.0))
+    setup.workholding.insert("tailstock_dia", qty(24.0))
+    setup.safety.insert("jaw_margin", qty(2.0))
+    prog.setups.push(setup)
+
+    // Clean turning + threading pass
+    let clean_sm = clearnc_core.ir.SetupMotion {
+        index: 1,
+        title: "Lathe Op 1",
+        moves: [
+            clearnc_core.ir.Move { kind: "tool_change", tool_name: .Some("od_t"), step_index: 1, step_title: "Turn OD" },
+            clearnc_core.ir.Move { kind: "rapid", dia: .Some(54.0), z: .Some(2.0), step_index: 1, step_title: "Turn OD" },
+            clearnc_core.ir.Move { kind: "linear", dia: .Some(40.0), z: .Some(2.0), step_index: 1, step_title: "Turn OD", op_kind: "turn_rough" },
+            clearnc_core.ir.Move { kind: "linear", dia: .Some(40.0), z: .Some(-40.0), step_index: 1, step_title: "Turn OD", op_kind: "turn_rough" },
+            clearnc_core.ir.Move { kind: "rapid", dia: .Some(56.0), z: .Some(2.0), step_index: 2, step_title: "Thread" },
+            clearnc_core.ir.Move { kind: "cycle_thread", dia: .Some(40.0), z: .Some(-20.0), step_index: 2, step_title: "Thread", op_kind: "thread_od", meta: clearnc_core.ir.MoveMeta { pitch_mm: .Some(1.5) } },
+        ],
+    }
+    let clean_plan = clearnc_core.ir.MotionPlan { program_name: "shaft_test", flavor: "lathe", setups: [clean_sm] }
+    let clean_res = simulate_program_with_resolution(prog, clean_plan, .Standard)
+    assert clean_res.ok
+    assert clean_res.setups.len() == 1
+    let .Some(ldata) = clean_res.setups[0].lathe else { assert false; return }
+    assert ldata.removed_volume_mm3 > 20000.0
+    assert ldata.removal_pct > 5.0
+    assert ldata.thread_zones.len() == 1
+
+    // Crash program: rapid into stock + chuck jaw hit + tailstock hit
+    let crash_sm = clearnc_core.ir.SetupMotion {
+        index: 1,
+        title: "Lathe Crash",
+        moves: [
+            clearnc_core.ir.Move { kind: "tool_change", tool_name: .Some("od_t"), step_index: 1, step_title: "Crash" },
+            clearnc_core.ir.Move { kind: "rapid", dia: .Some(20.0), z: .Some(-20.0), step_index: 1, step_title: "Crash", source_line: 10 },
+            clearnc_core.ir.Move { kind: "linear", dia: .Some(40.0), z: .Some(-72.0), step_index: 1, step_title: "Jaw", source_line: 11 },
+            clearnc_core.ir.Move { kind: "linear", dia: .Some(10.0), z: .Some(5.0), step_index: 1, step_title: "Tailstock", source_line: 12 },
+        ],
+    }
+    let crash_plan = clearnc_core.ir.MotionPlan { program_name: "shaft_test", flavor: "lathe", setups: [crash_sm] }
+    let crash_res = simulate_program_with_resolution(prog, crash_plan, .Standard)
+    assert !crash_res.ok
+    let report = clearnc_core.diagnostics.ValidationReport.new()
+    crash_res.append_diagnostics(mut report)
+    assert !report.ok()
+    assert report.error_count() >= 3
+}
+
+test "mill simulation honors clamp_swap release and catches rapid, vise, and plunge crashes" {
+    let prog = clearnc_core.ir.ExpandedProgram.empty()
+    prog.name = "plate_test"
+    prog.flavor = "mill_3axis"
+    prog.stock.insert("size", .Tuple([qty(100.0), qty(80.0), qty(20.0)]))
+
+    let em_f: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    em_f.insert("type", .Str("flat_end_mill"))
+    em_f.insert("dia", qty(10.0))
+    em_f.insert("flute_len", qty(25.0))
+    em_f.insert("reach", qty(35.0))
+    em_f.insert("center_cutting", .Bool(true))
+    prog.tools.insert("em10", clearnc_core.ir.ToolDef { name: "em10", fields: em_f })
+
+    let clamp_kw: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    clamp_kw.insert("name", .Str("C1"))
+    clamp_kw.insert("center", .Tuple([qty(30.0), qty(0.0)]))
+    clamp_kw.insert("size", .Tuple([qty(16.0), qty(16.0)]))
+    clamp_kw.insert("z_top", qty(12.0))
+    clamp_kw.insert("z_min", qty(0.0))
+
+    let setup = clearnc_core.ir.ExpandedSetup { index: 1, title: "Mill Op 1" }
+    setup.workholding.insert("type", .Str("vise"))
+    setup.workholding.insert("jaw_top_z", qty(-15.0))
+    setup.workholding.insert("keep_out", .List([.Call { name: "clamp", args: [], kwargs: clamp_kw }]))
+    setup.safety.insert("retract_z", qty(25.0))
+    prog.setups.push(setup)
+
+    // Cut passes through C1's zone AFTER clamp_swap releases C1 -> zero collisions!
+    let swap_sm = clearnc_core.ir.SetupMotion {
+        index: 1,
+        title: "Mill Op 1",
+        moves: [
+            clearnc_core.ir.Move { kind: "tool_change", tool_name: .Some("em10"), step_index: 1, step_title: "Pocket" },
+            clearnc_core.ir.Move { kind: "rapid", x: .Some(-20.0), y: .Some(0.0), z: .Some(5.0), step_index: 1, step_title: "Pocket" },
+            clearnc_core.ir.Move { kind: "linear", x: .Some(-20.0), y: .Some(0.0), z: .Some(-5.0), step_index: 1, step_title: "Pocket", op_kind: "pocket" },
+            clearnc_core.ir.Move { kind: "linear", x: .Some(10.0), y: .Some(0.0), z: .Some(-5.0), step_index: 1, step_title: "Pocket", op_kind: "pocket" },
+            clearnc_core.ir.Move { kind: "rapid", x: .Some(10.0), y: .Some(0.0), z: .Some(25.0), step_index: 1, step_title: "Pocket" },
+            clearnc_core.ir.Move { kind: "clamp_swap", step_index: 2, step_title: "Release C1", meta: clearnc_core.ir.MoveMeta { remove_clamps: ["C1"] } },
+            clearnc_core.ir.Move { kind: "rapid", x: .Some(30.0), y: .Some(0.0), z: .Some(5.0), step_index: 3, step_title: "Finish Right" },
+            clearnc_core.ir.Move { kind: "linear", x: .Some(30.0), y: .Some(0.0), z: .Some(-5.0), step_index: 3, step_title: "Finish Right", op_kind: "pocket" },
+        ],
+    }
+    let swap_plan = clearnc_core.ir.MotionPlan { program_name: "plate_test", flavor: "mill_3axis", setups: [swap_sm] }
+    let swap_res = simulate_program_with_resolution(prog, swap_plan, .Standard)
+    assert swap_res.ok
+    let .Some(mdata) = swap_res.setups[0].mill else { assert false; return }
+    assert mdata.removed_volume_mm3 > 1000.0
+
+    // Without clamp_swap: moving through C1 at Z=5mm hits active clamp -> CNC-SIM02
+    let hit_sm = clearnc_core.ir.SetupMotion {
+        index: 1,
+        title: "Mill Hit",
+        moves: [
+            clearnc_core.ir.Move { kind: "tool_change", tool_name: .Some("em10"), step_index: 1, step_title: "Hit Clamp" },
+            clearnc_core.ir.Move { kind: "rapid", x: .Some(30.0), y: .Some(0.0), z: .Some(5.0), step_index: 1, step_title: "Hit Clamp", source_line: 30 },
+            // Rapid straight into uncut stock -> CNC-SIM01
+            clearnc_core.ir.Move { kind: "rapid", x: .Some(0.0), y: .Some(0.0), z: .Some(-10.0), step_index: 1, step_title: "Hit Stock", source_line: 31 },
+        ],
+    }
+    let hit_plan = clearnc_core.ir.MotionPlan { program_name: "plate_test", flavor: "mill_3axis", setups: [hit_sm] }
+    let hit_res = simulate_program_with_resolution(prog, hit_plan, .Standard)
+    assert !hit_res.ok
+    let saw_01 = false
+    let saw_02 = false
+    for c in hit_res.collisions {
+        if c.code == "CNC-SIM01" { saw_01 = true }
+        if c.code == "CNC-SIM02" { saw_02 = true }
+    }
+    assert saw_01 && saw_02
+}
+
+test "two-sided bearing plate multi-setup simulation carries Op1 through-bore into Op2 volumetric mesh" {
+    let prog = clearnc_core.ir.ExpandedProgram.empty()
+    prog.name = "Bearing_Mount_Plate_DeckReseat"
+    prog.flavor = "mill_3axis"
+    prog.stock.insert("size", .Tuple([qty(156.0), qty(106.0), qty(26.0)]))
+    prog.stock.insert("allowance_top", qty(1.5))
+
+    let em_f: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    em_f.insert("type", .Str("flat_end_mill"))
+    em_f.insert("dia", qty(12.0))
+    em_f.insert("flute_len", qty(28.0))
+    em_f.insert("reach", qty(45.0))
+    em_f.insert("center_cutting", .Bool(true))
+    prog.tools.insert("rough_12", clearnc_core.ir.ToolDef { name: "rough_12", fields: em_f })
+
+    let s1 = clearnc_core.ir.ExpandedSetup { index: 1, title: "Op 1 - Top (+Z)", orientation: "+Z" }
+    s1.workholding.insert("type", .Str("vise"))
+    s1.workholding.insert("jaw_top_z", qty(-22.0))
+    s1.safety.insert("retract_z", qty(30.0))
+    let s2 = clearnc_core.ir.ExpandedSetup { index: 2, title: "Op 2 - Bottom (-Z)", orientation: "-Z" }
+    s2.workholding.insert("type", .Str("vise"))
+    s2.workholding.insert("jaw_top_z", qty(-16.0))
+    s2.safety.insert("retract_z", qty(30.0))
+    prog.setups.push(s1)
+    prog.setups.push(s2)
+
+    let sm1 = clearnc_core.ir.SetupMotion {
+        index: 1,
+        title: "Op 1 - Top (+Z)",
+        orientation: "+Z",
+        moves: [
+            clearnc_core.ir.Move { kind: "tool_change", tool_name: .Some("rough_12"), step_index: 1, step_title: "Center Bore" },
+            clearnc_core.ir.Move { kind: "rapid", x: .Some(0.0), y: .Some(0.0), z: .Some(5.0), step_index: 1, step_title: "Center Bore" },
+            clearnc_core.ir.Move { kind: "linear", x: .Some(0.0), y: .Some(0.0), z: .Some(-25.0), step_index: 1, step_title: "Center Bore", op_kind: "pocket" },
+            clearnc_core.ir.Move { kind: "rapid", x: .Some(0.0), y: .Some(0.0), z: .Some(30.0), step_index: 1, step_title: "Center Bore" },
+        ],
+    }
+    let sm2 = clearnc_core.ir.SetupMotion {
+        index: 2,
+        title: "Op 2 - Bottom (-Z)",
+        orientation: "-Z",
+        moves: [
+            clearnc_core.ir.Move { kind: "tool_change", tool_name: .Some("rough_12"), step_index: 1, step_title: "Deck Carrier" },
+            clearnc_core.ir.Move { kind: "rapid", x: .Some(-40.0), y: .Some(0.0), z: .Some(5.0), step_index: 1, step_title: "Deck Carrier" },
+            clearnc_core.ir.Move { kind: "linear", x: .Some(-40.0), y: .Some(0.0), z: .Some(-4.0), step_index: 1, step_title: "Deck Carrier", op_kind: "face_mill" },
+            clearnc_core.ir.Move { kind: "linear", x: .Some(40.0), y: .Some(0.0), z: .Some(-4.0), step_index: 1, step_title: "Deck Carrier", op_kind: "face_mill" },
+            clearnc_core.ir.Move { kind: "rapid", x: .Some(40.0), y: .Some(0.0), z: .Some(30.0), step_index: 1, step_title: "Deck Carrier" },
+        ],
+    }
+    let plan = clearnc_core.ir.MotionPlan { program_name: "Bearing_Mount_Plate_DeckReseat", flavor: "mill_3axis", setups: [sm1, sm2] }
+    let res = simulate_program_with_resolution(prog, plan, .Standard)
+    assert res.ok
+    assert res.setups.len() == 2
+    let .Some(m2) = res.setups[1].mill else { assert false; return }
+    assert m2.volumetric_mesh.is_some()
+    assert m2.removed_volume_mm3 > 1000.0
+}

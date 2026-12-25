@@ -1,0 +1,279 @@
+namespace clearnc_core.post_millturn
+
+priv fn sample_drive_hub_plan() -> clearnc_core.ir.MotionPlan {
+    let src = """
+    clearnc v1
+    program "Drive_Hub_INTEGREX_i200ST" {
+      flavor:   mill_turn
+      units:    metric
+      material: "4140 Alloy Steel" (28 HRC)
+      author:   engineer
+    }
+    stock { form: round_bar, dia: 50mm, stick_out: 105mm }
+    tools {
+      tool od_rough  { type: od_turn,       insert: "CNMG120408", nose_rad: 0.8mm, hand: right }
+      tool od_finish { type: od_turn,       insert: "DNMG150404", nose_rad: 0.4mm, hand: right }
+      tool od_groove { type: od_groove,     width: 3mm, max_depth: 10mm }
+      tool od_thread { type: od_thread,     form: "ISO_60" }
+      tool cutoff    { type: part_off,      width: 3mm, max_dia: 60mm }
+      tool em10      { type: flat_end_mill, dia: 10mm, flutes: 4, flute_len: 22mm, reach: 38mm, center_cutting: true }
+      tool d6        { type: twist_drill,   dia: 6mm, flute_len: 30mm, reach: 45mm, max_depth: 35mm }
+      tool d5        { type: twist_drill,   dia: 5mm, flute_len: 25mm, reach: 38mm, max_depth: 28mm }
+      tool d16       { type: twist_drill,   dia: 16mm, flute_len: 45mm, reach: 55mm, max_depth: 45mm }
+      tool bore14    { type: id_bore,       min_bore: 14mm, max_reach: 35mm }
+    }
+    profile hub_od (side: od) {
+      start dia 0mm,  z 0mm
+      line  dia 24mm, z 0mm,    chamfer 1.5mm
+      line  dia 24mm, z -24mm
+      line  dia 36mm, z -24mm,  fillet 2mm
+      line  dia 36mm, z -52mm
+      line  dia 46mm, z -52mm,  chamfer 1.5mm
+      line  dia 46mm, z -82mm
+    }
+    profile rear_bore (side: id) {
+      start dia 22mm, z -79mm
+      line  dia 22mm, z -63mm
+    }
+    contour wrench_flat { rect center: (0mm, 0mm), size: (14mm, 38mm), corner_rad: 2mm }
+    setup "Single-Channel Multi-Tasking (Op 1 Main + Op 2 Sub-Spindle)" {
+      workholding { main_chuck: hard_3jaw, grip_len: 25mm, jaw_face_z: -95mm, sub_spindle: true, sub_jaw_face_z: 120mm }
+      datum { work_offset: G54 }
+      safety { safe_index: (dia 150mm, z 50mm), clearance_rad: 2mm, clearance_z: 2mm, retract_z: 25mm, max_spindle: 3000 rpm, jaw_margin: 3mm, cut_direction: climb }
+      step "Face Front Datum" {
+        face { tool: od_rough, from_z: 1.5mm, to_z: 0mm, doc: 0.75mm, speed: 180 m/min, feed: 0.22 mm/rev, coolant: flood }
+      }
+      step "Rough Turn Stepped Hub OD" {
+        turn_rough { tool: od_rough, profile: hub_od, doc: 2mm, leave_dia: 0.5mm, leave_z: 0.15mm, speed: 180 m/min, feed: 0.26 mm/rev, coolant: flood }
+      }
+      step "Finish Turn OD with Chamfers & Fillet" {
+        turn_finish { tool: od_finish, profile: hub_od, speed: 220 m/min, feed: 0.12 mm/rev, coolant: flood }
+      }
+      step "Cut Thread Relief Groove" {
+        groove { tool: od_groove, z_start: -21mm, width: 3mm, to_dia: dia 20.5mm, peck: 1.5mm, speed: 110 m/min, feed: 0.08 mm/rev, coolant: flood }
+      }
+      step "Cut M24x1.5 Drive Thread" {
+        thread { tool: od_thread, side: od, spec: "M24x1.5", z_start: -1.5mm, z_end: -20mm, first_pass: 0.25mm, min_pass: 0.06mm, spring_passes: 2, speed: 900 rpm, coolant: flood }
+      }
+      step "B90 Radial Wrench Flats" {
+        work_plane "Wrench_Flat_C0" (tilt_b: 90deg, rotate_c: 0deg, origin: (23mm, 0mm, -65mm)) {
+          pocket { tool: em10, boundary: wrench_flat, z_top: 0mm, z_bottom: -3mm, step_down: 1.5mm, step_over: 55%, speed: 4200 rpm, feed: 750 mm/min, coolant: flood }
+        }
+      }
+      step "B45 Angled Grease Port" {
+        work_plane "Angled_Grease_Port_45" (tilt_b: 45deg, rotate_c: 270deg, origin: (0mm, -23mm, -56mm)) {
+          drill { tool: d5, at: [(0mm, 0mm)], z_top: 0mm, depth: 14mm, peck: 3.5mm, speed: 4000 rpm, feed: 280 mm/min, coolant: through_spindle }
+        }
+      }
+      step "Automated Sub-Spindle Handoff & Part-Off" {
+        part_transfer { sub_grip_len: 20mm, sync_rpm: 800 rpm, part_off_tool: cutoff, at_z: -80mm, speed: 110 m/min, feed: 0.08 mm/rev, coolant: flood }
+      }
+      step "Op 2 Sub-Spindle Back-Face & Rear Bore" {
+        back_face { tool: od_finish, from_z: -80mm, to_z: -79mm, doc: 1mm, speed: 200 m/min, feed: 0.14 mm/rev, coolant: flood }
+        drill { tool: d16, depth: 18mm, peck: 5mm, speed: 1100 rpm, feed: 0.16 mm/rev, coolant: through_spindle }
+        bore_finish { tool: bore14, profile: rear_bore, speed: 140 m/min, feed: 0.12 mm/rev, coolant: flood }
+      }
+    }
+    """
+    let (prog_opt, _) = clearnc_core.expander.parse_and_expand(src)
+    let .Some(prog) = prog_opt else { return clearnc_core.ir.MotionPlan {} }
+    clearnc_core.compiler_millturn.compile_millturn(prog)
+}
+
+test "mazak integrex i-200st emits authentic M202 M200 M511 M306 G68.2 G53.1 and clean compliance" {
+    let plan = sample_drive_hub_plan()
+    let (files, sm) = post_millturn(plan, "mazak_integrex_i200st", .None, 6001u32)?
+    let .Some(nc) = files.get_view("setup_1") else { assert false; return }
+
+    assert nc.contains("O6001")
+    assert nc.contains("M202")
+    assert nc.contains("M200")
+    assert nc.contains("M212")
+    assert nc.contains("M210")
+    assert nc.contains("G68.2")
+    assert nc.contains("G53.1")
+    assert nc.contains("G69")
+    assert nc.contains("M203 S")
+    assert nc.contains("M511")
+    assert nc.contains("M306")
+    assert nc.contains("M510")
+    assert nc.contains("M207")
+    assert nc.contains("G28 W0.")
+    assert nc.contains("G55")
+    assert nc.contains("G92 X")
+    assert nc.contains("G74 Z")
+    assert nc.contains("M30")
+
+    assert sm.entries.len() >= 8
+    assert sm.step_for_gcode_line(sm.entries[0].gcode_start_line).is_some()
+
+    let issues = clearnc_core.sanitize.audit_gcode_controller_compliance(nc.to_owned(), .MazakEia)
+    assert issues.is_empty()
+}
+
+test "mazak integrex i-300s smoothx prove_mode and safe_restart emit N-blocks and prove banner" {
+    let plan = sample_drive_hub_plan()
+    let opts = clearnc_core.ir.MillTurnPostOptions { prove_mode: true, safe_restart: true }
+    let (files, _) = post_millturn_with_options(plan, "mazak_integrex_i300s_smoothx", .None, 6100u32, opts)?
+    let .Some(nc) = files.get_view("setup_1") else { assert false; return }
+
+    assert nc.contains("MAZAK INTEGREX I-300S SMOOTHX EIA")
+    assert nc.contains("FIRST-ARTICLE PROVING MODE")
+    assert nc.contains("N100 ")
+    assert nc.contains("N200 ")
+    assert nc.contains("PROVE CHECK")
+
+    let issues = clearnc_core.sanitize.audit_gcode_controller_compliance(nc.to_owned(), .MazakEia)
+    assert issues.is_empty()
+}
+
+test "okuma multus u3000 emits authentic G140 G141 M110 CALL OO88 G71 M02 and clean compliance" {
+    let plan = sample_drive_hub_plan()
+    let (files, sm) = post_millturn(plan, "okuma_multus_u3000", .None, 7001u32)?
+    let .Some(nc) = files.get_view("setup_1") else { assert false; return }
+
+    assert nc.starts_with("$")
+    assert nc.contains(".MIN%")
+    assert nc.contains("G140")
+    assert nc.contains("G141")
+    assert nc.contains("M110")
+    assert nc.contains("M109")
+    assert nc.contains("M146")
+    assert nc.contains("M147")
+    assert nc.contains("CALL OO88 PX=")
+    assert nc.contains("CALL OO88 (CANCEL 3D COORDINATE CONVERSION)")
+    assert nc.contains("T010101")
+    assert nc.contains("G71 X")
+    assert nc.contains("M151")
+    assert nc.contains("M248")
+    assert nc.contains("M150")
+    assert nc.contains("M84")
+    assert nc.contains("M02")
+
+    assert sm.entries.len() >= 8
+    let issues = clearnc_core.sanitize.audit_gcode_controller_compliance(nc.to_owned(), .OkumaOsp)
+    assert issues.is_empty()
+}
+
+test "siemens 840d millturn emits MPF DIAMON SETMS CYCLE800 COUPON and clean compliance" {
+    let plan = sample_drive_hub_plan()
+    let (files, _) = post_millturn(plan, "siemens_840d_millturn", .None, 8001u32)?
+    let .Some(nc) = files.get_view("setup_1") else { assert false; return }
+
+    assert nc.starts_with("%_N_")
+    assert nc.contains("DIAMON")
+    assert nc.contains("DIAMOF")
+    assert nc.contains("SETMS(1)")
+    assert nc.contains("SETMS(2)")
+    assert nc.contains("CYCLE800(")
+    assert nc.contains("COUPON(S2,S1")
+    assert nc.contains("COUPOF(S2,S1)")
+    assert nc.contains("M30")
+
+    let issues = clearnc_core.sanitize.audit_gcode_controller_compliance(nc.to_owned(), .Siemens840d)
+    assert issues.is_empty()
+}
+
+test "mazak sub-spindle mode_mill stops with M305 and footer resets M202" {
+    let m1 = clearnc_core.ir.Move { kind: "mode_mill", step_index: 1, step_title: "Sub Milling" }
+    m1.meta.extra_str.insert("spindle", "sub")
+    let m2 = clearnc_core.ir.Move { kind: "tool_change", tool_name: .Some("em10"), step_index: 1, step_title: "Sub Milling" }
+    let m3 = clearnc_core.ir.Move { kind: "spindle", spindle_rpm: .Some(4000.0), spindle_dir: .Some("cw"), step_index: 1, step_title: "Sub Milling" }
+
+    let plan = clearnc_core.ir.MotionPlan {
+        program_name: "Sub_Mill_End_Test",
+        flavor: "mill_turn",
+        material: "4140",
+        tools_used: ["em10"],
+        tools_declared: ["em10"],
+        setups: [
+            clearnc_core.ir.SetupMotion {
+                index: 1,
+                title: "Op2 Sub Mill",
+                orientation: "Z",
+                work_offset: "G54",
+                moves: [m1, m2, m3],
+            },
+        ],
+    }
+
+    let (files, _) = post_millturn(plan, "mazak_integrex_i200st", .None, 6001u32)?
+    let .Some(nc) = files.get_view("setup_1") else { assert false; return }
+    assert nc.contains("M305 (STOP TURNING SPINDLE)")
+    assert nc.contains("M202 (MAZAK TURNING MODE)\nG91 G28 X0. Z0.\nG90\nM30")
+}
+
+test "unknown millturn controller returns MachineError" {
+    let plan = clearnc_core.ir.MotionPlan { program_name: "Empty", flavor: "mill_turn" }
+    let failed = try {
+        let _ = post_millturn(plan, "nonexistent_ctrl", .None, 1000u32)?
+        false
+    } catch {
+        clearnc_core.machines.MachineError { .. } => true,
+    }
+    assert failed
+}
+
+test "work_plane_on from turning mode auto-engages Mazak M200 and Okuma M110 before TWP" {
+    let wp_on = clearnc_core.ir.Move {
+        kind: "work_plane_on",
+        step_index: 1,
+        step_title: "Radial Flat",
+        op_kind: "pocket",
+        source_line: 10,
+    }
+    wp_on.meta.extra_str.insert("name", "Flat_B90")
+    wp_on.meta.extra_num.insert("tilt_b_deg", 90.0)
+    wp_on.meta.extra_num.insert("rotate_c_deg", 0.0)
+    wp_on.meta.extra_num.insert("origin_x", 23.0)
+    wp_on.meta.extra_num.insert("origin_z", -65.0)
+
+    let plan = clearnc_core.ir.MotionPlan {
+        program_name: "Guard_TWP_Mode",
+        flavor: "mill_turn",
+        material: "4140",
+        tools_used: ["em10"],
+        tools_declared: ["em10"],
+        setups: [
+            clearnc_core.ir.SetupMotion {
+                index: 1,
+                title: "Setup 1",
+                work_offset: "G54",
+                moves: [
+                    wp_on,
+                    clearnc_core.ir.Move {
+                        kind: "spindle",
+                        spindle_rpm: .Some(4200.0),
+                        spindle_dir: .Some("cw"),
+                        tool_name: .Some("em10"),
+                        step_index: 1,
+                        step_title: "Radial Flat",
+                        op_kind: "pocket",
+                        source_line: 11,
+                    },
+                    clearnc_core.ir.Move {
+                        kind: "work_plane_off",
+                        step_index: 1,
+                        step_title: "Radial Flat",
+                        op_kind: "pocket",
+                        source_line: 12,
+                    },
+                ],
+            },
+        ],
+    }
+
+    let (mz_map, _) = post_millturn(plan, "mazak_integrex_i200st", .None, 7001)?
+    let mz_nc = mz_map.get("setup_1")?
+    let m200_idx = mz_nc.find("M200")?
+    let g68_idx = mz_nc.find("G68.2")?
+    let m203_idx = mz_nc.find("M203")?
+    assert m200_idx < g68_idx
+    assert m200_idx < m203_idx
+
+    let (ok_map, _) = post_millturn(plan, "okuma_multus_u3000", .None, 7001)?
+    let ok_nc = ok_map.get("setup_1")?
+    let m110_idx = ok_nc.find("M110")?
+    let oo88_idx = ok_nc.find("CALL OO88")?
+    assert m110_idx < oo88_idx
+}

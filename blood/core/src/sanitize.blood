@@ -1,0 +1,1075 @@
+/// Universal Controller-Aware G-Code Output Sanitizer & Hardware-Compliance Auditor (`CNC-GC12`).
+///
+/// Enforces strict physical CNC controller grammar limits across ClearNC post-processors
+/// and independent verifiers:
+/// 1. Pure 7-bit printable ASCII (`0x20..=0x7E`), zero UTF-8 multibyte bytes, zero BOM, zero control chars.
+/// 2. Zero nested or unbalanced parentheses on ISO controllers.
+/// 3. Zero unsafe/macro-triggering symbols inside ISO `(...)` comments while preserving executable code.
+/// 4. Controller-safe comment line lengths (`<= 72` ISO parens, `<= 100` Siemens/Heidenhain semicolon).
+/// 5. Exact 1:1 `SourceMap` line-count preservation via `sanitize_line_in_place` / `sanitize_lines_in_place`.
+namespace clearnc_core.sanitize
+
+/// Native comment delimiter style for a CNC controller family.
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum CommentStyle {
+    /// ISO RS274D parenthetical comments `(...)` — strictly NO nested `(` or `)`.
+    Parens,
+    /// Semicolon comments `; ...` (Siemens SINUMERIK / Heidenhain).
+    Semicolon,
+}
+
+/// Hardware-level G-code lexical & comment limits for a CNC controller dialect.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ControllerGcodeLimits {
+    pub strict_ascii: bool,
+    pub comment_style: CommentStyle,
+    pub max_comment_line_len: u64,
+    pub forbid_macro_brackets_in_comments: bool,
+}
+
+/// Resolve controller-specific G-code limits for a `ControllerDialect`.
+pub fn ControllerGcodeLimits.for_dialect(
+    dialect: clearnc_core.machines.ControllerDialect,
+) -> ControllerGcodeLimits {
+    match dialect {
+        .Siemens840d => ControllerGcodeLimits {
+            strict_ascii: true,
+            comment_style: .Semicolon,
+            max_comment_line_len: 100,
+            forbid_macro_brackets_in_comments: false,
+        },
+        _ => ControllerGcodeLimits {
+            strict_ascii: true,
+            comment_style: .Parens,
+            max_comment_line_len: 72,
+            forbid_macro_brackets_in_comments: true,
+        },
+    }
+}
+
+/// Limits for Heidenhain TNC controllers (`;` comments, 100-char line cap).
+pub fn ControllerGcodeLimits.heidenhain() -> ControllerGcodeLimits {
+    ControllerGcodeLimits {
+        strict_ascii: true,
+        comment_style: .Semicolon,
+        max_comment_line_len: 100,
+        forbid_macro_brackets_in_comments: false,
+    }
+}
+
+/// Specific hardware-compliance violation category reported by `audit_gcode_controller_compliance`.
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ComplianceViolationKind {
+    NonAsciiByte,
+    ControlCharacter,
+    NestedParenthesis,
+    UnbalancedParenthesis,
+    ForbiddenCommentSymbol,
+    CommentLineTooLong,
+    ParenCommentOnSemicolonController,
+}
+
+/// A single hardware-compliance violation found on a specific 1-based NC line.
+@derive(Eq, Show, std.Json)
+pub struct GcodeComplianceIssue {
+    pub line: u64,
+    pub kind: ComplianceViolationKind,
+    pub message: str,
+    pub hint: str,
+}
+
+/// Returns `true` if Unicode scalar `ch` is forbidden inside an ISO RS274D `(...)` comment.
+pub fn is_forbidden_iso_comment_char(ch: u32) -> bool {
+    match ch {
+        '(' | ')' | '[' | ']' | '{' | '}' | '|' | '<' | '>' | '!' | '&' | '%' | ';' | '#' | '$'
+        | '@' | '\\' | '"' => true,
+        _ => false,
+    }
+}
+
+priv fn bytes_to_str_unchecked(b: std.bytes.Bytes) -> str {
+    b.to_str() ?? ""
+}
+
+priv fn push_ascii_upper_u32(mut b: std.bytes.Bytes, cp: u32) {
+    let u = cp.to_u8()
+    b.push_byte(std.text.ascii_upper(u))
+}
+
+priv fn is_ascii_alnum_u32(cp: u32) -> bool {
+    (cp >= '0' && cp <= '9') || (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z')
+}
+
+priv fn trim_end_spaces(s: str) -> str {
+    let end: u64 = s.len()
+    while end > 0 && s.byte(end - 1) == ' ' {
+        end -= 1
+    }
+    let slice: view str = s[0..end]
+    slice.to_owned()
+}
+
+priv fn trim_end_crlf(s: str) -> str {
+    let end: u64 = s.len()
+    while end > 0 {
+        let b = s.byte(end - 1)
+        if b == '\r' || b == '\n' {
+            end -= 1
+        } else {
+            break
+        }
+    }
+    let slice: view str = s[0..end]
+    slice.to_owned()
+}
+
+priv fn strip_leading_bom(s: str) -> str {
+    if s.len() >= 3 && s.byte(0) == 0xEF && s.byte(1) == 0xBB && s.byte(2) == 0xBF {
+        let rest: view str = s[3..]
+        return rest.to_owned()
+    }
+    s.clone()
+}
+
+/// Sanitize free-form comment text into strictly controller-safe, readable, uppercase
+/// 7-bit printable ASCII with zero nested parens, zero non-ASCII bytes, and zero
+/// unsafe control/macro symbols.
+pub fn sanitize_comment_body(
+    text: str,
+    dialect: clearnc_core.machines.ControllerDialect,
+) -> str {
+    let _ = dialect
+    let raw = std.bytes.Bytes.with_capacity(text.len() + 16)
+    let at: u64 = 0
+    while at < text.len() {
+        let dec = std.text.decode_char(text, at)
+        let cp: u32 = dec.c
+        let next_at = at + dec.len
+        if cp == 0xFEFF {
+            at = next_at
+            continue
+        }
+        if cp == '-' && next_at < text.len() && text.byte(next_at) == '>' {
+            raw.push_str(" TO ")
+            at = next_at + 1
+            continue
+        }
+        if cp == '>' && next_at < text.len() && text.byte(next_at) == '=' {
+            raw.push_str(" MIN ")
+            at = next_at + 1
+            continue
+        }
+        if cp == '<' && next_at < text.len() && text.byte(next_at) == '=' {
+            raw.push_str(" MAX ")
+            at = next_at + 1
+            continue
+        }
+        match cp {
+            0x00D8 | 0x00F8 | 0x2300 => raw.push_str(" DIA "),
+            0x2014 | 0x2013 | 0x2212 => raw.push_str(" - "),
+            0x2192 | 0x21D2 | 0x279C => raw.push_str(" TO "),
+            0x00B1 => raw.push_str("+-"),
+            0x2265 => raw.push_str(" MIN "),
+            0x2264 => raw.push_str(" MAX "),
+            0x00B0 => raw.push_str(" DEG "),
+            0x00D7 => raw.push_byte('X'),
+            0x03B8 | 0x0398 => raw.push_str(" THETA "),
+            0x00B7 | 0x2022 => raw.push_str(" / "),
+            0x00B5 | 0x03BC => raw.push_byte('U'),
+            0x00B2 => raw.push_byte('2'),
+            0x00B3 => raw.push_byte('3'),
+            0x00BD => raw.push_str("1/2"),
+            0x00BC => raw.push_str("1/4"),
+            0x00BE => raw.push_str("3/4"),
+            '|' => raw.push_str(" / "),
+            '&' => raw.push_str(" AND "),
+            ';' => raw.push_str(", "),
+            '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '!' | '%' | '#' | '$' | '@' | '\\'
+            | '"' | '\'' | '`' | '~' | '^' | '?' | 0x2019 | 0x2018 | 0x201C | 0x201D => {
+                raw.push_byte(' ')
+            }
+            ' ' | '.' | '_' | '/' | '+' | '-' | ':' | '=' | ',' | '*' => raw.push_byte(cp.to_u8()),
+            _ => {
+                if is_ascii_alnum_u32(cp) {
+                    push_ascii_upper_u32(mut raw, cp)
+                } else {
+                    raw.push_byte(' ')
+                }
+            }
+        }
+        at = next_at
+    }
+
+    let raw_bytes = raw.view_of()
+    let out = std.bytes.Bytes.with_capacity(raw_bytes.len())
+    let prev_space = true
+    for i in 0..raw_bytes.len() {
+        let b = raw_bytes[i]
+        if b == ' ' {
+            if !prev_space {
+                out.push_byte(' ')
+                prev_space = true
+            }
+        } else {
+            if (b == ':' || b == ',') && out.len() > 0 {
+                let ov = out.view_of()
+                if ov[ov.len() - 1] == ' ' {
+                    out.truncate(ov.len() - 1)
+                }
+            }
+            out.push_byte(b)
+            prev_space = false
+        }
+    }
+    while out.len() > 0 {
+        let ov = out.view_of()
+        if ov[ov.len() - 1] == ' ' {
+            out.truncate(ov.len() - 1)
+        } else {
+            break
+        }
+    }
+    bytes_to_str_unchecked(out)
+}
+
+/// Truncate an already-sanitized ASCII comment body to at most `max_len` bytes,
+/// preferring a clean word boundary when possible.
+pub fn truncate_comment_body(body: str, max_len: u64) -> str {
+    if body.len() <= max_len {
+        return body.clone()
+    }
+    if max_len == 0 {
+        return ""
+    }
+    if body.byte(max_len) == ' ' {
+        let slice: view str = body[0..max_len]
+        return trim_end_spaces(slice.to_owned())
+    }
+    let last_sp: Option<u64> = .None
+    for i in 0..max_len {
+        if body.byte(i) == ' ' {
+            last_sp = .Some(i)
+        }
+    }
+    let cut_len = match last_sp {
+        .Some(sp) if sp >= max_len / 2 => sp,
+        _ => max_len,
+    }
+    let cut: view str = body[0..cut_len]
+    trim_end_spaces(cut.to_owned())
+}
+
+/// Format a single controller comment line (truncated safely to `max_comment_line_len`).
+pub fn format_comment_line(text: str, dialect: clearnc_core.machines.ControllerDialect) -> str {
+    let limits = ControllerGcodeLimits.for_dialect(dialect)
+    let raw_body = sanitize_comment_body(text, dialect)
+    let body = if raw_body.is_empty() { "CLEARNC" } else { raw_body }
+    let max_body = if limits.max_comment_line_len > 2 {
+        limits.max_comment_line_len - 2
+    } else {
+        1
+    }
+    let cut = truncate_comment_body(body, max_body)
+    match limits.comment_style {
+        .Parens => "(${cut})",
+        .Semicolon => "; ${cut}",
+    }
+}
+
+/// Sanitize the executable (non-comment) portion of an NC line into pure 7-bit printable ASCII.
+priv fn sanitize_code_fragment(code: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(code.len())
+    let at: u64 = 0
+    while at < code.len() {
+        let dec = std.text.decode_char(code, at)
+        let cp: u32 = dec.c
+        if cp == 0xFEFF {
+            // strip BOM
+        } else if cp == 0x2014 || cp == 0x2013 || cp == 0x2212 {
+            out.push_byte('-')
+        } else if cp == '\t' || cp == '\r' || cp == '\n' {
+            out.push_byte(' ')
+        } else if cp >= 0x20 && cp <= 0x7E {
+            out.push_byte(cp.to_u8())
+        } else {
+            out.push_byte(' ')
+        }
+        at += dec.len
+    }
+    let s = bytes_to_str_unchecked(out)
+    s.trim()
+}
+
+/// Format a code block with an inline controller comment, strictly respecting
+/// `max_comment_line_len` without ever truncating executable G-code.
+pub fn format_inline_comment(
+    code: str,
+    text: str,
+    dialect: clearnc_core.machines.ControllerDialect,
+) -> str {
+    let limits = ControllerGcodeLimits.for_dialect(dialect)
+    let code_clean = sanitize_code_fragment(code)
+    let body = sanitize_comment_body(text, dialect)
+    if body.is_empty() {
+        return code_clean
+    }
+    if code_clean.is_empty() {
+        return format_comment_line(body, dialect)
+    }
+    let overhead = code_clean.len() + 3
+    if overhead + 4 > limits.max_comment_line_len {
+        return code_clean
+    }
+    let max_body = limits.max_comment_line_len - overhead
+    let cut = truncate_comment_body(body, max_body)
+    if cut.is_empty() {
+        return code_clean
+    }
+    match limits.comment_style {
+        .Parens => "${code_clean} (${cut})",
+        .Semicolon => "${code_clean} ; ${cut}",
+    }
+}
+
+/// Word-wrap `text` into 1..N controller-compliant comment lines.
+pub fn wrap_comment_lines(
+    text: str,
+    dialect: clearnc_core.machines.ControllerDialect,
+) -> Vec<str> {
+    wrap_comment_lines_with_options(text, dialect, "", .None)
+}
+
+/// Word-wrap `text` into 1..N controller-compliant comment lines with continuation prefix.
+pub fn wrap_comment_lines_with_indent(
+    text: str,
+    dialect: clearnc_core.machines.ControllerDialect,
+    cont_prefix: str,
+) -> Vec<str> {
+    wrap_comment_lines_with_options(text, dialect, cont_prefix, .None)
+}
+
+/// Word-wrap `text` into 1..N controller-compliant comment lines with optional continuation prefix
+/// and optional inner-length cap (clamped to controller limits).
+pub fn wrap_comment_lines_with_options(
+    text: str,
+    dialect: clearnc_core.machines.ControllerDialect,
+    cont_prefix: str,
+    max_inner_override: Option<u64>,
+) -> Vec<str> {
+    let limits = ControllerGcodeLimits.for_dialect(dialect)
+    let clean = sanitize_comment_body(text, dialect)
+    if clean.is_empty() {
+        return []
+    }
+    let raw_inner = if limits.max_comment_line_len > 2 {
+        limits.max_comment_line_len - 2
+    } else {
+        8
+    }
+    let controller_inner = if raw_inner < 8 { 8 } else { raw_inner }
+    let inner_limit = match max_inner_override {
+        .Some(cap) => {
+            let clamped = if cap < controller_inner { cap } else { controller_inner }
+            if clamped < 8 { 8 } else { clamped }
+        }
+        .None => controller_inner,
+    }
+    let max_prefix = inner_limit / 4
+    let pref_buf = std.bytes.Bytes.new()
+    let pat: u64 = 0
+    while pat < cont_prefix.len() && pref_buf.len() < max_prefix {
+        let dec = std.text.decode_char(cont_prefix, pat)
+        let cp: u32 = dec.c
+        if cp >= 0x20 && cp <= 0x7E && !is_forbidden_iso_comment_char(cp) {
+            pref_buf.push_byte(cp.to_u8())
+        }
+        pat += dec.len
+    }
+    let safe_prefix = bytes_to_str_unchecked(pref_buf)
+
+    let wrapped: Vec<str> = []
+    let current = std.bytes.Bytes.new()
+    let words = clean.split(" ")
+
+    for word in words {
+        if word.is_empty() {
+            continue
+        }
+        if current.is_empty() {
+            let prefix: view str = if wrapped.is_empty() { "" } else { safe_prefix }
+            let avail = if inner_limit > prefix.len() {
+                inner_limit - prefix.len()
+            } else {
+                1
+            }
+            if word.len() <= avail {
+                current.push_str(prefix)
+                current.push_str(word)
+            } else {
+                let offset: u64 = 0
+                while offset < word.len() {
+                    let p: view str = if wrapped.is_empty() && current.is_empty() {
+                        ""
+                    } else {
+                        safe_prefix
+                    }
+                    let a = if inner_limit > p.len() { inner_limit - p.len() } else { 1 }
+                    let rem = word.len() - offset
+                    let take = if rem < a { rem } else { a }
+                    let head: view str = word[offset..offset + take]
+                    offset += take
+                    if offset >= word.len() {
+                        current.push_str(p)
+                        current.push_str(head)
+                    } else {
+                        wrapped.push("${p}${head}")
+                    }
+                }
+            }
+        } else if current.len() + 1 + word.len() <= inner_limit {
+            current.push_byte(' ')
+            current.push_str(word)
+        } else {
+            wrapped.push(bytes_to_str_unchecked(current))
+            current.clear()
+            let avail = if inner_limit > safe_prefix.len() {
+                inner_limit - safe_prefix.len()
+            } else {
+                1
+            }
+            if word.len() <= avail {
+                current.push_str(safe_prefix)
+                current.push_str(word)
+            } else {
+                let offset: u64 = 0
+                while offset < word.len() {
+                    let rem = word.len() - offset
+                    let take = if rem < avail { rem } else { avail }
+                    let head: view str = word[offset..offset + take]
+                    offset += take
+                    if offset >= word.len() {
+                        current.push_str(safe_prefix)
+                        current.push_str(head)
+                    } else {
+                        wrapped.push("${safe_prefix}${head}")
+                    }
+                }
+            }
+        }
+    }
+    if !current.is_empty() {
+        wrapped.push(bytes_to_str_unchecked(current))
+    }
+
+    let out: Vec<str> = []
+    for chunk in wrapped {
+        match limits.comment_style {
+            .Parens => out.push("(${chunk})"),
+            .Semicolon => out.push("; ${chunk}"),
+        }
+    }
+    out
+}
+
+priv fn find_semicolon_outside_quotes(line: str) -> Option<u64> {
+    let in_quotes = false
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if b == '"' {
+            in_quotes = !in_quotes
+        } else if b == ';' && !in_quotes {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn collapse_midline_spaces(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let prev_space = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == ' ' {
+            if !prev_space {
+                out.push_byte(' ')
+                prev_space = true
+            }
+        } else {
+            out.push_byte(b)
+            prev_space = false
+        }
+    }
+    let res = bytes_to_str_unchecked(out)
+    res.trim()
+}
+
+/// Sanitize a single NC line strictly in-place (preserving exact 1:1 line count for `SourceMap`)
+/// so it is guaranteed to pass `audit_gcode_controller_compliance` for `dialect`.
+pub fn sanitize_line_in_place(line: str, dialect: clearnc_core.machines.ControllerDialect) -> str {
+    let no_bom = strip_leading_bom(line)
+    let stripped = trim_end_crlf(no_bom)
+    if stripped.trim().is_empty() {
+        return ""
+    }
+
+    let limits = ControllerGcodeLimits.for_dialect(dialect)
+    match limits.comment_style {
+        .Semicolon => {
+            let trimmed = stripped.trim()
+            if trimmed.starts_with(";$$PATH=") {
+                let clean = sanitize_code_fragment(trimmed)
+                if clean.len() <= limits.max_comment_line_len {
+                    return clean
+                }
+                let cut: view str = clean[0..limits.max_comment_line_len]
+                return trim_end_spaces(cut.to_owned())
+            }
+            if find_semicolon_outside_quotes(stripped) is .Some(semi_idx) {
+                let code_raw: view str = stripped[0..semi_idx]
+                let code_part = sanitize_code_fragment(code_raw)
+                let comment_raw: view str = stripped[semi_idx + 1..]
+                let body = sanitize_comment_body(comment_raw, dialect)
+                if code_part.is_empty() {
+                    if body.is_empty() {
+                        return ";"
+                    }
+                    let max_body = if limits.max_comment_line_len > 2 {
+                        limits.max_comment_line_len - 2
+                    } else {
+                        1
+                    }
+                    let cut = truncate_comment_body(body, max_body)
+                    return "; ${cut}"
+                }
+                if body.is_empty() {
+                    return code_part
+                }
+                let overhead = code_part.len() + 3
+                if overhead + 4 <= limits.max_comment_line_len {
+                    let max_body = limits.max_comment_line_len - overhead
+                    let cut = truncate_comment_body(body, max_body)
+                    if cut.is_empty() {
+                        return code_part
+                    }
+                    return "${code_part} ; ${cut}"
+                }
+                return code_part
+            }
+            if trimmed.starts_with("(") && trimmed.ends_with(")") && trimmed.len() >= 2 {
+                let inner: view str = trimmed[1..trimmed.len() - 1]
+                let body = sanitize_comment_body(inner, dialect)
+                if body.is_empty() {
+                    return ";"
+                }
+                let max_body = if limits.max_comment_line_len > 2 {
+                    limits.max_comment_line_len - 2
+                } else {
+                    1
+                }
+                let cut = truncate_comment_body(body, max_body)
+                return "; ${cut}"
+            }
+            sanitize_code_fragment(stripped)
+        }
+        .Parens => {
+            let trimmed = stripped.trim()
+            if trimmed == "%" {
+                return "%"
+            }
+            if dialect == .OkumaOsp
+                && trimmed.starts_with("$")
+                && !trimmed.contains("(")
+                && !trimmed.contains(")")
+            {
+                return sanitize_code_fragment(trimmed)
+            }
+
+            let code_buf = std.bytes.Bytes.with_capacity(stripped.len())
+            let comments: Vec<str> = []
+            let cur_comment = std.bytes.Bytes.new()
+            let depth: u64 = 0
+
+            let at: u64 = 0
+            while at < stripped.len() {
+                let dec = std.text.decode_char(stripped, at)
+                let cp: u32 = dec.c
+                let slice: view str = stripped[at..at + dec.len]
+                if cp == '(' {
+                    if depth == 0 {
+                        depth = 1
+                        cur_comment.clear()
+                    } else {
+                        depth += 1
+                        cur_comment.push_byte('(')
+                    }
+                } else if cp == ')' {
+                    if depth == 0 {
+                        // Stray unbalanced closing paren outside comment — strip cleanly.
+                    } else if depth == 1 {
+                        depth = 0
+                        comments.push(bytes_to_str_unchecked(cur_comment))
+                        cur_comment.clear()
+                    } else {
+                        depth -= 1
+                        cur_comment.push_byte(')')
+                    }
+                } else if depth > 0 {
+                    cur_comment.push_str(slice)
+                } else {
+                    code_buf.push_str(slice)
+                }
+                at += dec.len
+            }
+            if depth > 0 {
+                comments.push(bytes_to_str_unchecked(cur_comment))
+            }
+
+            let code_raw = bytes_to_str_unchecked(code_buf)
+            let code_clean = if comments.is_empty() {
+                sanitize_code_fragment(code_raw)
+            } else {
+                collapse_midline_spaces(sanitize_code_fragment(code_raw))
+            }
+
+            if comments.is_empty() {
+                return code_clean
+            }
+
+            let sanitized_parts: Vec<str> = []
+            for c in comments {
+                let s = sanitize_comment_body(c, dialect)
+                if !s.is_empty() {
+                    sanitized_parts.push(s)
+                }
+            }
+            let merged_body = std.text.join(sanitized_parts, " / ")
+
+            if code_clean.is_empty() {
+                let body = if merged_body.is_empty() { "CLEARNC" } else { merged_body }
+                let max_body = if limits.max_comment_line_len > 2 {
+                    limits.max_comment_line_len - 2
+                } else {
+                    1
+                }
+                let cut = truncate_comment_body(body, max_body)
+                return "(${cut})"
+            }
+            if merged_body.is_empty() {
+                return code_clean
+            }
+            let overhead = code_clean.len() + 3
+            if overhead + 4 <= limits.max_comment_line_len {
+                let max_body = limits.max_comment_line_len - overhead
+                let cut = truncate_comment_body(merged_body, max_body)
+                if cut.is_empty() {
+                    return code_clean
+                }
+                return "${code_clean} (${cut})"
+            }
+            code_clean
+        }
+    }
+}
+
+/// Sanitize every NC line in `lines` in-place while preserving exact 1:1 line count and
+/// `SourceMap` line indices.
+pub fn sanitize_lines_in_place(
+    mut lines: Vec<str>,
+    dialect: clearnc_core.machines.ControllerDialect,
+) {
+    for line in mut lines {
+        line = sanitize_line_in_place(line, dialect)
+    }
+}
+
+/// Splits text into lines matching Rust `str::lines()` (splits on `\n` or `\r\n`, preserves lone `\r`).
+priv fn split_audit_lines(gcode: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if gcode.is_empty() {
+        return out
+    }
+    let start: u64 = 0
+    for i in 0..gcode.len() {
+        if gcode.byte(i) == '\n' {
+            let end = if i > start && gcode.byte(i - 1) == '\r' { i - 1 } else { i }
+            let slice: view str = gcode[start..end]
+            out.push(slice.to_owned())
+            start = i + 1
+        }
+    }
+    if start < gcode.len() {
+        let slice: view str = gcode[start..gcode.len()]
+        out.push(slice.to_owned())
+    }
+    out
+}
+
+/// Independently audit emitted G-code against physical CNC controller lexical & comment limits (`CNC-GC12`).
+pub fn audit_gcode_controller_compliance(
+    gcode: str,
+    dialect: clearnc_core.machines.ControllerDialect,
+) -> Vec<GcodeComplianceIssue> {
+    let limits = ControllerGcodeLimits.for_dialect(dialect)
+    let issues: Vec<GcodeComplianceIssue> = []
+    let lines = split_audit_lines(gcode)
+
+    for idx in 0..lines.len() {
+        let line_no = idx + 1
+        let raw_line = lines[idx]
+
+        if limits.strict_ascii {
+            // Check first non-ASCII Unicode scalar
+            let at: u64 = 0
+            while at < raw_line.len() {
+                let dec = std.text.decode_char(raw_line, at)
+                let cp: u32 = dec.c
+                if cp > 0x7F {
+                    let msg = if cp == 0xFEFF {
+                        "UTF-8 BOM (U+FEFF) detected on ${dialect.display_name()} NC output; controller requires pure 7-bit ASCII."
+                    } else {
+                        let hex = std.text.fmt_hex_u64_upper(cp.to_u64(), 4)
+                        let ch_s: view str = raw_line[at..at + dec.len]
+                        "Non-ASCII character '${ch_s}' (U+${hex}) detected on ${dialect.display_name()} NC output; controller requires pure 7-bit ASCII (0x20..0x7E)."
+                    }
+                    issues.push(GcodeComplianceIssue {
+                        line: line_no,
+                        kind: .NonAsciiByte,
+                        message: msg,
+                        hint: "Transliterate Unicode symbols (e.g. DIA, -, +-, DEG, TO) via sanitize.",
+                    })
+                    break
+                }
+                at += dec.len
+            }
+
+            // Check first ASCII control byte (< 0x20 or == 0x7F)
+            for bi in 0..raw_line.len() {
+                let b = raw_line.byte(bi)
+                if b < 0x20 || b == 0x7F {
+                    let hex = std.text.fmt_hex_u64_upper(b.to_u64(), 2)
+                    issues.push(GcodeComplianceIssue {
+                        line: line_no,
+                        kind: .ControlCharacter,
+                        message: "Non-printable ASCII control byte 0x${hex} detected on ${dialect.display_name()} NC output.",
+                        hint: "Emit only printable 7-bit ASCII (0x20..0x7E) separated by line feeds.",
+                    })
+                    break
+                }
+            }
+        }
+
+        match limits.comment_style {
+            .Parens => {
+                let depth: u64 = 0
+                let has_comment = false
+                let reported_nested = false
+                let reported_unbalanced = false
+                let forbidden: Vec<u32> = []
+                let char_len: u64 = 0
+
+                let at: u64 = 0
+                while at < raw_line.len() {
+                    let dec = std.text.decode_char(raw_line, at)
+                    let cp: u32 = dec.c
+                    char_len += 1
+                    if cp == '(' {
+                        has_comment = true
+                        if depth >= 1 && !reported_nested {
+                            issues.push(GcodeComplianceIssue {
+                                line: line_no,
+                                kind: .NestedParenthesis,
+                                message: "Nested parenthesis inside comment on ${dialect.display_name()} - ISO controllers close the comment at the first ')' and parse the remainder as broken G-code.",
+                                hint: "Strip inner '(' and ')' from all comment text before wrapping in (...).",
+                            })
+                            reported_nested = true
+                        }
+                        depth += 1
+                    } else if cp == ')' {
+                        if depth == 0 {
+                            if !reported_unbalanced {
+                                issues.push(GcodeComplianceIssue {
+                                    line: line_no,
+                                    kind: .UnbalancedParenthesis,
+                                    message: "Unmatched closing parenthesis ')' outside comment on ${dialect.display_name()}.",
+                                    hint: "Every ')' must match an opening '(' on the same block.",
+                                })
+                                reported_unbalanced = true
+                            }
+                        } else {
+                            depth -= 1
+                        }
+                    } else if depth >= 1
+                        && limits.forbid_macro_brackets_in_comments
+                        && is_forbidden_iso_comment_char(cp)
+                        && !forbidden.contains(cp)
+                    {
+                        forbidden.push(cp)
+                    }
+                    at += dec.len
+                }
+
+                if depth > 0 && !reported_unbalanced {
+                    issues.push(GcodeComplianceIssue {
+                        line: line_no,
+                        kind: .UnbalancedParenthesis,
+                        message: "Unclosed opening parenthesis '(' on ${dialect.display_name()} - controller will swallow subsequent blocks or alarm.",
+                        hint: "Close every parenthetical comment with ')' on the same block.",
+                    })
+                }
+
+                if !forbidden.is_empty() {
+                    let sym_parts: Vec<str> = []
+                    for fc in forbidden {
+                        let sb = std.bytes.Bytes.new()
+                        sb.push_byte('\'')
+                        sb.push_byte(fc.to_u8())
+                        sb.push_byte('\'')
+                        sym_parts.push(bytes_to_str_unchecked(sb))
+                    }
+                    let sym_list = std.text.join(sym_parts, ", ")
+                    issues.push(GcodeComplianceIssue {
+                        line: line_no,
+                        kind: .ForbiddenCommentSymbol,
+                        message: "Forbidden symbol(s) ${sym_list} inside ISO comment on ${dialect.display_name()} (breaks screen scrolling, macro parser, or DNC framing).",
+                        hint: "Sanitize comments to remove [ ] { } | < > ! & % ; # $ @ \\ \" before emitting (...).",
+                    })
+                }
+
+                if has_comment && char_len > limits.max_comment_line_len {
+                    issues.push(GcodeComplianceIssue {
+                        line: line_no,
+                        kind: .CommentLineTooLong,
+                        message: "Comment line length ${char_len} exceeds ${dialect.display_name()} limit of ${limits.max_comment_line_len} characters.",
+                        hint: "Wrap or truncate comment lines to <= ${limits.max_comment_line_len} characters for ${dialect.display_name()}.",
+                    })
+                }
+            }
+            .Semicolon => {
+                let semi_idx = find_semicolon_outside_quotes(raw_line)
+                let code_part: view str = match semi_idx {
+                    .Some(si) => raw_line[0..si],
+                    .None => raw_line[0..raw_line.len()],
+                }
+                if code_part.trim().starts_with("(") {
+                    issues.push(GcodeComplianceIssue {
+                        line: line_no,
+                        kind: .ParenCommentOnSemicolonController,
+                        message: "ISO parenthetical comment '(...)' emitted on ${dialect.display_name()} - controller requires ';' comments.",
+                        hint: "Use '; ...' comments on Siemens SINUMERIK / Heidenhain controllers.",
+                    })
+                }
+                let char_len = std.text.char_count(raw_line)
+                if semi_idx.is_some() && char_len > limits.max_comment_line_len {
+                    issues.push(GcodeComplianceIssue {
+                        line: line_no,
+                        kind: .CommentLineTooLong,
+                        message: "Comment line length ${char_len} exceeds ${dialect.display_name()} limit of ${limits.max_comment_line_len} characters.",
+                        hint: "Wrap or truncate comment lines to <= ${limits.max_comment_line_len} characters for ${dialect.display_name()}.",
+                    })
+                }
+            }
+        }
+    }
+
+    issues
+}
+
+/// Normalize compiled G-code text to CNC-standard CRLF (`\r\n`) line endings,
+/// ending cleanly with a trailing `\r\n`.
+pub fn normalize_gcode_crlf(gcode: str) -> str {
+    if gcode.is_empty() {
+        return ""
+    }
+    let lf = gcode.replace("\r\n", "\n").replace("\r", "\n")
+    let end: u64 = lf.len()
+    while end > 0 && lf.byte(end - 1) == '\n' {
+        end -= 1
+    }
+    if end == 0 {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(end + 16)
+    for i in 0..end {
+        let b = lf.byte(i)
+        if b == '\n' {
+            out.push_str("\r\n")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_str("\r\n")
+    bytes_to_str_unchecked(out)
+}
+
+priv fn strip_known_program_extension(raw: str) -> str {
+    let trimmed = raw.trim()
+    let lower = std.text.ascii_lower_str(trimmed)
+    let exts: [str; 7] = [".cnc", ".nc", ".eia", ".mpf", ".min", ".ngc", ".tap"]
+    for ext in exts {
+        if lower.ends_with(ext) && trimmed.len() > ext.len() {
+            let cut: view str = trimmed[0..trimmed.len() - ext.len()]
+            return cut.to_owned()
+        }
+    }
+    trimmed
+}
+
+priv fn sanitize_ascii_token(raw: str, allow_underscore: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let at: u64 = 0
+    while at < raw.len() {
+        let dec = std.text.decode_char(raw, at)
+        let cp: u32 = dec.c
+        if is_ascii_alnum_u32(cp) {
+            push_ascii_upper_u32(mut out, cp)
+        } else if allow_underscore && out.len() > 0 {
+            let ov = out.view_of()
+            if ov[ov.len() - 1] != '_' {
+                out.push_byte('_')
+            }
+        }
+        at += dec.len
+    }
+    if allow_underscore {
+        while out.len() > 0 {
+            let ov = out.view_of()
+            if ov[ov.len() - 1] == '_' {
+                out.truncate(ov.len() - 1)
+            } else {
+                break
+            }
+        }
+    }
+    bytes_to_str_unchecked(out)
+}
+
+priv fn normalize_controller_extension(ext: str, default_ext: str) -> str {
+    let trimmed = ext.trim()
+    let start: u64 = 0
+    while start < trimmed.len() && trimmed.byte(start) == '.' {
+        start += 1
+    }
+    let clean = std.bytes.Bytes.new()
+    for i in start..trimmed.len() {
+        let b = trimmed.byte(i)
+        if std.text.is_ascii_alnum(b) {
+            clean.push_byte(std.text.ascii_upper(b))
+        }
+    }
+    if clean.is_empty() {
+        std.text.ascii_upper_str(default_ext)
+    } else {
+        ".${bytes_to_str_unchecked(clean)}"
+    }
+}
+
+priv fn trim_end_underscores(s: str) -> str {
+    let end: u64 = s.len()
+    while end > 0 && s.byte(end - 1) == '_' {
+        end -= 1
+    }
+    let cut: view str = s[0..end]
+    cut.to_owned()
+}
+
+priv fn trim_start_underscores(s: str) -> str {
+    let start: u64 = 0
+    while start < s.len() && s.byte(start) == '_' {
+        start += 1
+    }
+    let cut: view str = s[start..s.len()]
+    cut.to_owned()
+}
+
+priv fn take_ascii_prefix(s: str, max_len: u64) -> str {
+    let take = if s.len() < max_len { s.len() } else { max_len }
+    let cut: view str = s[0..take]
+    cut.to_owned()
+}
+
+/// Format a controller-safe CNC program filename (stem + uppercase extension).
+pub fn sanitize_controller_filename(
+    raw_name: str,
+    dialect: clearnc_core.machines.ControllerDialect,
+    setup_suffix: Option<str>,
+    ext: str,
+) -> str {
+    let resolved_ext = normalize_controller_extension(ext, dialect.file_extension())
+    let is_siemens = dialect == .Siemens840d || resolved_ext == ".MPF"
+    let is_okuma = dialect == .OkumaOsp || resolved_ext == ".MIN"
+    let is_heidenhain = !is_siemens && !is_okuma && resolved_ext == ".H"
+
+    let allow_underscore = !is_okuma
+    let must_start_letter = is_okuma || is_siemens
+    let digit_prefix = if is_okuma { "P" } else if is_siemens { "P_" } else { "" }
+    let max_stem_len: u64 = if is_okuma {
+        16
+    } else if is_siemens || is_heidenhain {
+        24
+    } else {
+        32
+    }
+    let final_ext = if is_okuma {
+        ".MIN"
+    } else if is_siemens {
+        ".MPF"
+    } else if is_heidenhain {
+        ".H"
+    } else {
+        resolved_ext
+    }
+
+    let stripped = strip_known_program_extension(raw_name)
+    let base = sanitize_ascii_token(stripped, allow_underscore)
+    if base.is_empty() {
+        base = "PROGRAM"
+    }
+    if must_start_letter && std.text.is_ascii_digit(base.byte(0)) {
+        base = "${digit_prefix}${base}"
+    }
+
+    let clean_suffix: str = match setup_suffix {
+        .Some(suf) => {
+            let tok = sanitize_ascii_token(suf, allow_underscore)
+            if tok.is_empty() {
+                ""
+            } else if allow_underscore {
+                "_${tok}"
+            } else {
+                tok
+            }
+        }
+        .None => "",
+    }
+
+    let stem = if clean_suffix.is_empty() {
+        let s = take_ascii_prefix(base, max_stem_len)
+        if allow_underscore { s = trim_end_underscores(s) }
+        if s.is_empty() { "PROGRAM" } else { s }
+    } else if clean_suffix.len() >= max_stem_len {
+        let s = trim_start_underscores(clean_suffix)
+        if must_start_letter && !s.is_empty() && std.text.is_ascii_digit(s.byte(0)) {
+            s = "${digit_prefix}${s}"
+        }
+        let trunc = take_ascii_prefix(s, max_stem_len)
+        if allow_underscore { trunc = trim_end_underscores(trunc) }
+        if trunc.is_empty() { "PROGRAM" } else { trunc }
+    } else {
+        let base_budget = max_stem_len - clean_suffix.len()
+        let head = take_ascii_prefix(base, base_budget)
+        if allow_underscore { head = trim_end_underscores(head) }
+        if head.is_empty() {
+            let s = trim_start_underscores(clean_suffix)
+            if must_start_letter && !s.is_empty() && std.text.is_ascii_digit(s.byte(0)) {
+                s = "${digit_prefix}${s}"
+            }
+            take_ascii_prefix(s, max_stem_len)
+        } else {
+            "${head}${clean_suffix}"
+        }
+    }
+
+    "${stem}${final_ext}"
+}

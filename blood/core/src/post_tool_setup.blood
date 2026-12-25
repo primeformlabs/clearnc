@@ -1,0 +1,1318 @@
+/// Companion One-Time Tool Touch-Off / Referencing Setup G-Code Generator (`post_tool_setup`).
+///
+/// Emits a dedicated, crash-safe one-time tool touch-off program alongside clean production
+/// G-code whenever any used tool needs referencing (via `ToolSetupOptions` or `referenced: false`).
+/// Supports all ClearNC controller dialects (Mitsubishi M80, FANUC ISO, Haas NGC, Syntec Turn/Mill,
+/// Mazak INTEGREX EIA, Okuma OSP, Siemens SINUMERIK 840D, Brother Speedio).
+namespace clearnc_core.post_tool_setup
+
+// ============================================================================
+// Self-Contained Fallback Machine Profiles Across Dialects
+// ============================================================================
+
+priv struct SimpleProfileSpec {
+    id: str,
+    manufacturer: str,
+    model: str,
+    flavor: str,
+    dialect: clearnc_core.machines.ControllerDialect,
+    archetype: str,
+    max_rpm: u32,
+    header_label: str,
+}
+
+priv fn make_simple_profile(spec: SimpleProfileSpec) -> clearnc_core.machines.MachineProfile {
+    clearnc_core.machines.MachineProfile {
+        id: spec.id.clone(),
+        name: "${spec.manufacturer} ${spec.model}",
+        manufacturer: spec.manufacturer.clone(),
+        model: spec.model.clone(),
+        controller_display: spec.dialect.display_name(),
+        flavor: spec.flavor.clone(),
+        dialect: spec.dialect,
+        file_extension: spec.dialect.file_extension(),
+        certification: .SpecVerified,
+        certification_label: clearnc_core.machines.CertificationTier.SpecVerified.label(),
+        kinematics: clearnc_core.machines.MachineKinematics {
+            archetype: spec.archetype.clone(),
+            x_travel_mm: 400.0,
+            y_travel_mm: 300.0,
+            z_travel_mm: 500.0,
+            max_spindle_rpm: spec.max_rpm,
+        },
+        options: clearnc_core.machines.MachineOptions {
+            header_controller_label: .Some(spec.header_label.clone()),
+            headstock_side: .Left,
+            turret_position: .RearSlant,
+            default_tool_mounting: .Inverted,
+        },
+        hooks: clearnc_core.machines.CustomMachineHooks {},
+    }
+}
+
+/// Resolves a `MachineProfile` for tool-setup generation across built-in 3-axis, mill-turn,
+/// lathe, and 5-axis controller IDs, falling back cleanly by machining `flavor`.
+pub fn resolve_tool_setup_machine(
+    controller: str,
+    flavor: str,
+) -> clearnc_core.machines.MachineProfile {
+    let cid = std.text.ascii_lower_str(controller.trim())
+    if !cid.is_empty() {
+        if clearnc_core.machines.resolve_builtin_machine(cid) is .Some(m) {
+            return m
+        }
+        let mt_opt: Option<clearnc_core.machines.MachineProfile> = try {
+            .Some(clearnc_core.post_millturn.resolve_millturn_machine(cid)?)
+        } catch {
+            clearnc_core.machines.MachineError { .. } => .None,
+        }
+        if mt_opt is .Some(m) {
+            return m
+        }
+        match cid {
+            "syntec_22ta" | "syntec_lathe" => return make_simple_profile(SimpleProfileSpec { id: "syntec_22ta", manufacturer: "Syntec", model: "22TA", flavor: "lathe", dialect: .SyntecTurn, archetype: "lathe_2axis", max_rpm: 4500, header_label: "SYNTEC 22TA LATHE" }),
+            "fanuc_lathe" | "fanuc_0itf" => return make_simple_profile(SimpleProfileSpec { id: "fanuc_lathe", manufacturer: "FANUC", model: "0i-TF Plus", flavor: "lathe", dialect: .FanucIso, archetype: "lathe_2axis", max_rpm: 4500, header_label: "FANUC 0I-TF PLUS LATHE" }),
+            "haas_st20" | "haas_st10" => return make_simple_profile(SimpleProfileSpec { id: "haas_st20", manufacturer: "Haas", model: "ST-20", flavor: "lathe", dialect: .HaasNgc, archetype: "lathe_2axis", max_rpm: 4000, header_label: "HAAS ST-20 NGC LATHE" }),
+            "okuma_lb3000" | "okuma_lathe" => return make_simple_profile(SimpleProfileSpec { id: "okuma_lb3000", manufacturer: "Okuma", model: "LB3000 EX II", flavor: "lathe", dialect: .OkumaOsp, archetype: "lathe_2axis", max_rpm: 5000, header_label: "OKUMA LB3000 OSP-P300L" }),
+            "siemens_840d_lathe" | "siemens_lathe" => return make_simple_profile(SimpleProfileSpec { id: "siemens_840d_lathe", manufacturer: "Siemens", model: "SINUMERIK 840D Lathe", flavor: "lathe", dialect: .Siemens840d, archetype: "lathe_2axis", max_rpm: 4500, header_label: "SIEMENS SINUMERIK 840D LATHE" }),
+            "siemens_840d_mill" | "siemens_840d" => return make_simple_profile(SimpleProfileSpec { id: "siemens_840d_mill", manufacturer: "Siemens", model: "SINUMERIK 840D Mill", flavor: "mill_3axis", dialect: .Siemens840d, archetype: "vmc_3axis", max_rpm: 12000, header_label: "SIEMENS SINUMERIK 840D MILL" }),
+            "brother_s700x2" | "brother_speedio" => return make_simple_profile(SimpleProfileSpec { id: "brother_s700x2", manufacturer: "Brother", model: "SPEEDIO S700X2", flavor: "mill_3axis", dialect: .BrotherSpeedio, archetype: "vmc_3axis", max_rpm: 16000, header_label: "BROTHER SPEEDIO CNC-D00" }),
+            "okuma_mb5000h" | "okuma_mill" => return make_simple_profile(SimpleProfileSpec { id: "okuma_mb5000h", manufacturer: "Okuma", model: "MB-5000H", flavor: "mill_3axis", dialect: .OkumaOsp, archetype: "vmc_3axis", max_rpm: 15000, header_label: "OKUMA OSP-P300M" }),
+            "fanuc_31ib5" | "fanuc_5axis" => return make_simple_profile(SimpleProfileSpec { id: "fanuc_31ib5", manufacturer: "FANUC", model: "31i-B5", flavor: "mill_5axis", dialect: .FanucIso, archetype: "trunnion_ac", max_rpm: 12000, header_label: "FANUC 31I-B5 5-AXIS" }),
+            _ => {}
+        }
+    }
+    match flavor {
+        "lathe" => make_simple_profile(SimpleProfileSpec { id: "syntec_22ta", manufacturer: "Syntec", model: "22TA", flavor: "lathe", dialect: .SyntecTurn, archetype: "lathe_2axis", max_rpm: 4500, header_label: "SYNTEC 22TA LATHE" }),
+        "mill_turn" => clearnc_core.post_millturn.profile_mazak_integrex_i200st(),
+        "mill_5axis" => make_simple_profile(SimpleProfileSpec { id: "fanuc_31ib5", manufacturer: "FANUC", model: "31i-B5", flavor: "mill_5axis", dialect: .FanucIso, archetype: "trunnion_ac", max_rpm: 12000, header_label: "FANUC 31I-B5 5-AXIS" }),
+        _ => clearnc_core.machines.profile_mitsubishi_m80(),
+    }
+}
+
+// ============================================================================
+// Private Helpers
+// ============================================================================
+
+priv fn pad2(n: u64) -> str { clearnc_core.post_mill3.fmt_u64_pad2(n) }
+priv fn pad4(n: u64) -> str { clearnc_core.post_mill3.fmt_u64_pad4(n) }
+
+priv fn pad5(n: u64) -> str {
+    if n < 10 { "0000${n}" }
+    else if n < 100 { "000${n}" }
+    else if n < 1000 { "00${n}" }
+    else if n < 10000 { "0${n}" }
+    else { "${n}" }
+}
+
+priv fn sanitize_comment(s: str) -> str {
+    let clean = clearnc_core.sanitize.sanitize_comment_body(s, .MitsubishiM80)
+    clearnc_core.sanitize.truncate_comment_body(clean, 70)
+}
+
+priv fn push_comment(
+    mut lines: Vec<str>,
+    dialect: clearnc_core.machines.ControllerDialect,
+    text: str,
+) {
+    let wrapped = clearnc_core.sanitize.wrap_comment_lines(text, dialect)
+    Vec.append_move(mut lines, move wrapped)
+}
+
+priv fn push_m00(
+    mut lines: Vec<str>,
+    dialect: clearnc_core.machines.ControllerDialect,
+    text: str,
+) {
+    lines.push(clearnc_core.sanitize.format_inline_comment("M00", text, dialect))
+}
+
+priv fn setup_program_number(main_program_number: u32) -> u32 {
+    if main_program_number <= 7999 {
+        main_program_number + 1000
+    } else if main_program_number < 8999 {
+        main_program_number + 1
+    } else {
+        8901
+    }
+}
+
+priv fn siemens_setup_ident(name: str) -> str {
+    let up = std.text.ascii_upper_str(name)
+    let buf = std.bytes.Bytes.with_capacity(24)
+    let prev_us = false
+    for i in 0..up.len() {
+        let b = up.byte(i)
+        if (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') {
+            buf.push_byte(b)
+            prev_us = false
+        } else if !prev_us && !buf.is_empty() {
+            buf.push_byte('_')
+            prev_us = true
+        }
+        if buf.len() >= 18 { break }
+    }
+    while buf.len() > 0 {
+        let bv = buf.view_of()
+        if bv[bv.len() - 1] == '_' { buf.truncate(bv.len() - 1) } else { break }
+    }
+    let stem = if buf.is_empty() { "CLEARNC" } else { buf.to_str() ?? "CLEARNC" }
+    "${stem}_TOOL_SETUP"
+}
+
+priv fn map_f64_opt(m: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<f64> {
+    if m.get_view(key) is .Some(v) { return v.as_f64() }
+    .None
+}
+
+priv fn map_f64_or(m: Map<str, clearnc_core.ir.EvalVal>, key: str, default: f64) -> f64 {
+    map_f64_opt(m, key) ?? default
+}
+
+priv fn map_str_opt(m: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<str> {
+    if m.get_view(key) is .Some(v) { return v.as_str() }
+    .None
+}
+
+priv fn map_str_or(m: Map<str, clearnc_core.ir.EvalVal>, key: str, default: str) -> str {
+    match map_str_opt(m, key) {
+        .Some(s) => s,
+        .None => default.clone(),
+    }
+}
+
+priv fn map_bool_opt(m: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<bool> {
+    if m.get_view(key) is .Some(v) { return v.as_bool() }
+    .None
+}
+
+priv fn tool_fields_of(
+    prog: clearnc_core.ir.ExpandedProgram,
+    tname: str,
+) -> Map<str, clearnc_core.ir.EvalVal> {
+    if prog.tools.get_view(tname) is .Some(td) {
+        return td.fields.clone()
+    }
+    Map.new()
+}
+
+/// Strict 4-level precedence determining whether a tool is already referenced:
+/// 1. `tool_setup.tool_referenced_overrides`
+/// 2. Source tool `referenced` field
+/// 3. `tool_setup.include_all_tools` (`true` -> unreferenced)
+/// 4. Default `true` (referenced; backward compatible)
+pub fn is_tool_referenced(
+    prog: clearnc_core.ir.ExpandedProgram,
+    tname: str,
+    tool_setup: clearnc_core.ir.ToolSetupOptions,
+) -> bool {
+    if tool_setup.tool_referenced_overrides.get_view(tname) is .Some(ov) {
+        return ov.to_owned()
+    }
+    let tf = tool_fields_of(prog, tname)
+    if map_bool_opt(tf, "referenced") is .Some(explicit_val) {
+        return explicit_val
+    }
+    if tool_setup.include_all_tools {
+        return false
+    }
+    true
+}
+
+priv fn is_turning_tool_type(tt: str) -> bool {
+    tt == "od_turn"
+        || tt == "id_bore"
+        || tt == "od_groove"
+        || tt == "id_groove"
+        || tt == "face_groove"
+        || tt == "od_thread"
+        || tt == "id_thread"
+        || tt == "part_off"
+}
+
+priv fn is_centerline_lathe_tool(tt: str) -> bool {
+    tt == "twist_drill"
+        || tt == "center_drill"
+        || tt == "spot_drill"
+        || tt == "u_drill"
+        || tt == "indexable_drill"
+        || tt == "reamer"
+        || tt == "tap"
+        || tt == "rigid_tap"
+        || tt == "bar_stop"
+}
+
+priv fn tool_uses_controller_tnrc(prog: clearnc_core.ir.ExpandedProgram, tname: str) -> bool {
+    let tf = tool_fields_of(prog, tname)
+    if map_str_opt(tf, "comp_mode") is .Some(cm) {
+        if std.text.eq_ignore_ascii_case(cm, "controller") { return true }
+    }
+    for setup in prog.setups {
+        for step in setup.steps {
+            for op in step.ops {
+                if map_str_opt(op.fields, "tool") == .Some(tname.clone()) {
+                    if map_str_opt(op.fields, "comp_mode") is .Some(cm) {
+                        if std.text.eq_ignore_ascii_case(cm, "controller") { return true }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn is_jaw_stop_z_zero(prog: clearnc_core.ir.ExpandedProgram) -> bool {
+    if prog.setups.is_empty() { return false }
+    let first = prog.setups[0]
+    let z0 = match map_str_opt(first.datum, "z_zero") {
+        .Some(s) => s,
+        .None => map_str_or(first.datum, "z0", "finished_front_face"),
+    }
+    let low = std.text.ascii_lower_str(z0)
+    low == "jaw_stop" || low == "chuck_face" || low == "back_face" || low == "collet_face"
+}
+
+priv fn infer_lathe_z_ref_label(prog: clearnc_core.ir.ExpandedProgram) -> str {
+    if is_jaw_stop_z_zero(prog) {
+        "CHUCK JAW STOP BACK FACE Z0"
+    } else {
+        "SKIMMED FRONT FACE Z0"
+    }
+}
+
+priv fn extract_stock_id_mm(prog: clearnc_core.ir.ExpandedProgram) -> f64 {
+    let v: Option<f64> = match map_f64_opt(prog.stock, "id") {
+        .Some(x) => .Some(x),
+        .None => match map_f64_opt(prog.stock, "pre_bore") {
+            .Some(x) => .Some(x),
+            .None => map_f64_opt(prog.stock, "bore"),
+        },
+    }
+    match v {
+        .Some(x) if x > 0.0 => x,
+        _ => 0.0,
+    }
+}
+
+priv fn program_uses_tailstock(
+    prog: clearnc_core.ir.ExpandedProgram,
+    plan: clearnc_core.ir.MotionPlan,
+) -> bool {
+    for setup in prog.setups {
+        if map_bool_opt(setup.workholding, "tailstock_active") == .Some(true) {
+            return true
+        }
+        if setup.workholding.contains("tailstock_center_z") {
+            return true
+        }
+        for step in setup.steps {
+            for op in step.ops {
+                if op.kind == "tailstock" { return true }
+            }
+        }
+    }
+    for s in plan.setups {
+        for mv in s.moves {
+            if mv.kind == "tailstock" { return true }
+        }
+    }
+    false
+}
+
+priv fn setups_using_tool(plan: clearnc_core.ir.MotionPlan, tname: str) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    for s in plan.setups {
+        let used = for mv in s.moves {
+            if mv.tool_name == .Some(tname.clone()) { break true }
+        } else {
+            false
+        }
+        if used {
+            out.push((s.index, s.work_offset.clone()))
+        }
+    }
+    out
+}
+
+priv fn str_contains_any(hay: str, needles: [str]) -> bool {
+    for n in needles {
+        if hay.contains(n) { return true }
+    }
+    false
+}
+
+priv fn compute_setup_skim_params(
+    prog: clearnc_core.ir.ExpandedProgram,
+    machine: clearnc_core.machines.MachineProfile,
+    is_hex_bar: bool,
+    stock_dia: f64,
+) -> (i64, f64, f64, f64) {
+    let mat = std.text.ascii_lower_str(prog.material)
+    let soft_keys: [str; 14] = [
+        "6061", "7075", "2024", "alum", "brass", "c360", "bronze", "copper", "delrin", "pom",
+        "acetal", "nylon", "ptfe", "plastic",
+    ]
+    let hard_keys: [str; 16] = [
+        "304", "316", "17-4", "stainless", "ss304", "ss316", "ti-", "ti6", "titan", "inconel",
+        "monel", "hastelloy", "d2", "h13", "m2", "4340",
+    ]
+    let is_soft = str_contains_any(mat, soft_keys)
+    let is_hard = str_contains_any(mat, hard_keys)
+
+    let rpm: f64 = 800.0
+    let max_vc: f64 = 90.0
+    let od_feed: f64 = 0.12
+    let od_rad_doc: f64 = 0.50
+    if is_soft {
+        rpm = if stock_dia > 80.0 { 800.0 } else { 1000.0 }
+        max_vc = 150.0
+        od_feed = 0.12
+        od_rad_doc = 0.50
+    } else if is_hard {
+        rpm = 600.0
+        max_vc = 65.0
+        od_feed = 0.10
+        od_rad_doc = 0.40
+    }
+    if is_hex_bar {
+        rpm = rpm.min(600.0)
+        od_feed = od_feed.min(0.10)
+        od_rad_doc = od_rad_doc.min(0.40)
+    }
+    let vc_cap_rpm = (1000.0 * max_vc) / (std.f64.PI * stock_dia.max(10.0))
+    rpm = rpm.min(vc_cap_rpm)
+
+    let job_max_rpm = if prog.setups.is_empty() {
+        2500.0
+    } else {
+        map_f64_or(prog.setups[0].safety, "max_spindle", 2500.0)
+    }
+    let hard_ceil = job_max_rpm.min(machine.kinematics.max_spindle_rpm.to_f64()).min(1200.0).max(1.0)
+    let floor_min = (100.0f64).min(hard_ceil)
+    let stepped = ((rpm.min(hard_ceil) / 10.0).floor() * 10.0).clamp(floor_min, hard_ceil)
+    (stepped.round().to_i64(), od_feed, 0.10, od_rad_doc)
+}
+
+priv fn compute_setup_jaw_bounds(prog: clearnc_core.ir.ExpandedProgram) -> (f64, f64) {
+    let stick_out = map_f64_opt(prog.stock, "stick_out")
+    let stock_len = map_f64_opt(prog.stock, "length")
+    let jaw_face_z: Option<f64> = if prog.setups.is_empty() {
+        .None
+    } else {
+        map_f64_opt(prog.setups[0].workholding, "jaw_face_z")
+    }
+    let jaw_clr: Option<f64> = match jaw_face_z {
+        .Some(jfz) => if is_jaw_stop_z_zero(prog) || jfz > 0.0 {
+            match stock_len {
+                .Some(len) => .Some((len - jfz).max(0.0)),
+                .None => .None,
+            }
+        } else {
+            .Some(jfz.abs())
+        },
+        .None => .None,
+    }
+    let avail_z = match (stick_out, jaw_clr) {
+        (.Some(a), .Some(b)) => a.min(b),
+        (.Some(a), .None) => a,
+        (.None, .Some(b)) => b,
+        (.None, .None) => 50.0,
+    }
+    let job_jaw_margin = if prog.setups.is_empty() {
+        2.0
+    } else {
+        map_f64_or(prog.setups[0].safety, "jaw_margin", 2.0)
+    }
+    (avail_z, job_jaw_margin.max(15.0))
+}
+
+priv fn compute_safe_od_skim_len(avail_z: f64, setup_jaw_margin: f64, face_doc: f64) -> Option<f64> {
+    let max_skim = avail_z - face_doc - setup_jaw_margin
+    if max_skim >= 6.0 { .Some(max_skim.min(10.0)) } else { .None }
+}
+
+priv fn compute_safe_id_skim_len(
+    tf: Map<str, clearnc_core.ir.EvalVal>,
+    avail_z: f64,
+    setup_jaw_margin: f64,
+) -> Option<f64> {
+    let max_reach = map_f64_or(tf, "max_reach", 30.0)
+    let reach_bound = (max_reach - 5.0).max(0.0)
+    let jaw_bound = (avail_z - setup_jaw_margin).max(0.0)
+    let max_id = reach_bound.min(jaw_bound)
+    if max_id >= 6.0 { .Some(max_id.min(10.0)) } else { .None }
+}
+
+priv fn resolve_tool_mounting(
+    tf: Map<str, clearnc_core.ir.EvalVal>,
+    default_mounting: clearnc_core.machines.ToolMounting,
+) -> clearnc_core.machines.ToolMounting {
+    if map_str_opt(tf, "mounting") is .Some(s) {
+        let low = std.text.ascii_lower_str(s.trim())
+        if low == "upright" { return .Upright }
+        if low == "inverted" { return .Inverted }
+    }
+    default_mounting
+}
+
+priv fn resolve_effective_hand(
+    tf: Map<str, clearnc_core.ir.EvalVal>,
+    turret: clearnc_core.machines.TurretPosition,
+    default_mounting: clearnc_core.machines.ToolMounting,
+) -> clearnc_core.compiler_millturn.TurningHand {
+    let phys: clearnc_core.compiler_millturn.TurningHand = match map_str_opt(tf, "hand") {
+        .Some(h) => clearnc_core.compiler_millturn.TurningHand.parse(h) ?? .Right,
+        .None => .Right,
+    }
+    let mnt = resolve_tool_mounting(tf, default_mounting)
+    clearnc_core.compiler_millturn.effective_cutting_hand(phys, turret, mnt)
+}
+
+priv fn lathe_setup_tool_priority(
+    tf: Map<str, clearnc_core.ir.EvalVal>,
+    turret: clearnc_core.machines.TurretPosition,
+    default_mounting: clearnc_core.machines.ToolMounting,
+) -> u8 {
+    let tt = map_str_or(tf, "type", "od_turn")
+    match tt {
+        "od_turn" => if resolve_effective_hand(tf, turret, default_mounting) == .Right { 0 } else { 1 },
+        "center_drill" | "spot_drill" | "twist_drill" | "u_drill" | "indexable_drill"
+        | "reamer" | "tap" | "rigid_tap" | "bar_stop" => 2,
+        "id_bore" => 3,
+        "od_groove" | "face_groove" | "part_off" | "od_thread" | "id_groove" | "id_thread" => 4,
+        _ => 5,
+    }
+}
+
+priv fn tool_spindle_mcode(
+    tf: Map<str, clearnc_core.ir.EvalVal>,
+    headstock: clearnc_core.machines.HeadstockSide,
+    turret: clearnc_core.machines.TurretPosition,
+    default_mounting: clearnc_core.machines.ToolMounting,
+) -> str {
+    let mnt = resolve_tool_mounting(tf, default_mounting)
+    if clearnc_core.compiler_millturn.required_spindle_dir(headstock, turret, mnt) == "ccw" {
+        "M04"
+    } else {
+        "M03"
+    }
+}
+
+priv fn infer_mill_z_ref_label(prog: clearnc_core.ir.ExpandedProgram) -> str {
+    if prog.setups.is_empty() { return "STOCK TOP OR REFERENCE GAUGE BLOCK" }
+    let first = prog.setups[0]
+    let z0 = match map_str_opt(first.datum, "z_zero") {
+        .Some(s) => s,
+        .None => map_str_or(first.datum, "z0", "finished_top"),
+    }
+    match std.text.ascii_lower_str(z0) {
+        "parallels" | "parallels_top" => "PARALLELS TOP OR REFERENCE GAUGE BLOCK Z0",
+        "subplate_top" => "SUBPLATE TOP OR REFERENCE GAUGE BLOCK Z0",
+        "stock_top" => "RAW STOCK TOP FACE OR TOOL PRESETTER BLOCK",
+        _ => "STOCK TOP / Z0 REFERENCE SURFACE OR GAUGE BLOCK",
+    }
+}
+
+priv fn safe_home_xz(machine: clearnc_core.machines.MachineProfile) -> (i64, i64) {
+    let sx: i64 = if machine.kinematics.x_travel_mm > 0.0 {
+        (300.0f64).min(machine.kinematics.x_travel_mm).round().to_i64()
+    } else {
+        300i64
+    }
+    let sz: i64 = if machine.kinematics.z_travel_mm > 0.0 {
+        (300.0f64).min(machine.kinematics.z_travel_mm).round().to_i64()
+    } else {
+        300i64
+    }
+    (std.num.max(sx, 100i64), std.num.max(sz, 100i64))
+}
+
+priv fn emit_safe_home(
+    mut lines: Vec<str>,
+    dialect: clearnc_core.machines.ControllerDialect,
+    machine: clearnc_core.machines.MachineProfile,
+    is_lathe: bool,
+    is_millturn: bool,
+) {
+    lines.push("M05")
+    lines.push("M09")
+    if is_millturn {
+        match dialect {
+            .MazakEia => {
+                lines.push("G91 G28 X0. Z0.")
+                lines.push("G90")
+            }
+            .OkumaOsp => {
+                lines.push("G53")
+                lines.push("G30 P1")
+            }
+            .Siemens840d => {
+                let (sx, sz) = safe_home_xz(machine)
+                lines.push("SUPA G00 X${sx}. Z${sz}. D0")
+            }
+            .HaasNgc => {
+                lines.push("G53 G00 X0.")
+                lines.push("G53 G00 Z0.")
+            }
+            _ => {
+                lines.push("G91 G28 X0. Z0.")
+                lines.push("G90")
+            }
+        }
+        return
+    }
+    if is_lathe {
+        match dialect {
+            .Siemens840d => {
+                let (sx, sz) = safe_home_xz(machine)
+                lines.push("SUPA G00 X${sx}. Z${sz}. D0")
+            }
+            .OkumaOsp => {
+                let (sx, sz) = safe_home_xz(machine)
+                lines.push("G00 X${sx}. Z${sz}.")
+            }
+            .HaasNgc => {
+                lines.push("G53 G00 X0.")
+                lines.push("G53 G00 Z0.")
+            }
+            _ => {
+                lines.push("G28 U0.")
+                lines.push("G28 W0.")
+            }
+        }
+    } else {
+        match dialect {
+            .Siemens840d => lines.push("SUPA G00 Z0. D0"),
+            .OkumaOsp => lines.push("G30 P1"),
+            _ => {
+                lines.push("G91 G28 Z0.")
+                lines.push("G90")
+            }
+        }
+    }
+}
+
+priv fn emit_tool_select(
+    mut lines: Vec<str>,
+    dialect: clearnc_core.machines.ControllerDialect,
+    is_lathe: bool,
+    is_millturn: bool,
+    is_turning_tool: bool,
+    cancel_offset: bool,
+    tname: str,
+    slot: clearnc_core.ir.ToolSlot,
+) {
+    let st = slot.tool_number
+    let off = slot.h_offset()
+    let label = sanitize_comment(tname)
+    if is_millturn {
+        match dialect {
+            .MazakEia => lines.push("T${pad2(st)} M06 (${label})"),
+            .OkumaOsp => {
+                if is_turning_tool {
+                    lines.push("T00${pad2(st)}00 (${label} - OFFSET 00 CANCELLED FOR SAFE SETUP)")
+                } else {
+                    lines.push("G53 (CANCEL TOOL LENGTH OFFSET)")
+                    lines.push("T${pad2(st)} M06 (${label})")
+                }
+            }
+            .Siemens840d => lines.push("T${st} D0 M6 ; ${label} - OFFSET D0 CANCELLED FOR SAFE SETUP"),
+            _ => lines.push("T${pad2(st)} M06 (${label})"),
+        }
+        return
+    }
+    if is_lathe {
+        match dialect {
+            .Siemens840d => {
+                if cancel_offset {
+                    lines.push("T${st} D0 ; ${label} - OFFSET D0 CANCELLED FOR SAFE SETUP")
+                } else {
+                    lines.push("T${st} D1 ; ${label}")
+                }
+            }
+            .OkumaOsp => {
+                if cancel_offset {
+                    lines.push("T00${pad2(st)}00 (${label} - OFFSET 00 CANCELLED FOR SAFE SETUP)")
+                } else {
+                    lines.push("T${pad2(off)}${pad2(st)}${pad2(off)} (${label})")
+                }
+            }
+            _ => {
+                if cancel_offset {
+                    lines.push("T${pad2(st)}00 (${label} - OFFSET 00 CANCELLED FOR SAFE SETUP)")
+                } else {
+                    lines.push("T${pad2(st)}${pad2(off)} (${label})")
+                }
+            }
+        }
+    } else {
+        match dialect {
+            .Siemens840d => lines.push("T${st} D1 M6 ; ${label}"),
+            .BrotherSpeedio => lines.push("G100 T${st} (${label})"),
+            _ => lines.push("T${st} M06 (${label})"),
+        }
+    }
+}
+
+priv fn emit_feed_per_min(mut lines: Vec<str>, dialect: clearnc_core.machines.ControllerDialect) {
+    match dialect {
+        .Siemens840d | .OkumaOsp => lines.push("G94"),
+        _ => lines.push("G98"),
+    }
+}
+
+priv fn emit_feed_per_rev(mut lines: Vec<str>, dialect: clearnc_core.machines.ControllerDialect) {
+    match dialect {
+        .Siemens840d | .OkumaOsp => lines.push("G95"),
+        _ => lines.push("G99"),
+    }
+}
+
+priv fn emit_spindle_start(
+    mut lines: Vec<str>,
+    dialect: clearnc_core.machines.ControllerDialect,
+    setup_rpm: i64,
+    m_dir: str,
+    comment_opt: Option<str>,
+) {
+    match dialect {
+        .Siemens840d => {
+            let sm = if m_dir == "M04" { "M4" } else { "M3" }
+            lines.push("LIMS=${setup_rpm}")
+            match comment_opt {
+                .Some(c) => lines.push("G97 S${setup_rpm} ${sm} ; ${sanitize_comment(c)}"),
+                .None => lines.push("G97 S${setup_rpm} ${sm}"),
+            }
+        }
+        _ => {
+            lines.push("G50 S${setup_rpm}")
+            match comment_opt {
+                .Some(c) => lines.push("G97 S${setup_rpm} ${m_dir} (${sanitize_comment(c)})"),
+                .None => lines.push("G97 S${setup_rpm} ${m_dir}"),
+            }
+        }
+    }
+}
+
+priv fn emit_inc_linear(
+    mut lines: Vec<str>,
+    dialect: clearnc_core.machines.ControllerDialect,
+    du: Option<f64>,
+    dw: Option<f64>,
+    feed: f64,
+    feed_prec: u64,
+    comment_text: str,
+) {
+    let f_str = if feed_prec == 0 {
+        "F${std.text.fmt_f64_fixed(feed, 0)}."
+    } else {
+        "F${std.text.fmt_f64_fixed(feed, feed_prec)}"
+    }
+    let clean = sanitize_comment(comment_text)
+    match dialect {
+        .Siemens840d => {
+            let axes = ""
+            if du is .Some(u) { axes.push(" X=IC(${std.text.fmt_f64_fixed(u, 3)})") }
+            if dw is .Some(w) { axes.push(" Z=IC(${std.text.fmt_f64_fixed(w, 3)})") }
+            lines.push("G01${axes} ${f_str} ; ${clean}")
+        }
+        .OkumaOsp => {
+            let axes = ""
+            if du is .Some(u) { axes.push(" X${std.text.fmt_f64_fixed(u, 3)}") }
+            if dw is .Some(w) { axes.push(" Z${std.text.fmt_f64_fixed(w, 3)}") }
+            lines.push("G91")
+            lines.push("G01${axes} ${f_str} (${clean})")
+            lines.push("G90")
+        }
+        _ => {
+            let axes = ""
+            if du is .Some(u) { axes.push(" U${std.text.fmt_f64_fixed(u, 3)}") }
+            if dw is .Some(w) { axes.push(" W${std.text.fmt_f64_fixed(w, 3)}") }
+            lines.push("G01${axes} ${f_str} (${clean})")
+        }
+    }
+}
+
+priv fn target_offset_label(dialect: clearnc_core.machines.ControllerDialect, st: u64, h_off: u64) -> str {
+    match dialect {
+        .Siemens840d => "T${st} D1",
+        _ => "OFFSET ${pad2(h_off)}",
+    }
+}
+
+priv fn emit_probe_tool_setter(
+    mut lines: Vec<str>,
+    dialect: clearnc_core.machines.ControllerDialect,
+    is_lathe_like: bool,
+    is_lathe_tool: bool,
+    tt: str,
+    tname: str,
+    st: u64,
+    h_off: u64,
+    tf: Map<str, clearnc_core.ir.EvalVal>,
+) {
+    let label = sanitize_comment(tname)
+    match dialect {
+        .Siemens840d => {
+            if is_lathe_like && is_lathe_tool {
+                let (mvar, note): (u64, str) = if is_centerline_lathe_tool(tt) {
+                    (2, "CENTERLINE DRILL Z-LENGTH")
+                } else if tt == "od_groove" || tt == "id_groove" || tt == "face_groove" || tt == "part_off" {
+                    (101, "GROOVE / BLADE EDGE X+Z")
+                } else {
+                    (1, "TURNING TOOL X+Z")
+                }
+                push_comment(mut lines, dialect, "SINUMERIK CYCLE982 TOOL PROBE - VERIFY _PRNUM=1 CALIBRATION AND NOMINAL TOOL GEOMETRY BEFORE RUN")
+                lines.push("CYCLE982(${mvar},1,1,0,1,10,2,0,0,0) ; AUTO TOOL-SETTER ${note} MEASURE ${label}")
+            } else {
+                let is_rad = tt == "flat_end_mill" || tt == "face_mill" || tt == "bull_nose_end_mill" || tt == "t_slot_cutter" || tt == "keyseat_cutter"
+                let mvar: u64 = if is_rad { 2 } else { 1 }
+                let note = if is_rad { "LENGTH+RADIUS" } else { "LENGTH" }
+                let dia = map_f64_or(tf, "dia", 10.0)
+                push_comment(mut lines, dialect, "SINUMERIK CYCLE971 MILL TOOL PROBE - VERIFY _PRNUM=1 CALIBRATION AND NOMINAL DIA ${std.text.fmt_f64_fixed(dia, 2)}MM PRE-ENTRY")
+                lines.push("CYCLE971(${mvar},1,1,1,10,2,1,0) ; AUTO TOOL-SETTER ${note} MEASURE ${label}")
+            }
+        }
+        .HaasNgc => {
+            if is_lathe_like && is_lathe_tool {
+                push_comment(mut lines, dialect, "HAAS NGC LATHE ATP PRESETTER ARM - VERIFY ARM CLEARANCE & CALIBRATION BEFORE RUN")
+                lines.push("M104 (EXTEND HAAS LATHE TOOL PRESETTER ARM)")
+                push_comment(mut lines, dialect, "TOUCH-OFF T${pad2(st)} ${label} INTO OFFSET ${pad2(h_off)} VIA HAAS NGC ATP PROBE CYCLE")
+                lines.push("M105 (RETRACT HAAS LATHE TOOL PRESETTER ARM)")
+            } else {
+                push_comment(mut lines, dialect, "HAAS NGC / RENISHAW MILL TOOL-SETTER - VERIFY OEM MACRO P9858 CALIBRATION ON MACHINE")
+                lines.push("G65 P9858 T${st} H${h_off} (AUTO MILL TOOL-SETTER MEASURE ${label})")
+            }
+        }
+        .OkumaOsp => {
+            if is_lathe_like && is_lathe_tool {
+                push_comment(mut lines, dialect, "OKUMA OSP-L TOUCH SETTER ARM - VERIFY BUILDER TOUCH-SETTER CALIBRATION & MACRO OO30")
+                lines.push("CALL OO30 PMOD=1 (AUTO LATHE TOUCH-SETTER MEASURE ${label})")
+            } else {
+                push_comment(mut lines, dialect, "OKUMA OSP MILL TOOL-SETTER - VERIFY MACHINE PROBE MACRO OO30 CALIBRATION")
+                lines.push("CALL OO30 PMOD=2 (AUTO MILL TOOL-SETTER LENGTH MEASURE ${label})")
+            }
+        }
+        _ => {
+            if is_lathe_like && is_lathe_tool {
+                push_comment(mut lines, dialect, "LATHE TOOL-SETTER ARM CYCLE - VERIFY RENISHAW/OEM P9011 BEFORE RUN")
+                lines.push("G65 P9011 T${pad2(st)} H${pad2(h_off)} (AUTO LATHE TOOL-SETTER MEASURE ${label})")
+            } else {
+                push_comment(mut lines, dialect, "MILLING RENISHAW TOOL-SETTER CYCLE - VERIFY OEM MACRO P9858 CALIBRATION ON MACHINE")
+                lines.push("G65 P9858 T${st} H${h_off} (AUTO MILL TOOL-SETTER LENGTH MEASURE ${label})")
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Public Entrypoints
+// ============================================================================
+
+/// Generates a companion one-time Tool Touch-Off / Referencing setup G-code program if one
+/// or more used tools require referencing under `tool_setup` and source `referenced` fields.
+/// Returns `.None` when all used tools are already referenced.
+pub fn generate_tool_setup_gcode(
+    prog: clearnc_core.ir.ExpandedProgram,
+    plan: clearnc_core.ir.MotionPlan,
+    controller: str,
+    tooling_map: Option<Map<str, clearnc_core.ir.ToolSlot>>,
+    main_program_number: u32,
+    pickup_mode: clearnc_core.compiler_millturn.PickupMode,
+    tool_setup: clearnc_core.ir.ToolSetupOptions,
+) -> Option<str> {
+    let machine = resolve_tool_setup_machine(controller, prog.flavor)
+    generate_tool_setup_gcode_for_machine(
+        prog,
+        plan,
+        machine,
+        tooling_map,
+        main_program_number,
+        pickup_mode,
+        tool_setup,
+    )
+}
+
+/// Generates a companion one-time Tool Touch-Off / Referencing setup G-code program for an
+/// explicit `MachineProfile`. Returns `.None` when all used tools are already referenced.
+pub fn generate_tool_setup_gcode_for_machine(
+    prog: clearnc_core.ir.ExpandedProgram,
+    plan: clearnc_core.ir.MotionPlan,
+    machine: clearnc_core.machines.MachineProfile,
+    tooling_map: Option<Map<str, clearnc_core.ir.ToolSlot>>,
+    main_program_number: u32,
+    pickup_mode: clearnc_core.compiler_millturn.PickupMode,
+    tool_setup: clearnc_core.ir.ToolSetupOptions,
+) -> Option<str> {
+    let unreferenced: Vec<str> = []
+    for tname in plan.tools_used {
+        if !is_tool_referenced(prog, tname, tool_setup) {
+            unreferenced.push(tname.clone())
+        }
+    }
+    if unreferenced.is_empty() {
+        return .None
+    }
+
+    let dialect = machine.dialect
+    let is_lathe = prog.flavor == "lathe"
+    let is_millturn = prog.flavor == "mill_turn"
+    let is_lathe_like = is_lathe || is_millturn
+    let headstock = machine.options.headstock_side
+    let turret = machine.options.turret_position
+    let default_mounting = machine.options.default_tool_mounting
+
+    let has_probe = for tname in prog.tools_declared {
+        if map_str_or(tool_fields_of(prog, tname), "type", "") == "touch_probe" { break true }
+    } else {
+        false
+    }
+    let effective_pickup = match pickup_mode {
+        .Auto => {
+            let all_manual = !prog.setups.is_empty() && (for s in prog.setups {
+                let is_man = match map_str_opt(s.safety, "datum_pickup") {
+                    .Some(v) => std.text.eq_ignore_ascii_case(v, "manual"),
+                    .None => false,
+                }
+                if !is_man { break false }
+            } else {
+                true
+            })
+            if all_manual {
+                clearnc_core.compiler_millturn.PickupMode.Manual
+            } else if has_probe {
+                clearnc_core.compiler_millturn.PickupMode.Probe
+            } else {
+                clearnc_core.compiler_millturn.PickupMode.GuidedMacro
+            }
+        }
+        other => other,
+    }
+
+    let is_lathe_auto_skim = is_lathe
+        && (dialect is .SyntecTurn | .FanucIso | .HaasNgc | .Siemens840d | .OkumaOsp)
+        && effective_pickup != .Probe
+        && headstock == .Left
+
+    if is_lathe_auto_skim {
+        // Stable bucket-order sort by priority 0..=5
+        let sorted: Vec<str> = Vec.with_capacity(unreferenced.len())
+        for prio in 0u8..=5u8 {
+            for tn in unreferenced {
+                if lathe_setup_tool_priority(tool_fields_of(prog, tn), turret, default_mounting) == prio {
+                    sorted.push(tn.clone())
+                }
+            }
+        }
+        unreferenced = move sorted
+    }
+
+    let slot_map = plan.resolve_tool_slot_map(tooling_map)
+    let setup_num = setup_program_number(main_program_number)
+    let mode_label = match effective_pickup {
+        .Probe => "AUTO TOOL-SETTER PRESET",
+        _ => if is_lathe_auto_skim {
+            "SEMI-AUTO SKIM-CUT SETUP CYCLE - NATIVE MEASURE"
+        } else {
+            "MANUAL SKIM-CUT & TOUCH-OFF - NO PROBE"
+        },
+    }
+
+    let emit_tape_percent = dialect.resolve_include_tape_percent(tool_setup.include_tape_percent)
+    let lines: Vec<str> = []
+
+    // 1. Dialect-native program header
+    match dialect {
+        .Siemens840d => {
+            lines.push("%_N_${siemens_setup_ident(prog.name)}_MPF")
+            push_comment(mut lines, dialect, "CLEARNC ONE-TIME TOOL SETUP PROGRAM - CONTROLLER: ${machine.header_label()}")
+            push_comment(mut lines, dialect, "MODE: ${mode_label}")
+            push_comment(mut lines, dialect, "RUN ONCE AT JOB SETUP BEFORE RUNNING MAIN PRODUCTION PROGRAM")
+            lines.push(if is_lathe_like { "G18 G40 G90 G71 G95 DIAMON" } else { "G17 G40 G80 G90 G71 G94" })
+        }
+        .OkumaOsp => {
+            lines.push("OTOOL")
+            push_comment(mut lines, dialect, "CLEARNC ONE-TIME TOOL SETUP PROGRAM - CONTROLLER: ${machine.header_label()}")
+            push_comment(mut lines, dialect, "MODE: ${mode_label}")
+            push_comment(mut lines, dialect, "RUN ONCE AT JOB SETUP BEFORE RUNNING MAIN PRODUCTION PROGRAM")
+            lines.push(if is_lathe_like { "G18 G40 G90 G95" } else { "G17 G40 G80 G90 G71 G94" })
+        }
+        .HaasNgc => {
+            if emit_tape_percent { lines.push("%") }
+            lines.push("O${pad5(setup_num.to_u64())} (${sanitize_comment(prog.name)} TOOL SETUP)")
+            push_comment(mut lines, dialect, "CLEARNC ONE-TIME TOOL SETUP PROGRAM - CONTROLLER: ${machine.header_label()}")
+            push_comment(mut lines, dialect, "MODE: ${mode_label}")
+            push_comment(mut lines, dialect, "RUN ONCE AT JOB SETUP BEFORE RUNNING MAIN PRODUCTION PROGRAM")
+            lines.push(if is_lathe_like { "G21 G18 G40 G80 G99" } else { "G21 G17 G40 G49 G80 G90" })
+        }
+        _ => {
+            if emit_tape_percent { lines.push("%") }
+            lines.push("O${pad4(setup_num.to_u64())} (${sanitize_comment(prog.name)} TOOL SETUP)")
+            push_comment(mut lines, dialect, "CLEARNC ONE-TIME TOOL SETUP PROGRAM - CONTROLLER: ${machine.header_label()}")
+            push_comment(mut lines, dialect, "MODE: ${mode_label}")
+            push_comment(mut lines, dialect, "RUN ONCE AT JOB SETUP BEFORE RUNNING MAIN PRODUCTION PROGRAM")
+            lines.push(if is_lathe_like { "G21 G40 G99 G18" } else { "G21 G17 G40 G49 G80 G90" })
+        }
+    }
+
+    // 2. Stock & Datum Summary Context
+    let primary_wo = if plan.setups.is_empty() { "G54" } else { plan.setups[0].work_offset.clone() }
+    push_comment(mut lines, dialect, "UNREFERENCED TOOLS TO TEACH: ${unreferenced.len()} OF ${plan.tools_used.len()} USED TOOLS | WORK OFFSET: ${primary_wo}")
+    let stock_id_mm = extract_stock_id_mm(prog)
+    let turning_stock = clearnc_core.compiler_millturn.resolve_turning_stock(prog.stock, 50.0)
+    if is_lathe_like {
+        if turning_stock.is_hex_bar {
+            if stock_id_mm > 0.0 {
+                push_comment(mut lines, dialect, "STOCK: HEX BAR AF ${std.text.fmt_f64_fixed(turning_stock.across_flats_mm, 2)}MM / AC ENVELOPE DIA ${std.text.fmt_f64_fixed(turning_stock.envelope_dia_mm, 2)}MM / ID ${std.text.fmt_f64_fixed(stock_id_mm, 2)}MM")
+            } else {
+                push_comment(mut lines, dialect, "STOCK: HEX BAR AF ${std.text.fmt_f64_fixed(turning_stock.across_flats_mm, 2)}MM / AC ENVELOPE DIA ${std.text.fmt_f64_fixed(turning_stock.envelope_dia_mm, 2)}MM")
+            }
+        } else if stock_id_mm > 0.0 {
+            push_comment(mut lines, dialect, "STOCK: TUBE / PRE-BORED BAR OD ${std.text.fmt_f64_fixed(turning_stock.envelope_dia_mm, 2)}MM / ID ${std.text.fmt_f64_fixed(stock_id_mm, 2)}MM")
+        } else {
+            push_comment(mut lines, dialect, "STOCK: ROUND BAR DIA ${std.text.fmt_f64_fixed(turning_stock.envelope_dia_mm, 2)}MM")
+        }
+    }
+
+    let lathe_z_ref = infer_lathe_z_ref_label(prog)
+    let jaw_stop_z0 = is_jaw_stop_z_zero(prog)
+    let mill_z_ref = infer_mill_z_ref_label(prog)
+    let (avail_z, setup_jaw_margin) = compute_setup_jaw_bounds(prog)
+    let face_datum_skimmed = false
+    push_comment(mut lines, dialect, "SAFETY: NO RAPID APPROACH TO WORKPIECE - ALL INDEXING OCCURS AT MACHINE HOME")
+
+    if is_lathe_auto_skim {
+        match dialect {
+            .Siemens840d => {
+                push_comment(mut lines, dialect, "CONVENTION: DIRECT SINUMERIK TOOL GEOMETRY OFFSETS [KEEP G54 Z = 0.000]")
+                push_comment(mut lines, dialect, "OFFSET SAFETY: T.. D0 CANCELS ACTIVE OFFSET - HIGHLIGHT TARGET TOOL D1 ROW BEFORE PRESSING MEASURE")
+                push_comment(mut lines, dialect, "AUTO-SKIM SAFETY: RELATIVE INCREMENTAL X=IC/Z=IC ONLY - FIXED RPM G97 - DRY CUT M09")
+            }
+            .OkumaOsp => {
+                push_comment(mut lines, dialect, "CONVENTION: DIRECT OKUMA TOOL OFFSET TABLE [ZERO SET Z = 0.000]")
+                push_comment(mut lines, dialect, "OFFSET SAFETY: T00XX00 CANCELS ACTIVE OFFSET - HIGHLIGHT TARGET OFFSET ROW BEFORE PRESSING CAL")
+                push_comment(mut lines, dialect, "AUTO-SKIM SAFETY: RELATIVE INCREMENTAL G91/G90 ONLY - FIXED RPM G97 - DRY CUT M09")
+            }
+            .HaasNgc => {
+                push_comment(mut lines, dialect, "CONVENTION: DIRECT TOOL GEOMETRY OFFSETS [KEEP G54 Z = 0.000]")
+                push_comment(mut lines, dialect, "OFFSET SAFETY: TXX00 CANCELS ACTIVE OFFSET - HIGHLIGHT TARGET TOOL GEOMETRY ROW BEFORE PRESSING MEASURE")
+                push_comment(mut lines, dialect, "AUTO-SKIM SAFETY: RELATIVE INCREMENTAL U/W ONLY - FIXED RPM G97 - DRY CUT M09")
+            }
+            _ => {
+                push_comment(mut lines, dialect, "CONVENTION: DIRECT TOOL GEOMETRY OFFSETS [KEEP G54 Z = 0.000]")
+                push_comment(mut lines, dialect, "OFFSET SAFETY: TXX00 CANCELS ACTIVE OFFSET - HIGHLIGHT TARGET OFFSET ROW BEFORE PRESSING MEASURE")
+                push_comment(mut lines, dialect, "AUTO-SKIM SAFETY: RELATIVE INCREMENTAL U/W ONLY - FIXED RPM G97 - DRY CUT M09")
+            }
+        }
+    }
+
+    if program_uses_tailstock(prog, plan) {
+        push_comment(mut lines, dialect, "TAILSTOCK SAFETY: CONFIRM TAILSTOCK QUILL IS FULLY RETRACTED CLEAR OF WORKPIECE BEFORE RUNNING TOOL SETUP")
+    }
+    if plan.setups.len() > 1 {
+        let sparts: Vec<str> = []
+        for s in plan.setups { sparts.push("SETUP ${s.index} [${s.work_offset}]") }
+        push_comment(mut lines, dialect, "MULTI-SETUP PROGRAM: ${plan.setups.len()} SETUPS [${std.text.join(sparts, ", ")}] - VERIFY EACH SETUP WORK OFFSET / Z0 DATUM SEPARATELY")
+    }
+
+    // 3. Per-Tool Referencing Sequence
+    for idx in 0..unreferenced.len() {
+        let tname = unreferenced[idx]
+        let tf = tool_fields_of(prog, tname)
+        let tt = map_str_or(tf, "type", if is_lathe_like { "od_turn" } else { "flat_end_mill" })
+        let slot = match slot_map.get_view(tname) {
+            .Some(s) => clearnc_core.ir.ToolSlot {
+                tool_number: s.tool_number,
+                length_offset_number: s.length_offset_number,
+                diameter_offset_number: s.diameter_offset_number,
+            },
+            .None => clearnc_core.ir.ToolSlot.simple(idx + 1),
+        }
+        let st = slot.tool_number
+        let h_off = slot.h_offset()
+        let d_off = slot.d_offset()
+        let is_turning_tool = is_turning_tool_type(tt)
+        let is_lathe_tool = is_turning_tool || is_centerline_lathe_tool(tt)
+        let target_off_lbl = target_offset_label(dialect, st, h_off)
+
+        lines.push("")
+        let st_lbl = if is_lathe || (is_millturn && is_turning_tool && dialect != .MazakEia) {
+            "STATION T${pad2(st)}"
+        } else {
+            "POCKET T${st}"
+        }
+        let off_lbl = if is_lathe_like && is_lathe_tool {
+            pad2(h_off)
+        } else {
+            "H${pad2(h_off)}/D${pad2(d_off)}"
+        }
+        push_comment(mut lines, dialect, "TOOL ${idx + 1}/${unreferenced.len()}: ${tname} - TYPE: ${tt}, ${st_lbl}, OFFSET ${off_lbl}")
+
+        if plan.setups.len() > 1 {
+            let tool_setups = setups_using_tool(plan, tname)
+            let multi = tool_setups.len() > 1 || (for p in tool_setups { if p.0 > 1 { break true } } else { false })
+            if multi {
+                let sp: Vec<str> = []
+                for p in tool_setups { sp.push("SETUP ${p.0} [${p.1}]") }
+                push_comment(mut lines, dialect, "MULTI-SETUP DATUM NOTE: USED IN ${std.text.join(sp, ", ")} - CONFIRM WORK OFFSET DATUM FOR EACH SETUP")
+            }
+        }
+
+        emit_safe_home(mut lines, dialect, machine, is_lathe, is_millturn)
+        emit_tool_select(mut lines, dialect, is_lathe, is_millturn, is_turning_tool, is_lathe_auto_skim, tname, slot)
+
+        if effective_pickup == .Probe && tt != "touch_probe" && tt != "bar_stop" {
+            emit_probe_tool_setter(mut lines, dialect, is_lathe_like, is_lathe_tool, tt, tname, st, h_off, tf)
+            continue
+        }
+
+        if tt == "touch_probe" {
+            push_comment(mut lines, dialect, "STEP 1: KEEP SPINDLE STOPPED M05 - NEVER SPIN TOUCH PROBE")
+            push_comment(mut lines, dialect, "STEP 2: VERIFY PROBE STYLUS LENGTH OFFSET H${pad2(h_off)} AND RUNOUT ON RING GAUGE")
+            push_m00(mut lines, dialect, "VERIFY PROBE ${tname} CALIBRATION -> PRESS CYCLE START")
+            continue
+        }
+
+        if is_lathe_like && is_lathe_tool {
+            let stock_dia = turning_stock.envelope_dia_mm
+            let is_hex_bar = turning_stock.is_hex_bar
+            let nose_rad = match map_f64_opt(tf, "nose_rad") {
+                .Some(v) => v,
+                .None => map_f64_or(tf, "tip_rad", if tt.contains("thread") { 0.2 } else { 0.4 }),
+            }
+            let hand_str = map_str_or(tf, "hand", "right")
+            let def_tip: i64 = if (tt == "id_bore" || tt == "id_thread") && hand_str == "left" {
+                1
+            } else if tt == "id_bore" || tt == "id_thread" {
+                2
+            } else if tt == "od_groove" || tt == "part_off" || tt == "face_groove" {
+                8
+            } else if tt == "id_groove" {
+                6
+            } else if hand_str == "left" {
+                4
+            } else {
+                3
+            }
+            let tip_dir = match map_f64_opt(tf, "tip_direction") {
+                .Some(v) => v.round().to_i64(),
+                .None => def_tip,
+            }
+            let uses_ctrl_tnrc = tool_uses_controller_tnrc(prog, tname)
+            let geom_msg = if uses_ctrl_tnrc {
+                "GEOM: CONTROLLER G41/G42 -> SET R=${std.text.fmt_f64_fixed(nose_rad, 2)}MM AND TIP T=${tip_dir} IN ${target_off_lbl}"
+            } else {
+                "GEOM: CAM G40 MODE -> SET R=0.00 IN ${target_off_lbl} [INSERT R=${std.text.fmt_f64_fixed(nose_rad, 2)}MM, TIP T=${tip_dir}]"
+            }
+            let sub_off: Option<u64> = match map_f64_opt(tf, "sub_spindle_offset") {
+                .Some(v) => .Some(v.round().to_u64()),
+                .None => match map_f64_opt(tf, "second_offset") {
+                    .Some(v) => .Some(v.round().to_u64()),
+                    .None => .None,
+                },
+            }
+
+            let handled_auto = false
+            if is_lathe_auto_skim && (tt == "od_turn" || tt == "id_bore") {
+                let eff_hand = resolve_effective_hand(tf, turret, default_mounting)
+                let (setup_rpm, od_feed, id_feed, base_od_rad_doc) = compute_setup_skim_params(prog, machine, is_hex_bar, stock_dia)
+                let m_dir = tool_spindle_mcode(tf, headstock, turret, default_mounting)
+                let face_doc: f64 = 0.50
+
+                if tt == "od_turn" {
+                    let safe_od_len = compute_safe_od_skim_len(avail_z, setup_jaw_margin, if !jaw_stop_z0 && !face_datum_skimmed { face_doc } else { 0.0 })
+                    if eff_hand != .Right {
+                        push_comment(mut lines, dialect, "AUTO-SKIM SKIPPED: LEFT-HAND OR NEUTRAL OD TOOL - STATIC TOUCH-OFF ONLY")
+                    } else if safe_od_len is .Some(skim_len) {
+                        handled_auto = true
+                        let do_face = !jaw_stop_z0 && !face_datum_skimmed
+                        let od_rad_doc = if do_face { base_od_rad_doc } else { base_od_rad_doc.min(0.40) }
+                        let od_dia_doc = 2.0 * od_rad_doc
+
+                        if is_hex_bar {
+                            push_comment(mut lines, dialect, "HEX BAR: ROTATE CHUCK BY HAND TO HIGH CORNER [AC DIA ${std.text.fmt_f64_fixed(stock_dia, 1)}MM] BEFORE KISSING OD")
+                        }
+                        if do_face {
+                            face_datum_skimmed = true
+                            let past_c = (2.0 * nose_rad).clamp(1.0, 2.4)
+                            let face_span = if stock_id_mm > 0.0 {
+                                (stock_dia - (stock_id_mm - 2.0).max(-past_c)).max(4.0)
+                            } else {
+                                stock_dia + past_c
+                            }
+                            let face_in_u = 4.0 + face_span
+                            let face_ret_u = face_span + 30.0
+                            push_comment(mut lines, dialect, "STEP 1 - POSITION: SPINDLE OFF - JOG/MPG TIP TO LIGHTLY KISS BAR FRONT FACE AND OD CORNER")
+                            push_comment(mut lines, dialect, "STEP 2 - AUTO FACE SKIM: CONFIRM >=${std.text.fmt_f64_fixed(setup_jaw_margin, 0)}MM JAW CLEARANCE -> AUTO -> PRESS CYCLE START")
+                            push_m00(mut lines, dialect, "KISS BAR CORNER WITH T${pad2(st)} ${tname} -> AUTO -> CYCLE START FOR FACE SKIM")
+
+                            emit_feed_per_min(mut lines, dialect)
+                            emit_inc_linear(mut lines, dialect, .Some(4.0), .Some(2.0), 200.0, 0, "GENTLE BACK-OFF CLEAR OF CORNER")
+                            emit_spindle_start(mut lines, dialect, setup_rpm, m_dir, .Some("FIXED SAFE SETUP RPM"))
+                            emit_feed_per_rev(mut lines, dialect)
+                            emit_inc_linear(mut lines, dialect, .None, .Some(-(2.0 + face_doc)), 0.25, 2, "FEED TO FACE SKIM DEPTH IN FREE AIR")
+                            emit_inc_linear(mut lines, dialect, .Some(-face_in_u), .None, od_feed, 2, "CONTROLLED FACE SKIM PASS")
+                            emit_inc_linear(mut lines, dialect, .Some(face_ret_u), .None, 0.50, 2, "RETRACT X ONLY +15MM RADIAL - Z LOCKED")
+                            lines.push("M05")
+                            push_m00(mut lines, dialect, "Z0 FACE SKIM DONE - Z LOCKED - HIGHLIGHT ${target_off_lbl} -> PRESS Z0 MEASURE -> CYCLE START FOR OD SKIM")
+
+                            emit_feed_per_min(mut lines, dialect)
+                            emit_inc_linear(mut lines, dialect, .None, .Some(2.0), 200.0, 0, "CLEAR SKIMMED FACE BY 2MM")
+                            emit_spindle_start(mut lines, dialect, setup_rpm, m_dir, .None)
+                            emit_feed_per_rev(mut lines, dialect)
+                            emit_inc_linear(mut lines, dialect, .Some(-26.0), .None, 0.50, 2, "APPROACH TO 2MM RADIAL CLEAR OF OD")
+                            emit_inc_linear(mut lines, dialect, .Some(-(4.0 + od_dia_doc)), .None, 0.25, 2, "FEED TO OD SKIM DEPTH IN FREE AIR")
+                            emit_inc_linear(mut lines, dialect, .None, .Some(-(2.0 + skim_len)), od_feed, 2, "CONTROLLED ${std.text.fmt_f64_fixed(skim_len, 1)}MM OD SKIM PASS")
+                            emit_inc_linear(mut lines, dialect, .None, .Some(skim_len + 30.0), 0.50, 2, "RETRACT Z ONLY +30MM CLEAR - X LOCKED AT SKIMMED OD")
+                            lines.push("M05")
+                        } else {
+                            push_comment(mut lines, dialect, "STEP 1 - Z0: SPINDLE OFF - HIGHLIGHT ${target_off_lbl} - TOUCH TIP TO ${lathe_z_ref} WITH 0.05MM FEELER -> Z0.05 MEASURE")
+                            push_comment(mut lines, dialect, "STEP 2 - POSITION: KISS TIP TO OD AT FRONT EDGE - CONFIRM >=${std.text.fmt_f64_fixed(setup_jaw_margin, 0)}MM JAW CLEARANCE -> AUTO -> CYCLE START")
+                            push_m00(mut lines, dialect, "SET Z0 AND KISS OD WITH T${pad2(st)} ${tname} -> AUTO -> CYCLE START FOR OD SKIM")
+                            emit_feed_per_min(mut lines, dialect)
+                            emit_inc_linear(mut lines, dialect, .Some(4.0), .Some(2.0), 200.0, 0, "GENTLE BACK-OFF CLEAR OF OD AND FACE")
+                            emit_spindle_start(mut lines, dialect, setup_rpm, m_dir, .Some("FIXED SAFE SETUP RPM"))
+                            emit_feed_per_rev(mut lines, dialect)
+                            emit_inc_linear(mut lines, dialect, .Some(-(4.0 + od_dia_doc)), .None, 0.25, 2, "FEED TO OD SKIM DEPTH IN FREE AIR")
+                            emit_inc_linear(mut lines, dialect, .None, .Some(-(2.0 + skim_len)), od_feed, 2, "CONTROLLED ${std.text.fmt_f64_fixed(skim_len, 1)}MM OD SKIM PASS")
+                            emit_inc_linear(mut lines, dialect, .None, .Some(skim_len + 30.0), 0.50, 2, "RETRACT Z ONLY +30MM CLEAR - X LOCKED AT SKIMMED OD")
+                            lines.push("M05")
+                        }
+                        push_comment(mut lines, dialect, geom_msg)
+                        if sub_off is .Some(so) {
+                            push_comment(mut lines, dialect, "DUAL-SPINDLE: ALSO TOUCH OFF SUB-SPINDLE REGISTER OFFSET ${pad2(so)} AGAINST SUB-SPINDLE FACE")
+                        }
+                        push_m00(mut lines, dialect, "OD SKIM DONE - X LOCKED - MICROMETER -> HIGHLIGHT ${target_off_lbl} -> X<DIA> MEASURE -> CYCLE START")
+                        emit_feed_per_min(mut lines, dialect)
+                        emit_inc_linear(mut lines, dialect, .Some(10.0), .None, 200.0, 0, "CLEAR OD BEFORE SAFE HOME")
+                        emit_feed_per_rev(mut lines, dialect)
+                    } else {
+                        push_comment(mut lines, dialect, "AUTO-SKIM SKIPPED: SHORT STICK-OUT [${std.text.fmt_f64_fixed(avail_z, 1)}MM] VS JAW MARGIN [${std.text.fmt_f64_fixed(setup_jaw_margin, 0)}MM] - STATIC TOUCH-OFF ONLY")
+                    }
+                } else if tt == "id_bore" {
+                    let min_bore = map_f64_or(tf, "min_bore", 14.0)
+                    let safe_id_len = compute_safe_id_skim_len(tf, avail_z, setup_jaw_margin)
+                    if eff_hand != .Right {
+                        push_comment(mut lines, dialect, "AUTO-SKIM SKIPPED: LEFT-HAND OR NEUTRAL BORING BAR - STATIC TOUCH-OFF ONLY")
+                    } else if safe_id_len is .Some(id_len) {
+                        handled_auto = true
+                        let id_rad_doc: f64 = 0.30
+                        let id_dia_doc = 2.0 * id_rad_doc
+                        let min_pilot_depth = id_len + 6.0
+                        push_comment(mut lines, dialect, "PRE-CONDITION: PILOT HOLE MIN DIA ${std.text.fmt_f64_fixed(min_bore, 1)}MM, MIN DEPTH ${std.text.fmt_f64_fixed(min_pilot_depth, 1)}MM BEFORE ID AUTO-SKIM")
+                        push_comment(mut lines, dialect, "STEP 1 - Z0: SPINDLE OFF - HIGHLIGHT ${target_off_lbl} - TOUCH TIP TO ${lathe_z_ref} WITH 0.05MM FEELER -> Z0.05 MEASURE")
+                        push_comment(mut lines, dialect, "STEP 2 - POSITION: JOG BAR TIP TO FRONT BORE MOUTH EDGE -> AUTO -> CYCLE START")
+                        push_m00(mut lines, dialect, "SET Z0 AND KISS PILOT BORE WALL WITH T${pad2(st)} ${tname} -> AUTO -> CYCLE START FOR ID SKIM")
+
+                        emit_feed_per_min(mut lines, dialect)
+                        emit_inc_linear(mut lines, dialect, .Some(-1.0), .None, 200.0, 0, "RELIEVE 0.5MM RADIAL INWARD CLEAR OF BORE WALL")
+                        emit_inc_linear(mut lines, dialect, .None, .Some(5.0), 200.0, 0, "RETRACT AXIAL +5MM CLEAR OF FRONT BORE FACE")
+                        emit_spindle_start(mut lines, dialect, setup_rpm, m_dir, .Some("FIXED SAFE SETUP RPM"))
+                        emit_feed_per_rev(mut lines, dialect)
+                        emit_inc_linear(mut lines, dialect, .Some(1.0 + id_dia_doc), .None, 0.25, 2, "FEED OUTWARD ${std.text.fmt_f64_fixed(id_rad_doc, 2)}MM RADIAL DOC IN FREE AIR")
+                        emit_inc_linear(mut lines, dialect, .None, .Some(-(5.0 + id_len)), id_feed, 2, "CONTROLLED ${std.text.fmt_f64_fixed(id_len, 1)}MM ID BORE SKIM PASS")
+                        emit_inc_linear(mut lines, dialect, .None, .Some(id_len + 30.0), 0.50, 2, "RETRACT Z ONLY +30MM CLEAR - X LOCKED")
+                        lines.push("M05")
+                        push_comment(mut lines, dialect, geom_msg)
+                        push_m00(mut lines, dialect, "ID SKIM DONE - X LOCKED - BORE MIC -> HIGHLIGHT ${target_off_lbl} -> X<DIA> MEASURE -> CYCLE START")
+                        emit_feed_per_min(mut lines, dialect)
+                        emit_inc_linear(mut lines, dialect, .Some(-2.0), .None, 200.0, 0, "RELIEVE INWARD CLEAR BEFORE SAFE HOME")
+                        emit_feed_per_rev(mut lines, dialect)
+                    } else {
+                        push_comment(mut lines, dialect, "AUTO-SKIM SKIPPED: SHORT BORE REACH OR JAW CLEARANCE - STATIC TOUCH-OFF ONLY")
+                    }
+                }
+            }
+            if handled_auto { continue }
+
+            // Manual touch-off guidance by turning tool type
+            match tt {
+                "od_turn" => {
+                    push_comment(mut lines, dialect, "STEP 1: SWITCH TO JOG/MPG AND START SPINDLE 800 RPM")
+                    push_comment(mut lines, dialect, "STEP 2 - Z0: SKIM ${lathe_z_ref} -> RETRACT X ONLY -> STOP SPINDLE -> HIGHLIGHT ${target_off_lbl} -> Z0 MEASURE")
+                    push_comment(mut lines, dialect, "STEP 3 - X: SKIM OD 10MM ON ${std.text.fmt_f64_fixed(stock_dia, 1)}MM BAR -> RETRACT Z ONLY -> MICROMETER -> X<DIA> MEASURE")
+                    push_comment(mut lines, dialect, "STEP 4 - ${geom_msg}")
+                    push_comment(mut lines, dialect, "STEP 5: RETRACT TURRET CLEAR IN JOG, RETURN TO AUTO, PRESS CYCLE START")
+                }
+                "od_thread" | "id_thread" => {
+                    let tip_off = map_f64_or(tf, "tip_offset", 3.0)
+                    push_comment(mut lines, dialect, "STEP 1: KEEP SPINDLE OFF - PROTECT 60 DEG TIP - SWITCH TO JOG/MPG")
+                    push_comment(mut lines, dialect, "STEP 2 - X: HIGHLIGHT ${target_off_lbl} - TOUCH TIP TO KNOWN SKIMMED SURFACE WITH 0.05MM FEELER -> X MEASURE")
+                    push_comment(mut lines, dialect, "STEP 3 - Z0: TOUCH TIP TO ${lathe_z_ref} WITH 0.05MM FEELER -> Z0.05 MEASURE IN ${target_off_lbl}")
+                    push_comment(mut lines, dialect, "STEP 4 - GEOM: CAM G40 -> SET R=0.00, TIP T=${tip_dir}, TIP OFFSET=${std.text.fmt_f64_fixed(tip_off, 2)}MM")
+                    push_comment(mut lines, dialect, "STEP 5: RETRACT CLEAR IN JOG, RETURN TO AUTO, PRESS CYCLE START")
+                }
+                "id_bore" => {
+                    let min_bore = map_f64_or(tf, "min_bore", 14.0)
+                    push_comment(mut lines, dialect, "STEP 1: PRE-DRILL PILOT HOLE FIRST -> SWITCH TO JOG/MPG AND START SPINDLE 800 RPM")
+                    push_comment(mut lines, dialect, "STEP 2 - X: SKIM INSIDE BORE [MIN DIA ${std.text.fmt_f64_fixed(min_bore, 1)}MM] -> RETRACT Z ONLY -> BORE MIC -> HIGHLIGHT ${target_off_lbl} -> X<DIA> MEASURE")
+                    push_comment(mut lines, dialect, "STEP 3 - Z0: SPINDLE OFF -> TOUCH TIP TO ${lathe_z_ref} WITH 0.05MM FEELER -> Z0.05 MEASURE IN ${target_off_lbl}")
+                    push_comment(mut lines, dialect, "STEP 4 - ${geom_msg}")
+                    push_comment(mut lines, dialect, "STEP 5: RETRACT BAR CLEAR OF BORE IN JOG, RETURN TO AUTO, PRESS CYCLE START")
+                }
+                "od_groove" | "part_off" | "face_groove" | "id_groove" => {
+                    let width = map_f64_or(tf, "width", 3.0)
+                    let ref_edge = std.text.ascii_upper_str(map_str_or(tf, "ref_edge", "front_edge")).replace("_", " ")
+                    push_comment(mut lines, dialect, "STEP 1: KEEP SPINDLE OFF - PROTECT THIN BLADE - SWITCH TO JOG/MPG MODE")
+                    push_comment(mut lines, dialect, "STEP 2 - X: HIGHLIGHT ${target_off_lbl} - TOUCH BLADE TIP TO KNOWN SKIMMED DIAMETER WITH 0.05MM FEELER -> X MEASURE")
+                    push_comment(mut lines, dialect, "STEP 3 - Z0: TOUCH ${ref_edge} OF ${std.text.fmt_f64_fixed(width, 2)}MM BLADE TO ${lathe_z_ref} WITH 0.05MM FEELER -> Z0.05 MEASURE IN ${target_off_lbl}")
+                    push_comment(mut lines, dialect, "STEP 4: RETRACT CLEAR IN JOG, RETURN TO AUTO, PRESS CYCLE START")
+                }
+                "bar_stop" => {
+                    push_comment(mut lines, dialect, "STEP 1: KEEP SPINDLE OFF - SWITCH TO JOG/MPG MODE")
+                    push_comment(mut lines, dialect, "STEP 2: HIGHLIGHT ${target_off_lbl} - SET X=0.000 [TURRET CENTERLINE] AND TOUCH STOP FACE TO ${lathe_z_ref} -> Z0 MEASURE")
+                    push_comment(mut lines, dialect, "STEP 3: RETRACT CLEAR IN JOG, RETURN TO AUTO, PRESS CYCLE START")
+                }
+                _ => {
+                    push_comment(mut lines, dialect, "STEP 1: KEEP SPINDLE OFF - SWITCH TO JOG/MPG MODE")
+                    push_comment(mut lines, dialect, "STEP 2 - X: NO OD TOUCH NEEDED - TURRET BORE IS ON SPINDLE CENTERLINE -> HIGHLIGHT ${target_off_lbl} -> SET X=0.000")
+                    push_comment(mut lines, dialect, "STEP 3 - Z0: TOUCH TOOL TIP TO ${lathe_z_ref} WITH 0.05MM FEELER -> Z0.05 MEASURE IN ${target_off_lbl}")
+                    push_comment(mut lines, dialect, "STEP 4: RETRACT CLEAR IN JOG, RETURN TO AUTO, PRESS CYCLE START")
+                }
+            }
+
+            if sub_off is .Some(so) {
+                push_comment(mut lines, dialect, "DUAL-SPINDLE: ALSO TOUCH OFF SUB-SPINDLE REGISTER OFFSET ${pad2(so)} AGAINST SUB-SPINDLE FACE")
+            }
+            push_m00(mut lines, dialect, "HIGHLIGHT ${target_off_lbl} - TOUCH OFF T${pad2(st)}${pad2(h_off)} ${tname} -> PRESS CYCLE START FOR NEXT TOOL")
+        } else {
+            // Mill 3-Axis / 5-Axis / Mill-Turn Live Tooling
+            let dia = map_f64_or(tf, "dia", 10.0)
+            let length_ref = map_str_or(tf, "length_ref", "tip")
+            let touch_pt = if length_ref == "ball_center" {
+                "BALL CENTER [OR TOUCH TIP AND SUBTRACT RADIUS]"
+            } else {
+                "TOOL TIP"
+            }
+            let comp_mode = map_str_or(tf, "comp_mode", "cam")
+            let dia_inst = match comp_mode {
+                "controller" => "STEP 3 - DIA OFFSET D${pad2(d_off)}: ENTER CUTTER DIA/RAD [${std.text.fmt_f64_fixed(dia, 2)}MM NOMINAL] FOR G41/G42",
+                "wear" => "STEP 3 - WEAR OFFSET D${pad2(d_off)}: SET TO 0.000 [NOMINAL DIA ${std.text.fmt_f64_fixed(dia, 2)}MM]",
+                _ => "STEP 3 - DIA: NOMINAL DIA ${std.text.fmt_f64_fixed(dia, 2)}MM [CAM-COMPENSATED PATH - NO D-OFFSET ENTRY REQUIRED]",
+            }
+            push_comment(mut lines, dialect, "STEP 1: KEEP SPINDLE OFF - SWITCH TO JOG/MPG MODE")
+            push_comment(mut lines, dialect, "STEP 2 - Z LENGTH H${pad2(h_off)}: HIGHLIGHT OFFSET H${pad2(h_off)} - TOUCH ${touch_pt} TO ${mill_z_ref} -> PRESS Z MEASURE INTO H${pad2(h_off)}")
+            push_comment(mut lines, dialect, dia_inst)
+            push_comment(mut lines, dialect, "STEP 4: RETRACT Z TO MACHINE HOME IN JOG, RETURN TO AUTO, PRESS CYCLE START")
+            push_m00(mut lines, dialect, "TOUCH OFF T${st} H${pad2(h_off)} ${tname} -> PRESS CYCLE START FOR NEXT TOOL")
+        }
+    }
+
+    // 4. Safe Footer & Program End
+    lines.push("")
+    emit_safe_home(mut lines, dialect, machine, is_lathe, is_millturn)
+    let noun = if unreferenced.len() == 1 { "TOOL" } else { "TOOLS" }
+    push_comment(mut lines, dialect, "TOOL SETUP COMPLETE - ${unreferenced.len()} ${noun} REFERENCED - NOW LOAD MAIN PRODUCTION PROGRAM")
+    match dialect {
+        .OkumaOsp => lines.push("M02"),
+        .Siemens840d => lines.push("M30"),
+        _ => {
+            lines.push("M30")
+            if emit_tape_percent { lines.push("%") }
+        }
+    }
+
+    clearnc_core.sanitize.sanitize_lines_in_place(mut lines, dialect)
+    let out = std.text.join(lines, "\n")
+    .Some("${out}\n")
+}

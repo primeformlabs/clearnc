@@ -1,0 +1,1568 @@
+/// Deterministic Fanuc / Haas / Mitsubishi M80 Macro-B & Subprogram Emulator.
+///
+/// Pure-Blood (`caps: []`), bounded-fuel NC interpreter resolving:
+/// - Macro-B local (`#1`–`#33`) and common (`#100`–`#999`) variables plus `#3000` alarms
+/// - Expressions (`[...]`, `+ - * / MOD`, `EQ NE GT LT GE LE`, `AND OR XOR`,
+///   `ABS SQRT SIN COS TAN ATAN ROUND FIX FUP LN EXP`, indirect `#[expr]`)
+/// - Control flow (`IF [...] GOTO N`, `IF [...] THEN <stmt>`, `GOTO N`,
+///   `WHILE [...] DO k ... END k`) with deterministic step fuel cap
+/// - Subprograms & macros (`O<num>`, `M98 P<num> [L<n>]`, `G65 P<num> [A..Z]`, `M99 [P<n>]`)
+/// - Inline word substitution (`G01 X#101 Y[#102+5.] Z-#103`) producing flat resolved G-code.
+namespace clearnc_core.control_emu
+
+pub const DEFAULT_MAX_EMU_STEPS: u64 = 50_000
+pub const MAX_SUBPROGRAM_DEPTH: u64 = 16
+
+/// Raised when a Macro-B expression fails syntax or arithmetic evaluation (e.g. divide by zero).
+@derive(Eq, Show)
+pub struct MacroEvalError {
+    pub message: str,
+}
+
+/// Configuration for `emulate_program`.
+@derive(Default, Eq, Show)
+pub struct ControlEmuOptions {
+    pub program_key: str = "main",
+    pub setup_index: Option<u64> = .Some(1),
+    pub max_steps: u64 = DEFAULT_MAX_EMU_STEPS,
+    pub max_call_depth: u64 = MAX_SUBPROGRAM_DEPTH,
+    pub initial_vars: Map<u64, f64> = Map.new(),
+    pub external_subprograms: Map<u64, str> = Map.new(),
+}
+
+/// One resolved NC block emitted by the Macro-B emulator.
+@derive(Eq, Show)
+pub struct EmulatedBlock {
+    pub source_gcode_line: u64,
+    pub rendered_line: str,
+    pub call_depth: u64,
+}
+
+/// Full result of emulating a Macro-B NC program.
+@derive(Eq, Show)
+pub struct ControlEmuResult {
+    pub ok: bool,
+    pub blocks: Vec<EmulatedBlock> = [],
+    pub resolved_gcode: str = "",
+    pub report: clearnc_core.diagnostics.ValidationReport = clearnc_core.diagnostics.ValidationReport {},
+    pub steps_executed: u64 = 0,
+    pub final_vars: Map<u64, f64> = Map.new(),
+}
+
+// ============================================================================
+// ASCII helpers & formatting
+// ============================================================================
+
+priv fn is_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_alpha(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+priv fn to_upper(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' { b - ('a' - 'A') } else { b }
+}
+
+priv fn upper_ascii(s: view str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        b.push_byte(to_upper(s.byte(i)))
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => s.to_owned() }
+}
+
+priv fn fmt_nc_val(v: f64) -> str {
+    let clean = if v.abs() < 0.0005 { 0.0 } else { v }
+    let s = std.text.fmt_f64_fixed(clean, 3)
+    // Trim trailing '0's after decimal point, keeping the decimal point (e.g. "10.000" -> "10.")
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '0' {
+        end -= 1
+    }
+    let trimmed: view str = s[0..end]
+    trimmed.to_owned()
+}
+
+priv fn parse_num_token(raw: view str) -> Option<f64> {
+    if raw.is_empty() { return .None }
+    let b = std.bytes.Bytes.with_capacity(raw.len() + 2)
+    let idx: u64 = 0
+    if raw.byte(0) == '-' {
+        b.push_byte('-')
+        idx = 1
+    } else if raw.byte(0) == '+' {
+        idx = 1
+    }
+    if idx >= raw.len() { return .None }
+    if raw.byte(idx) == '.' { b.push_byte('0') }
+    let saw_digit = false
+    let dots: u64 = 0
+    while idx < raw.len() {
+        let ch = raw.byte(idx)
+        if is_digit(ch) {
+            saw_digit = true
+            b.push_byte(ch)
+        } else if ch == '.' {
+            dots += 1
+            if dots > 1 { return .None }
+            b.push_byte('.')
+        } else {
+            return .None
+        }
+        idx += 1
+    }
+    if !saw_digit { return .None }
+    if raw.byte(raw.len() - 1) == '.' { b.push_byte('0') }
+    let norm = try { b.to_str()? } catch { std.Malformed { .. } => return .None }
+    let val = try { std.num.parse_f64(norm)? } catch { std.Malformed { .. } => return .None }
+    if val.is_finite() { .Some(val) } else { .None }
+}
+
+// ============================================================================
+// Macro-B Expression Lexer & Recursive-Descent Parser
+// ============================================================================
+
+@derive(Eq, Show)
+priv enum ExprTok {
+    Num(f64),
+    Hash,
+    LBracket,
+    RBracket,
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Ident(str),
+}
+
+priv fn tokenize_expr(src: view str) -> Vec<ExprTok> fails { MacroEvalError } {
+    let out: Vec<ExprTok> = []
+    let n = src.len()
+    let i: u64 = 0
+    while i < n {
+        let b = src.byte(i)
+        if is_space(b) {
+            i += 1
+            continue
+        }
+        if b == '#' {
+            out.push(.Hash)
+            i += 1
+            continue
+        }
+        if b == '[' || b == '(' {
+            out.push(.LBracket)
+            i += 1
+            continue
+        }
+        if b == ']' || b == ')' {
+            out.push(.RBracket)
+            i += 1
+            continue
+        }
+        if b == '+' {
+            out.push(.Plus)
+            i += 1
+            continue
+        }
+        if b == '-' {
+            out.push(.Minus)
+            i += 1
+            continue
+        }
+        if b == '*' {
+            out.push(.Star)
+            i += 1
+            continue
+        }
+        if b == '/' {
+            out.push(.Slash)
+            i += 1
+            continue
+        }
+        if is_digit(b) || b == '.' {
+            let start = i
+            while i < n && (is_digit(src.byte(i)) || src.byte(i) == '.') {
+                i += 1
+            }
+            let slice: view str = src[start..i]
+            let .Some(v) = parse_num_token(slice) else {
+                fail MacroEvalError { message: "Invalid number '${slice}' in Macro-B expression." }
+            }
+            out.push(.Num(v))
+            continue
+        }
+        if is_alpha(b) {
+            let start = i
+            while i < n && (is_alpha(src.byte(i)) || is_digit(src.byte(i))) {
+                i += 1
+            }
+            let slice: view str = src[start..i]
+            out.push(.Ident(upper_ascii(slice)))
+            continue
+        }
+        fail MacroEvalError { message: "Unexpected character in Macro-B expression at col ${i + 1}." }
+    }
+    out
+}
+
+priv fn read_var(global_vars: Map<u64, f64>, local_vars: Map<u64, f64>, var_num: u64) -> f64 {
+    if var_num >= 1 && var_num <= 33 {
+        if local_vars.get_view(var_num) is .Some(v) {
+            return v.to_owned()
+        }
+    }
+    if global_vars.get_view(var_num) is .Some(v) {
+        return v.to_owned()
+    }
+    0.0
+}
+
+priv fn write_var(mut global_vars: Map<u64, f64>, mut local_vars: Map<u64, f64>, var_num: u64, val: f64) {
+    if var_num >= 1 && var_num <= 33 {
+        local_vars.insert(var_num, val)
+    } else {
+        global_vars.insert(var_num, val)
+    }
+}
+
+priv fn peek_ident(toks: [ExprTok], pos: u64, name: str) -> bool {
+    if pos >= toks.len() { return false }
+    match toks[pos] {
+        .Ident(s) => s == name,
+        _ => false,
+    }
+}
+
+priv fn parse_or(
+    toks: [ExprTok],
+    mut pos: u64,
+    global_vars: Map<u64, f64>,
+    local_vars: Map<u64, f64>,
+    depth: u64,
+) -> f64 fails { MacroEvalError } {
+    let lhs = parse_and(toks, mut pos, global_vars, local_vars, depth)?
+    while pos < toks.len() {
+        if peek_ident(toks, pos, "OR") {
+            pos += 1
+            let rhs = parse_and(toks, mut pos, global_vars, local_vars, depth)?
+            lhs = if lhs.abs() > 1e-9 || rhs.abs() > 1e-9 { 1.0 } else { 0.0 }
+        } else if peek_ident(toks, pos, "XOR") {
+            pos += 1
+            let rhs = parse_and(toks, mut pos, global_vars, local_vars, depth)?
+            let a = lhs.abs() > 1e-9
+            let b = rhs.abs() > 1e-9
+            lhs = if a != b { 1.0 } else { 0.0 }
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn parse_and(
+    toks: [ExprTok],
+    mut pos: u64,
+    global_vars: Map<u64, f64>,
+    local_vars: Map<u64, f64>,
+    depth: u64,
+) -> f64 fails { MacroEvalError } {
+    let lhs = parse_cmp(toks, mut pos, global_vars, local_vars, depth)?
+    while peek_ident(toks, pos, "AND") {
+        pos += 1
+        let rhs = parse_cmp(toks, mut pos, global_vars, local_vars, depth)?
+        lhs = if lhs.abs() > 1e-9 && rhs.abs() > 1e-9 { 1.0 } else { 0.0 }
+    }
+    lhs
+}
+
+priv fn parse_cmp(
+    toks: [ExprTok],
+    mut pos: u64,
+    global_vars: Map<u64, f64>,
+    local_vars: Map<u64, f64>,
+    depth: u64,
+) -> f64 fails { MacroEvalError } {
+    let lhs = parse_add(toks, mut pos, global_vars, local_vars, depth)?
+    if pos >= toks.len() { return lhs }
+    if peek_ident(toks, pos, "EQ") {
+        pos += 1
+        let rhs = parse_add(toks, mut pos, global_vars, local_vars, depth)?
+        return if (lhs - rhs).abs() < 1e-6 { 1.0 } else { 0.0 }
+    }
+    if peek_ident(toks, pos, "NE") {
+        pos += 1
+        let rhs = parse_add(toks, mut pos, global_vars, local_vars, depth)?
+        return if (lhs - rhs).abs() >= 1e-6 { 1.0 } else { 0.0 }
+    }
+    if peek_ident(toks, pos, "GT") {
+        pos += 1
+        let rhs = parse_add(toks, mut pos, global_vars, local_vars, depth)?
+        return if lhs > rhs + 1e-6 { 1.0 } else { 0.0 }
+    }
+    if peek_ident(toks, pos, "GE") {
+        pos += 1
+        let rhs = parse_add(toks, mut pos, global_vars, local_vars, depth)?
+        return if lhs >= rhs - 1e-6 { 1.0 } else { 0.0 }
+    }
+    if peek_ident(toks, pos, "LT") {
+        pos += 1
+        let rhs = parse_add(toks, mut pos, global_vars, local_vars, depth)?
+        return if lhs < rhs - 1e-6 { 1.0 } else { 0.0 }
+    }
+    if peek_ident(toks, pos, "LE") {
+        pos += 1
+        let rhs = parse_add(toks, mut pos, global_vars, local_vars, depth)?
+        return if lhs <= rhs + 1e-6 { 1.0 } else { 0.0 }
+    }
+    lhs
+}
+
+priv fn parse_add(
+    toks: [ExprTok],
+    mut pos: u64,
+    global_vars: Map<u64, f64>,
+    local_vars: Map<u64, f64>,
+    depth: u64,
+) -> f64 fails { MacroEvalError } {
+    let lhs = parse_mul(toks, mut pos, global_vars, local_vars, depth)?
+    while pos < toks.len() {
+        match toks[pos] {
+            .Plus => {
+                pos += 1
+                let rhs = parse_mul(toks, mut pos, global_vars, local_vars, depth)?
+                lhs += rhs
+            }
+            .Minus => {
+                pos += 1
+                let rhs = parse_mul(toks, mut pos, global_vars, local_vars, depth)?
+                lhs -= rhs
+            }
+            _ => break,
+        }
+    }
+    lhs
+}
+
+priv fn parse_mul(
+    toks: [ExprTok],
+    mut pos: u64,
+    global_vars: Map<u64, f64>,
+    local_vars: Map<u64, f64>,
+    depth: u64,
+) -> f64 fails { MacroEvalError } {
+    let lhs = parse_unary(toks, mut pos, global_vars, local_vars, depth)?
+    while pos < toks.len() {
+        if toks[pos] is .Star {
+            pos += 1
+            let rhs = parse_unary(toks, mut pos, global_vars, local_vars, depth)?
+            lhs *= rhs
+        } else if toks[pos] is .Slash {
+            pos += 1
+            let rhs = parse_unary(toks, mut pos, global_vars, local_vars, depth)?
+            if rhs.abs() < 1e-12 {
+                fail MacroEvalError { message: "Division by zero in Macro-B expression." }
+            }
+            lhs /= rhs
+        } else if peek_ident(toks, pos, "MOD") {
+            pos += 1
+            let rhs = parse_unary(toks, mut pos, global_vars, local_vars, depth)?
+            if rhs.abs() < 1e-12 {
+                fail MacroEvalError { message: "Modulo by zero in Macro-B expression." }
+            }
+            lhs = lhs - (lhs / rhs).trunc() * rhs
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn parse_unary(
+    toks: [ExprTok],
+    mut pos: u64,
+    global_vars: Map<u64, f64>,
+    local_vars: Map<u64, f64>,
+    depth: u64,
+) -> f64 fails { MacroEvalError } {
+    if depth > 64 {
+        fail MacroEvalError { message: "Macro-B expression nesting depth exceeded." }
+    }
+    if pos < toks.len() {
+        if toks[pos] is .Plus {
+            pos += 1
+            return parse_unary(toks, mut pos, global_vars, local_vars, depth + 1)?
+        }
+        if toks[pos] is .Minus {
+            pos += 1
+            return -parse_unary(toks, mut pos, global_vars, local_vars, depth + 1)?
+        }
+    }
+    parse_primary(toks, mut pos, global_vars, local_vars, depth + 1)?
+}
+
+priv fn parse_bracket_arg(
+    toks: [ExprTok],
+    mut pos: u64,
+    global_vars: Map<u64, f64>,
+    local_vars: Map<u64, f64>,
+    depth: u64,
+) -> f64 fails { MacroEvalError } {
+    if pos >= toks.len() || !(toks[pos] is .LBracket) {
+        fail MacroEvalError { message: "Expected '[' for Macro-B function argument." }
+    }
+    pos += 1
+    let v = parse_or(toks, mut pos, global_vars, local_vars, depth + 1)?
+    if pos >= toks.len() || !(toks[pos] is .RBracket) {
+        fail MacroEvalError { message: "Missing closing ']' in Macro-B expression." }
+    }
+    pos += 1
+    v
+}
+
+priv fn parse_primary(
+    toks: [ExprTok],
+    mut pos: u64,
+    global_vars: Map<u64, f64>,
+    local_vars: Map<u64, f64>,
+    depth: u64,
+) -> f64 fails { MacroEvalError } {
+    if pos >= toks.len() {
+        fail MacroEvalError { message: "Unexpected end of Macro-B expression." }
+    }
+    match toks[pos] {
+        .Num(v) => {
+            pos += 1
+            v
+        }
+        .LBracket => {
+            pos += 1
+            let v = parse_or(toks, mut pos, global_vars, local_vars, depth + 1)?
+            if pos >= toks.len() || !(toks[pos] is .RBracket) {
+                fail MacroEvalError { message: "Unclosed '[' in Macro-B expression." }
+            }
+            pos += 1
+            v
+        }
+        .Hash => {
+            pos += 1
+            let idx_val = if pos < toks.len() && (toks[pos] is .LBracket) {
+                parse_bracket_arg(toks, mut pos, global_vars, local_vars, depth + 1)?
+            } else if pos < toks.len() && (toks[pos] is .Num(_)) {
+                match toks[pos] {
+                    .Num(n) => {
+                        pos += 1
+                        n
+                    }
+                    _ => 0.0,
+                }
+            } else {
+                fail MacroEvalError { message: "Expected variable number or '[expr]' after '#'." }
+            }
+            if idx_val < 0.0 {
+                fail MacroEvalError { message: "Negative Macro-B variable index #${fmt_nc_val(idx_val)}." }
+            }
+            read_var(global_vars, local_vars, idx_val.round().to_u64())
+        }
+        .Ident(fname) => {
+            pos += 1
+            let deg_to_rad = std.f64.PI / 180.0
+            let rad_to_deg = 180.0 / std.f64.PI
+            let arg = parse_bracket_arg(toks, mut pos, global_vars, local_vars, depth + 1)?
+            match fname {
+                "ABS" => arg.abs(),
+                "SQRT" => {
+                    if arg < 0.0 {
+                        fail MacroEvalError { message: "SQRT of negative value in Macro-B expression." }
+                    }
+                    arg.sqrt()
+                }
+                "SIN" => (arg * deg_to_rad).sin(),
+                "COS" => (arg * deg_to_rad).cos(),
+                "TAN" => (arg * deg_to_rad).tan(),
+                "ATAN" => {
+                    if pos < toks.len() && (toks[pos] is .Slash) {
+                        pos += 1
+                        let denom = parse_bracket_arg(toks, mut pos, global_vars, local_vars, depth + 1)?
+                        arg.atan2(denom) * rad_to_deg
+                    } else {
+                        arg.atan() * rad_to_deg
+                    }
+                }
+                "ROUND" => arg.round(),
+                "FIX" => arg.trunc(),
+                "FUP" => if arg >= 0.0 { arg.ceil() } else { arg.floor() },
+                "LN" => {
+                    if arg <= 0.0 {
+                        fail MacroEvalError { message: "LN of non-positive value in Macro-B expression." }
+                    }
+                    arg.ln()
+                }
+                "EXP" => arg.exp(),
+                _ => fail MacroEvalError { message: "Unsupported Macro-B function '${fname}'." },
+            }
+        }
+        _ => fail MacroEvalError { message: "Unexpected token in Macro-B expression." },
+    }
+}
+
+priv fn eval_expr_with_locals(
+    expr: view str,
+    global_vars: Map<u64, f64>,
+    local_vars: Map<u64, f64>,
+) -> f64 fails { MacroEvalError } {
+    let toks = tokenize_expr(expr)?
+    if toks.is_empty() {
+        fail MacroEvalError { message: "Empty Macro-B expression." }
+    }
+    let pos: u64 = 0
+    let val = parse_or(toks.view_of(), mut pos, global_vars, local_vars, 0)?
+    if pos < toks.len() {
+        fail MacroEvalError { message: "Trailing tokens in Macro-B expression '${expr}'." }
+    }
+    val
+}
+
+/// Evaluates a standalone Macro-B expression against a variable map.
+pub fn eval_macro_expr(expr: str, vars: Map<u64, f64>) -> f64 fails { MacroEvalError } {
+    let empty_locals: Map<u64, f64> = Map.new()
+    eval_expr_with_locals(expr, vars, empty_locals)?
+}
+
+// ============================================================================
+// Program Sectioning, Control Flow Parsing & Execution
+// ============================================================================
+
+@derive(Eq, Show)
+priv struct RawLine {
+    orig_line: u64,
+    label_n: Option<u64>,
+    code: str,
+    raw: str,
+    is_percent: bool,
+}
+
+@derive(Eq, Show)
+priv struct ProgSection {
+    o_num: Option<u64>,
+    lines: Vec<RawLine>,
+    n_labels: Map<u64, u64>,
+    while_to_end: Map<u64, u64>,
+    end_to_while: Map<u64, u64>,
+}
+
+priv struct CallFrame {
+    section_idx: u64,
+    pc: u64,
+    remaining_reps: u64,
+    return_seq: Option<u64>,
+    local_vars: Map<u64, f64>,
+}
+
+priv fn strip_comments(raw: str) -> str {
+    let trimmed = raw.trim()
+    let buf = std.bytes.Bytes.with_capacity(trimmed.len())
+    let n = trimmed.len()
+    let i: u64 = 0
+    let in_paren = false
+    while i < n {
+        let b = trimmed.byte(i)
+        if b == ';' && !in_paren { break }
+        if b == '(' {
+            in_paren = true
+            buf.push_byte(' ')
+        } else if b == ')' {
+            in_paren = false
+            buf.push_byte(' ')
+        } else if !in_paren {
+            buf.push_byte(b)
+        }
+        i += 1
+    }
+    let s = std.text.from_utf8_lossy(buf.view_of())
+    s.trim()
+}
+
+priv fn extract_leading_n_label(code: view str) -> (Option<u64>, str) {
+    if code.is_empty() || (code.byte(0) != 'N' && code.byte(0) != 'n') {
+        return (.None, code.to_owned())
+    }
+    let k: u64 = 1
+    while k < code.len() && is_digit(code.byte(k)) {
+        k += 1
+    }
+    if k <= 1 { return (.None, code.to_owned()) }
+    if k < code.len() && !is_space(code.byte(k)) {
+        return (.None, code.to_owned())
+    }
+    let num_slice: view str = code[1..k]
+    let n_val = try { std.num.parse_u64(num_slice)? } catch {
+        std.Malformed { .. } => return (.None, code.to_owned()),
+        std.Overflow { .. } => return (.None, code.to_owned()),
+    }
+    let rest: view str = code[k..]
+    (.Some(n_val), rest.trim())
+}
+
+priv fn parse_o_number(code: view str) -> Option<u64> {
+    if code.len() < 2 || (code.byte(0) != 'O' && code.byte(0) != 'o') { return .None }
+    let k: u64 = 1
+    while k < code.len() && is_digit(code.byte(k)) {
+        k += 1
+    }
+    if k <= 1 { return .None }
+    if k < code.len() && !is_space(code.byte(k)) { return .None }
+    let slice: view str = code[1..k]
+    try { .Some(std.num.parse_u64(slice)?) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn parse_while_do(code: view str) -> Option<(str, u64)> {
+    let up = upper_ascii(code)
+    if !up.starts_with("WHILE") { return .None }
+    let after = if up.len() > 5 { up.byte(5) } else { 0u8 }
+    if after != ' ' && after != '[' && after != '\t' { return .None }
+    let lb = try { up.find("[")? } catch { std.NotFound { .. } => return .None }
+    // Find matching ']'
+    let depth: i64 = 0
+    let rb_opt: Option<u64> = .None
+    for i in lb..up.len() {
+        let ch = up.byte(i)
+        if ch == '[' { depth += 1 }
+        if ch == ']' {
+            depth -= 1
+            if depth == 0 {
+                rb_opt = .Some(i)
+                break
+            }
+        }
+    }
+    let .Some(rb) = rb_opt else { return .None }
+    let cond: view str = code[(lb + 1)..rb]
+    let tail: view str = up[(rb + 1)..]
+    let tail_t = tail.trim()
+    if !tail_t.starts_with("DO") { return .None }
+    let num_s: view str = tail_t[2..]
+    let num_t = num_s.trim()
+    let tag = try { std.num.parse_u64(num_t)? } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    .Some((cond.trim(), tag))
+}
+
+priv fn parse_end_do(code: view str) -> Option<u64> {
+    let up = upper_ascii(code)
+    if !up.starts_with("END") { return .None }
+    let rest: view str = up[3..]
+    let trimmed = rest.trim()
+    if trimmed.is_empty() { return .None }
+    try { .Some(std.num.parse_u64(trimmed)?) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn parse_goto_target(code: view str) -> Option<u64> {
+    let up = upper_ascii(code)
+    if !up.starts_with("GOTO") { return .None }
+    let rest: view str = up[4..]
+    let trimmed = rest.trim()
+    if trimmed.is_empty() { return .None }
+    try { .Some(std.num.parse_u64(trimmed)?) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+@derive(Eq, Show)
+priv enum IfAction {
+    Goto(u64),
+    ThenStmt(str),
+}
+
+priv fn parse_if_stmt(code: view str) -> Option<(str, IfAction)> {
+    let up = upper_ascii(code)
+    if !up.starts_with("IF") { return .None }
+    let after = if up.len() > 2 { up.byte(2) } else { 0u8 }
+    if after != ' ' && after != '[' && after != '\t' { return .None }
+    let lb = try { up.find("[")? } catch { std.NotFound { .. } => return .None }
+    let depth: i64 = 0
+    let rb_opt: Option<u64> = .None
+    for i in lb..up.len() {
+        let ch = up.byte(i)
+        if ch == '[' { depth += 1 }
+        if ch == ']' {
+            depth -= 1
+            if depth == 0 {
+                rb_opt = .Some(i)
+                break
+            }
+        }
+    }
+    let .Some(rb) = rb_opt else { return .None }
+    let cond: view str = code[(lb + 1)..rb]
+    let tail_orig: view str = code[(rb + 1)..]
+    let tail_t = tail_orig.trim()
+    let tail_up = upper_ascii(tail_t)
+    if tail_up.starts_with("GOTO") {
+        let .Some(target) = parse_goto_target(tail_t) else { return .None }
+        return .Some((cond.trim(), .Goto(target)))
+    }
+    if tail_up.starts_with("THEN") {
+        let stmt: view str = tail_t[4..]
+        return .Some((cond.trim(), .ThenStmt(stmt.trim())))
+    }
+    .None
+}
+
+priv fn parse_assignment(code: view str) -> Option<(str, str)> {
+    if code.is_empty() || code.byte(0) != '#' { return .None }
+    let eq = try { code.find("=")? } catch { std.NotFound { .. } => return .None }
+    let lhs: view str = code[1..eq]
+    let rhs: view str = code[(eq + 1)..]
+    let lhs_t = lhs.trim()
+    let rhs_t = rhs.trim()
+    if lhs_t.is_empty() || rhs_t.is_empty() { return .None }
+    .Some((lhs_t, rhs_t))
+}
+
+priv fn build_section(
+    o_num: Option<u64>,
+    move lines: Vec<RawLine>,
+    mut report: clearnc_core.diagnostics.ValidationReport,
+    prog_key: str,
+    setup_idx: Option<u64>,
+) -> ProgSection {
+    let n_labels: Map<u64, u64> = Map.new()
+    let while_to_end: Map<u64, u64> = Map.new()
+    let end_to_while: Map<u64, u64> = Map.new()
+    let stack_idx: Vec<u64> = []
+    let stack_tag: Vec<u64> = []
+
+    for i in 0..lines.len() {
+        let rec = lines[i]
+        if rec.label_n is .Some(lbl) {
+            if !n_labels.contains(lbl) {
+                n_labels.insert(lbl, i)
+            }
+        }
+        if parse_while_do(rec.code) is .Some((_, tag)) {
+            stack_idx.push(i)
+            stack_tag.push(tag)
+        } else if parse_end_do(rec.code) is .Some(end_tag) {
+            if stack_tag.is_empty() {
+                report.add_error(
+                    "CNC-GC01",
+                    "macro_unmatched_end",
+                    "[${prog_key} L${rec.orig_line}] Unmatched END${end_tag} without matching WHILE ... DO${end_tag}.",
+                    .Some(clearnc_core.diagnostics.SourceSpan.new(rec.orig_line, 1)),
+                    .Some(prog_key.clone()),
+                    .None,
+                    .None,
+                )
+            } else {
+                let top = stack_tag.len() - 1
+                let w_tag = stack_tag[top]
+                let w_idx = stack_idx[top]
+                stack_tag.truncate(top)
+                stack_idx.truncate(top)
+                if w_tag != end_tag {
+                    report.add_error(
+                        "CNC-GC01",
+                        "macro_mismatched_end",
+                        "[${prog_key} L${rec.orig_line}] Mismatched END${end_tag} closing WHILE ... DO${w_tag}.",
+                        .Some(clearnc_core.diagnostics.SourceSpan.new(rec.orig_line, 1)),
+                        .Some(prog_key.clone()),
+                        .None,
+                        .None,
+                    )
+                }
+                while_to_end.insert(w_idx, i)
+                end_to_while.insert(i, w_idx)
+            }
+        }
+    }
+    for k in 0..stack_idx.len() {
+        let ln = lines[stack_idx[k]].orig_line
+        let tag = stack_tag[k]
+        report.add_error(
+            "CNC-GC01",
+            "macro_unclosed_while",
+            "[${prog_key} L${ln}] Unclosed WHILE ... DO${tag} (missing END${tag}).",
+            .Some(clearnc_core.diagnostics.SourceSpan.new(ln, 1)),
+            .Some(prog_key.clone()),
+            .None,
+            .None,
+        )
+        if setup_idx is .Some(si) {
+            report.attach_last_hierarchy(.Some(si), .None, .None)
+        }
+    }
+
+    ProgSection { o_num, lines, n_labels, while_to_end, end_to_while }
+}
+
+priv fn split_into_sections(
+    nc_text: str,
+    ext_subs: Map<u64, str>,
+    mut report: clearnc_core.diagnostics.ValidationReport,
+    prog_key: str,
+    setup_idx: Option<u64>,
+) -> (Vec<ProgSection>, Map<u64, u64>) {
+    let sections: Vec<ProgSection> = []
+    let o_map: Map<u64, u64> = Map.new()
+
+    let cur_o: Option<u64> = .None
+    let cur_lines: Vec<RawLine> = []
+    let raw_lines = nc_text.lines()
+
+    for i in 0..raw_lines.len() {
+        let orig_line = i + 1
+        let raw = raw_lines[i]
+        let trimmed = raw.trim()
+        let is_pct = trimmed == "%"
+        let stripped = if is_pct { "" } else { strip_comments(raw) }
+        let (lbl, body) = extract_leading_n_label(stripped)
+
+        if !is_pct {
+            if parse_o_number(body) is .Some(onum) {
+                if !cur_lines.is_empty() && cur_o.is_some() {
+                    let sec_idx = sections.len()
+                    if cur_o is .Some(prev_o) {
+                        o_map.insert(prev_o, sec_idx)
+                    }
+                    sections.push(build_section(cur_o, move cur_lines, mut report, prog_key, setup_idx))
+                    cur_lines = []
+                }
+                cur_o = .Some(onum)
+            }
+        }
+        cur_lines.push(RawLine {
+            orig_line,
+            label_n: lbl,
+            code: body,
+            raw: raw.clone(),
+            is_percent: is_pct,
+        })
+    }
+
+    let main_idx = sections.len()
+    if cur_o is .Some(co) {
+        o_map.insert(co, main_idx)
+    }
+    sections.push(build_section(cur_o, move cur_lines, mut report, prog_key, setup_idx))
+
+    // Append external subprograms
+    let ext_keys: Vec<u64> = []
+    for k in ext_subs.keys_view() {
+        ext_keys.push(k)
+    }
+    ext_keys.sort()
+    for o_id in ext_keys {
+        if !o_map.contains(o_id) {
+            if ext_subs.get_view(o_id) is .Some(sub_txt) {
+                let sub_raw = sub_txt.lines()
+                let sub_lines: Vec<RawLine> = []
+                for j in 0..sub_raw.len() {
+                    let rl = sub_raw[j]
+                    let tr = rl.trim()
+                    let is_p = tr == "%"
+                    let st = if is_p { "" } else { strip_comments(rl) }
+                    let (lb, bd) = extract_leading_n_label(st)
+                    sub_lines.push(RawLine {
+                        orig_line: j + 1,
+                        label_n: lb,
+                        code: bd,
+                        raw: rl.clone(),
+                        is_percent: is_p,
+                    })
+                }
+                let s_idx = sections.len()
+                o_map.insert(o_id, s_idx)
+                sections.push(build_section(.Some(o_id), move sub_lines, mut report, prog_key, setup_idx))
+            }
+        }
+    }
+
+    (sections, o_map)
+}
+
+/// Maps Fanuc Macro-B G65 Argument Specification I address letters to local `#1`..`#26`.
+priv fn g65_letter_to_local_var(letter: u8) -> Option<u64> {
+    match to_upper(letter) {
+        'A' => .Some(1),
+        'B' => .Some(2),
+        'C' => .Some(3),
+        'I' => .Some(4),
+        'J' => .Some(5),
+        'K' => .Some(6),
+        'D' => .Some(7),
+        'E' => .Some(8),
+        'F' => .Some(9),
+        'H' => .Some(11),
+        'M' => .Some(13),
+        'Q' => .Some(17),
+        'R' => .Some(18),
+        'S' => .Some(19),
+        'T' => .Some(20),
+        'U' => .Some(21),
+        'V' => .Some(22),
+        'W' => .Some(23),
+        'X' => .Some(24),
+        'Y' => .Some(25),
+        'Z' => .Some(26),
+        _ => .None,
+    }
+}
+
+priv fn line_has_macro_expr(code: view str) -> bool {
+    for i in 0..code.len() {
+        let b = code.byte(i)
+        if b == '#' || b == '[' { return true }
+    }
+    false
+}
+
+/// Substitutes inline Macro-B `#var`, `#[expr]`, and `[expr]` expressions on NC words
+/// (e.g. `G01 X#101 Y[#102+5.] Z-#103` -> `G01 X10. Y15. Z-2.`).
+priv fn substitute_nc_expressions(
+    code: view str,
+    global_vars: Map<u64, f64>,
+    local_vars: Map<u64, f64>,
+) -> str fails { MacroEvalError } {
+    if !line_has_macro_expr(code) {
+        return code.to_owned()
+    }
+    let out = std.bytes.Bytes.with_capacity(code.len() + 16)
+    let n = code.len()
+    let i: u64 = 0
+    while i < n {
+        let b = code.byte(i)
+        // Signed expression like `-#101`, `+[#1+2]`, `-[#1]`
+        let signed_macro = i + 1 < n
+            && (b == '-' || b == '+')
+            && (code.byte(i + 1) == '#' || code.byte(i + 1) == '[')
+        if signed_macro {
+            let neg = b == '-'
+            i += 1
+            let val = if code.byte(i) == '[' {
+                let start = i
+                let depth: i64 = 0
+                while i < n {
+                    if code.byte(i) == '[' { depth += 1 }
+                    if code.byte(i) == ']' {
+                        depth -= 1
+                        i += 1
+                        if depth == 0 { break }
+                        continue
+                    }
+                    i += 1
+                }
+                let expr_slice: view str = code[start..i]
+                eval_expr_with_locals(expr_slice, global_vars, local_vars)?
+            } else {
+                let start = i
+                i += 1
+                if i < n && code.byte(i) == '[' {
+                    let depth: i64 = 0
+                    while i < n {
+                        if code.byte(i) == '[' { depth += 1 }
+                        if code.byte(i) == ']' {
+                            depth -= 1
+                            i += 1
+                            if depth == 0 { break }
+                            continue
+                        }
+                        i += 1
+                    }
+                } else {
+                    while i < n && is_digit(code.byte(i)) {
+                        i += 1
+                    }
+                }
+                let expr_slice: view str = code[start..i]
+                eval_expr_with_locals(expr_slice, global_vars, local_vars)?
+            }
+            let signed_val = if neg { -val } else { val }
+            out.push_str(fmt_nc_val(signed_val))
+            continue
+        }
+        if b == '[' {
+            let start = i
+            let depth: i64 = 0
+            while i < n {
+                if code.byte(i) == '[' { depth += 1 }
+                if code.byte(i) == ']' {
+                    depth -= 1
+                    i += 1
+                    if depth == 0 { break }
+                    continue
+                }
+                i += 1
+            }
+            let expr_slice: view str = code[start..i]
+            let val = eval_expr_with_locals(expr_slice, global_vars, local_vars)?
+            out.push_str(fmt_nc_val(val))
+            continue
+        }
+        if b == '#' {
+            let start = i
+            i += 1
+            if i < n && code.byte(i) == '[' {
+                let depth: i64 = 0
+                while i < n {
+                    if code.byte(i) == '[' { depth += 1 }
+                    if code.byte(i) == ']' {
+                        depth -= 1
+                        i += 1
+                        if depth == 0 { break }
+                        continue
+                    }
+                    i += 1
+                }
+            } else {
+                while i < n && is_digit(code.byte(i)) {
+                    i += 1
+                }
+            }
+            let expr_slice: view str = code[start..i]
+            let val = eval_expr_with_locals(expr_slice, global_vars, local_vars)?
+            out.push_str(fmt_nc_val(val))
+            continue
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => code.to_owned() }
+}
+
+priv fn parse_g65_args(resolved: view str) -> (Option<u64>, u64, Map<u64, f64>) {
+    let p_target: Option<u64> = .None
+    let reps: u64 = 1
+    let locals: Map<u64, f64> = Map.new()
+    let n = resolved.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && is_space(resolved.byte(i)) { i += 1 }
+        if i >= n { break }
+        if !is_alpha(resolved.byte(i)) {
+            i += 1
+            continue
+        }
+        let letter = to_upper(resolved.byte(i))
+        i += 1
+        let start = i
+        if i < n && (resolved.byte(i) == '+' || resolved.byte(i) == '-') { i += 1 }
+        while i < n && (is_digit(resolved.byte(i)) || resolved.byte(i) == '.') { i += 1 }
+        let num_slice: view str = resolved[start..i]
+        if parse_num_token(num_slice) is .Some(val) {
+            if letter == 'P' {
+                p_target = .Some(val.round().to_u64())
+            } else if letter == 'L' {
+                let lv = val.round().to_i64()
+                reps = if lv > 0 { lv.to_u64() } else { 1 }
+            } else if letter != 'G' {
+                if g65_letter_to_local_var(letter) is .Some(var_idx) {
+                    locals.insert(var_idx, val)
+                }
+            }
+        }
+    }
+    (p_target, reps, locals)
+}
+
+priv fn exec_assignment(
+    lhs_str: view str,
+    rhs_str: view str,
+    orig_line: u64,
+    prog_key: str,
+    mut global_vars: Map<u64, f64>,
+    mut local_vars: Map<u64, f64>,
+    mut report: clearnc_core.diagnostics.ValidationReport,
+) -> bool {
+    let var_num_opt: Option<u64> = try {
+        let v = eval_expr_with_locals(lhs_str, global_vars, local_vars)?
+        if v < 0.0 {
+            report.add_error(
+                "CNC-GC01",
+                "macro_eval_error",
+                "[${prog_key} L${orig_line}] Negative variable target '#${lhs_str}'.",
+                .Some(clearnc_core.diagnostics.SourceSpan.new(orig_line, 1)),
+                .Some(prog_key.clone()),
+                .None,
+                .None,
+            )
+            .None
+        } else {
+            .Some(v.round().to_u64())
+        }
+    } catch {
+        MacroEvalError { message } => {
+            report.add_error(
+                "CNC-GC01",
+                "macro_eval_error",
+                "[${prog_key} L${orig_line}] ${message}",
+                .Some(clearnc_core.diagnostics.SourceSpan.new(orig_line, 1)),
+                .Some(prog_key.clone()),
+                .None,
+                .None,
+            )
+            .None
+        }
+    }
+    let .Some(var_num) = var_num_opt else { return false }
+
+    let rhs_opt: Option<f64> = try {
+        .Some(eval_expr_with_locals(rhs_str, global_vars, local_vars)?)
+    } catch {
+        MacroEvalError { message } => {
+            report.add_error(
+                "CNC-GC01",
+                "macro_eval_error",
+                "[${prog_key} L${orig_line}] ${message}",
+                .Some(clearnc_core.diagnostics.SourceSpan.new(orig_line, 1)),
+                .Some(prog_key.clone()),
+                .None,
+                .None,
+            )
+            .None
+        }
+    }
+    let .Some(val) = rhs_opt else { return false }
+
+    if var_num == 3000 {
+        report.add_error(
+            "CNC-GC02",
+            "macro_alarm_triggered",
+            "[${prog_key} L${orig_line}] Macro-B programmable alarm #3000=${fmt_nc_val(val)} triggered.",
+            .Some(clearnc_core.diagnostics.SourceSpan.new(orig_line, 1)),
+            .Some(prog_key.clone()),
+            .None,
+            .None,
+        )
+        return false
+    }
+    write_var(mut global_vars, mut local_vars, var_num, val)
+    true
+}
+
+/// Emulates a Fanuc/Haas/M80 Macro-B NC program into flat resolved G-code blocks.
+pub fn emulate_program(nc_text: str, opts: ControlEmuOptions) -> ControlEmuResult {
+    let report = clearnc_core.diagnostics.ValidationReport.new()
+    let (sections, o_map) = split_into_sections(
+        nc_text,
+        opts.external_subprograms,
+        mut report,
+        opts.program_key,
+        opts.setup_index,
+    )
+
+    if !report.ok() || sections.is_empty() {
+        return ControlEmuResult {
+            ok: report.ok(),
+            blocks: [],
+            resolved_gcode: "",
+            report: move report,
+            steps_executed: 0,
+            final_vars: opts.initial_vars.clone(),
+        }
+    }
+
+    let global_vars: Map<u64, f64> = opts.initial_vars.clone()
+    let blocks: Vec<EmulatedBlock> = []
+    let rendered_lines: Vec<str> = []
+    let steps: u64 = 0
+
+    let stack: Vec<CallFrame> = [
+        CallFrame {
+            section_idx: 0,
+            pc: 0,
+            remaining_reps: 1,
+            return_seq: .None,
+            local_vars: Map.new(),
+        },
+    ]
+
+    while !stack.is_empty() {
+        let top_idx = stack.len() - 1
+        let sec_idx = stack[top_idx].section_idx
+        let pc = stack[top_idx].pc
+        let sec_len = sections[sec_idx].lines.len()
+
+        if pc >= sec_len {
+            if stack[top_idx].remaining_reps > 1 {
+                stack[top_idx].remaining_reps -= 1
+                stack[top_idx].pc = 0
+                continue
+            }
+            let ret_seq = stack[top_idx].return_seq
+            stack.truncate(top_idx)
+            if !stack.is_empty() {
+                if ret_seq is .Some(n_target) {
+                    let caller_top = stack.len() - 1
+                    let caller_sec = stack[caller_top].section_idx
+                    if sections[caller_sec].n_labels.get_view(n_target) is .Some(jump_pc) {
+                        stack[caller_top].pc = jump_pc.to_owned()
+                    }
+                }
+            }
+            continue
+        }
+
+        steps += 1
+        if steps > opts.max_steps {
+            let cur_ln = sections[sec_idx].lines[pc].orig_line
+            report.add_error(
+                "CNC-GC02",
+                "macro_step_limit_exceeded",
+                "[${opts.program_key} L${cur_ln}] Macro-B emulator exceeded max step budget (${opts.max_steps}) — possible infinite WHILE/GOTO loop.",
+                .Some(clearnc_core.diagnostics.SourceSpan.new(cur_ln, 1)),
+                .Some(opts.program_key.clone()),
+                .None,
+                .Some("Check WHILE loop termination condition and variable increments."),
+            )
+            break
+        }
+
+        let rec = sections[sec_idx].lines[pc]
+        let orig_line = rec.orig_line
+        let code = rec.code
+
+        // Advance default PC before control-flow overrides
+        stack[top_idx].pc = pc + 1
+
+        if rec.is_percent {
+            if top_idx == 0 {
+                blocks.push(EmulatedBlock { source_gcode_line: orig_line, rendered_line: "%", call_depth: top_idx })
+                rendered_lines.push("%")
+            }
+            continue
+        }
+        if code.is_empty() {
+            // Preserve comments / blank lines at top level
+            let raw_t = rec.raw.trim()
+            if !raw_t.is_empty() && top_idx == 0 {
+                blocks.push(EmulatedBlock { source_gcode_line: orig_line, rendered_line: raw_t.clone(), call_depth: top_idx })
+                rendered_lines.push(raw_t)
+            }
+            continue
+        }
+        // Skip O-header inside called subprograms
+        if top_idx > 0 && parse_o_number(code).is_some() {
+            continue
+        }
+
+        // 1. WHILE [...] DO k
+        if parse_while_do(code) is .Some((cond, _tag)) {
+            let cond_val_opt: Option<f64> = try {
+                .Some(eval_expr_with_locals(cond, global_vars, stack[top_idx].local_vars)?)
+            } catch {
+                MacroEvalError { message } => {
+                    report.add_error(
+                        "CNC-GC01",
+                        "macro_eval_error",
+                        "[${opts.program_key} L${orig_line}] ${message}",
+                        .Some(clearnc_core.diagnostics.SourceSpan.new(orig_line, 1)),
+                        .Some(opts.program_key.clone()),
+                        .None,
+                        .None,
+                    )
+                    .None
+                }
+            }
+            let .Some(cond_val) = cond_val_opt else { break }
+            if cond_val.abs() <= 1e-9 {
+                if sections[sec_idx].while_to_end.get_view(pc) is .Some(end_pc) {
+                    stack[top_idx].pc = end_pc.to_owned() + 1
+                }
+            }
+            continue
+        }
+
+        // 2. END k
+        if parse_end_do(code).is_some() {
+            if sections[sec_idx].end_to_while.get_view(pc) is .Some(w_pc) {
+                stack[top_idx].pc = w_pc.to_owned()
+            }
+            continue
+        }
+
+        // 3. GOTO n
+        if parse_goto_target(code) is .Some(n_target) {
+            if sections[sec_idx].n_labels.get_view(n_target) is .Some(target_pc) {
+                stack[top_idx].pc = target_pc.to_owned()
+            } else {
+                report.add_error(
+                    "CNC-GC01",
+                    "macro_missing_label",
+                    "[${opts.program_key} L${orig_line}] GOTO ${n_target} references unknown sequence label N${n_target}.",
+                    .Some(clearnc_core.diagnostics.SourceSpan.new(orig_line, 1)),
+                    .Some(opts.program_key.clone()),
+                    .None,
+                    .None,
+                )
+                break
+            }
+            continue
+        }
+
+        // 4. IF [cond] GOTO n / IF [cond] THEN <stmt>
+        if parse_if_stmt(code) is .Some((cond, action)) {
+            let cond_val_opt: Option<f64> = try {
+                .Some(eval_expr_with_locals(cond, global_vars, stack[top_idx].local_vars)?)
+            } catch {
+                MacroEvalError { message } => {
+                    report.add_error(
+                        "CNC-GC01",
+                        "macro_eval_error",
+                        "[${opts.program_key} L${orig_line}] ${message}",
+                        .Some(clearnc_core.diagnostics.SourceSpan.new(orig_line, 1)),
+                        .Some(opts.program_key.clone()),
+                        .None,
+                        .None,
+                    )
+                    .None
+                }
+            }
+            let .Some(cond_val) = cond_val_opt else { break }
+            if cond_val.abs() > 1e-9 {
+                match action {
+                    .Goto(n_target) => {
+                        if sections[sec_idx].n_labels.get_view(n_target) is .Some(target_pc) {
+                            stack[top_idx].pc = target_pc.to_owned()
+                        } else {
+                            report.add_error(
+                                "CNC-GC01",
+                                "macro_missing_label",
+                                "[${opts.program_key} L${orig_line}] IF ... GOTO ${n_target} references unknown label N${n_target}.",
+                                .Some(clearnc_core.diagnostics.SourceSpan.new(orig_line, 1)),
+                                .Some(opts.program_key.clone()),
+                                .None,
+                                .None,
+                            )
+                            break
+                        }
+                    }
+                    .ThenStmt(stmt) => {
+                        if parse_assignment(stmt) is .Some((lhs, rhs)) {
+                            let ok = exec_assignment(
+                                lhs,
+                                rhs,
+                                orig_line,
+                                opts.program_key,
+                                mut global_vars,
+                                mut stack[top_idx].local_vars,
+                                mut report,
+                            )
+                            if !ok { break }
+                        } else if parse_goto_target(stmt) is .Some(n_target) {
+                            if sections[sec_idx].n_labels.get_view(n_target) is .Some(target_pc) {
+                                stack[top_idx].pc = target_pc.to_owned()
+                            }
+                        } else {
+                            let sub_opt: Option<str> = try {
+                                .Some(substitute_nc_expressions(stmt, global_vars, stack[top_idx].local_vars)?)
+                            } catch {
+                                MacroEvalError { message } => {
+                                    report.add_error(
+                                        "CNC-GC01",
+                                        "macro_eval_error",
+                                        "[${opts.program_key} L${orig_line}] ${message}",
+                                        .Some(clearnc_core.diagnostics.SourceSpan.new(orig_line, 1)),
+                                        .Some(opts.program_key.clone()),
+                                        .None,
+                                        .None,
+                                    )
+                                    .None
+                                }
+                            }
+                            let .Some(resolved_stmt) = sub_opt else { break }
+                            blocks.push(EmulatedBlock {
+                                source_gcode_line: orig_line,
+                                rendered_line: resolved_stmt.clone(),
+                                call_depth: top_idx,
+                            })
+                            rendered_lines.push(resolved_stmt)
+                        }
+                    }
+                }
+            }
+            continue
+        }
+
+        // 5. Variable assignment `#lhs = rhs`
+        if parse_assignment(code) is .Some((lhs, rhs)) {
+            let ok = exec_assignment(
+                lhs,
+                rhs,
+                orig_line,
+                opts.program_key,
+                mut global_vars,
+                mut stack[top_idx].local_vars,
+                mut report,
+            )
+            if !ok { break }
+            continue
+        }
+
+        // 6. Standard NC line (possibly with inline `#var` / `[expr]`) + M98 / G65 / M99
+        let resolved_opt: Option<str> = try {
+            .Some(substitute_nc_expressions(code, global_vars, stack[top_idx].local_vars)?)
+        } catch {
+            MacroEvalError { message } => {
+                report.add_error(
+                    "CNC-GC01",
+                    "macro_eval_error",
+                    "[${opts.program_key} L${orig_line}] ${message}",
+                    .Some(clearnc_core.diagnostics.SourceSpan.new(orig_line, 1)),
+                    .Some(opts.program_key.clone()),
+                    .None,
+                    .None,
+                )
+                .None
+            }
+        }
+        let .Some(resolved) = resolved_opt else { break }
+        let lexed = clearnc_core.gcode_lexer.lex_gcode_line(orig_line, resolved)
+        let pl = lexed.parsed
+
+        // M99 return from subprogram (or main rewind)
+        if pl.has_m(99) {
+            let ret_seq: Option<u64> = match pl.p {
+                .Some(pv) => if pv > 0.0 { .Some(pv.round().to_u64()) } else { .None },
+                .None => .None,
+            }
+            if top_idx == 0 {
+                break
+            }
+            if stack[top_idx].remaining_reps > 1 {
+                stack[top_idx].remaining_reps -= 1
+                stack[top_idx].pc = 0
+            } else {
+                stack.truncate(top_idx)
+                if ret_seq is .Some(n_target) {
+                    let caller_top = stack.len() - 1
+                    let caller_sec = stack[caller_top].section_idx
+                    if sections[caller_sec].n_labels.get_view(n_target) is .Some(jump_pc) {
+                        stack[caller_top].pc = jump_pc.to_owned()
+                    }
+                }
+            }
+            continue
+        }
+
+        // M98 P<prog> [L<reps>] subprogram call
+        if pl.has_m(98) {
+            let .Some(p_val) = pl.p else {
+                report.add_error(
+                    "CNC-GC01",
+                    "macro_missing_subprogram",
+                    "[${opts.program_key} L${orig_line}] M98 subprogram call is missing P<program_number>.",
+                    .Some(clearnc_core.diagnostics.SourceSpan.new(orig_line, 1)),
+                    .Some(opts.program_key.clone()),
+                    .None,
+                    .None,
+                )
+                break
+            }
+            let target_o = p_val.round().to_u64()
+            let reps: u64 = match pl.l {
+                .Some(lv) => if lv > 0 { lv.to_u64() } else { 1 },
+                .None => 1,
+            }
+            if stack.len() >= opts.max_call_depth {
+                report.add_error(
+                    "CNC-GC02",
+                    "macro_call_depth_exceeded",
+                    "[${opts.program_key} L${orig_line}] Subprogram call stack exceeded max depth (${opts.max_call_depth}).",
+                    .Some(clearnc_core.diagnostics.SourceSpan.new(orig_line, 1)),
+                    .Some(opts.program_key.clone()),
+                    .None,
+                    .None,
+                )
+                break
+            }
+            if o_map.get_view(target_o) is .Some(sub_sec_idx) {
+                stack.push(CallFrame {
+                    section_idx: sub_sec_idx.to_owned(),
+                    pc: 0,
+                    remaining_reps: reps,
+                    return_seq: .None,
+                    local_vars: stack[top_idx].local_vars.clone(),
+                })
+            } else {
+                report.add_error(
+                    "CNC-GC01",
+                    "macro_missing_subprogram",
+                    "[${opts.program_key} L${orig_line}] M98 P${target_o} references unknown subprogram O${target_o}.",
+                    .Some(clearnc_core.diagnostics.SourceSpan.new(orig_line, 1)),
+                    .Some(opts.program_key.clone()),
+                    .None,
+                    .None,
+                )
+                break
+            }
+            continue
+        }
+
+        // G65 P<prog> [A..Z args] macro call (pass through Renishaw probe macros if not defined locally)
+        if pl.has_g(65) {
+            let (p_opt, reps, call_locals) = parse_g65_args(resolved)
+            if p_opt is .Some(target_o) {
+                if o_map.get_view(target_o) is .Some(sub_sec_idx) {
+                    if stack.len() >= opts.max_call_depth {
+                        report.add_error(
+                            "CNC-GC02",
+                            "macro_call_depth_exceeded",
+                            "[${opts.program_key} L${orig_line}] G65 macro call stack exceeded max depth (${opts.max_call_depth}).",
+                            .Some(clearnc_core.diagnostics.SourceSpan.new(orig_line, 1)),
+                            .Some(opts.program_key.clone()),
+                            .None,
+                            .None,
+                        )
+                        break
+                    }
+                    stack.push(CallFrame {
+                        section_idx: sub_sec_idx.to_owned(),
+                        pc: 0,
+                        remaining_reps: reps,
+                        return_seq: .None,
+                        local_vars: move call_locals,
+                    })
+                    continue
+                }
+            }
+        }
+
+        // Emit resolved NC line
+        blocks.push(EmulatedBlock {
+            source_gcode_line: orig_line,
+            rendered_line: resolved.clone(),
+            call_depth: top_idx,
+        })
+        rendered_lines.push(resolved)
+
+        if pl.has_m(30) {
+            break
+        }
+    }
+
+    let ok = report.ok()
+    ControlEmuResult {
+        ok,
+        blocks: move blocks,
+        resolved_gcode: std.text.join(rendered_lines, "\n"),
+        report: move report,
+        steps_executed: steps,
+        final_vars: move global_vars,
+    }
+}

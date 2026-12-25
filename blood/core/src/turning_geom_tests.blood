@@ -1,0 +1,197 @@
+/// Unit tests for `clearnc_core.turning_geom`: ISO 1832 insert parsing, spindle handedness,
+/// insert-wedge & holder collision math, beam deflection, multi-standard thread parsing,
+/// turning stock resolution, and revolved blank extraction.
+namespace clearnc_core.turning_geom
+
+test "turning hand strict parsing" {
+    assert (try { TurningHand.parse("right")? } catch { TurningGeomError { .. } => .Neutral }) == .Right
+    assert (try { TurningHand.parse("RIGHT")? } catch { TurningGeomError { .. } => .Neutral }) == .Right
+    assert (try { TurningHand.parse("left")? } catch { TurningGeomError { .. } => .Neutral }) == .Left
+    assert (try { TurningHand.parse("neutral")? } catch { TurningGeomError { .. } => .Right }) == .Neutral
+
+    let bad1 = try { let _ = TurningHand.parse("rigth")?; false } catch { TurningGeomError { .. } => true }
+    let bad2 = try { let _ = TurningHand.parse("banana")?; false } catch { TurningGeomError { .. } => true }
+    let bad3 = try { let _ = TurningHand.parse("")?; false } catch { TurningGeomError { .. } => true }
+    assert bad1 && bad2 && bad3
+}
+
+test "required spindle dir truth table" {
+    assert required_spindle_dir(.Left, .RearSlant, .Right, .Inverted) == "cw"
+    assert required_spindle_dir(.Left, .RearSlant, .Right, .Upright) == "ccw"
+    assert required_spindle_dir(.Left, .FrontFlat, .Right, .Upright) == "cw"
+    assert required_spindle_dir(.Left, .FrontFlat, .Right, .Inverted) == "ccw"
+    assert required_spindle_dir(.Right, .RearSlant, .Right, .Inverted) == "ccw"
+    assert required_spindle_dir(.Right, .RearSlant, .Right, .Upright) == "cw"
+
+    // Effective cutting hand flips on RearSlant+Upright and FrontFlat+Inverted
+    assert effective_cutting_hand(.Right, .RearSlant, .Inverted) == .Right
+    assert effective_cutting_hand(.Right, .RearSlant, .Upright) == .Left
+    assert effective_cutting_hand(.Left, .RearSlant, .Upright) == .Right
+    assert effective_cutting_hand(.Neutral, .RearSlant, .Upright) == .Neutral
+}
+
+test "iso 1832 insert parser valid and invalid codes" {
+    let c1 = try { IsoInsertSpec.parse("CNMG120408")? } catch { TurningGeomError { .. } => { assert false; IsoInsertSpec.default_od_turn() } }
+    assert c1.shape_char == 'C' && (c1.included_angle_deg - 80.0).abs() < 1e-6 && (c1.edge_len_mm - 12.9).abs() < 0.15 && !c1.is_round
+
+    let c2 = try { IsoInsertSpec.parse("DNMG150604")? } catch { TurningGeomError { .. } => { assert false; IsoInsertSpec.default_od_turn() } }
+    assert c2.shape_char == 'D' && (c2.included_angle_deg - 55.0).abs() < 1e-6 && (c2.edge_len_mm - 15.5).abs() < 0.15
+
+    let c3 = try { IsoInsertSpec.parse("VNMG160404")? } catch { TurningGeomError { .. } => { assert false; IsoInsertSpec.default_od_turn() } }
+    assert c3.shape_char == 'V' && (c3.included_angle_deg - 35.0).abs() < 1e-6 && (c3.edge_len_mm - 16.6).abs() < 0.15
+
+    let c4 = try { IsoInsertSpec.parse("DCMT11T304")? } catch { TurningGeomError { .. } => { assert false; IsoInsertSpec.default_od_turn() } }
+    assert c4.shape_char == 'D' && (c4.edge_len_mm - 11.6).abs() < 0.15
+
+    let c5 = try { IsoInsertSpec.parse("RCMT120400")? } catch { TurningGeomError { .. } => { assert false; IsoInsertSpec.default_od_turn() } }
+    assert c5.shape_char == 'R' && c5.is_round && (c5.edge_len_mm - 12.0).abs() < 0.15
+
+    let c6 = try { IsoInsertSpec.parse("CNMG120408-PM")? } catch { TurningGeomError { .. } => { assert false; IsoInsertSpec.default_od_turn() } }
+    assert c6.shape_char == 'C' && (c6.edge_len_mm - 12.9).abs() < 0.15
+
+    let c7 = try { IsoInsertSpec.parse("CNMG432")? } catch { TurningGeomError { .. } => { assert false; IsoInsertSpec.default_od_turn() } }
+    assert c7.shape_char == 'C' && (c7.edge_len_mm - 12.9).abs() < 0.15
+
+    let bogus: [str; 7] = ["HELLO", "banana", "", "12345678", "XZMG120408", "CNMG12HELLO", "CZMG120408"]
+    for b in bogus {
+        let rejected = try { let _ = IsoInsertSpec.parse(b)?; false } catch { TurningGeomError { .. } => true }
+        assert rejected
+    }
+}
+
+test "square recess caught with exact insert wedge geometry" {
+    let waist: Vec<(f64, f64)> = [
+        (0.0, 0.0),
+        (20.0, 0.0),
+        (20.0, -15.0),
+        (12.0, -15.0),
+        (12.0, -35.0),
+        (20.0, -35.0),
+        (20.0, -55.0),
+    ]
+    let cnmg = try {
+        TurningToolEnvelope.from_tool_params(.Some("CNMG120408"), .Some("right"), .Some(95.0), 0.8, false)?
+    } catch {
+        TurningGeomError { .. } => { assert false; return }
+    }
+    assert (cnmg.trailing_clearance_deg - 5.0).abs() < 1e-6
+
+    let violations = check_turning_profile_accessibility(waist.view_of(), "od", cnmg, .Left)
+    assert violations.len() > 0
+    assert violations[0].kind == "trailing_clearance"
+    assert (violations[0].z_mm - (-15.0)).abs() < 1e-6
+    assert (violations[0].tool_clearance_deg - 5.0).abs() < 1e-6
+    assert (violations[0].required_angle_deg - 90.0).abs() < 1e-6
+    assert violations[0].radial_overlap_mm >= 6.8 && violations[0].radial_overlap_mm <= 8.05
+
+    let rough_gouge = check_insert_wedge_gouge_at_pose(12.25, -16.75, "od", cnmg, waist.view_of(), .Left)
+    let .Some(rg) = rough_gouge else {
+        assert false
+        return
+    }
+    assert rg >= 6.5 && rg <= 7.8
+}
+
+test "vnmg clears 35deg back taper and rejects 90deg wall" {
+    let vnmg = try {
+        TurningToolEnvelope.from_tool_params(.Some("VNMG160404"), .Some("right"), .Some(93.0), 0.4, false)?
+    } catch {
+        TurningGeomError { .. } => { assert false; return }
+    }
+    assert (vnmg.trailing_clearance_deg - 52.0).abs() < 1e-6
+
+    let dz_35 = 8.0 / (35.0 * std.f64.PI / 180.0).tan()
+    let taper_35: Vec<(f64, f64)> = [
+        (0.0, 0.0),
+        (20.0, 0.0),
+        (20.0, -15.0),
+        (12.0, -15.0 - dz_35),
+        (12.0, -40.0),
+        (20.0, -40.0),
+        (20.0, -55.0),
+    ]
+    let vnmg_v = check_turning_profile_accessibility(taper_35.view_of(), "od", vnmg, .Left)
+    assert vnmg_v.is_empty()
+
+    let cnmg = try {
+        TurningToolEnvelope.from_tool_params(.Some("CNMG120404"), .Some("right"), .Some(95.0), 0.4, false)?
+    } catch {
+        TurningGeomError { .. } => { assert false; return }
+    }
+    let cnmg_v = check_turning_profile_accessibility(taper_35.view_of(), "od", cnmg, .Left)
+    assert !cnmg_v.is_empty()
+}
+
+test "drive shaft od and id bore pass cleanly while id undercut is caught" {
+    let drive_shaft_od: Vec<(f64, f64)> = [
+        (0.0, 0.0),
+        (10.5, 0.0),
+        (12.0, -1.5),
+        (12.0, -24.5),
+        (13.5, -26.0),
+        (17.0, -26.0),
+        (17.0, -57.0),
+        (18.0, -58.0),
+        (21.0, -58.0),
+        (21.0, -85.0),
+    ]
+    let cnmg = try {
+        TurningToolEnvelope.from_tool_params(.Some("CNMG120408"), .Some("right"), .Some(95.0), 0.8, false)?
+    } catch {
+        TurningGeomError { .. } => { assert false; return }
+    }
+    assert check_turning_profile_accessibility(drive_shaft_od.view_of(), "od", cnmg, .Left).is_empty()
+    assert check_insert_wedge_gouge_at_pose(12.0, -24.5, "od", cnmg, drive_shaft_od.view_of(), .Left).is_none()
+
+    let bore_tool = try {
+        TurningToolEnvelope.from_tool_params(.Some("CCMT09T304"), .Some("right"), .Some(95.0), 0.4, true)?
+    } catch {
+        TurningGeomError { .. } => { assert false; return }
+    }
+    let id_bore: Vec<(f64, f64)> = [(9.0, 0.0), (9.0, -32.0), (7.0, -32.0)]
+    assert check_turning_profile_accessibility(id_bore.view_of(), "id", bore_tool, .Left).is_empty()
+
+    let id_recess: Vec<(f64, f64)> = [(7.0, 0.0), (7.0, -10.0), (11.0, -10.0), (11.0, -30.0)]
+    assert !check_turning_profile_accessibility(id_recess.view_of(), "id", bore_tool, .Left).is_empty()
+}
+
+test "beam deflection, drill cone, thread parsing, and revolved blank extraction" {
+    let steel = material_mechanics("4140 Alloy Steel")
+    assert (steel.youngs_modulus_gpa - 205.0).abs() < 1e-6
+    let unsup = evaluate_lathe_beam_deflection(140.0, 20.0, 0.0, 2.0, 0.25, steel, false)
+    let sup = evaluate_lathe_beam_deflection(140.0, 20.0, 0.0, 2.0, 0.25, steel, true)
+    assert (unsup.ld_ratio - 7.0).abs() < 1e-6 && unsup.deflection_mm > 0.20
+    assert (sup.deflection_mm * 10.0 - unsup.deflection_mm).abs() < 1e-9
+
+    let cone5 = drill_point_cone_mm(5.0, 118.0)
+    assert (cone5 - 1.50215).abs() < 1e-3
+    assert blind_tap_clearance_check(21.0, 6.8, 118.0, 15.0, 1.25, 2.5).is_ok()
+    assert blind_tap_clearance_check(18.0, 6.8, 118.0, 15.0, 1.25, 2.5).is_err()
+
+    let .Some(m24) = parse_thread_spec("M24x1.5") else { assert false; return }
+    assert m24.form == .IsoMetric && (m24.major_dia_mm - 24.0).abs() < 1e-6 && (m24.pitch_mm - 1.5).abs() < 1e-6
+    let .Some(npt) = parse_thread_spec("1/2-14 NPT") else { assert false; return }
+    assert npt.form == .Npt && (npt.taper_ratio - 1.0 / 32.0).abs() < 1e-6
+    let .Some(lh) = parse_thread_spec("M20x2.5-LH") else { assert false; return }
+    assert lh.hand == .Left
+
+    // Revolved blank extraction from OD profile
+    let od_prof = clearnc_core.ir.EvaluatedProfile {
+        name: "od_shaft",
+        side: "od",
+        segments: [
+            clearnc_core.ir.EvaluatedProfileSeg { kind: "start", dia_mm: 0.0, z_mm: 0.0 },
+            clearnc_core.ir.EvaluatedProfileSeg { kind: "line", dia_mm: 24.0, z_mm: 0.0 },
+            clearnc_core.ir.EvaluatedProfileSeg { kind: "line", dia_mm: 24.0, z_mm: -26.0 },
+            clearnc_core.ir.EvaluatedProfileSeg { kind: "line", dia_mm: 42.0, z_mm: -26.0 },
+            clearnc_core.ir.EvaluatedProfileSeg { kind: "line", dia_mm: 42.0, z_mm: -85.0 },
+        ],
+    }
+    let .Some(blank) = RevolvedBlankSpec.from_profiles(od_prof, .None, 14.0, 'x', .Some("drive_shaft")) else {
+        assert false
+        return
+    }
+    assert (blank.length_mm - 85.0).abs() < 1e-6 && (blank.max_od_mm - 42.0).abs() < 1e-6
+    let r_mid = blank.radii_at_u(10.0)
+    assert (r_mid.0 - 21.0).abs() < 0.2 && (r_mid.1 - 7.0).abs() < 0.2
+}

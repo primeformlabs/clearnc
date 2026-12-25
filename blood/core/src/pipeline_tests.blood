@@ -1,0 +1,680 @@
+namespace clearnc_core.pipeline
+
+priv fn drive_shaft_src() -> str {
+    """
+clearnc v1
+
+program "Drive_Shaft_Op2_Flats" {
+  flavor:   mill_3axis
+  units:    metric
+  material: "EN8" (180 HB)
+  author:   auto_cam
+}
+
+stock {
+  from_program: "Drive_Shaft_Op1"
+  orientation:  spindle_axis_along_x
+}
+
+tools {
+  tool mill_10 { type: flat_end_mill, dia: 10mm, flutes: 4, flute_len: 38mm, reach: 45mm, center_cutting: true }
+}
+
+setup "Op 2 - Mill Symmetric 30mm Wrench Flats" (axis: +Z) {
+  workholding {
+    type:         vise_v_block
+    clamp_on_dia: dia 42mm
+  }
+
+  datum {
+    x_zero: op1_front_face
+    y_zero: shaft_centerline
+    z_zero: shaft_centerline
+  }
+
+  safety {
+    retract_z:     35mm
+    clearance_z:   2mm
+    cut_direction: climb
+  }
+
+  step "Mill two symmetric wrench flats (30mm across flats)" {
+    apply mirror_y {
+      profile_outside {
+        tool:      mill_10
+        path:      line from (-30mm, 15mm) to (-56mm, 15mm)
+        z_top:     18mm
+        z_bottom:  -18mm
+        step_down: 6mm
+        speed:     3200 rpm
+        feed:      480 mm/min
+        coolant:   flood
+      }
+    }
+  }
+}
+"""
+}
+
+priv fn clamp_swap_src() -> str {
+    """
+clearnc v1
+
+program "Fixture_Plate_ClampSwap" {
+  flavor:   mill_3axis
+  units:    metric
+  material: "Mild Steel" (140 HB)
+  author:   engineer
+}
+
+stock {
+  form: block
+  size: (200mm, 120mm, 20mm)
+}
+
+tools {
+  tool drill_68 { type: twist_drill, dia: 6.8mm, max_depth: 40mm }
+  tool tap_m8   { type: rigid_tap,   spec: "M8x1.25", lead_threads: 2.5, max_depth: 25mm }
+}
+
+setup "Op 1 - Two-Clamping Strap Setup" (axis: +Z) {
+  workholding {
+    type: strap_clamps
+    keep_out: [
+      clamp(name: "left_strap",  center: (-85mm, 0mm), size: (30mm, 40mm), z_top: 18mm),
+      clamp(name: "right_strap", center: (85mm, 0mm),  size: (30mm, 40mm), z_top: 18mm)
+    ]
+  }
+
+  datum {
+    x_zero: stock_center
+    y_zero: stock_center
+    z_zero: stock_top
+  }
+
+  safety {
+    retract_z:     35mm
+    clearance_z:   2mm
+    cut_direction: climb
+  }
+
+  step "Drill & tap inner bolt holes clear of outer straps" {
+    apply grid(origin: (-40mm, -25mm), nx: 2, ny: 2, dx: 80mm, dy: 50mm) {
+      drill {
+        tool:    drill_68
+        at:      [(0mm, 0mm)]
+        z_top:   0mm
+        depth:   18mm
+        peck:    4mm
+        speed:   1400 rpm
+        feed:    140 mm/min
+        coolant: flood
+      }
+      tap {
+        tool:    tap_m8
+        at:      [(0mm, 0mm)]
+        z_top:   0mm
+        depth:   12mm
+        speed:   450 rpm
+        coolant: flood
+      }
+    }
+  }
+
+  step "Pause to move strap clamps inward" {
+    clamp_swap {
+      release_clamps: ["left_strap", "right_strap"]
+      pause_reason:   "Move strap clamps to center tapped holes"
+    }
+  }
+
+  step "Drill outer edge holes under former clamp zones" {
+    drill {
+      tool:    drill_68
+      at:      [(-85mm, 0mm), (85mm, 0mm)]
+      z_top:   0mm
+      depth:   18mm
+      peck:    4mm
+      speed:   1400 rpm
+      feed:    140 mm/min
+      coolant: flood
+    }
+  }
+}
+"""
+}
+
+priv fn sensor_bracket_src() -> str {
+    """
+clearnc v1
+
+program "Sensor_Bracket_VMC" {
+  flavor:   mill_3axis
+  units:    metric
+  material: "6061-T6" (95 HB)
+  author:   auto_cam
+}
+
+params {
+  part_x         = 140mm
+  part_y         = 90mm
+  part_h         = 22mm
+  stock_top_alw  = 1.5mm
+  carrier_tab    = 5.0mm
+  pocket_depth   = 12mm
+  wall_alw       = 0.25mm
+  floor_alw      = 0.15mm
+}
+
+assert (part_h - pocket_depth) >= 6mm : "Pocket floor thickness must stay >= 6mm"
+
+stock {
+  form:   block
+  size:   (146mm, 96mm, part_h + stock_top_alw + carrier_tab)
+}
+
+tools {
+  tool face_50    { type: face_mill,     dia: 50mm, flutes: 5, reach: 40mm, max_step_over: 75% }
+  tool rough_12   { type: flat_end_mill, dia: 12mm, flutes: 3, flute_len: 28mm, reach: 45mm, center_cutting: true }
+  tool finish_6   { type: flat_end_mill, dia: 6mm,  flutes: 3, flute_len: 24mm, reach: 30mm, center_cutting: true }
+  tool spot_10    { type: spot_drill,    dia: 10mm, angle: 90deg, reach: 30mm }
+  tool drill_5    { type: twist_drill,   dia: 5.0mm, max_depth: 35mm }
+  tool tap_m6     { type: rigid_tap,     spec: "M6x1.0", lead_threads: 2.5, max_depth: 20mm }
+  tool chamfer_10 { type: chamfer_mill,  dia: 10mm, angle: 90deg, tip_rad: 0.2mm, reach: 25mm }
+}
+
+contour outer_profile {
+  rect center: (0mm, 0mm), size: (part_x, part_y), corner_rad: 8mm
+}
+
+contour main_pocket {
+  rect center: (0mm, 0mm), size: (96mm, 54mm), corner_rad: 4mm
+}
+
+contour center_boss {
+  circle center: (0mm, 0mm), dia: 26mm
+}
+
+macro m6_tapped_hole(locations, depth) {
+  spot_drill {
+    tool:    spot_10
+    at:      locations
+    z_top:   0mm
+    depth:   3.3mm
+    speed:   4500 rpm
+    feed:    350 mm/min
+    coolant: flood
+  }
+
+  drill {
+    tool:    drill_5
+    at:      locations
+    z_top:   0mm
+    depth:   depth + 4mm
+    peck:    5mm
+    speed:   5000 rpm
+    feed:    500 mm/min
+    coolant: flood
+  }
+
+  tap {
+    tool:    tap_m6
+    at:      locations
+    z_top:   0mm
+    depth:   depth
+    speed:   800 rpm
+    coolant: flood
+  }
+}
+
+setup "Op 1 - Top Side in Vise" (axis: +Z) {
+  workholding {
+    type:      vise
+    grip_z:    carrier_tab
+    jaw_top_z: -(part_h + 2.0mm)
+  }
+
+  datum {
+    x_zero: stock_center
+    y_zero: stock_center
+    z_zero: finished_top_face
+  }
+
+  safety {
+    retract_z:     30mm
+    clearance_z:   2mm
+    cut_direction: climb
+  }
+
+  step "Face top surface to Z0" {
+    face_mill {
+      tool:      face_50
+      from_z:    stock_top_alw
+      to_z:      0mm
+      step_down: 1.5mm
+      step_over: 65%
+      speed:     4000 rpm
+      feed:      1600 mm/min
+      coolant:   flood
+    }
+  }
+
+  step "Rough central pocket around boss" {
+    pocket {
+      tool:        rough_12
+      boundary:    main_pocket
+      islands:     [center_boss]
+      z_top:       0mm
+      z_bottom:    -pocket_depth
+      step_down:   3.0mm
+      step_over:   45%
+      entry:       helix(dia: 10mm, ramp: 3deg)
+      leave_wall:  wall_alw
+      leave_floor: floor_alw
+      speed:       8000 rpm
+      feed:        1800 mm/min
+      coolant:     flood
+    }
+  }
+
+  step "Rest-machine tight R4 pocket corners & finish pocket" {
+    rest_pocket {
+      tool:       finish_6
+      boundary:   main_pocket
+      islands:    [center_boss]
+      from_tool:  rough_12
+      z_top:      0mm
+      z_bottom:   -pocket_depth
+      step_down:  3.0mm
+      leave_wall: wall_alw
+      speed:      10000 rpm
+      feed:       1200 mm/min
+      coolant:    flood
+    }
+
+    profile_inside {
+      tool:      finish_6
+      contour:   main_pocket
+      z_top:     0mm
+      z_bottom:  -pocket_depth
+      step_down: 6.0mm
+      lead_in:   arc(rad: 3mm)
+      speed:     10000 rpm
+      feed:      1100 mm/min
+      coolant:   flood
+    }
+
+    profile_outside {
+      tool:      finish_6
+      contour:   center_boss
+      z_top:     0mm
+      z_bottom:  -pocket_depth
+      step_down: 6.0mm
+      lead_in:   arc(rad: 3mm)
+      speed:     10000 rpm
+      feed:      1100 mm/min
+      coolant:   flood
+    }
+  }
+
+  step "Mill outer contour down to carrier tab" {
+    profile_outside {
+      tool:       rough_12
+      contour:    outer_profile
+      z_top:      0mm
+      z_bottom:   -(part_h + 0.5mm)
+      step_down:  4.5mm
+      leave_wall: wall_alw
+      lead_in:    arc(rad: 6mm)
+      speed:      8000 rpm
+      feed:       1600 mm/min
+      coolant:    flood
+    }
+
+    profile_outside {
+      tool:      finish_6
+      contour:   outer_profile
+      z_top:     0mm
+      z_bottom:  -(part_h + 0.5mm)
+      step_down: 11.5mm
+      lead_in:   arc(rad: 4mm)
+      speed:     10000 rpm
+      feed:      1200 mm/min
+      coolant:   flood
+    }
+  }
+
+  step "Drill & tap symmetric flange holes (mirrored across X and Y)" {
+    apply mirror_x, mirror_y {
+      m6_tapped_hole(locations: [(58mm, 34mm)], depth: 14mm)
+    }
+  }
+
+  step "Drill & tap 4-hole bolt circle on central boss" {
+    apply bolt_circle(center: (0mm, 0mm), dia: 18mm, count: 4, start_angle: 45deg) {
+      m6_tapped_hole(locations: [(0mm, 0mm)], depth: 12mm)
+    }
+  }
+
+  step "Break sharp outer & pocket edges" {
+    edge_break {
+      tool:    chamfer_10
+      contour: outer_profile
+      z_face:  0mm
+      size:    0.8mm
+      speed:   8000 rpm
+      feed:    1200 mm/min
+      coolant: flood
+    }
+
+    edge_break {
+      tool:    chamfer_10
+      contour: main_pocket
+      side:    inside
+      z_face:  0mm
+      size:    0.5mm
+      speed:   8000 rpm
+      feed:    1200 mm/min
+      coolant: flood
+    }
+  }
+}
+
+setup "Op 2 - Flip in Soft Jaws to Deck Back Face" (axis: -Z) {
+  workholding {
+    type:         soft_jaws
+    pocket_shape: outer_profile
+    pocket_depth: 10mm
+  }
+
+  datum {
+    x_zero: touch_center(outer_profile)
+    y_zero: touch_center(outer_profile)
+    z_zero: finished_bottom_face
+  }
+
+  safety {
+    retract_z:     30mm
+    clearance_z:   2mm
+    cut_direction: climb
+  }
+
+  step "Face off 5mm carrier tab to final part height" {
+    face_mill {
+      tool:      face_50
+      from_z:    carrier_tab
+      to_z:      0mm
+      step_down: 1.7mm
+      step_over: 65%
+      speed:     4000 rpm
+      feed:      1600 mm/min
+      coolant:   flood
+    }
+  }
+
+  step "Break bottom outer edge" {
+    edge_break {
+      tool:    chamfer_10
+      contour: outer_profile
+      z_face:  0mm
+      size:    0.8mm
+      speed:   8000 rpm
+      feed:    1200 mm/min
+      coolant: flood
+    }
+  }
+}
+"""
+}
+
+test "end-to-end compile_program_mill3 on drive_shaft_op2_flats across 4 controllers" {
+    let ctrls: [str; 4] = ["mitsubishi_m80", "fanuc_mill", "haas_vf2", "haas_vf2ss"]
+    provide { clearnc_core.machines.BuiltinMachines } {
+        for c in ctrls {
+            let res = compile_program_mill3(drive_shaft_src(), c, true)
+            assert res.ok
+            assert res.validation.ok()
+            assert res.setup_nc.contains("setup_1")
+            let nc = res.setup_nc.get("setup_1")?
+            if c == "mitsubishi_m80" {
+                assert !nc.starts_with("%")
+                assert nc.contains("G52 X0. Y0. Z0.")
+            } else {
+                assert nc.starts_with("%")
+            }
+            assert res.certify_verdicts.get("setup_1")?.certified
+            assert res.setup_card.is_some()
+        }
+    }
+}
+
+test "end-to-end compile_program_mill3 on clamp_swap_plate_mill3 across 4 controllers" {
+    let ctrls: [str; 4] = ["mitsubishi_m80", "fanuc_mill", "haas_vf2", "haas_vf2ss"]
+    provide { clearnc_core.machines.BuiltinMachines } {
+        for c in ctrls {
+            let res = compile_program_mill3(clamp_swap_src(), c, true)
+            assert res.ok
+            let nc = res.setup_nc.get("setup_1")?
+            assert nc.contains("M00")
+            if c == "mitsubishi_m80" {
+                assert nc.contains(",R1")
+            } else if c == "fanuc_mill" {
+                assert nc.contains("M29 S450")
+            } else {
+                assert nc.contains("G84") && !nc.contains("M29")
+            }
+            assert res.certify_verdicts.get("setup_1")?.certified
+        }
+    }
+}
+
+test "sensor_bracket_mill3 warns on haas_vf2 8100 rpm cap and passes haas_vf2ss, fanuc_mill, mitsubishi_m80" {
+    provide { clearnc_core.machines.BuiltinMachines } {
+        let vf2 = compile_program_mill3(sensor_bracket_src(), "haas_vf2", true)
+        assert vf2.ok && vf2.validation.ok()
+        let has_rpm_warn = for d in vf2.validation.diagnostics {
+            if d.code == "CNC-MC01" { break true }
+        } else {
+            false
+        }
+        assert has_rpm_warn
+
+        let ok_ctrls: [str; 3] = ["mitsubishi_m80", "fanuc_mill", "haas_vf2ss"]
+        for c in ok_ctrls {
+            let res = compile_program_mill3(sensor_bracket_src(), c, true)
+            assert res.ok
+            assert res.setup_nc.contains("setup_1") && res.setup_nc.contains("setup_2")
+            assert res.certify_verdicts.get("setup_1")?.certified
+            assert res.certify_verdicts.get("setup_2")?.certified
+            if c == "haas_vf2ss" {
+                let nc1 = res.setup_nc.get("setup_1")?
+                assert nc1.contains("G187 P2")
+            }
+        }
+    }
+}
+
+test "Haas air blast M83/M84 and mist M07 end-to-end compile and certify" {
+    let air_src = """
+clearnc v1
+program "Haas_Air_Mist" {
+  flavor:   mill_3axis
+  units:    metric
+  material: "6061-T6" (95 HB)
+  author:   engineer
+}
+stock { form: block, size: (100mm, 80mm, 20mm) }
+tools {
+  tool em10 { type: flat_end_mill, dia: 10mm, flutes: 3, flute_len: 25mm, reach: 35mm, center_cutting: true }
+}
+contour pkt { rect center: (0mm, 0mm), size: (40mm, 30mm), corner_rad: 6mm }
+setup "Op 1" (axis: +Z) {
+  workholding { type: vise, grip_z: 5mm, jaw_top_z: -15mm }
+  datum { x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+  safety { retract_z: 30mm, clearance_z: 2mm, cut_direction: climb }
+  step "Air pocket" {
+    pocket {
+      tool: em10, boundary: pkt, z_top: 0mm, z_bottom: -6mm, step_down: 3mm, step_over: 45%,
+      entry: helix(dia: 8mm, ramp: 3deg), speed: 6000 rpm, feed: 1000 mm/min, coolant: air
+    }
+  }
+  step "Mist profile" {
+    profile_inside {
+      tool: em10, contour: pkt, z_top: 0mm, z_bottom: -6mm, step_down: 6mm,
+      lead_in: arc(rad: 3mm), speed: 6000 rpm, feed: 900 mm/min, coolant: mist
+    }
+  }
+}
+"""
+    provide { clearnc_core.machines.BuiltinMachines } {
+        let haas = compile_program_mill3(air_src, "haas_vf2ss", true)
+        assert haas.ok
+        let nc = haas.setup_nc.get("setup_1")?
+        assert nc.contains("M83") && nc.contains("M84") && nc.contains("M07")
+        assert haas.certify_verdicts.get("setup_1")?.certified
+    }
+}
+
+test "end-to-end compile_program_full on lathe (fanuc_lathe and haas_st20)" {
+    let lathe_src = """
+clearnc v1
+program "Simple_Shaft_Lathe" {
+  flavor:   lathe
+  units:    metric
+  material: "4140" (280 HB)
+  author:   engineer
+}
+stock { form: round_bar, dia: 40mm, stick_out: 80mm }
+tools {
+  tool od_rough { type: od_turn, insert: "CNMG120408", nose_rad: 0.8mm, hand: right }
+}
+profile shaft_od (side: od) {
+  start dia 30mm, z 0mm
+  line  dia 30mm, z -30mm
+  line  dia 38mm, z -30mm
+  line  dia 38mm, z -55mm
+}
+setup "Op 1 - OD Turn" {
+  workholding { type: three_jaw_chuck, jaw_face_z: -70mm, jaw_margin: 5mm, grip_len: 18mm }
+  datum { x_zero: spindle_centerline, z_zero: finished_front_face }
+  safety { safe_index: (dia 120mm, 50mm), max_spindle: 3000 rpm, clearance: 2mm }
+  step "Face and rough OD" {
+    face { tool: od_rough, from_z: 1mm, to_z: 0mm, doc: 1mm, speed: 180 m/min, feed: 0.2 mm/rev, coolant: flood }
+    turn_rough { tool: od_rough, profile: shaft_od, doc: 2mm, leave_x: 0.3mm, leave_z: 0.1mm, speed: 180 m/min, feed: 0.25 mm/rev, coolant: flood }
+  }
+}
+"""
+    provide { clearnc_core.machines.BuiltinMachines } {
+        let f_res = compile_program_full(lathe_src, .Some("fanuc_lathe"), true)
+        assert f_res.flavor == "lathe"
+        assert f_res.validation.ok()
+        assert f_res.setup_nc.contains("setup_1")
+        let nc = f_res.setup_nc.get("setup_1")?
+        assert nc.contains("G50") && nc.contains("G96") && nc.contains("M30")
+        assert f_res.certify_verdicts.get("setup_1")?.certified
+
+        let h_res = compile_program_full(lathe_src, .Some("haas_st20"), true)
+        assert h_res.validation.ok() && h_res.setup_nc.contains("setup_1")
+        assert h_res.certify_verdicts.get("setup_1")?.certified
+    }
+}
+
+test "end-to-end compile_program_full on mill_5axis (haas_vf_tr160_2 trunnion_ab + fanuc_5axis)" {
+    let m5_src = """
+clearnc v1
+program "Block_5Axis" {
+  flavor:   mill_5axis
+  units:    metric
+  material: "6061-T6" (95 HB)
+  author:   engineer
+}
+stock { form: block, size: (80mm, 80mm, 40mm) }
+tools {
+  tool em10 { type: flat_end_mill, dia: 10mm, flutes: 3, flute_len: 25mm, reach: 40mm, center_cutting: true }
+}
+contour top_pkt { rect center: (0mm, 0mm), size: (30mm, 24mm), corner_rad: 6mm }
+setup "Op 1 - 3+2 Indexed" {
+  workholding { type: five_axis_vise, vise_top_z: -35mm }
+  datum { x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+  safety { retract_z: 30mm, clearance_z: 2mm, clearance_sphere_rad: 110mm, cut_direction: climb }
+  step "Top pocket" {
+    work_plane "Top" (tilt_a: 0deg, rotate_c: 0deg) {
+      pocket {
+        tool: em10, boundary: top_pkt, z_top: 0mm, z_bottom: -6mm, step_down: 3mm, step_over: 45%,
+        entry: helix(dia: 8mm, ramp: 3deg), speed: 6000 rpm, feed: 1200 mm/min, coolant: air
+      }
+    }
+  }
+  step "Tilted side pocket" {
+    work_plane "Side" (tilt_a: 45deg, rotate_c: 90deg) {
+      pocket {
+        tool: em10, boundary: top_pkt, z_top: 0mm, z_bottom: -4mm, step_down: 2mm, step_over: 45%,
+        entry: helix(dia: 8mm, ramp: 3deg), speed: 6000 rpm, feed: 1200 mm/min, coolant: air
+      }
+    }
+  }
+}
+"""
+    provide { clearnc_core.machines.BuiltinMachines } {
+        let tr = compile_program_full(m5_src, .Some("haas_vf_tr160_2"), true)
+        assert tr.flavor == "mill_5axis"
+        assert tr.validation.ok()
+        let nc = tr.setup_nc.get("setup_1")?
+        assert nc.contains("G254") && nc.contains("G255") && nc.contains("M83") && nc.contains("M84")
+        assert tr.certify_verdicts.get("setup_1")?.certified
+
+        let f5 = compile_program_full(m5_src, .Some("fanuc_5axis"), true)
+        assert f5.validation.ok()
+        let nc5 = f5.setup_nc.get("setup_1")?
+        assert nc5.contains("G68.2") && nc5.contains("G69")
+        assert f5.certify_verdicts.get("setup_1")?.certified
+    }
+}
+
+test "end-to-end compile_program_full on mill_turn (mazak_integrex_i200st)" {
+    let mt_src = """
+clearnc v1
+program "Hub_MillTurn" {
+  flavor:   mill_turn
+  units:    metric
+  material: "6061-T6" (95 HB)
+  author:   engineer
+}
+stock { form: round_bar, dia: 50mm, stick_out: 70mm }
+tools {
+  tool od_turn1 { type: od_turn, insert: "CNMG120408", nose_rad: 0.8mm, hand: right }
+  tool live_em8 { type: flat_end_mill, dia: 8mm, flutes: 3, flute_len: 20mm, reach: 35mm, center_cutting: true }
+}
+profile hub_od (side: od) {
+  start dia 44mm, z 0mm
+  line  dia 44mm, z -30mm
+}
+contour flat_pocket { rect center: (0mm, 0mm), size: (16mm, 12mm), corner_rad: 4.5mm }
+setup "Op 1 - Main Turn + Live Mill" {
+  workholding { type: three_jaw_chuck, jaw_face_z: -60mm, jaw_margin: 5mm, grip_len: 16mm }
+  datum { x_zero: spindle_centerline, z_zero: finished_front_face }
+  safety { safe_index: (dia 150mm, 50mm), max_spindle: 3500 rpm, clearance: 2mm, retract_z: 30mm }
+  step "Turn OD" {
+    face { tool: od_turn1, from_z: 1mm, to_z: 0mm, doc: 1mm, speed: 220 m/min, feed: 0.2 mm/rev, coolant: flood }
+    turn_rough { tool: od_turn1, profile: hub_od, doc: 2mm, leave_x: 0.2mm, leave_z: 0.1mm, speed: 220 m/min, feed: 0.25 mm/rev, coolant: flood }
+  }
+  step "Live mill face pocket" {
+    work_plane "Face" (tilt_b: 0deg, rotate_c: 0deg) {
+      pocket {
+        tool: live_em8, boundary: flat_pocket, z_top: 0mm, z_bottom: -4mm, step_down: 2mm, step_over: 45%,
+        entry: helix(dia: 6mm, ramp: 3deg), speed: 4500 rpm, feed: 800 mm/min, coolant: flood
+      }
+    }
+  }
+}
+"""
+    provide { clearnc_core.machines.BuiltinMachines } {
+        let mt = compile_program_full(mt_src, .Some("mazak_integrex_i200st"), true)
+        assert mt.flavor == "mill_turn"
+        assert mt.validation.ok()
+        assert mt.setup_nc.contains("setup_1")
+        let nc = mt.setup_nc.get("setup_1")?
+        assert nc.contains("M30")
+        assert mt.certify_verdicts.get("setup_1")?.certified
+    }
+}

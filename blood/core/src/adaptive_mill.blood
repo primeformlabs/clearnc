@@ -1,0 +1,468 @@
+/// 2D Constant-Engagement HEM Adaptive Clearing, Open-Pocket Outside-In Entry,
+/// Floor Micro-Lift Return Chords, and Radial Chip-Thinning (RCT) Feed Optimization.
+namespace clearnc_core.adaptive_mill
+
+/// Default floor micro-lift (mm) on open-air return chords when adaptive/HEM is active.
+pub const DEFAULT_MICRO_LIFT_MM: f64 = 0.2
+/// Maximum safe radial chip-thinning (RCT) feed multiplier.
+pub const MAX_RCT_FACTOR: f64 = 1.6
+/// Tolerance (mm) for detecting that a pocket boundary reaches or crosses a stock X/Y face.
+pub const OPEN_FACE_TOL_MM: f64 = 0.5
+/// Outward open-side extension margin (mm) added beyond `tool_r` so cutters sweep past open edges.
+pub const OPEN_SIDE_EXTRA_MARGIN_MM: f64 = 2.0
+
+/// Pocket clearing strategy parsed from `strategy:` field.
+@derive(Copy, Eq, Hash, Show)
+pub enum PocketStrategy {
+    Auto,
+    Concentric,
+    Trochoidal,
+    Adaptive,
+    Hem,
+}
+
+pub fn PocketStrategy.is_explicit_adaptive(s: PocketStrategy) -> bool {
+    match s {
+        .Adaptive | .Hem => true,
+        _ => false,
+    }
+}
+
+pub fn PocketStrategy.is_explicit_low_ae(s: PocketStrategy) -> bool {
+    match s {
+        .Adaptive | .Hem | .Trochoidal => true,
+        _ => false,
+    }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch >= 'A' && ch <= 'Z' {
+            b.push_byte(ch + 32)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Parses optional `strategy` field on a `pocket` operation.
+pub fn parse_pocket_strategy(val: Option<view clearnc_core.ir.EvalVal>) -> PocketStrategy {
+    let .Some(v) = val else { return .Auto }
+    let .Some(s) = v.as_str() else { return .Auto }
+    match ascii_lower(s.trim()) {
+        "concentric" => .Concentric,
+        "trochoidal" => .Trochoidal,
+        "adaptive" => .Adaptive,
+        "hem" => .Hem,
+        _ => .Auto,
+    }
+}
+
+/// Computes bounded Radial Chip-Thinning (RCT) feed multiplier:
+/// `1 / sqrt(1 - (1 - 2 * ae / D)^2)`, clamped to `[1.0, MAX_RCT_FACTOR]`.
+pub fn compute_rct_factor(ae_mm: f64, tdia: f64) -> f64 {
+    if tdia <= 1e-6 || ae_mm <= 1e-6 || ae_mm >= 0.5 * tdia {
+        return 1.0
+    }
+    let u = 1.0 - (2.0 * ae_mm / tdia)
+    let sin_theta = (1.0 - u * u).max(1e-6).sqrt()
+    (1.0 / sin_theta).clamp(1.0, MAX_RCT_FACTOR)
+}
+
+/// Converts `max_engagement` (`Angle` in deg or `Percent` of D) into radial engagement `ae` (mm).
+pub fn max_engagement_to_ae_mm(
+    val: Option<view clearnc_core.ir.EvalVal>,
+    tdia: f64,
+) -> Option<f64> {
+    let .Some(v) = val else { return .None }
+    let .Some(q) = v.as_qty() else { return .None }
+    if q.value <= 0.0 || tdia <= 0.1 { return .None }
+    match q.dimension {
+        .Percent => .Some((tdia * q.value.clamp(2.0, 100.0) / 100.0).max(0.1)),
+        .Angle => {
+            let theta = q.value.clamp(5.0, 180.0) * std.f64.PI / 180.0
+            let ae = 0.5 * tdia * (1.0 - theta.cos())
+            .Some(ae.max(0.1))
+        }
+        _ => .None,
+    }
+}
+
+/// 2D stock bounding box in setup-local stock-center coordinates `[-sx/2, +sx/2] x [-sy/2, +sy/2]`.
+@derive(Copy, Eq, Show)
+pub struct StockBox2D {
+    pub x_min: f64,
+    pub x_max: f64,
+    pub y_min: f64,
+    pub y_max: f64,
+}
+
+/// Which stock faces a pocket boundary reaches or crosses (enabling outside-in open-pocket entry).
+@derive(Copy, Default, Eq, Show)
+pub struct OpenPocketEdges {
+    pub neg_x: bool = false,
+    pub pos_x: bool = false,
+    pub neg_y: bool = false,
+    pub pos_y: bool = false,
+}
+
+pub fn OpenPocketEdges.any(e: OpenPocketEdges) -> bool {
+    e.neg_x || e.pos_x || e.neg_y || e.pos_y
+}
+
+/// Resolves setup-space 2D stock X/Y bounding box from `prog.stock`.
+pub fn resolve_setup_stock_box_2d(prog: clearnc_core.ir.ExpandedProgram) -> Option<StockBox2D> {
+    if prog.stock.get_view("size") is .Some(szv) {
+        if szv is .Tuple(items) {
+            if items.len() >= 2 {
+                let sx = items[0].as_f64() ?? 0.0
+                let sy = items[1].as_f64() ?? 0.0
+                if sx > 0.1 && sy > 0.1 {
+                    return .Some(StockBox2D {
+                        x_min: -sx * 0.5,
+                        x_max: sx * 0.5,
+                        y_min: -sy * 0.5,
+                        y_max: sy * 0.5,
+                    })
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Detects which stock faces (`-X`, `+X`, `-Y`, `+Y`) a transformed contour reaches or crosses.
+pub fn resolve_open_pocket_edges(
+    cont: clearnc_core.ir.EvaluatedContour,
+    tf: clearnc_core.ir.Transform2D,
+    stock: StockBox2D,
+) -> OpenPocketEdges {
+    let .Some(local_poly) = clearnc_core.geom2d.contour_to_polygon(cont) else {
+        return OpenPocketEdges {}
+    }
+    let world_pts: Vec<clearnc_core.geom2d.Vec2> = Vec.with_capacity(local_poly.len())
+    for pt in local_poly {
+        let wp = tf.apply_xy(pt.x, pt.y)
+        world_pts.push(clearnc_core.geom2d.Vec2.new(wp.0, wp.1))
+    }
+    let .Some(b) = clearnc_core.geom2d.polygon_bounds(world_pts.view_of()) else {
+        return OpenPocketEdges {}
+    }
+    OpenPocketEdges {
+        neg_x: b.x_min <= stock.x_min + OPEN_FACE_TOL_MM,
+        pos_x: b.x_max >= stock.x_max - OPEN_FACE_TOL_MM,
+        neg_y: b.y_min <= stock.y_min + OPEN_FACE_TOL_MM,
+        pos_y: b.y_max >= stock.y_max - OPEN_FACE_TOL_MM,
+    }
+}
+
+priv fn round3(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
+}
+
+priv fn q_or(fields: Map<str, clearnc_core.ir.EvalVal>, key: str, fallback: f64) -> f64 {
+    if fields.get_view(key) is .Some(v) {
+        if v.as_f64() is .Some(x) { return x }
+    }
+    fallback
+}
+
+priv fn adaptive_move_meta() -> clearnc_core.ir.MoveMeta {
+    let m = clearnc_core.ir.MoveMeta {}
+    m.extra_bool.insert("adaptive_rough", true)
+    m
+}
+
+/// Compiles an open-pocket outside-in clearing pass or a constant-engagement HEM/adaptive
+/// pocket clearing pass, marking cutting moves with `meta.extra_bool["adaptive_rough"] = true`
+/// (triggering `G187 P1` roughing smoothing on Haas NGC and RCT-boosted feedrates).
+/// Returns `true` if handled by adaptive/open-pocket clearing; `false` to fall back to standard pocket.
+pub fn try_compile_adaptive_or_open_pocket(
+    mut moves: Vec<clearnc_core.ir.Move>,
+    base: clearnc_core.ir.Move,
+    op: clearnc_core.ir.ExpandedOp,
+    prog: clearnc_core.ir.ExpandedProgram,
+    cont: clearnc_core.ir.EvaluatedContour,
+    tdia: f64,
+    z_top: f64,
+    z_bottom: f64,
+    step_down: f64,
+    leave_w: f64,
+    leave_f: f64,
+    feed: f64,
+    retract_z: f64,
+    clearance_z: f64,
+) -> bool {
+    let strategy = parse_pocket_strategy(op.fields.get_view("strategy"))
+    let is_explicit_open = op.kind == "open_pocket"
+    let stock_opt = resolve_setup_stock_box_2d(prog)
+    let open_edges = match stock_opt {
+        .Some(st) => resolve_open_pocket_edges(cont, op.transform, st),
+        .None => OpenPocketEdges {},
+    }
+    let has_islands = if op.fields.get_view("islands") is .Some(iv) {
+        if iv is .List(items) { !items.is_empty() } else { false }
+    } else {
+        false
+    }
+
+    let use_open_entry = (is_explicit_open || open_edges.any()) && !has_islands
+    let use_adaptive = strategy.is_explicit_low_ae()
+    if !use_open_entry && !use_adaptive {
+        return false
+    }
+    // The bounding-box slicer only preserves exact wall clearance for pure `rect` contours
+    // without islands (non-rect / circular / polygon / island pockets use concentric offset).
+    let is_rect_only = cont.items.len() == 1 && cont.items[0].kind == "rect"
+    if !is_rect_only || has_islands {
+        return false
+    }
+
+    let .Some(local_poly) = clearnc_core.geom2d.contour_to_polygon(cont) else { return false }
+    let world_pts: Vec<clearnc_core.geom2d.Vec2> = Vec.with_capacity(local_poly.len())
+    for pt in local_poly {
+        let wp = op.transform.apply_xy(pt.x, pt.y)
+        world_pts.push(clearnc_core.geom2d.Vec2.new(wp.0, wp.1))
+    }
+    let .Some(b) = clearnc_core.geom2d.polygon_bounds(world_pts.view_of()) else { return false }
+
+    let tr = tdia * 0.5
+    let target_bot = z_bottom + leave_f
+    if z_top <= target_bot + 1e-6 { return false }
+
+    // Determine constant-engagement radial stepover `ae` (default 15% D for HEM/adaptive, 35% for open pocket).
+    let ae_mm = match max_engagement_to_ae_mm(op.fields.get_view("max_engagement"), tdia) {
+        .Some(a) => a,
+        .None => {
+            let default_pct = if use_adaptive { 15.0 } else { 35.0 }
+            let pct = q_or(op.fields, "step_over", default_pct).clamp(5.0, 50.0)
+            (tdia * pct / 100.0).max(0.25)
+        }
+    }
+
+    // Apply bounded Radial Chip Thinning (RCT) feed boost when ae < 50% D!
+    let rct = compute_rct_factor(ae_mm, tdia)
+    let rct_feed = ((feed * rct) * 10.0).round() / 10.0
+    let plunge_feed = (feed * 3.5).round() / 10.0
+    let micro_lift = q_or(op.fields, "micro_lift", DEFAULT_MICRO_LIFT_MM).clamp(0.1, 1.0)
+    let reposition_feed = (rct_feed * 2.0).clamp(1800.0, 4500.0)
+
+    // Compute Z levels.
+    let sd = step_down.max(0.1)
+    let z_levels: Vec<f64> = []
+    let z_c = z_top
+    while z_c > target_bot + 1e-6 && z_levels.len() < 200 {
+        let zn = (z_c - sd).max(target_bot)
+        z_levels.push(round3(zn))
+        z_c = zn
+    }
+    if z_levels.is_empty() { return false }
+
+    let keep = tr + leave_w
+    let open_pad = tr + OPEN_SIDE_EXTRA_MARGIN_MM
+
+    // Bounds for cutter centerline: closed walls inset by `keep`, open walls extended into air by `open_pad`.
+    let cx_lo = if open_edges.neg_x { b.x_min - open_pad } else { b.x_min + keep }
+    let cx_hi = if open_edges.pos_x { b.x_max + open_pad } else { b.x_max - keep }
+    let cy_lo = if open_edges.neg_y { b.y_min - open_pad } else { b.y_min + keep }
+    let cy_hi = if open_edges.pos_y { b.y_max + open_pad } else { b.y_max - keep }
+
+    if cx_hi < cx_lo - 1e-3 || cy_hi < cy_lo - 1e-3 {
+        return false
+    }
+
+    // Build outside-in slice Y coordinates (stepping inward from open Y edge or from +Y -> -Y for climb).
+    let slice_ys: Vec<f64> = []
+    if open_edges.pos_y || (!open_edges.neg_y) {
+        let y = cy_hi
+        while y >= cy_lo - 1e-4 && slice_ys.len() < 200 {
+            slice_ys.push(round3(y.max(cy_lo)))
+            if (y - cy_lo).abs() < 1e-4 { break }
+            y -= ae_mm
+        }
+    } else {
+        let y = cy_lo
+        while y <= cy_hi + 1e-4 && slice_ys.len() < 200 {
+            slice_ys.push(round3(y.min(cy_hi)))
+            if (y - cy_hi).abs() < 1e-4 { break }
+            y += ae_mm
+        }
+    }
+    if slice_ys.is_empty() { return false }
+
+    let safe_link_z = (z_top + clearance_z).max(clearance_z).min(retract_z)
+    let z_cur = z_top
+
+    for lvl_idx in 0..z_levels.len() {
+        let z_next = z_levels[lvl_idx]
+        let hop_z = if lvl_idx == 0 { retract_z } else { safe_link_z }
+        moves.push(clearnc_core.ir.Move { kind: "rapid", z: .Some(round3(hop_z)), ..base.clone() })
+
+        // Choose entry point: outside open face if open pocket, else helical entry at pocket center.
+        let approach_z = clearnc_core.cycle_opt.live_z_approach(z_cur, z_top, clearance_z, hop_z)
+        if use_open_entry {
+            let entry_x = if open_edges.pos_x { cx_hi } else { cx_lo }
+            let entry_y = slice_ys[0]
+            moves.push(clearnc_core.ir.Move { kind: "rapid", x: .Some(round3(entry_x)), y: .Some(round3(entry_y)), ..base.clone() })
+            moves.push(clearnc_core.ir.Move { kind: "rapid", z: .Some(round3(approach_z)), ..base.clone() })
+            moves.push(clearnc_core.ir.Move {
+                kind: "linear",
+                z: .Some(round3(z_next)),
+                feed: .Some(plunge_feed),
+                feed_mode: .Some("mm_min"),
+                meta: adaptive_move_meta(),
+                ..base.clone()
+            })
+        } else {
+            // Closed HEM/adaptive: CCW helical entry inside the cleared region.
+            let hx_c = 0.5 * (cx_lo + cx_hi)
+            let hy_c = 0.5 * (cy_lo + cy_hi)
+            let room = ((cx_hi - cx_lo).min(cy_hi - cy_lo) * 0.5).max(0.0)
+            let hr = (tdia * 0.4).min((room * 0.85).max(0.0))
+            if hr > 0.25 {
+                let sx = hx_c + hr
+                let sy = hy_c
+                let z_ramp_top = (z_cur + 0.5).min(approach_z)
+                moves.push(clearnc_core.ir.Move { kind: "rapid", x: .Some(round3(sx)), y: .Some(round3(sy)), ..base.clone() })
+                moves.push(clearnc_core.ir.Move { kind: "rapid", z: .Some(round3(approach_z)), ..base.clone() })
+                let total_dz = (z_ramp_top - z_next).max(0.0)
+                let circ = std.f64.TAU * hr
+                let pitch = (circ * (3.0 * std.f64.PI / 180.0).tan()).max(0.05)
+                let raw_t = (total_dz / pitch).ceil().to_u64()
+                let turns = if raw_t < 1 { 1 } else if raw_t > 200 { 200 } else { raw_t }
+                for t in 1..=turns {
+                    let zt = if t == turns { z_next } else { round3(z_ramp_top - total_dz * t.to_f64() / turns.to_f64()) }
+                    moves.push(clearnc_core.ir.Move {
+                        kind: "arc_ccw",
+                        x: .Some(round3(sx)),
+                        y: .Some(round3(sy)),
+                        z: .Some(zt),
+                        i: .Some(round3(hx_c - sx)),
+                        j: .Some(0.0),
+                        feed: .Some(plunge_feed),
+                        feed_mode: .Some("mm_min"),
+                        meta: adaptive_move_meta(),
+                        ..base.clone()
+                    })
+                }
+                // Flat cleanup circle.
+                moves.push(clearnc_core.ir.Move {
+                    kind: "arc_ccw",
+                    x: .Some(round3(sx)),
+                    y: .Some(round3(sy)),
+                    z: .Some(round3(z_next)),
+                    i: .Some(round3(hx_c - sx)),
+                    j: .Some(0.0),
+                    feed: .Some(plunge_feed),
+                    feed_mode: .Some("mm_min"),
+                    meta: adaptive_move_meta(),
+                    ..base.clone()
+                })
+                moves.push(clearnc_core.ir.Move {
+                    kind: "linear",
+                    x: .Some(round3(cx_lo)),
+                    y: .Some(round3(slice_ys[0])),
+                    z: .Some(round3(z_next)),
+                    feed: .Some(rct_feed),
+                    feed_mode: .Some("mm_min"),
+                    meta: adaptive_move_meta(),
+                    ..base.clone()
+                })
+            } else {
+                moves.push(clearnc_core.ir.Move { kind: "rapid", x: .Some(round3(cx_lo)), y: .Some(round3(slice_ys[0])), ..base.clone() })
+                moves.push(clearnc_core.ir.Move { kind: "rapid", z: .Some(round3(approach_z)), ..base.clone() })
+                moves.push(clearnc_core.ir.Move {
+                    kind: "linear",
+                    z: .Some(round3(z_next)),
+                    feed: .Some(plunge_feed),
+                    feed_mode: .Some("mm_min"),
+                    meta: adaptive_move_meta(),
+                    ..base.clone()
+                })
+            }
+        }
+
+        // Unidirectional climb slices with floor micro-lift open-air return chords!
+        let cut_dir_pos_x = open_edges.pos_y || !open_edges.neg_y
+        let x_start = if cut_dir_pos_x { cx_lo } else { cx_hi }
+        let x_end = if cut_dir_pos_x { cx_hi } else { cx_lo }
+        let z_lift = round3((z_next + micro_lift).min(safe_link_z))
+
+        for s_idx in 0..slice_ys.len() {
+            let y_s = slice_ys[s_idx]
+            if s_idx > 0 {
+                // Micro-lift + fast return chord + re-entry at z_next.
+                let lift_meta = adaptive_move_meta()
+                lift_meta.extra_bool.insert("micro_lift", true)
+                moves.push(clearnc_core.ir.Move {
+                    kind: "linear",
+                    z: .Some(z_lift),
+                    feed: .Some(reposition_feed),
+                    feed_mode: .Some("mm_min"),
+                    meta: lift_meta.clone(),
+                    ..base.clone()
+                })
+                moves.push(clearnc_core.ir.Move {
+                    kind: "linear",
+                    x: .Some(round3(x_start)),
+                    y: .Some(round3(y_s)),
+                    z: .Some(z_lift),
+                    feed: .Some(reposition_feed),
+                    feed_mode: .Some("mm_min"),
+                    meta: lift_meta,
+                    ..base.clone()
+                })
+                moves.push(clearnc_core.ir.Move {
+                    kind: "linear",
+                    z: .Some(round3(z_next)),
+                    feed: .Some(plunge_feed),
+                    feed_mode: .Some("mm_min"),
+                    meta: adaptive_move_meta(),
+                    ..base.clone()
+                })
+            } else if use_open_entry && open_edges.pos_x && cut_dir_pos_x {
+                // Entered at +X open face; cut -X to x_start cleanly.
+                moves.push(clearnc_core.ir.Move {
+                    kind: "linear",
+                    x: .Some(round3(x_start)),
+                    y: .Some(round3(y_s)),
+                    z: .Some(round3(z_next)),
+                    feed: .Some(rct_feed),
+                    feed_mode: .Some("mm_min"),
+                    meta: adaptive_move_meta(),
+                    ..base.clone()
+                })
+            }
+            let cut_meta = adaptive_move_meta()
+            cut_meta.extra_num.insert("rct_factor", (rct * 100.0).round() / 100.0)
+            moves.push(clearnc_core.ir.Move {
+                kind: "linear",
+                x: .Some(round3(x_end)),
+                y: .Some(round3(y_s)),
+                z: .Some(round3(z_next)),
+                feed: .Some(rct_feed),
+                feed_mode: .Some("mm_min"),
+                meta: cut_meta,
+                ..base.clone()
+            })
+        }
+
+        // Final perimeter wall cleanup pass (CCW climb) when closed pocket.
+        if !use_open_entry && (cx_hi - cx_lo) > 0.2 && (cy_hi - cy_lo) > 0.2 {
+            moves.push(clearnc_core.ir.Move { kind: "linear", x: .Some(round3(cx_lo)), y: .Some(round3(cy_lo)), z: .Some(round3(z_next)), feed: .Some(feed), feed_mode: .Some("mm_min"), meta: adaptive_move_meta(), ..base.clone() })
+            moves.push(clearnc_core.ir.Move { kind: "linear", x: .Some(round3(cx_hi)), y: .Some(round3(cy_lo)), z: .Some(round3(z_next)), feed: .Some(feed), feed_mode: .Some("mm_min"), meta: adaptive_move_meta(), ..base.clone() })
+            moves.push(clearnc_core.ir.Move { kind: "linear", x: .Some(round3(cx_hi)), y: .Some(round3(cy_hi)), z: .Some(round3(z_next)), feed: .Some(feed), feed_mode: .Some("mm_min"), meta: adaptive_move_meta(), ..base.clone() })
+            moves.push(clearnc_core.ir.Move { kind: "linear", x: .Some(round3(cx_lo)), y: .Some(round3(cy_hi)), z: .Some(round3(z_next)), feed: .Some(feed), feed_mode: .Some("mm_min"), meta: adaptive_move_meta(), ..base.clone() })
+            moves.push(clearnc_core.ir.Move { kind: "linear", x: .Some(round3(cx_lo)), y: .Some(round3(cy_lo)), z: .Some(round3(z_next)), feed: .Some(feed), feed_mode: .Some("mm_min"), meta: adaptive_move_meta(), ..base.clone() })
+        }
+
+        let end_z = if lvl_idx + 1 == z_levels.len() { retract_z } else { safe_link_z }
+        moves.push(clearnc_core.ir.Move { kind: "rapid", z: .Some(round3(end_z)), ..base.clone() })
+        z_cur = z_next
+    }
+
+    true
+}

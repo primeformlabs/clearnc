@@ -1,0 +1,1374 @@
+/// Unit tests for 3-axis milling CAM compiler (`clearnc_core.compiler_mill3`).
+namespace clearnc_core.compiler_mill3
+
+// ============================================================================
+// Test Builder Helpers
+// ============================================================================
+
+priv fn qty_mm(v: f64) -> clearnc_core.ir.EvalVal {
+    .Qty(clearnc_core.units.Quantity.mm(v))
+}
+
+priv fn qty_rpm(v: f64) -> clearnc_core.ir.EvalVal {
+    .Qty(clearnc_core.units.Quantity.rpm(v))
+}
+
+priv fn qty_feed(v: f64) -> clearnc_core.ir.EvalVal {
+    .Qty(clearnc_core.units.Quantity.mm_min(v))
+}
+
+priv fn qty_pct(v: f64) -> clearnc_core.ir.EvalVal {
+    .Qty(clearnc_core.units.Quantity.percent(v))
+}
+
+priv fn qty_deg(v: f64) -> clearnc_core.ir.EvalVal {
+    .Qty(clearnc_core.units.Quantity.deg(v))
+}
+
+priv fn xy_val(x: f64, y: f64) -> clearnc_core.ir.EvalVal {
+    .Tuple([qty_mm(x), qty_mm(y)])
+}
+
+priv fn xyz_val(x: f64, y: f64, z: f64) -> clearnc_core.ir.EvalVal {
+    .Tuple([qty_mm(x), qty_mm(y), qty_mm(z)])
+}
+
+priv fn make_tool(name: str, ttype: str, dia: f64) -> clearnc_core.ir.ToolDef {
+    let f: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    f.insert("type", .Ident(ttype.clone()))
+    f.insert("dia", qty_mm(dia))
+    f.insert("flutes", .Qty(clearnc_core.units.Quantity.count(3.0)))
+    f.insert("center_cutting", .Bool(true))
+    clearnc_core.ir.ToolDef { name: name.clone(), fields: f }
+}
+
+priv fn make_rect_contour(
+    name: str,
+    cx: f64,
+    cy: f64,
+    w: f64,
+    h: f64,
+    corner_rad: f64,
+) -> clearnc_core.ir.EvaluatedContour {
+    let f: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    f.insert("center", xy_val(cx, cy))
+    f.insert("size", xy_val(w, h))
+    if corner_rad > 0.0 {
+        f.insert("corner_rad", qty_mm(corner_rad))
+    }
+    clearnc_core.ir.EvaluatedContour {
+        name: name.clone(),
+        items: [clearnc_core.ir.EvaluatedContourItem { kind: "rect", fields: f }],
+    }
+}
+
+priv fn make_circle_contour(
+    name: str,
+    cx: f64,
+    cy: f64,
+    dia: f64,
+) -> clearnc_core.ir.EvaluatedContour {
+    let f: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    f.insert("center", xy_val(cx, cy))
+    f.insert("dia", qty_mm(dia))
+    clearnc_core.ir.EvaluatedContour {
+        name: name.clone(),
+        items: [clearnc_core.ir.EvaluatedContourItem { kind: "circle", fields: f }],
+    }
+}
+
+priv fn make_slot_contour(
+    name: str,
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    width: f64,
+) -> clearnc_core.ir.EvaluatedContour {
+    let f: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    f.insert("from", xy_val(x0, y0))
+    f.insert("to", xy_val(x1, y1))
+    f.insert("width", qty_mm(width))
+    clearnc_core.ir.EvaluatedContour {
+        name: name.clone(),
+        items: [clearnc_core.ir.EvaluatedContourItem { kind: "slot", fields: f }],
+    }
+}
+
+priv fn make_base_prog(name: str, sx: f64, sy: f64, sz: f64) -> clearnc_core.ir.ExpandedProgram {
+    let prog = clearnc_core.ir.ExpandedProgram.empty()
+    prog.name = name.clone()
+    prog.flavor = "mill_3axis"
+    prog.material = "6061-T6"
+    prog.stock.insert("form", .Ident("block"))
+    prog.stock.insert("size", xyz_val(sx, sy, sz))
+    prog
+}
+
+priv fn make_setup(index: u64, title: str, retract_z: f64, clearance_z: f64) -> clearnc_core.ir.ExpandedSetup {
+    let safety: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    safety.insert("retract_z", qty_mm(retract_z))
+    safety.insert("clearance_z", qty_mm(clearance_z))
+    safety.insert("cut_direction", .Ident("climb"))
+    let datum: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    datum.insert("x_zero", .Ident("stock_center"))
+    datum.insert("y_zero", .Ident("stock_center"))
+    datum.insert("z_zero", .Ident("finished_top_face"))
+    clearnc_core.ir.ExpandedSetup {
+        index,
+        title: title.clone(),
+        orientation: "+Z",
+        datum,
+        safety,
+        steps: [],
+    }
+}
+
+priv fn signed_area_xy(pts: [(f64, f64)]) -> f64 {
+    let n = pts.len()
+    if n < 3 { return 0.0 }
+    let sum: f64 = 0.0
+    for i in 0..n {
+        let j = (i + 1) % n
+        sum += pts[i].0 * pts[j].1 - pts[j].0 * pts[i].1
+    }
+    0.5 * sum
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+test "parse_tap_spec parses M6x1.0, M8x1.25, suffixes and rejects invalid" {
+    let .Some(m6) = parse_tap_spec("M6x1.0") else { assert false; return }
+    assert (m6.major_dia_mm - 6.0).abs() < 1e-6
+    assert (m6.pitch_mm - 1.0).abs() < 1e-6
+
+    let .Some(m8) = parse_tap_spec("m8X1.25-6H") else { assert false; return }
+    assert (m8.major_dia_mm - 8.0).abs() < 1e-6
+    assert (m8.pitch_mm - 1.25).abs() < 1e-6
+
+    let .Some(m20) = parse_tap_spec("M20x2.5-LH") else { assert false; return }
+    assert (m20.major_dia_mm - 20.0).abs() < 1e-6
+    assert (m20.pitch_mm - 2.5).abs() < 1e-6
+
+    assert parse_tap_spec("bad").is_none()
+    assert parse_tap_spec("M6").is_none()
+}
+
+test "face_mill lowers Z levels and bidirectional raster passes with overhang" {
+    let prog = make_base_prog("FaceTest", 146.0, 96.0, 28.5)
+    let fm_tool = make_tool("face_50", "face_mill", 50.0)
+    fm_tool.fields.insert("max_step_over", qty_pct(75.0))
+    prog.tools.insert("face_50", fm_tool)
+    prog.tools_declared.push("face_50")
+
+    let f: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    f.insert("tool", .Ident("face_50"))
+    f.insert("from_z", qty_mm(3.0))
+    f.insert("to_z", qty_mm(0.0))
+    f.insert("step_down", qty_mm(1.5))
+    f.insert("step_over", qty_pct(65.0))
+    f.insert("speed", qty_rpm(4000.0))
+    f.insert("feed", qty_feed(1600.0))
+    f.insert("coolant", .Ident("flood"))
+
+    let setup = make_setup(1, "Op 1", 30.0, 2.0)
+    setup.steps.push(clearnc_core.ir.ExpandedStep {
+        index: 1,
+        title: "Face top",
+        ops: [clearnc_core.ir.ExpandedOp { kind: "face_mill", fields: f }],
+    })
+    prog.setups.push(setup)
+
+    let plan = compile_mill3(prog)
+    assert plan.setups.len() == 1
+    assert plan.tools_used == ["face_50"]
+    let moves = plan.setups[0].moves
+
+    let saw_z15 = false
+    let saw_z0 = false
+    let min_x = 1e9
+    let max_x = -1e9
+    let linear_cuts: u64 = 0
+    for mv in moves {
+        if mv.kind == "linear" {
+            if mv.z is .Some(z) {
+                if (z - 1.5).abs() < 1e-3 { saw_z15 = true }
+                if z.abs() < 1e-3 { saw_z0 = true }
+            }
+            if mv.x is .Some(x) {
+                if x < min_x { min_x = x }
+                if x > max_x { max_x = x }
+                linear_cuts += 1
+            }
+        }
+    }
+    assert saw_z15
+    assert saw_z0
+    // Overhang >= tool_rad (25mm) + 2mm outside +/- 73mm stock edge => +/- 100mm.
+    assert min_x <= -(73.0 + 27.0) + 1e-3
+    assert max_x >= (73.0 + 27.0) - 1e-3
+    assert linear_cuts >= 6
+}
+
+test "pocket with helix entry, concentric rings, true arc_ccw corners and leave_wall/floor" {
+    let prog = make_base_prog("PocketHelix", 140.0, 90.0, 25.0)
+    prog.tools.insert("rough_12", make_tool("rough_12", "flat_end_mill", 12.0))
+    prog.tools_declared.push("rough_12")
+    prog.contours.insert("main_pocket", make_rect_contour("main_pocket", 0.0, 0.0, 80.0, 50.0, 8.0))
+
+    let helix_kw: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    helix_kw.insert("dia", qty_mm(10.0))
+    helix_kw.insert("ramp", qty_deg(3.0))
+
+    let f: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    f.insert("tool", .Ident("rough_12"))
+    f.insert("boundary", .Ident("main_pocket"))
+    f.insert("z_top", qty_mm(0.0))
+    f.insert("z_bottom", qty_mm(-6.0))
+    f.insert("step_down", qty_mm(3.0))
+    f.insert("step_over", qty_pct(45.0))
+    f.insert("entry", .Call { name: "helix", args: [], kwargs: helix_kw })
+    f.insert("leave_wall", qty_mm(0.25))
+    f.insert("leave_floor", qty_mm(0.15))
+    f.insert("speed", qty_rpm(8000.0))
+    f.insert("feed", qty_feed(1800.0))
+    f.insert("coolant", .Ident("flood"))
+
+    let setup = make_setup(1, "Op 1", 30.0, 2.0)
+    setup.steps.push(clearnc_core.ir.ExpandedStep {
+        index: 1,
+        title: "Rough pocket",
+        ops: [clearnc_core.ir.ExpandedOp { kind: "pocket", fields: f }],
+    })
+    prog.setups.push(setup)
+
+    let plan = compile_mill3(prog)
+    let moves = plan.setups[0].moves
+    let ccw_arcs: u64 = 0
+    let helical_descents: u64 = 0
+    let deepest_z = 100.0
+    let max_x_cut = -1e9
+    let prev_z = 30.0
+    for mv in moves {
+        if mv.kind == "arc_ccw" {
+            ccw_arcs += 1
+            assert mv.i.is_some()
+            assert mv.j.is_some()
+            if mv.z is .Some(z) {
+                if z < prev_z - 1e-4 { helical_descents += 1 }
+            }
+        }
+        if mv.kind == "linear" || mv.kind == "arc_ccw" || mv.kind == "arc_cw" {
+            if mv.z is .Some(z) {
+                if z < deepest_z { deepest_z = z }
+            }
+            if mv.x is .Some(x) {
+                if x > max_x_cut { max_x_cut = x }
+            }
+        }
+        if mv.z is .Some(z) { prev_z = z }
+    }
+    assert ccw_arcs >= 8
+    assert helical_descents >= 2
+    // Respects leave_floor = 0.15mm => deepest cut is -5.85mm.
+    assert (deepest_z - (-5.85)).abs() < 1e-2
+    // Respects leave_wall = 0.25mm + tool_rad 6.0mm => max x = 40.0 - 6.25 = 33.75mm.
+    assert (max_x_cut - 33.75).abs() < 0.05
+}
+
+test "pocket with island avoids island keepout and cuts CW island perimeter ring" {
+    let prog = make_base_prog("IslandPocket", 146.0, 96.0, 28.5)
+    prog.tools.insert("rough_12", make_tool("rough_12", "flat_end_mill", 12.0))
+    prog.tools_declared.push("rough_12")
+    prog.contours.insert("main_pocket", make_rect_contour("main_pocket", 0.0, 0.0, 96.0, 54.0, 4.0))
+    prog.contours.insert("center_boss", make_circle_contour("center_boss", 0.0, 0.0, 26.0))
+
+    let helix_kw: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    helix_kw.insert("dia", qty_mm(10.0))
+    helix_kw.insert("ramp", qty_deg(3.0))
+
+    let f: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    f.insert("tool", .Ident("rough_12"))
+    f.insert("boundary", .Ident("main_pocket"))
+    f.insert("islands", .List([.Ident("center_boss")]))
+    f.insert("z_top", qty_mm(0.0))
+    f.insert("z_bottom", qty_mm(-6.0))
+    f.insert("step_down", qty_mm(3.0))
+    f.insert("step_over", qty_pct(45.0))
+    f.insert("entry", .Call { name: "helix", args: [], kwargs: helix_kw })
+    f.insert("leave_wall", qty_mm(0.25))
+    f.insert("leave_floor", qty_mm(0.15))
+    f.insert("speed", qty_rpm(8000.0))
+    f.insert("feed", qty_feed(1800.0))
+    f.insert("coolant", .Ident("flood"))
+
+    let setup = make_setup(1, "Op 1", 30.0, 2.0)
+    setup.steps.push(clearnc_core.ir.ExpandedStep {
+        index: 1,
+        title: "Island pocket",
+        ops: [clearnc_core.ir.ExpandedOp { kind: "pocket", fields: f }],
+    })
+    prog.setups.push(setup)
+
+    let plan = compile_mill3(prog)
+    let moves = plan.setups[0].moves
+    let cw_arcs: u64 = 0
+    let ccw_arcs: u64 = 0
+    let min_boss_dist = 1e9
+    // Boss radius 13.0 + tool_rad 6.0 + leave_wall 0.25 = 19.25mm keepout radius.
+    for mv in moves {
+        if mv.kind == "arc_cw" { cw_arcs += 1 }
+        if mv.kind == "arc_ccw" { ccw_arcs += 1 }
+        if mv.kind == "linear" || mv.kind == "arc_cw" || mv.kind == "arc_ccw" {
+            if mv.x is .Some(x) {
+                if mv.y is .Some(y) {
+                    if mv.z is .Some(z) {
+                        if z < -0.1 {
+                            let d = x.hypot(y)
+                            if d < min_boss_dist { min_boss_dist = d }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // CW arcs emitted for center_boss perimeter ring; CCW arcs for helix entry.
+    assert cw_arcs >= 4
+    assert ccw_arcs >= 2
+    // Cutter center never penetrates inside boss keepout (19.25mm).
+    assert min_boss_dist >= 19.20
+}
+
+test "rest_pocket generates rest passes from from_tool radius delta around corners and islands" {
+    let prog = make_base_prog("RestPocket", 146.0, 96.0, 28.5)
+    prog.tools.insert("rough_12", make_tool("rough_12", "flat_end_mill", 12.0))
+    prog.tools.insert("finish_6", make_tool("finish_6", "flat_end_mill", 6.0))
+    prog.tools_declared.push("rough_12")
+    prog.tools_declared.push("finish_6")
+    prog.contours.insert("main_pocket", make_rect_contour("main_pocket", 0.0, 0.0, 96.0, 54.0, 4.0))
+    prog.contours.insert("center_boss", make_circle_contour("center_boss", 0.0, 0.0, 26.0))
+
+    let f: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    f.insert("tool", .Ident("finish_6"))
+    f.insert("from_tool", .Ident("rough_12"))
+    f.insert("boundary", .Ident("main_pocket"))
+    f.insert("islands", .List([.Ident("center_boss")]))
+    f.insert("z_top", qty_mm(0.0))
+    f.insert("z_bottom", qty_mm(-6.0))
+    f.insert("step_down", qty_mm(3.0))
+    f.insert("leave_wall", qty_mm(0.25))
+    f.insert("speed", qty_rpm(10000.0))
+    f.insert("feed", qty_feed(1200.0))
+    f.insert("coolant", .Ident("flood"))
+
+    let setup = make_setup(1, "Op 1", 30.0, 2.0)
+    setup.steps.push(clearnc_core.ir.ExpandedStep {
+        index: 1,
+        title: "Rest pocket",
+        ops: [clearnc_core.ir.ExpandedOp { kind: "rest_pocket", fields: f }],
+    })
+    prog.setups.push(setup)
+
+    let plan = compile_mill3(prog)
+    let moves = plan.setups[0].moves
+    let ccw_arcs: u64 = 0
+    let cw_arcs: u64 = 0
+    let max_x_cut = -1e9
+    for mv in moves {
+        if mv.kind == "arc_ccw" { ccw_arcs += 1 }
+        if mv.kind == "arc_cw" { cw_arcs += 1 }
+        if mv.x is .Some(x) {
+            if mv.kind == "linear" || mv.kind == "arc_ccw" {
+                if x > max_x_cut { max_x_cut = x }
+            }
+        }
+    }
+    // Both CCW pocket corner arcs and CW boss island arcs emitted.
+    assert ccw_arcs >= 8
+    assert cw_arcs >= 4
+    // Final rest wall reaches 48.0 - (3.0 + 0.25) = 44.75mm.
+    assert (max_x_cut - 44.75).abs() < 0.05
+}
+
+test "profile_outside and profile_inside emit tangential arc lead-in/out and climb CW/CCW arcs" {
+    let prog = make_base_prog("Profiles", 146.0, 96.0, 28.5)
+    prog.tools.insert("finish_6", make_tool("finish_6", "flat_end_mill", 6.0))
+    prog.tools_declared.push("finish_6")
+    prog.contours.insert("outer_profile", make_rect_contour("outer_profile", 0.0, 0.0, 140.0, 90.0, 8.0))
+    prog.contours.insert("main_pocket", make_rect_contour("main_pocket", 0.0, 0.0, 96.0, 54.0, 4.0))
+
+    let lead_kw: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    lead_kw.insert("rad", qty_mm(4.0))
+
+    let f_out: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    f_out.insert("tool", .Ident("finish_6"))
+    f_out.insert("contour", .Ident("outer_profile"))
+    f_out.insert("z_top", qty_mm(0.0))
+    f_out.insert("z_bottom", qty_mm(-10.0))
+    f_out.insert("step_down", qty_mm(10.0))
+    f_out.insert("lead_in", .Call { name: "arc", args: [], kwargs: lead_kw.clone() })
+    f_out.insert("speed", qty_rpm(10000.0))
+    f_out.insert("feed", qty_feed(1200.0))
+    f_out.insert("coolant", .Ident("flood"))
+
+    let f_in: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    f_in.insert("tool", .Ident("finish_6"))
+    f_in.insert("contour", .Ident("main_pocket"))
+    f_in.insert("z_top", qty_mm(0.0))
+    f_in.insert("z_bottom", qty_mm(-10.0))
+    f_in.insert("step_down", qty_mm(10.0))
+    f_in.insert("lead_in", .Call { name: "arc", args: [], kwargs: lead_kw })
+    f_in.insert("speed", qty_rpm(10000.0))
+    f_in.insert("feed", qty_feed(1100.0))
+    f_in.insert("coolant", .Ident("flood"))
+
+    let setup = make_setup(1, "Op 1", 30.0, 2.0)
+    setup.steps.push(clearnc_core.ir.ExpandedStep {
+        index: 1,
+        title: "Profiles",
+        ops: [
+            clearnc_core.ir.ExpandedOp { kind: "profile_outside", fields: f_out },
+            clearnc_core.ir.ExpandedOp { kind: "profile_inside", fields: f_in },
+        ],
+    })
+    prog.setups.push(setup)
+
+    let plan = compile_mill3(prog)
+    let moves = plan.setups[0].moves
+    let out_cw_corners: u64 = 0
+    let in_ccw_corners: u64 = 0
+    let lead_ins: u64 = 0
+    let lead_outs: u64 = 0
+    let tool_changes: u64 = 0
+    let spindle_starts: u64 = 0
+    let coolant_ons: u64 = 0
+
+    for mv in moves {
+        if mv.kind == "tool_change" { tool_changes += 1 }
+        if mv.kind == "spindle" && mv.spindle_rpm.is_some() { spindle_starts += 1 }
+        if mv.kind == "coolant" {
+            if mv.coolant is .Some(c) {
+                if c == "flood" { coolant_ons += 1 }
+            }
+        }
+        if mv.meta.extra_bool.lookup("arc_lead_in") ?? false {
+            lead_ins += 1
+        }
+        if mv.meta.extra_bool.lookup("arc_lead_out") ?? false {
+            lead_outs += 1
+        }
+        if mv.op_kind == "profile_outside" && mv.kind == "arc_cw" {
+            out_cw_corners += 1
+        }
+        if mv.op_kind == "profile_inside" && mv.kind == "arc_ccw" {
+            if !(mv.meta.extra_bool.contains("arc_lead_in") || mv.meta.extra_bool.contains("arc_lead_out")) {
+                in_ccw_corners += 1
+            }
+        }
+    }
+    assert out_cw_corners == 4
+    assert in_ccw_corners == 4
+    assert lead_ins == 2
+    assert lead_outs == 2
+    // Modal state deduplication: same tool, same RPM, same coolant -> emitted once!
+    assert tool_changes == 1
+    assert spindle_starts == 1
+    assert coolant_ons == 1
+}
+
+test "spot_drill, drill (peck), and tap (M6x1.0 and M8x1.25) emit exact cycle MoveMeta" {
+    let prog = make_base_prog("HolesTest", 200.0, 120.0, 20.0)
+    prog.tools.insert("spot_10", make_tool("spot_10", "spot_drill", 10.0))
+    prog.tools.insert("drill_5", make_tool("drill_5", "twist_drill", 5.0))
+    let tap6 = make_tool("tap_m6", "rigid_tap", 6.0)
+    tap6.fields.insert("spec", .Str("M6x1.0"))
+    prog.tools.insert("tap_m6", tap6)
+    let tap8 = make_tool("tap_m8", "rigid_tap", 8.0)
+    tap8.fields.insert("spec", .Str("M8x1.25"))
+    prog.tools.insert("tap_m8", tap8)
+    prog.tools_declared.push("spot_10")
+    prog.tools_declared.push("drill_5")
+    prog.tools_declared.push("tap_m6")
+    prog.tools_declared.push("tap_m8")
+
+    let f_spot: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    f_spot.insert("tool", .Ident("spot_10"))
+    f_spot.insert("at", .List([xy_val(10.0, 20.0)]))
+    f_spot.insert("z_top", qty_mm(0.0))
+    f_spot.insert("depth", qty_mm(3.3))
+    f_spot.insert("speed", qty_rpm(4500.0))
+    f_spot.insert("feed", qty_feed(350.0))
+    f_spot.insert("coolant", .Ident("flood"))
+
+    let f_drill: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    f_drill.insert("tool", .Ident("drill_5"))
+    f_drill.insert("at", .List([xy_val(10.0, 20.0)]))
+    f_drill.insert("z_top", qty_mm(0.0))
+    f_drill.insert("depth", qty_mm(18.0))
+    f_drill.insert("peck", qty_mm(5.0))
+    f_drill.insert("speed", qty_rpm(5000.0))
+    f_drill.insert("feed", qty_feed(500.0))
+    f_drill.insert("coolant", .Ident("flood"))
+
+    let f_tap6: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    f_tap6.insert("tool", .Ident("tap_m6"))
+    f_tap6.insert("at", .List([xy_val(10.0, 20.0)]))
+    f_tap6.insert("z_top", qty_mm(0.0))
+    f_tap6.insert("depth", qty_mm(14.0))
+    f_tap6.insert("speed", qty_rpm(800.0))
+    f_tap6.insert("coolant", .Ident("flood"))
+
+    let f_tap8: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    f_tap8.insert("tool", .Ident("tap_m8"))
+    f_tap8.insert("at", .List([xy_val(-40.0, -25.0)]))
+    f_tap8.insert("z_top", qty_mm(0.0))
+    f_tap8.insert("depth", qty_mm(12.0))
+    f_tap8.insert("speed", qty_rpm(450.0))
+    f_tap8.insert("coolant", .Ident("flood"))
+
+    let setup = make_setup(1, "Op 1", 35.0, 2.0)
+    setup.steps.push(clearnc_core.ir.ExpandedStep {
+        index: 1,
+        title: "Holes",
+        ops: [
+            clearnc_core.ir.ExpandedOp { kind: "spot_drill", fields: f_spot },
+            clearnc_core.ir.ExpandedOp { kind: "drill", fields: f_drill },
+            clearnc_core.ir.ExpandedOp { kind: "tap", fields: f_tap6 },
+            clearnc_core.ir.ExpandedOp { kind: "tap", fields: f_tap8 },
+        ],
+    })
+    prog.setups.push(setup)
+
+    let plan = compile_mill3(prog)
+    let moves = plan.setups[0].moves
+    let saw_spot = false
+    let saw_peck = false
+    let saw_tap6 = false
+    let saw_tap8 = false
+
+    for mv in moves {
+        if mv.kind == "cycle_drill" {
+            saw_spot = true
+            assert (mv.meta.r_plane_mm ?? -1.0) == 2.0
+            assert (mv.meta.retract_z_mm ?? -1.0) == 35.0
+            assert ((mv.meta.depth_mm ?? 0.0) - 3.3).abs() < 1e-3
+            assert mv.meta.peck_mm.is_none()
+            assert (mv.spindle_rpm ?? 0.0) == 4500.0
+            let meta_rpm: f64 = mv.meta.extra_num.lookup("rpm") ?? 0.0
+            assert meta_rpm == 4500.0
+            assert (mv.meta.return_plane ?? "") == "G98"
+        } else if mv.kind == "cycle_peck" {
+            saw_peck = true
+            assert (mv.meta.r_plane_mm ?? -1.0) == 2.0
+            assert (mv.meta.retract_z_mm ?? -1.0) == 35.0
+            assert ((mv.meta.depth_mm ?? 0.0) - 18.0).abs() < 1e-3
+            assert ((mv.meta.peck_mm ?? 0.0) - 5.0).abs() < 1e-3
+            assert (mv.spindle_rpm ?? 0.0) == 5000.0
+            assert (mv.meta.return_plane ?? "") == "G98"
+        } else if mv.kind == "cycle_tap" {
+            let p = mv.meta.pitch_mm ?? 0.0
+            if (p - 1.0).abs() < 1e-4 {
+                saw_tap6 = true
+                // M6x1.0 @ 800 rpm => 800.0 mm/min
+                assert ((mv.feed ?? 0.0) - 800.0).abs() < 1e-2
+                assert (mv.spindle_rpm ?? 0.0) == 800.0
+                assert ((mv.meta.depth_mm ?? 0.0) - 14.0).abs() < 1e-3
+                assert (mv.meta.r_plane_mm ?? -1.0) == 2.0
+                assert (mv.meta.retract_z_mm ?? -1.0) == 35.0
+                assert (mv.meta.return_plane ?? "") == "G98"
+            } else if (p - 1.25).abs() < 1e-4 {
+                saw_tap8 = true
+                // M8x1.25 @ 450 rpm => 562.5 mm/min
+                assert ((mv.feed ?? 0.0) - 562.5).abs() < 1e-2
+                assert (mv.spindle_rpm ?? 0.0) == 450.0
+                assert ((mv.meta.depth_mm ?? 0.0) - 12.0).abs() < 1e-3
+            }
+        }
+    }
+    assert saw_spot
+    assert saw_peck
+    assert saw_tap6
+    assert saw_tap8
+}
+
+test "slot and edge_break/chamfer lower outside/inside bevel offsets and Z drop" {
+    let prog = make_base_prog("SlotChamfer", 140.0, 90.0, 25.0)
+    prog.tools.insert("em_8", make_tool("em_8", "flat_end_mill", 8.0))
+    let ch_tool = make_tool("chamfer_10", "chamfer_mill", 10.0)
+    ch_tool.fields.insert("angle", qty_deg(90.0))
+    ch_tool.fields.insert("tip_rad", qty_mm(0.2))
+    prog.tools.insert("chamfer_10", ch_tool)
+    prog.tools_declared.push("em_8")
+    prog.tools_declared.push("chamfer_10")
+
+    prog.contours.insert("key_slot", make_slot_contour("key_slot", -15.0, 0.0, 15.0, 0.0, 8.0))
+    prog.contours.insert("outer", make_rect_contour("outer", 0.0, 0.0, 100.0, 60.0, 0.0))
+    prog.contours.insert("inner", make_rect_contour("inner", 0.0, 0.0, 40.0, 30.0, 0.0))
+
+    let f_slot: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    f_slot.insert("tool", .Ident("em_8"))
+    f_slot.insert("contour", .Ident("key_slot"))
+    f_slot.insert("z_top", qty_mm(0.0))
+    f_slot.insert("z_bottom", qty_mm(-4.0))
+    f_slot.insert("step_down", qty_mm(2.0))
+    f_slot.insert("speed", qty_rpm(7000.0))
+    f_slot.insert("feed", qty_feed(900.0))
+    f_slot.insert("coolant", .Ident("flood"))
+
+    let f_eb_out: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    f_eb_out.insert("tool", .Ident("chamfer_10"))
+    f_eb_out.insert("contour", .Ident("outer"))
+    f_eb_out.insert("z_face", qty_mm(0.0))
+    f_eb_out.insert("size", qty_mm(0.8))
+    f_eb_out.insert("speed", qty_rpm(8000.0))
+    f_eb_out.insert("feed", qty_feed(1200.0))
+    f_eb_out.insert("coolant", .Ident("flood"))
+
+    let f_ch_in: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    f_ch_in.insert("tool", .Ident("chamfer_10"))
+    f_ch_in.insert("contour", .Ident("inner"))
+    f_ch_in.insert("side", .Ident("inside"))
+    f_ch_in.insert("z_face", qty_mm(0.0))
+    f_ch_in.insert("size", qty_mm(0.5))
+    f_ch_in.insert("speed", qty_rpm(8000.0))
+    f_ch_in.insert("feed", qty_feed(1200.0))
+    f_ch_in.insert("coolant", .Ident("flood"))
+
+    let setup = make_setup(1, "Op 1", 30.0, 2.0)
+    setup.steps.push(clearnc_core.ir.ExpandedStep {
+        index: 1,
+        title: "Slot & chamfer",
+        ops: [
+            clearnc_core.ir.ExpandedOp { kind: "slot", fields: f_slot },
+            clearnc_core.ir.ExpandedOp { kind: "edge_break", fields: f_eb_out },
+            clearnc_core.ir.ExpandedOp { kind: "chamfer", fields: f_ch_in },
+        ],
+    })
+    prog.setups.push(setup)
+
+    let plan = compile_mill3(prog)
+    let moves = plan.setups[0].moves
+    let slot_z_minus4 = false
+    let eb_out_z = 0.0
+    let eb_out_max_x = -1e9
+    let ch_in_z = 0.0
+    let ch_in_max_x = -1e9
+
+    for mv in moves {
+        if mv.op_kind == "slot" && mv.kind == "linear" {
+            if mv.z is .Some(z) {
+                if (z - (-4.0)).abs() < 1e-3 { slot_z_minus4 = true }
+            }
+        }
+        if mv.op_kind == "edge_break" && mv.kind == "linear" {
+            if mv.z is .Some(z) { eb_out_z = z }
+            if mv.x is .Some(x) {
+                if x > eb_out_max_x { eb_out_max_x = x }
+            }
+        }
+        if mv.op_kind == "chamfer" && mv.kind == "linear" {
+            if mv.z is .Some(z) { ch_in_z = z }
+            if mv.x is .Some(x) {
+                if x > ch_in_max_x { ch_in_max_x = x }
+            }
+        }
+    }
+    assert slot_z_minus4
+    // Z engagement drop = size + tip_offset (0.5mm default): -1.3mm outside, -1.0mm inside.
+    assert (eb_out_z - (-1.3)).abs() < 1e-2
+    assert (ch_in_z - (-1.0)).abs() < 1e-2
+    // Bevel offset for 90deg chamfer (tip_rad 0.2 + tip_offset 0.5 * tan(45) = 0.7mm):
+    // outer half-width 50 + 0.7 = 50.7; inner half-width 20 - 0.7 = 19.3.
+    assert (eb_out_max_x - 50.7).abs() < 0.05
+    assert (ch_in_max_x - 19.3).abs() < 0.05
+}
+
+test "clamp_swap emits pause with reason, safe stop before pause, and restart after" {
+    let prog = make_base_prog("ClampSwapTest", 200.0, 120.0, 20.0)
+    prog.tools.insert("drill_68", make_tool("drill_68", "twist_drill", 6.8))
+    prog.tools_declared.push("drill_68")
+
+    let f_d1: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    f_d1.insert("tool", .Ident("drill_68"))
+    f_d1.insert("at", .List([xy_val(-40.0, -25.0)]))
+    f_d1.insert("z_top", qty_mm(0.0))
+    f_d1.insert("depth", qty_mm(18.0))
+    f_d1.insert("peck", qty_mm(4.0))
+    f_d1.insert("speed", qty_rpm(1400.0))
+    f_d1.insert("feed", qty_feed(140.0))
+    f_d1.insert("coolant", .Ident("flood"))
+
+    let f_swap: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    f_swap.insert("release_clamps", .List([.Str("left_strap"), .Str("right_strap")]))
+    f_swap.insert("pause_reason", .Str("Move strap clamps to center tapped holes"))
+
+    let f_d2: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    f_d2.insert("tool", .Ident("drill_68"))
+    f_d2.insert("at", .List([xy_val(-85.0, 0.0), xy_val(85.0, 0.0)]))
+    f_d2.insert("z_top", qty_mm(0.0))
+    f_d2.insert("depth", qty_mm(18.0))
+    f_d2.insert("peck", qty_mm(4.0))
+    f_d2.insert("speed", qty_rpm(1400.0))
+    f_d2.insert("feed", qty_feed(140.0))
+    f_d2.insert("coolant", .Ident("flood"))
+
+    let setup = make_setup(1, "Op 1", 35.0, 2.0)
+    setup.steps.push(clearnc_core.ir.ExpandedStep {
+        index: 1,
+        title: "Inner holes",
+        ops: [clearnc_core.ir.ExpandedOp { kind: "drill", fields: f_d1 }],
+    })
+    setup.steps.push(clearnc_core.ir.ExpandedStep {
+        index: 2,
+        title: "Pause to move clamps",
+        ops: [clearnc_core.ir.ExpandedOp { kind: "clamp_swap", fields: f_swap }],
+    })
+    setup.steps.push(clearnc_core.ir.ExpandedStep {
+        index: 3,
+        title: "Outer holes",
+        ops: [clearnc_core.ir.ExpandedOp { kind: "drill", fields: f_d2 }],
+    })
+    prog.setups.push(setup)
+
+    let plan = compile_mill3(prog)
+    let moves = plan.setups[0].moves
+    let pause_idx: Option<u64> = .None
+    for i in 0..moves.len() {
+        if moves[i].kind == "pause" {
+            pause_idx = .Some(i)
+            assert (moves[i].meta.reason ?? "") == "Move strap clamps to center tapped holes"
+            assert moves[i].meta.remove_clamps.len() == 2
+        }
+    }
+    let .Some(pi) = pause_idx else { assert false; return }
+    // Before pause: coolant off + rapid retract + spindle stop.
+    assert pi >= 3
+    assert moves[pi - 1].kind == "spindle"
+    assert (moves[pi - 1].spindle_dir ?? "") == "stop"
+    // After pause: spindle & coolant must be restarted even though tool didn't change!
+    let restarted_spindle = false
+    let restarted_coolant = false
+    for i in (pi + 1)..moves.len() {
+        if moves[i].kind == "spindle" && moves[i].spindle_rpm.is_some() {
+            restarted_spindle = true
+        }
+        if moves[i].kind == "coolant" {
+            if (moves[i].coolant ?? "") == "flood" {
+                restarted_coolant = true
+            }
+        }
+    }
+    assert restarted_spindle
+    assert restarted_coolant
+    // Setup end must emit coolant off, retract Z, spindle stop.
+    let n = moves.len()
+    assert moves[n - 3].kind == "coolant" && (moves[n - 3].coolant ?? "") == "off"
+    assert moves[n - 2].kind == "rapid" && (moves[n - 2].z ?? 0.0) == 35.0
+    assert moves[n - 1].kind == "spindle" && (moves[n - 1].spindle_dir ?? "") == "stop"
+}
+
+test "mirror_x preserves climb milling on pockets (CCW) and outside profiles (CW)" {
+    let prog = make_base_prog("MirrorClimb", 160.0, 100.0, 25.0)
+    prog.tools.insert("em6", make_tool("em6", "flat_end_mill", 6.0))
+    prog.tools_declared.push("em6")
+    prog.contours.insert("p1", make_rect_contour("p1", 30.0, 0.0, 20.0, 20.0, 4.0))
+
+    let tf_id = clearnc_core.ir.Transform2D { label: "orig" }
+    let tf_mx = clearnc_core.ir.Transform2D { a: -1.0, d: 1.0, label: "mirror_x" }
+    assert !tf_id.is_reflected()
+    assert tf_mx.is_reflected()
+
+    let f_pk: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    f_pk.insert("tool", .Ident("em6"))
+    f_pk.insert("boundary", .Ident("p1"))
+    f_pk.insert("z_top", qty_mm(0.0))
+    f_pk.insert("z_bottom", qty_mm(-5.0))
+    f_pk.insert("step_down", qty_mm(5.0))
+    f_pk.insert("step_over", qty_pct(80.0))
+    f_pk.insert("speed", qty_rpm(8000.0))
+    f_pk.insert("feed", qty_feed(1000.0))
+    f_pk.insert("coolant", .Ident("flood"))
+
+    let f_po: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    f_po.insert("tool", .Ident("em6"))
+    f_po.insert("contour", .Ident("p1"))
+    f_po.insert("z_top", qty_mm(0.0))
+    f_po.insert("z_bottom", qty_mm(-5.0))
+    f_po.insert("step_down", qty_mm(5.0))
+    f_po.insert("speed", qty_rpm(8000.0))
+    f_po.insert("feed", qty_feed(1000.0))
+    f_po.insert("coolant", .Ident("flood"))
+
+    let setup = make_setup(1, "Op 1", 25.0, 2.0)
+    setup.steps.push(clearnc_core.ir.ExpandedStep {
+        index: 1,
+        title: "Mirrored pocket",
+        ops: [
+            clearnc_core.ir.ExpandedOp { kind: "pocket", fields: f_pk.clone(), transform: tf_id.clone() },
+            clearnc_core.ir.ExpandedOp { kind: "pocket", fields: f_pk, transform: tf_mx.clone() },
+        ],
+    })
+    setup.steps.push(clearnc_core.ir.ExpandedStep {
+        index: 2,
+        title: "Mirrored outside profile",
+        ops: [
+            clearnc_core.ir.ExpandedOp { kind: "profile_outside", fields: f_po.clone(), transform: tf_id },
+            clearnc_core.ir.ExpandedOp { kind: "profile_outside", fields: f_po, transform: tf_mx },
+        ],
+    })
+    prog.setups.push(setup)
+
+    let plan = compile_mill3(prog)
+    let moves = plan.setups[0].moves
+
+    let pk_orig_pts: Vec<(f64, f64)> = []
+    let pk_mx_pts: Vec<(f64, f64)> = []
+    let pk_orig_ccw: u64 = 0
+    let pk_mx_ccw: u64 = 0
+
+    let po_orig_pts: Vec<(f64, f64)> = []
+    let po_mx_pts: Vec<(f64, f64)> = []
+    let po_orig_cw: u64 = 0
+    let po_mx_cw: u64 = 0
+
+    for mv in moves {
+        if mv.op_kind == "pocket" {
+            if mv.kind == "arc_ccw" {
+                if mv.transform_label == "orig" { pk_orig_ccw += 1 } else { pk_mx_ccw += 1 }
+            }
+            if mv.kind == "linear" || mv.kind == "arc_ccw" {
+                if mv.x is .Some(x) {
+                    if mv.y is .Some(y) {
+                        if mv.transform_label == "orig" {
+                            pk_orig_pts.push((x, y))
+                        } else {
+                            pk_mx_pts.push((x, y))
+                        }
+                    }
+                }
+            }
+        } else if mv.op_kind == "profile_outside" {
+            if mv.kind == "arc_cw" {
+                if mv.transform_label == "orig" { po_orig_cw += 1 } else { po_mx_cw += 1 }
+            }
+            if mv.kind == "linear" || mv.kind == "arc_cw" {
+                if mv.x is .Some(x) {
+                    if mv.y is .Some(y) {
+                        if mv.transform_label == "orig" {
+                            po_orig_pts.push((x, y))
+                        } else {
+                            po_mx_pts.push((x, y))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Both pocket loops stay CCW (positive signed area, arc_ccw corners).
+    assert pk_orig_ccw == 4
+    assert pk_mx_ccw == 4
+    assert signed_area_xy(pk_orig_pts.view_of()) > 0.0
+    assert signed_area_xy(pk_mx_pts.view_of()) > 0.0
+
+    // Both outside profile loops stay CW (negative signed area, arc_cw corners).
+    assert po_orig_cw == 4
+    assert po_mx_cw == 4
+    assert signed_area_xy(po_orig_pts.view_of()) < 0.0
+    assert signed_area_xy(po_mx_pts.view_of()) < 0.0
+}
+
+test "open LinePath reverses endpoints on mirror_y for climb-milling wrench flats" {
+    let prog = make_base_prog("DriveShaftFlats", 100.0, 50.0, 50.0)
+    prog.tools.insert("mill_10", make_tool("mill_10", "flat_end_mill", 10.0))
+    prog.tools_declared.push("mill_10")
+
+    let f: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    f.insert("tool", .Ident("mill_10"))
+    f.insert("path", .LinePath { start_x: -30.0, start_y: 15.0, end_x: -56.0, end_y: 15.0 })
+    f.insert("z_top", qty_mm(18.0))
+    f.insert("z_bottom", qty_mm(12.0))
+    f.insert("step_down", qty_mm(6.0))
+    f.insert("speed", qty_rpm(3200.0))
+    f.insert("feed", qty_feed(480.0))
+    f.insert("coolant", .Ident("flood"))
+
+    let tf_orig = clearnc_core.ir.Transform2D { label: "orig" }
+    let tf_my = clearnc_core.ir.Transform2D { a: 1.0, d: -1.0, label: "mirror_y" }
+    assert tf_my.is_reflected()
+
+    let setup = make_setup(1, "Op 2 - Wrench Flats", 35.0, 2.0)
+    setup.steps.push(clearnc_core.ir.ExpandedStep {
+        index: 1,
+        title: "Flats",
+        ops: [
+            clearnc_core.ir.ExpandedOp { kind: "profile_outside", fields: f.clone(), transform: tf_orig },
+            clearnc_core.ir.ExpandedOp { kind: "profile_outside", fields: f, transform: tf_my },
+        ],
+    })
+    prog.setups.push(setup)
+
+    let plan = compile_mill3(prog)
+    let moves = plan.setups[0].moves
+    let orig_cut_x: f64 = 0.0
+    let orig_start_x: f64 = 0.0
+    let my_cut_x: f64 = 0.0
+    let my_start_x: f64 = 0.0
+    for mv in moves {
+        if mv.op_kind == "profile_outside" {
+            if mv.kind == "rapid" {
+                if mv.x is .Some(x) {
+                    if mv.transform_label == "orig" { orig_start_x = x } else { my_start_x = x }
+                }
+            }
+            if mv.kind == "linear" {
+                if mv.x is .Some(x) {
+                    if mv.transform_label == "orig" { orig_cut_x = x } else { my_cut_x = x }
+                }
+            }
+        }
+    }
+    // Original: (-30, 15) -> (-56, 15). Mirrored Y: (-56, -15) -> (-30, -15).
+    assert (orig_start_x - (-30.0)).abs() < 1e-3
+    assert (orig_cut_x - (-56.0)).abs() < 1e-3
+    assert (my_start_x - (-56.0)).abs() < 1e-3
+    assert (my_cut_x - (-30.0)).abs() < 1e-3
+}
+
+test "compile_mill3_unverified wraps MotionPlan in sealed linear UnverifiedPlan token" {
+    let prog = make_base_prog("LinearTokenTest", 100.0, 80.0, 20.0)
+    prog.tools.insert("face_50", make_tool("face_50", "face_mill", 50.0))
+    prog.tools_declared.push("face_50")
+
+    let f: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    f.insert("tool", .Ident("face_50"))
+    f.insert("from_z", qty_mm(1.0))
+    f.insert("to_z", qty_mm(0.0))
+    f.insert("step_down", qty_mm(1.0))
+    f.insert("speed", qty_rpm(4000.0))
+    f.insert("feed", qty_feed(1500.0))
+
+    let setup = make_setup(1, "Op 1", 25.0, 2.0)
+    setup.steps.push(clearnc_core.ir.ExpandedStep {
+        index: 1,
+        title: "Face",
+        ops: [clearnc_core.ir.ExpandedOp { kind: "face_mill", fields: f }],
+    })
+    prog.setups.push(setup)
+
+    let unverified = compile_mill3_unverified(prog)
+    let pview = unverified.plan_view()
+    assert pview.program_name == "LinearTokenTest"
+    assert pview.setups.len() == 1
+    assert pview.setups[0].moves.len() > 0
+    clearnc_core.ir.UnverifiedPlan.discard(move unverified)
+}
+
+test "pocket supports ramp entry with angled Z descent and multi-setup work offsets" {
+    let prog = make_base_prog("RampAndMultiSetup", 120.0, 80.0, 20.0)
+    prog.tools.insert("em8", make_tool("em8", "flat_end_mill", 8.0))
+    prog.tools.insert("face_50", make_tool("face_50", "face_mill", 50.0))
+    prog.tools_declared.push("em8")
+    prog.tools_declared.push("face_50")
+    prog.contours.insert("p1", make_rect_contour("p1", 0.0, 0.0, 40.0, 26.0, 0.0))
+
+    let ramp_kw: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    ramp_kw.insert("angle", qty_deg(3.0))
+
+    let f_pk: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    f_pk.insert("tool", .Ident("em8"))
+    f_pk.insert("boundary", .Ident("p1"))
+    f_pk.insert("z_top", qty_mm(0.0))
+    f_pk.insert("z_bottom", qty_mm(-4.0))
+    f_pk.insert("step_down", qty_mm(4.0))
+    f_pk.insert("step_over", qty_pct(50.0))
+    f_pk.insert("entry", .Call { name: "ramp", args: [], kwargs: ramp_kw })
+    f_pk.insert("speed", qty_rpm(7000.0))
+    f_pk.insert("feed", qty_feed(1000.0))
+    f_pk.insert("coolant", .Ident("flood"))
+
+    let f_fm: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    f_fm.insert("tool", .Ident("face_50"))
+    f_fm.insert("from_z", qty_mm(2.0))
+    f_fm.insert("to_z", qty_mm(0.0))
+    f_fm.insert("step_down", qty_mm(2.0))
+    f_fm.insert("speed", qty_rpm(4000.0))
+    f_fm.insert("feed", qty_feed(1500.0))
+    f_fm.insert("coolant", .Ident("flood"))
+
+    let s1 = make_setup(1, "Op 1 - Top", 25.0, 2.0)
+    s1.steps.push(clearnc_core.ir.ExpandedStep {
+        index: 1,
+        title: "Ramp pocket",
+        ops: [clearnc_core.ir.ExpandedOp { kind: "pocket", fields: f_pk }],
+    })
+    let s2 = make_setup(2, "Op 2 - Flip", 25.0, 2.0)
+    s2.orientation = "-Z"
+    s2.steps.push(clearnc_core.ir.ExpandedStep {
+        index: 1,
+        title: "Face back",
+        ops: [clearnc_core.ir.ExpandedOp { kind: "face_mill", fields: f_fm }],
+    })
+    prog.setups.push(s1)
+    prog.setups.push(s2)
+
+    let plan = compile_mill3(prog)
+    assert plan.setups.len() == 2
+    assert plan.setups[0].work_offset == "G54"
+    assert plan.setups[1].work_offset == "G55"
+    assert plan.tools_used == ["em8", "face_50"]
+
+    // Verify ramp entry emitted angled XYZ linear moves descending in Z.
+    let ramp_xyz_descents: u64 = 0
+    let prev_z = 25.0
+    for mv in plan.setups[0].moves {
+        if mv.kind == "linear" && mv.x.is_some() && mv.y.is_some() {
+            if mv.z is .Some(z) {
+                if z < prev_z - 1e-4 { ramp_xyz_descents += 1 }
+            }
+        }
+        if mv.z is .Some(z) { prev_z = z }
+    }
+    assert ramp_xyz_descents >= 2
+}
+
+test "tool switch cleanly shuts down coolant, retracts Z, and stops spindle before tool_change" {
+    let prog = make_base_prog("ToolSwitchState", 100.0, 80.0, 20.0)
+    prog.tools.insert("t1", make_tool("t1", "flat_end_mill", 10.0))
+    prog.tools.insert("t2", make_tool("t2", "flat_end_mill", 6.0))
+    prog.tools_declared.push("t1")
+    prog.tools_declared.push("t2")
+    prog.contours.insert("c1", make_circle_contour("c1", 0.0, 0.0, 30.0))
+
+    let f1: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    f1.insert("tool", .Ident("t1"))
+    f1.insert("contour", .Ident("c1"))
+    f1.insert("z_top", qty_mm(0.0))
+    f1.insert("z_bottom", qty_mm(-4.0))
+    f1.insert("step_down", qty_mm(4.0))
+    f1.insert("speed", qty_rpm(6000.0))
+    f1.insert("feed", qty_feed(1000.0))
+    f1.insert("coolant", .Ident("flood"))
+
+    let f2: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    f2.insert("tool", .Ident("t2"))
+    f2.insert("contour", .Ident("c1"))
+    f2.insert("z_top", qty_mm(0.0))
+    f2.insert("z_bottom", qty_mm(-4.0))
+    f2.insert("step_down", qty_mm(4.0))
+    f2.insert("speed", qty_rpm(9000.0))
+    f2.insert("feed", qty_feed(900.0))
+    f2.insert("coolant", .Ident("mist"))
+
+    let setup = make_setup(1, "Op 1", 30.0, 2.0)
+    setup.steps.push(clearnc_core.ir.ExpandedStep {
+        index: 1,
+        title: "Two tools",
+        ops: [
+            clearnc_core.ir.ExpandedOp { kind: "profile_outside", fields: f1 },
+            clearnc_core.ir.ExpandedOp { kind: "profile_outside", fields: f2 },
+        ],
+    })
+    prog.setups.push(setup)
+
+    let plan = compile_mill3(prog)
+    let moves = plan.setups[0].moves
+    let second_tc_idx: Option<u64> = .None
+    let tc_seen: u64 = 0
+    for i in 0..moves.len() {
+        if moves[i].kind == "tool_change" {
+            tc_seen += 1
+            if tc_seen == 2 {
+                second_tc_idx = .Some(i)
+                assert (moves[i].tool_name ?? "") == "t2"
+            }
+        }
+    }
+    let .Some(idx) = second_tc_idx else { assert false; return }
+    assert idx >= 3
+    assert moves[idx - 3].kind == "coolant" && (moves[idx - 3].coolant ?? "") == "off"
+    assert moves[idx - 2].kind == "rapid" && (moves[idx - 2].z ?? 0.0) == 30.0
+    assert moves[idx - 1].kind == "spindle" && (moves[idx - 1].spindle_dir ?? "") == "stop"
+}
+
+test "Wave 4 ops: strategy adaptive, open_pocket, level_rough, surface_finish, bore, ream, back_chamfer" {
+    let prog = make_base_prog("Wave4Ops", 146.0, 106.0, 26.0)
+    prog.tools.insert("em10", make_tool("em10", "flat_end_mill", 10.0))
+    prog.tools.insert("ball6", make_tool("ball6", "ball_end_mill", 6.0))
+    prog.tools.insert("bore16", make_tool("bore16", "boring_bar", 16.0))
+    prog.tools.insert("ream8", make_tool("ream8", "reamer", 8.0))
+    prog.tools.insert("bc6", make_tool("bc6", "lollipop_mill", 6.0))
+    prog.tools_declared.push("em10")
+    prog.tools_declared.push("ball6")
+    prog.tools_declared.push("bore16")
+    prog.tools_declared.push("ream8")
+    prog.tools_declared.push("bc6")
+
+    // Upper-right waste pocket touching +X and +Y stock faces (open pocket!).
+    prog.contours.insert("waste", make_rect_contour("waste", 47.0, 34.0, 72.0, 54.0, 0.0))
+    prog.contours.insert("cav", make_rect_contour("cav", -20.0, 0.0, 40.0, 30.0, 4.0))
+    prog.contours.insert("bore_c", make_circle_contour("bore_c", 0.0, 0.0, 20.0))
+
+    let f_open: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    f_open.insert("tool", .Ident("em10"))
+    f_open.insert("boundary", .Ident("waste"))
+    f_open.insert("z_top", qty_mm(0.0))
+    f_open.insert("z_bottom", qty_mm(-5.0))
+    f_open.insert("step_down", qty_mm(5.0))
+    f_open.insert("speed", qty_rpm(7500.0))
+    f_open.insert("feed", qty_feed(1800.0))
+    f_open.insert("coolant", .Ident("flood"))
+
+    let f_adapt: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    f_adapt.insert("tool", .Ident("em10"))
+    f_adapt.insert("boundary", .Ident("cav"))
+    f_adapt.insert("strategy", .Ident("adaptive"))
+    f_adapt.insert("z_top", qty_mm(0.0))
+    f_adapt.insert("z_bottom", qty_mm(-4.0))
+    f_adapt.insert("step_down", qty_mm(4.0))
+    f_adapt.insert("speed", qty_rpm(7500.0))
+    f_adapt.insert("feed", qty_feed(1500.0))
+    f_adapt.insert("coolant", .Ident("flood"))
+
+    let f_lr: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    f_lr.insert("tool", .Ident("em10"))
+    f_lr.insert("boundary", .Ident("cav"))
+    f_lr.insert("z_top", qty_mm(0.0))
+    f_lr.insert("z_bottom", qty_mm(-6.0))
+    f_lr.insert("step_down", qty_mm(3.0))
+    f_lr.insert("speed", qty_rpm(7500.0))
+    f_lr.insert("feed", qty_feed(1600.0))
+    f_lr.insert("coolant", .Ident("flood"))
+
+    let f_sf: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    f_sf.insert("tool", .Ident("ball6"))
+    f_sf.insert("boundary", .Ident("cav"))
+    f_sf.insert("z_top", qty_mm(0.0))
+    f_sf.insert("z_bottom", qty_mm(-6.0))
+    f_sf.insert("step_over", qty_pct(25.0))
+    f_sf.insert("speed", qty_rpm(10000.0))
+    f_sf.insert("feed", qty_feed(1400.0))
+    f_sf.insert("coolant", .Ident("flood"))
+
+    let f_bore: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    f_bore.insert("tool", .Ident("bore16"))
+    f_bore.insert("at", .List([xy_val(0.0, 0.0)]))
+    f_bore.insert("z_top", qty_mm(0.0))
+    f_bore.insert("depth", qty_mm(12.0))
+    f_bore.insert("speed", qty_rpm(1800.0))
+    f_bore.insert("feed", qty_feed(180.0))
+    f_bore.insert("coolant", .Ident("flood"))
+
+    let f_ream: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    f_ream.insert("tool", .Ident("ream8"))
+    f_ream.insert("at", .List([xy_val(30.0, -20.0)]))
+    f_ream.insert("z_top", qty_mm(0.0))
+    f_ream.insert("depth", qty_mm(15.0))
+    f_ream.insert("speed", qty_rpm(1200.0))
+    f_ream.insert("feed", qty_feed(240.0))
+    f_ream.insert("coolant", .Ident("flood"))
+
+    let f_bc: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    f_bc.insert("tool", .Ident("bc6"))
+    f_bc.insert("contour", .Ident("bore_c"))
+    f_bc.insert("z_back", qty_mm(-20.0))
+    f_bc.insert("size", qty_mm(0.5))
+    f_bc.insert("speed", qty_rpm(8000.0))
+    f_bc.insert("feed", qty_feed(900.0))
+    f_bc.insert("coolant", .Ident("flood"))
+
+    let setup = make_setup(1, "Op 1", 30.0, 2.0)
+    setup.steps.push(clearnc_core.ir.ExpandedStep {
+        index: 1,
+        title: "Wave 4 ops",
+        ops: [
+            clearnc_core.ir.ExpandedOp { kind: "open_pocket", fields: f_open },
+            clearnc_core.ir.ExpandedOp { kind: "pocket", fields: f_adapt },
+            clearnc_core.ir.ExpandedOp { kind: "level_rough", fields: f_lr },
+            clearnc_core.ir.ExpandedOp { kind: "surface_finish", fields: f_sf },
+            clearnc_core.ir.ExpandedOp { kind: "bore", fields: f_bore },
+            clearnc_core.ir.ExpandedOp { kind: "ream", fields: f_ream },
+            clearnc_core.ir.ExpandedOp { kind: "back_chamfer", fields: f_bc },
+        ],
+    })
+    prog.setups.push(setup)
+
+    let plan = compile_mill3(prog)
+    let moves = plan.setups[0].moves
+    let saw_open = false
+    let saw_adapt = false
+    let saw_lr = false
+    let saw_sf = false
+    let saw_bore = false
+    let saw_ream = false
+    let saw_bc_arc = false
+    for mv in moves {
+        if mv.op_kind == "open_pocket" && mv.kind == "linear" { saw_open = true }
+        if mv.op_kind == "pocket" && (mv.meta.extra_bool.lookup("adaptive_rough") ?? false) { saw_adapt = true }
+        if mv.op_kind == "level_rough" && mv.kind == "linear" { saw_lr = true }
+        if mv.op_kind == "surface_finish" && mv.kind == "linear" { saw_sf = true }
+        if mv.kind == "cycle_bore" { saw_bore = true }
+        if mv.kind == "cycle_ream" { saw_ream = true }
+        if mv.op_kind == "back_chamfer" && mv.kind == "arc_ccw" { saw_bc_arc = true }
+    }
+    assert saw_open
+    assert saw_adapt
+    assert saw_lr
+    assert saw_sf
+    assert saw_bore
+    assert saw_ream
+    assert saw_bc_arc
+}
+
+test "multi-setup Op2 stock carryover clips pure-air facing passes (bearing_plate pattern)" {
+    // Stock Z = 26mm (1.5mm top + 20mm part + 4.5mm carrier tab).
+    let prog = make_base_prog("BearingPlateTwoSided", 156.0, 106.0, 26.0)
+    prog.tools.insert("face_50", make_tool("face_50", "face_mill", 50.0))
+    prog.tools_declared.push("face_50")
+
+    let f_op1: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    f_op1.insert("tool", .Ident("face_50"))
+    f_op1.insert("from_z", qty_mm(1.5))
+    f_op1.insert("to_z", qty_mm(0.0))
+    f_op1.insert("step_down", qty_mm(1.5))
+    f_op1.insert("speed", qty_rpm(4000.0))
+    f_op1.insert("feed", qty_feed(1600.0))
+    f_op1.insert("coolant", .Ident("flood"))
+
+    // Op 2 declares over-conservative from_z: 6.0mm, but carried billet only has 4.5mm left!
+    let f_op2: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    f_op2.insert("tool", .Ident("face_50"))
+    f_op2.insert("from_z", qty_mm(6.0))
+    f_op2.insert("to_z", qty_mm(0.0))
+    f_op2.insert("step_down", qty_mm(1.5))
+    f_op2.insert("speed", qty_rpm(4000.0))
+    f_op2.insert("feed", qty_feed(1600.0))
+    f_op2.insert("coolant", .Ident("flood"))
+
+    let s1 = make_setup(1, "Op 1 - Top", 30.0, 2.0)
+    s1.steps.push(clearnc_core.ir.ExpandedStep {
+        index: 1,
+        title: "Face Op 1",
+        ops: [clearnc_core.ir.ExpandedOp { kind: "face_mill", fields: f_op1 }],
+    })
+
+    let s2 = make_setup(2, "Op 2 - Flip", 30.0, 2.0)
+    s2.orientation = "-Z"
+    s2.workholding.insert("from_setup", .Qty(clearnc_core.units.Quantity.count(1.0)))
+    s2.workholding.insert("flip", .Str("180deg_about_x"))
+    s2.datum.insert("part_thickness", qty_mm(20.0))
+    s2.datum.insert("z_zero", .Ident("finished_bottom_face"))
+    s2.steps.push(clearnc_core.ir.ExpandedStep {
+        index: 1,
+        title: "Face Op 2",
+        ops: [clearnc_core.ir.ExpandedOp { kind: "face_mill", fields: f_op2 }],
+    })
+    prog.setups.push(s1)
+    prog.setups.push(s2)
+
+    let plan = compile_mill3(prog)
+    assert plan.setups.len() == 2
+    // Op 2 first linear cut Z should be clipped to 3.0mm (4.5 - 1.5), NOT 4.5mm (6.0 - 1.5)!
+    let max_op2_cut_z = -1e9
+    for mv in plan.setups[1].moves {
+        if mv.kind == "linear" && mv.x.is_some() {
+            if mv.z is .Some(z) {
+                if z > max_op2_cut_z { max_op2_cut_z = z }
+            }
+        }
+    }
+    assert (max_op2_cut_z - 3.0).abs() < 0.05
+}
+
+test "hole_opt optimizes multi-hole TSP order and uses G99 clear hops vs G98 over clamps" {
+    let prog = make_base_prog("HoleOptTest", 200.0, 120.0, 20.0)
+    prog.tools.insert("drill_5", make_tool("drill_5", "twist_drill", 5.0))
+    prog.tools_declared.push("drill_5")
+
+    // Unordered 4-hole list where jumping (-60,0) -> (60,0) -> (-50,0) -> (50,0) is suboptimal.
+    let f_d: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    f_d.insert("tool", .Ident("drill_5"))
+    f_d.insert("at", .List([xy_val(-60.0, 0.0), xy_val(60.0, 0.0), xy_val(-50.0, 0.0), xy_val(50.0, 0.0)]))
+    f_d.insert("z_top", qty_mm(0.0))
+    f_d.insert("depth", qty_mm(12.0))
+    f_d.insert("peck", qty_mm(4.0))
+    f_d.insert("speed", qty_rpm(5000.0))
+    f_d.insert("feed", qty_feed(500.0))
+    f_d.insert("coolant", .Ident("flood"))
+
+    // Place a tall clamp right in the middle at (0, 0) height 18mm blocking (-50,0) -> (50,0)!
+    let clamp_kw: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    clamp_kw.insert("name", .Str("mid_clamp"))
+    clamp_kw.insert("center", xy_val(0.0, 0.0))
+    clamp_kw.insert("size", xy_val(20.0, 30.0))
+    clamp_kw.insert("z_top", qty_mm(18.0))
+
+    let setup = make_setup(1, "Op 1", 35.0, 2.0)
+    setup.workholding.insert("keep_out", .List([.Call { name: "clamp", args: [], kwargs: clamp_kw }]))
+    setup.steps.push(clearnc_core.ir.ExpandedStep {
+        index: 1,
+        title: "TSP + Clamp Hops",
+        ops: [clearnc_core.ir.ExpandedOp { kind: "drill", fields: f_d }],
+    })
+    prog.setups.push(setup)
+
+    let plan = compile_mill3(prog)
+    let hole_xs: Vec<f64> = []
+    let saw_g99 = false
+    let saw_obstructed_g98 = false
+    for mv in plan.setups[0].moves {
+        if mv.kind == "cycle_peck" {
+            if mv.x is .Some(x) { hole_xs.push(x) }
+            if (mv.meta.return_plane ?? "") == "G99" { saw_g99 = true }
+            if (mv.meta.return_plane ?? "") == "G98" && mv.meta.next_hop_obstructed {
+                saw_obstructed_g98 = true
+            }
+        }
+    }
+    assert hole_xs.len() == 4
+    // TSP reordered: (-60) -> (-50) -> (+50) -> (+60)!
+    assert (hole_xs[0] - (-60.0)).abs() < 0.1
+    assert (hole_xs[1] - (-50.0)).abs() < 0.1
+    assert (hole_xs[2] - 50.0).abs() < 0.1
+    assert (hole_xs[3] - 60.0).abs() < 0.1
+    // Clear short hops use G99; hop across central clamp triggers G98 + next_hop_obstructed!
+    assert saw_g99
+    assert saw_obstructed_g98
+}
+
+test "setup_opt engagement modulation evaluates moves and populates SetupMotion.engagement_opt" {
+    let prog = make_base_prog("EngModTest", 120.0, 80.0, 20.0)
+    prog.tools.insert("em10", make_tool("em10", "flat_end_mill", 10.0))
+    prog.tools_declared.push("em10")
+    prog.contours.insert("pk", make_rect_contour("pk", 0.0, 0.0, 60.0, 40.0, 4.0))
+
+    let f: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    f.insert("tool", .Ident("em10"))
+    f.insert("boundary", .Ident("pk"))
+    f.insert("z_top", qty_mm(0.0))
+    f.insert("z_bottom", qty_mm(-5.0))
+    f.insert("step_down", qty_mm(5.0))
+    f.insert("step_over", qty_pct(40.0))
+    f.insert("engagement_modulation", .Bool(true))
+    f.insert("speed", qty_rpm(6000.0))
+    f.insert("feed", qty_feed(1500.0))
+    f.insert("coolant", .Ident("flood"))
+
+    let setup = make_setup(1, "Op 1", 25.0, 2.0)
+    setup.steps.push(clearnc_core.ir.ExpandedStep {
+        index: 1,
+        title: "Modulated pocket",
+        ops: [clearnc_core.ir.ExpandedOp { kind: "pocket", fields: f }],
+    })
+    prog.setups.push(setup)
+
+    let plan = compile_mill3(prog)
+    let .Some(eng) = plan.setups[0].engagement_opt else {
+        assert false
+        return
+    }
+    assert eng.max_engagement_ratio > 0.2
+    assert eng.modulated_moves > 0
+}

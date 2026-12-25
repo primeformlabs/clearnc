@@ -1,0 +1,231 @@
+/// Unit tests for `clearnc_core.optimizer`.
+namespace clearnc_core.optimizer
+
+priv fn qty_mm(v: f64) -> clearnc_core.ir.EvalVal {
+    .Qty(clearnc_core.units.Quantity.mm(v))
+}
+
+priv fn xy_val(x: f64, y: f64) -> clearnc_core.ir.EvalVal {
+    .Tuple([qty_mm(x), qty_mm(y)])
+}
+
+priv fn make_hole_op(
+    kind: str,
+    tool: str,
+    x: f64,
+    y: f64,
+    step_index: u64,
+    step_title: str,
+    label: str,
+) -> clearnc_core.ir.ExpandedOp {
+    let fields: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    fields.insert("tool", .Ident(tool.clone()))
+    fields.insert("at", .List([xy_val(x, y)]))
+    fields.insert("z_top", qty_mm(0.0))
+    fields.insert("depth", qty_mm(12.0))
+    clearnc_core.ir.ExpandedOp {
+        kind: kind.clone(),
+        fields,
+        setup_title: "Op 1",
+        step_title: step_title.clone(),
+        step_index,
+        transform: clearnc_core.ir.Transform2D { label: label.clone() },
+    }
+}
+
+priv fn make_contour_op(
+    kind: str,
+    tool: str,
+    contour_key: str,
+    contour_name: str,
+    step_index: u64,
+    step_title: str,
+) -> clearnc_core.ir.ExpandedOp {
+    let fields: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    fields.insert("tool", .Ident(tool.clone()))
+    fields.insert(contour_key.clone(), .Ident(contour_name.clone()))
+    clearnc_core.ir.ExpandedOp {
+        kind: kind.clone(),
+        fields,
+        setup_title: "Op 1",
+        step_title: step_title.clone(),
+        step_index,
+    }
+}
+
+priv fn collect_op_kinds(setup: clearnc_core.ir.ExpandedSetup) -> Vec<str> {
+    let out: Vec<str> = []
+    for st in setup.steps {
+        for op in st.ops {
+            out.push(op.kind.clone())
+        }
+    }
+    out
+}
+
+test "clamp_swap_plate batches pre-swap holes without crossing clamp_swap barrier" {
+    let prog = clearnc_core.ir.ExpandedProgram.empty()
+    prog.name = "ClampSwapOpt"
+    prog.flavor = "mill_3axis"
+    prog.units = "metric"
+
+    // 4 grid instances of (drill_68, tap_m8) before clamp_swap, then drill_68 after clamp_swap.
+    let pre_ops: Vec<clearnc_core.ir.ExpandedOp> = [
+        make_hole_op("drill", "drill_68", -40.0, -25.0, 1, "PreSwap", "g00"),
+        make_hole_op("tap", "tap_m8", -40.0, -25.0, 1, "PreSwap", "g00"),
+        make_hole_op("drill", "drill_68", 40.0, -25.0, 1, "PreSwap", "g10"),
+        make_hole_op("tap", "tap_m8", 40.0, -25.0, 1, "PreSwap", "g10"),
+        make_hole_op("drill", "drill_68", -40.0, 25.0, 1, "PreSwap", "g01"),
+        make_hole_op("tap", "tap_m8", -40.0, 25.0, 1, "PreSwap", "g01"),
+        make_hole_op("drill", "drill_68", 40.0, 25.0, 1, "PreSwap", "g11"),
+        make_hole_op("tap", "tap_m8", 40.0, 25.0, 1, "PreSwap", "g11"),
+    ]
+    let swap_op = clearnc_core.ir.ExpandedOp {
+        kind: "clamp_swap",
+        setup_title: "Op 1",
+        step_title: "Swap",
+        step_index: 2,
+    }
+    let post_op = make_hole_op("drill", "drill_68", -85.0, 0.0, 3, "PostSwap", "")
+
+    prog.setups.push(clearnc_core.ir.ExpandedSetup {
+        index: 1,
+        title: "Op 1",
+        steps: [
+            clearnc_core.ir.ExpandedStep { index: 1, title: "PreSwap", ops: move pre_ops },
+            clearnc_core.ir.ExpandedStep { index: 2, title: "Swap", ops: [move swap_op] },
+            clearnc_core.ir.ExpandedStep { index: 3, title: "PostSwap", ops: [move post_op] },
+        ],
+    })
+
+    let (opt_prog, report) = optimize_program(prog, true)
+    assert report.policy == "batched"
+    assert report.tool_changes_before == 9
+    assert report.tool_changes_after == 3
+    assert report.tool_changes_saved == 6
+    assert (report.time_saved_seconds - 36.0).abs() < 1e-6
+
+    let kinds = collect_op_kinds(opt_prog.setups[0])
+    assert kinds.len() == 10
+    assert kinds[0] == "drill"
+    assert kinds[1] == "drill"
+    assert kinds[2] == "drill"
+    assert kinds[3] == "drill"
+    assert kinds[4] == "tap"
+    assert kinds[5] == "tap"
+    assert kinds[6] == "tap"
+    assert kinds[7] == "tap"
+    assert kinds[8] == "clamp_swap"
+    assert kinds[9] == "drill"
+}
+
+test "sensor_bracket hole chains batch spot -> drill -> tap while preserving per-hole order" {
+    let prog = clearnc_core.ir.ExpandedProgram.empty()
+    prog.name = "HoleBatch"
+    prog.flavor = "mill_3axis"
+    prog.units = "metric"
+
+    let ops: Vec<clearnc_core.ir.ExpandedOp> = []
+    let xs: [f64; 4] = [58.0, -58.0, 58.0, -58.0]
+    let ys: [f64; 4] = [34.0, 34.0, -34.0, -34.0]
+    for i in 0..4u64 {
+        let lbl = "m${i}"
+        let s = make_hole_op("spot_drill", "spot_10", xs[i], ys[i], 1, "Flange", lbl)
+        s.macro_trace = ["m6_tapped_hole#${i}"]
+        let d = make_hole_op("drill", "drill_5", xs[i], ys[i], 1, "Flange", lbl)
+        d.macro_trace = ["m6_tapped_hole#${i}"]
+        let t = make_hole_op("tap", "tap_m6", xs[i], ys[i], 1, "Flange", lbl)
+        t.macro_trace = ["m6_tapped_hole#${i}"]
+        ops.push(move s)
+        ops.push(move d)
+        ops.push(move t)
+    }
+
+    prog.setups.push(clearnc_core.ir.ExpandedSetup {
+        index: 1,
+        title: "Op 1",
+        steps: [clearnc_core.ir.ExpandedStep { index: 1, title: "Flange", ops: move ops }],
+    })
+
+    let (opt_prog, report) = optimize_program(prog, true)
+    assert report.tool_changes_before == 12
+    assert report.tool_changes_after == 3
+    assert report.tool_changes_saved == 9
+
+    let kinds = collect_op_kinds(opt_prog.setups[0])
+    for i in 0..4u64 {
+        assert kinds[i] == "spot_drill"
+        assert kinds[i + 4] == "drill"
+        assert kinds[i + 8] == "tap"
+    }
+}
+
+test "shared contours and rest_pocket from_tool dependencies are never inverted" {
+    let prog = clearnc_core.ir.ExpandedProgram.empty()
+    prog.name = "DepCheck"
+    prog.flavor = "mill_3axis"
+    prog.units = "metric"
+
+    let op0 = make_contour_op("pocket", "em12", "boundary", "pkt_a", 1, "Rough")
+    let op1 = make_contour_op("rest_pocket", "em6", "boundary", "pkt_b", 2, "Rest")
+    op1.fields.insert("from_tool", .Ident("em12"))
+    let op2 = make_contour_op("profile_inside", "em6", "contour", "pkt_a", 3, "Finish")
+
+    prog.setups.push(clearnc_core.ir.ExpandedSetup {
+        index: 1,
+        title: "Op 1",
+        steps: [
+            clearnc_core.ir.ExpandedStep { index: 1, title: "Rough", ops: [move op0] },
+            clearnc_core.ir.ExpandedStep { index: 2, title: "Rest", ops: [move op1] },
+            clearnc_core.ir.ExpandedStep { index: 3, title: "Finish", ops: [move op2] },
+        ],
+    })
+
+    let (opt_prog, report) = optimize_program(prog, true)
+    assert report.tool_changes_after == 2
+    let kinds = collect_op_kinds(opt_prog.setups[0])
+    assert kinds[0] == "pocket"
+    assert kinds[1] == "rest_pocket"
+    assert kinds[2] == "profile_inside"
+}
+
+test "strict mode and strict step preserve exact original order" {
+    let prog = clearnc_core.ir.ExpandedProgram.empty()
+    prog.name = "StrictOpt"
+    prog.flavor = "mill_3axis"
+    prog.units = "metric"
+
+    let ops: Vec<clearnc_core.ir.ExpandedOp> = [
+        make_hole_op("drill", "d5", 0.0, 0.0, 1, "Holes", "a"),
+        make_hole_op("tap", "tap6", 0.0, 0.0, 1, "Holes", "a"),
+        make_hole_op("drill", "d5", 20.0, 0.0, 1, "Holes", "b"),
+        make_hole_op("tap", "tap6", 20.0, 0.0, 1, "Holes", "b"),
+    ]
+    prog.setups.push(clearnc_core.ir.ExpandedSetup {
+        index: 1,
+        title: "Op 1",
+        steps: [clearnc_core.ir.ExpandedStep { index: 1, title: "Holes", ops: move ops }],
+    })
+
+    let (strict_prog, strict_rep) = optimize_program(prog, false)
+    assert strict_rep.policy == "strict"
+    assert strict_rep.tool_changes_before == 4
+    assert strict_rep.tool_changes_after == 4
+    assert strict_rep.reordered_ops == 0
+    let kinds = collect_op_kinds(strict_prog.setups[0])
+    assert kinds[0] == "drill"
+    assert kinds[1] == "tap"
+    assert kinds[2] == "drill"
+    assert kinds[3] == "tap"
+
+    // Also test step-level `(order: strict)` under batched mode.
+    prog.setups[0].steps[0].order = .Some("strict")
+    let (step_strict_prog, step_strict_rep) = optimize_program(prog, true)
+    assert step_strict_rep.tool_changes_after == 4
+    assert step_strict_rep.reordered_ops == 0
+    let kinds2 = collect_op_kinds(step_strict_prog.setups[0])
+    assert kinds2[0] == "drill"
+    assert kinds2[1] == "tap"
+    assert kinds2[2] == "drill"
+    assert kinds2[3] == "tap"
+}

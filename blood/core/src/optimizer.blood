@@ -1,0 +1,710 @@
+/// Dependency-safe tool-change batching optimizer for ClearNC v1 (`clearnc_core.optimizer`).
+///
+/// Within each setup:
+/// 1. Splits ops at hard barriers (`clamp_swap`, `dwell`, `optional_stop`, `face`, `face_mill`,
+///    `part_off`, `sampled_5axis`, `tailstock`, `datum_pickup`, `reclamp`, `locate_datum`,
+///    `bar_stop`, `check_tool`, `probe_adjust`, `_already_done`, and `(order: strict)` steps).
+/// 2. Builds a strict precedence DAG inside each barrier-free block preserving:
+///    - Intra-instance macro / feature order (`spot_drill -> drill -> tap`, etc.)
+///    - Shared `(x, y)` hole coordinates on the same work plane
+///    - Shared named `contour` / `boundary` / `islands` / `_mc_siblings`
+///    - Shared transformed `LinePath`
+///    - `rest_pocket.from_tool` dependencies on earlier ops using `from_tool`
+///    - 3D roughing -> surface finishing & pocket -> pocket-floor hole ordering
+///    - Lathe OD & ID/axial process sequencing
+/// 3. Runs a deterministic greedy minimum-tool-change topological scheduler that prefers ready
+///    ops matching `current_tool` (in earliest original order) before switching tools.
+namespace clearnc_core.optimizer
+
+pub const TOOL_CHANGE_SECONDS: f64 = 6.0
+
+/// Summary of tool-change optimization results returned alongside the optimized `ExpandedProgram`.
+@derive(Default, Eq, Show, std.Json)
+pub struct OptimizationReport {
+    pub policy: str = "strict",
+    pub tool_changes_before: u64 = 0,
+    pub tool_changes_after: u64 = 0,
+    pub tool_changes_saved: u64 = 0,
+    pub time_saved_seconds: f64 = 0.0,
+    pub reordered_ops: u64 = 0,
+}
+
+priv struct FlatOp {
+    op: clearnc_core.ir.ExpandedOp,
+    orig_idx: u64,
+    step_strict: bool,
+}
+
+priv enum Chunk {
+    Fixed { ops: Vec<FlatOp> },
+    Optimizable { ops: Vec<FlatOp> },
+}
+
+@derive(Copy, Eq, Hash)
+priv struct HoleKey {
+    x_c: i64,
+    y_c: i64,
+}
+
+@derive(Copy, Eq)
+priv struct PlaneKey {
+    a: i64,
+    b: i64,
+    c: i64,
+    ox: i64,
+    oy: i64,
+    oz: i64,
+}
+
+@derive(Copy, Eq)
+priv struct LinePathKey {
+    x1: i64,
+    y1: i64,
+    x2: i64,
+    y2: i64,
+}
+
+priv struct OpMeta {
+    tool: Option<str>,
+    hole_pts: Set<HoleKey>,
+    plane: Option<PlaneKey>,
+    contours: Set<str>,
+    profile: Option<str>,
+    side: Option<str>,
+    line_path_key: Option<LinePathKey>,
+    z_top_mm: Option<f64>,
+}
+
+priv fn quantize_centi(v: f64) -> i64 {
+    (v * 100.0).round().to_i64()
+}
+
+priv fn is_non_tool_sync_op(kind: str) -> bool {
+    match kind {
+        "clamp_swap" | "tailstock" | "dwell" | "optional_stop" | "datum_pickup"
+        | "reclamp" | "locate_datum" | "bar_stop" | "check_tool" | "probe_adjust" => true,
+        _ => false,
+    }
+}
+
+priv fn is_hard_barrier(op: clearnc_core.ir.ExpandedOp) -> bool {
+    let kind_barrier = match op.kind {
+        "clamp_swap" | "tailstock" | "dwell" | "optional_stop" | "datum_pickup"
+        | "reclamp" | "locate_datum" | "bar_stop" | "check_tool" | "probe_adjust"
+        | "face" | "face_mill" | "part_off" | "sampled_5axis" => true,
+        _ => false,
+    }
+    if kind_barrier { return true }
+    if op.fields.contains("verify_size") || op.fields.contains("probe_verify") {
+        return true
+    }
+    if op.fields.get_view("_already_done") is .Some(v) {
+        if v.as_bool() == .Some(true) { return true }
+    }
+    false
+}
+
+priv fn op_tool(op: clearnc_core.ir.ExpandedOp) -> Option<str> {
+    let .Some(v) = op.fields.get_view("tool") else { return .None }
+    let .Some(s) = v.as_str() else { return .None }
+    if s.is_empty() { .None } else { .Some(s) }
+}
+
+priv fn count_tool_changes(ops: [FlatOp]) -> u64 {
+    let active: Option<str> = .None
+    let changes: u64 = 0
+    for fop in ops {
+        if is_non_tool_sync_op(fop.op.kind) { continue }
+        if op_tool(fop.op) is .Some(t) {
+            let same = match active {
+                .Some(cur) => cur == t,
+                .None => false,
+            }
+            if !same {
+                changes += 1
+                active = .Some(move t)
+            }
+        }
+    }
+    changes
+}
+
+priv fn flatten_setup(setup: clearnc_core.ir.ExpandedSetup) -> Vec<FlatOp> {
+    let out: Vec<FlatOp> = []
+    for st in setup.steps {
+        let step_strict = match st.order {
+            .Some(ord) => ord == "strict",
+            .None => false,
+        }
+        for op in st.ops {
+            let orig_idx = out.len()
+            out.push(FlatOp {
+                op: op.clone(),
+                orig_idx,
+                step_strict,
+            })
+        }
+    }
+    out
+}
+
+priv fn split_at_barriers(ops: [FlatOp]) -> Vec<Chunk> {
+    let chunks: Vec<Chunk> = []
+    let cur_opt: Vec<FlatOp> = []
+    let i: u64 = 0
+    let n = ops.len()
+
+    while i < n {
+        if ops[i].step_strict {
+            if !cur_opt.is_empty() {
+                chunks.push(.Optimizable { ops: move cur_opt })
+                cur_opt = []
+            }
+            let st_idx = ops[i].op.step_index
+            let strict_group: Vec<FlatOp> = []
+            while i < n && ops[i].step_strict && ops[i].op.step_index == st_idx {
+                strict_group.push(ops[i].clone())
+                i += 1
+            }
+            chunks.push(.Fixed { ops: move strict_group })
+        } else if is_hard_barrier(ops[i].op) {
+            if !cur_opt.is_empty() {
+                chunks.push(.Optimizable { ops: move cur_opt })
+                cur_opt = []
+            }
+            let single: Vec<FlatOp> = [ops[i].clone()]
+            chunks.push(.Fixed { ops: move single })
+            i += 1
+        } else {
+            if !cur_opt.is_empty() {
+                let last_idx = cur_opt.len() - 1
+                if cur_opt[last_idx].op.work_plane != ops[i].op.work_plane {
+                    chunks.push(.Optimizable { ops: move cur_opt })
+                    cur_opt = []
+                }
+            }
+            cur_opt.push(ops[i].clone())
+            i += 1
+        }
+    }
+    if !cur_opt.is_empty() {
+        chunks.push(.Optimizable { ops: move cur_opt })
+    }
+    chunks
+}
+
+priv fn is_mill_hole_op(kind: str) -> bool {
+    match kind {
+        "spot_drill" | "center_drill" | "drill" | "countersink" | "ream"
+        | "bore" | "circle_mill" | "tap" | "thread_mill" => true,
+        _ => false,
+    }
+}
+
+priv fn extract_meta(
+    op: clearnc_core.ir.ExpandedOp,
+    prog: clearnc_core.ir.ExpandedProgram,
+) -> OpMeta {
+    let tool = op_tool(op)
+    let hole_pts: Set<HoleKey> = Set.new()
+    let is_mill_flavor = prog.flavor == "mill_3axis"
+        || prog.flavor == "mill_5axis"
+        || prog.flavor == "mill_turn"
+
+    if is_mill_flavor && is_mill_hole_op(op.kind) {
+        let pts = clearnc_core.validator.resolve_op_points(op, prog)
+        for pt in pts {
+            let _ = hole_pts.insert(HoleKey {
+                x_c: quantize_centi(pt.0),
+                y_c: quantize_centi(pt.1),
+            })
+        }
+    }
+    if op.kind == "slot" {
+        if op.fields.get_view("_entry_pilot_xy") is .Some(v) {
+            if v.as_xy() is .Some(pt) {
+                let _ = hole_pts.insert(HoleKey {
+                    x_c: quantize_centi(pt.0),
+                    y_c: quantize_centi(pt.1),
+                })
+            }
+        }
+    }
+
+    let contours: Set<str> = Set.new()
+    if op.fields.get_view("contour") is .Some(cv) {
+        if cv.as_str() is .Some(nm) {
+            let _ = contours.insert(move nm)
+        }
+    }
+    if op.fields.get_view("boundary") is .Some(bv) {
+        if bv.as_str() is .Some(nm) {
+            let _ = contours.insert(move nm)
+        }
+    }
+    if op.fields.get_view("islands") is .Some(iv) {
+        match iv {
+            .List(items) => {
+                for it in items {
+                    if it.as_str() is .Some(nm) {
+                        let _ = contours.insert(move nm)
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if op.kind == "profile_outside" {
+        if op.fields.get_view("_mc_siblings") is .Some(sv) {
+            match sv {
+                .List(items) => {
+                    for it in items {
+                        if it.as_str() is .Some(nm) {
+                            let _ = contours.insert(move nm)
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let profile: Option<str> = match op.fields.get_view("profile") {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+    let side: Option<str> = match op.fields.get_view("side") {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+
+    let line_path_key: Option<LinePathKey> = match op.fields.get_view("path") {
+        .Some(pv) => match pv {
+            .LinePath { start_x, start_y, end_x, end_y } => {
+                let p1 = op.transform.apply_xy(start_x, start_y)
+                let p2 = op.transform.apply_xy(end_x, end_y)
+                .Some(LinePathKey {
+                    x1: quantize_centi(p1.0),
+                    y1: quantize_centi(p1.1),
+                    x2: quantize_centi(p2.0),
+                    y2: quantize_centi(p2.1),
+                })
+            }
+            _ => .None,
+        },
+        .None => .None,
+    }
+
+    let z_top_mm: Option<f64> = match op.fields.get_view("z_top") {
+        .Some(v) => v.as_f64(),
+        .None => .None,
+    }
+
+    let plane: Option<PlaneKey> = match op.work_plane {
+        .Some(wp) => .Some(PlaneKey {
+            a: quantize_centi(wp.tilt_a_deg),
+            b: quantize_centi(wp.tilt_b_deg),
+            c: quantize_centi(wp.rotate_c_deg),
+            ox: quantize_centi(wp.origin_mm.x),
+            oy: quantize_centi(wp.origin_mm.y),
+            oz: quantize_centi(wp.origin_mm.z),
+        }),
+        .None => .None,
+    }
+
+    OpMeta {
+        tool,
+        hole_pts,
+        plane,
+        contours,
+        profile,
+        side,
+        line_path_key,
+        z_top_mm,
+    }
+}
+
+priv fn sets_overlap_holes(a: Set<HoleKey>, b: Set<HoleKey>) -> bool {
+    if a.len() == 0 || b.len() == 0 { return false }
+    for item in a.items_view() {
+        if b.contains(item) { return true }
+    }
+    false
+}
+
+priv fn sets_overlap_str(a: Set<str>, b: Set<str>) -> bool {
+    if a.len() == 0 || b.len() == 0 { return false }
+    for item in a.items_view() {
+        if b.contains(item) { return true }
+    }
+    false
+}
+
+priv fn shares_hole(ma: OpMeta, mb: OpMeta) -> bool {
+    ma.plane == mb.plane && sets_overlap_holes(ma.hole_pts, mb.hole_pts)
+}
+
+priv fn is_lathe_od_op(kind: str, side: Option<str>) -> bool {
+    if kind == "turn_rough" || kind == "turn_finish" { return true }
+    if kind == "groove" || kind == "thread" || kind == "corner_break" {
+        return match side {
+            .Some(s) => s != "id",
+            .None => true,
+        }
+    }
+    false
+}
+
+priv fn is_lathe_id_or_axial_op(kind: str, side: Option<str>) -> bool {
+    let base = match kind {
+        "center_drill" | "drill" | "ream" | "tap" | "bore_rough" | "bore_finish" => true,
+        _ => false,
+    }
+    if base { return true }
+    if kind == "groove" || kind == "thread" || kind == "corner_break" {
+        return match side {
+            .Some(s) => s == "id",
+            .None => false,
+        }
+    }
+    false
+}
+
+priv fn has_dependency(
+    a: FlatOp,
+    ma: OpMeta,
+    b: FlatOp,
+    mb: OpMeta,
+    flavor: str,
+) -> bool {
+    // 1. Intra-instance macro / feature order.
+    if a.op.step_index == b.op.step_index
+        && a.op.transform.label == b.op.transform.label
+        && a.op.macro_trace == b.op.macro_trace
+    {
+        if !a.op.macro_trace.is_empty() {
+            return true
+        }
+        if shares_hole(ma, mb) {
+            return true
+        }
+        if sets_overlap_str(ma.contours, mb.contours) {
+            return true
+        }
+        if flavor == "lathe" || flavor == "mill_turn" {
+            return true
+        }
+    }
+
+    let is_mill_flavor = flavor == "mill_3axis" || flavor == "mill_5axis" || flavor == "mill_turn"
+    let is_lathe_flavor = flavor == "lathe" || flavor == "mill_turn"
+
+    if is_mill_flavor {
+        // 2a. Shared hole XY on same work plane (spot_drill -> drill -> tap).
+        if shares_hole(ma, mb) {
+            return true
+        }
+        // 2b. Shared named contour/boundary/island.
+        if sets_overlap_str(ma.contours, mb.contours) {
+            return true
+        }
+        // 2c. Shared transformed line path.
+        if ma.line_path_key is .Some(pa) {
+            if mb.line_path_key is .Some(pb) {
+                if pa == pb { return true }
+            }
+        }
+        // 2d. 3D roughing before surface finishing.
+        let a_rough = a.op.kind == "level_rough" || a.op.kind == "pocket"
+        let b_surf = b.op.kind == "surface_finish"
+            || b.op.kind == "sampled_surface"
+            || b.op.kind == "raw_toolpath"
+        if a_rough && b_surf {
+            return true
+        }
+        // 2e. Pocket / rough before pocket-floor hole starting below Z=0.
+        let a_pocket = a.op.kind == "pocket"
+            || a.op.kind == "rest_pocket"
+            || a.op.kind == "level_rough"
+        if a_pocket && mb.hole_pts.len() > 0 {
+            if mb.z_top_mm is .Some(zt) {
+                if zt < -1e-3 { return true }
+            }
+        }
+        // 2f. `rest_pocket` referencing `from_tool` must wait for earlier ops using `from_tool`.
+        if b.op.kind == "rest_pocket" {
+            if b.op.fields.get_view("from_tool") is .Some(ftv) {
+                if ftv.as_str() is .Some(ft) {
+                    if ma.tool is .Some(at) {
+                        if at == ft { return true }
+                    }
+                }
+            }
+        }
+    }
+
+    if is_lathe_flavor {
+        // 3a. Shared lathe profile.
+        if ma.profile is .Some(pa) {
+            if mb.profile is .Some(pb) {
+                if pa == pb { return true }
+            }
+        }
+        // 3b. OD ops preserve order.
+        if is_lathe_od_op(a.op.kind, ma.side) && is_lathe_od_op(b.op.kind, mb.side) {
+            return true
+        }
+        // 3c. ID & axial ops preserve order.
+        if is_lathe_id_or_axial_op(a.op.kind, ma.side)
+            && is_lathe_id_or_axial_op(b.op.kind, mb.side)
+        {
+            return true
+        }
+    }
+
+    false
+}
+
+priv fn remove_at_u64(mut v: Vec<u64>, idx: u64) -> u64 {
+    let val = v[idx]
+    let n = v.len()
+    let i = idx
+    while i + 1 < n {
+        v[i] = v[i + 1]
+        i += 1
+    }
+    v.truncate(n - 1)
+    val
+}
+
+priv fn schedule_block(
+    block_ops: [FlatOp],
+    prog: clearnc_core.ir.ExpandedProgram,
+    mut current_tool: Option<str>,
+) -> Vec<FlatOp> {
+    let m = block_ops.len()
+    if m <= 1 {
+        let out: Vec<FlatOp> = []
+        if m == 1 {
+            if op_tool(block_ops[0].op) is .Some(t) {
+                current_tool = .Some(move t)
+            }
+            out.push(block_ops[0].clone())
+        }
+        return out
+    }
+
+    let metas: Vec<OpMeta> = Vec.with_capacity(m)
+    let adj: Vec<Vec<u64>> = Vec.with_capacity(m)
+    let in_deg: Vec<u64> = Vec.with_capacity(m)
+    for i in 0..m {
+        metas.push(extract_meta(block_ops[i].op, prog))
+        adj.push([])
+        in_deg.push(0)
+    }
+
+    for i in 0..m {
+        let j = i + 1
+        while j < m {
+            if has_dependency(block_ops[i], metas[i], block_ops[j], metas[j], prog.flavor) {
+                adj[i].push(j)
+                in_deg[j] += 1
+            }
+            j += 1
+        }
+    }
+
+    let ready: Vec<u64> = []
+    for i in 0..m {
+        if in_deg[i] == 0 {
+            ready.push(i)
+        }
+    }
+
+    let out: Vec<FlatOp> = Vec.with_capacity(m)
+    while !ready.is_empty() {
+        ready.sort()
+        let chosen_pos: u64 = 0
+        if current_tool is .Some(cur) {
+            for pos in 0..ready.len() {
+                let idx = ready[pos]
+                if metas[idx].tool is .Some(t) {
+                    if t == cur {
+                        chosen_pos = pos
+                        break
+                    }
+                }
+            }
+        }
+
+        let u = remove_at_u64(mut ready, chosen_pos)
+        if metas[u].tool is .Some(t) {
+            current_tool = .Some(t.clone())
+        }
+        out.push(block_ops[u].clone())
+
+        for v in adj[u] {
+            in_deg[v] -= 1
+            if in_deg[v] == 0 {
+                ready.push(v)
+            }
+        }
+    }
+
+    // Defensive fallback (DAG edges satisfy i < j so cycles cannot occur).
+    if out.len() < m {
+        let scheduled_ids: Set<u64> = Set.new()
+        for f in out {
+            let _ = scheduled_ids.insert(f.orig_idx)
+        }
+        for f in block_ops {
+            if scheduled_ids.insert(f.orig_idx) {
+                out.push(f.clone())
+            }
+        }
+    }
+
+    out
+}
+
+priv fn optimize_setup_ops(
+    ops: [FlatOp],
+    prog: clearnc_core.ir.ExpandedProgram,
+) -> Vec<FlatOp> {
+    let chunks = split_at_barriers(ops)
+    let result: Vec<FlatOp> = Vec.with_capacity(ops.len())
+    let current_tool: Option<str> = .None
+
+    for chunk in move chunks {
+        match move chunk {
+            .Fixed { ops: group } => {
+                for fop in move group {
+                    if !is_non_tool_sync_op(fop.op.kind) {
+                        if op_tool(fop.op) is .Some(t) {
+                            current_tool = .Some(move t)
+                        }
+                    }
+                    result.push(move fop)
+                }
+            }
+            .Optimizable { ops: block_ops } => {
+                let scheduled = schedule_block(block_ops.view_of(), prog, mut current_tool)
+                result.append_move(move scheduled)
+            }
+        }
+    }
+
+    result
+}
+
+priv fn rebuild_steps(ops: [FlatOp]) -> Vec<clearnc_core.ir.ExpandedStep> {
+    let steps: Vec<clearnc_core.ir.ExpandedStep> = []
+    for fop in ops {
+        let fop_done = match fop.op.fields.get_view("_already_done") {
+            .Some(v) => v.as_bool() ?? false,
+            .None => false,
+        }
+        let n = steps.len()
+        let same = if n > 0 {
+            let last = steps[n - 1]
+            last.index == fop.op.step_index
+                && last.title == fop.op.step_title
+                && last.already_done == fop_done
+        } else {
+            false
+        }
+        if same {
+            steps[n - 1].ops.push(fop.op.clone())
+        } else {
+            let step_ops: Vec<clearnc_core.ir.ExpandedOp> = [fop.op.clone()]
+            let ord: Option<str> = if fop.step_strict { .Some("strict") } else { .None }
+            steps.push(clearnc_core.ir.ExpandedStep {
+                index: fop.op.step_index,
+                title: fop.op.step_title.clone(),
+                order: ord,
+                already_done: fop_done,
+                ops: move step_ops,
+                span: fop.op.span,
+            })
+        }
+    }
+    steps
+}
+
+/// Runs dependency-safe tool-change batching across all setups of `prog`.
+///
+/// When `optimize_tool_changes` is `false`, preserves exact original step/operation order
+/// (`policy: "strict"`). When `true`, batches operations within barrier-free regions unless
+/// overridden by `program.tool_order: strict` or `setup.safety.tool_order: strict`.
+pub fn optimize_program(
+    prog: clearnc_core.ir.ExpandedProgram,
+    optimize_tool_changes: bool,
+) -> (clearnc_core.ir.ExpandedProgram, OptimizationReport) {
+    let out = prog.clone()
+    let prog_default_batched = match prog.tool_order {
+        .Some(to) => to != "strict",
+        .None => true,
+    }
+
+    let total_before: u64 = 0
+    let total_after: u64 = 0
+    let total_reordered: u64 = 0
+    let any_batched = false
+
+    for s_idx in 0..out.setups.len() {
+        let declared_batched = match out.setups[s_idx].safety.get_view("tool_order") {
+            .Some(v) => match v.as_str() {
+                .Some("strict") => false,
+                .Some("batched") => true,
+                _ => prog_default_batched,
+            },
+            .None => prog_default_batched,
+        }
+        let setup_batched = if !optimize_tool_changes {
+            false
+        } else {
+            declared_batched
+        }
+
+        let flat = flatten_setup(out.setups[s_idx])
+        let before_tc = count_tool_changes(flat.view_of())
+
+        if setup_batched {
+            any_batched = true
+        }
+        let after_tc = if !setup_batched || flat.len() <= 1 {
+            before_tc
+        } else {
+            let scheduled = optimize_setup_ops(flat.view_of(), prog)
+            let after = count_tool_changes(scheduled.view_of())
+            for new_idx in 0..scheduled.len() {
+                if scheduled[new_idx].orig_idx != new_idx {
+                    total_reordered += 1
+                }
+            }
+            out.setups[s_idx].steps = rebuild_steps(scheduled.view_of())
+            after
+        }
+
+        total_before += before_tc
+        total_after += after_tc
+    }
+
+    let saved: u64 = if total_before >= total_after {
+        total_before - total_after
+    } else {
+        0
+    }
+    let policy: str = if any_batched { "batched" } else { "strict" }
+    let time_saved = (saved.to_f64() * TOOL_CHANGE_SECONDS * 100.0).round() / 100.0
+
+    let report = OptimizationReport {
+        policy,
+        tool_changes_before: total_before,
+        tool_changes_after: total_after,
+        tool_changes_saved: saved,
+        time_saved_seconds: time_saved,
+        reordered_ops: total_reordered,
+    }
+    (out, report)
+}

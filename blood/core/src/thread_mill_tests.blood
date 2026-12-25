@@ -1,0 +1,422 @@
+namespace clearnc_core.thread_mill
+
+priv fn approx(a: f64, b: f64, eps: f64) -> bool {
+    (a - b).abs() < eps
+}
+
+priv fn make_qty(v: f64, dim: clearnc_core.units.Dimension) -> clearnc_core.ir.EvalVal {
+    .Qty(clearnc_core.units.Quantity.new(v, dim))
+}
+
+priv fn make_base_move() -> clearnc_core.ir.Move {
+    clearnc_core.ir.Move {
+        setup_title: "Setup 1",
+        step_index: 1,
+        step_title: "Thread Mill",
+        op_kind: "thread_mill",
+        source_line: 10,
+        tool_name: .Some("tm6"),
+    }
+}
+
+test "parses ISO metric and unified inch specs" {
+    let .Some(m8) = parse_thread_mill_spec("M8x1.25") else { assert false; return }
+    assert approx(m8.major_dia_mm, 8.0, 1e-6)
+    assert approx(m8.pitch_mm, 1.25, 1e-6)
+    assert approx(m8.minor_dia_internal_mm, 8.0 - 1.082532 * 1.25, 1e-3)
+
+    let .Some(m10_tol) = parse_thread_mill_spec("M10x1.5-6H") else { assert false; return }
+    assert approx(m10_tol.major_dia_mm, 10.0, 1e-6)
+    assert approx(m10_tol.pitch_mm, 1.5, 1e-6)
+
+    let .Some(m10) = parse_thread_mill_spec("M10") else { assert false; return }
+    assert approx(m10.major_dia_mm, 10.0, 1e-6)
+    assert approx(m10.pitch_mm, 1.5, 1e-6)
+
+    let .Some(unc) = parse_thread_mill_spec("1/4-20 UNC") else { assert false; return }
+    assert approx(unc.major_dia_mm, 6.35, 1e-3)
+    assert approx(unc.pitch_mm, 1.27, 1e-3)
+
+    let .Some(unf) = parse_thread_mill_spec("#10-32 UNF") else { assert false; return }
+    assert approx(unf.major_dia_mm, 0.190 * 25.4, 1e-3)
+    assert approx(unf.pitch_mm, 25.4 / 32.0, 1e-3)
+
+    let .Some(bare_num) = parse_thread_mill_spec("10-24") else { assert false; return }
+    assert approx(bare_num.major_dia_mm, 0.190 * 25.4, 1e-3)
+    assert approx(bare_num.pitch_mm, 25.4 / 24.0, 1e-3)
+
+    let .Some(dec_in) = parse_thread_mill_spec("0.500-13 UNC") else { assert false; return }
+    assert approx(dec_in.major_dia_mm, 12.7, 1e-3)
+    assert approx(dec_in.pitch_mm, 25.4 / 13.0, 1e-3)
+
+    assert parse_thread_mill_spec("").is_none()
+    assert parse_thread_mill_spec("NOTATHREAD").is_none()
+}
+
+test "kinematics all directions exact" {
+    let rh_int_climb = thread_kinematics(.Inside, .Right, .Climb)
+    assert rh_int_climb.is_ccw
+    assert rh_int_climb.bottom_up
+    assert rh_int_climb.crc_code == "G41"
+    assert rh_int_climb.main_arc_kind == "arc_ccw"
+    assert rh_int_climb.lead_arc_kind == "arc_ccw"
+
+    let lh_int_climb = thread_kinematics(.Inside, .Left, .Climb)
+    assert lh_int_climb.is_ccw
+    assert !lh_int_climb.bottom_up
+    assert lh_int_climb.crc_code == "G41"
+
+    let rh_int_conv = thread_kinematics(.Inside, .Right, .Conventional)
+    assert !rh_int_conv.is_ccw
+    assert !rh_int_conv.bottom_up
+    assert rh_int_conv.crc_code == "G42"
+    assert rh_int_conv.main_arc_kind == "arc_cw"
+
+    let rh_ext_climb = thread_kinematics(.Outside, .Right, .Climb)
+    assert !rh_ext_climb.is_ccw
+    assert !rh_ext_climb.bottom_up
+    assert rh_ext_climb.crc_code == "G41"
+    assert rh_ext_climb.main_arc_kind == "arc_cw"
+    assert rh_ext_climb.lead_arc_kind == "arc_ccw"
+
+    let lh_ext_climb = thread_kinematics(.Outside, .Left, .Climb)
+    assert !lh_ext_climb.is_ccw
+    assert lh_ext_climb.bottom_up
+    assert lh_ext_climb.crc_code == "G41"
+
+    let rh_ext_conv = thread_kinematics(.Outside, .Right, .Conventional)
+    assert rh_ext_conv.is_ccw
+    assert rh_ext_conv.bottom_up
+    assert rh_ext_conv.crc_code == "G42"
+    assert rh_ext_conv.lead_arc_kind == "arc_cw"
+}
+
+test "inverse radius feed scaling exact" {
+    // M8x1.25 (R_cut = 4.0mm) with dia 6.0mm (R_tool = 3.0mm) -> R_orbit = 1.0mm -> scale = 0.25
+    let scale = centerline_feed_scale(.Inside, 4.0, 3.0, .Wear)
+    assert approx(scale, 0.25, 1e-6)
+    assert approx(240.0 * scale, 60.0, 1e-6)
+
+    // Controller mode does not pre-scale contour feed
+    let ctrl_scale = centerline_feed_scale(.Inside, 4.0, 3.0, .Controller)
+    assert approx(ctrl_scale, 1.0, 1e-6)
+
+    // External convex orbit speeds up centerline relative to periphery (clamped to 1.5)
+    let ext_scale = centerline_feed_scale(.Outside, 6.0, 3.0, .Cam)
+    assert approx(ext_scale, 1.5, 1e-6)
+}
+
+test "helical turn counts single vs multiform" {
+    // 14mm depth, 1.25mm pitch -> ceil(14/1.25) = 12 pitches
+    assert effective_helical_turns(14.0, 1.25, 1) == 12
+    assert effective_helical_turns(14.0, 1.25, 12) == 1
+    assert effective_helical_turns(14.0, 1.25, 16) == 1
+    assert effective_helical_turns(14.0, 1.25, 6) == 7
+    assert effective_helical_turns(0.0, 1.25, 1) == 1
+}
+
+test "field parsers, teeth, passes, and radial schedule" {
+    assert parse_thread_side(.None) == .Ok(.Inside)
+    assert parse_thread_side(.Some(.Str("od"))) == .Ok(.Outside)
+    assert parse_thread_side(.Some(.Str("bad"))).is_err()
+
+    assert parse_thread_hand(.None) == .Ok(.Right)
+    assert parse_thread_hand(.Some(.Ident("LH"))) == .Ok(.Left)
+    assert parse_thread_hand(.Some(.Str("weird"))).is_err()
+
+    assert parse_thread_direction(.None) == .Ok(.Climb)
+    assert parse_thread_direction(.Some(.Str("conv"))) == .Ok(.Conventional)
+    assert parse_thread_direction(.Some(.Str("down"))).is_err()
+
+    let tool: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    assert resolve_effective_teeth(tool, 1.25) == 1
+    tool.insert("flute_len", make_qty(10.0, .Length))
+    assert resolve_effective_teeth(tool, 1.25) == 8
+    tool.insert("teeth", make_qty(3.0, .Count))
+    assert resolve_effective_teeth(tool, 1.25) == 3
+
+    assert resolve_default_passes("6061 Aluminum") == 1
+    assert resolve_default_passes("316L Stainless Steel") == 2
+    assert resolve_default_passes("Ti-6Al-4V Titanium") == 3
+
+    let s2 = radial_pass_schedule(2, true)
+    assert s2.len() == 3
+    assert approx(s2[0].0, 0.65, 1e-6) && !s2[0].1
+    assert approx(s2[1].0, 1.0, 1e-6) && !s2[1].1
+    assert approx(s2[2].0, 1.0, 1e-6) && s2[2].1
+
+    let s4 = radial_pass_schedule(4, false)
+    assert s4.len() == 4
+    assert approx(s4[0].0, 0.5, 1e-6)
+    assert approx(s4[3].0, 1.0, 1e-6)
+}
+
+test "physics windows and evaluate_thread_mill_physics" {
+    let vc_al = thread_mill_vc_window("Aluminum Alloy", false)
+    assert approx(vc_al.0, 120.0, 1e-6) && approx(vc_al.1, 350.0, 1e-6)
+
+    let vc_ss_flood = thread_mill_vc_window("Stainless Steel", false)
+    let vc_ss_tsc = thread_mill_vc_window("Stainless Steel", true)
+    assert vc_ss_tsc.1 > vc_ss_flood.1
+
+    let fz_ti = thread_mill_fz_window("Titanium Alloy (Ti-6Al-4V)", 8.0)
+    assert approx(fz_ti.0, 0.010, 1e-6) && approx(fz_ti.1, 0.035, 1e-6)
+
+    let op = clearnc_core.ir.ExpandedOp { kind: "thread_mill" }
+    op.fields.insert("spec", .Str("M8x1.25"))
+    op.fields.insert("z_top", make_qty(0.0, .Length))
+    op.fields.insert("depth", make_qty(10.0, .Length))
+    op.fields.insert("comp_mode", .Str("wear"))
+
+    let tool: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    tool.insert("dia", make_qty(6.0, .Diameter))
+    tool.insert("teeth", make_qty(1.0, .Count))
+
+    let phys = evaluate_thread_mill_physics(op, .Some(tool), "304 Stainless")
+    assert phys.passes == 2
+    assert phys.teeth == 1
+    assert phys.turns_per_pass == 8
+    assert approx(phys.centerline_feed_scale, 0.25, 1e-6)
+    assert approx(phys.effective_neck_dia_mm, 6.0 * 0.72, 1e-6)
+    assert phys.ae_mm > 0.15
+}
+
+test "compile internal thread mill wear and controller CRC" {
+    let prog = clearnc_core.ir.ExpandedProgram.empty()
+    prog.material = "6061 Aluminum"
+
+    let tool: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    tool.insert("dia", make_qty(6.0, .Diameter))
+    tool.insert("teeth", make_qty(1.0, .Count))
+
+    let op = clearnc_core.ir.ExpandedOp { kind: "thread_mill" }
+    op.fields.insert("spec", .Str("M8x1.25"))
+    op.fields.insert("z_top", make_qty(0.0, .Length))
+    op.fields.insert("depth", make_qty(5.0, .Length))
+    op.fields.insert("comp_mode", .Str("wear"))
+    op.fields.insert("passes", make_qty(2.0, .Count))
+    op.fields.insert("spring_pass", .Bool(true))
+    op.fields.insert("at", .List([
+        .Tuple([make_qty(10.0, .Length), make_qty(20.0, .Length)]),
+        .Tuple([make_qty(30.0, .Length), make_qty(20.0, .Length)]),
+    ]))
+
+    let moves: Vec<clearnc_core.ir.Move> = []
+    compile_thread_mill_op(mut moves, make_base_move(), op, prog, tool, 25.0, 2.0, 240.0)
+    assert moves.len() > 20
+
+    let g41_count: u64 = 0
+    let g40_count: u64 = 0
+    let helix_count: u64 = 0
+    let min_z: f64 = 100.0
+    for mv in moves {
+        if mv.meta.crc == .Some("G41") { g41_count += 1 }
+        if mv.meta.crc == .Some("G40") { g40_count += 1 }
+        if mv.meta.extra_bool.get_view("thread_mill_helix") is .Some(true) {
+            helix_count += 1
+            assert mv.kind == "arc_ccw"
+            assert mv.meta.force_xy
+        }
+        if mv.z is .Some(z) {
+            if z < min_z { min_z = z }
+        }
+    }
+    // 2 holes * (2 passes + 1 spring pass) = 6 CRC activations and cancellations
+    assert g41_count == 6
+    assert g40_count == 6
+    // 5.0 / 1.25 = 4 turns per pass * 6 passes = 24 helical turns
+    assert helix_count == 24
+    // Lowest Z never drops below z_bot = -5.0
+    assert min_z >= -5.001
+
+    // Controller mode + low hop between holes
+    op.fields.insert("comp_mode", .Str("controller"))
+    op.fields.insert("passes", make_qty(1.0, .Count))
+    op.fields.insert("spring_pass", .Bool(false))
+    let ctrl_moves: Vec<clearnc_core.ir.Move> = []
+    let pts: [(f64, f64); 2] = [(10.0, 20.0), (30.0, 20.0)]
+    let hops: [bool; 1] = [true]
+    compile_thread_mill_op_with_points(
+        mut ctrl_moves,
+        make_base_move(),
+        op,
+        prog,
+        tool,
+        pts,
+        hops,
+        25.0,
+        2.0,
+        240.0,
+    )
+    let retract_count: u64 = 0
+    for mv in ctrl_moves {
+        if mv.kind == "rapid" && mv.z == .Some(25.0) {
+            retract_count += 1
+        }
+    }
+    // Initial retract + final retract only (skipped mid-hop retract because low_hop_flags[0] == true)
+    assert retract_count == 2
+}
+
+test "compile external thread mill boss with CRC" {
+    let prog = clearnc_core.ir.ExpandedProgram.empty()
+    prog.material = "6061 Aluminum"
+
+    let tool: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    tool.insert("dia", make_qty(10.0, .Diameter))
+    tool.insert("teeth", make_qty(6.0, .Count))
+
+    let op = clearnc_core.ir.ExpandedOp { kind: "thread_mill" }
+    op.fields.insert("spec", .Str("M12x1.75"))
+    op.fields.insert("side", .Str("outside"))
+    op.fields.insert("z_top", make_qty(0.0, .Length))
+    op.fields.insert("depth", make_qty(10.0, .Length))
+    op.fields.insert("comp_mode", .Str("wear"))
+
+    let moves: Vec<clearnc_core.ir.Move> = []
+    let pts: [(f64, f64); 1] = [(0.0, 0.0)]
+    let hops: Vec<bool> = []
+    compile_thread_mill_op_with_points(
+        mut moves,
+        make_base_move(),
+        op,
+        prog,
+        tool,
+        pts,
+        hops.view_of(),
+        25.0,
+        2.0,
+        200.0,
+    )
+
+    let main_cw: u64 = 0
+    let lead_ccw: u64 = 0
+    let g41: u64 = 0
+    let g40: u64 = 0
+    for mv in moves {
+        if mv.meta.extra_bool.get_view("thread_mill_helix") is .Some(true) {
+            assert mv.kind == "arc_cw"
+            main_cw += 1
+        }
+        if mv.meta.extra_bool.get_view("arc_lead_in") is .Some(true)
+            || mv.meta.extra_bool.get_view("arc_lead_out") is .Some(true)
+        {
+            assert mv.kind == "arc_ccw"
+            lead_ccw += 1
+        }
+        if mv.meta.crc == .Some("G41") { g41 += 1 }
+        if mv.meta.crc == .Some("G40") { g40 += 1 }
+    }
+    // ceil(10 / 1.75) = 6, teeth = 6 -> 1 full helical turn
+    assert main_cw == 1
+    assert lead_ccw == 2
+    assert g41 == 1
+    assert g40 == 1
+}
+
+test "validate_thread_mill_op catches safety errors and warnings" {
+    let prog = clearnc_core.ir.ExpandedProgram.empty()
+    prog.material = "316 Stainless Steel"
+
+    let tool: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    tool.insert("dia", make_qty(5.8, .Diameter))
+    tool.insert("pitch", make_qty(1.25, .Length))
+    tool.insert("teeth", make_qty(1.0, .Count))
+
+    let op = clearnc_core.ir.ExpandedOp { kind: "thread_mill" }
+    op.fields.insert("spec", .Str("M8x1.25"))
+    op.fields.insert("passes", make_qty(1.0, .Count))
+
+    let drilled: Map<(i64, i64), (f64, f64, f64)> = Map.new()
+    let pockets: Map<(i64, i64), (f64, f64)> = Map.new()
+    // Valid pilot for M8x1.25 is ~6.8mm, depth 12mm
+    drilled.insert((1000, 2000), (6.8, 12.0, 0.0))
+
+    let rep_ok = clearnc_core.diagnostics.ValidationReport.new()
+    validate_thread_mill_op(
+        op,
+        prog,
+        "tm_m8",
+        tool,
+        [(10.0, 20.0)],
+        0.0,
+        10.0,
+        drilled,
+        pockets,
+        "Setup 1",
+        "Thread",
+        mut rep_ok,
+    )
+    assert rep_ok.ok()
+    // Single pass in stainless triggers CNC-M14 warning
+    assert rep_ok.warning_count() == 1
+    assert rep_ok.diagnostics[0].rule == "thread_mill_single_pass_hard_alloy"
+
+    // Blind thread depth > pilot depth -> CNC-M03 error with DiagnosticLocation
+    let rep_depth = clearnc_core.diagnostics.ValidationReport.new()
+    validate_thread_mill_op(
+        op,
+        prog,
+        "tm_m8",
+        tool,
+        [(10.0, 20.0)],
+        0.0,
+        15.0,
+        drilled,
+        pockets,
+        "Setup 1",
+        "Thread",
+        mut rep_depth,
+    )
+    assert !rep_depth.ok()
+    assert rep_depth.diagnostics[0].code == "CNC-M03"
+    assert rep_depth.diagnostics[0].location.is_some()
+
+    // Missing pilot hole -> mill_hole_sequence error
+    let rep_missing = clearnc_core.diagnostics.ValidationReport.new()
+    validate_thread_mill_op(
+        op,
+        prog,
+        "tm_m8",
+        tool,
+        [(50.0, 50.0)],
+        0.0,
+        10.0,
+        drilled,
+        pockets,
+        "Setup 1",
+        "Thread",
+        mut rep_missing,
+    )
+    assert !rep_missing.ok()
+    assert rep_missing.diagnostics[0].rule == "mill_hole_sequence"
+
+    // Cutter diameter >= minor diameter + multi-form pitch mismatch
+    let big_tool: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    big_tool.insert("dia", make_qty(7.0, .Diameter))
+    big_tool.insert("pitch", make_qty(1.5, .Length))
+    big_tool.insert("teeth", make_qty(4.0, .Count))
+    let rep_crash = clearnc_core.diagnostics.ValidationReport.new()
+    validate_thread_mill_op(
+        op,
+        prog,
+        "tm_big",
+        big_tool,
+        [(10.0, 20.0)],
+        0.0,
+        10.0,
+        drilled,
+        pockets,
+        "Setup 1",
+        "Thread",
+        mut rep_crash,
+    )
+    let has_dia_err: bool = false
+    let has_pitch_err: bool = false
+    for d in rep_crash.diagnostics {
+        if d.rule == "thread_mill_dia_exceeds_minor" { has_dia_err = true }
+        if d.rule == "thread_mill_pitch_mismatch" { has_pitch_err = true }
+    }
+    assert has_dia_err
+    assert has_pitch_err
+}

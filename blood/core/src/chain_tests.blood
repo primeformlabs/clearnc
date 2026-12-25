@@ -1,0 +1,225 @@
+namespace clearnc_core.chain
+
+priv fn op1_lathe_source() -> str {
+    """
+    clearnc v1
+    program "Op1_Turned_Hub" {
+      flavor: lathe
+      units: metric
+      material: "6061-T6 Aluminum"
+    }
+    stock { form: round_bar, dia: 50mm, stick_out: 70mm }
+    tools {
+      tool od1 { type: od_turn, nose_rad: 0.4mm, hand: right }
+      tool d12 { type: twist_drill, dia: 12mm }
+    }
+    profile hub_od (side: od) {
+      start dia 0mm,  z 0mm
+      line  dia 30mm, z 0mm
+      line  dia 30mm, z -20mm
+      line  dia 46mm, z -20mm
+      line  dia 46mm, z -50mm
+    }
+    setup "Op 1 Turning" {
+      datum { work_offset: G54 }
+      safety { safe_index: (dia 120mm, z 40mm), clearance_rad: 2mm, clearance_z: 2mm, max_spindle: 3000 rpm }
+      step "Turn Hub" {
+        turn_rough { tool: od1, profile: hub_od, doc: 2mm, leave_dia: 0.4mm, leave_z: 0.1mm, speed: 250 m/min, feed: 0.25 mm/rev }
+        turn_finish { tool: od1, profile: hub_od, speed: 300 m/min, feed: 0.12 mm/rev }
+        drill { tool: d12, depth: 50mm, peck: 5mm, speed: 1800 rpm, feed: 0.15 mm/rev }
+      }
+    }
+    """
+}
+
+priv fn op2_mill3_matching_source() -> str {
+    """
+    clearnc v1
+    program "Op2_Mill_Flats" {
+      flavor: mill_3axis
+      units: metric
+      material: "6061-T6 Aluminum"
+    }
+    profile expected_od (side: od) {
+      start dia 0mm,  z 0mm
+      line  dia 30mm, z 0mm
+      line  dia 30mm, z -20mm
+      line  dia 46mm, z -20mm
+      line  dia 46mm, z -50mm
+    }
+    stock {
+      form: revolved
+      profile: expected_od
+      pre_bore: 12mm
+      axis: x
+      size: (50mm, 46mm, 46mm)
+    }
+    tools {
+      tool em10 { type: flat_end_mill, dia: 10mm, flutes: 3, flute_len: 25mm, reach: 35mm }
+    }
+    setup "Op 2 Milling" {
+      datum { work_offset: G54 }
+      safety { retract_z: 25mm, clearance_z: 2mm }
+      step "Mill Wrench Slot" {
+        slot { tool: em10, from: (10mm, 0mm), to: (35mm, 0mm), width: 10mm, z_top: 0mm, z_bottom: -4mm, step_down: 2mm, speed: 6000 rpm, feed: 900 mm/min }
+      }
+    }
+    """
+}
+
+priv fn op2_mill3_mismatched_source() -> str {
+    """
+    clearnc v1
+    program "Op2_Mill_Wrong_Blank" {
+      flavor: mill_3axis
+      units: metric
+      material: "6061-T6 Aluminum"
+    }
+    profile wrong_od (side: od) {
+      start dia 0mm,  z 0mm
+      line  dia 20mm, z 0mm
+      line  dia 20mm, z -20mm
+      line  dia 38mm, z -20mm
+      line  dia 38mm, z -60mm
+    }
+    stock {
+      form: revolved
+      profile: wrong_od
+      pre_bore: 12mm
+      axis: x
+      size: (60mm, 38mm, 38mm)
+    }
+    tools {
+      tool em10 { type: flat_end_mill, dia: 10mm, flutes: 3, flute_len: 25mm, reach: 35mm }
+    }
+    setup "Op 2 Milling" {
+      datum { work_offset: G54 }
+      safety { retract_z: 25mm, clearance_z: 2mm }
+      step "Mill Slot" {
+        slot { tool: em10, from: (10mm, 0mm), to: (35mm, 0mm), width: 10mm, z_top: 0mm, z_bottom: -4mm, step_down: 2mm, speed: 6000 rpm, feed: 900 mm/min }
+      }
+    }
+    """
+}
+
+test "RevolvedBlankSpec from_lathe_bins trims parted stub and supports flip and axis orientation" {
+    // Bins: stub at -60..-45, parted gap at -40, finished part at -35..0
+    let z_bins: [f64; 9] = [-60.0, -50.0, -45.0, -40.0, -35.0, -25.0, -15.0, -5.0, 0.0]
+    let od_r: [f64; 9]   = [ 25.0,  25.0,  25.0,   0.0,  20.0,  20.0,  15.0, 15.0, 15.0]
+    let id_r: [f64; 9]   = [  0.0,   0.0,   0.0,   0.0,   5.0,   5.0,   5.0,  5.0,  5.0]
+
+    let .Some(blank) = RevolvedBlankSpec.from_lathe_bins(z_bins, od_r, id_r, "x", .Some("Op1")) else {
+        assert false
+        return
+    }
+    assert (blank.max_od_mm - 40.0).abs() < 0.2
+    assert blank.length_mm > 35.0
+
+    let (or0, ir0) = blank.radii_at_u(1.0)
+    let (or1, _) = blank.radii_at_u(blank.length_mm - 1.0)
+    assert or0 > or1
+    assert (ir0 - 5.0).abs() < 0.2
+
+    let flipped = blank.flipped_axial()
+    let (f0, _) = flipped.radii_at_u(1.0)
+    let (f1, _) = flipped.radii_at_u(flipped.length_mm - 1.0)
+    assert f1 > f0
+
+    let y_blank = blank.with_axis("y")
+    let (sx, sy, sz) = y_blank.bounding_box_dims()
+    assert (sx - blank.max_od_mm).abs() < 1e-6
+    assert (sy - blank.length_mm).abs() < 1e-6
+    assert (sz - blank.max_od_mm).abs() < 1e-6
+}
+
+test "compile_and_simulate_chain Op1 Lathe -> Op2 Mill3 matching revolved stock succeeds" {
+    let req = ChainRequest {
+        stages: [
+            ChainStageInput {
+                id: .Some("op1_lathe"),
+                title: .Some("Op 1 Turning"),
+                source: op1_lathe_source(),
+            },
+            ChainStageInput {
+                id: .Some("op2_mill"),
+                title: .Some("Op 2 Milling"),
+                source: op2_mill3_matching_source(),
+                controller: .Some("mitsubishi_m80"),
+            },
+        ],
+    }
+
+    let res = compile_and_simulate_chain(req)
+    assert res.ok
+    assert res.handoff_ok
+    assert res.stages.len() == 2
+    assert res.handoff_checks.len() == 1
+    assert res.handoff_checks[0].matched
+    assert res.total_cycle_seconds > 0.0
+    assert res.stages[0].finished_revolved_stock.is_some()
+    assert res.stages[1].carried_upstream_stock.is_some()
+    assert res.stages[1].setup_nc.contains("setup_1")
+}
+
+test "compile_and_simulate_chain detects stock mismatch and emits CNC-CHAIN01 warning" {
+    let req = ChainRequest {
+        stages: [
+            ChainStageInput {
+                id: .Some("op1_lathe"),
+                source: op1_lathe_source(),
+            },
+            ChainStageInput {
+                id: .Some("op2_mill_bad"),
+                source: op2_mill3_mismatched_source(),
+                controller: .Some("fanuc_mill"),
+                handoff: .Some(ChainHandoffOptions {
+                    axis: .Some("x"),
+                    match_tolerance_mm: .Some(0.25),
+                }),
+            },
+        ],
+    }
+
+    let res = compile_and_simulate_chain(req)
+    assert res.ok
+    assert !res.handoff_ok
+    assert res.handoff_checks.len() == 1
+    assert !res.handoff_checks[0].matched
+    assert res.handoff_checks[0].length_deviation_mm > 5.0
+    assert res.handoff_checks[0].max_od_deviation_mm > 5.0
+
+    let has_chain01 = for d in res.stages[1].validation.diagnostics {
+        if d.code == "CNC-CHAIN01" { break true }
+    } else {
+        false
+    }
+    assert has_chain01
+}
+
+test "compile_and_simulate_chain applies flip_axial and axis handoff alignment" {
+    let req = ChainRequest {
+        stages: [
+            ChainStageInput {
+                id: .Some("op1"),
+                source: op1_lathe_source(),
+            },
+            ChainStageInput {
+                id: .Some("op2"),
+                source: op2_mill3_matching_source(),
+                controller: .Some("haas_vf2"),
+                handoff: .Some(ChainHandoffOptions {
+                    axis: .Some("y"),
+                    flip_axial: .Some(true),
+                    use_upstream_stock: .Some(true),
+                }),
+            },
+        ],
+    }
+
+    let res = compile_and_simulate_chain(req)
+    assert res.ok
+    // Flipping an asymmetric stepped shaft end-for-end mismatches the unflipped expected profile!
+    assert !res.handoff_ok
+    let .Some(carried) = res.stages[1].carried_upstream_stock else { assert false; return }
+    assert carried.axis == "y"
+}

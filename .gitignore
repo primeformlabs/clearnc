@@ -9,3 +9,5 @@ mobile/capacitor/android/
 mobile/capacitor/ios/
 mobile/capacitor/*.keystore
 mobile/capacitor/*.jks
+blood/.blood/
+blood/target/

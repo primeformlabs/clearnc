@@ -1,0 +1,644 @@
+namespace clearnc_core.inprocess_probe
+
+priv fn approx(a: f64, b: f64, eps: f64) -> bool {
+    (a - b).abs() < eps
+}
+
+priv fn make_qty(v: f64, dim: clearnc_core.units.Dimension) -> clearnc_core.ir.EvalVal {
+    .Qty(clearnc_core.units.Quantity.new(v, dim))
+}
+
+priv fn make_circle_contour(name: str, cx: f64, cy: f64, dia: f64) -> clearnc_core.ir.EvaluatedContour {
+    let fields: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    fields.insert("center", .Tuple([make_qty(cx, .Length), make_qty(cy, .Length)]))
+    fields.insert("dia", make_qty(dia, .Diameter))
+    clearnc_core.ir.EvaluatedContour {
+        name: name.clone(),
+        items: [clearnc_core.ir.EvaluatedContourItem { kind: "circle", fields }],
+    }
+}
+
+priv fn make_rect_contour(name: str, cx: f64, cy: f64, w: f64, h: f64) -> clearnc_core.ir.EvaluatedContour {
+    let fields: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    fields.insert("center", .Tuple([make_qty(cx, .Length), make_qty(cy, .Length)]))
+    fields.insert("size", .Tuple([make_qty(w, .Length), make_qty(h, .Length)]))
+    clearnc_core.ir.EvaluatedContour {
+        name: name.clone(),
+        items: [clearnc_core.ir.EvaluatedContourItem { kind: "rect", fields }],
+    }
+}
+
+priv fn lines_contain(lines: [str], needle: str) -> bool {
+    for l in lines {
+        if l.contains(needle) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn make_sample_program() -> clearnc_core.ir.ExpandedProgram {
+    let prog = clearnc_core.ir.ExpandedProgram.empty()
+
+    let em_fields: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    em_fields.insert("type", .Str("end_mill"))
+    em_fields.insert("dia", make_qty(10.0, .Diameter))
+    em_fields.insert("comp_mode", .Str("wear"))
+    em_fields.insert("speed", make_qty(8000.0, .SpindleSpeed))
+    prog.tools.insert("em10", clearnc_core.ir.ToolDef { name: "em10", fields: em_fields })
+
+    let probe_fields: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    probe_fields.insert("type", .Str("touch_probe"))
+    probe_fields.insert("dia", make_qty(6.0, .Diameter))
+    prog.tools.insert("probe1", clearnc_core.ir.ToolDef { name: "probe1", fields: probe_fields })
+
+    prog.tools_declared = ["em10", "probe1"]
+    prog.contours.insert("bearing_bore", make_circle_contour("bearing_bore", 50.0, 30.0, 28.0))
+    prog.contours.insert("left_slot", make_rect_contour("left_slot", 20.0, 10.0, 40.0, 12.0))
+    prog
+}
+
+priv fn make_crc_finish_moves() -> Vec<clearnc_core.ir.Move> {
+    let m0 = clearnc_core.ir.Move { kind: "rapid", x: .Some(50.0), y: .Some(30.0), z: .Some(2.0) }
+    let m1 = clearnc_core.ir.Move {
+        kind: "linear",
+        x: .Some(55.0),
+        y: .Some(30.0),
+        z: .Some(-8.0),
+        feed: .Some(300.0),
+        feed_mode: .Some("mm_min"),
+        meta: clearnc_core.ir.MoveMeta { crc: .Some("G41"), comp_mode: .Some("wear") },
+    }
+    m1.meta.extra_str.insert("cad", "cut")
+    let m2 = clearnc_core.ir.Move {
+        kind: "arc_ccw",
+        x: .Some(55.0),
+        y: .Some(30.0),
+        i: .Some(-5.0),
+        j: .Some(0.0),
+        feed: .Some(300.0),
+        feed_mode: .Some("mm_min"),
+    }
+    let m3 = clearnc_core.ir.Move {
+        kind: "linear",
+        x: .Some(50.0),
+        y: .Some(30.0),
+        z: .Some(-8.0),
+        feed: .Some(300.0),
+        feed_mode: .Some("mm_min"),
+        meta: clearnc_core.ir.MoveMeta { crc: .Some("G40"), comp_mode: .Some("wear") },
+    }
+    [m0, m1, m2, m3]
+}
+
+test "ProbeFeatureKind and ProbeAxis dialect codes" {
+    assert ProbeFeatureKind.parse("bore") == .Some(.Bore)
+    assert ProbeFeatureKind.parse("spigot") == .Some(.Boss)
+    assert ProbeFeatureKind.parse("groove") == .Some(.Slot)
+    assert ProbeFeatureKind.parse("rib") == .Some(.Web)
+    assert ProbeFeatureKind.parse("unknown").is_none()
+
+    assert ProbeFeatureKind.Bore.is_internal()
+    assert ProbeFeatureKind.Pocket.is_internal()
+    assert ProbeFeatureKind.Slot.is_internal()
+    assert !ProbeFeatureKind.Boss.is_internal()
+    assert !ProbeFeatureKind.Web.is_internal()
+
+    assert ProbeFeatureKind.Bore.renishaw_p_code() == 9814
+    assert ProbeFeatureKind.Boss.renishaw_p_code() == 9814
+    assert ProbeFeatureKind.Pocket.renishaw_p_code() == 9812
+    assert ProbeFeatureKind.Web.renishaw_p_code() == 9812
+
+    assert ProbeFeatureKind.Bore.siemens_mvar() == 101
+    assert ProbeFeatureKind.Boss.siemens_mvar() == 102
+    assert ProbeFeatureKind.Slot.siemens_mvar() == 103
+    assert ProbeFeatureKind.Web.siemens_mvar() == 104
+
+    assert ProbeFeatureKind.Bore.okuma_pmod(.Diameter) == 1
+    assert ProbeFeatureKind.Boss.okuma_pmod(.Diameter) == 2
+    assert ProbeFeatureKind.Slot.okuma_pmod(.X) == 3
+    assert ProbeFeatureKind.Slot.okuma_pmod(.Y) == 4
+    assert ProbeFeatureKind.Web.okuma_pmod(.X) == 5
+    assert ProbeFeatureKind.Web.okuma_pmod(.Y) == 6
+
+    assert ProbeAxis.parse_str("X") == .X
+    assert ProbeAxis.parse_str("y") == .Y
+    assert ProbeAxis.parse_str("d") == .Diameter
+}
+
+test "inline probe config extraction and error checks" {
+    let op_none = clearnc_core.ir.ExpandedOp { kind: "profile_inside" }
+    assert !has_inline_probe(op_none)
+    assert extract_inline_probe_config(op_none).is_none()
+
+    let op_false = clearnc_core.ir.ExpandedOp { kind: "profile_inside" }
+    op_false.fields.insert("verify_size", .Bool(false))
+    assert !has_inline_probe(op_false)
+    assert extract_inline_probe_config(op_false).is_none()
+
+    let op_bool = clearnc_core.ir.ExpandedOp { kind: "profile_inside" }
+    op_bool.fields.insert("in_process_probe", .Bool(true))
+    assert has_inline_probe(op_bool)
+    let .Some(.Ok(cfg_b)) = extract_inline_probe_config(op_bool) else { assert false; return }
+    assert approx(cfg_b.tol_mm, DEFAULT_TOL_MM, 1e-9)
+    assert approx(cfg_b.max_adjust_mm, DEFAULT_MIN_MAX_ADJUST_MM, 1e-9)
+    assert cfg_b.recut
+
+    let op_qty = clearnc_core.ir.ExpandedOp { kind: "profile_inside" }
+    op_qty.fields.insert("verify_size", make_qty(0.025, .Length))
+    let .Some(.Ok(cfg_q)) = extract_inline_probe_config(op_qty) else { assert false; return }
+    assert approx(cfg_q.tol_mm, 0.025, 1e-9)
+    assert approx(cfg_q.max_adjust_mm, 0.075, 1e-9)
+
+    let kw: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    kw.insert("tol", make_qty(0.010, .Length))
+    kw.insert("max_adjust", make_qty(0.040, .Length))
+    kw.insert("recut", .Bool(false))
+    kw.insert("z_depth", make_qty(-4.5, .Length))
+    kw.insert("axis", .Str("y"))
+    kw.insert("feature", .Str("slot"))
+    kw.insert("manual_note", .Str("Use bore gauge"))
+    let op_rec = clearnc_core.ir.ExpandedOp { kind: "pocket" }
+    op_rec.fields.insert("verify_size", .Call { name: "record", args: [], kwargs: kw })
+    let .Some(.Ok(cfg_r)) = extract_inline_probe_config(op_rec) else { assert false; return }
+    assert approx(cfg_r.tol_mm, 0.010, 1e-9)
+    assert approx(cfg_r.max_adjust_mm, 0.040, 1e-9)
+    assert !cfg_r.recut
+    assert cfg_r.z_depth_mm == .Some(-4.5)
+    assert cfg_r.axis == .Some("y")
+    assert cfg_r.manual_note == .Some("Use bore gauge")
+
+    // Unknown key rejected
+    let bad_kw: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    bad_kw.insert("bogus", .Bool(true))
+    let op_bad = clearnc_core.ir.ExpandedOp { kind: "pocket" }
+    op_bad.fields.insert("verify_size", .Call { name: "record", args: [], kwargs: bad_kw })
+    assert extract_inline_probe_config(op_bad) is .Some(.Err(_))
+}
+
+test "find_default_probe_tool and infer_feature_from_contour" {
+    let prog = make_sample_program()
+    assert find_default_probe_tool(prog) == .Some("probe1")
+
+    let empty_prog = clearnc_core.ir.ExpandedProgram.empty()
+    assert find_default_probe_tool(empty_prog).is_none()
+
+    let bore_c = make_circle_contour("b1", 10.0, 20.0, 25.0)
+    let xform = clearnc_core.ir.Transform2D { tx: 5.0, ty: -3.0 }
+    let .Some(fb) = infer_feature_from_contour(bore_c, xform, true, .None, .None, .None) else {
+        assert false
+        return
+    }
+    assert fb.feature == .Bore
+    assert fb.axis == .Diameter
+    assert approx(fb.center_xy.0, 15.0, 1e-6) && approx(fb.center_xy.1, 17.0, 1e-6)
+    assert approx(fb.nominal_mm, 25.0, 1e-6)
+
+    let slot_c = make_rect_contour("s1", 0.0, 0.0, 40.0, 12.0)
+    let .Some(fs) = infer_feature_from_contour(
+        slot_c,
+        clearnc_core.ir.Transform2D.identity(),
+        true,
+        .None,
+        .None,
+        .None,
+    ) else { assert false; return }
+    assert fs.feature == .Slot
+    // Narrower dimension (12mm along Y) auto-selected
+    assert fs.axis == .Y
+    assert approx(fs.nominal_mm, 12.0, 1e-6)
+
+    // External web with explicit axis override X
+    let .Some(fw) = infer_feature_from_contour(
+        slot_c,
+        clearnc_core.ir.Transform2D.identity(),
+        false,
+        .None,
+        .Some("x"),
+        .None,
+    ) else { assert false; return }
+    assert fw.feature == .Web
+    assert fw.axis == .X
+    assert approx(fw.nominal_mm, 40.0, 1e-6)
+
+    // Polygon contour inference
+    let poly_fields: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    poly_fields.insert("points", .List([
+        .Tuple([make_qty(0.0, .Length), make_qty(0.0, .Length)]),
+        .Tuple([make_qty(20.0, .Length), make_qty(0.0, .Length)]),
+        .Tuple([make_qty(20.0, .Length), make_qty(20.0, .Length)]),
+        .Tuple([make_qty(0.0, .Length), make_qty(20.0, .Length)]),
+    ]))
+    let poly_c = clearnc_core.ir.EvaluatedContour {
+        name: "sq",
+        items: [clearnc_core.ir.EvaluatedContourItem { kind: "polygon", fields: poly_fields }],
+    }
+    let .Some(fp) = infer_feature_from_contour(
+        poly_c,
+        clearnc_core.ir.Transform2D.identity(),
+        true,
+        .None,
+        .None,
+        .None,
+    ) else { assert false; return }
+    assert fp.feature == .Pocket
+    assert approx(fp.center_xy.0, 10.0, 1e-6) && approx(fp.center_xy.1, 10.0, 1e-6)
+}
+
+test "auto_probe_z_depth and CNC-M17 validation" {
+    assert approx(auto_probe_z_depth(0.0, -10.0, .None), -5.0, 1e-6)
+    // Jaw at -4.0 forces probe depth up to -3.0 (above jaw_top_z + 0.5)
+    assert approx(auto_probe_z_depth(0.0, -10.0, .Some(-4.0)), -3.0, 1e-6)
+
+    let prog = make_sample_program()
+    let em_tool = prog.tools.get_cloned("em10") ?? clearnc_core.ir.ToolDef { name: "em10" }
+
+    let op_ok = clearnc_core.ir.ExpandedOp { kind: "profile_inside" }
+    op_ok.fields.insert("contour", .Ident("bearing_bore"))
+    op_ok.fields.insert("verify_size", .Bool(true))
+    let rep_ok = clearnc_core.diagnostics.ValidationReport.new()
+    validate_inline_probe_on_op(
+        op_ok,
+        prog,
+        "em10",
+        em_tool.fields,
+        0.0,
+        -10.0,
+        .Some(-8.0),
+        .Some(-12.0),
+        "Setup 1",
+        "Finish",
+        mut rep_ok,
+    )
+    assert rep_ok.ok()
+
+    // Cam mode rejected
+    let cam_tool: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    cam_tool.insert("comp_mode", .Str("cam"))
+    let rep_cam = clearnc_core.diagnostics.ValidationReport.new()
+    validate_inline_probe_on_op(
+        op_ok,
+        prog,
+        "em_cam",
+        cam_tool,
+        0.0,
+        -10.0,
+        .None,
+        .None,
+        "Setup 1",
+        "Finish",
+        mut rep_cam,
+    )
+    assert !rep_cam.ok()
+    assert rep_cam.diagnostics[0].rule == "probe_adjust_requires_crc_comp_mode"
+
+    // Explicit probe_adjust with vise jaw collision & bad max_adjust < tol
+    let padj = clearnc_core.ir.ExpandedOp { kind: "probe_adjust", op_index: 2 }
+    padj.fields.insert("contour", .Ident("bearing_bore"))
+    padj.fields.insert("tool", .Ident("em10"))
+    padj.fields.insert("tol", make_qty(0.05, .Length))
+    padj.fields.insert("max_adjust", make_qty(0.01, .Length))
+    padj.fields.insert("z_depth", make_qty(-9.0, .Length))
+    let setup = clearnc_core.ir.ExpandedSetup { index: 1, title: "Setup 1" }
+    let rep_pa = clearnc_core.diagnostics.ValidationReport.new()
+    validate_probe_adjust_op(
+        padj,
+        prog,
+        setup,
+        .Some(-8.0),
+        .None,
+        "Setup 1",
+        "Probe",
+        mut rep_pa,
+    )
+    let has_max_err: bool = false
+    let has_jaw_err: bool = false
+    for d in rep_pa.diagnostics {
+        if d.rule == "probe_adjust_max_adjust_lt_tol" { has_max_err = true }
+        if d.rule == "probe_adjust_below_vise_jaw" { has_jaw_err = true }
+    }
+    assert has_max_err
+    assert has_jaw_err
+}
+
+test "snapshot capture and closed-loop compilation probe vs manual" {
+    let prog = make_sample_program()
+    let setup = clearnc_core.ir.ExpandedSetup { index: 1, title: "Setup 1" }
+    let base = clearnc_core.ir.Move {
+        setup_title: "Setup 1",
+        step_index: 1,
+        step_title: "Finish Bore",
+        op_kind: "profile_inside",
+        source_line: 20,
+        tool_name: .Some("em10"),
+    }
+
+    let op = clearnc_core.ir.ExpandedOp { kind: "profile_inside", op_index: 1 }
+    op.fields.insert("contour", .Ident("bearing_bore"))
+    op.fields.insert("z_top", make_qty(0.0, .Length))
+    op.fields.insert("z_bottom", make_qty(-8.0, .Length))
+    op.fields.insert("verify_size", .Bool(true))
+
+    let op_moves = make_crc_finish_moves()
+    let .Some(snap) = capture_contour_cut_snapshot(
+        op,
+        op_moves.view_of(),
+        base,
+        "em10",
+        .Some(8000.0),
+        .Some("flood"),
+        25.0,
+        2.0,
+        200.0,
+    ) else { assert false; return }
+    assert snap.spring_pass_moves.len() == 7
+    assert snap.spring_pass_moves[3].meta.extra_bool.get_view("spring_recut") == .Some(true)
+    assert snap.spring_pass_moves[3].meta.extra_str.get_view("cad").is_none()
+
+    // Probe mode with G68 active -> g69_cancel, tool_change, g68_restore, inprocess_probe, recut, inprocess_probe_end
+    let ctx_probe = ProbeCompileCtx {
+        active_tool: .Some("em10"),
+        last_spindle_rpm: .Some(8000.0),
+        last_coolant: .Some("flood"),
+        at_z_home: false,
+        retract_z: 25.0,
+        clearance_z: 2.0,
+        has_probe: true,
+        setup_uses_g68: true,
+    }
+    maybe_compile_inline_probe(prog, setup, op, .Some(snap.clone()), base, mut ctx_probe)
+    assert ctx_probe.loop_counter == 1
+    assert ctx_probe.active_tool.is_none()
+    assert ctx_probe.at_z_home
+    let saw_probe: bool = false
+    let saw_end: bool = false
+    let saw_g69: bool = false
+    let saw_recut_move: bool = false
+    for m in ctx_probe.moves {
+        if m.kind == "inprocess_probe" { saw_probe = true }
+        if m.kind == "inprocess_probe_end" { saw_end = true }
+        if m.kind == "g69_cancel" { saw_g69 = true }
+        if m.op_kind == "probe_adjust_recut" { saw_recut_move = true }
+    }
+    assert saw_probe && saw_end && saw_g69 && saw_recut_move
+
+    // Manual mode via explicit compile_probe_adjust_op (has_probe: false)
+    let padj = clearnc_core.ir.ExpandedOp { kind: "probe_adjust", op_index: 2 }
+    padj.fields.insert("contour", .Ident("bearing_bore"))
+    padj.fields.insert("tool", .Ident("em10"))
+    padj.fields.insert("manual_note", .Str("Check with bore micrometer"))
+    let ctx_man = ProbeCompileCtx {
+        active_tool: .Some("em10"),
+        at_z_home: false,
+        has_probe: false,
+    }
+    ctx_man.snapshots.insert("bearing_bore", snap)
+    compile_probe_adjust_op(prog, setup, padj, base, mut ctx_man)
+    let saw_manual: bool = false
+    for m in ctx_man.moves {
+        if m.kind == "inprocess_probe" && m.meta.mode == .Some("manual") {
+            saw_manual = true
+        }
+    }
+    assert saw_manual
+}
+
+priv fn make_probe_move(
+    mode: str,
+    feature: str,
+    internal: bool,
+    axis: str,
+    recut: bool,
+) -> clearnc_core.ir.Move {
+    let meta = clearnc_core.ir.MoveMeta {
+        mode: .Some(mode.clone()),
+        contour: .Some("bearing_bore"),
+        retract_z_mm: .Some(25.0),
+    }
+    meta.extra_str.insert("feature", feature.clone())
+    meta.extra_bool.insert("internal", internal)
+    meta.extra_str.insert("axis", axis.clone())
+    meta.extra_str.insert("cut_tool", "em10")
+    meta.extra_num.insert("nominal_mm", 28.0)
+    meta.extra_num.insert("tol_mm", 0.015)
+    meta.extra_num.insert("max_adjust_mm", 0.05)
+    meta.extra_num.insert("z_top_mm", 0.0)
+    meta.extra_num.insert("z_depth_mm", -4.0)
+    meta.extra_num.insert("z_safe_mm", 2.0)
+    meta.extra_bool.insert("recut", recut)
+    meta.extra_num.insert("end_label", 9010.0)
+    meta.extra_str.insert("manual_note", "Inspect bore finish")
+    clearnc_core.ir.Move {
+        kind: "inprocess_probe",
+        x: .Some(50.0),
+        y: .Some(30.0),
+        z: .Some(-4.0),
+        meta,
+    }
+}
+
+priv fn make_probe_end_move(recut: bool) -> clearnc_core.ir.Move {
+    let meta = clearnc_core.ir.MoveMeta {
+        mode: .Some("probe"),
+        contour: .Some("bearing_bore"),
+    }
+    meta.extra_num.insert("end_label", 9010.0)
+    meta.extra_bool.insert("recut", recut)
+    clearnc_core.ir.Move { kind: "inprocess_probe_end", meta }
+}
+
+test "emit Renishaw G-code on Fanuc, Haas, and Mitsubishi" {
+    let slots: Map<str, clearnc_core.ir.ToolSlot> = Map.new()
+    slots.insert("em10", clearnc_core.ir.ToolSlot.simple(3))
+
+    // Fanuc internal bore (P9814)
+    let mv_bore = make_probe_move("probe", "bore", true, "d", true)
+    let st = ProbeEmitState { has_active_tool: true, pending_g43_h: .Some(10), z_at_home: false }
+    let lines: Vec<str> = []
+    emit_inprocess_probe_gcode(
+        mv_bore,
+        .FanucIso,
+        .G91G28Z0,
+        slots,
+        clearnc_core.ir.ToolSlot.simple(10),
+        mut st,
+        mut lines,
+    )
+    assert st.pending_g43_h.is_none()
+    assert st.z_at_home
+    assert lines_contain(lines.view_of(), "G00 G43 H10 Z25.")
+    assert lines_contain(lines.view_of(), "G65 P9832")
+    assert lines_contain(lines.view_of(), "G65 P9810 X50. Y30. F3000.")
+    assert lines_contain(lines.view_of(), "G65 P9810 Z-4. F1500.")
+    assert lines_contain(lines.view_of(), "G65 P9814 D28.")
+    assert lines_contain(lines.view_of(), "G65 P9833")
+    assert lines_contain(lines.view_of(), "G91 G28 Z0.")
+    assert lines_contain(lines.view_of(), "#188=[#138-28.]")
+    assert lines_contain(lines.view_of(), "IF [ABS[#188] GT 0.05] THEN #3000=101")
+    assert lines_contain(lines.view_of(), "IF [ABS[#188] LE 0.015] GOTO 9010")
+    assert lines_contain(lines.view_of(), "#102=[#188/2.]")
+    assert lines_contain(lines.view_of(), "G91 G10 L13 P3 R#102")
+    assert lines_contain(lines.view_of(), "IF [#188 GT 0.015] GOTO 9010")
+
+    let end_st = ProbeEmitState { has_active_tool: true, z_at_home: false }
+    emit_inprocess_probe_end_gcode(
+        make_probe_end_move(true),
+        .FanucIso,
+        .G91G28Z0,
+        mut end_st,
+        mut lines,
+    )
+    assert end_st.z_at_home
+    assert lines_contain(lines.view_of(), "N9010 (END IN-PROCESS PROBE LOOP 'BEARING_BORE')")
+
+    // Haas external web along Y (P9812 Y.. Z.. + Haas G53 safe home + negative delta sign)
+    let mv_web = make_probe_move("probe", "web", false, "y", true)
+    let st_haas = ProbeEmitState { has_active_tool: true }
+    let lines_haas: Vec<str> = []
+    emit_inprocess_probe_gcode(
+        mv_web,
+        .HaasNgc,
+        .HaasG53Z0,
+        slots,
+        clearnc_core.ir.ToolSlot.simple(10),
+        mut st_haas,
+        mut lines_haas,
+    )
+    assert lines_contain(lines_haas.view_of(), "G65 P9810 Z2. F1500.")
+    assert lines_contain(lines_haas.view_of(), "G65 P9812 Y28. Z-4.")
+    assert lines_contain(lines_haas.view_of(), "G53 G00 Z0.")
+    assert lines_contain(lines_haas.view_of(), "#102=[-#188/2.]")
+    assert lines_contain(lines_haas.view_of(), "IF [#188 LT -0.015] GOTO 9010")
+
+    // Mitsubishi M80 internal slot along X (P9812 X..)
+    let mv_slot = make_probe_move("probe", "slot", true, "x", false)
+    let st_m80 = ProbeEmitState { has_active_tool: true }
+    let lines_m80: Vec<str> = []
+    emit_inprocess_probe_gcode(
+        mv_slot,
+        .MitsubishiM80,
+        .G91G28Z0,
+        slots,
+        clearnc_core.ir.ToolSlot.simple(10),
+        mut st_m80,
+        mut lines_m80,
+    )
+    assert lines_contain(lines_m80.view_of(), "G65 P9812 X28.")
+}
+
+test "emit Siemens 840D CYCLE977 and Okuma CALL OO10 G-code" {
+    let slots: Map<str, clearnc_core.ir.ToolSlot> = Map.new()
+    slots.insert("em10", clearnc_core.ir.ToolSlot.simple(4))
+
+    // Siemens internal bore
+    let mv_bore = make_probe_move("probe", "bore", true, "d", true)
+    let st_s = ProbeEmitState { has_active_tool: true }
+    let lines_s: Vec<str> = []
+    emit_inprocess_probe_gcode(
+        mv_bore,
+        .Siemens840d,
+        .SiemensSupaZ0,
+        slots,
+        clearnc_core.ir.ToolSlot.simple(10),
+        mut st_s,
+        mut lines_s,
+    )
+    assert lines_contain(lines_s.view_of(), "CYCLE977(101,0,1,28.,10.,0.05,0,0,0,0,0,1)")
+    assert lines_contain(lines_s.view_of(), "SUPA G00 Z0. D0")
+    assert lines_contain(lines_s.view_of(), "IF ABS(_OVR[16])>0.05 SETAL(65001)")
+    assert lines_contain(lines_s.view_of(), "IF ABS(_OVR[16])<=0.015 GOTOF N9010")
+    assert lines_contain(lines_s.view_of(), "$$TC_DP12[4,1]=$$TC_DP12[4,1]+(_OVR[16]/2.)")
+    assert lines_contain(lines_s.view_of(), "IF _OVR[16]>0.015 GOTOF N9010")
+
+    emit_inprocess_probe_end_gcode(
+        make_probe_end_move(true),
+        .Siemens840d,
+        .SiemensSupaZ0,
+        mut st_s,
+        mut lines_s,
+    )
+    assert lines_contain(lines_s.view_of(), "N9010 ; END IN-PROCESS PROBE LOOP 'BEARING_BORE'")
+    assert lines_contain(lines_s.view_of(), "D1")
+
+    // Siemens external boss (infeed = -4 - 2 = -6, negative wear sign)
+    let mv_boss = make_probe_move("probe", "boss", false, "d", true)
+    let st_sb = ProbeEmitState { has_active_tool: true }
+    let lines_sb: Vec<str> = []
+    emit_inprocess_probe_gcode(
+        mv_boss,
+        .Siemens840d,
+        .SiemensSupaZ0,
+        slots,
+        clearnc_core.ir.ToolSlot.simple(10),
+        mut st_sb,
+        mut lines_sb,
+    )
+    assert lines_contain(lines_sb.view_of(), "CYCLE977(102,0,1,28.,10.,0.05,0,-6.,0,0,0,1)")
+    assert lines_contain(lines_sb.view_of(), "$$TC_DP12[4,1]=$$TC_DP12[4,1]-(_OVR[16]/2.)")
+
+    // Okuma OSP internal slot along Y (PMOD=4)
+    let mv_ok = make_probe_move("probe", "slot", true, "y", true)
+    let st_ok = ProbeEmitState { has_active_tool: true, pending_g43_h: .Some(12), z_at_home: false }
+    let lines_ok: Vec<str> = []
+    emit_inprocess_probe_gcode(
+        mv_ok,
+        .OkumaOsp,
+        .OkumaG30P1,
+        slots,
+        clearnc_core.ir.ToolSlot.simple(12),
+        mut st_ok,
+        mut lines_ok,
+    )
+    assert st_ok.pending_g43_h.is_none()
+    assert lines_contain(lines_ok.view_of(), "G00 G56 H12 Z25.")
+    assert lines_contain(lines_ok.view_of(), "CALL OO10 PMOD=4 PDI=28. PZ=-4.")
+    assert lines_contain(lines_ok.view_of(), "G30 P1")
+    assert lines_contain(lines_ok.view_of(), "VUACM[1]='SIZE ERR EXCEEDS MAX_ADJUST'")
+    assert lines_contain(lines_ok.view_of(), "VDOUT[992]=1")
+    assert lines_contain(lines_ok.view_of(), "VTOFD[4]=VTOFD[4]+[[VSZOD-28.]/2.]")
+    assert lines_contain(lines_ok.view_of(), "N9011")
+}
+
+test "emit manual inspection mode G-code on Fanuc and Siemens" {
+    let slots: Map<str, clearnc_core.ir.ToolSlot> = Map.new()
+    slots.insert("em10", clearnc_core.ir.ToolSlot.simple(2))
+
+    // Fanuc internal manual mode
+    let mv_man = make_probe_move("manual", "bore", true, "d", true)
+    let st = ProbeEmitState { has_active_tool: true, z_at_home: false }
+    let lines: Vec<str> = []
+    emit_inprocess_probe_gcode(
+        mv_man,
+        .FanucIso,
+        .G91G28Z0,
+        slots,
+        clearnc_core.ir.ToolSlot.simple(2),
+        mut st,
+        mut lines,
+    )
+    assert !st.z_at_home
+    assert lines_contain(lines.view_of(), "IN-PROCESS GAUGE CHECK: BORE 'BEARING_BORE' AT Z=-4.MM")
+    assert lines_contain(lines.view_of(), "ADJUST TOOL 'EM10' WEAR OFFSET REGISTER: D02")
+    assert lines_contain(lines.view_of(), "SIGN GUIDE INTERNAL:")
+    assert lines_contain(lines.view_of(), "(Inspect bore finish)")
+    assert lines_contain(lines.view_of(), "M00 (GAUGE CHECK BORE BEARING_BORE:")
+
+    // Siemens external manual mode
+    let mv_ext = make_probe_move("manual", "boss", false, "d", false)
+    let st_s = ProbeEmitState { has_active_tool: true, z_at_home: true }
+    let lines_s: Vec<str> = []
+    emit_inprocess_probe_gcode(
+        mv_ext,
+        .Siemens840d,
+        .SiemensSupaZ0,
+        slots,
+        clearnc_core.ir.ToolSlot.simple(2),
+        mut st_s,
+        mut lines_s,
+    )
+    assert lines_contain(lines_s.view_of(), "; ADJUST TOOL 'EM10' WEAR OFFSET REGISTER: T2 D1")
+    assert lines_contain(lines_s.view_of(), "; SIGN GUIDE EXTERNAL:")
+    assert lines_contain(lines_s.view_of(), "SUPA G00 Z0. D0")
+    assert lines_contain(lines_s.view_of(), "M00 ; GAUGE CHECK BOSS BEARING_BORE:")
+    assert lines_contain(lines_s.view_of(), "D1")
+}

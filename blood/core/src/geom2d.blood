@@ -1,0 +1,922 @@
+/// Pure-Blood `f64` 2D geometry utilities for ClearNC v2 using bit-identical `std.f64` math.
+namespace clearnc_core.geom2d
+
+pub const DEFAULT_ARC_SEGS: u64 = 12
+pub const DEFAULT_CIRCLE_SEGS: u64 = 32
+pub const DEFAULT_CORNER_ARC_SEGS: u64 = 8
+
+/// 2D point / vector in millimeters.
+@derive(Copy, Default, Eq, Show, std.Json)
+pub struct Vec2 {
+    pub x: f64 = 0.0,
+    pub y: f64 = 0.0,
+}
+
+pub fn Vec2.new(x: f64, y: f64) -> Vec2 {
+    Vec2 { x, y }
+}
+
+pub fn Vec2.zero() -> Vec2 {
+    Vec2 { x: 0.0, y: 0.0 }
+}
+
+pub fn Vec2.add(a: Vec2, b: Vec2) -> Vec2 {
+    Vec2 { x: a.x + b.x, y: a.y + b.y }
+}
+
+pub fn Vec2.sub(a: Vec2, b: Vec2) -> Vec2 {
+    Vec2 { x: a.x - b.x, y: a.y - b.y }
+}
+
+pub fn Vec2.scale(v: Vec2, s: f64) -> Vec2 {
+    Vec2 { x: v.x * s, y: v.y * s }
+}
+
+pub fn Vec2.dot(a: Vec2, b: Vec2) -> f64 {
+    a.x * b.x + a.y * b.y
+}
+
+pub fn Vec2.cross(a: Vec2, b: Vec2) -> f64 {
+    a.x * b.y - a.y * b.x
+}
+
+pub fn Vec2.len_sq(v: Vec2) -> f64 {
+    v.x * v.x + v.y * v.y
+}
+
+pub fn Vec2.len(v: Vec2) -> f64 {
+    (v.x * v.x + v.y * v.y).sqrt()
+}
+
+pub fn Vec2.dist(a: Vec2, b: Vec2) -> f64 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    (dx * dx + dy * dy).sqrt()
+}
+
+pub fn Vec2.perp_left(v: Vec2) -> Vec2 {
+    Vec2 { x: -v.y, y: v.x }
+}
+
+pub fn Vec2.perp_right(v: Vec2) -> Vec2 {
+    Vec2 { x: v.y, y: -v.x }
+}
+
+pub fn Vec2.normalize_or_zero(v: Vec2) -> Vec2 {
+    let l = v.len()
+    if l <= 1e-12 { Vec2.zero() } else { Vec2 { x: v.x / l, y: v.y / l } }
+}
+
+/// Axis-aligned 2D bounding box `[x_min, x_max] x [y_min, y_max]`.
+@derive(Copy, Eq, Show, std.Json)
+pub struct BBox2 {
+    pub x_min: f64,
+    pub x_max: f64,
+    pub y_min: f64,
+    pub y_max: f64,
+}
+
+pub fn BBox2.width(b: BBox2) -> f64 {
+    (b.x_max - b.x_min).max(0.0)
+}
+
+pub fn BBox2.height(b: BBox2) -> f64 {
+    (b.y_max - b.y_min).max(0.0)
+}
+
+pub fn BBox2.min_span(b: BBox2) -> f64 {
+    b.width().min(b.height())
+}
+
+pub fn BBox2.center(b: BBox2) -> Vec2 {
+    Vec2 { x: 0.5 * (b.x_min + b.x_max), y: 0.5 * (b.y_min + b.y_max) }
+}
+
+/// Signed area (positive for CCW, negative for CW) via the shoelace formula.
+pub fn polygon_signed_area(pts: [Vec2]) -> f64 {
+    let n = pts.len()
+    if n < 3 { return 0.0 }
+    let sum: f64 = 0.0
+    for i in 0..n {
+        let j = (i + 1) % n
+        sum += pts[i].x * pts[j].y - pts[j].x * pts[i].y
+    }
+    0.5 * sum
+}
+
+/// Ensures a closed polygon has CCW (positive area) winding.
+pub fn ensure_ccw(move pts: Vec<Vec2>) -> Vec<Vec2> {
+    if polygon_signed_area(pts.view_of()) < 0.0 {
+        pts.reverse()
+    }
+    pts
+}
+
+/// Ensures a closed polygon has CW (negative area) winding.
+pub fn ensure_cw(move pts: Vec<Vec2>) -> Vec<Vec2> {
+    if polygon_signed_area(pts.view_of()) > 0.0 {
+        pts.reverse()
+    }
+    pts
+}
+
+/// Returns the bounding box of a non-empty point slice.
+pub fn polygon_bounds(pts: [Vec2]) -> Option<BBox2> {
+    if pts.is_empty() { return .None }
+    let x0 = std.f64.INFINITY
+    let x1 = std.f64.NEG_INFINITY
+    let y0 = std.f64.INFINITY
+    let y1 = std.f64.NEG_INFINITY
+    for p in pts {
+        if p.x < x0 { x0 = p.x }
+        if p.x > x1 { x1 = p.x }
+        if p.y < y0 { y0 = p.y }
+        if p.y > y1 { y1 = p.y }
+    }
+    .Some(BBox2 { x_min: x0, x_max: x1, y_min: y0, y_max: y1 })
+}
+
+/// Minimum bounding-box span of a polygon (used for pocket tool fit check).
+pub fn polygon_min_span(pts: [Vec2]) -> Option<f64> {
+    let .Some(b) = polygon_bounds(pts) else { return .None }
+    .Some(b.min_span())
+}
+
+/// Removes consecutive near-duplicate vertices including wrap-around closure duplicates.
+pub fn dedup_ring(pts: [Vec2], eps: f64) -> Vec<Vec2> requires eps >= 0.0 {
+    let eps2 = eps * eps
+    let out: Vec<Vec2> = Vec.with_capacity(pts.len())
+    for p in pts {
+        let n = out.len()
+        if n > 0 {
+            let last = out[n - 1]
+            let dx = p.x - last.x
+            let dy = p.y - last.y
+            if dx * dx + dy * dy <= eps2 { continue }
+        }
+        out.push(p)
+    }
+    while out.len() > 1 {
+        let first = out[0]
+        let last = out[out.len() - 1]
+        let dx = first.x - last.x
+        let dy = first.y - last.y
+        if dx * dx + dy * dy <= eps2 {
+            out.truncate(out.len() - 1)
+        } else {
+            break
+        }
+    }
+    out
+}
+
+/// Returns `true` if a simple closed polygon is convex.
+pub fn is_convex(pts: [Vec2]) -> bool {
+    let n = pts.len()
+    if n < 3 { return true }
+    let sign: f64 = 0.0
+    for i in 0..n {
+        let a = pts[i]
+        let b = pts[(i + 1) % n]
+        let c = pts[(i + 2) % n]
+        let cross = (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x)
+        if cross.abs() > 1e-6 {
+            if sign == 0.0 {
+                sign = cross
+            } else if sign * cross < 0.0 {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Builds a CCW rectangle (optionally corner-filleted) centered at `(cx, cy)`.
+pub fn rect_polygon(
+    cx: f64,
+    cy: f64,
+    w: f64,
+    h: f64,
+    corner_rad: f64,
+) -> Vec<Vec2> requires w > 0.0 && h > 0.0 ensures { r => r.len() >= 4 } {
+    let hx = (w / 2.0).max(0.1)
+    let hy = (h / 2.0).max(0.1)
+    let max_cr = (hx.min(hy) - 0.05).max(0.0)
+    let cr = corner_rad.clamp(0.0, max_cr)
+    if cr > 0.25 {
+        let p: Vec<Vec2> = Vec.with_capacity(4 * (DEFAULT_CORNER_ARC_SEGS + 1))
+        let acxs: [f64; 4] = [cx + hx - cr, cx + hx - cr, cx - hx + cr, cx - hx + cr]
+        let acys: [f64; 4] = [cy - hy + cr, cy + hy - cr, cy + hy - cr, cy - hy + cr]
+        let a0s: [f64; 4] = [-std.f64.HALF_PI, 0.0, std.f64.HALF_PI, std.f64.PI]
+        let a1s: [f64; 4] = [0.0, std.f64.HALF_PI, std.f64.PI, 1.5 * std.f64.PI]
+        for c_idx in 0..4u64 {
+            let acx = acxs[c_idx]
+            let acy = acys[c_idx]
+            let a0 = a0s[c_idx]
+            let a1 = a1s[c_idx]
+            for s in 0..=DEFAULT_CORNER_ARC_SEGS {
+                let a = a0 + (a1 - a0) * s.to_f64() / DEFAULT_CORNER_ARC_SEGS.to_f64()
+                p.push(Vec2.new(acx + cr * a.cos(), acy + cr * a.sin()))
+            }
+        }
+        dedup_ring(p.view_of(), 1e-5)
+    } else {
+        [
+            Vec2.new(cx - hx, cy - hy),
+            Vec2.new(cx + hx, cy - hy),
+            Vec2.new(cx + hx, cy + hy),
+            Vec2.new(cx - hx, cy + hy),
+        ]
+    }
+}
+
+/// Builds a CCW regular polygon approximating a circle of diameter `dia` centered at `(cx, cy)`.
+pub fn circle_polygon(
+    cx: f64,
+    cy: f64,
+    dia: f64,
+    segs: u64,
+) -> Vec<Vec2> requires dia > 0.0 && segs >= 3 ensures { r => r.len() == segs } {
+    let rad = (dia / 2.0).max(0.1)
+    let out: Vec<Vec2> = Vec.with_capacity(segs)
+    for k in 0..segs {
+        let a = std.f64.TAU * k.to_f64() / segs.to_f64()
+        out.push(Vec2.new(cx + rad * a.cos(), cy + rad * a.sin()))
+    }
+    out
+}
+
+/// Builds a CCW regular hexagon given flat-to-flat distance and rotation angle in degrees.
+pub fn hex_polygon(
+    cx: f64,
+    cy: f64,
+    flat_to_flat: f64,
+    angle_deg: f64,
+) -> Vec<Vec2> requires flat_to_flat > 0.0 ensures { r => r.len() == 6 } {
+    let circum_r = flat_to_flat / (3.0f64).sqrt()
+    let base_ang = angle_deg * std.f64.PI / 180.0
+    let out: Vec<Vec2> = Vec.with_capacity(6)
+    for k in 0..6u64 {
+        let a = base_ang + (k.to_f64() * std.f64.TAU / 6.0)
+        out.push(Vec2.new(cx + circum_r * a.cos(), cy + circum_r * a.sin()))
+    }
+    out
+}
+
+/// Builds a CCW stadium/obround slot between two arc centers `p0` and `p1`.
+pub fn slot_polygon_endpoints(p0: Vec2, p1: Vec2, width: f64) -> Vec<Vec2> requires width > 0.0 {
+    let w = width.max(0.5)
+    let r = w / 2.0
+    let ang = (p1.y - p0.y).atan2(p1.x - p0.x)
+    let pts: Vec<Vec2> = Vec.with_capacity(2 * (DEFAULT_CORNER_ARC_SEGS + 1))
+    for s in 0..=DEFAULT_CORNER_ARC_SEGS {
+        let a = (ang - std.f64.HALF_PI) + std.f64.PI * s.to_f64() / DEFAULT_CORNER_ARC_SEGS.to_f64()
+        pts.push(Vec2.new(p1.x + r * a.cos(), p1.y + r * a.sin()))
+    }
+    for s in 0..=DEFAULT_CORNER_ARC_SEGS {
+        let a = (ang + std.f64.HALF_PI) + std.f64.PI * s.to_f64() / DEFAULT_CORNER_ARC_SEGS.to_f64()
+        pts.push(Vec2.new(p0.x + r * a.cos(), p0.y + r * a.sin()))
+    }
+    let cleaned = dedup_ring(pts.view_of(), 1e-5)
+    ensure_ccw(move cleaned)
+}
+
+/// Builds a CCW stadium/obround slot from center, overall length, width, and angle in degrees.
+pub fn slot_polygon_center(
+    cx: f64,
+    cy: f64,
+    length: f64,
+    width: f64,
+    angle_deg: f64,
+) -> Vec<Vec2> requires width > 0.0 {
+    let w = width.max(0.5)
+    let len = (length - w).max(0.1)
+    let ang = angle_deg * std.f64.PI / 180.0
+    let dx = 0.5 * len * ang.cos()
+    let dy = 0.5 * len * ang.sin()
+    slot_polygon_endpoints(Vec2.new(cx - dx, cy - dy), Vec2.new(cx + dx, cy + dy), w)
+}
+
+/// Tessellates a single bulge arc from `p0` to `p1` (excluding `p1` so loops stitch cleanly).
+pub fn tessellate_arc_bulge(p0: Vec2, p1: Vec2, bulge: f64, arc_segs: u64) -> Vec<Vec2> {
+    if bulge.abs() < 1e-6 {
+        return [p0]
+    }
+    let dx = p1.x - p0.x
+    let dy = p1.y - p0.y
+    let chord = (dx * dx + dy * dy).sqrt()
+    if chord < 1e-9 {
+        return [p0]
+    }
+    let theta = 4.0 * bulge.atan()
+    let half_theta = theta / 2.0
+    let sin_half = half_theta.sin()
+    if sin_half.abs() < 1e-9 {
+        return [p0]
+    }
+    let radius = (chord / (2.0 * sin_half)).abs()
+    let h = chord / (2.0 * half_theta.tan())
+    let mx = 0.5 * (p0.x + p1.x)
+    let my = 0.5 * (p0.y + p1.y)
+    let ux = dx / chord
+    let uy = dy / chord
+    let cx = mx - uy * h
+    let cy = my + ux * h
+    let a0 = (p0.y - cy).atan2(p0.x - cx)
+    let base_segs = if arc_segs > 4 { arc_segs } else { 4 }
+    let raw_segs = (theta.abs() / std.f64.HALF_PI).ceil().to_u64() * base_segs
+    let segs = if raw_segs < 4 { 4 } else if raw_segs > 64 { 64 } else { raw_segs }
+    let out: Vec<Vec2> = Vec.with_capacity(segs)
+    for k in 0..segs {
+        let frac = k.to_f64() / segs.to_f64()
+        let ang = a0 + theta * frac
+        out.push(Vec2.new(cx + radius * ang.cos(), cy + radius * ang.sin()))
+    }
+    out
+}
+
+/// Tessellates an arc from `p0` to `p1` given radius and direction (`cw = true` for G02).
+pub fn tessellate_arc_rad(p0: Vec2, p1: Vec2, radius: f64, cw: bool, arc_segs: u64) -> Vec<Vec2> {
+    let dx = p1.x - p0.x
+    let dy = p1.y - p0.y
+    let chord = (dx * dx + dy * dy).sqrt()
+    let r = radius.abs()
+    if chord < 1e-9 || r < chord * 0.5 - 1e-6 {
+        return [p0]
+    }
+    let r_eff = r.max(chord * 0.5)
+    let h = (r_eff * r_eff - 0.25 * chord * chord).max(0.0).sqrt()
+    let mx = 0.5 * (p0.x + p1.x)
+    let my = 0.5 * (p0.y + p1.y)
+    let ux = dx / chord
+    let uy = dy / chord
+    let left_center = (!cw && radius > 0.0) || (cw && radius < 0.0)
+    let sign = if left_center { 1.0 } else { -1.0 }
+    let cx = mx - sign * uy * h
+    let cy = my + sign * ux * h
+    let a0 = (p0.y - cy).atan2(p0.x - cx)
+    let a1 = (p1.y - cy).atan2(p1.x - cx)
+    let sweep = a1 - a0
+    if cw {
+        while sweep >= 0.0 { sweep -= std.f64.TAU }
+        if radius > 0.0 && sweep < -std.f64.PI - 1e-5 { sweep += std.f64.TAU }
+    } else {
+        while sweep <= 0.0 { sweep += std.f64.TAU }
+        if radius > 0.0 && sweep > std.f64.PI + 1e-5 { sweep -= std.f64.TAU }
+    }
+    let base_segs = if arc_segs > 4 { arc_segs } else { 4 }
+    let raw_segs = (sweep.abs() / std.f64.HALF_PI).ceil().to_u64() * base_segs
+    let segs = if raw_segs < 4 { 4 } else if raw_segs > 64 { 64 } else { raw_segs }
+    let out: Vec<Vec2> = Vec.with_capacity(segs)
+    for k in 0..segs {
+        let frac = k.to_f64() / segs.to_f64()
+        let ang = a0 + sweep * frac
+        out.push(Vec2.new(cx + r_eff * ang.cos(), cy + r_eff * ang.sin()))
+    }
+    out
+}
+
+/// Tessellates a closed loop of `PolyVertex` (with optional bulges) into a 2D polygon.
+pub fn tessellate_loop(verts: [clearnc_core.ir.PolyVertex], arc_segs: u64) -> Vec<Vec2> {
+    let n = verts.len()
+    if n == 0 { return [] }
+    let out: Vec<Vec2> = Vec.with_capacity(n * 2)
+    for i in 0..n {
+        let v0 = verts[i]
+        let v1 = verts[(i + 1) % n]
+        if v0.bulge.abs() > 1e-6 {
+            let arc = tessellate_arc_bulge(Vec2.new(v0.x, v0.y), Vec2.new(v1.x, v1.y), v0.bulge, arc_segs)
+            out.append_copy(arc)
+        } else {
+            out.push(Vec2.new(v0.x, v0.y))
+        }
+    }
+    dedup_ring(out.view_of(), 1e-5)
+}
+
+/// Ray-casting point-in-polygon test.
+pub fn point_in_polygon(p: Vec2, poly: [Vec2]) -> bool {
+    let n = poly.len()
+    if n < 3 { return false }
+    let inside = false
+    let j = n - 1
+    for i in 0..n {
+        let xi = poly[i].x
+        let yi = poly[i].y
+        let xj = poly[j].x
+        let yj = poly[j].y
+        let intersect = ((yi > p.y) != (yj > p.y))
+            && (p.x < (xj - xi) * (p.y - yi) / ((yj - yi) + 1e-30) + xi)
+        if intersect { inside = !inside }
+        j = i
+    }
+    inside
+}
+
+/// Distance from point `p` to line segment `a..b`.
+pub fn point_to_segment_dist(p: Vec2, a: Vec2, b: Vec2) -> f64 {
+    let vx = b.x - a.x
+    let vy = b.y - a.y
+    let len2 = vx * vx + vy * vy
+    if len2 < 1e-12 {
+        return p.dist(a)
+    }
+    let t = (((p.x - a.x) * vx + (p.y - a.y) * vy) / len2).clamp(0.0, 1.0)
+    let proj = Vec2.new(a.x + t * vx, a.y + t * vy)
+    p.dist(proj)
+}
+
+/// Exact signed distance to a closed polygon: negative inside, positive outside, 0 on boundary.
+pub fn point_to_polygon_signed_dist(p: Vec2, poly: [Vec2]) -> f64 {
+    let n = poly.len()
+    if n < 3 { return std.f64.INFINITY }
+    let min_d = std.f64.INFINITY
+    for i in 0..n {
+        let d = point_to_segment_dist(p, poly[i], poly[(i + 1) % n])
+        if d < min_d { min_d = d }
+    }
+    if point_in_polygon(p, poly) { -min_d } else { min_d }
+}
+
+/// Horizontal scanline intersection intervals `(x_left, x_right)` inside a simple polygon at `y`.
+pub fn polygon_x_intervals_at_y(poly: [Vec2], y: f64) -> Vec<(f64, f64)> {
+    let n = poly.len()
+    if n < 3 { return [] }
+    let hits_vertex = for pt in poly {
+        if (pt.y - y).abs() < 1e-7 { break true }
+    } else {
+        false
+    }
+    let y_eval = if hits_vertex { y + 1.37e-5 } else { y }
+    let xs: Vec<f64> = []
+    for i in 0..n {
+        let a = poly[i]
+        let b = poly[(i + 1) % n]
+        if (a.y <= y_eval && b.y > y_eval) || (b.y <= y_eval && a.y > y_eval) {
+            let t = (y_eval - a.y) / (b.y - a.y)
+            xs.push(a.x + t * (b.x - a.x))
+        }
+    }
+    xs.sort()
+    let intervals: Vec<(f64, f64)> = []
+    let i: u64 = 0
+    while i + 1 < xs.len() {
+        let x0 = xs[i]
+        let x1 = xs[i + 1]
+        if x1 - x0 > 1e-4 {
+            intervals.push((x0, x1))
+        }
+        i += 2
+    }
+    intervals
+}
+
+priv fn line_intersect(a0: Vec2, a1: Vec2, b0: Vec2, b1: Vec2) -> Option<Vec2> {
+    let r = a1.sub(a0)
+    let s = b1.sub(b0)
+    let denom = r.cross(s)
+    if denom.abs() < 1e-9 { return .None }
+    let qp = b0.sub(a0)
+    let t = qp.cross(s) / denom
+    .Some(Vec2.new(a0.x + t * r.x, a0.y + t * r.y))
+}
+
+@derive(Copy, Eq)
+priv struct OffsetEdge {
+    a: Vec2,
+    b: Vec2,
+}
+
+/// Offsets a simple closed polygon by `offset` mm (`> 0` expands outward, `< 0` shrinks inward).
+/// Returns a CCW polygon, or an empty `Vec` if an inward offset collapses the polygon.
+pub fn offset_polygon(raw_pts: [Vec2], offset: f64) -> Vec<Vec2> {
+    let pts = dedup_ring(raw_pts, 1e-5)
+    if pts.len() < 3 { return [] }
+    if offset.abs() < 1e-6 {
+        return ensure_ccw(move pts)
+    }
+    let orig_area = polygon_signed_area(pts.view_of())
+    if orig_area.abs() < 1e-4 { return [] }
+    pts = ensure_ccw(move pts)
+
+    let n = pts.len()
+    let edges: Vec<OffsetEdge> = Vec.with_capacity(n)
+    for i in 0..n {
+        let a = pts[i]
+        let b = pts[(i + 1) % n]
+        let dx = b.x - a.x
+        let dy = b.y - a.y
+        let len = (dx * dx + dy * dy).sqrt()
+        if len < 1e-6 { continue }
+        let nx = dy / len
+        let ny = -dx / len
+        edges.push(OffsetEdge {
+            a: Vec2.new(a.x + nx * offset, a.y + ny * offset),
+            b: Vec2.new(b.x + nx * offset, b.y + ny * offset),
+        })
+    }
+    let m = edges.len()
+    if m < 3 { return [] }
+
+    let miter_limit = offset.abs() * 2.5 + 1e-3
+    let out_raw: Vec<Vec2> = Vec.with_capacity(m)
+    for i in 0..m {
+        let prev = edges[(i + m - 1) % m]
+        let curr = edges[i]
+        let orig_v = pts[i % n]
+        if line_intersect(prev.a, prev.b, curr.a, curr.b) is .Some(ix) {
+            if ix.dist(orig_v) <= miter_limit {
+                out_raw.push(ix)
+            } else {
+                out_raw.push(prev.b)
+                out_raw.push(curr.a)
+            }
+        } else {
+            out_raw.push(curr.a)
+        }
+    }
+
+    let out = dedup_ring(out_raw.view_of(), 1e-4)
+    if out.len() < 3 { return [] }
+    let new_area = polygon_signed_area(out.view_of())
+    if offset < 0.0 {
+        if polygon_min_span(pts.view_of()) is .Some(ms) {
+            if (-offset) * 2.0 >= ms - 1e-5 { return [] }
+        }
+        if new_area <= 0.1 || new_area >= orig_area.abs() { return [] }
+        let valid_depth: u64 = 0
+        for p in out {
+            if point_to_polygon_signed_dist(p, pts.view_of()) <= offset + 1e-2 {
+                valid_depth += 1
+            }
+        }
+        if valid_depth * 2 < out.len() { return [] }
+    } else if new_area <= 0.1 {
+        return []
+    }
+    out
+}
+
+priv fn eval_qty_or(fields: Map<str, clearnc_core.ir.EvalVal>, key: str, fallback: f64) -> f64 {
+    if fields.get_view(key) is .Some(v) {
+        if v.as_f64() is .Some(x) { return x }
+    }
+    fallback
+}
+
+priv fn eval_xy(fields: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<Vec2> {
+    if fields.get_view(key) is .Some(v) {
+        if v.as_xy() is .Some((x, y)) { return .Some(Vec2.new(x, y)) }
+    }
+    .None
+}
+
+priv fn eval_str_opt(fields: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<str> {
+    if fields.get_view(key) is .Some(v) {
+        return v.as_str()
+    }
+    .None
+}
+
+/// Parses an evaluated vertex list with optional parallel `bulges` list into `Vec<PolyVertex>`.
+pub fn parse_eval_vertices(
+    pts_val: Option<clearnc_core.ir.EvalVal>,
+    bulges_val: Option<clearnc_core.ir.EvalVal>,
+) -> Vec<clearnc_core.ir.PolyVertex> {
+    let verts: Vec<clearnc_core.ir.PolyVertex> = []
+    let .Some(pv) = pts_val else { return verts }
+    let .List(items) = pv else { return verts }
+
+    let bulges: Vec<f64> = []
+    if bulges_val is .Some(bv) {
+        if bv is .List(bs) {
+            for b in bs {
+                bulges.push(b.as_f64() ?? 0.0)
+            }
+        }
+    }
+
+    for idx in 0..items.len() {
+        let fallback_b = if idx < bulges.len() { bulges[idx] } else { 0.0 }
+        match items[idx] {
+            .Tuple(t) => {
+                if t.len() >= 2 {
+                    if t[0].as_f64() is .Some(xv) {
+                        if t[1].as_f64() is .Some(yv) {
+                            let b = if t.len() >= 3 {
+                                t[2].as_f64() ?? fallback_b
+                            } else {
+                                fallback_b
+                            }
+                            verts.push(clearnc_core.ir.PolyVertex.with_bulge(xv, yv, b))
+                        }
+                    }
+                }
+            }
+            .Call { name, args, kwargs } => {
+                if name == "vertex" || name == "pt" {
+                    let x_opt: Option<f64> = if kwargs.get_view("x") is .Some(vx) {
+                        vx.as_f64()
+                    } else if args.len() > 0 {
+                        args[0].as_f64()
+                    } else {
+                        .None
+                    }
+                    let y_opt: Option<f64> = if kwargs.get_view("y") is .Some(vy) {
+                        vy.as_f64()
+                    } else if args.len() > 1 {
+                        args[1].as_f64()
+                    } else {
+                        .None
+                    }
+                    let b = if kwargs.get_view("bulge") is .Some(vb) {
+                        vb.as_f64() ?? fallback_b
+                    } else if args.len() > 2 {
+                        args[2].as_f64() ?? fallback_b
+                    } else {
+                        fallback_b
+                    }
+                    if x_opt is .Some(xv) {
+                        if y_opt is .Some(yv) {
+                            verts.push(clearnc_core.ir.PolyVertex.with_bulge(xv, yv, b))
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    verts
+}
+
+/// Returns `true` if `cont` has any item marked `pre_offset: true`.
+pub fn contour_is_pre_offset(cont: clearnc_core.ir.EvaluatedContour) -> bool {
+    for it in cont.items {
+        if it.fields.get_view("pre_offset") is .Some(v) {
+            if v.as_bool() ?? false { return true }
+        }
+    }
+    false
+}
+
+/// Returns `true` if `cont` uses polygonal/path items rather than pure rect/circle primitives.
+pub fn contour_is_polygonal(cont: clearnc_core.ir.EvaluatedContour) -> bool {
+    for it in cont.items {
+        match it.kind {
+            "polygon" | "polyline" | "slot" | "hex" | "start" | "line" | "arc" => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Converts any `EvaluatedContour` (`rect`, `circle`, `hex`, `polygon`, `polyline`, `slot`,
+/// or `start`/`line`/`arc` sequence) into a CCW closed 2D polygon in contour-local coordinates.
+pub fn contour_to_polygon(cont: clearnc_core.ir.EvaluatedContour) -> Option<Vec<Vec2>> {
+    for it in cont.items {
+        match it.kind {
+            "rect" => {
+                let (c, w, h) = if it.fields.get_view("from") is .Some(_) && it.fields.get_view("to") is .Some(_) {
+                    let a = eval_xy(it.fields, "from") ?? Vec2.zero()
+                    let b = eval_xy(it.fields, "to") ?? Vec2.new(40.0, 40.0)
+                    (Vec2.new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5), (b.x - a.x).abs().max(0.2), (b.y - a.y).abs().max(0.2))
+                } else {
+                    let cc = eval_xy(it.fields, "center") ?? Vec2.zero()
+                    let sz = eval_xy(it.fields, "size") ?? Vec2.new(40.0, 40.0)
+                    (cc, sz.x.max(0.2), sz.y.max(0.2))
+                }
+                let cr = eval_qty_or(it.fields, "corner_rad", 0.0)
+                return .Some(rect_polygon(c.x, c.y, w, h, cr))
+            }
+            "circle" => {
+                let c = eval_xy(it.fields, "center") ?? Vec2.zero()
+                let dia: f64 = if it.fields.get_view("dia") is .Some(v) {
+                    v.as_f64() ?? 20.0
+                } else if it.fields.get_view("rad") is .Some(v) {
+                    (v.as_f64() ?? 10.0) * 2.0
+                } else if it.fields.get_view("radius") is .Some(v) {
+                    (v.as_f64() ?? 10.0) * 2.0
+                } else {
+                    20.0
+                }
+                return .Some(circle_polygon(c.x, c.y, dia.max(0.2), DEFAULT_CIRCLE_SEGS))
+            }
+            "hex" => {
+                let c = eval_xy(it.fields, "center") ?? Vec2.zero()
+                let flats = eval_qty_or(
+                    it.fields,
+                    "flat_to_flat",
+                    eval_qty_or(it.fields, "across_flats", eval_qty_or(it.fields, "flats", 20.0)),
+                ).max(0.2)
+                let ang = eval_qty_or(it.fields, "angle", 0.0)
+                return .Some(hex_polygon(c.x, c.y, flats, ang))
+            }
+            "polygon" | "polyline" => {
+                let raw_pts: Option<clearnc_core.ir.EvalVal> = match it.fields.lookup("points") {
+                    .Some(v) => .Some(v),
+                    .None => it.fields.lookup("vertices"),
+                }
+                let verts = parse_eval_vertices(raw_pts, it.fields.lookup("bulges"))
+                if verts.len() >= 3 {
+                    let pts = ensure_ccw(tessellate_loop(verts.view_of(), DEFAULT_ARC_SEGS))
+                    if pts.len() >= 3 { return .Some(pts) }
+                }
+                if it.fields.get_view("sides") is .Some(sv) {
+                    let n_f = sv.as_f64() ?? 0.0
+                    let n_sides = n_f.round().to_u64()
+                    if n_sides >= 3 {
+                        let c = eval_xy(it.fields, "center") ?? Vec2.zero()
+                        let ang = eval_qty_or(it.fields, "angle", 0.0)
+                        let circum_r: f64 = if it.fields.get_view("across_flats") is .Some(v) {
+                            let af = (v.as_f64() ?? 20.0).max(0.2)
+                            (af * 0.5) / (std.f64.PI / n_sides.to_f64()).cos()
+                        } else if it.fields.get_view("flat_to_flat") is .Some(v) {
+                            let af = (v.as_f64() ?? 20.0).max(0.2)
+                            (af * 0.5) / (std.f64.PI / n_sides.to_f64()).cos()
+                        } else if it.fields.get_view("flats") is .Some(v) {
+                            let af = (v.as_f64() ?? 20.0).max(0.2)
+                            (af * 0.5) / (std.f64.PI / n_sides.to_f64()).cos()
+                        } else if it.fields.get_view("across_corners") is .Some(v) {
+                            ((v.as_f64() ?? 20.0) * 0.5).max(0.1)
+                        } else if it.fields.get_view("dia") is .Some(v) {
+                            ((v.as_f64() ?? 20.0) * 0.5).max(0.1)
+                        } else if it.fields.get_view("rad") is .Some(v) {
+                            (v.as_f64() ?? 10.0).max(0.1)
+                        } else if it.fields.get_view("radius") is .Some(v) {
+                            (v.as_f64() ?? 10.0).max(0.1)
+                        } else {
+                            10.0
+                        }
+                        let base_ang = ang * std.f64.PI / 180.0
+                        let out: Vec<Vec2> = Vec.with_capacity(n_sides)
+                        for k in 0..n_sides {
+                            let a = base_ang + (k.to_f64() * std.f64.TAU / n_sides.to_f64())
+                            out.push(Vec2.new(c.x + circum_r * a.cos(), c.y + circum_r * a.sin()))
+                        }
+                        return .Some(out)
+                    }
+                }
+            }
+            "slot" => {
+                let w = eval_qty_or(it.fields, "width", 10.0).max(0.5)
+                if eval_xy(it.fields, "from") is .Some(a) {
+                    if eval_xy(it.fields, "to") is .Some(b) {
+                        return .Some(slot_polygon_endpoints(a, b, w))
+                    }
+                }
+                let c = eval_xy(it.fields, "center") ?? Vec2.zero()
+                let len = eval_qty_or(it.fields, "length", 30.0)
+                let ang = eval_qty_or(it.fields, "angle", 0.0)
+                return .Some(slot_polygon_center(c.x, c.y, len, w, ang))
+            }
+            _ => {}
+        }
+    }
+
+    // Path-style contour: start / line / arc items.
+    let path_pts: Vec<Vec2> = []
+    let prev: Option<Vec2> = .None
+    for it in cont.items {
+        if !(it.kind == "start" || it.kind == "line" || it.kind == "arc") { continue }
+        let .Some(pt) = eval_xy(it.fields, "point") else { continue }
+        match it.kind {
+            "start" => {
+                path_pts.push(pt)
+                prev = .Some(pt)
+            }
+            "line" => {
+                path_pts.push(pt)
+                prev = .Some(pt)
+            }
+            "arc" => {
+                if prev is .Some(p0) {
+                    if it.fields.get_view("bulge") is .Some(bv) {
+                        if bv.as_f64() is .Some(b) {
+                            let arc_pts = tessellate_arc_bulge(p0, pt, b, DEFAULT_ARC_SEGS)
+                            for k in 1..arc_pts.len() {
+                                path_pts.push(arc_pts[k])
+                            }
+                            path_pts.push(pt)
+                        } else {
+                            path_pts.push(pt)
+                        }
+                    } else if it.fields.get_view("rad") is .Some(rv) {
+                        if rv.as_f64() is .Some(r) {
+                            let cw = match eval_str_opt(it.fields, "direction") {
+                                .Some(d) => d == "cw",
+                                .None => false,
+                            }
+                            let arc_pts = tessellate_arc_rad(p0, pt, r, cw, DEFAULT_ARC_SEGS)
+                            for k in 1..arc_pts.len() {
+                                path_pts.push(arc_pts[k])
+                            }
+                            path_pts.push(pt)
+                        } else {
+                            path_pts.push(pt)
+                        }
+                    } else {
+                        path_pts.push(pt)
+                    }
+                } else {
+                    path_pts.push(pt)
+                }
+                prev = .Some(pt)
+            }
+            _ => {}
+        }
+    }
+    let cleaned = dedup_ring(path_pts.view_of(), 1e-5)
+    if cleaned.len() >= 3 {
+        return .Some(ensure_ccw(move cleaned))
+    }
+    .None
+}
+
+priv fn closest_pt_on_segment(p: Vec2, a: Vec2, b: Vec2) -> Vec2 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let len2 = dx * dx + dy * dy
+    if len2 <= 1e-18 { return a }
+    let t = (((p.x - a.x) * dx + (p.y - a.y) * dy) / len2).clamp(0.0, 1.0)
+    Vec2.new(a.x + t * dx, a.y + t * dy)
+}
+
+priv fn segments_intersect_2d(a1: Vec2, b1: Vec2, a2: Vec2, b2: Vec2) -> Option<Vec2> {
+    let r = b1.sub(a1)
+    let s = b2.sub(a2)
+    let rxs = r.cross(s)
+    if rxs.abs() <= 1e-12 { return .None }
+    let qp = a2.sub(a1)
+    let t = qp.cross(s) / rxs
+    let u = qp.cross(r) / rxs
+    if t >= -1e-9 && t <= 1.0 + 1e-9 && u >= -1e-9 && u <= 1.0 + 1e-9 {
+        let tc = t.clamp(0.0, 1.0)
+        .Some(Vec2.new(a1.x + tc * r.x, a1.y + tc * r.y))
+    } else {
+        .None
+    }
+}
+
+/// Exact minimum edge-to-edge distance (mm) and gap midpoint between two transformed contours.
+/// Returns `0.0` if the contours touch or overlap.
+pub fn min_contour_gap_mm(
+    c1: clearnc_core.ir.EvaluatedContour,
+    tf1: clearnc_core.ir.Transform2D,
+    c2: clearnc_core.ir.EvaluatedContour,
+    tf2: clearnc_core.ir.Transform2D,
+) -> Option<(f64, Vec2)> {
+    let .Some(raw1) = contour_to_polygon(c1) else { return .None }
+    let .Some(raw2) = contour_to_polygon(c2) else { return .None }
+    let p1: Vec<Vec2> = Vec.with_capacity(raw1.len())
+    for p in raw1 {
+        let (tx, ty) = tf1.apply_xy(p.x, p.y)
+        p1.push(Vec2.new(tx, ty))
+    }
+    let p2: Vec<Vec2> = Vec.with_capacity(raw2.len())
+    for p in raw2 {
+        let (tx, ty) = tf2.apply_xy(p.x, p.y)
+        p2.push(Vec2.new(tx, ty))
+    }
+    if p1.len() < 3 || p2.len() < 3 { return .None }
+
+    for pt in p1 {
+        if point_in_polygon(pt, p2.view_of()) { return .Some((0.0, pt)) }
+    }
+    for pt in p2 {
+        if point_in_polygon(pt, p1.view_of()) { return .Some((0.0, pt)) }
+    }
+
+    let n1 = p1.len()
+    let n2 = p2.len()
+    let best_d2 = std.f64.INFINITY
+    let best_mid = Vec2.zero()
+
+    for i in 0..n1 {
+        let a1 = p1[i]
+        let b1 = p1[(i + 1) % n1]
+        for j in 0..n2 {
+            let a2 = p2[j]
+            let b2 = p2[(j + 1) % n2]
+            if segments_intersect_2d(a1, b1, a2, b2) is .Some(ip) {
+                return .Some((0.0, ip))
+            }
+            let cands_a: [Vec2; 4] = [a1, b1, closest_pt_on_segment(a2, a1, b1), closest_pt_on_segment(b2, a1, b1)]
+            let cands_b: [Vec2; 4] = [closest_pt_on_segment(a1, a2, b2), closest_pt_on_segment(b1, a2, b2), a2, b2]
+            for k in 0..4u64 {
+                let q1 = cands_a[k]
+                let q2 = cands_b[k]
+                let d2 = q1.sub(q2).len_sq()
+                if d2 < best_d2 {
+                    best_d2 = d2
+                    best_mid = Vec2.new(0.5 * (q1.x + q2.x), 0.5 * (q1.y + q2.y))
+                }
+            }
+        }
+    }
+
+    if best_d2.is_finite() {
+        .Some((best_d2.sqrt(), best_mid))
+    } else {
+        .None
+    }
+}

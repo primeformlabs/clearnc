@@ -1,0 +1,2178 @@
+/// 5-Axis Milling flavor compiler (`mill_5axis`):
+/// - Compiles 3+2 indexed `work_plane` steps by lowering local 2.5D ops through
+///   `clearnc_core.compiler_mill3` and transforming every move into global workpiece
+///   coordinates `(x, y, z)` + unit tool axis `(tx, ty, tz)` + rotary angles `(a, b, c)`,
+///   while preserving exact local plane coordinates in `Move.meta.extra_num` for
+///   `G68.2` / `CYCLE800` / `G254` / `CALL OO88` post-processors.
+/// - Compiles simultaneous `sampled_5axis` pass-through paths with RTCP (`G43.4` / `G234` /
+///   `TRAORI` / `G169`) and `G93` inverse-time feed (`frn`).
+/// - Guarantees safe `+w` clearance retract and TWP/RTCP cancellation before every tool
+///   change, RTCP entry, and setup end.
+namespace clearnc_core.compiler_mill5
+
+/// Datum pickup strategy for `locate_datum` and `check_tool` operations.
+@derive(Copy, Eq, Hash, Show)
+pub enum PickupMode {
+    Manual,
+    Probe,
+}
+
+priv fn deg_to_rad(deg: f64) -> f64 {
+    deg * std.f64.PI / 180.0
+}
+
+priv fn rad_to_deg(rad: f64) -> f64 {
+    rad * 180.0 / std.f64.PI
+}
+
+priv fn clean_zero(v: f64) -> f64 {
+    if v.abs() < 1e-12 { 0.0 } else { v }
+}
+
+priv fn r4(v: f64) -> f64 {
+    let x = (v * 10000.0).round() / 10000.0
+    if x == 0.0 { 0.0 } else { x }
+}
+
+/// Compute right-handed orthonormal work-plane basis `(u, v, w)` for
+/// `R = Rz(C) * Ry(B) * Rx(A)`.
+/// `w` is the unit tool-axis vector in global workpiece coordinates (pointing tip -> spindle).
+pub fn work_plane_basis(
+    tilt_a_deg: f64,
+    tilt_b_deg: f64,
+    rotate_c_deg: f64,
+) -> ([f64; 3], [f64; 3], [f64; 3]) {
+    clearnc_core.surf3d_opt.work_plane_basis(tilt_a_deg, tilt_b_deg, rotate_c_deg)
+}
+
+/// `G68.2 I J K` (no `P`) Euler angles for the frame `work_plane_basis(a, b, c)`.
+/// Fanuc, Mitsubishi and Mazak read them as Z-X-Z: `R = Rz(I) * Rx(J) * Rz(K)`.
+/// An AC plane `(a, 0, c)` is `(c, a, 0)` and a BC plane `(0, b, c)` is `(c + 90, b, -90)`.
+pub fn g68_2_euler_zxz(
+    tilt_a_deg: f64,
+    tilt_b_deg: f64,
+    rotate_c_deg: f64,
+) -> (f64, f64, f64) {
+    if tilt_b_deg.abs() < 1e-9 {
+        return (rotate_c_deg, tilt_a_deg, 0.0)
+    }
+    if tilt_a_deg.abs() < 1e-9 {
+        return (rotate_c_deg + 90.0, tilt_b_deg, -90.0)
+    }
+    let (u, v, w) = work_plane_basis(tilt_a_deg, tilt_b_deg, rotate_c_deg)
+    let beta = w[2].clamp(-1.0, 1.0).acos()
+    if beta.sin().abs() > 1e-9 {
+        (
+            rad_to_deg(w[0].atan2(-w[1])),
+            rad_to_deg(beta),
+            rad_to_deg(u[2].atan2(v[2])),
+        )
+    } else {
+        (rad_to_deg(u[1].atan2(u[0])), rad_to_deg(beta), 0.0)
+    }
+}
+
+/// Orthonormal basis `(u, v, w)` of the `G68.2 I J K` Z-X-Z frame `R = Rz(I) * Rx(J) * Rz(K)`.
+pub fn basis_from_euler_zxz(
+    i_deg: f64,
+    j_deg: f64,
+    k_deg: f64,
+) -> ([f64; 3], [f64; 3], [f64; 3]) {
+    let ir = deg_to_rad(i_deg)
+    let jr = deg_to_rad(j_deg)
+    let kr = deg_to_rad(k_deg)
+    let si = ir.sin()
+    let ci = ir.cos()
+    let sj = jr.sin()
+    let cj = jr.cos()
+    let sk = kr.sin()
+    let ck = kr.cos()
+    let u: [f64; 3] = [
+        clean_zero(ci * ck - si * cj * sk),
+        clean_zero(si * ck + ci * cj * sk),
+        clean_zero(sj * sk),
+    ]
+    let v: [f64; 3] = [
+        clean_zero(-ci * sk - si * cj * ck),
+        clean_zero(-si * sk + ci * cj * ck),
+        clean_zero(sj * ck),
+    ]
+    let w: [f64; 3] = [
+        clean_zero(si * sj),
+        clean_zero(-ci * sj),
+        clean_zero(cj),
+    ]
+    (u, v, w)
+}
+
+/// ClearNC angles `(a, b, c)` with `work_plane_basis(a, b, c)` equal to `basis`:
+/// a pure AC `(a, 0, c)` or pure BC `(0, b, c)` plane when the basis is one
+/// (`prefer_bc` tries BC first), otherwise the general triple with `b` within +/-90 deg.
+pub fn abc_from_basis(
+    basis: ([f64; 3], [f64; 3], [f64; 3]),
+    prefer_bc: bool,
+) -> (f64, f64, f64) {
+    let (u, v, w) = basis
+    let has_ac = u[2].abs() < 1e-9
+    let has_bc = v[2].abs() < 1e-9
+    if prefer_bc {
+        if has_bc {
+            return (0.0, rad_to_deg((-u[2]).atan2(w[2])), rad_to_deg((-v[0]).atan2(v[1])))
+        }
+        if has_ac {
+            return (rad_to_deg(v[2].atan2(w[2])), 0.0, rad_to_deg(u[1].atan2(u[0])))
+        }
+    } else {
+        if has_ac {
+            return (rad_to_deg(v[2].atan2(w[2])), 0.0, rad_to_deg(u[1].atan2(u[0])))
+        }
+        if has_bc {
+            return (0.0, rad_to_deg((-u[2]).atan2(w[2])), rad_to_deg((-v[0]).atan2(v[1])))
+        }
+    }
+    let b = (-u[2]).clamp(-1.0, 1.0).asin()
+    if b.cos().abs() > 1e-9 {
+        (rad_to_deg(v[2].atan2(w[2])), rad_to_deg(b), rad_to_deg(u[1].atan2(u[0])))
+    } else {
+        (0.0, rad_to_deg(b), rad_to_deg((-v[0]).atan2(v[1])))
+    }
+}
+
+/// ClearNC angles `(a, b, c)` with `work_plane_basis(a, b, c)` equal to the `G68.2 I J K` frame:
+/// the inverse of `g68_2_euler_zxz`.
+pub fn abc_from_euler_zxz(i_deg: f64, j_deg: f64, k_deg: f64) -> (f64, f64, f64) {
+    if k_deg.abs() < 1e-6 {
+        return (j_deg, 0.0, i_deg)
+    }
+    if (k_deg + 90.0).abs() < 1e-6 {
+        return (0.0, j_deg, i_deg - 90.0)
+    }
+    abc_from_basis(basis_from_euler_zxz(i_deg, j_deg, k_deg), false)
+}
+
+/// Compute a pure `+w` tool-axis retract target `(safe_global, local_x, local_y, target_local_z, delta)`
+/// for cancelling a tilted work plane from `cur_global` to at least `retract_z` along `w`.
+/// Returns `.None` when the tool is already at or above `retract_z`.
+pub fn compute_wp_cancel_retract(
+    origin: [f64; 3],
+    tilt_a_deg: f64,
+    tilt_b_deg: f64,
+    rotate_c_deg: f64,
+    cur_global: [f64; 3],
+    retract_z: f64,
+) -> Option<([f64; 3], f64, f64, f64, f64)> {
+    let (u, v, w) = work_plane_basis(tilt_a_deg, tilt_b_deg, rotate_c_deg)
+    let rx = cur_global[0] - origin[0]
+    let ry = cur_global[1] - origin[1]
+    let rz = cur_global[2] - origin[2]
+    let cur_lx = rx * u[0] + ry * u[1] + rz * u[2]
+    let cur_ly = rx * v[0] + ry * v[1] + rz * v[2]
+    let cur_lz = rx * w[0] + ry * w[1] + rz * w[2]
+    let delta = retract_z - cur_lz
+    if delta <= 1e-4 {
+        return .None
+    }
+    let safe_pt: [f64; 3] = [
+        r4(cur_global[0] + w[0] * delta),
+        r4(cur_global[1] + w[1] * delta),
+        r4(cur_global[2] + w[2] * delta),
+    ]
+    .Some((safe_pt, r4(cur_lx), r4(cur_ly), r4(retract_z), delta))
+}
+
+priv fn transform_pt(
+    origin: [f64; 3],
+    u: [f64; 3],
+    v: [f64; 3],
+    w: [f64; 3],
+    lx: f64,
+    ly: f64,
+    lz: f64,
+) -> [f64; 3] {
+    [
+        r4(origin[0] + lx * u[0] + ly * v[0] + lz * w[0]),
+        r4(origin[1] + lx * u[1] + ly * v[1] + lz * w[1]),
+        r4(origin[2] + lx * u[2] + ly * v[2] + lz * w[2]),
+    ]
+}
+
+priv fn normalize_vec3(x: f64, y: f64, z: f64) -> [f64; 3] {
+    let n = (x * x + y * y + z * z).sqrt()
+    if n < 1e-9 {
+        [0.0, 0.0, 1.0]
+    } else {
+        [r4(x / n), r4(y / n), r4(z / n)]
+    }
+}
+
+// ============================================================================
+// EvalVal Field Helpers
+// ============================================================================
+
+priv fn q_opt(fields: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<f64> {
+    if fields.get_view(key) is .Some(v) {
+        return v.as_f64()
+    }
+    .None
+}
+
+priv fn q_or(fields: Map<str, clearnc_core.ir.EvalVal>, key: str, fallback: f64) -> f64 {
+    q_opt(fields, key) ?? fallback
+}
+
+priv fn str_opt(fields: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<str> {
+    if fields.get_view(key) is .Some(v) {
+        return v.as_str()
+    }
+    .None
+}
+
+priv fn op_tool_name(op: clearnc_core.ir.ExpandedOp) -> Option<str> {
+    match str_opt(op.fields, "tool") {
+        .Some(s) => if s.is_empty() { .None } else { .Some(s) },
+        .None => .None,
+    }
+}
+
+/// Resolve spindle speed in RPM for a 5-axis operation, converting `SurfaceSpeed` (`m/min`)
+/// via tool diameter or metric tap specification (`M8x1.25` -> `8mm`).
+pub fn op_spindle_rpm(
+    prog: clearnc_core.ir.ExpandedProgram,
+    op: clearnc_core.ir.ExpandedOp,
+    tool_name: str,
+) -> f64 {
+    if op.fields.get_view("speed") is .Some(sv) {
+        if sv.as_qty() is .Some(sp) {
+            if sp.dimension == .SpindleSpeed {
+                return sp.value
+            }
+            if sp.dimension == .SurfaceSpeed {
+                let dia_from_tool: Option<f64> = match prog.tools.get_view(tool_name) {
+                    .Some(tdef) => q_opt(tdef.fields, "dia"),
+                    .None => .None,
+                }
+                let dia_raw = match dia_from_tool {
+                    .Some(d) => d,
+                    .None => {
+                        let spec_s = match str_opt(op.fields, "spec") {
+                            .Some(s) => s,
+                            .None => match prog.tools.get_view(tool_name) {
+                                .Some(tdef) => str_opt(tdef.fields, "spec") ?? "",
+                                .None => "",
+                            },
+                        }
+                        match clearnc_core.compiler_mill3.parse_tap_spec(spec_s) {
+                            .Some(ts) => ts.major_dia_mm,
+                            .None => 10.0,
+                        }
+                    }
+                }
+                let dia = dia_raw.max(0.5)
+                return ((1000.0 * sp.value) / (std.f64.PI * dia)).round()
+            }
+            return sp.value
+        }
+    }
+    6000.0
+}
+
+priv fn op_coolant(op: clearnc_core.ir.ExpandedOp) -> str {
+    str_opt(op.fields, "coolant") ?? "flood"
+}
+
+priv fn op_z_top(op: clearnc_core.ir.ExpandedOp) -> f64 {
+    match q_opt(op.fields, "z_top") {
+        .Some(v) => v,
+        .None => match q_opt(op.fields, "z_face") {
+            .Some(v) => v,
+            .None => q_or(op.fields, "from_z", 0.0),
+        },
+    }
+}
+
+priv fn wp_is_tilted(wp: Option<clearnc_core.ir.WorkPlaneSpec>) -> bool {
+    match wp {
+        .Some(w) => {
+            w.tilt_a_deg.abs() > 1e-4
+                || w.tilt_b_deg.abs() > 1e-4
+                || w.rotate_c_deg.abs() > 1e-4
+                || w.origin_mm.x.abs() > 1e-4
+                || w.origin_mm.y.abs() > 1e-4
+                || w.origin_mm.z.abs() > 1e-4
+        }
+        .None => false,
+    }
+}
+
+priv fn wp_same(
+    a: Option<clearnc_core.ir.WorkPlaneSpec>,
+    b: Option<clearnc_core.ir.WorkPlaneSpec>,
+) -> bool {
+    clearnc_core.surf3d_opt.work_planes_geometrically_same(a, b)
+}
+
+priv fn is_standard_3plus2_op(op: clearnc_core.ir.ExpandedOp) -> bool {
+    match op.kind {
+        "check_tool"
+        | "locate_datum"
+        | "sampled_5axis"
+        | "clamp_swap"
+        | "reclamp"
+        | "datum_pickup"
+        | "dwell" => false,
+        _ => op_tool_name(op).is_some(),
+    }
+}
+
+priv fn extract_stock_aabb_3d(
+    prog: clearnc_core.ir.ExpandedProgram,
+) -> Option<clearnc_core.surf3d_opt.Aabb3D> {
+    let form = str_opt(prog.stock, "form") ?? "block"
+    match form {
+        "tube" => {
+            let r = q_or(prog.stock, "od", 80.0) * 0.5
+            let h = q_opt(prog.stock, "length") ?? q_or(prog.stock, "height", 60.0)
+            .Some(clearnc_core.surf3d_opt.Aabb3D {
+                min: [-r, -r, -h],
+                max: [r, r, 0.0],
+            })
+        }
+        "cylinder" => {
+            let r = q_or(prog.stock, "dia", 80.0) * 0.5
+            let h = q_opt(prog.stock, "height") ?? q_or(prog.stock, "length", 60.0)
+            .Some(clearnc_core.surf3d_opt.Aabb3D {
+                min: [-r, -r, -h],
+                max: [r, r, 0.0],
+            })
+        }
+        _ => {
+            if prog.stock.get_view("size") is .Some(.Tuple(items)) {
+                if items.len() == 3 {
+                    let .Some(sx) = items[0].as_f64() else { return .None }
+                    let .Some(sy) = items[1].as_f64() else { return .None }
+                    let .Some(sz) = items[2].as_f64() else { return .None }
+                    return .Some(clearnc_core.surf3d_opt.Aabb3D {
+                        min: [-sx * 0.5, -sy * 0.5, -sz],
+                        max: [sx * 0.5, sy * 0.5, 0.0],
+                    })
+                }
+            }
+            .None
+        }
+    }
+}
+
+priv fn eval_as_xyz(v: clearnc_core.ir.EvalVal) -> Option<[f64; 3]> {
+    match v {
+        .Tuple(items) => {
+            if items.len() != 3 { return .None }
+            let .Some(x) = items[0].as_f64() else { return .None }
+            let .Some(y) = items[1].as_f64() else { return .None }
+            let .Some(z) = items[2].as_f64() else { return .None }
+            .Some([x, y, z])
+        }
+        _ => .None,
+    }
+}
+
+priv fn extract_setup_keepouts_3d(
+    setup: clearnc_core.ir.ExpandedSetup,
+) -> Vec<clearnc_core.surf3d_opt.Aabb3D> {
+    let out: Vec<clearnc_core.surf3d_opt.Aabb3D> = []
+    let .Some(ko_val) = setup.workholding.get_view("keep_out") else { return out }
+    let .List(items) = ko_val else { return out }
+    for it in items {
+        let .Call { name: _, args: _, kwargs } = it else { continue }
+        let z_min = q_opt(kwargs, "z_min") ?? q_or(kwargs, "z_bottom", 0.0)
+        let z_max = q_or(kwargs, "z_top", 16.0)
+        let zlo = z_min.min(z_max)
+        let zhi = z_min.max(z_max)
+
+        let poly_opt: Option<view clearnc_core.ir.EvalVal> = match kwargs.get_view("polygon") {
+            .Some(v) => .Some(v),
+            .None => match kwargs.get_view("points") {
+                .Some(v) => .Some(v),
+                .None => kwargs.get_view("vertices"),
+            },
+        }
+        if poly_opt is .Some(pv) {
+            let bulges = kwargs.get_cloned("bulges")
+            let verts = clearnc_core.geom2d.parse_eval_vertices(.Some(pv.to_owned()), bulges)
+            let pts = clearnc_core.geom2d.tessellate_loop(
+                verts.view_of(),
+                clearnc_core.geom2d.DEFAULT_ARC_SEGS,
+            )
+            if clearnc_core.geom2d.polygon_bounds(pts.view_of()) is .Some(b) {
+                out.push(clearnc_core.surf3d_opt.Aabb3D {
+                    min: [b.x_min, b.y_min, zlo],
+                    max: [b.x_max, b.y_max, zhi],
+                })
+                continue
+            }
+        }
+
+        let from_xyz: Option<[f64; 3]> = match kwargs.get_view("from") {
+            .Some(v) => eval_as_xyz(v),
+            .None => .None,
+        }
+        let to_xyz: Option<[f64; 3]> = match kwargs.get_view("to") {
+            .Some(v) => eval_as_xyz(v),
+            .None => .None,
+        }
+        if from_xyz is .Some(a) && to_xyz is .Some(b) {
+            out.push(clearnc_core.surf3d_opt.Aabb3D {
+                min: [a[0].min(b[0]), a[1].min(b[1]), a[2].min(b[2])],
+                max: [a[0].max(b[0]), a[1].max(b[1]), a[2].max(b[2])],
+            })
+            continue
+        }
+
+        let cen_xyz: Option<[f64; 3]> = match kwargs.get_view("center") {
+            .Some(v) => eval_as_xyz(v),
+            .None => .None,
+        }
+        let sz_xyz: Option<[f64; 3]> = match kwargs.get_view("size") {
+            .Some(v) => eval_as_xyz(v),
+            .None => .None,
+        }
+        if cen_xyz is .Some(c) && sz_xyz is .Some(s) {
+            let hx = s[0].abs() * 0.5
+            let hy = s[1].abs() * 0.5
+            let hz = s[2].abs() * 0.5
+            out.push(clearnc_core.surf3d_opt.Aabb3D {
+                min: [c[0] - hx, c[1] - hy, c[2] - hz],
+                max: [c[0] + hx, c[1] + hy, c[2] + hz],
+            })
+            continue
+        }
+
+        let from_xy: Option<(f64, f64)> = match kwargs.get_view("from") {
+            .Some(v) => v.as_xy(),
+            .None => .None,
+        }
+        let to_xy: Option<(f64, f64)> = match kwargs.get_view("to") {
+            .Some(v) => v.as_xy(),
+            .None => .None,
+        }
+        if from_xy is .Some(a) && to_xy is .Some(b) {
+            out.push(clearnc_core.surf3d_opt.Aabb3D {
+                min: [a.0.min(b.0), a.1.min(b.1), zlo],
+                max: [a.0.max(b.0), a.1.max(b.1), zhi],
+            })
+            continue
+        }
+
+        let cen_xy: Option<(f64, f64)> = match kwargs.get_view("center") {
+            .Some(v) => v.as_xy(),
+            .None => .None,
+        }
+        let sz_xy: Option<(f64, f64)> = match kwargs.get_view("size") {
+            .Some(v) => v.as_xy(),
+            .None => .None,
+        }
+        if cen_xy is .Some(c) && sz_xy is .Some(s) {
+            let hx = s.0.abs() * 0.5
+            let hy = s.1.abs() * 0.5
+            out.push(clearnc_core.surf3d_opt.Aabb3D {
+                min: [c.0 - hx, c.1 - hy, zlo],
+                max: [c.0 + hx, c.1 + hy, zhi],
+            })
+        }
+    }
+    out
+}
+
+priv fn extract_prog_c_limits(prog: clearnc_core.ir.ExpandedProgram) -> Option<[f64; 2]> {
+    if prog.machine.get_view("c_limits") is .Some(.Range { start, end }) {
+        let .Some(a) = start.view().as_f64() else { return .None }
+        let .Some(b) = end.view().as_f64() else { return .None }
+        return .Some([a.min(b), a.max(b)])
+    }
+    .None
+}
+
+priv fn op_local_start_xy(local_moves: [clearnc_core.ir.Move]) -> Option<(f64, f64)> {
+    for m in local_moves {
+        if m.kind is "tool_change" | "spindle" | "coolant" {
+            continue
+        }
+        if m.x.is_some() || m.y.is_some() {
+            return .Some((m.x ?? 0.0, m.y ?? 0.0))
+        }
+    }
+    .None
+}
+
+priv fn op_local_end_xy(local_moves: [clearnc_core.ir.Move]) -> (f64, f64) {
+    let lx: f64 = 0.0
+    let ly: f64 = 0.0
+    for m in local_moves {
+        if m.kind is "tool_change" | "spindle" | "coolant" {
+            continue
+        }
+        if m.x is .Some(x) {
+            lx = x
+        }
+        if m.y is .Some(y) {
+            ly = y
+        }
+    }
+    (lx, ly)
+}
+
+priv fn set_plane_basis_meta(
+    mut meta: clearnc_core.ir.MoveMeta,
+    u: [f64; 3],
+    v: [f64; 3],
+    w: [f64; 3],
+) {
+    meta.extra_num.insert("plane_u_x", r4(u[0]))
+    meta.extra_num.insert("plane_u_y", r4(u[1]))
+    meta.extra_num.insert("plane_u_z", r4(u[2]))
+    meta.extra_num.insert("plane_v_x", r4(v[0]))
+    meta.extra_num.insert("plane_v_y", r4(v[1]))
+    meta.extra_num.insert("plane_v_z", r4(v[2]))
+    meta.extra_num.insert("plane_w_x", r4(w[0]))
+    meta.extra_num.insert("plane_w_y", r4(w[1]))
+    meta.extra_num.insert("plane_w_z", r4(w[2]))
+}
+
+priv fn parse_wo_num(wo: str, fallback: u64) -> u64 {
+    let trimmed = wo.trim()
+    if trimmed.len() >= 2 {
+        let first = trimmed.byte(0)
+        if first == 'G' || first == 'g' {
+            let tail: view str = trimmed[1..]
+            let parsed = try { std.num.parse_u64(tail)? } catch {
+                std.Malformed { .. } => 0,
+                std.Overflow { .. } => 0,
+            }
+            if parsed > 0 {
+                return parsed
+            }
+        }
+    }
+    fallback
+}
+
+priv fn resolve_has_probe(
+    prog: clearnc_core.ir.ExpandedProgram,
+    setup: clearnc_core.ir.ExpandedSetup,
+    pickup_mode: PickupMode,
+) -> bool {
+    if pickup_mode == .Probe {
+        return true
+    }
+    if str_opt(setup.datum, "pickup") is .Some(s) {
+        if s == "probe" { return true }
+    }
+    if str_opt(setup.datum, "mode") is .Some(s) {
+        if s == "probe" { return true }
+    }
+    for k in prog.tools.keys_view() {
+        if prog.tools.get_view(k) is .Some(td) {
+            if str_opt(td.fields, "type") is .Some(tt) {
+                if tt == "touch_probe" || tt == "probe" {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn find_probe_tool_name(
+    prog: clearnc_core.ir.ExpandedProgram,
+    op: clearnc_core.ir.ExpandedOp,
+) -> str {
+    if str_opt(op.fields, "probe") is .Some(p) {
+        if !p.is_empty() { return p }
+    }
+    if str_opt(op.fields, "tool") is .Some(t) {
+        if !t.is_empty() { return t }
+    }
+    for k in prog.tools.keys_view() {
+        if prog.tools.get_view(k) is .Some(td) {
+            if str_opt(td.fields, "type") is .Some(tt) {
+                if tt == "touch_probe" || tt == "probe" {
+                    return k.clone()
+                }
+            }
+        }
+    }
+    ""
+}
+
+// ============================================================================
+// Setup Mutable Compilation State
+// ============================================================================
+
+priv struct Mill5SetupState {
+    moves: Vec<clearnc_core.ir.Move> = [],
+    active_tool: Option<str> = .None,
+    active_rpm: Option<f64> = .None,
+    active_coolant: Option<str> = .None,
+    active_wp: Option<clearnc_core.ir.WorkPlaneSpec> = .None,
+    active_wp_idx: u64 = 0,
+    cur_global: [f64; 3] = [0.0, 0.0, 60.0],
+    cur_axis: [f64; 3] = [0.0, 0.0, 1.0],
+    cur_rotary: [f64; 3] = [0.0, 0.0, 0.0],
+}
+
+priv fn emit_wp_cancel(
+    mut st: Mill5SetupState,
+    retract_z: f64,
+    clr_sphere: f64,
+    step_index: u64,
+    step_title: str,
+    source_line: u64,
+    setup_title: str,
+) {
+    let .Some(prev_wp) = st.active_wp.clone() else { return }
+    st.active_wp = .None
+    let orig: [f64; 3] = [prev_wp.origin_mm.x, prev_wp.origin_mm.y, prev_wp.origin_mm.z]
+    let (u, v, w) = work_plane_basis(prev_wp.tilt_a_deg, prev_wp.tilt_b_deg, prev_wp.rotate_c_deg)
+
+    if st.active_tool.is_some() {
+        if compute_wp_cancel_retract(
+            orig,
+            prev_wp.tilt_a_deg,
+            prev_wp.tilt_b_deg,
+            prev_wp.rotate_c_deg,
+            st.cur_global,
+            retract_z,
+        ) is .Some((safe_pt, cur_lx, cur_ly, target_lz, _)) {
+            let meta = clearnc_core.ir.MoveMeta {}
+            meta.extra_bool.insert("retract", true)
+            meta.extra_bool.insert("wp_cancel_retract", true)
+            meta.extra_num.insert("local_x", cur_lx)
+            meta.extra_num.insert("local_y", cur_ly)
+            meta.extra_num.insert("local_z", target_lz)
+            meta.extra_str.insert("work_plane", prev_wp.name.clone())
+            set_plane_basis_meta(mut meta, u, v, w)
+            st.moves.push(clearnc_core.ir.Move {
+                kind: "rapid",
+                x: .Some(safe_pt[0]),
+                y: .Some(safe_pt[1]),
+                z: .Some(safe_pt[2]),
+                a: .Some(r4(prev_wp.tilt_a_deg)),
+                b: .Some(r4(prev_wp.tilt_b_deg)),
+                c: .Some(r4(prev_wp.rotate_c_deg)),
+                tx: .Some(r4(w[0])),
+                ty: .Some(r4(w[1])),
+                tz: .Some(r4(w[2])),
+                work_plane: .Some(prev_wp.name.clone()),
+                tool_name: st.active_tool.clone(),
+                meta,
+                setup_title: setup_title.clone(),
+                step_index,
+                step_title: step_title.clone(),
+                op_kind: "work_plane",
+                source_line,
+            })
+            st.cur_global = safe_pt
+        }
+    }
+
+    let off_meta = clearnc_core.ir.MoveMeta {
+        retract_z_mm: .Some(r4(retract_z)),
+    }
+    off_meta.extra_str.insert("plane_name", prev_wp.name.clone())
+    off_meta.extra_num.insert("clearance_sphere_rad", clr_sphere)
+    off_meta.extra_num.insert("retract_z", r4(retract_z))
+    st.moves.push(clearnc_core.ir.Move {
+        kind: "work_plane_off",
+        x: .Some(st.cur_global[0]),
+        y: .Some(st.cur_global[1]),
+        z: .Some(st.cur_global[2]),
+        a: .Some(0.0),
+        b: .Some(0.0),
+        c: .Some(0.0),
+        tx: .Some(0.0),
+        ty: .Some(0.0),
+        tz: .Some(1.0),
+        work_plane: .None,
+        meta: off_meta,
+        setup_title: setup_title.clone(),
+        step_index,
+        step_title: step_title.clone(),
+        op_kind: "work_plane",
+        source_line,
+    })
+    st.cur_axis = [0.0, 0.0, 1.0]
+    st.cur_rotary = [0.0, 0.0, 0.0]
+}
+
+priv fn emit_work_plane_on(
+    mut st: Mill5SetupState,
+    wp: clearnc_core.ir.WorkPlaneSpec,
+    prog_c_limits: Option<[f64; 2]>,
+    step_index: u64,
+    step_title: str,
+    fallback_line: u64,
+    setup_title: str,
+) {
+    st.active_wp_idx += 1
+    let wname = if wp.name.is_empty() {
+        "Plane_${st.active_wp_idx}"
+    } else {
+        wp.name.clone()
+    }
+    let orig: [f64; 3] = [wp.origin_mm.x, wp.origin_mm.y, wp.origin_mm.z]
+    let (u, v, w) = work_plane_basis(wp.tilt_a_deg, wp.tilt_b_deg, wp.rotate_c_deg)
+
+    let wp_meta = clearnc_core.ir.MoveMeta {}
+    wp_meta.extra_str.insert("name", wname.clone())
+    wp_meta.extra_num.insert("index", st.active_wp_idx.to_f64())
+    wp_meta.extra_num.insert("tilt_a_deg", r4(wp.tilt_a_deg))
+    wp_meta.extra_num.insert("tilt_b_deg", r4(wp.tilt_b_deg))
+    wp_meta.extra_num.insert("rotate_c_deg", r4(wp.rotate_c_deg))
+    wp_meta.extra_num.insert("origin_x", r4(orig[0]))
+    wp_meta.extra_num.insert("origin_y", r4(orig[1]))
+    wp_meta.extra_num.insert("origin_z", r4(orig[2]))
+    set_plane_basis_meta(mut wp_meta, u, v, w)
+    if prog_c_limits is .Some(cl) {
+        wp_meta.extra_num.insert("c_limit_lo", r4(cl[0]))
+        wp_meta.extra_num.insert("c_limit_hi", r4(cl[1]))
+    }
+
+    let src_line = if wp.span.line > 0 { wp.span.line } else { fallback_line }
+    st.moves.push(clearnc_core.ir.Move {
+        kind: "work_plane_on",
+        x: .Some(orig[0]),
+        y: .Some(orig[1]),
+        z: .Some(orig[2]),
+        a: .Some(r4(wp.tilt_a_deg)),
+        b: .Some(r4(wp.tilt_b_deg)),
+        c: .Some(r4(wp.rotate_c_deg)),
+        tx: .Some(r4(w[0])),
+        ty: .Some(r4(w[1])),
+        tz: .Some(r4(w[2])),
+        work_plane: .Some(wname),
+        tool_name: st.active_tool.clone(),
+        meta: wp_meta,
+        setup_title: setup_title.clone(),
+        step_index,
+        step_title: step_title.clone(),
+        op_kind: "work_plane",
+        source_line: src_line,
+    })
+    st.active_wp = .Some(wp.clone())
+    st.cur_axis = [r4(w[0]), r4(w[1]), r4(w[2])]
+    st.cur_rotary = [r4(wp.tilt_a_deg), r4(wp.tilt_b_deg), r4(wp.rotate_c_deg)]
+}
+
+priv fn ensure_tool(
+    mut st: Mill5SetupState,
+    mut tools_used: Vec<str>,
+    tname: str,
+    rpm: f64,
+    cool: str,
+    retract_z: f64,
+    clr_sphere: f64,
+    step_index: u64,
+    step_title: str,
+    op_kind: str,
+    source_line: u64,
+    setup_title: str,
+) {
+    let need_tc = match st.active_tool {
+        .Some(cur) => cur != tname,
+        .None => true,
+    }
+    if need_tc {
+        // Safety invariant: NEVER change tools while a tilted work plane is active.
+        emit_wp_cancel(
+            mut st,
+            retract_z,
+            clr_sphere,
+            step_index,
+            step_title,
+            source_line,
+            setup_title,
+        )
+        if !tools_used.contains(tname) {
+            tools_used.push(tname.clone())
+        }
+        let tc_meta = clearnc_core.ir.MoveMeta {}
+        tc_meta.extra_str.insert("tool", tname.clone())
+        st.moves.push(clearnc_core.ir.Move {
+            kind: "tool_change",
+            tool_name: .Some(tname.clone()),
+            meta: tc_meta,
+            setup_title: setup_title.clone(),
+            step_index,
+            step_title: step_title.clone(),
+            op_kind: op_kind.clone(),
+            source_line,
+        })
+        st.active_tool = .Some(tname.clone())
+        st.active_rpm = .None
+        st.active_coolant = .None
+    }
+
+    let need_rpm = match st.active_rpm {
+        .Some(r) => (r - rpm).abs() > 0.5,
+        .None => true,
+    }
+    if need_rpm {
+        st.moves.push(clearnc_core.ir.Move {
+            kind: "spindle",
+            spindle_rpm: .Some(rpm),
+            spindle_dir: .Some("cw"),
+            tool_name: .Some(tname.clone()),
+            setup_title: setup_title.clone(),
+            step_index,
+            step_title: step_title.clone(),
+            op_kind: op_kind.clone(),
+            source_line,
+        })
+        st.active_rpm = .Some(rpm)
+    }
+
+    let need_cool = match st.active_coolant {
+        .Some(c) => c != cool,
+        .None => true,
+    }
+    if need_cool {
+        st.moves.push(clearnc_core.ir.Move {
+            kind: "coolant",
+            coolant: .Some(cool.clone()),
+            tool_name: .Some(tname.clone()),
+            setup_title: setup_title.clone(),
+            step_index,
+            step_title: step_title.clone(),
+            op_kind: op_kind.clone(),
+            source_line,
+        })
+        st.active_coolant = .Some(cool.clone())
+    }
+}
+
+/// Lower a single 2.5D operation in local work-plane coordinates by delegating to `compiler_mill3`.
+/// Also synthesizes local 3D surfacing paths via `surf3d_opt` for `level_rough` / `surface_finish`.
+priv fn lower_single_op_local(
+    prog: clearnc_core.ir.ExpandedProgram,
+    setup: clearnc_core.ir.ExpandedSetup,
+    step: clearnc_core.ir.ExpandedStep,
+    op: clearnc_core.ir.ExpandedOp,
+    retract_z: f64,
+    clearance_z: f64,
+) -> Vec<clearnc_core.ir.Move> {
+    let sub_stock = prog.stock.clone()
+    if !sub_stock.contains("size") {
+        let form = str_opt(sub_stock, "form") ?? "block"
+        let (sx, sy, sz): (f64, f64, f64) = match form {
+            "tube" => {
+                let od = q_or(sub_stock, "od", 80.0)
+                let len = q_opt(sub_stock, "length") ?? q_or(sub_stock, "height", 60.0)
+                (od, od, len)
+            }
+            "cylinder" => {
+                let dia = q_or(sub_stock, "dia", 80.0)
+                let h = q_opt(sub_stock, "height") ?? q_or(sub_stock, "length", 60.0)
+                (dia, dia, h)
+            }
+            _ => (100.0, 100.0, 40.0),
+        }
+        let sz_items: Vec<clearnc_core.ir.EvalVal> = [
+            .Qty(clearnc_core.units.Quantity.mm(sx)),
+            .Qty(clearnc_core.units.Quantity.mm(sy)),
+            .Qty(clearnc_core.units.Quantity.mm(sz)),
+        ]
+        sub_stock.insert("size", .Tuple(move sz_items))
+    }
+
+    let sub_op = op.clone()
+    sub_op.work_plane = .None
+    let sub_prog = clearnc_core.ir.ExpandedProgram {
+        spec_version: prog.spec_version.clone(),
+        name: prog.name.clone(),
+        flavor: "mill_3axis",
+        units: prog.units.clone(),
+        material: prog.material.clone(),
+        hardness_hb: prog.hardness_hb,
+        author: prog.author.clone(),
+        tool_order: .Some("strict"),
+        params: prog.params.clone(),
+        machine: Map.new(),
+        stock: sub_stock,
+        tools: prog.tools.clone(),
+        tools_declared: prog.tools_declared.clone(),
+        tool_declared_slots: prog.tool_declared_slots.clone(),
+        profiles: Map.new(),
+        contours: prog.contours.clone(),
+        points: prog.points.clone(),
+        setups: [
+            clearnc_core.ir.ExpandedSetup {
+                index: setup.index,
+                title: setup.title.clone(),
+                orientation: setup.orientation.clone(),
+                workholding: Map.new(),
+                datum: setup.datum.clone(),
+                safety: setup.safety.clone(),
+                steps: [
+                    clearnc_core.ir.ExpandedStep {
+                        index: step.index,
+                        title: step.title.clone(),
+                        order: .Some("strict"),
+                        already_done: step.already_done,
+                        ops: [sub_op],
+                        span: step.span,
+                    },
+                ],
+                span: setup.span,
+            },
+        ],
+    }
+
+    let sub_plan = clearnc_core.compiler_mill3.compile_mill3(sub_prog)
+    let raw_moves: Vec<clearnc_core.ir.Move> = if !sub_plan.setups.is_empty() {
+        sub_plan.setups[0].moves.clone()
+    } else {
+        []
+    }
+
+    let has_motion = for m in raw_moves {
+        if !(m.kind is "tool_change" | "spindle" | "coolant") && m.op_kind != "setup_end" {
+            break true
+        }
+    } else {
+        false
+    }
+
+    if !has_motion && (op.kind == "level_rough" || op.kind == "surface_finish") {
+        return lower_local_3d_surfacing(prog, setup, step, op, retract_z, clearance_z)
+    }
+
+    // Tag adaptive roughing strategy if requested on pocket / rest_pocket.
+    let is_adaptive = match str_opt(op.fields, "strategy") {
+        .Some(s) => s == "adaptive" || s == "hem",
+        .None => false,
+    }
+    if is_adaptive {
+        for m in mut raw_moves {
+            if m.kind is "linear" | "arc_cw" | "arc_ccw" {
+                m.meta.extra_bool.insert("adaptive_rough", true)
+            }
+        }
+    }
+
+    raw_moves
+}
+
+/// Synthesize local 3D steep-and-shallow or adaptive Z-slice surfacing moves using `surf3d_opt`.
+priv fn lower_local_3d_surfacing(
+    prog: clearnc_core.ir.ExpandedProgram,
+    setup: clearnc_core.ir.ExpandedSetup,
+    step: clearnc_core.ir.ExpandedStep,
+    op: clearnc_core.ir.ExpandedOp,
+    retract_z: f64,
+    clearance_z: f64,
+) -> Vec<clearnc_core.ir.Move> {
+    let out: Vec<clearnc_core.ir.Move> = []
+    let tname = op_tool_name(op) ?? ""
+    let tool_dia = match prog.tools.get_view(tname) {
+        .Some(td) => q_or(td.fields, "dia", 8.0),
+        .None => 8.0,
+    }
+    let z_top = op_z_top(op)
+    let z_bot = q_or(op.fields, "z_bottom", z_top - 4.0)
+    let feed = q_or(op.fields, "feed", 1000.0)
+    let plunge_feed = (feed * 0.4).max(200.0)
+
+    // Determine XY bounds from boundary/contour or fallback 20x20 box.
+    let x0: f64 = -10.0
+    let x1: f64 = 10.0
+    let y0: f64 = -10.0
+    let y1: f64 = 10.0
+    let cname_opt: Option<str> = match str_opt(op.fields, "boundary") {
+        .Some(c) => .Some(c),
+        .None => str_opt(op.fields, "contour"),
+    }
+    if cname_opt is .Some(cname) {
+        if prog.contours.get_view(cname) is .Some(cont) {
+            if clearnc_core.geom2d.contour_to_polygon(cont) is .Some(poly) {
+                if clearnc_core.geom2d.polygon_bounds(poly.view_of()) is .Some(b) {
+                    let inset = (tool_dia * 0.5).min(b.min_span() * 0.4)
+                    x0 = b.x_min + inset
+                    x1 = b.x_max - inset
+                    y0 = b.y_min + inset
+                    y1 = b.y_max - inset
+                }
+            }
+        }
+    }
+
+    let base = clearnc_core.ir.Move {
+        tool_name: if tname.is_empty() { .None } else { .Some(tname) },
+        setup_title: setup.title.clone(),
+        step_index: step.index,
+        step_title: step.title.clone(),
+        op_kind: op.kind.clone(),
+        source_line: op.span.line,
+    }
+
+    if op.kind == "level_rough" {
+        let step_down = q_or(op.fields, "step_down", 2.0)
+        let step_over = q_or(op.fields, "step_over", tool_dia * 0.4)
+        let model = clearnc_core.surf3d_opt.SurfaceModel3D.FloorFillet {
+            z_top,
+            z_bottom: z_bot,
+            corner_rad: tool_dia * 0.5,
+        }
+        let slices = clearnc_core.surf3d_opt.plan_adaptive_z_slices(
+            z_top,
+            z_bot,
+            step_down,
+            step_over,
+            model,
+            clearnc_core.surf3d_opt.DEFAULT_ADAPTIVE_GAP_RATIO,
+        )
+        out.push(clearnc_core.ir.Move {
+            kind: "rapid",
+            x: .Some(x0),
+            y: .Some(y0),
+            z: .Some(retract_z),
+            ..base.clone()
+        })
+        for sl in slices {
+            out.push(clearnc_core.ir.Move {
+                kind: "rapid",
+                z: .Some((sl.z_stock_top + clearance_z).min(retract_z)),
+                ..base.clone()
+            })
+            let plunge_meta = clearnc_core.ir.MoveMeta {}
+            plunge_meta.extra_bool.insert("adaptive_rough", true)
+            out.push(clearnc_core.ir.Move {
+                kind: "linear",
+                z: .Some(r4(sl.z)),
+                feed: .Some(plunge_feed),
+                meta: plunge_meta,
+                ..base.clone()
+            })
+            let cut_meta1 = clearnc_core.ir.MoveMeta {}
+            cut_meta1.extra_bool.insert("adaptive_rough", true)
+            out.push(clearnc_core.ir.Move {
+                kind: "linear",
+                x: .Some(r4(x1)),
+                y: .Some(r4(y0)),
+                z: .Some(r4(sl.z)),
+                feed: .Some(feed),
+                meta: cut_meta1,
+                ..base.clone()
+            })
+            let cut_meta2 = clearnc_core.ir.MoveMeta {}
+            cut_meta2.extra_bool.insert("adaptive_rough", true)
+            out.push(clearnc_core.ir.Move {
+                kind: "linear",
+                x: .Some(r4(x1)),
+                y: .Some(r4(y1)),
+                z: .Some(r4(sl.z)),
+                feed: .Some(feed),
+                meta: cut_meta2,
+                ..base.clone()
+            })
+            let cut_meta3 = clearnc_core.ir.MoveMeta {}
+            cut_meta3.extra_bool.insert("adaptive_rough", true)
+            out.push(clearnc_core.ir.Move {
+                kind: "linear",
+                x: .Some(r4(x0)),
+                y: .Some(r4(y1)),
+                z: .Some(r4(sl.z)),
+                feed: .Some(feed),
+                meta: cut_meta3,
+                ..base.clone()
+            })
+            let cut_meta4 = clearnc_core.ir.MoveMeta {}
+            cut_meta4.extra_bool.insert("adaptive_rough", true)
+            out.push(clearnc_core.ir.Move {
+                kind: "linear",
+                x: .Some(r4(x0)),
+                y: .Some(r4(y0)),
+                z: .Some(r4(sl.z)),
+                feed: .Some(feed),
+                meta: cut_meta4,
+                ..base.clone()
+            })
+        }
+    } else {
+        // surface_finish via steep-and-shallow planner
+        let plan = clearnc_core.surf3d_opt.plan_steep_and_shallow_finish(
+            z_top,
+            z_bot,
+            tool_dia,
+            tool_dia * 0.5,
+            q_opt(op.fields, "step_down"),
+            q_opt(op.fields, "step_over"),
+            q_opt(op.fields, "scallop"),
+            clearnc_core.surf3d_opt.DEFAULT_STEEP_ANGLE_DEG,
+        )
+        out.push(clearnc_core.ir.Move {
+            kind: "rapid",
+            x: .Some(x0),
+            y: .Some(y0),
+            z: .Some(retract_z),
+            ..base.clone()
+        })
+        // Shallow raster pass at z_bot
+        out.push(clearnc_core.ir.Move {
+            kind: "rapid",
+            z: .Some((z_top + clearance_z).min(retract_z)),
+            ..base.clone()
+        })
+        out.push(clearnc_core.ir.Move {
+            kind: "linear",
+            z: .Some(r4(z_bot)),
+            feed: .Some(plunge_feed),
+            ..base.clone()
+        })
+        let step_y = plan.shallow_step_over_mm.max(0.5)
+        let y_cur = y0
+        let fwd = true
+        let guard: u64 = 0
+        while y_cur <= y1 + 1e-4 && guard < 64 {
+            let tx = if fwd { x1 } else { x0 }
+            out.push(clearnc_core.ir.Move {
+                kind: "linear",
+                x: .Some(r4(tx)),
+                y: .Some(r4(y_cur)),
+                z: .Some(r4(z_bot)),
+                feed: .Some(feed),
+                ..base.clone()
+            })
+            y_cur += step_y
+            fwd = !fwd
+            guard += 1
+        }
+    }
+
+    out.push(clearnc_core.ir.Move {
+        kind: "rapid",
+        z: .Some(retract_z),
+        op_kind: "setup_end",
+        ..base
+    })
+    out
+}
+
+/// Compile a validated/expanded 5-axis milling program (`mill_5axis`) into a `MotionPlan`.
+pub fn compile_mill5(prog: clearnc_core.ir.ExpandedProgram) -> clearnc_core.ir.MotionPlan {
+    compile_mill5_with_pickup_mode(prog, .Manual)
+}
+
+/// Compile a 5-axis milling program with explicit datum/tool-check pickup mode.
+pub fn compile_mill5_with_pickup_mode(
+    prog: clearnc_core.ir.ExpandedProgram,
+    pickup_mode: PickupMode,
+) -> clearnc_core.ir.MotionPlan {
+    let tools_used: Vec<str> = []
+    let setups: Vec<clearnc_core.ir.SetupMotion> = []
+    let clr_sphere_default = q_or(prog.machine, "clearance_sphere_rad", 120.0)
+    let stock_aabb = extract_stock_aabb_3d(prog)
+    let prog_c_limits = extract_prog_c_limits(prog)
+
+    for setup in prog.setups {
+        let retract_z = q_or(setup.safety, "retract_z", 30.0)
+        let clearance_z = q_or(setup.safety, "clearance_z", 2.0)
+        let clr_sphere = q_or(setup.safety, "clearance_sphere_rad", clr_sphere_default)
+        let setup_keepouts = extract_setup_keepouts_3d(setup)
+        let work_offset = match str_opt(setup.datum, "work_offset") {
+            .Some(s) => if s.is_empty() { "G${53 + setup.index}" } else { s },
+            .None => "G${53 + setup.index}",
+        }
+
+        let st = Mill5SetupState {
+            cur_global: [0.0, 0.0, retract_z.max(clr_sphere * 0.5)],
+        }
+
+        // Flatten (step_idx_in_setup, op_idx_in_step) pairs for 1-op lookahead short linking.
+        let flat_refs: Vec<(u64, u64)> = []
+        for si in 0..setup.steps.len() {
+            for oi in 0..setup.steps[si].ops.len() {
+                flat_refs.push((si, oi))
+            }
+        }
+
+        let prev_short_link: Option<(f64, f64, f64)> = .None
+        let cached_next_idx: Option<u64> = .None
+        let cached_next_moves: Vec<clearnc_core.ir.Move> = []
+
+        for flat_idx in 0..flat_refs.len() {
+            let pair = flat_refs[flat_idx]
+            let step = setup.steps[pair.0]
+            let op = step.ops[pair.1]
+
+            // ----------------------------------------------------------------
+            // 1. check_tool
+            // ----------------------------------------------------------------
+            if op.kind == "check_tool" {
+                prev_short_link = .None
+                let chk_tool = str_opt(op.fields, "tool") ?? ""
+                let mode = str_opt(op.fields, "mode") ?? "breakage"
+                let tol = q_or(op.fields, "tol", 0.1)
+                let manual_note = str_opt(op.fields, "manual_note") ?? ""
+                if !chk_tool.is_empty() && !tools_used.contains(chk_tool) {
+                    tools_used.push(chk_tool.clone())
+                }
+                emit_wp_cancel(
+                    mut st,
+                    retract_z,
+                    clr_sphere,
+                    step.index,
+                    step.title,
+                    op.span.line,
+                    setup.title,
+                )
+                st.moves.push(clearnc_core.ir.Move {
+                    kind: "coolant",
+                    coolant: .Some("off"),
+                    setup_title: setup.title.clone(),
+                    step_index: step.index,
+                    step_title: step.title.clone(),
+                    op_kind: op.kind.clone(),
+                    source_line: op.span.line,
+                })
+                st.moves.push(clearnc_core.ir.Move {
+                    kind: "spindle",
+                    spindle_dir: .Some("stop"),
+                    setup_title: setup.title.clone(),
+                    step_index: step.index,
+                    step_title: step.title.clone(),
+                    op_kind: op.kind.clone(),
+                    source_line: op.span.line,
+                })
+                st.active_rpm = .None
+                st.active_coolant = .None
+
+                if resolve_has_probe(prog, setup, pickup_mode) {
+                    let need_swap = match st.active_tool {
+                        .Some(cur) => cur != chk_tool,
+                        .None => true,
+                    }
+                    if !chk_tool.is_empty() && need_swap {
+                        let tc_meta = clearnc_core.ir.MoveMeta {}
+                        tc_meta.extra_str.insert("tool", chk_tool.clone())
+                        st.moves.push(clearnc_core.ir.Move {
+                            kind: "tool_change",
+                            tool_name: .Some(chk_tool.clone()),
+                            meta: tc_meta,
+                            setup_title: setup.title.clone(),
+                            step_index: step.index,
+                            step_title: step.title.clone(),
+                            op_kind: op.kind.clone(),
+                            source_line: op.span.line,
+                        })
+                        st.active_tool = .Some(chk_tool.clone())
+                    }
+                    let chk_meta = clearnc_core.ir.MoveMeta {
+                        mode: .Some(mode.clone()),
+                    }
+                    chk_meta.extra_str.insert("tool_name", chk_tool.clone())
+                    chk_meta.extra_num.insert("tol_mm", tol)
+                    chk_meta.extra_bool.insert("probe", true)
+                    st.moves.push(clearnc_core.ir.Move {
+                        kind: "check_tool",
+                        tool_name: .Some(chk_tool),
+                        meta: chk_meta,
+                        setup_title: setup.title.clone(),
+                        step_index: step.index,
+                        step_title: step.title.clone(),
+                        op_kind: op.kind.clone(),
+                        source_line: op.span.line,
+                    })
+                } else {
+                    let trimmed_note = manual_note.trim()
+                    let reason = if !trimmed_note.is_empty() {
+                        trimmed_note
+                    } else {
+                        let tol_s = std.text.fmt_f64_fixed_ties_even(tol, 3)
+                        "OPERATOR CHECK: INSPECT TOOL '${std.text.ascii_upper_str(chk_tool)}' FOR ${std.text.ascii_upper_str(mode)} (TOL ${tol_s}MM)"
+                    }
+                    let stop_meta = clearnc_core.ir.MoveMeta {
+                        mode: .Some(mode),
+                        reason: .Some(reason),
+                    }
+                    stop_meta.extra_str.insert("tool_name", chk_tool.clone())
+                    stop_meta.extra_num.insert("tol_mm", tol)
+                    stop_meta.extra_bool.insert("probe", false)
+                    st.moves.push(clearnc_core.ir.Move {
+                        kind: "optional_stop",
+                        tool_name: .Some(chk_tool),
+                        meta: stop_meta,
+                        setup_title: setup.title.clone(),
+                        step_index: step.index,
+                        step_title: step.title.clone(),
+                        op_kind: op.kind.clone(),
+                        source_line: op.span.line,
+                    })
+                }
+                continue
+            }
+
+            // ----------------------------------------------------------------
+            // 2. locate_datum
+            // ----------------------------------------------------------------
+            if op.kind == "locate_datum" {
+                prev_short_link = .None
+                let op_wp = op.work_plane.clone()
+                let tilted = wp_is_tilted(op_wp)
+                let wo = match str_opt(op.fields, "work_offset") {
+                    .Some(s) => if s.is_empty() { work_offset.clone() } else { s },
+                    .None => work_offset.clone(),
+                }
+                let wo_num = parse_wo_num(wo, 53 + setup.index)
+                let probe_tool = find_probe_tool_name(prog, op)
+                let use_probe = resolve_has_probe(prog, setup, pickup_mode) && !probe_tool.is_empty()
+                let manual_method = str_opt(op.fields, "manual_method") ?? "edge_finder"
+                let manual_note = str_opt(op.fields, "manual_note") ?? ""
+                let tol = q_or(op.fields, "tol", 0.1)
+
+                if !wp_same(st.active_wp, op_wp) {
+                    emit_wp_cancel(
+                        mut st,
+                        retract_z,
+                        clr_sphere,
+                        step.index,
+                        step.title,
+                        op.span.line,
+                        setup.title,
+                    )
+                }
+
+                if use_probe {
+                    if !tools_used.contains(probe_tool) {
+                        tools_used.push(probe_tool.clone())
+                    }
+                    let need_tc = match st.active_tool {
+                        .Some(cur) => cur != probe_tool,
+                        .None => true,
+                    }
+                    if need_tc {
+                        emit_wp_cancel(
+                            mut st,
+                            retract_z,
+                            clr_sphere,
+                            step.index,
+                            step.title,
+                            op.span.line,
+                            setup.title,
+                        )
+                        let tc_meta = clearnc_core.ir.MoveMeta {}
+                        tc_meta.extra_str.insert("tool", probe_tool.clone())
+                        st.moves.push(clearnc_core.ir.Move {
+                            kind: "tool_change",
+                            tool_name: .Some(probe_tool.clone()),
+                            meta: tc_meta,
+                            setup_title: setup.title.clone(),
+                            step_index: step.index,
+                            step_title: step.title.clone(),
+                            op_kind: op.kind.clone(),
+                            source_line: op.span.line,
+                        })
+                        st.active_tool = .Some(probe_tool.clone())
+                    }
+                    st.moves.push(clearnc_core.ir.Move {
+                        kind: "coolant",
+                        coolant: .Some("off"),
+                        tool_name: .Some(probe_tool.clone()),
+                        setup_title: setup.title.clone(),
+                        step_index: step.index,
+                        step_title: step.title.clone(),
+                        op_kind: op.kind.clone(),
+                        source_line: op.span.line,
+                    })
+                    st.moves.push(clearnc_core.ir.Move {
+                        kind: "spindle",
+                        spindle_dir: .Some("stop"),
+                        tool_name: .Some(probe_tool.clone()),
+                        setup_title: setup.title.clone(),
+                        step_index: step.index,
+                        step_title: step.title.clone(),
+                        op_kind: op.kind.clone(),
+                        source_line: op.span.line,
+                    })
+                    st.active_rpm = .None
+                    st.active_coolant = .None
+                }
+
+                let (orig, a_deg, b_deg, c_deg, wp_label): ([f64; 3], f64, f64, f64, Option<str>) = match op_wp {
+                    .Some(wp) => (
+                        [wp.origin_mm.x, wp.origin_mm.y, wp.origin_mm.z],
+                        wp.tilt_a_deg,
+                        wp.tilt_b_deg,
+                        wp.rotate_c_deg,
+                        .Some(wp.name.clone()),
+                    ),
+                    .None => ([0.0, 0.0, 0.0], 0.0, 0.0, 0.0, .None),
+                }
+                let (u, v, w) = work_plane_basis(a_deg, b_deg, c_deg)
+
+                if tilted && !wp_same(st.active_wp, op_wp) {
+                    if op_wp is .Some(wp_spec) {
+                        emit_work_plane_on(
+                            mut st,
+                            wp_spec,
+                            prog_c_limits,
+                            step.index,
+                            step.title,
+                            op.span.line,
+                            setup.title,
+                        )
+                    }
+                }
+
+                if use_probe {
+                    let safe_g = transform_pt(orig, u, v, w, 0.0, 0.0, retract_z)
+                    let p_clr = transform_pt(orig, u, v, w, 0.0, 0.0, clearance_z.max(5.0))
+                    let probe_base = clearnc_core.ir.Move {
+                        kind: "probe",
+                        a: .Some(r4(a_deg)),
+                        b: .Some(r4(b_deg)),
+                        c: .Some(r4(c_deg)),
+                        tx: .Some(r4(w[0])),
+                        ty: .Some(r4(w[1])),
+                        tz: .Some(r4(w[2])),
+                        work_plane: wp_label.clone(),
+                        tool_name: .Some(probe_tool),
+                        setup_title: setup.title.clone(),
+                        step_index: step.index,
+                        step_title: step.title.clone(),
+                        op_kind: op.kind.clone(),
+                        source_line: op.span.line,
+                    }
+
+                    let on_meta = clearnc_core.ir.MoveMeta {
+                        probe_cycle: .Some("on"),
+                        work_offset_num: .Some(wo_num),
+                    }
+                    on_meta.extra_str.insert("work_offset", wo.clone())
+                    on_meta.extra_bool.insert("tilted", tilted)
+                    on_meta.extra_num.insert("local_x", 0.0)
+                    on_meta.extra_num.insert("local_y", 0.0)
+                    on_meta.extra_num.insert("local_z", retract_z)
+                    st.moves.push(clearnc_core.ir.Move {
+                        x: .Some(safe_g[0]),
+                        y: .Some(safe_g[1]),
+                        z: .Some(safe_g[2]),
+                        meta: on_meta,
+                        ..probe_base.clone()
+                    })
+
+                    let prot_meta = clearnc_core.ir.MoveMeta {
+                        probe_cycle: .Some("protected"),
+                        work_offset_num: .Some(wo_num),
+                    }
+                    prot_meta.extra_str.insert("work_offset", wo.clone())
+                    prot_meta.extra_bool.insert("tilted", tilted)
+                    prot_meta.extra_num.insert("local_x", 0.0)
+                    prot_meta.extra_num.insert("local_y", 0.0)
+                    prot_meta.extra_num.insert("local_z", clearance_z.max(5.0))
+                    st.moves.push(clearnc_core.ir.Move {
+                        x: .Some(p_clr[0]),
+                        y: .Some(p_clr[1]),
+                        z: .Some(p_clr[2]),
+                        feed: .Some(3000.0),
+                        meta: prot_meta,
+                        ..probe_base.clone()
+                    })
+
+                    if op.fields.get_view("xy") is .Some(.Call { name, args: _, kwargs }) {
+                        let dia = q_opt(kwargs, "dia") ?? q_or(kwargs, "nominal_dia", 20.0)
+                        let cyc = match name {
+                            "boss" => "boss",
+                            "rect_web" => "rect_web",
+                            "rect_pocket" => "rect_pocket",
+                            _ => "bore",
+                        }
+                        let xy_meta = clearnc_core.ir.MoveMeta {
+                            probe_cycle: .Some(cyc),
+                            dia_mm: .Some(dia),
+                            work_offset_num: .Some(wo_num),
+                        }
+                        xy_meta.extra_num.insert("tol_mm", tol)
+                        xy_meta.extra_str.insert("work_offset", wo.clone())
+                        xy_meta.extra_bool.insert("tilted", tilted)
+                        xy_meta.extra_num.insert("local_x", 0.0)
+                        xy_meta.extra_num.insert("local_y", 0.0)
+                        xy_meta.extra_num.insert("local_z", clearance_z.max(5.0))
+                        st.moves.push(clearnc_core.ir.Move {
+                            x: .Some(p_clr[0]),
+                            y: .Some(p_clr[1]),
+                            z: .Some(p_clr[2]),
+                            meta: xy_meta,
+                            ..probe_base.clone()
+                        })
+                    }
+
+                    if op.fields.contains("z") || !op.fields.contains("xy") {
+                        let z_surf = match op.fields.get_view("z") {
+                            .Some(.Call { name: _, args: _, kwargs }) => {
+                                q_opt(kwargs, "z") ?? q_or(kwargs, "expected_z", 0.0)
+                            }
+                            _ => 0.0,
+                        }
+                        let z_meta = clearnc_core.ir.MoveMeta {
+                            probe_cycle: .Some("surface_z"),
+                            work_offset_num: .Some(wo_num),
+                        }
+                        z_meta.extra_num.insert("z_surface_mm", z_surf)
+                        z_meta.extra_num.insert("tol_mm", tol)
+                        z_meta.extra_str.insert("work_offset", wo.clone())
+                        z_meta.extra_bool.insert("tilted", tilted)
+                        z_meta.extra_num.insert("local_x", 0.0)
+                        z_meta.extra_num.insert("local_y", 0.0)
+                        z_meta.extra_num.insert("local_z", clearance_z.max(5.0))
+                        st.moves.push(clearnc_core.ir.Move {
+                            x: .Some(p_clr[0]),
+                            y: .Some(p_clr[1]),
+                            z: .Some(p_clr[2]),
+                            meta: z_meta,
+                            ..probe_base.clone()
+                        })
+                    }
+
+                    let off_meta = clearnc_core.ir.MoveMeta {
+                        probe_cycle: .Some("off"),
+                        work_offset_num: .Some(wo_num),
+                    }
+                    off_meta.extra_str.insert("work_offset", wo)
+                    off_meta.extra_bool.insert("tilted", tilted)
+                    off_meta.extra_num.insert("local_x", 0.0)
+                    off_meta.extra_num.insert("local_y", 0.0)
+                    off_meta.extra_num.insert("local_z", retract_z)
+                    st.moves.push(clearnc_core.ir.Move {
+                        x: .Some(safe_g[0]),
+                        y: .Some(safe_g[1]),
+                        z: .Some(safe_g[2]),
+                        meta: off_meta,
+                        ..probe_base
+                    })
+                    st.cur_global = safe_g
+                } else {
+                    st.moves.push(clearnc_core.ir.Move {
+                        kind: "coolant",
+                        coolant: .Some("off"),
+                        setup_title: setup.title.clone(),
+                        step_index: step.index,
+                        step_title: step.title.clone(),
+                        op_kind: op.kind.clone(),
+                        source_line: op.span.line,
+                    })
+                    st.moves.push(clearnc_core.ir.Move {
+                        kind: "spindle",
+                        spindle_dir: .Some("stop"),
+                        setup_title: setup.title.clone(),
+                        step_index: step.index,
+                        step_title: step.title.clone(),
+                        op_kind: op.kind.clone(),
+                        source_line: op.span.line,
+                    })
+                    st.active_rpm = .None
+                    st.active_coolant = .None
+                    let plane_tag = wp_label.clone() ?? "TOP"
+                    let trimmed_note = manual_note.trim()
+                    let reason = if !trimmed_note.is_empty() {
+                        trimmed_note
+                    } else if tilted {
+                        "VERIFY TILTED PLANE '${std.text.ascii_upper_str(plane_tag)}' DATUM ${wo} (${std.text.ascii_upper_str(manual_method)})"
+                    } else {
+                        "VERIFY ${wo} DATUM (${std.text.ascii_upper_str(manual_method)})"
+                    }
+                    let pause_meta = clearnc_core.ir.MoveMeta {
+                        mode: .Some("manual"),
+                        reason: .Some(reason),
+                    }
+                    pause_meta.extra_str.insert("work_offset", wo)
+                    pause_meta.extra_str.insert("manual_method", manual_method)
+                    pause_meta.extra_str.insert("plane_name", plane_tag)
+                    pause_meta.extra_bool.insert("tilted", tilted)
+                    st.moves.push(clearnc_core.ir.Move {
+                        kind: "pause",
+                        a: .Some(r4(a_deg)),
+                        b: .Some(r4(b_deg)),
+                        c: .Some(r4(c_deg)),
+                        tx: .Some(r4(w[0])),
+                        ty: .Some(r4(w[1])),
+                        tz: .Some(r4(w[2])),
+                        work_plane: wp_label,
+                        meta: pause_meta,
+                        setup_title: setup.title.clone(),
+                        step_index: step.index,
+                        step_title: step.title.clone(),
+                        op_kind: op.kind.clone(),
+                        source_line: op.span.line,
+                    })
+                }
+                continue
+            }
+
+            // ----------------------------------------------------------------
+            // 3. sampled_5axis (simultaneous 5-axis RTCP + optional G93)
+            // ----------------------------------------------------------------
+            if op.kind == "sampled_5axis" {
+                prev_short_link = .None
+                let .Some(tname) = op_tool_name(op) else { continue }
+                let rpm = op_spindle_rpm(prog, op, tname)
+                let cool = op_coolant(op)
+                ensure_tool(
+                    mut st,
+                    mut tools_used,
+                    tname,
+                    rpm,
+                    cool,
+                    retract_z,
+                    clr_sphere,
+                    step.index,
+                    step.title,
+                    op.kind,
+                    op.span.line,
+                    setup.title,
+                )
+                emit_wp_cancel(
+                    mut st,
+                    retract_z,
+                    clr_sphere,
+                    step.index,
+                    step.title,
+                    op.span.line,
+                    setup.title,
+                )
+
+                let feed_mode = str_opt(op.fields, "feed_mode") ?? "mm_min"
+                let default_feed = q_or(op.fields, "feed", 800.0)
+
+                let ball_center_shift: f64 = match prog.tools.get_view(tname) {
+                    .Some(tdef) => {
+                        let lref = str_opt(tdef.fields, "length_ref") ?? "tip"
+                        if lref == "ball_center" {
+                            let tt = str_opt(tdef.fields, "type") ?? ""
+                            if tt == "ball_end_mill" {
+                                q_or(tdef.fields, "dia", 10.0) * 0.5
+                            } else if tt == "bull_nose_end_mill" {
+                                q_or(tdef.fields, "tip_rad", 0.0)
+                            } else {
+                                0.0
+                            }
+                        } else {
+                            0.0
+                        }
+                    }
+                    .None => 0.0,
+                }
+
+                let rtcp_meta = clearnc_core.ir.MoveMeta {}
+                rtcp_meta.extra_bool.insert("rtcp", true)
+                rtcp_meta.extra_str.insert("feed_mode", feed_mode.clone())
+                if prog_c_limits is .Some(cl) {
+                    rtcp_meta.extra_num.insert("c_limit_lo", r4(cl[0]))
+                    rtcp_meta.extra_num.insert("c_limit_hi", r4(cl[1]))
+                }
+                if ball_center_shift > 1e-6 {
+                    rtcp_meta.extra_str.insert("length_ref", "ball_center")
+                    rtcp_meta.extra_num.insert("ball_center_shift_mm", ball_center_shift)
+                }
+                st.moves.push(clearnc_core.ir.Move {
+                    kind: "rtcp_on",
+                    tool_name: .Some(tname.clone()),
+                    meta: rtcp_meta,
+                    setup_title: setup.title.clone(),
+                    step_index: step.index,
+                    step_title: step.title.clone(),
+                    op_kind: op.kind.clone(),
+                    source_line: op.span.line,
+                })
+
+                let last_pt = st.cur_global
+                let last_rot = st.cur_rotary
+                let last_axis = st.cur_axis
+
+                if op.fields.get_view("moves") is .Some(.List(raw_moves)) {
+                    for rm in raw_moves {
+                        let .Call { name, args: _, kwargs } = rm else { continue }
+                        let mv_kind = match name {
+                            "rapid" => "rapid",
+                            "line" | "linear" => "linear",
+                            _ => continue,
+                        }
+                        let nx = q_or(kwargs, "x", last_pt[0])
+                        let ny = q_or(kwargs, "y", last_pt[1])
+                        let nz = q_or(kwargs, "z", last_pt[2])
+                        let na = q_or(kwargs, "a", last_rot[0])
+                        let nb = q_or(kwargs, "b", last_rot[1])
+                        let nc = q_or(kwargs, "c", last_rot[2])
+
+                        let has_t = kwargs.contains("tx") || kwargs.contains("ty") || kwargs.contains("tz")
+                        let axis = if has_t {
+                            normalize_vec3(
+                                q_or(kwargs, "tx", last_axis[0]),
+                                q_or(kwargs, "ty", last_axis[1]),
+                                q_or(kwargs, "tz", last_axis[2]),
+                            )
+                        } else {
+                            let (_, _, w) = work_plane_basis(na, nb, nc)
+                            normalize_vec3(w[0], w[1], w[2])
+                        }
+
+                        let seg_feed = q_or(kwargs, "feed", default_feed)
+                        let dx = nx - last_pt[0]
+                        let dy = ny - last_pt[1]
+                        let dz = nz - last_pt[2]
+                        let dist = (dx * dx + dy * dy + dz * dz).sqrt()
+
+                        let mv_meta = clearnc_core.ir.MoveMeta {}
+                        mv_meta.extra_bool.insert("rtcp", true)
+                        if feed_mode == "inverse_time" && mv_kind == "linear" {
+                            let d = dist.max(0.5)
+                            let frn = ((seg_feed / d) * 100.0).round() / 100.0
+                            mv_meta.extra_num.insert("frn", frn)
+                        }
+
+                        let (px, py, pz) = if ball_center_shift > 1e-6 {
+                            mv_meta.extra_str.insert("length_ref", "ball_center")
+                            mv_meta.extra_num.insert("ball_center_shift_mm", ball_center_shift)
+                            (
+                                r4(nx + axis[0] * ball_center_shift),
+                                r4(ny + axis[1] * ball_center_shift),
+                                r4(nz + axis[2] * ball_center_shift),
+                            )
+                        } else {
+                            (r4(nx), r4(ny), r4(nz))
+                        }
+
+                        let is_linear = mv_kind == "linear"
+                        st.moves.push(clearnc_core.ir.Move {
+                            kind: mv_kind,
+                            x: .Some(px),
+                            y: .Some(py),
+                            z: .Some(pz),
+                            a: .Some(r4(na)),
+                            b: .Some(r4(nb)),
+                            c: .Some(r4(nc)),
+                            tx: .Some(axis[0]),
+                            ty: .Some(axis[1]),
+                            tz: .Some(axis[2]),
+                            work_plane: .None,
+                            feed: if is_linear { .Some(seg_feed) } else { .None },
+                            feed_mode: if is_linear { .Some(feed_mode.clone()) } else { .None },
+                            tool_name: .Some(tname.clone()),
+                            meta: mv_meta,
+                            setup_title: setup.title.clone(),
+                            step_index: step.index,
+                            step_title: step.title.clone(),
+                            op_kind: op.kind.clone(),
+                            source_line: op.span.line,
+                        })
+
+                        last_pt = [r4(nx), r4(ny), r4(nz)]
+                        last_rot = [r4(na), r4(nb), r4(nc)]
+                        last_axis = axis
+                    }
+                }
+
+                // Safe retract out along last tool axis before cancelling RTCP.
+                let ret_dist = retract_z + ball_center_shift
+                let ret_pt: [f64; 3] = [
+                    r4(last_pt[0] + last_axis[0] * ret_dist),
+                    r4(last_pt[1] + last_axis[1] * ret_dist),
+                    r4(last_pt[2] + last_axis[2] * ret_dist),
+                ]
+                let ret_meta = clearnc_core.ir.MoveMeta {}
+                ret_meta.extra_bool.insert("rtcp", true)
+                ret_meta.extra_bool.insert("retract", true)
+                if ball_center_shift > 1e-6 {
+                    ret_meta.extra_str.insert("length_ref", "ball_center")
+                    ret_meta.extra_num.insert("ball_center_shift_mm", ball_center_shift)
+                }
+                st.moves.push(clearnc_core.ir.Move {
+                    kind: "rapid",
+                    x: .Some(ret_pt[0]),
+                    y: .Some(ret_pt[1]),
+                    z: .Some(ret_pt[2]),
+                    a: .Some(last_rot[0]),
+                    b: .Some(last_rot[1]),
+                    c: .Some(last_rot[2]),
+                    tx: .Some(last_axis[0]),
+                    ty: .Some(last_axis[1]),
+                    tz: .Some(last_axis[2]),
+                    tool_name: .Some(tname.clone()),
+                    meta: ret_meta,
+                    setup_title: setup.title.clone(),
+                    step_index: step.index,
+                    step_title: step.title.clone(),
+                    op_kind: op.kind.clone(),
+                    source_line: op.span.line,
+                })
+
+                let rtcp_off_meta = clearnc_core.ir.MoveMeta {}
+                rtcp_off_meta.extra_bool.insert("rtcp", false)
+                rtcp_off_meta.extra_str.insert("feed_mode", "mm_min")
+                st.moves.push(clearnc_core.ir.Move {
+                    kind: "rtcp_off",
+                    x: .Some(ret_pt[0]),
+                    y: .Some(ret_pt[1]),
+                    z: .Some(ret_pt[2]),
+                    a: .Some(0.0),
+                    b: .Some(0.0),
+                    c: .Some(0.0),
+                    tx: .Some(0.0),
+                    ty: .Some(0.0),
+                    tz: .Some(1.0),
+                    tool_name: .Some(tname),
+                    meta: rtcp_off_meta,
+                    setup_title: setup.title.clone(),
+                    step_index: step.index,
+                    step_title: step.title.clone(),
+                    op_kind: op.kind.clone(),
+                    source_line: op.span.line,
+                })
+
+                st.cur_global = ret_pt
+                st.cur_rotary = [0.0, 0.0, 0.0]
+                st.cur_axis = [0.0, 0.0, 1.0]
+                continue
+            }
+
+            // ----------------------------------------------------------------
+            // 4. Standard 3+2 operation (tilted work_plane or default +Z)
+            // ----------------------------------------------------------------
+            let .Some(tname) = op_tool_name(op) else { continue }
+            let rpm = op_spindle_rpm(prog, op, tname)
+            let cool = op_coolant(op)
+            let op_wp = op.work_plane.clone()
+            let tilted = wp_is_tilted(op_wp)
+
+            let wp_changed = !wp_same(st.active_wp, op_wp)
+            let tool_changed = match st.active_tool {
+                .Some(cur) => cur != tname,
+                .None => true,
+            }
+            if wp_changed || tool_changed {
+                prev_short_link = .None
+            }
+            if wp_changed {
+                emit_wp_cancel(
+                    mut st,
+                    retract_z,
+                    clr_sphere,
+                    step.index,
+                    step.title,
+                    op.span.line,
+                    setup.title,
+                )
+            }
+
+            ensure_tool(
+                mut st,
+                mut tools_used,
+                tname,
+                rpm,
+                cool,
+                retract_z,
+                clr_sphere,
+                step.index,
+                step.title,
+                op.kind,
+                op.span.line,
+                setup.title,
+            )
+
+            let (orig, a_deg, b_deg, c_deg, wp_label): ([f64; 3], f64, f64, f64, Option<str>) = match op_wp {
+                .Some(wp) => (
+                    [wp.origin_mm.x, wp.origin_mm.y, wp.origin_mm.z],
+                    wp.tilt_a_deg,
+                    wp.tilt_b_deg,
+                    wp.rotate_c_deg,
+                    .Some(wp.name.clone()),
+                ),
+                .None => ([0.0, 0.0, 0.0], 0.0, 0.0, 0.0, .None),
+            }
+            let (u, v, w) = work_plane_basis(a_deg, b_deg, c_deg)
+
+            if tilted && !wp_same(st.active_wp, op_wp) {
+                if op_wp is .Some(wp_spec) {
+                    emit_work_plane_on(
+                        mut st,
+                        wp_spec,
+                        prog_c_limits,
+                        step.index,
+                        step.title,
+                        op.span.line,
+                        setup.title,
+                    )
+                }
+            }
+
+            // Lower single op in local plane coords via compiler_mill3 (reusing cache if available).
+            let raw_local: Vec<clearnc_core.ir.Move> = match cached_next_idx {
+                .Some(ci) if ci == flat_idx => {
+                    cached_next_idx = .None
+                    std.mem.replace(mut cached_next_moves, [])
+                }
+                _ => {
+                    cached_next_idx = .None
+                    cached_next_moves = []
+                    lower_single_op_local(prog, setup, step, op, retract_z, clearance_z)
+                }
+            }
+
+            let local_moves: Vec<clearnc_core.ir.Move> = []
+            for m in move raw_local {
+                if !(m.kind is "tool_change" | "spindle" | "coolant") {
+                    local_moves.push(move m)
+                }
+            }
+
+            // Look ahead 1 op for safe same-plane, same-tool in-plane short linking.
+            let next_short_link_z: Option<f64> = if flat_idx + 1 < flat_refs.len() {
+                let npair = flat_refs[flat_idx + 1]
+                let next_step = setup.steps[npair.0]
+                let next_op = next_step.ops[npair.1]
+                let same_tool = match op_tool_name(next_op) {
+                    .Some(nt) => nt == tname,
+                    .None => false,
+                }
+                if is_standard_3plus2_op(next_op)
+                    && same_tool
+                    && wp_same(op_wp, next_op.work_plane)
+                    && (op_spindle_rpm(prog, next_op, tname) - rpm).abs() <= 0.5
+                    && op_coolant(next_op) == cool
+                {
+                    let next_raw = lower_single_op_local(
+                        prog,
+                        setup,
+                        next_step,
+                        next_op,
+                        retract_z,
+                        clearance_z,
+                    )
+                    let next_start = op_local_start_xy(next_raw.view_of())
+                    cached_next_idx = .Some(flat_idx + 1)
+                    cached_next_moves = next_raw
+                    match next_start {
+                        .Some(next_lxy) => {
+                            let cur_end_lxy = op_local_end_xy(local_moves.view_of())
+                            let tool_rad = match prog.tools.get_view(tname) {
+                                .Some(td) => q_or(td.fields, "dia", 10.0) * 0.5,
+                                .None => 5.0,
+                            }
+                            clearnc_core.surf3d_opt.compute_safe_in_plane_link_z(
+                                orig,
+                                u,
+                                v,
+                                w,
+                                cur_end_lxy,
+                                next_lxy,
+                                op_z_top(op),
+                                op_z_top(next_op),
+                                clearance_z,
+                                retract_z,
+                                tool_rad,
+                                stock_aabb,
+                                setup_keepouts.view_of(),
+                            )
+                        }
+                        .None => .None,
+                    }
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+
+            // Apply incoming in-plane short link by skipping redundant leading Z-only rapids.
+            let start_idx: u64 = 0
+            let (lx, ly, lz): (f64, f64, f64) = match prev_short_link {
+                .Some((plx, ply, in_link_z)) => {
+                    prev_short_link = .None
+                    while start_idx < local_moves.len() {
+                        let first = local_moves[start_idx]
+                        let is_high_z = match first.z {
+                            .Some(zv) => zv >= in_link_z - 1e-4,
+                            .None => false,
+                        }
+                        if first.kind == "rapid"
+                            && first.x.is_none()
+                            && first.y.is_none()
+                            && is_high_z
+                        {
+                            start_idx += 1
+                        } else {
+                            break
+                        }
+                    }
+                    if start_idx < local_moves.len() {
+                        let first = local_moves[start_idx]
+                        if first.kind == "rapid" && (first.x.is_some() || first.y.is_some()) {
+                            if first.z is .Some(zv) {
+                                if zv > in_link_z + 1e-3 {
+                                    local_moves[start_idx].z = .Some(in_link_z)
+                                }
+                            }
+                            local_moves[start_idx].meta.extra_bool.insert("in_plane_short_link", true)
+                        }
+                    }
+                    (plx, ply, in_link_z)
+                }
+                .None => (0.0, 0.0, retract_z),
+            }
+
+            // Apply outgoing in-plane short link by trimming trailing full retract_z rapids.
+            if next_short_link_z is .Some(out_link_z) {
+                while local_moves.len() > start_idx {
+                    let last_idx = local_moves.len() - 1
+                    let last = local_moves[last_idx]
+                    let is_high_z = match last.z {
+                        .Some(zv) => zv >= out_link_z - 1e-4,
+                        .None => false,
+                    }
+                    let is_trailing_retract = last.kind == "rapid"
+                        && last.x.is_none()
+                        && last.y.is_none()
+                        && (last.op_kind == "setup_end" || is_high_z)
+                    if is_trailing_retract {
+                        local_moves.truncate(last_idx)
+                    } else {
+                        break
+                    }
+                }
+                let link_meta = clearnc_core.ir.MoveMeta {}
+                link_meta.extra_bool.insert("retract", true)
+                link_meta.extra_bool.insert("in_plane_short_link", true)
+                local_moves.push(clearnc_core.ir.Move {
+                    kind: "rapid",
+                    z: .Some(out_link_z),
+                    meta: link_meta,
+                    op_kind: op.kind.clone(),
+                    source_line: op.span.line,
+                })
+            }
+
+            // Transform every local move into global coordinates while preserving local coords.
+            for mi in start_idx..local_moves.len() {
+                let lm = local_moves[mi].clone()
+                let nlx = lm.x ?? lx
+                let nly = lm.y ?? ly
+                let nlz = lm.z ?? lz
+                let g = transform_pt(orig, u, v, w, nlx, nly, nlz)
+
+                lm.meta.extra_num.insert("local_x", r4(nlx))
+                lm.meta.extra_num.insert("local_y", r4(nly))
+                lm.meta.extra_num.insert("local_z", r4(nlz))
+                if lm.i is .Some(ii) {
+                    lm.meta.extra_num.insert("local_i", r4(ii))
+                }
+                if lm.j is .Some(jj) {
+                    lm.meta.extra_num.insert("local_j", r4(jj))
+                }
+                if lm.r is .Some(rr) {
+                    lm.meta.extra_num.insert("local_r", r4(rr))
+                }
+                set_plane_basis_meta(mut lm.meta, u, v, w)
+                if wp_label is .Some(wn) {
+                    lm.meta.extra_str.insert("work_plane", wn.clone())
+                }
+
+                if lm.kind is "arc_cw" | "arc_ccw" {
+                    let cx_l = lx + (lm.i ?? 0.0)
+                    let cy_l = ly + (lm.j ?? 0.0)
+                    let gc = transform_pt(orig, u, v, w, cx_l, cy_l, nlz)
+                    lm.meta.arc_center = .Some(clearnc_core.ir.Point3.new(gc[0], gc[1], gc[2]))
+                }
+
+                let post_lz = nlz
+                if lm.kind is "cycle_drill" | "cycle_peck" | "cycle_tap" {
+                    let r_pl = lm.meta.r_plane_mm ?? clearance_z
+                    let entry = transform_pt(orig, u, v, w, nlx, nly, r_pl)
+                    lm.meta.extra_num.insert("entry_x", entry[0])
+                    lm.meta.extra_num.insert("entry_y", entry[1])
+                    lm.meta.extra_num.insert("entry_z", entry[2])
+                    if lm.kind == "cycle_tap" {
+                        // Keep cycle_tap RPM and feed strictly synchronized with resolved spindle RPM.
+                        lm.spindle_rpm = .Some(rpm)
+                        lm.meta.extra_num.insert("rpm", rpm)
+                        if lm.meta.pitch_mm is .Some(pitch) {
+                            lm.feed = .Some((rpm * pitch * 100.0).round() / 100.0)
+                        }
+                    }
+                    // G99 canned cycle retracts back to R-plane after each hole.
+                    post_lz = r_pl
+                }
+
+                lm.x = .Some(g[0])
+                lm.y = .Some(g[1])
+                lm.z = .Some(g[2])
+                lm.a = .Some(r4(a_deg))
+                lm.b = .Some(r4(b_deg))
+                lm.c = .Some(r4(c_deg))
+                lm.tx = .Some(r4(w[0]))
+                lm.ty = .Some(r4(w[1]))
+                lm.tz = .Some(r4(w[2]))
+                lm.work_plane = wp_label.clone()
+                lm.tool_name = .Some(tname.clone())
+                lm.step_index = step.index
+                lm.step_title = step.title.clone()
+                lm.setup_title = setup.title.clone()
+
+                st.moves.push(move lm)
+                lx = nlx
+                ly = nly
+                lz = post_lz
+                st.cur_global = transform_pt(orig, u, v, w, lx, ly, lz)
+            }
+
+            prev_short_link = match next_short_link_z {
+                .Some(out_z) => .Some((lx, ly, out_z)),
+                .None => .None,
+            }
+        }
+
+        // Safety invariant: always cancel any active tilted work plane at end of setup.
+        let last_step_idx: u64 = if !setup.steps.is_empty() {
+            setup.steps[setup.steps.len() - 1].index
+        } else {
+            1
+        }
+        let last_step_title = if !setup.steps.is_empty() {
+            setup.steps[setup.steps.len() - 1].title.clone()
+        } else {
+            "End"
+        }
+        emit_wp_cancel(
+            mut st,
+            retract_z,
+            clr_sphere,
+            last_step_idx,
+            last_step_title,
+            setup.span.line,
+            setup.title,
+        )
+
+        setups.push(clearnc_core.ir.SetupMotion {
+            index: setup.index,
+            title: setup.title.clone(),
+            orientation: setup.orientation.clone(),
+            work_offset,
+            moves: st.moves,
+        })
+    }
+
+    clearnc_core.ir.MotionPlan {
+        program_name: prog.name.clone(),
+        flavor: prog.flavor.clone(),
+        material: prog.material.clone(),
+        tools_used,
+        tools_declared: prog.tools_declared.clone(),
+        tool_declared_slots: prog.tool_declared_slots.clone(),
+        setups,
+    }
+}
+
+/// Compile a 5-axis milling program and wrap the resulting `MotionPlan` in the
+/// sealed linear `UnverifiedPlan` safety token so callers must verify before emitting G-code.
+pub fn compile_mill5_unverified(
+    prog: clearnc_core.ir.ExpandedProgram,
+) -> clearnc_core.ir.UnverifiedPlan {
+    clearnc_core.ir.UnverifiedPlan.wrap(compile_mill5(prog))
+}

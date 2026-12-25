@@ -1,0 +1,4 @@
+/// ClearNC Blood workspace: pure core library (`caps: []`) and CLI executable.
+Workspace {
+    members: ["core", "cli", "verify", "wasm"]
+}

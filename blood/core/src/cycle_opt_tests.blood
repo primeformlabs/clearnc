@@ -1,0 +1,85 @@
+/// Unit tests for Live-Z approach, smart peck selection, and dynamic smoothing (`clearnc_core.cycle_opt`).
+namespace clearnc_core.cycle_opt
+
+test "live_z_approach tightens over cleared levels while respecting 0.5mm Lean 4 margin" {
+    // Untouched top pass at z_top = 0 preserves clearance_z = 2.0.
+    assert (live_z_approach(0.0, 0.0, 2.0, 25.0) - 2.0).abs() < 1e-6
+    // Deeper cleared level z_cur = -5.0 tightens 5.0mm clearance to 1.5mm -> -3.5.
+    assert (live_z_approach(-5.0, 0.0, 5.0, 25.0) - (-3.5)).abs() < 1e-6
+    // Small clearance_z = 1.0 stays 1.0 (>= 0.5mm plungeMarginZ).
+    assert (live_z_approach(-5.0, 0.0, 1.0, 25.0) - (-4.0)).abs() < 1e-6
+    // Stepped cavity starting below Z0 tightens to -8.5.
+    assert (live_z_approach(-10.0, -10.0, 5.0, 25.0) - (-8.5)).abs() < 1e-6
+    // Never rapids upward past upper_bound_z.
+    assert (live_z_approach(-1.0, 0.0, 5.0, 0.0)).abs() < 1e-6
+}
+
+test "resolve_peck_mode classifies G73 chip-break vs G83 full-retract across alloys and depth/D" {
+    // Clean-chipping steels/iron/brass <= 4xD -> G73 chip_break.
+    assert resolve_peck_mode(.None, "EN8", 24.0, 8.0) == .ChipBreak
+    assert resolve_peck_mode(.None, "4140", 32.0, 8.0) == .ChipBreak
+    assert resolve_peck_mode(.None, "C360 Brass", 25.0, 8.0) == .ChipBreak
+    assert PeckMode.ChipBreak.iso_gcode() == "G73"
+    assert PeckMode.ChipBreak.siemens_cycle83_vari() == 0
+
+    // Deep holes > 4xD even in steel -> G83 full_retract.
+    assert resolve_peck_mode(.None, "EN8", 48.0, 8.0) == .FullRetract
+    assert PeckMode.FullRetract.iso_gcode() == "G83"
+    assert PeckMode.FullRetract.siemens_cycle83_vari() == 1
+
+    // Gummy / work-hardening alloys even at 3xD -> G83 full_retract.
+    assert resolve_peck_mode(.None, "SUS304", 24.0, 8.0) == .FullRetract
+    assert resolve_peck_mode(.None, "Ti-6Al-4V", 20.0, 8.0) == .FullRetract
+    assert resolve_peck_mode(.None, "6061-T6", 24.0, 8.0) == .FullRetract
+
+    // Explicit override always wins.
+    assert resolve_peck_mode(.Some(.ChipBreak), "6061-T6", 50.0, 8.0) == .ChipBreak
+    assert resolve_peck_mode(.Some(.FullRetract), "EN8", 16.0, 8.0) == .FullRetract
+}
+
+test "cleared_floor_under_disk detects prior pocket cavity for live-Z stepped drilling" {
+    let rs = clearnc_core.rest_stock2d.RestStock2D.new()
+    rs.records.push(clearnc_core.rest_stock2d.ClearedRecord.new(
+        .Disk { cx: 0.0, cy: 0.0, r: 20.0 },
+        0.0,
+        -10.0,
+    ))
+    let .Some(fl) = cleared_floor_under_disk(rs, 0.0, 0.0, 4.0, 0.0) else {
+        assert false
+        return
+    }
+    assert (fl - (-10.0)).abs() < 1e-4
+    // Near wall outside R20mm cleared zone -> None.
+    assert cleared_floor_under_disk(rs, 18.0, 0.0, 4.0, 0.0).is_none()
+}
+
+test "desired_smoothing_for_move selects G187 P1/P2/P3 on Haas and cancels for precision bores" {
+    let fanuc_base = clearnc_core.machines.profile_fanuc_mill()
+    let haas = clearnc_core.machines.profile_haas_vf2ss()
+
+    let adaptive_meta = clearnc_core.ir.MoveMeta {}
+    adaptive_meta.extra_bool.insert("adaptive_rough", true)
+    let adaptive_mv = clearnc_core.ir.Move { kind: "linear", op_kind: "pocket", meta: adaptive_meta }
+    assert desired_smoothing_for_move(adaptive_mv, fanuc_base).is_none()
+    let .Some(sm_rough) = desired_smoothing_for_move(adaptive_mv, haas) else { assert false; return }
+    assert sm_rough.mode == .Rough
+    assert sm_rough.on_cmd.starts_with("G187 P1")
+
+    let surf_mv = clearnc_core.ir.Move { kind: "linear", op_kind: "surface_finish" }
+    let .Some(sm_fin) = desired_smoothing_for_move(surf_mv, haas) else { assert false; return }
+    assert sm_fin.mode == .Finish
+    assert sm_fin.on_cmd.starts_with("G187 P2")
+
+    let sim5_mv = clearnc_core.ir.Move { kind: "linear", op_kind: "sampled_5axis" }
+    let .Some(sm_fine) = desired_smoothing_for_move(sim5_mv, haas) else { assert false; return }
+    assert sm_fine.mode == .Fine
+    assert sm_fine.on_cmd.starts_with("G187 P3")
+
+    // Precision hole ops and face_mill must never run under smoothing.
+    let bore_mv = clearnc_core.ir.Move { kind: "linear", op_kind: "bore" }
+    let ream_mv = clearnc_core.ir.Move { kind: "linear", op_kind: "ream" }
+    let fm_mv = clearnc_core.ir.Move { kind: "linear", op_kind: "face_mill" }
+    assert desired_smoothing_for_move(bore_mv, haas).is_none()
+    assert desired_smoothing_for_move(ream_mv, haas).is_none()
+    assert desired_smoothing_for_move(fm_mv, haas).is_none()
+}

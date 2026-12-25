@@ -1,0 +1,690 @@
+/// First-party `pkg/verify` Formal Modal-FSM Model Checking for ClearNC 2-Axis Lathe
+/// (`G96` CSS requires `G50` clamp, threading requires `G97` not `G96`) and Multi-Tasking
+/// Mill-Turn (Mazak `M202`/`M200` and Okuma `M109`/`M110` turning-vs-milling spindle mode
+/// mutual exclusion, TWP cancel, and clean shutdown liveness).
+namespace clearnc_verify.lathe_millturn_fsm
+
+// ============================================================================
+// Part 1: 2-Axis Lathe Modal Safety FSM (`gcode_verify_lathe`)
+// ============================================================================
+
+@derive(Copy, Eq, Hash, Show)
+pub struct LatheModalState {
+    pub metric_g21: bool,
+    pub has_tool: bool,
+    pub at_safe_home: bool,
+    pub g50_clamped: bool,
+    pub g96_active: bool,
+    pub spindle_on: bool,
+    pub finishing: bool,
+    pub ended: bool,
+    /// 0=clean, 1=css_no_g50, 2=thread_under_css, 3=unsafe_m30
+    pub violation: u8,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum LatheAction {
+    SafetyHeader,
+    SafeHome,
+    SelectTool,
+    ClampG50,
+    EnableCssG96,
+    EnableRpmG97,
+    SpindleOn,
+    SpindleOff,
+    TurnCut,
+    ThreadG76,
+    BeginShutdown,
+    ProgramEndM30,
+}
+
+@derive(Copy, Eq, Show)
+pub enum LatheFault {
+    None,
+    CssWithoutG50,
+    ThreadUnderCss,
+    EndWithSpindleOn,
+    MissingM05InShutdown,
+}
+
+@derive(Copy)
+pub struct LatheModel {
+    pub fault: LatheFault,
+}
+
+priv fn init_lathe() -> LatheModalState {
+    LatheModalState {
+        metric_g21: false,
+        has_tool: false,
+        at_safe_home: true,
+        g50_clamped: false,
+        g96_active: false,
+        spindle_on: false,
+        finishing: false,
+        ended: false,
+        violation: 0u8,
+    }
+}
+
+priv fn clean_lathe_end(s: LatheModalState) -> bool {
+    s.metric_g21 && s.at_safe_home && !s.spindle_on
+}
+
+impl verify.Named<LatheAction> for LatheModel {
+    fn action_name(_m: Self, a: LatheAction) -> str {
+        match a {
+            .SafetyHeader => "G21_G18_G40_G99",
+            .SafeHome => "G28_U0_W0",
+            .SelectTool => "T0101",
+            .ClampG50 => "G50_S3000",
+            .EnableCssG96 => "G96_S200",
+            .EnableRpmG97 => "G97_S1000",
+            .SpindleOn => "M03",
+            .SpindleOff => "M05",
+            .TurnCut => "G01_TURN",
+            .ThreadG76 => "G76_THREAD",
+            .BeginShutdown => "BEGIN_SHUTDOWN",
+            .ProgramEndM30 => "M30",
+        }
+    }
+}
+
+impl verify.Model<LatheModalState, LatheAction> for LatheModel {
+    fn init(_m: Self, mut out: Vec<LatheModalState>) {
+        out.push(init_lathe())
+    }
+
+    fn actions(m: Self, s: LatheModalState, mut out: Vec<LatheAction>) {
+        if s.ended { return }
+        if s.finishing {
+            if !s.metric_g21 { out.push(.SafetyHeader); return }
+            if s.spindle_on {
+                if !(m.fault is .MissingM05InShutdown) { out.push(.SpindleOff) }
+                if (m.fault is .EndWithSpindleOn) && s.at_safe_home { out.push(.ProgramEndM30) }
+                return
+            }
+            if !s.at_safe_home { out.push(.SafeHome); return }
+            out.push(.ProgramEndM30)
+            return
+        }
+
+        out.push(.BeginShutdown)
+        if !s.metric_g21 {
+            out.push(.SafetyHeader)
+            return
+        }
+        if !s.at_safe_home { out.push(.SafeHome) }
+        if !s.has_tool && s.at_safe_home { out.push(.SelectTool) }
+        if !s.g50_clamped { out.push(.ClampG50) }
+        if !s.g96_active && (s.g50_clamped || (m.fault is .CssWithoutG50)) {
+            out.push(.EnableCssG96)
+        }
+        if s.g96_active { out.push(.EnableRpmG97) }
+        if s.has_tool && !s.spindle_on { out.push(.SpindleOn) }
+        if s.spindle_on { out.push(.SpindleOff) }
+        if s.has_tool && s.spindle_on {
+            out.push(.TurnCut)
+            if !s.g96_active || (m.fault is .ThreadUnderCss) {
+                out.push(.ThreadG76)
+            }
+        }
+        if clean_lathe_end(s) || ((m.fault is .EndWithSpindleOn) && s.at_safe_home && s.spindle_on) {
+            out.push(.ProgramEndM30)
+        }
+    }
+
+    fn step(m: Self, s: LatheModalState, a: LatheAction) -> Option<LatheModalState> {
+        if s.ended { return .None }
+        match a {
+            .BeginShutdown => if s.finishing { .None } else { .Some(LatheModalState { finishing: true, ..s }) }
+            .SafetyHeader => if s.metric_g21 { .None } else { .Some(LatheModalState { metric_g21: true, ..s }) }
+            .SafeHome => if !s.metric_g21 || s.at_safe_home { .None } else { .Some(LatheModalState { at_safe_home: true, ..s }) }
+            .SelectTool => if s.finishing || !s.metric_g21 || s.has_tool || !s.at_safe_home { .None } else { .Some(LatheModalState { has_tool: true, ..s }) }
+            .ClampG50 => if s.finishing || !s.metric_g21 || s.g50_clamped { .None } else { .Some(LatheModalState { g50_clamped: true, ..s }) }
+            .EnableCssG96 => {
+                if s.finishing || !s.metric_g21 || s.g96_active { return .None }
+                if s.g50_clamped { return .Some(LatheModalState { g96_active: true, ..s }) }
+                if m.fault is .CssWithoutG50 { return .Some(LatheModalState { g96_active: true, violation: 1u8, ..s }) }
+                .None
+            }
+            .EnableRpmG97 => if s.finishing || !s.g96_active { .None } else { .Some(LatheModalState { g96_active: false, ..s }) }
+            .SpindleOn => if s.finishing || !s.has_tool || s.spindle_on { .None } else { .Some(LatheModalState { spindle_on: true, ..s }) }
+            .SpindleOff => {
+                if !s.spindle_on { return .None }
+                if s.finishing && (m.fault is .MissingM05InShutdown) { return .None }
+                .Some(LatheModalState { spindle_on: false, ..s })
+            }
+            .TurnCut => if s.finishing || !s.has_tool || !s.spindle_on { .None } else { .Some(LatheModalState { at_safe_home: false, ..s }) }
+            .ThreadG76 => {
+                if s.finishing || !s.has_tool || !s.spindle_on { return .None }
+                if !s.g96_active { return .Some(LatheModalState { at_safe_home: false, ..s }) }
+                if m.fault is .ThreadUnderCss { return .Some(LatheModalState { at_safe_home: false, violation: 2u8, ..s }) }
+                .None
+            }
+            .ProgramEndM30 => {
+                if clean_lathe_end(s) { return .Some(LatheModalState { ended: true, ..s }) }
+                if (m.fault is .EndWithSpindleOn) && s.metric_g21 && s.at_safe_home && s.spindle_on {
+                    return .Some(LatheModalState { ended: true, violation: 3u8, ..s })
+                }
+                .None
+            }
+        }
+    }
+
+    fn check(_m: Self, s: LatheModalState, mut broken: Vec<verify.FailureId>) {
+        if s.violation == 1u8 || (s.g96_active && !s.g50_clamped) {
+            broken.push(verify.FailureId.invariant("css", .Custom("g96_without_g50")))
+        }
+        if s.violation == 2u8 {
+            broken.push(verify.FailureId.invariant("thread", .Custom("thread_under_css")))
+        }
+        if s.violation == 3u8 || (s.ended && !clean_lathe_end(s)) {
+            broken.push(verify.FailureId.invariant("program_end", .Custom("unsafe_m30")))
+        }
+    }
+}
+
+@derive(Copy, Eq, Hash)
+pub enum LathePred { ShutdownRequested, CleanEnded }
+
+@derive(Copy, Eq, Hash)
+pub enum LatheLaw { BeginShutdown, Teardown }
+
+impl verify.Temporal<LatheModalState, LatheAction, LathePred, LatheLaw> for LatheModel {
+    fn holds(_m: Self, p: LathePred, s: LatheModalState) -> bool {
+        match p {
+            .ShutdownRequested => s.finishing,
+            .CleanEnded => s.ended && clean_lathe_end(s),
+        }
+    }
+    fn law(_m: Self, a: LatheAction) -> Option<LatheLaw> {
+        match a {
+            .BeginShutdown => .Some(.BeginShutdown),
+            .SafetyHeader | .SpindleOff | .SafeHome | .ProgramEndM30 => .Some(.Teardown),
+            _ => .None,
+        }
+    }
+    fn law_bit(_m: Self, law: LatheLaw) -> u8 {
+        match law { .BeginShutdown => 0u8, .Teardown => 1u8 }
+    }
+    fn properties(_m: Self, mut props: Vec<verify.Property<LathePred>>, mut fair: Vec<verify.Fairness<LatheLaw>>) {
+        props.push(.Eventually { pred: .CleanEnded })
+        props.push(.LeadsTo { trigger: .ShutdownRequested, response: .CleanEnded })
+        fair.push(.Strong { law: .BeginShutdown })
+        fair.push(.Weak { law: .Teardown })
+    }
+}
+
+pub struct LatheVerifierSut {
+    pub state: LatheModalState,
+    pub lines: Vec<str>,
+    pub verifier_calls: u64,
+}
+
+pub fn LatheVerifierSut.new() -> LatheVerifierSut {
+    LatheVerifierSut {
+        state: init_lathe(),
+        lines: ["%", "O2100 (LATHE FSM SUT)"],
+        verifier_calls: 0u64,
+    }
+}
+
+impl verify.Sut<LatheModalState, LatheAction> for LatheVerifierSut {
+    fn reset(mut sut: Self) {
+        sut.state = init_lathe()
+        sut.lines = ["%", "O2100 (LATHE FSM SUT)"]
+    }
+    fn observe(sut: Self) -> LatheModalState { sut.state }
+    fn apply(mut sut: Self, a: LatheAction) fails { verify.Refused } {
+        let .Some(next) = verify.Model.step(LatheModel { fault: .None }, sut.state, a) else {
+            fail verify.Refused {}
+        }
+        match a {
+            .SafetyHeader => sut.lines.push("G21 G18 G40 G99"),
+            .SafeHome => sut.lines.push("G28 U0. W0."),
+            .SelectTool => sut.lines.push("T0101"),
+            .ClampG50 => sut.lines.push("G50 S3000"),
+            .EnableCssG96 => sut.lines.push("G96 S200"),
+            .EnableRpmG97 => sut.lines.push("G97 S1000"),
+            .SpindleOn => sut.lines.push("S1000 M03"),
+            .SpindleOff => sut.lines.push("M05"),
+            .TurnCut => sut.lines.push("G01 X40. Z-20. F0.2"),
+            .ThreadG76 => {
+                sut.lines.push("G76 P010060 Q100 R0.05")
+                sut.lines.push("G76 X18.2 Z-15. P900 Q250 F1.5")
+            }
+            .BeginShutdown => sut.lines.push("(SHUTDOWN)"),
+            .ProgramEndM30 => sut.lines.push("M30"),
+        }
+        let check_lines: Vec<str> = []
+        for l in sut.lines { check_lines.push(l.clone()) }
+        if !next.ended {
+            check_lines.push("M05")
+            check_lines.push("G28 U0. W0.")
+            check_lines.push("M30")
+        }
+        let nc_map: Map<str, str> = Map.new()
+        nc_map.insert("setup_1", std.text.join(check_lines, "\n"))
+        let empty_plan = clearnc_core.ir.MotionPlan { program_name: "lathe_sut", flavor: "lathe" }
+        sut.verifier_calls += 1u64
+        if !clearnc_core.gcode_verify_lathe.verify_lathe_gcode(
+            empty_plan,
+            nc_map,
+            clearnc_core.gcode_verify_lathe.VerifyLatheConfig.fanuc_lathe(),
+        ).ok() {
+            fail verify.Refused {}
+        }
+        sut.state = next
+    }
+}
+
+// ============================================================================
+// Part 2: Mill-Turn Turning-vs-Milling Mode Mutual Exclusion FSM
+//         (verified against BOTH Mazak Integrex M202/M200 AND Okuma MULTUS M109/M110)
+// ============================================================================
+
+@derive(Copy, Eq, Hash, Show)
+pub struct MillTurnModalState {
+    pub in_mill_mode: bool,
+    pub turn_spindle_on: bool,
+    pub live_spindle_on: bool,
+    pub twp_active: bool,
+    pub at_safe_home: bool,
+    pub finishing: bool,
+    pub ended: bool,
+    /// 0=clean, 1=spindle_mode_conflict, 2=unsafe_end
+    pub violation: u8,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum MillTurnAction {
+    EnterMillMode,
+    EnterTurnMode,
+    TurnSpindleOn,
+    TurnSpindleOff,
+    LiveSpindleOn,
+    LiveSpindleOff,
+    EnableTwp,
+    CancelTwp,
+    TurnCut,
+    MillCut,
+    SafeHome,
+    BeginShutdown,
+    ProgramEnd,
+}
+
+@derive(Copy, Eq, Show)
+pub enum MillTurnFault {
+    None,
+    TurnSpindleInMillMode,
+    LiveSpindleInTurnMode,
+    SwitchToTurnWithLiveOn,
+    EndWithTwpActive,
+}
+
+@derive(Copy)
+pub struct MillTurnModel {
+    pub fault: MillTurnFault,
+}
+
+priv fn init_mt() -> MillTurnModalState {
+    MillTurnModalState {
+        in_mill_mode: false,
+        turn_spindle_on: false,
+        live_spindle_on: false,
+        twp_active: false,
+        at_safe_home: true,
+        finishing: false,
+        ended: false,
+        violation: 0u8,
+    }
+}
+
+priv fn clean_mt_end(s: MillTurnModalState) -> bool {
+    !s.turn_spindle_on && !s.live_spindle_on && !s.twp_active && s.at_safe_home
+}
+
+impl verify.Named<MillTurnAction> for MillTurnModel {
+    fn action_name(_m: Self, a: MillTurnAction) -> str {
+        match a {
+            .EnterMillMode => "M200_OR_M110",
+            .EnterTurnMode => "M202_OR_M109",
+            .TurnSpindleOn => "M03",
+            .TurnSpindleOff => "M05",
+            .LiveSpindleOn => "M203_OR_M13",
+            .LiveSpindleOff => "M205_OR_M12",
+            .EnableTwp => "G68.2_OR_OO88",
+            .CancelTwp => "G69_OR_OO88_OFF",
+            .TurnCut => "G01_TURN",
+            .MillCut => "G01_MILL",
+            .SafeHome => "SAFE_HOME",
+            .BeginShutdown => "BEGIN_SHUTDOWN",
+            .ProgramEnd => "M30_OR_M02",
+        }
+    }
+}
+
+impl verify.Model<MillTurnModalState, MillTurnAction> for MillTurnModel {
+    fn init(_m: Self, mut out: Vec<MillTurnModalState>) {
+        out.push(init_mt())
+    }
+
+    fn actions(m: Self, s: MillTurnModalState, mut out: Vec<MillTurnAction>) {
+        if s.ended { return }
+        if s.finishing {
+            if s.turn_spindle_on { out.push(.TurnSpindleOff); return }
+            if s.live_spindle_on { out.push(.LiveSpindleOff); return }
+            if !s.at_safe_home { out.push(.SafeHome); return }
+            if s.twp_active {
+                out.push(.CancelTwp)
+                if m.fault is .EndWithTwpActive { out.push(.ProgramEnd) }
+                return
+            }
+            out.push(.ProgramEnd)
+            return
+        }
+
+        out.push(.BeginShutdown)
+        if !s.at_safe_home { out.push(.SafeHome) }
+
+        if !s.in_mill_mode {
+            if !s.turn_spindle_on && s.at_safe_home { out.push(.EnterMillMode) }
+            if !s.turn_spindle_on { out.push(.TurnSpindleOn) }
+            if s.turn_spindle_on {
+                out.push(.TurnCut)
+                out.push(.TurnSpindleOff)
+            }
+            if (m.fault is .LiveSpindleInTurnMode) && !s.live_spindle_on {
+                out.push(.LiveSpindleOn)
+            }
+        } else {
+            if (!s.live_spindle_on && !s.twp_active && s.at_safe_home)
+                || ((m.fault is .SwitchToTurnWithLiveOn) && s.live_spindle_on && !s.twp_active)
+            {
+                out.push(.EnterTurnMode)
+            }
+            if !s.twp_active { out.push(.EnableTwp) }
+            if s.twp_active && !s.live_spindle_on { out.push(.CancelTwp) }
+            if !s.live_spindle_on { out.push(.LiveSpindleOn) }
+            if s.live_spindle_on {
+                out.push(.MillCut)
+                out.push(.LiveSpindleOff)
+            }
+            if (m.fault is .TurnSpindleInMillMode) && !s.turn_spindle_on {
+                out.push(.TurnSpindleOn)
+            }
+        }
+
+        if clean_mt_end(s) || ((m.fault is .EndWithTwpActive) && s.twp_active && !s.live_spindle_on && !s.turn_spindle_on && s.at_safe_home) {
+            out.push(.ProgramEnd)
+        }
+    }
+
+    fn step(m: Self, s: MillTurnModalState, a: MillTurnAction) -> Option<MillTurnModalState> {
+        if s.ended { return .None }
+        match a {
+            .BeginShutdown => if s.finishing { .None } else { .Some(MillTurnModalState { finishing: true, ..s }) }
+            .SafeHome => if s.at_safe_home { .None } else { .Some(MillTurnModalState { at_safe_home: true, ..s }) }
+            .EnterMillMode => {
+                if s.finishing || s.in_mill_mode || s.turn_spindle_on || !s.at_safe_home { return .None }
+                .Some(MillTurnModalState { in_mill_mode: true, ..s })
+            }
+            .EnterTurnMode => {
+                if s.finishing || !s.in_mill_mode || s.twp_active { return .None }
+                if !s.live_spindle_on && s.at_safe_home {
+                    return .Some(MillTurnModalState { in_mill_mode: false, ..s })
+                }
+                if (m.fault is .SwitchToTurnWithLiveOn) && s.live_spindle_on {
+                    return .Some(MillTurnModalState { in_mill_mode: false, violation: 1u8, ..s })
+                }
+                .None
+            }
+            .TurnSpindleOn => {
+                if s.finishing || s.turn_spindle_on { return .None }
+                if !s.in_mill_mode { return .Some(MillTurnModalState { turn_spindle_on: true, ..s }) }
+                if m.fault is .TurnSpindleInMillMode {
+                    return .Some(MillTurnModalState { turn_spindle_on: true, violation: 1u8, ..s })
+                }
+                .None
+            }
+            .TurnSpindleOff => if !s.turn_spindle_on { .None } else { .Some(MillTurnModalState { turn_spindle_on: false, ..s }) }
+            .LiveSpindleOn => {
+                if s.finishing || s.live_spindle_on { return .None }
+                if s.in_mill_mode { return .Some(MillTurnModalState { live_spindle_on: true, ..s }) }
+                if m.fault is .LiveSpindleInTurnMode {
+                    return .Some(MillTurnModalState { live_spindle_on: true, violation: 1u8, ..s })
+                }
+                .None
+            }
+            .LiveSpindleOff => if !s.live_spindle_on { .None } else { .Some(MillTurnModalState { live_spindle_on: false, ..s }) }
+            .EnableTwp => if s.finishing || !s.in_mill_mode || s.twp_active { .None } else { .Some(MillTurnModalState { twp_active: true, ..s }) }
+            .CancelTwp => if !s.twp_active || s.live_spindle_on { .None } else { .Some(MillTurnModalState { twp_active: false, ..s }) }
+            .TurnCut => if s.finishing || s.in_mill_mode || !s.turn_spindle_on { .None } else { .Some(MillTurnModalState { at_safe_home: false, ..s }) }
+            .MillCut => if s.finishing || !s.in_mill_mode || !s.live_spindle_on { .None } else { .Some(MillTurnModalState { at_safe_home: false, ..s }) }
+            .ProgramEnd => {
+                if clean_mt_end(s) { return .Some(MillTurnModalState { ended: true, ..s }) }
+                if (m.fault is .EndWithTwpActive) && s.twp_active && !s.live_spindle_on && !s.turn_spindle_on && s.at_safe_home {
+                    return .Some(MillTurnModalState { ended: true, violation: 2u8, ..s })
+                }
+                .None
+            }
+        }
+    }
+
+    fn check(_m: Self, s: MillTurnModalState, mut broken: Vec<verify.FailureId>) {
+        // Strict turning-vs-milling spindle mode mutual exclusion
+        if s.violation == 1u8
+            || (s.turn_spindle_on && s.live_spindle_on)
+            || (s.turn_spindle_on && s.in_mill_mode)
+            || (s.live_spindle_on && !s.in_mill_mode)
+        {
+            broken.push(verify.FailureId.invariant("spindle_mode", .Custom("turn_mill_mutex")))
+        }
+        if s.twp_active && !s.in_mill_mode {
+            broken.push(verify.FailureId.invariant("twp", .Custom("twp_in_turn_mode")))
+        }
+        if s.violation == 2u8 || (s.ended && !clean_mt_end(s)) {
+            broken.push(verify.FailureId.invariant("program_end", .Custom("unsafe_end")))
+        }
+    }
+}
+
+@derive(Copy, Eq, Hash)
+pub enum MtPred { ShutdownRequested, CleanEnded }
+
+@derive(Copy, Eq, Hash)
+pub enum MtLaw { BeginShutdown, Teardown }
+
+impl verify.Temporal<MillTurnModalState, MillTurnAction, MtPred, MtLaw> for MillTurnModel {
+    fn holds(_m: Self, p: MtPred, s: MillTurnModalState) -> bool {
+        match p {
+            .ShutdownRequested => s.finishing,
+            .CleanEnded => s.ended && clean_mt_end(s),
+        }
+    }
+    fn law(_m: Self, a: MillTurnAction) -> Option<MtLaw> {
+        match a {
+            .BeginShutdown => .Some(.BeginShutdown),
+            .TurnSpindleOff | .LiveSpindleOff | .SafeHome | .CancelTwp | .ProgramEnd => .Some(.Teardown),
+            _ => .None,
+        }
+    }
+    fn law_bit(_m: Self, law: MtLaw) -> u8 {
+        match law { .BeginShutdown => 0u8, .Teardown => 1u8 }
+    }
+    fn properties(_m: Self, mut props: Vec<verify.Property<MtPred>>, mut fair: Vec<verify.Fairness<MtLaw>>) {
+        props.push(.Eventually { pred: .CleanEnded })
+        props.push(.LeadsTo { trigger: .ShutdownRequested, response: .CleanEnded })
+        fair.push(.Strong { law: .BeginShutdown })
+        fair.push(.Weak { law: .Teardown })
+    }
+}
+
+pub struct MillTurnVerifierSut {
+    pub is_okuma: bool,
+    pub state: MillTurnModalState,
+    pub lines: Vec<str>,
+    pub verifier_calls: u64,
+}
+
+pub fn MillTurnVerifierSut.new(is_okuma: bool) -> MillTurnVerifierSut {
+    let hdr: Vec<str> = if is_okuma {
+        ["$$MTFSM.MIN%", "G140", "G50 S3500"]
+    } else {
+        ["%", "O6100 (MAZAK FSM)", "G21 G40 G99", "G28 U0. W0.", "M202", "G50 S3000"]
+    }
+    MillTurnVerifierSut { is_okuma, state: init_mt(), lines: hdr, verifier_calls: 0u64 }
+}
+
+impl verify.Sut<MillTurnModalState, MillTurnAction> for MillTurnVerifierSut {
+    fn reset(mut sut: Self) {
+        sut.state = init_mt()
+        sut.lines = if sut.is_okuma {
+            ["$$MTFSM.MIN%", "G140", "G50 S3500"]
+        } else {
+            ["%", "O6100 (MAZAK FSM)", "G21 G40 G99", "G28 U0. W0.", "M202", "G50 S3000"]
+        }
+    }
+    fn observe(sut: Self) -> MillTurnModalState { sut.state }
+    fn apply(mut sut: Self, a: MillTurnAction) fails { verify.Refused } {
+        let .Some(next) = verify.Model.step(MillTurnModel { fault: .None }, sut.state, a) else {
+            fail verify.Refused {}
+        }
+        if sut.is_okuma {
+            match a {
+                .EnterMillMode => sut.lines.push("M110"),
+                .EnterTurnMode => sut.lines.push("M109"),
+                .TurnSpindleOn => sut.lines.push("G96 S200 M03"),
+                .TurnSpindleOff => sut.lines.push("M05"),
+                .LiveSpindleOn => sut.lines.push("M13 S4000"),
+                .LiveSpindleOff => sut.lines.push("M12"),
+                .EnableTwp => sut.lines.push("CALL OO88 PX=0. PB=90."),
+                .CancelTwp => sut.lines.push("CALL OO88"),
+                .TurnCut => sut.lines.push("G01 X40. Z-20. F0.2"),
+                .MillCut => sut.lines.push("G01 X10. Y0. Z-2. F300."),
+                .SafeHome => sut.lines.push("G30 P1"),
+                .BeginShutdown => sut.lines.push("(SHUTDOWN)"),
+                .ProgramEnd => sut.lines.push("M02"),
+            }
+        } else {
+            match a {
+                .EnterMillMode => sut.lines.push("M200"),
+                .EnterTurnMode => sut.lines.push("M202"),
+                .TurnSpindleOn => sut.lines.push("G96 S200 M03"),
+                .TurnSpindleOff => sut.lines.push("M05"),
+                .LiveSpindleOn => sut.lines.push("M203 S4000"),
+                .LiveSpindleOff => sut.lines.push("M205"),
+                .EnableTwp => sut.lines.push("G68.2 X0. Y0. Z0. I0. J90. K0."),
+                .CancelTwp => sut.lines.push("G69"),
+                .TurnCut => sut.lines.push("G01 X40. Z-20. F0.2"),
+                .MillCut => sut.lines.push("G01 X10. Y0. Z-2. F300."),
+                .SafeHome => sut.lines.push("G28 U0. W0."),
+                .BeginShutdown => sut.lines.push("(SHUTDOWN)"),
+                .ProgramEnd => sut.lines.push("M30"),
+            }
+        }
+        let check_lines: Vec<str> = []
+        for l in sut.lines { check_lines.push(l.clone()) }
+        if !next.ended {
+            if sut.is_okuma {
+                check_lines.push("M05")
+                check_lines.push("M12")
+                check_lines.push("G30 P1")
+                check_lines.push("CALL OO88")
+                check_lines.push("M02")
+            } else {
+                check_lines.push("M05")
+                check_lines.push("M205")
+                check_lines.push("G28 U0. W0.")
+                check_lines.push("G69")
+                check_lines.push("M30")
+            }
+        }
+        let nc_map: Map<str, str> = Map.new()
+        nc_map.insert("setup_1", std.text.join(check_lines, "\n"))
+        let empty_plan = clearnc_core.ir.MotionPlan { program_name: "mt_sut", flavor: "mill_turn" }
+        let cfg = if sut.is_okuma {
+            clearnc_core.gcode_verify_millturn.VerifyMillTurnConfig.okuma_multus()
+        } else {
+            clearnc_core.gcode_verify_millturn.VerifyMillTurnConfig.mazak_integrex()
+        }
+        sut.verifier_calls += 1u64
+        if !clearnc_core.gcode_verify_millturn.verify_millturn_gcode(empty_plan, nc_map, cfg).ok() {
+            fail verify.Refused {}
+        }
+        sut.state = next
+    }
+}
+
+test "Lathe Modal FSM: exhaustive safety, liveness, conformance against verify_lathe_gcode, and 4 mutants" {
+    let sp = verify.spec<LatheModel, LatheModalState, LatheAction>(LatheModel { fault: .None })
+    let found = sp.try_explore(.{ name: "lathe_fsm", deadlock: false })
+    let (states_n, edges_n): (u64, u64) = match found.verdict {
+        .Proved { stats: .Graph { states, edges, .. } } => (states, edges),
+        _ => {
+            assert false
+            (0u64, 0u64)
+        }
+    }
+    assert states_n >= 40u64 && edges_n == 85u64
+    assert found.space.is_exhausted()
+
+    assert sp.try_liveness(found.space.clone(), .{ name: "lathe_liveness" }) is .Proved { .. }
+
+    let sut = LatheVerifierSut.new()
+    sp.conform(found.space, mut sut, .{ name: "lathe_conform" })
+    assert sut.verifier_calls >= edges_n
+
+    // Fail-first mutation gate (4 lathe safety & liveness mutants)
+    let m1 = verify.spec<LatheModel, LatheModalState, LatheAction>(LatheModel { fault: .CssWithoutG50 }).try_explore(.{ name: "l_g50" }).verdict
+    let m2 = verify.spec<LatheModel, LatheModalState, LatheAction>(LatheModel { fault: .ThreadUnderCss }).try_explore(.{ name: "l_th" }).verdict
+    let m3 = verify.spec<LatheModel, LatheModalState, LatheAction>(LatheModel { fault: .EndWithSpindleOn }).try_explore(.{ name: "l_m05" }).verdict
+    let lm_sp = verify.spec<LatheModel, LatheModalState, LatheAction>(LatheModel { fault: .MissingM05InShutdown })
+    let lm_space = lm_sp.explore(.{ name: "l_live", deadlock: false })
+    let m4 = lm_sp.try_liveness(lm_space, .{ name: "l_live" })
+
+    verify.assert_all_break([
+        verify.breaks("css_without_g50", m1, op: .Some("css"), kind: .Some(.Custom("g96_without_g50"))),
+        verify.breaks("thread_under_css", m2, op: .Some("thread"), kind: .Some(.Custom("thread_under_css"))),
+        verify.breaks("end_with_spindle_on", m3, op: .Some("program_end"), kind: .Some(.Custom("unsafe_m30"))),
+        verify.breaks("liveness_missing_m05", m4, op: .None, kind: .Some(.Liveness)),
+    ])
+}
+
+test "MillTurn Modal FSM: exhaustive safety, liveness, Mazak & Okuma conformance, and 4 mutants" {
+    let sp = verify.spec<MillTurnModel, MillTurnModalState, MillTurnAction>(MillTurnModel { fault: .None })
+    let found = sp.try_explore(.{ name: "millturn_fsm", deadlock: false })
+    let (states_n, edges_n): (u64, u64) = match found.verdict {
+        .Proved { stats: .Graph { states, edges, .. } } => (states, edges),
+        _ => {
+            assert false
+            (0u64, 0u64)
+        }
+    }
+    assert states_n >= 20u64 && edges_n >= 40u64
+    assert found.space.is_exhausted()
+
+    assert sp.try_liveness(found.space.clone(), .{ name: "millturn_liveness" }) is .Proved { .. }
+
+    // Exhaustive conformance against BOTH Mazak Integrex AND Okuma MULTUS verifiers!
+    let mazak_sut = MillTurnVerifierSut.new(false)
+    sp.conform(found.space.clone(), mut mazak_sut, .{ name: "millturn_mazak_conform" })
+    assert mazak_sut.verifier_calls >= edges_n
+
+    let okuma_sut = MillTurnVerifierSut.new(true)
+    sp.conform(found.space, mut okuma_sut, .{ name: "millturn_okuma_conform" })
+    assert okuma_sut.verifier_calls >= edges_n
+
+    // Fail-first mutation gate (4 mill-turn mode-exclusion & TWP mutants)
+    let m1 = verify.spec<MillTurnModel, MillTurnModalState, MillTurnAction>(MillTurnModel { fault: .TurnSpindleInMillMode }).try_explore(.{ name: "mt_m1" }).verdict
+    let m2 = verify.spec<MillTurnModel, MillTurnModalState, MillTurnAction>(MillTurnModel { fault: .LiveSpindleInTurnMode }).try_explore(.{ name: "mt_m2" }).verdict
+    let m3 = verify.spec<MillTurnModel, MillTurnModalState, MillTurnAction>(MillTurnModel { fault: .SwitchToTurnWithLiveOn }).try_explore(.{ name: "mt_m3" }).verdict
+    let m4 = verify.spec<MillTurnModel, MillTurnModalState, MillTurnAction>(MillTurnModel { fault: .EndWithTwpActive }).try_explore(.{ name: "mt_m4" }).verdict
+
+    verify.assert_all_break([
+        verify.breaks("turn_spindle_in_mill_mode", m1, op: .Some("spindle_mode"), kind: .Some(.Custom("turn_mill_mutex"))),
+        verify.breaks("live_spindle_in_turn_mode", m2, op: .Some("spindle_mode"), kind: .Some(.Custom("turn_mill_mutex"))),
+        verify.breaks("switch_to_turn_with_live_on", m3, op: .Some("spindle_mode"), kind: .Some(.Custom("turn_mill_mutex"))),
+        verify.breaks("end_with_twp_active", m4, op: .Some("program_end"), kind: .Some(.Custom("unsafe_end"))),
+    ])
+}

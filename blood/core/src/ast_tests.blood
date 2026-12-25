@@ -1,0 +1,49 @@
+namespace clearnc_core.ast
+
+test "recursive expr and program ast construction" {
+    let sp = clearnc_core.diagnostics.SourceSpan.new(10, 4)
+    let lhs = Expr.Quantity { value: clearnc_core.units.Quantity.mm(10.0), span: sp }
+    let rhs = Expr.Unary {
+        op: '-',
+        operand: Box.new(Expr.Quantity { value: clearnc_core.units.Quantity.mm(2.5), span: sp }),
+        span: sp,
+    }
+    let bin = Expr.Binary {
+        op: "+",
+        left: Box.new(move lhs),
+        right: Box.new(move rhs),
+        span: sp,
+    }
+    assert bin.span() == sp
+
+    let prog = ProgramAst {
+        name: "bracket",
+        flavor: "mill_3axis",
+        material: "6061_t6",
+        params: [KeyExpr { key: "w", value: move bin }],
+        setups: [
+            SetupDecl {
+                title: "Op 1",
+                orientation: .Some("+Z"),
+                steps: [
+                    StepDecl {
+                        title: "Drill",
+                        body: [
+                            Stmt.Op {
+                                kind: "drill",
+                                fields: [KeyExpr { key: "tool", value: Expr.Ident { name: "d6", span: sp } }],
+                                span: sp,
+                            },
+                        ],
+                        span: sp,
+                    },
+                ],
+                span: sp,
+            },
+        ],
+        span: sp,
+    }
+    assert prog.name == "bracket"
+    assert prog.setups.len() == 1
+    assert prog.setups[0].steps[0].body.len() == 1
+}

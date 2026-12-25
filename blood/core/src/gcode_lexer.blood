@@ -1,0 +1,747 @@
+/// Independent line-by-line ISO/EIA G-code lexer completely decoupled from `post_mill3`.
+///
+/// Parses standard RS274D / ISO address words (`G M T H D S F X Y Z I J K R P Q L`,
+/// plus `O N A B C E U W`), fractional G sub-codes (`G54.1`, `G05.1`), Mitsubishi M80
+/// comma-prefixed words (`,R1`, `,S500`), parenthetical `(...)` and semicolon `;`
+/// comments, tape delimiter `%`, and `O`-program numbers, rejecting malformed words,
+/// numbers, and comments with structured `LexError` diagnostics (`CNC-GC01`).
+namespace clearnc_core.gcode_lexer
+
+/// Fractional G-code such as `G54.1` (`major: 54, minor: 1`) or `G05.1` (`major: 5, minor: 1`).
+@derive(Copy, Eq, Hash, Show)
+pub struct GSubCode {
+    pub major: i64,
+    pub minor: i64,
+}
+
+/// Mitsubishi-style comma-prefixed address word such as `,R1` or `,S500`.
+@derive(Copy, Eq, Show)
+pub struct CommaWord {
+    pub letter: u8,
+    pub value: f64,
+}
+
+/// One lexical syntax error discovered while parsing a G-code line (`CNC-GC01`).
+@derive(Eq, Show)
+pub struct LexError {
+    pub line: u64,
+    pub column: u64,
+    pub rule: str,
+    pub message: str,
+    pub hint: Option<str> = .None,
+}
+
+/// Structured representation of a single parsed G-code line.
+@derive(Default, Eq, Show)
+pub struct ParsedLine {
+    pub line_no: u64 = 0,
+    pub is_blank: bool = false,
+    pub is_percent: bool = false,
+    pub is_macro_b: bool = false,
+    pub has_paren_comment: bool = false,
+    pub has_semi_comment: bool = false,
+    pub has_macro_ref: bool = false,
+    pub program_number: Option<u64> = .None,
+    pub seq_number: Option<u64> = .None,
+    pub comments: Vec<str> = [],
+    pub g_codes: Vec<i64> = [],
+    pub g_sub_codes: Vec<GSubCode> = [],
+    pub m_codes: Vec<i64> = [],
+    pub comma_words: Vec<CommaWord> = [],
+    pub x: Option<f64> = .None,
+    pub y: Option<f64> = .None,
+    pub z: Option<f64> = .None,
+    pub i: Option<f64> = .None,
+    pub j: Option<f64> = .None,
+    pub k: Option<f64> = .None,
+    pub r: Option<f64> = .None,
+    pub p: Option<f64> = .None,
+    pub q: Option<f64> = .None,
+    pub l: Option<i64> = .None,
+    pub f: Option<f64> = .None,
+    pub s: Option<f64> = .None,
+    pub t: Option<i64> = .None,
+    pub h: Option<i64> = .None,
+    pub d: Option<f64> = .None,
+    pub e: Option<f64> = .None,
+    pub a: Option<f64> = .None,
+    pub b: Option<f64> = .None,
+    pub c: Option<f64> = .None,
+    pub u: Option<f64> = .None,
+    pub w: Option<f64> = .None,
+}
+
+/// Result of lexing one G-code line.
+@derive(Eq, Show)
+pub struct LexLineResult {
+    pub parsed: ParsedLine,
+    pub errors: Vec<LexError> = [],
+}
+
+/// Result of lexing an entire G-code program line by line.
+@derive(Eq, Show)
+pub struct LexProgramResult {
+    pub lines: Vec<ParsedLine> = [],
+    pub errors: Vec<LexError> = [],
+}
+
+pub fn ParsedLine.has_g(pl: ParsedLine, code: i64) -> bool {
+    for g in pl.g_codes {
+        if g == code { return true }
+    }
+    false
+}
+
+pub fn ParsedLine.has_g_sub(pl: ParsedLine, major: i64, minor: i64) -> bool {
+    for gs in pl.g_sub_codes {
+        if gs.major == major && gs.minor == minor { return true }
+    }
+    false
+}
+
+pub fn ParsedLine.has_m(pl: ParsedLine, code: i64) -> bool {
+    for m in pl.m_codes {
+        if m == code { return true }
+    }
+    false
+}
+
+pub fn ParsedLine.comma_word(pl: ParsedLine, letter: u8) -> Option<f64> {
+    let target = to_ascii_upper(letter)
+    for cw in pl.comma_words {
+        if cw.letter == target { return .Some(cw.value) }
+    }
+    .None
+}
+
+pub fn ParsedLine.has_axis_word(pl: ParsedLine) -> bool {
+    pl.x.is_some()
+        || pl.y.is_some()
+        || pl.z.is_some()
+        || pl.u.is_some()
+        || pl.w.is_some()
+        || pl.a.is_some()
+        || pl.b.is_some()
+        || pl.c.is_some()
+}
+
+pub fn ParsedLine.has_any_code(pl: ParsedLine) -> bool {
+    !pl.g_codes.is_empty()
+        || !pl.g_sub_codes.is_empty()
+        || !pl.m_codes.is_empty()
+        || !pl.comma_words.is_empty()
+        || pl.has_axis_word()
+        || pl.program_number.is_some()
+        || pl.t.is_some()
+        || pl.h.is_some()
+        || pl.d.is_some()
+        || pl.s.is_some()
+        || pl.f.is_some()
+        || pl.p.is_some()
+        || pl.q.is_some()
+        || pl.r.is_some()
+        || pl.l.is_some()
+}
+
+priv fn is_ascii_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn to_ascii_upper(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' {
+        b - ('a' - 'A')
+    } else {
+        b
+    }
+}
+
+priv fn byte_to_ascii_str(b: u8) -> str {
+    let buf = std.bytes.Bytes.with_capacity(1)
+    buf.push_byte(b)
+    try { buf.to_str()? } catch { std.Malformed { .. } => "?" }
+}
+
+priv fn starts_with_upper_prefix(s: view str, prefix: str) -> bool {
+    if s.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if to_ascii_upper(s.byte(i)) != prefix.byte(i) { return false }
+    }
+    true
+}
+
+priv fn all_digits(s: view str, start: u64) -> bool {
+    if start >= s.len() { return false }
+    for i in start..s.len() {
+        if !is_ascii_digit(s.byte(i)) { return false }
+    }
+    true
+}
+
+/// Checks whether a stripped code line is a Fanuc/Mitsubishi Macro B control statement
+/// (`#101=...`, `IF [...]`, `WHILE [...]`, `GOTO n`, `END k`, optionally after `N<seq>`).
+priv fn is_macro_b_statement(code_trim: view str) -> bool {
+    let start: u64 = 0
+    if !code_trim.is_empty() && (code_trim.byte(0) == 'N' || code_trim.byte(0) == 'n') {
+        let k: u64 = 1
+        while k < code_trim.len() && is_ascii_digit(code_trim.byte(k)) {
+            k += 1
+        }
+        if k > 1 && (k == code_trim.len() || is_ascii_space(code_trim.byte(k))) {
+            while k < code_trim.len() && is_ascii_space(code_trim.byte(k)) {
+                k += 1
+            }
+            start = k
+        }
+    }
+    let head: view str = code_trim[start..]
+    if head.is_empty() { return false }
+    if head.byte(0) == '#' { return true }
+    if starts_with_upper_prefix(head, "IF ") || starts_with_upper_prefix(head, "IF[") { return true }
+    if starts_with_upper_prefix(head, "WHILE ") || starts_with_upper_prefix(head, "WHILE[") { return true }
+    if starts_with_upper_prefix(head, "GOTO ") { return true }
+    if starts_with_upper_prefix(head, "GOTO") && all_digits(head, 4) { return true }
+    if starts_with_upper_prefix(head, "END ") { return true }
+    if starts_with_upper_prefix(head, "END") && all_digits(head, 3) { return true }
+    false
+}
+
+/// Parses a G-code numeric token, normalizing valid CNC forms such as `10.`, `-0.`, `+.5`, `.25`.
+priv fn parse_gcode_number(raw: view str) -> Option<f64> {
+    if raw.is_empty() { return .None }
+    let idx: u64 = 0
+    let neg = false
+    if raw.byte(0) == '-' {
+        neg = true
+        idx = 1
+    } else if raw.byte(0) == '+' {
+        idx = 1
+    }
+    if idx >= raw.len() { return .None }
+
+    let buf = std.bytes.Bytes.with_capacity(raw.len() + 2)
+    if neg { buf.push_byte('-') }
+    if raw.byte(idx) == '.' {
+        buf.push_byte('0')
+    }
+    let saw_digit = false
+    let dot_count: u64 = 0
+    while idx < raw.len() {
+        let b = raw.byte(idx)
+        if is_ascii_digit(b) {
+            saw_digit = true
+            buf.push_byte(b)
+        } else if b == '.' {
+            dot_count += 1
+            if dot_count > 1 { return .None }
+            buf.push_byte('.')
+        } else {
+            return .None
+        }
+        idx += 1
+    }
+    if !saw_digit { return .None }
+    if raw.byte(raw.len() - 1) == '.' {
+        buf.push_byte('0')
+    }
+    let norm = try { buf.to_str()? } catch { std.Malformed { .. } => return .None }
+    let val = try { std.num.parse_f64(norm)? } catch { std.Malformed { .. } => return .None }
+    if !val.is_finite() { return .None }
+    .Some(val)
+}
+
+priv fn push_err(
+    mut errors: Vec<LexError>,
+    line: u64,
+    column: u64,
+    message: str,
+    hint: Option<str>,
+) {
+    errors.push(LexError {
+        line,
+        column,
+        rule: "gcode_syntax_error",
+        message: message.clone(),
+        hint: hint.clone(),
+    })
+}
+
+/// Lexes a single 1-based G-code line independently of `post_mill3`.
+pub fn lex_gcode_line(line_no: u64, raw: str) -> LexLineResult {
+    let pl = ParsedLine { line_no }
+    let errors: Vec<LexError> = []
+
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        pl.is_blank = true
+        return LexLineResult { parsed: move pl, errors: move errors }
+    }
+    if trimmed == "%" {
+        pl.is_percent = true
+        return LexLineResult { parsed: move pl, errors: move errors }
+    }
+
+    // Pass 1: strip `(...)` and `; ...` comments into `pl.comments`, rejecting unclosed/nested parens.
+    let code_buf = std.bytes.Bytes.with_capacity(trimmed.len())
+    let n = trimmed.len()
+    let pos: u64 = 0
+    while pos < n {
+        let b = trimmed.byte(pos)
+        if b == '(' {
+            pl.has_paren_comment = true
+            let open_col = pos + 1
+            pos += 1
+            let cmt_buf = std.bytes.Bytes.new()
+            let closed = false
+            while pos < n {
+                let c2 = trimmed.byte(pos)
+                if c2 == '(' {
+                    push_err(
+                        mut errors,
+                        line_no,
+                        pos + 1,
+                        "Nested '(' inside parenthetical G-code comment is illegal on ISO controllers.",
+                        .Some("Remove nested parentheses inside '(...)' comments."),
+                    )
+                    pos += 1
+                } else if c2 == ')' {
+                    closed = true
+                    pos += 1
+                    break
+                } else {
+                    cmt_buf.push_byte(c2)
+                    pos += 1
+                }
+            }
+            if !closed {
+                push_err(
+                    mut errors,
+                    line_no,
+                    open_col,
+                    "Unclosed parenthetical comment '(' in G-code block.",
+                    .Some("Close every '(' comment with a matching ')'."),
+                )
+            }
+            let cmt_opt: Option<str> = try { .Some(cmt_buf.to_str()?) } catch {
+                std.Malformed { .. } => {
+                    push_err(
+                        mut errors,
+                        line_no,
+                        open_col,
+                        "Parenthetical comment contains invalid UTF-8 bytes.",
+                        .Some("Emit pure 7-bit printable ASCII in NC comments."),
+                    )
+                    .None
+                }
+            }
+            if cmt_opt is .Some(cmt_raw) {
+                pl.comments.push(cmt_raw.trim())
+            }
+            code_buf.push_byte(' ')
+        } else if b == ')' {
+            push_err(
+                mut errors,
+                line_no,
+                pos + 1,
+                "Unexpected closing parenthesis ')' outside a comment in G-code block.",
+                .Some("Remove stray ')' or enclose comment text in balanced '(...)'."),
+            )
+            pos += 1
+        } else if b == ';' {
+            pl.has_semi_comment = true
+            let rest: view str = trimmed[(pos + 1)..]
+            let rest_trim = rest.trim()
+            if !rest_trim.is_empty() {
+                pl.comments.push(move rest_trim)
+            }
+            break
+        } else {
+            code_buf.push_byte(b)
+            pos += 1
+        }
+    }
+
+    let code_str = try { code_buf.to_str()? } catch {
+        std.Malformed { .. } => {
+            push_err(
+                mut errors,
+                line_no,
+                1,
+                "G-code block contains invalid UTF-8 bytes.",
+                .Some("Emit pure 7-bit printable ASCII in NC files."),
+            )
+            return LexLineResult { parsed: move pl, errors: move errors }
+        }
+    }
+    let code_trim = code_str.trim()
+    if code_trim.is_empty() {
+        return LexLineResult { parsed: move pl, errors: move errors }
+    }
+
+    if is_macro_b_statement(code_trim) {
+        pl.is_macro_b = true
+        return LexLineResult { parsed: move pl, errors: move errors }
+    }
+
+    // Pass 2: scan ISO address words and Mitsubishi comma-prefixed words (`,R1`, `,S500`).
+    let m = code_trim.len()
+    let idx: u64 = 0
+    while idx < m {
+        while idx < m && is_ascii_space(code_trim.byte(idx)) {
+            idx += 1
+        }
+        if idx >= m { break }
+
+        let word_col = idx + 1
+        let is_comma = code_trim.byte(idx) == ','
+        if is_comma {
+            idx += 1
+            if idx >= m || !is_ascii_alpha(code_trim.byte(idx)) {
+                push_err(
+                    mut errors,
+                    line_no,
+                    word_col,
+                    "Malformed comma-prefixed word in G-code block.",
+                    .Some("Comma-prefixed words must have the form ',<letter><number>' (e.g. ',R1', ',S500')."),
+                )
+                break
+            }
+        }
+
+        let b0 = code_trim.byte(idx)
+        if !is_ascii_alpha(b0) {
+            let bad = byte_to_ascii_str(b0)
+            push_err(
+                mut errors,
+                line_no,
+                idx + 1,
+                "Unexpected token starting with '${bad}' in G-code block.",
+                .Some("Every G-code word must start with an address letter followed by a number."),
+            )
+            break
+        }
+
+        let letter = to_ascii_upper(b0)
+        let letter_s = byte_to_ascii_str(letter)
+        idx += 1
+
+        // Allow Macro B variable/bracket expressions on address words (`R#189`, `X-#101`, `X[#101+5.]`).
+        let has_signed_macro = idx + 1 < m
+            && (code_trim.byte(idx) == '+' || code_trim.byte(idx) == '-')
+            && (code_trim.byte(idx + 1) == '#' || code_trim.byte(idx + 1) == '[')
+        if idx < m && (code_trim.byte(idx) == '#' || code_trim.byte(idx) == '[' || has_signed_macro) {
+            if has_signed_macro { idx += 1 }
+            if code_trim.byte(idx) == '#' {
+                idx += 1
+                if idx < m && code_trim.byte(idx) == '[' {
+                    let depth: i64 = 0
+                    let closed = false
+                    while idx < m {
+                        let cb = code_trim.byte(idx)
+                        if cb == '[' {
+                            depth += 1
+                        } else if cb == ']' {
+                            depth -= 1
+                            if depth == 0 {
+                                idx += 1
+                                closed = true
+                                break
+                            }
+                        }
+                        idx += 1
+                    }
+                    if !closed {
+                        push_err(
+                            mut errors,
+                            line_no,
+                            word_col,
+                            "Unclosed Macro B bracket expression '#[' on '${letter_s}'.",
+                            .None,
+                        )
+                    } else {
+                        pl.has_macro_ref = true
+                    }
+                } else {
+                    let vstart = idx
+                    while idx < m && is_ascii_digit(code_trim.byte(idx)) {
+                        idx += 1
+                    }
+                    if idx == vstart {
+                        push_err(
+                            mut errors,
+                            line_no,
+                            word_col,
+                            "Malformed Macro B variable reference on '${letter_s}#'.",
+                            .None,
+                        )
+                    } else {
+                        pl.has_macro_ref = true
+                    }
+                }
+            } else {
+                let depth: i64 = 0
+                let closed = false
+                while idx < m {
+                    let cb = code_trim.byte(idx)
+                    if cb == '[' {
+                        depth += 1
+                    } else if cb == ']' {
+                        depth -= 1
+                        if depth == 0 {
+                            idx += 1
+                            closed = true
+                            break
+                        }
+                    }
+                    idx += 1
+                }
+                if !closed {
+                    push_err(
+                        mut errors,
+                        line_no,
+                        word_col,
+                        "Unclosed Macro B bracket expression '[' on '${letter_s}'.",
+                        .None,
+                    )
+                } else {
+                    pl.has_macro_ref = true
+                }
+            }
+            continue
+        }
+
+        let num_start = idx
+        if idx < m && (code_trim.byte(idx) == '+' || code_trim.byte(idx) == '-') {
+            idx += 1
+        }
+        let saw_digit = false
+        while idx < m && is_ascii_digit(code_trim.byte(idx)) {
+            saw_digit = true
+            idx += 1
+        }
+        if idx < m && code_trim.byte(idx) == '.' {
+            idx += 1
+            while idx < m && is_ascii_digit(code_trim.byte(idx)) {
+                saw_digit = true
+                idx += 1
+            }
+        }
+        // Reject extra decimal points (e.g. `X1.2.3`) as a malformed number.
+        let extra_dot = false
+        while idx < m && (code_trim.byte(idx) == '.' || (extra_dot && is_ascii_digit(code_trim.byte(idx)))) {
+            extra_dot = true
+            idx += 1
+        }
+
+        let num_slice: view str = code_trim[num_start..idx]
+        if extra_dot {
+            push_err(
+                mut errors,
+                line_no,
+                word_col,
+                "Malformed numeric value '${num_slice}' on address '${letter_s}' (multiple decimal points).",
+                .Some("Use a single decimal point in G-code numbers."),
+            )
+            continue
+        }
+        if !saw_digit {
+            push_err(
+                mut errors,
+                line_no,
+                word_col,
+                "Address word '${letter_s}' is missing a numeric value.",
+                .Some("Every address letter must be followed by a numeric value."),
+            )
+            continue
+        }
+
+        let .Some(val) = parse_gcode_number(num_slice) else {
+            push_err(
+                mut errors,
+                line_no,
+                word_col,
+                "Invalid numeric value '${num_slice}' on address '${letter_s}'.",
+                .None,
+            )
+            continue
+        }
+
+        if is_comma {
+            if letter == 'R' || letter == 'S' || letter == 'C' || letter == 'A' {
+                pl.comma_words.push(CommaWord { letter, value: val })
+            } else {
+                push_err(
+                    mut errors,
+                    line_no,
+                    word_col,
+                    "Unsupported comma-prefixed word ',${letter_s}${num_slice}'.",
+                    .Some("Expected Mitsubishi comma word such as ',R1' or ',S<rpm>'."),
+                )
+            }
+            continue
+        }
+
+        if letter == 'O' {
+            if val < 0.0 || (val - val.round()).abs() > 1e-6 {
+                push_err(
+                    mut errors,
+                    line_no,
+                    word_col,
+                    "Invalid program number 'O${num_slice}' (must be a non-negative integer).",
+                    .None,
+                )
+            } else {
+                pl.program_number = .Some(val.round().to_u64())
+            }
+        } else if letter == 'N' {
+            if val < 0.0 || (val - val.round()).abs() > 1e-6 {
+                push_err(
+                    mut errors,
+                    line_no,
+                    word_col,
+                    "Invalid sequence number 'N${num_slice}' (must be a non-negative integer).",
+                    .None,
+                )
+            } else {
+                pl.seq_number = .Some(val.round().to_u64())
+            }
+        } else if letter == 'G' {
+            if val < 0.0 {
+                push_err(
+                    mut errors,
+                    line_no,
+                    word_col,
+                    "Negative G-code 'G${num_slice}' is invalid.",
+                    .None,
+                )
+            } else if (val - val.round()).abs() < 1e-4 {
+                pl.g_codes.push(val.round().to_i64())
+            } else if (val * 10.0 - (val * 10.0).round()).abs() < 1e-4 {
+                let scaled = (val * 10.0).round().to_i64()
+                pl.g_sub_codes.push(GSubCode { major: scaled / 10, minor: scaled % 10 })
+            } else {
+                push_err(
+                    mut errors,
+                    line_no,
+                    word_col,
+                    "Unsupported fractional G-code 'G${num_slice}'.",
+                    .Some("Only integer G-codes and single-decimal sub-codes (e.g. G54.1, G05.1) are valid."),
+                )
+            }
+        } else if letter == 'M' {
+            if val < 0.0 || (val - val.round()).abs() > 1e-4 {
+                push_err(
+                    mut errors,
+                    line_no,
+                    word_col,
+                    "Invalid M-code 'M${num_slice}' (must be a non-negative integer).",
+                    .None,
+                )
+            } else {
+                pl.m_codes.push(val.round().to_i64())
+            }
+        } else if letter == 'T' {
+            if val < 0.0 || (val - val.round()).abs() > 1e-4 {
+                push_err(
+                    mut errors,
+                    line_no,
+                    word_col,
+                    "Invalid tool register 'T${num_slice}' (must be a non-negative integer).",
+                    .None,
+                )
+            } else {
+                pl.t = .Some(val.round().to_i64())
+            }
+        } else if letter == 'H' {
+            if val < 0.0 || (val - val.round()).abs() > 1e-4 {
+                push_err(
+                    mut errors,
+                    line_no,
+                    word_col,
+                    "Invalid length offset register 'H${num_slice}' (must be a non-negative integer).",
+                    .None,
+                )
+            } else {
+                pl.h = .Some(val.round().to_i64())
+            }
+        } else if letter == 'L' {
+            if (val - val.round()).abs() > 1e-4 {
+                push_err(
+                    mut errors,
+                    line_no,
+                    word_col,
+                    "Invalid L-word 'L${num_slice}' (must be an integer).",
+                    .None,
+                )
+            } else {
+                pl.l = .Some(val.round().to_i64())
+            }
+        } else if letter == 'D' {
+            pl.d = .Some(val)
+        } else if letter == 'S' {
+            pl.s = .Some(val)
+        } else if letter == 'F' {
+            pl.f = .Some(val)
+        } else if letter == 'X' {
+            pl.x = .Some(val)
+        } else if letter == 'Y' {
+            pl.y = .Some(val)
+        } else if letter == 'Z' {
+            pl.z = .Some(val)
+        } else if letter == 'I' {
+            pl.i = .Some(val)
+        } else if letter == 'J' {
+            pl.j = .Some(val)
+        } else if letter == 'K' {
+            pl.k = .Some(val)
+        } else if letter == 'R' {
+            pl.r = .Some(val)
+        } else if letter == 'P' {
+            pl.p = .Some(val)
+        } else if letter == 'Q' {
+            pl.q = .Some(val)
+        } else if letter == 'E' {
+            pl.e = .Some(val)
+        } else if letter == 'A' {
+            pl.a = .Some(val)
+        } else if letter == 'B' {
+            pl.b = .Some(val)
+        } else if letter == 'C' {
+            pl.c = .Some(val)
+        } else if letter == 'U' {
+            pl.u = .Some(val)
+        } else if letter == 'W' {
+            pl.w = .Some(val)
+        } else {
+            push_err(
+                mut errors,
+                line_no,
+                word_col,
+                "Unrecognized G-code address word '${letter_s}${num_slice}'.",
+                .Some("Supported ISO address letters are G M T H D S F X Y Z I J K R P Q L O N E A B C U W."),
+            )
+        }
+    }
+
+    LexLineResult { parsed: move pl, errors: move errors }
+}
+
+/// Lexes an entire multi-line G-code program, preserving 1-based line numbers.
+pub fn lex_gcode_program(nc_text: str) -> LexProgramResult {
+    let raw_lines = nc_text.lines()
+    let lines: Vec<ParsedLine> = Vec.with_capacity(raw_lines.len())
+    let errors: Vec<LexError> = []
+    for i in 0..raw_lines.len() {
+        let res = lex_gcode_line(i + 1, raw_lines[i])
+        lines.push(move res.parsed)
+        errors.append_move(move res.errors)
+    }
+    LexProgramResult { lines: move lines, errors: move errors }
+}

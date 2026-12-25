@@ -1,0 +1,304 @@
+/// Unit tests for ClearNC material-aware cutting physics & Process Health engine.
+namespace clearnc_core.process_health
+
+priv fn make_tool(
+    name: str,
+    ttype: str,
+    dia_mm: f64,
+    flutes: f64,
+    material: str,
+    reach_mm: f64,
+) -> clearnc_core.ir.ToolDef {
+    let f: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    f.insert("type", .Ident(ttype.clone()))
+    if dia_mm > 0.0 {
+        f.insert("dia", .Qty(clearnc_core.units.Quantity.mm(dia_mm)))
+    }
+    if flutes > 0.0 {
+        f.insert("flutes", .Qty(clearnc_core.units.Quantity.count(flutes)))
+    }
+    if !material.is_empty() {
+        f.insert("material", .Ident(material.clone()))
+    }
+    if reach_mm > 0.0 {
+        f.insert("reach", .Qty(clearnc_core.units.Quantity.mm(reach_mm)))
+    }
+    clearnc_core.ir.ToolDef { name: name.clone(), fields: move f }
+}
+
+test "material database resolves all 9 alloy families accurately" {
+    let al6061 = material_mechanics("6061-T6 Aluminum")
+    assert al6061.family == .Aluminum
+    assert (al6061.youngs_modulus_gpa - 69.0).abs() < 1e-6
+    assert (al6061.specific_cutting_force_n_mm2 - 750.0).abs() < 1e-6
+    assert !al6061.work_hardening
+
+    let al7075 = material_mechanics("7075-T6")
+    assert al7075.family == .Aluminum
+
+    let s1018 = material_mechanics("1018 Mild Steel")
+    assert s1018.family == .MildSteel
+    assert (s1018.specific_cutting_force_n_mm2 - 1900.0).abs() < 1e-6
+
+    let en8 = material_mechanics("EN8")
+    assert en8.family == .MildSteel
+
+    let s4140 = material_mechanics("4140 Alloy Steel")
+    assert s4140.family == .AlloySteel
+    assert (s4140.specific_cutting_force_n_mm2 - 2200.0).abs() < 1e-6
+
+    let sus304 = material_mechanics("SUS304")
+    assert sus304.family == .Stainless
+    assert sus304.work_hardening
+    assert (sus304.specific_cutting_force_n_mm2 - 2400.0).abs() < 1e-6
+
+    let s316l = material_mechanics("316L Stainless")
+    assert s316l.family == .Stainless
+
+    let s174 = material_mechanics("17-4 PH")
+    assert s174.family == .Stainless
+
+    let ti = material_mechanics("Ti-6Al-4V")
+    assert ti.family == .Titanium
+    assert ti.work_hardening
+    assert (ti.youngs_modulus_gpa - 114.0).abs() < 1e-6
+
+    let inc = material_mechanics("Inconel 718")
+    assert inc.family == .Superalloy
+    assert inc.work_hardening
+    assert (inc.specific_cutting_force_n_mm2 - 2800.0).abs() < 1e-6
+
+    let brass = material_mechanics("C360 Brass")
+    assert brass.family == .BrassCopper
+
+    let bronze = material_mechanics("Phosphor Bronze")
+    assert bronze.family == .BrassCopper
+
+    let iron = material_mechanics("GG25 Cast Iron")
+    assert iron.family == .CastIron
+
+    let delrin = material_mechanics("Delrin Acetal")
+    assert delrin.family == .Polymer
+    assert (delrin.youngs_modulus_gpa - 3.1).abs() < 1e-6
+
+    let peek = material_mechanics("PEEK")
+    assert peek.family == .Polymer
+}
+
+test "spindle constant-torque and constant-power curve behaves accurately" {
+    let curve = SpindleCurve {
+        max_power_kw: 15.0,
+        base_rpm: 1500.0,
+        max_torque_nm: 9549.3 * 15.0 / 1500.0,
+    }
+    // Below base speed: constant torque, linearly derated power
+    let (kw_low, tq_low) = curve.available_at_rpm(750.0)
+    assert (tq_low - curve.max_torque_nm).abs() < 0.05
+    assert (kw_low - 7.5).abs() < 0.05
+
+    // Above base speed: constant power, torque drops inversely with RPM
+    let (kw_hi, tq_hi) = curve.available_at_rpm(6000.0)
+    assert (kw_hi - 15.0).abs() < 1e-6
+    assert (tq_hi - curve.max_torque_nm * 0.25).abs() < 0.1
+}
+
+test "RCT factor, power, tapping, and beam deflection physics match formulas" {
+    // Full slotting or 50% engagement -> no RCT boost
+    assert (compute_rct_factor(5.0, 10.0) - 1.0).abs() < 1e-6
+    // 10% engagement -> significant chip thinning boost (~1.67)
+    let rct10 = compute_rct_factor(1.0, 10.0)
+    assert rct10 > 1.5 && rct10 < 1.8
+
+    // Milling power: Kc=2400, ap=5, ae=2, vf=400, eta=0.80 -> 0.2 kW
+    let p_mill = estimate_milling_power_kw(2400.0, 5.0, 2.0, 400.0, 0.80)
+    assert (p_mill - 0.2).abs() < 1e-6
+
+    // Turning power: Kc=1900, doc=2.0, fpr=0.25, vc=200, eta=0.80 -> 3.958 kW
+    let p_turn = estimate_turning_power_kw(1900.0, 2.0, 0.25, 200.0, 0.80)
+    assert (p_turn - 3.958333).abs() < 0.01
+
+    // Tailstock support cuts cantilever beam deflection by 10x
+    let mech = material_mechanics("EN8")
+    let cant = evaluate_lathe_beam_deflection(80.0, 20.0, 0.0, 2.0, 0.25, mech, false)
+    let supp = evaluate_lathe_beam_deflection(80.0, 20.0, 0.0, 2.0, 0.25, mech, true)
+    assert (cant.deflection_mm - supp.deflection_mm * 10.0).abs() < 1e-9
+    assert cant.deflection_mm > 0.0
+
+    // Drill point cone for 118 deg 10mm drill ~ 3.004mm
+    let cone = drill_point_cone_mm(10.0, 118.0)
+    assert (cone - 3.004).abs() < 0.02
+
+    // Thread spec parsing
+    let .Some((d10, p10)) = parse_thread_spec("M10x1.5") else { assert false; return }
+    assert (d10 - 10.0).abs() < 1e-6 && (p10 - 1.5).abs() < 1e-6
+    let .Some((d8, p8)) = parse_thread_spec("M8") else { assert false; return }
+    assert (d8 - 8.0).abs() < 1e-6 && (p8 - 1.25).abs() < 1e-6
+}
+
+test "milling process health evaluates optimal aluminum cut and flags SUS304 rubbing" {
+    let prog = clearnc_core.ir.ExpandedProgram.empty()
+    prog.name = "Al_vs_SS"
+    prog.flavor = "mill_3axis"
+    prog.material = "6061-T6"
+    prog.tools.insert("em10", make_tool("em10", "flat_end_mill", 10.0, 3.0, "coated_carbide", 25.0))
+
+    let op_fields: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    op_fields.insert("tool", .Ident("em10"))
+    op_fields.insert("speed", .Qty(clearnc_core.units.Quantity.rpm(8000.0)))
+    op_fields.insert("feed", .Qty(clearnc_core.units.Quantity.mm_min(1600.0)))
+    op_fields.insert("step_down", .Qty(clearnc_core.units.Quantity.mm(4.0)))
+    op_fields.insert("step_over", .Qty(clearnc_core.units.Quantity.percent(40.0)))
+
+    let op = clearnc_core.ir.ExpandedOp {
+        kind: "pocket",
+        fields: move op_fields,
+        setup_title: "Op1",
+        step_title: "Rough",
+        step_index: 1,
+        op_index: 1,
+        span: clearnc_core.diagnostics.SourceSpan.new(10, 1),
+    }
+    let step = clearnc_core.ir.ExpandedStep { index: 1, title: "Rough", ops: [move op] }
+    let setup = clearnc_core.ir.ExpandedSetup { index: 1, title: "Op1", steps: [move step] }
+    prog.setups = [move setup]
+
+    let rep = evaluate_process_health(prog, .Some(MachineEnvelope.default_mill()), .None)
+    assert rep.ops.len() == 1
+    assert rep.ops[0].overall_status == "optimal"
+    assert rep.ops[0].mrr_cm3_min > 20.0
+    assert rep.ops[0].power_kw > 0.1
+    assert rep.ops[0].deflection_um >= 0.0
+    assert rep.ops[0].presets.safe.speed <= rep.ops[0].presets.balanced.speed
+    assert rep.ops[0].presets.balanced.speed <= rep.ops[0].presets.fast.speed
+
+    // Now test SUS304 with overly light rubbing chip load + excessive speed
+    prog.material = "SUS304"
+    let bad_fields: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    bad_fields.insert("tool", .Ident("em10"))
+    bad_fields.insert("speed", .Qty(clearnc_core.units.Quantity.rpm(6000.0)))
+    bad_fields.insert("feed", .Qty(clearnc_core.units.Quantity.mm_min(100.0)))
+    bad_fields.insert("step_down", .Qty(clearnc_core.units.Quantity.mm(3.0)))
+    prog.setups[0].steps[0].ops[0].fields = move bad_fields
+
+    let rep_ss = evaluate_process_health(prog, .Some(MachineEnvelope.default_mill()), .None)
+    assert rep_ss.ops[0].work_hardening
+    assert rep_ss.ops[0].speed.status == "risk"
+    assert rep_ss.ops[0].feed.status == "low"
+    assert rep_ss.overall_status == "risk"
+    assert rep_ss.ops[0].status_reason.is_some()
+}
+
+test "deep HSS twist drill in SUS304 triggers drill torsion risk" {
+    let prog = clearnc_core.ir.ExpandedProgram.empty()
+    prog.flavor = "mill_3axis"
+    prog.material = "SUS304"
+    prog.tools.insert("d6", make_tool("d6", "twist_drill", 6.0, 2.0, "hss", 40.0))
+
+    let op_fields: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    op_fields.insert("tool", .Ident("d6"))
+    op_fields.insert("speed", .Qty(clearnc_core.units.Quantity.rpm(1200.0)))
+    op_fields.insert("feed", .Qty(clearnc_core.units.Quantity.mm_rev(0.18)))
+    op_fields.insert("depth", .Qty(clearnc_core.units.Quantity.mm(25.0)))
+    op_fields.insert("peck", .Qty(clearnc_core.units.Quantity.mm(8.0)))
+
+    let op = clearnc_core.ir.ExpandedOp {
+        kind: "drill",
+        fields: move op_fields,
+        step_index: 1,
+        op_index: 1,
+        span: clearnc_core.diagnostics.SourceSpan.new(20, 1),
+    }
+    let step = clearnc_core.ir.ExpandedStep { index: 1, title: "Drill", ops: [move op] }
+    let setup = clearnc_core.ir.ExpandedSetup { index: 1, title: "Op1", steps: [move step] }
+    prog.setups = [move setup]
+
+    let rep = evaluate_process_health(prog, .None, .None)
+    assert rep.ops.len() == 1
+    assert rep.ops[0].drill_torsion_pct is .Some(tpct) && tpct > 50.0
+    assert rep.ops[0].drill_torsion_status is .Some(tst) && (tst == "caution" || tst == "risk")
+    assert rep.overall_status == "risk"
+}
+
+test "lathe process health evaluates CSS turning, torque, and deflection" {
+    let prog = clearnc_core.ir.ExpandedProgram.empty()
+    prog.flavor = "lathe"
+    prog.material = "EN8"
+    prog.stock.insert("dia", .Qty(clearnc_core.units.Quantity.dia(45.0)))
+    prog.stock.insert("stick_out", .Qty(clearnc_core.units.Quantity.mm(75.0)))
+
+    let tf: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    tf.insert("type", .Ident("od_turn"))
+    tf.insert("insert", .Str("CNMG120408"))
+    tf.insert("nose_rad", .Qty(clearnc_core.units.Quantity.mm(0.8)))
+    prog.tools.insert("od_r", clearnc_core.ir.ToolDef { name: "od_r", fields: move tf })
+
+    let opf: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    opf.insert("tool", .Ident("od_r"))
+    opf.insert("speed", .Qty(clearnc_core.units.Quantity.surface_speed(200.0)))
+    opf.insert("feed", .Qty(clearnc_core.units.Quantity.mm_rev(0.25)))
+    opf.insert("doc", .Qty(clearnc_core.units.Quantity.mm(2.0)))
+
+    let op = clearnc_core.ir.ExpandedOp {
+        kind: "turn_rough",
+        fields: move opf,
+        step_index: 1,
+        op_index: 1,
+        span: clearnc_core.diagnostics.SourceSpan.new(12, 1),
+    }
+    let step = clearnc_core.ir.ExpandedStep { index: 1, title: "Turn", ops: [move op] }
+    let setup = clearnc_core.ir.ExpandedSetup { index: 1, title: "Op1", steps: [move step] }
+    prog.setups = [move setup]
+
+    let rep = evaluate_process_health(prog, .Some(MachineEnvelope.default_lathe()), .None)
+    assert rep.ops.len() == 1
+    assert !rep.ops[0].is_milling
+    assert rep.ops[0].speed.status == "optimal"
+    assert rep.ops[0].feed.status == "optimal"
+    assert rep.ops[0].mrr_cm3_min > 50.0
+    assert rep.ops[0].req_torque_nm is .Some(tq) && tq > 10.0
+}
+
+test "Inconel 718 has strictly lower Vc windows than aluminum and mild steel" {
+    let inc_vc = mill_vc_window_for("Inconel 718", "pocket", .None, false)
+    let ss_vc = mill_vc_window_for("SUS304", "pocket", .None, false)
+    let st_vc = mill_vc_window_for("1018", "pocket", .None, false)
+    let al_vc = mill_vc_window_for("6061", "pocket", .None, false)
+    assert inc_vc.1 < ss_vc.1
+    assert ss_vc.1 < st_vc.1
+    assert st_vc.1 < al_vc.1
+}
+
+test "tool life advisories trigger on cumulative engaged cut distance in Inconel 718" {
+    let prog = clearnc_core.ir.ExpandedProgram.empty()
+    prog.flavor = "mill_3axis"
+    prog.material = "Inconel 718"
+    prog.tools.insert("em8", make_tool("em8", "flat_end_mill", 8.0, 4.0, "hss", 24.0))
+
+    let opf: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    opf.insert("tool", .Ident("em8"))
+    opf.insert("speed", .Qty(clearnc_core.units.Quantity.rpm(300.0)))
+    opf.insert("feed", .Qty(clearnc_core.units.Quantity.mm_min(40.0)))
+    opf.insert("step_down", .Qty(clearnc_core.units.Quantity.mm(1.0)))
+    let op = clearnc_core.ir.ExpandedOp {
+        kind: "pocket",
+        fields: move opf,
+        step_index: 1,
+        op_index: 1,
+        span: clearnc_core.diagnostics.SourceSpan.new(10, 1),
+    }
+    let step = clearnc_core.ir.ExpandedStep { index: 1, title: "Cut", ops: [move op] }
+    let setup = clearnc_core.ir.ExpandedSetup { index: 1, title: "Op1", steps: [move step] }
+    prog.setups = [move setup]
+
+    // 2.5m engaged cut exceeds 1.5m HSS superalloy threshold -> warning advisory
+    let m1 = clearnc_core.ir.Move { kind: "tool_change", tool_name: .Some("em8"), feed: .Some(100.0) }
+    let m2 = clearnc_core.ir.Move { kind: "linear", x: .Some(2500.0), y: .Some(0.0), z: .Some(-1.0) }
+    let su = clearnc_core.ir.SetupMotion { index: 1, title: "Op1", moves: [move m1, move m2] }
+    let plan = clearnc_core.ir.MotionPlan { setups: [move su] }
+
+    let rep = evaluate_process_health(prog, .None, .Some(plan))
+    assert rep.tool_life_advisories.len() == 1
+    assert rep.tool_life_advisories[0].tool_name == "em8"
+    assert rep.tool_life_advisories[0].severity == "warning"
+    assert rep.tool_life_advisories[0].total_cut_dist_m >= 2.4
+}

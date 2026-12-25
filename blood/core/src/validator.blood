@@ -1,0 +1,1887 @@
+/// Compile-time static safety validator for ClearNC v1 (`clearnc_core.validator`).
+///
+/// Enforces universal rules (`CNC-U00..U14`), machine spindle/travel limits (`CNC-MC01..MC02`),
+/// and 3-axis milling safety rules (`CNC-M01..M15`). Depends strictly on Layer 0 (`units`,
+/// `diagnostics`, `ir`, `geom2d`) so it compiles independently of machine profiles and compilers.
+namespace clearnc_core.validator
+
+/// Lightweight machine kinematic envelope and spindle ceiling passed into validation.
+@derive(Copy, Default, Eq, Show, std.Json)
+pub struct MachineLimits {
+    pub max_spindle_rpm: f64 = 12000.0,
+    pub travel_x_mm: f64 = 1000.0,
+    pub travel_y_mm: f64 = 550.0,
+    pub travel_z_mm: f64 = 550.0,
+}
+
+pub fn MachineLimits.new(
+    max_spindle_rpm: f64,
+    travel_x_mm: f64,
+    travel_y_mm: f64,
+    travel_z_mm: f64,
+) -> MachineLimits {
+    MachineLimits { max_spindle_rpm, travel_x_mm, travel_y_mm, travel_z_mm }
+}
+
+/// Active workholding clamp keep-out box tracked across steps and `clamp_swap` releases.
+priv struct ActiveClamp {
+    name: str,
+    cx: f64,
+    cy: f64,
+    hx: f64,
+    hy: f64,
+    z_top: f64,
+}
+
+/// Record of a prior hole operation at `(x, y)` for `CNC-M02` / `CNC-M03` hole-sequence checks.
+priv struct HoleRecord {
+    x: f64,
+    y: f64,
+    kind: str,
+    dia_mm: f64,
+    z_top: f64,
+    z_bottom: f64,
+    depth_mm: f64,
+}
+
+/// Parses an ISO metric thread specification like `"M6x1.0"`, `"M8x1.25"`, or `"M10x1.5"`
+/// into `(major_dia_mm, pitch_mm)`.
+pub fn parse_tap_spec(spec: str) -> Option<(f64, f64)> {
+    let trimmed = spec.trim()
+    if trimmed.len() < 4 { return .None }
+    let b0 = trimmed.byte(0)
+    if b0 != 'M' && b0 != 'm' { return .None }
+    let x_pos_opt: Option<u64> = for i in 1..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == 'x' || b == 'X' {
+            break .Some(i)
+        }
+    } else {
+        .None
+    }
+    let .Some(x_pos) = x_pos_opt else { return .None }
+    if x_pos <= 1 || x_pos + 1 >= trimmed.len() {
+        return .None
+    }
+    let dia_s: view str = trimmed[1..x_pos]
+    let pitch_s: view str = trimmed[(x_pos + 1)..trimmed.len()]
+    let dia_res = (try std.num.parse_f64(dia_s.to_owned())).ok()
+    let pitch_res = (try std.num.parse_f64(pitch_s.to_owned())).ok()
+    let .Some(dia) = dia_res else { return .None }
+    let .Some(pitch) = pitch_res else { return .None }
+    if dia <= 0.0 || pitch <= 0.0 { return .None }
+    .Some((dia, pitch))
+}
+
+/// Resolves all transformed `(x, y)` hole points referenced by `op.fields["at"]`.
+pub fn resolve_op_points(
+    op: clearnc_core.ir.ExpandedOp,
+    prog: clearnc_core.ir.ExpandedProgram,
+) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    let .Some(at_val) = op.fields.get_view("at") else { return out }
+    match at_val {
+        .List(items) => {
+            for item in items {
+                if item.as_xy() is .Some(pt) {
+                    out.push(op.transform.apply_xy(pt.0, pt.1))
+                }
+            }
+        }
+        .Tuple(_) => {
+            if at_val.as_xy() is .Some(pt) {
+                out.push(op.transform.apply_xy(pt.0, pt.1))
+            }
+        }
+        .Ident(name) | .Str(name) => {
+            if prog.points.get_view(name) is .Some(pts) {
+                for pt in pts.view_of() {
+                    out.push(op.transform.apply_xy(pt.0, pt.1))
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn field_qty(
+    fields: Map<str, clearnc_core.ir.EvalVal>,
+    key: str,
+) -> Option<clearnc_core.units.Quantity> {
+    let .Some(v) = fields.get_view(key) else { return .None }
+    v.as_qty()
+}
+
+priv fn field_f64(fields: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<f64> {
+    let .Some(v) = fields.get_view(key) else { return .None }
+    v.as_f64()
+}
+
+priv fn field_str(fields: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<str> {
+    let .Some(v) = fields.get_view(key) else { return .None }
+    v.as_str()
+}
+
+priv fn field_bool(fields: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<bool> {
+    let .Some(v) = fields.get_view(key) else { return .None }
+    v.as_bool()
+}
+
+priv fn is_known_flavor(flavor: str) -> bool {
+    match flavor {
+        "lathe" | "mill_3axis" | "mill_5axis" | "mill_turn" => true,
+        _ => false,
+    }
+}
+
+priv fn is_valid_order_policy(s: str) -> bool {
+    s == "batched" || s == "strict"
+}
+
+priv fn is_mill3_op(kind: str) -> bool {
+    match kind {
+        "face_mill" | "pocket" | "rest_pocket" | "profile_outside" | "profile_inside"
+        | "slot" | "spot_drill" | "center_drill" | "drill" | "countersink" | "ream"
+        | "bore" | "circle_mill" | "tap" | "thread_mill" | "edge_break" | "chamfer"
+        | "engrave" | "t_slot" | "clamp_swap" | "dwell" | "optional_stop"
+        | "datum_pickup" | "reclamp" | "locate_datum" | "probe" | "inprocess_probe"
+        | "check_tool" | "probe_adjust" | "level_rough" | "surface_finish"
+        | "sampled_surface" | "raw_toolpath" => true,
+        _ => false,
+    }
+}
+
+priv fn is_lathe_only_op(kind: str) -> bool {
+    match kind {
+        "face" | "turn_rough" | "turn_finish" | "bore_rough" | "bore_finish"
+        | "groove" | "thread" | "part_off" | "tailstock" | "bar_stop"
+        | "part_transfer" | "corner_break" => true,
+        _ => false,
+    }
+}
+
+priv fn is_hole_op(kind: str) -> bool {
+    match kind {
+        "spot_drill" | "center_drill" | "drill" | "countersink" | "ream"
+        | "bore" | "circle_mill" | "tap" | "thread_mill" => true,
+        _ => false,
+    }
+}
+
+priv fn is_known_tool_type(t: str) -> bool {
+    match t {
+        "face_mill" | "flat_end_mill" | "ball_end_mill" | "bull_end_mill"
+        | "roughing_end_mill" | "spot_drill" | "center_drill" | "twist_drill"
+        | "u_drill" | "indexable_drill" | "countersink" | "reamer" | "boring_bar"
+        | "rigid_tap" | "tap" | "thread_mill" | "chamfer_mill" | "engraving_mill"
+        | "t_slot_cutter" | "touch_probe" | "od_turn" | "id_bore" | "od_groove"
+        | "id_groove" | "od_thread" | "id_thread" | "part_off" => true,
+        _ => false,
+    }
+}
+
+priv fn stock_block_dims(prog: clearnc_core.ir.ExpandedProgram) -> Option<(f64, f64, f64)> {
+    let .Some(sz) = prog.stock.get_view("size") else { return .None }
+    match sz {
+        .Tuple(items) => {
+            if items.len() < 3 { return .None }
+            let .Some(sx) = items[0].as_f64() else { return .None }
+            let .Some(sy) = items[1].as_f64() else { return .None }
+            let .Some(szv) = items[2].as_f64() else { return .None }
+            .Some((sx, sy, szv))
+        }
+        _ => .None,
+    }
+}
+
+priv fn stock_is_block(prog: clearnc_core.ir.ExpandedProgram) -> bool {
+    match field_str(prog.stock, "form") {
+        .Some(f) => f == "block",
+        .None => false,
+    }
+}
+
+priv fn parse_workholding_clamps(
+    setup: clearnc_core.ir.ExpandedSetup,
+    mut report: clearnc_core.diagnostics.ValidationReport,
+) -> Vec<ActiveClamp> {
+    let out: Vec<ActiveClamp> = []
+    let .Some(ko) = setup.workholding.get_view("keep_out") else { return out }
+    match ko {
+        .List(items) => {
+            for item in items {
+                match item {
+                    .Call { name, args: _, kwargs } => {
+                        if name == "clamp" || name == "keep_out" || name == "strap" {
+                            let cname = field_str(kwargs, "name") ?? "clamp"
+                            let cxy: Option<(f64, f64)> = match kwargs.get_view("center") {
+                                .Some(v) => v.as_xy(),
+                                .None => .None,
+                            }
+                            let sxy: Option<(f64, f64)> = match kwargs.get_view("size") {
+                                .Some(v) => v.as_xy(),
+                                .None => .None,
+                            }
+                            let z_top = field_f64(kwargs, "z_top") ?? 0.0
+                            match (cxy, sxy) {
+                                (.Some(c), .Some(s)) => {
+                                    if s.0 <= 0.0 || s.1 <= 0.0 {
+                                        report.add_error(
+                                            "CNC-M06",
+                                            "invalid_clamp_geometry",
+                                            "Clamp '${cname}' must have positive size dimensions.",
+                                            .Some(setup.span),
+                                            .Some(setup.title.clone()),
+                                            .None,
+                                            .Some("Specify positive (width, height) dimensions for clamp '${cname}'."),
+                                        )
+                                    } else {
+                                        out.push(ActiveClamp {
+                                            name: cname,
+                                            cx: c.0,
+                                            cy: c.1,
+                                            hx: s.0 * 0.5,
+                                            hy: s.1 * 0.5,
+                                            z_top,
+                                        })
+                                    }
+                                }
+                                _ => {
+                                    report.add_error(
+                                        "CNC-M06",
+                                        "invalid_clamp_geometry",
+                                        "Clamp '${cname}' requires center: (x, y) and size: (w, h).",
+                                        .Some(setup.span),
+                                        .Some(setup.title.clone()),
+                                        .None,
+                                        .None,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn point_hits_clamp(x: f64, y: f64, rad: f64, clamp: ActiveClamp) -> bool {
+    let dx = (x - clamp.cx).abs()
+    let dy = (y - clamp.cy).abs()
+    dx < clamp.hx + rad - 1e-4 && dy < clamp.hy + rad - 1e-4
+}
+
+priv fn bbox_hits_clamp(
+    bbox: clearnc_core.geom2d.BBox2,
+    rad: f64,
+    clamp: ActiveClamp,
+) -> bool {
+    let cx_min = clamp.cx - clamp.hx - rad
+    let cx_max = clamp.cx + clamp.hx + rad
+    let cy_min = clamp.cy - clamp.hy - rad
+    let cy_max = clamp.cy + clamp.hy + rad
+    bbox.x_max > cx_min + 1e-4
+        && bbox.x_min < cx_max - 1e-4
+        && bbox.y_max > cy_min + 1e-4
+        && bbox.y_min < cy_max - 1e-4
+}
+
+priv fn transform_polygon(
+    pts: [clearnc_core.geom2d.Vec2],
+    tr: clearnc_core.ir.Transform2D,
+) -> Vec<clearnc_core.geom2d.Vec2> {
+    let out: Vec<clearnc_core.geom2d.Vec2> = Vec.with_capacity(pts.len())
+    for p in pts {
+        let q = tr.apply_xy(p.x, p.y)
+        out.push(clearnc_core.geom2d.Vec2.new(q.0, q.1))
+    }
+    out
+}
+
+priv fn is_unsupported_edge_datum(val: str) -> bool {
+    match val {
+        "left_edge" | "right_edge" | "front_edge" | "back_edge" => true,
+        _ => false,
+    }
+}
+
+priv fn validate_tools(
+    prog: clearnc_core.ir.ExpandedProgram,
+    mut report: clearnc_core.diagnostics.ValidationReport,
+) {
+    prog.tools.for_each { tname, tdef =>
+        let ttype_opt = field_str(tdef.fields, "type")
+        match ttype_opt {
+            .None => {
+                report.add_error(
+                    "CNC-U10",
+                    "missing_tool_type",
+                    "Tool '${tname}' is missing required 'type' field.",
+                    .Some(tdef.span),
+                    .None,
+                    .None,
+                    .Some("Declare `type: flat_end_mill` (or twist_drill, rigid_tap, face_mill, etc.)."),
+                )
+            }
+            .Some(ttype) => {
+                if !is_known_tool_type(ttype) {
+                    report.add_error(
+                        "CNC-U10",
+                        "unknown_tool_type",
+                        "Tool '${tname}' has unknown type '${ttype}'.",
+                        .Some(tdef.span),
+                        .None,
+                        .None,
+                        .None,
+                    )
+                }
+                if field_f64(tdef.fields, "dia") is .Some(d) {
+                    if d <= 0.0 {
+                        report.add_error(
+                            "CNC-U03",
+                            "non_positive_value",
+                            "Tool '${tname}' diameter must be > 0, got ${d}mm.",
+                            .Some(tdef.span),
+                            .None,
+                            .None,
+                            .None,
+                        )
+                    }
+                }
+                if field_f64(tdef.fields, "reach") is .Some(r) {
+                    if r <= 0.0 {
+                        report.add_error(
+                            "CNC-U03",
+                            "non_positive_value",
+                            "Tool '${tname}' reach must be > 0, got ${r}mm.",
+                            .Some(tdef.span),
+                            .None,
+                            .None,
+                            .None,
+                        )
+                    }
+                }
+                if field_f64(tdef.fields, "flute_len") is .Some(fl) {
+                    if fl <= 0.0 {
+                        report.add_error(
+                            "CNC-U03",
+                            "non_positive_value",
+                            "Tool '${tname}' flute_len must be > 0, got ${fl}mm.",
+                            .Some(tdef.span),
+                            .None,
+                            .None,
+                            .None,
+                        )
+                    }
+                }
+                if field_f64(tdef.fields, "max_depth") is .Some(md) {
+                    if md <= 0.0 {
+                        report.add_error(
+                            "CNC-U03",
+                            "non_positive_value",
+                            "Tool '${tname}' max_depth must be > 0, got ${md}mm.",
+                            .Some(tdef.span),
+                            .None,
+                            .None,
+                            .None,
+                        )
+                    }
+                }
+                if ttype == "rigid_tap" || ttype == "tap" {
+                    if field_str(tdef.fields, "spec") is .Some(sp) {
+                        if parse_tap_spec(sp).is_none() {
+                            report.add_error(
+                                "CNC-U14",
+                                "invalid_tap_spec",
+                                "Tool '${tname}' has invalid tap spec '${sp}'. Expected metric format like 'M6x1.0'.",
+                                .Some(tdef.span),
+                                .None,
+                                .None,
+                                .None,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn validate_op_positive_params(
+    op: clearnc_core.ir.ExpandedOp,
+    setup_title: str,
+    step_title: str,
+    mut report: clearnc_core.diagnostics.ValidationReport,
+) {
+    let pos_keys: [str; 7] = ["step_down", "step_over", "depth", "peck", "speed", "feed", "size"]
+    for k in pos_keys {
+        if field_f64(op.fields, k) is .Some(v) {
+            if v <= 0.0 {
+                report.add_error(
+                    "CNC-U03",
+                    "non_positive_value",
+                    "Operation '${op.kind}' field '${k}' must be > 0, got ${v}.",
+                    .Some(op.span),
+                    .Some(setup_title.clone()),
+                    .Some(step_title.clone()),
+                    .None,
+                )
+            }
+        }
+    }
+    let nonneg_keys: [str; 2] = ["leave_wall", "leave_floor"]
+    for k in nonneg_keys {
+        if field_f64(op.fields, k) is .Some(v) {
+            if v < 0.0 {
+                report.add_error(
+                    "CNC-U04",
+                    "negative_stock_allowance",
+                    "Operation '${op.kind}' field '${k}' must be >= 0, got ${v}.",
+                    .Some(op.span),
+                    .Some(setup_title.clone()),
+                    .Some(step_title.clone()),
+                    .None,
+                )
+            }
+        }
+    }
+    // Strict unit checks for speed/feed dimensions on milling ops.
+    if field_qty(op.fields, "speed") is .Some(sq) {
+        if !(sq.dimension is .SpindleSpeed | .SurfaceSpeed) {
+            report.add_error(
+                "CNC-U01",
+                "unit_mismatch",
+                "Operation '${op.kind}' speed must use rpm or m/min, got ${sq.format()}.",
+                .Some(op.span),
+                .Some(setup_title.clone()),
+                .Some(step_title.clone()),
+                .None,
+            )
+        }
+    }
+    if field_qty(op.fields, "feed") is .Some(fq) {
+        if !(fq.dimension is .FeedPerMin | .FeedPerRev | .FeedPerTooth) {
+            report.add_error(
+                "CNC-U01",
+                "unit_mismatch",
+                "Operation '${op.kind}' feed must use mm/min, mm/rev, or mm/tooth, got ${fq.format()}.",
+                .Some(op.span),
+                .Some(setup_title.clone()),
+                .Some(step_title.clone()),
+                .None,
+            )
+        }
+    }
+}
+
+priv fn find_prior_hole(
+    holes: [HoleRecord],
+    x: f64,
+    y: f64,
+    kind: str,
+) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..holes.len() {
+        let h = holes[i]
+        if h.kind == kind && (h.x - x).abs() <= 0.1 && (h.y - y).abs() <= 0.1 {
+            found = .Some(i)
+        }
+    }
+    found
+}
+
+priv fn op_has_entry_ramp_or_helix(op: clearnc_core.ir.ExpandedOp) -> bool {
+    let .Some(ev) = op.fields.get_view("entry") else { return false }
+    match ev {
+        .Call { name, args: _, kwargs: _ } => {
+            name == "helix" || name == "ramp" || name == "predrill" || name == "pre_drill"
+        }
+        .Ident(s) | .Str(s) => {
+            s == "helix" || s == "ramp" || s == "predrill" || s == "pre_drill"
+        }
+        _ => false,
+    }
+}
+
+priv fn has_declared_touch_probe(prog: clearnc_core.ir.ExpandedProgram) -> bool {
+    let found = false
+    prog.tools.for_each { _, tdef =>
+        if field_str(tdef.fields, "type") == .Some("touch_probe") {
+            found = true
+        }
+    }
+    found
+}
+
+priv fn validate_mill3_datum_pickup(
+    prog: clearnc_core.ir.ExpandedProgram,
+    setup: clearnc_core.ir.ExpandedSetup,
+    mut report: clearnc_core.diagnostics.ValidationReport,
+) {
+    let s_title = setup.title
+    // Check `pickup_mode: probe` or `pickup: probe(...)` requires a declared touch_probe tool (`CNC-U10`).
+    if field_str(setup.datum, "pickup_mode") is .Some(pm) {
+        if pm != "manual" && pm != "probe" && pm != "guided_macro" && pm != "auto" {
+            report.add_error(
+                "CNC-U00",
+                "invalid_datum_pickup_mode",
+                "Setup '${s_title}' has unknown datum pickup_mode '${pm}'.",
+                .Some(setup.span),
+                .Some(s_title.clone()),
+                .None,
+                .None,
+            )
+        }
+        if pm == "probe" && !has_declared_touch_probe(prog) {
+            report.add_error(
+                "CNC-U10",
+                "probe_pickup_requires_touch_probe",
+                "Setup '${s_title}' requests `pickup_mode: probe` without a declared `touch_probe` tool.",
+                .Some(setup.span),
+                .Some(s_title.clone()),
+                .None,
+                .Some("Declare a `tool probe { type: touch_probe, ... }` in `tools { ... }`."),
+            )
+        }
+    }
+
+    // Check G68 two-hole / rotation datum references (`CNC-M10` missing_datum_reference).
+    let ref_keys: [str; 4] = ["g68_holes", "rotation_holes", "align_holes", "datum_holes"]
+    for rk in ref_keys {
+        if setup.datum.get_view(rk) is .Some(rv) {
+            match rv {
+                .List(items) => {
+                    for it in items {
+                        if it.as_str() is .Some(cname) {
+                            if !prog.contours.contains(cname) {
+                                report.add_error(
+                                    "CNC-M10",
+                                    "missing_datum_reference",
+                                    "Setup '${s_title}' datum '${rk}' references undeclared contour '${cname}'.",
+                                    .Some(setup.span),
+                                    .Some(s_title.clone()),
+                                    .None,
+                                    .None,
+                                )
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if setup.datum.get_view("rotation") is .Some(rot_v) {
+        match rot_v {
+            .Call { name, args, kwargs } => {
+                if name == "two_hole" || name == "g68" || name == "two_holes" || name == "dowel_pins" {
+                    for arg in args {
+                        if arg.as_str() is .Some(cname) {
+                            if !prog.contours.contains(cname) {
+                                report.add_error(
+                                    "CNC-M10",
+                                    "missing_datum_reference",
+                                    "Setup '${s_title}' G68 rotation '${name}' references undeclared contour '${cname}'.",
+                                    .Some(setup.span),
+                                    .Some(s_title.clone()),
+                                    .None,
+                                    .None,
+                                )
+                            }
+                        }
+                    }
+                    let hole_kw: [str; 2] = ["hole_a", "hole_b"]
+                    for hk in hole_kw {
+                        if field_str(kwargs, hk) is .Some(cname) {
+                            if !prog.contours.contains(cname) {
+                                report.add_error(
+                                    "CNC-M10",
+                                    "missing_datum_reference",
+                                    "Setup '${s_title}' G68 rotation '${hk}' references undeclared contour '${cname}'.",
+                                    .Some(setup.span),
+                                    .Some(s_title.clone()),
+                                    .None,
+                                    .None,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn validate_multistage_workholding(
+    setup: clearnc_core.ir.ExpandedSetup,
+    retract_z: f64,
+    mut report: clearnc_core.diagnostics.ValidationReport,
+) {
+    let s_title = setup.title
+    let .Some(st_val) = setup.workholding.get_view("stages") else { return }
+    match st_val {
+        .List(items) => {
+            if items.is_empty() {
+                report.add_error(
+                    "CNC-U01",
+                    "invalid_holder_stages",
+                    "Setup '${s_title}' workholding `stages` list cannot be empty.",
+                    .Some(setup.span),
+                    .Some(s_title.clone()),
+                    .None,
+                    .None,
+                )
+                return
+            }
+            for item in items {
+                match item {
+                    .Call { name: _, args: _, kwargs } => {
+                        let st_name = field_str(kwargs, "name") ?? "stage"
+                        if kwargs.get_view("keep_out") is .Some(ko) {
+                            match ko {
+                                .List(clamps) => {
+                                    for c_item in clamps {
+                                        match c_item {
+                                            .Call { name: cn, args: _, kwargs: ckw } => {
+                                                if cn == "clamp" || cn == "keep_out" || cn == "strap" {
+                                                    let cname = field_str(ckw, "name") ?? "clamp"
+                                                    let zt = field_f64(ckw, "z_top") ?? 0.0
+                                                    if retract_z <= zt {
+                                                        report.add_error(
+                                                            "CNC-M07",
+                                                            "mill_retract_below_clamp",
+                                                            "Setup '${s_title}' stage '${st_name}' retract_z (${retract_z}mm) does not clear clamp '${cname}' z_top (${zt}mm).",
+                                                            .Some(setup.span),
+                                                            .Some(s_title.clone()),
+                                                            .None,
+                                                            .None,
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn validate_mill3_setup(
+    prog: clearnc_core.ir.ExpandedProgram,
+    setup: clearnc_core.ir.ExpandedSetup,
+    limits: Option<MachineLimits>,
+    mut report: clearnc_core.diagnostics.ValidationReport,
+) {
+    let s_title = setup.title
+    let stock_dims = stock_block_dims(prog)
+    let is_block = stock_is_block(prog)
+
+    // CNC-M11: mill_3axis setup requires datum block.
+    if setup.datum.len() == 0 {
+        report.add_error(
+            "CNC-M11",
+            "mill_datum_required",
+            "Setup '${s_title}' is missing a required 'datum' block.",
+            .Some(setup.span),
+            .Some(s_title.clone()),
+            .None,
+            .Some("Add `datum { x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }`."),
+        )
+    }
+
+    validate_mill3_datum_pickup(prog, setup, mut report)
+
+    // CNC-M15: block stock refuses unsupported edge datums (left_edge/right_edge/front_edge/back_edge).
+    if is_block {
+        let half_x = match stock_dims {
+            .Some(d) => d.0 * 0.5,
+            .None => 0.0,
+        }
+        let half_y = match stock_dims {
+            .Some(d) => d.1 * 0.5,
+            .None => 0.0,
+        }
+        if field_str(setup.datum, "x_zero") is .Some(xz) {
+            if is_unsupported_edge_datum(xz) {
+                report.add_error(
+                    "CNC-M15",
+                    "xy_datum_not_supported",
+                    "Setup '${s_title}' uses `x_zero: ${xz}` on block stock (${half_x}mm off in X from stock_center).",
+                    .Some(setup.span),
+                    .Some(s_title.clone()),
+                    .None,
+                    .Some("Use `x_zero: stock_center` or a supported touch_center/corner datum."),
+                )
+            }
+        }
+        if field_str(setup.datum, "y_zero") is .Some(yz) {
+            if is_unsupported_edge_datum(yz) {
+                report.add_error(
+                    "CNC-M15",
+                    "xy_datum_not_supported",
+                    "Setup '${s_title}' uses `y_zero: ${yz}` on block stock (${half_y}mm off in Y from stock_center).",
+                    .Some(setup.span),
+                    .Some(s_title.clone()),
+                    .None,
+                    .Some("Use `y_zero: stock_center` or a supported touch_center/corner datum."),
+                )
+            }
+        }
+    }
+
+    // Parse safety planes and active clamps.
+    let retract_z = field_f64(setup.safety, "retract_z") ?? 25.0
+    let clearance_z = field_f64(setup.safety, "clearance_z") ?? 2.0
+
+    // CNC-M07: retract_z must be strictly above clearance_z.
+    if retract_z <= clearance_z {
+        report.add_error(
+            "CNC-M07",
+            "mill_retract_z",
+            "Setup '${s_title}' retract_z (${retract_z}mm) must be > clearance_z (${clearance_z}mm).",
+            .Some(setup.span),
+            .Some(s_title.clone()),
+            .None,
+            .Some("Increase `retract_z` above `clearance_z`."),
+        )
+    }
+
+    let active_clamps = parse_workholding_clamps(setup, mut report)
+    for cl in active_clamps {
+        if retract_z <= cl.z_top {
+            report.add_error(
+                "CNC-M07",
+                "mill_retract_below_clamp",
+                "Setup '${s_title}' retract_z (${retract_z}mm) does not clear clamp '${cl.name}' z_top (${cl.z_top}mm).",
+                .Some(setup.span),
+                .Some(s_title.clone()),
+                .None,
+                .Some("Raise `retract_z` above clamp '${cl.name}' z_top (${cl.z_top}mm)."),
+            )
+        }
+    }
+    validate_multistage_workholding(setup, retract_z, mut report)
+
+    let wh_type = field_str(setup.workholding, "type") ?? ""
+    let jaw_top_z: Option<f64> = if wh_type == "vise" {
+        field_f64(setup.workholding, "jaw_top_z")
+    } else {
+        .None
+    }
+
+    let prior_holes: Vec<HoleRecord> = []
+    let prior_pockets: Set<str> = Set.new()
+
+    for step in setup.steps {
+        let st_title = step.title
+        for op in step.ops {
+            let kind = op.kind
+
+            // CNC-U09: Reject lathe-only ops in mill_3axis; CNC-U00: unknown op.
+            if is_lathe_only_op(kind) {
+                report.add_error(
+                    "CNC-U09",
+                    "flavor_operation_mismatch",
+                    "Operation '${kind}' is not valid in 'mill_3axis' flavor.",
+                    .Some(op.span),
+                    .Some(s_title.clone()),
+                    .Some(st_title.clone()),
+                    .None,
+                )
+                continue
+            }
+            if !is_mill3_op(kind) {
+                report.add_error(
+                    "CNC-U00",
+                    "unknown_operation",
+                    "Unknown operation '${kind}' in setup '${s_title}'.",
+                    .Some(op.span),
+                    .Some(s_title.clone()),
+                    .Some(st_title.clone()),
+                    .None,
+                )
+                continue
+            }
+
+            // Handle clamp_swap: update active clamp set and continue.
+            if kind == "clamp_swap" {
+                if op.fields.get_view("release_clamps") is .Some(rc_val) {
+                    match rc_val {
+                        .List(items) => {
+                            let released: Set<str> = Set.new()
+                            for it in items {
+                                if it.as_str() is .Some(nm) {
+                                    let _ = released.insert(move nm)
+                                }
+                            }
+                            let kept: Vec<ActiveClamp> = []
+                            for cl in active_clamps {
+                                if !released.contains(cl.name) {
+                                    kept.push(ActiveClamp {
+                                        name: cl.name.clone(),
+                                        cx: cl.cx,
+                                        cy: cl.cy,
+                                        hx: cl.hx,
+                                        hy: cl.hy,
+                                        z_top: cl.z_top,
+                                    })
+                                }
+                            }
+                            active_clamps = move kept
+                        }
+                        _ => {}
+                    }
+                }
+                continue
+            }
+
+            // Validate `inprocess_probe` / `probe` requires a declared `touch_probe` tool (`CNC-U10`).
+            if kind == "inprocess_probe" || kind == "probe" {
+                if !has_declared_touch_probe(prog) {
+                    report.add_error(
+                        "CNC-U10",
+                        "probe_pickup_requires_touch_probe",
+                        "Operation '${kind}' requires a declared `touch_probe` tool.",
+                        .Some(op.span),
+                        .Some(s_title.clone()),
+                        .Some(st_title.clone()),
+                        .Some("Declare a `tool probe { type: touch_probe, ... }` in `tools { ... }`."),
+                    )
+                }
+                continue
+            }
+
+            // Skip non-cutting synchronization/pause ops.
+            if kind == "dwell" || kind == "optional_stop" || kind == "datum_pickup"
+                || kind == "reclamp" || kind == "locate_datum"
+                || kind == "check_tool" || kind == "probe_adjust"
+            {
+                continue
+            }
+
+            validate_op_positive_params(op, s_title, st_title, mut report)
+
+            // Validate inline closed-loop `verify_size` (`CNC-U03`, `CNC-U10`).
+            if op.fields.contains("verify_size") {
+                if field_f64(op.fields, "verify_size") is .Some(vs) {
+                    if vs <= 0.0 {
+                        report.add_error(
+                            "CNC-U03",
+                            "non_positive_value",
+                            "Operation '${kind}' `verify_size` tolerance must be > 0, got ${vs}mm.",
+                            .Some(op.span),
+                            .Some(s_title.clone()),
+                            .Some(st_title.clone()),
+                            .None,
+                        )
+                    }
+                }
+                if !has_declared_touch_probe(prog) {
+                    report.add_error(
+                        "CNC-U10",
+                        "probe_pickup_requires_touch_probe",
+                        "Operation '${kind}' uses closed-loop `verify_size` without a declared `touch_probe` tool.",
+                        .Some(op.span),
+                        .Some(s_title.clone()),
+                        .Some(st_title.clone()),
+                        .Some("Declare a `tool probe { type: touch_probe, ... }` in `tools { ... }`."),
+                    )
+                }
+            }
+
+            // CNC-U10 / CNC-U14: resolve required tool.
+            let tool_name_opt = field_str(op.fields, "tool")
+            let .Some(tool_name) = tool_name_opt else {
+                report.add_error(
+                    "CNC-U14",
+                    "missing_required_parameter",
+                    "Operation '${kind}' is missing required 'tool' parameter.",
+                    .Some(op.span),
+                    .Some(s_title.clone()),
+                    .Some(st_title.clone()),
+                    .None,
+                )
+                continue
+            }
+            let .Some(tdef) = prog.tools.get_view(tool_name) else {
+                report.add_error(
+                    "CNC-U10",
+                    "unknown_tool",
+                    "Operation '${kind}' references undeclared tool '${tool_name}'.",
+                    .Some(op.span),
+                    .Some(s_title.clone()),
+                    .Some(st_title.clone()),
+                    .None,
+                )
+                continue
+            }
+            let tool_type = field_str(tdef.fields, "type") ?? ""
+            let tool_dia = field_f64(tdef.fields, "dia") ?? 0.0
+            let tool_rad = tool_dia * 0.5
+
+            // Machine limits: spindle RPM check (`CNC-MC01`).
+            if limits is .Some(lim) {
+                if field_qty(op.fields, "speed") is .Some(sq) {
+                    if sq.dimension == .SpindleSpeed && sq.value > lim.max_spindle_rpm + 1e-6 {
+                        report.add_warning(
+                            "CNC-MC01",
+                            "machine_spindle_rpm_exceeded",
+                            "Operation '${kind}' commands ${sq.value} rpm, exceeding machine max_spindle_rpm (${lim.max_spindle_rpm} rpm).",
+                            .Some(op.span),
+                            .Some(s_title.clone()),
+                            .Some(st_title.clone()),
+                            .Some("Lower spindle speed to <= ${lim.max_spindle_rpm} rpm or select a higher-RPM machine."),
+                        )
+                    }
+                }
+            }
+
+            // Compute effective Z bounds (`z_top`, `z_bottom`, `cut_depth`).
+            let has_explicit_z = op.fields.contains("z_bottom")
+                || op.fields.contains("depth")
+                || op.fields.contains("to_z")
+                || op.fields.contains("size")
+            let z_top = if kind == "face_mill" {
+                field_f64(op.fields, "from_z") ?? (field_f64(op.fields, "z_top") ?? 0.0)
+            } else if kind == "edge_break" || kind == "chamfer" {
+                field_f64(op.fields, "z_face") ?? (field_f64(op.fields, "z_top") ?? 0.0)
+            } else {
+                field_f64(op.fields, "z_top") ?? 0.0
+            }
+
+            let z_bottom = if kind == "face_mill" {
+                field_f64(op.fields, "to_z") ?? (field_f64(op.fields, "z_bottom") ?? 0.0)
+            } else if kind == "edge_break" || kind == "chamfer" {
+                let sz_c = field_f64(op.fields, "size") ?? 0.5
+                z_top - sz_c
+            } else if field_f64(op.fields, "z_bottom") is .Some(zb) {
+                zb
+            } else if field_f64(op.fields, "depth") is .Some(dep) {
+                z_top - dep
+            } else {
+                z_top
+            }
+
+            let cut_depth = z_top - z_bottom
+
+            // CNC-M10: valid Z bounds (allow intent-only omission of depth/z_bottom for auto_params).
+            if has_explicit_z && cut_depth <= 0.0 {
+                report.add_error(
+                    "CNC-M10",
+                    "invalid_z_bounds",
+                    "Operation '${kind}' has invalid Z bounds (z_top=${z_top}mm <= z_bottom=${z_bottom}mm).",
+                    .Some(op.span),
+                    .Some(s_title.clone()),
+                    .Some(st_title.clone()),
+                    .None,
+                )
+            }
+
+            // Machine limits: Z travel check (`CNC-MC02`).
+            if limits is .Some(lim) {
+                if cut_depth > lim.travel_z_mm + 1e-3 {
+                    report.add_error(
+                        "CNC-MC02",
+                        "machine_travel_exceeded",
+                        "Operation '${kind}' cut depth (${cut_depth}mm) exceeds machine Z travel (${lim.travel_z_mm}mm).",
+                        .Some(op.span),
+                        .Some(s_title.clone()),
+                        .Some(st_title.clone()),
+                        .None,
+                    )
+                }
+            }
+
+            // CNC-M05 / CNC-M12: tool reach, flute_len, and max_depth checks.
+            if cut_depth > 0.0 {
+                if field_f64(tdef.fields, "reach") is .Some(reach) {
+                    if cut_depth > reach + 1e-6 {
+                        report.add_error(
+                            "CNC-M05",
+                            "mill_tool_reach",
+                            "Operation '${kind}' cut depth (${cut_depth}mm) exceeds tool '${tool_name}' reach (${reach}mm).",
+                            .Some(op.span),
+                            .Some(s_title.clone()),
+                            .Some(st_title.clone()),
+                            .Some("Use a longer-reach tool or reduce cut depth."),
+                        )
+                    }
+                }
+                if field_f64(tdef.fields, "max_depth") is .Some(mdep) {
+                    if cut_depth > mdep + 1e-6 {
+                        report.add_error(
+                            "CNC-M05",
+                            "mill_tool_max_depth",
+                            "Operation '${kind}' depth (${cut_depth}mm) exceeds tool '${tool_name}' max_depth (${mdep}mm).",
+                            .Some(op.span),
+                            .Some(s_title.clone()),
+                            .Some(st_title.clone()),
+                            .None,
+                        )
+                    }
+                }
+                if field_f64(tdef.fields, "flute_len") is .Some(flen) {
+                    let check_flute = kind == "pocket" || kind == "rest_pocket"
+                        || kind == "profile_outside" || kind == "profile_inside"
+                        || kind == "slot"
+                    if check_flute && cut_depth > flen + 1e-6 {
+                        report.add_error(
+                            "CNC-M05",
+                            "mill_flute_length",
+                            "Operation '${kind}' cut depth (${cut_depth}mm) exceeds tool '${tool_name}' flute_len (${flen}mm).",
+                            .Some(op.span),
+                            .Some(s_title.clone()),
+                            .Some(st_title.clone()),
+                            .Some("Use a tool with flute_len >= ${cut_depth}mm or reduced shank."),
+                        )
+                    }
+                }
+                // CNC-M12: holder diameter clearance check when holder_dia is declared.
+                if field_f64(tdef.fields, "holder_dia") is .Some(hdia) {
+                    let reach_lim = field_f64(tdef.fields, "reach") ?? 9999.0
+                    if hdia > tool_dia && cut_depth > reach_lim - 1.0 {
+                        report.add_error(
+                            "CNC-M12",
+                            "mill_holder_clearance",
+                            "Tool '${tool_name}' holder (dia ${hdia}mm) lacks axial clearance at cut depth ${cut_depth}mm (reach ${reach_lim}mm).",
+                            .Some(op.span),
+                            .Some(s_title.clone()),
+                            .Some(st_title.clone()),
+                            .None,
+                        )
+                    }
+                }
+            }
+
+            // CNC-M06: vise jaw collision check for milling ops cutting below jaw_top_z.
+            if jaw_top_z is .Some(jtz) {
+                if kind == "profile_outside" || kind == "face_mill" || kind == "edge_break" || kind == "chamfer" {
+                    if z_bottom < jtz - 1e-6 {
+                        report.add_error(
+                            "CNC-M06",
+                            "mill_vise_jaw_collision",
+                            "Operation '${kind}' cuts to z_bottom=${z_bottom}mm below vise jaw_top_z (${jtz}mm).",
+                            .Some(op.span),
+                            .Some(s_title.clone()),
+                            .Some(st_title.clone()),
+                            .Some("Keep exterior cuts above jaw_top_z (${jtz}mm) or increase carrier tab height."),
+                        )
+                    }
+                }
+            }
+
+            // CNC-M13 / CNC-M14: cutting physics sanity (chip load & surface speed).
+            if tool_dia > 0.0 && kind != "tap" {
+                if field_qty(op.fields, "speed") is .Some(sq) {
+                    if sq.dimension == .SpindleSpeed && sq.value > 0.0 {
+                        let vc_m_min = std.f64.PI * tool_dia * sq.value / 1000.0
+                        if vc_m_min > 2500.0 {
+                            report.add_error(
+                                "CNC-M13",
+                                "mill_tool_vc_exceeds_max",
+                                "Operation '${kind}' surface speed (${vc_m_min} m/min) is physically excessive.",
+                                .Some(op.span),
+                                .Some(s_title.clone()),
+                                .Some(st_title.clone()),
+                                .None,
+                            )
+                        }
+                        if field_qty(op.fields, "feed") is .Some(fq) {
+                            if fq.dimension == .FeedPerMin && fq.value > 0.0 {
+                                let flutes = field_f64(tdef.fields, "flutes") ?? 2.0
+                                let fz = fq.value / (sq.value * flutes.max(1.0))
+                                if fz > 2.0 {
+                                    report.add_error(
+                                        "CNC-M13",
+                                        "mill_chip_load_impossible",
+                                        "Operation '${kind}' chip load (${fz} mm/tooth) is physically impossible.",
+                                        .Some(op.span),
+                                        .Some(s_title.clone()),
+                                        .Some(st_title.clone()),
+                                        .None,
+                                    )
+                                } else if fz > 0.5 && !is_hole_op(kind) {
+                                    report.add_warning(
+                                        "CNC-M14",
+                                        "mill_aggressive_chip_load",
+                                        "Operation '${kind}' chip load (${fz} mm/tooth) is very aggressive.",
+                                        .Some(op.span),
+                                        .Some(s_title.clone()),
+                                        .Some(st_title.clone()),
+                                        .None,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Op-specific checks:
+            if kind == "face_mill" {
+                // CNC-M09: face_mill step_over <= max_step_over and <= 95%.
+                if field_f64(op.fields, "step_over") is .Some(so) {
+                    let max_so = field_f64(tdef.fields, "max_step_over") ?? 95.0
+                    let cap = max_so.min(95.0)
+                    if so > cap + 1e-6 {
+                        report.add_error(
+                            "CNC-M09",
+                            "mill_face_step_over",
+                            "Operation 'face_mill' step_over (${so}%) exceeds limit (${cap}%).",
+                            .Some(op.span),
+                            .Some(s_title.clone()),
+                            .Some(st_title.clone()),
+                            .Some("Reduce `step_over` to <= ${cap}%."),
+                        )
+                    }
+                }
+            } else if kind == "pocket" || kind == "rest_pocket" {
+                // CNC-M01: non-center-cutting end mill plunge without entry ramp/helix.
+                let cc = field_bool(tdef.fields, "center_cutting") ?? true
+                if !cc && !op_has_entry_ramp_or_helix(op) {
+                    report.add_error(
+                        "CNC-M01",
+                        "mill_non_center_plunge",
+                        "Tool '${tool_name}' is not center-cutting (`center_cutting: false`) and cannot plunge into '${kind}' without helical/ramp entry.",
+                        .Some(op.span),
+                        .Some(s_title.clone()),
+                        .Some(st_title.clone()),
+                        .Some("Add `entry: helix(...)` or `entry: ramp(...)`, or use a center-cutting end mill."),
+                    )
+                }
+
+                // Resolve boundary contour & check CNC-U12, CNC-M10, CNC-M06, CNC-MC02.
+                let bname_opt = field_str(op.fields, "boundary")
+                let .Some(bname) = bname_opt else {
+                    report.add_error(
+                        "CNC-U14",
+                        "missing_required_parameter",
+                        "Operation '${kind}' is missing required 'boundary' contour.",
+                        .Some(op.span),
+                        .Some(s_title.clone()),
+                        .Some(st_title.clone()),
+                        .None,
+                    )
+                    continue
+                }
+
+                // rest_pocket requires from_tool unless a prior pocket on the same boundary allows auto inference.
+                if kind == "rest_pocket" {
+                    let ft_opt = field_str(op.fields, "from_tool")
+                    match ft_opt {
+                        .None => {
+                            if !prior_pockets.contains(bname) {
+                                report.add_error(
+                                    "CNC-M10",
+                                    "rest_pocket_missing_from_tool",
+                                    "Operation 'rest_pocket' requires 'from_tool' (or a prior pocket on '${bname}') specifying the roughing tool.",
+                                    .Some(op.span),
+                                    .Some(s_title.clone()),
+                                    .Some(st_title.clone()),
+                                    .None,
+                                )
+                            }
+                        }
+                        .Some(ft) => {
+                            if !prog.tools.contains(ft) {
+                                report.add_error(
+                                    "CNC-U10",
+                                    "unknown_tool",
+                                    "Operation 'rest_pocket' references undeclared from_tool '${ft}'.",
+                                    .Some(op.span),
+                                    .Some(s_title.clone()),
+                                    .Some(st_title.clone()),
+                                    .None,
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    let _ = prior_pockets.insert(bname.clone())
+                }
+                let .Some(bcontour) = prog.contours.get_view(bname) else {
+                    report.add_error(
+                        "CNC-U12",
+                        "unknown_contour",
+                        "Operation '${kind}' references undeclared boundary contour '${bname}'.",
+                        .Some(op.span),
+                        .Some(s_title.clone()),
+                        .Some(st_title.clone()),
+                        .None,
+                    )
+                    continue
+                }
+                let bpoly_raw = clearnc_core.geom2d.contour_to_polygon(bcontour) ?? []
+                let bpoly = transform_polygon(bpoly_raw.view_of(), op.transform)
+                let leave_wall = field_f64(op.fields, "leave_wall") ?? 0.0
+
+                if clearnc_core.geom2d.polygon_bounds(bpoly.view_of()) is .Some(bbox) {
+                    let min_span = bbox.min_span()
+                    if tool_dia > 0.0 && tool_dia >= min_span - 2.0 * leave_wall - 1e-4 {
+                        report.add_error(
+                            "CNC-M10",
+                            "mill_pocket_tool_fit",
+                            "Tool '${tool_name}' (dia ${tool_dia}mm) does not fit inside pocket boundary '${bname}' (min span ${min_span}mm).",
+                            .Some(op.span),
+                            .Some(s_title.clone()),
+                            .Some(st_title.clone()),
+                            .Some("Use a smaller diameter tool."),
+                        )
+                    }
+                    if limits is .Some(lim) {
+                        if bbox.width() > lim.travel_x_mm + 1e-3 || bbox.height() > lim.travel_y_mm + 1e-3 {
+                            report.add_error(
+                                "CNC-MC02",
+                                "machine_travel_exceeded",
+                                "Pocket '${bname}' span exceeds machine XY travel (${lim.travel_x_mm} x ${lim.travel_y_mm}mm).",
+                                .Some(op.span),
+                                .Some(s_title.clone()),
+                                .Some(st_title.clone()),
+                                .None,
+                            )
+                        }
+                    }
+                    let is_multistage_clipped = op.fields.contains("_ms_stage_index")
+                        || setup.workholding.contains("stages")
+                    if !is_multistage_clipped {
+                        for cl in active_clamps {
+                            if z_bottom < cl.z_top && bbox_hits_clamp(bbox, tool_rad, cl) {
+                                report.add_error(
+                                    "CNC-M06",
+                                    "mill_clamp_collision",
+                                    "Operation '${kind}' on '${bname}' collides with active clamp '${cl.name}'.",
+                                    .Some(op.span),
+                                    .Some(s_title.clone()),
+                                    .Some(st_title.clone()),
+                                    .Some("Move or release clamp '${cl.name}' via `clamp_swap` before machining this feature."),
+                                )
+                            }
+                        }
+                    }
+
+                    // Validate islands inside boundary (CNC-U12, CNC-M10) matching Rust validator.rs
+                    // 28x28 machinable-clearance grid check (allows off-center tight channels like
+                    // `l_bracket_complex_mill3` where a finishing pass cleans the tight side).
+                    if op.fields.get_view("islands") is .Some(isl_val) {
+                        match isl_val {
+                            .List(isl_items) => {
+                                let island_polys: Vec<Vec<clearnc_core.geom2d.Vec2>> = []
+                                let any_island_outside = false
+                                for it in isl_items {
+                                    if it.as_str() is .Some(iname) {
+                                        let .Some(icontour) = prog.contours.get_view(iname) else {
+                                            report.add_error(
+                                                "CNC-U12",
+                                                "unknown_island_contour",
+                                                "Operation '${kind}' references undeclared island contour '${iname}'.",
+                                                .Some(op.span),
+                                                .Some(s_title.clone()),
+                                                .Some(st_title.clone()),
+                                                .None,
+                                            )
+                                            continue
+                                        }
+                                        let ipoly_raw = clearnc_core.geom2d.contour_to_polygon(icontour) ?? []
+                                        let ipoly = transform_polygon(ipoly_raw.view_of(), op.transform)
+                                        if clearnc_core.geom2d.polygon_bounds(ipoly.view_of()) is .Some(ibbox) {
+                                            if ibbox.x_min < bbox.x_min - 1e-4
+                                                || ibbox.x_max > bbox.x_max + 1e-4
+                                                || ibbox.y_min < bbox.y_min - 1e-4
+                                                || ibbox.y_max > bbox.y_max + 1e-4
+                                            {
+                                                any_island_outside = true
+                                                report.add_error(
+                                                    "CNC-M10",
+                                                    "mill_pocket_island_larger_than_pocket",
+                                                    "Island '${iname}' extends outside pocket boundary '${bname}'.",
+                                                    .Some(op.span),
+                                                    .Some(s_title.clone()),
+                                                    .Some(st_title.clone()),
+                                                    .None,
+                                                )
+                                            } else {
+                                                island_polys.push(move ipoly)
+                                            }
+                                        }
+                                    }
+                                }
+                                if !any_island_outside && !island_polys.is_empty() && tool_dia > 0.0 {
+                                    let req = (tool_rad + leave_wall - 0.05).max(0.05)
+                                    let grid_n: u64 = 28
+                                    let dx = (bbox.x_max - bbox.x_min) / grid_n.to_f64()
+                                    let dy = (bbox.y_max - bbox.y_min) / grid_n.to_f64()
+                                    let found_fit = for ix in 1..grid_n {
+                                        let gx = bbox.x_min + ix.to_f64() * dx
+                                        let row_fit = for iy in 1..grid_n {
+                                            let gy = bbox.y_min + iy.to_f64() * dy
+                                            let gp = clearnc_core.geom2d.Vec2.new(gx, gy)
+                                            let wall_sd = clearnc_core.geom2d.point_to_polygon_signed_dist(
+                                                gp,
+                                                bpoly.view_of(),
+                                            )
+                                            if wall_sd <= -req {
+                                                let clears_all = for ip in island_polys {
+                                                    let isd = clearnc_core.geom2d.point_to_polygon_signed_dist(
+                                                        gp,
+                                                        ip.view_of(),
+                                                    )
+                                                    if isd < req { break false }
+                                                } else {
+                                                    true
+                                                }
+                                                if clears_all { break true }
+                                            }
+                                        } else {
+                                            false
+                                        }
+                                        if row_fit { break true }
+                                    } else {
+                                        false
+                                    }
+                                    if !found_fit {
+                                        report.add_error(
+                                            "CNC-M10",
+                                            "mill_pocket_island_no_clearance",
+                                            "Cutter '${tool_name}' (dia ${tool_dia}mm) has no machinable clearance inside pocket '${bname}' around declared islands.",
+                                            .Some(op.span),
+                                            .Some(s_title.clone()),
+                                            .Some(st_title.clone()),
+                                            .Some("Use a smaller end mill to clear between pocket wall and island."),
+                                        )
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            } else if kind == "profile_outside" || kind == "profile_inside" || kind == "edge_break" || kind == "chamfer" {
+                // Contour or open LinePath check.
+                let has_path = op.fields.contains("path")
+                if field_str(op.fields, "contour") is .Some(cname) {
+                    let .Some(cdef) = prog.contours.get_view(cname) else {
+                        report.add_error(
+                            "CNC-U12",
+                            "unknown_contour",
+                            "Operation '${kind}' references undeclared contour '${cname}'.",
+                            .Some(op.span),
+                            .Some(s_title.clone()),
+                            .Some(st_title.clone()),
+                            .None,
+                        )
+                        continue
+                    }
+                    let is_multistage_clipped = op.fields.contains("_ms_stage_index")
+                        || setup.workholding.contains("stages")
+                    if !is_multistage_clipped {
+                        let cpoly_raw = clearnc_core.geom2d.contour_to_polygon(cdef) ?? []
+                        let cpoly = transform_polygon(cpoly_raw.view_of(), op.transform)
+                        if clearnc_core.geom2d.polygon_bounds(cpoly.view_of()) is .Some(cbbox) {
+                            for cl in active_clamps {
+                                if z_bottom < cl.z_top && bbox_hits_clamp(cbbox, tool_rad, cl) {
+                                    report.add_error(
+                                        "CNC-M06",
+                                        "mill_clamp_collision",
+                                        "Operation '${kind}' on '${cname}' collides with active clamp '${cl.name}'.",
+                                        .Some(op.span),
+                                        .Some(s_title.clone()),
+                                        .Some(st_title.clone()),
+                                        .None,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                } else if !has_path {
+                    report.add_error(
+                        "CNC-U14",
+                        "missing_required_parameter",
+                        "Operation '${kind}' requires either 'contour' or 'path'.",
+                        .Some(op.span),
+                        .Some(s_title.clone()),
+                        .Some(st_title.clone()),
+                        .None,
+                    )
+                }
+
+                // CNC-M15: chamfer bevel capacity check on edge_break / chamfer.
+                if kind == "edge_break" || kind == "chamfer" {
+                    if field_f64(op.fields, "size") is .Some(csize) {
+                        if tool_dia > 0.0 {
+                            let tip_rad = field_f64(tdef.fields, "tip_rad") ?? 0.0
+                            let max_bevel = (tool_dia * 0.5 - tip_rad).max(0.0)
+                            if csize > max_bevel + 1e-6 {
+                                report.add_error(
+                                    "CNC-M15",
+                                    "mill_chamfer_exceeds_bevel",
+                                    "Chamfer size (${csize}mm) exceeds tool '${tool_name}' bevel capacity (${max_bevel}mm).",
+                                    .Some(op.span),
+                                    .Some(s_title.clone()),
+                                    .Some(st_title.clone()),
+                                    .None,
+                                )
+                            }
+                        }
+                    }
+                }
+            } else if kind == "slot" {
+                let cc = field_bool(tdef.fields, "center_cutting") ?? true
+                if !cc && !op_has_entry_ramp_or_helix(op) {
+                    report.add_error(
+                        "CNC-M01",
+                        "mill_non_center_plunge",
+                        "Tool '${tool_name}' is not center-cutting and cannot plunge into 'slot' without ramp/helix entry.",
+                        .Some(op.span),
+                        .Some(s_title.clone()),
+                        .Some(st_title.clone()),
+                        .None,
+                    )
+                }
+                if field_f64(op.fields, "width") is .Some(sw) {
+                    if tool_dia > sw + 1e-4 {
+                        report.add_error(
+                            "CNC-M10",
+                            "mill_slot_tool_oversize",
+                            "Tool '${tool_name}' (dia ${tool_dia}mm) is wider than slot width (${sw}mm).",
+                            .Some(op.span),
+                            .Some(s_title.clone()),
+                            .Some(st_title.clone()),
+                            .None,
+                        )
+                    }
+                }
+            } else if kind == "engrave" {
+                let txt = field_str(op.fields, "text") ?? ""
+                if txt.trim().is_empty() {
+                    report.add_error(
+                        "CNC-U14",
+                        "missing_required_parameter",
+                        "Operation 'engrave' requires non-empty `text`.",
+                        .Some(op.span),
+                        .Some(s_title.clone()),
+                        .Some(st_title.clone()),
+                        .None,
+                    )
+                }
+                if field_f64(op.fields, "height") is .Some(h) {
+                    if h <= 0.0 {
+                        report.add_error(
+                            "CNC-U03",
+                            "non_positive_value",
+                            "Operation 'engrave' text height must be > 0, got ${h}mm.",
+                            .Some(op.span),
+                            .Some(s_title.clone()),
+                            .Some(st_title.clone()),
+                            .None,
+                        )
+                    }
+                }
+            } else if kind == "t_slot" {
+                if field_f64(tdef.fields, "neck_dia") is .Some(nd) {
+                    if nd <= 0.0 || (tool_dia > 0.0 && nd >= tool_dia) {
+                        report.add_error(
+                            "CNC-U03",
+                            "invalid_tslot_cutter_geometry",
+                            "T-slot cutter '${tool_name}' neck_dia (${nd}mm) must satisfy 0 < neck_dia < dia (${tool_dia}mm).",
+                            .Some(op.span),
+                            .Some(s_title.clone()),
+                            .Some(st_title.clone()),
+                            .None,
+                        )
+                    }
+                }
+                if field_f64(tdef.fields, "cutter_thickness") is .Some(ct) {
+                    if ct <= 0.0 {
+                        report.add_error(
+                            "CNC-U03",
+                            "invalid_tslot_cutter_geometry",
+                            "T-slot cutter '${tool_name}' cutter_thickness must be > 0, got ${ct}mm.",
+                            .Some(op.span),
+                            .Some(s_title.clone()),
+                            .Some(st_title.clone()),
+                            .None,
+                        )
+                    }
+                }
+            } else if is_hole_op(kind) {
+                // Validate `at` points reference (`CNC-U13`).
+                if op.fields.get_view("at") is .Some(at_v) {
+                    match at_v {
+                        .Ident(pname) | .Str(pname) => {
+                            if !prog.points.contains(pname) {
+                                report.add_error(
+                                    "CNC-U13",
+                                    "unknown_points",
+                                    "Operation '${kind}' references undeclared points set '${pname}'.",
+                                    .Some(op.span),
+                                    .Some(s_title.clone()),
+                                    .Some(st_title.clone()),
+                                    .None,
+                                )
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let pts = resolve_op_points(op, prog)
+                if pts.is_empty() {
+                    report.add_error(
+                        "CNC-U13",
+                        "empty_points",
+                        "Hole operation '${kind}' has no target coordinates in 'at'.",
+                        .Some(op.span),
+                        .Some(s_title.clone()),
+                        .Some(st_title.clone()),
+                        .None,
+                    )
+                    continue
+                }
+
+                // Resolve thread spec for `tap` and `thread_mill` ops.
+                let tap_spec_parsed: Option<(f64, f64)> = if kind == "tap" || kind == "thread_mill" {
+                    let sp_opt = field_str(op.fields, "spec")
+                    let eff_sp: Option<str> = match move sp_opt {
+                        .Some(s) => .Some(move s),
+                        .None => field_str(tdef.fields, "spec"),
+                    }
+                    match eff_sp {
+                        .Some(sp) => {
+                            let parsed = parse_tap_spec(sp)
+                            if parsed.is_none() {
+                                report.add_error(
+                                    "CNC-U14",
+                                    "invalid_tap_spec",
+                                    "Operation '${kind}' has invalid thread spec '${sp}'.",
+                                    .Some(op.span),
+                                    .Some(s_title.clone()),
+                                    .Some(st_title.clone()),
+                                    .None,
+                                )
+                            } else if kind == "thread_mill" {
+                                if parsed is .Some(ts) {
+                                    let major = ts.0
+                                    let pitch = ts.1
+                                    let minor = major - 1.0825 * pitch
+                                    if tool_dia > 0.0 && tool_dia >= minor - 1e-4 {
+                                        report.add_error(
+                                            "CNC-M10",
+                                            "mill_thread_mill_oversize",
+                                            "Thread mill '${tool_name}' (dia ${tool_dia}mm) cannot fit inside M${major}x${pitch} minor bore (${minor}mm).",
+                                            .Some(op.span),
+                                            .Some(s_title.clone()),
+                                            .Some(st_title.clone()),
+                                            .None,
+                                        )
+                                    }
+                                }
+                            }
+                            parsed
+                        }
+                        .None => .None,
+                    }
+                } else {
+                    .None
+                }
+                let lead_threads = field_f64(tdef.fields, "lead_threads") ?? 2.5
+
+                for pt in pts {
+                    let px = pt.0
+                    let py = pt.1
+
+                    // CNC-M06: active clamp collision at hole coordinate.
+                    for cl in active_clamps {
+                        if z_bottom < cl.z_top && point_hits_clamp(px, py, tool_rad, cl) {
+                            report.add_error(
+                                "CNC-M06",
+                                "mill_clamp_collision",
+                                "Operation '${kind}' at (${px}mm, ${py}mm) collides with active clamp '${cl.name}'.",
+                                .Some(op.span),
+                                .Some(s_title.clone()),
+                                .Some(st_title.clone()),
+                                .Some("Release clamp '${cl.name}' via `clamp_swap` or move the hole outside the clamp keep-out zone."),
+                            )
+                        }
+                    }
+
+                    // CNC-M02 & CNC-M03: hole sequencing, tap pilot hole, and blind tap clearance.
+                    if kind == "spot_drill" || kind == "center_drill" {
+                        if find_prior_hole(prior_holes.view_of(), px, py, "drill").is_some()
+                            || find_prior_hole(prior_holes.view_of(), px, py, "tap").is_some()
+                        {
+                            report.add_error(
+                                "CNC-M02",
+                                "mill_hole_sequence",
+                                "Operation '${kind}' at (${px}mm, ${py}mm) runs after drill/tap at the same location.",
+                                .Some(op.span),
+                                .Some(s_title.clone()),
+                                .Some(st_title.clone()),
+                                .None,
+                            )
+                        }
+                    } else if kind == "drill" {
+                        if find_prior_hole(prior_holes.view_of(), px, py, "tap").is_some() {
+                            report.add_error(
+                                "CNC-M02",
+                                "mill_hole_sequence",
+                                "Operation 'drill' at (${px}mm, ${py}mm) runs after 'tap' at the same location.",
+                                .Some(op.span),
+                                .Some(s_title.clone()),
+                                .Some(st_title.clone()),
+                                .None,
+                            )
+                        }
+                        // CNC-M04 warning: drill tip breakthrough check against vise jaw_top_z.
+                        if jaw_top_z is .Some(jtz) {
+                            let tip_ext = if tool_type == "twist_drill" { 0.3 * tool_dia } else { 0.0 }
+                            if z_bottom - tip_ext < jtz - 1e-4 {
+                                report.add_warning(
+                                    "CNC-M04",
+                                    "mill_drill_cone_breakthrough",
+                                    "Drill tip at (${px}mm, ${py}mm) reaches ${z_bottom - tip_ext}mm below vise jaw_top_z (${jtz}mm).",
+                                    .Some(op.span),
+                                    .Some(s_title.clone()),
+                                    .Some(st_title.clone()),
+                                    .Some("Verify parallels / vise clearance below the hole."),
+                                )
+                            }
+                        }
+                    } else if kind == "tap" {
+                        let pilot_idx = find_prior_hole(prior_holes.view_of(), px, py, "drill")
+                        match pilot_idx {
+                            .None => {
+                                report.add_error(
+                                    "CNC-M02",
+                                    "mill_tap_requires_pilot",
+                                    "Tap at (${px}mm, ${py}mm) has no prior pilot drill hole at this coordinate.",
+                                    .Some(op.span),
+                                    .Some(s_title.clone()),
+                                    .Some(st_title.clone()),
+                                    .Some("Drill a pilot hole at (${px}mm, ${py}mm) before tapping."),
+                                )
+                            }
+                            .Some(pi) => {
+                                let pilot = prior_holes[pi]
+                                if tap_spec_parsed is .Some(ts) {
+                                    let major = ts.0
+                                    let pitch = ts.1
+                                    let min_pilot = major - 1.35 * pitch
+                                    let max_pilot = major - 0.65 * pitch
+                                    if pilot.dia_mm > 0.0
+                                        && (pilot.dia_mm < min_pilot - 1e-4 || pilot.dia_mm > max_pilot + 1e-4)
+                                    {
+                                        report.add_error(
+                                            "CNC-M02",
+                                            "mill_tap_pilot_band",
+                                            "Pilot drill dia (${pilot.dia_mm}mm) at (${px}mm, ${py}mm) is outside valid tap drill range [${min_pilot}mm, ${max_pilot}mm] for M${major}x${pitch}.",
+                                            .Some(op.span),
+                                            .Some(s_title.clone()),
+                                            .Some(st_title.clone()),
+                                            .None,
+                                        )
+                                    }
+                                    // CNC-M03: blind tap clearance (skip if pilot drills through full stock).
+                                    let is_through = match stock_dims {
+                                        .Some(sd) => pilot.depth_mm >= sd.2 - 1e-3,
+                                        .None => false,
+                                    }
+                                    let req_clearance = lead_threads * pitch
+                                    let actual_clearance = z_bottom - pilot.z_bottom
+                                    if !is_through && actual_clearance < req_clearance - 1e-4 {
+                                        report.add_error(
+                                            "CNC-M03",
+                                            "mill_tap_blind_clearance",
+                                            "Blind tap at (${px}mm, ${py}mm) reaches z=${z_bottom}mm with only ${actual_clearance}mm below pilot z=${pilot.z_bottom}mm; needs >= ${req_clearance}mm (${lead_threads} lead threads).",
+                                            .Some(op.span),
+                                            .Some(s_title.clone()),
+                                            .Some(st_title.clone()),
+                                            .Some("Deepen the pilot drill by at least ${req_clearance - actual_clearance}mm or reduce tap depth."),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    } else if kind == "thread_mill" {
+                        let has_pilot = find_prior_hole(prior_holes.view_of(), px, py, "drill").is_some()
+                            || find_prior_hole(prior_holes.view_of(), px, py, "bore").is_some()
+                            || find_prior_hole(prior_holes.view_of(), px, py, "circle_mill").is_some()
+                        if !has_pilot {
+                            report.add_error(
+                                "CNC-M02",
+                                "mill_tap_requires_pilot",
+                                "Thread mill at (${px}mm, ${py}mm) has no prior pilot drill/bore hole at this coordinate.",
+                                .Some(op.span),
+                                .Some(s_title.clone()),
+                                .Some(st_title.clone()),
+                                .Some("Drill or bore a pilot hole at (${px}mm, ${py}mm) before thread milling."),
+                            )
+                        }
+                    }
+
+                    prior_holes.push(HoleRecord {
+                        x: px,
+                        y: py,
+                        kind: kind.clone(),
+                        dia_mm: tool_dia,
+                        z_top,
+                        z_bottom,
+                        depth_mm: cut_depth,
+                    })
+                }
+            }
+        }
+    }
+}
+
+/// Validates an expanded ClearNC program against universal safety rules, optional machine
+/// limits (`max_spindle_rpm`, XYZ travels), and flavor-specific rules (Mill3 `CNC-M01..M15`).
+pub fn validate_expanded(
+    prog: clearnc_core.ir.ExpandedProgram,
+    limits: Option<MachineLimits>,
+) -> clearnc_core.diagnostics.ValidationReport {
+    let report = clearnc_core.diagnostics.ValidationReport.new()
+
+    // CNC-U00: valid flavor.
+    if !is_known_flavor(prog.flavor) {
+        report.add_error(
+            "CNC-U00",
+            "invalid_flavor",
+            "Unknown flavor '${prog.flavor}'. Expected 'lathe', 'mill_3axis', 'mill_5axis', or 'mill_turn'.",
+            .None,
+            .None,
+            .None,
+            .None,
+        )
+        return report
+    }
+
+    // CNC-U01: ClearNC v1 supports metric units.
+    if prog.units != "metric" && prog.units != "mm" {
+        report.add_error(
+            "CNC-U01",
+            "units_metric_only",
+            "ClearNC v1 requires 'units: metric', got '${prog.units}'.",
+            .None,
+            .None,
+            .None,
+            .None,
+        )
+    }
+
+    // CNC-U02: program must declare at least one setup.
+    if prog.setups.is_empty() {
+        report.add_error(
+            "CNC-U02",
+            "no_setups",
+            "Program must define at least one setup.",
+            .None,
+            .None,
+            .None,
+            .None,
+        )
+        return report
+    }
+
+    // CNC-U00: program & setup tool_order and step order policies.
+    if prog.tool_order is .Some(to) {
+        if !is_valid_order_policy(to) {
+            report.add_error(
+                "CNC-U00",
+                "invalid_tool_order",
+                "Unknown tool_order '${to}'. Expected 'batched' or 'strict'.",
+                .None,
+                .None,
+                .None,
+                .None,
+            )
+        }
+    }
+    for setup in prog.setups {
+        if field_str(setup.safety, "tool_order") is .Some(sto) {
+            if !is_valid_order_policy(sto) {
+                report.add_error(
+                    "CNC-U00",
+                    "invalid_tool_order",
+                    "Unknown safety tool_order '${sto}'. Expected 'batched' or 'strict'.",
+                    .Some(setup.span),
+                    .Some(setup.title.clone()),
+                    .None,
+                    .None,
+                )
+            }
+        }
+        for step in setup.steps {
+            if step.order is .Some(ord) {
+                if !is_valid_order_policy(ord) {
+                    report.add_error(
+                        "CNC-U00",
+                        "invalid_step_order",
+                        "Unknown step order '${ord}'. Expected 'batched' or 'strict'.",
+                        .Some(step.span),
+                        .Some(setup.title.clone()),
+                        .Some(step.title.clone()),
+                        .None,
+                    )
+                }
+            }
+        }
+    }
+
+    // Machine stock envelope check (`CNC-MC02`).
+    if limits is .Some(lim) {
+        if stock_block_dims(prog) is .Some(sd) {
+            if sd.0 > lim.travel_x_mm + 1e-3
+                || sd.1 > lim.travel_y_mm + 1e-3
+                || sd.2 > lim.travel_z_mm + 1e-3
+            {
+                report.add_error(
+                    "CNC-MC02",
+                    "machine_travel_exceeded",
+                    "Stock size (${sd.0} x ${sd.1} x ${sd.2}mm) exceeds machine travel envelope (${lim.travel_x_mm} x ${lim.travel_y_mm} x ${lim.travel_z_mm}mm).",
+                    .None,
+                    .None,
+                    .None,
+                    .Some("Select a larger-travel machine or reduce stock dimensions."),
+                )
+            }
+        }
+    }
+
+    // Validate tool table.
+    validate_tools(prog, mut report)
+
+    // Flavor-specific setup validation across all 4 ClearNC flavors.
+    match prog.flavor {
+        "mill_3axis" => {
+            for setup in prog.setups {
+                validate_mill3_setup(prog, setup, limits, mut report)
+            }
+        }
+        "lathe" => {
+            clearnc_core.validator_lathe.validate_lathe_program(prog, limits, mut report)
+        }
+        "mill_5axis" => {
+            clearnc_core.validator_mill5.validate_mill5_program(prog, limits, mut report)
+        }
+        "mill_turn" => {
+            clearnc_core.validator_millturn.validate_millturn_program(prog, limits, mut report)
+        }
+        _ => {}
+    }
+
+    report
+}

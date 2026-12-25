@@ -1,0 +1,164 @@
+/// Tests for 6-sided 3D volumetric material-removal carryover (`clearnc_core.volumetric_mill3`).
+namespace clearnc_core.volumetric_mill3
+
+test "setup_frame_3d roundtrips all six canonical orientations" {
+    let raw: [f64; 3] = [156.0, 106.0, 26.0]
+    let axes: [str; 6] = ["+Z", "-Z", "+X", "-X", "+Y", "-Y"]
+    let pt: [f64; 3] = [17.5, -22.0, 4.25]
+    for ax in axes {
+        let rot = default_rotation_for_axis(ax)
+        let frame = SetupFrame3D.new_with_xy_center(raw, rot, 1.5, 3.0, -2.0)
+        let local = frame.canon_to_local(pt)
+        let back = frame.local_to_canon(local)
+        assert (back[0] - pt[0]).abs() < 1e-9
+        assert (back[1] - pt[1]).abs() < 1e-9
+        assert (back[2] - pt[2]).abs() < 1e-9
+    }
+}
+
+test "two-sided bearing plate volumetric carryover preserves op1 bore after -Z flip" {
+    // Mirrors bearing_plate_two_sided_mill3.cnc: 156x106x26mm stock, Op 1 (+Z) cuts central Ø32 through-bore
+    let vb = VolumetricBlock3D.new_with_max_axis(156.0, 106.0, 26.0, 48)
+    let init_solid = vb.solid_voxel_count()
+    assert init_solid > 1000
+
+    let frame_op1 = SetupFrame3D.new([156.0, 106.0, 26.0], default_rotation_for_axis("+Z"), 1.5)
+    // Carve central Ø32 through-bore (r=16) from z=1.5 down to z=-25.0
+    vb.carve_disk(frame_op1, 0.0, 0.0, 16.0, .Flat, -25.0, 1.5, TAG_HOLE)
+    // Carve left relief pocket (-50, 0) from z=0 down to z=-8
+    vb.carve_capsule(frame_op1, -50.0, -15.0, -8.0, -50.0, 15.0, -8.0, 8.0, .Flat, 10.0, TAG_MACHINED)
+    assert vb.solid_voxel_count() < init_solid
+
+    // Flip to Op 2 (-Z, raw top is z=4.5mm carrier stock above finished bottom face)
+    let frame_op2 = SetupFrame3D.new([156.0, 106.0, 26.0], default_rotation_for_axis("-Z"), 4.5)
+    let q_op2 = vb.snapshot_query(frame_op2)
+    // Center bore (0, 0) must be completely void all the way through in Op 2!
+    assert !q_op2.is_solid_at(0.0, 0.0, -5.0)
+    assert q_op2.is_cylinder_empty(0.0, 0.0, 10.0, -18.0, 2.0)
+    // Far corner (60, 35) must remain solid metal in Op 2!
+    assert q_op2.is_solid_at(60.0, 35.0, -10.0)
+    // Op 1 relief pocket on the top side (-50, 0, z_op1=-4) sits near the bottom in Op 2 (z_op2 = -16.5)
+    assert !q_op2.is_solid_at(-50.0, 0.0, -16.5)
+    // Web directly above the Op 1 relief in Op 2 (z_op2 = -2.0) must still be solid!
+    assert q_op2.is_solid_at(-50.0, 0.0, -2.0)
+}
+
+test "clip_outer_profile and heightfield projection match carved block" {
+    let vb = VolumetricBlock3D.new_with_max_axis(100.0, 80.0, 20.0, 36)
+    let frame = SetupFrame3D.new([100.0, 80.0, 20.0], default_rotation_for_axis("+Z"), 0.0)
+    let outer = ContourShape2D.Rect { cx: 0.0, cy: 0.0, w: 60.0, h: 40.0, corner_rad: 5.0 }
+    let cleared = vb.clip_outer_profile(frame, outer, 0.0, -10.0, 0.0, TAG_MACHINED)
+    assert cleared > 0
+
+    let nx: u64 = 16
+    let ny: u64 = 16
+    let heights: Vec<f64> = []
+    let bottoms: Vec<f64> = []
+    for _ in 0..(nx * ny) {
+        heights.push(0.0)
+        bottoms.push(0.0)
+    }
+    vb.project_to_heightfield(
+        frame,
+        [-50.0, -40.0, -20.0],
+        [50.0, 40.0, 0.0],
+        nx,
+        ny,
+        mut heights.slice_mut(0, nx * ny),
+        mut bottoms.slice_mut(0, nx * ny),
+    )
+    // Center cell must remain full top height (~0.0), corner cell stepped down (~-10.0)
+    let center_h = heights[(ny / 2) * nx + (nx / 2)]
+    let corner_h = heights[0]
+    assert center_h > -1.0
+    assert corner_h < -8.0
+}
+
+test "polygon and revolved volumetric billet initialization" {
+    let hex_pts: Vec<(f64, f64)> = [
+        (30.0, 0.0),
+        (15.0, 25.98),
+        (-15.0, 25.98),
+        (-30.0, 0.0),
+        (-15.0, -25.98),
+        (15.0, -25.98),
+    ]
+    let .Some(poly_vb) = VolumetricBlock3D.new_polygon(hex_pts.view_of(), 20.0, 32) else {
+        assert false
+        return
+    }
+    let full_count = poly_vb.dims[0] * poly_vb.dims[1] * poly_vb.dims[2]
+    let poly_count = poly_vb.solid_voxel_count()
+    assert poly_count > 0 && poly_count < full_count
+
+    let rev_spec = RevolvedBlankSpec {
+        axis: 'x',
+        length_mm: 80.0,
+        max_od_mm: 50.0,
+        stations: [
+            RevolvedStation { u_mm: 0.0, od_r_mm: 25.0, id_r_mm: 8.0 },
+            RevolvedStation { u_mm: 40.0, od_r_mm: 25.0, id_r_mm: 8.0 },
+            RevolvedStation { u_mm: 40.1, od_r_mm: 16.0, id_r_mm: 8.0 },
+            RevolvedStation { u_mm: 80.0, od_r_mm: 16.0, id_r_mm: 8.0 },
+        ],
+    }
+    let .Some(rev_vb) = VolumetricBlock3D.new_revolved(rev_spec, 32) else {
+        assert false
+        return
+    }
+    let frame = SetupFrame3D.new(rev_vb.raw_dims, default_rotation_for_axis("+Z"), 25.0)
+    let q = rev_vb.snapshot_query(frame)
+    // Hollow bore center must be air, thick wall at u=20mm (x=-20) r=15mm must be solid
+    assert !q.is_solid_at(-20.0, 0.0, 0.0)
+    assert q.is_solid_at(-20.0, 15.0, 0.0)
+    // Stepped-down section at u=60mm (x=+20) r=20mm must be air (od_r=16)
+    assert !q.is_solid_at(20.0, 20.0, 0.0)
+}
+
+test "workholding split audit catches split vise load path and prunes scrap" {
+    let vb = VolumetricBlock3D.new_with_max_axis(100.0, 60.0, 20.0, 32)
+    let frame = SetupFrame3D.new([100.0, 60.0, 20.0], default_rotation_for_axis("+Z"), 0.0)
+    let jaw = ViseJawClampSpec {
+        front_jaw_y: -30.0,
+        rear_jaw_y: 30.0,
+        z_bot: -20.0,
+        z_top: -12.0,
+        had_front_contact: true,
+        had_rear_contact: true,
+    }
+    // Before cutting: intact single component
+    let (pruned0, audit0) = vb.audit_and_prune_disconnected_scrap(frame, [], .Some(jaw), false)
+    assert pruned0 == 0
+    assert audit0.component_count == 1
+    assert audit0.load_path_intact
+
+    // Slot completely through Y=0 from X=-55 to X=+55, severing front (-Y) from rear (+Y)
+    vb.carve_capsule(frame, -55.0, 0.0, -22.0, 55.0, 0.0, -22.0, 6.0, .Flat, 30.0, TAG_MACHINED)
+    let (_, audit1) = vb.audit_and_prune_disconnected_scrap(frame, [[0.0, 20.0, -10.0]], .Some(jaw), false)
+    assert audit1.component_count == 2
+    assert !audit1.load_path_intact
+    assert audit1.jaws_on_different_components
+    assert !audit1.severed_jaw_clamped_blocks.is_empty()
+}
+
+test "extract_greedy_mesh generates valid watertight triangles and crease edges" {
+    let vb = VolumetricBlock3D.new_with_max_axis(40.0, 40.0, 20.0, 16)
+    let frame = SetupFrame3D.new([40.0, 40.0, 20.0], default_rotation_for_axis("+Z"), 0.0)
+    // Pure rectangular block merges to exactly 12 triangles (2 per face) and 12 edges
+    let mesh0 = vb.extract_greedy_mesh(frame)
+    assert mesh0.tri_count == 12
+    assert mesh0.edge_count == 12
+    let pos0 = decode_base64(mesh0.pos_f32_b64)
+    assert pos0.len() == 12 * 3 * 3 * 4
+    let tags0 = decode_base64(mesh0.tag_u8_b64)
+    assert tags0.len() == 12
+    assert tags0[0] == TAG_STOCK
+
+    // Carve a pocket and verify machined tags appear
+    vb.carve_disk(frame, 0.0, 0.0, 8.0, .Flat, -10.0, 1.0, TAG_MACHINED)
+    let mesh1 = vb.extract_greedy_mesh(frame)
+    assert mesh1.tri_count > 12
+    assert move_cut_tag("cycle_peck", "drill", "twist_drill") == TAG_HOLE
+    assert move_cut_tag("linear", "edge_break", "chamfer_mill") == TAG_CHAMFER
+    assert move_cut_tag("linear", "pocket", "flat_end_mill") == TAG_MACHINED
+}

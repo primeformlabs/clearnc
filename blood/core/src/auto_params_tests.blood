@@ -1,0 +1,410 @@
+/// Unit tests for ClearNC Intent-Only Auto-Parameters & Audit Trail engine.
+namespace clearnc_core.auto_params
+
+priv fn mk_mill_tool(
+    name: str,
+    ttype: str,
+    dia_mm: f64,
+    flutes: f64,
+    flute_len: f64,
+    reach: f64,
+    mat: str,
+) -> clearnc_core.ir.ToolDef {
+    let f: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    f.insert("type", .Ident(ttype.clone()))
+    f.insert("dia", .Qty(clearnc_core.units.Quantity.mm(dia_mm)))
+    if flutes > 0.0 { f.insert("flutes", .Qty(clearnc_core.units.Quantity.count(flutes))) }
+    if flute_len > 0.0 { f.insert("flute_len", .Qty(clearnc_core.units.Quantity.mm(flute_len))) }
+    if reach > 0.0 { f.insert("reach", .Qty(clearnc_core.units.Quantity.mm(reach))) }
+    if !mat.is_empty() { f.insert("material", .Ident(mat.clone())) }
+    f.insert("center_cutting", .Bool(true))
+    clearnc_core.ir.ToolDef { name: name.clone(), fields: move f }
+}
+
+test "intent-only SUS304 manifold milling populates all omitted cutting params and inherits rest_pocket state" {
+    let prog = clearnc_core.ir.ExpandedProgram.empty()
+    prog.name = "Intent_Only_SUS304_Manifold"
+    prog.flavor = "mill_3axis"
+    prog.material = "SUS304"
+
+    prog.tools.insert("face_63", mk_mill_tool("face_63", "face_mill", 63.0, 5.0, 0.0, 40.0, "indexable_carbide"))
+    prog.tools.insert("em_10", mk_mill_tool("em_10", "flat_end_mill", 10.0, 4.0, 22.0, 26.0, "coated_carbide"))
+    prog.tools.insert("em_4", mk_mill_tool("em_4", "flat_end_mill", 4.0, 4.0, 12.0, 14.0, "coated_carbide"))
+    prog.tools.insert("em_6_fin", mk_mill_tool("em_6_fin", "flat_end_mill", 6.0, 4.0, 14.0, 16.0, "coated_carbide"))
+    prog.tools.insert("drill_85", mk_mill_tool("drill_85", "twist_drill", 8.5, 2.0, 0.0, 35.0, "hss_co"))
+    prog.tools.insert("tm_m10", mk_mill_tool("tm_m10", "thread_mill", 7.5, 3.0, 16.0, 20.0, "coated_carbide"))
+
+    // Op 1: face_mill to_z: -0.5mm
+    let f1: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    f1.insert("tool", .Ident("face_63"))
+    f1.insert("to_z", .Qty(clearnc_core.units.Quantity.mm(-0.5)))
+
+    // Op 2: adaptive pocket main_cavity
+    let f2: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    f2.insert("tool", .Ident("em_10"))
+    f2.insert("boundary", .Ident("main_cavity"))
+    f2.insert("depth", .Qty(clearnc_core.units.Quantity.mm(6.0)))
+    f2.insert("strategy", .Ident("adaptive"))
+    f2.insert("leave_wall", .Qty(clearnc_core.units.Quantity.mm(0.25)))
+    f2.insert("leave_floor", .Qty(clearnc_core.units.Quantity.mm(0.0)))
+
+    // Op 3: rest_pocket main_cavity (omits from_tool, z_top, z_bottom, leave_wall, speed, feed, step_down)
+    let f3: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    f3.insert("tool", .Ident("em_4"))
+    f3.insert("boundary", .Ident("main_cavity"))
+
+    // Op 4: profile_inside main_cavity (omits z_top, z_bottom, speed, feed, lead_in)
+    let f4: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    f4.insert("tool", .Ident("em_6_fin"))
+    f4.insert("contour", .Ident("main_cavity"))
+
+    // Op 5: drill 11.5mm
+    let f5: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    f5.insert("tool", .Ident("drill_85"))
+    f5.insert("depth", .Qty(clearnc_core.units.Quantity.mm(11.5)))
+
+    // Op 6: thread_mill M10x1.5
+    let f6: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    f6.insert("tool", .Ident("tm_m10"))
+    f6.insert("spec", .Str("M10x1.5"))
+    f6.insert("depth", .Qty(clearnc_core.units.Quantity.mm(9.0)))
+
+    let ops: Vec<clearnc_core.ir.ExpandedOp> = [
+        clearnc_core.ir.ExpandedOp { kind: "face_mill", fields: move f1, step_index: 1, op_index: 1, span: clearnc_core.diagnostics.SourceSpan.new(58, 1) },
+        clearnc_core.ir.ExpandedOp { kind: "pocket", fields: move f2, step_index: 1, op_index: 2, span: clearnc_core.diagnostics.SourceSpan.new(62, 1) },
+        clearnc_core.ir.ExpandedOp { kind: "rest_pocket", fields: move f3, step_index: 1, op_index: 3, span: clearnc_core.diagnostics.SourceSpan.new(73, 1) },
+        clearnc_core.ir.ExpandedOp { kind: "profile_inside", fields: move f4, step_index: 1, op_index: 4, span: clearnc_core.diagnostics.SourceSpan.new(88, 1) },
+        clearnc_core.ir.ExpandedOp { kind: "drill", fields: move f5, step_index: 1, op_index: 5, span: clearnc_core.diagnostics.SourceSpan.new(97, 1) },
+        clearnc_core.ir.ExpandedOp { kind: "thread_mill", fields: move f6, step_index: 1, op_index: 6, span: clearnc_core.diagnostics.SourceSpan.new(98, 1) },
+    ]
+    let step = clearnc_core.ir.ExpandedStep { index: 1, title: "All Ops", ops: move ops }
+    let setup = clearnc_core.ir.ExpandedSetup { index: 1, title: "Op 1", steps: [move step] }
+    prog.setups = [move setup]
+
+    let derived = apply_auto_params(mut prog, .Some(clearnc_core.process_health.MachineEnvelope.default_mill()))
+    assert derived.len() == 6
+
+    // Check face_mill populated from_z, speed, feed, step_down, step_over, coolant
+    let op_face = prog.setups[0].steps[0].ops[0]
+    assert op_face.fields.contains("from_z")
+    assert op_face.fields.contains("speed")
+    assert op_face.fields.contains("feed")
+    assert op_face.fields.contains("step_down")
+    assert op_face.fields.contains("step_over")
+    assert op_face.fields.contains("coolant")
+
+    // Check pocket inherited live top Z (-0.5mm) and got adaptive entry + step_over
+    let op_pock = prog.setups[0].steps[0].ops[1]
+    assert op_pock.fields.get_view("z_top") is .Some(zt) && ((zt.as_f64() ?? 0.0) - (-0.5)).abs() < 1e-6
+    assert op_pock.fields.get_view("entry") is .Some(ev) && (ev.as_str() ?? "") == "helix"
+
+    // Check rest_pocket inherited from_tool = em_10, z_top = -0.5, z_bottom = -6.5, leave_wall = 0.25
+    let op_rest = prog.setups[0].steps[0].ops[2]
+    assert op_rest.fields.get_view("from_tool") is .Some(ft) && (ft.as_str() ?? "") == "em_10"
+    assert op_rest.fields.get_view("z_bottom") is .Some(zb) && ((zb.as_f64() ?? 0.0) - (-6.5)).abs() < 1e-6
+    assert op_rest.fields.get_view("leave_wall") is .Some(lw) && ((lw.as_f64() ?? 0.0) - 0.25).abs() < 1e-6
+
+    // Check profile_inside got tangent lead_in and inherited z_bottom
+    let op_prof = prog.setups[0].steps[0].ops[3]
+    assert op_prof.fields.get_view("lead_in") is .Some(li) && (li.as_str() ?? "") == "tangent"
+    assert op_prof.fields.contains("z_bottom")
+
+    // Check drill got peck for SUS304 and thread_mill got multi-pass schedule
+    let op_drill = prog.setups[0].steps[0].ops[4]
+    assert op_drill.fields.contains("peck")
+    let op_tm = prog.setups[0].steps[0].ops[5]
+    assert op_tm.fields.contains("passes")
+
+    // Verify attaching to ProcessHealthReport works cleanly
+    let health = clearnc_core.process_health.evaluate_process_health(
+        prog,
+        .Some(clearnc_core.process_health.MachineEnvelope.default_mill()),
+        .None,
+    )
+    attach_to_process_health(derived.view_of(), mut health)
+    assert health.ops.len() == 6
+    assert !health.ops[0].auto_derived.is_empty()
+    assert !health.ops[2].auto_derived.is_empty()
+}
+
+test "intent-only EN8 lathe shaft populates CSS, max_spindle, boring-bar L/D derating, thread schedule, and parting cap" {
+    let prog = clearnc_core.ir.ExpandedProgram.empty()
+    prog.name = "Intent_Only_EN8_Shaft"
+    prog.flavor = "lathe"
+    prog.material = "EN8"
+    prog.params.insert("face_allow", .Qty(clearnc_core.units.Quantity.mm(1.5)))
+    prog.stock.insert("dia", .Qty(clearnc_core.units.Quantity.dia(45.0)))
+    prog.stock.insert("stick_out", .Qty(clearnc_core.units.Quantity.mm(78.5)))
+
+    let t_od_r: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    t_od_r.insert("type", .Ident("od_turn"))
+    t_od_r.insert("nose_rad", .Qty(clearnc_core.units.Quantity.mm(0.8)))
+    prog.tools.insert("od_rough", clearnc_core.ir.ToolDef { name: "od_rough", fields: move t_od_r })
+
+    let t_od_f: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    t_od_f.insert("type", .Ident("od_turn"))
+    t_od_f.insert("nose_rad", .Qty(clearnc_core.units.Quantity.mm(0.4)))
+    prog.tools.insert("od_finish", clearnc_core.ir.ToolDef { name: "od_finish", fields: move t_od_f })
+
+    let t_bore: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    t_bore.insert("type", .Ident("id_bore"))
+    t_bore.insert("min_bore", .Qty(clearnc_core.units.Quantity.mm(13.0)))
+    t_bore.insert("max_reach", .Qty(clearnc_core.units.Quantity.mm(45.0)))
+    t_bore.insert("nose_rad", .Qty(clearnc_core.units.Quantity.mm(0.4)))
+    prog.tools.insert("bore_bar", clearnc_core.ir.ToolDef { name: "bore_bar", fields: move t_bore })
+
+    let t_thr: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    t_thr.insert("type", .Ident("od_thread"))
+    prog.tools.insert("od_thread", clearnc_core.ir.ToolDef { name: "od_thread", fields: move t_thr })
+
+    let t_cut: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    t_cut.insert("type", .Ident("part_off"))
+    t_cut.insert("width", .Qty(clearnc_core.units.Quantity.mm(3.0)))
+    prog.tools.insert("cutoff", clearnc_core.ir.ToolDef { name: "cutoff", fields: move t_cut })
+
+    let id_prof = clearnc_core.ir.EvaluatedProfile {
+        name: "id_bore_seat",
+        side: "id",
+        segments: [
+            clearnc_core.ir.EvaluatedProfileSeg { kind: "start", dia_mm: 18.0, z_mm: 0.0 },
+            clearnc_core.ir.EvaluatedProfileSeg { kind: "line", dia_mm: 18.0, z_mm: -40.0 },
+        ],
+    }
+    prog.profiles.insert("id_bore_seat", move id_prof)
+
+    let o1: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    o1.insert("tool", .Ident("od_rough"))
+    o1.insert("to_z", .Qty(clearnc_core.units.Quantity.mm(0.0)))
+
+    let o2: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    o2.insert("tool", .Ident("od_rough"))
+
+    let o3: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    o3.insert("tool", .Ident("od_finish"))
+
+    let o4: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    o4.insert("tool", .Ident("od_thread"))
+    o4.insert("side", .Ident("od"))
+    o4.insert("spec", .Str("M24x1.5"))
+
+    let o5: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    o5.insert("tool", .Ident("bore_bar"))
+    o5.insert("profile", .Ident("id_bore_seat"))
+
+    let o6: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    o6.insert("tool", .Ident("cutoff"))
+    o6.insert("at_z", .Qty(clearnc_core.units.Quantity.mm(-65.0)))
+    o6.insert("to_dia", .Qty(clearnc_core.units.Quantity.dia(0.0)))
+
+    let ops: Vec<clearnc_core.ir.ExpandedOp> = [
+        clearnc_core.ir.ExpandedOp { kind: "face", fields: move o1, step_index: 1, op_index: 1, span: clearnc_core.diagnostics.SourceSpan.new(76, 1) },
+        clearnc_core.ir.ExpandedOp { kind: "turn_rough", fields: move o2, step_index: 1, op_index: 2, span: clearnc_core.diagnostics.SourceSpan.new(80, 1) },
+        clearnc_core.ir.ExpandedOp { kind: "turn_finish", fields: move o3, step_index: 1, op_index: 3, span: clearnc_core.diagnostics.SourceSpan.new(81, 1) },
+        clearnc_core.ir.ExpandedOp { kind: "thread", fields: move o4, step_index: 1, op_index: 4, span: clearnc_core.diagnostics.SourceSpan.new(86, 1) },
+        clearnc_core.ir.ExpandedOp { kind: "bore_rough", fields: move o5, step_index: 1, op_index: 5, span: clearnc_core.diagnostics.SourceSpan.new(92, 1) },
+        clearnc_core.ir.ExpandedOp { kind: "part_off", fields: move o6, step_index: 1, op_index: 6, span: clearnc_core.diagnostics.SourceSpan.new(97, 1) },
+    ]
+    let step = clearnc_core.ir.ExpandedStep { index: 1, title: "Turn Shaft", ops: move ops }
+    let setup = clearnc_core.ir.ExpandedSetup { index: 1, title: "Op 1", steps: [move step] }
+    prog.setups = [move setup]
+
+    let derived = apply_auto_params(mut prog, .Some(clearnc_core.process_health.MachineEnvelope.default_lathe()))
+    assert derived.len() == 6
+
+    // Setup safety receives safe auto max_spindle clamp
+    assert prog.setups[0].safety.contains("max_spindle")
+
+    // face tracked face_allow = 1.5mm
+    let op_face = prog.setups[0].steps[0].ops[0]
+    assert op_face.fields.get_view("from_z") is .Some(fz) && ((fz.as_f64() ?? 0.0) - 1.5).abs() < 1e-6
+
+    // turn_rough received CSS speed, feed, doc, leave_dia, leave_z
+    let op_tr = prog.setups[0].steps[0].ops[1]
+    assert op_tr.fields.get_view("speed") is .Some(sp) && (sp.as_qty() ?? clearnc_core.units.Quantity.rpm(0.0)).dimension == .SurfaceSpeed
+    assert op_tr.fields.contains("leave_dia") && op_tr.fields.contains("leave_z")
+
+    // thread M24x1.5 received full schedule
+    let op_th = prog.setups[0].steps[0].ops[3]
+    assert op_th.fields.get_view("infeed") is .Some(inf) && (inf.as_str() ?? "") == "flank_29deg"
+    assert op_th.fields.contains("first_pass")
+    assert op_th.fields.contains("spring_passes")
+    assert op_th.fields.contains("run_in")
+
+    // bore_rough derated DOC below turn_rough DOC due to boring bar L/D > 3
+    let tr_doc = match op_tr.fields.get_view("doc") { .Some(v) => v.as_f64() ?? 2.0, .None => 2.0 }
+    let br_doc = match prog.setups[0].steps[0].ops[4].fields.get_view("doc") { .Some(v) => v.as_f64() ?? 2.0, .None => 2.0 }
+    assert br_doc < tr_doc
+
+    // part_off got tight max_rpm_cap and slow_feed_below
+    assert derived[5].max_rpm_cap is .Some(cap) && cap <= 1500.0
+    assert prog.setups[0].steps[0].ops[5].fields.contains("slow_feed_below")
+}
+
+test "auto_params never overrides explicit user parameters" {
+    let prog = clearnc_core.ir.ExpandedProgram.empty()
+    prog.flavor = "mill_3axis"
+    prog.material = "6061-T6"
+    prog.tools.insert("em10", mk_mill_tool("em10", "flat_end_mill", 10.0, 3.0, 22.0, 25.0, "carbide"))
+
+    let f: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    f.insert("tool", .Ident("em10"))
+    f.insert("speed", .Qty(clearnc_core.units.Quantity.rpm(7777.0)))
+    f.insert("feed", .Qty(clearnc_core.units.Quantity.mm_min(1234.0)))
+    f.insert("step_down", .Qty(clearnc_core.units.Quantity.mm(2.75)))
+    let op = clearnc_core.ir.ExpandedOp { kind: "pocket", fields: move f, step_index: 1, op_index: 1 }
+    let step = clearnc_core.ir.ExpandedStep { index: 1, title: "Explicit", ops: [move op] }
+    let setup = clearnc_core.ir.ExpandedSetup { index: 1, title: "Op1", steps: [move step] }
+    prog.setups = [move setup]
+
+    let derived = apply_auto_params(mut prog, .None)
+    assert derived.is_empty()
+    let got = prog.setups[0].steps[0].ops[0]
+    assert got.fields.get_view("speed") is .Some(s) && ((s.as_f64() ?? 0.0) - 7777.0).abs() < 1e-6
+    assert got.fields.get_view("feed") is .Some(fd) && ((fd.as_f64() ?? 0.0) - 1234.0).abs() < 1e-6
+    assert got.fields.get_view("step_down") is .Some(sd) && ((sd.as_f64() ?? 0.0) - 2.75).abs() < 1e-6
+}
+
+test "audit_program_defaults classifies explicit diffs and emits boilerplate suggestion" {
+    let prog = clearnc_core.ir.ExpandedProgram.empty()
+    prog.flavor = "mill_3axis"
+    prog.material = "6061-T6"
+    prog.tools.insert("em10", mk_mill_tool("em10", "flat_end_mill", 10.0, 3.0, 22.0, 25.0, "carbide"))
+
+    let ops: Vec<clearnc_core.ir.ExpandedOp> = []
+    for i in 1..=3u64 {
+        let f: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+        f.insert("tool", .Ident("em10"))
+        f.insert("speed", .Qty(clearnc_core.units.Quantity.rpm(3000.0)))
+        f.insert("feed", .Qty(clearnc_core.units.Quantity.mm_min(500.0)))
+        f.insert("step_down", .Qty(clearnc_core.units.Quantity.mm(2.0)))
+        ops.push(clearnc_core.ir.ExpandedOp {
+            kind: "pocket",
+            fields: move f,
+            step_index: 1,
+            op_index: i,
+            span: clearnc_core.diagnostics.SourceSpan.new(10 + i, 1),
+        })
+    }
+    let step = clearnc_core.ir.ExpandedStep { index: 1, title: "Repeated", ops: move ops }
+    let setup = clearnc_core.ir.ExpandedSetup { index: 1, title: "Op1", steps: [move step] }
+    prog.setups = [move setup]
+
+    let audit = audit_program_defaults(prog, .None)
+    assert audit.total_ops == 3
+    assert audit.conservative_count > 0
+    assert audit.step_suggestions.len() == 1
+    assert audit.step_suggestions[0].repeat_count == 3
+}
+
+test "annotate_motion_plan writes auto_summary and caps max_rpm on matching moves" {
+    let ao = AutoDerivedOp {
+        setup_index: 1,
+        setup_title: "Op1",
+        step_index: 1,
+        step_title: "Part Off",
+        op_index: 1,
+        op_kind: "part_off",
+        tool_name: "cutoff",
+        source_line: 97,
+        summary: "AUTO: VC120 F0.08 G50S1200",
+        max_rpm_cap: .Some(1200.0),
+    }
+    let mv = clearnc_core.ir.Move {
+        kind: "spindle",
+        step_index: 1,
+        source_line: 97,
+        max_rpm: .Some(2500.0),
+    }
+    let su = clearnc_core.ir.SetupMotion { index: 1, title: "Op1", moves: [move mv] }
+    let plan = clearnc_core.ir.MotionPlan { setups: [move su] }
+
+    annotate_motion_plan([move ao], mut plan)
+    let m0 = plan.setups[0].moves[0]
+    assert m0.max_rpm is .Some(r) && (r - 1200.0).abs() < 1e-6
+    assert m0.meta.extra_str.get_view("auto_summary") is .Some(s) && s == "AUTO: VC120 F0.08 G50S1200"
+}
+
+test "end-to-end DSL parse_and_expand -> apply_auto_params -> evaluate_process_health on intent-only Mill3 SUS304" {
+    let src = """
+clearnc v1
+program "Intent_Manifold_Test" {
+  flavor: mill_3axis
+  units: metric
+  material: "SUS304" (170 HB)
+}
+stock { form: block, size: (140mm, 100mm, 22mm) }
+tools {
+  tool face_63 { pocket: 1, type: face_mill, dia: 63mm, flutes: 5, reach: 40mm, max_step_over: 70%, material: indexable_carbide }
+  tool em_10 { pocket: 2, type: flat_end_mill, dia: 10mm, flutes: 4, flute_len: 22mm, reach: 26mm, center_cutting: true, material: coated_carbide }
+  tool em_4 { pocket: 3, type: flat_end_mill, dia: 4mm, flutes: 4, flute_len: 12mm, reach: 14mm, center_cutting: true, material: coated_carbide }
+  tool drill_85 { pocket: 4, type: twist_drill, dia: 8.5mm, max_depth: 25mm, material: hss_co }
+}
+contour main_cavity { rect center: (-18mm, 0mm), size: (64mm, 50mm), corner_rad: 3.5mm }
+setup "Op 1" (axis: +Z) {
+  workholding { type: vise, grip_z: 8mm, jaw_top_z: -14mm }
+  datum { work_offset: "G54", x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+  safety { retract_z: 30mm, clearance_z: 3mm, cut_direction: climb }
+  step "Face" { face_mill { tool: face_63, to_z: -0.5mm } }
+  step "Pocket" { pocket { tool: em_10, boundary: main_cavity, depth: 6.0mm, strategy: adaptive, leave_wall: 0.25mm, leave_floor: 0.0mm } }
+  step "Rest" { rest_pocket { tool: em_4, boundary: main_cavity } }
+  step "Drill" { drill { tool: drill_85, at: [(36mm, -20mm)], depth: 11.5mm } }
+}
+"""
+    let (prog_opt, rep) = clearnc_core.expander.parse_and_expand(src)
+    assert rep.ok()
+    let .Some(prog) = prog_opt else { assert false; return }
+    let derived = apply_auto_params(mut prog, .Some(clearnc_core.process_health.MachineEnvelope.default_mill()))
+    assert derived.len() == 4
+    let health = clearnc_core.process_health.evaluate_process_health(prog, .Some(clearnc_core.process_health.MachineEnvelope.default_mill()), .None)
+    attach_to_process_health(derived.view_of(), mut health)
+    assert health.ops.len() == 4
+    assert health.ops[2].op_kind == "rest_pocket"
+    assert !health.ops[2].auto_derived.is_empty()
+}
+
+test "end-to-end DSL parse_and_expand -> apply_auto_params -> evaluate_process_health on intent-only Lathe EN8" {
+    let src = """
+clearnc v1
+program "Intent_Shaft_Test" {
+  flavor: lathe
+  units: metric
+  material: "EN8" (180 HB)
+}
+params { bar_dia = 45mm, part_len = 65mm, face_allow = 1.5mm }
+stock { form: round_bar, dia: bar_dia, stick_out: part_len + face_allow + 12mm }
+tools {
+  tool od_rough { type: od_turn, insert: "CNMG120408", hand: right, nose_rad: 0.8mm, approach: 95deg }
+  tool od_finish { type: od_turn, insert: "VNMG160404", hand: right, nose_rad: 0.4mm, approach: 93deg }
+  tool od_thread { type: od_thread, form: "ISO_60", pitch_range: 1.0mm..3.0mm }
+  tool cutoff { type: part_off, width: 3.0mm, max_dia: 50mm }
+}
+profile od_shaft (side: od) {
+  start dia 0mm, z 0mm
+  line dia 24mm, z 0mm
+  line dia 24mm, z -24mm
+  line dia 42mm, z -65mm
+}
+setup "Op 1" {
+  workholding { chuck: hard_3jaw, grip_len: 25mm, jaw_face_z: -75mm }
+  datum { z_zero: finished_front_face }
+  safety { safe_index: (dia 180mm, z 50mm), clearance_rad: 2mm, clearance_z: 2mm }
+  step "Face" { face { tool: od_rough, to_z: 0mm } }
+  step "Turn" {
+    turn_rough { tool: od_rough, profile: od_shaft }
+    turn_finish { tool: od_finish, profile: od_shaft }
+  }
+  step "Thread & Part" {
+    thread { tool: od_thread, side: od, spec: "M24x1.5", z_start: -1.5mm, z_end: -21mm }
+    part_off { tool: cutoff, at_z: -part_len, to_dia: dia 0mm }
+  }
+}
+"""
+    let (prog_opt, rep) = clearnc_core.expander.parse_and_expand(src)
+    assert rep.ok()
+    let .Some(prog) = prog_opt else { assert false; return }
+    let derived = apply_auto_params(mut prog, .Some(clearnc_core.process_health.MachineEnvelope.default_lathe()))
+    assert derived.len() == 5
+    assert prog.setups[0].safety.contains("max_spindle")
+    let health = clearnc_core.process_health.evaluate_process_health(prog, .Some(clearnc_core.process_health.MachineEnvelope.default_lathe()), .None)
+    assert health.ops.len() == 5
+}

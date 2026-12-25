@@ -1,0 +1,522 @@
+namespace clearnc_core.certify
+
+test "exact-integer safety gate certifies clean Haas Mill3 program with M83/M84 air blast and rigid tap" {
+    let nc = """
+%
+O1001 (CLEAN HAAS DEMO)
+G21 G17 G40 G49 G80 G90 G94
+G54
+G53 G00 Z0.
+T01 M06 (DRILL 6.8)
+S1400 M03
+M83
+G00 X0. Y0.
+G43 H01 Z35.
+G99 G83 Z-18. R2. Q4. F140.
+G80
+M84
+M05
+G53 G00 Z0.
+T02 M06 (TAP M8)
+S450 M03
+M08
+G00 X0. Y0.
+G43 H02 Z35.
+G99 G84 Z-12. R2. F562.5
+G80
+M09
+M05
+G53 G00 Z0.
+M30
+%
+"""
+    let env = Mill3SafetyEnv { dialect: .HaasNgc, retract_z_um: 35_000 }
+    let v = verify_mill3_safety_gate(nc, env)
+    assert v.certified && v.rejection.is_none()
+    let rep = certify_mill3_to_report(nc, env)
+    assert rep.ok()
+}
+
+test "fail-closed whitelist rejects unrecognized G and M codes" {
+    let bad_g = """
+O1002
+G21 G17 G40 G49 G80 G90
+G54
+G999 X10.
+M30
+"""
+    let v1 = verify_mill3_safety_gate(bad_g, Mill3SafetyEnv {})
+    assert !v1.certified
+    assert v1.rejection is .Some(r) && r.code == "UNRECOGNIZED_COMMAND(G999)"
+
+    let bad_m = """
+O1003
+G21 G17 G40 G49 G80 G90
+M777
+M30
+"""
+    let v2 = verify_mill3_safety_gate(bad_m, Mill3SafetyEnv {})
+    assert !v2.certified
+    assert v2.rejection is .Some(r) && r.code == "UNRECOGNIZED_COMMAND(M777)"
+
+    // G187 is allowed on HaasNgc, forbidden on FanucIso!
+    let g187_nc = """
+O1004
+G21 G17 G40 G49 G80 G90
+G187 P2
+G187
+M30
+"""
+    assert verify_mill3_safety_gate(g187_nc, Mill3SafetyEnv { dialect: .HaasNgc }).certified
+    let v3 = verify_mill3_safety_gate(g187_nc, Mill3SafetyEnv { dialect: .FanucIso })
+    assert !v3.certified
+    assert v3.rejection is .Some(r) && r.code == "DIALECT_COMMAND_FORBIDDEN(G187)"
+}
+
+test "defect injection: cut without G43 or M03/S>0 rejected" {
+    let no_g43 = """
+O1005
+G21 G17 G40 G49 G80 G90
+G54
+G91 G28 Z0.
+G90
+T01 M06
+S6000 M03
+G00 X10. Y10. Z10.
+G01 Z-2. F300.
+M05
+M30
+"""
+    let v1 = verify_mill3_safety_gate(no_g43, Mill3SafetyEnv {})
+    assert !v1.certified
+    assert v1.rejection is .Some(r) && r.code == "CUTTING_WITHOUT_G43_TLC"
+
+    let no_spindle = """
+O1006
+G21 G17 G40 G49 G80 G90
+G54
+G91 G28 Z0.
+G90
+T01 M06
+G00 X10. Y10.
+G43 H01 Z10.
+G01 Z-2. F300.
+M30
+"""
+    let v2 = verify_mill3_safety_gate(no_spindle, Mill3SafetyEnv {})
+    assert !v2.certified
+    assert v2.rejection is .Some(r) && r.code == "CUTTING_WITH_SPINDLE_STOPPED"
+}
+
+test "defect injection: swept 3D rapid into clamp keep-out, rapid plunge into uncut stock, and travel bounds" {
+    let clamp = KeepOutBoxUm.from_center_size_mm("left_strap", -85.0, 0.0, 30.0, 40.0, 0.0, 18.0)
+    let env = Mill3SafetyEnv {
+        retract_z_um: 35_000,
+        clearance_z_um: 2_000,
+        keep_outs: [clamp],
+    }
+
+    // Rapid from (-120, 0, 10) across (-85, 0, 10) directly through clamp z=[0..18]!
+    let hit_clamp = """
+O1007
+G21 G17 G40 G49 G80 G90
+G54
+G91 G28 Z0.
+G90
+T01 M06
+S4000 M03
+G00 X-120. Y0.
+G43 H01 Z10.
+G00 X-50. Y0.
+M05
+M30
+"""
+    let v1 = verify_mill3_safety_gate(hit_clamp, env)
+    assert !v1.certified
+    assert v1.rejection is .Some(r) && r.code == "RAPID_INTO_KEEPOUT_BOX(left_strap)"
+
+    // Rapid plunge to Z=-1mm into uncut stock (Z=0 + 0.5mm margin) rejected!
+    let plunge_stock = """
+O1008
+G21 G17 G40 G49 G80 G90
+G54
+G91 G28 Z0.
+G90
+T01 M06
+S4000 M03
+G00 X0. Y0.
+G43 H01 Z20.
+G00 Z-1.
+M05
+M30
+"""
+    let v2 = verify_mill3_safety_gate(plunge_stock, Mill3SafetyEnv {})
+    assert !v2.certified
+    assert v2.rejection is .Some(r) && r.code == "RAPID_PLUNGE_INTO_UNCUT_STOCK"
+
+    // Exceeding X travel limit (X=600mm > 500mm) rejected!
+    let oob = """
+O1009
+G21 G17 G40 G49 G80 G90
+G54
+G91 G28 Z0.
+G90
+T01 M06
+S4000 M03
+G00 X600. Y0.
+M05
+M30
+"""
+    let v3 = verify_mill3_safety_gate(oob, Mill3SafetyEnv {})
+    assert !v3.certified
+    assert v3.rejection is .Some(r) && r.code == "AXIS_TRAVEL_LIMIT_EXCEEDED"
+}
+
+test "defect injection: tap without prior drill, spindle on at M06/M30, and inconsistent arc" {
+    let tap_no_drill = """
+O1010
+G21 G17 G40 G49 G80 G90
+G54
+G91 G28 Z0.
+G90
+T01 M06
+S450 M03
+G00 X20. Y20.
+G43 H01 Z20.
+G99 G84 Z-10. R2. F450.
+G80
+M05
+M30
+"""
+    let v1 = verify_mill3_safety_gate(tap_no_drill, Mill3SafetyEnv {})
+    assert !v1.certified
+    assert v1.rejection is .Some(r) && r.code == "TAP_WITHOUT_PRIOR_DRILL"
+
+    let bad_arc = """
+O1011
+G21 G17 G40 G49 G80 G90
+G54
+G91 G28 Z0.
+G90
+T01 M06
+S6000 M03
+G00 X0. Y0.
+G43 H01 Z10.
+G01 Z-2. F300.
+G02 X10. Y0. I2. J0.
+M05
+M30
+"""
+    let v2 = verify_mill3_safety_gate(bad_arc, Mill3SafetyEnv {})
+    assert !v2.certified
+    assert v2.rejection is .Some(r) && r.code == "ARC_GEOMETRY_INCONSISTENT"
+
+    let spindle_at_m06 = """
+O1012
+G21 G17 G40 G49 G80 G90
+G54
+G91 G28 Z0.
+G90
+T01 M06
+S6000 M03
+G91 G28 Z0.
+G90
+T02 M06
+M05
+M30
+"""
+    let v3 = verify_mill3_safety_gate(spindle_at_m06, Mill3SafetyEnv {})
+    assert !v3.certified
+    assert v3.rejection is .Some(r) && r.code == "SPINDLE_RUNNING_AT_TOOL_CHANGE"
+
+    let spindle_at_m30 = """
+O1013
+G21 G17 G40 G49 G80 G90
+G54
+G91 G28 Z0.
+G90
+T01 M06
+S6000 M03
+M30
+"""
+    let v4 = verify_mill3_safety_gate(spindle_at_m30, Mill3SafetyEnv {})
+    assert !v4.certified
+    assert v4.rejection is .Some(r) && r.code == "SPINDLE_RUNNING_AT_PROGRAM_END"
+}
+
+test "Lathe exact-integer gate enforces G50 CSS clamp, G97 threading, and safe turret index" {
+    let good_lathe = """
+O2001
+G21 G18 G40 G80 G99
+G50 S3000
+T0101
+G96 S180 M03
+G00 X52. Z2.
+G01 X0. F0.2
+G00 X120. Z50.
+G97 S1200
+G92 X28.5 Z-25. F1.5
+G00 X120. Z50.
+M05
+M30
+"""
+    assert verify_lathe_safety_gate(good_lathe, LatheSafetyEnv {}).certified
+
+    // G96 without G50 rejected fail-closed
+    let no_g50 = """
+O2002
+G21 G18 G40
+T0101
+G96 S180 M03
+M05
+M30
+"""
+    let v1 = verify_lathe_safety_gate(no_g50, LatheSafetyEnv {})
+    assert !v1.certified && v1.rejection is .Some(r) && r.code == "CSS_G96_WITHOUT_G50_CLAMP"
+
+    // Threading G92 inside G96 CSS rejected
+    let thread_in_css = """
+O2003
+G21 G18 G40
+G50 S3000
+T0101
+G96 S180 M03
+G92 X28. Z-20. F1.5
+M05
+M30
+"""
+    let v2 = verify_lathe_safety_gate(thread_in_css, LatheSafetyEnv {})
+    assert !v2.certified && v2.rejection is .Some(r) && r.code == "SYNC_THREADING_IN_CSS_G96"
+}
+
+test "Mill5 exact-integer gate enforces trunnion_ab kinematic mask, Haas G254 DWO, and M83/M84 air blast" {
+    let good_tr160 = """
+%
+O5001 (HAAS VF-TR160-2 TRUNNION AB)
+G21 G17 G40 G49 G80 G90 G94
+G54
+G53 G00 Z0.
+T01 M06
+S8000 M03
+M83
+G00 A45. B90.
+G254
+G00 X0. Y0.
+G43 H01 Z25.
+G01 Z-5. F800.
+G00 Z25.
+G255
+M84
+M05
+G53 G00 Z0.
+M30
+%
+"""
+    assert verify_mill5_safety_gate(good_tr160, Mill5SafetyEnv.haas_trunnion_ab()).certified
+
+    // C-axis word forbidden on trunnion_ab!
+    let bad_c = """
+O5002
+G21 G17 G90
+G53 G00 Z0.
+G00 C90.
+M30
+"""
+    let v1 = verify_mill5_safety_gate(bad_c, Mill5SafetyEnv.haas_trunnion_ab())
+    assert !v1.certified && v1.rejection is .Some(r) && r.code == "FORBIDDEN_ROTARY_AXIS(C)"
+
+    // Missing M84 before M30 rejected!
+    let leaked_air = """
+O5003
+G21 G17 G90
+G53 G00 Z0.
+T01 M06
+S6000 M03
+M83
+M05
+G53 G00 Z0.
+M30
+"""
+    let v2 = verify_mill5_safety_gate(leaked_air, Mill5SafetyEnv.haas_trunnion_ab())
+    assert !v2.certified && v2.rejection is .Some(r) && r.code == "HAAS_AIR_ACTIVE_AT_M06_OR_END"
+}
+
+test "MillTurn exact-integer gate enforces Mazak M200/M202 mode and spindle mutex" {
+    let good_mt = """
+O6001
+G21 G18 G40 G80
+G50 S4000
+M202
+G96 S200 M03
+G00 X60. Z2.
+G01 X0. F0.2
+G00 X150. Z50.
+M05
+M200
+G97
+M203 S3000
+G68.2 X0. Y0. Z0. I0. J90. K0.
+G01 X10. F500.
+G69
+M205
+M202
+M30
+"""
+    assert verify_millturn_safety_gate(good_mt, MillTurnSafetyEnv {}).certified
+
+    // Live spindle M203 in turning mode rejected!
+    let bad_live = """
+O6002
+G21 G18 G40
+M202
+M203 S2000
+M205
+M30
+"""
+    let v1 = verify_millturn_safety_gate(bad_live, MillTurnSafetyEnv {})
+    assert !v1.certified && v1.rejection is .Some(r) && r.code == "LIVE_SPINDLE_IN_TURNING_MODE"
+
+    // G96 CSS in C-axis mill mode rejected!
+    let bad_css = """
+O6003
+G21 G17 G40
+G50 S4000
+M200
+G96 S200
+M30
+"""
+    let v2 = verify_millturn_safety_gate(bad_css, MillTurnSafetyEnv {})
+    assert !v2.certified && v2.rejection is .Some(r) && r.code == "CSS_G96_IN_CAXIS_MILL_MODE"
+}
+
+test "pure vertical upward rapid retract from vise_z_um passes while downward rapid into vise_z_um fails" {
+    let env = Mill3SafetyEnv { vise_z_um: -20_000, clearance_z_um: 2_000 }
+    let good_up = """
+O7001
+G21 G17 G40 G49 G80 G90
+G54
+G91 G28 Z0.
+G90
+T01 M06
+S6000 M03
+G00 X0. Y0.
+G43 H01 Z10.
+G01 Z-20. F300.
+G00 Z30.
+M05
+M30
+"""
+    assert verify_mill3_safety_gate(good_up, env).certified
+
+    let bad_down = """
+O7002
+G21 G17 G40 G49 G80 G90
+G54
+G91 G28 Z0.
+G90
+T01 M06
+S6000 M03
+G00 X0. Y0.
+G43 H01 Z10.
+G00 Z-21.
+M05
+M30
+"""
+    let v = verify_mill3_safety_gate(bad_down, env)
+    assert !v.certified && v.rejection is .Some(r) && r.code == "RAPID_INTO_VISE_FLOOR"
+}
+
+test "Siemens 828D/840D, Okuma OSP, and Brother Speedio dialects certify cleanly" {
+    let siemens_lathe = """
+%_N_TEST_S1_MPF
+G18 G40 G90 G71 G95 DIAMON
+G54
+G00 X180. Z50.
+T1 D1
+G96 S180 M3 LIMS=2500
+G00 X45. Z2.
+G01 X0. F0.2
+G03 X24. Z-2. CR=1.5
+G00 X180. Z50.
+G97 S1000
+G33 Z-20. K1.5
+M05
+SUPA G00 X300. Z300. D0
+M30
+"""
+    assert verify_lathe_safety_gate(siemens_lathe, LatheSafetyEnv {}).certified
+
+    let okuma_lathe = """
+$$TEST_S1.MIN%
+G140
+G18 G40 G90 G95
+G50 S2500
+G00 X180. Z50.
+T010101
+G96 S180 M03
+G00 X45. Z2.
+G01 X0. F0.2
+G00 X180. Z50.
+G97 S1000
+G71 X22.16 Z-23. B60. D0.56 U0.05 H1.84 F1.5 M32 M73
+M05
+M02
+"""
+    assert verify_lathe_safety_gate(okuma_lathe, LatheSafetyEnv {}).certified
+
+    let brother_m3 = """
+O7003
+G00 G17 G21 G40 G49 G80 G90 G94
+M298 L0
+G54
+G91 G28 Z0.
+G90
+T01 M06
+S6000 M03
+G00 X0. Y0.
+G43 H01 Z10.
+G01 Z-2. F400.
+G00 Z10.
+M05
+M30
+"""
+    assert verify_mill3_safety_gate(brother_m3, Mill3SafetyEnv {}).certified
+
+    let okuma_m3 = """
+$$OKUMA_M3.MIN%
+G17 G40 G80 G90
+G15 H1
+G30 P1
+T01 M06
+S4000 M03
+G00 X0. Y0.
+G56 H01 Z20.
+G01 Z-2. F400.
+G00 Z20.
+M05
+M02
+"""
+    assert verify_mill3_safety_gate(okuma_m3, Mill3SafetyEnv { dialect: .OkumaOsp }).certified
+
+    let siemens_m5 = """
+G17 G40 G90 G71 G94 G54
+TRAFOOF
+CYCLE800()
+SUPA G00 Z0. D0
+T1 M06
+D1
+S8000 M03
+G00 X0. Y0. Z25.
+CYCLE81(2., 0., 2., -2.5, )
+CYCLE83(2., 0., 2., -16., , , 5., 0., 0., 0., 1., 1)
+SUPA G00 Z0.
+CYCLE800(1,"",0,27,0.,-38.,-24.,0.,0.,90.,0,0,0,1)
+G01 Z-5. F800.
+SUPA G00 Z0.
+CYCLE800()
+M05
+SUPA G00 Z0. D0
+M30
+"""
+    assert verify_mill5_safety_gate(siemens_m5, Mill5SafetyEnv { dialect: .Siemens840d }).certified
+}

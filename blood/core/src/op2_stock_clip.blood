@@ -1,0 +1,269 @@
+/// Stock-Aware Op 2 Air-Cut Clipping Engine for 3-Axis Milling.
+/// Carries machined top facing removal and 2D swept-circle cleared cavities from Setup 1
+/// (`from_setup`) across 180-degree flips and same-side reclamps into Op 2+, trimming
+/// pure-air facing passes and pocket Z-levels already cleared by Op 1.
+namespace clearnc_core.op2_stock_clip
+
+pub const MILL_XY_SAFETY_MARGIN_MM: f64 = 0.25
+pub const MILL_Z_COVER_TOL_MM: f64 = 0.02
+
+/// Machined stock state recorded at the completion of a 3-axis milling setup.
+@derive(Eq, Show)
+pub struct Mill3SetupStockState {
+    pub setup_index: u64,
+    pub orientation: str,
+    pub local_stock_z: f64,
+    pub z_zero_mode: str,
+    pub removed_top_alw: f64,
+    pub faced_to_z: Option<f64> = .None,
+    pub cleared_records: Vec<clearnc_core.rest_stock2d.ClearedRecord> = [],
+}
+
+/// Transformed prior-setup stock carryover in Op 2's local coordinate frame.
+@derive(Eq, Show)
+pub struct Mill3Op2StockClip {
+    pub from_setup: u64,
+    pub carried_top_z: Option<f64> = .None,
+    pub cleared_records: Vec<clearnc_core.rest_stock2d.ClearedRecord> = [],
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch >= 'A' && ch <= 'Z' {
+            b.push_byte(ch + 32)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Normalizes a setup workholding `flip` label into canonical flip mode names.
+pub fn normalize_flip_mode(raw: str) -> str {
+    match ascii_lower(raw.trim()) {
+        "180deg_about_x" | "flip_x" | "about_x" | "flip_front_to_back" | "front_to_back" => "flip_front_to_back",
+        "180deg_about_y" | "flip_y" | "about_y" | "flip_left_to_right" | "left_to_right" => "flip_left_to_right",
+        "turn_90_cw" | "rotate_90_cw" => "turn_90_cw",
+        "turn_90_ccw" | "rotate_90_ccw" => "turn_90_ccw",
+        "turn_180" | "rotate_180" => "turn_180",
+        "none" | "same" => "none",
+        _ => "flip_front_to_back",
+    }
+}
+
+/// Transforms an `(x, y)` point across a canonical setup flip/rotation mode.
+pub fn transform_xy_for_flip(x: f64, y: f64, flip_mode: str) -> (f64, f64) {
+    match normalize_flip_mode(flip_mode) {
+        "flip_front_to_back" => (x, -y),
+        "flip_left_to_right" => (-x, y),
+        "turn_90_cw" => (y, -x),
+        "turn_90_ccw" => (-y, x),
+        "turn_180" => (-x, -y),
+        _ => (x, y),
+    }
+}
+
+/// Transforms a `ClearedShape` into Op 2's XY frame according to `flip_mode`.
+pub fn transform_cleared_shape_xy(
+    shape: clearnc_core.rest_stock2d.ClearedShape,
+    flip_mode: str,
+) -> clearnc_core.rest_stock2d.ClearedShape {
+    match shape {
+        .Disk { cx, cy, r } => {
+            let p = transform_xy_for_flip(cx, cy, flip_mode)
+            .Disk { cx: p.0, cy: p.1, r }
+        }
+        .Capsule { ax, ay, bx, by, r } => {
+            let pa = transform_xy_for_flip(ax, ay, flip_mode)
+            let pb = transform_xy_for_flip(bx, by, flip_mode)
+            .Capsule { ax: pa.0, ay: pa.1, bx: pb.0, by: pb.1, r }
+        }
+        .ArcCapsule { cx, cy, r_arc, a0, sweep, r } => {
+            let pc = transform_xy_for_flip(cx, cy, flip_mode)
+            let norm = normalize_flip_mode(flip_mode)
+            let (na0, nsw) = match norm {
+                "flip_front_to_back" => (-a0, -sweep),
+                "flip_left_to_right" => (std.f64.PI - a0, -sweep),
+                "turn_90_cw" => (a0 - std.f64.HALF_PI, sweep),
+                "turn_90_ccw" => (a0 + std.f64.HALF_PI, sweep),
+                "turn_180" => (a0 + std.f64.PI, sweep),
+                _ => (a0, sweep),
+            }
+            .ArcCapsule { cx: pc.0, cy: pc.1, r_arc, a0: na0, sweep: nsw, r }
+        }
+    }
+}
+
+priv fn q_opt(fields: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<f64> {
+    if fields.get_view(key) is .Some(v) {
+        return v.as_f64()
+    }
+    .None
+}
+
+priv fn str_opt(fields: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<str> {
+    if fields.get_view(key) is .Some(v) {
+        return v.as_str()
+    }
+    .None
+}
+
+priv fn is_opposite_z(o1: str, o2: str) -> bool {
+    (o1 == "+Z" && o2 == "-Z") || (o1 == "-Z" && o2 == "+Z")
+}
+
+priv fn is_finished_face_datum(z_zero: str) -> bool {
+    z_zero.contains("finished") || z_zero == "top" || z_zero == "top_of_part" || z_zero == "part_top"
+}
+
+/// Builds the conservative Op 2 milling stock-clip context from prior setup state.
+/// Returns `.None` for Setup 1 or when Z-datum carryover cannot be proven unambiguously.
+pub fn clip_mill3_op2_stock(
+    prev_states: Map<u64, Mill3SetupStockState>,
+    setup: clearnc_core.ir.ExpandedSetup,
+    cur_stock_z: f64,
+) -> Option<Mill3Op2StockClip> {
+    let explicit_from: Option<u64> = if q_opt(setup.workholding, "from_setup") is .Some(v) {
+        if v >= 1.0 { .Some(v.round().to_u64()) } else { .None }
+    } else {
+        .None
+    }
+    if setup.index <= 1 && explicit_from.is_none() { return .None }
+    let from_idx = match explicit_from {
+        .Some(idx) => idx,
+        .None => 1,
+    }
+    let .Some(prev) = prev_states.get_view(from_idx) else { return .None }
+
+    let is_z_flip = is_opposite_z(prev.orientation, setup.orientation)
+    let is_same_side = prev.orientation == setup.orientation
+    if !is_z_flip && !is_same_side { return .None }
+
+    let flip_mode = match str_opt(setup.workholding, "flip") {
+        .Some(f) => normalize_flip_mode(f),
+        .None => if is_same_side { "none" } else { "flip_front_to_back" },
+    }
+    let cur_z_zero = ascii_lower((str_opt(setup.datum, "z_zero") ?? (str_opt(setup.datum, "z0") ?? "")).trim())
+
+    if is_z_flip {
+        let part_h_opt: Option<f64> = match q_opt(setup.datum, "part_thickness") {
+            .Some(h) => .Some(h),
+            .None => match q_opt(setup.workholding, "parallels_top_z") {
+                .Some(pz) => if pz < 0.0 { .Some(pz.abs()) } else { .None },
+                .None => .None,
+            },
+        }
+        let .Some(part_h) = part_h_opt else { return .None }
+        if part_h <= 0.5 { return .None }
+        let stock_z = if prev.local_stock_z > 0.5 { prev.local_stock_z } else { cur_stock_z }
+        let remaining_thick = (stock_z - prev.removed_top_alw).max(0.0)
+        let carried_top_z: Option<f64> = if cur_z_zero != "stock_top" {
+            .Some(remaining_thick - part_h)
+        } else {
+            .None
+        }
+        let op1_finished_top_z = prev.faced_to_z ?? 0.0
+        let z_sum = -part_h + op1_finished_top_z
+        let recs: Vec<clearnc_core.rest_stock2d.ClearedRecord> = Vec.with_capacity(prev.cleared_records.len())
+        for i in 0..prev.cleared_records.len() {
+            let rec = prev.cleared_records[i]
+            let z2_lo = z_sum - rec.z_top
+            let z2_hi = z_sum - rec.z_bottom
+            if z2_hi > -part_h - 1.0 {
+                let shape2 = transform_cleared_shape_xy(rec.shape, flip_mode)
+                recs.push(clearnc_core.rest_stock2d.ClearedRecord.new(shape2, z2_hi, z2_lo))
+            }
+        }
+        return .Some(Mill3Op2StockClip {
+            from_setup: from_idx,
+            carried_top_z,
+            cleared_records: recs,
+        })
+    }
+
+    // Same-side reclamp.
+    let same_datum = prev.z_zero_mode == cur_z_zero
+        || (is_finished_face_datum(prev.z_zero_mode) && is_finished_face_datum(cur_z_zero))
+    if !same_datum { return .None }
+    let recs: Vec<clearnc_core.rest_stock2d.ClearedRecord> = Vec.with_capacity(prev.cleared_records.len())
+    for i in 0..prev.cleared_records.len() {
+        let rec = prev.cleared_records[i]
+        let shape2 = transform_cleared_shape_xy(rec.shape, flip_mode)
+        recs.push(clearnc_core.rest_stock2d.ClearedRecord.new(shape2, rec.z_top, rec.z_bottom))
+    }
+    .Some(Mill3Op2StockClip {
+        from_setup: from_idx,
+        carried_top_z: prev.faced_to_z,
+        cleared_records: recs,
+    })
+}
+
+/// Clamps Op 2 `face_mill` `from_z` down to the carried remaining stock top (never cutting air).
+pub fn Mill3Op2StockClip.clip_face_mill_from_z(
+    clip: Mill3Op2StockClip,
+    from_z: f64,
+    to_z: f64,
+) -> f64 {
+    let .Some(top_z) = clip.carried_top_z else { return from_z }
+    if from_z > top_z + 0.05 {
+        top_z.max(to_z)
+    } else {
+        from_z
+    }
+}
+
+pub fn Mill3Op2StockClip.is_z_slice_above_stock(clip: Mill3Op2StockClip, z_lo: f64) -> bool {
+    match clip.carried_top_z {
+        .Some(top_z) => z_lo >= top_z + 0.05,
+        .None => false,
+    }
+}
+
+pub fn Mill3Op2StockClip.is_point_cleared(
+    clip: Mill3Op2StockClip,
+    px: f64,
+    py: f64,
+    z_lo: f64,
+    z_hi: f64,
+) -> bool {
+    let zl = z_lo.min(z_hi)
+    let zh = z_lo.max(z_hi)
+    for rec in clip.cleared_records {
+        if rec.z_bottom > zl + MILL_Z_COVER_TOL_MM || rec.z_top < zh - MILL_Z_COVER_TOL_MM {
+            continue
+        }
+        if px < rec.x_min - 1e-4 || px > rec.x_max + 1e-4 || py < rec.y_min - 1e-4 || py > rec.y_max + 1e-4 {
+            continue
+        }
+        if rec.shape.cleared_margin(px, py) >= -1e-4 {
+            return true
+        }
+    }
+    false
+}
+
+/// Strictly conservative test: returns `true` only if every sample disk along `poly`
+/// (padded radially by `tool_r + MILL_XY_SAFETY_MARGIN_MM`) lies 100% inside Op 1 cleared space.
+pub fn Mill3Op2StockClip.is_polyline_cleared(
+    clip: Mill3Op2StockClip,
+    poly: [clearnc_core.geom2d.Vec2],
+    tool_r: f64,
+    z_lo: f64,
+    z_hi: f64,
+) -> bool {
+    if clip.is_z_slice_above_stock(z_lo.min(z_hi)) { return true }
+    if clip.cleared_records.is_empty() || poly.is_empty() { return false }
+    let pad_r = tool_r + MILL_XY_SAFETY_MARGIN_MM
+    for pt in poly {
+        if !clip.is_point_cleared(pt.x, pt.y, z_lo, z_hi) { return false }
+        for k in 0..8u64 {
+            let a = std.f64.TAU * k.to_f64() / 8.0
+            if !clip.is_point_cleared(pt.x + pad_r * a.cos(), pt.y + pad_r * a.sin(), z_lo, z_hi) {
+                return false
+            }
+        }
+    }
+    true
+}

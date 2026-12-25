@@ -1,0 +1,385 @@
+/// Tests for multi-stage workholding planner, proofs, and automatic op splitter.
+namespace clearnc_core.workholding_stages
+
+priv fn expand_ok(src: str) -> clearnc_core.ir.ExpandedProgram {
+    let (prog_opt, _report) = clearnc_core.expander.parse_and_expand(src)
+    match move prog_opt {
+        .Some(p) => p,
+        .None => {
+            assert false
+            clearnc_core.ir.ExpandedProgram.empty()
+        }
+    }
+}
+
+priv fn mocha01_multistage_src() -> str {
+    """
+    clearnc v1
+    program "MOCHA01_Test" {
+      flavor: mill_3axis
+      units: metric
+      material: "SUS304" (170 HB)
+      author: engineer
+    }
+    stock { form: block, size: (650mm, 145mm, 25mm) }
+    tools {
+      tool face_63 { pocket: 1, type: face_mill, dia: 63mm, flutes: 5, reach: 45mm, holder_dia: 63mm, max_step_over: 60% }
+      tool rough_12 { pocket: 2, type: flat_end_mill, dia: 12mm, flutes: 4, flute_len: 26mm, reach: 34mm, shank_dia: 12mm, holder_dia: 40mm, center_cutting: true }
+      tool drill_65 { pocket: 6, type: twist_drill, dia: 6.5mm, max_depth: 35mm, reach: 42mm, shank_dia: 6.5mm, holder_dia: 36mm }
+    }
+    contour outer_profile {
+      rect center: (0mm, 0mm), size: (625mm, 120mm), corner_rad: 10mm
+    }
+    points holes_center {
+      (0mm, 0mm),
+      (80mm, 0mm),
+      (-80mm, 0mm)
+    }
+    points holes_ends {
+      (-297.5mm, 0mm),
+      (297.5mm, 0mm)
+    }
+    setup "Op 1 - 2-Stage Strap Clamps" (axis: +Z) {
+      workholding {
+        type: strap_clamps
+        clamp_clearance: 3.0mm
+        blend_overlap: 4.0mm
+        stages: [
+          stage(
+            name: "1A End Clamps 50mm",
+            keep_out: [
+              clamp(name: "op1_end", center: (325mm, 0mm), size: (100mm, 44mm), z_top: 16mm, mirror: [x])
+            ]
+          ),
+          stage(
+            name: "1B Edge Clamps Inset",
+            keep_out: [
+              clamp(name: "op1_edge", center: (215mm, 82mm), size: (40mm, 68mm), z_top: 16mm, mirror: [x, y])
+            ]
+          )
+        ]
+      }
+      datum { work_offset: "G54", x_zero: stock_center, y_zero: stock_center, z_zero: finished_top_face }
+      safety { retract_z: 35mm, clearance_z: 5.5mm, cut_direction: climb }
+      step "Face top surface" {
+        face_mill { tool: face_63, from_z: 2.5mm, to_z: 0.4mm, step_down: 1.2mm, step_over: 55%, speed: 480 rpm, feed: 240 mm/min, coolant: flood }
+        face_mill { tool: face_63, from_z: 0.4mm, to_z: 0mm, step_down: 0.4mm, step_over: 55%, speed: 420 rpm, feed: 150 mm/min, coolant: flood }
+      }
+      step "Outer profile rough and finish" {
+        profile_outside { tool: rough_12, contour: outer_profile, z_top: 0mm, z_bottom: -11.5mm, step_down: 4mm, leave_wall: 0.25mm, speed: 1840 rpm, feed: 350 mm/min, coolant: flood }
+        profile_outside { tool: rough_12, contour: outer_profile, z_top: 0mm, z_bottom: -11.5mm, step_down: 11.5mm, speed: 1850 rpm, feed: 380 mm/min, coolant: flood }
+      }
+      step "Drill center and end holes" {
+        drill { tool: drill_65, at: holes_center, z_top: 0mm, depth: 20mm, peck: 3mm, speed: 680 rpm, feed: 55 mm/min, coolant: flood }
+        drill { tool: drill_65, at: holes_ends, z_top: 0mm, depth: 20mm, peck: 3mm, speed: 680 rpm, feed: 55 mm/min, coolant: flood }
+      }
+    }
+    """
+}
+
+test "clamp edge parse canonical and flips" {
+    assert ClampEdge.parse("+x") == .Some(.PosX)
+    assert ClampEdge.parse("LEFT") == .Some(.NegX)
+    assert ClampEdge.parse("rear") == .Some(.PosY)
+    assert ClampEdge.parse("front") == .Some(.NegY)
+    assert ClampEdge.parse("bogus") == .None
+
+    assert ClampEdge.PosX.canonical_str() == "+x"
+    assert ClampEdge.PosX.flip_x() == .NegX
+    assert ClampEdge.PosY.flip_y() == .NegY
+    assert ClampEdge.PosX.is_x_edge()
+    assert !ClampEdge.PosY.is_x_edge()
+}
+
+test "min recommended clamp bite distinguishes ferrous and nonferrous" {
+    assert (min_recommended_clamp_bite_mm("SUS304") - MIN_CLAMP_BITE_FERROUS_MM).abs() < 1e-6
+    assert (min_recommended_clamp_bite_mm("4140") - 10.0).abs() < 1e-6
+    assert (min_recommended_clamp_bite_mm("6061-T6") - MIN_CLAMP_BITE_NONFERROUS_MM).abs() < 1e-6
+    assert (min_recommended_clamp_bite_mm("Delrin") - 8.0).abs() < 1e-6
+}
+
+test "clamp mirror expansion and stud keepout geometry" {
+    let prog = expand_ok(mocha01_multistage_src())
+    let .Some(cfg) = extract_stage_config_for_setup(prog.setups[0]) else {
+        assert false
+        return
+    }
+    assert cfg.stages.len() == 2
+    assert cfg.stages[0].name == "1A End Clamps 50mm"
+    assert cfg.stages[0].clamps.len() == 2
+    assert cfg.stages[1].name == "1B Edge Clamps Inset"
+    assert cfg.stages[1].clamps.len() == 4
+
+    // End clamps should be symmetric at ±325mm
+    let c0 = cfg.stages[0].clamps[0]
+    let c1 = cfg.stages[0].clamps[1]
+    assert (c0.x_min - 275.0).abs() < 1e-6 && (c0.x_max - 375.0).abs() < 1e-6
+    assert (c1.x_min - (-375.0)).abs() < 1e-6 && (c1.x_max - (-275.0)).abs() < 1e-6
+    assert !c0.overlaps_xy(c1)
+
+    // Stud keepout box check
+    let with_stud = StageClamp {
+        name: "stud_c",
+        x_min: 195.0,
+        x_max: 235.0,
+        y_min: 48.0,
+        y_max: 116.0,
+        z_top: 16.0,
+        stud_z_top: .Some(42.0),
+        stud_offset: .Some(40.0),
+        stud_dia: .Some(24.0),
+        raw_eval: .Bool(true),
+    }
+    assert (with_stud.effective_z_top() - 42.0).abs() < 1e-6
+    let .Some((sxs, sys, sz)) = with_stud.stud_keepout_box() else {
+        assert false
+        return
+    }
+    assert (sz - 42.0).abs() < 1e-6
+    assert (sxs[0] - 203.0).abs() < 1e-6 && (sxs[1] - 227.0).abs() < 1e-6
+    assert (sys[0] - 76.0).abs() < 1e-6 && (sys[1] - 100.0).abs() < 1e-6
+    assert with_stud.stud_blocks_xy(215.0, 88.0, 5.0)
+    assert !with_stud.stud_blocks_xy(0.0, 0.0, 5.0)
+}
+
+test "mocha01 bedplate multistage face mill 100pct coverage and validation" {
+    let prog = expand_ok(mocha01_multistage_src())
+    let setup = prog.setups[0]
+    let .Some(cfg) = extract_stage_config_for_setup(setup) else {
+        assert false
+        return
+    }
+
+    let report = clearnc_core.diagnostics.ValidationReport.new()
+    validate_multistage_setup(prog, setup, cfg, mut report)
+    assert report.ok()
+    assert report.error_count() == 0
+
+    let plans = face_mill_plans_for_setup(prog, setup, cfg)
+    assert !plans.is_empty()
+    let plan = plans[0].1
+    assert plan.uncovered_samples.is_empty()
+    assert !plan.stage_passes[0].is_empty()
+    assert !plan.stage_passes[1].is_empty()
+
+    // Every generated pass in Stage 1A and Stage 1B must have starts_in_air or link_from_prev
+    for s_idx in 0..2u64 {
+        for seg in plan.stage_passes[s_idx] {
+            assert seg.starts_in_air || seg.link_from_prev
+        }
+    }
+}
+
+test "mocha01 multistage distributor splits ops and inserts clamp swap" {
+    let prog = expand_ok(mocha01_multistage_src())
+    let dist = distribute_multistage_program(prog)
+    let setup = dist.setups[0]
+
+    // Must contain exactly one automatic clamp_swap step between 1A and 1B
+    let swap_count: u64 = 0
+    let face_1a: u64 = 0
+    let face_1b: u64 = 0
+    let drill_1a_holes: u64 = 0
+    let drill_1b_holes: u64 = 0
+    let seen_swap = false
+
+    for st in setup.steps {
+        for op in st.ops {
+            if op.kind == "clamp_swap" {
+                swap_count += 1
+                seen_swap = true
+                assert op.fields.contains("release_clamps")
+                assert op.fields.contains("install_clamps")
+            } else if op.kind == "face_mill" {
+                if !seen_swap { face_1a += 1 } else { face_1b += 1 }
+            } else if op.kind == "drill" {
+                let n_pts = match op.fields.get_view("at") {
+                    .Some(.List(vs)) => vs.len(),
+                    _ => 0,
+                }
+                if !seen_swap { drill_1a_holes += n_pts } else { drill_1b_holes += n_pts }
+            }
+        }
+    }
+
+    assert swap_count == 1
+    assert face_1a == 2
+    assert face_1b == 2
+    assert drill_1a_holes == 3
+    assert drill_1b_holes == 2
+
+    // Verify single-stage export (`only_stage`) emits only 1B without clamp_swap
+    let only_1b = distribute_multistage_program_with_filter(prog, .Some("1B"), .None)
+    let swaps_1b: u64 = 0
+    for st in only_1b.setups[0].steps {
+        for op in st.ops {
+            if op.kind == "clamp_swap" { swaps_1b += 1 }
+        }
+    }
+    assert swaps_1b == 0
+    assert only_1b.setups[0].workholding.contains("_ms_stage_filter_note")
+}
+
+test "validate multistage rejects overlapping stages CNC-M18 and low retract CNC-M07" {
+    let bad_src = """
+    clearnc v1
+    program "OverlapBad" {
+      flavor: mill_3axis
+      units: metric
+      material: "6061-T6" (95 HB)
+      author: engineer
+    }
+    stock { form: block, size: (200mm, 100mm, 20mm) }
+    tools {
+      tool em10 { pocket: 1, type: flat_end_mill, dia: 10mm, flutes: 4, reach: 30mm }
+    }
+    setup "Op1" (axis: +Z) {
+      workholding {
+        type: strap_clamps
+        stages: [
+          stage(name: "S1", keep_out: [clamp(name: "c1", center: (100mm, 0mm), size: (40mm, 30mm), z_top: 20mm)]),
+          stage(name: "S2", keep_out: [clamp(name: "c2", center: (90mm, 0mm), size: (40mm, 30mm), z_top: 20mm, stud_z_top: 35mm)])
+        ]
+      }
+      datum { work_offset: "G54" }
+      safety { retract_z: 18mm, clearance_z: 2mm, cut_direction: climb }
+      step "Drill blocked" {
+        drill { tool: em10, at: [(95mm, 0mm)], z_top: 0mm, depth: 10mm, speed: 2000 rpm, feed: 200 mm/min }
+      }
+    }
+    """
+    let prog = expand_ok(bad_src)
+    let .Some(cfg) = extract_stage_config_for_setup(prog.setups[0]) else {
+        assert false
+        return
+    }
+    let report = clearnc_core.diagnostics.ValidationReport.new()
+    validate_multistage_setup(prog, prog.setups[0], cfg, mut report)
+    assert !report.ok()
+
+    let has_m18 = false
+    let has_m07 = false
+    let has_m17 = false
+    let has_m19 = false
+    for d in report.diagnostics {
+        if d.code == "CNC-M18" { has_m18 = true }
+        if d.code == "CNC-M07" { has_m07 = true }
+        if d.code == "CNC-M17" { has_m17 = true }
+        if d.code == "CNC-M19" { has_m19 = true }
+    }
+    assert has_m18
+    assert has_m07
+    assert has_m17
+    assert has_m19
+}
+
+test "resolve edge clamps and clamp grip summary" {
+    let src = """
+    clearnc v1
+    program "EdgeClamp" {
+      flavor: mill_3axis
+      units: metric
+      material: "6061-T6" (95 HB)
+      author: engineer
+    }
+    stock { form: block, size: (200mm, 100mm, 20mm) }
+    tools {
+      tool em10 { pocket: 1, type: flat_end_mill, dia: 10mm, flutes: 4, reach: 30mm }
+    }
+    setup "Op1" (axis: +Z) {
+      workholding {
+        type: strap_clamps
+        keep_out: [
+          clamp(name: "rear_c", edge: "+y", at: 40mm, width: 30mm, bite: 15mm, overhang: 35mm, z_top: 12mm)
+        ]
+      }
+      datum { work_offset: "G54" }
+      safety { retract_z: 25mm, clearance_z: 2mm, cut_direction: climb }
+      step "Cut" {
+        drill { tool: em10, at: [(0mm, 0mm)], z_top: 0mm, depth: 5mm, speed: 2000 rpm, feed: 200 mm/min }
+      }
+    }
+    """
+    let prog = expand_ok(src)
+    let rep = clearnc_core.diagnostics.ValidationReport.new()
+    resolve_edge_clamps_in_program(mut prog, mut rep)
+    assert rep.ok()
+    let bounds = setup_workpiece_xy_bounds(prog, prog.setups[0])
+    assert (bounds.raw_stock[0] - (-100.0)).abs() < 1e-6
+    assert (bounds.raw_stock[3] - 50.0).abs() < 1e-6
+
+    let .Some(.List(ko)) = prog.setups[0].workholding.get_view("keep_out") else {
+        assert false
+        return
+    }
+    let .Some(c) = parse_clamp_eval(ko[0], 0) else {
+        assert false
+        return
+    }
+    // wy1 = 50, bite = 15 => y_min = 35; overhang = 35 => y_max = 85
+    assert (c.y_min - 35.0).abs() < 1e-6
+    assert (c.y_max - 85.0).abs() < 1e-6
+    let grip = compute_clamp_grip(c, bounds)
+    assert (grip.bite_mm - 15.0).abs() < 1e-6
+    assert (grip.overhang_mm - 35.0).abs() < 1e-6
+    assert !grip.strictly_inside
+
+    let .Some(summary) = format_clamp_group_grip_summary([c], bounds) else {
+        assert false
+        return
+    }
+    assert summary.contains("15.0mm bite")
+}
+
+test "under support ratio analytical sweep and CNC-M23 air warning" {
+    let bounds = WorkpieceXyBounds {
+        raw_stock: [-100.0, 100.0, -50.0, 50.0],
+        effective: [-100.0, 100.0, -50.0, 50.0],
+    }
+    let clamp = StageClamp {
+        name: "c_top",
+        x_min: -20.0,
+        x_max: 20.0,
+        y_min: 30.0,
+        y_max: 80.0,
+        z_top: 12.0,
+        raw_eval: .Bool(true),
+    }
+    // Contact pad on workpiece is [-20..20] x [30..50] = 40 x 20 = 800 mm^2
+    let half_sup = UnderSupportBox {
+        name: "riser_left",
+        x_min: -20.0,
+        x_max: 0.0,
+        y_min: 30.0,
+        y_max: 50.0,
+        z_top: -20.0,
+        z_bottom: -45.0,
+    }
+    let .Some(r_half) = compute_clamp_under_support_ratio(clamp, bounds, [half_sup]) else {
+        assert false
+        return
+    }
+    assert (r_half - 0.5).abs() < 1e-6
+
+    let .Some(r_zero) = compute_clamp_under_support_ratio(clamp, bounds, []) else {
+        assert false
+        return
+    }
+    assert r_zero.abs() < 1e-6
+}
+
+test "stage selector and stage_z override resolution" {
+    let prog = expand_ok(mocha01_multistage_src())
+    let .Some(cfg) = extract_stage_config_for_setup(prog.setups[0]) else {
+        assert false
+        return
+    }
+    assert resolve_stage_selector(cfg, "1") == .Some(0)
+    assert resolve_stage_selector(cfg, "2") == .Some(1)
+    assert resolve_stage_selector(cfg, "1A") == .Some(0)
+    assert resolve_stage_selector(cfg, "1b") == .Some(1)
+    assert resolve_stage_selector(cfg, "99") == .None
+
+    let all_c = extract_all_stage_clamps(prog.setups[0].workholding)
+    assert all_c is .Some(cs) && cs.len() == 6
+}

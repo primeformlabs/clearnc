@@ -1,0 +1,1756 @@
+/// Intent-Only Auto-Parameters, Smart Physics Defaults & Structured Audit Trail for ClearNC v1.
+///
+/// Populates omitted cutting parameters (`speed`, `max_spindle`, `feed`, `step_down`/`doc`,
+/// `step_over`, `peck`, `coolant`, `entry`, `lead_in`, `from_z`, `z_top`, `z_bottom`, `from_tool`,
+/// `leave_wall`/`leave_floor`, `leave_dia`/`leave_z`, threading pass schedule) for both Milling
+/// (`mill_3axis`, `mill_5axis`, `mill_turn`) and Turning (`lathe`, `mill_turn`) operations.
+///
+/// Design invariants:
+/// 1. Never overrides any explicitly specified user parameter.
+/// 2. Zero drift on fully explicit programs (secondary fields stay untouched unless intent-only).
+/// 3. Full structured transparency via `AutoDerivedOp`, `attach_to_process_health`,
+///    `annotate_motion_plan`, and `audit_program_defaults`.
+namespace clearnc_core.auto_params
+
+// ============================================================================
+// Public Data Types & Audit Trail Structures
+// ============================================================================
+
+/// All parameters auto-derived for a single milling or turning operation.
+@derive(Eq, Show, std.Json)
+pub struct AutoDerivedOp {
+    pub setup_index: u64,
+    pub setup_title: str,
+    pub step_index: u64,
+    pub step_title: str,
+    pub op_index: u64,
+    pub op_kind: str,
+    pub tool_name: str,
+    pub source_line: u64,
+    /// Compact ISO-safe comment string (no parentheses), e.g. `"AUTO: S2400 F380 AP6.0 AE12%"`.
+    pub summary: str,
+    pub fields: Vec<clearnc_core.process_health.AutoDerivedField> = [],
+    /// Optional per-op CSS spindle RPM cap (e.g. conservative clamp for `part_off`).
+    @std.Json(omit_empty: true)
+    pub max_rpm_cap: Option<f64> = .None,
+}
+
+/// Single omitted parameter automatically computed by ClearNC for an audited operation.
+@derive(Eq, Show, std.Json)
+pub struct AutoAppliedParam {
+    pub key: str,
+    pub value: str,
+    pub reason: str,
+}
+
+/// Comparison of an explicit user cutting parameter against ClearNC's physics default.
+@derive(Eq, Show, std.Json)
+pub struct ExplicitParamDiff {
+    pub key: str,
+    pub user_value: str,
+    pub auto_value: str,
+    @std.Json(omit_empty: true)
+    pub delta_pct: Option<f64> = .None,
+    /// `"same"` | `"conservative"` | `"aggressive"` | `"custom"`
+    pub verdict: str,
+    pub source_origin: str = "op",
+    pub reason: str,
+    pub cleanable: bool = false,
+}
+
+/// Per-operation audit of auto-applied parameters and explicit overrides vs physics defaults.
+@derive(Eq, Show, std.Json)
+pub struct OpDefaultsAudit {
+    pub setup_index: u64,
+    pub setup_title: str,
+    pub step_index: u64,
+    pub step_title: str,
+    pub op_index: u64,
+    pub op_kind: str,
+    pub source_line: u64,
+    pub tool_name: str,
+    pub auto_applied: Vec<AutoAppliedParam> = [],
+    pub explicit_diffs: Vec<ExplicitParamDiff> = [],
+    pub is_finishing: bool = false,
+}
+
+/// Step-level boilerplate suggestion when >= 3 ops in a step repeat identical explicit parameters.
+@derive(Eq, Show, std.Json)
+pub struct StepDefaultsSuggestion {
+    pub setup_title: str,
+    pub step_title: str,
+    pub op_kind: str,
+    pub repeat_count: u64,
+    pub keys: Vec<str> = [],
+    pub source_lines: Vec<u64> = [],
+    pub message: str,
+}
+
+/// Program-wide Auto-Defaults transparency & diff audit report.
+@derive(Default, Eq, Show, std.Json)
+pub struct AutoDefaultsAudit {
+    pub total_ops: u64 = 0,
+    pub redundant_count: u64 = 0,
+    pub conservative_count: u64 = 0,
+    pub aggressive_count: u64 = 0,
+    pub custom_count: u64 = 0,
+    pub auto_applied_count: u64 = 0,
+    pub ops: Vec<OpDefaultsAudit> = [],
+    pub step_suggestions: Vec<StepDefaultsSuggestion> = [],
+}
+
+// ============================================================================
+// Private Helpers
+// ============================================================================
+
+priv fn q_mm(fields: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<f64> {
+    if fields.get_view(key) is .Some(v) {
+        if v.as_qty() is .Some(q) {
+            if q.dimension is .Length | .Diameter | .Radius | .Count {
+                return .Some(q.value)
+            }
+        }
+    }
+    .None
+}
+
+priv fn q_len(fields: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<f64> {
+    if fields.get_view(key) is .Some(v) {
+        if v.as_qty() is .Some(q) {
+            if q.dimension == .Length { return .Some(q.value) }
+        }
+    }
+    .None
+}
+
+priv fn q_count(fields: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<f64> {
+    if fields.get_view(key) is .Some(v) {
+        if v.as_qty() is .Some(q) {
+            if q.dimension == .Count { return .Some(q.value) }
+        }
+    }
+    .None
+}
+
+priv fn q_rpm(fields: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<f64> {
+    if fields.get_view(key) is .Some(v) {
+        if v.as_qty() is .Some(q) {
+            if q.dimension is .SpindleSpeed | .Count { return .Some(q.value) }
+        }
+    }
+    .None
+}
+
+priv fn f_str(fields: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<str> {
+    if fields.get_view(key) is .Some(v) { return v.as_str() }
+    .None
+}
+
+priv fn f_bool(fields: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<bool> {
+    if fields.get_view(key) is .Some(v) { return v.as_bool() }
+    .None
+}
+
+priv fn lerp(a: f64, b: f64, t: f64) -> f64 { a + (b - a) * t }
+priv fn round1(v: f64) -> f64 { (v * 10.0).round() / 10.0 }
+priv fn round2(v: f64) -> f64 { (v * 100.0).round() / 100.0 }
+priv fn round3(v: f64) -> f64 { (v * 1000.0).round() / 1000.0 }
+
+priv fn round_rpm(v: f64) -> f64 {
+    if v >= 1000.0 {
+        (v / 50.0).round() * 50.0
+    } else if v >= 300.0 {
+        (v / 25.0).round() * 25.0
+    } else {
+        (v / 10.0).round() * 10.0
+    }
+}
+
+priv fn round_vc(v: f64) -> f64 {
+    if v >= 50.0 { (v / 5.0).round() * 5.0 } else { v.round() }
+}
+
+priv fn round_feed_min(v: f64) -> f64 {
+    if v >= 200.0 {
+        (v / 10.0).round() * 10.0
+    } else if v >= 40.0 {
+        (v / 5.0).round() * 5.0
+    } else {
+        v.round().max(1.0)
+    }
+}
+
+priv fn round_fpr(v: f64) -> f64 {
+    if v >= 0.10 { (v * 100.0).round() / 100.0 } else { (v * 200.0).round() / 200.0 }
+}
+
+priv fn round_doc(v: f64) -> f64 {
+    if v >= 1.0 { (v * 10.0).round() / 10.0 } else { (v * 20.0).round() / 20.0 }
+}
+
+priv fn fmt_trim(v: f64) -> str {
+    let s: str = ""
+    std.text.push_f64_trimmed(mut s, round2(v), 2)
+    s
+}
+
+priv fn fmt_trim3(v: f64) -> str {
+    let s: str = ""
+    std.text.push_f64_trimmed(mut s, round3(v), 3)
+    s
+}
+
+priv fn f0(v: f64) -> str { std.text.fmt_f64_fixed(v, 0) }
+priv fn f1(v: f64) -> str { std.text.fmt_f64_fixed(v, 1) }
+priv fn f2(v: f64) -> str { std.text.fmt_f64_fixed(v, 2) }
+
+priv fn is_auto_milling_op(
+    flavor: str,
+    op: clearnc_core.ir.ExpandedOp,
+    tool: Option<view Map<str, clearnc_core.ir.EvalVal>>,
+) -> bool {
+    if !(flavor == "mill_3axis" || flavor == "mill_5axis" || flavor == "mill_turn") {
+        return false
+    }
+    if op.fields.contains("_mt_invalid") { return false }
+    let ok = match op.kind {
+        "face_mill" | "pocket" | "rest_pocket" | "profile_inside" | "profile_outside"
+        | "slot" | "keyway" | "drill" | "spot_drill" | "countersink" | "ream" | "bore"
+        | "tap" | "chamfer" | "edge_break" | "level_rough" | "surface_finish" | "thread_mill"
+        | "mill_flat" | "polygon" | "cross_drill" | "axial_drill" | "t_slot" | "engrave" => true,
+        _ => false,
+    }
+    if !ok { return false }
+    if flavor == "mill_turn" {
+        if op.kind == "drill" || op.kind == "ream" || op.kind == "tap" {
+            if tool is .Some(t) {
+                return f_bool(t, "live_tool") ?? false
+            }
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_auto_turning_op(
+    flavor: str,
+    op: clearnc_core.ir.ExpandedOp,
+    tool: Option<view Map<str, clearnc_core.ir.EvalVal>>,
+) -> bool {
+    if !(flavor == "lathe" || flavor == "mill_turn") {
+        return false
+    }
+    let ok = match op.kind {
+        "face" | "back_face" | "turn_rough" | "turn_finish" | "bore_rough" | "bore_finish"
+        | "groove" | "thread" | "corner_break" | "part_off" | "part_transfer"
+        | "center_drill" | "drill" | "ream" | "tap" => true,
+        _ => false,
+    }
+    if !ok { return false }
+    if flavor == "mill_turn" && (op.kind == "drill" || op.kind == "ream" || op.kind == "tap") {
+        if tool is .Some(t) {
+            if f_bool(t, "live_tool") ?? false { return false }
+        }
+    }
+    true
+}
+
+priv fn resolve_tool_dia(
+    tool: Map<str, clearnc_core.ir.EvalVal>,
+    op: clearnc_core.ir.ExpandedOp,
+) -> f64 {
+    if q_mm(tool, "dia") is .Some(d) {
+        if d > 0.1 { return d }
+    }
+    let spec_str = f_str(op.fields, "spec") ?? (f_str(tool, "spec") ?? "")
+    if clearnc_core.process_health.parse_thread_spec(spec_str) is .Some((d, _)) {
+        return d
+    }
+    10.0
+}
+
+priv fn resolve_turning_nose_rad(
+    tool: Map<str, clearnc_core.ir.EvalVal>,
+    op_kind: str,
+) -> f64 {
+    if q_len(tool, "nose_rad") is .Some(r) {
+        if r > 0.05 { return r }
+    }
+    if op_kind == "turn_finish" || op_kind == "bore_finish" { 0.4 } else { 0.8 }
+}
+
+priv fn safe_css_max_rpm(
+    stock_dia: f64,
+    stick_out: f64,
+    is_hex_bar: bool,
+    tailstock_supported: bool,
+    machine_max_rpm: f64,
+    is_part_off: bool,
+) -> f64 {
+    let base: f64 = if stock_dia <= 25.0 {
+        3000.0
+    } else if stock_dia <= 50.0 {
+        2500.0
+    } else if stock_dia <= 85.0 {
+        1800.0
+    } else {
+        1200.0
+    }
+    let ld = stick_out / stock_dia.max(5.0)
+    let r: f64 = base
+    if ld > 3.5 && !tailstock_supported {
+        r *= 0.72
+    } else if ld > 2.5 && !tailstock_supported {
+        r *= 0.85
+    }
+    if is_hex_bar {
+        r *= 0.75
+    }
+    if is_part_off {
+        r = (r * 0.65).min(1500.0)
+    }
+    round_rpm(r.clamp(400.0, machine_max_rpm))
+}
+
+priv fn compute_boring_bar_derating(
+    tool: Map<str, clearnc_core.ir.EvalVal>,
+    profile_depth_mm: f64,
+) -> (f64, f64, f64) {
+    // Returns (bar_ld, doc_scale, feed_scale)
+    let min_bore = q_mm(tool, "min_bore") ?? 16.0
+    let bar_dia = q_mm(tool, "shank_dia") ?? (min_bore * 0.75).max(8.0)
+    let reach = q_len(tool, "max_reach") ?? profile_depth_mm.max(bar_dia * 2.5)
+    let eff_len = profile_depth_mm.max(reach * 0.7).max(bar_dia * 2.0)
+    let bar_ld = eff_len / bar_dia.max(4.0)
+    let is_carbide_bar = match f_str(tool, "bar_material") {
+        .Some(bm) => std.text.ascii_lower_str(bm).contains("carbide"),
+        .None => false,
+    }
+    let threshold: f64 = if is_carbide_bar { 5.0 } else { 3.0 }
+    if bar_ld <= threshold {
+        return (bar_ld, 1.0, 1.0)
+    }
+    let excess = bar_ld - threshold
+    let doc_scale = (1.0 - 0.18 * excess).clamp(0.35, 1.0)
+    let feed_scale = (1.0 - 0.08 * excess).clamp(0.60, 1.0)
+    (bar_ld, doc_scale, feed_scale)
+}
+
+priv fn profile_avg_and_depth(
+    profiles: Map<str, clearnc_core.ir.EvaluatedProfile>,
+    op: clearnc_core.ir.ExpandedOp,
+) -> (Option<f64>, f64) {
+    let .Some(pname) = f_str(op.fields, "profile") else { return (.None, 25.0) }
+    let .Some(prof) = profiles.get_view(pname) else { return (.None, 25.0) }
+    let sum: f64 = 0.0
+    let cnt: u64 = 0
+    let max_depth: f64 = 0.0
+    for seg in prof.segments {
+        if seg.dia_mm > 0.5 {
+            sum += seg.dia_mm
+            cnt += 1
+        }
+        let d = seg.z_mm.abs()
+        if d > max_depth { max_depth = d }
+    }
+    let avg: Option<f64> = if cnt > 0 { .Some(sum / cnt.to_f64()) } else { .None }
+    (avg, if max_depth > 1.0 { max_depth } else { 25.0 })
+}
+
+priv fn estimate_endmill_deflection_um(
+    kc: f64,
+    tdia: f64,
+    reach: f64,
+    ap_mm: f64,
+    ae_mm: f64,
+    vf_mm_min: f64,
+    vc_m_min: f64,
+    is_hss: bool,
+    is_hem: bool,
+) -> f64 {
+    let p_kw = clearnc_core.process_health.estimate_milling_power_kw(kc, ap_mm, ae_mm, vf_mm_min, 0.80)
+    let f_t = if vc_m_min > 0.5 { (p_kw * 0.80 * 60000.0) / vc_m_min } else { 0.0 }
+    let f_r = (if is_hem { 0.45 } else { 0.65 }) * f_t
+    let d_eff = (tdia * 0.80).max(0.8)
+    let l_eff = if is_hem {
+        (reach - 0.5 * ap_mm).max(reach * 0.60)
+    } else {
+        reach
+    }
+    let e_mpa = if is_hss { 210000.0 } else { 580000.0 }
+    let de4 = d_eff * d_eff * d_eff * d_eff
+    let inertia = (std.f64.PI * de4 / 64.0).max(1e-6)
+    ((f_r * l_eff * l_eff * l_eff) / (3.0 * e_mpa * inertia)) * 1000.0
+}
+
+priv fn choose_coolant(
+    fam: clearnc_core.process_health.MaterialFamily,
+    op_kind: str,
+    is_tsc_tool: bool,
+    machine_has_tsc: bool,
+) -> str {
+    if is_tsc_tool && machine_has_tsc {
+        return "tsc"
+    }
+    match fam {
+        .Polymer => "air",
+        .CastIron => if op_kind == "drill" || op_kind == "tap" { "flood" } else { "air" },
+        _ => "flood",
+    }
+}
+
+priv fn build_summary_comment(tokens: [str]) -> str {
+    if tokens.is_empty() { return "" }
+    let out: str = "AUTO:"
+    for tok in tokens {
+        out.push(" ")
+        out.push(tok)
+    }
+    out
+}
+
+// ============================================================================
+// Prior-Pocket Inheritance State (Milling)
+// ============================================================================
+
+priv struct PriorPocketState {
+    tool_name: str,
+    z_top: f64,
+    z_bottom: f64,
+    leave_wall: Option<f64>,
+    leave_floor: Option<f64>,
+    islands: Option<clearnc_core.ir.EvalVal>,
+}
+
+// ============================================================================
+// Public Entry Points
+// ============================================================================
+
+/// Apply all applicable auto-defaults (turning + milling) for `prog`'s flavor in natural
+/// operation order. Never overrides explicit user parameters.
+pub fn apply_auto_params(
+    mut prog: clearnc_core.ir.ExpandedProgram,
+    machine: Option<clearnc_core.process_health.MachineEnvelope>,
+) -> Vec<AutoDerivedOp> {
+    match prog.flavor {
+        "lathe" => apply_turning_auto_params(mut prog, machine),
+        "mill_3axis" | "mill_5axis" => apply_milling_auto_params(mut prog, machine),
+        "mill_turn" => {
+            let ops = apply_turning_auto_params(mut prog, machine)
+            let mill_ops = apply_milling_auto_params(mut prog, machine)
+            ops.append_move(move mill_ops)
+            ops.sort_by { a, b =>
+                if a.setup_index != b.setup_index {
+                    a.setup_index.cmp(b.setup_index)
+                } else if a.step_index != b.step_index {
+                    a.step_index.cmp(b.step_index)
+                } else {
+                    a.op_index.cmp(b.op_index)
+                }
+            }
+            ops
+        }
+        _ => [],
+    }
+}
+
+/// Resolve omitted milling parameters in-place across `prog` using physics-coupled operating
+/// windows, live machined top Z tracking, and prior-contour roughing inheritance.
+pub fn apply_milling_auto_params(
+    mut prog: clearnc_core.ir.ExpandedProgram,
+    machine: Option<clearnc_core.process_health.MachineEnvelope>,
+) -> Vec<AutoDerivedOp> {
+    if !(prog.flavor == "mill_3axis" || prog.flavor == "mill_5axis" || prog.flavor == "mill_turn") {
+        return []
+    }
+
+    let mech = clearnc_core.process_health.material_mechanics(prog.material)
+    let fam = mech.family
+    let m_env = machine ?? (if prog.flavor == "mill_turn" {
+        clearnc_core.process_health.MachineEnvelope.default_mill_turn()
+    } else {
+        clearnc_core.process_health.MachineEnvelope.default_mill()
+    })
+    let machine_power_kw = q_count(prog.machine, "spindle_power_kw") ?? m_env.spindle_power_kw
+    let machine_max_rpm = m_env.max_spindle_rpm
+
+    let flavor = prog.flavor.clone()
+    let material = prog.material.clone()
+    let tools = prog.tools.clone()
+    let params = prog.params.clone()
+
+    let derived_ops: Vec<AutoDerivedOp> = []
+
+    for si in 0..prog.setups.len() {
+        let setup_max_rpm = (q_rpm(prog.setups[si].safety, "max_spindle") ?? machine_max_rpm).min(machine_max_rpm)
+        let live_top_z: Map<str, f64> = Map.new()
+        let prior_pockets: Map<str, PriorPocketState> = Map.new()
+
+        for sti in 0..prog.setups[si].steps.len() {
+            for oi in 0..prog.setups[si].steps[sti].ops.len() {
+                let op_snap = prog.setups[si].steps[sti].ops[oi].clone()
+                let tool_name = f_str(op_snap.fields, "tool") ?? ""
+                let tool_view: Option<view Map<str, clearnc_core.ir.EvalVal>> = match tools.get_view(tool_name) {
+                    .Some(td) => .Some(td.fields),
+                    .None => .None,
+                }
+                if !is_auto_milling_op(flavor, op_snap, tool_view) {
+                    continue
+                }
+
+                let wp_key: str = match op_snap.work_plane {
+                    .Some(wp) => wp.name.clone(),
+                    .None => "__main__",
+                }
+                let cur_top_z: f64 = live_top_z.lookup(wp_key) ?? 0.0
+                let kind = op_snap.kind.clone()
+
+                let has_speed = op_snap.fields.contains("speed")
+                let has_feed = op_snap.fields.contains("feed")
+                let has_step_down = op_snap.fields.contains("step_down")
+                let has_z_bottom = op_snap.fields.contains("z_bottom") || op_snap.fields.contains("depth")
+                let has_from_z = op_snap.fields.contains("from_z")
+
+                let is_solid_em = if tool_view is .Some(tv) { clearnc_core.process_health.tool_is_solid_endmill(tv) } else { false }
+                let is_helical_bore = kind == "bore" && is_solid_em
+                let is_hole_op = !is_helical_bore && match kind {
+                    "drill" | "spot_drill" | "countersink" | "ream" | "bore" | "cross_drill" | "axial_drill" => true,
+                    _ => false,
+                }
+                let is_pitch_locked = kind == "tap"
+                let uses_step_down = is_helical_bore || match kind {
+                    "face_mill" | "pocket" | "rest_pocket" | "profile_inside" | "profile_outside"
+                    | "slot" | "keyway" | "level_rough" | "mill_flat" | "polygon" => true,
+                    _ => false,
+                }
+
+                let wants_auto_secondary = if is_pitch_locked {
+                    !has_speed
+                } else if is_hole_op || kind == "thread_mill" || kind == "chamfer" || kind == "edge_break" {
+                    !has_speed || !has_feed
+                } else if kind == "face_mill" {
+                    !has_speed || !has_feed || !has_step_down || !has_from_z
+                } else if kind == "rest_pocket" || kind == "profile_inside" {
+                    !has_speed || !has_feed || !has_step_down || !has_z_bottom
+                } else if uses_step_down {
+                    !has_speed || !has_feed || !has_step_down
+                } else {
+                    !has_speed || !has_feed
+                }
+
+                let fields_log: Vec<clearnc_core.process_health.AutoDerivedField> = []
+                let tokens: Vec<str> = []
+
+                // 1. Live Z tracking & prior-pocket contour inheritance
+                let contour_name: Option<str> = match f_str(op_snap.fields, "boundary") {
+                    .Some(b) => .Some(b),
+                    .None => f_str(op_snap.fields, "contour"),
+                }
+                let prior_key = match contour_name {
+                    .Some(cn) => "${wp_key}::${cn}",
+                    .None => "",
+                }
+
+                if kind == "face_mill" {
+                    if !has_from_z {
+                        if q_len(op_snap.fields, "to_z") is .Some(to_z) {
+                            let from_z = if cur_top_z > to_z + 1e-6 {
+                                cur_top_z
+                            } else if q_len(params, "stock_top_alw") is .Some(alw) && alw > 0.05 {
+                                to_z + alw
+                            } else {
+                                to_z + 1.0
+                            }
+                            prog.setups[si].steps[sti].ops[oi].fields.insert(
+                                "from_z",
+                                .Qty(clearnc_core.units.Quantity.mm(round3(from_z))),
+                            )
+                            fields_log.push(clearnc_core.process_health.AutoDerivedField {
+                                field: "from_z",
+                                value: "${fmt_trim(from_z)}mm",
+                                reason: "tracked live stock top Z",
+                            })
+                            tokens.push("FZ${fmt_trim(from_z)}")
+                        }
+                    }
+                } else if kind == "rest_pocket" || kind == "profile_inside" {
+                    if !prior_key.is_empty() {
+                        if prior_pockets.get_view(prior_key) is .Some(prior) {
+                            let cn_label = contour_name ?? ""
+                            if !prog.setups[si].steps[sti].ops[oi].fields.contains("z_top") {
+                                prog.setups[si].steps[sti].ops[oi].fields.insert(
+                                    "z_top",
+                                    .Qty(clearnc_core.units.Quantity.mm(round3(prior.z_top))),
+                                )
+                                fields_log.push(clearnc_core.process_health.AutoDerivedField {
+                                    field: "z_top",
+                                    value: "${fmt_trim(prior.z_top)}mm",
+                                    reason: "inherited from prior pocket on '${cn_label}'",
+                                })
+                                tokens.push("ZT${fmt_trim(prior.z_top)}")
+                            }
+                            if !prog.setups[si].steps[sti].ops[oi].fields.contains("z_bottom")
+                                && !prog.setups[si].steps[sti].ops[oi].fields.contains("depth")
+                            {
+                                prog.setups[si].steps[sti].ops[oi].fields.insert(
+                                    "z_bottom",
+                                    .Qty(clearnc_core.units.Quantity.mm(round3(prior.z_bottom))),
+                                )
+                                fields_log.push(clearnc_core.process_health.AutoDerivedField {
+                                    field: "z_bottom",
+                                    value: "${fmt_trim(prior.z_bottom)}mm",
+                                    reason: "inherited from prior pocket on '${cn_label}'",
+                                })
+                                tokens.push("ZB${fmt_trim(prior.z_bottom)}")
+                            }
+                            if kind == "rest_pocket" && wants_auto_secondary {
+                                if !prog.setups[si].steps[sti].ops[oi].fields.contains("from_tool")
+                                    && !prog.setups[si].steps[sti].ops[oi].fields.contains("prev_tool")
+                                    && !prior.tool_name.is_empty()
+                                {
+                                    prog.setups[si].steps[sti].ops[oi].fields.insert(
+                                        "from_tool",
+                                        .Ident(prior.tool_name.clone()),
+                                    )
+                                    fields_log.push(clearnc_core.process_health.AutoDerivedField {
+                                        field: "from_tool",
+                                        value: prior.tool_name.clone(),
+                                        reason: "inherited roughing tool from prior pocket on '${cn_label}'",
+                                    })
+                                }
+                                if !prog.setups[si].steps[sti].ops[oi].fields.contains("leave_wall") {
+                                    if prior.leave_wall is .Some(lw) {
+                                        prog.setups[si].steps[sti].ops[oi].fields.insert(
+                                            "leave_wall",
+                                            .Qty(clearnc_core.units.Quantity.mm(round3(lw))),
+                                        )
+                                        fields_log.push(clearnc_core.process_health.AutoDerivedField {
+                                            field: "leave_wall",
+                                            value: "${fmt_trim(lw)}mm",
+                                            reason: "inherited from prior pocket on '${cn_label}'",
+                                        })
+                                    }
+                                }
+                                if !prog.setups[si].steps[sti].ops[oi].fields.contains("leave_floor") {
+                                    if prior.leave_floor is .Some(lf) {
+                                        prog.setups[si].steps[sti].ops[oi].fields.insert(
+                                            "leave_floor",
+                                            .Qty(clearnc_core.units.Quantity.mm(round3(lf))),
+                                        )
+                                        fields_log.push(clearnc_core.process_health.AutoDerivedField {
+                                            field: "leave_floor",
+                                            value: "${fmt_trim(lf)}mm",
+                                            reason: "inherited from prior pocket on '${cn_label}'",
+                                        })
+                                    }
+                                }
+                                if !prog.setups[si].steps[sti].ops[oi].fields.contains("islands") {
+                                    if prior.islands is .Some(isl) {
+                                        prog.setups[si].steps[sti].ops[oi].fields.insert("islands", isl.clone())
+                                        fields_log.push(clearnc_core.process_health.AutoDerivedField {
+                                            field: "islands",
+                                            value: "inherited",
+                                            reason: "inherited islands from prior pocket on '${cn_label}'",
+                                        })
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // General z_top from live machined face Z when not explicitly provided
+                if kind != "face_mill" && !prog.setups[si].steps[sti].ops[oi].fields.contains("z_top") {
+                    if cur_top_z.abs() > 1e-6 && wants_auto_secondary {
+                        prog.setups[si].steps[sti].ops[oi].fields.insert(
+                            "z_top",
+                            .Qty(clearnc_core.units.Quantity.mm(round3(cur_top_z))),
+                        )
+                        fields_log.push(clearnc_core.process_health.AutoDerivedField {
+                            field: "z_top",
+                            value: "${fmt_trim(cur_top_z)}mm",
+                            reason: "tracked live machined top Z after facing",
+                        })
+                        tokens.push("ZT${fmt_trim(cur_top_z)}")
+                    }
+                }
+
+                let .Some(tmap) = tool_view else {
+                    if kind == "face_mill" {
+                        if q_len(prog.setups[si].steps[sti].ops[oi].fields, "to_z") is .Some(tz) {
+                            live_top_z.insert(wp_key, tz)
+                        }
+                    }
+                    continue
+                }
+
+                let tool_type = f_str(tmap, "type") ?? ""
+                let tdia = resolve_tool_dia(tmap, op_snap)
+                let flutes = q_count(tmap, "flutes") ?? clearnc_core.process_health.default_milling_flutes(kind)
+                let substrate = clearnc_core.process_health.tool_substrate_class(tmap)
+                let is_hss = substrate == "hss" || substrate == "hss_oxide" || substrate == "hss_co"
+                let is_udrill = clearnc_core.process_health.tool_is_udrill(tmap)
+                let is_tsc_tool = clearnc_core.process_health.is_tsc_coolant(op_snap, tool_view)
+
+                // 2. Coolant auto-default (for intent-only ops)
+                if wants_auto_secondary && !prog.setups[si].steps[sti].ops[oi].fields.contains("coolant") {
+                    let cool = choose_coolant(fam, kind, is_tsc_tool, m_env.has_tsc)
+                    prog.setups[si].steps[sti].ops[oi].fields.insert("coolant", .Ident(cool.clone()))
+                    fields_log.push(clearnc_core.process_health.AutoDerivedField {
+                        field: "coolant",
+                        value: cool.clone(),
+                        reason: "material-matched coolant for ${mech.name}",
+                    })
+                }
+                let eff_tsc = clearnc_core.process_health.is_tsc_coolant(
+                    prog.setups[si].steps[sti].ops[oi],
+                    tool_view,
+                )
+
+                // 3. Speed (RPM) auto-default
+                let (vc_min, vc_max) = clearnc_core.process_health.mill_vc_window_for(material, kind, tool_view, eff_tsc)
+                let actual_rpm = if has_speed {
+                    match prog.setups[si].steps[sti].ops[oi].fields.get_view("speed") {
+                        .Some(sv) => match sv.as_qty() {
+                            .Some(sq) => if sq.dimension == .SurfaceSpeed {
+                                ((1000.0 * sq.value) / (std.f64.PI * tdia.max(0.5))).min(setup_max_rpm)
+                            } else {
+                                sq.value.max(1.0)
+                            },
+                            .None => 1000.0,
+                        },
+                        .None => 1000.0,
+                    }
+                } else {
+                    let target_vc = lerp(vc_min, vc_max, 0.50)
+                    let rpm = round_rpm(((1000.0 * target_vc) / (std.f64.PI * tdia.max(0.5))).clamp(100.0, setup_max_rpm))
+                    prog.setups[si].steps[sti].ops[oi].fields.insert(
+                        "speed",
+                        .Qty(clearnc_core.units.Quantity.rpm(rpm)),
+                    )
+                    let eff_vc = (std.f64.PI * tdia * rpm) / 1000.0
+                    fields_log.push(clearnc_core.process_health.AutoDerivedField {
+                        field: "speed",
+                        value: "${f0(rpm)} rpm",
+                        reason: "Vc=${f0(eff_vc)} m/min (${f0(vc_min)}-${f0(vc_max)} m/min) for ${substrate} in ${mech.name}",
+                    })
+                    tokens.push("S${f0(rpm)}")
+                    rpm
+                }
+                let actual_vc = (std.f64.PI * tdia * actual_rpm) / 1000.0
+
+                // 4. Radial step_over (ae) for intent-only milling ops
+                let is_adaptive = match f_str(prog.setups[si].steps[sti].ops[oi].fields, "strategy") {
+                    .Some(s) => s == "adaptive" || s == "hem" || s == "trochoidal",
+                    .None => false,
+                }
+                if wants_auto_secondary
+                    && !prog.setups[si].steps[sti].ops[oi].fields.contains("step_over")
+                    && (kind == "face_mill" || kind == "pocket" || kind == "rest_pocket" || kind == "level_rough")
+                {
+                    let pct: f64 = if kind == "face_mill" {
+                        let tool_cap = if tmap.get_view("max_step_over") is .Some(mv) {
+                            if mv.as_qty() is .Some(mq) {
+                                if mq.dimension == .Percent { mq.value } else { (mq.value / tdia) * 100.0 }
+                            } else { 70.0 }
+                        } else { 70.0 }
+                        tool_cap.clamp(40.0, 75.0)
+                    } else if is_adaptive {
+                        if fam.work_hardening() { 10.0 } else if fam is .MildSteel | .AlloySteel | .CastIron { 12.0 } else { 18.0 }
+                    } else if kind == "rest_pocket" {
+                        if fam.work_hardening() { 12.0 } else { 20.0 }
+                    } else {
+                        if fam.work_hardening() { 25.0 } else { 40.0 }
+                    }
+                    prog.setups[si].steps[sti].ops[oi].fields.insert(
+                        "step_over",
+                        .Qty(clearnc_core.units.Quantity.percent(round1(pct))),
+                    )
+                    fields_log.push(clearnc_core.process_health.AutoDerivedField {
+                        field: "step_over",
+                        value: "${fmt_trim(pct)}%",
+                        reason: if is_adaptive { "low-immersion HEM engagement for ${mech.name}" } else { "balanced radial stepover for ${mech.name}" },
+                    })
+                    tokens.push("AE${fmt_trim(pct)}%")
+                }
+
+                let ae_mm = if prog.setups[si].steps[sti].ops[oi].fields.get_view("step_over") is .Some(sv) {
+                    if sv.as_qty() is .Some(sq) {
+                        if sq.dimension == .Percent { tdia * (sq.value / 100.0) } else { sq.value }
+                    } else { tdia * 0.45 }
+                } else if kind == "slot" || kind == "keyway" {
+                    tdia
+                } else if kind == "profile_inside" || kind == "profile_outside" {
+                    (tdia * 0.10).clamp(0.25, 1.0)
+                } else {
+                    tdia * 0.45
+                }
+
+                // 5. Feed rate auto-default (with RCT for low-immersion adaptive/HEM)
+                let vf_mm_min = if has_feed {
+                    match prog.setups[si].steps[sti].ops[oi].fields.get_view("feed") {
+                        .Some(fv) => match fv.as_qty() {
+                            .Some(fq) => match fq.dimension {
+                                .FeedPerTooth => fq.value * actual_rpm * flutes,
+                                .FeedPerRev => fq.value * actual_rpm,
+                                _ => fq.value,
+                            },
+                            .None => 300.0,
+                        },
+                        .None => 300.0,
+                    }
+                } else if is_pitch_locked {
+                    let spec_str = f_str(op_snap.fields, "spec") ?? (f_str(tmap, "spec") ?? "")
+                    let pitch = if clearnc_core.process_health.parse_thread_spec(spec_str) is .Some((_, p)) { p } else { 1.25 }
+                    pitch * actual_rpm
+                } else if is_hole_op {
+                    let (fpr_min, fpr_max) = clearnc_core.process_health.mill_hole_fpr_window_for(material, kind, tdia, tool_view)
+                    let target_fpr = lerp(fpr_min, fpr_max, 0.48)
+                    let vf = round_feed_min(target_fpr * actual_rpm)
+                    prog.setups[si].steps[sti].ops[oi].fields.insert(
+                        "feed",
+                        .Qty(clearnc_core.units.Quantity.mm_min(vf)),
+                    )
+                    fields_log.push(clearnc_core.process_health.AutoDerivedField {
+                        field: "feed",
+                        value: "${f0(vf)} mm/min",
+                        reason: "fpr=${fmt_trim3(target_fpr)} mm/rev for ${substrate} drill in ${mech.name}",
+                    })
+                    tokens.push("F${f0(vf)}")
+                    vf
+                } else {
+                    let (fz_min, fz_max) = clearnc_core.process_health.mill_fz_window_for(material, kind, tool_type, tdia)
+                    let target_fz = lerp(fz_min, fz_max, 0.50)
+                    let rct = if is_adaptive || ae_mm <= tdia * 0.25 + 1e-6 {
+                        clearnc_core.process_health.compute_rct_factor(ae_mm, tdia)
+                    } else {
+                        1.0
+                    }
+                    let vf = round_feed_min(target_fz * actual_rpm * flutes * rct)
+                    prog.setups[si].steps[sti].ops[oi].fields.insert(
+                        "feed",
+                        .Qty(clearnc_core.units.Quantity.mm_min(vf)),
+                    )
+                    let rct_note = if rct > 1.05 { " (RCT ${f2(rct)}x)" } else { "" }
+                    fields_log.push(clearnc_core.process_health.AutoDerivedField {
+                        field: "feed",
+                        value: "${f0(vf)} mm/min",
+                        reason: "fz=${fmt_trim3(target_fz)} mm/tooth x ${f0(flutes)}F${rct_note} in ${mech.name}",
+                    })
+                    tokens.push("F${f0(vf)}")
+                    vf
+                }
+
+                // 6. Axial step_down (power & deflection coupled)
+                let cut_depth_z = if kind == "face_mill" {
+                    let fz = q_len(prog.setups[si].steps[sti].ops[oi].fields, "from_z") ?? cur_top_z
+                    let tz = q_len(prog.setups[si].steps[sti].ops[oi].fields, "to_z") ?? (fz - 1.0)
+                    (fz - tz).abs().max(0.1)
+                } else if q_len(prog.setups[si].steps[sti].ops[oi].fields, "depth") is .Some(d) {
+                    d.abs().max(0.1)
+                } else {
+                    let zt = q_len(prog.setups[si].steps[sti].ops[oi].fields, "z_top") ?? cur_top_z
+                    let zb = q_len(prog.setups[si].steps[sti].ops[oi].fields, "z_bottom") ?? (zt - 5.0)
+                    (zt - zb).abs().max(0.1)
+                }
+
+                if uses_step_down && !has_step_down {
+                    let (ap_min, ap_max) = clearnc_core.process_health.mill_ap_window_for(material, kind, tdia)
+                    let flute_len = q_len(tmap, "flute_len") ?? (tdia * 2.0)
+                    let reach = q_len(tmap, "reach") ?? (flute_len * 1.2)
+                    let target_ap = if is_adaptive || (ae_mm <= tdia * 0.22 + 1e-6 && is_solid_em) {
+                        // Deep axial HEM cutting up to min(1.5*D, 0.85*flute_len, cut_depth)
+                        let hem_max = (tdia * 1.5).min(flute_len * 0.85).max(ap_max)
+                        if cut_depth_z <= hem_max { cut_depth_z } else { hem_max }
+                    } else if kind == "face_mill" {
+                        if cut_depth_z <= ap_max { cut_depth_z } else { lerp(ap_min, ap_max, 0.55) }
+                    } else {
+                        lerp(ap_min, ap_max, 0.50).min(cut_depth_z)
+                    }
+
+                    // Couple against spindle power (<= 65%)
+                    let p_cap = machine_power_kw * 0.65
+                    let p_req = clearnc_core.process_health.estimate_milling_power_kw(
+                        mech.specific_cutting_force_n_mm2, target_ap, ae_mm, vf_mm_min, 0.80,
+                    )
+                    if p_req > p_cap && p_req > 0.01 {
+                        target_ap = (target_ap * (p_cap / p_req)).max(ap_min.min(0.4))
+                    }
+
+                    // Couple against endmill deflection (<= 22 um)
+                    if is_solid_em {
+                        let defl = estimate_endmill_deflection_um(
+                            mech.specific_cutting_force_n_mm2, tdia, reach, target_ap, ae_mm, vf_mm_min, actual_vc, is_hss, is_adaptive,
+                        )
+                        if defl > 22.0 {
+                            target_ap = (target_ap * (20.0 / defl)).max(ap_min.min(0.4))
+                        }
+                    }
+
+                    let ap_out = round_doc(target_ap.max(0.2))
+                    prog.setups[si].steps[sti].ops[oi].fields.insert(
+                        "step_down",
+                        .Qty(clearnc_core.units.Quantity.mm(ap_out)),
+                    )
+                    fields_log.push(clearnc_core.process_health.AutoDerivedField {
+                        field: "step_down",
+                        value: "${fmt_trim(ap_out)}mm",
+                        reason: if is_adaptive { "HEM deep axial stepdown (power/deflection checked) in ${mech.name}" } else { "physics-coupled stepdown in ${mech.name}" },
+                    })
+                    tokens.push("AP${fmt_trim(ap_out)}")
+                }
+
+                // 7. Peck depth for drilling (never on U-drills!)
+                if (kind == "drill" || kind == "cross_drill" || kind == "axial_drill")
+                    && !is_udrill
+                    && wants_auto_secondary
+                    && !prog.setups[si].steps[sti].ops[oi].fields.contains("peck")
+                {
+                    if fam.work_hardening() || cut_depth_z > tdia * 1.5 {
+                        let (pmin, pmax) = clearnc_core.process_health.mill_peck_window_for(material, tdia, tool_view, eff_tsc)
+                        let peck = round_doc(lerp(pmin, pmax, 0.45).min(cut_depth_z).max(0.5))
+                        prog.setups[si].steps[sti].ops[oi].fields.insert(
+                            "peck",
+                            .Qty(clearnc_core.units.Quantity.mm(peck)),
+                        )
+                        fields_log.push(clearnc_core.process_health.AutoDerivedField {
+                            field: "peck",
+                            value: "${fmt_trim(peck)}mm",
+                            reason: "chip-evacuation peck (${f2(peck / tdia)}xD) for ${substrate} in ${mech.name}",
+                        })
+                        tokens.push("Q${fmt_trim(peck)}")
+                    }
+                }
+
+                // 8. Entry & Lead-in for intent-only pockets/slots/profiles
+                if wants_auto_secondary
+                    && !prog.setups[si].steps[sti].ops[oi].fields.contains("entry")
+                    && (kind == "pocket" || kind == "rest_pocket" || kind == "slot" || kind == "keyway")
+                {
+                    let entry_mode = if kind == "slot" || kind == "keyway" { "ramp" } else { "helix" }
+                    prog.setups[si].steps[sti].ops[oi].fields.insert("entry", .Ident(entry_mode.clone()))
+                    fields_log.push(clearnc_core.process_health.AutoDerivedField {
+                        field: "entry",
+                        value: entry_mode,
+                        reason: "safe ramped/helical Z engagement instead of vertical plunge",
+                    })
+                }
+                if wants_auto_secondary
+                    && !prog.setups[si].steps[sti].ops[oi].fields.contains("lead_in")
+                    && (kind == "profile_inside" || kind == "profile_outside")
+                {
+                    prog.setups[si].steps[sti].ops[oi].fields.insert("lead_in", .Ident("tangent"))
+                    fields_log.push(clearnc_core.process_health.AutoDerivedField {
+                        field: "lead_in",
+                        value: "tangent",
+                        reason: "smooth arc-tangent wall entry preventing witness marks",
+                    })
+                }
+
+                // 9. Thread mill radial spring/rough passes
+                if kind == "thread_mill"
+                    && wants_auto_secondary
+                    && !prog.setups[si].steps[sti].ops[oi].fields.contains("passes")
+                {
+                    let n_passes: f64 = if fam.work_hardening() { 3.0 } else if fam is .MildSteel | .AlloySteel { 2.0 } else { 1.0 }
+                    prog.setups[si].steps[sti].ops[oi].fields.insert(
+                        "passes",
+                        .Qty(clearnc_core.units.Quantity.count(n_passes)),
+                    )
+                    fields_log.push(clearnc_core.process_health.AutoDerivedField {
+                        field: "passes",
+                        value: f0(n_passes),
+                        reason: "multi-pass radial thread-mill schedule for ${mech.name}",
+                    })
+                }
+
+                // Update live_top_z and prior_pockets state
+                if kind == "face_mill" {
+                    if q_len(prog.setups[si].steps[sti].ops[oi].fields, "to_z") is .Some(tz) {
+                        live_top_z.insert(wp_key, tz)
+                    }
+                } else if kind == "pocket" {
+                    if !prior_key.is_empty() {
+                        let zt = q_len(prog.setups[si].steps[sti].ops[oi].fields, "z_top") ?? cur_top_z
+                        let zb = match q_len(prog.setups[si].steps[sti].ops[oi].fields, "z_bottom") {
+                            .Some(z) => z,
+                            .None => zt - cut_depth_z,
+                        }
+                        prior_pockets.insert(prior_key, PriorPocketState {
+                            tool_name: tool_name.clone(),
+                            z_top: zt,
+                            z_bottom: zb,
+                            leave_wall: q_len(prog.setups[si].steps[sti].ops[oi].fields, "leave_wall"),
+                            leave_floor: q_len(prog.setups[si].steps[sti].ops[oi].fields, "leave_floor"),
+                            islands: prog.setups[si].steps[sti].ops[oi].fields.lookup("islands"),
+                        })
+                    }
+                }
+
+                if !fields_log.is_empty() {
+                    derived_ops.push(AutoDerivedOp {
+                        setup_index: prog.setups[si].index,
+                        setup_title: prog.setups[si].title.clone(),
+                        step_index: prog.setups[si].steps[sti].index,
+                        step_title: prog.setups[si].steps[sti].title.clone(),
+                        op_index: prog.setups[si].steps[sti].ops[oi].op_index,
+                        op_kind: kind,
+                        tool_name,
+                        source_line: op_snap.span.line,
+                        summary: build_summary_comment(tokens.view_of()),
+                        fields: move fields_log,
+                    })
+                }
+            }
+        }
+    }
+
+    derived_ops
+}
+
+/// Resolve omitted turning parameters in-place across `prog` for Lathe and Mill-Turn programs.
+pub fn apply_turning_auto_params(
+    mut prog: clearnc_core.ir.ExpandedProgram,
+    machine: Option<clearnc_core.process_health.MachineEnvelope>,
+) -> Vec<AutoDerivedOp> {
+    if !(prog.flavor == "lathe" || prog.flavor == "mill_turn") {
+        return []
+    }
+
+    let mech = clearnc_core.process_health.material_mechanics(prog.material)
+    let fam = mech.family
+    let m_env = machine ?? (if prog.flavor == "mill_turn" {
+        clearnc_core.process_health.MachineEnvelope.default_mill_turn()
+    } else {
+        clearnc_core.process_health.MachineEnvelope.default_lathe()
+    })
+    let machine_power_kw = q_count(prog.machine, "spindle_power_kw") ?? m_env.spindle_power_kw
+    let machine_max_rpm = m_env.max_spindle_rpm
+
+    let stock_dia = (q_mm(prog.stock, "dia") ?? 40.0).max(5.0)
+    let is_hex_bar = match f_str(prog.stock, "form") {
+        .Some(fm) => std.text.ascii_lower_str(fm).contains("hex"),
+        .None => false,
+    }
+    let flavor = prog.flavor.clone()
+    let material = prog.material.clone()
+    let tools = prog.tools.clone()
+    let profiles = prog.profiles.clone()
+    let params = prog.params.clone()
+    let stock = prog.stock.clone()
+
+    let derived_ops: Vec<AutoDerivedOp> = []
+
+    for si in 0..prog.setups.len() {
+        let jaw_face_z = q_len(prog.setups[si].workholding, "jaw_face_z")
+            ?? (-(q_len(stock, "stick_out") ?? (q_len(stock, "length") ?? 80.0)))
+        let stick_out = q_len(stock, "stick_out") ?? (q_len(stock, "length") ?? jaw_face_z.abs().max(40.0))
+        let ts_sup = (f_bool(prog.setups[si].workholding, "tailstock_active") ?? false)
+            || (f_bool(prog.setups[si].workholding, "steady_rest") ?? false)
+
+        let has_explicit_max_spindle = prog.setups[si].safety.contains("max_spindle")
+        let auto_setup_max_rpm = safe_css_max_rpm(stock_dia, stick_out, is_hex_bar, ts_sup, machine_max_rpm, false)
+        let eff_setup_max_rpm = (q_rpm(prog.setups[si].safety, "max_spindle") ?? auto_setup_max_rpm).min(machine_max_rpm)
+
+        let fa_opt: Option<f64> = match q_len(params, "face_allow") {
+            .Some(a) => .Some(a),
+            .None => q_len(params, "stock_face_alw"),
+        }
+        let live_front_z: f64 = match fa_opt {
+            .Some(a) => if a > 0.05 { a } else { 0.0 },
+            .None => 0.0,
+        }
+        let any_auto_css = false
+
+        for sti in 0..prog.setups[si].steps.len() {
+            for oi in 0..prog.setups[si].steps[sti].ops.len() {
+                let op_snap = prog.setups[si].steps[sti].ops[oi].clone()
+                let tool_key = if op_snap.kind == "part_transfer" { "part_off_tool" } else { "tool" }
+                let tool_name = f_str(op_snap.fields, tool_key) ?? ""
+                let tool_view: Option<view Map<str, clearnc_core.ir.EvalVal>> = match tools.get_view(tool_name) {
+                    .Some(td) => .Some(td.fields),
+                    .None => .None,
+                }
+                if !is_auto_turning_op(flavor, op_snap, tool_view) {
+                    continue
+                }
+
+                let kind = op_snap.kind.clone()
+                let has_speed = op_snap.fields.contains("speed")
+                let has_feed = op_snap.fields.contains("feed")
+                let has_doc = op_snap.fields.contains("doc") || op_snap.fields.contains("depth_of_cut")
+                let has_from_z = op_snap.fields.contains("from_z")
+
+                let is_fixed_rpm = match kind {
+                    "thread" | "center_drill" | "drill" | "ream" | "tap" => true,
+                    _ => false,
+                }
+                let uses_doc = match kind {
+                    "face" | "back_face" | "turn_rough" | "bore_rough" => true,
+                    _ => false,
+                }
+                let wants_auto_secondary = match kind {
+                    "face" | "back_face" => !has_speed || !has_feed || !has_doc || !has_from_z,
+                    "turn_rough" | "bore_rough" => !has_speed || !has_feed || !has_doc,
+                    "thread" => !has_speed,
+                    "tap" => !has_speed || !has_feed,
+                    _ => !has_speed || !has_feed,
+                }
+
+                let fields_log: Vec<clearnc_core.process_health.AutoDerivedField> = []
+                let tokens: Vec<str> = []
+                let op_max_rpm_cap: Option<f64> = .None
+
+                // 1. Live Z tracking for face
+                if kind == "face" && !has_from_z {
+                    if q_len(op_snap.fields, "to_z") is .Some(to_z) {
+                        let from_z = if live_front_z > to_z + 1e-6 { live_front_z } else { to_z + 1.0 }
+                        prog.setups[si].steps[sti].ops[oi].fields.insert(
+                            "from_z",
+                            .Qty(clearnc_core.units.Quantity.mm(round3(from_z))),
+                        )
+                        fields_log.push(clearnc_core.process_health.AutoDerivedField {
+                            field: "from_z",
+                            value: "${fmt_trim(from_z)}mm",
+                            reason: "tracked raw bar front face allowance",
+                        })
+                        tokens.push("FZ${fmt_trim(from_z)}")
+                        live_front_z = to_z
+                    }
+                }
+
+                let .Some(tmap) = tool_view else { continue }
+                let tool_type = f_str(tmap, "type") ?? ""
+                let nose_rad = resolve_turning_nose_rad(tmap, kind)
+                let tool_dia = resolve_tool_dia(tmap, op_snap)
+                let blade_width = q_len(tmap, "width") ?? 3.0
+                let is_udrill = clearnc_core.process_health.tool_is_udrill(tmap)
+                let is_tsc_tool = clearnc_core.process_health.is_tsc_coolant(op_snap, tool_view)
+                let op_side = f_str(op_snap.fields, "side") ?? (match tool_type {
+                    "id_groove" | "id_thread" | "id_bore" => "id",
+                    _ => "od",
+                })
+                let is_id_op = kind == "bore_rough" || kind == "bore_finish"
+                    || ((kind == "groove" || kind == "thread") && op_side == "id")
+
+                let (prof_avg_dia, prof_depth) = profile_avg_and_depth(profiles, op_snap)
+                let (bar_ld, doc_ld_scale, feed_ld_scale): (f64, f64, f64) = if is_id_op && (kind == "bore_rough" || kind == "bore_finish" || kind == "thread") {
+                    compute_boring_bar_derating(tmap, prof_depth)
+                } else {
+                    (2.0, 1.0, 1.0)
+                }
+
+                // 2. Coolant auto-default
+                if wants_auto_secondary && !prog.setups[si].steps[sti].ops[oi].fields.contains("coolant") {
+                    let cool = choose_coolant(fam, kind, is_tsc_tool, m_env.has_tsc)
+                    prog.setups[si].steps[sti].ops[oi].fields.insert("coolant", .Ident(cool.clone()))
+                    fields_log.push(clearnc_core.process_health.AutoDerivedField {
+                        field: "coolant",
+                        value: cool,
+                        reason: "material-matched turning coolant for ${mech.name}",
+                    })
+                }
+
+                // 3. Reference diameter & Speed (CSS m/min or fixed RPM)
+                let ref_dia = match kind {
+                    "center_drill" => (tool_dia * 1.9).max(2.0),
+                    "drill" | "ream" => tool_dia.max(1.0),
+                    "thread" | "tap" => {
+                        let sp = f_str(op_snap.fields, "spec") ?? ""
+                        if clearnc_core.process_health.parse_thread_spec(sp) is .Some((d, _)) { d } else { stock_dia }
+                    }
+                    "bore_rough" | "bore_finish" => prof_avg_dia ?? (stock_dia * 0.5).max(12.0),
+                    _ => prof_avg_dia ?? stock_dia,
+                }
+
+                let (vc_min, vc_max) = clearnc_core.process_health.lathe_vc_window_for(material, kind, tool_view)
+                let (actual_vc, actual_rpm): (f64, f64) = if has_speed {
+                    match prog.setups[si].steps[sti].ops[oi].fields.get_view("speed") {
+                        .Some(sv) => match sv.as_qty() {
+                            .Some(sq) => if sq.dimension == .SurfaceSpeed {
+                                (sq.value, ((1000.0 * sq.value) / (std.f64.PI * ref_dia.max(1.0))).min(eff_setup_max_rpm))
+                            } else {
+                                ((std.f64.PI * ref_dia.max(1.0) * sq.value) / 1000.0, sq.value.max(1.0))
+                            },
+                            .None => (150.0, 1200.0),
+                        },
+                        .None => (150.0, 1200.0),
+                    }
+                } else if is_fixed_rpm {
+                    let target_vc = lerp(vc_min, vc_max, 0.48)
+                    let rpm = round_rpm(((1000.0 * target_vc) / (std.f64.PI * ref_dia.max(1.0))).clamp(80.0, eff_setup_max_rpm))
+                    prog.setups[si].steps[sti].ops[oi].fields.insert(
+                        "speed",
+                        .Qty(clearnc_core.units.Quantity.rpm(rpm)),
+                    )
+                    let eff_vc = (std.f64.PI * ref_dia * rpm) / 1000.0
+                    fields_log.push(clearnc_core.process_health.AutoDerivedField {
+                        field: "speed",
+                        value: "${f0(rpm)} rpm",
+                        reason: "fixed RPM (Vc=${f0(eff_vc)} m/min @ D${f1(ref_dia)}mm) in ${mech.name}",
+                    })
+                    tokens.push("S${f0(rpm)}")
+                    (eff_vc, rpm)
+                } else {
+                    let t_vc = lerp(vc_min, vc_max, 0.50) * (if is_hex_bar { 0.80 } else { 1.0 })
+                    let vc_out = round_vc(t_vc)
+                    prog.setups[si].steps[sti].ops[oi].fields.insert(
+                        "speed",
+                        .Qty(clearnc_core.units.Quantity.surface_speed(vc_out)),
+                    )
+                    any_auto_css = true
+                    if kind == "part_off" || kind == "part_transfer" {
+                        let po_cap = safe_css_max_rpm(stock_dia, stick_out, is_hex_bar, ts_sup, eff_setup_max_rpm, true)
+                        op_max_rpm_cap = .Some(po_cap)
+                        fields_log.push(clearnc_core.process_health.AutoDerivedField {
+                            field: "max_spindle",
+                            value: "${f0(po_cap)} rpm",
+                            reason: "conservative parting-off RPM cap for D${f0(stock_dia)}mm bar",
+                        })
+                        tokens.push("G50S${f0(po_cap)}")
+                    }
+                    let rpm = ((1000.0 * vc_out) / (std.f64.PI * ref_dia.max(1.0))).min(op_max_rpm_cap ?? eff_setup_max_rpm)
+                    fields_log.push(clearnc_core.process_health.AutoDerivedField {
+                        field: "speed",
+                        value: "${f0(vc_out)} m/min",
+                        reason: "CSS cutting speed (${f0(vc_min)}-${f0(vc_max)} m/min) in ${mech.name}",
+                    })
+                    tokens.push("VC${f0(vc_out)}")
+                    (vc_out, rpm)
+                }
+
+                // 4. Feed rate (mm/rev) coupled with nose radius & boring-bar L/D
+                let (fpr_min, fpr_max) = clearnc_core.process_health.lathe_feed_window_for(material, kind, tool_dia)
+                let actual_fpr = if has_feed {
+                    match prog.setups[si].steps[sti].ops[oi].fields.get_view("feed") {
+                        .Some(fv) => match fv.as_qty() {
+                            .Some(fq) => if fq.dimension == .FeedPerMin { fq.value / actual_rpm.max(1.0) } else { fq.value },
+                            .None => 0.2,
+                        },
+                        .None => 0.2,
+                    }
+                } else if kind == "thread" || kind == "tap" {
+                    let sp = f_str(op_snap.fields, "spec") ?? ""
+                    if clearnc_core.process_health.parse_thread_spec(sp) is .Some((_, p)) { p } else { 1.5 }
+                } else {
+                    let base_f = lerp(fpr_min, fpr_max, 0.48) * feed_ld_scale
+                    // Nose-radius surface finish coupling for finishing passes
+                    let coupled = if kind == "turn_finish" || kind == "bore_finish" {
+                        base_f.min((nose_rad * 0.32).max(fpr_min))
+                    } else {
+                        base_f.min((nose_rad * 0.48).max(fpr_min))
+                    }
+                    let fpr_out = round_fpr(coupled.clamp(fpr_min * 0.75, fpr_max))
+                    prog.setups[si].steps[sti].ops[oi].fields.insert(
+                        "feed",
+                        .Qty(clearnc_core.units.Quantity.mm_rev(fpr_out)),
+                    )
+                    let ld_note = if feed_ld_scale < 0.999 { " (bar L/D=${f1(bar_ld)} derated)" } else { "" }
+                    fields_log.push(clearnc_core.process_health.AutoDerivedField {
+                        field: "feed",
+                        value: "${fmt_trim3(fpr_out)} mm/rev",
+                        reason: "R${f1(nose_rad)}mm nose-coupled feed${ld_note} in ${mech.name}",
+                    })
+                    tokens.push("F${fmt_trim3(fpr_out)}")
+                    fpr_out
+                }
+
+                // 5. Roughing depth of cut (`doc`)
+                if uses_doc && !has_doc {
+                    let (doc_min, doc_max) = clearnc_core.process_health.lathe_doc_window_for(material, kind, nose_rad)
+                    let target_doc = if kind == "bore_rough" {
+                        (lerp(doc_min, doc_max, 0.55) * doc_ld_scale).clamp((nose_rad * 0.5).max(0.25), doc_max)
+                    } else if kind == "face" || kind == "back_face" {
+                        let fz = q_len(prog.setups[si].steps[sti].ops[oi].fields, "from_z") ?? 1.5
+                        let tz = q_len(prog.setups[si].steps[sti].ops[oi].fields, "to_z") ?? 0.0
+                        let span = (fz - tz).abs()
+                        if span > 0.1 && span <= doc_max { span } else { lerp(doc_min, doc_max, 0.48) }
+                    } else {
+                        let b = lerp(doc_min, doc_max, 0.50) * (if is_hex_bar { 0.80 } else { 1.0 })
+                        b.clamp(doc_min, doc_max)
+                    }
+
+                    // Power cap (<= 65%)
+                    let p_cap = machine_power_kw * 0.65
+                    let p_req = clearnc_core.process_health.estimate_turning_power_kw(
+                        mech.specific_cutting_force_n_mm2, target_doc, actual_fpr, actual_vc, 0.80,
+                    )
+                    if p_req > p_cap && p_req > 0.01 {
+                        target_doc = (target_doc * (p_cap / p_req)).clamp(0.25, doc_max)
+                    }
+
+                    // Cantilever beam deflection cap (<= 22 um)
+                    if kind == "turn_rough" || kind == "face" || kind == "back_face" {
+                        let beam = clearnc_core.process_health.evaluate_lathe_beam_deflection(
+                            jaw_face_z.abs().max(15.0), stock_dia, 0.0, target_doc, actual_fpr, mech, ts_sup,
+                        )
+                        let defl_um = beam.deflection_mm * 1000.0
+                        if defl_um > 22.0 {
+                            target_doc = (target_doc * (20.0 / defl_um)).clamp(0.40, doc_max)
+                        }
+                    }
+
+                    let doc_out = round_doc(target_doc)
+                    prog.setups[si].steps[sti].ops[oi].fields.insert(
+                        "doc",
+                        .Qty(clearnc_core.units.Quantity.mm(doc_out)),
+                    )
+                    fields_log.push(clearnc_core.process_health.AutoDerivedField {
+                        field: "doc",
+                        value: "${fmt_trim(doc_out)}mm",
+                        reason: if kind == "bore_rough" && doc_ld_scale < 0.999 {
+                            "boring-bar L/D=${f1(bar_ld)} reach-derated DOC in ${mech.name}"
+                        } else {
+                            "physics-coupled DOC (R${f1(nose_rad)}mm nose, power/deflection checked) in ${mech.name}"
+                        },
+                    })
+                    tokens.push("AP${fmt_trim(doc_out)}")
+                }
+
+                // 6. Roughing finish stock allowances (`leave_dia`, `leave_z`)
+                if (kind == "turn_rough" || kind == "bore_rough") && wants_auto_secondary {
+                    if !prog.setups[si].steps[sti].ops[oi].fields.contains("leave_dia")
+                        && !prog.setups[si].steps[sti].ops[oi].fields.contains("leave_x")
+                    {
+                        let ld: f64 = if kind == "bore_rough" {
+                            if fam.work_hardening() { 0.4 } else { 0.3 }
+                        } else if fam.work_hardening() {
+                            0.6
+                        } else {
+                            0.5
+                        }
+                        prog.setups[si].steps[sti].ops[oi].fields.insert(
+                            "leave_dia",
+                            .Qty(clearnc_core.units.Quantity.mm(ld)),
+                        )
+                        fields_log.push(clearnc_core.process_health.AutoDerivedField {
+                            field: "leave_dia",
+                            value: "${fmt_trim(ld)}mm",
+                            reason: "finish diameter allowance for ${mech.name}",
+                        })
+                    }
+                    if !prog.setups[si].steps[sti].ops[oi].fields.contains("leave_z") {
+                        let lz = if kind == "bore_rough" || stock_dia <= 25.0 { 0.10 } else { 0.15 }
+                        prog.setups[si].steps[sti].ops[oi].fields.insert(
+                            "leave_z",
+                            .Qty(clearnc_core.units.Quantity.mm(lz)),
+                        )
+                        fields_log.push(clearnc_core.process_health.AutoDerivedField {
+                            field: "leave_z",
+                            value: "${fmt_trim(lz)}mm",
+                            reason: "axial shoulder finish allowance",
+                        })
+                    }
+                }
+
+                // 7. Groove / Centerline Drill chip-breaking peck
+                if kind == "groove" && wants_auto_secondary && !prog.setups[si].steps[sti].ops[oi].fields.contains("peck") {
+                    let peck_base = if fam.work_hardening() {
+                        (blade_width * 0.45).clamp(0.8, 1.5)
+                    } else if fam is .MildSteel | .AlloySteel | .CastIron {
+                        (blade_width * 0.60).clamp(1.0, 2.0)
+                    } else {
+                        (blade_width * 0.80).clamp(1.2, 2.6)
+                    }
+                    let peck = round_doc((if is_id_op { peck_base * 0.80 } else { peck_base }).clamp(0.8, 2.8))
+                    prog.setups[si].steps[sti].ops[oi].fields.insert(
+                        "peck",
+                        .Qty(clearnc_core.units.Quantity.mm(peck)),
+                    )
+                    fields_log.push(clearnc_core.process_health.AutoDerivedField {
+                        field: "peck",
+                        value: "${fmt_trim(peck)}mm",
+                        reason: "chip-breaking groove peck for ${mech.name}",
+                    })
+                    tokens.push("Q${fmt_trim(peck)}")
+                }
+                if kind == "drill" && !is_udrill && wants_auto_secondary && !prog.setups[si].steps[sti].ops[oi].fields.contains("peck") {
+                    let h_depth = q_len(op_snap.fields, "depth") ?? 0.0
+                    if fam.work_hardening() || h_depth > tool_dia {
+                        let frac = if fam.work_hardening() { 0.45 } else if fam is .MildSteel | .AlloySteel | .CastIron { 0.65 } else { 0.90 }
+                        let peck = round_doc((tool_dia * frac).clamp(2.0, 10.0).min(h_depth.max(2.0)))
+                        prog.setups[si].steps[sti].ops[oi].fields.insert(
+                            "peck",
+                            .Qty(clearnc_core.units.Quantity.mm(peck)),
+                        )
+                        fields_log.push(clearnc_core.process_health.AutoDerivedField {
+                            field: "peck",
+                            value: "${fmt_trim(peck)}mm",
+                            reason: "chip-evacuation peck for centerline drilling in ${mech.name}",
+                        })
+                        tokens.push("Q${fmt_trim(peck)}")
+                    }
+                }
+
+                // 8. Single-point threading schedule (`infeed`, `first_pass`, `min_pass`, `finish_allowance`, `spring_passes`, `run_in`)
+                if kind == "thread" && wants_auto_secondary {
+                    let sp = f_str(op_snap.fields, "spec") ?? ""
+                    let pitch = if clearnc_core.process_health.parse_thread_spec(sp) is .Some((_, p)) { p } else { 1.5 }
+                    let tdepth = if is_id_op { 0.5413 * pitch } else { 0.6134 * pitch }
+
+                    if !prog.setups[si].steps[sti].ops[oi].fields.contains("infeed") {
+                        prog.setups[si].steps[sti].ops[oi].fields.insert("infeed", .Ident("flank_29deg"))
+                        fields_log.push(clearnc_core.process_health.AutoDerivedField {
+                            field: "infeed",
+                            value: "flank_29deg",
+                            reason: "modified flank infeed reduces radial tool pressure & chatter",
+                        })
+                    }
+                    let first_pass = match q_len(op_snap.fields, "first_pass") {
+                        .Some(fp) => fp,
+                        .None => {
+                            let base_p = if fam.work_hardening() { 6.0 + pitch * 3.0 }
+                                else if fam is .AlloySteel { 5.0 + pitch * 2.5 }
+                                else if fam is .MildSteel | .CastIron { 4.0 + pitch * 2.5 }
+                                else { 3.0 + pitch * 2.0 }
+                            let eff_p = base_p.round().clamp(4.0, 20.0)
+                            let fp = round2((tdepth / eff_p.sqrt()).clamp(0.12, (tdepth * 0.42).min(0.40)))
+                            prog.setups[si].steps[sti].ops[oi].fields.insert(
+                                "first_pass",
+                                .Qty(clearnc_core.units.Quantity.mm(fp)),
+                            )
+                            fields_log.push(clearnc_core.process_health.AutoDerivedField {
+                                field: "first_pass",
+                                value: "${fmt_trim(fp)}mm",
+                                reason: "constant-chip-area schedule (~${f0(eff_p)} passes, P=${f2(pitch)}mm) in ${mech.name}",
+                            })
+                            tokens.push("FP${fmt_trim(fp)}")
+                            fp
+                        }
+                    }
+                    if !prog.setups[si].steps[sti].ops[oi].fields.contains("min_pass") {
+                        let mp = round2((first_pass * 0.22).clamp(0.04, 0.08))
+                        prog.setups[si].steps[sti].ops[oi].fields.insert(
+                            "min_pass",
+                            .Qty(clearnc_core.units.Quantity.mm(mp)),
+                        )
+                        fields_log.push(clearnc_core.process_health.AutoDerivedField {
+                            field: "min_pass",
+                            value: "${fmt_trim(mp)}mm",
+                            reason: "minimum radial infeed clamp to avoid rubbing",
+                        })
+                    }
+                    if !prog.setups[si].steps[sti].ops[oi].fields.contains("finish_allowance") {
+                        let fa = if fam.work_hardening() || fam is .MildSteel | .AlloySteel { 0.04 } else { 0.05 }
+                        prog.setups[si].steps[sti].ops[oi].fields.insert(
+                            "finish_allowance",
+                            .Qty(clearnc_core.units.Quantity.mm(fa)),
+                        )
+                        fields_log.push(clearnc_core.process_health.AutoDerivedField {
+                            field: "finish_allowance",
+                            value: "${fmt_trim(fa)}mm",
+                            reason: "final radial thread flank cleanup allowance",
+                        })
+                    }
+                    if !prog.setups[si].steps[sti].ops[oi].fields.contains("spring_passes") {
+                        let sp_cnt: f64 = if fam.work_hardening() || (is_id_op && bar_ld > 3.5) { 3.0 }
+                            else if fam is .MildSteel | .AlloySteel | .CastIron { 2.0 }
+                            else { 1.0 }
+                        prog.setups[si].steps[sti].ops[oi].fields.insert(
+                            "spring_passes",
+                            .Qty(clearnc_core.units.Quantity.count(sp_cnt)),
+                        )
+                        fields_log.push(clearnc_core.process_health.AutoDerivedField {
+                            field: "spring_passes",
+                            value: f0(sp_cnt),
+                            reason: "zero-infeed deflection cleanup passes for ${mech.name}",
+                        })
+                        tokens.push("SP${f0(sp_cnt)}")
+                    }
+                    if !prog.setups[si].steps[sti].ops[oi].fields.contains("run_in") {
+                        let ri = round2((((2.5 * pitch) * 2.0).round() / 2.0).clamp(3.0, 8.0))
+                        prog.setups[si].steps[sti].ops[oi].fields.insert(
+                            "run_in",
+                            .Qty(clearnc_core.units.Quantity.mm(ri)),
+                        )
+                        fields_log.push(clearnc_core.process_health.AutoDerivedField {
+                            field: "run_in",
+                            value: "${fmt_trim(ri)}mm",
+                            reason: "servo lead-in distance (~2.5x P=${f2(pitch)}mm)",
+                        })
+                    }
+                }
+
+                // 9. Parting-off centerline feed reduction transition
+                if kind == "part_off"
+                    && wants_auto_secondary
+                    && !prog.setups[si].steps[sti].ops[oi].fields.contains("slow_feed_below")
+                {
+                    let to_dia = q_mm(op_snap.fields, "to_dia") ?? 0.0
+                    if stock_dia > to_dia + 8.0 {
+                        let raw = (to_dia + ((stock_dia - to_dia) * 0.35).clamp(6.0, 16.0)).min(stock_dia - 2.0)
+                        let slow_d = (raw * 2.0).round() / 2.0
+                        prog.setups[si].steps[sti].ops[oi].fields.insert(
+                            "slow_feed_below",
+                            .Qty(clearnc_core.units.Quantity.dia(slow_d)),
+                        )
+                        fields_log.push(clearnc_core.process_health.AutoDerivedField {
+                            field: "slow_feed_below",
+                            value: "dia ${fmt_trim(slow_d)}mm",
+                            reason: "reduces feed near centerline to prevent nib & insert breakage",
+                        })
+                    }
+                }
+
+                if !fields_log.is_empty() {
+                    derived_ops.push(AutoDerivedOp {
+                        setup_index: prog.setups[si].index,
+                        setup_title: prog.setups[si].title.clone(),
+                        step_index: prog.setups[si].steps[sti].index,
+                        step_title: prog.setups[si].steps[sti].title.clone(),
+                        op_index: prog.setups[si].steps[sti].ops[oi].op_index,
+                        op_kind: kind,
+                        tool_name,
+                        source_line: op_snap.span.line,
+                        summary: build_summary_comment(tokens.view_of()),
+                        fields: move fields_log,
+                        max_rpm_cap: op_max_rpm_cap,
+                    })
+                }
+            }
+        }
+
+        // Inject setup-level safe `max_spindle` clamp if CSS was auto-derived and none was declared
+        if any_auto_css && !has_explicit_max_spindle {
+            prog.setups[si].safety.insert(
+                "max_spindle",
+                .Qty(clearnc_core.units.Quantity.rpm(auto_setup_max_rpm)),
+            )
+        }
+    }
+
+    derived_ops
+}
+
+/// Attach auto-derived field lists onto matching operations in a `ProcessHealthReport`.
+pub fn attach_to_process_health(
+    auto_ops: [AutoDerivedOp],
+    mut health: clearnc_core.process_health.ProcessHealthReport,
+) {
+    for ao in auto_ops {
+        for i in 0..health.ops.len() {
+            if health.ops[i].setup_index == ao.setup_index
+                && health.ops[i].step_index == ao.step_index
+                && health.ops[i].op_index == ao.op_index
+                && health.ops[i].op_kind == ao.op_kind
+            {
+                let copied: Vec<clearnc_core.process_health.AutoDerivedField> = []
+                for fl in ao.fields {
+                    copied.push(fl.clone())
+                }
+                health.ops[i].auto_derived = move copied
+                break
+            }
+        }
+    }
+}
+
+/// Annotate a `MotionPlan` with `(AUTO: ...)` operator comments and per-op `max_rpm_cap` clamps.
+pub fn annotate_motion_plan(
+    auto_ops: [AutoDerivedOp],
+    mut plan: clearnc_core.ir.MotionPlan,
+) {
+    for ao in auto_ops {
+        for si in 0..plan.setups.len() {
+            if plan.setups[si].index != ao.setup_index { continue }
+            for mi in 0..plan.setups[si].moves.len() {
+                if plan.setups[si].moves[mi].step_index == ao.step_index
+                    && plan.setups[si].moves[mi].source_line == ao.source_line
+                {
+                    if !ao.summary.is_empty() {
+                        plan.setups[si].moves[mi].meta.extra_str.insert("auto_summary", ao.summary.clone())
+                    }
+                    if ao.max_rpm_cap is .Some(cap) {
+                        let cur = plan.setups[si].moves[mi].max_rpm ?? cap
+                        plan.setups[si].moves[mi].max_rpm = .Some(cur.min(cap))
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Structured Auto-Defaults Audit (Explicit vs Physics Defaults)
+// ============================================================================
+
+priv fn format_eval_val_short(v: clearnc_core.ir.EvalVal) -> str {
+    match v {
+        .Qty(q) => q.format(),
+        .Str(s) => s.clone(),
+        .Ident(s) => s.clone(),
+        .Bool(b) => if b { "true" } else { "false" },
+        _ => "<expr>",
+    }
+}
+
+priv fn numeric_diff_verdict(user_v: f64, auto_v: f64) -> (f64, str) {
+    if auto_v.abs() < 1e-9 {
+        return (0.0, "custom")
+    }
+    let delta = ((user_v - auto_v) / auto_v) * 100.0
+    let verdict = if delta.abs() <= 5.0 {
+        "same"
+    } else if delta < -5.0 {
+        "conservative"
+    } else {
+        "aggressive"
+    }
+    (round1(delta), verdict)
+}
+
+priv fn strip_cutting_params(mut prog: clearnc_core.ir.ExpandedProgram) {
+    let keys: [str; 7] = ["speed", "feed", "step_down", "step_over", "doc", "peck", "coolant"]
+    for si in 0..prog.setups.len() {
+        for sti in 0..prog.setups[si].steps.len() {
+            for oi in 0..prog.setups[si].steps[sti].ops.len() {
+                for k in keys {
+                    let _ = prog.setups[si].steps[sti].ops[oi].fields.remove(k)
+                }
+            }
+        }
+    }
+}
+
+/// Audits explicit user parameters vs ClearNC's physics-derived defaults across a program,
+/// counting redundant (`same`), `conservative`, `aggressive`, `custom`, and `auto_applied` fields,
+/// plus detecting repeated boilerplate across >= 3 operations in a step.
+pub fn audit_program_defaults(
+    prog: clearnc_core.ir.ExpandedProgram,
+    machine: Option<clearnc_core.process_health.MachineEnvelope>,
+) -> AutoDefaultsAudit {
+    // 1. Apply auto-params to a copy of the user program (to discover truly omitted auto fields)
+    let resolved = prog.clone()
+    let applied = apply_auto_params(mut resolved, machine)
+
+    // 2. Build a stripped baseline and run auto-params to obtain pure physics defaults for every op
+    let baseline = prog.clone()
+    strip_cutting_params(mut baseline)
+    let _ = apply_auto_params(mut baseline, machine)
+
+    let audit = AutoDefaultsAudit {}
+    let check_keys: [str; 7] = ["speed", "feed", "step_down", "step_over", "doc", "peck", "coolant"]
+
+    for si in 0..prog.setups.len() {
+        for sti in 0..prog.setups[si].steps.len() {
+            let step_kind_counts: Map<str, u64> = Map.new()
+            let step_kind_lines: Map<str, Vec<u64>> = Map.new()
+
+            for oi in 0..prog.setups[si].steps[sti].ops.len() {
+                let user_op = prog.setups[si].steps[sti].ops[oi]
+                let base_op = baseline.setups[si].steps[sti].ops[oi]
+                let tool_name = f_str(user_op.fields, "tool") ?? ""
+                let is_fin = user_op.kind == "turn_finish"
+                    || user_op.kind == "bore_finish"
+                    || user_op.kind == "profile_inside"
+                    || user_op.kind == "surface_finish"
+
+                let auto_list: Vec<AutoAppliedParam> = []
+                for ao in applied {
+                    if ao.setup_index == prog.setups[si].index
+                        && ao.step_index == prog.setups[si].steps[sti].index
+                        && ao.op_index == user_op.op_index
+                    {
+                        for fl in ao.fields {
+                            auto_list.push(AutoAppliedParam {
+                                key: fl.field.clone(),
+                                value: fl.value.clone(),
+                                reason: fl.reason.clone(),
+                            })
+                            audit.auto_applied_count += 1
+                        }
+                    }
+                }
+
+                let diffs: Vec<ExplicitParamDiff> = []
+                for k in check_keys {
+                    if user_op.fields.get_view(k) is .Some(uv) {
+                        if base_op.fields.get_view(k) is .Some(bv) {
+                            let u_str = format_eval_val_short(uv)
+                            let b_str = format_eval_val_short(bv)
+                            let (dpct, verdict, clean): (Option<f64>, str, bool) = match (uv.as_qty(), bv.as_qty()) {
+                                (.Some(uq), .Some(bq)) => if uq.dimension == bq.dimension {
+                                    let (dp, vd) = numeric_diff_verdict(uq.value, bq.value)
+                                    (.Some(dp), vd, dp.abs() <= 0.5)
+                                } else {
+                                    (.None, "custom", false)
+                                },
+                                _ => if u_str == b_str {
+                                    (.None, "same", true)
+                                } else {
+                                    (.None, "custom", false)
+                                },
+                            }
+                            if verdict == "same" {
+                                audit.redundant_count += 1
+                            } else if verdict == "conservative" {
+                                audit.conservative_count += 1
+                            } else if verdict == "aggressive" {
+                                audit.aggressive_count += 1
+                            } else {
+                                audit.custom_count += 1
+                            }
+                            diffs.push(ExplicitParamDiff {
+                                key: k.clone(),
+                                user_value: u_str,
+                                auto_value: b_str,
+                                delta_pct: dpct,
+                                verdict,
+                                reason: "compared against physics baseline for ${prog.material}",
+                                cleanable: clean,
+                            })
+                        }
+                    }
+                }
+
+                if !diffs.is_empty() {
+                    let prev_c: u64 = step_kind_counts.lookup(user_op.kind) ?? 0
+                    step_kind_counts.insert(user_op.kind.clone(), prev_c + 1)
+                    let prev_lines = match step_kind_lines.lookup(user_op.kind) {
+                        .Some(ls) => ls,
+                        .None => [],
+                    }
+                    prev_lines.push(user_op.span.line)
+                    step_kind_lines.insert(user_op.kind.clone(), move prev_lines)
+                }
+
+                audit.total_ops += 1
+                audit.ops.push(OpDefaultsAudit {
+                    setup_index: prog.setups[si].index,
+                    setup_title: prog.setups[si].title.clone(),
+                    step_index: prog.setups[si].steps[sti].index,
+                    step_title: prog.setups[si].steps[sti].title.clone(),
+                    op_index: user_op.op_index,
+                    op_kind: user_op.kind.clone(),
+                    source_line: user_op.span.line,
+                    tool_name,
+                    auto_applied: move auto_list,
+                    explicit_diffs: move diffs,
+                    is_finishing: is_fin,
+                })
+            }
+
+            // Emit step-level boilerplate suggestion when >= 3 ops of the same kind carry explicit overrides
+            for okind in step_kind_counts.keys_view() {
+                let cnt: u64 = step_kind_counts.lookup(okind) ?? 0
+                if cnt >= 3 {
+                    let lines = match step_kind_lines.lookup(okind) {
+                        .Some(ls) => ls,
+                        .None => [],
+                    }
+                    audit.step_suggestions.push(StepDefaultsSuggestion {
+                        setup_title: prog.setups[si].title.clone(),
+                        step_title: prog.setups[si].steps[sti].title.clone(),
+                        op_kind: okind.clone(),
+                        repeat_count: cnt,
+                        keys: ["speed", "feed"],
+                        source_lines: move lines,
+                        message: "${cnt} '${okind}' ops repeat explicit cutting parameters - consider a step-level defaults block or intent-only auto-parameters",
+                    })
+                }
+            }
+        }
+    }
+
+    audit
+}

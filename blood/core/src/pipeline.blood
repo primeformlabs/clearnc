@@ -1,0 +1,841 @@
+/// Unified pure 4-flavor ClearNC compilation, simulation, verification, certification,
+/// process-health, and setup-card pipeline (`mill_3axis`, `lathe`, `mill_5axis`, `mill_turn`).
+/// Runs with `caps: []`, compile-time `MachineRegistry` service injection, and sealed linear
+/// `UnverifiedPlan -> VerifiedGCode` safety tokens across every flavor.
+namespace clearnc_core.pipeline
+
+/// Complete result of compiling, simulating, verifying, and certifying a ClearNC program.
+@derive(Eq, Show, std.Json)
+pub struct CompileResult {
+    pub ok: bool,
+    pub flavor: str = "mill_3axis",
+    pub controller: str,
+    pub machine_name: str,
+    pub validation: clearnc_core.diagnostics.ValidationReport,
+    @std.Json(omit_empty: true)
+    pub gcode_verification: Option<clearnc_core.diagnostics.ValidationReport> = .None,
+    pub certify_verdicts: Map<str, clearnc_core.certify.CertifyVerdict> = Map.new(),
+    pub setup_nc: Map<str, str> = Map.new(),
+    @std.Json(omit_empty: true)
+    pub source_map: Option<clearnc_core.ir.SourceMap> = .None,
+    @std.Json(omit_empty: true)
+    pub setup_card: Option<clearnc_core.setup_card.SetupCard> = .None,
+    @std.Json(omit_empty: true)
+    pub optimization: Option<clearnc_core.optimizer.OptimizationReport> = .None,
+    pub simulation_collisions: u64 = 0,
+    pub gouge_count: u64 = 0,
+    @std.Json(omit_empty: true)
+    pub process_health_summary: Option<str> = .None,
+}
+
+/// Full compile artifact bundle exposing every typed stage output for Studio/WASM projection.
+pub struct FullCompileBundle {
+    pub ok: bool,
+    pub program_name: Option<str> = .None,
+    pub flavor: str = "",
+    pub controller: str = "",
+    pub machine_name: str = "",
+    pub estimated_cycle_seconds: Option<f64> = .None,
+    pub validation: clearnc_core.diagnostics.ValidationReport = clearnc_core.diagnostics.ValidationReport {},
+    pub gcode_verification: Option<clearnc_core.diagnostics.ValidationReport> = .None,
+    pub gouge_findings: Vec<clearnc_core.gouge_verify.PartGougeFinding> = [],
+    pub certify_verdicts: Map<str, clearnc_core.certify.CertifyVerdict> = Map.new(),
+    pub setup_nc: Map<str, str> = Map.new(),
+    pub setup_order: Vec<str> = [],
+    pub source_map: Option<clearnc_core.ir.SourceMap> = .None,
+    pub motion_plan: Option<clearnc_core.ir.MotionPlan> = .None,
+    pub simulation: Option<clearnc_core.simulate.SimulationResult> = .None,
+    pub setup_card: Option<clearnc_core.setup_card.SetupCard> = .None,
+    pub optimization: Option<clearnc_core.optimizer.OptimizationReport> = .None,
+    pub process_health: Option<clearnc_core.process_health.ProcessHealthReport> = .None,
+    pub process_health_summary: Option<str> = .None,
+    pub envelope_summary: str = "",
+    pub workholding_types: Map<u64, str> = Map.new(),
+    pub total_replayed_moves: u64 = 0,
+}
+
+/// Maps `ControllerDialect` to the fail-closed Mill3 certifier's `Mill3DialectKind`.
+pub fn dialect_to_certify_kind(
+    d: clearnc_core.machines.ControllerDialect,
+) -> clearnc_core.certify.Mill3DialectKind {
+    match d {
+        .MitsubishiM80 => .MitsubishiM80,
+        .FanucIso => .FanucIso,
+        .HaasNgc => .HaasNgc,
+        .Siemens840d => .Siemens840d,
+        .OkumaOsp => .OkumaOsp,
+        _ => .IsoGeneric,
+    }
+}
+
+priv fn dialect_to_mill5_certify_kind(
+    d: clearnc_core.machines.ControllerDialect,
+) -> clearnc_core.certify.Mill5DialectKind {
+    match d {
+        .FanucIso | .MitsubishiM80 | .MazakEia => .FanucIso,
+        .HaasNgc => .HaasNgc,
+        .Siemens840d => .Siemens840d,
+        .OkumaOsp => .OkumaOsp,
+        _ => .IsoGeneric,
+    }
+}
+
+priv fn machine_limits_of(m: clearnc_core.machines.MachineProfile) -> clearnc_core.validator.MachineLimits {
+    clearnc_core.validator.MachineLimits.new(
+        m.kinematics.max_spindle_rpm.to_f64(),
+        m.kinematics.x_travel_mm,
+        m.kinematics.y_travel_mm,
+        m.kinematics.z_travel_mm,
+    )
+}
+
+priv fn machine_envelope_of(m: clearnc_core.machines.MachineProfile) -> clearnc_core.process_health.MachineEnvelope {
+    let mname = if m.name.is_empty() { m.id.clone() } else { m.name.clone() }
+    let has_tsc = m.options.tsc_on_mcode.is_some()
+    clearnc_core.process_health.MachineEnvelope.new(
+        mname,
+        m.kinematics.max_spindle_rpm.to_f64(),
+        m.rated_spindle_power_kw(),
+        m.spindle_base_rpm(),
+        m.rated_max_torque_nm(),
+        has_tsc,
+    )
+}
+
+priv fn extract_keep_out_boxes(setup: clearnc_core.ir.ExpandedSetup) -> Vec<clearnc_core.certify.KeepOutBoxUm> {
+    let boxes: Vec<clearnc_core.certify.KeepOutBoxUm> = []
+    let .Some(ko_val) = setup.workholding.get_view("keep_out") else { return boxes }
+    let .List(items) = ko_val else { return boxes }
+    for item in items {
+        if item is .Call { name, kwargs, .. } {
+            if name == "clamp" || name == "keep_out" || name == "box" {
+                let cname = if kwargs.get_view("name") is .Some(v) { v.as_str() ?? "clamp" } else { "clamp" }
+                let (cx, cy) = if kwargs.get_view("center") is .Some(v) { v.as_xy() ?? (0.0f64, 0.0f64) } else { (0.0f64, 0.0f64) }
+                let (sx, sy) = if kwargs.get_view("size") is .Some(v) { v.as_xy() ?? (0.0f64, 0.0f64) } else { (0.0f64, 0.0f64) }
+                let z_top = if kwargs.get_view("z_top") is .Some(v) { v.as_f64() ?? 20.0 } else { 20.0 }
+                let z_min = if kwargs.get_view("z_min") is .Some(v) { v.as_f64() ?? 0.0 } else { 0.0 }
+                if sx > 0.0 && sy > 0.0 {
+                    boxes.push(clearnc_core.certify.KeepOutBoxUm.from_center_size_mm(
+                        cname,
+                        cx,
+                        cy,
+                        sx,
+                        sy,
+                        z_min,
+                        z_top,
+                    ))
+                }
+            }
+        }
+    }
+    boxes
+}
+
+priv fn build_stage_keep_outs(
+    setup: clearnc_core.ir.ExpandedSetup,
+    initial: [clearnc_core.certify.KeepOutBoxUm],
+) -> Vec<Vec<clearnc_core.certify.KeepOutBoxUm>> {
+    let has_swap = for st in setup.steps {
+        let found = for op in st.ops {
+            if op.kind == "clamp_swap" { break true }
+        } else {
+            false
+        }
+        if found { break true }
+    } else {
+        false
+    }
+    if !has_swap { return [] }
+
+    let current: Vec<clearnc_core.certify.KeepOutBoxUm> = []
+    for b in initial { current.push(b.clone()) }
+    let stages: Vec<Vec<clearnc_core.certify.KeepOutBoxUm>> = [current.clone()]
+
+    for st in setup.steps {
+        for op in st.ops {
+            if op.kind != "clamp_swap" { continue }
+            let released: Vec<str> = []
+            if op.fields.get_view("release_clamps") is .Some(.List(items)) {
+                for it in items {
+                    if it.as_str() is .Some(rn) { released.push(rn) }
+                }
+            }
+            let next_boxes: Vec<clearnc_core.certify.KeepOutBoxUm> = []
+            for b in current {
+                let drop_it = for rn in released {
+                    if rn == b.name { break true }
+                } else {
+                    false
+                }
+                if !drop_it { next_boxes.push(b.clone()) }
+            }
+            current = move next_boxes
+            stages.push(current.clone())
+        }
+    }
+    stages
+}
+
+/// Builds a `Mill3SafetyEnv` for one setup from the resolved `MachineProfile` and setup metadata.
+pub fn build_setup_safety_env(
+    setup: clearnc_core.ir.ExpandedSetup,
+    machine: clearnc_core.machines.MachineProfile,
+) -> clearnc_core.certify.Mill3SafetyEnv {
+    let half_x = clearnc_core.certify.mm_to_um(machine.kinematics.x_travel_mm)
+    let half_y = clearnc_core.certify.mm_to_um(machine.kinematics.y_travel_mm)
+    let trav_z = clearnc_core.certify.mm_to_um(machine.kinematics.z_travel_mm)
+    let bounds = clearnc_core.certify.TravelBoundsUm {
+        x_min: -half_x,
+        x_max: half_x,
+        y_min: -half_y,
+        y_max: half_y,
+        z_min: -trav_z,
+        z_max: trav_z,
+    }
+    let retract_mm = if setup.safety.get_view("retract_z") is .Some(v) { v.as_f64() ?? 30.0 } else { 30.0 }
+    let clearance_mm = if setup.safety.get_view("clearance_z") is .Some(v) { v.as_f64() ?? 2.0 } else { 2.0 }
+    let vise_z_mm = if setup.workholding.get_view("parallels_top_z") is .Some(v) {
+        v.as_f64() ?? -250.0
+    } else {
+        -250.0
+    }
+    let keep_outs = extract_keep_out_boxes(setup)
+    let stage_keep_outs = build_stage_keep_outs(setup, keep_outs.view_of())
+
+    clearnc_core.certify.Mill3SafetyEnv {
+        dialect: dialect_to_certify_kind(machine.dialect),
+        bounds,
+        retract_z_um: clearnc_core.certify.mm_to_um(retract_mm),
+        clearance_z_um: clearnc_core.certify.mm_to_um(clearance_mm),
+        plunge_margin_z_um: 500,
+        vise_z_um: clearnc_core.certify.mm_to_um(vise_z_mm),
+        holder_rad_um: 0,
+        flute_len_um: 0,
+        keep_outs: move keep_outs,
+        stage_keep_outs: move stage_keep_outs,
+    }
+}
+
+priv fn prog_rotary_limits_mdeg(
+    prog: clearnc_core.ir.ExpandedProgram,
+    key: str,
+    use_prog_override: bool,
+    fallback: Option<clearnc_core.machines.AxisLimits>,
+    def_lo: i64,
+    def_hi: i64,
+) -> (i64, i64) {
+    if use_prog_override {
+        if prog.machine.get_view(key) is .Some(.Range { start, end }) {
+            if start.view().as_f64() is .Some(lo) {
+                if end.view().as_f64() is .Some(hi) {
+                    return (clearnc_core.certify.mm_to_um(lo), clearnc_core.certify.mm_to_um(hi))
+                }
+            }
+        }
+    }
+    match fallback {
+        .Some(lim) => (clearnc_core.certify.mm_to_um(lim.min_deg), clearnc_core.certify.mm_to_um(lim.max_deg)),
+        .None => (def_lo, def_hi),
+    }
+}
+
+priv fn build_mill5_safety_env(
+    prog: clearnc_core.ir.ExpandedProgram,
+    machine: clearnc_core.machines.MachineProfile,
+) -> clearnc_core.certify.Mill5SafetyEnv {
+    let arch = machine.kinematics.archetype
+    let prog_arch = if prog.machine.get_view("kinematics") is .Some(v) { v.as_str() ?? "" } else { "" }
+    let use_prog_override = prog_arch.is_empty() || prog_arch == arch
+    let (allow_a, allow_b, allow_c) = if arch == "trunnion_ab" {
+        (true, true, false)
+    } else if arch == "trunnion_ac" {
+        (true, false, true)
+    } else if arch == "trunnion_bc" || arch == "head_table_bc" {
+        (false, true, true)
+    } else {
+        (true, true, true)
+    }
+    let (a_min, a_max) = prog_rotary_limits_mdeg(prog, "a_limits", use_prog_override, machine.kinematics.a_limits_deg, -120_000i64, 120_000i64)
+    let (b_min, b_max) = prog_rotary_limits_mdeg(prog, "b_limits", use_prog_override, machine.kinematics.b_limits_deg, -360_000_000i64, 360_000_000i64)
+    let (c_min, c_max) = prog_rotary_limits_mdeg(prog, "c_limits", use_prog_override, machine.kinematics.c_limits_deg, -360_000_000i64, 360_000_000i64)
+    clearnc_core.certify.Mill5SafetyEnv {
+        dialect: dialect_to_mill5_certify_kind(machine.dialect),
+        rot_bounds: clearnc_core.certify.RotaryBoundsMdeg { a_min, a_max, b_min, b_max, c_min, c_max },
+        safe_rotary_z_um: 20_000,
+        allow_a,
+        allow_b,
+        allow_c,
+    }
+}
+
+priv fn append_diagnostics(
+    mut dst: clearnc_core.diagnostics.ValidationReport,
+    src: clearnc_core.diagnostics.ValidationReport,
+) {
+    for d in src.diagnostics {
+        dst.diagnostics.push(d.clone())
+    }
+}
+
+priv fn join_setup_nc_map(
+    plan: clearnc_core.ir.MotionPlan,
+    setup_nc: Map<str, str>,
+) -> str {
+    let parts: Vec<str> = []
+    for su in plan.setups {
+        let key = "setup_${su.index}"
+        if setup_nc.get_view(key) is .Some(txt) {
+            parts.push(txt.to_owned())
+        }
+    }
+    std.text.join(parts, "\n")
+}
+
+/// Validates any 4-flavor ClearNC source program returning diagnostics, machine ID/name,
+/// and the expanded program IR (for Studio outline summaries).
+pub fn validate_program_bundle(
+    source: str,
+    controller: Option<str>,
+) -> (clearnc_core.diagnostics.ValidationReport, str, str, Option<clearnc_core.ir.ExpandedProgram>) needs { clearnc_core.machines.MachineRegistry } {
+    let (prog_opt, report) = clearnc_core.expander.parse_and_expand(source)
+    let .Some(prog) = prog_opt else {
+        let fb = match controller {
+            .Some(c) => c.clone(),
+            .None => "",
+        }
+        return (report, fb, "", .None)
+    }
+    let ctrl_id = match controller {
+        .Some(c) => if c.is_empty() { clearnc_core.machines.default_machine_id(prog.flavor) } else { c.clone() },
+        .None => clearnc_core.machines.default_machine_id(prog.flavor),
+    }
+    let machine = try {
+        clearnc_core.machines.MachineRegistry.resolve_for_flavor(ctrl_id, prog.flavor)?
+    } catch {
+        clearnc_core.machines.MachineError { message } => {
+            report.add_error("CNC-MC00", "unknown_machine", message, .None, .None, .None, .None)
+            return (report, ctrl_id, "", .Some(prog))
+        }
+    }
+    let m_env = machine_envelope_of(machine)
+    let _ = clearnc_core.multi_tool_planner.plan_multi_tool_ops(mut prog, .Some(m_env.clone()), mut report)
+    let _ = clearnc_core.auto_params.apply_auto_params(mut prog, .Some(m_env.clone()))
+    let limits = machine_limits_of(machine)
+    let val_rep = clearnc_core.validator.validate_expanded(prog, .Some(limits))
+    append_diagnostics(mut report, val_rep)
+    let mname = if machine.name.is_empty() { machine.id.clone() } else { machine.name.clone() }
+    (report, machine.id, mname, .Some(prog))
+}
+
+/// Validates any 4-flavor ClearNC source program (`mill_3axis`, `lathe`, `mill_5axis`, `mill_turn`)
+/// against the selected (or flavor-default) machine profile without compiling G-code.
+pub fn validate_program_full(
+    source: str,
+    controller: Option<str>,
+) -> (clearnc_core.diagnostics.ValidationReport, str, str) needs { clearnc_core.machines.MachineRegistry } {
+    let (report, cid, mname, _) = validate_program_bundle(source, controller)
+    (report, cid, mname)
+}
+
+/// Backward-compatible Mill3 validation entry point.
+pub fn validate_program_mill3(
+    source: str,
+    controller: str,
+) -> (clearnc_core.diagnostics.ValidationReport, str, str) needs { clearnc_core.machines.MachineRegistry } {
+    let ctrl_opt: Option<str> = if controller.is_empty() { .None } else { .Some(controller.clone()) }
+    validate_program_full(source, ctrl_opt)
+}
+
+/// Runs only expansion, validation, optimization, planning, and simulation (no post-processing).
+pub fn simulate_program_bundle(
+    source: str,
+    optimize_tool_changes: bool,
+    resolution: clearnc_core.simulate.SimResolution,
+) -> (clearnc_core.diagnostics.ValidationReport, Option<str>, Option<str>, Option<clearnc_core.simulate.SimulationResult>, Option<clearnc_core.optimizer.OptimizationReport>, Map<u64, str>) needs { clearnc_core.machines.MachineRegistry } {
+    let (prog_opt, validation) = clearnc_core.expander.parse_and_expand(source)
+    let .Some(prog) = prog_opt else {
+        return (validation, .None, .None, .None, .None, Map.new())
+    }
+    let pname = prog.name.clone()
+    let flavor = prog.flavor.clone()
+    let ctrl_id = clearnc_core.machines.default_machine_id(flavor)
+    let machine_opt = clearnc_core.machines.MachineRegistry.resolve(ctrl_id)
+    let m_env_opt: Option<clearnc_core.process_health.MachineEnvelope> = match machine_opt {
+        .Some(m) => .Some(machine_envelope_of(m)),
+        .None => .None,
+    }
+    let _ = clearnc_core.multi_tool_planner.plan_multi_tool_ops(mut prog, m_env_opt.clone(), mut validation)
+    let _ = clearnc_core.auto_params.apply_auto_params(mut prog, m_env_opt)
+    if flavor == "mill_3axis" {
+        prog = clearnc_core.workholding_stages.distribute_multistage_program(prog)
+    }
+    let limits_opt: Option<clearnc_core.validator.MachineLimits> = match machine_opt {
+        .Some(m) => .Some(machine_limits_of(m)),
+        .None => .None,
+    }
+    let val_rep = clearnc_core.validator.validate_expanded(prog, limits_opt)
+    append_diagnostics(mut validation, val_rep)
+    if !validation.ok() {
+        return (validation, .Some(pname), .Some(flavor), .None, .None, Map.new())
+    }
+    let (opt_prog, opt_report) = clearnc_core.optimizer.optimize_program(prog, optimize_tool_changes)
+    let wh_types: Map<u64, str> = Map.new()
+    for su in opt_prog.setups {
+        if su.workholding.get_view("type") is .Some(v) {
+            if v.as_str() is .Some(t) {
+                wh_types.insert(su.index, t)
+            }
+        }
+    }
+    let unverified: clearnc_core.ir.UnverifiedPlan = match flavor {
+        "lathe" => clearnc_core.compiler_lathe.compile_lathe_with_machine_unverified(opt_prog, machine_opt),
+        "mill_5axis" => clearnc_core.compiler_mill5.compile_mill5_unverified(opt_prog),
+        "mill_turn" => clearnc_core.compiler_millturn.compile_millturn_unverified(opt_prog),
+        _ => clearnc_core.compiler_mill3.compile_mill3_unverified(opt_prog),
+    }
+    let sim = clearnc_core.simulate.simulate_program_with_resolution(opt_prog, unverified.plan_view(), resolution)
+    clearnc_core.ir.UnverifiedPlan.discard(move unverified)
+    (validation, .Some(pname), .Some(flavor), .Some(move sim), .Some(move opt_report), move wh_types)
+}
+
+/// Full compile pipeline returning the complete typed `FullCompileBundle` (used by Studio/WASM),
+/// honoring optional decoupled `tooling_map` (`T`/`H`/`D`) tool-offset overrides.
+pub fn compile_program_bundle_with_tooling(
+    source: str,
+    controller: Option<str>,
+    optimize_tool_changes: bool,
+    resolution: clearnc_core.simulate.SimResolution,
+    program_number: u32,
+    tooling_map: Option<Map<str, clearnc_core.ir.ToolSlot>>,
+    mill3_post: clearnc_core.ir.Mill3PostOptions,
+    lathe_post: clearnc_core.ir.LathePostOptions,
+    mill5_post: clearnc_core.ir.Mill5PostOptions,
+    millturn_post: clearnc_core.ir.MillTurnPostOptions,
+) -> FullCompileBundle needs { clearnc_core.machines.MachineRegistry } {
+    let (prog_opt, validation) = clearnc_core.expander.parse_and_expand(source)
+    let .Some(prog) = prog_opt else {
+        let fb = match controller {
+            .Some(c) => c.clone(),
+            .None => "",
+        }
+        return FullCompileBundle {
+            ok: false,
+            flavor: "",
+            controller: fb,
+            machine_name: "",
+            validation,
+        }
+    }
+
+    let program_name = prog.name.clone()
+    let flavor = prog.flavor.clone()
+    let ctrl_id = match controller {
+        .Some(c) => if c.is_empty() { clearnc_core.machines.default_machine_id(flavor) } else { c.clone() },
+        .None => clearnc_core.machines.default_machine_id(flavor),
+    }
+
+    // 2. Resolve controller profile via compile-time MachineRegistry (all 59 machines).
+    let machine = try {
+        clearnc_core.machines.MachineRegistry.resolve_for_flavor(ctrl_id, flavor)?
+    } catch {
+        clearnc_core.machines.MachineError { message } => {
+            validation.add_error("CNC-MC00", "unknown_machine", message, .None, .None, .None, .None)
+            return FullCompileBundle {
+                ok: false,
+                program_name: .Some(program_name),
+                flavor,
+                controller: ctrl_id,
+                machine_name: "",
+                validation,
+            }
+        }
+    }
+    let mname = if machine.name.is_empty() { machine.id.clone() } else { machine.name.clone() }
+    let m_env = machine_envelope_of(machine)
+
+    // 3. Multi-tool planner + intent-only auto-params + multi-stage workholding distribution.
+    let _ = clearnc_core.multi_tool_planner.plan_multi_tool_ops(mut prog, .Some(m_env.clone()), mut validation)
+    let _ = clearnc_core.auto_params.apply_auto_params(mut prog, .Some(m_env.clone()))
+    if flavor == "mill_3axis" {
+        prog = clearnc_core.workholding_stages.distribute_multistage_program(prog)
+    }
+
+    // 4. Static 4-flavor safety + machine-envelope validation.
+    let limits = machine_limits_of(machine)
+    let val_rep = clearnc_core.validator.validate_expanded(prog, .Some(limits))
+    append_diagnostics(mut validation, val_rep)
+    if !validation.ok() {
+        return FullCompileBundle {
+            ok: false,
+            program_name: .Some(program_name),
+            flavor,
+            controller: machine.id,
+            machine_name: mname,
+            validation,
+        }
+    }
+
+    // 5. Dependency-safe tool-change optimizer.
+    let (opt_prog, opt_report) = clearnc_core.optimizer.optimize_program(prog, optimize_tool_changes)
+
+    let wh_types: Map<u64, str> = Map.new()
+    for su in opt_prog.setups {
+        if su.workholding.get_view("type") is .Some(v) {
+            if v.as_str() is .Some(t) {
+                wh_types.insert(su.index, t)
+            }
+        }
+    }
+
+    // 6. Flavor-specific CAM compiler -> sealed linear `UnverifiedPlan` token!
+    let unverified: clearnc_core.ir.UnverifiedPlan = match flavor {
+        "lathe" => clearnc_core.compiler_lathe.compile_lathe_with_machine_unverified(opt_prog, .Some(machine.clone())),
+        "mill_5axis" => clearnc_core.compiler_mill5.compile_mill5_unverified(opt_prog),
+        "mill_turn" => clearnc_core.compiler_millturn.compile_millturn_unverified(opt_prog),
+        _ => clearnc_core.compiler_mill3.compile_mill3_unverified(opt_prog),
+    }
+
+    // 7. Material-removal & crash simulation + process health + setup card (read via plan_view).
+    let sim = clearnc_core.simulate.simulate_program_with_resolution(opt_prog, unverified.plan_view(), resolution)
+    let health = clearnc_core.process_health.evaluate_process_health(
+        opt_prog,
+        .Some(m_env),
+        .Some(unverified.plan_view()),
+    )
+    let health_summary = "${health.overall_status} (optimal=${health.optimal_count}, caution=${health.caution_count}, risk=${health.risk_count}, peak_load=${health.peak_load_pct.round()}%)"
+    let card = clearnc_core.setup_card.build_setup_card(
+        opt_prog,
+        unverified.plan_view(),
+        machine.id,
+        mname,
+    )
+    let est_cycle = card.estimated_cycle_seconds
+    let plan_copy = unverified.plan_view().to_owned()
+    let total_replayed_moves: u64 = 0
+    for su in plan_copy.setups {
+        total_replayed_moves += su.moves.len()
+    }
+    let setup_order: Vec<str> = []
+    for su in plan_copy.setups {
+        setup_order.push("setup_${su.index}")
+    }
+    let envelope_summary = "max_rpm=${machine.kinematics.max_spindle_rpm}, x=${machine.kinematics.x_travel_mm}mm, y=${machine.kinematics.y_travel_mm}mm, z=${machine.kinematics.z_travel_mm}mm"
+
+    // 8. Flavor-specific G-code post-processor.
+    let gcode_verif = clearnc_core.diagnostics.ValidationReport.new()
+    let (setup_nc, source_map): (Map<str, str>, clearnc_core.ir.SourceMap) = match flavor {
+        "lathe" => {
+            try {
+                clearnc_core.post_lathe.post_lathe_setups(
+                    unverified.plan_view(),
+                    machine.id,
+                    tooling_map.clone(),
+                    program_number,
+                    lathe_post,
+                )?
+            } catch {
+                clearnc_core.post_lathe.LathePostError { .. } => {
+                    let lcfg = clearnc_core.post_lathe.LathePostMachineConfig.from_profile(machine)
+                    let (nc, sm) = clearnc_core.post_lathe.post_lathe_with_config(
+                        unverified.plan_view(),
+                        lcfg,
+                        tooling_map.clone(),
+                        program_number,
+                        lathe_post,
+                    )
+                    let m: Map<str, str> = Map.new()
+                    m.insert("setup_1", move nc)
+                    (m, sm)
+                }
+            }
+        }
+        "mill_5axis" => {
+            let m5cfg = try {
+                clearnc_core.post_mill5.Mill5MachineConfig.resolve(machine.id)?
+            } catch {
+                clearnc_core.post_mill5.Mill5PostError { .. } => clearnc_core.post_mill5.Mill5MachineConfig.fanuc_5axis()
+            }
+            clearnc_core.post_mill5.post_mill5_with_config(
+                unverified.plan_view(),
+                m5cfg,
+                tooling_map.clone(),
+                program_number,
+                mill5_post,
+            )
+        }
+        "mill_turn" => {
+            clearnc_core.post_millturn.post_millturn_for_machine_with_options(
+                unverified.plan_view(),
+                machine,
+                machine.id,
+                tooling_map.clone(),
+                program_number,
+                millturn_post,
+            )
+        }
+        _ => {
+            clearnc_core.post_mill3.post_mill3_with_machine(
+                unverified.plan_view(),
+                machine,
+                tooling_map.clone(),
+                program_number,
+                mill3_post,
+            )
+        }
+    }
+
+    // 9. Controller compliance audit (`CNC-GC12`) on every setup's NC output.
+    for setup in opt_prog.setups {
+        let key = "setup_${setup.index}"
+        if setup_nc.get_view(key) is .Some(nc_text) {
+            let issues = clearnc_core.sanitize.audit_gcode_controller_compliance(nc_text, machine.dialect)
+            for iss in issues {
+                gcode_verif.add_error(
+                    "CNC-GC12",
+                    "gcode_controller_compliance",
+                    iss.message,
+                    .Some(clearnc_core.diagnostics.SourceSpan.new(iss.line, 1)),
+                    .Some(setup.title.clone()),
+                    .None,
+                    .Some(iss.hint.clone()),
+                )
+            }
+        }
+    }
+
+    // 10. Finished-part gouge verification (`CNC-GC06`) across all 4 flavors.
+    let gouge_pockets: Option<Map<str, u64>> = match tooling_map {
+        .Some(tm) => {
+            let pm: Map<str, u64> = Map.new()
+            tm.for_each { k, v => pm.insert(k.clone(), v.tool_number) }
+            .Some(pm)
+        }
+        .None => .None,
+    }
+    let gouge_res = clearnc_core.gouge_verify.verify_finished_part_gouges_for_controller(
+        opt_prog,
+        unverified.plan_view(),
+        setup_nc,
+        gouge_pockets,
+        .Some(machine.id.clone()),
+    )
+    let gouge_findings = gouge_res.findings
+
+    // 11. Independent 4-flavor G-code verification consuming linear `UnverifiedPlan -> VerifiedGCode`!
+    let verify_ok = match flavor {
+        "lathe" => {
+            let lcfg = clearnc_core.gcode_verify_lathe.VerifyLatheConfig.for_controller(machine.id)
+            try {
+                let verified = clearnc_core.gcode_verify_lathe.certify_lathe_plan(
+                    move unverified,
+                    machine.id,
+                    setup_nc,
+                    source_map,
+                    lcfg,
+                )?
+                append_diagnostics(mut gcode_verif, verified.report())
+                gcode_verif.ok()
+            } catch {
+                clearnc_core.ir.VerificationFailed { report, .. } => {
+                    append_diagnostics(mut gcode_verif, report)
+                    false
+                }
+            }
+        }
+        "mill_5axis" => {
+            let m5v = clearnc_core.gcode_verify_mill5.VerifyMill5Config.for_controller(machine.id)
+            let rep5 = clearnc_core.gcode_verify_mill5.verify_mill5_gcode(unverified.plan_view(), setup_nc, m5v)
+            let combined = join_setup_nc_map(unverified.plan_view(), setup_nc)
+            try {
+                let verified = unverified.into_verified(machine.id, combined, source_map.clone(), move rep5)?
+                append_diagnostics(mut gcode_verif, verified.report())
+                gcode_verif.ok()
+            } catch {
+                clearnc_core.ir.VerificationFailed { report, .. } => {
+                    append_diagnostics(mut gcode_verif, report)
+                    false
+                }
+            }
+        }
+        "mill_turn" => {
+            let mtv = clearnc_core.gcode_verify_millturn.VerifyMillTurnConfig.for_controller(machine.id)
+            let rep_mt = clearnc_core.gcode_verify_millturn.verify_millturn_gcode(unverified.plan_view(), setup_nc, mtv)
+            let combined = join_setup_nc_map(unverified.plan_view(), setup_nc)
+            try {
+                let verified = unverified.into_verified(machine.id, combined, source_map.clone(), move rep_mt)?
+                append_diagnostics(mut gcode_verif, verified.report())
+                gcode_verif.ok()
+            } catch {
+                clearnc_core.ir.VerificationFailed { report, .. } => {
+                    append_diagnostics(mut gcode_verif, report)
+                    false
+                }
+            }
+        }
+        _ => {
+            let verify_cfg = clearnc_core.gcode_verify_mill3.VerifyControllerConfig.for_controller(machine.id)
+            try {
+                let verified = clearnc_core.gcode_verify_mill3.certify_mill3_plan_with_tooling(
+                    move unverified,
+                    machine.id,
+                    setup_nc,
+                    source_map,
+                    tooling_map,
+                    verify_cfg,
+                )?
+                append_diagnostics(mut gcode_verif, verified.report())
+                gcode_verif.ok()
+            } catch {
+                clearnc_core.ir.VerificationFailed { report, .. } => {
+                    append_diagnostics(mut gcode_verif, report)
+                    false
+                }
+            }
+        }
+    }
+
+    // 12. 4-flavor exact-integer Fail-Closed Safety Gate on every setup's NC program.
+    let certify_verdicts: Map<str, clearnc_core.certify.CertifyVerdict> = Map.new()
+    let all_certified = true
+    for setup in opt_prog.setups {
+        let key = "setup_${setup.index}"
+        if setup_nc.get_view(key) is .Some(nc_text) {
+            let verdict = match flavor {
+                "lathe" => {
+                    let lenv = clearnc_core.certify.LatheSafetyEnv {
+                        max_rpm: machine.kinematics.max_spindle_rpm.to_i64(),
+                        safe_x_um: 120_000,
+                        safe_z_um: 50_000,
+                        chuck_z_um: -250_000,
+                    }
+                    clearnc_core.certify.verify_lathe_safety_gate(nc_text, lenv)
+                }
+                "mill_5axis" => {
+                    let m5env = build_mill5_safety_env(opt_prog, machine)
+                    clearnc_core.certify.verify_mill5_safety_gate(nc_text, m5env)
+                }
+                "mill_turn" => {
+                    let mtd: clearnc_core.certify.MillTurnDialectKind = if machine.dialect == .OkumaOsp {
+                        .OkumaMultus
+                    } else {
+                        .MazakIntegrex
+                    }
+                    let mtenv = clearnc_core.certify.MillTurnSafetyEnv {
+                        dialect: mtd,
+                        max_rpm: machine.kinematics.max_spindle_rpm.to_i64(),
+                    }
+                    clearnc_core.certify.verify_millturn_safety_gate(nc_text, mtenv)
+                }
+                _ => {
+                    let env = build_setup_safety_env(setup, machine)
+                    clearnc_core.certify.verify_mill3_safety_gate(nc_text, env)
+                }
+            }
+            if !verdict.certified { all_certified = false }
+            certify_verdicts.insert(key, move verdict)
+        }
+    }
+
+    let overall_ok = validation.ok() && verify_ok && gcode_verif.ok() && all_certified
+    FullCompileBundle {
+        ok: overall_ok,
+        program_name: .Some(program_name),
+        flavor,
+        controller: machine.id,
+        machine_name: mname,
+        estimated_cycle_seconds: .Some(est_cycle),
+        validation,
+        gcode_verification: .Some(move gcode_verif),
+        gouge_findings: move gouge_findings,
+        certify_verdicts: move certify_verdicts,
+        setup_nc: move setup_nc,
+        setup_order: move setup_order,
+        source_map: .Some(move source_map),
+        motion_plan: .Some(move plan_copy),
+        simulation: .Some(move sim),
+        setup_card: .Some(move card),
+        optimization: .Some(move opt_report),
+        process_health: .Some(move health),
+        process_health_summary: .Some(move health_summary),
+        envelope_summary,
+        workholding_types: move wh_types,
+        total_replayed_moves,
+    }
+}
+
+/// Full compile pipeline without custom `tooling_map` override.
+pub fn compile_program_bundle(
+    source: str,
+    controller: Option<str>,
+    optimize_tool_changes: bool,
+    resolution: clearnc_core.simulate.SimResolution,
+    program_number: u32,
+    mill3_post: clearnc_core.ir.Mill3PostOptions,
+    lathe_post: clearnc_core.ir.LathePostOptions,
+    mill5_post: clearnc_core.ir.Mill5PostOptions,
+    millturn_post: clearnc_core.ir.MillTurnPostOptions,
+) -> FullCompileBundle needs { clearnc_core.machines.MachineRegistry } {
+    compile_program_bundle_with_tooling(
+        source,
+        controller,
+        optimize_tool_changes,
+        resolution,
+        program_number,
+        .None,
+        mill3_post,
+        lathe_post,
+        mill5_post,
+        millturn_post,
+    )
+}
+
+/// Runs the complete unified 4-flavor pure ClearNC pipeline (`mill_3axis`, `lathe`, `mill_5axis`,
+/// `mill_turn`):
+pub fn compile_program_full(
+    source: str,
+    controller: Option<str>,
+    optimize_tool_changes: bool,
+) -> CompileResult needs { clearnc_core.machines.MachineRegistry } {
+    let b = compile_program_bundle(
+        source,
+        controller,
+        optimize_tool_changes,
+        .High,
+        1000u32,
+        clearnc_core.ir.Mill3PostOptions {},
+        clearnc_core.ir.LathePostOptions {},
+        clearnc_core.ir.Mill5PostOptions {},
+        clearnc_core.ir.MillTurnPostOptions {},
+    )
+    let sim_collisions = match b.simulation {
+        .Some(s) => s.collision_count,
+        .None => 0,
+    }
+    let gouge_count = b.gouge_findings.len()
+    CompileResult {
+        ok: b.ok,
+        flavor: b.flavor,
+        controller: b.controller,
+        machine_name: b.machine_name,
+        validation: b.validation,
+        gcode_verification: b.gcode_verification,
+        certify_verdicts: b.certify_verdicts,
+        setup_nc: b.setup_nc,
+        source_map: b.source_map,
+        setup_card: b.setup_card,
+        optimization: b.optimization,
+        simulation_collisions: sim_collisions,
+        gouge_count,
+        process_health_summary: b.process_health_summary,
+    }
+}
+
+/// Backward-compatible Mill3 compilation entry point.
+pub fn compile_program_mill3(
+    source: str,
+    controller: str,
+    optimize_tool_changes: bool,
+) -> CompileResult needs { clearnc_core.machines.MachineRegistry } {
+    let ctrl_opt: Option<str> = if controller.is_empty() { .None } else { .Some(controller.clone()) }
+    compile_program_full(source, ctrl_opt, optimize_tool_changes)
+}

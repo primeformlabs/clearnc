@@ -1,0 +1,879 @@
+/// Independent 2-axis CNC Lathe G-code verifier (`clearnc_core.gcode_verify_lathe`).
+///
+/// Pure-Blood (`caps: []`), compiles independently of `machines.blood` and `post_lathe`.
+/// Supports Fanuc ISO, Haas ST-10/NGC, Syntec Lathe, Siemens SINUMERIK 828D (`DIAMON`, `LIMS=`,
+/// `CR=`, `SUPA`, `G71`), and Okuma OSP-L (`$*.MIN%`, 6-digit `Tttxxoo`, `G71` threading, `M02`).
+///
+/// Enforces:
+/// - `CNC-GC01`: Syntax, dialect framing (`O<num>` / `%_N_..._MPF` / `$*.MIN%`, `M30`/`M02`).
+/// - `CNC-GC02`: `G96` CSS requires `G50 S..` / `LIMS=..` clamp; threading (`G76`/`G92`/`G33`/Okuma `G71`)
+///   forbids `G96` CSS (requires `G97`); canned turning cycles (`G70`/`G71`/`G72`/`G74`/`G75`/`G76`/`G92`/`G33`);
+///   turret/offset/TNRC/spindle safety at tool change and program end.
+/// - `CNC-GC03`: XZ-plane arc geometry (`I`/`K` or `R`/`CR=`).
+/// - `CNC-GC04`: 1:1 replayed `(X_dia, Z)` motion equivalence against `MotionPlan` within `0.05` mm.
+namespace clearnc_core.gcode_verify_lathe
+
+pub const LATHE_COMPARE_TOL_MM: f64 = 0.05
+pub const LATHE_ARC_TOL_MM: f64 = 0.05
+
+/// Lightweight controller config for independent 2-axis lathe verification.
+@derive(Eq, Show)
+pub struct VerifyLatheConfig {
+    /// `"fanuc_lathe" | "haas_st10" | "syntec_lathe" | "siemens_828d_lathe" | "okuma_lb3000"`.
+    pub dialect: str,
+    pub allow_leading_percent: bool,
+    pub is_siemens: bool,
+    pub is_okuma: bool,
+    pub is_haas: bool,
+    pub is_syntec: bool,
+    pub max_rpm_limit: f64,
+}
+
+pub fn VerifyLatheConfig.fanuc_lathe() -> VerifyLatheConfig {
+    VerifyLatheConfig {
+        dialect: "fanuc_lathe",
+        allow_leading_percent: true,
+        is_siemens: false,
+        is_okuma: false,
+        is_haas: false,
+        is_syntec: false,
+        max_rpm_limit: 4500.0,
+    }
+}
+
+pub fn VerifyLatheConfig.haas_st10() -> VerifyLatheConfig {
+    VerifyLatheConfig {
+        dialect: "haas_st10",
+        allow_leading_percent: true,
+        is_siemens: false,
+        is_okuma: false,
+        is_haas: true,
+        is_syntec: false,
+        max_rpm_limit: 6000.0,
+    }
+}
+
+pub fn VerifyLatheConfig.syntec_lathe() -> VerifyLatheConfig {
+    VerifyLatheConfig {
+        dialect: "syntec_lathe",
+        allow_leading_percent: true,
+        is_siemens: false,
+        is_okuma: false,
+        is_haas: false,
+        is_syntec: true,
+        max_rpm_limit: 4500.0,
+    }
+}
+
+pub fn VerifyLatheConfig.siemens_828d_lathe() -> VerifyLatheConfig {
+    VerifyLatheConfig {
+        dialect: "siemens_828d_lathe",
+        allow_leading_percent: false,
+        is_siemens: true,
+        is_okuma: false,
+        is_haas: false,
+        is_syntec: false,
+        max_rpm_limit: 4500.0,
+    }
+}
+
+pub fn VerifyLatheConfig.okuma_lb3000() -> VerifyLatheConfig {
+    VerifyLatheConfig {
+        dialect: "okuma_lb3000",
+        allow_leading_percent: false,
+        is_siemens: false,
+        is_okuma: true,
+        is_haas: false,
+        is_syntec: false,
+        max_rpm_limit: 5000.0,
+    }
+}
+
+pub fn VerifyLatheConfig.for_controller(controller: str) -> VerifyLatheConfig {
+    if controller.contains("siemens") {
+        return VerifyLatheConfig.siemens_828d_lathe()
+    }
+    if controller.contains("okuma") {
+        return VerifyLatheConfig.okuma_lb3000()
+    }
+    if controller.contains("haas") {
+        return VerifyLatheConfig.haas_st10()
+    }
+    if controller.contains("syntec") {
+        return VerifyLatheConfig.syntec_lathe()
+    }
+    VerifyLatheConfig.fanuc_lathe()
+}
+
+/// Replayed 2-axis lathe motion event for `MotionPlan` equivalence checks.
+@derive(Eq, Show)
+pub enum LatheReplayEvent {
+    ToolChange { line: u64, station: u64, offset: u64 },
+    Rapid { line: u64, dia: f64, z: f64 },
+    Linear { line: u64, dia: f64, z: f64 },
+    Arc { line: u64, cw: bool, dia: f64, z: f64 },
+    Cycle { line: u64, kind: str, dia: f64, z: f64 },
+}
+
+/// Decodes a lathe `T` word into `(station, offset)`:
+/// - 6-digit Okuma `Tttxxoo` (`>= 10000`) -> `((t / 100) % 100, t % 100)`
+/// - 4-digit Fanuc/Haas/Syntec `Txxoo` (`>= 100`) -> `(t / 100, t % 100)`
+/// - 1-2 digit Siemens `T<st>` (`< 100`) -> `(t, t)`
+pub fn decode_lathe_tool_word(t_raw: i64) -> (u64, u64) {
+    let t: u64 = if t_raw > 0 { t_raw.to_u64() } else { 0 }
+    if t >= 10_000 {
+        ((t / 100) % 100, t % 100)
+    } else if t >= 100 {
+        (t / 100, t % 100)
+    } else {
+        (t, t)
+    }
+}
+
+priv fn add_lathe_err(
+    mut report: clearnc_core.diagnostics.ValidationReport,
+    code: str,
+    rule: str,
+    program_key: str,
+    line_no: u64,
+    message: str,
+    hint: Option<str>,
+    setup_idx: Option<u64>,
+) {
+    let setup_lbl = "${program_key} (NC L${line_no})"
+    let span: Option<clearnc_core.diagnostics.SourceSpan> = if line_no > 0 {
+        .Some(clearnc_core.diagnostics.SourceSpan.new(line_no, 1))
+    } else {
+        .None
+    }
+    report.add_error(code, rule, "[${program_key} L${line_no}] ${message}", span, .Some(setup_lbl), .None, hint)
+    if setup_idx is .Some(si) {
+        report.attach_last_hierarchy(.Some(si), .None, .None)
+    }
+}
+
+priv fn fmt3(v: f64) -> str {
+    let c = if v.abs() < 0.0005 { 0.0 } else { v }
+    std.text.fmt_f64_fixed(c, 3)
+}
+
+priv fn to_upper_b(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' { b - ('a' - 'A') } else { b }
+}
+
+priv fn upper_s(s: view str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        buf.push_byte(to_upper_b(s.byte(i)))
+    }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+priv fn extract_key_eq_f64(line_up: view str, key_eq: str) -> Option<f64> {
+    let pos = try { line_up.find(key_eq)? } catch { std.NotFound { .. } => return .None }
+    let start = pos + key_eq.len()
+    let end = start
+    if end < line_up.len() && (line_up.byte(end) == '+' || line_up.byte(end) == '-') {
+        end += 1
+    }
+    while end < line_up.len() && ((line_up.byte(end) >= '0' && line_up.byte(end) <= '9') || line_up.byte(end) == '.') {
+        end += 1
+    }
+    if end <= start { return .None }
+    let raw: view str = line_up[start..end]
+    let norm = if raw.ends_with(".") { "${raw}0" } else { raw.to_owned() }
+    try { .Some(std.num.parse_f64(norm)?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn strip_siemens_keywords_for_lex(line: view str) -> (str, bool, bool, bool, Option<f64>, Option<f64>) {
+    // Strip `;` comment first
+    let semi_pos: Option<u64> = try { .Some(line.find(";")?) } catch { std.NotFound { .. } => .None }
+    let code_only: view str = match semi_pos {
+        .Some(sc) => line[0..sc],
+        .None => line,
+    }
+    let up = upper_s(code_only)
+    let has_diamon = up.contains("DIAMON")
+    let has_diamof = up.contains("DIAMOF")
+    let has_supa = up.contains("SUPA")
+    let lims = extract_key_eq_f64(up, "LIMS=")
+    let cr = extract_key_eq_f64(up, "CR=")
+
+    // Remove recognized Siemens keywords and key=val tokens before ISO word lexing
+    let parts = up.split(" ")
+    let kept: Vec<str> = []
+    for p in parts {
+        let t = p.trim()
+        if t.is_empty() { continue }
+        if t == "DIAMON" || t == "DIAMOF" || t == "SUPA" || t == "G95" || t == "G94" {
+            if t == "G95" || t == "G94" { kept.push(t) }
+            continue
+        }
+        if t.starts_with("LIMS=") || t.starts_with("CR=") {
+            continue
+        }
+        kept.push(t)
+    }
+    (std.text.join(kept, " "), has_diamon, has_diamof, has_supa, lims, cr)
+}
+
+priv fn validate_lathe_arc(
+    mut report: clearnc_core.diagnostics.ValidationReport,
+    program_key: str,
+    setup_idx: Option<u64>,
+    line_no: u64,
+    dia0: f64,
+    z0: f64,
+    dia1: f64,
+    z1: f64,
+    i_opt: Option<f64>,
+    k_opt: Option<f64>,
+    r_opt: Option<f64>,
+) {
+    if i_opt.is_none() && k_opt.is_none() && r_opt.is_none() {
+        add_lathe_err(
+            mut report,
+            "CNC-GC03",
+            "gcode_invalid_arc",
+            program_key,
+            line_no,
+            "Lathe arc (G02/G03) is missing both I/K center offset and R radius.",
+            .Some("Specify I/K or R (or CR= on Siemens) on every lathe G02/G03 arc."),
+            setup_idx,
+        )
+        return
+    }
+    let r0 = dia0 * 0.5
+    let r1 = dia1 * 0.5
+    if i_opt.is_some() || k_opt.is_some() {
+        let iv = i_opt ?? 0.0
+        let kv = k_opt ?? 0.0
+        let rad_start = iv.hypot(kv)
+        let cr = r0 + iv
+        let cz = z0 + kv
+        let rad_end = (r1 - cr).hypot(z1 - cz)
+        if rad_start < 1e-4 {
+            add_lathe_err(
+                mut report,
+                "CNC-GC03",
+                "gcode_invalid_arc",
+                program_key,
+                line_no,
+                "Lathe arc (G02/G03) has zero radius (I=0, K=0).",
+                .None,
+                setup_idx,
+            )
+        } else if (rad_start - rad_end).abs() > LATHE_ARC_TOL_MM {
+            add_lathe_err(
+                mut report,
+                "CNC-GC03",
+                "gcode_invalid_arc",
+                program_key,
+                line_no,
+                "Lathe XZ arc endpoint does not lie on circle: start R=${fmt3(rad_start)}mm vs end R=${fmt3(rad_end)}mm.",
+                .None,
+                setup_idx,
+            )
+        }
+    } else if r_opt is .Some(rv) {
+        let chord = (r1 - r0).hypot(z1 - z0)
+        if rv.abs() < 1e-4 || 2.0 * rv.abs() + LATHE_ARC_TOL_MM < chord {
+            add_lathe_err(
+                mut report,
+                "CNC-GC03",
+                "gcode_invalid_arc",
+                program_key,
+                line_no,
+                "Impossible lathe arc radius R${fmt3(rv)}mm for XZ chord ${fmt3(chord)}mm.",
+                .None,
+                setup_idx,
+            )
+        }
+    }
+}
+
+priv fn parse_setup_key(key: str) -> Option<u64> {
+    if !key.starts_with("setup_") { return .None }
+    let tail: view str = key[6..]
+    try { .Some(std.num.parse_u64(tail)?) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn find_setup_pos(plan: clearnc_core.ir.MotionPlan, idx: u64) -> Option<u64> {
+    for i in 0..plan.setups.len() {
+        if plan.setups[i].index == idx { return .Some(i) }
+    }
+    .None
+}
+
+priv fn verify_single_lathe_setup(
+    mut report: clearnc_core.diagnostics.ValidationReport,
+    program_key: str,
+    nc_text: str,
+    plan: clearnc_core.ir.MotionPlan,
+    setup_pos_opt: Option<u64>,
+    setup_idx: Option<u64>,
+    cfg: VerifyLatheConfig,
+) {
+    let raw_lines = nc_text.lines()
+    let total_lines = raw_lines.len()
+
+    let saw_header = false
+    let saw_end = false
+    let metric_ok = cfg.is_okuma
+    let diam_mode = !cfg.is_siemens
+    let g50_clamped = false
+    let g96_active = false
+    let spindle_on = false
+    let active_s: f64 = 0.0
+    let active_station: u64 = 0
+    let active_offset: u64 = 0
+    let tnrc_active = false
+    let tailstock_engaged = false
+    let at_safe_home = true
+    let feed: Option<f64> = .None
+    let motion_mode: Option<i64> = .None
+    let cur_dia: f64 = 100.0
+    let cur_z: f64 = 50.0
+    let events: Vec<LatheReplayEvent> = []
+
+    for i in 0..total_lines {
+        let line_no = i + 1
+        let raw = raw_lines[i]
+        let trimmed = raw.trim()
+        if trimmed.is_empty() { continue }
+
+        if trimmed == "%" {
+            if !cfg.allow_leading_percent {
+                add_lathe_err(
+                    mut report,
+                    "CNC-GC01",
+                    "gcode_syntax_error",
+                    program_key,
+                    line_no,
+                    "Tape delimiter '%' is not permitted on ${cfg.dialect}.",
+                    .None,
+                    setup_idx,
+                )
+            }
+            continue
+        }
+
+        let up_trim = upper_s(trimmed)
+        if cfg.is_siemens && up_trim.starts_with("%_N_") {
+            saw_header = true
+            continue
+        }
+        if cfg.is_okuma && trimmed.starts_with("$") && up_trim.ends_with(".MIN%") {
+            saw_header = true
+            continue
+        }
+        if cfg.is_okuma && up_trim.starts_with("O") && trimmed.len() >= 2 {
+            // Okuma alphanumeric program label (e.g. `OMAIN`, `OPART`)
+            let b1 = up_trim.byte(1)
+            if b1 >= 'A' && b1 <= 'Z' {
+                saw_header = true
+                continue
+            }
+        }
+        if cfg.is_siemens && trimmed.starts_with(";") {
+            if line_no <= 3 { saw_header = true }
+            continue
+        }
+        if cfg.is_siemens && (trimmed.contains("(") || trimmed.contains(")")) {
+            add_lathe_err(
+                mut report,
+                "CNC-GC01",
+                "gcode_syntax_error",
+                program_key,
+                line_no,
+                "Parenthetical '(...)' comment is illegal on Siemens SINUMERIK lathe (use ';' comments).",
+                .Some("Replace '(...)' with '; ...' comments on Siemens SINUMERIK."),
+                setup_idx,
+            )
+            continue
+        }
+
+        let lex_input = raw.clone()
+        let siemens_supa = false
+        let siemens_cr: Option<f64> = .None
+        if cfg.is_siemens {
+            let (cleaned, has_diamon, has_diamof, has_supa, lims_opt, cr_opt) =
+                strip_siemens_keywords_for_lex(trimmed)
+            if has_diamon { diam_mode = true }
+            if has_diamof { diam_mode = false }
+            siemens_supa = has_supa
+            siemens_cr = cr_opt
+            if lims_opt is .Some(lv) {
+                if lv <= 0.0 || (cfg.max_rpm_limit > 0.0 && lv > cfg.max_rpm_limit + 1.0) {
+                    add_lathe_err(
+                        mut report,
+                        "CNC-GC02",
+                        "gcode_unsafe_modal_state",
+                        program_key,
+                        line_no,
+                        "Siemens LIMS=${fmt3(lv)} exceeds valid spindle speed limit (1..${fmt3(cfg.max_rpm_limit)} RPM).",
+                        .None,
+                        setup_idx,
+                    )
+                } else {
+                    g50_clamped = true
+                }
+            }
+            lex_input = cleaned
+        }
+
+        if cfg.is_okuma && up_trim.contains("G71") {
+            let parts = up_trim.split(" ")
+            let kept: Vec<str> = []
+            for p in parts {
+                let t = p.trim()
+                if t.is_empty() { continue }
+                if t.starts_with("H") && t.contains(".") {
+                    continue
+                }
+                kept.push(t)
+            }
+            lex_input = std.text.join(kept, " ")
+        }
+
+        if lex_input.trim().is_empty() { continue }
+
+        let lexed = clearnc_core.gcode_lexer.lex_gcode_line(line_no, lex_input)
+        for err in lexed.errors {
+            add_lathe_err(mut report, "CNC-GC01", err.rule, program_key, line_no, err.message, err.hint, setup_idx)
+        }
+        let pl = lexed.parsed
+        if pl.is_blank || pl.is_macro_b { continue }
+        if pl.program_number.is_some() { saw_header = true }
+        if !pl.has_any_code() && !siemens_supa { continue }
+
+        if pl.s is .Some(sv) { active_s = sv }
+        if pl.f is .Some(fv) { feed = .Some(fv) }
+
+        // Siemens SUPA safe retract
+        if siemens_supa {
+            at_safe_home = true
+            if pl.d is .Some(dv) {
+                if dv.round().to_i64() == 0 {
+                    active_offset = 0
+                }
+            }
+            continue
+        }
+
+        // Dialect-forbidden codes on Siemens
+        if cfg.is_siemens && (pl.has_g(21) || pl.has_g(20)) {
+            add_lathe_err(
+                mut report,
+                "CNC-GC02",
+                "gcode_unsafe_modal_state",
+                program_key,
+                line_no,
+                "ISO G21/G20 is invalid in native Siemens SINUMERIK mode (use G71/G70).",
+                .None,
+                setup_idx,
+            )
+        }
+
+        // Metric mode & TNRC & CSS / RPM mode updates
+        if !cfg.is_siemens && pl.has_g(21) { metric_ok = true }
+        if cfg.is_siemens && pl.has_g(71) { metric_ok = true }
+        if pl.has_g(40) { tnrc_active = false }
+        if pl.has_g(41) || pl.has_g(42) { tnrc_active = true }
+
+        // G50 S<max_rpm> CSS spindle clamp (Fanuc / Haas / Syntec / Okuma)
+        if pl.has_g(50) && pl.s.is_some() {
+            let clamp_rpm = pl.s ?? 0.0
+            if clamp_rpm <= 0.0 || (cfg.max_rpm_limit > 0.0 && clamp_rpm > cfg.max_rpm_limit + 1.0) {
+                add_lathe_err(
+                    mut report,
+                    "CNC-GC02",
+                    "gcode_unsafe_modal_state",
+                    program_key,
+                    line_no,
+                    "G50 S${fmt3(clamp_rpm)} spindle clamp is outside machine limit (1..${fmt3(cfg.max_rpm_limit)} RPM).",
+                    .None,
+                    setup_idx,
+                )
+            } else {
+                g50_clamped = true
+            }
+        }
+
+        if pl.has_g(96) {
+            g96_active = true
+            if !g50_clamped {
+                let clamp_cmd = if cfg.is_siemens { "LIMS=<rpm>" } else { "G50 S<rpm>" }
+                add_lathe_err(
+                    mut report,
+                    "CNC-GC02",
+                    "gcode_css_missing_clamp",
+                    program_key,
+                    line_no,
+                    "G96 Constant Surface Speed enabled without preceding ${clamp_cmd} maximum RPM clamp!",
+                    .Some("Always emit ${clamp_cmd} before G96 to prevent spindle runaway near X0."),
+                    setup_idx,
+                )
+            }
+        }
+        if pl.has_g(97) {
+            g96_active = false
+        }
+
+        // Spindle & tailstock M-codes
+        if pl.has_m(3) || pl.has_m(4) { spindle_on = true }
+        if pl.has_m(5) {
+            spindle_on = false
+            active_s = 0.0
+        }
+        if pl.has_m(21) { tailstock_engaged = true }
+        if pl.has_m(22) { tailstock_engaged = false }
+
+        // Program end (M30 or Okuma M02)
+        if pl.has_m(30) || (cfg.is_okuma && pl.has_m(2)) {
+            saw_end = true
+            if spindle_on {
+                add_lathe_err(
+                    mut report,
+                    "CNC-GC02",
+                    "gcode_unsafe_modal_state",
+                    program_key,
+                    line_no,
+                    "Lathe program ended while spindle was still running (missing M05).",
+                    .Some("Emit M05 before M30/M02."),
+                    setup_idx,
+                )
+            }
+            if tnrc_active {
+                add_lathe_err(
+                    mut report,
+                    "CNC-GC02",
+                    "gcode_unsafe_modal_state",
+                    program_key,
+                    line_no,
+                    "Lathe program ended with TNRC (G41/G42) still active (missing G40).",
+                    .None,
+                    setup_idx,
+                )
+            }
+            if !at_safe_home {
+                add_lathe_err(
+                    mut report,
+                    "CNC-GC02",
+                    "gcode_unsafe_modal_state",
+                    program_key,
+                    line_no,
+                    "Lathe program ended without retracting turret to safe home (G28 U0. W0. / G53 / SUPA).",
+                    .None,
+                    setup_idx,
+                )
+            }
+            continue
+        }
+
+        // Safe turret retract (G28 U0. W0. / G53)
+        if pl.has_g(28) || pl.has_g(53) {
+            at_safe_home = true
+            continue
+        }
+
+        // Tool selection Txxxx / Tttxxoo / T<n> D<n>
+        if pl.t is .Some(t_raw) {
+            let (st, off) = decode_lathe_tool_word(t_raw)
+            if off == 0 && !cfg.is_siemens {
+                active_offset = 0
+            } else {
+                if active_station != 0 && st != active_station {
+                    if tnrc_active {
+                        add_lathe_err(
+                            mut report,
+                            "CNC-GC02",
+                            "gcode_unsafe_modal_state",
+                            program_key,
+                            line_no,
+                            "Turret index to T${st} issued while TNRC (G41/G42) is still active (missing G40).",
+                            .None,
+                            setup_idx,
+                        )
+                    }
+                    if !at_safe_home {
+                        add_lathe_err(
+                            mut report,
+                            "CNC-GC02",
+                            "gcode_unsafe_modal_state",
+                            program_key,
+                            line_no,
+                            "Turret index to T${st} issued without safe retract (G28 U0. W0. / G53 / SUPA).",
+                            .None,
+                            setup_idx,
+                        )
+                    }
+                }
+                active_station = st
+                active_offset = if cfg.is_siemens {
+                    match pl.d {
+                        .Some(dv) => dv.round().to_u64(),
+                        .None => off,
+                    }
+                } else {
+                    off
+                }
+                events.push(.ToolChange { line: line_no, station: st, offset: active_offset })
+            }
+            if !pl.has_axis_word() && pl.g_codes.is_empty() {
+                continue
+            }
+        }
+
+        // Lathe canned cycles: G70, G71, G72, G74, G75, G76, G92, G33, G32
+        let is_okuma_g71_thread = cfg.is_okuma && pl.has_g(71) && (pl.x.is_some() || pl.z.is_some())
+        let is_threading = pl.has_g(76) || pl.has_g(92) || pl.has_g(33) || pl.has_g(32) || is_okuma_g71_thread
+        let is_iso_canned = !cfg.is_siemens
+            && (pl.has_g(70) || pl.has_g(71) || pl.has_g(72) || pl.has_g(74) || pl.has_g(75))
+
+        if is_threading || is_iso_canned {
+            // 2-line cycle setup lines (e.g. `G71 U2. R0.5`, `G76 P010060 Q100 R0.05`, `G74 R1.`, `G75 R1.`)
+            let is_setup_line = (pl.has_g(71) && pl.p.is_none() && !cfg.is_okuma)
+                || (pl.has_g(72) && pl.p.is_none())
+                || (pl.has_g(74) && pl.z.is_none())
+                || (pl.has_g(75) && pl.x.is_none() && pl.z.is_none())
+                || (pl.has_g(76) && pl.x.is_none() && pl.z.is_none())
+            if is_setup_line {
+                continue
+            }
+
+            if !metric_ok {
+                add_lathe_err(mut report, "CNC-GC02", "gcode_unsafe_modal_state", program_key, line_no, "Lathe cycle executed without metric unit mode (G21/G71).", .None, setup_idx)
+            }
+            if active_station == 0 {
+                add_lathe_err(mut report, "CNC-GC02", "gcode_missing_tool_offset", program_key, line_no, "Lathe cycle executed without active turret tool selection.", .None, setup_idx)
+            }
+            if !spindle_on || active_s <= 0.0 {
+                add_lathe_err(mut report, "CNC-GC02", "gcode_unsafe_modal_state", program_key, line_no, "Lathe cycle executed while spindle is stopped or S <= 0.", .None, setup_idx)
+            }
+            if is_threading {
+                if g96_active {
+                    add_lathe_err(
+                        mut report,
+                        "CNC-GC02",
+                        "gcode_threading_under_css",
+                        program_key,
+                        line_no,
+                        "Lathe threading cycle executed under G96 CSS mode! Switch to G97 constant RPM before threading.",
+                        .Some("Emit G97 S<rpm> before G76 / G92 / G33 / Okuma G71 threading."),
+                        setup_idx,
+                    )
+                }
+                let pitch = pl.f ?? (pl.e ?? (pl.k ?? 0.0))
+                if pitch <= 0.0 {
+                    add_lathe_err(mut report, "CNC-GC02", "gcode_unsafe_modal_state", program_key, line_no, "Lathe threading cycle is missing a positive pitch/lead F/E/K word.", .None, setup_idx)
+                }
+            } else {
+                if (feed ?? 0.0) <= 0.0 && !pl.has_g(70) {
+                    add_lathe_err(mut report, "CNC-GC02", "gcode_unsafe_modal_state", program_key, line_no, "Lathe canned cycle has missing or zero feedrate F.", .None, setup_idx)
+                }
+                if (pl.has_g(70) || pl.has_g(71) || pl.has_g(72)) && (pl.p.is_none() || pl.q.is_none()) {
+                    add_lathe_err(mut report, "CNC-GC02", "gcode_unsafe_modal_state", program_key, line_no, "Lathe profile cycle G70/G71/G72 requires both P and Q sequence block numbers.", .None, setup_idx)
+                }
+            }
+            let nx = pl.x ?? cur_dia
+            let nz = pl.z ?? cur_z
+            at_safe_home = false
+            let ckind = if is_threading { "thread" } else if pl.has_g(74) { "drill" } else if pl.has_g(75) { "groove" } else { "turn" }
+            events.push(.Cycle { line: line_no, kind: ckind, dia: nx, z: nz })
+            cur_dia = nx
+            cur_z = nz
+            continue
+        }
+
+        // Standard lathe motion G00 / G01 / G02 / G03
+        for g in pl.g_codes {
+            if g == 0 || g == 1 || g == 2 || g == 3 {
+                motion_mode = .Some(g)
+            }
+        }
+        let is_motion_g = pl.has_g(0) || pl.has_g(1) || pl.has_g(2) || pl.has_g(3)
+        let has_xz = pl.x.is_some() || pl.z.is_some() || pl.u.is_some() || pl.w.is_some()
+        if has_xz && (is_motion_g || motion_mode.is_some()) {
+            let mode = motion_mode ?? 0
+            let next_dia = match pl.x {
+                .Some(xv) => xv,
+                .None => cur_dia + (pl.u ?? 0.0),
+            }
+            let next_z = match pl.z {
+                .Some(zv) => zv,
+                .None => cur_z + (pl.w ?? 0.0),
+            }
+            if mode != 0 {
+                at_safe_home = false
+                if !metric_ok {
+                    add_lathe_err(mut report, "CNC-GC02", "gcode_unsafe_modal_state", program_key, line_no, "Lathe cutting move G0${mode} executed without metric unit mode.", .None, setup_idx)
+                }
+                if cfg.is_siemens && !diam_mode {
+                    add_lathe_err(mut report, "CNC-GC02", "gcode_unsafe_modal_state", program_key, line_no, "Siemens lathe cutting move G0${mode} executed without DIAMON diameter programming.", .None, setup_idx)
+                }
+                if active_station == 0 {
+                    add_lathe_err(mut report, "CNC-GC02", "gcode_missing_tool_offset", program_key, line_no, "Lathe cutting move G0${mode} executed without active tool offset.", .None, setup_idx)
+                }
+                if !spindle_on || active_s <= 0.0 {
+                    add_lathe_err(mut report, "CNC-GC02", "gcode_unsafe_modal_state", program_key, line_no, "Lathe cutting move G0${mode} executed while spindle is stopped or S <= 0.", .None, setup_idx)
+                }
+                if (feed ?? 0.0) <= 0.0 {
+                    add_lathe_err(mut report, "CNC-GC02", "gcode_unsafe_modal_state", program_key, line_no, "Lathe cutting move G0${mode} has missing or zero feedrate F.", .None, setup_idx)
+                }
+            } else if next_dia >= 80.0 && next_z >= 20.0 {
+                at_safe_home = true
+            } else {
+                at_safe_home = false
+            }
+
+            if mode == 2 || mode == 3 {
+                let r_eff: Option<f64> = match pl.r {
+                    .Some(rv) => .Some(rv),
+                    .None => siemens_cr,
+                }
+                validate_lathe_arc(mut report, program_key, setup_idx, line_no, cur_dia, cur_z, next_dia, next_z, pl.i, pl.k, r_eff)
+            }
+
+            if mode == 0 {
+                events.push(.Rapid { line: line_no, dia: next_dia, z: next_z })
+            } else if mode == 1 {
+                events.push(.Linear { line: line_no, dia: next_dia, z: next_z })
+            } else {
+                events.push(.Arc { line: line_no, cw: mode == 2, dia: next_dia, z: next_z })
+            }
+            cur_dia = next_dia
+            cur_z = next_z
+        }
+    }
+
+    let _ = tailstock_engaged
+
+    if !saw_header {
+        add_lathe_err(mut report, "CNC-GC01", "gcode_syntax_error", program_key, 1, "Lathe G-code program is missing a program header (O<num> / %_N_..._MPF / $*.MIN%).", .None, setup_idx)
+    }
+    if !saw_end {
+        let end_ln: u64 = if total_lines == 0 { 1 } else { total_lines }
+        add_lathe_err(mut report, "CNC-GC01", "gcode_syntax_error", program_key, end_ln, "Lathe G-code program is missing an M30/M02 program-end block.", .None, setup_idx)
+    }
+
+    // Motion replay equivalence against MotionPlan (CNC-GC04) for direct non-canned turning programs
+    let has_canned_events = for ev in events {
+        if ev is .Cycle { .. } { break true }
+    } else {
+        false
+    }
+    if setup_pos_opt is .Some(pos) && !has_canned_events {
+        let exp = plan.setups[pos]
+        let exp_pts: Vec<(f64, f64)> = []
+        let cx: f64 = 100.0
+        let cz: f64 = 50.0
+        for mv in exp.moves {
+            if mv.kind == "rapid" {
+                cx = mv.dia ?? (match mv.x { .Some(xv) => xv * 2.0, .None => cx })
+                cz = mv.z ?? cz
+            } else if mv.kind == "linear" || mv.kind == "arc_cw" || mv.kind == "arc_ccw" {
+                cx = mv.dia ?? (match mv.x { .Some(xv) => xv * 2.0, .None => cx })
+                cz = mv.z ?? cz
+                exp_pts.push((cx, cz))
+            } else if (mv.kind == "cycle_drill" || mv.kind == "cycle_peck") && (mv.meta.peck_mm ?? 0.0) <= 0.0 {
+                let depth = mv.meta.depth_mm ?? 10.0
+                let z_bottom = mv.meta.z_bottom_mm ?? -depth
+                cz = z_bottom
+                exp_pts.push((cx, cz))
+            }
+        }
+        if !exp_pts.is_empty() {
+            let act_pts: Vec<(u64, f64, f64)> = []
+            for ev in events {
+                match ev {
+                    .Linear { line, dia, z } => act_pts.push((line, dia, z)),
+                    .Arc { line, dia, z, .. } => act_pts.push((line, dia, z)),
+                    _ => {}
+                }
+            }
+            let n = if exp_pts.len() < act_pts.len() { exp_pts.len() } else { act_pts.len() }
+            for k in 0..n {
+                let (ed, ez) = exp_pts[k]
+                let (ln, ad, az) = act_pts[k]
+                let dev = ((ed - ad) * 0.5).hypot(ez - az)
+                if dev > LATHE_COMPARE_TOL_MM {
+                    add_lathe_err(
+                        mut report,
+                        "CNC-GC04",
+                        "gcode_motion_mismatch",
+                        program_key,
+                        ln,
+                        "Lathe cutting move #${k + 1} diverged by ${fmt3(dev)}mm: G-code (X${fmt3(ad)}, Z${fmt3(az)}) vs plan (X${fmt3(ed)}, Z${fmt3(ez)}).",
+                        .None,
+                        setup_idx,
+                    )
+                    break
+                }
+            }
+            if exp_pts.len() != act_pts.len() && report.ok() {
+                add_lathe_err(
+                    mut report,
+                    "CNC-GC04",
+                    "gcode_motion_mismatch",
+                    program_key,
+                    1,
+                    "Lathe cutting move count mismatch: replayed ${act_pts.len()} move(s), expected ${exp_pts.len()}.",
+                    .None,
+                    setup_idx,
+                )
+            }
+        }
+    }
+}
+
+/// Verifies emitted 2-axis lathe G-code across all setups.
+pub fn verify_lathe_gcode(
+    plan: clearnc_core.ir.MotionPlan,
+    setup_nc: Map<str, str>,
+    cfg: VerifyLatheConfig,
+) -> clearnc_core.diagnostics.ValidationReport {
+    let report = clearnc_core.diagnostics.ValidationReport.new()
+    for setup in plan.setups {
+        let key = "setup_${setup.index}"
+        if !setup_nc.contains(key) {
+            add_lathe_err(mut report, "CNC-GC01", "gcode_syntax_error", key, 1, "Missing emitted lathe G-code for ${key}.", .None, .Some(setup.index))
+        }
+    }
+    let keys: Vec<str> = []
+    for k in setup_nc.keys_view() { keys.push(k.clone()) }
+    keys.sort()
+    for key in keys {
+        if setup_nc.get_view(key) is .Some(nc_text) {
+            let parsed_idx = parse_setup_key(key)
+            let setup_pos_opt: Option<u64> = match parsed_idx {
+                .Some(si) => find_setup_pos(plan, si),
+                .None => .None,
+            }
+            verify_single_lathe_setup(mut report, key, nc_text, plan, setup_pos_opt, parsed_idx, cfg)
+        }
+    }
+    report
+}
+
+/// Consumes `linear struct UnverifiedPlan`, verifies emitted lathe NC, and mints `VerifiedGCode`.
+pub fn certify_lathe_plan(
+    move unverified: clearnc_core.ir.UnverifiedPlan,
+    controller: str,
+    setup_nc: Map<str, str>,
+    source_map: clearnc_core.ir.SourceMap,
+    cfg: VerifyLatheConfig,
+) -> clearnc_core.ir.VerifiedGCode fails { clearnc_core.ir.VerificationFailed } {
+    let report = verify_lathe_gcode(unverified.plan_view(), setup_nc, cfg)
+    let parts: Vec<str> = []
+    let keys: Vec<str> = []
+    for k in setup_nc.keys_view() { keys.push(k.clone()) }
+    keys.sort()
+    for k in keys {
+        if setup_nc.get_view(k) is .Some(nc) { parts.push(nc.to_owned()) }
+    }
+    unverified.into_verified(controller, std.text.join(parts, "\n"), source_map.clone(), move report)?
+}

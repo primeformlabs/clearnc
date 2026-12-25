@@ -1,0 +1,2825 @@
+/// Single Source of Truth for Turning Tool Geometry, ISO 1832 Insert Parsing,
+/// Insert-Wedge & Holder-Shank Collision/Accessibility Math, Spindle Handedness,
+/// Lathe Cantilever Beam Deflection Physics, Multi-Standard Thread Geometry,
+/// Turning Stock Resolution, and Revolved Blank Extraction.
+///
+/// All 2D turning geometry in this module uses `(rad_mm, z_mm)` pairs:
+/// - `rad_mm` (`r >= 0`): radial distance from spindle centerline (half of diameter `X`).
+/// - `z_mm`: axial position along spindle centerline (`Left` headstock -> chuck in `-Z`).
+namespace clearnc_core.turning_geom
+
+/// Angular tolerance (degrees) applied when checking leading/trailing cutting-edge clearance.
+pub const EDGE_ANGLE_TOL_DEG: f64 = 0.5
+
+/// Radial penetration tolerance (mm) above which insert-wedge / holder contact counts as a gouge.
+pub const WEDGE_GOUGE_TOL_MM: f64 = 0.025
+
+priv const PROFILE_Z_END_MARGIN_MM: f64 = 0.05
+priv const DEFAULT_SHANK_LEN_MM: f64 = 30.0
+
+/// Error raised on invalid turning tool parameters (ISO 1832 insert, hand, approach angle).
+@derive(Eq, Show, std.Json)
+pub struct TurningGeomError {
+    pub message: str,
+}
+
+priv fn deg_to_rad(deg: f64) -> f64 {
+    deg * std.f64.PI / 180.0
+}
+
+priv fn rad_to_deg(rad: f64) -> f64 {
+    rad * 180.0 / std.f64.PI
+}
+
+priv fn round1(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
+}
+
+priv fn round2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+priv fn round3(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch >= 'A' && ch <= 'Z' {
+            b.push_byte(ch + 32)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.to_str() ?? ""
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_digit(b) || is_ascii_alpha(b)
+}
+
+priv fn parse_f64_opt(s: str) -> Option<f64> {
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    try { .Some(std.num.parse_f64(t)?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn parse_u64_opt(s: str) -> Option<u64> {
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    try { .Some(std.num.parse_u64(t)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+}
+
+priv fn split_once_byte(s: str, sep: u8) -> Option<(str, str)> {
+    for i in 0..s.len() {
+        if s.byte(i) == sep {
+            let left: view str = s[0..i]
+            let right: view str = s[i + 1..]
+            return .Some((left.to_owned(), right.to_owned()))
+        }
+    }
+    .None
+}
+
+priv fn rsplit_once_byte(s: str, sep: u8) -> Option<(str, str)> {
+    let found: Option<u64> = .None
+    for i in 0..s.len() {
+        if s.byte(i) == sep {
+            found = .Some(i)
+        }
+    }
+    let .Some(idx) = found else { return .None }
+    let left: view str = s[0..idx]
+    let right: view str = s[idx + 1..]
+    .Some((left.to_owned(), right.to_owned()))
+}
+
+priv fn trim_end_space_dash(s: str) -> str {
+    let end: u64 = s.len()
+    while end > 0 && (s.byte(end - 1) == ' ' || s.byte(end - 1) == '-') {
+        end -= 1
+    }
+    let sl: view str = s[0..end]
+    sl.to_owned()
+}
+
+priv fn trim_end_quote(s: str) -> str {
+    let end: u64 = s.len()
+    while end > 0 && s.byte(end - 1) == '"' {
+        end -= 1
+    }
+    let sl: view str = s[0..end]
+    sl.to_owned()
+}
+
+// ============================================================================
+// Parsing helpers for `clearnc_core.machines` layout enums
+// ============================================================================
+
+/// Parse `HeadstockSide` from a ClearNC DSL string (`left`, `right`).
+pub fn parse_headstock_side(s: str) -> Option<clearnc_core.machines.HeadstockSide> {
+    match ascii_lower_str(s.trim()) {
+        "left" => .Some(.Left),
+        "right" => .Some(.Right),
+        _ => .None,
+    }
+}
+
+/// Parse `TurretPosition` from a ClearNC DSL string (`rear_slant`, `front_flat`).
+pub fn parse_turret_position(s: str) -> Option<clearnc_core.machines.TurretPosition> {
+    match ascii_lower_str(s.trim()) {
+        "rear_slant" | "rear" => .Some(.RearSlant),
+        "front_flat" | "front" => .Some(.FrontFlat),
+        _ => .None,
+    }
+}
+
+/// Parse `ToolMounting` from a ClearNC DSL string (`inverted`, `upright`).
+pub fn parse_tool_mounting(s: str) -> Option<clearnc_core.machines.ToolMounting> {
+    match ascii_lower_str(s.trim()) {
+        "inverted" => .Some(.Inverted),
+        "upright" => .Some(.Upright),
+        _ => .None,
+    }
+}
+
+/// Parse `TailstockMode` from a ClearNC DSL string.
+pub fn parse_tailstock_mode(s: str) -> Option<clearnc_core.machines.TailstockMode> {
+    match ascii_lower_str(s.trim()) {
+        "none" => .Some(.None),
+        "manual" | "manual_operator" => .Some(.ManualOperator),
+        "hydraulic" | "programmable_hydraulic" => .Some(.ProgrammableHydraulic),
+        "servo" | "programmable_servo" => .Some(.ProgrammableServo),
+        _ => .None,
+    }
+}
+
+// ============================================================================
+// Handedness & Spindle Rotation Direction
+// ============================================================================
+
+/// Turning toolholder cutting hand (`right`, `left`, or `neutral`).
+@derive(Copy, Eq, Hash, Default, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum TurningHand {
+    @std.Default(default)
+    Right,
+    Left,
+    Neutral,
+}
+
+/// Strictly parse a turning tool `hand` value (`"right"`, `"left"`, or `"neutral"`).
+pub fn TurningHand.parse(s: str) -> TurningHand fails { TurningGeomError } {
+    match ascii_lower_str(s.trim()) {
+        "right" => .Right,
+        "left" => .Left,
+        "neutral" => .Neutral,
+        other => fail TurningGeomError {
+            message: "Invalid turning tool hand '${other}'. Expected 'right', 'left', or 'neutral'.",
+        },
+    }
+}
+
+pub fn TurningHand.as_str(h: TurningHand) -> str {
+    match h {
+        .Right => "right",
+        .Left => "left",
+        .Neutral => "neutral",
+    }
+}
+
+/// Compute the physically required spindle rotation direction (`"cw"` -> `M03` or `"ccw"` -> `M04`)
+/// so the rotating workpiece surface presses onto the insert rake face rather than rubbing the flank.
+pub fn required_spindle_dir(
+    headstock: clearnc_core.machines.HeadstockSide,
+    turret: clearnc_core.machines.TurretPosition,
+    hand: TurningHand,
+    mounting: clearnc_core.machines.ToolMounting,
+) -> str {
+    let _ = hand
+    let flip_headstock = headstock is .Right
+    let flip_turret = turret is .FrontFlat
+    let flip_mounting = mounting is .Upright
+    let xor1 = flip_headstock != flip_turret
+    if xor1 != flip_mounting {
+        "ccw"
+    } else {
+        "cw"
+    }
+}
+
+/// Resolve the effective axial cutting hand from physical ISO 5608 toolholder hand,
+/// turret position, and insert rake-face mounting.
+pub fn effective_cutting_hand(
+    physical_hand: TurningHand,
+    turret: clearnc_core.machines.TurretPosition,
+    mounting: clearnc_core.machines.ToolMounting,
+) -> TurningHand {
+    let is_rear = turret is .RearSlant
+    let is_inv = mounting is .Inverted
+    let flip = is_rear != is_inv
+    if !flip {
+        return physical_hand
+    }
+    match physical_hand {
+        .Right => .Left,
+        .Left => .Right,
+        .Neutral => .Neutral,
+    }
+}
+
+priv fn map_get_str_any(m: Map<str, clearnc_core.ir.EvalVal>, k1: str, k2: str) -> Option<str> {
+    if m.get_view(k1) is .Some(v) {
+        if v.as_str() is .Some(s) {
+            return .Some(s)
+        }
+    }
+    if !k2.is_empty() {
+        if m.get_view(k2) is .Some(v) {
+            if v.as_str() is .Some(s) {
+                return .Some(s)
+            }
+        }
+    }
+    .None
+}
+
+/// Resolve lathe physical layout `(headstock, turret, default_tool_mounting)` layering
+/// `machine { headstock, turret, tool_mounting }` overrides over machine profile defaults.
+pub fn resolve_lathe_machine_layout(
+    machine_fields: Map<str, clearnc_core.ir.EvalVal>,
+    profile: Option<clearnc_core.machines.MachineProfile>,
+) -> (clearnc_core.machines.HeadstockSide, clearnc_core.machines.TurretPosition, clearnc_core.machines.ToolMounting) {
+    let default_headstock: clearnc_core.machines.HeadstockSide = match profile {
+        .Some(m) => m.options.headstock_side,
+        .None => .Left,
+    }
+    let default_turret: clearnc_core.machines.TurretPosition = match profile {
+        .Some(m) => m.options.turret_position,
+        .None => .RearSlant,
+    }
+    let default_mounting: clearnc_core.machines.ToolMounting = match profile {
+        .Some(m) => m.options.default_tool_mounting,
+        .None => .Inverted,
+    }
+
+    let headstock = match map_get_str_any(machine_fields, "headstock", "headstock_side") {
+        .Some(s) => parse_headstock_side(s) ?? default_headstock,
+        .None => default_headstock,
+    }
+    let turret = match map_get_str_any(machine_fields, "turret", "turret_position") {
+        .Some(s) => parse_turret_position(s) ?? default_turret,
+        .None => default_turret,
+    }
+    let mounting = match map_get_str_any(machine_fields, "tool_mounting", "default_tool_mounting") {
+        .Some(s) => parse_tool_mounting(s) ?? default_mounting,
+        .None => default_mounting,
+    }
+
+    (headstock, turret, mounting)
+}
+
+/// Resolve tailstock actuation mode override from `machine { tailstock | tailstock_mode }` if set.
+pub fn resolve_tailstock_mode(
+    machine_fields: Map<str, clearnc_core.ir.EvalVal>,
+    profile: Option<clearnc_core.machines.MachineProfile>,
+) -> clearnc_core.machines.TailstockMode {
+    let default_mode: clearnc_core.machines.TailstockMode = match profile {
+        .Some(m) => m.options.tailstock_mode,
+        .None => .ProgrammableHydraulic,
+    }
+    match map_get_str_any(machine_fields, "tailstock", "tailstock_mode") {
+        .Some(s) => parse_tailstock_mode(s) ?? default_mode,
+        .None => default_mode,
+    }
+}
+
+/// Resolve effective tool mounting (`tool.mounting` override or machine default).
+pub fn resolve_tool_mounting(
+    tool: Map<str, clearnc_core.ir.EvalVal>,
+    default_mounting: clearnc_core.machines.ToolMounting,
+) -> clearnc_core.machines.ToolMounting {
+    match map_get_str_any(tool, "mounting", "") {
+        .Some(s) => parse_tool_mounting(s) ?? default_mounting,
+        .None => default_mounting,
+    }
+}
+
+/// Resolve effective cutting hand for a turning tool on a given turret & machine default mounting.
+pub fn resolve_effective_tool_hand(
+    tool: Map<str, clearnc_core.ir.EvalVal>,
+    turret: clearnc_core.machines.TurretPosition,
+    default_mounting: clearnc_core.machines.ToolMounting,
+) -> TurningHand {
+    let physical: TurningHand = match map_get_str_any(tool, "hand", "") {
+        .Some(h) => try { TurningHand.parse(h)? } catch { TurningGeomError { .. } => .Right },
+        .None => .Right,
+    }
+    let mounting = resolve_tool_mounting(tool, default_mounting)
+    effective_cutting_hand(physical, turret, mounting)
+}
+
+// ============================================================================
+// ISO 1832 Turning Insert Specification Parser
+// ============================================================================
+
+/// Parsed ISO 1832 (or ANSI equivalent) indexable turning insert geometry.
+@derive(Eq, Show, std.Json)
+pub struct IsoInsertSpec {
+    pub code: str,
+    /// ASCII shape letter byte (e.g. `'C'`, `'D'`, `'V'`, `'W'`, `'T'`, `'S'`, `'R'`).
+    pub shape_char: u8,
+    pub included_angle_deg: f64,
+    pub edge_len_mm: f64,
+    pub is_round: bool,
+}
+
+pub fn IsoInsertSpec.default_od_turn() -> IsoInsertSpec {
+    IsoInsertSpec {
+        code: "CNMG120408",
+        shape_char: 'C',
+        included_angle_deg: 80.0,
+        edge_len_mm: 12.9,
+        is_round: false,
+    }
+}
+
+pub fn IsoInsertSpec.default_id_bore() -> IsoInsertSpec {
+    IsoInsertSpec {
+        code: "CCMT09T304",
+        shape_char: 'C',
+        included_angle_deg: 80.0,
+        edge_len_mm: 9.7,
+        is_round: false,
+    }
+}
+
+priv fn edge_len_from_ic(shape_char: u8, ic_mm: f64) -> f64 {
+    let raw = match shape_char {
+        'C' => ic_mm / deg_to_rad(80.0).sin(),
+        'D' => ic_mm / deg_to_rad(55.0).sin(),
+        'V' => ic_mm / deg_to_rad(35.0).sin(),
+        'W' => ic_mm * 0.68404,
+        'T' => ic_mm * 3.0f64.sqrt(),
+        'S' | 'R' => ic_mm,
+        _ => ic_mm,
+    }
+    (raw * 10.0).round() / 10.0
+}
+
+priv fn iso_metric_edge_len_mm(shape_char: u8, size_code: u64) -> f64 {
+    match (shape_char, size_code) {
+        ('C', 6) => 6.5,
+        ('C', 9) => 9.7,
+        ('C', 12) => 12.9,
+        ('C', 16) => 16.1,
+        ('C', 19) => 19.3,
+        ('C', 25) => 25.8,
+        ('D', 7) => 7.8,
+        ('D', 11) => 11.6,
+        ('D', 15) => 15.5,
+        ('D', 19) => 19.4,
+        ('V', 11) => 11.1,
+        ('V', 16) => 16.6,
+        ('V', 22) => 22.1,
+        ('W', 4) => 4.3,
+        ('W', 6) => 6.5,
+        ('W', 8) => 8.7,
+        ('W', 10) => 10.9,
+        ('W', 13) => 13.0,
+        ('T', 9) => 9.6,
+        ('T', 11) => 11.0,
+        ('T', 16) => 16.5,
+        ('T', 22) => 22.0,
+        ('T', 27) => 27.5,
+        ('S', 9) => 9.5,
+        ('S', 12) => 12.7,
+        ('S', 15) => 15.9,
+        ('S', 19) => 19.1,
+        ('S', 25) => 25.4,
+        ('R', sz) => sz.to_f64(),
+        (_, sz) => sz.to_f64().max(3.0),
+    }
+}
+
+priv fn parse_iso_or_ansi_edge_len(
+    shape_char: u8,
+    num_part: str,
+    raw: str,
+) -> f64 fails { TurningGeomError } {
+    if num_part.is_empty() || !is_ascii_digit(num_part.byte(0)) {
+        fail TurningGeomError {
+            message: "Invalid ISO 1832 insert size code '${num_part}' in '${raw}': expected numeric size digits after 4-letter prefix.",
+        }
+    }
+
+    let n = num_part.len()
+    let all_digits = for i in 0..n {
+        if !is_ascii_digit(num_part.byte(i)) {
+            break false
+        }
+    } else {
+        true
+    }
+    let is_ansi_3digit = n == 3 && all_digits
+    let is_ansi_half_thick = n == 5
+        && is_ascii_digit(num_part.byte(0))
+        && is_ascii_digit(num_part.byte(1))
+        && num_part.byte(2) == '.'
+        && is_ascii_digit(num_part.byte(3))
+        && is_ascii_digit(num_part.byte(4))
+
+    if is_ansi_3digit || is_ansi_half_thick {
+        let ic_eighths: u64 = (num_part.byte(0) - '0').to_u64()
+        if ic_eighths == 0 || ic_eighths > 8 {
+            fail TurningGeomError {
+                message: "Invalid ANSI insert IC size '${num_part}' in '${raw}'.",
+            }
+        }
+        let ic_mm = ic_eighths.to_f64() * 3.175
+        return edge_len_from_ic(shape_char, ic_mm)
+    }
+
+    if n < 4 || n > 8 || !is_ascii_digit(num_part.byte(1)) {
+        fail TurningGeomError {
+            message: "Invalid ISO 1832 numeric block '${num_part}' in '${raw}': expected 4..8 size/thickness/radius characters.",
+        }
+    }
+
+    let has_digit_in_tail = false
+    for i in 2..n {
+        let b = num_part.byte(i)
+        if is_ascii_digit(b) {
+            has_digit_in_tail = true
+        } else {
+            let ok_special = b == 'T' || b == 'M' || b == 'X' || b == 'E' || b == 'F' || b == 'S' || b == 'W' || b == '.'
+            if !ok_special {
+                let tail: view str = num_part[2..]
+                fail TurningGeomError {
+                    message: "Invalid ISO 1832 thickness/radius code '${tail}' in '${raw}'.",
+                }
+            }
+        }
+    }
+    if !has_digit_in_tail {
+        let tail: view str = num_part[2..]
+        fail TurningGeomError {
+            message: "Invalid ISO 1832 thickness/radius code '${tail}' in '${raw}'.",
+        }
+    }
+
+    let sz_slice: view str = num_part[0..2]
+    let .Some(size_code) = parse_u64_opt(sz_slice.to_owned()) else {
+        fail TurningGeomError {
+            message: "Invalid ISO 1832 size digits in '${raw}'.",
+        }
+    }
+    if size_code == 0 || size_code > 50 {
+        fail TurningGeomError {
+            message: "Out-of-range ISO 1832 insert size code ${size_code} in '${raw}'.",
+        }
+    }
+    iso_metric_edge_len_mm(shape_char, size_code)
+}
+
+/// Parse a standard ISO 1832 (or 3-digit ANSI) indexable turning insert designation.
+pub fn IsoInsertSpec.parse(raw: str) -> IsoInsertSpec fails { TurningGeomError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail TurningGeomError {
+            message: "Empty insert designation; expected ISO 1832 code (e.g. 'CNMG120408').",
+        }
+    }
+    let upper = std.text.ascii_upper_str(trimmed)
+
+    // Strip optional suffix after '-' or '/' and remove spaces.
+    let core_buf = std.bytes.Bytes.with_capacity(upper.len())
+    for i in 0..upper.len() {
+        let b = upper.byte(i)
+        if b == '-' || b == '/' {
+            break
+        }
+        if b != ' ' {
+            core_buf.push_byte(b)
+        }
+    }
+    let core = core_buf.to_str() ?? ""
+    if core.len() < 7 {
+        fail TurningGeomError {
+            message: "Invalid ISO 1832 turning insert '${trimmed}'. Expected 4 shape/grade letters + numeric size code.",
+        }
+    }
+    for i in 0..core.len() {
+        let b = core.byte(i)
+        if !is_ascii_alnum(b) && b != '.' {
+            fail TurningGeomError {
+                message: "Invalid ISO 1832 turning insert '${trimmed}'.",
+            }
+        }
+    }
+
+    let shape_char = core.byte(0)
+    let clearance_char = core.byte(1)
+    let tol_char = core.byte(2)
+    let type_char = core.byte(3)
+
+    let included_angle_deg: f64 = 0.0
+    let is_round = false
+    match shape_char {
+        'C' => { included_angle_deg = 80.0 }
+        'D' => { included_angle_deg = 55.0 }
+        'V' => { included_angle_deg = 35.0 }
+        'W' => { included_angle_deg = 80.0 }
+        'T' => { included_angle_deg = 60.0 }
+        'S' => { included_angle_deg = 90.0 }
+        'R' => { included_angle_deg = 360.0; is_round = true }
+        'K' => { included_angle_deg = 55.0 }
+        'L' => { included_angle_deg = 90.0 }
+        'E' => { included_angle_deg = 75.0 }
+        'M' => { included_angle_deg = 86.0 }
+        'O' => { included_angle_deg = 135.0 }
+        'H' => { included_angle_deg = 120.0 }
+        'P' => { included_angle_deg = 108.0 }
+        'A' => { included_angle_deg = 85.0 }
+        'B' => { included_angle_deg = 82.0 }
+        _ => fail TurningGeomError {
+            message: "Invalid ISO 1832 insert shape in '${trimmed}'.",
+        },
+    }
+
+    let valid_clr = clearance_char == 'A' || clearance_char == 'B' || clearance_char == 'C'
+        || clearance_char == 'D' || clearance_char == 'E' || clearance_char == 'F'
+        || clearance_char == 'G' || clearance_char == 'N' || clearance_char == 'O'
+        || clearance_char == 'P'
+    if !valid_clr {
+        fail TurningGeomError {
+            message: "Invalid ISO 1832 clearance angle code in '${trimmed}'.",
+        }
+    }
+
+    let valid_tol = (tol_char >= 'A' && tol_char <= 'N') || tol_char == 'U'
+    if !valid_tol {
+        fail TurningGeomError {
+            message: "Invalid ISO 1832 tolerance class in '${trimmed}'.",
+        }
+    }
+
+    let valid_type = type_char == 'A' || type_char == 'B' || type_char == 'C'
+        || type_char == 'F' || type_char == 'G' || type_char == 'H'
+        || type_char == 'J' || type_char == 'M' || type_char == 'N'
+        || type_char == 'Q' || type_char == 'R' || type_char == 'T'
+        || type_char == 'U' || type_char == 'W' || type_char == 'X'
+    if !valid_type {
+        fail TurningGeomError {
+            message: "Invalid ISO 1832 chipbreaker/hole code in '${trimmed}'.",
+        }
+    }
+
+    let num_slice: view str = core[4..]
+    let edge_len_mm = parse_iso_or_ansi_edge_len(shape_char, num_slice.to_owned(), trimmed)?
+
+    IsoInsertSpec {
+        code: upper,
+        shape_char,
+        included_angle_deg,
+        edge_len_mm,
+        is_round,
+    }
+}
+
+// ============================================================================
+// Turning Tool Envelope & 2D Wedge + Holder-Shank Kinematics
+// ============================================================================
+
+/// Complete 2D turning insert + toolholder clearance envelope.
+@derive(Eq, Show, std.Json)
+pub struct TurningToolEnvelope {
+    pub insert: IsoInsertSpec,
+    pub hand: TurningHand,
+    pub approach_deg: f64,
+    pub trailing_clearance_deg: f64,
+    pub edge_len_mm: f64,
+    pub nose_rad_mm: f64,
+    pub shank_len_mm: f64,
+}
+
+priv fn radial_out_sign(side: str) -> f64 {
+    if std.text.eq_ignore_ascii_case(side, "id") { -1.0 } else { 1.0 }
+}
+
+priv fn chuck_z_sign(headstock: clearnc_core.machines.HeadstockSide) -> f64 {
+    match headstock {
+        .Left => -1.0,
+        .Right => 1.0,
+    }
+}
+
+priv fn feed_z_sign(hand: TurningHand, headstock: clearnc_core.machines.HeadstockSide) -> f64 {
+    let chuck = chuck_z_sign(headstock)
+    match hand {
+        .Right | .Neutral => chuck,
+        .Left => -chuck,
+    }
+}
+
+priv enum WedgeGeom {
+    Polygonal {
+        t_lead: (f64, f64),
+        p_lead: (f64, f64),
+        h_lead: (f64, f64),
+        t_trail: (f64, f64),
+        p_trail: (f64, f64),
+        h_trail: (f64, f64),
+        nose_arc: Vec<(f64, f64)>,
+    },
+    Round {
+        arc_pts: Vec<(f64, f64)>,
+        h_lead: (f64, f64),
+        h_trail: (f64, f64),
+    },
+}
+
+/// Construct a validated `TurningToolEnvelope` from a parsed `IsoInsertSpec`.
+pub fn TurningToolEnvelope.from_parts(
+    move insert: IsoInsertSpec,
+    hand: TurningHand,
+    approach_deg: Option<f64>,
+    nose_rad_mm: f64,
+) -> TurningToolEnvelope fails { TurningGeomError } {
+    let default_approach = if insert.is_round {
+        90.0
+    } else if hand is .Neutral {
+        (90.0 - insert.included_angle_deg * 0.5).clamp(15.0, 165.0)
+    } else if insert.included_angle_deg >= 105.0 {
+        45.0
+    } else if insert.included_angle_deg >= 89.0 {
+        75.0
+    } else {
+        95.0
+    }
+
+    let approach = approach_deg ?? default_approach
+    if !approach.is_finite() || approach < 15.0 || approach > 165.0 {
+        fail TurningGeomError {
+            message: "Invalid turning approach angle ${approach}deg. Expected range 15deg..=165deg.",
+        }
+    }
+
+    let trailing_clearance_deg = if insert.is_round {
+        (180.0 - approach).clamp(45.0, 85.0)
+    } else {
+        180.0 - approach - insert.included_angle_deg
+    }
+
+    let edge_len_mm = insert.edge_len_mm.max(1.0)
+    let nose_rad = nose_rad_mm.max(0.0)
+
+    TurningToolEnvelope {
+        insert,
+        hand,
+        approach_deg: approach,
+        trailing_clearance_deg,
+        edge_len_mm,
+        nose_rad_mm: nose_rad,
+        shank_len_mm: DEFAULT_SHANK_LEN_MM,
+    }
+}
+
+/// Construct a validated `TurningToolEnvelope` from optional DSL tool parameters.
+pub fn TurningToolEnvelope.from_tool_params(
+    insert_code: Option<str>,
+    hand_str: Option<str>,
+    approach_deg: Option<f64>,
+    nose_rad_mm: f64,
+    is_id: bool,
+) -> TurningToolEnvelope fails { TurningGeomError } {
+    let insert = match insert_code {
+        .Some(c) if !c.trim().is_empty() => IsoInsertSpec.parse(c)?,
+        _ => {
+            if is_id {
+                IsoInsertSpec.default_id_bore()
+            } else {
+                IsoInsertSpec.default_od_turn()
+            }
+        }
+    }
+    let hand: TurningHand = match hand_str {
+        .Some(h) if !h.trim().is_empty() => TurningHand.parse(h)?,
+        _ => .Right,
+    }
+    TurningToolEnvelope.from_parts(move insert, hand, approach_deg, nose_rad_mm)?
+}
+
+/// Return the nose-circle center `(c_rad, c_z)` for programmed imaginary tip `(tip_rad, tip_z)`.
+pub fn TurningToolEnvelope.nose_center_at(
+    env: TurningToolEnvelope,
+    tip_rad: f64,
+    tip_z: f64,
+    side: str,
+    headstock: clearnc_core.machines.HeadstockSide,
+) -> (f64, f64) {
+    let radial_out = radial_out_sign(side)
+    let feed_z = feed_z_sign(env.hand, headstock)
+    let r = env.nose_rad_mm
+    let c_rad = tip_rad + radial_out * r
+    let c_z = match env.hand {
+        .Neutral => tip_z,
+        .Right | .Left => tip_z - feed_z * r,
+    }
+    (c_rad, c_z)
+}
+
+/// Return axial clearance setback (mm) behind a roughing cut of radial depth `radial_step_mm`.
+pub fn TurningToolEnvelope.roughing_trailing_clearance_z(
+    env: TurningToolEnvelope,
+    radial_step_mm: f64,
+) -> f64 {
+    let base = 2.0 * env.nose_rad_mm
+    let radial = radial_step_mm.max(0.0)
+    if radial <= 1e-6 {
+        return base
+    }
+    let trail_deg = env.trailing_clearance_deg.clamp(1.0, 89.0)
+    let needed = radial / deg_to_rad(trail_deg).tan()
+    base.max(needed)
+}
+
+priv fn compute_wedge_geometry(
+    env: TurningToolEnvelope,
+    tip_rad: f64,
+    tip_z: f64,
+    side: str,
+    headstock: clearnc_core.machines.HeadstockSide,
+    effective_nose_r: f64,
+) -> WedgeGeom {
+    let radial_out = radial_out_sign(side)
+    let is_id = radial_out < 0.0
+    let feed_z = feed_z_sign(env.hand, headstock)
+
+    if env.insert.is_round {
+        let ins_r = (env.edge_len_mm * 0.5).max(effective_nose_r).max(0.5)
+        let c_rad = tip_rad + radial_out * ins_r
+        let c_z = match env.hand {
+            .Neutral => tip_z,
+            .Right | .Left => tip_z - feed_z * ins_r,
+        }
+        let steps: u64 = 16
+        let arc_pts: Vec<(f64, f64)> = Vec.with_capacity(steps + 1)
+        for i in 0..=steps {
+            let phi = std.f64.PI * i.to_f64() / steps.to_f64()
+            let pr = c_rad - radial_out * ins_r * phi.sin()
+            let pz = c_z + feed_z * ins_r * phi.cos()
+            arc_pts.push((pr, pz))
+        }
+        let p_lead = arc_pts[0]
+        let p_trail = arc_pts[arc_pts.len() - 1]
+        let h_lead = if is_id {
+            (c_rad.max(0.0), p_lead.1 - feed_z * env.shank_len_mm)
+        } else {
+            (p_lead.0 + env.shank_len_mm, p_lead.1)
+        }
+        let h_trail = if is_id {
+            (c_rad.max(0.0), p_trail.1 - feed_z * env.shank_len_mm)
+        } else {
+            (p_trail.0 + env.shank_len_mm, p_trail.1)
+        }
+        return WedgeGeom.Round { arc_pts, h_lead, h_trail }
+    }
+
+    let r = effective_nose_r.max(0.0)
+    let c_rad = tip_rad + radial_out * r
+    let c_z = match env.hand {
+        .Neutral => tip_z,
+        .Right | .Left => tip_z - feed_z * r,
+    }
+
+    let kr = deg_to_rad(env.approach_deg)
+    let trail_angle_from_feed = deg_to_rad(env.approach_deg + env.insert.included_angle_deg)
+    let kr_prime = std.f64.PI - trail_angle_from_feed
+
+    let u_lead = (radial_out * kr.sin(), feed_z * kr.cos())
+    let u_trail = (radial_out * kr_prime.sin(), -feed_z * kr_prime.cos())
+
+    let n_lead = (-radial_out * kr.cos(), feed_z * kr.sin())
+    let n_trail = (-radial_out * kr_prime.cos(), -feed_z * kr_prime.sin())
+
+    let t_lead = (c_rad + r * n_lead.0, c_z + r * n_lead.1)
+    let t_trail = (c_rad + r * n_trail.0, c_z + r * n_trail.1)
+
+    let p_lead = (t_lead.0 + env.edge_len_mm * u_lead.0, t_lead.1 + env.edge_len_mm * u_lead.1)
+    let p_trail = (t_trail.0 + env.edge_len_mm * u_trail.0, t_trail.1 + env.edge_len_mm * u_trail.1)
+
+    let nose_arc: Vec<(f64, f64)> = []
+    if r > 1e-6 {
+        let a0 = n_lead.0.atan2(n_lead.1)
+        let a1 = n_trail.0.atan2(n_trail.1)
+        let da = a1 - a0
+        while da > std.f64.PI { da -= std.f64.TAU }
+        while da < -std.f64.PI { da += std.f64.TAU }
+        for k in 1..4u64 {
+            let a = a0 + da * (k.to_f64() / 4.0)
+            nose_arc.push((c_rad + r * a.sin(), c_z + r * a.cos()))
+        }
+    }
+
+    let h_lead = if is_id {
+        (p_lead.0.max(0.0), p_lead.1 - feed_z * env.shank_len_mm)
+    } else {
+        (p_lead.0 + env.shank_len_mm, p_lead.1)
+    }
+    let h_trail = if is_id {
+        (p_trail.0.max(0.0), p_trail.1 - feed_z * env.shank_len_mm)
+    } else {
+        (p_trail.0 + env.shank_len_mm, p_trail.1)
+    }
+
+    WedgeGeom.Polygonal {
+        t_lead,
+        p_lead,
+        h_lead,
+        t_trail,
+        p_trail,
+        h_trail,
+        nose_arc,
+    }
+}
+
+/// Build the 2D insert-wedge + holder-shank polygon in `(rad_mm, z_mm)` coordinates.
+pub fn TurningToolEnvelope.wedge_polygon_at(
+    env: TurningToolEnvelope,
+    tip_rad: f64,
+    tip_z: f64,
+    side: str,
+    headstock: clearnc_core.machines.HeadstockSide,
+) -> Vec<(f64, f64)> {
+    let geom = compute_wedge_geometry(env, tip_rad, tip_z, side, headstock, env.nose_rad_mm)
+    let poly: Vec<(f64, f64)> = Vec.with_capacity(16)
+    match geom {
+        .Polygonal { t_lead, p_lead, h_lead, t_trail, p_trail, h_trail, nose_arc } => {
+            poly.push(h_lead)
+            poly.push(p_lead)
+            poly.push(t_lead)
+            for pt in nose_arc {
+                poly.push(pt)
+            }
+            poly.push(t_trail)
+            poly.push(p_trail)
+            poly.push(h_trail)
+        }
+        .Round { arc_pts, h_lead, h_trail } => {
+            poly.push(h_lead)
+            for pt in arc_pts {
+                poly.push(pt)
+            }
+            poly.push(h_trail)
+        }
+    }
+    poly
+}
+
+// ============================================================================
+// Profile Accessibility & 2D Insert-Wedge Gouge Verification
+// ============================================================================
+
+/// A geometric accessibility or insert/holder collision violation on a turning profile.
+@derive(Eq, Show, std.Json)
+pub struct AccessibilityViolation {
+    pub segment_index: u64,
+    pub kind: str,
+    pub z_mm: f64,
+    pub rad_mm: f64,
+    pub required_angle_deg: f64,
+    pub tool_clearance_deg: f64,
+    pub radial_overlap_mm: f64,
+    pub message: str,
+    pub hint: str,
+}
+
+/// A prior cleared relief zone from an earlier OD/ID groove step.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ClearedReliefZone {
+    pub z_lo: f64,
+    pub z_hi: f64,
+    pub rad_mm: f64,
+    pub is_id: bool,
+}
+
+/// Live workpiece envelope in front of (or overlapping) a sub-profile.
+@derive(Eq, Show)
+pub struct LiveWorkpieceContext {
+    pub prior_profile_pts: Vec<(f64, f64)> = [],
+    pub bar_front_z: f64 = std.f64.NEG_INFINITY,
+    pub stock_rad: Option<f64> = .None,
+    pub relief_zones: Vec<ClearedReliefZone> = [],
+}
+
+pub fn LiveWorkpieceContext.empty() -> LiveWorkpieceContext {
+    LiveWorkpieceContext {}
+}
+
+priv fn profile_solid_radius_at_z(profile_pts: [(f64, f64)], qz: f64, is_id: bool) -> Option<f64> {
+    if profile_pts.len() < 2 {
+        return .None
+    }
+    let best: Option<f64> = .None
+    for i in 0..(profile_pts.len() - 1) {
+        let r0 = profile_pts[i].0
+        let z0 = profile_pts[i].1
+        let r1 = profile_pts[i + 1].0
+        let z1 = profile_pts[i + 1].1
+        let dz = z1 - z0
+        if dz.abs() < 1e-6 {
+            continue
+        }
+        let lo = z0.min(z1)
+        let hi = z0.max(z1)
+        if qz >= lo - 1e-7 && qz <= hi + 1e-7 {
+            let t = ((qz - z0) / dz).clamp(0.0, 1.0)
+            let r = r0 + (r1 - r0) * t
+            best = match best {
+                .None => .Some(r),
+                .Some(prev) => .Some(if is_id { prev.max(r) } else { prev.min(r) }),
+            }
+        }
+    }
+    best
+}
+
+priv fn contains_near_z(zs: [f64], target: f64) -> bool {
+    for z in zs {
+        if (z - target).abs() < 1e-4 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn eval_wedge_point_penetration(
+    qr: f64,
+    qz: f64,
+    z_lo: f64,
+    z_hi: f64,
+    z_max: f64,
+    has_front_stock: bool,
+    is_id: bool,
+    profile_pts: [(f64, f64)],
+    live: LiveWorkpieceContext,
+) -> f64 {
+    if qz <= z_lo || qz >= z_hi {
+        return 0.0
+    }
+    let base_r: Option<f64> = match profile_solid_radius_at_z(profile_pts, qz, is_id) {
+        .Some(r) => .Some(r),
+        .None => {
+            if has_front_stock && qz > z_max - 1e-4 {
+                match profile_solid_radius_at_z(live.prior_profile_pts.view_of(), qz, false) {
+                    .Some(r) => .Some(r),
+                    .None => live.stock_rad,
+                }
+            } else {
+                .None
+            }
+        }
+    }
+    let .Some(part_r) = base_r else { return 0.0 }
+    if !is_id {
+        if live.stock_rad is .Some(sr) {
+            part_r = part_r.min(sr)
+        }
+    }
+    for rz in live.relief_zones {
+        if rz.is_id == is_id && qz >= rz.z_lo - 1e-4 && qz <= rz.z_hi + 1e-4 {
+            if is_id {
+                part_r = part_r.max(rz.rad_mm)
+            } else {
+                part_r = part_r.min(rz.rad_mm)
+            }
+        }
+    }
+    if is_id {
+        qr - part_r
+    } else {
+        part_r - qr.max(0.0)
+    }
+}
+
+priv fn scan_wedge_segment(
+    a: (f64, f64),
+    b: (f64, f64),
+    step_zs: [f64],
+    z_lo: f64,
+    z_hi: f64,
+    z_max: f64,
+    has_front_stock: bool,
+    is_id: bool,
+    profile_pts: [(f64, f64)],
+    live: LiveWorkpieceContext,
+    mut max_pen: f64,
+) {
+    let len = (b.0 - a.0).hypot(b.1 - a.1)
+    if len < 1e-6 {
+        let p = eval_wedge_point_penetration(
+            a.0, a.1, z_lo, z_hi, z_max, has_front_stock, is_id, profile_pts, live,
+        )
+        if p > max_pen { max_pen = p }
+        return
+    }
+    let n_raw = (len / 0.5).ceil().to_u64()
+    let n = if n_raw < 8 { 8 } else if n_raw > 48 { 48 } else { n_raw }
+    for i in 0..=n {
+        let t = i.to_f64() / n.to_f64()
+        let p = eval_wedge_point_penetration(
+            a.0 + (b.0 - a.0) * t,
+            a.1 + (b.1 - a.1) * t,
+            z_lo, z_hi, z_max, has_front_stock, is_id, profile_pts, live,
+        )
+        if p > max_pen { max_pen = p }
+    }
+    let dz = b.1 - a.1
+    if dz.abs() > 1e-6 {
+        for vz in step_zs {
+            let t1 = (vz - 0.02 - a.1) / dz
+            if t1 > 0.0 && t1 < 1.0 {
+                let p1 = eval_wedge_point_penetration(
+                    a.0 + (b.0 - a.0) * t1, vz - 0.02,
+                    z_lo, z_hi, z_max, has_front_stock, is_id, profile_pts, live,
+                )
+                if p1 > max_pen { max_pen = p1 }
+            }
+            let t2 = (vz + 0.02 - a.1) / dz
+            if t2 > 0.0 && t2 < 1.0 {
+                let p2 = eval_wedge_point_penetration(
+                    a.0 + (b.0 - a.0) * t2, vz + 0.02,
+                    z_lo, z_hi, z_max, has_front_stock, is_id, profile_pts, live,
+                )
+                if p2 > max_pen { max_pen = p2 }
+            }
+        }
+    }
+}
+
+/// Check whether physical 2D insert cutting edges or holder shank at `(tip_rad, tip_z)`
+/// penetrate the finished part solid defined by `profile_pts` (`(rad_mm, z_mm)`).
+pub fn check_insert_wedge_gouge_at_pose(
+    tip_rad: f64,
+    tip_z: f64,
+    side: str,
+    tool: TurningToolEnvelope,
+    profile_pts: [(f64, f64)],
+    headstock: clearnc_core.machines.HeadstockSide,
+) -> Option<f64> {
+    let empty_ctx = LiveWorkpieceContext.empty()
+    check_insert_wedge_gouge_at_pose_with_relief(
+        tip_rad, tip_z, side, tool, profile_pts, headstock, empty_ctx,
+    )
+}
+
+/// Live-workpiece-aware insert-wedge & holder-shank gouge check.
+pub fn check_insert_wedge_gouge_at_pose_with_relief(
+    tip_rad: f64,
+    tip_z: f64,
+    side: str,
+    tool: TurningToolEnvelope,
+    profile_pts: [(f64, f64)],
+    headstock: clearnc_core.machines.HeadstockSide,
+    live: LiveWorkpieceContext,
+) -> Option<f64> {
+    if profile_pts.len() < 2 {
+        return .None
+    }
+    let is_id = std.text.eq_ignore_ascii_case(side, "id")
+    let z_min: f64 = std.f64.INFINITY
+    let z_max: f64 = std.f64.NEG_INFINITY
+    for pt in profile_pts {
+        if pt.1 < z_min { z_min = pt.1 }
+        if pt.1 > z_max { z_max = pt.1 }
+    }
+    if z_max - z_min <= 2.0 * PROFILE_Z_END_MARGIN_MM {
+        return .None
+    }
+
+    let z_lo = z_min + PROFILE_Z_END_MARGIN_MM
+    let has_front_stock = !is_id && live.bar_front_z.is_finite() && live.bar_front_z > z_max + 0.1
+    let z_hi = if has_front_stock {
+        live.bar_front_z - PROFILE_Z_END_MARGIN_MM
+    } else {
+        z_max - PROFILE_Z_END_MARGIN_MM
+    }
+
+    let step_zs: Vec<f64> = Vec.with_capacity(
+        profile_pts.len() + live.prior_profile_pts.len() + live.relief_zones.len() * 2,
+    )
+    for pt in profile_pts {
+        if !contains_near_z(step_zs.view_of(), pt.1) {
+            step_zs.push(pt.1)
+        }
+    }
+    if has_front_stock {
+        for pt in live.prior_profile_pts {
+            if pt.1 >= z_max - 0.1 && pt.1 <= live.bar_front_z + 0.1 && !contains_near_z(step_zs.view_of(), pt.1) {
+                step_zs.push(pt.1)
+            }
+        }
+    }
+    for rz in live.relief_zones {
+        if rz.is_id == is_id {
+            if !contains_near_z(step_zs.view_of(), rz.z_lo) {
+                step_zs.push(rz.z_lo)
+            }
+            if !contains_near_z(step_zs.view_of(), rz.z_hi) {
+                step_zs.push(rz.z_hi)
+            }
+        }
+    }
+
+    let sz_view = step_zs.view_of()
+    let max_pen: f64 = 0.0
+    let geom = compute_wedge_geometry(tool, tip_rad, tip_z, side, headstock, tool.nose_rad_mm)
+    match geom {
+        .Polygonal { t_lead, p_lead, h_lead, t_trail, p_trail, h_trail, .. } => {
+            scan_wedge_segment(t_lead, p_lead, sz_view, z_lo, z_hi, z_max, has_front_stock, is_id, profile_pts, live, mut max_pen)
+            scan_wedge_segment(t_trail, p_trail, sz_view, z_lo, z_hi, z_max, has_front_stock, is_id, profile_pts, live, mut max_pen)
+            scan_wedge_segment(p_lead, h_lead, sz_view, z_lo, z_hi, z_max, has_front_stock, is_id, profile_pts, live, mut max_pen)
+            scan_wedge_segment(p_trail, h_trail, sz_view, z_lo, z_hi, z_max, has_front_stock, is_id, profile_pts, live, mut max_pen)
+        }
+        .Round { arc_pts, h_lead, h_trail } => {
+            if arc_pts.len() >= 2 {
+                for i in 0..(arc_pts.len() - 1) {
+                    scan_wedge_segment(arc_pts[i], arc_pts[i + 1], sz_view, z_lo, z_hi, z_max, has_front_stock, is_id, profile_pts, live, mut max_pen)
+                }
+                scan_wedge_segment(arc_pts[0], h_lead, sz_view, z_lo, z_hi, z_max, has_front_stock, is_id, profile_pts, live, mut max_pen)
+                scan_wedge_segment(arc_pts[arc_pts.len() - 1], h_trail, sz_view, z_lo, z_hi, z_max, has_front_stock, is_id, profile_pts, live, mut max_pen)
+            }
+        }
+    }
+
+    if max_pen > WEDGE_GOUGE_TOL_MM {
+        .Some(max_pen)
+    } else {
+        .None
+    }
+}
+
+/// Check every segment and non-local 2D insert/holder clearance of a turning profile polyline
+/// (`segments` in `(rad_mm, z_mm)` space) against `tool` and `headstock`.
+pub fn check_turning_profile_accessibility(
+    segments: [(f64, f64)],
+    side: str,
+    tool: TurningToolEnvelope,
+    headstock: clearnc_core.machines.HeadstockSide,
+) -> Vec<AccessibilityViolation> {
+    let empty_ctx = LiveWorkpieceContext.empty()
+    check_turning_profile_accessibility_with_relief(segments, side, tool, headstock, empty_ctx)
+}
+
+/// Live-workpiece-aware turning profile accessibility check.
+pub fn check_turning_profile_accessibility_with_relief(
+    segments: [(f64, f64)],
+    side: str,
+    tool: TurningToolEnvelope,
+    headstock: clearnc_core.machines.HeadstockSide,
+    live: LiveWorkpieceContext,
+) -> Vec<AccessibilityViolation> {
+    if segments.len() < 2 {
+        return []
+    }
+    let radial_out = radial_out_sign(side)
+    let is_id = radial_out < 0.0
+    let side_label = if is_id { "ID" } else { "OD" }
+    let feed_z = feed_z_sign(tool.hand, headstock)
+
+    let net_dz = segments[segments.len() - 1].1 - segments[0].1
+    let prof_z_sign = if net_dz.abs() > 1e-6 {
+        net_dz.signum()
+    } else {
+        chuck_z_sign(headstock)
+    }
+    let reverse_order = (prof_z_sign * feed_z) < 0.0
+
+    let violations: Vec<AccessibilityViolation> = []
+    let flagged_z: Vec<f64> = []
+
+    let sharp_tool = TurningToolEnvelope {
+        insert: tool.insert.clone(),
+        hand: tool.hand,
+        approach_deg: tool.approach_deg,
+        trailing_clearance_deg: tool.trailing_clearance_deg,
+        edge_len_mm: tool.edge_len_mm,
+        nose_rad_mm: 0.0,
+        shank_len_mm: tool.shank_len_mm,
+    }
+
+    // 1. Negative trailing clearance check.
+    if !tool.insert.is_round && tool.trailing_clearance_deg < -EDGE_ANGLE_TOL_DEG {
+        let r0 = segments[0].0
+        let z0 = segments[0].1
+        let max_app = 180.0 - tool.insert.included_angle_deg
+        violations.push(AccessibilityViolation {
+            segment_index: 0,
+            kind: "trailing_clearance",
+            z_mm: z0,
+            rad_mm: r0,
+            required_angle_deg: 0.0,
+            tool_clearance_deg: tool.trailing_clearance_deg,
+            radial_overlap_mm: tool.edge_len_mm * deg_to_rad(-tool.trailing_clearance_deg).sin(),
+            message: "Insert ${tool.insert.code} (${tool.insert.included_angle_deg}deg included) at ${tool.approach_deg}deg approach has negative trailing clearance (${tool.trailing_clearance_deg}deg).",
+            hint: "Reduce approach angle below ${max_app}deg or select a narrower insert angle (e.g. DNMG 55deg or VNMG 35deg).",
+        })
+        return violations
+    }
+
+    // 2. Per-segment leading & trailing clearance checks.
+    let seg_count = segments.len() - 1
+    for raw_idx in 0..seg_count {
+        let p0 = if reverse_order { segments[raw_idx + 1] } else { segments[raw_idx] }
+        let p1 = if reverse_order { segments[raw_idx] } else { segments[raw_idx + 1] }
+        let dr = p1.0 - p0.0
+        let dz = p1.1 - p0.1
+        if dr.hypot(dz) < 1e-6 {
+            continue
+        }
+        let dz_f = dz * feed_z
+        let dr_o = dr * radial_out
+
+        if dr_o > 1e-4 {
+            let seg_angle_deg = rad_to_deg(dr_o.atan2(dz_f))
+            if seg_angle_deg > tool.approach_deg + EDGE_ANGLE_TOL_DEG {
+                let corner = p0
+                let overlap = match check_insert_wedge_gouge_at_pose(
+                    corner.0, corner.1, side, sharp_tool, segments, headstock,
+                ) {
+                    .Some(ov) => ov,
+                    .None => {
+                        let excess = (seg_angle_deg - tool.approach_deg).clamp(0.0, 90.0)
+                        dr_o.abs().min(tool.edge_len_mm * deg_to_rad(excess).sin())
+                    }
+                }
+                flagged_z.push(corner.1)
+                let rec_app = seg_angle_deg.ceil().min(95.0)
+                violations.push(AccessibilityViolation {
+                    segment_index: raw_idx,
+                    kind: "leading_clearance",
+                    z_mm: corner.1,
+                    rad_mm: corner.0,
+                    required_angle_deg: round1(seg_angle_deg),
+                    tool_clearance_deg: round1(tool.approach_deg),
+                    radial_overlap_mm: round3(overlap),
+                    message: "Insert ${tool.insert.code} (${tool.approach_deg}deg approach, ${tool.hand.as_str()}-hand) cannot cut the ${round1(seg_angle_deg)}deg ${side_label} shoulder at Z${round2(corner.1)}mm.",
+                    hint: "Use a holder with approach >= ${rec_app}deg or reduce the ${side_label} shoulder angle below ${round1(tool.approach_deg)}deg.",
+                })
+            }
+        } else if dr_o < -1e-4 {
+            let wall_angle_deg = rad_to_deg((-dr_o).atan2(dz_f))
+            if wall_angle_deg > tool.trailing_clearance_deg + EDGE_ANGLE_TOL_DEG {
+                let bottom = p1
+                let sharp_overlap = check_insert_wedge_gouge_at_pose_with_relief(
+                    bottom.0, bottom.1, side, sharp_tool, segments, headstock, live,
+                )
+                let comp_z = bottom.1 + feed_z * tool.nose_rad_mm
+                let comp_overlap = check_insert_wedge_gouge_at_pose_with_relief(
+                    bottom.0, comp_z, side, tool, segments, headstock, live,
+                )
+                let wall_cleared_by_relief = for rz in live.relief_zones {
+                    if rz.is_id == is_id {
+                        let probe_z = bottom.1 - feed_z * 0.1
+                        let covers = probe_z >= rz.z_lo - 0.15 && probe_z <= rz.z_hi + 0.15
+                        let deep = if is_id {
+                            rz.rad_mm >= bottom.0 - 0.15
+                        } else {
+                            rz.rad_mm <= bottom.0 + 0.15
+                        }
+                        if covers && deep {
+                            break true
+                        }
+                    }
+                } else {
+                    false
+                }
+                if wall_cleared_by_relief && sharp_overlap.is_none() && comp_overlap.is_none() {
+                    continue
+                }
+                let drop = dr_o.abs()
+                let trail_rise = tool.edge_len_mm * deg_to_rad(tool.trailing_clearance_deg.max(0.0)).sin()
+                let fallback_overlap = (drop - trail_rise * 0.1).max(0.0).min(drop)
+                let overlap = match comp_overlap {
+                    .Some(v) => v,
+                    .None => sharp_overlap ?? fallback_overlap,
+                }
+                flagged_z.push(bottom.1)
+                let hint = if wall_angle_deg >= 85.0 {
+                    "Use a ${side_label} grooving tool, start the profile at the bottom of a pre-cut relief groove, or split into opposite-hand passes."
+                } else if wall_angle_deg <= 52.0 {
+                    "Switch to a narrower insert (35deg VNMG gives 52deg back clearance; 55deg DNMG gives 32deg), or use a grooving tool."
+                } else {
+                    "Use a ${side_label} grooving tool, neutral profiling insert (VNMG neutral: 72.5deg clearance), round RCMT insert, or opposite-hand turning."
+                }
+                violations.push(AccessibilityViolation {
+                    segment_index: raw_idx,
+                    kind: "trailing_clearance",
+                    z_mm: bottom.1,
+                    rad_mm: bottom.0,
+                    required_angle_deg: round1(wall_angle_deg),
+                    tool_clearance_deg: round1(tool.trailing_clearance_deg),
+                    radial_overlap_mm: round3(overlap),
+                    message: "Insert ${tool.insert.code} (${round1(tool.trailing_clearance_deg)}deg trailing clearance, ${tool.hand.as_str()}-hand) cannot cut the ${round1(wall_angle_deg)}deg ${side_label} wall at Z${round2(bottom.1)}mm.",
+                    hint,
+                })
+            }
+        }
+    }
+
+    // 3. Non-local 2D insert-wedge + holder-shank overlap check at vertices & midpoints.
+    let has_worst = false
+    let worst_seg: u64 = 0
+    let worst_depth: f64 = 0.0
+    let worst_r: f64 = 0.0
+    let worst_z: f64 = 0.0
+    let fracs: [f64; 3] = [0.0, 0.5, 1.0]
+    for seg_idx in 0..seg_count {
+        let a = segments[seg_idx]
+        let b = segments[seg_idx + 1]
+        for frac in fracs {
+            let pr = a.0 + (b.0 - a.0) * frac
+            let pz = a.1 + (b.1 - a.1) * frac
+            let near_flagged = for fz in flagged_z {
+                if (fz - pz).abs() < 1.0 {
+                    break true
+                }
+            } else {
+                false
+            }
+            if near_flagged {
+                continue
+            }
+            if check_insert_wedge_gouge_at_pose_with_relief(
+                pr, pz, side, sharp_tool, segments, headstock, live,
+            ) is .Some(depth) {
+                if depth > 0.10 && (!has_worst || depth > worst_depth) {
+                    has_worst = true
+                    worst_seg = seg_idx
+                    worst_depth = depth
+                    worst_r = pr
+                    worst_z = pz
+                }
+            }
+        }
+    }
+
+    if has_worst {
+        violations.push(AccessibilityViolation {
+            segment_index: worst_seg,
+            kind: "wedge_overlap",
+            z_mm: worst_z,
+            rad_mm: worst_r,
+            required_angle_deg: 90.0,
+            tool_clearance_deg: round1(tool.trailing_clearance_deg),
+            radial_overlap_mm: round3(worst_depth),
+            message: "Insert ${tool.insert.code} + holder shank collides with ${side_label} profile by ${round2(worst_depth)}mm radially at Z${round2(worst_z)}mm.",
+            hint: "Widen the relief groove to clear the insert's back angle, switch to a narrower profiling insert (e.g. 35deg VNMG), or use a ${side_label} grooving tool.",
+        })
+    }
+
+    violations
+}
+
+// ============================================================================
+// Beam Deflection, Cutting-Load Physics & Blind-Hole Geometry
+// ============================================================================
+
+/// Engineering mechanics constants for radial cutting-force and beam-deflection estimation.
+@derive(Eq, Show, std.Json)
+pub struct MaterialMechanics {
+    pub name: str,
+    pub youngs_modulus_gpa: f64,
+    pub specific_cutting_force_n_mm2: f64,
+}
+
+/// Resolve elastic modulus and specific cutting force from a ClearNC `material` string.
+pub fn material_mechanics(material_str: str) -> MaterialMechanics {
+    let m = ascii_lower_str(material_str)
+    if m.contains("6061") || m.contains("7075") || m.contains("2024") || m.contains("5052")
+        || m.contains("alum") || m.contains("al6061") || m.contains("al7075")
+    {
+        MaterialMechanics { name: "Aluminum Alloy", youngs_modulus_gpa: 69.0, specific_cutting_force_n_mm2: 750.0 }
+    } else if m.contains("ti-6al-4v") || m.contains("ti6al4v") || m.contains("ti-6")
+        || m.contains("titanium") || m.contains("grade 5")
+    {
+        MaterialMechanics { name: "Titanium Alloy (Ti-6Al-4V)", youngs_modulus_gpa: 114.0, specific_cutting_force_n_mm2: 1700.0 }
+    } else if m.contains("304") || m.contains("316") || m.contains("17-4") || m.contains("stainless")
+        || m.contains("ss304") || m.contains("ss316") || m.contains("303") || m.contains("410") || m.contains("420")
+    {
+        MaterialMechanics { name: "Stainless Steel", youngs_modulus_gpa: 193.0, specific_cutting_force_n_mm2: 2400.0 }
+    } else if m.contains("4140") || m.contains("4340") || m.contains("8620") || m.contains("en24")
+        || m.contains("en19") || m.contains("chromoly") || m.contains("alloy steel")
+        || m.contains("tool steel") || m.contains("h13") || m.contains("d2") || m.contains("p20")
+    {
+        MaterialMechanics { name: "Alloy Steel", youngs_modulus_gpa: 205.0, specific_cutting_force_n_mm2: 2200.0 }
+    } else if m.contains("cast iron") || m.contains("ductile iron") || m.contains("grey iron")
+        || m.contains("gray iron") || m.contains("gg25") || m.contains("ggg")
+    {
+        MaterialMechanics { name: "Cast Iron", youngs_modulus_gpa: 120.0, specific_cutting_force_n_mm2: 1250.0 }
+    } else if m.contains("brass") || m.contains("c360") || m.contains("copper")
+        || m.contains("c110") || m.contains("bronze")
+    {
+        MaterialMechanics { name: "Brass / Copper Alloy", youngs_modulus_gpa: 105.0, specific_cutting_force_n_mm2: 900.0 }
+    } else if m.contains("acetal") || m.contains("delrin") || m.contains("pom") || m.contains("nylon")
+        || m.contains("peek") || m.contains("uhmw") || m.contains("ptfe") || m.contains("teflon")
+        || m.contains("acrylic") || m.contains("polycarbonate") || m.contains("plastic")
+    {
+        MaterialMechanics { name: "Engineering Polymer (Acetal/Delrin)", youngs_modulus_gpa: 3.1, specific_cutting_force_n_mm2: 180.0 }
+    } else {
+        MaterialMechanics { name: "Carbon / Mild Steel", youngs_modulus_gpa: 205.0, specific_cutting_force_n_mm2: 1900.0 }
+    }
+}
+
+/// Evaluated Euler-Bernoulli radial deflection and slenderness (`L/D`) result for a lathe workpiece.
+@derive(Copy, Eq, Show, std.Json)
+pub struct BeamDeflectionResult {
+    pub overhang_mm: f64,
+    pub eff_od_mm: f64,
+    pub bore_mm: f64,
+    pub ld_ratio: f64,
+    pub radial_force_n: f64,
+    pub deflection_mm: f64,
+    pub tailstock_supported: bool,
+}
+
+priv fn tailstock_shape(u: f64) -> f64 {
+    let om = 1.0 - u
+    u * u * u * om * om * (4.0 - u)
+}
+
+/// Fixed-pinned beam compliance scale at fractional span `u in [0, 1]`.
+pub fn tailstock_compliance_scale(u_in: f64) -> f64 {
+    let u = u_in.clamp(0.0, 1.0)
+    let peak = tailstock_shape(2.0 - 2.0f64.sqrt())
+    (tailstock_shape(u) / peak).clamp(0.0, 1.0)
+}
+
+/// Evaluate radial push-off deflection and overhang `L/D` ratio for a rotating bar/tube on a lathe.
+pub fn evaluate_lathe_beam_deflection(
+    overhang_mm: f64,
+    eff_od_mm: f64,
+    bore_mm: f64,
+    doc_mm: f64,
+    feed_mm_rev: f64,
+    material: MaterialMechanics,
+    tailstock_supported: bool,
+) -> BeamDeflectionResult {
+    let l = overhang_mm.max(0.0)
+    let d_od = eff_od_mm.max(0.5)
+    let d_id = bore_mm.clamp(0.0, d_od * 0.95)
+    let ld_ratio = l / d_od
+
+    let d_od4 = d_od * d_od * d_od * d_od
+    let d_id4 = d_id * d_id * d_id * d_id
+    let inertia_mm4 = (std.f64.PI * (d_od4 - d_id4) / 64.0).max(1e-6)
+    let radial_force_n = 0.35 * material.specific_cutting_force_n_mm2 * doc_mm.max(0.0) * feed_mm_rev.max(0.0)
+    let e_mpa = (material.youngs_modulus_gpa * 1000.0).max(1.0)
+
+    let cantilever_deflection = (radial_force_n * l * l * l) / (3.0 * e_mpa * inertia_mm4)
+    let deflection_mm = if tailstock_supported {
+        cantilever_deflection / 10.0
+    } else {
+        cantilever_deflection
+    }
+
+    BeamDeflectionResult {
+        overhang_mm: l,
+        eff_od_mm: d_od,
+        bore_mm: d_id,
+        ld_ratio,
+        radial_force_n,
+        deflection_mm,
+        tailstock_supported,
+    }
+}
+
+/// Axial length (mm) of a twist drill's conical tip: `h = D / (2 tan(theta / 2))`.
+pub fn drill_point_cone_mm(dia_mm: f64, tip_angle_deg: f64) -> f64 {
+    let d = dia_mm.max(0.0)
+    if d <= 0.0 || tip_angle_deg >= 179.9 {
+        return 0.0
+    }
+    let half_rad = deg_to_rad(tip_angle_deg.clamp(1.0, 179.9) * 0.5)
+    d / (2.0 * half_rad.tan())
+}
+
+/// Check blind-hole cylindrical pilot drill depth against a tap's required thread + lead depth.
+/// Returns `.Ok(remaining_clearance_mm)` or `.Err(shortfall_mm)`.
+pub fn blind_tap_clearance_check(
+    drill_depth_mm: f64,
+    drill_dia_mm: f64,
+    drill_angle_deg: f64,
+    tap_depth_mm: f64,
+    pitch_mm: f64,
+    lead_threads: f64,
+) -> Result<f64, f64> {
+    let cone = drill_point_cone_mm(drill_dia_mm, drill_angle_deg)
+    let cyl_depth = drill_depth_mm - cone
+    let required_cyl = tap_depth_mm + lead_threads.max(0.0) * pitch_mm.max(0.0)
+    let clearance = cyl_depth - required_cyl
+    if clearance >= 0.0 {
+        .Ok(clearance)
+    } else {
+        .Err(-clearance)
+    }
+}
+
+/// Estimate required lathe spindle power (kW): `P = (Kc * ap * f * Vc) / (60000 * eta)`.
+pub fn estimate_turning_power_kw(
+    kc_n_mm2: f64,
+    doc_mm: f64,
+    feed_mm_rev: f64,
+    vc_m_min: f64,
+    efficiency: f64,
+) -> f64 {
+    let eff = efficiency.clamp(0.4, 1.0)
+    (kc_n_mm2.max(0.0) * doc_mm.max(0.0) * feed_mm_rev.max(0.0) * vc_m_min.max(0.0)) / (60000.0 * eff)
+}
+
+/// Theoretical turned surface roughness Ra in micrometers: `Ra ~= (f^2 / (32 * r)) * 1000`.
+pub fn theoretical_turning_ra_um(feed_mm_rev: f64, nose_rad_mm: f64) -> f64 {
+    if nose_rad_mm <= 1e-4 {
+        return 0.0
+    }
+    let f = feed_mm_rev.max(0.0)
+    ((f * f) / (32.0 * nose_rad_mm)) * 1000.0
+}
+
+// ============================================================================
+// Turning Stock Geometry (Round Bar, Tube & Hexagonal Bar Stock)
+// ============================================================================
+
+/// Resolved turning/mill-turn bar stock geometry.
+@derive(Copy, Eq, Show, std.Json)
+pub struct TurningStockSpec {
+    pub is_hex_bar: bool,
+    pub is_round_blank: bool,
+    pub is_tube: bool,
+    pub across_flats_mm: f64,
+    pub envelope_dia_mm: f64,
+    pub stiffness_eq_dia_mm: f64,
+    pub has_explicit_size: bool,
+}
+
+pub fn TurningStockSpec.canonical_form_str(s: TurningStockSpec) -> str {
+    if s.is_hex_bar {
+        "hex_bar"
+    } else if s.is_round_blank {
+        "round_blank"
+    } else if s.is_tube {
+        "tube"
+    } else {
+        "round_bar"
+    }
+}
+
+pub fn is_round_blank_form(form: str) -> bool {
+    form == "round_blank" || form == "plate_blank" || form == "disc" || form == "flange_blank"
+}
+
+pub fn hex_across_corners_from_af(across_flats_mm: f64) -> f64 {
+    (2.0 / 3.0f64.sqrt()) * across_flats_mm
+}
+
+pub fn hex_across_flats_from_ac(across_corners_mm: f64) -> f64 {
+    across_corners_mm * (3.0f64.sqrt() * 0.5)
+}
+
+pub fn hex_stiffness_eq_dia_from_af(across_flats_mm: f64) -> f64 {
+    let factor = ((20.0 * 3.0f64.sqrt()) / (9.0 * std.f64.PI)).pow(0.25)
+    across_flats_mm * factor
+}
+
+pub fn hex_radius_at_angle(theta: f64, flat_r: f64) -> f64 {
+    let sector = std.f64.PI / 3.0
+    let delta = theta.rem_euclid(sector) - (std.f64.PI / 6.0)
+    flat_r / delta.cos().max(1e-6)
+}
+
+priv fn stock_len_or_dia(m: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<f64> {
+    if m.get_view(key) is .Some(v) {
+        if v.as_qty() is .Some(q) {
+            if q.dimension is .Length | .Diameter {
+                return .Some(q.value)
+            }
+        }
+    }
+    .None
+}
+
+priv fn positive_opt(o: Option<f64>) -> Option<f64> {
+    match o {
+        .Some(v) if v > 0.0 => .Some(v),
+        _ => .None,
+    }
+}
+
+/// Resolve raw turning/mill-turn stock geometry (`round_bar`, `round_blank`, `tube`, `hex_bar`).
+pub fn resolve_turning_stock(
+    stock: Map<str, clearnc_core.ir.EvalVal>,
+    default_dia: f64,
+) -> TurningStockSpec {
+    let form = map_get_str_any(stock, "form", "") ?? ""
+    let is_hex_bar = form == "hex_bar"
+    let is_round_blank = is_round_blank_form(form)
+    let is_tube = form == "tube"
+    let af = positive_opt(stock_len_or_dia(stock, "across_flats"))
+    let ac = positive_opt(stock_len_or_dia(stock, "across_corners"))
+    let dia: Option<f64> = match positive_opt(stock_len_or_dia(stock, "dia")) {
+        .Some(v) => .Some(v),
+        .None => positive_opt(stock_len_or_dia(stock, "od")),
+    }
+
+    if is_hex_bar {
+        if af is .Some(af_mm) {
+            TurningStockSpec {
+                is_hex_bar: true,
+                is_round_blank: false,
+                is_tube: false,
+                across_flats_mm: af_mm,
+                envelope_dia_mm: hex_across_corners_from_af(af_mm),
+                stiffness_eq_dia_mm: hex_stiffness_eq_dia_from_af(af_mm),
+                has_explicit_size: true,
+            }
+        } else {
+            let ac_or_dia: Option<f64> = match ac {
+                .Some(v) => .Some(v),
+                .None => dia,
+            }
+            if ac_or_dia is .Some(ac_mm) {
+                let af_mm = hex_across_flats_from_ac(ac_mm)
+                TurningStockSpec {
+                    is_hex_bar: true,
+                    is_round_blank: false,
+                    is_tube: false,
+                    across_flats_mm: af_mm,
+                    envelope_dia_mm: ac_mm,
+                    stiffness_eq_dia_mm: hex_stiffness_eq_dia_from_af(af_mm),
+                    has_explicit_size: true,
+                }
+            } else {
+                let af_mm = hex_across_flats_from_ac(default_dia)
+                TurningStockSpec {
+                    is_hex_bar: true,
+                    is_round_blank: false,
+                    is_tube: false,
+                    across_flats_mm: af_mm,
+                    envelope_dia_mm: default_dia,
+                    stiffness_eq_dia_mm: hex_stiffness_eq_dia_from_af(af_mm),
+                    has_explicit_size: false,
+                }
+            }
+        }
+    } else if dia is .Some(d) {
+        TurningStockSpec {
+            is_hex_bar: false,
+            is_round_blank,
+            is_tube,
+            across_flats_mm: d,
+            envelope_dia_mm: d,
+            stiffness_eq_dia_mm: d,
+            has_explicit_size: true,
+        }
+    } else {
+        TurningStockSpec {
+            is_hex_bar: false,
+            is_round_blank,
+            is_tube,
+            across_flats_mm: default_dia,
+            envelope_dia_mm: default_dia,
+            stiffness_eq_dia_mm: default_dia,
+            has_explicit_size: false,
+        }
+    }
+}
+
+// ============================================================================
+// Multi-Standard Turning Thread Geometry
+// ============================================================================
+
+/// Standard thread profile family supported on lathe & mill-turn threading cycles.
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ThreadForm {
+    IsoMetric,
+    Unified,
+    BspParallel,
+    BspTaper,
+    Npt,
+    Trapezoidal,
+    Acme,
+    Custom,
+}
+
+pub fn ThreadForm.as_str(f: ThreadForm) -> str {
+    match f {
+        .IsoMetric => "iso_metric",
+        .Unified => "unified",
+        .BspParallel => "bsp_parallel",
+        .BspTaper => "bsp_taper",
+        .Npt => "npt",
+        .Trapezoidal => "trapezoidal",
+        .Acme => "acme",
+        .Custom => "custom",
+    }
+}
+
+/// Thread helix handedness (`right` or `left`).
+@derive(Copy, Eq, Hash, Default, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ThreadHand {
+    @std.Default(default)
+    Right,
+    Left,
+}
+
+pub fn ThreadHand.parse(s: str) -> ThreadHand fails { TurningGeomError } {
+    match ascii_lower_str(s.trim()) {
+        "right" | "rh" => .Right,
+        "left" | "lh" => .Left,
+        other => fail TurningGeomError {
+            message: "Invalid thread hand '${other}'. Expected 'right'/'rh' or 'left'/'lh'.",
+        },
+    }
+}
+
+pub fn ThreadHand.as_str(h: ThreadHand) -> str {
+    match h {
+        .Right => "right",
+        .Left => "left",
+    }
+}
+
+/// Resolved single-point lathe/mill-turn thread specification in millimeters.
+@derive(Eq, Show, std.Json)
+pub struct ThreadSpec {
+    pub label: str,
+    pub form: ThreadForm,
+    pub hand: ThreadHand,
+    pub major_dia_mm: f64,
+    pub pitch_mm: f64,
+    pub custom_depth_mm: Option<f64> = .None,
+    pub flank_angle_deg: f64,
+    pub taper_ratio: f64,
+}
+
+pub fn ThreadSpec.thread_depth_mm(t: ThreadSpec, is_id: bool) -> f64 {
+    if t.custom_depth_mm is .Some(d) {
+        return d.max(0.05)
+    }
+    let p = t.pitch_mm
+    match t.form {
+        .IsoMetric | .Unified | .Custom => if is_id { 0.5413 * p } else { 0.6134 * p },
+        .BspParallel | .BspTaper => 0.6403 * p,
+        .Npt => 0.80 * p,
+        .Trapezoidal => {
+            let ac = if p <= 5.0 { 0.25 } else if p <= 12.0 { 0.5 } else { 1.0 }
+            0.5 * p + ac
+        }
+        .Acme => {
+            let clr = if p <= 2.54 { 0.127 } else { 0.254 }
+            0.5 * p + clr
+        }
+    }
+}
+
+pub fn ThreadSpec.minor_dia_mm(t: ThreadSpec, is_id: bool) -> f64 {
+    (t.major_dia_mm - 2.0 * t.thread_depth_mm(is_id)).max(0.1)
+}
+
+pub fn ThreadSpec.id_minor_band_mm(t: ThreadSpec) -> (f64, f64, f64) {
+    let d = t.major_dia_mm
+    let p = t.pitch_mm
+    if t.form == .IsoMetric && t.custom_depth_mm.is_none() {
+        let d1 = d - 1.082532 * p
+        let td1 = (0.25 * p.pow(0.7)).max(0.15)
+        return (d, d1 - 0.05, d1 + td1 + 0.05)
+    }
+    let d1 = t.minor_dia_mm(true)
+    let td1 = (0.35 * p.pow(0.7)).max(0.25)
+    let taper_pad = if t.taper_ratio > 0.0 { 1.5 * p } else { 0.15 }
+    (d, (d1 - taper_pad).max(0.1), d1 + td1 + 0.25)
+}
+
+pub fn ThreadSpec.default_class(t: ThreadSpec, is_id: bool) -> str {
+    match t.form {
+        .IsoMetric => if is_id { "6H" } else { "6g" },
+        .Unified => if is_id { "2B" } else { "2A" },
+        .BspParallel => if is_id { "G" } else { "A" },
+        .BspTaper => if is_id { "Rc" } else { "R" },
+        .Npt => "NPT",
+        .Trapezoidal => if is_id { "7H" } else { "7e" },
+        .Acme => "2G",
+        .Custom => "custom",
+    }
+}
+
+pub fn ThreadSpec.default_infeed_angle_deg(t: ThreadSpec) -> i64 {
+    let v = t.flank_angle_deg.round().to_i64()
+    if v < 0 { 0 } else if v > 80 { 80 } else { v }
+}
+
+pub fn ThreadSpec.default_radial_taper_mm(
+    t: ThreadSpec,
+    stroke_len_mm: f64,
+    is_id: bool,
+    cut_dir: f64,
+) -> f64 {
+    if t.taper_ratio <= 0.0 {
+        return 0.0
+    }
+    let mag = stroke_len_mm.abs() * t.taper_ratio
+    let base_sign = if is_id { 1.0 } else { -1.0 }
+    let dir_sign = if cut_dir < 0.0 { 1.0 } else { -1.0 }
+    round3(mag * base_sign * dir_sign)
+}
+
+priv fn extract_thread_hand(raw: str) -> (str, ThreadHand) {
+    let s = raw.trim()
+    let hand: ThreadHand = .Right
+    loop {
+        let up = std.text.ascii_upper_str(s)
+        if up.ends_with("(LH)") && s.len() >= 4 {
+            hand = .Left
+            let sub: view str = s[0..s.len() - 4]
+            s = trim_end_space_dash(sub.to_owned())
+        } else if up.ends_with("(RH)") && s.len() >= 4 {
+            let sub: view str = s[0..s.len() - 4]
+            s = trim_end_space_dash(sub.to_owned())
+        } else if (up.ends_with("-LH") || up.ends_with(" LH")) && s.len() >= 3 {
+            hand = .Left
+            let sub: view str = s[0..s.len() - 3]
+            s = trim_end_space_dash(sub.to_owned())
+        } else if (up.ends_with("-RH") || up.ends_with(" RH")) && s.len() >= 3 {
+            let sub: view str = s[0..s.len() - 3]
+            s = trim_end_space_dash(sub.to_owned())
+        } else {
+            break
+        }
+    }
+    (s, hand)
+}
+
+priv fn strip_thread_class_suffix(s: str) -> str {
+    let trimmed = s.trim()
+    if rsplit_once_byte(trimmed, '-') is .Some(pair) {
+        let head = pair.0
+        let t = pair.1.trim()
+        if !t.is_empty() && t.len() <= 4 && is_ascii_digit(t.byte(0)) {
+            let has_alpha = false
+            let all_an = true
+            for i in 0..t.len() {
+                let b = t.byte(i)
+                if is_ascii_alpha(b) { has_alpha = true }
+                if !is_ascii_alnum(b) { all_an = false }
+            }
+            if has_alpha && all_an {
+                return head.trim()
+            }
+        }
+    }
+    trimmed
+}
+
+priv fn parse_inch_nominal(raw: str, allow_screw_number: bool) -> Option<f64> {
+    let s = trim_end_quote(raw.trim()).trim()
+    if s.is_empty() { return .None }
+    if s.byte(0) == '#' {
+        let rest: view str = s[1..]
+        let .Some(n) = parse_u64_opt(rest.to_owned()) else { return .None }
+        if n > 12 { return .None }
+        return .Some(0.060 + 0.013 * n.to_f64())
+    }
+    let sep_pair: Option<(str, str)> = match split_once_byte(s, '-') {
+        .Some(p) => .Some(p),
+        .None => split_once_byte(s, ' '),
+    }
+    if sep_pair is .Some(p) {
+        if split_once_byte(p.1.trim(), '/') is .Some(fp) {
+            let .Some(whole) = parse_f64_opt(p.0) else { return .None }
+            let .Some(num) = parse_f64_opt(fp.0) else { return .None }
+            let .Some(den) = parse_f64_opt(fp.1) else { return .None }
+            if whole >= 0.0 && num > 0.0 && den > 0.0 {
+                return .Some(whole + num / den)
+            }
+        }
+    }
+    if split_once_byte(s, '/') is .Some(fp) {
+        let .Some(num) = parse_f64_opt(fp.0) else { return .None }
+        let .Some(den) = parse_f64_opt(fp.1) else { return .None }
+        if num > 0.0 && den > 0.0 {
+            return .Some(num / den)
+        }
+        return .None
+    }
+    let .Some(v) = parse_f64_opt(s) else { return .None }
+    if v <= 0.0 { return .None }
+    if allow_screw_number && v >= 2.0 && v <= 12.0 && (v - v.round()).abs() < 1e-6 && !s.contains(".") {
+        return .Some(0.060 + 0.013 * v)
+    }
+    .Some(v)
+}
+
+priv fn normalize_pipe_trade_size(raw: str) -> str {
+    let s = trim_end_quote(raw.trim()).trim()
+    let raw_parts = s.split(" ")
+    let parts: Vec<str> = []
+    for p in raw_parts {
+        if !p.is_empty() {
+            parts.push(p.clone())
+        }
+    }
+    if parts.len() == 2 && parts[1].contains("/") {
+        "${parts[0]}-${parts[1]}"
+    } else {
+        s
+    }
+}
+
+priv fn bsp_pipe_lookup(trade: str) -> Option<(f64, f64)> {
+    match normalize_pipe_trade_size(trade) {
+        "1/16" => .Some((7.723, 28.0)),
+        "1/8" => .Some((9.728, 28.0)),
+        "1/4" => .Some((13.157, 19.0)),
+        "3/8" => .Some((16.662, 19.0)),
+        "1/2" => .Some((20.955, 14.0)),
+        "5/8" => .Some((22.911, 14.0)),
+        "3/4" => .Some((26.441, 14.0)),
+        "7/8" => .Some((30.201, 14.0)),
+        "1" => .Some((33.249, 11.0)),
+        "1-1/8" => .Some((37.897, 11.0)),
+        "1-1/4" => .Some((41.910, 11.0)),
+        "1-1/2" => .Some((47.803, 11.0)),
+        "1-3/4" => .Some((53.746, 11.0)),
+        "2" => .Some((59.614, 11.0)),
+        "2-1/4" => .Some((65.710, 11.0)),
+        "2-1/2" => .Some((75.184, 11.0)),
+        "2-3/4" => .Some((81.534, 11.0)),
+        "3" => .Some((87.884, 11.0)),
+        "3-1/2" => .Some((100.330, 11.0)),
+        "4" => .Some((113.030, 11.0)),
+        _ => .None,
+    }
+}
+
+priv fn npt_pipe_lookup(trade: str) -> Option<(f64, f64)> {
+    match normalize_pipe_trade_size(trade) {
+        "1/16" => .Some((7.938, 27.0)),
+        "1/8" => .Some((10.287, 27.0)),
+        "1/4" => .Some((13.716, 18.0)),
+        "3/8" => .Some((17.145, 18.0)),
+        "1/2" => .Some((21.336, 14.0)),
+        "3/4" => .Some((26.670, 14.0)),
+        "1" => .Some((33.401, 11.5)),
+        "1-1/4" => .Some((42.164, 11.5)),
+        "1-1/2" => .Some((48.260, 11.5)),
+        "2" => .Some((60.325, 11.5)),
+        "2-1/2" => .Some((73.025, 8.0)),
+        "3" => .Some((88.900, 8.0)),
+        "3-1/2" => .Some((101.600, 8.0)),
+        "4" => .Some((114.300, 8.0)),
+        _ => .None,
+    }
+}
+
+priv fn first_token_before_space_or_dash(s: str) -> str {
+    let t = s.trim()
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b == ' ' || b == '-' {
+            let sl: view str = t[0..i]
+            return sl.to_owned()
+        }
+    }
+    t
+}
+
+/// Parse a multi-standard lathe/mill-turn thread specification string into millimeter geometry.
+pub fn parse_thread_spec(raw: str) -> Option<ThreadSpec> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let eh = extract_thread_hand(trimmed)
+    let without_hand = eh.0
+    let hand = eh.1
+    let clean = strip_thread_class_suffix(without_hand)
+    let up = std.text.ascii_upper_str(clean)
+
+    // 1. Trapezoidal: Tr<D>x<P>
+    if up.starts_with("TR") && up.len() > 2 {
+        let rest_v: view str = up[2..]
+        let rest = rest_v.trim()
+        let pair_opt: Option<(str, str)> = match split_once_byte(rest, 'X') {
+            .Some(p) => .Some(p),
+            .None => split_once_byte(rest, '*'),
+        }
+        if pair_opt is .Some(pair) {
+            let p_tok = first_token_before_space_or_dash(pair.1)
+            if parse_f64_opt(pair.0) is .Some(d) {
+                if parse_f64_opt(p_tok) is .Some(p) {
+                    if d > 0.0 && p > 0.0 {
+                        return .Some(ThreadSpec {
+                            label: trimmed,
+                            form: .Trapezoidal,
+                            hand,
+                            major_dia_mm: d,
+                            pitch_mm: p,
+                            flank_angle_deg: 30.0,
+                            taper_ratio: 0.0,
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. ISO Metric: M<D>x<P>
+    if up.starts_with("M") && up.len() > 1 {
+        let rest_v: view str = up[1..]
+        if split_once_byte(rest_v.to_owned(), 'X') is .Some(pair) {
+            let p_tok = first_token_before_space_or_dash(pair.1)
+            if parse_f64_opt(pair.0) is .Some(d) {
+                if parse_f64_opt(p_tok) is .Some(p) {
+                    if d > 0.0 && p > 0.0 {
+                        return .Some(ThreadSpec {
+                            label: trimmed,
+                            form: .IsoMetric,
+                            hand,
+                            major_dia_mm: d,
+                            pitch_mm: p,
+                            flank_angle_deg: 60.0,
+                            taper_ratio: 0.0,
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. NPT / NPTF
+    if up.contains("NPT") {
+        let stripped = up.replace("NPTF", "").replace("NPT", "").trim()
+        if npt_pipe_lookup(stripped) is .Some(np) {
+            return .Some(ThreadSpec {
+                label: trimmed,
+                form: .Npt,
+                hand,
+                major_dia_mm: np.0,
+                pitch_mm: 25.4 / np.1,
+                flank_angle_deg: 60.0,
+                taper_ratio: 1.0 / 32.0,
+            })
+        }
+        if rsplit_once_byte(stripped, '-') is .Some(pair) {
+            if parse_f64_opt(pair.1) is .Some(tpi) && tpi > 0.0 {
+                if npt_pipe_lookup(pair.0) is .Some(np) {
+                    return .Some(ThreadSpec {
+                        label: trimmed,
+                        form: .Npt,
+                        hand,
+                        major_dia_mm: np.0,
+                        pitch_mm: 25.4 / tpi,
+                        flank_angle_deg: 60.0,
+                        taper_ratio: 1.0 / 32.0,
+                    })
+                }
+            }
+        }
+    }
+
+    // 4. BSP Taper / BSP Parallel
+    let bsp_form: Option<ThreadForm> = .None
+    let bsp_body: str = ""
+    if up.contains("BSPT") {
+        bsp_form = .Some(.BspTaper)
+        bsp_body = up.replace("BSPT", "").trim()
+    } else if up.contains("BSPP") {
+        bsp_form = .Some(.BspParallel)
+        bsp_body = up.replace("BSPP", "").trim()
+    } else if up.contains("BSP") {
+        bsp_form = .Some(.BspParallel)
+        bsp_body = up.replace("BSP", "").trim()
+    } else if up.starts_with("RC") && up.len() > 2 {
+        bsp_form = .Some(.BspTaper)
+        let rv: view str = up[2..]
+        bsp_body = rv.trim()
+    } else if up.starts_with("RP") && up.len() > 2 {
+        bsp_form = .Some(.BspParallel)
+        let rv: view str = up[2..]
+        bsp_body = rv.trim()
+    } else if up.starts_with("R") && up.len() > 1 {
+        let rv: view str = up[1..]
+        let rt = rv.trim()
+        if !rt.is_empty() && is_ascii_digit(rt.byte(0)) {
+            bsp_form = .Some(.BspTaper)
+            bsp_body = rt
+        }
+    } else if up.starts_with("G") && up.len() > 1 {
+        let rv: view str = up[1..]
+        let rt = rv.trim()
+        if !rt.is_empty() && is_ascii_digit(rt.byte(0)) {
+            bsp_form = .Some(.BspParallel)
+            bsp_body = rt
+        }
+    }
+
+    if bsp_form is .Some(form) {
+        let taper_ratio = if form == .BspTaper { 1.0 / 32.0 } else { 0.0 }
+        if bsp_pipe_lookup(bsp_body) is .Some(bp) {
+            return .Some(ThreadSpec {
+                label: trimmed,
+                form,
+                hand,
+                major_dia_mm: bp.0,
+                pitch_mm: 25.4 / bp.1,
+                flank_angle_deg: 55.0,
+                taper_ratio,
+            })
+        }
+        if rsplit_once_byte(bsp_body, '-') is .Some(pair) {
+            if parse_f64_opt(pair.1) is .Some(tpi) && tpi > 0.0 {
+                if bsp_pipe_lookup(pair.0) is .Some(bp) {
+                    return .Some(ThreadSpec {
+                        label: trimmed,
+                        form,
+                        hand,
+                        major_dia_mm: bp.0,
+                        pitch_mm: 25.4 / tpi,
+                        flank_angle_deg: 55.0,
+                        taper_ratio,
+                    })
+                }
+            }
+        }
+    }
+
+    // 5. Acme
+    if up.contains("ACME") {
+        let body = up.replace("ACME", "").trim()
+        if split_once_byte(body, 'X') is .Some(pair) {
+            if parse_f64_opt(pair.0) is .Some(d) {
+                if parse_f64_opt(pair.1) is .Some(p) {
+                    if d > 0.0 && p > 0.0 {
+                        return .Some(ThreadSpec {
+                            label: trimmed,
+                            form: .Acme,
+                            hand,
+                            major_dia_mm: d,
+                            pitch_mm: p,
+                            flank_angle_deg: 29.0,
+                            taper_ratio: 0.0,
+                        })
+                    }
+                }
+            }
+        }
+        if rsplit_once_byte(body, '-') is .Some(pair) {
+            if parse_inch_nominal(pair.0, false) is .Some(dia_in) {
+                if parse_f64_opt(pair.1) is .Some(tpi) {
+                    if dia_in > 0.0 && tpi > 0.0 {
+                        return .Some(ThreadSpec {
+                            label: trimmed,
+                            form: .Acme,
+                            hand,
+                            major_dia_mm: dia_in * 25.4,
+                            pitch_mm: 25.4 / tpi,
+                            flank_angle_deg: 29.0,
+                            taper_ratio: 0.0,
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    // 6. Unified Imperial
+    let un_body = up
+        .replace("UNEF", "")
+        .replace("UNC", "")
+        .replace("UNF", "")
+        .replace("UNS", "")
+        .replace("UNJ", "")
+        .replace("UN", "")
+        .trim()
+    if rsplit_once_byte(un_body, '-') is .Some(pair) {
+        let tpi_tok = first_token_before_space_or_dash(pair.1)
+        if parse_inch_nominal(pair.0, true) is .Some(dia_in) {
+            if parse_f64_opt(tpi_tok) is .Some(tpi) {
+                if dia_in > 0.0 && tpi >= 2.0 && tpi <= 100.0 {
+                    return .Some(ThreadSpec {
+                        label: trimmed,
+                        form: .Unified,
+                        hand,
+                        major_dia_mm: dia_in * 25.4,
+                        pitch_mm: 25.4 / tpi,
+                        flank_angle_deg: 60.0,
+                        taper_ratio: 0.0,
+                    })
+                }
+            }
+        }
+    }
+
+    .None
+}
+
+/// Resolve a lathe `thread` operation's full geometry from `spec` and/or explicit fields.
+pub fn resolve_lathe_thread_spec(fields: Map<str, clearnc_core.ir.EvalVal>) -> Option<ThreadSpec> {
+    let spec_str = map_get_str_any(fields, "spec", "")
+    let explicit_hand: Option<ThreadHand> = match map_get_str_any(fields, "hand", "") {
+        .Some(h) => try { .Some(ThreadHand.parse(h)?) } catch { TurningGeomError { .. } => .None },
+        .None => .None,
+    }
+    let explicit_major = positive_opt(stock_len_or_dia(fields, "major_dia"))
+    let explicit_pitch: Option<f64> = match fields.get_view("pitch") {
+        .Some(v) => match v.as_qty() {
+            .Some(q) if q.value > 0.0 && (q.dimension is .Length | .FeedPerRev) => .Some(q.value),
+            _ => .None,
+        },
+        .None => .None,
+    }
+    let explicit_minor = positive_opt(stock_len_or_dia(fields, "minor_dia"))
+    let explicit_depth = positive_opt(stock_len_or_dia(fields, "thread_depth"))
+    let explicit_flank: Option<f64> = {
+        let fv: Option<f64> = .None
+        if fields.get_view("flank_angle") is .Some(v) {
+            if v.as_qty() is .Some(q) { fv = .Some(q.value) }
+        } else if fields.get_view("infeed_angle") is .Some(v) {
+            if v.as_qty() is .Some(q) { fv = .Some(q.value) }
+        } else if fields.get_view("angle") is .Some(v) {
+            if v.as_qty() is .Some(q) { fv = .Some(q.value) }
+        }
+        match fv {
+            .Some(x) if x >= 0.0 && x <= 80.0 => .Some(x),
+            _ => .None,
+        }
+    }
+
+    let resolved_opt: Option<ThreadSpec> = match spec_str {
+        .Some(s) => match parse_thread_spec(s) {
+            .Some(parsed) => .Some(parsed),
+            .None => match (explicit_major, explicit_pitch) {
+                (.Some(major), .Some(pitch)) => {
+                    let eh = extract_thread_hand(s)
+                    .Some(ThreadSpec {
+                        label: s.trim(),
+                        form: .Custom,
+                        hand: eh.1,
+                        major_dia_mm: major,
+                        pitch_mm: pitch,
+                        flank_angle_deg: explicit_flank ?? 60.0,
+                        taper_ratio: 0.0,
+                    })
+                }
+                _ => .None,
+            },
+        },
+        .None => match (explicit_major, explicit_pitch) {
+            (.Some(major), .Some(pitch)) => .Some(ThreadSpec {
+                label: "Custom DIA${round2(major)}x${round3(pitch)}",
+                form: .Custom,
+                hand: .Right,
+                major_dia_mm: major,
+                pitch_mm: pitch,
+                flank_angle_deg: explicit_flank ?? 60.0,
+                taper_ratio: 0.0,
+            }),
+            _ => .None,
+        },
+    }
+
+    let .Some(resolved) = resolved_opt else { return .None }
+    if explicit_hand is .Some(h) { resolved.hand = h }
+    if explicit_major is .Some(m) { resolved.major_dia_mm = m }
+    if explicit_pitch is .Some(p) { resolved.pitch_mm = p }
+    if explicit_depth is .Some(d) {
+        resolved.custom_depth_mm = .Some(d)
+    } else if explicit_minor is .Some(min_d) {
+        if min_d < resolved.major_dia_mm {
+            resolved.custom_depth_mm = .Some((resolved.major_dia_mm - min_d) * 0.5)
+        }
+    }
+    if explicit_flank is .Some(fa) { resolved.flank_angle_deg = fa }
+    .Some(resolved)
+}
+
+// ============================================================================
+// Stepped Revolved Blank Stock (Turn -> Mill Stock Handoff & Standalone VMC)
+// ============================================================================
+
+/// True when `form` declares a stepped revolved blank for downstream milling.
+pub fn is_revolved_stock_form(form: str) -> bool {
+    form == "revolved"
+        || form == "revolved_blank"
+        || form == "turned_blank"
+        || form == "stepped_cylinder"
+        || form == "stepped_bar"
+}
+
+/// Exact single-point axial mismatch reported when cross-checking upstream turned output.
+@derive(Copy, Eq, Show, std.Json)
+pub struct StockMismatchPoint {
+    pub axial_mm: f64,
+    pub upstream_od_mm: f64,
+    pub expected_od_mm: f64,
+    pub upstream_id_mm: f64,
+    pub expected_id_mm: f64,
+    pub od_diff_mm: f64,
+    pub id_diff_mm: f64,
+}
+
+/// Result of cross-checking upstream finished lathe stock against downstream expected milling stock.
+@derive(Eq, Show, std.Json)
+pub struct StockHandoffCheck {
+    pub source_stage_id: str,
+    pub target_stage_id: str,
+    pub source_program: str,
+    pub target_program: str,
+    pub checked: bool,
+    pub matched: bool,
+    pub tolerance_mm: f64,
+    pub upstream_length_mm: f64,
+    pub expected_length_mm: Option<f64> = .None,
+    pub length_deviation_mm: f64,
+    pub max_od_deviation_mm: f64,
+    pub max_id_deviation_mm: f64,
+    pub warnings: Vec<str> = [],
+    pub mismatches: Vec<StockMismatchPoint> = [],
+}
+
+/// Canonical stepped revolved workpiece blank (`axis` is `'x'`, `'y'`, or `'z'` ASCII byte).
+@derive(Eq, Show, std.Json)
+pub struct RevolvedBlankSpec {
+    pub axis: u8,
+    pub z_min_mm: f64,
+    pub z_max_mm: f64,
+    pub length_mm: f64,
+    pub max_od_mm: f64,
+    pub u_bins: Vec<f64>,
+    pub od_r: Vec<f64>,
+    pub id_r: Vec<f64>,
+    pub from_program: Option<str> = .None,
+}
+
+priv fn norm_axis_byte(axis: u8) -> u8 {
+    match axis {
+        'y' | 'Y' => 'y',
+        'z' | 'Z' => 'z',
+        _ => 'x',
+    }
+}
+
+pub fn RevolvedBlankSpec.bounding_box_dims(b: RevolvedBlankSpec) -> (f64, f64, f64) {
+    let l = b.length_mm.max(1.0)
+    let d = b.max_od_mm.max(1.0)
+    match b.axis {
+        'y' => (d, l, d),
+        'z' => (d, d, l),
+        _ => (l, d, d),
+    }
+}
+
+pub fn RevolvedBlankSpec.flipped_axial(b: RevolvedBlankSpec) -> RevolvedBlankSpec {
+    let od = b.od_r.clone()
+    let id = b.id_r.clone()
+    od.reverse()
+    id.reverse()
+    RevolvedBlankSpec {
+        axis: b.axis,
+        z_min_mm: b.z_min_mm,
+        z_max_mm: b.z_max_mm,
+        length_mm: b.length_mm,
+        max_od_mm: b.max_od_mm,
+        u_bins: b.u_bins.clone(),
+        od_r: od,
+        id_r: id,
+        from_program: b.from_program.clone(),
+    }
+}
+
+pub fn RevolvedBlankSpec.with_axis(b: RevolvedBlankSpec, axis: u8) -> RevolvedBlankSpec {
+    RevolvedBlankSpec {
+        axis: norm_axis_byte(axis),
+        z_min_mm: b.z_min_mm,
+        z_max_mm: b.z_max_mm,
+        length_mm: b.length_mm,
+        max_od_mm: b.max_od_mm,
+        u_bins: b.u_bins.clone(),
+        od_r: b.od_r.clone(),
+        id_r: b.id_r.clone(),
+        from_program: b.from_program.clone(),
+    }
+}
+
+pub fn RevolvedBlankSpec.radii_at_u(b: RevolvedBlankSpec, u: f64) -> (f64, f64) {
+    let n = b.u_bins.len()
+    if n == 0 || u < -1e-4 || u > b.length_mm + 1e-4 {
+        return (0.0, 0.0)
+    }
+    if n == 1 {
+        return (b.od_r[0], b.id_r[0])
+    }
+    let u_clamped = u.clamp(0.0, b.length_mm)
+    let step = b.length_mm / (n - 1).to_f64()
+    if step <= 1e-9 {
+        return (b.od_r[0], b.id_r[0])
+    }
+    let f = (u_clamped / step).clamp(0.0, (n - 1).to_f64())
+    let i0_raw = f.floor().to_u64()
+    let i0 = if i0_raw >= n { n - 1 } else { i0_raw }
+    let i1 = if i0 + 1 >= n { n - 1 } else { i0 + 1 }
+    let t = f - i0.to_f64()
+    let od = if (b.od_r[i1] - b.od_r[i0]).abs() > step * 2.5 {
+        if t < 0.5 { b.od_r[i0] } else { b.od_r[i1] }
+    } else {
+        b.od_r[i0] + (b.od_r[i1] - b.od_r[i0]) * t
+    }
+    let id = if (b.id_r[i1] - b.id_r[i0]).abs() > step * 2.5 {
+        if t < 0.5 { b.id_r[i0] } else { b.id_r[i1] }
+    } else {
+        b.id_r[i0] + (b.id_r[i1] - b.id_r[i0]) * t
+    }
+    (od.max(0.0), id.max(0.0).min(od.max(0.0)))
+}
+
+/// Build a `RevolvedBlankSpec` directly from finished lathe simulation bins `(z_bins, od_r, id_r)`.
+pub fn RevolvedBlankSpec.from_lathe_bins(
+    z_bins: [f64],
+    od_r: [f64],
+    id_r: [f64],
+    axis: u8,
+    from_program: Option<str>,
+) -> Option<RevolvedBlankSpec> {
+    let n1 = if z_bins.len() < od_r.len() { z_bins.len() } else { od_r.len() }
+    let n = if n1 < id_r.len() { n1 } else { id_r.len() }
+    if n < 2 {
+        return .None
+    }
+    let runs: Vec<(u64, u64)> = []
+    let run_start: Option<u64> = .None
+    for i in 0..n {
+        let solid = od_r[i] - id_r[i] > 0.05 && od_r[i] > 0.1
+        if solid && run_start.is_none() {
+            run_start = .Some(i)
+        } else if !solid {
+            if run_start is .Some(s) {
+                runs.push((s, i - 1))
+                run_start = .None
+            }
+        }
+    }
+    if run_start is .Some(s) {
+        runs.push((s, n - 1))
+    }
+    if runs.is_empty() {
+        return .None
+    }
+    let last_run = runs[runs.len() - 1]
+    let i_lo = last_run.0
+    let i_hi = last_run.1
+    if i_hi <= i_lo {
+        return .None
+    }
+    let dz = ((z_bins[n - 1] - z_bins[0]).abs() / (n - 1).to_f64()).max(0.0)
+    let z_min_mm = z_bins[i_lo] - 0.5 * dz
+    let z_max_mm = z_bins[i_hi] + 0.5 * dz
+    let length_mm = (z_max_mm - z_min_mm).abs()
+    if length_mm < 0.5 {
+        return .None
+    }
+
+    let out_raw = (length_mm / 0.25).ceil().to_u64()
+    let out_n = if out_raw < 64 { 64 } else if out_raw > 600 { 600 } else { out_raw }
+    let u_bins: Vec<f64> = Vec.with_capacity(out_n)
+    let out_od: Vec<f64> = Vec.with_capacity(out_n)
+    let out_id: Vec<f64> = Vec.with_capacity(out_n)
+    let max_r: f64 = 0.0
+    let src_len = i_hi - i_lo + 1
+
+    for k in 0..out_n {
+        let u = length_mm * k.to_f64() / (out_n - 1).to_f64()
+        let z = z_min_mm + u
+        // Binary search in monotonically increasing z_bins[i_lo..=i_hi]
+        let lo_b: u64 = 0
+        let hi_b: u64 = src_len
+        while lo_b < hi_b {
+            let mid = lo_b + (hi_b - lo_b) / 2
+            if z_bins[i_lo + mid] < z {
+                lo_b = mid + 1
+            } else {
+                hi_b = mid
+            }
+        }
+        let pos = lo_b
+        let od_val: f64 = 0.0
+        let id_val: f64 = 0.0
+        if pos == 0 {
+            od_val = od_r[i_lo]
+            id_val = id_r[i_lo]
+        } else if pos >= src_len {
+            od_val = od_r[i_hi]
+            id_val = id_r[i_hi]
+        } else {
+            let z0 = z_bins[i_lo + pos - 1]
+            let z1 = z_bins[i_lo + pos]
+            let t = if (z1 - z0).abs() > 1e-9 {
+                ((z - z0) / (z1 - z0)).clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+            od_val = od_r[i_lo + pos - 1] + (od_r[i_lo + pos] - od_r[i_lo + pos - 1]) * t
+            id_val = id_r[i_lo + pos - 1] + (id_r[i_lo + pos] - id_r[i_lo + pos - 1]) * t
+        }
+        max_r = max_r.max(od_val)
+        u_bins.push(u)
+        out_od.push(od_val.max(0.0))
+        out_id.push(id_val.max(0.0).min(od_val.max(0.0)))
+    }
+
+    if max_r < 0.2 {
+        return .None
+    }
+    .Some(RevolvedBlankSpec {
+        axis: norm_axis_byte(axis),
+        z_min_mm,
+        z_max_mm,
+        length_mm,
+        max_od_mm: max_r * 2.0,
+        u_bins,
+        od_r: out_od,
+        id_r: out_id,
+        from_program: from_program.clone(),
+    })
+}
+
+priv fn sample_poly_envelope(poly: [clearnc_core.lathe_path.P], z: f64, take_max: bool) -> Option<f64> {
+    if poly.len() < 2 {
+        return .None
+    }
+    let best: Option<f64> = .None
+    for i in 0..(poly.len() - 1) {
+        let a = poly[i]
+        let b = poly[i + 1]
+        let za = a.z.min(b.z)
+        let zb = a.z.max(b.z)
+        if z < za - 1e-4 || z > zb + 1e-4 {
+            continue
+        }
+        let r_here = if (b.z - a.z).abs() < 1e-6 {
+            if take_max { a.r.max(b.r) } else { a.r.min(b.r) }
+        } else {
+            let t = ((z - a.z) / (b.z - a.z)).clamp(0.0, 1.0)
+            a.r + (b.r - a.r) * t
+        }
+        best = match best {
+            .None => .Some(r_here),
+            .Some(prev) => .Some(if take_max { prev.max(r_here) } else { prev.min(r_here) }),
+        }
+    }
+    best
+}
+
+/// Build a `RevolvedBlankSpec` from a ClearNC OD `EvaluatedProfile` and optional ID `EvaluatedProfile`.
+pub fn RevolvedBlankSpec.from_profiles(
+    od_prof: clearnc_core.ir.EvaluatedProfile,
+    id_prof: Option<clearnc_core.ir.EvaluatedProfile>,
+    pre_bore_mm: f64,
+    axis: u8,
+    from_program: Option<str>,
+) -> Option<RevolvedBlankSpec> {
+    let od_exp = clearnc_core.lathe_path.explicit(od_prof)
+    let od_poly = clearnc_core.lathe_path.polyline(od_exp.view_of())
+    if od_poly.len() < 2 {
+        return .None
+    }
+    let z_min: f64 = std.f64.INFINITY
+    let z_max: f64 = std.f64.NEG_INFINITY
+    let max_r: f64 = 0.0
+    for p in od_poly {
+        z_min = z_min.min(p.z)
+        z_max = z_max.max(p.z)
+        max_r = max_r.max(p.r)
+    }
+    let length_mm = z_max - z_min
+    if !length_mm.is_finite() || length_mm < 0.5 || max_r < 0.2 {
+        return .None
+    }
+
+    let id_poly: Vec<clearnc_core.lathe_path.P> = match id_prof {
+        .Some(ip) => {
+            let ie = clearnc_core.lathe_path.explicit(ip)
+            clearnc_core.lathe_path.polyline(ie.view_of())
+        }
+        .None => [],
+    }
+
+    let out_raw = (length_mm / 0.25).ceil().to_u64()
+    let out_n = if out_raw < 64 { 64 } else if out_raw > 600 { 600 } else { out_raw }
+    let u_bins: Vec<f64> = Vec.with_capacity(out_n)
+    let out_od: Vec<f64> = Vec.with_capacity(out_n)
+    let out_id: Vec<f64> = Vec.with_capacity(out_n)
+    let const_bore_r = (pre_bore_mm * 0.5).max(0.0)
+    let od_v = od_poly.view_of()
+
+    for k in 0..out_n {
+        let u = length_mm * k.to_f64() / (out_n - 1).to_f64()
+        let z = z_min + u
+        let od_r: f64 = 0.0
+        let has_nonvert = false
+        let min_nonvert: f64 = std.f64.INFINITY
+        for i in 0..(od_v.len() - 1) {
+            let a = od_v[i]
+            let b = od_v[i + 1]
+            if (b.z - a.z).abs() < 1e-5 {
+                continue
+            }
+            let za = a.z.min(b.z)
+            let zb = a.z.max(b.z)
+            if z >= za - 1e-4 && z <= zb + 1e-4 {
+                let t = ((z - a.z) / (b.z - a.z)).clamp(0.0, 1.0)
+                let r_here = a.r + (b.r - a.r) * t
+                has_nonvert = true
+                min_nonvert = min_nonvert.min(r_here)
+            }
+        }
+        if has_nonvert && min_nonvert.is_finite() {
+            od_r = min_nonvert.max(0.0)
+        } else if sample_poly_envelope(od_v, z, true) is .Some(r_any) {
+            od_r = r_any.max(0.0)
+        }
+
+        let id_r = if id_poly.len() >= 2 {
+            let max_id = const_bore_r
+            for i in 0..(id_poly.len() - 1) {
+                let a = id_poly[i]
+                let b = id_poly[i + 1]
+                if (b.z - a.z).abs() < 1e-5 {
+                    continue
+                }
+                let za = a.z.min(b.z)
+                let zb = a.z.max(b.z)
+                if z >= za - 1e-4 && z <= zb + 1e-4 {
+                    let t = ((z - a.z) / (b.z - a.z)).clamp(0.0, 1.0)
+                    max_id = max_id.max(a.r + (b.r - a.r) * t)
+                }
+            }
+            max_id.min(od_r)
+        } else {
+            const_bore_r.min(od_r)
+        }
+
+        u_bins.push(u)
+        out_od.push(od_r)
+        out_id.push(id_r.max(0.0))
+    }
+
+    .Some(RevolvedBlankSpec {
+        axis: norm_axis_byte(axis),
+        z_min_mm: z_min,
+        z_max_mm: z_max,
+        length_mm,
+        max_od_mm: max_r * 2.0,
+        u_bins,
+        od_r: out_od,
+        id_r: out_id,
+        from_program: from_program.clone(),
+    })
+}
+
+/// Stage and program identification labels for `RevolvedBlankSpec.compare_with`.
+@derive(Eq, Show, std.Json)
+pub struct StockHandoffLabels {
+    pub source_stage_id: str,
+    pub target_stage_id: str,
+    pub source_program: str,
+    pub target_program: str,
+}
+
+/// Cross-check this upstream finished blank against an expected downstream blank within `tolerance_mm`.
+pub fn RevolvedBlankSpec.compare_with(
+    b: RevolvedBlankSpec,
+    expected: RevolvedBlankSpec,
+    labels: StockHandoffLabels,
+    tolerance_mm: f64,
+) -> StockHandoffCheck {
+    let tol = tolerance_mm.max(0.02)
+    let len_dev = (b.length_mm - expected.length_mm).abs()
+    let cmp_len = b.length_mm.min(expected.length_mm)
+    let samples: u64 = 48
+    let max_od_dev: f64 = 0.0
+    let max_id_dev: f64 = 0.0
+    let mismatches: Vec<StockMismatchPoint> = []
+    let inset = (cmp_len * 0.02).min(0.5)
+    let axial_slop = tol.max(0.55)
+    let probes: [f64; 4] = [-axial_slop, -0.5 * axial_slop, 0.5 * axial_slop, axial_slop]
+
+    for k in 0..=samples {
+        let u = inset + ((cmp_len - 2.0 * inset).max(0.0)) * k.to_f64() / samples.to_f64()
+        let up = b.radii_at_u(u)
+        let ex = expected.radii_at_u(u)
+        let od_diff = (up.0 - ex.0).abs() * 2.0
+        let id_diff = (up.1 - ex.1).abs() * 2.0
+        if od_diff > tol || id_diff > tol {
+            for du in probes {
+                let u_probe = (u + du).clamp(0.0, expected.length_mm)
+                let pr = expected.radii_at_u(u_probe)
+                od_diff = od_diff.min((up.0 - pr.0).abs() * 2.0)
+                id_diff = id_diff.min((up.1 - pr.1).abs() * 2.0)
+            }
+        }
+        max_od_dev = max_od_dev.max(od_diff)
+        max_id_dev = max_id_dev.max(id_diff)
+        if (od_diff > tol || id_diff > tol) && mismatches.len() < 12 {
+            mismatches.push(StockMismatchPoint {
+                axial_mm: round2(u),
+                upstream_od_mm: round2(up.0 * 2.0),
+                expected_od_mm: round2(ex.0 * 2.0),
+                upstream_id_mm: round2(up.1 * 2.0),
+                expected_id_mm: round2(ex.1 * 2.0),
+                od_diff_mm: round2(od_diff),
+                id_diff_mm: round2(id_diff),
+            })
+        }
+    }
+
+    let warnings: Vec<str> = []
+    if len_dev > tol {
+        warnings.push("Turned blank length (${round2(b.length_mm)}mm) differs from downstream expected (${round2(expected.length_mm)}mm) by ${round2(len_dev)}mm.")
+    }
+    if max_od_dev > tol {
+        warnings.push("Turned OD deviates from downstream expected revolved blank by up to ${round2(max_od_dev)}mm.")
+    }
+    if max_id_dev > tol {
+        warnings.push("Turned ID bore deviates from downstream expected revolved blank by up to ${round2(max_id_dev)}mm.")
+    }
+    let matched = len_dev <= tol && max_od_dev <= tol && max_id_dev <= tol
+    StockHandoffCheck {
+        source_stage_id: labels.source_stage_id.clone(),
+        target_stage_id: labels.target_stage_id.clone(),
+        source_program: labels.source_program.clone(),
+        target_program: labels.target_program.clone(),
+        checked: true,
+        matched,
+        tolerance_mm: tol,
+        upstream_length_mm: round2(b.length_mm),
+        expected_length_mm: .Some(round2(expected.length_mm)),
+        length_deviation_mm: round2(len_dev),
+        max_od_deviation_mm: round2(max_od_dev),
+        max_id_deviation_mm: round2(max_id_dev),
+        warnings,
+        mismatches,
+    }
+}
+
+/// Extract a declared stepped revolved blank from `prog.stock` + `prog.profiles` if present.
+pub fn extract_revolved_stock(prog: clearnc_core.ir.ExpandedProgram) -> Option<RevolvedBlankSpec> {
+    let form = map_get_str_any(prog.stock, "form", "") ?? ""
+    let prof_name = map_get_str_any(prog.stock, "profile", "od_profile")
+    if !is_revolved_stock_form(form) && prof_name.is_none() {
+        return .None
+    }
+    let .Some(pname) = prof_name else { return .None }
+    let .Some(od_prof_v) = prog.profiles.get_view(pname) else { return .None }
+    let od_prof = od_prof_v.to_owned()
+
+    let bore_prof: Option<clearnc_core.ir.EvaluatedProfile> = match map_get_str_any(prog.stock, "bore_profile", "id_profile") {
+        .Some(bn) => match prog.profiles.get_view(bn) {
+            .Some(bp) => .Some(bp.to_owned()),
+            .None => .None,
+        },
+        .None => .None,
+    }
+
+    let pre_bore: f64 = match stock_len_or_dia(prog.stock, "pre_bore") {
+        .Some(v) => v,
+        .None => match stock_len_or_dia(prog.stock, "id") {
+            .Some(v) => v,
+            .None => stock_len_or_dia(prog.stock, "bore") ?? 0.0,
+        },
+    }
+
+    let axis: u8 = match map_get_str_any(prog.stock, "axis", "") {
+        .Some(s) if !s.trim().is_empty() => norm_axis_byte(s.trim().byte(0)),
+        _ => match map_get_str_any(prog.stock, "orientation", "") {
+            .Some(o) => {
+                if o.contains("_y") { 'y' } else if o.contains("_z") { 'z' } else { 'x' }
+            }
+            .None => 'x',
+        },
+    }
+    let from_program = map_get_str_any(prog.stock, "from_program", "")
+    RevolvedBlankSpec.from_profiles(od_prof, bore_prof, pre_bore, axis, from_program)
+}

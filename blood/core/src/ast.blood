@@ -1,0 +1,277 @@
+/// ClearNC v1 Abstract Syntax Tree definitions.
+namespace clearnc_core.ast
+
+/// A key-value field entry in AST declarations, operations, and keyword arguments.
+@derive(Eq, Show)
+pub struct KeyExpr {
+    pub key: str,
+    pub value: Expr,
+}
+
+/// Expression AST node. Recursive payloads use `Box<Expr>` or `Vec<Expr>`.
+@derive(Eq, Show)
+pub enum Expr {
+    Quantity {
+        value: clearnc_core.units.Quantity,
+        span: clearnc_core.diagnostics.SourceSpan,
+    },
+    Str {
+        value: str,
+        span: clearnc_core.diagnostics.SourceSpan,
+    },
+    Bool {
+        value: bool,
+        span: clearnc_core.diagnostics.SourceSpan,
+    },
+    Ident {
+        name: str,
+        span: clearnc_core.diagnostics.SourceSpan,
+    },
+    Unary {
+        op: u8,
+        operand: Box<Expr>,
+        span: clearnc_core.diagnostics.SourceSpan,
+    },
+    Binary {
+        op: str,
+        left: Box<Expr>,
+        right: Box<Expr>,
+        span: clearnc_core.diagnostics.SourceSpan,
+    },
+    Range {
+        start: Box<Expr>,
+        end: Box<Expr>,
+        span: clearnc_core.diagnostics.SourceSpan,
+    },
+    Tuple {
+        items: Vec<Expr>,
+        span: clearnc_core.diagnostics.SourceSpan,
+    },
+    List {
+        items: Vec<Expr>,
+        span: clearnc_core.diagnostics.SourceSpan,
+    },
+    Call {
+        name: str,
+        args: Vec<Expr>,
+        kwargs: Vec<KeyExpr>,
+        span: clearnc_core.diagnostics.SourceSpan,
+    },
+    LinePath {
+        start: Box<Expr>,
+        end: Box<Expr>,
+        span: clearnc_core.diagnostics.SourceSpan,
+    },
+}
+
+pub fn Expr.span(e: Expr) -> clearnc_core.diagnostics.SourceSpan {
+    match e {
+        .Quantity { span, .. } => span,
+        .Str { span, .. } => span,
+        .Bool { span, .. } => span,
+        .Ident { span, .. } => span,
+        .Unary { span, .. } => span,
+        .Binary { span, .. } => span,
+        .Range { span, .. } => span,
+        .Tuple { span, .. } => span,
+        .List { span, .. } => span,
+        .Call { span, .. } => span,
+        .LinePath { span, .. } => span,
+    }
+}
+
+/// One segment inside a lathe `profile` declaration.
+@derive(Eq, Show)
+pub struct ProfileSegment {
+    pub kind: str,
+    pub dia: Expr,
+    pub z: Expr,
+    pub radius: Option<Expr> = .None,
+    pub chamfer: Option<Expr> = .None,
+    pub fillet: Option<Expr> = .None,
+    pub direction: Option<str> = .None,
+    pub points: Option<Expr> = .None,
+    pub tol: Option<Expr> = .None,
+    pub rx: Option<Expr> = .None,
+    pub rz: Option<Expr> = .None,
+    pub span: clearnc_core.diagnostics.SourceSpan = clearnc_core.diagnostics.SourceSpan {},
+}
+
+/// Lathe profile declaration (`profile <name> ...`).
+@derive(Eq, Show)
+pub struct ProfileDecl {
+    pub name: str,
+    pub side: str,
+    pub segments: Vec<ProfileSegment> = [],
+    pub span: clearnc_core.diagnostics.SourceSpan = clearnc_core.diagnostics.SourceSpan {},
+}
+
+/// One item inside a 2D `contour` declaration (`rect`, `circle`, `slot`, `hex`, `polygon`, `start`/`line`/`arc`).
+@derive(Eq, Show)
+pub struct ContourItem {
+    pub kind: str,
+    pub fields: Vec<KeyExpr> = [],
+    pub span: clearnc_core.diagnostics.SourceSpan = clearnc_core.diagnostics.SourceSpan {},
+}
+
+/// 2D contour declaration (`contour <name> { ... }`).
+@derive(Eq, Show)
+pub struct ContourDecl {
+    pub name: str,
+    pub mirror: Option<Expr> = .None,
+    pub coords: Option<str> = .None,
+    pub items: Vec<ContourItem> = [],
+    pub span: clearnc_core.diagnostics.SourceSpan = clearnc_core.diagnostics.SourceSpan {},
+}
+
+/// Named point-set declaration (`points <name> { ... }`).
+@derive(Eq, Show)
+pub struct PointsDecl {
+    pub name: str,
+    pub mirror: Option<Expr> = .None,
+    pub coords: Option<str> = .None,
+    pub points: Vec<Expr> = [],
+    pub span: clearnc_core.diagnostics.SourceSpan = clearnc_core.diagnostics.SourceSpan {},
+}
+
+/// Tool declaration inside `tools { ... }`.
+@derive(Eq, Show)
+pub struct ToolDecl {
+    pub name: str,
+    pub fields: Vec<KeyExpr> = [],
+    pub span: clearnc_core.diagnostics.SourceSpan = clearnc_core.diagnostics.SourceSpan {},
+}
+
+/// Compile-time assertion statement (`assert <cond>, "<msg>"`).
+@derive(Eq, Show)
+pub struct AssertStmt {
+    pub condition: Expr,
+    pub message: str,
+    pub span: clearnc_core.diagnostics.SourceSpan = clearnc_core.diagnostics.SourceSpan {},
+}
+
+/// Transform specifier inside `apply ... { ... }` (`grid`, `bolt_circle`, `mirror_x/y`, `translate`, `rotate`).
+@derive(Eq, Show)
+pub struct TransformSpec {
+    pub name: str,
+    pub args: Vec<Expr> = [],
+    pub kwargs: Vec<KeyExpr> = [],
+    pub span: clearnc_core.diagnostics.SourceSpan = clearnc_core.diagnostics.SourceSpan {},
+}
+
+/// Statement AST node inside steps and macros.
+@derive(Eq, Show)
+pub enum Stmt {
+    Assert { stmt: AssertStmt },
+    Op {
+        kind: str,
+        fields: Vec<KeyExpr>,
+        span: clearnc_core.diagnostics.SourceSpan,
+    },
+    MacroCall {
+        name: str,
+        args: Vec<Expr>,
+        kwargs: Vec<KeyExpr>,
+        span: clearnc_core.diagnostics.SourceSpan,
+    },
+    Repeat {
+        count: Expr,
+        var_name: Option<str>,
+        body: Vec<Stmt>,
+        span: clearnc_core.diagnostics.SourceSpan,
+    },
+    For {
+        var_name: str,
+        start: Expr,
+        end: Expr,
+        step: Option<Expr>,
+        body: Vec<Stmt>,
+        span: clearnc_core.diagnostics.SourceSpan,
+    },
+    ForIn {
+        var_name: str,
+        iterable: Expr,
+        body: Vec<Stmt>,
+        span: clearnc_core.diagnostics.SourceSpan,
+    },
+    Defaults {
+        fields: Vec<KeyExpr>,
+        span: clearnc_core.diagnostics.SourceSpan,
+    },
+    Apply {
+        transforms: Vec<TransformSpec>,
+        body: Vec<Stmt>,
+        span: clearnc_core.diagnostics.SourceSpan,
+    },
+    WorkPlane {
+        name: str,
+        fields: Vec<KeyExpr>,
+        body: Vec<Stmt>,
+        span: clearnc_core.diagnostics.SourceSpan,
+    },
+}
+
+/// User macro declaration (`macro <name>(...) { ... }`).
+@derive(Eq, Show)
+pub struct MacroDecl {
+    pub name: str,
+    pub params: Vec<str> = [],
+    pub body: Vec<Stmt> = [],
+    pub span: clearnc_core.diagnostics.SourceSpan = clearnc_core.diagnostics.SourceSpan {},
+}
+
+/// Step block inside a setup (`step "<title>" { ... }`).
+@derive(Eq, Show)
+pub struct StepDecl {
+    pub title: str,
+    pub order: Option<str> = .None,
+    pub stages: Option<Expr> = .None,
+    pub skip_stages: Option<Expr> = .None,
+    pub already_done: Option<Expr> = .None,
+    pub body: Vec<Stmt> = [],
+    pub span: clearnc_core.diagnostics.SourceSpan = clearnc_core.diagnostics.SourceSpan {},
+}
+
+/// Setup block inside a program (`setup "<title>" (axis: +Z) { ... }`).
+@derive(Eq, Show)
+pub struct SetupDecl {
+    pub title: str,
+    pub orientation: Option<str> = .None,
+    pub workholding: Vec<KeyExpr> = [],
+    pub datum: Vec<KeyExpr> = [],
+    pub safety: Vec<KeyExpr> = [],
+    pub defaults: Vec<KeyExpr> = [],
+    pub steps: Vec<StepDecl> = [],
+    pub span: clearnc_core.diagnostics.SourceSpan = clearnc_core.diagnostics.SourceSpan {},
+}
+
+/// Top-level ClearNC v1 parsed program AST.
+@derive(Eq, Show)
+pub struct ProgramAst {
+    pub spec_version: str = "1.0",
+    pub name: str = "",
+    pub flavor: str = "",
+    pub units: str = "mm",
+    pub material: str = "",
+    pub hardness_hb: Option<f64> = .None,
+    pub author: str = "",
+    pub tool_order: Option<str> = .None,
+    pub params: Vec<KeyExpr> = [],
+    pub asserts: Vec<AssertStmt> = [],
+    pub coords: Vec<KeyExpr> = [],
+    pub safety: Vec<KeyExpr> = [],
+    pub defaults: Vec<KeyExpr> = [],
+    pub machine: Vec<KeyExpr> = [],
+    pub stock: Vec<KeyExpr> = [],
+    pub tools: Vec<ToolDecl> = [],
+    pub profiles: Vec<ProfileDecl> = [],
+    pub contours: Vec<ContourDecl> = [],
+    pub points: Vec<PointsDecl> = [],
+    pub macros: Vec<MacroDecl> = [],
+    pub setups: Vec<SetupDecl> = [],
+    pub span: clearnc_core.diagnostics.SourceSpan = clearnc_core.diagnostics.SourceSpan {},
+}
+
+pub fn ProgramAst.empty() -> ProgramAst {
+    ProgramAst {}
+}

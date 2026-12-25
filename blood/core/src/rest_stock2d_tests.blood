@@ -1,0 +1,64 @@
+/// Unit tests for 2D swept-circle stock-aware rest machining (`clearnc_core.rest_stock2d`).
+namespace clearnc_core.rest_stock2d
+
+test "ClearedShape cleared_margin measures Disk, Capsule, and ArcCapsule accurately" {
+    let d = ClearedShape.Disk { cx: 0.0, cy: 0.0, r: 10.0 }
+    assert (d.cleared_margin(0.0, 0.0) - 10.0).abs() < 1e-6
+    assert (d.cleared_margin(10.0, 0.0)).abs() < 1e-6
+    assert (d.cleared_margin(12.0, 0.0) - (-2.0)).abs() < 1e-6
+
+    let c = ClearedShape.Capsule { ax: -10.0, ay: 0.0, bx: 10.0, by: 0.0, r: 5.0 }
+    assert (c.cleared_margin(0.0, 0.0) - 5.0).abs() < 1e-6
+    assert (c.cleared_margin(0.0, 3.0) - 2.0).abs() < 1e-6
+    assert (c.cleared_margin(16.0, 0.0) - (-1.0)).abs() < 1e-6
+
+    let a = ClearedShape.ArcCapsule { cx: 0.0, cy: 0.0, r_arc: 20.0, a0: 0.0, sweep: std.f64.HALF_PI, r: 4.0 }
+    assert (a.cleared_margin(20.0, 0.0) - 4.0).abs() < 1e-6
+    assert (a.cleared_margin(0.0, 20.0) - 4.0).abs() < 1e-6
+    assert a.cleared_margin(0.0, 0.0) < -15.0
+}
+
+test "RestStock2D records op moves, infers from_tool, and clips air-cut segments" {
+    let rs = RestStock2D.new()
+    let fields: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    fields.insert("boundary", .Ident("main_pocket"))
+    fields.insert("z_top", .Qty(clearnc_core.units.Quantity.mm(0.0)))
+    fields.insert("z_bottom", .Qty(clearnc_core.units.Quantity.mm(-10.0)))
+    fields.insert("leave_wall", .Qty(clearnc_core.units.Quantity.mm(0.25)))
+    let op = clearnc_core.ir.ExpandedOp { kind: "pocket", fields }
+
+    let mv1 = clearnc_core.ir.Move { kind: "rapid", x: .Some(-20.0), y: .Some(0.0), z: .Some(2.0) }
+    let mv2 = clearnc_core.ir.Move { kind: "linear", z: .Some(-10.0), feed: .Some(500.0) }
+    let mv3 = clearnc_core.ir.Move { kind: "linear", x: .Some(20.0), y: .Some(0.0), z: .Some(-10.0), feed: .Some(1500.0) }
+    let op_moves: Vec<clearnc_core.ir.Move> = [mv1, mv2, mv3]
+
+    rs.record_op_moves(op, "rough_12", 12.0, op_moves.view_of(), 0.0, 0.0, 25.0)
+    assert rs.records.len() >= 1
+
+    let sig = transform_signature(clearnc_core.ir.Transform2D.identity())
+    let .Some(inferred) = rs.infer_from_tool("main_pocket", 6.0, sig) else {
+        assert false
+        return
+    }
+    assert inferred.tool_name == "rough_12"
+    assert (inferred.tool_dia - 12.0).abs() < 1e-6
+
+    // Query slice at Z = -5.0: center along (-20..20, 0) is already cleared by Ø12 (r=6).
+    let sl = rs.slice_at_z(-5.0, -35.0, 35.0, -10.0, 10.0, 2.0)
+    assert !sl.is_empty()
+    // Ø6 cutter (r=3) at (0, 0) is strictly inside cleared r=6 capsule -> 0 uncut stock.
+    assert sl.uncut_stock_at_cutter(0.0, 0.0, 3.0, 0.04) == 0.0
+    // Ø6 cutter at (30, 0) is outside cleared capsule -> uncut stock > 0.
+    assert sl.uncut_stock_at_cutter(30.0, 0.0, 3.0, 0.04) > 1.0
+
+    // Clip a long path from (-30, 0) to (30, 0): middle cleared span is skipped, only uncut ends remain!
+    let path = RestPath2D {
+        start_x: -30.0,
+        start_y: 0.0,
+        segs: [.Line { to_x: 30.0, to_y: 0.0 }],
+    }
+    let clipped = clip_path_to_uncut(path, sl, 3.0, 0.04, 1.0)
+    assert clipped.len() == 2
+    let total_clipped_len = clipped[0].total_length() + clipped[1].total_length()
+    assert total_clipped_len < 30.0
+}

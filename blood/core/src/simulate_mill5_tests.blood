@@ -1,0 +1,163 @@
+/// Tests for 5-axis 3D voxel material-removal and crash simulator (`clearnc_core.simulate_mill5`).
+namespace clearnc_core.simulate_mill5
+
+priv fn make_qty(val: f64) -> clearnc_core.ir.EvalVal {
+    clearnc_core.ir.EvalVal.Qty { value: clearnc_core.units.Quantity.mm(val) }
+}
+
+priv fn make_mill5_prog(
+    stock_size: [f64; 3],
+    tool_name: str,
+    tool_type: str,
+    dia: f64,
+    flute_len: f64,
+    reach: f64,
+    holder_dia: f64,
+    center_cutting: bool,
+) -> (clearnc_core.ir.ExpandedProgram, clearnc_core.ir.ExpandedSetup) {
+    let prog = clearnc_core.ir.ExpandedProgram.empty()
+    prog.name = "test_5x"
+    prog.flavor = "mill_5axis"
+    prog.stock.insert("form", .Str("block"))
+    prog.stock.insert("size", .Tuple([make_qty(stock_size[0]), make_qty(stock_size[1]), make_qty(stock_size[2])]))
+    prog.machine.insert("kinematics", .Str("trunnion_ac"))
+
+    let tf: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    tf.insert("type", .Str(tool_type.clone()))
+    tf.insert("dia", make_qty(dia))
+    tf.insert("flute_len", make_qty(flute_len))
+    tf.insert("reach", make_qty(reach))
+    tf.insert("holder_dia", make_qty(holder_dia))
+    tf.insert("holder_len", make_qty(40.0))
+    tf.insert("center_cutting", .Bool(center_cutting))
+    prog.tools.insert(tool_name.clone(), clearnc_core.ir.ToolDef { name: tool_name.clone(), fields: tf })
+
+    let setup = clearnc_core.ir.ExpandedSetup {
+        index: 1,
+        title: "5X Setup 1",
+    }
+    setup.safety.insert("retract_z", make_qty(60.0))
+    setup.workholding.insert("type", .Str("five_axis_vise"))
+    setup.workholding.insert("grip_z", make_qty(6.0))
+    (prog, setup)
+}
+
+test "bitpacked voxel base64 roundtrip preserves exact bit patterns" {
+    let raw: Vec<u8> = [0x00, 0xFF, 0xA5, 0x5A, 0x01, 0x80, 0x3C]
+    let b64 = encode_voxels_bitpacked_b64(raw.view_of())
+    let decoded = decode_voxels_bitpacked_b64(b64)
+    assert decoded == raw
+}
+
+test "work_plane_basis_5x and basis_from_euler_zxz agree on tilted AC and BC planes" {
+    let (u1, v1, w1) = work_plane_basis_5x(45.0, 0.0, 90.0)
+    let (u2, v2, w2) = basis_from_euler_zxz(90.0, 45.0, 0.0)
+    assert (v3_len(u1) - 1.0).abs() < 1e-9
+    assert (v3_len(v1) - 1.0).abs() < 1e-9
+    assert (v3_len(w1) - 1.0).abs() < 1e-9
+    assert v3_dot(u1, v1).abs() < 1e-9
+    assert v3_dot(u1, w1).abs() < 1e-9
+    assert (w1[0] - w2[0]).abs() < 1e-9
+    assert (w1[1] - w2[1]).abs() < 1e-9
+    assert (w1[2] - w2[2]).abs() < 1e-9
+    assert (u1[0] - u2[0]).abs() < 1e-9
+    assert (v1[1] - v2[1]).abs() < 1e-9
+}
+
+test "clean 3+2 angled 5-axis cut removes material with zero collisions" {
+    let (prog, setup) = make_mill5_prog([60.0, 60.0, 40.0], "em10", "flat_end_mill", 10.0, 25.0, 45.0, 32.0, true)
+    let sm = clearnc_core.ir.SetupMotion {
+        index: 1,
+        title: "5X Setup 1",
+        moves: [
+            clearnc_core.ir.Move { kind: "tool_change", tool_name: .Some("em10"), step_index: 1, step_title: "Top cut" },
+            clearnc_core.ir.Move { kind: "work_plane_on", work_plane: .Some("Top"), a: .Some(0.0), b: .Some(0.0), c: .Some(0.0), step_index: 1, step_title: "Top cut" },
+            clearnc_core.ir.Move { kind: "rapid", x: .Some(-20.0), y: .Some(0.0), z: .Some(10.0), step_index: 1, step_title: "Top cut" },
+            clearnc_core.ir.Move { kind: "linear", x: .Some(-20.0), y: .Some(0.0), z: .Some(-5.0), step_index: 1, step_title: "Top cut", op_kind: "pocket", source_line: 10 },
+            clearnc_core.ir.Move { kind: "linear", x: .Some(20.0), y: .Some(0.0), z: .Some(-5.0), step_index: 1, step_title: "Top cut", op_kind: "pocket", source_line: 11 },
+            clearnc_core.ir.Move { kind: "rapid", x: .Some(20.0), y: .Some(0.0), z: .Some(50.0), step_index: 1, step_title: "Top cut" },
+        ],
+    }
+    let res = simulate_mill5_setup(prog, setup, sm, "standard")
+    assert res.collisions.is_empty()
+    assert res.data.final_solid_voxels < res.data.initial_solid_voxels
+    assert res.data.removed_volume_mm3 > 100.0
+    assert res.data.work_planes.len() == 1
+}
+
+test "rapid into uncut 3D stock raises CNC-SIM01" {
+    let (prog, setup) = make_mill5_prog([60.0, 60.0, 40.0], "em10", "flat_end_mill", 10.0, 25.0, 45.0, 32.0, true)
+    let sm = clearnc_core.ir.SetupMotion {
+        index: 1,
+        title: "5X Setup 1",
+        moves: [
+            clearnc_core.ir.Move { kind: "tool_change", tool_name: .Some("em10"), step_index: 1, step_title: "Crash" },
+            clearnc_core.ir.Move { kind: "rapid", x: .Some(0.0), y: .Some(0.0), z: .Some(10.0), step_index: 1, step_title: "Crash" },
+            // Rapid straight down into solid stock!
+            clearnc_core.ir.Move { kind: "rapid", x: .Some(0.0), y: .Some(0.0), z: .Some(-15.0), step_index: 1, step_title: "Crash", source_line: 25 },
+        ],
+    }
+    let res = simulate_mill5_setup(prog, setup, sm, "standard")
+    assert !res.collisions.is_empty()
+    assert res.collisions[0].code == "CNC-SIM01"
+}
+
+test "deep cut colliding fixture raises CNC-SIM02 and short reach raises CNC-SIM03" {
+    // Fixture collision: cut below stock_min[2] (-40mm) straight into riser/vise
+    let (prog1, setup1) = make_mill5_prog([60.0, 60.0, 40.0], "em10", "flat_end_mill", 10.0, 25.0, 45.0, 32.0, true)
+    let sm1 = clearnc_core.ir.SetupMotion {
+        index: 1,
+        title: "5X Setup 1",
+        moves: [
+            clearnc_core.ir.Move { kind: "tool_change", tool_name: .Some("em10"), step_index: 1, step_title: "Fixture hit" },
+            clearnc_core.ir.Move { kind: "rapid", x: .Some(0.0), y: .Some(0.0), z: .Some(5.0), step_index: 1, step_title: "Fixture hit" },
+            clearnc_core.ir.Move { kind: "linear", x: .Some(0.0), y: .Some(0.0), z: .Some(-55.0), step_index: 1, step_title: "Fixture hit", source_line: 30 },
+        ],
+    }
+    let res1 = simulate_mill5_setup(prog1, setup1, sm1, "standard")
+    let has_sim02 = for c in res1.collisions {
+        if c.code == "CNC-SIM02" { break true }
+    } else {
+        false
+    }
+    assert has_sim02
+
+    // Holder collision: very short reach (12mm) + wide holder (44mm) buried 28mm deep in 60x60x40 block
+    let (prog2, setup2) = make_mill5_prog([60.0, 60.0, 40.0], "stub6", "flat_end_mill", 6.0, 8.0, 12.0, 44.0, true)
+    let sm2 = clearnc_core.ir.SetupMotion {
+        index: 1,
+        title: "5X Setup 1",
+        moves: [
+            clearnc_core.ir.Move { kind: "tool_change", tool_name: .Some("stub6"), step_index: 1, step_title: "Holder hit" },
+            clearnc_core.ir.Move { kind: "rapid", x: .Some(0.0), y: .Some(0.0), z: .Some(5.0), step_index: 1, step_title: "Holder hit" },
+            clearnc_core.ir.Move { kind: "linear", x: .Some(0.0), y: .Some(0.0), z: .Some(-28.0), step_index: 1, step_title: "Holder hit", source_line: 40 },
+        ],
+    }
+    let res2 = simulate_mill5_setup(prog2, setup2, sm2, "standard")
+    let has_sim03 = for c in res2.collisions {
+        if c.code == "CNC-SIM03" { break true }
+    } else {
+        false
+    }
+    assert has_sim03
+}
+
+test "non-center-cutting face mill vertical plunge raises CNC-SIM04" {
+    let (prog, setup) = make_mill5_prog([80.0, 80.0, 30.0], "fm50", "face_mill", 40.0, 10.0, 35.0, 50.0, false)
+    let sm = clearnc_core.ir.SetupMotion {
+        index: 1,
+        title: "5X Setup 1",
+        moves: [
+            clearnc_core.ir.Move { kind: "tool_change", tool_name: .Some("fm50"), step_index: 1, step_title: "Plunge" },
+            clearnc_core.ir.Move { kind: "rapid", x: .Some(0.0), y: .Some(0.0), z: .Some(5.0), step_index: 1, step_title: "Plunge" },
+            clearnc_core.ir.Move { kind: "linear", x: .Some(0.0), y: .Some(0.0), z: .Some(-6.0), step_index: 1, step_title: "Plunge", op_kind: "face_mill", source_line: 55 },
+        ],
+    }
+    let res = simulate_mill5_setup(prog, setup, sm, "standard")
+    let has_sim04 = for c in res.collisions {
+        if c.code == "CNC-SIM04" { break true }
+    } else {
+        false
+    }
+    assert has_sim04
+}

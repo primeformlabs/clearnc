@@ -1,0 +1,47 @@
+namespace clearnc_core.gcode_verify_tool_setup
+
+priv fn has_rule(rep: clearnc_core.diagnostics.ValidationReport, code: str, rule: str) -> bool {
+    for d in rep.diagnostics {
+        if d.code == code && d.rule == rule { return true }
+    }
+    false
+}
+
+test "valid tool setup programs pass for Renishaw G65 P9023, G37, Siemens CYCLE982, and Okuma OO30" {
+    let haas_ts = std.text.join(
+        [
+            "%",
+            "O9100 (TOOL SETUP)",
+            "G21 G17 G40 G49 G80 G90",
+            "G53 G00 Z0.",
+            "T01 M06 (FACE MILL)",
+            "G65 P9023 A1. T1.",
+            "G53 G00 Z0.",
+            "T02 M06 (DRILL 5MM)",
+            "G65 P9023 A1. T2.",
+            "G53 G00 Z0.",
+            "M30",
+            "%",
+        ],
+        "\n",
+    )
+    let r1 = verify_tool_setup_gcode(haas_ts, [1, 2], VerifyToolSetupConfig.haas_vf2())
+    assert r1.ok && r1.tools_measured.len() == 2
+
+    let siemens_ts = "%_N_SETUP_MPF\nSUPA G00 Z0. D0\nT1 M06\nCYCLE982(1)\nSUPA G00 Z0. D0\nM30\n"
+    let r2 = verify_tool_setup_gcode(siemens_ts, [1], VerifyToolSetupConfig.siemens_840d())
+    assert r2.ok
+
+    let okuma_ts = "$$SETUP.MIN%\nG30 P1\nT01 M06\nCALL OO30\nG30 P1\nM02\n"
+    let r3 = verify_tool_setup_gcode(okuma_ts, [1], VerifyToolSetupConfig.okuma_osp())
+    assert r3.ok
+}
+
+test "defect injection: cutting move, excessive RPM, and missing tool pocket rejected" {
+    let bad_cut = "%\nO9101\nG53 G00 Z0.\nT01 M06\nS6000 M03\nG01 Z-10. F200.\nM05\nG53 G00 Z0.\nM30\n%\n"
+    let r = verify_tool_setup_gcode(bad_cut, [1, 2], VerifyToolSetupConfig.fanuc_mill())
+    assert !r.ok
+    assert has_rule(r.report, "CNC-GC02", "tool_setup_cutting_forbidden")
+    assert has_rule(r.report, "CNC-GC02", "tool_setup_excessive_rpm")
+    assert has_rule(r.report, "CNC-GC04", "tool_setup_missing_tool")
+}

@@ -1,0 +1,624 @@
+/// Pure-Blood 3D BSP/CSG solid engine, 5-axis CAD feature events, and Studio mesh/crease exporter.
+namespace clearnc_core.cad_csg3d
+
+/// 3D floating-point vector in mm.
+@derive(Copy, Default, Eq, Show, std.Json)
+pub struct Vec3 {
+    pub x: f64 = 0.0,
+    pub y: f64 = 0.0,
+    pub z: f64 = 0.0,
+}
+
+pub fn Vec3.new(x: f64, y: f64, z: f64) -> Vec3 { Vec3 { x, y, z } }
+pub fn Vec3.add(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+pub fn Vec3.sub(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+pub fn Vec3.scale(v: Vec3, s: f64) -> Vec3 { Vec3 { x: v.x * s, y: v.y * s, z: v.z * s } }
+pub fn Vec3.dot(a: Vec3, b: Vec3) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+pub fn Vec3.cross(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x,
+    }
+}
+pub fn Vec3.len(v: Vec3) -> f64 { (v.x * v.x + v.y * v.y + v.z * v.z).sqrt() }
+pub fn Vec3.normalize(v: Vec3) -> Vec3 {
+    let l = v.len()
+    if l < 1e-12 { Vec3.new(0.0, 0.0, 1.0) } else { v.scale(1.0 / l) }
+}
+pub fn Vec3.lerp(a: Vec3, b: Vec3, t: f64) -> Vec3 {
+    Vec3 { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, z: a.z + (b.z - a.z) * t }
+}
+
+/// 3D axis-aligned bounding box in mm.
+@derive(Copy, Default, Eq, Show, std.Json)
+pub struct BBox3 {
+    pub min: Vec3 = Vec3 {},
+    pub max: Vec3 = Vec3 {},
+}
+
+pub fn BBox3.overlaps(a: BBox3, b: BBox3) -> bool {
+    !(a.max.x < b.min.x - 1e-6 || b.max.x < a.min.x - 1e-6
+        || a.max.y < b.min.y - 1e-6 || b.max.y < a.min.y - 1e-6
+        || a.max.z < b.min.z - 1e-6 || b.max.z < a.min.z - 1e-6)
+}
+
+/// Convex planar 3D polygon with plane `(normal, w)` and operation face tag.
+@derive(Eq, Show, std.Json)
+pub struct CsgPoly {
+    pub verts: Vec<Vec3> = [],
+    pub normal: Vec3 = Vec3 { z: 1.0 },
+    pub w: f64 = 0.0,
+    pub tag: u8 = 0u8,
+}
+
+pub fn CsgPoly.from_verts(move verts: Vec<Vec3>, tag: u8) -> Option<CsgPoly> {
+    if verts.len() < 3 { return .None }
+    let n = verts[1].sub(verts[0]).cross(verts[2].sub(verts[0]))
+    let l = n.len()
+    if l < 1e-10 { return .None }
+    let unit = n.scale(1.0 / l)
+    let w = unit.dot(verts[0])
+    .Some(CsgPoly { verts, normal: unit, w, tag })
+}
+
+pub fn CsgPoly.flipped(p: CsgPoly) -> CsgPoly {
+    let vs = p.verts.clone()
+    vs.reverse()
+    CsgPoly { verts: vs, normal: p.normal.scale(-1.0), w: -p.w, tag: p.tag }
+}
+
+/// 3D CSG solid represented as a closed set of convex `CsgPoly` faces.
+@derive(Default, Eq, Show, std.Json)
+pub struct CsgSolid {
+    pub polys: Vec<CsgPoly> = [],
+}
+
+/// Exportable CAD triangle + crease-edge mesh for 5-axis / Studio rendering.
+@derive(Default, Eq, Show, std.Json)
+pub struct Mill5CadMesh {
+    pub positions_mm: Vec<f64> = [],
+    pub normals: Vec<f64> = [],
+    pub indices: Vec<u64> = [],
+    pub face_tags: Vec<u8> = [],
+    pub crease_edges_mm: Vec<f64> = [],
+}
+
+/// One step snapshot inside a multi-step 5-axis CAD model.
+@derive(Default, Eq, Show, std.Json)
+pub struct Mill5CadStepMesh {
+    pub step_index: u64 = 0,
+    pub step_title: str = "",
+    pub mesh: Mill5CadMesh = Mill5CadMesh {},
+}
+
+/// Multi-step 5-axis CAD model for ClearNC Studio timeline scrubbing.
+@derive(Default, Eq, Show, std.Json)
+pub struct Mill5CadModel {
+    pub stock_mesh: Mill5CadMesh = Mill5CadMesh {},
+    pub steps: Vec<Mill5CadStepMesh> = [],
+}
+
+/// Mill3 swept cut primitive for CSG batch coalescing.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Mill3SweptCut {
+    pub x0: f64,
+    pub y0: f64,
+    pub x1: f64,
+    pub y1: f64,
+    pub z_bot: f64,
+    pub z_top: f64,
+    pub radius: f64,
+    pub tag: u8 = 1u8,
+}
+
+/// One sampled 5-axis simultaneous tool-axis segment `(tip, axis)`.
+@derive(Eq, Show, std.Json)
+pub struct Sampled5Seg {
+    pub tip0: Vec3,
+    pub tip1: Vec3,
+    pub axis: Vec3,
+    pub radius: f64,
+}
+
+/// 5-axis CAD feature event variants.
+@derive(Eq, Show, std.Json)
+pub enum Cad5FeatureEvent {
+    BoxCut { min: Vec3, max: Vec3, tag: u8 },
+    HoleCut { center: Vec3, axis: Vec3, radius: f64, depth: f64, tag: u8 },
+    SampledSweep { segs: Vec<Sampled5Seg>, tag: u8 },
+}
+
+/// Tagged 5-axis CAD event associated with a setup & step.
+@derive(Eq, Show, std.Json)
+pub struct Cad5Event {
+    pub setup_index: u64 = 1,
+    pub step_index: u64 = 1,
+    pub feature: Cad5FeatureEvent,
+}
+
+// ============================================================================
+// BSP Tree Implementation (Exact Split + Clip + CSG Union/Subtract/Intersect)
+// ============================================================================
+
+priv const BSP_EPS: f64 = 1e-5
+
+priv struct BspNode {
+    normal: Vec3,
+    w: f64,
+    coplanar: Vec<CsgPoly> = [],
+    front: Option<Box<BspNode>> = .None,
+    back: Option<Box<BspNode>> = .None,
+}
+
+priv fn split_poly_by_plane(
+    p_norm: Vec3,
+    p_w: f64,
+    poly: CsgPoly,
+    mut coplanar_front: Vec<CsgPoly>,
+    mut coplanar_back: Vec<CsgPoly>,
+    mut front: Vec<CsgPoly>,
+    mut back: Vec<CsgPoly>,
+) {
+    let has_f = false
+    let has_b = false
+    let types: Vec<u8> = Vec.with_capacity(poly.verts.len())
+    for v in poly.verts {
+        let t = p_norm.dot(v) - p_w
+        if t < -BSP_EPS {
+            has_b = true
+            types.push(2u8)
+        } else if t > BSP_EPS {
+            has_f = true
+            types.push(1u8)
+        } else {
+            types.push(0u8)
+        }
+    }
+
+    if !has_f && !has_b {
+        if p_norm.dot(poly.normal) > 0.0 {
+            coplanar_front.push(poly.clone())
+        } else {
+            coplanar_back.push(poly.clone())
+        }
+        return
+    }
+    if !has_b {
+        front.push(poly.clone())
+        return
+    }
+    if !has_f {
+        back.push(poly.clone())
+        return
+    }
+
+    let f_verts: Vec<Vec3> = []
+    let b_verts: Vec<Vec3> = []
+    let n = poly.verts.len()
+    for i in 0..n {
+        let j = (i + 1) % n
+        let ti = types[i]; let tj = types[j]
+        let vi = poly.verts[i]; let vj = poly.verts[j]
+        if ti != 2u8 { f_verts.push(vi) }
+        if ti != 1u8 { b_verts.push(vi) }
+        if (ti == 1u8 && tj == 2u8) || (ti == 2u8 && tj == 1u8) {
+            let denom = p_norm.dot(vj.sub(vi))
+            let t = if denom.abs() > 1e-12 { (p_w - p_norm.dot(vi)) / denom } else { 0.5 }
+            let v = vi.lerp(vj, t.clamp(0.0, 1.0))
+            f_verts.push(v)
+            b_verts.push(v)
+        }
+    }
+    if f_verts.len() >= 3 {
+        if CsgPoly.from_verts(move f_verts, poly.tag) is .Some(fp) { front.push(move fp) }
+    }
+    if b_verts.len() >= 3 {
+        if CsgPoly.from_verts(move b_verts, poly.tag) is .Some(bp) { back.push(move bp) }
+    }
+}
+
+priv fn bsp_build(polys: [CsgPoly], depth: u64) -> Option<Box<BspNode>> {
+    if polys.is_empty() { return .None }
+    let split_n = polys[0].normal
+    let split_w = polys[0].w
+    let cop_f: Vec<CsgPoly> = []
+    let cop_b: Vec<CsgPoly> = []
+    let front: Vec<CsgPoly> = []
+    let back: Vec<CsgPoly> = []
+    if depth >= 64 {
+        for p in polys { cop_f.push(p.clone()) }
+        return .Some(Box.new(BspNode { normal: split_n, w: split_w, coplanar: move cop_f }))
+    }
+    for p in polys {
+        split_poly_by_plane(split_n, split_w, p, mut cop_f, mut cop_b, mut front, mut back)
+    }
+    for p in cop_b { cop_f.push(p.clone()) }
+    let f_node: Option<Box<BspNode>> = if !front.is_empty() { bsp_build(front.view_of(), depth + 1) } else { .None }
+    let b_node: Option<Box<BspNode>> = if !back.is_empty() { bsp_build(back.view_of(), depth + 1) } else { .None }
+    .Some(Box.new(BspNode {
+        normal: split_n,
+        w: split_w,
+        coplanar: move cop_f,
+        front: move f_node,
+        back: move b_node,
+    }))
+}
+
+priv fn bsp_invert(mut node: BspNode) {
+    for poly in mut node.coplanar {
+        poly = poly.flipped()
+    }
+    node.normal = node.normal.scale(-1.0)
+    node.w = -node.w
+    let old_f = std.mem.replace(mut node.front, .None)
+    let old_b = std.mem.replace(mut node.back, .None)
+    node.front = match move old_b {
+        .Some(b) => {
+            let inner = b.take()
+            bsp_invert(mut inner)
+            .Some(Box.new(move inner))
+        }
+        .None => .None,
+    }
+    node.back = match move old_f {
+        .Some(f) => {
+            let inner = f.take()
+            bsp_invert(mut inner)
+            .Some(Box.new(move inner))
+        }
+        .None => .None,
+    }
+}
+
+priv fn bsp_clip_polys(node: BspNode, polys: [CsgPoly]) -> Vec<CsgPoly> {
+    let cop_f: Vec<CsgPoly> = []
+    let cop_b: Vec<CsgPoly> = []
+    let front: Vec<CsgPoly> = []
+    let back: Vec<CsgPoly> = []
+    for p in polys {
+        split_poly_by_plane(node.normal, node.w, p, mut cop_f, mut cop_b, mut front, mut back)
+    }
+    for p in cop_f { front.push(p.clone()) }
+    for p in cop_b { back.push(p.clone()) }
+    let out_f = match node.front {
+        .Some(fn_box) => bsp_clip_polys(fn_box.view(), front.view_of()),
+        .None => front,
+    }
+    let out_b: Vec<CsgPoly> = match node.back {
+        .Some(bn_box) => bsp_clip_polys(bn_box.view(), back.view_of()),
+        .None => [],
+    }
+    for p in out_b { out_f.push(p.clone()) }
+    out_f
+}
+
+priv fn bsp_clip_to(mut a: BspNode, b: BspNode) {
+    a.coplanar = bsp_clip_polys(b, a.coplanar.view_of())
+    let old_f = std.mem.replace(mut a.front, .None)
+    a.front = match move old_f {
+        .Some(fb) => {
+            let inner = fb.take()
+            bsp_clip_to(mut inner, b)
+            .Some(Box.new(move inner))
+        }
+        .None => .None,
+    }
+    let old_b = std.mem.replace(mut a.back, .None)
+    a.back = match move old_b {
+        .Some(bb) => {
+            let inner = bb.take()
+            bsp_clip_to(mut inner, b)
+            .Some(Box.new(move inner))
+        }
+        .None => .None,
+    }
+}
+
+priv fn bsp_all_polys(node: BspNode, mut out: Vec<CsgPoly>) {
+    for p in node.coplanar { out.push(p.clone()) }
+    if node.front is .Some(fb) { bsp_all_polys(fb.view(), mut out) }
+    if node.back is .Some(bb) { bsp_all_polys(bb.view(), mut out) }
+}
+
+priv fn bsp_insert(mut node: BspNode, polys: [CsgPoly], depth: u64) {
+    if polys.is_empty() { return }
+    let cop_f: Vec<CsgPoly> = []
+    let cop_b: Vec<CsgPoly> = []
+    let front: Vec<CsgPoly> = []
+    let back: Vec<CsgPoly> = []
+    for p in polys {
+        split_poly_by_plane(node.normal, node.w, p, mut cop_f, mut cop_b, mut front, mut back)
+    }
+    for p in cop_f { node.coplanar.push(p.clone()) }
+    for p in cop_b { node.coplanar.push(p.clone()) }
+    if !front.is_empty() {
+        let old_f = std.mem.replace(mut node.front, .None)
+        node.front = match move old_f {
+            .Some(fb) => {
+                let inner = fb.take()
+                bsp_insert(mut inner, front.view_of(), depth + 1)
+                .Some(Box.new(move inner))
+            }
+            .None => bsp_build(front.view_of(), depth + 1),
+        }
+    }
+    if !back.is_empty() {
+        let old_b = std.mem.replace(mut node.back, .None)
+        node.back = match move old_b {
+            .Some(bb) => {
+                let inner = bb.take()
+                bsp_insert(mut inner, back.view_of(), depth + 1)
+                .Some(Box.new(move inner))
+            }
+            .None => bsp_build(back.view_of(), depth + 1),
+        }
+    }
+}
+
+/// CSG Union (`a U b`).
+pub fn CsgSolid.union(a: CsgSolid, b: CsgSolid) -> CsgSolid {
+    if a.polys.is_empty() { return b.clone() }
+    if b.polys.is_empty() { return a.clone() }
+    let .Some(na_box) = bsp_build(a.polys.view_of(), 0) else { return b.clone() }
+    let .Some(nb_box) = bsp_build(b.polys.view_of(), 0) else { return a.clone() }
+    let na = na_box.take()
+    let nb = nb_box.take()
+    bsp_clip_to(mut na, nb)
+    bsp_clip_to(mut nb, na)
+    bsp_invert(mut nb)
+    bsp_clip_to(mut nb, na)
+    bsp_invert(mut nb)
+    let b_polys: Vec<CsgPoly> = []
+    bsp_all_polys(nb, mut b_polys)
+    bsp_insert(mut na, b_polys.view_of(), 0)
+    let out: Vec<CsgPoly> = []
+    bsp_all_polys(na, mut out)
+    CsgSolid { polys: move out }
+}
+
+/// CSG Difference (`a \ b`).
+pub fn CsgSolid.subtract(a: CsgSolid, b: CsgSolid) -> CsgSolid {
+    if a.polys.is_empty() || b.polys.is_empty() { return a.clone() }
+    let .Some(na_box) = bsp_build(a.polys.view_of(), 0) else { return a.clone() }
+    let .Some(nb_box) = bsp_build(b.polys.view_of(), 0) else { return a.clone() }
+    let na = na_box.take()
+    let nb = nb_box.take()
+    bsp_invert(mut na)
+    bsp_clip_to(mut na, nb)
+    bsp_clip_to(mut nb, na)
+    bsp_invert(mut nb)
+    bsp_clip_to(mut nb, na)
+    bsp_invert(mut nb)
+    let b_polys: Vec<CsgPoly> = []
+    bsp_all_polys(nb, mut b_polys)
+    bsp_insert(mut na, b_polys.view_of(), 0)
+    bsp_invert(mut na)
+    let out: Vec<CsgPoly> = []
+    bsp_all_polys(na, mut out)
+    CsgSolid { polys: move out }
+}
+
+/// CSG Intersection (`a ∩ b`).
+pub fn CsgSolid.intersect(a: CsgSolid, b: CsgSolid) -> CsgSolid {
+    if a.polys.is_empty() || b.polys.is_empty() { return CsgSolid {} }
+    let .Some(na_box) = bsp_build(a.polys.view_of(), 0) else { return CsgSolid {} }
+    let .Some(nb_box) = bsp_build(b.polys.view_of(), 0) else { return CsgSolid {} }
+    let na = na_box.take()
+    let nb = nb_box.take()
+    bsp_invert(mut na)
+    bsp_clip_to(mut nb, na)
+    bsp_invert(mut nb)
+    bsp_clip_to(mut na, nb)
+    bsp_clip_to(mut nb, na)
+    let b_polys: Vec<CsgPoly> = []
+    bsp_all_polys(nb, mut b_polys)
+    bsp_insert(mut na, b_polys.view_of(), 0)
+    bsp_invert(mut na)
+    let out: Vec<CsgPoly> = []
+    bsp_all_polys(na, mut out)
+    CsgSolid { polys: move out }
+}
+
+// ============================================================================
+// Primitives & CAM Feature Helpers
+// ============================================================================
+
+/// Creates a CSG axis-aligned box `[min, max]`.
+pub fn box_solid(min: Vec3, max: Vec3, tag: u8) -> CsgSolid {
+    let x0 = min.x.min(max.x); let x1 = min.x.max(max.x)
+    let y0 = min.y.min(max.y); let y1 = min.y.max(max.y)
+    let z0 = min.z.min(max.z); let z1 = min.z.max(max.z)
+    if x1 - x0 < 1e-6 || y1 - y0 < 1e-6 || z1 - z0 < 1e-6 { return CsgSolid {} }
+    let p000 = Vec3.new(x0, y0, z0); let p100 = Vec3.new(x1, y0, z0)
+    let p110 = Vec3.new(x1, y1, z0); let p010 = Vec3.new(x0, y1, z0)
+    let p001 = Vec3.new(x0, y0, z1); let p101 = Vec3.new(x1, y0, z1)
+    let p111 = Vec3.new(x1, y1, z1); let p011 = Vec3.new(x0, y1, z1)
+    let faces: Vec<Vec<Vec3>> = [
+        [p001, p101, p111, p011], // +Z
+        [p000, p010, p110, p100], // -Z
+        [p000, p100, p101, p001], // -Y
+        [p110, p010, p011, p111], // +Y
+        [p010, p000, p001, p011], // -X
+        [p100, p110, p111, p101], // +X
+    ]
+    let polys: Vec<CsgPoly> = []
+    for f in faces {
+        if CsgPoly.from_verts(f.clone(), tag) is .Some(cp) { polys.push(move cp) }
+    }
+    CsgSolid { polys }
+}
+
+/// Creates a CSG cylinder along `axis` starting at `start` with length `height` and `radius`.
+pub fn cylinder_solid(start: Vec3, axis: Vec3, radius: f64, height: f64, segs: u64, tag: u8) -> CsgSolid {
+    let n = if segs < 8 { 8 } else { segs }
+    let r = radius.abs()
+    if r < 1e-5 || height.abs() < 1e-5 { return CsgSolid {} }
+    let ax = axis.normalize()
+    let up = if ax.z.abs() < 0.9 { Vec3.new(0.0, 0.0, 1.0) } else { Vec3.new(1.0, 0.0, 0.0) }
+    let u = ax.cross(up).normalize()
+    let v = ax.cross(u).normalize()
+    let end = start.add(ax.scale(height))
+
+    let r0: Vec<Vec3> = Vec.with_capacity(n)
+    let r1: Vec<Vec3> = Vec.with_capacity(n)
+    for k in 0..n {
+        let a = std.f64.TAU * k.to_f64() / n.to_f64()
+        let off = u.scale(r * a.cos()).add(v.scale(r * a.sin()))
+        r0.push(start.add(off))
+        r1.push(end.add(off))
+    }
+
+    let polys: Vec<CsgPoly> = []
+    // Top cap (+axis) and bottom cap (-axis)
+    if CsgPoly.from_verts(r1.clone(), tag) is .Some(tp) { polys.push(move tp) }
+    let bot_rev = r0.clone()
+    bot_rev.reverse()
+    if CsgPoly.from_verts(move bot_rev, tag) is .Some(bp) { polys.push(move bp) }
+    for k in 0..n {
+        let kn = (k + 1) % n
+        if CsgPoly.from_verts([r0[k], r0[kn], r1[kn], r1[k]], tag) is .Some(sp) {
+            polys.push(move sp)
+        }
+    }
+    CsgSolid { polys }
+}
+
+/// Creates a hollow tube (outer cylinder minus inner bore).
+pub fn tube_solid(
+    start: Vec3,
+    axis: Vec3,
+    outer_rad: f64,
+    inner_rad: f64,
+    height: f64,
+    segs: u64,
+    tag: u8,
+) -> CsgSolid {
+    let outer = cylinder_solid(start, axis, outer_rad, height, segs, tag)
+    if inner_rad <= 1e-4 { return outer }
+    let ax = axis.normalize()
+    let inner = cylinder_solid(start.sub(ax.scale(0.5)), ax, inner_rad, height + 1.0, segs, tag)
+    outer.subtract(inner)
+}
+
+/// Creates a 5-axis dovetail workholding block (`w x h x total_z`).
+pub fn dovetail_block_solid(w: f64, d: f64, z_min: f64, z_max: f64, tag: u8) -> CsgSolid {
+    box_solid(Vec3.new(-w * 0.5, -d * 0.5, z_min), Vec3.new(w * 0.5, d * 0.5, z_max), tag)
+}
+
+/// Creates a revolved lathe blank solid around the Z axis from `(z_mm, radius_mm)` stations.
+pub fn revolved_blank_solid(stations: [(f64, f64)], segs: u64, tag: u8) -> CsgSolid {
+    if stations.len() < 2 { return CsgSolid {} }
+    let n = if segs < 12 { 12 } else { segs }
+    let z0 = stations[0].0
+    let z1 = stations[stations.len() - 1].0
+    let max_r: f64 = 0.0
+    for st in stations { if st.1 > max_r { max_r = st.1 } }
+    cylinder_solid(Vec3.new(0.0, 0.0, z0.min(z1)), Vec3.new(0.0, 0.0, 1.0), max_r, (z1 - z0).abs(), n, tag)
+}
+
+/// Coalesces consecutive collinear/identical Z-level `Mill3SweptCut` segments.
+pub fn coalesce_mill3_swept_cuts(cuts: [Mill3SweptCut]) -> Vec<Mill3SweptCut> {
+    let out: Vec<Mill3SweptCut> = []
+    for c in cuts {
+        if !out.is_empty() {
+            let last = out[out.len() - 1]
+            let same_z = (last.z_bot - c.z_bot).abs() < 1e-4 && (last.z_top - c.z_top).abs() < 1e-4
+            let same_r = (last.radius - c.radius).abs() < 1e-4
+            let contiguous = (last.x1 - c.x0).abs() < 1e-4 && (last.y1 - c.y0).abs() < 1e-4
+            if same_z && same_r && contiguous && last.tag == c.tag {
+                let dx1 = last.x1 - last.x0; let dy1 = last.y1 - last.y0
+                let dx2 = c.x1 - c.x0; let dy2 = c.y1 - c.y0
+                let cross = (dx1 * dy2 - dy1 * dx2).abs()
+                let dot = dx1 * dx2 + dy1 * dy2
+                if cross < 1e-5 && dot >= 0.0 {
+                    out[out.len() - 1].x1 = c.x1
+                    out[out.len() - 1].y1 = c.y1
+                    continue
+                }
+            }
+        }
+        out.push(c)
+    }
+    out
+}
+
+/// Applies a batch of `Mill3SweptCut` cuts onto a `CsgSolid` via CSG subtraction.
+pub fn apply_mill3_swept_cuts(solid: CsgSolid, cuts: [Mill3SweptCut]) -> CsgSolid {
+    let cur = solid.clone()
+    for c in coalesce_mill3_swept_cuts(cuts) {
+        let lx = c.x0.min(c.x1) - c.radius
+        let hx = c.x0.max(c.x1) + c.radius
+        let ly = c.y0.min(c.y1) - c.radius
+        let hy = c.y0.max(c.y1) + c.radius
+        let cutter = box_solid(Vec3.new(lx, ly, c.z_bot), Vec3.new(hx, hy, c.z_top), c.tag)
+        cur = cur.subtract(cutter)
+    }
+    cur
+}
+
+/// Applies one 5-axis `Cad5Event` (`BoxCut`, `HoleCut`, or `SampledSweep`) to `solid`.
+pub fn apply_cad5_event(solid: CsgSolid, ev: Cad5Event) -> CsgSolid {
+    match ev.feature {
+        .BoxCut { min, max, tag } => solid.subtract(box_solid(min, max, tag)),
+        .HoleCut { center, axis, radius, depth, tag } => {
+            let ax = axis.normalize()
+            let cutter = cylinder_solid(center.add(ax.scale(0.5)), ax.scale(-1.0), radius, depth + 0.5, 16, tag)
+            solid.subtract(cutter)
+        }
+        .SampledSweep { segs, tag } => {
+            let cur = solid.clone()
+            for sg in segs {
+                let len = sg.tip1.sub(sg.tip0).len().max(sg.radius)
+                let cutter = cylinder_solid(sg.tip0, sg.axis, sg.radius, len + 2.0, 12, tag)
+                cur = cur.subtract(cutter)
+            }
+            cur
+        }
+    }
+}
+
+/// Exact signed volume of a `CsgSolid` in mm^3.
+pub fn CsgSolid.volume_mm3(s: CsgSolid) -> f64 {
+    let vol6: f64 = 0.0
+    for p in s.polys {
+        if p.verts.len() < 3 { continue }
+        let a = p.verts[0]
+        for k in 1..(p.verts.len() - 1) {
+            let b = p.verts[k]
+            let c = p.verts[k + 1]
+            vol6 += a.dot(b.cross(c))
+        }
+    }
+    vol6 / 6.0
+}
+
+/// Triangulates a `CsgSolid` into a render-ready `Mill5CadMesh` with sharp crease edges.
+pub fn CsgSolid.to_cad_mesh(s: CsgSolid) -> Mill5CadMesh {
+    let m = Mill5CadMesh {}
+    for p in s.polys {
+        if p.verts.len() < 3 { continue }
+        let a = p.verts[0]
+        for k in 1..(p.verts.len() - 1) {
+            let b = p.verts[k]
+            let c = p.verts[k + 1]
+            let base = m.positions_mm.len() / 3
+            m.positions_mm.push(a.x); m.positions_mm.push(a.y); m.positions_mm.push(a.z)
+            m.positions_mm.push(b.x); m.positions_mm.push(b.y); m.positions_mm.push(b.z)
+            m.positions_mm.push(c.x); m.positions_mm.push(c.y); m.positions_mm.push(c.z)
+            for _ in 0..3u64 {
+                m.normals.push(p.normal.x); m.normals.push(p.normal.y); m.normals.push(p.normal.z)
+            }
+            m.indices.push(base); m.indices.push(base + 1); m.indices.push(base + 2)
+            m.face_tags.push(p.tag)
+        }
+        // Record polygon boundary edges as CAD feature edges
+        for i in 0..p.verts.len() {
+            let v0 = p.verts[i]
+            let v1 = p.verts[(i + 1) % p.verts.len()]
+            m.crease_edges_mm.push(v0.x); m.crease_edges_mm.push(v0.y); m.crease_edges_mm.push(v0.z)
+            m.crease_edges_mm.push(v1.x); m.crease_edges_mm.push(v1.y); m.crease_edges_mm.push(v1.z)
+        }
+    }
+    m
+}

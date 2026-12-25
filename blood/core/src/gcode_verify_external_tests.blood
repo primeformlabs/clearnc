@@ -1,0 +1,104 @@
+namespace clearnc_core.gcode_verify_external
+
+priv fn has_rule(rep: clearnc_core.diagnostics.ValidationReport, code: str, rule: str) -> bool {
+    for d in rep.diagnostics {
+        if d.code == code && d.rule == rule { return true }
+    }
+    false
+}
+
+test "verify_external_nc emulates Macro-B loop, verifies mill3 modal safety, offsets, and clamp clearance" {
+    let nc = std.text.join(
+        [
+            "%",
+            "O7001 (EXTERNAL MACRO MILL)",
+            "G21 G17 G40 G49 G80 G90 G94",
+            "G54",
+            "G91 G28 Z0.",
+            "G90",
+            "T01 M06",
+            "S6000 M03",
+            "G00 X0. Y0.",
+            "G00 G43 H01 Z25.",
+            "#100 = 0.",
+            "WHILE [#100 LT 2.] DO1",
+            "  #101 = [#100 * 10.]",
+            "  G01 X#101 Y0. Z-2. F400.",
+            "  #100 = [#100 + 1.]",
+            "END1",
+            "G00 Z25.",
+            "M05",
+            "G91 G28 Z0.",
+            "G90",
+            "M30",
+            "%",
+        ],
+        "\n",
+    )
+    let req = ExternalNcVerifyRequest {
+        gcode: nc,
+        controller: "fanuc_mill",
+        flavor: "mill_3axis",
+        offsets: .Some(ControllerOffsetTable {
+            entries: [ExternalToolOffset { tool_number: 1, h_length_mm: 85.0, d_radius_mm: 5.0, tool_name: "em10" }],
+        }),
+        fixture: .Some(ExternalFixtureSpec {
+            clamps: [ExternalClampBox { name: "left_clamp", min_x: -60.0, max_x: -40.0, min_y: -20.0, max_y: 20.0, min_z: 0.0, max_z: 15.0 }],
+            travel_bounds: .Some(clearnc_core.fast_sim.FastSimBounds.default_vmc()),
+        }),
+    }
+    let res = verify_external_nc(req)
+    assert res.ok
+    assert res.macro_emulated
+    assert res.clamp_collisions == 0
+    assert res.travel_violations == 0
+    assert res.replayed_moves >= 4
+}
+
+test "verify_external_nc catches clamp collision, missing H offset, and dispatches lathe/5x/millturn" {
+    let crash_nc = std.text.join(
+        [
+            "%",
+            "O7002 (CLAMP CRASH)",
+            "G21 G17 G40 G49 G80 G90 G94",
+            "G54",
+            "G91 G28 Z0.",
+            "G90",
+            "T02 M06",
+            "S6000 M03",
+            "G00 X-50. Y0.",
+            "G00 G43 H02 Z25.",
+            "G00 Z5.",
+            "G01 X-45. Y0. Z5. F400.",
+            "G00 Z25.",
+            "M05",
+            "G91 G28 Z0.",
+            "G90",
+            "M30",
+            "%",
+        ],
+        "\n",
+    )
+    let req = ExternalNcVerifyRequest {
+        gcode: crash_nc,
+        controller: "fanuc_mill",
+        offsets: .Some(ControllerOffsetTable {
+            entries: [ExternalToolOffset { tool_number: 1, h_length_mm: 80.0 }],
+        }),
+        fixture: .Some(ExternalFixtureSpec {
+            clamps: [ExternalClampBox { name: "strap_1", min_x: -60.0, max_x: -40.0, min_y: -15.0, max_y: 15.0, min_z: 0.0, max_z: 15.0 }],
+            travel_bounds: .Some(clearnc_core.fast_sim.FastSimBounds.default_vmc()),
+        }),
+    }
+    let res = verify_external_nc(req)
+    assert !res.ok
+    assert res.clamp_collisions > 0
+    assert has_rule(res.report, "CNC-GC05", "gcode_clamp_collision")
+    assert has_rule(res.report, "CNC-GC02", "gcode_missing_tool_offset")
+
+    // Flavor auto-inference & dispatch to lathe
+    assert normalize_external_flavor("", "haas_st10") == "lathe"
+    assert normalize_external_flavor("", "haas_umc750") == "mill_5axis"
+    assert normalize_external_flavor("", "mazak_integrex") == "mill_turn"
+    assert normalize_external_flavor("", "mitsubishi_m80") == "mill_3axis"
+}

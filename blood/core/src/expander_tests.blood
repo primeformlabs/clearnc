@@ -1,0 +1,577 @@
+namespace clearnc_core.expander
+
+test "expand full drive_shaft_op2_flats example" {
+    let src = """
+clearnc v1
+
+program "Drive_Shaft_Op2_Flats" {
+  flavor:   mill_3axis
+  units:    metric
+  material: "EN8" (180 HB)
+  author:   auto_cam
+}
+
+stock {
+  from_program: "Drive_Shaft_Op1"
+  orientation:  spindle_axis_along_x
+}
+
+tools {
+  tool mill_10 { type: flat_end_mill, dia: 10mm, flutes: 4, flute_len: 38mm, reach: 45mm, center_cutting: true }
+}
+
+setup "Op 2 - Mill Symmetric 30mm Wrench Flats" (axis: +Z) {
+  workholding {
+    type:         vise_v_block
+    clamp_on_dia: dia 42mm
+  }
+
+  datum {
+    x_zero: op1_front_face
+    y_zero: shaft_centerline
+    z_zero: shaft_centerline
+  }
+
+  safety {
+    retract_z:     35mm
+    clearance_z:   2mm
+    cut_direction: climb
+  }
+
+  step "Mill two symmetric wrench flats (30mm across flats)" {
+    apply mirror_y {
+      profile_outside {
+        tool:      mill_10
+        path:      line from (-30mm, 15mm) to (-56mm, 15mm)
+        z_top:     18mm
+        z_bottom:  -18mm
+        step_down: 6mm
+        speed:     3200 rpm
+        feed:      480 mm/min
+        coolant:   flood
+      }
+    }
+  }
+}
+"""
+    let (prog_opt, report) = parse_and_expand(src)
+    assert report.ok()
+    let .Some(prog) = prog_opt else { assert false; return }
+    assert prog.name == "Drive_Shaft_Op2_Flats"
+    assert prog.hardness_hb == .Some(180.0)
+    assert prog.tools_declared == ["mill_10"]
+    assert prog.setups.len() == 1
+    assert prog.setups[0].orientation == "+Z"
+    assert prog.setups[0].steps.len() == 1
+    assert prog.setups[0].steps[0].ops.len() == 2
+
+    let op0 = prog.setups[0].steps[0].ops[0]
+    let op1 = prog.setups[0].steps[0].ops[1]
+    assert op0.kind == "profile_outside" && !op0.transform.is_reflected()
+    assert op1.kind == "profile_outside" && op1.transform.is_reflected()
+    assert op0.fields.get_view("path") is .Some(.LinePath { start_x, start_y, end_x, end_y })
+        && (start_x - (-30.0)).abs() < 1e-9
+        && (start_y - 15.0).abs() < 1e-9
+        && (end_x - (-56.0)).abs() < 1e-9
+        && (end_y - 15.0).abs() < 1e-9
+}
+
+test "expand full clamp_swap_plate_mill3 example" {
+    let src = """
+clearnc v1
+
+program "Fixture_Plate_ClampSwap" {
+  flavor:   mill_3axis
+  units:    metric
+  material: "Mild Steel" (140 HB)
+  author:   engineer
+}
+
+stock {
+  form: block
+  size: (200mm, 120mm, 20mm)
+}
+
+tools {
+  tool drill_68 { type: twist_drill, dia: 6.8mm, max_depth: 40mm }
+  tool tap_m8   { type: rigid_tap,   spec: "M8x1.25", lead_threads: 2.5, max_depth: 25mm }
+}
+
+setup "Op 1 - Two-Clamping Strap Setup" (axis: +Z) {
+  workholding {
+    type: strap_clamps
+    keep_out: [
+      clamp(name: "left_strap",  center: (-85mm, 0mm), size: (30mm, 40mm), z_top: 18mm),
+      clamp(name: "right_strap", center: (85mm, 0mm),  size: (30mm, 40mm), z_top: 18mm)
+    ]
+  }
+
+  datum {
+    x_zero: stock_center
+    y_zero: stock_center
+    z_zero: stock_top
+  }
+
+  safety {
+    retract_z:     35mm
+    clearance_z:   2mm
+    cut_direction: climb
+  }
+
+  step "Drill & tap inner bolt holes clear of outer straps" {
+    apply grid(origin: (-40mm, -25mm), nx: 2, ny: 2, dx: 80mm, dy: 50mm) {
+      drill {
+        tool:    drill_68
+        at:      [(0mm, 0mm)]
+        z_top:   0mm
+        depth:   18mm
+        peck:    4mm
+        speed:   1400 rpm
+        feed:    140 mm/min
+        coolant: flood
+      }
+      tap {
+        tool:    tap_m8
+        at:      [(0mm, 0mm)]
+        z_top:   0mm
+        depth:   12mm
+        speed:   450 rpm
+        coolant: flood
+      }
+    }
+  }
+
+  step "Pause to move strap clamps inward" {
+    clamp_swap {
+      release_clamps: ["left_strap", "right_strap"]
+      pause_reason:   "Move strap clamps to center tapped holes"
+    }
+  }
+
+  step "Drill outer edge holes under former clamp zones" {
+    drill {
+      tool:    drill_68
+      at:      [(-85mm, 0mm), (85mm, 0mm)]
+      z_top:   0mm
+      depth:   18mm
+      peck:    4mm
+      speed:   1400 rpm
+      feed:    140 mm/min
+      coolant: flood
+    }
+  }
+}
+"""
+    let (prog_opt, report) = parse_and_expand(src)
+    assert report.ok()
+    let .Some(prog) = prog_opt else { assert false; return }
+    assert prog.setups.len() == 1
+    let s0 = prog.setups[0]
+    assert s0.steps.len() == 3
+    // 2x2 grid * 2 ops (drill + tap) = 8 ops in step 1.
+    assert s0.steps[0].ops.len() == 8
+    assert s0.steps[0].ops[0].kind == "drill"
+    assert (s0.steps[0].ops[0].transform.tx - (-40.0)).abs() < 1e-9
+    assert (s0.steps[0].ops[0].transform.ty - (-25.0)).abs() < 1e-9
+    assert s0.steps[0].ops[7].kind == "tap"
+    assert (s0.steps[0].ops[7].transform.tx - 40.0).abs() < 1e-9
+    assert (s0.steps[0].ops[7].transform.ty - 25.0).abs() < 1e-9
+    // Step 2 preserves clamp_swap in place.
+    assert s0.steps[1].ops.len() == 1
+    assert s0.steps[1].ops[0].kind == "clamp_swap"
+    // Step 3 has outer drill op.
+    assert s0.steps[2].ops.len() == 1
+    assert s0.steps[2].ops[0].kind == "drill"
+}
+
+test "expand full sensor_bracket_mill3 example" {
+    let src = """
+clearnc v1
+
+program "Sensor_Bracket_VMC" {
+  flavor:   mill_3axis
+  units:    metric
+  material: "6061-T6" (95 HB)
+  author:   auto_cam
+}
+
+params {
+  part_x         = 140mm
+  part_y         = 90mm
+  part_h         = 22mm
+  stock_top_alw  = 1.5mm
+  carrier_tab    = 5.0mm
+  pocket_depth   = 12mm
+  wall_alw       = 0.25mm
+  floor_alw      = 0.15mm
+}
+
+assert (part_h - pocket_depth) >= 6mm : "Pocket floor thickness must stay >= 6mm"
+
+stock {
+  form:   block
+  size:   (146mm, 96mm, part_h + stock_top_alw + carrier_tab)
+}
+
+tools {
+  tool face_50    { type: face_mill,     dia: 50mm, flutes: 5, reach: 40mm, max_step_over: 75% }
+  tool rough_12   { type: flat_end_mill, dia: 12mm, flutes: 3, flute_len: 28mm, reach: 45mm, center_cutting: true }
+  tool finish_6   { type: flat_end_mill, dia: 6mm,  flutes: 3, flute_len: 24mm, reach: 30mm, center_cutting: true }
+  tool spot_10    { type: spot_drill,    dia: 10mm, angle: 90deg, reach: 30mm }
+  tool drill_5    { type: twist_drill,   dia: 5.0mm, max_depth: 35mm }
+  tool tap_m6     { type: rigid_tap,     spec: "M6x1.0", lead_threads: 2.5, max_depth: 20mm }
+  tool chamfer_10 { type: chamfer_mill,  dia: 10mm, angle: 90deg, tip_rad: 0.2mm, reach: 25mm }
+}
+
+contour outer_profile {
+  rect center: (0mm, 0mm), size: (part_x, part_y), corner_rad: 8mm
+}
+
+contour main_pocket {
+  rect center: (0mm, 0mm), size: (96mm, 54mm), corner_rad: 4mm
+}
+
+contour center_boss {
+  circle center: (0mm, 0mm), dia: 26mm
+}
+
+macro m6_tapped_hole(locations, depth) {
+  spot_drill {
+    tool:    spot_10
+    at:      locations
+    z_top:   0mm
+    depth:   3.3mm
+    speed:   4500 rpm
+    feed:    350 mm/min
+    coolant: flood
+  }
+
+  drill {
+    tool:    drill_5
+    at:      locations
+    z_top:   0mm
+    depth:   depth + 4mm
+    peck:    5mm
+    speed:   5000 rpm
+    feed:    500 mm/min
+    coolant: flood
+  }
+
+  tap {
+    tool:    tap_m6
+    at:      locations
+    z_top:   0mm
+    depth:   depth
+    speed:   800 rpm
+    coolant: flood
+  }
+}
+
+setup "Op 1 - Top Side in Vise" (axis: +Z) {
+  workholding {
+    type:      vise
+    grip_z:    carrier_tab
+    jaw_top_z: -(part_h + 2.0mm)
+  }
+
+  datum {
+    x_zero: stock_center
+    y_zero: stock_center
+    z_zero: finished_top_face
+  }
+
+  safety {
+    retract_z:     30mm
+    clearance_z:   2mm
+    cut_direction: climb
+  }
+
+  step "Face top surface to Z0" {
+    face_mill {
+      tool:      face_50
+      from_z:    stock_top_alw
+      to_z:      0mm
+      step_down: 1.5mm
+      step_over: 65%
+      speed:     4000 rpm
+      feed:      1600 mm/min
+      coolant:   flood
+    }
+  }
+
+  step "Rough central pocket around boss" {
+    pocket {
+      tool:        rough_12
+      boundary:    main_pocket
+      islands:     [center_boss]
+      z_top:       0mm
+      z_bottom:    -pocket_depth
+      step_down:   3.0mm
+      step_over:   45%
+      entry:       helix(dia: 10mm, ramp: 3deg)
+      leave_wall:  wall_alw
+      leave_floor: floor_alw
+      speed:       8000 rpm
+      feed:        1800 mm/min
+      coolant:     flood
+    }
+  }
+
+  step "Rest-machine tight R4 pocket corners & finish pocket" {
+    rest_pocket {
+      tool:       finish_6
+      boundary:   main_pocket
+      islands:    [center_boss]
+      from_tool:  rough_12
+      z_top:      0mm
+      z_bottom:   -pocket_depth
+      step_down:  3.0mm
+      leave_wall: wall_alw
+      speed:      10000 rpm
+      feed:       1200 mm/min
+      coolant:    flood
+    }
+
+    profile_inside {
+      tool:      finish_6
+      contour:   main_pocket
+      z_top:     0mm
+      z_bottom:  -pocket_depth
+      step_down: 6.0mm
+      lead_in:   arc(rad: 3mm)
+      speed:     10000 rpm
+      feed:      1100 mm/min
+      coolant:   flood
+    }
+
+    profile_outside {
+      tool:      finish_6
+      contour:   center_boss
+      z_top:     0mm
+      z_bottom:  -pocket_depth
+      step_down: 6.0mm
+      lead_in:   arc(rad: 3mm)
+      speed:     10000 rpm
+      feed:      1100 mm/min
+      coolant:   flood
+    }
+  }
+
+  step "Mill outer contour down to carrier tab" {
+    profile_outside {
+      tool:       rough_12
+      contour:    outer_profile
+      z_top:      0mm
+      z_bottom:   -(part_h + 0.5mm)
+      step_down:  4.5mm
+      leave_wall: wall_alw
+      lead_in:    arc(rad: 6mm)
+      speed:      8000 rpm
+      feed:       1600 mm/min
+      coolant:    flood
+    }
+
+    profile_outside {
+      tool:      finish_6
+      contour:   outer_profile
+      z_top:     0mm
+      z_bottom:  -(part_h + 0.5mm)
+      step_down: 11.5mm
+      lead_in:   arc(rad: 4mm)
+      speed:     10000 rpm
+      feed:      1200 mm/min
+      coolant:   flood
+    }
+  }
+
+  step "Drill & tap symmetric flange holes (mirrored across X and Y)" {
+    apply mirror_x, mirror_y {
+      m6_tapped_hole(locations: [(58mm, 34mm)], depth: 14mm)
+    }
+  }
+
+  step "Drill & tap 4-hole bolt circle on central boss" {
+    apply bolt_circle(center: (0mm, 0mm), dia: 18mm, count: 4, start_angle: 45deg) {
+      m6_tapped_hole(locations: [(0mm, 0mm)], depth: 12mm)
+    }
+  }
+
+  step "Break sharp outer & pocket edges" {
+    edge_break {
+      tool:    chamfer_10
+      contour: outer_profile
+      z_face:  0mm
+      size:    0.8mm
+      speed:   8000 rpm
+      feed:    1200 mm/min
+      coolant: flood
+    }
+
+    edge_break {
+      tool:    chamfer_10
+      contour: main_pocket
+      side:    inside
+      z_face:  0mm
+      size:    0.5mm
+      speed:   8000 rpm
+      feed:    1200 mm/min
+      coolant: flood
+    }
+  }
+}
+
+setup "Op 2 - Flip in Soft Jaws to Deck Back Face" (axis: -Z) {
+  workholding {
+    type:         soft_jaws
+    pocket_shape: outer_profile
+    pocket_depth: 10mm
+  }
+
+  datum {
+    x_zero: touch_center(outer_profile)
+    y_zero: touch_center(outer_profile)
+    z_zero: finished_bottom_face
+  }
+
+  safety {
+    retract_z:     30mm
+    clearance_z:   2mm
+    cut_direction: climb
+  }
+
+  step "Face off 5mm carrier tab to final part height" {
+    face_mill {
+      tool:      face_50
+      from_z:    carrier_tab
+      to_z:      0mm
+      step_down: 1.7mm
+      step_over: 65%
+      speed:     4000 rpm
+      feed:      1600 mm/min
+      coolant:   flood
+    }
+  }
+
+  step "Break bottom outer edge" {
+    edge_break {
+      tool:    chamfer_10
+      contour: outer_profile
+      z_face:  0mm
+      size:    0.8mm
+      speed:   8000 rpm
+      feed:    1200 mm/min
+      coolant: flood
+    }
+  }
+}
+"""
+    let (prog_opt, report) = parse_and_expand(src)
+    assert report.ok()
+    let .Some(prog) = prog_opt else { assert false; return }
+    assert prog.tools_declared.len() == 7
+    assert prog.contours.len() == 3
+    assert prog.setups.len() == 2
+    assert prog.setups[0].orientation == "+Z"
+    assert prog.setups[1].orientation == "-Z"
+
+    // Step 5 (index 4): mirror_x x mirror_y (4 variants) * 3 ops in macro = 12 ops.
+    let mirror_step = prog.setups[0].steps[4]
+    assert mirror_step.ops.len() == 12
+    assert mirror_step.ops[0].macro_trace == ["m6_tapped_hole"]
+    // Check drill depth = 14 + 4 = 18mm.
+    assert mirror_step.ops[1].kind == "drill"
+    assert mirror_step.ops[1].fields.get_view("depth") is .Some(.Qty(q)) && (q.value - 18.0).abs() < 1e-9
+
+    // Step 6 (index 5): bolt_circle (4 holes at r=9mm, 45/135/225/315 deg) * 3 ops = 12 ops.
+    let bc_step = prog.setups[0].steps[5]
+    assert bc_step.ops.len() == 12
+    let r9_cos45 = 9.0 * (45.0 * std.f64.PI / 180.0).cos()
+    assert (bc_step.ops[0].transform.tx - r9_cos45).abs() < 1e-6
+    assert (bc_step.ops[0].transform.ty - r9_cos45).abs() < 1e-6
+}
+
+test "expand guards failed assert, recursive macros, and explicit tool slots" {
+    let bad_assert = """
+clearnc v1
+program "BadAssert" { flavor: mill_3axis }
+params { x = 5mm }
+assert x >= 10mm : "x too small"
+"""
+    let (_, r1) = parse_and_expand(bad_assert)
+    assert !r1.ok()
+    assert r1.diagnostics[0].code == "CNC-U05"
+
+    let rec_macro = """
+clearnc v1
+program "RecMacro" { flavor: mill_3axis }
+macro loop_m() { loop_m() }
+setup "S1" (axis: +Z) {
+  step "T" { loop_m() }
+}
+"""
+    let (_, r2) = parse_and_expand(rec_macro)
+    assert !r2.ok()
+    assert r2.diagnostics[0].code == "CNC-U07"
+
+    let slots_src = """
+clearnc v1
+program "Slots" { flavor: mill_3axis }
+tools {
+  tool em10 { type: flat_end_mill, dia: 10mm, station: 5, h_offset: 15, d_offset: 25 }
+}
+"""
+    let (p3_opt, r3) = parse_and_expand(slots_src)
+    assert r3.ok()
+    let .Some(p3) = p3_opt else { assert false; return }
+    let sl = p3.tool_declared_slots.get("em10")?
+    assert sl.tool_number == 5 && sl.h_offset() == 15 && sl.d_offset() == 25
+}
+
+test "expand loops, translate, rotate, hex, slot, bulge polygon, and degenerate contour" {
+    let src = """
+clearnc v1
+program "ShapesAndLoops" { flavor: mill_3axis }
+tools {
+  tool em6 { type: flat_end_mill, dia: 6mm, flutes: 3, flute_len: 20mm, reach: 30mm, center_cutting: true }
+}
+contour hex_boss {
+  hex center: (0mm, 0mm), flat_to_flat: 20mm, angle: 0deg
+}
+contour stadium {
+  slot from: (-10mm, 0mm), to: (10mm, 0mm), width: 8mm
+}
+contour bulge_poly {
+  polygon points: [(-10mm, -5mm, 0), (10mm, -5mm, 1), (10mm, 5mm, 0), (-10mm, 5mm, 1)]
+}
+setup "S1" (axis: +Z) {
+  step "Loops" {
+    repeat 2 times as i {
+      apply translate(dx: i * 10mm, dy: 5mm), rotate(angle: 90deg) {
+        pocket { tool: em6, boundary: hex_boss, z_top: 0mm, z_bottom: -5mm }
+      }
+    }
+    for x in 0mm..20mm step 10mm {
+      drill { tool: em6, at: [(x, 0mm)], z_top: 0mm, depth: 5mm }
+    }
+  }
+}
+"""
+    let (prog_opt, report) = parse_and_expand(src)
+    assert report.ok()
+    let .Some(prog) = prog_opt else { assert false; return }
+    assert prog.contours.len() == 3
+    // 2 repeat pockets + 3 for-loop drills (0, 10, 20) = 5 ops.
+    assert prog.setups[0].steps[0].ops.len() == 5
+
+    // Degenerate polygon (< 3 points) triggers CNC-G01.
+    let degen = """
+clearnc v1
+program "Degen" { flavor: mill_3axis }
+contour bad_c {
+  polygon points: [(0mm, 0mm), (10mm, 0mm)]
+}
+"""
+    let (_, r_bad) = parse_and_expand(degen)
+    assert !r_bad.ok()
+    assert r_bad.diagnostics[0].code == "CNC-G01"
+}

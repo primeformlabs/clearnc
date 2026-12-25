@@ -1,0 +1,90 @@
+namespace clearnc_core.geom2d
+
+test "rect, circle, hex, and slot primitives are CCW with expected geometry" {
+    let rect = rect_polygon(0.0, 0.0, 40.0, 20.0, 0.0)
+    assert rect.len() == 4
+    assert (polygon_signed_area(rect.view_of()) - 800.0).abs() < 1e-6
+    assert is_convex(rect.view_of())
+
+    let .Some(bb) = polygon_bounds(rect.view_of()) else { assert false; return }
+    assert (bb.width() - 40.0).abs() < 1e-6
+    assert (bb.height() - 20.0).abs() < 1e-6
+    assert (bb.min_span() - 20.0).abs() < 1e-6
+
+    let circ = circle_polygon(5.0, -3.0, 20.0, 64)
+    assert circ.len() == 64
+    let circ_area = polygon_signed_area(circ.view_of())
+    assert (circ_area - std.f64.PI * 100.0).abs() < 1.0
+
+    let hx = hex_polygon(0.0, 0.0, 20.0, 0.0)
+    assert hx.len() == 6
+    assert polygon_signed_area(hx.view_of()) > 0.0
+    assert is_convex(hx.view_of())
+
+    let sl = slot_polygon_center(0.0, 0.0, 30.0, 10.0, 0.0)
+    assert polygon_signed_area(sl.view_of()) > 0.0
+    assert point_in_polygon(Vec2.new(0.0, 0.0), sl.view_of())
+    assert !point_in_polygon(Vec2.new(20.0, 0.0), sl.view_of())
+}
+
+test "winding normalization, SDF, scanline intervals, and polygon offset" {
+    let cw_square: Vec<Vec2> = [
+        Vec2.new(0.0, 0.0),
+        Vec2.new(0.0, 20.0),
+        Vec2.new(20.0, 20.0),
+        Vec2.new(20.0, 0.0),
+    ]
+    assert polygon_signed_area(cw_square.view_of()) < 0.0
+    let ccw = ensure_ccw(move cw_square)
+    assert (polygon_signed_area(ccw.view_of()) - 400.0).abs() < 1e-6
+
+    // Signed distance: center of 20x20 square is at -10mm; (25, 10) is +5mm outside.
+    assert (point_to_polygon_signed_dist(Vec2.new(10.0, 10.0), ccw.view_of()) - (-10.0)).abs() < 1e-6
+    assert (point_to_polygon_signed_dist(Vec2.new(25.0, 10.0), ccw.view_of()) - 5.0).abs() < 1e-6
+
+    // Scanline at y = 10 gives one interval [0, 20].
+    let ivs = polygon_x_intervals_at_y(ccw.view_of(), 10.0)
+    assert ivs.len() == 1
+    assert (ivs[0].0 - 0.0).abs() < 1e-4 && (ivs[0].1 - 20.0).abs() < 1e-4
+
+    // Inward offset by -2mm produces 16x16 square (area 256); outward +3mm produces 26x26 (area 676).
+    let shrunk = offset_polygon(ccw.view_of(), -2.0)
+    assert (polygon_signed_area(shrunk.view_of()) - 256.0).abs() < 1e-3
+
+    let grown = offset_polygon(ccw.view_of(), 3.0)
+    assert (polygon_signed_area(grown.view_of()) - 676.0).abs() < 1e-3
+
+    // Collapsing inward offset returns empty.
+    let collapsed = offset_polygon(ccw.view_of(), -12.0)
+    assert collapsed.is_empty()
+}
+
+test "bulge arc tessellation and contour_to_polygon" {
+    // Semicircle from (-10, 0) to (10, 0) with bulge = 1.0 (180 deg CCW) passes near (0, -10).
+    let arc = tessellate_arc_bulge(Vec2.new(-10.0, 0.0), Vec2.new(10.0, 0.0), 1.0, 8)
+    assert arc.len() >= 8
+    let mid = arc[arc.len() / 2]
+    assert mid.x.abs() < 1e-6 && (mid.y - (-10.0)).abs() < 1e-6
+
+    // Loop of two bulge=1.0 vertices forms a full circle of radius 10.
+    let loop_v: Vec<clearnc_core.ir.PolyVertex> = [
+        clearnc_core.ir.PolyVertex.with_bulge(-10.0, 0.0, 1.0),
+        clearnc_core.ir.PolyVertex.with_bulge(10.0, 0.0, 1.0),
+    ]
+    let circle_pts = tessellate_loop(loop_v.view_of(), 12)
+    assert (polygon_signed_area(circle_pts.view_of()) - std.f64.PI * 100.0).abs() < 3.0
+
+    // EvaluatedContour rect + min_contour_gap_mm check.
+    let f1: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    f1.insert("center", .Tuple([.Qty(clearnc_core.units.Quantity.mm(0.0)), .Qty(clearnc_core.units.Quantity.mm(0.0))]))
+    f1.insert("size", .Tuple([.Qty(clearnc_core.units.Quantity.mm(10.0)), .Qty(clearnc_core.units.Quantity.mm(10.0))]))
+    let c1 = clearnc_core.ir.EvaluatedContour {
+        name: "box",
+        items: [clearnc_core.ir.EvaluatedContourItem { kind: "rect", fields: move f1 }],
+    }
+    let tf1 = clearnc_core.ir.Transform2D.identity()
+    let tf2 = clearnc_core.ir.Transform2D { tx: 16.0 }
+    let .Some((gap, mid_pt)) = min_contour_gap_mm(c1, tf1, c1, tf2) else { assert false; return }
+    assert (gap - 6.0).abs() < 1e-6
+    assert (mid_pt.x - 8.0).abs() < 1e-6
+}
