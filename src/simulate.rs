@@ -5237,6 +5237,7 @@ fn simulate_mill_setup(
     }
     let planned_eng_maps = build_planned_engagement_maps(prog, exp_setup);
     let mut z_level_cut_counts: HashMap<(usize, usize, i32), usize> = HashMap::new();
+    let mut prev_xy_dir: Option<(f64, f64)> = None;
     let mut last_step: Option<(usize, String, usize)> = None;
     let mut reported_clamping_path_broken = false;
     let mut modals = SimModalTracker::new(&sm.work_offset);
@@ -6519,6 +6520,8 @@ fn simulate_mill_setup(
             let mut move_carve_stats = CarveStats::default();
             let mut move_peak_ae = 0.0f64;
             let mut move_peak_ap = 0.0f64;
+            let mut move_peak_one_sided = true;
+            let mut move_peak_swept_area = f64::INFINITY;
             if matches!(mv.kind.as_str(), "cycle_drill" | "cycle_peck" | "cycle_tap") {
                 move_carve_stats = carve_shaped_disk(
                     &mut heights,
@@ -6635,11 +6638,21 @@ fn simulate_mill_setup(
                     );
                     let sub_ae = sub_st.actual_ae_mm(heightfield_r);
                     let sub_ap = sub_st.max_ap_mm;
-                    let sub_prod = sub_ae * sub_ap;
+                    let sub_len = (nx_p - px).hypot(ny_p - py);
+                    let outer_scale = ((hr + heightfield_r) / hr.max(0.5)).clamp(1.0, 4.0);
+                    let sub_swept_area = if sub_len > 0.15 {
+                        sub_st.removed_vol_mm3 / (sub_len * outer_scale)
+                    } else {
+                        sub_ae * sub_ap
+                    };
+                    let sub_prod = (sub_ae * sub_ap).min(sub_swept_area);
                     if sub_prod > arc_peak_ae_ap {
                         arc_peak_ae_ap = sub_prod;
                         move_peak_ae = sub_ae;
                         move_peak_ap = sub_ap;
+                        move_peak_one_sided =
+                            sub_st.is_one_sided_crescent(heightfield_r, dx.max(dy));
+                        move_peak_swept_area = sub_swept_area;
                     }
                     move_carve_stats.merge(&sub_st);
                     if let (Some(vb), Some(frame)) = (vol_block.as_deref_mut(), vol_frame) {
@@ -6711,6 +6724,19 @@ fn simulate_mill_setup(
                 );
                 move_peak_ae = st.actual_ae_mm(heightfield_r);
                 move_peak_ap = st.max_ap_mm;
+                move_peak_one_sided = st.is_one_sided_crescent(heightfield_r, dx.max(dy));
+                let lin_dx = next_x - cur_x;
+                let lin_dy = next_y - cur_y;
+                let lin_xy = lin_dx.hypot(lin_dy);
+                if lin_xy > 0.15 {
+                    let ux = lin_dx / lin_xy;
+                    let uy = lin_dy / lin_xy;
+                    let dtheta = prev_xy_dir
+                        .map(|(px_u, py_u)| (px_u * ux + py_u * uy).clamp(-1.0, 1.0).acos())
+                        .unwrap_or(0.0);
+                    let ds_outer = lin_xy + heightfield_r * dtheta.min(1.2) + 0.25 * dx.max(dy);
+                    move_peak_swept_area = st.removed_vol_mm3 / ds_outer;
+                }
                 move_carve_stats = st;
                 if let (Some(vb), Some(frame)) = (vol_block.as_deref_mut(), vol_frame) {
                     vb.carve_capsule(
@@ -6917,17 +6943,29 @@ fn simulate_mill_setup(
                         let actual_ae = move_peak_ae;
                         let cell_xy = dx.max(dy);
                         // Heightfield `actual_ae` (`max_perp - min_perp`) is quantized to discrete
-                        // cell centers spaced `cell_xy` apart. On long plates (e.g. 660mm+ where
-                        // `cell_xy ~ 2.6mm`), a clean thin HEM strip (`planned.ae ~ 1.44mm`) can
-                        // span two adjacent rows (~1.1× `cell_xy`) without any real radial overload.
-                        let ae_for_spike = if actual_ae <= planned.ae_mm + cell_xy * 0.85 {
+                        // cell centers spaced `cell_xy` apart, and on low-ae trochoidal peel arcs
+                        // (`planned.ae <= 25% D`) the thin outer crescent chord projects up to ~32% D
+                        // perpendicular to the chord without crossing the cutter centerline apex.
+                        let is_nominal_z = actual_ap <= planned.ap_mm * 1.20 + 0.15;
+                        let low_ae_troch_chord_cap = if is_nominal_z
+                            && !planned.allows_opening_slot
+                            && move_peak_one_sided
+                            && matches!(mv.op_kind.as_str(), "pocket" | "adaptive")
+                            && planned.ae_mm <= tool_r * 0.50 + 1e-6
+                        {
+                            tool_r + cell_xy // strictly one-sided peripheral crescent (<= R + 1 voxel quantization cell; never 2-sided slotting)
+                        } else {
+                            0.0
+                        };
+                        let ae_tol_ceiling = (planned.ae_mm + cell_xy * 0.85).max(low_ae_troch_chord_cap);
+                        let ae_for_spike = if actual_ae <= ae_tol_ceiling {
                             actual_ae.min(planned.ae_mm)
                         } else {
                             (actual_ae - cell_xy * 0.5).max(0.0)
                         };
                         let planned_area = (planned.ae_mm * planned.ap_mm).max(0.1);
-                        let actual_area = actual_ae * actual_ap;
-                        let spike_area = ae_for_spike * actual_ap;
+                        let actual_area = (actual_ae * actual_ap).min(move_peak_swept_area);
+                        let spike_area = (ae_for_spike * actual_ap).min(move_peak_swept_area);
 
                         // Roughing ops (pocket/face_mill/adaptive/level_rough/rest_pocket) intentionally take
                         // full-width opening slots or pass-1 entries at nominal axial depth (`ap <= 1.2 * planned_ap`).
@@ -6937,7 +6975,17 @@ fn simulate_mill_setup(
                             && actual_ap <= planned.ap_mm * 1.20 + 0.15;
                         let _ = prior_cuts_at_z;
 
+                        // Short nominal-Z concentric step-over transitions (`xy_len <= step_over`,
+                        // `<= 0.45 * tool_r`, starting from an already-cleared `cur_z == next_z` disk,
+                        // e.g. `emit_spiral_circle_opening` stepping outward by `ae` at derated feed)
+                        // penetrate at most `xy_len <= planned.ae_mm` radially into the bore wall even
+                        // though the curved crescent chord projects wider perpendicular to the step.
+                        let is_radial_stepover_link = !is_arc_mv
+                            && is_nominal_z
+                            && xy_len <= (planned.ae_mm * 1.15 + 0.10).min(tool_r * 0.45);
+
                         let area_spike = !is_nominal_opening_slot
+                            && !is_radial_stepover_link
                             && actual_ap > 0.35
                             && actual_ae > 0.5
                             && spike_area > 1.6 * planned_area;
@@ -7082,6 +7130,32 @@ fn simulate_mill_setup(
                 active_g_code,
                 retract_mode,
             });
+        }
+
+        let step_dx = next_x - cur_x;
+        let step_dy = next_y - cur_y;
+        let step_xy = step_dx.hypot(step_dy);
+        if mv.kind == "rapid" {
+            prev_xy_dir = None;
+        } else if step_xy > 0.05 {
+            if matches!(mv.kind.as_str(), "arc_cw" | "arc_ccw")
+                && (mv.i.is_some() || mv.j.is_some())
+            {
+                let cx_a = cur_x + mv.i.unwrap_or(0.0);
+                let cy_a = cur_y + mv.j.unwrap_or(0.0);
+                let rx = next_x - cx_a;
+                let ry = next_y - cy_a;
+                let rl = rx.hypot(ry);
+                if rl > 1e-4 {
+                    prev_xy_dir = if mv.kind == "arc_cw" {
+                        Some((ry / rl, -rx / rl))
+                    } else {
+                        Some((-ry / rl, rx / rl))
+                    };
+                }
+            } else {
+                prev_xy_dir = Some((step_dx / step_xy, step_dy / step_xy));
+            }
         }
 
         cur_x = next_x;
@@ -11190,6 +11264,15 @@ impl CarveStats {
     }
 
     #[inline]
+    fn is_one_sided_crescent(&self, tool_r: f64, cell_xy: f64) -> bool {
+        if !self.has_perp {
+            return true;
+        }
+        let tol = 0.15 * tool_r + 0.55 * cell_xy;
+        self.min_perp_mm >= -tol || self.max_perp_mm <= tol
+    }
+
+    #[inline]
     fn merge(&mut self, other: &Self) {
         self.cells_cut += other.cells_cut;
         self.removed_vol_mm3 += other.removed_vol_mm3;
@@ -11375,17 +11458,87 @@ fn build_planned_engagement_maps(
                             .clamp(25.0, 95.0);
                         tdia * (max_so_pct / 100.0)
                     }
-                    "pocket" | "level_rough" => tdia * 0.55,
+                    "pocket" => crate::adaptive_mill::effective_pocket_ae_mm(
+                        prog,
+                        Some(exp_setup),
+                        op,
+                        tdia,
+                    )
+                    .unwrap_or(tdia * 0.55),
+                    "level_rough" => tdia * 0.55,
                     "rest_pocket" | "adaptive" => tdia * 0.45,
                     // Profile ops without explicit step_over may cut full width into raw stock
                     _ => tdia,
                 }
             };
 
-            let allows_opening_slot = matches!(
-                op.kind.as_str(),
-                "pocket" | "rest_pocket" | "level_rough" | "adaptive" | "face_mill"
-            );
+            let allows_opening_slot = match op.kind.as_str() {
+                "rest_pocket" | "level_rough" | "face_mill" => true,
+                "pocket" | "adaptive" => {
+                    let mat_phys = crate::cutting_physics::MaterialPhysics::lookup(
+                        &prog.material,
+                        prog.hardness_hb,
+                    );
+                    let is_conventional_non_hem_rough = ae_mm >= 0.33 * tdia
+                        && ap_mm
+                            <= (if mat_phys.work_hardening_skin_mm >= 0.010 {
+                                0.50 * tdia
+                            } else {
+                                0.85 * tdia
+                            }) + 1e-6;
+                    if ae_mm >= 0.85 * tdia || is_conventional_non_hem_rough {
+                        true
+                    } else if let Some(tf) = tool_fields {
+                        let flutes = q_val(tf.get("flutes"), &[Dimension::Count])
+                            .unwrap_or(3.0)
+                            .max(1.0);
+                        let flute_len = q_val(tf.get("flute_len"), &[Dimension::Length])
+                            .unwrap_or(tdia * 2.0);
+                        let tool_spec = crate::auto_params::build_tool_mechanics_spec(
+                            tf, tdia, flutes, flute_len,
+                        );
+                        let rpm = op
+                            .fields
+                            .get("speed")
+                            .and_then(EvalVal::as_qty)
+                            .map(|q| match q.dimension {
+                                Dimension::SpindleSpeed => q.value.max(1.0),
+                                Dimension::SurfaceSpeed => {
+                                    (1000.0 * q.value.max(0.1)) / (std::f64::consts::PI * tdia)
+                                }
+                                _ => 2000.0,
+                            })
+                            .unwrap_or(2000.0);
+                        let planned_feed = op
+                            .fields
+                            .get("feed")
+                            .and_then(EvalVal::as_qty)
+                            .map(|q| match q.dimension {
+                                Dimension::FeedPerMin => q.value,
+                                Dimension::FeedPerTooth => q.value * rpm * flutes,
+                                Dimension::FeedPerRev => q.value * rpm,
+                                _ => q.value,
+                            })
+                            .unwrap_or(200.0)
+                            .max(1.0);
+                        let is_tsc = crate::process_health::is_tsc_coolant(op, Some(tf));
+                        let full_slot_eng =
+                            crate::cutting_physics::EngagementState::full_slot(tdia, ap_mm);
+                        let rep = crate::cutting_physics::evaluate_milling_mechanics_at_feed(
+                            &mat_phys,
+                            &tool_spec,
+                            &full_slot_eng,
+                            rpm,
+                            planned_feed,
+                            is_tsc,
+                        );
+                        rep.von_mises_stress_mpa <= rep.allowable_stress_mpa * 1.25
+                    } else {
+                        ae_mm >= 0.50 * tdia
+                    }
+                }
+                _ => false,
+            };
 
             let eng = PlannedEngagement {
                 ae_mm: ae_mm.max(0.25),

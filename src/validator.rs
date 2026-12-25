@@ -6359,6 +6359,8 @@ fn validate_milling_cutting_load(
                     && fpr
                         < if crate::process_health::tool_is_udrill(tool) {
                             0.04
+                        } else if op.kind == "spot_drill" {
+                            (0.0033 * tdia).max(0.015)
                         } else {
                             (0.006 * tdia).max(0.02)
                         }
@@ -6886,19 +6888,34 @@ fn validate_milling_cutting_load(
                 vf,
                 0.80,
             );
-            if req_kw > machine_kw * 1.10 {
+            let rpm_for_env = eff_rpm.unwrap_or(2000.0).max(1.0);
+            let req_tq_nm = 9549.3 * req_kw / rpm_for_env;
+            let has_dsl_kw = prog.machine.contains_key("spindle_power_kw");
+            let (avail_kw, avail_tq_nm) = match machine.filter(|_| !has_dsl_kw) {
+                Some(m) => m.available_spindle_envelope(rpm_for_env),
+                None => {
+                    let base_rpm = machine.map_or(1800.0, |m| m.spindle_base_rpm()).max(100.0);
+                    let max_tq = 9549.3 * machine_kw / base_rpm;
+                    if rpm_for_env <= base_rpm {
+                        ((max_tq * rpm_for_env / 9549.3).min(machine_kw), max_tq)
+                    } else {
+                        (machine_kw, 9549.3 * machine_kw / rpm_for_env)
+                    }
+                }
+            };
+            if req_kw > avail_kw * 1.10 || req_tq_nm > avail_tq_nm * 1.10 {
                 let mlabel = machine.map(|m| m.name.as_str()).unwrap_or("default mill");
                 report.add_warning(
                     "CNC-M14",
                     "mill_spindle_power_exceeded",
                     format!(
-                        "Operation '{}' estimated cutting power ({req_kw:.1} kW in {} at ap={ap_v:.2}mm, ae={ae_v:.1}mm, Vf={vf:.0}mm/min) exceeds rated spindle power ({machine_kw:.1} kW on {mlabel}).",
+                        "Operation '{}' estimated cutting demand ({req_kw:.2} kW / {req_tq_nm:.1} N·m in {} at {rpm_for_env:.0} rpm, ap={ap_v:.2}mm, ae={ae_v:.1}mm, Vf={vf:.0}mm/min) exceeds available spindle envelope ({avail_kw:.2} kW / {avail_tq_nm:.1} N·m on {mlabel}).",
                         op.kind, env.name
                     ),
                     Some(op.span),
                     Some(s_title),
                     Some(st_title),
-                    Some("Reduce `step_down`, `step_over`, or feed rate to stay within spindle power."),
+                    Some("Reduce `step_down`, `step_over`, or feed rate (or raise RPM above base speed if Vc permits) to stay within the machine's 3-zone spindle torque/power envelope."),
                 );
             }
         }
@@ -13205,9 +13222,39 @@ fn validate_mill3(
                     if op.kind == "spot_drill" {
                         let sd_tdia = q_val(tool.get("dia"), &[Dimension::Length, Dimension::Diameter]).unwrap_or(10.0);
                         let sd_angle = q_val(tool.get("angle"), &[Dimension::Angle]).unwrap_or(90.0);
+                        let sd_tip_dia = q_val(tool.get("tip_dia"), &[Dimension::Length, Dimension::Diameter])
+                            .or_else(|| {
+                                q_val(tool.get("tip_rad"), &[Dimension::Length, Dimension::Radius])
+                                    .map(|r| 2.0 * r)
+                            })
+                            .unwrap_or(0.0);
+                        let sd_ttype = tool.get("type").and_then(EvalVal::as_str).unwrap_or("");
                         let sd_dep = depth_f.unwrap_or(0.0);
                         if sd_dep > 0.0 {
-                            let spot_dia = (2.0 * sd_dep * (sd_angle.to_radians() * 0.5).tan()).min(sd_tdia);
+                            let h_cone = crate::cutting_physics::spot_drill_cone_height_mm(
+                                sd_tdia,
+                                sd_angle,
+                                sd_tip_dia,
+                            );
+                            if sd_ttype == "spot_drill" && h_cone > 0.0 && sd_dep > h_cone + 0.02 {
+                                let safe_dep = 0.88 * h_cone;
+                                let hint = format!(
+                                    "For '{tool_name}' (Ø{sd_tdia:.1}mm × {sd_angle:.0}°, h_cone={h_cone:.2}mm), command depth <= {safe_dep:.2}mm (or omit `depth` for Auto web-relief sizing) so the unrelieved cylindrical margin never enters solid stock."
+                                );
+                                report.add_error(
+                                    "CNC-M16",
+                                    "spot_drill_depth_exceeds_cone",
+                                    format!(
+                                        "Spot drill '{tool_name}' (Ø{sd_tdia:.1}mm × {sd_angle:.0}°) commands depth={sd_dep:.2}mm, exceeding physical cutting cone height h_cone={h_cone:.2}mm by {:.2}mm — unrelieved cylindrical body has zero radial clearance and will rub/fracture in solid stock.",
+                                        sd_dep - h_cone
+                                    ),
+                                    Some(op.span),
+                                    Some(s_title),
+                                    Some(st_title),
+                                    Some(&hint),
+                                );
+                            }
+                            let spot_dia = (sd_tip_dia + 2.0 * sd_dep * (sd_angle.to_radians() * 0.5).tan()).min(sd_tdia);
                             for (px, py) in &pts {
                                 let key = ((*px * 100.0).round() as i64, (*py * 100.0).round() as i64);
                                 spotted_holes.insert(key, (spot_dia, sd_angle, sd_dep, tool_name.to_string()));
@@ -15445,6 +15492,52 @@ fn validate_mill5(
                     validate_slot_cutter_fit(op, prog, tool_name, tool, s_title, st_title, report);
                 }
                 if matches!(op.kind.as_str(), "spot_drill" | "center_drill") {
+                    if op.kind == "spot_drill"
+                        && tool.get("type").and_then(EvalVal::as_str) == Some("spot_drill")
+                    {
+                        let sd_tdia = q_val(tool.get("dia"), &[Dimension::Length, Dimension::Diameter]).unwrap_or(10.0);
+                        let sd_angle = q_val(tool.get("angle"), &[Dimension::Angle]).unwrap_or(90.0);
+                        let sd_tip_dia = q_val(tool.get("tip_dia"), &[Dimension::Length, Dimension::Diameter])
+                            .or_else(|| {
+                                q_val(tool.get("tip_rad"), &[Dimension::Length, Dimension::Radius])
+                                    .map(|r| 2.0 * r)
+                            })
+                            .unwrap_or(0.0);
+                        let sd_dep = q_val(op.fields.get("depth"), &[Dimension::Length])
+                            .or_else(|| {
+                                match (
+                                    q_val(op.fields.get("z_top"), &[Dimension::Length]),
+                                    q_val(op.fields.get("z_bottom"), &[Dimension::Length]),
+                                ) {
+                                    (Some(zt), Some(zb)) if zt > zb => Some(zt - zb),
+                                    _ => None,
+                                }
+                            })
+                            .unwrap_or(0.0);
+                        let h_cone = crate::cutting_physics::spot_drill_cone_height_mm(
+                            sd_tdia,
+                            sd_angle,
+                            sd_tip_dia,
+                        );
+                        if h_cone > 0.0 && sd_dep > h_cone + 0.02 {
+                            let safe_dep = 0.88 * h_cone;
+                            let hint = format!(
+                                "For '{tool_name}' (Ø{sd_tdia:.1}mm × {sd_angle:.0}°, h_cone={h_cone:.2}mm), command depth <= {safe_dep:.2}mm (or omit `depth` for Auto web-relief sizing)."
+                            );
+                            report.add_error(
+                                "CNC-M16",
+                                "spot_drill_depth_exceeds_cone",
+                                format!(
+                                    "Spot drill '{tool_name}' (Ø{sd_tdia:.1}mm × {sd_angle:.0}°) commands depth={sd_dep:.2}mm, exceeding physical cutting cone height h_cone={h_cone:.2}mm by {:.2}mm — unrelieved cylindrical body has zero radial clearance and will rub/fracture in solid stock.",
+                                    sd_dep - h_cone
+                                ),
+                                Some(op.span),
+                                Some(s_title),
+                                Some(st_title),
+                                Some(&hint),
+                            );
+                        }
+                    }
                     for (x, y) in resolve_op_points(op, prog) {
                         spotted_holes_m5.insert((
                             wp_key.clone(),

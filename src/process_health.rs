@@ -113,6 +113,21 @@ pub struct ProcessHealthOp {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub torque_status: Option<String>,
     pub cutting_force_n: f64,
+    /// Peak resultant cutting force (N) from first-principles `cutting_physics`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_force_n: Option<f64>,
+    /// Flute-root web-core von Mises stress (MPa) from `cutting_physics`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub von_mises_stress_mpa: Option<f64>,
+    /// Flute-root cyclic allowable stress utilization `%` (`100.0 * von_mises / allowable`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stress_utilization_pct: Option<f64>,
+    /// Volumetric chip-gullet packing `%` (`100.0 * gullet_packing_ratio`, safe `<= 35%`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gullet_packing_pct: Option<f64>,
+    /// True when cutting speed falls inside the Built-Up Edge (BUE) cold-welding zone.
+    #[serde(default)]
+    pub in_bue_zone: bool,
     pub deflection_um: f64,
     /// `"optimal"` (<= 25 µm) | `"caution"` (25–50 µm) | `"risk"` (> 50 µm)
     pub deflection_status: String,
@@ -198,21 +213,31 @@ pub struct ProcessHealthReport {
     pub engagement_opt_summary: Option<String>,
 }
 
-/// Real constant-torque / constant-power spindle output envelope.
+/// Real 3-zone constant-torque / constant-power / field-weakening spindle output envelope.
 #[derive(Debug, Clone, Copy)]
 struct SpindleCurve {
     max_power_kw: f64,
     base_rpm: f64,
     max_torque_nm: f64,
+    const_power_max_rpm: Option<f64>,
+    supports_tsc: bool,
 }
 
 impl SpindleCurve {
-    /// Returns `(avail_power_kw, avail_torque_nm)` at the programmed spindle `rpm`.
+    /// Returns `(avail_power_kw, avail_torque_nm)` at the programmed spindle `rpm` matching
+    /// `MachineProfile::available_spindle_envelope(rpm)`.
     fn available_at_rpm(self, rpm: f64) -> (f64, f64) {
         let r = rpm.max(1.0);
         if r <= self.base_rpm {
             let avail_tq = self.max_torque_nm;
             let avail_kw = (avail_tq * r / 9549.3).min(self.max_power_kw);
+            (avail_kw, avail_tq)
+        } else if let Some(cp_rpm) = self
+            .const_power_max_rpm
+            .filter(|&cp| cp >= self.base_rpm && r > cp)
+        {
+            let avail_kw = self.max_power_kw * (cp_rpm / r);
+            let avail_tq = 9549.3 * avail_kw / r;
             (avail_kw, avail_tq)
         } else {
             let avail_kw = self.max_power_kw;
@@ -681,6 +706,13 @@ impl MaterialFamily {
             let (opt_min, opt_max, _, _, _) = plain_hss_stainless_drill_fpr_limits(d);
             return (opt_min, opt_max);
         }
+        if op_kind == "spot_drill"
+            && matches!(self, Self::Stainless | Self::Titanium)
+            && !matches!(substrate, "hss" | "hss_oxide" | "hss_co")
+        {
+            let (lo, hi) = self.lathe_feed_window("drill", d);
+            return (round3(lo * 0.55), round3(hi * 0.55));
+        }
         self.lathe_feed_window(if op_kind == "ream" { "ream" } else { "drill" }, d)
     }
 
@@ -792,10 +824,18 @@ pub fn evaluate_process_health(
                 .unwrap_or_else(|| 9549.3 * machine_power_kw / machine_base_rpm.max(100.0))
         }
     });
+    let machine_const_power_max_rpm = if dsl_power_kw.is_some() || dsl_base_rpm.is_some() {
+        None
+    } else {
+        machine.and_then(|m| m.spindle_const_power_max_rpm())
+    };
+    let machine_supports_tsc = machine.map_or(true, |m| m.options.tsc_on_mcode.is_some());
     let spindle_curve = SpindleCurve {
         max_power_kw: machine_power_kw.max(0.5),
         base_rpm: machine_base_rpm.max(100.0),
         max_torque_nm: machine_max_torque_nm.max(1.0),
+        const_power_max_rpm: machine_const_power_max_rpm,
+        supports_tsc: machine_supports_tsc,
     };
     let machine_name = machine
         .map(|m| m.name.clone())
@@ -1597,6 +1637,11 @@ fn evaluate_lathe_op(
         torque_load_pct: Some(round1(torque_load_pct)),
         torque_status: Some(torque_status.to_string()),
         cutting_force_n: cutting_force_n.round(),
+        peak_force_n: None,
+        von_mises_stress_mpa: None,
+        stress_utilization_pct: None,
+        gullet_packing_pct: None,
+        in_bue_zone: false,
         deflection_um: round1(deflection_um),
         deflection_status: deflection_status.to_string(),
         drill_torsion_pct: None,
@@ -1748,7 +1793,7 @@ fn evaluate_milling_op(
     let speed_qty = op.fields.get("speed").and_then(EvalVal::as_qty)?;
     let substrate = tool.map(tool_substrate_class).unwrap_or("carbide");
     let is_hss = matches!(substrate, "hss" | "hss_oxide" | "hss_co");
-    let is_tsc = is_tsc_coolant(op, tool);
+    let is_tsc = spindle_curve.supports_tsc && is_tsc_coolant(op, tool);
 
     let tdia = tool
         .and_then(|t| q_val(t.get("dia"), &[Dimension::Diameter, Dimension::Length]))
@@ -2665,15 +2710,133 @@ fn evaluate_milling_op(
 
     let power_load_pct = (power_kw / machine_power_kw.max(0.5)) * 100.0;
     let (avail_power_kw, avail_torque_nm) = spindle_curve.available_at_rpm(actual_rpm);
+    let avail_power_load_pct = (power_kw / avail_power_kw.max(0.1)) * 100.0;
     let req_torque_nm = 9549.3 * power_kw / actual_rpm.max(1.0);
     let torque_load_pct = (req_torque_nm / avail_torque_nm.max(0.5)) * 100.0;
     let torque_status = torque_load_band(torque_load_pct);
-    let spindle_load_pct = power_load_pct.max(torque_load_pct);
+    let spindle_load_pct = avail_power_load_pct.max(torque_load_pct);
     let cutting_force_n = if actual_vc > 0.5 {
         (power_kw * 0.80 * 60_000.0) / actual_vc
     } else {
         0.0
     };
+
+    // First-principles cutting_physics mechanics (flute-root von Mises core stress, peak force,
+    // gullet packing, BUE zone, and spot-drill cone/chisel thrust).
+    let mut peak_force_n: Option<f64> = None;
+    let mut von_mises_stress_mpa: Option<f64> = None;
+    let mut stress_utilization_pct: Option<f64> = None;
+    let mut gullet_packing_pct: Option<f64> = None;
+    let mut in_bue_zone = false;
+    let mut spot_margin_rub_advisory: Option<String> = None;
+
+    if is_solid_endmill_tool
+        && !is_hole_op
+        && !is_pitch_locked
+        && !matches!(
+            physics_kind,
+            "chamfer" | "edge_break" | "engrave" | "thread_mill" | "t_slot"
+        )
+    {
+        if let Some(tool_map) = tool {
+            let mat_phys = crate::cutting_physics::MaterialPhysics::lookup(
+                &prog.material,
+                prog.hardness_hb,
+            );
+            let flute_len = q_val(tool_map.get("flute_len"), &[Dimension::Length])
+                .unwrap_or(tdia * 2.0);
+            let is_genuine_low_ae_hem = (is_hem_face_mill
+                || is_pocket_low_ae_hem
+                || is_hem_profile_outside
+                || is_light_outside_finish_skim
+                || prior_inside_ae.is_some_and(|ae| ae <= tdia * 0.15))
+                && ae_mm <= tdia * 0.25 + 1e-6;
+            let eff_flute_len = if is_genuine_low_ae_hem {
+                flute_len.min(ap_mm.max(tdia * 1.6))
+            } else {
+                flute_len
+            };
+            let tool_spec = crate::auto_params::build_tool_mechanics_spec(
+                tool_map,
+                tdia,
+                flutes,
+                eff_flute_len,
+            );
+            let cut_dir = setup
+                .safety
+                .get("cut_direction")
+                .and_then(EvalVal::as_str)
+                .unwrap_or("climb");
+            let phys_rct = if is_hem_face_mill || pocket_rct_active || profile_outside_rct_active {
+                crate::adaptive_mill::compute_rct_factor(ae_mm, tdia)
+            } else {
+                1.0
+            };
+            let eff_vf = vf_mm_min * phys_rct;
+            let eng = if ae_mm >= tdia * 0.85 - 1e-6 {
+                crate::cutting_physics::EngagementState::full_slot(tdia, ap_mm)
+            } else if cut_dir == "conventional" {
+                crate::cutting_physics::EngagementState::from_ae_conv(tdia, ae_mm, ap_mm)
+            } else {
+                crate::cutting_physics::EngagementState::from_ae_climb(tdia, ae_mm, ap_mm)
+            };
+            let mrep = crate::cutting_physics::evaluate_milling_mechanics_at_feed(
+                &mat_phys,
+                &tool_spec,
+                &eng,
+                actual_rpm,
+                eff_vf,
+                is_tsc,
+            );
+            peak_force_n = Some(round1(mrep.peak_fxy_n));
+            von_mises_stress_mpa = Some(round1(mrep.von_mises_stress_mpa));
+            stress_utilization_pct = Some(round1(mrep.stress_utilization_pct));
+            gullet_packing_pct = Some(round1(mrep.gullet_packing_ratio * 100.0));
+            in_bue_zone = mrep.in_bue_zone;
+        }
+    } else if kind == "spot_drill" {
+        if let Some(tool_map) = tool {
+            let mat_phys = crate::cutting_physics::MaterialPhysics::lookup(
+                &prog.material,
+                prog.hardness_hb,
+            );
+            let spot_sub = crate::auto_params::resolve_physics_tool_substrate(tool_map);
+            let spot_ang = q_val(tool_map.get("angle"), &[Dimension::Angle])
+                .unwrap_or(if tool_type == "center_drill" { 60.0 } else { 90.0 });
+            let spot_tip = q_val(
+                tool_map.get("tip_dia"),
+                &[Dimension::Length, Dimension::Diameter],
+            )
+            .or_else(|| {
+                q_val(
+                    tool_map.get("tip_rad"),
+                    &[Dimension::Length, Dimension::Radius],
+                )
+                .map(|r| 2.0 * r)
+            })
+            .unwrap_or(0.0);
+            let spot_dep = q_val(op.fields.get("depth"), &[Dimension::Length]).unwrap_or(0.0);
+            let fpr = vf_mm_min / actual_rpm.max(1.0);
+            let spot_spec =
+                crate::cutting_physics::AxialDrillSpec::spot_drill(tdia, spot_ang, spot_sub)
+                    .with_tip_flat_dia(spot_tip);
+            let srep = crate::cutting_physics::evaluate_spot_and_drill_mechanics(
+                &mat_phys,
+                &spot_spec,
+                spot_dep,
+                actual_rpm,
+                fpr,
+                None,
+            );
+            peak_force_n = Some(round1(srep.axial_thrust_fz_n));
+            if tool_type == "spot_drill" && srep.margin_rub_excess_mm > 0.02 {
+                spot_margin_rub_advisory = Some(format!(
+                    "Spot drill depth ({spot_dep:.2}mm) exceeds cutting cone height ({:.2}mm) — cylindrical margin rub & fracture risk",
+                    srep.h_cone_mm
+                ));
+            }
+        }
+    }
 
     // Euler-Bernoulli endmill / U-drill cantilever deflection: delta = F_r * L^3 / (3 * E * I)
     let deflection_um = if is_udrill && matches!(kind, "drill" | "cross_drill" | "axial_drill") {
@@ -2874,6 +3037,39 @@ fn evaluate_milling_op(
             );
         }
     }
+    if let Some(note) = spot_margin_rub_advisory {
+        overall_status = "risk".to_string();
+        summary_note = note;
+    }
+    if let (Some(spct), Some(smpa)) = (stress_utilization_pct, von_mises_stress_mpa) {
+        if spct > 125.0 || (spct > 100.0 && in_bue_zone) {
+            overall_status = "risk".to_string();
+            summary_note = format!(
+                "Flute-root core stress ({smpa:.0} MPa = {spct:.0}% of cyclic allowable{}) — high flute snap risk",
+                if in_bue_zone { " + BUE cold-welding zone" } else { "" }
+            );
+        } else if spct > 100.0 {
+            if overall_status == "optimal" {
+                overall_status = "caution".to_string();
+            }
+            if summary_note == "All parameters inside optimal window" {
+                summary_note = format!(
+                    "Elevated flute-root core stress ({smpa:.0} MPa = {spct:.0}% of cyclic fatigue limit) — reduce stepdown or chip load"
+                );
+            }
+        }
+    }
+    if in_bue_zone && fam.work_hardening() {
+        if overall_status == "optimal" {
+            overall_status = "caution".to_string();
+        }
+        if summary_note == "All parameters inside optimal window" {
+            summary_note = format!(
+                "Surface speed ({actual_vc:.1} m/min) is inside {} Built-Up Edge (BUE) cold-welding zone — raise RPM",
+                fam.display_name()
+            );
+        }
+    }
     if let Some(note) = deep_drill_advisory {
         if overall_status == "optimal" {
             overall_status = "caution".to_string();
@@ -2881,7 +3077,7 @@ fn evaluate_milling_op(
         }
     }
 
-    let status_reason = build_status_reason(
+    let mut status_reason = build_status_reason(
         &overall_status,
         &summary_note,
         kind,
@@ -2898,6 +3094,13 @@ fn evaluate_milling_op(
         drill_torsion_pct,
         drill_torsion_status.as_deref(),
     );
+    if let (Some(spct), Some(smpa)) = (stress_utilization_pct, von_mises_stress_mpa) {
+        if spct > 125.0 || (spct > 100.0 && in_bue_zone) {
+            status_reason = Some(format!("Core stress {spct:.0}% ({smpa:.0} MPa)"));
+        } else if spct > 100.0 && status_reason.as_deref() == Some("Parameter caution") {
+            status_reason = Some(format!("Core stress {spct:.0}% ({smpa:.0} MPa)"));
+        }
+    }
 
     Some(ProcessHealthOp {
         setup_index: setup.index,
@@ -2934,6 +3137,11 @@ fn evaluate_milling_op(
         torque_load_pct: Some(round1(torque_load_pct)),
         torque_status: Some(torque_status.to_string()),
         cutting_force_n: cutting_force_n.round(),
+        peak_force_n,
+        von_mises_stress_mpa,
+        stress_utilization_pct,
+        gullet_packing_pct,
+        in_bue_zone,
         deflection_um: round1(deflection_um),
         deflection_status: deflection_status.to_string(),
         drill_torsion_pct,

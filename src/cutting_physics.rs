@@ -1416,6 +1416,27 @@ pub struct SpotDrillMechanicsReport {
     pub above_thermal_ceiling: bool,
 }
 
+/// Exact cutting-cone axial height `h_cone = (D - d_tip) / (2 * tan(theta / 2))` (mm)
+/// of a conical spot drill or chamfer cutter.
+pub fn spot_drill_cone_height_mm(
+    diameter_mm: f64,
+    point_angle_deg: f64,
+    tip_flat_dia_mm: f64,
+) -> f64 {
+    let d = diameter_mm.max(0.2);
+    let d_tip = tip_flat_dia_mm.clamp(0.0, d);
+    if point_angle_deg >= 179.9 {
+        return 0.0;
+    }
+    let half_angle_rad = (0.5 * point_angle_deg.clamp(15.0, 180.0)).to_radians();
+    let tan_half = half_angle_rad.tan();
+    if tan_half <= 1e-9 {
+        0.0
+    } else {
+        (d - d_tip) / (2.0 * tan_half)
+    }
+}
+
 /// Evaluate exact cutting-cone geometry, cylindrical margin rub, optimal web-relief spot depth for
 /// a following twist drill, and Kienzle + chisel-extrusion axial thrust `F_z` (N) and torque `M_z` (N·m).
 pub fn evaluate_spot_and_drill_mechanics(
@@ -1432,11 +1453,7 @@ pub fn evaluate_spot_and_drill_mechanics(
     let half_angle_rad = (0.5 * tool.point_angle_deg.clamp(15.0, 180.0)).to_radians();
     let tan_half = half_angle_rad.tan();
 
-    let h_cone_mm = if tool.point_angle_deg >= 179.9 || tan_half <= 1e-9 {
-        0.0
-    } else {
-        (d - d_tip) / (2.0 * tan_half)
-    };
+    let h_cone_mm = spot_drill_cone_height_mm(d, tool.point_angle_deg, d_tip);
 
     let margin_rub_excess_mm = (depth - h_cone_mm).max(0.0);
     let has_cylindrical_margin_rub = tool.is_spot_or_chamfer && margin_rub_excess_mm > 1e-6;
@@ -1677,12 +1694,37 @@ pub fn solve_safe_milling_window_with_max_rpm<F>(
 where
     F: Fn(f64) -> (f64, f64),
 {
-    const MAX_GULLET_PACKING: f64 = 0.35;
-    const SPINDLE_DUTY_FACTOR: f64 = 0.65;
+    solve_safe_milling_window_with_runout(
+        material,
+        tool,
+        worst_case_engagement,
+        max_spindle_rpm,
+        spindle_envelope_fn,
+        max_deflection_um,
+        0.0,
+        is_tsc,
+    )
+}
 
+/// Deterministic closed-loop milling parameter solver accounting for single-flute holder runout
+/// total indicator reading `tir_mm` (radial proud-tooth chip-load eccentricity `0.5 * tir_mm`,
+/// e.g. `tir_mm = 0.012` for precision ER collet chucks).
+#[allow(clippy::too_many_arguments)]
+pub fn solve_safe_milling_window_with_runout<F>(
+    material: &MaterialPhysics,
+    tool: &ToolMechanicsSpec,
+    worst_case_engagement: &EngagementState,
+    max_spindle_rpm: f64,
+    spindle_envelope_fn: F,
+    max_deflection_um: f64,
+    tir_mm: f64,
+    is_tsc: bool,
+) -> Result<SafeMillingWindow, MillingSolverError>
+where
+    F: Fn(f64) -> (f64, f64),
+{
     let d = tool.diameter_mm.max(0.2);
     let max_rpm = max_spindle_rpm.max(50.0);
-    let defl_cap_um = max_deflection_um.max(2.0);
 
     let (vc_bue_min, vc_therm_max) = material.vc_window_m_min(tool.substrate);
     let vc_at_max_rpm = PI * d * max_rpm / 1000.0;
@@ -1706,16 +1748,81 @@ where
     let rpm_hi = (1000.0 * vc_hi / (PI * d)).clamp(rpm_lo, max_rpm);
     let rpm_nom = (1000.0 * vc_nominal / (PI * d)).clamp(rpm_lo, rpm_hi);
 
-    // Build deterministic candidate RPMs (nominal first, plus spread across [rpm_lo, rpm_hi] so
-    // heavy torque/power-limited cuts can shift toward optimal spindle power knees if needed).
-    let mut candidate_rpms = [0.0_f64; 5];
-    candidate_rpms[0] = round_rpm(rpm_nom, rpm_lo, rpm_hi);
-    candidate_rpms[1] = round_rpm(0.5 * (rpm_lo + rpm_nom), rpm_lo, rpm_hi);
-    candidate_rpms[2] = round_rpm(0.5 * (rpm_nom + rpm_hi), rpm_lo, rpm_hi);
-    candidate_rpms[3] = round_rpm(rpm_lo, rpm_lo, rpm_hi);
-    candidate_rpms[4] = round_rpm(rpm_hi, rpm_lo, rpm_hi);
+    let candidate_rpms = [
+        round_rpm(rpm_nom, rpm_lo, rpm_hi),
+        round_rpm(0.5 * (rpm_lo + rpm_nom), rpm_lo, rpm_hi),
+        round_rpm(0.5 * (rpm_nom + rpm_hi), rpm_lo, rpm_hi),
+        round_rpm(rpm_lo, rpm_lo, rpm_hi),
+        round_rpm(rpm_hi, rpm_lo, rpm_hi),
+    ];
 
-    // 2. Minimum fz from work-hardening & edge-hone ploughing floor, and upper edge-strength cap.
+    solve_milling_window_candidates(
+        material,
+        tool,
+        worst_case_engagement,
+        &candidate_rpms,
+        vc_bue_min,
+        spindle_envelope_fn,
+        max_deflection_um,
+        tir_mm,
+        is_tsc,
+    )
+}
+
+/// Closed-loop axial step-down `ap` and chip-load `fz` solver at a fixed programmed `fixed_rpm`
+/// (used when spindle speed is explicitly specified by the user or step `defaults` while `step_down`
+/// and/or `feed` are `Auto`).
+#[allow(clippy::too_many_arguments)]
+pub fn solve_safe_milling_window_at_fixed_rpm(
+    material: &MaterialPhysics,
+    tool: &ToolMechanicsSpec,
+    worst_case_engagement: &EngagementState,
+    fixed_rpm: f64,
+    avail_kw: f64,
+    avail_tq: f64,
+    max_deflection_um: f64,
+    tir_mm: f64,
+    is_tsc: bool,
+) -> Result<SafeMillingWindow, MillingSolverError> {
+    let rpm = fixed_rpm.max(10.0);
+    // Allow solving safe ap/feed at an explicit user RPM even if they chose a low RPM,
+    // because evaluate_milling_mechanics automatically applies BUE force amplification!
+    solve_milling_window_candidates(
+        material,
+        tool,
+        worst_case_engagement,
+        &[rpm],
+        0.0,
+        |_| (avail_kw, avail_tq),
+        max_deflection_um,
+        tir_mm,
+        is_tsc,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_milling_window_candidates<F>(
+    material: &MaterialPhysics,
+    tool: &ToolMechanicsSpec,
+    worst_case_engagement: &EngagementState,
+    candidate_rpms: &[f64],
+    min_allowed_vc: f64,
+    spindle_envelope_fn: F,
+    max_deflection_um: f64,
+    tir_mm: f64,
+    is_tsc: bool,
+) -> Result<SafeMillingWindow, MillingSolverError>
+where
+    F: Fn(f64) -> (f64, f64),
+{
+    const MAX_GULLET_PACKING: f64 = 0.35;
+    const SPINDLE_DUTY_FACTOR: f64 = 0.65;
+
+    let d = tool.diameter_mm.max(0.2);
+    let defl_cap_um = max_deflection_um.max(2.0);
+    let runout_ecc = 0.5 * tir_mm.max(0.0);
+
+    // Minimum fz from work-hardening & edge-hone ploughing floor, and upper edge-strength cap.
     let h_min = material.min_chip_thickness_mm(tool.edge_hone_mm);
     let kappa_mean = worst_case_engagement.kappa_h_mean.max(0.05);
     let kappa_peak = worst_case_engagement.kappa_h_peak.max(0.10);
@@ -1727,27 +1834,42 @@ where
     let min_passes = ((total_depth / max_ap_flute).ceil() as u32).max(1);
     let max_passes = ((total_depth / 0.05).ceil() as u32).clamp(min_passes, 400);
 
-    let check_ceilings = |rep: &MillingMechanicsReport,
+    let eval_with_runout = |eng: &EngagementState,
+                            rpm: f64,
+                            fz: f64|
+     -> (MillingMechanicsReport, MillingMechanicsReport) {
+        let nom = evaluate_milling_mechanics(material, tool, eng, rpm, fz, is_tsc);
+        if runout_ecc > 1e-6 {
+            let proud =
+                evaluate_milling_mechanics(material, tool, eng, rpm, fz + runout_ecc, is_tsc);
+            (nom, proud)
+        } else {
+            (nom, nom)
+        }
+    };
+
+    let check_ceilings = |rep_nom: &MillingMechanicsReport,
+                          rep_proud: &MillingMechanicsReport,
                           avail_kw: f64,
                           avail_tq: f64,
                           fz: f64|
      -> Result<(), GoverningCeiling> {
-        if rep.von_mises_stress_mpa > rep.allowable_stress_mpa {
+        if rep_proud.von_mises_stress_mpa > rep_proud.allowable_stress_mpa {
             return Err(GoverningCeiling::VonMisesStress);
         }
-        if rep.deflection_um > defl_cap_um {
+        if rep_proud.deflection_um > defl_cap_um {
             return Err(GoverningCeiling::Deflection);
         }
-        if rep.gullet_packing_ratio > MAX_GULLET_PACKING {
+        if rep_nom.gullet_packing_ratio > MAX_GULLET_PACKING {
             return Err(GoverningCeiling::GulletPacking);
         }
-        if rep.peak_torque_nm > SPINDLE_DUTY_FACTOR * avail_tq {
+        if rep_proud.peak_torque_nm > SPINDLE_DUTY_FACTOR * avail_tq {
             return Err(GoverningCeiling::SpindleTorque);
         }
-        if rep.cutting_power_kw > SPINDLE_DUTY_FACTOR * avail_kw {
+        if rep_nom.cutting_power_kw > SPINDLE_DUTY_FACTOR * avail_kw {
             return Err(GoverningCeiling::SpindlePower);
         }
-        if fz > fz_edge_cap {
+        if fz + runout_ecc > fz_edge_cap && fz > fz_min + 1e-9 {
             return Err(GoverningCeiling::EdgeChipThickness);
         }
         Ok(())
@@ -1755,25 +1877,26 @@ where
 
     let mut last_blocking = GoverningCeiling::VonMisesStress;
 
-    // 3. Subdivide total_depth into integer passes until a non-empty [fz_min, fz_max] window opens.
+    // Subdivide total_depth into integer passes until a non-empty [fz_min, fz_max] window opens.
     for passes in min_passes..=max_passes {
         let cand_ap = total_depth / (passes as f64);
         let cand_eng = worst_case_engagement.with_ap(cand_ap);
 
         let mut best_for_pass: Option<SafeMillingWindow> = None;
 
-        for &rpm in &candidate_rpms {
+        for &rpm in candidate_rpms {
             let vc_check = PI * d * rpm / 1000.0;
-            if vc_check + 1e-9 < vc_bue_min {
+            if min_allowed_vc > 0.0 && vc_check + 1e-9 < min_allowed_vc {
                 continue;
             }
             let (avail_kw, avail_tq) = spindle_envelope_fn(rpm);
-            let rep_min =
-                evaluate_milling_mechanics(material, tool, &cand_eng, rpm, fz_min, is_tsc);
-            if rep_min.in_bue_zone || rep_min.below_wh_floor {
+            let (rep_min, rep_min_proud) = eval_with_runout(&cand_eng, rpm, fz_min);
+            if (min_allowed_vc > 0.0 && rep_min.in_bue_zone) || rep_min.below_wh_floor {
                 continue;
             }
-            if let Err(reason) = check_ceilings(&rep_min, avail_kw, avail_tq, fz_min) {
+            if let Err(reason) =
+                check_ceilings(&rep_min, &rep_min_proud, avail_kw, avail_tq, fz_min)
+            {
                 last_blocking = reason;
                 continue;
             }
@@ -1783,14 +1906,13 @@ where
             let mut hi = fz_edge_cap;
             let mut governing = GoverningCeiling::EdgeChipThickness;
 
-            let rep_hi = evaluate_milling_mechanics(material, tool, &cand_eng, rpm, hi, is_tsc);
-            if let Err(reason) = check_ceilings(&rep_hi, avail_kw, avail_tq, hi) {
+            let (rep_hi, rep_hi_proud) = eval_with_runout(&cand_eng, rpm, hi);
+            if let Err(reason) = check_ceilings(&rep_hi, &rep_hi_proud, avail_kw, avail_tq, hi) {
                 governing = reason;
                 for _ in 0..28 {
                     let mid = 0.5 * (lo + hi);
-                    let rep_mid =
-                        evaluate_milling_mechanics(material, tool, &cand_eng, rpm, mid, is_tsc);
-                    match check_ceilings(&rep_mid, avail_kw, avail_tq, mid) {
+                    let (rep_mid, rep_mid_proud) = eval_with_runout(&cand_eng, rpm, mid);
+                    match check_ceilings(&rep_mid, &rep_mid_proud, avail_kw, avail_tq, mid) {
                         Ok(()) => lo = mid,
                         Err(r) => {
                             governing = r;
@@ -1803,12 +1925,9 @@ where
             }
 
             let fz_max = lo;
-            // Place operating fz at 60% of [fz_min, fz_max] so both work-hardening floor and
-            // structural/deflection ceiling retain deterministic margin.
             let mut safe_fz = fz_min + 0.60 * (fz_max - fz_min);
-            let mut final_rep =
-                evaluate_milling_mechanics(material, tool, &cand_eng, rpm, safe_fz, is_tsc);
-            if check_ceilings(&final_rep, avail_kw, avail_tq, safe_fz).is_err() {
+            let (mut final_rep, final_proud) = eval_with_runout(&cand_eng, rpm, safe_fz);
+            if check_ceilings(&final_rep, &final_proud, avail_kw, avail_tq, safe_fz).is_err() {
                 safe_fz = fz_min;
                 final_rep = rep_min;
             }
@@ -1828,11 +1947,15 @@ where
                 mechanics: final_rep,
             };
 
-            // Prefer nominal surface speed first unless another candidate RPM yields >18% higher feed.
             match best_for_pass {
                 None => best_for_pass = Some(candidate),
                 Some(prev) => {
-                    if candidate.safe_feed_mm_min > prev.safe_feed_mm_min * 1.18 {
+                    // `candidate_rpms[0]` is the thermally balanced nominal surface speed for the
+                    // actual engagement wrap and coolant mode; only switch to an alternate RPM
+                    // candidate if moving out of a spindle torque/power bottleneck meaningfully
+                    // widens the safe chip-load (`safe_fz_mm`), never merely because higher RPM
+                    // inflates `mm/min` at the expense of excessive thermal surface speed.
+                    if candidate.safe_fz_mm > prev.safe_fz_mm * 1.15 {
                         best_for_pass = Some(candidate);
                     }
                 }

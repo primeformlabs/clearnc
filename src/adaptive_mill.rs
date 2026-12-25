@@ -1408,6 +1408,7 @@ fn detect_narrow_troch_slot(
     if (det.abs() - 1.0).abs() >= 0.02 {
         return None;
     }
+    let min_peel_r = (0.35 * tdia * 0.5).max(0.4);
     cont.items.iter().rev().find_map(|it| match it.kind.as_str() {
         "rect" => {
             let (cx, cy) = tuple_xy(it.fields.get("center")).unwrap_or((0.0, 0.0));
@@ -1421,7 +1422,7 @@ fn detect_narrow_troch_slot(
             if cr >= short_h * 0.85
                 && short_h * 2.0 <= tdia * 3.0
                 && long_h >= short_h * 2.0
-                && r_peel >= 0.4
+                && r_peel >= min_peel_r
                 && half_c > 0.5
             {
                 let (ux, uy) = if hy >= hx { (0.0, 1.0) } else { (1.0, 0.0) };
@@ -1447,7 +1448,7 @@ fn detect_narrow_troch_slot(
             let dy = p2.1 - p1.1;
             let len = dx.hypot(dy);
             let r_peel = rad - eff_inset;
-            if width <= tdia * 3.0 && len >= width && r_peel >= 0.4 && len > 1.0 {
+            if width <= tdia * 3.0 && len >= width && r_peel >= min_peel_r && len > 1.0 {
                 Some(TrochSlotSpec {
                     cx: (p1.0 + p2.0) * 0.5,
                     cy: (p1.1 + p2.1) * 0.5,
@@ -1515,6 +1516,247 @@ pub(crate) fn is_geom_open_pocket(
     })
 }
 
+/// Compute the minimum cross-sectional width (mm) of a 2D pocket contour under `tf`.
+pub fn pocket_min_width_mm(cont: &EvaluatedContour, tf: &Transform2D) -> Option<f64> {
+    let scale = (tf.a * tf.d - tf.b * tf.c).abs().sqrt().max(1.0);
+    if let Some(prim_w) = cont.items.iter().rev().find_map(|it| match it.kind.as_str() {
+        "rect" => tuple_xy(it.fields.get("size")).map(|(w, h)| w.abs().min(h.abs()) * scale),
+        "circle" => q_opt(it.fields.get("dia"))
+            .or_else(|| q_opt(it.fields.get("rad")).map(|r| r * 2.0))
+            .map(|d| d.abs() * scale),
+        "slot" => q_opt(it.fields.get("width")).map(|w| w.abs() * scale),
+        "polygon" => q_opt(it.fields.get("width"))
+            .or_else(|| q_opt(it.fields.get("across_flats")))
+            .map(|w| w.abs() * scale),
+        _ => None,
+    }) {
+        if prim_w > 0.1 {
+            return Some(prim_w);
+        }
+    }
+
+    let poly = contour_to_polygon(cont)?;
+    if poly.len() < 3 {
+        return None;
+    }
+    let wpts: Vec<(f64, f64)> = poly.into_iter().map(|(x, y)| tf.apply_xy(x, y)).collect();
+    let (bx0, bx1, by0, by1) = polygon_bounds(&wpts)?;
+    let mut min_span = (bx1 - bx0).min(by1 - by0);
+    let n = wpts.len();
+    for i in 0..n {
+        let p0 = wpts[i];
+        let p1 = wpts[(i + 1) % n];
+        let dx = p1.0 - p0.0;
+        let dy = p1.1 - p0.1;
+        let len = dx.hypot(dy);
+        if len <= 1e-4 {
+            continue;
+        }
+        let nx = -dy / len;
+        let ny = dx / len;
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+        for &(px, py) in &wpts {
+            let proj = px * nx + py * ny;
+            lo = lo.min(proj);
+            hi = hi.max(proj);
+        }
+        let span = hi - lo;
+        if span > 0.1 {
+            min_span = min_span.min(span);
+        }
+    }
+    (min_span > 0.1).then_some(min_span)
+}
+
+fn polygon_unsigned_area_mm2(pts: &[(f64, f64)]) -> f64 {
+    if pts.len() < 3 {
+        return 0.0;
+    }
+    let mut acc = 0.0;
+    for i in 0..pts.len() {
+        let (x0, y0) = pts[i];
+        let (x1, y1) = pts[(i + 1) % pts.len()];
+        acc += x0 * y1 - x1 * y0;
+    }
+    0.5 * acc.abs()
+}
+
+fn extract_hole_points_simple(prog: &ExpandedProgram, op: &ExpandedOp) -> Vec<(f64, f64)> {
+    let mut raw = Vec::new();
+    let push_val = |v: &EvalVal, out: &mut Vec<(f64, f64)>| match v {
+        EvalVal::Tuple(t) if t.len() >= 2 => {
+            if let (Some(qx), Some(qy)) = (t[0].as_qty(), t[1].as_qty()) {
+                out.push((qx.value, qy.value));
+            }
+        }
+        EvalVal::List(items) => {
+            for it in items {
+                if let EvalVal::Tuple(t) = it {
+                    if t.len() >= 2 {
+                        if let (Some(qx), Some(qy)) = (t[0].as_qty(), t[1].as_qty()) {
+                            out.push((qx.value, qy.value));
+                        }
+                    }
+                }
+            }
+        }
+        EvalVal::Ident(name) | EvalVal::Str(name) => {
+            if let Some(pts) = prog.points.get(name.as_str()) {
+                out.extend(pts.iter().copied());
+            }
+        }
+        _ => {}
+    };
+    if let Some(at) = op.fields.get("at") {
+        push_val(at, &mut raw);
+    }
+    raw.into_iter()
+        .map(|(x, y)| op.transform.apply_xy(x, y))
+        .collect()
+}
+
+/// Return `true` whenever a closed `pocket` geometrically engages the dead-ahead cutter apex
+/// (`theta = 90 deg`, peak `ae ~ tdia`, `RCT = 1.0`):
+/// 1. Inscribed lateral peel clearance `r_peel < 0.35 * tool_rad`
+///    (`pocket_min_width < 1.35 * tdia + 2 * leave_wall`), where longitudinal spine extension or
+///    end-cap rounding buries the dead-ahead apex across `ae_peak ~ D`.
+/// 2. `entry: plunge` into solid un-piloted stock, or into tight/partial pilot hole(s) leaving
+///    uncovered pocket footprint where the cutter must break out and slot full-width.
+pub fn pocket_incurs_full_slot_apex(
+    prog: &ExpandedProgram,
+    setup: Option<&ExpandedSetup>,
+    op: &ExpandedOp,
+    tdia: f64,
+) -> bool {
+    if op.kind != "pocket" || tdia <= 0.5 {
+        return false;
+    }
+    let Some(bname) = op
+        .fields
+        .get("boundary")
+        .or_else(|| op.fields.get("contour"))
+        .and_then(EvalVal::as_str)
+    else {
+        return false;
+    };
+    let Some(cont) = prog.contours.get(bname) else {
+        return false;
+    };
+
+    let owning_setup = setup.or_else(|| {
+        prog.setups.iter().find(|s| {
+            s.steps.iter().any(|st| {
+                st.ops.iter().any(|o| {
+                    o.kind == "pocket"
+                        && o.span.line == op.span.line
+                        && o.fields
+                            .get("boundary")
+                            .or_else(|| o.fields.get("contour"))
+                            .and_then(EvalVal::as_str)
+                            == Some(bname)
+                })
+            })
+        })
+    });
+
+    if let Some(st) = owning_setup {
+        if is_geom_open_pocket(prog, st, op, tdia) {
+            return false;
+        }
+    }
+
+    let leave_w = q_or(op.fields.get("leave_wall"), 0.0);
+    let tool_rad = 0.5 * tdia;
+    let eff_inset = if contour_is_pre_offset(cont) {
+        0.0
+    } else {
+        tool_rad + leave_w
+    };
+
+    // 1. Narrow pocket / slot check: r_peel < 0.35 * tool_rad (min_span < 1.35 * tdia + 2 * leave_wall)
+    if let Some(min_span) = pocket_min_width_mm(cont, &op.transform) {
+        let r_peel = 0.5 * min_span - eff_inset;
+        if r_peel < 0.35 * tool_rad - 1e-6 {
+            return true;
+        }
+    }
+
+    // 2. `entry: plunge` into un-piloted stock or tight/partial pilot hole(s) leaving uncovered slot length
+    let is_plunge_entry = op
+        .fields
+        .get("entry")
+        .and_then(EvalVal::as_str)
+        .is_some_and(|e| e.eq_ignore_ascii_case("plunge"));
+    if is_plunge_entry {
+        let Some(st) = owning_setup else {
+            return true;
+        };
+        let Some(poly_local) = contour_to_polygon(cont) else {
+            return true;
+        };
+        let wpoly: Vec<(f64, f64)> = poly_local
+            .into_iter()
+            .map(|(x, y)| op.transform.apply_xy(x, y))
+            .collect();
+        let pocket_area = polygon_unsigned_area_mm2(&wpoly).max(1.0);
+
+        let wp_key = op.work_plane.as_ref().map(|w| w.name.as_str());
+        let mut max_pilot_dia = 0.0_f64;
+        let mut covered_area = 0.0_f64;
+
+        'scan: for step in &st.steps {
+            for cand in &step.ops {
+                if cand.kind == "pocket"
+                    && cand.span.line == op.span.line
+                    && cand
+                        .fields
+                        .get("boundary")
+                        .or_else(|| cand.fields.get("contour"))
+                        .and_then(EvalVal::as_str)
+                        == Some(bname)
+                {
+                    break 'scan;
+                }
+                let cand_wp = cand.work_plane.as_ref().map(|w| w.name.as_str());
+                if cand_wp != wp_key {
+                    continue;
+                }
+                if !matches!(cand.kind.as_str(), "drill" | "bore" | "circle_mill") {
+                    continue;
+                }
+                let pdia = q_opt(cand.fields.get("dia"))
+                    .or_else(|| {
+                        cand.fields
+                            .get("tool")
+                            .and_then(EvalVal::as_str)
+                            .and_then(|tn| prog.tools.get(tn))
+                            .and_then(|tm| q_opt(tm.get("dia")))
+                    })
+                    .unwrap_or(0.0);
+                if pdia < tdia * 0.5 {
+                    continue;
+                }
+                for pt in extract_hole_points_simple(prog, cand) {
+                    if point_inside_polygon(pt, &wpoly) {
+                        max_pilot_dia = max_pilot_dia.max(pdia);
+                        covered_area += std::f64::consts::PI * 0.25 * pdia * pdia;
+                    }
+                }
+            }
+        }
+
+        if max_pilot_dia <= 0.0 {
+            return true;
+        }
+        if covered_area < 0.78 * pocket_area && max_pilot_dia < tdia + 0.50 {
+            return true;
+        }
+    }
+
+    false
+}
+
 pub fn effective_pocket_ae_mm(
     prog: &ExpandedProgram,
     setup: Option<&ExpandedSetup>,
@@ -1522,6 +1764,9 @@ pub fn effective_pocket_ae_mm(
     tdia: f64,
 ) -> Option<f64> {
     if op.kind != "pocket" || tdia <= 0.5 {
+        return None;
+    }
+    if pocket_incurs_full_slot_apex(prog, setup, op, tdia) {
         return None;
     }
     let strategy = parse_pocket_strategy(op.fields.get("strategy")).unwrap_or(PocketStrategy::Auto);
@@ -1686,12 +1931,17 @@ pub(crate) fn resolve_adaptive_config(
 
     // Radial chip-thinning (RCT): default true on adaptive/hem or auto-adaptive <= 20% D;
     // opt-in via `chip_thinning: true` on other modes; `chip_thinning: false` disables.
-    let default_rct = strategy.is_explicit_adaptive() || auto_low_ae_wh;
-    let chip_thinning = op
-        .fields
-        .get("chip_thinning")
-        .and_then(EvalVal::as_bool)
-        .unwrap_or(default_rct);
+    // Cancel bogus RCT whenever narrow-pocket / partial-pilot spine peeling engages the
+    // dead-ahead cutter apex (`EngagementState::full_slot(tdia, 1.0).kappa_h_peak == 1.0`).
+    let full_slot_apex = !is_open && pocket_incurs_full_slot_apex(prog, None, op, tdia);
+    let default_rct = !full_slot_apex && (strategy.is_explicit_adaptive() || auto_low_ae_wh);
+    let chip_thinning = !full_slot_apex
+        && effective_ae_mm < tdia * 0.5 - 1e-6
+        && op
+            .fields
+            .get("chip_thinning")
+            .and_then(EvalVal::as_bool)
+            .unwrap_or(default_rct);
 
     let rct_factor = if chip_thinning {
         compute_rct_factor(effective_ae_mm, tdia)

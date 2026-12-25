@@ -2462,6 +2462,9 @@ function computeLivePreview(op, draft) {
   let predDeflUm = op.deflection_um;
   let predMrr = op.mrr_cm3_min;
   let predCycleS = op.est_cycle_s;
+  let predStressPct = typeof op.stress_utilization_pct === 'number' ? op.stress_utilization_pct : null;
+  let predStressMpa = typeof op.von_mises_stress_mpa === 'number' ? op.von_mises_stress_mpa : null;
+  let predPeakForceN = typeof op.peak_force_n === 'number' ? op.peak_force_n : null;
 
   if (op.is_milling) {
     // Milling: P ∝ ap * Vf; F ∝ P / Vc ∝ ap * (Vf / RPM) = ap * fz; Time ∝ (1/ap_passes) * (1/Vf)
@@ -2469,6 +2472,9 @@ function computeLivePreview(op, draft) {
     predLoadPct = op.spindle_load_pct * docRatio * feedRatio;
     predDeflUm = op.deflection_um * docRatio * fzRatio;
     predMrr = op.mrr_cm3_min * docRatio * feedRatio;
+    if (predStressPct !== null) predStressPct = predStressPct * docRatio * Math.pow(Math.max(fzRatio, 0), 0.78);
+    if (predStressMpa !== null) predStressMpa = predStressMpa * docRatio * Math.pow(Math.max(fzRatio, 0), 0.78);
+    if (predPeakForceN !== null) predPeakForceN = predPeakForceN * docRatio * Math.pow(Math.max(fzRatio, 0), 0.78);
     // Cut time scales inversely with Vf and (for stepped roughing) inversely with stepdown
     const cutShare = 0.78;
     const rapidShare = 1 - cutShare;
@@ -2506,7 +2512,8 @@ function computeLivePreview(op, draft) {
     feedStatus === 'risk' ||
     docStatus === 'risk' ||
     predLoadPct > 90 ||
-    predDeflUm > deflRisk
+    predDeflUm > deflRisk ||
+    (predStressPct !== null && predStressPct > 125)
   ) {
     overall = 'risk';
   } else if (
@@ -2514,7 +2521,8 @@ function computeLivePreview(op, draft) {
     feedStatus !== 'optimal' ||
     docStatus !== 'optimal' ||
     predLoadPct > 70 ||
-    predDeflUm > deflWarn
+    predDeflUm > deflWarn ||
+    (predStressPct !== null && predStressPct > 100)
   ) {
     overall = 'caution';
   }
@@ -2532,6 +2540,9 @@ function computeLivePreview(op, draft) {
     predDeflUm: Math.max(0, predDeflUm),
     predMrr: Math.max(0, predMrr),
     predCycleS: Math.max(0.5, predCycleS),
+    predStressPct: predStressPct !== null ? Math.max(0, predStressPct) : null,
+    predStressMpa: predStressMpa !== null ? Math.max(0, predStressMpa) : null,
+    predPeakForceN: predPeakForceN !== null ? Math.max(0, predPeakForceN) : null,
     predVc,
     predRpm,
     predFz,
@@ -4012,6 +4023,30 @@ export class ClearNCHealthPanel {
 
     const loadCls = prev.predLoadPct > 90 ? 'is-risk' : prev.predLoadPct > 70 ? 'is-caution' : 'is-optimal';
     const deflCls = deflectionClassFor(op, prev.predDeflUm);
+    const stressCls =
+      prev.predStressPct !== null
+        ? prev.predStressPct > 100
+          ? 'is-risk'
+          : prev.predStressPct > 85
+            ? 'is-caution'
+            : 'is-optimal'
+        : '';
+    const stressKpiHtml =
+      prev.predStressPct !== null && prev.predStressMpa !== null
+        ? `
+        <div class="ph-prev-kpi">
+          <span class="ph-prev-lbl">Core Stress</span>
+          <span class="ph-prev-val ${stressCls}" data-prev="stress">${prev.predStressPct.toFixed(0)}% limit (${Math.round(prev.predStressMpa)} MPa)</span>
+        </div>`
+        : '';
+    const forceKpiHtml =
+      prev.predPeakForceN !== null
+        ? `
+        <div class="ph-prev-kpi">
+          <span class="ph-prev-lbl">Peak Force (N)</span>
+          <span class="ph-prev-val" data-prev="force">${Math.round(prev.predPeakForceN)} N</span>
+        </div>`
+        : '';
 
     return `
       <div class="ph-preview-strip" data-el="live-preview">
@@ -4022,7 +4057,7 @@ export class ClearNCHealthPanel {
         <div class="ph-prev-kpi">
           <span class="ph-prev-lbl">Deflection</span>
           <span class="ph-prev-val ${deflCls}" data-prev="defl">${prev.predDeflUm.toFixed(1)} µm</span>
-        </div>
+        </div>${stressKpiHtml}${forceKpiHtml}
         <div class="ph-prev-kpi">
           <span class="ph-prev-lbl">MRR</span>
           <span class="ph-prev-val" data-prev="mrr">${prev.predMrr.toFixed(1)} cm³/min</span>
@@ -4740,6 +4775,21 @@ export class ClearNCHealthPanel {
     const stCls = `is-${normStatus}`;
     const loadChipCls = op.spindle_load_pct > 90 ? 'is-risk' : op.spindle_load_pct > 70 ? 'is-caution' : 'is-optimal';
     const deflChipCls = op.deflection_status ? `is-${op.deflection_status}` : deflectionClassFor(op, op.deflection_um);
+    const hasCoreStress = typeof op.stress_utilization_pct === 'number' && typeof op.von_mises_stress_mpa === 'number';
+    const stressChipCls = hasCoreStress
+      ? op.stress_utilization_pct > 100
+        ? 'is-risk'
+        : op.stress_utilization_pct > 85
+          ? 'is-caution'
+          : 'is-optimal'
+      : '';
+    const stressChipHtml = hasCoreStress
+      ? `<span class="ph-chip ${stressChipCls}" title="Core Stress: ${Math.round(op.von_mises_stress_mpa)} MPa (${op.stress_utilization_pct.toFixed(0)}% limit)">${op.stress_utilization_pct.toFixed(0)}% limit · ${Math.round(op.von_mises_stress_mpa)} MPa</span>`
+      : '';
+    const forceChipHtml =
+      typeof op.peak_force_n === 'number' && op.peak_force_n > 0
+        ? `<span class="ph-chip" title="Peak Force (N)">${Math.round(op.peak_force_n)} N</span>`
+        : '';
     const reasonText = op._statusReason || getOperationStatusReason(op);
     const opCode = op.opCode || formatOpCode(op.setup_index || 1, op.step_index || 1, op.opSeqInStep || op.op_index || 1);
     const kindLabel = (op.op_kind || 'op').replace(/_/g, ' ');
@@ -4781,6 +4831,8 @@ export class ClearNCHealthPanel {
           <div class="ph-op-metrics">
             <span class="ph-chip ${loadChipCls}" title="Spindle Load">${op.spindle_load_pct.toFixed(0)}% load</span>
             <span class="ph-chip ${deflChipCls}" title="Predicted Deflection">${op.deflection_um.toFixed(1)} µm</span>
+            ${stressChipHtml}
+            ${forceChipHtml}
             <span class="ph-chip" title="Estimated Operation Time">${escapeHtml(fmtTime(op.est_cycle_s))}</span>
             <span class="ph-chevron">${isSel ? '▾' : '▸'}</span>
           </div>
