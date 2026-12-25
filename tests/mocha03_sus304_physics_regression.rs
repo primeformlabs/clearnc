@@ -23,8 +23,16 @@ const MOCHA03_V2_OP1_BASE: &str = include_str!("../mocha03_v2_op1_base_a_g54.cnc
 
 #[test]
 fn mocha03_v2_op1_spot_drill_3mm_rejected_with_cnc_m16_before_gcode_emission() {
+    let broken_src = if MOCHA03_V2_OP1_BASE.contains("depth: 3.0mm") {
+        MOCHA03_V2_OP1_BASE.to_string()
+    } else {
+        MOCHA03_V2_OP1_BASE.replace(
+            "spot_drill { tool: spot_6,   at: base_slot_pilots, z_top: 0mm }",
+            "spot_drill { tool: spot_6,   at: base_slot_pilots, z_top: 0mm, depth: 3.0mm }",
+        )
+    };
     let res = compile_program_full(
-        MOCHA03_V2_OP1_BASE,
+        &broken_src,
         Some("mitsubishi_m80"),
         None,
         Some(1271),
@@ -200,13 +208,18 @@ setup "Op 1" (axis: +Z) {
 fn mocha03_v2_op1_auto_spot_and_auto_slot8_compile_clean_with_safe_subdivided_passes_and_zero_bogus_rct() {
     // Take MOCHA03_v2_Op1, switch `spot_6` depth from `3.0mm` to `Auto` (omitted), and let `slot_8`
     // run on `Auto` (both with step default `speed: 2200 rpm` and with 100% Auto speed).
-    let auto_with_step_rpm = MOCHA03_V2_OP1_BASE.replace(
-        "spot_drill { tool: spot_6,   at: base_slot_pilots, z_top: 0mm, depth: 3.0mm }",
-        "spot_drill { tool: spot_6,   at: base_slot_pilots, z_top: 0mm }",
-    );
-    let auto_full = auto_with_step_rpm.replace(
-        "defaults { tool: slot_8, z_top: 0mm, z_bottom: -slot_d, speed: 2200 rpm }",
+    let auto_full = MOCHA03_V2_OP1_BASE
+        .replace(
+            "spot_drill { tool: spot_6,   at: base_slot_pilots, z_top: 0mm, depth: 3.0mm }",
+            "spot_drill { tool: spot_6,   at: base_slot_pilots, z_top: 0mm }",
+        )
+        .replace(
+            "defaults { tool: slot_8, z_top: 0mm, z_bottom: -slot_d, speed: 2200 rpm }",
+            "defaults { tool: slot_8, z_top: 0mm, z_bottom: -slot_d }",
+        );
+    let auto_with_step_rpm = auto_full.replace(
         "defaults { tool: slot_8, z_top: 0mm, z_bottom: -slot_d }",
+        "defaults { tool: slot_8, z_top: 0mm, z_bottom: -slot_d, speed: 2200 rpm }",
     );
 
     for (label, src) in [
