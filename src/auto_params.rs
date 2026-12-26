@@ -1598,7 +1598,7 @@ pub fn apply_milling_auto_params(
                     //   low-ae HEM so stainless tools never sit at 95–100% of allowable flute-root stress).
                     let mut physics_feed_ceiling: Option<(f64, f64)> = None;
                     if is_solid_em
-                        && (!is_low_ae_hem || env.work_hardening)
+                        && (!is_low_ae_hem || (env.work_hardening && kind == "pocket" && !is_open_pocket))
                         && !matches!(kind.as_str(), "chamfer" | "edge_break" | "engrave" | "thread_mill")
                     {
                         const ER_COLLET_TIR_MM: f64 = 0.012;

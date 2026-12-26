@@ -3355,10 +3355,9 @@ fn build_mill_override_envelope(
             break;
         }
     }
-    let mut feed_max_pct: u32 = feed_min_pct;
-    for pct in (50u32..=150).step_by(5) {
+    let feed_pct_ok = |pct: u32| -> bool {
         let scale = pct as f64 / 100.0;
-        let ok = if let Some((mp, ts, eng, eff_vf)) = mill_phys_ctx {
+        if let Some((mp, ts, eng, eff_vf)) = mill_phys_ctx {
             let rep = crate::cutting_physics::evaluate_milling_mechanics_at_feed(
                 mp,
                 ts,
@@ -3383,10 +3382,24 @@ fn build_mill_override_envelope(
                 scaled_f <= feed_gauge.opt_max * 1.15
             };
             tq_ok && drill_ok && cap_ok
-        };
-        if ok {
-            feed_max_pct = pct;
         }
+    };
+    // Binary search on 5% grid [10..=30] -> [50%..=150%] (monotonically decreasing pass with pct)
+    let mut lo_f: u32 = 10;
+    let mut hi_f: u32 = 30;
+    let mut feed_max_pct: u32 = feed_min_pct;
+    if feed_pct_ok(150) {
+        feed_max_pct = 150;
+    } else if feed_pct_ok(50) {
+        while lo_f < hi_f {
+            let mid = (lo_f + hi_f + 1) / 2;
+            if feed_pct_ok(mid * 5) {
+                lo_f = mid;
+            } else {
+                hi_f = mid - 1;
+            }
+        }
+        feed_max_pct = lo_f * 5;
     }
     feed_max_pct = feed_max_pct.max(feed_min_pct);
     let feed_safer_pct = if feed_max_pct < 100 {
@@ -3396,21 +3409,22 @@ fn build_mill_override_envelope(
         mid.clamp(feed_min_pct, 90)
     };
 
-    // 2. Spindle Override Sweep (50..=120% in 5% steps at Feed = 100%)
-    let mut spindle_min_pct: u32 = 100;
-    for pct in (50u32..=100).step_by(5) {
+    // 2. Spindle Override Sweep via binary search on 5% grid [10..=20] -> [50%..=100%]
+    let spindle_min_ok = |pct: u32| -> bool {
         let scale = pct as f64 / 100.0;
         let rpm_s = actual_rpm * scale;
         let vc_s = actual_vc * scale;
         let fz_s = base_fz / scale.max(0.1);
         let bue_ok = bue_floor_vc.map_or(true, |bue| vc_s >= bue - 0.1);
-        let ok = if let Some((mp, ts, eng, eff_vf)) = mill_phys_ctx {
+        if !bue_ok {
+            return false;
+        }
+        if let Some((mp, ts, eng, eff_vf)) = mill_phys_ctx {
             let rep = crate::cutting_physics::evaluate_milling_mechanics_at_feed(
                 mp, ts, eng, rpm_s, *eff_vf, is_tsc,
             );
             let (akw, atq) = spindle_curve.available_at_rpm(rpm_s);
-            bue_ok
-                && !rep.in_bue_zone
+            !rep.in_bue_zone
                 && rep.stress_utilization_pct <= 100.0
                 && rep.gullet_packing_ratio <= 0.35
                 && rep.peak_torque_nm <= 0.85 * atq
@@ -3420,12 +3434,22 @@ fn build_mill_override_envelope(
             let fz_ok = fz_s <= fz_opt_max * 1.15;
             let force_scale = (1.0 / scale.max(0.1)).powf((1.0 - mat_phys.mc_exponent).clamp(0.5, 1.0));
             let tq_ok = torque_load_pct * force_scale <= 85.0;
-            bue_ok && vc_s >= vc_floor - 0.1 && fz_ok && tq_ok
-        };
-        if ok {
-            spindle_min_pct = pct;
-            break;
+            vc_s >= vc_floor - 0.1 && fz_ok && tq_ok
         }
+    };
+    let mut spindle_min_pct: u32 = 100;
+    if spindle_min_ok(100) {
+        let mut lo_s: u32 = 10;
+        let mut hi_s: u32 = 20;
+        while lo_s < hi_s {
+            let mid = (lo_s + hi_s) / 2;
+            if spindle_min_ok(mid * 5) {
+                hi_s = mid;
+            } else {
+                lo_s = mid + 1;
+            }
+        }
+        spindle_min_pct = lo_s * 5;
     }
 
     let mut spindle_max_pct: u32 = 100;
