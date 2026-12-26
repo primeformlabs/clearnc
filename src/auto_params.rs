@@ -204,8 +204,30 @@ pub fn apply_milling_auto_params(
 
     let mech = turning_geom::material_mechanics(&prog.material);
     let env = turning_geom::material_cutting_envelope(&prog.material);
+    let fallback_machine = if machine.is_none() {
+        crate::machines::resolve_machine(crate::machines::default_machine_id(&prog.flavor))
+    } else {
+        None
+    };
+    let eff_machine = machine.or(fallback_machine.as_ref());
+    let has_dsl_power_override = prog.machine.contains_key("spindle_power_kw");
     let machine_power_kw = q_val(prog.machine.get("spindle_power_kw"), &[Dimension::Count])
-        .unwrap_or_else(|| machine.map(|m| m.rated_spindle_power_kw()).unwrap_or(15.0));
+        .unwrap_or_else(|| eff_machine.map(|m| m.rated_spindle_power_kw()).unwrap_or(15.0));
+    let avail_spindle_at_rpm = |rpm: f64| -> (f64, f64) {
+        if !has_dsl_power_override {
+            if let Some(m) = eff_machine {
+                return m.available_spindle_envelope(rpm);
+            }
+        }
+        let base_rpm = eff_machine.map_or(1800.0, |m| m.spindle_base_rpm()).max(100.0);
+        let max_tq = 9549.3 * machine_power_kw / base_rpm;
+        let r = rpm.max(1.0);
+        if r <= base_rpm {
+            ((max_tq * r / 9549.3).min(machine_power_kw), max_tq)
+        } else {
+            (machine_power_kw, 9549.3 * machine_power_kw / r)
+        }
+    };
     let machine_max_rpm = machine
         .map(|m| m.kinematics.max_spindle_rpm as f64)
         .filter(|&r| r > 100.0)
@@ -256,6 +278,16 @@ pub fn apply_milling_auto_params(
                 // for secondary optional fields (`step_over`, `entry`, `lead_in`, `peck`, `coolant`)
                 // so golden controller regressions have 0 byte drift and legacy validation tests
                 // (e.g. non-center-cutting plunge rejection) remain 100% intact.
+                if kind == "spot_drill"
+                    && op
+                        .fields
+                        .get("depth")
+                        .and_then(EvalVal::as_str)
+                        .is_some_and(|s| s.eq_ignore_ascii_case("auto"))
+                {
+                    op.fields.remove("depth");
+                }
+
                 let has_speed = op.fields.contains_key("speed");
                 let has_feed = op.fields.contains_key("feed");
                 let has_step_down = op.fields.contains_key("step_down");
@@ -291,6 +323,8 @@ pub fn apply_milling_auto_params(
 
                 let wants_auto_secondary = if is_pitch_locked {
                     !has_speed
+                } else if kind == "spot_drill" {
+                    !has_speed || !has_feed || !has_z_bottom
                 } else if is_hole_op || kind == "thread_mill" || matches!(kind.as_str(), "chamfer" | "edge_break") {
                     !has_speed || !has_feed
                 } else if kind == "face_mill" {
@@ -490,7 +524,7 @@ pub fn apply_milling_auto_params(
                 };
 
                 let machine_supports_tsc =
-                    machine.map_or(true, |m| m.options.tsc_on_mcode.is_some());
+                    eff_machine.is_some_and(|m| m.options.tsc_on_mcode.is_some());
                 let is_udrill = process_health::tool_is_udrill(tool_map);
 
                 // -----------------------------------------------------------------
@@ -501,7 +535,9 @@ pub fn apply_milling_auto_params(
                         .get("coolant_type")
                         .and_then(EvalVal::as_str)
                         .unwrap_or("");
-                    let chosen_coolant = if matches!(tool_cool, "tsc" | "through_spindle") {
+                    let chosen_coolant = if matches!(tool_cool, "tsc" | "through_spindle")
+                        && machine_supports_tsc
+                    {
                         "through_spindle"
                     } else if is_udrill
                         && machine_supports_tsc
@@ -526,7 +562,8 @@ pub fn apply_milling_auto_params(
                     });
                 }
 
-                let is_tsc = process_health::is_tsc_coolant(op, Some(tool_map));
+                let is_tsc =
+                    machine_supports_tsc && process_health::is_tsc_coolant(op, Some(tool_map));
                 let substrate = process_health::tool_substrate_class(tool_map);
                 let is_hss = matches!(substrate, "hss" | "hss_oxide" | "hss_co");
                 let tool_type = tool_map
@@ -545,6 +582,78 @@ pub fn apply_milling_auto_params(
                 } else {
                     tdia
                 };
+
+                // Auto-derive safe `spot_drill` depth within physical cutting cone (`<= 0.88 * h_cone`)
+                // and sized to relieve the chisel web of any following twist drill!
+                if kind == "spot_drill"
+                    && !op.fields.contains_key("depth")
+                    && !op.fields.contains_key("z_bottom")
+                {
+                    let mat_phys = crate::cutting_physics::MaterialPhysics::lookup(
+                        &material,
+                        prog_snapshot.hardness_hb,
+                    );
+                    let spot_sub = resolve_physics_tool_substrate(tool_map);
+                    let spot_ang = q_val(tool_map.get("angle"), &[Dimension::Angle])
+                        .unwrap_or(if tool_type == "center_drill" { 60.0 } else { 90.0 });
+                    let spot_tip = q_val(
+                        tool_map.get("tip_dia"),
+                        &[Dimension::Length, Dimension::Diameter],
+                    )
+                    .or_else(|| {
+                        q_val(
+                            tool_map.get("tip_rad"),
+                            &[Dimension::Length, Dimension::Radius],
+                        )
+                        .map(|r| 2.0 * r)
+                    })
+                    .unwrap_or(0.0);
+                    let spot_spec = crate::cutting_physics::AxialDrillSpec::spot_drill(
+                        tdia, spot_ang, spot_sub,
+                    )
+                    .with_tip_flat_dia(spot_tip);
+                    let next_drill_dia = find_following_drill_dia_mm(
+                        &prog_snapshot,
+                        setup_snapshot,
+                        step_idx,
+                        op_idx,
+                        op,
+                    );
+                    let spot_rep = crate::cutting_physics::evaluate_spot_and_drill_mechanics(
+                        &mat_phys,
+                        &spot_spec,
+                        0.5,
+                        1500.0,
+                        0.04,
+                        next_drill_dia,
+                    );
+                    let safe_ceil = spot_rep.safe_cone_depth_ceiling_mm.max(0.20);
+                    let raw_dep = spot_rep
+                        .optimal_spot_depth_mm
+                        .unwrap_or_else(|| (0.60 * spot_rep.h_cone_mm).max(0.25));
+                    let auto_dep = round2(raw_dep.clamp(0.20_f64.min(safe_ceil), safe_ceil));
+                    op.fields
+                        .insert("depth".into(), EvalVal::Qty(Quantity::mm(auto_dep)));
+                    let reason = if let (Some(dd), Some(mouth)) =
+                        (next_drill_dia, spot_rep.optimal_spot_mouth_dia_mm)
+                    {
+                        format!(
+                            "Ø{mouth:.2}mm web-relief dimple for Ø{dd:.1}mm drill (<= {:.2}mm cone ceiling of Ø{tdia:.1}×{spot_ang:.0}°)",
+                            spot_rep.safe_cone_depth_ceiling_mm
+                        )
+                    } else {
+                        format!(
+                            "safe spot cone plunge (<= {:.2}mm ceiling of h_cone={:.2}mm)",
+                            spot_rep.safe_cone_depth_ceiling_mm, spot_rep.h_cone_mm
+                        )
+                    };
+                    fields_log.push(AutoDerivedField {
+                        field: "depth".into(),
+                        value: format!("{}mm", fmt_trim(auto_dep)),
+                        reason,
+                    });
+                    tokens.push(format!("D{}", fmt_trim(auto_dep)));
+                }
 
                 // Pre-compute axial cut span and tool L/D stickout so radial step_over can
                 // auto-select HEM low-ae on deep / long-reach / open work-hardening pockets.
@@ -600,12 +709,21 @@ pub fn apply_milling_auto_params(
                     crate::adaptive_mill::PocketStrategy::Auto
                 };
                 let explicit_adaptive = pocket_strategy.is_explicit_low_ae();
+                let pocket_full_slot_apex = kind == "pocket"
+                    && crate::adaptive_mill::pocket_incurs_full_slot_apex(
+                        &prog_snapshot,
+                        setup_snapshot,
+                        op,
+                        tdia,
+                    );
                 let is_narrow_wh_troch_slot = kind == "pocket"
                     && env.work_hardening
+                    && !pocket_full_slot_apex
                     && is_narrow_trochoidal_slot_eligible(op, &contours, tdia);
                 let is_wh_hem_pocket = kind == "pocket"
                     && is_solid_em
                     && env.work_hardening
+                    && !pocket_full_slot_apex
                     && pocket_strategy == crate::adaptive_mill::PocketStrategy::Auto
                     && (is_open_pocket
                         || cut_span_z.is_some_and(|z| z >= tdia * 1.5 - 1e-6)
@@ -807,7 +925,7 @@ pub fn apply_milling_auto_params(
                 // -----------------------------------------------------------------
                 // 4. Spindle Speed (`speed` in rpm)
                 // -----------------------------------------------------------------
-                let actual_rpm: f64 = if let Some(sp) = op.fields.get("speed").and_then(EvalVal::as_qty)
+                let mut actual_rpm: f64 = if let Some(sp) = op.fields.get("speed").and_then(EvalVal::as_qty)
                 {
                     match sp.dimension {
                         Dimension::SpindleSpeed => sp.value.max(1.0),
@@ -971,10 +1089,39 @@ pub fn apply_milling_auto_params(
                         if env.work_hardening {
                             let rub_floor = if is_udrill {
                                 0.045
+                            } else if kind == "spot_drill" && !is_hss {
+                                // Broad-web carbide spot drills derate to ~0.55x twist-drill fpr to limit chisel thrust
+                                (0.0033 * tdia).max(0.015) * 1.15
                             } else {
                                 (0.006 * tdia).max(0.02) * 1.20
                             };
                             fpr = fpr.max(rub_floor).min(fpr_max);
+                        }
+                        if kind == "spot_drill" && !is_hss && env.work_hardening {
+                            let mat_phys = crate::cutting_physics::MaterialPhysics::lookup(
+                                &material,
+                                prog_snapshot.hardness_hb,
+                            );
+                            let spot_sub = resolve_physics_tool_substrate(tool_map);
+                            let spot_ang = q_val(tool_map.get("angle"), &[Dimension::Angle])
+                                .unwrap_or(if tool_type == "center_drill" { 60.0 } else { 90.0 });
+                            let spot_spec = crate::cutting_physics::AxialDrillSpec::spot_drill(
+                                tdia, spot_ang, spot_sub,
+                            );
+                            let spot_dep = cut_span_z.unwrap_or(tdia * 0.20).max(0.2);
+                            let max_chisel_thrust_n = (110.0 * tdia).max(450.0);
+                            let rep = crate::cutting_physics::evaluate_spot_and_drill_mechanics(
+                                &mat_phys,
+                                &spot_spec,
+                                spot_dep,
+                                actual_rpm,
+                                fpr,
+                                None,
+                            );
+                            if rep.axial_thrust_fz_n > max_chisel_thrust_n {
+                                let scale = (max_chisel_thrust_n / rep.axial_thrust_fz_n).clamp(0.45, 1.0);
+                                fpr = (fpr * scale).clamp(fpr_min, fpr_max);
+                            }
                         }
                         let phys_cap = (0.06 * tdia).max(0.15) * 0.80;
                         fpr = fpr.min(phys_cap);
@@ -1347,7 +1494,8 @@ pub fn apply_milling_auto_params(
                             1.0
                         };
                     let eff_vf_for_phys = chosen_vf_mm_min * phys_rct;
-                    let power_limit_kw = machine_power_kw * 0.65;
+                    let (avail_kw_at_rpm, avail_tq_at_rpm) = avail_spindle_at_rpm(actual_rpm);
+                    let power_limit_kw = avail_kw_at_rpm * 0.65;
                     let req_kw = turning_geom::estimate_milling_power_kw(
                         mech.specific_cutting_force_n_mm2,
                         ap,
@@ -1443,6 +1591,215 @@ pub fn apply_milling_auto_params(
                             };
                         }
                     }
+
+                    // First-principles closed-loop mechanics check & solver (`crate::cutting_physics`):
+                    // - Direct solver for full-slot / narrow-pocket / slotting cuts (`ae_mm >= 0.85 * tdia`)
+                    // - Hard ceiling guard on solid-endmill `step_down` & `feed` (including work-hardening
+                    //   low-ae HEM so stainless tools never sit at 95–100% of allowable flute-root stress).
+                    let mut physics_feed_ceiling: Option<(f64, f64)> = None;
+                    if is_solid_em
+                        && (!is_low_ae_hem || env.work_hardening)
+                        && !matches!(kind.as_str(), "chamfer" | "edge_break" | "engrave" | "thread_mill")
+                    {
+                        const ER_COLLET_TIR_MM: f64 = 0.012;
+                        const MAX_STEPPED_DEFL_UM: f64 = 60.0;
+                        let mat_phys = crate::cutting_physics::MaterialPhysics::lookup(
+                            &material,
+                            prog_snapshot.hardness_hb,
+                        );
+                        let tool_spec = build_tool_mechanics_spec(tool_map, tdia, flutes, flute_len);
+                        let cut_dir = setup_snapshot
+                            .and_then(|s| s.safety.get("cut_direction"))
+                            .and_then(EvalVal::as_str)
+                            .unwrap_or("climb");
+                        let total_z = cut_span_z.unwrap_or(ap_out).max(0.1);
+                        let is_slotting_cut = ae_mm >= tdia * 0.85 - 1e-6;
+                        let worst_eng = if is_slotting_cut {
+                            crate::cutting_physics::EngagementState::full_slot(tdia, total_z)
+                        } else if cut_dir == "conventional" {
+                            crate::cutting_physics::EngagementState::from_ae_conv(tdia, ae_mm, total_z)
+                        } else {
+                            crate::cutting_physics::EngagementState::from_ae_climb(tdia, ae_mm, total_z)
+                        };
+
+                        let cand_eng = worst_eng.with_ap(ap_out);
+                        let cand_rep = crate::cutting_physics::evaluate_milling_mechanics_at_feed(
+                            &mat_phys,
+                            &tool_spec,
+                            &cand_eng,
+                            actual_rpm,
+                            chosen_vf_mm_min * phys_rct,
+                            is_tsc,
+                        );
+                        let eff_defl_cap_um = if is_slotting_cut {
+                            MAX_STEPPED_DEFL_UM
+                        } else {
+                            120.0 // tool cantilever bending is already bounded to <= 22 um above; 120 um includes BT40 holder+spindle compliance
+                        };
+                        let stress_cap_mpa = if env.work_hardening {
+                            0.85 * cand_rep.allowable_stress_mpa
+                        } else {
+                            cand_rep.allowable_stress_mpa
+                        };
+                        let cand_exceeds_ceilings = cand_rep.von_mises_stress_mpa > stress_cap_mpa
+                            || cand_rep.deflection_um > eff_defl_cap_um
+                            || cand_rep.gullet_packing_ratio > 0.35
+                            || cand_rep.peak_torque_nm > 0.65 * avail_tq_at_rpm
+                            || cand_rep.cutting_power_kw > 0.65 * avail_kw_at_rpm
+                            || (env.work_hardening && cand_rep.in_bue_zone);
+
+                        if (is_slotting_cut && env.work_hardening) || cand_exceeds_ceilings {
+                            let (_, mut vc_win_max) = process_health::mill_vc_window_for(
+                                &material,
+                                kind.as_str(),
+                                Some(tool_map),
+                                is_tsc,
+                            );
+                            if let Some(vc_cap) =
+                                q_val(tool_map.get("vc_max"), &[Dimension::SurfaceSpeed])
+                            {
+                                vc_win_max = vc_win_max.min(vc_cap);
+                            }
+                            let solver_max_rpm = ((1000.0 * vc_win_max) / (PI * eff_dia))
+                                .min(setup_max_rpm)
+                                .max(300.0);
+                            let solved = if !has_speed && env.work_hardening && (is_slotting_cut || cand_rep.in_bue_zone) {
+                                crate::cutting_physics::solve_safe_milling_window_with_runout(
+                                    &mat_phys,
+                                    &tool_spec,
+                                    &worst_eng,
+                                    solver_max_rpm,
+                                    avail_spindle_at_rpm,
+                                    eff_defl_cap_um,
+                                    ER_COLLET_TIR_MM,
+                                    is_tsc,
+                                )
+                            } else {
+                                crate::cutting_physics::solve_safe_milling_window_at_fixed_rpm(
+                                    &mat_phys,
+                                    &tool_spec,
+                                    &worst_eng,
+                                    actual_rpm,
+                                    avail_kw_at_rpm,
+                                    avail_tq_at_rpm,
+                                    eff_defl_cap_um,
+                                    ER_COLLET_TIR_MM,
+                                    is_tsc,
+                                )
+                            };
+
+                            if let Ok(win) = solved {
+                                if !has_speed && (win.rpm - actual_rpm).abs() >= 5.0 {
+                                    actual_rpm = win.rpm;
+                                    op.fields.insert(
+                                        "speed".into(),
+                                        EvalVal::Qty(Quantity::new(actual_rpm, Dimension::SpindleSpeed)),
+                                    );
+                                    if let Some(sf) = fields_log.iter_mut().find(|f| f.field == "speed") {
+                                        sf.value = format!("{actual_rpm:.0} rpm");
+                                        sf.reason = format!(
+                                            "closed-loop Vc={:.0} m/min above BUE floor for {substrate} in {}",
+                                            win.vc_m_min, mech.name
+                                        );
+                                    }
+                                    for tok in &mut tokens {
+                                        if tok.starts_with('S') {
+                                            *tok = format!("S{actual_rpm:.0}");
+                                        }
+                                    }
+                                }
+
+                                let mut solved_ap = if let Some(span) = cut_span_z {
+                                    ceil2(span / (win.axial_passes as f64)).max(0.1)
+                                } else {
+                                    round2(win.safe_ap_mm.max(0.1))
+                                };
+                                if let Some(max_doc) = q_val(tool_map.get("max_doc"), &[Dimension::Length]) {
+                                    if solved_ap > max_doc + 1e-6 {
+                                        if let Some(span) = cut_span_z {
+                                            let n_doc = (span / max_doc).ceil().max(1.0);
+                                            solved_ap = ceil2(span / n_doc).min(max_doc).max(0.1);
+                                        } else {
+                                            solved_ap = round2(max_doc.max(0.1));
+                                        }
+                                    }
+                                }
+
+                                if !feed_auto {
+                                    // User fixed `feed`: subdivide axial passes further if user feed still overloads `solved_ap`
+                                    let mut n_pass = win.axial_passes.max(1);
+                                    while n_pass < 200 {
+                                        let test_ap = cut_span_z
+                                            .map(|s| ceil2(s / (n_pass as f64)))
+                                            .unwrap_or(solved_ap);
+                                        let rep_u = crate::cutting_physics::evaluate_milling_mechanics_at_feed(
+                                            &mat_phys,
+                                            &tool_spec,
+                                            &worst_eng.with_ap(test_ap),
+                                            actual_rpm,
+                                            chosen_vf_mm_min * phys_rct,
+                                            is_tsc,
+                                        );
+                                        let (akw, atq) = avail_spindle_at_rpm(actual_rpm);
+                                        if rep_u.von_mises_stress_mpa <= stress_cap_mpa
+                                            && rep_u.deflection_um <= eff_defl_cap_um
+                                            && rep_u.gullet_packing_ratio <= 0.35
+                                            && rep_u.peak_torque_nm <= 0.65 * atq
+                                            && rep_u.cutting_power_kw <= 0.65 * akw
+                                        {
+                                            solved_ap = test_ap.max(0.1);
+                                            break;
+                                        }
+                                        n_pass += 1;
+                                        if cut_span_z.is_none() {
+                                            solved_ap = round2((solved_ap * 0.85).max(0.1));
+                                        }
+                                    }
+                                } else {
+                                    let rct_div = phys_rct.max(1.0);
+                                    let vf_min_phys = (win.fz_min_mm * actual_rpm * flutes) / rct_div;
+                                    let vf_max_phys = (win.fz_max_mm * actual_rpm * flutes) / rct_div;
+                                    let vf_safe_nom = win.safe_feed_mm_min / rct_div;
+                                    let vf_cap_5 = ((vf_max_phys / 5.0).floor() * 5.0).max(vf_min_phys.ceil());
+                                    chosen_vf_mm_min = round_feed_min(vf_safe_nom).min(vf_cap_5).max(vf_min_phys.ceil());
+                                    physics_feed_ceiling = Some((vf_min_phys.ceil(), vf_cap_5));
+                                    if env.work_hardening {
+                                        let mut n_pass = cut_span_z
+                                            .map(|s| (s / solved_ap.max(0.1)).ceil().max(1.0) as u32)
+                                            .unwrap_or(win.axial_passes.max(1));
+                                        while n_pass < 200 {
+                                            let test_ap = cut_span_z
+                                                .map(|s| ceil2(s / (n_pass as f64)))
+                                                .unwrap_or(solved_ap);
+                                            let rep_a = crate::cutting_physics::evaluate_milling_mechanics_at_feed(
+                                                &mat_phys,
+                                                &tool_spec,
+                                                &worst_eng.with_ap(test_ap),
+                                                actual_rpm,
+                                                chosen_vf_mm_min * phys_rct,
+                                                is_tsc,
+                                            );
+                                            if rep_a.von_mises_stress_mpa <= stress_cap_mpa {
+                                                solved_ap = test_ap.max(0.1);
+                                                break;
+                                            }
+                                            n_pass += 1;
+                                            if cut_span_z.is_none() {
+                                                solved_ap = round2((solved_ap * 0.85).max(0.1));
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Never raise `ap_out` above `ap_max` (which would violate process_health's
+                                // L/D-derated optimal DOC window); only subdivide downward when physics demands it.
+                                if solved_ap < ap_out - 1e-6 || (is_slotting_cut && env.work_hardening && solved_ap <= ap_max + 1e-6) {
+                                    ap_out = solved_ap.min(ap_max.max(0.1));
+                                }
+                            }
+                        }
+                    }
+
                     op.fields
                         .insert("step_down".into(), EvalVal::Qty(Quantity::mm(ap_out)));
                     let ap_reason = if prior_inside_ae.is_some_and(|ae| ae <= tdia * 0.15)
@@ -1495,14 +1852,126 @@ pub fn apply_milling_auto_params(
                         reason: ap_reason,
                     });
                     tokens.push(format!("AP{}", fmt_trim(ap_out)));
-                }
 
-                // Finalize auto-derived milling feed (after any deflection coupling above)
-                if feed_auto && !is_hole_op && !is_pitch_locked {
-                    let vf_lo = round_feed_min(fz_min * actual_rpm * flutes);
-                    let vf_hi = round_feed_min(fz_max * actual_rpm * flutes).max(vf_lo);
+                    // Finalize auto-derived milling feed (respecting closed-loop cutting_physics ceilings)
+                    if feed_auto && !is_hole_op && !is_pitch_locked {
+                        let mut vf_lo = round_feed_min(fz_min * actual_rpm * flutes);
+                        let mut vf_hi = round_feed_min(fz_max * actual_rpm * flutes).max(vf_lo);
+                        if let Some((p_lo, p_hi)) = physics_feed_ceiling {
+                            vf_lo = vf_lo.max(p_lo);
+                            vf_hi = vf_hi.min(p_hi).max(vf_lo);
+                        }
+                        chosen_vf_mm_min = chosen_vf_mm_min.clamp(vf_lo, vf_hi);
+                        if env.work_hardening {
+                            let bounds = turning_geom::milling_chip_load_bounds(
+                                &material, &kind, tool_type, tdia,
+                            );
+                            let min_vf_rub =
+                                (bounds.diag_rubbing_min * 1.05) * actual_rpm * flutes;
+                            if chosen_vf_mm_min < min_vf_rub {
+                                chosen_vf_mm_min = ((min_vf_rub / 5.0).ceil() * 5.0).min(vf_hi);
+                            }
+                        }
+                        op.fields.insert(
+                            "feed".into(),
+                            EvalVal::Qty(Quantity::new(chosen_vf_mm_min, Dimension::FeedPerMin)),
+                        );
+                        let eff_fz = chosen_vf_mm_min / (actual_rpm * flutes).max(1.0);
+                        fields_log.push(AutoDerivedField {
+                            field: "feed".into(),
+                            value: format!("{chosen_vf_mm_min:.0} mm/min"),
+                            reason: format!(
+                                "balanced fz={eff_fz:.3} mm/tooth (opt {fz_min:.3}-{fz_max:.3}) x {flutes:.0}FL @ {actual_rpm:.0} rpm"
+                            ),
+                        });
+                        tokens.push(format!("F{chosen_vf_mm_min:.0}"));
+                    }
+                } else if feed_auto && !is_hole_op && !is_pitch_locked {
+                    let mut vf_lo = round_feed_min(fz_min * actual_rpm * flutes);
+                    let mut vf_hi = round_feed_min(fz_max * actual_rpm * flutes).max(vf_lo);
+                    let hem_ae_thresh_else =
+                        tdia * if explicit_adaptive { 0.25 } else { 0.20 } + 1e-6;
+                    let is_low_ae_hem_else =
+                        troch_peel_ae.is_some_and(|ae| ae <= hem_ae_thresh_else)
+                            || (is_hem_face_mill && ae_mm <= tdia * 0.25 + 1e-6)
+                            || (is_hem_profile_outside && ae_mm <= tdia * 0.25 + 1e-6)
+                            || (kind == "profile_outside"
+                                && is_solid_em
+                                && prof_strategy
+                                    != crate::adaptive_mill::ProfileStrategy::Conventional
+                                && profile_outside_overhang > 1e-4
+                                && profile_outside_overhang <= tdia * 0.15 + 1e-6
+                                && ae_mm <= tdia * 0.15 + 1e-6)
+                            || prior_inside_ae.is_some_and(|ae| ae <= tdia * 0.15);
+                    if is_solid_em
+                        && !is_low_ae_hem_else
+                        && !matches!(kind.as_str(), "chamfer" | "edge_break" | "engrave" | "thread_mill")
+                    {
+                        if let Some(exp_ap) = q_val(op.fields.get("step_down"), &[Dimension::Length])
+                            .or(cut_span_z)
+                            .filter(|&a| a > 0.05)
+                        {
+                            let mat_phys = crate::cutting_physics::MaterialPhysics::lookup(
+                                &material,
+                                prog_snapshot.hardness_hb,
+                            );
+                            let flute_len = q_val(tool_map.get("flute_len"), &[Dimension::Length])
+                                .unwrap_or(tdia * 2.0);
+                            let tool_spec = build_tool_mechanics_spec(tool_map, tdia, flutes, flute_len);
+                            let cut_dir = setup_snapshot
+                                .and_then(|s| s.safety.get("cut_direction"))
+                                .and_then(EvalVal::as_str)
+                                .unwrap_or("climb");
+                            let eng = if ae_mm >= tdia * 0.85 - 1e-6 {
+                                crate::cutting_physics::EngagementState::full_slot(tdia, exp_ap)
+                            } else if cut_dir == "conventional" {
+                                crate::cutting_physics::EngagementState::from_ae_conv(tdia, ae_mm, exp_ap)
+                            } else {
+                                crate::cutting_physics::EngagementState::from_ae_climb(tdia, ae_mm, exp_ap)
+                            };
+                            let (akw, atq) = avail_spindle_at_rpm(actual_rpm);
+                            let rep = crate::cutting_physics::evaluate_milling_mechanics_at_feed(
+                                &mat_phys,
+                                &tool_spec,
+                                &eng,
+                                actual_rpm,
+                                chosen_vf_mm_min,
+                                is_tsc,
+                            );
+                            if rep.von_mises_stress_mpa > rep.allowable_stress_mpa
+                                || rep.deflection_um > 60.0
+                                || rep.gullet_packing_ratio > 0.35
+                                || rep.peak_torque_nm > 0.65 * atq
+                                || rep.cutting_power_kw > 0.65 * akw
+                            {
+                                let h_min = mat_phys.min_chip_thickness_mm(tool_spec.edge_hone_mm);
+                                let fz_wh_min = h_min / eng.kappa_h_mean.max(0.05);
+                                let lo_vf = (fz_wh_min * actual_rpm * flutes).ceil();
+                                let mut lo = lo_vf;
+                                let mut hi = chosen_vf_mm_min.max(lo);
+                                for _ in 0..20 {
+                                    let mid = 0.5 * (lo + hi);
+                                    let rm = crate::cutting_physics::evaluate_milling_mechanics_at_feed(
+                                        &mat_phys, &tool_spec, &eng, actual_rpm, mid, is_tsc,
+                                    );
+                                    if rm.von_mises_stress_mpa <= rm.allowable_stress_mpa
+                                        && rm.deflection_um <= 60.0
+                                        && rm.gullet_packing_ratio <= 0.35
+                                        && rm.peak_torque_nm <= 0.65 * atq
+                                        && rm.cutting_power_kw <= 0.65 * akw
+                                    {
+                                        lo = mid;
+                                    } else {
+                                        hi = mid;
+                                    }
+                                }
+                                let cap_5 = ((lo / 5.0).floor() * 5.0).max(lo_vf);
+                                vf_lo = vf_lo.max(lo_vf);
+                                vf_hi = vf_hi.min(cap_5).max(vf_lo);
+                            }
+                        }
+                    }
                     chosen_vf_mm_min = chosen_vf_mm_min.clamp(vf_lo, vf_hi);
-                    // Ensure strictly above rubbing floor for work-hardening alloys even after rounding
                     if env.work_hardening {
                         let bounds = turning_geom::milling_chip_load_bounds(
                             &material, &kind, tool_type, tdia,
@@ -2067,8 +2536,14 @@ pub fn apply_turning_auto_params(
                         && op_side == "id");
                 let is_face_groove = kind == "groove" && op_side == "face";
 
-                let machine_supports_tsc =
-                    machine.map_or(true, |m| m.options.tsc_on_mcode.is_some());
+                let machine_supports_tsc = machine
+                    .map(|m| m.options.tsc_on_mcode.is_some())
+                    .unwrap_or_else(|| {
+                        crate::machines::resolve_machine(crate::machines::default_machine_id(
+                            &flavor,
+                        ))
+                        .is_some_and(|m| m.options.tsc_on_mcode.is_some())
+                    });
                 let is_udrill = process_health::tool_is_udrill(tool_map);
                 let udrill_turn_ld = if is_udrill {
                     let dep = if kind == "drill" {
@@ -2098,7 +2573,9 @@ pub fn apply_turning_auto_params(
                         .get("coolant_type")
                         .and_then(EvalVal::as_str)
                         .unwrap_or("");
-                    let chosen_coolant = if matches!(tool_cool, "tsc" | "through_spindle") {
+                    let chosen_coolant = if matches!(tool_cool, "tsc" | "through_spindle")
+                        && machine_supports_tsc
+                    {
                         "through_spindle"
                     } else if is_udrill
                         && machine_supports_tsc
@@ -2122,7 +2599,8 @@ pub fn apply_turning_auto_params(
                         },
                     });
                 }
-                let is_tsc = process_health::is_tsc_coolant(op, Some(tool_map));
+                let is_tsc =
+                    machine_supports_tsc && process_health::is_tsc_coolant(op, Some(tool_map));
 
                 // -----------------------------------------------------------------
                 // 3. Boring-bar L/D reach derating (ID bore / ID groove / ID thread)
@@ -3197,6 +3675,143 @@ fn parse_iso_metric_pitch(spec: &str) -> Option<f64> {
     Some(pitch)
 }
 
+pub(crate) fn resolve_physics_tool_substrate(
+    tool_map: &HashMap<String, EvalVal>,
+) -> crate::cutting_physics::ToolSubstrate {
+    if let Some(raw) = tool_map.get("material").and_then(EvalVal::as_str) {
+        if !raw.trim().is_empty() {
+            return crate::cutting_physics::ToolSubstrate::parse(raw);
+        }
+    }
+    let cls = process_health::tool_substrate_class(tool_map);
+    if cls == "carbide" && crate::adaptive_mill::tool_is_solid_endmill(tool_map) {
+        crate::cutting_physics::ToolSubstrate::CoatedCarbide
+    } else {
+        crate::cutting_physics::ToolSubstrate::parse(cls)
+    }
+}
+
+pub(crate) fn build_tool_mechanics_spec(
+    tool_map: &HashMap<String, EvalVal>,
+    tdia: f64,
+    flutes: f64,
+    flute_len: f64,
+) -> crate::cutting_physics::ToolMechanicsSpec {
+    let sub = resolve_physics_tool_substrate(tool_map);
+    let stickout = q_val(tool_map.get("reach"), &[Dimension::Length])
+        .unwrap_or(flute_len * 1.20)
+        .max(flute_len);
+    let shank_dia =
+        q_val(tool_map.get("shank_dia"), &[Dimension::Length, Dimension::Diameter]).unwrap_or(tdia);
+    let mut spec = crate::cutting_physics::ToolMechanicsSpec::new_endmill(
+        tdia,
+        (flutes.round() as u8).max(1),
+        flute_len,
+        stickout,
+        sub,
+    )
+    .with_shank_dia(shank_dia);
+    if let Some(hx) = q_val(tool_map.get("helix"), &[Dimension::Angle]) {
+        spec = spec.with_helix_deg(hx);
+    }
+    if let Some(cd) = q_val(tool_map.get("core_dia"), &[Dimension::Length, Dimension::Diameter]) {
+        spec = spec.with_core_dia(cd);
+    }
+    spec
+}
+
+fn extract_op_xy_pts(prog: &ExpandedProgram, op: &ExpandedOp) -> Vec<(f64, f64)> {
+    let mut pts = Vec::new();
+    if let Some(at) = op.fields.get("at") {
+        match at {
+            EvalVal::Tuple(t) if t.len() >= 2 => {
+                if let (Some(qx), Some(qy)) = (t[0].as_qty(), t[1].as_qty()) {
+                    pts.push(op.transform.apply_xy(qx.value, qy.value));
+                }
+            }
+            EvalVal::List(items) => {
+                for it in items {
+                    if let EvalVal::Tuple(t) = it {
+                        if t.len() >= 2 {
+                            if let (Some(qx), Some(qy)) = (t[0].as_qty(), t[1].as_qty()) {
+                                pts.push(op.transform.apply_xy(qx.value, qy.value));
+                            }
+                        }
+                    }
+                }
+            }
+            EvalVal::Ident(name) | EvalVal::Str(name) => {
+                if let Some(named) = prog.points.get(name.as_str()) {
+                    for &(x, y) in named {
+                        pts.push(op.transform.apply_xy(x, y));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    pts
+}
+
+fn find_following_drill_dia_mm(
+    prog: &ExpandedProgram,
+    setup: Option<&crate::expander::ExpandedSetup>,
+    cur_step_idx: usize,
+    cur_op_idx: usize,
+    spot_op: &ExpandedOp,
+) -> Option<f64> {
+    let st = setup?;
+    let spot_pts = extract_op_xy_pts(prog, spot_op);
+    let spot_at_ident = spot_op.fields.get("at").and_then(EvalVal::as_str);
+    let wp_key = spot_op.work_plane.as_ref().map(|w| w.name.as_str());
+
+    for (s_idx, step) in st.steps.iter().enumerate().skip(cur_step_idx) {
+        let start_o = if s_idx == cur_step_idx { cur_op_idx + 1 } else { 0 };
+        for cand in step.ops.iter().skip(start_o) {
+            if cand.kind != "drill" {
+                continue;
+            }
+            if cand.work_plane.as_ref().map(|w| w.name.as_str()) != wp_key {
+                continue;
+            }
+            let same_ident = match (spot_at_ident, cand.fields.get("at").and_then(EvalVal::as_str)) {
+                (Some(a), Some(b)) => a == b,
+                _ => false,
+            };
+            let shares_coord = if same_ident {
+                true
+            } else if !spot_pts.is_empty() {
+                let cpts = extract_op_xy_pts(prog, cand);
+                spot_pts.iter().any(|&(sx, sy)| {
+                    cpts.iter()
+                        .any(|&(cx, cy)| (sx - cx).hypot(sy - cy) <= 0.05)
+                })
+            } else {
+                false
+            };
+            if shares_coord {
+                let d_tool = cand
+                    .fields
+                    .get("tool")
+                    .and_then(EvalVal::as_str)
+                    .and_then(|tn| prog.tools.get(tn));
+                if let Some(tm) = d_tool {
+                    if !process_health::tool_is_udrill(tm) {
+                        if let Some(d) =
+                            q_val(tm.get("dia"), &[Dimension::Length, Dimension::Diameter])
+                        {
+                            if d > 0.2 {
+                                return Some(d);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 fn is_narrow_trochoidal_slot_eligible(
     op: &ExpandedOp,
     contours: &HashMap<String, EvaluatedContour>,
@@ -3225,6 +3840,7 @@ fn is_narrow_trochoidal_slot_eligible(
     };
     let leave_w = q_val(op.fields.get("leave_wall"), &[Dimension::Length]).unwrap_or(0.0);
     let eff_inset = tdia * 0.5 + leave_w;
+    let min_peel_r = (0.35 * tdia * 0.5).max(0.4);
 
     cont.items.iter().rev().any(|it| match it.kind.as_str() {
         "rect" => {
@@ -3247,7 +3863,7 @@ fn is_narrow_trochoidal_slot_eligible(
             cr >= short_h * 0.85
                 && short_h * 2.0 <= tdia * 3.0
                 && long_h >= short_h * 2.0
-                && r_peel >= 0.4
+                && r_peel >= min_peel_r
                 && half_c > 0.5
         }
         "polygon" => {
@@ -3271,7 +3887,7 @@ fn is_narrow_trochoidal_slot_eligible(
             let rad = width * 0.5;
             let len = (p2.0 - p1.0).hypot(p2.1 - p1.1);
             let r_peel = rad - eff_inset;
-            width <= tdia * 3.0 && len >= width && r_peel >= 0.4 && len > 1.0
+            width <= tdia * 3.0 && len >= width && r_peel >= min_peel_r && len > 1.0
         }
         _ => false,
     })
@@ -6163,8 +6779,11 @@ fn resolve_pocket_adaptive_cfg(
     let is_open = setup.is_some_and(|st| {
         crate::adaptive_mill::is_geom_open_pocket(prog, st, op, tdia)
     });
-    let is_narrow_slot =
-        work_hardening && is_narrow_trochoidal_slot_eligible(op, &prog.contours, tdia);
+    let full_slot_apex =
+        !is_open && crate::adaptive_mill::pocket_incurs_full_slot_apex(prog, setup, op, tdia);
+    let is_narrow_slot = work_hardening
+        && !full_slot_apex
+        && is_narrow_trochoidal_slot_eligible(op, &prog.contours, tdia);
     let plunge_feed = (nominal_feed * 3.5).round() / 10.0;
     let cfg = crate::adaptive_mill::resolve_adaptive_config(
         prog,

@@ -14143,6 +14143,204 @@ select.btn-ide option {
   color: var(--text-secondary);
 }
 
+/* Steps Timeline: Physics-Validated Rapid/Feed/Spindle Override Control (Read-Only) */
+.tl-ovr-strip {
+  margin-top: 5px;
+  padding-top: 5px;
+  border-top: 1px dashed var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.tl-ovr-pills {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.tl-ovr-pill {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-secondary);
+  background: color-mix(in srgb, var(--bg-elevated) 80%, transparent);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 2px 6px;
+}
+.tl-ovr-pill b {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+.tl-ovr-pill em {
+  font-style: normal;
+  color: var(--text-muted);
+}
+.tl-ovr-pill.is-locked {
+  border-color: color-mix(in srgb, var(--amber, #f59e0b) 50%, var(--border));
+  color: var(--amber, #f59e0b);
+}
+.tl-ovr-pill.is-bue {
+  border-color: color-mix(in srgb, var(--accent, #3b82f6) 40%, var(--border));
+}
+.tl-ovr-toggle {
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  border-radius: var(--radius-sm);
+  padding: 2px 7px;
+  font-size: 10px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.tl-ovr-toggle:hover {
+  background: var(--bg-hover);
+}
+.tl-ovr-toggle.is-danger {
+  border-color: #ef4444;
+  color: #fca5a5;
+}
+.tl-ovr-toggle.is-caution {
+  border-color: #f59e0b;
+  color: #fcd34d;
+}
+.tl-ovr-panel {
+  margin-top: 6px;
+  padding: 8px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: color-mix(in srgb, var(--bg-elevated) 92%, var(--bg-panel));
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.tl-ovr-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.tl-ovr-verdict {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 999px;
+  letter-spacing: 0.02em;
+}
+.tl-ovr-verdict.is-safe {
+  background: rgba(34, 197, 94, 0.16);
+  color: #4ade80;
+  border: 1px solid rgba(34, 197, 94, 0.4);
+}
+.tl-ovr-verdict.is-caution {
+  background: rgba(245, 158, 11, 0.16);
+  color: #fbbf24;
+  border: 1px solid rgba(245, 158, 11, 0.45);
+}
+.tl-ovr-verdict.is-danger {
+  background: rgba(239, 68, 68, 0.2);
+  color: #f87171;
+  border: 1px solid rgba(239, 68, 68, 0.55);
+}
+.tl-ovr-actions {
+  display: flex;
+  gap: 4px;
+}
+.tl-ovr-btn,
+.tl-ovr-step {
+  border: 1px solid var(--border-strong);
+  background: var(--bg-panel);
+  color: var(--text-secondary);
+  border-radius: var(--radius-sm);
+  padding: 2px 6px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  cursor: pointer;
+}
+.tl-ovr-btn:hover,
+.tl-ovr-step:hover {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+.tl-ovr-step.active {
+  background: var(--accent, #2563eb);
+  color: #fff;
+  border-color: var(--accent, #2563eb);
+}
+.tl-ovr-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.tl-ovr-row {
+  display: grid;
+  grid-template-columns: 48px 1fr 40px 84px;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+}
+.tl-ovr-lbl {
+  color: var(--text-secondary);
+  font-weight: 600;
+}
+.tl-ovr-btns {
+  display: flex;
+  gap: 4px;
+}
+.tl-ovr-slider {
+  width: 100%;
+  accent-color: var(--accent, #3b82f6);
+  cursor: pointer;
+}
+.tl-ovr-val {
+  text-align: right;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+.tl-ovr-range {
+  text-align: right;
+  font-size: 10px;
+  color: var(--text-muted);
+}
+.tl-ovr-telemetry {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-secondary);
+  padding: 4px 6px;
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--bg-panel) 75%, transparent);
+}
+.tl-ovr-telemetry b {
+  color: var(--text-primary);
+}
+.tl-ovr-reason {
+  font-size: 11px;
+  font-weight: 600;
+}
+.tl-ovr-reason.is-safe { color: #4ade80; }
+.tl-ovr-reason.is-caution { color: #fbbf24; }
+.tl-ovr-reason.is-danger { color: #f87171; }
+.tl-ovr-rules {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding-top: 4px;
+  border-top: 1px solid var(--border);
+  font-size: 10.5px;
+  line-height: 1.35;
+}
+.tl-ovr-rule.is-safer { color: var(--text-secondary); }
+.tl-ovr-rule.is-safer b { color: #4ade80; }
+.tl-ovr-rule.is-forbid { color: var(--text-secondary); }
+.tl-ovr-rule.is-forbid b { color: #f87171; }
+
 /* Diagnostics filter bar, Setup grouping & Risk Tier visual separation (#68) */
 .diag-filter-bar {
   display: flex;

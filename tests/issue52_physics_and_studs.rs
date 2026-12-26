@@ -431,18 +431,26 @@ M30
 #[test]
 fn machine_spindle_envelope_follows_constant_torque_and_constant_power_curve() {
     let m80 = resolve_machine("mitsubishi_m80").expect("mitsubishi_m80");
-    assert_eq!(m80.options.base_rpm, Some(1800.0));
-    assert_eq!(m80.options.max_torque_nm, Some(79.6));
+    assert_eq!(m80.options.spindle_power_kw, Some(11.0));
+    assert_eq!(m80.options.base_rpm, Some(1500.0));
+    assert_eq!(m80.options.max_torque_nm, Some(70.0));
+    assert_eq!(m80.options.const_power_max_rpm, Some(4500.0));
+    assert_eq!(m80.kinematics.max_spindle_rpm, 8000);
 
-    // Below base speed (300 RPM): constant torque = 79.6 Nm, power derated linearly (~2.50 kW)
+    // Zone 1 — Below base speed (300 RPM <= 1500 RPM): constant torque = 70.0 Nm, power derated linearly (~2.20 kW)
     let (p_low, t_low) = m80.available_spindle_envelope(300.0);
-    assert!((t_low - 79.6).abs() < 0.1, "expected 79.6 Nm below base speed, got {t_low}");
-    assert!((p_low - 2.50).abs() < 0.05, "expected ~2.50 kW at 300 RPM, got {p_low}");
+    assert!((t_low - 70.0).abs() < 0.1, "expected 70.0 Nm below base speed, got {t_low}");
+    assert!((p_low - 2.20).abs() < 0.05, "expected ~2.20 kW at 300 RPM, got {p_low}");
 
-    // Above base speed (6000 RPM): constant power = 15.0 kW, torque = 9549.3 * 15 / 6000 = 23.87 Nm
+    // Zone 2 — Constant-power band (3000 RPM in 1500..=4500 RPM): constant power = 11.0 kW, torque = 9549.3 * 11 / 3000 = 35.01 Nm
+    let (p_mid, t_mid) = m80.available_spindle_envelope(3000.0);
+    assert!((p_mid - 11.0).abs() < 0.05, "expected 11.0 kW in constant-power band, got {p_mid}");
+    assert!((t_mid - 35.01).abs() < 0.1, "expected ~35.01 Nm at 3000 RPM, got {t_mid}");
+
+    // Zone 3 — Field-weakening power droop (6000 RPM > 4500 RPM): power = 11.0 * (4500 / 6000) = 8.25 kW, torque = 13.13 Nm
     let (p_hi, t_hi) = m80.available_spindle_envelope(6000.0);
-    assert!((p_hi - 15.0).abs() < 0.05, "expected 15.0 kW above base speed, got {p_hi}");
-    assert!((t_hi - 23.87).abs() < 0.1, "expected ~23.87 Nm at 6000 RPM, got {t_hi}");
+    assert!((p_hi - 8.25).abs() < 0.05, "expected 8.25 kW at 6000 RPM, got {p_hi}");
+    assert!((t_hi - 13.13).abs() < 0.1, "expected ~13.13 Nm at 6000 RPM, got {t_hi}");
 
     // Key VMC presets have explicit OEM base_rpm & max_torque_nm
     for id in ["haas_vf2ss", "fanuc_mill", "makino_f5", "makino_a51nx"] {
@@ -454,7 +462,7 @@ fn machine_spindle_envelope_follows_constant_torque_and_constant_power_curve() {
 
 #[test]
 fn low_rpm_sus304_heavy_facing_and_drilling_flag_spindle_torque_stall_vs_safe_high_rpm() {
-    // 1) Heavy low-RPM SUS304 face milling + Ø32mm twist drilling on Mitsubishi M80 (15 kW, 1800 RPM base, 79.6 Nm)
+    // 1) Heavy low-RPM SUS304 face milling + Ø32mm twist drilling on VM11 Mitsubishi M80 (11.0 kW S1, 1500 RPM base, 70.0 Nm, 8000 RPM max)
     let heavy_low_rpm_src = r#"
 clearnc v1
 
@@ -479,7 +487,7 @@ contour outer {
 setup "Op 1" {
   workholding { type: vise, jaw_top_z: -22mm, grip_z: 10mm }
   datum { origin: "Center top" }
-  safety { retract_z: 35mm, clearance_z: 2mm, max_spindle: 10000 rpm }
+  safety { retract_z: 35mm, clearance_z: 2mm, max_spindle: 8000 rpm }
 
   step "Heavy Low-RPM Face Mill" {
     face_mill {
@@ -525,15 +533,16 @@ setup "Op 1" {
 
     let res = compile_program(heavy_low_rpm_src, Some("mitsubishi_m80"), None, Some(5203));
     let health = res.process_health.expect("process_health must be present");
-    assert_eq!(health.machine_base_rpm, Some(1800.0));
-    assert_eq!(health.machine_max_torque_nm, Some(79.6));
+    assert_eq!(health.machine_power_kw, 11.0);
+    assert_eq!(health.machine_base_rpm, Some(1500.0));
+    assert_eq!(health.machine_max_torque_nm, Some(70.0));
 
-    // Heavy low-RPM face mill: power_kw is < 6 kW (looks fine vs 15 kW peak!),
-    // but req_torque_nm > 79.6 Nm at 300 RPM -> Risk!
+    // Heavy low-RPM face mill: power_kw is < 5.5 kW (looks fine vs 11.0 kW peak!),
+    // but req_torque_nm > 70.0 Nm at 300 RPM -> Risk!
     let fm = health.ops.iter().find(|o| o.op_kind == "face_mill").expect("face_mill op");
     assert!(
         fm.power_kw < health.machine_power_kw * 0.5,
-        "test expects low peak-kW fraction (<50% of 15 kW), got {} kW",
+        "test expects low peak-kW fraction (<50% of 11 kW), got {} kW",
         fm.power_kw
     );
     assert!(
@@ -549,11 +558,11 @@ setup "Op 1" {
         fm.summary_note
     );
 
-    // Heavy low-RPM Ø32mm twist drill: power_kw < 5 kW, but torque > 79.6 Nm at 250 RPM -> Risk!
+    // Heavy low-RPM Ø32mm twist drill: power_kw < 4.4 kW, but torque > 70.0 Nm at 250 RPM -> Risk!
     let dr = health.ops.iter().find(|o| o.op_kind == "drill").expect("drill op");
     assert!(
         dr.power_kw < health.machine_power_kw * 0.4,
-        "drill power should be well below 15 kW peak, got {} kW",
+        "drill power should be well below 11 kW peak, got {} kW",
         dr.power_kw
     );
     assert!(
@@ -564,13 +573,13 @@ setup "Op 1" {
     assert_eq!(dr.torque_status.as_deref(), Some("risk"));
     assert_eq!(dr.overall_status, "risk");
 
-    // Above base speed (2000 RPM > 1800 RPM): available power is full 15 kW, torque load is safely optimal!
+    // Above base speed (2000 RPM in 1500..=4500 RPM): available power is full 11.0 kW, torque load is safely optimal!
     let prof = health
         .ops
         .iter()
         .find(|o| o.op_kind == "profile_outside")
         .expect("profile_outside op");
-    assert!((prof.avail_power_kw.unwrap_or(0.0) - 15.0).abs() < 0.1);
+    assert!((prof.avail_power_kw.unwrap_or(0.0) - 11.0).abs() < 0.1);
     assert_eq!(prof.torque_status.as_deref(), Some("optimal"));
     assert!(prof.torque_load_pct.unwrap_or(999.0) < 50.0);
 }

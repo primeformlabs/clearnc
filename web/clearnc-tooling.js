@@ -1347,10 +1347,28 @@ export function buildToolOffsetsMap(crib, source = '') {
  * `machine_profile` payload expected by external STEP-to-ClearNC providers.
  */
 export function buildProviderMachineProfile(machine, fallbackController = 'mitsubishi_m80') {
+  const ctrlId = (machine && typeof machine === 'object' && machine.id) || fallbackController || 'mitsubishi_m80';
+  const isVm11M80 = ctrlId === 'mitsubishi_m80';
   if (!machine || typeof machine !== 'object') {
+    if (isVm11M80) {
+      return {
+        id: 'mitsubishi_m80',
+        name: 'VM11 M80V 3-Axis VMC',
+        controller: 'mitsubishi_m80',
+        taper: 'BT40',
+        tool_capacity: 24,
+        maximum_spindle_speed_rpm: 8000,
+        spindle_power_kw: 11.0,
+        base_rpm: 1500.0,
+        max_torque_nm: 70.0,
+        const_power_max_rpm: 4500.0,
+        rapid_xyz_m_min: [30.0, 30.0, 24.0],
+        travels: { x: 1018, y: 602, z: 612 },
+      };
+    }
     return {
       name: '3-Axis VMC',
-      controller: fallbackController || 'mitsubishi_m80',
+      controller: ctrlId,
       maximum_spindle_speed_rpm: 12000,
       travels: { x: 800, y: 500, z: 500 },
     };
@@ -1358,23 +1376,29 @@ export function buildProviderMachineProfile(machine, fallbackController = 'mitsu
   const kin = machine.kinematics || {};
   const opts = machine.options || {};
   const profile = {
-    id: machine.id || fallbackController,
+    id: ctrlId,
     name: machine.name || machine.model || 'CNC Machine',
     oem: machine.oem || undefined,
     flavor: machine.flavor || 'mill_3axis',
-    controller: machine.id || fallbackController,
+    controller: ctrlId,
     dialect: machine.dialect || undefined,
-    maximum_spindle_speed_rpm: Number(kin.max_spindle_rpm) || 12000,
+    maximum_spindle_speed_rpm: Number(kin.max_spindle_rpm) || (isVm11M80 ? 8000 : 12000),
     travels: {
-      x: Number(kin.x_travel_mm) || 800,
-      y: Number(kin.y_travel_mm) || 500,
-      z: Number(kin.z_travel_mm) || 500,
+      x: Number(kin.x_travel_mm) || (isVm11M80 ? 1018 : 800),
+      y: Number(kin.y_travel_mm) || (isVm11M80 ? 602 : 500),
+      z: Number(kin.z_travel_mm) || (isVm11M80 ? 612 : 500),
     },
   };
   if (kin.taper) profile.taper = kin.taper;
   if (Number(kin.tool_capacity) > 0) profile.tool_capacity = Number(kin.tool_capacity);
+  if (Array.isArray(kin.rapid_xyz_m_min) && kin.rapid_xyz_m_min.length === 3) {
+    profile.rapid_xyz_m_min = kin.rapid_xyz_m_min.map(Number);
+  }
   if (Number(kin.chuck_size_mm) > 0) profile.chuck_size_mm = Number(kin.chuck_size_mm);
   if (Number(opts.spindle_power_kw) > 0) profile.spindle_power_kw = Number(opts.spindle_power_kw);
+  if (Number(opts.base_rpm) > 0) profile.base_rpm = Number(opts.base_rpm);
+  if (Number(opts.max_torque_nm) > 0) profile.max_torque_nm = Number(opts.max_torque_nm);
+  if (Number(opts.const_power_max_rpm) > 0) profile.const_power_max_rpm = Number(opts.const_power_max_rpm);
   if (opts.tailstock_mode) profile.tailstock_mode = opts.tailstock_mode;
   return profile;
 }
