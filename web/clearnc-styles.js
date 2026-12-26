@@ -1175,6 +1175,49 @@ export const STUDIO_CSS = /* css */ `
 .sb-tabmode:empty {
   display: none;
 }
+.sb-line-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 340px;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+  flex: 0 1 auto;
+  min-width: 0;
+}
+.sb-line-hint[hidden] {
+  display: none;
+}
+.sb-line-hint:hover {
+  border-color: var(--accent);
+  color: var(--text-primary);
+}
+.sb-line-hint.is-error {
+  border-color: color-mix(in srgb, var(--red) 45%, transparent);
+  background: var(--red-bg);
+  color: var(--red);
+}
+.sb-line-hint.is-warn {
+  border-color: color-mix(in srgb, var(--amber) 45%, transparent);
+  background: var(--amber-bg);
+  color: var(--amber);
+}
+.sb-line-hint.is-info {
+  border-color: color-mix(in srgb, var(--accent) 40%, transparent);
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  color: var(--text-primary);
+}
 .sb-tip {
   min-width: 0;
   flex: 0 1 auto;

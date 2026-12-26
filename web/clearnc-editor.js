@@ -860,10 +860,11 @@ export class ClearNCEditor {
             <span class="sb-lines">1 line</span>
             <span class="sb-scope" title="Current ClearNC structural scope">Scope: root</span>
             <button type="button" class="sb-defaults-toggle" aria-pressed="false" hidden title="Dim explicit parameters matching ClearNC Auto defaults">Defaults</button>
+            <button type="button" class="sb-line-hint" hidden title="Inspect current line warning or info (Ctrl+I / Alt+I)"></button>
             <span class="sb-tabmode"></span>
           </div>
           <div class="editor-statusbar-right">
-            <span class="sb-tip">Tip: Press <span class="kbd">Ctrl+Space</span> anywhere for context help</span>
+            <span class="sb-tip"><span class="kbd">Ctrl+Space</span> help &middot; <span class="kbd">Ctrl+I</span> inspect</span>
             <button type="button" class="fold-all-btn" title="Fold All Blocks (Ctrl+K Ctrl+0) / Unfold All (Ctrl+K Ctrl+J)" style="display:none"></button>
             <button type="button" class="ctx-help-btn" title="Open context-aware completions for current cursor scope (Ctrl+Space)">Context Help (Ctrl+Space)</button>
             <button type="button" class="insert-op-btn" title="Insert machining operation block">+ Insert Op</button>
@@ -912,6 +913,7 @@ export class ClearNCEditor {
     this.sbLinesEl = this.hostEl.querySelector('.sb-lines');
     this.sbScopeEl = this.hostEl.querySelector('.sb-scope');
     this.sbDefaultsToggleEl = this.hostEl.querySelector('.sb-defaults-toggle');
+    this.sbLineHintEl = this.hostEl.querySelector('.sb-line-hint');
     this.sbTabmodeEl = this.hostEl.querySelector('.sb-tabmode');
     this.sbTipEl = this.hostEl.querySelector('.sb-tip');
     this.foldAllBtn = this.hostEl.querySelector('.fold-all-btn');
@@ -957,7 +959,7 @@ export class ClearNCEditor {
       if (this.findToggleReplaceBtn) this.findToggleReplaceBtn.style.display = '';
       if (this.ctxHelpBtn) this.ctxHelpBtn.style.display = '';
       this.insertOpBtn.style.display = '';
-      this.sbTipEl.innerHTML = 'Tip: Press <span class="kbd">Ctrl+Space</span> anywhere for context help';
+      this.sbTipEl.innerHTML = '<span class="kbd">Ctrl+Space</span> help &middot; <span class="kbd">Ctrl+I</span> inspect';
       this._syncTextareaDisplay(null, null, { preserveScroll: true });
     }
     this.render();
@@ -1499,21 +1501,24 @@ export class ClearNCEditor {
       }
     });
 
-    // Ctrl+Click / Cmd+Click Go to Definition in Edit mode
+    // Ctrl+Click / Cmd+Click Go to Definition in Edit mode; dismiss any open tooltip on normal click
     ta.addEventListener('mousedown', (e) => {
       if ((e.ctrlKey || e.metaKey) && e.button === 0) {
         if (this._tryCtrlClickAt(e.clientX, e.clientY)) {
           e.preventDefault();
           e.stopPropagation();
           this._suppressNextClick = true;
+          return;
         }
       }
+      this._clearHoverTooltip();
     });
 
-    // Plain mouse hover (160ms dwell) + instant Ctrl-hover Go to Definition peek
+    // Keep editor quiet on plain mouse hover — tooltips open only via shortcut (Ctrl+I / Alt+I)
+    // or clicking a warning/error dot in the gutter. Ctrl/Cmd+hover keeps the Go-to-Definition link underline.
     this.viewportEl.addEventListener('mousemove', (e) => {
       if (e.target && e.target.closest?.('.def-peek-tooltip')) {
-        return; // keep interactive hover tooltip open while pointer is over it
+        return; // keep open tooltip interactive while pointer is over it
       }
       this._lastMouseXY = { clientX: e.clientX, clientY: e.clientY };
       if (this.acVisible) {
@@ -1521,28 +1526,22 @@ export class ClearNCEditor {
         return;
       }
       const ctrlHeld = e.ctrlKey || e.metaKey;
-      if (ctrlHeld) {
+      if (ctrlHeld && e.buttons === 0) {
         if (this._hoverTimer) { clearTimeout(this._hoverTimer); this._hoverTimer = null; }
-        this._showHoverAt(e.clientX, e.clientY, true);
+        this._updateCtrlLinkUnderlineAt(e.clientX, e.clientY);
       } else {
         this._setDefPointer(false);
         this.defUnderlineEl?.classList.remove('visible');
-        if (this._hoverTimer) clearTimeout(this._hoverTimer);
-        const cx = e.clientX;
-        const cy = e.clientY;
-        const delay = this.defTooltipEl?.classList.contains('is-interactive') ? 210 : 160;
-        this._hoverTimer = setTimeout(() => {
-          this._hoverTimer = null;
-          if (this._lastMouseXY && !this.acVisible && !this._isMouseInTooltip) {
-            this._showHoverAt(cx, cy, false);
-          }
-        }, delay);
+        if (this._hoverTimer) { clearTimeout(this._hoverTimer); this._hoverTimer = null; }
       }
     });
 
     this.viewportEl.addEventListener('mouseleave', () => {
       this._lastMouseXY = null;
-      this._clearHoverTooltip();
+      if (!this.defTooltipEl?.classList.contains('is-interactive')) {
+        this._setDefPointer(false);
+        this.defUnderlineEl?.classList.remove('visible');
+      }
     });
 
     // Interactive Auto-Defaults hover tooltip (allows clicking [Omit & Use Auto])
@@ -1602,6 +1601,13 @@ export class ClearNCEditor {
       this.render();
     });
 
+    // Status-bar quiet line hint pill — clicking toggles the full detail/warning popup without losing editor focus
+    this.sbLineHintEl?.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      this.toggleTooltipAtCaret();
+    });
+
     // Gutter fold chevron click (Edit & View modes, without stealing focus)
     this.gutterEl.addEventListener('mousedown', (e) => {
       const btn = e.target.closest('.gutter-fold-btn[data-fold-line]');
@@ -1629,8 +1635,9 @@ export class ClearNCEditor {
       else this.foldAll();
     });
 
-    // Hovering a warning/error dot in the line-number gutter also displays the diagnostic explanation
-    this.gutterEl.addEventListener('mousemove', (e) => {
+    // Clicking a warning/error dot in the line-number gutter toggles the diagnostic tooltip for that line
+    this.gutterEl.addEventListener('mousedown', (e) => {
+      if (e.target.closest('.gutter-fold-btn[data-fold-line]')) return;
       const lineEl = e.target.closest('.gutter-line[data-line]');
       const lineNum = lineEl ? Number(lineEl.dataset.line) : 0;
       const lineDiags = lineNum ? this.diagnosticsByLine.get(lineNum) || [] : [];
@@ -1638,15 +1645,21 @@ export class ClearNCEditor {
         this._clearHoverTooltip();
         return;
       }
+      e.preventDefault();
+      e.stopPropagation();
+      if (
+        this.defTooltipEl?.classList.contains('visible') &&
+        this._tooltipAnchorLine === lineNum
+      ) {
+        this._clearHoverTooltip();
+        return;
+      }
       this._showDiagnosticTooltipForLine(lineNum, lineDiags, 12);
-    });
-    this.gutterEl.addEventListener('mouseleave', () => {
-      this._clearHoverTooltip();
     });
 
     window.addEventListener('keydown', (e) => {
       if ((e.key === 'Control' || e.key === 'Meta') && this._lastMouseXY && !this.acVisible) {
-        this._showHoverAt(this._lastMouseXY.clientX, this._lastMouseXY.clientY, true);
+        this._updateCtrlLinkUnderlineAt(this._lastMouseXY.clientX, this._lastMouseXY.clientY);
       }
       // Support View-mode navigation & IDE shortcuts (avoid hijacking inputs outside this editor)
       if (this.mode === 'view' && this.hostEl.offsetParent !== null) {
@@ -1664,7 +1677,13 @@ export class ClearNCEditor {
           if (this._handleFoldShortcut(e)) return;
           const mod = (e.ctrlKey || e.metaKey) && !e.altKey;
           const lowerKey = (e.key || '').toLowerCase();
-          if (e.altKey && !e.ctrlKey && !e.metaKey && e.key === 'ArrowLeft') {
+          if (
+            (mod && !e.shiftKey && lowerKey === 'i') ||
+            (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && lowerKey === 'i')
+          ) {
+            e.preventDefault();
+            this.toggleTooltipAtCaret();
+          } else if (e.altKey && !e.ctrlKey && !e.metaKey && e.key === 'ArrowLeft') {
             if (this.navigateBack()) e.preventDefault();
           } else if (e.altKey && !e.ctrlKey && !e.metaKey && e.key === 'ArrowRight') {
             if (this.navigateForward()) e.preventDefault();
@@ -1681,9 +1700,10 @@ export class ClearNCEditor {
             e.preventDefault();
             if (e.shiftKey) this.findPrev();
             else this.findNext();
-          } else if (e.key === 'Escape' && (this.gotoVisible || this.findVisible)) {
+          } else if (e.key === 'Escape' && (this.gotoVisible || this.findVisible || this.defTooltipEl?.classList.contains('visible'))) {
             e.preventDefault();
-            if (this.gotoVisible) this.closeGoToLine();
+            if (this.defTooltipEl?.classList.contains('visible')) this._clearHoverTooltip();
+            else if (this.gotoVisible) this.closeGoToLine();
             else if (this.findVisible) this.closeFind();
           }
         }
@@ -1752,6 +1772,7 @@ export class ClearNCEditor {
       this._updateCursorMetrics();
       this._checkTabSessionBounds();
       this._hideAutocomplete();
+      this._clearHoverTooltip();
       this.render();
       this.onLineClick(this.activeLine);
     });
@@ -1972,6 +1993,22 @@ export class ClearNCEditor {
 
     const mod = (e.ctrlKey || e.metaKey) && !e.altKey;
     const lowerKey = (e.key || '').toLowerCase();
+
+    // Ctrl+I / Cmd+I / Alt+I toggles diagnostic, auto-default & schema info tooltip at the caret
+    if (
+      (mod && !e.shiftKey && lowerKey === 'i') ||
+      (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && lowerKey === 'i')
+    ) {
+      e.preventDefault();
+      this.toggleTooltipAtCaret();
+      return;
+    }
+
+    if (e.key === 'Escape' && !this.acVisible && !this.tabSession && this.defTooltipEl?.classList.contains('visible')) {
+      e.preventDefault();
+      this._clearHoverTooltip();
+      return;
+    }
 
     // Immediate Compile shortcut (Ctrl+Enter / Cmd+Enter) in Edit mode
     if (mod && !e.shiftKey && e.key === 'Enter' && this.onCompileNow) {
@@ -3087,6 +3124,7 @@ export class ClearNCEditor {
     }
     this._isMouseInTooltip = false;
     this._activeHoverInfo = null;
+    this._tooltipAnchorLine = 0;
     this._setDefPointer(false);
     this.defUnderlineEl?.classList.remove('visible');
     this.defTooltipEl?.classList.remove('visible', 'is-interactive');
@@ -3265,17 +3303,58 @@ export class ClearNCEditor {
     if (!this.defTooltipEl || !lineDiags?.length) return;
     const scroller = this.mode === 'view' ? this.highlightEl : this.textareaEl;
     const topPx = this._lineToContentTop(line) - scroller.scrollTop;
+    this._tooltipAnchorLine = line;
     this.defUnderlineEl?.classList.remove('visible');
     this.defTooltipEl.classList.remove('is-interactive');
     this.defTooltipEl.innerHTML = this._renderDiagnosticsHoverHtml(lineDiags);
     this._positionTooltipAt(topPx, leftPx);
   }
 
-  _showHoverAt(clientX, clientY, ctrlHeld) {
+  _updateCtrlLinkUnderlineAt(clientX, clientY) {
     const offset = this._clientXYToOffset(clientX, clientY);
     if (offset < 0) {
-      this._clearHoverTooltip();
+      this._setDefPointer(false);
+      this.defUnderlineEl?.classList.remove('visible');
       return;
+    }
+    const defs = this._getDefinitions();
+    const info = resolveHoverInfo(this.value, offset, this.schema, defs, this.programCtx?.flavor);
+    const isLink = Boolean(info?.navigable);
+    this._setDefPointer(isLink);
+    if (isLink && info && this.defUnderlineEl) {
+      const anchorLoc = this._offsetToLineCol(info.tokenStart);
+      const scroller = this.mode === 'view' ? this.highlightEl : this.textareaEl;
+      const topPx = this._lineToContentTop(anchorLoc.line) - scroller.scrollTop;
+      const leftPx = PAD_LEFT + (anchorLoc.col - 1) * this.charWidth - scroller.scrollLeft;
+      const tokLen = Math.max(1, info.tokenEnd - info.tokenStart);
+      this.defUnderlineEl.style.top = `${Math.round(topPx + LINE_HEIGHT - 2)}px`;
+      this.defUnderlineEl.style.left = `${Math.round(leftPx)}px`;
+      this.defUnderlineEl.style.width = `${Math.round(tokLen * this.charWidth)}px`;
+      this.defUnderlineEl.classList.add('visible');
+    } else {
+      this.defUnderlineEl?.classList.remove('visible');
+    }
+  }
+
+  toggleTooltipAtCaret() {
+    if (this.defTooltipEl?.classList.contains('visible')) {
+      this._clearHoverTooltip();
+      return false;
+    }
+    const sel = this._getCanonicalSelection();
+    const offset = sel ? sel.start : (this.textareaEl?.selectionStart || 0);
+    return this._showHoverAtOffset(offset, false);
+  }
+
+  _showHoverAt(clientX, clientY, ctrlHeld) {
+    const offset = this._clientXYToOffset(clientX, clientY);
+    return this._showHoverAtOffset(offset, ctrlHeld);
+  }
+
+  _showHoverAtOffset(offset, ctrlHeld) {
+    if (offset < 0) {
+      this._clearHoverTooltip();
+      return false;
     }
     const hoveredLoc = this._offsetToLineCol(offset);
     const lineDiags = this.diagnosticsByLine.get(hoveredLoc.line) || [];
@@ -3285,10 +3364,11 @@ export class ClearNCEditor {
     const info = resolveHoverInfo(this.value, offset, this.schema, defs, this.programCtx?.flavor);
     if (!info && lineDiags.length === 0 && !adMatch && !adOp) {
       this._clearHoverTooltip();
-      return;
+      return false;
     }
 
     this._activeHoverInfo = info || null;
+    this._tooltipAnchorLine = hoveredLoc.line;
     const isLink = Boolean(ctrlHeld && info?.navigable);
     this._setDefPointer(isLink);
 
@@ -3314,8 +3394,8 @@ export class ClearNCEditor {
     if (this.defTooltipEl) {
       const diagHtml = this._renderDiagnosticsHoverHtml(lineDiags);
       const adRendered = this._renderAutoDefaultHoverHtml(adMatch, Boolean(diagHtml));
-      // When hovering an explicit param diff, show the compact Auto-Defaults diff card directly.
-      // When hovering an operation line (not on a navigable user symbol like tool/contour),
+      // When inspecting an explicit param diff, show the compact Auto-Defaults diff card directly.
+      // When inspecting an operation line (not on a navigable user symbol like tool/contour),
       // show the live Resolved Recipe directly without stacking generic schema boilerplate.
       const isNavigableSymbol = Boolean(info && info.navigable);
       const showInfo = !adRendered.html && info && (!adOp || isNavigableSymbol);
@@ -3339,6 +3419,7 @@ export class ClearNCEditor {
       this.defTooltipEl.innerHTML = `${diagHtml}${adRendered.html}${infoHtml}${recipeRendered.html}`;
       this._positionTooltipAt(topPx, leftPx, { gap: interactive ? 2 : 6 });
     }
+    return true;
   }
 
   _tryCtrlClickAt(clientX, clientY) {
@@ -4308,10 +4389,56 @@ export class ClearNCEditor {
     if (this.tabSession) {
       this.sbTabmodeEl.textContent = `Tab-Fill: ${this.tabSession.opName} (${this.tabSession.activeIdx + 1}/${this.tabSession.stops.length})`;
       this.sbTabmodeEl.style.color = 'var(--accent)';
+      if (this.sbLineHintEl) this.sbLineHintEl.hidden = true;
       this.sbTipEl.style.display = 'none';
     } else {
       this.sbTabmodeEl.textContent = '';
+      this._syncStatusLineHint();
       this.sbTipEl.style.display = '';
     }
+  }
+
+  _syncStatusLineHint() {
+    const el = this.sbLineHintEl;
+    if (!el) return;
+    const line = this.activeLine || 1;
+    const col0 = Math.max(0, (this.activeCol || 1) - 1);
+    const lineDiags = this.diagnosticsByLine.get(line) || [];
+    el.classList.remove('is-error', 'is-warn', 'is-info');
+
+    if (lineDiags.length > 0) {
+      const first = lineDiags.find((d) => d?.severity === 'error') || lineDiags[0];
+      const isErr = first?.severity === 'error';
+      const code = first?.code ? `${first.code}: ` : '';
+      const rawMsg = String(first?.message || '').replace(/\s+/g, ' ').trim();
+      const shortMsg = rawMsg.length > 56 ? `${rawMsg.slice(0, 55)}…` : rawMsg;
+      const more = lineDiags.length > 1 ? ` (+${lineDiags.length - 1})` : '';
+      el.classList.add(isErr ? 'is-error' : 'is-warn');
+      el.textContent = `${isErr ? '✕' : '▲'} ${code}${shortMsg}${more} · Ctrl+I`;
+      el.title = `${code}${rawMsg} — Click or press Ctrl+I for full details`;
+      el.hidden = false;
+      return;
+    }
+
+    const adMatch = this._findAutoDefaultDiffAt(line, col0);
+    if (adMatch) {
+      el.classList.add('is-info');
+      el.textContent = `Auto default (${adMatch.key || 'param'}) · Ctrl+I`;
+      el.title = 'Click or press Ctrl+I to inspect Auto-Default diff';
+      el.hidden = false;
+      return;
+    }
+
+    const adOp = this._findAutoDefaultOpAtLine(line);
+    if (adOp) {
+      el.classList.add('is-info');
+      el.textContent = `Recipe (${adOp.op || 'op'}) · Ctrl+I`;
+      el.title = 'Click or press Ctrl+I to inspect resolved recipe';
+      el.hidden = false;
+      return;
+    }
+
+    el.hidden = true;
+    el.textContent = '';
   }
 }
